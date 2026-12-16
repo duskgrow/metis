@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
 import {
@@ -715,6 +715,627 @@ describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
       assert.equal(methodsCalled.includes('session/new'), true)
     } finally {
       await supervisor.dispose()
+    }
+  })
+
+  it('multiplexes multiple sessions over one shared process for supportsSharedProcess drivers', async () => {
+    assert.deepEqual(AGY_DRIVER.args, ['acp'])
+    assert.equal(AGY_DRIVER.supportsSharedProcess, true)
+
+    let spawnCount = 0
+    let sessionCounter = 0
+    const pendingPrompts = new Map<string, string | number>()
+    const closeCalls: string[] = []
+    const events: Array<{ readonly key: string; readonly event: NormalizedSessionEvent }> = []
+    const permissionKeys: string[] = []
+    let lastPeer: MockAgentPeer | undefined
+    let spawnCwd: string | undefined
+
+    const supervisor = new AcpSupervisor({
+      spawnImpl: (spec) => {
+        spawnCount += 1
+        spawnCwd = spec.cwd
+        assert.deepEqual(spec.args, ['acp'])
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Mock Agent', version: '1.0.0' },
+                agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } },
+                authMethods: [{ id: 'terminal-login', name: 'Login', type: 'terminal' }],
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            const sid = `sid-${++sessionCounter}`
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid, configOptions: [], availableCommands: [] } })
+            // Emit immediately in the same stream burst to verify early-event buffering/routing.
+            p.send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: `init-${sid}`,
+                  content: { type: 'text', text: `init:${sid}` },
+                },
+              },
+            })
+          } else if (msg.method === 'session/close') {
+            const sid = (msg.params as { sessionId: string }).sessionId
+            closeCalls.push(sid)
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          } else if (msg.method === 'session/prompt') {
+            const sid = (msg.params as { sessionId: string }).sessionId
+            pendingPrompts.set(sid, msg.id as string | number)
+            p.send({
+              jsonrpc: '2.0',
+              id: `perm-${sid}`,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: { toolCallId: `tc-${sid}`, title: 'Approve' },
+                options: [{ optionId: 'allow_once', name: 'Allow once' }],
+              },
+            })
+          } else if (typeof msg.id === 'string' && msg.id.startsWith('perm-')) {
+            const sid = msg.id.slice('perm-'.length)
+            const promptId = pendingPrompts.get(sid)
+            if (promptId !== undefined) {
+              pendingPrompts.delete(sid)
+              p.send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } })
+            }
+          }
+        })
+        lastPeer = peer
+        return peer.child
+      },
+      onEvent: (sessionKey, event) => {
+        events.push({ key: sessionKey, event })
+      },
+      onPermissionRequest: (sessionKey, req) => {
+        permissionKeys.push(`${sessionKey}:${req.sessionId}`)
+        return { outcome: { outcome: 'selected', optionId: 'allow_once' } }
+      },
+    })
+
+    try {
+      const a = await supervisor.openSession('s-a', AGY_DRIVER, { cwd: '/repo-a' })
+      const b = await supervisor.openSession('s-b', AGY_DRIVER, { cwd: '/repo-b' })
+      assert.equal(spawnCount, 1)
+      assert.equal(supervisor.activeSessionCount, 2)
+      assert.equal(supervisor.activeConnectionCount, 1)
+      assert.notEqual(a.created.sessionId, b.created.sessionId)
+      assert.equal(spawnCwd !== undefined && statSync(spawnCwd).isDirectory(), true)
+
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      const initA = events.find(
+        (e) =>
+          e.event.kind === 'message_chunk' &&
+          e.event.sessionId === a.created.sessionId &&
+          e.event.role === 'assistant',
+      )
+      const initB = events.find(
+        (e) =>
+          e.event.kind === 'message_chunk' &&
+          e.event.sessionId === b.created.sessionId &&
+          e.event.role === 'assistant',
+      )
+      assert.equal(initA?.key, 's-a')
+      assert.equal(initB?.key, 's-b')
+
+      const res = await supervisor.sendPrompt('s-b', [{ type: 'text', text: 'go' }])
+      assert.equal(res.stopReason, 'end_turn')
+      assert.deepEqual(permissionKeys, [`s-b:${b.created.sessionId}`])
+
+      await supervisor.closeSession('s-a')
+      assert.deepEqual(closeCalls, [a.created.sessionId])
+      assert.equal(supervisor.getSession('s-a'), undefined)
+      assert.equal(supervisor.getSession('s-b')?.sessionId, b.created.sessionId)
+      assert.equal(supervisor.activeConnectionCount, 1)
+      assert.equal(lastPeer?.killed.value, false)
+
+      await supervisor.closeSession('s-b')
+      assert.deepEqual(closeCalls, [a.created.sessionId, b.created.sessionId])
+      assert.equal(supervisor.activeSessionCount, 0)
+      assert.equal(supervisor.activeConnectionCount, 0)
+      assert.equal(lastPeer?.killed.value, true)
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('keeps per-session processes for drivers without supportsSharedProcess', async () => {
+    const driver = createCustomAcpDriver({
+      id: 'isolated-mock',
+      displayName: 'Isolated Mock',
+      command: 'mock',
+    })
+    let spawnCount = 0
+    let sessionCounter = 0
+    const peers: MockAgentPeer[] = []
+    const supervisor = new AcpSupervisor({
+      spawnImpl: () => {
+        spawnCount += 1
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Isolated Mock', version: '1.0.0' },
+                agentCapabilities: { sessionCapabilities: { close: {} } },
+                authMethods: [{ id: 'terminal-login', name: 'Login', type: 'terminal' }],
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            const sid = `iso-${++sessionCounter}`
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid, configOptions: [] } })
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+        })
+        peers.push(peer)
+        return peer.child
+      },
+    })
+
+    try {
+      await supervisor.openSession('i-a', driver, { cwd: '/repo-a' })
+      await supervisor.openSession('i-b', driver, { cwd: '/repo-b' })
+      assert.equal(spawnCount, 2)
+      assert.equal(supervisor.activeSessionCount, 2)
+      assert.equal(supervisor.activeConnectionCount, 2)
+
+      await supervisor.closeSession('i-a')
+      assert.equal(peers[0]?.killed.value, true)
+      assert.equal(peers[1]?.killed.value, false)
+      assert.equal(supervisor.activeSessionCount, 1)
+      assert.equal(supervisor.activeConnectionCount, 1)
+    } finally {
+      await supervisor.dispose()
+    }
+    assert.equal(peers[1]?.killed.value, true)
+  })
+
+  it('detaches all multiplexed sessions and emits an idle error when the shared process dies mid-turn', async () => {
+    let sessionCounter = 0
+    const events: Array<{ readonly key: string; readonly event: NormalizedSessionEvent }> = []
+    let lastPeer: MockAgentPeer | undefined
+    const supervisor = new AcpSupervisor({
+      spawnImpl: () => {
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Crash Mock', version: '1.0.0' },
+                agentCapabilities: { sessionCapabilities: { close: {} } },
+                authMethods: [{ id: 'terminal-login', name: 'Login', type: 'terminal' }],
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { sessionId: `crash-${++sessionCounter}`, configOptions: [] },
+            })
+          }
+        })
+        lastPeer = peer
+        return peer.child
+      },
+      onEvent: (sessionKey, event) => {
+        events.push({ key: sessionKey, event })
+      },
+    })
+
+    try {
+      const a = await supervisor.openSession('s-a', AGY_DRIVER, { cwd: '/repo-a' })
+      await supervisor.openSession('s-b', AGY_DRIVER, { cwd: '/repo-b' })
+      const promptPromise = supervisor.sendPrompt('s-a', [{ type: 'text', text: 'hang' }])
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      lastPeer?.child.kill()
+
+      await assert.rejects(promptPromise)
+      assert.equal(supervisor.getSession('s-a'), undefined)
+      assert.equal(supervisor.getSession('s-b'), undefined)
+      assert.equal(supervisor.activeSessionCount, 0)
+      assert.equal(supervisor.activeConnectionCount, 0)
+      assert.equal(
+        events.some(
+          (e) =>
+            e.key === 's-a' &&
+            e.event.kind === 'state_update' &&
+            e.event.state === 'idle' &&
+            e.event.stopReason === 'error' &&
+            e.event.sessionId === a.created.sessionId,
+        ),
+        true,
+      )
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('keeps a shared connection alive while another session open is in flight', async () => {
+    let spawnCount = 0
+    let sessionCounter = 0
+    let releaseSecondNew: (() => void) | undefined
+    let markSecondNewSeen: (() => void) | undefined
+    const secondNewSeen = new Promise<void>((resolve) => {
+      markSecondNewSeen = resolve
+    })
+    let lastPeer: MockAgentPeer | undefined
+    const supervisor = new AcpSupervisor({
+      spawnImpl: () => {
+        spawnCount += 1
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Race Mock', version: '1.0.0' },
+                agentCapabilities: { sessionCapabilities: { close: {} } },
+                authMethods: [{ id: 'terminal-login', name: 'Login', type: 'terminal' }],
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            const sid = `race-${++sessionCounter}`
+            if (sessionCounter === 1) {
+              p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid, configOptions: [] } })
+            } else {
+              releaseSecondNew = () => {
+                p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid, configOptions: [] } })
+              }
+              markSecondNewSeen?.()
+            }
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+        })
+        lastPeer = peer
+        return peer.child
+      },
+    })
+
+    try {
+      const a = await supervisor.openSession('race-a', AGY_DRIVER, { cwd: '/repo-a' })
+      const openB = supervisor.openSession('race-b', AGY_DRIVER, { cwd: '/repo-b' })
+      await secondNewSeen
+
+      await supervisor.closeSession('race-a')
+      assert.equal(lastPeer?.killed.value, false)
+      assert.equal(supervisor.activeConnectionCount, 1)
+
+      releaseSecondNew?.()
+      const b = await openB
+      assert.equal(spawnCount, 1)
+      assert.equal(supervisor.activeConnectionCount, 1)
+      assert.notEqual(a.created.sessionId, b.created.sessionId)
+      assert.equal(supervisor.getSession('race-b')?.sessionId, b.created.sessionId)
+
+      await supervisor.closeSession('race-b')
+      assert.equal(lastPeer?.killed.value, true)
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('keeps a shared connection alive when one concurrent open fails in flight', async () => {
+    let spawnCount = 0
+    let sessionCounter = 0
+    let firstRequest: { readonly peer: MockAgentPeer; readonly id: unknown } | undefined
+    let secondRequest: { readonly peer: MockAgentPeer; readonly id: unknown } | undefined
+    let markFirstSeen: (() => void) | undefined
+    let markSecondSeen: (() => void) | undefined
+    const firstSeen = new Promise<void>((resolve) => {
+      markFirstSeen = resolve
+    })
+    const secondSeen = new Promise<void>((resolve) => {
+      markSecondSeen = resolve
+    })
+    const supervisor = new AcpSupervisor({
+      spawnImpl: () => {
+        spawnCount += 1
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Failure Mock', version: '1.0.0' },
+                agentCapabilities: { sessionCapabilities: { close: {} } },
+                authMethods: [{ id: 'terminal-login', name: 'Login', type: 'terminal' }],
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            const request = { peer: p, id: msg.id }
+            if (sessionCounter === 0) firstRequest = request
+            else secondRequest = request
+            sessionCounter += 1
+            if (sessionCounter === 1) markFirstSeen?.()
+            else markSecondSeen?.()
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+        })
+        return peer.child
+      },
+    })
+
+    try {
+      const failingOpen = supervisor.openSession('fail-a', AGY_DRIVER, { cwd: '/repo-a' })
+      await firstSeen
+      const successfulOpen = supervisor.openSession('fail-b', AGY_DRIVER, { cwd: '/repo-b' })
+      await secondSeen
+
+      firstRequest?.peer.send({
+        jsonrpc: '2.0',
+        id: firstRequest.id,
+        error: { code: -32000, message: 'session/new failed' },
+      })
+      await assert.rejects(failingOpen)
+      assert.equal(supervisor.activeConnectionCount, 1)
+
+      secondRequest?.peer.send({
+        jsonrpc: '2.0',
+        id: secondRequest.id,
+        result: { sessionId: 'surviving-session', configOptions: [] },
+      })
+      const b = await successfulOpen
+      assert.equal(spawnCount, 1)
+      assert.equal(supervisor.activeConnectionCount, 1)
+      assert.equal(supervisor.getSession('fail-b')?.sessionId, b.created.sessionId)
+      assert.equal(supervisor.getSession('fail-a'), undefined)
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('keeps replay notifications emitted during resume on a live shared connection', async () => {
+    let spawnCount = 0
+    let sessionCounter = 0
+    const closeCalls: string[] = []
+    const events: Array<{ readonly key: string; readonly event: NormalizedSessionEvent }> = []
+    const supervisor = new AcpSupervisor({
+      spawnImpl: () => {
+        spawnCount += 1
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Resume Replay Mock', version: '1.0.0' },
+                agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } },
+                authMethods: [{ id: 'terminal-login', name: 'Login', type: 'terminal' }],
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { sessionId: `replay-${++sessionCounter}`, configOptions: [] },
+            })
+          } else if (msg.method === 'session/close') {
+            const sid = (msg.params as { sessionId: string }).sessionId
+            closeCalls.push(sid)
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          } else if (msg.method === 'session/resume') {
+            const sid = (msg.params as { sessionId: string }).sessionId
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid, configOptions: [] } })
+            p.send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'replay-m1',
+                  content: { type: 'text', text: 'replay-early' },
+                },
+              },
+            })
+          }
+        })
+        return peer.child
+      },
+      onEvent: (sessionKey, event) => {
+        events.push({ key: sessionKey, event })
+      },
+    })
+
+    try {
+      const a = await supervisor.openSession('resume-a', AGY_DRIVER, { cwd: '/repo-a' })
+      await supervisor.openSession('resume-b', AGY_DRIVER, { cwd: '/repo-b' })
+      const sidA = a.created.sessionId
+      await supervisor.closeSession('resume-a')
+      assert.deepEqual(closeCalls, [sidA])
+      assert.equal(spawnCount, 1)
+
+      const resumed = await supervisor.resumeSession('resume-a', AGY_DRIVER, {
+        cwd: '/repo-a',
+        driverSessionId: sidA,
+      })
+      assert.equal(resumed.resumed, true)
+      assert.equal(spawnCount, 1)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      assert.equal(
+        events.some(
+          (e) =>
+            e.key === 'resume-a' &&
+            e.event.kind === 'message_chunk' &&
+            e.event.sessionId === sidA &&
+            e.event.role === 'assistant' &&
+            e.event.text === 'replay-early',
+        ),
+        true,
+      )
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('releases the turn slot when closing a session during an ACP v2 turn on a shared process', async () => {
+    let spawnCount = 0
+    let sessionCounter = 0
+    let markPromptSeen: (() => void) | undefined
+    const promptSeen = new Promise<void>((resolve) => {
+      markPromptSeen = resolve
+    })
+    let lastPeer: MockAgentPeer | undefined
+    const supervisor = new AcpSupervisor({
+      maxConcurrentTurns: 1,
+      spawnImpl: () => {
+        spawnCount += 1
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 2,
+                info: { name: 'V2 Shared Mock', version: '2.0.0' },
+                capabilities: { session: { close: {} } },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { sessionId: `v2-${++sessionCounter}`, configOptions: [] },
+            })
+          } else if (msg.method === 'session/prompt') {
+            const params = msg.params as { sessionId: string; prompt: Array<{ text?: string }> }
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { messageId: `u-${params.sessionId}` } })
+            markPromptSeen?.()
+            if (params.prompt?.[0]?.text === 'complete') {
+              queueMicrotask(() => {
+                p.send({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: params.sessionId,
+                    update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+                  },
+                })
+              })
+            }
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+        })
+        lastPeer = peer
+        return peer.child
+      },
+    })
+
+    try {
+      await supervisor.openSession('v2-a', AGY_DRIVER, { cwd: '/repo-a' })
+      await supervisor.openSession('v2-b', AGY_DRIVER, { cwd: '/repo-b' })
+      const promptA = supervisor.sendPrompt('v2-a', [{ type: 'text', text: 'hang' }])
+      await promptSeen
+
+      await supervisor.closeSession('v2-a')
+      const resA = await promptA
+      assert.equal(resA.stopReason, 'cancelled')
+      assert.equal(supervisor.runningTurnCount, 0)
+      assert.equal(supervisor.queuedTurnCount, 0)
+
+      const resB = await supervisor.sendPrompt('v2-b', [{ type: 'text', text: 'complete' }])
+      assert.equal(resB.stopReason, 'end_turn')
+      assert.equal(spawnCount, 1)
+
+      await supervisor.closeSession('v2-b')
+      assert.equal(lastPeer?.killed.value, true)
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('separates shared connections when spawn env differs', async () => {
+    let spawnCount = 0
+    let sessionCounter = 0
+    const supervisor = new AcpSupervisor({
+      spawnImpl: () => {
+        spawnCount += 1
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Env Mock', version: '1.0.0' },
+                agentCapabilities: { sessionCapabilities: { close: {} } },
+                authMethods: [{ id: 'terminal-login', name: 'Login', type: 'terminal' }],
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { sessionId: `env-${++sessionCounter}`, configOptions: [] },
+            })
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+        })
+        return peer.child
+      },
+    })
+
+    try {
+      await supervisor.openSession('env-a', AGY_DRIVER, { cwd: '/repo-a', env: { PATH: '/one' } })
+      await supervisor.openSession('env-b', AGY_DRIVER, { cwd: '/repo-b', env: { PATH: '/two' } })
+      await supervisor.openSession('env-a2', AGY_DRIVER, { cwd: '/repo-c', env: { PATH: '/one' } })
+      assert.equal(spawnCount, 2)
+      assert.equal(supervisor.activeConnectionCount, 2)
+      assert.equal(supervisor.activeSessionCount, 3)
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('rejects a sendPrompt promptly when the caller signal is already aborted', async () => {
+    const peer = createMockAgentPeer((msg, p) => {
+      if (msg.method === 'initialize') {
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentInfo: { name: 'Abort Mock', version: '1.0.0' },
+            agentCapabilities: { sessionCapabilities: { close: {} } },
+            authMethods: [{ id: 'terminal-login', name: 'Login', type: 'terminal' }],
+          },
+        })
+      } else if (msg.method === 'session/new') {
+        p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'abort-sid', configOptions: [] } })
+      }
+    })
+    const client = new AcpClient({ transport: peer.transport })
+    try {
+      await client.initialize({ preferredVersion: 1 })
+      const created = await client.createSession({ cwd: '/repo' })
+      await assert.rejects(() =>
+        client.sendPrompt(created.sessionId, [{ type: 'text', text: 'x' }], {
+          signal: AbortSignal.abort(),
+        }),
+      )
+    } finally {
+      client.close()
     }
   })
 })

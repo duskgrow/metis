@@ -253,7 +253,12 @@ export interface AcpEngineDriver {
   readonly installCommandHint?: string
   readonly maxMcpSchemaBytes?: number
   readonly envAllowlist?: readonly string[]
-  readonly supportsProcessPerSession?: boolean
+  /**
+   * Whether one engine process can safely multiplex multiple sessions.
+   * When true, the supervisor shares a single connection per compatible spawn
+   * configuration; otherwise every session gets an isolated process.
+   */
+  readonly supportsSharedProcess?: boolean
   readonly quotaProbeCommand?: readonly string[]
   readonly modelsProbeCommand?: readonly string[]
   parseQuotaProbeOutput?(stdout: string, stderr: string, nowMs: number): QuotaProbeResult

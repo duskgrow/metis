@@ -8,9 +8,10 @@ import type { ManagedChildProcess } from '@metis/acp-runtime'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import { ACP_ROUTES, MetisAcpService, createAcpFetchHandler } from '../src/acp-service.ts'
 
-function createFakeAcpChild(): ManagedChildProcess {
+function createFakeAcpChild(options: { readonly onResume?: () => void } = {}): ManagedChildProcess {
   const clientToAgent = new PassThrough()
   const agentToClient = new PassThrough()
+  let sessionSeq = 0
   const send = (frame: Record<string, unknown>) => {
     agentToClient.write(JSON.stringify(frame) + '\n')
   }
@@ -50,7 +51,7 @@ function createFakeAcpChild(): ManagedChildProcess {
           jsonrpc: '2.0',
           id: msg.id,
           result: {
-            sessionId: 'fake-agy-session-1',
+            sessionId: `fake-agy-session-${++sessionSeq}`,
             _meta: {
               antigravity: {
                 tier: { id: 'g1-plus-tier', name: 'Antigravity Starter Quota' },
@@ -160,6 +161,10 @@ function createFakeAcpChild(): ManagedChildProcess {
           id: holder.pendingPromptId,
           result: { stopReason: 'end_turn' },
         })
+      } else if (msg.method === 'session/resume') {
+        const p = msg.params as { sessionId: string }
+        options.onResume?.()
+        send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: p.sessionId, configOptions: [] } })
       } else if (msg.method === 'session/close') {
         send({ jsonrpc: '2.0', id: msg.id, result: null })
       }
@@ -574,6 +579,77 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
       )
       assert.equal(closeAgainRes.status, 200)
       assert.equal(service.listSessions().length, 0)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('multiplexes agy sessions over one shared process and keeps events/close isolated', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-shared-'))
+    let spawnCount = 0
+    let killCount = 0
+    let resumeCalls = 0
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      spawnImpl: () => {
+        spawnCount += 1
+        const child = createFakeAcpChild({ onResume: () => { resumeCalls += 1 } })
+        return {
+          stdin: child.stdin,
+          stdout: child.stdout,
+          kill: (sig) => {
+            killCount += 1
+            return child.kill(sig)
+          },
+        }
+      },
+    })
+
+    try {
+      const s1 = await service.createSession({ driverId: 'agy', cwd: dir })
+      const s2 = await service.createSession({ driverId: 'agy', cwd: dir })
+      assert.equal(spawnCount, 1)
+
+      await service.sendPrompt({ sessionId: s1.sessionId, text: 'hello one' })
+      await service.sendPrompt({ sessionId: s2.sessionId, text: 'hello two' })
+
+      const getAssistantTexts = (sessionId: string): string[] =>
+        service
+          .getSessionEvents(sessionId)
+          .events.flatMap((e) =>
+            e.event.kind === 'message_chunk' && e.event.role === 'assistant' ? [e.event.text] : [],
+          )
+      const getEventSessionIds = (sessionId: string): string[] =>
+        service
+          .getSessionEvents(sessionId)
+          .events.flatMap((e) => ('sessionId' in e.event && e.event.sessionId ? [e.event.sessionId] : []))
+      assert.deepEqual(getAssistantTexts(s1.sessionId), ['OK'])
+      assert.deepEqual(getAssistantTexts(s2.sessionId), ['OK'])
+      const s1DriverIds = new Set(getEventSessionIds(s1.sessionId))
+      const s2DriverIds = new Set(getEventSessionIds(s2.sessionId))
+      assert.equal(s1DriverIds.size > 0 && s2DriverIds.size > 0, true)
+      assert.equal([...s1DriverIds].some((id) => s2DriverIds.has(id)), false)
+
+      // Closing one session must not tear down the shared process for the sibling session.
+      await service.archiveSession(s1.sessionId)
+      assert.equal(killCount, 0)
+      assert.equal(service.listSessions().filter((s) => !s.archived).length, 1)
+
+      // Restoring + prompting the closed session reuses the live shared process via session/resume.
+      await service.restoreSession(s1.sessionId)
+      await service.sendPrompt({ sessionId: s1.sessionId, text: 'resumed one' })
+      assert.equal(spawnCount, 1)
+      assert.equal(resumeCalls, 1)
+      assert.deepEqual(getAssistantTexts(s1.sessionId), ['OK', 'OK'])
+
+      await service.sendPrompt({ sessionId: s2.sessionId, text: 'still alive' })
+      assert.deepEqual(getAssistantTexts(s2.sessionId), ['OK', 'OK'])
+
+      await service.closeSession(s1.sessionId)
+      assert.equal(killCount, 0)
+      await service.closeSession(s2.sessionId)
+      assert.equal(killCount > 0, true)
     } finally {
       await service.dispose()
       safeRemoveTree(dir)

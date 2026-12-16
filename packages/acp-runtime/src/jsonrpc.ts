@@ -144,7 +144,7 @@ export class NdjsonJsonRpcConnection {
       }
 
       if (options.signal?.aborted) {
-        onAbort()
+        reject(new JsonRpcError(-32800, `Request aborted: ${method}`))
         return
       }
       options.signal?.addEventListener('abort', onAbort, { once: true })

@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto'
+import { statSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { spawn } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
 import { AcpClient, type AcpCreateSessionParams, type AcpCreateSessionResult, type AcpSendPromptResult, type AcpTransport } from './client.ts'
@@ -71,6 +74,41 @@ export interface AcpResumeSessionResult {
   readonly resumed: boolean
 }
 
+const MAX_PENDING_EVENT_SESSIONS = 64
+const MAX_PENDING_EVENTS_PER_SESSION = 256
+const MAX_IGNORED_DRIVER_SESSIONS = 64
+
+interface RegistrationGrace {
+  readonly sessionKey: string
+  readonly events: NormalizedSessionEvent[]
+}
+
+interface ManagedAcpConnection {
+  readonly key: string
+  readonly client: AcpClient
+  readonly capabilities: AcpAgentCapabilities
+  readonly authMethods: readonly AcpAuthMethod[]
+  readonly sessionKeys: Set<string>
+  readonly driverSessionToKey: Map<string, string>
+  readonly pendingEvents: Map<string, NormalizedSessionEvent[]>
+  readonly registrationGrace: Map<string, RegistrationGrace>
+  readonly ignoredDriverSessions: Set<string>
+  inFlight: number
+  closed: boolean
+  clientDisposed: boolean
+}
+
+function resolveSharedSpawnCwd(): string {
+  for (const candidate of [homedir(), tmpdir(), process.cwd()]) {
+    try {
+      if (candidate && statSync(candidate).isDirectory()) return candidate
+    } catch {
+      // Try the next neutral directory candidate.
+    }
+  }
+  return process.cwd()
+}
+
 function isRec(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
@@ -134,11 +172,11 @@ export function buildSpawnSpec(
 }
 
 /**
- * Manages isolated ACP child processes with:
- * - per-session isolation & optional OS sandbox wrapping
+ * Manages ACP engine child processes with:
+ * - driver-selected shared process multiplexing (`supportsSharedProcess`) or per-session isolation
+ * - per-session routing for events, permission/elicitation reverse requests, and lifecycle
  * - deterministic concurrency gate (`maxConcurrentTurns` FIFO queue)
- * - idle session reaping (`reapIdleSessions`)
- * - guaranteed child process cleanup on close/dispose
+ * - idle session reaping (`reapIdleSessions`) and guaranteed child cleanup on close/dispose
  */
 export class AcpSupervisor {
   private readonly maxConcurrentTurns: number
@@ -151,6 +189,12 @@ export class AcpSupervisor {
   private readonly onElicitationRequest?: AcpSupervisorOptions['onElicitationRequest']
 
   private readonly sessions = new Map<string, ManagedAcpSession>()
+  private readonly connections = new Map<string, ManagedAcpConnection>()
+  private readonly connecting = new Map<string, Promise<ManagedAcpConnection>>()
+  private readonly sessionConnections = new Map<string, ManagedAcpConnection>()
+  private readonly turnControllers = new Map<string, Set<AbortController>>()
+  private connectionSeq = 0
+  private disposed = false
   private activeTurnCount = 0
   private readonly turnQueue: QueuedTurn[] = []
 
@@ -167,6 +211,10 @@ export class AcpSupervisor {
 
   get activeSessionCount(): number {
     return this.sessions.size
+  }
+
+  get activeConnectionCount(): number {
+    return this.connections.size
   }
 
   get runningTurnCount(): number {
@@ -190,27 +238,42 @@ export class AcpSupervisor {
       throw new Error(`ACP session already open for key: ${sessionKey}`)
     }
 
-    const { client, capabilities, authMethods } = await this.connectForSession(sessionKey, driver, params)
-
+    const connection = await this.acquireConnection(sessionKey, driver, params)
+    connection.inFlight += 1
     try {
-      const created = await client.createSession({
+      if (this.sessions.has(sessionKey)) {
+        throw new Error(`ACP session already open for key: ${sessionKey}`)
+      }
+      const created = await connection.client.createSession({
         cwd: params.cwd,
         additionalDirectories: params.additionalDirectories,
         mcpServers: params.mcpServers,
       })
-      const managed = this.registerManagedSession(sessionKey, driver.id, params.cwd, created.sessionId, capabilities, authMethods, client)
+      if (connection.closed || connection.client.isClosed) {
+        throw new JsonRpcError(-32099, 'ACP connection closed before session registration')
+      }
+      if (this.sessions.has(sessionKey)) {
+        throw new Error(`ACP session already open for key: ${sessionKey}`)
+      }
+      const managed = this.registerManagedSession(
+        sessionKey,
+        driver.id,
+        params.cwd,
+        created.sessionId,
+        connection,
+      )
       return { session: managed, created }
-    } catch (err) {
-      client.close()
-      throw err
+    } finally {
+      connection.inFlight = Math.max(0, connection.inFlight - 1)
+      this.closeConnectionIfEmpty(connection)
     }
   }
 
   /**
-   * Spawn a subprocess for an existing logical session key and attempt `session/resume`
-   * when the driver advertises `supportsResume` and `driverSessionId` is provided.
-   * Falls back cleanly to `session/new` (`createSession` / `openSession`) if resume
-   * is unsupported or rejected by the engine.
+   * Spawn a subprocess (or reuse a shared connection) for an existing logical session
+   * and attempt `session/resume` when the driver advertises `supportsResume` and
+   * `driverSessionId` is provided. Falls back cleanly to `session/new` if resume is
+   * unsupported or rejected by the engine.
    */
   async resumeSession(
     sessionKey: string,
@@ -221,74 +284,95 @@ export class AcpSupervisor {
       throw new Error(`ACP session already open for key: ${sessionKey}`)
     }
 
-    const { client, capabilities, authMethods } = await this.connectForSession(sessionKey, driver, params)
-
+    const connection = await this.acquireConnection(sessionKey, driver, params)
+    connection.inFlight += 1
     try {
+      if (this.sessions.has(sessionKey)) {
+        throw new Error(`ACP session already open for key: ${sessionKey}`)
+      }
       const targetDriverSessionId = params.driverSessionId?.trim()
-      if (targetDriverSessionId && capabilities.supportsResume) {
+      if (targetDriverSessionId) {
+        // Resuming the same driver session on a still-live shared connection must not
+        // discard replay/update notifications emitted before session/resume resolves.
+        connection.ignoredDriverSessions.delete(targetDriverSessionId)
+      }
+      if (targetDriverSessionId && connection.capabilities.supportsResume) {
+        let created: AcpCreateSessionResult | undefined
         try {
-          const raw = await client.resumeSession(targetDriverSessionId, params.replayFromStart ?? false)
+          const raw = await connection.client.resumeSession(targetDriverSessionId, params.replayFromStart ?? false)
           const rec = isRec(raw) ? raw : {}
           const resumedSessionId =
             typeof rec.sessionId === 'string' && rec.sessionId.trim().length > 0
               ? rec.sessionId.trim()
               : targetDriverSessionId
           const tier = extractTierInfo(rec)
-          const created: AcpCreateSessionResult = {
+          created = {
             sessionId: resumedSessionId,
             configOptions: normalizeConfigOptions(rec.configOptions),
             availableCommands: normalizeSlashCommands(rec.availableCommands),
             ...(tier ? { tier } : {}),
+          }
+        } catch {
+          if (connection.client.isClosed) {
+            this.detachConnection(connection)
+            this.disposeConnectionClient(connection)
+            const opened = await this.openSession(sessionKey, driver, params)
+            return { ...opened, resumed: false }
+          }
+          connection.ignoredDriverSessions.add(targetDriverSessionId)
+        }
+
+        if (created) {
+          if (connection.closed || connection.client.isClosed) {
+            throw new JsonRpcError(-32099, 'ACP connection closed before session registration')
+          }
+          if (this.sessions.has(sessionKey)) {
+            throw new Error(`ACP session already open for key: ${sessionKey}`)
           }
           const managed = this.registerManagedSession(
             sessionKey,
             driver.id,
             params.cwd,
             created.sessionId,
-            capabilities,
-            authMethods,
-            client,
+            connection,
           )
           return { session: managed, created, resumed: true }
-        } catch {
-          if (client.isClosed) {
-            client.close()
-            const opened = await this.openSession(sessionKey, driver, params)
-            return { ...opened, resumed: false }
-          }
         }
       }
 
-      const created = await client.createSession({
+      const created = await connection.client.createSession({
         cwd: params.cwd,
         additionalDirectories: params.additionalDirectories,
         mcpServers: params.mcpServers,
       })
+      if (connection.closed || connection.client.isClosed) {
+        throw new JsonRpcError(-32099, 'ACP connection closed before session registration')
+      }
+      if (this.sessions.has(sessionKey)) {
+        throw new Error(`ACP session already open for key: ${sessionKey}`)
+      }
       const managed = this.registerManagedSession(
         sessionKey,
         driver.id,
         params.cwd,
         created.sessionId,
-        capabilities,
-        authMethods,
-        client,
+        connection,
       )
       return { session: managed, created, resumed: false }
-    } catch (err) {
-      client.close()
-      throw err
+    } finally {
+      connection.inFlight = Math.max(0, connection.inFlight - 1)
+      this.closeConnectionIfEmpty(connection)
     }
   }
 
-  private async connectForSession(
+  private async acquireConnection(
     sessionKey: string,
     driver: AcpEngineDriver,
     params: AcpOpenSessionParams,
-  ): Promise<{
-    readonly client: AcpClient
-    readonly capabilities: AcpAgentCapabilities
-    readonly authMethods: readonly AcpAuthMethod[]
-  }> {
+  ): Promise<ManagedAcpConnection> {
+    if (this.disposed) {
+      throw new JsonRpcError(-32099, 'ACP supervisor disposed')
+    }
     if (driver.maxMcpSchemaBytes !== undefined && params.mcpServers && params.mcpServers.length > 0) {
       const check = validateMcpBudget(params.mcpServers, driver.maxMcpSchemaBytes)
       if (!check.ok) {
@@ -300,9 +384,83 @@ export class AcpSupervisor {
       }
     }
 
+    const preferredVersion = params.preferredProtocolVersion ?? driver.preferredProtocolVersion ?? 2
+    const shared = driver.supportsSharedProcess === true
+    const key = shared
+      ? this.sharedConnectionKey(driver, params)
+      : `isolated:${sessionKey}:${++this.connectionSeq}`
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (shared) {
+        const existing = this.connections.get(key)
+        if (existing) {
+          if (!existing.closed && !existing.client.isClosed) return existing
+          this.detachConnection(existing)
+          this.disposeConnectionClient(existing)
+        }
+      }
+
+      let pending = shared ? this.connecting.get(key) : undefined
+      if (!pending) {
+        pending = this.createConnection(key, shared, driver, params, preferredVersion)
+        if (shared) this.connecting.set(key, pending)
+      }
+
+      let connection: ManagedAcpConnection
+      try {
+        connection = await pending
+      } finally {
+        if (shared && this.connecting.get(key) === pending) {
+          this.connecting.delete(key)
+        }
+      }
+
+      if (connection.closed || connection.client.isClosed) {
+        this.detachConnection(connection)
+        this.disposeConnectionClient(connection)
+        continue
+      }
+      return connection
+    }
+
+    throw new JsonRpcError(-32099, `Failed to acquire ACP connection for ${driver.id}`)
+  }
+
+  private sharedConnectionKey(driver: AcpEngineDriver, params: AcpOpenSessionParams): string {
+    const sandboxActive = params.sandbox !== undefined && params.sandbox.mode !== 'off'
+    const envEntries = params.env
+      ? Object.entries(params.env)
+          .filter((entry): entry is [string, string] => entry[1] !== undefined)
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      : []
+    const material = JSON.stringify({
+      driverId: driver.id,
+      command: driver.command,
+      args: driver.args,
+      commandOverride: params.commandOverride?.trim() || null,
+      sandbox: sandboxActive ? params.sandbox : null,
+      envHash:
+        params.env === undefined
+          ? null
+          : createHash('sha256').update(JSON.stringify(envEntries)).digest('hex'),
+    })
+    return `shared:${createHash('sha256').update(material).digest('hex')}`
+  }
+
+  private async createConnection(
+    key: string,
+    shared: boolean,
+    driver: AcpEngineDriver,
+    params: AcpOpenSessionParams,
+    preferredVersion: 1 | 2,
+  ): Promise<ManagedAcpConnection> {
+    const sandboxActive = params.sandbox !== undefined && params.sandbox.mode !== 'off'
+    // Shared connections serve sessions across different workspaces, so avoid pinning
+    // the long-lived process cwd to any one repository/worktree unless sandboxed.
+    const spawnCwd = shared ? (sandboxActive ? params.cwd : resolveSharedSpawnCwd()) : params.cwd
     const spawnSpec = buildSpawnSpec(driver, {
       commandOverride: params.commandOverride,
-      cwd: params.cwd,
+      cwd: spawnCwd,
       env: params.env,
       sandbox: params.sandbox,
       sandboxWrapper: this.sandboxWrapper,
@@ -323,20 +481,110 @@ export class AcpSupervisor {
       }
     }
 
-    return AcpClient.connectWithNegotiation(createTransport, {
-      preferredVersion: params.preferredProtocolVersion ?? driver.preferredProtocolVersion ?? 2,
+    let connection: ManagedAcpConnection | undefined
+    const result = await AcpClient.connectWithNegotiation(createTransport, {
+      preferredVersion,
       now: this.now,
-      onEvent: (event) => this.onEvent?.(sessionKey, event),
+      onEvent: (event) => {
+        if (!connection || connection.closed) return
+        this.routeConnectionEvent(connection, event)
+      },
       onPermissionRequest: this.onPermissionRequest
-        ? (req) => this.onPermissionRequest!(sessionKey, req)
+        ? (req) => {
+            if (!connection) return { outcome: { outcome: 'cancelled' } }
+            const sessionKey = this.resolveRequestSessionKey(connection, req.sessionId)
+            if (!sessionKey) return { outcome: { outcome: 'cancelled' } }
+            return this.onPermissionRequest!(sessionKey, req)
+          }
         : undefined,
       onElicitationRequest: this.onElicitationRequest
-        ? (req) => this.onElicitationRequest!(sessionKey, req)
+        ? (req) => {
+            if (!connection) return { action: 'cancel' }
+            const sessionKey = this.resolveRequestSessionKey(connection, req.sessionId)
+            if (!sessionKey) return { action: 'cancel' }
+            return this.onElicitationRequest!(sessionKey, req)
+          }
         : undefined,
       onClose: () => {
-        this.sessions.delete(sessionKey)
+        if (connection) this.handleConnectionClosed(connection)
       },
     })
+
+    if (this.disposed) {
+      result.client.close()
+      throw new JsonRpcError(-32099, 'ACP supervisor disposed')
+    }
+    if (result.client.isClosed) {
+      result.client.close()
+      throw new JsonRpcError(-32099, `ACP connection closed during initialization for ${driver.id}`)
+    }
+
+    connection = {
+      key,
+      client: result.client,
+      capabilities: result.capabilities,
+      authMethods: result.authMethods,
+      sessionKeys: new Set(),
+      driverSessionToKey: new Map(),
+      pendingEvents: new Map(),
+      registrationGrace: new Map(),
+      ignoredDriverSessions: new Set(),
+      inFlight: 0,
+      closed: false,
+      clientDisposed: false,
+    }
+    this.connections.set(key, connection)
+    return connection
+  }
+
+  private resolveRequestSessionKey(connection: ManagedAcpConnection, sessionId?: string): string | undefined {
+    const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : undefined
+    if (sid) return connection.driverSessionToKey.get(sid)
+    if (connection.sessionKeys.size === 1) {
+      return connection.sessionKeys.values().next().value
+    }
+    return undefined
+  }
+
+  private routeConnectionEvent(connection: ManagedAcpConnection, event: NormalizedSessionEvent): void {
+    const sessionId = 'sessionId' in event ? event.sessionId : undefined
+    if (sessionId) {
+      if (connection.ignoredDriverSessions.has(sessionId)) return
+      const grace = connection.registrationGrace.get(sessionId)
+      if (grace) {
+        if (grace.events.length < MAX_PENDING_EVENTS_PER_SESSION) grace.events.push(event)
+        return
+      }
+      const sessionKey = connection.driverSessionToKey.get(sessionId)
+      if (sessionKey) {
+        this.deliverSessionEvent(connection, sessionKey, event)
+        return
+      }
+      const buffered = connection.pendingEvents.get(sessionId)
+      if (buffered) {
+        if (buffered.length < MAX_PENDING_EVENTS_PER_SESSION) buffered.push(event)
+      } else if (connection.pendingEvents.size < MAX_PENDING_EVENT_SESSIONS) {
+        connection.pendingEvents.set(sessionId, [event])
+      }
+      return
+    }
+
+    // Connection-scoped events (e.g. quota updates, unknown updates without sessionId)
+    const firstKey = connection.sessionKeys.values().next().value
+    if (firstKey) this.deliverSessionEvent(connection, firstKey, event)
+  }
+
+  private deliverSessionEvent(
+    connection: ManagedAcpConnection,
+    sessionKey: string,
+    event: NormalizedSessionEvent,
+  ): void {
+    if (connection.closed) return
+    try {
+      this.onEvent?.(sessionKey, event)
+    } catch {
+      // Keep wire alive even if a subscriber throws.
+    }
   }
 
   private registerManagedSession(
@@ -344,26 +592,105 @@ export class AcpSupervisor {
     driverId: string,
     cwd: string,
     driverSessionId: string,
-    capabilities: AcpAgentCapabilities,
-    authMethods: readonly AcpAuthMethod[],
-    client: AcpClient,
+    connection: ManagedAcpConnection,
   ): ManagedAcpSession {
+    if (connection.closed || connection.client.isClosed) {
+      throw new JsonRpcError(-32099, 'ACP connection closed before session registration')
+    }
+    if (this.sessions.has(sessionKey)) {
+      throw new Error(`ACP session already open for key: ${sessionKey}`)
+    }
+    if (connection.driverSessionToKey.has(driverSessionId) || connection.registrationGrace.has(driverSessionId)) {
+      throw new JsonRpcError(-32603, `ACP engine returned duplicate sessionId: ${driverSessionId}`)
+    }
+
     const ts = this.now()
     const managed: ManagedAcpSession = {
       sessionKey,
       driverId,
       sessionId: driverSessionId,
       cwd,
-      capabilities,
-      authMethods,
+      capabilities: connection.capabilities,
+      authMethods: connection.authMethods,
       createdAtMs: ts,
       lastActivityMs: ts,
       running: false,
       queuedTurns: 0,
-      client,
+      client: connection.client,
     }
+    connection.ignoredDriverSessions.delete(driverSessionId)
+    connection.sessionKeys.add(sessionKey)
+    connection.driverSessionToKey.set(driverSessionId, sessionKey)
     this.sessions.set(sessionKey, managed)
+    this.sessionConnections.set(sessionKey, connection)
+
+    const buffered = connection.pendingEvents.get(driverSessionId) ?? []
+    connection.pendingEvents.delete(driverSessionId)
+    const grace: RegistrationGrace = { sessionKey, events: [...buffered] }
+    connection.registrationGrace.set(driverSessionId, grace)
+    queueMicrotask(() => {
+      queueMicrotask(() => {
+        if (connection.closed) return
+        const current = connection.registrationGrace.get(driverSessionId)
+        if (current !== grace) return
+        connection.registrationGrace.delete(driverSessionId)
+        for (const event of grace.events) {
+          this.deliverSessionEvent(connection, grace.sessionKey, event)
+        }
+      })
+    })
+
     return managed
+  }
+
+  private closeConnectionIfEmpty(connection: ManagedAcpConnection): void {
+    if (connection.sessionKeys.size === 0 && connection.inFlight === 0) {
+      this.closeConnection(connection)
+    }
+  }
+
+  private closeConnection(connection: ManagedAcpConnection): void {
+    this.detachConnection(connection)
+    this.disposeConnectionClient(connection)
+  }
+
+  private disposeConnectionClient(connection: ManagedAcpConnection): void {
+    if (connection.clientDisposed) return
+    connection.clientDisposed = true
+    try {
+      connection.client.close()
+    } catch {
+      // Best-effort process/transport cleanup.
+    }
+  }
+
+  private handleConnectionClosed(connection: ManagedAcpConnection): void {
+    this.detachConnection(connection)
+    this.disposeConnectionClient(connection)
+  }
+
+  private detachConnection(connection: ManagedAcpConnection): void {
+    if (this.connections.get(connection.key) === connection) {
+      this.connections.delete(connection.key)
+    }
+    connection.closed = true
+    const keys = [...connection.sessionKeys]
+    connection.sessionKeys.clear()
+    connection.driverSessionToKey.clear()
+    connection.pendingEvents.clear()
+    connection.registrationGrace.clear()
+    connection.ignoredDriverSessions.clear()
+    for (const key of keys) {
+      this.sessions.delete(key)
+      this.sessionConnections.delete(key)
+      this.abortSessionTurns(key)
+    }
+  }
+
+  private abortSessionTurns(sessionKey: string): void {
+    const controllers = this.turnControllers.get(sessionKey)
+    if (!controllers) return
+    for (const controller of [...controllers]) controller.abort()
   }
 
   async sendPrompt(
@@ -376,39 +703,81 @@ export class AcpSupervisor {
       throw new JsonRpcError(-32002, `Unknown ACP session key: ${sessionKey}`)
     }
 
-    session.queuedTurns += 1
-    session.lastActivityMs = this.now()
-    try {
-      await this.acquireTurnSlot(options.signal)
-    } finally {
-      session.queuedTurns = Math.max(0, session.queuedTurns - 1)
+    const controller = new AbortController()
+    const externalSignal = options.signal
+    const onExternalAbort = (): void => controller.abort()
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort()
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true })
     }
+    let controllers = this.turnControllers.get(sessionKey)
+    if (!controllers) {
+      controllers = new Set()
+      this.turnControllers.set(sessionKey, controllers)
+    }
+    controllers.add(controller)
 
-    session.running = true
-    session.lastActivityMs = this.now()
     try {
-      const result = await session.client.sendPrompt(session.sessionId, prompt, options)
+      session.queuedTurns += 1
       session.lastActivityMs = this.now()
-      return result
+      try {
+        await this.acquireTurnSlot(controller.signal)
+      } finally {
+        session.queuedTurns = Math.max(0, session.queuedTurns - 1)
+      }
+
+      session.running = true
+      session.lastActivityMs = this.now()
+      try {
+        const result = await session.client.sendPrompt(session.sessionId, prompt, {
+          ...options,
+          signal: controller.signal,
+        })
+        session.lastActivityMs = this.now()
+        return result
+      } finally {
+        session.running = false
+        session.lastActivityMs = this.now()
+        this.releaseTurnSlot()
+      }
     } finally {
-      session.running = false
-      session.lastActivityMs = this.now()
-      this.releaseTurnSlot()
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
+      controllers.delete(controller)
+      if (controllers.size === 0 && this.turnControllers.get(sessionKey) === controllers) {
+        this.turnControllers.delete(sessionKey)
+      }
     }
   }
 
   async closeSession(sessionKey: string): Promise<void> {
     const session = this.sessions.get(sessionKey)
     if (!session) return
+    const connection = this.sessionConnections.get(sessionKey)
     this.sessions.delete(sessionKey)
+    this.sessionConnections.delete(sessionKey)
+    if (connection) {
+      connection.sessionKeys.delete(sessionKey)
+      if (connection.driverSessionToKey.get(session.sessionId) === sessionKey) {
+        connection.driverSessionToKey.delete(session.sessionId)
+      }
+      connection.registrationGrace.delete(session.sessionId)
+      connection.pendingEvents.delete(session.sessionId)
+      connection.ignoredDriverSessions.add(session.sessionId)
+      while (connection.ignoredDriverSessions.size > MAX_IGNORED_DRIVER_SESSIONS) {
+        const oldest = connection.ignoredDriverSessions.values().next().value
+        if (oldest === undefined) break
+        connection.ignoredDriverSessions.delete(oldest)
+      }
+    }
+    this.abortSessionTurns(sessionKey)
     try {
       if (!session.client.isClosed && session.capabilities.supportsClose) {
         await session.client.closeSession(session.sessionId)
       }
     } catch {
-      // Best-effort graceful close before terminating the subprocess.
+      // Best-effort graceful close before releasing an empty connection.
     } finally {
-      session.client.close()
+      if (connection) this.closeConnectionIfEmpty(connection)
     }
   }
 
@@ -431,6 +800,7 @@ export class AcpSupervisor {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true
     while (this.turnQueue.length > 0) {
       const waiter = this.turnQueue.shift()!
       if (waiter.onAbort) waiter.signal?.removeEventListener('abort', waiter.onAbort)
@@ -438,6 +808,9 @@ export class AcpSupervisor {
     }
     const keys = [...this.sessions.keys()]
     await Promise.all(keys.map((key) => this.closeSession(key)))
+    for (const connection of [...this.connections.values()]) {
+      this.closeConnection(connection)
+    }
   }
 
   private acquireTurnSlot(signal?: AbortSignal): Promise<void> {

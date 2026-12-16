@@ -303,12 +303,12 @@ export const AGY_DRIVER: AcpEngineDriver = {
   id: 'agy',
   displayName: 'Google Antigravity',
   command: 'agy',
-  args: ['acp', '--process-per-session'],
+  args: ['acp'],
   minRecommendedVersion: '1.5.27',
   installDocsUrl: 'https://antigravity.google/docs/getting-started?tab=cli',
   installCommandHint: 'agy --version',
   maxMcpSchemaBytes: DEFAULT_AGY_MCP_SCHEMA_BUDGET_BYTES,
-  supportsProcessPerSession: true,
+  supportsSharedProcess: true,
   quotaProbeCommand: ['agy', 'usage', '--json'],
   modelsProbeCommand: ['agy', 'models'],
   parseQuotaProbeOutput: parseAgyUsageProbeOutput,
@@ -322,7 +322,6 @@ export const OPENCODE_DRIVER: AcpEngineDriver = {
   args: ['acp'],
   installDocsUrl: 'https://opencode.ai/docs/cli/acp/',
   installCommandHint: 'opencode --version',
-  supportsProcessPerSession: false,
 }
 
 export const OPENCLAW_DRIVER: AcpEngineDriver = {
@@ -332,7 +331,6 @@ export const OPENCLAW_DRIVER: AcpEngineDriver = {
   args: ['acp'],
   installDocsUrl: 'https://docs.openclaw.ai/cli/acp',
   installCommandHint: 'openclaw --version',
-  supportsProcessPerSession: false,
 }
 
 export const CODEX_ACP_DRIVER: AcpEngineDriver = {
@@ -342,7 +340,6 @@ export const CODEX_ACP_DRIVER: AcpEngineDriver = {
   args: [],
   installDocsUrl: 'https://github.com/agentclientprotocol/codex-acp',
   installCommandHint: 'codex-acp --version',
-  supportsProcessPerSession: false,
 }
 
 export const CLAUDE_ACP_DRIVER: AcpEngineDriver = {
@@ -352,7 +349,6 @@ export const CLAUDE_ACP_DRIVER: AcpEngineDriver = {
   args: [],
   installDocsUrl: 'https://github.com/agentclientprotocol/claude-agent-acp',
   installCommandHint: 'claude-agent-acp --version',
-  supportsProcessPerSession: false,
 }
 
 export const BUILTIN_ACP_DRIVERS: Readonly<Record<string, AcpEngineDriver>> = {

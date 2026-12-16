@@ -385,8 +385,19 @@ export class AcpClient {
 
     const onAbort = (): void => {
       this.cancelSession(sessionId)
+      if (isV2) {
+        if (!tracker.idleEmitted) {
+          tracker.idleEmitted = true
+          this.emit({ kind: 'state_update', sessionId, state: 'idle', stopReason: 'cancelled' })
+        }
+        tracker.v2Resolve?.({ stopReason: 'cancelled' })
+        tracker.v2Resolve = undefined
+      }
     }
-    options.signal?.addEventListener('abort', onAbort, { once: true })
+    if (options.signal) {
+      if (options.signal.aborted) onAbort()
+      else options.signal.addEventListener('abort', onAbort, { once: true })
+    }
 
     try {
       const wireParams: Record<string, unknown> = {

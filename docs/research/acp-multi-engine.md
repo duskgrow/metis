@@ -1,6 +1,6 @@
 # 多引擎 ACP 运行时与订阅额度调研
 
-本文记录截至 **2026-12-13** 对 Google Gemini 订阅政策、Agent Client Protocol（ACP v1/v2 与 Quotas RFD）的调研结论，以及 Metis 当前已落地的外部智能体引擎接入架构与真机校准基线。架构权衡依据见 [ADR 0008](../decisions/0008-multi-engine-acp-runtime.md)。
+本文记录截至 **2026-12-16** 对 Google Gemini 订阅政策、Agent Client Protocol（ACP v1/v2 与 Quotas RFD）的调研结论，以及 Metis 当前已落地的外部智能体引擎接入架构与真机校准基线。架构权衡依据见 [ADR 0008](../decisions/0008-multi-engine-acp-runtime.md)。
 
 ---
 
@@ -11,7 +11,7 @@
 | 额度池 | 适用订阅 | 底层协议 | Metis 接入形态 | 数据条款 |
 | :--- | :--- | :--- | :--- | :--- |
 | **月度 Gemini API Credits** | AI Pro（$10/月） / AI Ultra（$40–$100/月） | 标准 Gemini REST API（`GEMINI_API_KEY`） | **原生 DSH Provider**（内置 `google` 与 Gemini 4 全系模型） | Paid API 条款，不用于训练 |
-| **Antigravity 主周配额** | Free / Plus / Pro / Ultra / Gemini Enterprise | 官方 **`agy acp`**（JSON-RPC over stdio） | **Metis ACP 运行时 → `agy acp --process-per-session`** | 个人版可于设置关闭遥测；企业版默认不训练 |
+| **Antigravity 主周配额** | Free / Plus / Pro / Ultra / Gemini Enterprise | 官方 **`agy acp`**（JSON-RPC over stdio） | **Metis ACP 运行时 → `agy acp`（单进程多会话复用）** | 个人版可于设置关闭遥测；企业版默认不训练 |
 | **AI Ultra 第三方试点月额度**（至 `2027-01-09`） | 仅个人 AI Ultra（7 家白名单工具） | 白名单官方 OAuth → Interactions API | **Metis ACP 运行时 → `opencode acp` / `openclaw acp`** | Unpaid 条款，仅建议非机密个人项目 |
 
 ### 1.2 Google Antigravity 合规红线与工程边界
@@ -42,11 +42,11 @@ flowchart TD
     SRV --> SVC[MetisAcpService\n$METIS_HOME/acp-engines.json]
     SVC --> RT[packages/acp-runtime\nv1/v2 双栈 · 并发闸门 · 空闲回收 · 遥测]
 
-    RT --> AGY[agy acp --process-per-session]
+    RT --> AGY[agy acp\n单进程多会话共用]
     RT --> OTHER[opencode / openclaw / codex-acp / claude-agent-acp / 自定义命令]
 ```
 
-- **唯一隔离层（`packages/acp-runtime`）**：零额外第三方依赖实现双向 NDJSON JSON-RPC 2.0、v1/v2 宽容归一化、TTFT/工具耗时自测、`AcpSupervisor` 并发闸门（默认 3 并发 + FIFO 队列）与空闲进程回收（运行中与排队中会话不被误杀）；`scripts/verify-dsh-contract.ts` 强制禁止外部包导入 `@agentclientprotocol/*`。
+- **唯一隔离层（`packages/acp-runtime`）**：零额外第三方依赖实现双向 NDJSON JSON-RPC 2.0、v1/v2 宽容归一化、TTFT/工具耗时自测、`AcpSupervisor` 并发闸门（默认 3 并发 + FIFO 队列）与空闲进程回收（运行中与排队中会话不被误杀）；支持驱动声明的单进程多会话连接共享与按 `sessionId` 会话路由，未声明共享的引擎保持每会话独立进程；`scripts/verify-dsh-contract.ts` 强制禁止外部包导入 `@agentclientprotocol/*`。
 - **受管主机服务（`packages/agent-server/src/acp-service.ts`）**：
   - 配置持久化在 `$METIS_HOME/acp-engines.json`；未启用外部引擎时零探测、零后台进程；
   - 协议版本动态缓存：首次连接或首个会话自动试探 v2 并记住实际协商版本，后续会话直连已知版本避免重复冷启；
@@ -69,6 +69,13 @@ flowchart TD
   - 运行期间推送 `session_info_update`（自动标题）与 `available_commands_update`（含内置命令与 `~/.agents/skills/`）。
 - **无资格账号边界（`ineligible`）**：未订阅或未满足资格的账号调用 `agy acp` `session/new` 仍会返回成功，仅在 `session/prompt` 正文输出 `⚠ Verification Required`，而 `agy usage` 报 `Eligibility check failed`；Metis 连接校验与事件归一化均已显式识别 `ineligible` 状态并提供切换账号 / 官方说明 / 改用 Google API Key 三条平级恢复动作。
 - **时延与本地 MCP 基线**：`initialize` 约 `103ms`，挂载本地 stdio MCP 的 `session/new` 约 `1.35s`。
+
+### 4.1 `agy 1.5.31` 单进程多会话补充校准（2026-12-16，Linux x64）
+
+- 默认 `agy acp` 单 front 进程可在同一连接上承载多个 session：`session/new` 返回不同 `sessionId`，`session/update` 按 `sessionId` 路由，`session/list` / `session/close` 正常；默认模式不派生额外 worker。
+- 显式 `--process-per-session` 会为每个 session 另起 `antigravity acp --worker`：front 进程约 `192MB`，每个 worker 约 `255MB`，即每会话约 `450MB` RSS；默认单进程承载两个 session 合计约 `260MB` RSS。
+- 本次探针仅执行 `initialize` / `session/new` / `session/list` / `session/close`，未发送 `session/prompt`；并发回合隔离与恢复行为仍以实际对话校准为准。
+- Metis `AGY_DRIVER` 已切换为默认 `agy acp` 并启用共享连接（`supportsSharedProcess`），按兼容启动配置复用单进程，最后一个会话关闭或空闲回收时终止进程。
 
 ---
 
