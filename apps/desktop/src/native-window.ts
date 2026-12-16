@@ -82,6 +82,10 @@ export interface NativeBrowserWindowLike {
   setMenuBarVisibility?(visible: boolean): void;
   setBackgroundColor?(backgroundColor: string): void;
   setTitleBarOverlay?(options: WindowTitleBarOverlay): void;
+  isMinimized?(): boolean;
+  restore?(): void;
+  show?(): void;
+  focus?(): void;
 }
 
 export interface NativeDialogLike {

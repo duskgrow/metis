@@ -1,4 +1,5 @@
 export * from './config-store.js'
+export * from './local-persistent-probe.js'
 export * from './local-server.js'
 export * from './ssh-node.js'
 export * from './coordinator.js'

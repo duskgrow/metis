@@ -39,14 +39,17 @@ import { resolveDesktopUiMode } from './ui-mode.js'
 
 // Minimal Electron type facade so @metis/desktop compiles cleanly without requiring
 // the full Electron binary package during pure workspace builds/tests.
+interface ElectronAppLike {
+  whenReady(): Promise<void>
+  quit(): void
+  on(event: string, listener: (...args: unknown[]) => void): void
+  setName(name: string): void
+  setPath(name: string, path: string): void
+  requestSingleInstanceLock?(): boolean
+}
+
 interface ElectronModule {
-  readonly app: {
-    whenReady(): Promise<void>
-    quit(): void
-    on(event: string, listener: (...args: unknown[]) => void): void
-    setName(name: string): void
-    setPath(name: string, path: string): void
-  }
+  readonly app: ElectronAppLike
   readonly BrowserWindow: new (options: Record<string, unknown>) => NativeBrowserWindowLike
   readonly ipcMain: NativeIpcMain
   readonly shell: {
@@ -55,6 +58,61 @@ interface ElectronModule {
   }
   readonly dialog?: NativeDialogLike
   readonly nativeTheme?: NativeThemeLike
+}
+
+const SSH_TEARDOWN_WAIT_MS = 3_000
+
+/** Await a promise up to `timeoutMs`, swallowing rejections so teardown never throws. */
+export async function waitWithTimeout(
+  promise: Promise<unknown>,
+  timeoutMs: number,
+): Promise<boolean> {
+  let timedOut = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          resolve()
+        }, timeoutMs)
+      }),
+    ])
+    return !timedOut
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+/**
+ * Acquire Electron's per-userData single-instance lock (unless explicitly bypassed
+ * for multi-instance testing) and focus the existing window on `second-instance`.
+ */
+export function acquireDesktopSingleInstanceLock(
+  app: Pick<ElectronAppLike, 'requestSingleInstanceLock' | 'quit' | 'on'>,
+  getWindow: () => NativeBrowserWindowLike | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const allowMultiInstance =
+    env.METIS_DESKTOP_ALLOW_MULTI_INSTANCE === '1'
+    || env.NODE_TEST_CONTEXT !== undefined
+  if (allowMultiInstance || typeof app.requestSingleInstanceLock !== 'function') {
+    return true
+  }
+  const acquired = app.requestSingleInstanceLock()
+  if (!acquired) {
+    app.quit()
+    return false
+  }
+  app.on('second-instance', () => {
+    const win = getWindow()
+    if (!win) return
+    if (win.isMinimized?.()) win.restore?.()
+    win.show?.()
+    win.focus?.()
+  })
+  return true
 }
 
 const currentDir = dirname(fileURLToPath(import.meta.url))
@@ -80,6 +138,12 @@ export async function runDesktopApp(): Promise<void> {
   const userDataDir = process.env.METIS_DESKTOP_USER_DATA || join(metisHome, 'electron-data')
   app.setPath('userData', userDataDir)
 
+  let nativeSession: NativeWindowSession | undefined
+  if (!acquireDesktopSingleInstanceLock(app, () => nativeSession?.window, process.env)) {
+    console.log('[metis-desktop] another instance is already running for this METIS_HOME; exiting')
+    return
+  }
+
   const configStore = new DesktopConfigStore(process.env.METIS_DESKTOP_CONFIG || undefined)
   let config: DesktopConfig = configStore.loadOrInit()
 
@@ -88,12 +152,15 @@ export async function runDesktopApp(): Promise<void> {
     process.env.METIS_AUTHORIZED_DEVICES_FILE
     ?? join(metisHome, 'authorized_devices.json')
   const localDeviceStore = new AuthorizedDeviceStore(localDevicesFile)
-  localDeviceStore.addOrUpdate({
-    deviceId: config.deviceId,
-    label: config.deviceLabel,
-    publicKeyPem: config.publicKeyPem,
-    addedAt: Date.now(),
-  })
+  const ensureLocalDeviceAuthorized = (): void => {
+    localDeviceStore.addOrUpdate({
+      deviceId: config.deviceId,
+      label: config.deviceLabel,
+      publicKeyPem: config.publicKeyPem,
+      addedAt: Date.now(),
+    })
+  }
+  ensureLocalDeviceAuthorized()
 
   const localServer = new PrivateLocalServerManager({
     serverBinPath: resolveServerBinPath(),
@@ -110,7 +177,6 @@ export async function runDesktopApp(): Promise<void> {
   let hubConnected = false
   let hubError: string | undefined
   let activeNodeId: string | undefined = config.lastActiveNodeId
-  let nativeSession: NativeWindowSession | undefined
   let hubClient: MetisClientCore | undefined
   const sshConnections = new Map<string, SshNodeConnection>()
   const sshPending = new Map<string, Promise<SshNodeConnection>>()
@@ -152,6 +218,7 @@ export async function runDesktopApp(): Promise<void> {
       if (quitting || !config.enableLocalPrivate) return
       const phase = localServer.getState().phase
       if (phase === 'starting' || phase === 'ready') return
+      ensureLocalDeviceAuthorized()
       void localServer.start()
     }, delayMs)
   }
@@ -170,16 +237,27 @@ export async function runDesktopApp(): Promise<void> {
       return error ? { ...node, status: 'error', detail: error } : node
     })
 
-  const getSnapshot = (): DesktopSnapshot => ({
-    deviceId: config.deviceId,
-    deviceLabel: config.deviceLabel,
-    publicKeyPem: config.publicKeyPem,
-    hubUrl: config.hubUrl,
-    hubConnected,
-    hubError,
-    activeNodeId,
-    nodes: getNodes(),
-  })
+  const getSnapshot = (): DesktopSnapshot => {
+    const localState = localServer.getState()
+    const normalizedActiveNodeId =
+      config.enableLocalPrivate
+      && localState.phase === 'ready'
+      && localState.reusedExternal === true
+      && localState.nodeId
+      && activeNodeId === `hub:${localState.nodeId}`
+        ? 'local-private'
+        : activeNodeId
+    return {
+      deviceId: config.deviceId,
+      deviceLabel: config.deviceLabel,
+      publicKeyPem: config.publicKeyPem,
+      hubUrl: config.hubUrl,
+      hubConnected,
+      hubError,
+      activeNodeId: normalizedActiveNodeId,
+      nodes: getNodes(),
+    }
+  }
 
   const pushSnapshot = (): void => {
     nativeSession?.pushSnapshot()
@@ -263,6 +341,10 @@ export async function runDesktopApp(): Promise<void> {
         if (existing) {
           sshConnections.delete(bookmarkId)
           existing.close()
+          await waitWithTimeout(existing.exited, SSH_TEARDOWN_WAIT_MS)
+          if (quitting || sshTokens.get(bookmarkId) !== token) {
+            throw new Error('SSH connection superseded')
+          }
         }
       }
       try {
@@ -406,10 +488,12 @@ export async function runDesktopApp(): Promise<void> {
       if (!config.enableLocalPrivate) {
         return { ok: false, error: 'Local private server is disabled', code: 'LOCAL_DISABLED' }
       }
-      if (localServer.getState().phase !== 'ready') {
+      const currentState = localServer.getState()
+      if (currentState.phase !== 'ready' || currentState.reusedExternal) {
         clearLocalRestart()
         localRestartAttempt = 0
-        const started = await localServer.start()
+        ensureLocalDeviceAuthorized()
+        const started = await localServer.reconnect()
         if (started.phase !== 'ready') {
           return {
             ok: false,
@@ -480,11 +564,12 @@ export async function runDesktopApp(): Promise<void> {
       if (config.enableLocalPrivate && localServer.getState().phase === 'stopped') {
         clearLocalRestart()
         localRestartAttempt = 0
+        ensureLocalDeviceAuthorized()
         void localServer.start()
       } else if (!config.enableLocalPrivate && localServer.getState().phase !== 'stopped') {
         clearLocalRestart()
         localRestartAttempt = 0
-        localServer.stop()
+        await localServer.stopAndWait()
       }
       const needsNodeRefresh =
         'hubUrl' in patch
@@ -505,8 +590,20 @@ export async function runDesktopApp(): Promise<void> {
     console.log('[metis-local-server]', line)
   })
   localServer.on('state', (state) => {
-    console.log('[metis-desktop] local server state:', state.phase, state.originUrl ?? state.error ?? '')
-    if (state.phase === 'ready') localRestartAttempt = 0
+    console.log(
+      '[metis-desktop] local server state:',
+      state.phase,
+      state.mode ?? '',
+      state.originUrl ?? state.error ?? '',
+    )
+    if (state.phase === 'ready') {
+      localRestartAttempt = 0
+      if (state.reusedExternal && state.nodeId) {
+        const duplicateHubId = `hub:${state.nodeId}`
+        if (activeNodeId === duplicateHubId) activeNodeId = 'local-private'
+        void nativeSession?.nodeRpc?.disconnectNode(duplicateHubId)
+      }
+    }
     pushSnapshot()
     if (state.phase === 'error' && !quitting) {
       scheduleLocalServerRestart(state.error ?? 'local server exited')
@@ -514,6 +611,7 @@ export async function runDesktopApp(): Promise<void> {
   })
 
   if (config.enableLocalPrivate) {
+    ensureLocalDeviceAuthorized()
     void localServer.start()
   }
   if (config.hubUrl) {
@@ -532,6 +630,13 @@ export async function runDesktopApp(): Promise<void> {
   const pollTimer = setInterval(() => {
     if (config.hubUrl) {
       void refreshHubNodes()
+    }
+    if (
+      config.enableLocalPrivate
+      && localServer.getState().phase === 'ready'
+      && localServer.getState().reusedExternal
+    ) {
+      void localServer.checkExternalLiveness()
     }
   }, 15_000)
 

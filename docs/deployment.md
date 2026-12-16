@@ -286,3 +286,5 @@ node scripts/ssh-node.mjs --host <host> --user <user> --identity-file <path>
 启动方可通过 `--node-kind` / `--owner-device-id` 或 `METIS_NODE_KIND` / `METIS_OWNER_DEVICE_ID` 显式指定分类；未指定时 `kind` 默认为 `persistent`，节点不会自行猜测身份。
 
 默认 SSH 发现只扫描 `~/.metis/host/server.json` 与 `~/.metis/nodes/ssh-<本机 deviceId>/host/server.json`。自定义 `METIS_HOME` 的部署仍会在各自状态根写 presence，但**不在默认 SSH 自动发现范围内**；这是当前明确的边界。
+
+同机运行 Desktop 与常驻 `metis-server` 时，Desktop 启动本机节点前会先探测当前 `<METIS_HOME>/host/server.json`（校验 `pid` 存活并请求 `/metis/health`）：若检测到同一 `METIS_HOME` 下已有健康运行中的本地 `metis-server`（如 `persistent` 常驻节点），则自动复用该实例而不再拉起第二个内嵌 `private` Server，退出时也不会终止该外部实例或改动其 `server.json`；若该节点同时注册到了同一个 Hub，Desktop 会按 `nodeId` 对 Hub 节点列表去重，避免本机重复显示。仅在未检测到存活实例（或该实例已停止并触发重连）时，Desktop 才回退拉起内嵌 `private` Server。

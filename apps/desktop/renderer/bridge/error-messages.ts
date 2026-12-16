@@ -11,6 +11,10 @@ const ERROR_RULES: ReadonlyArray<{
     message: 'API Key 包含换行、空格或非法字符，请重新粘贴纯密钥文本。',
   },
   {
+    match: /session\/writer-held|already\s+owned\s+by\s+an\s+active\s+write\s+handle|SessionAlreadyOwnedError/i,
+    message: '该会话正被另一个 Metis 服务进程占用，无法同时写入；请关闭重复的本地服务实例，或从原主机窗口继续操作。',
+  },
+  {
     match: /has\s+no\s+provider\/model|no\s+provider\/model|MISSING_CREDENTIAL|api[\s_-]*key|\b401\b/i,
     message: '当前尚未配置可用模型或 API Key，请先在「设置 → 模型」中完成配置。',
   },
