@@ -38,6 +38,14 @@ const ERROR_RULES: ReadonlyArray<{
     match: /SUBAGENT_READ_ONLY|subagent sessions are read-only/i,
     message: '外部引擎子会话为只读视图，请在父会话中继续对话。',
   },
+  {
+    match: /GIT_NOT_FOUND|could not find the `git` executable/i,
+    message: '远程主机未在 PATH 中找到 git 可执行文件，请检查主机 Git 安装与环境配置。',
+  },
+  {
+    match: /GIT_DUBIOUS_OWNERSHIP|detected dubious ownership/i,
+    message: 'Git 因目录所有权校验拒绝访问该仓库，请在目标主机执行 `git config --global --add safe.directory <目录>` 后重试。',
+  },
 ]
 
 const PREFIX_PATTERNS: readonly RegExp[] = [

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertCircle, ArrowUpRight, FolderMinus } from "lucide-react";
 import { sameWorkspacePath } from "../bridge/path-utils";
+import { computeRootWorkspaceSessionStats } from "../bridge/session-tree";
 import type { HostNode, SessionItem, WorkspaceEntry } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
 
@@ -12,10 +13,6 @@ export interface WorkspaceSessionStats {
   readonly activeCount: number;
   readonly totalCount: number;
   readonly hasDraft: boolean;
-}
-
-export function isBusySessionStatus(status: SessionItem["status"]): boolean {
-  return status === "running" || status === "approval" || status === "question";
 }
 
 export function matchesWorkspaceSession(
@@ -68,21 +65,10 @@ export function computeWorkspaceSessionStats(
     readonly project?: string;
   },
 ): WorkspaceSessionStats {
-  const busySessions: SessionItem[] = [];
-  const activeIdleSessions: SessionItem[] = [];
-  let archivedCount = 0;
-
-  for (const s of sessions) {
-    if (s.isDraft) continue;
-    if (!matchesWorkspaceSession(s, hostId, target)) continue;
-    if (s.archived) {
-      archivedCount += 1;
-    } else if (isBusySessionStatus(s.status)) {
-      busySessions.push(s);
-    } else {
-      activeIdleSessions.push(s);
-    }
-  }
+  const { busySessions, activeIdleSessions, archivedCount } =
+    computeRootWorkspaceSessionStats(sessions, (s) =>
+      matchesWorkspaceSession(s, hostId, target),
+    );
 
   const hasDraft = Boolean(
     draftSession && matchesWorkspaceSession(draftSession, hostId, target),

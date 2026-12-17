@@ -817,3 +817,138 @@ test("nodesReconnect prepares the node, resets the RPC handle, and returns a fre
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("launchNativeDesktopWindow reloads a crashed renderer and suppresses stream sends until recovery", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "metis-native-renderer-crash-"));
+  try {
+    writeFileSync(join(dir, "preload-native.cjs"), "");
+    const configStore = new DesktopConfigStore(
+      join(dir, "desktop-config.json"),
+    );
+    const fakeIpc = createFakeIpcMain();
+    const wcListeners = new Map<string, Array<(...args: unknown[]) => void>>();
+    let destroyed = false;
+    let crashed = false;
+    let reloads = 0;
+    let sendCalls = 0;
+    let sendError: Error | null = null;
+    class FakeWindow implements NativeBrowserWindowLike {
+      readonly webContents = {
+        loadURL: async () => {},
+        send: () => {
+          sendCalls += 1;
+          if (sendError) throw sendError;
+        },
+        setWindowOpenHandler: () => {},
+        isDestroyed: () => destroyed,
+        isCrashed: () => crashed,
+        reload: () => {
+          reloads += 1;
+        },
+        on: (ev: string, fn: (...args: unknown[]) => void) => {
+          const list = wcListeners.get(ev) ?? [];
+          list.push(fn);
+          wcListeners.set(ev, list);
+        },
+      };
+      loadURL = async () => {};
+      loadFile = async () => {};
+      on = () => {};
+    }
+    const emitWc = (ev: string, ...args: unknown[]) => {
+      for (const fn of wcListeners.get(ev) ?? []) fn(...args);
+    };
+    const session = await launchNativeDesktopWindow({
+      BrowserWindow: FakeWindow,
+      ipcMain: fakeIpc.ipcMain,
+      shell: { openExternal: async () => {} },
+      currentDir: dir,
+      configStore,
+      getSnapshot: () => makeSnapshot(configStore),
+      refreshNodes: async () => {},
+      onConfigUpdated: async (p) => configStore.updateConfig(p as never),
+      nodeRpc: { call: async () => ({ ok: true, data: {} as never }) },
+      env: { METIS_RENDERER_DEV_URL: "http://127.0.0.1:5173" },
+      platform: "linux",
+    });
+
+    const emitZoom = () => {
+      session.nativeIpc.emitStreamEvent({
+        type: "view.zoom",
+        timestamp: Date.now(),
+        payload: { zoomFactor: 1.2 },
+      });
+      session.nativeIpc.flushStream();
+    };
+
+    emitZoom();
+    assert.equal(sendCalls, 1);
+
+    crashed = true;
+    emitWc("render-process-gone", {}, { reason: "oom" });
+    assert.equal(reloads, 1);
+    emitZoom();
+    assert.equal(sendCalls, 1);
+
+    crashed = false;
+    emitWc("did-finish-load");
+    emitZoom();
+    assert.equal(sendCalls, 2);
+
+    sendError = new Error("Render frame was disposed");
+    emitZoom();
+    assert.equal(sendCalls, 3);
+    sendError = null;
+    emitZoom();
+    assert.equal(sendCalls, 3);
+
+    emitWc("did-finish-load");
+    emitZoom();
+    assert.equal(sendCalls, 4);
+
+    destroyed = true;
+    emitZoom();
+    assert.equal(sendCalls, 4);
+    session.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("registerNativeIpc swallows stream batch send failures without killing the coalescer", () => {
+  const dir = mkdtempSync(join(tmpdir(), "metis-native-send-fail-"));
+  try {
+    const configStore = new DesktopConfigStore(
+      join(dir, "desktop-config.json"),
+    );
+    const fakeIpc = createFakeIpcMain();
+    let attempts = 0;
+    const handle = registerNativeIpc({
+      ipcMain: fakeIpc.ipcMain,
+      configStore,
+      getSnapshot: () => makeSnapshot(configStore),
+      refreshNodes: async () => {},
+      sendStreamBatch: () => {
+        attempts += 1;
+        throw new Error("Render frame was disposed");
+      },
+    });
+    handle.emitStreamEvent({
+      type: "view.zoom",
+      timestamp: Date.now(),
+      payload: { zoomFactor: 1.1 },
+    });
+    assert.doesNotThrow(() => handle.flushStream());
+    assert.equal(attempts, 1);
+    handle.emitStreamEvent({
+      type: "view.zoom",
+      timestamp: Date.now(),
+      payload: { zoomFactor: 1.2 },
+    });
+    assert.doesNotThrow(() => handle.flushStream());
+    assert.equal(attempts, 2);
+    handle.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -34,7 +34,7 @@ const {
   normalizeChatHistory,
   normalizeWireEventMessage,
 } = await import("../renderer/bridge/dsh-event-normalizers.ts");
-const { applyElectronStreamBatch } =
+const { applyElectronStreamBatch, mergeSnapshotMessages } =
   await import("../renderer/bridge/electron-stream.ts");
 const { formatTokenCount } =
   await import("../renderer/bridge/dsh-telemetry.ts");
@@ -1776,4 +1776,120 @@ test("session auto-title syncs from snapshot projections/records, session/title 
   );
   assert.equal(c2, true);
   assert.equal(state.sessions[0]?.title, "投影增量标题");
+});
+
+test("mergeSnapshotMessages preserves earlier turns when DSH snapshot delivers a trailing window and excludes non-append compaction surfaceOp events", () => {
+  const prev: MessageItem[] = [
+    { id: "msg-1", seq: 1, role: "user", content: "Turn 1 prompt", timestamp: "10:00" },
+    { id: "msg-2", seq: 2, role: "assistant", content: "Turn 1 answer", timestamp: "10:01" },
+    { id: "msg-10", seq: 10, role: "user", content: "Turn 2 prompt", timestamp: "10:05" },
+    { id: "u-999", seq: 11, role: "user", content: "Pending optimistic prompt", timestamp: "10:06" },
+  ];
+  const tailWindow: MessageItem[] = [
+    { id: "msg-10", seq: 10, role: "user", content: "Turn 2 prompt", timestamp: "10:05" },
+    { id: "msg-11", seq: 11, role: "assistant", content: "Turn 2 answer", timestamp: "10:06" },
+  ];
+  const merged = mergeSnapshotMessages(prev, tailWindow);
+  assert.deepEqual(
+    merged.map((m) => m.id),
+    ["msg-1", "msg-2", "msg-10", "msg-11", "u-999"],
+  );
+
+  // Non-append compaction replacement events must be skipped from human transcript
+  const compacted = normalizeWireEventMessage({
+    seq: 20,
+    type: "assistant/message",
+    surfaceOp: "replace",
+    data: {
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "Compacted summary blob" }],
+      },
+    },
+  });
+  assert.equal(compacted, null);
+
+  const appended = normalizeWireEventMessage({
+    seq: 21,
+    type: "assistant/message",
+    surfaceOp: "append",
+    data: {
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "Real reply" }],
+      },
+    },
+  });
+  assert.equal(appended?.content, "Real reply");
+});
+
+test("mergeSnapshotMessages matches only new authoritative messages and deduplicates attachment-only optimistic prompts", () => {
+  // Repeated prompt text must not consume an older authoritative message that already existed.
+  const prevRepeated: MessageItem[] = [
+    { id: "msg-1", seq: 1, role: "user", content: "继续", timestamp: "10:00" },
+    { id: "msg-2", seq: 2, role: "assistant", content: "done", timestamp: "10:01" },
+    { id: "u-old", seq: 3, role: "user", content: "继续", timestamp: "10:02" },
+  ];
+  const upcomingRepeated: MessageItem[] = [
+    { id: "msg-1", seq: 1, role: "user", content: "继续", timestamp: "10:00" },
+    { id: "msg-2", seq: 2, role: "assistant", content: "done", timestamp: "10:01" },
+    { id: "msg-3", seq: 3, role: "user", content: "继续", timestamp: "10:02" },
+  ];
+  const matched = mergeSnapshotMessages(prevRepeated, upcomingRepeated);
+  assert.deepEqual(
+    matched.map((m) => m.id),
+    ["msg-1", "msg-2", "msg-3"],
+  );
+  assert.equal(matched[2]?.renderKey, "u-old");
+
+  // When the authoritative echo has not arrived yet, keep the optimistic message instead of dropping it.
+  const notYetEchoed = mergeSnapshotMessages(prevRepeated, [
+    { id: "msg-1", seq: 1, role: "user", content: "继续", timestamp: "10:00" },
+    { id: "msg-2", seq: 2, role: "assistant", content: "done", timestamp: "10:01" },
+  ]);
+  assert.deepEqual(
+    notYetEchoed.map((m) => m.id),
+    ["msg-1", "msg-2", "u-old"],
+  );
+
+  // Attachment-only optimistic prompt (empty clean text) matches the authoritative attachment message.
+  const attachment = {
+    id: "att-user",
+    kind: "file" as const,
+    label: "main.ts",
+    filePath: "src/main.ts",
+  };
+  const prevAttachments: MessageItem[] = [
+    { id: "msg-1", seq: 1, role: "user", content: "first", timestamp: "10:00" },
+    { id: "msg-2", seq: 2, role: "assistant", content: "ok", timestamp: "10:01" },
+    {
+      id: "u-att",
+      seq: 3,
+      role: "user",
+      content: "",
+      attachments: [attachment],
+      timestamp: "10:02",
+    },
+  ];
+  const nextAttachments: MessageItem[] = [
+    { id: "msg-1", seq: 1, role: "user", content: "first", timestamp: "10:00" },
+    { id: "msg-2", seq: 2, role: "assistant", content: "ok", timestamp: "10:01" },
+    {
+      id: "msg-3",
+      seq: 3,
+      role: "user",
+      content: "",
+      attachments: [{ ...attachment, id: "att-server" }],
+      timestamp: "10:02",
+    },
+  ];
+  const mergedAttachment = mergeSnapshotMessages(
+    prevAttachments,
+    nextAttachments,
+  );
+  assert.deepEqual(
+    mergedAttachment.map((m) => m.id),
+    ["msg-1", "msg-2", "msg-3"],
+  );
+  assert.equal(mergedAttachment[2]?.renderKey, "u-att");
 });

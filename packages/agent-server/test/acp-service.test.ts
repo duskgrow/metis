@@ -6,7 +6,14 @@ import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
 import type { ManagedChildProcess } from '@metis/acp-runtime'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
-import { ACP_ROUTES, MetisAcpService, createAcpFetchHandler } from '../src/acp-service.ts'
+import {
+  ACP_ROUTES,
+  MetisAcpService,
+  coalesceSessionEvents,
+  createAcpFetchHandler,
+} from '../src/acp-service.ts'
+import { resolveHostConfigOptionId } from '../src/engine-contract.ts'
+import { mergePathEntries } from '../src/host-runtime-env.ts'
 
 function createFakeAcpChild(options: { readonly onResume?: () => void } = {}): ManagedChildProcess {
   const clientToAgent = new PassThrough()
@@ -278,18 +285,19 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
     })
 
     try {
+      const expectedPath = mergePathEntries(userPath, process.env.PATH)
       const engines = await service.listEngines({ probe: true })
       const agy = engines.find((e) => e.id === 'agy')
       assert.equal(agy?.status, 'installed')
       assert.equal(agy?.version, '1.5.30')
       assert.equal(execPaths.length > 0, true)
-      assert.equal(execPaths.every((p) => p === userPath), true)
+      assert.equal(execPaths.every((p) => p === expectedPath), true)
 
       await service.connectEngine('agy')
-      assert.deepEqual(probePaths, [userPath])
+      assert.deepEqual(probePaths, [expectedPath])
 
       await service.createSession({ driverId: 'agy', cwd: dir })
-      assert.deepEqual(spawnPaths, [userPath])
+      assert.deepEqual(spawnPaths, [expectedPath])
       assert.equal(resolverCalls, 1)
     } finally {
       await service.dispose()
@@ -1601,6 +1609,210 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
       assert.equal(ev2.engine?.quota?.pools[0]?.state, 'exhausted')
     } finally {
       await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('resolves canonical config aliases without rewriting model, mode, or unknown ids to effort', () => {
+    const options = [
+      { id: 'reasoning_effort', category: 'thought_level', currentValue: 'medium' },
+      { id: 'permission_mode', category: 'mode', currentValue: 'default' },
+      { id: 'model_id', category: 'model', currentValue: 'default' },
+    ]
+    assert.equal(
+      resolveHostConfigOptionId(options, 'thought_level', ['thought_level', 'reasoning_effort']),
+      'reasoning_effort',
+    )
+    assert.equal(
+      resolveHostConfigOptionId(options, 'model', ['thought_level', 'reasoning_effort']),
+      'model_id',
+    )
+    assert.equal(
+      resolveHostConfigOptionId(options, 'mode', ['thought_level', 'reasoning_effort']),
+      'permission_mode',
+    )
+    assert.equal(
+      resolveHostConfigOptionId(options, 'custom_option', ['thought_level', 'reasoning_effort']),
+      'custom_option',
+    )
+  })
+
+  it('coalesces >2000 streaming token chunks across turns, preserves turn 1 across reload, and signals resetRequired on regressed sinceSeq', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-coalesce-'))
+    const createChunkyChild = (): ManagedChildProcess => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      const send = (frame: Record<string, unknown>) => {
+        agentToClient.write(JSON.stringify(frame) + '\n')
+      }
+      let buf = ''
+      let turnIndex = 0
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (line) {
+            const msg = JSON.parse(line) as Record<string, unknown>
+            if (msg.method === 'initialize') {
+              send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+            } else if (msg.method === 'session/new') {
+              send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  sessionId: 'drv-chunky-1',
+                  configOptions: [
+                    {
+                      id: 'reasoning_effort',
+                      category: 'thought_level',
+                      currentValue: 'medium',
+                      options: [
+                        { value: 'low', name: 'Low' },
+                        { value: 'medium', name: 'Medium' },
+                        { value: 'high', name: 'High' },
+                      ],
+                    },
+                  ],
+                },
+              })
+            } else if (msg.method === 'session/set_config_option') {
+              const p = msg.params as { configId: string; value: string }
+              send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  configOptions: [
+                    {
+                      id: p.configId,
+                      category: 'thought_level',
+                      currentValue: p.value,
+                    },
+                  ],
+                },
+              })
+            } else if (msg.method === 'session/prompt') {
+              turnIndex += 1
+              const sid = (msg.params as { sessionId: string }).sessionId
+              // Emit 1,200 tiny token chunks per turn (2,400+ raw chunks over 2 turns)
+              for (let i = 0; i < 1_200; i += 1) {
+                send({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: sid,
+                    update: {
+                      sessionUpdate: 'agent_message_chunk',
+                      content: { type: 'text', text: i === 0 ? `T${turnIndex}:` : 'x' },
+                    },
+                  },
+                })
+              }
+              send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+            }
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      return {
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        kill: () => {
+          agentToClient.end()
+          clientToAgent.end()
+          return true
+        },
+      }
+    }
+
+    const service1 = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      spawnImpl: createChunkyChild,
+    })
+
+    try {
+      const created = await service1.createSession({ driverId: 'agy', cwd: dir })
+
+      // Verify logical configId resolution ('thought_level' -> 'reasoning_effort')
+      assert.equal(
+        resolveHostConfigOptionId(
+          [
+            { id: 'reasoning_effort', category: 'thought_level', currentValue: 'medium' },
+            { id: 'model_id', category: 'model', currentValue: 'default' },
+          ],
+          'thought_level',
+        ),
+        'reasoning_effort',
+      )
+      const cfgAfter = await service1.setConfigOption({
+        sessionId: created.sessionId,
+        configId: 'thought_level',
+        value: 'high',
+      })
+      assert.equal(cfgAfter[0]?.id, 'reasoning_effort')
+      assert.equal(cfgAfter[0]?.currentValue, 'high')
+
+      await service1.sendPrompt({ sessionId: created.sessionId, text: 'FIRST_TURN_PROMPT' })
+      await service1.sendPrompt({ sessionId: created.sessionId, text: 'SECOND_TURN_PROMPT' })
+
+      // Coalesced history collapses 2,400+ raw token chunks into a tiny handful of envelopes
+      const full1 = service1.getSessionEvents(created.sessionId, 0)
+      assert.ok(full1.events.length < 30, `expected coalesced events < 30, got ${full1.events.length}`)
+      const userTexts1 = full1.events
+        .filter((e) => e.event.kind === 'message_chunk' && e.event.role === 'user')
+        .map((e) => (e.event.kind === 'message_chunk' ? e.event.text : ''))
+      assert.deepEqual(userTexts1, ['FIRST_TURN_PROMPT', 'SECOND_TURN_PROMPT'])
+      const assistantTexts1 = full1.events
+        .filter((e) => e.event.kind === 'message_chunk' && e.event.role === 'assistant')
+        .map((e) => (e.event.kind === 'message_chunk' ? e.event.text : ''))
+      assert.equal(assistantTexts1.length, 2)
+      assert.ok(assistantTexts1[0]?.startsWith('T1:') && assistantTexts1[0].length === 3 + 1199)
+      assert.ok(assistantTexts1[1]?.startsWith('T2:') && assistantTexts1[1].length === 3 + 1199)
+
+      // Regressed cursor (client sinceSeq > server lastSeq) triggers resetRequired: true with full coalesced replay
+      const regressed = service1.getSessionEvents(created.sessionId, full1.session.lastSeq + 500)
+      assert.equal(regressed.resetRequired, true)
+      assert.equal(regressed.events.length, full1.events.length)
+
+      await service1.dispose()
+
+      // Reload from disk: Turn 1 and Turn 2 are BOTH intact without truncation
+      const service2 = new MetisAcpService({
+        configFile: join(dir, 'acp-engines.json'),
+        spawnImpl: createChunkyChild,
+      })
+      try {
+        const reloaded = service2.getSessionEvents(created.sessionId, 0)
+        const reloadedUsers = reloaded.events
+          .filter((e) => e.event.kind === 'message_chunk' && e.event.role === 'user')
+          .map((e) => (e.event.kind === 'message_chunk' ? e.event.text : ''))
+        assert.deepEqual(reloadedUsers, ['FIRST_TURN_PROMPT', 'SECOND_TURN_PROMPT'])
+        assert.equal(
+          coalesceSessionEvents(reloaded.events).length,
+          reloaded.events.length,
+        )
+        const firstAssistantSeq = reloaded.events.find(
+          (e) => e.event.kind === 'message_chunk' && e.event.role === 'assistant',
+        )?.seq
+        assert.ok(firstAssistantSeq !== undefined && firstAssistantSeq > 2)
+        const staleCursor = service2.getSessionEvents(
+          created.sessionId,
+          firstAssistantSeq - 1,
+        )
+        assert.equal(staleCursor.resetRequired, true)
+        assert.equal(staleCursor.events.length, reloaded.events.length)
+        const caughtUp = service2.getSessionEvents(
+          created.sessionId,
+          reloaded.session.lastSeq,
+        )
+        assert.equal(caughtUp.resetRequired, undefined)
+        assert.equal(caughtUp.events.length, 0)
+      } finally {
+        await service2.dispose()
+      }
+    } finally {
+      await service1.dispose()
       safeRemoveTree(dir)
     }
   })

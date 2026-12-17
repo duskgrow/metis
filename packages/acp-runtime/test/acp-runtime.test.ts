@@ -1464,3 +1464,16 @@ describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
     }
   })
 })
+
+describe('packages/acp-runtime vendor plugin triggers', () => {
+  it('AGY vendor plugin keeps originChildDriverSessionId and manage_subagents triggers', () => {
+    const trigger = AGY_DRIVER.vendorPlugin?.isSubagentTriggerTool
+    assert.ok(trigger)
+    assert.equal(trigger({ originChildDriverSessionId: 'child-1' }), true)
+    assert.equal(trigger({ name: 'manage_subagents' }), true)
+    assert.equal(trigger({ name: 'agy:manage_subagents' }), true)
+    assert.equal(trigger({ name: 'spawn_agent' }), true)
+    assert.equal(trigger({ isSubagentTool: true }), true)
+    assert.equal(trigger({ name: 'read_file', title: 'Read file' }), false)
+  })
+})

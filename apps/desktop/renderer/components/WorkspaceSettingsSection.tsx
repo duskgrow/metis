@@ -21,12 +21,13 @@ import {
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
 import {
-  normalizeWorkspacePath,
   openLocalDirectory,
   pathBaseName,
   sameWorkspacePath,
   workspaceGitKey,
+  workspacePathKey,
 } from "../bridge/path-utils";
+import { computeRootWorkspaceSessionStats } from "../bridge/session-tree";
 import { writeClipboardText } from "../bridge/snapshot-utils";
 import type {
   DesktopSnapshot,
@@ -41,7 +42,6 @@ import type {
 import { RemoteDirModal } from "./RemoteDirModal";
 import {
   computeWorkspaceSessionStats,
-  isBusySessionStatus,
   WorkspaceRemoveConfirmModal,
   type WorkspaceRemoveModalState,
   type WorkspaceSessionStats,
@@ -187,26 +187,24 @@ function computeWorktreeSessionStats(
   hostId: string,
   worktreePath: string,
 ): WorktreeSessionStats {
-  const normalizedTarget = normalizeWorkspacePath(worktreePath);
-  const busySessions: SessionItem[] = [];
-  const activeIdleSessions: SessionItem[] = [];
-  let archivedCount = 0;
-
-  if (normalizedTarget) {
-    for (const s of sessions) {
-      if (s.isDraft) continue;
-      if (s.hostId !== hostId || !s.cwd) continue;
-      if (!sameWorkspacePath(s.cwd, worktreePath)) continue;
-      if (s.archived) {
-        archivedCount += 1;
-      } else if (isBusySessionStatus(s.status)) {
-        busySessions.push(s);
-      } else {
-        activeIdleSessions.push(s);
-      }
-    }
+  const targetKey = workspacePathKey(worktreePath);
+  if (!targetKey) {
+    return {
+      busySessions: [],
+      activeIdleSessions: [],
+      archivedCount: 0,
+      activeCount: 0,
+    };
   }
-
+  const { busySessions, activeIdleSessions, archivedCount } =
+    computeRootWorkspaceSessionStats(
+      sessions,
+      (s) =>
+        !s.isDraft &&
+        s.hostId === hostId &&
+        Boolean(s.cwd) &&
+        workspacePathKey(s.cwd) === targetKey,
+    );
   return {
     busySessions,
     activeIdleSessions,
@@ -541,7 +539,7 @@ export function WorkspaceSettingsSection({
 
         if (worktreesResult) {
           for (const wt of worktreesResult.worktrees) {
-            const normWt = normalizeWorkspacePath(wt.path);
+            const normWt = workspacePathKey(wt.path);
             if (!normWt || seenWt.has(normWt)) continue;
             seenWt.add(normWt);
 
@@ -615,7 +613,7 @@ export function WorkspaceSettingsSection({
               : {}),
           };
           wtRows.push({
-            key: `${host.id}::${normalizeWorkspacePath(entry.cwd)}`,
+            key: `${host.id}::${workspacePathKey(entry.cwd)}`,
             host,
             parentEntry: entry,
             repoRoot: entry.cwd,
@@ -723,7 +721,7 @@ export function WorkspaceSettingsSection({
       if (card.host.status !== "online") continue;
       const root = card.worktreesResult?.managedRoot?.trim();
       if (!root) continue;
-      const norm = normalizeWorkspacePath(root);
+      const norm = workspacePathKey(root);
       if (!norm || seen.has(norm)) continue;
       seen.add(norm);
       roots.push(root);

@@ -1,6 +1,8 @@
 import type { MetisNodeHandle, MetisRemoteStream } from '@metis/dsh-adapter'
 import type { IpcResult, StreamEvent, SubagentSessionRef } from './ipc-contract.js'
 
+export const DEFAULT_FOLLOW_MAX_MESSAGES = 2000
+
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
 
@@ -168,7 +170,12 @@ export class NodeStreamManager {
     // sessions just for viewing; write/interactive RPCs (prompt, selectModel, rename,
     // updateQueue, terminal, userQuestions) activate the session on demand via resolveAgent().
     const stream = handle.openStream('session', 'follow', [
-      { address, activate: false, assistantStream: true },
+      {
+        address,
+        activate: false,
+        assistantStream: true,
+        maxMessages: DEFAULT_FOLLOW_MAX_MESSAGES,
+      },
     ])
     this.sessionFollows.set(sessionId, stream)
     void this.pumpSessionFollow(sessionId, stream)

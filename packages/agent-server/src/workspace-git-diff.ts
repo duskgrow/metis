@@ -1,8 +1,22 @@
 import { execFile } from 'node:child_process'
-import { lstat, readFile, stat } from 'node:fs/promises'
+import { lstat, readFile, realpath, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
+import { expandHostCwd, resolveHostCommandEnv } from './host-runtime-env.ts'
+import { probeWorkspaceGitHead } from './workspace-git.ts'
 
 export const WORKSPACE_DIFF_PATH = '/api/metis/workspace-diff'
+
+export class WorkspaceDiffError extends Error {
+  readonly status: number
+  readonly code: string
+
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.name = 'WorkspaceDiffError'
+    this.status = status
+    this.code = code
+  }
+}
 
 const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 const DEFAULT_MAX_FILES = 60
@@ -42,6 +56,19 @@ export interface WorkingTreeDiffWireResponse {
   files: WorkingTreeDiffFile[]
 }
 
+export interface DiffGitExecResult {
+  readonly ok: boolean
+  readonly stdout: string
+  readonly stderr: string
+  readonly code?: string | number
+}
+
+export type DiffGitCommandRunner = (
+  cwd: string,
+  args: readonly string[],
+  timeoutMs: number,
+) => Promise<DiffGitExecResult>
+
 export interface ComputeWorkspaceGitDiffOptions {
   readonly pathFilter?: string
   readonly oldPathFilter?: string
@@ -49,19 +76,31 @@ export interface ComputeWorkspaceGitDiffOptions {
   readonly maxFiles?: number
   readonly maxFileBytes?: number
   readonly timeoutMs?: number
+  readonly env?: NodeJS.ProcessEnv
+  readonly userShellPathResolver?: () => Promise<string | undefined>
+  readonly runGit?: DiffGitCommandRunner
 }
 
-interface ExecGitResult {
-  readonly ok: boolean
-  readonly stdout: string
-  readonly code?: string | number
-}
-
-function runGit(
+async function defaultRunDiffGit(
   cwd: string,
   args: readonly string[],
   timeoutMs: number,
-): Promise<ExecGitResult> {
+  envOptions?: {
+    readonly baseEnv?: NodeJS.ProcessEnv
+    readonly userShellPathResolver?: () => Promise<string | undefined>
+  },
+): Promise<DiffGitExecResult> {
+  const env = await resolveHostCommandEnv({
+    baseEnv: envOptions?.baseEnv,
+    userShellPathResolver: envOptions?.userShellPathResolver,
+    extraEnv: {
+      LC_MESSAGES: 'C',
+      LANGUAGE: 'C',
+      LANG: 'C',
+      GIT_TERMINAL_PROMPT: '0',
+    },
+    deleteKeys: ['LC_ALL'],
+  })
   return new Promise((resolvePromise) => {
     execFile(
       'git',
@@ -72,14 +111,22 @@ function runGit(
         maxBuffer: GIT_MAX_BUFFER_BYTES,
         timeout: timeoutMs,
         windowsHide: true,
+        env,
       },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
+        const out = typeof stdout === 'string' ? stdout : ''
+        const err = typeof stderr === 'string' ? stderr : ''
         if (error) {
           const code = (error as NodeJS.ErrnoException).code
-          resolvePromise({ ok: false, stdout: typeof stdout === 'string' ? stdout : '', code })
+          resolvePromise({
+            ok: false,
+            stdout: out,
+            stderr: err || error.message,
+            code,
+          })
           return
         }
-        resolvePromise({ ok: true, stdout })
+        resolvePromise({ ok: true, stdout: out, stderr: err })
       },
     )
   })
@@ -601,14 +648,54 @@ export async function computeWorkspaceGitDiff(
   cwd: string,
   opts: ComputeWorkspaceGitDiffOptions = {},
 ): Promise<WorkingTreeDiffWireResponse> {
+  const expandedCwd = expandHostCwd(cwd, opts.env)
   const maxFiles = opts.maxFiles !== undefined && opts.maxFiles > 0 ? opts.maxFiles : DEFAULT_MAX_FILES
   const maxFileBytes =
     opts.maxFileBytes !== undefined && opts.maxFileBytes > 0 ? opts.maxFileBytes : DEFAULT_MAX_FILE_BYTES
   const timeoutMs = opts.timeoutMs !== undefined && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TIMEOUT_MS
   const summaryOnly = Boolean(opts.summaryOnly)
+  const runGit: DiffGitCommandRunner =
+    opts.runGit ??
+    ((dir, args, tMs) =>
+      defaultRunDiffGit(dir, args, tMs, {
+        baseEnv: opts.env,
+        userShellPathResolver: opts.userShellPathResolver,
+      }))
 
-  const revParse = await runGit(cwd, ['rev-parse', '--is-inside-work-tree', '--show-toplevel'], timeoutMs)
+  const revParse = await runGit(expandedCwd, ['rev-parse', '--is-inside-work-tree', '--show-toplevel'], timeoutMs)
   if (!revParse.ok) {
+    if (revParse.code === 'ENOENT') {
+      const cwdExists = await stat(expandedCwd)
+        .then((info) => info.isDirectory())
+        .catch(() => false)
+      if (!cwdExists) {
+        return { scope: 'working-tree', isGitRepo: false, total: 0, added: 0, deleted: 0, files: [] }
+      }
+      throw new WorkspaceDiffError(
+        503,
+        'GIT_NOT_FOUND',
+        'Host could not find the `git` executable in PATH; ensure Git is installed and available on the remote host.',
+      )
+    }
+    if (/detected dubious ownership|safe\.directory/iu.test(revParse.stderr)) {
+      throw new WorkspaceDiffError(
+        403,
+        'GIT_DUBIOUS_OWNERSHIP',
+        revParse.stderr.trim() ||
+          `Git rejected repository at ${expandedCwd} due to dubious ownership (configure git safe.directory on the host).`,
+      )
+    }
+    if (/not a git repository/iu.test(revParse.stderr)) {
+      return { scope: 'working-tree', isGitRepo: false, total: 0, added: 0, deleted: 0, files: [] }
+    }
+    const headProbe = await probeWorkspaceGitHead(expandedCwd).catch(() => undefined)
+    if (headProbe?.isGitRepo) {
+      throw new WorkspaceDiffError(
+        500,
+        'GIT_EXEC_FAILED',
+        revParse.stderr.trim() || `git rev-parse failed in repository ${expandedCwd}`,
+      )
+    }
     return { scope: 'working-tree', isGitRepo: false, total: 0, added: 0, deleted: 0, files: [] }
   }
   const revLines = revParse.stdout
@@ -619,6 +706,10 @@ export async function computeWorkspaceGitDiff(
     return { scope: 'working-tree', isGitRepo: false, total: 0, added: 0, deleted: 0, files: [] }
   }
   const topLevel = resolve(revLines[1])
+  const [realTopLevel, realCwd] = await Promise.all([
+    realpath(topLevel).catch(() => topLevel),
+    realpath(expandedCwd).catch(() => resolve(expandedCwd)),
+  ])
 
   const headRes = await runGit(topLevel, ['rev-parse', '--short', 'HEAD'], timeoutMs)
   const baseSha = headRes.ok && headRes.stdout.trim().length > 0 ? headRes.stdout.trim() : undefined
@@ -626,7 +717,7 @@ export async function computeWorkspaceGitDiff(
 
   const normalizedFilter = normalizePathFilter(opts.pathFilter)
   const normalizedOldFilter = normalizePathFilter(opts.oldPathFilter)
-  const subDir = relative(topLevel, resolve(cwd)).replaceAll('\\', '/')
+  const subDir = relative(realTopLevel, realCwd).replaceAll('\\', '/')
   const expandSpecs = (rel: string): string[] => {
     const out = [rel]
     if (subDir && !subDir.startsWith('..') && !rel.startsWith(`${subDir}/`) && rel !== subDir) {
@@ -648,7 +739,7 @@ export async function computeWorkspaceGitDiff(
 
   let truncated = false
   let trackedFiles: WorkingTreeDiffFile[]
-  let untrackedRes: ExecGitResult
+  let untrackedRes: DiffGitExecResult
 
   if (summaryOnly) {
     const [numstatRes, nameStatusRes, lsRes] = await Promise.all([
@@ -770,13 +861,14 @@ export function createWorkspaceDiffFetchHandler(
     }
 
     const url = new URL(request.url)
-    const rawCwd = url.searchParams.get('cwd')?.trim()
-    if (!rawCwd) {
+    const rawCwdParam = url.searchParams.get('cwd')?.trim()
+    if (!rawCwdParam) {
       return Response.json(
         { ok: false, error: 'missing-cwd' },
         { status: 400, headers: { 'cache-control': 'no-store' } },
       )
     }
+    const rawCwd = expandHostCwd(rawCwdParam)
     if (rawCwd.includes('\0') || !isAbsolute(rawCwd)) {
       return Response.json(
         { ok: false, error: 'invalid-cwd' },
@@ -818,14 +910,28 @@ export function createWorkspaceDiffFetchHandler(
     const rawSummary = url.searchParams.get('summary')?.trim().toLowerCase()
     const summaryOnly = rawSummary === '1' || rawSummary === 'true'
 
-    const payload = await computeDiff(rawCwd, {
-      ...(rawPathFilter ? { pathFilter: rawPathFilter } : {}),
-      ...(rawOldPathFilter ? { oldPathFilter: rawOldPathFilter } : {}),
-      ...(summaryOnly ? { summaryOnly: true } : {}),
-    })
-    return Response.json(payload, {
-      status: 200,
-      headers: { 'cache-control': 'no-store' },
-    })
+    try {
+      const payload = await computeDiff(rawCwd, {
+        ...(rawPathFilter ? { pathFilter: rawPathFilter } : {}),
+        ...(rawOldPathFilter ? { oldPathFilter: rawOldPathFilter } : {}),
+        ...(summaryOnly ? { summaryOnly: true } : {}),
+      })
+      return Response.json(payload, {
+        status: 200,
+        headers: { 'cache-control': 'no-store' },
+      })
+    } catch (error) {
+      if (error instanceof WorkspaceDiffError) {
+        return Response.json(
+          { ok: false, code: error.code, error: error.message },
+          { status: error.status, headers: { 'cache-control': 'no-store' } },
+        )
+      }
+      const message = error instanceof Error ? error.message : String(error)
+      return Response.json(
+        { ok: false, code: 'INTERNAL_ERROR', error: message },
+        { status: 500, headers: { 'cache-control': 'no-store' } },
+      )
+    }
   }
 }

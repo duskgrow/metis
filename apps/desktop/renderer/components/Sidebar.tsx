@@ -63,6 +63,12 @@ import {
   type SpacePeekPressState,
 } from "../keyboard/registry";
 import type { CommandDefinition } from "../keyboard/types";
+import {
+  filterTopLevelArchivedSessions,
+  hasArchivedAncestor,
+  isAttachedSubagent,
+  isSubtreeBusy,
+} from "../bridge/session-tree";
 import { ArchiveConfirmModal } from "./ArchiveConfirmModal";
 import { HostScopeHeader } from "./HostScopeHeader";
 import {
@@ -1682,7 +1688,10 @@ export function Sidebar({
   );
 
   const scopedActiveSessions = useMemo(
-    () => scopedSessions.filter((s) => !s.archived),
+    () =>
+      scopedSessions.filter(
+        (s) => !s.archived && !hasArchivedAncestor(scopedSessions, s.id),
+      ),
     [scopedSessions],
   );
 
@@ -1701,8 +1710,8 @@ export function Sidebar({
 
   const archivedSessions = useMemo(() => {
     const q = filterText.trim().toLowerCase();
-    return scopedSessions.filter(
-      (s) => s.archived && matchesSessionQuery(s, q),
+    return filterTopLevelArchivedSessions(scopedSessions).entries.filter((s) =>
+      matchesSessionQuery(s, q),
     );
   }, [scopedSessions, filterText]);
 
@@ -1746,9 +1755,9 @@ export function Sidebar({
   );
   const totalArchivedCount = useMemo(
     () =>
-      snapshot.sessions.filter(
-        (s) => s.archived && !hiddenHostSet.has(s.hostId),
-      ).length,
+      filterTopLevelArchivedSessions(
+        snapshot.sessions.filter((s) => !hiddenHostSet.has(s.hostId)),
+      ).entries.length,
     [snapshot.sessions, hiddenHostSet],
   );
   const visibleNonArchivedCount = useMemo(
@@ -2201,12 +2210,7 @@ export function Sidebar({
 
   const runArchive = useCallback(
     async (s: SessionItem, force = false) => {
-      if (
-        (s.status === "running" ||
-          s.status === "approval" ||
-          s.status === "question") &&
-        !force
-      ) {
+      if (!force && isSubtreeBusy(snapshot.sessions, s.id)) {
         setArchiveConfirm(s);
         return;
       }
@@ -2221,7 +2225,7 @@ export function Sidebar({
       }
       if (res.ok) setWorkspaceToast(null);
     },
-    [bridge],
+    [bridge, snapshot.sessions],
   );
 
   const restoreSession = useCallback(
@@ -3112,10 +3116,27 @@ export function Sidebar({
         regions: ["sidebar"],
         paletteHidden: true,
         allowRepeat: false,
-        when: (ctx) => canRunRowAction(ctx) && Boolean(resolveTargetSession()),
+        when: (ctx) => {
+          if (!canRunRowAction(ctx)) return false;
+          const target = resolveTargetSession();
+          if (!target) return false;
+          if (
+            !target.archived &&
+            isAttachedSubagent(sidebarCmdRef.current.snapshot.sessions, target)
+          ) {
+            return false;
+          }
+          return true;
+        },
         run: () => {
           const target = resolveTargetSession();
           if (!target) return;
+          if (
+            !target.archived &&
+            isAttachedSubagent(sidebarCmdRef.current.snapshot.sessions, target)
+          ) {
+            return;
+          }
           dismissPeek();
           if (target.archived) sidebarCmdRef.current.restoreSession(target.id);
           else void sidebarCmdRef.current.runArchive(target);
@@ -4196,6 +4217,10 @@ export function Sidebar({
       {contextMenu && (
         <SessionContextMenu
           menu={contextMenu}
+          isAttachedSubagent={isAttachedSubagent(
+            snapshot.sessions,
+            contextMenu.session,
+          )}
           onClose={() => setContextMenu(null)}
           onRename={(s) => setRenamingId(s.id)}
           onTogglePin={(s) => onPinToggle(s.id)}
@@ -4334,6 +4359,9 @@ export function Sidebar({
       {archiveConfirm && (
         <ArchiveConfirmModal
           session={archiveConfirm}
+          busySubagentCount={
+            activeForest.summaryByParent.get(archiveConfirm.id)?.busyCount ?? 0
+          }
           onCancel={() => setArchiveConfirm(null)}
           onConfirm={(s) => void runArchive(s, true)}
         />

@@ -5,6 +5,7 @@ import {
   parseSubagentTiming,
 } from "./dsh-normalizers";
 import { safeInvoke, type ElectronDesktopApi } from "./electron-ipc-types";
+import { optimisticMatchesAuthoritative } from "./optimistic-matching";
 import { nextSeqFor } from "./snapshot-utils";
 import type {
   AssistantBlock,
@@ -496,6 +497,8 @@ export interface AcpSessionPoller {
   startPolling(nodeId: string, sessionId: string): void;
   stopPolling(sessionId: string): void;
   pollOnce(nodeId: string, sessionId: string): Promise<void>;
+  hydrateIfNeeded?(nodeId: string, sessionId: string): Promise<void>;
+  isHydrated?(sessionId: string): boolean;
   isPolling?(sessionId: string): boolean;
   resolvePermissionOptionId(
     requestId: string,
@@ -711,6 +714,8 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
   const childWaitPollMs =
     deps.childWaitPollIntervalMs ?? DEFAULT_CHILD_WAIT_POLL_INTERVAL_MS;
   const lastSeqBySession = new Map<string, number>();
+  const hydratedSessions = new Set<string>();
+  const inFlightPolls = new Map<string, Promise<void>>();
   const timers = new Map<string, ReturnType<typeof setInterval>>();
   const timerIntervals = new Map<string, number>();
   const pollGeneration = new Map<string, number>();
@@ -774,7 +779,6 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           ? `acp-u-${sessionId}-${seq}`
           : `acp-u-${sessionId}-${list.length}`;
       if (list.some((m) => m.id === stableId)) return false;
-      const trimmedText = text.trim();
       for (let i = list.length - 1; i >= 0; i -= 1) {
         const candidate = list[i];
         if (!candidate) continue;
@@ -783,13 +787,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           continue;
         }
         if (candidate.id.startsWith("acp-u-")) break;
-        const candidateTrimmed = candidate.content.trim();
-        const matchesExact = candidateTrimmed === trimmedText;
-        const matchesAttachmentPrompt =
-          Boolean(candidate.attachments?.length) &&
-          candidateTrimmed.length > 0 &&
-          trimmedText.includes(candidateTrimmed);
-        if (matchesExact || matchesAttachmentPrompt) {
+        if (optimisticMatchesAuthoritative(candidate, { content: text })) {
           candidate.renderKey = candidate.renderKey ?? candidate.id;
           candidate.id = stableId;
           return true;
@@ -911,10 +909,13 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           subagentMode: "one-shot",
           ...(title ? { subagentLabel: title } : {}),
           ...(description ? { subagentName: description } : {}),
-          status: childStatus,
+          status: session?.archived ? "archived" : childStatus,
           unread: false,
           pinned: false,
-          archived: false,
+          archived: Boolean(session?.archived),
+          ...(session?.archivedAtMs !== undefined
+            ? { archivedAtMs: session.archivedAtMs }
+            : {}),
           updatedLabel: formatRelativeTime(ts),
           updatedAtMs: ts,
           engineLabel: session?.engineLabel ?? driverId,
@@ -1214,10 +1215,74 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     return false;
   };
 
-  const pollOnce = async (nodeId: string, sessionId: string): Promise<void> => {
+  const extractTrailingOptimisticUsers = (
+    list: readonly MessageItem[] | undefined,
+  ): MessageItem[] => {
+    if (!list || list.length === 0) return [];
+    const out: MessageItem[] = [];
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const m = list[i]!;
+      if (m.role !== "user" || !m.id.startsWith("u-")) break;
+      out.unshift(m);
+    }
+    return out;
+  };
+
+  const restoreUnmatchedOptimisticUsers = (
+    sessionId: string,
+    optimistic: readonly MessageItem[],
+  ): boolean => {
+    if (optimistic.length === 0) return false;
+    const list = state.messagesBySession[sessionId] ?? [];
+    state.messagesBySession[sessionId] = list;
+    let restored = false;
+    const usedCandidateIndices = new Set<number>();
+    for (const opt of optimistic) {
+      let matchedIdx = -1;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const m = list[i];
+        if (
+          !m ||
+          m.role !== "user" ||
+          usedCandidateIndices.has(i)
+        ) {
+          continue;
+        }
+        if (optimisticMatchesAuthoritative(opt, m)) {
+          matchedIdx = i;
+          break;
+        }
+      }
+      const matchedMsg = matchedIdx >= 0 ? list[matchedIdx] : undefined;
+      if (matchedMsg) {
+        usedCandidateIndices.add(matchedIdx);
+        if (!matchedMsg.renderKey) {
+          matchedMsg.renderKey = opt.renderKey ?? opt.id;
+          restored = true;
+        }
+        if (opt.attachments && !matchedMsg.attachments) {
+          matchedMsg.attachments = opt.attachments;
+          restored = true;
+        }
+      } else {
+        list.push({
+          ...opt,
+          seq: nextSeqFor(list),
+        });
+        restored = true;
+      }
+    }
+    return restored;
+  };
+
+  const pollOnceInternal = async (
+    nodeId: string,
+    sessionId: string,
+    forceFullReplay = false,
+  ): Promise<void> => {
     if (!api.acp?.sessionEvents) return;
     const gen = pollGeneration.get(sessionId) ?? 0;
-    const sinceSeq = lastSeqBySession.get(sessionId) ?? 0;
+    const sinceSeq = forceFullReplay ? 0 : (lastSeqBySession.get(sessionId) ?? 0);
     const preSess = state.sessions.find((s) => s.id === sessionId);
     const wasBusyBeforePoll = Boolean(
       preSess &&
@@ -1229,11 +1294,56 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     );
     if ((pollGeneration.get(sessionId) ?? 0) !== gen) return;
     if (!res?.ok || !isRec(res.data)) return;
+
+    const rawLastSeq = isRec(res.data.session)
+      ? num(res.data.session.lastSeq)
+      : undefined;
+    const serverResetRequired = res.data.resetRequired === true;
+    const cursorRegressed =
+      !forceFullReplay &&
+      sinceSeq > 0 &&
+      rawLastSeq !== undefined &&
+      rawLastSeq < sinceSeq;
+
+    // If the server's lastSeq regressed without returning a full replay payload,
+    // immediately perform one full replay from seq 0 so history stays intact.
+    if (cursorRegressed && !serverResetRequired) {
+      lastSeqBySession.set(sessionId, 0);
+      await pollOnceInternal(nodeId, sessionId, true);
+      return;
+    }
+
     let changed = false;
     const events = Array.isArray(res.data.events) ? res.data.events : [];
+    const existingList = state.messagesBySession[sessionId];
+    const hasOnlyOptimisticBeforeInitialHydrate =
+      sinceSeq === 0 &&
+      !hydratedSessions.has(sessionId) &&
+      Boolean(
+        existingList &&
+          existingList.length > 0 &&
+          existingList.every((m) => m.role === "user" && m.id.startsWith("u-")),
+      );
+    const needsCleanRebuild =
+      serverResetRequired ||
+      forceFullReplay ||
+      hasOnlyOptimisticBeforeInitialHydrate;
+    let deferredOptimistic: MessageItem[] = [];
+    if (needsCleanRebuild && events.length > 0) {
+      deferredOptimistic = extractTrailingOptimisticUsers(existingList);
+      lastSeqBySession.set(sessionId, 0);
+      state.messagesBySession[sessionId] = [];
+      changed = true;
+    }
     for (const env of events) {
       if (isRec(env) && applyEventEnvelope(sessionId, env)) changed = true;
     }
+    if (deferredOptimistic.length > 0) {
+      if (restoreUnmatchedOptimisticUsers(sessionId, deferredOptimistic)) {
+        changed = true;
+      }
+    }
+    hydratedSessions.add(sessionId);
     let rawSessState: string | undefined;
     if (isRec(res.data.session)) {
       if (syncPendingPermissions(sessionId, res.data.session)) changed = true;
@@ -1367,8 +1477,35 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     if (changed) emit();
   };
 
+  const pollOnce = async (nodeId: string, sessionId: string): Promise<void> => {
+    const existingFlight = inFlightPolls.get(sessionId);
+    if (existingFlight) {
+      await existingFlight;
+      return;
+    }
+    const task = pollOnceInternal(nodeId, sessionId, false).finally(() => {
+      if (inFlightPolls.get(sessionId) === task) {
+        inFlightPolls.delete(sessionId);
+      }
+    });
+    inFlightPolls.set(sessionId, task);
+    await task;
+  };
+
+  const hydrateIfNeeded = async (
+    nodeId: string,
+    sessionId: string,
+  ): Promise<void> => {
+    if (hydratedSessions.has(sessionId)) return;
+    await pollOnce(nodeId, sessionId);
+  };
+
+  const isHydrated = (sessionId: string): boolean =>
+    hydratedSessions.has(sessionId);
+
   const stopPolling = (sessionId: string): void => {
     pollGeneration.set(sessionId, (pollGeneration.get(sessionId) ?? 0) + 1);
+    inFlightPolls.delete(sessionId);
     const t = timers.get(sessionId);
     if (t) {
       clearInterval(t);
@@ -1378,7 +1515,6 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
   };
 
   const startPolling = (nodeId: string, sessionId: string): void => {
-    stopPolling(sessionId);
     const sess = state.sessions.find((s) => s.id === sessionId);
     const selfActive =
       !sess ||
@@ -1390,7 +1526,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         ? childWaitPollMs
         : activePollMs;
     scheduleTimer(nodeId, sessionId, intervalMs);
-    void pollOnce(nodeId, sessionId);
+    if (!inFlightPolls.has(sessionId)) {
+      void pollOnce(nodeId, sessionId);
+    }
   };
 
   const isPolling = (sessionId: string): boolean => timers.has(sessionId);
@@ -1430,6 +1568,8 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     startPolling,
     stopPolling,
     pollOnce,
+    hydrateIfNeeded,
+    isHydrated,
     isPolling,
     resolvePermissionOptionId,
     clearPermissionOptions,
@@ -1440,6 +1580,8 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       for (const t of timers.values()) clearInterval(t);
       timers.clear();
       timerIntervals.clear();
+      inFlightPolls.clear();
+      hydratedSessions.clear();
       toolStartedAt.clear();
       permOptionsByRequest.clear();
     },

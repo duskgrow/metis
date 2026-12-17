@@ -1918,3 +1918,39 @@ test("POST /api/metis/workspace-git/worktree/remove supports allowExternal for g
     rmSync(mainRepo, { recursive: true, force: true });
   }
 });
+
+test("POST /api/metis/workspace-git/check-paths expands ~ paths while preserving requested key", async () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), "metis-checkpaths-home-"));
+  const repoDir = join(fakeHome, "demo-repo");
+  try {
+    mkdirSync(repoDir, { recursive: true });
+    git(repoDir, ["init", "-b", "main"]);
+    git(repoDir, ["config", "core.autocrlf", "false"]);
+    commitFile(repoDir, "README.md", "# demo\n", "init");
+
+    const handler = createWorkspaceGitFetchHandler({
+      env: { ...process.env, HOME: fakeHome },
+    });
+    const res = await handler(
+      new Request(`http://127.0.0.1${WORKSPACE_PATHS_CHECK_PATH}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ paths: ["~/demo-repo", "~/missing-repo"] }),
+      }),
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      results: Record<
+        string,
+        { exists: boolean; isGitRepo: boolean; branch?: string }
+      >;
+    };
+    assert.equal(body.results["~/demo-repo"]?.exists, true);
+    assert.equal(body.results["~/demo-repo"]?.isGitRepo, true);
+    assert.equal(body.results["~/demo-repo"]?.branch, "main");
+    assert.equal(body.results["~/missing-repo"]?.exists, false);
+    assert.equal(body.results["~/missing-repo"]?.isGitRepo, false);
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});

@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
+import { mergePathEntries, resolveHostUserShellPath } from "@metis/agent-server";
 import {
   DSH_TARGET_VERSION,
   applyIsolatedRuntimeEnv,
@@ -119,6 +120,17 @@ export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
   const isolated = applyIsolatedRuntimeEnv({ metisHome, dshInstallDir });
   mkdirSync(isolated.hostHome, { recursive: true });
   mkdirSync(isolated.agentsHome, { recursive: true });
+
+  // Hydrate process PATH from the user's login interactive shell on POSIX hosts
+  // so systemd user services and non-login SSH daemons can locate `git` and CLI
+  // tools inside both DSH runtime services and Metis workspace/engine handlers.
+  if (process.platform !== "win32") {
+    const userShellPath = await resolveHostUserShellPath().catch(() => undefined);
+    const mergedPath = mergePathEntries(userShellPath, process.env.PATH);
+    if (mergedPath) {
+      process.env.PATH = mergedPath;
+    }
+  }
 
   const profileDir = ensureMetisServerProfile(
     options.profileDir ?? join(isolated.hostHome, "profile"),

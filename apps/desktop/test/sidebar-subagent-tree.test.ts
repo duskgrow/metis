@@ -401,3 +401,87 @@ test("subagent display title, mode hint, and timing formatting cover running and
   });
   assert.equal(formatSubagentDuration(withElapsed), "42s");
 });
+
+test("session-tree helpers cascade descendants, detect subtree busy, self-heal archived descendants, and fold ArchiveView counts", async () => {
+  const {
+    collectSubagentDescendantIds,
+    computeRootWorkspaceSessionStats,
+    filterTopLevelArchivedSessions,
+    findHighestArchivedAncestor,
+    isSubtreeBusy,
+    propagateArchivedToDescendants,
+  } = await import("../renderer/bridge/session-tree.ts");
+
+  const root = makeSession("root-1", {
+    status: "idle",
+    subagentChildren: [{ id: "child-1", name: "research" }],
+  });
+  const child = makeSession("child-1", {
+    origin: "subagent",
+    parentSessionId: "root-1",
+    status: "idle",
+  });
+  const grandChild = makeSession("grand-1", {
+    origin: "subagent",
+    parentSessionId: "child-1",
+    status: "running",
+  });
+  const fork = makeSession("fork-1", {
+    origin: "fork",
+    parentSessionId: "root-1",
+    status: "running",
+  });
+  const sessions = [root, child, grandChild, fork];
+
+  // Collects nested subagents only (never forked sessions)
+  assert.deepEqual(
+    collectSubagentDescendantIds(sessions, "root-1"),
+    ["child-1", "grand-1"],
+  );
+  // Idle root with running grandchild is classified as busy
+  assert.equal(isSubtreeBusy(sessions, "root-1"), true);
+
+  // Workspace stats do not double-count attached subagents while reflecting busy descendant on root
+  const stats = computeRootWorkspaceSessionStats(sessions, () => true);
+  assert.deepEqual(
+    stats.busySessions.map((s) => s.id),
+    ["root-1", "fork-1"],
+  );
+  assert.equal(stats.activeIdleSessions.length, 0);
+
+  // Self-healing pass propagates archived state down to stale active descendants
+  const archivedRoot = makeSession("arch-root", {
+    archived: true,
+    status: "archived",
+    archivedAtMs: 1_700_000_000_000,
+  });
+  const leakedChild = makeSession("leaked-child", {
+    origin: "subagent",
+    parentSessionId: "arch-root",
+    archived: false,
+    status: "running",
+  });
+  const orphanArchived = makeSession("orphan-sub", {
+    origin: "subagent",
+    parentSessionId: "missing-parent",
+    archived: true,
+    status: "archived",
+  });
+  const healList = [archivedRoot, leakedChild, orphanArchived];
+  assert.equal(propagateArchivedToDescendants(healList), true);
+  assert.equal(leakedChild.archived, true);
+  assert.equal(leakedChild.status, "archived");
+  assert.equal(leakedChild.archivedAtMs, 1_700_000_000_000);
+  assert.equal(
+    findHighestArchivedAncestor(healList, "leaked-child")?.id,
+    "arch-root",
+  );
+
+  // ArchiveView folds attached archived subagents into parent count while preserving true orphans
+  const topLevel = filterTopLevelArchivedSessions(healList);
+  assert.deepEqual(
+    topLevel.entries.map((s) => s.id),
+    ["arch-root", "orphan-sub"],
+  );
+  assert.equal(topLevel.subagentCountByRootId.get("arch-root"), 1);
+});

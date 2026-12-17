@@ -16,12 +16,20 @@ export function normalizeWorkspacePath(raw?: string | null): string {
   return trimmed;
 }
 
+export function workspacePathKey(raw?: string | null): string {
+  const norm = normalizeWorkspacePath(raw);
+  if (/^[a-z]:\//.test(norm)) return norm.toLowerCase();
+  // UNC paths are case-insensitive on Windows (\\Server\Share -> //server/share).
+  if (/^\/\/[^/]+\/[^/]+/.test(norm)) return norm.toLowerCase();
+  return norm;
+}
+
 export function sameWorkspacePath(
   a?: string | null,
   b?: string | null,
 ): boolean {
-  const na = normalizeWorkspacePath(a);
-  const nb = normalizeWorkspacePath(b);
+  const na = workspacePathKey(a);
+  const nb = workspacePathKey(b);
   return Boolean(na && nb && na === nb);
 }
 
@@ -34,7 +42,7 @@ export function pathBaseName(raw?: string | null): string {
 }
 
 export function workspaceGitKey(hostId: string, cwd: string): string {
-  return `${hostId}::${normalizeWorkspacePath(cwd)}`;
+  return `${hostId}::${workspacePathKey(cwd)}`;
 }
 
 export function isLikelyManagedWorktreePath(

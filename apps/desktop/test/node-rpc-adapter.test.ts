@@ -2167,6 +2167,7 @@ test("buildSessionAddress and subagent follow/reconnect/history/prompt/interrupt
           },
           activate: false,
           assistantStream: true,
+          maxMessages: 2000,
         },
       ],
     });
@@ -2789,6 +2790,7 @@ test("root sessions:follow uses passive activate: false initially and after reco
           address: { kind: "session", sessionId: "root-cold-1" },
           activate: false,
           assistantStream: true,
+          maxMessages: 2000,
         },
       ],
     });

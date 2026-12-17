@@ -46,12 +46,15 @@ flowchart TD
     RT --> OTHER[opencode / openclaw / codex-acp / claude-agent-acp / 自定义命令]
 ```
 
-- **唯一隔离层（`packages/acp-runtime`）**：零额外第三方依赖实现双向 NDJSON JSON-RPC 2.0、v1/v2 宽容归一化、TTFT/工具耗时自测、`AcpSupervisor` 并发闸门（默认 3 并发 + FIFO 队列）与空闲进程回收（运行中与排队中会话不被误杀）；支持驱动声明的单进程多会话连接共享与按 `sessionId` 会话路由，未声明共享的引擎保持每会话独立进程；`scripts/verify-dsh-contract.ts` 强制禁止外部包导入 `@agentclientprotocol/*`。
-- **受管主机服务（`packages/agent-server/src/acp-service.ts`）**：
+- **唯一隔离层（`packages/acp-runtime`）**：零额外第三方依赖实现双向 NDJSON JSON-RPC 2.0、v1/v2 宽容归一化、TTFT/工具耗时自测、`AcpSupervisor` 并发闸门（默认 3 并发 + FIFO 队列）、空闲进程回收与 `AcpVendorPlugin` 厂商扩展插件（将 `agy` 侧车发现等厂商专有逻辑从通用服务剥离）；支持驱动声明的单进程多会话连接共享与按 `sessionId` 会话路由，未声明共享的引擎保持每会话独立进程；`scripts/verify-dsh-contract.ts` 强制禁止外部包导入 `@agentclientprotocol/*`。
+- **受管主机服务（`packages/agent-server/src/acp-service.ts` & `engine-contract.ts`）**：
+  - 抽象出协议无关的 `HostExternalEngineRuntime` SPI 与动态 `configOptions` 解析（按 `category` 适配不同引擎的 `thought_level` / `reasoning_effort` / `model` 配置项）；
   - 配置持久化在 `$METIS_HOME/acp-engines.json`；未启用外部引擎时零探测、零后台进程；
+  - 流式事件归并持久化（`coalesceSessionEvents`）与 `resetRequired` 游标回退恢复：落盘与全量回放前自动合并相邻 token 块和同类工具更新，长对话多轮后仍完整保留历史；
   - 协议版本动态缓存：首次连接或首个会话自动试探 v2 并记住实际协商版本，后续会话直连已知版本避免重复冷启；
   - 防频控额度刷新：空闲期零轮询，仅在对话回合结束且距上次刷新超过 **5 分钟**时静默更新，手动刷新内置 **15 秒**冷却与并发去重。
 - **Desktop 无感融合（`apps/desktop`）**：
+  - 通过 `SessionRuntimeAdapter` / `SessionRuntimeRegistry` 与引擎无关的 `session-tree.ts` 统一内置运行时、ACP 引擎与后续原生 RPC 引擎（`codex`、`opencode`、`pi`）的归档/恢复/删除级联、子树忙态检测与模型切换边界；
   - 「设置 → 模型」底部默认折叠收纳「外部智能体引擎（订阅直连 / ACP）」，自定义路径收在卡片内「高级」折叠项；
   - 连接就绪后，模型目录自动融入现有 `ModelPicker` 与思考强度选择器；新会话首句乐观 0ms 上屏并异步拉起底层 ACP 会话，实时呈现流式思考/正文/工具调用、本地时区额度重置时间、上下文/缓存遥测、停止运行与底部审批卡。
 

@@ -25,6 +25,11 @@ import {
   reconcileActiveSession,
   setWorktreesCacheEntry,
 } from "./snapshot-utils";
+import {
+  collectSubagentDescendantIds,
+  findHighestArchivedAncestor,
+  isSubtreeBusy,
+} from "./session-tree";
 import type {
   ActiveWorkspaceContext,
   DesktopSnapshot,
@@ -256,37 +261,49 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
     async archiveSession(sessionId, opts) {
       const target = state.sessions.find((s) => s.id === sessionId);
       if (!target) return { ok: false };
-      const busy =
-        target.status === "running" ||
-        target.status === "approval" ||
-        target.status === "question";
-      if (busy && !opts?.force) return { ok: false, requiresConfirm: true };
+      if (!opts?.force && isSubtreeBusy(state.sessions, sessionId)) {
+        return { ok: false, requiresConfirm: true };
+      }
+      const descendantIds = collectSubagentDescendantIds(
+        state.sessions,
+        sessionId,
+      );
+      const affectedSet = new Set<string>([sessionId, ...descendantIds]);
       const prevActiveId = state.activeSessionId;
       const prevSessions = [...state.sessions];
-      const mutable = target as {
-        archived: boolean;
-        status: SessionItem["status"];
-        archivedAtMs?: number;
-      };
-      mutable.archived = true;
-      mutable.status = "archived";
-      mutable.archivedAtMs = Date.now();
-      target.elapsed = undefined;
-      delete state.pendingApprovalsBySession[sessionId];
-      delete state.pendingQuestionsBySession[sessionId];
-      if (state.queuedMessagesBySession) {
-        delete state.queuedMessagesBySession[sessionId];
+      const archivedAtMs = Date.now();
+      for (const s of state.sessions) {
+        if (!affectedSet.has(s.id)) continue;
+        const mutable = s as {
+          archived: boolean;
+          status: SessionItem["status"];
+          archivedAtMs?: number;
+        };
+        mutable.archived = true;
+        mutable.status = "archived";
+        mutable.archivedAtMs = archivedAtMs;
+        s.elapsed = undefined;
+        if (s.telemetry) {
+          (s.telemetry as { backgroundJobs: number }).backgroundJobs = 0;
+        }
+      }
+      for (const id of affectedSet) {
+        delete state.pendingApprovalsBySession[id];
+        delete state.pendingQuestionsBySession[id];
+        if (state.queuedMessagesBySession) {
+          delete state.queuedMessagesBySession[id];
+        }
       }
       const undoId = nextId("undo");
       state.lastUndoArchive = {
         undoId,
         sessionId,
         title: target.title,
-        wasActive: prevActiveId === sessionId,
+        wasActive: Boolean(prevActiveId && affectedSet.has(prevActiveId)),
         previousActiveSessionId: prevActiveId,
       };
       const transition = reconcileActiveSession(state, {
-        affectedSessionIds: new Set([sessionId]),
+        affectedSessionIds: affectedSet,
         prevSessions,
       });
       if (transition.changed && transition.nextActiveSession) {
@@ -296,51 +313,70 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       return { ok: true, undoId };
     },
     async restoreSession(sessionId) {
-      const target = state.sessions.find((s) => s.id === sessionId);
-      if (!target) {
+      const initialTarget = state.sessions.find((s) => s.id === sessionId);
+      const rootTarget =
+        findHighestArchivedAncestor(state.sessions, sessionId) ?? initialTarget;
+      if (!rootTarget) {
         return {
           ok: false,
           code: "SESSION_NOT_FOUND",
           error: "未找到对应会话",
         };
       }
-      if (isAcpSessionId(sessionId) && target.cwdExists === false) {
+      const rootId = rootTarget.id;
+      if (isAcpSessionId(rootId) && rootTarget.cwdExists === false) {
         return {
           ok: false,
           code: "CWD_MISSING",
           error: "原目录或 Worktree 已不存在，无法恢复",
         };
       }
+      const descendantIds = collectSubagentDescendantIds(state.sessions, rootId);
+      const affectedSet = new Set<string>([rootId, ...descendantIds]);
       const matchingUndo =
-        state.lastUndoArchive?.sessionId === sessionId
+        state.lastUndoArchive &&
+        (state.lastUndoArchive.sessionId === rootId ||
+          state.lastUndoArchive.sessionId === sessionId)
           ? state.lastUndoArchive
           : null;
       const shouldActivate =
         Boolean(matchingUndo?.wasActive) ||
         (state.activeSessionId === null && !state.draftSession);
-      const mutable = target as {
-        archived: boolean;
-        status: SessionItem["status"];
-        archivedAtMs?: number;
-        cwdExists?: boolean;
-        updatedAtMs?: number;
-      };
-      mutable.archived = false;
-      mutable.status = "idle";
-      mutable.archivedAtMs = undefined;
-      if (isAcpSessionId(sessionId)) {
-        mutable.cwdExists = true;
+      const nowMs = Date.now();
+      for (const s of state.sessions) {
+        if (!affectedSet.has(s.id)) continue;
+        const mutable = s as {
+          archived: boolean;
+          status: SessionItem["status"];
+          archivedAtMs?: number;
+          cwdExists?: boolean;
+          updatedAtMs?: number;
+        };
+        mutable.archived = false;
+        mutable.status = "idle";
+        mutable.archivedAtMs = undefined;
+        if (isAcpSessionId(rootId)) {
+          mutable.cwdExists = true;
+        }
+        mutable.updatedAtMs = nowMs;
       }
-      mutable.updatedAtMs = Date.now();
-      if (state.lastUndoArchive?.sessionId === sessionId)
-        state.lastUndoArchive = null;
-      if (shouldActivate) {
+      if (matchingUndo) state.lastUndoArchive = null;
+      const activateTarget =
+        (matchingUndo?.previousActiveSessionId &&
+        affectedSet.has(matchingUndo.previousActiveSessionId)
+          ? state.sessions.find(
+              (s) => s.id === matchingUndo.previousActiveSessionId,
+            )
+          : undefined) ??
+        initialTarget ??
+        rootTarget;
+      if (shouldActivate && activateTarget) {
         if (state.draftSession) {
           delete state.messagesBySession[state.draftSession.id];
           state.draftSession = null;
         }
-        state.activeSessionId = sessionId;
-        target.unread = false;
+        state.activeSessionId = activateTarget.id;
+        activateTarget.unread = false;
       }
       emit();
       return { ok: true };
@@ -361,30 +397,48 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
           error: "未找到对应会话",
         };
       }
-      const busy =
-        target.status === "running" ||
-        target.status === "approval" ||
-        target.status === "question";
-      if (busy && !opts?.force) {
+      if (!opts?.force && isSubtreeBusy(state.sessions, sessionId)) {
         return {
           ok: false,
           code: "SESSION_BUSY",
           error: "会话正在运行，请先停止或确认强制删除",
         };
       }
+      const descendantIds = collectSubagentDescendantIds(
+        state.sessions,
+        sessionId,
+      );
+      const affectedSet = new Set<string>([sessionId, ...descendantIds]);
       const prevSessions = [...state.sessions];
-      state.sessions = state.sessions.filter((s) => s.id !== sessionId);
-      delete state.messagesBySession[sessionId];
-      delete state.pendingApprovalsBySession[sessionId];
-      delete state.pendingQuestionsBySession[sessionId];
-      if (state.queuedMessagesBySession) {
-        delete state.queuedMessagesBySession[sessionId];
+      state.sessions = state.sessions
+        .filter((s) => !affectedSet.has(s.id))
+        .map((s) => {
+          if (!s.subagentChildren?.some((c) => affectedSet.has(c.id))) {
+            return s;
+          }
+          return {
+            ...s,
+            subagentChildren: s.subagentChildren.filter(
+              (c) => !affectedSet.has(c.id),
+            ),
+          };
+        });
+      for (const id of affectedSet) {
+        delete state.messagesBySession[id];
+        delete state.pendingApprovalsBySession[id];
+        delete state.pendingQuestionsBySession[id];
+        if (state.queuedMessagesBySession) {
+          delete state.queuedMessagesBySession[id];
+        }
       }
-      if (state.lastUndoArchive?.sessionId === sessionId) {
+      if (
+        state.lastUndoArchive &&
+        affectedSet.has(state.lastUndoArchive.sessionId)
+      ) {
         state.lastUndoArchive = null;
       }
       const transition = reconcileActiveSession(state, {
-        affectedSessionIds: new Set([sessionId]),
+        affectedSessionIds: affectedSet,
         prevSessions,
       });
       if (transition.changed && transition.nextActiveSession) {

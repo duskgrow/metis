@@ -30,6 +30,16 @@ import {
   upsertWorktreeCacheEntry,
   type ReconcileActiveSessionResult,
 } from "./snapshot-utils";
+import {
+  createDefaultSessionRuntimeRegistry,
+  type SessionRuntimeRegistry,
+} from "./session-runtime";
+import {
+  collectSubagentDescendantIds,
+  findHighestArchivedAncestor,
+  isBusySessionStatus,
+  isSubtreeBusy,
+} from "./session-tree";
 import type {
   DesktopSnapshot,
   DraftGitConfig,
@@ -66,6 +76,7 @@ export interface ElectronSessionActionDeps {
   readonly followActive: (nodeId: string, sessionId: string) => Promise<void>;
   readonly hydrateAndSync: (nodeId: string) => Promise<void>;
   readonly acpPoller?: AcpSessionPoller;
+  readonly runtimeRegistry?: SessionRuntimeRegistry;
   readonly abortingSessions?: Map<string, number>;
   readonly optimisticRunningUntil?: Map<string, number>;
   readonly onGitRefresh?: (
@@ -191,6 +202,18 @@ export function createElectronSessionActions(
     onActiveSessionTransition,
   } = deps;
   const materializingDrafts = new WeakSet<SessionItem>();
+  const runtimeRegistry =
+    deps.runtimeRegistry ??
+    createDefaultSessionRuntimeRegistry({ api, acpPoller });
+
+  const extractAffectedSessionIds = (data: unknown): string[] => {
+    if (typeof data !== "object" || data === null) return [];
+    const rec = data as Record<string, unknown>;
+    if (!Array.isArray(rec.affectedSessionIds)) return [];
+    return rec.affectedSessionIds.filter(
+      (id): id is string => typeof id === "string" && id.trim().length > 0,
+    );
+  };
 
   const actions: ElectronSessionActions = {
     async createSession(nodeId, workspaceId = "", initialDraftGit) {
@@ -379,119 +402,89 @@ export function createElectronSessionActions(
     async archiveSession(sessionId, opts) {
       const nodeId = nodeIdFor(sessionId);
       if (!nodeId) return { ok: false };
-      if (isAcpSessionId(sessionId)) {
-        const target = state.sessions.find((s) => s.id === sessionId);
-        const busy = Boolean(
-          target &&
-            (target.status === "running" ||
-              target.status === "approval" ||
-              target.status === "question"),
-        );
-        if (busy && !opts?.force) {
-          return { ok: false, requiresConfirm: true };
-        }
-        acpPoller?.stopPolling(sessionId);
-        const archiveRes = await safeInvoke(() =>
-          api.acp?.sessionArchive?.({
-            nodeId: target?.hostId ?? nodeId,
-            sessionId,
-            ...(opts?.force ? { force: true } : {}),
-          }),
-        );
-        if (!archiveRes?.ok || (archiveRes.data && archiveRes.data.ok === false)) {
-          const errCode = archiveRes?.code ?? archiveRes?.data?.code;
-          if (!opts?.force && errCode === "SESSION_BUSY") {
-            return { ok: false, requiresConfirm: true };
-          }
-          recordError(archiveRes, "归档外部引擎会话失败");
-          return { ok: false };
-        }
-        const resSession =
-          archiveRes.data &&
-          typeof archiveRes.data === "object" &&
-          "session" in archiveRes.data &&
-          typeof archiveRes.data.session === "object" &&
-          archiveRes.data.session !== null
-            ? (archiveRes.data.session as Record<string, unknown>)
-            : undefined;
-        const archivedAtMs =
-          typeof resSession?.archivedAtMs === "number" &&
-          Number.isFinite(resSession.archivedAtMs)
-            ? resSession.archivedAtMs
-            : Date.now();
-        const prevActiveId = state.activeSessionId;
-        const prevSessions = [...state.sessions];
-        if (target) {
-          const mutable = target as MutableSessionArchiveFields;
-          mutable.archived = true;
-          mutable.status = "archived";
-          mutable.archivedAtMs = archivedAtMs;
-        }
-        delete state.pendingApprovalsBySession[sessionId];
-        delete state.pendingQuestionsBySession[sessionId];
-        if (state.queuedMessagesBySession) {
-          delete state.queuedMessagesBySession[sessionId];
-        }
-        const undoId = `undo-${Date.now()}`;
-        if (target) {
-          state.lastUndoArchive = {
-            undoId,
-            sessionId,
-            title: target.title,
-            wasActive: prevActiveId === sessionId,
-            previousActiveSessionId: prevActiveId,
-          };
-        }
-        const transition = reconcileActiveSession(state, {
-          affectedSessionIds: new Set([sessionId]),
-          prevSessions,
-        });
-        if (transition.changed && transition.nextActiveSession) {
-          transition.nextActiveSession.unread = false;
-        }
-        emit();
-        if (transition.changed) {
-          if (onActiveSessionTransition) {
-            onActiveSessionTransition(transition);
-          } else {
-            const next = transition.nextActiveSession;
-            if (next) {
-              void followActive(next.hostId, next.id);
-              if (next.hostId && next.cwd) {
-                onGitRefresh?.(next.hostId, next.cwd, next.id);
-              }
-            }
-          }
-        }
-        return { ok: true, undoId };
-      }
-      const res = await safeInvoke(() =>
-        api.sessions?.archive({ nodeId, sessionId, stopActivity: opts?.force }),
+      const target = state.sessions.find((s) => s.id === sessionId);
+      const effectiveNodeId = target?.hostId ?? nodeId;
+      const adapter = runtimeRegistry.adapterForSession(sessionId, target);
+      const descendantIds = collectSubagentDescendantIds(
+        state.sessions,
+        sessionId,
       );
-      if (!res?.ok) {
+      const rootBusy = isBusySessionStatus(target?.status);
+      const subtreeBusy = isSubtreeBusy(state.sessions, sessionId);
+      const hasBusyDescendant = !rootBusy && subtreeBusy;
+      if (!opts?.force && (hasBusyDescendant || (adapter.id !== "dsh" && rootBusy))) {
+        return { ok: false, requiresConfirm: true };
+      }
+
+      const { result: archiveRes, archivedDescendantIds } =
+        await adapter.archiveTree(effectiveNodeId, sessionId, descendantIds, opts);
+      const dataRec =
+        archiveRes?.data &&
+        typeof archiveRes.data === "object" &&
+        !Array.isArray(archiveRes.data)
+          ? (archiveRes.data as Record<string, unknown>)
+          : undefined;
+      if (!archiveRes?.ok || dataRec?.ok === false) {
+        const errCode =
+          archiveRes?.code ??
+          (typeof dataRec?.code === "string" ? dataRec.code : undefined);
         if (
           !opts?.force &&
-          (res?.code === "workspace/session-active" ||
-            res?.error?.includes("session-active"))
+          (errCode === "SESSION_BUSY" ||
+            errCode === "workspace/session-active" ||
+            archiveRes?.error?.includes("session-active"))
         ) {
           return { ok: false, requiresConfirm: true };
         }
-        recordError(res, "归档会话失败");
+        recordError(
+          archiveRes,
+          adapter.id === "dsh" ? "归档会话失败" : "归档外部引擎会话失败",
+        );
         return { ok: false };
       }
+
+      const resSession =
+        dataRec &&
+        typeof dataRec.session === "object" &&
+        dataRec.session !== null
+          ? (dataRec.session as Record<string, unknown>)
+          : undefined;
+      const archivedAtMs =
+        typeof resSession?.archivedAtMs === "number" &&
+        Number.isFinite(resSession.archivedAtMs)
+          ? resSession.archivedAtMs
+          : Date.now();
+      const preStoppedIds = new Set<string>([sessionId, ...descendantIds]);
+      const affectedSet = new Set<string>([
+        sessionId,
+        ...archivedDescendantIds,
+        ...extractAffectedSessionIds(dataRec),
+      ]);
+      const extraToStop = Array.from(affectedSet).filter(
+        (id) => !preStoppedIds.has(id),
+      );
+      if (extraToStop.length > 0) {
+        adapter.stopTracking?.(extraToStop);
+      }
+
       const prevActiveId = state.activeSessionId;
       const prevSessions = [...state.sessions];
-      const target = state.sessions.find((s) => s.id === sessionId);
-      if (target) {
-        const mutable = target as MutableSessionArchiveFields;
+      for (const s of state.sessions) {
+        if (!affectedSet.has(s.id)) continue;
+        const mutable = s as MutableSessionArchiveFields;
         mutable.archived = true;
         mutable.status = "archived";
-        mutable.archivedAtMs = Date.now();
+        mutable.archivedAtMs = archivedAtMs;
+        if (s.telemetry) {
+          (s.telemetry as { backgroundJobs: number }).backgroundJobs = 0;
+        }
       }
-      delete state.pendingApprovalsBySession[sessionId];
-      delete state.pendingQuestionsBySession[sessionId];
-      if (state.queuedMessagesBySession) {
-        delete state.queuedMessagesBySession[sessionId];
+      for (const id of affectedSet) {
+        delete state.pendingApprovalsBySession[id];
+        delete state.pendingQuestionsBySession[id];
+        if (state.queuedMessagesBySession) {
+          delete state.queuedMessagesBySession[id];
+        }
       }
       const undoId = `undo-${Date.now()}`;
       if (target) {
@@ -499,12 +492,12 @@ export function createElectronSessionActions(
           undoId,
           sessionId,
           title: target.title,
-          wasActive: prevActiveId === sessionId,
+          wasActive: Boolean(prevActiveId && affectedSet.has(prevActiveId)),
           previousActiveSessionId: prevActiveId,
         };
       }
       const transition = reconcileActiveSession(state, {
-        affectedSessionIds: new Set([sessionId]),
+        affectedSessionIds: affectedSet,
         prevSessions,
       });
       if (transition.changed && transition.nextActiveSession) {
@@ -515,18 +508,36 @@ export function createElectronSessionActions(
         if (onActiveSessionTransition) {
           onActiveSessionTransition(transition);
         } else {
-          if (transition.previousActiveId) {
-            if (isAcpSessionId(transition.previousActiveId)) {
-              acpPoller?.stopPolling(transition.previousActiveId);
+          if (
+            transition.previousActiveId &&
+            !affectedSet.has(transition.previousActiveId)
+          ) {
+            const prevAdapter = runtimeRegistry.adapterForSession(
+              transition.previousActiveId,
+              transition.previousActiveSession ?? undefined,
+            );
+            if (prevAdapter.stopTracking) {
+              prevAdapter.stopTracking([transition.previousActiveId]);
             } else {
               void safeInvoke(() =>
                 api.sessions?.unfollow?.({
                   nodeId:
-                    transition.previousActiveSession?.hostId ?? nodeId,
+                    transition.previousActiveSession?.hostId ?? effectiveNodeId,
                   sessionId: transition.previousActiveId!,
                 }),
               );
             }
+          } else if (
+            transition.previousActiveId &&
+            adapter.id === "dsh"
+          ) {
+            void safeInvoke(() =>
+              api.sessions?.unfollow?.({
+                nodeId:
+                  transition.previousActiveSession?.hostId ?? effectiveNodeId,
+                sessionId: transition.previousActiveId!,
+              }),
+            );
           }
           const next = transition.nextActiveSession;
           if (next) {
@@ -540,7 +551,11 @@ export function createElectronSessionActions(
       return { ok: true, undoId };
     },
     async restoreSession(sessionId) {
-      const nodeId = nodeIdFor(sessionId);
+      const initialTarget = state.sessions.find((s) => s.id === sessionId);
+      const rootTarget =
+        findHighestArchivedAncestor(state.sessions, sessionId) ?? initialTarget;
+      const rootId = rootTarget?.id ?? sessionId;
+      const nodeId = rootTarget?.hostId ?? nodeIdFor(rootId) ?? nodeIdFor(sessionId);
       if (!nodeId) {
         return {
           ok: false,
@@ -548,103 +563,95 @@ export function createElectronSessionActions(
           error: "未找到对应会话或主机节点",
         };
       }
-      const target = state.sessions.find((s) => s.id === sessionId);
-      if (isAcpSessionId(sessionId)) {
-        const res = await safeInvoke(() =>
-          api.acp?.sessionRestore?.({
-            nodeId: target?.hostId ?? nodeId,
-            sessionId,
-          }),
-        );
-        if (!res?.ok || (res.data && res.data.ok === false)) {
-          const code = res?.code ?? res?.data?.code;
-          const rawErr = res?.error ?? res?.data?.error;
-          if (code === "CWD_MISSING") {
-            if (target) {
-              (target as MutableSessionArchiveFields).cwdExists = false;
-              emit();
-            }
-            const errMsg = rawErr || "原目录或 Worktree 已不存在，无法恢复";
-            return { ok: false, code: "CWD_MISSING", error: errMsg };
-          }
-          recordError(res, "恢复外部引擎会话失败");
-          return {
-            ok: false,
-            ...(code ? { code } : {}),
-            error: rawErr ? formatUserError(rawErr) : "恢复外部引擎会话失败",
-          };
-        }
-        const matchingUndo =
-          state.lastUndoArchive?.sessionId === sessionId
-            ? state.lastUndoArchive
-            : null;
-        const shouldActivate =
-          Boolean(matchingUndo?.wasActive) ||
-          (state.activeSessionId === null && !state.draftSession);
-        if (target) {
-          const mutable = target as MutableSessionArchiveFields;
-          mutable.archived = false;
-          mutable.status = "idle";
-          mutable.archivedAtMs = undefined;
-          mutable.cwdExists = true;
-          mutable.updatedAtMs = Date.now();
-        }
-        if (state.lastUndoArchive?.sessionId === sessionId)
-          state.lastUndoArchive = null;
-        if (target && shouldActivate) {
-          if (state.draftSession) {
-            delete state.messagesBySession[state.draftSession.id];
-            state.draftSession = null;
-          }
-          state.activeSessionId = sessionId;
-          target.unread = false;
-          emit();
-          await followActive(target.hostId, sessionId);
-          if (target.hostId && target.cwd) {
-            onGitRefresh?.(target.hostId, target.cwd, sessionId);
-          }
-          return { ok: true };
-        }
-        emit();
-        return { ok: true };
-      }
-      const res = await safeInvoke(() =>
-        api.sessions?.restore({ nodeId, sessionId }),
+      const adapter = runtimeRegistry.adapterForSession(rootId, rootTarget);
+      const descendantIds = collectSubagentDescendantIds(state.sessions, rootId);
+      const { result: res, restoredDescendantIds } = await adapter.restoreTree(
+        nodeId,
+        rootId,
+        descendantIds,
       );
-      if (!res?.ok) {
-        recordError(res, "恢复会话失败");
+      const dataRec =
+        res?.data && typeof res.data === "object" && !Array.isArray(res.data)
+          ? (res.data as Record<string, unknown>)
+          : undefined;
+      if (!res?.ok || dataRec?.ok === false) {
+        const code =
+          res?.code ??
+          (typeof dataRec?.code === "string" ? dataRec.code : undefined);
+        const rawErr =
+          res?.error ??
+          (typeof dataRec?.error === "string" ? dataRec.error : undefined);
+        if (code === "CWD_MISSING") {
+          if (rootTarget) {
+            (rootTarget as MutableSessionArchiveFields).cwdExists = false;
+            emit();
+          }
+          const errMsg = rawErr || "原目录或 Worktree 已不存在，无法恢复";
+          return { ok: false, code: "CWD_MISSING", error: errMsg };
+        }
+        const fallbackMsg =
+          adapter.id === "dsh" ? "恢复会话失败" : "恢复外部引擎会话失败";
+        recordError(res, fallbackMsg);
         return {
           ok: false,
-          ...(res?.code ? { code: res.code } : {}),
-          error: res?.error ? formatUserError(res.error) : "恢复会话失败",
+          ...(code ? { code } : {}),
+          error: rawErr ? formatUserError(rawErr) : fallbackMsg,
         };
       }
+
+      const affectedSet = new Set<string>([
+        rootId,
+        ...restoredDescendantIds,
+        ...extractAffectedSessionIds(dataRec),
+      ]);
       const matchingUndo =
-        state.lastUndoArchive?.sessionId === sessionId
+        state.lastUndoArchive &&
+        (state.lastUndoArchive.sessionId === rootId ||
+          state.lastUndoArchive.sessionId === sessionId)
           ? state.lastUndoArchive
           : null;
       const shouldActivate =
         Boolean(matchingUndo?.wasActive) ||
         (state.activeSessionId === null && !state.draftSession);
-      if (target) {
-        const mutable = target as MutableSessionArchiveFields;
+      const nowMs = Date.now();
+      for (const s of state.sessions) {
+        if (!affectedSet.has(s.id)) continue;
+        const mutable = s as MutableSessionArchiveFields;
         mutable.archived = false;
         mutable.status = "idle";
         mutable.archivedAtMs = undefined;
+        if (adapter.id !== "dsh") {
+          mutable.cwdExists = true;
+          mutable.updatedAtMs = nowMs;
+        }
       }
-      if (state.lastUndoArchive?.sessionId === sessionId)
+      if (matchingUndo) {
         state.lastUndoArchive = null;
-      if (target && shouldActivate) {
+      }
+      const activateTarget =
+        (matchingUndo?.previousActiveSessionId &&
+        affectedSet.has(matchingUndo.previousActiveSessionId)
+          ? state.sessions.find(
+              (s) => s.id === matchingUndo.previousActiveSessionId,
+            )
+          : undefined) ??
+        initialTarget ??
+        rootTarget;
+      if (activateTarget && shouldActivate) {
         if (state.draftSession) {
           delete state.messagesBySession[state.draftSession.id];
           state.draftSession = null;
         }
-        state.activeSessionId = sessionId;
-        target.unread = false;
+        state.activeSessionId = activateTarget.id;
+        activateTarget.unread = false;
         emit();
-        await followActive(target.hostId, sessionId);
-        if (target.hostId && target.cwd) {
-          onGitRefresh?.(target.hostId, target.cwd, sessionId);
+        await followActive(activateTarget.hostId, activateTarget.id);
+        if (activateTarget.hostId && activateTarget.cwd) {
+          onGitRefresh?.(
+            activateTarget.hostId,
+            activateTarget.cwd,
+            activateTarget.id,
+          );
         }
         return { ok: true };
       }
@@ -652,14 +659,16 @@ export function createElectronSessionActions(
       return { ok: true };
     },
     async deleteSession(sessionId, opts) {
-      if (!isAcpSessionId(sessionId)) {
+      const target = state.sessions.find((s) => s.id === sessionId);
+      const adapter = runtimeRegistry.adapterForSession(sessionId, target);
+      if (!adapter.capabilities.canDelete || !adapter.deleteTree) {
         return {
           ok: false,
           code: "UNSUPPORTED",
           error: "原生会话暂不支持永久删除，请保留在已归档中",
         };
       }
-      const nodeId = nodeIdFor(sessionId);
+      const nodeId = target?.hostId ?? nodeIdFor(sessionId);
       if (!nodeId) {
         return {
           ok: false,
@@ -667,31 +676,34 @@ export function createElectronSessionActions(
           error: "未找到对应会话或主机节点",
         };
       }
-      const target = state.sessions.find((s) => s.id === sessionId);
-      const busy = Boolean(
-        target &&
-          (target.status === "running" ||
-            target.status === "approval" ||
-            target.status === "question"),
+      const descendantIds = collectSubagentDescendantIds(
+        state.sessions,
+        sessionId,
       );
-      if (busy && !opts?.force) {
+      if (!opts?.force && isSubtreeBusy(state.sessions, sessionId)) {
         return {
           ok: false,
           code: "SESSION_BUSY",
           error: "会话正在运行，请先停止或确认强制删除",
         };
       }
-      acpPoller?.stopPolling(sessionId);
-      const res = await safeInvoke(() =>
-        api.acp?.sessionDelete?.({
-          nodeId: target?.hostId ?? nodeId,
-          sessionId,
-          ...(opts?.force ? { force: true } : {}),
-        }),
+      const res = await adapter.deleteTree(
+        nodeId,
+        sessionId,
+        descendantIds,
+        opts,
       );
-      if (!res?.ok || (res.data && res.data.ok === false)) {
-        const code = res?.code ?? res?.data?.code;
-        const rawErr = res?.error ?? res?.data?.error;
+      const dataRec =
+        res?.data && typeof res.data === "object" && !Array.isArray(res.data)
+          ? (res.data as Record<string, unknown>)
+          : undefined;
+      if (!res?.ok || dataRec?.ok === false) {
+        const code =
+          res?.code ??
+          (typeof dataRec?.code === "string" ? dataRec.code : undefined);
+        const rawErr =
+          res?.error ??
+          (typeof dataRec?.error === "string" ? dataRec.error : undefined);
         if (code !== "SESSION_BUSY") {
           recordError(res, "永久删除外部引擎会话失败");
         }
@@ -701,19 +713,48 @@ export function createElectronSessionActions(
           error: rawErr ? formatUserError(rawErr) : "永久删除外部引擎会话失败",
         };
       }
-      const prevSessions = [...state.sessions];
-      state.sessions = state.sessions.filter((s) => s.id !== sessionId);
-      delete state.messagesBySession[sessionId];
-      delete state.pendingApprovalsBySession[sessionId];
-      delete state.pendingQuestionsBySession[sessionId];
-      if (state.queuedMessagesBySession) {
-        delete state.queuedMessagesBySession[sessionId];
+      const preStoppedDeleteIds = new Set<string>([sessionId, ...descendantIds]);
+      const affectedSet = new Set<string>([
+        sessionId,
+        ...descendantIds,
+        ...extractAffectedSessionIds(dataRec),
+      ]);
+      const extraDeleteStop = Array.from(affectedSet).filter(
+        (id) => !preStoppedDeleteIds.has(id),
+      );
+      if (extraDeleteStop.length > 0) {
+        adapter.stopTracking?.(extraDeleteStop);
       }
-      if (state.lastUndoArchive?.sessionId === sessionId) {
+      const prevSessions = [...state.sessions];
+      state.sessions = state.sessions
+        .filter((s) => !affectedSet.has(s.id))
+        .map((s) => {
+          if (!s.subagentChildren?.some((c) => affectedSet.has(c.id))) {
+            return s;
+          }
+          return {
+            ...s,
+            subagentChildren: s.subagentChildren.filter(
+              (c) => !affectedSet.has(c.id),
+            ),
+          };
+        });
+      for (const id of affectedSet) {
+        delete state.messagesBySession[id];
+        delete state.pendingApprovalsBySession[id];
+        delete state.pendingQuestionsBySession[id];
+        if (state.queuedMessagesBySession) {
+          delete state.queuedMessagesBySession[id];
+        }
+      }
+      if (
+        state.lastUndoArchive &&
+        affectedSet.has(state.lastUndoArchive.sessionId)
+      ) {
         state.lastUndoArchive = null;
       }
       const transition = reconcileActiveSession(state, {
-        affectedSessionIds: new Set([sessionId]),
+        affectedSessionIds: affectedSet,
         prevSessions,
       });
       if (transition.changed && transition.nextActiveSession) {
@@ -848,29 +889,12 @@ export function createElectronSessionActions(
       if (target) target.queuedCount = 0;
       emit();
 
-      if (isAcpSessionId(sessionId)) {
-        acpPoller?.stopPolling(sessionId);
-        const res = await safeInvoke(() =>
-          api.acp?.sessionCancel({ nodeId, sessionId }),
-        );
-        if (!res?.ok) {
-          if (res?.code === "SUBAGENT_NOT_CANCELLABLE") {
-            abortingSessions?.delete(sessionId);
-            if (target && prevStatus) {
-              target.status = prevStatus;
-              emit();
-            }
-            if (prevStatus === "running" || prevStatus === "approval") {
-              acpPoller?.startPolling(nodeId, sessionId);
-            }
-          }
-          recordError(res, "停止外部引擎会话失败");
-          return;
-        }
-        return;
-      }
-
-      if (backendQueueItemIds.length > 0 && api.sessions?.updateQueue) {
+      const adapter = runtimeRegistry.adapterForSession(sessionId, target);
+      if (
+        adapter.capabilities.canQueue &&
+        backendQueueItemIds.length > 0 &&
+        api.sessions?.updateQueue
+      ) {
         await Promise.allSettled(
           backendQueueItemIds.map((itemId) =>
             safeInvoke(() =>
@@ -885,19 +909,26 @@ export function createElectronSessionActions(
         );
       }
 
-      const isSubagent = target?.origin === "subagent";
-      const stopReq = {
-        nodeId,
-        sessionId,
-        ...(isSubagent ? { isSubagent: true } : {}),
-      };
-      const res = await safeInvoke(() => api.sessions?.stop(stopReq));
+      const res = await adapter.stopSession(nodeId, sessionId, target);
       if (!res?.ok) {
-        const abortRes = await safeInvoke(() => api.chat?.abort(stopReq));
-        if (!abortRes?.ok) {
-          recordError(abortRes ?? res, "停止运行失败");
-          return;
+        if (res?.code === "SUBAGENT_NOT_CANCELLABLE") {
+          abortingSessions?.delete(sessionId);
+          if (target && prevStatus) {
+            target.status = prevStatus;
+            emit();
+          }
+          if (
+            adapter.id === "acp" &&
+            (prevStatus === "running" || prevStatus === "approval")
+          ) {
+            acpPoller?.startPolling(nodeId, sessionId);
+          }
         }
+        recordError(
+          res,
+          adapter.id === "dsh" ? "停止运行失败" : "停止外部引擎会话失败",
+        );
+        return;
       }
     },
     async removeQueuedMessage(sessionId, itemId) {
@@ -1163,8 +1194,12 @@ export function createElectronSessionActions(
               : undefined);
           if (isAcpProvider(targetProvider)) {
             const driverId = acpDriverIdFromProvider(targetProvider!);
+            const draftHost = state.hosts.find((h) => h.id === nodeId);
             const cwd =
-              worktreeResult?.worktreePath ?? (draft.cwd?.trim() || "/");
+              worktreeResult?.worktreePath ??
+              (draft.cwd?.trim() ||
+                draftHost?.workspaceEntries?.[0]?.cwd?.trim() ||
+                "/");
             const created = await safeInvoke(() =>
               api.acp?.sessionCreate({ nodeId, driverId, cwd }),
             );
@@ -1505,13 +1540,16 @@ export function createElectronSessionActions(
 
       abortingSessions?.delete(sessionId);
 
-      // Route to external ACP engine when the session is bound to an `acp:*` provider or `acp-*` session
-      const targetProvider =
-        session?.provider ??
-        (isAcpProvider(state.activeProvider)
-          ? state.activeProvider
-          : undefined);
-      if (isAcpSessionId(sessionId) || isAcpProvider(targetProvider)) {
+      // Route strictly by the materialized session's own runtime adapter — never
+      // fall back to global `state.activeProvider` for an existing non-draft
+      // session (prevents cold DSH sessions from being hijacked into a new empty
+      // ACP session when the user switches the default provider in settings).
+      const sessionAdapter = runtimeRegistry.adapterForSession(
+        sessionId,
+        session,
+      );
+      const targetProvider = session?.provider;
+      if (sessionAdapter.id === "acp") {
         // Optimistically append user message & enter running state immediately so the
         // UI transitions into the conversation view with zero perceived freeze while
         // the external ACP subprocess cold-starts in the background.
@@ -1701,6 +1739,7 @@ export function createElectronSessionActions(
         return;
       }
       const list = state.messagesBySession[sessionId] ?? [];
+      const hadNoLocalMessages = list.length === 0;
       list.push({
         id: `u-${Date.now()}`,
         seq: nextSeqFor(list),
@@ -1721,6 +1760,9 @@ export function createElectronSessionActions(
         optimisticRunningUntil?.set(sessionId, Date.now() + 8_000);
       }
       emit();
+      if (hadNoLocalMessages) {
+        void followActive(nodeId, sessionId);
+      }
     },
   };
 

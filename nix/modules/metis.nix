@@ -224,6 +224,9 @@ in
     );
     systemd.user.services.metis-server = mkIf cfg.server.enable (
       mkService "${cfg.package}/bin/metis server" serverEnv serverTokenFile
+      // {
+        path = [ pkgs.git ];
+      }
     );
   };
 }

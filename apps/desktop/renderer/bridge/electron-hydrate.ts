@@ -28,6 +28,7 @@ import {
   sameWorkspacePath,
   workspaceGitKey,
 } from "./path-utils";
+import { propagateArchivedToDescendants } from "./session-tree";
 import type {
   DesktopSnapshot,
   ExternalEngineInfo,
@@ -551,6 +552,7 @@ export async function hydrateNodeData(
       state,
       opts,
     );
+    propagateArchivedToDescendants(state.sessions);
     const activeNodeSessionIds = new Set(
       state.sessions
         .filter((s) => s.hostId === nodeId && !s.archived)
@@ -579,6 +581,7 @@ export async function hydrateNodeData(
       state,
       opts,
     );
+    propagateArchivedToDescendants(state.sessions);
   } else if (shouldSurfaceError(sessRes)) {
     state.lastError = sessRes?.error
       ? formatUserError(sessRes.error)

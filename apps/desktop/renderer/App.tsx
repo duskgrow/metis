@@ -10,6 +10,7 @@ import { createPortal } from "react-dom";
 import { AlertTriangle, Check, Folder, X } from "lucide-react";
 import { useMetisBridge } from "./bridge/context";
 import { isAcpSessionId } from "./bridge/electron-acp";
+import { computeRootWorkspaceSessionStats } from "./bridge/session-tree";
 import { workspaceGitKey } from "./bridge/electron-actions";
 import { pathBaseName, sameWorkspacePath } from "./bridge/path-utils";
 import { findBorrowableSessionId } from "./bridge/snapshot-utils";
@@ -973,33 +974,22 @@ function DesktopWorkspace({
         jumpTarget: undefined as SessionItem | undefined,
       };
     }
-    let idleCount = 0;
-    let acpIdleCount = 0;
-    let busyCount = 0;
-    let jumpTarget: SessionItem | undefined;
-    for (const s of snapshot.sessions) {
-      if (s.archived || s.isDraft) continue;
-      if (s.hostId !== removeWorktreeTarget.hostId || !s.cwd) continue;
-      if (!sameWorkspacePath(s.cwd, removeWorktreeTarget.worktree.path)) {
-        continue;
-      }
-      if (
-        s.status === "running" ||
-        s.status === "approval" ||
-        s.status === "question"
-      ) {
-        busyCount += 1;
-        if (!jumpTarget) {
-          jumpTarget = s;
-        }
-      } else {
-        idleCount += 1;
-        if (isAcpSessionId(s.id)) {
-          acpIdleCount += 1;
-        }
-      }
-    }
-    return { idleCount, acpIdleCount, busyCount, jumpTarget };
+    const stats = computeRootWorkspaceSessionStats(
+      snapshot.sessions,
+      (s) =>
+        s.hostId === removeWorktreeTarget.hostId &&
+        Boolean(s.cwd) &&
+        sameWorkspacePath(s.cwd, removeWorktreeTarget.worktree.path),
+    );
+    const acpIdleCount = stats.activeIdleSessions.filter(
+      (s) => Boolean(s.engineLabel) || isAcpSessionId(s.id),
+    ).length;
+    return {
+      idleCount: stats.activeIdleSessions.length,
+      acpIdleCount,
+      busyCount: stats.busySessions.length,
+      jumpTarget: stats.busySessions[0],
+    };
   }, [removeWorktreeTarget, snapshot.sessions]);
   const removeWorktreeHostOffline = useMemo(() => {
     if (!removeWorktreeTarget) return false;

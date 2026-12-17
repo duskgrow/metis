@@ -448,6 +448,12 @@ export function settleRunningTools(messages: MessageItem[]): void {
   }
 }
 
+function isNonAppendSurfaceEvent(ev: Rec): boolean {
+  const op = ev.surfaceOp;
+  if (op === undefined || op === "append") return false;
+  return true;
+}
+
 export function applyToolResultToMessages(
   messages: MessageItem[],
   entry: unknown,
@@ -455,6 +461,7 @@ export function applyToolResultToMessages(
 ): boolean {
   const ev = unwrapEvent(entry);
   if (!ev) return false;
+  if (isNonAppendSurfaceEvent(ev)) return false;
   const kind = str(ev.type) ?? str(ev.kind) ?? "";
   if (kind !== "tool/result" && kind !== "tool_result") return false;
   const data = isRec(ev.data) ? ev.data : ev;
@@ -839,6 +846,7 @@ export function normalizeWireEventMessage(
 ): MessageItem | null {
   const ev = unwrapEvent(entry);
   if (!isRec(entry) || !ev) return null;
+  if (isNonAppendSurfaceEvent(ev)) return null;
   const kind = str(ev.type) ?? str(ev.kind) ?? "",
     data = isRec(ev.data) ? ev.data : ev;
   const msgObj = isRec(data.message)

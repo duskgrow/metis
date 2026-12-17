@@ -22,7 +22,13 @@ import {
   type ElectronIpcResult,
 } from "./electron-ipc-types";
 import { createElectronSessionActions } from "./electron-session-actions";
-import { applyElectronStreamBatch } from "./electron-stream";
+import {
+  createDefaultSessionRuntimeRegistry,
+} from "./session-runtime";
+import {
+  applyElectronStreamBatch,
+  mergeSnapshotMessages,
+} from "./electron-stream";
 import { formatUserError } from "./error-messages";
 import { sameWorkspacePath } from "./path-utils";
 import {
@@ -112,13 +118,21 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       });
     },
   });
+  const runtimeRegistry = createDefaultSessionRuntimeRegistry({
+    api,
+    acpPoller,
+  });
 
   const unfollowSession = (
     nodeId: string | undefined,
     sessionId: string,
   ): void => {
-    if (isAcpSessionId(sessionId)) {
-      acpPoller.stopPolling(sessionId);
+    const adapter = runtimeRegistry.adapterForSession(
+      sessionId,
+      state.sessions.find((s) => s.id === sessionId),
+    );
+    if (adapter.stopTracking) {
+      adapter.stopTracking([sessionId]);
       return;
     }
     if (followed && followed.sessionId === sessionId) {
@@ -175,7 +189,7 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
         api.chat?.history({
           nodeId,
           sessionId,
-          limit: 100,
+          limit: 2000,
           ...(subagent ? { subagent } : {}),
         }),
       ),
@@ -184,11 +198,33 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     if (histRes?.ok && histRes.data !== undefined) {
       delete state.sessionErrorsBySession[sessionId];
       const existing = state.messagesBySession[sessionId];
+      const session = state.sessions.find((s) => s.id === sessionId);
+      const msgs = normalizeChatHistory(histRes.data, session?.telemetry);
+      const onlyOptimisticExisting = Boolean(
+        existing &&
+          existing.length > 0 &&
+          existing.every((m) => m.role === "user" && m.id.startsWith("u-")),
+      );
       if (!existing || existing.length === 0) {
-        const session = state.sessions.find((s) => s.id === sessionId);
-        const msgs = normalizeChatHistory(histRes.data, session?.telemetry);
         if (msgs.length > 0 || !existing)
           state.messagesBySession[sessionId] = msgs;
+      } else if (onlyOptimisticExisting && msgs.length > 0) {
+        state.messagesBySession[sessionId] = mergeSnapshotMessages(
+          existing,
+          msgs,
+        );
+      } else if (msgs.length > 0) {
+        const firstExistingSeq = existing[0]?.seq ?? 0;
+        const firstHistSeq = msgs[0]?.seq ?? 0;
+        if (firstHistSeq > 0 && firstExistingSeq > firstHistSeq) {
+          const existingIds = new Set(existing.map((m) => m.id));
+          const earlier = msgs.filter(
+            (m) => m.seq > 0 && m.seq < firstExistingSeq && !existingIds.has(m.id),
+          );
+          if (earlier.length > 0) {
+            state.messagesBySession[sessionId] = [...earlier, ...existing];
+          }
+        }
       }
     } else if (histRes && !histRes.ok) {
       const errRaw = histRes.error?.trim() || histRes.code?.trim();
@@ -251,6 +287,15 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       transitionActiveSession(transition);
     }
     emit();
+    const hydratedHost = state.hosts.find((h) => h.id === nodeId);
+    if (
+      hydratedHost?.status === "online" &&
+      hydratedHost.workspaceEntries?.some(
+        (entry) => Boolean(entry.cwd) && entry.isGitRepo === undefined,
+      )
+    ) {
+      void extra.checkWorkspacePaths(nodeId);
+    }
   };
 
   const resolveWorkspaceInfo = (
@@ -365,6 +410,7 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     refreshLiveState,
     followActive,
     acpPoller,
+    runtimeRegistry,
     createSession: (nodeId, workspaceId, initialDraftGit) =>
       sessionActions.createSession(nodeId, workspaceId, initialDraftGit),
     onActiveSessionTransition: transitionActiveSession,
@@ -380,6 +426,7 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     followActive,
     hydrateAndSync,
     acpPoller,
+    runtimeRegistry,
     abortingSessions,
     optimisticRunningUntil,
     onGitRefresh: (hostId, cwd, sessionId) => {

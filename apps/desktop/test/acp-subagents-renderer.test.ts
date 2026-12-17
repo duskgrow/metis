@@ -994,3 +994,185 @@ test("createAcpSessionPoller resolves hyphenated driverId child IDs even without
     poller.dispose();
   }
 });
+
+test("createAcpSessionPoller handles resetRequired full replay without losing trailing optimistic user message", async () => {
+  const sid = "acp-agy-reset-1";
+  const state = makeSnapshot({
+    hosts: [makeHost()],
+    sessions: [makeSession(sid, { provider: "acp:agy", status: "running" })],
+    messagesBySession: {
+      [sid]: [
+        {
+          id: "u-1700000001234",
+          seq: 1,
+          role: "user",
+          content: "Just sent turn 2",
+          timestamp: "10:05",
+        },
+      ],
+    },
+  });
+
+  const api = {
+    acp: {
+      sessionEvents: async () => ({
+        ok: true,
+        data: {
+          resetRequired: true,
+          session: { sessionId: sid, state: "running", lastSeq: 2 },
+          events: [
+            {
+              seq: 1,
+              timestamp: 10_000,
+              event: {
+                kind: "message_chunk",
+                role: "user",
+                text: "Turn 1 prompt",
+              },
+            },
+            {
+              seq: 2,
+              timestamp: 10_500,
+              event: {
+                kind: "message_chunk",
+                role: "assistant",
+                text: "Turn 1 answer",
+              },
+            },
+          ],
+        },
+      }),
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const poller = createAcpSessionPoller({ api, state, emit: () => {} });
+  try {
+    await poller.pollOnce("local", sid);
+    const msgs = state.messagesBySession[sid] ?? [];
+    assert.deepEqual(
+      msgs.map((m) => [m.role, m.content]),
+      [
+        ["user", "Turn 1 prompt"],
+        ["assistant", "Turn 1 answer"],
+        ["user", "Just sent turn 2"],
+      ],
+    );
+  } finally {
+    poller.dispose();
+  }
+});
+
+test("createAcpSessionPoller resetRequired replay deduplicates attachment-only optimistic user prompts", async () => {
+  const { serializePromptWithAttachments } = await import(
+    "../renderer/bridge/context-serialization.ts"
+  );
+  const sid = "acp-agy-reset-attachment-1";
+  const attachment = {
+    id: "att-1",
+    kind: "file" as const,
+    label: "main.ts",
+    filePath: "src/main.ts",
+  };
+  const state = makeSnapshot({
+    hosts: [makeHost()],
+    sessions: [makeSession(sid, { provider: "acp:agy", status: "running" })],
+    messagesBySession: {
+      [sid]: [
+        {
+          id: "u-attachment",
+          seq: 1,
+          role: "user",
+          content: "",
+          attachments: [attachment],
+          timestamp: "10:05",
+        },
+      ],
+    },
+  });
+
+  const api = {
+    acp: {
+      sessionEvents: async () => ({
+        ok: true,
+        data: {
+          resetRequired: true,
+          session: { sessionId: sid, state: "running", lastSeq: 1 },
+          events: [
+            {
+              seq: 1,
+              timestamp: 10_000,
+              event: {
+                kind: "message_chunk",
+                role: "user",
+                text: serializePromptWithAttachments("", [attachment]),
+              },
+            },
+          ],
+        },
+      }),
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const poller = createAcpSessionPoller({ api, state, emit: () => {} });
+  try {
+    await poller.pollOnce("local", sid);
+    const msgs = state.messagesBySession[sid] ?? [];
+    assert.deepEqual(
+      msgs.map((m) => [m.role, m.content]),
+      [["user", serializePromptWithAttachments("", [attachment])]],
+    );
+  } finally {
+    poller.dispose();
+  }
+});
+
+test("SessionRuntimeRegistry dispatches DSH, ACP, and newly registered custom RPC engines cleanly", async () => {
+  const { createDefaultSessionRuntimeRegistry } = await import(
+    "../renderer/bridge/session-runtime.ts"
+  );
+  const registry = createDefaultSessionRuntimeRegistry({
+    api: {} as ElectronDesktopApi,
+  });
+
+  // Built-in adapters
+  assert.equal(registry.adapterForSession("s-dsh-1").id, "dsh");
+  assert.equal(registry.adapterForSession("acp-agy-1").id, "acp");
+  assert.equal(registry.adapterForProvider("openai").id, "dsh");
+  assert.equal(registry.adapterForProvider("acp:agy").id, "acp");
+
+  // Registering a future external engine (e.g. pi RPC) intercepts its owned sessions/providers
+  const stopped: string[] = [];
+  registry.register({
+    id: "pi-rpc",
+    capabilities: {
+      canFork: false,
+      canDelete: true,
+      canQueue: false,
+      canSteer: true,
+      canRename: false,
+      canPin: false,
+      supportsTurnDiff: false,
+    },
+    ownsSession: (sid, s) => sid.startsWith("pi-") || s?.provider === "rpc:pi",
+    ownsProvider: (p) => p === "rpc:pi",
+    archiveTree: async () => ({
+      result: { ok: true, data: {} },
+      archivedDescendantIds: [],
+    }),
+    restoreTree: async () => ({
+      result: { ok: true, data: {} },
+      restoredDescendantIds: [],
+    }),
+    stopSession: async (_nodeId, sid) => {
+      stopped.push(sid);
+      return { ok: true, data: {} };
+    },
+    selectModel: async () => ({ ok: true, data: {} }),
+  });
+
+  const piAdapter = registry.adapterForSession("pi-session-42");
+  assert.equal(piAdapter.id, "pi-rpc");
+  assert.equal(registry.adapterForProvider("rpc:pi").id, "pi-rpc");
+  await piAdapter.stopSession("local", "pi-session-42");
+  assert.deepEqual(stopped, ["pi-session-42"]);
+});

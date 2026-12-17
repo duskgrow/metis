@@ -658,7 +658,7 @@ test("subagent history errors, session.error, session.removed in-place lifecycle
   assert.deepEqual(historyCalls.at(-1), {
     nodeId: "local",
     sessionId: "sub-1",
-    limit: 100,
+    limit: 2000,
     subagent: { parentSessionId: "p-1", mode: "continuable" },
   });
   assert.ok(snap.sessionErrorsBySession?.["sub-1"]);

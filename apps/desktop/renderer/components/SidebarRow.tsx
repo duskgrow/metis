@@ -564,7 +564,7 @@ export function SidebarRow({
             >
               <Pin size={13} />
             </button>
-          ) : (
+          ) : !isSubagentChildRow ? (
             <button
               type="button"
               className="icon-btn icon-btn-sm"
@@ -574,7 +574,7 @@ export function SidebarRow({
             >
               <Archive size={13} />
             </button>
-          )}
+          ) : null}
           <button
             type="button"
             className="icon-btn icon-btn-sm"

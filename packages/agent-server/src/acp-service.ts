@@ -11,14 +11,17 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { stat, unlink } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { resolveMetisAcpSessionsDir } from '@metis/dsh-adapter'
 import {
-  buildUserShellPathProbeArgv,
-  detectUserShell,
-  parseUserShellPathProbeOutput,
-  resolveMetisAcpSessionsDir,
-} from '@metis/dsh-adapter'
+  expandHostCwd,
+  resolveHostCommandEnv,
+  resolveHostUserShellPath,
+} from './host-runtime-env.ts'
+import {
+  resolveHostConfigOptionId,
+  type HostExternalEngineRuntime,
+} from './engine-contract.ts'
 import {
   AcpClient,
   AcpSupervisor,
@@ -273,6 +276,8 @@ export interface PersistedAcpSessionFile {
   readonly subagentSource?: AcpSubagentSource
   readonly subagentTiming?: AcpSubagentTiming
   readonly subagentChildren?: ReadonlyArray<AcpSubagentChildSummary>
+  /** Highest seq affected by coalescing/truncation; cursors below it require a full replay. */
+  readonly compactedUpToSeq?: number
   readonly nextSeq: number
   readonly events: readonly AcpSessionEventEnvelope[]
 }
@@ -369,6 +374,7 @@ interface TrackedSession {
   subagentChildren?: AcpSubagentChildSummary[]
   readonly events: AcpSessionEventEnvelope[]
   nextSeq: number
+  compactedUpToSeq: number
   activePrompts: number
   readonly pendingPermissions: Map<string, PendingPermissionEntry>
 }
@@ -387,15 +393,14 @@ interface DriverQuotaProbeOutcome {
   readonly error?: string
 }
 
-const MAX_BUFFERED_EVENTS_PER_SESSION = 2000
+const IN_MEMORY_COMPACT_THRESHOLD = 4_000
+const MAX_BUFFERED_EVENTS_PER_SESSION = 20_000
 const SESSION_FLUSH_DEBOUNCE_MS = 150
 const DEFAULT_PROBE_TIMEOUT_MS = 15_000
 const AUTO_QUOTA_COOLDOWN_MS = 5 * 60 * 1000
 const LOW_QUOTA_AUTO_COOLDOWN_MS = 60 * 1000
 const MANUAL_QUOTA_COOLDOWN_MS = 15 * 1000
 const QUOTA_RESET_GRACE_MS = 5 * 1000
-const USER_SHELL_PATH_PROBE_TIMEOUT_MS = 10_000
-const USER_SHELL_PATH_PROBE_MAX_BYTES = 1024 * 1024
 const AGY_PARENT_SYNC_ACTIVE_THROTTLE_MS = 750
 const AGY_PARENT_SYNC_IDLE_THROTTLE_MS = 2_000
 const AGY_LIST_RECENT_WINDOW_MS = 10 * 60 * 1000
@@ -458,75 +463,203 @@ function hasCrossedResetBoundary(snapshot: QuotaSnapshot | undefined, nowMs: num
   return false
 }
 
-let cachedUserShellPath: Promise<string | undefined> | undefined
-
-function probeUserShellPath(): Promise<string | undefined> {
-  if (process.platform === 'win32') return Promise.resolve(undefined)
-  const env = { ...process.env }
-  const shell = detectUserShell({ env, platform: process.platform })
-  const argv = buildUserShellPathProbeArgv(shell)
-  const command = argv[0]
-  if (!command) return Promise.resolve(undefined)
-  const args = argv.slice(1)
-  return new Promise((resolvePromise) => {
-    let settled = false
-    let output = ''
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const finish = (value: string | undefined): void => {
-      if (settled) return
-      settled = true
-      if (timer) clearTimeout(timer)
-      resolvePromise(value)
-    }
-    let child: ReturnType<typeof spawn> | undefined
-    try {
-      child = spawn(command, args, {
-        cwd: homedir(),
-        env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-      })
-    } catch {
-      finish(undefined)
-      return
-    }
-    if (!child) {
-      finish(undefined)
-      return
-    }
-    const proc = child
-    timer = setTimeout(() => {
-      try {
-        proc.kill('SIGKILL')
-      } catch {
-        // Ignore already exited shell.
-      }
-      finish(undefined)
-    }, USER_SHELL_PATH_PROBE_TIMEOUT_MS)
-    timer.unref?.()
-    proc.stdout?.setEncoding('utf8')
-    proc.stdout?.on('data', (chunk: string) => {
-      output += chunk
-      if (output.length > USER_SHELL_PATH_PROBE_MAX_BYTES) {
-        try {
-          proc.kill('SIGKILL')
-        } catch {
-          // Ignore already exited shell.
+function mergeToolCallSnapshots(
+  prev: AcpToolCallSnapshot,
+  next: AcpToolCallSnapshot,
+): AcpToolCallSnapshot {
+  const mergedRefs =
+    next.referencedSessionIds && next.referencedSessionIds.length > 0
+      ? next.referencedSessionIds
+      : prev.referencedSessionIds
+  return {
+    ...prev,
+    ...next,
+    toolCallId: next.toolCallId,
+    ...(next.name ?? prev.name ? { name: next.name ?? prev.name } : {}),
+    ...(next.title || prev.title ? { title: next.title || prev.title } : {}),
+    ...(next.kind ?? prev.kind ? { kind: next.kind ?? prev.kind } : {}),
+    ...(next.status ?? prev.status ? { status: next.status ?? prev.status } : {}),
+    ...(next.rawInput !== undefined
+      ? { rawInput: next.rawInput }
+      : prev.rawInput !== undefined
+        ? { rawInput: prev.rawInput }
+        : {}),
+    ...(next.rawOutput !== undefined
+      ? { rawOutput: next.rawOutput }
+      : prev.rawOutput !== undefined
+        ? { rawOutput: prev.rawOutput }
+        : {}),
+    ...(next.content !== undefined
+      ? { content: next.content }
+      : prev.content !== undefined
+        ? { content: prev.content }
+        : {}),
+    ...(next.locations !== undefined
+      ? { locations: next.locations }
+      : prev.locations !== undefined
+        ? { locations: prev.locations }
+        : {}),
+    ...(next.parentToolCallId ?? prev.parentToolCallId
+      ? { parentToolCallId: next.parentToolCallId ?? prev.parentToolCallId }
+      : {}),
+    ...(mergedRefs ? { referencedSessionIds: mergedRefs } : {}),
+    ...(next.textContent !== undefined
+      ? { textContent: next.textContent }
+      : prev.textContent !== undefined
+        ? { textContent: prev.textContent }
+        : {}),
+    ...(next.originChildDriverSessionId ?? prev.originChildDriverSessionId
+      ? {
+          originChildDriverSessionId:
+            next.originChildDriverSessionId ?? prev.originChildDriverSessionId,
         }
-        finish(undefined)
+      : {}),
+    ...(next.isSubagentTool !== undefined
+      ? { isSubagentTool: next.isSubagentTool }
+      : prev.isSubagentTool !== undefined
+        ? { isSubagentTool: prev.isSubagentTool }
+        : {}),
+  }
+}
+
+function mergeUsageSnapshots(
+  prev: AcpUsageSnapshot,
+  next: AcpUsageSnapshot,
+): AcpUsageSnapshot {
+  return {
+    ...prev,
+    ...next,
+  }
+}
+
+/**
+ * Coalesce consecutive streaming token chunks (`thought_chunk`, assistant
+ * `message_chunk`, chunked `session_message`), redundant `tool_call` progress
+ * updates for the same `toolCallId`, and back-to-back `usage` snapshots into
+ * compact envelopes while preserving chronological order and strictly monotonic
+ * `seq` numbers. Prevents multi-turn sessions from losing earlier turns to raw
+ * chunk buffer caps.
+ */
+export function coalesceSessionEvents(
+  events: readonly AcpSessionEventEnvelope[],
+): AcpSessionEventEnvelope[] {
+  const out: AcpSessionEventEnvelope[] = []
+  for (const env of events) {
+    const ev = env.event
+    const prev = out[out.length - 1]
+    if (prev) {
+      const prevEv = prev.event
+      if (
+        ev.kind === 'thought_chunk' &&
+        prevEv.kind === 'thought_chunk' &&
+        ev.sessionId === prevEv.sessionId &&
+        ev.messageId === prevEv.messageId
+      ) {
+        out[out.length - 1] = {
+          seq: env.seq,
+          timestamp: env.timestamp,
+          event: {
+            ...prevEv,
+            text: `${prevEv.text}${ev.text}`,
+          },
+        }
+        continue
       }
-    })
-    proc.stderr?.resume()
-    proc.on('error', () => finish(undefined))
-    proc.on('close', (code) => {
-      finish(code === 0 ? parseUserShellPathProbeOutput(output) : undefined)
-    })
-  })
+      if (
+        ev.kind === 'message_chunk' &&
+        prevEv.kind === 'message_chunk' &&
+        ev.role === 'assistant' &&
+        prevEv.role === 'assistant' &&
+        ev.sessionId === prevEv.sessionId &&
+        ev.messageId === prevEv.messageId
+      ) {
+        out[out.length - 1] = {
+          seq: env.seq,
+          timestamp: env.timestamp,
+          event: {
+            ...prevEv,
+            text: `${prevEv.text}${ev.text}`,
+          },
+        }
+        continue
+      }
+      if (
+        ev.kind === 'session_message' &&
+        prevEv.kind === 'session_message' &&
+        ev.isChunk === true &&
+        prevEv.isChunk === true &&
+        ev.sessionId === prevEv.sessionId &&
+        ev.role === prevEv.role &&
+        ev.messageId === prevEv.messageId
+      ) {
+        out[out.length - 1] = {
+          seq: env.seq,
+          timestamp: env.timestamp,
+          event: {
+            ...prevEv,
+            text: `${prevEv.text}${ev.text}`,
+          },
+        }
+        continue
+      }
+      if (
+        ev.kind === 'usage' &&
+        prevEv.kind === 'usage' &&
+        ev.sessionId === prevEv.sessionId
+      ) {
+        out[out.length - 1] = {
+          seq: env.seq,
+          timestamp: env.timestamp,
+          event: {
+            ...ev,
+            usage: mergeUsageSnapshots(prevEv.usage, ev.usage),
+          },
+        }
+        continue
+      }
+    }
+
+    if (ev.kind === 'tool_call') {
+      // Collapse duplicate status updates for the same toolCallId within the
+      // current contiguous run of tool_call events, moving the merged snapshot
+      // to the tail so envelope `seq` remains strictly monotonic.
+      let matchIdx = -1
+      for (let i = out.length - 1; i >= 0; i -= 1) {
+        const candidate = out[i]!
+        if (candidate.event.kind !== 'tool_call') break
+        if (
+          candidate.event.sessionId === ev.sessionId &&
+          candidate.event.tool.toolCallId === ev.tool.toolCallId
+        ) {
+          matchIdx = i
+          break
+        }
+      }
+      if (matchIdx >= 0) {
+        const prior = out[matchIdx]!
+        if (prior.event.kind === 'tool_call') {
+          const mergedTool = mergeToolCallSnapshots(prior.event.tool, ev.tool)
+          out.splice(matchIdx, 1)
+          out.push({
+            seq: env.seq,
+            timestamp: env.timestamp,
+            event: {
+              ...ev,
+              tool: mergedTool,
+            },
+          })
+          continue
+        }
+      }
+    }
+
+    out.push(env)
+  }
+  return out
 }
 
 function resolveUserShellPath(): Promise<string | undefined> {
-  cachedUserShellPath ??= probeUserShellPath()
-  return cachedUserShellPath
+  return resolveHostUserShellPath()
 }
 
 function defaultExecCommand(
@@ -970,7 +1103,8 @@ function diffHydratedTranscriptEvents(
   return { toAppend, emittedCounts }
 }
 
-export class MetisAcpService {
+export class MetisAcpService implements HostExternalEngineRuntime {
+  readonly protocol = 'acp' as const
   private readonly configFile: string
   private readonly sessionsDir: string
   private readonly now: () => number
@@ -1038,10 +1172,29 @@ export class MetisAcpService {
   }
 
   private async loadRuntimeEnv(): Promise<NodeJS.ProcessEnv> {
-    const baseEnv: NodeJS.ProcessEnv = { ...process.env }
-    const userPath = await this.userShellPathResolver().catch(() => undefined)
-    if (!userPath) return baseEnv
-    return { ...baseEnv, PATH: userPath }
+    return resolveHostCommandEnv({
+      userShellPathResolver: this.userShellPathResolver,
+    })
+  }
+
+  private usesAgyBrainSidecar(tracked: TrackedSession): boolean {
+    if (tracked.origin === 'subagent') return false
+    const driver = this.getDriver(tracked.driverId)
+    return (
+      driver?.vendorPlugin?.subagentSidecarKind === 'agy-brain' ||
+      tracked.driverId === 'agy'
+    )
+  }
+
+  private isSubagentTriggerToolForSession(
+    tracked: TrackedSession,
+    tool: AcpToolCallSnapshot,
+  ): boolean {
+    const driver = this.getDriver(tracked.driverId)
+    if (driver?.vendorPlugin?.isSubagentTriggerTool) {
+      return driver.vendorPlugin.isSubagentTriggerTool(tool)
+    }
+    return isAgySubagentTriggerTool(tool)
   }
 
   getAllDrivers(): AcpEngineDriver[] {
@@ -1498,8 +1651,7 @@ export class MetisAcpService {
     const parents: TrackedSession[] = []
     for (const tracked of this.trackedSessions.values()) {
       if (
-        tracked.driverId !== 'agy' ||
-        tracked.origin === 'subagent' ||
+        !this.usesAgyBrainSidecar(tracked) ||
         tracked.archived ||
         !tracked.driverSessionId?.trim()
       ) {
@@ -1533,7 +1685,7 @@ export class MetisAcpService {
   ): Promise<void> {
     const tracked = this.trackedSessions.get(sessionId)
     if (!tracked) return
-    if (tracked.driverId === 'agy' && tracked.origin !== 'subagent') {
+    if (this.usesAgyBrainSidecar(tracked)) {
       await this.syncAgySubagentsForParent(tracked, { force: opts?.force }).catch(() => {})
       return
     }
@@ -1592,8 +1744,9 @@ export class MetisAcpService {
     const sessionKey = `acp-${driver.id}-${randomUUID()}`
     const env = await this.getRuntimeEnv()
 
+    const resolvedCwd = expandHostCwd(params.cwd)
     const { session, created } = await this.supervisor.openSession(sessionKey, driver, {
-      cwd: params.cwd,
+      cwd: resolvedCwd,
       additionalDirectories: params.additionalDirectories,
       mcpServers: params.mcpServers,
       commandOverride,
@@ -1612,7 +1765,7 @@ export class MetisAcpService {
       sessionId: sessionKey,
       driverId: driver.id,
       driverName: driver.displayName,
-      cwd: params.cwd,
+      cwd: resolvedCwd,
       ...(params.title ? { title: params.title } : {}),
       state: 'idle',
       createdAtMs: session.createdAtMs,
@@ -1632,6 +1785,7 @@ export class MetisAcpService {
       ...(created.tier ? { tier: created.tier } : {}),
       events: [],
       nextSeq: 1,
+      compactedUpToSeq: 0,
       activePrompts: 0,
       pendingPermissions: new Map(),
     }
@@ -1643,14 +1797,30 @@ export class MetisAcpService {
   getSessionEvents(sessionId: string, sinceSeq = 0): {
     readonly session: AcpSessionSummary
     readonly events: readonly AcpSessionEventEnvelope[]
+    readonly resetRequired?: boolean
     readonly engine?: AcpEngineSummary
   } {
     const tracked = this.trackedSessions.get(sessionId)
     if (!tracked) {
       throw new JsonRpcError(-32002, `Unknown ACP session: ${sessionId}`)
     }
-    const events = sinceSeq > 0 ? tracked.events.filter((e) => e.seq > sinceSeq) : [...tracked.events]
+    const lastSeq = tracked.nextSeq - 1
     const driver = this.getDriver(tracked.driverId)
+    const cursorLaggingCompaction =
+      sinceSeq > 0 && tracked.compactedUpToSeq > 0 && sinceSeq < tracked.compactedUpToSeq
+    const cursorRegressed = sinceSeq > 0 && sinceSeq > lastSeq
+    if (cursorLaggingCompaction || cursorRegressed) {
+      return {
+        session: this.toSessionSummary(tracked),
+        events: coalesceSessionEvents(tracked.events),
+        resetRequired: true,
+        ...(driver ? { engine: this.buildEngineSummary(driver) } : {}),
+      }
+    }
+    const events =
+      sinceSeq > 0
+        ? tracked.events.filter((e) => e.seq > sinceSeq)
+        : coalesceSessionEvents(tracked.events)
     return {
       session: this.toSessionSummary(tracked),
       events,
@@ -1838,7 +2008,7 @@ export class MetisAcpService {
         tracked.state = 'idle'
       }
       if (this.trackedSessions.has(params.sessionId)) {
-        if (tracked.driverId === 'agy' && tracked.origin !== 'subagent') {
+        if (this.usesAgyBrainSidecar(tracked)) {
           await this.syncAgySubagentsForParent(tracked, { force: true }).catch(() => {})
         }
         if (this.trackedSessions.has(params.sessionId)) {
@@ -1864,23 +2034,29 @@ export class MetisAcpService {
         '该会话已归档，请先恢复后再修改配置',
       )
     }
+    const driver = this.getDriver(tracked.driverId)
+    const targetConfigId = resolveHostConfigOptionId(
+      tracked.configOptions,
+      params.configId,
+      driver?.vendorPlugin?.effortConfigIds,
+    )
     const managed = this.supervisor.getSession(params.sessionId)
     if (managed) {
-      const updated = await managed.client.setConfigOption(managed.sessionId, params.configId, params.value)
+      const updated = await managed.client.setConfigOption(managed.sessionId, targetConfigId, params.value)
       if (updated.length > 0) {
         tracked.configOptions = updated
       }
     } else {
-      const hasExisting = tracked.configOptions.some((o) => o.id === params.configId)
+      const hasExisting = tracked.configOptions.some((o) => o.id === targetConfigId)
       tracked.configOptions = hasExisting
         ? tracked.configOptions.map((o) =>
-            o.id === params.configId ? { ...o, currentValue: params.value } : o,
+            o.id === targetConfigId ? { ...o, currentValue: params.value } : o,
           )
         : [
             ...tracked.configOptions,
             {
-              id: params.configId,
-              name: params.configId,
+              id: targetConfigId,
+              name: targetConfigId,
               type: 'select',
               currentValue: params.value,
               options: [{ value: params.value, name: params.value }],
@@ -1954,69 +2130,60 @@ export class MetisAcpService {
   async archiveSession(
     sessionId: string,
     opts?: { readonly force?: boolean },
-  ): Promise<{ readonly ok: true; readonly session: AcpSessionSummary }> {
+  ): Promise<{
+    readonly ok: true
+    readonly session: AcpSessionSummary
+    readonly affectedSessionIds: readonly string[]
+  }> {
     const tracked = this.trackedSessions.get(sessionId)
     if (!tracked) {
       throw new AcpServiceError(404, 'SESSION_NOT_FOUND', `Unknown ACP session: ${sessionId}`)
     }
-    const isBusy =
-      tracked.state === 'running' ||
-      tracked.activePrompts > 0 ||
-      tracked.pendingPermissions.size > 0
-    if (isBusy && !opts?.force) {
+    const descendantIds = this.collectDescendantSessionIds(sessionId)
+    const allIds = [sessionId, ...descendantIds]
+    const anyBusy = allIds.some((id) => {
+      const entry = this.trackedSessions.get(id)
+      return entry ? this.isTrackedSessionBusy(entry) : false
+    })
+    if (anyBusy && !opts?.force) {
       throw new AcpServiceError(
         409,
         'SESSION_BUSY',
-        '会话正在运行，请先停止或勾选强制归档',
+        '会话或其子代理正在运行，请先停止或勾选强制归档',
       )
     }
     const archivedAtMs = this.now()
-    const descendantIds = this.collectDescendantSessionIds(sessionId)
-    for (const pending of tracked.pendingPermissions.values()) {
-      pending.resolve({ outcome: { outcome: 'cancelled' } })
-    }
-    tracked.pendingPermissions.clear()
-    try {
-      await this.supervisor.closeSession(sessionId)
-    } catch {
-      // Best-effort: release OS cwd handles even if subprocess already exited.
-    }
-    tracked.archived = true
-    tracked.archivedAtMs = archivedAtMs
-    tracked.state = tracked.origin === 'subagent' && tracked.state === 'error' ? 'error' : 'idle'
-    tracked.activePrompts = 0
-    if (tracked.origin === 'subagent' && tracked.subagentTiming?.active) {
-      tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, tracked.state, archivedAtMs)
-    }
-    this.flushSessionNow(tracked)
-
-    for (const descId of descendantIds) {
-      const desc = this.trackedSessions.get(descId)
-      if (!desc) continue
-      for (const pending of desc.pendingPermissions.values()) {
+    for (const id of allIds) {
+      const entry = this.trackedSessions.get(id)
+      if (!entry) continue
+      for (const pending of entry.pendingPermissions.values()) {
         pending.resolve({ outcome: { outcome: 'cancelled' } })
       }
-      desc.pendingPermissions.clear()
+      entry.pendingPermissions.clear()
       try {
-        await this.supervisor.closeSession(descId)
+        await this.supervisor.closeSession(id)
       } catch {
-        // Best-effort close for descendant subagents.
+        // Best-effort: release OS cwd handles even if subprocess already exited.
       }
-      desc.archived = true
-      desc.archivedAtMs = archivedAtMs
-      desc.state = desc.state === 'error' ? 'error' : 'idle'
-      desc.activePrompts = 0
-      if (desc.subagentTiming?.active) {
-        desc.subagentTiming = updateSubagentTiming(desc.subagentTiming, desc.state, archivedAtMs)
+      entry.archived = true
+      entry.archivedAtMs = archivedAtMs
+      entry.state = entry.origin === 'subagent' && entry.state === 'error' ? 'error' : 'idle'
+      entry.activePrompts = 0
+      if (entry.origin === 'subagent' && entry.subagentTiming?.active) {
+        entry.subagentTiming = updateSubagentTiming(entry.subagentTiming, entry.state, archivedAtMs)
       }
-      this.flushSessionNow(desc)
+      this.flushSessionNow(entry)
     }
-    return { ok: true, session: this.toSessionSummary(tracked) }
+    return { ok: true, session: this.toSessionSummary(tracked), affectedSessionIds: allIds }
   }
 
   async restoreSession(
     sessionId: string,
-  ): Promise<{ readonly ok: true; readonly session: AcpSessionSummary }> {
+  ): Promise<{
+    readonly ok: true
+    readonly session: AcpSessionSummary
+    readonly affectedSessionIds: readonly string[]
+  }> {
     const tracked = this.trackedSessions.get(sessionId)
     if (!tracked) {
       throw new AcpServiceError(404, 'SESSION_NOT_FOUND', `Unknown ACP session: ${sessionId}`)
@@ -2028,12 +2195,14 @@ export class MetisAcpService {
         '该会话所在目录或 Worktree 已不存在，无法恢复，仅支持只读回看',
       )
     }
+    const descendantIds = this.collectDescendantSessionIds(sessionId)
+    const allIds = [sessionId, ...descendantIds]
     tracked.archived = false
     tracked.archivedAtMs = undefined
     tracked.state = tracked.origin === 'subagent' && tracked.state === 'error' ? 'error' : 'idle'
     this.flushSessionNow(tracked)
 
-    for (const descId of this.collectDescendantSessionIds(sessionId)) {
+    for (const descId of descendantIds) {
       const desc = this.trackedSessions.get(descId)
       if (!desc) continue
       desc.archived = false
@@ -2041,7 +2210,7 @@ export class MetisAcpService {
       desc.state = desc.state === 'error' ? 'error' : 'idle'
       this.flushSessionNow(desc)
     }
-    return { ok: true, session: this.toSessionSummary(tracked) }
+    return { ok: true, session: this.toSessionSummary(tracked), affectedSessionIds: allIds }
   }
 
   async deleteSession(
@@ -2058,22 +2227,21 @@ export class MetisAcpService {
       await this.removePersistedSessionFile(sessionId)
       return { ok: true }
     }
-    const isBusy =
-      tracked.state === 'running' ||
-      tracked.activePrompts > 0 ||
-      tracked.pendingPermissions.size > 0
-    if (isBusy && !opts?.force) {
+    const descendantIds = this.collectDescendantSessionIds(sessionId)
+    const idsToDelete = [sessionId, ...descendantIds]
+    const anyBusy = idsToDelete.some((id) => {
+      const entry = this.trackedSessions.get(id)
+      return entry ? this.isTrackedSessionBusy(entry) : false
+    })
+    if (anyBusy && !opts?.force) {
       throw new AcpServiceError(
         409,
         'SESSION_BUSY',
-        '会话正在运行，请先停止或勾选强制删除',
+        '会话或其子代理正在运行，请先停止或勾选强制删除',
       )
     }
-    const descendantIds = this.collectDescendantSessionIds(sessionId)
     const parentIdToUpdate =
       tracked.origin === 'subagent' ? tracked.parentSessionId : undefined
-
-    const idsToDelete = [sessionId, ...descendantIds]
     for (const id of idsToDelete) {
       const item = this.trackedSessions.get(id)
       if (item) {
@@ -2219,8 +2387,14 @@ export class MetisAcpService {
     }
     tracked.events.push({ seq: tracked.nextSeq, timestamp: ts, event })
     tracked.nextSeq += 1
-    if (tracked.events.length > MAX_BUFFERED_EVENTS_PER_SESSION) {
-      tracked.events.splice(0, tracked.events.length - MAX_BUFFERED_EVENTS_PER_SESSION)
+    if (tracked.events.length > IN_MEMORY_COMPACT_THRESHOLD) {
+      const compacted = coalesceSessionEvents(tracked.events)
+      if (compacted.length > MAX_BUFFERED_EVENTS_PER_SESSION) {
+        compacted.splice(0, compacted.length - MAX_BUFFERED_EVENTS_PER_SESSION)
+      }
+      tracked.events.splice(0, tracked.events.length, ...compacted)
+      const tailSeq = tracked.events[tracked.events.length - 1]?.seq ?? 0
+      tracked.compactedUpToSeq = Math.max(tracked.compactedUpToSeq, tailSeq)
     }
   }
 
@@ -2249,6 +2423,16 @@ export class MetisAcpService {
       }
     }
     return result
+  }
+
+  private isTrackedSessionBusy(entry: TrackedSession): boolean {
+    return (
+      entry.state === 'running' ||
+      entry.state === 'requires_action' ||
+      entry.state === 'waiting_permission' ||
+      entry.activePrompts > 0 ||
+      entry.pendingPermissions.size > 0
+    )
   }
 
   private hasRunningSubagentChild(parentSessionId: string): boolean {
@@ -2399,6 +2583,7 @@ export class MetisAcpService {
         subagentSource: event.source ?? 'protocol',
         events: [],
         nextSeq: 1,
+        compactedUpToSeq: 0,
         activePrompts: 0,
         pendingPermissions: new Map(),
       }
@@ -2432,9 +2617,15 @@ export class MetisAcpService {
       } else if (!child.subagentSource) {
         child.subagentSource = 'protocol'
       }
-      child.state = nextState
+      if (parent.archived) {
+        child.archived = true
+        child.archivedAtMs = parent.archivedAtMs ?? child.archivedAtMs ?? ts
+        child.state = nextState === 'error' ? 'error' : 'idle'
+      } else {
+        child.state = nextState
+      }
       child.lastActivityMs = Math.max(child.lastActivityMs, ts)
-      child.subagentTiming = updateSubagentTiming(child.subagentTiming, nextState, ts, {
+      child.subagentTiming = updateSubagentTiming(child.subagentTiming, child.state, ts, {
         stopReason: event.stopReason,
       })
     }
@@ -2544,8 +2735,12 @@ export class MetisAcpService {
             subagentTiming: nextTiming,
             events: [],
             nextSeq: 1,
+            compactedUpToSeq: 0,
             activePrompts: 0,
             pendingPermissions: new Map(),
+          }
+          if (currentParent.archived && child.state === 'running') {
+            child.state = 'idle'
           }
           this.trackedSessions.set(childMetisId, child)
         } else {
@@ -2559,7 +2754,13 @@ export class MetisAcpService {
           child.title = title
           child.subagentLabel = label
           if (name) child.subagentName = name
-          child.state = snap.state
+          if (currentParent.archived) {
+            child.archived = true
+            child.archivedAtMs = currentParent.archivedAtMs ?? child.archivedAtMs ?? ts
+            child.state = snap.state === 'error' ? 'error' : 'idle'
+          } else {
+            child.state = snap.state
+          }
           child.lastActivityMs = updatedAtMs
           child.subagentTiming = nextTiming
         }
@@ -2738,7 +2939,7 @@ export class MetisAcpService {
           tracked.state = event.state
           if (event.state === 'idle') {
             flushImmediately = true
-            if (tracked.driverId === 'agy') {
+            if (this.usesAgyBrainSidecar(tracked)) {
               void this.syncAgySubagentsForParent(tracked, { force: true }).catch(() => {})
             }
           }
@@ -2755,9 +2956,8 @@ export class MetisAcpService {
           tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, tracked.state, ts)
         }
         if (
-          tracked.driverId === 'agy' &&
-          tracked.origin !== 'subagent' &&
-          isAgySubagentTriggerTool(event.tool)
+          this.usesAgyBrainSidecar(tracked) &&
+          this.isSubagentTriggerToolForSession(tracked, event.tool)
         ) {
           void this.syncAgySubagentsForParent(tracked, { force: true }).catch(() => {})
         }
@@ -3014,10 +3214,19 @@ export class MetisAcpService {
   }
 
   private toPersistedSessionFile(tracked: TrackedSession): PersistedAcpSessionFile {
+    const coalesced = coalesceSessionEvents(tracked.events)
     const boundedEvents =
-      tracked.events.length > MAX_BUFFERED_EVENTS_PER_SESSION
-        ? tracked.events.slice(tracked.events.length - MAX_BUFFERED_EVENTS_PER_SESSION)
-        : [...tracked.events]
+      coalesced.length > MAX_BUFFERED_EVENTS_PER_SESSION
+        ? coalesced.slice(coalesced.length - MAX_BUFFERED_EVENTS_PER_SESSION)
+        : coalesced
+    let compactedUpToSeq = tracked.compactedUpToSeq
+    for (let i = 0; i < boundedEvents.length; i += 1) {
+      const prevSeq = i === 0 ? 0 : (boundedEvents[i - 1]?.seq ?? 0)
+      const currentSeq = boundedEvents[i]?.seq ?? 0
+      if (currentSeq > prevSeq + 1) {
+        compactedUpToSeq = Math.max(compactedUpToSeq, currentSeq)
+      }
+    }
     const subagentChildren = this.buildSubagentChildrenSummary(tracked)
     return {
       version: 1,
@@ -3058,6 +3267,7 @@ export class MetisAcpService {
       ...(tracked.subagentSource ? { subagentSource: tracked.subagentSource } : {}),
       ...(tracked.subagentTiming ? { subagentTiming: tracked.subagentTiming } : {}),
       ...(subagentChildren ? { subagentChildren } : {}),
+      ...(compactedUpToSeq > 0 ? { compactedUpToSeq } : {}),
       nextSeq: tracked.nextSeq,
       events: boundedEvents,
     }
@@ -3162,8 +3372,23 @@ export class MetisAcpService {
             if (item.seq > maxSeq) maxSeq = item.seq
           }
         }
-        if (events.length > MAX_BUFFERED_EVENTS_PER_SESSION) {
-          events.splice(0, events.length - MAX_BUFFERED_EVENTS_PER_SESSION)
+        const coalescedLoaded = coalesceSessionEvents(events)
+        if (coalescedLoaded.length > MAX_BUFFERED_EVENTS_PER_SESSION) {
+          coalescedLoaded.splice(0, coalescedLoaded.length - MAX_BUFFERED_EVENTS_PER_SESSION)
+        }
+        events.splice(0, events.length, ...coalescedLoaded)
+        const persistedCompactedUpToSeq =
+          typeof raw.compactedUpToSeq === 'number' &&
+          Number.isFinite(raw.compactedUpToSeq)
+            ? Math.max(0, raw.compactedUpToSeq)
+            : 0
+        let loadedCompactedUpToSeq = persistedCompactedUpToSeq
+        for (let i = 0; i < events.length; i += 1) {
+          const prevSeq = i === 0 ? 0 : (events[i - 1]?.seq ?? 0)
+          const currentSeq = events[i]?.seq ?? 0
+          if (currentSeq > prevSeq + 1) {
+            loadedCompactedUpToSeq = Math.max(loadedCompactedUpToSeq, currentSeq)
+          }
         }
         const parsedNextSeq =
           typeof raw.nextSeq === 'number' && Number.isFinite(raw.nextSeq) ? raw.nextSeq : 1
@@ -3241,6 +3466,7 @@ export class MetisAcpService {
           ...(subagentChildren ? { subagentChildren } : {}),
           events,
           nextSeq,
+          compactedUpToSeq: loadedCompactedUpToSeq,
           activePrompts: 0,
           pendingPermissions: new Map(),
         }
@@ -3262,6 +3488,12 @@ export class MetisAcpService {
         ? this.trackedSessions.get(child.parentSessionId)
         : undefined
       if (parent) {
+        if (parent.archived && !child.archived) {
+          child.archived = true
+          child.archivedAtMs =
+            parent.archivedAtMs ?? child.archivedAtMs ?? child.lastActivityMs
+          child.state = child.state === 'error' ? 'error' : 'idle'
+        }
         this.upsertParentSubagentChild(parent, child)
       }
     }

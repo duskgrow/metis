@@ -1,5 +1,6 @@
 import { open, readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { expandHostCwd } from "./host-runtime-env.ts";
 
 export const WORKSPACE_FILES_PATH = "/api/metis/workspace-files";
 export const WORKSPACE_FILE_PATH = "/api/metis/workspace-file";
@@ -143,7 +144,8 @@ function toPosixRelativePath(rootPath: string, targetPath: string): string {
   return rel.split(sep).join("/");
 }
 
-async function validateAndResolveCwd(rawCwd: string): Promise<string> {
+async function validateAndResolveCwd(rawCwdInput: string): Promise<string> {
+  const rawCwd = expandHostCwd(rawCwdInput);
   if (!rawCwd) {
     throw new WorkspaceFilesError(400, "MISSING_CWD", "missing-cwd");
   }

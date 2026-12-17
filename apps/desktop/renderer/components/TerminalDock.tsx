@@ -68,6 +68,55 @@ interface TerminalInstance {
   disposed: boolean;
   ro: ResizeObserver | null;
   readonly disposables: Array<{ dispose(): void }>;
+  writeQueue: string[];
+  writeQueueChars: number;
+  writeInFlight: boolean;
+  droppedOutputChars: number;
+}
+
+// Cap queued terminal output so a runaway shell command cannot grow the
+// renderer heap faster than xterm can parse it (which crashes with renderer OOM).
+const MAX_PENDING_TERMINAL_WRITE_CHARS = 4 * 1024 * 1024;
+
+function drainTerminalWrites(inst: TerminalInstance): void {
+  if (inst.disposed || inst.writeInFlight) return;
+  const next = inst.writeQueue.shift();
+  if (next === undefined) return;
+  inst.writeQueueChars -= next.length;
+  inst.writeInFlight = true;
+  try {
+    inst.term.write(next, () => {
+      inst.writeInFlight = false;
+      drainTerminalWrites(inst);
+    });
+  } catch {
+    inst.writeInFlight = false;
+  }
+}
+
+function enqueueTerminalWrite(inst: TerminalInstance, text: string): void {
+  if (inst.disposed || !text) return;
+  let piece = text;
+  if (piece.length > MAX_PENDING_TERMINAL_WRITE_CHARS) {
+    inst.droppedOutputChars +=
+      piece.length - MAX_PENDING_TERMINAL_WRITE_CHARS;
+    piece = piece.slice(-MAX_PENDING_TERMINAL_WRITE_CHARS);
+  }
+  while (
+    inst.writeQueue.length > 0 &&
+    inst.writeQueueChars + piece.length > MAX_PENDING_TERMINAL_WRITE_CHARS
+  ) {
+    const dropped = inst.writeQueue.shift()!;
+    inst.writeQueueChars -= dropped.length;
+    inst.droppedOutputChars += dropped.length;
+  }
+  if (inst.writeQueueChars + piece.length > MAX_PENDING_TERMINAL_WRITE_CHARS) {
+    inst.droppedOutputChars += piece.length;
+    return;
+  }
+  inst.writeQueue.push(piece);
+  inst.writeQueueChars += piece.length;
+  drainTerminalWrites(inst);
 }
 
 interface LiveTerminalWindowApi {
@@ -515,6 +564,8 @@ export function TerminalDock({
           terminalId: remoteId,
         });
       }
+      inst.writeQueue.length = 0;
+      inst.writeQueueChars = 0;
       try {
         inst.term.dispose();
       } catch {
@@ -567,6 +618,10 @@ export function TerminalDock({
         disposed: false,
         ro: null,
         disposables: [],
+        writeQueue: [],
+        writeQueueChars: 0,
+        writeInFlight: false,
+        droppedOutputChars: 0,
       };
       instancesRef.current.set(tab.id, inst);
 
@@ -856,13 +911,18 @@ export function TerminalDock({
         }
         if (!matchedInst || !matchedTabId || matchedInst.disposed) continue;
         if (ev.type.includes("data") || ev.type.includes("output")) {
-          if (isSnapshotPayload(ev.payload)) matchedInst.term.reset();
+          if (isSnapshotPayload(ev.payload)) {
+            matchedInst.writeQueue.length = 0;
+            matchedInst.writeQueueChars = 0;
+            matchedInst.term.reset();
+          }
           const text = extractStreamText(ev.payload);
-          if (text) matchedInst.term.write(text);
+          if (text) enqueueTerminalWrite(matchedInst, text);
         } else if (ev.type.includes("exit")) {
           const code = extractExitCode(ev.payload);
-          matchedInst.term.writeln(
-            `\r\n\x1b[90m[进程已退出${code !== null ? ` (code ${code})` : ""}]\x1b[0m`,
+          enqueueTerminalWrite(
+            matchedInst,
+            `\r\n\x1b[90m[进程已退出${code !== null ? ` (code ${code})` : ""}]\x1b[0m\r\n`,
           );
           const targetId = matchedTabId;
           setTabs((prev) =>

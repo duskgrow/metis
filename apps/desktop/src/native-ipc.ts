@@ -153,7 +153,12 @@ export function registerNativeIpc(deps: NativeIpcDeps): NativeIpcHandle {
     onFlush: (events) => {
       if (!deps.sendStreamBatch) return
       batchSeq += 1
-      deps.sendStreamBatch({ seq: batchSeq, flushedAt: now(), events })
+      try {
+        deps.sendStreamBatch({ seq: batchSeq, flushedAt: now(), events })
+      } catch {
+        // Stream batches are best-effort; a renderer that crashed or is
+        // mid-reload must not make the coalescer timer throw every window.
+      }
     },
   })
 

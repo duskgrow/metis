@@ -26,6 +26,7 @@ export interface ContextMenuState {
 
 interface SessionContextMenuProps {
   menu: ContextMenuState;
+  isAttachedSubagent?: boolean;
   onClose: () => void;
   onRename: (session: SessionItem) => void;
   onTogglePin: (session: SessionItem) => void;
@@ -39,6 +40,7 @@ interface SessionContextMenuProps {
 
 export function SessionContextMenu({
   menu,
+  isAttachedSubagent = false,
   onClose,
   onRename,
   onTogglePin,
@@ -245,7 +247,7 @@ export function SessionContextMenu({
           </span>
           <kbd className="kbd mono">E</kbd>
         </button>
-      ) : (
+      ) : !isAttachedSubagent ? (
         <button
           type="button"
           role="menuitem"
@@ -258,7 +260,7 @@ export function SessionContextMenu({
           </span>
           <kbd className="kbd mono">E</kbd>
         </button>
-      )}
+      ) : null}
     </div>
   );
 }

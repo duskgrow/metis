@@ -5,18 +5,31 @@ import { useRegisterOverlay } from "../keyboard/context";
 
 interface ArchiveConfirmModalProps {
   session: SessionItem;
+  busySubagentCount?: number;
   onCancel: () => void;
   onConfirm: (session: SessionItem) => void;
 }
 
-function statusSentence(status: SessionItem["status"]): string {
+function statusSentence(
+  status: SessionItem["status"],
+  busySubagentCount = 0,
+): string {
   if (status === "approval") return "当前会话有待审批操作";
   if (status === "question") return "当前会话正在等待输入";
+  if (status === "running") {
+    return busySubagentCount > 0
+      ? `当前会话及其 ${busySubagentCount} 个子代理正在运行`
+      : "当前会话正在运行";
+  }
+  if (busySubagentCount > 0) {
+    return `当前会话下仍有 ${busySubagentCount} 个子代理正在运行`;
+  }
   return "当前会话正在运行";
 }
 
 export function ArchiveConfirmModal({
   session,
+  busySubagentCount = 0,
   onCancel,
   onConfirm,
 }: ArchiveConfirmModalProps) {
@@ -64,7 +77,7 @@ export function ArchiveConfirmModal({
           <div className="archive-confirm-titles">
             <h3 id="archive-confirm-title">停止并归档会话？</h3>
             <p className="archive-confirm-sub">
-              {statusSentence(session.status)}。
+              {statusSentence(session.status, busySubagentCount)}。
             </p>
           </div>
         </div>
@@ -75,7 +88,9 @@ export function ArchiveConfirmModal({
         </div>
 
         <p className="archive-confirm-note">
-          归档将先中断当前任务，对话记录会保留在底部「已归档」中，随时可以恢复。
+          {busySubagentCount > 0
+            ? "归档将先中断当前会话及其子代理任务，对话记录会一并保留在底部「已归档」中，随时可以恢复。"
+            : "归档将先中断当前任务，对话记录会保留在底部「已归档」中，随时可以恢复。"}
         </p>
 
         <div className="archive-confirm-actions">

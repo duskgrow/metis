@@ -1,8 +1,9 @@
-import { detectIneligibleSignal } from './normalizer.ts'
+import { detectIneligibleSignal, isSubagentToolName } from './normalizer.ts'
 import type {
   AcpEngineDriver,
   AcpMcpServerSpec,
   AcpModelCatalogItem,
+  AcpVendorPlugin,
   QuotaMeter,
   QuotaPool,
   QuotaProbeResult,
@@ -299,6 +300,45 @@ export function parseAgyModelsProbeOutput(stdout: string): readonly AcpModelCata
   })
 }
 
+export const AGY_VENDOR_PLUGIN: AcpVendorPlugin = {
+  effortConfigIds: ['thought_level', 'reasoning_effort', 'thinking_level'],
+  subagentSidecarKind: 'agy-brain',
+  isSubagentTriggerTool(tool) {
+    if (
+      tool.isSubagentTool ||
+      tool.kind === 'subagent' ||
+      tool.originChildDriverSessionId
+    ) {
+      return true
+    }
+    const name = tool.name?.trim().toLowerCase()
+    if (name) {
+      if (
+        name === 'manage_subagents' ||
+        name.endsWith(':manage_subagents') ||
+        name.endsWith('/manage_subagents')
+      ) {
+        return true
+      }
+      if (isSubagentToolName(name)) return true
+    }
+    const title = tool.title?.toLowerCase() ?? ''
+    return (
+      title.includes('invoke_subagent') ||
+      title.includes('subagent') ||
+      title.includes('spawn_agent')
+    )
+  },
+}
+
+const DEFAULT_EFFORT_CONFIG_IDS: readonly string[] = [
+  'reasoning_effort',
+  'thought_level',
+  'thinking_level',
+  'effort',
+  'variant',
+]
+
 export const AGY_DRIVER: AcpEngineDriver = {
   id: 'agy',
   displayName: 'Google Antigravity',
@@ -311,6 +351,7 @@ export const AGY_DRIVER: AcpEngineDriver = {
   supportsSharedProcess: true,
   quotaProbeCommand: ['agy', 'usage', '--json'],
   modelsProbeCommand: ['agy', 'models'],
+  vendorPlugin: AGY_VENDOR_PLUGIN,
   parseQuotaProbeOutput: parseAgyUsageProbeOutput,
   parseModelsProbeOutput: parseAgyModelsProbeOutput,
 }
@@ -322,6 +363,7 @@ export const OPENCODE_DRIVER: AcpEngineDriver = {
   args: ['acp'],
   installDocsUrl: 'https://opencode.ai/docs/cli/acp/',
   installCommandHint: 'opencode --version',
+  vendorPlugin: { effortConfigIds: DEFAULT_EFFORT_CONFIG_IDS },
 }
 
 export const OPENCLAW_DRIVER: AcpEngineDriver = {
@@ -331,6 +373,7 @@ export const OPENCLAW_DRIVER: AcpEngineDriver = {
   args: ['acp'],
   installDocsUrl: 'https://docs.openclaw.ai/cli/acp',
   installCommandHint: 'openclaw --version',
+  vendorPlugin: { effortConfigIds: DEFAULT_EFFORT_CONFIG_IDS },
 }
 
 export const CODEX_ACP_DRIVER: AcpEngineDriver = {
@@ -340,6 +383,7 @@ export const CODEX_ACP_DRIVER: AcpEngineDriver = {
   args: [],
   installDocsUrl: 'https://github.com/agentclientprotocol/codex-acp',
   installCommandHint: 'codex-acp --version',
+  vendorPlugin: { effortConfigIds: DEFAULT_EFFORT_CONFIG_IDS },
 }
 
 export const CLAUDE_ACP_DRIVER: AcpEngineDriver = {
@@ -349,6 +393,7 @@ export const CLAUDE_ACP_DRIVER: AcpEngineDriver = {
   args: [],
   installDocsUrl: 'https://github.com/agentclientprotocol/claude-agent-acp',
   installCommandHint: 'claude-agent-acp --version',
+  vendorPlugin: { effortConfigIds: DEFAULT_EFFORT_CONFIG_IDS },
 }
 
 export const BUILTIN_ACP_DRIVERS: Readonly<Record<string, AcpEngineDriver>> = {

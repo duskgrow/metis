@@ -31,6 +31,7 @@ const {
   resolveMainRepoRootFromGit,
   sameWorkspacePath,
   workspaceGitKey,
+  workspacePathKey,
 } = await import("../renderer/bridge/path-utils.ts");
 const { applyWorkspaceGitStatus, createElectronExtraActions } =
   await import("../renderer/bridge/electron-actions.ts");
@@ -131,6 +132,15 @@ test("path-utils normalizes POSIX/Windows paths, builds normalized git keys, and
     sameWorkspacePath("C:\\Users\\Dev\\metis\\", "c:/Users/Dev/metis"),
     true,
   );
+  assert.equal(
+    sameWorkspacePath("C:\\Users\\Dev\\Repo", "c:/users/dev/repo"),
+    true,
+  );
+  assert.equal(
+    sameWorkspacePath("\\\\Server\\Share\\Repo", "//server/share/repo"),
+    true,
+  );
+  assert.equal(workspacePathKey("\\\\Server\\Share\\Repo"), "//server/share/repo");
   assert.equal(sameWorkspacePath("/work/a", "/work/b"), false);
   assert.equal(sameWorkspacePath("", ""), false);
 
@@ -142,9 +152,13 @@ test("path-utils normalizes POSIX/Windows paths, builds normalized git keys, and
 
   assert.equal(
     workspaceGitKey("local", "C:\\Work\\Metis\\"),
-    workspaceGitKey("local", "c:/Work/Metis"),
+    workspaceGitKey("local", "c:/work/metis"),
   );
-  assert.equal(workspaceGitKey("local", "C:\\Work\\Metis\\"), "local::c:/Work/Metis");
+  assert.equal(workspaceGitKey("local", "C:\\Work\\Metis\\"), "local::c:/work/metis");
+  assert.equal(
+    workspaceGitKey("local", "\\\\Server\\Share\\Repo"),
+    "local:://server/share/repo",
+  );
 
   assert.equal(
     isLikelyManagedWorktreePath("/home/u/.metis/worktrees/metis/feat-auth"),
@@ -3937,4 +3951,318 @@ test("normalizeSessions, normalizeAcpSessionSummary, and mock fixtures preserve 
   assert.ok(archivedMock.length >= 2);
   assert.ok(archivedMock.some((s) => !s.id.startsWith("acp-") && s.cwdExists !== false));
   assert.ok(archivedMock.some((s) => s.id.startsWith("acp-") && s.cwdExists === false));
+});
+
+test("cold DSH session is not hijacked into ACP by global activeProvider in sendMessage or selectModel", async () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts.push(makeHost());
+  state.activeProvider = "acp:agy";
+  state.modelCatalogByNode["local"] = [
+    {
+      id: "gemini-2.5-pro",
+      label: "Gemini 2.5 Pro",
+      provider: "acp:agy",
+      configured: true,
+      reasoning: { kind: "none" },
+    },
+    {
+      id: "deepseek-chat",
+      label: "DeepSeek Chat",
+      provider: "deepseek",
+      configured: true,
+      reasoning: { kind: "none" },
+    },
+  ];
+  const dshSession = makeSession("s-cold-dsh", {
+    provider: undefined,
+    model: undefined,
+    status: "idle",
+  });
+  state.sessions.push(dshSession);
+  state.activeSessionId = "s-cold-dsh";
+
+  const dshSendCalls: string[] = [];
+  const acpCreateCalls: string[] = [];
+  const followCalls: string[] = [];
+  const api = {
+    chat: {
+      send: async (req: { sessionId: string }) => {
+        dshSendCalls.push(req.sessionId);
+        return { ok: true, data: {} };
+      },
+    },
+    acp: {
+      sessionCreate: async (req: { driverId: string }) => {
+        acpCreateCalls.push(req.driverId);
+        return { ok: true, data: { session: { sessionId: "acp-agy-hijack" } } };
+      },
+    },
+    models: {
+      select: async () => ({ ok: true, data: {} }),
+    },
+    config: {
+      update: async () => ({ ok: true, data: {} }),
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const extra = createElectronExtraActions({
+    api,
+    state,
+    emit: () => {},
+    recordError: () => {},
+    applyCoordinator: () => {},
+    hydrateAndSync: async () => {},
+    refreshLiveState: async () => {},
+  });
+
+  // 1. Selecting an ACP default model in settings (no explicit sessionId) updates activeProvider without mutating cold DSH session
+  const defaultOk = await extra.selectModel("local", "acp:agy", "gemini-2.5-pro");
+  assert.equal(defaultOk, true);
+  assert.equal(state.activeProvider, "acp:agy");
+  assert.equal(dshSession.provider, undefined);
+
+  // 2. Explicitly attempting to switch an existing DSH session to ACP is refused cleanly
+  const explicitMismatch = await extra.selectModel(
+    "local",
+    "acp:agy",
+    "gemini-2.5-pro",
+    undefined,
+    "s-cold-dsh",
+  );
+  assert.equal(explicitMismatch, false);
+  assert.equal(dshSession.provider, undefined);
+
+  // 3. Sending a message on the cold DSH session routes to api.chat.send (NOT api.acp.sessionCreate) and triggers followActive
+  const sessionActions = createElectronSessionActions({
+    api,
+    state,
+    emit: () => {},
+    recordError: () => {},
+    nodeIdFor: () => "local",
+    resolveWorkspaceId: () => "ws-1",
+    followActive: async (_nodeId, sid) => {
+      followCalls.push(sid);
+    },
+    hydrateAndSync: async () => {},
+  });
+
+  await sessionActions.sendMessage("s-cold-dsh", "Continue DSH conversation");
+  assert.deepEqual(dshSendCalls, ["s-cold-dsh"]);
+  assert.deepEqual(acpCreateCalls, []);
+  assert.equal(dshSession.id, "s-cold-dsh");
+  assert.deepEqual(followCalls, ["s-cold-dsh"]);
+});
+
+test("archiveSession, restoreSession, and deleteSession cascade across DSH and ACP subagent trees and reconcile active child selection", async () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts.push(makeHost());
+  const dshParent = makeSession("s-parent", {
+    status: "idle",
+    subagentChildren: [{ id: "s-sub-1", name: "research" }],
+  });
+  const dshChild = makeSession("s-sub-1", {
+    origin: "subagent",
+    parentSessionId: "s-parent",
+    status: "running",
+  });
+  const dshSibling = makeSession("s-sibling", { status: "idle" });
+  const acpParent = makeSession("acp-agy-p1", {
+    provider: "acp:agy",
+    status: "idle",
+    subagentChildren: [{ id: "acp-agy-sub-c1", name: "inspector" }],
+  });
+  const acpChild = makeSession("acp-agy-sub-c1", {
+    origin: "subagent",
+    parentSessionId: "acp-agy-p1",
+    provider: "acp:agy",
+    status: "idle",
+  });
+  state.sessions.push(dshParent, dshChild, dshSibling, acpParent, acpChild);
+  state.activeSessionId = "s-sub-1";
+
+  const dshArchiveCalls: Array<{ sessionId: string; stopActivity?: boolean }> = [];
+  const dshRestoreCalls: string[] = [];
+  const acpArchiveCalls: string[] = [];
+  const acpDeleteCalls: string[] = [];
+  const api = {
+    sessions: {
+      archive: async (req: { sessionId: string; stopActivity?: boolean }) => {
+        dshArchiveCalls.push(req);
+        return { ok: true, data: {} };
+      },
+      restore: async (req: { sessionId: string }) => {
+        dshRestoreCalls.push(req.sessionId);
+        return { ok: true, data: {} };
+      },
+      unfollow: async () => ({ ok: true, data: {} }),
+    },
+    acp: {
+      sessionArchive: async (req: { sessionId: string }) => {
+        acpArchiveCalls.push(req.sessionId);
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            session: { sessionId: req.sessionId, archived: true, archivedAtMs: 1_700_000_010_000 },
+            affectedSessionIds: [req.sessionId, "acp-agy-sub-c1"],
+          },
+        };
+      },
+      sessionRestore: async (req: { sessionId: string }) => ({
+        ok: true,
+        data: {
+          ok: true,
+          session: { sessionId: req.sessionId, archived: false },
+          affectedSessionIds: [req.sessionId, "acp-agy-sub-c1"],
+        },
+      }),
+      sessionDelete: async (req: { sessionId: string }) => {
+        acpDeleteCalls.push(req.sessionId);
+        return { ok: true, data: { ok: true } };
+      },
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const actions = createElectronSessionActions({
+    api,
+    state,
+    emit: () => {},
+    recordError: () => {},
+    nodeIdFor: () => "local",
+    resolveWorkspaceId: () => "ws-1",
+    followActive: async () => {},
+    hydrateAndSync: async () => {},
+  });
+
+  // 1. Archiving idle DSH parent while child subagent is running requires confirmation
+  const needConfirm = await actions.archiveSession("s-parent");
+  assert.deepEqual(needConfirm, { ok: false, requiresConfirm: true });
+  assert.equal(dshArchiveCalls.length, 0);
+
+  // 2. Force-archiving DSH parent archives both parent and child, clears child active selection to sibling, and records wasActive
+  const dshArch = await actions.archiveSession("s-parent", { force: true });
+  assert.equal(dshArch.ok, true);
+  assert.deepEqual(
+    dshArchiveCalls.map((c) => [c.sessionId, c.stopActivity]),
+    [
+      ["s-parent", true],
+      ["s-sub-1", true],
+    ],
+  );
+  assert.equal(dshParent.archived, true);
+  assert.equal(dshChild.archived, true);
+  assert.equal(dshChild.status, "archived");
+  assert.equal(state.activeSessionId, "s-sibling");
+  assert.equal(state.lastUndoArchive?.wasActive, true);
+
+  // 3. Restoring via child ID restores the highest archived ancestor and all descendants together
+  const restored = await actions.restoreSession("s-sub-1");
+  assert.equal(restored.ok, true);
+  assert.deepEqual(dshRestoreCalls, ["s-parent", "s-sub-1"]);
+  assert.equal(dshParent.archived, false);
+  assert.equal(dshChild.archived, false);
+
+  // 4. Archiving ACP parent cascades archived=true to child in renderer state; deleting ACP parent removes both
+  const acpArch = await actions.archiveSession("acp-agy-p1");
+  assert.equal(acpArch.ok, true);
+  assert.deepEqual(acpArchiveCalls, ["acp-agy-p1"]);
+  assert.equal(acpParent.archived, true);
+  assert.equal(acpChild.archived, true);
+
+  const acpDel = await actions.deleteSession("acp-agy-p1");
+  assert.equal(acpDel.ok, true);
+  assert.deepEqual(acpDeleteCalls, ["acp-agy-p1"]);
+  assert.equal(state.sessions.some((s) => s.id === "acp-agy-p1"), false);
+  assert.equal(state.sessions.some((s) => s.id === "acp-agy-sub-c1"), false);
+});
+
+test("DSH archive/restore only applies confirmed descendant results and ignores not-found cleanup", async () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts.push(makeHost());
+  const parent = makeSession("s-parent", {
+    status: "idle",
+    subagentChildren: [{ id: "s-sub-ok", name: "ok" }],
+  });
+  const okChild = makeSession("s-sub-ok", {
+    origin: "subagent",
+    parentSessionId: "s-parent",
+    status: "idle",
+  });
+  const missingChild = makeSession("s-sub-missing", {
+    origin: "subagent",
+    parentSessionId: "s-parent",
+    status: "idle",
+  });
+  const failingChild = makeSession("s-sub-fail", {
+    origin: "subagent",
+    parentSessionId: "s-parent",
+    status: "idle",
+  });
+  state.sessions.push(parent, okChild, missingChild, failingChild);
+
+  const archiveCalls: string[] = [];
+  const restoreCalls: string[] = [];
+  const api = {
+    sessions: {
+      archive: async (req: { sessionId: string }) => {
+        archiveCalls.push(req.sessionId);
+        if (req.sessionId === "s-sub-missing") {
+          return { ok: false, code: "SESSION_NOT_FOUND", error: "gone" };
+        }
+        if (req.sessionId === "s-sub-fail") {
+          return { ok: false, code: "IPC_ERROR", error: "boom" };
+        }
+        return { ok: true, data: {} };
+      },
+      restore: async (req: { sessionId: string }) => {
+        restoreCalls.push(req.sessionId);
+        if (req.sessionId === "s-sub-fail") {
+          return { ok: false, code: "IPC_ERROR", error: "boom" };
+        }
+        return { ok: true, data: {} };
+      },
+      unfollow: async () => ({ ok: true, data: {} }),
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const actions = createElectronSessionActions({
+    api,
+    state,
+    emit: () => {},
+    recordError: () => {},
+    nodeIdFor: () => "local",
+    resolveWorkspaceId: () => "ws-1",
+    followActive: async () => {},
+    hydrateAndSync: async () => {},
+  });
+
+  const archived = await actions.archiveSession("s-parent");
+  assert.equal(archived.ok, true);
+  assert.deepEqual(archiveCalls, [
+    "s-parent",
+    "s-sub-ok",
+    "s-sub-missing",
+    "s-sub-fail",
+  ]);
+  assert.equal(parent.archived, true);
+  assert.equal(okChild.archived, true);
+  assert.equal(missingChild.archived, true);
+  assert.equal(failingChild.archived, false);
+
+  // Simulate the failed child archived separately, then verify a partial restore
+  // failure does not mark that child as active in renderer state.
+  failingChild.archived = true;
+  failingChild.status = "archived";
+  const restored = await actions.restoreSession("s-parent");
+  assert.equal(restored.ok, true);
+  assert.deepEqual(restoreCalls, [
+    "s-parent",
+    "s-sub-ok",
+    "s-sub-missing",
+    "s-sub-fail",
+  ]);
+  assert.equal(parent.archived, false);
+  assert.equal(okChild.archived, false);
+  assert.equal(missingChild.archived, false);
+  assert.equal(failingChild.archived, true);
 });

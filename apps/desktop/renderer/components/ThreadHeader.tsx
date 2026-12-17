@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
 import { isAcpSessionId } from "../bridge/electron-acp";
+import { computeRootWorkspaceSessionStats } from "../bridge/session-tree";
 import {
   normalizeWorkspacePath,
   openLocalDirectory,
@@ -751,31 +752,23 @@ export function ThreadHeader({
       };
     }
     const sessionsList = snapshot?.sessions ?? [];
-    let idleCount = 0;
-    let acpIdleCount = 0;
-    let busyCount = 0;
-    let jumpTarget: SessionItem | undefined;
-    for (const s of sessionsList) {
-      if (s.archived || s.isDraft) continue;
-      if (s.hostId !== session.hostId || !s.cwd) continue;
-      if (!sameWorkspacePath(s.cwd, resolvedRemoveTargetWt.path)) continue;
-      if (
-        s.status === "running" ||
-        s.status === "approval" ||
-        s.status === "question"
-      ) {
-        busyCount += 1;
-        if (!jumpTarget && s.id !== session.id) {
-          jumpTarget = s;
-        }
-      } else {
-        idleCount += 1;
-        if (isAcpSessionId(s.id)) {
-          acpIdleCount += 1;
-        }
-      }
-    }
-    return { idleCount, acpIdleCount, busyCount, jumpTarget };
+    const stats = computeRootWorkspaceSessionStats(
+      sessionsList,
+      (s) =>
+        s.hostId === session.hostId &&
+        Boolean(s.cwd) &&
+        sameWorkspacePath(s.cwd, resolvedRemoveTargetWt.path),
+    );
+    const acpIdleCount = stats.activeIdleSessions.filter(
+      (s) => Boolean(s.engineLabel) || isAcpSessionId(s.id),
+    ).length;
+    const jumpTarget = stats.busySessions.find((s) => s.id !== session.id);
+    return {
+      idleCount: stats.activeIdleSessions.length,
+      acpIdleCount,
+      busyCount: stats.busySessions.length,
+      jumpTarget,
+    };
   }, [
     resolvedRemoveTargetWt?.path,
     snapshot?.sessions,
@@ -1022,6 +1015,16 @@ export function ThreadHeader({
                 {isSubagentContinuable ? "子代理 · 可续聊" : "子代理 · 只读"}
               </span>
             </span>
+            {isArchived && (
+              <span
+                className="thread-fork-pill thread-archived-pill"
+                title="此会话已归档，当前为只读模式"
+                data-testid="thread-archived-pill"
+              >
+                <Archive size={10} aria-hidden="true" />
+                <span>已归档</span>
+              </span>
+            )}
           </>
         ) : isArchived ? (
           <>

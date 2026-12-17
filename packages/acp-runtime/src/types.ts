@@ -273,6 +273,21 @@ export interface AcpModelCatalogItem {
   readonly defaultEffort?: string
 }
 
+export interface AcpVendorPlugin {
+  /** Preferred config option IDs for reasoning/thinking effort (e.g. `thought_level`, `reasoning_effort`). */
+  readonly effortConfigIds?: readonly string[]
+  /** Optional local filesystem sidecar strategy for subagent discovery when the agent lacks native ACP subagent events. */
+  readonly subagentSidecarKind?: 'agy-brain'
+  /** Detect vendor-specific tool calls that spawn/delegate a subagent. */
+  isSubagentTriggerTool?(tool: {
+    readonly name?: string
+    readonly title?: string
+    readonly kind?: string
+    readonly isSubagentTool?: boolean
+    readonly originChildDriverSessionId?: string
+  }): boolean
+}
+
 export interface AcpEngineDriver {
   readonly id: string
   readonly displayName: string
@@ -292,6 +307,7 @@ export interface AcpEngineDriver {
   readonly supportsSharedProcess?: boolean
   readonly quotaProbeCommand?: readonly string[]
   readonly modelsProbeCommand?: readonly string[]
+  readonly vendorPlugin?: AcpVendorPlugin
   parseQuotaProbeOutput?(stdout: string, stderr: string, nowMs: number): QuotaProbeResult
   parseModelsProbeOutput?(stdout: string, stderr: string): readonly AcpModelCatalogItem[]
 }

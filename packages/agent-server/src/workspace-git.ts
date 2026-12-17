@@ -17,6 +17,7 @@ import {
   resolve,
 } from "node:path";
 import { resolveMetisHome, resolveMetisWorktreesDir } from "@metis/dsh-adapter";
+import { expandHostCwd, resolveHostCommandEnv } from "./host-runtime-env.ts";
 
 export const WORKSPACE_GIT_PATH = "/api/metis/workspace-git";
 export const WORKSPACE_GIT_CHECKOUT_PATH = "/api/metis/workspace-git/checkout";
@@ -170,6 +171,7 @@ export interface WorkspaceGitServiceOptions {
   readonly now?: () => number;
   readonly randomBytes?: (size: number) => Buffer;
   readonly env?: NodeJS.ProcessEnv;
+  readonly userShellPathResolver?: () => Promise<string | undefined>;
   readonly metisHome?: string;
   readonly ttlMs?: number;
   readonly timeoutMs?: number;
@@ -246,23 +248,33 @@ interface WorktreeListCacheEntry {
   readonly value: WorkspaceGitWorktreesWireResponse;
 }
 
-function buildGitEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    LC_MESSAGES: "C",
-    LANGUAGE: "C",
-    LANG: "C",
-    GIT_TERMINAL_PROMPT: "0",
-  };
-  delete env.LC_ALL;
-  return env;
+async function buildGitEnv(options?: {
+  readonly baseEnv?: NodeJS.ProcessEnv;
+  readonly userShellPathResolver?: () => Promise<string | undefined>;
+}): Promise<NodeJS.ProcessEnv> {
+  return resolveHostCommandEnv({
+    baseEnv: options?.baseEnv,
+    userShellPathResolver: options?.userShellPathResolver,
+    extraEnv: {
+      LC_MESSAGES: "C",
+      LANGUAGE: "C",
+      LANG: "C",
+      GIT_TERMINAL_PROMPT: "0",
+    },
+    deleteKeys: ["LC_ALL"],
+  });
 }
 
-function defaultRunGit(
+async function defaultRunGit(
   cwd: string,
   args: readonly string[],
   timeoutMs: number,
+  envOptions?: {
+    readonly baseEnv?: NodeJS.ProcessEnv;
+    readonly userShellPathResolver?: () => Promise<string | undefined>;
+  },
 ): Promise<ExecGitResult> {
+  const env = await buildGitEnv(envOptions);
   return new Promise((resolvePromise) => {
     execFile(
       "git",
@@ -273,7 +285,7 @@ function defaultRunGit(
         maxBuffer: GIT_MAX_BUFFER_BYTES,
         timeout: timeoutMs,
         windowsHide: true,
-        env: buildGitEnv(),
+        env,
       },
       (error, stdout, stderr) => {
         const out = typeof stdout === "string" ? stdout : "";
@@ -544,9 +556,10 @@ async function resolveMainRepoRootFromCommonDir(
 }
 
 async function probeWorkspaceGitHeadInternal(
-  cwd: string,
+  rawCwd: string,
   options: ProbeWorkspaceGitHeadOptions = {},
 ): Promise<InternalHeadProbe> {
+  const cwd = expandHostCwd(rawCwd);
   const now = options.now ?? Date.now;
   const retryDelayMs = options.headRetryDelayMs ?? DEFAULT_HEAD_RETRY_DELAY_MS;
 
@@ -1096,7 +1109,13 @@ export class WorkspaceGitService {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
     this.headRetryDelayMs =
       options.headRetryDelayMs ?? DEFAULT_HEAD_RETRY_DELAY_MS;
-    this.runGit = options.runGit ?? defaultRunGit;
+    this.runGit =
+      options.runGit ??
+      ((cwd, args, timeoutMs) =>
+        defaultRunGit(cwd, args, timeoutMs, {
+          baseEnv: options.env,
+          userShellPathResolver: options.userShellPathResolver,
+        }));
   }
 
   invalidateCache(gitDir: string, commonDir?: string): void {
@@ -2182,10 +2201,11 @@ export class WorkspaceGitService {
       async (
         targetPath,
       ): Promise<readonly [string, WorkspacePathCheckEntry]> => {
+        const resolvedTarget = expandHostCwd(targetPath, this.env);
         if (
-          !targetPath ||
-          targetPath.includes("\0") ||
-          !isAbsolute(targetPath)
+          !resolvedTarget ||
+          resolvedTarget.includes("\0") ||
+          !isAbsolute(resolvedTarget)
         ) {
           return [
             targetPath,
@@ -2199,7 +2219,7 @@ export class WorkspaceGitService {
           ];
         }
         try {
-          const info = await stat(targetPath);
+          const info = await stat(resolvedTarget);
           if (!info.isDirectory()) {
             return [
               targetPath,
@@ -2212,7 +2232,7 @@ export class WorkspaceGitService {
               },
             ];
           }
-          const head = await probeWorkspaceGitHead(targetPath, {
+          const head = await probeWorkspaceGitHead(resolvedTarget, {
             now: this.now,
             headRetryDelayMs: this.headRetryDelayMs,
           });
@@ -2293,6 +2313,10 @@ export function createWorkspaceGitFetchHandler(
     serviceOrOptions instanceof WorkspaceGitService
       ? serviceOrOptions
       : new WorkspaceGitService(serviceOrOptions);
+  const handlerEnv =
+    serviceOrOptions instanceof WorkspaceGitService
+      ? undefined
+      : serviceOrOptions.env;
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
@@ -2314,13 +2338,14 @@ export function createWorkspaceGitFetchHandler(
             },
           );
         }
-        const rawCwd = url.searchParams.get("cwd")?.trim();
-        if (!rawCwd) {
+        const rawCwdParam = url.searchParams.get("cwd")?.trim();
+        if (!rawCwdParam) {
           return jsonResponse(
             { ok: false, error: "missing-cwd", code: "MISSING_CWD" },
             400,
           );
         }
+        const rawCwd = expandHostCwd(rawCwdParam, handlerEnv);
         if (rawCwd.includes("\0") || !isAbsolute(rawCwd)) {
           return jsonResponse(
             { ok: false, error: "invalid-cwd", code: "INVALID_CWD" },
@@ -2394,7 +2419,7 @@ export function createWorkspaceGitFetchHandler(
           );
         }
         const payload = await service.checkoutBranch({
-          cwd: body.cwd,
+          cwd: expandHostCwd(body.cwd, handlerEnv),
           branch: body.branch,
           ...(body.create !== undefined ? { create: body.create } : {}),
           ...(body.baseRef !== undefined ? { baseRef: body.baseRef } : {}),
@@ -2477,7 +2502,7 @@ export function createWorkspaceGitFetchHandler(
           );
         }
         const payload = await service.createWorktree({
-          cwd: body.cwd,
+          cwd: expandHostCwd(body.cwd, handlerEnv),
           ...(body.baseRef !== undefined ? { baseRef: body.baseRef } : {}),
           ...(body.branchName !== undefined
             ? { branchName: body.branchName }
@@ -2506,13 +2531,14 @@ export function createWorkspaceGitFetchHandler(
             },
           );
         }
-        const rawCwd = url.searchParams.get("cwd")?.trim();
-        if (!rawCwd) {
+        const rawCwdParam = url.searchParams.get("cwd")?.trim();
+        if (!rawCwdParam) {
           return jsonResponse(
             { ok: false, error: "missing-cwd", code: "MISSING_CWD" },
             400,
           );
         }
+        const rawCwd = expandHostCwd(rawCwdParam, handlerEnv);
         if (rawCwd.includes("\0") || !isAbsolute(rawCwd)) {
           return jsonResponse(
             { ok: false, error: "invalid-cwd", code: "INVALID_CWD" },
@@ -2626,8 +2652,10 @@ export function createWorkspaceGitFetchHandler(
           );
         }
         const payload = await service.removeWorktree({
-          worktreePath: body.worktreePath,
-          ...(body.cwd !== undefined ? { cwd: body.cwd } : {}),
+          worktreePath: expandHostCwd(body.worktreePath, handlerEnv),
+          ...(body.cwd !== undefined
+            ? { cwd: expandHostCwd(body.cwd, handlerEnv) }
+            : {}),
           ...(body.force !== undefined ? { force: body.force } : {}),
           ...(body.deleteBranch !== undefined
             ? { deleteBranch: body.deleteBranch }

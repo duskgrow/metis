@@ -73,6 +73,9 @@ export interface NativeBrowserWindowLike {
     ): void;
     setZoomFactor?(factor: number): void;
     getZoomFactor?(): number;
+    isDestroyed?(): boolean;
+    isCrashed?(): boolean;
+    reload?(): void;
     on?(event: string, listener: (...args: unknown[]) => void): void;
   };
   loadURL(url: string): Promise<void>;
@@ -255,6 +258,9 @@ export async function launchNativeDesktopWindow(
 
   let mainWindow: NativeBrowserWindowLike | undefined;
   let nativeIpc: NativeIpcHandle | undefined;
+  let rendererUnavailable = false;
+  let windowClosed = false;
+  let rendererCrashTimestamps: number[] = [];
 
   const syncWindowChrome = (theme: DesktopTheme): void => {
     const chrome = resolveWindowChromeColors(
@@ -295,6 +301,7 @@ export async function launchNativeDesktopWindow(
   const cleanup = (): void => {
     if (cleanedUp) return;
     cleanedUp = true;
+    rendererUnavailable = true;
     if (activeNativeTheme?.removeListener) {
       activeNativeTheme.removeListener("updated", onNativeThemeUpdated);
     } else {
@@ -350,7 +357,21 @@ export async function launchNativeDesktopWindow(
       mainWindow?.webContents.setZoomFactor?.(clampZoomFactor(factor));
     },
     sendStreamBatch: (batch) => {
-      mainWindow?.webContents.send(METIS_IPC_CHANNELS.streamBatch, batch);
+      if (!mainWindow || rendererUnavailable || windowClosed || cleanedUp)
+        return;
+      const webContents = mainWindow.webContents;
+      if (webContents.isDestroyed?.() || webContents.isCrashed?.()) return;
+      try {
+        webContents.send(METIS_IPC_CHANNELS.streamBatch, batch);
+      } catch (error) {
+        // A crashed/destroyed render frame must not keep throwing from the
+        // coalescer timer; pause delivery until the renderer reloads.
+        rendererUnavailable = true;
+        console.warn(
+          "[metis-desktop] failed to send stream batch to renderer:",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
     },
   });
 
@@ -400,7 +421,46 @@ export async function launchNativeDesktopWindow(
     };
     applySavedZoom();
     mainWindow.once?.("ready-to-show", applySavedZoom);
-    mainWindow.webContents.on?.("did-finish-load", applySavedZoom);
+    mainWindow.webContents.on?.("did-finish-load", () => {
+      if (cleanedUp || windowClosed) return;
+      rendererUnavailable = false;
+      applySavedZoom();
+    });
+    mainWindow.webContents.on?.("render-process-gone", (_event, details) => {
+      if (cleanedUp || windowClosed) return;
+      rendererUnavailable = true;
+      const reason =
+        typeof details === "object" &&
+        details !== null &&
+        typeof (details as { reason?: unknown }).reason === "string"
+          ? (details as { reason: string }).reason
+          : "unknown";
+      console.error(`[metis-desktop] renderer process gone (${reason})`);
+      if (reason === "clean-exit" || windowClosed || !mainWindow) return;
+      const now = Date.now();
+      rendererCrashTimestamps = rendererCrashTimestamps.filter(
+        (at) => now - at < 30_000,
+      );
+      rendererCrashTimestamps.push(now);
+      if (rendererCrashTimestamps.length > 3) {
+        console.error(
+          "[metis-desktop] renderer crashed repeatedly; auto-reload paused",
+        );
+        return;
+      }
+      console.warn("[metis-desktop] reloading window to recover renderer");
+      try {
+        mainWindow.webContents.reload?.();
+      } catch (error) {
+        console.error(
+          "[metis-desktop] failed to reload renderer:",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    });
+    mainWindow.webContents.on?.("destroyed", () => {
+      rendererUnavailable = true;
+    });
 
     mainWindow.webContents.on?.("before-input-event", (event, rawInput) => {
       if (typeof rawInput !== "object" || rawInput === null) return;
@@ -431,6 +491,8 @@ export async function launchNativeDesktopWindow(
     });
 
     mainWindow.on("closed", () => {
+      windowClosed = true;
+      rendererUnavailable = true;
       mainWindow = undefined;
       cleanup();
       deps.onClosed?.();

@@ -870,4 +870,84 @@ describe('ACP subagents materialization, agy discovery/hydration, persistence, a
       safeRemoveTree(dir)
     }
   })
+
+  it('archiveSession checks busy descendants, force-cancels subtree, returns affectedSessionIds, and keeps children archived across discovery sync', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-subagent-archive-busy-'))
+    const workDir = join(dir, 'workspace')
+    mkdirSync(workDir, { recursive: true })
+
+    let clock = 1_700_400_000_000
+    const ctrl = createFakeSubagentAcpController('agy-parent-busy-sub')
+    const childDriverId = 'agy-child-busy-1'
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      now: () => clock,
+      spawnImpl: () => ctrl.spawn(),
+      discoverAgySubagents: async (parentId) => [
+        {
+          childDriverSessionId: childDriverId,
+          parentDriverSessionId: parentId,
+          title: 'Active Background Subagent',
+          role: 'Active Background Subagent',
+          typeName: 'research',
+          state: 'running',
+          createdAtMs: 1_700_400_000_000,
+          updatedAtMs: clock,
+        },
+      ],
+    })
+
+    try {
+      const handler = createAcpFetchHandler(service)
+      const parent = await service.createSession({ driverId: 'agy', cwd: workDir })
+      const childId = makeAcpSubagentSessionId('agy', childDriverId)
+      const listBeforeRes = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessions}`),
+      )
+      const listBefore = ((await listBeforeRes.json()) as { sessions: AcpSessionSummary[] }).sessions
+      assert.equal(listBefore.find((s) => s.sessionId === childId)?.state, 'running')
+      assert.equal(listBefore.find((s) => s.sessionId === parent.sessionId)?.state, 'idle')
+
+      // 1. Archiving idle parent while child subagent is running MUST fail with SESSION_BUSY without force
+      await assert.rejects(
+        () => service.archiveSession(parent.sessionId),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as Error & { code?: string }).code === 'SESSION_BUSY',
+      )
+      await assert.rejects(
+        () => service.deleteSession(parent.sessionId),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as Error & { code?: string }).code === 'SESSION_BUSY',
+      )
+
+      // 2. Force-archiving parent cancels/archives both parent and descendant and reports affectedSessionIds
+      const archived = await service.archiveSession(parent.sessionId, { force: true })
+      assert.equal(archived.session.archived, true)
+      assert.deepEqual(archived.affectedSessionIds.sort(), [childId, parent.sessionId].sort())
+      assert.equal(service.getSessionEvents(childId).session.archived, true)
+      assert.equal(service.getSessionEvents(childId).session.state, 'idle')
+
+      // 3. Subsequent discovery sync reporting stale 'running' state must NOT resurrect archived child
+      clock += 5_000
+      const listAfterRes = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessions}`),
+      )
+      const listAfter = ((await listAfterRes.json()) as { sessions: AcpSessionSummary[] }).sessions
+      const childAfter = listAfter.find((s) => s.sessionId === childId)
+      assert.ok(childAfter)
+      assert.equal(childAfter.archived, true)
+      assert.equal(childAfter.state, 'idle')
+
+      // 4. Force delete removes both parent and descendant
+      const deleted = await service.deleteSession(parent.sessionId, { force: true })
+      assert.equal(deleted.ok, true)
+      assert.equal(service.listSessions().length, 0)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
 })

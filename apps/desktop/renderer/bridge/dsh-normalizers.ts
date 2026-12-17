@@ -6,6 +6,7 @@ import {
   sameWorkspacePath,
   workspaceGitKey,
 } from "./path-utils";
+import { propagateArchivedToDescendants } from "./session-tree";
 import type {
   DiffFileEntry,
   DiffHunk,
@@ -614,7 +615,9 @@ export function normalizeSessions(
     }
   }
 
-  return entries.map((e) => e.item);
+  const items = entries.map((e) => e.item);
+  propagateArchivedToDescendants(items);
+  return items;
 }
 
 function extractLocalizedText(v: unknown): string | undefined {

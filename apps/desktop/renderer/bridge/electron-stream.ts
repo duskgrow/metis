@@ -40,6 +40,14 @@ import {
   reconcileActiveSession,
   type ReconcileActiveSessionResult,
 } from "./snapshot-utils";
+import {
+  hasArchivedAncestor,
+  propagateArchivedToDescendants,
+} from "./session-tree";
+import {
+  isOptimisticUserMessage,
+  optimisticMatchesAuthoritative,
+} from "./optimistic-matching";
 import type {
   DesktopSnapshot,
   MessageItem,
@@ -620,6 +628,89 @@ function preserveSnapshotRenderKeys(
   }
 }
 
+/**
+ * Merge an incoming authoritative session snapshot with existing in-memory
+ * messages without truncating earlier history when the snapshot only covers a
+ * trailing window (higher starting `seq`), and without dropping trailing
+ * unconfirmed optimistic user messages.
+ */
+export function mergeSnapshotMessages(
+  prevMsgs: readonly MessageItem[] | undefined,
+  nextMsgs: MessageItem[],
+): MessageItem[] {
+  if (!prevMsgs || prevMsgs.length === 0) return nextMsgs;
+  if (nextMsgs.length === 0) return [...prevMsgs];
+
+  let firstNextSeq = Number.POSITIVE_INFINITY;
+  const nextIds = new Set<string>();
+  const prevIds = new Set(prevMsgs.map((m) => m.id));
+  let lastKnownNextIndex = -1;
+  for (let i = 0; i < nextMsgs.length; i += 1) {
+    const m = nextMsgs[i]!;
+    nextIds.add(m.id);
+    if (prevIds.has(m.id)) lastKnownNextIndex = i;
+    if (m.seq > 0 && m.seq < firstNextSeq) {
+      firstNextSeq = m.seq;
+    }
+  }
+
+  const earlierPrefix: MessageItem[] = [];
+  if (Number.isFinite(firstNextSeq)) {
+    for (const prev of prevMsgs) {
+      if (isOptimisticUserMessage(prev)) continue;
+      if (prev.seq > 0 && prev.seq < firstNextSeq && !nextIds.has(prev.id)) {
+        earlierPrefix.push(prev);
+      }
+    }
+  }
+
+  const optimisticTrailing: MessageItem[] = [];
+  for (let i = prevMsgs.length - 1; i >= 0; i -= 1) {
+    const prev = prevMsgs[i]!;
+    if (!isOptimisticUserMessage(prev)) break;
+    optimisticTrailing.unshift(prev);
+  }
+
+  const trailingOptimistic: MessageItem[] = [];
+  const usedCandidateIndices = new Set<number>();
+  const minCandidateIndex = lastKnownNextIndex + 1;
+  for (const opt of optimisticTrailing) {
+    let matchedIndex = -1;
+    for (let i = nextMsgs.length - 1; i >= minCandidateIndex; i -= 1) {
+      const candidate = nextMsgs[i];
+      if (
+        !candidate ||
+        candidate.role !== "user" ||
+        prevIds.has(candidate.id) ||
+        usedCandidateIndices.has(i)
+      ) {
+        continue;
+      }
+      if (optimisticMatchesAuthoritative(opt, candidate)) {
+        matchedIndex = i;
+        break;
+      }
+    }
+    if (matchedIndex >= 0) {
+      usedCandidateIndices.add(matchedIndex);
+      const candidate = nextMsgs[matchedIndex]!;
+      if (!candidate.renderKey) {
+        candidate.renderKey = opt.renderKey ?? opt.id;
+      }
+      if (opt.attachments && !candidate.attachments) {
+        candidate.attachments = [...opt.attachments];
+      }
+    } else {
+      trailingOptimistic.push(opt);
+    }
+  }
+
+  if (earlierPrefix.length === 0 && trailingOptimistic.length === 0) {
+    return nextMsgs;
+  }
+  return [...earlierPrefix, ...nextMsgs, ...trailingOptimistic];
+}
+
 function applySessionSnapshot(
   state: DesktopSnapshot,
   sessionId: string,
@@ -649,8 +740,9 @@ function applySessionSnapshot(
     }
   }
   if (msgs.length > 0 || !state.messagesBySession[sessionId]) {
-    preserveSnapshotRenderKeys(state.messagesBySession[sessionId], msgs);
-    state.messagesBySession[sessionId] = msgs;
+    const merged = mergeSnapshotMessages(state.messagesBySession[sessionId], msgs);
+    preserveSnapshotRenderKeys(state.messagesBySession[sessionId], merged);
+    state.messagesBySession[sessionId] = merged;
   }
   if (session) {
     const rawList = Array.isArray(rawHistory)
@@ -1189,7 +1281,12 @@ export function applyElectronStreamBatch(
             ev.type === "session.removed" &&
             existingSession?.origin === "subagent"
           ) {
-            existingSession.status = "idle";
+            if (
+              !existingSession.archived &&
+              !hasArchivedAncestor(state.sessions, removedSid)
+            ) {
+              existingSession.status = "idle";
+            }
             existingSession.agentAvailable = false;
             existingSession.telemetry.backgroundJobs = 0;
             finishStreaming(state, removedSid);
@@ -1479,6 +1576,9 @@ export function applyElectronStreamBatch(
       }
       changed = true;
     }
+  }
+  if (changed && propagateArchivedToDescendants(state.sessions)) {
+    changed = true;
   }
   return changed;
 }

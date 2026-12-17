@@ -11,6 +11,7 @@ import { DSH_TARGET_VERSION } from "@metis/dsh-adapter";
 import {
   ACP_ROUTES,
   MetisAcpService,
+  coalesceSessionEvents,
   createAcpFetchHandler,
   type AcpEngineSummary,
   type AcpEnginesConfigFile,
@@ -34,14 +35,27 @@ import { loadOrCreateNodeIdentity } from "./node-identity.js";
 import { startNodeTunnelClient, type NodeTunnelClient } from "./tunnel.js";
 import {
   WORKSPACE_DIFF_PATH,
+  WorkspaceDiffError,
   computeWorkspaceGitDiff,
   createWorkspaceDiffFetchHandler,
   parseUnifiedGitDiff,
   type ComputeWorkspaceGitDiffOptions,
+  type DiffGitCommandRunner,
+  type DiffGitExecResult,
   type WorkingTreeDiffFile,
   type WorkingTreeDiffHunk,
   type WorkingTreeDiffWireResponse,
 } from "./workspace-git-diff.js";
+import {
+  expandHostCwd,
+  mergePathEntries,
+  probeHostUserShellPath,
+  resetHostUserShellPathCache,
+  resolveHostCommandEnv,
+  resolveHostUserShellPath,
+  type ProbeHostUserShellPathOptions,
+  type ResolveHostCommandEnvOptions,
+} from "./host-runtime-env.ts";
 import {
   WORKSPACE_FILES_PATH,
   WORKSPACE_FILE_PATH,
@@ -94,8 +108,18 @@ import {
 
 export { AuthorizedDeviceStore } from "@metis/protocol";
 export {
+  resolveHostConfigOptionId,
+  type CanonicalConfigKey,
+  type EngineProtocolKind,
+  type HostConfigOptionLike,
+  type HostEngineCapabilities,
+  type HostEngineDescriptor,
+  type HostExternalEngineRuntime,
+} from "./engine-contract.ts";
+export {
   ACP_ROUTES,
   MetisAcpService,
+  coalesceSessionEvents,
   createAcpFetchHandler,
   type AcpEngineSummary,
   type AcpEnginesConfigFile,
@@ -124,13 +148,26 @@ export {
 } from "./tunnel.js";
 export {
   WORKSPACE_DIFF_PATH,
+  WorkspaceDiffError,
   computeWorkspaceGitDiff,
   createWorkspaceDiffFetchHandler,
   parseUnifiedGitDiff,
   type ComputeWorkspaceGitDiffOptions,
+  type DiffGitCommandRunner,
+  type DiffGitExecResult,
   type WorkingTreeDiffFile,
   type WorkingTreeDiffHunk,
   type WorkingTreeDiffWireResponse,
+};
+export {
+  expandHostCwd,
+  mergePathEntries,
+  probeHostUserShellPath,
+  resetHostUserShellPathCache,
+  resolveHostCommandEnv,
+  resolveHostUserShellPath,
+  type ProbeHostUserShellPathOptions,
+  type ResolveHostCommandEnvOptions,
 };
 export {
   WORKSPACE_FILES_PATH,

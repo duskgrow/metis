@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import {
   WORKSPACE_DIFF_PATH,
+  WorkspaceDiffError,
   computeWorkspaceGitDiff,
   createWorkspaceDiffFetchHandler,
 } from '../src/workspace-git-diff.ts'
@@ -422,5 +423,99 @@ test('agent-server apply mounts GET /api/metis/workspace-diff on connection.fetc
     assert.equal(json.added, 1)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('computeWorkspaceGitDiff surfaces GIT_NOT_FOUND (503) and GIT_DUBIOUS_OWNERSHIP (403) instead of isGitRepo: false', async () => {
+  const dir = initTempRepo('metis-diff-errors-')
+  try {
+    await assert.rejects(
+      () =>
+        computeWorkspaceGitDiff(dir, {
+          runGit: async () => ({
+            ok: false,
+            code: 'ENOENT',
+            stdout: '',
+            stderr: 'spawn git ENOENT',
+          }),
+        }),
+      (err: unknown) =>
+        err instanceof WorkspaceDiffError &&
+        err.code === 'GIT_NOT_FOUND' &&
+        err.status === 503,
+    )
+
+    await assert.rejects(
+      () =>
+        computeWorkspaceGitDiff(dir, {
+          runGit: async () => ({
+            ok: false,
+            code: 128,
+            stdout: '',
+            stderr:
+              'fatal: detected dubious ownership in repository at \'/repo\'\nTo add an exception for this directory, call:\n\tgit config --global --add safe.directory /repo',
+          }),
+        }),
+      (err: unknown) =>
+        err instanceof WorkspaceDiffError &&
+        err.code === 'GIT_DUBIOUS_OWNERSHIP' &&
+        err.status === 403,
+    )
+
+    // HTTP route maps WorkspaceDiffError status/code cleanly
+    const handler = createWorkspaceDiffFetchHandler((cwd, opts) =>
+      computeWorkspaceGitDiff(cwd, {
+        ...opts,
+        runGit: async () => ({
+          ok: false,
+          code: 'ENOENT',
+          stdout: '',
+          stderr: 'spawn git ENOENT',
+        }),
+      }),
+    )
+    const res = await handler(
+      new Request(`http://127.0.0.1${WORKSPACE_DIFF_PATH}?cwd=${encodeURIComponent(dir)}`),
+    )
+    assert.equal(res.status, 503)
+    const body = (await res.json()) as { code: string }
+    assert.equal(body.code, 'GIT_NOT_FOUND')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('computeWorkspaceGitDiff expands ~ paths and resolves symlinked subdirectories cleanly', async () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'metis-diff-home-'))
+  const repoDir = join(fakeHome, 'repo')
+  const subDir = join(repoDir, 'packages', 'app')
+  const symlinkPath = join(fakeHome, 'app-link')
+  try {
+    mkdirSync(subDir, { recursive: true })
+    git(repoDir, ['init', '-b', 'main'])
+    git(repoDir, ['config', 'core.autocrlf', 'false'])
+    writeFileSync(join(subDir, 'index.ts'), 'export const v = 1\n', 'utf8')
+    git(repoDir, ['add', '.'])
+    git(repoDir, ['commit', '-m', 'init'])
+    writeFileSync(join(subDir, 'index.ts'), 'export const v = 2\n', 'utf8')
+
+    // ~ expansion via env.HOME
+    const tildeDiff = await computeWorkspaceGitDiff('~/repo', {
+      env: { ...process.env, HOME: fakeHome },
+    })
+    assert.equal(tildeDiff.isGitRepo, true)
+    assert.equal(tildeDiff.files.length, 1)
+    assert.equal(tildeDiff.files[0]?.path, 'packages/app/index.ts')
+
+    // Symlinked subdirectory diff with relative pathFilter resolves realpath subDir cleanly
+    symlinkSync(subDir, symlinkPath, 'dir')
+    const linkDiff = await computeWorkspaceGitDiff(symlinkPath, {
+      pathFilter: 'index.ts',
+    })
+    assert.equal(linkDiff.isGitRepo, true)
+    assert.equal(linkDiff.files.length, 1)
+    assert.equal(linkDiff.files[0]?.path, 'packages/app/index.ts')
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true })
   }
 })

@@ -28,6 +28,7 @@ import {
   sameWorkspacePath,
   workspaceGitKey,
 } from "../bridge/path-utils";
+import { filterTopLevelArchivedSessions } from "../bridge/session-tree";
 import type {
   DesktopSnapshot,
   SessionItem,
@@ -290,6 +291,7 @@ interface ArchiveEntry {
   readonly isCwdMissing: boolean;
   readonly hostOffline: boolean;
   readonly sortTs: number;
+  readonly subagentCount: number;
 }
 
 interface ArchiveGroup {
@@ -384,18 +386,19 @@ export function ArchiveView({
   );
 
   const allEntries = useMemo<readonly ArchiveEntry[]>(() => {
-    const entries: ArchiveEntry[] = [];
-    for (const s of snapshot.sessions) {
-      if (!s.archived) continue;
-      if (hiddenHostSet.has(s.hostId)) continue;
-      entries.push({
-        session: s,
-        isAcp: isAcpSession(s),
-        isCwdMissing: isSessionCwdMissing(s, snapshot),
-        hostOffline: offlineHostSet.has(s.hostId),
-        sortTs: getArchiveTimestamp(s),
-      });
-    }
+    const visibleSessions = snapshot.sessions.filter(
+      (s) => !hiddenHostSet.has(s.hostId),
+    );
+    const { entries: topLevelArchived, subagentCountByRootId } =
+      filterTopLevelArchivedSessions(visibleSessions);
+    const entries: ArchiveEntry[] = topLevelArchived.map((s) => ({
+      session: s,
+      isAcp: isAcpSession(s),
+      isCwdMissing: isSessionCwdMissing(s, snapshot),
+      hostOffline: offlineHostSet.has(s.hostId),
+      sortTs: getArchiveTimestamp(s),
+      subagentCount: subagentCountByRootId.get(s.id) ?? 0,
+    }));
     entries.sort((a, b) => {
       if (b.sortTs !== a.sortTs) return b.sortTs - a.sortTs;
       return a.session.id.localeCompare(b.session.id);
@@ -1050,6 +1053,15 @@ export function ArchiveView({
                                 title={`外部引擎 ${s.engineLabel || "ACP"}`}
                               >
                                 {s.engineLabel || "ACP"}
+                              </span>
+                            )}
+                            {entry.subagentCount > 0 && (
+                              <span
+                                className="archive-engine-pill"
+                                title={`包含 ${entry.subagentCount} 个已一并归档的子代理会话`}
+                                data-testid="archive-subagent-count-pill"
+                              >
+                                含 {entry.subagentCount} 个子代理
                               </span>
                             )}
                             {entry.isCwdMissing && (
