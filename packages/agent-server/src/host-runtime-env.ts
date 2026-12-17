@@ -158,6 +158,16 @@ export interface ResolveHostCommandEnvOptions {
   readonly deleteKeys?: readonly string[]
 }
 
+function normalizeEnvPathKey(env: NodeJS.ProcessEnv): void {
+  const pathKeys = Object.keys(env).filter(
+    (key) => key.toUpperCase() === 'PATH' && env[key] !== undefined,
+  )
+  if (pathKeys.length === 0) return
+  const value = env.PATH ?? env[pathKeys[0]!]
+  for (const key of pathKeys) delete env[key]
+  if (value !== undefined) env.PATH = value
+}
+
 /**
  * Build a command execution environment enriched with the host user's login
  * shell `PATH`, preserving any existing `PATH` entries as fallback by default.
@@ -166,6 +176,9 @@ export async function resolveHostCommandEnv(
   options: ResolveHostCommandEnvOptions = {},
 ): Promise<NodeJS.ProcessEnv> {
   const baseEnv: NodeJS.ProcessEnv = { ...(options.baseEnv ?? process.env) }
+  normalizeEnvPathKey(baseEnv)
+  const extraEnv = options.extraEnv ? { ...options.extraEnv } : undefined
+  if (extraEnv) normalizeEnvPathKey(extraEnv)
   const resolver = options.userShellPathResolver ?? resolveHostUserShellPath
   const userPath = await resolver().catch(() => undefined)
   const resolvedPath =
@@ -175,8 +188,9 @@ export async function resolveHostCommandEnv(
   const env: NodeJS.ProcessEnv = {
     ...baseEnv,
     ...(resolvedPath ? { PATH: resolvedPath } : {}),
-    ...(options.extraEnv ?? {}),
+    ...(extraEnv ?? {}),
   }
+  normalizeEnvPathKey(env)
   if (options.deleteKeys) {
     for (const key of options.deleteKeys) {
       delete env[key]
