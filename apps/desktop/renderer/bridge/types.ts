@@ -405,6 +405,10 @@ export interface RendererBridge {
     content: string,
     opts?: SendMessageOptions,
   ): Promise<SendMessageResult | void>;
+  setPermissionMode(
+    sessionId: string,
+    mode: PermissionMode,
+  ): Promise<{ ok: boolean; error?: string } | void>;
   resolveApproval(
     approvalId: string,
     decision: "allow" | "deny",

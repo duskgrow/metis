@@ -176,7 +176,10 @@ export function normalizeApprovalPayload(hostName: string, sessionId: string, pa
   if (!id) return null
   const toolName = str(p.toolName) ?? str(p.tool) ?? 'command', riskRaw = str(p.riskLevel) ?? str(p.risk)
   const command = str(p.command) ?? str(p.summary) ?? str(p.detail) ?? (isRec(p.input) ? JSON.stringify(p.input) : toolName)
-  return { id, sessionId: str(p.sessionId) ?? sessionId, hostName, cwd: str(p.cwd) ?? '', toolName, command, riskLevel: riskRaw === 'destructive' || riskRaw === 'high' ? 'destructive' : 'write', reason: str(p.reason) ?? str(p.description) ?? '需要人工确认后继续执行。' }
+  const displayReason = isRec(p.displayReason)
+    ? (str(p.displayReason.zh) ?? str(p.displayReason.en))
+    : undefined
+  return { id, sessionId: str(p.sessionId) ?? sessionId, hostName, cwd: str(p.cwd) ?? '', toolName, command, riskLevel: riskRaw === 'destructive' || riskRaw === 'high' ? 'destructive' : 'write', reason: displayReason ?? str(p.reason) ?? str(p.description) ?? '需要人工确认后继续执行。' }
 }
 
 export function normalizeQuestionPayload(sessionId: string, payload: unknown): PendingQuestion | null {

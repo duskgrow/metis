@@ -6,6 +6,11 @@ import {
 } from "./dsh-normalizers";
 import { safeInvoke, type ElectronDesktopApi } from "./electron-ipc-types";
 import { optimisticMatchesAuthoritative } from "./optimistic-matching";
+import {
+  findAcpModeConfigOption,
+  mapAcpConfigOptionsToMode,
+  mapAcpModeValue,
+} from "./permission-modes";
 import { nextSeqFor } from "./snapshot-utils";
 import type {
   AssistantBlock,
@@ -418,6 +423,10 @@ export function normalizeAcpSessionSummary(
   const effortOpt = configOptions.find(
     (o) => isRec(o) && str(o.id) === "thought_level",
   );
+  const modeOpt = findAcpModeConfigOption(configOptions);
+  const permissionPreset = mapAcpModeValue(
+    (modeOpt ? str(modeOpt.currentValue) : undefined) ?? str(raw.mode),
+  );
   const model =
     (isRec(modelOpt) ? str(modelOpt.currentValue) : undefined) ??
     str(raw.model);
@@ -462,6 +471,7 @@ export function normalizeAcpSessionSummary(
     provider: `acp:${driverId}`,
     model,
     effort,
+    ...(permissionPreset ? { permissionPreset } : {}),
     telemetry: {
       hostName: host.name,
       branch,
@@ -1076,6 +1086,14 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       session.title = str(ev.title)!;
       return true;
     }
+    if (kind === "config_options" && session && Array.isArray(ev.options)) {
+      const mode = mapAcpConfigOptionsToMode(ev.options);
+      if (mode && session.permissionPreset !== mode) {
+        session.permissionPreset = mode;
+        return true;
+      }
+      return false;
+    }
     if (kind === "usage" && session && isRec(ev.usage)) {
       const u = ev.usage;
       const used = num(u.contextUsedTokens);
@@ -1374,6 +1392,16 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         const nextName = str(rawSess.subagentName);
         if (nextName && sess.subagentName !== nextName) {
           sess.subagentName = nextName;
+          changed = true;
+        }
+        const nextPermissionPreset =
+          mapAcpConfigOptionsToMode(rawSess.configOptions) ??
+          mapAcpModeValue(rawSess.mode);
+        if (
+          nextPermissionPreset &&
+          sess.permissionPreset !== nextPermissionPreset
+        ) {
+          sess.permissionPreset = nextPermissionPreset;
           changed = true;
         }
       }

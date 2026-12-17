@@ -40,6 +40,7 @@ import {
   reconcileActiveSession,
   type ReconcileActiveSessionResult,
 } from "./snapshot-utils";
+import { mapDshPermissionPreset } from "./permission-modes";
 import {
   hasArchivedAncestor,
   propagateArchivedToDescendants,
@@ -51,6 +52,7 @@ import {
 import type {
   DesktopSnapshot,
   MessageItem,
+  PermissionMode,
   QueuedMessageItem,
   SessionItem,
   ToolCallItem,
@@ -161,6 +163,34 @@ function extractLatestSessionTitle(
   }
   return undefined;
 }
+function extractPermissionPresetFromProjections(
+  payload: Rec,
+): PermissionMode | undefined {
+  let raw: unknown;
+  if (Array.isArray(payload.changes)) {
+    for (let i = payload.changes.length - 1; i >= 0; i -= 1) {
+      const change = payload.changes[i];
+      if (!isRec(change) || change.key !== "permissions") continue;
+      raw = change.val !== undefined ? change.val : change.value;
+      break;
+    }
+  }
+  if (raw === undefined && isRec(payload.values) && "permissions" in payload.values) {
+    raw = payload.values.permissions;
+  }
+  if (
+    raw === undefined &&
+    isRec(payload.projections) &&
+    isRec(payload.projections.values) &&
+    "permissions" in payload.projections.values
+  ) {
+    raw = payload.projections.values.permissions;
+  }
+  if (raw === undefined) return undefined;
+  const currentValue = isRec(raw) ? raw.currentValue : raw;
+  return mapDshPermissionPreset(currentValue);
+}
+
 function extractTitleFromProjections(payload: Rec): string | undefined {
   if (Array.isArray(payload.changes)) {
     for (let i = payload.changes.length - 1; i >= 0; i -= 1) {
@@ -768,6 +798,8 @@ function applySessionSnapshot(
       str(payload.title) ??
       extractLatestSessionTitle(rawList);
     if (title) session.title = title;
+    const permissionPreset = extractPermissionPresetFromProjections(payload);
+    if (permissionPreset) session.permissionPreset = permissionPreset;
     if (typeof payload.running === "boolean" && !session.archived) {
       if (payload.running) {
         if (!aborting) session.status = "running";
@@ -1417,6 +1449,15 @@ export function applyElectronStreamBatch(
       const nextTitle = extractTitleFromProjections(p);
       if (session && nextTitle && session.title !== nextTitle) {
         session.title = nextTitle;
+        changed = true;
+      }
+      const nextPermissionPreset = extractPermissionPresetFromProjections(p);
+      if (
+        session &&
+        nextPermissionPreset &&
+        session.permissionPreset !== nextPermissionPreset
+      ) {
+        session.permissionPreset = nextPermissionPreset;
         changed = true;
       }
       const queued = extractQueuedMessagesFromProjections(p);

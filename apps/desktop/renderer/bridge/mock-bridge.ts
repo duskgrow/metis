@@ -542,6 +542,24 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
     async sendPrompt(sessionId, text, mode) {
       await bridge.sendMessage(sessionId, text, { mode });
     },
+    async setPermissionMode(sessionId, mode) {
+      if (state.draftSession?.id === sessionId) {
+        state.draftSession.permissionPreset = mode;
+        emit();
+        return { ok: true };
+      }
+      const target = state.sessions.find((s) => s.id === sessionId);
+      if (!target) return { ok: false, error: "未找到目标会话" };
+      if (target.archived) {
+        return {
+          ok: false,
+          error: "该会话已归档，请先恢复后再修改权限模式",
+        };
+      }
+      target.permissionPreset = mode;
+      emit();
+      return { ok: true };
+    },
     async sendMessage(sessionId, content, opts) {
       const draft =
         state.draftSession?.id === sessionId ? state.draftSession : null;

@@ -108,6 +108,7 @@ export type ElectronSessionActions = Pick<
   | "removeQueuedMessage"
   | "sendPrompt"
   | "sendMessage"
+  | "setPermissionMode"
 >;
 
 type MutableSessionArchiveFields = {
@@ -979,6 +980,40 @@ export function createElectronSessionActions(
     async sendPrompt(sessionId, text, mode) {
       await actions.sendMessage(sessionId, text, { mode });
     },
+    async setPermissionMode(sessionId, mode) {
+      if (state.draftSession?.id === sessionId) {
+        state.draftSession.permissionPreset = mode;
+        emit();
+        return { ok: true };
+      }
+      const target = state.sessions.find((s) => s.id === sessionId);
+      if (!target) return { ok: false, error: "未找到目标会话" };
+      if (target.archived) {
+        return {
+          ok: false,
+          error: "该会话已归档，请先恢复后再修改权限模式",
+        };
+      }
+      const nodeId = nodeIdFor(sessionId) ?? target.hostId;
+      if (!nodeId) return { ok: false, error: "无法确定目标宿主节点" };
+      const prev = target.permissionPreset;
+      target.permissionPreset = mode;
+      emit();
+      const res = await safeInvoke(() =>
+        api.sessions?.setPermission?.({ nodeId, sessionId, mode }),
+      );
+      if (!res?.ok) {
+        if (prev === undefined) delete target.permissionPreset;
+        else target.permissionPreset = prev;
+        emit();
+        if (res === undefined) {
+          return { ok: false, error: "当前宿主不支持切换权限模式" };
+        }
+        recordError(res, "切换权限模式失败");
+        return { ok: false, error: res.error ?? "切换权限模式失败" };
+      }
+      return { ok: true };
+    },
     async sendMessage(sessionId, content, opts) {
       const draft =
         state.draftSession?.id === sessionId ? state.draftSession : null;
@@ -1027,6 +1062,7 @@ export function createElectronSessionActions(
         if (opts?.effort && !draft.effort) draft.effort = opts.effort;
         if (opts?.permissionPreset)
           draft.permissionPreset = opts.permissionPreset as PermissionMode;
+        const draftPermissionMode = draft.permissionPreset;
         const optimisticMsg: MessageItem = {
           id: `u-${Date.now()}`,
           seq: nextSeqFor(state.messagesBySession[draft.id] ?? []),
@@ -1220,6 +1256,21 @@ export function createElectronSessionActions(
               return;
             }
 
+            if (draftPermissionMode) {
+              const permissionRes = await safeInvoke(() =>
+                api.sessions?.setPermission?.({
+                  nodeId,
+                  sessionId: newAcpId,
+                  mode: draftPermissionMode,
+                }),
+              );
+              if (permissionRes && !permissionRes.ok) {
+                rollbackDraft();
+                recordError(permissionRes, "设置权限模式失败");
+                return;
+              }
+            }
+
             const cfgTasks: Promise<unknown>[] = [];
             if (draft.model && draft.model !== "default") {
               cfgTasks.push(
@@ -1407,6 +1458,21 @@ export function createElectronSessionActions(
                 ...(draft.effort ? { reasoningEffort: draft.effort } : {}),
               }),
             );
+          }
+
+          if (draftPermissionMode) {
+            const permissionRes = await safeInvoke(() =>
+              api.sessions?.setPermission?.({
+                nodeId,
+                sessionId: realSessionId,
+                mode: draftPermissionMode,
+              }),
+            );
+            if (permissionRes && !permissionRes.ok) {
+              rollbackDraft();
+              recordError(permissionRes, "设置权限模式失败");
+              return;
+            }
           }
 
           const req = {
@@ -1619,6 +1685,21 @@ export function createElectronSessionActions(
             );
           }
           if (cfgTasks.length > 0) await Promise.all(cfgTasks);
+          if (session?.permissionPreset) {
+            const permissionRes = await safeInvoke(() =>
+              api.sessions?.setPermission?.({
+                nodeId,
+                sessionId: newAcpId,
+                mode: session.permissionPreset!,
+              }),
+            );
+            if (permissionRes && !permissionRes.ok) {
+              if (session) session.status = "idle";
+              recordError(permissionRes, "设置权限模式失败");
+              emit();
+              return;
+            }
+          }
 
           activeAcpId = newAcpId;
           if (session) {

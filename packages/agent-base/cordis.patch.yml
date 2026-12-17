@@ -1,5 +1,30 @@
 - id: bash-sandbox
   disabled: true
+- id: permission
+  name: "@deepseek-ai/dsh-permission-presets"
+  config:
+    presets:
+      plan:
+        sandbox: read-only
+        approval: ask
+        name: Plan
+        description: 只读规划，不修改文件
+      default:
+        sandbox: workspace-write
+        approval: ask
+        name: 默认审批
+        description: 写文件与执行命令前均需人工确认
+      auto-edit:
+        sandbox: workspace-write
+        approval: ask
+        name: 自动编辑
+        description: 自动允许工作区内文件写入，命令仍需审批
+      full-access:
+        sandbox: danger-full-access
+        approval: never
+        name: 完全访问
+        description: 跳过全部审批直接执行，仅限受控环境
+    defaultPreset: default
 - insert:
     - id: metis-base-runtime
       name: "@metis/agent-base"

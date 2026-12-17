@@ -261,6 +261,11 @@ export interface ElectronDesktopApi {
             }[];
           };
     }): RpcRes;
+    setPermission?(req: {
+      nodeId: string;
+      sessionId: string;
+      mode: "plan" | "default" | "auto-edit" | "full-access";
+    }): RpcRes;
   };
   readonly chat?: {
     history(req: {

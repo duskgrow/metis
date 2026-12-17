@@ -52,6 +52,7 @@ import type {
   DraftGitConfig,
   InlineDiffComment,
   MessageItem,
+  PermissionMode,
   ReadingDensity,
   SendMessageOptions,
   SendMessageResult,
@@ -1449,6 +1450,12 @@ export function ConversationPane({
     }
     return { ok: true };
   };
+  const handlePermissionModeChange = useCallback(
+    (mode: PermissionMode) => {
+      void bridge.setPermissionMode(session.id, mode);
+    },
+    [bridge, session.id],
+  );
   const handleSend = async (
     text: string,
     mode: "send" | "queue" | "steer",
@@ -2204,6 +2211,7 @@ export function ConversationPane({
             onSelectModel={(p, m, eff) =>
               void bridge.selectModel(session.hostId, p, m, eff, session.id)
             }
+            onPermissionModeChange={handlePermissionModeChange}
             gitStatus={sessionGitStatus}
           />
         )}

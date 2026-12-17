@@ -198,6 +198,17 @@ test(
         true,
         `permissions:catalog failed: ${perms.ok ? "" : perms.error}`,
       );
+      if (perms.ok) {
+        const catalog = perms.data as {
+          defaultPreset?: string;
+          options?: Array<{ value?: string }>;
+        };
+        assert.equal(catalog.defaultPreset, "default");
+        assert.deepEqual(
+          catalog.options?.map((o) => o.value).sort(),
+          ["auto-edit", "default", "full-access", "plan"],
+        );
+      }
 
       const mcp = await adapter.call("local-private", "mcp:status", {
         nodeId: "local-private",
@@ -351,6 +362,21 @@ test(
           "created session must appear in list",
         );
       }
+
+      const setPermission = await adapter.call(
+        "local-private",
+        "sessions:setPermission",
+        {
+          nodeId: "local-private",
+          sessionId,
+          mode: "plan",
+        },
+      );
+      assert.equal(
+        setPermission.ok,
+        true,
+        `sessions:setPermission failed: ${setPermission.ok ? "" : setPermission.error}`,
+      );
 
       const history = await adapter.call("local-private", "chat:history", {
         nodeId: "local-private",

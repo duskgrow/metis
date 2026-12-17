@@ -2823,3 +2823,147 @@ test("root sessions:follow uses passive activate: false initially and after reco
     await adapter.dispose();
   }
 });
+
+test("sessions:setPermission drives DSH /permission presets with legacy fallback", async () => {
+  const invoked: Array<{ service: string; method: string; args: readonly unknown[] }> = [];
+  let unknownDefaultOnce = false;
+  const fakePool = createFakePool((nodeId) =>
+    createFakeHandle(nodeId, {
+      invoke: (service, method, args) => {
+        invoked.push({ service, method, args });
+        if (
+          service === "commands" &&
+          method === "execute" &&
+          args[1] === "/permission default" &&
+          !unknownDefaultOnce
+        ) {
+          unknownDefaultOnce = true;
+          return {
+            commandId: "cmd-1",
+            result: {
+              kind: "error",
+              text: 'unknown preset "default" (available: read-only, workspace-write, danger-full-access)',
+            },
+          };
+        }
+        return { commandId: "cmd-2", result: { kind: "success", text: "preset" } };
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+  });
+  try {
+    const res = await adapter.call("local-private", "sessions:setPermission", {
+      nodeId: "local-private",
+      sessionId: "s-1",
+      mode: "default",
+    });
+    assert.deepEqual(res, {
+      ok: true,
+      data: { mode: "default", preset: "workspace-write" },
+    });
+    assert.deepEqual(
+      invoked.map((call) => [call.service, call.method, call.args]),
+      [
+        ["commands", "execute", ["s-1", "/permission default", []]],
+        ["commands", "execute", ["s-1", "/permission workspace-write", []]],
+      ],
+    );
+
+    invoked.length = 0;
+    unknownDefaultOnce = true;
+    const autoEdit = await adapter.call("local-private", "sessions:setPermission", {
+      nodeId: "local-private",
+      sessionId: "s-1",
+      mode: "auto-edit",
+    });
+    assert.deepEqual(autoEdit, {
+      ok: true,
+      data: { mode: "auto-edit", preset: "auto-edit" },
+    });
+
+    const invalid = await adapter.call("local-private", "sessions:setPermission", {
+      nodeId: "local-private",
+      sessionId: "s-1",
+      mode: "bogus",
+    });
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.code, "INVALID_REQUEST");
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("sessions:setPermission maps Metis modes to the ACP mode config option", async () => {
+  const configBodies: Array<Record<string, unknown>> = [];
+  const fakePool = createFakePool((nodeId) =>
+    createFakeHandle(nodeId, {
+      fetchJson: (path, init) => {
+        if (path === "/api/metis/acp/sessions") {
+          return {
+            sessions: [
+              {
+                sessionId: "acp-agy-1",
+                driverId: "agy",
+                configOptions: [
+                  { id: "model", category: "model", currentValue: "gemini-4-neon" },
+                  {
+                    id: "mode",
+                    category: "mode",
+                    currentValue: "default",
+                    options: [
+                      { value: "default", name: "Default" },
+                      { value: "accept-edits", name: "Accept edits" },
+                      { value: "auto", name: "Auto" },
+                      { value: "plan", name: "Plan" },
+                    ],
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        if (path === "/api/metis/acp/sessions/config") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          configBodies.push(body);
+          return { configOptions: [] };
+        }
+        throw new Error(`unexpected fetch ${path}`);
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+  });
+  try {
+    const cases = [
+      ["plan", "plan"],
+      ["default", "default"],
+      ["auto-edit", "accept-edits"],
+      ["full-access", "auto"],
+    ] as const;
+    for (const [mode, expectedValue] of cases) {
+      const res = await adapter.call("local-private", "sessions:setPermission", {
+        nodeId: "local-private",
+        sessionId: "acp-agy-1",
+        mode,
+      });
+      assert.equal(res.ok, true, `mode ${mode} should succeed`);
+    }
+    assert.deepEqual(configBodies, [
+      { sessionId: "acp-agy-1", configId: "mode", value: "plan" },
+      { sessionId: "acp-agy-1", configId: "mode", value: "default" },
+      { sessionId: "acp-agy-1", configId: "mode", value: "accept-edits" },
+      { sessionId: "acp-agy-1", configId: "mode", value: "auto" },
+    ]);
+  } finally {
+    await adapter.dispose();
+  }
+});

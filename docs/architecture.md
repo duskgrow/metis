@@ -86,6 +86,7 @@ POSIX 主机上，`packages/dsh-adapter` 不再使用上游固定的 `bash -c` �
 - **zsh 完成缓存**：沙箱内 `$HOME` 只读会使 `compinit` 写 completion dump 报错，适配器为 zsh 生成指向用户启动文件的临时 `ZDOTDIR`，并把该临时目录追加为 `workspace-write` 可写根，避免每次命令输出启动错误。
 - **宿主命令与外部引擎 PATH 对齐**：`packages/agent-server/src/host-runtime-env.ts` 统一解析并缓存 POSIX 用户登录交互 shell 的 `PATH` 以及 `~` 路径展开，复用于工作区 Git 状态/Diff/Worktree 命令、外部 ACP 引擎探测与子进程拉起，并在 `apps/server` 启动期补齐进程 `PATH`（NixOS `systemd --user` 模块同步声明 `pkgs.git`），避免最小化守护进程或非登录 SSH 环境下找不到 `git` 或 `agy` 等命令。
 - **统一多引擎会话抽象**：宿主侧通过 `packages/agent-server/src/engine-contract.ts`（`HostExternalEngineRuntime` 与 `resolveHostConfigOptionId`）及 `packages/acp-runtime` 的 `AcpVendorPlugin` 解耦引擎协议与厂商扩展；客户端通过 `apps/desktop/renderer/bridge/session-runtime.ts`（`SessionRuntimeAdapter` / `SessionRuntimeRegistry`）与 `session-tree.ts`（引擎无关的子代理树谱系、子树忙态与级联归档/恢复/删除规则）统一内置运行时、ACP 引擎及后续原生 RPC 引擎（如 `codex`、`opencode`、`pi`）的会话生命周期。
+- **跨引擎权限模式统一**：`plan` / `default` / `auto-edit` / `full-access` 四种权限模式由 `@metis/agent-base` 写入 DSH `permissionPresets`（`read-only` / `workspace-write` / `workspace-write` / `danger-full-access` 对应沙箱与审批组合），并在 `tools/pre-execute` 对写文件与命令执行按模式落实人工审批门禁；外部 ACP 引擎通过会话 `mode` 配置项映射为 `plan` / `default` / `accept-edits` / `auto`。桌面端 `sessions:setPermission` 按会话运行时路由并立即生效，当前模式从 DSH `permissions` 会话投影与 ACP 会话摘要回读，避免界面状态与真实审批策略漂移。
 - **平台边界**：Windows 保留上游 `pwsh` 工具栈；direnv 等 workspace 级环境加载属于后续能力，不在 shell 适配层内处理。
 
 ## 三段传输链路与加密威胁模型

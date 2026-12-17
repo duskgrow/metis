@@ -46,6 +46,164 @@ function jsonPostInit(body: Record<string, unknown>): RequestInit {
   };
 }
 
+type SessionPermissionMode = "plan" | "default" | "auto-edit" | "full-access";
+
+const SESSION_PERMISSION_MODES: readonly SessionPermissionMode[] = [
+  "plan",
+  "default",
+  "auto-edit",
+  "full-access",
+];
+
+const DSH_PERMISSION_PRESETS: Readonly<
+  Record<SessionPermissionMode, readonly string[]>
+> = {
+  plan: ["plan", "read-only"],
+  default: ["default", "workspace-write"],
+  "auto-edit": ["auto-edit", "workspace-write"],
+  "full-access": ["full-access", "danger-full-access"],
+};
+
+const ACP_MODE_CANDIDATES: Readonly<
+  Record<SessionPermissionMode, readonly string[]>
+> = {
+  plan: ["plan"],
+  default: ["default", "ask", "standard"],
+  "auto-edit": [
+    "accept-edits",
+    "acceptEdits",
+    "accept_edits",
+    "auto-edit",
+    "auto_edit",
+  ],
+  "full-access": [
+    "auto",
+    "full-access",
+    "full_access",
+    "danger-full-access",
+    "bypassPermissions",
+    "yolo",
+  ],
+};
+
+function parseSessionPermissionMode(
+  value: string | undefined,
+): SessionPermissionMode | undefined {
+  return SESSION_PERMISSION_MODES.find((mode) => mode === value);
+}
+
+function findAcpModeOption(
+  rawSession: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const options = Array.isArray(rawSession.configOptions)
+    ? rawSession.configOptions
+    : [];
+  for (const option of options) {
+    if (!isRecord(option)) continue;
+    const id = typeof option.id === "string" ? option.id.toLowerCase() : "";
+    const category =
+      typeof option.category === "string" ? option.category.toLowerCase() : "";
+    if (
+      id === "mode" ||
+      id === "permission_mode" ||
+      id === "approval_mode" ||
+      category === "mode"
+    ) {
+      return option;
+    }
+  }
+  return undefined;
+}
+
+function selectAcpModeValue(
+  mode: SessionPermissionMode,
+  option: Record<string, unknown> | undefined,
+): string {
+  const candidates = ACP_MODE_CANDIDATES[mode];
+  const values = Array.isArray(option?.options)
+    ? option.options
+        .map((entry) => (isRecord(entry) ? entry.value : entry))
+        .filter((value): value is string => typeof value === "string")
+    : [];
+  for (const candidate of candidates) {
+    const matched = values.find(
+      (value) => value.toLowerCase() === candidate.toLowerCase(),
+    );
+    if (matched) return matched;
+  }
+  return candidates[0]!;
+}
+
+async function setAcpPermissionMode(
+  handle: MetisNodeHandle,
+  sessionId: string,
+  mode: SessionPermissionMode,
+): Promise<IpcResult<unknown>> {
+  let modeOption: Record<string, unknown> | undefined;
+  try {
+    const raw = await handle.fetchJson("/api/metis/acp/sessions");
+    const rows = Array.isArray(raw)
+      ? raw
+      : isRecord(raw) && Array.isArray(raw.sessions)
+        ? raw.sessions
+        : isRecord(raw) && Array.isArray(raw.items)
+          ? raw.items
+          : [];
+    const row = rows.find(
+      (entry) => isRecord(entry) && strTrim(entry, "sessionId") === sessionId,
+    );
+    if (isRecord(row)) modeOption = findAcpModeOption(row);
+  } catch {
+    // Fall back to the canonical mode option when the summary read fails.
+  }
+  const configId =
+    (isRecord(modeOption) && typeof modeOption.id === "string"
+      ? modeOption.id.trim()
+      : undefined) || "mode";
+  const value = selectAcpModeValue(mode, modeOption);
+  try {
+    const res = await handle.fetchJson(
+      "/api/metis/acp/sessions/config",
+      jsonPostInit({ sessionId, configId, value }),
+    );
+    return ok({ mode, configId, value, ...(isRecord(res) ? res : {}) });
+  } catch (error) {
+    return toAcpHttpError(error);
+  }
+}
+
+async function setDshPermissionMode(
+  handle: MetisNodeHandle,
+  sessionId: string,
+  mode: SessionPermissionMode,
+): Promise<IpcResult<unknown>> {
+  let lastError = "切换权限模式失败";
+  const presets = DSH_PERMISSION_PRESETS[mode];
+  for (const preset of presets) {
+    try {
+      const res = await handle.invoke("commands", "execute", [
+        sessionId,
+        `/permission ${preset}`,
+        [],
+      ]);
+      if (res === undefined) {
+        lastError = "当前宿主未提供 /permission 命令";
+        continue;
+      }
+      if (isRecord(res) && isRecord(res.result)) {
+        if (res.result.kind === "error") {
+          lastError = strTrim(res.result, "text") ?? lastError;
+          continue;
+        }
+      }
+      return ok({ mode, preset });
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error);
+    }
+  }
+  return { ok: false, error: lastError, code: "PERMISSION_MODE_FAILED" };
+}
+
 async function dispatchAcp(
   handle: MetisNodeHandle,
   method: string,
@@ -772,6 +930,16 @@ export async function dispatchNodeRpc(
             { sessionId, itemId, action },
           ]),
         );
+      }
+      case "sessions:setPermission": {
+        const mode = parseSessionPermissionMode(strTrim(p, "mode"));
+        if (!sessionId || !mode) return invalid("missing_permission_mode");
+        if (sessionId.startsWith("draft:")) {
+          return invalid("draft_session_not_materialized");
+        }
+        return sessionId.startsWith("acp-")
+          ? setAcpPermissionMode(handle, sessionId, mode)
+          : setDshPermissionMode(handle, sessionId, mode);
       }
       case "sessions:fork": {
         if (!sessionId) return invalid("missing_session_id");

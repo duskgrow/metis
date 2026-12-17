@@ -27,7 +27,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node -e \"console.log('@metis/agent-base: ok')\""
+    "test": "node --experimental-strip-types --test --test-isolation=none test/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "catalog:",

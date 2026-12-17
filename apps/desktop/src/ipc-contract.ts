@@ -33,6 +33,7 @@ export const METIS_IPC_CHANNELS = {
   sessionsUnfollow: "metis:sessions:unfollow",
   sessionsReorder: "metis:sessions:reorder",
   sessionsUpdateQueue: "metis:sessions:updateQueue",
+  sessionsSetPermission: "metis:sessions:setPermission",
 
   chatHistory: "metis:chat:history",
   chatSend: "metis:chat:send",
@@ -365,6 +366,14 @@ export interface SessionUpdateQueueRequest extends SessionScopedRequest {
   readonly itemId: string;
   readonly action: SessionQueueAction;
 }
+export type SessionPermissionMode =
+  | "plan"
+  | "default"
+  | "auto-edit"
+  | "full-access";
+export interface SessionSetPermissionRequest extends SessionScopedRequest {
+  readonly mode: SessionPermissionMode;
+}
 export interface SubagentSessionRef {
   readonly parentSessionId: string;
   readonly mode?: "one-shot" | "continuable" | "unknown";
@@ -630,6 +639,7 @@ export interface MetisDesktopBridge {
     unfollow(req: SessionScopedRequest): RpcRes;
     reorder(req: SessionReorderRequest): RpcRes;
     updateQueue(req: SessionUpdateQueueRequest): RpcRes;
+    setPermission(req: SessionSetPermissionRequest): RpcRes;
   };
   readonly chat: {
     history(req: ChatHistoryRequest): RpcRes;

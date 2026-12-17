@@ -52,6 +52,7 @@ const CHANNELS: MetisIpcChannels = {
     sessionsUnfollow: "metis:sessions:unfollow",
     sessionsReorder: "metis:sessions:reorder",
     sessionsUpdateQueue: "metis:sessions:updateQueue",
+    sessionsSetPermission: "metis:sessions:setPermission",
 
     chatHistory: "metis:chat:history",
     chatSend: "metis:chat:send",
@@ -210,6 +211,7 @@ const api: MetisDesktopBridge = {
         unfollow: (req) => call(CHANNELS.sessionsUnfollow, req),
         reorder: (req) => call(CHANNELS.sessionsReorder, req),
         updateQueue: (req) => call(CHANNELS.sessionsUpdateQueue, req),
+        setPermission: (req) => call(CHANNELS.sessionsSetPermission, req),
     },
     chat: {
         history: (req) => call(CHANNELS.chatHistory, req),

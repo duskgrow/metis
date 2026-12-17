@@ -7,6 +7,7 @@ import {
   workspaceGitKey,
 } from "./path-utils";
 import { propagateArchivedToDescendants } from "./session-tree";
+import { mapDshPermissionPreset } from "./permission-modes";
 import type {
   DiffFileEntry,
   DiffHunk,
@@ -399,6 +400,11 @@ export function normalizeSessions(
     const subagentTiming = parseSubagentTiming(proj.subagentTiming);
     const subagentChildren = parseSubagentCatalog(proj.subagentCatalog);
     const agentPreset = str(row.agentPreset) ?? str(proj.agentPreset);
+    const permissionPreset = mapDshPermissionPreset(
+      isRec(proj.permissions)
+        ? proj.permissions.currentValue
+        : row.permissionPreset,
+    );
     const agentAvailable =
       typeof row.agentAvailable === "boolean" ? row.agentAvailable : undefined;
     const blank = typeof row.blank === "boolean" ? row.blank : undefined;
@@ -521,6 +527,7 @@ export function normalizeSessions(
       ...(subagentTiming ? { subagentTiming } : {}),
       ...(subagentChildren ? { subagentChildren } : {}),
       ...(agentPreset ? { agentPreset } : {}),
+      ...(permissionPreset ? { permissionPreset } : {}),
       ...(agentAvailable !== undefined ? { agentAvailable } : {}),
       ...(blank !== undefined ? { blank } : {}),
       provider,

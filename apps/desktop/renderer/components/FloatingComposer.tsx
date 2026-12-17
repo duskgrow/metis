@@ -90,6 +90,7 @@ interface FloatingComposerProps {
   effortByModel?: Readonly<Record<string, string>>;
   activeProvider?: string;
   onSelectModel?: (provider: string, model: string, effort?: string) => void;
+  onPermissionModeChange?: (mode: PermissionMode) => void;
   queuedMessages?: readonly QueuedMessageItem[];
   onRemoveQueued?: (itemId: string) => void;
   gitStatus?: WorkspaceGitStatus;
@@ -324,6 +325,7 @@ export function FloatingComposer({
   effortByModel = {},
   activeProvider,
   onSelectModel,
+  onPermissionModeChange,
   queuedMessages = [],
   onRemoveQueued,
   gitStatus,
@@ -341,6 +343,10 @@ export function FloatingComposer({
   const [permMode, setPermMode] = useState<PermissionMode>(
     session.permissionPreset ?? "default",
   );
+  const permModeRef = useRef<PermissionMode>(
+    session.permissionPreset ?? "default",
+  );
+  permModeRef.current = permMode;
   const [provider, setProvider] = useState<string | undefined>(
     session.provider ?? activeProvider,
   );
@@ -380,9 +386,19 @@ export function FloatingComposer({
     );
   }, []);
 
+  const selectPermissionMode = useCallback(
+    (mode: PermissionMode) => {
+      permModeRef.current = mode;
+      setPermMode(mode);
+      onPermissionModeChange?.(mode);
+    },
+    [onPermissionModeChange],
+  );
+
   const cyclePermissionMode = useCallback(() => {
     if (cycleGuardRef.current.disabled) return;
-    setPermMode((cur) => getNextSafePermissionMode(cur));
+    const next = getNextSafePermissionMode(permModeRef.current);
+    selectPermissionMode(next);
     setConfirmFull(false);
     setPermPulse(true);
     if (permPulseTimerRef.current !== undefined) {
@@ -392,7 +408,7 @@ export function FloatingComposer({
       setPermPulse(false);
       permPulseTimerRef.current = undefined;
     }, 240);
-  }, []);
+  }, [selectPermissionMode]);
 
   useEffect(
     () => () => {
@@ -405,7 +421,9 @@ export function FloatingComposer({
   );
 
   useEffect(() => {
-    setPermMode(session.permissionPreset ?? "default");
+    const nextMode = session.permissionPreset ?? "default";
+    permModeRef.current = nextMode;
+    setPermMode(nextMode);
     setProvider(session.provider ?? activeProvider);
     setModelName(session.model);
     setEffort(session.effort);
@@ -427,6 +445,11 @@ export function FloatingComposer({
     if (session.model) setModelName(session.model);
     if (session.effort) setEffort(session.effort);
   }, [session.provider, session.model, session.effort, activeProvider]);
+  useEffect(() => {
+    if (!session.permissionPreset) return;
+    permModeRef.current = session.permissionPreset;
+    setPermMode(session.permissionPreset);
+  }, [session.permissionPreset]);
   useEffect(() => {
     if (!draftOverride) return;
     setDraft(draftOverride.text);
@@ -1346,7 +1369,7 @@ export function FloatingComposer({
                             setConfirmFull(true);
                             return;
                           }
-                          setPermMode(opt.mode);
+                          selectPermissionMode(opt.mode);
                           setConfirmFull(false);
                           setOpenPop(null);
                         }}
@@ -1380,7 +1403,7 @@ export function FloatingComposer({
                             type="button"
                             className="btn-danger"
                             onClick={() => {
-                              setPermMode("full-access");
+                              selectPermissionMode("full-access");
                               setConfirmFull(false);
                               setOpenPop(null);
                             }}
