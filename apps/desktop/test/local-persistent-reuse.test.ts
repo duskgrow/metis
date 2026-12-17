@@ -343,12 +343,23 @@ test("PrivateLocalServerManager stopAndWait and restart wait for old child exit 
     assert.ok(second.pid);
     assert.notEqual(second.pid, first.pid);
 
+    // Windows has no POSIX signal delivery: child.kill() terminates the process
+    // abruptly, so the fake server cannot run its SIGTERM handler and log exit.
+    const supportsSignalHandlers = process.platform !== "win32";
     const lines = readFileSync(logFile, "utf8").trim().split(/\r?\n/u);
-    assert.deepEqual(lines, [
-      `spawn ${String(first.pid)}`,
-      `exit ${String(first.pid)}`,
-      `spawn ${String(second.pid)}`,
-    ]);
+    assert.deepEqual(
+      lines,
+      supportsSignalHandlers
+        ? [
+            `spawn ${String(first.pid)}`,
+            `exit ${String(first.pid)}`,
+            `spawn ${String(second.pid)}`,
+          ]
+        : [
+            `spawn ${String(first.pid)}`,
+            `spawn ${String(second.pid)}`,
+          ],
+    );
 
     await manager.stopAndWait();
 
@@ -359,7 +370,9 @@ test("PrivateLocalServerManager stopAndWait and restart wait for old child exit 
     const startedAt = Date.now();
     await manager.stopAndWait(250);
     const elapsed = Date.now() - startedAt;
-    assert.ok(elapsed >= 200, `expected SIGTERM grace wait, got ${String(elapsed)}ms`);
+    if (supportsSignalHandlers) {
+      assert.ok(elapsed >= 200, `expected SIGTERM grace wait, got ${String(elapsed)}ms`);
+    }
     assert.ok(elapsed < 2_000, `expected bounded SIGKILL escalation, got ${String(elapsed)}ms`);
     assert.equal(manager.getState().phase, "stopped");
   } finally {
