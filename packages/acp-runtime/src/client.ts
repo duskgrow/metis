@@ -688,6 +688,8 @@ export class AcpClient {
         ...(str(rec.title) ?? (toolCall ? str(toolCall.title) : undefined)
           ? { title: str(rec.title) ?? str(toolCall?.title) }
           : {}),
+        ...(toolCall && str(toolCall.kind) ? { toolKind: str(toolCall.kind) } : {}),
+        ...(toolCall && str(toolCall.name) ? { toolName: str(toolCall.name) } : {}),
         options,
         raw: params,
       }

@@ -10,6 +10,7 @@ import {
   findAcpModeConfigOption,
   mapAcpConfigOptionsToMode,
   mapAcpModeValue,
+  normalizePermissionMode,
 } from "./permission-modes";
 import { nextSeqFor } from "./snapshot-utils";
 import type {
@@ -424,9 +425,11 @@ export function normalizeAcpSessionSummary(
     (o) => isRec(o) && str(o.id) === "thought_level",
   );
   const modeOpt = findAcpModeConfigOption(configOptions);
-  const permissionPreset = mapAcpModeValue(
-    (modeOpt ? str(modeOpt.currentValue) : undefined) ?? str(raw.mode),
-  );
+  const permissionPreset =
+    normalizePermissionMode(raw.permissionMode) ??
+    mapAcpModeValue(
+      (modeOpt ? str(modeOpt.currentValue) : undefined) ?? str(raw.mode),
+    );
   const model =
     (isRec(modelOpt) ? str(modelOpt.currentValue) : undefined) ??
     str(raw.model);
@@ -1086,14 +1089,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       session.title = str(ev.title)!;
       return true;
     }
-    if (kind === "config_options" && session && Array.isArray(ev.options)) {
-      const mode = mapAcpConfigOptionsToMode(ev.options);
-      if (mode && session.permissionPreset !== mode) {
-        session.permissionPreset = mode;
-        return true;
-      }
-      return false;
-    }
+
     if (kind === "usage" && session && isRec(ev.usage)) {
       const u = ev.usage;
       const used = num(u.contextUsedTokens);
@@ -1395,6 +1391,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           changed = true;
         }
         const nextPermissionPreset =
+          normalizePermissionMode(rawSess.permissionMode) ??
           mapAcpConfigOptionsToMode(rawSess.configOptions) ??
           mapAcpModeValue(rawSess.mode);
         if (
@@ -1570,15 +1567,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       return opts.find((o) => /reject|deny/i.test(o.kind ?? o.optionId))
         ?.optionId;
     }
-    if (decision === "allow_session") {
-      return (
-        opts.find((o) => /always|session/i.test(o.kind ?? o.optionId))
-          ?.optionId ??
-        opts.find((o) => /allow/i.test(o.kind ?? o.optionId))?.optionId ??
-        opts[0]?.optionId ??
-        "allow_once"
-      );
-    }
+    // "Allow for this session" is recorded by Metis Server itself. Always
+    // return a one-shot engine option when available so the engine keeps
+    // routing future requests through Metis (and mode changes stay effective).
     return (
       opts.find((o) => /allow_once|once/i.test(o.kind ?? o.optionId))
         ?.optionId ??

@@ -64,74 +64,10 @@ const DSH_PERMISSION_PRESETS: Readonly<
   "full-access": ["full-access", "danger-full-access"],
 };
 
-const ACP_MODE_CANDIDATES: Readonly<
-  Record<SessionPermissionMode, readonly string[]>
-> = {
-  plan: ["plan"],
-  default: ["default", "ask", "standard"],
-  "auto-edit": [
-    "accept-edits",
-    "acceptEdits",
-    "accept_edits",
-    "auto-edit",
-    "auto_edit",
-  ],
-  "full-access": [
-    "auto",
-    "full-access",
-    "full_access",
-    "danger-full-access",
-    "bypassPermissions",
-    "yolo",
-  ],
-};
-
 function parseSessionPermissionMode(
   value: string | undefined,
 ): SessionPermissionMode | undefined {
   return SESSION_PERMISSION_MODES.find((mode) => mode === value);
-}
-
-function findAcpModeOption(
-  rawSession: Record<string, unknown>,
-): Record<string, unknown> | undefined {
-  const options = Array.isArray(rawSession.configOptions)
-    ? rawSession.configOptions
-    : [];
-  for (const option of options) {
-    if (!isRecord(option)) continue;
-    const id = typeof option.id === "string" ? option.id.toLowerCase() : "";
-    const category =
-      typeof option.category === "string" ? option.category.toLowerCase() : "";
-    if (
-      id === "mode" ||
-      id === "permission_mode" ||
-      id === "approval_mode" ||
-      category === "mode"
-    ) {
-      return option;
-    }
-  }
-  return undefined;
-}
-
-function selectAcpModeValue(
-  mode: SessionPermissionMode,
-  option: Record<string, unknown> | undefined,
-): string {
-  const candidates = ACP_MODE_CANDIDATES[mode];
-  const values = Array.isArray(option?.options)
-    ? option.options
-        .map((entry) => (isRecord(entry) ? entry.value : entry))
-        .filter((value): value is string => typeof value === "string")
-    : [];
-  for (const candidate of candidates) {
-    const matched = values.find(
-      (value) => value.toLowerCase() === candidate.toLowerCase(),
-    );
-    if (matched) return matched;
-  }
-  return candidates[0]!;
 }
 
 async function setAcpPermissionMode(
@@ -139,34 +75,12 @@ async function setAcpPermissionMode(
   sessionId: string,
   mode: SessionPermissionMode,
 ): Promise<IpcResult<unknown>> {
-  let modeOption: Record<string, unknown> | undefined;
-  try {
-    const raw = await handle.fetchJson("/api/metis/acp/sessions");
-    const rows = Array.isArray(raw)
-      ? raw
-      : isRecord(raw) && Array.isArray(raw.sessions)
-        ? raw.sessions
-        : isRecord(raw) && Array.isArray(raw.items)
-          ? raw.items
-          : [];
-    const row = rows.find(
-      (entry) => isRecord(entry) && strTrim(entry, "sessionId") === sessionId,
-    );
-    if (isRecord(row)) modeOption = findAcpModeOption(row);
-  } catch {
-    // Fall back to the canonical mode option when the summary read fails.
-  }
-  const configId =
-    (isRecord(modeOption) && typeof modeOption.id === "string"
-      ? modeOption.id.trim()
-      : undefined) || "mode";
-  const value = selectAcpModeValue(mode, modeOption);
   try {
     const res = await handle.fetchJson(
-      "/api/metis/acp/sessions/config",
-      jsonPostInit({ sessionId, configId, value }),
+      "/api/metis/acp/sessions/permission-mode",
+      jsonPostInit({ sessionId, mode }),
     );
-    return ok({ mode, configId, value, ...(isRecord(res) ? res : {}) });
+    return ok(res);
   } catch (error) {
     return toAcpHttpError(error);
   }
@@ -364,6 +278,7 @@ async function dispatchAcp(
               requestId,
               optionId: strTrim(p, "optionId"),
               cancel: p.cancel === true ? true : undefined,
+              rememberSession: p.rememberSession === true ? true : undefined,
             }),
           ),
         ),

@@ -241,6 +241,8 @@ export interface AcpPermissionRequest {
   readonly sessionId: string
   readonly toolCallId?: string
   readonly title?: string
+  readonly toolKind?: string
+  readonly toolName?: string
   readonly options: readonly { readonly optionId: string; readonly name: string; readonly kind?: string }[]
   readonly raw: unknown
 }

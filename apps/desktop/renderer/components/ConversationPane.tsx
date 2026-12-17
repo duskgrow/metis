@@ -1099,6 +1099,14 @@ export function ConversationPane({
     };
   }, [bridge, session?.hostId, session?.cwd, effectiveFilesSessionId]);
 
+  const handlePermissionModeChange = useCallback(
+    (mode: PermissionMode) => {
+      if (!sessionId) return;
+      void bridge.setPermissionMode(sessionId, mode);
+    },
+    [bridge, sessionId],
+  );
+
   if (!session) {
     const landingWs = activeWorkspace ?? snapshot.activeWorkspace ?? null;
     if (landingWs) {
@@ -1450,12 +1458,6 @@ export function ConversationPane({
     }
     return { ok: true };
   };
-  const handlePermissionModeChange = useCallback(
-    (mode: PermissionMode) => {
-      void bridge.setPermissionMode(session.id, mode);
-    },
-    [bridge, session.id],
-  );
   const handleSend = async (
     text: string,
     mode: "send" | "queue" | "steer",

@@ -2898,39 +2898,63 @@ test("sessions:setPermission drives DSH /permission presets with legacy fallback
   }
 });
 
-test("sessions:setPermission maps Metis modes to the ACP mode config option", async () => {
-  const configBodies: Array<Record<string, unknown>> = [];
+test("approval waterfall honors session allow grants", async () => {
+  const events: StreamEvent[] = [];
+  const fakePool = createFakePool((nodeId) =>
+    createFakeHandle(nodeId, {
+      invoke: () => ({ accepted: true }),
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    onStreamEvent: (ev) => events.push(ev),
+    now: () => 3000,
+  });
+  try {
+    await adapter.call("local-private", "sessions:list", {
+      nodeId: "local-private",
+    });
+    const fake = fakePool.handles.get("local-private")!;
+    const first = fake.triggerWaterfall(
+      "approval/request",
+      { toolName: "zsh", callId: "ap-grant-1", reason: "run" },
+      { agentId: "s-grant" },
+    );
+    await adapter.call("local-private", "attention:respondApproval", {
+      nodeId: "local-private",
+      sessionId: "s-grant",
+      approvalId: "ap-grant-1",
+      decision: "always",
+    });
+    assert.equal(await first, "allowed-once");
+
+    const beforeCount = events.filter((e) => e.type === "approval.requested").length;
+    const second = fake.triggerWaterfall(
+      "approval/request",
+      { toolName: "zsh", callId: "ap-grant-2", reason: "run again" },
+      { agentId: "s-grant" },
+    );
+    assert.equal(await second, "allowed-once");
+    assert.equal(
+      events.filter((e) => e.type === "approval.requested").length,
+      beforeCount,
+    );
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("acp:sessionPermission forwards rememberSession for session-level grants", async () => {
+  const bodies: Array<Record<string, unknown>> = [];
   const fakePool = createFakePool((nodeId) =>
     createFakeHandle(nodeId, {
       fetchJson: (path, init) => {
-        if (path === "/api/metis/acp/sessions") {
-          return {
-            sessions: [
-              {
-                sessionId: "acp-agy-1",
-                driverId: "agy",
-                configOptions: [
-                  { id: "model", category: "model", currentValue: "gemini-4-neon" },
-                  {
-                    id: "mode",
-                    category: "mode",
-                    currentValue: "default",
-                    options: [
-                      { value: "default", name: "Default" },
-                      { value: "accept-edits", name: "Accept edits" },
-                      { value: "auto", name: "Auto" },
-                      { value: "plan", name: "Plan" },
-                    ],
-                  },
-                ],
-              },
-            ],
-          };
-        }
-        if (path === "/api/metis/acp/sessions/config") {
-          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-          configBodies.push(body);
-          return { configOptions: [] };
+        if (path === "/api/metis/acp/sessions/permission") {
+          bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          return { ok: true };
         }
         throw new Error(`unexpected fetch ${path}`);
       },
@@ -2943,13 +2967,49 @@ test("sessions:setPermission maps Metis modes to the ACP mode config option", as
     exchangeCookie: async () => "dsh_sid=local",
   });
   try {
-    const cases = [
-      ["plan", "plan"],
-      ["default", "default"],
-      ["auto-edit", "accept-edits"],
-      ["full-access", "auto"],
-    ] as const;
-    for (const [mode, expectedValue] of cases) {
+    const res = await adapter.call("local-private", "acp:sessionPermission", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-1",
+      requestId: "req-1",
+      optionId: "allow_once",
+      rememberSession: true,
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(bodies, [
+      {
+        sessionId: "acp-agy-1",
+        requestId: "req-1",
+        optionId: "allow_once",
+        rememberSession: true,
+      },
+    ]);
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("sessions:setPermission sends the canonical Metis mode to ACP sessions", async () => {
+  const modeBodies: Array<Record<string, unknown>> = [];
+  const fakePool = createFakePool((nodeId) =>
+    createFakeHandle(nodeId, {
+      fetchJson: (path, init) => {
+        if (path === "/api/metis/acp/sessions/permission-mode") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          modeBodies.push(body);
+          return { session: { sessionId: body.sessionId, permissionMode: body.mode } };
+        }
+        throw new Error(`unexpected fetch ${path}`);
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+  });
+  try {
+    for (const mode of ["plan", "default", "auto-edit", "full-access"] as const) {
       const res = await adapter.call("local-private", "sessions:setPermission", {
         nodeId: "local-private",
         sessionId: "acp-agy-1",
@@ -2957,11 +3017,11 @@ test("sessions:setPermission maps Metis modes to the ACP mode config option", as
       });
       assert.equal(res.ok, true, `mode ${mode} should succeed`);
     }
-    assert.deepEqual(configBodies, [
-      { sessionId: "acp-agy-1", configId: "mode", value: "plan" },
-      { sessionId: "acp-agy-1", configId: "mode", value: "default" },
-      { sessionId: "acp-agy-1", configId: "mode", value: "accept-edits" },
-      { sessionId: "acp-agy-1", configId: "mode", value: "auto" },
+    assert.deepEqual(modeBodies, [
+      { sessionId: "acp-agy-1", mode: "plan" },
+      { sessionId: "acp-agy-1", mode: "default" },
+      { sessionId: "acp-agy-1", mode: "auto-edit" },
+      { sessionId: "acp-agy-1", mode: "full-access" },
     ]);
   } finally {
     await adapter.dispose();

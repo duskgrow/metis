@@ -23,6 +23,13 @@ import {
   type HostExternalEngineRuntime,
 } from './engine-contract.ts'
 import {
+  classifyAcpPermissionRequest,
+  decideAcpPermission,
+  legacyHostPermissionModeFromAcpMode,
+  parseHostPermissionMode,
+  type HostPermissionMode,
+} from './permission-policy.ts'
+import {
   AcpClient,
   AcpSupervisor,
   BUILTIN_ACP_DRIVERS,
@@ -70,6 +77,7 @@ export const ACP_ROUTES = {
   sessionEvents: `${ACP_ROUTE_PREFIX}/sessions/events`,
   sessionPrompt: `${ACP_ROUTE_PREFIX}/sessions/prompt`,
   sessionConfig: `${ACP_ROUTE_PREFIX}/sessions/config`,
+  sessionPermissionMode: `${ACP_ROUTE_PREFIX}/sessions/permission-mode`,
   sessionCancel: `${ACP_ROUTE_PREFIX}/sessions/cancel`,
   sessionPermission: `${ACP_ROUTE_PREFIX}/sessions/permission`,
   sessionClose: `${ACP_ROUTE_PREFIX}/sessions/close`,
@@ -220,6 +228,7 @@ export interface AcpSessionSummary {
   readonly cwdExists?: boolean
   readonly model?: string
   readonly mode?: string
+  readonly permissionMode: HostPermissionMode
   readonly thoughtLevel?: string
   readonly isWorktree?: boolean
   readonly mainRepoRoot?: string
@@ -256,6 +265,8 @@ export interface PersistedAcpSessionFile {
   readonly driverSessionId?: string
   readonly model?: string
   readonly mode?: string
+  readonly permissionMode?: HostPermissionMode
+  readonly permissionGrants?: readonly string[]
   readonly thoughtLevel?: string
   readonly protocolVersion?: AcpProtocolVersion
   readonly capabilities?: AcpAgentCapabilities
@@ -335,6 +346,7 @@ interface EngineRuntimeCache {
 
 interface PendingPermissionEntry {
   readonly view: AcpPendingPermissionView
+  readonly grantKey?: string
   readonly resolve: (response: AcpPermissionResponse) => void
 }
 
@@ -352,6 +364,8 @@ interface TrackedSession {
   driverSessionId?: string
   model?: string
   mode?: string
+  permissionMode?: HostPermissionMode
+  permissionGrants?: Set<string>
   thoughtLevel?: string
   protocolVersion?: AcpProtocolVersion
   capabilities?: AcpAgentCapabilities
@@ -832,6 +846,90 @@ function deriveConfigMetadata(options: readonly AcpConfigOption[]): {
     ...(mode ? { mode } : {}),
     ...(thoughtLevel ? { thoughtLevel } : {}),
   }
+}
+
+const BASELINE_ASK_MODE_VALUES = ['default', 'ask', 'standard'] as const
+
+function findPermissionModeConfigOption(
+  options: readonly AcpConfigOption[],
+): AcpConfigOption | undefined {
+  for (const option of options) {
+    const id = option.id.toLowerCase()
+    const category = option.category?.toLowerCase()
+    if (
+      id === 'mode' ||
+      id === 'permission_mode' ||
+      id === 'approval_mode' ||
+      category === 'mode'
+    ) {
+      return option
+    }
+  }
+  return undefined
+}
+
+function pickBaselineAskModeValue(option: AcpConfigOption | undefined): string | undefined {
+  if (!option) return undefined
+  const values = Array.isArray(option.options)
+    ? option.options
+        .map((entry) => (isRec(entry) && typeof entry.value === 'string' ? entry.value : undefined))
+        .filter((value): value is string => value !== undefined)
+    : []
+  for (const candidate of BASELINE_ASK_MODE_VALUES) {
+    const matched = values.find((value) => value.trim().toLowerCase() === candidate)
+    if (matched) return matched
+  }
+  return undefined
+}
+
+function permissionGrantKeyForRequest(
+  req: AcpPermissionRequest,
+  actionClass: ReturnType<typeof classifyAcpPermissionRequest>,
+): string {
+  const raw = isRec(req.raw) ? req.raw : {}
+  const toolCall = isRec(raw.toolCall) ? raw.toolCall : {}
+  const toolName = optStr(req.toolName) ?? optStr(toolCall.name)
+  if (toolName) return `tool:${toolName.toLowerCase()}`
+  const toolKind = optStr(req.toolKind) ?? optStr(toolCall.kind)
+  if (toolKind) return `kind:${toolKind.toLowerCase()}`
+  return `class:${actionClass}`
+}
+
+function permissionOptionLooksAllowed(
+  option: AcpPendingPermissionView['options'][number] | undefined,
+): boolean {
+  if (!option) return true
+  const text = `${option.kind ?? ''} ${option.optionId} ${option.name}`.toLowerCase()
+  return !/reject|deny|denied|decline|cancel|\bno\b|不|拒|否/.test(text)
+}
+
+function pickAllowPermissionOption(
+  options: AcpPendingPermissionView['options'],
+): string | undefined {
+  const textOf = (option: AcpPendingPermissionView['options'][number]): string =>
+    `${option.kind ?? ''} ${option.optionId} ${option.name}`.toLowerCase()
+  const allowOnce = options.find(
+    (option) =>
+      option.kind?.toLowerCase() === 'allow_once' ||
+      /allow[_-]?once/.test(textOf(option)),
+  )
+  if (allowOnce) return allowOnce.optionId
+  const allow = options.find((option) => /allow|approve|accept|允许|批准/.test(textOf(option)))
+  if (allow) return allow.optionId
+  return options.find((option) => !/reject|deny|cancel|拒/.test(textOf(option)))?.optionId
+}
+
+function pickRejectPermissionOption(
+  options: AcpPendingPermissionView['options'],
+): string | undefined {
+  const textOf = (option: AcpPendingPermissionView['options'][number]): string =>
+    `${option.kind ?? ''} ${option.optionId} ${option.name}`.toLowerCase()
+  const reject = options.find(
+    (option) =>
+      /reject|deny|denied|cancel|不|拒/.test(textOf(option)) &&
+      !/allow|approve|accept|允许|批准/.test(textOf(option)),
+  )
+  return reject?.optionId
 }
 
 function writeJsonFileAtomicSync(filePath: string, payload: unknown): void {
@@ -1772,6 +1870,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       lastActivityMs: session.lastActivityMs,
       archived: false,
       driverSessionId: created.sessionId,
+      permissionMode: 'default',
       ...(meta.model ? { model: meta.model } : {}),
       ...(meta.mode ? { mode: meta.mode } : {}),
       ...(meta.thoughtLevel ? { thoughtLevel: meta.thoughtLevel } : {}),
@@ -1790,6 +1889,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       pendingPermissions: new Map(),
     }
     this.trackedSessions.set(sessionKey, tracked)
+    await this.ensureEnginePermissionBaseline(tracked)
     this.flushSessionNow(tracked)
     return this.toSessionSummary(tracked)
   }
@@ -2018,6 +2118,86 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
   }
 
+  private resolvePermissionMode(tracked: TrackedSession, depth = 0): HostPermissionMode {
+    if (tracked.origin === 'subagent' && tracked.parentSessionId && depth < 4) {
+      const parent = this.trackedSessions.get(tracked.parentSessionId)
+      if (parent) return this.resolvePermissionMode(parent, depth + 1)
+    }
+    if (tracked.permissionMode) return tracked.permissionMode
+    const legacyMode = deriveConfigMetadata(tracked.configOptions).mode ?? tracked.mode
+    return legacyHostPermissionModeFromAcpMode(legacyMode) ?? 'default'
+  }
+
+  private hasSessionPermissionGrant(
+    tracked: TrackedSession,
+    grantKey: string,
+    depth = 0,
+  ): boolean {
+    if (tracked.permissionGrants?.has(grantKey)) return true
+    if (tracked.origin !== 'subagent' || !tracked.parentSessionId || depth >= 4) return false
+    const parent = this.trackedSessions.get(tracked.parentSessionId)
+    return parent ? this.hasSessionPermissionGrant(parent, grantKey, depth + 1) : false
+  }
+
+  private recordSessionPermissionGrant(tracked: TrackedSession, grantKey: string): void {
+    if (!tracked.permissionGrants) tracked.permissionGrants = new Set()
+    tracked.permissionGrants.add(grantKey)
+  }
+
+  /**
+   * Keep the engine in its most-asking permission baseline so Metis owns every
+   * allow/ask/deny decision instead of delegating approval semantics to engine
+   * mode presets.
+   */
+  private async ensureEnginePermissionBaseline(tracked: TrackedSession): Promise<void> {
+    const modeOption = findPermissionModeConfigOption(tracked.configOptions)
+    const baseline = pickBaselineAskModeValue(modeOption)
+    if (!modeOption || !baseline) return
+    const current = optStr(modeOption.currentValue)?.toLowerCase()
+    if (current === baseline.toLowerCase()) return
+    const managed = this.supervisor.getSession(tracked.sessionId)
+    if (!managed) return
+    try {
+      const updated = await managed.client.setConfigOption(
+        managed.sessionId,
+        modeOption.id,
+        baseline,
+      )
+      tracked.configOptions =
+        updated.length > 0
+          ? updated
+          : tracked.configOptions.map((option) =>
+              option.id === modeOption.id ? { ...option, currentValue: baseline } : option,
+            )
+      this.syncDerivedConfigMeta(tracked)
+      this.flushSessionNow(tracked)
+    } catch {
+      // Best effort: Metis still owns any permission requests the engine emits.
+    }
+  }
+
+  async setPermissionMode(
+    sessionId: string,
+    mode: HostPermissionMode,
+  ): Promise<AcpSessionSummary> {
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) {
+      throw new JsonRpcError(-32002, `Unknown ACP session: ${sessionId}`)
+    }
+    if (tracked.archived) {
+      throw new AcpServiceError(
+        409,
+        'SESSION_ARCHIVED',
+        '该会话已归档，请先恢复后再修改权限模式',
+      )
+    }
+    tracked.permissionMode = mode
+    tracked.lastActivityMs = this.now()
+    await this.ensureEnginePermissionBaseline(tracked)
+    this.flushSessionNow(tracked)
+    return this.toSessionSummary(tracked)
+  }
+
   async setConfigOption(params: {
     readonly sessionId: string
     readonly configId: string
@@ -2097,6 +2277,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly requestId: string
     readonly optionId?: string
     readonly cancel?: boolean
+    readonly rememberSession?: boolean
   }): void {
     const tracked = this.trackedSessions.get(params.sessionId)
     if (!tracked) {
@@ -2120,6 +2301,15 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
     tracked.lastActivityMs = ts
+    if (params.rememberSession && !params.cancel && params.optionId && pending.grantKey) {
+      const selectedOption = pending.view.options.find(
+        (option) => option.optionId === params.optionId,
+      )
+      if (permissionOptionLooksAllowed(selectedOption)) {
+        this.recordSessionPermissionGrant(tracked, pending.grantKey)
+        this.flushSessionNow(tracked)
+      }
+    }
     const response: AcpPermissionResponse =
       params.cancel || !params.optionId
         ? { outcome: { outcome: 'cancelled' } }
@@ -2359,6 +2549,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         tracked.configOptions = created.configOptions
         this.syncDerivedConfigMeta(tracked)
       }
+      await this.ensureEnginePermissionBaseline(tracked)
       if (created.availableCommands.length > 0) {
         tracked.availableCommands = created.availableCommands
       }
@@ -3022,6 +3213,28 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (!tracked) {
       return Promise.resolve({ outcome: { outcome: 'cancelled' } })
     }
+    const actionClass = classifyAcpPermissionRequest(req)
+    let decision = decideAcpPermission(
+      this.resolvePermissionMode(tracked),
+      actionClass,
+    )
+    const grantKey = permissionGrantKeyForRequest(req, actionClass)
+    if (decision === 'ask' && this.hasSessionPermissionGrant(tracked, grantKey)) {
+      decision = 'allow'
+    }
+    if (decision === 'allow') {
+      const optionId = pickAllowPermissionOption(req.options)
+      if (optionId) {
+        return Promise.resolve({ outcome: { outcome: 'selected', optionId } })
+      }
+    } else if (decision === 'deny') {
+      const optionId = pickRejectPermissionOption(req.options)
+      return Promise.resolve(
+        optionId
+          ? { outcome: { outcome: 'selected', optionId } }
+          : { outcome: { outcome: 'cancelled' } },
+      )
+    }
     const ts = this.now()
     const requestId = randomUUID()
     const view: AcpPendingPermissionView = {
@@ -3039,7 +3252,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       tracked.state = 'requires_action'
     }
     return new Promise<AcpPermissionResponse>((resolve) => {
-      tracked.pendingPermissions.set(requestId, { view, resolve })
+      tracked.pendingPermissions.set(requestId, { view, grantKey, resolve })
     })
   }
 
@@ -3185,6 +3398,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       cwdExists: isExistingDirSync(tracked.cwd),
       ...(tracked.model ? { model: tracked.model } : {}),
       ...(tracked.mode ? { mode: tracked.mode } : {}),
+      permissionMode: this.resolvePermissionMode(tracked),
       ...(tracked.thoughtLevel ? { thoughtLevel: tracked.thoughtLevel } : {}),
       ...(tracked.isWorktree !== undefined ? { isWorktree: tracked.isWorktree } : {}),
       ...(tracked.mainRepoRoot ? { mainRepoRoot: tracked.mainRepoRoot } : {}),
@@ -3245,6 +3459,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.driverSessionId ? { driverSessionId: tracked.driverSessionId } : {}),
       ...(tracked.model ? { model: tracked.model } : {}),
       ...(tracked.mode ? { mode: tracked.mode } : {}),
+      permissionMode: this.resolvePermissionMode(tracked),
+      ...(tracked.permissionGrants && tracked.permissionGrants.size > 0
+        ? { permissionGrants: [...tracked.permissionGrants] }
+        : {}),
       ...(tracked.thoughtLevel ? { thoughtLevel: tracked.thoughtLevel } : {}),
       ...(tracked.protocolVersion ? { protocolVersion: tracked.protocolVersion } : {}),
       ...(tracked.capabilities ? { capabilities: tracked.capabilities } : {}),
@@ -3402,6 +3620,18 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         const derived = deriveConfigMetadata(configOptions)
         const model = optStr(raw.model) ?? derived.model
         const mode = optStr(raw.mode) ?? derived.mode
+        const permissionMode =
+          parseHostPermissionMode(raw.permissionMode) ??
+          legacyHostPermissionModeFromAcpMode(mode) ??
+          'default'
+        const permissionGrants = new Set(
+          Array.isArray(raw.permissionGrants)
+            ? raw.permissionGrants.filter(
+                (value): value is string =>
+                  typeof value === 'string' && value.trim().length > 0,
+              )
+            : [],
+        )
         const thoughtLevel = optStr(raw.thoughtLevel) ?? derived.thoughtLevel
         const protocolVersion: AcpProtocolVersion | undefined =
           raw.protocolVersion === 1 || raw.protocolVersion === 2 ? raw.protocolVersion : undefined
@@ -3440,6 +3670,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           ...(optStr(raw.driverSessionId) ? { driverSessionId: optStr(raw.driverSessionId) } : {}),
           ...(model ? { model } : {}),
           ...(mode ? { mode } : {}),
+          permissionMode,
+          ...(permissionGrants.size > 0 ? { permissionGrants } : {}),
           ...(thoughtLevel ? { thoughtLevel } : {}),
           ...(protocolVersion ? { protocolVersion } : {}),
           ...(isRec(raw.capabilities)
@@ -3709,6 +3941,15 @@ export function createAcpFetchHandler(
         return jsonResponse({ configOptions })
       }
 
+      if (pathname === ACP_ROUTES.sessionPermissionMode && method === 'POST') {
+        const body = await readJsonBody(request)
+        const sessionId = optStr(body.sessionId)
+        const mode = parseHostPermissionMode(body.mode)
+        if (!sessionId || !mode) return jsonResponse({ error: 'missing_permission_mode_fields' }, 400)
+        const session = await service.setPermissionMode(sessionId, mode)
+        return jsonResponse({ session })
+      }
+
       if (pathname === ACP_ROUTES.sessionCancel && method === 'POST') {
         const body = await readJsonBody(request)
         const sessionId = optStr(body.sessionId)
@@ -3727,6 +3968,7 @@ export function createAcpFetchHandler(
           requestId,
           optionId: optStr(body.optionId),
           cancel: body.cancel === true,
+          rememberSession: body.rememberSession === true,
         })
         return jsonResponse({ ok: true })
       }

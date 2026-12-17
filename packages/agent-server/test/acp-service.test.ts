@@ -15,7 +15,11 @@ import {
 import { resolveHostConfigOptionId } from '../src/engine-contract.ts'
 import { mergePathEntries } from '../src/host-runtime-env.ts'
 
-function createFakeAcpChild(options: { readonly onResume?: () => void } = {}): ManagedChildProcess {
+function createFakeAcpChild(options: {
+  readonly onResume?: () => void
+  readonly permissionToolKind?: string
+  readonly permissionTitle?: string
+} = {}): ManagedChildProcess {
   const clientToAgent = new PassThrough()
   const agentToClient = new PassThrough()
   let sessionSeq = 0
@@ -112,7 +116,15 @@ function createFakeAcpChild(options: { readonly onResume?: () => void } = {}): M
             method: 'session/request_permission',
             params: {
               sessionId: p.sessionId,
-              toolCall: { toolCallId: 'tc-1', title: 'Run git status' },
+              toolCall: {
+                toolCallId: 'tc-1',
+                title: options.permissionTitle ?? 'Run git status',
+                kind: options.permissionToolKind ?? 'execute',
+                name:
+                  options.permissionToolKind === 'edit'
+                    ? 'edit_file'
+                    : 'run_command',
+              },
               options: [{ optionId: 'allow_once', name: 'Allow once' }],
             },
           })
@@ -587,6 +599,158 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
       )
       assert.equal(closeAgainRes.status, 200)
       assert.equal(service.listSessions().length, 0)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('owns permission modes and auto-approves or auto-denies ACP permission requests', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-full-access-'))
+    const editService = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      spawnImpl: () =>
+        createFakeAcpChild({ permissionToolKind: 'edit', permissionTitle: 'Write file' }),
+    })
+    const fullService = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      spawnImpl: () => createFakeAcpChild(),
+    })
+    try {
+      const fullSession = await fullService.createSession({ driverId: 'agy', cwd: dir })
+      assert.equal(fullSession.permissionMode, 'default')
+      const updated = await fullService.setPermissionMode(
+        fullSession.sessionId,
+        'full-access',
+      )
+      assert.equal(updated.permissionMode, 'full-access')
+      const result = await fullService.sendPrompt({
+        sessionId: fullSession.sessionId,
+        text: 'NEED_PERM',
+      })
+      assert.equal(result.stopReason, 'end_turn')
+      const after = fullService.getSessionEvents(fullSession.sessionId)
+      assert.equal(after.session.pendingPermissions.length, 0)
+      assert.equal(after.session.permissionMode, 'full-access')
+      assert.equal(after.session.state, 'idle')
+      assert.ok(
+        after.events.some(
+          (entry) =>
+            entry.event.kind === 'message_chunk' &&
+            entry.event.role === 'assistant' &&
+            entry.event.text.includes('Permission applied'),
+        ),
+      )
+
+      const editSession = await editService.createSession({ driverId: 'agy', cwd: dir })
+      await editService.setPermissionMode(editSession.sessionId, 'auto-edit')
+      const editResult = await editService.sendPrompt({
+        sessionId: editSession.sessionId,
+        text: 'NEED_PERM',
+      })
+      assert.equal(editResult.stopReason, 'end_turn')
+      const editAfter = editService.getSessionEvents(editSession.sessionId)
+      assert.equal(editAfter.session.pendingPermissions.length, 0)
+      assert.equal(editAfter.session.permissionMode, 'auto-edit')
+    } finally {
+      await fullService.dispose()
+      await editService.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('persists a session allow grant from rememberSession and auto-approves matching requests', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-session-grant-'))
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      spawnImpl: () => createFakeAcpChild(),
+    })
+    const handler = createAcpFetchHandler(service)
+    try {
+      const created = await service.createSession({ driverId: 'agy', cwd: dir })
+      const firstPrompt = handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionPrompt}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: created.sessionId, text: 'NEED_PERM' }),
+        }),
+      )
+      await new Promise((r) => setTimeout(r, 40))
+      const pendingBody = (await (
+        await handler(
+          new Request(
+            `http://127.0.0.1${ACP_ROUTES.sessionEvents}?sessionId=${encodeURIComponent(created.sessionId)}`,
+          ),
+        )
+      ).json()) as {
+        session: { pendingPermissions: Array<{ requestId: string }> }
+      }
+      const requestId = pendingBody.session.pendingPermissions[0]?.requestId
+      assert.ok(requestId)
+      const permRes = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionPermission}`, {
+          method: 'POST',
+          body: JSON.stringify({
+            sessionId: created.sessionId,
+            requestId,
+            optionId: 'allow_once',
+            rememberSession: true,
+          }),
+        }),
+      )
+      assert.equal(permRes.status, 200)
+      assert.equal((await firstPrompt).status, 200)
+
+      const saved = JSON.parse(
+        readFileSync(
+          join(dir, 'acp-sessions', `${created.sessionId}.json`),
+          'utf8',
+        ),
+      ) as { permissionGrants?: string[] }
+      assert.deepEqual(saved.permissionGrants, ['tool:run_command'])
+
+      const secondPrompt = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionPrompt}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: created.sessionId, text: 'NEED_PERM' }),
+        }),
+      )
+      assert.equal(secondPrompt.status, 200)
+      const after = service.getSessionEvents(created.sessionId)
+      assert.equal(after.session.pendingPermissions.length, 0)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('exposes the Metis permission mode through the session permission-mode route', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-perm-mode-'))
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      spawnImpl: () => createFakeAcpChild(),
+    })
+    const handler = createAcpFetchHandler(service)
+    try {
+      const created = await service.createSession({ driverId: 'agy', cwd: dir })
+      const res = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionPermissionMode}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: created.sessionId, mode: 'plan' }),
+        }),
+      )
+      assert.equal(res.status, 200)
+      const body = (await res.json()) as {
+        session: { permissionMode: string }
+      }
+      assert.equal(body.session.permissionMode, 'plan')
+
+      const saved = JSON.parse(
+        readFileSync(
+          join(dir, 'acp-sessions', `${created.sessionId}.json`),
+          'utf8',
+        ),
+      ) as { permissionMode?: string }
+      assert.equal(saved.permissionMode, 'plan')
     } finally {
       await service.dispose()
       safeRemoveTree(dir)

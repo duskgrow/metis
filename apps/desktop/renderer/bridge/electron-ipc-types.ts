@@ -412,6 +412,7 @@ export interface ElectronDesktopApi {
       requestId: string;
       optionId?: string;
       cancel?: boolean;
+      rememberSession?: boolean;
     }): RpcRes;
     sessionClose(req: { nodeId: string; sessionId: string }): RpcRes;
     sessionArchive?(req: {

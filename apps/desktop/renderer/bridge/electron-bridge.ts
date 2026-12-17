@@ -644,6 +644,7 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
             requestId: itemId,
             ...(optionId ? { optionId } : {}),
             cancel: decision === "deny" && !optionId,
+            ...(decision === "allow_session" ? { rememberSession: true } : {}),
           }),
         );
         if (!res?.ok) {

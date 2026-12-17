@@ -238,6 +238,20 @@ test("normalizes ACP session summaries with their advertised mode config option"
     host,
   );
   assert.equal(fallback?.permissionPreset, "full-access");
+
+  const ownedMode = normalizeAcpSessionSummary(
+    {
+      sessionId: "acp-agy-3",
+      driverId: "agy",
+      cwd: "/repo/metis",
+      permissionMode: "plan",
+      configOptions: [
+        { id: "mode", category: "mode", currentValue: "default" },
+      ],
+    },
+    host,
+  );
+  assert.equal(ownedMode?.permissionPreset, "plan");
 });
 
 test("session actions apply permission mode immediately, persist through RPC, and roll back on failure", async () => {
