@@ -1,3 +1,4 @@
+import { isTransientRemoteStreamError } from '@metis/dsh-adapter'
 import type { MetisNodeHandle, MetisRemoteStream } from '@metis/dsh-adapter'
 import type { IpcResult, StreamEvent, SubagentSessionRef } from './ipc-contract.js'
 
@@ -257,7 +258,11 @@ export class NodeStreamManager {
         this.forwardSessionFrame(sessionId, frame)
       }
     } catch (error) {
-      if (!this.disposed && this.sessionFollows.get(sessionId) === stream) {
+      if (
+        !this.disposed
+        && this.sessionFollows.get(sessionId) === stream
+        && !isTransientRemoteStreamError(error)
+      ) {
         const message = extractStreamErrorMessage(error)
         const code =
           isRecord(error) && typeof error.code === 'string' && error.code.trim().length > 0

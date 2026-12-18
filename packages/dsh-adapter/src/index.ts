@@ -118,6 +118,7 @@ export {
   type NativeRuntimeProbeResult,
 } from "./runtime-boot.ts";
 export { normalizeNodeBaseUrl } from "./dsh-remotes-loader.ts";
+export { isTransientRemoteStreamError } from "./node-streams.ts";
 export type {
   CookieHeaderProvider,
   CookieRefreshProvider,

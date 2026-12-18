@@ -2389,6 +2389,85 @@ test("pumpSessionFollow emits session.error on active stream failure but suppres
   }
 });
 
+test("pumpSessionFollow suppresses transient carrier errors from the remote stream WebSocket", async () => {
+  const events: StreamEvent[] = [];
+  let rejectNext: ((err: Error) => void) | undefined;
+
+  const makeFailingStream = (): MetisRemoteStream<unknown, unknown> => {
+    let closed = false;
+    return {
+      send() {},
+      end() {
+        closed = true;
+      },
+      dispose() {
+        closed = true;
+      },
+      [Symbol.asyncIterator]() {
+        return {
+          next() {
+            if (closed) return Promise.resolve({ done: true, value: undefined });
+            return new Promise<IteratorResult<unknown>>((_resolve, reject) => {
+              rejectNext = reject;
+            });
+          },
+          return() {
+            closed = true;
+            return Promise.resolve({ done: true, value: undefined });
+          },
+        };
+      },
+    };
+  };
+
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      openStream: (service, method) => {
+        if (service === "session" && method === "follow") {
+          return makeFailingStream();
+        }
+        return createFakeStream().stream;
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    onStreamEvent: (e) => events.push(e),
+    now: () => 3000,
+  });
+
+  try {
+    // 1. Named transport carrier error is swallowed; reconnect will reopen the follow stream.
+    await adapter.call("local-private", "sessions:follow", {
+      nodeId: "local-private",
+      sessionId: "child-carrier",
+    });
+    const carrierReject = rejectNext!;
+    carrierReject(
+      Object.assign(new Error("api gateway: Remote stream WebSocket failed"), {
+        name: "RemoteStreamCarrierError",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(events.filter((e) => e.type === "session.error").length, 0);
+
+    // 2. Message-shaped carrier error from a reconstructed cross-realm value is also swallowed.
+    await adapter.call("local-private", "sessions:follow", {
+      nodeId: "local-private",
+      sessionId: "child-carrier-message",
+    });
+    const messageReject = rejectNext!;
+    messageReject(new Error("api gateway: Remote stream WebSocket closed"));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(events.filter((e) => e.type === "session.error").length, 0);
+  } finally {
+    await adapter.dispose();
+  }
+});
+
 test("resolveWorkspaceCwd resolves acp-* sessions via /api/metis/acp/sessions so workspace:diff and workspace:git work for ACP", async () => {
   const fetchedUrls: string[] = [];
   let sessionListCalls = 0;

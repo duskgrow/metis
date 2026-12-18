@@ -1,5 +1,34 @@
 export const METIS_AGENT_ID_SYMBOL = Symbol('metis.agentId')
 
+const TRANSIENT_REMOTE_STREAM_MESSAGES: readonly RegExp[] = [
+  /^api gateway: Remote stream WebSocket\b/i,
+  /^api gateway: Remote stream reconnect requested\b/i,
+  /^api gateway: Remote stream client disposed\b/i,
+]
+
+/**
+ * Recognize the DSH Remote stream carrier failures that mean the physical
+ * socket was lost or replaced. Connection reconnects automatically and
+ * re-opens supervised streams, so callers must not surface these as domain
+ * failures. Mirrors DSH `RemoteStreamCarrierError` messages at the adapter
+ * boundary; keep in sync when upgrading the DSH baseline.
+ */
+export function isTransientRemoteStreamError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : typeof error === 'object'
+          && error !== null
+          && typeof (error as { message?: unknown }).message === 'string'
+          ? (error as { message: string }).message
+          : ''
+  const text = message.trim()
+  return text.length > 0
+    && TRANSIENT_REMOTE_STREAM_MESSAGES.some((pattern) => pattern.test(text))
+}
+
 export interface MetisWaterfallMeta {
   agentId?: string
   signal?: AbortSignal

@@ -8,6 +8,7 @@ import {
   buildIsolatedRuntimeEnv,
   extractProcessLaunchToken,
   initializeMetisDefaultWorkspace,
+  isTransientRemoteStreamError,
   METIS_PROFILE_BUNDLES,
   resolveMetisAgentsHome,
   resolveMetisDefaultWorkspaceDir,
@@ -22,6 +23,44 @@ test("extractProcessLaunchToken reads token from authenticatedUrl", () => {
     authorizeConnect: () => {},
   });
   assert.equal(token, "test-launch-token-123");
+});
+
+test("isTransientRemoteStreamError classifies recoverable DSH Remote stream socket loss", () => {
+  assert.equal(
+    isTransientRemoteStreamError(
+      Object.assign(new Error("api gateway: Remote stream WebSocket failed"), {
+        name: "RemoteStreamCarrierError",
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isTransientRemoteStreamError(
+      new Error("api gateway: Remote stream WebSocket closed before opening"),
+    ),
+    true,
+  );
+  assert.equal(
+    isTransientRemoteStreamError(
+      new Error("api gateway: Remote stream reconnect requested"),
+    ),
+    true,
+  );
+  assert.equal(
+    isTransientRemoteStreamError({
+      name: "RemoteStreamCarrierError",
+      message: "api gateway: Remote stream WebSocket closed",
+    }),
+    true,
+  );
+  assert.equal(
+    isTransientRemoteStreamError(
+      new Error("api gateway: invalid Remote stream frame"),
+    ),
+    false,
+  );
+  assert.equal(isTransientRemoteStreamError(new Error("session/agent-busy")), false);
+  assert.equal(isTransientRemoteStreamError(undefined), false);
 });
 
 test("server profile stacks @metis bundles over @deepseek-ai/dsh-base", () => {

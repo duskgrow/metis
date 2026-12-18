@@ -53,7 +53,7 @@ flowchart TD
 
 桌面端对每个节点分配独立的视图与存储分区（`persist:metis-node-<nodeId>`），切换机器时保留各自页面状态，避免不同主机的会话状态串扰。
 
-Desktop 为每个节点维护独立的连接与 Cookie 生命周期：Server 或本机 Desktop 重启后，节点连接会自动重新交换会话 Cookie、恢复活动会话 follow 与终端流；本机私有 Server 异常退出后按退避自动重启；手动“重连”会强制重建该节点连接并等待就绪后再重新拉取数据。
+Desktop 为每个节点维护独立的连接与 Cookie 生命周期：Server 或本机 Desktop 重启后，节点连接会自动重新交换会话 Cookie、恢复活动会话 follow 与终端流；重连期间的瞬态 Remote stream WebSocket 载体中断属于传输层自恢复过程，不会误报为会话内容加载错误，只有业务或会话本身的终态失败才会呈现为会话错误；本机私有 Server 异常退出后按退避自动重启；手动“重连”会强制重建该节点连接并等待就绪后再重新拉取数据。
 
 ## 单一状态根（`METIS_HOME`）
 
