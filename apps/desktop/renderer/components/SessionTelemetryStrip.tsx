@@ -6,6 +6,7 @@ import { useRegisterOverlay } from "../keyboard/context";
 export interface SessionTelemetryStripProps {
   session: SessionItem;
   activeModelsCount: number;
+  showModel?: boolean;
   onCompactContext?: () => void;
   onOpenModelSettings?: () => void;
 }
@@ -26,6 +27,7 @@ const fmtDurSec = (ms?: number): string =>
 export function SessionTelemetryStrip({
   session,
   activeModelsCount,
+  showModel = false,
   onCompactContext,
   onOpenModelSettings,
 }: SessionTelemetryStripProps) {
@@ -64,8 +66,15 @@ export function SessionTelemetryStrip({
   }, []);
 
   const t = session.telemetry;
+  const hasContextWindow = t.contextWindow != null && t.contextWindow > 0;
   const ctxPct = Math.round(Math.min(100, Math.max(0, t.contextPct)));
-  const ctxLevel = ctxPct >= 90 ? "danger" : ctxPct >= 70 ? "warn" : "normal";
+  const showCtxPct = hasContextWindow || ctxPct > 0;
+  const ctxLevel =
+    showCtxPct && ctxPct >= 90
+      ? "danger"
+      : showCtxPct && ctxPct >= 70
+        ? "warn"
+        : "normal";
   const ctxColor =
     ctxLevel === "danger"
       ? "var(--metis-status-danger)"
@@ -76,14 +85,33 @@ export function SessionTelemetryStrip({
   const cacheHit = Math.round(Math.min(100, Math.max(0, t.cacheHitPct)));
   const queuedCount = session.queuedCount ?? 0;
 
-  const showTps = t.tokPerSec > 0 || (t.outputTokens ?? 0) > 0;
+  const totalInputTokens =
+    (t.uncachedInputTokens ?? 0) +
+    (t.cacheReadTokens ?? 0) +
+    (t.cacheWriteTokens ?? 0);
+  const outputTokens = t.outputTokens ?? 0;
+  const totalTokens = totalInputTokens + outputTokens;
+  const showTps = t.tokPerSec > 0 || outputTokens > 0 || totalInputTokens > 0;
   const showCache =
     t.cacheHitPct > 0 ||
     (t.cacheReadTokens ?? 0) > 0 ||
     (t.cacheWriteTokens ?? 0) > 0 ||
     (t.uncachedInputTokens ?? 0) > 0;
   const hasPhaseTiming = (t.llmMs ?? 0) > 0 || (t.toolMs ?? 0) > 0;
-  const activeModelName = session.model ?? "—";
+  const activeModelDisplay = session.model
+    ? session.effort
+      ? `${session.model} · ${session.effort}`
+      : session.model
+    : (session.effort ?? "—");
+  const hasModelBadge = Boolean(showModel && (session.model || session.effort));
+  const modelBadgeTitle = [
+    session.provider && session.model
+      ? `${session.provider} / ${session.model}`
+      : session.model,
+    session.effort,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   const usedLabel =
     t.contextUsedTokens != null
@@ -116,10 +144,12 @@ export function SessionTelemetryStrip({
     (t.contextUsedTokens ?? 0) > 0 ||
     Boolean(t.contextTokens?.trim()) ||
     hasBreakdown;
-  const showContext = !session.isDraft || hasContextTelemetry;
+  const showContext = hasContextTelemetry || (!session.isDraft && !showModel);
   const showRight = showTps || showCache || showContext;
   const showLeft =
-    queuedCount > 0 || (activeModelsCount === 0 && Boolean(onOpenModelSettings));
+    hasModelBadge ||
+    queuedCount > 0 ||
+    (activeModelsCount === 0 && Boolean(onOpenModelSettings));
 
   if (!showLeft && !showRight) {
     return null;
@@ -134,11 +164,27 @@ export function SessionTelemetryStrip({
       >
         {showLeft && (
           <div className="sts-left">
+            {hasModelBadge && (
+              <span
+                className="sts-model-badge"
+                data-testid="sts-model-badge"
+                title={modelBadgeTitle}
+              >
+                <span className="sts-model-name mono">
+                  {session.model ?? "—"}
+                </span>
+                {session.effort && (
+                  <span className="sts-effort-chip mono">{session.effort}</span>
+                )}
+              </span>
+            )}
             {queuedCount > 0 ? (
               <span className="sts-queued-pill tnum">
                 排队中 {queuedCount} 条
               </span>
-            ) : activeModelsCount === 0 && onOpenModelSettings ? (
+            ) : !hasModelBadge &&
+              activeModelsCount === 0 &&
+              onOpenModelSettings ? (
               <button
                 type="button"
                 className="sts-link-btn"
@@ -160,17 +206,21 @@ export function SessionTelemetryStrip({
                   className={`sts-slot mono ${openSlot === "tok" ? "open" : ""}`}
                   onClick={() => toggle("tok")}
                   aria-expanded={openSlot === "tok"}
-                  aria-label="生成速度详情"
+                  aria-label={t.tokPerSec > 0 ? "生成速度详情" : "Token 用量详情"}
                 >
-                  {t.tokPerSec > 0 ? `${t.tokPerSec} TPS` : "— TPS"}
+                  {t.tokPerSec > 0
+                    ? `${t.tokPerSec} TPS`
+                    : `${fmtTok(totalTokens)} tok`}
                 </button>
                 {openSlot === "tok" && (
                   <div
                     className="sb-popover align-right"
                     role="dialog"
-                    aria-label="生成速度详情"
+                    aria-label={t.tokPerSec > 0 ? "生成速度详情" : "Token 用量详情"}
                   >
-                    <div className="sb-pop-title">生成性能</div>
+                    <div className="sb-pop-title">
+                      {t.tokPerSec > 0 ? "生成性能与用量" : "Token 用量"}
+                    </div>
                     <div className="sb-pop-row">
                       <span>平均速度</span>
                       <span className="sb-pop-meta mono">
@@ -185,12 +235,18 @@ export function SessionTelemetryStrip({
                           : "—"}
                       </span>
                     </div>
+                    {totalInputTokens > 0 && (
+                      <div className="sb-pop-row">
+                        <span>总输入</span>
+                        <span className="sb-pop-meta mono">
+                          {fmtTok(totalInputTokens)}
+                        </span>
+                      </div>
+                    )}
                     <div className="sb-pop-row">
                       <span>累计输出</span>
                       <span className="sb-pop-meta mono">
-                        {t.outputTokens != null && t.outputTokens > 0
-                          ? fmtTok(t.outputTokens)
-                          : "—"}
+                        {outputTokens > 0 ? fmtTok(outputTokens) : "—"}
                       </span>
                     </div>
                     {hasPhaseTiming && (
@@ -203,7 +259,9 @@ export function SessionTelemetryStrip({
                     )}
                     <div className="sb-pop-row">
                       <span>当前模型</span>
-                      <span className="sb-pop-meta mono">{activeModelName}</span>
+                      <span className="sb-pop-meta mono">
+                        {activeModelDisplay}
+                      </span>
                     </div>
                   </div>
                 )}
@@ -269,34 +327,42 @@ export function SessionTelemetryStrip({
                   className={`sts-slot mono ${ctxLevel !== "normal" ? `sb-ctx-${ctxLevel}` : ""} ${openSlot === "context" ? "open" : ""}`}
                   onClick={() => toggle("context")}
                   aria-expanded={openSlot === "context"}
-                  aria-label={`上下文占用 ${ctxPct}%`}
+                  aria-label={
+                    showCtxPct ? `上下文占用 ${ctxPct}%` : `上下文占用 ${usedLabel}`
+                  }
                 >
-                  <svg
-                    width="12"
-                    height="12"
-                    viewBox="0 0 14 14"
-                    aria-hidden="true"
-                  >
-                    <circle
-                      cx="7"
-                      cy="7"
-                      r="5"
-                      fill="none"
-                      stroke="var(--metis-border-strong)"
-                      strokeWidth="1.8"
-                    />
-                    <circle
-                      cx="7"
-                      cy="7"
-                      r="5"
-                      fill="none"
-                      stroke={ctxColor}
-                      strokeWidth="1.8"
-                      strokeDasharray={`${ringDash} 32`}
-                      transform="rotate(-90 7 7)"
-                    />
-                  </svg>
-                  <span>{ctxPct}%</span>
+                  {showCtxPct ? (
+                    <>
+                      <svg
+                        width="12"
+                        height="12"
+                        viewBox="0 0 14 14"
+                        aria-hidden="true"
+                      >
+                        <circle
+                          cx="7"
+                          cy="7"
+                          r="5"
+                          fill="none"
+                          stroke="var(--metis-border-strong)"
+                          strokeWidth="1.8"
+                        />
+                        <circle
+                          cx="7"
+                          cy="7"
+                          r="5"
+                          fill="none"
+                          stroke={ctxColor}
+                          strokeWidth="1.8"
+                          strokeDasharray={`${ringDash} 32`}
+                          transform="rotate(-90 7 7)"
+                        />
+                      </svg>
+                      <span>{ctxPct}%</span>
+                    </>
+                  ) : (
+                    <span>上下文 {usedLabel}</span>
+                  )}
                 </button>
                 {openSlot === "context" && (
                   <div
@@ -309,59 +375,61 @@ export function SessionTelemetryStrip({
                       <span>Token 占用</span>
                       <span className="sb-pop-meta mono">
                         {ctxSummary}
-                        {ctxPct > 0 ? ` (${ctxPct}%)` : ""}
+                        {showCtxPct && ctxPct > 0 ? ` (${ctxPct}%)` : ""}
                       </span>
                     </div>
-                    <div className="sts-progress-wrap">
-                      {hasBreakdown ? (
-                        <>
-                          <div className="sts-progress-track sts-progress-seg">
-                            {segSys > 0 && (
-                              <div
-                                className="sts-seg-sys"
-                                style={{ width: `${segSys}%` }}
-                                title={`系统指令 ${fmtTok(sysTok)}`}
-                              />
-                            )}
-                            {segTools > 0 && (
-                              <div
-                                className="sts-seg-tools"
-                                style={{ width: `${segTools}%` }}
-                                title={`工具定义 ${fmtTok(toolTok)}`}
-                              />
-                            )}
-                            {segMsg > 0 && (
-                              <div
-                                className="sts-seg-msg"
-                                style={{ width: `${segMsg}%` }}
-                                title={`对话记录 ${fmtTok(msgTok)}`}
-                              />
-                            )}
+                    {(hasBreakdown || showCtxPct) && (
+                      <div className="sts-progress-wrap">
+                        {hasBreakdown ? (
+                          <>
+                            <div className="sts-progress-track sts-progress-seg">
+                              {segSys > 0 && (
+                                <div
+                                  className="sts-seg-sys"
+                                  style={{ width: `${segSys}%` }}
+                                  title={`系统指令 ${fmtTok(sysTok)}`}
+                                />
+                              )}
+                              {segTools > 0 && (
+                                <div
+                                  className="sts-seg-tools"
+                                  style={{ width: `${segTools}%` }}
+                                  title={`工具定义 ${fmtTok(toolTok)}`}
+                                />
+                              )}
+                              {segMsg > 0 && (
+                                <div
+                                  className="sts-seg-msg"
+                                  style={{ width: `${segMsg}%` }}
+                                  title={`对话记录 ${fmtTok(msgTok)}`}
+                                />
+                              )}
+                            </div>
+                            <div className="sts-legend">
+                              <span className="sts-legend-item">
+                                <i className="sts-dot sts-seg-sys" />
+                                系统指令
+                              </span>
+                              <span className="sts-legend-item">
+                                <i className="sts-dot sts-seg-tools" />
+                                工具定义
+                              </span>
+                              <span className="sts-legend-item">
+                                <i className="sts-dot sts-seg-msg" />
+                                对话记录
+                              </span>
+                            </div>
+                          </>
+                        ) : (
+                          <div className="sts-progress-track">
+                            <div
+                              className="sts-progress-fill"
+                              style={{ width: `${ctxPct}%`, background: ctxColor }}
+                            />
                           </div>
-                          <div className="sts-legend">
-                            <span className="sts-legend-item">
-                              <i className="sts-dot sts-seg-sys" />
-                              系统指令
-                            </span>
-                            <span className="sts-legend-item">
-                              <i className="sts-dot sts-seg-tools" />
-                              工具定义
-                            </span>
-                            <span className="sts-legend-item">
-                              <i className="sts-dot sts-seg-msg" />
-                              对话记录
-                            </span>
-                          </div>
-                        </>
-                      ) : (
-                        <div className="sts-progress-track">
-                          <div
-                            className="sts-progress-fill"
-                            style={{ width: `${ctxPct}%`, background: ctxColor }}
-                          />
-                        </div>
-                      )}
-                    </div>
+                        )}
+                      </div>
+                    )}
                     {onCompactContext && (
                       <>
                         <div className="sb-pop-sep" />

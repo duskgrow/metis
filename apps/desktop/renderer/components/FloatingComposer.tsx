@@ -5,7 +5,9 @@ import {
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
   type ClipboardEvent,
+  type DragEvent,
   type KeyboardEvent,
   type MutableRefObject,
   type RefObject,
@@ -19,14 +21,22 @@ import {
   CornerUpRight,
   FileDiff,
   FileText,
+  Image as ImageIcon,
   Paperclip,
   Plus,
   Quote,
   Shield,
   Square,
+  Upload,
   X,
 } from "lucide-react";
+import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
 import { validateWorktreeBranchName } from "../bridge/electron-actions";
+import {
+  buildSafeImageDataUrl,
+  formatByteSize,
+  prepareMediaAttachmentsFromFiles,
+} from "../bridge/media-attachments";
 import {
   detectComposerTriggerToken,
   FALLBACK_METIS_PLATFORM_COMMANDS,
@@ -50,6 +60,7 @@ import type {
 import type { DiffCommentPayload } from "../bridge/types-session";
 import { useKeyboard } from "../keyboard/context";
 import { isMacPlatform } from "../keyboard/registry";
+import { ImageLightbox, type LightboxImage } from "./MediaAttachments";
 import { EffortPicker, ModelPicker } from "./ModelEffortPicker";
 import { SessionTelemetryStrip } from "./SessionTelemetryStrip";
 
@@ -111,6 +122,10 @@ export function AttachmentKindIcon({
   kind: ComposerAttachment["kind"];
   size?: number;
 }) {
+  if (kind === "image")
+    return <ImageIcon size={size} className="composer-att-icon" />;
+  if (kind === "uploaded_file")
+    return <Paperclip size={size} className="composer-att-icon" />;
   if (kind === "quote")
     return <Quote size={size} className="composer-att-icon" />;
   if (kind === "file_snippet")
@@ -334,8 +349,12 @@ export function FloatingComposer({
   gitStatus,
 }: FloatingComposerProps) {
   const kb = useKeyboard();
-  const [draft, setDraft] = useState(session.draftPrefill ?? "");
-  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [draft, setDraft] = useState(
+    draftOverride?.text ?? session.draftPrefill ?? "",
+  );
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>(() =>
+    draftOverride?.attachments ? [...draftOverride.attachments] : [],
+  );
   const [openPop, setOpenPop] = useState<
     "attach" | "perm" | "model" | "effort" | null
   >(null);
@@ -343,6 +362,11 @@ export function FloatingComposer({
   const [permPulse, setPermPulse] = useState(false);
   const [previewChipId, setPreviewChipId] = useState<string | null>(null);
   const [pulsingChipId, setPulsingChipId] = useState<string | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(
+    null,
+  );
   const [permMode, setPermMode] = useState<PermissionMode>(
     session.permissionPreset ?? "default",
   );
@@ -367,6 +391,11 @@ export function FloatingComposer({
   );
   const cardRef = useRef<HTMLDivElement | null>(null);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const currentSessionIdRef = useRef<string>(session.id);
+  currentSessionIdRef.current = session.id;
   const attachmentsRef = useRef<ComposerAttachment[]>(attachments);
   attachmentsRef.current = attachments;
   const pulseTimerRef = useRef<number | undefined>(undefined);
@@ -434,6 +463,10 @@ export function FloatingComposer({
     setAttachments([]);
     setNeedModelWarn(false);
     setSendError(null);
+    setAttachmentError(null);
+    setIsDragOver(false);
+    dragDepthRef.current = 0;
+    setLightboxImage(null);
     setPreviewChipId(null);
     setPulsingChipId(null);
     setPermPulse(false);
@@ -491,7 +524,14 @@ export function FloatingComposer({
     const ku = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Meta" || e.key === "Control") setModHeld(false);
     };
-    const bl = () => setModHeld(false);
+    const resetDrag = () => {
+      dragDepthRef.current = 0;
+      setIsDragOver(false);
+    };
+    const bl = () => {
+      setModHeld(false);
+      resetDrag();
+    };
     const md = (e: MouseEvent) => {
       if (cardRef.current && !cardRef.current.contains(e.target as Node)) {
         setOpenPop(null);
@@ -503,11 +543,15 @@ export function FloatingComposer({
     window.addEventListener("keyup", ku);
     window.addEventListener("blur", bl);
     window.addEventListener("mousedown", md);
+    window.addEventListener("dragend", resetDrag);
+    window.addEventListener("drop", resetDrag);
     return () => {
       window.removeEventListener("keydown", kd);
       window.removeEventListener("keyup", ku);
       window.removeEventListener("blur", bl);
       window.removeEventListener("mousedown", md);
+      window.removeEventListener("dragend", resetDrag);
+      window.removeEventListener("drop", resetDrag);
     };
   }, []);
 
@@ -535,6 +579,9 @@ export function FloatingComposer({
   const isSubagent = session.origin === "subagent";
   const isContinuableSubagent =
     isSubagent && session.subagentMode === "continuable";
+  const isAcpSession =
+    isAcpSessionId(session.id) || isAcpProvider(provider ?? session.provider);
+  const canUploadNonImageFile = !(isSubagent && !isAcpSession);
   const configuredModelsCount = useMemo(
     () => activeModels.filter((m) => m.configured).length,
     [activeModels],
@@ -672,7 +719,13 @@ export function FloatingComposer({
   const isRunning = session.status === "running";
   const hasSubmittableAttachment =
     effectiveDiffCommentsCount > 0 ||
-    attachments.some((a) => a.kind === "paste" || a.kind === "diff_comments");
+    attachments.some(
+      (a) =>
+        a.kind === "paste" ||
+        a.kind === "diff_comments" ||
+        a.kind === "image" ||
+        a.kind === "uploaded_file",
+    );
   const hasContent = draft.trim().length > 0 || hasSubmittableAttachment;
   const permLabel =
     PERM_OPTIONS.find((p) => p.mode === permMode)?.label ?? "默认审批";
@@ -686,6 +739,77 @@ export function FloatingComposer({
   const removeAttachment = (id: string) => {
     setAttachments((p) => p.filter((x) => x.id !== id));
     setPreviewChipId((cur) => (cur === id ? null : cur));
+    setAttachmentError(null);
+  };
+  const handleIncomingFiles = useCallback(
+    async (files: readonly File[]) => {
+      if (files.length === 0 || disabled || session.archived) return;
+      const targetSessionId = session.id;
+      const result = await prepareMediaAttachmentsFromFiles(files, {
+        existingAttachments: attachmentsRef.current,
+        imageLimits: session.imageLimits,
+        allowNonImageFiles: canUploadNonImageFile,
+        disallowNonImageReason:
+          "子代理暂不支持直接上传非图片文件，请改用图片或工作区文件引用",
+      });
+      if (currentSessionIdRef.current !== targetSessionId) return;
+      if (result.added.length > 0) {
+        setAttachments((prev) => [...prev, ...result.added]);
+        setSendError(null);
+      }
+      if (result.errors.length > 0) {
+        setAttachmentError(result.errors[0] ?? "附件添加失败");
+      } else {
+        setAttachmentError(null);
+      }
+      window.setTimeout(() => taRef.current?.focus(), 0);
+    },
+    [
+      disabled,
+      session.id,
+      session.archived,
+      session.imageLimits,
+      canUploadNonImageFile,
+    ],
+  );
+  const onFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const picked = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = "";
+    if (picked.length > 0) {
+      void handleIncomingFiles(picked);
+    }
+  };
+  const onDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (disabled || session.archived) return;
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragOver(true);
+  };
+  const onDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (disabled || session.archived) return;
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    if (!isDragOver) setIsDragOver(true);
+  };
+  const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (disabled || session.archived) return;
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDragOver(false);
+  };
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (disabled || session.archived) return;
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDragOver(false);
+    const dropped = Array.from(e.dataTransfer.files ?? []);
+    if (dropped.length > 0) {
+      void handleIncomingFiles(dropped);
+    }
   };
   const applySuggestion = (item: {
     id: string;
@@ -732,6 +856,7 @@ export function FloatingComposer({
     }
     if (draftBranchError) return;
     setSendError(null);
+    setAttachmentError(null);
     const diffAttachment: ComposerAttachment[] =
       effectiveDiffCommentsCount > 0
         ? [
@@ -745,6 +870,7 @@ export function FloatingComposer({
     const merged: ComposerAttachment[] = [...attachments, ...diffAttachment];
     const prevDraft = draft;
     const prevAttachments = attachments;
+    const submitSessionId = session.id;
     const result = onSend(clean, mode, {
       mode,
       attachments: merged.length ? merged : undefined,
@@ -761,6 +887,7 @@ export function FloatingComposer({
     if (result && typeof (result as Promise<unknown>).then === "function") {
       void (result as Promise<SendMessageResult | void>)
         .then((res) => {
+          if (currentSessionIdRef.current !== submitSessionId) return;
           if (res && res.ok === false) {
             setDraft((cur) => (cur ? cur : prevDraft));
             setAttachments((cur) => (cur.length > 0 ? cur : prevAttachments));
@@ -768,6 +895,7 @@ export function FloatingComposer({
           }
         })
         .catch((err) => {
+          if (currentSessionIdRef.current !== submitSessionId) return;
           setDraft((cur) => (cur ? cur : prevDraft));
           setAttachments((cur) => (cur.length > 0 ? cur : prevAttachments));
           setSendError(err instanceof Error ? err.message : "发送消息失败");
@@ -822,7 +950,37 @@ export function FloatingComposer({
     submit(isRunning ? (e.metaKey || e.ctrlKey ? "steer" : "queue") : "send");
   };
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const pastedFiles: File[] = [];
+    const seen = new Set<string>();
+    const pushFile = (file: File | null) => {
+      if (!file) return;
+      const key = `${file.name}:${file.size}:${file.type}:${file.lastModified}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      pastedFiles.push(file);
+    };
+    if (e.clipboardData.items) {
+      for (let i = 0; i < e.clipboardData.items.length; i += 1) {
+        const item = e.clipboardData.items[i];
+        if (item && item.kind === "file") {
+          pushFile(item.getAsFile());
+        }
+      }
+    }
+    if (e.clipboardData.files) {
+      for (let i = 0; i < e.clipboardData.files.length; i += 1) {
+        pushFile(e.clipboardData.files[i] ?? null);
+      }
+    }
     const text = e.clipboardData.getData("text/plain");
+    if (pastedFiles.length > 0) {
+      const hasImage = pastedFiles.some((f) => f.type.startsWith("image/"));
+      if (hasImage || !text.trim()) {
+        e.preventDefault();
+      }
+      void handleIncomingFiles(pastedFiles);
+      return;
+    }
     if (text.length < 260 && text.split("\n").length < 6) return;
     e.preventDefault();
     const lineCount = text.split("\n").length;
@@ -954,10 +1112,165 @@ export function FloatingComposer({
           </div>
         </div>
       )}
-      <div className="composer-card" ref={cardRef} data-focus-region="composer">
+      <input
+        ref={imageInputRef}
+        type="file"
+        multiple
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        className="sr-only-input"
+        tabIndex={-1}
+        aria-hidden="true"
+        data-testid="composer-image-input"
+        onChange={onFileInputChange}
+      />
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept="*/*"
+        className="sr-only-input"
+        tabIndex={-1}
+        aria-hidden="true"
+        data-testid="composer-file-input"
+        onChange={onFileInputChange}
+      />
+      {attachmentError && (
+        <div
+          className="composer-att-error"
+          role="alert"
+          data-testid="composer-attachment-error"
+        >
+          <span className="composer-inline">
+            <AlertCircle
+              size={13}
+              style={{ color: "var(--metis-status-danger)", flexShrink: 0 }}
+            />
+            <span>{attachmentError}</span>
+          </span>
+          <button
+            type="button"
+            className="composer-att-remove"
+            aria-label="关闭附件错误提示"
+            onClick={() => setAttachmentError(null)}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
+      <div
+        className={`composer-card ${isDragOver ? "is-drag-over" : ""}`}
+        ref={cardRef}
+        data-focus-region="composer"
+        onDragEnter={onDragEnter}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
+      >
+        {isDragOver && (
+          <div
+            className="composer-drop-overlay"
+            data-testid="composer-drop-overlay"
+            aria-hidden="true"
+          >
+            <Upload size={16} />
+            <span>释放以上传图片或文件</span>
+          </div>
+        )}
         {(attachments.length > 0 || effectiveDiffCommentsCount > 0) && (
           <div className="composer-tray" data-testid="composer-tray">
             {attachments.map((att) => {
+              if (att.kind === "image") {
+                const imgSrc =
+                  buildSafeImageDataUrl(att.previewUrl, att.mediaType) ??
+                  buildSafeImageDataUrl(att.dataBase64, att.mediaType ?? "image/png") ??
+                  "";
+                const tooltip =
+                  att.detail ??
+                  [
+                    att.fileName ?? att.label,
+                    att.width && att.height ? `${att.width}×${att.height}` : "",
+                    formatByteSize(att.bytes),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+                return (
+                  <div
+                    key={att.id}
+                    className="composer-img-chip"
+                    data-testid="composer-image-chip"
+                  >
+                    <button
+                      type="button"
+                      className="composer-img-trigger"
+                      title={tooltip}
+                      aria-label={`预览 ${att.fileName ?? att.label}`}
+                      onClick={() => {
+                        if (!imgSrc) return;
+                        setLightboxImage({
+                          src: imgSrc,
+                          name: att.fileName ?? att.label,
+                          width: att.width,
+                          height: att.height,
+                          bytes: att.bytes,
+                          mediaType: att.mediaType,
+                        });
+                      }}
+                    >
+                      {imgSrc ? (
+                        <img
+                          src={imgSrc}
+                          alt={att.fileName ?? att.label}
+                          className="composer-img-thumb"
+                        />
+                      ) : (
+                        <ImageIcon size={18} className="composer-att-icon" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="composer-img-remove"
+                      aria-label={`移除 ${att.fileName ?? att.label}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeAttachment(att.id);
+                      }}
+                    >
+                      <X size={10} />
+                    </button>
+                  </div>
+                );
+              }
+              if (att.kind === "uploaded_file") {
+                const sizeText = formatByteSize(att.bytes);
+                const label = att.fileName ?? att.label;
+                return (
+                  <span
+                    key={att.id}
+                    className="composer-att-chip composer-file-chip mono"
+                    data-testid="composer-file-chip"
+                    title={sizeText ? `${label} · ${sizeText}` : label}
+                  >
+                    <span className="composer-file-chip-main">
+                      <Paperclip size={11} className="composer-att-icon" />
+                      <span className="composer-att-label">{label}</span>
+                      {sizeText && (
+                        <span className="composer-file-meta">{sizeText}</span>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      className="composer-att-remove"
+                      aria-label={`移除 ${label}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeAttachment(att.id);
+                      }}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                );
+              }
               const isOpen = previewChipId === att.id;
               const isDiff =
                 att.kind === "diff_snippet" || att.kind === "diff_comments";
@@ -1353,7 +1666,41 @@ export function FloatingComposer({
                 <Plus size={14} />
               </button>
               {openPop === "attach" && (
-                <div className="popover-menu">
+                <div className="popover-menu" data-testid="composer-attach-menu">
+                  <button
+                    type="button"
+                    className="popover-item"
+                    data-testid="composer-upload-image-btn"
+                    onClick={() => {
+                      setOpenPop(null);
+                      imageInputRef.current?.click();
+                    }}
+                  >
+                    <span className="composer-inline">
+                      <ImageIcon size={13} /> 上传图片
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="popover-item"
+                    data-testid="composer-upload-file-btn"
+                    disabled={!canUploadNonImageFile}
+                    title={
+                      canUploadNonImageFile
+                        ? "上传本地文件"
+                        : "子代理暂不支持直接上传非图片文件，请改用图片或工作区文件引用"
+                    }
+                    onClick={() => {
+                      if (!canUploadNonImageFile) return;
+                      setOpenPop(null);
+                      fileInputRef.current?.click();
+                    }}
+                  >
+                    <span className="composer-inline">
+                      <Upload size={13} /> 上传文件
+                    </span>
+                  </button>
+                  <div className="popover-sep" />
                   <button
                     type="button"
                     className="popover-item"
@@ -1581,8 +1928,15 @@ export function FloatingComposer({
       <SessionTelemetryStrip
         session={session}
         activeModelsCount={configuredModelsCount}
-        onCompactContext={onCompactContext}
-        onOpenModelSettings={() => onOpenModelSettings?.()}
+        showModel={isSubagent}
+        onCompactContext={isSubagent ? undefined : onCompactContext}
+        onOpenModelSettings={
+          isSubagent ? undefined : () => onOpenModelSettings?.()
+        }
+      />
+      <ImageLightbox
+        item={lightboxImage}
+        onClose={() => setLightboxImage(null)}
       />
     </div>
   );

@@ -82,10 +82,16 @@ import {
   type IncomingComposerAttachment,
 } from "./FloatingComposer";
 import {
+  ImageLightbox,
+  SessionMediaAttachmentGrid,
+  type LightboxImage,
+} from "./MediaAttachments";
+import {
   SelectionPopover,
   type SelectionPopoverAction,
 } from "./SelectionPopover";
 import { getSelectionRect } from "./selection-utils";
+import { SessionTelemetryStrip } from "./SessionTelemetryStrip";
 import type { SettingsTab } from "./SettingsModal";
 import { ThreadHeader } from "./ThreadHeader";
 import "../styles/stream.css";
@@ -688,6 +694,9 @@ export function ConversationPane({
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(
+    null,
+  );
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const columnRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
@@ -779,6 +788,7 @@ export function ConversationPane({
     setRestoreError(null);
     setRestoring(false);
     setDeleteModalOpen(false);
+    setLightboxImage(null);
   }, [sessionId, isArchived]);
   const hostOffline = session
     ? snapshot.hosts.find((h) => h.id === session.hostId)?.status === "offline"
@@ -1898,7 +1908,17 @@ export function ConversationPane({
                               onJumpToAttachment={onJumpToAttachment}
                             />
                           )}
-                          <div>{msg.content}</div>
+                          {msg.mediaAttachments &&
+                            msg.mediaAttachments.length > 0 && (
+                              <SessionMediaAttachmentGrid
+                                attachments={msg.mediaAttachments}
+                                hostId={session.hostId}
+                                sessionId={session.id}
+                                loadAttachment={bridge.getSessionAttachment}
+                                onOpenLightbox={setLightboxImage}
+                              />
+                            )}
+                          {msg.content.length > 0 && <div>{msg.content}</div>}
                         </div>
                         {canEditAndFork && (
                           <div className="msg-hover-bar">
@@ -1937,6 +1957,15 @@ export function ConversationPane({
                     }}
                   >
                     <AssistantBlocks msg={msg} density={density} />
+                    {msg.mediaAttachments && msg.mediaAttachments.length > 0 && (
+                      <SessionMediaAttachmentGrid
+                        attachments={msg.mediaAttachments}
+                        hostId={session.hostId}
+                        sessionId={session.id}
+                        loadAttachment={bridge.getSessionAttachment}
+                        onOpenLightbox={setLightboxImage}
+                      />
+                    )}
                     {msg.codeSnippet && !msg.content.includes("```") && (
                       <pre className="msg-code mono">{msg.codeSnippet}</pre>
                     )}
@@ -1979,7 +2008,11 @@ export function ConversationPane({
             {userTurns.map((msg, idx) => {
               const preview =
                 msg.content.trim().slice(0, 28) ||
-                (msg.attachments?.length ? "附件消息" : "消息");
+                (msg.mediaAttachments?.length
+                  ? "图片/文件消息"
+                  : msg.attachments?.length
+                    ? "附件消息"
+                    : "消息");
               return (
                 <button
                   key={msg.id}
@@ -2142,6 +2175,11 @@ export function ConversationPane({
                 </button>
               )}
             </div>
+            <SessionTelemetryStrip
+              session={session}
+              activeModelsCount={nodeModels.length}
+              showModel
+            />
           </div>
         ) : approval || question ? (
           <div className="composer-inner">
@@ -2209,6 +2247,11 @@ export function ConversationPane({
                 )}
               </span>
             </div>
+            <SessionTelemetryStrip
+              session={session}
+              activeModelsCount={nodeModels.length}
+              showModel
+            />
           </div>
         ) : (
           <FloatingComposer
@@ -2264,6 +2307,10 @@ export function ConversationPane({
           onConfirm={handleConfirmDeleteArchived}
         />
       )}
+      <ImageLightbox
+        item={lightboxImage}
+        onClose={() => setLightboxImage(null)}
+      />
     </section>
   );
 }
