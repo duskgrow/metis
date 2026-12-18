@@ -231,6 +231,14 @@ export function toNodeRpcError(error: unknown): {
   return { ok: false, error: errorMessage(error), code: "RPC_ERROR" };
 }
 
+export const ALLOWED_RASTER_IMAGE_MEDIA_TYPES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+export const MAX_PROMPT_ATTACHMENTS = 16;
+
 export function buildPromptContent(
   text: string,
   attachments: unknown,
@@ -239,16 +247,36 @@ export function buildPromptContent(
   const typedParts: Record<string, unknown>[] = [];
   if (Array.isArray(attachments)) {
     for (const item of attachments) {
-      if (
-        isRecord(item) &&
-        typeof item.type === "string" &&
-        item.type.trim().length > 0
-      ) {
-        typedParts.push(item);
+      if (typedParts.length >= MAX_PROMPT_ATTACHMENTS) break;
+      if (!isRecord(item) || typeof item.type !== "string") continue;
+      if (item.type === "image") {
+        const mediaType = strTrim(item, "mediaType")?.toLowerCase();
+        const data =
+          typeof item.data === "string" && item.data.length > 0
+            ? item.data
+            : undefined;
+        if (
+          !mediaType ||
+          !ALLOWED_RASTER_IMAGE_MEDIA_TYPES.has(mediaType) ||
+          !data
+        ) {
+          continue;
+        }
+        const name = strTrim(item, "name");
+        typedParts.push({
+          type: "image",
+          mediaType,
+          data,
+          ...(name ? { name } : {}),
+        });
+      } else if (item.type === "file") {
+        const receiptId = strTrim(item, "receiptId");
+        if (!receiptId) continue;
+        typedParts.push({ type: "file", receiptId });
       }
     }
   }
-  if (text.length > 0 || typedParts.length === 0)
+  if (text.trim().length > 0 || typedParts.length === 0)
     parts.push({ type: "text", text });
   parts.push(...typedParts);
   return parts;

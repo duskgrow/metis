@@ -9,6 +9,7 @@ import {
 } from "@metis/protocol";
 import type { IpcResult } from "./ipc-contract.js";
 import {
+  ALLOWED_RASTER_IMAGE_MEDIA_TYPES,
   buildPromptContent,
   compactObj,
   fetchWorkspaceDiff,
@@ -1003,6 +1004,94 @@ export async function dispatchNodeRpc(
           return toAcpHttpError(error);
         }
       }
+      case "sessions:attachment": {
+        const rawAtt = isRecord(p.attachment) ? p.attachment : undefined;
+        const attachmentId = rawAtt
+          ? strTrim(rawAtt, "attachmentId")
+          : undefined;
+        const mediaType = rawAtt ? strTrim(rawAtt, "mediaType") : undefined;
+        const bytes = rawAtt ? finiteNum(rawAtt, "bytes") : undefined;
+        const width = rawAtt ? finiteNum(rawAtt, "width") : undefined;
+        const height = rawAtt ? finiteNum(rawAtt, "height") : undefined;
+        const engine = strTrim(p, "engine");
+        const isAcpAttachment =
+          engine === "acp" ||
+          (engine !== "dsh" &&
+            Boolean(
+              sessionId &&
+                (sessionId.startsWith("acp:") || sessionId.startsWith("acp-")),
+            ));
+        if (isAcpAttachment) {
+          if (!sessionId || !attachmentId) {
+            return invalid("missing_attachment_fields");
+          }
+          if (!/^[a-f0-9-]{8,64}$/u.test(attachmentId)) {
+            return invalid("invalid_attachment_id");
+          }
+          try {
+            const q = new URLSearchParams({ sessionId, attachmentId });
+            const res = await handle.fetchJson(
+              `/api/metis/acp/sessions/attachment?${q.toString()}`,
+            );
+            if (isRecord(res) && res.ok === false) {
+              return unwrapWorkspaceHttpResult(res);
+            }
+            if (isRecord(res) && typeof res.data === "string") {
+              const resAtt = isRecord(res.attachment)
+                ? res.attachment
+                : compactObj({
+                    attachmentId,
+                    mediaType,
+                    bytes,
+                    width,
+                    height,
+                    name: rawAtt ? strTrim(rawAtt, "name") : undefined,
+                  });
+              return ok({ attachment: resAtt, data: res.data });
+            }
+            return ok(res);
+          } catch (error) {
+            return toAcpHttpError(error);
+          }
+        }
+        if (
+          !sessionId ||
+          !rawAtt ||
+          !attachmentId ||
+          !mediaType ||
+          bytes === undefined ||
+          width === undefined ||
+          height === undefined
+        ) {
+          return invalid("missing_attachment_fields");
+        }
+        const normalizedMediaType = mediaType.toLowerCase();
+        if (!ALLOWED_RASTER_IMAGE_MEDIA_TYPES.has(normalizedMediaType)) {
+          return invalid("unsupported_attachment_media_type");
+        }
+        const rawOrig = isRecord(rawAtt.originalDimensions)
+          ? rawAtt.originalDimensions
+          : undefined;
+        const origW = rawOrig ? finiteNum(rawOrig, "width") : undefined;
+        const origH = rawOrig ? finiteNum(rawOrig, "height") : undefined;
+        const attachment = compactObj({
+          attachmentId,
+          mediaType: normalizedMediaType,
+          bytes,
+          width,
+          height,
+          name: strTrim(rawAtt, "name"),
+          originalDimensions:
+            origW !== undefined && origH !== undefined
+              ? { width: origW, height: origH }
+              : undefined,
+        });
+        return ok(
+          await handle.invoke("session", "attachment", [
+            { sessionId, attachment },
+          ]),
+        );
+      }
       case "commands:list": {
         const provider = strTrim(p, "provider");
         const cwd = strTrim(p, "cwd");
@@ -1140,13 +1229,17 @@ export async function dispatchNodeRpc(
       case "chat:send":
       case "chat:queue":
       case "chat:steer": {
-        const text =
+        const rawText =
           typeof p.text === "string"
             ? p.text
             : typeof p.content === "string"
               ? p.content
               : undefined;
-        if (!sessionId || text === undefined)
+        const content = buildPromptContent(rawText ?? "", p.attachments);
+        const hasAttachments = content.some(
+          (part) => isRecord(part) && part.type !== "text",
+        );
+        if (!sessionId || (rawText === undefined && !hasAttachments))
           return invalid("missing_session_or_text");
         if (p.isSubagent === true) {
           if (p.subagentMode === "one-shot") {
@@ -1160,18 +1253,36 @@ export async function dispatchNodeRpc(
             requestId: strTrim(p, "requestId") ?? nextId(),
             childSessionId: sessionId,
             delivery: method === "chat:steer" ? "steer" : "queue",
-            content: buildPromptContent(text, p.attachments),
+            content,
             clientTimeZone: strTrim(p, "clientTimeZone"),
           });
           return ok(await handle.invoke("subagents", "prompt", [req]));
         }
-        const req = {
+        const req = compactObj({
           requestId: strTrim(p, "requestId") ?? nextId(),
           sessionId,
           mode: method === "chat:steer" ? "steer" : "queue",
-          content: buildPromptContent(text, p.attachments),
-        };
+          content,
+          clientTimeZone: strTrim(p, "clientTimeZone"),
+        });
         return ok(await handle.invoke("session", "prompt", [req]));
+      }
+      case "chat:uploadFile": {
+        const agentId = strTrim(p, "agentId") ?? sessionId;
+        const data = typeof p.data === "string" ? p.data : undefined;
+        if (!agentId || data === undefined) {
+          return invalid("missing_upload_fields");
+        }
+        if (data.length > 15 * 1024 * 1024) {
+          return invalid("file_too_large");
+        }
+        const request = compactObj({
+          data,
+          name: strTrim(p, "name"),
+        });
+        return ok(
+          await handle.invoke("fileUploads", "upload", [agentId, request]),
+        );
       }
       case "chat:exportMarkdown":
         return !sessionId

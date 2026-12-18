@@ -41,6 +41,7 @@ export const METIS_IPC_CHANNELS = {
   sessionsReorder: "metis:sessions:reorder",
   sessionsUpdateQueue: "metis:sessions:updateQueue",
   sessionsSetPermission: "metis:sessions:setPermission",
+  sessionsAttachment: "metis:sessions:attachment",
 
   commandsList: "metis:commands:list",
   commandsExecute: "metis:commands:execute",
@@ -54,6 +55,7 @@ export const METIS_IPC_CHANNELS = {
   chatQueue: "metis:chat:queue",
   chatAbort: "metis:chat:abort",
   chatExportMarkdown: "metis:chat:exportMarkdown",
+  chatUploadFile: "metis:chat:uploadFile",
 
   attentionRespondApproval: "metis:attention:respondApproval",
   attentionRespondQuestion: "metis:attention:respondQuestion",
@@ -398,6 +400,43 @@ export type SessionPermissionMode =
 export interface SessionSetPermissionRequest extends SessionScopedRequest {
   readonly mode: SessionPermissionMode;
 }
+export interface SessionAttachmentRef {
+  readonly attachmentId: string;
+  readonly mediaType: string;
+  readonly bytes: number;
+  readonly width: number;
+  readonly height: number;
+  readonly name?: string;
+  readonly originalDimensions?: {
+    readonly width: number;
+    readonly height: number;
+  };
+}
+export interface AcpSessionAttachmentRef {
+  readonly attachmentId: string;
+  readonly mediaType?: string;
+  readonly bytes?: number;
+  readonly width?: number;
+  readonly height?: number;
+  readonly name?: string;
+  readonly originalDimensions?: {
+    readonly width: number;
+    readonly height: number;
+  };
+}
+export type SessionAttachmentRequest =
+  | (SessionScopedRequest & {
+      readonly engine?: "dsh";
+      readonly attachment: SessionAttachmentRef;
+    })
+  | (SessionScopedRequest & {
+      readonly engine: "acp";
+      readonly attachment: AcpSessionAttachmentRef;
+    });
+export interface SessionAttachmentResult {
+  readonly attachment: SessionAttachmentRef | AcpSessionAttachmentRef;
+  readonly data: string;
+}
 export interface CommandsListRequest extends NodeScopedRequest {
   readonly sessionId?: string;
   readonly provider?: string;
@@ -427,6 +466,20 @@ export interface ChatMessageRequest extends SessionScopedRequest {
   readonly isSubagent?: boolean;
   readonly subagentMode?: "one-shot" | "continuable" | "unknown";
   readonly clientTimeZone?: string;
+}
+export interface ChatUploadFileRequest extends NodeScopedRequest {
+  readonly sessionId?: string;
+  readonly agentId?: string;
+  readonly data: string;
+  readonly name?: string;
+}
+export interface ChatUploadFileResult {
+  readonly receiptId: string;
+  readonly file: {
+    readonly attachmentId: string;
+    readonly name?: string;
+    readonly bytes: number;
+  };
 }
 export interface ApprovalResponseRequest extends SessionScopedRequest {
   readonly approvalId: string;
@@ -673,6 +726,9 @@ export interface MetisDesktopBridge {
     reorder(req: SessionReorderRequest): RpcRes;
     updateQueue(req: SessionUpdateQueueRequest): RpcRes;
     setPermission(req: SessionSetPermissionRequest): RpcRes;
+    getAttachment(
+      req: SessionAttachmentRequest,
+    ): Promise<IpcResult<SessionAttachmentResult>>;
   };
   readonly commands: {
     list(req: CommandsListRequest): Promise<IpcResult<SlashCommandListResponse>>;
@@ -695,6 +751,9 @@ export interface MetisDesktopBridge {
     queue(req: ChatMessageRequest): RpcRes;
     abort(req: SessionStopRequest): RpcRes;
     exportMarkdown(req: SessionScopedRequest): RpcRes;
+    uploadFile(
+      req: ChatUploadFileRequest,
+    ): Promise<IpcResult<ChatUploadFileResult>>;
   };
   readonly attention: {
     respondApproval(req: ApprovalResponseRequest): RpcRes;

@@ -54,6 +54,7 @@ const CHANNELS: MetisIpcChannels = {
     sessionsReorder: "metis:sessions:reorder",
     sessionsUpdateQueue: "metis:sessions:updateQueue",
     sessionsSetPermission: "metis:sessions:setPermission",
+    sessionsAttachment: "metis:sessions:attachment",
 
     commandsList: "metis:commands:list",
     commandsExecute: "metis:commands:execute",
@@ -67,6 +68,7 @@ const CHANNELS: MetisIpcChannels = {
     chatQueue: "metis:chat:queue",
     chatAbort: "metis:chat:abort",
     chatExportMarkdown: "metis:chat:exportMarkdown",
+    chatUploadFile: "metis:chat:uploadFile",
 
     attentionRespondApproval: "metis:attention:respondApproval",
     attentionRespondQuestion: "metis:attention:respondQuestion",
@@ -220,6 +222,7 @@ const api: MetisDesktopBridge = {
         reorder: (req) => call(CHANNELS.sessionsReorder, req),
         updateQueue: (req) => call(CHANNELS.sessionsUpdateQueue, req),
         setPermission: (req) => call(CHANNELS.sessionsSetPermission, req),
+        getAttachment: (req) => call(CHANNELS.sessionsAttachment, req),
     },
     commands: {
         list: (req) => call(CHANNELS.commandsList, req),
@@ -236,6 +239,7 @@ const api: MetisDesktopBridge = {
         queue: (req) => call(CHANNELS.chatQueue, req),
         abort: (req) => call(CHANNELS.chatAbort, req),
         exportMarkdown: (req) => call(CHANNELS.chatExportMarkdown, req),
+        uploadFile: (req) => call(CHANNELS.chatUploadFile, req),
     },
     attention: {
         respondApproval: (req) => call(CHANNELS.attentionRespondApproval, req),
