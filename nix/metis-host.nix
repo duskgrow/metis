@@ -103,9 +103,45 @@ pkgs.stdenv.mkDerivation {
         chmod 0755 "$out/bin/metis"
       '';
 
+  # patchelf 0.15.2 (via autoPatchelfHook) relocates .init/.plt of sharp's
+  # prebuilt libvips-cpp.so to make room for a new RUNPATH segment, but leaves
+  # DT_INIT pointing at the old address; the first dlopen of sharp (image
+  # processing) then segfaults. The library's own $ORIGIN/ RUNPATH is enough
+  # (runtime/node already loads libstdc++/libgcc_s), so restore the untouched
+  # file after autoPatchelf has run.
+  preFixup = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+    restoreSharpLibvips() {
+      local rel found=0
+      while IFS= read -r -d "" rel; do
+        install -Dm0444 "$src/$rel" "$out/$rel"
+        found=1
+      done < <(cd "$src" && find . -path '*/sharp-libvips-linux-x64*/lib/libvips-cpp.so.*' -print0)
+      if [ "$found" -ne 1 ]; then
+        echo "metis-host: libvips-cpp.so not found in artifact" >&2
+        exit 1
+      fi
+    }
+    postFixupHooks+=(restoreSharpLibvips)
+  '';
+
   doInstallCheck = configurationError == null;
   installCheckPhase = ''
     "$out/runtime/node" --version
+
+    # Smoke-test sharp/libvips so a corrupted prebuilt library fails the build.
+    sharp_dir="$(find "$out/app/node_modules/.pnpm" -maxdepth 3 -type d -name sharp -path '*/sharp@*/*/sharp' | head -n 1)"
+    if [ -z "$sharp_dir" ]; then
+      echo "metis-host: sharp package not found" >&2
+      exit 1
+    fi
+    "$out/runtime/node" -e '
+      const sharp = require(process.argv[1]);
+      sharp({ create: { width: 1, height: 1, channels: 3, background: { r: 0, g: 0, b: 0 } } })
+        .png()
+        .toBuffer()
+        .then((buf) => console.log("sharp smoke ok:", sharp.versions.vips, buf.length))
+        .catch((err) => { console.error(err); process.exit(1); });
+    ' "$sharp_dir"
   '';
 
   meta = {
