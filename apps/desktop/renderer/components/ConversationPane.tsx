@@ -43,6 +43,10 @@ import {
 import { useMetisBridge } from "../bridge/context";
 import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
 import { workspaceGitKey } from "../bridge/path-utils";
+import {
+  FALLBACK_METIS_PLATFORM_COMMANDS,
+  slashCommandCacheKeyForSession,
+} from "../bridge/slash-commands";
 import { findBorrowableSessionId } from "../bridge/snapshot-utils";
 import type {
   ActiveWorkspaceContext,
@@ -517,25 +521,45 @@ function ReceiptCard({
   timestamp: string;
   density?: ReadingDensity;
 }) {
+  const isCmd = receipt.kind === "command";
+  const isCmdErr =
+    isCmd &&
+    (receipt.status === "error" ||
+      receipt.decision === "error" ||
+      receipt.decision.includes("失败"));
   const denied =
-      receipt.decision.includes("deny") || receipt.decision.includes("拒绝"),
-    isQ = receipt.kind === "question";
+    isCmdErr ||
+    (!isCmd &&
+      (receipt.decision.includes("deny") || receipt.decision.includes("拒绝")));
+  const isQ = receipt.kind === "question";
   const isCompact = density === "compact";
   const [expanded, setExpanded] = useState(!isCompact || denied);
   useEffect(() => {
     setExpanded(density !== "compact" || denied);
   }, [density, denied]);
-  const label = isQ
-    ? `回复：${receipt.decision}`
-    : denied
-      ? "已拒绝"
-      : receipt.decision.includes("allow_session") ||
-          receipt.decision.includes("本会话")
-        ? "本会话允许"
-        : "单次允许";
+  const label = isCmd
+    ? receipt.title ||
+      (receipt.commandName ? `/${receipt.commandName}` : "命令回执")
+    : isQ
+      ? `回复：${receipt.decision}`
+      : denied
+        ? "已拒绝"
+        : receipt.decision.includes("allow_session") ||
+            receipt.decision.includes("本会话")
+          ? "本会话允许"
+          : "单次允许";
   const badge = (
     <span className="receipt-badge">
-      {isQ ? (
+      {isCmd ? (
+        isCmdErr ? (
+          <AlertCircle
+            size={13}
+            style={{ color: "var(--metis-status-danger)" }}
+          />
+        ) : (
+          <Terminal size={13} style={{ color: "var(--metis-accent)" }} />
+        )
+      ) : isQ ? (
         <HelpCircle size={13} style={{ color: "var(--metis-accent)" }} />
       ) : denied ? (
         <ShieldAlert
@@ -548,20 +572,29 @@ function ReceiptCard({
           style={{ color: "var(--metis-status-online)" }}
         />
       )}
-      <span>{label}</span>
+      <span className={isCmd ? "mono" : undefined}>{label}</span>
     </span>
   );
-  const stamp = (
-    <span className="dock-stamp mono">
-      {receipt.hostLabel}
-      {receipt.cwd ? ` · ${receipt.cwd}` : ""} · {timestamp}
-    </span>
-  );
+  const stampText = [receipt.hostLabel, receipt.cwd, timestamp]
+    .filter((part): part is string => Boolean(part && part.trim()))
+    .join(" · ");
+  const stamp = stampText ? (
+    <span className="dock-stamp mono">{stampText}</span>
+  ) : null;
   const canToggle = isCompact && Boolean(receipt.detail) && !denied;
+  const toneClass = isCmd
+    ? isCmdErr
+      ? "deny"
+      : "command"
+    : isQ
+      ? "question"
+      : denied
+        ? "deny"
+        : "allow";
   return (
     <div
-      className={`receipt-card ${isQ ? "question" : denied ? "deny" : "allow"} ${isCompact ? "compact" : ""}`}
-      data-testid="audit-receipt"
+      className={`receipt-card ${toneClass} ${isCompact ? "compact" : ""}`}
+      data-testid={isCmd ? "command-receipt" : "audit-receipt"}
     >
       {canToggle ? (
         <button
@@ -1355,6 +1388,10 @@ export function ConversationPane({
       density === "compact" ? 8 : density === "detailed" ? 16 : 12,
     nodeModels = snapshot.modelCatalogByNode[session.hostId] ?? [],
     nodeProviders = snapshot.providersByNode[session.hostId] ?? [];
+  const availableCommands =
+    snapshot.commandsBySessionKey?.[
+      slashCommandCacheKeyForSession(session, snapshot.activeProvider)
+    ] ?? FALLBACK_METIS_PLATFORM_COMMANDS;
   const userTurns = messages.filter(
     (msg) => msg.role === "user" && !msg.systemContext && !msg.receipt,
   );
@@ -2202,6 +2239,7 @@ export function ConversationPane({
             onRemoveDiffComment={onRemoveDiffComment}
             onJumpToAttachment={onJumpToAttachment}
             workspaceFiles={workspaceFiles}
+            availableCommands={availableCommands}
             textareaRef={composerTextareaRef}
             onFocusComposer={onFocusComposer}
             onOpenModelSettings={onOpenModelSettings}

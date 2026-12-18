@@ -534,6 +534,7 @@ export interface ElectronActionDeps {
     workspaceId?: string,
     initialDraftGit?: DraftGitConfig,
   ) => Promise<SessionItem | null>;
+  readonly onRefreshCommands?: (session: SessionItem) => void;
   readonly onActiveSessionTransition?: (
     result: ReconcileActiveSessionResult,
   ) => void;
@@ -1987,6 +1988,7 @@ export function createElectronExtraActions(
           );
         }
         emit();
+        deps.onRefreshCommands?.(state.draftSession);
         return true;
       }
       const existingTarget = sid

@@ -1,0 +1,476 @@
+/** Canonical Metis host permission modes shared across Server, Desktop, TUI, and Mobile. */
+export const HOST_PERMISSION_MODES = ['plan', 'default', 'auto-edit', 'full-access'] as const
+
+export type HostPermissionMode = (typeof HOST_PERMISSION_MODES)[number]
+
+/** Narrow an arbitrary value to a canonical `HostPermissionMode`. */
+export function parseHostPermissionMode(value: unknown): HostPermissionMode | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return HOST_PERMISSION_MODES.find((mode) => mode === normalized)
+}
+
+/** Canonical HTTP route paths for the unified Metis host runtime surface. */
+export const METIS_RUNTIME_ROUTES = {
+  engines: '/api/metis/runtime/engines',
+  commands: '/api/metis/commands',
+  commandExecute: '/api/metis/commands/execute',
+  sessions: '/api/metis/sessions',
+  sessionPrompt: '/api/metis/sessions/prompt',
+  sessionCancel: '/api/metis/sessions/cancel',
+  sessionConfig: '/api/metis/sessions/config',
+  sessionPermissionMode: '/api/metis/sessions/permission-mode',
+  sessionArchive: '/api/metis/sessions/archive',
+  sessionRestore: '/api/metis/sessions/restore',
+  sessionDelete: '/api/metis/sessions/delete',
+  sessionEvents: '/api/metis/sessions/events',
+} as const
+
+/** Canonical engine transport protocols hosted behind the unified Metis runtime API. */
+export const HOST_ENGINE_PROTOCOLS = ['dsh', 'acp', 'rpc'] as const
+
+export type HostEngineProtocol = (typeof HOST_ENGINE_PROTOCOLS)[number]
+
+/** Narrow an arbitrary value to a canonical `HostEngineProtocol`. */
+export function parseHostEngineProtocol(value: unknown): HostEngineProtocol | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return HOST_ENGINE_PROTOCOLS.find((protocol) => protocol === normalized)
+}
+
+/** Capability flags advertised by a host runtime engine or session. */
+export interface HostRuntimeCapabilities {
+  readonly supportsQueue: boolean
+  readonly supportsSteer: boolean
+  readonly supportsFork: boolean
+  readonly supportsDelete: boolean
+  readonly supportsResume: boolean
+  readonly supportsQuestions: boolean
+  readonly supportsPermissionModes: boolean
+  readonly supportsTurnDiff: boolean
+  readonly supportsSubagentCancel: boolean
+  readonly supportsCompact: boolean
+}
+
+export const DEFAULT_HOST_RUNTIME_CAPABILITIES: HostRuntimeCapabilities = {
+  supportsQueue: false,
+  supportsSteer: false,
+  supportsFork: false,
+  supportsDelete: false,
+  supportsResume: false,
+  supportsQuestions: false,
+  supportsPermissionModes: false,
+  supportsTurnDiff: false,
+  supportsSubagentCancel: false,
+  supportsCompact: false,
+}
+
+export interface HostRuntimeEngineDescriptor {
+  readonly engineId: string
+  readonly displayName: string
+  readonly protocol: HostEngineProtocol
+  readonly available: boolean
+  readonly capabilities: HostRuntimeCapabilities
+}
+
+export interface HostEnginesListResponse {
+  readonly engines: readonly HostRuntimeEngineDescriptor[]
+}
+
+/** Canonical session lifecycle states exposed by the unified host runtime API. */
+export const HOST_SESSION_STATES = [
+  'idle',
+  'running',
+  'approval',
+  'question',
+  'archived',
+  'error',
+] as const
+
+export type HostSessionState = (typeof HOST_SESSION_STATES)[number]
+
+/** Narrow an arbitrary value to a canonical `HostSessionState`. */
+export function parseHostSessionState(value: unknown): HostSessionState | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return HOST_SESSION_STATES.find((state) => state === normalized)
+}
+
+export type HostSessionOrigin = 'user' | 'subagent'
+
+export type HostSessionSubagentMode = 'one-shot' | 'continuable' | 'external' | 'unknown'
+
+export interface HostSessionSummary {
+  readonly sessionId: string
+  readonly engineId: string
+  readonly protocol: HostEngineProtocol
+  readonly cwd: string
+  readonly title?: string
+  readonly state: HostSessionState
+  readonly archived: boolean
+  readonly createdAtMs?: number
+  readonly lastActivityMs?: number
+  readonly provider?: string
+  readonly model?: string
+  readonly effort?: string
+  readonly permissionMode?: HostPermissionMode
+  readonly origin?: HostSessionOrigin
+  readonly parentSessionId?: string
+  readonly subagentMode?: HostSessionSubagentMode
+  readonly capabilities: HostRuntimeCapabilities
+}
+
+export interface HostSessionsListResponse {
+  readonly sessions: readonly HostSessionSummary[]
+}
+
+export interface HostCreateSessionRequest {
+  readonly provider?: string
+  readonly cwd?: string
+  readonly workspaceId?: string
+  readonly sessionId?: string
+  readonly agentPreset?: string
+  readonly permissionMode?: HostPermissionMode
+  readonly model?: string
+  readonly reasoningEffort?: string
+}
+
+export interface HostCreateSessionResponse {
+  readonly ok: true
+  readonly sessionId: string
+  readonly session?: HostSessionSummary
+}
+
+/** Canonical prompt delivery modes supported by runtime engines. */
+export const HOST_PROMPT_DELIVERY_MODES = ['send', 'queue', 'steer'] as const
+
+export type HostPromptDeliveryMode = (typeof HOST_PROMPT_DELIVERY_MODES)[number]
+
+/** Narrow an arbitrary value to a canonical `HostPromptDeliveryMode`. */
+export function parseHostPromptDeliveryMode(value: unknown): HostPromptDeliveryMode | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return HOST_PROMPT_DELIVERY_MODES.find((mode) => mode === normalized)
+}
+
+export interface HostSessionPromptRequest {
+  readonly sessionId: string
+  readonly text: string
+  readonly mode?: HostPromptDeliveryMode
+  readonly requestId?: string
+  readonly isSubagent?: boolean
+  readonly subagentMode?: string
+  readonly clientTimeZone?: string
+}
+
+export interface HostSessionPromptResponse {
+  readonly ok: true
+  readonly accepted: boolean
+  readonly sessionId: string
+  readonly turnId?: string
+}
+
+export interface HostSessionCancelRequest {
+  readonly sessionId: string
+  readonly isSubagent?: boolean
+}
+
+export interface HostSessionCancelResponse {
+  readonly ok: true
+  readonly sessionId: string
+  readonly cancelled: boolean
+}
+
+export interface HostSessionConfigRequest {
+  readonly sessionId: string
+  readonly provider?: string
+  readonly model?: string
+  readonly reasoningEffort?: string
+  readonly configId?: string
+  readonly value?: string
+}
+
+export interface HostSessionConfigResponse {
+  readonly ok: true
+  readonly sessionId: string
+  readonly provider?: string
+  readonly model?: string
+  readonly reasoningEffort?: string
+}
+
+export interface HostSessionArchiveRequest {
+  readonly sessionId: string
+  readonly stopActivity?: boolean
+}
+
+export interface HostSessionRestoreRequest {
+  readonly sessionId: string
+}
+
+export interface HostSessionDeleteRequest {
+  readonly sessionId: string
+  readonly force?: boolean
+}
+
+export interface HostSessionMutationResponse {
+  readonly ok: true
+  readonly sessionId: string
+}
+
+export type SlashCommandSource = 'metis' | 'engine' | 'skill'
+
+export type SlashCommandExecutionKind = 'action' | 'prompt'
+
+export interface SlashCommandDescriptor {
+  /** Canonical command name without leading `/`. */
+  readonly name: string
+  readonly description: string
+  readonly source: SlashCommandSource
+  readonly aliases?: readonly string[]
+  readonly inputHint?: string
+  readonly acceptsAttachments?: boolean
+  readonly executionKind: SlashCommandExecutionKind
+}
+
+export interface SlashCommandListQuery {
+  readonly sessionId?: string
+  readonly provider?: string
+  readonly cwd?: string
+}
+
+export interface SlashCommandListResponse {
+  readonly commands: readonly SlashCommandDescriptor[]
+}
+
+export interface SlashCommandExecuteRequest {
+  readonly sessionId: string
+  readonly line: string
+}
+
+export type SlashCommandOutcome = 'executed' | 'dispatched' | 'unmatched' | 'error'
+
+export interface SlashCommandStatePatch {
+  readonly permissionMode?: HostPermissionMode
+  readonly provider?: string
+  readonly model?: string
+  readonly reasoningEffort?: string
+}
+
+export interface SlashCommandExecuteResult {
+  readonly outcome: SlashCommandOutcome
+  readonly commandName?: string
+  readonly message?: string
+  readonly statePatch?: SlashCommandStatePatch
+}
+
+export interface HostSetPermissionModeRequest {
+  readonly sessionId: string
+  readonly mode: HostPermissionMode
+}
+
+export interface HostSetPermissionModeResponse {
+  readonly ok: true
+  readonly sessionId: string
+  readonly mode: HostPermissionMode
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: Unified Session Event Envelope (`MetisSessionEvent`)
+// ---------------------------------------------------------------------------
+
+export interface MetisSessionEventBase {
+  readonly seq: number
+  readonly sessionId: string
+  readonly protocol: HostEngineProtocol
+  readonly timestampMs: number
+}
+
+export interface MetisPermissionRequestOption {
+  readonly optionId: string
+  readonly label: string
+  readonly kind?: string
+}
+
+export interface MetisUserMessageEvent extends MetisSessionEventBase {
+  readonly kind: 'user_message'
+  readonly id?: string
+  readonly text: string
+  readonly mode?: HostPromptDeliveryMode
+}
+
+export interface MetisAssistantDeltaEvent extends MetisSessionEventBase {
+  readonly kind: 'assistant_delta'
+  readonly messageId?: string
+  readonly text: string
+}
+
+export interface MetisAssistantMessageEvent extends MetisSessionEventBase {
+  readonly kind: 'assistant_message'
+  readonly id?: string
+  readonly text: string
+  readonly thinking?: string
+  readonly reasoningTokens?: number
+  readonly turnNumber?: number
+}
+
+export interface MetisThinkingDeltaEvent extends MetisSessionEventBase {
+  readonly kind: 'thinking_delta'
+  readonly messageId?: string
+  readonly text: string
+}
+
+export interface MetisToolCallEvent extends MetisSessionEventBase {
+  readonly kind: 'tool_call'
+  readonly callId: string
+  readonly name: string
+  readonly summary?: string
+  readonly status: 'running' | 'done' | 'error'
+  readonly inputPreview?: string
+  readonly outputPreview?: string
+  readonly durationMs?: number
+  readonly exitCode?: number
+  readonly isSubagent?: boolean
+  readonly childSessionId?: string
+}
+
+export interface MetisPermissionRequestEvent extends MetisSessionEventBase {
+  readonly kind: 'permission_request'
+  readonly requestId: string
+  readonly toolName?: string
+  readonly title?: string
+  readonly command?: string
+  readonly risk?: 'low' | 'medium' | 'high'
+  readonly options?: readonly MetisPermissionRequestOption[]
+}
+
+export interface MetisPermissionResolvedEvent extends MetisSessionEventBase {
+  readonly kind: 'permission_resolved'
+  readonly requestId: string
+  readonly decision: string
+  readonly note?: string
+}
+
+export interface MetisCommandReceiptEvent extends MetisSessionEventBase {
+  readonly kind: 'command_receipt'
+  readonly commandId?: string
+  readonly name: string
+  readonly args?: string
+  readonly status: 'running' | 'success' | 'error'
+  readonly text?: string
+}
+
+export interface MetisAvailableCommandsEvent extends MetisSessionEventBase {
+  readonly kind: 'available_commands'
+  readonly commands: readonly SlashCommandDescriptor[]
+}
+
+export interface MetisStateChangeEvent extends MetisSessionEventBase {
+  readonly kind: 'state_change'
+  readonly state?: HostSessionState
+  readonly permissionMode?: HostPermissionMode
+  readonly model?: string
+  readonly effort?: string
+  readonly title?: string
+}
+
+export interface MetisUsageEvent extends MetisSessionEventBase {
+  readonly kind: 'usage'
+  readonly contextUsedTokens?: number
+  readonly contextWindowTokens?: number
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+}
+
+export interface MetisTurnCompleteEvent extends MetisSessionEventBase {
+  readonly kind: 'turn_complete'
+  readonly stopReason?: string
+  readonly error?: string
+}
+
+export interface MetisSystemNoticeEvent extends MetisSessionEventBase {
+  readonly kind: 'system_notice'
+  readonly label: string
+  readonly detail: string
+  readonly form?: string
+}
+
+export type MetisSessionEvent =
+  | MetisUserMessageEvent
+  | MetisAssistantDeltaEvent
+  | MetisAssistantMessageEvent
+  | MetisThinkingDeltaEvent
+  | MetisToolCallEvent
+  | MetisPermissionRequestEvent
+  | MetisPermissionResolvedEvent
+  | MetisCommandReceiptEvent
+  | MetisAvailableCommandsEvent
+  | MetisStateChangeEvent
+  | MetisUsageEvent
+  | MetisTurnCompleteEvent
+  | MetisSystemNoticeEvent
+
+export interface HostSessionEventsQuery {
+  readonly sessionId: string
+  readonly sinceSeq?: number
+  readonly limit?: number
+}
+
+export interface HostSessionEventsResponse {
+  readonly sessionId: string
+  readonly protocol: HostEngineProtocol
+  readonly events: readonly MetisSessionEvent[]
+  readonly lastSeq: number
+  readonly hasMore: boolean
+  readonly truncated?: boolean
+  readonly state?: HostSessionState
+  readonly permissionMode?: HostPermissionMode
+  readonly model?: string
+  readonly effort?: string
+  readonly title?: string
+  readonly availableCommands?: readonly SlashCommandDescriptor[]
+}
+
+export interface ParsedSlashCommand {
+  /** Normalized lowercase command name without leading `/` (preserves non-ASCII characters). */
+  readonly name: string
+  /** Original command name without leading `/` before case normalization. */
+  readonly rawName: string
+  /** Trimmed argument text after the command name (preserves internal newlines). */
+  readonly args: string
+  /**
+   * Raw remainder text after the command name and its immediate separating
+   * whitespace (`[\t \r\n]+`), preserving internal newlines and trailing whitespace.
+   */
+  readonly rawArgs: string
+  /** Original input after `trimStart()`. */
+  readonly line: string
+}
+
+const SLASH_COMMAND_LINE_RE = /^\/([\p{L}\p{N}_:-]+)(?:([\t \r\n]+)([\s\S]*))?$/u
+
+/**
+ * Parse a leading slash command line such as `/plan`, `/review:pr --strict`,
+ * `/计划 第一行\n第二行`, or `  /Plan arg`.
+ *
+ * Returns `undefined` for non-commands, empty input, `//` comments, and file
+ * paths containing `/` or `.` (e.g. `/usr/local/bin`, `/etc/hosts`, `/.env`).
+ */
+export function parseSlashCommandLine(input: string): ParsedSlashCommand | undefined {
+  const line = input.trimStart()
+  if (!line.startsWith('/') || line.startsWith('//')) return undefined
+
+  const match = SLASH_COMMAND_LINE_RE.exec(line)
+  if (!match) return undefined
+
+  const rawName = match[1]
+  if (!rawName) return undefined
+
+  const rawArgs = match[3] ?? ''
+  return {
+    name: rawName.toLowerCase(),
+    rawName,
+    args: rawArgs.trim(),
+    rawArgs,
+    line,
+  }
+}

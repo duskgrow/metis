@@ -16,6 +16,10 @@ import {
   normalizeAcpSessionSummary,
 } from "./electron-acp";
 import {
+  normalizeAcpAvailableCommands,
+  slashCommandsSignature,
+} from "./slash-commands";
+import {
   safeInvoke,
   type ElectronDesktopApi,
   type ElectronPublicConfig,
@@ -55,6 +59,8 @@ export function buildInitialLiveSnapshot(): DesktopSnapshot {
     providersByNode: {},
     mcpServersByNode: {},
     activeProvider: undefined,
+    commandsBySessionKey: {},
+    runtimeEnginesByNode: {},
     lastError: null,
     sessionErrorsBySession: {},
     hosts: [],
@@ -507,13 +513,23 @@ export async function hydrateNodeData(
   if (!host || host.status !== "online" || host.lifecycle === "hidden")
     return undefined;
 
-  const [wsRes, sessRes, mcpRes, acpSessRes] = await Promise.all([
-    safeInvoke(() => api.workspaces?.list({ nodeId })),
-    safeInvoke(() => api.sessions?.list({ nodeId })),
-    safeInvoke(() => api.mcp?.status({ nodeId })),
-    safeInvoke(() => api.acp?.sessionsList({ nodeId })),
-    hydrateNodeModelsAndSettings(api, state, nodeId),
-  ]);
+  const [wsRes, sessRes, mcpRes, acpSessRes, runtimeEnginesRes] =
+    await Promise.all([
+      safeInvoke(() => api.workspaces?.list({ nodeId })),
+      safeInvoke(() => api.sessions?.list({ nodeId })),
+      safeInvoke(() => api.mcp?.status({ nodeId })),
+      safeInvoke(() => api.acp?.sessionsList({ nodeId })),
+      safeInvoke(() => api.runtime?.engines({ nodeId })),
+      hydrateNodeModelsAndSettings(api, state, nodeId),
+    ]);
+
+  if (
+    runtimeEnginesRes?.ok &&
+    Array.isArray(runtimeEnginesRes.data?.engines)
+  ) {
+    if (!state.runtimeEnginesByNode) state.runtimeEnginesByNode = {};
+    state.runtimeEnginesByNode[nodeId] = [...runtimeEnginesRes.data.engines];
+  }
 
   const wsData = normalizeWorkspaces(wsRes?.ok ? wsRes.data : undefined);
   if (wsRes?.ok) {
@@ -536,7 +552,28 @@ export async function hydrateNodeData(
       : undefined;
   const acpSessions: SessionItem[] = Array.isArray(acpSessRaw)
     ? acpSessRaw
-        .map((raw) => normalizeAcpSessionSummary(raw, host))
+        .map((raw) => {
+          const normalized = normalizeAcpSessionSummary(raw, host);
+          if (
+            normalized &&
+            typeof raw === "object" &&
+            raw !== null &&
+            Array.isArray((raw as Record<string, unknown>).availableCommands)
+          ) {
+            const cmds = normalizeAcpAvailableCommands(
+              (raw as Record<string, unknown>).availableCommands,
+            );
+            if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
+            const prev = state.commandsBySessionKey[normalized.id];
+            if (
+              !prev ||
+              slashCommandsSignature(prev) !== slashCommandsSignature(cmds)
+            ) {
+              state.commandsBySessionKey[normalized.id] = cmds;
+            }
+          }
+          return normalized;
+        })
         .filter((s): s is SessionItem => s !== null)
     : state.sessions.filter((s) => s.hostId === nodeId && isAcpSessionId(s.id));
 

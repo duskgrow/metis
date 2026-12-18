@@ -1,3 +1,7 @@
+import {
+  parseSlashCommandLine,
+  type ParsedSlashCommand,
+} from "@metis/protocol/runtime";
 import { serializePromptWithAttachments } from "./context-serialization";
 import { DEFAULT_SESSION_TITLE, formatClockTime } from "./dsh-normalizers";
 import {
@@ -18,11 +22,27 @@ import {
 } from "./electron-ipc-types";
 import { markStepEnded } from "./electron-stream";
 import { formatUserError } from "./error-messages";
+import { optimisticMatchesAuthoritative } from "./optimistic-matching";
 import {
   isLikelyManagedWorktreePath,
   pathBaseName,
   sameWorkspacePath,
 } from "./path-utils";
+import {
+  effectiveDraftCwd,
+  FALLBACK_METIS_PLATFORM_COMMANDS,
+  findSlashCommandDescriptor,
+  formatSessionCurrentModel,
+  formatSessionStatusSummary,
+  formatValidPermissionModes,
+  isPlanOffArg,
+  parseModelCommandArgs,
+  parsePermissionModeArg,
+  prepareSlashCommandSubmission,
+  resolvePlatformCommandName,
+  slashCommandCacheKeyForSession,
+  upsertCommandReceiptMessage,
+} from "./slash-commands";
 import {
   nextSeqFor,
   normalizeDraftGitConfig,
@@ -41,12 +61,14 @@ import {
   isSubtreeBusy,
 } from "./session-tree";
 import type {
+  ComposerAttachment,
   DesktopSnapshot,
   DraftGitConfig,
   MessageItem,
   PermissionMode,
   QueuedMessageItem,
   RendererBridge,
+  SendMessageResult,
   SessionItem,
 } from "./types";
 
@@ -85,6 +107,7 @@ export interface ElectronSessionActionDeps {
     sessionId?: string,
   ) => void;
   readonly onWorktreeListRefresh?: (hostId: string, cwd: string) => void;
+  readonly onRefreshCommands?: (session: SessionItem) => void;
   readonly onActiveSessionTransition?: (
     result: ReconcileActiveSessionResult,
   ) => void;
@@ -200,12 +223,199 @@ export function createElectronSessionActions(
     optimisticRunningUntil,
     onGitRefresh,
     onWorktreeListRefresh,
+    onRefreshCommands,
     onActiveSessionTransition,
   } = deps;
   const materializingDrafts = new WeakSet<SessionItem>();
   const runtimeRegistry =
     deps.runtimeRegistry ??
     createDefaultSessionRuntimeRegistry({ api, acpPoller });
+
+  const appendOptimisticCommandReceipt = (
+    targetSessionId: string,
+    opts: {
+      readonly commandName?: string;
+      readonly commandLine?: string;
+      readonly detail: string;
+      readonly status: "success" | "error";
+      readonly hostLabel: string;
+      readonly cwd?: string;
+    },
+  ): void => {
+    const now = Date.now();
+    const list = state.messagesBySession[targetSessionId] ?? [];
+    const title = opts.commandName ? `/${opts.commandName}` : "命令执行";
+    const msg: MessageItem = {
+      id: `cmd-opt-${now}-${list.length}`,
+      seq: nextSeqFor(list),
+      role: "assistant",
+      content: opts.detail,
+      timestamp: formatClockTime(now),
+      createdAt: now,
+      receipt: {
+        kind: "command",
+        decision: opts.status,
+        status: opts.status,
+        title,
+        detail: opts.detail,
+        hostLabel: opts.hostLabel,
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        ...(opts.commandName ? { commandName: opts.commandName } : {}),
+        ...(opts.commandLine ? { commandLine: opts.commandLine } : {}),
+      },
+    };
+    upsertCommandReceiptMessage(list, msg);
+    state.messagesBySession[targetSessionId] = list;
+  };
+
+  const executeSlashCommandOnSession = async (params: {
+    readonly nodeId: string;
+    readonly sessionId: string;
+    readonly session: SessionItem | undefined;
+    readonly parsed: ParsedSlashCommand;
+    readonly rawContent: string;
+    readonly effectiveLine: string;
+    readonly attachments?: ComposerAttachment[];
+    readonly mode: "send" | "queue" | "steer";
+  }): Promise<SendMessageResult> => {
+    const {
+      nodeId,
+      sessionId,
+      session,
+      parsed,
+      rawContent,
+      effectiveLine,
+      attachments,
+      mode,
+    } = params;
+    if (!api.commands?.execute) {
+      const error = "当前宿主暂不支持统一斜杠命令执行";
+      state.lastError = error;
+      emit();
+      return { ok: false, error };
+    }
+    const res = await safeInvoke(() =>
+      api.commands?.execute({ nodeId, sessionId, line: effectiveLine }),
+    );
+    if (!res?.ok || !res.data) {
+      const error = res?.error?.trim()
+        ? formatUserError(res.error)
+        : "执行斜杠命令失败";
+      state.lastError = error;
+      emit();
+      return { ok: false, error };
+    }
+    const result = res.data;
+    if (result.statePatch && session) {
+      let patched = false;
+      if (result.statePatch.permissionMode) {
+        session.permissionPreset = result.statePatch.permissionMode;
+        patched = true;
+      }
+      if (result.statePatch.provider && !isAcpProvider(session.provider)) {
+        session.provider = result.statePatch.provider;
+        patched = true;
+      }
+      if (result.statePatch.model) {
+        const rawModel = result.statePatch.model.trim();
+        if (result.statePatch.provider || isAcpProvider(session.provider)) {
+          session.model = rawModel;
+        } else {
+          const parsedArgs =
+            result.outcome === "executed" &&
+            resolvePlatformCommandName(result.commandName ?? parsed.name) ===
+              "model"
+              ? parseModelCommandArgs(parsed.args)
+              : null;
+          if (parsedArgs?.provider) {
+            session.provider = parsedArgs.provider;
+            session.model = rawModel;
+          } else {
+            const slashIdx = rawModel.indexOf("/");
+            if (slashIdx > 0 && slashIdx < rawModel.length - 1) {
+              session.provider = rawModel.slice(0, slashIdx);
+              session.model = rawModel.slice(slashIdx + 1);
+            } else {
+              session.model = rawModel;
+            }
+          }
+        }
+        patched = true;
+      }
+      if (result.statePatch.reasoningEffort) {
+        session.effort = result.statePatch.reasoningEffort;
+        patched = true;
+      }
+      if (patched) emit();
+    }
+    if (result.outcome === "executed") {
+      state.lastError = null;
+      const commandName = result.commandName ?? parsed.name;
+      const detail = result.message?.trim() || `已执行 /${commandName}`;
+      appendOptimisticCommandReceipt(sessionId, {
+        commandName,
+        commandLine: parsed.line,
+        detail,
+        status: "success",
+        hostLabel: session?.hostName ?? "",
+        cwd: session?.cwd,
+      });
+      emit();
+      return { ok: true };
+    }
+    if (result.outcome === "dispatched") {
+      state.lastError = null;
+      const list = state.messagesBySession[sessionId] ?? [];
+      const optCandidate: MessageItem = {
+        id: `u-${Date.now()}`,
+        seq: nextSeqFor(list),
+        role: "user",
+        content: rawContent,
+        ...(attachments ? { attachments } : {}),
+        timestamp: formatClockTime(Date.now()),
+        createdAt: Date.now(),
+        mode,
+      };
+      const tail = list[list.length - 1];
+      const alreadyAppended = Boolean(
+        tail &&
+          tail.role === "user" &&
+          optimisticMatchesAuthoritative(optCandidate, tail),
+      );
+      if (!alreadyAppended) {
+        list.push(optCandidate);
+        state.messagesBySession[sessionId] = list;
+      }
+      if (session && !session.archived) {
+        if (!session.title || session.title === DEFAULT_SESSION_TITLE) {
+          const titleSeed =
+            resolvePlatformCommandName(parsed.name) === "plan" && parsed.args
+              ? parsed.args
+              : rawContent;
+          const optimisticTitle = buildOptimisticSessionTitle(titleSeed);
+          if (optimisticTitle) session.title = optimisticTitle;
+        }
+        session.status = "running";
+        abortingSessions?.delete(sessionId);
+        optimisticRunningUntil?.set(sessionId, Date.now() + 8_000);
+      }
+      emit();
+      if (isAcpSessionId(sessionId)) {
+        acpPoller?.startPolling(nodeId, sessionId);
+      } else {
+        void followActive(nodeId, sessionId);
+      }
+      return { ok: true };
+    }
+    const error =
+      result.message?.trim() ||
+      (result.outcome === "unmatched"
+        ? `未找到命令 /${parsed.rawName}`
+        : "执行斜杠命令失败");
+    state.lastError = error;
+    emit();
+    return { ok: false, error };
+  };
 
   const extractAffectedSessionIds = (data: unknown): string[] => {
     if (typeof data !== "object" || data === null) return [];
@@ -347,6 +557,7 @@ export function createElectronSessionActions(
       };
       state.messagesBySession[draftId] = [];
       emit();
+      onRefreshCommands?.(draft);
       if (cwd) onGitRefresh?.(host.id, cwd);
       if (
         draftGit.mode === "existing-worktree" &&
@@ -370,6 +581,7 @@ export function createElectronSessionActions(
           : {}),
       };
       emit();
+      onRefreshCommands?.(state.draftSession);
       if (
         next.mode === "existing-worktree" &&
         next.worktreePath &&
@@ -1033,67 +1245,291 @@ export function createElectronSessionActions(
         return;
       }
       const isSubagentSession = session?.origin === "subagent";
-      const catalog = state.modelCatalogByNode[nodeId];
-      const configuredCount = (catalog ?? []).filter(
-        (m) => m.configured,
-      ).length;
-      if (
-        !isSubagentSession &&
-        configuredCount === 0 &&
-        (catalog !== undefined || !(session?.provider && session?.model))
-      ) {
-        state.lastError = formatUserError("has no provider/model");
+      if (!draft && isSubagentSession && session?.subagentMode === "one-shot") {
+        const error = "该子代理为一次性任务，仅支持只读查看";
+        state.lastError = error;
         emit();
-        return;
+        return { ok: false, error };
       }
       const attachments =
         opts?.attachments && opts.attachments.length > 0
           ? structuredClone(opts.attachments)
           : undefined;
+      const mode = opts?.mode ?? "send";
+      const parsedSlash = parseSlashCommandLine(content);
+      if (!draft && isSubagentSession && parsedSlash) {
+        const error = "子代理会话暂不支持斜杠命令";
+        state.lastError = error;
+        emit();
+        return { ok: false, error };
+      }
+
+      const checkModelConfigured = (): boolean => {
+        const catalog = state.modelCatalogByNode[nodeId];
+        const configuredCount = (catalog ?? []).filter(
+          (m) => m.configured,
+        ).length;
+        if (
+          !isSubagentSession &&
+          configuredCount === 0 &&
+          (catalog !== undefined || !(session?.provider && session?.model))
+        ) {
+          state.lastError = formatUserError("has no provider/model");
+          emit();
+          return false;
+        }
+        return true;
+      };
+
+      if (!parsedSlash && !checkModelConfigured()) {
+        return;
+      }
+
       const serializedText = serializePromptWithAttachments(
         content,
         attachments,
       );
-      const mode = opts?.mode ?? "send";
 
       if (draft) {
         materializingDrafts.add(draft);
-        if (opts?.model && !draft.model) draft.model = opts.model;
-        if (opts?.effort && !draft.effort) draft.effort = opts.effort;
-        if (opts?.permissionPreset)
-          draft.permissionPreset = opts.permissionPreset as PermissionMode;
-        const draftPermissionMode = draft.permissionPreset;
-        const optimisticMsg: MessageItem = {
-          id: `u-${Date.now()}`,
-          seq: nextSeqFor(state.messagesBySession[draft.id] ?? []),
-          role: "user",
-          content,
-          ...(attachments ? { attachments } : {}),
-          timestamp: formatClockTime(Date.now()),
-          createdAt: Date.now(),
-          mode,
-        };
-        const draftMsgs = state.messagesBySession[draft.id] ?? [];
-        draftMsgs.push(optimisticMsg);
-        state.messagesBySession[draft.id] = draftMsgs;
-        draft.status = "running";
-        draft.draftPrefill = undefined;
-        state.lastError = null;
-        emit();
-
-        const rollbackDraft = (): void => {
-          if (state.draftSession === draft) {
-            const list = state.messagesBySession[draft.id];
-            if (list) {
-              const idx = list.findIndex((m) => m.id === optimisticMsg.id);
-              if (idx >= 0) list.splice(idx, 1);
-            }
-          }
-          draft.status = "idle";
-          draft.draftPrefill = content;
-        };
-
         try {
+          let preparedSlashLine: string | undefined;
+          if (parsedSlash) {
+            const targetProvider =
+              draft.provider ??
+              (isAcpProvider(state.activeProvider)
+                ? state.activeProvider
+                : undefined);
+            const draftCwd = effectiveDraftCwd(draft);
+            const cacheKey = slashCommandCacheKeyForSession(
+              draft,
+              state.activeProvider,
+            );
+            let availableCommands = state.commandsBySessionKey?.[cacheKey];
+            if (!availableCommands) {
+              if (api.commands?.list) {
+                const listRes = await safeInvoke(() =>
+                  api.commands?.list({
+                    nodeId,
+                    ...(targetProvider ? { provider: targetProvider } : {}),
+                    ...(draftCwd ? { cwd: draftCwd } : {}),
+                  }),
+                );
+                if (state.draftSession !== draft) return;
+                if (listRes?.ok && Array.isArray(listRes.data?.commands)) {
+                  availableCommands = [...listRes.data.commands];
+                  if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
+                  state.commandsBySessionKey[cacheKey] = availableCommands;
+                }
+              }
+              if (!availableCommands) {
+                availableCommands = FALLBACK_METIS_PLATFORM_COMMANDS;
+              }
+            }
+            const matchedCmd = findSlashCommandDescriptor(
+              availableCommands,
+              parsedSlash.name,
+            );
+            if (!matchedCmd) {
+              const error = `未找到命令 /${parsedSlash.rawName}，可输入 / 查看当前可用命令`;
+              state.lastError = error;
+              emit();
+              return { ok: false, error };
+            }
+            const prepared = prepareSlashCommandSubmission(
+              parsedSlash,
+              matchedCmd,
+              attachments,
+            );
+            if (!prepared.ok) {
+              state.lastError = prepared.error;
+              emit();
+              return { ok: false, error: prepared.error };
+            }
+            const platformCmd = resolvePlatformCommandName(matchedCmd.name);
+            if (
+              platformCmd === "plan" &&
+              (!parsedSlash.args || isPlanOffArg(parsedSlash.args))
+            ) {
+              const nextMode: PermissionMode = parsedSlash.args
+                ? "default"
+                : "plan";
+              const detail = parsedSlash.args
+                ? "已退出计划模式，恢复默认权限模式（default）"
+                : "已切入计划模式（plan）";
+              draft.permissionPreset = nextMode;
+              state.lastError = null;
+              appendOptimisticCommandReceipt(draft.id, {
+                commandName: "plan",
+                commandLine: parsedSlash.line,
+                detail,
+                status: "success",
+                hostLabel: draft.hostName,
+                cwd: draftCwd || draft.cwd,
+              });
+              emit();
+              return { ok: true };
+            }
+            if (platformCmd === "permission") {
+              if (!parsedSlash.args) {
+                const current = draft.permissionPreset ?? "default";
+                const detail = `当前权限模式：${current}（可选：${formatValidPermissionModes()}）`;
+                state.lastError = null;
+                appendOptimisticCommandReceipt(draft.id, {
+                  commandName: "permission",
+                  commandLine: parsedSlash.line,
+                  detail,
+                  status: "success",
+                  hostLabel: draft.hostName,
+                  cwd: draftCwd || draft.cwd,
+                });
+                emit();
+                return { ok: true };
+              }
+              const nextMode = parsePermissionModeArg(parsedSlash.args);
+              if (!nextMode) {
+                const error = `无效的权限模式「${parsedSlash.args}」，可选值：${formatValidPermissionModes()}`;
+                state.lastError = error;
+                emit();
+                return { ok: false, error };
+              }
+              draft.permissionPreset = nextMode;
+              state.lastError = null;
+              appendOptimisticCommandReceipt(draft.id, {
+                commandName: "permission",
+                commandLine: parsedSlash.line,
+                detail: `权限模式已切换为 ${nextMode}`,
+                status: "success",
+                hostLabel: draft.hostName,
+                cwd: draftCwd || draft.cwd,
+              });
+              emit();
+              return { ok: true };
+            }
+            if (platformCmd === "compact") {
+              const error = "当前尚无会话内容可压缩";
+              state.lastError = error;
+              emit();
+              return { ok: false, error };
+            }
+            if (platformCmd === "status") {
+              const detail = formatSessionStatusSummary(
+                draft,
+                state.activeProvider,
+              );
+              state.lastError = null;
+              appendOptimisticCommandReceipt(draft.id, {
+                commandName: "status",
+                commandLine: parsedSlash.line,
+                detail,
+                status: "success",
+                hostLabel: draft.hostName,
+                cwd: draftCwd || draft.cwd,
+              });
+              emit();
+              return { ok: true };
+            }
+            if (platformCmd === "model") {
+              if (!parsedSlash.args) {
+                const detail = formatSessionCurrentModel(
+                  draft,
+                  state.activeProvider,
+                );
+                state.lastError = null;
+                appendOptimisticCommandReceipt(draft.id, {
+                  commandName: "model",
+                  commandLine: parsedSlash.line,
+                  detail,
+                  status: "success",
+                  hostLabel: draft.hostName,
+                  cwd: draftCwd || draft.cwd,
+                });
+                emit();
+                return { ok: true };
+              }
+              const draftProvider = draft.provider ?? state.activeProvider;
+              const draftIsAcp = isAcpProvider(draftProvider);
+              const parsedModel = parseModelCommandArgs(parsedSlash.args, {
+                isAcp: draftIsAcp,
+                ...(draftIsAcp && draftProvider ? { engineId: draftProvider } : {}),
+              });
+              if (!parsedModel) {
+                const error = "用法：/model [provider/]model [effort]";
+                state.lastError = error;
+                emit();
+                return { ok: false, error };
+              }
+              if (parsedModel.provider) draft.provider = parsedModel.provider;
+              if (parsedModel.model) draft.model = parsedModel.model;
+              if (parsedModel.effort) draft.effort = parsedModel.effort;
+              const effectiveProvider = draft.provider ?? state.activeProvider;
+              const modelLabel = draft.model
+                ? effectiveProvider && !isAcpProvider(effectiveProvider)
+                  ? `${effectiveProvider}/${draft.model}`
+                  : draft.model
+                : "当前模型";
+              const effortText = parsedModel.effort
+                ? `（推理强度：${parsedModel.effort}）`
+                : "";
+              state.lastError = null;
+              appendOptimisticCommandReceipt(draft.id, {
+                commandName: "model",
+                commandLine: parsedSlash.line,
+                detail: `已切换草稿模型为 ${modelLabel}${effortText}`,
+                status: "success",
+                hostLabel: draft.hostName,
+                cwd: draftCwd || draft.cwd,
+              });
+              emit();
+              if (parsedModel.provider) {
+                onRefreshCommands?.(draft);
+              }
+              return { ok: true };
+            }
+            if (!checkModelConfigured()) {
+              return { ok: false, error: state.lastError ?? "请先配置模型" };
+            }
+            preparedSlashLine = prepared.line;
+          }
+
+          if (opts?.model && !draft.model) draft.model = opts.model;
+          if (opts?.effort && !draft.effort) draft.effort = opts.effort;
+          if (opts?.permissionPreset)
+            draft.permissionPreset = opts.permissionPreset as PermissionMode;
+          const draftPermissionMode = draft.permissionPreset;
+          const optimisticMsg: MessageItem | null = preparedSlashLine
+            ? null
+            : {
+                id: `u-${Date.now()}`,
+                seq: nextSeqFor(state.messagesBySession[draft.id] ?? []),
+                role: "user",
+                content,
+                ...(attachments ? { attachments } : {}),
+                timestamp: formatClockTime(Date.now()),
+                createdAt: Date.now(),
+                mode,
+              };
+          if (optimisticMsg) {
+            const draftMsgs = state.messagesBySession[draft.id] ?? [];
+            draftMsgs.push(optimisticMsg);
+            state.messagesBySession[draft.id] = draftMsgs;
+            draft.status = "running";
+          }
+          draft.draftPrefill = undefined;
+          state.lastError = null;
+          emit();
+
+          const rollbackDraft = (): void => {
+            if (state.draftSession === draft && optimisticMsg) {
+              const list = state.messagesBySession[draft.id];
+              if (list) {
+                const idx = list.findIndex((m) => m.id === optimisticMsg.id);
+                if (idx >= 0) list.splice(idx, 1);
+              }
+            }
+            draft.status = "idle";
+            draft.draftPrefill = content;
+          };
           let worktreeResult:
             | {
                 readonly worktreePath: string;
@@ -1253,7 +1689,7 @@ export function createElectronSessionActions(
             if (!created?.ok || !newAcpId) {
               rollbackDraft();
               recordError(created, "启动外部引擎会话失败");
-              return;
+              return { ok: false, error: state.lastError ?? "启动外部引擎会话失败" };
             }
 
             if (draftPermissionMode) {
@@ -1267,7 +1703,7 @@ export function createElectronSessionActions(
               if (permissionRes && !permissionRes.ok) {
                 rollbackDraft();
                 recordError(permissionRes, "设置权限模式失败");
-                return;
+                return { ok: false, error: state.lastError ?? "设置权限模式失败" };
               }
             }
 
@@ -1305,7 +1741,15 @@ export function createElectronSessionActions(
               workspaceId: prevWorkspaceId,
               ...rest
             } = draft;
-            const optimisticTitle = buildOptimisticSessionTitle(content);
+            const titleSeed =
+              parsedSlash &&
+              resolvePlatformCommandName(parsedSlash.name) === "plan" &&
+              parsedSlash.args
+                ? parsedSlash.args
+                : content;
+            const optimisticTitle = preparedSlashLine
+              ? undefined
+              : buildOptimisticSessionTitle(titleSeed);
             const initialTitle =
               (!rest.title || rest.title === DEFAULT_SESSION_TITLE) &&
               optimisticTitle
@@ -1361,7 +1805,7 @@ export function createElectronSessionActions(
               cwdExists: true,
               updatedLabel: "刚刚",
               updatedAtMs: Date.now(),
-              status: "running",
+              status: preparedSlashLine ? "idle" : "running",
             };
             const existingIdx = state.sessions.findIndex(
               (s) => s.id === newAcpId,
@@ -1374,8 +1818,11 @@ export function createElectronSessionActions(
             else state.sessions.unshift(realSession);
             const wasActiveDraft = state.draftSession === draft;
             const draftMsgsForAcp = wasActiveDraft
-              ? (state.messagesBySession[draft.id] ?? [optimisticMsg])
-              : [optimisticMsg];
+              ? (state.messagesBySession[draft.id] ??
+                (optimisticMsg ? [optimisticMsg] : []))
+              : optimisticMsg
+                ? [optimisticMsg]
+                : [];
             state.messagesBySession[newAcpId] = draftMsgsForAcp;
             if (wasActiveDraft) {
               delete state.messagesBySession[draft.id];
@@ -1391,8 +1838,24 @@ export function createElectronSessionActions(
               };
             }
             emit();
+            onRefreshCommands?.(realSession);
             if (worktreeResult && !worktreeResult.createdNew) {
               onGitRefresh?.(nodeId, worktreeResult.worktreePath, newAcpId);
+            }
+
+            if (preparedSlashLine && parsedSlash) {
+              const liveSession =
+                state.sessions.find((s) => s.id === newAcpId) ?? realSession;
+              return await executeSlashCommandOnSession({
+                nodeId,
+                sessionId: newAcpId,
+                session: liveSession,
+                parsed: parsedSlash,
+                rawContent: content,
+                effectiveLine: preparedSlashLine,
+                attachments,
+                mode,
+              });
             }
 
             const promptRes = await safeInvoke(() =>
@@ -1405,7 +1868,7 @@ export function createElectronSessionActions(
             );
             if (!promptRes?.ok) {
               const curMsgs = state.messagesBySession[newAcpId];
-              if (curMsgs) {
+              if (curMsgs && optimisticMsg) {
                 state.messagesBySession[newAcpId] = curMsgs.filter(
                   (m) => m.id !== optimisticMsg.id,
                 );
@@ -1445,7 +1908,7 @@ export function createElectronSessionActions(
           if (!createdRes?.ok || !realSessionId) {
             rollbackDraft();
             recordError(createdRes, "创建会话失败");
-            return;
+            return { ok: false, error: state.lastError ?? "创建会话失败" };
           }
 
           if (draft.provider && draft.model) {
@@ -1471,23 +1934,25 @@ export function createElectronSessionActions(
             if (permissionRes && !permissionRes.ok) {
               rollbackDraft();
               recordError(permissionRes, "设置权限模式失败");
-              return;
+              return { ok: false, error: state.lastError ?? "设置权限模式失败" };
             }
           }
 
-          const req = {
-            nodeId,
-            sessionId: realSessionId,
-            text: serializedText,
-            attachments: undefined,
-          };
-          const sendRes = await safeInvoke(() =>
-            mode === "steer"
-              ? api.chat?.steer(req)
-              : mode === "queue"
-                ? api.chat?.queue(req)
-                : api.chat?.send(req),
-          );
+          const sendRes = preparedSlashLine
+            ? undefined
+            : await safeInvoke(() => {
+                const req = {
+                  nodeId,
+                  sessionId: realSessionId,
+                  text: serializedText,
+                  attachments: undefined,
+                };
+                return mode === "steer"
+                  ? api.chat?.steer(req)
+                  : mode === "queue"
+                    ? api.chat?.queue(req)
+                    : api.chat?.send(req);
+              });
 
           const {
             isDraft: _dropDraft,
@@ -1496,9 +1961,10 @@ export function createElectronSessionActions(
             workspaceId: prevWorkspaceId,
             ...rest
           } = draft;
-          const optimisticTitle = sendRes?.ok
-            ? buildOptimisticSessionTitle(content)
-            : undefined;
+          const optimisticTitle =
+            !preparedSlashLine && sendRes?.ok
+              ? buildOptimisticSessionTitle(content)
+              : undefined;
           const initialTitle =
             (!rest.title || rest.title === DEFAULT_SESSION_TITLE) &&
             optimisticTitle
@@ -1550,8 +2016,10 @@ export function createElectronSessionActions(
             cwdExists: true,
             updatedLabel: "刚刚",
             updatedAtMs: Date.now(),
-            status: sendRes?.ok ? "running" : "idle",
-            ...(!sendRes?.ok ? { draftPrefill: content } : {}),
+            status: !preparedSlashLine && sendRes?.ok ? "running" : "idle",
+            ...(!preparedSlashLine && !sendRes?.ok
+              ? { draftPrefill: content }
+              : {}),
           };
           const existingIdx = state.sessions.findIndex(
             (s) => s.id === realSessionId,
@@ -1566,15 +2034,19 @@ export function createElectronSessionActions(
           const wasActiveDraft = state.draftSession === draft;
           const prevMsgs = wasActiveDraft
             ? (state.messagesBySession[draft.id] ?? [])
-            : [optimisticMsg];
-          if (sendRes?.ok) {
+            : optimisticMsg
+              ? [optimisticMsg]
+              : [];
+          if (preparedSlashLine) {
+            state.messagesBySession[realSessionId] = prevMsgs;
+          } else if (sendRes?.ok) {
             abortingSessions?.delete(realSessionId);
             optimisticRunningUntil?.set(realSessionId, Date.now() + 8_000);
             state.messagesBySession[realSessionId] = prevMsgs;
           } else {
-            state.messagesBySession[realSessionId] = prevMsgs.filter(
-              (m) => m.id !== optimisticMsg.id,
-            );
+            state.messagesBySession[realSessionId] = optimisticMsg
+              ? prevMsgs.filter((m) => m.id !== optimisticMsg.id)
+              : prevMsgs;
             state.lastError = sendRes?.error?.trim()
               ? formatUserError(sendRes.error)
               : "发送消息失败";
@@ -1593,8 +2065,30 @@ export function createElectronSessionActions(
             };
           }
           emit();
+          onRefreshCommands?.(realSession);
           if (worktreeResult && !worktreeResult.createdNew) {
             onGitRefresh?.(nodeId, worktreeResult.worktreePath, realSessionId);
+          }
+          if (preparedSlashLine && parsedSlash) {
+            const liveSession =
+              state.sessions.find((s) => s.id === realSessionId) ?? realSession;
+            const cmdRes = await executeSlashCommandOnSession({
+              nodeId,
+              sessionId: realSessionId,
+              session: liveSession,
+              parsed: parsedSlash,
+              rawContent: content,
+              effectiveLine: preparedSlashLine,
+              attachments,
+              mode,
+            });
+            // `dispatched` already calls `followActive`; ensure `executed` commands
+            // on a newly materialized active DSH draft also subscribe to the stream.
+            if (wasActiveDraft && liveSession.status !== "running") {
+              void followActive(nodeId, realSessionId);
+            }
+            void hydrateAndSync(nodeId);
+            return cmdRes;
           }
           if (wasActiveDraft) void followActive(nodeId, realSessionId);
           void hydrateAndSync(nodeId);
@@ -1602,6 +2096,55 @@ export function createElectronSessionActions(
         } finally {
           materializingDrafts.delete(draft);
         }
+      }
+
+      if (parsedSlash) {
+        let knownCommands = state.commandsBySessionKey?.[sessionId];
+        if (
+          attachments &&
+          attachments.length > 0 &&
+          !resolvePlatformCommandName(parsedSlash.name) &&
+          !knownCommands &&
+          api.commands?.list
+        ) {
+          const listRes = await safeInvoke(() =>
+            api.commands?.list({
+              nodeId,
+              sessionId,
+              ...(session?.provider ? { provider: session.provider } : {}),
+              ...(session?.cwd?.trim() ? { cwd: session.cwd.trim() } : {}),
+            }),
+          );
+          if (listRes?.ok && Array.isArray(listRes.data?.commands)) {
+            knownCommands = [...listRes.data.commands];
+            if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
+            state.commandsBySessionKey[sessionId] = knownCommands;
+          }
+        }
+        const descriptor = findSlashCommandDescriptor(
+          knownCommands ?? FALLBACK_METIS_PLATFORM_COMMANDS,
+          parsedSlash.name,
+        );
+        const prepared = prepareSlashCommandSubmission(
+          parsedSlash,
+          descriptor,
+          attachments,
+        );
+        if (!prepared.ok) {
+          state.lastError = prepared.error;
+          emit();
+          return { ok: false, error: prepared.error };
+        }
+        return await executeSlashCommandOnSession({
+          nodeId,
+          sessionId,
+          session,
+          parsed: parsedSlash,
+          rawContent: content,
+          effectiveLine: prepared.line,
+          attachments,
+          mode,
+        });
       }
 
       abortingSessions?.delete(sessionId);

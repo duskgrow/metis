@@ -1,0 +1,918 @@
+import {
+  DEFAULT_HOST_RUNTIME_CAPABILITIES,
+  METIS_RUNTIME_ROUTES,
+  parseHostEngineProtocol,
+  parseHostPermissionMode,
+  parseHostPromptDeliveryMode,
+  parseHostSessionState,
+  type HostCreateSessionRequest,
+  type HostCreateSessionResponse,
+  type HostEngineProtocol,
+  type HostEnginesListResponse,
+  type HostRuntimeCapabilities,
+  type HostRuntimeEngineDescriptor,
+  type HostSessionArchiveRequest,
+  type HostSessionCancelRequest,
+  type HostSessionCancelResponse,
+  type HostSessionConfigRequest,
+  type HostSessionConfigResponse,
+  type HostSessionDeleteRequest,
+  type HostSessionEventsQuery,
+  type HostSessionEventsResponse,
+  type HostSessionMutationResponse,
+  type HostSessionOrigin,
+  type HostSessionPromptRequest,
+  type HostSessionPromptResponse,
+  type HostSessionRestoreRequest,
+  type HostSessionSubagentMode,
+  type HostSessionSummary,
+  type HostSessionsListResponse,
+  type HostSetPermissionModeRequest,
+  type HostSetPermissionModeResponse,
+  type MetisPermissionRequestOption,
+  type MetisSessionEvent,
+  type MetisSessionEventBase,
+  type SlashCommandDescriptor,
+  type SlashCommandExecuteRequest,
+  type SlashCommandExecuteResult,
+  type SlashCommandExecutionKind,
+  type SlashCommandListQuery,
+  type SlashCommandListResponse,
+  type SlashCommandOutcome,
+  type SlashCommandSource,
+  type SlashCommandStatePatch,
+} from '@metis/protocol'
+
+export interface RuntimeJsonTransport {
+  fetchJson(path: string, init?: RequestInit): Promise<unknown>
+}
+
+export interface MetisRuntimeClient {
+  listEngines(): Promise<HostEnginesListResponse>
+  listCommands(query?: SlashCommandListQuery): Promise<SlashCommandListResponse>
+  executeCommand(req: SlashCommandExecuteRequest): Promise<SlashCommandExecuteResult>
+  listSessions(): Promise<HostSessionsListResponse>
+  createSession(req?: HostCreateSessionRequest): Promise<HostCreateSessionResponse>
+  sendPrompt(req: HostSessionPromptRequest): Promise<HostSessionPromptResponse>
+  cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse>
+  setSessionConfig(req: HostSessionConfigRequest): Promise<HostSessionConfigResponse>
+  setPermissionMode(req: HostSetPermissionModeRequest): Promise<HostSetPermissionModeResponse>
+  archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse>
+  restoreSession(req: HostSessionRestoreRequest): Promise<HostSessionMutationResponse>
+  deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse>
+  getSessionEvents(query: HostSessionEventsQuery): Promise<HostSessionEventsResponse>
+}
+
+const SLASH_COMMAND_SOURCES: ReadonlySet<string> = new Set<SlashCommandSource>([
+  'metis',
+  'engine',
+  'skill',
+])
+
+const SLASH_COMMAND_EXECUTION_KINDS: ReadonlySet<string> = new Set<SlashCommandExecutionKind>([
+  'action',
+  'prompt',
+])
+
+const SLASH_COMMAND_OUTCOMES: ReadonlySet<string> = new Set<SlashCommandOutcome>([
+  'executed',
+  'dispatched',
+  'unmatched',
+  'error',
+])
+
+const SESSION_ORIGINS: ReadonlySet<string> = new Set<HostSessionOrigin>(['user', 'subagent'])
+
+const SESSION_SUBAGENT_MODES: ReadonlySet<string> = new Set<HostSessionSubagentMode>([
+  'one-shot',
+  'continuable',
+  'external',
+  'unknown',
+])
+
+const TOOL_CALL_STATUSES: ReadonlySet<string> = new Set(['running', 'done', 'error'])
+
+const PERMISSION_RISKS: ReadonlySet<string> = new Set(['low', 'medium', 'high'])
+
+const COMMAND_RECEIPT_STATUSES: ReadonlySet<string> = new Set(['running', 'success', 'error'])
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function nonNegativeInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined
+  return Math.floor(value)
+}
+
+function normalizeCommandName(value: unknown): string | undefined {
+  const raw = nonEmptyString(value)
+  if (!raw) return undefined
+  const stripped = raw.replace(/^\/+/, '').trim()
+  return stripped.length > 0 ? stripped : undefined
+}
+
+function requireSessionId(sessionId: unknown, operation: string): string {
+  const normalized = nonEmptyString(sessionId)
+  if (!normalized) {
+    throw new Error(`metis-client: ${operation} requires a non-empty sessionId`)
+  }
+  return normalized
+}
+
+function assertNotErrorResponse(raw: unknown, operation: string): void {
+  if (isRecord(raw) && raw.ok === false) {
+    const detail = nonEmptyString(raw.error) ?? nonEmptyString(raw.message)
+    throw new Error(
+      detail
+        ? `metis-client: ${operation} failed: ${detail}`
+        : `metis-client: ${operation} failed`,
+    )
+  }
+}
+
+function jsonPostInit(body: unknown): RequestInit {
+  return {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }
+}
+
+function normalizeCapabilities(raw: unknown): HostRuntimeCapabilities {
+  if (!isRecord(raw)) return { ...DEFAULT_HOST_RUNTIME_CAPABILITIES }
+  return {
+    supportsQueue: Boolean(raw.supportsQueue),
+    supportsSteer: Boolean(raw.supportsSteer),
+    supportsFork: Boolean(raw.supportsFork),
+    supportsDelete: Boolean(raw.supportsDelete),
+    supportsResume: Boolean(raw.supportsResume),
+    supportsQuestions: Boolean(raw.supportsQuestions),
+    supportsPermissionModes: Boolean(raw.supportsPermissionModes),
+    supportsTurnDiff: Boolean(raw.supportsTurnDiff),
+    supportsSubagentCancel: Boolean(raw.supportsSubagentCancel),
+    supportsCompact: Boolean(raw.supportsCompact),
+  }
+}
+
+function normalizeEngineDescriptor(value: unknown): HostRuntimeEngineDescriptor | undefined {
+  if (!isRecord(value)) return undefined
+  const engineId = nonEmptyString(value.engineId)
+  if (!engineId) return undefined
+  const displayName = nonEmptyString(value.displayName) ?? engineId
+  const protocol = parseHostEngineProtocol(value.protocol) ?? 'dsh'
+  const available = typeof value.available === 'boolean' ? value.available : true
+  return {
+    engineId,
+    displayName,
+    protocol,
+    available,
+    capabilities: normalizeCapabilities(value.capabilities),
+  }
+}
+
+function normalizeEnginesListResponse(raw: unknown): HostEnginesListResponse {
+  if (!isRecord(raw) || !Array.isArray(raw.engines)) {
+    return { engines: [] }
+  }
+  const engines: HostRuntimeEngineDescriptor[] = []
+  for (const item of raw.engines) {
+    const descriptor = normalizeEngineDescriptor(item)
+    if (descriptor) engines.push(descriptor)
+  }
+  return { engines }
+}
+
+function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined {
+  if (!isRecord(value)) return undefined
+  const sessionId = nonEmptyString(value.sessionId)
+  if (!sessionId) return undefined
+
+  const protocol = parseHostEngineProtocol(value.protocol) ?? 'dsh'
+  const provider = nonEmptyString(value.provider)
+  const engineId = nonEmptyString(value.engineId) ?? provider ?? protocol
+  const cwd = typeof value.cwd === 'string' ? value.cwd : ''
+  const title = nonEmptyString(value.title)
+  const state = parseHostSessionState(value.state) ?? (value.archived === true ? 'archived' : 'idle')
+  const archived = typeof value.archived === 'boolean' ? value.archived : state === 'archived'
+  const createdAtMs = finiteNumber(value.createdAtMs)
+  const lastActivityMs = finiteNumber(value.lastActivityMs)
+  const model = nonEmptyString(value.model)
+  const effort = nonEmptyString(value.effort)
+  const permissionMode = parseHostPermissionMode(value.permissionMode)
+  const origin =
+    typeof value.origin === 'string' && SESSION_ORIGINS.has(value.origin)
+      ? (value.origin as HostSessionOrigin)
+      : undefined
+  const parentSessionId = nonEmptyString(value.parentSessionId)
+  const subagentMode =
+    typeof value.subagentMode === 'string' && SESSION_SUBAGENT_MODES.has(value.subagentMode)
+      ? (value.subagentMode as HostSessionSubagentMode)
+      : undefined
+
+  return {
+    sessionId,
+    engineId,
+    protocol,
+    cwd,
+    ...(title !== undefined ? { title } : {}),
+    state,
+    archived,
+    ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+    ...(lastActivityMs !== undefined ? { lastActivityMs } : {}),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(permissionMode !== undefined ? { permissionMode } : {}),
+    ...(origin !== undefined ? { origin } : {}),
+    ...(parentSessionId !== undefined ? { parentSessionId } : {}),
+    ...(subagentMode !== undefined ? { subagentMode } : {}),
+    capabilities: normalizeCapabilities(value.capabilities),
+  }
+}
+
+function normalizeSessionsListResponse(raw: unknown): HostSessionsListResponse {
+  if (!isRecord(raw) || !Array.isArray(raw.sessions)) {
+    return { sessions: [] }
+  }
+  const sessions: HostSessionSummary[] = []
+  for (const item of raw.sessions) {
+    const summary = normalizeSessionSummary(item)
+    if (summary) sessions.push(summary)
+  }
+  return { sessions }
+}
+
+function normalizeSlashCommandDescriptor(value: unknown): SlashCommandDescriptor | undefined {
+  if (!isRecord(value)) return undefined
+  const name = normalizeCommandName(value.name)
+  if (!name) return undefined
+
+  const description = typeof value.description === 'string' ? value.description : ''
+  const source: SlashCommandSource =
+    typeof value.source === 'string' && SLASH_COMMAND_SOURCES.has(value.source)
+      ? (value.source as SlashCommandSource)
+      : 'engine'
+  const executionKind: SlashCommandExecutionKind =
+    typeof value.executionKind === 'string' && SLASH_COMMAND_EXECUTION_KINDS.has(value.executionKind)
+      ? (value.executionKind as SlashCommandExecutionKind)
+      : 'prompt'
+
+  let aliases: string[] | undefined
+  if (Array.isArray(value.aliases)) {
+    const seen = new Set<string>()
+    const normalized: string[] = []
+    for (const item of value.aliases) {
+      const alias = normalizeCommandName(item)
+      if (!alias || seen.has(alias)) continue
+      seen.add(alias)
+      normalized.push(alias)
+    }
+    if (normalized.length > 0) {
+      aliases = normalized
+    }
+  }
+
+  const inputHint = nonEmptyString(value.inputHint)
+  const acceptsAttachments =
+    typeof value.acceptsAttachments === 'boolean' ? value.acceptsAttachments : undefined
+
+  return {
+    name,
+    description,
+    source,
+    ...(aliases ? { aliases } : {}),
+    ...(inputHint !== undefined ? { inputHint } : {}),
+    ...(acceptsAttachments !== undefined ? { acceptsAttachments } : {}),
+    executionKind,
+  }
+}
+
+function normalizeSlashCommandList(raw: unknown): SlashCommandDescriptor[] {
+  if (!Array.isArray(raw)) return []
+  const commands: SlashCommandDescriptor[] = []
+  for (const item of raw) {
+    const descriptor = normalizeSlashCommandDescriptor(item)
+    if (descriptor) commands.push(descriptor)
+  }
+  return commands
+}
+
+function normalizeSlashCommandListResponse(raw: unknown): SlashCommandListResponse {
+  if (!isRecord(raw)) {
+    return { commands: [] }
+  }
+  return { commands: normalizeSlashCommandList(raw.commands) }
+}
+
+function normalizeStatePatch(raw: unknown): SlashCommandStatePatch | undefined {
+  if (!isRecord(raw)) return undefined
+  const permissionMode = parseHostPermissionMode(raw.permissionMode)
+  const provider = nonEmptyString(raw.provider)
+  const model = nonEmptyString(raw.model)
+  const reasoningEffort = nonEmptyString(raw.reasoningEffort)
+  if (
+    permissionMode === undefined &&
+    provider === undefined &&
+    model === undefined &&
+    reasoningEffort === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(permissionMode !== undefined ? { permissionMode } : {}),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+  }
+}
+
+function normalizeSlashCommandExecuteResult(raw: unknown): SlashCommandExecuteResult {
+  if (!isRecord(raw)) {
+    return {
+      outcome: 'error',
+      message: 'Invalid slash command execution response',
+    }
+  }
+
+  const outcome: SlashCommandOutcome =
+    typeof raw.outcome === 'string' && SLASH_COMMAND_OUTCOMES.has(raw.outcome)
+      ? (raw.outcome as SlashCommandOutcome)
+      : 'error'
+  const commandName = normalizeCommandName(raw.commandName)
+  const message =
+    typeof raw.message === 'string'
+      ? raw.message
+      : outcome === 'error' && typeof raw.error === 'string'
+        ? raw.error
+        : undefined
+  const statePatch = normalizeStatePatch(raw.statePatch)
+
+  return {
+    outcome,
+    ...(commandName !== undefined ? { commandName } : {}),
+    ...(message !== undefined ? { message } : {}),
+    ...(statePatch !== undefined ? { statePatch } : {}),
+  }
+}
+
+function normalizePermissionOptions(raw: unknown): MetisPermissionRequestOption[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const options: MetisPermissionRequestOption[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    const optionId = nonEmptyString(item.optionId)
+    const label = nonEmptyString(item.label)
+    if (!optionId || !label) continue
+    const kind = nonEmptyString(item.kind)
+    options.push({
+      optionId,
+      label,
+      ...(kind !== undefined ? { kind } : {}),
+    })
+  }
+  return options.length > 0 ? options : undefined
+}
+
+function normalizeMetisSessionEvent(
+  raw: unknown,
+  fallbackSessionId: string,
+  fallbackProtocol: HostEngineProtocol,
+): MetisSessionEvent | undefined {
+  if (!isRecord(raw)) return undefined
+  const seq = nonNegativeInt(raw.seq)
+  if (seq === undefined) return undefined
+  const kind = nonEmptyString(raw.kind)
+  if (!kind) return undefined
+
+  const base: MetisSessionEventBase = {
+    seq,
+    sessionId: nonEmptyString(raw.sessionId) ?? fallbackSessionId,
+    protocol: parseHostEngineProtocol(raw.protocol) ?? fallbackProtocol,
+    timestampMs: finiteNumber(raw.timestampMs) ?? 0,
+  }
+
+  switch (kind) {
+    case 'user_message': {
+      if (typeof raw.text !== 'string') return undefined
+      const id = nonEmptyString(raw.id)
+      const mode = parseHostPromptDeliveryMode(raw.mode)
+      return {
+        ...base,
+        kind: 'user_message',
+        ...(id !== undefined ? { id } : {}),
+        text: raw.text,
+        ...(mode !== undefined ? { mode } : {}),
+      }
+    }
+    case 'assistant_delta': {
+      if (typeof raw.text !== 'string') return undefined
+      const messageId = nonEmptyString(raw.messageId)
+      return {
+        ...base,
+        kind: 'assistant_delta',
+        ...(messageId !== undefined ? { messageId } : {}),
+        text: raw.text,
+      }
+    }
+    case 'assistant_message': {
+      if (typeof raw.text !== 'string') return undefined
+      const id = nonEmptyString(raw.id)
+      const thinking = typeof raw.thinking === 'string' ? raw.thinking : undefined
+      const reasoningTokens = finiteNumber(raw.reasoningTokens)
+      const turnNumber = finiteNumber(raw.turnNumber)
+      return {
+        ...base,
+        kind: 'assistant_message',
+        ...(id !== undefined ? { id } : {}),
+        text: raw.text,
+        ...(thinking !== undefined ? { thinking } : {}),
+        ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+        ...(turnNumber !== undefined ? { turnNumber } : {}),
+      }
+    }
+    case 'thinking_delta': {
+      if (typeof raw.text !== 'string') return undefined
+      const messageId = nonEmptyString(raw.messageId)
+      return {
+        ...base,
+        kind: 'thinking_delta',
+        ...(messageId !== undefined ? { messageId } : {}),
+        text: raw.text,
+      }
+    }
+    case 'tool_call': {
+      const callId = nonEmptyString(raw.callId)
+      const name = nonEmptyString(raw.name)
+      if (!callId || !name) return undefined
+      const status =
+        typeof raw.status === 'string' && TOOL_CALL_STATUSES.has(raw.status)
+          ? (raw.status as 'running' | 'done' | 'error')
+          : 'running'
+      const summary = typeof raw.summary === 'string' ? raw.summary : undefined
+      const inputPreview = typeof raw.inputPreview === 'string' ? raw.inputPreview : undefined
+      const outputPreview = typeof raw.outputPreview === 'string' ? raw.outputPreview : undefined
+      const durationMs = finiteNumber(raw.durationMs)
+      const exitCode = finiteNumber(raw.exitCode)
+      const isSubagent = typeof raw.isSubagent === 'boolean' ? raw.isSubagent : undefined
+      const childSessionId = nonEmptyString(raw.childSessionId)
+      return {
+        ...base,
+        kind: 'tool_call',
+        callId,
+        name,
+        ...(summary !== undefined ? { summary } : {}),
+        status,
+        ...(inputPreview !== undefined ? { inputPreview } : {}),
+        ...(outputPreview !== undefined ? { outputPreview } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(isSubagent !== undefined ? { isSubagent } : {}),
+        ...(childSessionId !== undefined ? { childSessionId } : {}),
+      }
+    }
+    case 'permission_request': {
+      const requestId = nonEmptyString(raw.requestId)
+      if (!requestId) return undefined
+      const toolName = nonEmptyString(raw.toolName)
+      const title = nonEmptyString(raw.title)
+      const command = typeof raw.command === 'string' ? raw.command : undefined
+      const risk =
+        typeof raw.risk === 'string' && PERMISSION_RISKS.has(raw.risk)
+          ? (raw.risk as 'low' | 'medium' | 'high')
+          : undefined
+      const options = normalizePermissionOptions(raw.options)
+      return {
+        ...base,
+        kind: 'permission_request',
+        requestId,
+        ...(toolName !== undefined ? { toolName } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(command !== undefined ? { command } : {}),
+        ...(risk !== undefined ? { risk } : {}),
+        ...(options !== undefined ? { options } : {}),
+      }
+    }
+    case 'permission_resolved': {
+      const requestId = nonEmptyString(raw.requestId)
+      const decision = nonEmptyString(raw.decision)
+      if (!requestId || !decision) return undefined
+      const note = typeof raw.note === 'string' ? raw.note : undefined
+      return {
+        ...base,
+        kind: 'permission_resolved',
+        requestId,
+        decision,
+        ...(note !== undefined ? { note } : {}),
+      }
+    }
+    case 'command_receipt': {
+      const name = normalizeCommandName(raw.name)
+      if (!name) return undefined
+      const commandId = nonEmptyString(raw.commandId)
+      const args = typeof raw.args === 'string' ? raw.args : undefined
+      const status =
+        typeof raw.status === 'string' && COMMAND_RECEIPT_STATUSES.has(raw.status)
+          ? (raw.status as 'running' | 'success' | 'error')
+          : 'success'
+      const text = typeof raw.text === 'string' ? raw.text : undefined
+      return {
+        ...base,
+        kind: 'command_receipt',
+        ...(commandId !== undefined ? { commandId } : {}),
+        name,
+        ...(args !== undefined ? { args } : {}),
+        status,
+        ...(text !== undefined ? { text } : {}),
+      }
+    }
+    case 'available_commands': {
+      return {
+        ...base,
+        kind: 'available_commands',
+        commands: normalizeSlashCommandList(raw.commands),
+      }
+    }
+    case 'state_change': {
+      const state = parseHostSessionState(raw.state)
+      const permissionMode = parseHostPermissionMode(raw.permissionMode)
+      const model = nonEmptyString(raw.model)
+      const effort = nonEmptyString(raw.effort)
+      const title = nonEmptyString(raw.title)
+      return {
+        ...base,
+        kind: 'state_change',
+        ...(state !== undefined ? { state } : {}),
+        ...(permissionMode !== undefined ? { permissionMode } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(effort !== undefined ? { effort } : {}),
+        ...(title !== undefined ? { title } : {}),
+      }
+    }
+    case 'usage': {
+      const contextUsedTokens = finiteNumber(raw.contextUsedTokens)
+      const contextWindowTokens = finiteNumber(raw.contextWindowTokens)
+      const inputTokens = finiteNumber(raw.inputTokens)
+      const outputTokens = finiteNumber(raw.outputTokens)
+      return {
+        ...base,
+        kind: 'usage',
+        ...(contextUsedTokens !== undefined ? { contextUsedTokens } : {}),
+        ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+        ...(inputTokens !== undefined ? { inputTokens } : {}),
+        ...(outputTokens !== undefined ? { outputTokens } : {}),
+      }
+    }
+    case 'turn_complete': {
+      const stopReason = nonEmptyString(raw.stopReason)
+      const error = typeof raw.error === 'string' ? raw.error : undefined
+      return {
+        ...base,
+        kind: 'turn_complete',
+        ...(stopReason !== undefined ? { stopReason } : {}),
+        ...(error !== undefined ? { error } : {}),
+      }
+    }
+    case 'system_notice': {
+      const label = nonEmptyString(raw.label)
+      if (!label || typeof raw.detail !== 'string') return undefined
+      const form = nonEmptyString(raw.form)
+      return {
+        ...base,
+        kind: 'system_notice',
+        label,
+        detail: raw.detail,
+        ...(form !== undefined ? { form } : {}),
+      }
+    }
+    default:
+      return undefined
+  }
+}
+
+function normalizeSessionEventsResponse(
+  raw: unknown,
+  query: HostSessionEventsQuery,
+): HostSessionEventsResponse {
+  assertNotErrorResponse(raw, 'getSessionEvents')
+  const requestedSessionId = requireSessionId(query.sessionId, 'getSessionEvents')
+  if (!isRecord(raw)) {
+    return {
+      sessionId: requestedSessionId,
+      protocol: 'dsh',
+      events: [],
+      lastSeq: nonNegativeInt(query.sinceSeq) ?? 0,
+      hasMore: false,
+    }
+  }
+
+  const sessionId = nonEmptyString(raw.sessionId) ?? requestedSessionId
+  const protocol = parseHostEngineProtocol(raw.protocol) ?? 'dsh'
+  const events: MetisSessionEvent[] = []
+  let maxEventSeq = 0
+  if (Array.isArray(raw.events)) {
+    for (const item of raw.events) {
+      const normalized = normalizeMetisSessionEvent(item, sessionId, protocol)
+      if (!normalized) continue
+      events.push(normalized)
+      if (normalized.seq > maxEventSeq) maxEventSeq = normalized.seq
+    }
+  }
+
+  const truncated = typeof raw.truncated === 'boolean' ? raw.truncated : undefined
+  const fallbackSeq = truncated === true ? maxEventSeq : Math.max(nonNegativeInt(query.sinceSeq) ?? 0, maxEventSeq)
+  const lastSeq = nonNegativeInt(raw.lastSeq) ?? fallbackSeq
+  const hasMore = Boolean(raw.hasMore)
+  const state = parseHostSessionState(raw.state)
+  const permissionMode = parseHostPermissionMode(raw.permissionMode)
+  const model = nonEmptyString(raw.model)
+  const effort = nonEmptyString(raw.effort)
+  const title = nonEmptyString(raw.title)
+  const availableCommands = Array.isArray(raw.availableCommands)
+    ? normalizeSlashCommandList(raw.availableCommands)
+    : undefined
+
+  return {
+    sessionId,
+    protocol,
+    events,
+    lastSeq,
+    hasMore,
+    ...(truncated !== undefined ? { truncated } : {}),
+    ...(state !== undefined ? { state } : {}),
+    ...(permissionMode !== undefined ? { permissionMode } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(availableCommands !== undefined ? { availableCommands } : {}),
+  }
+}
+
+/** Build the GET path + encoded query string for `METIS_RUNTIME_ROUTES.commands`. */
+export function buildSlashCommandsListPath(query?: SlashCommandListQuery): string {
+  if (!query) return METIS_RUNTIME_ROUTES.commands
+  const params = new URLSearchParams()
+  const sessionId = nonEmptyString(query.sessionId)
+  const provider = nonEmptyString(query.provider)
+  const cwd = nonEmptyString(query.cwd)
+  if (sessionId) params.set('sessionId', sessionId)
+  if (provider) params.set('provider', provider)
+  if (cwd) params.set('cwd', cwd)
+  const qs = params.toString()
+  return qs.length > 0 ? `${METIS_RUNTIME_ROUTES.commands}?${qs}` : METIS_RUNTIME_ROUTES.commands
+}
+
+/** Build the GET path + encoded query string for `METIS_RUNTIME_ROUTES.sessionEvents`. */
+export function buildSessionEventsPath(query: HostSessionEventsQuery): string {
+  const sessionId = requireSessionId(query.sessionId, 'buildSessionEventsPath')
+  const params = new URLSearchParams()
+  params.set('sessionId', sessionId)
+  const sinceSeq = nonNegativeInt(query.sinceSeq)
+  if (sinceSeq !== undefined) {
+    params.set('sinceSeq', String(sinceSeq))
+  }
+  const limit = nonNegativeInt(query.limit)
+  if (limit !== undefined && limit > 0) {
+    params.set('limit', String(limit))
+  }
+  return `${METIS_RUNTIME_ROUTES.sessionEvents}?${params.toString()}`
+}
+
+/**
+ * Create a lightweight, UI-framework-agnostic client for the unified Metis host
+ * runtime HTTP endpoints (engines, slash commands, sessions lifecycle, config,
+ * permission modes, and session event streams).
+ */
+export function createMetisRuntimeClient(transport: RuntimeJsonTransport): MetisRuntimeClient {
+  return {
+    async listEngines(): Promise<HostEnginesListResponse> {
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.engines)
+      return normalizeEnginesListResponse(raw)
+    },
+
+    async listCommands(query?: SlashCommandListQuery): Promise<SlashCommandListResponse> {
+      const raw = await transport.fetchJson(buildSlashCommandsListPath(query))
+      return normalizeSlashCommandListResponse(raw)
+    },
+
+    async executeCommand(req: SlashCommandExecuteRequest): Promise<SlashCommandExecuteResult> {
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.commandExecute,
+        jsonPostInit({
+          sessionId: req.sessionId,
+          line: req.line,
+        }),
+      )
+      return normalizeSlashCommandExecuteResult(raw)
+    },
+
+    async listSessions(): Promise<HostSessionsListResponse> {
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.sessions)
+      return normalizeSessionsListResponse(raw)
+    },
+
+    async createSession(req: HostCreateSessionRequest = {}): Promise<HostCreateSessionResponse> {
+      let permissionMode: HostCreateSessionRequest['permissionMode']
+      if (req.permissionMode !== undefined) {
+        const parsed = parseHostPermissionMode(req.permissionMode)
+        if (!parsed) {
+          throw new Error(
+            `metis-client: invalid host permission mode "${String(req.permissionMode)}"`,
+          )
+        }
+        permissionMode = parsed
+      }
+
+      const payload: Record<string, unknown> = {}
+      if (req.provider !== undefined) payload.provider = req.provider
+      if (req.cwd !== undefined) payload.cwd = req.cwd
+      if (req.workspaceId !== undefined) payload.workspaceId = req.workspaceId
+      if (req.sessionId !== undefined) payload.sessionId = req.sessionId
+      if (req.agentPreset !== undefined) payload.agentPreset = req.agentPreset
+      if (permissionMode !== undefined) payload.permissionMode = permissionMode
+      if (req.model !== undefined) payload.model = req.model
+      if (req.reasoningEffort !== undefined) payload.reasoningEffort = req.reasoningEffort
+
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.sessions, jsonPostInit(payload))
+      assertNotErrorResponse(raw, 'createSession')
+
+      const session = isRecord(raw) ? normalizeSessionSummary(raw.session) : undefined
+      const sessionId =
+        (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ??
+        session?.sessionId ??
+        nonEmptyString(req.sessionId)
+      if (!sessionId) {
+        throw new Error('metis-client: createSession response missing sessionId')
+      }
+
+      return {
+        ok: true,
+        sessionId,
+        ...(session !== undefined ? { session } : {}),
+      }
+    },
+
+    async sendPrompt(req: HostSessionPromptRequest): Promise<HostSessionPromptResponse> {
+      const sessionId = requireSessionId(req.sessionId, 'sendPrompt')
+      let mode: HostSessionPromptRequest['mode']
+      if (req.mode !== undefined) {
+        const parsed = parseHostPromptDeliveryMode(req.mode)
+        if (!parsed) {
+          throw new Error(`metis-client: invalid prompt delivery mode "${String(req.mode)}"`)
+        }
+        mode = parsed
+      }
+
+      const payload: Record<string, unknown> = {
+        sessionId,
+        text: req.text,
+      }
+      if (mode !== undefined) payload.mode = mode
+      if (req.requestId !== undefined) payload.requestId = req.requestId
+      if (req.isSubagent !== undefined) payload.isSubagent = req.isSubagent
+      if (req.subagentMode !== undefined) payload.subagentMode = req.subagentMode
+      if (req.clientTimeZone !== undefined) payload.clientTimeZone = req.clientTimeZone
+
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.sessionPrompt, jsonPostInit(payload))
+      assertNotErrorResponse(raw, 'sendPrompt')
+
+      const resolvedSessionId = (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? sessionId
+      const accepted = isRecord(raw) && typeof raw.accepted === 'boolean' ? raw.accepted : true
+      const turnId = isRecord(raw) ? nonEmptyString(raw.turnId) : undefined
+
+      return {
+        ok: true,
+        accepted,
+        sessionId: resolvedSessionId,
+        ...(turnId !== undefined ? { turnId } : {}),
+      }
+    },
+
+    async cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse> {
+      const sessionId = requireSessionId(req.sessionId, 'cancelSession')
+      const payload: Record<string, unknown> = { sessionId }
+      if (req.isSubagent !== undefined) payload.isSubagent = req.isSubagent
+
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.sessionCancel, jsonPostInit(payload))
+      assertNotErrorResponse(raw, 'cancelSession')
+
+      const resolvedSessionId = (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? sessionId
+      const cancelled = isRecord(raw) && typeof raw.cancelled === 'boolean' ? raw.cancelled : true
+
+      return {
+        ok: true,
+        sessionId: resolvedSessionId,
+        cancelled,
+      }
+    },
+
+    async setSessionConfig(req: HostSessionConfigRequest): Promise<HostSessionConfigResponse> {
+      const sessionId = requireSessionId(req.sessionId, 'setSessionConfig')
+      const payload: Record<string, unknown> = { sessionId }
+      if (req.provider !== undefined) payload.provider = req.provider
+      if (req.model !== undefined) payload.model = req.model
+      if (req.reasoningEffort !== undefined) payload.reasoningEffort = req.reasoningEffort
+      if (req.configId !== undefined) payload.configId = req.configId
+      if (req.value !== undefined) payload.value = req.value
+
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.sessionConfig, jsonPostInit(payload))
+      assertNotErrorResponse(raw, 'setSessionConfig')
+
+      const resolvedSessionId = (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? sessionId
+      const provider =
+        (isRecord(raw) ? nonEmptyString(raw.provider) : undefined) ?? nonEmptyString(req.provider)
+      const model =
+        (isRecord(raw) ? nonEmptyString(raw.model) : undefined) ?? nonEmptyString(req.model)
+      const reasoningEffort =
+        (isRecord(raw) ? nonEmptyString(raw.reasoningEffort) : undefined) ??
+        nonEmptyString(req.reasoningEffort)
+
+      return {
+        ok: true,
+        sessionId: resolvedSessionId,
+        ...(provider !== undefined ? { provider } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      }
+    },
+
+    async setPermissionMode(
+      req: HostSetPermissionModeRequest,
+    ): Promise<HostSetPermissionModeResponse> {
+      const requestedMode = parseHostPermissionMode(req.mode)
+      if (!requestedMode) {
+        throw new Error(`metis-client: invalid host permission mode "${String(req.mode)}"`)
+      }
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.sessionPermissionMode,
+        jsonPostInit({
+          sessionId: req.sessionId,
+          mode: requestedMode,
+        }),
+      )
+      assertNotErrorResponse(raw, 'setPermissionMode')
+      const sessionId = (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? req.sessionId
+      const mode = (isRecord(raw) ? parseHostPermissionMode(raw.mode) : undefined) ?? requestedMode
+      return {
+        ok: true,
+        sessionId,
+        mode,
+      }
+    },
+
+    async archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse> {
+      const sessionId = requireSessionId(req.sessionId, 'archiveSession')
+      const payload: Record<string, unknown> = { sessionId }
+      if (req.stopActivity !== undefined) payload.stopActivity = req.stopActivity
+
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.sessionArchive, jsonPostInit(payload))
+      assertNotErrorResponse(raw, 'archiveSession')
+      return {
+        ok: true,
+        sessionId: (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? sessionId,
+      }
+    },
+
+    async restoreSession(req: HostSessionRestoreRequest): Promise<HostSessionMutationResponse> {
+      const sessionId = requireSessionId(req.sessionId, 'restoreSession')
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.sessionRestore,
+        jsonPostInit({ sessionId }),
+      )
+      assertNotErrorResponse(raw, 'restoreSession')
+      return {
+        ok: true,
+        sessionId: (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? sessionId,
+      }
+    },
+
+    async deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse> {
+      const sessionId = requireSessionId(req.sessionId, 'deleteSession')
+      const payload: Record<string, unknown> = { sessionId }
+      if (req.force !== undefined) payload.force = req.force
+
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.sessionDelete, jsonPostInit(payload))
+      assertNotErrorResponse(raw, 'deleteSession')
+      return {
+        ok: true,
+        sessionId: (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? sessionId,
+      }
+    },
+
+    async getSessionEvents(query: HostSessionEventsQuery): Promise<HostSessionEventsResponse> {
+      const path = buildSessionEventsPath(query)
+      const raw = await transport.fetchJson(path)
+      return normalizeSessionEventsResponse(raw, query)
+    },
+  }
+}

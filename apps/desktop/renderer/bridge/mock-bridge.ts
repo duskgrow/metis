@@ -1,8 +1,10 @@
+import { parseSlashCommandLine } from "@metis/protocol/runtime";
 import { validateWorktreeBranchName } from "./electron-actions";
 import { isAcpSessionId } from "./electron-acp";
 import {
   buildBaseWorktreesByRepo,
   buildFixtureSnapshot,
+  mockCommandsForSession,
 } from "./mock-fixtures";
 import {
   APPROVAL_LABEL,
@@ -20,6 +22,19 @@ import {
   sameWorkspacePath,
   workspaceGitKey,
 } from "./path-utils";
+import {
+  effectiveDraftCwd,
+  findSlashCommandDescriptor,
+  formatSessionCurrentModel,
+  formatSessionStatusSummary,
+  formatValidPermissionModes,
+  isPlanOffArg,
+  parseModelCommandArgs,
+  parsePermissionModeArg,
+  prepareSlashCommandSubmission,
+  resolvePlatformCommandName,
+  slashCommandCacheKeyForSession,
+} from "./slash-commands";
 import {
   normalizeDraftGitConfig,
   reconcileActiveSession,
@@ -81,6 +96,14 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
     listeners.forEach((fn) => fn(copy));
   };
 
+  const ensureCommandsForSession = (session: SessionItem): void => {
+    if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
+    const key = slashCommandCacheKeyForSession(session, state.activeProvider);
+    state.commandsBySessionKey[key] = [
+      ...mockCommandsForSession(session, state.activeProvider),
+    ];
+  };
+
   const worktreesByRepo = buildBaseWorktreesByRepo();
   const extra = createMockExtraActions(state, emit, worktreesByRepo);
 
@@ -109,6 +132,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
           project: target.project,
           cwd: target.cwd,
         };
+        ensureCommandsForSession(target);
       }
       emit();
     },
@@ -228,6 +252,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
           : {}),
       };
       state.messagesBySession[draftId] = [];
+      ensureCommandsForSession(draft);
       emit();
       return structuredClone(draft);
     },
@@ -243,6 +268,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
           ? { worktreePath: next.worktreePath }
           : {}),
       };
+      ensureCommandsForSession(state.draftSession);
       emit();
     },
     async renameSession(sessionId, title) {
@@ -575,6 +601,224 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       const trimmed = content.trim();
       if (!trimmed && (!opts?.attachments || opts.attachments.length === 0))
         return;
+
+      const parsedSlash = parseSlashCommandLine(content);
+      const sessionBefore =
+        draft ?? state.sessions.find((s) => s.id === sessionId);
+      const attachments =
+        opts?.attachments && opts.attachments.length > 0
+          ? structuredClone(opts.attachments)
+          : undefined;
+      if (parsedSlash && sessionBefore) {
+        if (sessionBefore.origin === "subagent") {
+          const error =
+            sessionBefore.subagentMode === "one-shot"
+              ? "该子代理为一次性任务，仅支持只读查看"
+              : "子代理会话暂不支持斜杠命令";
+          state.lastError = error;
+          emit();
+          return { ok: false, error };
+        }
+        ensureCommandsForSession(sessionBefore);
+        const cacheKey = slashCommandCacheKeyForSession(
+          sessionBefore,
+          state.activeProvider,
+        );
+        const available = state.commandsBySessionKey?.[cacheKey] ?? [];
+        const matchedCmd = findSlashCommandDescriptor(
+          available,
+          parsedSlash.name,
+        );
+        if (!matchedCmd) {
+          const error = `未找到命令 /${parsedSlash.rawName}，可输入 / 查看当前可用命令`;
+          state.lastError = error;
+          emit();
+          return { ok: false, error };
+        }
+        const prepared = prepareSlashCommandSubmission(
+          parsedSlash,
+          matchedCmd,
+          attachments,
+        );
+        if (!prepared.ok) {
+          state.lastError = prepared.error;
+          emit();
+          return { ok: false, error: prepared.error };
+        }
+        const platformCmd = resolvePlatformCommandName(matchedCmd.name);
+        if (
+          platformCmd === "plan" &&
+          (!parsedSlash.args || isPlanOffArg(parsedSlash.args))
+        ) {
+          const nextMode: PermissionMode = parsedSlash.args
+            ? "default"
+            : "plan";
+          const detail = parsedSlash.args
+            ? "已退出计划模式，恢复默认权限模式（default）"
+            : "已切入计划模式（plan）";
+          sessionBefore.permissionPreset = nextMode;
+          state.lastError = null;
+          appendReceiptMessage(state, sessionBefore.id, nextId("cmd"), detail, {
+            kind: "command",
+            decision: "success",
+            status: "success",
+            title: "/plan",
+            commandName: "plan",
+            commandLine: parsedSlash.line,
+            detail,
+            hostLabel: sessionBefore.hostName,
+            cwd: effectiveDraftCwd(sessionBefore) || sessionBefore.cwd,
+          });
+          emit();
+          return { ok: true };
+        }
+        if (platformCmd === "permission") {
+          if (!parsedSlash.args) {
+            const current = sessionBefore.permissionPreset ?? "default";
+            const detail = `当前权限模式：${current}（可选：${formatValidPermissionModes()}）`;
+            state.lastError = null;
+            appendReceiptMessage(
+              state,
+              sessionBefore.id,
+              nextId("cmd"),
+              detail,
+              {
+                kind: "command",
+                decision: "success",
+                status: "success",
+                title: "/permission",
+                commandName: "permission",
+                commandLine: parsedSlash.line,
+                detail,
+                hostLabel: sessionBefore.hostName,
+                cwd: effectiveDraftCwd(sessionBefore) || sessionBefore.cwd,
+              },
+            );
+            emit();
+            return { ok: true };
+          }
+          const nextMode = parsePermissionModeArg(parsedSlash.args);
+          if (!nextMode) {
+            const error = `无效的权限模式「${parsedSlash.args}」，可选值：${formatValidPermissionModes()}`;
+            state.lastError = error;
+            emit();
+            return { ok: false, error };
+          }
+          sessionBefore.permissionPreset = nextMode;
+          state.lastError = null;
+          const detail = `权限模式已切换为 ${nextMode}`;
+          appendReceiptMessage(state, sessionBefore.id, nextId("cmd"), detail, {
+            kind: "command",
+            decision: "success",
+            status: "success",
+            title: "/permission",
+            commandName: "permission",
+            commandLine: parsedSlash.line,
+            detail,
+            hostLabel: sessionBefore.hostName,
+            cwd: effectiveDraftCwd(sessionBefore) || sessionBefore.cwd,
+          });
+          emit();
+          return { ok: true };
+        }
+        if (draft && platformCmd === "compact") {
+          const error = "当前尚无会话内容可压缩";
+          state.lastError = error;
+          emit();
+          return { ok: false, error };
+        }
+        if (platformCmd === "status") {
+          const detail = formatSessionStatusSummary(
+            sessionBefore,
+            state.activeProvider,
+          );
+          state.lastError = null;
+          appendReceiptMessage(state, sessionBefore.id, nextId("cmd"), detail, {
+            kind: "command",
+            decision: "success",
+            status: "success",
+            title: "/status",
+            commandName: "status",
+            commandLine: parsedSlash.line,
+            detail,
+            hostLabel: sessionBefore.hostName,
+            cwd: effectiveDraftCwd(sessionBefore) || sessionBefore.cwd,
+          });
+          emit();
+          return { ok: true };
+        }
+        if (platformCmd === "model") {
+          if (!parsedSlash.args) {
+            const detail = formatSessionCurrentModel(
+              sessionBefore,
+              state.activeProvider,
+            );
+            state.lastError = null;
+            appendReceiptMessage(
+              state,
+              sessionBefore.id,
+              nextId("cmd"),
+              detail,
+              {
+                kind: "command",
+                decision: "success",
+                status: "success",
+                title: "/model",
+                commandName: "model",
+                commandLine: parsedSlash.line,
+                detail,
+                hostLabel: sessionBefore.hostName,
+                cwd: effectiveDraftCwd(sessionBefore) || sessionBefore.cwd,
+              },
+            );
+            emit();
+            return { ok: true };
+          }
+          const targetProvider = sessionBefore.provider ?? state.activeProvider;
+          const targetIsAcp = Boolean(targetProvider?.startsWith("acp:"));
+          const parsedModel = parseModelCommandArgs(parsedSlash.args, {
+            isAcp: targetIsAcp,
+            ...(targetIsAcp && targetProvider ? { engineId: targetProvider } : {}),
+          });
+          if (!parsedModel) {
+            const error = "用法：/model [provider/]model [effort]";
+            state.lastError = error;
+            emit();
+            return { ok: false, error };
+          }
+          if (parsedModel.provider) sessionBefore.provider = parsedModel.provider;
+          if (parsedModel.model) sessionBefore.model = parsedModel.model;
+          if (parsedModel.effort) sessionBefore.effort = parsedModel.effort;
+          const effectiveProvider =
+            sessionBefore.provider ?? state.activeProvider;
+          const modelLabel = sessionBefore.model
+            ? effectiveProvider && !effectiveProvider.startsWith("acp:")
+              ? `${effectiveProvider}/${sessionBefore.model}`
+              : sessionBefore.model
+            : "当前模型";
+          const effortText = parsedModel.effort
+            ? `（推理强度：${parsedModel.effort}）`
+            : "";
+          const detail = draft
+            ? `已切换草稿模型为 ${modelLabel}${effortText}`
+            : `已切换模型为 ${modelLabel}${effortText}`;
+          state.lastError = null;
+          appendReceiptMessage(state, sessionBefore.id, nextId("cmd"), detail, {
+            kind: "command",
+            decision: "success",
+            status: "success",
+            title: "/model",
+            commandName: "model",
+            commandLine: parsedSlash.line,
+            detail,
+            hostLabel: sessionBefore.hostName,
+            cwd: effectiveDraftCwd(sessionBefore) || sessionBefore.cwd,
+          });
+          emit();
+          return { ok: true };
+        }
+      }
+
       let targetSessionId = sessionId;
       if (draft) {
         const realId = nextId("s");
@@ -795,6 +1039,11 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
           updatedLabel: "刚刚",
         };
         state.sessions.unshift(materialized);
+        ensureCommandsForSession(materialized);
+        const draftExistingMsgs = state.messagesBySession[draft.id];
+        if (draftExistingMsgs && draftExistingMsgs.length > 0) {
+          state.messagesBySession[realId] = draftExistingMsgs;
+        }
         delete state.messagesBySession[draft.id];
         state.draftSession = null;
         state.activeSessionId = realId;
@@ -808,6 +1057,61 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       }
       const mode = opts?.mode ?? "send";
       const session = state.sessions.find((s) => s.id === targetSessionId);
+
+      if (parsedSlash && session) {
+        ensureCommandsForSession(session);
+        const cacheKey = slashCommandCacheKeyForSession(
+          session,
+          state.activeProvider,
+        );
+        const available = state.commandsBySessionKey?.[cacheKey] ?? [];
+        const matchedCmd = findSlashCommandDescriptor(
+          available,
+          parsedSlash.name,
+        );
+        if (matchedCmd) {
+          const platformCmd = resolvePlatformCommandName(matchedCmd.name);
+          if (platformCmd === "compact") {
+            state.lastError = null;
+            const detail = "已完成上下文压缩并保留关键约束";
+            appendReceiptMessage(state, session.id, nextId("cmd"), detail, {
+              kind: "command",
+              decision: "success",
+              status: "success",
+              title: "/compact",
+              commandName: "compact",
+              commandLine: parsedSlash.line,
+              detail,
+              hostLabel: session.hostName,
+              cwd: session.cwd,
+            });
+            emit();
+            return { ok: true };
+          }
+          if (platformCmd === "plan" && parsedSlash.args) {
+            session.permissionPreset = "plan";
+            state.lastError = null;
+          } else if (matchedCmd.executionKind === "action") {
+            state.lastError = null;
+            const detail = parsedSlash.args
+              ? `已执行 /${matchedCmd.name} ${parsedSlash.args}`
+              : `已执行 /${matchedCmd.name}`;
+            appendReceiptMessage(state, session.id, nextId("cmd"), detail, {
+              kind: "command",
+              decision: "success",
+              status: "success",
+              title: `/${matchedCmd.name}`,
+              commandName: matchedCmd.name,
+              commandLine: parsedSlash.line,
+              detail,
+              hostLabel: session.hostName,
+              cwd: session.cwd,
+            });
+            emit();
+            return { ok: true };
+          }
+        }
+      }
       const isBusy = Boolean(
         session &&
         (session.status === "running" ||
@@ -835,10 +1139,6 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         return;
       }
       const list = state.messagesBySession[targetSessionId] ?? [];
-      const attachments =
-        opts?.attachments && opts.attachments.length > 0
-          ? structuredClone(opts.attachments)
-          : undefined;
       list.push({
         id: nextId("m"),
         seq: nextSeqFor(list),
@@ -857,8 +1157,16 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       if (session) {
         session.updatedLabel = "刚刚";
         if (opts?.model) session.model = opts.model;
-        if (opts?.permissionPreset)
+        if (
+          opts?.permissionPreset &&
+          !(
+            parsedSlash &&
+            resolvePlatformCommandName(parsedSlash.name) === "plan" &&
+            parsedSlash.args
+          )
+        ) {
           session.permissionPreset = opts.permissionPreset as PermissionMode;
+        }
         if (opts?.effort) session.effort = opts.effort;
       }
       emit();

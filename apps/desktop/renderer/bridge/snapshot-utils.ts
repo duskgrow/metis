@@ -433,8 +433,15 @@ export function formatSessionMarkdown(
     );
     if (msg.receipt) {
       const detail = msg.receipt.detail ? ` — ${msg.receipt.detail}` : "";
+      const heading =
+        msg.receipt.kind === "command"
+          ? (msg.receipt.title ?? msg.receipt.decision)
+          : msg.receipt.decision;
+      const hostSuffix = msg.receipt.hostLabel
+        ? ` (${msg.receipt.hostLabel})`
+        : "";
       lines.push(
-        `> [${msg.receipt.kind}] ${msg.receipt.decision}${detail} (${msg.receipt.hostLabel})`,
+        `> [${msg.receipt.kind}] ${heading}${detail}${hostSuffix}`,
         "",
       );
     }

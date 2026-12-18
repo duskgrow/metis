@@ -1,4 +1,11 @@
 import type {
+  HostRuntimeEngineDescriptor,
+  SlashCommandDescriptor,
+  SlashCommandExecuteResult,
+  SlashCommandListResponse,
+  SlashCommandSource,
+} from "@metis/protocol/runtime";
+import type {
   ConfigurableProviderInfo,
   CustomProviderInput,
   ExternalEngineInfo,
@@ -50,6 +57,14 @@ import type {
   WorkspaceDiffScope,
   WorkspaceFileNode,
 } from "./types-workspace";
+
+export type {
+  HostRuntimeEngineDescriptor,
+  SlashCommandDescriptor,
+  SlashCommandExecuteResult,
+  SlashCommandListResponse,
+  SlashCommandSource,
+};
 
 export type {
   ConfigurableProviderInfo,
@@ -263,6 +278,11 @@ export interface DesktopSnapshot {
   providersByNode: Record<string, ConfigurableProviderInfo[]>;
   mcpServersByNode: Record<string, McpServerSummary[]>;
   activeProvider?: string;
+  commandsBySessionKey?: Record<string, readonly SlashCommandDescriptor[]>;
+  runtimeEnginesByNode?: Record<
+    string,
+    readonly HostRuntimeEngineDescriptor[]
+  >;
   lastError?: string | null;
   sessionErrorsBySession?: Record<string, string>;
   hosts: HostNode[];

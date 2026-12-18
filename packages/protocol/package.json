@@ -13,6 +13,10 @@
     "./tunnel": {
       "types": "./dist/tunnel.d.ts",
       "default": "./dist/tunnel.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "default": "./dist/runtime.js"
     }
   },
   "scripts": {

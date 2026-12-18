@@ -16,6 +16,7 @@ import {
   type CoordinatorSnapshot,
 } from "./electron-ipc-types";
 import { formatUserError } from "./error-messages";
+import { upsertCommandReceiptMessage } from "./slash-commands";
 import type {
   AssistantBlock,
   HostLifecycleState,
@@ -980,6 +981,117 @@ export function extractTurnChanges(
     .map(([turn, seq]) => ({ seq, turn }));
 }
 
+export interface CommandRunInfo {
+  readonly commandId: string;
+  readonly name: string;
+  readonly args?: string;
+  readonly time?: number;
+}
+
+export function extractCommandRunInfo(entry: unknown): CommandRunInfo | null {
+  const ev = unwrapEvent(entry);
+  if (!ev) return null;
+  if (isNonAppendSurfaceEvent(ev)) return null;
+  const kind = str(ev.type) ?? str(ev.kind) ?? "";
+  if (kind !== "command/run") return null;
+  const data = isRec(ev.data) ? ev.data : ev;
+  const commandId = str(data.commandId) ?? str(ev.commandId);
+  const rawName = str(data.name) ?? str(ev.name);
+  if (!commandId || !rawName) return null;
+  const name = rawName.replace(/^\/+/, "").trim();
+  if (!name) return null;
+  const rawArgs =
+    typeof data.args === "string"
+      ? data.args.trim()
+      : typeof ev.args === "string"
+        ? ev.args.trim()
+        : undefined;
+  const time =
+    num(ev.time) ??
+    (isRec(entry) ? num(entry.time) : undefined) ??
+    num(data.time);
+  return {
+    commandId,
+    name,
+    ...(rawArgs ? { args: rawArgs } : {}),
+    ...(time !== undefined ? { time } : {}),
+  };
+}
+
+export function normalizeCommandDoneEvent(
+  entry: unknown,
+  fallbackSeq: number,
+  runInfo?: CommandRunInfo,
+  hostLabel = "",
+  cwd?: string,
+): MessageItem | null {
+  const ev = unwrapEvent(entry);
+  if (!ev) return null;
+  if (isNonAppendSurfaceEvent(ev)) return null;
+  const kind = str(ev.type) ?? str(ev.kind) ?? "";
+  if (kind !== "command/done") return null;
+  const data = isRec(ev.data) ? ev.data : ev;
+  const commandId = str(data.commandId) ?? str(ev.commandId) ?? runInfo?.commandId;
+  const doneKind: "success" | "error" =
+    str(data.kind) === "error" || str(ev.kind) === "error"
+      ? "error"
+      : "success";
+  const text =
+    typeof data.text === "string"
+      ? data.text.trim()
+      : typeof ev.text === "string"
+        ? ev.text.trim()
+        : "";
+  const commandName = runInfo?.name?.replace(/^\/+/, "").trim() || undefined;
+  const commandLine = commandName
+    ? runInfo?.args
+      ? `/${commandName} ${runInfo.args}`
+      : `/${commandName}`
+    : undefined;
+  const title = commandName ? `/${commandName}` : "命令执行";
+  const detail =
+    text ||
+    (doneKind === "error"
+      ? "命令执行失败"
+      : commandLine
+        ? `已执行 ${commandLine}`
+        : "命令执行完成");
+  const seq =
+    num(ev.seq) ?? (isRec(entry) ? num(entry.seq) : undefined) ?? fallbackSeq;
+  const rawTime =
+    ev.time ??
+    (isRec(entry) ? entry.time : undefined) ??
+    (isRec(entry) ? entry.timestamp : undefined) ??
+    ev.timestamp ??
+    data.timestamp ??
+    runInfo?.time;
+  const createdAt =
+    typeof rawTime === "number" && Number.isFinite(rawTime)
+      ? rawTime
+      : undefined;
+  const timestamp = formatClockTime(rawTime) || "";
+  return {
+    id: commandId ? `cmd-${commandId}` : `cmd-${seq}`,
+    seq,
+    role: "assistant",
+    content: detail,
+    timestamp,
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    receipt: {
+      kind: "command",
+      decision: doneKind,
+      status: doneKind,
+      title,
+      detail,
+      hostLabel,
+      ...(cwd ? { cwd } : {}),
+      ...(commandId ? { commandId } : {}),
+      ...(commandName ? { commandName } : {}),
+      ...(commandLine ? { commandLine } : {}),
+    },
+  };
+}
+
 export function normalizeChatHistory(
   raw: unknown,
   telemetry?: SessionTelemetry,
@@ -997,12 +1109,35 @@ export function normalizeChatHistory(
           : [];
   const out: MessageItem[] = [];
   const toolCallTimes = new Map<string, number>();
+  const commandRuns = new Map<string, CommandRunInfo>();
   let seq = 1,
     turnStart: number | undefined,
     lastAssistantTime: number | undefined;
   for (const item of list) {
     const ev = unwrapEvent(item),
       kind = ev ? (str(ev.type) ?? str(ev.kind) ?? "") : "";
+    if (kind === "command/run") {
+      const runInfo = extractCommandRunInfo(item);
+      if (runInfo) commandRuns.set(runInfo.commandId, runInfo);
+      continue;
+    }
+    if (kind === "command/done") {
+      const evData = ev && isRec(ev.data) ? ev.data : ev;
+      const cmdId = evData ? (str(evData.commandId) ?? str(ev?.commandId)) : undefined;
+      const runInfo = cmdId ? commandRuns.get(cmdId) : undefined;
+      if (cmdId) commandRuns.delete(cmdId);
+      const cmdMsg = normalizeCommandDoneEvent(
+        item,
+        seq,
+        runInfo,
+        telemetry?.hostName ?? "",
+      );
+      if (cmdMsg) {
+        upsertCommandReceiptMessage(out, cmdMsg);
+        seq = Math.max(seq + 1, cmdMsg.seq + 1);
+      }
+      continue;
+    }
     if (kind === "turn/start") {
       turnStart = num(ev?.time);
       continue;

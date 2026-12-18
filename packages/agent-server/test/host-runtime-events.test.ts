@@ -1,0 +1,888 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  METIS_RUNTIME_ROUTES,
+  type HostSessionEventsResponse,
+} from '@metis/protocol'
+import {
+  normalizeAcpEventsToMetis,
+  normalizeDshEventsToMetis,
+  type AcpEventEnvelope,
+} from '../src/host-runtime-events.ts'
+import {
+  MetisHostRuntime,
+  createAcpEngineRuntime,
+  createDshEngineRuntime,
+  createHostRuntimeFetchHandler,
+  type AcpEngineServiceLike,
+  type AcpSessionViewLike,
+  type DshHostContextLike,
+} from '../src/host-runtime.ts'
+
+test('normalizeAcpEventsToMetis maps all ACP event kinds with strictly increasing seq and protocol=acp', () => {
+  const envelopes: readonly AcpEventEnvelope[] = [
+    {
+      seq: 1,
+      timestamp: 1001,
+      event: { kind: 'user_message', id: 'u1', text: 'Hello ACP', mode: 'send' },
+    },
+    {
+      seq: 2,
+      timestamp: 1002,
+      event: { kind: 'thought_delta', messageId: 'm1', text: 'Thinking...' },
+    },
+    {
+      seq: 3,
+      timestamp: 1003,
+      event: { kind: 'message_delta', messageId: 'm1', text: 'Working on it' },
+    },
+    {
+      seq: 4,
+      timestamp: 1004,
+      event: {
+        kind: 'tool_call',
+        tool: {
+          toolCallId: 'tc-1',
+          name: 'bash',
+          title: 'Run unit tests',
+          status: 'in_progress',
+          rawInput: { cmd: 'pnpm test' },
+        },
+      },
+    },
+    {
+      seq: 5,
+      timestamp: 1005,
+      event: {
+        kind: 'tool_call_update',
+        tool: {
+          toolCallId: 'tc-1',
+          name: 'bash',
+          status: 'completed',
+          textContent: 'All tests passed',
+          isSubagentTool: true,
+          originChildDriverSessionId: 'child-99',
+        },
+        durationMs: 420,
+        exitCode: 0,
+      },
+    },
+    {
+      seq: 6,
+      timestamp: 1006,
+      event: {
+        kind: 'permission_request',
+        requestId: 'perm-1',
+        toolName: 'bash',
+        title: 'Run shell command',
+        command: 'rm -rf tmp',
+        risk: 'high',
+        options: [
+          { optionId: 'allow', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'deny', name: 'Reject', kind: 'reject_once' },
+        ],
+      },
+    },
+    {
+      seq: 7,
+      timestamp: 1007,
+      event: {
+        kind: 'permission_resolved',
+        requestId: 'perm-1',
+        decision: 'allow',
+        note: 'approved by user',
+      },
+    },
+    {
+      seq: 8,
+      timestamp: 1008,
+      event: {
+        kind: 'available_commands',
+        commands: [
+          { name: '/review:pr', description: 'Review PR', inputHint: '[id]' },
+          { name: 'skill:lint', description: 'Run lint skill', category: 'skill' },
+        ],
+      },
+    },
+    {
+      seq: 9,
+      timestamp: 1009,
+      event: {
+        kind: 'config_update',
+        options: [
+          { id: 'model', category: 'model', currentValue: 'claude-sonnet-4' },
+          { id: 'thought_level', category: 'thought', currentValue: 'high' },
+          { id: 'mode', category: 'mode', currentValue: 'auto-edit' },
+        ],
+      },
+    },
+    {
+      seq: 10,
+      timestamp: 1010,
+      event: { kind: 'session_info_update', title: 'Refactor runtime' },
+    },
+    {
+      seq: 11,
+      timestamp: 1011,
+      event: { kind: 'state_change', state: 'running', permissionMode: 'plan' },
+    },
+    {
+      seq: 12,
+      timestamp: 1012,
+      event: {
+        kind: 'usage',
+        usage: {
+          contextUsedTokens: 4000,
+          contextWindowTokens: 200000,
+          inputTokens: 3000,
+          outputTokens: 1000,
+        },
+      },
+    },
+    {
+      seq: 13,
+      timestamp: 1013,
+      event: { kind: 'turn_complete', stopReason: 'end_turn' },
+    },
+    {
+      seq: 14,
+      timestamp: 1014,
+      event: {
+        kind: 'state_update',
+        state: 'idle',
+        stopReason: 'error',
+        error: { code: -32603, message: 'Rate limit exceeded' },
+      },
+    },
+  ]
+
+  const events = normalizeAcpEventsToMetis('acp-claude-1', envelopes, () => 9999)
+  assert.equal(events.length, 14)
+
+  // Strictly increasing seq & protocol === 'acp'
+  for (let i = 0; i < events.length; i += 1) {
+    assert.equal(events[i]!.protocol, 'acp')
+    assert.equal(events[i]!.sessionId, 'acp-claude-1')
+    assert.equal(events[i]!.seq, i + 1)
+    assert.equal(events[i]!.timestampMs, 1001 + i)
+  }
+
+  assert.equal(events[0]!.kind, 'user_message')
+  assert.equal(events[0]!.text, 'Hello ACP')
+
+  assert.equal(events[1]!.kind, 'thinking_delta')
+  assert.equal(events[1]!.text, 'Thinking...')
+
+  assert.equal(events[2]!.kind, 'assistant_delta')
+  assert.equal(events[2]!.text, 'Working on it')
+
+  assert.equal(events[3]!.kind, 'tool_call')
+  if (events[3]!.kind === 'tool_call') {
+    assert.equal(events[3]!.callId, 'tc-1')
+    assert.equal(events[3]!.status, 'running')
+    assert.equal(events[3]!.summary, 'Run unit tests')
+    assert.match(events[3]!.inputPreview ?? '', /pnpm test/)
+  }
+
+  assert.equal(events[4]!.kind, 'tool_call')
+  if (events[4]!.kind === 'tool_call') {
+    assert.equal(events[4]!.status, 'done')
+    assert.equal(events[4]!.outputPreview, 'All tests passed')
+    assert.equal(events[4]!.durationMs, 420)
+    assert.equal(events[4]!.exitCode, 0)
+    assert.equal(events[4]!.isSubagent, true)
+    assert.equal(events[4]!.childSessionId, 'child-99')
+  }
+
+  assert.equal(events[5]!.kind, 'permission_request')
+  if (events[5]!.kind === 'permission_request') {
+    assert.equal(events[5]!.requestId, 'perm-1')
+    assert.equal(events[5]!.risk, 'high')
+    assert.deepEqual(events[5]!.options, [
+      { optionId: 'allow', label: 'Allow once', kind: 'allow_once' },
+      { optionId: 'deny', label: 'Reject', kind: 'reject_once' },
+    ])
+  }
+
+  assert.equal(events[6]!.kind, 'permission_resolved')
+  if (events[6]!.kind === 'permission_resolved') {
+    assert.equal(events[6]!.decision, 'allow')
+    assert.equal(events[6]!.note, 'approved by user')
+  }
+
+  assert.equal(events[7]!.kind, 'available_commands')
+  if (events[7]!.kind === 'available_commands') {
+    assert.deepEqual(
+      events[7]!.commands.map((c) => ({ name: c.name, source: c.source })),
+      [
+        { name: 'review:pr', source: 'engine' },
+        { name: 'skill:lint', source: 'skill' },
+      ],
+    )
+  }
+
+  assert.equal(events[8]!.kind, 'state_change')
+  if (events[8]!.kind === 'state_change') {
+    assert.equal(events[8]!.model, 'claude-sonnet-4')
+    assert.equal(events[8]!.effort, 'high')
+    assert.equal(events[8]!.permissionMode, 'auto-edit')
+  }
+
+  assert.equal(events[9]!.kind, 'state_change')
+  if (events[9]!.kind === 'state_change') {
+    assert.equal(events[9]!.title, 'Refactor runtime')
+  }
+
+  assert.equal(events[10]!.kind, 'state_change')
+  if (events[10]!.kind === 'state_change') {
+    assert.equal(events[10]!.state, 'running')
+    assert.equal(events[10]!.permissionMode, 'plan')
+  }
+
+  assert.equal(events[11]!.kind, 'usage')
+  if (events[11]!.kind === 'usage') {
+    assert.equal(events[11]!.contextUsedTokens, 4000)
+    assert.equal(events[11]!.contextWindowTokens, 200000)
+    assert.equal(events[11]!.inputTokens, 3000)
+    assert.equal(events[11]!.outputTokens, 1000)
+  }
+
+  assert.equal(events[12]!.kind, 'turn_complete')
+  if (events[12]!.kind === 'turn_complete') {
+    assert.equal(events[12]!.stopReason, 'end_turn')
+  }
+
+  assert.equal(events[13]!.kind, 'turn_complete')
+  if (events[13]!.kind === 'turn_complete') {
+    assert.equal(events[13]!.stopReason, 'error')
+    assert.equal(events[13]!.error, 'Rate limit exceeded')
+  }
+})
+
+test('normalizeDshEventsToMetis maps DSH session events and preserves numeric seq & timestampMs', () => {
+  const rawEvents = [
+    {
+      type: 'event',
+      event: {
+        type: 'user/message',
+        seq: 1,
+        time: 2001,
+        data: {
+          id: 'msg-u1',
+          role: 'user',
+          content: [{ type: 'text', text: 'Inspect repo' }],
+          source: { kind: 'user' },
+        },
+      },
+    },
+    {
+      type: 'user/message',
+      seq: 2,
+      time: 2002,
+      data: {
+        id: 'msg-sys',
+        role: 'user',
+        content: [{ type: 'text', text: '<system-reminder>Stay in plan mode</system-reminder>' }],
+        source: { kind: 'plan-mode', form: 'notice', summary: 'Plan mode active' },
+      },
+    },
+    {
+      type: 'assistant/message',
+      seq: 3,
+      time: 2003,
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'msg-a1',
+          role: 'assistant',
+          content: [
+            { type: 'reasoning', text: 'Need to read package.json' },
+            { type: 'text', text: 'Let me check the files.' },
+            { type: 'tool-call', id: 'call-inline', name: 'read_file', arguments: '{"path":"package.json"}' },
+            { type: 'tool-call', id: 'call-dedicated', name: 'bash', arguments: '{"cmd":"ls"}' },
+          ],
+        },
+        usage: { inputTokens: 100, outputTokens: 50, reasoningTokens: 25 },
+      },
+    },
+    {
+      type: 'tool/call',
+      seq: 4,
+      time: 2004,
+      data: {
+        turn: 1,
+        step: 1,
+        callId: 'call-dedicated',
+        name: 'bash',
+        arguments: '{"cmd":"ls"}',
+      },
+    },
+    {
+      type: 'tool/result',
+      seq: 5,
+      time: 2005,
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'msg-tr1',
+          role: 'tool',
+          toolCallId: 'call-dedicated',
+          isError: false,
+          content: [{ type: 'text', text: 'package.json\nsrc' }],
+          source: { kind: 'tool', callId: 'call-dedicated' },
+        },
+        meta: { durationMs: 35, exitCode: 0 },
+      },
+    },
+    {
+      type: 'command/run',
+      seq: 6,
+      time: 2006,
+      data: { commandId: 'cmd-1', name: 'compact', args: 'keep recent' },
+    },
+    {
+      type: 'command/done',
+      seq: 7,
+      time: 2007,
+      data: { commandId: 'cmd-1', kind: 'success', text: 'Compacted 8 messages' },
+    },
+    {
+      type: 'approval/asked',
+      seq: 8,
+      time: 2008,
+      data: { id: 'apr-1', toolName: 'bash', reason: 'Run git push' },
+    },
+    {
+      type: 'approval/decided',
+      seq: 9,
+      time: 2009,
+      data: { id: 'apr-1', outcome: 'allowed-once' },
+    },
+    {
+      type: 'permission/preset',
+      seq: 10,
+      time: 2010,
+      data: { preset: 'read-only' },
+    },
+    {
+      type: 'model/selection',
+      seq: 11,
+      time: 2011,
+      data: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' },
+    },
+    {
+      type: 'session/title',
+      seq: 12,
+      time: 2012,
+      data: { title: 'Repo Inspection' },
+    },
+    {
+      type: 'turn/end',
+      seq: 13,
+      time: 2013,
+      data: { turn: 1, reason: { kind: 'completed' } },
+    },
+  ]
+
+  const events = normalizeDshEventsToMetis('dsh-1', rawEvents)
+
+  // Should contain assistant_message + inline tool_call (for call-inline only, NOT duplicate call-dedicated)
+  assert.equal(events.every((e) => e.protocol === 'dsh' && e.sessionId === 'dsh-1'), true)
+
+  const userEv = events.find((e) => e.seq === 1)
+  assert.equal(userEv?.kind, 'user_message')
+  if (userEv?.kind === 'user_message') {
+    assert.equal(userEv.id, 'msg-u1')
+    assert.equal(userEv.text, 'Inspect repo')
+    assert.equal(userEv.timestampMs, 2001)
+  }
+
+  const noticeEv = events.find((e) => e.seq === 2)
+  assert.equal(noticeEv?.kind, 'system_notice')
+  if (noticeEv?.kind === 'system_notice') {
+    assert.equal(noticeEv.label, 'plan-mode')
+    assert.equal(noticeEv.detail, 'Stay in plan mode')
+    assert.equal(noticeEv.form, 'notice')
+  }
+
+  const seq3Events = events.filter((e) => e.seq === 3)
+  assert.equal(seq3Events.length, 2)
+  assert.equal(seq3Events[0]?.kind, 'assistant_message')
+  if (seq3Events[0]?.kind === 'assistant_message') {
+    assert.equal(seq3Events[0].text, 'Let me check the files.')
+    assert.equal(seq3Events[0].thinking, 'Need to read package.json')
+    assert.equal(seq3Events[0].reasoningTokens, 25)
+    assert.equal(seq3Events[0].turnNumber, 1)
+  }
+  assert.equal(seq3Events[1]?.kind, 'tool_call')
+  if (seq3Events[1]?.kind === 'tool_call') {
+    assert.equal(seq3Events[1].callId, 'call-inline')
+    assert.equal(seq3Events[1].name, 'read_file')
+    assert.equal(seq3Events[1].status, 'running')
+  }
+
+  const dedicatedCalls = events.filter(
+    (e) => e.kind === 'tool_call' && e.callId === 'call-dedicated',
+  )
+  assert.equal(dedicatedCalls.length, 2)
+  assert.equal(dedicatedCalls[0]?.seq, 4)
+  if (dedicatedCalls[0]?.kind === 'tool_call') {
+    assert.equal(dedicatedCalls[0].status, 'running')
+  }
+  assert.equal(dedicatedCalls[1]?.seq, 5)
+  if (dedicatedCalls[1]?.kind === 'tool_call') {
+    assert.equal(dedicatedCalls[1].name, 'bash')
+    assert.equal(dedicatedCalls[1].status, 'done')
+    assert.equal(dedicatedCalls[1].outputPreview, 'package.json\nsrc')
+    assert.equal(dedicatedCalls[1].durationMs, 35)
+    assert.equal(dedicatedCalls[1].exitCode, 0)
+  }
+
+  const cmdRun = events.find((e) => e.seq === 6)
+  assert.equal(cmdRun?.kind, 'command_receipt')
+  if (cmdRun?.kind === 'command_receipt') {
+    assert.equal(cmdRun.commandId, 'cmd-1')
+    assert.equal(cmdRun.name, 'compact')
+    assert.equal(cmdRun.args, 'keep recent')
+    assert.equal(cmdRun.status, 'running')
+  }
+
+  const cmdDone = events.find((e) => e.seq === 7)
+  assert.equal(cmdDone?.kind, 'command_receipt')
+  if (cmdDone?.kind === 'command_receipt') {
+    assert.equal(cmdDone.name, 'compact')
+    assert.equal(cmdDone.status, 'success')
+    assert.equal(cmdDone.text, 'Compacted 8 messages')
+  }
+
+  const aprAsked = events.find((e) => e.seq === 8)
+  assert.equal(aprAsked?.kind, 'permission_request')
+  const aprDecided = events.find((e) => e.seq === 9)
+  assert.equal(aprDecided?.kind, 'permission_resolved')
+  if (aprDecided?.kind === 'permission_resolved') {
+    assert.equal(aprDecided.requestId, 'apr-1')
+    assert.equal(aprDecided.decision, 'allowed-once')
+  }
+
+  const permState = events.find((e) => e.seq === 10)
+  assert.equal(permState?.kind, 'state_change')
+  if (permState?.kind === 'state_change') {
+    assert.equal(permState.permissionMode, 'plan')
+  }
+
+  const modelState = events.find((e) => e.seq === 11)
+  assert.equal(modelState?.kind, 'state_change')
+  if (modelState?.kind === 'state_change') {
+    assert.equal(modelState.model, 'deepseek-reasoner')
+    assert.equal(modelState.effort, 'high')
+  }
+
+  const titleState = events.find((e) => e.seq === 12)
+  assert.equal(titleState?.kind, 'state_change')
+  if (titleState?.kind === 'state_change') {
+    assert.equal(titleState.title, 'Repo Inspection')
+  }
+
+  const turnEnd = events.find((e) => e.seq === 13)
+  assert.equal(turnEnd?.kind, 'turn_complete')
+  if (turnEnd?.kind === 'turn_complete') {
+    assert.equal(turnEnd.stopReason, 'completed')
+  }
+})
+
+test('GET /api/metis/sessions/events supports DSH pagination, stays passive on cold sessions, and serves ACP events', async () => {
+  let resolveAgentCalls = 0
+  const dshRawRecords = [
+    {
+      type: 'event',
+      event: {
+        type: 'user/message',
+        seq: 1,
+        time: 1000,
+        data: { content: [{ type: 'text', text: 'First' }], source: { kind: 'user' } },
+      },
+    },
+    {
+      type: 'event',
+      event: {
+        type: 'assistant/message',
+        seq: 2,
+        time: 1010,
+        data: { message: { content: [{ type: 'text', text: 'Reply 1' }] } },
+      },
+    },
+    {
+      type: 'event',
+      event: {
+        type: 'turn/end',
+        seq: 3,
+        time: 1020,
+        data: { turn: 1, reason: { kind: 'completed' } },
+      },
+    },
+    {
+      type: 'event',
+      event: {
+        type: 'user/message',
+        seq: 4,
+        time: 1030,
+        data: { content: [{ type: 'text', text: 'Second' }], source: { kind: 'user' } },
+      },
+    },
+  ]
+
+  const dshCtx: DshHostContextLike = {
+    agents: {
+      get: () => undefined, // cold session!
+      list: () => [],
+    },
+    sessionController: {
+      resolveAgent: async () => {
+        resolveAgentCalls += 1
+        throw new Error('resolveAgent MUST NOT be called during passive getSessionEvents')
+      },
+      list: async () => ({
+        items: [
+          {
+            sessionId: 'dsh-cold-ev',
+            updatedAt: 1030,
+            running: false,
+            cwd: '/repo',
+            projections: {
+              kind: 'cached',
+              asOfSeq: 4,
+              values: {
+                title: 'Cold History',
+                permission: 'read-only',
+                modelSelection: {
+                  lastUsed: { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'medium' },
+                  next: null,
+                },
+              },
+            },
+          },
+        ],
+      }),
+      events: async (req) => {
+        if (req.address.kind === 'session' && req.address.sessionId === 'dsh-cold-ev') {
+          return { records: dshRawRecords, hasMore: false, cursor: 4 }
+        }
+        const err = new Error('not found') as Error & { code: string }
+        err.code = 'session/not-found'
+        throw err
+      },
+    },
+  }
+
+  const acpSession: AcpSessionViewLike = {
+    sessionId: 'acp-claude-ev',
+    driverId: 'claude',
+    cwd: '/repo',
+    title: 'ACP Thread',
+    state: 'running',
+    lastActivityMs: 5000,
+    archived: false,
+    model: 'claude-opus-4',
+    thoughtLevel: 'high',
+    permissionMode: 'auto-edit',
+    availableCommands: [{ name: '/review:pr', description: 'Review PR' }],
+    lastSeq: 3,
+  }
+  const acpEnvelopes: readonly AcpEventEnvelope[] = [
+    { seq: 1, timestamp: 4001, event: { kind: 'user_message', text: 'Hi' } },
+    { seq: 2, timestamp: 4002, event: { kind: 'message_chunk', role: 'assistant', text: 'Hello!' } },
+    { seq: 3, timestamp: 4003, event: { kind: 'state_update', state: 'idle', stopReason: 'end_turn' } },
+  ]
+  const acpService: AcpEngineServiceLike = {
+    hasSession: (id) => id === acpSession.sessionId,
+    getSessionSummary: (id) => (id === acpSession.sessionId ? acpSession : undefined),
+    listSessions: () => [acpSession],
+    setPermissionMode: async () => {},
+    startPromptAsync: () => ({ accepted: true }),
+    getSessionEvents: (sessionId, sinceSeq = 0) => {
+      if (sessionId !== acpSession.sessionId) {
+        const err = new Error(`Unknown ACP session: ${sessionId}`) as Error & { code: number }
+        err.code = -32002
+        throw err
+      }
+      return {
+        session: acpSession,
+        events: sinceSeq > 0 ? acpEnvelopes.filter((e) => e.seq > sinceSeq) : acpEnvelopes,
+      }
+    },
+  }
+
+  const runtime = new MetisHostRuntime([
+    createAcpEngineRuntime(acpService),
+    createDshEngineRuntime(dshCtx),
+  ])
+  const handler = createHostRuntimeFetchHandler(runtime)
+
+  // DSH page 1: limit=2
+  const dshPage1Res = await handler(
+    new Request(
+      `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionEvents}?sessionId=dsh-cold-ev&limit=2`,
+    ),
+  )
+  assert.equal(dshPage1Res.status, 200)
+  const dshPage1 = (await dshPage1Res.json()) as HostSessionEventsResponse
+  assert.equal(dshPage1.protocol, 'dsh')
+  assert.deepEqual(
+    dshPage1.events.map((e) => e.seq),
+    [1, 2],
+  )
+  assert.equal(dshPage1.lastSeq, 2)
+  assert.equal(dshPage1.hasMore, true)
+  assert.equal(dshPage1.title, 'Cold History')
+  assert.equal(dshPage1.permissionMode, 'plan')
+  assert.equal(dshPage1.model, 'deepseek-chat')
+  assert.equal(dshPage1.effort, 'medium')
+  assert.equal(resolveAgentCalls, 0)
+
+  // DSH page 2: sinceSeq=2&limit=2
+  const dshPage2Res = await handler(
+    new Request(
+      `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionEvents}?sessionId=dsh-cold-ev&sinceSeq=2&limit=2`,
+    ),
+  )
+  assert.equal(dshPage2Res.status, 200)
+  const dshPage2 = (await dshPage2Res.json()) as HostSessionEventsResponse
+  assert.deepEqual(
+    dshPage2.events.map((e) => e.seq),
+    [3, 4],
+  )
+  assert.equal(dshPage2.lastSeq, 4)
+  assert.equal(dshPage2.hasMore, false)
+  assert.equal(resolveAgentCalls, 0)
+
+  // ACP events with metadata & availableCommands
+  const acpRes = await handler(
+    new Request(
+      `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionEvents}?sessionId=acp-claude-ev&sinceSeq=1`,
+    ),
+  )
+  assert.equal(acpRes.status, 200)
+  const acpJson = (await acpRes.json()) as HostSessionEventsResponse
+  assert.equal(acpJson.protocol, 'acp')
+  assert.deepEqual(
+    acpJson.events.map((e) => e.kind),
+    ['assistant_delta', 'turn_complete'],
+  )
+  assert.equal(acpJson.lastSeq, 3)
+  assert.equal(acpJson.hasMore, false)
+  assert.equal(acpJson.state, 'running')
+  assert.equal(acpJson.permissionMode, 'auto-edit')
+  assert.equal(acpJson.model, 'claude-opus-4')
+  assert.equal(acpJson.effort, 'high')
+  assert.equal(acpJson.title, 'ACP Thread')
+  assert.deepEqual(
+    acpJson.availableCommands?.map((c) => c.name),
+    ['review:pr'],
+  )
+
+  // Missing sessionId -> 400
+  const missingParam = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionEvents}`),
+  )
+  assert.equal(missingParam.status, 400)
+
+  // Unknown session -> 404
+  const notFound = await handler(
+    new Request(
+      `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionEvents}?sessionId=dsh-missing`,
+    ),
+  )
+  assert.equal(notFound.status, 404)
+})
+
+test('normalizers defend against malformed payloads and non-monotonic seq values', () => {
+  // Non-array inputs never throw
+  assert.deepEqual(normalizeAcpEventsToMetis('acp-1', null as unknown as readonly AcpEventEnvelope[]), [])
+  assert.deepEqual(normalizeDshEventsToMetis('dsh-1', undefined as unknown as readonly unknown[]), [])
+
+  // ACP: null / empty / regressed seqs become strictly increasing positive ints
+  const acpOut = normalizeAcpEventsToMetis(
+    'acp-1',
+    [
+      null as unknown as AcpEventEnvelope,
+      { seq: null as unknown as number, event: { kind: 'user_message', text: 'a' } },
+      { seq: '' as unknown as number, event: { kind: 'user_message', text: 'b' } },
+      { seq: 5, event: { kind: 'user_message', text: 'c' } },
+      { seq: 2, event: { kind: 'user_message', text: 'd' } },
+      { seq: 3, event: null },
+    ],
+    () => 1234,
+  )
+  assert.deepEqual(
+    acpOut.map((e) => e.seq),
+    [1, 2, 5, 6],
+  )
+
+  // DSH: null / non-object / regressed / empty seqs stay monotonic and crash-free
+  const dshOut = normalizeDshEventsToMetis(
+    'dsh-1',
+    [
+      null,
+      42,
+      {},
+      { type: 'user/message', seq: null, data: { content: 'first' } },
+      { type: 'user/message', seq: 10, data: { content: 'second' } },
+      { type: 'user/message', seq: 4, data: { content: 'third' } },
+      { type: 'assistant/message', seq: '', data: null },
+    ],
+    { fallbackNowMs: () => 5678 },
+  )
+  assert.deepEqual(
+    dshOut.map((e) => e.seq),
+    [4, 10, 11, 12],
+  )
+})
+
+test('GET /api/metis/sessions/events handles invalid/extreme sinceSeq & limit, ACP resetRequired, and DSH same-seq page boundaries', async () => {
+  const dshRawRecords = [
+    {
+      type: 'assistant/message',
+      seq: 3,
+      time: 1000,
+      data: {
+        message: {
+          id: 'm1',
+          content: [
+            { type: 'text', text: 'Checking' },
+            { type: 'tool-call', id: 'tc-inline', name: 'read_file', arguments: '{}' },
+          ],
+        },
+      },
+    },
+    {
+      type: 'turn/end',
+      seq: 4,
+      time: 1010,
+      data: { reason: { kind: 'completed' } },
+    },
+  ]
+
+  const dshCtx: DshHostContextLike = {
+    sessionController: {
+      events: async () => ({ records: dshRawRecords, hasMore: true, cursor: 4 }),
+    },
+  }
+
+  const acpSession: AcpSessionViewLike = {
+    sessionId: 'acp-reset-1',
+    driverId: 'claude',
+    lastActivityMs: 2000,
+    permissionMode: 'default',
+    availableCommands: [],
+    lastSeq: 2,
+  }
+  const acpEnvelopes: readonly AcpEventEnvelope[] = [
+    { seq: 1, timestamp: 1001, event: { kind: 'user_message', text: 'hi' } },
+    { seq: 2, timestamp: 1002, event: { kind: 'turn_complete', stopReason: 'end_turn' } },
+  ]
+  const acpService: AcpEngineServiceLike = {
+    hasSession: (id) => id === 'acp-reset-1',
+    getSessionSummary: (id) => (id === 'acp-reset-1' ? acpSession : undefined),
+    listSessions: () => [acpSession],
+    setPermissionMode: async () => {},
+    startPromptAsync: () => ({ accepted: true }),
+    getSessionEvents: (_id, sinceSeq = 0) => {
+      if (sinceSeq > 2) {
+        return { session: acpSession, events: acpEnvelopes, resetRequired: true }
+      }
+      return {
+        session: acpSession,
+        events: sinceSeq > 0 ? acpEnvelopes.filter((e) => e.seq > sinceSeq) : acpEnvelopes,
+      }
+    },
+  }
+
+  const runtime = new MetisHostRuntime([
+    createAcpEngineRuntime(acpService),
+    createDshEngineRuntime(dshCtx),
+  ])
+  const handler = createHostRuntimeFetchHandler(runtime)
+
+  // DSH: limit=1 must NOT tear seq=3 (assistant_message + inline tool_call) across pages
+  const page1 = (await (
+    await handler(
+      new Request(
+        `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionEvents}?sessionId=dsh-1&limit=1`,
+      ),
+    )
+  ).json()) as HostSessionEventsResponse
+  assert.deepEqual(
+    page1.events.map((e) => [e.seq, e.kind]),
+    [
+      [3, 'assistant_message'],
+      [3, 'tool_call'],
+    ],
+  )
+  assert.equal(page1.lastSeq, 3)
+  assert.equal(page1.hasMore, true)
+  assert.equal(page1.truncated, true)
+
+  // Page 2 with sinceSeq=3 delivers seq=4 cleanly with hasMore=false
+  const page2 = (await (
+    await handler(
+      new Request(
+        `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionEvents}?sessionId=dsh-1&sinceSeq=3&limit=10`,
+      ),
+    )
+  ).json()) as HostSessionEventsResponse
+  assert.deepEqual(
+    page2.events.map((e) => [e.seq, e.kind]),
+    [[4, 'turn_complete']],
+  )
+  assert.equal(page2.lastSeq, 4)
+  assert.equal(page2.hasMore, false)
+
+  // DSH: full page with pageHasOlder=true sets truncated=true but hasMore=false (no forward pages)
+  const fullDsh = (await (
+    await handler(
+      new Request(
+        `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionEvents}?sessionId=dsh-1&sinceSeq=-5&limit=NaN`,
+      ),
+    )
+  ).json()) as HostSessionEventsResponse
+  assert.equal(fullDsh.events.length, 3)
+  assert.equal(fullDsh.truncated, true)
+  assert.equal(fullDsh.hasMore, false)
+  assert.equal(fullDsh.lastSeq, 4)
+
+  // DSH: oversized sinceSeq returns empty events and reports actual lastSeq (4), not 999999
+  const oversizedDsh = (await (
+    await handler(
+      new Request(
+        `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionEvents}?sessionId=dsh-1&sinceSeq=999999&limit=999999`,
+      ),
+    )
+  ).json()) as HostSessionEventsResponse
+  assert.equal(oversizedDsh.events.length, 0)
+  assert.equal(oversizedDsh.lastSeq, 4)
+  assert.equal(oversizedDsh.hasMore, false)
+
+  // ACP: oversized sinceSeq triggering resetRequired returns truncated=true and real lastSeq=2
+  const resetAcp = (await (
+    await handler(
+      new Request(
+        `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionEvents}?sessionId=acp-reset-1&sinceSeq=999`,
+      ),
+    )
+  ).json()) as HostSessionEventsResponse
+  assert.equal(resetAcp.truncated, true)
+  assert.equal(resetAcp.lastSeq, 2)
+  assert.equal(resetAcp.events.length, 2)
+
+  // Malformed sinceSeq="2abc" is ignored (treated as 0) instead of parsed as 2
+  const badSeq = (await (
+    await handler(
+      new Request(
+        `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionEvents}?sessionId=acp-reset-1&sinceSeq=2abc`,
+      ),
+    )
+  ).json()) as HostSessionEventsResponse
+  assert.equal(badSeq.events.length, 2)
+})

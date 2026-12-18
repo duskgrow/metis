@@ -12,6 +12,10 @@ import {
   mapAcpModeValue,
   normalizePermissionMode,
 } from "./permission-modes";
+import {
+  normalizeAcpAvailableCommands,
+  slashCommandsSignature,
+} from "./slash-commands";
 import { nextSeqFor } from "./snapshot-utils";
 import type {
   AssistantBlock,
@@ -502,6 +506,7 @@ export interface AcpPollerDeps {
     cwd: string,
     sessionId?: string,
   ) => void;
+  readonly onCommandsChanged?: (nodeId: string, sessionId: string) => void;
   readonly activePollIntervalMs?: number;
   readonly childWaitPollIntervalMs?: number;
 }
@@ -721,7 +726,7 @@ function upsertToolCall(
 }
 
 export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
-  const { api, state, emit, onGitRefresh } = deps;
+  const { api, state, emit, onGitRefresh, onCommandsChanged } = deps;
   const activePollMs =
     deps.activePollIntervalMs ?? DEFAULT_ACTIVE_POLL_INTERVAL_MS;
   const childWaitPollMs =
@@ -737,6 +742,24 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     string,
     ReadonlyArray<{ readonly optionId: string; readonly kind?: string }>
   >();
+
+  const syncAcpAvailableCommands = (
+    nodeId: string,
+    sessionId: string,
+    rawCommands: unknown,
+  ): boolean => {
+    if (!Array.isArray(rawCommands)) return false;
+    const normalized = normalizeAcpAvailableCommands(rawCommands);
+    const nextSig = slashCommandsSignature(normalized);
+    const prevCommands = state.commandsBySessionKey?.[sessionId];
+    if (prevCommands && slashCommandsSignature(prevCommands) === nextSig) {
+      return false;
+    }
+    if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
+    state.commandsBySessionKey[sessionId] = normalized;
+    onCommandsChanged?.(nodeId, sessionId);
+    return true;
+  };
 
   const hasActiveSubagentChildren = (parentId: string): boolean =>
     state.sessions.some(
@@ -770,7 +793,11 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     timerIntervals.set(sessionId, intervalMs);
   };
 
-  const applyEventEnvelope = (sessionId: string, env: Rec): boolean => {
+  const applyEventEnvelope = (
+    nodeId: string,
+    sessionId: string,
+    env: Rec,
+  ): boolean => {
     const seq = num(env.seq);
     if (seq !== undefined) {
       const prev = lastSeqBySession.get(sessionId) ?? 0;
@@ -1159,6 +1186,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       }
       return true;
     }
+    if (kind === "available_commands" && Array.isArray(ev.commands)) {
+      return syncAcpAvailableCommands(nodeId, sessionId, ev.commands);
+    }
     if (kind === "ineligible_detected") {
       state.lastError =
         str(ev.reason) ??
@@ -1350,7 +1380,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       changed = true;
     }
     for (const env of events) {
-      if (isRec(env) && applyEventEnvelope(sessionId, env)) changed = true;
+      if (isRec(env) && applyEventEnvelope(nodeId, sessionId, env)) changed = true;
     }
     if (deferredOptimistic.length > 0) {
       if (restoreUnmatchedOptimisticUsers(sessionId, deferredOptimistic)) {
@@ -1362,6 +1392,12 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     if (isRec(res.data.session)) {
       if (syncPendingPermissions(sessionId, res.data.session)) changed = true;
       const rawSess = res.data.session;
+      if (
+        Array.isArray(rawSess.availableCommands) &&
+        syncAcpAvailableCommands(nodeId, sessionId, rawSess.availableCommands)
+      ) {
+        changed = true;
+      }
       const sess = state.sessions.find((s) => s.id === sessionId);
       if (sess) {
         const nextTiming = parseSubagentTiming(rawSess.subagentTiming);

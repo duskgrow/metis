@@ -1,4 +1,10 @@
 import type {
+  HostEnginesListResponse,
+  HostSessionEventsResponse,
+  SlashCommandExecuteResult,
+  SlashCommandListResponse,
+} from "@metis/protocol/runtime";
+import type {
   ApprovalDecision,
   HostStatus,
   ReadingDensity,
@@ -221,6 +227,11 @@ export interface ElectronDesktopApi {
       stopActivity?: boolean;
     }): RpcRes;
     restore(req: { nodeId: string; sessionId: string }): RpcRes;
+    delete?(req: {
+      nodeId: string;
+      sessionId: string;
+      force?: boolean;
+    }): RpcRes;
     pin(req: { nodeId: string; sessionId: string; pinned: boolean }): RpcRes;
     fork(req: {
       nodeId: string;
@@ -266,6 +277,28 @@ export interface ElectronDesktopApi {
       sessionId: string;
       mode: "plan" | "default" | "auto-edit" | "full-access";
     }): RpcRes;
+  };
+  readonly commands?: {
+    list(req: {
+      nodeId: string;
+      sessionId?: string;
+      provider?: string;
+      cwd?: string;
+    }): RpcRes<SlashCommandListResponse>;
+    execute(req: {
+      nodeId: string;
+      sessionId: string;
+      line: string;
+    }): RpcRes<SlashCommandExecuteResult>;
+  };
+  readonly runtime?: {
+    engines(req: { nodeId: string }): RpcRes<HostEnginesListResponse>;
+    sessionEvents(req: {
+      nodeId: string;
+      sessionId: string;
+      sinceSeq?: number;
+      limit?: number;
+    }): RpcRes<HostSessionEventsResponse>;
   };
   readonly chat?: {
     history(req: {

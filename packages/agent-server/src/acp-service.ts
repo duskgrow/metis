@@ -1744,6 +1744,15 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       .map((s) => this.toSessionSummary(s))
   }
 
+  hasSession(sessionId: string): boolean {
+    return this.trackedSessions.has(sessionId)
+  }
+
+  getSessionSummary(sessionId: string): AcpSessionSummary | undefined {
+    const tracked = this.trackedSessions.get(sessionId)
+    return tracked ? this.toSessionSummary(tracked) : undefined
+  }
+
   async refreshAgySubagents(opts?: { readonly force?: boolean }): Promise<void> {
     const nowMs = this.now()
     const parents: TrackedSession[] = []
@@ -2189,6 +2198,13 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         409,
         'SESSION_ARCHIVED',
         '该会话已归档，请先恢复后再修改权限模式',
+      )
+    }
+    if (tracked.origin === 'subagent') {
+      throw new AcpServiceError(
+        400,
+        'SUBAGENT_READ_ONLY',
+        '子代理会话不支持修改权限模式',
       )
     }
     tracked.permissionMode = mode

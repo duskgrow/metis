@@ -1,4 +1,10 @@
 import type {
+  HostEnginesListResponse,
+  HostSessionEventsResponse,
+  SlashCommandExecuteResult,
+  SlashCommandListResponse,
+} from "@metis/protocol";
+import type {
   DesktopDensity,
   DesktopDirectNodeConfig,
   DesktopTheme,
@@ -26,6 +32,7 @@ export const METIS_IPC_CHANNELS = {
   sessionsRename: "metis:sessions:rename",
   sessionsArchive: "metis:sessions:archive",
   sessionsRestore: "metis:sessions:restore",
+  sessionsDelete: "metis:sessions:delete",
   sessionsPin: "metis:sessions:pin",
   sessionsFork: "metis:sessions:fork",
   sessionsStop: "metis:sessions:stop",
@@ -34,6 +41,12 @@ export const METIS_IPC_CHANNELS = {
   sessionsReorder: "metis:sessions:reorder",
   sessionsUpdateQueue: "metis:sessions:updateQueue",
   sessionsSetPermission: "metis:sessions:setPermission",
+
+  commandsList: "metis:commands:list",
+  commandsExecute: "metis:commands:execute",
+
+  runtimeEngines: "metis:runtime:engines",
+  runtimeSessionEvents: "metis:runtime:sessionEvents",
 
   chatHistory: "metis:chat:history",
   chatSend: "metis:chat:send",
@@ -340,6 +353,17 @@ export interface SessionCreateRequest extends NodeScopedRequest {
 export interface SessionRenameRequest extends SessionScopedRequest {
   readonly title: string;
 }
+export interface SessionArchiveRequest extends SessionScopedRequest {
+  readonly stopActivity?: boolean;
+  readonly force?: boolean;
+}
+export interface SessionDeleteRequest extends SessionScopedRequest {
+  readonly force?: boolean;
+}
+export interface RuntimeSessionEventsRequest extends SessionScopedRequest {
+  readonly sinceSeq?: number;
+  readonly limit?: number;
+}
 export interface SessionPinRequest extends SessionScopedRequest {
   readonly pinned: boolean;
 }
@@ -373,6 +397,14 @@ export type SessionPermissionMode =
   | "full-access";
 export interface SessionSetPermissionRequest extends SessionScopedRequest {
   readonly mode: SessionPermissionMode;
+}
+export interface CommandsListRequest extends NodeScopedRequest {
+  readonly sessionId?: string;
+  readonly provider?: string;
+  readonly cwd?: string;
+}
+export interface CommandsExecuteRequest extends SessionScopedRequest {
+  readonly line: string;
 }
 export interface SubagentSessionRef {
   readonly parentSessionId: string;
@@ -630,8 +662,9 @@ export interface MetisDesktopBridge {
     list(req: NodeScopedRequest): RpcRes;
     create(req: SessionCreateRequest): RpcRes;
     rename(req: SessionRenameRequest): RpcRes;
-    archive(req: SessionScopedRequest): RpcRes;
+    archive(req: SessionArchiveRequest): RpcRes;
     restore(req: SessionScopedRequest): RpcRes;
+    delete(req: SessionDeleteRequest): RpcRes;
     pin(req: SessionPinRequest): RpcRes;
     fork(req: SessionForkRequest): RpcRes;
     stop(req: SessionStopRequest): RpcRes;
@@ -640,6 +673,20 @@ export interface MetisDesktopBridge {
     reorder(req: SessionReorderRequest): RpcRes;
     updateQueue(req: SessionUpdateQueueRequest): RpcRes;
     setPermission(req: SessionSetPermissionRequest): RpcRes;
+  };
+  readonly commands: {
+    list(req: CommandsListRequest): Promise<IpcResult<SlashCommandListResponse>>;
+    execute(
+      req: CommandsExecuteRequest,
+    ): Promise<IpcResult<SlashCommandExecuteResult>>;
+  };
+  readonly runtime: {
+    engines(
+      req: NodeScopedRequest,
+    ): Promise<IpcResult<HostEnginesListResponse>>;
+    sessionEvents(
+      req: RuntimeSessionEventsRequest,
+    ): Promise<IpcResult<HostSessionEventsResponse>>;
   };
   readonly chat: {
     history(req: ChatHistoryRequest): RpcRes;

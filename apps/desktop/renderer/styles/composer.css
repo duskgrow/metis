@@ -1811,9 +1811,75 @@
   width: 100%;
 }
 .composer-suggest-menu {
-  width: min(360px, 100%);
-  max-height: 220px;
+  width: min(440px, 100%);
+  max-height: 260px;
   overflow-y: auto;
+}
+.composer-suggest-item {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 6px 8px;
+}
+.composer-suggest-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.composer-suggest-cmd {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+.composer-suggest-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--metis-text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.composer-suggest-hint {
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.composer-cmd-badge {
+  flex-shrink: 0;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 15px;
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-muted);
+}
+.composer-cmd-badge.source-metis {
+  color: var(--metis-accent);
+  border-color: color-mix(in oklch, var(--metis-accent) 30%, transparent);
+  background: color-mix(in oklch, var(--metis-accent) 10%, transparent);
+}
+.composer-cmd-badge.source-skill {
+  color: var(--metis-status-online);
+  border-color: color-mix(in oklch, var(--metis-status-online) 32%, transparent);
+  background: color-mix(in oklch, var(--metis-status-online) 10%, transparent);
+}
+.composer-suggest-desc {
+  width: 100%;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .composer-textarea {
   width: 100%;

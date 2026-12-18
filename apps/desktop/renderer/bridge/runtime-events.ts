@@ -1,0 +1,920 @@
+import type {
+  HostSessionEventsResponse,
+  HostSessionState,
+  MetisAssistantDeltaEvent,
+  MetisAssistantMessageEvent,
+  MetisCommandReceiptEvent,
+  MetisPermissionRequestEvent,
+  MetisPermissionResolvedEvent,
+  MetisSessionEvent,
+  MetisStateChangeEvent,
+  MetisSystemNoticeEvent,
+  MetisThinkingDeltaEvent,
+  MetisToolCallEvent,
+  MetisTurnCompleteEvent,
+  MetisUsageEvent,
+  MetisUserMessageEvent,
+  SlashCommandDescriptor,
+} from "@metis/protocol/runtime";
+import { formatClockTime } from "./dsh-normalizers";
+import { formatTokenCount } from "./dsh-telemetry";
+import { formatUserError } from "./error-messages";
+import {
+  isOptimisticUserMessage,
+  optimisticMatchesAuthoritative,
+} from "./optimistic-matching";
+import {
+  slashCommandsSignature,
+  upsertCommandReceiptMessage,
+} from "./slash-commands";
+import { nextSeqFor } from "./snapshot-utils";
+import type {
+  AssistantBlock,
+  DesktopSnapshot,
+  MessageItem,
+  PendingApproval,
+  SessionItem,
+  SessionStatus,
+  ToolCallItem,
+} from "./types";
+
+export interface ApplyMetisSessionEventsResult {
+  readonly changed: boolean;
+  readonly appliedEvents: number;
+  readonly lastSeq: number;
+  readonly hasMore: boolean;
+  readonly truncated: boolean;
+}
+
+function mapHostStateToDesktopStatus(state: HostSessionState): SessionStatus {
+  if (state === "error") return "idle";
+  return state;
+}
+
+function isAssistantTurnMessage(msg: MessageItem | undefined): msg is MessageItem {
+  return Boolean(
+    msg && msg.role === "assistant" && !msg.receipt && !msg.systemContext,
+  );
+}
+
+function getOrCreateMessageList(
+  state: DesktopSnapshot,
+  sessionId: string,
+): MessageItem[] {
+  const existing = state.messagesBySession[sessionId];
+  if (existing) return existing;
+  const created: MessageItem[] = [];
+  state.messagesBySession[sessionId] = created;
+  return created;
+}
+
+function findAssistantTarget(
+  list: readonly MessageItem[],
+  messageId?: string,
+): MessageItem | undefined {
+  if (messageId) {
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const msg = list[i];
+      if (isAssistantTurnMessage(msg) && msg.id === messageId) {
+        return msg;
+      }
+    }
+    return undefined;
+  }
+  const tail = list[list.length - 1];
+  if (isAssistantTurnMessage(tail) && tail.streaming) {
+    return tail;
+  }
+  return undefined;
+}
+
+function ensureStreamingAssistantMessage(
+  state: DesktopSnapshot,
+  sessionId: string,
+  opts: {
+    readonly messageId?: string;
+    readonly seq: number;
+    readonly timestampMs: number;
+  },
+): MessageItem {
+  const list = getOrCreateMessageList(state, sessionId);
+  const existing = findAssistantTarget(list, opts.messageId);
+  if (existing) {
+    existing.streaming = true;
+    if (!existing.blocks) existing.blocks = [];
+    return existing;
+  }
+  const ts = opts.timestampMs > 0 ? opts.timestampMs : Date.now();
+  const id = opts.messageId ?? `metis-a-${sessionId}-${opts.seq}`;
+  const created: MessageItem = {
+    id,
+    renderKey: id,
+    seq: nextSeqFor(list),
+    role: "assistant",
+    content: "",
+    blocks: [],
+    timestamp: formatClockTime(ts),
+    createdAt: ts,
+    startedAt: ts,
+    streaming: true,
+  };
+  list.push(created);
+  return created;
+}
+
+function appendDeltaBlock(
+  target: MessageItem,
+  kind: "text" | "reasoning",
+  delta: string,
+): boolean {
+  if (!delta) return false;
+  if (kind === "text") {
+    target.content += delta;
+  } else {
+    target.thinking = (target.thinking ?? "") + delta;
+  }
+  const blocks: AssistantBlock[] = target.blocks ? [...target.blocks] : [];
+  const tail = blocks[blocks.length - 1];
+  if (tail && tail.kind === kind) {
+    blocks[blocks.length - 1] = { ...tail, text: tail.text + delta };
+  } else {
+    blocks.push({ kind, text: delta });
+  }
+  target.blocks = blocks;
+  return true;
+}
+
+function syncToolArrays(msg: MessageItem, nextTool: ToolCallItem): void {
+  const calls = [...(msg.toolCalls ?? msg.tools ?? [])];
+  const idx = calls.findIndex((item) => item.id === nextTool.id);
+  if (idx >= 0) {
+    calls[idx] = { ...nextTool };
+  } else {
+    calls.push({ ...nextTool });
+  }
+  msg.toolCalls = calls;
+  msg.tools = calls.map((item) => ({ ...item }));
+}
+
+function findMessageWithToolCall(
+  list: readonly MessageItem[],
+  callId: string,
+): {
+  readonly message: MessageItem;
+  readonly existingTool?: ToolCallItem;
+  readonly blockIdx: number;
+  readonly toolIdx: number;
+} | null {
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const msg = list[i];
+    if (!isAssistantTurnMessage(msg)) continue;
+    const blocks = msg.blocks;
+    if (blocks) {
+      for (let bi = blocks.length - 1; bi >= 0; bi -= 1) {
+        const block = blocks[bi];
+        if (block?.kind !== "tools") continue;
+        const ti = block.tools.findIndex((t) => t.id === callId);
+        if (ti >= 0) {
+          return {
+            message: msg,
+            existingTool: block.tools[ti],
+            blockIdx: bi,
+            toolIdx: ti,
+          };
+        }
+      }
+    }
+    const existingFromArray = (msg.toolCalls ?? msg.tools)?.find(
+      (t) => t.id === callId,
+    );
+    if (existingFromArray) {
+      return {
+        message: msg,
+        existingTool: existingFromArray,
+        blockIdx: -1,
+        toolIdx: -1,
+      };
+    }
+  }
+  return null;
+}
+
+function applyUserMessageEvent(
+  state: DesktopSnapshot,
+  sessionId: string,
+  event: MetisUserMessageEvent,
+): boolean {
+  const list = getOrCreateMessageList(state, sessionId);
+  const stableId = event.id ?? `metis-u-${sessionId}-${event.seq}`;
+  if (list.some((m) => m.id === stableId)) return false;
+
+  const ts = event.timestampMs > 0 ? event.timestampMs : Date.now();
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const candidate = list[i];
+    if (!candidate) continue;
+    if (candidate.role !== "user") {
+      if (!candidate.streaming && !candidate.receipt && !candidate.systemContext) {
+        break;
+      }
+      continue;
+    }
+    if (!isOptimisticUserMessage(candidate)) break;
+    if (optimisticMatchesAuthoritative(candidate, { content: event.text })) {
+      candidate.renderKey = candidate.renderKey ?? candidate.id;
+      candidate.id = stableId;
+      candidate.createdAt = ts;
+      candidate.timestamp = formatClockTime(ts);
+      if (event.mode !== undefined) candidate.mode = event.mode;
+      return true;
+    }
+    break;
+  }
+
+  const tail = list[list.length - 1];
+  if (isAssistantTurnMessage(tail) && tail.streaming) {
+    tail.streaming = false;
+  }
+
+  list.push({
+    id: stableId,
+    seq: nextSeqFor(list),
+    role: "user",
+    content: event.text,
+    timestamp: formatClockTime(ts),
+    createdAt: ts,
+    ...(event.mode !== undefined ? { mode: event.mode } : {}),
+  });
+  return true;
+}
+
+function applyAssistantDeltaEvent(
+  state: DesktopSnapshot,
+  session: SessionItem | undefined,
+  sessionId: string,
+  event: MetisAssistantDeltaEvent,
+): boolean {
+  if (!event.text) return false;
+  const target = ensureStreamingAssistantMessage(state, sessionId, {
+    messageId: event.messageId,
+    seq: event.seq,
+    timestampMs: event.timestampMs,
+  });
+  appendDeltaBlock(target, "text", event.text);
+  if (session && !session.archived) {
+    session.status = "running";
+  }
+  return true;
+}
+
+function applyThinkingDeltaEvent(
+  state: DesktopSnapshot,
+  session: SessionItem | undefined,
+  sessionId: string,
+  event: MetisThinkingDeltaEvent,
+): boolean {
+  if (!event.text) return false;
+  const target = ensureStreamingAssistantMessage(state, sessionId, {
+    messageId: event.messageId,
+    seq: event.seq,
+    timestampMs: event.timestampMs,
+  });
+  appendDeltaBlock(target, "reasoning", event.text);
+  if (session && !session.archived) {
+    session.status = "running";
+  }
+  return true;
+}
+
+const appliedSeqBySnapshot = new WeakMap<
+  DesktopSnapshot,
+  Map<string, number>
+>();
+
+function getAppliedSeqMap(state: DesktopSnapshot): Map<string, number> {
+  let map = appliedSeqBySnapshot.get(state);
+  if (!map) {
+    map = new Map<string, number>();
+    appliedSeqBySnapshot.set(state, map);
+  }
+  return map;
+}
+
+function applyAssistantMessageEvent(
+  state: DesktopSnapshot,
+  sessionId: string,
+  event: MetisAssistantMessageEvent,
+): boolean {
+  const list = getOrCreateMessageList(state, sessionId);
+  const ts = event.timestampMs > 0 ? event.timestampMs : Date.now();
+  const stableId = event.id ?? `metis-a-${sessionId}-${event.seq}`;
+  let target: MessageItem | undefined;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const msg = list[i];
+    if (isAssistantTurnMessage(msg) && msg.id === stableId) {
+      target = msg;
+      break;
+    }
+  }
+  if (!target) {
+    const tail = list[list.length - 1];
+    if (isAssistantTurnMessage(tail) && tail.streaming) {
+      target = tail;
+    }
+  }
+
+  if (target) {
+    target.renderKey = target.renderKey ?? target.id;
+    if (event.id && target.id !== event.id) {
+      const mergedIds = new Set(target.mergedIds ?? []);
+      mergedIds.add(target.id);
+      mergedIds.add(event.id);
+      target.mergedIds = [...mergedIds];
+      target.id = event.id;
+    }
+    const blocks: AssistantBlock[] = target.blocks ? [...target.blocks] : [];
+    if (event.thinking !== undefined) {
+      target.thinking = event.thinking;
+      const lastReasoningIdx = blocks.findLastIndex(
+        (b) => b.kind === "reasoning",
+      );
+      const nextReasoning: AssistantBlock = {
+        kind: "reasoning",
+        text: event.thinking,
+        ...(event.reasoningTokens !== undefined
+          ? { reasoningTokens: event.reasoningTokens }
+          : {}),
+      };
+      if (lastReasoningIdx >= 0) {
+        blocks[lastReasoningIdx] = nextReasoning;
+      } else if (event.thinking) {
+        blocks.unshift(nextReasoning);
+      }
+    } else if (event.reasoningTokens !== undefined) {
+      const lastReasoningIdx = blocks.findLastIndex(
+        (b) => b.kind === "reasoning",
+      );
+      if (lastReasoningIdx >= 0) {
+        const existingReasoning = blocks[lastReasoningIdx]!;
+        if (existingReasoning.kind === "reasoning") {
+          blocks[lastReasoningIdx] = {
+            ...existingReasoning,
+            reasoningTokens: event.reasoningTokens,
+          };
+        }
+      }
+    }
+
+    if (event.text.length > 0) {
+      target.content = event.text;
+      const tailBlock = blocks[blocks.length - 1];
+      if (tailBlock?.kind === "text") {
+        blocks[blocks.length - 1] = { kind: "text", text: event.text };
+      } else {
+        blocks.push({ kind: "text", text: event.text });
+      }
+    }
+    target.blocks = blocks;
+    if (event.turnNumber !== undefined) target.turnNumber = event.turnNumber;
+    target.streaming = false;
+    if (target.startedAt !== undefined && ts >= target.startedAt) {
+      target.elapsedMs = Math.max(0, Math.round(ts - target.startedAt));
+    }
+    return true;
+  }
+
+  const blocks: AssistantBlock[] = [];
+  if (event.thinking) {
+    blocks.push({
+      kind: "reasoning",
+      text: event.thinking,
+      ...(event.reasoningTokens !== undefined
+        ? { reasoningTokens: event.reasoningTokens }
+        : {}),
+    });
+  }
+  if (event.text) {
+    blocks.push({ kind: "text", text: event.text });
+  }
+  list.push({
+    id: stableId,
+    renderKey: stableId,
+    seq: nextSeqFor(list),
+    role: "assistant",
+    content: event.text,
+    ...(event.thinking !== undefined ? { thinking: event.thinking } : {}),
+    blocks,
+    timestamp: formatClockTime(ts),
+    createdAt: ts,
+    ...(event.turnNumber !== undefined ? { turnNumber: event.turnNumber } : {}),
+    streaming: false,
+  });
+  return true;
+}
+
+function applyToolCallEvent(
+  state: DesktopSnapshot,
+  session: SessionItem | undefined,
+  sessionId: string,
+  event: MetisToolCallEvent,
+): boolean {
+  const list = getOrCreateMessageList(state, sessionId);
+  const found = findMessageWithToolCall(list, event.callId);
+  const target =
+    found?.message ??
+    ensureStreamingAssistantMessage(state, sessionId, {
+      seq: event.seq,
+      timestampMs: event.timestampMs,
+    });
+  const existing = found?.existingTool;
+
+  const nextTool: ToolCallItem = {
+    ...(existing ?? {}),
+    id: event.callId,
+    name: event.name || existing?.name || "tool",
+    summary: event.summary ?? existing?.summary ?? event.name,
+    status: event.status,
+    durationMs: event.durationMs ?? existing?.durationMs ?? 0,
+    ...(event.inputPreview !== undefined
+      ? { inputPreview: event.inputPreview }
+      : existing?.inputPreview !== undefined
+        ? { inputPreview: existing.inputPreview }
+        : {}),
+    ...(event.outputPreview !== undefined
+      ? { outputPreview: event.outputPreview }
+      : existing?.outputPreview !== undefined
+        ? { outputPreview: existing.outputPreview }
+        : {}),
+    ...(event.exitCode !== undefined
+      ? { exitCode: event.exitCode }
+      : existing?.exitCode !== undefined
+        ? { exitCode: existing.exitCode }
+        : {}),
+    ...(event.childSessionId !== undefined
+      ? { subagentSessionId: event.childSessionId }
+      : existing?.subagentSessionId !== undefined
+        ? { subagentSessionId: existing.subagentSessionId }
+        : {}),
+  };
+
+  const blocks: AssistantBlock[] = target.blocks ? [...target.blocks] : [];
+  if (found && found.blockIdx >= 0 && found.toolIdx >= 0) {
+    const block = blocks[found.blockIdx];
+    if (block?.kind === "tools") {
+      const nextTools = [...block.tools];
+      nextTools[found.toolIdx] = nextTool;
+      blocks[found.blockIdx] = { kind: "tools", tools: nextTools };
+    }
+  } else {
+    const tail = blocks[blocks.length - 1];
+    if (tail?.kind === "tools") {
+      blocks[blocks.length - 1] = {
+        kind: "tools",
+        tools: [...tail.tools, nextTool],
+      };
+    } else {
+      blocks.push({ kind: "tools", tools: [nextTool] });
+    }
+  }
+  target.blocks = blocks;
+  syncToolArrays(target, nextTool);
+
+  if (event.status === "running" && session && !session.archived) {
+    session.status = "running";
+  }
+  return true;
+}
+
+function applyPermissionRequestEvent(
+  state: DesktopSnapshot,
+  session: SessionItem | undefined,
+  nodeId: string,
+  sessionId: string,
+  event: MetisPermissionRequestEvent,
+): boolean {
+  const host = state.hosts.find((h) => h.id === nodeId);
+  const toolName = event.toolName ?? event.title ?? "command";
+  const command = event.command ?? event.title ?? toolName;
+  const approval: PendingApproval = {
+    id: event.requestId,
+    sessionId,
+    hostName: session?.hostName ?? host?.name ?? nodeId,
+    cwd: session?.cwd ?? "",
+    toolName,
+    command,
+    riskLevel: event.risk === "high" ? "destructive" : "write",
+    reason: event.title ?? `请求执行 ${toolName}`,
+  };
+  state.pendingApprovalsBySession[sessionId] = approval;
+  if (session && !session.archived) {
+    session.status = "approval";
+  }
+  return true;
+}
+
+function applyPermissionResolvedEvent(
+  state: DesktopSnapshot,
+  session: SessionItem | undefined,
+  sessionId: string,
+  event: MetisPermissionResolvedEvent,
+): boolean {
+  let changed = false;
+  const existing = state.pendingApprovalsBySession[sessionId];
+  if (existing && existing.id === event.requestId) {
+    delete state.pendingApprovalsBySession[sessionId];
+    changed = true;
+  }
+  if (
+    session &&
+    !session.archived &&
+    session.status === "approval" &&
+    !state.pendingApprovalsBySession[sessionId]
+  ) {
+    session.status = state.pendingQuestionsBySession[sessionId]
+      ? "question"
+      : "running";
+    changed = true;
+  }
+  return changed;
+}
+
+function applyCommandReceiptEvent(
+  state: DesktopSnapshot,
+  session: SessionItem | undefined,
+  nodeId: string,
+  sessionId: string,
+  event: MetisCommandReceiptEvent,
+): boolean {
+  const list = getOrCreateMessageList(state, sessionId);
+  const host = state.hosts.find((h) => h.id === nodeId);
+  const ts = event.timestampMs > 0 ? event.timestampMs : Date.now();
+  const commandLine = event.args
+    ? `/${event.name} ${event.args}`
+    : `/${event.name}`;
+  const detail =
+    event.text?.trim() ||
+    (event.status === "running"
+      ? `正在执行 /${event.name}...`
+      : `已执行 /${event.name}`);
+  const id = event.commandId
+    ? `cmd-${event.commandId}`
+    : `cmd-${sessionId}-${event.seq}`;
+
+  const msg: MessageItem = {
+    id,
+    seq: nextSeqFor(list),
+    role: "assistant",
+    content: detail,
+    timestamp: formatClockTime(ts),
+    createdAt: ts,
+    receipt: {
+      kind: "command",
+      decision: event.status,
+      status: event.status === "error" ? "error" : "success",
+      title: `/${event.name}`,
+      detail,
+      hostLabel: session?.hostName ?? host?.name ?? "",
+      ...(session?.cwd ? { cwd: session.cwd } : {}),
+      ...(event.commandId ? { commandId: event.commandId } : {}),
+      commandName: event.name,
+      commandLine,
+    },
+  };
+  return upsertCommandReceiptMessage(list, msg);
+}
+
+function syncAvailableCommands(
+  state: DesktopSnapshot,
+  sessionId: string,
+  commands: readonly SlashCommandDescriptor[],
+): boolean {
+  if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
+  const prev = state.commandsBySessionKey[sessionId];
+  if (prev && slashCommandsSignature(prev) === slashCommandsSignature(commands)) {
+    return false;
+  }
+  state.commandsBySessionKey[sessionId] = [...commands];
+  return true;
+}
+
+function applyStateChangeFields(
+  session: SessionItem | undefined,
+  patch: {
+    readonly state?: HostSessionState;
+    readonly permissionMode?: MetisStateChangeEvent["permissionMode"];
+    readonly model?: string;
+    readonly effort?: string;
+    readonly title?: string;
+  },
+): boolean {
+  if (!session) return false;
+  let changed = false;
+  if (patch.state !== undefined) {
+    if (patch.state === "archived") {
+      if (!session.archived || session.status !== "archived") {
+        session.archived = true;
+        session.status = "archived";
+        session.telemetry.backgroundJobs = 0;
+        changed = true;
+      }
+    } else if (!session.archived) {
+      const nextStatus = mapHostStateToDesktopStatus(patch.state);
+      if (session.status !== nextStatus) {
+        session.status = nextStatus;
+        changed = true;
+      }
+      const nextBg =
+        nextStatus === "running"
+          ? Math.max(1, session.telemetry.backgroundJobs)
+          : 0;
+      if (session.telemetry.backgroundJobs !== nextBg) {
+        session.telemetry.backgroundJobs = nextBg;
+        changed = true;
+      }
+    }
+  }
+  if (
+    patch.permissionMode !== undefined &&
+    session.permissionPreset !== patch.permissionMode
+  ) {
+    session.permissionPreset = patch.permissionMode;
+    changed = true;
+  }
+  if (patch.model !== undefined && session.model !== patch.model) {
+    session.model = patch.model;
+    changed = true;
+  }
+  if (patch.effort !== undefined && session.effort !== patch.effort) {
+    session.effort = patch.effort;
+    changed = true;
+  }
+  if (patch.title !== undefined && session.title !== patch.title) {
+    session.title = patch.title;
+    changed = true;
+  }
+  return changed;
+}
+
+function applyUsageEvent(
+  session: SessionItem | undefined,
+  event: MetisUsageEvent,
+): boolean {
+  if (!session) return false;
+  let changed = false;
+  const telemetry = session.telemetry;
+  if (event.contextUsedTokens !== undefined) {
+    const used = Math.round(event.contextUsedTokens);
+    if (telemetry.contextUsedTokens !== used) {
+      telemetry.contextUsedTokens = used;
+      changed = true;
+    }
+  }
+  if (event.contextWindowTokens !== undefined && event.contextWindowTokens > 0) {
+    const win = Math.round(event.contextWindowTokens);
+    if (telemetry.contextWindow !== win) {
+      telemetry.contextWindow = win;
+      changed = true;
+    }
+  }
+  if (event.inputTokens !== undefined) {
+    const inp = Math.round(event.inputTokens);
+    if (telemetry.uncachedInputTokens !== inp) {
+      telemetry.uncachedInputTokens = inp;
+      changed = true;
+    }
+  }
+  if (event.outputTokens !== undefined) {
+    const out = Math.round(event.outputTokens);
+    if (telemetry.outputTokens !== out) {
+      telemetry.outputTokens = out;
+      changed = true;
+    }
+  }
+  const used = telemetry.contextUsedTokens;
+  const win = telemetry.contextWindow;
+  if (used !== undefined) {
+    const nextPct =
+      win && win > 0 ? Math.min(100, Math.round((used / win) * 100)) : 0;
+    const nextTokens =
+      win && win > 0
+        ? `${formatTokenCount(used)} / ${formatTokenCount(win)}`
+        : formatTokenCount(used);
+    if (telemetry.contextPct !== nextPct) {
+      telemetry.contextPct = nextPct;
+      changed = true;
+    }
+    if (telemetry.contextTokens !== nextTokens) {
+      telemetry.contextTokens = nextTokens;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function applyTurnCompleteEvent(
+  state: DesktopSnapshot,
+  session: SessionItem | undefined,
+  sessionId: string,
+  event: MetisTurnCompleteEvent,
+): boolean {
+  let changed = false;
+  const list = state.messagesBySession[sessionId] ?? [];
+  const settledStatus: ToolCallItem["status"] = event.error ? "error" : "done";
+  for (const msg of list) {
+    if (msg.streaming) {
+      msg.streaming = false;
+      changed = true;
+    }
+    if (msg.blocks) {
+      for (let bi = 0; bi < msg.blocks.length; bi += 1) {
+        const block = msg.blocks[bi];
+        if (block?.kind !== "tools") continue;
+        if (block.tools.some((t) => t.status === "running")) {
+          msg.blocks[bi] = {
+            kind: "tools",
+            tools: block.tools.map((t) =>
+              t.status === "running" ? { ...t, status: settledStatus } : t,
+            ),
+          };
+          changed = true;
+        }
+      }
+    }
+    if (msg.toolCalls?.some((t) => t.status === "running")) {
+      msg.toolCalls = msg.toolCalls.map((t) =>
+        t.status === "running" ? { ...t, status: settledStatus } : t,
+      );
+      changed = true;
+    }
+    if (msg.tools?.some((t) => t.status === "running")) {
+      msg.tools = msg.tools.map((t) =>
+        t.status === "running" ? { ...t, status: settledStatus } : t,
+      );
+      changed = true;
+    }
+  }
+
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const msg = list[i];
+    if (isAssistantTurnMessage(msg)) {
+      if (msg.startedAt !== undefined) {
+        const endTs = event.timestampMs > 0 ? event.timestampMs : Date.now();
+        msg.elapsedMs = Math.max(0, Math.round(endTs - msg.startedAt));
+        changed = true;
+      }
+      break;
+    }
+  }
+
+  if (session && !session.archived && session.status === "running") {
+    session.status = "idle";
+    session.telemetry.backgroundJobs = 0;
+    changed = true;
+  }
+
+  if (event.error) {
+    const formatted = formatUserError(event.error);
+    state.lastError = formatted;
+    if (!state.sessionErrorsBySession) state.sessionErrorsBySession = {};
+    state.sessionErrorsBySession[sessionId] = formatted;
+    changed = true;
+  } else if (state.sessionErrorsBySession?.[sessionId]) {
+    delete state.sessionErrorsBySession[sessionId];
+    changed = true;
+  }
+
+  return changed;
+}
+
+function applySystemNoticeEvent(
+  state: DesktopSnapshot,
+  sessionId: string,
+  event: MetisSystemNoticeEvent,
+): boolean {
+  const list = getOrCreateMessageList(state, sessionId);
+  const stableId = `sys-${sessionId}-${event.seq}`;
+  if (list.some((m) => m.id === stableId)) return false;
+  const ts = event.timestampMs > 0 ? event.timestampMs : Date.now();
+  list.push({
+    id: stableId,
+    seq: nextSeqFor(list),
+    role: "user",
+    content: event.detail,
+    systemContext: {
+      label: event.label,
+      detail: event.detail,
+      ...(event.form ? { form: event.form } : {}),
+    },
+    timestamp: formatClockTime(ts),
+    createdAt: ts,
+  });
+  return true;
+}
+
+function applySingleMetisSessionEvent(
+  state: DesktopSnapshot,
+  session: SessionItem | undefined,
+  nodeId: string,
+  sessionId: string,
+  event: MetisSessionEvent,
+): boolean {
+  switch (event.kind) {
+    case "user_message":
+      return applyUserMessageEvent(state, sessionId, event);
+    case "assistant_delta":
+      return applyAssistantDeltaEvent(state, session, sessionId, event);
+    case "thinking_delta":
+      return applyThinkingDeltaEvent(state, session, sessionId, event);
+    case "assistant_message":
+      return applyAssistantMessageEvent(state, sessionId, event);
+    case "tool_call":
+      return applyToolCallEvent(state, session, sessionId, event);
+    case "permission_request":
+      return applyPermissionRequestEvent(
+        state,
+        session,
+        nodeId,
+        sessionId,
+        event,
+      );
+    case "permission_resolved":
+      return applyPermissionResolvedEvent(state, session, sessionId, event);
+    case "command_receipt":
+      return applyCommandReceiptEvent(state, session, nodeId, sessionId, event);
+    case "available_commands":
+      return syncAvailableCommands(state, sessionId, event.commands);
+    case "state_change":
+      return applyStateChangeFields(session, event);
+    case "usage":
+      return applyUsageEvent(session, event);
+    case "turn_complete":
+      return applyTurnCompleteEvent(state, session, sessionId, event);
+    case "system_notice":
+      return applySystemNoticeEvent(state, sessionId, event);
+  }
+}
+
+/**
+ * Consume a unified `HostSessionEventsResponse` (`MetisSessionEvent` envelope)
+ * from any host runtime engine (`dsh`, `acp`, or future `rpc` engines) and
+ * reconcile it into Desktop's `DesktopSnapshot` state.
+ */
+export function applyMetisSessionEventsToDesktopState(
+  state: DesktopSnapshot,
+  nodeId: string,
+  response: HostSessionEventsResponse,
+): ApplyMetisSessionEventsResult {
+  const sessionId = response.sessionId;
+  const session = state.sessions.find((s) => s.id === sessionId);
+  const appliedMap = getAppliedSeqMap(state);
+  const truncated = response.truncated === true;
+  const prevAppliedSeq = truncated ? 0 : (appliedMap.get(sessionId) ?? 0);
+  let maxBatchSeq = prevAppliedSeq;
+  let changed = false;
+  let appliedEvents = 0;
+
+  for (const event of response.events) {
+    if (!truncated && event.seq <= prevAppliedSeq) continue;
+    if (
+      applySingleMetisSessionEvent(state, session, nodeId, sessionId, event)
+    ) {
+      changed = true;
+      appliedEvents += 1;
+    }
+    if (event.seq > maxBatchSeq) {
+      maxBatchSeq = event.seq;
+    }
+  }
+
+  if (truncated) {
+    appliedMap.set(sessionId, maxBatchSeq);
+  } else if (maxBatchSeq > prevAppliedSeq) {
+    appliedMap.set(sessionId, maxBatchSeq);
+  }
+
+  if (
+    applyStateChangeFields(session, {
+      state: response.state,
+      permissionMode: response.permissionMode,
+      model: response.model,
+      effort: response.effort,
+      title: response.title,
+    })
+  ) {
+    changed = true;
+  }
+
+  if (
+    response.availableCommands !== undefined &&
+    syncAvailableCommands(state, sessionId, response.availableCommands)
+  ) {
+    changed = true;
+  }
+
+  return {
+    changed,
+    appliedEvents,
+    lastSeq: response.lastSeq,
+    hasMore: response.hasMore,
+    truncated,
+  };
+}

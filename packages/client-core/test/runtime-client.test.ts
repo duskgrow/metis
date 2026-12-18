@@ -1,0 +1,519 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import {
+  HOST_ENGINE_PROTOCOLS,
+  HOST_PERMISSION_MODES,
+  METIS_RUNTIME_ROUTES,
+  buildSessionEventsPath,
+  buildSlashCommandsListPath,
+  createMetisRuntimeClient,
+  parseHostEngineProtocol,
+  parseHostPermissionMode,
+  parseSlashCommandLine,
+  type RuntimeJsonTransport,
+} from '../dist/index.js'
+
+interface RecordedCall {
+  readonly path: string
+  readonly init?: RequestInit
+}
+
+function makeMockTransport(
+  handler: (path: string, init?: RequestInit) => unknown | Promise<unknown>,
+): { transport: RuntimeJsonTransport; calls: RecordedCall[] } {
+  const calls: RecordedCall[] = []
+  const transport: RuntimeJsonTransport = {
+    async fetchJson(path: string, init?: RequestInit): Promise<unknown> {
+      calls.push({ path, init })
+      return await handler(path, init)
+    },
+  }
+  return { transport, calls }
+}
+
+describe('client-core runtime re-exports', () => {
+  it('re-exports protocol runtime constants and parsers', () => {
+    assert.deepEqual(HOST_PERMISSION_MODES, ['plan', 'default', 'auto-edit', 'full-access'])
+    assert.equal(METIS_RUNTIME_ROUTES.commands, '/api/metis/commands')
+    assert.equal(parseHostPermissionMode('plan'), 'plan')
+    assert.equal(parseSlashCommandLine('/plan test')?.name, 'plan')
+  })
+})
+
+describe('buildSlashCommandsListPath', () => {
+  it('returns the bare commands route when query is empty or whitespace', () => {
+    assert.equal(buildSlashCommandsListPath(), '/api/metis/commands')
+    assert.equal(buildSlashCommandsListPath({}), '/api/metis/commands')
+    assert.equal(
+      buildSlashCommandsListPath({ sessionId: '  ', provider: '', cwd: '\t' }),
+      '/api/metis/commands',
+    )
+  })
+
+  it('encodes sessionId, provider, and cwd query parameters', () => {
+    const path = buildSlashCommandsListPath({
+      sessionId: 'sess 1/a',
+      provider: 'codex',
+      cwd: '/work/my project/项目',
+    })
+    const url = new URL(`http://metis.local${path}`)
+    assert.equal(url.pathname, '/api/metis/commands')
+    assert.equal(url.searchParams.get('sessionId'), 'sess 1/a')
+    assert.equal(url.searchParams.get('provider'), 'codex')
+    assert.equal(url.searchParams.get('cwd'), '/work/my project/项目')
+  })
+})
+
+describe('createMetisRuntimeClient', () => {
+  it('lists and normalizes slash commands', async () => {
+    const { transport, calls } = makeMockTransport(() => ({
+      commands: [
+        {
+          name: '/plan',
+          description: 'Switch session to plan mode',
+          source: 'metis',
+          aliases: ['/计划', 'plan-mode', '/计划', '   '],
+          inputHint: ' [task] ',
+          acceptsAttachments: false,
+          executionKind: 'action',
+        },
+        {
+          name: 'review:pr',
+          description: 'Review pull request',
+          source: 'unknown-source',
+          executionKind: 'unknown-kind',
+        },
+        {
+          name: '   ',
+          description: 'invalid empty name should be dropped',
+        },
+        null,
+      ],
+    }))
+
+    const client = createMetisRuntimeClient(transport)
+    const res = await client.listCommands({ sessionId: 's-1', provider: 'claude' })
+
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0]?.path, '/api/metis/commands?sessionId=s-1&provider=claude')
+    assert.equal(calls[0]?.init, undefined)
+
+    assert.deepEqual(res, {
+      commands: [
+        {
+          name: 'plan',
+          description: 'Switch session to plan mode',
+          source: 'metis',
+          aliases: ['计划', 'plan-mode'],
+          inputHint: '[task]',
+          acceptsAttachments: false,
+          executionKind: 'action',
+        },
+        {
+          name: 'review:pr',
+          description: 'Review pull request',
+          source: 'engine',
+          executionKind: 'prompt',
+        },
+      ],
+    })
+  })
+
+  it('handles malformed listCommands payload gracefully', async () => {
+    const { transport } = makeMockTransport(() => null)
+    const client = createMetisRuntimeClient(transport)
+    assert.deepEqual(await client.listCommands(), { commands: [] })
+  })
+
+  it('executes a slash command with POST JSON body and normalizes result', async () => {
+    const { transport, calls } = makeMockTransport(() => ({
+      outcome: 'executed',
+      commandName: '/plan',
+      message: 'Switched to plan mode',
+      statePatch: { permissionMode: 'PLAN' },
+    }))
+
+    const client = createMetisRuntimeClient(transport)
+    const result = await client.executeCommand({ sessionId: 's-42', line: '/plan audit auth' })
+
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0]?.path, '/api/metis/commands/execute')
+    assert.equal(calls[0]?.init?.method, 'POST')
+    assert.deepEqual(calls[0]?.init?.headers, { 'content-type': 'application/json' })
+    assert.deepEqual(JSON.parse(String(calls[0]?.init?.body)), {
+      sessionId: 's-42',
+      line: '/plan audit auth',
+    })
+
+    assert.deepEqual(result, {
+      outcome: 'executed',
+      commandName: 'plan',
+      message: 'Switched to plan mode',
+      statePatch: { permissionMode: 'plan' },
+    })
+  })
+
+  it('normalizes unrecognized or error executeCommand payloads', async () => {
+    const { transport } = makeMockTransport(() => ({
+      ok: false,
+      error: 'Command failed',
+      statePatch: { permissionMode: 'invalid-mode' },
+    }))
+    const client = createMetisRuntimeClient(transport)
+    const result = await client.executeCommand({ sessionId: 's-42', line: '/broken' })
+    assert.deepEqual(result, {
+      outcome: 'error',
+      message: 'Command failed',
+    })
+  })
+
+  it('sets permission mode via POST JSON body and normalizes response', async () => {
+    const { transport, calls } = makeMockTransport(() => ({
+      ok: true,
+      sessionId: 's-9',
+      mode: 'AUTO-EDIT',
+    }))
+    const client = createMetisRuntimeClient(transport)
+    const res = await client.setPermissionMode({ sessionId: 's-9', mode: 'auto-edit' })
+
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0]?.path, '/api/metis/sessions/permission-mode')
+    assert.equal(calls[0]?.init?.method, 'POST')
+    assert.deepEqual(calls[0]?.init?.headers, { 'content-type': 'application/json' })
+    assert.deepEqual(JSON.parse(String(calls[0]?.init?.body)), {
+      sessionId: 's-9',
+      mode: 'auto-edit',
+    })
+    assert.deepEqual(res, {
+      ok: true,
+      sessionId: 's-9',
+      mode: 'auto-edit',
+    })
+  })
+
+  it('falls back to requested sessionId/mode on minimal ok response and throws on ok: false', async () => {
+    const minimal = makeMockTransport(() => ({ ok: true }))
+    const minimalClient = createMetisRuntimeClient(minimal.transport)
+    assert.deepEqual(
+      await minimalClient.setPermissionMode({ sessionId: 's-1', mode: 'full-access' }),
+      { ok: true, sessionId: 's-1', mode: 'full-access' },
+    )
+
+    const failing = makeMockTransport(() => ({ ok: false, error: 'Session not found' }))
+    const failingClient = createMetisRuntimeClient(failing.transport)
+    await assert.rejects(
+      () => failingClient.setPermissionMode({ sessionId: 's-404', mode: 'plan' }),
+      /Session not found/u,
+    )
+  })
+
+  it('normalizes model and reasoningEffort in executeCommand statePatch', async () => {
+    const { transport } = makeMockTransport(() => ({
+      outcome: 'executed',
+      commandName: 'model',
+      message: 'Switched model',
+      statePatch: {
+        permissionMode: 'plan',
+        model: ' claude-opus-4 ',
+        reasoningEffort: ' high ',
+      },
+    }))
+    const client = createMetisRuntimeClient(transport)
+    const result = await client.executeCommand({ sessionId: 's-1', line: '/model claude-opus-4' })
+    assert.deepEqual(result, {
+      outcome: 'executed',
+      commandName: 'model',
+      message: 'Switched model',
+      statePatch: {
+        permissionMode: 'plan',
+        model: 'claude-opus-4',
+        reasoningEffort: 'high',
+      },
+    })
+  })
+
+  it('lists and normalizes engines with capabilities', async () => {
+    assert.deepEqual(HOST_ENGINE_PROTOCOLS, ['dsh', 'acp', 'rpc'])
+    assert.equal(parseHostEngineProtocol('acp'), 'acp')
+
+    const { transport, calls } = makeMockTransport(() => ({
+      engines: [
+        {
+          engineId: 'dsh-builtin',
+          displayName: 'DeepSeek Host',
+          protocol: 'DSH',
+          available: true,
+          capabilities: {
+            supportsQueue: true,
+            supportsSteer: true,
+            supportsCompact: true,
+          },
+        },
+        {
+          engineId: 'codex-acp',
+          protocol: 'acp',
+          available: false,
+        },
+        { engineId: '   ' },
+      ],
+    }))
+    const client = createMetisRuntimeClient(transport)
+    const res = await client.listEngines()
+
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0]?.path, METIS_RUNTIME_ROUTES.engines)
+    assert.deepEqual(res, {
+      engines: [
+        {
+          engineId: 'dsh-builtin',
+          displayName: 'DeepSeek Host',
+          protocol: 'dsh',
+          available: true,
+          capabilities: {
+            supportsQueue: true,
+            supportsSteer: true,
+            supportsFork: false,
+            supportsDelete: false,
+            supportsResume: false,
+            supportsQuestions: false,
+            supportsPermissionModes: false,
+            supportsTurnDiff: false,
+            supportsSubagentCancel: false,
+            supportsCompact: true,
+          },
+        },
+        {
+          engineId: 'codex-acp',
+          displayName: 'codex-acp',
+          protocol: 'acp',
+          available: false,
+          capabilities: {
+            supportsQueue: false,
+            supportsSteer: false,
+            supportsFork: false,
+            supportsDelete: false,
+            supportsResume: false,
+            supportsQuestions: false,
+            supportsPermissionModes: false,
+            supportsTurnDiff: false,
+            supportsSubagentCancel: false,
+            supportsCompact: false,
+          },
+        },
+      ],
+    })
+  })
+
+  it('lists, creates, prompts, cancels, configures, archives, restores, and deletes sessions', async () => {
+    const { transport, calls } = makeMockTransport((path, init) => {
+      if (path === METIS_RUNTIME_ROUTES.sessions && !init) {
+        return {
+          sessions: [
+            {
+              sessionId: 's-1',
+              engineId: 'codex-acp',
+              protocol: 'acp',
+              cwd: '/repo/metis',
+              title: 'Architecture Review',
+              state: 'running',
+              archived: false,
+              createdAtMs: 1000,
+              lastActivityMs: 2000,
+              provider: 'codex',
+              model: 'gpt-5',
+              effort: 'high',
+              permissionMode: 'AUTO-EDIT',
+              origin: 'user',
+              capabilities: { supportsResume: true, supportsPermissionModes: true },
+            },
+            { sessionId: '' },
+          ],
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessions && init?.method === 'POST') {
+        return {
+          ok: true,
+          sessionId: 's-new',
+          session: {
+            sessionId: 's-new',
+            engineId: 'claude-acp',
+            protocol: 'acp',
+            cwd: '/repo/metis',
+            state: 'idle',
+            archived: false,
+            permissionMode: 'plan',
+            capabilities: { supportsCompact: true },
+          },
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessionPrompt) {
+        return { ok: true, accepted: true, sessionId: 's-new', turnId: 't-1' }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessionCancel) {
+        return { ok: true, sessionId: 's-new', cancelled: true }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessionConfig) {
+        return { ok: true, sessionId: 's-new', model: 'gpt-5.2', reasoningEffort: 'medium' }
+      }
+      if (
+        path === METIS_RUNTIME_ROUTES.sessionArchive ||
+        path === METIS_RUNTIME_ROUTES.sessionRestore ||
+        path === METIS_RUNTIME_ROUTES.sessionDelete
+      ) {
+        return { ok: true }
+      }
+      return {}
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    const listed = await client.listSessions()
+    assert.equal(listed.sessions.length, 1)
+    assert.equal(listed.sessions[0]?.permissionMode, 'auto-edit')
+    assert.equal(listed.sessions[0]?.capabilities.supportsResume, true)
+
+    const created = await client.createSession({
+      provider: 'claude',
+      cwd: '/repo/metis',
+      permissionMode: 'plan',
+      model: 'claude-sonnet-4',
+    })
+    assert.equal(created.sessionId, 's-new')
+    assert.equal(created.session?.engineId, 'claude-acp')
+    assert.equal(created.session?.capabilities.supportsCompact, true)
+
+    const promptRes = await client.sendPrompt({
+      sessionId: 's-new',
+      text: 'Summarize changes',
+      mode: 'steer',
+      requestId: 'req-1',
+    })
+    assert.deepEqual(promptRes, { ok: true, accepted: true, sessionId: 's-new', turnId: 't-1' })
+
+    const cancelRes = await client.cancelSession({ sessionId: 's-new', isSubagent: true })
+    assert.deepEqual(cancelRes, { ok: true, sessionId: 's-new', cancelled: true })
+
+    const cfgRes = await client.setSessionConfig({
+      sessionId: 's-new',
+      configId: 'model',
+      value: 'gpt-5.2',
+    })
+    assert.deepEqual(cfgRes, {
+      ok: true,
+      sessionId: 's-new',
+      model: 'gpt-5.2',
+      reasoningEffort: 'medium',
+    })
+
+    assert.deepEqual(await client.archiveSession({ sessionId: 's-new', stopActivity: true }), {
+      ok: true,
+      sessionId: 's-new',
+    })
+    assert.deepEqual(await client.restoreSession({ sessionId: 's-new' }), {
+      ok: true,
+      sessionId: 's-new',
+    })
+    assert.deepEqual(await client.deleteSession({ sessionId: 's-new', force: true }), {
+      ok: true,
+      sessionId: 's-new',
+    })
+
+    assert.equal(calls.length, 8)
+  })
+
+  it('rejects invalid inputs and ok: false responses on Phase 2 lifecycle methods', async () => {
+    const { transport } = makeMockTransport(() => ({ ok: false, error: 'Engine offline' }))
+    const client = createMetisRuntimeClient(transport)
+
+    await assert.rejects(() => client.createSession({ provider: 'acp' }), /Engine offline/u)
+    await assert.rejects(() => client.sendPrompt({ sessionId: '  ', text: 'hi' }), /sessionId/u)
+    await assert.rejects(
+      () => client.sendPrompt({ sessionId: 's-1', text: 'hi', mode: 'bogus' as 'send' }),
+      /prompt delivery mode/u,
+    )
+    await assert.rejects(() => client.archiveSession({ sessionId: 's-1' }), /Engine offline/u)
+  })
+})
+
+describe('buildSessionEventsPath & getSessionEvents', () => {
+  it('encodes sessionId, sinceSeq, and limit query parameters', () => {
+    const path = buildSessionEventsPath({
+      sessionId: 'sess/1 a',
+      sinceSeq: 42.9,
+      limit: 100,
+    })
+    const url = new URL(`http://metis.local${path}`)
+    assert.equal(url.pathname, METIS_RUNTIME_ROUTES.sessionEvents)
+    assert.equal(url.searchParams.get('sessionId'), 'sess/1 a')
+    assert.equal(url.searchParams.get('sinceSeq'), '42')
+    assert.equal(url.searchParams.get('limit'), '100')
+
+    assert.equal(
+      buildSessionEventsPath({ sessionId: 's-1', sinceSeq: 0, limit: 0 }),
+      '/api/metis/sessions/events?sessionId=s-1&sinceSeq=0',
+    )
+    assert.throws(() => buildSessionEventsPath({ sessionId: '   ' }), /sessionId/u)
+  })
+
+  it('fetches and normalizes MetisSessionEvent batches and metadata', async () => {
+    const { transport, calls } = makeMockTransport(() => ({
+      sessionId: 's-7',
+      protocol: 'acp',
+      lastSeq: 4,
+      hasMore: true,
+      truncated: false,
+      state: 'running',
+      permissionMode: 'plan',
+      model: 'gpt-5',
+      effort: 'high',
+      title: 'Session 7',
+      availableCommands: [{ name: '/compact', description: 'Compact history', source: 'metis', executionKind: 'action' }],
+      events: [
+        { seq: 1, kind: 'user_message', text: 'hello', mode: 'send', timestampMs: 100 },
+        { seq: 2, kind: 'assistant_delta', messageId: 'm1', text: 'world', timestampMs: 110 },
+        {
+          seq: 3,
+          kind: 'tool_call',
+          callId: 'c1',
+          name: 'read_file',
+          status: 'done',
+          durationMs: 15,
+          timestampMs: 120,
+        },
+        {
+          seq: 4,
+          kind: 'permission_request',
+          requestId: 'p1',
+          toolName: 'bash',
+          risk: 'high',
+          options: [{ optionId: 'once', label: 'Allow once' }],
+          timestampMs: 130,
+        },
+        { seq: -1, kind: 'user_message', text: 'invalid seq should drop' },
+        { seq: 5, kind: 'unknown_kind', timestampMs: 140 },
+      ],
+    }))
+
+    const client = createMetisRuntimeClient(transport)
+    const res = await client.getSessionEvents({ sessionId: 's-7', sinceSeq: 0, limit: 50 })
+
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0]?.path, '/api/metis/sessions/events?sessionId=s-7&sinceSeq=0&limit=50')
+    assert.equal(res.sessionId, 's-7')
+    assert.equal(res.protocol, 'acp')
+    assert.equal(res.lastSeq, 4)
+    assert.equal(res.hasMore, true)
+    assert.equal(res.truncated, false)
+    assert.equal(res.state, 'running')
+    assert.equal(res.permissionMode, 'plan')
+    assert.equal(res.model, 'gpt-5')
+    assert.equal(res.effort, 'high')
+    assert.equal(res.title, 'Session 7')
+    assert.equal(res.availableCommands?.length, 1)
+    assert.equal(res.availableCommands?.[0]?.name, 'compact')
+    assert.equal(res.events.length, 4)
+    assert.equal(res.events[0]?.sessionId, 's-7')
+    assert.equal(res.events[0]?.protocol, 'acp')
+    assert.equal(res.events[3]?.kind, 'permission_request')
+  })
+})

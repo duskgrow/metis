@@ -3,15 +3,18 @@ import {
   applyToolResultToMessages,
   cloneBlocks,
   ensureBlocks,
+  extractCommandRunInfo,
   extractContentText,
   extractTurnChanges,
   mergeAssistantMessageIntoList,
   normalizeApprovalPayload,
   normalizeChatHistory,
+  normalizeCommandDoneEvent,
   normalizeQuestionPayload,
   normalizeWireEventMessage,
   settleRunningTools,
   stampTurnChangesOnAssistant,
+  type CommandRunInfo,
   type ToolResultApplyOptions,
 } from "./dsh-event-normalizers";
 import {
@@ -49,6 +52,11 @@ import {
   isOptimisticUserMessage,
   optimisticMatchesAuthoritative,
 } from "./optimistic-matching";
+import {
+  commandReceiptsMatch,
+  isOptimisticCommandReceipt,
+  upsertCommandReceiptMessage,
+} from "./slash-commands";
 import type {
   DesktopSnapshot,
   MessageItem,
@@ -82,6 +90,43 @@ interface ToolCallStartRecord {
   localTime: number;
 }
 const MAX_TOOL_START_ENTRIES = 500;
+const commandRunsByState = new WeakMap<
+  DesktopSnapshot,
+  Map<string, CommandRunInfo>
+>();
+const getCommandRuns = (state: DesktopSnapshot): Map<string, CommandRunInfo> => {
+  let m = commandRunsByState.get(state);
+  if (!m) {
+    m = new Map();
+    commandRunsByState.set(state, m);
+  }
+  return m;
+};
+function recordCommandRun(
+  state: DesktopSnapshot,
+  sessionId: string,
+  info: CommandRunInfo,
+): void {
+  const map = getCommandRuns(state);
+  const key = `${sessionId}\0${info.commandId}`;
+  if (map.size >= MAX_TOOL_START_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, info);
+}
+function consumeCommandRun(
+  state: DesktopSnapshot,
+  sessionId: string,
+  commandId: string | undefined,
+): CommandRunInfo | undefined {
+  if (!commandId) return undefined;
+  const map = getCommandRuns(state);
+  const key = `${sessionId}\0${commandId}`;
+  const info = map.get(key);
+  if (info) map.delete(key);
+  return info;
+}
 const toolCallStartsByState = new WeakMap<
   DesktopSnapshot,
   Map<string, ToolCallStartRecord>
@@ -687,7 +732,9 @@ export function mergeSnapshotMessages(
   const earlierPrefix: MessageItem[] = [];
   if (Number.isFinite(firstNextSeq)) {
     for (const prev of prevMsgs) {
-      if (isOptimisticUserMessage(prev)) continue;
+      if (isOptimisticUserMessage(prev) || isOptimisticCommandReceipt(prev)) {
+        continue;
+      }
       if (prev.seq > 0 && prev.seq < firstNextSeq && !nextIds.has(prev.id)) {
         earlierPrefix.push(prev);
       }
@@ -697,7 +744,9 @@ export function mergeSnapshotMessages(
   const optimisticTrailing: MessageItem[] = [];
   for (let i = prevMsgs.length - 1; i >= 0; i -= 1) {
     const prev = prevMsgs[i]!;
-    if (!isOptimisticUserMessage(prev)) break;
+    if (!isOptimisticUserMessage(prev) && !isOptimisticCommandReceipt(prev)) {
+      break;
+    }
     optimisticTrailing.unshift(prev);
   }
 
@@ -705,6 +754,34 @@ export function mergeSnapshotMessages(
   const usedCandidateIndices = new Set<number>();
   const minCandidateIndex = lastKnownNextIndex + 1;
   for (const opt of optimisticTrailing) {
+    if (isOptimisticCommandReceipt(opt)) {
+      let matchedIndex = -1;
+      for (let i = nextMsgs.length - 1; i >= minCandidateIndex; i -= 1) {
+        const candidate = nextMsgs[i];
+        if (
+          !candidate ||
+          candidate.receipt?.kind !== "command" ||
+          prevIds.has(candidate.id) ||
+          usedCandidateIndices.has(i)
+        ) {
+          continue;
+        }
+        if (commandReceiptsMatch(opt, candidate)) {
+          matchedIndex = i;
+          break;
+        }
+      }
+      if (matchedIndex >= 0) {
+        usedCandidateIndices.add(matchedIndex);
+        const candidate = nextMsgs[matchedIndex]!;
+        if (!candidate.renderKey) {
+          candidate.renderKey = opt.renderKey ?? opt.id;
+        }
+      } else {
+        trailingOptimistic.push(opt);
+      }
+      continue;
+    }
     let matchedIndex = -1;
     for (let i = nextMsgs.length - 1; i >= minCandidateIndex; i -= 1) {
       const candidate = nextMsgs[i];
@@ -885,9 +962,15 @@ function upsertWireMessage(
       msg.role === "user" &&
       last?.role === "user" &&
       last.id.startsWith("u-") &&
-      last.content.trim() === msg.content.trim()
+      optimisticMatchesAuthoritative(last, msg)
     ) {
-      list[list.length - 1] = { ...msg, renderKey: last.renderKey ?? last.id };
+      list[list.length - 1] = {
+        ...msg,
+        renderKey: last.renderKey ?? last.id,
+        ...(last.attachments && !msg.attachments
+          ? { attachments: [...last.attachments] }
+          : {}),
+      };
     } else if (msg.role === "assistant") {
       mergeAssistantMessageIntoList(list, msg);
     } else {
@@ -1036,6 +1119,32 @@ export function applySessionEvent(
     kind = str(payload.type) ?? str(payload.kind) ?? "";
   const session = state.sessions.find((x) => x.id === sessionId);
   const aborting = isSessionAborting(hooks, sessionId);
+  if (kind === "command/run") {
+    const runInfo = extractCommandRunInfo(rawPayload);
+    if (runInfo) recordCommandRun(state, sessionId, runInfo);
+    return false;
+  }
+  if (kind === "command/done") {
+    const data = isRec(payload.data) ? payload.data : payload;
+    const cmdId = str(data.commandId) ?? str(payload.commandId);
+    const runInfo = consumeCommandRun(state, sessionId, cmdId);
+    const list = state.messagesBySession[sessionId] ?? [];
+    const cmdMsg = normalizeCommandDoneEvent(
+      rawPayload,
+      nextSeqFor(list),
+      runInfo,
+      session?.hostName ?? "",
+      session?.cwd,
+    );
+    if (!cmdMsg) return false;
+    const nextMsg: MessageItem = {
+      ...cmdMsg,
+      timestamp: cmdMsg.timestamp || nowClock(),
+    };
+    const applied = upsertCommandReceiptMessage(list, nextMsg);
+    state.messagesBySession[sessionId] = list;
+    return applied;
+  }
   if (kind === "session/title") {
     const data = isRec(payload.data) ? payload.data : payload;
     const nextTitle = str(data.title) ?? str(payload.title);
@@ -1352,6 +1461,10 @@ export function applyElectronStreamBatch(
           }
           if (state.queuedMessagesBySession?.[removedSid]) {
             delete state.queuedMessagesBySession[removedSid];
+            changed = true;
+          }
+          if (state.commandsBySessionKey?.[removedSid]) {
+            delete state.commandsBySessionKey[removedSid];
             changed = true;
           }
           if (state.lastUndoArchive?.sessionId === removedSid) {

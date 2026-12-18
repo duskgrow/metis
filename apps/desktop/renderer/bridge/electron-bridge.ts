@@ -30,7 +30,15 @@ import {
   mergeSnapshotMessages,
 } from "./electron-stream";
 import { formatUserError } from "./error-messages";
+import { isOptimisticUserMessage } from "./optimistic-matching";
 import { sameWorkspacePath } from "./path-utils";
+import {
+  effectiveDraftCwd,
+  FALLBACK_METIS_PLATFORM_COMMANDS,
+  isOptimisticCommandReceipt,
+  slashCommandCacheKeyForSession,
+  slashCommandsSignature,
+} from "./slash-commands";
 import {
   formatSessionMarkdown,
   reconcileActiveSession,
@@ -82,6 +90,7 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
   const workspacesByNode = new Map<string, NormalizedWorkspaceData>();
   const abortingSessions = new Map<string, number>();
   const optimisticRunningUntil = new Map<string, number>();
+  const commandFetchSeq = new Map<string, number>();
   let followed: { nodeId: string; sessionId: string } | null = null;
 
   const emit = (): void => {
@@ -107,6 +116,84 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     state.hosts.find((h) => h.status === "online" && h.lifecycle !== "hidden")
       ?.id;
 
+  const refreshCommandsForSession = async (
+    target: SessionItem | null | undefined,
+  ): Promise<void> => {
+    if (!target) return;
+    const nodeId = target.hostId;
+    if (!nodeId) return;
+    const host = state.hosts.find((h) => h.id === nodeId);
+    if (host && host.status !== "online") return;
+    const cacheKey = slashCommandCacheKeyForSession(
+      target,
+      state.activeProvider,
+    );
+    const seq = (commandFetchSeq.get(cacheKey) ?? 0) + 1;
+    commandFetchSeq.set(cacheKey, seq);
+
+    if (!api.commands?.list) {
+      if (!state.commandsBySessionKey?.[cacheKey]) {
+        if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
+        state.commandsBySessionKey[cacheKey] = [
+          ...FALLBACK_METIS_PLATFORM_COMMANDS,
+        ];
+        emit();
+      }
+      return;
+    }
+
+    const isDraft = Boolean(target.isDraft || target.id.startsWith("draft:"));
+    const draftProvider = target.provider ?? state.activeProvider;
+    const draftCwd = effectiveDraftCwd(target);
+    const req = isDraft
+      ? {
+          nodeId,
+          ...(draftProvider ? { provider: draftProvider } : {}),
+          ...(draftCwd ? { cwd: draftCwd } : {}),
+        }
+      : {
+          nodeId,
+          sessionId: target.id,
+          ...(target.provider ? { provider: target.provider } : {}),
+          ...(target.cwd?.trim() ? { cwd: target.cwd.trim() } : {}),
+        };
+
+    const res = await safeInvoke(() => api.commands?.list(req));
+    if (commandFetchSeq.get(cacheKey) !== seq) return;
+
+    if (res?.ok && Array.isArray(res.data?.commands)) {
+      const next = res.data.commands;
+      if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
+      const prev = state.commandsBySessionKey[cacheKey];
+      if (
+        !prev ||
+        slashCommandsSignature(prev) !== slashCommandsSignature(next)
+      ) {
+        state.commandsBySessionKey[cacheKey] = [...next];
+        emit();
+      }
+      return;
+    }
+
+    if (!state.commandsBySessionKey?.[cacheKey]) {
+      if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
+      state.commandsBySessionKey[cacheKey] = [
+        ...FALLBACK_METIS_PLATFORM_COMMANDS,
+      ];
+      emit();
+    }
+  };
+
+  const refreshActiveCommands = (nodeId?: string): void => {
+    const active =
+      (state.activeSessionId
+        ? state.sessions.find((s) => s.id === state.activeSessionId)
+        : undefined) ?? state.draftSession;
+    if (!active) return;
+    if (nodeId && active.hostId !== nodeId) return;
+    void refreshCommandsForSession(active);
+  };
+
   const acpPoller = createAcpSessionPoller({
     api,
     state,
@@ -116,6 +203,10 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
         mode: "head",
         ...(sessionId ? { sessionId } : {}),
       });
+    },
+    onCommandsChanged: (_nodeId, sessionId) => {
+      const target = state.sessions.find((s) => s.id === sessionId);
+      if (target) void refreshCommandsForSession(target);
     },
   });
   const runtimeRegistry = createDefaultSessionRuntimeRegistry({
@@ -203,7 +294,10 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       const onlyOptimisticExisting = Boolean(
         existing &&
           existing.length > 0 &&
-          existing.every((m) => m.role === "user" && m.id.startsWith("u-")),
+          existing.every(
+            (m) =>
+              isOptimisticUserMessage(m) || isOptimisticCommandReceipt(m),
+          ),
       );
       if (!existing || existing.length === 0) {
         if (msgs.length > 0 || !existing)
@@ -263,6 +357,7 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
         cwd: next.cwd,
       };
       void followActive(next.hostId, next.id);
+      void refreshCommandsForSession(next);
       if (next.hostId && next.cwd) {
         void extra.refreshWorkspaceGit(next.hostId, next.cwd, {
           mode: "head",
@@ -287,6 +382,7 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       transitionActiveSession(transition);
     }
     emit();
+    refreshActiveCommands(nodeId);
     const hydratedHost = state.hosts.find((h) => h.id === nodeId);
     if (
       hydratedHost?.status === "online" &&
@@ -413,6 +509,9 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     runtimeRegistry,
     createSession: (nodeId, workspaceId, initialDraftGit) =>
       sessionActions.createSession(nodeId, workspaceId, initialDraftGit),
+    onRefreshCommands: (target) => {
+      void refreshCommandsForSession(target);
+    },
     onActiveSessionTransition: transitionActiveSession,
   });
   const sessionActions = createElectronSessionActions({
@@ -437,6 +536,9 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     },
     onWorktreeListRefresh: (hostId, cwd) => {
       void extra.listWorkspaceWorktrees(hostId, cwd);
+    },
+    onRefreshCommands: (target) => {
+      void refreshCommandsForSession(target);
     },
     onActiveSessionTransition: transitionActiveSession,
   });
@@ -503,6 +605,9 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
         };
       }
       emit();
+      if (target) {
+        void refreshCommandsForSession(target);
+      }
       if (target?.hostId && target?.cwd) {
         void extra.refreshWorkspaceGit(target.hostId, target.cwd, {
           mode: "head",

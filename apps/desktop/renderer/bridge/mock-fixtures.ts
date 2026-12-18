@@ -4,6 +4,10 @@ import {
   buildMockProviders,
 } from "./mock-models";
 import { buildAllNodeSettings } from "./mock-settings";
+import {
+  FALLBACK_METIS_PLATFORM_COMMANDS,
+  slashCommandCacheKeyForSession,
+} from "./slash-commands";
 import type {
   DesktopSnapshot,
   FixtureName,
@@ -11,6 +15,7 @@ import type {
   MessageItem,
   SessionItem,
   SessionTelemetry,
+  SlashCommandDescriptor,
   ToolCallItem,
   WorkspaceEntry,
   WorkspaceGitStatus,
@@ -820,6 +825,54 @@ function baseMessages(): Record<string, MessageItem[]> {
   };
 }
 
+export const MOCK_DSH_COMMANDS: readonly SlashCommandDescriptor[] = [
+  ...FALLBACK_METIS_PLATFORM_COMMANDS,
+  {
+    name: "goal",
+    description: "设定或更新当前会话的阶段性目标",
+    source: "engine",
+    aliases: ["目标"],
+    inputHint: "<目标描述>",
+    executionKind: "action",
+  },
+  {
+    name: "feedback",
+    description: "向当前引擎提交本次交互反馈",
+    source: "engine",
+    aliases: ["反馈"],
+    inputHint: "<反馈内容>",
+    executionKind: "action",
+  },
+];
+
+export const MOCK_ACP_COMMANDS: readonly SlashCommandDescriptor[] = [
+  ...FALLBACK_METIS_PLATFORM_COMMANDS,
+  {
+    name: "review",
+    description: "审查当前工作区改动与潜在回归风险",
+    source: "engine",
+    inputHint: "[路径或范围]",
+    executionKind: "prompt",
+  },
+  {
+    name: "skill:doc-maintenance",
+    description: "检查文档结构、术语与链接一致性",
+    source: "skill",
+    executionKind: "prompt",
+  },
+];
+
+export function mockCommandsForSession(
+  session: Pick<SessionItem, "id" | "provider">,
+  fallbackProvider?: string,
+): readonly SlashCommandDescriptor[] {
+  const effectiveProvider = session.provider ?? fallbackProvider;
+  const isAcp =
+    session.id.startsWith("acp-") ||
+    Boolean(effectiveProvider && effectiveProvider.startsWith("acp:"));
+  return isAcp ? MOCK_ACP_COMMANDS : MOCK_DSH_COMMANDS;
+}
+
 export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
   const initialSessions = baseSessions();
   const initialActive = initialSessions.find((s) => s.id === "s-1");
@@ -920,8 +973,17 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
     ],
     gitStatusByCwd: buildBaseGitStatusByCwd(),
     worktreesByRepo: buildBaseWorktreesSnapshot(),
+    commandsBySessionKey: {},
     lastUndoArchive: null,
   };
+
+  const commandsMap: Record<string, readonly SlashCommandDescriptor[]> = {};
+  for (const s of snap.sessions) {
+    commandsMap[slashCommandCacheKeyForSession(s, snap.activeProvider)] = [
+      ...mockCommandsForSession(s, snap.activeProvider),
+    ];
+  }
+  snap.commandsBySessionKey = commandsMap;
 
   if (fixture === "empty") {
     snap.sessions = [];

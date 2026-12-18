@@ -1,4 +1,12 @@
+import {
+  createMetisRuntimeClient,
+  type RuntimeJsonTransport,
+} from "@metis/client-core";
 import type { MetisNodeHandle } from "@metis/dsh-adapter";
+import {
+  parseHostPermissionMode,
+  type HostPermissionMode,
+} from "@metis/protocol";
 import type { IpcResult } from "./ipc-contract.js";
 import {
   buildPromptContent,
@@ -12,6 +20,7 @@ import {
   invalid,
   isRecord,
   ok,
+  parseHttpErrorPayload,
   parseIntOpt,
   readWorkspaceFileViaHttp,
   resolveWorkspaceCwd,
@@ -46,14 +55,7 @@ function jsonPostInit(body: Record<string, unknown>): RequestInit {
   };
 }
 
-type SessionPermissionMode = "plan" | "default" | "auto-edit" | "full-access";
-
-const SESSION_PERMISSION_MODES: readonly SessionPermissionMode[] = [
-  "plan",
-  "default",
-  "auto-edit",
-  "full-access",
-];
+type SessionPermissionMode = HostPermissionMode;
 
 const DSH_PERMISSION_PRESETS: Readonly<
   Record<SessionPermissionMode, readonly string[]>
@@ -64,10 +66,18 @@ const DSH_PERMISSION_PRESETS: Readonly<
   "full-access": ["full-access", "danger-full-access"],
 };
 
-function parseSessionPermissionMode(
-  value: string | undefined,
-): SessionPermissionMode | undefined {
-  return SESSION_PERMISSION_MODES.find((mode) => mode === value);
+function createHandleRuntimeClient(handle: MetisNodeHandle) {
+  const transport: RuntimeJsonTransport = {
+    fetchJson: (path, init) => handle.fetchJson(path, init),
+  };
+  return createMetisRuntimeClient(transport);
+}
+
+function isRuntimeRouteNotFound(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const parsed = parseHttpErrorPayload(error.message);
+  if (parsed.status !== 404) return false;
+  return parsed.code === undefined || parsed.code === "NOT_FOUND";
 }
 
 async function setAcpPermissionMode(
@@ -81,6 +91,36 @@ async function setAcpPermissionMode(
       jsonPostInit({ sessionId, mode }),
     );
     return ok(res);
+  } catch (error) {
+    return toAcpHttpError(error);
+  }
+}
+
+async function selectAcpModelLegacy(
+  handle: MetisNodeHandle,
+  sessionId: string,
+  model: string,
+  reasoningEffort?: string,
+): Promise<IpcResult<unknown>> {
+  try {
+    let lastRes: unknown = { ok: true, sessionId, model };
+    if (model && model !== "default") {
+      lastRes = await handle.fetchJson(
+        "/api/metis/acp/sessions/config",
+        jsonPostInit({ sessionId, configId: "model", value: model }),
+      );
+    }
+    if (reasoningEffort) {
+      lastRes = await handle.fetchJson(
+        "/api/metis/acp/sessions/config",
+        jsonPostInit({
+          sessionId,
+          configId: "thought_level",
+          value: reasoningEffort,
+        }),
+      );
+    }
+    return ok(lastRes);
   } catch (error) {
     return toAcpHttpError(error);
   }
@@ -378,13 +418,39 @@ async function dispatchConfigAndWorkspace(
     case "models:select": {
       const provider = strTrim(p, "provider");
       const model = strTrim(p, "model");
+      const reasoningEffort = strTrim(p, "reasoningEffort");
       if (!sessionId || !provider || !model)
         return invalid("missing_model_select_fields");
+      if (!sessionId.startsWith("draft:")) {
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.setSessionConfig({
+              sessionId,
+              provider,
+              model,
+              ...(reasoningEffort ? { reasoningEffort } : {}),
+            }),
+          );
+        } catch (error) {
+          if (!isRuntimeRouteNotFound(error)) {
+            return toAcpHttpError(error);
+          }
+          if (sessionId.startsWith("acp-")) {
+            return await selectAcpModelLegacy(
+              handle,
+              sessionId,
+              model,
+              reasoningEffort,
+            );
+          }
+        }
+      }
       const req = compactObj({
         sessionId,
         provider,
         model,
-        reasoningEffort: strTrim(p, "reasoningEffort"),
+        reasoningEffort,
       });
       return ok(await handle.invoke("session", "selectModel", [req]));
     }
@@ -790,20 +856,93 @@ export async function dispatchNodeRpc(
             : typeof p.force === "boolean"
               ? p.force
               : undefined;
-        return ok(
-          await handle.invoke("workspace", "archiveSession", [
-            compactObj({ sessionId, stopActivity }),
-          ]),
-        );
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.archiveSession({
+              sessionId,
+              ...(stopActivity !== undefined ? { stopActivity } : {}),
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            if (sessionId.startsWith("acp-")) {
+              return (
+                (await dispatchAcp(
+                  handle,
+                  "acp:sessionArchive",
+                  {
+                    ...p,
+                    ...(stopActivity !== undefined
+                      ? { force: stopActivity }
+                      : {}),
+                  },
+                  sessionId,
+                )) ?? toAcpHttpError(error)
+              );
+            }
+            return ok(
+              await handle.invoke("workspace", "archiveSession", [
+                compactObj({ sessionId, stopActivity }),
+              ]),
+            );
+          }
+          return toAcpHttpError(error);
+        }
       }
-      case "sessions:restore":
-        return !sessionId
-          ? invalid("missing_session_id")
-          : ok(
+      case "sessions:restore": {
+        if (!sessionId) return invalid("missing_session_id");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(await runtimeClient.restoreSession({ sessionId }));
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            if (sessionId.startsWith("acp-")) {
+              return (
+                (await dispatchAcp(
+                  handle,
+                  "acp:sessionRestore",
+                  p,
+                  sessionId,
+                )) ?? toAcpHttpError(error)
+              );
+            }
+            return ok(
               await handle.invoke("workspace", "unarchiveSession", [
                 { sessionId },
               ]),
             );
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "sessions:delete": {
+        if (!sessionId) return invalid("missing_session_id");
+        const force = typeof p.force === "boolean" ? p.force : undefined;
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.deleteSession({
+              sessionId,
+              ...(force !== undefined ? { force } : {}),
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            if (sessionId.startsWith("acp-")) {
+              return (
+                (await dispatchAcp(
+                  handle,
+                  "acp:sessionDelete",
+                  p,
+                  sessionId,
+                )) ?? toAcpHttpError(error)
+              );
+            }
+          }
+          return toAcpHttpError(error);
+        }
+      }
       case "sessions:pin":
         return !sessionId || typeof p.pinned !== "boolean"
           ? invalid("missing_session_or_pinned")
@@ -847,14 +986,79 @@ export async function dispatchNodeRpc(
         );
       }
       case "sessions:setPermission": {
-        const mode = parseSessionPermissionMode(strTrim(p, "mode"));
+        const mode = parseHostPermissionMode(strTrim(p, "mode"));
         if (!sessionId || !mode) return invalid("missing_permission_mode");
         if (sessionId.startsWith("draft:")) {
           return invalid("draft_session_not_materialized");
         }
-        return sessionId.startsWith("acp-")
-          ? setAcpPermissionMode(handle, sessionId, mode)
-          : setDshPermissionMode(handle, sessionId, mode);
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(await runtimeClient.setPermissionMode({ sessionId, mode }));
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return sessionId.startsWith("acp-")
+              ? setAcpPermissionMode(handle, sessionId, mode)
+              : setDshPermissionMode(handle, sessionId, mode);
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "commands:list": {
+        const provider = strTrim(p, "provider");
+        const cwd = strTrim(p, "cwd");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.listCommands({
+              ...(sessionId ? { sessionId } : {}),
+              ...(provider ? { provider } : {}),
+              ...(cwd ? { cwd } : {}),
+            }),
+          );
+        } catch (error) {
+          return toAcpHttpError(error);
+        }
+      }
+      case "commands:execute": {
+        const line =
+          typeof p.line === "string" && p.line.trim().length > 0
+            ? p.line
+            : undefined;
+        if (!sessionId || !line) return invalid("missing_command_fields");
+        if (sessionId.startsWith("draft:")) {
+          return invalid("draft_session_not_materialized");
+        }
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(await runtimeClient.executeCommand({ sessionId, line }));
+        } catch (error) {
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:engines": {
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(await runtimeClient.listEngines());
+        } catch (error) {
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:sessionEvents": {
+        if (!sessionId) return invalid("missing_session_id");
+        const sinceSeq = parseIntOpt(p.sinceSeq);
+        const limit = parseIntOpt(p.limit);
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.getSessionEvents({
+              sessionId,
+              ...(sinceSeq !== undefined ? { sinceSeq } : {}),
+              ...(limit !== undefined && limit > 0 ? { limit } : {}),
+            }),
+          );
+        } catch (error) {
+          return toAcpHttpError(error);
+        }
       }
       case "sessions:fork": {
         if (!sessionId) return invalid("missing_session_id");
@@ -873,14 +1077,43 @@ export async function dispatchNodeRpc(
         );
       }
       case "sessions:stop":
-      case "chat:abort":
+      case "chat:abort": {
         if (!sessionId) return invalid("missing_session_id");
-        if (p.isSubagent === true) {
+        const isSubagent = p.isSubagent === true;
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
           return ok(
-            await handle.invoke("subagents", "interruptByUser", [sessionId]),
+            await runtimeClient.cancelSession({
+              sessionId,
+              ...(isSubagent ? { isSubagent: true } : {}),
+            }),
           );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            if (sessionId.startsWith("acp-")) {
+              return (
+                (await dispatchAcp(
+                  handle,
+                  "acp:sessionCancel",
+                  p,
+                  sessionId,
+                )) ?? toAcpHttpError(error)
+              );
+            }
+            if (isSubagent) {
+              return ok(
+                await handle.invoke("subagents", "interruptByUser", [
+                  sessionId,
+                ]),
+              );
+            }
+            return ok(
+              await handle.invoke("session", "cancel", [{ sessionId }]),
+            );
+          }
+          return toAcpHttpError(error);
         }
-        return ok(await handle.invoke("session", "cancel", [{ sessionId }]));
+      }
       case "sessions:follow":
         return !sessionId
           ? invalid("missing_session_id")

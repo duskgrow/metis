@@ -1,14 +1,11 @@
 import type { AcpPermissionRequest } from '@metis/acp-runtime'
+import {
+  HOST_PERMISSION_MODES,
+  parseHostPermissionMode,
+  type HostPermissionMode,
+} from '@metis/protocol'
 
-export const HOST_PERMISSION_MODES = ['plan', 'default', 'auto-edit', 'full-access'] as const
-
-export type HostPermissionMode = (typeof HOST_PERMISSION_MODES)[number]
-
-export function parseHostPermissionMode(value: unknown): HostPermissionMode | undefined {
-  if (typeof value !== 'string') return undefined
-  const normalized = value.trim().toLowerCase()
-  return HOST_PERMISSION_MODES.find((mode) => mode === normalized)
-}
+export { HOST_PERMISSION_MODES, parseHostPermissionMode, type HostPermissionMode }
 
 export type AcpPermissionActionClass = 'edit' | 'command' | 'read' | 'other'
 

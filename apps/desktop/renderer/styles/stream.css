@@ -591,7 +591,8 @@
     inset 2.5px 0 0 var(--metis-status-danger),
     var(--metis-surface-highlight, inset 0 1px 0 oklch(1 0 0 / 0.06));
 }
-.receipt-card.question {
+.receipt-card.question,
+.receipt-card.command {
   box-shadow:
     inset 2.5px 0 0 var(--metis-accent),
     var(--metis-surface-highlight, inset 0 1px 0 oklch(1 0 0 / 0.06));

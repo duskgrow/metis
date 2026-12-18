@@ -18,6 +18,7 @@ export interface SessionRuntimeCapabilities {
   readonly canRename: boolean;
   readonly canPin: boolean;
   readonly supportsTurnDiff: boolean;
+  readonly supportsCompact?: boolean;
 }
 
 export interface SessionRuntimeArchiveResult {
@@ -130,6 +131,7 @@ const DSH_CAPABILITIES: SessionRuntimeCapabilities = {
   canRename: true,
   canPin: true,
   supportsTurnDiff: true,
+  supportsCompact: true,
 };
 
 const ACP_CAPABILITIES: SessionRuntimeCapabilities = {
@@ -140,6 +142,7 @@ const ACP_CAPABILITIES: SessionRuntimeCapabilities = {
   canRename: false,
   canPin: false,
   supportsTurnDiff: false,
+  supportsCompact: false,
 };
 
 export function createDshSessionRuntimeAdapter(
@@ -290,20 +293,29 @@ export function createAcpSessionRuntimeAdapter(
       };
     },
     async deleteTree(nodeId, rootId, descendantIds, opts) {
-      if (!api.acp?.sessionDelete) {
+      const invokeDelete = api.sessions?.delete
+        ? () =>
+            api.sessions?.delete?.({
+              nodeId,
+              sessionId: rootId,
+              ...(opts?.force ? { force: true } : {}),
+            })
+        : api.acp?.sessionDelete
+          ? () =>
+              api.acp?.sessionDelete?.({
+                nodeId,
+                sessionId: rootId,
+                ...(opts?.force ? { force: true } : {}),
+              })
+          : undefined;
+      if (!invokeDelete) {
         return {
           ok: false,
           code: "UNSUPPORTED_METHOD",
           error: "当前宿主暂不支持删除外部引擎会话",
         };
       }
-      const result = await safeInvoke(() =>
-        api.acp?.sessionDelete?.({
-          nodeId,
-          sessionId: rootId,
-          ...(opts?.force ? { force: true } : {}),
-        }),
-      );
+      const result = await safeInvoke(invokeDelete);
       if (isIpcSuccess(result)) {
         acpPoller?.stopPolling(rootId);
         for (const descId of descendantIds) {

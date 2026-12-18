@@ -4,26 +4,17 @@
  * and future native CLI RPC engines (e.g. `pi --mode rpc`, `codex app-server`).
  */
 
-export type EngineProtocolKind = 'dsh' | 'acp' | 'rpc'
+import type {
+  HostEngineProtocol,
+  HostRuntimeCapabilities,
+  HostRuntimeEngineDescriptor,
+} from '@metis/protocol'
 
-export interface HostEngineCapabilities {
-  readonly supportsQueue: boolean
-  readonly supportsSteer: boolean
-  readonly supportsFork: boolean
-  readonly supportsDelete: boolean
-  readonly supportsResume: boolean
-  readonly supportsQuestions: boolean
-  readonly supportsPermissionModes: boolean
-  readonly supportsTurnDiff: boolean
-  readonly supportsSubagentCancel: boolean
-}
+export type EngineProtocolKind = HostEngineProtocol
 
-export interface HostEngineDescriptor {
-  readonly engineId: string
-  readonly displayName: string
-  readonly protocol: EngineProtocolKind
-  readonly capabilities: HostEngineCapabilities
-}
+export type HostEngineCapabilities = HostRuntimeCapabilities
+
+export type HostEngineDescriptor = HostRuntimeEngineDescriptor
 
 export interface HostConfigOptionLike {
   readonly id: string

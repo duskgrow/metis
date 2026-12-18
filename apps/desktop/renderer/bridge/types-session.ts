@@ -69,11 +69,16 @@ export interface TurnDeliverable {
 }
 
 export interface AuditReceipt {
-  kind: "approval" | "question";
+  kind: "approval" | "question" | "command";
   decision: string;
+  title?: string;
   detail?: string;
   hostLabel: string;
   cwd?: string;
+  commandId?: string;
+  commandName?: string;
+  commandLine?: string;
+  status?: "success" | "error";
 }
 
 export interface ComposerAttachment {

@@ -1,0 +1,1153 @@
+import {
+  parseHostPermissionMode,
+  parseHostPromptDeliveryMode,
+  parseHostSessionState,
+  type HostPermissionMode,
+  type HostSessionState,
+  type MetisPermissionRequestOption,
+  type MetisSessionEvent,
+  type MetisSessionEventBase,
+  type SlashCommandDescriptor,
+  type SlashCommandSource,
+} from '@metis/protocol'
+
+export interface AcpEventEnvelope {
+  readonly seq: number
+  readonly timestamp?: number
+  readonly timestampMs?: number
+  readonly event: unknown
+}
+
+export interface NormalizeDshEventsOptions {
+  readonly fallbackNowMs?: () => number
+}
+
+const MAX_PREVIEW_CHARS = 500
+const SYSTEM_REMINDER_RE = /<system-reminder>([\s\S]*?)<\/system-reminder>/gi
+
+const EFFORT_OPTION_IDS: ReadonlySet<string> = new Set([
+  'thought_level',
+  'reasoning_effort',
+  'thinking_level',
+  'effort',
+  'variant',
+])
+
+const MODE_OPTION_IDS: ReadonlySet<string> = new Set([
+  'mode',
+  'permission_mode',
+  'approval_mode',
+])
+
+const MODEL_OPTION_IDS: ReadonlySet<string> = new Set(['model'])
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function optStr(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function toNonNegativeSeq(value: unknown, fallback: number): number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed.length === 0) return fallback
+    const numeric = Number(trimmed)
+    return Number.isFinite(numeric) && numeric >= 0 ? Math.floor(numeric) : fallback
+  }
+  return fallback
+}
+
+function truncatePreview(text: string): string {
+  if (text.length <= MAX_PREVIEW_CHARS) return text
+  return `${text.slice(0, MAX_PREVIEW_CHARS - 1)}…`
+}
+
+function stringifyPreview(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed.length > 0 ? truncatePreview(trimmed) : undefined
+  }
+  if (Array.isArray(value)) {
+    const textParts: string[] = []
+    for (const item of value) {
+      if (typeof item === 'string') {
+        textParts.push(item)
+      } else if (isRecord(item)) {
+        if (typeof item.text === 'string') {
+          textParts.push(item.text)
+        } else if (isRecord(item.content) && typeof item.content.text === 'string') {
+          textParts.push(item.content.text)
+        }
+      }
+    }
+    if (textParts.length > 0) {
+      return truncatePreview(textParts.join('\n').trim())
+    }
+  }
+  try {
+    const serialized = JSON.stringify(value)
+    if (!serialized || serialized === '{}' || serialized === '[]') return undefined
+    return truncatePreview(serialized)
+  } catch {
+    return truncatePreview(String(value))
+  }
+}
+
+function mapToolStatus(raw: unknown): 'running' | 'done' | 'error' {
+  if (typeof raw !== 'string') return 'running'
+  switch (raw.trim().toLowerCase()) {
+    case 'completed':
+    case 'done':
+    case 'success':
+    case 'succeeded':
+      return 'done'
+    case 'failed':
+    case 'error':
+    case 'cancelled':
+    case 'canceled':
+    case 'aborted':
+      return 'error'
+    default:
+      return 'running'
+  }
+}
+
+export function mapAcpTrackedStateToHostState(
+  rawState: string | undefined,
+  archived?: boolean,
+): HostSessionState {
+  if (archived) return 'archived'
+  switch (rawState?.trim().toLowerCase()) {
+    case 'running':
+      return 'running'
+    case 'requires_action':
+    case 'waiting_permission':
+    case 'approval':
+      return 'approval'
+    case 'question':
+      return 'question'
+    case 'archived':
+      return 'archived'
+    case 'error':
+      return 'error'
+    default:
+      return 'idle'
+  }
+}
+
+function mapDshPresetToPermissionMode(preset: unknown): HostPermissionMode | undefined {
+  if (typeof preset !== 'string') return undefined
+  switch (preset.trim().toLowerCase()) {
+    case 'plan':
+    case 'read-only':
+      return 'plan'
+    case 'default':
+    case 'workspace-write':
+      return 'default'
+    case 'auto-edit':
+      return 'auto-edit'
+    case 'full-access':
+    case 'danger-full-access':
+      return 'full-access'
+    default:
+      return parseHostPermissionMode(preset)
+  }
+}
+
+function stripLeadingSlash(name: string): string {
+  return name.trim().replace(/^\/+/, '')
+}
+
+function classifySlashCommandSource(
+  name: string,
+  description: string,
+  category?: string,
+): SlashCommandSource {
+  if (category && category.toLowerCase().includes('skill')) return 'skill'
+  if (name.toLowerCase().startsWith('skill:')) return 'skill'
+  if (/\bskill\b|技能/i.test(description)) return 'skill'
+  return 'engine'
+}
+
+function normalizeSlashCommandDescriptors(rawCommands: unknown): SlashCommandDescriptor[] {
+  if (!Array.isArray(rawCommands)) return []
+  const seen = new Set<string>()
+  const out: SlashCommandDescriptor[] = []
+  for (const item of rawCommands) {
+    if (!isRecord(item)) continue
+    const rawName = optStr(item.name)
+    if (!rawName) continue
+    const name = stripLeadingSlash(rawName)
+    if (!name) continue
+    const key = name.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+
+    const description = typeof item.description === 'string' ? item.description.trim() : ''
+    const inputHint =
+      optStr(item.inputHint) ??
+      (isRecord(item.input) ? optStr(item.input.hint) : undefined)
+    const rawSource = optStr(item.source)
+    const source: SlashCommandSource =
+      rawSource === 'metis' || rawSource === 'engine' || rawSource === 'skill'
+        ? rawSource
+        : classifySlashCommandSource(name, description, optStr(item.category))
+    const rawExecKind = optStr(item.executionKind)
+    const executionKind = rawExecKind === 'action' ? 'action' : 'prompt'
+
+    out.push({
+      name,
+      description,
+      source,
+      ...(inputHint ? { inputHint } : {}),
+      executionKind,
+    })
+  }
+  return out
+}
+
+function normalizePermissionOptions(raw: unknown): MetisPermissionRequestOption[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const options: MetisPermissionRequestOption[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    const optionId = optStr(item.optionId) ?? optStr(item.id)
+    const label = optStr(item.label) ?? optStr(item.name) ?? optionId
+    if (!optionId || !label) continue
+    const kind = optStr(item.kind)
+    options.push({
+      optionId,
+      label,
+      ...(kind ? { kind } : {}),
+    })
+  }
+  return options.length > 0 ? options : undefined
+}
+
+function extractConfigChangesFromOptions(rawOptions: unknown): {
+  readonly model?: string
+  readonly effort?: string
+  readonly permissionMode?: HostPermissionMode
+} {
+  if (!Array.isArray(rawOptions)) return {}
+  let model: string | undefined
+  let effort: string | undefined
+  let permissionMode: HostPermissionMode | undefined
+
+  for (const opt of rawOptions) {
+    if (!isRecord(opt)) continue
+    const id = optStr(opt.id)?.toLowerCase() ?? ''
+    const category = optStr(opt.category)?.toLowerCase() ?? ''
+    const value = optStr(opt.currentValue) ?? optStr(opt.value)
+    if (!value) continue
+
+    if (MODEL_OPTION_IDS.has(id) || category === 'model') {
+      model = value
+    } else if (
+      EFFORT_OPTION_IDS.has(id) ||
+      category.includes('thought') ||
+      category.includes('reason') ||
+      category.includes('think') ||
+      category.includes('effort')
+    ) {
+      effort = value
+    } else if (MODE_OPTION_IDS.has(id) || category === 'mode') {
+      const parsed = parseHostPermissionMode(value)
+      if (parsed) permissionMode = parsed
+    }
+  }
+
+  return {
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
+  }
+}
+
+/**
+ * Normalize ACP session event envelopes into unified `MetisSessionEvent` items.
+ * Preserves strictly increasing `seq` and `timestampMs` with `protocol: 'acp'`.
+ */
+export function normalizeAcpEventsToMetis(
+  sessionId: string,
+  envelopes: readonly AcpEventEnvelope[],
+  nowMs: () => number = Date.now,
+): MetisSessionEvent[] {
+  if (!Array.isArray(envelopes)) return []
+  const out: MetisSessionEvent[] = []
+  let prevSeq = 0
+
+  for (const envelope of envelopes) {
+    if (!isRecord(envelope)) continue
+    const rawSeq = toNonNegativeSeq(envelope.seq, prevSeq + 1)
+    const seq = rawSeq > prevSeq ? rawSeq : prevSeq + 1
+    const timestampMs =
+      finiteNumber(envelope.timestampMs) ?? finiteNumber(envelope.timestamp) ?? nowMs()
+
+    const ev = envelope.event
+    if (!isRecord(ev)) continue
+    const kind = optStr(ev.kind)
+    if (!kind) continue
+
+    const base: MetisSessionEventBase = {
+      seq,
+      sessionId,
+      protocol: 'acp',
+      timestampMs,
+    }
+
+    const pushEvent = (event: MetisSessionEvent): void => {
+      out.push(event)
+      prevSeq = event.seq
+    }
+
+    switch (kind) {
+      case 'user_message': {
+        if (typeof ev.text !== 'string') break
+        const id = optStr(ev.id) ?? optStr(ev.messageId)
+        const mode = parseHostPromptDeliveryMode(ev.mode)
+        pushEvent({
+          ...base,
+          kind: 'user_message',
+          ...(id ? { id } : {}),
+          text: ev.text,
+          ...(mode ? { mode } : {}),
+        })
+        break
+      }
+
+      case 'message_delta':
+      case 'message_chunk': {
+        if (typeof ev.text !== 'string') break
+        const messageId = optStr(ev.messageId) ?? optStr(ev.id)
+        if (ev.role === 'user') {
+          pushEvent({
+            ...base,
+            kind: 'user_message',
+            ...(messageId ? { id: messageId } : {}),
+            text: ev.text,
+          })
+        } else {
+          pushEvent({
+            ...base,
+            kind: 'assistant_delta',
+            ...(messageId ? { messageId } : {}),
+            text: ev.text,
+          })
+        }
+        break
+      }
+
+      case 'assistant_message': {
+        if (typeof ev.text !== 'string') break
+        const id = optStr(ev.id) ?? optStr(ev.messageId)
+        const thinking = typeof ev.thinking === 'string' ? ev.thinking : undefined
+        const reasoningTokens = finiteNumber(ev.reasoningTokens)
+        const turnNumber = finiteNumber(ev.turnNumber)
+        pushEvent({
+          ...base,
+          kind: 'assistant_message',
+          ...(id ? { id } : {}),
+          text: ev.text,
+          ...(thinking !== undefined ? { thinking } : {}),
+          ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+          ...(turnNumber !== undefined ? { turnNumber } : {}),
+        })
+        break
+      }
+
+      case 'thought_delta':
+      case 'thought_chunk': {
+        if (typeof ev.text !== 'string') break
+        const messageId = optStr(ev.messageId) ?? optStr(ev.id)
+        pushEvent({
+          ...base,
+          kind: 'thinking_delta',
+          ...(messageId ? { messageId } : {}),
+          text: ev.text,
+        })
+        break
+      }
+
+      case 'tool_call':
+      case 'tool_call_update': {
+        const tool = isRecord(ev.tool) ? ev.tool : ev
+        const callId =
+          optStr(tool.toolCallId) ?? optStr(tool.callId) ?? optStr(ev.callId) ?? `tool-${seq}`
+        const name =
+          optStr(tool.name) ??
+          optStr(tool.kind) ??
+          optStr(tool.title) ??
+          optStr(ev.name) ??
+          'tool'
+        const summary = optStr(tool.title) ?? optStr(ev.summary)
+        const status = mapToolStatus(tool.status ?? ev.status)
+        const inputPreview =
+          optStr(ev.inputPreview) ?? stringifyPreview(tool.rawInput ?? ev.rawInput)
+        const outputPreview =
+          optStr(ev.outputPreview) ??
+          stringifyPreview(tool.textContent ?? tool.rawOutput ?? tool.content ?? ev.rawOutput)
+        const durationMs = finiteNumber(tool.durationMs) ?? finiteNumber(ev.durationMs)
+        const exitCode = finiteNumber(tool.exitCode) ?? finiteNumber(ev.exitCode)
+        const isSubagent =
+          tool.isSubagentTool === true || ev.isSubagent === true ? true : undefined
+        const refs = Array.isArray(tool.referencedSessionIds)
+          ? tool.referencedSessionIds.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          : []
+        const childSessionId =
+          optStr(tool.originChildDriverSessionId) ??
+          optStr(ev.childSessionId) ??
+          refs[0]
+
+        pushEvent({
+          ...base,
+          kind: 'tool_call',
+          callId,
+          name,
+          ...(summary ? { summary } : {}),
+          status,
+          ...(inputPreview ? { inputPreview } : {}),
+          ...(outputPreview ? { outputPreview } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(isSubagent !== undefined ? { isSubagent } : {}),
+          ...(childSessionId ? { childSessionId } : {}),
+        })
+        break
+      }
+
+      case 'permission_request': {
+        const requestId = optStr(ev.requestId) ?? optStr(ev.id) ?? `perm-${seq}`
+        const toolName = optStr(ev.toolName) ?? optStr(ev.toolKind)
+        const title = optStr(ev.title)
+        const command = typeof ev.command === 'string' ? ev.command : undefined
+        const rawRisk = optStr(ev.risk)
+        const risk =
+          rawRisk === 'low' || rawRisk === 'medium' || rawRisk === 'high' ? rawRisk : undefined
+        const options = normalizePermissionOptions(ev.options)
+        pushEvent({
+          ...base,
+          kind: 'permission_request',
+          requestId,
+          ...(toolName ? { toolName } : {}),
+          ...(title ? { title } : {}),
+          ...(command !== undefined ? { command } : {}),
+          ...(risk ? { risk } : {}),
+          ...(options ? { options } : {}),
+        })
+        break
+      }
+
+      case 'permission_resolved': {
+        const requestId = optStr(ev.requestId) ?? optStr(ev.id) ?? `perm-${seq}`
+        const decision = optStr(ev.decision) ?? optStr(ev.outcome) ?? 'resolved'
+        const note = typeof ev.note === 'string' ? ev.note : undefined
+        pushEvent({
+          ...base,
+          kind: 'permission_resolved',
+          requestId,
+          decision,
+          ...(note !== undefined ? { note } : {}),
+        })
+        break
+      }
+
+      case 'available_commands': {
+        pushEvent({
+          ...base,
+          kind: 'available_commands',
+          commands: normalizeSlashCommandDescriptors(ev.commands),
+        })
+        break
+      }
+
+      case 'config_options':
+      case 'config_update': {
+        const fromOptions = extractConfigChangesFromOptions(ev.options ?? ev.configOptions)
+        const model = optStr(ev.model) ?? fromOptions.model
+        const effort = optStr(ev.effort) ?? optStr(ev.reasoningEffort) ?? optStr(ev.thoughtLevel) ?? fromOptions.effort
+        const permissionMode =
+          parseHostPermissionMode(ev.permissionMode) ?? fromOptions.permissionMode
+        pushEvent({
+          ...base,
+          kind: 'state_change',
+          ...(permissionMode ? { permissionMode } : {}),
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+        })
+        break
+      }
+
+      case 'session_info':
+      case 'session_info_update': {
+        const title = optStr(ev.title)
+        pushEvent({
+          ...base,
+          kind: 'state_change',
+          ...(title ? { title } : {}),
+        })
+        break
+      }
+
+      case 'state_change': {
+        const state =
+          parseHostSessionState(ev.state) ??
+          (typeof ev.state === 'string' ? mapAcpTrackedStateToHostState(ev.state) : undefined)
+        const permissionMode = parseHostPermissionMode(ev.permissionMode)
+        const model = optStr(ev.model)
+        const effort = optStr(ev.effort) ?? optStr(ev.reasoningEffort) ?? optStr(ev.thoughtLevel)
+        const title = optStr(ev.title)
+        pushEvent({
+          ...base,
+          kind: 'state_change',
+          ...(state ? { state } : {}),
+          ...(permissionMode ? { permissionMode } : {}),
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+          ...(title ? { title } : {}),
+        })
+        break
+      }
+
+      case 'state_update': {
+        const stopReason = optStr(ev.stopReason)
+        const errorText = isRecord(ev.error)
+          ? optStr(ev.error.message)
+          : typeof ev.error === 'string'
+            ? optStr(ev.error)
+            : undefined
+        if (ev.state === 'idle' && (stopReason || errorText)) {
+          pushEvent({
+            ...base,
+            kind: 'turn_complete',
+            ...(stopReason ? { stopReason } : {}),
+            ...(errorText ? { error: errorText } : {}),
+          })
+        } else {
+          const state = mapAcpTrackedStateToHostState(optStr(ev.state))
+          pushEvent({
+            ...base,
+            kind: 'state_change',
+            state,
+          })
+        }
+        break
+      }
+
+      case 'usage': {
+        const usage = isRecord(ev.usage) ? ev.usage : ev
+        const contextUsedTokens = finiteNumber(usage.contextUsedTokens)
+        const contextWindowTokens = finiteNumber(usage.contextWindowTokens)
+        const inputTokens = finiteNumber(usage.inputTokens)
+        const outputTokens = finiteNumber(usage.outputTokens)
+        pushEvent({
+          ...base,
+          kind: 'usage',
+          ...(contextUsedTokens !== undefined ? { contextUsedTokens } : {}),
+          ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+          ...(inputTokens !== undefined ? { inputTokens } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+        })
+        break
+      }
+
+      case 'turn_complete': {
+        const stopReason = optStr(ev.stopReason)
+        const error = isRecord(ev.error)
+          ? optStr(ev.error.message)
+          : typeof ev.error === 'string'
+            ? ev.error
+            : undefined
+        pushEvent({
+          ...base,
+          kind: 'turn_complete',
+          ...(stopReason ? { stopReason } : {}),
+          ...(error !== undefined ? { error } : {}),
+        })
+        break
+      }
+
+      case 'session_message': {
+        if (typeof ev.text !== 'string') break
+        const messageId = optStr(ev.messageId)
+        if (ev.role === 'system') {
+          pushEvent({
+            ...base,
+            kind: 'system_notice',
+            label: 'system',
+            detail: ev.text,
+          })
+        } else if (ev.role === 'delegated_task') {
+          pushEvent({
+            ...base,
+            kind: 'user_message',
+            ...(messageId ? { id: messageId } : {}),
+            text: ev.text,
+          })
+        } else if (ev.isChunk === true) {
+          pushEvent({
+            ...base,
+            kind: 'assistant_delta',
+            ...(messageId ? { messageId } : {}),
+            text: ev.text,
+          })
+        } else {
+          pushEvent({
+            ...base,
+            kind: 'assistant_message',
+            ...(messageId ? { id: messageId } : {}),
+            text: ev.text,
+          })
+        }
+        break
+      }
+
+      case 'system_notice': {
+        const label = optStr(ev.label) ?? 'system'
+        const detail = typeof ev.detail === 'string' ? ev.detail : ''
+        const form = optStr(ev.form)
+        pushEvent({
+          ...base,
+          kind: 'system_notice',
+          label,
+          detail,
+          ...(form ? { form } : {}),
+        })
+        break
+      }
+
+      case 'ineligible_detected': {
+        const detail = optStr(ev.reason) ?? 'Engine account ineligible'
+        pushEvent({
+          ...base,
+          kind: 'system_notice',
+          label: 'ineligible',
+          detail,
+        })
+        break
+      }
+
+      default:
+        break
+    }
+  }
+
+  return out
+}
+
+// ---------------------------------------------------------------------------
+// DSH Session Event Normalization
+// ---------------------------------------------------------------------------
+
+interface UnwrappedDshEvent {
+  readonly type: string
+  readonly seq: number
+  readonly timestampMs: number
+  readonly data: unknown
+}
+
+function unwrapDshEvent(
+  raw: unknown,
+  fallbackSeq: number,
+  fallbackNowMs: () => number,
+): UnwrappedDshEvent | undefined {
+  if (!isRecord(raw)) return undefined
+  const inner =
+    raw.type === 'event' && isRecord(raw.event) ? raw.event : raw
+  const type = optStr(inner.type)
+  if (!type) return undefined
+  const seq = toNonNegativeSeq(inner.seq, fallbackSeq)
+  const timestampMs =
+    finiteNumber(inner.time) ??
+    finiteNumber(inner.timestampMs) ??
+    finiteNumber(inner.timestamp) ??
+    fallbackNowMs()
+  return {
+    type,
+    seq,
+    timestampMs,
+    data: inner.data,
+  }
+}
+
+function extractTextFromDshContent(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (typeof block === 'string') {
+      parts.push(block)
+      continue
+    }
+    if (!isRecord(block)) continue
+    if (block.type === 'text' && typeof block.text === 'string') {
+      parts.push(block.text)
+    } else if (block.type === 'image') {
+      const name = isRecord(block.attachment) ? optStr(block.attachment.name) : undefined
+      parts.push(name ? `[image: ${name}]` : '[image]')
+    } else if (block.type === 'file') {
+      const name = isRecord(block.attachment) ? optStr(block.attachment.name) : undefined
+      parts.push(name ? `[file: ${name}]` : '[file]')
+    }
+  }
+  return parts.join('\n')
+}
+
+interface ExtractedAssistantParts {
+  readonly text: string
+  readonly thinking?: string
+  readonly toolCalls: ReadonlyArray<{
+    readonly callId: string
+    readonly name: string
+    readonly arguments?: unknown
+  }>
+}
+
+function extractAssistantParts(content: unknown): ExtractedAssistantParts {
+  if (typeof content === 'string') {
+    return { text: content, toolCalls: [] }
+  }
+  if (!Array.isArray(content)) {
+    return { text: '', toolCalls: [] }
+  }
+  const textParts: string[] = []
+  const thinkingParts: string[] = []
+  const toolCalls: Array<{
+    readonly callId: string
+    readonly name: string
+    readonly arguments?: unknown
+  }> = []
+
+  for (const block of content) {
+    if (typeof block === 'string') {
+      textParts.push(block)
+      continue
+    }
+    if (!isRecord(block)) continue
+    if (block.type === 'text' && typeof block.text === 'string') {
+      textParts.push(block.text)
+    } else if (
+      (block.type === 'reasoning' || block.type === 'thinking') &&
+      typeof block.text === 'string'
+    ) {
+      thinkingParts.push(block.text)
+    } else if (block.type === 'tool-call' || block.type === 'tool_use') {
+      const callId = optStr(block.id) ?? optStr(block.callId)
+      const name = optStr(block.name)
+      if (callId && name) {
+        toolCalls.push({
+          callId,
+          name,
+          arguments: block.arguments ?? block.input,
+        })
+      }
+    }
+  }
+
+  const thinking = thinkingParts.join('\n').trim()
+  return {
+    text: textParts.join(''),
+    ...(thinking.length > 0 ? { thinking } : {}),
+    toolCalls,
+  }
+}
+
+function extractSystemReminderText(text: string): string | undefined {
+  SYSTEM_REMINDER_RE.lastIndex = 0
+  const matches: string[] = []
+  let match: RegExpExecArray | null
+  while ((match = SYSTEM_REMINDER_RE.exec(text)) !== null) {
+    const inner = match[1]?.trim()
+    if (inner) matches.push(inner)
+  }
+  if (matches.length === 0) return undefined
+  return matches.join('\n')
+}
+
+/**
+ * Normalize DSH session log events (raw `SessionEvent` or `SessionEventEntry`
+ * `{ type: 'event', event }` wrappers) into unified `MetisSessionEvent` items.
+ * Strictly preserves numeric `seq`, `timestampMs`, and `protocol: 'dsh'`.
+ */
+export function normalizeDshEventsToMetis(
+  sessionId: string,
+  rawEvents: readonly unknown[],
+  opts: NormalizeDshEventsOptions = {},
+): MetisSessionEvent[] {
+  if (!Array.isArray(rawEvents)) return []
+  const fallbackNowMs = opts.fallbackNowMs ?? Date.now
+  const unwrapped: UnwrappedDshEvent[] = []
+  for (let i = 0; i < rawEvents.length; i += 1) {
+    const item = unwrapDshEvent(rawEvents[i], i + 1, fallbackNowMs)
+    if (item) unwrapped.push(item)
+  }
+
+  // Track tool/call IDs that already have dedicated `tool/call` events so we
+  // don't emit duplicate tool_call entries when assistant/message also carries
+  // `tool-call` content blocks.
+  const dedicatedToolCallIds = new Set<string>()
+  for (const ev of unwrapped) {
+    if (ev.type === 'tool/call' && isRecord(ev.data)) {
+      const callId = optStr(ev.data.callId) ?? optStr(ev.data.id)
+      if (callId) dedicatedToolCallIds.add(callId)
+    }
+  }
+
+  const toolNameByCallId = new Map<string, string>()
+  const commandNameById = new Map<string, string>()
+  const out: MetisSessionEvent[] = []
+  let prevEventSeq = 0
+
+  for (const ev of unwrapped) {
+    const seq = ev.seq > prevEventSeq ? ev.seq : prevEventSeq + 1
+    prevEventSeq = seq
+    const base: MetisSessionEventBase = {
+      seq,
+      sessionId,
+      protocol: 'dsh',
+      timestampMs: ev.timestampMs,
+    }
+    const data = isRecord(ev.data) ? ev.data : {}
+
+    switch (ev.type) {
+      case 'user/message': {
+        const msg = isRecord(data.message) ? data.message : data
+        const source = isRecord(msg.source) ? msg.source : undefined
+        const sourceKind = optStr(source?.kind)
+        const sourceForm = optStr(source?.form)
+        const rawText = extractTextFromDshContent(msg.content ?? data.text)
+        const trimmed = rawText.trim()
+
+        // System reminder wrapped in <system-reminder> tags -> system_notice
+        let userText = rawText
+        if (trimmed.includes('<system-reminder>')) {
+          const stripped = trimmed.replace(SYSTEM_REMINDER_RE, '').trim()
+          const reminderDetail = extractSystemReminderText(trimmed) ?? trimmed
+          if (!stripped) {
+            out.push({
+              ...base,
+              kind: 'system_notice',
+              label: sourceKind ?? 'system-reminder',
+              detail: reminderDetail,
+              form: sourceForm ?? 'notice',
+            })
+            break
+          }
+          userText = stripped
+        }
+
+        // Non-human injected contexts (notice/snapshot/instructions/catalog/relay/recall)
+        const isSyntheticSource =
+          sourceForm !== undefined ||
+          (sourceKind !== undefined &&
+            sourceKind !== 'user' &&
+            sourceKind !== 'user-rpc' &&
+            sourceKind !== 'retry' &&
+            sourceKind !== 'retry-rpc')
+
+        if (isSyntheticSource) {
+          const summary = optStr(source?.summary)
+          const detail = summary ?? trimmed
+          if (detail.length > 0) {
+            out.push({
+              ...base,
+              kind: 'system_notice',
+              label: sourceKind ?? 'system',
+              detail,
+              ...(sourceForm ? { form: sourceForm } : {}),
+            })
+          }
+          break
+        }
+
+        const id = optStr(msg.id)
+        const mode = parseHostPromptDeliveryMode(data.mode ?? source?.delivery)
+        out.push({
+          ...base,
+          kind: 'user_message',
+          ...(id ? { id } : {}),
+          text: userText,
+          ...(mode ? { mode } : {}),
+        })
+        break
+      }
+
+      case 'assistant/message': {
+        const msg = isRecord(data.message) ? data.message : data
+        const parts = extractAssistantParts(msg.content ?? data.text)
+        const id = optStr(msg.id)
+        const usage = isRecord(data.usage) ? data.usage : undefined
+        const reasoningTokens = finiteNumber(usage?.reasoningTokens ?? data.reasoningTokens)
+        const turnNumber = finiteNumber(data.turn ?? data.turnNumber)
+
+        if (parts.text.length > 0 || parts.thinking !== undefined || parts.toolCalls.length === 0) {
+          out.push({
+            ...base,
+            kind: 'assistant_message',
+            ...(id ? { id } : {}),
+            text: parts.text,
+            ...(parts.thinking !== undefined ? { thinking: parts.thinking } : {}),
+            ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+            ...(turnNumber !== undefined ? { turnNumber } : {}),
+          })
+        }
+
+        for (const tc of parts.toolCalls) {
+          toolNameByCallId.set(tc.callId, tc.name)
+          if (!dedicatedToolCallIds.has(tc.callId)) {
+            const inputPreview = stringifyPreview(tc.arguments)
+            out.push({
+              ...base,
+              kind: 'tool_call',
+              callId: tc.callId,
+              name: tc.name,
+              status: 'running',
+              ...(inputPreview ? { inputPreview } : {}),
+            })
+          }
+        }
+        break
+      }
+
+      case 'tool/call': {
+        const callId = optStr(data.callId) ?? optStr(data.id) ?? `tool-${ev.seq}`
+        const name = optStr(data.name) ?? 'tool'
+        toolNameByCallId.set(callId, name)
+        const inputPreview = stringifyPreview(data.arguments ?? data.input)
+        const summary = optStr(data.summary) ?? optStr(data.title)
+        const childSessionId = optStr(data.childSessionId)
+        const isSubagent = data.isSubagent === true ? true : undefined
+        out.push({
+          ...base,
+          kind: 'tool_call',
+          callId,
+          name,
+          ...(summary ? { summary } : {}),
+          status: 'running',
+          ...(inputPreview ? { inputPreview } : {}),
+          ...(isSubagent !== undefined ? { isSubagent } : {}),
+          ...(childSessionId ? { childSessionId } : {}),
+        })
+        break
+      }
+
+      case 'tool/result': {
+        const msg = isRecord(data.message) ? data.message : undefined
+        const msgSource = isRecord(msg?.source) ? msg.source : undefined
+        const meta = isRecord(data.meta) ? data.meta : undefined
+        const callId =
+          optStr(msg?.toolCallId) ??
+          optStr(msgSource?.callId) ??
+          optStr(data.callId) ??
+          `tool-${ev.seq}`
+        const name = optStr(data.name) ?? toolNameByCallId.get(callId) ?? 'tool'
+        const isError = Boolean(msg?.isError === true || data.isError === true || isRecord(data.error))
+        const errorReason = isRecord(data.error) ? optStr(data.error.reason) : undefined
+        const outputPreview =
+          stringifyPreview(msg?.content ?? data.content ?? data.output) ?? errorReason
+        const durationMs = finiteNumber(meta?.durationMs) ?? finiteNumber(data.durationMs)
+        const exitCode = finiteNumber(meta?.exitCode) ?? finiteNumber(data.exitCode)
+        const childSessionId =
+          optStr(meta?.childSessionId) ?? optStr(meta?.sessionId) ?? optStr(data.childSessionId)
+        const isSubagent =
+          meta?.isSubagent === true || data.isSubagent === true || childSessionId !== undefined
+            ? true
+            : undefined
+
+        out.push({
+          ...base,
+          kind: 'tool_call',
+          callId,
+          name,
+          status: isError ? 'error' : 'done',
+          ...(outputPreview ? { outputPreview } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(isSubagent !== undefined ? { isSubagent } : {}),
+          ...(childSessionId ? { childSessionId } : {}),
+        })
+        break
+      }
+
+      case 'command/run': {
+        const commandId = optStr(data.commandId)
+        const rawName = optStr(data.name) ?? 'command'
+        const name = stripLeadingSlash(rawName)
+        if (commandId) commandNameById.set(commandId, name)
+        const args = typeof data.args === 'string' && data.args.length > 0 ? data.args : undefined
+        out.push({
+          ...base,
+          kind: 'command_receipt',
+          ...(commandId ? { commandId } : {}),
+          name,
+          ...(args !== undefined ? { args } : {}),
+          status: 'running',
+        })
+        break
+      }
+
+      case 'command/done': {
+        const commandId = optStr(data.commandId)
+        const rawName =
+          optStr(data.name) ?? (commandId ? commandNameById.get(commandId) : undefined) ?? 'command'
+        const name = stripLeadingSlash(rawName)
+        const isError = data.kind === 'error' || data.status === 'error'
+        const text = typeof data.text === 'string' ? data.text : undefined
+        out.push({
+          ...base,
+          kind: 'command_receipt',
+          ...(commandId ? { commandId } : {}),
+          name,
+          status: isError ? 'error' : 'success',
+          ...(text !== undefined ? { text } : {}),
+        })
+        break
+      }
+
+      case 'turn/end': {
+        const reason = data.reason
+        let stopReason: string | undefined
+        let error: string | undefined
+        if (typeof reason === 'string') {
+          stopReason = optStr(reason)
+        } else if (isRecord(reason)) {
+          stopReason = optStr(reason.kind)
+          if (reason.kind === 'error' && isRecord(reason.error)) {
+            error = optStr(reason.error.message)
+          } else if (typeof reason.error === 'string') {
+            error = optStr(reason.error)
+          }
+        }
+        if (error === undefined && typeof data.error === 'string') {
+          error = optStr(data.error)
+        }
+        out.push({
+          ...base,
+          kind: 'turn_complete',
+          ...(stopReason ? { stopReason } : {}),
+          ...(error !== undefined ? { error } : {}),
+        })
+        break
+      }
+
+      case 'approval/asked': {
+        const requestId = optStr(data.id) ?? optStr(data.requestId) ?? `approval-${ev.seq}`
+        const toolName = optStr(data.toolName)
+        const title = optStr(data.reason) ?? optStr(data.title)
+        out.push({
+          ...base,
+          kind: 'permission_request',
+          requestId,
+          ...(toolName ? { toolName } : {}),
+          ...(title ? { title } : {}),
+        })
+        break
+      }
+
+      case 'approval/decided': {
+        const requestId = optStr(data.id) ?? optStr(data.requestId) ?? `approval-${ev.seq}`
+        const decision = optStr(data.outcome) ?? optStr(data.decision) ?? 'resolved'
+        const note = typeof data.note === 'string' ? data.note : undefined
+        out.push({
+          ...base,
+          kind: 'permission_resolved',
+          requestId,
+          decision,
+          ...(note !== undefined ? { note } : {}),
+        })
+        break
+      }
+
+      case 'permission/preset': {
+        const permissionMode = mapDshPresetToPermissionMode(data.preset)
+        if (permissionMode) {
+          out.push({
+            ...base,
+            kind: 'state_change',
+            permissionMode,
+          })
+        }
+        break
+      }
+
+      case 'plan/mode': {
+        if (typeof data.active === 'boolean') {
+          out.push({
+            ...base,
+            kind: 'state_change',
+            permissionMode: data.active ? 'plan' : 'default',
+          })
+        }
+        break
+      }
+
+      case 'model/selection': {
+        const model = optStr(data.model)
+        const effort = optStr(data.reasoningEffort)
+        if (model || effort) {
+          out.push({
+            ...base,
+            kind: 'state_change',
+            ...(model ? { model } : {}),
+            ...(effort ? { effort } : {}),
+          })
+        }
+        break
+      }
+
+      case 'session/title': {
+        const title = optStr(data.title)
+        if (title) {
+          out.push({
+            ...base,
+            kind: 'state_change',
+            title,
+          })
+        }
+        break
+      }
+
+      case 'usage':
+      case 'session/usage': {
+        const usage = isRecord(data.usage) ? data.usage : data
+        const contextUsedTokens = finiteNumber(usage.contextUsedTokens)
+        const contextWindowTokens = finiteNumber(usage.contextWindowTokens)
+        const inputTokens = finiteNumber(usage.inputTokens)
+        const outputTokens = finiteNumber(usage.outputTokens)
+        if (
+          contextUsedTokens !== undefined ||
+          contextWindowTokens !== undefined ||
+          inputTokens !== undefined ||
+          outputTokens !== undefined
+        ) {
+          out.push({
+            ...base,
+            kind: 'usage',
+            ...(contextUsedTokens !== undefined ? { contextUsedTokens } : {}),
+            ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+            ...(inputTokens !== undefined ? { inputTokens } : {}),
+            ...(outputTokens !== undefined ? { outputTokens } : {}),
+          })
+        }
+        break
+      }
+
+      default:
+        break
+    }
+  }
+
+  return out
+}

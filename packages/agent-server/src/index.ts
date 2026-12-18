@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   AuthorizedDeviceStore,
+  METIS_RUNTIME_ROUTES,
   type NodeHealthSnapshot,
   type NodePlatform,
   type NodeRegisterPayload,
@@ -31,6 +32,60 @@ import {
   type StoredCustomDriver,
 } from "./acp-service.js";
 import { createAuthExchangeHandler } from "./auth-exchange.js";
+import {
+  ACP_RUNTIME_CAPABILITIES,
+  DSH_RUNTIME_CAPABILITIES,
+  HostRuntimeError,
+  MAX_HOST_RUNTIME_BODY_BYTES,
+  METIS_PLATFORM_COMMANDS,
+  MetisHostRuntime,
+  createAcpEngineRuntime,
+  createDshEngineRuntime,
+  createHostRuntimeFetchHandler,
+  mapDshPresetToHostPermissionMode,
+  type AcpEngineServiceLike,
+  type AcpEngineSummaryLike,
+  type AcpSessionEventsResultLike,
+  type AcpSessionViewLike,
+  type AcpSlashCommandLike,
+  type CreateDshEngineRuntimeOptions,
+  type DshAgentDefaultModelLike,
+  type DshAgentLike,
+  type DshAgentModelLike,
+  type DshAgentsLike,
+  type DshCommandDescriptorLike,
+  type DshCommandExecutionLike,
+  type DshCommandsLike,
+  type DshHostContextLike,
+  type DshModelSelectionLike,
+  type DshPermissionPresetsLike,
+  type DshRemoteErrorLike,
+  type DshResolveAgentResultLike,
+  type DshSessionControllerLike,
+  type DshSessionCreateRequestLike,
+  type DshSessionCreateValueLike,
+  type DshSessionEventsPageLike,
+  type DshSessionEventsRequestLike,
+  type DshSessionHeaderLike,
+  type DshSessionLike,
+  type DshSessionPromptRequestLike,
+  type DshSessionSelectModelRequestLike,
+  type DshSessionSelectModelValueLike,
+  type DshSessionSummaryLike,
+  type DshSubagentPromptRequestLike,
+  type DshSubagentsLike,
+  type DshWorkspaceControllerLike,
+  type DshWorkspaceRegistryLike,
+  type HostEngineRuntime,
+  type HostRuntimeErrorCode,
+} from "./host-runtime.ts";
+import {
+  mapAcpTrackedStateToHostState,
+  normalizeAcpEventsToMetis,
+  normalizeDshEventsToMetis,
+  type AcpEventEnvelope,
+  type NormalizeDshEventsOptions,
+} from "./host-runtime-events.ts";
 import { loadOrCreateNodeIdentity } from "./node-identity.js";
 import { startNodeTunnelClient, type NodeTunnelClient } from "./tunnel.js";
 import {
@@ -106,7 +161,60 @@ import {
   type WorkspacePathsCheckWireResponse,
 } from "./workspace-git.js";
 
-export { AuthorizedDeviceStore } from "@metis/protocol";
+export { AuthorizedDeviceStore, METIS_RUNTIME_ROUTES } from "@metis/protocol";
+export {
+  ACP_RUNTIME_CAPABILITIES,
+  DSH_RUNTIME_CAPABILITIES,
+  HostRuntimeError,
+  METIS_PLATFORM_COMMANDS,
+  MetisHostRuntime,
+  createAcpEngineRuntime,
+  createDshEngineRuntime,
+  createHostRuntimeFetchHandler,
+  mapDshPresetToHostPermissionMode,
+  type AcpEngineServiceLike,
+  type AcpEngineSummaryLike,
+  type AcpSessionEventsResultLike,
+  type AcpSessionViewLike,
+  type AcpSlashCommandLike,
+  type CreateDshEngineRuntimeOptions,
+  type DshAgentDefaultModelLike,
+  type DshAgentLike,
+  type DshAgentModelLike,
+  type DshAgentsLike,
+  type DshCommandDescriptorLike,
+  type DshCommandExecutionLike,
+  type DshCommandsLike,
+  type DshHostContextLike,
+  type DshModelSelectionLike,
+  type DshPermissionPresetsLike,
+  type DshRemoteErrorLike,
+  type DshResolveAgentResultLike,
+  type DshSessionControllerLike,
+  type DshSessionCreateRequestLike,
+  type DshSessionCreateValueLike,
+  type DshSessionEventsPageLike,
+  type DshSessionEventsRequestLike,
+  type DshSessionHeaderLike,
+  type DshSessionLike,
+  type DshSessionPromptRequestLike,
+  type DshSessionSelectModelRequestLike,
+  type DshSessionSelectModelValueLike,
+  type DshSessionSummaryLike,
+  type DshSubagentPromptRequestLike,
+  type DshSubagentsLike,
+  type DshWorkspaceControllerLike,
+  type DshWorkspaceRegistryLike,
+  type HostEngineRuntime,
+  type HostRuntimeErrorCode,
+};
+export {
+  mapAcpTrackedStateToHostState,
+  normalizeAcpEventsToMetis,
+  normalizeDshEventsToMetis,
+  type AcpEventEnvelope,
+  type NormalizeDshEventsOptions,
+};
 export {
   resolveHostConfigOptionId,
   type CanonicalConfigKey,
@@ -312,6 +420,7 @@ export function apply(
     { path: ACP_ROUTES.sessionEvents, methods: ["GET"] },
     { path: ACP_ROUTES.sessionPrompt, methods: ["POST"] },
     { path: ACP_ROUTES.sessionConfig, methods: ["POST"] },
+    { path: ACP_ROUTES.sessionPermissionMode, methods: ["POST"] },
     { path: ACP_ROUTES.sessionCancel, methods: ["POST"] },
     { path: ACP_ROUTES.sessionPermission, methods: ["POST"] },
     { path: ACP_ROUTES.sessionClose, methods: ["POST"] },
@@ -358,8 +467,25 @@ export function apply(
               return;
             }
             const chunks: Buffer[] = [];
+            let totalBytes = 0;
             for await (const chunk of req) {
-              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              totalBytes += buf.byteLength;
+              if (totalBytes > MAX_HOST_RUNTIME_BODY_BYTES) {
+                res.writeHead(413, {
+                  "content-type": "application/json; charset=utf-8",
+                  "cache-control": "no-store",
+                });
+                res.end(
+                  JSON.stringify({
+                    ok: false,
+                    code: "PAYLOAD_TOO_LARGE",
+                    error: "Request body too large",
+                  }),
+                );
+                return;
+              }
+              chunks.push(buf);
             }
             const method = (req.method ?? "GET").toUpperCase();
             const body =
@@ -391,6 +517,114 @@ export function apply(
   ctx.effect?.(() => () => {
     void acpService.dispose();
   });
+
+  const hostRuntime = new MetisHostRuntime([
+    createAcpEngineRuntime(acpService),
+    createDshEngineRuntime(ctx),
+  ]);
+  const hostRuntimeFetchHandler = createHostRuntimeFetchHandler(hostRuntime);
+  const hostRuntimeRouteDefs: ReadonlyArray<{
+    readonly path: string;
+    readonly methods: readonly string[];
+  }> = [
+    { path: METIS_RUNTIME_ROUTES.engines, methods: ["GET"] },
+    { path: METIS_RUNTIME_ROUTES.commands, methods: ["GET"] },
+    { path: METIS_RUNTIME_ROUTES.commandExecute, methods: ["POST"] },
+    { path: METIS_RUNTIME_ROUTES.sessions, methods: ["GET", "POST"] },
+    { path: METIS_RUNTIME_ROUTES.sessionPrompt, methods: ["POST"] },
+    { path: METIS_RUNTIME_ROUTES.sessionCancel, methods: ["POST"] },
+    { path: METIS_RUNTIME_ROUTES.sessionConfig, methods: ["POST"] },
+    { path: METIS_RUNTIME_ROUTES.sessionPermissionMode, methods: ["POST"] },
+    { path: METIS_RUNTIME_ROUTES.sessionArchive, methods: ["POST"] },
+    { path: METIS_RUNTIME_ROUTES.sessionRestore, methods: ["POST"] },
+    { path: METIS_RUNTIME_ROUTES.sessionDelete, methods: ["POST"] },
+    { path: METIS_RUNTIME_ROUTES.sessionEvents, methods: ["GET"] },
+  ];
+
+  if (typeof ctx.connection?.fetch?.register === "function") {
+    for (const def of hostRuntimeRouteDefs) {
+      ctx.connection.fetch.register({
+        path: def.path,
+        methods: [...def.methods],
+        requestBody: "buffered",
+        fetch: hostRuntimeFetchHandler,
+      });
+    }
+  } else if (
+    typeof ctx.connection?.admit === "function" &&
+    typeof ctx.webServer?.register === "function"
+  ) {
+    for (const def of hostRuntimeRouteDefs) {
+      ctx.effect?.(() =>
+        ctx.webServer.register({
+          kind: "exact",
+          path: def.path,
+          handler: async (
+            req: IncomingMessage,
+            res: ServerResponse,
+          ): Promise<void> => {
+            const admission = ctx.connection.admit(req);
+            if ("rejection" in admission) {
+              res.writeHead(admission.rejection, {
+                "cache-control": "no-store",
+              });
+              res.end(
+                admission.rejection === 401 ? "unauthorized" : "forbidden",
+              );
+              return;
+            }
+            if (admission.peer?.principal?.kind !== "owner") {
+              res.writeHead(403, { "cache-control": "no-store" });
+              res.end("forbidden");
+              return;
+            }
+            const chunks: Buffer[] = [];
+            let totalBytes = 0;
+            for await (const chunk of req) {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              totalBytes += buf.byteLength;
+              if (totalBytes > MAX_HOST_RUNTIME_BODY_BYTES) {
+                res.writeHead(413, {
+                  "content-type": "application/json; charset=utf-8",
+                  "cache-control": "no-store",
+                });
+                res.end(
+                  JSON.stringify({
+                    ok: false,
+                    code: "PAYLOAD_TOO_LARGE",
+                    error: "Request body too large",
+                  }),
+                );
+                return;
+              }
+              chunks.push(buf);
+            }
+            const method = (req.method ?? "GET").toUpperCase();
+            const body =
+              method === "GET" || method === "HEAD"
+                ? undefined
+                : Buffer.concat(chunks);
+            const request = new Request(
+              new URL(req.url ?? def.path, "http://127.0.0.1"),
+              {
+                method,
+                ...(body && body.length > 0
+                  ? { body, headers: { "content-type": "application/json" } }
+                  : {}),
+              },
+            );
+            const response = await hostRuntimeFetchHandler(request);
+            const headers: Record<string, string> = {};
+            response.headers.forEach((value, key) => {
+              headers[key] = value;
+            });
+            res.writeHead(response.status, headers);
+            res.end(await response.text());
+          },
+        }),
+      );
+    }
+  }
 
   const workspaceDiffFetchHandler = createWorkspaceDiffFetchHandler();
   if (typeof ctx.connection?.fetch?.register === "function") {
@@ -559,8 +793,25 @@ export function apply(
               return;
             }
             const chunks: Buffer[] = [];
+            let totalBytes = 0;
             for await (const chunk of req) {
-              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              totalBytes += buf.byteLength;
+              if (totalBytes > MAX_HOST_RUNTIME_BODY_BYTES) {
+                res.writeHead(413, {
+                  "content-type": "application/json; charset=utf-8",
+                  "cache-control": "no-store",
+                });
+                res.end(
+                  JSON.stringify({
+                    ok: false,
+                    code: "PAYLOAD_TOO_LARGE",
+                    error: "Request body too large",
+                  }),
+                );
+                return;
+              }
+              chunks.push(buf);
             }
             const method = (req.method ?? "GET").toUpperCase();
             const body =

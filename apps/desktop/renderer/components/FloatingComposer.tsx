@@ -27,6 +27,12 @@ import {
   X,
 } from "lucide-react";
 import { validateWorktreeBranchName } from "../bridge/electron-actions";
+import {
+  detectComposerTriggerToken,
+  FALLBACK_METIS_PLATFORM_COMMANDS,
+  filterSlashCommands,
+  formatSlashCommandSourceLabel,
+} from "../bridge/slash-commands";
 import type {
   ComposerAttachment,
   ConfigurableProviderInfo,
@@ -38,6 +44,7 @@ import type {
   SendMessageOptions,
   SendMessageResult,
   SessionItem,
+  SlashCommandDescriptor,
   WorkspaceGitStatus,
 } from "../bridge/types";
 import type { DiffCommentPayload } from "../bridge/types-session";
@@ -81,6 +88,7 @@ interface FloatingComposerProps {
     specificComment?: DiffCommentPayload,
   ) => void;
   workspaceFiles?: string[];
+  availableCommands?: readonly SlashCommandDescriptor[];
   textareaRef?: ComposerTextareaRef;
   onFocusComposer?: () => void;
   onOpenModelSettings?: (provider?: string) => void;
@@ -292,12 +300,6 @@ const PERM_OPTIONS: ReadonlyArray<{
     desc: "跳过全部审批直接执行，仅限受控环境",
   },
 ];
-const SLASH_CMDS = [
-  { id: "/plan", label: "/plan", detail: "切换至只读规划思路并列出改动步骤" },
-  { id: "/diff", label: "/diff", detail: "总结当前分支改动并检查潜在回归" },
-  { id: "/test", label: "/test", detail: "运行相关测试并定位失败原因" },
-  { id: "/compact", label: "/compact", detail: "压缩上下文历史并保留关键约束" },
-];
 
 export function FloatingComposer({
   session,
@@ -316,6 +318,7 @@ export function FloatingComposer({
   onRemoveDiffComment,
   onJumpToAttachment,
   workspaceFiles = [],
+  availableCommands = FALLBACK_METIS_PLATFORM_COMMANDS,
   textareaRef: externalTaRef,
   onFocusComposer,
   onOpenModelSettings,
@@ -547,13 +550,14 @@ export function FloatingComposer({
   const effectiveCursor =
     cursorPos !== null && cursorPos <= draft.length ? cursorPos : draft.length;
   const textBeforeCursor = draft.slice(0, effectiveCursor);
-  const activeToken =
-    /(?:^|\s)([/@][\w./-]*)$/.exec(textBeforeCursor)?.[1] ?? null;
-  const activeTokenStart = activeToken
-    ? textBeforeCursor.length - activeToken.length
-    : -1;
-  const activeTokenKey = activeToken
-    ? `${activeTokenStart}:${activeToken}`
+  const detectedToken = useMemo(
+    () => detectComposerTriggerToken(textBeforeCursor),
+    [textBeforeCursor],
+  );
+  const activeToken = detectedToken?.token ?? null;
+  const activeTokenStart = detectedToken?.start ?? -1;
+  const activeTokenKey = detectedToken
+    ? `${detectedToken.start}:${detectedToken.token}`
     : null;
   useEffect(() => {
     if (dismissedTokenKey && dismissedTokenKey !== activeTokenKey) {
@@ -562,26 +566,45 @@ export function FloatingComposer({
   }, [activeTokenKey, dismissedTokenKey]);
   const suggestions = useMemo(() => {
     if (
-      !activeToken ||
+      !detectedToken ||
       (dismissedTokenKey && dismissedTokenKey === activeTokenKey)
     )
       return [];
-    const q = activeToken.slice(1).toLowerCase();
-    return activeToken.startsWith("/")
-      ? SLASH_CMDS.filter((c) => c.id.slice(1).includes(q)).map((c) => ({
-          ...c,
+    if (detectedToken.kind === "slash") {
+      if (isSubagent) return [];
+      return filterSlashCommands(availableCommands, detectedToken.query).map(
+        (cmd) => ({
+          id: `/${cmd.name}`,
+          label: `/${cmd.name}`,
+          detail: cmd.description,
+          inputHint: cmd.inputHint,
+          source: cmd.source,
+          sourceLabel: formatSlashCommandSourceLabel(cmd.source),
           kind: "cmd" as const,
-        }))
-      : workspaceFiles
-          .filter((f) => f.toLowerCase().includes(q))
-          .slice(0, 6)
-          .map((f) => ({
-            id: f,
-            label: `@${f}`,
-            detail: "引用工作区文件",
-            kind: "file" as const,
-          }));
-  }, [activeToken, activeTokenKey, dismissedTokenKey, workspaceFiles]);
+        }),
+      );
+    }
+    const q = detectedToken.query.toLowerCase();
+    return workspaceFiles
+      .filter((f) => f.toLowerCase().includes(q))
+      .slice(0, 6)
+      .map((f) => ({
+        id: f,
+        label: `@${f}`,
+        detail: "引用工作区文件",
+        inputHint: undefined,
+        source: undefined,
+        sourceLabel: undefined,
+        kind: "file" as const,
+      }));
+  }, [
+    availableCommands,
+    detectedToken,
+    activeTokenKey,
+    dismissedTokenKey,
+    isSubagent,
+    workspaceFiles,
+  ]);
   cycleGuardRef.current = {
     disabled: disabled || isSubagent,
     hasSuggestions: suggestions.length > 0,
@@ -821,6 +844,16 @@ export function FloatingComposer({
   };
   const appendTrigger = (sym: string) => {
     setDraft((d) => {
+      if (sym === "/") {
+        const trimmedStart = d.trimStart();
+        const next = trimmedStart.startsWith("/")
+          ? trimmedStart
+          : trimmedStart.length > 0
+            ? `/${trimmedStart}`
+            : "/";
+        setCursorPos(1);
+        return next;
+      }
       const next = `${d}${d && !d.endsWith(" ") ? " " : ""}${sym}`;
       setCursorPos(next.length);
       return next;
@@ -1235,20 +1268,51 @@ export function FloatingComposer({
               data-testid="composer-suggest-menu"
             >
               <div className="popover-label">
-                {activeToken?.startsWith("/") ? "快捷命令" : "引用工作区文件"}
+                {detectedToken?.kind === "slash" ? "斜杠命令" : "引用工作区文件"}
               </div>
               {suggestions.map((item, idx) => (
                 <button
                   key={item.id}
                   type="button"
-                  className={`popover-item ${idx === Math.min(suggestIdx, suggestions.length - 1) ? "active" : ""}`}
+                  className={`popover-item ${item.kind === "cmd" ? "composer-suggest-item" : ""} ${idx === Math.min(suggestIdx, suggestions.length - 1) ? "active" : ""}`}
                   onMouseDown={(e) => {
                     e.preventDefault();
                     applySuggestion(item);
                   }}
                 >
-                  <span className="mono">{item.label}</span>
-                  <span className="perm-item-desc">{item.detail}</span>
+                  {item.kind === "cmd" ? (
+                    <>
+                      <span className="composer-suggest-head">
+                        <span className="composer-suggest-cmd">
+                          <span className="mono composer-suggest-name">
+                            {item.label}
+                          </span>
+                          {item.inputHint && (
+                            <span className="mono composer-suggest-hint">
+                              {item.inputHint}
+                            </span>
+                          )}
+                        </span>
+                        {item.sourceLabel && (
+                          <span
+                            className={`composer-cmd-badge source-${item.source ?? "engine"}`}
+                          >
+                            {item.sourceLabel}
+                          </span>
+                        )}
+                      </span>
+                      {item.detail && (
+                        <span className="perm-item-desc composer-suggest-desc">
+                          {item.detail}
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <span className="mono">{item.label}</span>
+                      <span className="perm-item-desc">{item.detail}</span>
+                    </>
+                  )}
                 </button>
               ))}
             </div>

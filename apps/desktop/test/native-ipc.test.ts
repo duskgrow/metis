@@ -424,6 +424,21 @@ test("registerNativeIpc wires all channels, protects secrets, handles zoom/hosts
         { nodeId: "local-private", namespace: "default", ops: [] },
         "settings:mutate",
       ],
+      [
+        METIS_IPC_CHANNELS.sessionsDelete,
+        { nodeId: "local-private", sessionId: "acp-1", force: true },
+        "sessions:delete",
+      ],
+      [
+        METIS_IPC_CHANNELS.runtimeEngines,
+        { nodeId: "local-private" },
+        "runtime:engines",
+      ],
+      [
+        METIS_IPC_CHANNELS.runtimeSessionEvents,
+        { nodeId: "local-private", sessionId: "s1", sinceSeq: 0, limit: 50 },
+        "runtime:sessionEvents",
+      ],
     ];
     for (const [channel, payload, expectedMethod] of newChannels) {
       assert.equal(

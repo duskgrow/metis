@@ -381,3 +381,41 @@ test("mock bridge setPermissionMode updates drafts and existing sessions", async
     "full-access",
   );
 });
+
+test("slash command statePatch.permissionMode synchronizes session permissionPreset immediately", async () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [
+    {
+      ...makeHost(),
+      lifecycle: "active",
+    },
+  ] as never;
+  state.sessions = [makeSession("s-perm-1", { permissionPreset: "default" })];
+  const actions = createElectronSessionActions({
+    api: {
+      commands: {
+        execute: async () => ({
+          ok: true,
+          data: {
+            outcome: "executed",
+            commandName: "permission",
+            message: "权限模式已切换为 plan",
+            statePatch: { permissionMode: "plan" },
+          },
+        }),
+      },
+    } as never,
+    state,
+    emit: () => {},
+    recordError: () => {},
+    nodeIdFor: () => "local",
+    resolveWorkspaceId: () => undefined,
+    followActive: async () => {},
+    hydrateAndSync: async () => {},
+  });
+
+  const res = await actions.sendMessage("s-perm-1", "/permission plan");
+  assert.deepEqual(res, { ok: true });
+  assert.equal(state.sessions[0]?.permissionPreset, "plan");
+  assert.equal(state.sessions[0]?.status, "idle");
+});

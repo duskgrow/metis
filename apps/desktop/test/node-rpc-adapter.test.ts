@@ -2133,6 +2133,9 @@ test("buildSessionAddress and subagent follow/reconnect/history/prompt/interrupt
         }
         return createFakeStream().stream;
       },
+      fetchJson: () => {
+        throw new Error("HTTP 404 Not Found");
+      },
     }),
   );
   const adapter = createNodeRpcAdapter({
@@ -2824,11 +2827,24 @@ test("root sessions:follow uses passive activate: false initially and after reco
   }
 });
 
-test("sessions:setPermission drives DSH /permission presets with legacy fallback", async () => {
+test("sessions:setPermission prefers unified /api/metis/sessions/permission-mode and falls back on legacy HTTP 404 for DSH", async () => {
+  const unifiedCalls: Array<Record<string, unknown>> = [];
   const invoked: Array<{ service: string; method: string; args: readonly unknown[] }> = [];
+  let unified404 = false;
   let unknownDefaultOnce = false;
   const fakePool = createFakePool((nodeId) =>
     createFakeHandle(nodeId, {
+      fetchJson: (path, init) => {
+        if (path === "/api/metis/sessions/permission-mode") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          unifiedCalls.push(body);
+          if (unified404) {
+            throw new Error("POST /api/metis/sessions/permission-mode failed: HTTP 404 Not Found");
+          }
+          return { ok: true, sessionId: body.sessionId, mode: body.mode };
+        }
+        throw new Error(`unexpected fetch ${path}`);
+      },
       invoke: (service, method, args) => {
         invoked.push({ service, method, args });
         if (
@@ -2857,6 +2873,21 @@ test("sessions:setPermission drives DSH /permission presets with legacy fallback
     exchangeCookie: async () => "dsh_sid=local",
   });
   try {
+    // 1. Primary unified path succeeds without touching legacy DSH invoke
+    const unifiedRes = await adapter.call("local-private", "sessions:setPermission", {
+      nodeId: "local-private",
+      sessionId: "s-1",
+      mode: "plan",
+    });
+    assert.deepEqual(unifiedRes, {
+      ok: true,
+      data: { ok: true, sessionId: "s-1", mode: "plan" },
+    });
+    assert.deepEqual(unifiedCalls, [{ sessionId: "s-1", mode: "plan" }]);
+    assert.equal(invoked.length, 0);
+
+    // 2. Legacy node returning HTTP 404 falls back to DSH /permission presets
+    unified404 = true;
     const res = await adapter.call("local-private", "sessions:setPermission", {
       nodeId: "local-private",
       sessionId: "s-1",
@@ -2988,14 +3019,29 @@ test("acp:sessionPermission forwards rememberSession for session-level grants", 
   }
 });
 
-test("sessions:setPermission sends the canonical Metis mode to ACP sessions", async () => {
-  const modeBodies: Array<Record<string, unknown>> = [];
+test("sessions:setPermission sends canonical mode via unified route first and falls back to ACP route only on route 404", async () => {
+  const unifiedBodies: Array<Record<string, unknown>> = [];
+  const legacyAcpBodies: Array<Record<string, unknown>> = [];
+  let unifiedMode: "ok" | "route-404" | "session-404" = "ok";
   const fakePool = createFakePool((nodeId) =>
     createFakeHandle(nodeId, {
       fetchJson: (path, init) => {
+        if (path === "/api/metis/sessions/permission-mode") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          unifiedBodies.push(body);
+          if (unifiedMode === "route-404") {
+            throw new Error("POST /api/metis/sessions/permission-mode failed: HTTP 404 Not Found");
+          }
+          if (unifiedMode === "session-404") {
+            throw new Error(
+              'POST /api/metis/sessions/permission-mode failed: HTTP 404 {"ok":false,"error":"session not found","code":"SESSION_NOT_FOUND"}',
+            );
+          }
+          return { ok: true, sessionId: body.sessionId, mode: body.mode };
+        }
         if (path === "/api/metis/acp/sessions/permission-mode") {
           const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-          modeBodies.push(body);
+          legacyAcpBodies.push(body);
           return { session: { sessionId: body.sessionId, permissionMode: body.mode } };
         }
         throw new Error(`unexpected fetch ${path}`);
@@ -3017,12 +3063,562 @@ test("sessions:setPermission sends the canonical Metis mode to ACP sessions", as
       });
       assert.equal(res.ok, true, `mode ${mode} should succeed`);
     }
-    assert.deepEqual(modeBodies, [
+    assert.deepEqual(unifiedBodies, [
       { sessionId: "acp-agy-1", mode: "plan" },
       { sessionId: "acp-agy-1", mode: "default" },
       { sessionId: "acp-agy-1", mode: "auto-edit" },
       { sessionId: "acp-agy-1", mode: "full-access" },
     ]);
+    assert.equal(legacyAcpBodies.length, 0);
+
+    // Route 404 falls back to legacy ACP route
+    unifiedMode = "route-404";
+    const fallbackRes = await adapter.call("local-private", "sessions:setPermission", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-1",
+      mode: "plan",
+    });
+    assert.equal(fallbackRes.ok, true);
+    assert.deepEqual(legacyAcpBodies, [{ sessionId: "acp-agy-1", mode: "plan" }]);
+
+    // Domain 404 (SESSION_NOT_FOUND) does NOT fall back to legacy ACP route
+    unifiedMode = "session-404";
+    const missingRes = await adapter.call("local-private", "sessions:setPermission", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-missing",
+      mode: "plan",
+    });
+    assert.equal(missingRes.ok, false);
+    assert.equal(missingRes.code, "SESSION_NOT_FOUND");
+    assert.equal(legacyAcpBodies.length, 1);
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("commands:list and commands:execute forward cleanly through MetisRuntimeClient", async () => {
+  const requests: Array<{ path: string; method?: string; body?: unknown }> = [];
+  const fakePool = createFakePool((nodeId) =>
+    createFakeHandle(nodeId, {
+      fetchJson: (path, init) => {
+        requests.push({
+          path,
+          method: init?.method,
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        if (path.startsWith("/api/metis/commands?")) {
+          return {
+            commands: [
+              {
+                name: "plan",
+                description: "计划模式",
+                source: "metis",
+                aliases: ["计划"],
+                inputHint: "[off | 提示词]",
+                executionKind: "action",
+              },
+              {
+                name: "review:pr",
+                description: "审查 PR",
+                source: "skill",
+                executionKind: "prompt",
+              },
+            ],
+          };
+        }
+        if (path === "/api/metis/commands/execute") {
+          return {
+            outcome: "executed",
+            commandName: "plan",
+            message: "已切入计划模式（plan）",
+            statePatch: { permissionMode: "plan" },
+          };
+        }
+        throw new Error(`unexpected fetch ${path}`);
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+  });
+  try {
+    const listRes = await adapter.call("local-private", "commands:list", {
+      nodeId: "local-private",
+      provider: "acp:agy",
+      cwd: "/repo/metis",
+    });
+    assert.equal(listRes.ok, true);
+    assert.equal(
+      requests[0]?.path,
+      "/api/metis/commands?provider=acp%3Aagy&cwd=%2Frepo%2Fmetis",
+    );
+    assert.deepEqual((listRes.data as { commands: unknown[] }).commands.length, 2);
+
+    const execRes = await adapter.call("local-private", "commands:execute", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-1",
+      line: "/plan",
+    });
+    assert.deepEqual(execRes, {
+      ok: true,
+      data: {
+        outcome: "executed",
+        commandName: "plan",
+        message: "已切入计划模式（plan）",
+        statePatch: { permissionMode: "plan" },
+      },
+    });
+    assert.deepEqual(requests[1], {
+      path: "/api/metis/commands/execute",
+      method: "POST",
+      body: { sessionId: "acp-agy-1", line: "/plan" },
+    });
+
+    const draftErr = await adapter.call("local-private", "commands:execute", {
+      nodeId: "local-private",
+      sessionId: "draft:local:ws",
+      line: "/plan",
+    });
+    assert.equal(draftErr.ok, false);
+    assert.equal(draftErr.code, "INVALID_REQUEST");
+
+    const missingErr = await adapter.call("local-private", "commands:execute", {
+      nodeId: "local-private",
+      sessionId: "s-1",
+      line: "   ",
+    });
+    assert.equal(missingErr.ok, false);
+    assert.equal(missingErr.code, "INVALID_REQUEST");
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("runtime:engines and runtime:sessionEvents forward cleanly through MetisRuntimeClient", async () => {
+  const requests: Array<{ path: string; method?: string }> = [];
+  const fakePool = createFakePool((nodeId) =>
+    createFakeHandle(nodeId, {
+      fetchJson: (path, init) => {
+        requests.push({ path, method: init?.method });
+        if (path === "/api/metis/runtime/engines") {
+          return {
+            engines: [
+              {
+                engineId: "dsh",
+                displayName: "Metis Native",
+                protocol: "dsh",
+                available: true,
+                capabilities: {
+                  supportsQueue: true,
+                  supportsSteer: true,
+                  supportsFork: true,
+                  supportsDelete: false,
+                  supportsResume: true,
+                  supportsQuestions: true,
+                  supportsPermissionModes: true,
+                  supportsTurnDiff: true,
+                  supportsSubagentCancel: true,
+                  supportsCompact: true,
+                },
+              },
+              {
+                engineId: "agy",
+                displayName: "AGY",
+                protocol: "acp",
+                available: true,
+                capabilities: {
+                  supportsQueue: false,
+                  supportsSteer: false,
+                  supportsFork: false,
+                  supportsDelete: true,
+                  supportsResume: true,
+                  supportsQuestions: false,
+                  supportsPermissionModes: true,
+                  supportsTurnDiff: false,
+                  supportsSubagentCancel: true,
+                  supportsCompact: false,
+                },
+              },
+            ],
+          };
+        }
+        if (path.startsWith("/api/metis/sessions/events?")) {
+          return {
+            sessionId: "acp-agy-1",
+            protocol: "acp",
+            events: [
+              {
+                seq: 11,
+                sessionId: "acp-agy-1",
+                protocol: "acp",
+                timestampMs: 1_700_000_000_000,
+                kind: "assistant_delta",
+                text: "hello",
+              },
+            ],
+            lastSeq: 11,
+            hasMore: false,
+            state: "running",
+            permissionMode: "plan",
+          };
+        }
+        throw new Error(`unexpected fetch ${path}`);
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+  });
+  try {
+    const enginesRes = await adapter.call("local-private", "runtime:engines", {
+      nodeId: "local-private",
+    });
+    assert.equal(enginesRes.ok, true);
+    assert.equal(requests[0]?.path, "/api/metis/runtime/engines");
+    assert.equal(
+      (enginesRes.data as { engines: Array<{ engineId: string }> }).engines
+        .length,
+      2,
+    );
+
+    const eventsRes = await adapter.call(
+      "local-private",
+      "runtime:sessionEvents",
+      {
+        nodeId: "local-private",
+        sessionId: "acp-agy-1",
+        sinceSeq: 10,
+        limit: 50,
+      },
+    );
+    assert.equal(eventsRes.ok, true);
+    assert.equal(
+      requests[1]?.path,
+      "/api/metis/sessions/events?sessionId=acp-agy-1&sinceSeq=10&limit=50",
+    );
+    assert.equal((eventsRes.data as { lastSeq: number }).lastSeq, 11);
+
+    const missingSessionRes = await adapter.call(
+      "local-private",
+      "runtime:sessionEvents",
+      {
+        nodeId: "local-private",
+      },
+    );
+    assert.equal(missingSessionRes.ok, false);
+    assert.equal(missingSessionRes.code, "INVALID_REQUEST");
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("sessions lifecycle & models:select prefer unified runtime routes, fall back on legacy 404, and do not mis-fallback on domain 404", async () => {
+  const unifiedCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const legacyAcpCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const legacyDshInvokes: Array<{
+    service: string;
+    method: string;
+    args: readonly unknown[];
+  }> = [];
+  let mode: "unified" | "route-404" | "domain-404" = "unified";
+
+  const fakePool = createFakePool((nodeId) =>
+    createFakeHandle(nodeId, {
+      fetchJson: (path, init) => {
+        const body = init?.body
+          ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+          : {};
+        if (path.startsWith("/api/metis/sessions/")) {
+          unifiedCalls.push({ path, body });
+          if (mode === "route-404") {
+            throw new Error(`POST ${path} failed: HTTP 404 Not Found`);
+          }
+          if (mode === "domain-404") {
+            throw new Error(
+              `POST ${path} failed: HTTP 404 {"ok":false,"error":"session not found","code":"SESSION_NOT_FOUND"}`,
+            );
+          }
+          if (path === "/api/metis/sessions/cancel") {
+            return { ok: true, sessionId: body.sessionId, cancelled: true };
+          }
+          if (path === "/api/metis/sessions/config") {
+            return {
+              ok: true,
+              sessionId: body.sessionId,
+              provider: body.provider,
+              model: body.model,
+              reasoningEffort: body.reasoningEffort,
+            };
+          }
+          return { ok: true, sessionId: body.sessionId };
+        }
+        if (path.startsWith("/api/metis/acp/sessions/")) {
+          legacyAcpCalls.push({ path, body });
+          return { ok: true };
+        }
+        throw new Error(`unexpected fetch ${path}`);
+      },
+      invoke: (service, method, args) => {
+        legacyDshInvokes.push({ service, method, args });
+        return { service, method, args };
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+  });
+
+  try {
+    // 1. Unified mode routes all lifecycle + session config RPCs through /api/metis/sessions/*
+    assert.deepEqual(
+      await adapter.call("local-private", "sessions:stop", {
+        nodeId: "local-private",
+        sessionId: "s-1",
+        isSubagent: true,
+      }),
+      { ok: true, data: { ok: true, sessionId: "s-1", cancelled: true } },
+    );
+    assert.deepEqual(
+      await adapter.call("local-private", "chat:abort", {
+        nodeId: "local-private",
+        sessionId: "acp-agy-1",
+      }),
+      { ok: true, data: { ok: true, sessionId: "acp-agy-1", cancelled: true } },
+    );
+    assert.deepEqual(
+      await adapter.call("local-private", "sessions:archive", {
+        nodeId: "local-private",
+        sessionId: "s-1",
+        stopActivity: true,
+      }),
+      { ok: true, data: { ok: true, sessionId: "s-1" } },
+    );
+    assert.deepEqual(
+      await adapter.call("local-private", "sessions:restore", {
+        nodeId: "local-private",
+        sessionId: "s-1",
+      }),
+      { ok: true, data: { ok: true, sessionId: "s-1" } },
+    );
+    assert.deepEqual(
+      await adapter.call("local-private", "sessions:delete", {
+        nodeId: "local-private",
+        sessionId: "acp-agy-1",
+        force: true,
+      }),
+      { ok: true, data: { ok: true, sessionId: "acp-agy-1" } },
+    );
+    assert.deepEqual(
+      await adapter.call("local-private", "models:select", {
+        nodeId: "local-private",
+        sessionId: "s-1",
+        provider: "deepseek",
+        model: "deepseek-reasoner",
+        reasoningEffort: "high",
+      }),
+      {
+        ok: true,
+        data: {
+          ok: true,
+          sessionId: "s-1",
+          provider: "deepseek",
+          model: "deepseek-reasoner",
+          reasoningEffort: "high",
+        },
+      },
+    );
+    assert.deepEqual(
+      unifiedCalls.map((c) => [c.path, c.body]),
+      [
+        ["/api/metis/sessions/cancel", { sessionId: "s-1", isSubagent: true }],
+        ["/api/metis/sessions/cancel", { sessionId: "acp-agy-1" }],
+        ["/api/metis/sessions/archive", { sessionId: "s-1", stopActivity: true }],
+        ["/api/metis/sessions/restore", { sessionId: "s-1" }],
+        ["/api/metis/sessions/delete", { sessionId: "acp-agy-1", force: true }],
+        [
+          "/api/metis/sessions/config",
+          {
+            sessionId: "s-1",
+            provider: "deepseek",
+            model: "deepseek-reasoner",
+            reasoningEffort: "high",
+          },
+        ],
+      ],
+    );
+    assert.equal(legacyDshInvokes.length, 0);
+    assert.equal(legacyAcpCalls.length, 0);
+
+    // 2. Legacy node HTTP 404 falls back cleanly to legacy DSH invoke & legacy ACP routes
+    mode = "route-404";
+    assert.equal(
+      (
+        await adapter.call("local-private", "sessions:stop", {
+          nodeId: "local-private",
+          sessionId: "s-1",
+        })
+      ).ok,
+      true,
+    );
+    assert.equal(
+      (
+        await adapter.call("local-private", "sessions:stop", {
+          nodeId: "local-private",
+          sessionId: "child-1",
+          isSubagent: true,
+        })
+      ).ok,
+      true,
+    );
+    assert.equal(
+      (
+        await adapter.call("local-private", "sessions:archive", {
+          nodeId: "local-private",
+          sessionId: "s-1",
+          force: true,
+        })
+      ).ok,
+      true,
+    );
+    assert.equal(
+      (
+        await adapter.call("local-private", "sessions:restore", {
+          nodeId: "local-private",
+          sessionId: "s-1",
+        })
+      ).ok,
+      true,
+    );
+    assert.equal(
+      (
+        await adapter.call("local-private", "models:select", {
+          nodeId: "local-private",
+          sessionId: "s-1",
+          provider: "deepseek",
+          model: "deepseek-chat",
+        })
+      ).ok,
+      true,
+    );
+    assert.deepEqual(
+      legacyDshInvokes.map((c) => [c.service, c.method, c.args]),
+      [
+        ["session", "cancel", [{ sessionId: "s-1" }]],
+        ["subagents", "interruptByUser", ["child-1"]],
+        ["workspace", "archiveSession", [{ sessionId: "s-1", stopActivity: true }]],
+        ["workspace", "unarchiveSession", [{ sessionId: "s-1" }]],
+        [
+          "session",
+          "selectModel",
+          [{ sessionId: "s-1", provider: "deepseek", model: "deepseek-chat" }],
+        ],
+      ],
+    );
+
+    // Legacy ACP fallbacks on route 404
+    assert.equal(
+      (
+        await adapter.call("local-private", "sessions:delete", {
+          nodeId: "local-private",
+          sessionId: "acp-agy-1",
+          force: true,
+        })
+      ).ok,
+      true,
+    );
+    assert.equal(
+      (
+        await adapter.call("local-private", "sessions:archive", {
+          nodeId: "local-private",
+          sessionId: "acp-agy-1",
+          stopActivity: true,
+        })
+      ).ok,
+      true,
+    );
+    assert.equal(
+      (
+        await adapter.call("local-private", "sessions:restore", {
+          nodeId: "local-private",
+          sessionId: "acp-agy-1",
+        })
+      ).ok,
+      true,
+    );
+    assert.equal(
+      (
+        await adapter.call("local-private", "sessions:stop", {
+          nodeId: "local-private",
+          sessionId: "acp-agy-1",
+        })
+      ).ok,
+      true,
+    );
+    assert.equal(
+      (
+        await adapter.call("local-private", "models:select", {
+          nodeId: "local-private",
+          sessionId: "acp-agy-1",
+          provider: "acp:agy",
+          model: "gemini-3-pro",
+          reasoningEffort: "high",
+        })
+      ).ok,
+      true,
+    );
+    assert.deepEqual(
+      legacyAcpCalls.map((c) => [c.path, c.body]),
+      [
+        ["/api/metis/acp/sessions/delete", { sessionId: "acp-agy-1", force: true }],
+        ["/api/metis/acp/sessions/archive", { sessionId: "acp-agy-1", force: true }],
+        ["/api/metis/acp/sessions/restore", { sessionId: "acp-agy-1" }],
+        ["/api/metis/acp/sessions/cancel", { sessionId: "acp-agy-1" }],
+        [
+          "/api/metis/acp/sessions/config",
+          { sessionId: "acp-agy-1", configId: "model", value: "gemini-3-pro" },
+        ],
+        [
+          "/api/metis/acp/sessions/config",
+          { sessionId: "acp-agy-1", configId: "thought_level", value: "high" },
+        ],
+      ],
+    );
+
+    // 3. Domain 404 (SESSION_NOT_FOUND) MUST NOT fall back to legacy DSH or ACP routes
+    mode = "domain-404";
+    const dshCountBefore = legacyDshInvokes.length;
+    const acpCountBefore = legacyAcpCalls.length;
+    for (const [method, payload] of [
+      ["sessions:stop", { nodeId: "local-private", sessionId: "s-missing" }],
+      ["sessions:archive", { nodeId: "local-private", sessionId: "s-missing" }],
+      ["sessions:restore", { nodeId: "local-private", sessionId: "s-missing" }],
+      ["sessions:delete", { nodeId: "local-private", sessionId: "acp-missing" }],
+      [
+        "models:select",
+        {
+          nodeId: "local-private",
+          sessionId: "s-missing",
+          provider: "deepseek",
+          model: "deepseek-chat",
+        },
+      ],
+    ] as const) {
+      const res = await adapter.call("local-private", method, payload);
+      assert.equal(res.ok, false, `${method} should surface SESSION_NOT_FOUND`);
+      assert.equal(res.code, "SESSION_NOT_FOUND");
+    }
+    assert.equal(legacyDshInvokes.length, dshCountBefore);
+    assert.equal(legacyAcpCalls.length, acpCountBefore);
   } finally {
     await adapter.dispose();
   }

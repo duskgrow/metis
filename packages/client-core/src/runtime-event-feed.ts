@@ -1,0 +1,865 @@
+import type {
+  HostEngineProtocol,
+  HostPermissionMode,
+  HostPromptDeliveryMode,
+  HostSessionEventsResponse,
+  HostSessionState,
+  MetisPermissionRequestOption,
+  MetisSessionEvent,
+  SlashCommandDescriptor,
+} from '@metis/protocol'
+import type { MetisRuntimeClient } from './runtime-client.js'
+
+export interface SessionEventFeedMetadata {
+  readonly protocol?: HostEngineProtocol
+  readonly state?: HostSessionState
+  readonly permissionMode?: HostPermissionMode
+  readonly model?: string
+  readonly effort?: string
+  readonly title?: string
+  readonly availableCommands?: readonly SlashCommandDescriptor[]
+}
+
+export interface SessionEventBatch {
+  readonly sessionId: string
+  readonly protocol: HostEngineProtocol
+  readonly events: readonly MetisSessionEvent[]
+  readonly lastSeq: number
+  readonly hasMore: boolean
+  readonly truncated: boolean
+  readonly metadata: SessionEventFeedMetadata
+}
+
+export type SessionEventBatchListener = (batch: SessionEventBatch) => void
+
+export interface SessionEventFeedOptions {
+  readonly sessionId: string
+  /** Initial cursor sequence number to fetch after (default: `0`). */
+  readonly initialSinceSeq?: number
+  /** Polling interval in milliseconds when `start()` is active (default: `500`). */
+  readonly pollIntervalMs?: number
+  /** Optional maximum number of events requested per poll batch. */
+  readonly limit?: number
+  /** Whether `start()` should also trigger an immediate `pollOnce()` (default: `false`). */
+  readonly immediate?: boolean
+  /** Injectable interval scheduler for deterministic testing. */
+  readonly setInterval?: (callback: () => void, intervalMs: number) => unknown
+  /** Injectable interval canceller paired with `setInterval`. */
+  readonly clearInterval?: (handle: unknown) => void
+  /** Optional hook invoked when a background scheduled poll rejects. */
+  readonly onError?: (error: unknown) => void
+}
+
+export interface SessionEventFeed {
+  readonly sessionId: string
+  pollOnce(): Promise<SessionEventBatch>
+  start(): void
+  stop(): void
+  isRunning(): boolean
+  getCursor(): number
+  resetCursor(sinceSeq?: number): void
+  getMetadata(): SessionEventFeedMetadata
+  onBatch(listener: SessionEventBatchListener): () => void
+}
+
+function commandsEqual(
+  a: readonly SlashCommandDescriptor[] | undefined,
+  b: readonly SlashCommandDescriptor[] | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]
+    const right = b[i]
+    if (!left || !right) return false
+    if (
+      left.name !== right.name ||
+      left.description !== right.description ||
+      left.source !== right.source ||
+      left.executionKind !== right.executionKind ||
+      left.inputHint !== right.inputHint ||
+      left.acceptsAttachments !== right.acceptsAttachments
+    ) {
+      return false
+    }
+    const leftAliases = left.aliases ?? []
+    const rightAliases = right.aliases ?? []
+    if (leftAliases.length !== rightAliases.length) return false
+    for (let j = 0; j < leftAliases.length; j += 1) {
+      if (leftAliases[j] !== rightAliases[j]) return false
+    }
+  }
+  return true
+}
+
+function metadataEqual(a: SessionEventFeedMetadata, b: SessionEventFeedMetadata): boolean {
+  return (
+    a.protocol === b.protocol &&
+    a.state === b.state &&
+    a.permissionMode === b.permissionMode &&
+    a.model === b.model &&
+    a.effort === b.effort &&
+    a.title === b.title &&
+    commandsEqual(a.availableCommands, b.availableCommands)
+  )
+}
+
+function mergeMetadata(
+  previous: SessionEventFeedMetadata,
+  events: readonly MetisSessionEvent[],
+  response: HostSessionEventsResponse,
+): SessionEventFeedMetadata {
+  let protocol = previous.protocol
+  let state = previous.state
+  let permissionMode = previous.permissionMode
+  let model = previous.model
+  let effort = previous.effort
+  let title = previous.title
+  let availableCommands = previous.availableCommands
+
+  for (const event of events) {
+    protocol = event.protocol
+    if (event.kind === 'state_change') {
+      if (event.state !== undefined) state = event.state
+      if (event.permissionMode !== undefined) permissionMode = event.permissionMode
+      if (event.model !== undefined) model = event.model
+      if (event.effort !== undefined) effort = event.effort
+      if (event.title !== undefined) title = event.title
+    } else if (event.kind === 'available_commands') {
+      availableCommands = event.commands
+    }
+  }
+
+  protocol = response.protocol
+  if (response.state !== undefined) state = response.state
+  if (response.permissionMode !== undefined) permissionMode = response.permissionMode
+  if (response.model !== undefined) model = response.model
+  if (response.effort !== undefined) effort = response.effort
+  if (response.title !== undefined) title = response.title
+  if (response.availableCommands !== undefined) availableCommands = response.availableCommands
+
+  return {
+    ...(protocol !== undefined ? { protocol } : {}),
+    ...(state !== undefined ? { state } : {}),
+    ...(permissionMode !== undefined ? { permissionMode } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(availableCommands !== undefined ? { availableCommands } : {}),
+  }
+}
+
+/**
+ * Create a UI-framework-agnostic session event feed that manages cursor progression,
+ * deduplication, truncation signaling, metadata propagation, and injectable polling timers.
+ */
+export function createSessionEventFeed(
+  client: Pick<MetisRuntimeClient, 'getSessionEvents'>,
+  options: SessionEventFeedOptions,
+): SessionEventFeed {
+  const sessionId = options.sessionId.trim()
+  if (!sessionId) {
+    throw new Error('metis-client: createSessionEventFeed requires a non-empty sessionId')
+  }
+
+  const pollIntervalMs =
+    typeof options.pollIntervalMs === 'number' &&
+    Number.isFinite(options.pollIntervalMs) &&
+    options.pollIntervalMs > 0
+      ? options.pollIntervalMs
+      : 500
+  const limit =
+    typeof options.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.floor(options.limit)
+      : undefined
+  const scheduleInterval =
+    options.setInterval ?? ((callback: () => void, ms: number) => globalThis.setInterval(callback, ms))
+  const cancelInterval =
+    options.clearInterval ??
+    ((handle: unknown) => {
+      globalThis.clearInterval(handle as ReturnType<typeof globalThis.setInterval>)
+    })
+
+  let cursor =
+    typeof options.initialSinceSeq === 'number' &&
+    Number.isFinite(options.initialSinceSeq) &&
+    options.initialSinceSeq >= 0
+      ? Math.floor(options.initialSinceSeq)
+      : 0
+  let metadata: SessionEventFeedMetadata = {}
+  let timerHandle: unknown = null
+  let running = false
+  let generation = 0
+  let inFlight: Promise<SessionEventBatch> | null = null
+  const listeners = new Set<SessionEventBatchListener>()
+
+  function batchDedupKey(event: MetisSessionEvent): string {
+    if (event.kind === 'tool_call') {
+      return `${event.seq}:tool_call:${event.callId}`
+    }
+    return `${event.seq}:${event.kind}`
+  }
+
+  async function executePoll(pollGen: number): Promise<SessionEventBatch> {
+    const query = {
+      sessionId,
+      sinceSeq: cursor,
+      ...(limit !== undefined ? { limit } : {}),
+    }
+    const response = await client.getSessionEvents(query)
+    if (pollGen !== generation) {
+      return {
+        sessionId: response.sessionId || sessionId,
+        protocol: response.protocol,
+        events: [],
+        lastSeq: cursor,
+        hasMore: false,
+        truncated: false,
+        metadata,
+      }
+    }
+    const truncated = response.truncated === true
+
+    const seenKeys = new Set<string>()
+    const dedupedEvents: MetisSessionEvent[] = []
+    let maxEventSeq = 0
+
+    for (const event of response.events) {
+      const dedupKey = batchDedupKey(event)
+      if (seenKeys.has(dedupKey)) continue
+      if (!truncated && event.seq <= cursor) continue
+      seenKeys.add(dedupKey)
+      dedupedEvents.push(event)
+      if (event.seq > maxEventSeq) maxEventSeq = event.seq
+    }
+
+    if (truncated) {
+      cursor = Math.max(response.lastSeq, maxEventSeq)
+    } else {
+      cursor = Math.max(cursor, response.lastSeq, maxEventSeq)
+    }
+
+    const nextMetadata = mergeMetadata(metadata, dedupedEvents, response)
+    const didMetadataChange = !metadataEqual(metadata, nextMetadata)
+    metadata = nextMetadata
+
+    const batch: SessionEventBatch = {
+      sessionId: response.sessionId || sessionId,
+      protocol: response.protocol,
+      events: dedupedEvents,
+      lastSeq: cursor,
+      hasMore: response.hasMore,
+      truncated,
+      metadata,
+    }
+
+    if (dedupedEvents.length > 0 || truncated || didMetadataChange) {
+      for (const listener of [...listeners]) {
+        listener(batch)
+      }
+    }
+
+    return batch
+  }
+
+  function pollOnce(): Promise<SessionEventBatch> {
+    if (inFlight !== null) {
+      return inFlight
+    }
+    const pollGen = generation
+    const pending = executePoll(pollGen).finally(() => {
+      if (inFlight === pending) {
+        inFlight = null
+      }
+    })
+    inFlight = pending
+    return pending
+  }
+
+  function triggerScheduledPoll(): void {
+    const pollGen = generation
+    void pollOnce().catch((error: unknown) => {
+      if (pollGen === generation && running) {
+        options.onError?.(error)
+      }
+    })
+  }
+
+  return {
+    sessionId,
+    pollOnce,
+
+    start(): void {
+      if (running) return
+      running = true
+      timerHandle = scheduleInterval(triggerScheduledPoll, pollIntervalMs)
+      if (options.immediate === true) {
+        triggerScheduledPoll()
+      }
+    },
+
+    stop(): void {
+      if (!running) return
+      running = false
+      generation += 1
+      inFlight = null
+      const handle = timerHandle
+      timerHandle = null
+      cancelInterval(handle)
+    },
+
+    isRunning(): boolean {
+      return running
+    },
+
+    getCursor(): number {
+      return cursor
+    },
+
+    resetCursor(sinceSeq = 0): void {
+      generation += 1
+      inFlight = null
+      cursor =
+        typeof sinceSeq === 'number' && Number.isFinite(sinceSeq) && sinceSeq >= 0
+          ? Math.floor(sinceSeq)
+          : 0
+    },
+
+    getMetadata(): SessionEventFeedMetadata {
+      return metadata
+    },
+
+    onBatch(listener: SessionEventBatchListener): () => void {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure State Reducer for Lightweight Clients (TUI / Mobile / Headless)
+// ---------------------------------------------------------------------------
+
+export interface MetisSessionMessage {
+  readonly id: string
+  readonly role: 'user' | 'assistant'
+  readonly text: string
+  readonly thinking?: string
+  readonly mode?: HostPromptDeliveryMode
+  readonly reasoningTokens?: number
+  readonly turnNumber?: number
+  readonly streaming: boolean
+  readonly seq: number
+  readonly timestampMs: number
+}
+
+export interface MetisSessionToolCall {
+  readonly callId: string
+  readonly name: string
+  readonly summary?: string
+  readonly status: 'running' | 'done' | 'error'
+  readonly inputPreview?: string
+  readonly outputPreview?: string
+  readonly durationMs?: number
+  readonly exitCode?: number
+  readonly isSubagent?: boolean
+  readonly childSessionId?: string
+  readonly seq: number
+  readonly timestampMs: number
+}
+
+export interface MetisSessionPermissionRequest {
+  readonly requestId: string
+  readonly toolName?: string
+  readonly title?: string
+  readonly command?: string
+  readonly risk?: 'low' | 'medium' | 'high'
+  readonly options?: readonly MetisPermissionRequestOption[]
+  readonly status: 'pending' | 'resolved'
+  readonly decision?: string
+  readonly note?: string
+  readonly seq: number
+  readonly timestampMs: number
+}
+
+export interface MetisSessionCommandReceipt {
+  readonly commandId: string
+  readonly name: string
+  readonly args?: string
+  readonly status: 'running' | 'success' | 'error'
+  readonly text?: string
+  readonly seq: number
+  readonly timestampMs: number
+}
+
+export interface MetisSessionNotice {
+  readonly label: string
+  readonly detail: string
+  readonly form?: string
+  readonly seq: number
+  readonly timestampMs: number
+}
+
+export interface MetisSessionUsage {
+  readonly contextUsedTokens?: number
+  readonly contextWindowTokens?: number
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+}
+
+export interface MetisSessionSnapshot {
+  readonly sessionId?: string
+  readonly protocol?: HostEngineProtocol
+  readonly lastSeq: number
+  readonly state: HostSessionState
+  readonly permissionMode?: HostPermissionMode
+  readonly model?: string
+  readonly effort?: string
+  readonly title?: string
+  readonly availableCommands: readonly SlashCommandDescriptor[]
+  readonly messages: readonly MetisSessionMessage[]
+  readonly toolCalls: readonly MetisSessionToolCall[]
+  readonly permissions: readonly MetisSessionPermissionRequest[]
+  readonly commandReceipts: readonly MetisSessionCommandReceipt[]
+  readonly notices: readonly MetisSessionNotice[]
+  readonly usage?: MetisSessionUsage
+  readonly lastStopReason?: string
+  readonly lastError?: string
+}
+
+/** Create an empty initial session snapshot for `reduceMetisSessionEvents`. */
+export function createInitialMetisSessionSnapshot(
+  overrides: Partial<MetisSessionSnapshot> = {},
+): MetisSessionSnapshot {
+  return {
+    lastSeq: 0,
+    state: 'idle',
+    availableCommands: [],
+    messages: [],
+    toolCalls: [],
+    permissions: [],
+    commandReceipts: [],
+    notices: [],
+    ...overrides,
+  }
+}
+
+function findStreamingAssistantIndex(
+  messages: readonly MetisSessionMessage[],
+  messageId?: string,
+): number {
+  if (messageId !== undefined) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i]
+      if (msg && msg.role === 'assistant' && msg.id === messageId) {
+        return i
+      }
+    }
+    return -1
+  }
+  const lastIndex = messages.length - 1
+  const last = messages[lastIndex]
+  if (last && last.role === 'assistant' && last.streaming) {
+    return lastIndex
+  }
+  return -1
+}
+
+function findAssistantFinalizeIndex(
+  messages: readonly MetisSessionMessage[],
+  id?: string,
+): number {
+  if (id !== undefined) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i]
+      if (msg && msg.role === 'assistant' && msg.id === id) {
+        return i
+      }
+    }
+  }
+  const lastIndex = messages.length - 1
+  const last = messages[lastIndex]
+  if (last && last.role === 'assistant' && last.streaming) {
+    return lastIndex
+  }
+  return -1
+}
+
+function applySingleSessionEvent(
+  snapshot: MetisSessionSnapshot,
+  event: MetisSessionEvent,
+): MetisSessionSnapshot {
+  const basePatch = {
+    sessionId: snapshot.sessionId ?? event.sessionId,
+    protocol: event.protocol,
+    lastSeq: Math.max(snapshot.lastSeq, event.seq),
+  }
+
+  switch (event.kind) {
+    case 'user_message': {
+      const id = event.id ?? `user-${event.seq}`
+      if (snapshot.messages.some((msg) => msg.id === id)) {
+        return { ...snapshot, ...basePatch }
+      }
+      const nextMessage: MetisSessionMessage = {
+        id,
+        role: 'user',
+        text: event.text,
+        ...(event.mode !== undefined ? { mode: event.mode } : {}),
+        streaming: false,
+        seq: event.seq,
+        timestampMs: event.timestampMs,
+      }
+      return {
+        ...snapshot,
+        ...basePatch,
+        messages: [...snapshot.messages, nextMessage],
+      }
+    }
+
+    case 'assistant_delta': {
+      if (event.text.length === 0) {
+        return { ...snapshot, ...basePatch }
+      }
+      const idx = findStreamingAssistantIndex(snapshot.messages, event.messageId)
+      if (idx >= 0) {
+        const existing = snapshot.messages[idx]!
+        const updated: MetisSessionMessage = {
+          ...existing,
+          text: existing.text + event.text,
+          streaming: true,
+          seq: event.seq,
+          timestampMs: event.timestampMs,
+        }
+        const messages = [...snapshot.messages]
+        messages[idx] = updated
+        return { ...snapshot, ...basePatch, messages }
+      }
+      const created: MetisSessionMessage = {
+        id: event.messageId ?? `assistant-${event.seq}`,
+        role: 'assistant',
+        text: event.text,
+        streaming: true,
+        seq: event.seq,
+        timestampMs: event.timestampMs,
+      }
+      return {
+        ...snapshot,
+        ...basePatch,
+        messages: [...snapshot.messages, created],
+      }
+    }
+
+    case 'thinking_delta': {
+      if (event.text.length === 0) {
+        return { ...snapshot, ...basePatch }
+      }
+      const idx = findStreamingAssistantIndex(snapshot.messages, event.messageId)
+      if (idx >= 0) {
+        const existing = snapshot.messages[idx]!
+        const updated: MetisSessionMessage = {
+          ...existing,
+          thinking: (existing.thinking ?? '') + event.text,
+          streaming: true,
+          seq: event.seq,
+          timestampMs: event.timestampMs,
+        }
+        const messages = [...snapshot.messages]
+        messages[idx] = updated
+        return { ...snapshot, ...basePatch, messages }
+      }
+      const created: MetisSessionMessage = {
+        id: event.messageId ?? `assistant-${event.seq}`,
+        role: 'assistant',
+        text: '',
+        thinking: event.text,
+        streaming: true,
+        seq: event.seq,
+        timestampMs: event.timestampMs,
+      }
+      return {
+        ...snapshot,
+        ...basePatch,
+        messages: [...snapshot.messages, created],
+      }
+    }
+
+    case 'assistant_message': {
+      const idx = findAssistantFinalizeIndex(snapshot.messages, event.id)
+      if (idx >= 0) {
+        const existing = snapshot.messages[idx]!
+        const thinking = event.thinking ?? existing.thinking
+        const reasoningTokens = event.reasoningTokens ?? existing.reasoningTokens
+        const turnNumber = event.turnNumber ?? existing.turnNumber
+        const updated: MetisSessionMessage = {
+          id: event.id ?? existing.id,
+          role: 'assistant',
+          text: event.text.length > 0 ? event.text : existing.text,
+          ...(thinking !== undefined ? { thinking } : {}),
+          ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+          ...(turnNumber !== undefined ? { turnNumber } : {}),
+          streaming: false,
+          seq: event.seq,
+          timestampMs: event.timestampMs,
+        }
+        const messages = [...snapshot.messages]
+        messages[idx] = updated
+        return { ...snapshot, ...basePatch, messages }
+      }
+      const created: MetisSessionMessage = {
+        id: event.id ?? `assistant-${event.seq}`,
+        role: 'assistant',
+        text: event.text,
+        ...(event.thinking !== undefined ? { thinking: event.thinking } : {}),
+        ...(event.reasoningTokens !== undefined ? { reasoningTokens: event.reasoningTokens } : {}),
+        ...(event.turnNumber !== undefined ? { turnNumber: event.turnNumber } : {}),
+        streaming: false,
+        seq: event.seq,
+        timestampMs: event.timestampMs,
+      }
+      return {
+        ...snapshot,
+        ...basePatch,
+        messages: [...snapshot.messages, created],
+      }
+    }
+
+    case 'tool_call': {
+      const idx = snapshot.toolCalls.findIndex((tool) => tool.callId === event.callId)
+      if (idx >= 0) {
+        const existing = snapshot.toolCalls[idx]!
+        const summary = event.summary ?? existing.summary
+        const inputPreview = event.inputPreview ?? existing.inputPreview
+        const outputPreview = event.outputPreview ?? existing.outputPreview
+        const durationMs = event.durationMs ?? existing.durationMs
+        const exitCode = event.exitCode ?? existing.exitCode
+        const isSubagent = event.isSubagent ?? existing.isSubagent
+        const childSessionId = event.childSessionId ?? existing.childSessionId
+        const updated: MetisSessionToolCall = {
+          callId: existing.callId,
+          name: event.name || existing.name,
+          ...(summary !== undefined ? { summary } : {}),
+          status: event.status,
+          ...(inputPreview !== undefined ? { inputPreview } : {}),
+          ...(outputPreview !== undefined ? { outputPreview } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(isSubagent !== undefined ? { isSubagent } : {}),
+          ...(childSessionId !== undefined ? { childSessionId } : {}),
+          seq: event.seq,
+          timestampMs: event.timestampMs,
+        }
+        const toolCalls = [...snapshot.toolCalls]
+        toolCalls[idx] = updated
+        return { ...snapshot, ...basePatch, toolCalls }
+      }
+      const created: MetisSessionToolCall = {
+        callId: event.callId,
+        name: event.name,
+        ...(event.summary !== undefined ? { summary: event.summary } : {}),
+        status: event.status,
+        ...(event.inputPreview !== undefined ? { inputPreview: event.inputPreview } : {}),
+        ...(event.outputPreview !== undefined ? { outputPreview: event.outputPreview } : {}),
+        ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+        ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
+        ...(event.isSubagent !== undefined ? { isSubagent: event.isSubagent } : {}),
+        ...(event.childSessionId !== undefined ? { childSessionId: event.childSessionId } : {}),
+        seq: event.seq,
+        timestampMs: event.timestampMs,
+      }
+      return {
+        ...snapshot,
+        ...basePatch,
+        toolCalls: [...snapshot.toolCalls, created],
+      }
+    }
+
+    case 'permission_request': {
+      const idx = snapshot.permissions.findIndex((item) => item.requestId === event.requestId)
+      const entry: MetisSessionPermissionRequest = {
+        requestId: event.requestId,
+        ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+        ...(event.title !== undefined ? { title: event.title } : {}),
+        ...(event.command !== undefined ? { command: event.command } : {}),
+        ...(event.risk !== undefined ? { risk: event.risk } : {}),
+        ...(event.options !== undefined ? { options: event.options } : {}),
+        status: 'pending',
+        seq: event.seq,
+        timestampMs: event.timestampMs,
+      }
+      if (idx >= 0) {
+        const permissions = [...snapshot.permissions]
+        permissions[idx] = entry
+        return { ...snapshot, ...basePatch, permissions }
+      }
+      return {
+        ...snapshot,
+        ...basePatch,
+        permissions: [...snapshot.permissions, entry],
+      }
+    }
+
+    case 'permission_resolved': {
+      const idx = snapshot.permissions.findIndex((item) => item.requestId === event.requestId)
+      if (idx >= 0) {
+        const existing = snapshot.permissions[idx]!
+        const updated: MetisSessionPermissionRequest = {
+          ...existing,
+          status: 'resolved',
+          decision: event.decision,
+          ...(event.note !== undefined ? { note: event.note } : {}),
+          seq: event.seq,
+          timestampMs: event.timestampMs,
+        }
+        const permissions = [...snapshot.permissions]
+        permissions[idx] = updated
+        return { ...snapshot, ...basePatch, permissions }
+      }
+      const created: MetisSessionPermissionRequest = {
+        requestId: event.requestId,
+        status: 'resolved',
+        decision: event.decision,
+        ...(event.note !== undefined ? { note: event.note } : {}),
+        seq: event.seq,
+        timestampMs: event.timestampMs,
+      }
+      return {
+        ...snapshot,
+        ...basePatch,
+        permissions: [...snapshot.permissions, created],
+      }
+    }
+
+    case 'command_receipt': {
+      const key = event.commandId ?? `cmd-${event.seq}`
+      const idx =
+        event.commandId !== undefined
+          ? snapshot.commandReceipts.findIndex((item) => item.commandId === event.commandId)
+          : -1
+      if (idx >= 0) {
+        const existing = snapshot.commandReceipts[idx]!
+        const args = event.args ?? existing.args
+        const text = event.text ?? existing.text
+        const updated: MetisSessionCommandReceipt = {
+          commandId: existing.commandId,
+          name: event.name || existing.name,
+          ...(args !== undefined ? { args } : {}),
+          status: event.status,
+          ...(text !== undefined ? { text } : {}),
+          seq: event.seq,
+          timestampMs: event.timestampMs,
+        }
+        const commandReceipts = [...snapshot.commandReceipts]
+        commandReceipts[idx] = updated
+        return { ...snapshot, ...basePatch, commandReceipts }
+      }
+      const created: MetisSessionCommandReceipt = {
+        commandId: key,
+        name: event.name,
+        ...(event.args !== undefined ? { args: event.args } : {}),
+        status: event.status,
+        ...(event.text !== undefined ? { text: event.text } : {}),
+        seq: event.seq,
+        timestampMs: event.timestampMs,
+      }
+      return {
+        ...snapshot,
+        ...basePatch,
+        commandReceipts: [...snapshot.commandReceipts, created],
+      }
+    }
+
+    case 'available_commands': {
+      return {
+        ...snapshot,
+        ...basePatch,
+        availableCommands: [...event.commands],
+      }
+    }
+
+    case 'state_change': {
+      return {
+        ...snapshot,
+        ...basePatch,
+        ...(event.state !== undefined ? { state: event.state } : {}),
+        ...(event.permissionMode !== undefined ? { permissionMode: event.permissionMode } : {}),
+        ...(event.model !== undefined ? { model: event.model } : {}),
+        ...(event.effort !== undefined ? { effort: event.effort } : {}),
+        ...(event.title !== undefined ? { title: event.title } : {}),
+      }
+    }
+
+    case 'usage': {
+      const prev = snapshot.usage ?? {}
+      const contextUsedTokens = event.contextUsedTokens ?? prev.contextUsedTokens
+      const contextWindowTokens = event.contextWindowTokens ?? prev.contextWindowTokens
+      const inputTokens = event.inputTokens ?? prev.inputTokens
+      const outputTokens = event.outputTokens ?? prev.outputTokens
+      return {
+        ...snapshot,
+        ...basePatch,
+        usage: {
+          ...(contextUsedTokens !== undefined ? { contextUsedTokens } : {}),
+          ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+          ...(inputTokens !== undefined ? { inputTokens } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+        },
+      }
+    }
+
+    case 'turn_complete': {
+      const hasStreaming = snapshot.messages.some((msg) => msg.streaming)
+      const messages = hasStreaming
+        ? snapshot.messages.map((msg) => (msg.streaming ? { ...msg, streaming: false } : msg))
+        : snapshot.messages
+      const nextState: HostSessionState =
+        snapshot.state === 'running' ? (event.error !== undefined ? 'error' : 'idle') : snapshot.state
+      const nextSnapshot: MetisSessionSnapshot = {
+        ...snapshot,
+        ...basePatch,
+        state: nextState,
+        messages,
+        ...(event.stopReason !== undefined ? { lastStopReason: event.stopReason } : {}),
+        ...(event.error !== undefined ? { lastError: event.error } : { lastError: undefined }),
+      }
+      if (event.error === undefined && nextSnapshot.lastError === undefined) {
+        const { lastError: _ignored, ...withoutError } = nextSnapshot
+        return withoutError
+      }
+      return nextSnapshot
+    }
+
+    case 'system_notice': {
+      const notice: MetisSessionNotice = {
+        label: event.label,
+        detail: event.detail,
+        ...(event.form !== undefined ? { form: event.form } : {}),
+        seq: event.seq,
+        timestampMs: event.timestampMs,
+      }
+      return {
+        ...snapshot,
+        ...basePatch,
+        notices: [...snapshot.notices, notice],
+      }
+    }
+  }
+}
+
+/**
+ * Pure immutable reducer folding a sequence of `MetisSessionEvent` envelopes
+ * into a structured session snapshot for Desktop, TUI, and Mobile consumers.
+ */
+export function reduceMetisSessionEvents(
+  initialState: MetisSessionSnapshot | undefined,
+  events: readonly MetisSessionEvent[],
+): MetisSessionSnapshot {
+  let state = initialState ?? createInitialMetisSessionSnapshot()
+  if (events.length === 0) return state
+  for (const event of events) {
+    state = applySingleSessionEvent(state, event)
+  }
+  return state
+}

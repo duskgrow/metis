@@ -65,6 +65,18 @@ export function optimisticMatchesAuthoritative(
   const parsed = parseSerializedPromptContext(candidate.content);
   const candText = parsed.text.trim();
   if (candText === optText) return true;
+  const planMatch = /^\/(?:plan|计划)[\t \r\n]+([\s\S]+)$/iu.exec(optText);
+  if (planMatch?.[1]) {
+    const planArgs = planMatch[1].trim();
+    if (candText === planArgs) return true;
+    if (
+      optAttachments.length > 0 &&
+      candText.length > 0 &&
+      candText.includes(planArgs)
+    ) {
+      return true;
+    }
+  }
   if (
     optAttachments.length > 0 &&
     candText.length > 0 &&

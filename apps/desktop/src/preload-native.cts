@@ -45,6 +45,7 @@ const CHANNELS: MetisIpcChannels = {
     sessionsRename: "metis:sessions:rename",
     sessionsArchive: "metis:sessions:archive",
     sessionsRestore: "metis:sessions:restore",
+    sessionsDelete: "metis:sessions:delete",
     sessionsPin: "metis:sessions:pin",
     sessionsFork: "metis:sessions:fork",
     sessionsStop: "metis:sessions:stop",
@@ -53,6 +54,12 @@ const CHANNELS: MetisIpcChannels = {
     sessionsReorder: "metis:sessions:reorder",
     sessionsUpdateQueue: "metis:sessions:updateQueue",
     sessionsSetPermission: "metis:sessions:setPermission",
+
+    commandsList: "metis:commands:list",
+    commandsExecute: "metis:commands:execute",
+
+    runtimeEngines: "metis:runtime:engines",
+    runtimeSessionEvents: "metis:runtime:sessionEvents",
 
     chatHistory: "metis:chat:history",
     chatSend: "metis:chat:send",
@@ -204,6 +211,7 @@ const api: MetisDesktopBridge = {
         rename: (req) => call(CHANNELS.sessionsRename, req),
         archive: (req) => call(CHANNELS.sessionsArchive, req),
         restore: (req) => call(CHANNELS.sessionsRestore, req),
+        delete: (req) => call(CHANNELS.sessionsDelete, req),
         pin: (req) => call(CHANNELS.sessionsPin, req),
         fork: (req) => call(CHANNELS.sessionsFork, req),
         stop: (req) => call(CHANNELS.sessionsStop, req),
@@ -212,6 +220,14 @@ const api: MetisDesktopBridge = {
         reorder: (req) => call(CHANNELS.sessionsReorder, req),
         updateQueue: (req) => call(CHANNELS.sessionsUpdateQueue, req),
         setPermission: (req) => call(CHANNELS.sessionsSetPermission, req),
+    },
+    commands: {
+        list: (req) => call(CHANNELS.commandsList, req),
+        execute: (req) => call(CHANNELS.commandsExecute, req),
+    },
+    runtime: {
+        engines: (req) => call(CHANNELS.runtimeEngines, req),
+        sessionEvents: (req) => call(CHANNELS.runtimeSessionEvents, req),
     },
     chat: {
         history: (req) => call(CHANNELS.chatHistory, req),
