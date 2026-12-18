@@ -10,9 +10,10 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { stat, unlink } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { readFile, readdir, rmdir, stat, unlink } from 'node:fs/promises'
+import { dirname, join, resolve, sep } from 'node:path'
 import { resolveMetisAcpSessionsDir } from '@metis/dsh-adapter'
+import { MAX_HOST_RUNTIME_BODY_BYTES } from './host-runtime.ts'
 import {
   expandHostCwd,
   resolveHostCommandEnv,
@@ -46,6 +47,7 @@ import {
   type AcpEngineDriver,
   type AcpEngineStatus,
   type AcpMcpServerSpec,
+  type AcpMessageAttachment,
   type AcpModelCatalogItem,
   type AcpPermissionRequest,
   type AcpPermissionResponse,
@@ -75,6 +77,7 @@ export const ACP_ROUTES = {
   quota: `${ACP_ROUTE_PREFIX}/quota`,
   sessions: `${ACP_ROUTE_PREFIX}/sessions`,
   sessionEvents: `${ACP_ROUTE_PREFIX}/sessions/events`,
+  sessionAttachment: `${ACP_ROUTE_PREFIX}/sessions/attachment`,
   sessionPrompt: `${ACP_ROUTE_PREFIX}/sessions/prompt`,
   sessionConfig: `${ACP_ROUTE_PREFIX}/sessions/config`,
   sessionPermissionMode: `${ACP_ROUTE_PREFIX}/sessions/permission-mode`,
@@ -93,6 +96,10 @@ export type AcpServiceErrorCode =
   | 'CWD_MISSING'
   | 'SUBAGENT_READ_ONLY'
   | 'SUBAGENT_NOT_CANCELLABLE'
+  | 'BODY_TOO_LARGE'
+  | 'INVALID_PROMPT_BLOCKS'
+  | 'ATTACHMENT_NOT_FOUND'
+  | 'INVALID_REQUEST'
 
 export type AcpTrackedSessionState = AcpSessionState | 'waiting_permission' | 'error'
 export type AcpSubagentMode = 'one-shot' | 'continuable' | 'unknown'
@@ -160,6 +167,8 @@ export interface AcpEngineSummary {
   readonly installDocsUrl?: string
   readonly installCommandHint?: string
   readonly capabilities?: AcpAgentCapabilities
+  readonly supportsImagePrompt?: boolean
+  readonly supportsAudioPrompt?: boolean
   readonly authMethods?: readonly AcpAuthMethod[]
   readonly models?: readonly AcpModelCatalogItem[]
   readonly tier?: AcpTierInfo
@@ -797,20 +806,266 @@ async function isExistingDir(dirPath: string): Promise<boolean> {
   }
 }
 
-function extractUserPromptText(blocks: readonly AcpPromptBlock[]): string {
-  const parts: string[] = []
-  for (const block of blocks) {
-    if (block.type === 'text') {
-      parts.push(block.text)
-    } else if (block.type === 'resource') {
-      parts.push(block.resource.text || block.resource.uri)
-    } else if (block.type === 'resource_link') {
-      parts.push(block.name ? `${block.name} (${block.uri})` : block.uri)
-    } else if (block.type === 'image') {
-      parts.push(`[image:${block.mimeType}]`)
+function resolvePromptBlocks(params: {
+  readonly text?: string
+  readonly blocks?: readonly AcpPromptBlock[]
+}): readonly AcpPromptBlock[] {
+  if (params.blocks && params.blocks.length > 0) {
+    const hasTextBlock = params.blocks.some((block) => block.type === 'text')
+    if (!hasTextBlock && typeof params.text === 'string' && params.text.trim().length > 0) {
+      return [{ type: 'text', text: params.text }, ...params.blocks]
+    }
+    return params.blocks
+  }
+  if (params.text !== undefined) {
+    return [{ type: 'text', text: params.text }]
+  }
+  return []
+}
+
+function toWirePromptBlocks(blocks: readonly AcpPromptBlock[]): readonly AcpPromptBlock[] {
+  return blocks.map((block) =>
+    block.type === 'image'
+      ? { type: 'image' as const, mimeType: block.mimeType, data: block.data }
+      : block,
+  )
+}
+
+function decodeUploadedUriName(uri: string): string | undefined {
+  const prefix = 'file:///uploaded/'
+  if (!uri.startsWith(prefix)) return undefined
+  const raw = uri.slice(prefix.length)
+  if (!raw) return undefined
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+const ALLOWED_ACP_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+])
+const MAX_ACP_PROMPT_BLOCKS = 16
+const MAX_ACP_IMAGE_DECODED_BYTES = 15 * 1024 * 1024
+const ACP_ATTACHMENT_ID_RE = /^[a-f0-9-]{8,64}$/
+
+const ACP_MIME_TO_EXT: Readonly<Record<string, string>> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+}
+const ACP_EXT_TO_MIME: Readonly<Record<string, string>> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+}
+const ACP_KNOWN_IMAGE_EXTS = ['png', 'jpg', 'webp', 'gif'] as const
+
+function isValidBase64(raw: string): boolean {
+  if (raw.length === 0 || raw.length % 4 === 1) return false
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) return false
+  if (raw.includes('=') && raw.length % 4 !== 0) return false
+  return true
+}
+
+function decodedBase64Bytes(raw: string): number {
+  const trimmed = raw.replace(/=+$/, '')
+  return Math.floor((trimmed.length * 3) / 4)
+}
+
+function validatePromptBlocks(raw: unknown): readonly AcpPromptBlock[] {
+  if (!Array.isArray(raw) || raw.length > MAX_ACP_PROMPT_BLOCKS) {
+    throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+  }
+  const out: AcpPromptBlock[] = []
+  for (const item of raw) {
+    if (!isRec(item) || typeof item.type !== 'string') {
+      throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+    }
+    switch (item.type) {
+      case 'text': {
+        if (typeof item.text !== 'string') {
+          throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+        }
+        out.push({ type: 'text', text: item.text })
+        break
+      }
+      case 'image': {
+        if (typeof item.mimeType !== 'string' || typeof item.data !== 'string') {
+          throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+        }
+        const mimeType = item.mimeType.trim().toLowerCase()
+        if (!ALLOWED_ACP_IMAGE_MIME_TYPES.has(mimeType)) {
+          throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+        }
+        const maxEncodedLen = Math.ceil(MAX_ACP_IMAGE_DECODED_BYTES / 3) * 4 + 4
+        if (
+          item.data.length === 0 ||
+          item.data.length > maxEncodedLen ||
+          !isValidBase64(item.data)
+        ) {
+          throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+        }
+        const decodedBytes = decodedBase64Bytes(item.data)
+        if (decodedBytes <= 0 || decodedBytes > MAX_ACP_IMAGE_DECODED_BYTES) {
+          throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+        }
+        if (item.name !== undefined && typeof item.name !== 'string') {
+          throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+        }
+        const name = optStr(item.name)
+        out.push({
+          type: 'image',
+          mimeType,
+          data: item.data,
+          ...(name ? { name } : {}),
+        })
+        break
+      }
+      case 'resource': {
+        if (!isRec(item.resource)) {
+          throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+        }
+        const uri = optStr(item.resource.uri)
+        if (!uri) {
+          throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+        }
+        const hasText = typeof item.resource.text === 'string'
+        const hasBlob = typeof item.resource.blob === 'string'
+        if (!hasText && !hasBlob) {
+          throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+        }
+        if (hasBlob) {
+          const blob = item.resource.blob as string
+          const maxEncodedLen = Math.ceil(MAX_ACP_IMAGE_DECODED_BYTES / 3) * 4 + 4
+          if (
+            blob.length === 0 ||
+            blob.length > maxEncodedLen ||
+            !isValidBase64(blob) ||
+            decodedBase64Bytes(blob) > MAX_ACP_IMAGE_DECODED_BYTES
+          ) {
+            throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+          }
+        }
+        if (
+          item.resource.mimeType !== undefined &&
+          typeof item.resource.mimeType !== 'string'
+        ) {
+          throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+        }
+        const mimeType = optStr(item.resource.mimeType)
+        out.push({
+          type: 'resource',
+          resource: {
+            uri,
+            ...(mimeType ? { mimeType } : {}),
+            ...(hasText ? { text: item.resource.text as string } : {}),
+            ...(hasBlob ? { blob: item.resource.blob as string } : {}),
+          },
+        })
+        break
+      }
+      case 'resource_link': {
+        const uri = optStr(item.uri)
+        if (!uri) {
+          throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+        }
+        if (item.name !== undefined && typeof item.name !== 'string') {
+          throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+        }
+        if (item.mimeType !== undefined && typeof item.mimeType !== 'string') {
+          throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
+        }
+        const name = optStr(item.name)
+        const mimeType = optStr(item.mimeType)
+        out.push({
+          type: 'resource_link',
+          uri,
+          ...(name ? { name } : {}),
+          ...(mimeType ? { mimeType } : {}),
+        })
+        break
+      }
+      default:
+        throw new AcpServiceError(400, 'INVALID_PROMPT_BLOCKS', 'invalid_prompt_blocks')
     }
   }
-  return parts.join('\n')
+  return out
+}
+
+function extractUserPromptContent(
+  blocks: readonly AcpPromptBlock[],
+  persistImage?: (block: Extract<AcpPromptBlock, { type: 'image' }>) => {
+    readonly attachmentId: string
+    readonly bytes: number
+  },
+): {
+  readonly text: string
+  readonly attachments: readonly AcpMessageAttachment[]
+} {
+  const textParts: string[] = []
+  const attachments: AcpMessageAttachment[] = []
+  for (const block of blocks) {
+    if (block.type === 'text') {
+      if (block.text.length > 0) textParts.push(block.text)
+    } else if (block.type === 'image') {
+      const name = optStr(block.name)
+      if (persistImage) {
+        const stored = persistImage(block)
+        attachments.push({
+          type: 'image',
+          attachmentId: stored.attachmentId,
+          mediaType: block.mimeType,
+          ...(name ? { name } : {}),
+          ...(stored.bytes > 0 ? { bytes: stored.bytes } : {}),
+        })
+      } else {
+        const bytes = decodedBase64Bytes(block.data)
+        attachments.push({
+          type: 'image',
+          mediaType: block.mimeType,
+          ...(name ? { name } : {}),
+          ...(bytes > 0 ? { bytes } : {}),
+        })
+      }
+    } else if (block.type === 'resource') {
+      const uploadedName = decodeUploadedUriName(block.resource.uri)
+      const bytes =
+        typeof block.resource.text === 'string'
+          ? Buffer.byteLength(block.resource.text, 'utf8')
+          : typeof block.resource.blob === 'string'
+            ? decodedBase64Bytes(block.resource.blob)
+            : 0
+      if (uploadedName) {
+        attachments.push({
+          type: 'file',
+          name: uploadedName,
+          ...(block.resource.mimeType ? { mediaType: block.resource.mimeType } : {}),
+          bytes,
+          uri: block.resource.uri,
+        })
+      } else {
+        textParts.push(block.resource.text || block.resource.uri)
+      }
+    } else if (block.type === 'resource_link') {
+      attachments.push({
+        type: 'file',
+        ...(block.name ? { name: block.name } : {}),
+        ...(block.mimeType ? { mediaType: block.mimeType } : {}),
+        uri: block.uri,
+      })
+    }
+  }
+  return {
+    text: textParts.join('\n'),
+    attachments,
+  }
 }
 
 function deriveConfigMetadata(options: readonly AcpConfigOption[]): {
@@ -1961,12 +2216,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         '该会话已归档，请先恢复后再发送消息',
       )
     }
-    const blocks: readonly AcpPromptBlock[] =
-      params.blocks && params.blocks.length > 0
-        ? params.blocks
-        : params.text !== undefined
-          ? [{ type: 'text', text: params.text }]
-          : []
+    const blocks = resolvePromptBlocks(params)
     if (blocks.length === 0) {
       throw new JsonRpcError(-32602, 'Prompt requires non-empty text or blocks')
     }
@@ -2042,12 +2292,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         '该会话已归档，请先恢复后再发送消息',
       )
     }
-    const blocks: readonly AcpPromptBlock[] =
-      params.blocks && params.blocks.length > 0
-        ? params.blocks
-        : params.text !== undefined
-          ? [{ type: 'text', text: params.text }]
-          : []
+    const blocks = resolvePromptBlocks(params)
     if (blocks.length === 0) {
       throw new JsonRpcError(-32602, 'Prompt requires non-empty text or blocks')
     }
@@ -2056,19 +2301,23 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       await this.ensureSessionLive(tracked)
     }
 
-    const userText = extractUserPromptText(blocks)
+    const { text: userText, attachments: userAttachments } = extractUserPromptContent(
+      blocks,
+      (imgBlock) => this.persistImageAttachment(tracked.sessionId, imgBlock),
+    )
     this.appendTrackedEvent(tracked, {
       kind: 'message_chunk',
       sessionId: tracked.sessionId,
       role: 'user',
       messageId: params.idempotencyKey ?? `user-${randomUUID()}`,
       text: userText,
+      ...(userAttachments.length > 0 ? { attachments: userAttachments } : {}),
     })
     this.flushSessionNow(tracked)
 
     tracked.activePrompts += 1
     try {
-      const res = await this.supervisor.sendPrompt(params.sessionId, blocks, {
+      const res = await this.supervisor.sendPrompt(params.sessionId, toWirePromptBlocks(blocks), {
         idempotencyKey: params.idempotencyKey,
       })
       tracked.lastTelemetry = res.telemetry
@@ -2749,6 +2998,13 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (!childDriverSessionId) return
     const childMetisId = makeAcpSubagentSessionId(parent.driverId, childDriverSessionId)
     const existing = this.trackedSessions.get(childMetisId)
+    const payloadRec = isRec(event.payload) ? event.payload : undefined
+    const payloadModel = payloadRec ? optStr(payloadRec.model) : undefined
+    const payloadThoughtLevel = payloadRec
+      ? (optStr(payloadRec.thoughtLevel) ??
+          optStr(payloadRec.reasoningEffort) ??
+          optStr(payloadRec.effort))
+      : undefined
     const eventTitle = optStr(event.title)
     const eventDescription = optStr(event.description)
     const eventCwd = optStr(event.cwd)
@@ -2762,6 +3018,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const isNew = !existing
     const prevState = existing?.state
     if (!existing) {
+      const initialModel = payloadModel ?? parent.model
+      const initialThoughtLevel =
+        payloadThoughtLevel ??
+        (!payloadModel || payloadModel === parent.model ? parent.thoughtLevel : undefined)
       child = {
         sessionId: childMetisId,
         driverId: parent.driverId,
@@ -2774,6 +3034,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         archived: parent.archived,
         ...(parent.archivedAtMs !== undefined ? { archivedAtMs: parent.archivedAtMs } : {}),
         driverSessionId: childDriverSessionId,
+        ...(initialModel ? { model: initialModel } : {}),
+        ...(initialThoughtLevel ? { thoughtLevel: initialThoughtLevel } : {}),
         ...(parent.protocolVersion ? { protocolVersion: parent.protocolVersion } : {}),
         ...(parent.capabilities ? { capabilities: parent.capabilities } : {}),
         ...(parent.isWorktree !== undefined ? { isWorktree: parent.isWorktree } : {}),
@@ -2804,6 +3066,20 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       child.parentSessionId = parent.sessionId
       child.driverSessionId = childDriverSessionId
       child.subagentMode = child.subagentMode ?? 'one-shot'
+      if (payloadModel) {
+        child.model = payloadModel
+      } else if (!child.model && parent.model) {
+        child.model = parent.model
+      }
+      if (payloadThoughtLevel) {
+        child.thoughtLevel = payloadThoughtLevel
+      } else if (
+        !child.thoughtLevel &&
+        parent.thoughtLevel &&
+        (!child.model || child.model === parent.model)
+      ) {
+        child.thoughtLevel = parent.thoughtLevel
+      }
       if (eventCwd) child.cwd = eventCwd
       if (eventTitle) {
         child.title = eventTitle
@@ -2893,6 +3169,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         const prevLabel = existing?.subagentLabel
         const prevTitle = existing?.title
         const prevName = existing?.subagentName
+        const prevModel = existing?.model
+        const prevUsageSig = existing?.usage ? JSON.stringify(existing.usage) : undefined
 
         const createdAtMs = existing?.createdAtMs ?? snap.createdAtMs ?? ts
         const updatedAtMs = Math.max(
@@ -2904,6 +3182,55 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         const title = snap.title || label || 'Subagent'
         const name = snap.typeName
         const nextTiming = computeAgySnapshotTiming(existing?.subagentTiming, snap, ts)
+        const nextModel = snap.model ?? existing?.model ?? currentParent.model
+        const resolvedContextWindow = this.resolveAgyContextWindowTokens(
+          nextModel,
+          existing?.usage?.contextWindowTokens,
+          currentParent,
+        )
+
+        let nextUsage: AcpUsageSnapshot | undefined = existing?.usage
+        let nextLastTelemetry: AcpTurnTelemetry | undefined = existing?.lastTelemetry
+        if (snap.usage) {
+          const totalTokens =
+            (snap.usage.uncachedInputTokens ?? 0) +
+            (snap.usage.cacheReadTokens ?? 0) +
+            (snap.usage.cacheWriteTokens ?? 0) +
+            (snap.usage.outputTokens ?? 0)
+          nextUsage = {
+            ...(existing?.usage ?? {}),
+            ...(snap.usage.contextUsedTokens !== undefined
+              ? { contextUsedTokens: snap.usage.contextUsedTokens }
+              : {}),
+            ...(resolvedContextWindow !== undefined
+              ? { contextWindowTokens: resolvedContextWindow }
+              : {}),
+            ...(snap.usage.uncachedInputTokens !== undefined
+              ? { inputTokens: snap.usage.uncachedInputTokens }
+              : {}),
+            ...(snap.usage.outputTokens !== undefined
+              ? { outputTokens: snap.usage.outputTokens }
+              : {}),
+            ...(snap.usage.cacheReadTokens !== undefined
+              ? { cachedReadTokens: snap.usage.cacheReadTokens }
+              : {}),
+            ...(snap.usage.cacheWriteTokens !== undefined
+              ? { cachedWriteTokens: snap.usage.cacheWriteTokens }
+              : {}),
+            ...(totalTokens > 0 ? { totalTokens } : {}),
+          }
+          const totalMs = snap.usage.totalMs ?? Math.max(0, updatedAtMs - createdAtMs)
+          nextLastTelemetry = {
+            turnId: `agy-subagent-${snap.childDriverSessionId}`,
+            sessionId: childMetisId,
+            startedAtMs: createdAtMs,
+            completedAtMs: updatedAtMs,
+            totalMs,
+            toolCallCount: 0,
+            outputChars: 0,
+            usage: nextUsage,
+          }
+        }
 
         let child: TrackedSession
         if (!existing) {
@@ -2921,6 +3248,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
               ? { archivedAtMs: currentParent.archivedAtMs }
               : {}),
             driverSessionId: snap.childDriverSessionId,
+            ...(nextModel ? { model: nextModel } : {}),
             ...(currentParent.protocolVersion
               ? { protocolVersion: currentParent.protocolVersion }
               : {}),
@@ -2932,6 +3260,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             ...(currentParent.branch ? { branch: currentParent.branch } : {}),
             configOptions: [],
             availableCommands: [],
+            ...(nextUsage ? { usage: nextUsage } : {}),
+            ...(nextLastTelemetry ? { lastTelemetry: nextLastTelemetry } : {}),
             origin: 'subagent',
             parentSessionId: currentParent.sessionId,
             subagentMode: 'one-shot',
@@ -2957,6 +3287,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           child.driverSessionId = snap.childDriverSessionId
           child.subagentMode = child.subagentMode ?? 'one-shot'
           child.subagentSource = 'agy-brain'
+          if (nextModel) child.model = nextModel
+          if (nextUsage) child.usage = nextUsage
+          if (nextLastTelemetry) child.lastTelemetry = nextLastTelemetry
           if (snap.cwd) child.cwd = snap.cwd
           child.title = title
           child.subagentLabel = label
@@ -2978,6 +3311,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           prevLabel !== child.subagentLabel ||
           prevTitle !== child.title ||
           prevName !== child.subagentName
+        const telemetryChanged =
+          prevModel !== child.model ||
+          (child.usage ? JSON.stringify(child.usage) : undefined) !== prevUsageSig
 
         if (isNew || stateChanged || labelChanged) {
           this.appendTrackedEvent(
@@ -2999,6 +3335,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
                 childMetisSessionId: child.sessionId,
                 ...(snap.role ? { role: snap.role } : {}),
                 ...(snap.typeName ? { typeName: snap.typeName } : {}),
+                ...(child.model ? { model: child.model } : {}),
+                ...(child.usage ? { usage: child.usage } : {}),
                 state: snap.state,
                 ...(snap.rawState ? { rawState: snap.rawState } : {}),
                 ...(snap.replyPreview ? { replyPreview: snap.replyPreview } : {}),
@@ -3011,7 +3349,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           parentNeedsFlush = true
         }
 
-        if (isNew || stateChanged || labelChanged) {
+        if (isNew || stateChanged || labelChanged || telemetryChanged) {
           this.flushSessionNow(child)
         } else if (snap.state === 'running') {
           this.scheduleSessionFlush(child.sessionId)
@@ -3091,8 +3429,48 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         transcriptEvents,
       )
       const ts = this.now()
+      let usageUpdated = false
       for (const ev of toAppend) {
+        if (ev.kind === 'usage') {
+          latestTracked.usage = mergeUsageSnapshots(latestTracked.usage ?? {}, ev.usage)
+          usageUpdated = true
+        }
         this.appendTrackedEvent(latestTracked, ev, ts)
+      }
+      if (usageUpdated && latestTracked.usage) {
+        const latestParent = latestTracked.parentSessionId
+          ? this.trackedSessions.get(latestTracked.parentSessionId)
+          : parent
+        const resolvedContextWindow = this.resolveAgyContextWindowTokens(
+          latestTracked.model,
+          latestTracked.usage.contextWindowTokens,
+          latestParent,
+        )
+        if (
+          resolvedContextWindow !== undefined &&
+          latestTracked.usage.contextWindowTokens === undefined
+        ) {
+          latestTracked.usage = {
+            ...latestTracked.usage,
+            contextWindowTokens: resolvedContextWindow,
+          }
+        }
+        const startedAtMs = latestTracked.lastTelemetry?.startedAtMs ?? latestTracked.createdAtMs
+        const completedAtMs = Math.max(latestTracked.lastActivityMs, ts)
+        const totalMs =
+          latestTracked.lastTelemetry?.totalMs ?? Math.max(0, completedAtMs - startedAtMs)
+        latestTracked.lastTelemetry = {
+          ...(latestTracked.lastTelemetry ?? {}),
+          turnId:
+            latestTracked.lastTelemetry?.turnId ?? `agy-subagent-${childDriverSessionId}`,
+          sessionId: latestTracked.sessionId,
+          startedAtMs,
+          completedAtMs,
+          totalMs,
+          toolCallCount: latestTracked.lastTelemetry?.toolCallCount ?? 0,
+          outputChars: latestTracked.lastTelemetry?.outputChars ?? 0,
+          usage: latestTracked.usage,
+        }
       }
 
       this.agyChildHydration.set(latestTracked.sessionId, {
@@ -3184,9 +3562,58 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       case 'available_commands':
         tracked.availableCommands = event.commands
         break
-      case 'usage':
-        tracked.usage = { ...tracked.usage, ...event.usage }
+      case 'usage': {
+        let nextUsage: AcpUsageSnapshot = { ...tracked.usage, ...event.usage }
+        if (
+          nextUsage.contextWindowTokens === undefined &&
+          tracked.origin === 'subagent' &&
+          tracked.parentSessionId
+        ) {
+          const parent = this.trackedSessions.get(tracked.parentSessionId)
+          if (
+            parent?.usage?.contextWindowTokens &&
+            tracked.model &&
+            parent.model === tracked.model
+          ) {
+            nextUsage = {
+              ...nextUsage,
+              contextWindowTokens: parent.usage.contextWindowTokens,
+            }
+          }
+        }
+        tracked.usage = nextUsage
+        if (tracked.origin === 'subagent') {
+          const timing = tracked.subagentTiming
+          const activeMs = timing?.active ? Math.max(0, ts - timing.active.since) : 0
+          const elapsedMs = timing
+            ? timing.settledMs + activeMs
+            : Math.max(0, ts - tracked.createdAtMs)
+          const totalMs = elapsedMs > 0 ? elapsedMs : (tracked.lastTelemetry?.totalMs ?? 0)
+          tracked.lastTelemetry = {
+            turnId: tracked.lastTelemetry?.turnId ?? `subagent-usage-${tracked.sessionId}`,
+            sessionId: tracked.sessionId,
+            startedAtMs: tracked.lastTelemetry?.startedAtMs ?? tracked.createdAtMs,
+            completedAtMs: ts,
+            ...(tracked.lastTelemetry?.ttftMs !== undefined
+              ? { ttftMs: tracked.lastTelemetry.ttftMs }
+              : {}),
+            totalMs,
+            ...(tracked.lastTelemetry?.toolDurationMs !== undefined
+              ? { toolDurationMs: tracked.lastTelemetry.toolDurationMs }
+              : {}),
+            ...(tracked.lastTelemetry?.llmMs !== undefined
+              ? { llmMs: tracked.lastTelemetry.llmMs }
+              : {}),
+            toolCallCount: tracked.lastTelemetry?.toolCallCount ?? 0,
+            outputChars: tracked.lastTelemetry?.outputChars ?? 0,
+            ...(tracked.lastTelemetry?.estimatedTokPerSec !== undefined
+              ? { estimatedTokPerSec: tracked.lastTelemetry.estimatedTokPerSec }
+              : {}),
+            usage: nextUsage,
+          }
+        }
         break
+      }
       case 'session_info':
         if (event.title) {
           tracked.title = event.title
@@ -3379,7 +3806,13 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(driver.minRecommendedVersion ? { minRecommendedVersion: driver.minRecommendedVersion } : {}),
       ...(driver.installDocsUrl ? { installDocsUrl: driver.installDocsUrl } : {}),
       ...(driver.installCommandHint ? { installCommandHint: driver.installCommandHint } : {}),
-      ...(cache?.capabilities ? { capabilities: cache.capabilities } : {}),
+      ...(cache?.capabilities
+        ? {
+            capabilities: cache.capabilities,
+            supportsImagePrompt: cache.capabilities.supportsImagePrompt,
+            supportsAudioPrompt: cache.capabilities.supportsAudioPrompt,
+          }
+        : {}),
       ...(cache?.authMethods ? { authMethods: cache.authMethods } : {}),
       ...(cache?.models ? { models: cache.models } : {}),
       ...(cache?.tier ? { tier: cache.tier } : {}),
@@ -3439,8 +3872,191 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
   }
 
+  private resolveAgyContextWindowTokens(
+    model: string | undefined,
+    existingContextWindow: number | undefined,
+    parent: TrackedSession | undefined,
+  ): number | undefined {
+    if (existingContextWindow !== undefined && existingContextWindow > 0) {
+      return existingContextWindow
+    }
+    const agyCatalogModel = model
+      ? this.engineCache.get('agy')?.models?.find((m) => m.id === model)
+      : undefined
+    if (agyCatalogModel?.contextWindow && agyCatalogModel.contextWindow > 0) {
+      return agyCatalogModel.contextWindow
+    }
+    if (
+      model &&
+      parent?.model &&
+      model === parent.model &&
+      parent.usage?.contextWindowTokens &&
+      parent.usage.contextWindowTokens > 0
+    ) {
+      return parent.usage.contextWindowTokens
+    }
+    return undefined
+  }
+
   private sessionFilePath(sessionId: string): string {
     return join(this.sessionsDir, `${toSafeSessionKey(sessionId)}.json`)
+  }
+
+  private attachmentsBaseDir(): string {
+    return resolve(this.sessionsDir, 'attachments')
+  }
+
+  private sessionAttachmentsDir(sessionId: string): string {
+    const base = this.attachmentsBaseDir()
+    const dir = resolve(base, toSafeSessionKey(sessionId))
+    if (!dir.startsWith(`${base}${sep}`)) {
+      throw new AcpServiceError(400, 'INVALID_REQUEST', 'invalid_session_id')
+    }
+    return dir
+  }
+
+  private persistImageAttachment(
+    sessionId: string,
+    block: Extract<AcpPromptBlock, { type: 'image' }>,
+  ): { readonly attachmentId: string; readonly bytes: number } {
+    const attachmentId = randomUUID()
+    const mimeType = block.mimeType.trim().toLowerCase()
+    const ext = ACP_MIME_TO_EXT[mimeType] ?? 'bin'
+    const dir = this.sessionAttachmentsDir(sessionId)
+    mkdirSync(dir, { recursive: true })
+    const filePath = resolve(dir, `${attachmentId}.${ext}`)
+    if (!filePath.startsWith(`${dir}${sep}`)) {
+      throw new AcpServiceError(400, 'INVALID_REQUEST', 'invalid_attachment_path')
+    }
+    const buf = Buffer.from(block.data, 'base64')
+    writeFileSync(filePath, buf)
+    return { attachmentId, bytes: buf.byteLength }
+  }
+
+  async getSessionAttachment(
+    sessionId: string,
+    attachmentId: string,
+  ): Promise<{
+    readonly ok: true
+    readonly attachment: {
+      readonly attachmentId: string
+      readonly mediaType: string
+      readonly bytes: number
+      readonly name?: string
+      readonly width?: number
+      readonly height?: number
+    }
+    readonly data: string
+  }> {
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) {
+      throw new AcpServiceError(404, 'SESSION_NOT_FOUND', 'session_not_found')
+    }
+    if (!ACP_ATTACHMENT_ID_RE.test(attachmentId)) {
+      throw new AcpServiceError(400, 'INVALID_REQUEST', 'invalid_attachment_id')
+    }
+
+    let matchedMeta:
+      | Extract<AcpMessageAttachment, { readonly type: 'image' }>
+      | undefined
+    for (const env of tracked.events) {
+      const ev = env.event
+      if (
+        (ev.kind === 'message_chunk' || ev.kind === 'session_message') &&
+        Array.isArray(ev.attachments)
+      ) {
+        for (const att of ev.attachments) {
+          if (att.type === 'image' && att.attachmentId === attachmentId) {
+            matchedMeta = att
+            break
+          }
+        }
+        if (matchedMeta) break
+      }
+    }
+
+    const dir = this.sessionAttachmentsDir(sessionId)
+    const preferredExt = matchedMeta?.mediaType
+      ? ACP_MIME_TO_EXT[matchedMeta.mediaType.trim().toLowerCase()]
+      : undefined
+    const candidateExts: string[] = []
+    if (preferredExt) candidateExts.push(preferredExt)
+    for (const ext of ACP_KNOWN_IMAGE_EXTS) {
+      if (!candidateExts.includes(ext)) candidateExts.push(ext)
+    }
+
+    for (const ext of candidateExts) {
+      const filePath = resolve(dir, `${attachmentId}.${ext}`)
+      if (!filePath.startsWith(`${dir}${sep}`)) continue
+      try {
+        const buf = await readFile(filePath)
+        const mediaType = matchedMeta?.mediaType ?? ACP_EXT_TO_MIME[ext] ?? 'application/octet-stream'
+        return {
+          ok: true,
+          attachment: {
+            attachmentId,
+            mediaType,
+            bytes: buf.byteLength,
+            ...(matchedMeta?.name ? { name: matchedMeta.name } : {}),
+            ...(matchedMeta?.width !== undefined ? { width: matchedMeta.width } : {}),
+            ...(matchedMeta?.height !== undefined ? { height: matchedMeta.height } : {}),
+          },
+          data: buf.toString('base64'),
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue
+        throw err
+      }
+    }
+
+    if (matchedMeta?.data) {
+      const bytes = matchedMeta.bytes ?? decodedBase64Bytes(matchedMeta.data)
+      return {
+        ok: true,
+        attachment: {
+          attachmentId,
+          mediaType: matchedMeta.mediaType,
+          bytes,
+          ...(matchedMeta.name ? { name: matchedMeta.name } : {}),
+          ...(matchedMeta.width !== undefined ? { width: matchedMeta.width } : {}),
+          ...(matchedMeta.height !== undefined ? { height: matchedMeta.height } : {}),
+        },
+        data: matchedMeta.data,
+      }
+    }
+
+    throw new AcpServiceError(404, 'ATTACHMENT_NOT_FOUND', 'attachment_not_found')
+  }
+
+  private async removeSessionAttachmentsDir(sessionId: string): Promise<void> {
+    const dir = this.sessionAttachmentsDir(sessionId)
+    let entries: string[]
+    try {
+      entries = await readdir(dir)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return
+      console.warn(`[metis-acp] failed to list attachments dir for ${sessionId}:`, err)
+      return
+    }
+    for (const entry of entries) {
+      const target = resolve(dir, entry)
+      if (!target.startsWith(`${dir}${sep}`)) continue
+      try {
+        await unlink(target)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          console.warn(`[metis-acp] failed to remove attachment ${entry} for ${sessionId}:`, err)
+        }
+      }
+    }
+    try {
+      await rmdir(dir)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTEMPTY') {
+        console.warn(`[metis-acp] failed to remove attachments dir for ${sessionId}:`, err)
+      }
+    }
   }
 
   private toPersistedSessionFile(tracked: TrackedSession): PersistedAcpSessionFile {
@@ -3550,6 +4166,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         console.warn(`[metis-acp] failed to remove persisted session ${sessionId}:`, err)
       }
     }
+    await this.removeSessionAttachmentsDir(sessionId)
   }
 
   private loadPersistedSessions(): void {
@@ -3812,10 +4429,50 @@ function jsonResponse(body: unknown, status = 200): Response {
   })
 }
 
-async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
+async function readBoundedRequestText(request: Request, maxBytes: number): Promise<string> {
+  const declaredLen = request.headers.get('content-length')
+  if (declaredLen !== null) {
+    const parsedLen = Number.parseInt(declaredLen, 10)
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      throw new AcpServiceError(413, 'BODY_TOO_LARGE', 'body_too_large')
+    }
+  }
+
+  if (!request.body) {
+    const buf = new Uint8Array(await request.arrayBuffer())
+    if (buf.byteLength > maxBytes) {
+      throw new AcpServiceError(413, 'BODY_TOO_LARGE', 'body_too_large')
+    }
+    return new TextDecoder().decode(buf)
+  }
+
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
   try {
-    const text = await request.text()
-    if (!text.trim()) return {}
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) {
+        total += value.byteLength
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new AcpServiceError(413, 'BODY_TOO_LARGE', 'body_too_large')
+        }
+        chunks.push(value)
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
+  const text = await readBoundedRequestText(request, MAX_HOST_RUNTIME_BODY_BYTES)
+  if (!text.trim()) return {}
+  try {
     const parsed = JSON.parse(text) as unknown
     return isRec(parsed) ? parsed : {}
   } catch {
@@ -3930,14 +4587,29 @@ export function createAcpFetchHandler(
         return jsonResponse(data)
       }
 
+      if (pathname === ACP_ROUTES.sessionAttachment && method === 'GET') {
+        const sessionId = optStr(url.searchParams.get('sessionId'))
+        const attachmentId = optStr(url.searchParams.get('attachmentId'))
+        if (!sessionId || !attachmentId) {
+          return jsonResponse(
+            { ok: false, code: 'INVALID_REQUEST', error: 'missing_attachment_params' },
+            400,
+          )
+        }
+        const data = await service.getSessionAttachment(sessionId, attachmentId)
+        return jsonResponse(data)
+      }
+
       if (pathname === ACP_ROUTES.sessionPrompt && method === 'POST') {
         const body = await readJsonBody(request)
         const sessionId = optStr(body.sessionId)
         if (!sessionId) return jsonResponse({ error: 'missing_session_id' }, 400)
+        const validatedBlocks =
+          body.blocks !== undefined ? validatePromptBlocks(body.blocks) : undefined
         const promptParams = {
           sessionId,
           text: typeof body.text === 'string' ? body.text : undefined,
-          blocks: Array.isArray(body.blocks) ? (body.blocks as AcpPromptBlock[]) : undefined,
+          blocks: validatedBlocks,
           idempotencyKey: optStr(body.idempotencyKey),
         }
         if (body.async === true) {
@@ -4031,7 +4703,14 @@ export function createAcpFetchHandler(
         return jsonResponse({ ok: false, code: err.code, error: err.message }, err.status)
       }
       if (err instanceof JsonRpcError) {
-        const status = err.code === -32000 ? 401 : err.code === -32002 ? 404 : err.code === -32602 ? 400 : 500
+        const status =
+          err.code === -32000
+            ? 401
+            : err.code === -32002
+              ? 404
+              : err.code === -32602 || err.code === -32700
+                ? 400
+                : 500
         return jsonResponse({ error: err.message, code: err.code, ...(err.data !== undefined ? { data: err.data } : {}) }, status)
       }
       const message = err instanceof Error ? err.message : String(err)

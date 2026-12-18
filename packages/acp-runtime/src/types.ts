@@ -85,13 +85,14 @@ export type AcpMcpServerSpec =
 
 export type AcpPromptBlock =
   | { readonly type: 'text'; readonly text: string }
-  | { readonly type: 'image'; readonly mimeType: string; readonly data: string }
+  | { readonly type: 'image'; readonly mimeType: string; readonly data: string; readonly name?: string }
   | {
       readonly type: 'resource'
       readonly resource: {
         readonly uri: string
         readonly mimeType?: string
-        readonly text: string
+        readonly text?: string
+        readonly blob?: string
       }
     }
   | {
@@ -99,6 +100,26 @@ export type AcpPromptBlock =
       readonly uri: string
       readonly name?: string
       readonly mimeType?: string
+    }
+
+export type AcpMessageAttachment =
+  | {
+      readonly type: 'image'
+      readonly attachmentId?: string
+      readonly mediaType: string
+      readonly data?: string
+      readonly name?: string
+      readonly bytes?: number
+      readonly width?: number
+      readonly height?: number
+    }
+  | {
+      readonly type: 'file'
+      readonly attachmentId?: string
+      readonly name?: string
+      readonly mediaType?: string
+      readonly bytes?: number
+      readonly uri?: string
     }
 
 export type AcpSessionState = 'idle' | 'running' | 'requires_action' | 'unknown'
@@ -189,8 +210,8 @@ export interface AcpTurnTelemetry {
   readonly completedAtMs: number
   readonly ttftMs?: number
   readonly totalMs: number
-  readonly toolDurationMs: number
-  readonly llmMs: number
+  readonly toolDurationMs?: number
+  readonly llmMs?: number
   readonly toolCallCount: number
   readonly outputChars: number
   readonly estimatedTokPerSec?: number
@@ -200,7 +221,7 @@ export interface AcpTurnTelemetry {
 
 export type NormalizedSessionEvent =
   | { readonly kind: 'state_update'; readonly sessionId: string; readonly state: AcpSessionState; readonly stopReason?: AcpStopReason; readonly error?: { readonly code: number; readonly message: string; readonly data?: unknown } }
-  | { readonly kind: 'message_chunk'; readonly sessionId: string; readonly role: 'user' | 'assistant'; readonly messageId?: string; readonly text: string }
+  | { readonly kind: 'message_chunk'; readonly sessionId: string; readonly role: 'user' | 'assistant'; readonly messageId?: string; readonly text: string; readonly attachments?: readonly AcpMessageAttachment[] }
   | { readonly kind: 'thought_chunk'; readonly sessionId: string; readonly messageId?: string; readonly text: string }
   | { readonly kind: 'tool_call'; readonly sessionId: string; readonly tool: AcpToolCallSnapshot }
   | { readonly kind: 'config_options'; readonly sessionId: string; readonly options: readonly AcpConfigOption[] }
@@ -229,6 +250,7 @@ export type NormalizedSessionEvent =
       readonly senderSessionId?: string
       readonly recipientSessionId?: string
       readonly text: string
+      readonly attachments?: readonly AcpMessageAttachment[]
       readonly isChunk?: boolean
       readonly role?: 'delegated_task' | 'child_reply' | 'system'
     }

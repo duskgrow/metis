@@ -4,12 +4,24 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { AcpToolCallSnapshot, NormalizedSessionEvent } from './types.ts'
 
+export interface AgySubagentUsageSummary {
+  readonly contextUsedTokens?: number
+  readonly uncachedInputTokens?: number
+  readonly cacheReadTokens?: number
+  readonly cacheWriteTokens?: number
+  readonly outputTokens?: number
+  readonly totalMs?: number
+  readonly turnCount?: number
+}
+
 export interface AgySubagentSnapshot {
   readonly childDriverSessionId: string
   readonly parentDriverSessionId: string
   readonly title: string
   readonly role?: string
   readonly typeName?: string
+  readonly model?: string
+  readonly usage?: AgySubagentUsageSummary
   readonly state: 'running' | 'idle' | 'error'
   readonly rawState?: string
   readonly stopReason?: string
@@ -134,6 +146,8 @@ interface TranscriptSummary {
   readonly mtimeMs?: number
   readonly firstCreatedAtMs?: number
   readonly lastCreatedAtMs?: number
+  readonly model?: string
+  readonly usage?: AgySubagentUsageSummary
   readonly lastType?: string
   readonly lastStatus?: string
   readonly lastHasContent: boolean
@@ -190,6 +204,17 @@ async function inspectTranscriptSummary(
   let lastCreatedAtMs: number | undefined
   let lastEntry: Rec | undefined
   let sentMessageToParent = false
+  let lastModel: string | undefined
+  let uncachedInputTokens = 0
+  let sawInputTokens = false
+  let cacheReadTokens = 0
+  let sawCacheReadTokens = false
+  let cacheWriteTokens = 0
+  let sawCacheWriteTokens = false
+  let outputTokens = 0
+  let sawOutputTokens = false
+  let latestContextUsedTokens: number | undefined
+  let turnCount = 0
 
   for (const line of rawText.split(/\r?\n/)) {
     const trimmed = line.trim()
@@ -207,6 +232,41 @@ async function inspectTranscriptSummary(
       if (firstCreatedAtMs === undefined) firstCreatedAtMs = ts
       lastCreatedAtMs = ts
     }
+    if (str(parsed.type)?.toUpperCase() === 'PLANNER_RESPONSE') {
+      turnCount += 1
+      const entryModel = str(parsed.model)
+      if (entryModel) lastModel = entryModel
+      const inTok = num(parsed.input_tokens)
+      const outTok = num(parsed.output_tokens)
+      const cacheRead = num(parsed.cache_read_tokens)
+      const cacheWrite = num(parsed.cache_write_tokens)
+      if (inTok !== undefined && inTok >= 0) {
+        uncachedInputTokens += inTok
+        sawInputTokens = true
+      }
+      if (outTok !== undefined && outTok >= 0) {
+        outputTokens += outTok
+        sawOutputTokens = true
+      }
+      if (cacheRead !== undefined && cacheRead >= 0) {
+        cacheReadTokens += cacheRead
+        sawCacheReadTokens = true
+      }
+      if (cacheWrite !== undefined && cacheWrite >= 0) {
+        cacheWriteTokens += cacheWrite
+        sawCacheWriteTokens = true
+      }
+      if (
+        (inTok !== undefined && inTok >= 0) ||
+        (cacheRead !== undefined && cacheRead >= 0) ||
+        (cacheWrite !== undefined && cacheWrite >= 0)
+      ) {
+        const stepContext = (inTok ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
+        if (stepContext > 0) {
+          latestContextUsedTokens = Math.round(stepContext)
+        }
+      }
+    }
     if (Array.isArray(parsed.tool_calls)) {
       for (const tc of parsed.tool_calls) {
         if (isRec(tc) && str(tc.name) === 'send_message') {
@@ -216,6 +276,30 @@ async function inspectTranscriptSummary(
     }
     lastEntry = parsed
   }
+
+  const totalMs =
+    firstCreatedAtMs !== undefined &&
+    lastCreatedAtMs !== undefined &&
+    lastCreatedAtMs >= firstCreatedAtMs
+      ? Math.round(lastCreatedAtMs - firstCreatedAtMs)
+      : undefined
+  const hasUsageData =
+    latestContextUsedTokens !== undefined ||
+    sawInputTokens ||
+    sawCacheReadTokens ||
+    sawCacheWriteTokens ||
+    sawOutputTokens
+  const usage: AgySubagentUsageSummary | undefined = hasUsageData
+    ? {
+        ...(latestContextUsedTokens !== undefined ? { contextUsedTokens: latestContextUsedTokens } : {}),
+        ...(sawInputTokens ? { uncachedInputTokens: Math.round(uncachedInputTokens) } : {}),
+        ...(sawCacheReadTokens ? { cacheReadTokens: Math.round(cacheReadTokens) } : {}),
+        ...(sawCacheWriteTokens ? { cacheWriteTokens: Math.round(cacheWriteTokens) } : {}),
+        ...(sawOutputTokens ? { outputTokens: Math.round(outputTokens) } : {}),
+        ...(totalMs !== undefined && totalMs > 0 ? { totalMs } : {}),
+        ...(turnCount > 0 ? { turnCount } : {}),
+      }
+    : undefined
 
   if (!lastEntry) {
     return {
@@ -251,6 +335,8 @@ async function inspectTranscriptSummary(
     ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     ...(firstCreatedAtMs !== undefined ? { firstCreatedAtMs } : {}),
     ...(lastCreatedAtMs !== undefined ? { lastCreatedAtMs } : {}),
+    ...(lastModel ? { model: lastModel } : {}),
+    ...(usage ? { usage } : {}),
     ...(lastType ? { lastType } : {}),
     ...(lastStatus ? { lastStatus } : {}),
     lastHasContent,
@@ -415,6 +501,8 @@ export async function discoverAgySubagents(
       title,
       ...(role ? { role } : {}),
       ...(typeName ? { typeName } : {}),
+      ...(transcript.model ? { model: transcript.model } : {}),
+      ...(transcript.usage ? { usage: transcript.usage } : {}),
       state,
       ...(rawState ? { rawState } : {}),
       ...(stopReason ? { stopReason } : {}),
@@ -491,6 +579,15 @@ export async function readAgySubagentTranscript(
   const events: NormalizedSessionEvent[] = []
   let hasFinalAssistantMessage = false
   let hasChildReplyMessage = false
+  let uncachedInputTokens = 0
+  let sawInputTokens = false
+  let cacheReadTokens = 0
+  let sawCacheReadTokens = false
+  let cacheWriteTokens = 0
+  let sawCacheWriteTokens = false
+  let outputTokens = 0
+  let sawOutputTokens = false
+  let latestContextUsedTokens: number | undefined
 
   if (transcriptPath) {
     let rawText = ''
@@ -554,6 +651,36 @@ export async function readAgySubagentTranscript(
       }
 
       if (type === 'PLANNER_RESPONSE') {
+        const inTok = num(entry.input_tokens)
+        const outTok = num(entry.output_tokens)
+        const cacheRead = num(entry.cache_read_tokens)
+        const cacheWrite = num(entry.cache_write_tokens)
+        if (inTok !== undefined && inTok >= 0) {
+          uncachedInputTokens += inTok
+          sawInputTokens = true
+        }
+        if (outTok !== undefined && outTok >= 0) {
+          outputTokens += outTok
+          sawOutputTokens = true
+        }
+        if (cacheRead !== undefined && cacheRead >= 0) {
+          cacheReadTokens += cacheRead
+          sawCacheReadTokens = true
+        }
+        if (cacheWrite !== undefined && cacheWrite >= 0) {
+          cacheWriteTokens += cacheWrite
+          sawCacheWriteTokens = true
+        }
+        if (
+          (inTok !== undefined && inTok >= 0) ||
+          (cacheRead !== undefined && cacheRead >= 0) ||
+          (cacheWrite !== undefined && cacheWrite >= 0)
+        ) {
+          const stepContext = (inTok ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
+          if (stepContext > 0) {
+            latestContextUsedTokens = Math.round(stepContext)
+          }
+        }
         if (thinking && thinking.trim()) {
           events.push({
             kind: 'thought_chunk',
@@ -703,6 +830,33 @@ export async function readAgySubagentTranscript(
         role: 'child_reply',
       })
     }
+  }
+
+  // Emit aggregated usage snapshot if PLANNER_RESPONSE steps reported token usage.
+  if (
+    latestContextUsedTokens !== undefined ||
+    sawInputTokens ||
+    sawCacheReadTokens ||
+    sawCacheWriteTokens ||
+    sawOutputTokens
+  ) {
+    const totalTokens =
+      Math.round(uncachedInputTokens) +
+      Math.round(cacheReadTokens) +
+      Math.round(cacheWriteTokens) +
+      Math.round(outputTokens)
+    events.push({
+      kind: 'usage',
+      sessionId: targetSessionId,
+      usage: {
+        ...(latestContextUsedTokens !== undefined ? { contextUsedTokens: latestContextUsedTokens } : {}),
+        ...(sawInputTokens ? { inputTokens: Math.round(uncachedInputTokens) } : {}),
+        ...(sawOutputTokens ? { outputTokens: Math.round(outputTokens) } : {}),
+        ...(sawCacheReadTokens ? { cachedReadTokens: Math.round(cacheReadTokens) } : {}),
+        ...(sawCacheWriteTokens ? { cachedWriteTokens: Math.round(cacheWriteTokens) } : {}),
+        ...(totalTokens > 0 ? { totalTokens } : {}),
+      },
+    })
   }
 
   return events
