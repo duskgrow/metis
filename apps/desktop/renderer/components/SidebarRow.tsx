@@ -215,10 +215,15 @@ export function SidebarRow({
   const rowRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const peekTimerRef = useRef<number | null>(null);
+  const sessionIdRef = useRef(session.id);
+  const onHidePeekRef = useRef(onHidePeek);
   const composingRef = useRef(false);
   const cancelledRef = useRef(false);
   const committedRef = useRef(false);
   const [draft, setDraft] = useState(session.title);
+
+  sessionIdRef.current = session.id;
+  onHidePeekRef.current = onHidePeek;
 
   const isDraft = Boolean(session.isDraft);
   const isSubagent = isSubagentSession(session);
@@ -287,7 +292,26 @@ export function SidebarRow({
     return () => cancelAnimationFrame(frame);
   }, [isRenaming, session.title]);
 
-  useEffect(() => () => clearPeekTimer(), []);
+  useEffect(() => {
+    if (!active) return;
+    clearPeekTimer();
+    onHidePeekRef.current(sessionIdRef.current, "hover");
+  }, [active]);
+
+  useEffect(() => {
+    return () => {
+      clearPeekTimer();
+      onHidePeekRef.current(sessionIdRef.current, "hover");
+    };
+  }, []);
+
+  const handleToggleSubagents = onToggleSubagents
+    ? (id: string) => {
+        clearPeekTimer();
+        onHidePeek(id);
+        onToggleSubagents(id);
+      }
+    : undefined;
 
   const commitRename = () => {
     if (cancelledRef.current || committedRef.current) return;
@@ -324,6 +348,7 @@ export function SidebarRow({
       }}
       onClick={() => {
         if (!isRenaming) {
+          clearPeekTimer();
           onHidePeek(session.id);
           onSelect(session.id);
         }
@@ -339,6 +364,7 @@ export function SidebarRow({
         if (isDraft || active || isRenaming) return;
         clearPeekTimer();
         peekTimerRef.current = window.setTimeout(() => {
+          peekTimerRef.current = null;
           const rect = rowRef.current?.getBoundingClientRect();
           if (rect) onShowPeek(session, rect, "hover");
         }, 700);
@@ -442,7 +468,7 @@ export function SidebarRow({
                     session.id,
                     subagentSummary,
                     subagentExpanded,
-                    onToggleSubagents,
+                    handleToggleSubagents,
                     true,
                   )}
                 <span
@@ -489,7 +515,7 @@ export function SidebarRow({
                 session.id,
                 subagentSummary,
                 subagentExpanded,
-                onToggleSubagents,
+                handleToggleSubagents,
               )}
             {showMetaOnLine2 && (
               <>
@@ -548,7 +574,11 @@ export function SidebarRow({
             <button
               type="button"
               className="icon-btn icon-btn-sm"
-              onClick={() => onRestore(session)}
+              onClick={() => {
+                clearPeekTimer();
+                onHidePeek(session.id);
+                onRestore(session);
+              }}
               aria-label="恢复会话"
               title="恢复"
             >
@@ -558,7 +588,11 @@ export function SidebarRow({
             <button
               type="button"
               className="icon-btn icon-btn-sm"
-              onClick={() => onPinToggle(session.id)}
+              onClick={() => {
+                clearPeekTimer();
+                onHidePeek(session.id);
+                onPinToggle(session.id);
+              }}
               aria-label={session.pinned ? "取消置顶" : "置顶会话"}
               title={session.pinned ? "取消置顶" : "置顶"}
             >
@@ -568,7 +602,11 @@ export function SidebarRow({
             <button
               type="button"
               className="icon-btn icon-btn-sm"
-              onClick={() => onRequestArchive(session)}
+              onClick={() => {
+                clearPeekTimer();
+                onHidePeek(session.id);
+                onRequestArchive(session);
+              }}
               aria-label="归档会话"
               title="归档"
             >
@@ -581,6 +619,8 @@ export function SidebarRow({
             aria-label="更多操作"
             title="更多操作"
             onClick={(e) => {
+              clearPeekTimer();
+              onHidePeek(session.id);
               const r = e.currentTarget.getBoundingClientRect();
               onOpenContextMenu(session, r.right - 180, r.bottom + 4);
             }}

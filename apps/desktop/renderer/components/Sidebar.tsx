@@ -1413,8 +1413,6 @@ export function Sidebar({
   const spaceHoldTimerRef = useRef<number | null>(null);
   const lastDiscoveredKeyRef = useRef<string | null>(null);
 
-  peekRef.current = peek;
-
   const updateCollapsedNodes = useCallback(
     (updater: (prev: Set<string>) => Set<string>) => {
       setCollapsedNodes((prev) => {
@@ -1581,12 +1579,16 @@ export function Sidebar({
     const onWindowBlur = () => {
       const prev = spacePressRef.current;
       clearSpacePressState();
-      if (
+      const shouldCloseHold = Boolean(
         prev?.openedOnDown &&
-        (prev.holdMode || Date.now() - prev.downAt >= SPACE_PEEK_HOLD_MS)
-      ) {
-        setPeek((c) => (c?.session.id === prev.sessionId ? null : c));
-      }
+          (prev.holdMode || Date.now() - prev.downAt >= SPACE_PEEK_HOLD_MS),
+      );
+      setPeek((c) => {
+        if (!c) return null;
+        if (c.source === "hover") return null;
+        if (shouldCloseHold && c.session.id === prev?.sessionId) return null;
+        return c;
+      });
     };
 
     window.addEventListener("keyup", onKeyUp);
@@ -1597,20 +1599,6 @@ export function Sidebar({
       clearSpacePressState();
     };
   }, [clearSpacePressState]);
-
-  useEffect(() => {
-    if (!peek) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        dismissPeek();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [peek, dismissPeek]);
 
   const hiddenHostSet = useMemo(
     () => new Set(snapshot.hiddenHostIds),
@@ -1733,16 +1721,20 @@ export function Sidebar({
     subagentExpandOpts,
   };
 
-  const toggleSubagentExpanded = useCallback((sessionId: string) => {
-    const { activeForest: forest, subagentExpandOpts: opts } =
-      subagentStateRef.current;
-    const summary = forest.summaryByParent.get(sessionId);
-    const expanded = isSubagentParentExpanded(sessionId, summary, opts);
-    setSubagentExpandOverrides((prev) => ({
-      ...prev,
-      [sessionId]: !expanded,
-    }));
-  }, []);
+  const toggleSubagentExpanded = useCallback(
+    (sessionId: string) => {
+      dismissPeek();
+      const { activeForest: forest, subagentExpandOpts: opts } =
+        subagentStateRef.current;
+      const summary = forest.summaryByParent.get(sessionId);
+      const expanded = isSubagentParentExpanded(sessionId, summary, opts);
+      setSubagentExpandOverrides((prev) => ({
+        ...prev,
+        [sessionId]: !expanded,
+      }));
+    },
+    [dismissPeek],
+  );
 
   const setSubagentExpanded = useCallback(
     (sessionId: string, expanded: boolean) => {
@@ -2098,6 +2090,108 @@ export function Sidebar({
     [groupBy, statusVisibleItems, visibleTreeNodes],
   );
 
+  const visibleSessionById = useMemo(() => {
+    const map = new Map<string, SessionItem>();
+    if (groupBy === "status") {
+      for (const item of statusVisibleItems) {
+        if (!item.session.isDraft) {
+          map.set(item.id, item.session);
+        }
+      }
+    } else {
+      for (const node of visibleTreeNodes) {
+        if (node.kind === "session" && !node.isDraft) {
+          map.set(node.id, node.session);
+        }
+      }
+    }
+    return map;
+  }, [groupBy, statusVisibleItems, visibleTreeNodes]);
+
+  const resolvedPeek = useMemo<PeekState | null>(() => {
+    if (!peek) return null;
+    if (
+      contextMenu ||
+      groupMenu ||
+      worktreeMenu ||
+      archiveConfirm ||
+      workspaceRemoveModal
+    ) {
+      return null;
+    }
+    if (
+      peek.source === "hover" &&
+      peek.session.id === snapshot.activeSessionId
+    ) {
+      return null;
+    }
+    const liveSession = visibleSessionById.get(peek.session.id);
+    if (!liveSession) return null;
+    return liveSession === peek.session
+      ? peek
+      : { ...peek, session: liveSession };
+  }, [
+    peek,
+    contextMenu,
+    groupMenu,
+    worktreeMenu,
+    archiveConfirm,
+    workspaceRemoveModal,
+    snapshot.activeSessionId,
+    visibleSessionById,
+  ]);
+
+  peekRef.current = resolvedPeek;
+
+  useEffect(() => {
+    if (!resolvedPeek) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        dismissPeek();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [resolvedPeek, dismissPeek]);
+
+  useEffect(() => {
+    dismissPeek();
+  }, [
+    groupBy,
+    effectiveScope,
+    filterText,
+    primaryTab,
+    archiveViewOpen,
+    dismissPeek,
+  ]);
+
+  useEffect(() => {
+    if (!peek) return;
+    const isVisible =
+      visibleSessionById.has(peek.session.id) &&
+      orderedIds.includes(peek.session.id);
+    if (
+      !isVisible ||
+      (peek.source === "hover" &&
+        peek.session.id === snapshot.activeSessionId) ||
+      Boolean(archiveConfirm) ||
+      Boolean(workspaceRemoveModal)
+    ) {
+      dismissPeek();
+    }
+  }, [
+    peek,
+    visibleSessionById,
+    orderedIds,
+    snapshot.activeSessionId,
+    archiveConfirm,
+    workspaceRemoveModal,
+    dismissPeek,
+  ]);
+
   const activeTreeFocusId = useMemo(() => {
     if (groupBy !== "project") return null;
     if (
@@ -2210,6 +2304,7 @@ export function Sidebar({
 
   const runArchive = useCallback(
     async (s: SessionItem, force = false) => {
+      dismissPeek();
       if (!force && isSubtreeBusy(snapshot.sessions, s.id)) {
         setArchiveConfirm(s);
         return;
@@ -2220,19 +2315,29 @@ export function Sidebar({
         force ? { force: true } : undefined,
       );
       if (res.requiresConfirm) {
+        dismissPeek();
         setArchiveConfirm(s);
         return;
       }
       if (res.ok) setWorkspaceToast(null);
     },
-    [bridge, snapshot.sessions],
+    [bridge, dismissPeek, snapshot.sessions],
   );
 
   const restoreSession = useCallback(
     (sid: string) => {
+      dismissPeek();
       void bridge.restoreSession(sid);
     },
-    [bridge],
+    [bridge, dismissPeek],
+  );
+
+  const handlePinToggle = useCallback(
+    (sid: string) => {
+      dismissPeek();
+      onPinToggle(sid);
+    },
+    [dismissPeek, onPinToggle],
   );
 
   const openWorkspaceGroupMenu = useCallback(
@@ -2312,6 +2417,7 @@ export function Sidebar({
         },
       );
       if (stats.busySessions.length > 0) {
+        dismissPeek();
         setWorkspaceRemoveModal({
           kind: "blocked",
           hostId: menu.hostId,
@@ -2324,6 +2430,7 @@ export function Sidebar({
         return;
       }
       if (stats.activeIdleSessions.length > 0) {
+        dismissPeek();
         setWorkspaceRemoveModal({
           kind: "confirm",
           hostId: menu.hostId,
@@ -2353,7 +2460,13 @@ export function Sidebar({
         ...(menu.cwd && !menu.pathMissing ? { cwd: menu.cwd } : {}),
       });
     },
-    [bridge, onDismissUndoArchive, snapshot.sessions, snapshot.draftSession],
+    [
+      bridge,
+      dismissPeek,
+      onDismissUndoArchive,
+      snapshot.sessions,
+      snapshot.draftSession,
+    ],
   );
 
   const handleConfirmRemoveWorkspace = useCallback(
@@ -2435,7 +2548,7 @@ export function Sidebar({
     onSelectTab,
     runArchive,
     restoreSession,
-    onPinToggle,
+    onPinToggle: handlePinToggle,
     bridge,
     offlineHosts,
   });
@@ -2471,7 +2584,7 @@ export function Sidebar({
     onSelectTab,
     runArchive,
     restoreSession,
-    onPinToggle,
+    onPinToggle: handlePinToggle,
     bridge,
     offlineHosts,
   };
@@ -3158,6 +3271,7 @@ export function Sidebar({
         run: () => {
           const target = resolveTargetSession();
           if (!target || target.archived) return;
+          dismissPeek(target.id);
           sidebarCmdRef.current.onPinToggle(target.id);
         },
       },
@@ -3344,7 +3458,7 @@ export function Sidebar({
         active={s.id === snapshot.activeSessionId}
         isCursor={isRowCursor}
         isPrimaryFocus={primaryFocusId === s.id}
-        isPeeking={peek?.session.id === s.id}
+        isPeeking={resolvedPeek?.session.id === s.id}
         groupBy={groupBy}
         inWorktreeSubnode={inWorktreeSubnode}
         subagentSummary={subagentSummary}
@@ -3365,7 +3479,7 @@ export function Sidebar({
         }}
         onRequestArchive={(item) => void runArchive(item)}
         onRestore={(item) => restoreSession(item.id)}
-        onPinToggle={onPinToggle}
+        onPinToggle={handlePinToggle}
         onFork={(item) => {
           if (hasCompletedTurn(item, snapshot.messagesBySession[item.id]))
             void bridge.forkSession(item.id);
@@ -3394,7 +3508,17 @@ export function Sidebar({
           });
         }}
         onShowPeek={(item, rect, source) => {
+          if (
+            contextMenu ||
+            groupMenu ||
+            worktreeMenu ||
+            archiveConfirm ||
+            workspaceRemoveModal
+          ) {
+            return;
+          }
           if (source === "hover") {
+            if (item.id === snapshot.activeSessionId) return;
             setPeek((c) =>
               c && c.source === "keyboard"
                 ? c
@@ -3574,6 +3698,7 @@ export function Sidebar({
       <div
         className="session-scroll"
         ref={listRef}
+        onMouseLeave={() => dismissPeek(undefined, "hover")}
         onScroll={() => {
           dismissPeek();
           setContextMenu(null);
@@ -3758,6 +3883,7 @@ export function Sidebar({
                     }
                     onClick={(e) => {
                       e.stopPropagation();
+                      dismissPeek();
                       setFocusedTreeNodeId(ws.nodeId);
                       toggleNodeCollapsed(
                         ws.nodeId,
@@ -3932,6 +4058,7 @@ export function Sidebar({
                                   title={wtCollapsed ? "展开" : "折叠"}
                                   onClick={(e) => {
                                     e.stopPropagation();
+                                    dismissPeek();
                                     setFocusedTreeNodeId(wt.nodeId);
                                     toggleNodeCollapsed(
                                       wt.nodeId,
@@ -4223,7 +4350,7 @@ export function Sidebar({
           )}
           onClose={() => setContextMenu(null)}
           onRename={(s) => setRenamingId(s.id)}
-          onTogglePin={(s) => onPinToggle(s.id)}
+          onTogglePin={(s) => handlePinToggle(s.id)}
           onFork={(s) => void bridge.forkSession(s.id)}
           onStopRun={(s) => void bridge.stopSession(s.id)}
           onArchive={(s) => void runArchive(s)}
@@ -4350,10 +4477,10 @@ export function Sidebar({
           }
         />
       )}
-      {peek && !contextMenu && !groupMenu && !worktreeMenu && (
+      {resolvedPeek && (
         <SessionPeekCard
-          peek={peek}
-          messages={snapshot.messagesBySession[peek.session.id] ?? []}
+          peek={resolvedPeek}
+          messages={snapshot.messagesBySession[resolvedPeek.session.id] ?? []}
         />
       )}
       {archiveConfirm && (
