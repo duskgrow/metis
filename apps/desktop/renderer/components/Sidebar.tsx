@@ -88,9 +88,11 @@ import {
   isSubagentParentExpanded,
   isSubagentSession,
   matchesSessionQuery,
+  sortSessionsByPriority,
   type SubagentExpandOptions,
   type SubagentForest,
   type SubagentSummary,
+  type SubtreeUrgentStatus,
 } from "./sidebar-subagent-utils";
 import {
   computeWorkspaceSessionStats,
@@ -126,7 +128,6 @@ export interface SidebarProps {
   onSelectSession: (id: string) => void;
   onArchiveToggle: (id: string) => void;
   onDismissUndoArchive?: () => void;
-  onPinToggle: (id: string) => void;
   onCreateSession: (hostId: string, project: string) => void;
   onCreateSessionInWorktree?: (
     hostId: string,
@@ -160,7 +161,7 @@ interface WorktreeTreeNode {
   readonly branchLabel: string;
   readonly sessions: SessionItem[];
   readonly draft: SessionItem | null;
-  readonly urgentStatus: "approval" | "running" | null;
+  readonly urgentStatus: SubtreeUrgentStatus;
   readonly busyCount: number;
 }
 
@@ -178,7 +179,7 @@ interface WorkspaceTreeNode {
   readonly isGitRepo: boolean;
   readonly isThreeLevel: boolean;
   readonly totalSessionCount: number;
-  readonly urgentStatus: "approval" | "running" | null;
+  readonly urgentStatus: SubtreeUrgentStatus;
   readonly flatSessions: SessionItem[];
   readonly flatDraft: SessionItem | null;
   readonly worktrees: WorktreeTreeNode[];
@@ -1278,22 +1279,26 @@ function buildProjectTree(
           ? mainEntry.headSha.slice(0, 7)
           : "");
 
+      const sortedMainSessions = sortSessionsByPriority(mainSessions, forest);
       const mainNode: WorktreeTreeNode = {
         nodeId: `wt::${acc.hostId}::${normalizeWorkspacePath(mainEntry.path) || `${acc.project}::main`}`,
         worktree: mainEntry,
         label: "主仓",
         branchLabel: mainBranchLabel,
-        sessions: mainSessions,
+        sessions: sortedMainSessions,
         draft: mainDraft,
-        urgentStatus: computeSubtreeUrgentStatus(mainSessions, forest),
-        busyCount: countSubtreeBusySessions(mainSessions, forest),
+        urgentStatus: computeSubtreeUrgentStatus(sortedMainSessions, forest),
+        busyCount: countSubtreeBusySessions(sortedMainSessions, forest),
       };
 
       const managedNodes: WorktreeTreeNode[] = [];
       const externalNodes: WorktreeTreeNode[] = [];
       for (const wt of activeLinkedWts) {
         const norm = normalizeWorkspacePath(wt.path);
-        const wtSessions = sessionsByWtNorm.get(norm) ?? [];
+        const wtSessions = sortSessionsByPriority(
+          sessionsByWtNorm.get(norm) ?? [],
+          forest,
+        );
         const wtDraft = draftLinkedNorm === norm ? draft : null;
         const wtNode: WorktreeTreeNode = {
           nodeId: `wt::${acc.hostId}::${norm}`,
@@ -1321,6 +1326,10 @@ function buildProjectTree(
           : allNodes;
     }
 
+    const sortedFlatSessions = isThreeLevel
+      ? []
+      : sortSessionsByPriority(acc.sessions, forest);
+
     result.push({
       nodeId: acc.nodeId,
       key: acc.key,
@@ -1337,7 +1346,7 @@ function buildProjectTree(
       isThreeLevel,
       totalSessionCount: acc.sessions.length,
       urgentStatus: computeSubtreeUrgentStatus(acc.sessions, forest),
-      flatSessions: isThreeLevel ? [] : acc.sessions,
+      flatSessions: sortedFlatSessions,
       flatDraft: isThreeLevel ? null : mainDraft,
       worktrees: worktreeNodes,
       pendingWorktreeDraft,
@@ -1355,7 +1364,6 @@ export function Sidebar({
   onOpenArchiveView,
   onSelectSession,
   onDismissUndoArchive,
-  onPinToggle,
   onCreateSession,
   onCreateSessionInWorktree,
   onOpenCreateWorktree,
@@ -2108,6 +2116,43 @@ export function Sidebar({
     return map;
   }, [groupBy, statusVisibleItems, visibleTreeNodes]);
 
+  const hasVisibleRunningSession = useMemo(() => {
+    for (const s of visibleSessionById.values()) {
+      if (s.status === "running") return true;
+    }
+    return false;
+  }, [visibleSessionById]);
+
+  const [liveNowMs, setLiveNowMs] = useState<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (!hasVisibleRunningSession) {
+      setLiveNowMs(undefined);
+      return;
+    }
+    let timerId: number | null = null;
+    let disposed = false;
+    let lastNow = Date.now();
+    setLiveNowMs(lastNow);
+    const schedule = (delayMs: number) => {
+      timerId = window.setTimeout(() => {
+        if (disposed) return;
+        const now = Date.now();
+        const effectiveNow = Math.max(now, lastNow + delayMs);
+        lastNow = effectiveNow;
+        setLiveNowMs(effectiveNow);
+        const driftAligned = 1000 - (effectiveNow % 1000);
+        schedule(driftAligned > 0 ? driftAligned : 1000);
+      }, delayMs);
+    };
+    const initialDelay = 1000 - (lastNow % 1000);
+    schedule(initialDelay > 0 ? initialDelay : 1000);
+    return () => {
+      disposed = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [hasVisibleRunningSession]);
+
   const resolvedPeek = useMemo<PeekState | null>(() => {
     if (!peek) return null;
     if (
@@ -2332,14 +2377,6 @@ export function Sidebar({
     [bridge, dismissPeek],
   );
 
-  const handlePinToggle = useCallback(
-    (sid: string) => {
-      dismissPeek();
-      onPinToggle(sid);
-    },
-    [dismissPeek, onPinToggle],
-  );
-
   const openWorkspaceGroupMenu = useCallback(
     (ws: WorkspaceTreeNode, x: number, y: number) => {
       dismissPeek();
@@ -2548,7 +2585,6 @@ export function Sidebar({
     onSelectTab,
     runArchive,
     restoreSession,
-    onPinToggle: handlePinToggle,
     bridge,
     offlineHosts,
   });
@@ -2584,7 +2620,6 @@ export function Sidebar({
     onSelectTab,
     runArchive,
     restoreSession,
-    onPinToggle: handlePinToggle,
     bridge,
     offlineHosts,
   };
@@ -3256,26 +3291,6 @@ export function Sidebar({
         },
       },
       {
-        id: "sidebar.pin",
-        title: "置顶 / 取消置顶焦点会话",
-        category: "会话",
-        defaultBindings: ["p"],
-        regions: ["sidebar"],
-        paletteHidden: true,
-        allowRepeat: false,
-        when: (ctx) => {
-          if (!canRunRowAction(ctx)) return false;
-          const target = resolveTargetSession();
-          return Boolean(target && !target.archived);
-        },
-        run: () => {
-          const target = resolveTargetSession();
-          if (!target || target.archived) return;
-          dismissPeek(target.id);
-          sidebarCmdRef.current.onPinToggle(target.id);
-        },
-      },
-      {
         id: "sidebar.fork",
         title: "分叉焦点会话",
         category: "会话",
@@ -3437,7 +3452,6 @@ export function Sidebar({
           }}
           onRequestArchive={() => {}}
           onRestore={() => {}}
-          onPinToggle={() => {}}
           onStartRename={() => {}}
           onCommitRename={() => {}}
           onCancelRename={() => {}}
@@ -3479,7 +3493,7 @@ export function Sidebar({
         }}
         onRequestArchive={(item) => void runArchive(item)}
         onRestore={(item) => restoreSession(item.id)}
-        onPinToggle={handlePinToggle}
+        liveNowMs={s.status === "running" ? liveNowMs : undefined}
         onFork={(item) => {
           if (hasCompletedTurn(item, snapshot.messagesBySession[item.id]))
             void bridge.forkSession(item.id);
@@ -3788,7 +3802,11 @@ export function Sidebar({
           )
         ) : groupBy === "status" ? (
           statusGroups.map((g) => (
-            <div key={g.key} className="session-group">
+            <div
+              key={g.key}
+              className="session-group"
+              data-status-group={g.key}
+            >
               <div className="session-group-head">
                 <span className="session-group-title">{g.label}</span>
                 <span className="session-group-right">
@@ -3913,7 +3931,20 @@ export function Sidebar({
                   <span className="ws-tree-meta">
                     {isCollapsed && ws.urgentStatus && (
                       <span
-                        className={`status-dot ${ws.urgentStatus === "approval" ? "dot-approval" : "dot-working"} tree-collapsed-dot`}
+                        className={`status-dot ${
+                          ws.urgentStatus === "approval"
+                            ? "dot-approval"
+                            : ws.urgentStatus === "running"
+                              ? "dot-working"
+                              : "dot-unread"
+                        } tree-collapsed-dot`}
+                        title={
+                          ws.urgentStatus === "approval"
+                            ? "有待处理会话"
+                            : ws.urgentStatus === "running"
+                              ? "有运行中会话"
+                              : "有已完成待查看会话"
+                        }
                         aria-hidden="true"
                       />
                     )}
@@ -4112,7 +4143,20 @@ export function Sidebar({
                               <span className="wt-tree-meta">
                                 {wtCollapsed && wt.urgentStatus && (
                                   <span
-                                    className={`status-dot ${wt.urgentStatus === "approval" ? "dot-approval" : "dot-working"} tree-collapsed-dot`}
+                                    className={`status-dot ${
+                                      wt.urgentStatus === "approval"
+                                        ? "dot-approval"
+                                        : wt.urgentStatus === "running"
+                                          ? "dot-working"
+                                          : "dot-unread"
+                                    } tree-collapsed-dot`}
+                                    title={
+                                      wt.urgentStatus === "approval"
+                                        ? "有待处理会话"
+                                        : wt.urgentStatus === "running"
+                                          ? "有运行中会话"
+                                          : "有已完成待查看会话"
+                                    }
                                     aria-hidden="true"
                                   />
                                 )}
@@ -4350,7 +4394,6 @@ export function Sidebar({
           )}
           onClose={() => setContextMenu(null)}
           onRename={(s) => setRenamingId(s.id)}
-          onTogglePin={(s) => handlePinToggle(s.id)}
           onFork={(s) => void bridge.forkSession(s.id)}
           onStopRun={(s) => void bridge.stopSession(s.id)}
           onArchive={(s) => void runArchive(s)}

@@ -4,7 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
-import { discoverAgySubagents, readAgySubagentTranscript } from '../src/index.ts'
+import {
+  discoverAgySubagents,
+  readAgySubagentTranscript,
+  readAgySubagentTranscriptEntries,
+} from '../src/index.ts'
 
 describe('packages/acp-runtime agy subagent model & usage extraction', () => {
   it('extracts model, cumulative tokens, latest context size, duration, and turn count from PLANNER_RESPONSE entries', async () => {
@@ -153,6 +157,126 @@ describe('packages/acp-runtime agy subagent model & usage extraction', () => {
 
       const events = await readAgySubagentTranscript(childId, { brainDir })
       assert.equal(events.filter((e) => e.kind === 'usage').length, 0)
+    } finally {
+      await safeRemoveTree(brainDir)
+    }
+  })
+
+  it('preserves per-entry created_at / timestamp across multi-step transcripts and inbox fallback replies', async () => {
+    const brainDir = await mkdtemp(join(tmpdir(), 'metis-agy-ts-'))
+    const parentId = 'parent-ts-001'
+    const childId = 'child-ts-001'
+
+    try {
+      const logsDir = join(brainDir, childId, '.system_generated', 'logs')
+      const msgDir = join(brainDir, parentId, '.system_generated', 'messages')
+      await mkdir(logsDir, { recursive: true })
+      await mkdir(msgDir, { recursive: true })
+
+      const t0 = Date.parse('2026-12-18T02:00:00.000Z')
+      const t1 = Date.parse('2026-12-18T02:00:05.000Z')
+      const t2 = Date.parse('2026-12-18T02:00:08.000Z')
+      const t4 = Date.parse('2026-12-18T02:00:20.000Z')
+      const tReply = Date.parse('2026-12-18T02:00:25.000Z')
+
+      const lines = [
+        JSON.stringify({
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-18T02:00:00.000Z',
+          content: 'Inspect timing.',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-18T02:00:05.000Z',
+          thinking: 'Checking files first.',
+          input_tokens: 500,
+          output_tokens: 100,
+          tool_calls: [{ name: 'read_file', args: { Path: '/repo/a.ts' } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          timestamp: t2,
+          content: 'file contents',
+        }),
+        // Step 3 omits created_at/timestamp -> inherits last known step timestamp (t2) instead of hydration time
+        JSON.stringify({
+          step_index: 3,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: 'Follow-up instruction.',
+        }),
+        JSON.stringify({
+          step_index: 4,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-18T02:00:20.000Z',
+          thinking: 'Done analyzing.',
+          input_tokens: 600,
+          output_tokens: 120,
+        }),
+      ]
+      await writeFile(join(logsDir, 'transcript_full.jsonl'), lines.join('\n'), 'utf8')
+      await writeFile(
+        join(msgDir, 'reply.json'),
+        JSON.stringify({
+          id: 'inbox-reply-ts',
+          sender: childId,
+          recipient: parentId,
+          timestamp: '2026-12-18T02:00:25.000Z',
+          content: 'Timing verified.',
+        }),
+        'utf8',
+      )
+
+      const entries = await readAgySubagentTranscriptEntries(childId, {
+        brainDir,
+        parentDriverSessionId: parentId,
+        sessionId: `acp-agy-sub-${childId}`,
+      })
+
+      assert.deepEqual(
+        entries.map((entry) => ({
+          kind: entry.event.kind,
+          role:
+            entry.event.kind === 'session_message' || entry.event.kind === 'message_chunk'
+              ? entry.event.role
+              : undefined,
+          toolStatus: entry.event.kind === 'tool_call' ? entry.event.tool.status : undefined,
+          timestampMs: entry.timestampMs,
+        })),
+        [
+          { kind: 'session_message', role: 'delegated_task', toolStatus: undefined, timestampMs: t0 },
+          { kind: 'thought_chunk', role: undefined, toolStatus: undefined, timestampMs: t1 },
+          { kind: 'tool_call', role: undefined, toolStatus: 'in_progress', timestampMs: t1 },
+          { kind: 'tool_call', role: undefined, toolStatus: 'completed', timestampMs: t2 },
+          { kind: 'session_message', role: 'system', toolStatus: undefined, timestampMs: t2 },
+          { kind: 'thought_chunk', role: undefined, toolStatus: undefined, timestampMs: t4 },
+          { kind: 'session_message', role: 'child_reply', toolStatus: undefined, timestampMs: tReply },
+          { kind: 'usage', role: undefined, toolStatus: undefined, timestampMs: t4 },
+        ],
+      )
+
+      // Backward-compatible wrapper returns the exact same event sequence
+      const plainEvents = await readAgySubagentTranscript(childId, {
+        brainDir,
+        parentDriverSessionId: parentId,
+        sessionId: `acp-agy-sub-${childId}`,
+      })
+      assert.deepEqual(
+        plainEvents,
+        entries.map((entry) => entry.event),
+      )
     } finally {
       await safeRemoveTree(brainDir)
     }

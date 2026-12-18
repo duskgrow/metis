@@ -42,7 +42,7 @@ import type {
   SessionImageLimits,
   SessionTelemetry,
   ToolCallItem as BaseToolCallItem,
-  TurnChangeAnnouncement,
+  TurnChangeAnnouncement as BaseTurnChangeAnnouncement,
   WorkItemPreview,
   WorkspaceEntry,
   WorkspaceGitBranchInfo,
@@ -51,11 +51,12 @@ import type {
   WorkspaceGitWorktreesResult,
 } from "./types-session";
 import type {
+  DiffFileEntry as BaseDiffFileEntry,
   DirectNodeConfig,
   HubConfigPatch,
   SettingsNamespaceSchema as BaseSettingsNamespaceSchema,
   TerminalTab,
-  WorkspaceDiffResult,
+  WorkspaceDiffResult as BaseWorkspaceDiffResult,
   WorkspaceDiffScope,
   WorkspaceFileNode,
 } from "./types-workspace";
@@ -111,7 +112,6 @@ export type {
   SendMessageResult,
   SessionImageLimits,
   SessionTelemetry,
-  TurnChangeAnnouncement,
   TurnDeliverable,
   WorkItemPreview,
   WorkspaceEntry,
@@ -122,7 +122,6 @@ export type {
 } from "./types-session";
 
 export type {
-  DiffFileEntry,
   DiffHunk,
   DiffLine,
   DirectNodeConfig,
@@ -132,10 +131,40 @@ export type {
   SchemaFieldType,
   SchemaSelectOption,
   TerminalTab,
-  WorkspaceDiffResult,
   WorkspaceDiffScope,
   WorkspaceFileNode,
 } from "./types-workspace";
+
+export interface TurnSubagentChangeRef {
+  readonly sessionId: string;
+  readonly seq: number;
+  readonly label?: string;
+  readonly cwd?: string;
+}
+
+export interface TurnChangeAnnouncement extends BaseTurnChangeAnnouncement {
+  subagentTurns?: TurnSubagentChangeRef[];
+  revision?: number;
+}
+
+export type TurnChangesRef = TurnChangeAnnouncement;
+
+export interface DiffFileEntry extends BaseDiffFileEntry {
+  entryKey?: string;
+  sourceSessionId?: string;
+  sourceLabel?: string;
+  sourceCwd?: string;
+  sourceTurnSeq?: number;
+  sourceFileIndex?: number;
+  isolatedCwd?: boolean;
+}
+
+export interface WorkspaceDiffResult
+  extends Omit<BaseWorkspaceDiffResult, "files"> {
+  fingerprint?: string;
+  fingerprintOnly?: boolean;
+  files: DiffFileEntry[];
+}
 
 export interface ToolCallItem extends BaseToolCallItem {
   subagentSessionId?: string;
@@ -316,6 +345,7 @@ export interface DesktopSnapshot {
   readonly worktreesByRepo: Readonly<
     Record<string, WorkspaceGitWorktreesResult>
   >;
+  diffRevisionByCwd?: Record<string, number>;
   lastUndoArchive?: LastUndoArchive | null;
 }
 
@@ -566,7 +596,12 @@ export interface RendererBridge {
       path?: string;
       oldPath?: string;
       summaryOnly?: boolean;
+      fingerprintOnly?: boolean;
       fileIndex?: number;
+      subagentTurns?: readonly TurnSubagentChangeRef[];
+      sourceSessionId?: string;
+      sourceTurnSeq?: number;
+      sourceFileIndex?: number;
     },
   ): Promise<WorkspaceDiffResult>;
   getWorkspaceFiles(

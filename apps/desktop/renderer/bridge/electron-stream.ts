@@ -5,6 +5,7 @@ import {
   ensureBlocks,
   extractCommandRunInfo,
   extractContentText,
+  extractOpenTurnStart,
   extractTurnChanges,
   mergeAssistantMessageIntoList,
   normalizeApprovalPayload,
@@ -19,11 +20,17 @@ import {
 } from "./dsh-event-normalizers";
 import {
   applySubagentProjectionsToSession,
+  bumpDiffRevision,
+  clearSessionUnreadOnSelect,
+  diffRevisionKey,
   extractDshModelSelection,
   formatClockTime,
+  formatRelativeTime,
   normalizeMcpStatus,
   stripOfflineWorkspacePathStatus,
 } from "./dsh-normalizers";
+
+export { diffRevisionKey };
 import {
   applyProjectionChangesToTelemetry,
   applyProjectionsToTelemetry,
@@ -67,6 +74,8 @@ import type {
   SessionImageLimits,
   SessionItem,
   ToolCallItem,
+  TurnChangeAnnouncement,
+  TurnSubagentChangeRef,
   WorkspaceEntry,
 } from "./types";
 
@@ -86,6 +95,24 @@ const getTurnStarts = (state: DesktopSnapshot): Map<string, number> => {
     turnStartsByState.set(state, m);
   }
   return m;
+};
+const parentTurnPendingByState = new WeakMap<DesktopSnapshot, Set<string>>();
+const getParentTurnPending = (state: DesktopSnapshot): Set<string> => {
+  let s = parentTurnPendingByState.get(state);
+  if (!s) {
+    s = new Set();
+    parentTurnPendingByState.set(state, s);
+  }
+  return s;
+};
+const syntheticTurnActiveByState = new WeakMap<DesktopSnapshot, Set<string>>();
+const getSyntheticTurnActive = (state: DesktopSnapshot): Set<string> => {
+  let s = syntheticTurnActiveByState.get(state);
+  if (!s) {
+    s = new Set();
+    syntheticTurnActiveByState.set(state, s);
+  }
+  return s;
 };
 
 interface ToolCallStartRecord {
@@ -332,6 +359,8 @@ function extractTitleFromProjections(payload: Rec): string | undefined {
 const SHELL_GIT_REFRESH_THROTTLE_MS = 1500;
 const SHELL_TOOL_NAME_RE =
   /(?:^|[_:/-])(?:bash|shell|sh|zsh|cmd|pwsh|powershell|terminal|exec|run_command|execute_command|command)(?:$|[_:/-])/i;
+const FILE_MODIFYING_TOOL_NAME_RE =
+  /(?:^|[_:/.-])(?:edit|write|patch|apply[_-]?patch|delete|remove|rm|unlink|move|mv|rename|create[_-]?file|replace|insert|multi[_-]?edit|str[_-]?replace|notebook[_-]?edit|bash|shell|sh|zsh|cmd|pwsh|powershell|terminal|exec|run[_-]?command|execute[_-]?command|command)(?:$|[_:/.-])/i;
 const shellGitRefreshAtByState = new WeakMap<
   DesktopSnapshot,
   Map<string, number>
@@ -525,7 +554,8 @@ function ensureStreamingAssistant(
     !target ||
     target.role !== "assistant" ||
     target.receipt ||
-    target.systemContext
+    target.systemContext ||
+    (target.elapsedMs !== undefined && !target.streaming)
   ) {
     const streamId = `stream-${batchSeq}-${list.length}`;
     target = {
@@ -894,6 +924,233 @@ export function mergeSnapshotMessages(
   return [...earlierPrefix, ...nextMsgs, ...trailingOptimistic];
 }
 
+function isCancelledTurnEndPayload(payload: Rec | null | undefined): boolean {
+  if (!payload) return false;
+  const sources: Rec[] = [payload];
+  if (isRec(payload.data)) sources.push(payload.data);
+  for (const src of sources) {
+    if (src.aborted === true || src.cancelled === true || src.canceled === true) {
+      return true;
+    }
+    for (const key of ["reason", "stopReason", "status", "outcome"] as const) {
+      const val = str(src[key])?.toLowerCase();
+      if (val === "aborted" || val === "cancelled" || val === "canceled") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function markTurnCompletedUnread(
+  state: DesktopSnapshot,
+  session: SessionItem | undefined,
+  nowMs: number,
+): void {
+  if (!session || session.archived) return;
+  if (session.id !== state.activeSessionId) {
+    session.unread = true;
+  }
+  (session as { updatedAtMs?: number }).updatedAtMs = nowMs;
+  session.updatedLabel = formatRelativeTime(nowMs, nowMs);
+}
+
+function mergeParentTurnChanges(
+  prev: readonly TurnChangeAnnouncement[] | undefined,
+  incoming: readonly TurnChangeAnnouncement[],
+): TurnChangeAnnouncement[] {
+  const prevByTurn = new Map<number, TurnChangeAnnouncement>();
+  if (prev) {
+    for (const entry of prev) {
+      prevByTurn.set(entry.turn, entry);
+    }
+  }
+  const incomingTurns = new Set<number>();
+  const out: TurnChangeAnnouncement[] = [];
+  for (const item of incoming) {
+    incomingTurns.add(item.turn);
+    const existing = prevByTurn.get(item.turn);
+    if (existing) {
+      const hasSubs = Boolean(
+        existing.subagentTurns && existing.subagentTurns.length > 0,
+      );
+      const rev =
+        hasSubs || existing.revision !== undefined
+          ? existing.seq !== item.seq
+            ? (existing.revision ?? 0) + 1
+            : existing.revision
+          : undefined;
+      out.push({
+        seq: item.seq,
+        turn: item.turn,
+        ...(hasSubs
+          ? { subagentTurns: existing.subagentTurns!.map((r) => ({ ...r })) }
+          : {}),
+        ...(rev !== undefined ? { revision: rev } : {}),
+      });
+    } else {
+      out.push({ seq: item.seq, turn: item.turn });
+    }
+  }
+  if (prev) {
+    for (const entry of prev) {
+      if (
+        entry.seq < 0 &&
+        entry.subagentTurns &&
+        entry.subagentTurns.length > 0 &&
+        !incomingTurns.has(entry.turn)
+      ) {
+        out.push({
+          ...entry,
+          subagentTurns: entry.subagentTurns.map((r) => ({ ...r })),
+        });
+      }
+    }
+  }
+  out.sort((a, b) => a.turn - b.turn);
+  return out;
+}
+
+function upsertParentOwnTurnChange(
+  state: DesktopSnapshot,
+  session: SessionItem,
+  evSeq: number,
+  turn: number,
+): void {
+  const list: TurnChangeAnnouncement[] = session.turnChanges
+    ? session.turnChanges.map((entry) => ({
+        ...entry,
+        ...(entry.subagentTurns
+          ? { subagentTurns: entry.subagentTurns.map((r) => ({ ...r })) }
+          : {}),
+      }))
+    : [];
+  const pendingSet = getParentTurnPending(state);
+  const syntheticActive = getSyntheticTurnActive(state);
+  let target = list.find((entry) => entry.turn === turn);
+  if (!target && syntheticActive.has(session.id) && list.length > 0) {
+    list.sort((a, b) => a.turn - b.turn);
+    const tail = list[list.length - 1];
+    if (tail && tail.seq < 0) {
+      target = tail;
+    }
+  }
+  if (target) {
+    target.seq = evSeq;
+    target.turn = turn;
+    if (
+      (target.subagentTurns && target.subagentTurns.length > 0) ||
+      target.revision !== undefined
+    ) {
+      target.revision = (target.revision ?? 0) + 1;
+    }
+  } else {
+    list.push({ seq: evSeq, turn });
+  }
+  list.sort((a, b) => a.turn - b.turn);
+  session.turnChanges = list;
+  pendingSet.delete(session.id);
+  syntheticActive.delete(session.id);
+}
+
+function rollupSubagentTurnChange(
+  state: DesktopSnapshot,
+  child: SessionItem,
+  childSeq: number,
+): boolean {
+  if (child.origin !== "subagent" || !child.parentSessionId) return false;
+  const childLabel = child.subagentLabel || child.title || undefined;
+  const childCwd = child.cwd?.trim() || undefined;
+  const ref: TurnSubagentChangeRef = {
+    sessionId: child.id,
+    seq: childSeq,
+    ...(childLabel ? { label: childLabel } : {}),
+    ...(childCwd ? { cwd: childCwd } : {}),
+  };
+  let anyChanged = false;
+  const visited = new Set<string>([child.id]);
+  let curParentId: string | undefined = child.parentSessionId.trim();
+  while (curParentId && !visited.has(curParentId)) {
+    visited.add(curParentId);
+    const parent = state.sessions.find((s) => s.id === curParentId);
+    if (!parent) break;
+    const list: TurnChangeAnnouncement[] = parent.turnChanges
+      ? parent.turnChanges.map((entry) => ({
+          ...entry,
+          ...(entry.subagentTurns
+            ? { subagentTurns: entry.subagentTurns.map((r) => ({ ...r })) }
+            : {}),
+        }))
+      : [];
+
+    let matchedEntry: TurnChangeAnnouncement | undefined;
+    let matchedIdx = -1;
+    for (const entry of list) {
+      if (!entry.subagentTurns) continue;
+      const idx = entry.subagentTurns.findIndex(
+        (r) => r.sessionId === child.id && r.seq === childSeq,
+      );
+      if (idx >= 0) {
+        matchedEntry = entry;
+        matchedIdx = idx;
+        break;
+      }
+    }
+
+    let parentUpdated = false;
+    if (matchedEntry && matchedIdx >= 0 && matchedEntry.subagentTurns) {
+      const prevRef = matchedEntry.subagentTurns[matchedIdx]!;
+      if (prevRef.label !== ref.label || prevRef.cwd !== ref.cwd) {
+        matchedEntry.subagentTurns[matchedIdx] = ref;
+        matchedEntry.revision = (matchedEntry.revision ?? 0) + 1;
+        parentUpdated = true;
+      }
+    } else {
+      const pendingSet = getParentTurnPending(state);
+      const syntheticActive = getSyntheticTurnActive(state);
+      const needsNewTurnEntry = list.length === 0 || pendingSet.has(parent.id);
+      if (needsNewTurnEntry) {
+        const maxTurn = list.reduce((m, e) => Math.max(m, e.turn), 0);
+        const nextTurn = maxTurn + 1;
+        const targetEntry: TurnChangeAnnouncement = {
+          seq: -nextTurn,
+          turn: nextTurn,
+          subagentTurns: [ref],
+          revision: 1,
+        };
+        list.push(targetEntry);
+        pendingSet.delete(parent.id);
+        syntheticActive.add(parent.id);
+        stampTurnChangesOnAssistant(
+          state.messagesBySession[parent.id] ?? [],
+          targetEntry.seq,
+          targetEntry.turn,
+        );
+      } else {
+        list.sort((a, b) => a.turn - b.turn);
+        const targetEntry = list[list.length - 1]!;
+        targetEntry.subagentTurns = targetEntry.subagentTurns
+          ? [...targetEntry.subagentTurns, ref]
+          : [ref];
+        targetEntry.revision = (targetEntry.revision ?? 0) + 1;
+      }
+      parentUpdated = true;
+    }
+
+    if (parentUpdated) {
+      list.sort((a, b) => a.turn - b.turn);
+      parent.turnChanges = list;
+      anyChanged = true;
+      bumpDiffRevision(state, child.hostId || parent.hostId, childCwd);
+      bumpDiffRevision(state, parent.hostId || child.hostId, parent.cwd);
+    }
+
+    if (parent.origin !== "subagent") break;
+    curParentId = parent.parentSessionId?.trim();
+  }
+  return anyChanged;
+}
+
 function applySessionSnapshot(
   state: DesktopSnapshot,
   sessionId: string,
@@ -913,6 +1170,22 @@ function applySessionSnapshot(
     isRunning: snapshotRunning,
   });
   if (snapshotRunning) {
+    const openTurnStart =
+      extractOpenTurnStart(rawHistory) ??
+      (() => {
+        for (let i = msgs.length - 1; i >= 0; i -= 1) {
+          const m = msgs[i];
+          if (!m || m.receipt) continue;
+          if (m.role === "user" || m.systemContext) break;
+          if (m.role === "assistant" && m.elapsedMs === undefined) {
+            return m.startedAt;
+          }
+        }
+        return undefined;
+      })();
+    if (openTurnStart !== undefined) {
+      getTurnStarts(state).set(sessionId, openTurnStart);
+    }
     for (const m of msgs) {
       if (m.role !== "assistant") continue;
       for (const tc of m.toolCalls ?? m.tools ?? []) {
@@ -921,6 +1194,8 @@ function applySessionSnapshot(
         }
       }
     }
+  } else {
+    getTurnStarts(state).delete(sessionId);
   }
   if (msgs.length > 0 || !state.messagesBySession[sessionId]) {
     const merged = mergeSnapshotMessages(state.messagesBySession[sessionId], msgs);
@@ -940,7 +1215,17 @@ function applySessionSnapshot(
               : []
         : [];
     const changes = extractTurnChanges(rawList);
-    if (changes.length > 0) session.turnChanges = changes;
+    if (changes.length > 0) {
+      session.turnChanges = mergeParentTurnChanges(
+        session.turnChanges,
+        changes,
+      );
+      if (session.origin === "subagent" && session.parentSessionId) {
+        for (const ch of changes) {
+          rollupSubagentTurnChange(state, session, ch.seq);
+        }
+      }
+    }
     const projValues =
       isRec(payload.projections) && isRec(payload.projections.values)
         ? payload.projections.values
@@ -1128,12 +1413,12 @@ function applyStreamChunk(
   return hit;
 }
 
-function isShellToolResult(
+function resolveToolResultName(
   state: DesktopSnapshot,
   sessionId: string,
   payload: Rec,
   callId: string | undefined,
-): boolean {
+): string | undefined {
   const data = isRec(payload.data) ? payload.data : payload;
   const toolMsg = isRec(data.message) ? data.message : null;
   let toolName =
@@ -1166,7 +1451,7 @@ function isShellToolResult(
       }
     }
   }
-  return Boolean(toolName && SHELL_TOOL_NAME_RE.test(toolName));
+  return toolName;
 }
 
 function triggerGitRefresh(
@@ -1245,12 +1530,11 @@ export function applySessionEvent(
     const turn = num(data.turn) ?? num(payload.turn);
     if (evSeq !== undefined && turn !== undefined) {
       if (session) {
-        const next = (session.turnChanges ?? []).filter(
-          (entry) => entry.turn !== turn,
-        );
-        next.push({ seq: evSeq, turn });
-        next.sort((a, b) => a.turn - b.turn);
-        session.turnChanges = next;
+        upsertParentOwnTurnChange(state, session, evSeq, turn);
+        bumpDiffRevision(state, session.hostId, session.cwd);
+        if (session.origin === "subagent" && session.parentSessionId) {
+          rollupSubagentTurnChange(state, session, evSeq);
+        }
       }
       stampTurnChangesOnAssistant(
         state.messagesBySession[sessionId] ?? [],
@@ -1260,8 +1544,9 @@ export function applySessionEvent(
       triggerGitRefresh(state, session, "workspace/changes", hooks, sessionId);
       return true;
     }
+    const bumped = bumpDiffRevision(state, session?.hostId, session?.cwd);
     triggerGitRefresh(state, session, "workspace/changes", hooks, sessionId);
-    return false;
+    return bumped;
   }
   if (kind === "assistant-stream" || isRec(payload.frame)) {
     const sub = isRec(payload.frame) ? payload.frame : payload,
@@ -1342,6 +1627,8 @@ export function applySessionEvent(
   if (kind === "turn/start") {
     hooks?.abortingSessions?.delete(sessionId);
     getTurnStarts(state).set(sessionId, num(payload.time) ?? Date.now());
+    getParentTurnPending(state).add(sessionId);
+    getSyntheticTurnActive(state).delete(sessionId);
     if (
       session &&
       !session.isWorktree &&
@@ -1371,6 +1658,19 @@ export function applySessionEvent(
     hooks?.optimisticRunningUntil?.delete(sessionId);
     recordTurnElapsed(state, sessionId, payload.time);
     finishStreaming(state, sessionId);
+    if (
+      session &&
+      !session.archived &&
+      !aborting &&
+      !isCancelledTurnEndPayload(payload)
+    ) {
+      const doneTs =
+        num(payload.time) ??
+        eventTimestamp ??
+        (hooks?.now ? hooks.now() : Date.now());
+      markTurnCompletedUnread(state, session, doneTs);
+    }
+    bumpDiffRevision(state, session?.hostId, session?.cwd);
     const err = extractTurnEndError(payload);
     if (err) {
       state.lastError = err;
@@ -1405,10 +1705,15 @@ export function applySessionEvent(
       payload,
       timingOpts,
     );
-    if (isShellToolResult(state, sessionId, payload, callId)) {
+    const toolName = resolveToolResultName(state, sessionId, payload, callId);
+    let diffBumped = false;
+    if (toolName && FILE_MODIFYING_TOOL_NAME_RE.test(toolName)) {
+      diffBumped = bumpDiffRevision(state, session?.hostId, session?.cwd);
+    }
+    if (toolName && SHELL_TOOL_NAME_RE.test(toolName)) {
       triggerGitRefresh(state, session, "shell/tool_result", hooks, sessionId);
     }
-    return applied;
+    return applied || diffBumped;
   }
   const usage =
     isRec(payload.data) && isRec(payload.data.usage)
@@ -1538,11 +1843,23 @@ export function applyElectronStreamBatch(
             ev.type === "session.removed" &&
             existingSession?.origin === "subagent"
           ) {
+            const wasSubRunning = existingSession.status === "running";
+            const subAborting = isSessionAborting(hooks, removedSid);
             if (
               !existingSession.archived &&
               !hasArchivedAncestor(state.sessions, removedSid)
             ) {
               existingSession.status = "idle";
+              if (wasSubRunning && !subAborting) {
+                const doneTs =
+                  ev.timestamp ?? (hooks.now ? hooks.now() : Date.now());
+                markTurnCompletedUnread(state, existingSession, doneTs);
+                bumpDiffRevision(
+                  state,
+                  existingSession.hostId,
+                  existingSession.cwd,
+                );
+              }
             }
             existingSession.agentAvailable = false;
             existingSession.telemetry.backgroundJobs = 0;
@@ -1596,7 +1913,10 @@ export function applyElectronStreamBatch(
           });
           if (transition.changed) {
             if (transition.nextActiveSession) {
-              transition.nextActiveSession.unread = false;
+              clearSessionUnreadOnSelect(
+                state.sessions,
+                transition.nextActiveSession,
+              );
             }
             changed = true;
             hooks.onActiveSessionTransition?.(transition);
@@ -1730,6 +2050,7 @@ export function applyElectronStreamBatch(
       session
     ) {
       if (!p.running) {
+        const wasRunning = session.status === "running";
         hooks.abortingSessions?.delete(sid);
         hooks.optimisticRunningUntil?.delete(sid);
         if (
@@ -1738,6 +2059,12 @@ export function applyElectronStreamBatch(
           session.status !== "question"
         ) {
           finishStreaming(state, sid);
+          if (wasRunning && !aborting) {
+            const doneTs =
+              ev.timestamp ?? (hooks.now ? hooks.now() : Date.now());
+            markTurnCompletedUnread(state, session, doneTs);
+            bumpDiffRevision(state, session.hostId, session.cwd);
+          }
           changed = true;
         }
       } else if (
@@ -1803,6 +2130,19 @@ export function applyElectronStreamBatch(
       hooks.optimisticRunningUntil?.delete(sid);
       recordTurnElapsed(state, sid, p?.time);
       finishStreaming(state, sid);
+      if (
+        session &&
+        !session.archived &&
+        !aborting &&
+        !isCancelledTurnEndPayload(p)
+      ) {
+        const doneTs =
+          num(p?.time) ??
+          ev.timestamp ??
+          (hooks.now ? hooks.now() : Date.now());
+        markTurnCompletedUnread(state, session, doneTs);
+      }
+      bumpDiffRevision(state, session?.hostId, session?.cwd);
       const err = p ? extractTurnEndError({ type: "turn/end", data: p }) : null;
       if (err) {
         state.lastError = err;

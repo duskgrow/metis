@@ -57,6 +57,9 @@
 .md-body a:hover {
   text-decoration: underline;
 }
+.md-body a.md-file-link {
+  cursor: pointer;
+}
 .md-body hr {
   border: none;
   border-top: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
@@ -69,6 +72,29 @@
   background: var(--metis-bg-hover);
   border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
   color: var(--metis-text-primary);
+}
+.md-inline-code-link {
+  display: inline;
+  cursor: pointer;
+  text-align: left;
+  line-height: inherit;
+  vertical-align: baseline;
+  transition:
+    border-color 95ms ease,
+    background-color 95ms ease,
+    color 95ms ease;
+}
+.md-inline-code-link:hover,
+.md-inline-code-link:focus-visible {
+  color: var(--metis-accent);
+  border-color: color-mix(in oklch, var(--metis-accent) 42%, transparent);
+  background: color-mix(
+    in oklch,
+    var(--metis-accent) 10%,
+    var(--metis-bg-hover)
+  );
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .md-code-block {
   border-radius: 9px;

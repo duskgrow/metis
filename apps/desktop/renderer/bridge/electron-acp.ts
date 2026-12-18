@@ -1,4 +1,5 @@
 import {
+  bumpDiffRevision,
   formatClockTime,
   formatRelativeTime,
   parseSubagentCatalog,
@@ -54,6 +55,20 @@ export const isAcpSessionId = (sessionId?: string | null): boolean =>
 const ACP_TOOL_PREVIEW_MAX_CHARS = 1200;
 const DEFAULT_ACTIVE_POLL_INTERVAL_MS = 250;
 const DEFAULT_CHILD_WAIT_POLL_INTERVAL_MS = 1000;
+const ACP_FILE_MODIFYING_KINDS = new Set([
+  "edit",
+  "delete",
+  "move",
+  "execute",
+]);
+const ACP_FILE_MODIFYING_TOOL_NAME_RE =
+  /(?:^|[_:/.-])(?:edit|write|patch|apply[_-]?patch|delete|remove|rm|unlink|move|mv|rename|create[_-]?file|replace|insert|multi[_-]?edit|str[_-]?replace|notebook[_-]?edit|bash|shell|sh|zsh|cmd|pwsh|powershell|terminal|exec|run[_-]?command|execute[_-]?command|command)(?:$|[_:/.-])/i;
+
+function isCancelledStopReason(reason: string | undefined): boolean {
+  if (!reason) return false;
+  const lower = reason.trim().toLowerCase();
+  return lower === "cancelled" || lower === "canceled" || lower === "aborted";
+}
 
 const SUBAGENT_SUMMARY_TOOL_NAMES = new Set([
   "invoke_subagent",
@@ -724,6 +739,7 @@ export interface AcpPollerDeps {
   readonly onCommandsChanged?: (nodeId: string, sessionId: string) => void;
   readonly activePollIntervalMs?: number;
   readonly childWaitPollIntervalMs?: number;
+  readonly now?: () => number;
 }
 
 export interface AcpSessionPoller {
@@ -741,26 +757,61 @@ export interface AcpSessionPoller {
   dispose(): void;
 }
 
+function settleStreamingAssistants(
+  list: MessageItem[],
+  endTs?: number,
+): boolean {
+  let changed = false;
+  for (const m of list) {
+    if (m.role !== "assistant" || m.receipt || m.systemContext) continue;
+    if (!m.streaming) continue;
+    m.streaming = false;
+    changed = true;
+    if (
+      m.elapsedMs === undefined &&
+      typeof m.startedAt === "number" &&
+      Number.isFinite(m.startedAt) &&
+      typeof endTs === "number" &&
+      Number.isFinite(endTs)
+    ) {
+      m.elapsedMs = Math.max(0, Math.round(endTs - m.startedAt));
+    }
+  }
+  return changed;
+}
+
 function ensureStreamingAssistant(
   state: DesktopSnapshot,
   sessionId: string,
+  eventTs?: number,
+  turnStartTs?: number,
+  nowMs = Date.now(),
 ): MessageItem {
   const list = state.messagesBySession[sessionId] ?? [];
   state.messagesBySession[sessionId] = list;
   const last = list[list.length - 1];
   if (last && last.role === "assistant" && last.streaming) {
+    if (
+      last.startedAt === undefined &&
+      (turnStartTs !== undefined || eventTs !== undefined)
+    ) {
+      last.startedAt = turnStartTs ?? eventTs;
+    }
     return last;
   }
+  settleStreamingAssistants(list, eventTs);
+  const createdAt = eventTs ?? nowMs;
+  const startedAt = turnStartTs ?? eventTs ?? createdAt;
   const msg: MessageItem = {
-    id: `acp-a-${Date.now()}-${list.length}`,
+    id: `acp-a-${createdAt}-${list.length}`,
     seq: nextSeqFor(list),
     role: "assistant",
     content: "",
     thinking: "",
     blocks: [],
-    timestamp: formatClockTime(Date.now()),
-    createdAt: Date.now(),
-    startedAt: Date.now(),
+    timestamp: formatClockTime(createdAt),
+    createdAt,
+    startedAt,
     streaming: true,
   };
   list.push(msg);
@@ -792,11 +843,17 @@ interface ToolUpsertContext {
   readonly toolStartedAt: Map<string, number>;
 }
 
+interface ToolUpsertResult {
+  readonly newlyCompleted: boolean;
+  readonly toolName: string;
+  readonly toolKind?: string;
+}
+
 function upsertToolCall(
   msg: MessageItem,
   rawTool: Rec,
   ctx: ToolUpsertContext,
-): void {
+): ToolUpsertResult {
   const id = str(rawTool.toolCallId) ?? "tool";
   const incomingName = str(rawTool.name);
   const incomingTitle = str(rawTool.title);
@@ -917,6 +974,15 @@ function upsertToolCall(
     ...(originChildSessionId !== undefined ? { originChildSessionId } : {}),
   };
 
+  const prevStatus = existing?.status;
+  const newlyCompleted = status === "done" && prevStatus !== "done";
+  const toolKind = str(rawTool.kind)?.toLowerCase();
+  const result: ToolUpsertResult = {
+    newlyCompleted,
+    toolName: name,
+    ...(toolKind ? { toolKind } : {}),
+  };
+
   if (existingBlockIdx !== -1 && existingToolIdx !== -1) {
     const block = blocks[existingBlockIdx];
     if (block && block.kind === "tools") {
@@ -924,7 +990,7 @@ function upsertToolCall(
       nextTools[existingToolIdx] = nextTool;
       blocks[existingBlockIdx] = { kind: "tools", tools: nextTools };
       msg.blocks = blocks;
-      return;
+      return result;
     }
   }
 
@@ -938,15 +1004,19 @@ function upsertToolCall(
     blocks.push({ kind: "tools", tools: [nextTool] });
   }
   msg.blocks = blocks;
+  return result;
 }
 
 export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
   const { api, state, emit, onGitRefresh, onCommandsChanged } = deps;
+  const now = deps.now ?? (() => Date.now());
   const activePollMs =
     deps.activePollIntervalMs ?? DEFAULT_ACTIVE_POLL_INTERVAL_MS;
   const childWaitPollMs =
     deps.childWaitPollIntervalMs ?? DEFAULT_CHILD_WAIT_POLL_INTERVAL_MS;
   const lastSeqBySession = new Map<string, number>();
+  const turnStartTsBySession = new Map<string, number>();
+  const lastEventTsBySession = new Map<string, number>();
   const hydratedSessions = new Set<string>();
   const inFlightPolls = new Map<string, Promise<void>>();
   const timers = new Map<string, ReturnType<typeof setInterval>>();
@@ -1012,6 +1082,10 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     nodeId: string,
     sessionId: string,
     env: Rec,
+    opts?: {
+      readonly isReplay?: boolean;
+      readonly onLiveSettled?: () => void;
+    },
   ): boolean => {
     const seq = num(env.seq);
     if (seq !== undefined) {
@@ -1021,6 +1095,11 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     }
     const ev = isRec(env.event) ? env.event : null;
     if (!ev) return false;
+    const isReplay = opts?.isReplay === true;
+    const eventTs = num(env.timestamp);
+    if (eventTs !== undefined) {
+      lastEventTsBySession.set(sessionId, eventTs);
+    }
     const kind = str(ev.kind);
     const session = state.sessions.find((s) => s.id === sessionId);
 
@@ -1052,6 +1131,11 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
             ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
           })
         ) {
+          settleStreamingAssistants(list.slice(0, i), eventTs);
+          turnStartTsBySession.set(
+            sessionId,
+            eventTs ?? candidate.createdAt ?? now(),
+          );
           candidate.renderKey = candidate.renderKey ?? candidate.id;
           candidate.id = stableId;
           const mergedMedia = mergeOptimisticMediaAttachments(
@@ -1065,11 +1149,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         }
         break;
       }
-      const tail = list[list.length - 1];
-      if (tail && tail.role === "assistant" && tail.streaming) {
-        tail.streaming = false;
-      }
-      const ts = num(env.timestamp) ?? Date.now();
+      settleStreamingAssistants(list, eventTs);
+      const ts = eventTs ?? now();
+      turnStartTsBySession.set(sessionId, ts);
       list.push({
         id: stableId,
         seq: nextSeqFor(list),
@@ -1082,13 +1164,25 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       return true;
     }
     if (kind === "message_chunk" && str(ev.role) === "assistant") {
-      const msg = ensureStreamingAssistant(state, sessionId);
+      const msg = ensureStreamingAssistant(
+        state,
+        sessionId,
+        eventTs,
+        turnStartTsBySession.get(sessionId),
+        now(),
+      );
       appendTextBlock(msg, "text", typeof ev.text === "string" ? ev.text : "");
       if (session && !session.archived) session.status = "running";
       return true;
     }
     if (kind === "thought_chunk") {
-      const msg = ensureStreamingAssistant(state, sessionId);
+      const msg = ensureStreamingAssistant(
+        state,
+        sessionId,
+        eventTs,
+        turnStartTsBySession.get(sessionId),
+        now(),
+      );
       appendTextBlock(
         msg,
         "reasoning",
@@ -1098,13 +1192,28 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       return true;
     }
     if (kind === "tool_call" && isRec(ev.tool)) {
-      const msg = ensureStreamingAssistant(state, sessionId);
-      upsertToolCall(msg, ev.tool, {
+      const msg = ensureStreamingAssistant(
+        state,
+        sessionId,
+        eventTs,
+        turnStartTsBySession.get(sessionId),
+        now(),
+      );
+      const upsertRes = upsertToolCall(msg, ev.tool, {
         sessionId,
         provider: session?.provider,
-        timestamp: num(env.timestamp) ?? Date.now(),
+        timestamp: eventTs ?? now(),
         toolStartedAt,
       });
+      if (
+        !isReplay &&
+        upsertRes.newlyCompleted &&
+        ((upsertRes.toolKind &&
+          ACP_FILE_MODIFYING_KINDS.has(upsertRes.toolKind)) ||
+          ACP_FILE_MODIFYING_TOOL_NAME_RE.test(upsertRes.toolName))
+      ) {
+        bumpDiffRevision(state, session?.hostId || nodeId, session?.cwd);
+      }
       return true;
     }
     if (kind === "subagent") {
@@ -1135,6 +1244,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
 
       const existingChild = state.sessions.find((s) => s.id === childMetisId);
       if (existingChild) {
+        const prevChildStatus = existingChild.status;
         existingChild.origin = "subagent";
         existingChild.parentSessionId = sessionId;
         if (!existingChild.subagentMode) {
@@ -1168,6 +1278,20 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           existingChild.status = childStatus;
           existingChild.telemetry.backgroundJobs =
             childStatus === "running" ? 1 : 0;
+          if (
+            !isReplay &&
+            childStatus === "idle" &&
+            (prevChildStatus === "running" ||
+              prevChildStatus === "approval" ||
+              prevChildStatus === "question")
+          ) {
+            const childHost = existingChild.hostId || session?.hostId || nodeId;
+            const childCwd = existingChild.cwd || eventCwd;
+            bumpDiffRevision(state, childHost, childCwd);
+            if (session?.cwd && session.cwd !== childCwd) {
+              bumpDiffRevision(state, session.hostId || nodeId, session.cwd);
+            }
+          }
         }
         existingChild.updatedLabel = formatRelativeTime(ts);
       } else {
@@ -1297,6 +1421,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
               ? tail.id === stableId
               : tail.id.startsWith(`acp-sm-u-${sessionId}-`))
           ) {
+            if (!turnStartTsBySession.has(sessionId)) {
+              turnStartTsBySession.set(sessionId, eventTs ?? ts);
+            }
             tail.content += text;
             return true;
           }
@@ -1305,6 +1432,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
               (m) => m.id === stableId && m.role === "user",
             );
             if (existingMsg) {
+              if (!turnStartTsBySession.has(sessionId)) {
+                turnStartTsBySession.set(sessionId, eventTs ?? ts);
+              }
               existingMsg.content += text;
               return true;
             }
@@ -1312,10 +1442,8 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         } else if (messageId && list.some((m) => m.id === stableId)) {
           return false;
         }
-        const tail = list[list.length - 1];
-        if (tail && tail.role === "assistant" && tail.streaming) {
-          tail.streaming = false;
-        }
+        settleStreamingAssistants(list, eventTs);
+        turnStartTsBySession.set(sessionId, eventTs ?? ts);
         list.push({
           id: stableId,
           seq: nextSeqFor(list),
@@ -1329,7 +1457,13 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       }
 
       if (effectiveRole === "child_reply") {
-        const msg = ensureStreamingAssistant(state, sessionId);
+        const msg = ensureStreamingAssistant(
+          state,
+          sessionId,
+          eventTs,
+          turnStartTsBySession.get(sessionId),
+          now(),
+        );
         const replyKey = messageId ? `acp-sm-a-${sessionId}-${messageId}` : undefined;
         if (!isChunk && replyKey && msg.mergedIds?.includes(replyKey)) {
           return false;
@@ -1365,6 +1499,12 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         }
       } else if (messageId && list.some((m) => m.id === sysId)) {
         return false;
+      }
+      settleStreamingAssistants(list, eventTs);
+      if (eventTs !== undefined) {
+        turnStartTsBySession.set(sessionId, eventTs);
+      } else {
+        turnStartTsBySession.delete(sessionId);
       }
       list.push({
         id: sysId,
@@ -1409,20 +1549,23 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     }
     if (kind === "state_update" && session) {
       const st = str(ev.state);
-      if (st === "idle" || st === "error") {
+      if (st === "idle" || st === "error" || st === "closed") {
         const list = state.messagesBySession[sessionId] ?? [];
-        const last = list[list.length - 1];
+        const hadStreaming = list.some(
+          (m) =>
+            m.role === "assistant" &&
+            !m.receipt &&
+            !m.systemContext &&
+            Boolean(m.streaming),
+        );
         const wasRunning =
           session.status === "running" ||
           session.status === "approval" ||
-          Boolean(last && last.role === "assistant" && last.streaming);
+          hadStreaming;
         if (!session.archived) session.status = "idle";
         session.telemetry.backgroundJobs = 0;
-        if (last && last.role === "assistant" && last.streaming) {
-          last.streaming = false;
-          if (last.startedAt)
-            last.elapsedMs = Math.max(0, Date.now() - last.startedAt);
-        }
+        settleStreamingAssistants(list, eventTs);
+        turnStartTsBySession.delete(sessionId);
         if (
           !session.archived &&
           (st === "error" || str(ev.stopReason) === "error") &&
@@ -1431,10 +1574,30 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         ) {
           state.lastError = str(ev.error.message)!;
         }
+        if (!isReplay && wasRunning && !session.archived) {
+          opts?.onLiveSettled?.();
+          bumpDiffRevision(state, session.hostId || nodeId, session.cwd);
+          if (
+            sessionId !== state.activeSessionId &&
+            !isCancelledStopReason(str(ev.stopReason))
+          ) {
+            session.unread = true;
+            const ts = eventTs ?? now();
+            (session as { updatedAtMs?: number }).updatedAtMs = ts;
+            session.updatedLabel = formatRelativeTime(ts, ts);
+          }
+        }
         if (wasRunning && session.hostId && session.cwd) {
           onGitRefresh?.(session.hostId, session.cwd, sessionId);
         }
       } else if (st === "running") {
+        if (!turnStartTsBySession.has(sessionId)) {
+          if (eventTs !== undefined) {
+            turnStartTsBySession.set(sessionId, eventTs);
+          } else if (!isReplay) {
+            turnStartTsBySession.set(sessionId, now());
+          }
+        }
         if (!session.archived) {
           session.status = "running";
           session.telemetry.backgroundJobs = 1;
@@ -1649,15 +1812,30 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       serverResetRequired ||
       forceFullReplay ||
       hasOnlyOptimisticBeforeInitialHydrate;
+    const isHistoricalReplay =
+      (sinceSeq === 0 && !wasBusyBeforePoll) || needsCleanRebuild;
     let deferredOptimistic: MessageItem[] = [];
     if (needsCleanRebuild && events.length > 0) {
       deferredOptimistic = extractTrailingOptimisticUsers(existingList);
       lastSeqBySession.set(sessionId, 0);
+      turnStartTsBySession.delete(sessionId);
+      lastEventTsBySession.delete(sessionId);
       state.messagesBySession[sessionId] = [];
       changed = true;
     }
+    let markedLiveSettledThisPoll = false;
     for (const env of events) {
-      if (isRec(env) && applyEventEnvelope(nodeId, sessionId, env)) changed = true;
+      if (
+        isRec(env) &&
+        applyEventEnvelope(nodeId, sessionId, env, {
+          isReplay: isHistoricalReplay,
+          onLiveSettled: () => {
+            markedLiveSettledThisPoll = true;
+          },
+        })
+      ) {
+        changed = true;
+      }
     }
     if (deferredOptimistic.length > 0) {
       if (restoreUnmatchedOptimisticUsers(sessionId, deferredOptimistic)) {
@@ -1740,19 +1918,87 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       }
       rawSessState = str(rawSess.state);
       const isArchived = Boolean(sess?.archived || rawSess.archived === true);
-      if (
+      const isSettledState =
         isArchived ||
         rawSessState === "idle" ||
         rawSessState === "closed" ||
-        rawSessState === "error"
-      ) {
-        const list = state.messagesBySession[sessionId] ?? [];
-        const last = list[list.length - 1];
-        if (last && last.role === "assistant" && last.streaming) {
-          last.streaming = false;
+        rawSessState === "error";
+      const parsedTiming = parseSubagentTiming(rawSess.subagentTiming);
+      const effectiveTiming = parsedTiming ?? sess?.subagentTiming;
+      const telemetryDurationMs = isRec(rawSess.lastTelemetry)
+        ? num(rawSess.lastTelemetry.durationMs)
+        : undefined;
+      const list = state.messagesBySession[sessionId] ?? [];
+
+      if (isSettledState) {
+        turnStartTsBySession.delete(sessionId);
+        const fallbackEndTs =
+          lastEventTsBySession.get(sessionId) ?? num(rawSess.lastActivityMs);
+        if (settleStreamingAssistants(list, fallbackEndTs)) {
           changed = true;
         }
+        let finalAssistant: MessageItem | undefined;
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          const m = list[i];
+          if (m && m.role === "assistant" && !m.receipt && !m.systemContext) {
+            finalAssistant = m;
+            break;
+          }
+        }
+        if (finalAssistant) {
+          const validTelemetryDuration =
+            telemetryDurationMs !== undefined && telemetryDurationMs > 0
+              ? Math.round(telemetryDurationMs)
+              : undefined;
+          const validSubagentSettledMs =
+            effectiveTiming && effectiveTiming.settledMs > 0
+              ? Math.round(effectiveTiming.settledMs)
+              : undefined;
+          const isSubagentSess =
+            sess?.origin === "subagent" || rawSess.origin === "subagent";
+          const fallbackDuration =
+            validTelemetryDuration ??
+            (isSubagentSess ? validSubagentSettledMs : undefined);
+          if (
+            fallbackDuration !== undefined &&
+            (finalAssistant.elapsedMs === undefined ||
+              finalAssistant.elapsedMs === 0)
+          ) {
+            finalAssistant.elapsedMs = fallbackDuration;
+            changed = true;
+          }
+        }
+      } else if (rawSessState === "running") {
+        const activeSince = effectiveTiming?.active?.since;
+        if (
+          typeof activeSince === "number" &&
+          Number.isFinite(activeSince) &&
+          activeSince > 0
+        ) {
+          turnStartTsBySession.set(sessionId, activeSince);
+          for (let i = list.length - 1; i >= 0; i -= 1) {
+            const m = list[i];
+            if (!m || m.receipt) continue;
+            if (m.role === "user" || m.systemContext) break;
+            if (m.role === "assistant") {
+              if (
+                (m.streaming || m.elapsedMs === undefined) &&
+                m.startedAt !== activeSince
+              ) {
+                m.startedAt = activeSince;
+                changed = true;
+              }
+              break;
+            }
+          }
+        }
       }
+
+      const rawTelemetryStopReason = isRec(rawSess.lastTelemetry)
+        ? str(rawSess.lastTelemetry.stopReason)
+        : undefined;
+      const settledByCancel = isCancelledStopReason(rawTelemetryStopReason);
+
       if (sess && isArchived) {
         if (sess.status !== "archived") {
           sess.status = "archived";
@@ -1771,8 +2017,42 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         sess.status = "idle";
         sess.telemetry.backgroundJobs = 0;
         changed = true;
+        if (wasBusyBeforePoll && !markedLiveSettledThisPoll) {
+          markedLiveSettledThisPoll = true;
+          bumpDiffRevision(state, sess.hostId || nodeId, sess.cwd);
+          if (sessionId !== state.activeSessionId && !settledByCancel) {
+            sess.unread = true;
+            const ts =
+              lastEventTsBySession.get(sessionId) ??
+              num(rawSess.lastActivityMs) ??
+              now();
+            (sess as { updatedAtMs?: number }).updatedAtMs = ts;
+            sess.updatedLabel = formatRelativeTime(ts, ts);
+          }
+        }
         if (wasBusyBeforePoll && sess.hostId && sess.cwd) {
           onGitRefresh?.(sess.hostId, sess.cwd, sessionId);
+        }
+      } else if (
+        sess &&
+        !isArchived &&
+        wasBusyBeforePoll &&
+        !markedLiveSettledThisPoll &&
+        (rawSessState === "idle" ||
+          rawSessState === "closed" ||
+          rawSessState === "error")
+      ) {
+        markedLiveSettledThisPoll = true;
+        bumpDiffRevision(state, sess.hostId || nodeId, sess.cwd);
+        if (sessionId !== state.activeSessionId && !settledByCancel) {
+          sess.unread = true;
+          const ts =
+            lastEventTsBySession.get(sessionId) ??
+            num(rawSess.lastActivityMs) ??
+            now();
+          (sess as { updatedAtMs?: number }).updatedAtMs = ts;
+          sess.updatedLabel = formatRelativeTime(ts, ts);
+          changed = true;
         }
       } else if (rawSessState === "running" && sess && sess.status === "idle") {
         sess.status = "running";
@@ -1920,6 +2200,8 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       timerIntervals.clear();
       inFlightPolls.clear();
       hydratedSessions.clear();
+      turnStartTsBySession.clear();
+      lastEventTsBySession.clear();
       toolStartedAt.clear();
       permOptionsByRequest.clear();
     },

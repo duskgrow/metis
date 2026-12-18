@@ -9,10 +9,17 @@ import {
 import { createPortal } from "react-dom";
 import { AlertTriangle, Check, Folder, X } from "lucide-react";
 import { useMetisBridge } from "./bridge/context";
+import { diffRevisionKey } from "./bridge/dsh-normalizers";
 import { isAcpSessionId } from "./bridge/electron-acp";
 import { computeRootWorkspaceSessionStats } from "./bridge/session-tree";
 import { workspaceGitKey } from "./bridge/electron-actions";
-import { pathBaseName, sameWorkspacePath } from "./bridge/path-utils";
+import {
+  openLocalDirectory,
+  pathBaseName,
+  resolveFileRefForWorkspace,
+  sameWorkspacePath,
+  type ParsedFileReference,
+} from "./bridge/path-utils";
 import { findBorrowableSessionId } from "./bridge/snapshot-utils";
 import type {
   ActiveWorkspaceContext,
@@ -35,6 +42,7 @@ import {
   ConversationPane,
   type FocusedMessageTarget,
 } from "./components/ConversationPane";
+import { computeGitStatusFingerprint } from "./components/DiffView";
 import { GlobalStatusBar } from "./components/GlobalStatusBar";
 import {
   InspectorPane,
@@ -238,6 +246,25 @@ function DesktopWorkspace({
     activeWorkspace?.cwd;
   const activeCwd =
     activeWorkspaceCwd ?? (activeWorkspaceId ? `~/${activeWorkspaceId}` : "~");
+  const isActiveNodeLocal = activeHost
+    ? activeHost.isLocal || activeHost.kind === "local-private"
+    : activeSession
+      ? !activeSession.isRemote
+      : activeNodeId === "local" || activeNodeId === "";
+  const activeDiffRevision =
+    activeNodeId && activeWorkspaceCwd?.trim()
+      ? snapshot.diffRevisionByCwd?.[
+          diffRevisionKey(activeNodeId, activeWorkspaceCwd.trim())
+        ]
+      : undefined;
+  const activeGitStatusFingerprint =
+    activeNodeId && activeWorkspaceCwd?.trim()
+      ? computeGitStatusFingerprint(
+          snapshot.gitStatusByCwd[
+            workspaceGitKey(activeNodeId, activeWorkspaceCwd.trim())
+          ],
+        )
+      : undefined;
   const activeContextHostOnline = Boolean(
     activeNodeId &&
       snapshot.hosts.find((h) => h.id === activeNodeId)?.status === "online",
@@ -472,7 +499,16 @@ function DesktopWorkspace({
     if (activeSession.turnChanges) {
       for (const entry of activeSession.turnChanges) {
         if (typeof entry.seq === "number" && typeof entry.turn === "number") {
-          byTurn.set(entry.turn, { seq: entry.seq, turn: entry.turn });
+          byTurn.set(entry.turn, {
+            seq: entry.seq,
+            turn: entry.turn,
+            ...(entry.subagentTurns && entry.subagentTurns.length > 0
+              ? { subagentTurns: entry.subagentTurns }
+              : {}),
+            ...(entry.revision !== undefined
+              ? { revision: entry.revision }
+              : {}),
+          });
           seenSeqs.add(entry.seq);
         }
       }
@@ -764,6 +800,50 @@ function DesktopWorkspace({
     setDiffOpen(true);
     requestAnimationFrame(() => kb.focusRegion("inspector"));
   }, [kb]);
+  const handleOpenReferencedFile = useCallback(
+    (target: ParsedFileReference) => {
+      const resolved = resolveFileRefForWorkspace(
+        target.rawPath,
+        activeWorkspaceCwd,
+      );
+      if (resolved.kind === "workspace") {
+        jumpSeqRef.current += 1;
+        setDiffOpen(true);
+        setInspectorTab("files");
+        setFocusedFileTarget({
+          path: resolved.relativePath,
+          ...(target.startLine !== undefined
+            ? { startLine: target.startLine }
+            : {}),
+          ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+          nonce: jumpSeqRef.current,
+        });
+        return;
+      }
+
+      if (!isActiveNodeLocal) {
+        setWorktreeNotice({
+          id: ++worktreeNoticeSeqRef.current,
+          tone: "warn",
+          message: "该路径位于当前工作区之外，无法在远程节点直接预览",
+        });
+        return;
+      }
+
+      void openLocalDirectory(resolved.localPath).then((res) => {
+        if (!res.ok) {
+          setWorktreeNotice({
+            id: ++worktreeNoticeSeqRef.current,
+            tone: "warn",
+            message: res.error
+              ? `无法打开文件：${res.error}`
+              : `无法打开外部路径：${resolved.localPath}`,
+          });
+        }
+      });
+    },
+    [activeWorkspaceCwd, isActiveNodeLocal],
+  );
   const openTerminal = useCallback(() => {
     setTerminalOpen(true);
     requestAnimationFrame(() => kb.focusRegion("terminal"));
@@ -1159,7 +1239,6 @@ function DesktopWorkspace({
             onSelectSession={selectSession}
             onArchiveToggle={(id) => void bridge.toggleArchiveSession(id)}
             onDismissUndoArchive={handleDismissUndoArchive}
-            onPinToggle={(id) => void bridge.togglePinSession(id)}
             onCreateSession={createSession}
             onCreateSessionInWorktree={handleCreateSessionInWorktree}
             onOpenCreateWorktree={setCreateWorktreeTarget}
@@ -1222,6 +1301,7 @@ function DesktopWorkspace({
                 onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
                 onOpenDiffFile={openDiffFile}
                 onOpenDiff={openSessionDiff}
+                onOpenFile={handleOpenReferencedFile}
                 onOpenFiles={openSessionFiles}
                 onOpenTerminal={openTerminal}
                 onOpenSettings={openSettings}
@@ -1255,6 +1335,8 @@ function DesktopWorkspace({
                 hostName={activeHostName}
                 activeTab={inspectorTab}
                 onChangeTab={setInspectorTab}
+                diffRevision={activeDiffRevision}
+                gitStatusFingerprint={activeGitStatusFingerprint}
                 focusedDiffTarget={focusedDiffTarget}
                 focusedFileTarget={focusedFileTarget}
                 availableTurns={availableTurns}

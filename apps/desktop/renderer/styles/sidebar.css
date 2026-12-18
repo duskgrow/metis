@@ -848,8 +848,8 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
   justify-content: center;
   flex-shrink: 0;
 }
-.pin-slot-icon {
-  color: var(--metis-text-muted);
+.dot-unread {
+  background: var(--metis-status-unread);
 }
 .session-content {
   flex: 1;
@@ -877,6 +877,7 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
 }
 .session-title.unread {
   font-weight: 650;
+  color: var(--metis-text-primary);
 }
 .session-rename-input {
   width: 100%;
@@ -1092,6 +1093,9 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
 .session-title.subagent-title {
   font-size: 12px;
   color: var(--metis-text-secondary);
+}
+.session-title.subagent-title.unread {
+  color: var(--metis-text-primary);
 }
 .session-row.session-row-subagent:hover .subagent-title,
 .session-row.session-row-subagent.active .subagent-title {

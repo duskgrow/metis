@@ -578,6 +578,33 @@ html[data-kb-nav="true"] .diff-file-btn.active:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.diff-source-badge {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  max-width: 112px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-family: var(--metis-font-sans);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  color: var(--metis-text-secondary);
+}
+.diff-source-badge.worktree {
+  border-color: color-mix(in oklch, var(--metis-accent) 28%, transparent);
+  background: var(--metis-accent-subtle);
+  color: var(--metis-accent);
+}
+.diff-viewer-title .diff-source-badge {
+  max-width: 168px;
+}
 .diff-file-stats {
   display: inline-flex;
   align-items: center;

@@ -41,6 +41,7 @@ import {
   getDefaultAgyBrainDir,
   makeAcpSubagentSessionId,
   readAgySubagentTranscript,
+  readAgySubagentTranscriptEntries,
   type AcpAgentCapabilities,
   type AcpAuthMethod,
   type AcpConfigOption,
@@ -62,6 +63,7 @@ import {
   type AcpTurnTelemetry,
   type AcpUsageSnapshot,
   type AgySubagentSnapshot,
+  type AgySubagentTranscriptEntry,
   type NormalizedSessionEvent,
   type QuotaProbeResult,
   type QuotaSnapshot,
@@ -329,6 +331,7 @@ export interface MetisAcpServiceOptions {
   readonly agyBrainDir?: string
   readonly discoverAgySubagents?: typeof discoverAgySubagents
   readonly readAgySubagentTranscript?: typeof readAgySubagentTranscript
+  readonly readAgySubagentTranscriptEntries?: typeof readAgySubagentTranscriptEntries
   readonly probeClient?: (
     driver: AcpEngineDriver,
     commandOverride?: string,
@@ -580,7 +583,7 @@ export function coalesceSessionEvents(
       ) {
         out[out.length - 1] = {
           seq: env.seq,
-          timestamp: env.timestamp,
+          timestamp: Math.min(prev.timestamp, env.timestamp),
           event: {
             ...prevEv,
             text: `${prevEv.text}${ev.text}`,
@@ -598,7 +601,7 @@ export function coalesceSessionEvents(
       ) {
         out[out.length - 1] = {
           seq: env.seq,
-          timestamp: env.timestamp,
+          timestamp: Math.min(prev.timestamp, env.timestamp),
           event: {
             ...prevEv,
             text: `${prevEv.text}${ev.text}`,
@@ -617,7 +620,7 @@ export function coalesceSessionEvents(
       ) {
         out[out.length - 1] = {
           seq: env.seq,
-          timestamp: env.timestamp,
+          timestamp: Math.min(prev.timestamp, env.timestamp),
           event: {
             ...prevEv,
             text: `${prevEv.text}${ev.text}`,
@@ -665,7 +668,7 @@ export function coalesceSessionEvents(
           out.splice(matchIdx, 1)
           out.push({
             seq: env.seq,
-            timestamp: env.timestamp,
+            timestamp: Math.min(prior.timestamp, env.timestamp),
             event: {
               ...ev,
               tool: mergedTool,
@@ -1428,9 +1431,9 @@ function eventSignature(event: NormalizedSessionEvent): string {
 function diffHydratedTranscriptEvents(
   tracked: TrackedSession,
   state: AgyChildHydrationState | undefined,
-  nextEvents: readonly NormalizedSessionEvent[],
+  nextEntries: readonly AgySubagentTranscriptEntry[],
 ): {
-  readonly toAppend: readonly NormalizedSessionEvent[]
+  readonly toAppend: readonly AgySubagentTranscriptEntry[]
   readonly emittedCounts: Map<string, number>
 } {
   const emittedCounts = new Map<string, number>(state?.emittedCounts)
@@ -1442,14 +1445,14 @@ function diffHydratedTranscriptEvents(
   }
 
   const seenInSnapshot = new Map<string, number>()
-  const toAppend: NormalizedSessionEvent[] = []
-  for (const ev of nextEvents) {
-    const sig = eventSignature(ev)
+  const toAppend: AgySubagentTranscriptEntry[] = []
+  for (const entry of nextEntries) {
+    const sig = eventSignature(entry.event)
     const occ = (seenInSnapshot.get(sig) ?? 0) + 1
     seenInSnapshot.set(sig, occ)
     const alreadyEmitted = emittedCounts.get(sig) ?? 0
     if (occ > alreadyEmitted) {
-      toAppend.push(ev)
+      toAppend.push(entry)
       emittedCounts.set(sig, alreadyEmitted + 1)
     }
   }
@@ -1466,7 +1469,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   private readonly userShellPathResolver: () => Promise<string | undefined>
   private readonly agyBrainDir?: string
   private readonly discoverAgySubagentsImpl: typeof discoverAgySubagents
-  private readonly readAgySubagentTranscriptImpl: typeof readAgySubagentTranscript
+  private readonly readAgySubagentTranscriptEntriesImpl: typeof readAgySubagentTranscriptEntries
   private readonly supervisor: AcpSupervisor
   private runtimeEnvPromise?: Promise<NodeJS.ProcessEnv>
   private readonly engineCache = new Map<string, EngineRuntimeCache>()
@@ -1495,8 +1498,15 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.userShellPathResolver = options.resolveUserShellPath ?? resolveUserShellPath
     this.agyBrainDir = options.agyBrainDir
     this.discoverAgySubagentsImpl = options.discoverAgySubagents ?? discoverAgySubagents
-    this.readAgySubagentTranscriptImpl =
-      options.readAgySubagentTranscript ?? readAgySubagentTranscript
+    const legacyTranscriptReader = options.readAgySubagentTranscript
+    this.readAgySubagentTranscriptEntriesImpl =
+      options.readAgySubagentTranscriptEntries ??
+      (legacyTranscriptReader
+        ? async (childId, opts) => {
+            const events = await legacyTranscriptReader(childId, opts)
+            return events.map((event) => ({ event }))
+          }
+        : readAgySubagentTranscriptEntries)
     this.config = this.loadConfig()
     this.loadPersistedSessions()
 
@@ -2305,21 +2315,40 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       blocks,
       (imgBlock) => this.persistImageAttachment(tracked.sessionId, imgBlock),
     )
-    this.appendTrackedEvent(tracked, {
-      kind: 'message_chunk',
-      sessionId: tracked.sessionId,
-      role: 'user',
-      messageId: params.idempotencyKey ?? `user-${randomUUID()}`,
-      text: userText,
-      ...(userAttachments.length > 0 ? { attachments: userAttachments } : {}),
-    })
+    const turnStartTs = this.now()
+    this.appendTrackedEvent(
+      tracked,
+      {
+        kind: 'message_chunk',
+        sessionId: tracked.sessionId,
+        role: 'user',
+        messageId: params.idempotencyKey ?? `user-${randomUUID()}`,
+        text: userText,
+        ...(userAttachments.length > 0 ? { attachments: userAttachments } : {}),
+      },
+      turnStartTs,
+    )
+    const turnStartSeq = tracked.nextSeq
+    tracked.state = 'running'
+    this.appendTrackedEvent(
+      tracked,
+      {
+        kind: 'state_update',
+        sessionId: tracked.sessionId,
+        state: 'running',
+      },
+      turnStartTs,
+    )
     this.flushSessionNow(tracked)
 
     tracked.activePrompts += 1
+    let promptStopReason: string | undefined
+    let promptError: { readonly code: number; readonly message: string } | undefined
     try {
       const res = await this.supervisor.sendPrompt(params.sessionId, toWirePromptBlocks(blocks), {
         idempotencyKey: params.idempotencyKey,
       })
+      promptStopReason = res.stopReason
       tracked.lastTelemetry = res.telemetry
       if (res.telemetry.usage) {
         tracked.usage = { ...tracked.usage, ...res.telemetry.usage }
@@ -2342,6 +2371,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ...(res.ineligible ? { ineligible: res.ineligible } : {}),
       }
     } catch (err) {
+      promptStopReason =
+        err instanceof JsonRpcError && err.code === -32800 ? 'cancelled' : 'error'
+      promptError = {
+        code: err instanceof JsonRpcError ? err.code : -32603,
+        message: err instanceof Error ? err.message : String(err),
+      }
       if (isQuotaOrAuthError(err)) {
         void this.refreshQuota(tracked.driverId, {
           mode: 'auto',
@@ -2363,7 +2398,23 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         tracked.pendingPermissions.size === 0 &&
         (tracked.state === 'running' || (tracked.state === 'requires_action' && !isAlive))
       ) {
+        const alreadyEmittedIdle = tracked.events.some(
+          (e) => e.seq >= turnStartSeq && e.event.kind === 'state_update' && e.event.state === 'idle',
+        )
         tracked.state = 'idle'
+        if (!alreadyEmittedIdle) {
+          this.appendTrackedEvent(
+            tracked,
+            {
+              kind: 'state_update',
+              sessionId: tracked.sessionId,
+              state: 'idle',
+              ...(promptStopReason ? { stopReason: promptStopReason } : {}),
+              ...(promptError ? { error: promptError } : {}),
+            },
+            this.now(),
+          )
+        }
       }
       if (this.trackedSessions.has(params.sessionId)) {
         if (this.usesAgyBrainSidecar(tracked)) {
@@ -3414,28 +3465,64 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       const parent = current.parentSessionId
         ? this.trackedSessions.get(current.parentSessionId)
         : undefined
-      const transcriptEvents = await this.readAgySubagentTranscriptImpl(childDriverSessionId, {
-        ...(this.agyBrainDir ? { brainDir: this.agyBrainDir } : {}),
-        ...(parent?.driverSessionId ? { parentDriverSessionId: parent.driverSessionId } : {}),
-        sessionId: current.sessionId,
-      })
+      const rawTranscriptEntries = await this.readAgySubagentTranscriptEntriesImpl(
+        childDriverSessionId,
+        {
+          ...(this.agyBrainDir ? { brainDir: this.agyBrainDir } : {}),
+          ...(parent?.driverSessionId ? { parentDriverSessionId: parent.driverSessionId } : {}),
+          sessionId: current.sessionId,
+        },
+      )
 
       const latestTracked = this.trackedSessions.get(current.sessionId)
       if (!latestTracked) return 0
 
+      let firstKnownTs: number | undefined
+      for (const entry of rawTranscriptEntries) {
+        if (typeof entry.timestampMs === 'number' && Number.isFinite(entry.timestampMs)) {
+          firstKnownTs = entry.timestampMs
+          break
+        }
+      }
+      let runningTs: number | undefined
+      const transcriptEntries: AgySubagentTranscriptEntry[] = rawTranscriptEntries.map((entry) => {
+        if (typeof entry.timestampMs === 'number' && Number.isFinite(entry.timestampMs)) {
+          runningTs = entry.timestampMs
+          return entry
+        }
+        const resolvedTs = runningTs ?? firstKnownTs
+        return resolvedTs !== undefined ? { event: entry.event, timestampMs: resolvedTs } : entry
+      })
+
       const { toAppend, emittedCounts } = diffHydratedTranscriptEvents(
         latestTracked,
         state,
-        transcriptEvents,
+        transcriptEntries,
       )
-      const ts = this.now()
+      const nowTs = this.now()
+      const isSettledNow = latestTracked.state === 'idle' || latestTracked.state === 'error'
+      const fallbackTs = isSettledNow
+        ? latestTracked.lastActivityMs || latestTracked.createdAtMs || nowTs
+        : nowTs
       let usageUpdated = false
-      for (const ev of toAppend) {
+      let maxAppendedTs: number | undefined
+      for (const entry of toAppend) {
+        const ev = entry.event
+        const eventTs =
+          typeof entry.timestampMs === 'number' && Number.isFinite(entry.timestampMs)
+            ? entry.timestampMs
+            : fallbackTs
+        if (maxAppendedTs === undefined || eventTs > maxAppendedTs) {
+          maxAppendedTs = eventTs
+        }
         if (ev.kind === 'usage') {
           latestTracked.usage = mergeUsageSnapshots(latestTracked.usage ?? {}, ev.usage)
           usageUpdated = true
         }
-        this.appendTrackedEvent(latestTracked, ev, ts)
+        this.appendTrackedEvent(latestTracked, ev, eventTs, false)
+      }
+      if (maxAppendedTs !== undefined) {
+        latestTracked.lastActivityMs = Math.max(latestTracked.lastActivityMs, maxAppendedTs)
       }
       if (usageUpdated && latestTracked.usage) {
         const latestParent = latestTracked.parentSessionId
@@ -3456,7 +3543,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           }
         }
         const startedAtMs = latestTracked.lastTelemetry?.startedAtMs ?? latestTracked.createdAtMs
-        const completedAtMs = Math.max(latestTracked.lastActivityMs, ts)
+        const completedAtMs = Math.max(latestTracked.lastActivityMs, maxAppendedTs ?? 0) || nowTs
         const totalMs =
           latestTracked.lastTelemetry?.totalMs ?? Math.max(0, completedAtMs - startedAtMs)
         latestTracked.lastTelemetry = {
@@ -3474,7 +3561,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
 
       this.agyChildHydration.set(latestTracked.sessionId, {
-        lastHydratedAtMs: ts,
+        lastHydratedAtMs: nowTs,
         ...(fileInfo ? { lastFileMtimeMs: fileInfo.mtimeMs, lastFileSize: fileInfo.size } : {}),
         settledHydrated: latestTracked.state === 'idle' || latestTracked.state === 'error',
         emittedCounts,
@@ -3521,6 +3608,24 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           })
           if (nextState === 'idle' || nextState === 'error') flushImmediately = true
         } else {
+          if (
+            event.state === 'running' &&
+            event.stopReason === undefined &&
+            event.error === undefined &&
+            tracked.state === 'running'
+          ) {
+            let lastStateUpdate: AcpSessionState | undefined
+            for (let i = tracked.events.length - 1; i >= 0; i -= 1) {
+              const ev = tracked.events[i]?.event
+              if (ev?.kind === 'state_update') {
+                lastStateUpdate = ev.state
+                break
+              }
+            }
+            if (lastStateUpdate === 'running') {
+              return
+            }
+          }
           tracked.state = event.state
           if (event.state === 'idle') {
             flushImmediately = true

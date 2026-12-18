@@ -3471,6 +3471,20 @@
   min-width: 0;
 }
 
+.composer-file-chip-main.clickable {
+  cursor: pointer;
+  color: inherit;
+  border-radius: 4px;
+  transition: color 95ms ease;
+}
+
+.composer-file-chip-main.clickable:hover,
+.composer-file-chip-main.clickable:focus-visible {
+  color: var(--metis-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .composer-file-meta {
   font-size: 10.5px;
   color: var(--metis-text-muted);
@@ -3595,6 +3609,21 @@
   border: 1px solid var(--metis-border-subtle);
   background: var(--metis-bg-chrome);
   color: var(--metis-text-secondary);
+}
+
+.msg-file-chip.clickable {
+  cursor: pointer;
+  transition:
+    border-color 95ms ease,
+    background-color 95ms ease,
+    color 95ms ease;
+}
+
+.msg-file-chip.clickable:hover,
+.msg-file-chip.clickable:focus-visible {
+  border-color: var(--metis-border-strong);
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
 }
 
 .msg-file-icon {

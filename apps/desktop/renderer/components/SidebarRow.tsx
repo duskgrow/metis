@@ -5,7 +5,6 @@ import {
   GitFork,
   MoreHorizontal,
   PenLine,
-  Pin,
   RotateCcw,
 } from "lucide-react";
 import type { SessionGroupBy, SessionItem } from "../bridge/types";
@@ -44,8 +43,8 @@ interface SidebarRowProps {
   onFocusRow?: (id: string) => void;
   onRequestArchive: (session: SessionItem) => void;
   onRestore: (session: SessionItem) => void;
-  onPinToggle: (id: string) => void;
   onFork?: (session: SessionItem) => void;
+  liveNowMs?: number;
   onStartRename: (id: string) => void;
   onCommitRename: (id: string, title: string) => void;
   onCancelRename: () => void;
@@ -91,14 +90,14 @@ function renderRightMetric(session: SessionItem) {
   return <span className="session-metric mono">{session.updatedLabel}</span>;
 }
 
-function renderSubagentRightMetric(session: SessionItem) {
+function renderSubagentRightMetric(session: SessionItem, nowMs?: number) {
   if (session.status === "approval") {
     return <span className="session-metric mono metric-approval">待审批</span>;
   }
   if (session.status === "question") {
     return <span className="session-metric mono metric-approval">待回复</span>;
   }
-  const duration = formatSubagentDuration(session);
+  const duration = formatSubagentDuration(session, nowMs);
   if (session.status === "running") {
     const label = duration || "运行中";
     return (
@@ -126,7 +125,9 @@ function renderSubagentTogglePill(
       ? `${summary.attentionCount} 个待处理`
       : summary.runningCount > 0
         ? `${summary.runningCount} 个运行中`
-        : "全部已结束";
+        : summary.unreadCount > 0
+          ? `${summary.unreadCount} 个待查看`
+          : "全部已结束";
   const title = `${expanded ? "收起" : "展开"}子任务 · 共 ${summary.total} 个（${activeHint}）`;
   const toneClass =
     summary.attentionCount > 0
@@ -203,7 +204,7 @@ export function SidebarRow({
   onFocusRow,
   onRequestArchive,
   onRestore,
-  onPinToggle,
+  liveNowMs,
   onStartRename,
   onCommitRename,
   onCancelRename,
@@ -243,6 +244,20 @@ export function SidebarRow({
     (session.status === "running" ||
       session.status === "approval" ||
       session.status === "question");
+  const hasBusyDescendant = Boolean(
+    !isDraft && subagentSummary && subagentSummary.busyCount > 0,
+  );
+  const hasUnreadDescendant = Boolean(
+    !isDraft &&
+      !hasBusyDescendant &&
+      subagentSummary &&
+      subagentSummary.unreadCount > 0,
+  );
+  const isUnreadCompleted =
+    !isBusy &&
+    !hasBusyDescendant &&
+    !isDraft &&
+    (session.unread || hasUnreadDescendant);
   const branchLabel =
     session.branch?.trim() ||
     (isDraft
@@ -406,19 +421,26 @@ export function SidebarRow({
         }
       }}
     >
-      <span className="session-slot" aria-hidden="true">
+      <span className="session-slot">
         {isDraft ? (
-          <PenLine size={11} className="draft-slot-icon" />
+          <PenLine size={11} className="draft-slot-icon" aria-hidden="true" />
         ) : session.status === "approval" || session.status === "question" ? (
-          <span className="status-dot dot-approval" />
+          <span className="status-dot dot-approval" aria-hidden="true" />
         ) : session.status === "running" ? (
           <span
             className={`status-dot dot-working${isSubagentChildRow ? " pulse-dot" : ""}`}
+            aria-hidden="true"
+          />
+        ) : isUnreadCompleted ? (
+          <span
+            className="status-dot dot-unread"
+            role="img"
+            aria-label="已完成，待查看"
+            title="已完成，待查看"
+            data-testid="session-unread-dot"
           />
         ) : isSubagentChildRow ? (
-          <span className="subagent-settled-dot" />
-        ) : session.pinned ? (
-          <Pin size={11} className="pin-slot-icon" />
+          <span className="subagent-settled-dot" aria-hidden="true" />
         ) : null}
       </span>
 
@@ -472,17 +494,17 @@ export function SidebarRow({
                     true,
                   )}
                 <span
-                  className={`session-title subagent-title ${session.unread ? "unread" : ""}`}
+                  className={`session-title subagent-title ${isUnreadCompleted ? "unread" : ""}`}
                 >
                   {subagentDisplayTitle}
                 </span>
               </div>
-              {renderSubagentRightMetric(session)}
+              {renderSubagentRightMetric(session, liveNowMs)}
             </>
           ) : (
             <>
               <span
-                className={`session-title ${!isDraft && session.unread ? "unread" : ""}`}
+                className={`session-title ${isUnreadCompleted ? "unread" : ""}`}
                 onDoubleClick={(e) => {
                   if (isDraft || session.archived || isSubagent) return;
                   e.stopPropagation();
@@ -499,7 +521,7 @@ export function SidebarRow({
                   草稿
                 </span>
               ) : isSubagent ? (
-                renderSubagentRightMetric(session)
+                renderSubagentRightMetric(session, liveNowMs)
               ) : (
                 renderRightMetric(session)
               )}
@@ -584,21 +606,7 @@ export function SidebarRow({
             >
               <RotateCcw size={13} />
             </button>
-          ) : isBusy ? (
-            <button
-              type="button"
-              className="icon-btn icon-btn-sm"
-              onClick={() => {
-                clearPeekTimer();
-                onHidePeek(session.id);
-                onPinToggle(session.id);
-              }}
-              aria-label={session.pinned ? "取消置顶" : "置顶会话"}
-              title={session.pinned ? "取消置顶" : "置顶"}
-            >
-              <Pin size={13} />
-            </button>
-          ) : !isSubagentChildRow ? (
+          ) : !isBusy && !isSubagentChildRow ? (
             <button
               type="button"
               className="icon-btn icon-btn-sm"

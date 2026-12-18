@@ -7,12 +7,15 @@ import {
 } from "react";
 import { FileDiff, FolderTree, Maximize2, Minimize2, X } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
+import { diffRevisionKey } from "../bridge/dsh-normalizers";
+import { workspaceGitKey } from "../bridge/path-utils";
 import type {
   ComposerAttachment,
   DesktopSnapshot,
   InlineDiffComment,
+  TurnChangeAnnouncement,
 } from "../bridge/types";
-import { DiffView } from "./DiffView";
+import { computeGitStatusFingerprint, DiffView } from "./DiffView";
 import { FilesView, type FocusedFileTarget } from "./FilesView";
 
 export type { FocusedFileTarget };
@@ -143,9 +146,20 @@ export interface FocusedDiffTarget {
   nonce: number;
 }
 
-export interface AvailableTurn {
-  seq: number;
-  turn: number;
+export type AvailableTurn = TurnChangeAnnouncement;
+
+export function computeTurnSignal(
+  turns: readonly AvailableTurn[] | undefined,
+): string | undefined {
+  if (!turns || turns.length === 0) return undefined;
+  let latest = turns[0]!;
+  for (let i = 1; i < turns.length; i += 1) {
+    const candidate = turns[i]!;
+    if (candidate.seq >= latest.seq) {
+      latest = candidate;
+    }
+  }
+  return `${latest.seq}:${latest.revision ?? 0}`;
 }
 
 interface InspectorPaneProps {
@@ -159,10 +173,12 @@ interface InspectorPaneProps {
   hostName: string;
   activeTab: InspectorTab;
   onChangeTab: (tab: InspectorTab) => void;
+  diffRevision?: number;
+  gitStatusFingerprint?: string;
   focusedFilePath?: string | null;
   focusedDiffTarget?: FocusedDiffTarget | null;
   focusedFileTarget?: FocusedFileTarget | null;
-  availableTurns?: AvailableTurn[];
+  availableTurns?: readonly AvailableTurn[];
   inlineComments: InlineDiffComment[];
   onAddComment: (comment: Omit<InlineDiffComment, "id">) => void;
   onRemoveComment: (id: string) => void;
@@ -187,6 +203,8 @@ export function InspectorPane({
   hostName,
   activeTab,
   onChangeTab,
+  diffRevision,
+  gitStatusFingerprint,
   focusedFilePath,
   focusedDiffTarget,
   focusedFileTarget,
@@ -216,6 +234,24 @@ export function InspectorPane({
     hostName,
     snapshot,
   });
+
+  const effectiveDiffRevision =
+    diffRevision ??
+    (effectiveNodeId && effectiveCwd
+      ? snapshot?.diffRevisionByCwd?.[
+          diffRevisionKey(effectiveNodeId, effectiveCwd)
+        ]
+      : undefined);
+  const effectiveGitStatusFingerprint =
+    gitStatusFingerprint ??
+    (effectiveNodeId && effectiveCwd
+      ? computeGitStatusFingerprint(
+          snapshot?.gitStatusByCwd?.[
+            workspaceGitKey(effectiveNodeId, effectiveCwd)
+          ],
+        )
+      : undefined);
+  const effectiveTurnSignal = computeTurnSignal(availableTurns);
 
   const [width, setWidth] = useState(440);
   const [dragging, setDragging] = useState(false);
@@ -455,6 +491,8 @@ export function InspectorPane({
                 isDraftSession={isDraftSession}
                 wide={isWide}
                 active={visible && activeTab === "diff"}
+                diffRevision={effectiveDiffRevision}
+                gitStatusFingerprint={effectiveGitStatusFingerprint}
                 focusedFilePath={
                   focusedDiffTarget?.path ?? focusedFilePath ?? null
                 }
@@ -489,6 +527,9 @@ export function InspectorPane({
                 borrowedSessionId={borrowedSessionId}
                 wide={isWide}
                 active={visible && activeTab === "files"}
+                diffRevision={effectiveDiffRevision}
+                gitStatusFingerprint={effectiveGitStatusFingerprint}
+                turnSignal={effectiveTurnSignal}
                 focusedFileTarget={focusedFileTarget}
                 onAddAttachment={onAddAttachment}
               />

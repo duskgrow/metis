@@ -3,6 +3,7 @@ import {
   normalizeHostNodes,
 } from "./dsh-event-normalizers";
 import {
+  clearSessionUnreadOnSelect,
   stripOfflineWorkspacePathStatus,
   type NormalizedWorkspaceData,
 } from "./dsh-normalizers";
@@ -377,7 +378,7 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     }
     const next = result.nextActiveSession;
     if (next) {
-      next.unread = false;
+      clearSessionUnreadOnSelect(state.sessions, next);
       state.activeWorkspace = {
         hostId: next.hostId,
         project: next.project,
@@ -624,7 +625,7 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       state.activeSessionId = sessionId;
       const target = state.sessions.find((s) => s.id === sessionId);
       if (target) {
-        target.unread = false;
+        clearSessionUnreadOnSelect(state.sessions, target);
         state.activeWorkspace = {
           hostId: target.hostId,
           project: target.project,

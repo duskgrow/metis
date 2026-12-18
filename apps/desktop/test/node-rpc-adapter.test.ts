@@ -3702,3 +3702,417 @@ test("sessions lifecycle & models:select prefer unified runtime routes, fall bac
     await adapter.dispose();
   }
 });
+
+test("workspace:diff forwards fingerprintOnly=1 in working-tree mode and returns fingerprint", async () => {
+  const fetchedUrls: string[] = [];
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path) => {
+        fetchedUrls.push(path);
+        if (path.startsWith("/api/metis/workspace-diff?")) {
+          return {
+            scope: "working-tree",
+            isGitRepo: true,
+            baseSha: "abc1234",
+            fingerprint: "v1:deadbeef0123456789abcdef",
+            fingerprintOnly: path.includes("fingerprintOnly=1"),
+            total: 2,
+            added: 0,
+            deleted: 0,
+            files: [],
+          };
+        }
+        throw new Error(`HTTP 404 Not Found: ${path}`);
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-fp",
+  });
+
+  try {
+    const res = await adapter.call<{
+      scope: string;
+      fingerprint?: string;
+      fingerprintOnly?: boolean;
+      total: number;
+    }>("local-private", "workspace:diff", {
+      nodeId: "local-private",
+      cwd: "/srv/repo",
+      mode: "working-tree",
+      fingerprintOnly: true,
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(fetchedUrls, [
+      "/api/metis/workspace-diff?cwd=%2Fsrv%2Frepo&fingerprintOnly=1",
+    ]);
+    if (res.ok) {
+      assert.equal(res.data.fingerprint, "v1:deadbeef0123456789abcdef");
+      assert.equal(res.data.fingerprintOnly, true);
+      assert.equal(res.data.total, 2);
+    }
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("workspace:diff turn mode aggregates DSH subagent turns with same-cwd dedup, isolated worktree disambiguation, 404 resilience, and single-file routing", async () => {
+  const fetchedUrls: string[] = [];
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path) => {
+        fetchedUrls.push(path);
+        // Parent turn summary
+        if (path === "/api/changes.summary?sessionId=parent-1&seq=10") {
+          return {
+            turn: 2,
+            total: 2,
+            added: 8,
+            deleted: 2,
+            files: [
+              { path: "src/shared.ts", display: "src/shared.ts", added: 5, deleted: 1 },
+              { path: "src/parent.ts", display: "src/parent.ts", added: 3, deleted: 1 },
+            ],
+          };
+        }
+        if (path === "/api/changes.diff?sessionId=parent-1&seq=10&index=0") {
+          return { kind: "text", hunks: [{ lines: ["+parent-shared"] }] };
+        }
+        // Same-cwd subagent turn summary: overlaps src/shared.ts + adds unique src/child-only.ts
+        if (path === "/api/changes.summary?sessionId=sub-same&seq=2") {
+          return {
+            turn: 1,
+            total: 2,
+            added: 9,
+            deleted: 1,
+            files: [
+              { path: "src/shared.ts", display: "src/shared.ts", added: 5, deleted: 1 },
+              { path: "src/child-only.ts", display: "src/child-only.ts", added: 4, deleted: 0 },
+            ],
+          };
+        }
+        if (path === "/api/changes.diff?sessionId=sub-same&seq=2&index=1") {
+          return { kind: "text", hunks: [{ lines: ["+child-only"] }] };
+        }
+        // Isolated worktree subagent turn summary: also touches src/shared.ts in different cwd
+        if (path === "/api/changes.summary?sessionId=sub-wt&seq=3") {
+          return {
+            turn: 1,
+            total: 1,
+            added: 6,
+            deleted: 2,
+            files: [
+              { path: "src/shared.ts", display: "src/shared.ts", added: 6, deleted: 2 },
+            ],
+          };
+        }
+        if (path === "/api/changes.diff?sessionId=sub-wt&seq=3&index=0") {
+          return { kind: "text", hunks: [{ lines: ["+worktree-shared"] }] };
+        }
+        // Expired subagent turn -> 404
+        if (path === "/api/changes.summary?sessionId=sub-expired&seq=1") {
+          throw new Error("HTTP 404 Not Found");
+        }
+        // Negative seq is rejected with HTTP 400 by upstream DSH
+        if (path.includes("seq=-")) {
+          throw new Error(`HTTP 400 Bad Request: negative seq (${path})`);
+        }
+        // Expired parent turn -> 404
+        if (path === "/api/changes.summary?sessionId=parent-expired&seq=9") {
+          throw new Error("HTTP 404 Not Found");
+        }
+        throw new Error(`HTTP 404 Not Found: ${path}`);
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-sub-diff",
+  });
+
+  const subagentTurns = [
+    { sessionId: "sub-same", seq: 2, label: "Same-CWD Worker", cwd: "/srv/repo" },
+    { sessionId: "sub-wt", seq: 3, label: "Worktree Worker", cwd: "/srv/repo/.worktrees/wt-1" },
+    { sessionId: "sub-expired", seq: 1, label: "Expired Worker", cwd: "/srv/repo" },
+  ] as const;
+
+  try {
+    // 1. Summary aggregation: deduplicates same-cwd src/shared.ts, keeps unique same-cwd file,
+    //    keeps isolated worktree src/shared.ts with disambiguated entryKey + isolatedCwd, ignores 404 child.
+    fetchedUrls.length = 0;
+    const summaryRes = await adapter.call<{
+      scope: string;
+      turnSeq: number;
+      total: number;
+      added: number;
+      deleted: number;
+      files: Array<{
+        path: string;
+        fileIndex: number;
+        hunksLoaded: boolean;
+        sourceSessionId?: string;
+        sourceLabel?: string;
+        sourceCwd?: string;
+        sourceTurnSeq?: number;
+        sourceFileIndex?: number;
+        entryKey?: string;
+        isolatedCwd?: boolean;
+      }>;
+    }>("local-private", "workspace:diff", {
+      nodeId: "local-private",
+      sessionId: "parent-1",
+      cwd: "/srv/repo",
+      mode: "turn",
+      seq: 10,
+      summaryOnly: true,
+      subagentTurns,
+    });
+    assert.equal(summaryRes.ok, true);
+    if (summaryRes.ok) {
+      assert.equal(summaryRes.data.scope, "turn");
+      assert.equal(summaryRes.data.total, 4);
+      assert.equal(summaryRes.data.added, 5 + 3 + 4 + 6);
+      assert.equal(summaryRes.data.deleted, 1 + 1 + 0 + 2);
+      assert.equal(summaryRes.data.files.length, 4);
+
+      const [f0, f1, f2, f3] = summaryRes.data.files;
+      assert.equal(f0?.path, "src/shared.ts");
+      assert.equal(f0?.fileIndex, 0);
+      assert.equal(f0?.sourceSessionId, undefined);
+      assert.equal(f1?.path, "src/parent.ts");
+      assert.equal(f1?.fileIndex, 1);
+      assert.equal(f1?.sourceSessionId, undefined);
+
+      assert.equal(f2?.path, "src/child-only.ts");
+      assert.equal(f2?.fileIndex, 2);
+      assert.equal(f2?.sourceSessionId, "sub-same");
+      assert.equal(f2?.sourceLabel, "Same-CWD Worker");
+      assert.equal(f2?.sourceCwd, "/srv/repo");
+      assert.equal(f2?.sourceTurnSeq, 2);
+      assert.equal(f2?.sourceFileIndex, 1);
+      assert.equal(f2?.isolatedCwd, undefined);
+      assert.ok(f2?.entryKey);
+
+      assert.equal(f3?.path, "src/shared.ts");
+      assert.equal(f3?.fileIndex, 3);
+      assert.equal(f3?.sourceSessionId, "sub-wt");
+      assert.equal(f3?.sourceLabel, "Worktree Worker");
+      assert.equal(f3?.sourceCwd, "/srv/repo/.worktrees/wt-1");
+      assert.equal(f3?.sourceTurnSeq, 3);
+      assert.equal(f3?.sourceFileIndex, 0);
+      assert.equal(f3?.isolatedCwd, true);
+      assert.ok(f3?.entryKey && f3.entryKey !== f2?.entryKey);
+    }
+
+    // 2. Direct single-file detail routing via sourceSessionId + sourceTurnSeq + sourceFileIndex
+    fetchedUrls.length = 0;
+    const directRes = await adapter.call<{
+      files: Array<{
+        path: string;
+        fileIndex: number;
+        sourceSessionId?: string;
+        sourceTurnSeq?: number;
+        sourceFileIndex?: number;
+        isolatedCwd?: boolean;
+        diff?: { hunks?: Array<{ lines: string[] }> };
+      }>;
+    }>("local-private", "workspace:diff", {
+      nodeId: "local-private",
+      sessionId: "parent-1",
+      cwd: "/srv/repo",
+      mode: "turn",
+      seq: 10,
+      fileIndex: 3,
+      path: "src/shared.ts",
+      sourceSessionId: "sub-wt",
+      sourceTurnSeq: 3,
+      sourceFileIndex: 0,
+      subagentTurns,
+    });
+    assert.equal(directRes.ok, true);
+    assert.deepEqual(fetchedUrls, [
+      "/api/changes.summary?sessionId=sub-wt&seq=3",
+      "/api/changes.diff?sessionId=sub-wt&seq=3&index=0",
+    ]);
+    if (directRes.ok) {
+      assert.equal(directRes.data.files.length, 1);
+      assert.equal(directRes.data.files[0]?.path, "src/shared.ts");
+      assert.equal(directRes.data.files[0]?.fileIndex, 3);
+      assert.equal(directRes.data.files[0]?.sourceSessionId, "sub-wt");
+      assert.equal(directRes.data.files[0]?.isolatedCwd, true);
+      assert.deepEqual(directRes.data.files[0]?.diff?.hunks?.[0]?.lines, [
+        "+worktree-shared",
+      ]);
+    }
+
+    // 3. Merged-index single-file routing without explicit source* params routes to child session
+    fetchedUrls.length = 0;
+    const mergedIdxRes = await adapter.call<{
+      files: Array<{
+        path: string;
+        fileIndex: number;
+        sourceSessionId?: string;
+        diff?: { hunks?: Array<{ lines: string[] }> };
+      }>;
+    }>("local-private", "workspace:diff", {
+      nodeId: "local-private",
+      sessionId: "parent-1",
+      cwd: "/srv/repo",
+      mode: "turn",
+      seq: 10,
+      fileIndex: 2,
+      subagentTurns,
+    });
+    assert.equal(mergedIdxRes.ok, true);
+    assert.ok(
+      fetchedUrls.includes("/api/changes.diff?sessionId=sub-same&seq=2&index=1"),
+    );
+    if (mergedIdxRes.ok) {
+      assert.equal(mergedIdxRes.data.files.length, 1);
+      assert.equal(mergedIdxRes.data.files[0]?.path, "src/child-only.ts");
+      assert.equal(mergedIdxRes.data.files[0]?.fileIndex, 2);
+      assert.equal(mergedIdxRes.data.files[0]?.sourceSessionId, "sub-same");
+      assert.deepEqual(mergedIdxRes.data.files[0]?.diff?.hunks?.[0]?.lines, [
+        "+child-only",
+      ]);
+    }
+
+    // 4. Parent 404 with a live child turn still returns child files (not expired)
+    const parentExpiredRes = await adapter.call<{
+      expired?: boolean;
+      total: number;
+      files: Array<{ path: string; sourceSessionId?: string }>;
+    }>("local-private", "workspace:diff", {
+      nodeId: "local-private",
+      sessionId: "parent-expired",
+      cwd: "/srv/repo",
+      mode: "turn",
+      seq: 9,
+      summaryOnly: true,
+      subagentTurns: [
+        { sessionId: "sub-wt", seq: 3, label: "Worktree Worker", cwd: "/srv/repo/.worktrees/wt-1" },
+      ],
+    });
+    assert.equal(parentExpiredRes.ok, true);
+    if (parentExpiredRes.ok) {
+      assert.equal(parentExpiredRes.data.expired, undefined);
+      assert.equal(parentExpiredRes.data.total, 1);
+      assert.equal(parentExpiredRes.data.files[0]?.sourceSessionId, "sub-wt");
+    }
+
+    // 5. Parent 404 + all children 404 returns expired: true
+    const allExpiredRes = await adapter.call<{
+      expired?: boolean;
+      files: unknown[];
+    }>("local-private", "workspace:diff", {
+      nodeId: "local-private",
+      sessionId: "parent-expired",
+      cwd: "/srv/repo",
+      mode: "turn",
+      seq: 9,
+      summaryOnly: true,
+      subagentTurns: [{ sessionId: "sub-expired", seq: 1 }],
+    });
+    assert.equal(allExpiredRes.ok, true);
+    if (allExpiredRes.ok) {
+      assert.equal(allExpiredRes.data.expired, true);
+      assert.deepEqual(allExpiredRes.data.files, []);
+    }
+
+    // 6. Synthetic negative parent seq (-turn) with live subagent turns skips parent fetch
+    //    (so HTTP 400 on negative seq never breaks subagent-only turns) and supports both
+    //    summaryOnly and single-file detail queries.
+    fetchedUrls.length = 0;
+    const syntheticSummaryRes = await adapter.call<{
+      expired?: boolean;
+      turnSeq?: number;
+      total: number;
+      files: Array<{
+        path: string;
+        fileIndex?: number;
+        sourceSessionId?: string;
+        sourceTurnSeq?: number;
+        sourceFileIndex?: number;
+      }>;
+    }>("local-private", "workspace:diff", {
+      nodeId: "local-private",
+      sessionId: "parent-subagent-only",
+      cwd: "/srv/repo",
+      mode: "turn",
+      seq: -1,
+      summaryOnly: true,
+      subagentTurns: [
+        {
+          sessionId: "sub-wt",
+          seq: 3,
+          label: "Worktree Worker",
+          cwd: "/srv/repo/.worktrees/wt-1",
+        },
+      ],
+    });
+    assert.equal(syntheticSummaryRes.ok, true);
+    assert.equal(
+      fetchedUrls.some((url) => url.includes("seq=-1")),
+      false,
+      "must not issue HTTP request for synthetic negative parent seq",
+    );
+    if (syntheticSummaryRes.ok) {
+      assert.equal(syntheticSummaryRes.data.expired, undefined);
+      assert.equal(syntheticSummaryRes.data.turnSeq, -1);
+      assert.equal(syntheticSummaryRes.data.total, 1);
+      assert.equal(syntheticSummaryRes.data.files[0]?.path, "src/shared.ts");
+      assert.equal(syntheticSummaryRes.data.files[0]?.sourceSessionId, "sub-wt");
+    }
+
+    fetchedUrls.length = 0;
+    const syntheticDetailRes = await adapter.call<{
+      files: Array<{
+        path: string;
+        sourceSessionId?: string;
+        diff?: { hunks?: Array<{ lines?: string[] }> };
+      }>;
+    }>("local-private", "workspace:diff", {
+      nodeId: "local-private",
+      sessionId: "parent-subagent-only",
+      cwd: "/srv/repo",
+      mode: "turn",
+      seq: -1,
+      path: "src/shared.ts",
+      fileIndex: 0,
+      sourceSessionId: "sub-wt",
+      sourceTurnSeq: 3,
+      sourceFileIndex: 0,
+      subagentTurns: [
+        {
+          sessionId: "sub-wt",
+          seq: 3,
+          label: "Worktree Worker",
+          cwd: "/srv/repo/.worktrees/wt-1",
+        },
+      ],
+    });
+    assert.equal(syntheticDetailRes.ok, true);
+    assert.equal(
+      fetchedUrls.some((url) => url.includes("seq=-1")),
+      false,
+    );
+    if (syntheticDetailRes.ok) {
+      assert.equal(syntheticDetailRes.data.files.length, 1);
+      assert.equal(syntheticDetailRes.data.files[0]?.sourceSessionId, "sub-wt");
+      assert.deepEqual(
+        syntheticDetailRes.data.files[0]?.diff?.hunks?.[0]?.lines,
+        ["+worktree-shared"],
+      );
+    }
+  } finally {
+    await adapter.dispose();
+  }
+});

@@ -5,7 +5,6 @@ import {
   CornerLeftUp,
   GitFork,
   Pencil,
-  Pin,
   RotateCcw,
   Square,
 } from "lucide-react";
@@ -29,7 +28,6 @@ interface SessionContextMenuProps {
   isAttachedSubagent?: boolean;
   onClose: () => void;
   onRename: (session: SessionItem) => void;
-  onTogglePin: (session: SessionItem) => void;
   onFork: (session: SessionItem) => void;
   onExportMarkdown?: (session: SessionItem) => void;
   onStopRun: (session: SessionItem) => void;
@@ -43,7 +41,6 @@ export function SessionContextMenu({
   isAttachedSubagent = false,
   onClose,
   onRename,
-  onTogglePin,
   onFork,
   onStopRun,
   onArchive,
@@ -164,21 +161,6 @@ export function SessionContextMenu({
             <span>重命名</span>
           </span>
           <kbd className="kbd mono">F2</kbd>
-        </button>
-      )}
-
-      {!session.archived && (
-        <button
-          type="button"
-          role="menuitem"
-          className="popover-item"
-          onClick={() => run(() => onTogglePin(session))}
-        >
-          <span className="menu-item-label">
-            <Pin size={13} />
-            <span>{session.pinned ? "取消置顶" : "置顶"}</span>
-          </span>
-          <kbd className="kbd mono">P</kbd>
         </button>
       )}
 

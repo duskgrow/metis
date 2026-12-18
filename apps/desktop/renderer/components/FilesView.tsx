@@ -30,6 +30,8 @@ import {
 import type {
   ComposerAttachment,
   DesktopSnapshot,
+  RendererBridge,
+  WorkspaceDiffResult,
   WorkspaceFileNode,
 } from "../bridge/types";
 import { formatBinding } from "../keyboard/registry";
@@ -60,6 +62,9 @@ interface FilesViewProps {
   borrowedSessionId?: string;
   wide?: boolean;
   active?: boolean;
+  diffRevision?: number;
+  gitStatusFingerprint?: string;
+  turnSignal?: string;
   focusedFileTarget?: FocusedFileTarget | null;
   onAddAttachment?: (item: ComposerAttachment) => void;
 }
@@ -109,10 +114,46 @@ function createFileSnippetAttachment(
 
 const MAX_TREE_CACHE_ENTRIES = 24;
 const MAX_FILE_CONTENT_CACHE_ENTRIES = 60;
+const MAX_SIGNAL_SCOPE_ENTRIES = 64;
+const EXPANDED_DIR_FETCH_CONCURRENCY = 4;
 
-const treeCache = new Map<string, WorkspaceFileNode[]>();
-const expandedCache = new Map<string, Record<string, boolean>>();
-const fileContentCache = new Map<string, string>();
+export const FILES_AUTO_REFRESH_DEBOUNCE_MS = 350;
+export const FILES_FOCUS_REVALIDATE_COOLDOWN_MS = 1500;
+export const FILES_FINGERPRINT_POLL_MS = 4000;
+
+export interface FilesWorkspaceSignalSnapshot {
+  readonly diffRevision: number | undefined;
+  readonly gitStatusFingerprint: string | undefined;
+  readonly turnSignal: string | undefined;
+}
+
+export interface FilesCacheStore {
+  readonly treeCache: Map<string, WorkspaceFileNode[]>;
+  readonly expandedCache: Map<string, Record<string, boolean>>;
+  readonly fileContentCache: Map<string, string>;
+  readonly staleScopes: Set<string>;
+  readonly lastSeenSignals: Map<string, FilesWorkspaceSignalSnapshot>;
+  readonly lastKnownFingerprintByScope: Map<string, string>;
+}
+
+export function createFilesCacheStore(): FilesCacheStore {
+  return {
+    treeCache: new Map<string, WorkspaceFileNode[]>(),
+    expandedCache: new Map<string, Record<string, boolean>>(),
+    fileContentCache: new Map<string, string>(),
+    staleScopes: new Set<string>(),
+    lastSeenSignals: new Map<string, FilesWorkspaceSignalSnapshot>(),
+    lastKnownFingerprintByScope: new Map<string, string>(),
+  };
+}
+
+const defaultFilesCacheStore = createFilesCacheStore();
+const treeCache = defaultFilesCacheStore.treeCache;
+const expandedCache = defaultFilesCacheStore.expandedCache;
+const fileContentCache = defaultFilesCacheStore.fileContentCache;
+const staleScopes = defaultFilesCacheStore.staleScopes;
+const lastKnownFingerprintByScope =
+  defaultFilesCacheStore.lastKnownFingerprintByScope;
 
 function setBoundedCache<T>(
   cache: Map<string, T>,
@@ -131,13 +172,224 @@ function setBoundedCache<T>(
   }
 }
 
-function invalidateScopeFileContentCache(scopeKey: string): void {
+function invalidateScopeFileContentCache(
+  scopeKey: string,
+  store: FilesCacheStore = defaultFilesCacheStore,
+): void {
   const prefix = `${scopeKey}::`;
-  for (const key of Array.from(fileContentCache.keys())) {
+  for (const key of Array.from(store.fileContentCache.keys())) {
     if (key.startsWith(prefix)) {
-      fileContentCache.delete(key);
+      store.fileContentCache.delete(key);
     }
   }
+}
+
+function addBoundedSetEntry(
+  set: Set<string>,
+  key: string,
+  maxEntries: number,
+): void {
+  if (set.has(key)) {
+    set.delete(key);
+  }
+  set.add(key);
+  while (set.size > maxEntries) {
+    const oldestKey = set.values().next().value;
+    if (oldestKey === undefined) break;
+    set.delete(oldestKey);
+  }
+}
+
+export function recordFilesWorkspaceSignal(
+  store: FilesCacheStore,
+  scopeKey: string,
+  signal: FilesWorkspaceSignalSnapshot,
+  active: boolean,
+): { readonly changed: boolean; readonly shouldSchedule: boolean } {
+  const prev = store.lastSeenSignals.get(scopeKey);
+  if (!prev) {
+    setBoundedCache(
+      store.lastSeenSignals,
+      scopeKey,
+      {
+        diffRevision: signal.diffRevision,
+        gitStatusFingerprint: signal.gitStatusFingerprint,
+        turnSignal: signal.turnSignal,
+      },
+      MAX_SIGNAL_SCOPE_ENTRIES,
+    );
+    return { changed: false, shouldSchedule: false };
+  }
+
+  const revisionChanged =
+    signal.diffRevision !== undefined &&
+    signal.diffRevision !== prev.diffRevision;
+  const gitChanged =
+    signal.gitStatusFingerprint !== undefined &&
+    signal.gitStatusFingerprint !== prev.gitStatusFingerprint;
+  const turnChanged =
+    signal.turnSignal !== undefined && signal.turnSignal !== prev.turnSignal;
+
+  setBoundedCache(
+    store.lastSeenSignals,
+    scopeKey,
+    {
+      diffRevision: signal.diffRevision ?? prev.diffRevision,
+      gitStatusFingerprint:
+        signal.gitStatusFingerprint ?? prev.gitStatusFingerprint,
+      turnSignal: signal.turnSignal ?? prev.turnSignal,
+    },
+    MAX_SIGNAL_SCOPE_ENTRIES,
+  );
+
+  if (!revisionChanged && !gitChanged && !turnChanged) {
+    return { changed: false, shouldSchedule: false };
+  }
+
+  invalidateScopeFileContentCache(scopeKey, store);
+
+  if (!active) {
+    addBoundedSetEntry(store.staleScopes, scopeKey, MAX_SIGNAL_SCOPE_ENTRIES);
+    return { changed: true, shouldSchedule: false };
+  }
+
+  store.staleScopes.delete(scopeKey);
+  return { changed: true, shouldSchedule: true };
+}
+
+export function shouldRevalidateFilesOnActivate(
+  store: FilesCacheStore,
+  scopeKey: string,
+): boolean {
+  return store.staleScopes.has(scopeKey) || store.treeCache.has(scopeKey);
+}
+
+type WorkspaceFileNodeWithMeta = WorkspaceFileNode & {
+  readonly hasChildren?: boolean;
+};
+
+export function areFileTreesEqual(
+  prev: readonly WorkspaceFileNode[],
+  next: readonly WorkspaceFileNode[],
+): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i] as WorkspaceFileNodeWithMeta;
+    const b = next[i] as WorkspaceFileNodeWithMeta;
+    if (
+      a.path !== b.path ||
+      a.name !== b.name ||
+      a.kind !== b.kind ||
+      a.hasChildren !== b.hasChildren
+    ) {
+      return false;
+    }
+    if (a.children === undefined && b.children === undefined) continue;
+    if (a.children === undefined || b.children === undefined) return false;
+    if (!areFileTreesEqual(a.children, b.children)) return false;
+  }
+  return true;
+}
+
+function collectExistingDirPaths(
+  nodes: readonly WorkspaceFileNode[],
+  out: Set<string>,
+): void {
+  for (const node of nodes) {
+    if (node.kind !== "dir") continue;
+    out.add(node.path);
+    if (node.children) {
+      collectExistingDirPaths(node.children, out);
+    }
+  }
+}
+
+export function mergeExpandedDirectories(
+  prevExpanded: Readonly<Record<string, boolean>>,
+  nextTree: readonly WorkspaceFileNode[],
+): Record<string, boolean> {
+  const existingDirs = new Set<string>();
+  collectExistingDirPaths(nextTree, existingDirs);
+  const merged: Record<string, boolean> = {};
+  for (const [dirPath, isExpanded] of Object.entries(prevExpanded)) {
+    if (isExpanded && existingDirs.has(dirPath)) {
+      merged[dirPath] = true;
+    }
+  }
+  return merged;
+}
+
+function areExpandedMapsEqual(
+  a: Readonly<Record<string, boolean>>,
+  b: Readonly<Record<string, boolean>>,
+): boolean {
+  const aKeys = Object.keys(a).filter((k) => Boolean(a[k]));
+  const bKeys = Object.keys(b).filter((k) => Boolean(b[k]));
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!b[key]) return false;
+  }
+  return true;
+}
+
+export function reconcileSilentFileContent(
+  prevContent: string | null,
+  nextContent: string,
+): { readonly changed: boolean; readonly content: string } {
+  if (prevContent === nextContent) {
+    return { changed: false, content: prevContent };
+  }
+  return { changed: true, content: nextContent };
+}
+
+export type FilesFingerprintProbeResult = Pick<
+  WorkspaceDiffResult,
+  "isGitRepo" | "fingerprint"
+>;
+
+export function shouldRevalidateFilesAfterFingerprintProbe(
+  lastFingerprint: string | undefined,
+  probe: FilesFingerprintProbeResult | null | undefined,
+): boolean {
+  if (!probe || probe.isGitRepo !== true) return false;
+  const probeFp = probe.fingerprint?.trim();
+  if (!probeFp) return false;
+  const prevFp = lastFingerprint?.trim();
+  if (!prevFp) {
+    return false;
+  }
+  return probeFp !== prevFp;
+}
+
+export function isFileNotFoundError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof err === "object") {
+    const rec = err as { code?: unknown; status?: unknown; message?: unknown };
+    if (rec.status === 404) return true;
+    if (
+      typeof rec.code === "string" &&
+      /^(ENOENT|NOT_FOUND|FILE_NOT_FOUND)$/i.test(rec.code)
+    ) {
+      return true;
+    }
+  }
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : typeof err === "object" &&
+            "message" in err &&
+            typeof (err as { message?: unknown }).message === "string"
+          ? (err as { message: string }).message
+          : "";
+  if (/\b(?:NODE|SESSION|GIT|BRANCH|WORKTREE)_NOT_FOUND\b/i.test(msg)) {
+    return false;
+  }
+  return /\b404\b|\bENOENT\b|\b(?:FILE_)?NOT_FOUND\b|no such file|文件不存在/i.test(
+    msg,
+  );
 }
 
 const RESIZER_SIZE = 7;
@@ -210,6 +462,55 @@ function getAncestorDirPaths(filePath: string): string[] {
     ancestors.push(parts.slice(0, i).join("/"));
   }
   return ancestors;
+}
+
+export interface FilesSilentRevalidationPlan {
+  readonly expandedPaths: string[];
+  readonly filePathToRead: string | null;
+  readonly waitForJumpNonce: number | null;
+}
+
+export function planFilesSilentRevalidation(params: {
+  readonly expanded: Readonly<Record<string, boolean>>;
+  readonly selectedPath: string | null;
+  readonly focusedFileTarget?: FocusedFileTarget | null;
+  readonly handledJumpNonce?: number | null;
+}): FilesSilentRevalidationPlan {
+  const { expanded, selectedPath, focusedFileTarget, handledJumpNonce } =
+    params;
+  const expandedSet = new Set<string>();
+  for (const [dirPath, isOpen] of Object.entries(expanded)) {
+    if (isOpen && dirPath.trim()) {
+      expandedSet.add(dirPath);
+    }
+  }
+
+  const hasPendingJump = Boolean(
+    focusedFileTarget?.path && handledJumpNonce !== focusedFileTarget.nonce,
+  );
+  if (hasPendingJump && focusedFileTarget) {
+    for (const ancestor of getAncestorDirPaths(focusedFileTarget.path)) {
+      expandedSet.add(ancestor);
+    }
+    if (focusedFileTarget.path !== selectedPath) {
+      return {
+        expandedPaths: Array.from(expandedSet),
+        filePathToRead: null,
+        waitForJumpNonce: null,
+      };
+    }
+    return {
+      expandedPaths: Array.from(expandedSet),
+      filePathToRead: selectedPath,
+      waitForJumpNonce: focusedFileTarget.nonce,
+    };
+  }
+
+  return {
+    expandedPaths: Array.from(expandedSet),
+    filePathToRead: selectedPath,
+    waitForJumpNonce: null,
+  };
 }
 
 function findDirNode(
@@ -317,6 +618,139 @@ export function buildFilesRequestOpts(
     ...(hostId ? { hostId } : {}),
     ...(cwd ? { cwd } : {}),
   };
+}
+
+function getPathDepth(dirPath: string): number {
+  const normalized = dirPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normalized) return 0;
+  return normalized.split("/").length;
+}
+
+export async function fetchTreeWithExpandedDirs(params: {
+  bridge: Pick<RendererBridge, "getWorkspaceFiles">;
+  nodeId: string;
+  sessionId: string | undefined;
+  cwd: string | undefined;
+  expandedPaths: readonly string[];
+  isStale: () => boolean;
+  concurrency?: number;
+}): Promise<WorkspaceFileNode[] | null> {
+  const {
+    bridge,
+    nodeId,
+    sessionId,
+    cwd,
+    expandedPaths,
+    isStale,
+    concurrency = EXPANDED_DIR_FETCH_CONCURRENCY,
+  } = params;
+  const opts = buildFilesRequestOpts(nodeId, cwd);
+  let mergedTree = await bridge.getWorkspaceFiles(nodeId, "", sessionId, opts);
+  if (isStale()) return null;
+
+  if (expandedPaths.length === 0) return mergedTree;
+
+  const byDepth = new Map<number, string[]>();
+  const seen = new Set<string>();
+  for (const rawPath of expandedPaths) {
+    const trimmed = rawPath.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    const depth = getPathDepth(trimmed);
+    if (depth <= 0) continue;
+    const bucket = byDepth.get(depth);
+    if (bucket) {
+      bucket.push(trimmed);
+    } else {
+      byDepth.set(depth, [trimmed]);
+    }
+  }
+
+  const sortedDepths = Array.from(byDepth.keys()).sort((a, b) => a - b);
+  for (const depth of sortedDepths) {
+    if (isStale()) return null;
+    const candidates = (byDepth.get(depth) ?? []).filter((dirPath) => {
+      const node = findDirNode(mergedTree, dirPath);
+      return node !== null && node.children === undefined;
+    });
+    if (candidates.length === 0) continue;
+
+    const fetchedEntries: Array<{
+      path: string;
+      children: WorkspaceFileNode[];
+    }> = [];
+    let cursor = 0;
+    const workerCount = Math.min(Math.max(1, concurrency), candidates.length);
+    const workers: Promise<void>[] = [];
+
+    for (let w = 0; w < workerCount; w += 1) {
+      workers.push(
+        (async () => {
+          while (!isStale()) {
+            const idx = cursor;
+            cursor += 1;
+            if (idx >= candidates.length) break;
+            const dirPath = candidates[idx]!;
+            try {
+              const children = await bridge.getWorkspaceFiles(
+                nodeId,
+                dirPath,
+                sessionId,
+                opts,
+              );
+              if (isStale()) return;
+              fetchedEntries.push({ path: dirPath, children });
+            } catch {
+              // Ignore individual directory fetch failure (e.g. removed mid-refresh)
+            }
+          }
+        })(),
+      );
+    }
+
+    await Promise.all(workers);
+    if (isStale()) return null;
+
+    for (const entry of fetchedEntries) {
+      mergedTree = setDirChildren(mergedTree, entry.path, entry.children);
+    }
+  }
+
+  return mergedTree;
+}
+
+function preserveNewlyExpandedChildren(
+  nextNodes: WorkspaceFileNode[],
+  prevNodes: readonly WorkspaceFileNode[],
+  currentExpanded: Readonly<Record<string, boolean>>,
+  fetchedDirs: ReadonlySet<string>,
+): WorkspaceFileNode[] {
+  let changed = false;
+  const result = nextNodes.map((node) => {
+    if (node.kind !== "dir") return node;
+    if (node.children !== undefined) {
+      const updatedChildren = preserveNewlyExpandedChildren(
+        node.children,
+        prevNodes,
+        currentExpanded,
+        fetchedDirs,
+      );
+      if (updatedChildren !== node.children) {
+        changed = true;
+        return { ...node, children: updatedChildren };
+      }
+      return node;
+    }
+    if (!fetchedDirs.has(node.path) && currentExpanded[node.path]) {
+      const prevDir = findDirNode(prevNodes, node.path);
+      if (prevDir?.children !== undefined) {
+        changed = true;
+        return { ...node, children: prevDir.children };
+      }
+    }
+    return node;
+  });
+  return changed ? result : nextNodes;
 }
 
 export interface VisibleFileTreeRow {
@@ -523,6 +957,7 @@ function TreeRows({
 
 export function FilesView({
   nodeId,
+  workspaceId,
   sessionId,
   cwd,
   workspaceLabel,
@@ -530,6 +965,9 @@ export function FilesView({
   borrowedSessionId,
   wide = false,
   active = true,
+  diffRevision,
+  gitStatusFingerprint,
+  turnSignal,
   focusedFileTarget,
   onAddAttachment,
 }: FilesViewProps) {
@@ -618,6 +1056,10 @@ export function FilesView({
   focusedFileTargetRef.current = focusedFileTarget;
   const treeStateRef = useRef<WorkspaceFileNode[]>(tree);
   treeStateRef.current = tree;
+  const expandedRef = useRef<Record<string, boolean>>(expanded);
+  expandedRef.current = expanded;
+  const contentRef = useRef<string | null>(content);
+  contentRef.current = content;
   const loadedFileRef = useRef<{ path: string | null; hasContent: boolean }>({
     path: loadedFilePath,
     hasContent: content !== null,
@@ -627,13 +1069,60 @@ export function FilesView({
     hasContent: content !== null,
   };
   const handledJumpNonceRef = useRef<number | null>(null);
+  const pendingJumpRevalidationNonceRef = useRef<number | null>(null);
+  const [pendingJumpRevalidationNonce, setPendingJumpRevalidationNonce] =
+    useState<number | null>(null);
   const flashTimerRef = useRef<number | undefined>(undefined);
   const flashRafRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const prevActiveRef = useRef(active);
+  const treeFetchInFlightRef = useRef(false);
+  const fileFetchInFlightRef = useRef(false);
+  const silentRevalidateInFlightRef = useRef(false);
+  const pendingSilentRevalidateScopeRef = useRef<string | null>(null);
+  const debounceTimerRef = useRef<number | null>(null);
+  const lastFocusRevalidateAtRef = useRef<number>(0);
+  const fingerprintProbeInFlightRef = useRef(false);
+  const treeRefreshGenRef = useRef(0);
+  const fileRefreshGenRef = useRef(0);
+
+  const [docVisible, setDocVisible] = useState<boolean>(() =>
+    typeof document !== "undefined"
+      ? document.visibilityState === "visible"
+      : true,
+  );
+  const [windowFocused, setWindowFocused] = useState<boolean>(() =>
+    typeof document !== "undefined" && typeof document.hasFocus === "function"
+      ? document.hasFocus()
+      : true,
+  );
 
   const selectedPath =
     selectedState && selectedState.scope === scopeKey
       ? selectedState.path
       : null;
+  const selectedPathRef = useRef<string | null>(selectedPath);
+  selectedPathRef.current = selectedPath;
+  const queryContextRef = useRef({
+    bridge,
+    active,
+    missingWorkspaceContext,
+    effectiveNodeId,
+    workspaceId,
+    effectiveSessionId,
+    effectiveCwd,
+    scopeKey,
+  });
+  queryContextRef.current = {
+    bridge,
+    active,
+    missingWorkspaceContext,
+    effectiveNodeId,
+    workspaceId,
+    effectiveSessionId,
+    effectiveCwd,
+    scopeKey,
+  };
   const lines = useMemo(
     () => (content !== null ? content.split("\n") : []),
     [content],
@@ -692,17 +1181,242 @@ export function FilesView({
   );
 
   const handleRefreshTree = useCallback(() => {
+    treeRefreshGenRef.current += 1;
+    fileRefreshGenRef.current += 1;
+    pendingSilentRevalidateScopeRef.current = null;
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
     treeCache.delete(scopeKey);
     expandedCache.delete(scopeKey);
+    staleScopes.delete(scopeKey);
     invalidateScopeFileContentCache(scopeKey);
     setReloadTick((n) => n + 1);
+    if (selectedPathRef.current) {
+      setFileReloadTick((n) => n + 1);
+    }
   }, [scopeKey]);
 
   const handleRefreshFile = useCallback(() => {
     if (!selectedPath) return;
+    fileRefreshGenRef.current += 1;
     fileContentCache.delete(`${scopeKey}::${selectedPath}`);
     setFileReloadTick((n) => n + 1);
   }, [scopeKey, selectedPath]);
+
+  const runSilentRevalidation = useCallback((expectedScopeKey?: string) => {
+    const ctx = queryContextRef.current;
+    if (!mountedRef.current || !ctx.active || ctx.missingWorkspaceContext) {
+      return;
+    }
+    const targetScopeKey = ctx.scopeKey;
+    if (expectedScopeKey && expectedScopeKey !== targetScopeKey) return;
+
+    if (
+      treeFetchInFlightRef.current ||
+      fileFetchInFlightRef.current ||
+      silentRevalidateInFlightRef.current
+    ) {
+      pendingSilentRevalidateScopeRef.current = targetScopeKey;
+      return;
+    }
+
+    silentRevalidateInFlightRef.current = true;
+    staleScopes.delete(targetScopeKey);
+
+    const capturedTreeGen = treeRefreshGenRef.current;
+    const capturedFileGen = fileRefreshGenRef.current;
+    const plan = planFilesSilentRevalidation({
+      expanded: expandedRef.current,
+      selectedPath: selectedPathRef.current,
+      focusedFileTarget: focusedFileTargetRef.current,
+      handledJumpNonce: handledJumpNonceRef.current,
+    });
+    const capturedSelectedPath = plan.filePathToRead;
+    const initialExpandedPaths = plan.expandedPaths;
+    const waitJumpNonce = plan.waitForJumpNonce;
+    const fetchedDirs = new Set<string>(initialExpandedPaths);
+
+    if (waitJumpNonce !== null) {
+      pendingJumpRevalidationNonceRef.current = waitJumpNonce;
+      setPendingJumpRevalidationNonce(waitJumpNonce);
+    }
+
+    const isTreeStale = () =>
+      !mountedRef.current ||
+      queryContextRef.current.scopeKey !== targetScopeKey ||
+      treeRefreshGenRef.current !== capturedTreeGen;
+
+    const isFileStale = () =>
+      !mountedRef.current ||
+      queryContextRef.current.scopeKey !== targetScopeKey ||
+      fileRefreshGenRef.current !== capturedFileGen ||
+      selectedPathRef.current !== capturedSelectedPath;
+
+    invalidateScopeFileContentCache(targetScopeKey);
+
+    const treeTask = fetchTreeWithExpandedDirs({
+      bridge: ctx.bridge,
+      nodeId: ctx.effectiveNodeId,
+      sessionId: ctx.effectiveSessionId,
+      cwd: ctx.effectiveCwd,
+      expandedPaths: initialExpandedPaths,
+      isStale: isTreeStale,
+    })
+      .then((mergedTree) => {
+        if (!mergedTree || isTreeStale()) return;
+        const hydratedTree = preserveNewlyExpandedChildren(
+          mergedTree,
+          treeStateRef.current,
+          expandedRef.current,
+          fetchedDirs,
+        );
+        const nextExpanded = mergeExpandedDirectories(
+          expandedRef.current,
+          hydratedTree,
+        );
+
+        setBoundedCache(
+          treeCache,
+          targetScopeKey,
+          hydratedTree,
+          MAX_TREE_CACHE_ENTRIES,
+        );
+        setBoundedCache(
+          expandedCache,
+          targetScopeKey,
+          nextExpanded,
+          MAX_TREE_CACHE_ENTRIES,
+        );
+
+        if (!areFileTreesEqual(treeStateRef.current, hydratedTree)) {
+          setTree(hydratedTree);
+        }
+        if (!areExpandedMapsEqual(expandedRef.current, nextExpanded)) {
+          setExpanded(nextExpanded);
+        }
+        setTreeError(null);
+      })
+      .catch(() => {
+        // Keep existing visible tree intact on transient silent revalidation failure
+      });
+
+    const fileTask = capturedSelectedPath
+      ? ctx.bridge
+          .readWorkspaceFile(
+            ctx.effectiveNodeId,
+            capturedSelectedPath,
+            ctx.effectiveSessionId,
+            buildFilesRequestOpts(ctx.effectiveNodeId, ctx.effectiveCwd),
+          )
+          .then((nextText) => {
+            if (isFileStale() || nextText === null) return;
+            const contentKey = `${targetScopeKey}::${capturedSelectedPath}`;
+            setBoundedCache(
+              fileContentCache,
+              contentKey,
+              nextText,
+              MAX_FILE_CONTENT_CACHE_ENTRIES,
+            );
+            const reconciled = reconcileSilentFileContent(
+              contentRef.current,
+              nextText,
+            );
+            if (!reconciled.changed) {
+              setFileError(null);
+              return;
+            }
+            setContent(reconciled.content);
+            setLoadedFilePath(capturedSelectedPath);
+            setFileError(null);
+            setPopover(null);
+            const currentRange = lineRangeRef.current;
+            if (currentRange) {
+              const newLineCount = Math.max(
+                1,
+                reconciled.content.split("\n").length,
+              );
+              const clampedAnchor = Math.max(
+                1,
+                Math.min(currentRange.anchor, newLineCount),
+              );
+              const clampedFocus = Math.max(
+                1,
+                Math.min(currentRange.focus, newLineCount),
+              );
+              if (
+                clampedAnchor !== currentRange.anchor ||
+                clampedFocus !== currentRange.focus
+              ) {
+                const clamped = { anchor: clampedAnchor, focus: clampedFocus };
+                lineRangeRef.current = clamped;
+                setLineRange(clamped);
+              }
+            }
+          })
+          .catch((err: unknown) => {
+            if (isFileStale()) return;
+            if (isFileNotFoundError(err)) {
+              setContent(null);
+              setLoadedFilePath(null);
+              setPopover(null);
+              setFileError(
+                err instanceof Error && err.message
+                  ? err.message
+                  : "文件已被删除或不存在",
+              );
+            }
+          })
+          .finally(() => {
+            if (waitJumpNonce !== null) {
+              if (pendingJumpRevalidationNonceRef.current === waitJumpNonce) {
+                pendingJumpRevalidationNonceRef.current = null;
+              }
+              setPendingJumpRevalidationNonce((cur) =>
+                cur === waitJumpNonce ? null : cur,
+              );
+            }
+          })
+      : Promise.resolve();
+
+    void Promise.all([treeTask, fileTask]).finally(() => {
+      silentRevalidateInFlightRef.current = false;
+      const pendingScope = pendingSilentRevalidateScopeRef.current;
+      if (
+        pendingScope &&
+        pendingScope === queryContextRef.current.scopeKey &&
+        mountedRef.current &&
+        queryContextRef.current.active &&
+        !treeFetchInFlightRef.current &&
+        !fileFetchInFlightRef.current
+      ) {
+        pendingSilentRevalidateScopeRef.current = null;
+        if (debounceTimerRef.current !== null) {
+          window.clearTimeout(debounceTimerRef.current);
+        }
+        debounceTimerRef.current = window.setTimeout(() => {
+          debounceTimerRef.current = null;
+          if (mountedRef.current) {
+            runSilentRevalidation(pendingScope);
+          }
+        }, FILES_AUTO_REFRESH_DEBOUNCE_MS);
+      }
+    });
+  }, []);
+
+  const scheduleSilentRevalidation = useCallback(
+    (expectedScopeKey: string) => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        runSilentRevalidation(expectedScopeKey);
+      }, FILES_AUTO_REFRESH_DEBOUNCE_MS);
+    },
+    [runSilentRevalidation],
+  );
 
   const handleToggleTree = useCallback(() => {
     setDragging(false);
@@ -756,8 +1470,10 @@ export function FilesView({
     }
   }, [selectedPath, scopeKey, clearSelectionState]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       if (restoreFocusRafRef.current !== null) {
         window.cancelAnimationFrame(restoreFocusRafRef.current);
       }
@@ -767,14 +1483,28 @@ export function FilesView({
       if (flashRafRef.current !== null) {
         window.cancelAnimationFrame(flashRafRef.current);
       }
-    },
-    [],
-  );
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (prevScopeKeyRef.current === scopeKey) return;
     prevScopeKeyRef.current = scopeKey;
+    treeRefreshGenRef.current += 1;
+    fileRefreshGenRef.current += 1;
+    pendingSilentRevalidateScopeRef.current = null;
+    pendingJumpRevalidationNonceRef.current = null;
+    setPendingJumpRevalidationNonce(null);
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
     handledJumpNonceRef.current = null;
+    selectedPathRef.current = null;
+    contentRef.current = null;
     setSelectedState(null);
     setFocusedPath(null);
     setTreeCollapsed(false);
@@ -792,6 +1522,12 @@ export function FilesView({
 
   useEffect(() => {
     if (active) return;
+    pendingJumpRevalidationNonceRef.current = null;
+    setPendingJumpRevalidationNonce(null);
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
     draggingGutterRef.current = false;
     selectingTextRef.current = false;
     setDragging(false);
@@ -840,6 +1576,8 @@ export function FilesView({
           restoredExpanded,
           MAX_TREE_CACHE_ENTRIES,
         );
+        treeStateRef.current = cachedNodes;
+        expandedRef.current = restoredExpanded;
         setTree(cachedNodes);
         setExpanded(restoredExpanded);
         setLoadingDirs({});
@@ -848,44 +1586,80 @@ export function FilesView({
         setRefreshingTree(false);
         return;
       }
+      if (!active) {
+        setRefreshingTree(false);
+        return;
+      }
     }
     let alive = true;
     const keepVisibleWhileRefreshing =
       isManualRefresh && treeStateRef.current.length > 0;
+    const expandedPathsToFetch = keepVisibleWhileRefreshing
+      ? Object.keys(expandedRef.current).filter((p) => expandedRef.current[p])
+      : [];
+    const fetchedDirs = new Set<string>(expandedPathsToFetch);
+    treeFetchInFlightRef.current = true;
+    staleScopes.delete(scopeKey);
     if (keepVisibleWhileRefreshing) {
       setRefreshingTree(true);
     } else {
+      treeStateRef.current = [];
+      expandedRef.current = {};
       setTree([]);
       setExpanded({});
       setLoadingTree(true);
     }
     setTreeError(null);
     setLoadingDirs({});
-    void bridge
-      .getWorkspaceFiles(
-        effectiveNodeId,
-        "",
-        effectiveSessionId,
-        buildFilesRequestOpts(effectiveNodeId, effectiveCwd),
-      )
+
+    const loadPromise = keepVisibleWhileRefreshing
+      ? fetchTreeWithExpandedDirs({
+          bridge,
+          nodeId: effectiveNodeId,
+          sessionId: effectiveSessionId,
+          cwd: effectiveCwd,
+          expandedPaths: expandedPathsToFetch,
+          isStale: () => !alive,
+        })
+      : bridge.getWorkspaceFiles(
+          effectiveNodeId,
+          "",
+          effectiveSessionId,
+          buildFilesRequestOpts(effectiveNodeId, effectiveCwd),
+        );
+
+    void loadPromise
       .then((nodes) => {
-        if (!alive) return;
-        setBoundedCache(treeCache, scopeKey, nodes, MAX_TREE_CACHE_ENTRIES);
-        setTree(nodes);
-        const initialExpanded = collectInitialDirs(nodes);
-        const jumpPath = focusedFileTargetRef.current?.path;
-        if (jumpPath) {
-          for (const dir of getAncestorDirPaths(jumpPath)) {
-            initialExpanded[dir] = true;
+        if (!alive || !nodes) return;
+        staleScopes.delete(scopeKey);
+        const finalTree = keepVisibleWhileRefreshing
+          ? preserveNewlyExpandedChildren(
+              nodes,
+              treeStateRef.current,
+              expandedRef.current,
+              fetchedDirs,
+            )
+          : nodes;
+        const nextExpanded = keepVisibleWhileRefreshing
+          ? mergeExpandedDirectories(expandedRef.current, finalTree)
+          : collectInitialDirs(finalTree);
+        if (!keepVisibleWhileRefreshing) {
+          const jumpPath = focusedFileTargetRef.current?.path;
+          if (jumpPath) {
+            for (const dir of getAncestorDirPaths(jumpPath)) {
+              nextExpanded[dir] = true;
+            }
           }
         }
+        setBoundedCache(treeCache, scopeKey, finalTree, MAX_TREE_CACHE_ENTRIES);
+        setTree(finalTree);
         setBoundedCache(
           expandedCache,
           scopeKey,
-          initialExpanded,
+          nextExpanded,
           MAX_TREE_CACHE_ENTRIES,
         );
-        setExpanded(initialExpanded);
+        setExpanded(nextExpanded);
         setLoadingTree(false);
         setRefreshingTree(false);
       })
@@ -904,11 +1678,29 @@ export function FilesView({
         );
         setLoadingTree(false);
         setRefreshingTree(false);
+      })
+      .finally(() => {
+        if (!alive) return;
+        treeFetchInFlightRef.current = false;
+        const pendingScope = pendingSilentRevalidateScopeRef.current;
+        if (
+          pendingScope &&
+          pendingScope === queryContextRef.current.scopeKey &&
+          mountedRef.current &&
+          queryContextRef.current.active &&
+          !fileFetchInFlightRef.current &&
+          !silentRevalidateInFlightRef.current
+        ) {
+          pendingSilentRevalidateScopeRef.current = null;
+          scheduleSilentRevalidation(pendingScope);
+        }
       });
     return () => {
       alive = false;
+      treeFetchInFlightRef.current = false;
     };
   }, [
+    active,
     bridge,
     effectiveNodeId,
     effectiveSessionId,
@@ -916,6 +1708,7 @@ export function FilesView({
     scopeKey,
     missingWorkspaceContext,
     reloadTick,
+    scheduleSilentRevalidation,
   ]);
 
   useEffect(() => {
@@ -950,6 +1743,7 @@ export function FilesView({
       }
     }
     let alive = true;
+    fileFetchInFlightRef.current = true;
     const keepContentWhileRefreshing =
       isManualRefresh &&
       loadedFileRef.current.path === selectedPath &&
@@ -993,9 +1787,26 @@ export function FilesView({
         );
         setLoadingFile(false);
         setRefreshingFile(false);
+      })
+      .finally(() => {
+        if (!alive) return;
+        fileFetchInFlightRef.current = false;
+        const pendingScope = pendingSilentRevalidateScopeRef.current;
+        if (
+          pendingScope &&
+          pendingScope === queryContextRef.current.scopeKey &&
+          mountedRef.current &&
+          queryContextRef.current.active &&
+          !treeFetchInFlightRef.current &&
+          !silentRevalidateInFlightRef.current
+        ) {
+          pendingSilentRevalidateScopeRef.current = null;
+          scheduleSilentRevalidation(pendingScope);
+        }
       });
     return () => {
       alive = false;
+      fileFetchInFlightRef.current = false;
     };
   }, [
     bridge,
@@ -1006,6 +1817,172 @@ export function FilesView({
     scopeKey,
     missingWorkspaceContext,
     fileReloadTick,
+    scheduleSilentRevalidation,
+  ]);
+
+  // Event-driven workspace auto-refresh (diffRevision, gitStatusFingerprint, turnSignal)
+  useEffect(() => {
+    if (missingWorkspaceContext) return;
+    const res = recordFilesWorkspaceSignal(
+      defaultFilesCacheStore,
+      scopeKey,
+      {
+        diffRevision,
+        gitStatusFingerprint,
+        turnSignal,
+      },
+      active,
+    );
+    if (res.shouldSchedule) {
+      scheduleSilentRevalidation(scopeKey);
+    }
+  }, [
+    missingWorkspaceContext,
+    scopeKey,
+    active,
+    diffRevision,
+    gitStatusFingerprint,
+    turnSignal,
+    scheduleSilentRevalidation,
+  ]);
+
+  // Trigger silent revalidation when becoming visible (active false -> true)
+  // or when switching back into an already-stale scope while active
+  useEffect(() => {
+    const becameActive = !prevActiveRef.current && active;
+    prevActiveRef.current = active;
+    if (!active || missingWorkspaceContext) return;
+    if (becameActive) {
+      if (shouldRevalidateFilesOnActivate(defaultFilesCacheStore, scopeKey)) {
+        staleScopes.delete(scopeKey);
+        runSilentRevalidation(scopeKey);
+      }
+      return;
+    }
+    if (staleScopes.has(scopeKey)) {
+      staleScopes.delete(scopeKey);
+      runSilentRevalidation(scopeKey);
+    }
+  }, [active, missingWorkspaceContext, scopeKey, runSilentRevalidation]);
+
+  // Window focus & document visibilitychange silent revalidation (1500ms cooldown)
+  useEffect(() => {
+    const maybeRevalidateOnReturn = () => {
+      const ctx = queryContextRef.current;
+      if (!ctx.active || ctx.missingWorkspaceContext) return;
+      const now = Date.now();
+      if (
+        now - lastFocusRevalidateAtRef.current <
+        FILES_FOCUS_REVALIDATE_COOLDOWN_MS
+      ) {
+        return;
+      }
+      lastFocusRevalidateAtRef.current = now;
+      runSilentRevalidation(ctx.scopeKey);
+    };
+    const onFocus = () => {
+      setWindowFocused(true);
+      maybeRevalidateOnReturn();
+    };
+    const onBlur = () => {
+      setWindowFocused(false);
+    };
+    const onVisibilityChange = () => {
+      const visible = document.visibilityState === "visible";
+      setDocVisible(visible);
+      if (visible) {
+        maybeRevalidateOnReturn();
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [runSilentRevalidation]);
+
+  // Lightweight periodic fingerprintOnly probe ONLY while active, visible, and window focused
+  useEffect(() => {
+    if (!active || missingWorkspaceContext || !docVisible || !windowFocused) {
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      const ctx = queryContextRef.current;
+      if (!mountedRef.current || !ctx.active || ctx.missingWorkspaceContext) {
+        return;
+      }
+      if (
+        treeFetchInFlightRef.current ||
+        fileFetchInFlightRef.current ||
+        silentRevalidateInFlightRef.current ||
+        fingerprintProbeInFlightRef.current
+      ) {
+        return;
+      }
+
+      const probeScopeKey = ctx.scopeKey;
+      fingerprintProbeInFlightRef.current = true;
+
+      void ctx.bridge
+        .getWorkspaceDiff(ctx.effectiveNodeId, ctx.workspaceId, {
+          ...(ctx.effectiveNodeId ? { hostId: ctx.effectiveNodeId } : {}),
+          ...(ctx.effectiveSessionId
+            ? { sessionId: ctx.effectiveSessionId }
+            : {}),
+          ...(ctx.effectiveCwd ? { cwd: ctx.effectiveCwd } : {}),
+          mode: "working-tree",
+          fingerprintOnly: true,
+        })
+        .then((probe) => {
+          if (
+            !mountedRef.current ||
+            queryContextRef.current.scopeKey !== probeScopeKey ||
+            !queryContextRef.current.active
+          ) {
+            return;
+          }
+          if (!probe || typeof probe !== "object" || Array.isArray(probe)) {
+            return;
+          }
+          const lastFp = lastKnownFingerprintByScope.get(probeScopeKey);
+          const shouldRevalidate = shouldRevalidateFilesAfterFingerprintProbe(
+            lastFp,
+            probe,
+          );
+          if (probe.isGitRepo === true && probe.fingerprint?.trim()) {
+            setBoundedCache(
+              lastKnownFingerprintByScope,
+              probeScopeKey,
+              probe.fingerprint.trim(),
+              MAX_SIGNAL_SCOPE_ENTRIES,
+            );
+          }
+          if (shouldRevalidate) {
+            runSilentRevalidation(probeScopeKey);
+          }
+        })
+        .catch(() => {
+          // Gracefully ignore transient probe failures or non-git repos
+        })
+        .finally(() => {
+          fingerprintProbeInFlightRef.current = false;
+        });
+    }, FILES_FINGERPRINT_POLL_MS);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [
+    active,
+    missingWorkspaceContext,
+    docVisible,
+    windowFocused,
+    scopeKey,
+    runSilentRevalidation,
   ]);
 
   useEffect(() => {
@@ -1014,25 +1991,37 @@ export function FilesView({
     setSelectedState({ scope: scopeKey, path: targetPath });
     setFocusedPath(targetPath);
     const ancestors = getAncestorDirPaths(targetPath);
-    if (ancestors.length === 0) return;
-    setExpanded((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const dir of ancestors) {
-        if (!next[dir]) {
-          next[dir] = true;
-          changed = true;
+    if (ancestors.length > 0) {
+      setExpanded((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const dir of ancestors) {
+          if (!next[dir]) {
+            next[dir] = true;
+            changed = true;
+          }
         }
-      }
-      if (!changed) return prev;
-      setBoundedCache(expandedCache, scopeKey, next, MAX_TREE_CACHE_ENTRIES);
-      return next;
-    });
+        if (!changed) return prev;
+        setBoundedCache(expandedCache, scopeKey, next, MAX_TREE_CACHE_ENTRIES);
+        return next;
+      });
+    }
+    if (
+      active &&
+      handledJumpNonceRef.current !== focusedFileTarget.nonce &&
+      debounceTimerRef.current !== null
+    ) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+      runSilentRevalidation(scopeKey);
+    }
   }, [
+    active,
     focusedFileTarget?.path,
     focusedFileTarget?.nonce,
     scopeKey,
     missingWorkspaceContext,
+    runSilentRevalidation,
   ]);
 
   useEffect(() => {
@@ -1087,6 +2076,7 @@ export function FilesView({
     focusedFileTarget?.nonce,
     loadingTree,
     missingWorkspaceContext,
+    tree,
   ]);
 
   useEffect(() => {
@@ -1094,6 +2084,12 @@ export function FilesView({
       return;
     if (loadedFilePath !== focusedFileTarget.path) return;
     if (handledJumpNonceRef.current === focusedFileTarget.nonce) return;
+    if (
+      pendingJumpRevalidationNonce === focusedFileTarget.nonce ||
+      pendingJumpRevalidationNonceRef.current === focusedFileTarget.nonce
+    ) {
+      return;
+    }
     handledJumpNonceRef.current = focusedFileTarget.nonce;
 
     if (
@@ -1133,6 +2129,7 @@ export function FilesView({
     content,
     loadedFilePath,
     lines.length,
+    pendingJumpRevalidationNonce,
     clearFlashState,
   ]);
 

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { lstat, readFile, realpath, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { expandHostCwd, resolveHostCommandEnv } from './host-runtime-env.ts'
@@ -24,6 +25,8 @@ const DEFAULT_MAX_FILE_BYTES = 200 * 1024
 const DEFAULT_TIMEOUT_MS = 15_000
 const GIT_MAX_BUFFER_BYTES = 16 * 1024 * 1024
 const BINARY_SNIFF_BYTES = 8 * 1024
+const MAX_FINGERPRINT_STAT_FILES = 512
+const FINGERPRINT_STAT_CONCURRENCY = 32
 
 export interface WorkingTreeDiffHunk {
   header: string
@@ -49,6 +52,8 @@ export interface WorkingTreeDiffWireResponse {
   scope: 'working-tree'
   baseSha?: string
   isGitRepo: boolean
+  fingerprint?: string
+  fingerprintOnly?: boolean
   total: number
   added: number
   deleted: number
@@ -73,6 +78,7 @@ export interface ComputeWorkspaceGitDiffOptions {
   readonly pathFilter?: string
   readonly oldPathFilter?: string
   readonly summaryOnly?: boolean
+  readonly fingerprintOnly?: boolean
   readonly maxFiles?: number
   readonly maxFileBytes?: number
   readonly timeoutMs?: number
@@ -644,6 +650,104 @@ async function buildUntrackedFileEntry(
   }
 }
 
+function nthSpaceIndex(text: string, count: number): number {
+  let pos = -1
+  for (let n = 0; n < count; n += 1) {
+    pos = text.indexOf(' ', pos + 1)
+    if (pos === -1) return -1
+  }
+  return pos
+}
+
+function parsePorcelainV2Paths(stdout: string): string[] {
+  if (!stdout) return []
+  const tokens = stdout.split('\0')
+  const paths: string[] = []
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]
+    if (!token) continue
+    const tag = token[0]
+    if (tag === '?') {
+      const p = token.slice(2)
+      if (p) paths.push(p)
+    } else if (tag === '1') {
+      const idx = nthSpaceIndex(token, 8)
+      if (idx !== -1) {
+        const p = token.slice(idx + 1)
+        if (p) paths.push(p)
+      }
+    } else if (tag === '2') {
+      const idx = nthSpaceIndex(token, 9)
+      if (idx !== -1) {
+        const p = token.slice(idx + 1)
+        if (p) paths.push(p)
+      }
+      // Next NUL-delimited token is origPath.
+      i += 1
+    } else if (tag === 'u') {
+      const idx = nthSpaceIndex(token, 10)
+      if (idx !== -1) {
+        const p = token.slice(idx + 1)
+        if (p) paths.push(p)
+      }
+    }
+  }
+  return paths
+}
+
+async function computeWorkingTreeFingerprint(
+  topLevel: string,
+  headFullSha: string | undefined,
+  pathSpecArgs: readonly string[],
+  timeoutMs: number,
+  runGit: DiffGitCommandRunner,
+): Promise<{ readonly fingerprint?: string; readonly dirtyCount: number }> {
+  const statusRes = await runGit(
+    topLevel,
+    [
+      '-c',
+      'core.quotepath=false',
+      'status',
+      '--porcelain=v2',
+      '-z',
+      '--untracked-files=all',
+      ...pathSpecArgs,
+    ],
+    timeoutMs,
+  )
+  if (!statusRes.ok) {
+    return { dirtyCount: 0 }
+  }
+  const dirtyPaths = parsePorcelainV2Paths(statusRes.stdout)
+  const hash = createHash('sha256')
+  hash.update(`head:${headFullSha ?? 'UNBORN'}\0`)
+  hash.update(`status:${statusRes.stdout}\0`)
+  hash.update(`count:${String(dirtyPaths.length)}\0`)
+
+  const statTargets = dirtyPaths.slice(0, MAX_FINGERPRINT_STAT_FILES)
+  for (let offset = 0; offset < statTargets.length; offset += FINGERPRINT_STAT_CONCURRENCY) {
+    const chunk = statTargets.slice(offset, offset + FINGERPRINT_STAT_CONCURRENCY)
+    const metas = await Promise.all(
+      chunk.map(async (relPath) => {
+        try {
+          const info = await lstat(join(topLevel, relPath), { bigint: true })
+          return `${relPath}\0${String(info.size)}\0${String(info.mtimeNs)}\0${String(info.ino)}\0${String(info.mode)}\0`
+        } catch {
+          return `${relPath}\0MISSING\0`
+        }
+      }),
+    )
+    for (const meta of metas) {
+      hash.update(meta)
+    }
+  }
+
+  return {
+    fingerprint: `v1:${hash.digest('hex').slice(0, 24)}`,
+    dirtyCount: dirtyPaths.length,
+  }
+}
+
 export async function computeWorkspaceGitDiff(
   cwd: string,
   opts: ComputeWorkspaceGitDiffOptions = {},
@@ -654,6 +758,16 @@ export async function computeWorkspaceGitDiff(
     opts.maxFileBytes !== undefined && opts.maxFileBytes > 0 ? opts.maxFileBytes : DEFAULT_MAX_FILE_BYTES
   const timeoutMs = opts.timeoutMs !== undefined && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TIMEOUT_MS
   const summaryOnly = Boolean(opts.summaryOnly)
+  const fingerprintOnly = Boolean(opts.fingerprintOnly)
+  const nonGitResponse = (): WorkingTreeDiffWireResponse => ({
+    scope: 'working-tree',
+    isGitRepo: false,
+    ...(fingerprintOnly ? { fingerprintOnly: true } : {}),
+    total: 0,
+    added: 0,
+    deleted: 0,
+    files: [],
+  })
   const runGit: DiffGitCommandRunner =
     opts.runGit ??
     ((dir, args, tMs) =>
@@ -669,7 +783,7 @@ export async function computeWorkspaceGitDiff(
         .then((info) => info.isDirectory())
         .catch(() => false)
       if (!cwdExists) {
-        return { scope: 'working-tree', isGitRepo: false, total: 0, added: 0, deleted: 0, files: [] }
+        return nonGitResponse()
       }
       throw new WorkspaceDiffError(
         503,
@@ -686,7 +800,7 @@ export async function computeWorkspaceGitDiff(
       )
     }
     if (/not a git repository/iu.test(revParse.stderr)) {
-      return { scope: 'working-tree', isGitRepo: false, total: 0, added: 0, deleted: 0, files: [] }
+      return nonGitResponse()
     }
     const headProbe = await probeWorkspaceGitHead(expandedCwd).catch(() => undefined)
     if (headProbe?.isGitRepo) {
@@ -696,14 +810,14 @@ export async function computeWorkspaceGitDiff(
         revParse.stderr.trim() || `git rev-parse failed in repository ${expandedCwd}`,
       )
     }
-    return { scope: 'working-tree', isGitRepo: false, total: 0, added: 0, deleted: 0, files: [] }
+    return nonGitResponse()
   }
   const revLines = revParse.stdout
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .filter((line) => line.length > 0)
   if (revLines[0] !== 'true' || !revLines[1]) {
-    return { scope: 'working-tree', isGitRepo: false, total: 0, added: 0, deleted: 0, files: [] }
+    return nonGitResponse()
   }
   const topLevel = resolve(revLines[1])
   const [realTopLevel, realCwd] = await Promise.all([
@@ -711,8 +825,15 @@ export async function computeWorkspaceGitDiff(
     realpath(expandedCwd).catch(() => resolve(expandedCwd)),
   ])
 
-  const headRes = await runGit(topLevel, ['rev-parse', '--short', 'HEAD'], timeoutMs)
-  const baseSha = headRes.ok && headRes.stdout.trim().length > 0 ? headRes.stdout.trim() : undefined
+  const headRes = await runGit(topLevel, ['rev-parse', 'HEAD', '--short', 'HEAD'], timeoutMs)
+  const headLines = headRes.ok
+    ? headRes.stdout
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+    : []
+  const headFullSha = headLines[0]
+  const baseSha = headLines[1] ?? headLines[0]
   const diffBase = baseSha ? 'HEAD' : EMPTY_TREE_SHA
 
   const normalizedFilter = normalizePathFilter(opts.pathFilter)
@@ -737,9 +858,37 @@ export async function computeWorkspaceGitDiff(
   const untrackedSpecs = normalizedFilter ? expandSpecs(normalizedFilter) : pathSpecs
   const untrackedPathSpecArgs = untrackedSpecs.length > 0 ? ['--', ...untrackedSpecs] : []
 
+  if (fingerprintOnly) {
+    const fp = await computeWorkingTreeFingerprint(
+      topLevel,
+      headFullSha,
+      pathSpecArgs,
+      timeoutMs,
+      runGit,
+    )
+    return {
+      scope: 'working-tree',
+      ...(baseSha ? { baseSha } : {}),
+      isGitRepo: true,
+      ...(fp.fingerprint ? { fingerprint: fp.fingerprint } : {}),
+      fingerprintOnly: true,
+      total: fp.dirtyCount,
+      added: 0,
+      deleted: 0,
+      files: [],
+    }
+  }
+
   let truncated = false
   let trackedFiles: WorkingTreeDiffFile[]
   let untrackedRes: DiffGitExecResult
+  const fingerprintPromise = computeWorkingTreeFingerprint(
+    topLevel,
+    headFullSha,
+    pathSpecArgs,
+    timeoutMs,
+    runGit,
+  )
 
   if (summaryOnly) {
     const [numstatRes, nameStatusRes, lsRes] = await Promise.all([
@@ -794,6 +943,8 @@ export async function computeWorkspaceGitDiff(
     untrackedRes = lsRes
   }
 
+  const fp = await fingerprintPromise
+
   const trackedPathSet = new Set(trackedFiles.map((file) => file.path))
   const untrackedPaths = untrackedRes.ok
     ? untrackedRes.stdout
@@ -834,6 +985,7 @@ export async function computeWorkspaceGitDiff(
     scope: 'working-tree',
     ...(baseSha ? { baseSha } : {}),
     isGitRepo: true,
+    ...(fp.fingerprint ? { fingerprint: fp.fingerprint } : {}),
     total: Math.max(files.length, totalDetected - skippedUntracked),
     added: totalAdded,
     deleted: totalDeleted,
@@ -909,12 +1061,15 @@ export function createWorkspaceDiffFetchHandler(
 
     const rawSummary = url.searchParams.get('summary')?.trim().toLowerCase()
     const summaryOnly = rawSummary === '1' || rawSummary === 'true'
+    const rawFingerprintOnly = url.searchParams.get('fingerprintOnly')?.trim().toLowerCase()
+    const fingerprintOnly = rawFingerprintOnly === '1' || rawFingerprintOnly === 'true'
 
     try {
       const payload = await computeDiff(rawCwd, {
         ...(rawPathFilter ? { pathFilter: rawPathFilter } : {}),
         ...(rawOldPathFilter ? { oldPathFilter: rawOldPathFilter } : {}),
         ...(summaryOnly ? { summaryOnly: true } : {}),
+        ...(fingerprintOnly ? { fingerprintOnly: true } : {}),
       })
       return Response.json(payload, {
         status: 200,

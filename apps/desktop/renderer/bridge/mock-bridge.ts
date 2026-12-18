@@ -1,4 +1,5 @@
 import { parseSlashCommandLine } from "@metis/protocol/runtime";
+import { clearSessionUnreadOnSelect } from "./dsh-normalizers";
 import { validateWorktreeBranchName } from "./electron-actions";
 import { isAcpSessionId } from "./electron-acp";
 import {
@@ -90,6 +91,7 @@ function sessionOrAncestorMatchesWorkspace(
 
 export function createMockBridge(fixture: FixtureName): RendererBridge {
   const state = buildFixtureSnapshot(fixture);
+  state.diffRevisionByCwd = {};
   const listeners = new Set<(snapshot: DesktopSnapshot) => void>();
   let seqCounter = 100;
   const nextId = (prefix: string): string => `${prefix}-${++seqCounter}`;
@@ -113,6 +115,28 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
 
   const bridge: RendererBridge = {
     ...extra,
+    async getWorkspaceDiff(nodeId, workspaceId, opts) {
+      if (opts?.fingerprintOnly) {
+        const scope =
+          opts?.mode ?? (opts?.seq !== undefined ? "turn" : "working-tree");
+        return {
+          scope,
+          baseSha: "mock123",
+          ...(scope === "turn" && opts?.seq !== undefined
+            ? { turnSeq: opts.seq }
+            : {}),
+          isGitRepo: true,
+          fingerprint: "mock-fingerprint",
+          fingerprintOnly: true,
+          files: [],
+        };
+      }
+      const res = await extra.getWorkspaceDiff(nodeId, workspaceId, opts);
+      if (res.scope === "working-tree" && !res.fingerprint) {
+        return { ...res, fingerprint: "mock-fingerprint" };
+      }
+      return res;
+    },
     async getSnapshot() {
       return structuredClone(state);
     },
@@ -130,7 +154,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       state.activeSessionId = sessionId;
       const target = state.sessions.find((s) => s.id === sessionId);
       if (target) {
-        target.unread = false;
+        clearSessionUnreadOnSelect(state.sessions, target);
         state.activeWorkspace = {
           hostId: target.hostId,
           project: target.project,
@@ -337,7 +361,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         prevSessions,
       });
       if (transition.changed && transition.nextActiveSession) {
-        transition.nextActiveSession.unread = false;
+        clearSessionUnreadOnSelect(state.sessions, transition.nextActiveSession);
       }
       emit();
       return { ok: true, undoId };
@@ -406,7 +430,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
           state.draftSession = null;
         }
         state.activeSessionId = activateTarget.id;
-        activateTarget.unread = false;
+        clearSessionUnreadOnSelect(state.sessions, activateTarget);
       }
       emit();
       return { ok: true };
@@ -472,7 +496,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         prevSessions,
       });
       if (transition.changed && transition.nextActiveSession) {
-        transition.nextActiveSession.unread = false;
+        clearSessionUnreadOnSelect(state.sessions, transition.nextActiveSession);
       }
       emit();
       return { ok: true };

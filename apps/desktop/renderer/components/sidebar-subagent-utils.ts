@@ -5,6 +5,8 @@ export interface SubagentSummary {
   readonly runningCount: number;
   readonly attentionCount: number;
   readonly busyCount: number;
+  readonly unreadCount: number;
+  readonly latestUpdatedAtMs: number;
   readonly descendantIds: ReadonlySet<string>;
   readonly hasActiveDescendant: (
     activeSessionId: string | null | undefined,
@@ -47,8 +49,12 @@ export interface FlattenedSubagentRow {
   readonly summary: SubagentSummary | undefined;
 }
 
+export type StatusGroupKey = "attention" | "running" | "unread" | "recent";
+
+export type SubtreeUrgentStatus = "approval" | "running" | "unread" | null;
+
 export interface StatusGroupBucket {
-  readonly key: "attention" | "running" | "recent";
+  readonly key: StatusGroupKey;
   readonly label: string;
   readonly items: SessionItem[];
 }
@@ -136,6 +142,8 @@ export function buildSubagentForest(
     const children = mutableChildren.get(parentId) ?? [];
     let runningCount = 0;
     let attentionCount = 0;
+    let unreadCount = 0;
+    let latestUpdatedAtMs = 0;
     const descendantIds = new Set<string>();
 
     visiting.add(parentId);
@@ -144,11 +152,21 @@ export function buildSubagentForest(
       descendantIds.add(child.id);
       if (isAttentionStatus(child.status)) attentionCount += 1;
       else if (child.status === "running") runningCount += 1;
+      if (!child.archived && child.unread === true) unreadCount += 1;
+      if (
+        !child.archived &&
+        typeof child.updatedAtMs === "number" &&
+        Number.isFinite(child.updatedAtMs)
+      ) {
+        latestUpdatedAtMs = Math.max(latestUpdatedAtMs, child.updatedAtMs);
+      }
 
       if (mutableChildren.has(child.id)) {
         const sub = computeSummary(child.id, visiting);
         runningCount += sub.runningCount;
         attentionCount += sub.attentionCount;
+        unreadCount += sub.unreadCount;
+        latestUpdatedAtMs = Math.max(latestUpdatedAtMs, sub.latestUpdatedAtMs);
         for (const id of sub.descendantIds) {
           descendantIds.add(id);
         }
@@ -161,6 +179,8 @@ export function buildSubagentForest(
       runningCount,
       attentionCount,
       busyCount: runningCount + attentionCount,
+      unreadCount,
+      latestUpdatedAtMs,
       descendantIds,
       hasActiveDescendant: (activeSessionId) =>
         Boolean(activeSessionId && descendantIds.has(activeSessionId)),
@@ -351,19 +371,117 @@ export function getEffectiveSessionUrgency(
 }
 
 /**
+ * Return true when an idle (non-attention, non-running) root session has an unseen completion
+ * on itself (`root.unread === true`) or on any non-archived subagent descendant.
+ */
+export function hasUnseenCompletion(
+  root: SessionItem,
+  childrenOrForest?: SubagentForest | readonly SessionItem[],
+): boolean {
+  if (root.isDraft || root.archived) return false;
+  if (childrenOrForest && "summaryByParent" in childrenOrForest) {
+    if (getEffectiveSessionUrgency(root, childrenOrForest) !== "recent") {
+      return false;
+    }
+    if (root.unread === true) return true;
+    const summary = childrenOrForest.summaryByParent.get(root.id);
+    return Boolean(summary && summary.unreadCount > 0);
+  }
+  if (isBusySubagentStatus(root.status)) return false;
+  const descendants = childrenOrForest ?? [];
+  if (descendants.some((c) => !c.archived && isBusySubagentStatus(c.status))) {
+    return false;
+  }
+  if (root.unread === true) return true;
+  return descendants.some((c) => !c.archived && c.unread === true);
+}
+
+/**
+ * Resolve the effective activity timestamp across a root session and its subagent subtree.
+ */
+export function getEffectiveUpdatedAtMs(
+  session: SessionItem,
+  forest?: SubagentForest,
+): number {
+  const own =
+    typeof session.updatedAtMs === "number" &&
+    Number.isFinite(session.updatedAtMs)
+      ? session.updatedAtMs
+      : 0;
+  const sub = forest?.summaryByParent.get(session.id)?.latestUpdatedAtMs ?? 0;
+  return Math.max(own, sub);
+}
+
+/**
+ * Classify a root session into its 4-tier inbox priority bucket:
+ * `attention` (`approval`/`question`) > `running` > `unread` (completed unseen) > `recent`.
+ */
+export function getSessionPriorityTier(
+  session: SessionItem,
+  forest: SubagentForest,
+): StatusGroupKey {
+  const urgency = getEffectiveSessionUrgency(session, forest);
+  if (urgency === "attention") return "attention";
+  if (urgency === "running") return "running";
+  if (hasUnseenCompletion(session, forest)) return "unread";
+  return "recent";
+}
+
+const PRIORITY_TIER_RANK: Readonly<Record<StatusGroupKey, number>> = {
+  attention: 0,
+  running: 1,
+  unread: 2,
+  recent: 3,
+};
+
+function compareByUpdatedAtDesc(
+  a: SessionItem,
+  b: SessionItem,
+  forest: SubagentForest,
+): number {
+  return getEffectiveUpdatedAtMs(b, forest) - getEffectiveUpdatedAtMs(a, forest);
+}
+
+/**
+ * Sort root sessions within a workspace/worktree by priority tier
+ * (`待处理` > `运行中` > `待查看` > `近期活跃`) and `updatedAtMs` descending within each tier.
+ * Draft sessions always remain at the top.
+ */
+export function sortSessionsByPriority(
+  sessions: readonly SessionItem[],
+  forest: SubagentForest,
+): SessionItem[] {
+  return [...sessions].sort((a, b) => {
+    const rankA = a.isDraft
+      ? -1
+      : PRIORITY_TIER_RANK[getSessionPriorityTier(a, forest)];
+    const rankB = b.isDraft
+      ? -1
+      : PRIORITY_TIER_RANK[getSessionPriorityTier(b, forest)];
+    if (rankA !== rankB) return rankA - rankB;
+    return compareByUpdatedAtDesc(a, b, forest);
+  });
+}
+
+/**
  * Compute urgent dot status across a set of root sessions plus their subagent subtrees.
+ * Priority: `approval` > `running` > `unread` > `null`.
  */
 export function computeSubtreeUrgentStatus(
   rootSessions: readonly SessionItem[],
   forest: SubagentForest,
-): "approval" | "running" | null {
+): SubtreeUrgentStatus {
   let hasRunning = false;
+  let hasUnread = false;
   for (const s of rootSessions) {
-    const urgency = getEffectiveSessionUrgency(s, forest);
-    if (urgency === "attention") return "approval";
-    if (urgency === "running") hasRunning = true;
+    const tier = getSessionPriorityTier(s, forest);
+    if (tier === "attention") return "approval";
+    if (tier === "running") hasRunning = true;
+    else if (tier === "unread") hasUnread = true;
   }
-  return hasRunning ? "running" : null;
+  if (hasRunning) return "running";
+  if (hasUnread) return "unread";
+  return null;
 }
 
 /**
@@ -383,9 +501,9 @@ export function countSubtreeBusySessions(
 }
 
 /**
- * Build status groups (`待处理 / 运行中 / 近期活跃`) from a subagent forest.
+ * Build 4-tier status groups (`待处理 / 运行中 / 待查看 / 近期活跃`) from a subagent forest.
  * Attached subagents are never placed as top-level peers; instead, their parent is promoted
- * according to the highest urgency across itself and its entire subagent subtree.
+ * according to the highest priority across itself and its entire subagent subtree.
  */
 export function buildStatusGroupsWithSubagents(
   forest: SubagentForest,
@@ -393,16 +511,22 @@ export function buildStatusGroupsWithSubagents(
 ): StatusGroupBucket[] {
   const attention: SessionItem[] = [];
   const running: SessionItem[] = [];
+  const unread: SessionItem[] = [];
   const recentSessions: SessionItem[] = [];
 
   for (const s of forest.rootSessions) {
-    const bucket = getEffectiveSessionUrgency(s, forest);
+    const bucket = getSessionPriorityTier(s, forest);
     if (bucket === "attention") attention.push(s);
     else if (bucket === "running") running.push(s);
+    else if (bucket === "unread") unread.push(s);
     else recentSessions.push(s);
   }
 
-  recentSessions.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  attention.sort((a, b) => compareByUpdatedAtDesc(a, b, forest));
+  running.sort((a, b) => compareByUpdatedAtDesc(a, b, forest));
+  unread.sort((a, b) => compareByUpdatedAtDesc(a, b, forest));
+  recentSessions.sort((a, b) => compareByUpdatedAtDesc(a, b, forest));
+
   const recent = draftSession
     ? [draftSession, ...recentSessions]
     : recentSessions;
@@ -410,6 +534,7 @@ export function buildStatusGroupsWithSubagents(
   const groups: StatusGroupBucket[] = [
     { key: "attention", label: "待处理", items: attention },
     { key: "running", label: "运行中", items: running },
+    { key: "unread", label: "待查看", items: unread },
     { key: "recent", label: "近期活跃", items: recent },
   ];
   return groups.filter((g) => g.items.length > 0);

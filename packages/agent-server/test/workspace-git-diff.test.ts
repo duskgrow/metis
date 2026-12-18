@@ -519,3 +519,99 @@ test('computeWorkspaceGitDiff expands ~ paths and resolves symlinked subdirector
     rmSync(fakeHome, { recursive: true, force: true })
   }
 })
+
+test('computeWorkspaceGitDiff returns stable fingerprint, supports fingerprintOnly fast path, and detects external edits', async () => {
+  const dir = initTempRepo('metis-diff-fp-')
+  try {
+    writeFileSync(join(dir, 'app.ts'), 'export const x = 1\n', 'utf8')
+    git(dir, ['add', '.'])
+    git(dir, ['commit', '-m', 'init'])
+
+    // 1. Clean repo: full, summaryOnly, and fingerprintOnly produce the exact same fingerprint
+    const cleanFull = await computeWorkspaceGitDiff(dir)
+    const cleanSummary = await computeWorkspaceGitDiff(dir, { summaryOnly: true })
+    const cleanFp = await computeWorkspaceGitDiff(dir, { fingerprintOnly: true })
+    assert.ok(cleanFull.fingerprint && cleanFull.fingerprint.startsWith('v1:'))
+    assert.equal(cleanSummary.fingerprint, cleanFull.fingerprint)
+    assert.equal(cleanFp.fingerprint, cleanFull.fingerprint)
+    assert.equal(cleanFp.fingerprintOnly, true)
+    assert.equal(cleanFp.total, 0)
+    assert.deepEqual(cleanFp.files, [])
+
+    // 2. Modifying a tracked file changes fingerprint
+    writeFileSync(join(dir, 'app.ts'), 'export const x = 2\n', 'utf8')
+    const dirty1 = await computeWorkspaceGitDiff(dir, { fingerprintOnly: true })
+    assert.notEqual(dirty1.fingerprint, cleanFp.fingerprint)
+    assert.equal(dirty1.total, 1)
+
+    // 3. Re-editing the already-dirty file in place changes fingerprint (size / mtime change)
+    writeFileSync(join(dir, 'app.ts'), 'export const x = 2000\n', 'utf8')
+    const dirty2 = await computeWorkspaceGitDiff(dir, { fingerprintOnly: true })
+    assert.notEqual(dirty2.fingerprint, dirty1.fingerprint)
+
+    // 4. Adding an untracked file and editing it in place changes fingerprint
+    writeFileSync(join(dir, 'notes.txt'), 'a\n', 'utf8')
+    const untracked1 = await computeWorkspaceGitDiff(dir, { fingerprintOnly: true })
+    assert.notEqual(untracked1.fingerprint, dirty2.fingerprint)
+    assert.equal(untracked1.total, 2)
+
+    writeFileSync(join(dir, 'notes.txt'), 'a\nb\n', 'utf8')
+    const untracked2 = await computeWorkspaceGitDiff(dir, { fingerprintOnly: true })
+    assert.notEqual(untracked2.fingerprint, untracked1.fingerprint)
+
+    // 5. Staging and committing changes fingerprint
+    git(dir, ['add', 'app.ts'])
+    const staged = await computeWorkspaceGitDiff(dir, { fingerprintOnly: true })
+    assert.notEqual(staged.fingerprint, untracked2.fingerprint)
+
+    git(dir, ['commit', '-m', 'update app'])
+    const committed = await computeWorkspaceGitDiff(dir, { fingerprintOnly: true })
+    assert.notEqual(committed.fingerprint, staged.fingerprint)
+    assert.equal(committed.total, 1)
+
+    // 6. fingerprintOnly never invokes git diff or git ls-files
+    const invokedCmds: string[][] = []
+    const fpWithSpy = await computeWorkspaceGitDiff(dir, {
+      fingerprintOnly: true,
+      runGit: async (cwdArg, args) => {
+        invokedCmds.push([...args])
+        try {
+          const out = execFileSync('git', [...args], {
+            cwd: cwdArg,
+            encoding: 'utf8',
+            windowsHide: true,
+          })
+          return { ok: true, stdout: out, stderr: '' }
+        } catch (error) {
+          return { ok: false, stdout: '', stderr: String(error) }
+        }
+      },
+    })
+    assert.equal(fpWithSpy.fingerprint, committed.fingerprint)
+    assert.ok(invokedCmds.every((args) => !args.includes('diff') && !args.includes('ls-files')))
+    assert.ok(invokedCmds.some((args) => args.includes('status') && args.includes('--porcelain=v2')))
+
+    // 7. HTTP handler parses ?fingerprintOnly=1
+    const handler = createWorkspaceDiffFetchHandler()
+    const httpRes = await handler(
+      new Request(`http://127.0.0.1${WORKSPACE_DIFF_PATH}?cwd=${encodeURIComponent(dir)}&fingerprintOnly=1`),
+    )
+    assert.equal(httpRes.status, 200)
+    const httpBody = (await httpRes.json()) as {
+      scope: string
+      isGitRepo: boolean
+      fingerprint?: string
+      fingerprintOnly?: boolean
+      total: number
+      files: unknown[]
+    }
+    assert.equal(httpBody.scope, 'working-tree')
+    assert.equal(httpBody.isGitRepo, true)
+    assert.equal(httpBody.fingerprint, committed.fingerprint)
+    assert.equal(httpBody.fingerprintOnly, true)
+    assert.equal(httpBody.total, 1)
+    assert.deepEqual(httpBody.files, [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

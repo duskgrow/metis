@@ -42,7 +42,11 @@ import {
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
 import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
-import { workspaceGitKey } from "../bridge/path-utils";
+import {
+  resolveUniqueWorkspaceFilePath,
+  workspaceGitKey,
+  type ParsedFileReference,
+} from "../bridge/path-utils";
 import {
   FALLBACK_METIS_PLATFORM_COMMANDS,
   slashCommandCacheKeyForSession,
@@ -91,17 +95,41 @@ import {
   type SelectionPopoverAction,
 } from "./SelectionPopover";
 import { getSelectionRect } from "./selection-utils";
+import {
+  createScrollFollowState,
+  onContentGrowth,
+  onDetachFromBottom,
+  onForceStickToBottom,
+  onJumpToBottom,
+  onKeyDown as onScrollFollowKeyDown,
+  onPointerDown as onScrollFollowPointerDown,
+  onPointerUp as onScrollFollowPointerUp,
+  onProgrammaticSnap,
+  onScroll as onScrollFollowScroll,
+  onTouchEnd as onScrollFollowTouchEnd,
+  onTouchMove as onScrollFollowTouchMove,
+  onTouchStart as onScrollFollowTouchStart,
+  onWheel as onScrollFollowWheel,
+  type ScrollMetrics,
+} from "./scroll-follow";
 import { SessionTelemetryStrip } from "./SessionTelemetryStrip";
 import type { SettingsTab } from "./SettingsModal";
 import { ThreadHeader } from "./ThreadHeader";
+import {
+  formatElapsed,
+  nextElapsedTickDelayMs,
+  resolveActiveAssistantIndex,
+} from "./turn-timer-utils";
 import "../styles/stream.css";
+
+export { formatElapsed } from "./turn-timer-utils";
 
 export interface FocusedMessageTarget {
   messageId: string;
   nonce: number;
 }
 
-interface ConversationPaneProps {
+export interface ConversationPaneProps {
   snapshot: DesktopSnapshot;
   session: SessionItem | null;
   activeWorkspace?: ActiveWorkspaceContext | null;
@@ -143,6 +171,7 @@ interface ConversationPaneProps {
   ) => void | Promise<void | boolean>;
   onReconnectHost: (hostId: string) => void;
   onOpenDiffFile?: (path: string, turnSeq?: number) => void;
+  onOpenFile?: (target: ParsedFileReference) => void;
   onOpenDiff?: () => void;
   onOpenFiles?: () => void;
   onOpenTerminal?: () => void;
@@ -216,15 +245,36 @@ function formatSentCommentRange(c: {
   return `${c.filePath}:${lineRange}`;
 }
 
+function hasSubstantiveAttachmentPreview(att: ComposerAttachment): boolean {
+  if (att.comments && att.comments.length > 0) return true;
+  if (att.content && att.content.length > 0) return true;
+  if (att.kind === "file") {
+    const detail = att.detail?.trim() ?? "";
+    const filePath = att.filePath?.trim() ?? "";
+    return Boolean(detail && detail !== filePath);
+  }
+  return Boolean(att.detail);
+}
+
+function getScrollMetrics(el: HTMLDivElement): ScrollMetrics {
+  return {
+    scrollTop: el.scrollTop,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+  };
+}
+
 function UserMessageAttachments({
   attachments,
   onJumpToAttachment,
+  onOpenFile,
 }: {
   attachments: readonly ComposerAttachment[];
   onJumpToAttachment?: (
     att: ComposerAttachment,
     specificComment?: DiffCommentPayload,
   ) => void;
+  onOpenFile?: (target: ParsedFileReference) => void;
 }) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const activeAtt = expandedId
@@ -239,27 +289,45 @@ function UserMessageAttachments({
     ? (activeAtt.content ?? activeAtt.detail ?? "")
     : "";
 
+  const triggerAttachmentJump = (att: ComposerAttachment) => {
+    if (onJumpToAttachment) {
+      onJumpToAttachment(att);
+      return;
+    }
+    if (onOpenFile && att.filePath) {
+      onOpenFile({
+        rawPath: att.filePath,
+        ...(att.startLine !== undefined ? { startLine: att.startLine } : {}),
+        ...(att.endLine !== undefined ? { endLine: att.endLine } : {}),
+      });
+    }
+  };
+
+  const canActivateJump = (att: ComposerAttachment): boolean =>
+    Boolean(
+      (onJumpToAttachment && canJumpSentAttachment(att)) ||
+        (onOpenFile &&
+          (att.kind === "file" || att.kind === "file_snippet") &&
+          att.filePath),
+    );
+
   return (
     <>
       <div className="msg-user-atts">
         {attachments.map((att) => {
-          const hasPreview = Boolean(
-            att.content ||
-            att.detail ||
-            (att.comments && att.comments.length > 0),
-          );
+          const hasPreview = hasSubstantiveAttachmentPreview(att);
           const isDiff =
             att.kind === "diff_snippet" || att.kind === "diff_comments";
           const isOpen = expandedId === att.id;
           if (!hasPreview) {
-            if (onJumpToAttachment && canJumpSentAttachment(att)) {
+            if (canActivateJump(att)) {
               return (
                 <button
                   key={att.id}
                   type="button"
                   className={`msg-user-att-chip clickable mono ${isDiff ? "diff" : ""}`}
                   title={`跳转到 ${att.filePath ?? att.label}`}
-                  onClick={() => onJumpToAttachment(att)}
+                  onClick={() => triggerAttachmentJump(att)}
                 >
                   <AttachmentKindIcon kind={att.kind} size={11} />
                   <span className="composer-att-label">{att.label}</span>
@@ -270,7 +338,7 @@ function UserMessageAttachments({
               <span
                 key={att.id}
                 className={`msg-user-att-chip mono ${isDiff ? "diff" : ""}`}
-                title={att.label}
+                title={att.filePath ?? att.label}
               >
                 <AttachmentKindIcon kind={att.kind} size={11} />
                 <span className="composer-att-label">{att.label}</span>
@@ -302,12 +370,12 @@ function UserMessageAttachments({
               <span>{activeAtt.label}</span>
             </span>
             <span className="msg-user-att-preview-actions">
-              {onJumpToAttachment && canJumpSentAttachment(activeAtt) && (
+              {canActivateJump(activeAtt) && (
                 <button
                   type="button"
                   className="msg-user-att-jump"
                   data-testid="msg-att-jump"
-                  onClick={() => onJumpToAttachment(activeAtt)}
+                  onClick={() => triggerAttachmentJump(activeAtt)}
                 >
                   <CornerUpRight size={10} />
                   <span>跳转</span>
@@ -401,13 +469,6 @@ const flattenFiles = (nodes: WorkspaceFileNode[]): string[] =>
     ...(n.kind === "file" ? [n.path] : []),
     ...(n.children ? flattenFiles(n.children) : []),
   ]);
-const formatElapsed = (ms: number): string => {
-  const s = Math.max(0, ms);
-  return s < 60_000
-    ? `${(s / 1000).toFixed(1)}s`
-    : `${Math.floor(s / 60_000)}m ${Math.floor((s % 60_000) / 1000)}s`;
-};
-
 function ElapsedTimer({
   startedAt,
   initialElapsedMs,
@@ -415,27 +476,38 @@ function ElapsedTimer({
   startedAt?: number;
   initialElapsedMs?: number;
 }) {
-  const fallbackStart = useRef(Date.now() - (initialElapsedMs ?? 0)),
-    origin = startedAt ?? fallbackStart.current;
+  const originRef = useRef<number>(
+    typeof startedAt === "number" && Number.isFinite(startedAt)
+      ? startedAt
+      : Date.now() - (initialElapsedMs ?? 0),
+  );
+  if (typeof startedAt === "number" && Number.isFinite(startedAt)) {
+    originRef.current = startedAt;
+  }
+  const origin = originRef.current;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     let timer: number | undefined;
+    const syncNow = Date.now();
+    setNow(syncNow);
     const schedule = (cur: number) => {
-      timer = window.setTimeout(
-        () => {
-          const next = Date.now();
-          setNow(next);
-          schedule(next);
-        },
-        cur - origin >= 60_000 ? 1000 : 100,
-      );
+      const delay = nextElapsedTickDelayMs(cur, origin);
+      timer = window.setTimeout(() => {
+        const next = Date.now();
+        setNow(next);
+        schedule(next);
+      }, delay);
     };
-    schedule(Date.now());
+    schedule(syncNow);
     return () => {
       if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [origin]);
-  return <span className="tnum">{formatElapsed(now - origin)}</span>;
+  return (
+    <span className="tnum">
+      {formatElapsed(now - origin, { live: true })}
+    </span>
+  );
 }
 
 function AssistantFooter({
@@ -651,6 +723,7 @@ export function ConversationPane({
   onAnswerQuestion,
   onReconnectHost,
   onOpenDiffFile,
+  onOpenFile,
   onOpenDiff,
   onOpenFiles,
   onOpenTerminal,
@@ -699,8 +772,7 @@ export function ConversationPane({
   );
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const columnRef = useRef<HTMLDivElement | null>(null);
-  const stickToBottomRef = useRef(true);
-  const programmaticScrollUntilRef = useRef(0);
+  const scrollFollowRef = useRef(createScrollFollowState());
   const msgRefs = useRef<Record<string, HTMLElement | null>>({});
   const quoteSeqRef = useRef(0);
   const rafSelectionRef = useRef<number | null>(null);
@@ -963,7 +1035,7 @@ export function ConversationPane({
       targetEl = msgRefs.current[messageId] ?? null;
     }
     if (!targetEl) return;
-    stickToBottomRef.current = false;
+    onDetachFromBottom(scrollFollowRef.current);
     targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
     if (flashTimerRef.current !== undefined)
       window.clearTimeout(flashTimerRef.current);
@@ -1048,8 +1120,8 @@ export function ConversationPane({
   const snapToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    programmaticScrollUntilRef.current = performance.now() + 80;
     el.scrollTop = el.scrollHeight;
+    onProgrammaticSnap(scrollFollowRef.current, getScrollMetrics(el));
     setShowJumpBottom(false);
   }, []);
 
@@ -1057,25 +1129,31 @@ export function ConversationPane({
     setQuoteSel((prev) => (prev ? null : prev));
     const el = scrollRef.current;
     if (!el) return;
-    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (performance.now() < programmaticScrollUntilRef.current) {
-      if (dist <= 48) {
-        stickToBottomRef.current = true;
-        setShowJumpBottom(false);
-      }
-      return;
-    }
-    stickToBottomRef.current = dist <= 48;
-    setShowJumpBottom(dist > 120);
+    const next = onScrollFollowScroll(
+      scrollFollowRef.current,
+      getScrollMetrics(el),
+    );
+    setShowJumpBottom(next.showJumpBottom);
   }, []);
 
   const handleJumpToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    stickToBottomRef.current = true;
+    onJumpToBottom(scrollFollowRef.current);
     setShowJumpBottom(false);
-    programmaticScrollUntilRef.current = performance.now() + 500;
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  }, []);
+
+  useEffect(() => {
+    const releasePointer = () => {
+      onScrollFollowPointerUp(scrollFollowRef.current);
+    };
+    window.addEventListener("pointerup", releasePointer);
+    window.addEventListener("pointercancel", releasePointer);
+    return () => {
+      window.removeEventListener("pointerup", releasePointer);
+      window.removeEventListener("pointercancel", releasePointer);
+    };
   }, []);
 
   useEffect(() => {
@@ -1083,20 +1161,22 @@ export function ConversationPane({
   }, [snapshot.defaultDensity, sessionId]);
 
   useLayoutEffect(() => {
-    stickToBottomRef.current = true;
+    onForceStickToBottom(scrollFollowRef.current);
     setShowJumpBottom(false);
     snapToBottom();
   }, [sessionId, snapToBottom]);
 
   useLayoutEffect(() => {
-    if (stickToBottomRef.current) {
+    const el = scrollRef.current;
+    if (!el) return;
+    const decision = onContentGrowth(
+      scrollFollowRef.current,
+      getScrollMetrics(el),
+    );
+    if (decision.shouldSnap) {
       snapToBottom();
     } else {
-      const el = scrollRef.current;
-      if (el)
-        setShowJumpBottom(
-          el.scrollHeight - el.scrollTop - el.clientHeight > 120,
-        );
+      setShowJumpBottom(decision.showJumpBottom);
     }
   }, [sessionId, scrollSignal, snapToBottom]);
 
@@ -1104,12 +1184,14 @@ export function ConversationPane({
     const scrollEl = scrollRef.current;
     if (!scrollEl || typeof ResizeObserver === "undefined") return;
     const onResize = () => {
-      if (stickToBottomRef.current) {
+      const decision = onContentGrowth(
+        scrollFollowRef.current,
+        getScrollMetrics(scrollEl),
+      );
+      if (decision.shouldSnap) {
         snapToBottom();
       } else {
-        const dist =
-          scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
-        setShowJumpBottom(dist > 120);
+        setShowJumpBottom(decision.showJumpBottom);
       }
     };
     const observer = new ResizeObserver(onResize);
@@ -1141,6 +1223,17 @@ export function ConversationPane({
       alive = false;
     };
   }, [bridge, session?.hostId, session?.cwd, effectiveFilesSessionId]);
+
+  const handleOpenMediaFile = useMemo(() => {
+    if (!onOpenFile) return undefined;
+    return (target: ParsedFileReference) => {
+      const matched = resolveUniqueWorkspaceFilePath(
+        target.rawPath,
+        workspaceFiles,
+      );
+      onOpenFile(matched ? { ...target, rawPath: matched } : target);
+    };
+  }, [onOpenFile, workspaceFiles]);
 
   const handlePermissionModeChange = useCallback(
     (mode: PermissionMode) => {
@@ -1428,17 +1521,10 @@ export function ConversationPane({
     !session.isDraft &&
     !isAcpSession &&
     !isSessionBusy;
-  let lastAssistantIdx = -1;
-  let lastUserIdx = -1;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const m = messages[i];
-    if (!m || m.receipt || m.systemContext) continue;
-    if (lastAssistantIdx < 0 && m.role === "assistant") lastAssistantIdx = i;
-    if (lastUserIdx < 0 && m.role === "user") lastUserIdx = i;
-    if (lastAssistantIdx >= 0 && lastUserIdx >= 0) break;
-  }
-  const activeAssistantIdx =
-    isSessionBusy && lastAssistantIdx > lastUserIdx ? lastAssistantIdx : -1;
+  const activeAssistantIdx = resolveActiveAssistantIndex(
+    messages,
+    isSessionBusy,
+  );
   const queuedMessages = snapshot.queuedMessagesBySession?.[session.id] ?? [];
   const lastCompletedId = (() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -1513,7 +1599,7 @@ export function ConversationPane({
     if (isArchived) {
       return { ok: false, error: "该会话已归档，请先恢复后再发送消息" };
     }
-    stickToBottomRef.current = true;
+    onForceStickToBottom(scrollFollowRef.current);
     setShowJumpBottom(false);
     snapToBottom();
     if (
@@ -1726,6 +1812,11 @@ export function ConversationPane({
           ref={scrollRef}
           onScroll={handleScroll}
           onMouseUp={scheduleInspectSelection}
+          onKeyDown={(e) => {
+            if (isEditableDescendant(nodeToElement(e.target as Node | null)))
+              return;
+            onScrollFollowKeyDown(scrollFollowRef.current, e.key, e.shiftKey);
+          }}
           onKeyUp={(e) => {
             if (
               e.shiftKey ||
@@ -1736,11 +1827,53 @@ export function ConversationPane({
               scheduleInspectSelection();
             }
           }}
-          onWheel={() => {
-            programmaticScrollUntilRef.current = 0;
+          onWheel={(e) => {
+            const el = scrollRef.current;
+            const next = onScrollFollowWheel(
+              scrollFollowRef.current,
+              e.deltaY,
+              el ? getScrollMetrics(el) : undefined,
+            );
+            if (next.showJumpBottom) setShowJumpBottom(true);
           }}
-          onTouchStart={() => {
-            programmaticScrollUntilRef.current = 0;
+          onTouchStart={(e) => {
+            const y = e.touches[0]?.clientY;
+            if (typeof y === "number") {
+              onScrollFollowTouchStart(scrollFollowRef.current, y);
+            }
+          }}
+          onTouchMove={(e) => {
+            const y = e.touches[0]?.clientY;
+            if (typeof y === "number") {
+              const el = scrollRef.current;
+              const next = onScrollFollowTouchMove(
+                scrollFollowRef.current,
+                y,
+                el ? getScrollMetrics(el) : undefined,
+              );
+              if (next.showJumpBottom) setShowJumpBottom(true);
+            }
+          }}
+          onTouchEnd={() => {
+            onScrollFollowTouchEnd(scrollFollowRef.current);
+          }}
+          onTouchCancel={() => {
+            onScrollFollowTouchEnd(scrollFollowRef.current);
+          }}
+          onPointerDown={(e) => {
+            const el = scrollRef.current;
+            let isScrollbarHit = false;
+            if (el) {
+              const rect = el.getBoundingClientRect();
+              const hasVerticalOverflow = el.scrollHeight > el.clientHeight;
+              const hitClassicScrollbar = e.clientX >= rect.left + el.clientWidth;
+              const hitOverlayScrollbar =
+                hasVerticalOverflow && e.clientX >= rect.right - 16;
+              isScrollbarHit = hitClassicScrollbar || hitOverlayScrollbar;
+            }
+            onScrollFollowPointerDown(scrollFollowRef.current, {
+              isScrollbarHit,
+            });
           }}
         >
           {messages.length === 0 ? (
@@ -1906,6 +2039,7 @@ export function ConversationPane({
                             <UserMessageAttachments
                               attachments={msg.attachments}
                               onJumpToAttachment={onJumpToAttachment}
+                              onOpenFile={onOpenFile}
                             />
                           )}
                           {msg.mediaAttachments &&
@@ -1916,6 +2050,7 @@ export function ConversationPane({
                                 sessionId={session.id}
                                 loadAttachment={bridge.getSessionAttachment}
                                 onOpenLightbox={setLightboxImage}
+                                onOpenFile={handleOpenMediaFile}
                               />
                             )}
                           {msg.content.length > 0 && <div>{msg.content}</div>}
@@ -1956,7 +2091,11 @@ export function ConversationPane({
                       msgRefs.current[msg.id] = el;
                     }}
                   >
-                    <AssistantBlocks msg={msg} density={density} />
+                    <AssistantBlocks
+                      msg={msg}
+                      density={density}
+                      onOpenFile={onOpenFile}
+                    />
                     {msg.mediaAttachments && msg.mediaAttachments.length > 0 && (
                       <SessionMediaAttachmentGrid
                         attachments={msg.mediaAttachments}
@@ -1964,6 +2103,7 @@ export function ConversationPane({
                         sessionId={session.id}
                         loadAttachment={bridge.getSessionAttachment}
                         onOpenLightbox={setLightboxImage}
+                        onOpenFile={handleOpenMediaFile}
                       />
                     )}
                     {msg.codeSnippet && !msg.content.includes("```") && (
@@ -2018,12 +2158,13 @@ export function ConversationPane({
                   key={msg.id}
                   type="button"
                   className="turn-tick user"
-                  onClick={() =>
+                  onClick={() => {
+                    onDetachFromBottom(scrollFollowRef.current);
                     msgRefs.current[msg.id]?.scrollIntoView({
                       behavior: "smooth",
                       block: "start",
-                    })
-                  }
+                    });
+                  }}
                   aria-label={`跳转到 #${idx + 1}`}
                 >
                   <span className="turn-tick-tip">
@@ -2281,6 +2422,7 @@ export function ConversationPane({
             onClearDiffComments={onClearDiffComments}
             onRemoveDiffComment={onRemoveDiffComment}
             onJumpToAttachment={onJumpToAttachment}
+            onOpenFile={onOpenFile}
             workspaceFiles={workspaceFiles}
             availableCommands={availableCommands}
             textareaRef={composerTextareaRef}

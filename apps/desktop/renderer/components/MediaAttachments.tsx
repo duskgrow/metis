@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, FileText, Image as ImageIcon, X } from "lucide-react";
 import { formatByteSize } from "../bridge/media-attachments";
+import type { ParsedFileReference } from "../bridge/path-utils";
 import type { MessageMediaAttachment, RendererBridge } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
 
@@ -314,12 +315,16 @@ export function SessionMediaAttachmentGrid({
   sessionId,
   loadAttachment,
   onOpenLightbox,
+  onOpenFile,
+  onOpenAttachment,
 }: {
   attachments: readonly MessageMediaAttachment[];
   hostId?: string;
   sessionId?: string;
   loadAttachment?: RendererBridge["getSessionAttachment"];
   onOpenLightbox?: (img: LightboxImage) => void;
+  onOpenFile?: (target: ParsedFileReference) => void;
+  onOpenAttachment?: (item: MessageMediaAttachment) => void;
 }) {
   const images = attachments.filter((a) => a.kind === "image");
   const files = attachments.filter((a) => a.kind === "file");
@@ -348,12 +353,36 @@ export function SessionMediaAttachmentGrid({
           {files.map((f) => {
             const sizeStr = formatByteSize(f.bytes);
             const label = f.name || "文件附件";
+            const rawPath = f.name?.trim() ?? "";
+            const canClick = Boolean(
+              onOpenAttachment || (onOpenFile && rawPath.length > 0),
+            );
+            const titleText = sizeStr ? `${label} · ${sizeStr}` : label;
+            if (canClick) {
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  className="msg-file-chip clickable mono"
+                  data-testid="message-file-chip"
+                  title={`打开 ${titleText}`}
+                  onClick={() => {
+                    if (onOpenAttachment) onOpenAttachment(f);
+                    else if (onOpenFile && rawPath) onOpenFile({ rawPath });
+                  }}
+                >
+                  <FileText size={12} className="msg-file-icon" />
+                  <span className="msg-file-name">{label}</span>
+                  {sizeStr && <span className="msg-file-size">{sizeStr}</span>}
+                </button>
+              );
+            }
             return (
               <span
                 key={f.id}
                 className="msg-file-chip mono"
                 data-testid="message-file-chip"
-                title={sizeStr ? `${label} · ${sizeStr}` : label}
+                title={titleText}
               >
                 <FileText size={12} className="msg-file-icon" />
                 <span className="msg-file-name">{label}</span>

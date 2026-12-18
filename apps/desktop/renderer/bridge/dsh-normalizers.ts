@@ -7,9 +7,13 @@ import {
   workspaceGitKey,
 } from "./path-utils";
 import { applyProjectionsToTelemetry } from "./dsh-telemetry";
-import { propagateArchivedToDescendants } from "./session-tree";
+import {
+  collectSubagentDescendantIds,
+  propagateArchivedToDescendants,
+} from "./session-tree";
 import { mapDshPermissionPreset } from "./permission-modes";
 import type {
+  DesktopSnapshot,
   DiffFileEntry,
   DiffHunk,
   DiffLine,
@@ -43,6 +47,47 @@ const num = (v: unknown): number | undefined =>
 const pathBase = (p: string): string => pathBaseName(p) || p;
 
 export const DEFAULT_SESSION_TITLE = "新会话";
+
+export function diffRevisionKey(nodeId: string, cwd: string): string {
+  return workspaceGitKey(nodeId, cwd);
+}
+
+export function bumpDiffRevision(
+  state: DesktopSnapshot,
+  nodeId: string | undefined,
+  cwd: string | undefined,
+): boolean {
+  const nid = nodeId?.trim();
+  const trimmedCwd = cwd?.trim();
+  if (!nid || !trimmedCwd) return false;
+  const key = diffRevisionKey(nid, trimmedCwd);
+  if (!state.diffRevisionByCwd) state.diffRevisionByCwd = {};
+  state.diffRevisionByCwd[key] = (state.diffRevisionByCwd[key] ?? 0) + 1;
+  return true;
+}
+
+export function clearSessionUnreadOnSelect(
+  sessions: readonly SessionItem[],
+  target: SessionItem | null | undefined,
+): void {
+  if (!target) return;
+  target.unread = false;
+  if (target.origin === "subagent") return;
+  const descendantIds = collectSubagentDescendantIds(sessions, target.id);
+  if (descendantIds.length === 0) return;
+  const descSet = new Set(descendantIds);
+  for (const s of sessions) {
+    if (
+      descSet.has(s.id) &&
+      !s.archived &&
+      s.status !== "running" &&
+      s.status !== "approval" &&
+      s.status !== "question"
+    ) {
+      s.unread = false;
+    }
+  }
+}
 
 export interface NormalizedWorkspaceData {
   readonly projects: string[];
@@ -1223,6 +1268,14 @@ function normalizeDiffFileEntry(raw: unknown): DiffFileEntry | null {
   } else {
     status = "modified";
   }
+  const entryKey = str(raw.entryKey);
+  const sourceSessionId = str(raw.sourceSessionId);
+  const sourceLabel = str(raw.sourceLabel);
+  const sourceCwd = str(raw.sourceCwd);
+  const sourceTurnSeq = num(raw.sourceTurnSeq);
+  const sourceFileIndex = num(raw.sourceFileIndex);
+  const isolatedCwd =
+    typeof raw.isolatedCwd === "boolean" ? raw.isolatedCwd : undefined;
   return {
     path,
     ...(oldPath ? { oldPath } : {}),
@@ -1232,6 +1285,13 @@ function normalizeDiffFileEntry(raw: unknown): DiffFileEntry | null {
     ...(kind ? { kind } : {}),
     ...(coarse !== undefined ? { coarse } : {}),
     ...(fileIndex !== undefined ? { fileIndex } : {}),
+    ...(entryKey ? { entryKey } : {}),
+    ...(sourceSessionId ? { sourceSessionId } : {}),
+    ...(sourceLabel ? { sourceLabel } : {}),
+    ...(sourceCwd ? { sourceCwd } : {}),
+    ...(sourceTurnSeq !== undefined ? { sourceTurnSeq } : {}),
+    ...(sourceFileIndex !== undefined ? { sourceFileIndex } : {}),
+    ...(isolatedCwd !== undefined ? { isolatedCwd } : {}),
     hunksLoaded,
     hunks,
   };
@@ -1268,6 +1328,9 @@ export function normalizeWorkspaceDiff(raw: unknown): WorkspaceDiffResult {
   const expired = typeof raw.expired === "boolean" ? raw.expired : undefined;
   const truncated =
     typeof raw.truncated === "boolean" ? raw.truncated : undefined;
+  const fingerprint = str(raw.fingerprint);
+  const fingerprintOnly =
+    typeof raw.fingerprintOnly === "boolean" ? raw.fingerprintOnly : undefined;
   const files: DiffFileEntry[] = [];
   if (Array.isArray(raw.files)) {
     for (const item of raw.files) {
@@ -1283,6 +1346,8 @@ export function normalizeWorkspaceDiff(raw: unknown): WorkspaceDiffResult {
     ...(isGitRepo !== undefined ? { isGitRepo } : {}),
     ...(expired !== undefined ? { expired } : {}),
     ...(truncated !== undefined ? { truncated } : {}),
+    ...(fingerprint ? { fingerprint } : {}),
+    ...(fingerprintOnly !== undefined ? { fingerprintOnly } : {}),
     files,
   };
 }

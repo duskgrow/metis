@@ -161,3 +161,627 @@ export async function openLocalDirectory(
     };
   }
 }
+
+export interface ParsedFileReference {
+  readonly rawPath: string;
+  readonly startLine?: number;
+  readonly endLine?: number;
+}
+
+export type ResolvedWorkspaceFileRef =
+  | { readonly kind: "workspace"; readonly relativePath: string }
+  | { readonly kind: "external"; readonly localPath: string };
+
+const NON_FILE_SCHEME_RE =
+  /^(?:https?|mailto|tel|javascript|vbscript|data|blob|about|ftp|ftps|ws|wss|irc|ircs|xmpp|chrome|edge|safari|vscode|vscode-insiders|cursor|obsidian|slack|notion):/i;
+
+const GENERIC_PROTOCOL_SLASHES_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:[/\\]/;
+const HASH_LINE_RANGE_RE = /#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i;
+const COLON_LINE_RANGE_RE = /:(\d+)(?:-(\d+)|:(\d+)(?:-(\d+)(?::\d+)?)?)?$/;
+
+const BARE_FILE_EXTENSIONS = new Set([
+  "ts",
+  "tsx",
+  "mts",
+  "cts",
+  "js",
+  "jsx",
+  "mjs",
+  "cjs",
+  "json",
+  "jsonl",
+  "jsonc",
+  "md",
+  "mdx",
+  "txt",
+  "css",
+  "scss",
+  "less",
+  "html",
+  "htm",
+  "xml",
+  "svg",
+  "yaml",
+  "yml",
+  "toml",
+  "ini",
+  "cfg",
+  "conf",
+  "py",
+  "pyi",
+  "rs",
+  "go",
+  "java",
+  "kt",
+  "kts",
+  "c",
+  "h",
+  "cc",
+  "cpp",
+  "cxx",
+  "hpp",
+  "cs",
+  "rb",
+  "php",
+  "swift",
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "ps1",
+  "bat",
+  "cmd",
+  "sql",
+  "graphql",
+  "gql",
+  "proto",
+  "prisma",
+  "vue",
+  "svelte",
+  "astro",
+  "lua",
+  "zig",
+  "dart",
+  "ex",
+  "exs",
+  "erl",
+  "hs",
+  "ml",
+  "mli",
+  "tex",
+  "csv",
+  "tsv",
+  "lock",
+  "diff",
+  "patch",
+  "wasm",
+  "nix",
+  "tf",
+  "tfvars",
+  "hcl",
+  "gradle",
+  "cmake",
+  "plist",
+  "pdf",
+  "png",
+  "jpg",
+  "jpeg",
+  "webp",
+  "gif",
+  "ico",
+]);
+
+const KNOWN_EXTENSIONLESS_FILENAMES = new Set([
+  "makefile",
+  "dockerfile",
+  "containerfile",
+  "procfile",
+  "justfile",
+  "brewfile",
+  "gemfile",
+  "rakefile",
+  "vagrantfile",
+  "jenkinsfile",
+  "license",
+  "licence",
+  "changelog",
+  "contributing",
+  "readme",
+  "codeowners",
+  "authors",
+  "notice",
+]);
+
+const KNOWN_DOTFILES = new Set([
+  ".gitignore",
+  ".gitattributes",
+  ".gitmodules",
+  ".npmrc",
+  ".nvmrc",
+  ".node-version",
+  ".python-version",
+  ".ruby-version",
+  ".tool-versions",
+  ".editorconfig",
+  ".prettierrc",
+  ".prettierignore",
+  ".eslintrc",
+  ".eslintignore",
+  ".dockerignore",
+  ".env",
+  ".env.local",
+  ".env.example",
+  ".env.development",
+  ".env.production",
+  ".env.test",
+]);
+
+const JS_BUILTIN_STEMS = new Set([
+  "console",
+  "process",
+  "window",
+  "document",
+  "global",
+  "globalthis",
+  "math",
+  "object",
+  "array",
+  "string",
+  "number",
+  "boolean",
+  "promise",
+  "json",
+  "date",
+  "regexp",
+  "error",
+  "buffer",
+  "symbol",
+  "reflect",
+  "proxy",
+  "intl",
+  "url",
+  "map",
+  "set",
+  "weakmap",
+  "weakset",
+]);
+
+function safeDecodePercent(raw: string): string {
+  if (!raw.includes("%")) return raw;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw.replace(/%[0-9A-Fa-f]{2}/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq;
+      }
+    });
+  }
+}
+
+function decodeFileUrlToPath(raw: string): string | null {
+  if (!/^file:/i.test(raw)) return null;
+  let rest = raw.slice(5);
+  if (rest.startsWith("//")) {
+    rest = rest.slice(2);
+    const slashIdx = rest.indexOf("/");
+    if (slashIdx < 0) return null;
+    const host = rest.slice(0, slashIdx);
+    const pathPart = safeDecodePercent(rest.slice(slashIdx));
+    if (!host || host.toLowerCase() === "localhost") {
+      if (/^\/[A-Za-z]:\//.test(pathPart)) {
+        return pathPart.slice(1);
+      }
+      return pathPart;
+    }
+    // Non-standard `file://C:/path` emitted by some tools
+    if (/^[A-Za-z]:$/.test(host)) {
+      return `${host}${pathPart}`;
+    }
+    return `//${host}${pathPart}`;
+  }
+  const pathPart = safeDecodePercent(rest);
+  if (/^\/[A-Za-z]:\//.test(pathPart)) {
+    return pathPart.slice(1);
+  }
+  return pathPart.startsWith("/") ? pathPart : null;
+}
+
+function normalizeLineRange(
+  rawStart: number,
+  rawEnd?: number,
+): { startLine?: number; endLine?: number } {
+  if (!Number.isInteger(rawStart) || rawStart < 1) return {};
+  if (rawEnd !== undefined && Number.isInteger(rawEnd) && rawEnd >= 1) {
+    if (rawEnd === rawStart) return { startLine: rawStart };
+    return rawEnd > rawStart
+      ? { startLine: rawStart, endLine: rawEnd }
+      : { startLine: rawEnd, endLine: rawStart };
+  }
+  return { startLine: rawStart };
+}
+
+function splitPathAndLineSuffix(
+  input: string,
+  allowNonLineHash: boolean,
+): { pathPart: string; startLine?: number; endLine?: number } {
+  let working = input;
+  let startLine: number | undefined;
+  let endLine: number | undefined;
+
+  const hashIdx = working.indexOf("#");
+  if (hashIdx >= 0) {
+    const hashPart = working.slice(hashIdx);
+    const lineMatch = HASH_LINE_RANGE_RE.exec(hashPart);
+    if (lineMatch) {
+      const range = normalizeLineRange(
+        Number.parseInt(lineMatch[1]!, 10),
+        lineMatch[2] ? Number.parseInt(lineMatch[2], 10) : undefined,
+      );
+      startLine = range.startLine;
+      endLine = range.endLine;
+      working = working.slice(0, hashIdx);
+    } else if (allowNonLineHash) {
+      working = working.slice(0, hashIdx);
+    }
+  }
+
+  if (startLine === undefined) {
+    const colonMatch = COLON_LINE_RANGE_RE.exec(working);
+    if (colonMatch) {
+      const candidatePath = working.slice(0, colonMatch.index);
+      // Do not consume Windows drive letter alone (e.g. `C:10`)
+      if (candidatePath.length > 0 && !/^[A-Za-z]$/.test(candidatePath)) {
+        const parsedStart = Number.parseInt(colonMatch[1]!, 10);
+        const parsedEnd = colonMatch[2]
+          ? Number.parseInt(colonMatch[2], 10)
+          : colonMatch[4]
+            ? Number.parseInt(colonMatch[4], 10)
+            : undefined;
+        const range = normalizeLineRange(parsedStart, parsedEnd);
+        if (range.startLine !== undefined) {
+          startLine = range.startLine;
+          endLine = range.endLine;
+          working = candidatePath;
+        }
+      }
+    }
+  }
+
+  return {
+    pathPart: working,
+    ...(startLine !== undefined ? { startLine } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+  };
+}
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * Parse a Markdown link `href` into a local/workspace file reference with optional
+ * line range (`#L10`, `#L10-L20`, `#L10-20`, `:10`, `:10-20`, `:10:5`).
+ *
+ * Returns `null` for non-file URLs (`http://`, `https://`, `mailto:`, `#anchor`,
+ * `javascript:`, `data:`, etc.).
+ */
+export function parseFileReferenceHref(
+  href: string,
+): ParsedFileReference | null {
+  if (typeof href !== "string") return null;
+  const trimmed = href.trim();
+  if (!trimmed || hasControlChars(trimmed)) return null;
+  if (trimmed.startsWith("#") || trimmed.startsWith("?")) return null;
+
+  // Strip ASCII whitespace/control before protocol check so obfuscated schemes cannot bypass.
+  const schemeProbe = trimmed.replace(/[\u0000-\u0020]+/g, "");
+  if (NON_FILE_SCHEME_RE.test(schemeProbe)) return null;
+  if (
+    GENERIC_PROTOCOL_SLASHES_RE.test(schemeProbe) &&
+    !/^file:\/\//i.test(schemeProbe)
+  ) {
+    return null;
+  }
+
+  const { pathPart, startLine, endLine } = splitPathAndLineSuffix(
+    trimmed,
+    true,
+  );
+  if (!pathPart) return null;
+
+  let rawPath: string;
+  if (/^file:/i.test(pathPart)) {
+    const decoded = decodeFileUrlToPath(pathPart);
+    if (!decoded) return null;
+    // Handle `file:///path/file.ts:42` where `:42` may remain after URL decoding
+    const nested = splitPathAndLineSuffix(decoded, false);
+    rawPath = nested.pathPart;
+    if (startLine === undefined && nested.startLine !== undefined) {
+      return {
+        rawPath,
+        startLine: nested.startLine,
+        ...(nested.endLine !== undefined ? { endLine: nested.endLine } : {}),
+      };
+    }
+  } else {
+    // Reject arbitrary `scheme:opaque` URIs that aren't Windows drive paths
+    const colonIdx = pathPart.indexOf(":");
+    if (colonIdx >= 0 && !WINDOWS_DRIVE_RE.test(pathPart)) {
+      return null;
+    }
+    rawPath = safeDecodePercent(pathPart);
+  }
+
+  if (!rawPath || hasControlChars(rawPath)) return null;
+  if (rawPath === "." || rawPath === "..") return null;
+  if (rawPath.endsWith("/") || rawPath.endsWith("\\")) return null;
+
+  return {
+    rawPath,
+    ...(startLine !== undefined ? { startLine } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+  };
+}
+
+function isValidInlineFileBasename(
+  basename: string,
+  hasDirSeparator: boolean,
+): boolean {
+  if (!basename || basename === "." || basename === "..") return false;
+  const lower = basename.toLowerCase();
+  if (KNOWN_EXTENSIONLESS_FILENAMES.has(lower)) return true;
+  if (KNOWN_DOTFILES.has(lower)) return true;
+
+  const dotIdx = basename.lastIndexOf(".");
+  if (dotIdx <= 0 || dotIdx === basename.length - 1) return false;
+
+  const stem = basename.slice(0, dotIdx);
+  const ext = basename.slice(dotIdx + 1);
+  // Extension must be 1..12 alphanumeric chars and include at least one letter (rejects `1.2.3`, `127.0.0.1`)
+  if (!/^[A-Za-z0-9]{1,12}$/.test(ext) || !/[A-Za-z]/.test(ext)) return false;
+
+  if (hasDirSeparator) {
+    return true;
+  }
+
+  // Bare filename (no slash): require well-known file extension and avoid JS global property access
+  if (stem.startsWith("-")) return false;
+  if (/^\d+(?:\.\d+)*$/.test(stem)) return false;
+  if (JS_BUILTIN_STEMS.has(stem.toLowerCase())) return false;
+  return BARE_FILE_EXTENSIONS.has(ext.toLowerCase());
+}
+
+/**
+ * Conservative detector for inline-code file citations such as:
+ * `` `src/foo/bar.ts` ``, `` `apps/desktop/renderer/App.tsx:42` ``,
+ * `` `package.json` ``, `` `/abs/path/file.ts#L10-L20` ``.
+ *
+ * Avoids false positives on plain words, numbers, CLI flags (`--foo`),
+ * shell commands with spaces, URLs, version strings (`1.2.3`), and JS
+ * property accesses (`el.scrollTop`, `console.log`, `process.env`).
+ */
+export function parseInlineCodeFileRef(
+  text: string,
+): ParsedFileReference | null {
+  if (typeof text !== "string") return null;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 320) return null;
+  // Reject whitespace, control chars, shell/code operators, quotes, brackets
+  if (/[\s"'`<>|&;$=*?!()[\]{}]/.test(trimmed)) return null;
+  if (trimmed.startsWith("-") || trimmed.startsWith("#")) return null;
+  if (trimmed.startsWith("//")) return null;
+
+  const schemeProbe = trimmed;
+  if (NON_FILE_SCHEME_RE.test(schemeProbe)) return null;
+  if (
+    GENERIC_PROTOCOL_SLASHES_RE.test(schemeProbe) &&
+    !/^file:\/\//i.test(schemeProbe)
+  ) {
+    return null;
+  }
+
+  const { pathPart, startLine, endLine } = splitPathAndLineSuffix(
+    trimmed,
+    false,
+  );
+  if (!pathPart || pathPart.includes("#")) return null;
+
+  let rawPath: string;
+  if (/^file:/i.test(pathPart)) {
+    const decoded = decodeFileUrlToPath(pathPart);
+    if (!decoded) return null;
+    rawPath = decoded;
+  } else {
+    const colonIdx = pathPart.indexOf(":");
+    if (colonIdx >= 0 && !WINDOWS_DRIVE_RE.test(pathPart)) {
+      return null;
+    }
+    rawPath = pathPart;
+  }
+
+  if (!rawPath || rawPath === "." || rawPath === "..") return null;
+  if (rawPath.endsWith("/") || rawPath.endsWith("\\")) return null;
+
+  const normalized = rawPath.replace(/\\/g, "/");
+  const hasDirSeparator = normalized.includes("/");
+  const lastSlash = normalized.lastIndexOf("/");
+  const basename = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
+
+  if (!isValidInlineFileBasename(basename, hasDirSeparator)) {
+    // Allow explicit `file://` URLs with a non-empty basename even without extension
+    if (!/^file:/i.test(trimmed)) return null;
+  }
+
+  // Reject single-segment relative paths with invalid characters like `foo@bar.ts` (email-like)
+  if (!hasDirSeparator && rawPath.includes("@")) return null;
+
+  return {
+    rawPath,
+    ...(startLine !== undefined ? { startLine } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+  };
+}
+
+function isAbsoluteFilePath(p: string): boolean {
+  return p.startsWith("/") || WINDOWS_DRIVE_RE.test(p);
+}
+
+function collapsePathSegments(rawPath: string): {
+  root: string;
+  segments: string[];
+  isAbsolute: boolean;
+} {
+  const slashed = rawPath.replace(/\\/g, "/");
+  let root = "";
+  let rest = slashed;
+  let isAbsolute = false;
+
+  const winMatch = /^([A-Za-z]:)\/(.*)$/.exec(slashed);
+  if (winMatch) {
+    root = `${winMatch[1]!}/`;
+    rest = winMatch[2]!;
+    isAbsolute = true;
+  } else if (/^\/\/[^/]+\/[^/]+/.test(slashed)) {
+    const uncMatch = /^(\/\/[^/]+\/[^/]+)(?:\/(.*))?$/.exec(slashed);
+    root = `${uncMatch![1]!}/`;
+    rest = uncMatch![2] ?? "";
+    isAbsolute = true;
+  } else if (slashed.startsWith("/")) {
+    root = "/";
+    rest = slashed.slice(1);
+    isAbsolute = true;
+  }
+
+  const out: string[] = [];
+  for (const part of rest.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (out.length > 0 && out[out.length - 1] !== "..") {
+        out.pop();
+      } else if (!isAbsolute) {
+        out.push("..");
+      }
+    } else {
+      out.push(part);
+    }
+  }
+
+  return { root, segments: out, isAbsolute };
+}
+
+function formatCollapsedPath(parsed: {
+  root: string;
+  segments: string[];
+  isAbsolute: boolean;
+}): string {
+  if (!parsed.isAbsolute) {
+    return parsed.segments.join("/");
+  }
+  if (parsed.segments.length === 0) return parsed.root;
+  return `${parsed.root}${parsed.segments.join("/")}`;
+}
+
+/**
+ * Resolve a file reference path against an optional workspace root (`workspaceCwd`).
+ * - Decodes `file://` URLs and normalizes slashes & `.` / `..` segments.
+ * - Maps paths inside `workspaceCwd` to workspace-relative POSIX paths (for `FilesView`).
+ * - Returns `{ kind: "external", localPath }` for absolute paths or `../` traversals outside `workspaceCwd`.
+ */
+export function resolveFileRefForWorkspace(
+  rawPath: string,
+  workspaceCwd?: string,
+): ResolvedWorkspaceFileRef {
+  let working = rawPath.trim();
+  if (/^file:/i.test(working)) {
+    const decoded = decodeFileUrlToPath(working);
+    if (decoded) working = decoded;
+  } else if (working.includes("%")) {
+    working = safeDecodePercent(working);
+  }
+
+  const trimmedCwd = workspaceCwd?.trim() ?? "";
+
+  if (/^~[/\\]/.test(working)) {
+    return { kind: "external", localPath: working };
+  }
+
+  if (isAbsoluteFilePath(working)) {
+    const collapsedAbs = formatCollapsedPath(collapsePathSegments(working));
+    if (trimmedCwd) {
+      const cwdNorm = formatCollapsedPath(collapsePathSegments(trimmedCwd));
+      const cwdKey = workspacePathKey(cwdNorm);
+      const absKey = workspacePathKey(collapsedAbs);
+      const prefix = cwdKey.endsWith("/") ? cwdKey : `${cwdKey}/`;
+      if (cwdKey && absKey.startsWith(prefix)) {
+        const sliceStart = cwdNorm.endsWith("/")
+          ? cwdNorm.length
+          : cwdNorm.length + 1;
+        const relativePath = collapsedAbs.slice(sliceStart);
+        if (relativePath) {
+          return { kind: "workspace", relativePath };
+        }
+      }
+    }
+    return { kind: "external", localPath: collapsedAbs };
+  }
+
+  // Relative path
+  if (trimmedCwd) {
+    const cwdSlashed = trimmedCwd.replace(/\\/g, "/").replace(/\/+$/, "");
+    const joined = `${cwdSlashed}/${working.replace(/\\/g, "/")}`;
+    const collapsedAbs = formatCollapsedPath(collapsePathSegments(joined));
+    const cwdNorm = formatCollapsedPath(collapsePathSegments(trimmedCwd));
+    const cwdKey = workspacePathKey(cwdNorm);
+    const absKey = workspacePathKey(collapsedAbs);
+    const prefix = cwdKey.endsWith("/") ? cwdKey : `${cwdKey}/`;
+    if (cwdKey && absKey.startsWith(prefix)) {
+      const sliceStart = cwdNorm.endsWith("/")
+        ? cwdNorm.length
+        : cwdNorm.length + 1;
+      const relativePath = collapsedAbs.slice(sliceStart);
+      if (relativePath) {
+        return { kind: "workspace", relativePath };
+      }
+    }
+    return { kind: "external", localPath: collapsedAbs };
+  }
+
+  const collapsedRel = collapsePathSegments(working);
+  const relStr = formatCollapsedPath(collapsedRel);
+  if (collapsedRel.segments[0] === "..") {
+    return { kind: "external", localPath: relStr };
+  }
+  return { kind: "workspace", relativePath: relStr };
+}
+
+/**
+ * Given a file name or path and a list of workspace-relative POSIX file paths,
+ * return the exact workspace path match or the unique basename match (or null).
+ */
+export function resolveUniqueWorkspaceFilePath(
+  nameOrPath: string,
+  workspaceFiles: readonly string[],
+): string | null {
+  const trimmed = nameOrPath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!trimmed || workspaceFiles.length === 0) return null;
+  if (workspaceFiles.includes(trimmed)) return trimmed;
+  if (trimmed.includes("/")) return null;
+  let match: string | null = null;
+  for (const wf of workspaceFiles) {
+    const idx = wf.lastIndexOf("/");
+    const base = idx >= 0 ? wf.slice(idx + 1) : wf;
+    if (base === trimmed) {
+      if (match !== null) return null; // ambiguous
+      match = wf;
+    }
+  }
+  return match;
+}

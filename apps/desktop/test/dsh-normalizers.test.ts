@@ -28,9 +28,11 @@ const { formatUserError } =
 const { extractSessionError, extractTurnEndError, normalizeChatHistory } =
   await import("../renderer/bridge/dsh-event-normalizers.ts");
 const {
+  diffRevisionKey,
   normalizeConfigurableProviders,
   normalizeSessions,
   normalizeSettingsDescribe,
+  normalizeWorkspaceDiff,
   normalizeWorkspaces,
 } = await import("../renderer/bridge/dsh-normalizers.ts");
 const { applyProjectionsToTelemetry, formatTokenCount } =
@@ -1020,4 +1022,563 @@ test("normalizeSessions falls back to 新会话 instead of directory basename wh
   assert.equal(sessions[0]?.title, "新会话");
   assert.equal(sessions[0]?.project, "metis");
   assert.equal(sessions[1]?.title, "排查构建失败");
+});
+
+test("normalizeChatHistory stamps startedAt from open turn/start, applySessionSnapshot seeds turn start, and completed assistant is never reused by a new turn chunk", () => {
+  const openRecords = [
+    { seq: 1, type: "turn/start", time: 1_700_000_001_000 },
+    {
+      seq: 2,
+      type: "user/message",
+      time: 1_700_000_001_000,
+      data: { content: [{ type: "text", text: "analyze repo" }] },
+    },
+    {
+      seq: 3,
+      type: "assistant/message",
+      time: 1_700_000_002_500,
+      data: { message: { content: [{ type: "text", text: "working..." }] } },
+    },
+  ];
+  const openHistory = normalizeChatHistory(
+    { records: openRecords },
+    undefined,
+    { isRunning: true },
+  );
+  assert.equal(openHistory.length, 2);
+  assert.equal(openHistory[1]?.startedAt, 1_700_000_001_000);
+  assert.equal(openHistory[1]?.elapsedMs, undefined);
+
+  const state = buildInitialLiveSnapshot();
+  state.activeSessionId = "s-open";
+  state.sessions = [
+    {
+      id: "s-open",
+      title: "Open Turn",
+      hostId: "local",
+      hostName: "local",
+      isRemote: false,
+      project: "metis",
+      cwd: "/repo/metis",
+      branch: "main",
+      status: "running",
+      unread: false,
+      pinned: false,
+      archived: false,
+      updatedLabel: "刚刚",
+      telemetry: {
+        hostName: "local",
+        branch: "main",
+        mcpConnected: 0,
+        backgroundJobs: 1,
+        tokPerSec: 0,
+        cacheHitPct: 0,
+        contextPct: 0,
+        contextTokens: "",
+      },
+    },
+  ];
+
+  applyElectronStreamBatch(
+    {
+      seq: 1,
+      flushedAt: 1_700_000_003_000,
+      events: [
+        {
+          type: "session.snapshot",
+          nodeId: "local",
+          sessionId: "s-open",
+          timestamp: 1_700_000_003_000,
+          payload: { running: true, records: openRecords },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(
+    state.messagesBySession["s-open"]?.[1]?.startedAt,
+    1_700_000_001_000,
+  );
+
+  // Subsequent turn/end computes real elapsedMs from the seeded open turn/start
+  applyElectronStreamBatch(
+    {
+      seq: 2,
+      flushedAt: 1_700_000_006_000,
+      events: [
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-open",
+          timestamp: 1_700_000_006_000,
+          payload: { type: "turn/end", time: 1_700_000_006_000 },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  const completedMsg = state.messagesBySession["s-open"]?.[1];
+  assert.equal(completedMsg?.elapsedMs, 5000);
+  assert.equal(completedMsg?.streaming, false);
+
+  // A new streaming chunk after completion must create a fresh assistant message, never reusing the completed one
+  applyElectronStreamBatch(
+    {
+      seq: 3,
+      flushedAt: 1_700_000_009_000,
+      events: [
+        {
+          type: "conversation.delta",
+          nodeId: "local",
+          sessionId: "s-open",
+          timestamp: 1_700_000_009_000,
+          payload: { type: "text-delta", delta: "Next turn reply" },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  const msgsAfter = state.messagesBySession["s-open"] ?? [];
+  assert.equal(msgsAfter.length, 3);
+  assert.equal(msgsAfter[1]?.elapsedMs, 5000);
+  assert.equal(msgsAfter[1]?.streaming, false);
+  assert.equal(msgsAfter[2]?.content, "Next turn reply");
+  assert.equal(msgsAfter[2]?.streaming, true);
+});
+
+test("DSH workspace/changes subagent rollup attaches to parent turnChanges, respects turn boundaries, preserves snapshot metadata, and bumps diffRevisionByCwd", () => {
+  const state = buildInitialLiveSnapshot();
+  state.activeSessionId = "s-parent";
+  const baseTelemetry = {
+    hostName: "local",
+    branch: "main",
+    mcpConnected: 0,
+    backgroundJobs: 0,
+    tokPerSec: 0,
+    cacheHitPct: 0,
+    contextPct: 0,
+    contextTokens: "",
+  };
+  state.sessions = [
+    {
+      id: "s-parent",
+      title: "Parent",
+      hostId: "local",
+      hostName: "local",
+      isRemote: false,
+      project: "metis",
+      cwd: "/repo/metis",
+      branch: "main",
+      status: "idle",
+      unread: false,
+      pinned: false,
+      archived: false,
+      updatedLabel: "刚刚",
+      telemetry: { ...baseTelemetry },
+    },
+    {
+      id: "s-child-1",
+      title: "Worker A",
+      hostId: "local",
+      hostName: "local",
+      isRemote: false,
+      project: "metis",
+      cwd: "/repo/metis-wt-1",
+      branch: "feat/a",
+      status: "running",
+      unread: false,
+      pinned: false,
+      archived: false,
+      updatedLabel: "刚刚",
+      origin: "subagent",
+      parentSessionId: "s-parent",
+      subagentLabel: "Worker A",
+      telemetry: { ...baseTelemetry },
+    },
+    {
+      id: "s-child-2",
+      title: "Worker B",
+      hostId: "local",
+      hostName: "local",
+      isRemote: false,
+      project: "metis",
+      cwd: "/repo/metis",
+      branch: "main",
+      status: "running",
+      unread: false,
+      pinned: false,
+      archived: false,
+      updatedLabel: "刚刚",
+      origin: "subagent",
+      parentSessionId: "s-parent",
+      subagentLabel: "Worker B",
+      telemetry: { ...baseTelemetry },
+    },
+  ];
+  state.messagesBySession["s-parent"] = [
+    { id: "u1", seq: 1, role: "user", content: "turn 1", timestamp: "10:00" },
+    { id: "a1", seq: 2, role: "assistant", content: "working", timestamp: "10:00" },
+  ];
+
+  // 1. Parent emits its own workspace/changes for turn 1
+  applyElectronStreamBatch(
+    {
+      seq: 1,
+      flushedAt: 1000,
+      events: [
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-parent",
+          timestamp: 1000,
+          payload: { seq: 10, type: "workspace/changes", data: { turn: 1 } },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.deepEqual(state.sessions[0]?.turnChanges, [{ seq: 10, turn: 1 }]);
+  const parentKey = diffRevisionKey("local", "/repo/metis");
+  const child1Key = diffRevisionKey("local", "/repo/metis-wt-1");
+  const revAfterParent = state.diffRevisionByCwd?.[parentKey] ?? 0;
+  assert.ok(revAfterParent >= 1);
+
+  // 2. Async subagent emits workspace/changes while parent is idle (before Turn 2 starts)
+  applyElectronStreamBatch(
+    {
+      seq: 2,
+      flushedAt: 2000,
+      events: [
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-child-1",
+          timestamp: 2000,
+          payload: { seq: 5, type: "workspace/changes", data: { turn: 1 } },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.sessions[0]?.turnChanges?.length, 1);
+  assert.equal(state.sessions[0]?.turnChanges?.[0]?.seq, 10);
+  assert.equal(state.sessions[0]?.turnChanges?.[0]?.revision, 1);
+  assert.deepEqual(state.sessions[0]?.turnChanges?.[0]?.subagentTurns, [
+    {
+      sessionId: "s-child-1",
+      seq: 5,
+      label: "Worker A",
+      cwd: "/repo/metis-wt-1",
+    },
+  ]);
+  assert.ok((state.diffRevisionByCwd?.[child1Key] ?? 0) >= 1);
+  assert.ok((state.diffRevisionByCwd?.[parentKey] ?? 0) > revAfterParent);
+
+  // 3. Parent snapshot re-hydration preserves rolled-up subagentTurns and revision
+  applyElectronStreamBatch(
+    {
+      seq: 3,
+      flushedAt: 2500,
+      events: [
+        {
+          type: "session.snapshot",
+          nodeId: "local",
+          sessionId: "s-parent",
+          timestamp: 2500,
+          payload: {
+            running: false,
+            records: [
+              { seq: 10, type: "workspace/changes", data: { turn: 1 } },
+            ],
+          },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.sessions[0]?.turnChanges?.[0]?.subagentTurns?.length, 1);
+  assert.equal(state.sessions[0]?.turnChanges?.[0]?.revision, 1);
+
+  // 4. Parent starts Turn 2; new subagent change attaches to a new Turn 2 entry instead of mutating Turn 1
+  applyElectronStreamBatch(
+    {
+      seq: 4,
+      flushedAt: 3000,
+      events: [
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-parent",
+          timestamp: 3000,
+          payload: { type: "turn/start", time: 3000 },
+        },
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-child-2",
+          timestamp: 3500,
+          payload: { seq: 7, type: "workspace/changes", data: { turn: 1 } },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.sessions[0]?.turnChanges?.length, 2);
+  assert.equal(state.sessions[0]?.turnChanges?.[0]?.subagentTurns?.length, 1);
+  assert.equal(state.sessions[0]?.turnChanges?.[1]?.turn, 2);
+  assert.equal(state.sessions[0]?.turnChanges?.[1]?.seq, -2);
+  assert.equal(state.sessions[0]?.turnChanges?.[1]?.revision, 1);
+  assert.deepEqual(state.sessions[0]?.turnChanges?.[1]?.subagentTurns, [
+    {
+      sessionId: "s-child-2",
+      seq: 7,
+      label: "Worker B",
+      cwd: "/repo/metis",
+    },
+  ]);
+
+  // 5. Parent later emits its own Turn 2 workspace/changes -> upgrades synthetic entry in place & preserves subagentTurns
+  applyElectronStreamBatch(
+    {
+      seq: 5,
+      flushedAt: 4000,
+      events: [
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-parent",
+          timestamp: 4000,
+          payload: { seq: 25, type: "workspace/changes", data: { turn: 2 } },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.sessions[0]?.turnChanges?.length, 2);
+  assert.equal(state.sessions[0]?.turnChanges?.[1]?.seq, 25);
+  assert.equal(state.sessions[0]?.turnChanges?.[1]?.revision, 2);
+  assert.equal(state.sessions[0]?.turnChanges?.[1]?.subagentTurns?.length, 1);
+
+  // 6. Child snapshot re-hydration is idempotent (no duplicate subagent ref)
+  applyElectronStreamBatch(
+    {
+      seq: 6,
+      flushedAt: 4500,
+      events: [
+        {
+          type: "session.snapshot",
+          nodeId: "local",
+          sessionId: "s-child-2",
+          timestamp: 4500,
+          payload: {
+            running: false,
+            records: [
+              { seq: 7, type: "workspace/changes", data: { turn: 1 } },
+            ],
+          },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.sessions[0]?.turnChanges?.[1]?.subagentTurns?.length, 1);
+});
+
+test("normalizeWorkspaceDiff preserves fingerprint, fingerprintOnly, and subagent attribution fields", () => {
+  const fp = normalizeWorkspaceDiff({
+    scope: "working-tree",
+    isGitRepo: true,
+    fingerprint: "sha256:abc123",
+    fingerprintOnly: true,
+    files: [],
+  });
+  assert.equal(fp.fingerprint, "sha256:abc123");
+  assert.equal(fp.fingerprintOnly, true);
+  assert.deepEqual(fp.files, []);
+
+  const mergedTurn = normalizeWorkspaceDiff({
+    scope: "turn",
+    turnSeq: 12,
+    turn: 1,
+    files: [
+      {
+        path: "src/worker.ts",
+        status: "modified",
+        added: 4,
+        removed: 1,
+        fileIndex: 1,
+        hunksLoaded: false,
+        entryKey: "s-child-1:5:0:src/worker.ts",
+        sourceSessionId: "s-child-1",
+        sourceLabel: "Worker A",
+        sourceCwd: "/repo/wt-1",
+        sourceTurnSeq: 5,
+        sourceFileIndex: 0,
+        isolatedCwd: true,
+      },
+    ],
+  });
+  const file = mergedTurn.files[0];
+  assert.equal(file?.entryKey, "s-child-1:5:0:src/worker.ts");
+  assert.equal(file?.sourceSessionId, "s-child-1");
+  assert.equal(file?.sourceLabel, "Worker A");
+  assert.equal(file?.sourceCwd, "/repo/wt-1");
+  assert.equal(file?.sourceTurnSeq, 5);
+  assert.equal(file?.sourceFileIndex, 0);
+  assert.equal(file?.isolatedCwd, true);
+});
+
+test("electron-stream marks non-active sessions unread on live completion and bumps diffRevisionByCwd only on file-modifying tools", () => {
+  const state = buildInitialLiveSnapshot();
+  state.activeSessionId = "s-active";
+  const makeSess = (id: string, status: "running" | "idle") => ({
+    id,
+    title: id,
+    hostId: "local",
+    hostName: "local",
+    isRemote: false,
+    project: "metis",
+    cwd: "/repo/metis",
+    branch: "main",
+    status,
+    unread: false,
+    pinned: false,
+    archived: false,
+    updatedLabel: "刚刚",
+    updatedAtMs: 1000,
+    telemetry: {
+      hostName: "local",
+      branch: "main",
+      mcpConnected: 0,
+      backgroundJobs: status === "running" ? 1 : 0,
+      tokPerSec: 0,
+      cacheHitPct: 0,
+      contextPct: 0,
+      contextTokens: "",
+    },
+  });
+  state.sessions = [
+    makeSess("s-active", "running"),
+    makeSess("s-bg", "running"),
+    makeSess("s-bg-snap", "idle"),
+  ];
+  const revKey = diffRevisionKey("local", "/repo/metis");
+
+  // Read-only tool_result does not bump diffRevisionByCwd
+  applyElectronStreamBatch(
+    {
+      seq: 1,
+      flushedAt: 2000,
+      events: [
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-active",
+          timestamp: 2000,
+          payload: {
+            type: "tool/result",
+            data: { toolName: "read_file", toolCallId: "t-1", content: "ok" },
+          },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.diffRevisionByCwd?.[revKey] ?? 0, 0);
+
+  // File-modifying tool_result bumps diffRevisionByCwd
+  applyElectronStreamBatch(
+    {
+      seq: 2,
+      flushedAt: 2100,
+      events: [
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-active",
+          timestamp: 2100,
+          payload: {
+            type: "tool/result",
+            data: { toolName: "edit_file", toolCallId: "t-2", content: "ok" },
+          },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.diffRevisionByCwd?.[revKey], 1);
+
+  // Active session turn/end does NOT mark unread, does bump diffRevision
+  applyElectronStreamBatch(
+    {
+      seq: 3,
+      flushedAt: 3000,
+      events: [
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-active",
+          timestamp: 3000,
+          payload: { type: "turn/end", time: 3000 },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.sessions[0]?.unread, false);
+  assert.equal(state.diffRevisionByCwd?.[revKey], 2);
+
+  // Background session turn/end DOES mark unread and updates updatedAtMs
+  applyElectronStreamBatch(
+    {
+      seq: 4,
+      flushedAt: 4000,
+      events: [
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-bg",
+          timestamp: 4000,
+          payload: { type: "turn/end", time: 4000 },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.sessions[1]?.unread, true);
+  assert.equal(state.sessions[1]?.updatedAtMs, 4000);
+  assert.equal(state.diffRevisionByCwd?.[revKey], 3);
+
+  // Initial snapshot hydration for background idle session must NOT mark unread
+  applyElectronStreamBatch(
+    {
+      seq: 5,
+      flushedAt: 5000,
+      events: [
+        {
+          type: "session.snapshot",
+          nodeId: "local",
+          sessionId: "s-bg-snap",
+          timestamp: 5000,
+          payload: { running: false, records: [] },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.sessions[2]?.unread, false);
 });

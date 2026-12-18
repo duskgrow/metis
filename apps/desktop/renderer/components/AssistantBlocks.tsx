@@ -10,6 +10,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { formatTokenCount } from "../bridge/dsh-telemetry";
+import type { ParsedFileReference } from "../bridge/path-utils";
 import type {
   AssistantBlock,
   MessageItem,
@@ -667,9 +668,11 @@ function deriveBlocks(msg: MessageItem): AssistantBlock[] {
 export function AssistantBlocks({
   msg,
   density,
+  onOpenFile,
 }: {
   msg: MessageItem;
   density: ReadingDensity;
+  onOpenFile?: (target: ParsedFileReference) => void;
 }) {
   const [openTraceRuns, setOpenTraceRuns] = useState<Record<number, boolean>>(
     {},
@@ -687,7 +690,13 @@ export function AssistantBlocks({
     while (i < blocks.length) {
       const block = blocks[i]!;
       if (block.kind === "text") {
-        nodes.push(<MarkdownBody key={`m-${i}`} content={block.text} />);
+        nodes.push(
+          <MarkdownBody
+            key={`m-${i}`}
+            content={block.text}
+            onOpenFile={onOpenFile}
+          />,
+        );
         i += 1;
         continue;
       }
@@ -746,7 +755,13 @@ export function AssistantBlocks({
             />
           );
         }
-        return <MarkdownBody key={`m-${idx}`} content={block.text} />;
+        return (
+          <MarkdownBody
+            key={`m-${idx}`}
+            content={block.text}
+            onOpenFile={onOpenFile}
+          />
+        );
       })}
     </>
   );

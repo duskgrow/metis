@@ -4,6 +4,7 @@ import {
 } from "@metis/dsh-adapter";
 import type {
   IpcResult,
+  WorkspaceDiffSubagentTurnRef,
   WorkspaceGitStatusResult,
   WorkspaceGitWorktreesResult,
   WorkspacePathsCheckResult,
@@ -290,7 +291,12 @@ export interface FetchWorkspaceDiffOptions {
   readonly oldPathFilter?: string;
   readonly mode?: "working-tree" | "turn";
   readonly summaryOnly?: boolean;
+  readonly fingerprintOnly?: boolean;
   readonly fileIndex?: number;
+  readonly subagentTurns?: readonly WorkspaceDiffSubagentTurnRef[];
+  readonly sourceSessionId?: string;
+  readonly sourceTurnSeq?: number;
+  readonly sourceFileIndex?: number;
 }
 
 const EMPTY_WORKING_TREE_DIFF = {
@@ -434,138 +440,570 @@ export async function resolveWorkspaceCwd(
 
 const TURN_DIFF_CONCURRENCY = 6;
 
+function buildTurnQueryBase(sessionId: string, seq: number): string {
+  return `sessionId=${encodeURIComponent(sessionId)}&seq=${encodeURIComponent(String(seq))}`;
+}
+
+function normalizeCwdForCompare(cwd: string | undefined): string | undefined {
+  if (!cwd) return undefined;
+  const trimmed = cwd.trim().replaceAll("\\", "/").replace(/\/+$/u, "");
+  return trimmed || undefined;
+}
+
+function normalizeSubagentTurnRefs(
+  refs: readonly WorkspaceDiffSubagentTurnRef[] | undefined,
+  parentSessionId: string,
+  parentSeq: number,
+): WorkspaceDiffSubagentTurnRef[] {
+  if (!Array.isArray(refs) || refs.length === 0) return [];
+  const seen = new Set<string>();
+  const out: WorkspaceDiffSubagentTurnRef[] = [];
+  for (const ref of refs) {
+    if (!ref || typeof ref.sessionId !== "string") continue;
+    const childSessionId = ref.sessionId.trim();
+    if (!childSessionId || !Number.isInteger(ref.seq) || ref.seq < 0) continue;
+    if (childSessionId === parentSessionId && ref.seq === parentSeq) continue;
+    const key = `${childSessionId}:${String(ref.seq)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const label =
+      typeof ref.label === "string" && ref.label.trim().length > 0
+        ? ref.label.trim()
+        : undefined;
+    const cwd =
+      typeof ref.cwd === "string" && ref.cwd.trim().length > 0
+        ? ref.cwd.trim()
+        : undefined;
+    out.push({
+      sessionId: childSessionId,
+      seq: ref.seq,
+      ...(label ? { label } : {}),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+  return out;
+}
+
+interface MergedTurnFileTarget {
+  readonly mergedIndex: number;
+  readonly fetchSessionId: string;
+  readonly fetchTurnSeq: number;
+  readonly fetchFileIndex: number;
+  readonly sourceSessionId?: string;
+  readonly file: Record<string, unknown>;
+}
+
 async function fetchTurnFileDiff(
   handle: MetisNodeHandle,
   qBase: string,
-  index: number,
+  fetchIndex: number,
   file: Record<string, unknown>,
+  mergedFileIndex = fetchIndex,
 ): Promise<Record<string, unknown>> {
   let diff: unknown;
   try {
     diff = await handle.fetchJson(
-      `/api/changes.diff?${qBase}&index=${String(index)}`,
+      `/api/changes.diff?${qBase}&index=${String(fetchIndex)}`,
     );
   } catch (error) {
     if (!isHttp404(error)) throw error;
   }
   return diff !== undefined
-    ? { ...file, fileIndex: index, hunksLoaded: true, diff }
-    : { ...file, fileIndex: index, hunksLoaded: true };
+    ? { ...file, fileIndex: mergedFileIndex, hunksLoaded: true, diff }
+    : { ...file, fileIndex: mergedFileIndex, hunksLoaded: true };
+}
+
+function buildAttributedChildFile(
+  childFile: Record<string, unknown>,
+  child: {
+    readonly sessionId: string;
+    readonly seq: number;
+    readonly label?: string;
+    readonly cwd?: string;
+  },
+  childFileIndex: number,
+  isIsolatedCwd: boolean,
+): Record<string, unknown> {
+  const filePath =
+    strTrim(childFile, "path") ?? strTrim(childFile, "display") ?? "";
+  const entryKey = `${child.sessionId}:${String(child.seq)}:${String(childFileIndex)}:${filePath}`;
+  return {
+    ...childFile,
+    sourceSessionId: child.sessionId,
+    ...(child.label ? { sourceLabel: child.label } : {}),
+    ...(child.cwd ? { sourceCwd: child.cwd } : {}),
+    sourceTurnSeq: child.seq,
+    sourceFileIndex: childFileIndex,
+    entryKey,
+    ...(isIsolatedCwd ? { isolatedCwd: true } : {}),
+  };
 }
 
 export async function fetchWorkspaceDiff(
   handle: MetisNodeHandle,
   options: FetchWorkspaceDiffOptions = {},
 ): Promise<unknown> {
-  const { sessionId, seq, pathFilter, oldPathFilter, summaryOnly, fileIndex } =
-    options;
+  const {
+    sessionId,
+    seq,
+    pathFilter,
+    oldPathFilter,
+    summaryOnly,
+    fingerprintOnly,
+    fileIndex,
+    sourceSessionId,
+    sourceTurnSeq,
+    sourceFileIndex,
+  } = options;
   const mode = options.mode ?? "working-tree";
 
   if (mode === "turn" && sessionId && seq !== undefined) {
-    const qBase = `sessionId=${encodeURIComponent(sessionId)}&seq=${encodeURIComponent(String(seq))}`;
-    let summary: unknown;
-    try {
-      summary = await handle.fetchJson(`/api/changes.summary?${qBase}`);
-    } catch (error) {
-      if (isHttp404(error)) {
-        return { scope: "turn", turnSeq: seq, expired: true, files: [] };
+    const normalizedSubagentTurns = normalizeSubagentTurnRefs(
+      options.subagentTurns,
+      sessionId,
+      seq,
+    );
+
+    // Direct fast-path for fetching a single attributed subagent file diff
+    if (
+      !summaryOnly &&
+      sourceSessionId &&
+      sourceSessionId !== sessionId &&
+      sourceTurnSeq !== undefined &&
+      sourceFileIndex !== undefined
+    ) {
+      const childQBase = buildTurnQueryBase(sourceSessionId, sourceTurnSeq);
+      let childSummary: unknown;
+      try {
+        childSummary = await handle.fetchJson(
+          `/api/changes.summary?${childQBase}`,
+        );
+      } catch (error) {
+        if (isHttp404(error)) {
+          return { scope: "turn", turnSeq: seq, files: [] };
+        }
+        throw error;
       }
-      throw error;
-    }
-    if (!isRecord(summary) || !Array.isArray(summary.files)) {
-      return { scope: "turn", turnSeq: seq, expired: true, files: [] };
-    }
-
-    const envelopeBase = {
-      scope: "turn" as const,
-      turnSeq: seq,
-      turn: summary.turn,
-      total: summary.total,
-      added: summary.added,
-      deleted: summary.deleted,
-    };
-
-    if (summaryOnly) {
-      const files: unknown[] = [];
-      for (let index = 0; index < summary.files.length; index += 1) {
-        const file = summary.files[index];
-        if (!isRecord(file)) continue;
-        if (
-          pathFilter &&
-          file.path !== pathFilter &&
-          file.display !== pathFilter
-        )
-          continue;
-        files.push({ ...file, fileIndex: index, hunksLoaded: false });
+      if (!isRecord(childSummary) || !Array.isArray(childSummary.files)) {
+        return { scope: "turn", turnSeq: seq, files: [] };
       }
-      return { ...envelopeBase, files };
-    }
 
-    if (fileIndex !== undefined || pathFilter) {
-      let matchIndex: number | undefined;
-      let matchFile: Record<string, unknown> | undefined;
-
-      if (
-        fileIndex !== undefined &&
-        fileIndex >= 0 &&
-        fileIndex < summary.files.length
-      ) {
-        const candidate = summary.files[fileIndex];
+      let matchedIndex: number | undefined;
+      let matchedFile: Record<string, unknown> | undefined;
+      if (sourceFileIndex >= 0 && sourceFileIndex < childSummary.files.length) {
+        const candidate = childSummary.files[sourceFileIndex];
         if (
           isRecord(candidate) &&
           (!pathFilter ||
             candidate.path === pathFilter ||
             candidate.display === pathFilter)
         ) {
-          matchIndex = fileIndex;
-          matchFile = candidate;
+          matchedIndex = sourceFileIndex;
+          matchedFile = candidate;
         }
       }
-
-      if (matchFile === undefined && pathFilter) {
-        for (let index = 0; index < summary.files.length; index += 1) {
-          const candidate = summary.files[index];
+      if (matchedFile === undefined && pathFilter) {
+        for (let idx = 0; idx < childSummary.files.length; idx += 1) {
+          const candidate = childSummary.files[idx];
           if (!isRecord(candidate)) continue;
           if (
             candidate.path === pathFilter ||
             candidate.display === pathFilter
           ) {
-            matchIndex = index;
-            matchFile = candidate;
+            matchedIndex = idx;
+            matchedFile = candidate;
             break;
           }
         }
       }
-
-      if (matchFile === undefined || matchIndex === undefined) {
-        return { ...envelopeBase, files: [] };
+      if (matchedFile === undefined || matchedIndex === undefined) {
+        return { scope: "turn", turnSeq: seq, files: [] };
       }
 
+      const matchingRef = normalizedSubagentTurns.find(
+        (ref) => ref.sessionId === sourceSessionId && ref.seq === sourceTurnSeq,
+      );
+      const rawChildCwd = matchingRef?.cwd ?? strTrim(childSummary, "cwd");
+      const parentCwd = normalizeCwdForCompare(options.cwd);
+      const normalizedChildCwd = normalizeCwdForCompare(rawChildCwd);
+      const isIsolatedCwd = Boolean(
+        parentCwd && normalizedChildCwd && normalizedChildCwd !== parentCwd,
+      );
+      const attributed = buildAttributedChildFile(
+        matchedFile,
+        {
+          sessionId: sourceSessionId,
+          seq: sourceTurnSeq,
+          ...(matchingRef?.label ? { label: matchingRef.label } : {}),
+          ...(rawChildCwd ? { cwd: rawChildCwd } : {}),
+        },
+        matchedIndex,
+        isIsolatedCwd,
+      );
       const resolved = await fetchTurnFileDiff(
         handle,
-        qBase,
-        matchIndex,
-        matchFile,
+        childQBase,
+        matchedIndex,
+        attributed,
+        fileIndex ?? matchedIndex,
       );
-      return { ...envelopeBase, files: [resolved] };
+      return { scope: "turn", turnSeq: seq, files: [resolved] };
     }
 
-    const targets: Array<{ index: number; file: Record<string, unknown> }> = [];
-    for (let index = 0; index < summary.files.length; index += 1) {
-      const file = summary.files[index];
-      if (isRecord(file)) targets.push({ index, file });
+    const qBase = buildTurnQueryBase(sessionId, seq);
+    if (normalizedSubagentTurns.length === 0) {
+      if (seq < 0) {
+        return { scope: "turn", turnSeq: seq, expired: true, files: [] };
+      }
+      let summary: unknown;
+      try {
+        summary = await handle.fetchJson(`/api/changes.summary?${qBase}`);
+      } catch (error) {
+        if (isHttp404(error)) {
+          return { scope: "turn", turnSeq: seq, expired: true, files: [] };
+        }
+        throw error;
+      }
+      if (!isRecord(summary) || !Array.isArray(summary.files)) {
+        return { scope: "turn", turnSeq: seq, expired: true, files: [] };
+      }
+
+      const envelopeBase = {
+        scope: "turn" as const,
+        turnSeq: seq,
+        turn: summary.turn,
+        total: summary.total,
+        added: summary.added,
+        deleted: summary.deleted,
+      };
+
+      if (summaryOnly) {
+        const files: unknown[] = [];
+        for (let index = 0; index < summary.files.length; index += 1) {
+          const file = summary.files[index];
+          if (!isRecord(file)) continue;
+          if (
+            pathFilter &&
+            file.path !== pathFilter &&
+            file.display !== pathFilter
+          )
+            continue;
+          files.push({ ...file, fileIndex: index, hunksLoaded: false });
+        }
+        return { ...envelopeBase, files };
+      }
+
+      if (fileIndex !== undefined || pathFilter) {
+        let matchIndex: number | undefined;
+        let matchFile: Record<string, unknown> | undefined;
+
+        if (
+          fileIndex !== undefined &&
+          fileIndex >= 0 &&
+          fileIndex < summary.files.length
+        ) {
+          const candidate = summary.files[fileIndex];
+          if (
+            isRecord(candidate) &&
+            (!pathFilter ||
+              candidate.path === pathFilter ||
+              candidate.display === pathFilter)
+          ) {
+            matchIndex = fileIndex;
+            matchFile = candidate;
+          }
+        }
+
+        if (matchFile === undefined && pathFilter) {
+          for (let index = 0; index < summary.files.length; index += 1) {
+            const candidate = summary.files[index];
+            if (!isRecord(candidate)) continue;
+            if (
+              candidate.path === pathFilter ||
+              candidate.display === pathFilter
+            ) {
+              matchIndex = index;
+              matchFile = candidate;
+              break;
+            }
+          }
+        }
+
+        if (matchFile === undefined || matchIndex === undefined) {
+          return { ...envelopeBase, files: [] };
+        }
+
+        const resolved = await fetchTurnFileDiff(
+          handle,
+          qBase,
+          matchIndex,
+          matchFile,
+        );
+        return { ...envelopeBase, files: [resolved] };
+      }
+
+      const targets: Array<{ index: number; file: Record<string, unknown> }> =
+        [];
+      for (let index = 0; index < summary.files.length; index += 1) {
+        const file = summary.files[index];
+        if (isRecord(file)) targets.push({ index, file });
+      }
+
+      const files: unknown[] = [];
+      for (
+        let offset = 0;
+        offset < targets.length;
+        offset += TURN_DIFF_CONCURRENCY
+      ) {
+        const chunk = targets.slice(offset, offset + TURN_DIFF_CONCURRENCY);
+        const resolved = await Promise.all(
+          chunk.map(({ index, file }) =>
+            fetchTurnFileDiff(handle, qBase, index, file),
+          ),
+        );
+        files.push(...resolved);
+      }
+
+      return { ...envelopeBase, files };
+    }
+
+    // Aggregated parent + DSH subagent turn diff path
+    // Synthetic negative seq (-turn) means parent has no own workspace/changes
+    // event for this turn and only subagent changes exist; skip parent HTTP fetch.
+    let parentSummary: Record<string, unknown> | undefined;
+    const parentPromise =
+      seq < 0
+        ? Promise.resolve()
+        : (async () => {
+            try {
+              const res = await handle.fetchJson(
+                `/api/changes.summary?${qBase}`,
+              );
+              if (isRecord(res) && Array.isArray(res.files)) {
+                parentSummary = res;
+              }
+            } catch (error) {
+              if (!isHttp404(error)) throw error;
+            }
+          })();
+
+    const childSummaries: Array<{
+      readonly ref: WorkspaceDiffSubagentTurnRef;
+      readonly summary?: Record<string, unknown>;
+    }> = new Array(normalizedSubagentTurns.length);
+
+    const fetchChildrenPromise = (async () => {
+      for (
+        let offset = 0;
+        offset < normalizedSubagentTurns.length;
+        offset += TURN_DIFF_CONCURRENCY
+      ) {
+        const chunk = normalizedSubagentTurns.slice(
+          offset,
+          offset + TURN_DIFF_CONCURRENCY,
+        );
+        await Promise.all(
+          chunk.map(async (ref, chunkIdx) => {
+            const targetIdx = offset + chunkIdx;
+            const childQ = buildTurnQueryBase(ref.sessionId, ref.seq);
+            try {
+              const res = await handle.fetchJson(
+                `/api/changes.summary?${childQ}`,
+              );
+              if (isRecord(res) && Array.isArray(res.files)) {
+                childSummaries[targetIdx] = { ref, summary: res };
+                return;
+              }
+            } catch {
+              // Gracefully ignore 404 / expired / unavailable subagent turn summaries.
+            }
+            childSummaries[targetIdx] = { ref };
+          }),
+        );
+      }
+    })();
+
+    await Promise.all([parentPromise, fetchChildrenPromise]);
+
+    const anyValidChild = childSummaries.some(
+      (entry) => entry?.summary !== undefined,
+    );
+    if (!parentSummary && !anyValidChild) {
+      return { scope: "turn", turnSeq: seq, expired: true, files: [] };
+    }
+
+    const parentCwd = normalizeCwdForCompare(
+      options.cwd ??
+        (parentSummary ? strTrim(parentSummary, "cwd") : undefined),
+    );
+    const sameCwdBucketKey = parentCwd ?? "__parent__";
+    const seenPathsByBucket = new Map<string, Set<string>>();
+    const getBucket = (key: string): Set<string> => {
+      let bucket = seenPathsByBucket.get(key);
+      if (!bucket) {
+        bucket = new Set<string>();
+        seenPathsByBucket.set(key, bucket);
+      }
+      return bucket;
+    };
+
+    const mergedTargets: MergedTurnFileTarget[] = [];
+    const parentFiles = Array.isArray(parentSummary?.files)
+      ? parentSummary.files
+      : [];
+    const sameCwdBucket = getBucket(sameCwdBucketKey);
+    for (let idx = 0; idx < parentFiles.length; idx += 1) {
+      const file = parentFiles[idx];
+      if (!isRecord(file)) continue;
+      const filePath = strTrim(file, "path") ?? strTrim(file, "display");
+      if (filePath) sameCwdBucket.add(filePath);
+      mergedTargets.push({
+        mergedIndex: mergedTargets.length,
+        fetchSessionId: sessionId,
+        fetchTurnSeq: seq,
+        fetchFileIndex: idx,
+        file: { ...file },
+      });
+    }
+
+    let mergedChildCount = 0;
+    for (const item of childSummaries) {
+      if (!item?.summary || !Array.isArray(item.summary.files)) continue;
+      const rawChildCwd = item.ref.cwd ?? strTrim(item.summary, "cwd");
+      const normalizedChildCwd = normalizeCwdForCompare(rawChildCwd);
+      const isIsolatedCwd = Boolean(
+        parentCwd && normalizedChildCwd && normalizedChildCwd !== parentCwd,
+      );
+      const bucket = getBucket(
+        isIsolatedCwd && normalizedChildCwd
+          ? normalizedChildCwd
+          : sameCwdBucketKey,
+      );
+
+      for (let idx = 0; idx < item.summary.files.length; idx += 1) {
+        const childFile = item.summary.files[idx];
+        if (!isRecord(childFile)) continue;
+        const filePath =
+          strTrim(childFile, "path") ?? strTrim(childFile, "display");
+        if (filePath && bucket.has(filePath)) continue;
+        if (filePath) bucket.add(filePath);
+        const attributed = buildAttributedChildFile(
+          childFile,
+          {
+            sessionId: item.ref.sessionId,
+            seq: item.ref.seq,
+            ...(item.ref.label ? { label: item.ref.label } : {}),
+            ...(rawChildCwd ? { cwd: rawChildCwd } : {}),
+          },
+          idx,
+          isIsolatedCwd,
+        );
+        mergedTargets.push({
+          mergedIndex: mergedTargets.length,
+          fetchSessionId: item.ref.sessionId,
+          fetchTurnSeq: item.ref.seq,
+          fetchFileIndex: idx,
+          sourceSessionId: item.ref.sessionId,
+          file: attributed,
+        });
+        mergedChildCount += 1;
+      }
+    }
+
+    const recomputeTotals = mergedChildCount > 0 || !parentSummary;
+    let totalAdded = 0;
+    let totalDeleted = 0;
+    if (recomputeTotals) {
+      for (const target of mergedTargets) {
+        totalAdded += finiteNum(target.file, "added") ?? 0;
+        totalDeleted +=
+          finiteNum(target.file, "deleted") ??
+          finiteNum(target.file, "removed") ??
+          0;
+      }
+    }
+    const envelopeBase = {
+      scope: "turn" as const,
+      turnSeq: seq,
+      ...(parentSummary?.turn !== undefined ? { turn: parentSummary.turn } : {}),
+      total: recomputeTotals ? mergedTargets.length : parentSummary?.total,
+      added: recomputeTotals ? totalAdded : parentSummary?.added,
+      deleted: recomputeTotals ? totalDeleted : parentSummary?.deleted,
+    };
+
+    const matchesFilter = (target: MergedTurnFileTarget): boolean => {
+      if (sourceSessionId && target.sourceSessionId !== sourceSessionId) {
+        if (
+          !(sourceSessionId === sessionId && target.sourceSessionId === undefined)
+        ) {
+          return false;
+        }
+      }
+      if (!pathFilter) return true;
+      return (
+        target.file.path === pathFilter ||
+        target.file.display === pathFilter ||
+        target.file.entryKey === pathFilter
+      );
+    };
+
+    if (summaryOnly) {
+      const files: unknown[] = [];
+      for (const target of mergedTargets) {
+        if (!matchesFilter(target)) continue;
+        files.push({
+          ...target.file,
+          fileIndex: target.mergedIndex,
+          hunksLoaded: false,
+        });
+      }
+      return { ...envelopeBase, files };
+    }
+
+    if (fileIndex !== undefined || pathFilter) {
+      let matched: MergedTurnFileTarget | undefined;
+      if (
+        fileIndex !== undefined &&
+        fileIndex >= 0 &&
+        fileIndex < mergedTargets.length
+      ) {
+        const candidate = mergedTargets[fileIndex];
+        if (candidate && matchesFilter(candidate)) {
+          matched = candidate;
+        }
+      }
+      if (!matched && pathFilter) {
+        matched = mergedTargets.find((target) => matchesFilter(target));
+      }
+      if (!matched) {
+        return { ...envelopeBase, files: [] };
+      }
+      const resolved = await fetchTurnFileDiff(
+        handle,
+        buildTurnQueryBase(matched.fetchSessionId, matched.fetchTurnSeq),
+        matched.fetchFileIndex,
+        matched.file,
+        matched.mergedIndex,
+      );
+      return { ...envelopeBase, files: [resolved] };
     }
 
     const files: unknown[] = [];
     for (
       let offset = 0;
-      offset < targets.length;
+      offset < mergedTargets.length;
       offset += TURN_DIFF_CONCURRENCY
     ) {
-      const chunk = targets.slice(offset, offset + TURN_DIFF_CONCURRENCY);
+      const chunk = mergedTargets.slice(offset, offset + TURN_DIFF_CONCURRENCY);
       const resolved = await Promise.all(
-        chunk.map(({ index, file }) =>
-          fetchTurnFileDiff(handle, qBase, index, file),
+        chunk.map((target) =>
+          fetchTurnFileDiff(
+            handle,
+            buildTurnQueryBase(target.fetchSessionId, target.fetchTurnSeq),
+            target.fetchFileIndex,
+            target.file,
+            target.mergedIndex,
+          ),
         ),
       );
       files.push(...resolved);
@@ -575,10 +1013,17 @@ export async function fetchWorkspaceDiff(
   }
 
   const cwd = await resolveWorkspaceCwd(handle, sessionId, options.cwd);
-  if (!cwd) return { ...EMPTY_WORKING_TREE_DIFF, files: [] };
+  if (!cwd) {
+    return {
+      ...EMPTY_WORKING_TREE_DIFF,
+      ...(fingerprintOnly ? { fingerprintOnly: true } : {}),
+      files: [],
+    };
+  }
 
   const query = new URLSearchParams({ cwd });
   if (summaryOnly) query.set("summary", "1");
+  if (fingerprintOnly) query.set("fingerprintOnly", "1");
   if (pathFilter) query.set("path", pathFilter);
   if (oldPathFilter) query.set("oldPath", oldPathFilter);
   try {
@@ -586,7 +1031,13 @@ export async function fetchWorkspaceDiff(
       `/api/metis/workspace-diff?${query.toString()}`,
     );
   } catch (error) {
-    if (isHttp404(error)) return { ...EMPTY_WORKING_TREE_DIFF, files: [] };
+    if (isHttp404(error)) {
+      return {
+        ...EMPTY_WORKING_TREE_DIFF,
+        ...(fingerprintOnly ? { fingerprintOnly: true } : {}),
+        files: [],
+      };
+    }
     throw error;
   }
 }

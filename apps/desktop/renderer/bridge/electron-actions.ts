@@ -1,4 +1,6 @@
 import {
+  clearSessionUnreadOnSelect,
+  diffRevisionKey,
   normalizeWorkspaceDiff,
   normalizeWorkspaceFiles,
   normalizeWorkspaceFileText,
@@ -57,7 +59,7 @@ import type {
   WorkspaceGitWorktreesResult,
 } from "./types";
 
-export { normalizeWorkspacePath, workspaceGitKey };
+export { diffRevisionKey, normalizeWorkspacePath, workspaceGitKey };
 
 type Rec = Record<string, unknown>;
 const isRec = (v: unknown): v is Rec =>
@@ -307,7 +309,7 @@ async function archiveExternalSessionsForCleanup(params: {
     });
     if (transition.changed) {
       if (transition.nextActiveSession) {
-        transition.nextActiveSession.unread = false;
+        clearSessionUnreadOnSelect(state.sessions, transition.nextActiveSession);
       }
       onActiveSessionTransition?.(transition);
     }
@@ -973,7 +975,10 @@ export function createElectronExtraActions(
           });
           if (transition.changed) {
             if (transition.nextActiveSession) {
-              transition.nextActiveSession.unread = false;
+              clearSessionUnreadOnSelect(
+                state.sessions,
+                transition.nextActiveSession,
+              );
             }
             onActiveSessionTransition?.(transition);
           }
@@ -1838,7 +1843,10 @@ export function createElectronExtraActions(
           });
           if (transition.changed) {
             if (transition.nextActiveSession) {
-              transition.nextActiveSession.unread = false;
+              clearSessionUnreadOnSelect(
+                state.sessions,
+                transition.nextActiveSession,
+              );
             }
             onActiveSessionTransition?.(transition);
           }
@@ -2189,6 +2197,13 @@ export function createElectronExtraActions(
         (isDraft ? state.draftSession?.hostId : undefined) ||
         state.activeWorkspace?.hostId ||
         "";
+      const effectiveSubagentTurns =
+        opts?.subagentTurns !== undefined
+          ? opts.subagentTurns
+          : mode === "turn" && opts?.seq !== undefined
+            ? matchedSession?.turnChanges?.find((c) => c.seq === opts.seq)
+                ?.subagentTurns
+            : undefined;
       const effectiveCwd =
         explicitCwd ||
         (mode === "working-tree"
@@ -2197,7 +2212,10 @@ export function createElectronExtraActions(
             state.activeWorkspace?.worktreePath ||
             state.activeWorkspace?.cwd ||
             undefined
-          : undefined);
+          : (effectiveSubagentTurns && effectiveSubagentTurns.length > 0) ||
+              opts?.sourceSessionId
+            ? matchedSession?.cwd || undefined
+            : undefined);
       const req = {
         nodeId: effectiveNodeId,
         ...(sid ? { sessionId: sid } : {}),
@@ -2207,7 +2225,20 @@ export function createElectronExtraActions(
         path: opts?.path,
         oldPath: opts?.oldPath,
         summaryOnly: opts?.summaryOnly,
+        ...(opts?.fingerprintOnly ? { fingerprintOnly: true } : {}),
         fileIndex: opts?.fileIndex,
+        ...(effectiveSubagentTurns && effectiveSubagentTurns.length > 0
+          ? { subagentTurns: effectiveSubagentTurns }
+          : {}),
+        ...(opts?.sourceSessionId
+          ? { sourceSessionId: opts.sourceSessionId }
+          : {}),
+        ...(opts?.sourceTurnSeq !== undefined
+          ? { sourceTurnSeq: opts.sourceTurnSeq }
+          : {}),
+        ...(opts?.sourceFileIndex !== undefined
+          ? { sourceFileIndex: opts.sourceFileIndex }
+          : {}),
       };
       const res = await safeInvoke(() => api.workspace?.diff(req));
       if (!res?.ok)

@@ -1,12 +1,19 @@
 import {
+  createContext,
   isValidElement,
+  useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type ComponentPropsWithoutRef,
   type ReactNode,
 } from "react";
-import Markdown, { type Components } from "react-markdown";
+import Markdown, {
+  defaultUrlTransform,
+  type Components,
+  type UrlTransform,
+} from "react-markdown";
 import remarkGfm from "remark-gfm";
 import hljs from "highlight.js/lib/core";
 import bash from "highlight.js/lib/languages/bash";
@@ -20,6 +27,11 @@ import rust from "highlight.js/lib/languages/rust";
 import typescript from "highlight.js/lib/languages/typescript";
 import yaml from "highlight.js/lib/languages/yaml";
 import { Check, Copy } from "lucide-react";
+import {
+  parseFileReferenceHref,
+  parseInlineCodeFileRef,
+  type ParsedFileReference,
+} from "../bridge/path-utils";
 import { writeClipboardText } from "../bridge/snapshot-utils";
 import "../styles/stream.css";
 
@@ -120,53 +132,183 @@ function CodeBlock({ language, code }: CodeBlockProps) {
   );
 }
 
-interface MarkdownBodyProps {
-  content: string;
+const InsideLinkContext = createContext(false);
+
+const BLOCKED_URL_SCHEME_RE = /^(?:javascript|vbscript|data):/i;
+
+function formatFileRefTooltip(parsed: ParsedFileReference): string {
+  const lineSuffix =
+    parsed.startLine !== undefined
+      ? parsed.endLine !== undefined && parsed.endLine !== parsed.startLine
+        ? `:${parsed.startLine}-${parsed.endLine}`
+        : `:${parsed.startLine}`
+      : "";
+  return `打开文件 ${parsed.rawPath}${lineSuffix}`;
 }
 
-const MARKDOWN_COMPONENTS: Components = {
-  pre({ children }) {
-    if (
-      isValidElement<{ className?: string; children?: ReactNode }>(children)
-    ) {
-      const className = children.props.className ?? "";
-      const match = /language-([\w-]+)/.exec(className);
-      const language = match?.[1] ?? "";
-      const rawCode = extractText(children.props.children);
-      return <CodeBlock language={language} code={rawCode} />;
-    }
-    return <pre className="md-code-pre mono">{children}</pre>;
-  },
-  code({ className, children, ...props }) {
-    return (
-      <code
-        className={`md-inline-code mono ${className ?? ""}`.trim()}
-        {...props}
-      >
-        {children}
-      </code>
-    );
-  },
-  table({ children }) {
-    return (
-      <div className="md-table-wrap">
-        <table>{children}</table>
-      </div>
-    );
-  },
-  a({ href, children, ...props }) {
-    return (
-      <a href={href} target="_blank" rel="noreferrer noopener" {...props}>
-        {children}
-      </a>
-    );
-  },
+export const markdownUrlTransform: UrlTransform = (url, key) => {
+  const trimmed = url.trim();
+  if (!trimmed) return "";
+  const schemeProbe = trimmed.replace(/[\u0000-\u0020]+/g, "");
+  if (BLOCKED_URL_SCHEME_RE.test(schemeProbe)) {
+    return "";
+  }
+  if (key === "href" && parseFileReferenceHref(trimmed)) {
+    return trimmed;
+  }
+  return defaultUrlTransform(url);
 };
 
-export function MarkdownBody({ content }: MarkdownBodyProps) {
+interface InlineCodeProps extends ComponentPropsWithoutRef<"code"> {
+  onOpenFile?: (target: ParsedFileReference) => void;
+}
+
+function InlineCode({
+  className,
+  children,
+  onOpenFile,
+  ...props
+}: InlineCodeProps) {
+  const insideLink = useContext(InsideLinkContext);
+  const text = extractText(children);
+  const isBlock =
+    Boolean(className && /\blanguage-/.test(className)) ||
+    text.includes("\n");
+
+  if (!isBlock && !insideLink && onOpenFile) {
+    const parsed = parseInlineCodeFileRef(text);
+    if (parsed) {
+      return (
+        <button
+          type="button"
+          className={`md-inline-code md-inline-code-link mono ${className ?? ""}`.trim()}
+          title={formatFileRefTooltip(parsed)}
+          data-file-ref={parsed.rawPath}
+          onClick={(e) => {
+            e.preventDefault();
+            onOpenFile(parsed);
+          }}
+        >
+          {children}
+        </button>
+      );
+    }
+  }
+
+  return (
+    <code
+      className={`md-inline-code mono ${className ?? ""}`.trim()}
+      {...props}
+    >
+      {children}
+    </code>
+  );
+}
+
+export interface MarkdownBodyProps {
+  content: string;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}
+
+function createMarkdownComponents(
+  onOpenFile?: (target: ParsedFileReference) => void,
+): Components {
+  return {
+    pre({ children }) {
+      if (
+        isValidElement<{ className?: string; children?: ReactNode }>(children)
+      ) {
+        const className = children.props.className ?? "";
+        const match = /language-([\w-]+)/.exec(className);
+        const language = match?.[1] ?? "";
+        const rawCode = extractText(children.props.children);
+        return <CodeBlock language={language} code={rawCode} />;
+      }
+      return <pre className="md-code-pre mono">{children}</pre>;
+    },
+    code({ className, children, node: _node, ...props }) {
+      return (
+        <InlineCode
+          className={className}
+          onOpenFile={onOpenFile}
+          {...props}
+        >
+          {children}
+        </InlineCode>
+      );
+    },
+    table({ children }) {
+      return (
+        <div className="md-table-wrap">
+          <table>{children}</table>
+        </div>
+      );
+    },
+    a({
+      href,
+      children,
+      className,
+      title,
+      onClick,
+      target: _target,
+      rel: _rel,
+      node: _node,
+      ...props
+    }) {
+      const parsed =
+        onOpenFile && href ? parseFileReferenceHref(href) : null;
+      if (parsed && onOpenFile) {
+        return (
+          <a
+            href={href}
+            className={`md-file-link ${className ?? ""}`.trim()}
+            title={title ?? formatFileRefTooltip(parsed)}
+            data-file-ref={parsed.rawPath}
+            onClick={(e) => {
+              e.preventDefault();
+              onClick?.(e);
+              onOpenFile(parsed);
+            }}
+            {...props}
+          >
+            <InsideLinkContext.Provider value={true}>
+              {children}
+            </InsideLinkContext.Provider>
+          </a>
+        );
+      }
+      const isHashAnchor = Boolean(href && href.startsWith("#"));
+      return (
+        <a
+          href={href}
+          className={className}
+          title={title}
+          target={isHashAnchor ? undefined : "_blank"}
+          rel={isHashAnchor ? undefined : "noreferrer noopener"}
+          onClick={onClick}
+          {...props}
+        >
+          <InsideLinkContext.Provider value={true}>
+            {children}
+          </InsideLinkContext.Provider>
+        </a>
+      );
+    },
+  };
+}
+
+export function MarkdownBody({ content, onOpenFile }: MarkdownBodyProps) {
+  const components = useMemo(
+    () => createMarkdownComponents(onOpenFile),
+    [onOpenFile],
+  );
   return (
     <div className="md-body">
-      <Markdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
+      <Markdown
+        remarkPlugins={[remarkGfm]}
+        urlTransform={onOpenFile ? markdownUrlTransform : defaultUrlTransform}
+        components={components}
+      >
         {content}
       </Markdown>
     </div>

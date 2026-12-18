@@ -522,6 +522,12 @@ export interface CredentialsSetRequest extends NodeScopedRequest {
 export interface CredentialsUnsetRequest extends NodeScopedRequest {
   readonly ref: string;
 }
+export interface WorkspaceDiffSubagentTurnRef {
+  readonly sessionId: string;
+  readonly seq: number;
+  readonly label?: string;
+  readonly cwd?: string;
+}
 export interface WorkspaceDiffRequest extends NodeScopedRequest {
   readonly sessionId?: string;
   readonly cwd?: string;
@@ -530,7 +536,12 @@ export interface WorkspaceDiffRequest extends NodeScopedRequest {
   readonly seq?: number;
   readonly mode?: "working-tree" | "turn";
   readonly summaryOnly?: boolean;
+  readonly fingerprintOnly?: boolean;
   readonly fileIndex?: number;
+  readonly subagentTurns?: readonly WorkspaceDiffSubagentTurnRef[];
+  readonly sourceSessionId?: string;
+  readonly sourceTurnSeq?: number;
+  readonly sourceFileIndex?: number;
 }
 export interface WorkspaceFilesRequest extends NodeScopedRequest {
   readonly sessionId?: string;

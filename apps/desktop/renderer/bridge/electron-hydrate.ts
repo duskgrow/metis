@@ -1,7 +1,10 @@
 import {
   buildWorkspaceEntries,
+  bumpDiffRevision,
   DEFAULT_SESSION_TITLE,
+  diffRevisionKey,
   extractCredentialRefs,
+  formatRelativeTime,
   normalizeConfigurableProviders,
   normalizeMcpStatus,
   normalizeModelCatalog,
@@ -10,6 +13,8 @@ import {
   normalizeWorkspaces,
   type NormalizedWorkspaceData,
 } from "./dsh-normalizers";
+
+export { diffRevisionKey };
 import { mergeSessionTelemetry } from "./dsh-telemetry";
 import {
   buildExternalModelEntries,
@@ -85,6 +90,7 @@ export function buildInitialLiveSnapshot(): DesktopSnapshot {
     terminals: [],
     gitStatusByCwd: {},
     worktreesByRepo: {},
+    diffRevisionByCwd: {},
     lastUndoArchive: null,
   };
 }
@@ -307,6 +313,19 @@ export function mergeNodeSessions(
     } else {
       nextStatus = s.status;
     }
+    const transitionedRunningToIdle =
+      prev.status === "running" &&
+      nextStatus === "idle" &&
+      !s.archived &&
+      !aborting;
+    if (transitionedRunningToIdle) {
+      bumpDiffRevision(state, nodeId, s.cwd || prev.cwd);
+    }
+    const nextUnread = s.archived
+      ? false
+      : transitionedRunningToIdle && s.id !== state.activeSessionId
+        ? true
+        : prev.unread;
     const queuedCount =
       state.queuedMessagesBySession?.[s.id]?.length ?? prev.queuedCount;
     const nextTitle =
@@ -318,7 +337,15 @@ export function mergeNodeSessions(
     const baselineBranch =
       prev.baselineBranch ??
       (!wt.isWorktree && wt.effectiveBranch ? wt.effectiveBranch : undefined);
-    const nextUpdatedAtMs = s.updatedAtMs ?? prev.updatedAtMs;
+    const nextUpdatedAtMs =
+      transitionedRunningToIdle &&
+      (s.updatedAtMs === undefined || s.updatedAtMs === prev.updatedAtMs)
+        ? now
+        : (s.updatedAtMs ?? prev.updatedAtMs);
+    const nextUpdatedLabel =
+      transitionedRunningToIdle && nextUpdatedAtMs !== undefined
+        ? formatRelativeTime(nextUpdatedAtMs, now)
+        : s.updatedLabel;
     const nextArchivedAtMs = s.archived
       ? (s.archivedAtMs ?? prev.archivedAtMs)
       : undefined;
@@ -343,13 +370,18 @@ export function mergeNodeSessions(
       (preservedPrevChildren && preservedPrevChildren.length > 0
         ? preservedPrevChildren
         : undefined);
+    const nextTurnChanges =
+      s.turnChanges && s.turnChanges.length > 0
+        ? s.turnChanges
+        : prev.turnChanges;
     const nextImageLimits = s.imageLimits ?? prev.imageLimits;
     return {
       ...s,
       project: wt.project,
       title: nextTitle,
-      unread: prev.unread,
+      unread: nextUnread,
       status: nextStatus,
+      updatedLabel: nextUpdatedLabel,
       branch: wt.effectiveBranch,
       ...(wt.isWorktree !== undefined ? { isWorktree: wt.isWorktree } : {}),
       ...(wt.isManagedWorktree !== undefined
@@ -389,6 +421,7 @@ export function mergeNodeSessions(
       ...(nextSubagentChildren !== undefined
         ? { subagentChildren: nextSubagentChildren }
         : {}),
+      ...(nextTurnChanges !== undefined ? { turnChanges: nextTurnChanges } : {}),
       ...(queuedCount !== undefined ? { queuedCount } : {}),
       ...(nextImageLimits !== undefined ? { imageLimits: nextImageLimits } : {}),
       provider: s.provider ?? prev.provider,

@@ -3,7 +3,11 @@ import {
   type ParsedSlashCommand,
 } from "@metis/protocol/runtime";
 import { serializePromptWithAttachments } from "./context-serialization";
-import { DEFAULT_SESSION_TITLE, formatClockTime } from "./dsh-normalizers";
+import {
+  clearSessionUnreadOnSelect,
+  DEFAULT_SESSION_TITLE,
+  formatClockTime,
+} from "./dsh-normalizers";
 import {
   formatDisplayBranch,
   validateWorktreeBranchName,
@@ -847,7 +851,7 @@ export function createElectronSessionActions(
         prevSessions,
       });
       if (transition.changed && transition.nextActiveSession) {
-        transition.nextActiveSession.unread = false;
+        clearSessionUnreadOnSelect(state.sessions, transition.nextActiveSession);
       }
       emit();
       if (transition.changed) {
@@ -989,7 +993,7 @@ export function createElectronSessionActions(
           state.draftSession = null;
         }
         state.activeSessionId = activateTarget.id;
-        activateTarget.unread = false;
+        clearSessionUnreadOnSelect(state.sessions, activateTarget);
         emit();
         await followActive(activateTarget.hostId, activateTarget.id);
         if (activateTarget.hostId && activateTarget.cwd) {
@@ -1104,7 +1108,7 @@ export function createElectronSessionActions(
         prevSessions,
       });
       if (transition.changed && transition.nextActiveSession) {
-        transition.nextActiveSession.unread = false;
+        clearSessionUnreadOnSelect(state.sessions, transition.nextActiveSession);
       }
       emit();
       if (transition.changed) {

@@ -38,6 +38,10 @@ import {
   prepareMediaAttachmentsFromFiles,
 } from "../bridge/media-attachments";
 import {
+  resolveUniqueWorkspaceFilePath,
+  type ParsedFileReference,
+} from "../bridge/path-utils";
+import {
   detectComposerTriggerToken,
   FALLBACK_METIS_PLATFORM_COMMANDS,
   filterSlashCommands,
@@ -98,6 +102,7 @@ interface FloatingComposerProps {
     att: ComposerAttachment,
     specificComment?: DiffCommentPayload,
   ) => void;
+  onOpenFile?: (target: ParsedFileReference) => void;
   workspaceFiles?: string[];
   availableCommands?: readonly SlashCommandDescriptor[];
   textareaRef?: ComposerTextareaRef;
@@ -332,6 +337,7 @@ export function FloatingComposer({
   onClearDiffComments,
   onRemoveDiffComment,
   onJumpToAttachment,
+  onOpenFile,
   workspaceFiles = [],
   availableCommands = FALLBACK_METIS_PLATFORM_COMMANDS,
   textareaRef: externalTaRef,
@@ -754,7 +760,23 @@ export function FloatingComposer({
       });
       if (currentSessionIdRef.current !== targetSessionId) return;
       if (result.added.length > 0) {
-        setAttachments((prev) => [...prev, ...result.added]);
+        const localPathsByName = new Map<string, string[]>();
+        for (const f of files) {
+          const rawLocalPath = (f as File & { path?: unknown }).path;
+          if (typeof rawLocalPath === "string" && rawLocalPath.trim()) {
+            const list = localPathsByName.get(f.name) ?? [];
+            list.push(rawLocalPath.trim());
+            localPathsByName.set(f.name, list);
+          }
+        }
+        const enriched = result.added.map((att) => {
+          if (att.kind !== "uploaded_file" || att.filePath) return att;
+          const nameKey = att.fileName ?? att.label;
+          const candidates = localPathsByName.get(nameKey);
+          const localPath = candidates?.shift();
+          return localPath ? { ...att, filePath: localPath } : att;
+        });
+        setAttachments((prev) => [...prev, ...enriched]);
         setSendError(null);
       }
       if (result.errors.length > 0) {
@@ -1243,20 +1265,53 @@ export function FloatingComposer({
               if (att.kind === "uploaded_file") {
                 const sizeText = formatByteSize(att.bytes);
                 const label = att.fileName ?? att.label;
+                const openablePath =
+                  att.filePath?.trim() ||
+                  resolveUniqueWorkspaceFilePath(label, workspaceFiles);
+                const canOpen = Boolean(
+                  openablePath && (onOpenFile || onJumpToAttachment),
+                );
+                const tooltip = sizeText ? `${label} · ${sizeText}` : label;
                 return (
                   <span
                     key={att.id}
                     className="composer-att-chip composer-file-chip mono"
                     data-testid="composer-file-chip"
-                    title={sizeText ? `${label} · ${sizeText}` : label}
+                    title={canOpen ? `打开 ${openablePath}` : tooltip}
                   >
-                    <span className="composer-file-chip-main">
-                      <Paperclip size={11} className="composer-att-icon" />
-                      <span className="composer-att-label">{label}</span>
-                      {sizeText && (
-                        <span className="composer-file-meta">{sizeText}</span>
-                      )}
-                    </span>
+                    {canOpen && openablePath ? (
+                      <button
+                        type="button"
+                        className="composer-file-chip-main clickable"
+                        data-testid="composer-file-chip-open"
+                        title={`打开 ${openablePath}`}
+                        onClick={() => {
+                          if (onOpenFile) {
+                            onOpenFile({ rawPath: openablePath });
+                          } else if (onJumpToAttachment) {
+                            onJumpToAttachment({
+                              ...att,
+                              kind: "file",
+                              filePath: openablePath,
+                            });
+                          }
+                        }}
+                      >
+                        <Paperclip size={11} className="composer-att-icon" />
+                        <span className="composer-att-label">{label}</span>
+                        {sizeText && (
+                          <span className="composer-file-meta">{sizeText}</span>
+                        )}
+                      </button>
+                    ) : (
+                      <span className="composer-file-chip-main">
+                        <Paperclip size={11} className="composer-att-icon" />
+                        <span className="composer-att-label">{label}</span>
+                        {sizeText && (
+                          <span className="composer-file-meta">{sizeText}</span>
+                        )}
+                      </span>
+                    )}
                     <button
                       type="button"
                       className="composer-att-remove"

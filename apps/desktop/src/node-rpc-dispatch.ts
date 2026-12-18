@@ -7,7 +7,10 @@ import {
   parseHostPermissionMode,
   type HostPermissionMode,
 } from "@metis/protocol";
-import type { IpcResult } from "./ipc-contract.js";
+import type {
+  IpcResult,
+  WorkspaceDiffSubagentTurnRef,
+} from "./ipc-contract.js";
 import {
   ALLOWED_RASTER_IMAGE_MEDIA_TYPES,
   buildPromptContent,
@@ -511,6 +514,25 @@ async function dispatchConfigAndWorkspace(
             : seq !== undefined
               ? "turn"
               : "working-tree";
+      const subagentTurns: WorkspaceDiffSubagentTurnRef[] | undefined =
+        Array.isArray(p.subagentTurns)
+          ? p.subagentTurns.flatMap((entry): WorkspaceDiffSubagentTurnRef[] => {
+              if (!isRecord(entry)) return [];
+              const childSessionId = strTrim(entry, "sessionId");
+              const childSeq = parseIntOpt(entry.seq);
+              if (!childSessionId || childSeq === undefined) return [];
+              const label = strTrim(entry, "label");
+              const childCwd = strTrim(entry, "cwd");
+              return [
+                {
+                  sessionId: childSessionId,
+                  seq: childSeq,
+                  ...(label ? { label } : {}),
+                  ...(childCwd ? { cwd: childCwd } : {}),
+                },
+              ];
+            })
+          : undefined;
       return ok(
         await fetchWorkspaceDiff(handle, {
           sessionId,
@@ -520,7 +542,14 @@ async function dispatchConfigAndWorkspace(
           oldPathFilter: strTrim(p, "oldPath"),
           mode,
           summaryOnly: Boolean(p.summaryOnly),
+          fingerprintOnly: Boolean(p.fingerprintOnly),
           fileIndex: parseIntOpt(p.fileIndex),
+          ...(subagentTurns && subagentTurns.length > 0
+            ? { subagentTurns }
+            : {}),
+          sourceSessionId: strTrim(p, "sourceSessionId"),
+          sourceTurnSeq: parseIntOpt(p.sourceTurnSeq),
+          sourceFileIndex: parseIntOpt(p.sourceFileIndex),
         }),
       );
     }

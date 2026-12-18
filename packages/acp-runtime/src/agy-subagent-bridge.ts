@@ -47,6 +47,11 @@ export interface ReadAgySubagentTranscriptOptions {
   readonly sessionId?: string
 }
 
+export interface AgySubagentTranscriptEntry {
+  readonly event: NormalizedSessionEvent
+  readonly timestampMs?: number
+}
+
 type Rec = Record<string, unknown>
 
 const DEFAULT_IDLE_STALE_THRESHOLD_MS = 10_000
@@ -64,6 +69,13 @@ function parseIsoMs(value: unknown): number | undefined {
   if (typeof value !== 'string' || !value.trim()) return undefined
   const ms = Date.parse(value)
   return Number.isFinite(ms) ? ms : undefined
+}
+
+function parseTimestampMs(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.round(value)
+  }
+  return parseIsoMs(value)
 }
 
 function workspaceUriToPath(uri: string): string | undefined {
@@ -227,7 +239,7 @@ async function inspectTranscriptSummary(
       continue
     }
     if (!isRec(parsed)) continue
-    const ts = parseIsoMs(parsed.created_at)
+    const ts = parseTimestampMs(parsed.created_at) ?? parseTimestampMs(parsed.timestamp)
     if (ts !== undefined) {
       if (firstCreatedAtMs === undefined) firstCreatedAtMs = ts
       lastCreatedAtMs = ts
@@ -435,15 +447,21 @@ export async function discoverAgySubagents(
       parseIsoMs(rawObj.createdAt) ??
       transcript.firstCreatedAtMs ??
       fileStatBirthtimeMs
-    const updatedAtCandidates = [
+    const logicalUpdatedAtCandidates = [
       parseIsoMs(rawObj.updatedAt),
       transcript.lastCreatedAtMs,
-      transcript.mtimeMs,
       latestReply?.timestampMs,
       latestSystemNotice?.timestampMs,
-      fileStatMtimeMs,
     ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
-    const updatedAtMs = updatedAtCandidates.length > 0 ? Math.max(...updatedAtCandidates) : undefined
+    const fsUpdatedAtCandidates = [transcript.mtimeMs, fileStatMtimeMs].filter(
+      (v): v is number => typeof v === 'number' && Number.isFinite(v),
+    )
+    const updatedAtMs =
+      logicalUpdatedAtCandidates.length > 0
+        ? Math.max(...logicalUpdatedAtCandidates)
+        : fsUpdatedAtCandidates.length > 0
+          ? Math.max(...fsUpdatedAtCandidates)
+          : undefined
 
     const upperRawState = rawState?.toUpperCase()
     const hasNewerActiveTranscriptAfterReply =
@@ -562,13 +580,16 @@ function normalizeTranscriptStatus(status: unknown, hasError: boolean): AcpToolC
 
 /**
  * Parse an Antigravity (`agy`) child subagent's `transcript_full.jsonl` (falling back
- * to `transcript.jsonl`) into standard `NormalizedSessionEvent[]`.
+ * to `transcript.jsonl`) into timestamped `AgySubagentTranscriptEntry[]`.
+ * Preserves each JSONL entry's `created_at` / `timestamp` (and propagates the last
+ * known entry timestamp to later steps lacking an explicit timestamp) so historical
+ * transcripts retain accurate step times instead of inheriting hydration time.
  * Tolerates missing files and partial/corrupt trailing lines while `agy` is writing.
  */
-export async function readAgySubagentTranscript(
+export async function readAgySubagentTranscriptEntries(
   childDriverSessionId: string,
   opts: ReadAgySubagentTranscriptOptions = {},
-): Promise<NormalizedSessionEvent[]> {
+): Promise<AgySubagentTranscriptEntry[]> {
   const childId = childDriverSessionId.trim()
   if (!childId) return []
 
@@ -576,7 +597,13 @@ export async function readAgySubagentTranscript(
   const targetSessionId = opts.sessionId ?? childId
   const transcriptPath = await resolveTranscriptPath(brainDir, childId)
 
-  const events: NormalizedSessionEvent[] = []
+  const entries: AgySubagentTranscriptEntry[] = []
+  const pushEvent = (event: NormalizedSessionEvent, timestampMs?: number): void => {
+    entries.push({
+      event,
+      ...(timestampMs !== undefined ? { timestampMs } : {}),
+    })
+  }
   let hasFinalAssistantMessage = false
   let hasChildReplyMessage = false
   let uncachedInputTokens = 0
@@ -588,6 +615,7 @@ export async function readAgySubagentTranscript(
   let outputTokens = 0
   let sawOutputTokens = false
   let latestContextUsedTokens: number | undefined
+  let lastEntryTs: number | undefined
 
   if (transcriptPath) {
     let rawText = ''
@@ -612,7 +640,13 @@ export async function readAgySubagentTranscript(
       }
       if (!isRec(entry)) continue
 
-      const stepIndex = num(entry.step_index) ?? events.length
+      const parsedTs = parseTimestampMs(entry.created_at) ?? parseTimestampMs(entry.timestamp)
+      if (parsedTs !== undefined) {
+        lastEntryTs = parsedTs
+      }
+      const eventTs = parsedTs ?? lastEntryTs
+
+      const stepIndex = num(entry.step_index) ?? entries.length
       const type = str(entry.type)?.toUpperCase() ?? ''
       const source = str(entry.source)?.toUpperCase() ?? ''
       const status = str(entry.status)?.toUpperCase()
@@ -625,28 +659,34 @@ export async function readAgySubagentTranscript(
         if (content && content.trim()) {
           const isInitialPrompt = !sawFirstSystemMessage
           sawFirstSystemMessage = true
-          events.push({
-            kind: 'session_message',
-            sessionId: targetSessionId,
-            messageId: `agy-step-${stepIndex}`,
-            ...(opts.parentDriverSessionId ? { senderSessionId: opts.parentDriverSessionId } : {}),
-            recipientSessionId: childId,
-            text: content,
-            role: isInitialPrompt ? 'delegated_task' : 'system',
-          })
+          pushEvent(
+            {
+              kind: 'session_message',
+              sessionId: targetSessionId,
+              messageId: `agy-step-${stepIndex}`,
+              ...(opts.parentDriverSessionId ? { senderSessionId: opts.parentDriverSessionId } : {}),
+              recipientSessionId: childId,
+              text: content,
+              role: isInitialPrompt ? 'delegated_task' : 'system',
+            },
+            eventTs,
+          )
         }
         continue
       }
 
       if (type === 'ERROR_MESSAGE') {
         const msg = errorText ?? content ?? 'Subagent error'
-        events.push({
-          kind: 'session_message',
-          sessionId: targetSessionId,
-          messageId: `agy-step-${stepIndex}`,
-          text: msg,
-          role: 'system',
-        })
+        pushEvent(
+          {
+            kind: 'session_message',
+            sessionId: targetSessionId,
+            messageId: `agy-step-${stepIndex}`,
+            text: msg,
+            role: 'system',
+          },
+          eventTs,
+        )
         continue
       }
 
@@ -682,12 +722,15 @@ export async function readAgySubagentTranscript(
           }
         }
         if (thinking && thinking.trim()) {
-          events.push({
-            kind: 'thought_chunk',
-            sessionId: targetSessionId,
-            messageId: `agy-step-${stepIndex}-thought`,
-            text: thinking,
-          })
+          pushEvent(
+            {
+              kind: 'thought_chunk',
+              sessionId: targetSessionId,
+              messageId: `agy-step-${stepIndex}-thought`,
+              text: thinking,
+            },
+            eventTs,
+          )
         }
 
         if (Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0) {
@@ -699,31 +742,37 @@ export async function readAgySubagentTranscript(
             const toolCallId = `agy-step-${stepIndex}-tc-${i}`
             const title = summarizeToolTitle(name, args)
             pendingTools.push({ toolCallId, name, args, title })
-            events.push({
-              kind: 'tool_call',
-              sessionId: targetSessionId,
-              tool: {
-                toolCallId,
-                name,
-                title,
-                status: 'in_progress',
-                ...(args !== undefined ? { rawInput: args } : {}),
+            pushEvent(
+              {
+                kind: 'tool_call',
+                sessionId: targetSessionId,
+                tool: {
+                  toolCallId,
+                  name,
+                  title,
+                  status: 'in_progress',
+                  ...(args !== undefined ? { rawInput: args } : {}),
+                },
               },
-            })
+              eventTs,
+            )
 
             if (name === 'send_message' && isRec(args)) {
               const replyText = str(args.Message) ?? str(args.message) ?? str(args.content)
               if (replyText) {
                 hasChildReplyMessage = true
-                events.push({
-                  kind: 'session_message',
-                  sessionId: targetSessionId,
-                  messageId: `${toolCallId}-reply`,
-                  senderSessionId: childId,
-                  ...(opts.parentDriverSessionId ? { recipientSessionId: opts.parentDriverSessionId } : {}),
-                  text: replyText,
-                  role: 'child_reply',
-                })
+                pushEvent(
+                  {
+                    kind: 'session_message',
+                    sessionId: targetSessionId,
+                    messageId: `${toolCallId}-reply`,
+                    senderSessionId: childId,
+                    ...(opts.parentDriverSessionId ? { recipientSessionId: opts.parentDriverSessionId } : {}),
+                    text: replyText,
+                    role: 'child_reply',
+                  },
+                  eventTs,
+                )
               }
             }
           }
@@ -731,23 +780,29 @@ export async function readAgySubagentTranscript(
 
         if (content && content.trim()) {
           hasFinalAssistantMessage = true
-          events.push({
-            kind: 'message_chunk',
-            sessionId: targetSessionId,
-            role: 'assistant',
-            messageId: `agy-step-${stepIndex}`,
-            text: content,
-          })
+          pushEvent(
+            {
+              kind: 'message_chunk',
+              sessionId: targetSessionId,
+              role: 'assistant',
+              messageId: `agy-step-${stepIndex}`,
+              text: content,
+            },
+            eventTs,
+          )
         }
 
         if (errorText && (status === 'ERROR' || status === 'FAILED')) {
-          events.push({
-            kind: 'session_message',
-            sessionId: targetSessionId,
-            messageId: `agy-step-${stepIndex}-error`,
-            text: errorText,
-            role: 'system',
-          })
+          pushEvent(
+            {
+              kind: 'session_message',
+              sessionId: targetSessionId,
+              messageId: `agy-step-${stepIndex}-error`,
+              text: errorText,
+              role: 'system',
+            },
+            eventTs,
+          )
         }
         continue
       }
@@ -771,31 +826,37 @@ export async function readAgySubagentTranscript(
             : content
 
         if (matched) {
-          events.push({
-            kind: 'tool_call',
-            sessionId: targetSessionId,
-            tool: {
-              toolCallId: matched.toolCallId,
-              name: matched.name,
-              ...(matched.title ? { title: matched.title } : {}),
-              status: toolStatus,
-              ...(matched.args !== undefined ? { rawInput: matched.args } : {}),
-              ...(rawOutput !== undefined ? { rawOutput } : {}),
-              ...(textContent ? { textContent } : {}),
+          pushEvent(
+            {
+              kind: 'tool_call',
+              sessionId: targetSessionId,
+              tool: {
+                toolCallId: matched.toolCallId,
+                name: matched.name,
+                ...(matched.title ? { title: matched.title } : {}),
+                status: toolStatus,
+                ...(matched.args !== undefined ? { rawInput: matched.args } : {}),
+                ...(rawOutput !== undefined ? { rawOutput } : {}),
+                ...(textContent ? { textContent } : {}),
+              },
             },
-          })
+            eventTs,
+          )
         } else if (textContent && textContent.trim()) {
-          events.push({
-            kind: 'tool_call',
-            sessionId: targetSessionId,
-            tool: {
-              toolCallId: `agy-step-${stepIndex}`,
-              name: 'tool_result',
-              status: toolStatus,
-              ...(rawOutput !== undefined ? { rawOutput } : {}),
-              textContent,
+          pushEvent(
+            {
+              kind: 'tool_call',
+              sessionId: targetSessionId,
+              tool: {
+                toolCallId: `agy-step-${stepIndex}`,
+                name: 'tool_result',
+                status: toolStatus,
+                ...(rawOutput !== undefined ? { rawOutput } : {}),
+                textContent,
+              },
             },
-          })
+            eventTs,
+          )
         }
         continue
       }
@@ -803,13 +864,16 @@ export async function readAgySubagentTranscript(
       // Defensive fallback for any other entry type carrying content.
       if (content && content.trim()) {
         hasFinalAssistantMessage = true
-        events.push({
-          kind: 'message_chunk',
-          sessionId: targetSessionId,
-          role: 'assistant',
-          messageId: `agy-step-${stepIndex}`,
-          text: content,
-        })
+        pushEvent(
+          {
+            kind: 'message_chunk',
+            sessionId: targetSessionId,
+            role: 'assistant',
+            messageId: `agy-step-${stepIndex}`,
+            text: content,
+          },
+          eventTs,
+        )
       }
     }
   }
@@ -820,15 +884,19 @@ export async function readAgySubagentTranscript(
     const childReplies = inbox.filter((m) => m.sender === childId && m.content.trim().length > 0)
     const latestReply = childReplies.length > 0 ? childReplies[childReplies.length - 1] : undefined
     if (latestReply) {
-      events.push({
-        kind: 'session_message',
-        sessionId: targetSessionId,
-        ...(latestReply.id ? { messageId: latestReply.id } : {}),
-        senderSessionId: childId,
-        recipientSessionId: opts.parentDriverSessionId,
-        text: latestReply.content,
-        role: 'child_reply',
-      })
+      const replyTs = latestReply.timestampMs ?? lastEntryTs
+      pushEvent(
+        {
+          kind: 'session_message',
+          sessionId: targetSessionId,
+          ...(latestReply.id ? { messageId: latestReply.id } : {}),
+          senderSessionId: childId,
+          recipientSessionId: opts.parentDriverSessionId,
+          text: latestReply.content,
+          role: 'child_reply',
+        },
+        replyTs,
+      )
     }
   }
 
@@ -845,19 +913,35 @@ export async function readAgySubagentTranscript(
       Math.round(cacheReadTokens) +
       Math.round(cacheWriteTokens) +
       Math.round(outputTokens)
-    events.push({
-      kind: 'usage',
-      sessionId: targetSessionId,
-      usage: {
-        ...(latestContextUsedTokens !== undefined ? { contextUsedTokens: latestContextUsedTokens } : {}),
-        ...(sawInputTokens ? { inputTokens: Math.round(uncachedInputTokens) } : {}),
-        ...(sawOutputTokens ? { outputTokens: Math.round(outputTokens) } : {}),
-        ...(sawCacheReadTokens ? { cachedReadTokens: Math.round(cacheReadTokens) } : {}),
-        ...(sawCacheWriteTokens ? { cachedWriteTokens: Math.round(cacheWriteTokens) } : {}),
-        ...(totalTokens > 0 ? { totalTokens } : {}),
+    pushEvent(
+      {
+        kind: 'usage',
+        sessionId: targetSessionId,
+        usage: {
+          ...(latestContextUsedTokens !== undefined ? { contextUsedTokens: latestContextUsedTokens } : {}),
+          ...(sawInputTokens ? { inputTokens: Math.round(uncachedInputTokens) } : {}),
+          ...(sawOutputTokens ? { outputTokens: Math.round(outputTokens) } : {}),
+          ...(sawCacheReadTokens ? { cachedReadTokens: Math.round(cacheReadTokens) } : {}),
+          ...(sawCacheWriteTokens ? { cachedWriteTokens: Math.round(cacheWriteTokens) } : {}),
+          ...(totalTokens > 0 ? { totalTokens } : {}),
+        },
       },
-    })
+      lastEntryTs,
+    )
   }
 
-  return events
+  return entries
+}
+
+/**
+ * Parse an Antigravity (`agy`) child subagent's `transcript_full.jsonl` (falling back
+ * to `transcript.jsonl`) into standard `NormalizedSessionEvent[]`.
+ * Tolerates missing files and partial/corrupt trailing lines while `agy` is writing.
+ */
+export async function readAgySubagentTranscript(
+  childDriverSessionId: string,
+  opts: ReadAgySubagentTranscriptOptions = {},
+): Promise<NormalizedSessionEvent[]> {
+  const entries = await readAgySubagentTranscriptEntries(childDriverSessionId, opts)
+  return entries.map((entry) => entry.event)
 }

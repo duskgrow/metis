@@ -919,7 +919,6 @@ interface MountOptions {
     id: string,
     opts?: { force?: boolean },
   ) => Promise<{ ok: boolean; requiresConfirm?: boolean; error?: string }>;
-  onPinToggle?: (id: string) => void;
   onSelectSession?: (id: string) => void;
 }
 
@@ -932,7 +931,6 @@ function mountSidebar(opts: MountOptions) {
   let setSnapshotExternal: ((next: DesktopSnapshot) => void) | null = null;
   let currentSnapshot = opts.initialSnapshot;
   const archivedCalls: Array<{ id: string; force?: boolean }> = [];
-  const pinnedCalls: string[] = [];
 
   function BridgeInterceptor({
     snapshot,
@@ -982,10 +980,6 @@ function mountSidebar(opts: MountOptions) {
             onSelectTab: () => {},
             onSelectSession: (id) => opts.onSelectSession?.(id),
             onArchiveToggle: () => {},
-            onPinToggle: (id) => {
-              pinnedCalls.push(id);
-              opts.onPinToggle?.(id);
-            },
             onCreateSession: () => {},
             onOpenSettings: () => {},
           }),
@@ -1047,7 +1041,6 @@ function mountSidebar(opts: MountOptions) {
     win,
     container,
     archivedCalls,
-    pinnedCalls,
     hoverRow,
     clickElement,
     advance,
@@ -1218,11 +1211,12 @@ test("clicking inline Archive when backend returns requiresConfirm dismisses pee
   }
 });
 
-test("clicking inline Pin on a busy hovered session dismisses peek card", () => {
+test("busy hovered session exposes only overflow menu (no Pin or Stop) and opening it dismisses peek card without Pin item", () => {
   const active = makeSession("s-active", { title: "Active" });
   const busy = makeSession("s-busy", {
     title: "Busy Session",
     status: "running",
+    pinned: true,
   });
 
   const h = mountSidebar({
@@ -1237,15 +1231,37 @@ test("clicking inline Pin on a busy hovered session dismisses peek card", () => 
     h.advance(700);
     assert.ok(h.getPeekCard(), "peek card should appear for busy inactive session");
 
-    const pinBtn = row.querySelector('button[aria-label="置顶会话"]');
-    assert.ok(pinBtn, "busy row should expose inline pin button");
-    h.clickElement(pinBtn);
+    assert.equal(
+      row.querySelector('button[aria-label="置顶会话"]'),
+      null,
+      "busy row must not expose inline Pin button",
+    );
+    assert.equal(
+      row.querySelector('button[aria-label="取消置顶"]'),
+      null,
+      "busy row must not expose inline Unpin button",
+    );
+    assert.equal(
+      row.querySelector('button[aria-label="归档会话"]'),
+      null,
+      "busy row must not expose inline Archive button",
+    );
 
-    assert.deepEqual(h.pinnedCalls, ["s-busy"]);
+    const moreBtn = row.querySelector('button[aria-label="更多操作"]');
+    assert.ok(moreBtn, "busy row should expose overflow menu button");
+    h.clickElement(moreBtn);
+
     assert.equal(
       h.hasPeekCard(),
       false,
-      "peek card must dismiss immediately when clicking inline Pin",
+      "peek card must dismiss immediately when clicking overflow menu on busy row",
+    );
+    const menu = h.container.querySelector(".session-context-menu");
+    assert.ok(menu, "context menu should open");
+    assert.equal(
+      menu.textContent.includes("置顶"),
+      false,
+      "context menu must not contain Pin/Unpin item",
     );
   } finally {
     h.unmount();
@@ -1500,7 +1516,6 @@ test("SidebarRow unmount clears pending hover timer and calls onHidePeek(id, 'ho
       onSelect: () => {},
       onRequestArchive: () => {},
       onRestore: () => {},
-      onPinToggle: () => {},
       onStartRename: () => {},
       onCommitRename: () => {},
       onCancelRename: () => {},
@@ -1553,9 +1568,9 @@ test("SidebarRow unmount clears pending hover timer and calls onHidePeek(id, 'ho
   }
 });
 
-test("keyboard 'p' (sidebar.pin) dismisses an open peek card and toggles pin (N2)", () => {
+test("keyboard 'p' is no longer bound to pin, while 'f2' (sidebar.rename) dismisses an open peek card", () => {
   const active = makeSession("s-active", { title: "Active Session" });
-  const target = makeSession("s-pin-kb", { title: "Keyboard Pin Target" });
+  const target = makeSession("s-rename-kb", { title: "Keyboard Rename Target" });
 
   const h = mountSidebar({
     initialSnapshot: makeSnapshot({
@@ -1565,13 +1580,14 @@ test("keyboard 'p' (sidebar.pin) dismisses an open peek card and toggles pin (N2
   });
 
   try {
-    const row = h.hoverRow("s-pin-kb");
+    const row = h.hoverRow("s-rename-kb");
     act(() => {
       row.focus();
     });
     h.advance(700);
-    assert.ok(h.getPeekCard(), "peek card should be visible before pressing 'p'");
+    assert.ok(h.getPeekCard(), "peek card should be visible before key press");
 
+    // Pressing 'p' must not dismiss peek or trigger removed sidebar.pin
     act(() => {
       row.dispatchEvent(
         new MiniEvent("keydown", {
@@ -1582,13 +1598,210 @@ test("keyboard 'p' (sidebar.pin) dismisses an open peek card and toggles pin (N2
         }),
       );
     });
+    assert.ok(
+      h.getPeekCard(),
+      "pressing 'p' must be a no-op after sidebar.pin removal",
+    );
+
+    // Pressing 'F2' enters inline rename and dismisses peek
+    act(() => {
+      row.dispatchEvent(
+        new MiniEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          key: "F2",
+          code: "F2",
+        }),
+      );
+    });
 
     assert.equal(
       h.hasPeekCard(),
       false,
-      "keyboard 'p' (sidebar.pin) must dismiss an open peek card",
+      "keyboard 'F2' (sidebar.rename) must dismiss an open peek card",
     );
-    assert.deepEqual(h.pinnedCalls, ["s-pin-kb"]);
+    assert.ok(
+      h.container.querySelector('input[aria-label="重命名会话"]'),
+      "inline rename input should appear",
+    );
+  } finally {
+    h.unmount();
+  }
+});
+
+test("Sidebar renders 4-tier status groups with unread dot, project priority ordering + collapsed unread dot, and 1s live subagent duration tick with zero idle timers", () => {
+  const baseNow = Date.now();
+  const sApproval = makeSession("s-approval", {
+    title: "Needs Approval",
+    status: "approval",
+    updatedAtMs: baseNow - 60_000,
+  });
+  const sRunningParent = makeSession("s-parent", {
+    title: "Parent With Running Subagent",
+    status: "idle",
+    updatedAtMs: baseNow - 50_000,
+  });
+  const sRunningSub = makeSession("s-sub-run", {
+    title: "Live Subagent",
+    origin: "subagent",
+    parentSessionId: "s-parent",
+    subagentLabel: "Live Subagent",
+    status: "running",
+    updatedAtMs: baseNow - 5_000,
+    subagentTiming: {
+      settledMs: 2_000,
+      active: { since: baseNow - 3_000, through: baseNow },
+    },
+  });
+  const sUnreadNew = makeSession("s-unread-new", {
+    title: "Just Completed",
+    status: "idle",
+    unread: true,
+    updatedAtMs: baseNow - 10_000,
+  });
+  const sUnreadOld = makeSession("s-unread-old", {
+    title: "Earlier Completed",
+    status: "idle",
+    unread: true,
+    updatedAtMs: baseNow - 30_000,
+  });
+  const sRecentPinned = makeSession("s-recent-pinned", {
+    title: "Old Pinned Session",
+    status: "idle",
+    pinned: true,
+    unread: false,
+    updatedAtMs: baseNow - 120_000,
+  });
+  const sRecentNewer = makeSession("s-recent-newer", {
+    title: "Newer Idle Session",
+    status: "idle",
+    unread: false,
+    updatedAtMs: baseNow - 20_000,
+  });
+
+  const h = mountSidebar({
+    initialSnapshot: makeSnapshot({
+      activeSessionId: "s-recent-newer",
+      sessions: [
+        sRecentPinned,
+        sUnreadOld,
+        sRecentNewer,
+        sUnreadNew,
+        sRunningParent,
+        sRunningSub,
+        sApproval,
+      ],
+    }),
+  });
+
+  try {
+    // 1. Verify 4 status buckets in exact order
+    const groups = h.container.querySelectorAll("[data-status-group]");
+    assert.deepEqual(
+      groups.map((g) => g.getAttribute("data-status-group")),
+      ["attention", "running", "unread", "recent"],
+    );
+    const groupTitles = groups.map(
+      (g) => g.querySelector(".session-group-title")?.textContent ?? "",
+    );
+    assert.deepEqual(groupTitles, ["待处理", "运行中", "待查看", "近期活跃"]);
+
+    // Unread group sorted newest first
+    const unreadRows = groups[2]!.querySelectorAll("[data-session-id]");
+    assert.deepEqual(
+      unreadRows.map((r) => r.getAttribute("data-session-id")),
+      ["s-unread-new", "s-unread-old"],
+    );
+
+    // Unread dot + bold title present on unread rows, no pin icon on pinned idle row
+    const unreadDot = unreadRows[0]!.querySelector(
+      '[data-testid="session-unread-dot"]',
+    );
+    assert.ok(unreadDot, "unread row must render unread status dot");
+    assert.equal(unreadDot.getAttribute("title"), "已完成，待查看");
+    assert.ok(
+      unreadRows[0]!.querySelector(".session-title.unread"),
+      "unread row must have bold .session-title.unread",
+    );
+
+    // Recent group ignores pinned flag and sorts by updatedAtMs descending
+    const recentRows = groups[3]!.querySelectorAll("[data-session-id]");
+    assert.deepEqual(
+      recentRows.map((r) => r.getAttribute("data-session-id")),
+      ["s-recent-newer", "s-recent-pinned"],
+    );
+    assert.equal(
+      recentRows[1]!.querySelector(".pin-slot-icon"),
+      null,
+      "pinned session must not render pin slot icon",
+    );
+
+    // 2. Verify live 1s subagent duration tick advances calmly in whole seconds
+    const subRow = h.container.querySelector('[data-session-id="s-sub-run"]');
+    assert.ok(subRow, "running subagent row should auto-expand and be visible");
+    const metricBefore =
+      subRow.querySelector(".session-metric.metric-working")?.textContent ?? "";
+    assert.match(metricBefore, /^\d+s$/);
+    const secBefore = Number(metricBefore.replace(/s$/, ""));
+
+    h.advance(3_000);
+    const metricAfter =
+      h.container
+        .querySelector('[data-session-id="s-sub-run"]')
+        ?.querySelector(".session-metric.metric-working")?.textContent ?? "";
+    assert.match(metricAfter, /^\d+s$/);
+    const secAfter = Number(metricAfter.replace(/s$/, ""));
+    assert.ok(
+      secAfter >= secBefore + 2,
+      `expected running subagent duration to advance by >=2s (${metricBefore} -> ${metricAfter})`,
+    );
+
+    // 3. Switch to project view and verify priority ordering within workspace
+    const projectBtn = h.container
+      .querySelectorAll(".segmented-mini button")
+      .find((btn) => btn.textContent.includes("按项目"));
+    assert.ok(projectBtn);
+    h.clickElement(projectBtn);
+
+    const projectSessionIds = h.container
+      .querySelectorAll("[data-session-id]")
+      .filter((el) => el.getAttribute("data-subagent") !== "true")
+      .map((el) => el.getAttribute("data-session-id"));
+    assert.deepEqual(projectSessionIds, [
+      "s-approval",
+      "s-parent",
+      "s-unread-new",
+      "s-unread-old",
+      "s-recent-newer",
+      "s-recent-pinned",
+    ]);
+
+    // 4. When all running/approval sessions finish and only unread/idle remain:
+    //    - collapsed workspace header shows .dot-unread
+    //    - zero live tick timers remain active
+    h.setSnapshot(
+      makeSnapshot({
+        activeSessionId: "s-recent-newer",
+        sessions: [sUnreadNew, sRecentNewer],
+      }),
+    );
+    assert.equal(
+      h.win.activeTimerCount,
+      0,
+      "no live duration timer should run when all visible sessions are idle",
+    );
+
+    const wsChevron = h.container.querySelector("button.ws-tree-chevron");
+    assert.ok(wsChevron);
+    h.clickElement(wsChevron);
+
+    const collapsedUnreadDot = h.container.querySelector(
+      ".ws-tree-meta .status-dot.dot-unread",
+    );
+    assert.ok(
+      collapsedUnreadDot,
+      "collapsed workspace header should surface .dot-unread when unseen completions exist without higher urgency",
+    );
   } finally {
     h.unmount();
   }

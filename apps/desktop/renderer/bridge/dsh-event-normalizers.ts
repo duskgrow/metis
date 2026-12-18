@@ -1189,6 +1189,31 @@ export function normalizeCommandDoneEvent(
   };
 }
 
+export function extractOpenTurnStart(raw: unknown): number | undefined {
+  const rec = isRec(raw) ? raw : {};
+  const list = Array.isArray(raw)
+    ? raw
+    : Array.isArray(rec.records)
+      ? rec.records
+      : Array.isArray(rec.events)
+        ? rec.events
+        : Array.isArray(rec.messages)
+          ? rec.messages
+          : [];
+  let openStart: number | undefined;
+  for (const item of list) {
+    const ev = unwrapEvent(item);
+    if (!ev) continue;
+    const kind = str(ev.type) ?? str(ev.kind) ?? "";
+    if (kind === "turn/start") {
+      openStart = num(ev.time) ?? (isRec(item) ? num(item.time) : undefined);
+    } else if (kind === "turn/end") {
+      openStart = undefined;
+    }
+  }
+  return openStart;
+}
+
 export function normalizeChatHistory(
   raw: unknown,
   telemetry?: SessionTelemetry,
@@ -1236,7 +1261,7 @@ export function normalizeChatHistory(
       continue;
     }
     if (kind === "turn/start") {
-      turnStart = num(ev?.time);
+      turnStart = num(ev?.time) ?? (isRec(item) ? num(item.time) : undefined);
       continue;
     }
     if (kind === "request/context" && telemetry && ev) {
@@ -1310,9 +1335,28 @@ export function normalizeChatHistory(
             if (tc.id) toolCallTimes.set(tc.id, msgTime);
           }
         }
+        if (
+          turnStart !== undefined &&
+          !msg.receipt &&
+          !msg.systemContext &&
+          msg.startedAt === undefined
+        ) {
+          msg.startedAt = turnStart;
+        }
         mergeAssistantMessageIntoList(out, msg);
       } else out.push(msg);
       seq = Math.max(seq + 1, msg.seq + 1);
+    }
+  }
+  if (turnStart !== undefined) {
+    for (let i = out.length - 1; i >= 0; i -= 1) {
+      const m = out[i];
+      if (!m || m.receipt) continue;
+      if (m.role === "user" || m.systemContext) break;
+      if (m.role === "assistant" && m.elapsedMs === undefined) {
+        m.startedAt = turnStart;
+        break;
+      }
     }
   }
   if (!opts?.isRunning) settleRunningTools(out);

@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
-import type { ManagedChildProcess } from '@metis/acp-runtime'
+import {
+  makeAcpSubagentSessionId,
+  type ManagedChildProcess,
+} from '@metis/acp-runtime'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
   ACP_ROUTES,
@@ -1977,6 +1980,358 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
       }
     } finally {
       await service1.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('coalesceSessionEvents preserves earliest timestamp across thought_chunk, assistant message_chunk, chunked session_message, and tool_call updates', () => {
+    const coalesced = coalesceSessionEvents([
+      {
+        seq: 1,
+        timestamp: 1_000,
+        event: { kind: 'thought_chunk', sessionId: 's1', messageId: 'th-1', text: 'Plan ' },
+      },
+      {
+        seq: 2,
+        timestamp: 1_450,
+        event: { kind: 'thought_chunk', sessionId: 's1', messageId: 'th-1', text: 'step 1' },
+      },
+      {
+        seq: 3,
+        timestamp: 2_000,
+        event: {
+          kind: 'tool_call',
+          sessionId: 's1',
+          tool: { toolCallId: 'tc-1', name: 'read_file', status: 'in_progress', rawInput: { Path: 'a.ts' } },
+        },
+      },
+      {
+        seq: 4,
+        timestamp: 2_750,
+        event: {
+          kind: 'tool_call',
+          sessionId: 's1',
+          tool: { toolCallId: 'tc-1', name: 'read_file', status: 'completed', rawOutput: 'ok' },
+        },
+      },
+      {
+        seq: 5,
+        timestamp: 3_000,
+        event: { kind: 'message_chunk', sessionId: 's1', role: 'assistant', messageId: 'm-1', text: 'Hello ' },
+      },
+      {
+        seq: 6,
+        timestamp: 3_900,
+        event: { kind: 'message_chunk', sessionId: 's1', role: 'assistant', messageId: 'm-1', text: 'world' },
+      },
+      {
+        seq: 7,
+        timestamp: 4_000,
+        event: {
+          kind: 'session_message',
+          sessionId: 's1',
+          role: 'child_reply',
+          messageId: 'sm-1',
+          isChunk: true,
+          text: 'Part 1 ',
+        },
+      },
+      {
+        seq: 8,
+        timestamp: 4_600,
+        event: {
+          kind: 'session_message',
+          sessionId: 's1',
+          role: 'child_reply',
+          messageId: 'sm-1',
+          isChunk: true,
+          text: 'Part 2',
+        },
+      },
+    ])
+
+    assert.equal(coalesced.length, 4)
+    assert.deepEqual(
+      coalesced.map((e) => ({ seq: e.seq, timestamp: e.timestamp, kind: e.event.kind })),
+      [
+        { seq: 2, timestamp: 1_000, kind: 'thought_chunk' },
+        { seq: 4, timestamp: 2_000, kind: 'tool_call' },
+        { seq: 6, timestamp: 3_000, kind: 'message_chunk' },
+        { seq: 8, timestamp: 4_000, kind: 'session_message' },
+      ],
+    )
+    assert.equal(coalesced[0]?.event.kind === 'thought_chunk' && coalesced[0].event.text, 'Plan step 1')
+    assert.equal(coalesced[1]?.event.kind === 'tool_call' && coalesced[1].event.tool.status, 'completed')
+    assert.equal(coalesced[1]?.event.kind === 'tool_call' && coalesced[1].event.tool.rawOutput, 'ok')
+    assert.equal(coalesced[2]?.event.kind === 'message_chunk' && coalesced[2].event.text, 'Hello world')
+    assert.equal(coalesced[3]?.event.kind === 'session_message' && coalesced[3].event.text, 'Part 1 Part 2')
+  })
+
+  it('hydrateAgySubagentTranscript preserves JSONL timestamps instead of click-in time', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-agy-ts-'))
+    const workDir = join(dir, 'workspace')
+    const brainDir = join(dir, 'brain')
+    const parentDriverId = 'agy-parent-ts-1'
+    const childDriverId = 'agy-child-ts-1'
+    mkdirSync(workDir, { recursive: true })
+    mkdirSync(join(brainDir, parentDriverId, '.system_generated', 'subagents'), { recursive: true })
+    mkdirSync(join(brainDir, childDriverId, '.system_generated', 'logs'), { recursive: true })
+
+    const t0 = Date.parse('2026-12-18T03:00:00.000Z')
+    const t1 = Date.parse('2026-12-18T03:00:04.000Z')
+    const t2 = Date.parse('2026-12-18T03:00:07.000Z')
+    const t3 = Date.parse('2026-12-18T03:00:12.000Z')
+    // Simulate user clicking into the finished subagent 2 hours later
+    let clock = t3 + 2 * 60 * 60 * 1000
+
+    writeFileSync(
+      join(brainDir, parentDriverId, '.system_generated', 'subagents', `${childDriverId}.json`),
+      JSON.stringify({
+        conversationId: childDriverId,
+        subagentDescriptor: { typeName: 'research', role: 'History Worker' },
+        state: 'SUBAGENT_STATE_ALIVE',
+        spawnStepIndex: 1,
+        createdAt: new Date(t0).toISOString(),
+        updatedAt: new Date(t3).toISOString(),
+      }),
+      'utf8',
+    )
+    writeFileSync(
+      join(brainDir, childDriverId, '.system_generated', 'logs', 'transcript_full.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: new Date(t0).toISOString(),
+          content: 'Check history.',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: new Date(t1).toISOString(),
+          thinking: 'Reading logs.',
+          input_tokens: 400,
+          output_tokens: 50,
+          tool_calls: [{ name: 'read_file', args: { Path: '/repo/x.ts' } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: new Date(t2).toISOString(),
+          content: 'ok',
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: new Date(t3).toISOString(),
+          input_tokens: 300,
+          output_tokens: 80,
+          content: 'Finished checking.',
+        }),
+      ].join('\n'),
+      'utf8',
+    )
+
+    const createDriverChild = (): ManagedChildProcess => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      let buf = ''
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (line) {
+            const msg = JSON.parse(line) as { id?: number; method?: string }
+            if (msg.method === 'initialize') {
+              agentToClient.write(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'agy' } },
+                }) + '\n',
+              )
+            } else if (msg.method === 'session/new') {
+              agentToClient.write(
+                JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: parentDriverId } }) + '\n',
+              )
+            }
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      return {
+        pid: 99101,
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        stderr: new PassThrough(),
+        killed: false,
+        exitCode: null,
+        kill: () => true,
+        on: () => {},
+        once: () => {},
+      } as unknown as ManagedChildProcess
+    }
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      agyBrainDir: brainDir,
+      now: () => clock,
+      spawnImpl: createDriverChild,
+    })
+
+    const handler = createAcpFetchHandler(service)
+    try {
+      await service.createSession({ driverId: 'agy', cwd: workDir })
+      await handler(new Request(`http://127.0.0.1${ACP_ROUTES.sessions}`))
+
+      const childMetisId = makeAcpSubagentSessionId('agy', childDriverId)
+      await service.hydrateSessionEvents(childMetisId, { force: true })
+
+      const res = service.getSessionEvents(childMetisId, 0)
+      assert.ok(res.events.length >= 5)
+      // Every single hydrated event must carry its historical JSONL timestamp (NOT click-in clock)
+      for (const env of res.events) {
+        assert.ok(env.timestamp <= t3, `expected timestamp <= ${t3}, got ${env.timestamp} for ${env.event.kind}`)
+        assert.ok(env.timestamp >= t0, `expected timestamp >= ${t0}, got ${env.timestamp} for ${env.event.kind}`)
+      }
+      const delegated = res.events.find((e) => e.event.kind === 'session_message' && e.event.role === 'delegated_task')
+      const thought = res.events.find((e) => e.event.kind === 'thought_chunk')
+      const tool = res.events.find((e) => e.event.kind === 'tool_call')
+      const assistant = res.events.find((e) => e.event.kind === 'message_chunk' && e.event.role === 'assistant')
+      assert.equal(delegated?.timestamp, t0)
+      assert.equal(thought?.timestamp, t1)
+      // Coalesced tool_call preserves earliest (start) timestamp t1
+      assert.equal(tool?.timestamp, t1)
+      assert.equal(assistant?.timestamp, t3)
+      // Subagent lastTelemetry.completedAtMs must NOT jump to click-in time
+      assert.equal(res.session.lastTelemetry?.completedAtMs, t3)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('records state_update running/idle boundaries with accurate turn start and end timestamps for v1 and v2 prompts', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-turn-bounds-'))
+    const workDir = join(dir, 'workspace')
+    mkdirSync(workDir, { recursive: true })
+    let clock = 50_000
+
+    const createV2NoRunningChild = (): ManagedChildProcess => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      let buf = ''
+      const send = (frame: Record<string, unknown>) => {
+        agentToClient.write(JSON.stringify(frame) + '\n')
+      }
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (line) {
+            const msg = JSON.parse(line) as { id?: number; method?: string; params?: Record<string, unknown> }
+            if (msg.method === 'initialize') {
+              send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { protocolVersion: 2, agentCapabilities: {}, agentInfo: { name: 'v2-mock' } },
+              })
+            } else if (msg.method === 'session/new') {
+              send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'drv-v2-1' } })
+            } else if (msg.method === 'session/prompt') {
+              const sid = String(msg.params?.sessionId ?? '')
+              send({ jsonrpc: '2.0', id: msg.id, result: { messageId: 'ack-1' } })
+              // Advance clock as streaming progresses (driver never emits state_update: running)
+              setImmediate(() => {
+                clock += 2_000
+                send({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: sid,
+                    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'First ' } },
+                  },
+                })
+                clock += 3_000
+                send({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: sid,
+                    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Second' } },
+                  },
+                })
+                clock += 1_000
+                send({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: sid,
+                    update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+                  },
+                })
+              })
+            }
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      return {
+        pid: 99102,
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        stderr: new PassThrough(),
+        killed: false,
+        exitCode: null,
+        kill: () => true,
+        on: () => {},
+        once: () => {},
+      } as unknown as ManagedChildProcess
+    }
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      now: () => clock,
+      spawnImpl: createV2NoRunningChild,
+    })
+
+    try {
+      const created = await service.createSession({ driverId: 'agy', cwd: workDir })
+      clock = 60_000
+      await service.sendPrompt({ sessionId: created.sessionId, text: 'Run turn' })
+
+      const replay = service.getSessionEvents(created.sessionId, 0)
+      const runningEvents = replay.events.filter(
+        (e) => e.event.kind === 'state_update' && e.event.state === 'running',
+      )
+      const idleEvents = replay.events.filter(
+        (e) => e.event.kind === 'state_update' && e.event.state === 'idle',
+      )
+      const assistantEvents = replay.events.filter(
+        (e) => e.event.kind === 'message_chunk' && e.event.role === 'assistant',
+      )
+
+      assert.equal(runningEvents.length, 1)
+      assert.equal(runningEvents[0]?.timestamp, 60_000)
+      assert.equal(assistantEvents.length, 1)
+      // Coalesced assistant chunk preserves earliest chunk timestamp (62_000), NOT final chunk (65_000)
+      assert.equal(assistantEvents[0]?.timestamp, 62_000)
+      assert.equal(idleEvents.length, 1)
+      assert.equal(idleEvents[0]?.timestamp, 66_000)
+    } finally {
+      await service.dispose()
       safeRemoveTree(dir)
     }
   })

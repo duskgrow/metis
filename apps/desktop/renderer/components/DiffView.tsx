@@ -32,6 +32,9 @@ import type {
   DiffFileEntry,
   InlineDiffComment,
   RendererBridge,
+  TurnChangeAnnouncement,
+  TurnSubagentChangeRef,
+  WorkspaceGitStatus,
 } from "../bridge/types";
 import { formatBinding } from "../keyboard/registry";
 import {
@@ -85,6 +88,8 @@ interface WorkspaceDiffResultShape {
   isGitRepo?: boolean;
   expired?: boolean;
   truncated?: boolean;
+  fingerprint?: string;
+  fingerprintOnly?: boolean;
   files: ExtendedDiffFileEntry[];
 }
 
@@ -97,7 +102,12 @@ export interface WorkspaceDiffQueryOpts {
   path?: string;
   oldPath?: string;
   summaryOnly?: boolean;
+  fingerprintOnly?: boolean;
   fileIndex?: number;
+  subagentTurns?: readonly TurnSubagentChangeRef[];
+  sourceSessionId?: string;
+  sourceTurnSeq?: number;
+  sourceFileIndex?: number;
 }
 
 export interface DiffViewProps {
@@ -108,11 +118,13 @@ export interface DiffViewProps {
   isDraftSession?: boolean;
   wide?: boolean;
   active?: boolean;
+  diffRevision?: number;
+  gitStatusFingerprint?: string;
   focusedFilePath?: string | null;
   focusedLine?: number | null;
   focusedNonce?: number;
   focusedTurnSeq?: number | null;
-  availableTurns?: readonly { seq: number; turn: number }[];
+  availableTurns?: readonly TurnChangeAnnouncement[];
   comments?: readonly InlineDiffComment[];
   /** Compatibility alias for callers still passing inlineComments */
   inlineComments?: readonly InlineDiffComment[];
@@ -167,6 +179,68 @@ const MIN_VIEWER_W = 220;
 const KEYBOARD_NUDGE = 20;
 const FILTER_VISIBLE_THRESHOLD = 8;
 export const DIFF_BRACKET_CHORD_TIMEOUT_MS = 600;
+export const DIFF_AUTO_REFRESH_DEBOUNCE_MS = 350;
+export const DIFF_FINGERPRINT_POLL_MS = 4000;
+
+export function computeGitStatusFingerprint(
+  status: WorkspaceGitStatus | null | undefined,
+): string | undefined {
+  if (!status) return undefined;
+  return [
+    status.headSha ?? "",
+    status.branch ?? "",
+    status.dirtyCount ?? "",
+    status.stagedCount ?? "",
+    status.unstagedCount ?? "",
+    status.untrackedCount ?? "",
+    status.refreshedAt ?? "",
+  ].join("|");
+}
+
+export function getDiffFileEntryKey(
+  file: Pick<DiffFileEntry, "entryKey" | "path">,
+): string {
+  return file.entryKey ?? file.path;
+}
+
+export function findDiffFileByKeyOrPath<
+  T extends Pick<DiffFileEntry, "entryKey" | "path">,
+>(files: readonly T[], keyOrPath: string | null | undefined): T | null {
+  if (!keyOrPath) return null;
+  const exact = files.find((f) => getDiffFileEntryKey(f) === keyOrPath);
+  if (exact) return exact;
+  return files.find((f) => f.path === keyOrPath) ?? null;
+}
+
+export interface DiffFileSourceBadge {
+  readonly kind: "worktree" | "subagent";
+  readonly text: string;
+  readonly title: string;
+}
+
+export function getDiffFileSourceBadge(
+  file: Pick<
+    DiffFileEntry,
+    "sourceSessionId" | "sourceLabel" | "sourceCwd" | "isolatedCwd"
+  >,
+): DiffFileSourceBadge | null {
+  if (!file.sourceSessionId && !file.sourceLabel && !file.isolatedCwd) {
+    return null;
+  }
+  const kind = file.isolatedCwd ? "worktree" : "subagent";
+  const prefix = file.isolatedCwd ? "Worktree" : "子代理";
+  const label = file.sourceLabel?.trim();
+  const text = label ? `${prefix} · ${label}` : prefix;
+  const titleParts = [text];
+  if (file.sourceCwd?.trim()) {
+    titleParts.push(file.sourceCwd.trim());
+  }
+  return {
+    kind,
+    text,
+    title: titleParts.join(" — "),
+  };
+}
 
 export interface ResolvedDiffWorkspaceContext {
   readonly rawSessionId: string;
@@ -250,9 +324,14 @@ export function buildDiffQueryOpts(params: {
   mode: WorkspaceDiffScope;
   turnSeq?: number | null;
   summaryOnly?: boolean;
+  fingerprintOnly?: boolean;
   path?: string;
   oldPath?: string;
   fileIndex?: number;
+  subagentTurns?: readonly TurnSubagentChangeRef[];
+  sourceSessionId?: string;
+  sourceTurnSeq?: number;
+  sourceFileIndex?: number;
 }): WorkspaceDiffQueryOpts {
   const {
     hostId,
@@ -261,9 +340,14 @@ export function buildDiffQueryOpts(params: {
     mode,
     turnSeq,
     summaryOnly,
+    fingerprintOnly,
     path,
     oldPath,
     fileIndex,
+    subagentTurns,
+    sourceSessionId,
+    sourceTurnSeq,
+    sourceFileIndex,
   } = params;
   return {
     ...(hostId ? { hostId } : {}),
@@ -272,41 +356,57 @@ export function buildDiffQueryOpts(params: {
     mode,
     ...(mode === "turn" && turnSeq != null ? { seq: turnSeq } : {}),
     ...(summaryOnly ? { summaryOnly: true } : {}),
+    ...(fingerprintOnly ? { fingerprintOnly: true } : {}),
     ...(path ? { path } : {}),
     ...(oldPath ? { oldPath } : {}),
     ...(fileIndex !== undefined ? { fileIndex } : {}),
+    ...(mode === "turn" && subagentTurns && subagentTurns.length > 0
+      ? { subagentTurns }
+      : {}),
+    ...(mode === "turn" && sourceSessionId ? { sourceSessionId } : {}),
+    ...(mode === "turn" && sourceTurnSeq !== undefined
+      ? { sourceTurnSeq }
+      : {}),
+    ...(mode === "turn" && sourceFileIndex !== undefined
+      ? { sourceFileIndex }
+      : {}),
   };
 }
 
 export function stepDiffFilePath(
-  files: readonly { path: string }[],
-  currentPath: string | null,
+  files: readonly { path: string; entryKey?: string }[],
+  currentKeyOrPath: string | null,
   direction: "next" | "prev",
   opts?: { wrap?: boolean },
 ): string | null {
   if (files.length === 0) return null;
   const wrap = opts?.wrap ?? true;
-  if (currentPath === null) {
-    return direction === "next"
-      ? (files[0]?.path ?? null)
-      : (files[files.length - 1]?.path ?? null);
+  if (currentKeyOrPath === null) {
+    const picked = direction === "next" ? files[0] : files[files.length - 1];
+    return picked ? getDiffFileEntryKey(picked) : null;
   }
-  const currentIdx = files.findIndex((f) => f.path === currentPath);
+  let currentIdx = files.findIndex(
+    (f) => getDiffFileEntryKey(f) === currentKeyOrPath,
+  );
   if (currentIdx < 0) {
-    return direction === "next"
-      ? (files[0]?.path ?? null)
-      : (files[files.length - 1]?.path ?? null);
+    currentIdx = files.findIndex((f) => f.path === currentKeyOrPath);
+  }
+  if (currentIdx < 0) {
+    const picked = direction === "next" ? files[0] : files[files.length - 1];
+    return picked ? getDiffFileEntryKey(picked) : null;
   }
   if (direction === "next") {
     const nextIdx = wrap
       ? (currentIdx + 1) % files.length
       : Math.min(files.length - 1, currentIdx + 1);
-    return files[nextIdx]?.path ?? null;
+    const nextFile = files[nextIdx];
+    return nextFile ? getDiffFileEntryKey(nextFile) : null;
   }
   const prevIdx = wrap
     ? (currentIdx - 1 + files.length) % files.length
     : Math.max(0, currentIdx - 1);
-  return files[prevIdx]?.path ?? null;
+  const prevFile = files[prevIdx];
+  return prevFile ? getDiffFileEntryKey(prevFile) : null;
 }
 
 function isEditableKeyboardTarget(target: EventTarget | null): boolean {
@@ -319,9 +419,37 @@ function isEditableKeyboardTarget(target: EventTarget | null): boolean {
 const MAX_SUMMARY_CACHE_ENTRIES = 32;
 const MAX_FILE_DETAIL_CACHE_ENTRIES = 160;
 
-const summaryCache = new Map<string, WorkspaceDiffResultShape>();
-const fileDetailCache = new Map<string, ExtendedDiffFileEntry>();
-const lastSeenTurnSeqBySession = new Map<string, number>();
+export interface WorkingTreeSignalSnapshot {
+  readonly diffRevision: number | undefined;
+  readonly gitStatusFingerprint: string | undefined;
+  readonly latestTurnSeq: number | null;
+}
+
+export interface DiffCacheStore {
+  readonly summaryCache: Map<string, WorkspaceDiffResultShape>;
+  readonly fileDetailCache: Map<string, ExtendedDiffFileEntry>;
+  readonly staleWorkingTreeKeys: Set<string>;
+  readonly staleTurnKeys: Set<string>;
+  readonly lastSeenWorkingTreeSignals: Map<string, WorkingTreeSignalSnapshot>;
+  readonly lastSeenTurnRevisionByKey: Map<string, number>;
+}
+
+export function createDiffCacheStore(): DiffCacheStore {
+  return {
+    summaryCache: new Map<string, WorkspaceDiffResultShape>(),
+    fileDetailCache: new Map<string, ExtendedDiffFileEntry>(),
+    staleWorkingTreeKeys: new Set<string>(),
+    staleTurnKeys: new Set<string>(),
+    lastSeenWorkingTreeSignals: new Map<string, WorkingTreeSignalSnapshot>(),
+    lastSeenTurnRevisionByKey: new Map<string, number>(),
+  };
+}
+
+const defaultDiffCacheStore = createDiffCacheStore();
+const summaryCache = defaultDiffCacheStore.summaryCache;
+const fileDetailCache = defaultDiffCacheStore.fileDetailCache;
+const staleWorkingTreeKeys = defaultDiffCacheStore.staleWorkingTreeKeys;
+const staleTurnKeys = defaultDiffCacheStore.staleTurnKeys;
 
 let persistedListHeight = DEFAULT_LIST_H;
 let persistedListWidth = DEFAULT_LIST_W;
@@ -349,14 +477,355 @@ function lruSet<T>(
   }
 }
 
-function invalidateCacheForSummaryKey(summaryKey: string): void {
-  summaryCache.delete(summaryKey);
+export function invalidateCacheForSummaryKey(
+  summaryKey: string,
+  store: DiffCacheStore = defaultDiffCacheStore,
+): void {
+  store.summaryCache.delete(summaryKey);
+  store.staleWorkingTreeKeys.delete(summaryKey);
+  store.staleTurnKeys.delete(summaryKey);
   const prefix = `${summaryKey}::`;
-  for (const key of Array.from(fileDetailCache.keys())) {
+  for (const key of Array.from(store.fileDetailCache.keys())) {
     if (key.startsWith(prefix)) {
-      fileDetailCache.delete(key);
+      store.fileDetailCache.delete(key);
     }
   }
+}
+
+export function areDiffSummariesEquivalent(
+  prev: Pick<
+    WorkspaceDiffResultShape,
+    | "scope"
+    | "baseSha"
+    | "turn"
+    | "turnSeq"
+    | "isGitRepo"
+    | "expired"
+    | "truncated"
+    | "fingerprint"
+    | "files"
+  >,
+  next: Pick<
+    WorkspaceDiffResultShape,
+    | "scope"
+    | "baseSha"
+    | "turn"
+    | "turnSeq"
+    | "isGitRepo"
+    | "expired"
+    | "truncated"
+    | "fingerprint"
+    | "files"
+  >,
+): boolean {
+  if (prev.scope !== next.scope) return false;
+  if ((prev.baseSha ?? "") !== (next.baseSha ?? "")) return false;
+  if (prev.turn !== next.turn || prev.turnSeq !== next.turnSeq) return false;
+  if (prev.isGitRepo !== next.isGitRepo) return false;
+  if (prev.expired !== next.expired) return false;
+  if (prev.truncated !== next.truncated) return false;
+  const prevFp = prev.fingerprint?.trim() ?? "";
+  const nextFp = next.fingerprint?.trim() ?? "";
+  if (prevFp || nextFp) {
+    if (prevFp !== nextFp) return false;
+  }
+  if (prev.files.length !== next.files.length) return false;
+  for (let i = 0; i < prev.files.length; i += 1) {
+    const a = prev.files[i]!;
+    const b = next.files[i]!;
+    if (
+      getDiffFileEntryKey(a) !== getDiffFileEntryKey(b) ||
+      a.path !== b.path ||
+      (a.oldPath ?? "") !== (b.oldPath ?? "") ||
+      a.status !== b.status ||
+      a.added !== b.added ||
+      a.removed !== b.removed ||
+      a.kind !== b.kind ||
+      a.fileIndex !== b.fileIndex ||
+      a.sourceSessionId !== b.sourceSessionId ||
+      a.sourceLabel !== b.sourceLabel ||
+      a.sourceCwd !== b.sourceCwd ||
+      a.sourceTurnSeq !== b.sourceTurnSeq ||
+      a.sourceFileIndex !== b.sourceFileIndex ||
+      a.isolatedCwd !== b.isolatedCwd
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function shouldRevalidateAfterFingerprintProbe(
+  cached:
+    | Pick<
+        WorkspaceDiffResultShape,
+        | "scope"
+        | "fingerprint"
+        | "baseSha"
+        | "turn"
+        | "turnSeq"
+        | "isGitRepo"
+        | "expired"
+        | "truncated"
+        | "files"
+      >
+    | null
+    | undefined,
+  probe: Pick<
+    WorkspaceDiffResultShape,
+    | "scope"
+    | "fingerprint"
+    | "fingerprintOnly"
+    | "baseSha"
+    | "turn"
+    | "turnSeq"
+    | "isGitRepo"
+    | "expired"
+    | "truncated"
+    | "files"
+  >,
+): boolean {
+  if (!cached) return true;
+  const probeFp = probe.fingerprint?.trim();
+  const cachedFp = cached.fingerprint?.trim();
+  if (probeFp) {
+    return probeFp !== cachedFp;
+  }
+  if (probe.fingerprintOnly === true) {
+    if (
+      probe.isGitRepo !== undefined &&
+      probe.isGitRepo !== cached.isGitRepo
+    ) {
+      return true;
+    }
+    if (probe.baseSha !== undefined && probe.baseSha !== cached.baseSha) {
+      return true;
+    }
+    return false;
+  }
+  return !areDiffSummariesEquivalent(cached, probe);
+}
+
+export type WorkingTreeSignalAction =
+  | "noop"
+  | "mark-stale"
+  | "schedule-revalidate";
+
+export function recordWorkingTreeSignal(
+  store: DiffCacheStore,
+  params: {
+    workingTreeSummaryKey: string;
+    active: boolean;
+    effectiveMode: WorkspaceDiffScope;
+    diffRevision: number | undefined;
+    gitStatusFingerprint: string | undefined;
+    latestTurnSeq: number | null;
+  },
+): WorkingTreeSignalAction {
+  const {
+    workingTreeSummaryKey,
+    active,
+    effectiveMode,
+    diffRevision,
+    gitStatusFingerprint,
+    latestTurnSeq,
+  } = params;
+  const nextSignal: WorkingTreeSignalSnapshot = {
+    diffRevision,
+    gitStatusFingerprint,
+    latestTurnSeq,
+  };
+  const prevSignal = store.lastSeenWorkingTreeSignals.get(
+    workingTreeSummaryKey,
+  );
+  store.lastSeenWorkingTreeSignals.set(workingTreeSummaryKey, nextSignal);
+
+  if (!prevSignal) {
+    return "noop";
+  }
+
+  const revisionChanged =
+    diffRevision !== undefined && diffRevision !== prevSignal.diffRevision;
+  const gitChanged =
+    gitStatusFingerprint !== undefined &&
+    gitStatusFingerprint !== prevSignal.gitStatusFingerprint;
+  const turnAdvanced =
+    latestTurnSeq !== null &&
+    (prevSignal.latestTurnSeq === null ||
+      latestTurnSeq > prevSignal.latestTurnSeq);
+
+  if (!revisionChanged && !gitChanged && !turnAdvanced) {
+    return "noop";
+  }
+
+  if (!active || effectiveMode !== "working-tree") {
+    store.staleWorkingTreeKeys.add(workingTreeSummaryKey);
+    return "mark-stale";
+  }
+
+  store.staleWorkingTreeKeys.delete(workingTreeSummaryKey);
+  return "schedule-revalidate";
+}
+
+export function shouldRevalidateOnActivate(
+  store: DiffCacheStore,
+  params: {
+    summaryKey: string;
+    effectiveMode: WorkspaceDiffScope;
+  },
+): boolean {
+  const { summaryKey, effectiveMode } = params;
+  if (effectiveMode === "working-tree") {
+    return (
+      store.staleWorkingTreeKeys.has(summaryKey) ||
+      store.summaryCache.has(summaryKey)
+    );
+  }
+  return store.staleTurnKeys.has(summaryKey);
+}
+
+export type TurnRevisionAction =
+  | "noop"
+  | "mark-stale"
+  | "revalidate-now";
+
+export function checkTurnRevisionInvalidation(
+  store: DiffCacheStore,
+  params: {
+    turnSummaryKey: string;
+    revision: number | undefined;
+    active: boolean;
+  },
+): TurnRevisionAction {
+  const { turnSummaryKey, revision, active } = params;
+  if (revision === undefined) return "noop";
+  const prev = store.lastSeenTurnRevisionByKey.get(turnSummaryKey);
+  if (prev === undefined) {
+    store.lastSeenTurnRevisionByKey.set(turnSummaryKey, revision);
+    return "noop";
+  }
+  if (revision <= prev) return "noop";
+  store.lastSeenTurnRevisionByKey.set(turnSummaryKey, revision);
+  if (!active) {
+    invalidateCacheForSummaryKey(turnSummaryKey, store);
+    store.staleTurnKeys.add(turnSummaryKey);
+    return "mark-stale";
+  }
+  store.staleTurnKeys.delete(turnSummaryKey);
+  return "revalidate-now";
+}
+
+export interface DiffReconcilePlan {
+  readonly skipped: boolean;
+  readonly invalidatedDetailKeys: readonly string[];
+  readonly nextSelectedKey: string | null;
+  readonly shouldRefetchSelectedDetail: boolean;
+}
+
+export function planDiffSummaryReconciliation(params: {
+  summaryKey: string;
+  prevSummary: WorkspaceDiffResultShape | null | undefined;
+  nextSummary: WorkspaceDiffResultShape;
+  selectedKey: string | null;
+  cachedDetailKeys: readonly string[];
+}): DiffReconcilePlan {
+  const {
+    summaryKey,
+    prevSummary,
+    nextSummary,
+    selectedKey,
+    cachedDetailKeys,
+  } = params;
+
+  if (prevSummary && areDiffSummariesEquivalent(prevSummary, nextSummary)) {
+    return {
+      skipped: true,
+      invalidatedDetailKeys: [],
+      nextSelectedKey: selectedKey,
+      shouldRefetchSelectedDetail: false,
+    };
+  }
+
+  const prevByKey = new Map<string, ExtendedDiffFileEntry>();
+  if (prevSummary) {
+    for (const f of prevSummary.files) {
+      prevByKey.set(getDiffFileEntryKey(f), f);
+    }
+  }
+  const nextByKey = new Map<string, ExtendedDiffFileEntry>();
+  for (const f of nextSummary.files) {
+    nextByKey.set(getDiffFileEntryKey(f), f);
+  }
+
+  const fingerprintChanged = Boolean(
+    prevSummary &&
+      ((prevSummary.fingerprint ?? "") !== (nextSummary.fingerprint ?? "") ||
+        (prevSummary.baseSha ?? "") !== (nextSummary.baseSha ?? "")),
+  );
+
+  const prefix = `${summaryKey}::`;
+  const invalidated: string[] = [];
+  const invalidatedSet = new Set<string>();
+
+  for (const fullKey of cachedDetailKeys) {
+    if (!fullKey.startsWith(prefix)) continue;
+    const entryKey = fullKey.slice(prefix.length);
+    const nextFile = nextByKey.get(entryKey);
+    const prevFile = prevByKey.get(entryKey);
+    if (!nextFile) {
+      invalidated.push(fullKey);
+      invalidatedSet.add(fullKey);
+      continue;
+    }
+    const statsChanged =
+      !prevFile ||
+      prevFile.path !== nextFile.path ||
+      (prevFile.oldPath ?? "") !== (nextFile.oldPath ?? "") ||
+      prevFile.status !== nextFile.status ||
+      prevFile.added !== nextFile.added ||
+      prevFile.removed !== nextFile.removed ||
+      prevFile.kind !== nextFile.kind ||
+      prevFile.fileIndex !== nextFile.fileIndex ||
+      prevFile.sourceSessionId !== nextFile.sourceSessionId ||
+      prevFile.sourceTurnSeq !== nextFile.sourceTurnSeq ||
+      prevFile.sourceFileIndex !== nextFile.sourceFileIndex;
+    if (statsChanged || fingerprintChanged) {
+      invalidated.push(fullKey);
+      invalidatedSet.add(fullKey);
+    }
+  }
+
+  let nextSelectedKey: string | null = selectedKey;
+  let matchedSelected: ExtendedDiffFileEntry | null = null;
+  if (selectedKey) {
+    matchedSelected = findDiffFileByKeyOrPath(nextSummary.files, selectedKey);
+    if (matchedSelected) {
+      nextSelectedKey = getDiffFileEntryKey(matchedSelected);
+    } else {
+      nextSelectedKey = null;
+    }
+  }
+
+  const selectedDetailKey = nextSelectedKey
+    ? `${summaryKey}::${nextSelectedKey}`
+    : null;
+  const selectedDetailInvalidated =
+    selectedDetailKey !== null &&
+    (invalidatedSet.has(selectedDetailKey) ||
+      (matchedSelected !== null &&
+        (!prevByKey.has(nextSelectedKey!) || fingerprintChanged)));
+  const shouldRefetchSelectedDetail = Boolean(
+    matchedSelected &&
+      !isFileDetailReady(matchedSelected) &&
+      selectedDetailInvalidated,
+  );
+
+  return {
+    skipped: false,
+    invalidatedDetailKeys: invalidated,
+    nextSelectedKey,
+    shouldRefetchSelectedDetail,
+  };
 }
 
 function isFileDetailReady(file: ExtendedDiffFileEntry): boolean {
@@ -413,6 +882,8 @@ async function fetchWorkspaceDiff(
     isGitRepo: raw?.isGitRepo,
     expired: raw?.expired,
     truncated: raw?.truncated,
+    fingerprint: raw?.fingerprint,
+    fingerprintOnly: raw?.fingerprintOnly,
     files: Array.isArray(raw?.files) ? raw.files : [],
   };
 }
@@ -560,9 +1031,14 @@ function resolveDiffSelectionFromDom(
   }
 
   if (!cardEl) return null;
+  const entryKey = cardEl.dataset.diffEntryKey;
   const filePath = cardEl.dataset.diffFile;
-  if (!filePath) return null;
-  const file = visibleFiles.find((f) => f.path === filePath);
+  if (!filePath && !entryKey) return null;
+  const file =
+    (entryKey
+      ? visibleFiles.find((f) => getDiffFileEntryKey(f) === entryKey)
+      : undefined) ??
+    (filePath ? visibleFiles.find((f) => f.path === filePath) : undefined);
   if (!file || file.hunks.length === 0) return null;
 
   const directStartRow =
@@ -705,6 +1181,47 @@ function findMatchingRowForLine(
   return oldMatch;
 }
 
+function hydrateDetailFromSummary(
+  matched: ExtendedDiffFileEntry,
+  summaryEntry: ExtendedDiffFileEntry | null,
+): ExtendedDiffFileEntry {
+  return {
+    ...matched,
+    ...(summaryEntry?.oldPath && !matched.oldPath
+      ? { oldPath: summaryEntry.oldPath }
+      : {}),
+    ...(summaryEntry?.fileIndex !== undefined &&
+    matched.fileIndex === undefined
+      ? { fileIndex: summaryEntry.fileIndex }
+      : {}),
+    ...(summaryEntry?.entryKey && !matched.entryKey
+      ? { entryKey: summaryEntry.entryKey }
+      : {}),
+    ...(summaryEntry?.sourceSessionId && !matched.sourceSessionId
+      ? { sourceSessionId: summaryEntry.sourceSessionId }
+      : {}),
+    ...(summaryEntry?.sourceLabel && !matched.sourceLabel
+      ? { sourceLabel: summaryEntry.sourceLabel }
+      : {}),
+    ...(summaryEntry?.sourceCwd && !matched.sourceCwd
+      ? { sourceCwd: summaryEntry.sourceCwd }
+      : {}),
+    ...(summaryEntry?.sourceTurnSeq !== undefined &&
+    matched.sourceTurnSeq === undefined
+      ? { sourceTurnSeq: summaryEntry.sourceTurnSeq }
+      : {}),
+    ...(summaryEntry?.sourceFileIndex !== undefined &&
+    matched.sourceFileIndex === undefined
+      ? { sourceFileIndex: summaryEntry.sourceFileIndex }
+      : {}),
+    ...(summaryEntry?.isolatedCwd !== undefined &&
+    matched.isolatedCwd === undefined
+      ? { isolatedCwd: summaryEntry.isolatedCwd }
+      : {}),
+    hunksLoaded: true,
+  };
+}
+
 export function DiffView({
   nodeId,
   workspaceId,
@@ -713,6 +1230,8 @@ export function DiffView({
   isDraftSession = false,
   wide = false,
   active = true,
+  diffRevision,
+  gitStatusFingerprint,
   focusedFilePath,
   focusedLine,
   focusedNonce,
@@ -815,9 +1334,39 @@ export function DiffView({
   const handledFocusKeyRef = useRef<string | null>(null);
   const selectedPathRef = useRef<string | null>(selectedPath);
   const manualRefreshSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const debounceTimerRef = useRef<number | null>(null);
+  const summaryFetchInFlightRef = useRef(false);
+  const revalidationInFlightKeyRef = useRef<string | null>(null);
+  const pendingSilentRevalidateKeyRef = useRef<string | null>(null);
+  const fingerprintProbeInFlightRef = useRef(false);
+  const prevActiveRef = useRef(active);
+  const prevEffectiveModeRef = useRef<WorkspaceDiffScope>(effectiveMode);
+
+  const [docVisible, setDocVisible] = useState<boolean>(() =>
+    typeof document !== "undefined"
+      ? document.visibilityState === "visible"
+      : true,
+  );
+  const [windowFocused, setWindowFocused] = useState<boolean>(() =>
+    typeof document !== "undefined" && typeof document.hasFocus === "function"
+      ? document.hasFocus()
+      : true,
+  );
 
   composerRef.current = composer;
   selectedPathRef.current = selectedPath;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const clearPendingBracket = useCallback(() => {
     if (pendingBracketRef.current !== null) {
@@ -829,6 +1378,7 @@ export function DiffView({
   useEffect(() => clearPendingBracket, [clearPendingBracket]);
 
   const sessionScopeKey = `${effectiveNodeId}::${effectiveWorkspaceId}::${effectiveSessionId}::${effectiveCwd ?? ""}`;
+  const workingTreeSummaryKey = `${sessionScopeKey}::working-tree::`;
   const prevScopeSessionRef = useRef<string>(sessionScopeKey);
 
   // Reset transient selection/turn state when switching node/workspace/session/cwd
@@ -836,6 +1386,10 @@ export function DiffView({
     if (prevScopeSessionRef.current === sessionScopeKey) return;
     prevScopeSessionRef.current = sessionScopeKey;
     clearPendingBracket();
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
     setPopover(null);
     setComposer(null);
     setDraftBody("");
@@ -866,23 +1420,6 @@ export function DiffView({
     clearPendingBracket,
   ]);
 
-  // Automatically invalidate working-tree cache whenever latestTurnSeq advances
-  useEffect(() => {
-    const prev = lastSeenTurnSeqBySession.get(sessionScopeKey);
-    if (prev === undefined) {
-      lastSeenTurnSeqBySession.set(sessionScopeKey, latestTurnSeq ?? -1);
-      return;
-    }
-    if (latestTurnSeq != null && latestTurnSeq > prev) {
-      lastSeenTurnSeqBySession.set(sessionScopeKey, latestTurnSeq);
-      invalidateCacheForSummaryKey(`${sessionScopeKey}::working-tree::`);
-      if (effectiveMode === "working-tree") {
-        manualRefreshSeqRef.current += 1;
-        setRefreshTick((n) => n + 1);
-      }
-    }
-  }, [sessionScopeKey, latestTurnSeq, effectiveMode]);
-
   // Switch automatically to turn mode when focusedTurnSeq is triggered
   useEffect(() => {
     if (focusedTurnSeq == null || !allowTurnMode) return;
@@ -910,15 +1447,17 @@ export function DiffView({
     return latestTurnSeq;
   }, [effectiveMode, selectedTurnSeq, turns, focusedTurnSeq, latestTurnSeq]);
 
-  const summaryKey = `${sessionScopeKey}::${effectiveMode}::${effectiveTurnSeq ?? ""}`;
-  const detailKey = selectedPath ? `${summaryKey}::${selectedPath}` : null;
+  const currentTurnEntry = useMemo(
+    () =>
+      effectiveMode === "turn" && effectiveTurnSeq != null
+        ? (turns.find((t) => t.seq === effectiveTurnSeq) ?? null)
+        : null,
+    [effectiveMode, effectiveTurnSeq, turns],
+  );
+  const currentTurnSubagentTurns = currentTurnEntry?.subagentTurns;
+  const currentTurnRevision = currentTurnEntry?.revision;
 
-  const pendingFocusedTurnSwitch =
-    allowTurnMode &&
-    focusedTurnSeq != null &&
-    focusedFilePath != null &&
-    selectedPath === focusedFilePath &&
-    (effectiveMode !== "turn" || effectiveTurnSeq !== focusedTurnSeq);
+  const summaryKey = `${sessionScopeKey}::${effectiveMode}::${effectiveTurnSeq ?? ""}`;
 
   // Instant 0ms cache lookup for summary
   const result = useMemo<WorkspaceDiffResultShape | null>(() => {
@@ -929,6 +1468,28 @@ export function DiffView({
   const files = result?.files ?? [];
   const summaryFilesRef = useRef<readonly ExtendedDiffFileEntry[]>(files);
   summaryFilesRef.current = files;
+  const resultRef = useRef<WorkspaceDiffResultShape | null>(result);
+  resultRef.current = result;
+
+  const selectedSummaryFile = useMemo(
+    () => findDiffFileByKeyOrPath(files, selectedPath),
+    [files, selectedPath],
+  );
+
+  const resolvedSelectedKey = selectedSummaryFile
+    ? getDiffFileEntryKey(selectedSummaryFile)
+    : selectedPath;
+  const detailKey = resolvedSelectedKey
+    ? `${summaryKey}::${resolvedSelectedKey}`
+    : null;
+
+  const pendingFocusedTurnSwitch =
+    allowTurnMode &&
+    focusedTurnSeq != null &&
+    focusedFilePath != null &&
+    (selectedPath === focusedFilePath ||
+      selectedSummaryFile?.path === focusedFilePath) &&
+    (effectiveMode !== "turn" || effectiveTurnSeq !== focusedTurnSeq);
 
   // Instant 0ms cache lookup for selected file detail
   const activeFileDetail = useMemo<ExtendedDiffFileEntry | null>(() => {
@@ -939,6 +1500,456 @@ export function DiffView({
 
   const activeFileRef = useRef<ExtendedDiffFileEntry | null>(activeFileDetail);
   activeFileRef.current = activeFileDetail;
+
+  const queryContextRef = useRef({
+    bridge,
+    active,
+    missingContext,
+    isDraft,
+    effectiveNodeId,
+    effectiveWorkspaceId,
+    effectiveSessionId,
+    effectiveCwd,
+    effectiveMode,
+    effectiveTurnSeq,
+    summaryKey,
+    subagentTurns: currentTurnSubagentTurns,
+  });
+  queryContextRef.current = {
+    bridge,
+    active,
+    missingContext,
+    isDraft,
+    effectiveNodeId,
+    effectiveWorkspaceId,
+    effectiveSessionId,
+    effectiveCwd,
+    effectiveMode,
+    effectiveTurnSeq,
+    summaryKey,
+    subagentTurns: currentTurnSubagentTurns,
+  };
+
+  const runSilentRevalidation = useCallback((expectedSummaryKey?: string) => {
+    const ctx = queryContextRef.current;
+    if (!mountedRef.current || !ctx.active || ctx.missingContext) return;
+    if ((ctx.isDraft || !ctx.effectiveSessionId) && ctx.effectiveMode === "turn") {
+      return;
+    }
+    const targetSummaryKey = ctx.summaryKey;
+    if (expectedSummaryKey && expectedSummaryKey !== targetSummaryKey) return;
+
+    if (
+      summaryFetchInFlightRef.current ||
+      revalidationInFlightKeyRef.current === targetSummaryKey
+    ) {
+      pendingSilentRevalidateKeyRef.current = targetSummaryKey;
+      return;
+    }
+
+    revalidationInFlightKeyRef.current = targetSummaryKey;
+    staleWorkingTreeKeys.delete(targetSummaryKey);
+    staleTurnKeys.delete(targetSummaryKey);
+    const capturedManualSeq = manualRefreshSeqRef.current;
+    const capturedSubagentTurns = ctx.subagentTurns;
+
+    void fetchWorkspaceDiff(
+      ctx.bridge,
+      ctx.effectiveNodeId,
+      ctx.effectiveWorkspaceId,
+      buildDiffQueryOpts({
+        hostId: ctx.effectiveNodeId,
+        sessionId: ctx.effectiveSessionId || undefined,
+        cwd: ctx.effectiveCwd,
+        mode: ctx.effectiveMode,
+        turnSeq: ctx.effectiveTurnSeq,
+        summaryOnly: true,
+        subagentTurns: capturedSubagentTurns,
+      }),
+    )
+      .then((res) => {
+        if (
+          !mountedRef.current ||
+          queryContextRef.current.summaryKey !== targetSummaryKey ||
+          manualRefreshSeqRef.current !== capturedManualSeq
+        ) {
+          return;
+        }
+
+        const prevSummary =
+          summaryCache.get(targetSummaryKey) ?? resultRef.current;
+        const plan = planDiffSummaryReconciliation({
+          summaryKey: targetSummaryKey,
+          prevSummary,
+          nextSummary: res,
+          selectedKey: selectedPathRef.current,
+          cachedDetailKeys: Array.from(fileDetailCache.keys()),
+        });
+
+        if (plan.skipped) {
+          if (!summaryCache.has(targetSummaryKey)) {
+            lruSet(
+              summaryCache,
+              targetSummaryKey,
+              res,
+              MAX_SUMMARY_CACHE_ENTRIES,
+            );
+          }
+          return;
+        }
+
+        for (const staleKey of plan.invalidatedDetailKeys) {
+          fileDetailCache.delete(staleKey);
+        }
+
+        lruSet(summaryCache, targetSummaryKey, res, MAX_SUMMARY_CACHE_ENTRIES);
+
+        for (const file of res.files) {
+          if (isFileDetailReady(file)) {
+            const entryKey = getDiffFileEntryKey(file);
+            const hydrated: ExtendedDiffFileEntry = {
+              ...file,
+              hunksLoaded: true,
+            };
+            const fullKey = `${targetSummaryKey}::${entryKey}`;
+            lruSet(
+              fileDetailCache,
+              fullKey,
+              hydrated,
+              MAX_FILE_DETAIL_CACHE_ENTRIES,
+            );
+            if (plan.nextSelectedKey === entryKey) {
+              setDetailState({ key: fullKey, file: hydrated });
+              setFileDetailError(null);
+            }
+          }
+        }
+
+        setSummaryState({ key: targetSummaryKey, result: res });
+        setSummaryError(null);
+
+        if (plan.nextSelectedKey !== selectedPathRef.current) {
+          setSelectedPath(plan.nextSelectedKey);
+        }
+
+        if (plan.shouldRefetchSelectedDetail && plan.nextSelectedKey) {
+          const matchedEntry = findDiffFileByKeyOrPath(
+            res.files,
+            plan.nextSelectedKey,
+          );
+          if (matchedEntry) {
+            const targetEntryKey = getDiffFileEntryKey(matchedEntry);
+            const targetDetailKey = `${targetSummaryKey}::${targetEntryKey}`;
+            void fetchWorkspaceDiff(
+              ctx.bridge,
+              ctx.effectiveNodeId,
+              ctx.effectiveWorkspaceId,
+              buildDiffQueryOpts({
+                hostId: ctx.effectiveNodeId,
+                sessionId: ctx.effectiveSessionId || undefined,
+                cwd: ctx.effectiveCwd,
+                mode: ctx.effectiveMode,
+                turnSeq: ctx.effectiveTurnSeq,
+                path: matchedEntry.path,
+                oldPath: matchedEntry.oldPath,
+                fileIndex: matchedEntry.fileIndex,
+                subagentTurns: capturedSubagentTurns,
+                sourceSessionId: matchedEntry.sourceSessionId,
+                sourceTurnSeq: matchedEntry.sourceTurnSeq,
+                sourceFileIndex: matchedEntry.sourceFileIndex,
+              }),
+            )
+              .then((detailRes) => {
+                if (
+                  !mountedRef.current ||
+                  queryContextRef.current.summaryKey !== targetSummaryKey ||
+                  manualRefreshSeqRef.current !== capturedManualSeq
+                ) {
+                  return;
+                }
+                const currentSel = selectedPathRef.current;
+                if (
+                  currentSel !== targetEntryKey &&
+                  currentSel !== matchedEntry.path
+                ) {
+                  return;
+                }
+                const detailMatched =
+                  findDiffFileByKeyOrPath(detailRes.files, targetEntryKey) ??
+                  detailRes.files.find((f) => f.path === matchedEntry.path) ??
+                  detailRes.files[0] ??
+                  null;
+                if (detailMatched) {
+                  const hydrated = hydrateDetailFromSummary(
+                    detailMatched,
+                    matchedEntry,
+                  );
+                  lruSet(
+                    fileDetailCache,
+                    targetDetailKey,
+                    hydrated,
+                    MAX_FILE_DETAIL_CACHE_ENTRIES,
+                  );
+                  setDetailState({ key: targetDetailKey, file: hydrated });
+                  setFileDetailError(null);
+                }
+              })
+              .catch(() => {
+                // Keep existing visible detail on transient background failure
+              });
+          }
+        }
+      })
+      .catch(() => {
+        // Keep currently rendered summary intact on transient background error
+      })
+      .finally(() => {
+        if (revalidationInFlightKeyRef.current === targetSummaryKey) {
+          revalidationInFlightKeyRef.current = null;
+        }
+        const pendingKey = pendingSilentRevalidateKeyRef.current;
+        if (
+          pendingKey &&
+          pendingKey === queryContextRef.current.summaryKey &&
+          mountedRef.current &&
+          queryContextRef.current.active
+        ) {
+          pendingSilentRevalidateKeyRef.current = null;
+          if (debounceTimerRef.current !== null) {
+            window.clearTimeout(debounceTimerRef.current);
+          }
+          debounceTimerRef.current = window.setTimeout(() => {
+            debounceTimerRef.current = null;
+            if (mountedRef.current) {
+              runSilentRevalidation(pendingKey);
+            }
+          }, DIFF_AUTO_REFRESH_DEBOUNCE_MS);
+        }
+      });
+  }, []);
+
+  const scheduleSilentRevalidation = useCallback(
+    (expectedSummaryKey: string) => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        runSilentRevalidation(expectedSummaryKey);
+      }, DIFF_AUTO_REFRESH_DEBOUNCE_MS);
+    },
+    [runSilentRevalidation],
+  );
+
+  // Event-driven working-tree auto-refresh (diffRevision, gitStatusFingerprint, latestTurnSeq)
+  useEffect(() => {
+    if (missingContext) return;
+    const action = recordWorkingTreeSignal(defaultDiffCacheStore, {
+      workingTreeSummaryKey,
+      active,
+      effectiveMode,
+      diffRevision,
+      gitStatusFingerprint,
+      latestTurnSeq,
+    });
+    if (action === "schedule-revalidate") {
+      scheduleSilentRevalidation(workingTreeSummaryKey);
+    }
+  }, [
+    missingContext,
+    workingTreeSummaryKey,
+    active,
+    effectiveMode,
+    diffRevision,
+    gitStatusFingerprint,
+    latestTurnSeq,
+    scheduleSilentRevalidation,
+  ]);
+
+  // Turn mode revision watching (e.g. async DSH subagent completes and attaches changes)
+  useEffect(() => {
+    if (missingContext || effectiveMode !== "turn" || effectiveTurnSeq == null) {
+      return;
+    }
+    const action = checkTurnRevisionInvalidation(defaultDiffCacheStore, {
+      turnSummaryKey: summaryKey,
+      revision: currentTurnRevision,
+      active,
+    });
+    if (action === "revalidate-now") {
+      runSilentRevalidation(summaryKey);
+    }
+  }, [
+    missingContext,
+    effectiveMode,
+    effectiveTurnSeq,
+    summaryKey,
+    currentTurnRevision,
+    active,
+    runSilentRevalidation,
+  ]);
+
+  // Cancel pending debounced revalidation when hidden or mode/scope changes
+  useEffect(() => {
+    if (!active && debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }, [active, summaryKey]);
+
+  // Trigger silent revalidation when becoming visible (active false -> true) or returning to working-tree
+  useEffect(() => {
+    const becameActive = !prevActiveRef.current && active;
+    const switchedToWorkingTree =
+      prevEffectiveModeRef.current !== "working-tree" &&
+      effectiveMode === "working-tree";
+    prevActiveRef.current = active;
+    prevEffectiveModeRef.current = effectiveMode;
+
+    if (!active || missingContext) return;
+    if (
+      (becameActive || switchedToWorkingTree) &&
+      shouldRevalidateOnActivate(defaultDiffCacheStore, {
+        summaryKey,
+        effectiveMode,
+      })
+    ) {
+      runSilentRevalidation(summaryKey);
+    }
+  }, [
+    active,
+    effectiveMode,
+    missingContext,
+    summaryKey,
+    runSilentRevalidation,
+  ]);
+
+  // Track window focus & document visibility; silently revalidate on return when active
+  useEffect(() => {
+    const onFocus = () => {
+      setWindowFocused(true);
+      const ctx = queryContextRef.current;
+      if (
+        ctx.active &&
+        !ctx.missingContext &&
+        ctx.effectiveMode === "working-tree" &&
+        shouldRevalidateOnActivate(defaultDiffCacheStore, {
+          summaryKey: ctx.summaryKey,
+          effectiveMode: ctx.effectiveMode,
+        })
+      ) {
+        runSilentRevalidation(ctx.summaryKey);
+      }
+    };
+    const onBlur = () => {
+      setWindowFocused(false);
+    };
+    const onVisibilityChange = () => {
+      const visible = document.visibilityState === "visible";
+      setDocVisible(visible);
+      if (!visible) return;
+      const ctx = queryContextRef.current;
+      if (
+        ctx.active &&
+        !ctx.missingContext &&
+        ctx.effectiveMode === "working-tree" &&
+        shouldRevalidateOnActivate(defaultDiffCacheStore, {
+          summaryKey: ctx.summaryKey,
+          effectiveMode: ctx.effectiveMode,
+        })
+      ) {
+        runSilentRevalidation(ctx.summaryKey);
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [runSilentRevalidation]);
+
+  // Lightweight periodic fingerprint polling ONLY while visible, active, focused, and in working-tree mode
+  useEffect(() => {
+    if (
+      !active ||
+      effectiveMode !== "working-tree" ||
+      missingContext ||
+      !docVisible ||
+      !windowFocused
+    ) {
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      const ctx = queryContextRef.current;
+      if (
+        !mountedRef.current ||
+        !ctx.active ||
+        ctx.effectiveMode !== "working-tree" ||
+        ctx.missingContext
+      ) {
+        return;
+      }
+      if (
+        summaryFetchInFlightRef.current ||
+        revalidationInFlightKeyRef.current !== null ||
+        fingerprintProbeInFlightRef.current
+      ) {
+        return;
+      }
+
+      const probeSummaryKey = ctx.summaryKey;
+      fingerprintProbeInFlightRef.current = true;
+
+      void fetchWorkspaceDiff(
+        ctx.bridge,
+        ctx.effectiveNodeId,
+        ctx.effectiveWorkspaceId,
+        buildDiffQueryOpts({
+          hostId: ctx.effectiveNodeId,
+          sessionId: ctx.effectiveSessionId || undefined,
+          cwd: ctx.effectiveCwd,
+          mode: "working-tree",
+          fingerprintOnly: true,
+        }),
+      )
+        .then((probe) => {
+          if (
+            !mountedRef.current ||
+            queryContextRef.current.summaryKey !== probeSummaryKey ||
+            !queryContextRef.current.active
+          ) {
+            return;
+          }
+          const cached =
+            summaryCache.get(probeSummaryKey) ?? resultRef.current;
+          if (shouldRevalidateAfterFingerprintProbe(cached, probe)) {
+            runSilentRevalidation(probeSummaryKey);
+          }
+        })
+        .catch(() => {
+          // Ignore transient fingerprint probe failures
+        })
+        .finally(() => {
+          fingerprintProbeInFlightRef.current = false;
+        });
+    }, DIFF_FINGERPRINT_POLL_MS);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [
+    active,
+    effectiveMode,
+    missingContext,
+    docVisible,
+    windowFocused,
+    summaryKey,
+    runSilentRevalidation,
+  ]);
 
   // Summary-first fetching (with instant cache hydration)
   useEffect(() => {
@@ -971,8 +1982,14 @@ export function DiffView({
       return;
     }
 
+    // Do not start network summary fetches while DiffView is hidden
+    if (!active) {
+      return;
+    }
+
     let alive = true;
     const capturedRefreshSeq = manualRefreshSeqRef.current;
+    summaryFetchInFlightRef.current = true;
     setLoadingSummary(true);
     setSummaryError(null);
     setPopover(null);
@@ -988,26 +2005,34 @@ export function DiffView({
         mode: effectiveMode,
         turnSeq: effectiveTurnSeq,
         summaryOnly: true,
+        subagentTurns: currentTurnSubagentTurns,
       }),
     )
       .then((res) => {
         if (!alive) return;
+        staleWorkingTreeKeys.delete(summaryKey);
+        staleTurnKeys.delete(summaryKey);
         lruSet(summaryCache, summaryKey, res, MAX_SUMMARY_CACHE_ENTRIES);
         for (const file of res.files) {
           if (isFileDetailReady(file)) {
+            const entryKey = getDiffFileEntryKey(file);
             const hydrated: ExtendedDiffFileEntry = {
               ...file,
               hunksLoaded: true,
             };
+            const fullKey = `${summaryKey}::${entryKey}`;
             lruSet(
               fileDetailCache,
-              `${summaryKey}::${file.path}`,
+              fullKey,
               hydrated,
               MAX_FILE_DETAIL_CACHE_ENTRIES,
             );
-            if (selectedPathRef.current === file.path) {
+            if (
+              selectedPathRef.current === entryKey ||
+              selectedPathRef.current === file.path
+            ) {
               setDetailState({
-                key: `${summaryKey}::${file.path}`,
+                key: fullKey,
                 file: hydrated,
               });
               setLoadingFileDetail(false);
@@ -1020,7 +2045,7 @@ export function DiffView({
         if (
           capturedRefreshSeq > 0 &&
           selectedPathRef.current &&
-          !res.files.some((f) => f.path === selectedPathRef.current)
+          !findDiffFileByKeyOrPath(res.files, selectedPathRef.current)
         ) {
           setSelectedPath(null);
         }
@@ -1031,12 +2056,27 @@ export function DiffView({
           err instanceof Error && err.message ? err.message : "加载 Diff 失败",
         );
         setLoadingSummary(false);
+      })
+      .finally(() => {
+        summaryFetchInFlightRef.current = false;
+        const pendingKey = pendingSilentRevalidateKeyRef.current;
+        if (
+          pendingKey &&
+          pendingKey === queryContextRef.current.summaryKey &&
+          mountedRef.current &&
+          queryContextRef.current.active
+        ) {
+          pendingSilentRevalidateKeyRef.current = null;
+          scheduleSilentRevalidation(pendingKey);
+        }
       });
 
     return () => {
       alive = false;
+      summaryFetchInFlightRef.current = false;
     };
   }, [
+    active,
     bridge,
     effectiveNodeId,
     effectiveWorkspaceId,
@@ -1045,16 +2085,18 @@ export function DiffView({
     isDraft,
     effectiveMode,
     effectiveTurnSeq,
+    currentTurnSubagentTurns,
     summaryKey,
     missingContext,
     refreshTick,
+    scheduleSilentRevalidation,
   ]);
 
   // On-demand single-file detail fetch (with instant cache hydration)
   useEffect(() => {
     if (
       missingContext ||
-      !selectedPath ||
+      !resolvedSelectedKey ||
       !detailKey ||
       pendingFocusedTurnSwitch ||
       ((isDraft || !effectiveSessionId) && effectiveMode === "turn")
@@ -1076,9 +2118,15 @@ export function DiffView({
       return;
     }
 
+    if (!active) {
+      return;
+    }
+
     const freshSummary = summaryCache.get(summaryKey);
-    const summaryEntry =
-      freshSummary?.files.find((f) => f.path === selectedPath) ?? null;
+    const summaryEntry = findDiffFileByKeyOrPath(
+      freshSummary?.files ?? summaryFilesRef.current,
+      resolvedSelectedKey,
+    );
     if (summaryEntry && isFileDetailReady(summaryEntry)) {
       const hydrated: ExtendedDiffFileEntry = {
         ...summaryEntry,
@@ -1096,6 +2144,7 @@ export function DiffView({
       return;
     }
 
+    const targetPath = summaryEntry?.path ?? resolvedSelectedKey;
     let alive = true;
     setLoadingFileDetail(true);
     setFileDetailError(null);
@@ -1110,29 +2159,24 @@ export function DiffView({
         cwd: effectiveCwd,
         mode: effectiveMode,
         turnSeq: effectiveTurnSeq,
-        path: selectedPath,
+        path: targetPath,
         oldPath: summaryEntry?.oldPath,
         fileIndex: summaryEntry?.fileIndex,
+        subagentTurns: currentTurnSubagentTurns,
+        sourceSessionId: summaryEntry?.sourceSessionId,
+        sourceTurnSeq: summaryEntry?.sourceTurnSeq,
+        sourceFileIndex: summaryEntry?.sourceFileIndex,
       }),
     )
       .then((res) => {
         if (!alive) return;
         const matched =
-          res.files.find((f) => f.path === selectedPath) ??
+          findDiffFileByKeyOrPath(res.files, resolvedSelectedKey) ??
+          res.files.find((f) => f.path === targetPath) ??
           res.files[0] ??
           null;
         if (matched) {
-          const hydrated: ExtendedDiffFileEntry = {
-            ...matched,
-            ...(summaryEntry?.oldPath && !matched.oldPath
-              ? { oldPath: summaryEntry.oldPath }
-              : {}),
-            ...(summaryEntry?.fileIndex !== undefined &&
-            matched.fileIndex === undefined
-              ? { fileIndex: summaryEntry.fileIndex }
-              : {}),
-            hunksLoaded: true,
-          };
+          const hydrated = hydrateDetailFromSummary(matched, summaryEntry);
           lruSet(
             fileDetailCache,
             detailKey,
@@ -1141,9 +2185,10 @@ export function DiffView({
           );
           setDetailState({ key: detailKey, file: hydrated });
         } else {
-          const latestSummaryEntry =
-            summaryFilesRef.current.find((f) => f.path === selectedPath) ??
-            null;
+          const latestSummaryEntry = findDiffFileByKeyOrPath(
+            summaryFilesRef.current,
+            resolvedSelectedKey,
+          );
           if (latestSummaryEntry) {
             const hydrated: ExtendedDiffFileEntry = {
               ...latestSummaryEntry,
@@ -1177,6 +2222,7 @@ export function DiffView({
       alive = false;
     };
   }, [
+    active,
     bridge,
     effectiveNodeId,
     effectiveWorkspaceId,
@@ -1185,8 +2231,9 @@ export function DiffView({
     isDraft,
     effectiveMode,
     effectiveTurnSeq,
+    currentTurnSubagentTurns,
     summaryKey,
-    selectedPath,
+    resolvedSelectedKey,
     detailKey,
     pendingFocusedTurnSwitch,
     missingContext,
@@ -1202,10 +2249,14 @@ export function DiffView({
     gutterDragRef.current = null;
     setGutterDrag(null);
     setFlashRowKey(null);
-    if (scrollRef.current && focusedFilePath !== selectedPath) {
+    if (
+      scrollRef.current &&
+      focusedFilePath !== selectedPath &&
+      focusedFilePath !== selectedSummaryFile?.path
+    ) {
       scrollRef.current.scrollTop = 0;
     }
-  }, [detailKey, focusedFilePath, selectedPath]);
+  }, [detailKey, focusedFilePath, selectedPath, selectedSummaryFile?.path]);
 
   const totals = useMemo(
     () =>
@@ -1225,17 +2276,10 @@ export function DiffView({
     return files.filter(
       (f) =>
         f.path.toLowerCase().includes(q) ||
-        (f.oldPath ? f.oldPath.toLowerCase().includes(q) : false),
+        (f.oldPath ? f.oldPath.toLowerCase().includes(q) : false) ||
+        (f.sourceLabel ? f.sourceLabel.toLowerCase().includes(q) : false),
     );
   }, [files, fileFilter]);
-
-  const selectedSummaryFile = useMemo(
-    () =>
-      selectedPath
-        ? (files.find((f) => f.path === selectedPath) ?? null)
-        : null,
-    [files, selectedPath],
-  );
 
   const diffMeta = useMemo(
     () => ({
@@ -1258,9 +2302,9 @@ export function DiffView({
       loadingFileDetail ||
       pendingFocusedTurnSwitch ||
       !focusedFilePath ||
-      selectedPath !== focusedFilePath ||
       !activeFileDetail ||
-      activeFileDetail.path !== focusedFilePath
+      (activeFileDetail.path !== focusedFilePath &&
+        getDiffFileEntryKey(activeFileDetail) !== focusedFilePath)
     ) {
       return;
     }
@@ -1272,7 +2316,13 @@ export function DiffView({
     const cardEl = scrollEl.querySelector<HTMLElement>(
       ".diff-file-card[data-diff-file]",
     );
-    if (!cardEl || cardEl.dataset.diffFile !== focusedFilePath) return;
+    if (
+      !cardEl ||
+      (cardEl.dataset.diffFile !== focusedFilePath &&
+        cardEl.dataset.diffEntryKey !== focusedFilePath)
+    ) {
+      return;
+    }
 
     handledFocusKeyRef.current = focusKey;
 
@@ -1283,7 +2333,10 @@ export function DiffView({
         "button[data-diff-list-path]",
       );
       for (const btn of listButtons) {
-        if (btn.dataset.diffListPath === focusedFilePath) {
+        if (
+          btn.dataset.diffListKey === focusedFilePath ||
+          btn.dataset.diffListPath === focusedFilePath
+        ) {
           btn.scrollIntoView({ block: "nearest" });
           break;
         }
@@ -1481,7 +2534,10 @@ export function DiffView({
           "button[data-diff-list-path]",
         );
         for (const btn of buttons) {
-          if (btn.dataset.diffListPath === prevPath) {
+          if (
+            btn.dataset.diffListKey === prevPath ||
+            btn.dataset.diffListPath === prevPath
+          ) {
             targetBtn = btn;
             break;
           }
@@ -1684,8 +2740,8 @@ export function DiffView({
   };
 
   const jumpToDiffFile = useCallback(
-    (targetPath: string, opts?: { focusButton?: boolean }) => {
-      setSelectedPath(targetPath);
+    (targetKey: string, opts?: { focusButton?: boolean }) => {
+      setSelectedPath(targetKey);
       window.requestAnimationFrame(() => {
         const listEl = listRef.current;
         if (listEl && listEl.isConnected) {
@@ -1693,7 +2749,10 @@ export function DiffView({
             "button[data-diff-list-path]",
           );
           for (const btn of buttons) {
-            if (btn.dataset.diffListPath === targetPath) {
+            if (
+              btn.dataset.diffListKey === targetKey ||
+              btn.dataset.diffListPath === targetKey
+            ) {
               btn.scrollIntoView({ block: "nearest", behavior: "smooth" });
               if (opts?.focusButton) {
                 btn.focus({ preventScroll: true });
@@ -1773,7 +2832,7 @@ export function DiffView({
       if (e.key === "f" && !e.shiftKey && navigableFiles.length > 0) {
         const nextPath = stepDiffFilePath(
           navigableFiles,
-          selectedPath,
+          resolvedSelectedKey,
           pending === "]" ? "next" : "prev",
           { wrap: true },
         );
@@ -1810,7 +2869,7 @@ export function DiffView({
         e.key === "j" || e.key === "ArrowDown" ? "next" : "prev";
       const targetPath = stepDiffFilePath(
         navigableFiles,
-        selectedPath,
+        resolvedSelectedKey,
         direction,
         { wrap: false },
       );
@@ -1939,6 +2998,11 @@ export function DiffView({
   };
 
   const handleManualRefresh = () => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    pendingSilentRevalidateKeyRef.current = null;
     manualRefreshSeqRef.current += 1;
     invalidateCacheForSummaryKey(summaryKey);
     setSummaryError(null);
@@ -2085,8 +3149,13 @@ export function DiffView({
     }
 
     const file = activeFileDetail;
+    const fileEntryKey = getDiffFileEntryKey(file);
     return (
-      <article className="diff-file-card" data-diff-file={file.path}>
+      <article
+        className="diff-file-card"
+        data-diff-file={file.path}
+        data-diff-entry-key={fileEntryKey}
+      >
         {file.kind === "binary" ? (
           <div className="diff-file-placeholder">
             二进制文件，暂不支持行内预览
@@ -2412,9 +3481,14 @@ export function DiffView({
           ? { width: listWidth }
           : { height: listHeight };
     const headerFile = activeFileDetail ?? selectedSummaryFile;
-    const selectedFileCommentCount = selectedPath
-      ? activeComments.filter((c) => c.filePath === selectedPath).length
-      : 0;
+    const headerSourceBadge = headerFile
+      ? getDiffFileSourceBadge(headerFile)
+      : null;
+    const selectedFileCommentCount = headerFile
+      ? activeComments.filter((c) => c.filePath === headerFile.path).length
+      : selectedPath
+        ? activeComments.filter((c) => c.filePath === selectedPath).length
+        : 0;
 
     return (
       <div ref={splitRef} className={splitClass}>
@@ -2477,20 +3551,26 @@ export function DiffView({
               </div>
             ) : (
               filteredFiles.map((file) => {
+                const entryKey = getDiffFileEntryKey(file);
                 const commentCount = activeComments.filter(
                   (c) => c.filePath === file.path,
                 ).length;
-                const active = selectedPath === file.path;
+                const isSelected = resolvedSelectedKey === entryKey;
                 const displayPath = formatDisplayPath(file);
+                const sourceBadge = getDiffFileSourceBadge(file);
+                const buttonTitle = sourceBadge
+                  ? `${displayPath} (${sourceBadge.title})`
+                  : displayPath;
                 return (
                   <button
-                    key={file.path}
+                    key={entryKey}
                     type="button"
                     role="listitem"
-                    className={`diff-file-btn mono ${active ? "active" : ""}`}
+                    className={`diff-file-btn mono ${isSelected ? "active" : ""}`}
+                    data-diff-list-key={entryKey}
                     data-diff-list-path={file.path}
-                    onClick={() => setSelectedPath(file.path)}
-                    title={displayPath}
+                    onClick={() => setSelectedPath(entryKey)}
+                    title={buttonTitle}
                   >
                     <span className="diff-file-name">
                       <span
@@ -2501,6 +3581,15 @@ export function DiffView({
                       <span className="diff-file-path">
                         {renderFormattedPath(file)}
                       </span>
+                      {sourceBadge && (
+                        <span
+                          className={`diff-source-badge ${sourceBadge.kind}`}
+                          title={sourceBadge.title}
+                          data-testid="diff-file-source-badge"
+                        >
+                          {sourceBadge.text}
+                        </span>
+                      )}
                     </span>
                     <span className="diff-file-stats mono tnum">
                       {commentCount > 0 && (
@@ -2587,6 +3676,15 @@ export function DiffView({
                       ? renderFormattedPath(headerFile)
                       : renderFormattedPath({ path: selectedPath })}
                   </span>
+                  {headerSourceBadge && (
+                    <span
+                      className={`diff-source-badge ${headerSourceBadge.kind}`}
+                      title={headerSourceBadge.title}
+                      data-testid="diff-viewer-source-badge"
+                    >
+                      {headerSourceBadge.text}
+                    </span>
+                  )}
                 </div>
                 <div className="diff-viewer-head-actions">
                   {selectedFileCommentCount > 0 && (
