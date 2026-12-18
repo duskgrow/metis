@@ -23,14 +23,161 @@ function recomputeContextPct(telemetry: SessionTelemetry): void {
   telemetry.contextPct = win && win > 0 ? Math.min(100, Math.round((used / win) * 100)) : 0
 }
 
+interface ProjectionTelemetryFlags {
+  hasTokenUsage: boolean
+  hasContextPressure: boolean
+}
+
+const projectionFlagsByTelemetry = new WeakMap<SessionTelemetry, ProjectionTelemetryFlags>()
+
+function getProjectionFlags(telemetry: SessionTelemetry): ProjectionTelemetryFlags {
+  let flags = projectionFlagsByTelemetry.get(telemetry)
+  if (!flags) {
+    flags = { hasTokenUsage: false, hasContextPressure: false }
+    projectionFlagsByTelemetry.set(telemetry, flags)
+  }
+  return flags
+}
+
+export function copyProjectionFlags(
+  from: SessionTelemetry | undefined,
+  to: SessionTelemetry,
+): void {
+  if (!from) return
+  const src = projectionFlagsByTelemetry.get(from)
+  if (!src) return
+  const dst = getProjectionFlags(to)
+  if (src.hasTokenUsage) dst.hasTokenUsage = true
+  if (src.hasContextPressure) dst.hasContextPressure = true
+}
+
+export function mergeSessionTelemetry(
+  prev: SessionTelemetry | undefined,
+  incoming: SessionTelemetry,
+  overrides?: Partial<
+    Pick<SessionTelemetry, 'hostName' | 'branch' | 'mcpConnected' | 'backgroundJobs'>
+  >,
+): SessionTelemetry {
+  if (!prev) {
+    const next: SessionTelemetry = {
+      ...incoming,
+      ...(overrides ?? {}),
+    }
+    copyProjectionFlags(incoming, next)
+    return next
+  }
+
+  const next: SessionTelemetry = { ...prev }
+  const incomingHasTokens =
+    (incoming.uncachedInputTokens ?? 0) > 0 ||
+    (incoming.cacheReadTokens ?? 0) > 0 ||
+    (incoming.cacheWriteTokens ?? 0) > 0 ||
+    (incoming.outputTokens ?? 0) > 0
+  if (incomingHasTokens) {
+    if (incoming.uncachedInputTokens !== undefined) {
+      next.uncachedInputTokens = incoming.uncachedInputTokens
+    }
+    if (incoming.cacheReadTokens !== undefined) {
+      next.cacheReadTokens = incoming.cacheReadTokens
+    }
+    if (incoming.cacheWriteTokens !== undefined) {
+      next.cacheWriteTokens = incoming.cacheWriteTokens
+    }
+    if (incoming.outputTokens !== undefined) {
+      next.outputTokens = incoming.outputTokens
+    }
+    if (incoming.cacheHitPct > 0) {
+      next.cacheHitPct = incoming.cacheHitPct
+    } else {
+      const totalIn =
+        (next.uncachedInputTokens ?? 0) +
+        (next.cacheReadTokens ?? 0) +
+        (next.cacheWriteTokens ?? 0)
+      if (totalIn > 0) {
+        next.cacheHitPct = Math.round(((next.cacheReadTokens ?? 0) / totalIn) * 100)
+      }
+    }
+  } else if (incoming.cacheHitPct > 0 && next.cacheHitPct === 0) {
+    next.cacheHitPct = incoming.cacheHitPct
+  }
+
+  let contextChanged = false
+  if (incoming.contextWindow !== undefined && incoming.contextWindow > 0) {
+    next.contextWindow = incoming.contextWindow
+    contextChanged = true
+  }
+  if (incoming.contextUsedTokens !== undefined && incoming.contextUsedTokens > 0) {
+    next.contextUsedTokens = incoming.contextUsedTokens
+    if (incoming.contextTokens) next.contextTokens = incoming.contextTokens
+    if (incoming.contextPct > 0) next.contextPct = incoming.contextPct
+    contextChanged = true
+  } else {
+    if (incoming.contextTokens && !next.contextTokens) {
+      next.contextTokens = incoming.contextTokens
+    }
+    if (incoming.contextPct > 0 && next.contextPct === 0) {
+      next.contextPct = incoming.contextPct
+    }
+  }
+  if (contextChanged && next.contextUsedTokens !== undefined && next.contextUsedTokens > 0) {
+    const win = next.contextWindow
+    if (win && win > 0) {
+      next.contextPct = Math.min(100, Math.round((next.contextUsedTokens / win) * 100))
+    }
+    if (!next.contextTokens) {
+      next.contextTokens = formatTokenCount(next.contextUsedTokens)
+    }
+  }
+
+  if (
+    incoming.systemTokens !== undefined &&
+    (incoming.systemTokens > 0 || next.systemTokens === undefined)
+  ) {
+    next.systemTokens = incoming.systemTokens
+  }
+  if (
+    incoming.toolsTokens !== undefined &&
+    (incoming.toolsTokens > 0 || next.toolsTokens === undefined)
+  ) {
+    next.toolsTokens = incoming.toolsTokens
+  }
+  if (
+    incoming.messageTokens !== undefined &&
+    (incoming.messageTokens > 0 || next.messageTokens === undefined)
+  ) {
+    next.messageTokens = incoming.messageTokens
+  }
+
+  if (incoming.tokPerSec > 0) next.tokPerSec = incoming.tokPerSec
+  if (incoming.ttftMs !== undefined && incoming.ttftMs > 0) next.ttftMs = incoming.ttftMs
+  if (incoming.llmMs !== undefined && incoming.llmMs > 0) next.llmMs = incoming.llmMs
+  if (incoming.toolMs !== undefined && incoming.toolMs > 0) next.toolMs = incoming.toolMs
+
+  if (overrides) {
+    if (overrides.hostName !== undefined) next.hostName = overrides.hostName
+    if (overrides.branch !== undefined) next.branch = overrides.branch
+    if (overrides.mcpConnected !== undefined) next.mcpConnected = overrides.mcpConnected
+    if (overrides.backgroundJobs !== undefined) next.backgroundJobs = overrides.backgroundJobs
+  }
+
+  copyProjectionFlags(prev, next)
+  copyProjectionFlags(incoming, next)
+  return next
+}
+
 export function applyProjectionsToTelemetry(telemetry: SessionTelemetry, values: Record<string, unknown>): boolean {
   let changed = false
+  const flags = getProjectionFlags(telemetry)
   const cp = isRec(values.contextPressure) ? values.contextPressure : null
   if (cp) {
     const cw = num(cp.contextWindow)
     if (cw !== undefined && cw > 0) { telemetry.contextWindow = Math.round(cw); changed = true }
     const used = num(cp.projectedTokens) ?? num(cp.pressureTokens)
-    if (used !== undefined && used >= 0) { telemetry.contextUsedTokens = Math.round(used); changed = true }
+    if (used !== undefined && used >= 0) {
+      telemetry.contextUsedTokens = Math.round(used)
+      if (used > 0) flags.hasContextPressure = true
+      changed = true
+    }
     if (changed) recomputeContextPct(telemetry)
   }
   const cb = isRec(values.contextBreakdown) ? values.contextBreakdown : null
@@ -51,6 +198,14 @@ export function applyProjectionsToTelemetry(telemetry: SessionTelemetry, values:
     if (uncached !== undefined || cacheRead !== undefined || cacheWrite !== undefined) {
       const totalIn = (telemetry.uncachedInputTokens ?? 0) + (telemetry.cacheReadTokens ?? 0) + (telemetry.cacheWriteTokens ?? 0)
       telemetry.cacheHitPct = totalIn > 0 ? Math.round(((telemetry.cacheReadTokens ?? 0) / totalIn) * 100) : 0
+    }
+    if (
+      (uncached !== undefined && uncached > 0) ||
+      (output !== undefined && output > 0) ||
+      (cacheRead !== undefined && cacheRead > 0) ||
+      (cacheWrite !== undefined && cacheWrite > 0)
+    ) {
+      flags.hasTokenUsage = true
     }
   }
   const ss = isRec(values.sessionStats) ? values.sessionStats : null
@@ -86,18 +241,111 @@ export function applyUsageToTelemetry(telemetry: SessionTelemetry, usage: unknow
   const input = num(usage.inputTokens) ?? num(usage.uncachedInputTokens)
   const cacheRead = num(usage.cacheReadTokens), cacheWrite = num(usage.cacheWriteTokens), output = num(usage.outputTokens)
   if (input === undefined && cacheRead === undefined && cacheWrite === undefined && output === undefined) return false
-  if (input !== undefined) telemetry.uncachedInputTokens = Math.round(input)
-  if (cacheRead !== undefined) telemetry.cacheReadTokens = Math.round(cacheRead)
-  if (cacheWrite !== undefined) telemetry.cacheWriteTokens = Math.round(cacheWrite)
-  if (output !== undefined) telemetry.outputTokens = Math.round(output)
-  const totalIn = (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
-  if (totalIn > 0) {
-    telemetry.cacheHitPct = Math.round(((cacheRead ?? 0) / totalIn) * 100)
-    telemetry.contextUsedTokens = Math.round(totalIn)
-    if (!telemetry.contextWindow && contextWindowFallback && contextWindowFallback > 0) telemetry.contextWindow = Math.round(contextWindowFallback)
-    recomputeContextPct(telemetry)
+  const flags = projectionFlagsByTelemetry.get(telemetry)
+  let changed = false
+  if (!flags?.hasTokenUsage) {
+    if (input !== undefined) { telemetry.uncachedInputTokens = Math.round(input); changed = true }
+    if (cacheRead !== undefined) { telemetry.cacheReadTokens = Math.round(cacheRead); changed = true }
+    if (cacheWrite !== undefined) { telemetry.cacheWriteTokens = Math.round(cacheWrite); changed = true }
+    if (output !== undefined) { telemetry.outputTokens = Math.round(output); changed = true }
+    const totalIn = (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
+    if (totalIn > 0) {
+      telemetry.cacheHitPct = Math.round(((cacheRead ?? 0) / totalIn) * 100)
+      changed = true
+    }
   }
-  return true
+  const totalIn = (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
+  if (!telemetry.contextWindow && contextWindowFallback && contextWindowFallback > 0) {
+    telemetry.contextWindow = Math.round(contextWindowFallback)
+    recomputeContextPct(telemetry)
+    changed = true
+  }
+  if (!flags?.hasContextPressure && totalIn > 0) {
+    telemetry.contextUsedTokens = Math.round(totalIn)
+    recomputeContextPct(telemetry)
+    changed = true
+  }
+  return changed
+}
+
+export function accumulateUsageToTelemetry(
+  telemetry: SessionTelemetry,
+  usage: unknown,
+  contextWindowFallback?: number,
+): boolean {
+  if (!isRec(usage)) return false
+  const input = num(usage.inputTokens) ?? num(usage.uncachedInputTokens)
+  const cacheRead = num(usage.cacheReadTokens), cacheWrite = num(usage.cacheWriteTokens), output = num(usage.outputTokens)
+  if (input === undefined && cacheRead === undefined && cacheWrite === undefined && output === undefined) return false
+  const flags = projectionFlagsByTelemetry.get(telemetry)
+  let changed = false
+  if (!flags?.hasTokenUsage) {
+    if (input !== undefined) {
+      telemetry.uncachedInputTokens = (telemetry.uncachedInputTokens ?? 0) + Math.round(input)
+      changed = true
+    }
+    if (cacheRead !== undefined) {
+      telemetry.cacheReadTokens = (telemetry.cacheReadTokens ?? 0) + Math.round(cacheRead)
+      changed = true
+    }
+    if (cacheWrite !== undefined) {
+      telemetry.cacheWriteTokens = (telemetry.cacheWriteTokens ?? 0) + Math.round(cacheWrite)
+      changed = true
+    }
+    if (output !== undefined) {
+      telemetry.outputTokens = (telemetry.outputTokens ?? 0) + Math.round(output)
+      changed = true
+    }
+    const cumulativeIn =
+      (telemetry.uncachedInputTokens ?? 0) +
+      (telemetry.cacheReadTokens ?? 0) +
+      (telemetry.cacheWriteTokens ?? 0)
+    if (cumulativeIn > 0) {
+      telemetry.cacheHitPct = Math.round(((telemetry.cacheReadTokens ?? 0) / cumulativeIn) * 100)
+      changed = true
+    }
+  }
+  const stepTotalIn = (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
+  if (!telemetry.contextWindow && contextWindowFallback && contextWindowFallback > 0) {
+    telemetry.contextWindow = Math.round(contextWindowFallback)
+    recomputeContextPct(telemetry)
+    changed = true
+  }
+  if (!flags?.hasContextPressure && stepTotalIn > 0) {
+    telemetry.contextUsedTokens = Math.round(stepTotalIn)
+    recomputeContextPct(telemetry)
+    changed = true
+  }
+  return changed
+}
+
+export function mergeFallbackTelemetry(target: SessionTelemetry, fallback: SessionTelemetry): boolean {
+  const flags = projectionFlagsByTelemetry.get(target)
+  let changed = false
+  const targetHasTokens =
+    (target.outputTokens ?? 0) > 0 ||
+    (target.uncachedInputTokens ?? 0) > 0 ||
+    (target.cacheReadTokens ?? 0) > 0 ||
+    (target.cacheWriteTokens ?? 0) > 0
+  if (!flags?.hasTokenUsage && !targetHasTokens) {
+    if (fallback.uncachedInputTokens !== undefined) { target.uncachedInputTokens = fallback.uncachedInputTokens; changed = true }
+    if (fallback.cacheReadTokens !== undefined) { target.cacheReadTokens = fallback.cacheReadTokens; changed = true }
+    if (fallback.cacheWriteTokens !== undefined) { target.cacheWriteTokens = fallback.cacheWriteTokens; changed = true }
+    if (fallback.outputTokens !== undefined) { target.outputTokens = fallback.outputTokens; changed = true }
+    if (fallback.cacheHitPct > 0) { target.cacheHitPct = fallback.cacheHitPct; changed = true }
+  }
+  if (!target.contextWindow && fallback.contextWindow && fallback.contextWindow > 0) {
+    target.contextWindow = fallback.contextWindow
+    changed = true
+  }
+  if (!flags?.hasContextPressure && !(target.contextUsedTokens && target.contextUsedTokens > 0) && fallback.contextUsedTokens && fallback.contextUsedTokens > 0) {
+    target.contextUsedTokens = fallback.contextUsedTokens
+    changed = true
+  }
+  if (changed && target.contextUsedTokens !== undefined) {
+    recomputeContextPct(target)
+  }
+  return changed
 }
 
 export function applyRequestContextToTelemetry(telemetry: SessionTelemetry, data: unknown): boolean {

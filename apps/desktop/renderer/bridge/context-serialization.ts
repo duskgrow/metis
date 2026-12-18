@@ -292,6 +292,9 @@ function serializeAttachment(att: ComposerAttachment): string {
       })
       return `<diff_comments${attrs}>\n${rendered.join('\n')}\n</diff_comments>`
     }
+    case 'image':
+    case 'uploaded_file':
+      return ''
   }
 }
 
@@ -569,7 +572,12 @@ export function serializePromptWithAttachments(
   attachments?: readonly ComposerAttachment[],
 ): string {
   if (!attachments || attachments.length === 0) return userText
-  const serializedItems = attachments.map(serializeAttachment)
+  const contextAttachments = attachments.filter(
+    (att) => att.kind !== 'image' && att.kind !== 'uploaded_file',
+  )
+  if (contextAttachments.length === 0) return userText
+  const serializedItems = contextAttachments.map(serializeAttachment).filter(Boolean)
+  if (serializedItems.length === 0) return userText
   const block = `${CONTEXT_OPEN}\n${serializedItems.join('\n')}\n${CONTEXT_CLOSE}`
   if (userText.trim().length === 0) return block
   return `${block}\n\n${userText}`

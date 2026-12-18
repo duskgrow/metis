@@ -19,6 +19,7 @@ import {
 } from "./dsh-event-normalizers";
 import {
   applySubagentProjectionsToSession,
+  extractDshModelSelection,
   formatClockTime,
   normalizeMcpStatus,
   stripOfflineWorkspacePathStatus,
@@ -50,6 +51,7 @@ import {
 } from "./session-tree";
 import {
   isOptimisticUserMessage,
+  mergeOptimisticMediaAttachments,
   optimisticMatchesAuthoritative,
 } from "./optimistic-matching";
 import {
@@ -62,6 +64,7 @@ import type {
   MessageItem,
   PermissionMode,
   QueuedMessageItem,
+  SessionImageLimits,
   SessionItem,
   ToolCallItem,
   WorkspaceEntry,
@@ -234,6 +237,72 @@ function extractPermissionPresetFromProjections(
   if (raw === undefined) return undefined;
   const currentValue = isRec(raw) ? raw.currentValue : raw;
   return mapDshPermissionPreset(currentValue);
+}
+
+function extractImageLimitsFromValue(
+  raw: unknown,
+): SessionImageLimits | undefined {
+  if (!isRec(raw)) return undefined;
+  const maxImageBytes = num(raw.maxImageBytes);
+  const maxImagesPerMessage = num(raw.maxImagesPerMessage);
+  const maxMessageImageBytes = num(raw.maxMessageImageBytes);
+  const maxImagePixels = num(raw.maxImagePixels);
+  const maxImageDimension = num(raw.maxImageDimension);
+  const mediaTypes = Array.isArray(raw.mediaTypes)
+    ? raw.mediaTypes.filter(
+        (m): m is string => typeof m === "string" && m.trim().length > 0,
+      )
+    : undefined;
+  if (
+    maxImageBytes === undefined &&
+    maxImagesPerMessage === undefined &&
+    maxMessageImageBytes === undefined &&
+    maxImagePixels === undefined &&
+    maxImageDimension === undefined &&
+    (!mediaTypes || mediaTypes.length === 0)
+  ) {
+    return undefined;
+  }
+  return {
+    ...(maxImageBytes !== undefined ? { maxImageBytes } : {}),
+    ...(maxImagesPerMessage !== undefined ? { maxImagesPerMessage } : {}),
+    ...(maxMessageImageBytes !== undefined ? { maxMessageImageBytes } : {}),
+    ...(maxImagePixels !== undefined ? { maxImagePixels } : {}),
+    ...(maxImageDimension !== undefined ? { maxImageDimension } : {}),
+    ...(mediaTypes && mediaTypes.length > 0 ? { mediaTypes } : {}),
+  };
+}
+
+function extractImageLimitsFromProjections(
+  payload: Rec,
+): SessionImageLimits | undefined {
+  if (Array.isArray(payload.changes)) {
+    for (let i = payload.changes.length - 1; i >= 0; i -= 1) {
+      const change = payload.changes[i];
+      if (!isRec(change)) continue;
+      if (change.key === "imageLimits" || change.name === "imageLimits") {
+        const parsed = extractImageLimitsFromValue(
+          change.val !== undefined ? change.val : change.value,
+        );
+        if (parsed) return parsed;
+      }
+    }
+  }
+  if (isRec(payload.values) && "imageLimits" in payload.values) {
+    const parsed = extractImageLimitsFromValue(payload.values.imageLimits);
+    if (parsed) return parsed;
+  }
+  if (
+    isRec(payload.projections) &&
+    isRec(payload.projections.values) &&
+    "imageLimits" in payload.projections.values
+  ) {
+    const parsed = extractImageLimitsFromValue(
+      payload.projections.values.imageLimits,
+    );
+    if (parsed) return parsed;
+  }
+  return undefined;
 }
 
 function extractTitleFromProjections(payload: Rec): string | undefined {
@@ -807,6 +876,13 @@ export function mergeSnapshotMessages(
       if (opt.attachments && !candidate.attachments) {
         candidate.attachments = [...opt.attachments];
       }
+      const mergedMedia = mergeOptimisticMediaAttachments(
+        opt.mediaAttachments,
+        candidate.mediaAttachments,
+      );
+      if (mergedMedia && mergedMedia.length > 0) {
+        candidate.mediaAttachments = mergedMedia;
+      }
     } else {
       trailingOptimistic.push(opt);
     }
@@ -886,13 +962,6 @@ function applySessionSnapshot(
         session.status = "idle";
       }
     }
-    const model = isRec(payload.model) ? payload.model : null;
-    if (model) {
-      if (str(model.provider)) session.provider = str(model.provider);
-      if (str(model.model)) session.model = str(model.model);
-      if (str(model.reasoningEffort))
-        session.effort = str(model.reasoningEffort);
-    }
     if (isRec(payload.projections) && isRec(payload.projections.values)) {
       applyProjectionsToTelemetry(
         session.telemetry,
@@ -900,6 +969,15 @@ function applySessionSnapshot(
       );
       applySubagentProjectionsToSession(session, payload.projections.values);
     }
+    const imageLimits = extractImageLimitsFromProjections(payload);
+    if (imageLimits) session.imageLimits = imageLimits;
+    const modelSel = extractDshModelSelection(projValues, payload, {
+      preferLastUsed:
+        session.origin === "subagent" && session.subagentMode !== "continuable",
+    });
+    if (modelSel.provider) session.provider = modelSel.provider;
+    if (modelSel.model) session.model = modelSel.model;
+    if (modelSel.effort) session.effort = modelSel.effort;
   }
   if (state.sessionErrorsBySession?.[sessionId]) {
     delete state.sessionErrorsBySession[sessionId];
@@ -964,11 +1042,18 @@ function upsertWireMessage(
       last.id.startsWith("u-") &&
       optimisticMatchesAuthoritative(last, msg)
     ) {
+      const mergedMedia = mergeOptimisticMediaAttachments(
+        last.mediaAttachments,
+        msg.mediaAttachments,
+      );
       list[list.length - 1] = {
         ...msg,
         renderKey: last.renderKey ?? last.id,
         ...(last.attachments && !msg.attachments
           ? { attachments: [...last.attachments] }
+          : {}),
+        ...(mergedMedia && mergedMedia.length > 0
+          ? { mediaAttachments: mergedMedia }
           : {}),
       };
     } else if (msg.role === "assistant") {
@@ -1215,6 +1300,37 @@ export function applySessionEvent(
       batchSeq,
       eventTimestamp,
     );
+  }
+  if (kind === "model/selection" || kind === "request/header") {
+    if (!session) return false;
+    const data = isRec(payload.data) ? payload.data : payload;
+    const nextProvider = str(data.provider) ?? str(payload.provider);
+    const nextModel = str(data.model) ?? str(payload.model);
+    const nextEffort =
+      str(data.reasoningEffort) ??
+      str(data.effort) ??
+      str(payload.reasoningEffort) ??
+      str(payload.effort);
+    let updated = false;
+    if (nextProvider && session.provider !== nextProvider) {
+      session.provider = nextProvider;
+      updated = true;
+    }
+    if (nextModel && session.model !== nextModel) {
+      session.model = nextModel;
+      updated = true;
+    }
+    if (nextEffort && session.effort !== nextEffort) {
+      session.effort = nextEffort;
+      updated = true;
+    }
+    if (
+      kind === "request/header" &&
+      applyRequestContextToTelemetry(session.telemetry, data)
+    ) {
+      updated = true;
+    }
+    return updated;
   }
   if (kind === "request/context")
     return session
@@ -1534,28 +1650,48 @@ export function applyElectronStreamBatch(
         changed = true;
       }
       if (session) {
+        let projPatch: Rec | null = null;
         if (isRec(p.values)) {
-          if (applySubagentProjectionsToSession(session, p.values)) {
-            changed = true;
-          }
+          projPatch = p.values;
         } else if (Array.isArray(p.changes)) {
-          const projPatch: Rec = {};
+          const collected: Rec = {};
           for (const ch of p.changes) {
             if (!isRec(ch)) continue;
             const key = str(ch.key) ?? str(ch.name);
             if (
               key === "subagent" ||
               key === "subagentTiming" ||
-              key === "subagentCatalog"
+              key === "subagentCatalog" ||
+              key === "modelSelection" ||
+              key === "model"
             ) {
-              projPatch[key] = ch.value;
+              collected[key] = ch.val !== undefined ? ch.val : ch.value;
             }
           }
-          if (
-            Object.keys(projPatch).length > 0 &&
-            applySubagentProjectionsToSession(session, projPatch)
-          ) {
+          if (Object.keys(collected).length > 0) projPatch = collected;
+        }
+        if (projPatch) {
+          if (applySubagentProjectionsToSession(session, projPatch)) {
             changed = true;
+          }
+          if ("modelSelection" in projPatch || "model" in projPatch) {
+            const modelSel = extractDshModelSelection(projPatch, undefined, {
+              preferLastUsed:
+                session.origin === "subagent" &&
+                session.subagentMode !== "continuable",
+            });
+            if (modelSel.provider && session.provider !== modelSel.provider) {
+              session.provider = modelSel.provider;
+              changed = true;
+            }
+            if (modelSel.model && session.model !== modelSel.model) {
+              session.model = modelSel.model;
+              changed = true;
+            }
+            if (modelSel.effort && session.effort !== modelSel.effort) {
+              session.effort = modelSel.effort;
+              changed = true;
+            }
           }
         }
       }
@@ -1571,6 +1707,15 @@ export function applyElectronStreamBatch(
         session.permissionPreset !== nextPermissionPreset
       ) {
         session.permissionPreset = nextPermissionPreset;
+        changed = true;
+      }
+      const nextImageLimits = extractImageLimitsFromProjections(p);
+      if (
+        session &&
+        nextImageLimits &&
+        JSON.stringify(session.imageLimits) !== JSON.stringify(nextImageLimits)
+      ) {
+        session.imageLimits = nextImageLimits;
         changed = true;
       }
       const queued = extractQueuedMessagesFromProjections(p);

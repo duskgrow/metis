@@ -4,8 +4,13 @@ import {
   parseSubagentCatalog,
   parseSubagentTiming,
 } from "./dsh-normalizers";
+import { formatTokenCount } from "./dsh-telemetry";
 import { safeInvoke, type ElectronDesktopApi } from "./electron-ipc-types";
-import { optimisticMatchesAuthoritative } from "./optimistic-matching";
+import { buildSafeImageDataUrl } from "./media-attachments";
+import {
+  mergeOptimisticMediaAttachments,
+  optimisticMatchesAuthoritative,
+} from "./optimistic-matching";
 import {
   findAcpModeConfigOption,
   mapAcpConfigOptionsToMode,
@@ -23,9 +28,11 @@ import type {
   ExternalEngineInfo,
   HostNode,
   MessageItem,
+  MessageMediaAttachment,
   ModelCatalogEntry,
   PendingApproval,
   SessionItem,
+  SessionTelemetry,
   ToolCallItem,
 } from "./types";
 
@@ -62,6 +69,59 @@ const SUBAGENT_SUMMARY_TOOL_NAMES = new Set([
   "task",
   "agent",
 ]);
+
+function normalizeAcpMediaAttachments(
+  raw: unknown,
+  prefix: string,
+): MessageMediaAttachment[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MessageMediaAttachment[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!isRec(item)) continue;
+    const type = str(item.type);
+    if (type === "image") {
+      const mediaType =
+        str(item.mediaType) ?? str(item.mimeType) ?? "image/png";
+      const rawData =
+        typeof item.data === "string" && item.data.trim().length > 0
+          ? item.data.trim()
+          : undefined;
+      const dataUrl = buildSafeImageDataUrl(rawData, mediaType);
+      const name = str(item.name);
+      const bytes = num(item.bytes);
+      const width = num(item.width);
+      const height = num(item.height);
+      const attachmentId = str(item.attachmentId);
+      if (!dataUrl && !attachmentId) continue;
+      out.push({
+        id: attachmentId ?? `${prefix}-img-${i + 1}`,
+        kind: "image",
+        mediaType,
+        ...(name ? { name } : {}),
+        ...(bytes !== undefined ? { bytes } : {}),
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+        ...(attachmentId ? { attachmentId } : {}),
+        ...(dataUrl ? { dataUrl } : {}),
+      });
+    } else if (type === "file") {
+      const name = str(item.name) ?? "文件";
+      const mediaType = str(item.mediaType) ?? str(item.mimeType);
+      const bytes = num(item.bytes);
+      const attachmentId = str(item.attachmentId);
+      out.push({
+        id: attachmentId ?? `${prefix}-file-${i + 1}`,
+        kind: "file",
+        ...(mediaType ? { mediaType } : {}),
+        name,
+        ...(bytes !== undefined ? { bytes } : {}),
+        ...(attachmentId ? { attachmentId } : {}),
+      });
+    }
+  }
+  return out;
+}
 
 function normalizeAcpSubagentMode(
   raw: unknown,
@@ -335,6 +395,175 @@ import {
   sameWorkspacePath,
 } from "./path-utils";
 
+function extractAcpConfigModelAndEffort(configOptions: unknown): {
+  readonly model?: string;
+  readonly effort?: string;
+} {
+  if (!Array.isArray(configOptions)) return {};
+  let model: string | undefined;
+  let effort: string | undefined;
+  for (const item of configOptions) {
+    if (!isRec(item)) continue;
+    const val = str(item.currentValue);
+    if (!val) continue;
+    const idLower = str(item.id)?.toLowerCase();
+    const catLower = str(item.category)?.toLowerCase();
+    if (!model && (idLower === "model" || catLower === "model")) {
+      model = val;
+    } else if (
+      !effort &&
+      (idLower === "thought_level" ||
+        idLower === "thoughtlevel" ||
+        idLower === "reasoning_effort" ||
+        catLower === "thought_level" ||
+        catLower === "reasoning")
+    ) {
+      effort = val;
+    }
+  }
+  return {
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+  };
+}
+
+function applyAcpUsageToTelemetry(
+  telemetry: SessionTelemetry,
+  rawUsage: unknown,
+): boolean {
+  if (!isRec(rawUsage)) return false;
+  let changed = false;
+  const used = num(rawUsage.contextUsedTokens);
+  const size = num(rawUsage.contextWindowTokens);
+  const inp = num(rawUsage.inputTokens) ?? num(rawUsage.uncachedInputTokens);
+  const out = num(rawUsage.outputTokens);
+  const cacheRead =
+    num(rawUsage.cachedReadTokens) ?? num(rawUsage.cacheReadTokens);
+  const cacheWrite =
+    num(rawUsage.cachedWriteTokens) ?? num(rawUsage.cacheWriteTokens);
+
+  if (used !== undefined && used >= 0) {
+    const rounded = Math.round(used);
+    if (telemetry.contextUsedTokens !== rounded) {
+      telemetry.contextUsedTokens = rounded;
+      changed = true;
+    }
+  }
+  if (size !== undefined && size > 0) {
+    const rounded = Math.round(size);
+    if (telemetry.contextWindow !== rounded) {
+      telemetry.contextWindow = rounded;
+      changed = true;
+    }
+  }
+  const effUsed = telemetry.contextUsedTokens;
+  const effSize = telemetry.contextWindow;
+  if (effUsed !== undefined && effUsed > 0) {
+    const nextPct =
+      effSize && effSize > 0
+        ? Math.min(100, Math.round((effUsed / effSize) * 100))
+        : 0;
+    const nextTokens =
+      effSize && effSize > 0
+        ? `${formatTokenCount(effUsed)} / ${formatTokenCount(effSize)}`
+        : formatTokenCount(effUsed);
+    if (telemetry.contextPct !== nextPct) {
+      telemetry.contextPct = nextPct;
+      changed = true;
+    }
+    if (telemetry.contextTokens !== nextTokens) {
+      telemetry.contextTokens = nextTokens;
+      changed = true;
+    }
+  }
+
+  if (inp !== undefined && inp >= 0) {
+    const rounded = Math.round(inp);
+    if (telemetry.uncachedInputTokens !== rounded) {
+      telemetry.uncachedInputTokens = rounded;
+      changed = true;
+    }
+  }
+  if (out !== undefined && out >= 0) {
+    const rounded = Math.round(out);
+    if (telemetry.outputTokens !== rounded) {
+      telemetry.outputTokens = rounded;
+      changed = true;
+    }
+  }
+  if (cacheRead !== undefined && cacheRead >= 0) {
+    const rounded = Math.round(cacheRead);
+    if (telemetry.cacheReadTokens !== rounded) {
+      telemetry.cacheReadTokens = rounded;
+      changed = true;
+    }
+  }
+  if (cacheWrite !== undefined && cacheWrite >= 0) {
+    const rounded = Math.round(cacheWrite);
+    if (telemetry.cacheWriteTokens !== rounded) {
+      telemetry.cacheWriteTokens = rounded;
+      changed = true;
+    }
+  }
+  if (
+    inp !== undefined ||
+    cacheRead !== undefined ||
+    cacheWrite !== undefined
+  ) {
+    const totalIn =
+      (telemetry.uncachedInputTokens ?? 0) +
+      (telemetry.cacheReadTokens ?? 0) +
+      (telemetry.cacheWriteTokens ?? 0);
+    const nextCachePct =
+      totalIn > 0
+        ? Math.round(((telemetry.cacheReadTokens ?? 0) / totalIn) * 100)
+        : 0;
+    if (telemetry.cacheHitPct !== nextCachePct) {
+      telemetry.cacheHitPct = nextCachePct;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function applyAcpTurnTelemetryToTelemetry(
+  telemetry: SessionTelemetry,
+  rawTelemetry: unknown,
+): boolean {
+  if (!isRec(rawTelemetry)) return false;
+  let changed = false;
+  const tps = num(rawTelemetry.estimatedTokPerSec);
+  const ttft = num(rawTelemetry.ttftMs);
+  const llmMs = num(rawTelemetry.llmMs);
+  const toolMs = num(rawTelemetry.toolDurationMs);
+  if (tps !== undefined && tps >= 0 && telemetry.tokPerSec !== tps) {
+    telemetry.tokPerSec = tps;
+    changed = true;
+  }
+  if (ttft !== undefined && ttft >= 0 && telemetry.ttftMs !== Math.round(ttft)) {
+    telemetry.ttftMs = Math.round(ttft);
+    changed = true;
+  }
+  if (llmMs !== undefined && llmMs >= 0 && telemetry.llmMs !== Math.round(llmMs)) {
+    telemetry.llmMs = Math.round(llmMs);
+    changed = true;
+  }
+  if (
+    toolMs !== undefined &&
+    toolMs >= 0 &&
+    telemetry.toolMs !== Math.round(toolMs)
+  ) {
+    telemetry.toolMs = Math.round(toolMs);
+    changed = true;
+  }
+  if (isRec(rawTelemetry.usage)) {
+    if (applyAcpUsageToTelemetry(telemetry, rawTelemetry.usage)) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 export function normalizeAcpSessionSummary(
   raw: unknown,
   host: HostNode,
@@ -424,27 +653,27 @@ export function normalizeAcpSessionSummary(
   const configOptions = Array.isArray(raw.configOptions)
     ? raw.configOptions
     : [];
-  const modelOpt = configOptions.find((o) => isRec(o) && str(o.id) === "model");
-  const effortOpt = configOptions.find(
-    (o) => isRec(o) && str(o.id) === "thought_level",
-  );
+  const configMeta = extractAcpConfigModelAndEffort(configOptions);
   const modeOpt = findAcpModeConfigOption(configOptions);
   const permissionPreset =
     normalizePermissionMode(raw.permissionMode) ??
     mapAcpModeValue(
       (modeOpt ? str(modeOpt.currentValue) : undefined) ?? str(raw.mode),
     );
-  const model =
-    (isRec(modelOpt) ? str(modelOpt.currentValue) : undefined) ??
-    str(raw.model);
-  const effort =
-    (isRec(effortOpt) ? str(effortOpt.currentValue) : undefined) ??
-    str(raw.thoughtLevel);
-  const usage = isRec(raw.usage) ? raw.usage : undefined;
-  const used = num(usage?.contextUsedTokens) ?? 0;
-  const size = num(usage?.contextWindowTokens) ?? 0;
-  const contextPct =
-    size > 0 ? Math.min(100, Math.round((used / size) * 100)) : 0;
+  const model = configMeta.model ?? str(raw.model);
+  const effort = configMeta.effort ?? str(raw.thoughtLevel);
+  const telemetry: SessionTelemetry = {
+    hostName: host.name,
+    branch,
+    mcpConnected: 0,
+    backgroundJobs: status === "running" ? 1 : 0,
+    tokPerSec: 0,
+    cacheHitPct: 0,
+    contextPct: 0,
+    contextTokens: "",
+  };
+  applyAcpTurnTelemetryToTelemetry(telemetry, raw.lastTelemetry);
+  applyAcpUsageToTelemetry(telemetry, raw.usage);
 
   return {
     id,
@@ -479,21 +708,7 @@ export function normalizeAcpSessionSummary(
     model,
     effort,
     ...(permissionPreset ? { permissionPreset } : {}),
-    telemetry: {
-      hostName: host.name,
-      branch,
-      mcpConnected: 0,
-      backgroundJobs: status === "running" ? 1 : 0,
-      tokPerSec: 0,
-      cacheHitPct: 0,
-      contextPct,
-      contextTokens:
-        used > 0 && size > 0
-          ? `${Math.round(used / 1000)}k / ${Math.round(size / 1000)}k`
-          : "",
-      ...(used > 0 ? { contextUsedTokens: used } : {}),
-      ...(size > 0 ? { contextWindow: size } : {}),
-    },
+    telemetry,
   };
 }
 
@@ -811,13 +1026,17 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
 
     if (kind === "message_chunk" && str(ev.role) === "user") {
       const text = typeof ev.text === "string" ? ev.text : "";
-      if (!text) return false;
       const list = state.messagesBySession[sessionId] ?? [];
-      state.messagesBySession[sessionId] = list;
       const stableId =
         seq !== undefined
           ? `acp-u-${sessionId}-${seq}`
           : `acp-u-${sessionId}-${list.length}`;
+      const mediaAttachments = normalizeAcpMediaAttachments(
+        ev.attachments,
+        stableId,
+      );
+      if (!text && mediaAttachments.length === 0) return false;
+      state.messagesBySession[sessionId] = list;
       if (list.some((m) => m.id === stableId)) return false;
       for (let i = list.length - 1; i >= 0; i -= 1) {
         const candidate = list[i];
@@ -827,9 +1046,21 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           continue;
         }
         if (candidate.id.startsWith("acp-u-")) break;
-        if (optimisticMatchesAuthoritative(candidate, { content: text })) {
+        if (
+          optimisticMatchesAuthoritative(candidate, {
+            content: text,
+            ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
+          })
+        ) {
           candidate.renderKey = candidate.renderKey ?? candidate.id;
           candidate.id = stableId;
+          const mergedMedia = mergeOptimisticMediaAttachments(
+            candidate.mediaAttachments,
+            mediaAttachments.length > 0 ? mediaAttachments : undefined,
+          );
+          if (mergedMedia && mergedMedia.length > 0) {
+            candidate.mediaAttachments = mergedMedia;
+          }
           return true;
         }
         break;
@@ -844,6 +1075,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         seq: nextSeqFor(list),
         role: "user",
         content: text,
+        ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
         timestamp: formatClockTime(ts),
         createdAt: ts,
       });
@@ -885,6 +1117,13 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       const explicitMetisId = isRec(ev.payload)
         ? str(ev.payload.childMetisSessionId)
         : undefined;
+      const payloadModel = isRec(ev.payload) ? str(ev.payload.model) : undefined;
+      const payloadEffort = isRec(ev.payload)
+        ? (str(ev.payload.thoughtLevel) ??
+          str(ev.payload.reasoningEffort) ??
+          str(ev.payload.effort))
+        : undefined;
+      const payloadUsage = isRec(ev.payload) ? ev.payload.usage : undefined;
       const childMetisId = toChildMetisSessionId(
         explicitMetisId ?? childDriverId,
         sessionId,
@@ -914,6 +1153,17 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         if (eventCwd && !existingChild.cwd) {
           existingChild.cwd = eventCwd;
         }
+        if (payloadModel) {
+          existingChild.model = payloadModel;
+        } else if (!existingChild.model && session?.model) {
+          existingChild.model = session.model;
+        }
+        if (payloadEffort) {
+          existingChild.effort = payloadEffort;
+        }
+        if (payloadUsage) {
+          applyAcpUsageToTelemetry(existingChild.telemetry, payloadUsage);
+        }
         if (rawSubState && !existingChild.archived) {
           existingChild.status = childStatus;
           existingChild.telemetry.backgroundJobs =
@@ -925,6 +1175,25 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         const childProject =
           session?.project ??
           (childCwd ? pathBaseName(childCwd) || childCwd : "workspace");
+        const childModel = payloadModel ?? session?.model;
+        const childEffort =
+          payloadEffort ??
+          (!payloadModel || payloadModel === session?.model
+            ? session?.effort
+            : undefined);
+        const childTelemetry: SessionTelemetry = {
+          hostName: session?.hostName ?? "",
+          branch: session?.branch ?? "",
+          mcpConnected: session?.telemetry.mcpConnected ?? 0,
+          backgroundJobs: childStatus === "running" ? 1 : 0,
+          tokPerSec: 0,
+          cacheHitPct: 0,
+          contextPct: 0,
+          contextTokens: "",
+        };
+        if (payloadUsage) {
+          applyAcpUsageToTelemetry(childTelemetry, payloadUsage);
+        }
         const childSession: SessionItem = {
           id: childMetisId,
           title: title || description || "Subagent",
@@ -960,18 +1229,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           updatedAtMs: ts,
           engineLabel: session?.engineLabel ?? driverId,
           provider: session?.provider ?? `acp:${driverId}`,
-          ...(session?.model ? { model: session.model } : {}),
-          ...(session?.effort ? { effort: session.effort } : {}),
-          telemetry: {
-            hostName: session?.hostName ?? "",
-            branch: session?.branch ?? "",
-            mcpConnected: session?.telemetry.mcpConnected ?? 0,
-            backgroundJobs: childStatus === "running" ? 1 : 0,
-            tokPerSec: 0,
-            cacheHitPct: 0,
-            contextPct: 0,
-            contextTokens: "",
-          },
+          ...(childModel ? { model: childModel } : {}),
+          ...(childEffort ? { effort: childEffort } : {}),
+          telemetry: childTelemetry,
         };
         state.sessions.push(childSession);
       }
@@ -989,13 +1249,20 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     }
     if (kind === "session_message") {
       const text = typeof ev.text === "string" ? ev.text : "";
-      if (!text) return false;
       const rawRole = str(ev.role);
       const isChunk = ev.isChunk === true;
       const messageId = str(ev.messageId);
       const senderSessionId = str(ev.senderSessionId);
       const ts = num(env.timestamp) ?? Date.now();
       const list = state.messagesBySession[sessionId] ?? [];
+      const mediaPrefix = messageId
+        ? `acp-sm-${sessionId}-${messageId}`
+        : `acp-sm-${sessionId}-${seq ?? list.length}`;
+      const mediaAttachments = normalizeAcpMediaAttachments(
+        ev.attachments,
+        mediaPrefix,
+      );
+      if (!text && mediaAttachments.length === 0) return false;
       state.messagesBySession[sessionId] = list;
 
       const effectiveRole: "delegated_task" | "child_reply" | "system" =
@@ -1054,6 +1321,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           seq: nextSeqFor(list),
           role: "user",
           content: text,
+          ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
           timestamp: formatClockTime(ts),
           createdAt: ts,
         });
@@ -1117,35 +1385,27 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       return true;
     }
 
+    if (kind === "config_options" && session && Array.isArray(ev.options)) {
+      const cfg = extractAcpConfigModelAndEffort(ev.options);
+      const nextPerm = mapAcpConfigOptionsToMode(ev.options);
+      let updated = false;
+      if (cfg.model && session.model !== cfg.model) {
+        session.model = cfg.model;
+        updated = true;
+      }
+      if (cfg.effort && session.effort !== cfg.effort) {
+        session.effort = cfg.effort;
+        updated = true;
+      }
+      if (nextPerm && session.permissionPreset !== nextPerm) {
+        session.permissionPreset = nextPerm;
+        updated = true;
+      }
+      return updated;
+    }
+
     if (kind === "usage" && session && isRec(ev.usage)) {
-      const u = ev.usage;
-      const used = num(u.contextUsedTokens);
-      const size = num(u.contextWindowTokens);
-      const inp = num(u.inputTokens);
-      const out = num(u.outputTokens);
-      const cacheRead = num(u.cachedReadTokens);
-      const cacheWrite = num(u.cachedWriteTokens);
-      if (used !== undefined) session.telemetry.contextUsedTokens = used;
-      if (size !== undefined) session.telemetry.contextWindow = size;
-      if (used !== undefined && size !== undefined && size > 0) {
-        session.telemetry.contextPct = Math.min(
-          100,
-          Math.round((used / size) * 100),
-        );
-        session.telemetry.contextTokens = `${Math.round(used / 1000)}k / ${Math.round(size / 1000)}k`;
-      }
-      if (inp !== undefined) session.telemetry.uncachedInputTokens = inp;
-      if (out !== undefined) session.telemetry.outputTokens = out;
-      if (cacheRead !== undefined)
-        session.telemetry.cacheReadTokens = cacheRead;
-      if (cacheWrite !== undefined)
-        session.telemetry.cacheWriteTokens = cacheWrite;
-      if (cacheRead !== undefined && inp !== undefined && inp + cacheRead > 0) {
-        session.telemetry.cacheHitPct = Math.round(
-          (cacheRead / (inp + cacheRead)) * 100,
-        );
-      }
-      return true;
+      return applyAcpUsageToTelemetry(session.telemetry, ev.usage);
     }
     if (kind === "state_update" && session) {
       const st = str(ev.state);
@@ -1308,6 +1568,23 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           matchedMsg.attachments = opt.attachments;
           restored = true;
         }
+        const mergedMedia = mergeOptimisticMediaAttachments(
+          opt.mediaAttachments,
+          matchedMsg.mediaAttachments,
+        );
+        if (mergedMedia && mergedMedia.length > 0) {
+          const changedMedia =
+            !matchedMsg.mediaAttachments ||
+            mergedMedia.length !== matchedMsg.mediaAttachments.length ||
+            mergedMedia.some(
+              (m, idx) =>
+                m.dataUrl !== matchedMsg.mediaAttachments?.[idx]?.dataUrl,
+            );
+          if (changedMedia) {
+            matchedMsg.mediaAttachments = mergedMedia;
+            restored = true;
+          }
+        }
       } else {
         list.push({
           ...opt,
@@ -1426,6 +1703,19 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           sess.subagentName = nextName;
           changed = true;
         }
+        const nextConfigMeta = extractAcpConfigModelAndEffort(
+          rawSess.configOptions,
+        );
+        const nextModel = nextConfigMeta.model ?? str(rawSess.model);
+        if (nextModel && sess.model !== nextModel) {
+          sess.model = nextModel;
+          changed = true;
+        }
+        const nextEffort = nextConfigMeta.effort ?? str(rawSess.thoughtLevel);
+        if (nextEffort && sess.effort !== nextEffort) {
+          sess.effort = nextEffort;
+          changed = true;
+        }
         const nextPermissionPreset =
           normalizePermissionMode(rawSess.permissionMode) ??
           mapAcpConfigOptionsToMode(rawSess.configOptions) ??
@@ -1439,19 +1729,12 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         }
       }
       if (sess && isRec(rawSess.lastTelemetry)) {
-        const tps = num(rawSess.lastTelemetry.estimatedTokPerSec);
-        const ttft = num(rawSess.lastTelemetry.ttftMs);
-        const toolMs = num(rawSess.lastTelemetry.toolDurationMs);
-        if (tps !== undefined && sess.telemetry.tokPerSec !== tps) {
-          sess.telemetry.tokPerSec = tps;
+        if (applyAcpTurnTelemetryToTelemetry(sess.telemetry, rawSess.lastTelemetry)) {
           changed = true;
         }
-        if (ttft !== undefined && sess.telemetry.ttftMs !== ttft) {
-          sess.telemetry.ttftMs = ttft;
-          changed = true;
-        }
-        if (toolMs !== undefined && sess.telemetry.toolMs !== toolMs) {
-          sess.telemetry.toolMs = toolMs;
+      }
+      if (sess && isRec(rawSess.usage)) {
+        if (applyAcpUsageToTelemetry(sess.telemetry, rawSess.usage)) {
           changed = true;
         }
       }

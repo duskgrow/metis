@@ -31,6 +31,7 @@ import type {
   LastUndoArchive,
   ListWorkspaceWorktreesOptions,
   MessageItem as BaseMessageItem,
+  MessageMediaAttachment,
   PendingApproval,
   PendingQuestion,
   QueuedMessageItem,
@@ -38,6 +39,7 @@ import type {
   RemoveWorktreeResult,
   SendMessageOptions,
   SendMessageResult,
+  SessionImageLimits,
   SessionTelemetry,
   ToolCallItem as BaseToolCallItem,
   TurnChangeAnnouncement,
@@ -99,6 +101,7 @@ export type {
   ForkSessionOptions,
   LastUndoArchive,
   ListWorkspaceWorktreesOptions,
+  MessageMediaAttachment,
   PendingApproval,
   PendingQuestion,
   QueuedMessageItem,
@@ -106,6 +109,7 @@ export type {
   RemoveWorktreeResult,
   SendMessageOptions,
   SendMessageResult,
+  SessionImageLimits,
   SessionTelemetry,
   TurnChangeAnnouncement,
   TurnDeliverable,
@@ -257,6 +261,7 @@ export interface SessionItem {
   effort?: ReasoningEffort;
   queuedCount?: number;
   turnChanges?: TurnChangeAnnouncement[];
+  imageLimits?: SessionImageLimits;
 }
 
 export interface ActiveWorkspaceContext {
@@ -425,6 +430,19 @@ export interface RendererBridge {
     content: string,
     opts?: SendMessageOptions,
   ): Promise<SendMessageResult | void>;
+  getSessionAttachment?(
+    hostId: string,
+    sessionId: string,
+    attachment: {
+      attachmentId: string;
+      mediaType: string;
+      bytes?: number;
+      width?: number;
+      height?: number;
+      name?: string;
+      originalDimensions?: { width: number; height: number };
+    },
+  ): Promise<{ dataUrl: string } | null>;
   setPermissionMode(
     sessionId: string,
     mode: PermissionMode,

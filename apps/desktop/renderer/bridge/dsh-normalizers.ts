@@ -6,6 +6,7 @@ import {
   sameWorkspacePath,
   workspaceGitKey,
 } from "./path-utils";
+import { applyProjectionsToTelemetry } from "./dsh-telemetry";
 import { propagateArchivedToDescendants } from "./session-tree";
 import { mapDshPermissionPreset } from "./permission-modes";
 import type {
@@ -318,6 +319,63 @@ export function parseSubagentCatalog(
   return out.length > 0 ? out : undefined;
 }
 
+export function extractDshModelSelection(
+  proj: Rec | null | undefined,
+  fallback?: Rec | null,
+  opts?: { readonly preferLastUsed?: boolean },
+): {
+  readonly provider?: string;
+  readonly model?: string;
+  readonly effort?: string;
+} {
+  const modelSel =
+    proj && isRec(proj.modelSelection) ? proj.modelSelection : null;
+  const lastUsedSel =
+    modelSel && isRec(modelSel.lastUsed) ? modelSel.lastUsed : null;
+  const nextSel = modelSel && isRec(modelSel.next) ? modelSel.next : null;
+  const hasModelOrProvider = (rec: Rec | null): rec is Rec =>
+    Boolean(rec && (str(rec.model) || str(rec.provider)));
+  const activeSel = opts?.preferLastUsed
+    ? hasModelOrProvider(lastUsedSel)
+      ? lastUsedSel
+      : hasModelOrProvider(nextSel)
+        ? nextSel
+        : modelSel
+    : hasModelOrProvider(nextSel)
+      ? nextSel
+      : hasModelOrProvider(lastUsedSel)
+        ? lastUsedSel
+        : modelSel;
+  const projModelObj = proj && isRec(proj.model) ? proj.model : null;
+  const fbModelObj = fallback && isRec(fallback.model) ? fallback.model : null;
+
+  const provider =
+    str(activeSel?.provider) ??
+    str(fallback?.provider) ??
+    str(projModelObj?.provider) ??
+    str(fbModelObj?.provider);
+  const model =
+    str(activeSel?.model) ??
+    str(fallback?.model) ??
+    str(projModelObj?.model) ??
+    str(fbModelObj?.model);
+  const effort =
+    str(activeSel?.reasoningEffort) ??
+    str(activeSel?.effort) ??
+    str(fallback?.reasoningEffort) ??
+    str(fallback?.effort) ??
+    str(projModelObj?.reasoningEffort) ??
+    str(projModelObj?.effort) ??
+    str(fbModelObj?.reasoningEffort) ??
+    str(fbModelObj?.effort);
+
+  return {
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+  };
+}
+
 export function applySubagentProjectionsToSession(
   session: SessionItem,
   proj: Rec,
@@ -474,14 +532,12 @@ export function normalizeSessions(
     const running = row.running === true || row.status === "running";
     const branch =
       str(row.branch) ?? str(proj.gitBranch) ?? str(proj.branch) ?? "";
-    const modelObj = isRec(proj.model)
-      ? proj.model
-      : isRec(row.model)
-        ? row.model
-        : null;
-    const provider = str(row.provider) ?? str(modelObj?.provider);
-    const model = str(row.model) ?? str(modelObj?.model);
-    const effort = str(row.reasoningEffort) ?? str(modelObj?.reasoningEffort);
+    const modelSel = extractDshModelSelection(proj, row, {
+      preferLastUsed: origin === "subagent" && subagentMode !== "continuable",
+    });
+    const provider = modelSel.provider;
+    const model = modelSel.model;
+    const effort = modelSel.effort;
     const updatedAtMs =
       typeof row.updatedAt === "number" && Number.isFinite(row.updatedAt)
         ? row.updatedAt
@@ -544,6 +600,9 @@ export function normalizeSessions(
         contextTokens: "",
       },
     };
+    if (Object.keys(proj).length > 0) {
+      applyProjectionsToTelemetry(item.telemetry, proj);
+    }
     entries.push({
       item,
       explicitTitle,

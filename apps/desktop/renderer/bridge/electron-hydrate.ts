@@ -10,6 +10,7 @@ import {
   normalizeWorkspaces,
   type NormalizedWorkspaceData,
 } from "./dsh-normalizers";
+import { mergeSessionTelemetry } from "./dsh-telemetry";
 import {
   buildExternalModelEntries,
   isAcpSessionId,
@@ -142,7 +143,7 @@ function hasActiveWindow(
   return true;
 }
 
-function mergeNodeSessions(
+export function mergeNodeSessions(
   existing: SessionItem[],
   nodeId: string,
   incoming: SessionItem[],
@@ -280,10 +281,9 @@ function mergeNodeSessions(
         ...(wt.mainRepoRoot ? { mainRepoRoot: wt.mainRepoRoot } : {}),
         ...(baselineBranch ? { baselineBranch } : {}),
         ...(wt.cwdExists !== undefined ? { cwdExists: wt.cwdExists } : {}),
-        telemetry: {
-          ...s.telemetry,
+        telemetry: mergeSessionTelemetry(undefined, s.telemetry, {
           branch: wt.effectiveBranch || s.telemetry.branch,
-        },
+        }),
       };
     }
     let nextStatus = s.status;
@@ -343,6 +343,7 @@ function mergeNodeSessions(
       (preservedPrevChildren && preservedPrevChildren.length > 0
         ? preservedPrevChildren
         : undefined);
+    const nextImageLimits = s.imageLimits ?? prev.imageLimits;
     return {
       ...s,
       project: wt.project,
@@ -389,12 +390,12 @@ function mergeNodeSessions(
         ? { subagentChildren: nextSubagentChildren }
         : {}),
       ...(queuedCount !== undefined ? { queuedCount } : {}),
+      ...(nextImageLimits !== undefined ? { imageLimits: nextImageLimits } : {}),
       provider: s.provider ?? prev.provider,
       model: s.model ?? prev.model,
       effort: s.effort ?? prev.effort,
       permissionPreset: s.permissionPreset ?? prev.permissionPreset,
-      telemetry: {
-        ...prev.telemetry,
+      telemetry: mergeSessionTelemetry(prev.telemetry, s.telemetry, {
         hostName: s.telemetry.hostName || prev.telemetry.hostName,
         branch: wt.effectiveBranch || prev.telemetry.branch,
         mcpConnected:
@@ -408,7 +409,7 @@ function mergeNodeSessions(
                 prev.telemetry.backgroundJobs,
               )
             : s.telemetry.backgroundJobs,
-      },
+      }),
     };
   });
   const others = existing.filter((s) => s.hostId !== nodeId);

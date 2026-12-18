@@ -143,6 +143,8 @@ export interface ExternalEngineInfo {
   readonly authMethods?: readonly { readonly id: string; readonly name: string; readonly type?: string; readonly args?: readonly string[] }[]
   readonly tier?: { readonly id: string; readonly name: string; readonly upgradeUri?: string }
   readonly quota?: ExternalQuotaSnapshot
+  readonly supportsImagePrompt?: boolean
+  readonly supportsAudioPrompt?: boolean
   readonly reason?: string
   readonly verificationUrl?: string
 }

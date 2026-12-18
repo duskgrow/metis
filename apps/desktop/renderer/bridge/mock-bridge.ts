@@ -2,6 +2,10 @@ import { parseSlashCommandLine } from "@metis/protocol/runtime";
 import { validateWorktreeBranchName } from "./electron-actions";
 import { isAcpSessionId } from "./electron-acp";
 import {
+  splitComposerAttachments,
+  toMessageMediaAttachments,
+} from "./media-attachments";
+import {
   buildBaseWorktreesByRepo,
   buildFixtureSnapshot,
   mockCommandsForSession,
@@ -1138,6 +1142,11 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         emit();
         return;
       }
+      const { contextAttachments, mediaAttachments: mediaComposerAttachments } =
+        splitComposerAttachments(attachments);
+      const mockMediaAttachments = toMessageMediaAttachments(
+        mediaComposerAttachments,
+      );
       const list = state.messagesBySession[targetSessionId] ?? [];
       list.push({
         id: nextId("m"),
@@ -1151,7 +1160,12 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
             : trimmed,
         timestamp: "刚刚",
         mode,
-        attachments,
+        ...(contextAttachments.length > 0
+          ? { attachments: contextAttachments }
+          : {}),
+        ...(mockMediaAttachments.length > 0
+          ? { mediaAttachments: mockMediaAttachments }
+          : {}),
       });
       state.messagesBySession[targetSessionId] = list;
       if (session) {

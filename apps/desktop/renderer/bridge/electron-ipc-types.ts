@@ -277,6 +277,34 @@ export interface ElectronDesktopApi {
       sessionId: string;
       mode: "plan" | "default" | "auto-edit" | "full-access";
     }): RpcRes;
+    getAttachment?(req: {
+      nodeId: string;
+      sessionId: string;
+      engine?: "dsh" | "acp";
+      attachment: {
+        attachmentId: string;
+        mediaType: string;
+        bytes?: number;
+        width?: number;
+        height?: number;
+        name?: string;
+        originalDimensions?: { width: number; height: number };
+      };
+    }): RpcRes<{
+      readonly attachment: {
+        readonly attachmentId: string;
+        readonly mediaType: string;
+        readonly bytes?: number;
+        readonly width?: number;
+        readonly height?: number;
+        readonly name?: string;
+        readonly originalDimensions?: {
+          readonly width: number;
+          readonly height: number;
+        };
+      };
+      readonly data: string;
+    }>;
   };
   readonly commands?: {
     list(req: {
@@ -341,6 +369,20 @@ export interface ElectronDesktopApi {
       isSubagent?: boolean;
     }): RpcRes;
     exportMarkdown(req: { nodeId: string; sessionId: string }): RpcRes;
+    uploadFile?(req: {
+      nodeId: string;
+      sessionId?: string;
+      agentId?: string;
+      data: string;
+      name?: string;
+    }): RpcRes<{
+      readonly receiptId: string;
+      readonly file: {
+        readonly attachmentId: string;
+        readonly name?: string;
+        readonly bytes: number;
+      };
+    }>;
   };
   readonly attention?: {
     respondApproval(req: {
@@ -430,6 +472,8 @@ export interface ElectronDesktopApi {
       nodeId: string;
       sessionId: string;
       text?: string;
+      blocks?: readonly unknown[];
+      idempotencyKey?: string;
       async?: boolean;
     }): RpcRes;
     sessionConfig(req: {

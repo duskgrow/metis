@@ -1,8 +1,8 @@
 import { parseSerializedPromptContext } from "./context-serialization";
 import { formatClockTime } from "./dsh-normalizers";
 import {
+  accumulateUsageToTelemetry,
   applyRequestContextToTelemetry,
-  applyUsageToTelemetry,
   extractReasoningDelta,
   extractSessionError,
   extractStreamDelta,
@@ -10,6 +10,7 @@ import {
   normalizeApprovalPayload,
   normalizeQuestionPayload,
 } from "./dsh-telemetry";
+import { buildSafeImageDataUrl } from "./media-attachments";
 import {
   mapHostStatus,
   type CoordinatorNode,
@@ -22,6 +23,7 @@ import type {
   HostLifecycleState,
   HostNode,
   MessageItem,
+  MessageMediaAttachment,
   SessionTelemetry,
   SystemContextNote,
   ToolCallItem,
@@ -144,18 +146,22 @@ export function extractContentText(content: unknown): {
   thinking?: string;
   tools: ToolCallItem[];
   blocks: AssistantBlock[];
+  mediaAttachments: MessageMediaAttachment[];
 } {
   if (typeof content === "string")
     return {
       text: content,
       tools: [],
       blocks: content ? [{ kind: "text", text: content }] : [],
+      mediaAttachments: [],
     };
-  if (!Array.isArray(content)) return { text: "", tools: [], blocks: [] };
+  if (!Array.isArray(content))
+    return { text: "", tools: [], blocks: [], mediaAttachments: [] };
   const textParts: string[] = [],
     thinkingParts: string[] = [],
     tools: ToolCallItem[] = [],
-    blocks: AssistantBlock[] = [];
+    blocks: AssistantBlock[] = [],
+    mediaAttachments: MessageMediaAttachment[] = [];
   const pushBlock = (b: AssistantBlock): void => {
     const prev = blocks[blocks.length - 1];
     if (b.kind === "text" && prev?.kind === "text") {
@@ -227,6 +233,82 @@ export function extractContentText(content: unknown): {
       };
       tools.push(tc);
       pushBlock({ kind: "tools", tools: [{ ...tc }] });
+    } else if (type === "image") {
+      const att = isRec(block.attachment) ? block.attachment : undefined;
+      const attachmentId = str(att?.attachmentId) ?? str(block.attachmentId);
+      const mediaType =
+        str(att?.mediaType) ??
+        str(att?.mimeType) ??
+        str(att?.media_type) ??
+        str(block.mediaType) ??
+        str(block.mimeType) ??
+        str(block.media_type) ??
+        "image/png";
+      const bytes = num(att?.bytes) ?? num(block.bytes);
+      const width = num(att?.width) ?? num(block.width);
+      const height = num(att?.height) ?? num(block.height);
+      const name =
+        str(att?.name) ??
+        str(att?.filename) ??
+        str(block.name) ??
+        str(block.filename);
+      const rawOrig = isRec(att?.originalDimensions)
+        ? att.originalDimensions
+        : isRec(block.originalDimensions)
+          ? block.originalDimensions
+          : null;
+      const origW = rawOrig ? num(rawOrig.width) : undefined;
+      const origH = rawOrig ? num(rawOrig.height) : undefined;
+      const rawData =
+        typeof block.data === "string" && block.data.trim().length > 0
+          ? block.data.trim()
+          : typeof att?.data === "string" && att.data.trim().length > 0
+            ? att.data.trim()
+            : undefined;
+      const dataUrl = buildSafeImageDataUrl(rawData, mediaType);
+      mediaAttachments.push({
+        id: attachmentId ?? `img-${mediaAttachments.length + 1}`,
+        kind: "image",
+        mediaType,
+        ...(name ? { name } : {}),
+        ...(bytes !== undefined ? { bytes } : {}),
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+        ...(origW !== undefined && origH !== undefined
+          ? { originalDimensions: { width: origW, height: origH } }
+          : {}),
+        ...(attachmentId ? { attachmentId } : {}),
+        ...(dataUrl ? { dataUrl } : {}),
+      });
+    } else if (type === "file") {
+      const att = isRec(block.attachment) ? block.attachment : undefined;
+      const attachmentId =
+        str(att?.attachmentId) ??
+        str(att?.receiptId) ??
+        str(block.attachmentId) ??
+        str(block.receiptId);
+      const name =
+        str(att?.name) ??
+        str(att?.filename) ??
+        str(block.name) ??
+        str(block.filename) ??
+        "文件";
+      const bytes = num(att?.bytes) ?? num(block.bytes);
+      const mediaType =
+        str(att?.mediaType) ??
+        str(att?.mimeType) ??
+        str(att?.media_type) ??
+        str(block.mediaType) ??
+        str(block.mimeType) ??
+        str(block.media_type);
+      mediaAttachments.push({
+        id: attachmentId ?? `file-${mediaAttachments.length + 1}`,
+        kind: "file",
+        ...(mediaType ? { mediaType } : {}),
+        ...(name ? { name } : {}),
+        ...(bytes !== undefined ? { bytes } : {}),
+        ...(attachmentId ? { attachmentId } : {}),
+      });
     }
   }
   const thinking =
@@ -236,6 +318,7 @@ export function extractContentText(content: unknown): {
     ...(thinking ? { thinking } : {}),
     tools,
     blocks,
+    mediaAttachments,
   };
 }
 
@@ -822,6 +905,14 @@ export function mergeAssistantMessageIntoList(
             toolCalls: allTools.map((t) => ({ ...t })),
           }
         : {}),
+      ...(last.mediaAttachments || msg.mediaAttachments
+        ? {
+            mediaAttachments: [
+              ...(last.mediaAttachments ?? []),
+              ...(msg.mediaAttachments ?? []),
+            ],
+          }
+        : {}),
     };
     return;
   }
@@ -866,10 +957,11 @@ export function normalizeWireEventMessage(
             ? "assistant"
             : null;
   if (!role) return null;
-  const { text, thinking, tools, blocks } = extractContentText(
+  const { text, thinking, tools, blocks, mediaAttachments } = extractContentText(
     msgObj.content ?? data.content ?? ev.content ?? data.text ?? ev.text,
   );
-  if (!text && !thinking && tools.length === 0) return null;
+  if (!text && !thinking && tools.length === 0 && mediaAttachments.length === 0)
+    return null;
   if (role === "assistant") {
     const usage = isRec(data.usage)
       ? data.usage
@@ -904,7 +996,10 @@ export function normalizeWireEventMessage(
         : undefined,
     timestamp = formatClockTime(rawTime) || "";
   if (role === "user") {
-    const sysNote = buildSystemContextNote(data, msgObj, text);
+    const sysNote =
+      mediaAttachments.length === 0
+        ? buildSystemContextNote(data, msgObj, text)
+        : null;
     if (sysNote)
       return {
         id,
@@ -924,6 +1019,7 @@ export function normalizeWireEventMessage(
       ...(parsed.attachments.length > 0
         ? { attachments: parsed.attachments }
         : {}),
+      ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
       timestamp,
       ...(createdAt ? { createdAt } : {}),
     };
@@ -935,6 +1031,7 @@ export function normalizeWireEventMessage(
     content: text,
     ...(thinking ? { thinking } : {}),
     ...(role === "assistant" && blocks.length > 0 ? { blocks } : {}),
+    ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
     timestamp,
     ...(createdAt ? { createdAt } : {}),
     ...(tools.length > 0
@@ -1198,7 +1295,7 @@ export function normalizeChatHistory(
     }
     if (kind === "assistant/message" && telemetry && ev) {
       const d = isRec(ev.data) ? ev.data : ev;
-      if (isRec(d.usage)) applyUsageToTelemetry(telemetry, d.usage);
+      if (isRec(d.usage)) accumulateUsageToTelemetry(telemetry, d.usage);
     }
     const msg = normalizeWireEventMessage(item, seq);
     if (msg) {

@@ -4,7 +4,31 @@ export type ComposerAttachmentKind =
   | "paste"
   | "quote"
   | "diff_snippet"
-  | "diff_comments";
+  | "diff_comments"
+  | "image"
+  | "uploaded_file";
+
+export interface MessageMediaAttachment {
+  id: string;
+  kind: "image" | "file";
+  mediaType?: string;
+  name?: string;
+  bytes?: number;
+  width?: number;
+  height?: number;
+  originalDimensions?: { width: number; height: number };
+  attachmentId?: string;
+  dataUrl?: string;
+}
+
+export interface SessionImageLimits {
+  readonly maxImageBytes?: number;
+  readonly maxImagesPerMessage?: number;
+  readonly maxMessageImageBytes?: number;
+  readonly maxImagePixels?: number;
+  readonly maxImageDimension?: number;
+  readonly mediaTypes?: readonly string[];
+}
 
 export interface TurnChangeAnnouncement {
   seq: number;
@@ -108,6 +132,14 @@ export interface ComposerAttachment {
   sourceTurnIndex?: number;
   /** Structured diff comments carried when kind === 'diff_comments' */
   comments?: DiffCommentPayload[];
+  /** Multimodal fields for kind === 'image' | 'uploaded_file' */
+  mediaType?: string;
+  dataBase64?: string;
+  previewUrl?: string;
+  bytes?: number;
+  width?: number;
+  height?: number;
+  fileName?: string;
 }
 
 export type AssistantBlock =
@@ -143,6 +175,7 @@ export interface MessageItem {
   deliverables?: TurnDeliverable[];
   receipt?: AuditReceipt;
   attachments?: ComposerAttachment[];
+  mediaAttachments?: MessageMediaAttachment[];
   streaming?: boolean;
   mode?: "send" | "queue" | "steer";
   turnChangesSeq?: number;

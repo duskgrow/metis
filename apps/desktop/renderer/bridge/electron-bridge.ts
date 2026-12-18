@@ -6,8 +6,13 @@ import {
   stripOfflineWorkspacePathStatus,
   type NormalizedWorkspaceData,
 } from "./dsh-normalizers";
+import { mergeFallbackTelemetry } from "./dsh-telemetry";
 import { createElectronExtraActions } from "./electron-actions";
-import { createAcpSessionPoller, isAcpSessionId } from "./electron-acp";
+import {
+  createAcpSessionPoller,
+  isAcpProvider,
+  isAcpSessionId,
+} from "./electron-acp";
 import {
   applyPublicConfig,
   buildInitialLiveSnapshot,
@@ -30,6 +35,7 @@ import {
   mergeSnapshotMessages,
 } from "./electron-stream";
 import { formatUserError } from "./error-messages";
+import { buildSafeImageDataUrl } from "./media-attachments";
 import { isOptimisticUserMessage } from "./optimistic-matching";
 import { sameWorkspacePath } from "./path-utils";
 import {
@@ -91,6 +97,12 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
   const abortingSessions = new Map<string, number>();
   const optimisticRunningUntil = new Map<string, number>();
   const commandFetchSeq = new Map<string, number>();
+  const attachmentDataUrlCache = new Map<string, string>();
+  const attachmentInFlight = new Map<
+    string,
+    Promise<{ dataUrl: string } | null>
+  >();
+  const MAX_ATTACHMENT_CACHE_ENTRIES = 64;
   let followed: { nodeId: string; sessionId: string } | null = null;
 
   const emit = (): void => {
@@ -290,7 +302,22 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       delete state.sessionErrorsBySession[sessionId];
       const existing = state.messagesBySession[sessionId];
       const session = state.sessions.find((s) => s.id === sessionId);
-      const msgs = normalizeChatHistory(histRes.data, session?.telemetry);
+      const histTelemetry = session
+        ? {
+            hostName: session.telemetry.hostName,
+            branch: session.telemetry.branch,
+            mcpConnected: 0,
+            backgroundJobs: 0,
+            tokPerSec: 0,
+            cacheHitPct: 0,
+            contextPct: 0,
+            contextTokens: "",
+          }
+        : undefined;
+      const msgs = normalizeChatHistory(histRes.data, histTelemetry);
+      if (session && histTelemetry) {
+        mergeFallbackTelemetry(session.telemetry, histTelemetry);
+      }
       const onlyOptimisticExisting = Boolean(
         existing &&
           existing.length > 0 &&
@@ -831,6 +858,57 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     },
     exportMarkdown(sessionId) {
       return formatSessionMarkdown(state, sessionId);
+    },
+    async getSessionAttachment(hostId, sessionId, attachment) {
+      const cacheKey = `${hostId}:${sessionId}:${attachment.attachmentId}`;
+      const cached = attachmentDataUrlCache.get(cacheKey);
+      if (cached) {
+        // Refresh LRU order
+        attachmentDataUrlCache.delete(cacheKey);
+        attachmentDataUrlCache.set(cacheKey, cached);
+        return { dataUrl: cached };
+      }
+      const existingFlight = attachmentInFlight.get(cacheKey);
+      if (existingFlight) return existingFlight;
+
+      const task = (async (): Promise<{ dataUrl: string } | null> => {
+        if (!api.sessions?.getAttachment) return null;
+        const targetSession = state.sessions.find((s) => s.id === sessionId);
+        const isAcp =
+          isAcpSessionId(sessionId) ||
+          sessionId.startsWith("acp:") ||
+          isAcpProvider(targetSession?.provider);
+        const res = await safeInvoke(() =>
+          api.sessions?.getAttachment?.({
+            nodeId: hostId,
+            sessionId,
+            engine: isAcp ? "acp" : "dsh",
+            attachment,
+          }),
+        );
+        if (!res?.ok || !res.data || typeof res.data.data !== "string") {
+          return null;
+        }
+        const mediaType =
+          res.data.attachment?.mediaType?.trim() ||
+          attachment.mediaType ||
+          "image/png";
+        const dataUrl = buildSafeImageDataUrl(res.data.data, mediaType);
+        if (!dataUrl) return null;
+        if (attachmentDataUrlCache.size >= MAX_ATTACHMENT_CACHE_ENTRIES) {
+          const oldest = attachmentDataUrlCache.keys().next().value;
+          if (oldest !== undefined) attachmentDataUrlCache.delete(oldest);
+        }
+        attachmentDataUrlCache.set(cacheKey, dataUrl);
+        return { dataUrl };
+      })();
+
+      attachmentInFlight.set(cacheKey, task);
+      try {
+        return await task;
+      } finally {
+        attachmentInFlight.delete(cacheKey);
+      }
     },
     subscribe(listener) {
       listeners.add(listener);
