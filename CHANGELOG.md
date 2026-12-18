@@ -26,4 +26,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 修复 Hub 隧道代理在普通 HTTP 响应结束后未关闭对应 yamux 流的问题：此前每个经隧道代理的请求都会泄漏一条出站流，累计约 1000 次后所有节点请求返回 502 `max outbound streams exceeded`；现在响应转发完成后关闭流，读取/转发错误与客户端中断路径也会中止流。
 - 修复 Desktop 在 Server 或本机 Desktop 重启后不自动恢复连接的问题：节点重连时重新交换会话 Cookie，恢复活动会话 follow、终端 attach 与保留态流；本机私有 Server 异常退出后按退避自动重启，启动过程幂等且不会因重复启动/停止产生陈旧错误状态，并剥离宿主泄露的 Hub/节点环境变量；SSH 书签持久化连接参数，Desktop 重启后自动恢复 SSH 会话并按退避重连，节点“重连”可真正重建 SSH 转发；节点“重连”按钮通过 IPC 真正重建该节点连接（包括 Hub 列表暂时离线时主动重试）、等待就绪并重新拉取会话数据，失败时给出错误提示。

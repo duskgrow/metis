@@ -116,6 +116,54 @@ test("chunked request bodies reach the node with their exact decoded bytes", asy
   }
 });
 
+test("proxied HTTP requests release their tunnel streams", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "metis-tunnel-stream-quota-"));
+  const node = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/plain", connection: "close" });
+    res.end("ok");
+  });
+  const nodePort = await listen(node);
+  const {
+    server: hub,
+    registry,
+    tunnels,
+  } = createHubServer({
+    nodeSecret: "cluster-secret",
+    disableAuth: true,
+    nodePinsFile: join(dir, "hub-nodes.json"),
+  });
+  const hubPort = await listen(hub);
+  let client: NodeTunnelClient | undefined;
+
+  try {
+    client = startNodeTunnelClient({
+      hubUrl: `http://127.0.0.1:${hubPort}`,
+      hubToken: "cluster-secret",
+      register: registration("stream-quota-node"),
+      identity: generateDeviceKeyPair(),
+      localOrigin: () => `http://127.0.0.1:${nodePort}`,
+    });
+    await waitForOnline(registry);
+
+    // yamux allows 1000 outbound streams per tunnel by default; each proxied
+    // HTTP request must retire its stream or later requests fail with
+    // "max outbound streams exceeded".
+    for (let i = 0; i < 1_005; i++) {
+      const response = await fetch(
+        `http://127.0.0.1:${hubPort}/nodes/stream-quota-node/echo?i=${i}`,
+      );
+      assert.equal(response.status, 200, `request ${i} failed`);
+      assert.equal(await response.text(), "ok");
+    }
+  } finally {
+    client?.close();
+    tunnels.close();
+    await closeServer(hub);
+    await closeServer(node);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a different key cannot impersonate a pinned node or supersede its live tunnel", async () => {
   const dir = mkdtempSync(join(tmpdir(), "metis-tofu-impersonation-"));
   const legitimate = generateDeviceKeyPair();

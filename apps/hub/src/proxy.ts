@@ -172,6 +172,34 @@ function writeUpstreamUnreachable(res: ServerResponse, detail: string): void {
   res.end(JSON.stringify({ ok: false, error: 'upstream-unreachable', detail }))
 }
 
+function abortTunnelStream(stream: TunnelStream, error: Error): void {
+  try {
+    stream.abort(error)
+  } catch {
+    // Stream already closed.
+  }
+}
+
+/** Resolves true once the response drains, false when the client disconnects. */
+function waitForResponseDrain(res: ServerResponse): Promise<boolean> {
+  return new Promise((resolve) => {
+    const onDrain = (): void => {
+      cleanup()
+      resolve(true)
+    }
+    const onClose = (): void => {
+      cleanup()
+      resolve(false)
+    }
+    const cleanup = (): void => {
+      res.off('drain', onDrain)
+      res.off('close', onClose)
+    }
+    res.on('drain', onDrain)
+    res.on('close', onClose)
+  })
+}
+
 /**
  * Forward one client HTTP request to a node over its live tunnel: the request
  * (head + body) fills one yamux stream, and the node's raw HTTP response is
@@ -200,6 +228,8 @@ export async function proxyHttpToNode(
     return
   }
 
+  let responseComplete = false
+
   void (async () => {
     try {
       stream.send(buildRequestHead(req, restPath, false, bufferedBody?.length))
@@ -212,10 +242,8 @@ export async function proxyHttpToNode(
       // Node's HTTP server drops async responses after a client half-close.
       // The node closes the stream after the local response finishes instead.
     } catch {
-      try {
-        stream.abort(new Error('client request aborted'))
-      } catch {
-        // Stream already closed.
+      if (!responseComplete) {
+        abortTunnelStream(stream, new Error('client request aborted'))
       }
     }
   })()
@@ -225,17 +253,21 @@ export async function proxyHttpToNode(
   try {
     const result = await reader.readHead()
     if (!result) {
+      abortTunnelStream(stream, new Error('empty response head'))
       writeUpstreamUnreachable(res, 'empty response head')
       return
     }
     head = result
   } catch (error) {
-    writeUpstreamUnreachable(res, error instanceof Error ? error.message : String(error))
+    const failure = error instanceof Error ? error : new Error(String(error))
+    abortTunnelStream(stream, failure)
+    writeUpstreamUnreachable(res, failure.message)
     return
   }
 
   const parsed = parseResponseHead(head)
   if (!parsed) {
+    abortTunnelStream(stream, new Error('malformed response head'))
     writeUpstreamUnreachable(res, 'malformed response head')
     return
   }
@@ -252,13 +284,31 @@ export async function proxyHttpToNode(
   res.writeHead(parsed.statusCode, responseHeaders)
   try {
     for await (const chunk of reader.rest()) {
-      if (!res.write(chunk)) {
-        await once(res, 'drain')
+      if (res.destroyed) {
+        abortTunnelStream(stream, new Error('client response closed'))
+        return
+      }
+      if (!res.write(chunk) && !(await waitForResponseDrain(res))) {
+        abortTunnelStream(stream, new Error('client response closed'))
+        return
       }
     }
     res.end()
-  } catch {
+  } catch (error) {
+    abortTunnelStream(stream, error instanceof Error ? error : new Error(String(error)))
     res.destroy()
+    return
+  }
+
+  responseComplete = true
+  // The node closed its write side with the response FIN; close ours as well
+  // so both yamux muxers retire the stream. Otherwise every proxied HTTP
+  // request leaks one outbound stream on the Hub until the default 1000-stream
+  // quota is exhausted ("max outbound streams exceeded").
+  try {
+    await stream.close()
+  } catch {
+    // Response already delivered; only stream cleanup failed.
   }
 }
 
