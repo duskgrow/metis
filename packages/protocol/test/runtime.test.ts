@@ -12,7 +12,11 @@ import {
   parseHostPromptDeliveryMode,
   parseHostSessionState,
   parseSlashCommandLine,
+  type HostRuntimeCapabilities,
   type HostSessionEventsResponse,
+  type HostSessionPromptRequest,
+  type MetisMessageAttachment,
+  type MetisPromptAttachment,
   type MetisSessionEvent,
   type SlashCommandStatePatch,
 } from '../dist/index.js'
@@ -248,5 +252,52 @@ describe('Phase 2 & 3 runtime constants, parsers, and contracts', () => {
     }
     assert.equal(response.events.length, 13)
     assert.equal(response.lastSeq, 13)
+  })
+
+  it('supports multimodal prompt attachments, message attachments, and optional capability flags', () => {
+    const attachments: readonly MetisPromptAttachment[] = [
+      { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=', name: 'diagram.png' },
+      { type: 'file', receiptId: 'rcpt-1', name: 'spec.pdf', mediaType: 'application/pdf' },
+    ]
+    const req: HostSessionPromptRequest = {
+      sessionId: 's-mm',
+      text: '',
+      attachments,
+      mode: 'send',
+    }
+    assert.equal(req.attachments?.length, 2)
+    assert.equal(req.text, '')
+
+    const msgAttachments: readonly MetisMessageAttachment[] = [
+      {
+        type: 'image',
+        attachmentId: 'att-img-1',
+        mediaType: 'image/png',
+        name: 'diagram.png',
+        bytes: 4096,
+        width: 800,
+        height: 600,
+      },
+      { type: 'file', attachmentId: 'att-file-1', name: 'spec.pdf', bytes: 10240 },
+    ]
+    const ev: MetisSessionEvent = {
+      seq: 1,
+      sessionId: 's-mm',
+      protocol: 'dsh',
+      timestampMs: 1700000000000,
+      kind: 'user_message',
+      text: '[image: diagram.png]',
+      attachments: msgAttachments,
+    }
+    assert.equal(ev.kind, 'user_message')
+    assert.equal(ev.attachments?.length, 2)
+
+    const caps: HostRuntimeCapabilities = {
+      ...DEFAULT_HOST_RUNTIME_CAPABILITIES,
+      imageInput: true,
+      fileUpload: true,
+    }
+    assert.equal(caps.imageInput, true)
+    assert.equal(caps.fileUpload, true)
   })
 })

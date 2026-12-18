@@ -886,3 +886,153 @@ test('GET /api/metis/sessions/events handles invalid/extreme sinceSeq & limit, A
   ).json()) as HostSessionEventsResponse
   assert.equal(badSeq.events.length, 2)
 })
+
+test('normalizeDshEventsToMetis extracts structured image and file attachments on user_message events', () => {
+  const events = normalizeDshEventsToMetis('dsh-mm-1', [
+    {
+      type: 'event',
+      event: {
+        type: 'user/message',
+        seq: 1,
+        time: 5000,
+        data: {
+          message: {
+            id: 'um-1',
+            source: { kind: 'user-rpc', delivery: 'queue' },
+            content: [
+              { type: 'text', text: '请帮我看看这两份素材' },
+              {
+                type: 'image',
+                attachment: {
+                  attachmentId: 'img-sha-1',
+                  mediaType: 'image/png',
+                  name: 'mockup.png',
+                  bytes: 12345,
+                  width: 1280,
+                  height: 720,
+                },
+              },
+              {
+                type: 'file',
+                attachment: {
+                  attachmentId: 'file-sha-2',
+                  name: 'report.csv',
+                  bytes: 4096,
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  ])
+
+  assert.equal(events.length, 1)
+  const ev = events[0]
+  assert.equal(ev?.kind, 'user_message')
+  if (ev?.kind === 'user_message') {
+    assert.equal(ev.id, 'um-1')
+    assert.equal(ev.text, '请帮我看看这两份素材\n[image: mockup.png]\n[file: report.csv]')
+    assert.deepEqual(ev.attachments, [
+      {
+        type: 'image',
+        attachmentId: 'img-sha-1',
+        mediaType: 'image/png',
+        name: 'mockup.png',
+        bytes: 12345,
+        width: 1280,
+        height: 720,
+      },
+      {
+        type: 'file',
+        attachmentId: 'file-sha-2',
+        name: 'report.csv',
+        bytes: 4096,
+      },
+    ])
+  }
+})
+
+test('normalizeAcpEventsToMetis preserves attachments on user message_chunk and delegated_task session_message', () => {
+  const events = normalizeAcpEventsToMetis('acp-mm-1', [
+    {
+      seq: 1,
+      timestamp: 6000,
+      event: {
+        kind: 'message_chunk',
+        role: 'user',
+        messageId: 'u-acp-1',
+        text: '看下这张截图',
+        attachments: [
+          {
+            type: 'image',
+            attachmentId: '11111111-2222-3333-4444-555555555555',
+            mediaType: 'image/png',
+            name: 'shot.png',
+            bytes: 2048,
+          },
+          {
+            type: 'file',
+            name: 'notes.txt',
+            mediaType: 'text/plain',
+            bytes: 128,
+          },
+        ],
+      },
+    },
+    {
+      seq: 2,
+      timestamp: 6001,
+      event: {
+        kind: 'session_message',
+        role: 'delegated_task',
+        messageId: 'del-1',
+        text: '分析附件',
+        attachments: [
+          {
+            type: 'image',
+            attachmentId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+            mediaType: 'image/webp',
+            bytes: 512,
+          },
+        ],
+      },
+    },
+  ])
+
+  assert.equal(events.length, 2)
+  assert.equal(events[0]?.kind, 'user_message')
+  if (events[0]?.kind === 'user_message') {
+    assert.equal(events[0].id, 'u-acp-1')
+    assert.equal(events[0].text, '看下这张截图')
+    assert.deepEqual(events[0].attachments, [
+      {
+        type: 'image',
+        attachmentId: '11111111-2222-3333-4444-555555555555',
+        mediaType: 'image/png',
+        name: 'shot.png',
+        bytes: 2048,
+      },
+      {
+        type: 'file',
+        name: 'notes.txt',
+        mediaType: 'text/plain',
+        bytes: 128,
+      },
+    ])
+  }
+
+  assert.equal(events[1]?.kind, 'user_message')
+  if (events[1]?.kind === 'user_message') {
+    assert.equal(events[1].id, 'del-1')
+    assert.equal(events[1].text, '分析附件')
+    assert.deepEqual(events[1].attachments, [
+      {
+        type: 'image',
+        attachmentId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        mediaType: 'image/webp',
+        bytes: 512,
+      },
+    ])
+  }
+})

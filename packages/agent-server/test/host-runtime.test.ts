@@ -1038,7 +1038,11 @@ function createPhase2Fixture() {
   ])
 
   const acpConfigCalls: Array<{ readonly sessionId: string; readonly configId: string; readonly value: string }> = []
-  const acpPromptCalls: Array<{ readonly sessionId: string; readonly text: string }> = []
+  const acpPromptCalls: Array<{
+    readonly sessionId: string
+    readonly text: string
+    readonly blocks?: readonly unknown[]
+  }> = []
   const acpCancelCalls: string[] = []
   const acpArchiveCalls: Array<{ readonly sessionId: string; readonly force?: boolean }> = []
   const acpRestoreCalls: string[] = []
@@ -1087,8 +1091,12 @@ function createPhase2Fixture() {
       if (configId === 'thought_level' || configId === 'reasoning_effort') s.thoughtLevel = value
       return []
     },
-    startPromptAsync: ({ sessionId, text }) => {
-      acpPromptCalls.push({ sessionId, text })
+    startPromptAsync: ({ sessionId, text, blocks }) => {
+      acpPromptCalls.push({
+        sessionId,
+        text,
+        ...(blocks !== undefined ? { blocks } : {}),
+      })
       return { accepted: true }
     },
     cancelSession: (sessionId) => {
@@ -1613,4 +1621,266 @@ test('Phase 2: platform /status and /model shadow engine commands, work across D
     () => fx.hostRuntime.executeCommand({ sessionId: 'acp-sub-oneshot', line: '/model claude-opus-4' }),
     (err: unknown) => err instanceof HostRuntimeError && err.status === 400 && err.code === 'SUBAGENT_READ_ONLY',
   )
+})
+
+test('MetisHostRuntime forwards multimodal prompt attachments to DSH and ACP and allows attachment-only prompts', async () => {
+  assert.equal(MAX_HOST_RUNTIME_BODY_BYTES, 20 * 1024 * 1024)
+  assert.equal(DSH_RUNTIME_CAPABILITIES.imageInput, true)
+  assert.equal(DSH_RUNTIME_CAPABILITIES.fileUpload, true)
+  assert.equal(ACP_RUNTIME_CAPABILITIES.imageInput, true)
+
+  const fx = createPhase2Fixture()
+
+  // 1. DSH attachment-only prompt (empty text) omits empty text block and forwards image + file parts
+  const dshImgOnlyRes = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'dsh-live',
+        text: '',
+        attachments: [
+          { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=', name: 'ui.png' },
+          { type: 'file', receiptId: 'rcpt-42', name: 'design.pdf' },
+        ],
+      }),
+    }),
+  )
+  assert.equal(dshImgOnlyRes.status, 200)
+  assert.deepEqual(fx.dshPrompts[0]?.content, [
+    { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=', name: 'ui.png' },
+    { type: 'file', receiptId: 'rcpt-42' },
+  ])
+
+  // 2. DSH text + image prompt includes both text and image parts
+  const dshMixedRes = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'dsh-live',
+        text: '请分析这张截图',
+        attachments: [{ type: 'image', mediaType: 'image/jpeg', data: '/9j/4AAQ' }],
+      }),
+    }),
+  )
+  assert.equal(dshMixedRes.status, 200)
+  assert.deepEqual(fx.dshPrompts[1]?.content, [
+    { type: 'text', text: '请分析这张截图' },
+    { type: 'image', mediaType: 'image/jpeg', data: '/9j/4AAQ' },
+  ])
+
+  // 3. DSH continuable subagent prompt forwards image attachment
+  const dshSubRes = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'dsh-sub',
+        text: '',
+        isSubagent: true,
+        subagentMode: 'continuable',
+        attachments: [{ type: 'image', mediaType: 'image/webp', data: 'UklGRg==' }],
+      }),
+    }),
+  )
+  assert.equal(dshSubRes.status, 200)
+  assert.deepEqual(fx.dshSubagentPrompts[0]?.content, [
+    { type: 'image', mediaType: 'image/webp', data: 'UklGRg==' },
+  ])
+
+  // 4. ACP attachment-only and text+image prompts translate images into ACP image blocks
+  const acpImgOnlyRes = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'acp-claude-1',
+        text: '',
+        attachments: [{ type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=' }],
+      }),
+    }),
+  )
+  assert.equal(acpImgOnlyRes.status, 200)
+  assert.deepEqual(fx.acpPromptCalls[0], {
+    sessionId: 'acp-claude-1',
+    text: '',
+    blocks: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' }],
+  })
+
+  const acpMixedRes = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'acp-claude-1',
+        text: '看看这个报错',
+        attachments: [{ type: 'image', mediaType: 'image/png', data: 'QUJD' }],
+      }),
+    }),
+  )
+  assert.equal(acpMixedRes.status, 200)
+  assert.deepEqual(fx.acpPromptCalls[1], {
+    sessionId: 'acp-claude-1',
+    text: '看看这个报错',
+    blocks: [
+      { type: 'text', text: '看看这个报错' },
+      { type: 'image', mimeType: 'image/png', data: 'QUJD' },
+    ],
+  })
+
+  // 5. Rejects empty text with empty/no attachments and rejects malformed attachment entries
+  const emptyRes = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'dsh-live', text: '   ', attachments: [] }),
+    }),
+  )
+  assert.equal(emptyRes.status, 400)
+
+  const badAttachmentRes = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'dsh-live',
+        text: '',
+        attachments: [{ type: 'image', mediaType: 'image/png' }],
+      }),
+    }),
+  )
+  assert.equal(badAttachmentRes.status, 400)
+
+  // 6. Rejects disallowed image MIME (image/svg+xml), invalid base64, >16 attachments, and empty file entries
+  const svgRes = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'dsh-live',
+        text: '',
+        attachments: [{ type: 'image', mediaType: 'image/svg+xml', data: 'QUJD' }],
+      }),
+    }),
+  )
+  assert.equal(svgRes.status, 400)
+
+  const badBase64Res = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'dsh-live',
+        text: '',
+        attachments: [{ type: 'image', mediaType: 'image/png', data: 'not!valid!base64' }],
+      }),
+    }),
+  )
+  assert.equal(badBase64Res.status, 400)
+
+  const tooManyRes = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'dsh-live',
+        text: '',
+        attachments: Array.from({ length: 17 }, () => ({
+          type: 'image',
+          mediaType: 'image/png',
+          data: 'QUJD',
+        })),
+      }),
+    }),
+  )
+  assert.equal(tooManyRes.status, 400)
+
+  const nameOnlyFileRes = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'dsh-live',
+        text: '',
+        attachments: [{ type: 'file', name: 'orphan.txt' }],
+      }),
+    }),
+  )
+  assert.equal(nameOnlyFileRes.status, 400)
+
+  // 7. ACP preserves image `name`, converts UTF-8 text-compatible files into resource blocks,
+  //    and rejects binary file attachments with 400 UNSUPPORTED_OPERATION
+  const acpNamedAndTextRes = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'acp-claude-1',
+        text: '',
+        attachments: [
+          { type: 'image', mediaType: 'image/png', data: 'QUJD', name: 'diag.png' },
+          {
+            type: 'file',
+            name: 'config.json',
+            mediaType: 'application/json',
+            data: Buffer.from('{"ok":true}', 'utf8').toString('base64'),
+          },
+        ],
+      }),
+    }),
+  )
+  assert.equal(acpNamedAndTextRes.status, 200)
+  assert.deepEqual(fx.acpPromptCalls[2], {
+    sessionId: 'acp-claude-1',
+    text: '',
+    blocks: [
+      { type: 'image', mimeType: 'image/png', data: 'QUJD', name: 'diag.png' },
+      {
+        type: 'resource',
+        resource: {
+          uri: 'file:///uploaded/config.json',
+          mimeType: 'application/json',
+          text: '{"ok":true}',
+        },
+      },
+    ],
+  })
+
+  const acpBinaryFileRes = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'acp-claude-1',
+        text: '',
+        attachments: [
+          {
+            type: 'file',
+            name: 'report.pdf',
+            mediaType: 'application/pdf',
+            data: Buffer.from('%PDF-1.4', 'utf8').toString('base64'),
+          },
+        ],
+      }),
+    }),
+  )
+  assert.equal(acpBinaryFileRes.status, 400)
+  const acpBinaryBody = (await acpBinaryFileRes.json()) as { code?: string }
+  assert.equal(acpBinaryBody.code, 'UNSUPPORTED_OPERATION')
+
+  const acpReceiptFileRes = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'acp-claude-1',
+        text: '',
+        attachments: [{ type: 'file', receiptId: 'rcpt-99', name: 'bin.dat' }],
+      }),
+    }),
+  )
+  assert.equal(acpReceiptFileRes.status, 400)
+  const acpReceiptBody = (await acpReceiptFileRes.json()) as { code?: string }
+  assert.equal(acpReceiptBody.code, 'UNSUPPORTED_OPERATION')
 })

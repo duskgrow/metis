@@ -23,7 +23,7 @@
   - 引擎与命令：`GET /api/metis/runtime/engines`、`GET /api/metis/commands`、`POST /api/metis/commands/execute`；
   - 会话生命周期与控制：`GET/POST /api/metis/sessions`、`POST /api/metis/sessions/prompt`、`POST /api/metis/sessions/cancel`、`POST /api/metis/sessions/config`、`POST /api/metis/sessions/permission-mode`、`POST /api/metis/sessions/archive`、`POST /api/metis/sessions/restore`、`POST /api/metis/sessions/delete`；
   - 统一事件流：`GET /api/metis/sessions/events`（支持 `sinceSeq` / `limit` 增量游标查询与 `lastSeq` / `hasMore` / `truncated` 信号）。
-- **核心领域类型 SSOT**：统一定义权限模式 `HOST_PERMISSION_MODES`（`plan` / `default` / `auto-edit` / `full-access`）、引擎协议标识 `HOST_ENGINE_PROTOCOLS`（`dsh` / `acp` / `rpc`）、能力声明 `HostRuntimeCapabilities`、会话摘要 `HostSessionSummary`、斜杠命令描述符与执行结果（`SlashCommandDescriptor`、`SlashCommandExecuteResult`、`parseSlashCommandLine`）。
+- **核心领域类型 SSOT**：统一定义权限模式 `HOST_PERMISSION_MODES`（`plan` / `default` / `auto-edit` / `full-access`）、引擎协议标识 `HOST_ENGINE_PROTOCOLS`（`dsh` / `acp` / `rpc`）、能力声明 `HostRuntimeCapabilities`（含 `imageInput` / `fileUpload` 多模态能力标志）、多模态附件契约（`MetisPromptAttachment` / `MetisMessageAttachment`）、会话摘要 `HostSessionSummary`、斜杠命令描述符与执行结果（`SlashCommandDescriptor`、`SlashCommandExecuteResult`、`parseSlashCommandLine`）。
 - **13 类引擎无关统一事件信封 (`MetisSessionEvent`)**：统一覆盖 `user_message`、`assistant_delta`、`assistant_message`、`thinking_delta`、`tool_call`、`permission_request`、`permission_resolved`、`command_receipt`、`available_commands`、`state_change`、`usage`、`turn_complete` 与 `system_notice`，所有事件均携带单调递增 `seq`、`sessionId`、`protocol` 与 `timestampMs`。
 
 ### 2. 跨端客户端核心（`packages/client-core`）
@@ -39,7 +39,7 @@
   - 定义引擎无关的服务端 SPI `HostEngineRuntime`，覆盖引擎描述、会话枚举与只读摘要、全生命周期控制、配置与权限模式切换、原生命令发现与执行以及统一事件查询；
   - `MetisHostRuntime` 作为平台策略中枢平级托管 `DshEngineRuntime` 与 `AcpEngineRuntime`；
   - `DshEngineRuntime` 严格遵守 [ADR 0002](./0002-compose-upstream-runtime-without-forking.md)，仅通过结构化上下文契约访问宿主服务，零 `@deepseek-ai/dsh*` 越界导入；
-  - `createHostRuntimeFetchHandler` 在 `packages/agent-server/src/index.ts` 中挂载于已鉴权的节点连接层，强制请求体上限（4 MiB）与结构化错误码映射（`BAD_REQUEST`、`SESSION_NOT_FOUND`、`SESSION_ARCHIVED`、`SESSION_BUSY`、`SUBAGENT_READ_ONLY`、`SUBAGENT_NOT_CANCELLABLE`、`UNSUPPORTED_OPERATION`、`CWD_MISSING` 等）。
+  - `createHostRuntimeFetchHandler` 在 `packages/agent-server/src/index.ts` 中挂载于已鉴权的节点连接层，强制请求体上限（20 MiB，兼容多模态附件载荷）与结构化错误码映射（`BAD_REQUEST`、`SESSION_NOT_FOUND`、`SESSION_ARCHIVED`、`SESSION_BUSY`、`SUBAGENT_READ_ONLY`、`SUBAGENT_NOT_CANCELLABLE`、`UNSUPPORTED_OPERATION`、`CWD_MISSING` 等）。
 - **`host-runtime-events.ts`**：提供 `normalizeDshEventsToMetis` 与 `normalizeAcpEventsToMetis`，在服务端将 DSH 会话日志与 ACP 事件信封归一化为 `MetisSessionEvent`，保障单调 `seq`、同 `seq` 分页不撕裂以及异常载荷容错。
 
 ### 4. 平台所有权与边界规则

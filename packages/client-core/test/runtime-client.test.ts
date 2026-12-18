@@ -516,4 +516,95 @@ describe('buildSessionEventsPath & getSessionEvents', () => {
     assert.equal(res.events[0]?.protocol, 'acp')
     assert.equal(res.events[3]?.kind, 'permission_request')
   })
+
+  it('forwards multimodal attachments on sendPrompt and preserves attachments & capabilities on normalize', async () => {
+    const { transport, calls } = makeMockTransport((path) => {
+      if (path === '/api/metis/sessions/prompt') {
+        return { ok: true, accepted: true, sessionId: 's-mm', turnId: 'turn-mm' }
+      }
+      if (path === '/api/metis/runtime/engines') {
+        return {
+          engines: [
+            {
+              engineId: 'dsh',
+              displayName: 'DSH',
+              protocol: 'dsh',
+              available: true,
+              capabilities: { supportsQueue: true, imageInput: true, fileUpload: true },
+            },
+          ],
+        }
+      }
+      return {
+        sessionId: 's-mm',
+        protocol: 'dsh',
+        lastSeq: 1,
+        hasMore: false,
+        events: [
+          {
+            seq: 1,
+            kind: 'user_message',
+            text: '[image: shot.png]',
+            timestampMs: 500,
+            attachments: [
+              {
+                type: 'image',
+                attachmentId: 'att-1',
+                mediaType: 'image/png',
+                name: 'shot.png',
+                bytes: 2048,
+                width: 640,
+                height: 480,
+              },
+              { type: 'file', attachmentId: 'att-2', name: 'notes.txt', bytes: 128 },
+              { type: 'invalid-kind' },
+            ],
+          },
+        ],
+      }
+    })
+
+    const client = createMetisRuntimeClient(transport)
+    const promptRes = await client.sendPrompt({
+      sessionId: 's-mm',
+      text: '',
+      attachments: [
+        { type: 'image', mediaType: 'image/png', data: 'QUJD', name: 'shot.png' },
+        { type: 'file', receiptId: 'rcpt-9', name: 'notes.txt' },
+      ],
+    })
+    assert.equal(promptRes.accepted, true)
+    assert.equal(promptRes.turnId, 'turn-mm')
+    assert.deepEqual(JSON.parse(String(calls[0]?.init?.body)), {
+      sessionId: 's-mm',
+      text: '',
+      attachments: [
+        { type: 'image', mediaType: 'image/png', data: 'QUJD', name: 'shot.png' },
+        { type: 'file', receiptId: 'rcpt-9', name: 'notes.txt' },
+      ],
+    })
+
+    const enginesRes = await client.listEngines()
+    assert.equal(enginesRes.engines[0]?.capabilities.imageInput, true)
+    assert.equal(enginesRes.engines[0]?.capabilities.fileUpload, true)
+
+    const evRes = await client.getSessionEvents({ sessionId: 's-mm' })
+    assert.equal(evRes.events.length, 1)
+    const first = evRes.events[0]
+    assert.equal(first?.kind, 'user_message')
+    if (first?.kind === 'user_message') {
+      assert.deepEqual(first.attachments, [
+        {
+          type: 'image',
+          attachmentId: 'att-1',
+          mediaType: 'image/png',
+          name: 'shot.png',
+          bytes: 2048,
+          width: 640,
+          height: 480,
+        },
+        { type: 'file', attachmentId: 'att-2', name: 'notes.txt', bytes: 128 },
+      ])
+    }
+  })
 })

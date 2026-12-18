@@ -29,6 +29,7 @@ import {
   type HostSessionsListResponse,
   type HostSetPermissionModeRequest,
   type HostSetPermissionModeResponse,
+  type MetisPromptAttachment,
   type ParsedSlashCommand,
   type SlashCommandDescriptor,
   type SlashCommandExecuteRequest,
@@ -87,6 +88,8 @@ export const DSH_RUNTIME_CAPABILITIES: HostRuntimeCapabilities = {
   supportsTurnDiff: true,
   supportsSubagentCancel: true,
   supportsCompact: true,
+  imageInput: true,
+  fileUpload: true,
 }
 
 export const ACP_RUNTIME_CAPABILITIES: HostRuntimeCapabilities = {
@@ -100,6 +103,8 @@ export const ACP_RUNTIME_CAPABILITIES: HostRuntimeCapabilities = {
   supportsTurnDiff: false,
   supportsSubagentCancel: true,
   supportsCompact: false,
+  imageInput: true,
+  fileUpload: false,
 }
 
 /**
@@ -227,11 +232,21 @@ export interface DshSessionSelectModelValueLike {
   readonly selected?: Readonly<DshModelSelectionLike>
 }
 
+export type DshPromptContentPartLike =
+  | { readonly type: 'text'; readonly text: string }
+  | {
+      readonly type: 'image'
+      readonly mediaType: string
+      readonly data: string
+      readonly name?: string
+    }
+  | { readonly type: 'file'; readonly receiptId: string }
+
 export interface DshSessionPromptRequestLike {
   readonly requestId: string
   readonly sessionId: string
   readonly mode: 'queue' | 'steer'
-  readonly content: readonly [{ readonly type: 'text'; readonly text: string }]
+  readonly content: readonly DshPromptContentPartLike[]
   readonly clientTimeZone?: string
 }
 
@@ -301,7 +316,7 @@ export interface DshSubagentPromptRequestLike {
   readonly requestId: string
   readonly childSessionId: string
   readonly delivery: 'queue' | 'steer'
-  readonly content: readonly [{ readonly type: 'text'; readonly text: string }]
+  readonly content: readonly DshPromptContentPartLike[]
   readonly clientTimeZone?: string
 }
 
@@ -407,6 +422,23 @@ export interface AcpSessionEventsResultLike {
   readonly resetRequired?: boolean
 }
 
+export type AcpPromptBlockLike =
+  | { readonly type: 'text'; readonly text: string }
+  | {
+      readonly type: 'image'
+      readonly mimeType: string
+      readonly data: string
+      readonly name?: string
+    }
+  | {
+      readonly type: 'resource'
+      readonly resource: {
+        readonly uri: string
+        readonly mimeType?: string
+        readonly text: string
+      }
+    }
+
 export interface AcpEngineServiceLike {
   hasSession(sessionId: string): boolean
   getSessionSummary(sessionId: string): AcpSessionViewLike | undefined
@@ -426,6 +458,7 @@ export interface AcpEngineServiceLike {
   startPromptAsync(params: {
     readonly sessionId: string
     readonly text: string
+    readonly blocks?: readonly AcpPromptBlockLike[]
     readonly idempotencyKey?: string
   }): { readonly accepted: true } | Promise<{ readonly accepted: true }>
   cancelSession?(sessionId: string): void | Promise<void>
@@ -741,6 +774,134 @@ function extractDshProjectionMetadata(values: Readonly<Record<string, unknown>> 
     ...(effort ? { effort } : {}),
     ...(permissionMode ? { permissionMode } : {}),
   }
+}
+
+function buildDshPromptContent(
+  text: string,
+  attachments?: readonly MetisPromptAttachment[],
+): DshPromptContentPartLike[] {
+  const attachmentParts: DshPromptContentPartLike[] = []
+  if (Array.isArray(attachments)) {
+    for (const att of attachments) {
+      if (att.type === 'image') {
+        const mediaType = optStr(att.mediaType)
+        if (mediaType && typeof att.data === 'string' && att.data.length > 0) {
+          const name = optStr(att.name)
+          attachmentParts.push({
+            type: 'image',
+            mediaType,
+            data: att.data,
+            ...(name ? { name } : {}),
+          })
+        }
+      } else if (att.type === 'file') {
+        const receiptId = optStr(att.receiptId)
+        if (receiptId) {
+          attachmentParts.push({ type: 'file', receiptId })
+        }
+      }
+    }
+  }
+  const parts: DshPromptContentPartLike[] = []
+  if (text.trim().length > 0 || attachmentParts.length === 0) {
+    parts.push({ type: 'text', text })
+  }
+  parts.push(...attachmentParts)
+  return parts
+}
+
+const ALLOWED_PROMPT_IMAGE_MEDIA_TYPES: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+])
+const MAX_PROMPT_ATTACHMENTS = 16
+const MAX_PROMPT_ATTACHMENT_BYTES = 15 * 1024 * 1024
+
+function isValidBase64Payload(raw: string): boolean {
+  if (raw.length === 0 || raw.length % 4 === 1) return false
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) return false
+  if (raw.includes('=') && raw.length % 4 !== 0) return false
+  return true
+}
+
+function decodedBase64ByteLength(raw: string): number {
+  const trimmed = raw.replace(/=+$/, '')
+  return Math.floor((trimmed.length * 3) / 4)
+}
+
+function isAcpTextCompatibleMime(mediaType: string | undefined): boolean {
+  if (!mediaType) return false
+  const base = mediaType.split(';')[0]?.trim().toLowerCase() ?? ''
+  return base.startsWith('text/') || base === 'application/json' || base === 'application/xml'
+}
+
+function buildAcpPromptBlocks(
+  text: string,
+  attachments?: readonly MetisPromptAttachment[],
+): AcpPromptBlockLike[] | undefined {
+  if (!Array.isArray(attachments) || attachments.length === 0) return undefined
+  const attachmentBlocks: AcpPromptBlockLike[] = []
+  for (const att of attachments) {
+    if (att.type === 'image') {
+      const mimeType = optStr(att.mediaType)?.toLowerCase()
+      if (
+        mimeType &&
+        ALLOWED_PROMPT_IMAGE_MEDIA_TYPES.has(mimeType) &&
+        typeof att.data === 'string' &&
+        att.data.length > 0
+      ) {
+        const name = optStr(att.name)
+        attachmentBlocks.push({
+          type: 'image',
+          mimeType,
+          data: att.data,
+          ...(name ? { name } : {}),
+        })
+      }
+    } else if (att.type === 'file') {
+      const mediaType = optStr(att.mediaType)
+      if (
+        typeof att.data === 'string' &&
+        att.data.length > 0 &&
+        isValidBase64Payload(att.data) &&
+        isAcpTextCompatibleMime(mediaType)
+      ) {
+        let decodedText: string
+        try {
+          decodedText = new TextDecoder('utf-8', { fatal: true }).decode(
+            Buffer.from(att.data, 'base64'),
+          )
+        } catch {
+          throw new HostRuntimeError(
+            400,
+            'UNSUPPORTED_OPERATION',
+            'ACP engine does not support binary file attachments',
+          )
+        }
+        const fileName = optStr(att.name) ?? 'file.txt'
+        attachmentBlocks.push({
+          type: 'resource',
+          resource: {
+            uri: `file:///uploaded/${encodeURIComponent(fileName)}`,
+            mimeType: mediaType ?? 'text/plain',
+            text: decodedText,
+          },
+        })
+      } else {
+        throw new HostRuntimeError(
+          400,
+          'UNSUPPORTED_OPERATION',
+          'ACP engine does not support binary file attachments',
+        )
+      }
+    }
+  }
+  if (attachmentBlocks.length === 0) return undefined
+  return text.trim().length > 0
+    ? [{ type: 'text', text }, ...attachmentBlocks]
+    : attachmentBlocks
 }
 
 function readLiveAgentSession(agent: DshAgentLike | undefined): DshSessionLike | undefined {
@@ -1169,6 +1330,7 @@ export function createDshEngineRuntime(
       const effectiveSignal = signal ?? new AbortController().signal
       const delivery: 'queue' | 'steer' = req.mode === 'steer' ? 'steer' : 'queue'
       const requestId = optStr(req.requestId) ?? nextId()
+      const content = buildDshPromptContent(req.text, req.attachments)
 
       if (req.isSubagent) {
         if (req.subagentMode === 'one-shot') {
@@ -1188,7 +1350,7 @@ export function createDshEngineRuntime(
               requestId,
               childSessionId: req.sessionId,
               delivery,
-              content: [{ type: 'text', text: req.text }],
+              content,
               ...(req.clientTimeZone ? { clientTimeZone: req.clientTimeZone } : {}),
             },
             effectiveSignal,
@@ -1215,7 +1377,7 @@ export function createDshEngineRuntime(
             requestId,
             sessionId: req.sessionId,
             mode: delivery,
-            content: [{ type: 'text', text: req.text }],
+            content,
             ...(req.clientTimeZone ? { clientTimeZone: req.clientTimeZone } : {}),
           },
           effectiveSignal,
@@ -1721,9 +1883,11 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
         )
       }
 
+      const blocks = buildAcpPromptBlocks(req.text, req.attachments)
       await acpService.startPromptAsync({
         sessionId: req.sessionId,
         text: req.text,
+        ...(blocks ? { blocks } : {}),
         ...(req.requestId ? { idempotencyKey: req.requestId } : {}),
       })
       return {
@@ -2358,7 +2522,92 @@ export class MetisHostRuntime {
 // HTTP Fetch Handler
 // ---------------------------------------------------------------------------
 
-export const MAX_HOST_RUNTIME_BODY_BYTES = 4 * 1024 * 1024
+export const MAX_HOST_RUNTIME_BODY_BYTES = 20 * 1024 * 1024
+
+function parsePromptAttachments(raw: unknown): MetisPromptAttachment[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw)) {
+    throw new HostRuntimeError(400, 'BAD_REQUEST', 'Invalid attachments: must be an array')
+  }
+  if (raw.length > MAX_PROMPT_ATTACHMENTS) {
+    throw new HostRuntimeError(
+      400,
+      'BAD_REQUEST',
+      `Too many attachments (max ${MAX_PROMPT_ATTACHMENTS})`,
+    )
+  }
+  const out: MetisPromptAttachment[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) {
+      throw new HostRuntimeError(400, 'BAD_REQUEST', 'Invalid attachment entry')
+    }
+    if (item.type === 'image') {
+      const mediaType = optStr(item.mediaType)?.toLowerCase()
+      const data = typeof item.data === 'string' && item.data.length > 0 ? item.data : undefined
+      if (!mediaType || !ALLOWED_PROMPT_IMAGE_MEDIA_TYPES.has(mediaType)) {
+        throw new HostRuntimeError(
+          400,
+          'BAD_REQUEST',
+          'Image attachment requires a supported mediaType (image/png, image/jpeg, image/webp, image/gif)',
+        )
+      }
+      if (
+        !data ||
+        data.length > MAX_PROMPT_ATTACHMENT_BYTES ||
+        !isValidBase64Payload(data) ||
+        decodedBase64ByteLength(data) === 0 ||
+        decodedBase64ByteLength(data) > MAX_PROMPT_ATTACHMENT_BYTES
+      ) {
+        throw new HostRuntimeError(
+          400,
+          'BAD_REQUEST',
+          'Image attachment requires valid base64 data within size limit',
+        )
+      }
+      const name = optStr(item.name)
+      out.push({
+        type: 'image',
+        mediaType,
+        data,
+        ...(name ? { name } : {}),
+      })
+    } else if (item.type === 'file') {
+      const receiptId = optStr(item.receiptId)
+      const name = optStr(item.name)
+      const mediaType = optStr(item.mediaType)
+      const data = typeof item.data === 'string' && item.data.length > 0 ? item.data : undefined
+      if (!receiptId && !data) {
+        throw new HostRuntimeError(
+          400,
+          'BAD_REQUEST',
+          'File attachment requires receiptId or data',
+        )
+      }
+      if (
+        data !== undefined &&
+        (data.length > MAX_PROMPT_ATTACHMENT_BYTES ||
+          !isValidBase64Payload(data) ||
+          decodedBase64ByteLength(data) > MAX_PROMPT_ATTACHMENT_BYTES)
+      ) {
+        throw new HostRuntimeError(
+          400,
+          'BAD_REQUEST',
+          'File attachment data must be valid base64 within size limit',
+        )
+      }
+      out.push({
+        type: 'file',
+        ...(receiptId ? { receiptId } : {}),
+        ...(name ? { name } : {}),
+        ...(mediaType ? { mediaType } : {}),
+        ...(data ? { data } : {}),
+      })
+    } else {
+      throw new HostRuntimeError(400, 'BAD_REQUEST', 'Unsupported attachment type')
+    }
+  }
+  return out.length > 0 ? out : undefined
+}
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -2571,13 +2820,16 @@ export function createHostRuntimeFetchHandler(
       if (pathname === METIS_RUNTIME_ROUTES.sessionPrompt && method === 'POST') {
         const body = await readJsonObject(request)
         const sessionId = optStr(body.sessionId)
-        const text = typeof body.text === 'string' && body.text.trim().length > 0 ? body.text : undefined
-        if (!sessionId || !text) {
+        const rawText = typeof body.text === 'string' ? body.text : ''
+        const hasText = rawText.trim().length > 0
+        const attachments = parsePromptAttachments(body.attachments)
+        const hasAttachments = attachments !== undefined && attachments.length > 0
+        if (!sessionId || (!hasText && !hasAttachments)) {
           return jsonResponse(
             {
               ok: false,
               code: 'BAD_REQUEST',
-              error: 'Missing required fields: sessionId and text',
+              error: 'Missing required fields: sessionId and text (or attachments)',
             },
             400,
           )
@@ -2603,7 +2855,8 @@ export function createHostRuntimeFetchHandler(
         const result = await hostRuntime.sendPrompt(
           {
             sessionId,
-            text,
+            text: rawText,
+            ...(hasAttachments ? { attachments } : {}),
             ...(deliveryMode ? { mode: deliveryMode } : {}),
             ...(requestId ? { requestId } : {}),
             ...(typeof body.isSubagent === 'boolean' ? { isSubagent: body.isSubagent } : {}),

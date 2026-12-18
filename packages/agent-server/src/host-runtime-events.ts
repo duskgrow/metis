@@ -4,6 +4,7 @@ import {
   parseHostSessionState,
   type HostPermissionMode,
   type HostSessionState,
+  type MetisMessageAttachment,
   type MetisPermissionRequestOption,
   type MetisSessionEvent,
   type MetisSessionEventBase,
@@ -318,11 +319,13 @@ export function normalizeAcpEventsToMetis(
         if (typeof ev.text !== 'string') break
         const id = optStr(ev.id) ?? optStr(ev.messageId)
         const mode = parseHostPromptDeliveryMode(ev.mode)
+        const attachments = normalizeMessageAttachmentsFromRaw(ev.attachments)
         pushEvent({
           ...base,
           kind: 'user_message',
           ...(id ? { id } : {}),
           text: ev.text,
+          ...(attachments !== undefined ? { attachments } : {}),
           ...(mode ? { mode } : {}),
         })
         break
@@ -333,11 +336,13 @@ export function normalizeAcpEventsToMetis(
         if (typeof ev.text !== 'string') break
         const messageId = optStr(ev.messageId) ?? optStr(ev.id)
         if (ev.role === 'user') {
+          const attachments = normalizeMessageAttachmentsFromRaw(ev.attachments)
           pushEvent({
             ...base,
             kind: 'user_message',
             ...(messageId ? { id: messageId } : {}),
             text: ev.text,
+            ...(attachments !== undefined ? { attachments } : {}),
           })
         } else {
           pushEvent({
@@ -590,11 +595,13 @@ export function normalizeAcpEventsToMetis(
             detail: ev.text,
           })
         } else if (ev.role === 'delegated_task') {
+          const attachments = normalizeMessageAttachmentsFromRaw(ev.attachments)
           pushEvent({
             ...base,
             kind: 'user_message',
             ...(messageId ? { id: messageId } : {}),
             text: ev.text,
+            ...(attachments !== undefined ? { attachments } : {}),
           })
         } else if (ev.isChunk === true) {
           pushEvent({
@@ -680,6 +687,75 @@ function unwrapDshEvent(
     timestampMs,
     data: inner.data,
   }
+}
+
+function normalizeMessageAttachmentsFromRaw(raw: unknown): MetisMessageAttachment[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const attachments: MetisMessageAttachment[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    if (item.type !== 'image' && item.type !== 'file') continue
+    const attachmentId = optStr(item.attachmentId)
+    const mediaType = optStr(item.mediaType) ?? optStr(item.mimeType)
+    const name = optStr(item.name)
+    const bytes = finiteNumber(item.bytes)
+    const width = finiteNumber(item.width)
+    const height = finiteNumber(item.height)
+    const data = typeof item.data === 'string' && item.data.length > 0 ? item.data : undefined
+    attachments.push({
+      type: item.type,
+      ...(attachmentId ? { attachmentId } : {}),
+      ...(mediaType ? { mediaType } : {}),
+      ...(name ? { name } : {}),
+      ...(bytes !== undefined ? { bytes } : {}),
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
+      ...(data !== undefined ? { data } : {}),
+    })
+  }
+  return attachments.length > 0 ? attachments : undefined
+}
+
+function extractAttachmentsFromDshContent(content: unknown): MetisMessageAttachment[] | undefined {
+  if (!Array.isArray(content)) return undefined
+  const attachments: MetisMessageAttachment[] = []
+  for (const block of content) {
+    if (!isRecord(block)) continue
+    if (block.type === 'image') {
+      const att = isRecord(block.attachment) ? block.attachment : undefined
+      const attachmentId = optStr(att?.attachmentId) ?? optStr(block.attachmentId)
+      const mediaType = optStr(att?.mediaType) ?? optStr(block.mediaType) ?? optStr(block.mimeType)
+      const name = optStr(att?.name) ?? optStr(block.name)
+      const bytes = finiteNumber(att?.bytes) ?? finiteNumber(block.bytes)
+      const width = finiteNumber(att?.width) ?? finiteNumber(block.width)
+      const height = finiteNumber(att?.height) ?? finiteNumber(block.height)
+      const data = typeof block.data === 'string' && block.data.length > 0 ? block.data : undefined
+      attachments.push({
+        type: 'image',
+        ...(attachmentId ? { attachmentId } : {}),
+        ...(mediaType ? { mediaType } : {}),
+        ...(name ? { name } : {}),
+        ...(bytes !== undefined ? { bytes } : {}),
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+        ...(data !== undefined ? { data } : {}),
+      })
+    } else if (block.type === 'file') {
+      const att = isRecord(block.attachment) ? block.attachment : undefined
+      const attachmentId = optStr(att?.attachmentId) ?? optStr(block.attachmentId)
+      const mediaType = optStr(att?.mediaType) ?? optStr(block.mediaType) ?? optStr(block.mimeType)
+      const name = optStr(att?.name) ?? optStr(block.name)
+      const bytes = finiteNumber(att?.bytes) ?? finiteNumber(block.bytes)
+      attachments.push({
+        type: 'file',
+        ...(attachmentId ? { attachmentId } : {}),
+        ...(mediaType ? { mediaType } : {}),
+        ...(name ? { name } : {}),
+        ...(bytes !== undefined ? { bytes } : {}),
+      })
+    }
+  }
+  return attachments.length > 0 ? attachments : undefined
 }
 
 function extractTextFromDshContent(content: unknown): string {
@@ -874,11 +950,13 @@ export function normalizeDshEventsToMetis(
 
         const id = optStr(msg.id)
         const mode = parseHostPromptDeliveryMode(data.mode ?? source?.delivery)
+        const attachments = extractAttachmentsFromDshContent(msg.content)
         out.push({
           ...base,
           kind: 'user_message',
           ...(id ? { id } : {}),
           text: userText,
+          ...(attachments !== undefined ? { attachments } : {}),
           ...(mode ? { mode } : {}),
         })
         break

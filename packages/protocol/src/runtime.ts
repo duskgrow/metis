@@ -50,6 +50,8 @@ export interface HostRuntimeCapabilities {
   readonly supportsTurnDiff: boolean
   readonly supportsSubagentCancel: boolean
   readonly supportsCompact: boolean
+  readonly imageInput?: boolean
+  readonly fileUpload?: boolean
 }
 
 export const DEFAULT_HOST_RUNTIME_CAPABILITIES: HostRuntimeCapabilities = {
@@ -153,9 +155,38 @@ export function parseHostPromptDeliveryMode(value: unknown): HostPromptDeliveryM
   return HOST_PROMPT_DELIVERY_MODES.find((mode) => mode === normalized)
 }
 
+export interface MetisPromptImageAttachment {
+  readonly type: 'image'
+  readonly mediaType: string
+  readonly data: string
+  readonly name?: string
+}
+
+export interface MetisPromptFileAttachment {
+  readonly type: 'file'
+  readonly receiptId?: string
+  readonly name?: string
+  readonly mediaType?: string
+  readonly data?: string
+}
+
+export type MetisPromptAttachment = MetisPromptImageAttachment | MetisPromptFileAttachment
+
+export interface MetisMessageAttachment {
+  readonly type: 'image' | 'file'
+  readonly attachmentId?: string
+  readonly mediaType?: string
+  readonly name?: string
+  readonly bytes?: number
+  readonly width?: number
+  readonly height?: number
+  readonly data?: string
+}
+
 export interface HostSessionPromptRequest {
   readonly sessionId: string
   readonly text: string
+  readonly attachments?: readonly MetisPromptAttachment[]
   readonly mode?: HostPromptDeliveryMode
   readonly requestId?: string
   readonly isSubagent?: boolean
@@ -295,6 +326,7 @@ export interface MetisUserMessageEvent extends MetisSessionEventBase {
   readonly kind: 'user_message'
   readonly id?: string
   readonly text: string
+  readonly attachments?: readonly MetisMessageAttachment[]
   readonly mode?: HostPromptDeliveryMode
 }
 

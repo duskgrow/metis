@@ -29,6 +29,7 @@ import {
   type HostSessionsListResponse,
   type HostSetPermissionModeRequest,
   type HostSetPermissionModeResponse,
+  type MetisMessageAttachment,
   type MetisPermissionRequestOption,
   type MetisSessionEvent,
   type MetisSessionEventBase,
@@ -162,6 +163,8 @@ function normalizeCapabilities(raw: unknown): HostRuntimeCapabilities {
     supportsTurnDiff: Boolean(raw.supportsTurnDiff),
     supportsSubagentCancel: Boolean(raw.supportsSubagentCancel),
     supportsCompact: Boolean(raw.supportsCompact),
+    ...(typeof raw.imageInput === 'boolean' ? { imageInput: raw.imageInput } : {}),
+    ...(typeof raw.fileUpload === 'boolean' ? { fileUpload: raw.fileUpload } : {}),
   }
 }
 
@@ -384,6 +387,33 @@ function normalizePermissionOptions(raw: unknown): MetisPermissionRequestOption[
   return options.length > 0 ? options : undefined
 }
 
+function normalizeMessageAttachments(raw: unknown): MetisMessageAttachment[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const attachments: MetisMessageAttachment[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    if (item.type !== 'image' && item.type !== 'file') continue
+    const attachmentId = nonEmptyString(item.attachmentId)
+    const mediaType = nonEmptyString(item.mediaType)
+    const name = nonEmptyString(item.name)
+    const bytes = finiteNumber(item.bytes)
+    const width = finiteNumber(item.width)
+    const height = finiteNumber(item.height)
+    const data = typeof item.data === 'string' && item.data.length > 0 ? item.data : undefined
+    attachments.push({
+      type: item.type,
+      ...(attachmentId !== undefined ? { attachmentId } : {}),
+      ...(mediaType !== undefined ? { mediaType } : {}),
+      ...(name !== undefined ? { name } : {}),
+      ...(bytes !== undefined ? { bytes } : {}),
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
+      ...(data !== undefined ? { data } : {}),
+    })
+  }
+  return attachments.length > 0 ? attachments : undefined
+}
+
 function normalizeMetisSessionEvent(
   raw: unknown,
   fallbackSessionId: string,
@@ -407,11 +437,13 @@ function normalizeMetisSessionEvent(
       if (typeof raw.text !== 'string') return undefined
       const id = nonEmptyString(raw.id)
       const mode = parseHostPromptDeliveryMode(raw.mode)
+      const attachments = normalizeMessageAttachments(raw.attachments)
       return {
         ...base,
         kind: 'user_message',
         ...(id !== undefined ? { id } : {}),
         text: raw.text,
+        ...(attachments !== undefined ? { attachments } : {}),
         ...(mode !== undefined ? { mode } : {}),
       }
     }
@@ -776,6 +808,9 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       const payload: Record<string, unknown> = {
         sessionId,
         text: req.text,
+      }
+      if (req.attachments !== undefined && req.attachments.length > 0) {
+        payload.attachments = req.attachments
       }
       if (mode !== undefined) payload.mode = mode
       if (req.requestId !== undefined) payload.requestId = req.requestId
