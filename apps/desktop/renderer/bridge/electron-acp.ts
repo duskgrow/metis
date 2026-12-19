@@ -1189,6 +1189,8 @@ export interface AcpPollerDeps {
   readonly activePollIntervalMs?: number;
   readonly childWaitPollIntervalMs?: number;
   readonly now?: () => number;
+  /** Sessions currently being cancelled: suppress stale `running` snapshots until settled. */
+  readonly abortingSessions?: ReadonlyMap<string, number>;
 }
 
 export interface AcpSessionPoller {
@@ -1266,6 +1268,39 @@ function ensureStreamingAssistant(
   };
   list.push(msg);
   return msg;
+}
+
+function findAssistantMessageWithToolCall(
+  list: readonly MessageItem[],
+  callId: string,
+): MessageItem | undefined {
+  if (!callId) return undefined;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const msg = list[i];
+    if (!msg) continue;
+    // Tool call IDs are only unique within the current turn; stop at the
+    // latest committed user message so an old turn cannot be mutated.
+    if (msg.role === "user") break;
+    if (
+      msg.role !== "assistant" ||
+      msg.receipt ||
+      msg.systemContext ||
+      msg.compaction
+    ) {
+      continue;
+    }
+    const blocks = msg.blocks;
+    if (
+      blocks?.some(
+        (block) =>
+          block.kind === "tools" &&
+          block.tools.some((tool) => tool.id === callId),
+      )
+    ) {
+      return msg;
+    }
+  }
+  return undefined;
 }
 
 function appendTextBlock(
@@ -1460,6 +1495,10 @@ function upsertToolCall(
 export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
   const { api, state, emit, onGitRefresh, onCommandsChanged } = deps;
   const now = deps.now ?? (() => Date.now());
+  const isSessionAborting = (sessionId: string): boolean => {
+    const abortingUntil = deps.abortingSessions?.get(sessionId);
+    return abortingUntil !== undefined && abortingUntil > now();
+  };
   const activePollMs =
     deps.activePollIntervalMs ?? DEFAULT_ACTIVE_POLL_INTERVAL_MS;
   const childWaitPollMs =
@@ -1670,7 +1709,13 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         now(),
       );
       appendTextBlock(msg, "text", typeof ev.text === "string" ? ev.text : "");
-      if (session && !session.archived) session.status = "running";
+      if (
+        session &&
+        !session.archived &&
+        !isSessionAborting(sessionId)
+      ) {
+        session.status = "running";
+      }
       return true;
     }
     if (kind === "thought_chunk") {
@@ -1686,17 +1731,32 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         "reasoning",
         typeof ev.text === "string" ? ev.text : "",
       );
-      if (session && !session.archived) session.status = "running";
+      if (
+        session &&
+        !session.archived &&
+        !isSessionAborting(sessionId)
+      ) {
+        session.status = "running";
+      }
       return true;
     }
     if (kind === "tool_call" && isRec(ev.tool)) {
-      const msg = ensureStreamingAssistant(
-        state,
-        sessionId,
-        eventTs,
-        turnStartTsBySession.get(sessionId),
-        now(),
-      );
+      const toolCallId = str(ev.tool.toolCallId);
+      const existingToolMsg = toolCallId
+        ? findAssistantMessageWithToolCall(
+            state.messagesBySession[sessionId] ?? [],
+            toolCallId,
+          )
+        : undefined;
+      const msg =
+        existingToolMsg ??
+        ensureStreamingAssistant(
+          state,
+          sessionId,
+          eventTs,
+          turnStartTsBySession.get(sessionId),
+          now(),
+        );
       const upsertRes = upsertToolCall(msg, ev.tool, {
         sessionId,
         provider: session?.provider,
@@ -2044,7 +2104,38 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           hadStreaming;
         if (!session.archived) session.status = "idle";
         session.telemetry.backgroundJobs = 0;
+        const turnStart = turnStartTsBySession.get(sessionId);
         settleStreamingAssistants(list, eventTs);
+        if (
+          turnStart !== undefined &&
+          eventTs !== undefined &&
+          Number.isFinite(eventTs)
+        ) {
+          for (let i = list.length - 1; i >= 0; i -= 1) {
+            const msg = list[i];
+            if (
+              !msg ||
+              msg.receipt ||
+              msg.systemContext ||
+              msg.compaction
+            ) {
+              continue;
+            }
+            if (msg.role === "user") break;
+            if (
+              msg.role === "assistant" &&
+              msg.elapsedMs === undefined &&
+              typeof msg.startedAt === "number" &&
+              Number.isFinite(msg.startedAt)
+            ) {
+              msg.elapsedMs = Math.max(
+                0,
+                Math.round(eventTs - msg.startedAt),
+              );
+            }
+            break;
+          }
+        }
         turnStartTsBySession.delete(sessionId);
         if (
           !session.archived &&
@@ -2078,7 +2169,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
             turnStartTsBySession.set(sessionId, now());
           }
         }
-        if (!session.archived) {
+        if (!session.archived && !isSessionAborting(sessionId)) {
           session.status = "running";
           session.telemetry.backgroundJobs = 1;
         }
@@ -2549,6 +2640,10 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
   const restoreUnmatchedOptimisticUsers = (
     sessionId: string,
     optimistic: readonly MessageItem[],
+    opts?: {
+      readonly excludeUserIds?: ReadonlySet<string>;
+      readonly preserveSequence?: boolean;
+    },
   ): boolean => {
     if (optimistic.length === 0) return false;
     const list = state.messagesBySession[sessionId] ?? [];
@@ -2562,7 +2657,8 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         if (
           !m ||
           m.role !== "user" ||
-          usedCandidateIndices.has(i)
+          usedCandidateIndices.has(i) ||
+          opts?.excludeUserIds?.has(m.id)
         ) {
           continue;
         }
@@ -2599,6 +2695,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
             restored = true;
           }
         }
+      } else if (opts?.preserveSequence) {
+        list.push(opt);
+        restored = true;
       } else {
         list.push({
           ...opt,
@@ -2650,6 +2749,13 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
 
     let changed = false;
     const existingList = state.messagesBySession[sessionId];
+    const preExistingUserIds = existingList
+      ? new Set(
+          existingList
+            .filter((m) => m.role === "user")
+            .map((m) => m.id),
+        )
+      : undefined;
     const hasOnlyOptimisticBeforeInitialHydrate =
       sinceSeq === 0 &&
       !hydratedSessions.has(sessionId) &&
@@ -2666,8 +2772,16 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       (sinceSeq === 0 && !wasBusyBeforePoll) || needsCleanRebuild;
 
     let deferredOptimistic: MessageItem[] = [];
-    if (needsCleanRebuild && data.events.length > 0) {
+    if (data.events.length > 0) {
       deferredOptimistic = extractTrailingOptimisticUsers(existingList);
+      if (deferredOptimistic.length > 0 && existingList) {
+        state.messagesBySession[sessionId] = existingList.slice(
+          0,
+          existingList.length - deferredOptimistic.length,
+        );
+      }
+    }
+    if (needsCleanRebuild && data.events.length > 0) {
       lastSeqBySession.set(sessionId, 0);
       resetMetisSessionEventsCursor(state, sessionId);
       turnStartTsBySession.delete(sessionId);
@@ -2723,7 +2837,23 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       }
     }
 
-    const applyRes = applyMetisSessionEventsToDesktopState(state, nodeId, data);
+    const aborting = isSessionAborting(sessionId);
+    const dataForApply: HostSessionEventsResponse = aborting
+      ? {
+          ...data,
+          state: data.state === "running" ? "idle" : data.state,
+          events: data.events.map((ev) =>
+            ev.kind === "state_change" && ev.state === "running"
+              ? { ...ev, state: "idle" }
+              : ev,
+          ),
+        }
+      : data;
+    const applyRes = applyMetisSessionEventsToDesktopState(
+      state,
+      nodeId,
+      dataForApply,
+    );
     if (applyRes.changed) changed = true;
     if (
       prevApprovalId &&
@@ -2739,7 +2869,15 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     lastSeqBySession.set(sessionId, nextSeq);
 
     if (deferredOptimistic.length > 0) {
-      if (restoreUnmatchedOptimisticUsers(sessionId, deferredOptimistic)) {
+      if (
+        restoreUnmatchedOptimisticUsers(
+          sessionId,
+          deferredOptimistic,
+          needsCleanRebuild
+            ? undefined
+            : { excludeUserIds: preExistingUserIds, preserveSequence: true },
+        )
+      ) {
         changed = true;
       }
     }
@@ -2769,8 +2907,8 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     const isNowIdle = Boolean(
       !isArchivedNow &&
         (sess?.status === "idle" ||
-          data.state === "idle" ||
-          data.state === "error"),
+          dataForApply.state === "idle" ||
+          dataForApply.state === "error"),
     );
     if (
       sess &&
@@ -2811,13 +2949,15 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       !isArchivedNow && hasActiveSubagentChildren(sessionId);
     const selfActive =
       !isArchivedNow &&
-      (sess
-        ? sess.status === "running" ||
-          sess.status === "approval" ||
-          sess.status === "question"
-        : data.state === "running" ||
-          data.state === "approval" ||
-          data.state === "question");
+      (aborting && data.state === "running"
+        ? true
+        : sess
+          ? sess.status === "running" ||
+            sess.status === "approval" ||
+            sess.status === "question"
+          : data.state === "running" ||
+            data.state === "approval" ||
+            data.state === "question");
 
     if (isArchivedNow) {
       if (timers.has(sessionId)) stopPolling(sessionId);
@@ -2889,6 +3029,13 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     let changed = false;
     const events = Array.isArray(res.data.events) ? res.data.events : [];
     const existingList = state.messagesBySession[sessionId];
+    const preExistingUserIds = existingList
+      ? new Set(
+          existingList
+            .filter((m) => m.role === "user")
+            .map((m) => m.id),
+        )
+      : undefined;
     const hasOnlyOptimisticBeforeInitialHydrate =
       sinceSeq === 0 &&
       !hydratedSessions.has(sessionId) &&
@@ -2904,8 +3051,16 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     const isHistoricalReplay =
       (sinceSeq === 0 && !wasBusyBeforePoll) || needsCleanRebuild;
     let deferredOptimistic: MessageItem[] = [];
-    if (needsCleanRebuild && events.length > 0) {
+    if (events.length > 0) {
       deferredOptimistic = extractTrailingOptimisticUsers(existingList);
+      if (deferredOptimistic.length > 0 && existingList) {
+        state.messagesBySession[sessionId] = existingList.slice(
+          0,
+          existingList.length - deferredOptimistic.length,
+        );
+      }
+    }
+    if (needsCleanRebuild && events.length > 0) {
       lastSeqBySession.set(sessionId, 0);
       turnStartTsBySession.delete(sessionId);
       lastEventTsBySession.delete(sessionId);
@@ -2944,7 +3099,15 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       }
     }
     if (deferredOptimistic.length > 0) {
-      if (restoreUnmatchedOptimisticUsers(sessionId, deferredOptimistic)) {
+      if (
+        restoreUnmatchedOptimisticUsers(
+          sessionId,
+          deferredOptimistic,
+          needsCleanRebuild
+            ? undefined
+            : { excludeUserIds: preExistingUserIds, preserveSequence: true },
+        )
+      ) {
         changed = true;
       }
     }
@@ -3235,7 +3398,12 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           sess.updatedLabel = formatRelativeTime(ts, ts);
           changed = true;
         }
-      } else if (rawSessState === "running" && sess && sess.status === "idle") {
+      } else if (
+        rawSessState === "running" &&
+        sess &&
+        sess.status === "idle" &&
+        !isSessionAborting(sessionId)
+      ) {
         sess.status = "running";
         sess.telemetry.backgroundJobs = 1;
         changed = true;
@@ -3267,14 +3435,15 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       !isArchivedNow && hasActiveSubagentChildren(sessionId);
     const selfActive =
       !isArchivedNow &&
-      (currentSess
-        ? currentSess.status === "running" ||
-          currentSess.status === "approval" ||
-          currentSess.status === "question"
-        : rawSessState === "running" ||
-          rawSessState === "requires_action" ||
-          rawSessState === "waiting_permission" ||
-          rawSessState === "waiting_elicitation");
+      ((isSessionAborting(sessionId) && rawSessState === "running") ||
+        (currentSess
+          ? currentSess.status === "running" ||
+            currentSess.status === "approval" ||
+            currentSess.status === "question"
+          : rawSessState === "running" ||
+            rawSessState === "requires_action" ||
+            rawSessState === "waiting_permission" ||
+            rawSessState === "waiting_elicitation"));
 
     if (isArchivedNow) {
       if (timers.has(sessionId)) stopPolling(sessionId);

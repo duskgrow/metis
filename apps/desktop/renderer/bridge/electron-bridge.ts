@@ -213,6 +213,7 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     api,
     state,
     emit,
+    abortingSessions,
     onGitRefresh: (hostId, cwd, sessionId) => {
       void extra.refreshWorkspaceGit(hostId, cwd, {
         mode: "head",

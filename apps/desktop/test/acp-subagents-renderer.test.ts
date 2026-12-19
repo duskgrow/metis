@@ -938,6 +938,55 @@ test("stopSession restores running status and resumes polling when ACP subagent 
   assert.ok(state.lastError?.includes("cancellation"));
 });
 
+test("stopSession resumes ACP polling after successful cancel to consume terminal events", async () => {
+  const sessionId = "acp-agy-running-cancel-1";
+  const host = makeHost();
+  const state = makeSnapshot({
+    hosts: [host],
+    sessions: [
+      makeSession(sessionId, {
+        provider: "acp:agy",
+        status: "running",
+      }),
+    ],
+  });
+
+  const startedPolls: string[] = [];
+  const stoppedPolls: string[] = [];
+  const api = {
+    acp: {
+      sessionCancel: async () => ({ ok: true, data: {} }),
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const actions = createElectronSessionActions({
+    api,
+    state,
+    emit: () => {},
+    recordError: () => {},
+    nodeIdFor: () => "local",
+    resolveWorkspaceId: () => undefined,
+    resolveWorkspaceInfo: () => undefined,
+    followActive: async () => {},
+    hydrateAndSync: async () => {},
+    acpPoller: {
+      pollOnce: async () => {},
+      startPolling: (_nodeId, sid) => startedPolls.push(sid),
+      stopPolling: (sid) => stoppedPolls.push(sid),
+      resolvePermissionOptionId: () => undefined,
+      clearPermissionOptions: () => {},
+      dispose: () => {},
+    },
+    abortingSessions: new Map<string, number>(),
+  });
+
+  await actions.stopSession(sessionId);
+
+  assert.equal(state.sessions[0]?.status, "idle");
+  assert.deepEqual(stoppedPolls, [sessionId]);
+  assert.deepEqual(startedPolls, [sessionId]);
+});
+
 test("createAcpSessionPoller resolves hyphenated driverId child IDs even without session.provider", async () => {
   const parentId =
     "acp-claude-agent-acp-550e8400-e29b-41d4-a716-446655440000";

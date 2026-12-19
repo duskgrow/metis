@@ -326,9 +326,16 @@ export function createAcpSessionRuntimeAdapter(
     },
     async stopSession(nodeId, sessionId) {
       acpPoller?.stopPolling(sessionId);
-      return safeInvoke(() =>
+      const res = await safeInvoke(() =>
         api.acp?.sessionCancel?.({ nodeId, sessionId }),
       );
+      // Cancellation produces terminal events (failed tool call, idle/cancelled
+      // state) after the HTTP call returns; resume polling so they are consumed
+      // promptly instead of arriving after the user's next prompt.
+      if (res?.ok) {
+        acpPoller?.startPolling(nodeId, sessionId);
+      }
+      return res;
     },
     async selectModel(req) {
       if (!req.sessionId || !api.acp?.sessionConfig) {

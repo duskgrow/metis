@@ -320,6 +320,660 @@ test("ACP optimistic user match settles prior streaming assistant before early r
   poller.dispose();
 });
 
+test("ACP late cancel events after optimistic user message update original assistant and reconcile user bubble without duplicates", async () => {
+  const state = buildInitialLiveSnapshot();
+  state.activeSessionId = "acp-agy-cancel";
+  state.sessions = [makeSession("acp-agy-cancel", { status: "running" })];
+
+  const base = 1_700_000_300_000;
+  let step = 0;
+  const poller = createAcpSessionPoller({
+    api: makeAcpApi(async () => {
+      step += 1;
+      if (step === 1) {
+        return {
+          ok: true,
+          data: {
+            events: [
+              {
+                seq: 1,
+                timestamp: base,
+                event: {
+                  kind: "message_chunk",
+                  role: "user",
+                  text: "启动任务",
+                },
+              },
+              {
+                seq: 2,
+                timestamp: base + 1000,
+                event: {
+                  kind: "message_chunk",
+                  role: "assistant",
+                  text: "开始执行",
+                },
+              },
+              {
+                seq: 3,
+                timestamp: base + 2000,
+                event: {
+                  kind: "tool_call",
+                  tool: {
+                    toolCallId: "tc-build",
+                    name: "run_command",
+                    title: "build",
+                    kind: "execute",
+                    status: "in_progress",
+                  },
+                },
+              },
+            ],
+            session: { state: "running", lastSeq: 3 },
+          },
+        };
+      }
+      if (step === 2) {
+        return {
+          ok: true,
+          data: {
+            events: [
+              {
+                seq: 4,
+                timestamp: base + 300_000,
+                event: {
+                  kind: "tool_call",
+                  tool: {
+                    toolCallId: "tc-build",
+                    name: "run_command",
+                    title: "build",
+                    kind: "execute",
+                    status: "failed",
+                  },
+                },
+              },
+              {
+                seq: 5,
+                timestamp: base + 300_000,
+                event: {
+                  kind: "state_update",
+                  state: "idle",
+                  stopReason: "cancelled",
+                },
+              },
+              {
+                seq: 6,
+                timestamp: base + 300_100,
+                event: {
+                  kind: "tool_call",
+                  tool: {
+                    toolCallId: "tc-build",
+                    name: "run_command",
+                    title: "build",
+                    kind: "execute",
+                    status: "failed",
+                    rawOutput: { output: "Command canceled", exit_code: -1 },
+                  },
+                },
+              },
+            ],
+            session: { state: "idle", lastSeq: 6 },
+          },
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          events: [
+            {
+              seq: 7,
+              timestamp: base + 300_400,
+              event: {
+                kind: "message_chunk",
+                role: "user",
+                text: "刚才卡住了，继续",
+              },
+            },
+            {
+              seq: 8,
+              timestamp: base + 300_400,
+              event: { kind: "state_update", state: "running" },
+            },
+            {
+              seq: 9,
+              timestamp: base + 301_000,
+              event: {
+                kind: "message_chunk",
+                role: "assistant",
+                text: "收到，继续",
+              },
+            },
+            {
+              seq: 10,
+              timestamp: base + 302_000,
+              event: { kind: "state_update", state: "idle" },
+            },
+          ],
+          session: { state: "idle", lastSeq: 10 },
+        },
+      };
+    }),
+    state,
+    emit: () => {},
+    now: () => base + 900_000,
+  });
+
+  await poller.pollOnce("local", "acp-agy-cancel");
+  const listAfterTurn = state.messagesBySession["acp-agy-cancel"] ?? [];
+  assert.equal(listAfterTurn.length, 2);
+  const originalAssistant = listAfterTurn[1]!;
+  assert.equal(originalAssistant.role, "assistant");
+  assert.equal(originalAssistant.streaming, true);
+
+  // Simulate desktop stopSession: markStepEnded clears streaming + status idle,
+  // then the user sends a follow-up prompt (optimistic bubble at the tail).
+  originalAssistant.streaming = false;
+  state.sessions[0]!.status = "idle";
+  listAfterTurn.push({
+    id: "u-opt-cancel",
+    seq: 99,
+    role: "user",
+    content: "刚才卡住了，继续",
+    timestamp: "10:05",
+    createdAt: base + 300_350,
+  });
+
+  // Cancellation events arrive while the optimistic bubble is pending.
+  await poller.pollOnce("local", "acp-agy-cancel");
+  const listAfterCancel = state.messagesBySession["acp-agy-cancel"] ?? [];
+  assert.equal(listAfterCancel.length, 3);
+  assert.equal(listAfterCancel[1], originalAssistant);
+  assert.equal(listAfterCancel[1]?.streaming, false);
+  assert.equal(listAfterCancel[1]?.elapsedMs, 300_000);
+  const toolBlocks = (originalAssistant.blocks ?? []).filter(
+    (block) => block.kind === "tools",
+  );
+  assert.equal(toolBlocks.length, 1);
+  const tools = toolBlocks[0]!.kind === "tools" ? toolBlocks[0]!.tools : [];
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0]?.id, "tc-build");
+  assert.equal(tools[0]?.status, "error");
+  assert.ok(tools[0]?.outputPreview?.includes("Command canceled"));
+  assert.equal(listAfterCancel[2]?.id, "u-opt-cancel");
+
+  // Next poll brings the authoritative user message + assistant reply.
+  await poller.pollOnce("local", "acp-agy-cancel");
+  const finalList = state.messagesBySession["acp-agy-cancel"] ?? [];
+  assert.deepEqual(
+    finalList.map((m) => m.role),
+    ["user", "assistant", "user", "assistant"],
+  );
+  const followUpUsers = finalList.filter(
+    (m) => m.role === "user" && m.content === "刚才卡住了，继续",
+  );
+  assert.equal(followUpUsers.length, 1);
+  assert.ok(followUpUsers[0]?.id.startsWith("acp-u-acp-agy-cancel-7"));
+  assert.equal(followUpUsers[0]?.renderKey, "u-opt-cancel");
+  assert.equal(finalList[3]?.content, "收到，继续");
+
+  poller.dispose();
+});
+
+test("unified runtime events apply late cancel events before pending optimistic user bubble", async () => {
+  const state = buildInitialLiveSnapshot();
+  const sessionId = "acp-codex-cancel-1";
+  state.activeSessionId = sessionId;
+  state.sessions = [
+    makeSession(sessionId, { status: "running", provider: "acp:codex" }),
+  ];
+
+  const base = 1_700_000_500_000;
+  let step = 0;
+  const api = makeAcpApi(async () => ({ ok: false, error: "unexpected legacy call" }));
+  (api as unknown as {
+    runtime?: {
+      sessionEvents: (req: {
+        sessionId: string;
+        sinceSeq?: number;
+      }) => Promise<{ ok: boolean; data?: unknown }>;
+    };
+  }).runtime = {
+    sessionEvents: async () => {
+      step += 1;
+      if (step === 1) {
+        return {
+          ok: true,
+          data: {
+            sessionId,
+            protocol: "acp",
+            state: "running",
+            lastSeq: 3,
+            hasMore: false,
+            events: [
+              {
+                seq: 1,
+                sessionId,
+                protocol: "acp",
+                timestampMs: base,
+                kind: "user_message",
+                text: "开始",
+              },
+              {
+                seq: 2,
+                sessionId,
+                protocol: "acp",
+                timestampMs: base + 1000,
+                kind: "assistant_delta",
+                messageId: "a-1",
+                text: "执行中",
+              },
+              {
+                seq: 3,
+                sessionId,
+                protocol: "acp",
+                timestampMs: base + 2000,
+                kind: "tool_call",
+                callId: "tc-run",
+                name: "run_command",
+                status: "running",
+              },
+            ],
+          },
+        };
+      }
+      if (step === 2) {
+        return {
+          ok: true,
+          data: {
+            sessionId,
+            protocol: "acp",
+            state: "idle",
+            lastSeq: 5,
+            hasMore: false,
+            events: [
+              {
+                seq: 4,
+                sessionId,
+                protocol: "acp",
+                timestampMs: base + 300_000,
+                kind: "tool_call",
+                callId: "tc-run",
+                name: "run_command",
+                status: "error",
+                outputPreview: "Command canceled",
+              },
+              {
+                seq: 5,
+                sessionId,
+                protocol: "acp",
+                timestampMs: base + 300_000,
+                kind: "turn_complete",
+                stopReason: "cancelled",
+              },
+            ],
+          },
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          sessionId,
+          protocol: "acp",
+          state: "running",
+          lastSeq: 7,
+          hasMore: false,
+          events: [
+            {
+              seq: 6,
+              sessionId,
+              protocol: "acp",
+              timestampMs: base + 300_400,
+              kind: "user_message",
+              text: "刚才卡住了，继续",
+            },
+            {
+              seq: 7,
+              sessionId,
+              protocol: "acp",
+              timestampMs: base + 301_000,
+              kind: "assistant_delta",
+              messageId: "a-2",
+              text: "收到，继续",
+            },
+          ],
+        },
+      };
+    },
+  };
+
+  const poller = createAcpSessionPoller({
+    api,
+    state,
+    emit: () => {},
+    now: () => base + 900_000,
+  });
+
+  await poller.pollOnce("local", sessionId);
+  const originalAssistant = state.messagesBySession[sessionId]?.[1]!;
+  assert.equal(originalAssistant.role, "assistant");
+  assert.equal(originalAssistant.streaming, true);
+
+  originalAssistant.streaming = false;
+  state.sessions[0]!.status = "idle";
+  state.messagesBySession[sessionId]!.push({
+    id: "u-opt-unified",
+    seq: 99,
+    role: "user",
+    content: "刚才卡住了，继续",
+    timestamp: "10:06",
+    createdAt: base + 300_350,
+  });
+
+  await poller.pollOnce("local", sessionId);
+  const afterCancel = state.messagesBySession[sessionId] ?? [];
+  assert.deepEqual(
+    afterCancel.map((m) => m.role),
+    ["user", "assistant", "user"],
+  );
+  assert.equal(afterCancel[1], originalAssistant);
+  const toolBlocks = (originalAssistant.blocks ?? []).filter(
+    (b) => b.kind === "tools",
+  );
+  assert.equal(toolBlocks.length, 1);
+  const tools = toolBlocks[0]!.kind === "tools" ? toolBlocks[0]!.tools : [];
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0]?.status, "error");
+  assert.equal(tools[0]?.outputPreview, "Command canceled");
+  assert.equal(afterCancel[2]?.id, "u-opt-unified");
+
+  await poller.pollOnce("local", sessionId);
+  const finalList = state.messagesBySession[sessionId] ?? [];
+  assert.deepEqual(
+    finalList.map((m) => m.role),
+    ["user", "assistant", "user", "assistant"],
+  );
+  const followUps = finalList.filter(
+    (m) => m.role === "user" && m.content === "刚才卡住了，继续",
+  );
+  assert.equal(followUps.length, 1);
+  assert.equal(followUps[0]?.renderKey, "u-opt-unified");
+  assert.equal(finalList[3]?.content, "收到，继续");
+
+  poller.dispose();
+});
+
+test("ACP pending optimistic prompt with repeated text is not bound to an older user message", async () => {
+  const state = buildInitialLiveSnapshot();
+  const sessionId = "acp-agy-repeat";
+  state.activeSessionId = sessionId;
+  state.sessions = [makeSession(sessionId, { status: "running" })];
+
+  const base = 1_700_000_600_000;
+  let step = 0;
+  const poller = createAcpSessionPoller({
+    api: makeAcpApi(async () => {
+      step += 1;
+      if (step === 1) {
+        return {
+          ok: true,
+          data: {
+            events: [
+              {
+                seq: 1,
+                timestamp: base,
+                event: { kind: "message_chunk", role: "user", text: "继续" },
+              },
+              {
+                seq: 2,
+                timestamp: base + 1000,
+                event: {
+                  kind: "message_chunk",
+                  role: "assistant",
+                  text: "第一次完成",
+                },
+              },
+              {
+                seq: 3,
+                timestamp: base + 2000,
+                event: { kind: "state_update", state: "idle" },
+              },
+            ],
+            session: { state: "idle", lastSeq: 3 },
+          },
+        };
+      }
+      if (step === 2) {
+        return {
+          ok: true,
+          data: {
+            events: [
+              {
+                seq: 4,
+                timestamp: base + 3000,
+                event: { kind: "state_update", state: "idle" },
+              },
+            ],
+            session: { state: "idle", lastSeq: 4 },
+          },
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          events: [
+            {
+              seq: 5,
+              timestamp: base + 4000,
+              event: { kind: "message_chunk", role: "user", text: "继续" },
+            },
+            {
+              seq: 6,
+              timestamp: base + 5000,
+              event: {
+                kind: "message_chunk",
+                role: "assistant",
+                text: "第二次完成",
+              },
+            },
+            {
+              seq: 7,
+              timestamp: base + 6000,
+              event: { kind: "state_update", state: "idle" },
+            },
+          ],
+          session: { state: "idle", lastSeq: 7 },
+        },
+      };
+    }),
+    state,
+    emit: () => {},
+    now: () => base + 60_000,
+  });
+
+  await poller.pollOnce("local", sessionId);
+  state.messagesBySession[sessionId]!.push({
+    id: "u-opt-repeat",
+    seq: 99,
+    role: "user",
+    content: "继续",
+    timestamp: "10:07",
+    createdAt: base + 3500,
+  });
+
+  // This batch has no new authoritative user_message, so the optimistic bubble
+  // must stay pending instead of being matched to Turn 1's identical text.
+  await poller.pollOnce("local", sessionId);
+  const pendingList = state.messagesBySession[sessionId] ?? [];
+  assert.deepEqual(
+    pendingList.filter((m) => m.role === "user").map((m) => m.id),
+    ["acp-u-acp-agy-repeat-1", "u-opt-repeat"],
+  );
+
+  await poller.pollOnce("local", sessionId);
+  const finalList = state.messagesBySession[sessionId] ?? [];
+  assert.deepEqual(
+    finalList.map((m) => m.role),
+    ["user", "assistant", "user", "assistant"],
+  );
+  const users = finalList.filter((m) => m.role === "user");
+  assert.equal(users[0]?.id, "acp-u-acp-agy-repeat-1");
+  assert.ok(users[1]?.id.startsWith("acp-u-acp-agy-repeat-5"));
+  assert.equal(users[1]?.renderKey, "u-opt-repeat");
+
+  poller.dispose();
+});
+
+test("ACP duplicate toolCallId from a new turn does not mutate the previous turn's assistant", async () => {
+  const state = buildInitialLiveSnapshot();
+  const sessionId = "acp-agy-dup-tool";
+  state.activeSessionId = sessionId;
+  state.sessions = [makeSession(sessionId, { status: "running" })];
+
+  const base = 1_700_000_700_000;
+  let step = 0;
+  const poller = createAcpSessionPoller({
+    api: makeAcpApi(async () => {
+      step += 1;
+      if (step === 1) {
+        return {
+          ok: true,
+          data: {
+            events: [
+              {
+                seq: 1,
+                timestamp: base,
+                event: { kind: "message_chunk", role: "user", text: "第一轮" },
+              },
+              {
+                seq: 2,
+                timestamp: base + 1000,
+                event: {
+                  kind: "message_chunk",
+                  role: "assistant",
+                  text: "执行中",
+                },
+              },
+              {
+                seq: 3,
+                timestamp: base + 2000,
+                event: {
+                  kind: "tool_call",
+                  tool: {
+                    toolCallId: "call_1",
+                    name: "run_command",
+                    title: "first",
+                    status: "completed",
+                  },
+                },
+              },
+              {
+                seq: 4,
+                timestamp: base + 3000,
+                event: { kind: "state_update", state: "idle" },
+              },
+            ],
+            session: { state: "idle", lastSeq: 4 },
+          },
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          events: [
+            {
+              seq: 5,
+              timestamp: base + 4000,
+              event: { kind: "message_chunk", role: "user", text: "第二轮" },
+            },
+            {
+              seq: 6,
+              timestamp: base + 5000,
+              event: {
+                kind: "message_chunk",
+                role: "assistant",
+                text: "再次执行",
+              },
+            },
+            {
+              seq: 7,
+              timestamp: base + 6000,
+              event: {
+                kind: "tool_call",
+                tool: {
+                  toolCallId: "call_1",
+                  name: "run_command",
+                  title: "second",
+                  status: "in_progress",
+                },
+              },
+            },
+            {
+              seq: 8,
+              timestamp: base + 7000,
+              event: { kind: "state_update", state: "idle" },
+            },
+          ],
+          session: { state: "idle", lastSeq: 8 },
+        },
+      };
+    }),
+    state,
+    emit: () => {},
+    now: () => base + 60_000,
+  });
+
+  await poller.pollOnce("local", sessionId);
+  await poller.pollOnce("local", sessionId);
+  const list = state.messagesBySession[sessionId] ?? [];
+  const assistants = list.filter((m) => m.role === "assistant");
+  assert.equal(assistants.length, 2);
+
+  const firstTools = (assistants[0]?.blocks ?? []).flatMap((b) =>
+    b.kind === "tools" ? b.tools : [],
+  );
+  const secondTools = (assistants[1]?.blocks ?? []).flatMap((b) =>
+    b.kind === "tools" ? b.tools : [],
+  );
+  assert.equal(firstTools.length, 1);
+  assert.equal(firstTools[0]?.summary, "first");
+  assert.equal(firstTools[0]?.status, "done");
+  assert.equal(secondTools.length, 1);
+  assert.equal(secondTools[0]?.summary, "second");
+  assert.equal(secondTools[0]?.id, "call_1");
+
+  poller.dispose();
+});
+
+test("ACP poller suppresses stale running snapshot while session is aborting", async () => {
+  const base = 1_700_000_400_000;
+  const state = buildInitialLiveSnapshot();
+  state.activeSessionId = "acp-agy-aborting";
+  state.sessions = [makeSession("acp-agy-aborting", { status: "idle" })];
+  const abortingSessions = new Map<string, number>([
+    ["acp-agy-aborting", base + 15_000],
+  ]);
+  const poller = createAcpSessionPoller({
+    api: makeAcpApi(async () => ({
+      ok: true,
+      data: {
+        events: [],
+        session: { state: "running", lastSeq: 0 },
+      },
+    })),
+    state,
+    emit: () => {},
+    now: () => base,
+    abortingSessions,
+  });
+
+  poller.startPolling("local", "acp-agy-aborting");
+  await poller.pollOnce("local", "acp-agy-aborting");
+
+  assert.equal(state.sessions[0]?.status, "idle");
+  assert.equal(poller.isPolling?.("acp-agy-aborting"), true);
+
+  poller.dispose();
+});
+
 test("ACP subagentTiming reconciles active startedAt and settled elapsedMs without overwriting valid positive elapsedMs", async () => {
   const state = buildInitialLiveSnapshot();
   state.activeSessionId = "acp-agy-sub-1";
