@@ -2,20 +2,13 @@ import {
   createMetisRuntimeClient,
   type RuntimeJsonTransport,
 } from "@metis/client-core";
-import type { MetisNodeHandle } from "@metis/dsh-adapter";
+import type { MetisNodeHandle, MetisRemoteStream } from "@metis/dsh-adapter";
 import {
   parseHostPermissionMode,
-  parseQuotaErrorCode,
-  parseQuotaMeterStatus,
-  parseQuotaPoolState,
-  parseQuotaSnapshotStatus,
-  parseQuotaSourceKind,
+  parseHostPromptDeliveryMode,
   type HostPermissionMode,
-  type HostQuotasResponse,
-  type ProviderQuotaSnapshot,
-  type QuotaMeter,
-  type QuotaPool,
-  type QuotaSnapshotStatus,
+  type HostPromptDeliveryMode,
+  type HostSessionSummary,
 } from "@metis/protocol";
 import type {
   IpcResult,
@@ -44,6 +37,17 @@ import {
   toWorkspaceHttpError,
   unwrapWorkspaceHttpResult,
 } from "./node-rpc-helpers.js";
+import {
+  buildLegacyAcpPromptBlocks,
+  convertLegacyAcpSessionEventsResponse,
+  convertLegacyAcpSessionSummary,
+  convertLegacyDshSessionSummary,
+  legacyAcpEnginesToQuotasResponse,
+  legacyAcpQuotaRefreshToResponse,
+  mapToHostPermissionDecision,
+  sanitizePromptResourceLinks,
+  sanitizeUnifiedPromptAttachments,
+} from "./node-rpc-runtime-fallback.js";
 import {
   buildSessionAddress,
   normalizeSubagentRef,
@@ -94,268 +98,149 @@ function isRuntimeRouteNotFound(error: unknown): boolean {
   return parsed.code === undefined || parsed.code === "NOT_FOUND";
 }
 
-function clampQuotaPercent(value: number): number {
-  return Math.round(Math.max(0, Math.min(100, value)) * 100) / 100;
+function isAcpSessionIdHint(sessionId: string): boolean {
+  return sessionId.startsWith("acp-") || sessionId.startsWith("acp:");
 }
 
-function safeHttpsUrl(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const raw = value.trim();
-  if (!raw) return undefined;
+async function readOptionalFirstStreamFrame<T = unknown>(
+  stream: MetisRemoteStream<T, unknown>,
+  timeoutMs = 2_000,
+): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const framePromise = readFirstStreamFrame(stream).catch(() => undefined);
   try {
-    const parsed = new URL(raw);
-    return parsed.protocol === "https:" ? raw : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function normalizeLegacyQuotaMeter(raw: unknown): QuotaMeter | undefined {
-  if (!isRecord(raw)) return undefined;
-  const meterId = strTrim(raw, "meterId") ?? strTrim(raw, "id");
-  if (!meterId) return undefined;
-
-  const label = strTrim(raw, "label");
-  const window = strTrim(raw, "window");
-  const rawUsedPct = finiteNum(raw, "usedPercent");
-  const rawRemainingPct = finiteNum(raw, "remainingPercent");
-  const usedPercent =
-    rawUsedPct !== undefined
-      ? clampQuotaPercent(rawUsedPct)
-      : rawRemainingPct !== undefined
-        ? clampQuotaPercent(100 - rawRemainingPct)
-        : undefined;
-  const remainingPercent =
-    rawRemainingPct !== undefined
-      ? clampQuotaPercent(rawRemainingPct)
-      : rawUsedPct !== undefined
-        ? clampQuotaPercent(100 - rawUsedPct)
-        : undefined;
-  const usedAmount = finiteNum(raw, "usedAmount") ?? finiteNum(raw, "used");
-  const limitAmount = finiteNum(raw, "limitAmount") ?? finiteNum(raw, "limit");
-  const remainingAmount =
-    finiteNum(raw, "remainingAmount") ?? finiteNum(raw, "remaining");
-  const unit = strTrim(raw, "unit");
-  const resetsAt = strTrim(raw, "resetsAt");
-  const status = parseQuotaMeterStatus(raw.status);
-
-  return {
-    meterId,
-    ...(label ? { label } : {}),
-    ...(window ? { window } : {}),
-    ...(usedPercent !== undefined ? { usedPercent } : {}),
-    ...(remainingPercent !== undefined ? { remainingPercent } : {}),
-    ...(usedAmount !== undefined ? { usedAmount } : {}),
-    ...(limitAmount !== undefined ? { limitAmount } : {}),
-    ...(remainingAmount !== undefined ? { remainingAmount } : {}),
-    ...(unit ? { unit } : {}),
-    ...(resetsAt ? { resetsAt } : {}),
-    ...(status ? { status } : {}),
-  };
-}
-
-function normalizeLegacyQuotaPool(raw: unknown): QuotaPool | undefined {
-  if (!isRecord(raw)) return undefined;
-  const poolId = strTrim(raw, "poolId") ?? strTrim(raw, "id");
-  if (!poolId) return undefined;
-
-  const label = strTrim(raw, "label");
-  const description = strTrim(raw, "description");
-  const url = safeHttpsUrl(raw.url);
-  const informational = raw.informational === true ? true : undefined;
-  const models = Array.isArray(raw.models)
-    ? raw.models
-        .filter((item): item is string => typeof item === "string")
-        .map((item) => item.trim())
-        .filter(Boolean)
-    : undefined;
-  const meters = Array.isArray(raw.meters)
-    ? raw.meters
-        .map((m) => normalizeLegacyQuotaMeter(m))
-        .filter((m): m is QuotaMeter => m !== undefined)
-    : [];
-  const state =
-    parseQuotaPoolState(raw.state) ??
-    (informational || meters.length === 0
-      ? "unavailable"
-      : meters.some((m) => m.status === "exceeded")
-        ? "exhausted"
-        : meters.every((m) => m.status === "unavailable")
-          ? "unavailable"
-          : "available");
-
-  return {
-    poolId,
-    ...(label ? { label } : {}),
-    ...(description ? { description } : {}),
-    ...(url ? { url } : {}),
-    ...(informational ? { informational } : {}),
-    state,
-    ...(models && models.length > 0 ? { models } : {}),
-    meters,
-  };
-}
-
-function convertLegacyAcpQuotaSnapshot(
-  driverId: string,
-  rawQuota: Record<string, unknown> | null,
-  engine?: Record<string, unknown>,
-): ProviderQuotaSnapshot | undefined {
-  if (!rawQuota && !engine) return undefined;
-  const pools: QuotaPool[] =
-    rawQuota && Array.isArray(rawQuota.pools)
-      ? rawQuota.pools
-          .map((pool) => normalizeLegacyQuotaPool(pool))
-          .filter((pool): pool is QuotaPool => pool !== undefined)
-      : [];
-
-  const engineStatus = engine ? strTrim(engine, "status") : undefined;
-  const rawStatus = rawQuota ? parseQuotaSnapshotStatus(rawQuota.status) : undefined;
-  const status: QuotaSnapshotStatus =
-    rawStatus ??
-    (engineStatus === "auth_required"
-      ? "auth_required"
-      : engineStatus === "ineligible"
-        ? "ineligible"
-        : rawQuota
-          ? "ok"
-          : "unavailable");
-
-  const capturedAtMs = rawQuota ? finiteNum(rawQuota, "capturedAtMs") : undefined;
-  const fetchedAt =
-    (rawQuota ? finiteNum(rawQuota, "fetchedAt") : undefined) ??
-    capturedAtMs ??
-    Date.now();
-  const displayName =
-    (engine ? strTrim(engine, "displayName") : undefined) ??
-    (rawQuota ? strTrim(rawQuota, "displayName") : undefined) ??
-    driverId;
-  const source =
-    (rawQuota ? parseQuotaSourceKind(rawQuota.source) : undefined) ??
-    "cli_probe";
-
-  const rawTier =
-    (engine && isRecord(engine.tier) ? engine.tier : undefined) ??
-    (rawQuota && isRecord(rawQuota.tier) ? rawQuota.tier : undefined);
-  const tierId = rawTier ? strTrim(rawTier, "id") : undefined;
-  const tierName = rawTier ? strTrim(rawTier, "name") : undefined;
-  const tierUpgrade = rawTier ? safeHttpsUrl(rawTier.upgradeUri) : undefined;
-  const tier =
-    tierId && tierName
-      ? { id: tierId, name: tierName, ...(tierUpgrade ? { upgradeUri: tierUpgrade } : {}) }
-      : undefined;
-
-  const errorCode =
-    status !== "ok"
-      ? (rawQuota ? parseQuotaErrorCode(rawQuota.errorCode) : undefined) ??
-        (status === "auth_required"
-          ? "AUTH_REQUIRED"
-          : status === "ineligible"
-            ? "INELIGIBLE"
-            : undefined)
-      : undefined;
-  const errorMessage =
-    status !== "ok"
-      ? (rawQuota ? strTrim(rawQuota, "errorMessage") : undefined) ??
-        (engine ? strTrim(engine, "reason") : undefined)
-      : undefined;
-  const verificationUrl =
-    status !== "ok"
-      ? (rawQuota ? safeHttpsUrl(rawQuota.verificationUrl) : undefined) ??
-        (engine ? safeHttpsUrl(engine.verificationUrl) : undefined)
-      : undefined;
-
-  return {
-    sourceKey: `acp:${driverId}`,
-    engineId: driverId,
-    displayName,
-    source,
-    status,
-    fetchedAt,
-    ...(capturedAtMs !== undefined ? { capturedAtMs } : {}),
-    pools,
-    ...(tier ? { tier } : {}),
-    ...(errorCode ? { errorCode } : {}),
-    ...(errorMessage ? { errorMessage } : {}),
-    ...(verificationUrl ? { verificationUrl } : {}),
-  };
-}
-
-function legacyAcpEnginesToQuotasResponse(raw: unknown): HostQuotasResponse {
-  if (!isRecord(raw) || !Array.isArray(raw.engines)) {
-    return { quotas: [], revision: 0 };
-  }
-  const quotas: ProviderQuotaSnapshot[] = [];
-  for (const item of raw.engines) {
-    if (!isRecord(item)) continue;
-    const driverId = strTrim(item, "id");
-    if (!driverId) continue;
-    if (isRecord(item.quota)) {
-      const snap = convertLegacyAcpQuotaSnapshot(driverId, item.quota, item);
-      if (snap) quotas.push(snap);
-    } else if (
-      item.enabled === true &&
-      (item.status === "auth_required" || item.status === "ineligible")
-    ) {
-      const snap = convertLegacyAcpQuotaSnapshot(driverId, null, item);
-      if (snap) quotas.push(snap);
-    }
-  }
-  return { quotas, revision: 0 };
-}
-
-function legacyAcpQuotaRefreshToResponse(raw: unknown): HostQuotasResponse {
-  if (!isRecord(raw)) {
-    return { quotas: [], revision: 0 };
-  }
-  const engineById = new Map<string, Record<string, unknown>>();
-  if (Array.isArray(raw.engines)) {
-    for (const item of raw.engines) {
-      if (!isRecord(item)) continue;
-      const id = strTrim(item, "id");
-      if (id) engineById.set(id, item);
-    }
-  }
-  const quotas: ProviderQuotaSnapshot[] = [];
-  const seen = new Set<string>();
-  if (isRecord(raw.quotas)) {
-    for (const [driverId, val] of Object.entries(raw.quotas)) {
-      const id = driverId.trim();
-      if (!id) continue;
-      const engine = engineById.get(id);
-      if (isRecord(val)) {
-        const snap = convertLegacyAcpQuotaSnapshot(id, val, engine);
-        if (snap) {
-          quotas.push(snap);
-          seen.add(id);
+    return await Promise.race([
+      framePromise,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => {
+          try {
+            stream.dispose();
+          } catch {
+            // ignore
+          }
+          resolve(undefined);
+        }, timeoutMs);
+        if (typeof timer === "object" && timer !== null && "unref" in timer) {
+          (timer as { unref?: () => void }).unref?.();
         }
-      } else if (
-        engine &&
-        (engine.status === "auth_required" || engine.status === "ineligible")
-      ) {
-        const snap = convertLegacyAcpQuotaSnapshot(id, null, engine);
-        if (snap) {
-          quotas.push(snap);
-          seen.add(id);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function listSessionsLegacyFallback(
+  handle: MetisNodeHandle,
+): Promise<IpcResult<{ readonly sessions: readonly HostSessionSummary[] }>> {
+  const [dshListRes, wsFrameRes, acpRes] = await Promise.allSettled([
+    handle.invoke("session", "list", [{}]),
+    readOptionalFirstStreamFrame(handle.openStream("workspace", "follow", [])),
+    handle.fetchJson("/api/metis/acp/sessions"),
+  ]);
+
+  const archivedIds = new Set<string>();
+  const pinnedIds = new Set<string>();
+  const workspaceIdBySessionId = new Map<string, string>();
+  const workspaceIdByPath = new Map<string, string>();
+  if (wsFrameRes.status === "fulfilled" && wsFrameRes.value !== undefined) {
+    const frame = wsFrameRes.value;
+    const base =
+      isRecord(frame) && frame.type === "baseline" && isRecord(frame.value)
+        ? frame.value
+        : isRecord(frame)
+          ? frame
+          : {};
+    if (Array.isArray(base.archivedSessionIds)) {
+      for (const id of base.archivedSessionIds) {
+        if (typeof id === "string" && id.trim()) archivedIds.add(id.trim());
+      }
+    }
+    if (Array.isArray(base.pinnedSessionIds)) {
+      for (const id of base.pinnedSessionIds) {
+        if (typeof id === "string" && id.trim()) pinnedIds.add(id.trim());
+      }
+    }
+    const wsItems = Array.isArray(base.items)
+      ? base.items
+      : Array.isArray(base.workspaces)
+        ? base.workspaces
+        : [];
+    for (const item of wsItems) {
+      if (!isRecord(item)) continue;
+      const wsId = strTrim(item, "workspaceId") ?? strTrim(item, "id");
+      if (!wsId) continue;
+      const wsPath = strTrim(item, "path") ?? strTrim(item, "cwd");
+      if (wsPath) workspaceIdByPath.set(wsPath, wsId);
+      if (Array.isArray(item.sessionIds)) {
+        for (const sid of item.sessionIds) {
+          if (typeof sid === "string" && sid.trim()) {
+            workspaceIdBySessionId.set(sid.trim(), wsId);
+          }
         }
       }
     }
   }
-  for (const [id, engine] of engineById) {
-    if (seen.has(id)) continue;
-    if (isRecord(engine.quota)) {
-      const snap = convertLegacyAcpQuotaSnapshot(id, engine.quota, engine);
-      if (snap) quotas.push(snap);
-    } else if (
-      engine.enabled === true &&
-      (engine.status === "auth_required" || engine.status === "ineligible")
-    ) {
-      const snap = convertLegacyAcpQuotaSnapshot(id, null, engine);
-      if (snap) quotas.push(snap);
+
+  const sessions: HostSessionSummary[] = [];
+  const seen = new Set<string>();
+  let anySourceSucceeded = false;
+
+  if (dshListRes.status === "fulfilled") {
+    anySourceSucceeded = true;
+    const rawDsh = dshListRes.value;
+    const rows = Array.isArray(rawDsh)
+      ? rawDsh
+      : isRecord(rawDsh) && Array.isArray(rawDsh.items)
+        ? rawDsh.items
+        : isRecord(rawDsh) && Array.isArray(rawDsh.sessions)
+          ? rawDsh.sessions
+          : [];
+    for (const row of rows) {
+      const summary = convertLegacyDshSessionSummary(
+        row,
+        archivedIds,
+        pinnedIds,
+        workspaceIdBySessionId,
+        workspaceIdByPath,
+      );
+      if (!summary || seen.has(summary.sessionId)) continue;
+      seen.add(summary.sessionId);
+      sessions.push(summary);
     }
   }
-  const revision = parseIntOpt(raw.quotaRevision) ?? 0;
-  return { quotas, revision };
+
+  if (acpRes.status === "fulfilled") {
+    anySourceSucceeded = true;
+    const rawAcp = acpRes.value;
+    const rows = Array.isArray(rawAcp)
+      ? rawAcp
+      : isRecord(rawAcp) && Array.isArray(rawAcp.sessions)
+        ? rawAcp.sessions
+        : isRecord(rawAcp) && Array.isArray(rawAcp.items)
+          ? rawAcp.items
+          : [];
+    for (const row of rows) {
+      const summary = convertLegacyAcpSessionSummary(row);
+      if (!summary || seen.has(summary.sessionId)) continue;
+      seen.add(summary.sessionId);
+      sessions.push(summary);
+    }
+  } else if (isRuntimeRouteNotFound(acpRes.reason)) {
+    anySourceSucceeded = true;
+  }
+
+  if (!anySourceSucceeded) {
+    if (dshListRes.status === "rejected") {
+      return toNodeRpcError(dshListRes.reason);
+    }
+    if (acpRes.status === "rejected") {
+      return toAcpHttpError(acpRes.reason);
+    }
+  }
+
+  sessions.sort((a, b) => (b.lastActivityMs ?? 0) - (a.lastActivityMs ?? 0));
+  return ok({ sessions });
 }
 
 async function setAcpPermissionMode(
@@ -436,11 +321,76 @@ async function setDshPermissionMode(
   return { ok: false, error: lastError, code: "PERMISSION_MODE_FAILED" };
 }
 
+async function cancelAcpSessionLegacy(
+  handle: MetisNodeHandle,
+  sessionId: string,
+): Promise<IpcResult<unknown>> {
+  try {
+    return ok(
+      await handle.fetchJson(
+        "/api/metis/acp/sessions/cancel",
+        jsonPostInit({ sessionId }),
+      ),
+    );
+  } catch (error) {
+    return toAcpHttpError(error);
+  }
+}
+
+async function archiveAcpSessionLegacy(
+  handle: MetisNodeHandle,
+  sessionId: string,
+  force?: boolean,
+): Promise<IpcResult<unknown>> {
+  try {
+    return unwrapWorkspaceHttpResult(
+      await handle.fetchJson(
+        "/api/metis/acp/sessions/archive",
+        jsonPostInit(compactObj({ sessionId, force })),
+      ),
+    );
+  } catch (error) {
+    return toAcpHttpError(error);
+  }
+}
+
+async function restoreAcpSessionLegacy(
+  handle: MetisNodeHandle,
+  sessionId: string,
+): Promise<IpcResult<unknown>> {
+  try {
+    return unwrapWorkspaceHttpResult(
+      await handle.fetchJson(
+        "/api/metis/acp/sessions/restore",
+        jsonPostInit({ sessionId }),
+      ),
+    );
+  } catch (error) {
+    return toAcpHttpError(error);
+  }
+}
+
+async function deleteAcpSessionLegacy(
+  handle: MetisNodeHandle,
+  sessionId: string,
+  force?: boolean,
+): Promise<IpcResult<unknown>> {
+  try {
+    return unwrapWorkspaceHttpResult(
+      await handle.fetchJson(
+        "/api/metis/acp/sessions/delete",
+        jsonPostInit(compactObj({ sessionId, force })),
+      ),
+    );
+  } catch (error) {
+    return toAcpHttpError(error);
+  }
+}
+
 async function dispatchAcp(
   handle: MetisNodeHandle,
   method: string,
   p: Record<string, unknown>,
-  sessionId: string | undefined,
 ): Promise<IpcResult<unknown> | undefined> {
   switch (method) {
     case "acp:enginesList": {
@@ -494,183 +444,6 @@ async function dispatchAcp(
           ),
         ),
       );
-    case "acp:quota": {
-      const driverId = strTrim(p, "driverId");
-      const mode =
-        p.mode === "manual" || p.mode === "auto" ? p.mode : undefined;
-      const q = new URLSearchParams();
-      if (driverId) q.set("driverId", driverId);
-      if (mode) q.set("mode", mode);
-      const qs = q.toString();
-      return ok(
-        await handle.fetchJson(`/api/metis/acp/quota${qs ? `?${qs}` : ""}`),
-      );
-    }
-    case "acp:sessionsList":
-      return ok(await handle.fetchJson("/api/metis/acp/sessions"));
-    case "acp:sessionCreate": {
-      const driverId = strTrim(p, "driverId");
-      const cwd = strTrim(p, "cwd");
-      if (!driverId || !cwd) return invalid("missing_driver_or_cwd");
-      return ok(
-        await handle.fetchJson(
-          "/api/metis/acp/sessions",
-          jsonPostInit(
-            compactObj({
-              driverId,
-              cwd,
-              additionalDirectories: Array.isArray(p.additionalDirectories)
-                ? p.additionalDirectories
-                : undefined,
-              mcpServers: Array.isArray(p.mcpServers)
-                ? p.mcpServers
-                : undefined,
-            }),
-          ),
-        ),
-      );
-    }
-    case "acp:sessionEvents": {
-      if (!sessionId) return invalid("missing_session_id");
-      const sinceSeq = parseIntOpt(p.sinceSeq);
-      const q = new URLSearchParams({ sessionId });
-      if (sinceSeq !== undefined) q.set("sinceSeq", String(sinceSeq));
-      return ok(
-        await handle.fetchJson(
-          `/api/metis/acp/sessions/events?${q.toString()}`,
-        ),
-      );
-    }
-    case "acp:sessionPrompt": {
-      if (!sessionId) return invalid("missing_session_id");
-      try {
-        return ok(
-          await handle.fetchJson(
-            "/api/metis/acp/sessions/prompt",
-            jsonPostInit(
-              compactObj({
-                sessionId,
-                text: typeof p.text === "string" ? p.text : undefined,
-                blocks: Array.isArray(p.blocks) ? p.blocks : undefined,
-                idempotencyKey: strTrim(p, "idempotencyKey"),
-                async: p.async === true ? true : undefined,
-              }),
-            ),
-          ),
-        );
-      } catch (error) {
-        return toAcpHttpError(error);
-      }
-    }
-    case "acp:sessionConfig": {
-      const configId = strTrim(p, "configId");
-      const value = strTrim(p, "value");
-      if (!sessionId || !configId || !value)
-        return invalid("missing_config_fields");
-      try {
-        return ok(
-          await handle.fetchJson(
-            "/api/metis/acp/sessions/config",
-            jsonPostInit({ sessionId, configId, value }),
-          ),
-        );
-      } catch (error) {
-        return toAcpHttpError(error);
-      }
-    }
-    case "acp:sessionCancel": {
-      if (!sessionId) return invalid("missing_session_id");
-      try {
-        return ok(
-          await handle.fetchJson(
-            "/api/metis/acp/sessions/cancel",
-            jsonPostInit({ sessionId }),
-          ),
-        );
-      } catch (error) {
-        return toAcpHttpError(error);
-      }
-    }
-    case "acp:sessionPermission": {
-      const requestId = strTrim(p, "requestId");
-      if (!sessionId || !requestId) return invalid("missing_permission_fields");
-      return ok(
-        await handle.fetchJson(
-          "/api/metis/acp/sessions/permission",
-          jsonPostInit(
-            compactObj({
-              sessionId,
-              requestId,
-              optionId: strTrim(p, "optionId"),
-              cancel: p.cancel === true ? true : undefined,
-              rememberSession: p.rememberSession === true ? true : undefined,
-            }),
-          ),
-        ),
-      );
-    }
-    case "acp:sessionClose": {
-      if (!sessionId) return invalid("missing_session_id");
-      try {
-        return unwrapWorkspaceHttpResult(
-          await handle.fetchJson(
-            "/api/metis/acp/sessions/close",
-            jsonPostInit({ sessionId }),
-          ),
-        );
-      } catch (error) {
-        return toAcpHttpError(error);
-      }
-    }
-    case "acp:sessionArchive": {
-      if (!sessionId) return invalid("missing_session_id");
-      try {
-        return unwrapWorkspaceHttpResult(
-          await handle.fetchJson(
-            "/api/metis/acp/sessions/archive",
-            jsonPostInit(
-              compactObj({
-                sessionId,
-                force: typeof p.force === "boolean" ? p.force : undefined,
-              }),
-            ),
-          ),
-        );
-      } catch (error) {
-        return toAcpHttpError(error);
-      }
-    }
-    case "acp:sessionRestore": {
-      if (!sessionId) return invalid("missing_session_id");
-      try {
-        return unwrapWorkspaceHttpResult(
-          await handle.fetchJson(
-            "/api/metis/acp/sessions/restore",
-            jsonPostInit({ sessionId }),
-          ),
-        );
-      } catch (error) {
-        return toAcpHttpError(error);
-      }
-    }
-    case "acp:sessionDelete": {
-      if (!sessionId) return invalid("missing_session_id");
-      try {
-        return unwrapWorkspaceHttpResult(
-          await handle.fetchJson(
-            "/api/metis/acp/sessions/delete",
-            jsonPostInit(
-              compactObj({
-                sessionId,
-                force: typeof p.force === "boolean" ? p.force : undefined,
-              }),
-            ),
-          ),
-        );
-      } catch (error) {
-        return toAcpHttpError(error);
-      }
-    }
     default:
       return undefined;
   }
@@ -704,32 +477,55 @@ async function dispatchConfigAndWorkspace(
       const provider = strTrim(p, "provider");
       const model = strTrim(p, "model");
       const reasoningEffort = strTrim(p, "reasoningEffort");
-      if (!sessionId || !provider || !model)
+      const configId = strTrim(p, "configId");
+      const value = strTrim(p, "value");
+      if (
+        !sessionId ||
+        (!model && !reasoningEffort && !(configId && value))
+      ) {
         return invalid("missing_model_select_fields");
+      }
       if (!sessionId.startsWith("draft:")) {
         try {
           const runtimeClient = createHandleRuntimeClient(handle);
           return ok(
             await runtimeClient.setSessionConfig({
               sessionId,
-              provider,
-              model,
+              ...(provider ? { provider } : {}),
+              ...(model ? { model } : {}),
               ...(reasoningEffort ? { reasoningEffort } : {}),
+              ...(configId ? { configId } : {}),
+              ...(value ? { value } : {}),
             }),
           );
         } catch (error) {
           if (!isRuntimeRouteNotFound(error)) {
             return toAcpHttpError(error);
           }
-          if (sessionId.startsWith("acp-")) {
+          if (isAcpSessionIdHint(sessionId)) {
+            if (configId && value) {
+              try {
+                return ok(
+                  await handle.fetchJson(
+                    "/api/metis/acp/sessions/config",
+                    jsonPostInit({ sessionId, configId, value }),
+                  ),
+                );
+              } catch (legacyError) {
+                return toAcpHttpError(legacyError);
+              }
+            }
             return await selectAcpModelLegacy(
               handle,
               sessionId,
-              model,
+              model ?? "",
               reasoningEffort,
             );
           }
         }
+      }
+      if (!provider || !model) {
+        return invalid("missing_model_select_fields");
       }
       const req = compactObj({
         sessionId,
@@ -1063,7 +859,7 @@ export async function dispatchNodeRpc(
   const sessionId = strTrim(p, "sessionId");
 
   try {
-    const acpRes = await dispatchAcp(handle, method, p, sessionId);
+    const acpRes = await dispatchAcp(handle, method, p);
     if (acpRes !== undefined) return acpRes;
 
     const secondary = await dispatchConfigAndWorkspace(
@@ -1141,15 +937,181 @@ export async function dispatchNodeRpc(
         );
       }
       case "sessions:create": {
+        const rawProvider = strTrim(p, "provider");
+        const rawEngineId = strTrim(p, "engineId");
+        const provider =
+          rawProvider ??
+          (rawEngineId
+            ? rawEngineId.toLowerCase() === "dsh" ||
+              rawEngineId.startsWith("acp:")
+              ? rawEngineId
+              : `acp:${rawEngineId}`
+            : undefined);
+        const isAcpTarget = Boolean(provider && provider.startsWith("acp:"));
         const workspaceId = strTrim(p, "workspaceId");
-        const cwd = workspaceId ? undefined : strTrim(p, "cwd");
-        const req = compactObj({
-          workspaceId,
-          cwd,
-          sessionId,
-          agentPreset: strTrim(p, "agentPreset"),
-        });
-        return ok(await handle.invoke("session", "create", [req]));
+        const rawCwd = strTrim(p, "cwd");
+        const cwd = isAcpTarget ? rawCwd : workspaceId ? undefined : rawCwd;
+        const model = strTrim(p, "model");
+        const reasoningEffort = strTrim(p, "reasoningEffort");
+        const title = strTrim(p, "title");
+        const agentPreset = strTrim(p, "agentPreset");
+        const mainRepoRoot = strTrim(p, "mainRepoRoot");
+        const branch = strTrim(p, "branch");
+        const isWorktree =
+          typeof p.isWorktree === "boolean" ? p.isWorktree : undefined;
+        const additionalDirectories = Array.isArray(p.additionalDirectories)
+          ? p.additionalDirectories
+              .filter(
+                (item): item is string =>
+                  typeof item === "string" && item.trim().length > 0,
+              )
+              .map((item) => item.trim())
+          : undefined;
+        const mcpServers = Array.isArray(p.mcpServers)
+          ? p.mcpServers
+          : undefined;
+        let permissionMode: SessionPermissionMode | undefined;
+        if (p.permissionMode !== undefined) {
+          permissionMode = parseHostPermissionMode(p.permissionMode);
+          if (!permissionMode) {
+            return invalid("invalid_permission_mode");
+          }
+        }
+
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.createSession({
+              ...(provider ? { provider } : {}),
+              ...(cwd ? { cwd } : {}),
+              ...(workspaceId ? { workspaceId } : {}),
+              ...(sessionId ? { sessionId } : {}),
+              ...(agentPreset ? { agentPreset } : {}),
+              ...(title ? { title } : {}),
+              ...(permissionMode ? { permissionMode } : {}),
+              ...(model ? { model } : {}),
+              ...(reasoningEffort ? { reasoningEffort } : {}),
+              ...(additionalDirectories && additionalDirectories.length > 0
+                ? { additionalDirectories }
+                : {}),
+              ...(mcpServers && mcpServers.length > 0 ? { mcpServers } : {}),
+              ...(isWorktree !== undefined ? { isWorktree } : {}),
+              ...(mainRepoRoot ? { mainRepoRoot } : {}),
+              ...(branch ? { branch } : {}),
+            }),
+          );
+        } catch (error) {
+          if (!isRuntimeRouteNotFound(error)) {
+            return toAcpHttpError(error);
+          }
+          if (isAcpTarget) {
+            const driverId = provider!.slice("acp:".length).trim();
+            if (!driverId || !rawCwd) {
+              return invalid("missing_driver_or_cwd");
+            }
+            try {
+              const legacyRes = await handle.fetchJson(
+                "/api/metis/acp/sessions",
+                jsonPostInit(
+                  compactObj({
+                    driverId,
+                    cwd: rawCwd,
+                    additionalDirectories:
+                      additionalDirectories && additionalDirectories.length > 0
+                        ? additionalDirectories
+                        : undefined,
+                    mcpServers:
+                      mcpServers && mcpServers.length > 0
+                        ? mcpServers
+                        : undefined,
+                    title,
+                    isWorktree,
+                    mainRepoRoot,
+                    branch,
+                  }),
+                ),
+              );
+              const legacySessionRaw =
+                isRecord(legacyRes) && isRecord(legacyRes.session)
+                  ? legacyRes.session
+                  : undefined;
+              const createdSessionId =
+                (legacySessionRaw
+                  ? strTrim(legacySessionRaw, "sessionId")
+                  : undefined) ??
+                (isRecord(legacyRes)
+                  ? strTrim(legacyRes, "sessionId")
+                  : undefined);
+              if (createdSessionId) {
+                if (permissionMode) {
+                  const permRes = await setAcpPermissionMode(
+                    handle,
+                    createdSessionId,
+                    permissionMode,
+                  );
+                  if (!permRes.ok) return permRes;
+                }
+                if (model || reasoningEffort) {
+                  const cfgRes = await selectAcpModelLegacy(
+                    handle,
+                    createdSessionId,
+                    model ?? "",
+                    reasoningEffort,
+                  );
+                  if (!cfgRes.ok) return cfgRes;
+                }
+                const converted = legacySessionRaw
+                  ? convertLegacyAcpSessionSummary({
+                      ...legacySessionRaw,
+                      driverId: strTrim(legacySessionRaw, "driverId") ?? driverId,
+                      ...(permissionMode ? { permissionMode } : {}),
+                      ...(model && model !== "default" ? { model } : {}),
+                      ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+                    })
+                  : undefined;
+                return ok({
+                  ok: true,
+                  sessionId: createdSessionId,
+                  ...(converted ? { session: converted } : {}),
+                });
+              }
+              return ok(legacyRes);
+            } catch (legacyError) {
+              return toAcpHttpError(legacyError);
+            }
+          }
+          const req = compactObj({
+            workspaceId,
+            cwd: workspaceId ? undefined : rawCwd,
+            sessionId,
+            agentPreset,
+          });
+          const created = await handle.invoke("session", "create", [req]);
+          const createdSessionId = isRecord(created)
+            ? strTrim(created, "sessionId")
+            : undefined;
+          if (createdSessionId) {
+            if (provider && provider.toLowerCase() !== "dsh" && model) {
+              await handle.invoke("session", "selectModel", [
+                compactObj({
+                  sessionId: createdSessionId,
+                  provider,
+                  model,
+                  reasoningEffort,
+                }),
+              ]);
+            }
+            if (permissionMode) {
+              const permRes = await setDshPermissionMode(
+                handle,
+                createdSessionId,
+                permissionMode,
+              );
+              if (!permRes.ok) return permRes;
+            }
+          }
+          return ok(created);
+        }
       }
       case "sessions:rename": {
         const title = strTrim(p, "title");
@@ -1177,19 +1139,11 @@ export async function dispatchNodeRpc(
           );
         } catch (error) {
           if (isRuntimeRouteNotFound(error)) {
-            if (sessionId.startsWith("acp-")) {
-              return (
-                (await dispatchAcp(
-                  handle,
-                  "acp:sessionArchive",
-                  {
-                    ...p,
-                    ...(stopActivity !== undefined
-                      ? { force: stopActivity }
-                      : {}),
-                  },
-                  sessionId,
-                )) ?? toAcpHttpError(error)
+            if (isAcpSessionIdHint(sessionId)) {
+              return await archiveAcpSessionLegacy(
+                handle,
+                sessionId,
+                stopActivity,
               );
             }
             return ok(
@@ -1208,15 +1162,8 @@ export async function dispatchNodeRpc(
           return ok(await runtimeClient.restoreSession({ sessionId }));
         } catch (error) {
           if (isRuntimeRouteNotFound(error)) {
-            if (sessionId.startsWith("acp-")) {
-              return (
-                (await dispatchAcp(
-                  handle,
-                  "acp:sessionRestore",
-                  p,
-                  sessionId,
-                )) ?? toAcpHttpError(error)
-              );
+            if (isAcpSessionIdHint(sessionId)) {
+              return await restoreAcpSessionLegacy(handle, sessionId);
             }
             return ok(
               await handle.invoke("workspace", "unarchiveSession", [
@@ -1240,15 +1187,8 @@ export async function dispatchNodeRpc(
           );
         } catch (error) {
           if (isRuntimeRouteNotFound(error)) {
-            if (sessionId.startsWith("acp-")) {
-              return (
-                (await dispatchAcp(
-                  handle,
-                  "acp:sessionDelete",
-                  p,
-                  sessionId,
-                )) ?? toAcpHttpError(error)
-              );
+            if (isAcpSessionIdHint(sessionId)) {
+              return await deleteAcpSessionLegacy(handle, sessionId, force);
             }
           }
           return toAcpHttpError(error);
@@ -1307,7 +1247,7 @@ export async function dispatchNodeRpc(
           return ok(await runtimeClient.setPermissionMode({ sessionId, mode }));
         } catch (error) {
           if (isRuntimeRouteNotFound(error)) {
-            return sessionId.startsWith("acp-")
+            return isAcpSessionIdHint(sessionId)
               ? setAcpPermissionMode(handle, sessionId, mode)
               : setDshPermissionMode(handle, sessionId, mode);
           }
@@ -1316,91 +1256,134 @@ export async function dispatchNodeRpc(
       }
       case "sessions:attachment": {
         const rawAtt = isRecord(p.attachment) ? p.attachment : undefined;
-        const attachmentId = rawAtt
-          ? strTrim(rawAtt, "attachmentId")
-          : undefined;
-        const mediaType = rawAtt ? strTrim(rawAtt, "mediaType") : undefined;
-        const bytes = rawAtt ? finiteNum(rawAtt, "bytes") : undefined;
-        const width = rawAtt ? finiteNum(rawAtt, "width") : undefined;
-        const height = rawAtt ? finiteNum(rawAtt, "height") : undefined;
-        const engine = strTrim(p, "engine");
-        const isAcpAttachment =
-          engine === "acp" ||
-          (engine !== "dsh" &&
-            Boolean(
-              sessionId &&
-                (sessionId.startsWith("acp:") || sessionId.startsWith("acp-")),
-            ));
-        if (isAcpAttachment) {
-          if (!sessionId || !attachmentId) {
-            return invalid("missing_attachment_fields");
-          }
-          if (!/^[a-f0-9-]{8,64}$/u.test(attachmentId)) {
-            return invalid("invalid_attachment_id");
-          }
-          try {
-            const q = new URLSearchParams({ sessionId, attachmentId });
-            const res = await handle.fetchJson(
-              `/api/metis/acp/sessions/attachment?${q.toString()}`,
-            );
-            if (isRecord(res) && res.ok === false) {
-              return unwrapWorkspaceHttpResult(res);
-            }
-            if (isRecord(res) && typeof res.data === "string") {
-              const resAtt = isRecord(res.attachment)
-                ? res.attachment
-                : compactObj({
-                    attachmentId,
-                    mediaType,
-                    bytes,
-                    width,
-                    height,
-                    name: rawAtt ? strTrim(rawAtt, "name") : undefined,
-                  });
-              return ok({ attachment: resAtt, data: res.data });
-            }
-            return ok(res);
-          } catch (error) {
-            return toAcpHttpError(error);
-          }
-        }
-        if (
-          !sessionId ||
-          !rawAtt ||
-          !attachmentId ||
-          !mediaType ||
-          bytes === undefined ||
-          width === undefined ||
-          height === undefined
-        ) {
+        const attachmentId =
+          (rawAtt ? strTrim(rawAtt, "attachmentId") : undefined) ??
+          strTrim(p, "attachmentId");
+        const mediaType =
+          (rawAtt ? strTrim(rawAtt, "mediaType") : undefined) ??
+          strTrim(p, "mediaType");
+        const bytes =
+          (rawAtt ? finiteNum(rawAtt, "bytes") : undefined) ??
+          finiteNum(p, "bytes");
+        const width =
+          (rawAtt ? finiteNum(rawAtt, "width") : undefined) ??
+          finiteNum(p, "width");
+        const height =
+          (rawAtt ? finiteNum(rawAtt, "height") : undefined) ??
+          finiteNum(p, "height");
+        const name =
+          (rawAtt ? strTrim(rawAtt, "name") : undefined) ?? strTrim(p, "name");
+        const rawOrig =
+          rawAtt && isRecord(rawAtt.originalDimensions)
+            ? rawAtt.originalDimensions
+            : isRecord(p.originalDimensions)
+              ? p.originalDimensions
+              : undefined;
+        const origW =
+          (rawOrig ? finiteNum(rawOrig, "width") : undefined) ??
+          finiteNum(p, "originalWidth");
+        const origH =
+          (rawOrig ? finiteNum(rawOrig, "height") : undefined) ??
+          finiteNum(p, "originalHeight");
+
+        if (!sessionId || !attachmentId) {
           return invalid("missing_attachment_fields");
         }
-        const normalizedMediaType = mediaType.toLowerCase();
-        if (!ALLOWED_RASTER_IMAGE_MEDIA_TYPES.has(normalizedMediaType)) {
+        if (
+          attachmentId.includes("..") ||
+          attachmentId.includes("/") ||
+          attachmentId.includes("\\") ||
+          /\s/u.test(attachmentId)
+        ) {
+          return invalid("invalid_attachment_id");
+        }
+        const normalizedMediaType = mediaType?.toLowerCase();
+        if (
+          normalizedMediaType !== undefined &&
+          !ALLOWED_RASTER_IMAGE_MEDIA_TYPES.has(normalizedMediaType)
+        ) {
           return invalid("unsupported_attachment_media_type");
         }
-        const rawOrig = isRecord(rawAtt.originalDimensions)
-          ? rawAtt.originalDimensions
-          : undefined;
-        const origW = rawOrig ? finiteNum(rawOrig, "width") : undefined;
-        const origH = rawOrig ? finiteNum(rawOrig, "height") : undefined;
-        const attachment = compactObj({
-          attachmentId,
-          mediaType: normalizedMediaType,
-          bytes,
-          width,
-          height,
-          name: strTrim(rawAtt, "name"),
-          originalDimensions:
-            origW !== undefined && origH !== undefined
-              ? { width: origW, height: origH }
-              : undefined,
-        });
-        return ok(
-          await handle.invoke("session", "attachment", [
-            { sessionId, attachment },
-          ]),
-        );
+
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.getSessionAttachment({
+              sessionId,
+              attachmentId,
+              ...(normalizedMediaType ? { mediaType: normalizedMediaType } : {}),
+              ...(bytes !== undefined ? { bytes } : {}),
+              ...(width !== undefined ? { width } : {}),
+              ...(height !== undefined ? { height } : {}),
+              ...(name ? { name } : {}),
+              ...(origW !== undefined ? { originalWidth: origW } : {}),
+              ...(origH !== undefined ? { originalHeight: origH } : {}),
+            }),
+          );
+        } catch (error) {
+          if (!isRuntimeRouteNotFound(error)) {
+            return toAcpHttpError(error);
+          }
+          const engine = strTrim(p, "engine");
+          const isAcpAttachment =
+            engine === "acp" ||
+            (engine !== "dsh" && isAcpSessionIdHint(sessionId));
+          if (isAcpAttachment) {
+            if (!/^[a-f0-9-]{8,64}$/u.test(attachmentId)) {
+              return invalid("invalid_attachment_id");
+            }
+            try {
+              const q = new URLSearchParams({ sessionId, attachmentId });
+              const res = await handle.fetchJson(
+                `/api/metis/acp/sessions/attachment?${q.toString()}`,
+              );
+              if (isRecord(res) && res.ok === false) {
+                return unwrapWorkspaceHttpResult(res);
+              }
+              if (isRecord(res) && typeof res.data === "string") {
+                const resAtt = isRecord(res.attachment)
+                  ? res.attachment
+                  : compactObj({
+                      attachmentId,
+                      mediaType: normalizedMediaType,
+                      bytes,
+                      width,
+                      height,
+                      name,
+                    });
+                return ok({ attachment: resAtt, data: res.data });
+              }
+              return ok(res);
+            } catch (legacyError) {
+              return toAcpHttpError(legacyError);
+            }
+          }
+          if (
+            !normalizedMediaType ||
+            bytes === undefined ||
+            width === undefined ||
+            height === undefined
+          ) {
+            return invalid("missing_attachment_fields");
+          }
+          const attachment = compactObj({
+            attachmentId,
+            mediaType: normalizedMediaType,
+            bytes,
+            width,
+            height,
+            name,
+            originalDimensions:
+              origW !== undefined && origH !== undefined
+                ? { width: origW, height: origH }
+                : undefined,
+          });
+          return ok(
+            await handle.invoke("session", "attachment", [
+              { sessionId, attachment },
+            ]),
+          );
+        }
       }
       case "commands:list": {
         const provider = strTrim(p, "provider");
@@ -1503,6 +1486,17 @@ export async function dispatchNodeRpc(
           return toAcpHttpError(error);
         }
       }
+      case "runtime:sessions": {
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(await runtimeClient.listSessions());
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return await listSessionsLegacyFallback(handle);
+          }
+          return toAcpHttpError(error);
+        }
+      }
       case "runtime:sessionEvents": {
         if (!sessionId) return invalid("missing_session_id");
         const sinceSeq = parseIntOpt(p.sinceSeq);
@@ -1517,6 +1511,25 @@ export async function dispatchNodeRpc(
             }),
           );
         } catch (error) {
+          if (isRuntimeRouteNotFound(error) && isAcpSessionIdHint(sessionId)) {
+            try {
+              const q = new URLSearchParams({ sessionId });
+              if (sinceSeq !== undefined) q.set("sinceSeq", String(sinceSeq));
+              const legacy = await handle.fetchJson(
+                `/api/metis/acp/sessions/events?${q.toString()}`,
+              );
+              return ok(
+                convertLegacyAcpSessionEventsResponse(
+                  sessionId,
+                  legacy,
+                  sinceSeq,
+                  limit,
+                ),
+              );
+            } catch (legacyError) {
+              return toAcpHttpError(legacyError);
+            }
+          }
           return toAcpHttpError(error);
         }
       }
@@ -1550,15 +1563,8 @@ export async function dispatchNodeRpc(
           );
         } catch (error) {
           if (isRuntimeRouteNotFound(error)) {
-            if (sessionId.startsWith("acp-")) {
-              return (
-                (await dispatchAcp(
-                  handle,
-                  "acp:sessionCancel",
-                  p,
-                  sessionId,
-                )) ?? toAcpHttpError(error)
-              );
+            if (isAcpSessionIdHint(sessionId)) {
+              return await cancelAcpSessionLegacy(handle, sessionId);
             }
             if (isSubagent) {
               return ok(
@@ -1606,37 +1612,105 @@ export async function dispatchNodeRpc(
             : typeof p.content === "string"
               ? p.content
               : undefined;
-        const content = buildPromptContent(rawText ?? "", p.attachments);
-        const hasAttachments = content.some(
-          (part) => isRecord(part) && part.type !== "text",
-        );
-        if (!sessionId || (rawText === undefined && !hasAttachments))
+        const attachments = sanitizeUnifiedPromptAttachments(p.attachments);
+        const resourceLinks = sanitizePromptResourceLinks(p.resourceLinks);
+        const hasAttachments = attachments.length > 0;
+        const hasResourceLinks = resourceLinks.length > 0;
+        if (
+          !sessionId ||
+          (rawText === undefined && !hasAttachments && !hasResourceLinks)
+        ) {
           return invalid("missing_session_or_text");
-        if (p.isSubagent === true) {
-          if (p.subagentMode === "one-shot") {
-            return {
-              ok: false,
-              error: "该子代理为一次性任务，仅支持只读查看",
-              code: "SUBAGENT_NOT_RESUMABLE",
-            };
+        }
+        if (p.isSubagent === true && p.subagentMode === "one-shot") {
+          return {
+            ok: false,
+            error: "该子代理为一次性任务，仅支持只读查看",
+            code: "SUBAGENT_NOT_RESUMABLE",
+          };
+        }
+        let deliveryMode: HostPromptDeliveryMode;
+        if (method === "chat:steer") {
+          deliveryMode = "steer";
+        } else if (method === "chat:queue") {
+          deliveryMode = "queue";
+        } else if (p.mode !== undefined) {
+          const parsedMode = parseHostPromptDeliveryMode(p.mode);
+          if (!parsedMode) return invalid("invalid_prompt_mode");
+          deliveryMode = parsedMode;
+        } else {
+          deliveryMode = "send";
+        }
+        const requestId =
+          strTrim(p, "requestId") ?? strTrim(p, "idempotencyKey") ?? nextId();
+        const clientTimeZone = strTrim(p, "clientTimeZone");
+        const subagentMode = strTrim(p, "subagentMode");
+
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.sendPrompt({
+              sessionId,
+              text: rawText ?? "",
+              ...(hasAttachments ? { attachments } : {}),
+              ...(hasResourceLinks ? { resourceLinks } : {}),
+              mode: deliveryMode,
+              requestId,
+              ...(p.isSubagent === true ? { isSubagent: true } : {}),
+              ...(subagentMode ? { subagentMode } : {}),
+              ...(clientTimeZone ? { clientTimeZone } : {}),
+            }),
+          );
+        } catch (error) {
+          if (!isRuntimeRouteNotFound(error)) {
+            return toAcpHttpError(error);
+          }
+          if (isAcpSessionIdHint(sessionId)) {
+            const legacyBlocks =
+              buildLegacyAcpPromptBlocks(
+                rawText ?? "",
+                attachments,
+                resourceLinks,
+              ) ?? (Array.isArray(p.blocks) ? p.blocks : undefined);
+            try {
+              return ok(
+                await handle.fetchJson(
+                  "/api/metis/acp/sessions/prompt",
+                  jsonPostInit(
+                    compactObj({
+                      sessionId,
+                      text: rawText ?? "",
+                      blocks: legacyBlocks,
+                      idempotencyKey: requestId,
+                      async: p.async === false ? undefined : true,
+                    }),
+                  ),
+                ),
+              );
+            } catch (legacyError) {
+              return toAcpHttpError(legacyError);
+            }
+          }
+          const content = buildPromptContent(rawText ?? "", p.attachments);
+          if (p.isSubagent === true) {
+            const req = compactObj({
+              requestId,
+              childSessionId: sessionId,
+              delivery: deliveryMode === "steer" ? "steer" : "queue",
+              content,
+              clientTimeZone,
+            });
+            return ok(await handle.invoke("subagents", "prompt", [req]));
           }
           const req = compactObj({
-            requestId: strTrim(p, "requestId") ?? nextId(),
-            childSessionId: sessionId,
-            delivery: method === "chat:steer" ? "steer" : "queue",
+            requestId,
+            sessionId,
+            mode: deliveryMode === "steer" ? "steer" : "queue",
             content,
-            clientTimeZone: strTrim(p, "clientTimeZone"),
+            clientTimeZone,
           });
-          return ok(await handle.invoke("subagents", "prompt", [req]));
+          return ok(await handle.invoke("session", "prompt", [req]));
         }
-        const req = compactObj({
-          requestId: strTrim(p, "requestId") ?? nextId(),
-          sessionId,
-          mode: method === "chat:steer" ? "steer" : "queue",
-          content,
-          clientTimeZone: strTrim(p, "clientTimeZone"),
-        });
-        return ok(await handle.invoke("session", "prompt", [req]));
       }
       case "chat:uploadFile": {
         const agentId = strTrim(p, "agentId") ?? sessionId;
@@ -1664,11 +1738,99 @@ export async function dispatchNodeRpc(
               ),
             );
       case "attention:respondApproval": {
-        const approvalId = strTrim(p, "approvalId") ?? strTrim(p, "callId");
+        const requestId =
+          strTrim(p, "requestId") ??
+          strTrim(p, "approvalId") ??
+          strTrim(p, "callId");
         const decision = strTrim(p, "decision");
-        return !approvalId || !decision
-          ? invalid("missing_approval_fields")
-          : waterfalls.respondApproval(approvalId, decision);
+        if (!requestId || !decision) {
+          return invalid("missing_approval_fields");
+        }
+        const optionId = strTrim(p, "optionId");
+        const rememberSession =
+          typeof p.rememberSession === "boolean"
+            ? p.rememberSession
+            : undefined;
+        const canonicalDecision = mapToHostPermissionDecision(
+          decision,
+          rememberSession,
+        );
+        if (!canonicalDecision) {
+          return invalid(`invalid_approval_decision:${decision}`);
+        }
+        if (waterfalls.hasPendingApproval(requestId)) {
+          return waterfalls.respondApproval(
+            requestId,
+            decision,
+            rememberSession,
+          );
+        }
+        if (!sessionId) {
+          return invalid("missing_approval_fields");
+        }
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.respondPermission({
+              sessionId,
+              requestId,
+              decision: canonicalDecision,
+              ...(optionId ? { optionId } : {}),
+              ...(rememberSession !== undefined ? { rememberSession } : {}),
+            }),
+          );
+        } catch (error) {
+          if (!isRuntimeRouteNotFound(error)) {
+            const parsed =
+              error instanceof Error ? parseHttpErrorPayload(error.message) : {};
+            if (
+              !isAcpSessionIdHint(sessionId) &&
+              parsed.status === 501 &&
+              parsed.code === "UNSUPPORTED_OPERATION"
+            ) {
+              return ok({ resolved: false });
+            }
+            return toAcpHttpError(error);
+          }
+          const legacyCancel =
+            canonicalDecision === "cancel" ||
+            (canonicalDecision === "reject" && !optionId);
+          const legacyOptionId = legacyCancel
+            ? undefined
+            : (optionId ??
+              (canonicalDecision === "allow_once" ||
+              canonicalDecision === "allow_session"
+                ? "allow_once"
+                : undefined));
+          const legacyRemember =
+            canonicalDecision === "allow_session"
+              ? (rememberSession ?? true)
+              : canonicalDecision === "allow_once" && rememberSession === true;
+          try {
+            return ok(
+              await handle.fetchJson(
+                "/api/metis/acp/sessions/permission",
+                jsonPostInit(
+                  compactObj({
+                    sessionId,
+                    requestId,
+                    optionId: legacyOptionId,
+                    cancel: legacyCancel ? true : undefined,
+                    rememberSession: legacyRemember ? true : undefined,
+                  }),
+                ),
+              ),
+            );
+          } catch (legacyError) {
+            if (
+              !isAcpSessionIdHint(sessionId) &&
+              isRuntimeRouteNotFound(legacyError)
+            ) {
+              return ok({ resolved: false });
+            }
+            return toAcpHttpError(legacyError);
+          }
+        }
       }
       case "attention:respondQuestion": {
         const questionId = strTrim(p, "questionId") ?? strTrim(p, "callId");

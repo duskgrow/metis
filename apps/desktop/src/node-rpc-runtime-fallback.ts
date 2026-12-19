@@ -1,0 +1,1833 @@
+import {
+  parseHostPermissionDecision,
+  parseHostPermissionMode,
+  parseHostPromptDeliveryMode,
+  parseHostSessionState,
+  parseQuotaErrorCode,
+  parseQuotaMeterStatus,
+  parseQuotaPoolState,
+  parseQuotaSnapshotStatus,
+  parseQuotaSourceKind,
+  type HostPendingPermissionSummary,
+  type HostPermissionDecision,
+  type HostPermissionMode,
+  type HostQuotasResponse,
+  type HostRuntimeCapabilities,
+  type HostSessionConfigOption,
+  type HostSessionConfigOptionChoice,
+  type HostSessionEventsEngineSummary,
+  type HostSessionEventsResponse,
+  type HostSessionSubagentMode,
+  type HostSessionSummary,
+  type HostSessionTelemetrySummary,
+  type HostSessionUsageSummary,
+  type HostSubagentChildSummary,
+  type HostSubagentTimingSummary,
+  type MetisMessageAttachment,
+  type MetisPermissionRequestOption,
+  type MetisPromptAttachment,
+  type MetisPromptResourceLink,
+  type MetisSessionEvent,
+  type MetisSessionEventBase,
+  type ProviderQuotaSnapshot,
+  type QuotaMeter,
+  type QuotaPool,
+  type QuotaSnapshotStatus,
+  type SlashCommandDescriptor,
+} from "@metis/protocol";
+import {
+  ALLOWED_RASTER_IMAGE_MEDIA_TYPES,
+  MAX_PROMPT_ATTACHMENTS,
+  finiteNum,
+  isRecord,
+  parseIntOpt,
+  strTrim,
+} from "./node-rpc-helpers.js";
+
+const LEGACY_DSH_CAPABILITIES: HostRuntimeCapabilities = {
+  supportsQueue: true,
+  supportsSteer: true,
+  supportsFork: true,
+  supportsDelete: false,
+  supportsResume: true,
+  supportsQuestions: true,
+  supportsPermissionModes: true,
+  supportsTurnDiff: true,
+  supportsSubagentCancel: true,
+  supportsCompact: true,
+  imageInput: true,
+  fileUpload: true,
+};
+
+const LEGACY_ACP_CAPABILITIES: HostRuntimeCapabilities = {
+  supportsQueue: false,
+  supportsSteer: false,
+  supportsFork: false,
+  supportsDelete: true,
+  supportsResume: true,
+  supportsQuestions: false,
+  supportsPermissionModes: true,
+  supportsTurnDiff: false,
+  supportsSubagentCancel: true,
+  supportsCompact: false,
+  imageInput: true,
+  fileUpload: false,
+};
+
+const VALID_SUBAGENT_MODES: ReadonlySet<string> =
+  new Set<HostSessionSubagentMode>([
+    "one-shot",
+    "continuable",
+    "external",
+    "unknown",
+  ]);
+
+function clampQuotaPercent(value: number): number {
+  return Math.round(Math.max(0, Math.min(100, value)) * 100) / 100;
+}
+
+function safeHttpsUrl(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const raw = value.trim();
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function nonNegInt(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+  return Math.floor(value);
+}
+
+function parseSubagentMode(raw: unknown): HostSessionSubagentMode | undefined {
+  if (typeof raw !== "string") return undefined;
+  const normalized = raw.trim().toLowerCase();
+  return VALID_SUBAGENT_MODES.has(normalized)
+    ? (normalized as HostSessionSubagentMode)
+    : undefined;
+}
+
+function mapDshPresetToPermissionMode(
+  preset: string | undefined,
+): HostPermissionMode | undefined {
+  switch (preset?.trim().toLowerCase()) {
+    case "plan":
+    case "read-only":
+      return "plan";
+    case "default":
+    case "workspace-write":
+      return "default";
+    case "auto-edit":
+      return "auto-edit";
+    case "full-access":
+    case "danger-full-access":
+      return "full-access";
+    default:
+      return undefined;
+  }
+}
+
+function mapAcpStateToHostState(
+  rawState: string | undefined,
+  archived: boolean,
+  hasPendingPermissions: boolean,
+): HostSessionSummary["state"] {
+  if (archived) return "archived";
+  if (hasPendingPermissions) return "approval";
+  switch (rawState?.trim().toLowerCase()) {
+    case "running":
+    case "active":
+    case "busy":
+    case "streaming":
+      return "running";
+    case "waiting_permission":
+    case "approval":
+      return "approval";
+    case "question":
+      return "question";
+    case "archived":
+      return "archived";
+    case "error":
+    case "failed":
+      return "error";
+    default:
+      return "idle";
+  }
+}
+
+export function mapToHostPermissionDecision(
+  decision: string,
+  rememberSession?: boolean,
+): HostPermissionDecision | undefined {
+  const canonical = parseHostPermissionDecision(decision);
+  if (canonical) {
+    if (canonical === "allow_once" && rememberSession === true) {
+      return "allow_session";
+    }
+    return canonical;
+  }
+  switch (decision.trim().toLowerCase()) {
+    case "allow":
+    case "approve":
+    case "allowed-once":
+      return rememberSession === true ? "allow_session" : "allow_once";
+    case "always":
+      return "allow_session";
+    case "deny":
+    case "rejected":
+      return "reject";
+    case "cancelled":
+      return "cancel";
+    default:
+      return undefined;
+  }
+}
+
+export function sanitizeUnifiedPromptAttachments(
+  raw: unknown,
+): MetisPromptAttachment[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MetisPromptAttachment[] = [];
+  for (const item of raw) {
+    if (out.length >= MAX_PROMPT_ATTACHMENTS) break;
+    if (!isRecord(item) || typeof item.type !== "string") continue;
+    if (item.type === "image") {
+      const mediaType = strTrim(item, "mediaType")?.toLowerCase();
+      const data =
+        typeof item.data === "string" && item.data.length > 0
+          ? item.data
+          : undefined;
+      if (
+        !mediaType ||
+        !ALLOWED_RASTER_IMAGE_MEDIA_TYPES.has(mediaType) ||
+        !data
+      ) {
+        continue;
+      }
+      const name = strTrim(item, "name");
+      out.push({
+        type: "image",
+        mediaType,
+        data,
+        ...(name ? { name } : {}),
+      });
+    } else if (item.type === "file") {
+      const receiptId = strTrim(item, "receiptId");
+      const data =
+        typeof item.data === "string" && item.data.length > 0
+          ? item.data
+          : undefined;
+      if (!receiptId && !data) continue;
+      const name = strTrim(item, "name");
+      const mediaType = strTrim(item, "mediaType");
+      out.push({
+        type: "file",
+        ...(receiptId ? { receiptId } : {}),
+        ...(name ? { name } : {}),
+        ...(mediaType ? { mediaType } : {}),
+        ...(data ? { data } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+export function sanitizePromptResourceLinks(
+  raw: unknown,
+): MetisPromptResourceLink[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MetisPromptResourceLink[] = [];
+  for (const item of raw) {
+    if (out.length >= MAX_PROMPT_ATTACHMENTS) break;
+    if (!isRecord(item)) continue;
+    const uri = strTrim(item, "uri");
+    if (!uri) continue;
+    const name = strTrim(item, "name");
+    const mediaType = strTrim(item, "mediaType") ?? strTrim(item, "mimeType");
+    out.push({
+      uri,
+      ...(name ? { name } : {}),
+      ...(mediaType ? { mediaType } : {}),
+    });
+  }
+  return out;
+}
+
+function isAcpTextCompatibleMime(mediaType: string | undefined): boolean {
+  if (!mediaType) return false;
+  const base = mediaType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return (
+    base.startsWith("text/") ||
+    base === "application/json" ||
+    base === "application/xml"
+  );
+}
+
+export function buildLegacyAcpPromptBlocks(
+  text: string,
+  attachments: readonly MetisPromptAttachment[],
+  resourceLinks: readonly MetisPromptResourceLink[],
+): Record<string, unknown>[] | undefined {
+  if (attachments.length === 0 && resourceLinks.length === 0) {
+    return undefined;
+  }
+  const extraBlocks: Record<string, unknown>[] = [];
+  for (const att of attachments) {
+    if (att.type === "image") {
+      extraBlocks.push({
+        type: "image",
+        mimeType: att.mediaType,
+        data: att.data,
+        ...(att.name ? { name: att.name } : {}),
+      });
+    } else if (
+      att.type === "file" &&
+      typeof att.data === "string" &&
+      att.data.length > 0 &&
+      isAcpTextCompatibleMime(att.mediaType)
+    ) {
+      try {
+        const decodedText = new TextDecoder("utf-8", { fatal: true }).decode(
+          Buffer.from(att.data, "base64"),
+        );
+        const fileName = att.name?.trim() || "file.txt";
+        extraBlocks.push({
+          type: "resource",
+          resource: {
+            uri: `file:///uploaded/${encodeURIComponent(fileName)}`,
+            mimeType: att.mediaType ?? "text/plain",
+            text: decodedText,
+          },
+        });
+      } catch {
+        // Ignore undecodable binary files in legacy fallback.
+      }
+    }
+  }
+  for (const link of resourceLinks) {
+    extraBlocks.push({
+      type: "resource_link",
+      uri: link.uri,
+      ...(link.name ? { name: link.name } : {}),
+      ...(link.mediaType ? { mimeType: link.mediaType } : {}),
+    });
+  }
+  if (extraBlocks.length === 0) return undefined;
+  return text.trim().length > 0
+    ? [{ type: "text", text }, ...extraBlocks]
+    : extraBlocks;
+}
+
+function normalizeLegacyQuotaMeter(raw: unknown): QuotaMeter | undefined {
+  if (!isRecord(raw)) return undefined;
+  const meterId = strTrim(raw, "meterId") ?? strTrim(raw, "id");
+  if (!meterId) return undefined;
+
+  const label = strTrim(raw, "label");
+  const window = strTrim(raw, "window");
+  const rawUsedPct = finiteNum(raw, "usedPercent");
+  const rawRemainingPct = finiteNum(raw, "remainingPercent");
+  const usedPercent =
+    rawUsedPct !== undefined
+      ? clampQuotaPercent(rawUsedPct)
+      : rawRemainingPct !== undefined
+        ? clampQuotaPercent(100 - rawRemainingPct)
+        : undefined;
+  const remainingPercent =
+    rawRemainingPct !== undefined
+      ? clampQuotaPercent(rawRemainingPct)
+      : rawUsedPct !== undefined
+        ? clampQuotaPercent(100 - rawUsedPct)
+        : undefined;
+  const usedAmount = finiteNum(raw, "usedAmount") ?? finiteNum(raw, "used");
+  const limitAmount = finiteNum(raw, "limitAmount") ?? finiteNum(raw, "limit");
+  const remainingAmount =
+    finiteNum(raw, "remainingAmount") ?? finiteNum(raw, "remaining");
+  const unit = strTrim(raw, "unit");
+  const resetsAt = strTrim(raw, "resetsAt");
+  const status = parseQuotaMeterStatus(raw.status);
+
+  return {
+    meterId,
+    ...(label ? { label } : {}),
+    ...(window ? { window } : {}),
+    ...(usedPercent !== undefined ? { usedPercent } : {}),
+    ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+    ...(usedAmount !== undefined ? { usedAmount } : {}),
+    ...(limitAmount !== undefined ? { limitAmount } : {}),
+    ...(remainingAmount !== undefined ? { remainingAmount } : {}),
+    ...(unit ? { unit } : {}),
+    ...(resetsAt ? { resetsAt } : {}),
+    ...(status ? { status } : {}),
+  };
+}
+
+function normalizeLegacyQuotaPool(raw: unknown): QuotaPool | undefined {
+  if (!isRecord(raw)) return undefined;
+  const poolId = strTrim(raw, "poolId") ?? strTrim(raw, "id");
+  if (!poolId) return undefined;
+
+  const label = strTrim(raw, "label");
+  const description = strTrim(raw, "description");
+  const url = safeHttpsUrl(raw.url);
+  const informational = raw.informational === true ? true : undefined;
+  const models = Array.isArray(raw.models)
+    ? raw.models
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim())
+        .filter(Boolean)
+    : undefined;
+  const meters = Array.isArray(raw.meters)
+    ? raw.meters
+        .map((m) => normalizeLegacyQuotaMeter(m))
+        .filter((m): m is QuotaMeter => m !== undefined)
+    : [];
+  const state =
+    parseQuotaPoolState(raw.state) ??
+    (informational || meters.length === 0
+      ? "unavailable"
+      : meters.some((m) => m.status === "exceeded")
+        ? "exhausted"
+        : meters.every((m) => m.status === "unavailable")
+          ? "unavailable"
+          : "available");
+
+  return {
+    poolId,
+    ...(label ? { label } : {}),
+    ...(description ? { description } : {}),
+    ...(url ? { url } : {}),
+    ...(informational ? { informational } : {}),
+    state,
+    ...(models && models.length > 0 ? { models } : {}),
+    meters,
+  };
+}
+
+export function convertLegacyAcpQuotaSnapshot(
+  driverId: string,
+  rawQuota: Record<string, unknown> | null,
+  engine?: Record<string, unknown>,
+): ProviderQuotaSnapshot | undefined {
+  if (!rawQuota && !engine) return undefined;
+  const pools: QuotaPool[] =
+    rawQuota && Array.isArray(rawQuota.pools)
+      ? rawQuota.pools
+          .map((pool) => normalizeLegacyQuotaPool(pool))
+          .filter((pool): pool is QuotaPool => pool !== undefined)
+      : [];
+
+  const engineStatus = engine ? strTrim(engine, "status") : undefined;
+  const rawStatus = rawQuota
+    ? parseQuotaSnapshotStatus(rawQuota.status)
+    : undefined;
+  const status: QuotaSnapshotStatus =
+    rawStatus ??
+    (engineStatus === "auth_required"
+      ? "auth_required"
+      : engineStatus === "ineligible"
+        ? "ineligible"
+        : rawQuota
+          ? "ok"
+          : "unavailable");
+
+  const capturedAtMs = rawQuota
+    ? finiteNum(rawQuota, "capturedAtMs")
+    : undefined;
+  const fetchedAt =
+    (rawQuota ? finiteNum(rawQuota, "fetchedAt") : undefined) ??
+    capturedAtMs ??
+    Date.now();
+  const displayName =
+    (engine ? strTrim(engine, "displayName") : undefined) ??
+    (rawQuota ? strTrim(rawQuota, "displayName") : undefined) ??
+    driverId;
+  const source =
+    (rawQuota ? parseQuotaSourceKind(rawQuota.source) : undefined) ??
+    "cli_probe";
+
+  const rawTier =
+    (engine && isRecord(engine.tier) ? engine.tier : undefined) ??
+    (rawQuota && isRecord(rawQuota.tier) ? rawQuota.tier : undefined);
+  const tierId = rawTier ? strTrim(rawTier, "id") : undefined;
+  const tierName = rawTier ? strTrim(rawTier, "name") : undefined;
+  const tierUpgrade = rawTier ? safeHttpsUrl(rawTier.upgradeUri) : undefined;
+  const tier =
+    tierId && tierName
+      ? {
+          id: tierId,
+          name: tierName,
+          ...(tierUpgrade ? { upgradeUri: tierUpgrade } : {}),
+        }
+      : undefined;
+
+  const errorCode =
+    status !== "ok"
+      ? ((rawQuota ? parseQuotaErrorCode(rawQuota.errorCode) : undefined) ??
+        (status === "auth_required"
+          ? "AUTH_REQUIRED"
+          : status === "ineligible"
+            ? "INELIGIBLE"
+            : undefined))
+      : undefined;
+  const errorMessage =
+    status !== "ok"
+      ? ((rawQuota ? strTrim(rawQuota, "errorMessage") : undefined) ??
+        (engine ? strTrim(engine, "reason") : undefined))
+      : undefined;
+  const verificationUrl =
+    status !== "ok"
+      ? ((rawQuota ? safeHttpsUrl(rawQuota.verificationUrl) : undefined) ??
+        (engine ? safeHttpsUrl(engine.verificationUrl) : undefined))
+      : undefined;
+
+  return {
+    sourceKey: `acp:${driverId}`,
+    engineId: driverId,
+    displayName,
+    source,
+    status,
+    fetchedAt,
+    ...(capturedAtMs !== undefined ? { capturedAtMs } : {}),
+    pools,
+    ...(tier ? { tier } : {}),
+    ...(errorCode ? { errorCode } : {}),
+    ...(errorMessage ? { errorMessage } : {}),
+    ...(verificationUrl ? { verificationUrl } : {}),
+  };
+}
+
+export function legacyAcpEnginesToQuotasResponse(
+  raw: unknown,
+): HostQuotasResponse {
+  if (!isRecord(raw) || !Array.isArray(raw.engines)) {
+    return { quotas: [], revision: 0 };
+  }
+  const quotas: ProviderQuotaSnapshot[] = [];
+  for (const item of raw.engines) {
+    if (!isRecord(item)) continue;
+    const driverId = strTrim(item, "id");
+    if (!driverId) continue;
+    if (isRecord(item.quota)) {
+      const snap = convertLegacyAcpQuotaSnapshot(driverId, item.quota, item);
+      if (snap) quotas.push(snap);
+    } else if (
+      item.enabled === true &&
+      (item.status === "auth_required" || item.status === "ineligible")
+    ) {
+      const snap = convertLegacyAcpQuotaSnapshot(driverId, null, item);
+      if (snap) quotas.push(snap);
+    }
+  }
+  return { quotas, revision: 0 };
+}
+
+export function legacyAcpQuotaRefreshToResponse(
+  raw: unknown,
+): HostQuotasResponse {
+  if (!isRecord(raw)) {
+    return { quotas: [], revision: 0 };
+  }
+  const engineById = new Map<string, Record<string, unknown>>();
+  if (Array.isArray(raw.engines)) {
+    for (const item of raw.engines) {
+      if (!isRecord(item)) continue;
+      const id = strTrim(item, "id");
+      if (id) engineById.set(id, item);
+    }
+  }
+  const quotas: ProviderQuotaSnapshot[] = [];
+  const seen = new Set<string>();
+  if (isRecord(raw.quotas)) {
+    for (const [driverId, val] of Object.entries(raw.quotas)) {
+      const id = driverId.trim();
+      if (!id) continue;
+      const engine = engineById.get(id);
+      if (isRecord(val)) {
+        const snap = convertLegacyAcpQuotaSnapshot(id, val, engine);
+        if (snap) {
+          quotas.push(snap);
+          seen.add(id);
+        }
+      } else if (
+        engine &&
+        (engine.status === "auth_required" || engine.status === "ineligible")
+      ) {
+        const snap = convertLegacyAcpQuotaSnapshot(id, null, engine);
+        if (snap) {
+          quotas.push(snap);
+          seen.add(id);
+        }
+      }
+    }
+  }
+  for (const [id, engine] of engineById) {
+    if (seen.has(id)) continue;
+    if (isRecord(engine.quota)) {
+      const snap = convertLegacyAcpQuotaSnapshot(id, engine.quota, engine);
+      if (snap) quotas.push(snap);
+    } else if (
+      engine.enabled === true &&
+      (engine.status === "auth_required" || engine.status === "ineligible")
+    ) {
+      const snap = convertLegacyAcpQuotaSnapshot(id, null, engine);
+      if (snap) quotas.push(snap);
+    }
+  }
+  const revision = parseIntOpt(raw.quotaRevision) ?? 0;
+  return { quotas, revision };
+}
+
+function normalizePermissionOptions(
+  raw: unknown,
+): MetisPermissionRequestOption[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: MetisPermissionRequestOption[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const optionId = strTrim(item, "optionId") ?? strTrim(item, "id");
+    const label =
+      strTrim(item, "label") ?? strTrim(item, "name") ?? optionId;
+    if (!optionId || !label) continue;
+    const kind = strTrim(item, "kind");
+    out.push({ optionId, label, ...(kind ? { kind } : {}) });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function normalizePendingPermissions(
+  raw: unknown,
+): HostPendingPermissionSummary[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: HostPendingPermissionSummary[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const requestId = strTrim(item, "requestId") ?? strTrim(item, "id");
+    if (!requestId) continue;
+    const title = strTrim(item, "title");
+    const toolName = strTrim(item, "toolName") ?? title ?? "tool";
+    const callId = strTrim(item, "callId") ?? strTrim(item, "toolCallId");
+    const reason = strTrim(item, "reason");
+    const command = typeof item.command === "string" ? item.command : undefined;
+    const options = normalizePermissionOptions(item.options);
+    const createdAtMs = finiteNum(item, "createdAtMs");
+    out.push({
+      requestId,
+      toolName,
+      ...(callId ? { callId } : {}),
+      ...(title ? { title } : {}),
+      ...(reason ? { reason } : {}),
+      ...(command !== undefined ? { command } : {}),
+      ...(item.rawInput !== undefined ? { rawInput: item.rawInput } : {}),
+      ...(options ? { options } : {}),
+      ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+    });
+  }
+  return out;
+}
+
+function normalizeConfigOptions(
+  raw: unknown,
+): HostSessionConfigOption[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: HostSessionConfigOption[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const id = strTrim(item, "id");
+    if (!id) continue;
+    const name = strTrim(item, "name");
+    const category = strTrim(item, "category");
+    const type = strTrim(item, "type");
+    const currentValue = strTrim(item, "currentValue");
+    let options: HostSessionConfigOptionChoice[] | undefined;
+    if (Array.isArray(item.options)) {
+      const choices: HostSessionConfigOptionChoice[] = [];
+      for (const c of item.options) {
+        if (!isRecord(c)) continue;
+        const val = strTrim(c, "value");
+        if (!val) continue;
+        const choiceName = strTrim(c, "name") ?? val;
+        const description = strTrim(c, "description");
+        choices.push({
+          value: val,
+          name: choiceName,
+          ...(description ? { description } : {}),
+        });
+      }
+      options = choices;
+    }
+    out.push({
+      id,
+      ...(name ? { name } : {}),
+      ...(category ? { category } : {}),
+      ...(type ? { type } : {}),
+      ...(currentValue ? { currentValue } : {}),
+      ...(options ? { options } : {}),
+    });
+  }
+  return out;
+}
+
+function normalizeUsageSummary(
+  raw: unknown,
+): HostSessionUsageSummary | undefined {
+  if (!isRecord(raw)) return undefined;
+  const contextUsedTokens = finiteNum(raw, "contextUsedTokens");
+  const contextWindowTokens = finiteNum(raw, "contextWindowTokens");
+  const inputTokens =
+    finiteNum(raw, "inputTokens") ?? finiteNum(raw, "uncachedInputTokens");
+  const outputTokens = finiteNum(raw, "outputTokens");
+  const cacheReadTokens =
+    finiteNum(raw, "cacheReadTokens") ?? finiteNum(raw, "cachedReadTokens");
+  const cacheWriteTokens =
+    finiteNum(raw, "cacheWriteTokens") ?? finiteNum(raw, "cachedWriteTokens");
+  const cacheHitPct = finiteNum(raw, "cacheHitPct");
+  const thoughtTokens = finiteNum(raw, "thoughtTokens");
+  const totalTokens = finiteNum(raw, "totalTokens");
+  const costUsd = finiteNum(raw, "costUsd");
+  const systemTokens = finiteNum(raw, "systemTokens");
+  const toolsTokens = finiteNum(raw, "toolsTokens");
+  const messageTokens = finiteNum(raw, "messageTokens");
+  if (
+    contextUsedTokens === undefined &&
+    contextWindowTokens === undefined &&
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    cacheReadTokens === undefined &&
+    cacheWriteTokens === undefined &&
+    cacheHitPct === undefined &&
+    thoughtTokens === undefined &&
+    totalTokens === undefined &&
+    costUsd === undefined &&
+    systemTokens === undefined &&
+    toolsTokens === undefined &&
+    messageTokens === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(contextUsedTokens !== undefined ? { contextUsedTokens } : {}),
+    ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(cacheHitPct !== undefined ? { cacheHitPct } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(systemTokens !== undefined ? { systemTokens } : {}),
+    ...(toolsTokens !== undefined ? { toolsTokens } : {}),
+    ...(messageTokens !== undefined ? { messageTokens } : {}),
+  };
+}
+
+function normalizeTelemetrySummary(
+  raw: unknown,
+): HostSessionTelemetrySummary | undefined {
+  if (!isRecord(raw)) return undefined;
+  const turnId = strTrim(raw, "turnId");
+  const startedAtMs = finiteNum(raw, "startedAtMs");
+  const completedAtMs = finiteNum(raw, "completedAtMs");
+  const tokPerSec =
+    finiteNum(raw, "tokPerSec") ?? finiteNum(raw, "estimatedTokPerSec");
+  const ttftMs = finiteNum(raw, "ttftMs");
+  const llmMs = finiteNum(raw, "llmMs");
+  const toolMs = finiteNum(raw, "toolMs") ?? finiteNum(raw, "toolDurationMs");
+  const durationMs =
+    finiteNum(raw, "durationMs") ?? finiteNum(raw, "totalMs");
+  const toolCallCount = finiteNum(raw, "toolCallCount");
+  const outputChars = finiteNum(raw, "outputChars");
+  const stopReason = strTrim(raw, "stopReason");
+  const usage = normalizeUsageSummary(raw.usage);
+  if (
+    !turnId &&
+    startedAtMs === undefined &&
+    completedAtMs === undefined &&
+    tokPerSec === undefined &&
+    ttftMs === undefined &&
+    llmMs === undefined &&
+    toolMs === undefined &&
+    durationMs === undefined &&
+    toolCallCount === undefined &&
+    outputChars === undefined &&
+    !stopReason &&
+    !usage
+  ) {
+    return undefined;
+  }
+  return {
+    ...(turnId ? { turnId } : {}),
+    ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+    ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+    ...(tokPerSec !== undefined ? { tokPerSec } : {}),
+    ...(ttftMs !== undefined ? { ttftMs } : {}),
+    ...(llmMs !== undefined ? { llmMs } : {}),
+    ...(toolMs !== undefined ? { toolMs } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(toolCallCount !== undefined ? { toolCallCount } : {}),
+    ...(outputChars !== undefined ? { outputChars } : {}),
+    ...(stopReason ? { stopReason } : {}),
+    ...(usage ? { usage } : {}),
+  };
+}
+
+function normalizeSubagentTiming(
+  raw: unknown,
+): HostSubagentTimingSummary | undefined {
+  if (!isRecord(raw)) return undefined;
+  const settledMs = finiteNum(raw, "settledMs");
+  let active: { readonly since: number; readonly through: number } | undefined;
+  if (isRecord(raw.active)) {
+    const since = finiteNum(raw.active, "since");
+    const through = finiteNum(raw.active, "through");
+    if (since !== undefined && through !== undefined) {
+      active = { since, through };
+    }
+  }
+  const lastTurnCompleted =
+    typeof raw.lastTurnCompleted === "boolean"
+      ? raw.lastTurnCompleted
+      : undefined;
+  if (
+    settledMs === undefined &&
+    active === undefined &&
+    lastTurnCompleted === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    settledMs: settledMs ?? 0,
+    ...(active ? { active } : {}),
+    ...(lastTurnCompleted !== undefined ? { lastTurnCompleted } : {}),
+  };
+}
+
+function normalizeSubagentChildren(
+  raw: unknown,
+): HostSubagentChildSummary[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: HostSubagentChildSummary[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const id = strTrim(item, "id");
+    if (!id) continue;
+    const createdAt = finiteNum(item, "createdAt");
+    const mode = parseSubagentMode(item.mode) ?? "unknown";
+    const label = strTrim(item, "label");
+    const name = strTrim(item, "name");
+    out.push({
+      id,
+      ...(createdAt !== undefined ? { createdAt } : {}),
+      mode,
+      ...(label ? { label } : {}),
+      ...(name ? { name } : {}),
+    });
+  }
+  return out;
+}
+
+function normalizeLegacyAcpCommands(
+  raw: unknown,
+): SlashCommandDescriptor[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: SlashCommandDescriptor[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const rawName = strTrim(item, "name")?.replace(/^\/+/u, "").trim();
+    if (!rawName) continue;
+    const description =
+      typeof item.description === "string" ? item.description.trim() : "";
+    const inputRec = isRecord(item.input) ? item.input : undefined;
+    const inputHint =
+      strTrim(item, "inputHint") ??
+      (inputRec ? strTrim(inputRec, "hint") : undefined);
+    out.push({
+      name: rawName,
+      description,
+      source: "engine",
+      ...(inputHint ? { inputHint } : {}),
+      executionKind: "prompt",
+    });
+  }
+  return out;
+}
+
+export function convertLegacyAcpSessionSummary(
+  raw: unknown,
+): HostSessionSummary | undefined {
+  if (!isRecord(raw)) return undefined;
+  const sessionId = strTrim(raw, "sessionId") ?? strTrim(raw, "id");
+  if (!sessionId) return undefined;
+
+  const rawDriverId = strTrim(raw, "driverId");
+  const rawEngineId = strTrim(raw, "engineId");
+  const engineId =
+    rawEngineId ??
+    (rawDriverId
+      ? rawDriverId.startsWith("acp:")
+        ? rawDriverId
+        : `acp:${rawDriverId}`
+      : "acp");
+  const engineDisplayName =
+    strTrim(raw, "engineDisplayName") ?? strTrim(raw, "driverName");
+  const cwd = typeof raw.cwd === "string" ? raw.cwd : "";
+  const title = strTrim(raw, "title");
+  const archived = raw.archived === true;
+  const archivedAtMs = finiteNum(raw, "archivedAtMs");
+  const cwdExists =
+    typeof raw.cwdExists === "boolean" ? raw.cwdExists : undefined;
+  const isWorktree =
+    typeof raw.isWorktree === "boolean" ? raw.isWorktree : undefined;
+  const mainRepoRoot = strTrim(raw, "mainRepoRoot");
+  const branch = strTrim(raw, "branch");
+  const createdAtMs = finiteNum(raw, "createdAtMs");
+  const lastActivityMs = finiteNum(raw, "lastActivityMs");
+  const model = strTrim(raw, "model");
+  const effort = strTrim(raw, "effort") ?? strTrim(raw, "thoughtLevel");
+  const permissionMode = parseHostPermissionMode(raw.permissionMode);
+  const lastSeq = nonNegInt(raw.lastSeq);
+  const tier =
+    strTrim(raw, "tier") ??
+    (isRecord(raw.tier) ? strTrim(raw.tier, "name") : undefined);
+  const configOptions = normalizeConfigOptions(raw.configOptions);
+  const availableCommands = normalizeLegacyAcpCommands(raw.availableCommands);
+  const pendingPermissions = normalizePendingPermissions(
+    raw.pendingPermissions,
+  );
+  const usage = normalizeUsageSummary(raw.usage);
+  const lastTelemetry = normalizeTelemetrySummary(raw.lastTelemetry);
+  const origin =
+    raw.origin === "subagent" || raw.origin === "user"
+      ? raw.origin
+      : undefined;
+  const parentSessionId = strTrim(raw, "parentSessionId");
+  const subagentMode = parseSubagentMode(raw.subagentMode);
+  const subagentLabel = strTrim(raw, "subagentLabel");
+  const subagentName = strTrim(raw, "subagentName");
+  const subagentCanCancel =
+    typeof raw.subagentCanCancel === "boolean"
+      ? raw.subagentCanCancel
+      : undefined;
+  const subagentTiming = normalizeSubagentTiming(raw.subagentTiming);
+  const subagentChildren = normalizeSubagentChildren(raw.subagentChildren);
+  const state = mapAcpStateToHostState(
+    strTrim(raw, "state"),
+    archived,
+    Boolean(pendingPermissions && pendingPermissions.length > 0),
+  );
+
+  return {
+    sessionId,
+    engineId,
+    ...(engineDisplayName ? { engineDisplayName } : {}),
+    protocol: "acp",
+    cwd,
+    ...(title ? { title } : {}),
+    state,
+    archived,
+    ...(archivedAtMs !== undefined ? { archivedAtMs } : {}),
+    ...(cwdExists !== undefined ? { cwdExists } : {}),
+    ...(isWorktree !== undefined ? { isWorktree } : {}),
+    ...(mainRepoRoot ? { mainRepoRoot } : {}),
+    ...(branch ? { branch } : {}),
+    ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+    ...(lastActivityMs !== undefined ? { lastActivityMs } : {}),
+    provider: engineId,
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
+    ...(lastSeq !== undefined ? { lastSeq } : {}),
+    ...(tier ? { tier } : {}),
+    ...(configOptions ? { configOptions } : {}),
+    ...(availableCommands ? { availableCommands } : {}),
+    ...(pendingPermissions ? { pendingPermissions } : {}),
+    ...(usage ? { usage } : {}),
+    ...(lastTelemetry ? { lastTelemetry } : {}),
+    ...(origin ? { origin } : {}),
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(subagentMode ? { subagentMode } : {}),
+    ...(subagentLabel ? { subagentLabel } : {}),
+    ...(subagentName ? { subagentName } : {}),
+    ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
+    ...(subagentTiming ? { subagentTiming } : {}),
+    ...(subagentChildren ? { subagentChildren } : {}),
+    capabilities: LEGACY_ACP_CAPABILITIES,
+  };
+}
+
+export function convertLegacyDshSessionSummary(
+  raw: unknown,
+  archivedIds: ReadonlySet<string>,
+  pinnedIds: ReadonlySet<string>,
+  workspaceIdBySessionId?: ReadonlyMap<string, string>,
+  workspaceIdByPath?: ReadonlyMap<string, string>,
+): HostSessionSummary | undefined {
+  if (!isRecord(raw)) return undefined;
+  const sessionId = strTrim(raw, "sessionId") ?? strTrim(raw, "id");
+  if (!sessionId) return undefined;
+
+  const proj = isRecord(raw.projections) ? raw.projections : undefined;
+  const values =
+    proj && isRecord(proj.values) ? proj.values : undefined;
+  const listMeta =
+    values && isRecord(values.sessionListMetadata)
+      ? values.sessionListMetadata
+      : undefined;
+
+  const cwd =
+    strTrim(raw, "cwd") ??
+    strTrim(raw, "workingDirectory") ??
+    (values ? strTrim(values, "cwd") ?? strTrim(values, "workingDirectory") : undefined) ??
+    "";
+  const workspaceId =
+    strTrim(raw, "workspaceId") ??
+    (values ? strTrim(values, "workspaceId") : undefined) ??
+    (listMeta ? strTrim(listMeta, "workspaceId") : undefined) ??
+    workspaceIdBySessionId?.get(sessionId) ??
+    (cwd ? workspaceIdByPath?.get(cwd) : undefined);
+  const title =
+    strTrim(raw, "title") ??
+    (values ? strTrim(values, "title") ?? strTrim(values, "sessionTitle") : undefined) ??
+    (listMeta ? strTrim(listMeta, "title") : undefined);
+  const archived = raw.archived === true || archivedIds.has(sessionId);
+  const archivedAtMs =
+    finiteNum(raw, "archivedAtMs") ??
+    (values ? finiteNum(values, "archivedAtMs") : undefined) ??
+    (listMeta ? finiteNum(listMeta, "archivedAtMs") : undefined);
+  const pinned =
+    typeof raw.pinned === "boolean"
+      ? raw.pinned
+      : pinnedIds.has(sessionId)
+        ? true
+        : undefined;
+  const blank =
+    typeof raw.blank === "boolean"
+      ? raw.blank
+      : typeof listMeta?.blank === "boolean"
+        ? listMeta.blank
+        : typeof values?.blank === "boolean"
+          ? values.blank
+          : undefined;
+  const agentAvailable =
+    typeof raw.agentAvailable === "boolean" ? raw.agentAvailable : undefined;
+  const agentPreset =
+    strTrim(raw, "agentPreset") ??
+    (values ? strTrim(values, "agentPreset") : undefined);
+  const isWorktree =
+    typeof raw.isWorktree === "boolean"
+      ? raw.isWorktree
+      : typeof values?.isWorktree === "boolean"
+        ? values.isWorktree
+        : undefined;
+  const mainRepoRoot =
+    strTrim(raw, "mainRepoRoot") ??
+    (values ? strTrim(values, "mainRepoRoot") ?? strTrim(values, "repoRoot") : undefined);
+  const branch =
+    strTrim(raw, "branch") ??
+    (values ? strTrim(values, "gitBranch") ?? strTrim(values, "branch") : undefined);
+  const createdAtMs =
+    finiteNum(raw, "createdAtMs") ?? finiteNum(raw, "createdAt");
+  const lastActivityMs =
+    finiteNum(raw, "lastActivityMs") ?? finiteNum(raw, "updatedAt");
+  const asOfSeq = proj ? nonNegInt(proj.asOfSeq) : undefined;
+  const queuedCount =
+    nonNegInt(raw.queuedCount) ??
+    (values ? nonNegInt(values.queuedCount) : undefined) ??
+    (listMeta ? nonNegInt(listMeta.queuedCount) : undefined);
+
+  const modelSel =
+    values && isRecord(values.modelSelection)
+      ? values.modelSelection
+      : undefined;
+  const activeSel =
+    modelSel && isRecord(modelSel.next)
+      ? modelSel.next
+      : modelSel && isRecord(modelSel.lastUsed)
+        ? modelSel.lastUsed
+        : modelSel;
+  const provider =
+    strTrim(raw, "provider") ??
+    (activeSel ? strTrim(activeSel, "provider") : undefined);
+  const model =
+    strTrim(raw, "model") ??
+    (activeSel ? strTrim(activeSel, "model") : undefined);
+  const effort =
+    strTrim(raw, "effort") ??
+    (activeSel
+      ? strTrim(activeSel, "reasoningEffort") ?? strTrim(activeSel, "effort")
+      : undefined);
+
+  const permObj =
+    values && isRecord(values.permissions) ? values.permissions : undefined;
+  const permissionMode =
+    mapDshPresetToPermissionMode(strTrim(raw, "permissionPreset")) ??
+    mapDshPresetToPermissionMode(
+      permObj ? strTrim(permObj, "currentValue") : undefined,
+    ) ??
+    (values && isRecord(values.plan) && values.plan.active === true
+      ? "plan"
+      : undefined);
+
+  const subagentRec =
+    values && isRecord(values.subagent) ? values.subagent : undefined;
+  const parentSessionId =
+    strTrim(raw, "parentSessionId") ??
+    (subagentRec ? strTrim(subagentRec, "parentSessionId") : undefined);
+  const origin =
+    raw.origin === "subagent" || parentSessionId ? "subagent" : undefined;
+  const subagentMode =
+    parseSubagentMode(raw.subagentMode) ??
+    (subagentRec ? parseSubagentMode(subagentRec.mode) : undefined);
+  const subagentLabel =
+    strTrim(raw, "subagentLabel") ??
+    (subagentRec ? strTrim(subagentRec, "label") : undefined);
+  const subagentName =
+    strTrim(raw, "subagentName") ??
+    (subagentRec ? strTrim(subagentRec, "name") : undefined);
+
+  const state: HostSessionSummary["state"] = archived
+    ? "archived"
+    : raw.running === true
+      ? "running"
+      : "idle";
+
+  return {
+    sessionId,
+    engineId: "dsh",
+    engineDisplayName: "Metis 内置运行时",
+    protocol: "dsh",
+    cwd,
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(title ? { title } : {}),
+    state,
+    archived,
+    ...(archivedAtMs !== undefined ? { archivedAtMs } : {}),
+    ...(pinned !== undefined ? { pinned } : {}),
+    ...(blank !== undefined ? { blank } : {}),
+    ...(agentAvailable !== undefined ? { agentAvailable } : {}),
+    ...(agentPreset ? { agentPreset } : {}),
+    ...(isWorktree !== undefined ? { isWorktree } : {}),
+    ...(mainRepoRoot ? { mainRepoRoot } : {}),
+    ...(branch ? { branch } : {}),
+    ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+    ...(lastActivityMs !== undefined ? { lastActivityMs } : {}),
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
+    ...(asOfSeq !== undefined ? { lastSeq: asOfSeq, asOfSeq } : {}),
+    ...(queuedCount !== undefined ? { queuedCount } : {}),
+    ...(origin ? { origin } : {}),
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(subagentMode ? { subagentMode } : {}),
+    ...(subagentLabel ? { subagentLabel } : {}),
+    ...(subagentName ? { subagentName } : {}),
+    capabilities: LEGACY_DSH_CAPABILITIES,
+  };
+}
+
+function normalizeLegacyAcpAttachments(
+  raw: unknown,
+): MetisMessageAttachment[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: MetisMessageAttachment[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const type =
+      item.type === "image" || item.type === "file" ? item.type : "image";
+    const attachmentId = strTrim(item, "attachmentId");
+    const mediaType = strTrim(item, "mediaType") ?? strTrim(item, "mimeType");
+    const name = strTrim(item, "name");
+    const bytes = finiteNum(item, "bytes");
+    const width = finiteNum(item, "width");
+    const height = finiteNum(item, "height");
+    const data =
+      typeof item.data === "string" && item.data.length > 0
+        ? item.data
+        : undefined;
+    out.push({
+      type,
+      ...(attachmentId ? { attachmentId } : {}),
+      ...(mediaType ? { mediaType } : {}),
+      ...(name ? { name } : {}),
+      ...(bytes !== undefined ? { bytes } : {}),
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
+      ...(data ? { data } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function mapLegacyToolStatus(raw: unknown): "running" | "done" | "error" {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (s === "completed" || s === "done" || s === "success") return "done";
+  if (s === "failed" || s === "error" || s === "cancelled") return "error";
+  return "running";
+}
+
+interface LegacyAcpEventContext {
+  readonly driverId?: string;
+  readonly origin?: "user" | "subagent";
+  readonly parentSessionId?: string;
+  readonly rawEngine?: Record<string, unknown>;
+  seenMessage: boolean;
+}
+
+function extractLegacyConfigOptionFields(rawOptions: unknown): {
+  readonly model?: string;
+  readonly effort?: string;
+  readonly permissionMode?: HostPermissionMode;
+} {
+  if (!Array.isArray(rawOptions)) return {};
+  let model: string | undefined;
+  let effort: string | undefined;
+  let permissionMode: HostPermissionMode | undefined;
+  for (const item of rawOptions) {
+    if (!isRecord(item)) continue;
+    const id = strTrim(item, "id")?.toLowerCase() ?? "";
+    const category = strTrim(item, "category")?.toLowerCase() ?? "";
+    const value = strTrim(item, "currentValue") ?? strTrim(item, "value");
+    if (!value) continue;
+    if (id === "model" || category === "model") {
+      model = value;
+    } else if (
+      id === "thought_level" ||
+      id === "thoughtlevel" ||
+      id === "reasoning_effort" ||
+      id === "thinking_level" ||
+      id === "effort" ||
+      id === "variant" ||
+      category.includes("thought") ||
+      category.includes("reason") ||
+      category.includes("think") ||
+      category.includes("effort")
+    ) {
+      effort = value;
+    } else if (
+      id === "mode" ||
+      id === "permission_mode" ||
+      id === "approval_mode" ||
+      category === "mode"
+    ) {
+      const parsed = parseHostPermissionMode(value);
+      if (parsed) permissionMode = parsed;
+    }
+  }
+  return {
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
+  };
+}
+
+function convertLegacyAcpEventEnvelope(
+  sessionId: string,
+  eventCtx: LegacyAcpEventContext,
+  envelope: unknown,
+  fallbackSeq: number,
+): MetisSessionEvent | undefined {
+  const { driverId } = eventCtx;
+  if (!isRecord(envelope)) return undefined;
+  const seq = nonNegInt(envelope.seq) ?? fallbackSeq;
+  const timestampMs =
+    finiteNum(envelope, "timestampMs") ??
+    finiteNum(envelope, "timestamp") ??
+    0;
+  const ev = isRecord(envelope.event) ? envelope.event : envelope;
+  const kind = strTrim(ev, "kind");
+  if (!kind) return undefined;
+
+  const base: MetisSessionEventBase = {
+    seq,
+    sessionId,
+    protocol: "acp",
+    timestampMs,
+  };
+
+  switch (kind) {
+    case "user_message": {
+      if (typeof ev.text !== "string") return undefined;
+      const id = strTrim(ev, "id") ?? strTrim(ev, "messageId");
+      const mode = parseHostPromptDeliveryMode(ev.mode);
+      const attachments = normalizeLegacyAcpAttachments(ev.attachments);
+      eventCtx.seenMessage = true;
+      return {
+        ...base,
+        kind: "user_message",
+        ...(id ? { id } : {}),
+        text: ev.text,
+        ...(attachments ? { attachments } : {}),
+        ...(mode ? { mode } : {}),
+      };
+    }
+    case "message_delta":
+    case "message_chunk": {
+      const messageId = strTrim(ev, "messageId") ?? strTrim(ev, "id");
+      if (ev.role === "user") {
+        const text = typeof ev.text === "string" ? ev.text : "";
+        const attachments = normalizeLegacyAcpAttachments(ev.attachments);
+        if (typeof ev.text !== "string" && !attachments?.length) {
+          return undefined;
+        }
+        eventCtx.seenMessage = true;
+        return {
+          ...base,
+          kind: "user_message",
+          ...(messageId ? { id: messageId } : {}),
+          text,
+          ...(attachments ? { attachments } : {}),
+        };
+      }
+      if (typeof ev.text !== "string") return undefined;
+      eventCtx.seenMessage = true;
+      return {
+        ...base,
+        kind: "assistant_delta",
+        ...(messageId ? { messageId } : {}),
+        text: ev.text,
+      };
+    }
+    case "assistant_delta": {
+      if (typeof ev.text !== "string") return undefined;
+      const messageId = strTrim(ev, "messageId") ?? strTrim(ev, "id");
+      eventCtx.seenMessage = true;
+      return {
+        ...base,
+        kind: "assistant_delta",
+        ...(messageId ? { messageId } : {}),
+        text: ev.text,
+      };
+    }
+    case "assistant_message": {
+      if (typeof ev.text !== "string") return undefined;
+      const id = strTrim(ev, "id") ?? strTrim(ev, "messageId");
+      const thinking =
+        typeof ev.thinking === "string" ? ev.thinking : undefined;
+      eventCtx.seenMessage = true;
+      return {
+        ...base,
+        kind: "assistant_message",
+        ...(id ? { id } : {}),
+        text: ev.text,
+        ...(thinking !== undefined ? { thinking } : {}),
+      };
+    }
+    case "thought_delta":
+    case "thought_chunk":
+    case "thinking_delta": {
+      if (typeof ev.text !== "string") return undefined;
+      const messageId = strTrim(ev, "messageId") ?? strTrim(ev, "id");
+      return {
+        ...base,
+        kind: "thinking_delta",
+        ...(messageId ? { messageId } : {}),
+        text: ev.text,
+      };
+    }
+    case "tool_call":
+    case "tool_call_update": {
+      const tool = isRecord(ev.tool) ? ev.tool : ev;
+      const callId =
+        strTrim(tool, "toolCallId") ??
+        strTrim(tool, "callId") ??
+        strTrim(ev, "callId") ??
+        `tool-${seq}`;
+      const name =
+        strTrim(tool, "name") ??
+        strTrim(tool, "kind") ??
+        strTrim(tool, "title") ??
+        strTrim(ev, "name") ??
+        "tool";
+      const toolKind = strTrim(tool, "kind") ?? strTrim(ev, "toolKind");
+      const summary = strTrim(tool, "title") ?? strTrim(ev, "summary");
+      const status = mapLegacyToolStatus(tool.status ?? ev.status);
+      const rawInput = tool.rawInput !== undefined ? tool.rawInput : ev.rawInput;
+      const rawOutput =
+        tool.rawOutput !== undefined ? tool.rawOutput : ev.rawOutput;
+      const durationMs =
+        finiteNum(tool, "durationMs") ?? finiteNum(ev, "durationMs");
+      const exitCode = finiteNum(tool, "exitCode") ?? finiteNum(ev, "exitCode");
+      const isSubagent =
+        tool.isSubagentTool === true || ev.isSubagent === true
+          ? true
+          : undefined;
+      const childSessionId =
+        strTrim(tool, "originChildDriverSessionId") ??
+        strTrim(ev, "childSessionId");
+      return {
+        ...base,
+        kind: "tool_call",
+        callId,
+        name,
+        ...(toolKind ? { toolKind } : {}),
+        ...(summary ? { summary } : {}),
+        status,
+        ...(rawInput !== undefined ? { rawInput } : {}),
+        ...(rawOutput !== undefined ? { rawOutput } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(isSubagent !== undefined ? { isSubagent } : {}),
+        ...(childSessionId ? { childSessionId } : {}),
+      };
+    }
+    case "permission_request": {
+      const requestId =
+        strTrim(ev, "requestId") ?? strTrim(ev, "id") ?? `perm-${seq}`;
+      const toolName = strTrim(ev, "toolName") ?? strTrim(ev, "toolKind");
+      const title = strTrim(ev, "title");
+      const command = typeof ev.command === "string" ? ev.command : undefined;
+      const options = normalizePermissionOptions(ev.options);
+      return {
+        ...base,
+        kind: "permission_request",
+        requestId,
+        ...(toolName ? { toolName } : {}),
+        ...(title ? { title } : {}),
+        ...(command !== undefined ? { command } : {}),
+        ...(options ? { options } : {}),
+      };
+    }
+    case "permission_resolved": {
+      const requestId =
+        strTrim(ev, "requestId") ?? strTrim(ev, "id") ?? `perm-${seq}`;
+      const decision =
+        strTrim(ev, "decision") ?? strTrim(ev, "outcome") ?? "resolved";
+      const note = typeof ev.note === "string" ? ev.note : undefined;
+      return {
+        ...base,
+        kind: "permission_resolved",
+        requestId,
+        decision,
+        ...(note !== undefined ? { note } : {}),
+      };
+    }
+    case "available_commands": {
+      return {
+        ...base,
+        kind: "available_commands",
+        commands: normalizeLegacyAcpCommands(ev.commands) ?? [],
+      };
+    }
+    case "state_change":
+    case "config_options":
+    case "config_update":
+    case "session_info":
+    case "session_info_update": {
+      const fromOptions = extractLegacyConfigOptionFields(
+        ev.options ?? ev.configOptions,
+      );
+      const state = parseHostSessionState(ev.state);
+      const permissionMode =
+        parseHostPermissionMode(ev.permissionMode) ??
+        fromOptions.permissionMode;
+      const model = strTrim(ev, "model") ?? fromOptions.model;
+      const effort =
+        strTrim(ev, "effort") ??
+        strTrim(ev, "reasoningEffort") ??
+        strTrim(ev, "thoughtLevel") ??
+        fromOptions.effort;
+      const title = strTrim(ev, "title");
+      return {
+        ...base,
+        kind: "state_change",
+        ...(state ? { state } : {}),
+        ...(permissionMode ? { permissionMode } : {}),
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        ...(title ? { title } : {}),
+      };
+    }
+    case "state_update": {
+      const stopReason = strTrim(ev, "stopReason");
+      const errorText = isRecord(ev.error)
+        ? strTrim(ev.error, "message")
+        : typeof ev.error === "string"
+          ? strTrim(ev, "error")
+          : undefined;
+      if (ev.state === "idle" && (stopReason || errorText)) {
+        return {
+          ...base,
+          kind: "turn_complete",
+          ...(stopReason ? { stopReason } : {}),
+          ...(errorText ? { error: errorText } : {}),
+        };
+      }
+      return {
+        ...base,
+        kind: "state_change",
+        state: mapAcpStateToHostState(strTrim(ev, "state"), false, false),
+      };
+    }
+    case "usage": {
+      const usage = isRecord(ev.usage) ? ev.usage : ev;
+      const normalizedUsage = normalizeUsageSummary(usage);
+      const tokPerSec =
+        finiteNum(usage, "tokPerSec") ??
+        finiteNum(usage, "estimatedTokPerSec") ??
+        finiteNum(ev, "tokPerSec");
+      const ttftMs = finiteNum(usage, "ttftMs") ?? finiteNum(ev, "ttftMs");
+      const llmMs = finiteNum(usage, "llmMs") ?? finiteNum(ev, "llmMs");
+      const toolMs =
+        finiteNum(usage, "toolMs") ??
+        finiteNum(usage, "toolDurationMs") ??
+        finiteNum(ev, "toolMs") ??
+        finiteNum(ev, "toolDurationMs");
+      const durationMs =
+        finiteNum(usage, "durationMs") ??
+        finiteNum(usage, "totalMs") ??
+        finiteNum(ev, "durationMs");
+      const stopReason = strTrim(usage, "stopReason") ?? strTrim(ev, "stopReason");
+      return {
+        ...base,
+        kind: "usage",
+        ...(normalizedUsage ?? {}),
+        ...(tokPerSec !== undefined ? { tokPerSec } : {}),
+        ...(ttftMs !== undefined ? { ttftMs } : {}),
+        ...(llmMs !== undefined ? { llmMs } : {}),
+        ...(toolMs !== undefined ? { toolMs } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(stopReason ? { stopReason } : {}),
+      };
+    }
+    case "turn_complete": {
+      const stopReason = strTrim(ev, "stopReason");
+      const error = isRecord(ev.error)
+        ? strTrim(ev.error, "message")
+        : typeof ev.error === "string"
+          ? ev.error
+          : undefined;
+      return {
+        ...base,
+        kind: "turn_complete",
+        ...(stopReason ? { stopReason } : {}),
+        ...(error !== undefined ? { error } : {}),
+      };
+    }
+    case "subagent": {
+      const rawChildId = strTrim(ev, "childSessionId");
+      const payloadRec = isRecord(ev.payload) ? ev.payload : undefined;
+      const explicitMetisId =
+        strTrim(ev, "childMetisSessionId") ??
+        (payloadRec ? strTrim(payloadRec, "childMetisSessionId") : undefined);
+      if (!explicitMetisId && !rawChildId) return undefined;
+      const childSessionId =
+        explicitMetisId ??
+        (driverId && rawChildId && !rawChildId.startsWith("acp-")
+          ? `acp-${driverId}-sub-${rawChildId}`
+          : rawChildId!);
+      const driverChildSessionId =
+        rawChildId && rawChildId !== childSessionId ? rawChildId : undefined;
+      const title = strTrim(ev, "title");
+      const description = strTrim(ev, "description");
+      const cwd = strTrim(ev, "cwd");
+      const rawState = strTrim(ev, "state");
+      const state = rawState
+        ? (parseHostSessionState(rawState) ??
+          mapAcpStateToHostState(rawState, false, false))
+        : undefined;
+      const subagentMode = parseSubagentMode(
+        ev.subagentMode ?? payloadRec?.subagentMode ?? payloadRec?.mode,
+      );
+      const stopReason = strTrim(ev, "stopReason");
+      const errorMessage = strTrim(ev, "errorMessage");
+      const canCancel =
+        typeof ev.canCancel === "boolean" ? ev.canCancel : undefined;
+      const source = strTrim(ev, "source");
+      const model = strTrim(ev, "model");
+      const effort = strTrim(ev, "effort");
+      const usage = normalizeUsageSummary(ev.usage);
+      return {
+        ...base,
+        kind: "subagent",
+        childSessionId,
+        ...(driverChildSessionId ? { driverChildSessionId } : {}),
+        ...(title ? { title } : {}),
+        ...(description ? { description } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(state ? { state } : {}),
+        ...(subagentMode ? { subagentMode } : {}),
+        ...(stopReason ? { stopReason } : {}),
+        ...(errorMessage ? { errorMessage } : {}),
+        ...(canCancel !== undefined ? { canCancel } : {}),
+        ...(source ? { source } : {}),
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        ...(usage ? { usage } : {}),
+        ...(ev.payload !== undefined ? { payload: ev.payload } : {}),
+      };
+    }
+    case "session_message": {
+      const text = typeof ev.text === "string" ? ev.text : "";
+      const attachments = normalizeLegacyAcpAttachments(ev.attachments);
+      if (!text && !attachments?.length) return undefined;
+      const messageId = strTrim(ev, "messageId") ?? strTrim(ev, "id");
+      const senderSessionId = strTrim(ev, "senderSessionId");
+      const isChunk = ev.isChunk === true;
+      const rawRole = strTrim(ev, "role");
+      const senderMatchesParent = Boolean(
+        senderSessionId &&
+          eventCtx.parentSessionId &&
+          (senderSessionId === eventCtx.parentSessionId ||
+            eventCtx.parentSessionId.endsWith(senderSessionId)),
+      );
+      const effectiveRole: "delegated_task" | "child_reply" | "system" =
+        rawRole === "delegated_task" ||
+        rawRole === "child_reply" ||
+        rawRole === "system"
+          ? rawRole
+          : eventCtx.origin === "subagent" && !eventCtx.seenMessage
+            ? "delegated_task"
+            : senderMatchesParent
+              ? "delegated_task"
+              : eventCtx.origin === "subagent"
+                ? "child_reply"
+                : "system";
+      eventCtx.seenMessage = true;
+
+      if (effectiveRole === "system") {
+        return {
+          ...base,
+          kind: "system_notice",
+          ...(messageId ? { id: messageId } : {}),
+          label: "system",
+          detail: text,
+          subagentRole: "system",
+          ...(isChunk ? { isChunk: true } : {}),
+          ...(senderSessionId ? { senderSessionId } : {}),
+        };
+      }
+      if (effectiveRole === "delegated_task") {
+        return {
+          ...base,
+          kind: "user_message",
+          ...(messageId ? { id: messageId } : {}),
+          text,
+          ...(attachments ? { attachments } : {}),
+          subagentRole: "delegated_task",
+          ...(isChunk ? { isChunk: true } : {}),
+          ...(senderSessionId ? { senderSessionId } : {}),
+        };
+      }
+      if (isChunk) {
+        return {
+          ...base,
+          kind: "assistant_delta",
+          ...(messageId ? { messageId } : {}),
+          text,
+          subagentRole: "child_reply",
+          ...(senderSessionId ? { senderSessionId } : {}),
+        };
+      }
+      return {
+        ...base,
+        kind: "assistant_message",
+        ...(messageId ? { id: messageId } : {}),
+        text,
+        subagentRole: "child_reply",
+        ...(senderSessionId ? { senderSessionId } : {}),
+      };
+    }
+    case "system_notice": {
+      const label = strTrim(ev, "label") ?? "system";
+      const detail = typeof ev.detail === "string" ? ev.detail : "";
+      const form = strTrim(ev, "form");
+      return {
+        ...base,
+        kind: "system_notice",
+        label,
+        detail,
+        ...(form ? { form } : {}),
+      };
+    }
+    case "ineligible_detected": {
+      const detail = strTrim(ev, "reason") ?? "Engine account ineligible";
+      return {
+        ...base,
+        kind: "system_notice",
+        label: "ineligible",
+        detail,
+      };
+    }
+    case "quota_update": {
+      const resolvedDriver =
+        driverId ??
+        strTrim(ev, "driverId") ??
+        strTrim(ev, "engineId")?.replace(/^acp:/u, "").trim();
+      if (!resolvedDriver) return undefined;
+      const rawQuota = isRecord(ev.quota)
+        ? ev.quota
+        : Array.isArray(ev.pools)
+          ? ev
+          : null;
+      const quota = convertLegacyAcpQuotaSnapshot(
+        resolvedDriver,
+        rawQuota,
+        eventCtx.rawEngine,
+      );
+      if (!quota) return undefined;
+      return {
+        ...base,
+        kind: "quota_update",
+        quota,
+      };
+    }
+    default:
+      return undefined;
+  }
+}
+
+export function convertLegacyAcpSessionEventsResponse(
+  sessionId: string,
+  raw: unknown,
+  sinceSeq?: number,
+  limit?: number,
+): HostSessionEventsResponse {
+  if (!isRecord(raw)) {
+    return {
+      sessionId,
+      protocol: "acp",
+      events: [],
+      lastSeq: nonNegInt(sinceSeq) ?? 0,
+      hasMore: false,
+    };
+  }
+  const rawSession = isRecord(raw.session) ? raw.session : undefined;
+  const driverId = rawSession ? strTrim(rawSession, "driverId") : undefined;
+  const session = rawSession
+    ? convertLegacyAcpSessionSummary(rawSession)
+    : undefined;
+  const resetRequired = raw.resetRequired === true;
+  const effectiveSince = nonNegInt(sinceSeq) ?? 0;
+
+  const eventCtx: LegacyAcpEventContext = {
+    ...(driverId ? { driverId } : {}),
+    ...(session?.origin ? { origin: session.origin } : {}),
+    ...(session?.parentSessionId
+      ? { parentSessionId: session.parentSessionId }
+      : {}),
+    ...(isRecord(raw.engine) ? { rawEngine: raw.engine } : {}),
+    seenMessage: effectiveSince > 0 && !resetRequired,
+  };
+
+  const events: MetisSessionEvent[] = [];
+  let prevSeq = 0;
+  if (Array.isArray(raw.events)) {
+    for (const item of raw.events) {
+      const converted = convertLegacyAcpEventEnvelope(
+        sessionId,
+        eventCtx,
+        item,
+        prevSeq + 1,
+      );
+      if (!converted) continue;
+      events.push(converted);
+      if (converted.seq > prevSeq) prevSeq = converted.seq;
+    }
+  }
+  const filtered =
+    effectiveSince > 0 && !resetRequired
+      ? events.filter((e) => e.seq > effectiveSince)
+      : events;
+  const effectiveLimit =
+    limit !== undefined && Number.isInteger(limit) && limit > 0
+      ? limit
+      : undefined;
+  const sliced =
+    effectiveLimit !== undefined && filtered.length > effectiveLimit
+      ? filtered.slice(0, effectiveLimit)
+      : filtered;
+  const hasMore =
+    effectiveLimit !== undefined && filtered.length > effectiveLimit;
+  const sessionLastSeq = Math.max(session?.lastSeq ?? 0, prevSeq);
+  const lastSeq = hasMore
+    ? sliced[sliced.length - 1]!.seq
+    : resetRequired || session?.lastSeq !== undefined || prevSeq > 0
+      ? sessionLastSeq
+      : effectiveSince;
+
+  let engine: HostSessionEventsEngineSummary | undefined;
+  if (isRecord(raw.engine)) {
+    const rawId = strTrim(raw.engine, "engineId") ?? strTrim(raw.engine, "id") ?? driverId;
+    if (rawId) {
+      const engineId = rawId.startsWith("acp:") ? rawId : `acp:${rawId}`;
+      const displayName = strTrim(raw.engine, "displayName");
+      const rawTier = isRecord(raw.engine.tier) ? raw.engine.tier : undefined;
+      const tierId = rawTier ? strTrim(rawTier, "id") : undefined;
+      const tierName = rawTier ? strTrim(rawTier, "name") : undefined;
+      const upgradeUri = rawTier ? safeHttpsUrl(rawTier.upgradeUri) : undefined;
+      const tier =
+        tierId && tierName
+          ? {
+              id: tierId,
+              name: tierName,
+              ...(upgradeUri ? { upgradeUri } : {}),
+            }
+          : undefined;
+      const quota = isRecord(raw.engine.quota)
+        ? convertLegacyAcpQuotaSnapshot(
+            rawId.replace(/^acp:/u, ""),
+            raw.engine.quota,
+            raw.engine,
+          )
+        : undefined;
+      const quotaCooldownUntilMs = finiteNum(
+        raw.engine,
+        "quotaCooldownUntilMs",
+      );
+      engine = {
+        engineId,
+        ...(displayName ? { displayName } : {}),
+        protocol: "acp",
+        ...(tier ? { tier } : {}),
+        ...(quota ? { quota } : {}),
+        ...(quotaCooldownUntilMs !== undefined ? { quotaCooldownUntilMs } : {}),
+      };
+    }
+  }
+
+  return {
+    sessionId,
+    protocol: "acp",
+    events: sliced,
+    lastSeq,
+    hasMore,
+    ...(resetRequired ? { truncated: true } : {}),
+    ...(session?.state ? { state: session.state } : {}),
+    ...(session?.permissionMode
+      ? { permissionMode: session.permissionMode }
+      : {}),
+    ...(session?.model ? { model: session.model } : {}),
+    ...(session?.effort ? { effort: session.effort } : {}),
+    ...(session?.title ? { title: session.title } : {}),
+    ...(session?.availableCommands
+      ? { availableCommands: session.availableCommands }
+      : {}),
+    ...(session?.pendingPermissions
+      ? { pendingPermissions: session.pendingPermissions }
+      : {}),
+    ...(session?.configOptions ? { configOptions: session.configOptions } : {}),
+    ...(session?.usage ? { usage: session.usage } : {}),
+    ...(session?.lastTelemetry ? { lastTelemetry: session.lastTelemetry } : {}),
+    ...(session?.subagentChildren
+      ? { subagentChildren: session.subagentChildren }
+      : {}),
+    ...(session?.subagentTiming
+      ? { subagentTiming: session.subagentTiming }
+      : {}),
+    ...(session?.subagentLabel ? { subagentLabel: session.subagentLabel } : {}),
+    ...(session?.subagentName ? { subagentName: session.subagentName } : {}),
+    ...(session?.subagentCanCancel !== undefined
+      ? { subagentCanCancel: session.subagentCanCancel }
+      : {}),
+    ...(session ? { session } : {}),
+    ...(engine ? { engine } : {}),
+  };
+}

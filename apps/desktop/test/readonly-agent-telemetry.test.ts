@@ -508,7 +508,7 @@ test("ACP normalizeAcpSessionSummary and poller hydrate subagent model, effort, 
   assert.equal(summary.telemetry.llmMs, 10_000);
   assert.equal(summary.telemetry.toolMs, 1_500);
 
-  // Poller live update via config_options + usage + session summary
+  // Poller live update via unified runtime.sessionEvents (state_change + usage + lastTelemetry)
   const child = makeSession("acp-claude-sub-1", {
     origin: "subagent",
     parentSessionId: "acp-claude-parent-1",
@@ -518,49 +518,44 @@ test("ACP normalizeAcpSessionSummary and poller hydrate subagent model, effort, 
   const state = makeSnapshot({ sessions: [child] });
   const poller = createAcpSessionPoller({
     api: {
-      acp: {
+      runtime: {
+        engines: async () => ({ ok: true, data: { engines: [] } }),
         sessionEvents: async () => ({
           ok: true,
           data: {
+            sessionId: "acp-claude-sub-1",
+            protocol: "acp",
+            lastSeq: 2,
+            hasMore: false,
+            state: "idle",
             events: [
               {
                 seq: 1,
-                timestamp: 1000,
-                event: {
-                  kind: "config_options",
-                  sessionId: "acp-claude-sub-1",
-                  options: [
-                    { id: "model", name: "Model", type: "select", currentValue: "claude-opus-4-6", options: [] },
-                    { id: "reasoning_effort", name: "Effort", type: "select", currentValue: "high", options: [] },
-                  ],
-                },
+                sessionId: "acp-claude-sub-1",
+                protocol: "acp",
+                timestampMs: 1000,
+                kind: "state_change",
+                model: "claude-opus-4-6",
+                effort: "high",
               },
               {
                 seq: 2,
-                timestamp: 2000,
-                event: {
-                  kind: "usage",
-                  sessionId: "acp-claude-sub-1",
-                  usage: {
-                    contextUsedTokens: 40_000,
-                    contextWindowTokens: 200_000,
-                    inputTokens: 4_000,
-                    cachedReadTokens: 36_000,
-                    outputTokens: 1_200,
-                  },
-                },
+                sessionId: "acp-claude-sub-1",
+                protocol: "acp",
+                timestampMs: 2000,
+                kind: "usage",
+                contextUsedTokens: 40_000,
+                contextWindowTokens: 200_000,
+                inputTokens: 4_000,
+                cacheReadTokens: 36_000,
+                outputTokens: 1_200,
               },
             ],
-            session: {
-              sessionId: "acp-claude-sub-1",
-              state: "idle",
-              lastSeq: 2,
-              lastTelemetry: {
-                estimatedTokPerSec: 65,
-                ttftMs: 500,
-                llmMs: 8_000,
-                toolDurationMs: 1_200,
-              },
+            lastTelemetry: {
+              tokPerSec: 65,
+              ttftMs: 500,
+              llmMs: 8_000,
+              toolMs: 1_200,
             },
           },
         }),

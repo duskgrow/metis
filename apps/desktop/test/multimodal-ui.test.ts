@@ -481,7 +481,7 @@ test("electron-stream reads imageLimits and reconciles image-only optimistic use
   );
 });
 
-test("electron-acp hydrates image-only user messages and mediaAttachments from ACP events", async () => {
+test("electron-acp hydrates image-only user messages and mediaAttachments from unified runtime.sessionEvents", async () => {
   const acpSession = makeSession({
     id: "acp-agy-1",
     provider: "acp:agy",
@@ -490,48 +490,37 @@ test("electron-acp hydrates image-only user messages and mediaAttachments from A
   const state = makeSnapshot([acpSession], {});
   const poller = createAcpSessionPoller({
     api: {
-      acp: {
-        enginesList: async () => ({ ok: true, data: {} }),
-        engineConnect: async () => ({ ok: true, data: {} }),
-        engineDisconnect: async () => ({ ok: true, data: {} }),
-        engineCustom: async () => ({ ok: true, data: {} }),
-        quota: async () => ({ ok: true, data: {} }),
-        sessionsList: async () => ({ ok: true, data: {} }),
-        sessionCreate: async () => ({ ok: true, data: {} }),
+      runtime: {
         sessionEvents: async () => ({
           ok: true,
           data: {
+            sessionId: "acp-agy-1",
+            engineId: "agy",
+            lastSeq: 1,
+            truncated: false,
             events: [
               {
                 seq: 1,
-                timestamp: 1_700_000_000_000,
-                event: {
-                  kind: "message_chunk",
-                  sessionId: "acp-agy-1",
-                  role: "user",
-                  text: "",
-                  attachments: [
-                    {
-                      type: "image",
-                      mediaType: "image/png",
-                      data: "iVBORw0KGgo=",
-                      name: "ui.png",
-                      bytes: 8,
-                    },
-                  ],
-                },
+                timestampMs: 1_700_000_000_000,
+                sessionId: "acp-agy-1",
+                kind: "user_message",
+                text: "",
+                attachments: [
+                  {
+                    type: "image",
+                    mediaType: "image/png",
+                    data: "iVBORw0KGgo=",
+                    name: "ui.png",
+                    bytes: 8,
+                  },
+                ],
               },
             ],
             session: { sessionId: "acp-agy-1", state: "idle", lastSeq: 1 },
           },
         }),
-        sessionPrompt: async () => ({ ok: true, data: {} }),
-        sessionConfig: async () => ({ ok: true, data: {} }),
-        sessionCancel: async () => ({ ok: true, data: {} }),
-        sessionPermission: async () => ({ ok: true, data: {} }),
-        sessionClose: async () => ({ ok: true, data: {} }),
       },
-    },
+    } as unknown as ElectronDesktopApi,
     state,
     emit: () => {},
   });
@@ -607,10 +596,9 @@ test("electron-bridge getSessionAttachment caches fetched dataUrl in memory", as
   assert.equal(rpcCalls, 1);
 });
 
-test("electron-session-actions sends DSH images/files, enforces subagent file guard, and sends ACP multimodal blocks", async () => {
+test("electron-session-actions sends DSH images/files, enforces subagent file guard, and sends ACP multimodal attachments via unified chat.send", async () => {
   const sendCalls: Array<Record<string, unknown>> = [];
   const uploadCalls: Array<Record<string, unknown>> = [];
-  const acpPromptCalls: Array<Record<string, unknown>> = [];
 
   const dshSession = makeSession({ id: "s-dsh" });
   const dshSubagent = makeSession({
@@ -651,24 +639,6 @@ test("electron-session-actions sends DSH images/files, enforces subagent file gu
           },
         };
       },
-    },
-    acp: {
-      enginesList: async () => ({ ok: true, data: {} }),
-      engineConnect: async () => ({ ok: true, data: {} }),
-      engineDisconnect: async () => ({ ok: true, data: {} }),
-      engineCustom: async () => ({ ok: true, data: {} }),
-      quota: async () => ({ ok: true, data: {} }),
-      sessionsList: async () => ({ ok: true, data: {} }),
-      sessionCreate: async () => ({ ok: true, data: {} }),
-      sessionEvents: async () => ({ ok: true, data: { events: [] } }),
-      sessionPrompt: async (req) => {
-        acpPromptCalls.push(req as unknown as Record<string, unknown>);
-        return { ok: true, data: { accepted: true } };
-      },
-      sessionConfig: async () => ({ ok: true, data: {} }),
-      sessionCancel: async () => ({ ok: true, data: {} }),
-      sessionPermission: async () => ({ ok: true, data: {} }),
-      sessionClose: async () => ({ ok: true, data: {} }),
     },
   };
 
@@ -748,26 +718,25 @@ test("electron-session-actions sends DSH images/files, enforces subagent file gu
   assert.equal(uploadCalls.length, 1);
   assert.equal(sendCalls.length, 1);
 
-  // 3. ACP image + text file sends blocks
+  // 3. ACP image + text file sends unified MetisPromptAttachment[] via chat.send
   await actions.sendMessage("acp-agy-2", "分析截图和文档", {
     attachments: [imgAtt, txtFileAtt],
   });
-  assert.equal(acpPromptCalls.length, 1);
-  assert.deepEqual(acpPromptCalls[0]!.blocks, [
-    { type: "text", text: "分析截图和文档" },
+  assert.equal(sendCalls.length, 2);
+  assert.equal(sendCalls[1]!.sessionId, "acp-agy-2");
+  assert.equal(sendCalls[1]!.text, "分析截图和文档");
+  assert.deepEqual(sendCalls[1]!.attachments, [
     {
       type: "image",
-      mimeType: "image/png",
+      mediaType: "image/png",
       data: "iVBORw0KGgo=",
       name: "mock.png",
     },
     {
-      type: "resource",
-      resource: {
-        uri: "file:///uploaded/notes.md",
-        mimeType: "text/markdown",
-        text: "# Title\nBody",
-      },
+      type: "file",
+      name: "notes.md",
+      mediaType: "text/markdown",
+      data: Buffer.from("# Title\nBody", "utf8").toString("base64"),
     },
   ]);
   assert.equal(
@@ -781,7 +750,7 @@ test("electron-session-actions sends DSH images/files, enforces subagent file gu
   });
   assert.equal(acpBinRes?.ok, false);
   assert.ok(acpBinRes?.error?.includes("当前 ACP 引擎仅支持上传图片或文本文件"));
-  assert.equal(acpPromptCalls.length, 1);
+  assert.equal(sendCalls.length, 2);
 
   // 5. Draft DSH session materializes first, then uploads file with real sessionId and sends multimodal parts
   const draftSession = makeSession({
@@ -1225,53 +1194,42 @@ test("ACP out-of-line attachmentId hydrates without inline data and lazy-fetches
   const state = makeSnapshot([acpSession], {});
   const poller = createAcpSessionPoller({
     api: {
-      acp: {
-        enginesList: async () => ({ ok: true, data: {} }),
-        engineConnect: async () => ({ ok: true, data: {} }),
-        engineDisconnect: async () => ({ ok: true, data: {} }),
-        engineCustom: async () => ({ ok: true, data: {} }),
-        quota: async () => ({ ok: true, data: {} }),
-        sessionsList: async () => ({ ok: true, data: {} }),
-        sessionCreate: async () => ({ ok: true, data: {} }),
+      runtime: {
         sessionEvents: async () => ({
           ok: true,
           data: {
+            sessionId: "acp-agy-ool",
+            engineId: "agy",
+            lastSeq: 1,
+            truncated: false,
             events: [
               {
                 seq: 1,
-                timestamp: 1_700_000_000_000,
-                event: {
-                  kind: "message_chunk",
-                  sessionId: "acp-agy-ool",
-                  role: "user",
-                  text: "看这张图",
-                  attachments: [
-                    {
-                      type: "image",
-                      attachmentId: "acp-att-99",
-                      mediaType: "image/png",
-                      bytes: 2048,
-                      name: "out-of-line.png",
-                    },
-                    {
-                      type: "image",
-                      mediaType: "image/svg+xml",
-                      data: "data:image/svg+xml;base64,PHN2Zz4=",
-                    },
-                  ],
-                },
+                timestampMs: 1_700_000_000_000,
+                sessionId: "acp-agy-ool",
+                kind: "user_message",
+                text: "看这张图",
+                attachments: [
+                  {
+                    type: "image",
+                    attachmentId: "acp-att-99",
+                    mediaType: "image/png",
+                    bytes: 2048,
+                    name: "out-of-line.png",
+                  },
+                  {
+                    type: "image",
+                    mediaType: "image/svg+xml",
+                    data: "data:image/svg+xml;base64,PHN2Zz4=",
+                  },
+                ],
               },
             ],
             session: { sessionId: "acp-agy-ool", state: "idle", lastSeq: 1 },
           },
         }),
-        sessionPrompt: async () => ({ ok: true, data: {} }),
-        sessionConfig: async () => ({ ok: true, data: {} }),
-        sessionCancel: async () => ({ ok: true, data: {} }),
-        sessionPermission: async () => ({ ok: true, data: {} }),
-        sessionClose: async () => ({ ok: true, data: {} }),
       },
-    },
+    } as unknown as ElectronDesktopApi,
     state,
     emit: () => {},
   });
@@ -1361,7 +1319,7 @@ test("sendMessage returns { ok: false, error } on all failure paths and rolls ba
     bytes: 8,
   };
 
-  // 1. Existing ACP sessionPrompt failure rolls back optimistic bubble and returns { ok: false }
+  // 1. Existing ACP chat.send failure rolls back optimistic bubble and returns { ok: false }
   const acpExisting = makeSession({
     id: "acp-agy-fail",
     provider: "acp:agy",
@@ -1370,22 +1328,13 @@ test("sendMessage returns { ok: false, error } on all failure paths and rolls ba
   const acpState = makeSnapshot([acpExisting], { "acp-agy-fail": [] });
   const acpActions = createElectronSessionActions({
     api: {
-      acp: {
-        enginesList: async () => ({ ok: true, data: {} }),
-        engineConnect: async () => ({ ok: true, data: {} }),
-        engineDisconnect: async () => ({ ok: true, data: {} }),
-        engineCustom: async () => ({ ok: true, data: {} }),
-        quota: async () => ({ ok: true, data: {} }),
-        sessionsList: async () => ({ ok: true, data: {} }),
-        sessionCreate: async () => ({ ok: false, error: "create failed" }),
-        sessionEvents: async () => ({ ok: true, data: { events: [] } }),
-        sessionPrompt: async () => ({ ok: false, error: "prompt rejected" }),
-        sessionConfig: async () => ({ ok: true, data: {} }),
-        sessionCancel: async () => ({ ok: true, data: {} }),
-        sessionPermission: async () => ({ ok: true, data: {} }),
-        sessionClose: async () => ({ ok: true, data: {} }),
+      sessions: {
+        create: async () => ({ ok: false, error: "create failed" }),
       },
-    },
+      chat: {
+        send: async () => ({ ok: false, error: "prompt rejected" }),
+      },
+    } as unknown as ElectronDesktopApi,
     state: acpState,
     emit: () => {},
     recordError: () => {},
@@ -1403,7 +1352,7 @@ test("sendMessage returns { ok: false, error } on all failure paths and rolls ba
   assert.equal(acpState.messagesBySession["acp-agy-fail"]?.length, 0);
   assert.equal(acpExisting.status, "idle");
 
-  // 2. Existing non-acp-id ACP sessionCreate failure rolls back optimistic bubble and returns { ok: false }
+  // 2. Existing non-acp-id ACP sessions.create failure rolls back optimistic bubble and returns { ok: false }
   const coldAcp = makeSession({
     id: "pending-acp-1",
     provider: "acp:agy",
@@ -1412,22 +1361,13 @@ test("sendMessage returns { ok: false, error } on all failure paths and rolls ba
   const coldAcpState = makeSnapshot([coldAcp], { "pending-acp-1": [] });
   const coldAcpActions = createElectronSessionActions({
     api: {
-      acp: {
-        enginesList: async () => ({ ok: true, data: {} }),
-        engineConnect: async () => ({ ok: true, data: {} }),
-        engineDisconnect: async () => ({ ok: true, data: {} }),
-        engineCustom: async () => ({ ok: true, data: {} }),
-        quota: async () => ({ ok: true, data: {} }),
-        sessionsList: async () => ({ ok: true, data: {} }),
-        sessionCreate: async () => ({ ok: false, error: "spawn failed" }),
-        sessionEvents: async () => ({ ok: true, data: { events: [] } }),
-        sessionPrompt: async () => ({ ok: true, data: {} }),
-        sessionConfig: async () => ({ ok: true, data: {} }),
-        sessionCancel: async () => ({ ok: true, data: {} }),
-        sessionPermission: async () => ({ ok: true, data: {} }),
-        sessionClose: async () => ({ ok: true, data: {} }),
+      sessions: {
+        create: async () => ({ ok: false, error: "spawn failed" }),
       },
-    },
+      chat: {
+        send: async () => ({ ok: true, data: {} }),
+      },
+    } as unknown as ElectronDesktopApi,
     state: coldAcpState,
     emit: () => {},
     recordError: () => {},
@@ -1541,25 +1481,19 @@ test("sendMessage returns { ok: false, error } on all failure paths and rolls ba
   ];
   const draftAcpActions = createElectronSessionActions({
     api: {
-      acp: {
-        enginesList: async () => ({ ok: true, data: {} }),
-        engineConnect: async () => ({ ok: true, data: {} }),
-        engineDisconnect: async () => ({ ok: true, data: {} }),
-        engineCustom: async () => ({ ok: true, data: {} }),
-        quota: async () => ({ ok: true, data: {} }),
-        sessionsList: async () => ({ ok: true, data: {} }),
-        sessionCreate: async () => ({
+      sessions: {
+        create: async () => ({
           ok: true,
-          data: { session: { sessionId: "acp-agy-created-fail" } },
+          data: { sessionId: "acp-agy-created-fail" },
         }),
-        sessionEvents: async () => ({ ok: true, data: { events: [] } }),
-        sessionPrompt: async () => ({ ok: false, error: "acp prompt error" }),
-        sessionConfig: async () => ({ ok: true, data: {} }),
-        sessionCancel: async () => ({ ok: true, data: {} }),
-        sessionPermission: async () => ({ ok: true, data: {} }),
-        sessionClose: async () => ({ ok: true, data: {} }),
       },
-    },
+      models: {
+        select: async () => ({ ok: true, data: {} }),
+      },
+      chat: {
+        send: async () => ({ ok: false, error: "acp prompt error" }),
+      },
+    } as unknown as ElectronDesktopApi,
     state: draftAcpState,
     emit: () => {},
     recordError: () => {},

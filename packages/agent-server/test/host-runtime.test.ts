@@ -5,6 +5,8 @@ import {
   type HostCreateSessionResponse,
   type HostEnginesListResponse,
   type HostPermissionMode,
+  type HostRespondPermissionResponse,
+  type HostSessionAttachmentResponse,
   type HostSessionCancelResponse,
   type HostSessionConfigResponse,
   type HostSessionMutationResponse,
@@ -1883,4 +1885,900 @@ test('MetisHostRuntime forwards multimodal prompt attachments to DSH and ACP and
   assert.equal(acpReceiptFileRes.status, 400)
   const acpReceiptBody = (await acpReceiptFileRes.json()) as { code?: string }
   assert.equal(acpReceiptBody.code, 'UNSUPPORTED_OPERATION')
+})
+
+test('POST /api/metis/sessions/permission maps decisions to ACP optionId server-side and keeps DSH waterfall intact', async () => {
+  const permissionCalls: Array<{
+    readonly sessionId: string
+    readonly requestId: string
+    readonly optionId?: string
+    readonly cancel?: boolean
+    readonly rememberSession?: boolean
+  }> = []
+
+  const sessions = new Map<string, AcpSessionViewLike>([
+    [
+      'acp-perm-1',
+      {
+        sessionId: 'acp-perm-1',
+        driverId: 'claude',
+        driverName: 'Claude Code',
+        cwd: '/repo',
+        state: 'waiting_permission',
+        lastActivityMs: 5000,
+        permissionMode: 'default',
+        availableCommands: [],
+        pendingPermissions: [
+          {
+            requestId: 'req-std',
+            toolCallId: 'tc-1',
+            toolName: 'bash',
+            title: 'Run pnpm test',
+            command: 'pnpm test',
+            options: [
+              { optionId: 'opt-allow-always', name: 'Allow always', kind: 'allow_always' },
+              { optionId: 'opt-allow-once', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'opt-reject-once', name: 'Reject once', kind: 'reject_once' },
+            ],
+            createdAtMs: 4990,
+          },
+          {
+            requestId: 'req-no-reject',
+            toolName: 'edit_file',
+            options: [{ optionId: 'opt-yes', name: 'Allow', kind: 'allow_once' }],
+          },
+        ],
+      },
+    ],
+  ])
+
+  const acpService: AcpEngineServiceLike = {
+    hasSession: (id) => sessions.has(id),
+    getSessionSummary: (id) => sessions.get(id),
+    listSessions: () => [...sessions.values()],
+    setPermissionMode: async () => {},
+    startPromptAsync: () => ({ accepted: true }),
+    respondPermission: async (params) => {
+      permissionCalls.push(params)
+      const current = sessions.get(params.sessionId)
+      if (current) {
+        const remaining = (current.pendingPermissions ?? []).filter(
+          (p) => p.requestId !== params.requestId,
+        )
+        sessions.set(params.sessionId, {
+          ...current,
+          state: remaining.length > 0 ? 'waiting_permission' : 'running',
+          pendingPermissions: remaining,
+        })
+      }
+    },
+  }
+
+  const dsh = createFakeDshHarness()
+  const runtime = new MetisHostRuntime([
+    createAcpEngineRuntime(acpService),
+    createDshEngineRuntime(dsh.ctx),
+  ])
+  const handler = createHostRuntimeFetchHandler(runtime)
+
+  // 1. allow_session prefers allow_once option + rememberSession: true so Metis owns session grants
+  const allowSessionRes = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPermission}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'acp-perm-1',
+        requestId: 'req-std',
+        decision: 'allow_session',
+      }),
+    }),
+  )
+  assert.equal(allowSessionRes.status, 200)
+  const allowSessionJson = (await allowSessionRes.json()) as HostRespondPermissionResponse
+  assert.equal(allowSessionJson.ok, true)
+  assert.equal(allowSessionJson.decision, 'allow_session')
+  assert.equal(allowSessionJson.session?.sessionId, 'acp-perm-1')
+  assert.deepEqual(permissionCalls[0], {
+    sessionId: 'acp-perm-1',
+    requestId: 'req-std',
+    optionId: 'opt-allow-once',
+    rememberSession: true,
+  })
+
+  // 2. reject when no reject option exists falls back to cancel: true
+  const rejectFallbackRes = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPermission}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'acp-perm-1',
+        requestId: 'req-no-reject',
+        decision: 'reject',
+      }),
+    }),
+  )
+  assert.equal(rejectFallbackRes.status, 200)
+  const rejectFallbackJson = (await rejectFallbackRes.json()) as HostRespondPermissionResponse
+  assert.equal(rejectFallbackJson.session?.state, 'running')
+  assert.deepEqual(permissionCalls[1], {
+    sessionId: 'acp-perm-1',
+    requestId: 'req-no-reject',
+    cancel: true,
+  })
+
+  // 3. Re-add pending permission and test explicit reject matching reject_once, allow_once, explicit optionId, and cancel
+  sessions.set('acp-perm-1', {
+    ...sessions.get('acp-perm-1')!,
+    pendingPermissions: [
+      {
+        requestId: 'req-r',
+        toolName: 'bash',
+        options: [
+          { optionId: 'a1', kind: 'allow_once' },
+          { optionId: 'r1', kind: 'reject_once' },
+        ],
+      },
+      {
+        requestId: 'req-a',
+        toolName: 'bash',
+        options: [
+          { optionId: 'a1', kind: 'allow_once' },
+          { optionId: 'r1', kind: 'reject_once' },
+        ],
+      },
+    ],
+  })
+
+  await runtime.respondPermission({
+    sessionId: 'acp-perm-1',
+    requestId: 'req-r',
+    decision: 'reject',
+  })
+  assert.deepEqual(permissionCalls[2], {
+    sessionId: 'acp-perm-1',
+    requestId: 'req-r',
+    optionId: 'r1',
+  })
+
+  await runtime.respondPermission({
+    sessionId: 'acp-perm-1',
+    requestId: 'req-a',
+    decision: 'allow_once',
+    optionId: 'custom-opt',
+  })
+  assert.deepEqual(permissionCalls[3], {
+    sessionId: 'acp-perm-1',
+    requestId: 'req-a',
+    optionId: 'custom-opt',
+  })
+
+  await runtime.respondPermission({
+    sessionId: 'acp-perm-1',
+    requestId: 'req-cancel',
+    decision: 'cancel',
+  })
+  assert.deepEqual(permissionCalls[4], {
+    sessionId: 'acp-perm-1',
+    requestId: 'req-cancel',
+    cancel: true,
+  })
+
+  // 4. Invalid decision -> 400 BAD_REQUEST; missing session -> 404 SESSION_NOT_FOUND
+  const badDecision = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPermission}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'acp-perm-1',
+        requestId: 'req-1',
+        decision: 'approve_forever',
+      }),
+    }),
+  )
+  assert.equal(badDecision.status, 400)
+  assert.equal(((await badDecision.json()) as { code: string }).code, 'BAD_REQUEST')
+
+  const missingSession = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPermission}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'acp-missing',
+        requestId: 'req-1',
+        decision: 'allow_once',
+      }),
+    }),
+  )
+  assert.equal(missingSession.status, 404)
+  assert.equal(((await missingSession.json()) as { code: string }).code, 'SESSION_NOT_FOUND')
+
+  // 5. DSH session returns 501 UNSUPPORTED_OPERATION without interfering with WS waterfall
+  const dshPermRes = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPermission}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'dsh-1',
+        requestId: 'dsh-apr-1',
+        decision: 'allow_once',
+      }),
+    }),
+  )
+  assert.equal(dshPermRes.status, 501)
+  assert.equal(((await dshPermRes.json()) as { code: string }).code, 'UNSUPPORTED_OPERATION')
+})
+
+test('GET /api/metis/sessions/attachment serves ACP and DSH attachments (including DSH passive metadata fallback)', async () => {
+  let resolveAgentCalls = 0
+  const dshAttachmentCalls: unknown[] = []
+  const dshCtx: DshHostContextLike = {
+    agents: {
+      get: () => undefined,
+      list: () => [],
+    },
+    sessionController: {
+      resolveAgent: async () => {
+        resolveAgentCalls += 1
+        throw new Error('resolveAgent MUST NOT be called when reading attachments')
+      },
+      events: async () => ({
+        records: [
+          {
+            type: 'event',
+            event: {
+              type: 'user/message',
+              seq: 1,
+              time: 3000,
+              data: {
+                message: {
+                  id: 'u1',
+                  content: [
+                    {
+                      type: 'image',
+                      attachment: {
+                        attachmentId: 'dsh-att-passive',
+                        mediaType: 'image/webp',
+                        bytes: 900,
+                        width: 640,
+                        height: 480,
+                        name: 'shot.webp',
+                        originalDimensions: { width: 1280, height: 960 },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+        hasMore: false,
+        cursor: 1,
+      }),
+      attachment: async (request) => {
+        dshAttachmentCalls.push(request)
+        if (request.attachment.attachmentId === 'dsh-att-missing') {
+          const err = new Error('Attachment not found') as Error & { code: string }
+          err.code = 'attachment/not-found'
+          throw err
+        }
+        return {
+          attachment: request.attachment,
+          data: 'UklGRg==',
+        }
+      },
+    },
+  }
+
+  const acpService: AcpEngineServiceLike = {
+    hasSession: (id) => id === 'acp-att-1',
+    getSessionSummary: (id) =>
+      id === 'acp-att-1'
+        ? {
+            sessionId: 'acp-att-1',
+            driverId: 'claude',
+            lastActivityMs: 2000,
+            permissionMode: 'default',
+            availableCommands: [],
+          }
+        : undefined,
+    listSessions: () => [],
+    setPermissionMode: async () => {},
+    startPromptAsync: () => ({ accepted: true }),
+    getSessionAttachment: async (sessionId, attachmentId) => {
+      if (attachmentId === 'missing') {
+        const err = new Error('not found') as Error & { status: number; code: string }
+        err.status = 404
+        err.code = 'ATTACHMENT_NOT_FOUND'
+        throw err
+      }
+      return {
+        ok: true,
+        attachment: {
+          attachmentId,
+          mediaType: 'image/png',
+          bytes: 123,
+          name: `${sessionId}.png`,
+          width: 200,
+          height: 100,
+        },
+        data: 'iVBORw0KGgo=',
+      }
+    },
+  }
+
+  const runtime = new MetisHostRuntime([
+    createAcpEngineRuntime(acpService),
+    createDshEngineRuntime(dshCtx),
+  ])
+  const handler = createHostRuntimeFetchHandler(runtime)
+
+  // 1. ACP attachment
+  const acpRes = await handler(
+    new Request(
+      `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionAttachment}?sessionId=acp-att-1&attachmentId=att-1`,
+    ),
+  )
+  assert.equal(acpRes.status, 200)
+  const acpJson = (await acpRes.json()) as HostSessionAttachmentResponse
+  assert.equal(acpJson.ok, true)
+  assert.equal(acpJson.data, 'iVBORw0KGgo=')
+  assert.deepEqual(acpJson.attachment, {
+    type: 'image',
+    attachmentId: 'att-1',
+    mediaType: 'image/png',
+    bytes: 123,
+    name: 'acp-att-1.png',
+    width: 200,
+    height: 100,
+  })
+
+  // 2. ACP missing attachment -> 404 ATTACHMENT_NOT_FOUND
+  const acpMissing = await handler(
+    new Request(
+      `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionAttachment}?sessionId=acp-att-1&attachmentId=missing`,
+    ),
+  )
+  assert.equal(acpMissing.status, 404)
+  assert.equal(((await acpMissing.json()) as { code: string }).code, 'ATTACHMENT_NOT_FOUND')
+
+  // 3. DSH attachment with explicit integrity hints
+  const dshExplicitRes = await handler(
+    new Request(
+      `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionAttachment}?sessionId=dsh-1&attachmentId=att-exp&mediaType=image/png&bytes=512&width=320&height=240&name=ui.png&originalWidth=640&originalHeight=480`,
+    ),
+  )
+  assert.equal(dshExplicitRes.status, 200)
+  const dshExplicitJson = (await dshExplicitRes.json()) as HostSessionAttachmentResponse
+  assert.equal(dshExplicitJson.data, 'UklGRg==')
+  assert.deepEqual(dshExplicitJson.attachment, {
+    type: 'image',
+    attachmentId: 'att-exp',
+    mediaType: 'image/png',
+    bytes: 512,
+    width: 320,
+    height: 240,
+    name: 'ui.png',
+    originalDimensions: { width: 640, height: 480 },
+  })
+  assert.deepEqual(dshAttachmentCalls[0], {
+    sessionId: 'dsh-1',
+    attachment: {
+      attachmentId: 'att-exp',
+      mediaType: 'image/png',
+      bytes: 512,
+      width: 320,
+      height: 240,
+      name: 'ui.png',
+      originalDimensions: { width: 640, height: 480 },
+    },
+  })
+
+  // 4. DSH attachment with omitted integrity hints resolves metadata passively from session events
+  const dshPassiveRes = await handler(
+    new Request(
+      `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionAttachment}?sessionId=dsh-1&attachmentId=dsh-att-passive`,
+    ),
+  )
+  assert.equal(dshPassiveRes.status, 200)
+  const dshPassiveJson = (await dshPassiveRes.json()) as HostSessionAttachmentResponse
+  assert.deepEqual(dshPassiveJson.attachment, {
+    type: 'image',
+    attachmentId: 'dsh-att-passive',
+    mediaType: 'image/webp',
+    bytes: 900,
+    width: 640,
+    height: 480,
+    name: 'shot.webp',
+    originalDimensions: { width: 1280, height: 960 },
+  })
+  assert.equal(resolveAgentCalls, 0)
+
+  // 5. DSH missing attachment -> 404 ATTACHMENT_NOT_FOUND
+  const dshNotFound = await handler(
+    new Request(
+      `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionAttachment}?sessionId=dsh-1&attachmentId=dsh-att-missing&mediaType=image/png&bytes=10&width=1&height=1`,
+    ),
+  )
+  assert.equal(dshNotFound.status, 404)
+  assert.equal(((await dshNotFound.json()) as { code: string }).code, 'ATTACHMENT_NOT_FOUND')
+
+  // 6. DSH unknown attachment without integrity hints -> 400 BAD_REQUEST; disallowed mediaType -> 400; missing query params -> 400
+  const dshMissingMeta = await handler(
+    new Request(
+      `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionAttachment}?sessionId=dsh-1&attachmentId=not-in-events`,
+    ),
+  )
+  assert.equal(dshMissingMeta.status, 400)
+
+  const dshBadMime = await handler(
+    new Request(
+      `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionAttachment}?sessionId=dsh-1&attachmentId=att-x&mediaType=image/svg+xml&bytes=10&width=1&height=1`,
+    ),
+  )
+  assert.equal(dshBadMime.status, 400)
+
+  const missingParams = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionAttachment}?sessionId=dsh-1`),
+  )
+  assert.equal(missingParams.status, 400)
+  assert.equal(resolveAgentCalls, 0)
+})
+
+test('DshEngineRuntime.listSessions enriches passively from workspaceRegistry and projections without waking agents', async () => {
+  let resolveAgentCalls = 0
+  const createdRequests: DshSessionCreateRequestLike[] = []
+
+  const dshCtx: DshHostContextLike = {
+    agents: {
+      get: () => undefined,
+      list: () => [],
+    },
+    workspaceRegistry: {
+      archivedSessionIds: new Set(['dsh-arch']),
+      pinnedSessionIds: new Set(['dsh-parent']),
+      list: () => [
+        {
+          id: 'ws-main',
+          path: '/repo/main',
+          title: 'Main Repo',
+          sessionIds: ['dsh-parent', 'dsh-child'],
+        },
+        {
+          id: 'ws-old',
+          path: '/repo/old',
+          sessionIds: ['dsh-arch'],
+        },
+      ],
+    },
+    sessionController: {
+      resolveAgent: async () => {
+        resolveAgentCalls += 1
+        throw new Error('resolveAgent MUST NOT be called during listSessions')
+      },
+      create: async (req) => {
+        createdRequests.push(req)
+        return {
+          sessionId: req.sessionId ?? 'dsh-created-1',
+          cwd: req.cwd ?? '/repo/main',
+        }
+      },
+      list: async () => ({
+        items: [
+          {
+            sessionId: 'dsh-parent',
+            updatedAt: 5000,
+            running: true,
+            agentAvailable: true,
+            cwd: '/repo/main',
+            projections: {
+              kind: 'sequenced',
+              asOfSeq: 42,
+              values: {
+                title: 'Parent Task',
+                sessionListMetadata: { blank: false, lastPromptAt: 5100 },
+                permissions: { currentValue: 'auto-edit' },
+                modelSelection: {
+                  lastUsed: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' },
+                  next: null,
+                },
+                approvalState: {
+                  pending: [
+                    {
+                      id: 'apr-99',
+                      toolName: 'bash',
+                      reason: 'Run migration',
+                      command: 'pnpm migrate',
+                    },
+                  ],
+                },
+                queuedCount: 2,
+                contextPressure: { projectedTokens: 12000, contextWindow: 128000 },
+                tokenUsage: {
+                  uncachedInputTokens: 4500,
+                  outputTokens: 3000,
+                  cacheReadTokens: 4500,
+                },
+                sessionStats: {
+                  decodeTokens: 425,
+                  decodeMs: 10000,
+                  ttftMs: 560,
+                  ttftSteps: 2,
+                  llmMs: 1200,
+                  toolMs: 300,
+                },
+                subagentCatalog: [
+                  {
+                    id: 'dsh-child',
+                    label: 'Researcher',
+                    name: 'Code Explorer',
+                    mode: 'continuable',
+                    createdAt: 4100,
+                  },
+                ],
+              },
+            },
+          },
+          {
+            sessionId: 'dsh-child',
+            updatedAt: 4900,
+            running: false,
+            agentAvailable: false,
+            cwd: '/repo/main',
+            projections: {
+              kind: 'cached',
+              asOfSeq: 12,
+              values: {
+                title: 'Child Session',
+                sessionListMetadata: { blank: false },
+                subagentTiming: { settledMs: 800, lastTurnCompleted: true },
+              },
+            },
+          },
+          {
+            sessionId: 'dsh-arch',
+            updatedAt: 2000,
+            running: false,
+            blank: true,
+            cwd: '/repo/old',
+            archivedAtMs: 2500,
+          },
+        ],
+      }),
+    },
+  }
+
+  const runtime = new MetisHostRuntime([createDshEngineRuntime(dshCtx)])
+  const listRes = await runtime.listSessions()
+  assert.equal(resolveAgentCalls, 0)
+  assert.equal(listRes.sessions.length, 3)
+
+  const parent = listRes.sessions.find((s) => s.sessionId === 'dsh-parent')
+  assert.ok(parent)
+  assert.equal(parent.workspaceId, 'ws-main')
+  assert.equal(parent.pinned, true)
+  assert.equal(parent.blank, false)
+  assert.equal(parent.agentAvailable, true)
+  assert.equal(parent.state, 'approval')
+  assert.equal(parent.permissionMode, 'auto-edit')
+  assert.equal(parent.asOfSeq, 42)
+  assert.equal(parent.lastSeq, 42)
+  assert.equal(parent.queuedCount, 2)
+  assert.equal(parent.lastActivityMs, 5000)
+  assert.equal(parent.pendingPermissions?.length, 1)
+  assert.equal(parent.pendingPermissions?.[0]?.requestId, 'apr-99')
+  assert.equal(parent.usage?.contextUsedTokens, 12000)
+  assert.equal(parent.usage?.contextWindowTokens, 128000)
+  assert.equal(parent.usage?.cacheReadTokens, 4500)
+  assert.equal(parent.usage?.cacheHitPct, 50)
+  assert.equal(parent.lastTelemetry?.tokPerSec, 42.5)
+  assert.equal(parent.lastTelemetry?.ttftMs, 280)
+  assert.equal(parent.lastTelemetry?.llmMs, 1200)
+  assert.equal(parent.lastTelemetry?.toolMs, 300)
+  assert.equal(parent.subagentChildren?.length, 1)
+  assert.equal(parent.subagentChildren?.[0]?.id, 'dsh-child')
+
+  // Child session backfilled from parent's subagentCatalog
+  const child = listRes.sessions.find((s) => s.sessionId === 'dsh-child')
+  assert.ok(child)
+  assert.equal(child.origin, 'subagent')
+  assert.equal(child.parentSessionId, 'dsh-parent')
+  assert.equal(child.subagentMode, 'continuable')
+  assert.equal(child.subagentLabel, 'Researcher')
+  assert.equal(child.subagentName, 'Code Explorer')
+  assert.equal(child.agentAvailable, false)
+  assert.equal(child.subagentTiming?.settledMs, 800)
+  assert.equal(child.subagentTiming?.lastTurnCompleted, true)
+
+  const arch = listRes.sessions.find((s) => s.sessionId === 'dsh-arch')
+  assert.ok(arch)
+  assert.equal(arch.archived, true)
+  assert.equal(arch.state, 'archived')
+  assert.equal(arch.blank, true)
+  assert.equal(arch.workspaceId, 'ws-old')
+  assert.equal(arch.archivedAtMs, 2500)
+
+  // createSession forwards sessionId and agentPreset to DSH sessionController.create
+  const created = await runtime.createSession({
+    provider: 'dsh',
+    cwd: '/repo/main',
+    sessionId: 'dsh-custom-id',
+    agentPreset: 'architect',
+  })
+  assert.equal(created.sessionId, 'dsh-custom-id')
+  assert.deepEqual(createdRequests[0], {
+    cwd: '/repo/main',
+    sessionId: 'dsh-custom-id',
+    agentPreset: 'architect',
+  })
+  assert.equal(resolveAgentCalls, 0)
+})
+
+test('AcpEngineRuntime forwards enriched createSession/sendPrompt/setConfig/archive/restore metadata', async () => {
+  const createCalls: unknown[] = []
+  const promptCalls: unknown[] = []
+  const sessions = new Map<string, AcpSessionViewLike>()
+
+  const acpService: AcpEngineServiceLike = {
+    hasSession: (id) => sessions.has(id),
+    getSessionSummary: (id) => sessions.get(id),
+    listSessions: () => [...sessions.values()],
+    setPermissionMode: async () => {},
+    startPromptAsync: (params) => {
+      promptCalls.push(params)
+      return { accepted: true }
+    },
+    createSession: async (params) => {
+      createCalls.push(params)
+      const created: AcpSessionViewLike = {
+        sessionId: 'acp-codex-wt',
+        driverId: params.driverId,
+        driverName: 'Codex CLI',
+        cwd: params.cwd,
+        title: params.title,
+        state: 'idle',
+        lastActivityMs: 7000,
+        permissionMode: 'default',
+        availableCommands: [{ name: '/init', description: 'Init workspace' }],
+        isWorktree: params.isWorktree,
+        mainRepoRoot: params.mainRepoRoot,
+        branch: params.branch,
+        cwdExists: true,
+        tier: { id: 'pro', name: 'Pro' },
+        configOptions: [
+          {
+            id: 'model',
+            category: 'model',
+            currentValue: 'gpt-5-codex',
+            options: [{ value: 'gpt-5-codex', name: 'GPT-5 Codex' }],
+          },
+        ],
+      }
+      sessions.set(created.sessionId, created)
+      return created
+    },
+    setConfigOption: async ({ sessionId, configId, value }) => {
+      const s = sessions.get(sessionId)!
+      const nextOpts = [
+        {
+          id: configId,
+          category: configId === 'model' ? 'model' : 'thought',
+          currentValue: value,
+        },
+      ]
+      sessions.set(sessionId, {
+        ...s,
+        ...(configId === 'model' ? { model: value } : { thoughtLevel: value }),
+        configOptions: nextOpts,
+      })
+      return nextOpts
+    },
+    archiveSession: async (sessionId) => {
+      const updated = { ...sessions.get(sessionId)!, archived: true, archivedAtMs: 7500 }
+      sessions.set(sessionId, updated)
+      return { session: updated, affectedSessionIds: [sessionId, 'acp-codex-wt-sub-1'] }
+    },
+    restoreSession: async (sessionId) => {
+      const updated = { ...sessions.get(sessionId)!, archived: false }
+      sessions.set(sessionId, updated)
+      return { session: updated, affectedSessionIds: [sessionId, 'acp-codex-wt-sub-1'] }
+    },
+  }
+
+  const runtime = new MetisHostRuntime([createAcpEngineRuntime(acpService)])
+  const handler = createHostRuntimeFetchHandler(runtime)
+
+  // 1. POST /api/metis/sessions with enriched options
+  const createRes = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessions}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'acp:codex',
+        cwd: '/repo/wt-feature',
+        title: 'Worktree Session',
+        additionalDirectories: ['/repo/shared'],
+        mcpServers: [{ transport: 'stdio', name: 'fs', command: 'mcp-fs', args: ['--ro'] }],
+        isWorktree: true,
+        mainRepoRoot: '/repo',
+        branch: 'feat/unified',
+      }),
+    }),
+  )
+  assert.equal(createRes.status, 200)
+  const createdJson = (await createRes.json()) as HostCreateSessionResponse
+  assert.equal(createdJson.session.isWorktree, true)
+  assert.equal(createdJson.session.mainRepoRoot, '/repo')
+  assert.equal(createdJson.session.branch, 'feat/unified')
+  assert.equal(createdJson.session.tier, 'Pro')
+  assert.equal(createdJson.session.engineDisplayName, 'Codex CLI')
+  assert.equal(createdJson.session.configOptions?.length, 1)
+  assert.deepEqual(createCalls[0], {
+    driverId: 'codex',
+    cwd: '/repo/wt-feature',
+    additionalDirectories: ['/repo/shared'],
+    mcpServers: [{ transport: 'stdio', name: 'fs', command: 'mcp-fs', args: ['--ro'] }],
+    title: 'Worktree Session',
+    isWorktree: true,
+    mainRepoRoot: '/repo',
+    branch: 'feat/unified',
+  })
+
+  // 2. POST /api/metis/sessions/prompt with resourceLinks (including resource-link-only prompt)
+  const promptRes = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'acp-codex-wt',
+        text: '',
+        resourceLinks: [
+          { uri: 'file:///repo/README.md', name: 'README.md', mediaType: 'text/markdown' },
+        ],
+      }),
+    }),
+  )
+  assert.equal(promptRes.status, 200)
+  assert.deepEqual(promptCalls[0], {
+    sessionId: 'acp-codex-wt',
+    text: '',
+    blocks: [
+      {
+        type: 'resource_link',
+        uri: 'file:///repo/README.md',
+        name: 'README.md',
+        mimeType: 'text/markdown',
+      },
+    ],
+  })
+
+  // 3. POST /api/metis/sessions/config returns configOptions + updated session
+  const cfgRes = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionConfig}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'acp-codex-wt', model: 'gpt-5.4' }),
+    }),
+  )
+  assert.equal(cfgRes.status, 200)
+  const cfgJson = (await cfgRes.json()) as HostSessionConfigResponse
+  assert.equal(cfgJson.model, 'gpt-5.4')
+  assert.equal(cfgJson.configOptions?.[0]?.currentValue, 'gpt-5.4')
+  assert.equal(cfgJson.session?.model, 'gpt-5.4')
+
+  // 4. POST archive / restore return updated session + affectedSessionIds
+  const archRes = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionArchive}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'acp-codex-wt' }),
+    }),
+  )
+  assert.equal(archRes.status, 200)
+  const archJson = (await archRes.json()) as HostSessionMutationResponse
+  assert.equal(archJson.session?.archived, true)
+  assert.equal(archJson.session?.archivedAtMs, 7500)
+  assert.deepEqual(archJson.affectedSessionIds, ['acp-codex-wt', 'acp-codex-wt-sub-1'])
+
+  const restoreRes = await handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionRestore}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'acp-codex-wt' }),
+    }),
+  )
+  assert.equal(restoreRes.status, 200)
+  const restoreJson = (await restoreRes.json()) as HostSessionMutationResponse
+  assert.equal(restoreJson.session?.archived, false)
+  assert.deepEqual(restoreJson.affectedSessionIds, ['acp-codex-wt', 'acp-codex-wt-sub-1'])
+})
+
+test('HostRuntime enforces attachmentId traversal validation and passive DSH archived/subagent guards on sendPrompt & executeCommand', async () => {
+  const fx = createPhase2Fixture()
+  const resolvesBefore = fx.getDshResolveCalls()
+
+  // 1. GET /api/metis/sessions/attachment rejects traversal/whitespace attachmentIds at HTTP boundary
+  for (const badId of ['../secret.png', 'dir/file.png', 'dir\\file.png', 'bad id']) {
+    const res = await fx.handler(
+      new Request(
+        `http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionAttachment}?sessionId=dsh-live&attachmentId=${encodeURIComponent(badId)}`,
+      ),
+    )
+    assert.equal(res.status, 400, `expected 400 for attachmentId ${badId}`)
+    assert.equal(((await res.json()) as { code: string }).code, 'BAD_REQUEST')
+  }
+
+  // 2. Archived DSH session passively rejects prompt & native command with 409 SESSION_ARCHIVED (no resolveAgent wake)
+  const archPrompt = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.sessionPrompt}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'dsh-archived', text: 'hello' }),
+    }),
+  )
+  assert.equal(archPrompt.status, 409)
+  assert.equal(((await archPrompt.json()) as { code: string }).code, 'SESSION_ARCHIVED')
+
+  const archCmd = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.commandExecute}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'dsh-archived', line: '/goal test' }),
+    }),
+  )
+  assert.equal(archCmd.status, 409)
+  assert.equal(((await archCmd.json()) as { code: string }).code, 'SESSION_ARCHIVED')
+
+  // 3. DSH subagent passively rejects native command with 400 SUBAGENT_READ_ONLY (no resolveAgent wake)
+  const subCmd = await fx.handler(
+    new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.commandExecute}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'dsh-sub', line: '/goal test' }),
+    }),
+  )
+  assert.equal(subCmd.status, 400)
+  assert.equal(((await subCmd.json()) as { code: string }).code, 'SUBAGENT_READ_ONLY')
+
+  assert.equal(fx.getDshResolveCalls(), resolvesBefore)
+})
+
+test('AcpEngineRuntime.getSessionEvents forwards hasPriorMessages on incremental polls for subagent session_message replies', async () => {
+  const subSession: AcpSessionViewLike = {
+    sessionId: 'acp-claude-sub-9',
+    driverId: 'claude',
+    cwd: '/repo',
+    state: 'running',
+    lastActivityMs: 2_000,
+    origin: 'subagent',
+    parentSessionId: 'acp-claude-parent-9',
+    subagentMode: 'one-shot',
+    permissionMode: 'default',
+    availableCommands: [],
+    lastSeq: 5,
+  }
+  const acpService: AcpEngineServiceLike = {
+    hasSession: (id) => id === subSession.sessionId,
+    getSessionSummary: (id) => (id === subSession.sessionId ? subSession : undefined),
+    listSessions: () => [subSession],
+    setPermissionMode: async () => {},
+    startPromptAsync: () => ({ accepted: true }),
+    getSessionEvents: (_id, sinceSeq) => ({
+      session: subSession,
+      events:
+        sinceSeq && sinceSeq > 0
+          ? [{ seq: 5, timestamp: 2_000, event: { kind: 'session_message', text: 'Final reply' } }]
+          : [{ seq: 1, timestamp: 1_000, event: { kind: 'session_message', text: 'Task prompt' } }],
+    }),
+  }
+
+  const runtime = new MetisHostRuntime([createAcpEngineRuntime(acpService)])
+  const initial = await runtime.getSessionEvents({ sessionId: subSession.sessionId, sinceSeq: 0 })
+  assert.equal(initial.events[0]?.kind, 'user_message')
+
+  const incremental = await runtime.getSessionEvents({ sessionId: subSession.sessionId, sinceSeq: 3 })
+  assert.equal(incremental.events[0]?.kind, 'assistant_message')
+  if (incremental.events[0]?.kind === 'assistant_message') {
+    assert.equal(incremental.events[0].subagentRole, 'child_reply')
+    assert.equal(incremental.events[0].text, 'Final reply')
+  }
 })

@@ -955,48 +955,53 @@ test("ACP poller triggers onGitRefresh when session transitions from running to 
 
   const poller = createAcpSessionPoller({
     api: {
-      acp: {
-        enginesList: async () => ({ ok: true, data: {} }),
-        engineConnect: async () => ({ ok: true, data: {} }),
-        engineDisconnect: async () => ({ ok: true, data: {} }),
-        engineCustom: async () => ({ ok: true, data: {} }),
-        quota: async () => ({ ok: true, data: {} }),
-        sessionsList: async () => ({ ok: true, data: {} }),
-        sessionCreate: async () => ({ ok: true, data: {} }),
+      runtime: {
+        engines: async () => ({ ok: true, data: { engines: [] } }),
         sessionEvents: async () => {
           pollStep += 1;
           if (pollStep === 1) {
             return {
               ok: true,
               data: {
+                sessionId: "acp-codex-9",
+                protocol: "acp",
+                lastSeq: 2,
+                hasMore: false,
+                state: "idle",
                 events: [
                   {
                     seq: 1,
-                    event: { kind: "message_chunk", role: "assistant", text: "Done." },
+                    sessionId: "acp-codex-9",
+                    protocol: "acp",
+                    timestampMs: 1000,
+                    kind: "assistant_delta",
+                    text: "Done.",
                   },
                   {
                     seq: 2,
-                    event: { kind: "state_update", state: "idle", stopReason: "end_turn" },
+                    sessionId: "acp-codex-9",
+                    protocol: "acp",
+                    timestampMs: 2000,
+                    kind: "turn_complete",
+                    stopReason: "end_turn",
                   },
                 ],
-                session: { state: "idle" },
               },
             };
           }
-          // Second test: session transitions to idle via raw session.state without state_update event
+          // Second test: session transitions to idle via top-level state without turn_complete event
           return {
             ok: true,
             data: {
+              sessionId: "acp-codex-9",
+              protocol: "acp",
+              lastSeq: 2,
+              hasMore: false,
+              state: "idle",
               events: [],
-              session: { state: "idle" },
             },
           };
         },
-        sessionPrompt: async () => ({ ok: true, data: {} }),
-        sessionConfig: async () => ({ ok: true, data: {} }),
-        sessionCancel: async () => ({ ok: true, data: {} }),
-        sessionPermission: async () => ({ ok: true, data: {} }),
-        sessionClose: async () => ({ ok: true, data: {} }),
       },
     },
     state,

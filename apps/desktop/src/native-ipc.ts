@@ -64,9 +64,10 @@ const NON_RPC_CHANNELS = new Set<string>([
 ])
 
 const OPTIONAL_NODE_ID_RPC_CHANNELS = new Set<string>([
-  METIS_IPC_CHANNELS.acpSessionArchive,
-  METIS_IPC_CHANNELS.acpSessionRestore,
-  METIS_IPC_CHANNELS.acpSessionDelete,
+  METIS_IPC_CHANNELS.attentionRespondApproval,
+  METIS_IPC_CHANNELS.sessionsArchive,
+  METIS_IPC_CHANNELS.sessionsRestore,
+  METIS_IPC_CHANNELS.sessionsDelete,
 ])
 
 const NODE_RPC_ROUTES: ReadonlyArray<readonly [channel: string, method: string]> = Object.values(METIS_IPC_CHANNELS)

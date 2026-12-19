@@ -278,6 +278,7 @@ export interface SessionItem {
   subagentMode?: "one-shot" | "continuable" | "unknown";
   subagentLabel?: string;
   subagentName?: string;
+  subagentCanCancel?: boolean;
   subagentTiming?: {
     settledMs: number;
     active?: { since: number; through: number };

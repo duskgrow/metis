@@ -201,6 +201,9 @@ export function createSessionEventFeed(
     if (event.kind === 'quota_update') {
       return `${event.seq}:quota_update:${event.quota.sourceKey}`
     }
+    if (event.kind === 'subagent') {
+      return `${event.seq}:subagent:${event.childSessionId}`
+    }
     return `${event.seq}:${event.kind}`
   }
 
@@ -411,6 +414,18 @@ export interface MetisSessionUsage {
   readonly contextWindowTokens?: number
   readonly inputTokens?: number
   readonly outputTokens?: number
+  readonly cacheReadTokens?: number
+  readonly cacheWriteTokens?: number
+  readonly cacheHitPct?: number
+  readonly thoughtTokens?: number
+  readonly totalTokens?: number
+  readonly costUsd?: number
+  readonly tokPerSec?: number
+  readonly ttftMs?: number
+  readonly llmMs?: number
+  readonly toolMs?: number
+  readonly durationMs?: number
+  readonly stopReason?: string
 }
 
 export interface MetisSessionSnapshot {
@@ -802,6 +817,18 @@ function applySingleSessionEvent(
       const contextWindowTokens = event.contextWindowTokens ?? prev.contextWindowTokens
       const inputTokens = event.inputTokens ?? prev.inputTokens
       const outputTokens = event.outputTokens ?? prev.outputTokens
+      const cacheReadTokens = event.cacheReadTokens ?? prev.cacheReadTokens
+      const cacheWriteTokens = event.cacheWriteTokens ?? prev.cacheWriteTokens
+      const cacheHitPct = event.cacheHitPct ?? prev.cacheHitPct
+      const thoughtTokens = event.thoughtTokens ?? prev.thoughtTokens
+      const totalTokens = event.totalTokens ?? prev.totalTokens
+      const costUsd = event.costUsd ?? prev.costUsd
+      const tokPerSec = event.tokPerSec ?? prev.tokPerSec
+      const ttftMs = event.ttftMs ?? prev.ttftMs
+      const llmMs = event.llmMs ?? prev.llmMs
+      const toolMs = event.toolMs ?? prev.toolMs
+      const durationMs = event.durationMs ?? prev.durationMs
+      const stopReason = event.stopReason ?? prev.stopReason
       return {
         ...snapshot,
         ...basePatch,
@@ -810,6 +837,18 @@ function applySingleSessionEvent(
           ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
           ...(inputTokens !== undefined ? { inputTokens } : {}),
           ...(outputTokens !== undefined ? { outputTokens } : {}),
+          ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+          ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+          ...(cacheHitPct !== undefined ? { cacheHitPct } : {}),
+          ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+          ...(totalTokens !== undefined ? { totalTokens } : {}),
+          ...(costUsd !== undefined ? { costUsd } : {}),
+          ...(tokPerSec !== undefined ? { tokPerSec } : {}),
+          ...(ttftMs !== undefined ? { ttftMs } : {}),
+          ...(llmMs !== undefined ? { llmMs } : {}),
+          ...(toolMs !== undefined ? { toolMs } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(stopReason !== undefined ? { stopReason } : {}),
         },
       }
     }
@@ -856,6 +895,13 @@ function applySingleSessionEvent(
         ...snapshot,
         ...basePatch,
         latestQuota: event.quota,
+      }
+    }
+
+    case 'subagent': {
+      return {
+        ...snapshot,
+        ...basePatch,
       }
     }
   }

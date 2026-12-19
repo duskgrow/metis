@@ -819,7 +819,7 @@ function baseMessages(): Record<string, MessageItem[]> {
         timestamp: "16:21",
         elapsedMs: 5_340,
         content:
-          "已完成迁移审查：删除 Worktree 前调用 `acp.sessionArchive` 释放目录句柄并持久化完整对话记录，删除后标记 `cwdExists: false` 以仅允许只读回看或永久删除。",
+          "已完成迁移审查：删除 Worktree 前调用 `sessions.archive` 释放目录句柄并持久化完整对话记录，删除后标记 `cwdExists: false` 以仅允许只读回看或永久删除。",
       },
     ],
   };

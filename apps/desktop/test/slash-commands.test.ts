@@ -205,27 +205,56 @@ test("electron-bridge dynamically fetches, caches, guards out-of-order responses
     mcp: { status: async () => ({ ok: true, data: [] }) },
     acp: {
       enginesList: async () => ({ ok: true, data: { engines: [] } }),
-      sessionsList: async () => ({
+    },
+    runtime: {
+      engines: async () => ({ ok: true, data: { engines: [] } }),
+      sessions: async () => ({
         ok: true,
         data: {
           sessions: [
             {
+              sessionId: "s-1",
+              engineId: "dsh",
+              protocol: "dsh",
+              cwd: "/repo/metis",
+              title: "S1",
+              state: "idle",
+              archived: false,
+              capabilities: {},
+            },
+            {
+              sessionId: "s-2",
+              engineId: "dsh",
+              protocol: "dsh",
+              cwd: "/repo/metis",
+              title: "S2",
+              state: "idle",
+              archived: false,
+              capabilities: {},
+            },
+            {
               sessionId: "acp-agy-1",
-              driverId: "agy",
+              engineId: "acp:agy",
+              protocol: "acp",
               cwd: "/repo/metis",
               state: "idle",
+              archived: false,
               availableCommands: [
                 {
                   name: "review",
                   description: "Review changes",
+                  source: "engine",
                   inputHint: "[path]",
+                  executionKind: "prompt",
                 },
                 {
                   name: "skill:doc-maintenance",
                   description: "Doc maintenance skill",
-                  category: "skill",
+                  source: "skill",
+                  executionKind: "prompt",
                 },
               ],
+              capabilities: {},
             },
           ],
         },
@@ -358,38 +387,42 @@ test("ACP session poller syncs availableCommands updates from session summary an
 
   const changedSessions: string[] = [];
   let pollPayload: unknown = {
+    sessionId: "acp-agy-1",
+    protocol: "acp",
+    lastSeq: 1,
+    hasMore: false,
+    state: "idle",
     events: [
       {
         seq: 1,
-        timestamp: 1000,
-        event: {
-          kind: "available_commands",
-          commands: [
-            {
-              name: "skill:grill-me",
-              description: "Design interview skill",
-              category: "skill",
-            },
-          ],
-        },
+        sessionId: "acp-agy-1",
+        protocol: "acp",
+        timestampMs: 1000,
+        kind: "available_commands",
+        commands: [
+          {
+            name: "skill:grill-me",
+            description: "Design interview skill",
+            source: "skill",
+            executionKind: "prompt",
+          },
+        ],
       },
     ],
-    session: {
-      sessionId: "acp-agy-1",
-      state: "idle",
-      availableCommands: [
-        {
-          name: "skill:grill-me",
-          description: "Design interview skill",
-          category: "skill",
-        },
-      ],
-    },
+    availableCommands: [
+      {
+        name: "skill:grill-me",
+        description: "Design interview skill",
+        source: "skill",
+        executionKind: "prompt",
+      },
+    ],
   };
 
   const poller = createAcpSessionPoller({
     api: {
-      acp: {
+      runtime: {
+        engines: async () => ({ ok: true, data: { engines: [] } }),
         sessionEvents: async () => ({ ok: true, data: pollPayload }),
       },
     } as never,

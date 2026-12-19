@@ -321,31 +321,54 @@ function extractSessionCwd(row: Record<string, unknown>): string | undefined {
   );
 }
 
-async function resolveAcpSessionCwd(
+function extractMatchingSessionCwd(
+  res: unknown,
+  sessionId: string,
+): string | undefined {
+  const rows = Array.isArray(res)
+    ? res
+    : isRecord(res) && Array.isArray(res.sessions)
+      ? res.sessions
+      : isRecord(res) && Array.isArray(res.items)
+        ? res.items
+        : [];
+  for (const row of rows) {
+    if (!isRecord(row)) continue;
+    const rowId = strTrim(row, "sessionId") ?? strTrim(row, "id");
+    if (rowId !== sessionId) continue;
+    const cwd = extractSessionCwd(row);
+    if (cwd) return cwd;
+  }
+  return undefined;
+}
+
+export async function resolveRuntimeSessionCwd(
   handle: MetisNodeHandle,
   sessionId: string,
 ): Promise<string | undefined> {
   try {
-    const res = await handle.fetchJson("/api/metis/acp/sessions");
-    const rows = Array.isArray(res)
-      ? res
-      : isRecord(res) && Array.isArray(res.sessions)
-        ? res.sessions
-        : isRecord(res) && Array.isArray(res.items)
-          ? res.items
-          : [];
-    for (const row of rows) {
-      if (!isRecord(row)) continue;
-      const rowId = strTrim(row, "sessionId") ?? strTrim(row, "id");
-      if (rowId !== sessionId) continue;
-      const cwd = extractSessionCwd(row);
-      if (cwd) return cwd;
+    const res = await handle.fetchJson("/api/metis/sessions");
+    return extractMatchingSessionCwd(res, sessionId);
+  } catch (error) {
+    const parsed =
+      error instanceof Error ? parseHttpErrorPayload(error.message) : {};
+    if (
+      parsed.status !== 404 ||
+      (parsed.code !== undefined && parsed.code !== "NOT_FOUND")
+    ) {
+      return undefined;
     }
+  }
+  try {
+    const res = await handle.fetchJson("/api/metis/acp/sessions");
+    return extractMatchingSessionCwd(res, sessionId);
   } catch {
-    // Ignore ACP lookup failures and fall through.
+    // Ignore legacy ACP lookup failures and fall through.
   }
   return undefined;
 }
+
+export const resolveAcpSessionCwd = resolveRuntimeSessionCwd;
 
 export async function resolveWorkspaceCwd(
   handle: MetisNodeHandle,
@@ -357,10 +380,10 @@ export async function resolveWorkspaceCwd(
   const effectiveSessionId =
     sessionId && !sessionId.startsWith("draft:") ? sessionId : undefined;
 
-  // Fast-path ACP sessions via /api/metis/acp/sessions (DSH session/list never contains acp-*).
+  // Fast-path ACP sessions via unified /api/metis/sessions (404 falls back to /api/metis/acp/sessions).
   if (effectiveSessionId?.startsWith("acp-")) {
-    const acpCwd = await resolveAcpSessionCwd(handle, effectiveSessionId);
-    if (acpCwd) return acpCwd;
+    const runtimeCwd = await resolveRuntimeSessionCwd(handle, effectiveSessionId);
+    if (runtimeCwd) return runtimeCwd;
   }
 
   // 1. Look up session cwd from session/list (bounded pagination if sessionId is specified).
@@ -429,10 +452,10 @@ export async function resolveWorkspaceCwd(
     // Ignore fallback failures and fall through.
   }
 
-  // 3. Final fallback for non-`acp-` prefixed ACP session IDs when DSH lookups miss.
+  // 3. Final fallback for non-`acp-` prefixed runtime session IDs when DSH lookups miss.
   if (effectiveSessionId && !effectiveSessionId.startsWith("acp-")) {
-    const acpCwd = await resolveAcpSessionCwd(handle, effectiveSessionId);
-    if (acpCwd) return acpCwd;
+    const runtimeCwd = await resolveRuntimeSessionCwd(handle, effectiveSessionId);
+    if (runtimeCwd) return runtimeCwd;
   }
 
   return undefined;

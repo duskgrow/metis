@@ -1,3 +1,4 @@
+import type { HostSessionSummary } from "@metis/protocol/runtime";
 import {
   buildWorkspaceEntries,
   bumpDiffRevision,
@@ -16,15 +17,8 @@ import {
 
 export { diffRevisionKey };
 import { mergeSessionTelemetry } from "./dsh-telemetry";
-import {
-  buildExternalModelEntries,
-  isAcpSessionId,
-  normalizeAcpSessionSummary,
-} from "./electron-acp";
-import {
-  normalizeAcpAvailableCommands,
-  slashCommandsSignature,
-} from "./slash-commands";
+import { buildExternalModelEntries } from "./electron-acp";
+import { slashCommandsSignature } from "./slash-commands";
 import {
   safeInvoke,
   type ElectronDesktopApi,
@@ -39,14 +33,26 @@ import {
   workspaceGitKey,
 } from "./path-utils";
 import {
+  mapAcpConfigOptionsToMode,
+  normalizePermissionMode,
+} from "./permission-modes";
+import {
   convertExternalEngineToProviderQuota,
   replaceNodeQuotas,
 } from "./quota-store";
+import {
+  applyHostTelemetryToTelemetry,
+  applyHostUsageToTelemetry,
+  extractConfigModelAndEffort,
+} from "./runtime-events";
 import { propagateArchivedToDescendants } from "./session-tree";
 import type {
   DesktopSnapshot,
   ExternalEngineInfo,
+  HostNode,
   SessionItem,
+  SessionStatus,
+  SessionTelemetry,
   WorkspaceEntry,
 } from "./types";
 
@@ -333,7 +339,9 @@ export function mergeNodeSessions(
         ? true
         : prev.unread;
     const queuedCount =
-      state.queuedMessagesBySession?.[s.id]?.length ?? prev.queuedCount;
+      state.queuedMessagesBySession?.[s.id]?.length ??
+      s.queuedCount ??
+      prev.queuedCount;
     const nextTitle =
       s.title === DEFAULT_SESSION_TITLE &&
       prev.title &&
@@ -367,6 +375,8 @@ export function mergeNodeSessions(
     const nextSubagentMode = s.subagentMode ?? prev.subagentMode;
     const nextSubagentLabel = s.subagentLabel ?? prev.subagentLabel;
     const nextSubagentName = s.subagentName ?? prev.subagentName;
+    const nextSubagentCanCancel =
+      s.subagentCanCancel ?? prev.subagentCanCancel;
     const nextSubagentTiming = s.subagentTiming ?? prev.subagentTiming;
     const preservedPrevChildren = prev.subagentChildren?.filter((child) =>
       incomingIds.has(child.id),
@@ -420,6 +430,9 @@ export function mergeNodeSessions(
         : {}),
       ...(nextSubagentName !== undefined
         ? { subagentName: nextSubagentName }
+        : {}),
+      ...(nextSubagentCanCancel !== undefined
+        ? { subagentCanCancel: nextSubagentCanCancel }
         : {}),
       ...(nextSubagentTiming !== undefined
         ? { subagentTiming: nextSubagentTiming }
@@ -562,6 +575,381 @@ function shouldSurfaceError(
   );
 }
 
+function mapHostSummaryStateToDesktopStatus(
+  state: HostSessionSummary["state"],
+  hasPendingPerms: boolean,
+  archived: boolean,
+): SessionStatus {
+  if (archived || state === "archived") return "archived";
+  if (hasPendingPerms) return "approval";
+  if (state === "error") return "idle";
+  return state;
+}
+
+function narrowSummarySubagentMode(
+  raw: HostSessionSummary["subagentMode"],
+): SessionItem["subagentMode"] {
+  if (raw === "one-shot" || raw === "continuable" || raw === "unknown") {
+    return raw;
+  }
+  return undefined;
+}
+
+export function normalizeHostSessionSummaries(
+  summaries: readonly HostSessionSummary[],
+  host: HostNode,
+  ws: NormalizedWorkspaceData,
+  state: DesktopSnapshot,
+  nowMs = Date.now(),
+): SessionItem[] {
+  const entries: Array<{
+    item: SessionItem;
+    explicitTitle: string | undefined;
+    ownSubagentLabel: string | undefined;
+    hasMatchedWorkspace: boolean;
+    isAcp: boolean;
+  }> = [];
+
+  for (const summary of summaries) {
+    const id = summary.sessionId?.trim();
+    if (!id) continue;
+    const isAcp = summary.protocol !== "dsh";
+    const driverId = summary.engineId.replace(/^acp:/u, "").trim() || "acp";
+    const origin: SessionItem["origin"] =
+      summary.origin === "subagent" ? "subagent" : undefined;
+    const subagentMode =
+      narrowSummarySubagentMode(summary.subagentMode) ??
+      (isAcp && origin === "subagent" ? "one-shot" : undefined);
+    const subagentLabel = summary.subagentLabel?.trim() || undefined;
+    const subagentName = summary.subagentName?.trim() || undefined;
+    const subagentCanCancel =
+      typeof summary.subagentCanCancel === "boolean"
+        ? summary.subagentCanCancel
+        : undefined;
+    const subagentTiming = summary.subagentTiming
+      ? {
+          settledMs: summary.subagentTiming.settledMs,
+          ...(summary.subagentTiming.active
+            ? {
+                active: {
+                  since: summary.subagentTiming.active.since,
+                  through: summary.subagentTiming.active.through,
+                },
+              }
+            : {}),
+          ...(summary.subagentTiming.lastTurnCompleted !== undefined
+            ? { lastTurnCompleted: summary.subagentTiming.lastTurnCompleted }
+            : {}),
+        }
+      : undefined;
+    const subagentChildren =
+      summary.subagentChildren && summary.subagentChildren.length > 0
+        ? summary.subagentChildren.map((child) => ({
+            id: child.id,
+            mode: child.mode,
+            ...(child.createdAt !== undefined
+              ? { createdAt: child.createdAt }
+              : {}),
+            ...(child.label ? { label: child.label } : {}),
+            ...(child.name ? { name: child.name } : {}),
+          }))
+        : undefined;
+
+    const rawCwd = summary.cwd?.trim() ?? "";
+    const matchedWs =
+      ws.bySessionId.get(id) ??
+      (summary.workspaceId
+        ? ws.entries.find((e) => e.id === summary.workspaceId)
+        : undefined) ??
+      (rawCwd
+        ? (ws.byPath.get(rawCwd) ??
+          ws.entries.find((e) => sameWorkspacePath(e.path, rawCwd)))
+        : undefined);
+    const effectiveCwd = rawCwd || matchedWs?.path || "";
+    const matchedHostWs = effectiveCwd
+      ? host.workspaceEntries?.find((e) => sameWorkspacePath(e.cwd, effectiveCwd))
+      : undefined;
+    const hasMatchedWorkspace = Boolean(matchedWs || matchedHostWs);
+
+    const isWorktree =
+      summary.isWorktree === true || matchedHostWs?.isWorktree === true
+        ? true
+        : undefined;
+    const rawMainRepoRoot = summary.mainRepoRoot?.trim() || undefined;
+    const mainRepoRoot = isWorktree
+      ? resolveMainRepoRootFromGit(
+          {
+            cwd: effectiveCwd,
+            isWorktree: true,
+            mainRepoRoot: rawMainRepoRoot,
+          },
+          matchedHostWs?.mainRepoRoot,
+        )
+      : rawMainRepoRoot;
+    const repoRoot = isWorktree ? mainRepoRoot : rawMainRepoRoot;
+    const isManagedWorktree = isWorktree
+      ? matchedHostWs?.isManagedWorktree ||
+        isLikelyManagedWorktreePath(effectiveCwd) ||
+        undefined
+      : undefined;
+    const mainHostWs =
+      isWorktree && mainRepoRoot
+        ? (host.workspaceEntries?.find(
+            (e) => !e.isWorktree && sameWorkspacePath(e.cwd, mainRepoRoot),
+          ) ??
+          host.workspaceEntries?.find((e) =>
+            sameWorkspacePath(e.cwd, mainRepoRoot),
+          ))
+        : undefined;
+    const mainRawWs =
+      isWorktree && mainRepoRoot
+        ? ws.entries.find((e) => sameWorkspacePath(e.path, mainRepoRoot))
+        : undefined;
+    const project =
+      isWorktree && mainRepoRoot
+        ? mainHostWs?.project ||
+          mainRawWs?.title ||
+          pathBaseName(mainRepoRoot) ||
+          matchedWs?.title ||
+          pathBaseName(effectiveCwd) ||
+          effectiveCwd ||
+          (isAcp ? "workspace" : host.name)
+        : isAcp
+          ? (!matchedHostWs?.isWorktree && matchedHostWs?.project) ||
+            matchedWs?.title ||
+            pathBaseName(effectiveCwd) ||
+            effectiveCwd ||
+            "workspace"
+          : (matchedWs?.title ??
+            (effectiveCwd ? pathBaseName(effectiveCwd) || effectiveCwd : host.name));
+
+    const archived =
+      summary.archived === true ||
+      summary.state === "archived" ||
+      ws.archivedIds.has(id);
+    const archivedAtMs =
+      archived &&
+      typeof summary.archivedAtMs === "number" &&
+      Number.isFinite(summary.archivedAtMs)
+        ? summary.archivedAtMs
+        : undefined;
+    const pinned = summary.pinned === true || ws.pinnedIds.has(id);
+    const cwdExists =
+      typeof summary.cwdExists === "boolean"
+        ? summary.cwdExists
+        : matchedHostWs?.pathExists;
+    const updatedAtMs = summary.lastActivityMs ?? summary.createdAtMs;
+    const branch = summary.branch?.trim() ?? "";
+
+    const pendingPerms = summary.pendingPermissions ?? [];
+    const status = mapHostSummaryStateToDesktopStatus(
+      summary.state,
+      pendingPerms.length > 0,
+      archived,
+    );
+
+    const configMeta = extractConfigModelAndEffort(summary.configOptions);
+    const provider =
+      summary.provider?.trim() || (isAcp ? summary.engineId : undefined);
+    const model = configMeta.model ?? summary.model?.trim() ?? undefined;
+    const effort = configMeta.effort ?? summary.effort?.trim() ?? undefined;
+    const permissionPreset =
+      normalizePermissionMode(summary.permissionMode) ??
+      mapAcpConfigOptionsToMode(summary.configOptions);
+    const engineLabel = isAcp
+      ? summary.engineDisplayName?.trim() || driverId
+      : undefined;
+
+    const explicitTitle = summary.title?.trim() || undefined;
+    const title =
+      origin === "subagent"
+        ? explicitTitle ||
+          subagentLabel ||
+          subagentName ||
+          (isAcp ? "Subagent" : DEFAULT_SESSION_TITLE)
+        : (explicitTitle ??
+          (isAcp ? `${driverId} 会话` : DEFAULT_SESSION_TITLE));
+
+    const telemetry: SessionTelemetry = {
+      hostName: host.name,
+      branch,
+      mcpConnected: 0,
+      backgroundJobs: status === "running" ? 1 : 0,
+      tokPerSec: 0,
+      cacheHitPct: 0,
+      contextPct: 0,
+      contextTokens: "",
+    };
+    applyHostTelemetryToTelemetry(telemetry, summary.lastTelemetry);
+    applyHostUsageToTelemetry(telemetry, summary.usage);
+
+    if (Array.isArray(summary.availableCommands)) {
+      if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
+      const prevCmds = state.commandsBySessionKey[id];
+      if (
+        !prevCmds ||
+        slashCommandsSignature(prevCmds) !==
+          slashCommandsSignature(summary.availableCommands)
+      ) {
+        state.commandsBySessionKey[id] = [...summary.availableCommands];
+      }
+    }
+
+    if (!archived && pendingPerms.length > 0) {
+      const first = pendingPerms[0]!;
+      const existing = state.pendingApprovalsBySession[id];
+      if (!existing || existing.id !== first.requestId) {
+        state.pendingApprovalsBySession[id] = {
+          id: first.requestId,
+          sessionId: id,
+          hostName: host.name,
+          cwd: effectiveCwd,
+          toolName: first.toolName || first.title || "工具调用",
+          command:
+            first.command ?? first.title ?? first.toolName ?? "请求执行操作",
+          riskLevel: "write",
+          reason: first.reason ?? first.title ?? "外部引擎请求权限确认",
+        };
+      }
+    }
+
+    const workspaceId = summary.workspaceId ?? matchedWs?.id;
+    const item: SessionItem = {
+      id,
+      title,
+      hostId: host.id,
+      hostName: host.name,
+      isRemote: !host.isLocal,
+      project,
+      ...(workspaceId ? { workspaceId } : {}),
+      cwd: effectiveCwd,
+      branch,
+      ...(isWorktree !== undefined ? { isWorktree } : {}),
+      ...(isManagedWorktree !== undefined ? { isManagedWorktree } : {}),
+      ...(repoRoot ? { repoRoot } : {}),
+      ...(mainRepoRoot ? { mainRepoRoot } : {}),
+      ...(!isWorktree && branch ? { baselineBranch: branch } : {}),
+      status,
+      unread: false,
+      pinned,
+      archived,
+      updatedLabel: formatRelativeTime(
+        isAcp ? (updatedAtMs ?? nowMs) : updatedAtMs,
+        nowMs,
+      ),
+      ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+      ...(archivedAtMs !== undefined ? { archivedAtMs } : {}),
+      ...(cwdExists !== undefined ? { cwdExists } : {}),
+      ...(engineLabel ? { engineLabel } : {}),
+      ...(summary.parentSessionId
+        ? { parentSessionId: summary.parentSessionId }
+        : {}),
+      ...(origin ? { origin } : {}),
+      ...(subagentMode ? { subagentMode } : {}),
+      ...(subagentLabel ? { subagentLabel } : {}),
+      ...(subagentName ? { subagentName } : {}),
+      ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
+      ...(subagentTiming ? { subagentTiming } : {}),
+      ...(subagentChildren ? { subagentChildren } : {}),
+      ...(summary.agentPreset ? { agentPreset: summary.agentPreset } : {}),
+      ...(permissionPreset ? { permissionPreset } : {}),
+      ...(summary.agentAvailable !== undefined
+        ? { agentAvailable: summary.agentAvailable }
+        : {}),
+      ...(summary.blank !== undefined ? { blank: summary.blank } : {}),
+      ...(summary.queuedCount !== undefined
+        ? { queuedCount: summary.queuedCount }
+        : {}),
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      telemetry,
+    };
+
+    entries.push({
+      item,
+      explicitTitle,
+      ownSubagentLabel: subagentLabel,
+      hasMatchedWorkspace,
+      isAcp,
+    });
+  }
+
+  // Second pass: cross-reference parent subagentChildren catalog, title fallback, and workspace inheritance.
+  const metaById = new Map(entries.map((e) => [e.item.id, e]));
+  const catalogByChildId = new Map<
+    string,
+    {
+      parentId: string;
+      entry: NonNullable<SessionItem["subagentChildren"]>[number];
+    }
+  >();
+  for (const { item } of entries) {
+    if (!item.subagentChildren) continue;
+    for (const child of item.subagentChildren) {
+      catalogByChildId.set(child.id, { parentId: item.id, entry: child });
+    }
+  }
+
+  for (const entry of entries) {
+    const { item } = entry;
+    if (item.origin !== "subagent") continue;
+
+    const cat = catalogByChildId.get(item.id);
+    if (!item.parentSessionId && cat?.parentId) {
+      item.parentSessionId = cat.parentId;
+    }
+    if (cat) {
+      if (cat.entry.name && !item.subagentName) {
+        item.subagentName = cat.entry.name;
+      }
+      if (cat.entry.label && !item.subagentLabel) {
+        item.subagentLabel = cat.entry.label;
+      }
+      if (
+        !item.subagentMode &&
+        cat.entry.mode &&
+        cat.entry.mode !== "external"
+      ) {
+        item.subagentMode = cat.entry.mode;
+      }
+    }
+
+    item.title =
+      entry.explicitTitle ||
+      entry.ownSubagentLabel ||
+      cat?.entry.label ||
+      cat?.entry.name ||
+      item.subagentName ||
+      (entry.isAcp ? "Subagent" : DEFAULT_SESSION_TITLE);
+
+    if (!entry.hasMatchedWorkspace && item.parentSessionId) {
+      let ancestorId: string | undefined = item.parentSessionId;
+      const visited = new Set<string>([item.id]);
+      let resolvedAncestor: SessionItem | undefined;
+      while (ancestorId && !visited.has(ancestorId)) {
+        visited.add(ancestorId);
+        const ancMeta = metaById.get(ancestorId);
+        if (!ancMeta) break;
+        resolvedAncestor = ancMeta.item;
+        if (ancMeta.hasMatchedWorkspace) break;
+        ancestorId = ancMeta.item.parentSessionId;
+      }
+      if (resolvedAncestor) {
+        if (resolvedAncestor.project) item.project = resolvedAncestor.project;
+        if (resolvedAncestor.cwd) item.cwd = resolvedAncestor.cwd;
+        if (!item.workspaceId && resolvedAncestor.workspaceId) {
+          item.workspaceId = resolvedAncestor.workspaceId;
+        }
+      }
+    }
+  }
+
+  const items = entries.map((e) => e.item);
+  propagateArchivedToDescendants(items);
+  return items;
+}
+
 export async function hydrateNodeData(
   api: ElectronDesktopApi,
   state: DesktopSnapshot,
@@ -572,12 +960,17 @@ export async function hydrateNodeData(
   if (!host || host.status !== "online" || host.lifecycle === "hidden")
     return undefined;
 
-  const [wsRes, sessRes, mcpRes, acpSessRes, runtimeEnginesRes] =
+  const useUnifiedSessions = typeof api.runtime?.sessions === "function";
+  const [wsRes, unifiedSessRes, legacySessRes, mcpRes, runtimeEnginesRes] =
     await Promise.all([
       safeInvoke(() => api.workspaces?.list({ nodeId })),
-      safeInvoke(() => api.sessions?.list({ nodeId })),
+      useUnifiedSessions
+        ? safeInvoke(() => api.runtime?.sessions?.({ nodeId }))
+        : Promise.resolve(undefined),
+      useUnifiedSessions
+        ? Promise.resolve(undefined)
+        : safeInvoke(() => api.sessions?.list({ nodeId })),
       safeInvoke(() => api.mcp?.status({ nodeId })),
-      safeInvoke(() => api.acp?.sessionsList({ nodeId })),
       safeInvoke(() => api.runtime?.engines({ nodeId })),
       hydrateNodeModelsAndSettings(api, state, nodeId),
     ]);
@@ -603,48 +996,33 @@ export async function hydrateNodeData(
     );
   }
 
-  const acpSessRaw =
-    acpSessRes?.ok &&
-    typeof acpSessRes.data === "object" &&
-    acpSessRes.data !== null
-      ? (acpSessRes.data as Record<string, unknown>).sessions
-      : undefined;
-  const acpSessions: SessionItem[] = Array.isArray(acpSessRaw)
-    ? acpSessRaw
-        .map((raw) => {
-          const normalized = normalizeAcpSessionSummary(raw, host);
-          if (
-            normalized &&
-            typeof raw === "object" &&
-            raw !== null &&
-            Array.isArray((raw as Record<string, unknown>).availableCommands)
-          ) {
-            const cmds = normalizeAcpAvailableCommands(
-              (raw as Record<string, unknown>).availableCommands,
-            );
-            if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
-            const prev = state.commandsBySessionKey[normalized.id];
-            if (
-              !prev ||
-              slashCommandsSignature(prev) !== slashCommandsSignature(cmds)
-            ) {
-              state.commandsBySessionKey[normalized.id] = cmds;
-            }
-          }
-          return normalized;
-        })
-        .filter((s): s is SessionItem => s !== null)
-    : state.sessions.filter((s) => s.hostId === nodeId && isAcpSessionId(s.id));
+  const nowMs = opts?.now ? opts.now() : Date.now();
+  const hasUnifiedSessions = Boolean(
+    unifiedSessRes?.ok && Array.isArray(unifiedSessRes.data?.sessions),
+  );
+  const hasLegacySessions = Boolean(
+    !useUnifiedSessions &&
+      legacySessRes?.ok &&
+      legacySessRes.data !== undefined,
+  );
 
-  if (sessRes?.ok && sessRes.data !== undefined) {
+  if (hasUnifiedSessions || hasLegacySessions) {
     const prevNodeSessionIds = state.sessions
       .filter((s) => s.hostId === nodeId)
       .map((s) => s.id);
-    const normalized = normalizeSessions(sessRes.data, host, wsData);
+    const incoming = hasUnifiedSessions
+      ? normalizeHostSessionSummaries(
+          unifiedSessRes!.data!.sessions,
+          host,
+          wsData,
+          state,
+          nowMs,
+        )
+      : normalizeSessions(legacySessRes!.data, host, wsData);
     state.sessions = mergeNodeSessions(
       state.sessions,
       nodeId,
-      [...acpSessions, ...normalized],
+      incoming,
       state,
       opts,
     );
@@ -669,19 +1047,13 @@ export async function hydrateNodeData(
     for (const s of state.sessions) {
       if (s.hostId === nodeId) s.telemetry.mcpConnected = activeMcp;
     }
-  } else if (acpSessions.length > 0) {
-    state.sessions = mergeNodeSessions(
-      state.sessions,
-      nodeId,
-      acpSessions,
-      state,
-      opts,
-    );
-    propagateArchivedToDescendants(state.sessions);
-  } else if (shouldSurfaceError(sessRes)) {
-    state.lastError = sessRes?.error
-      ? formatUserError(sessRes.error)
-      : `加载节点 ${host.name} 会话列表失败`;
+  } else {
+    const primaryRes = useUnifiedSessions ? unifiedSessRes : legacySessRes;
+    if (shouldSurfaceError(primaryRes)) {
+      state.lastError = primaryRes?.error
+        ? formatUserError(primaryRes.error)
+        : `加载节点 ${host.name} 会话列表失败`;
+    }
   }
 
   if (mcpRes?.ok && mcpRes.data !== undefined) {

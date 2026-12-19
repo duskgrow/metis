@@ -1127,7 +1127,7 @@ test("workspace:diff supports summaryOnly (1 RTT in turn mode), single-file file
   await adapter.dispose();
 });
 
-test("dispatches acp:* RPCs to /api/metis/acp/* endpoints on the target node", async () => {
+test("dispatches the 4 ACP engine-admin RPCs to /api/metis/acp/engines* and rejects the 12 retired acp:* session/quota RPCs", async () => {
   const calls: Array<{ path: string; method?: string; body?: string }> = [];
   const fakePool = createFakePool((cfg) =>
     createFakeHandle(cfg.nodeId, {
@@ -1166,33 +1166,67 @@ test("dispatches acp:* RPCs to /api/metis/acp/* endpoints on the target node", a
     assert.equal(calls[1]?.method, "POST");
     assert.deepEqual(JSON.parse(calls[1]?.body ?? "{}"), { driverId: "agy" });
 
-    const r3 = await adapter.call("local-private", "acp:quota", {
+    const r3 = await adapter.call("local-private", "acp:engineDisconnect", {
       nodeId: "local-private",
       driverId: "agy",
     });
     assert.equal(r3.ok, true);
-    assert.equal(calls[2]?.path, "/api/metis/acp/quota?driverId=agy");
+    assert.equal(calls[2]?.path, "/api/metis/acp/engines/disconnect");
+    assert.equal(calls[2]?.method, "POST");
 
-    const r4 = await adapter.call("local-private", "acp:sessionCreate", {
+    const r4 = await adapter.call("local-private", "acp:engineCustom", {
       nodeId: "local-private",
-      driverId: "agy",
-      cwd: "/srv/repo",
+      action: "add",
+      driverId: "custom-cli",
+      name: "Custom CLI",
+      command: "my-cli",
     });
     assert.equal(r4.ok, true);
-    assert.equal(calls[3]?.path, "/api/metis/acp/sessions");
-    assert.deepEqual(JSON.parse(calls[3]?.body ?? "{}"), {
-      driverId: "agy",
-      cwd: "/srv/repo",
-    });
+    assert.equal(calls[3]?.path, "/api/metis/acp/engines/custom");
+    assert.equal(calls[3]?.method, "POST");
+
+    const retired = [
+      "acp:quota",
+      "acp:sessionsList",
+      "acp:sessionCreate",
+      "acp:sessionEvents",
+      "acp:sessionPrompt",
+      "acp:sessionConfig",
+      "acp:sessionCancel",
+      "acp:sessionPermission",
+      "acp:sessionClose",
+      "acp:sessionArchive",
+      "acp:sessionRestore",
+      "acp:sessionDelete",
+    ];
+    for (const method of retired) {
+      const res = await adapter.call("local-private", method, {
+        nodeId: "local-private",
+        sessionId: "acp-agy-1",
+      });
+      assert.equal(res.ok, false, `Expected ${method} to be retired`);
+      assert.equal(res.code, "UNSUPPORTED_METHOD");
+    }
   } finally {
     await adapter.dispose();
   }
 });
 
-test("acp:sessionCancel preserves structured SUBAGENT_NOT_CANCELLABLE code from HTTP 400", async () => {
+test("sessions:stop preserves structured SUBAGENT_NOT_CANCELLABLE code from unified and legacy ACP fallback HTTP 400", async () => {
+  let unifiedNotFound = false;
   const fakePool = createFakePool((cfg) =>
     createFakeHandle(cfg.nodeId, {
       fetchJson: (path) => {
+        if (path === "/api/metis/sessions/cancel") {
+          if (unifiedNotFound) {
+            throw new Error(
+              'dsh-adapter: fetchJson(/api/metis/sessions/cancel) failed on node "local-private" with HTTP 404: {"error":"not_found"}',
+            );
+          }
+          throw new Error(
+            'dsh-adapter: fetchJson(/api/metis/sessions/cancel) failed on node "local-private" with HTTP 400: {"ok":false,"code":"SUBAGENT_NOT_CANCELLABLE","error":"ACP subagent session does not support cancellation"}',
+          );
+        }
         if (path === "/api/metis/acp/sessions/cancel") {
           throw new Error(
             'dsh-adapter: fetchJson(/api/metis/acp/sessions/cancel) failed on node "local-private" with HTTP 400: {"ok":false,"code":"SUBAGENT_NOT_CANCELLABLE","error":"ACP subagent session does not support cancellation"}',
@@ -1210,14 +1244,26 @@ test("acp:sessionCancel preserves structured SUBAGENT_NOT_CANCELLABLE code from 
     nextId: () => "id-acp-cancel",
   });
   try {
-    const res = await adapter.call("local-private", "acp:sessionCancel", {
+    const unifiedRes = await adapter.call("local-private", "sessions:stop", {
       nodeId: "local-private",
       sessionId: "acp-agy-sub-child-1",
     });
-    assert.equal(res.ok, false);
-    assert.equal(res.code, "SUBAGENT_NOT_CANCELLABLE");
+    assert.equal(unifiedRes.ok, false);
+    assert.equal(unifiedRes.code, "SUBAGENT_NOT_CANCELLABLE");
     assert.equal(
-      res.error,
+      unifiedRes.error,
+      "ACP subagent session does not support cancellation",
+    );
+
+    unifiedNotFound = true;
+    const fallbackRes = await adapter.call("local-private", "sessions:stop", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-sub-child-1",
+    });
+    assert.equal(fallbackRes.ok, false);
+    assert.equal(fallbackRes.code, "SUBAGENT_NOT_CANCELLABLE");
+    assert.equal(
+      fallbackRes.error,
       "ACP subagent session does not support cancellation",
     );
   } finally {
@@ -2468,9 +2514,10 @@ test("pumpSessionFollow suppresses transient carrier errors from the remote stre
   }
 });
 
-test("resolveWorkspaceCwd resolves acp-* sessions via /api/metis/acp/sessions so workspace:diff and workspace:git work for ACP", async () => {
+test("resolveWorkspaceCwd resolves acp-* sessions via unified /api/metis/sessions (with 404 fallback to /api/metis/acp/sessions) so workspace:diff and workspace:git work for ACP", async () => {
   const fetchedUrls: string[] = [];
   let sessionListCalls = 0;
+  let unifiedSessions404 = false;
   const fakePool = createFakePool((cfg) =>
     createFakeHandle(cfg.nodeId, {
       invoke: (service, method) => {
@@ -2482,6 +2529,19 @@ test("resolveWorkspaceCwd resolves acp-* sessions via /api/metis/acp/sessions so
       },
       fetchJson: (path) => {
         fetchedUrls.push(path);
+        if (path === "/api/metis/sessions") {
+          if (unifiedSessions404) {
+            throw new Error(
+              'dsh-adapter: fetchJson(/api/metis/sessions) failed with HTTP 404: {"ok":false,"code":"NOT_FOUND"}',
+            );
+          }
+          return {
+            sessions: [
+              { sessionId: "acp-claude-123", cwd: "/srv/acp-repo" },
+              { sessionId: "acp-other", cwd: "/srv/other-repo" },
+            ],
+          };
+        }
         if (path === "/api/metis/acp/sessions") {
           return {
             sessions: [
@@ -2516,15 +2576,24 @@ test("resolveWorkspaceCwd resolves acp-* sessions via /api/metis/acp/sessions so
     }),
   );
 
-  // Direct unit check on resolveWorkspaceCwd
+  // Direct unit check on resolveWorkspaceCwd (unified /api/metis/sessions first, 404 fallback to /api/metis/acp/sessions)
+  let directUnified404 = false;
   const directHandle = createFakeHandle("local-private", {
     invoke: () => {
       throw new Error("should not call DSH session/list for acp-* fast path");
     },
     fetchJson: (path) => {
-      if (path === "/api/metis/acp/sessions") {
+      if (path === "/api/metis/sessions") {
+        if (directUnified404) {
+          throw new Error("GET /api/metis/sessions failed: HTTP 404 Not Found");
+        }
         return {
           sessions: [{ sessionId: "acp-42", cwd: "/srv/acp-direct" }],
+        };
+      }
+      if (path === "/api/metis/acp/sessions") {
+        return {
+          sessions: [{ sessionId: "acp-42", cwd: "/srv/acp-direct-legacy" }],
         };
       }
       return {};
@@ -2533,6 +2602,11 @@ test("resolveWorkspaceCwd resolves acp-* sessions via /api/metis/acp/sessions so
   assert.equal(
     await resolveWorkspaceCwd(directHandle.handle, "acp-42"),
     "/srv/acp-direct",
+  );
+  directUnified404 = true;
+  assert.equal(
+    await resolveWorkspaceCwd(directHandle.handle, "acp-42"),
+    "/srv/acp-direct-legacy",
   );
 
   const adapter = createNodeRpcAdapter({
@@ -2559,10 +2633,12 @@ test("resolveWorkspaceCwd resolves acp-* sessions via /api/metis/acp/sessions so
     }
     assert.equal(sessionListCalls, 0);
     assert.deepEqual(fetchedUrls, [
-      "/api/metis/acp/sessions",
+      "/api/metis/sessions",
       "/api/metis/workspace-diff?cwd=%2Fsrv%2Facp-repo",
     ]);
 
+    // Legacy 404 fallback for workspace:git
+    unifiedSessions404 = true;
     fetchedUrls.length = 0;
     const gitRes = await adapter.call<{ isGitRepo: boolean; branch: string }>(
       "local-private",
@@ -2579,6 +2655,7 @@ test("resolveWorkspaceCwd resolves acp-* sessions via /api/metis/acp/sessions so
       assert.equal(gitRes.data.branch, "main");
     }
     assert.deepEqual(fetchedUrls, [
+      "/api/metis/sessions",
       "/api/metis/acp/sessions",
       "/api/metis/workspace-git?cwd=%2Fsrv%2Facp-repo&mode=head",
     ]);
@@ -2610,6 +2687,11 @@ test("workspace:files and workspace:readFile support explicit cwd, draft, ACP, a
       },
       fetchJson: (path) => {
         fetchedUrls.push(path);
+        if (path === "/api/metis/sessions") {
+          return {
+            sessions: [{ sessionId: "acp-99", cwd: "/srv/acp-files-repo" }],
+          };
+        }
         if (path === "/api/metis/acp/sessions") {
           return {
             sessions: [{ sessionId: "acp-99", cwd: "/srv/acp-files-repo" }],
@@ -2694,7 +2776,7 @@ test("workspace:files and workspace:readFile support explicit cwd, draft, ACP, a
       "/api/metis/workspace-file?cwd=%2Fsrv%2Fdraft-ws&path=README.md&startLine=1&endLine=200",
     );
 
-    // 3. ACP session without explicit cwd resolves via /api/metis/acp/sessions then HTTP
+    // 3. ACP session without explicit cwd resolves via unified /api/metis/sessions then HTTP
     fetchedUrls.length = 0;
     const acpFiles = await adapter.call("local-private", "workspace:files", {
       nodeId: "local-private",
@@ -2703,7 +2785,7 @@ test("workspace:files and workspace:readFile support explicit cwd, draft, ACP, a
     });
     assert.equal(acpFiles.ok, true);
     assert.deepEqual(fetchedUrls, [
-      "/api/metis/acp/sessions",
+      "/api/metis/sessions",
       "/api/metis/workspace-files?cwd=%2Fsrv%2Facp-files-repo",
     ]);
 
@@ -2715,7 +2797,7 @@ test("workspace:files and workspace:readFile support explicit cwd, draft, ACP, a
     });
     assert.equal(acpRead.ok, true);
     assert.deepEqual(fetchedUrls, [
-      "/api/metis/acp/sessions",
+      "/api/metis/sessions",
       "/api/metis/workspace-file?cwd=%2Fsrv%2Facp-files-repo&path=src%2Findex.ts",
     ]);
 
@@ -3057,13 +3139,28 @@ test("approval waterfall honors session allow grants", async () => {
   }
 });
 
-test("acp:sessionPermission forwards rememberSession for session-level grants", async () => {
-  const bodies: Array<Record<string, unknown>> = [];
+test("attention:respondApproval forwards rememberSession to unified route and legacy ACP fallback on 404", async () => {
+  const unifiedBodies: Array<Record<string, unknown>> = [];
+  const legacyBodies: Array<Record<string, unknown>> = [];
+  let unifiedNotFound = false;
   const fakePool = createFakePool((nodeId) =>
     createFakeHandle(nodeId, {
       fetchJson: (path, init) => {
+        if (path === "/api/metis/sessions/permission") {
+          if (unifiedNotFound) {
+            throw new Error(
+              'dsh-adapter: fetchJson(/api/metis/sessions/permission) failed on node "local-private" with HTTP 404: {"error":"not_found"}',
+            );
+          }
+          unifiedBodies.push(
+            JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+          );
+          return { ok: true };
+        }
         if (path === "/api/metis/acp/sessions/permission") {
-          bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          legacyBodies.push(
+            JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+          );
           return { ok: true };
         }
         throw new Error(`unexpected fetch ${path}`);
@@ -3077,18 +3174,43 @@ test("acp:sessionPermission forwards rememberSession for session-level grants", 
     exchangeCookie: async () => "dsh_sid=local",
   });
   try {
-    const res = await adapter.call("local-private", "acp:sessionPermission", {
+    const res = await adapter.call("local-private", "attention:respondApproval", {
       nodeId: "local-private",
       sessionId: "acp-agy-1",
       requestId: "req-1",
+      decision: "approve",
       optionId: "allow_once",
       rememberSession: true,
     });
     assert.equal(res.ok, true);
-    assert.deepEqual(bodies, [
+    assert.deepEqual(unifiedBodies, [
       {
         sessionId: "acp-agy-1",
         requestId: "req-1",
+        decision: "allow_session",
+        optionId: "allow_once",
+        rememberSession: true,
+      },
+    ]);
+
+    unifiedNotFound = true;
+    const fallbackRes = await adapter.call(
+      "local-private",
+      "attention:respondApproval",
+      {
+        nodeId: "local-private",
+        sessionId: "acp-agy-1",
+        requestId: "req-2",
+        decision: "approve",
+        optionId: "allow_once",
+        rememberSession: true,
+      },
+    );
+    assert.equal(fallbackRes.ok, true);
+    assert.deepEqual(legacyBodies, [
+      {
+        sessionId: "acp-agy-1",
+        requestId: "req-2",
         optionId: "allow_once",
         rememberSession: true,
       },
@@ -4117,7 +4239,7 @@ test("workspace:diff turn mode aggregates DSH subagent turns with same-cwd dedup
   }
 });
 
-test("runtime:quotas, runtime:quotaRefresh, and acp:quota mode dispatch against modern runtime routes", async () => {
+test("runtime:quotas and runtime:quotaRefresh mode dispatch against modern runtime routes", async () => {
   const calls: Array<{ path: string; method?: string; body?: string }> = [];
   const fakePool = createFakePool((cfg) =>
     createFakeHandle(cfg.nodeId, {
@@ -4238,14 +4360,6 @@ test("runtime:quotas, runtime:quotaRefresh, and acp:quota mode dispatch against 
       sourceKey: "acp:agy",
       mode: "manual",
     });
-
-    const acpRes = await adapter.call("local-private", "acp:quota", {
-      nodeId: "local-private",
-      driverId: "agy",
-      mode: "auto",
-    });
-    assert.equal(acpRes.ok, true);
-    assert.equal(calls[2]?.path, "/api/metis/acp/quota?driverId=agy&mode=auto");
   } finally {
     await adapter.dispose();
   }

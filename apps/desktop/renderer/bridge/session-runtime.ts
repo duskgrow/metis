@@ -244,7 +244,7 @@ export function createAcpSessionRuntimeAdapter(
       return isAcpProvider(provider);
     },
     async archiveTree(nodeId, rootId, descendantIds, opts) {
-      if (!api.acp?.sessionArchive) {
+      if (!api.sessions?.archive) {
         return {
           result: {
             ok: false,
@@ -255,10 +255,10 @@ export function createAcpSessionRuntimeAdapter(
         };
       }
       const result = await safeInvoke(() =>
-        api.acp?.sessionArchive?.({
+        api.sessions?.archive({
           nodeId,
           sessionId: rootId,
-          ...(opts?.force ? { force: true } : {}),
+          ...(opts?.force ? { stopActivity: true, force: true } : {}),
         }),
       );
       const succeeded = isIpcSuccess(result);
@@ -274,7 +274,7 @@ export function createAcpSessionRuntimeAdapter(
       };
     },
     async restoreTree(nodeId, rootId, descendantIds) {
-      if (!api.acp?.sessionRestore) {
+      if (!api.sessions?.restore) {
         return {
           result: {
             ok: false,
@@ -285,7 +285,7 @@ export function createAcpSessionRuntimeAdapter(
         };
       }
       const result = await safeInvoke(() =>
-        api.acp?.sessionRestore?.({ nodeId, sessionId: rootId }),
+        api.sessions?.restore({ nodeId, sessionId: rootId }),
       );
       return {
         result,
@@ -293,29 +293,20 @@ export function createAcpSessionRuntimeAdapter(
       };
     },
     async deleteTree(nodeId, rootId, descendantIds, opts) {
-      const invokeDelete = api.sessions?.delete
-        ? () =>
-            api.sessions?.delete?.({
-              nodeId,
-              sessionId: rootId,
-              ...(opts?.force ? { force: true } : {}),
-            })
-        : api.acp?.sessionDelete
-          ? () =>
-              api.acp?.sessionDelete?.({
-                nodeId,
-                sessionId: rootId,
-                ...(opts?.force ? { force: true } : {}),
-              })
-          : undefined;
-      if (!invokeDelete) {
+      if (!api.sessions?.delete) {
         return {
           ok: false,
           code: "UNSUPPORTED_METHOD",
           error: "当前宿主暂不支持删除外部引擎会话",
         };
       }
-      const result = await safeInvoke(invokeDelete);
+      const result = await safeInvoke(() =>
+        api.sessions?.delete?.({
+          nodeId,
+          sessionId: rootId,
+          ...(opts?.force ? { force: true } : {}),
+        }),
+      );
       if (isIpcSuccess(result)) {
         acpPoller?.stopPolling(rootId);
         for (const descId of descendantIds) {
@@ -324,44 +315,37 @@ export function createAcpSessionRuntimeAdapter(
       }
       return result;
     },
-    async stopSession(nodeId, sessionId) {
+    async stopSession(nodeId, sessionId, session) {
       acpPoller?.stopPolling(sessionId);
+      const isSubagent = session?.origin === "subagent";
       return safeInvoke(() =>
-        api.acp?.sessionCancel?.({ nodeId, sessionId }),
+        api.sessions?.stop({
+          nodeId,
+          sessionId,
+          ...(isSubagent ? { isSubagent: true } : {}),
+        }),
       );
     },
     async selectModel(req) {
-      if (!req.sessionId || !api.acp?.sessionConfig) {
+      if (!req.sessionId || !api.models?.select) {
         return { ok: true, data: {} };
       }
-      const tasks: Array<Promise<ElectronIpcResult | undefined>> = [];
-      if (req.model && req.model !== "default") {
-        tasks.push(
-          safeInvoke(() =>
-            api.acp?.sessionConfig({
-              nodeId: req.nodeId,
-              sessionId: req.sessionId!,
-              configId: "model",
-              value: req.model,
-            }),
-          ),
-        );
+      const effectiveModel =
+        req.model && req.model !== "default" ? req.model : undefined;
+      if (!effectiveModel && !req.reasoningEffort) {
+        return { ok: true, data: {} };
       }
-      if (req.reasoningEffort) {
-        tasks.push(
-          safeInvoke(() =>
-            api.acp?.sessionConfig({
-              nodeId: req.nodeId,
-              sessionId: req.sessionId!,
-              configId: "thought_level",
-              value: req.reasoningEffort!,
-            }),
-          ),
-        );
-      }
-      const results = await Promise.all(tasks);
-      const failed = results.find((r) => r && !r.ok);
-      return failed ?? results[0] ?? { ok: true, data: {} };
+      return safeInvoke(() =>
+        api.models?.select({
+          nodeId: req.nodeId,
+          sessionId: req.sessionId!,
+          provider: req.provider,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(req.reasoningEffort
+            ? { reasoningEffort: req.reasoningEffort }
+            : {}),
+        }),
+      );
     },
     stopTracking(sessionIds) {
       for (const id of sessionIds) {

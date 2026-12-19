@@ -2392,6 +2392,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly session: AcpSessionSummary
     readonly events: readonly AcpSessionEventEnvelope[]
     readonly resetRequired?: boolean
+    readonly hasPriorMessages?: boolean
     readonly engine?: AcpEngineSummary
   } {
     const tracked = this.trackedSessions.get(sessionId)
@@ -2415,9 +2416,20 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       sinceSeq > 0
         ? tracked.events.filter((e) => e.seq > sinceSeq)
         : coalesceSessionEvents(tracked.events)
+    const hasPriorMessages =
+      sinceSeq > 0 && tracked.origin === 'subagent'
+        ? tracked.compactedUpToSeq > 0 ||
+          tracked.events.some(
+            (e) =>
+              e.seq <= sinceSeq &&
+              (e.event.kind === 'session_message' ||
+                e.event.kind === 'message_chunk'),
+          )
+        : undefined
     return {
       session: this.toSessionSummary(tracked),
       events,
+      ...(hasPriorMessages !== undefined ? { hasPriorMessages } : {}),
       ...(driver ? { engine: this.buildEngineSummary(driver) } : {}),
     }
   }

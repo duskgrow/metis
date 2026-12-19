@@ -2,6 +2,7 @@ import {
   DEFAULT_HOST_RUNTIME_CAPABILITIES,
   METIS_RUNTIME_ROUTES,
   parseHostEngineProtocol,
+  parseHostPermissionDecision,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseHostSessionState,
@@ -14,16 +15,24 @@ import {
   type HostCreateSessionResponse,
   type HostEngineProtocol,
   type HostEnginesListResponse,
+  type HostPendingPermissionSummary,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
+  type HostRespondPermissionRequest,
+  type HostRespondPermissionResponse,
   type HostRuntimeCapabilities,
   type HostRuntimeEngineDescriptor,
   type HostSessionArchiveRequest,
+  type HostSessionAttachmentRequest,
+  type HostSessionAttachmentResponse,
   type HostSessionCancelRequest,
   type HostSessionCancelResponse,
+  type HostSessionConfigOption,
+  type HostSessionConfigOptionChoice,
   type HostSessionConfigRequest,
   type HostSessionConfigResponse,
   type HostSessionDeleteRequest,
+  type HostSessionEventsEngineSummary,
   type HostSessionEventsQuery,
   type HostSessionEventsResponse,
   type HostSessionMutationResponse,
@@ -33,9 +42,13 @@ import {
   type HostSessionRestoreRequest,
   type HostSessionSubagentMode,
   type HostSessionSummary,
+  type HostSessionTelemetrySummary,
+  type HostSessionUsageSummary,
   type HostSessionsListResponse,
   type HostSetPermissionModeRequest,
   type HostSetPermissionModeResponse,
+  type HostSubagentChildSummary,
+  type HostSubagentTimingSummary,
   type MetisMessageAttachment,
   type MetisPermissionRequestOption,
   type MetisSessionEvent,
@@ -71,6 +84,8 @@ export interface MetisRuntimeClient {
   cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse>
   setSessionConfig(req: HostSessionConfigRequest): Promise<HostSessionConfigResponse>
   setPermissionMode(req: HostSetPermissionModeRequest): Promise<HostSetPermissionModeResponse>
+  respondPermission(req: HostRespondPermissionRequest): Promise<HostRespondPermissionResponse>
+  getSessionAttachment(req: HostSessionAttachmentRequest): Promise<HostSessionAttachmentResponse>
   archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse>
   restoreSession(req: HostSessionRestoreRequest): Promise<HostSessionMutationResponse>
   deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse>
@@ -391,6 +406,264 @@ function normalizeHostQuotasResponse(raw: unknown): HostQuotasResponse {
   return { quotas, revision }
 }
 
+function normalizeConfigOptionChoice(value: unknown): HostSessionConfigOptionChoice | undefined {
+  if (!isRecord(value)) return undefined
+  const val = nonEmptyString(value.value)
+  if (!val) return undefined
+  const name = nonEmptyString(value.name) ?? val
+  const description = nonEmptyString(value.description)
+  return {
+    value: val,
+    name,
+    ...(description !== undefined ? { description } : {}),
+  }
+}
+
+function normalizeConfigOptions(raw: unknown): HostSessionConfigOption[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: HostSessionConfigOption[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    const id = nonEmptyString(item.id)
+    if (!id) continue
+    const name = nonEmptyString(item.name)
+    const category = nonEmptyString(item.category)
+    const type = nonEmptyString(item.type)
+    const currentValue = nonEmptyString(item.currentValue)
+    let options: HostSessionConfigOptionChoice[] | undefined
+    if (Array.isArray(item.options)) {
+      const normalizedChoices: HostSessionConfigOptionChoice[] = []
+      for (const choice of item.options) {
+        const parsed = normalizeConfigOptionChoice(choice)
+        if (parsed) normalizedChoices.push(parsed)
+      }
+      options = normalizedChoices
+    }
+    out.push({
+      id,
+      ...(name !== undefined ? { name } : {}),
+      ...(category !== undefined ? { category } : {}),
+      ...(type !== undefined ? { type } : {}),
+      ...(currentValue !== undefined ? { currentValue } : {}),
+      ...(options !== undefined ? { options } : {}),
+    })
+  }
+  return out
+}
+
+function normalizePendingPermissions(raw: unknown): HostPendingPermissionSummary[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: HostPendingPermissionSummary[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    const requestId = nonEmptyString(item.requestId)
+    if (!requestId) continue
+    const title = nonEmptyString(item.title)
+    const toolName = nonEmptyString(item.toolName) ?? title ?? 'tool'
+    const callId = nonEmptyString(item.callId) ?? nonEmptyString(item.toolCallId)
+    const reason = nonEmptyString(item.reason)
+    const command = typeof item.command === 'string' ? item.command : undefined
+    const options = normalizePermissionOptions(item.options)
+    const createdAtMs = finiteNumber(item.createdAtMs)
+    out.push({
+      requestId,
+      toolName,
+      ...(callId !== undefined ? { callId } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+      ...(command !== undefined ? { command } : {}),
+      ...(item.rawInput !== undefined ? { rawInput: item.rawInput } : {}),
+      ...(options !== undefined ? { options } : {}),
+      ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+    })
+  }
+  return out
+}
+
+function normalizeUsageSummary(raw: unknown): HostSessionUsageSummary | undefined {
+  if (!isRecord(raw)) return undefined
+  const contextUsedTokens = finiteNumber(raw.contextUsedTokens)
+  const contextWindowTokens = finiteNumber(raw.contextWindowTokens)
+  const inputTokens = finiteNumber(raw.inputTokens) ?? finiteNumber(raw.uncachedInputTokens)
+  const outputTokens = finiteNumber(raw.outputTokens)
+  const cacheReadTokens = finiteNumber(raw.cacheReadTokens) ?? finiteNumber(raw.cachedReadTokens)
+  const cacheWriteTokens = finiteNumber(raw.cacheWriteTokens) ?? finiteNumber(raw.cachedWriteTokens)
+  const cacheHitPct = finiteNumber(raw.cacheHitPct)
+  const thoughtTokens = finiteNumber(raw.thoughtTokens)
+  const totalTokens = finiteNumber(raw.totalTokens)
+  const costUsd = finiteNumber(raw.costUsd)
+  const systemTokens = finiteNumber(raw.systemTokens)
+  const toolsTokens = finiteNumber(raw.toolsTokens)
+  const messageTokens = finiteNumber(raw.messageTokens)
+
+  if (
+    contextUsedTokens === undefined &&
+    contextWindowTokens === undefined &&
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    cacheReadTokens === undefined &&
+    cacheWriteTokens === undefined &&
+    cacheHitPct === undefined &&
+    thoughtTokens === undefined &&
+    totalTokens === undefined &&
+    costUsd === undefined &&
+    systemTokens === undefined &&
+    toolsTokens === undefined &&
+    messageTokens === undefined
+  ) {
+    return undefined
+  }
+
+  return {
+    ...(contextUsedTokens !== undefined ? { contextUsedTokens } : {}),
+    ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(cacheHitPct !== undefined ? { cacheHitPct } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(systemTokens !== undefined ? { systemTokens } : {}),
+    ...(toolsTokens !== undefined ? { toolsTokens } : {}),
+    ...(messageTokens !== undefined ? { messageTokens } : {}),
+  }
+}
+
+function normalizeTelemetrySummary(raw: unknown): HostSessionTelemetrySummary | undefined {
+  if (!isRecord(raw)) return undefined
+  const turnId = nonEmptyString(raw.turnId)
+  const startedAtMs = finiteNumber(raw.startedAtMs)
+  const completedAtMs = finiteNumber(raw.completedAtMs)
+  const tokPerSec = finiteNumber(raw.tokPerSec) ?? finiteNumber(raw.estimatedTokPerSec)
+  const ttftMs = finiteNumber(raw.ttftMs)
+  const llmMs = finiteNumber(raw.llmMs)
+  const toolMs = finiteNumber(raw.toolMs) ?? finiteNumber(raw.toolDurationMs)
+  const durationMs = finiteNumber(raw.durationMs) ?? finiteNumber(raw.totalMs)
+  const toolCallCount = finiteNumber(raw.toolCallCount)
+  const outputChars = finiteNumber(raw.outputChars)
+  const stopReason = nonEmptyString(raw.stopReason)
+  const usage = normalizeUsageSummary(raw.usage)
+
+  if (
+    turnId === undefined &&
+    startedAtMs === undefined &&
+    completedAtMs === undefined &&
+    tokPerSec === undefined &&
+    ttftMs === undefined &&
+    llmMs === undefined &&
+    toolMs === undefined &&
+    durationMs === undefined &&
+    toolCallCount === undefined &&
+    outputChars === undefined &&
+    stopReason === undefined &&
+    usage === undefined
+  ) {
+    return undefined
+  }
+
+  return {
+    ...(turnId !== undefined ? { turnId } : {}),
+    ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+    ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+    ...(tokPerSec !== undefined ? { tokPerSec } : {}),
+    ...(ttftMs !== undefined ? { ttftMs } : {}),
+    ...(llmMs !== undefined ? { llmMs } : {}),
+    ...(toolMs !== undefined ? { toolMs } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(toolCallCount !== undefined ? { toolCallCount } : {}),
+    ...(outputChars !== undefined ? { outputChars } : {}),
+    ...(stopReason !== undefined ? { stopReason } : {}),
+    ...(usage !== undefined ? { usage } : {}),
+  }
+}
+
+function normalizeSubagentTiming(raw: unknown): HostSubagentTimingSummary | undefined {
+  if (!isRecord(raw)) return undefined
+  const settledMs = finiteNumber(raw.settledMs)
+  let active: { readonly since: number; readonly through: number } | undefined
+  if (isRecord(raw.active)) {
+    const since = finiteNumber(raw.active.since)
+    const through = finiteNumber(raw.active.through)
+    if (since !== undefined && through !== undefined) {
+      active = { since, through }
+    }
+  }
+  const lastTurnCompleted =
+    typeof raw.lastTurnCompleted === 'boolean' ? raw.lastTurnCompleted : undefined
+  if (settledMs === undefined && active === undefined && lastTurnCompleted === undefined) {
+    return undefined
+  }
+  return {
+    settledMs: settledMs ?? 0,
+    ...(active !== undefined ? { active } : {}),
+    ...(lastTurnCompleted !== undefined ? { lastTurnCompleted } : {}),
+  }
+}
+
+function normalizeSubagentChildren(raw: unknown): HostSubagentChildSummary[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: HostSubagentChildSummary[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    const id = nonEmptyString(item.id)
+    if (!id) continue
+    const mode: HostSessionSubagentMode =
+      typeof item.mode === 'string' && SESSION_SUBAGENT_MODES.has(item.mode)
+        ? (item.mode as HostSessionSubagentMode)
+        : 'unknown'
+    const createdAt = finiteNumber(item.createdAt)
+    const label = nonEmptyString(item.label)
+    const name = nonEmptyString(item.name)
+    out.push({
+      id,
+      ...(createdAt !== undefined ? { createdAt } : {}),
+      mode,
+      ...(label !== undefined ? { label } : {}),
+      ...(name !== undefined ? { name } : {}),
+    })
+  }
+  return out
+}
+
+function normalizeEventsEngineSummary(raw: unknown): HostSessionEventsEngineSummary | undefined {
+  if (!isRecord(raw)) return undefined
+  const engineId = nonEmptyString(raw.engineId) ?? nonEmptyString(raw.id)
+  if (!engineId) return undefined
+  const displayName = nonEmptyString(raw.displayName)
+  const protocol = parseHostEngineProtocol(raw.protocol)
+  let tier: HostSessionEventsEngineSummary['tier']
+  if (isRecord(raw.tier)) {
+    const id = nonEmptyString(raw.tier.id)
+    const name = nonEmptyString(raw.tier.name)
+    if (id && name) {
+      const upgradeUri = safeHttpsUrl(raw.tier.upgradeUri)
+      tier = { id, name, ...(upgradeUri !== undefined ? { upgradeUri } : {}) }
+    }
+  }
+  const quota = normalizeProviderQuotaSnapshot(raw.quota)
+  const quotaCooldownUntilMs = finiteNumber(raw.quotaCooldownUntilMs)
+  return {
+    engineId,
+    ...(displayName !== undefined ? { displayName } : {}),
+    ...(protocol !== undefined ? { protocol } : {}),
+    ...(tier !== undefined ? { tier } : {}),
+    ...(quota !== undefined ? { quota } : {}),
+    ...(quotaCooldownUntilMs !== undefined ? { quotaCooldownUntilMs } : {}),
+  }
+}
+
+function normalizeStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: string[] = []
+  for (const item of raw) {
+    const value = nonEmptyString(item)
+    if (value) out.push(value)
+  }
+  return out.length > 0 ? out : undefined
+}
+
 function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined {
   if (!isRecord(value)) return undefined
   const sessionId = nonEmptyString(value.sessionId)
@@ -399,15 +672,37 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
   const protocol = parseHostEngineProtocol(value.protocol) ?? 'dsh'
   const provider = nonEmptyString(value.provider)
   const engineId = nonEmptyString(value.engineId) ?? provider ?? protocol
+  const engineDisplayName = nonEmptyString(value.engineDisplayName)
   const cwd = typeof value.cwd === 'string' ? value.cwd : ''
+  const workspaceId = nonEmptyString(value.workspaceId)
   const title = nonEmptyString(value.title)
   const state = parseHostSessionState(value.state) ?? (value.archived === true ? 'archived' : 'idle')
   const archived = typeof value.archived === 'boolean' ? value.archived : state === 'archived'
+  const archivedAtMs = finiteNumber(value.archivedAtMs)
+  const pinned = typeof value.pinned === 'boolean' ? value.pinned : undefined
+  const blank = typeof value.blank === 'boolean' ? value.blank : undefined
+  const agentAvailable = typeof value.agentAvailable === 'boolean' ? value.agentAvailable : undefined
+  const agentPreset = nonEmptyString(value.agentPreset)
+  const cwdExists = typeof value.cwdExists === 'boolean' ? value.cwdExists : undefined
+  const isWorktree = typeof value.isWorktree === 'boolean' ? value.isWorktree : undefined
+  const mainRepoRoot = nonEmptyString(value.mainRepoRoot)
+  const branch = nonEmptyString(value.branch)
   const createdAtMs = finiteNumber(value.createdAtMs)
   const lastActivityMs = finiteNumber(value.lastActivityMs)
   const model = nonEmptyString(value.model)
   const effort = nonEmptyString(value.effort)
   const permissionMode = parseHostPermissionMode(value.permissionMode)
+  const lastSeq = nonNegativeInt(value.lastSeq)
+  const asOfSeq = nonNegativeInt(value.asOfSeq)
+  const queuedCount = nonNegativeInt(value.queuedCount)
+  const tier = nonEmptyString(value.tier)
+  const configOptions = normalizeConfigOptions(value.configOptions)
+  const availableCommands = Array.isArray(value.availableCommands)
+    ? normalizeSlashCommandList(value.availableCommands)
+    : undefined
+  const pendingPermissions = normalizePendingPermissions(value.pendingPermissions)
+  const usage = normalizeUsageSummary(value.usage)
+  const lastTelemetry = normalizeTelemetrySummary(value.lastTelemetry)
   const origin =
     typeof value.origin === 'string' && SESSION_ORIGINS.has(value.origin)
       ? (value.origin as HostSessionOrigin)
@@ -417,24 +712,55 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
     typeof value.subagentMode === 'string' && SESSION_SUBAGENT_MODES.has(value.subagentMode)
       ? (value.subagentMode as HostSessionSubagentMode)
       : undefined
+  const subagentLabel = nonEmptyString(value.subagentLabel)
+  const subagentName = nonEmptyString(value.subagentName)
+  const subagentCanCancel =
+    typeof value.subagentCanCancel === 'boolean' ? value.subagentCanCancel : undefined
+  const subagentTiming = normalizeSubagentTiming(value.subagentTiming)
+  const subagentChildren = normalizeSubagentChildren(value.subagentChildren)
 
   return {
     sessionId,
     engineId,
+    ...(engineDisplayName !== undefined ? { engineDisplayName } : {}),
     protocol,
     cwd,
+    ...(workspaceId !== undefined ? { workspaceId } : {}),
     ...(title !== undefined ? { title } : {}),
     state,
     archived,
+    ...(archivedAtMs !== undefined ? { archivedAtMs } : {}),
+    ...(pinned !== undefined ? { pinned } : {}),
+    ...(blank !== undefined ? { blank } : {}),
+    ...(agentAvailable !== undefined ? { agentAvailable } : {}),
+    ...(agentPreset !== undefined ? { agentPreset } : {}),
+    ...(cwdExists !== undefined ? { cwdExists } : {}),
+    ...(isWorktree !== undefined ? { isWorktree } : {}),
+    ...(mainRepoRoot !== undefined ? { mainRepoRoot } : {}),
+    ...(branch !== undefined ? { branch } : {}),
     ...(createdAtMs !== undefined ? { createdAtMs } : {}),
     ...(lastActivityMs !== undefined ? { lastActivityMs } : {}),
     ...(provider !== undefined ? { provider } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
     ...(permissionMode !== undefined ? { permissionMode } : {}),
+    ...(lastSeq !== undefined ? { lastSeq } : {}),
+    ...(asOfSeq !== undefined ? { asOfSeq } : {}),
+    ...(queuedCount !== undefined ? { queuedCount } : {}),
+    ...(tier !== undefined ? { tier } : {}),
+    ...(configOptions !== undefined ? { configOptions } : {}),
+    ...(availableCommands !== undefined ? { availableCommands } : {}),
+    ...(pendingPermissions !== undefined ? { pendingPermissions } : {}),
+    ...(usage !== undefined ? { usage } : {}),
+    ...(lastTelemetry !== undefined ? { lastTelemetry } : {}),
     ...(origin !== undefined ? { origin } : {}),
     ...(parentSessionId !== undefined ? { parentSessionId } : {}),
     ...(subagentMode !== undefined ? { subagentMode } : {}),
+    ...(subagentLabel !== undefined ? { subagentLabel } : {}),
+    ...(subagentName !== undefined ? { subagentName } : {}),
+    ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
+    ...(subagentTiming !== undefined ? { subagentTiming } : {}),
+    ...(subagentChildren !== undefined ? { subagentChildren } : {}),
     capabilities: normalizeCapabilities(value.capabilities),
   }
 }
@@ -570,7 +896,7 @@ function normalizePermissionOptions(raw: unknown): MetisPermissionRequestOption[
   for (const item of raw) {
     if (!isRecord(item)) continue
     const optionId = nonEmptyString(item.optionId)
-    const label = nonEmptyString(item.label)
+    const label = nonEmptyString(item.label) ?? nonEmptyString(item.name) ?? optionId
     if (!optionId || !label) continue
     const kind = nonEmptyString(item.kind)
     options.push({
@@ -582,29 +908,47 @@ function normalizePermissionOptions(raw: unknown): MetisPermissionRequestOption[
   return options.length > 0 ? options : undefined
 }
 
+function normalizeSingleMessageAttachment(
+  item: unknown,
+  fallbackType?: 'image' | 'file',
+): MetisMessageAttachment | undefined {
+  if (!isRecord(item)) return undefined
+  const type = item.type === 'image' || item.type === 'file' ? item.type : fallbackType
+  if (!type) return undefined
+  const attachmentId = nonEmptyString(item.attachmentId)
+  const mediaType = nonEmptyString(item.mediaType)
+  const name = nonEmptyString(item.name)
+  const bytes = finiteNumber(item.bytes)
+  const width = finiteNumber(item.width)
+  const height = finiteNumber(item.height)
+  let originalDimensions: { readonly width: number; readonly height: number } | undefined
+  if (isRecord(item.originalDimensions)) {
+    const origW = finiteNumber(item.originalDimensions.width)
+    const origH = finiteNumber(item.originalDimensions.height)
+    if (origW !== undefined && origH !== undefined) {
+      originalDimensions = { width: origW, height: origH }
+    }
+  }
+  const data = typeof item.data === 'string' && item.data.length > 0 ? item.data : undefined
+  return {
+    type,
+    ...(attachmentId !== undefined ? { attachmentId } : {}),
+    ...(mediaType !== undefined ? { mediaType } : {}),
+    ...(name !== undefined ? { name } : {}),
+    ...(bytes !== undefined ? { bytes } : {}),
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+    ...(originalDimensions !== undefined ? { originalDimensions } : {}),
+    ...(data !== undefined ? { data } : {}),
+  }
+}
+
 function normalizeMessageAttachments(raw: unknown): MetisMessageAttachment[] | undefined {
   if (!Array.isArray(raw)) return undefined
   const attachments: MetisMessageAttachment[] = []
   for (const item of raw) {
-    if (!isRecord(item)) continue
-    if (item.type !== 'image' && item.type !== 'file') continue
-    const attachmentId = nonEmptyString(item.attachmentId)
-    const mediaType = nonEmptyString(item.mediaType)
-    const name = nonEmptyString(item.name)
-    const bytes = finiteNumber(item.bytes)
-    const width = finiteNumber(item.width)
-    const height = finiteNumber(item.height)
-    const data = typeof item.data === 'string' && item.data.length > 0 ? item.data : undefined
-    attachments.push({
-      type: item.type,
-      ...(attachmentId !== undefined ? { attachmentId } : {}),
-      ...(mediaType !== undefined ? { mediaType } : {}),
-      ...(name !== undefined ? { name } : {}),
-      ...(bytes !== undefined ? { bytes } : {}),
-      ...(width !== undefined ? { width } : {}),
-      ...(height !== undefined ? { height } : {}),
-      ...(data !== undefined ? { data } : {}),
-    })
+    const normalized = normalizeSingleMessageAttachment(item)
+    if (normalized) attachments.push(normalized)
   }
   return attachments.length > 0 ? attachments : undefined
 }
@@ -633,6 +977,9 @@ function normalizeMetisSessionEvent(
       const id = nonEmptyString(raw.id)
       const mode = parseHostPromptDeliveryMode(raw.mode)
       const attachments = normalizeMessageAttachments(raw.attachments)
+      const subagentRole = raw.subagentRole === 'delegated_task' ? 'delegated_task' : undefined
+      const isChunk = raw.isChunk === true ? true : undefined
+      const senderSessionId = nonEmptyString(raw.senderSessionId)
       return {
         ...base,
         kind: 'user_message',
@@ -640,16 +987,23 @@ function normalizeMetisSessionEvent(
         text: raw.text,
         ...(attachments !== undefined ? { attachments } : {}),
         ...(mode !== undefined ? { mode } : {}),
+        ...(subagentRole !== undefined ? { subagentRole } : {}),
+        ...(isChunk !== undefined ? { isChunk } : {}),
+        ...(senderSessionId !== undefined ? { senderSessionId } : {}),
       }
     }
     case 'assistant_delta': {
       if (typeof raw.text !== 'string') return undefined
       const messageId = nonEmptyString(raw.messageId)
+      const subagentRole = raw.subagentRole === 'child_reply' ? 'child_reply' : undefined
+      const senderSessionId = nonEmptyString(raw.senderSessionId)
       return {
         ...base,
         kind: 'assistant_delta',
         ...(messageId !== undefined ? { messageId } : {}),
         text: raw.text,
+        ...(subagentRole !== undefined ? { subagentRole } : {}),
+        ...(senderSessionId !== undefined ? { senderSessionId } : {}),
       }
     }
     case 'assistant_message': {
@@ -658,6 +1012,8 @@ function normalizeMetisSessionEvent(
       const thinking = typeof raw.thinking === 'string' ? raw.thinking : undefined
       const reasoningTokens = finiteNumber(raw.reasoningTokens)
       const turnNumber = finiteNumber(raw.turnNumber)
+      const subagentRole = raw.subagentRole === 'child_reply' ? 'child_reply' : undefined
+      const senderSessionId = nonEmptyString(raw.senderSessionId)
       return {
         ...base,
         kind: 'assistant_message',
@@ -666,6 +1022,8 @@ function normalizeMetisSessionEvent(
         ...(thinking !== undefined ? { thinking } : {}),
         ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
         ...(turnNumber !== undefined ? { turnNumber } : {}),
+        ...(subagentRole !== undefined ? { subagentRole } : {}),
+        ...(senderSessionId !== undefined ? { senderSessionId } : {}),
       }
     }
     case 'thinking_delta': {
@@ -686,6 +1044,7 @@ function normalizeMetisSessionEvent(
         typeof raw.status === 'string' && TOOL_CALL_STATUSES.has(raw.status)
           ? (raw.status as 'running' | 'done' | 'error')
           : 'running'
+      const toolKind = nonEmptyString(raw.toolKind)
       const summary = typeof raw.summary === 'string' ? raw.summary : undefined
       const inputPreview = typeof raw.inputPreview === 'string' ? raw.inputPreview : undefined
       const outputPreview = typeof raw.outputPreview === 'string' ? raw.outputPreview : undefined
@@ -698,10 +1057,13 @@ function normalizeMetisSessionEvent(
         kind: 'tool_call',
         callId,
         name,
+        ...(toolKind !== undefined ? { toolKind } : {}),
         ...(summary !== undefined ? { summary } : {}),
         status,
         ...(inputPreview !== undefined ? { inputPreview } : {}),
         ...(outputPreview !== undefined ? { outputPreview } : {}),
+        ...(raw.rawInput !== undefined ? { rawInput: raw.rawInput } : {}),
+        ...(raw.rawOutput !== undefined ? { rawOutput: raw.rawOutput } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
         ...(isSubagent !== undefined ? { isSubagent } : {}),
@@ -791,6 +1153,18 @@ function normalizeMetisSessionEvent(
       const contextWindowTokens = finiteNumber(raw.contextWindowTokens)
       const inputTokens = finiteNumber(raw.inputTokens)
       const outputTokens = finiteNumber(raw.outputTokens)
+      const cacheReadTokens = finiteNumber(raw.cacheReadTokens) ?? finiteNumber(raw.cachedReadTokens)
+      const cacheWriteTokens = finiteNumber(raw.cacheWriteTokens) ?? finiteNumber(raw.cachedWriteTokens)
+      const cacheHitPct = finiteNumber(raw.cacheHitPct)
+      const thoughtTokens = finiteNumber(raw.thoughtTokens)
+      const totalTokens = finiteNumber(raw.totalTokens)
+      const costUsd = finiteNumber(raw.costUsd)
+      const tokPerSec = finiteNumber(raw.tokPerSec) ?? finiteNumber(raw.estimatedTokPerSec)
+      const ttftMs = finiteNumber(raw.ttftMs)
+      const llmMs = finiteNumber(raw.llmMs)
+      const toolMs = finiteNumber(raw.toolMs) ?? finiteNumber(raw.toolDurationMs)
+      const durationMs = finiteNumber(raw.durationMs) ?? finiteNumber(raw.totalMs)
+      const stopReason = nonEmptyString(raw.stopReason)
       return {
         ...base,
         kind: 'usage',
@@ -798,6 +1172,18 @@ function normalizeMetisSessionEvent(
         ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
         ...(inputTokens !== undefined ? { inputTokens } : {}),
         ...(outputTokens !== undefined ? { outputTokens } : {}),
+        ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+        ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+        ...(cacheHitPct !== undefined ? { cacheHitPct } : {}),
+        ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+        ...(totalTokens !== undefined ? { totalTokens } : {}),
+        ...(costUsd !== undefined ? { costUsd } : {}),
+        ...(tokPerSec !== undefined ? { tokPerSec } : {}),
+        ...(ttftMs !== undefined ? { ttftMs } : {}),
+        ...(llmMs !== undefined ? { llmMs } : {}),
+        ...(toolMs !== undefined ? { toolMs } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(stopReason !== undefined ? { stopReason } : {}),
       }
     }
     case 'turn_complete': {
@@ -813,13 +1199,21 @@ function normalizeMetisSessionEvent(
     case 'system_notice': {
       const label = nonEmptyString(raw.label)
       if (!label || typeof raw.detail !== 'string') return undefined
+      const id = nonEmptyString(raw.id)
       const form = nonEmptyString(raw.form)
+      const subagentRole = raw.subagentRole === 'system' ? 'system' : undefined
+      const isChunk = raw.isChunk === true ? true : undefined
+      const senderSessionId = nonEmptyString(raw.senderSessionId)
       return {
         ...base,
         kind: 'system_notice',
+        ...(id !== undefined ? { id } : {}),
         label,
         detail: raw.detail,
         ...(form !== undefined ? { form } : {}),
+        ...(subagentRole !== undefined ? { subagentRole } : {}),
+        ...(isChunk !== undefined ? { isChunk } : {}),
+        ...(senderSessionId !== undefined ? { senderSessionId } : {}),
       }
     }
     case 'quota_update': {
@@ -829,6 +1223,45 @@ function normalizeMetisSessionEvent(
         ...base,
         kind: 'quota_update',
         quota,
+      }
+    }
+    case 'subagent': {
+      const childSessionId = nonEmptyString(raw.childSessionId)
+      if (!childSessionId) return undefined
+      const driverChildSessionId = nonEmptyString(raw.driverChildSessionId)
+      const title = nonEmptyString(raw.title)
+      const description = nonEmptyString(raw.description)
+      const cwd = nonEmptyString(raw.cwd)
+      const state = parseHostSessionState(raw.state)
+      const subagentMode =
+        typeof raw.subagentMode === 'string' && SESSION_SUBAGENT_MODES.has(raw.subagentMode)
+          ? (raw.subagentMode as HostSessionSubagentMode)
+          : undefined
+      const stopReason = nonEmptyString(raw.stopReason)
+      const errorMessage = nonEmptyString(raw.errorMessage)
+      const canCancel = typeof raw.canCancel === 'boolean' ? raw.canCancel : undefined
+      const source = nonEmptyString(raw.source)
+      const model = nonEmptyString(raw.model)
+      const effort = nonEmptyString(raw.effort)
+      const usage = normalizeUsageSummary(raw.usage)
+      return {
+        ...base,
+        kind: 'subagent',
+        childSessionId,
+        ...(driverChildSessionId !== undefined ? { driverChildSessionId } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(state !== undefined ? { state } : {}),
+        ...(subagentMode !== undefined ? { subagentMode } : {}),
+        ...(stopReason !== undefined ? { stopReason } : {}),
+        ...(errorMessage !== undefined ? { errorMessage } : {}),
+        ...(canCancel !== undefined ? { canCancel } : {}),
+        ...(source !== undefined ? { source } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(effort !== undefined ? { effort } : {}),
+        ...(usage !== undefined ? { usage } : {}),
+        ...(raw.payload !== undefined ? { payload: raw.payload } : {}),
       }
     }
     default:
@@ -877,6 +1310,18 @@ function normalizeSessionEventsResponse(
   const availableCommands = Array.isArray(raw.availableCommands)
     ? normalizeSlashCommandList(raw.availableCommands)
     : undefined
+  const pendingPermissions = normalizePendingPermissions(raw.pendingPermissions)
+  const configOptions = normalizeConfigOptions(raw.configOptions)
+  const usage = normalizeUsageSummary(raw.usage)
+  const lastTelemetry = normalizeTelemetrySummary(raw.lastTelemetry)
+  const subagentChildren = normalizeSubagentChildren(raw.subagentChildren)
+  const subagentTiming = normalizeSubagentTiming(raw.subagentTiming)
+  const subagentLabel = nonEmptyString(raw.subagentLabel)
+  const subagentName = nonEmptyString(raw.subagentName)
+  const subagentCanCancel =
+    typeof raw.subagentCanCancel === 'boolean' ? raw.subagentCanCancel : undefined
+  const session = normalizeSessionSummary(raw.session)
+  const engine = normalizeEventsEngineSummary(raw.engine)
 
   return {
     sessionId,
@@ -891,6 +1336,17 @@ function normalizeSessionEventsResponse(
     ...(effort !== undefined ? { effort } : {}),
     ...(title !== undefined ? { title } : {}),
     ...(availableCommands !== undefined ? { availableCommands } : {}),
+    ...(pendingPermissions !== undefined ? { pendingPermissions } : {}),
+    ...(configOptions !== undefined ? { configOptions } : {}),
+    ...(usage !== undefined ? { usage } : {}),
+    ...(lastTelemetry !== undefined ? { lastTelemetry } : {}),
+    ...(subagentChildren !== undefined ? { subagentChildren } : {}),
+    ...(subagentTiming !== undefined ? { subagentTiming } : {}),
+    ...(subagentLabel !== undefined ? { subagentLabel } : {}),
+    ...(subagentName !== undefined ? { subagentName } : {}),
+    ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
+    ...(session !== undefined ? { session } : {}),
+    ...(engine !== undefined ? { engine } : {}),
   }
 }
 
@@ -922,6 +1378,33 @@ export function buildSessionEventsPath(query: HostSessionEventsQuery): string {
     params.set('limit', String(limit))
   }
   return `${METIS_RUNTIME_ROUTES.sessionEvents}?${params.toString()}`
+}
+
+/** Build the GET path + encoded query string for `METIS_RUNTIME_ROUTES.sessionAttachment`. */
+export function buildSessionAttachmentPath(req: HostSessionAttachmentRequest): string {
+  const sessionId = requireSessionId(req.sessionId, 'buildSessionAttachmentPath')
+  const attachmentId = nonEmptyString(req.attachmentId)
+  if (!attachmentId) {
+    throw new Error('metis-client: buildSessionAttachmentPath requires a non-empty attachmentId')
+  }
+  const params = new URLSearchParams()
+  params.set('sessionId', sessionId)
+  params.set('attachmentId', attachmentId)
+  const mediaType = nonEmptyString(req.mediaType)
+  if (mediaType) params.set('mediaType', mediaType)
+  const bytes = nonNegativeInt(req.bytes)
+  if (bytes !== undefined) params.set('bytes', String(bytes))
+  const width = nonNegativeInt(req.width)
+  if (width !== undefined) params.set('width', String(width))
+  const height = nonNegativeInt(req.height)
+  if (height !== undefined) params.set('height', String(height))
+  const name = nonEmptyString(req.name)
+  if (name) params.set('name', name)
+  const originalWidth = nonNegativeInt(req.originalWidth)
+  if (originalWidth !== undefined) params.set('originalWidth', String(originalWidth))
+  const originalHeight = nonNegativeInt(req.originalHeight)
+  if (originalHeight !== undefined) params.set('originalHeight', String(originalHeight))
+  return `${METIS_RUNTIME_ROUTES.sessionAttachment}?${params.toString()}`
 }
 
 /**
@@ -991,9 +1474,19 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       if (req.workspaceId !== undefined) payload.workspaceId = req.workspaceId
       if (req.sessionId !== undefined) payload.sessionId = req.sessionId
       if (req.agentPreset !== undefined) payload.agentPreset = req.agentPreset
+      if (req.title !== undefined) payload.title = req.title
       if (permissionMode !== undefined) payload.permissionMode = permissionMode
       if (req.model !== undefined) payload.model = req.model
       if (req.reasoningEffort !== undefined) payload.reasoningEffort = req.reasoningEffort
+      if (req.additionalDirectories !== undefined && req.additionalDirectories.length > 0) {
+        payload.additionalDirectories = req.additionalDirectories
+      }
+      if (req.mcpServers !== undefined && req.mcpServers.length > 0) {
+        payload.mcpServers = req.mcpServers
+      }
+      if (req.isWorktree !== undefined) payload.isWorktree = req.isWorktree
+      if (req.mainRepoRoot !== undefined) payload.mainRepoRoot = req.mainRepoRoot
+      if (req.branch !== undefined) payload.branch = req.branch
 
       const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.sessions, jsonPostInit(payload))
       assertNotErrorResponse(raw, 'createSession')
@@ -1031,6 +1524,9 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       }
       if (req.attachments !== undefined && req.attachments.length > 0) {
         payload.attachments = req.attachments
+      }
+      if (req.resourceLinks !== undefined && req.resourceLinks.length > 0) {
+        payload.resourceLinks = req.resourceLinks
       }
       if (mode !== undefined) payload.mode = mode
       if (req.requestId !== undefined) payload.requestId = req.requestId
@@ -1091,6 +1587,8 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       const reasoningEffort =
         (isRecord(raw) ? nonEmptyString(raw.reasoningEffort) : undefined) ??
         nonEmptyString(req.reasoningEffort)
+      const configOptions = isRecord(raw) ? normalizeConfigOptions(raw.configOptions) : undefined
+      const session = isRecord(raw) ? normalizeSessionSummary(raw.session) : undefined
 
       return {
         ok: true,
@@ -1098,6 +1596,8 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
         ...(provider !== undefined ? { provider } : {}),
         ...(model !== undefined ? { model } : {}),
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+        ...(configOptions !== undefined ? { configOptions } : {}),
+        ...(session !== undefined ? { session } : {}),
       }
     },
 
@@ -1125,6 +1625,76 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       }
     },
 
+    async respondPermission(
+      req: HostRespondPermissionRequest,
+    ): Promise<HostRespondPermissionResponse> {
+      const sessionId = requireSessionId(req.sessionId, 'respondPermission')
+      const requestId = nonEmptyString(req.requestId)
+      if (!requestId) {
+        throw new Error('metis-client: respondPermission requires a non-empty requestId')
+      }
+      const decision = parseHostPermissionDecision(req.decision)
+      if (!decision) {
+        throw new Error(`metis-client: invalid permission decision "${String(req.decision)}"`)
+      }
+
+      const payload: Record<string, unknown> = {
+        sessionId,
+        requestId,
+        decision,
+      }
+      const optionId = nonEmptyString(req.optionId)
+      if (optionId !== undefined) payload.optionId = optionId
+      if (req.rememberSession !== undefined) payload.rememberSession = req.rememberSession
+
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.sessionPermission,
+        jsonPostInit(payload),
+      )
+      assertNotErrorResponse(raw, 'respondPermission')
+
+      const resolvedSessionId =
+        (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? sessionId
+      const resolvedRequestId =
+        (isRecord(raw) ? nonEmptyString(raw.requestId) : undefined) ?? requestId
+      const resolvedDecision =
+        (isRecord(raw) ? nonEmptyString(raw.decision) : undefined) ?? decision
+      const session = isRecord(raw) ? normalizeSessionSummary(raw.session) : undefined
+
+      return {
+        ok: true,
+        sessionId: resolvedSessionId,
+        requestId: resolvedRequestId,
+        decision: resolvedDecision,
+        ...(session !== undefined ? { session } : {}),
+      }
+    },
+
+    async getSessionAttachment(
+      req: HostSessionAttachmentRequest,
+    ): Promise<HostSessionAttachmentResponse> {
+      const path = buildSessionAttachmentPath(req)
+      const raw = await transport.fetchJson(path)
+      assertNotErrorResponse(raw, 'getSessionAttachment')
+      if (!isRecord(raw) || typeof raw.data !== 'string') {
+        throw new Error('metis-client: getSessionAttachment response missing attachment data')
+      }
+      const normalizedAtt = normalizeSingleMessageAttachment(raw.attachment, 'image') ?? {
+        type: 'image' as const,
+        attachmentId: req.attachmentId.trim(),
+        ...(nonEmptyString(req.mediaType) ? { mediaType: nonEmptyString(req.mediaType) } : {}),
+        ...(nonEmptyString(req.name) ? { name: nonEmptyString(req.name) } : {}),
+        ...(finiteNumber(req.bytes) !== undefined ? { bytes: finiteNumber(req.bytes) } : {}),
+        ...(finiteNumber(req.width) !== undefined ? { width: finiteNumber(req.width) } : {}),
+        ...(finiteNumber(req.height) !== undefined ? { height: finiteNumber(req.height) } : {}),
+      }
+      return {
+        ok: true,
+        attachment: normalizedAtt,
+        data: raw.data,
+      }
+    },
+
     async archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse> {
       const sessionId = requireSessionId(req.sessionId, 'archiveSession')
       const payload: Record<string, unknown> = { sessionId }
@@ -1132,9 +1702,15 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
 
       const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.sessionArchive, jsonPostInit(payload))
       assertNotErrorResponse(raw, 'archiveSession')
+      const session = isRecord(raw) ? normalizeSessionSummary(raw.session) : undefined
+      const affectedSessionIds = isRecord(raw)
+        ? normalizeStringArray(raw.affectedSessionIds)
+        : undefined
       return {
         ok: true,
         sessionId: (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? sessionId,
+        ...(session !== undefined ? { session } : {}),
+        ...(affectedSessionIds !== undefined ? { affectedSessionIds } : {}),
       }
     },
 
@@ -1145,9 +1721,15 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
         jsonPostInit({ sessionId }),
       )
       assertNotErrorResponse(raw, 'restoreSession')
+      const session = isRecord(raw) ? normalizeSessionSummary(raw.session) : undefined
+      const affectedSessionIds = isRecord(raw)
+        ? normalizeStringArray(raw.affectedSessionIds)
+        : undefined
       return {
         ok: true,
         sessionId: (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? sessionId,
+        ...(session !== undefined ? { session } : {}),
+        ...(affectedSessionIds !== undefined ? { affectedSessionIds } : {}),
       }
     },
 
@@ -1158,9 +1740,15 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
 
       const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.sessionDelete, jsonPostInit(payload))
       assertNotErrorResponse(raw, 'deleteSession')
+      const session = isRecord(raw) ? normalizeSessionSummary(raw.session) : undefined
+      const affectedSessionIds = isRecord(raw)
+        ? normalizeStringArray(raw.affectedSessionIds)
+        : undefined
       return {
         ok: true,
         sessionId: (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? sessionId,
+        ...(session !== undefined ? { session } : {}),
+        ...(affectedSessionIds !== undefined ? { affectedSessionIds } : {}),
       }
     },
 

@@ -768,36 +768,25 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
         return false;
       };
 
-      if (isAcpSessionId(sid)) {
-        const optionId = acpPoller.resolvePermissionOptionId(itemId, decision);
-        const res = await safeInvoke(() =>
-          api.acp?.sessionPermission({
-            nodeId,
-            sessionId: sid,
-            requestId: itemId,
-            ...(optionId ? { optionId } : {}),
-            cancel: decision === "deny" && !optionId,
-            ...(decision === "allow_session" ? { rememberSession: true } : {}),
-          }),
-        );
-        if (!res?.ok) {
-          return rollback(res, "提交外部引擎审批决定失败");
-        }
-        acpPoller.clearPermissionOptions?.(itemId);
-        acpPoller.startPolling(nodeId, sid);
-        return true;
-      }
+      const optionId = acpPoller.resolvePermissionOptionId(itemId, decision);
       const res = await safeInvoke(() =>
         api.attention?.respondApproval({
           nodeId,
           sessionId: sid,
           approvalId: itemId,
+          requestId: itemId,
           decision: mapApprovalDecision(decision),
-          reason: redirectNote,
+          ...(optionId ? { optionId } : {}),
+          ...(decision === "allow_session" ? { rememberSession: true } : {}),
+          ...(redirectNote !== undefined ? { reason: redirectNote } : {}),
         }),
       );
       if (!res?.ok) {
         return rollback(res, "提交审批决定失败");
+      }
+      acpPoller.clearPermissionOptions?.(itemId);
+      if (runtimeRegistry.adapterForSession(sid, target).id !== "dsh") {
+        acpPoller.startPolling(nodeId, sid);
       }
       return true;
     },

@@ -343,15 +343,6 @@ test("multi-host quota isolation via `${nodeId}::${sourceKey}` across runtime-ev
         engineConnect: async () => ({ ok: true }),
         engineDisconnect: async () => ({ ok: true }),
         engineCustom: async () => ({ ok: true }),
-        quota: async () => ({ ok: true }),
-        sessionsList: async () => ({ ok: true }),
-        sessionCreate: async () => ({ ok: true }),
-        sessionEvents: async () => ({ ok: true }),
-        sessionPrompt: async () => ({ ok: true }),
-        sessionConfig: async () => ({ ok: true }),
-        sessionCancel: async () => ({ ok: true }),
-        sessionPermission: async () => ({ ok: true }),
-        sessionClose: async () => ({ ok: true }),
       },
       runtime: {
         engines: async () => ({ ok: true, data: { engines: [] } }),
@@ -407,75 +398,70 @@ test("multi-host quota isolation via `${nodeId}::${sourceKey}` across runtime-ev
   let emitCount = 0;
   const poller = createAcpSessionPoller({
     api: {
-      acp: {
-        enginesList: async () => ({ ok: true }),
-        engineConnect: async () => ({ ok: true }),
-        engineDisconnect: async () => ({ ok: true }),
-        engineCustom: async () => ({ ok: true }),
-        quota: async () => ({ ok: true }),
-        sessionsList: async () => ({ ok: true }),
-        sessionCreate: async () => ({ ok: true }),
+      runtime: {
+        engines: async () => ({ ok: true, data: { engines: [] } }),
         sessionEvents: async () => ({
           ok: true,
           data: {
-            session: {
-              sessionId: "acp-agy-local",
-              driverId: "agy",
-              state: "idle",
-              lastSeq: 2,
-            },
+            sessionId: "acp-agy-local",
+            protocol: "acp",
+            lastSeq: 2,
+            hasMore: false,
+            state: "idle",
             events: [
               {
                 seq: 2,
-                timestamp: NOW_MS + 10_000,
-                event: {
-                  kind: "quota_update",
-                  driverId: "agy",
-                  displayName: "Antigravity",
+                sessionId: "acp-agy-local",
+                protocol: "acp",
+                timestampMs: NOW_MS + 10_000,
+                kind: "quota_update",
+                quota: makeQuotaSnapshot({
                   fetchedAt: NOW_MS + 10_000,
-                  snapshot: {
-                    source: "cli_probe",
-                    capturedAtMs: NOW_MS + 10_000,
-                    pools: [
-                      {
-                        poolId: "gemini-pro",
-                        label: "Gemini Pro",
-                        state: "available",
-                        meters: [
-                          {
-                            meterId: "5h",
-                            usedPercent: 40,
-                            status: "ok",
-                          },
-                        ],
-                      },
-                    ],
-                  },
-                },
+                  capturedAtMs: NOW_MS + 10_000,
+                  pools: [
+                    {
+                      poolId: "gemini-pro",
+                      label: "Gemini Pro",
+                      state: "available",
+                      meters: [
+                        {
+                          meterId: "5h",
+                          usedPercent: 40,
+                          remainingPercent: 60,
+                          status: "ok",
+                        },
+                      ],
+                    },
+                  ],
+                }),
               },
             ],
             engine: {
-              ...agyEngine,
-              quota: {
-                source: "cli_probe",
+              engineId: "acp:agy",
+              displayName: "Antigravity",
+              protocol: "acp",
+              quota: makeQuotaSnapshot({
+                fetchedAt: NOW_MS + 5_000,
                 capturedAtMs: NOW_MS + 5_000, // older than event, should not clobber!
                 pools: [
                   {
                     poolId: "gemini-pro",
                     label: "Gemini Pro",
                     state: "available",
-                    meters: [{ meterId: "5h", usedPercent: 50, status: "ok" }],
+                    meters: [
+                      {
+                        meterId: "5h",
+                        usedPercent: 50,
+                        remainingPercent: 50,
+                        status: "ok",
+                      },
+                    ],
                   },
                 ],
-              },
+              }),
             },
           },
         }),
-        sessionPrompt: async () => ({ ok: true }),
-        sessionConfig: async () => ({ ok: true }),
-        sessionCancel: async () => ({ ok: true }),
-        sessionPermission: async () => ({ ok: true }),
-        sessionClose: async () => ({ ok: true }),
       },
     },
     state,

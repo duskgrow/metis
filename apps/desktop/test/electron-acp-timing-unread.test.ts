@@ -76,22 +76,11 @@ function makeAcpApi(
   }) => Promise<{ ok: boolean; data?: unknown }>,
 ) {
   return {
-    acp: {
-      enginesList: async () => ({ ok: true, data: {} }),
-      engineConnect: async () => ({ ok: true, data: {} }),
-      engineDisconnect: async () => ({ ok: true, data: {} }),
-      engineCustom: async () => ({ ok: true, data: {} }),
-      quota: async () => ({ ok: true, data: {} }),
-      sessionsList: async () => ({ ok: true, data: {} }),
-      sessionCreate: async () => ({ ok: true, data: {} }),
+    runtime: {
+      engines: async () => ({ ok: true, data: { engines: [] } }),
       sessionEvents: handler,
-      sessionPrompt: async () => ({ ok: true, data: {} }),
-      sessionConfig: async () => ({ ok: true, data: {} }),
-      sessionCancel: async () => ({ ok: true, data: {} }),
-      sessionPermission: async () => ({ ok: true, data: {} }),
-      sessionClose: async () => ({ ok: true, data: {} }),
     },
-  };
+  } as never;
 }
 
 test("ACP historical replay preserves real env.timestamp, settles streaming across multi-turn + system notice, and never marks unread", async () => {
@@ -103,49 +92,71 @@ test("ACP historical replay preserves real env.timestamp, settles streaming acro
   const events = [
     {
       seq: 1,
-      timestamp: base + 1000,
-      event: { kind: "message_chunk", role: "user", text: "Turn 1 prompt" },
+      sessionId: "acp-agy-1",
+      protocol: "acp",
+      timestampMs: base + 1000,
+      kind: "user_message",
+      text: "Turn 1 prompt",
     },
     {
       seq: 2,
-      timestamp: base + 1200,
-      event: { kind: "message_chunk", role: "assistant", text: "Spawning child..." },
+      sessionId: "acp-agy-1",
+      protocol: "acp",
+      timestampMs: base + 1200,
+      kind: "assistant_delta",
+      text: "Spawning child...",
     },
     // Intermediate system notice ("子代理通知") must settle assistant #1 without leaking streaming: true
     {
       seq: 3,
-      timestamp: base + 6000,
-      event: {
-        kind: "session_message",
-        role: "system",
-        messageId: "sys-1",
-        text: "Child completed work",
-      },
+      sessionId: "acp-agy-1",
+      protocol: "acp",
+      timestampMs: base + 6000,
+      kind: "system_notice",
+      id: "sys-1",
+      label: "system",
+      detail: "Child completed work",
+      subagentRole: "system",
     },
     {
       seq: 4,
-      timestamp: base + 6200,
-      event: { kind: "message_chunk", role: "assistant", text: "Summarizing child result." },
+      sessionId: "acp-agy-1",
+      protocol: "acp",
+      timestampMs: base + 6200,
+      kind: "assistant_delta",
+      text: "Summarizing child result.",
     },
     {
       seq: 5,
-      timestamp: base + 9000,
-      event: { kind: "state_update", state: "idle" },
+      sessionId: "acp-agy-1",
+      protocol: "acp",
+      timestampMs: base + 9000,
+      kind: "state_change",
+      state: "idle",
     },
     {
       seq: 6,
-      timestamp: base + 20_000,
-      event: { kind: "message_chunk", role: "user", text: "Turn 2 prompt" },
+      sessionId: "acp-agy-1",
+      protocol: "acp",
+      timestampMs: base + 20_000,
+      kind: "user_message",
+      text: "Turn 2 prompt",
     },
     {
       seq: 7,
-      timestamp: base + 20_500,
-      event: { kind: "message_chunk", role: "assistant", text: "Turn 2 answer" },
+      sessionId: "acp-agy-1",
+      protocol: "acp",
+      timestampMs: base + 20_500,
+      kind: "assistant_delta",
+      text: "Turn 2 answer",
     },
     {
       seq: 8,
-      timestamp: base + 24_000,
-      event: { kind: "state_update", state: "idle" },
+      sessionId: "acp-agy-1",
+      protocol: "acp",
+      timestampMs: base + 24_000,
+      kind: "state_change",
+      state: "idle",
     },
   ];
 
@@ -153,8 +164,12 @@ test("ACP historical replay preserves real env.timestamp, settles streaming acro
     api: makeAcpApi(async () => ({
       ok: true,
       data: {
+        sessionId: "acp-agy-1",
+        protocol: "acp",
+        lastSeq: 8,
+        hasMore: false,
+        state: "idle",
         events,
-        session: { state: "idle", lastSeq: 8 },
       },
     })),
     state,
@@ -244,55 +259,84 @@ test("ACP optimistic user match settles prior streaming assistant before early r
         return {
           ok: true,
           data: {
+            sessionId: "acp-agy-2",
+            protocol: "acp",
+            lastSeq: 4,
+            hasMore: false,
+            state: "running",
             events: [
               {
                 seq: 3,
-                timestamp: base + 5000,
-                event: { kind: "message_chunk", role: "user", text: "Turn 2" },
+                sessionId: "acp-agy-2",
+                protocol: "acp",
+                timestampMs: base + 5000,
+                kind: "user_message",
+                text: "Turn 2",
               },
               {
                 seq: 4,
-                timestamp: base + 5200,
-                event: { kind: "message_chunk", role: "assistant", text: "Turn 2 answer" },
+                sessionId: "acp-agy-2",
+                protocol: "acp",
+                timestampMs: base + 5200,
+                kind: "assistant_delta",
+                text: "Turn 2 answer",
               },
             ],
-            session: { state: "running", lastSeq: 4 },
           },
         };
       }
-      // Step 2: server resetRequired full replay
+      // Step 2: server truncated full replay
       return {
         ok: true,
         data: {
-          resetRequired: true,
+          sessionId: "acp-agy-2",
+          protocol: "acp",
+          lastSeq: 5,
+          hasMore: false,
+          truncated: true,
+          state: "idle",
           events: [
             {
               seq: 1,
-              timestamp: base,
-              event: { kind: "message_chunk", role: "user", text: "Turn 1" },
+              sessionId: "acp-agy-2",
+              protocol: "acp",
+              timestampMs: base,
+              kind: "user_message",
+              text: "Turn 1",
             },
             {
               seq: 2,
-              timestamp: base + 100,
-              event: { kind: "message_chunk", role: "assistant", text: "Turn 1 reply" },
+              sessionId: "acp-agy-2",
+              protocol: "acp",
+              timestampMs: base + 100,
+              kind: "assistant_delta",
+              text: "Turn 1 reply",
             },
             {
               seq: 3,
-              timestamp: base + 5000,
-              event: { kind: "message_chunk", role: "user", text: "Turn 2" },
+              sessionId: "acp-agy-2",
+              protocol: "acp",
+              timestampMs: base + 5000,
+              kind: "user_message",
+              text: "Turn 2",
             },
             {
               seq: 4,
-              timestamp: base + 5200,
-              event: { kind: "message_chunk", role: "assistant", text: "Turn 2 answer" },
+              sessionId: "acp-agy-2",
+              protocol: "acp",
+              timestampMs: base + 5200,
+              kind: "assistant_delta",
+              text: "Turn 2 answer",
             },
             {
               seq: 5,
-              timestamp: base + 8000,
-              event: { kind: "state_update", state: "idle" },
+              sessionId: "acp-agy-2",
+              protocol: "acp",
+              timestampMs: base + 8000,
+              kind: "state_change",
+              state: "idle",
             },
           ],
-          session: { state: "idle", lastSeq: 5 },
         },
       };
     }),
@@ -341,49 +385,53 @@ test("ACP subagentTiming reconciles active startedAt and settled elapsedMs witho
         return {
           ok: true,
           data: {
+            sessionId: "acp-agy-sub-1",
+            protocol: "acp",
+            lastSeq: 1,
+            hasMore: false,
+            state: "running",
+            subagentTiming: {
+              settledMs: 0,
+              active: { since: base + 1000, through: base + 5000 },
+            },
             events: [
               {
                 seq: 1,
-                timestamp: base + 4000,
-                event: {
-                  kind: "session_message",
-                  role: "child_reply",
-                  text: "Investigating...",
-                },
+                sessionId: "acp-agy-sub-1",
+                protocol: "acp",
+                timestampMs: base + 4000,
+                kind: "assistant_delta",
+                subagentRole: "child_reply",
+                text: "Investigating...",
               },
             ],
-            session: {
-              state: "running",
-              origin: "subagent",
-              lastSeq: 1,
-              subagentTiming: {
-                settledMs: 0,
-                active: { since: base + 1000, through: base + 5000 },
-              },
-            },
           },
         };
       }
       if (step === 2) {
-        // Settles with no timestamp on state_update -> elapsedMs filled from subagentTiming.settledMs
+        // Settles with no timestamp on state_change -> elapsedMs filled from subagentTiming.settledMs
         return {
           ok: true,
           data: {
+            sessionId: "acp-agy-sub-1",
+            protocol: "acp",
+            lastSeq: 2,
+            hasMore: false,
+            state: "idle",
+            subagentTiming: {
+              settledMs: 7500,
+              lastTurnCompleted: true,
+            },
             events: [
               {
                 seq: 2,
-                event: { kind: "state_update", state: "idle" },
+                sessionId: "acp-agy-sub-1",
+                protocol: "acp",
+                timestampMs: 0,
+                kind: "state_change",
+                state: "idle",
               },
             ],
-            session: {
-              state: "idle",
-              origin: "subagent",
-              lastSeq: 2,
-              subagentTiming: {
-                settledMs: 7500,
-                lastTurnCompleted: true,
-              },
-            },
           },
         };
       }
@@ -391,16 +439,16 @@ test("ACP subagentTiming reconciles active startedAt and settled elapsedMs witho
       return {
         ok: true,
         data: {
-          events: [],
-          session: {
-            state: "idle",
-            origin: "subagent",
-            lastSeq: 2,
-            subagentTiming: {
-              settledMs: 0,
-              lastTurnCompleted: true,
-            },
+          sessionId: "acp-agy-sub-1",
+          protocol: "acp",
+          lastSeq: 2,
+          hasMore: false,
+          state: "idle",
+          subagentTiming: {
+            settledMs: 0,
+            lastTurnCompleted: true,
           },
+          events: [],
         },
       };
     }),
@@ -440,14 +488,21 @@ test("ACP live running -> idle sets unread for background session (not active) a
         return {
           ok: true,
           data: {
+            sessionId: "s-active",
+            protocol: "acp",
+            lastSeq: 1,
+            hasMore: false,
+            state: "idle",
             events: [
               {
                 seq: 1,
-                timestamp: 5000,
-                event: { kind: "state_update", state: "idle" },
+                sessionId: "s-active",
+                protocol: "acp",
+                timestampMs: 5000,
+                kind: "state_change",
+                state: "idle",
               },
             ],
-            session: { state: "idle", lastSeq: 1 },
           },
         };
       }
@@ -456,22 +511,24 @@ test("ACP live running -> idle sets unread for background session (not active) a
         return {
           ok: true,
           data: {
+            sessionId: "acp-codex-bg",
+            protocol: "acp",
+            lastSeq: 1,
+            hasMore: false,
+            state: "running",
             events: [
               {
                 seq: 1,
-                timestamp: 2000,
-                event: {
-                  kind: "tool_call",
-                  tool: {
-                    toolCallId: "t-read",
-                    name: "read_file",
-                    kind: "read",
-                    status: "completed",
-                  },
-                },
+                sessionId: "acp-codex-bg",
+                protocol: "acp",
+                timestampMs: 2000,
+                kind: "tool_call",
+                callId: "t-read",
+                name: "read_file",
+                toolKind: "read",
+                status: "done",
               },
             ],
-            session: { state: "running", lastSeq: 1 },
           },
         };
       }
@@ -479,36 +536,45 @@ test("ACP live running -> idle sets unread for background session (not active) a
         return {
           ok: true,
           data: {
+            sessionId: "acp-codex-bg",
+            protocol: "acp",
+            lastSeq: 2,
+            hasMore: false,
+            state: "running",
             events: [
               {
                 seq: 2,
-                timestamp: 3000,
-                event: {
-                  kind: "tool_call",
-                  tool: {
-                    toolCallId: "t-edit",
-                    name: "edit_file",
-                    kind: "edit",
-                    status: "completed",
-                  },
-                },
+                sessionId: "acp-codex-bg",
+                protocol: "acp",
+                timestampMs: 3000,
+                kind: "tool_call",
+                callId: "t-edit",
+                name: "edit_file",
+                toolKind: "edit",
+                status: "done",
               },
             ],
-            session: { state: "running", lastSeq: 2 },
           },
         };
       }
       return {
         ok: true,
         data: {
+          sessionId: "acp-codex-bg",
+          protocol: "acp",
+          lastSeq: 3,
+          hasMore: false,
+          state: "idle",
           events: [
             {
               seq: 3,
-              timestamp: 4000,
-              event: { kind: "state_update", state: "idle" },
+              sessionId: "acp-codex-bg",
+              protocol: "acp",
+              timestampMs: 4000,
+              kind: "state_change",
+              state: "idle",
             },
           ],
-          session: { state: "idle", lastSeq: 3 },
         },
       };
     }),
@@ -557,22 +623,22 @@ test("ACP cancelled turn settling on a background session does not mark unread",
     api: makeAcpApi(async () => ({
       ok: true,
       data: {
+        sessionId: "acp-cancelled-bg",
+        protocol: "acp",
+        lastSeq: 1,
+        hasMore: false,
+        state: "idle",
+        lastTelemetry: { stopReason: "cancelled" },
         events: [
           {
             seq: 1,
-            timestamp: 5000,
-            event: {
-              kind: "state_update",
-              state: "idle",
-              stopReason: "cancelled",
-            },
+            sessionId: "acp-cancelled-bg",
+            protocol: "acp",
+            timestampMs: 5000,
+            kind: "turn_complete",
+            stopReason: "cancelled",
           },
         ],
-        session: {
-          state: "idle",
-          lastSeq: 1,
-          lastTelemetry: { stopReason: "cancelled" },
-        },
       },
     })),
     state,

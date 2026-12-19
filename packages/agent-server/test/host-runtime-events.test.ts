@@ -1026,6 +1026,7 @@ test('normalizeAcpEventsToMetis preserves attachments on user message_chunk and 
   if (events[1]?.kind === 'user_message') {
     assert.equal(events[1].id, 'del-1')
     assert.equal(events[1].text, '分析附件')
+    assert.equal(events[1].subagentRole, 'delegated_task')
     assert.deepEqual(events[1].attachments, [
       {
         type: 'image',
@@ -1034,5 +1035,523 @@ test('normalizeAcpEventsToMetis preserves attachments on user message_chunk and 
         bytes: 512,
       },
     ])
+  }
+})
+
+test('normalizeAcpEventsToMetis preserves subagent events, usage telemetry, tool metadata, and session_message subagent roles', () => {
+  const envelopes: readonly AcpEventEnvelope[] = [
+    {
+      seq: 1,
+      timestamp: 7001,
+      event: {
+        kind: 'subagent',
+        childSessionId: 'drv-child-1',
+        title: 'Audit auth',
+        description: 'Inspect token handling',
+        cwd: '/repo',
+        state: 'running',
+        subagentMode: 'continuable',
+        canCancel: true,
+        source: 'protocol',
+        model: 'claude-sonnet-4',
+        effort: 'medium',
+        usage: {
+          inputTokens: 1200,
+          outputTokens: 300,
+          contextUsedTokens: 1500,
+          contextWindowTokens: 200000,
+        },
+        payload: { extra: 1 },
+      },
+    },
+    {
+      seq: 2,
+      timestamp: 7002,
+      event: {
+        kind: 'subagent',
+        childSessionId: 'brain-child-2',
+        childMetisSessionId: 'acp-agy-sub-custom',
+        state: 'completed',
+        stopReason: 'end_turn',
+        source: 'agy-brain',
+      },
+    },
+    {
+      seq: 3,
+      timestamp: 7003,
+      event: {
+        kind: 'tool_call',
+        tool: {
+          toolCallId: 'tc-meta',
+          name: 'execute',
+          kind: 'execute',
+          title: 'Run tests',
+          status: 'in_progress',
+          rawInput: { command: 'pnpm test', timeoutMs: 30000 },
+        },
+      },
+    },
+    {
+      seq: 4,
+      timestamp: 7004,
+      event: {
+        kind: 'tool_call_update',
+        tool: {
+          toolCallId: 'tc-meta',
+          name: 'execute',
+          kind: 'execute',
+          status: 'completed',
+          rawOutput: { exitCode: 0, passed: 15 },
+          textContent: '15 passed',
+        },
+        durationMs: 250,
+        exitCode: 0,
+      },
+    },
+    {
+      seq: 5,
+      timestamp: 7005,
+      event: {
+        kind: 'usage',
+        usage: {
+          inputTokens: 4000,
+          outputTokens: 800,
+          cachedReadTokens: 2000,
+          cachedWriteTokens: 400,
+          thoughtTokens: 300,
+          totalTokens: 5100,
+          contextUsedTokens: 4800,
+          contextWindowTokens: 200000,
+          costUsd: 0.042,
+        },
+        telemetry: {
+          tokPerSec: 64.5,
+          ttftMs: 180,
+          llmMs: 950,
+          toolMs: 250,
+          durationMs: 1200,
+          stopReason: 'end_turn',
+          cacheHitPct: 50,
+        },
+      },
+    },
+    {
+      seq: 6,
+      timestamp: 7006,
+      event: {
+        kind: 'session_message',
+        role: 'child_reply',
+        messageId: 'cr-1',
+        text: 'Found 2 issues',
+        senderSessionId: 'acp-claude-sub-drv-child-1',
+      },
+    },
+    {
+      seq: 7,
+      timestamp: 7007,
+      event: {
+        kind: 'session_message',
+        role: 'system',
+        messageId: 'sys-1',
+        text: 'Subagent attached',
+        isChunk: true,
+        senderSessionId: 'acp-claude-parent',
+      },
+    },
+    // Omitted role on a subagent session with senderSessionId === parentSessionId -> inferred as delegated_task
+    {
+      seq: 8,
+      timestamp: 7008,
+      event: {
+        kind: 'session_message',
+        messageId: 'inferred-1',
+        text: 'Follow-up task from parent',
+        senderSessionId: 'acp-claude-parent',
+      },
+    },
+    // Omitted role on a subagent session with senderSessionId !== parentSessionId and isChunk: true -> inferred as child_reply assistant_delta
+    {
+      seq: 9,
+      timestamp: 7009,
+      event: {
+        kind: 'session_message',
+        messageId: 'inferred-2',
+        text: 'Summary from child',
+        isChunk: true,
+        senderSessionId: 'acp-claude-sub-drv-child-1',
+      },
+    },
+  ]
+
+  const events = normalizeAcpEventsToMetis('acp-claude-sub-1', envelopes, () => 9000, {
+    driverId: 'claude',
+    origin: 'subagent',
+    parentSessionId: 'acp-claude-parent',
+  })
+
+  assert.equal(events.length, 9)
+
+  // 1. Subagent with derived childSessionId
+  assert.equal(events[0]?.kind, 'subagent')
+  if (events[0]?.kind === 'subagent') {
+    assert.equal(events[0].driverChildSessionId, 'drv-child-1')
+    assert.equal(events[0].childSessionId, 'acp-claude-sub-drv-child-1')
+    assert.equal(events[0].title, 'Audit auth')
+    assert.equal(events[0].description, 'Inspect token handling')
+    assert.equal(events[0].cwd, '/repo')
+    assert.equal(events[0].state, 'running')
+    assert.equal(events[0].subagentMode, 'continuable')
+    assert.equal(events[0].canCancel, true)
+    assert.equal(events[0].source, 'protocol')
+    assert.equal(events[0].model, 'claude-sonnet-4')
+    assert.equal(events[0].effort, 'medium')
+    assert.equal(events[0].usage?.inputTokens, 1200)
+    assert.deepEqual(events[0].payload, { extra: 1 })
+  }
+
+  // 2. Subagent with explicit childMetisSessionId
+  assert.equal(events[1]?.kind, 'subagent')
+  if (events[1]?.kind === 'subagent') {
+    assert.equal(events[1].childSessionId, 'acp-agy-sub-custom')
+    assert.equal(events[1].driverChildSessionId, 'brain-child-2')
+    assert.equal(events[1].state, 'idle')
+    assert.equal(events[1].stopReason, 'end_turn')
+    assert.equal(events[1].source, 'agy-brain')
+  }
+
+  // 3 & 4. Tool metadata (toolKind, rawInput, rawOutput)
+  assert.equal(events[2]?.kind, 'tool_call')
+  if (events[2]?.kind === 'tool_call') {
+    assert.equal(events[2].toolKind, 'execute')
+    assert.deepEqual(events[2].rawInput, { command: 'pnpm test', timeoutMs: 30000 })
+  }
+  assert.equal(events[3]?.kind, 'tool_call')
+  if (events[3]?.kind === 'tool_call') {
+    assert.equal(events[3].toolKind, 'execute')
+    assert.deepEqual(events[3].rawOutput, { exitCode: 0, passed: 15 })
+    assert.equal(events[3].durationMs, 250)
+    assert.equal(events[3].exitCode, 0)
+  }
+
+  // 5. Usage telemetry fields
+  assert.equal(events[4]?.kind, 'usage')
+  if (events[4]?.kind === 'usage') {
+    assert.equal(events[4].inputTokens, 4000)
+    assert.equal(events[4].outputTokens, 800)
+    assert.equal(events[4].cacheReadTokens, 2000)
+    assert.equal(events[4].cacheWriteTokens, 400)
+    assert.equal(events[4].cacheHitPct, 50)
+    assert.equal(events[4].thoughtTokens, 300)
+    assert.equal(events[4].totalTokens, 5100)
+    assert.equal(events[4].costUsd, 0.042)
+    assert.equal(events[4].tokPerSec, 64.5)
+    assert.equal(events[4].ttftMs, 180)
+    assert.equal(events[4].llmMs, 950)
+    assert.equal(events[4].toolMs, 250)
+    assert.equal(events[4].durationMs, 1200)
+    assert.equal(events[4].stopReason, 'end_turn')
+  }
+
+  // 6 & 7. Explicit session_message roles (non-chunked child_reply -> assistant_message)
+  assert.equal(events[5]?.kind, 'assistant_message')
+  if (events[5]?.kind === 'assistant_message') {
+    assert.equal(events[5].subagentRole, 'child_reply')
+    assert.equal(events[5].senderSessionId, 'acp-claude-sub-drv-child-1')
+  }
+  assert.equal(events[6]?.kind, 'system_notice')
+  if (events[6]?.kind === 'system_notice') {
+    assert.equal(events[6].id, 'sys-1')
+    assert.equal(events[6].subagentRole, 'system')
+    assert.equal(events[6].isChunk, true)
+    assert.equal(events[6].senderSessionId, 'acp-claude-parent')
+  }
+
+  // 8. Inferred delegated_task on subagent session
+  assert.equal(events[7]?.kind, 'user_message')
+  if (events[7]?.kind === 'user_message') {
+    assert.equal(events[7].subagentRole, 'delegated_task')
+    assert.equal(events[7].senderSessionId, 'acp-claude-parent')
+  }
+
+  // 9. Inferred chunked child_reply -> assistant_delta when senderSessionId !== parentSessionId
+  assert.equal(events[8]?.kind, 'assistant_delta')
+  if (events[8]?.kind === 'assistant_delta') {
+    assert.equal(events[8].subagentRole, 'child_reply')
+  }
+})
+
+test('DshEngineRuntime.getSessionEvents addresses subagents, detects truncated seq gaps, and skips non-append surfaceOp events', async () => {
+  const requestedAddresses: unknown[] = []
+  const dshCtx: DshHostContextLike = {
+    agents: {
+      get: () => undefined,
+      list: () => [],
+    },
+    sessionController: {
+      list: async () => ({
+        items: [
+          {
+            sessionId: 'dsh-parent-1',
+            updatedAt: 5000,
+            running: false,
+            cwd: '/repo',
+            projections: {
+              kind: 'cached',
+              asOfSeq: 20,
+              values: {
+                subagentCatalog: [
+                  {
+                    childSessionId: 'dsh-sub-1',
+                    label: 'Worker',
+                    name: 'Test Worker',
+                    mode: 'continuable',
+                  },
+                ],
+              },
+            },
+          },
+          {
+            sessionId: 'dsh-sub-1',
+            updatedAt: 5000,
+            running: false,
+            cwd: '/repo',
+            parentSessionId: 'dsh-parent-1',
+            origin: 'subagent',
+            projections: {
+              kind: 'cached',
+              asOfSeq: 15,
+              values: {
+                title: 'Worker Thread',
+              },
+            },
+          },
+        ],
+      }),
+      events: async (req) => {
+        requestedAddresses.push(req.address)
+        return {
+          records: [
+            // Trailing page starts at seq 10 (older records 1..9 exist -> hasMore: true)
+            {
+              type: 'event',
+              event: {
+                type: 'user/message',
+                seq: 10,
+                time: 4010,
+                surfaceOp: 'append',
+                data: { content: [{ type: 'text', text: 'Appended prompt' }], source: { kind: 'user' } },
+              },
+            },
+            {
+              type: 'event',
+              event: {
+                type: 'assistant/message',
+                seq: 11,
+                time: 4011,
+                surfaceOp: 'replace', // MUST be skipped by normalizeDshEventsToMetis
+                data: { message: { content: [{ type: 'text', text: 'Should be skipped' }] } },
+              },
+            },
+            {
+              type: 'event',
+              surfaceOp: 'remove', // Outer surfaceOp !== 'append' -> MUST also be skipped
+              event: {
+                type: 'user/message',
+                seq: 12,
+                time: 4012,
+                data: { content: [{ type: 'text', text: 'Outer skip' }], source: { kind: 'user' } },
+              },
+            },
+            {
+              type: 'event',
+              event: {
+                type: 'assistant/message',
+                seq: 13,
+                time: 4013,
+                // surfaceOp undefined -> MUST be kept
+                data: { message: { content: [{ type: 'text', text: 'Kept reply' }] } },
+              },
+            },
+          ],
+          hasMore: true,
+          cursor: 13,
+        }
+      },
+    },
+  }
+
+  const runtime = new MetisHostRuntime([createDshEngineRuntime(dshCtx)])
+
+  // 1. Subagent addressing + surfaceOp filtering + sinceSeq=5 fallen behind firstRecordSeq=10 -> truncated: true
+  const gapRes = await runtime.getSessionEvents({ sessionId: 'dsh-sub-1', sinceSeq: 5 })
+  assert.deepEqual(requestedAddresses[0], {
+    kind: 'subagent',
+    parentSessionId: 'dsh-parent-1',
+    childSessionId: 'dsh-sub-1',
+    mode: 'continuable',
+  })
+  assert.equal(gapRes.truncated, true)
+  assert.deepEqual(
+    gapRes.events.map((e) => [e.seq, e.kind]),
+    [
+      [10, 'user_message'],
+      [13, 'assistant_message'],
+    ],
+  )
+  assert.equal(gapRes.subagentLabel, 'Worker')
+  assert.equal(gapRes.subagentName, 'Test Worker')
+  assert.equal(gapRes.session?.origin, 'subagent')
+
+  // 2. sinceSeq=10 overlaps firstRecordSeq=10 -> NO gap, truncated must NOT be set
+  const overlapRes = await runtime.getSessionEvents({ sessionId: 'dsh-sub-1', sinceSeq: 10 })
+  assert.equal(overlapRes.truncated, undefined)
+  assert.deepEqual(
+    overlapRes.events.map((e) => [e.seq, e.kind]),
+    [[13, 'assistant_message']],
+  )
+  assert.equal(overlapRes.lastSeq, 13)
+})
+
+test('AcpEngineRuntime.getSessionEvents returns enriched pendingPermissions, configOptions, usage, telemetry, subagent metadata, session, and engine quota', async () => {
+  const acpSession: AcpSessionViewLike = {
+    sessionId: 'acp-claude-rich',
+    driverId: 'claude',
+    driverName: 'Claude Code',
+    cwd: '/repo',
+    title: 'Rich Session',
+    state: 'waiting_permission',
+    lastActivityMs: 8000,
+    permissionMode: 'default',
+    model: 'claude-opus-4',
+    thoughtLevel: 'high',
+    availableCommands: [{ name: '/review', description: 'Review diff' }],
+    configOptions: [{ id: 'model', category: 'model', currentValue: 'claude-opus-4' }],
+    pendingPermissions: [
+      {
+        requestId: 'p-1',
+        toolCallId: 'tc-1',
+        toolName: 'bash',
+        command: 'git status',
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    ],
+    usage: { inputTokens: 1000, outputTokens: 200, contextUsedTokens: 1200, contextWindowTokens: 200000 },
+    lastTelemetry: { tokPerSec: 55, ttftMs: 200, durationMs: 1100, stopReason: 'end_turn' },
+    subagentChildren: [
+      { id: 'acp-claude-sub-1', mode: 'one-shot', label: 'Sub' },
+    ],
+    subagentTiming: { settledMs: 900, lastTurnCompleted: true },
+    subagentLabel: 'Lead',
+    subagentName: 'Primary',
+    subagentCanCancel: false,
+    lastSeq: 1,
+  }
+
+  const acpService: AcpEngineServiceLike = {
+    hasSession: (id) => id === acpSession.sessionId,
+    getSessionSummary: (id) => (id === acpSession.sessionId ? acpSession : undefined),
+    listSessions: () => [acpSession],
+    setPermissionMode: async () => {},
+    startPromptAsync: () => ({ accepted: true }),
+    getSessionEvents: () => ({
+      session: acpSession,
+      events: [{ seq: 1, timestamp: 7999, event: { kind: 'user_message', text: 'Go' } }],
+      engine: {
+        driverId: 'claude',
+        displayName: 'Claude Code',
+        tier: { id: 'max', name: 'Max' },
+        quotaCooldownUntilMs: 9000,
+        quota: {
+          capturedAtMs: 7950,
+          pools: [
+            {
+              poolId: 'primary',
+              label: 'Primary',
+              meters: [{ meterId: 'session', label: '5h', usedPercent: 25 }],
+            },
+          ],
+        },
+      },
+    }),
+  }
+
+  const runtime = new MetisHostRuntime([createAcpEngineRuntime(acpService)])
+  const res = await runtime.getSessionEvents({ sessionId: 'acp-claude-rich' })
+
+  assert.equal(res.state, 'approval')
+  assert.equal(res.pendingPermissions?.length, 1)
+  assert.equal(res.pendingPermissions?.[0]?.requestId, 'p-1')
+  assert.equal(res.configOptions?.[0]?.id, 'model')
+  assert.equal(res.usage?.contextUsedTokens, 1200)
+  assert.equal(res.lastTelemetry?.tokPerSec, 55)
+  assert.equal(res.subagentChildren?.[0]?.id, 'acp-claude-sub-1')
+  assert.equal(res.subagentTiming?.settledMs, 900)
+  assert.equal(res.subagentLabel, 'Lead')
+  assert.equal(res.subagentName, 'Primary')
+  assert.equal(res.subagentCanCancel, false)
+  assert.equal(res.session?.sessionId, 'acp-claude-rich')
+  assert.equal(res.engine?.engineId, 'acp:claude')
+  assert.deepEqual(res.engine?.tier, { id: 'max', name: 'Max' })
+  assert.equal(res.engine?.quota?.status, 'ok')
+  assert.equal(res.engine?.quota?.pools[0]?.meters[0]?.usedPercent, 25)
+})
+
+test('normalizeAcpEventsToMetis classifies unroled incremental subagent session_message as child_reply when prior messages exist', () => {
+  const incremental = normalizeAcpEventsToMetis(
+    'acp-claude-sub-1',
+    [
+      {
+        seq: 5,
+        timestamp: 9_000,
+        event: {
+          kind: 'session_message',
+          messageId: 'reply-5',
+          text: 'Child findings report',
+        },
+      },
+    ],
+    () => 9_000,
+    {
+      driverId: 'claude',
+      origin: 'subagent',
+      parentSessionId: 'acp-claude-parent',
+      hasPriorMessages: true,
+    },
+  )
+
+  assert.equal(incremental.length, 1)
+  assert.equal(incremental[0]?.kind, 'assistant_message')
+  if (incremental[0]?.kind === 'assistant_message') {
+    assert.equal(incremental[0].subagentRole, 'child_reply')
+    assert.equal(incremental[0].text, 'Child findings report')
+  }
+
+  // Same batch: user_message before unroled session_message marks prior messages seen
+  const sameBatch = normalizeAcpEventsToMetis(
+    'acp-claude-sub-1',
+    [
+      {
+        seq: 1,
+        timestamp: 8_000,
+        event: { kind: 'user_message', text: 'Initial task' },
+      },
+      {
+        seq: 2,
+        timestamp: 8_500,
+        event: { kind: 'session_message', text: 'Reply after user_message' },
+      },
+    ],
+    () => 8_500,
+    {
+      driverId: 'claude',
+      origin: 'subagent',
+      parentSessionId: 'acp-claude-parent',
+    },
+  )
+
+  assert.equal(sameBatch[0]?.kind, 'user_message')
+  assert.equal(sameBatch[1]?.kind, 'assistant_message')
+  if (sameBatch[1]?.kind === 'assistant_message') {
+    assert.equal(sameBatch[1].subagentRole, 'child_reply')
   }
 })

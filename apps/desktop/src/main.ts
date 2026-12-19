@@ -16,6 +16,8 @@ export {
 export {
   fetchWorkspaceFilesViaHttp,
   readWorkspaceFileViaHttp,
+  resolveAcpSessionCwd,
+  resolveRuntimeSessionCwd,
   resolveWorkspaceCwd,
   type WorkspaceFileReadRange,
 } from './node-rpc-helpers.js'

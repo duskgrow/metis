@@ -1,14 +1,25 @@
 import type {
+  HostEngineProtocol,
+  HostPendingPermissionSummary,
+  HostSessionConfigOption,
+  HostSessionEventsEngineSummary,
   HostSessionEventsResponse,
   HostSessionState,
+  HostSessionSubagentMode,
+  HostSessionTelemetrySummary,
+  HostSessionUsageSummary,
+  HostSubagentChildSummary,
+  HostSubagentTimingSummary,
   MetisAssistantDeltaEvent,
   MetisAssistantMessageEvent,
   MetisCommandReceiptEvent,
+  MetisMessageAttachment,
   MetisPermissionRequestEvent,
   MetisPermissionResolvedEvent,
   MetisQuotaUpdateEvent,
   MetisSessionEvent,
   MetisStateChangeEvent,
+  MetisSubagentEvent,
   MetisSystemNoticeEvent,
   MetisThinkingDeltaEvent,
   MetisToolCallEvent,
@@ -17,28 +28,85 @@ import type {
   MetisUserMessageEvent,
   SlashCommandDescriptor,
 } from "@metis/protocol/runtime";
-import { formatClockTime } from "./dsh-normalizers";
+import {
+  bumpDiffRevision,
+  formatClockTime,
+  formatRelativeTime,
+} from "./dsh-normalizers";
 import { formatTokenCount } from "./dsh-telemetry";
 import { formatUserError } from "./error-messages";
+import { buildSafeImageDataUrl } from "./media-attachments";
 import {
   isOptimisticUserMessage,
+  mergeOptimisticMediaAttachments,
   optimisticMatchesAuthoritative,
 } from "./optimistic-matching";
+import { pathBaseName } from "./path-utils";
+import {
+  mapAcpConfigOptionsToMode,
+  normalizePermissionMode,
+} from "./permission-modes";
+import { upsertNodeQuotaSnapshot } from "./quota-store";
 import {
   slashCommandsSignature,
   upsertCommandReceiptMessage,
 } from "./slash-commands";
-import { upsertNodeQuotaSnapshot } from "./quota-store";
 import { nextSeqFor } from "./snapshot-utils";
 import type {
   AssistantBlock,
   DesktopSnapshot,
   MessageItem,
+  MessageMediaAttachment,
   PendingApproval,
   SessionItem,
   SessionStatus,
+  SessionTelemetry,
   ToolCallItem,
 } from "./types";
+
+type Rec = Record<string, unknown>;
+const isRec = (v: unknown): v is Rec =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const str = (v: unknown): string | undefined =>
+  typeof v === "string" && v.trim() ? v.trim() : undefined;
+const num = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) ? v : undefined;
+
+const TOOL_PREVIEW_MAX_CHARS = 1200;
+const FILE_MODIFYING_KINDS = new Set(["edit", "delete", "move", "execute"]);
+const FILE_MODIFYING_TOOL_NAME_RE =
+  /(?:^|[_:/.-])(?:edit|write|patch|apply[_-]?patch|delete|remove|rm|unlink|move|mv|rename|create[_-]?file|replace|insert|multi[_-]?edit|str[_-]?replace|notebook[_-]?edit|bash|shell|sh|zsh|cmd|pwsh|powershell|terminal|exec|run[_-]?command|execute[_-]?command|command)(?:$|[_:/.-])/i;
+const SUBAGENT_SUMMARY_TOOL_NAMES = new Set([
+  "invoke_subagent",
+  "spawn_subagent",
+  "spawn_agent",
+  "spawnagent",
+  "subagent",
+  "sub_agent",
+  "run_subagent",
+  "call_subagent",
+  "delegate",
+  "delegate_task",
+  "task",
+  "agent",
+]);
+
+export interface ApplyMetisSessionEventsOptions {
+  readonly now?: () => number;
+  readonly isReplay?: boolean;
+  readonly forceCleanRebuild?: boolean;
+  readonly onGitRefresh?: (
+    hostId: string,
+    cwd: string,
+    sessionId?: string,
+  ) => void;
+  readonly onCommandsChanged?: (nodeId: string, sessionId: string) => void;
+  readonly onPermissionOptions?: (
+    requestId: string,
+    options: ReadonlyArray<{ readonly optionId: string; readonly kind?: string }>,
+  ) => void;
+  readonly onPermissionCleared?: (requestId: string) => void;
+}
 
 export interface ApplyMetisSessionEventsResult {
   readonly changed: boolean;
@@ -48,15 +116,561 @@ export interface ApplyMetisSessionEventsResult {
   readonly truncated: boolean;
 }
 
+interface SessionEventRuntimeTrack {
+  appliedSeq: number;
+  turnStartTs?: number;
+  lastEventTs?: number;
+  toolStartedAt: Map<string, number>;
+}
+
+const trackBySnapshot = new WeakMap<
+  DesktopSnapshot,
+  Map<string, SessionEventRuntimeTrack>
+>();
+
+function getSessionTrack(
+  state: DesktopSnapshot,
+  sessionId: string,
+): SessionEventRuntimeTrack {
+  let bySession = trackBySnapshot.get(state);
+  if (!bySession) {
+    bySession = new Map<string, SessionEventRuntimeTrack>();
+    trackBySnapshot.set(state, bySession);
+  }
+  let track = bySession.get(sessionId);
+  if (!track) {
+    track = { appliedSeq: 0, toolStartedAt: new Map<string, number>() };
+    bySession.set(sessionId, track);
+  }
+  return track;
+}
+
+export function resetAppliedSessionEventState(
+  state: DesktopSnapshot,
+  sessionId: string,
+): void {
+  trackBySnapshot.get(state)?.delete(sessionId);
+}
+
+function isCancelledStopReason(reason: string | undefined): boolean {
+  if (!reason) return false;
+  const lower = reason.trim().toLowerCase();
+  return lower === "cancelled" || lower === "canceled" || lower === "aborted";
+}
+
 function mapHostStateToDesktopStatus(state: HostSessionState): SessionStatus {
   if (state === "error") return "idle";
   return state;
 }
 
-function isAssistantTurnMessage(msg: MessageItem | undefined): msg is MessageItem {
+function narrowSessionSubagentMode(
+  raw: HostSessionSubagentMode | unknown,
+): SessionItem["subagentMode"] {
+  if (raw === "one-shot" || raw === "continuable" || raw === "unknown") {
+    return raw;
+  }
+  return undefined;
+}
+
+function extractAcpDriverId(sessionId: string, provider?: string): string {
+  if (provider && provider.startsWith("acp:")) {
+    const fromProvider = provider.slice("acp:".length).trim();
+    if (fromProvider) return fromProvider;
+  }
+  const subMatch = /^acp-(.+?)-sub-/.exec(sessionId);
+  if (subMatch?.[1]) return subMatch[1];
+  const uuidMatch =
+    /^acp-(.+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.exec(
+      sessionId,
+    );
+  if (uuidMatch?.[1]) return uuidMatch[1];
+  if (sessionId.startsWith("acp-")) {
+    const seg = sessionId.slice("acp-".length).split("-")[0]?.trim();
+    if (seg) return seg;
+  }
+  return "acp";
+}
+
+function toChildSessionId(
+  rawChildId: string,
+  parentSessionId: string,
+  parentProvider: string | undefined,
+  protocol: HostEngineProtocol,
+): string {
+  const trimmed = rawChildId.trim();
+  if (protocol !== "acp" && !parentSessionId.startsWith("acp-")) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("acp-")) return trimmed;
+  const driverId = extractAcpDriverId(parentSessionId, parentProvider);
+  return `acp-${driverId}-sub-${trimmed}`;
+}
+
+export function extractConfigModelAndEffort(
+  configOptions: readonly HostSessionConfigOption[] | undefined,
+): {
+  readonly model?: string;
+  readonly effort?: string;
+} {
+  if (!Array.isArray(configOptions)) return {};
+  let model: string | undefined;
+  let effort: string | undefined;
+  for (const item of configOptions) {
+    if (!item) continue;
+    const val = str(item.currentValue);
+    if (!val) continue;
+    const idLower = str(item.id)?.toLowerCase();
+    const catLower = str(item.category)?.toLowerCase();
+    if (!model && (idLower === "model" || catLower === "model")) {
+      model = val;
+    } else if (
+      !effort &&
+      (idLower === "thought_level" ||
+        idLower === "thoughtlevel" ||
+        idLower === "reasoning_effort" ||
+        catLower === "thought_level" ||
+        catLower === "reasoning")
+    ) {
+      effort = val;
+    }
+  }
+  return {
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+  };
+}
+
+export function applyHostUsageToTelemetry(
+  telemetry: SessionTelemetry,
+  rawUsage: Partial<HostSessionUsageSummary & MetisUsageEvent> | undefined,
+): boolean {
+  if (!rawUsage) return false;
+  let changed = false;
+  const used = num(rawUsage.contextUsedTokens);
+  const win = num(rawUsage.contextWindowTokens);
+  const inp = num(rawUsage.inputTokens);
+  const out = num(rawUsage.outputTokens);
+  const cacheRead = num(rawUsage.cacheReadTokens);
+  const cacheWrite = num(rawUsage.cacheWriteTokens);
+  const explicitCacheHitPct = num(rawUsage.cacheHitPct);
+  const sysTok = num(rawUsage.systemTokens);
+  const toolsTok = num(rawUsage.toolsTokens);
+  const msgTok = num(rawUsage.messageTokens);
+
+  if (used !== undefined && used >= 0) {
+    const rounded = Math.round(used);
+    if (telemetry.contextUsedTokens !== rounded) {
+      telemetry.contextUsedTokens = rounded;
+      changed = true;
+    }
+  }
+  if (win !== undefined && win > 0) {
+    const rounded = Math.round(win);
+    if (telemetry.contextWindow !== rounded) {
+      telemetry.contextWindow = rounded;
+      changed = true;
+    }
+  }
+  const effUsed = telemetry.contextUsedTokens;
+  const effWin = telemetry.contextWindow;
+  if (effUsed !== undefined && (effUsed > 0 || used !== undefined)) {
+    const nextPct =
+      effWin && effWin > 0
+        ? Math.min(100, Math.round((effUsed / effWin) * 100))
+        : 0;
+    const nextTokens =
+      effWin && effWin > 0
+        ? `${formatTokenCount(effUsed)} / ${formatTokenCount(effWin)}`
+        : formatTokenCount(effUsed);
+    if (telemetry.contextPct !== nextPct) {
+      telemetry.contextPct = nextPct;
+      changed = true;
+    }
+    if (telemetry.contextTokens !== nextTokens) {
+      telemetry.contextTokens = nextTokens;
+      changed = true;
+    }
+  }
+
+  if (inp !== undefined && inp >= 0) {
+    const rounded = Math.round(inp);
+    if (telemetry.uncachedInputTokens !== rounded) {
+      telemetry.uncachedInputTokens = rounded;
+      changed = true;
+    }
+  }
+  if (out !== undefined && out >= 0) {
+    const rounded = Math.round(out);
+    if (telemetry.outputTokens !== rounded) {
+      telemetry.outputTokens = rounded;
+      changed = true;
+    }
+  }
+  if (cacheRead !== undefined && cacheRead >= 0) {
+    const rounded = Math.round(cacheRead);
+    if (telemetry.cacheReadTokens !== rounded) {
+      telemetry.cacheReadTokens = rounded;
+      changed = true;
+    }
+  }
+  if (cacheWrite !== undefined && cacheWrite >= 0) {
+    const rounded = Math.round(cacheWrite);
+    if (telemetry.cacheWriteTokens !== rounded) {
+      telemetry.cacheWriteTokens = rounded;
+      changed = true;
+    }
+  }
+  if (explicitCacheHitPct !== undefined && explicitCacheHitPct >= 0) {
+    const rounded = Math.min(100, Math.round(explicitCacheHitPct));
+    if (telemetry.cacheHitPct !== rounded) {
+      telemetry.cacheHitPct = rounded;
+      changed = true;
+    }
+  } else if (
+    inp !== undefined ||
+    cacheRead !== undefined ||
+    cacheWrite !== undefined
+  ) {
+    const totalIn =
+      (telemetry.uncachedInputTokens ?? 0) +
+      (telemetry.cacheReadTokens ?? 0) +
+      (telemetry.cacheWriteTokens ?? 0);
+    const nextCachePct =
+      totalIn > 0
+        ? Math.round(((telemetry.cacheReadTokens ?? 0) / totalIn) * 100)
+        : 0;
+    if (telemetry.cacheHitPct !== nextCachePct) {
+      telemetry.cacheHitPct = nextCachePct;
+      changed = true;
+    }
+  }
+
+  if (sysTok !== undefined && sysTok >= 0) {
+    const rounded = Math.round(sysTok);
+    if (telemetry.systemTokens !== rounded) {
+      telemetry.systemTokens = rounded;
+      changed = true;
+    }
+  }
+  if (toolsTok !== undefined && toolsTok >= 0) {
+    const rounded = Math.round(toolsTok);
+    if (telemetry.toolsTokens !== rounded) {
+      telemetry.toolsTokens = rounded;
+      changed = true;
+    }
+  }
+  if (msgTok !== undefined && msgTok >= 0) {
+    const rounded = Math.round(msgTok);
+    if (telemetry.messageTokens !== rounded) {
+      telemetry.messageTokens = rounded;
+      changed = true;
+    }
+  }
+
+  const tps = num(rawUsage.tokPerSec);
+  const ttft = num(rawUsage.ttftMs);
+  const llmMs = num(rawUsage.llmMs);
+  const toolMs = num(rawUsage.toolMs);
+  if (tps !== undefined && tps >= 0 && telemetry.tokPerSec !== tps) {
+    telemetry.tokPerSec = tps;
+    changed = true;
+  }
+  if (
+    ttft !== undefined &&
+    ttft >= 0 &&
+    telemetry.ttftMs !== Math.round(ttft)
+  ) {
+    telemetry.ttftMs = Math.round(ttft);
+    changed = true;
+  }
+  if (
+    llmMs !== undefined &&
+    llmMs >= 0 &&
+    telemetry.llmMs !== Math.round(llmMs)
+  ) {
+    telemetry.llmMs = Math.round(llmMs);
+    changed = true;
+  }
+  if (
+    toolMs !== undefined &&
+    toolMs >= 0 &&
+    telemetry.toolMs !== Math.round(toolMs)
+  ) {
+    telemetry.toolMs = Math.round(toolMs);
+    changed = true;
+  }
+
+  return changed;
+}
+
+export function applyHostTelemetryToTelemetry(
+  telemetry: SessionTelemetry,
+  rawTelemetry: HostSessionTelemetrySummary | undefined,
+): boolean {
+  if (!rawTelemetry) return false;
+  let changed = false;
+  const tps = num(rawTelemetry.tokPerSec);
+  const ttft = num(rawTelemetry.ttftMs);
+  const llmMs = num(rawTelemetry.llmMs);
+  const toolMs = num(rawTelemetry.toolMs);
+  if (tps !== undefined && tps >= 0 && telemetry.tokPerSec !== tps) {
+    telemetry.tokPerSec = tps;
+    changed = true;
+  }
+  if (
+    ttft !== undefined &&
+    ttft >= 0 &&
+    telemetry.ttftMs !== Math.round(ttft)
+  ) {
+    telemetry.ttftMs = Math.round(ttft);
+    changed = true;
+  }
+  if (
+    llmMs !== undefined &&
+    llmMs >= 0 &&
+    telemetry.llmMs !== Math.round(llmMs)
+  ) {
+    telemetry.llmMs = Math.round(llmMs);
+    changed = true;
+  }
+  if (
+    toolMs !== undefined &&
+    toolMs >= 0 &&
+    telemetry.toolMs !== Math.round(toolMs)
+  ) {
+    telemetry.toolMs = Math.round(toolMs);
+    changed = true;
+  }
+  if (rawTelemetry.usage) {
+    if (applyHostUsageToTelemetry(telemetry, rawTelemetry.usage)) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function normalizeMetisMediaAttachments(
+  raw: readonly MetisMessageAttachment[] | undefined,
+  prefix: string,
+): MessageMediaAttachment[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: MessageMediaAttachment[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item) continue;
+    if (item.type === "image") {
+      const mediaType = str(item.mediaType) ?? "image/png";
+      const dataUrl = buildSafeImageDataUrl(item.data, mediaType);
+      const name = str(item.name);
+      const bytes = num(item.bytes);
+      const width = num(item.width);
+      const height = num(item.height);
+      const attachmentId = str(item.attachmentId);
+      if (!dataUrl && !attachmentId) continue;
+      out.push({
+        id: attachmentId ?? `${prefix}-img-${i + 1}`,
+        kind: "image",
+        mediaType,
+        ...(name ? { name } : {}),
+        ...(bytes !== undefined ? { bytes } : {}),
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+        ...(item.originalDimensions
+          ? {
+              originalDimensions: {
+                width: item.originalDimensions.width,
+                height: item.originalDimensions.height,
+              },
+            }
+          : {}),
+        ...(attachmentId ? { attachmentId } : {}),
+        ...(dataUrl ? { dataUrl } : {}),
+      });
+    } else if (item.type === "file") {
+      const name = str(item.name) ?? "文件";
+      const mediaType = str(item.mediaType);
+      const bytes = num(item.bytes);
+      const attachmentId = str(item.attachmentId);
+      out.push({
+        id: attachmentId ?? `${prefix}-file-${i + 1}`,
+        kind: "file",
+        ...(mediaType ? { mediaType } : {}),
+        name,
+        ...(bytes !== undefined ? { bytes } : {}),
+        ...(attachmentId ? { attachmentId } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+function formatToolPreview(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") {
+    return value.length > 0 ? value.slice(0, TOOL_PREVIEW_MAX_CHARS) : undefined;
+  }
+  try {
+    const serialized = JSON.stringify(value);
+    if (!serialized) return undefined;
+    return serialized.slice(0, TOOL_PREVIEW_MAX_CHARS);
+  } catch {
+    return undefined;
+  }
+}
+
+function parseInputRecord(rawInput: unknown): Rec | null {
+  if (isRec(rawInput)) return rawInput;
+  if (typeof rawInput === "string") {
+    const trimmed = rawInput.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (isRec(parsed)) return parsed;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function formatSubagentToolSummary(
+  toolName: string,
+  rawInput: unknown,
+  isSubagentTool?: boolean,
+): string | undefined {
+  const inputRec = parseInputRecord(rawInput);
+  if (!inputRec) return undefined;
+  const normName = toolName.trim().toLowerCase();
+  const isSubagent =
+    Boolean(isSubagentTool) ||
+    SUBAGENT_SUMMARY_TOOL_NAMES.has(normName) ||
+    (normName.includes("subagent") && !normName.includes("manage"));
+  const role = str(inputRec.Role) ?? str(inputRec.role);
+  const typeName = str(inputRec.TypeName) ?? str(inputRec.typeName);
+  if (role && typeName) {
+    return role.toLowerCase() === typeName.toLowerCase()
+      ? role
+      : `${role} (${typeName})`;
+  }
+  if (role) return role;
+  if (isSubagent) {
+    const label =
+      str(inputRec.Label) ??
+      str(inputRec.label) ??
+      str(inputRec.Name) ??
+      str(inputRec.name) ??
+      str(inputRec.Title) ??
+      str(inputRec.title);
+    if (label && typeName) {
+      return label.toLowerCase() === typeName.toLowerCase()
+        ? label
+        : `${label} (${typeName})`;
+    }
+    if (label) return label;
+    if (typeName) return typeName;
+  }
+  return undefined;
+}
+
+function isGenericToolSummary(summary: string, toolName: string): boolean {
+  const normSummary = summary.trim().toLowerCase();
+  const normTool = toolName.trim().toLowerCase();
+  if (!normSummary || normSummary === "tool") return true;
+  if (!normTool) return false;
+  return (
+    normSummary === normTool ||
+    normSummary === `run ${normTool}` ||
+    normSummary === `running ${normTool}` ||
+    normSummary === `call ${normTool}`
+  );
+}
+
+function upsertSubagentChildEntry(
+  parent: SessionItem,
+  entry: {
+    readonly id: string;
+    readonly mode: HostSessionSubagentMode;
+    readonly createdAt?: number;
+    readonly label?: string;
+    readonly name?: string;
+  },
+): boolean {
+  const list = parent.subagentChildren ? [...parent.subagentChildren] : [];
+  const idx = list.findIndex((c) => c.id === entry.id);
+  const nextEntry =
+    idx >= 0
+      ? (() => {
+          const prev = list[idx]!;
+          return {
+            id: entry.id,
+            mode: prev.mode !== "unknown" ? prev.mode : entry.mode,
+            ...(prev.createdAt !== undefined
+              ? { createdAt: prev.createdAt }
+              : entry.createdAt !== undefined
+                ? { createdAt: entry.createdAt }
+                : {}),
+            ...(entry.label
+              ? { label: entry.label }
+              : prev.label
+                ? { label: prev.label }
+                : {}),
+            ...(entry.name
+              ? { name: entry.name }
+              : prev.name
+                ? { name: prev.name }
+                : {}),
+          };
+        })()
+      : {
+          id: entry.id,
+          mode: entry.mode,
+          ...(entry.createdAt !== undefined
+            ? { createdAt: entry.createdAt }
+            : {}),
+          ...(entry.label ? { label: entry.label } : {}),
+          ...(entry.name ? { name: entry.name } : {}),
+        };
+  if (idx >= 0) {
+    if (JSON.stringify(list[idx]) === JSON.stringify(nextEntry)) return false;
+    list[idx] = nextEntry;
+  } else {
+    list.push(nextEntry);
+  }
+  parent.subagentChildren = list;
+  return true;
+}
+
+function isAssistantTurnMessage(
+  msg: MessageItem | undefined,
+): msg is MessageItem {
   return Boolean(
     msg && msg.role === "assistant" && !msg.receipt && !msg.systemContext,
   );
+}
+
+function settleStreamingAssistants(
+  list: readonly MessageItem[],
+  endTs?: number,
+): boolean {
+  let changed = false;
+  for (const m of list) {
+    if (!isAssistantTurnMessage(m)) continue;
+    if (!m.streaming) continue;
+    m.streaming = false;
+    changed = true;
+    if (
+      m.elapsedMs === undefined &&
+      typeof m.startedAt === "number" &&
+      Number.isFinite(m.startedAt) &&
+      typeof endTs === "number" &&
+      Number.isFinite(endTs) &&
+      endTs > 0
+    ) {
+      m.elapsedMs = Math.max(0, Math.round(endTs - m.startedAt));
+    }
+  }
+  return changed;
 }
 
 function getOrCreateMessageList(
@@ -77,9 +691,24 @@ function findAssistantTarget(
   if (messageId) {
     for (let i = list.length - 1; i >= 0; i -= 1) {
       const msg = list[i];
-      if (isAssistantTurnMessage(msg) && msg.id === messageId) {
+      if (
+        isAssistantTurnMessage(msg) &&
+        (msg.id === messageId || msg.mergedIds?.includes(messageId))
+      ) {
         return msg;
       }
+    }
+    const tail = list[list.length - 1];
+    if (
+      isAssistantTurnMessage(tail) &&
+      tail.streaming &&
+      tail.id.startsWith("metis-a-")
+    ) {
+      const mergedIds = new Set(tail.mergedIds ?? []);
+      mergedIds.add(tail.id);
+      mergedIds.add(messageId);
+      tail.mergedIds = [...mergedIds];
+      return tail;
     }
     return undefined;
   }
@@ -93,20 +722,31 @@ function findAssistantTarget(
 function ensureStreamingAssistantMessage(
   state: DesktopSnapshot,
   sessionId: string,
+  track: SessionEventRuntimeTrack,
   opts: {
     readonly messageId?: string;
     readonly seq: number;
     readonly timestampMs: number;
+    readonly nowMs: number;
   },
 ): MessageItem {
   const list = getOrCreateMessageList(state, sessionId);
+  const eventTs = opts.timestampMs > 0 ? opts.timestampMs : undefined;
   const existing = findAssistantTarget(list, opts.messageId);
   if (existing) {
     existing.streaming = true;
+    if (
+      existing.startedAt === undefined &&
+      (track.turnStartTs !== undefined || eventTs !== undefined)
+    ) {
+      existing.startedAt = track.turnStartTs ?? eventTs;
+    }
     if (!existing.blocks) existing.blocks = [];
     return existing;
   }
-  const ts = opts.timestampMs > 0 ? opts.timestampMs : Date.now();
+  settleStreamingAssistants(list, eventTs);
+  const createdAt = eventTs ?? opts.nowMs;
+  const startedAt = track.turnStartTs ?? eventTs ?? createdAt;
   const id = opts.messageId ?? `metis-a-${sessionId}-${opts.seq}`;
   const created: MessageItem = {
     id,
@@ -115,9 +755,9 @@ function ensureStreamingAssistantMessage(
     role: "assistant",
     content: "",
     blocks: [],
-    timestamp: formatClockTime(ts),
-    createdAt: ts,
-    startedAt: ts,
+    timestamp: formatClockTime(createdAt),
+    createdAt,
+    startedAt,
     streaming: true,
   };
   list.push(created);
@@ -201,47 +841,235 @@ function findMessageWithToolCall(
   return null;
 }
 
-function applyUserMessageEvent(
+function extractTrailingOptimisticUsers(
+  list: readonly MessageItem[] | undefined,
+): MessageItem[] {
+  if (!list || list.length === 0) return [];
+  const out: MessageItem[] = [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const m = list[i]!;
+    if (!isOptimisticUserMessage(m)) break;
+    out.unshift(m);
+  }
+  return out;
+}
+
+function restoreUnmatchedOptimisticUsers(
   state: DesktopSnapshot,
   sessionId: string,
+  optimistic: readonly MessageItem[],
+): boolean {
+  if (optimistic.length === 0) return false;
+  const list = getOrCreateMessageList(state, sessionId);
+  let restored = false;
+  const usedCandidateIndices = new Set<number>();
+  for (const opt of optimistic) {
+    let matchedIdx = -1;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const m = list[i];
+      if (!m || m.role !== "user" || usedCandidateIndices.has(i)) continue;
+      if (optimisticMatchesAuthoritative(opt, m)) {
+        matchedIdx = i;
+        break;
+      }
+    }
+    const matchedMsg = matchedIdx >= 0 ? list[matchedIdx] : undefined;
+    if (matchedMsg) {
+      usedCandidateIndices.add(matchedIdx);
+      if (!matchedMsg.renderKey) {
+        matchedMsg.renderKey = opt.renderKey ?? opt.id;
+        restored = true;
+      }
+      if (opt.attachments && !matchedMsg.attachments) {
+        matchedMsg.attachments = opt.attachments;
+        restored = true;
+      }
+      const mergedMedia = mergeOptimisticMediaAttachments(
+        opt.mediaAttachments,
+        matchedMsg.mediaAttachments,
+      );
+      if (mergedMedia && mergedMedia.length > 0) {
+        const changedMedia =
+          !matchedMsg.mediaAttachments ||
+          mergedMedia.length !== matchedMsg.mediaAttachments.length ||
+          mergedMedia.some(
+            (m, idx) =>
+              m.dataUrl !== matchedMsg.mediaAttachments?.[idx]?.dataUrl,
+          );
+        if (changedMedia) {
+          matchedMsg.mediaAttachments = mergedMedia;
+          restored = true;
+        }
+      }
+    } else {
+      list.push({
+        ...opt,
+        seq: nextSeqFor(list),
+      });
+      restored = true;
+    }
+  }
+  return restored;
+}
+
+interface BatchApplyContext {
+  readonly state: DesktopSnapshot;
+  readonly nodeId: string;
+  readonly sessionId: string;
+  readonly session: SessionItem | undefined;
+  readonly track: SessionEventRuntimeTrack;
+  readonly nowMs: number;
+  readonly isHistoricalReplay: boolean;
+  readonly isErrorReplay: boolean;
+  readonly opts?: ApplyMetisSessionEventsOptions;
+  settledLiveThisBatch: boolean;
+  permissionRequestedThisBatch: boolean;
+  lastStopReason?: string;
+  usageDurationMs?: number;
+}
+
+function recordLiveSettlement(
+  ctx: BatchApplyContext,
+  eventTs: number | undefined,
+  stopReason: string | undefined,
+): void {
+  const { state, session, nodeId, sessionId, nowMs, opts } = ctx;
+  if (!session || session.archived) return;
+  ctx.settledLiveThisBatch = true;
+  bumpDiffRevision(state, session.hostId || nodeId, session.cwd);
+  if (
+    sessionId !== state.activeSessionId &&
+    !isCancelledStopReason(stopReason)
+  ) {
+    session.unread = true;
+    const ts = eventTs && eventTs > 0 ? eventTs : nowMs;
+    (session as { updatedAtMs?: number }).updatedAtMs = ts;
+    session.updatedLabel = formatRelativeTime(ts, ts);
+  }
+  if (session.hostId && session.cwd) {
+    opts?.onGitRefresh?.(session.hostId, session.cwd, sessionId);
+  }
+}
+
+function applyUserMessageEvent(
+  ctx: BatchApplyContext,
   event: MetisUserMessageEvent,
 ): boolean {
+  const { state, sessionId, track, nowMs } = ctx;
   const list = getOrCreateMessageList(state, sessionId);
-  const stableId = event.id ?? `metis-u-${sessionId}-${event.seq}`;
+  const stableId =
+    event.subagentRole === "delegated_task"
+      ? event.id
+        ? `metis-sm-u-${sessionId}-${event.id}`
+        : `metis-sm-u-${sessionId}-${event.seq}`
+      : (event.id ?? `metis-u-${sessionId}-${event.seq}`);
+  const mediaAttachments = normalizeMetisMediaAttachments(
+    event.attachments,
+    stableId,
+  );
+  if (!event.text && mediaAttachments.length === 0) return false;
+  const eventTs = event.timestampMs > 0 ? event.timestampMs : undefined;
+  const ts = eventTs ?? nowMs;
+
+  if (event.subagentRole === "delegated_task" && event.isChunk) {
+    const tail = list[list.length - 1];
+    if (
+      tail &&
+      tail.role === "user" &&
+      !tail.systemContext &&
+      (event.id
+        ? tail.id === stableId
+        : tail.id.startsWith(`metis-sm-u-${sessionId}-`))
+    ) {
+      if (track.turnStartTs === undefined) {
+        track.turnStartTs = ts;
+      }
+      tail.content += event.text;
+      if (mediaAttachments.length > 0) {
+        tail.mediaAttachments = [
+          ...(tail.mediaAttachments ?? []),
+          ...mediaAttachments,
+        ];
+      }
+      return true;
+    }
+    if (event.id) {
+      const existingMsg = list.find(
+        (m) => m.id === stableId && m.role === "user",
+      );
+      if (existingMsg) {
+        if (track.turnStartTs === undefined) {
+          track.turnStartTs = ts;
+        }
+        existingMsg.content += event.text;
+        return true;
+      }
+    }
+    settleStreamingAssistants(list, eventTs);
+    track.turnStartTs = ts;
+    list.push({
+      id: stableId,
+      seq: nextSeqFor(list),
+      role: "user",
+      content: event.text,
+      ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
+      timestamp: formatClockTime(ts),
+      createdAt: ts,
+      ...(event.mode !== undefined ? { mode: event.mode } : {}),
+    });
+    return true;
+  }
+
   if (list.some((m) => m.id === stableId)) return false;
 
-  const ts = event.timestampMs > 0 ? event.timestampMs : Date.now();
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const candidate = list[i];
     if (!candidate) continue;
     if (candidate.role !== "user") {
-      if (!candidate.streaming && !candidate.receipt && !candidate.systemContext) {
+      if (
+        !candidate.streaming &&
+        !candidate.receipt &&
+        !candidate.systemContext
+      ) {
         break;
       }
       continue;
     }
     if (!isOptimisticUserMessage(candidate)) break;
-    if (optimisticMatchesAuthoritative(candidate, { content: event.text })) {
+    if (
+      optimisticMatchesAuthoritative(candidate, {
+        content: event.text,
+        ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
+      })
+    ) {
+      settleStreamingAssistants(list.slice(0, i), eventTs);
+      track.turnStartTs = eventTs ?? candidate.createdAt ?? nowMs;
       candidate.renderKey = candidate.renderKey ?? candidate.id;
       candidate.id = stableId;
       candidate.createdAt = ts;
       candidate.timestamp = formatClockTime(ts);
       if (event.mode !== undefined) candidate.mode = event.mode;
+      const mergedMedia = mergeOptimisticMediaAttachments(
+        candidate.mediaAttachments,
+        mediaAttachments.length > 0 ? mediaAttachments : undefined,
+      );
+      if (mergedMedia && mergedMedia.length > 0) {
+        candidate.mediaAttachments = mergedMedia;
+      }
       return true;
     }
     break;
   }
 
-  const tail = list[list.length - 1];
-  if (isAssistantTurnMessage(tail) && tail.streaming) {
-    tail.streaming = false;
-  }
+  settleStreamingAssistants(list, eventTs);
+  track.turnStartTs = ts;
 
   list.push({
     id: stableId,
     seq: nextSeqFor(list),
     role: "user",
     content: event.text,
+    ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
     timestamp: formatClockTime(ts),
     createdAt: ts,
     ...(event.mode !== undefined ? { mode: event.mode } : {}),
@@ -250,69 +1078,88 @@ function applyUserMessageEvent(
 }
 
 function applyAssistantDeltaEvent(
-  state: DesktopSnapshot,
-  session: SessionItem | undefined,
-  sessionId: string,
+  ctx: BatchApplyContext,
   event: MetisAssistantDeltaEvent,
 ): boolean {
   if (!event.text) return false;
-  const target = ensureStreamingAssistantMessage(state, sessionId, {
-    messageId: event.messageId,
-    seq: event.seq,
-    timestampMs: event.timestampMs,
-  });
+  const target = ensureStreamingAssistantMessage(
+    ctx.state,
+    ctx.sessionId,
+    ctx.track,
+    {
+      messageId: event.messageId,
+      seq: event.seq,
+      timestampMs: event.timestampMs,
+      nowMs: ctx.nowMs,
+    },
+  );
   appendDeltaBlock(target, "text", event.text);
-  if (session && !session.archived) {
-    session.status = "running";
+  if (ctx.session && !ctx.session.archived) {
+    ctx.session.status = "running";
   }
   return true;
 }
 
 function applyThinkingDeltaEvent(
-  state: DesktopSnapshot,
-  session: SessionItem | undefined,
-  sessionId: string,
+  ctx: BatchApplyContext,
   event: MetisThinkingDeltaEvent,
 ): boolean {
   if (!event.text) return false;
-  const target = ensureStreamingAssistantMessage(state, sessionId, {
-    messageId: event.messageId,
-    seq: event.seq,
-    timestampMs: event.timestampMs,
-  });
+  const target = ensureStreamingAssistantMessage(
+    ctx.state,
+    ctx.sessionId,
+    ctx.track,
+    {
+      messageId: event.messageId,
+      seq: event.seq,
+      timestampMs: event.timestampMs,
+      nowMs: ctx.nowMs,
+    },
+  );
   appendDeltaBlock(target, "reasoning", event.text);
-  if (session && !session.archived) {
-    session.status = "running";
+  if (ctx.session && !ctx.session.archived) {
+    ctx.session.status = "running";
   }
   return true;
 }
 
-const appliedSeqBySnapshot = new WeakMap<
-  DesktopSnapshot,
-  Map<string, number>
->();
-
-function getAppliedSeqMap(state: DesktopSnapshot): Map<string, number> {
-  let map = appliedSeqBySnapshot.get(state);
-  if (!map) {
-    map = new Map<string, number>();
-    appliedSeqBySnapshot.set(state, map);
-  }
-  return map;
-}
-
 function applyAssistantMessageEvent(
-  state: DesktopSnapshot,
-  sessionId: string,
+  ctx: BatchApplyContext,
   event: MetisAssistantMessageEvent,
 ): boolean {
+  const { state, sessionId, track, nowMs } = ctx;
   const list = getOrCreateMessageList(state, sessionId);
-  const ts = event.timestampMs > 0 ? event.timestampMs : Date.now();
+  const eventTs = event.timestampMs > 0 ? event.timestampMs : undefined;
+  const ts = eventTs ?? nowMs;
+
+  if (event.subagentRole === "child_reply") {
+    if (!event.text) return false;
+    const target = ensureStreamingAssistantMessage(state, sessionId, track, {
+      seq: event.seq,
+      timestampMs: event.timestampMs,
+      nowMs,
+    });
+    const replyKey = event.id
+      ? `metis-sm-a-${sessionId}-${event.id}`
+      : undefined;
+    if (replyKey && target.mergedIds?.includes(replyKey)) {
+      return false;
+    }
+    appendDeltaBlock(target, "text", event.text);
+    if (replyKey) {
+      target.mergedIds = [...(target.mergedIds ?? []), replyKey];
+    }
+    return true;
+  }
+
   const stableId = event.id ?? `metis-a-${sessionId}-${event.seq}`;
   let target: MessageItem | undefined;
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const msg = list[i];
-    if (isAssistantTurnMessage(msg) && msg.id === stableId) {
+    if (
+      isAssistantTurnMessage(msg) &&
+      (msg.id === stableId || (event.id && msg.mergedIds?.includes(event.id)))
+    ) {
       target = msg;
       break;
     }
@@ -378,8 +1225,12 @@ function applyAssistantMessageEvent(
     target.blocks = blocks;
     if (event.turnNumber !== undefined) target.turnNumber = event.turnNumber;
     target.streaming = false;
-    if (target.startedAt !== undefined && ts >= target.startedAt) {
-      target.elapsedMs = Math.max(0, Math.round(ts - target.startedAt));
+    if (
+      eventTs !== undefined &&
+      target.startedAt !== undefined &&
+      eventTs >= target.startedAt
+    ) {
+      target.elapsedMs = Math.max(0, Math.round(eventTs - target.startedAt));
     }
     return true;
   }
@@ -414,48 +1265,109 @@ function applyAssistantMessageEvent(
 }
 
 function applyToolCallEvent(
-  state: DesktopSnapshot,
-  session: SessionItem | undefined,
-  sessionId: string,
+  ctx: BatchApplyContext,
   event: MetisToolCallEvent,
 ): boolean {
+  const { state, session, nodeId, sessionId, track, nowMs, isHistoricalReplay } =
+    ctx;
   const list = getOrCreateMessageList(state, sessionId);
   const found = findMessageWithToolCall(list, event.callId);
   const target =
     found?.message ??
-    ensureStreamingAssistantMessage(state, sessionId, {
+    ensureStreamingAssistantMessage(state, sessionId, track, {
       seq: event.seq,
       timestampMs: event.timestampMs,
+      nowMs,
     });
   const existing = found?.existingTool;
+
+  const incomingName = str(event.name);
+  const incomingSummary = str(event.summary);
+  const name = existing
+    ? incomingName && incomingName !== "tool"
+      ? incomingName
+      : existing.name && existing.name !== "tool"
+        ? existing.name
+        : (incomingSummary ?? existing.name ?? "tool")
+    : (incomingName ?? incomingSummary ?? "tool");
+
+  const subagentSummary = formatSubagentToolSummary(
+    name,
+    event.rawInput,
+    event.isSubagent === true,
+  );
+  let summary: string;
+  if (subagentSummary) {
+    summary = subagentSummary;
+  } else if (existing) {
+    if (
+      incomingSummary &&
+      (isGenericToolSummary(existing.summary, existing.name) ||
+        !isGenericToolSummary(incomingSummary, name))
+    ) {
+      summary = incomingSummary;
+    } else {
+      summary = existing.summary || incomingSummary || name;
+    }
+  } else {
+    summary = incomingSummary ?? name;
+  }
+
+  const eventTs = event.timestampMs > 0 ? event.timestampMs : nowMs;
+  let durationMs = event.durationMs ?? existing?.durationMs ?? 0;
+  if (event.status === "running") {
+    if (!track.toolStartedAt.has(event.callId)) {
+      track.toolStartedAt.set(event.callId, eventTs);
+    }
+  } else if (event.durationMs === undefined) {
+    const started = track.toolStartedAt.get(event.callId);
+    if (started !== undefined) {
+      durationMs = Math.max(0, eventTs - started);
+      track.toolStartedAt.delete(event.callId);
+    }
+  } else {
+    track.toolStartedAt.delete(event.callId);
+  }
+
+  const inputPreview =
+    event.inputPreview ??
+    formatToolPreview(event.rawInput) ??
+    existing?.inputPreview;
+  const outputPreview =
+    event.outputPreview ??
+    formatToolPreview(event.rawOutput) ??
+    existing?.outputPreview;
+
+  const normalizedChildId = event.childSessionId
+    ? toChildSessionId(
+        event.childSessionId,
+        sessionId,
+        session?.provider,
+        event.protocol,
+      )
+    : undefined;
+  const subagentSessionId = normalizedChildId ?? existing?.subagentSessionId;
+  const originChildSessionId =
+    !event.isSubagent && normalizedChildId
+      ? normalizedChildId
+      : existing?.originChildSessionId;
 
   const nextTool: ToolCallItem = {
     ...(existing ?? {}),
     id: event.callId,
-    name: event.name || existing?.name || "tool",
-    summary: event.summary ?? existing?.summary ?? event.name,
+    name,
+    summary,
     status: event.status,
-    durationMs: event.durationMs ?? existing?.durationMs ?? 0,
-    ...(event.inputPreview !== undefined
-      ? { inputPreview: event.inputPreview }
-      : existing?.inputPreview !== undefined
-        ? { inputPreview: existing.inputPreview }
-        : {}),
-    ...(event.outputPreview !== undefined
-      ? { outputPreview: event.outputPreview }
-      : existing?.outputPreview !== undefined
-        ? { outputPreview: existing.outputPreview }
-        : {}),
+    durationMs,
+    ...(inputPreview !== undefined ? { inputPreview } : {}),
+    ...(outputPreview !== undefined ? { outputPreview } : {}),
     ...(event.exitCode !== undefined
       ? { exitCode: event.exitCode }
       : existing?.exitCode !== undefined
         ? { exitCode: existing.exitCode }
         : {}),
-    ...(event.childSessionId !== undefined
-      ? { subagentSessionId: event.childSessionId }
-      : existing?.subagentSessionId !== undefined
-        ? { subagentSessionId: existing.subagentSessionId }
-        : {}),
+    ...(subagentSessionId !== undefined ? { subagentSessionId } : {}),
+    ...(originChildSessionId !== undefined ? { originChildSessionId } : {}),
   };
 
   const blocks: AssistantBlock[] = target.blocks ? [...target.blocks] : [];
@@ -480,6 +1392,18 @@ function applyToolCallEvent(
   target.blocks = blocks;
   syncToolArrays(target, nextTool);
 
+  const newlyCompleted =
+    event.status === "done" && existing?.status !== "done";
+  const toolKind = str(event.toolKind)?.toLowerCase();
+  if (
+    !isHistoricalReplay &&
+    newlyCompleted &&
+    ((toolKind && FILE_MODIFYING_KINDS.has(toolKind)) ||
+      FILE_MODIFYING_TOOL_NAME_RE.test(nextTool.name))
+  ) {
+    bumpDiffRevision(state, session?.hostId || nodeId, session?.cwd);
+  }
+
   if (event.status === "running" && session && !session.archived) {
     session.status = "running";
   }
@@ -487,15 +1411,16 @@ function applyToolCallEvent(
 }
 
 function applyPermissionRequestEvent(
-  state: DesktopSnapshot,
-  session: SessionItem | undefined,
-  nodeId: string,
-  sessionId: string,
+  ctx: BatchApplyContext,
   event: MetisPermissionRequestEvent,
 ): boolean {
+  const { state, session, nodeId, sessionId, opts } = ctx;
   const host = state.hosts.find((h) => h.id === nodeId);
   const toolName = event.toolName ?? event.title ?? "command";
   const command = event.command ?? event.title ?? toolName;
+  if (Array.isArray(event.options) && event.options.length > 0) {
+    opts?.onPermissionOptions?.(event.requestId, event.options);
+  }
   const approval: PendingApproval = {
     id: event.requestId,
     sessionId,
@@ -507,6 +1432,7 @@ function applyPermissionRequestEvent(
     reason: event.title ?? `请求执行 ${toolName}`,
   };
   state.pendingApprovalsBySession[sessionId] = approval;
+  ctx.permissionRequestedThisBatch = true;
   if (session && !session.archived) {
     session.status = "approval";
   }
@@ -514,15 +1440,16 @@ function applyPermissionRequestEvent(
 }
 
 function applyPermissionResolvedEvent(
-  state: DesktopSnapshot,
-  session: SessionItem | undefined,
-  sessionId: string,
+  ctx: BatchApplyContext,
   event: MetisPermissionResolvedEvent,
 ): boolean {
+  const { state, session, sessionId, opts } = ctx;
   let changed = false;
   const existing = state.pendingApprovalsBySession[sessionId];
+  opts?.onPermissionCleared?.(event.requestId);
   if (existing && existing.id === event.requestId) {
     delete state.pendingApprovalsBySession[sessionId];
+    ctx.permissionRequestedThisBatch = false;
     changed = true;
   }
   if (
@@ -540,15 +1467,13 @@ function applyPermissionResolvedEvent(
 }
 
 function applyCommandReceiptEvent(
-  state: DesktopSnapshot,
-  session: SessionItem | undefined,
-  nodeId: string,
-  sessionId: string,
+  ctx: BatchApplyContext,
   event: MetisCommandReceiptEvent,
 ): boolean {
+  const { state, session, nodeId, sessionId, nowMs } = ctx;
   const list = getOrCreateMessageList(state, sessionId);
   const host = state.hosts.find((h) => h.id === nodeId);
-  const ts = event.timestampMs > 0 ? event.timestampMs : Date.now();
+  const ts = event.timestampMs > 0 ? event.timestampMs : nowMs;
   const commandLine = event.args
     ? `/${event.name} ${event.args}`
     : `/${event.name}`;
@@ -586,8 +1511,10 @@ function applyCommandReceiptEvent(
 
 function syncAvailableCommands(
   state: DesktopSnapshot,
+  nodeId: string,
   sessionId: string,
   commands: readonly SlashCommandDescriptor[],
+  opts?: ApplyMetisSessionEventsOptions,
 ): boolean {
   if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
   const prev = state.commandsBySessionKey[sessionId];
@@ -595,6 +1522,7 @@ function syncAvailableCommands(
     return false;
   }
   state.commandsBySessionKey[sessionId] = [...commands];
+  opts?.onCommandsChanged?.(nodeId, sessionId);
   return true;
 }
 
@@ -656,70 +1584,90 @@ function applyStateChangeFields(
   return changed;
 }
 
+function applyStateChangeEvent(
+  ctx: BatchApplyContext,
+  event: MetisStateChangeEvent,
+): boolean {
+  const { state, session, sessionId, track, nowMs, isHistoricalReplay } = ctx;
+  const eventTs = event.timestampMs > 0 ? event.timestampMs : undefined;
+  let changed = false;
+
+  if (event.state === "idle" || event.state === "error") {
+    const list = state.messagesBySession[sessionId] ?? [];
+    const hadStreaming = list.some(
+      (m) => isAssistantTurnMessage(m) && Boolean(m.streaming),
+    );
+    const wasRunning = Boolean(
+      session &&
+        !session.archived &&
+        (session.status === "running" ||
+          session.status === "approval" ||
+          hadStreaming),
+    );
+    if (settleStreamingAssistants(list, eventTs)) changed = true;
+    track.turnStartTs = undefined;
+    if (applyStateChangeFields(session, event)) changed = true;
+    if (!isHistoricalReplay && wasRunning) {
+      recordLiveSettlement(ctx, eventTs, ctx.lastStopReason);
+      changed = true;
+    }
+    return changed;
+  }
+
+  if (event.state === "running") {
+    if (track.turnStartTs === undefined) {
+      if (eventTs !== undefined) {
+        track.turnStartTs = eventTs;
+      } else if (!isHistoricalReplay) {
+        track.turnStartTs = nowMs;
+      }
+    }
+  }
+
+  return applyStateChangeFields(session, event) || changed;
+}
+
 function applyUsageEvent(
-  session: SessionItem | undefined,
+  ctx: BatchApplyContext,
   event: MetisUsageEvent,
 ): boolean {
-  if (!session) return false;
-  let changed = false;
-  const telemetry = session.telemetry;
-  if (event.contextUsedTokens !== undefined) {
-    const used = Math.round(event.contextUsedTokens);
-    if (telemetry.contextUsedTokens !== used) {
-      telemetry.contextUsedTokens = used;
-      changed = true;
-    }
+  if (event.stopReason) {
+    ctx.lastStopReason = event.stopReason;
   }
-  if (event.contextWindowTokens !== undefined && event.contextWindowTokens > 0) {
-    const win = Math.round(event.contextWindowTokens);
-    if (telemetry.contextWindow !== win) {
-      telemetry.contextWindow = win;
-      changed = true;
-    }
+  if (event.durationMs !== undefined && event.durationMs > 0) {
+    ctx.usageDurationMs = Math.round(event.durationMs);
   }
-  if (event.inputTokens !== undefined) {
-    const inp = Math.round(event.inputTokens);
-    if (telemetry.uncachedInputTokens !== inp) {
-      telemetry.uncachedInputTokens = inp;
-      changed = true;
-    }
-  }
-  if (event.outputTokens !== undefined) {
-    const out = Math.round(event.outputTokens);
-    if (telemetry.outputTokens !== out) {
-      telemetry.outputTokens = out;
-      changed = true;
-    }
-  }
-  const used = telemetry.contextUsedTokens;
-  const win = telemetry.contextWindow;
-  if (used !== undefined) {
-    const nextPct =
-      win && win > 0 ? Math.min(100, Math.round((used / win) * 100)) : 0;
-    const nextTokens =
-      win && win > 0
-        ? `${formatTokenCount(used)} / ${formatTokenCount(win)}`
-        : formatTokenCount(used);
-    if (telemetry.contextPct !== nextPct) {
-      telemetry.contextPct = nextPct;
-      changed = true;
-    }
-    if (telemetry.contextTokens !== nextTokens) {
-      telemetry.contextTokens = nextTokens;
-      changed = true;
-    }
-  }
-  return changed;
+  if (!ctx.session) return false;
+  return applyHostUsageToTelemetry(ctx.session.telemetry, event);
 }
 
 function applyTurnCompleteEvent(
-  state: DesktopSnapshot,
-  session: SessionItem | undefined,
-  sessionId: string,
+  ctx: BatchApplyContext,
   event: MetisTurnCompleteEvent,
 ): boolean {
+  const {
+    state,
+    session,
+    sessionId,
+    track,
+    isHistoricalReplay,
+    isErrorReplay,
+  } = ctx;
+  if (event.stopReason) {
+    ctx.lastStopReason = event.stopReason;
+  }
   let changed = false;
   const list = state.messagesBySession[sessionId] ?? [];
+  const hadStreaming = list.some(
+    (m) => isAssistantTurnMessage(m) && Boolean(m.streaming),
+  );
+  const wasRunning = Boolean(
+    session &&
+      !session.archived &&
+      (session.status === "running" ||
+        session.status === "approval" ||
+        hadStreaming),
+  );
   const settledStatus: ToolCallItem["status"] = event.error ? "error" : "done";
   for (const msg of list) {
     if (msg.streaming) {
@@ -755,30 +1703,43 @@ function applyTurnCompleteEvent(
     }
   }
 
+  const eventTs = event.timestampMs > 0 ? event.timestampMs : undefined;
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const msg = list[i];
     if (isAssistantTurnMessage(msg)) {
-      if (msg.startedAt !== undefined) {
-        const endTs = event.timestampMs > 0 ? event.timestampMs : Date.now();
-        msg.elapsedMs = Math.max(0, Math.round(endTs - msg.startedAt));
+      if (msg.startedAt !== undefined && eventTs !== undefined) {
+        msg.elapsedMs = Math.max(0, Math.round(eventTs - msg.startedAt));
         changed = true;
       }
       break;
     }
   }
 
-  if (session && !session.archived && session.status === "running") {
+  track.turnStartTs = undefined;
+
+  if (
+    session &&
+    !session.archived &&
+    (session.status === "running" || session.status === "approval")
+  ) {
     session.status = "idle";
     session.telemetry.backgroundJobs = 0;
     changed = true;
   }
 
-  if (event.error) {
-    const formatted = formatUserError(event.error);
-    state.lastError = formatted;
-    if (!state.sessionErrorsBySession) state.sessionErrorsBySession = {};
-    state.sessionErrorsBySession[sessionId] = formatted;
+  if (!isHistoricalReplay && wasRunning) {
+    recordLiveSettlement(ctx, eventTs, event.stopReason ?? ctx.lastStopReason);
     changed = true;
+  }
+
+  if (event.error) {
+    if (!isErrorReplay) {
+      const formatted = formatUserError(event.error);
+      state.lastError = formatted;
+      if (!state.sessionErrorsBySession) state.sessionErrorsBySession = {};
+      state.sessionErrorsBySession[sessionId] = formatted;
+      changed = true;
+    }
   } else if (state.sessionErrorsBySession?.[sessionId]) {
     delete state.sessionErrorsBySession[sessionId];
     changed = true;
@@ -788,21 +1749,61 @@ function applyTurnCompleteEvent(
 }
 
 function applySystemNoticeEvent(
-  state: DesktopSnapshot,
-  sessionId: string,
+  ctx: BatchApplyContext,
   event: MetisSystemNoticeEvent,
 ): boolean {
+  const { state, sessionId, track, nowMs, isErrorReplay } = ctx;
+  const eventTs = event.timestampMs > 0 ? event.timestampMs : undefined;
+  const ts = eventTs ?? nowMs;
+
+  if (event.label === "ineligible") {
+    if (!isErrorReplay) {
+      state.lastError =
+        event.detail.trim() ||
+        "当前账号暂无该外部引擎使用资格，请在「设置 → 模型 → 外部智能体引擎」查看详情。";
+      return true;
+    }
+    return false;
+  }
+
   const list = getOrCreateMessageList(state, sessionId);
-  const stableId = `sys-${sessionId}-${event.seq}`;
-  if (list.some((m) => m.id === stableId)) return false;
-  const ts = event.timestampMs > 0 ? event.timestampMs : Date.now();
+  const stableId = event.id
+    ? `sys-${sessionId}-${event.id}`
+    : `sys-${sessionId}-${event.seq}`;
+
+  if (event.isChunk) {
+    const tail = list[list.length - 1];
+    if (
+      tail &&
+      tail.systemContext &&
+      (event.id ? tail.id === stableId : tail.id.startsWith(`sys-${sessionId}-`))
+    ) {
+      tail.content += event.detail;
+      tail.systemContext = {
+        ...tail.systemContext,
+        detail: tail.systemContext.detail + event.detail,
+      };
+      return true;
+    }
+  } else if (list.some((m) => m.id === stableId)) {
+    return false;
+  }
+
+  settleStreamingAssistants(list, eventTs);
+  track.turnStartTs = eventTs;
+
+  const displayLabel =
+    event.subagentRole === "system" && event.label === "system"
+      ? "子代理通知"
+      : event.label;
+
   list.push({
     id: stableId,
     seq: nextSeqFor(list),
     role: "user",
     content: event.detail,
     systemContext: {
-      label: event.label,
+      label: displayLabel,
       detail: event.detail,
       ...(event.form ? { form: event.form } : {}),
     },
@@ -813,56 +1814,373 @@ function applySystemNoticeEvent(
 }
 
 function applyQuotaUpdateEvent(
-  state: DesktopSnapshot,
-  nodeId: string,
+  ctx: BatchApplyContext,
   event: MetisQuotaUpdateEvent,
 ): boolean {
-  return upsertNodeQuotaSnapshot(state, nodeId, event.quota);
+  return upsertNodeQuotaSnapshot(ctx.state, ctx.nodeId, event.quota);
+}
+
+function applySubagentEvent(
+  ctx: BatchApplyContext,
+  event: MetisSubagentEvent,
+): boolean {
+  const { state, session, nodeId, sessionId, nowMs, isHistoricalReplay } = ctx;
+  const payloadRec = isRec(event.payload) ? event.payload : undefined;
+  const rawChildId =
+    (payloadRec ? str(payloadRec.childMetisSessionId) : undefined) ??
+    str(event.childSessionId);
+  if (!rawChildId) return false;
+
+  const childId = toChildSessionId(
+    rawChildId,
+    sessionId,
+    session?.provider,
+    event.protocol,
+  );
+  const title = str(event.title);
+  const description = str(event.description);
+  const eventCwd = str(event.cwd);
+  const payloadModel =
+    str(event.model) ?? (payloadRec ? str(payloadRec.model) : undefined);
+  const payloadEffort =
+    str(event.effort) ??
+    (payloadRec
+      ? (str(payloadRec.thoughtLevel) ??
+        str(payloadRec.reasoningEffort) ??
+        str(payloadRec.effort))
+      : undefined);
+  const payloadUsage: HostSessionUsageSummary | undefined =
+    event.usage ??
+    (payloadRec && isRec(payloadRec.usage)
+      ? (payloadRec.usage as HostSessionUsageSummary)
+      : undefined);
+  const eventSubagentMode = narrowSessionSubagentMode(
+    event.subagentMode ?? payloadRec?.subagentMode ?? payloadRec?.mode,
+  );
+  const childStatus: SessionStatus = event.state
+    ? mapHostStateToDesktopStatus(event.state)
+    : "idle";
+  const ts = event.timestampMs > 0 ? event.timestampMs : nowMs;
+  const driverId =
+    event.protocol === "acp"
+      ? extractAcpDriverId(sessionId, session?.provider)
+      : undefined;
+  const host = state.hosts.find((h) => h.id === nodeId);
+
+  const existingChild = state.sessions.find((s) => s.id === childId);
+  if (existingChild) {
+    const prevChildStatus = existingChild.status;
+    existingChild.origin = "subagent";
+    existingChild.parentSessionId = sessionId;
+    if (eventSubagentMode) {
+      existingChild.subagentMode = eventSubagentMode;
+    } else if (!existingChild.subagentMode) {
+      existingChild.subagentMode = "one-shot";
+    }
+    if (event.canCancel !== undefined) {
+      existingChild.subagentCanCancel = event.canCancel;
+    }
+    if (title) {
+      existingChild.subagentLabel = title;
+      existingChild.title = title;
+    }
+    if (description) {
+      existingChild.subagentName = description;
+      if (!existingChild.title || existingChild.title === "Subagent") {
+        existingChild.title = description;
+      }
+    }
+    if (eventCwd && !existingChild.cwd) {
+      existingChild.cwd = eventCwd;
+    }
+    if (payloadModel) {
+      existingChild.model = payloadModel;
+    } else if (!existingChild.model && session?.model) {
+      existingChild.model = session.model;
+    }
+    if (payloadEffort) {
+      existingChild.effort = payloadEffort;
+    }
+    if (payloadUsage) {
+      applyHostUsageToTelemetry(existingChild.telemetry, payloadUsage);
+    }
+    if (event.state !== undefined && !existingChild.archived) {
+      existingChild.status = childStatus;
+      existingChild.telemetry.backgroundJobs =
+        childStatus === "running" ? 1 : 0;
+      if (
+        !isHistoricalReplay &&
+        childStatus === "idle" &&
+        (prevChildStatus === "running" ||
+          prevChildStatus === "approval" ||
+          prevChildStatus === "question")
+      ) {
+        const childHost = existingChild.hostId || session?.hostId || nodeId;
+        const childCwd = existingChild.cwd || eventCwd;
+        bumpDiffRevision(state, childHost, childCwd);
+        if (session?.cwd && session.cwd !== childCwd) {
+          bumpDiffRevision(state, session.hostId || nodeId, session.cwd);
+        }
+      }
+    }
+    existingChild.updatedLabel = formatRelativeTime(ts, nowMs);
+  } else {
+    const childCwd = eventCwd ?? session?.cwd ?? "";
+    const childProject =
+      session?.project ??
+      (childCwd ? pathBaseName(childCwd) || childCwd : "workspace");
+    const childModel = payloadModel ?? session?.model;
+    const childEffort =
+      payloadEffort ??
+      (!payloadModel || payloadModel === session?.model
+        ? session?.effort
+        : undefined);
+    const childTelemetry: SessionTelemetry = {
+      hostName: session?.hostName ?? host?.name ?? "",
+      branch: session?.branch ?? "",
+      mcpConnected: session?.telemetry.mcpConnected ?? 0,
+      backgroundJobs: childStatus === "running" ? 1 : 0,
+      tokPerSec: 0,
+      cacheHitPct: 0,
+      contextPct: 0,
+      contextTokens: "",
+    };
+    if (payloadUsage) {
+      applyHostUsageToTelemetry(childTelemetry, payloadUsage);
+    }
+    const childSession: SessionItem = {
+      id: childId,
+      title: title || description || "Subagent",
+      hostId: session?.hostId ?? nodeId,
+      hostName: session?.hostName ?? host?.name ?? "",
+      isRemote: session?.isRemote ?? (host ? !host.isLocal : false),
+      project: childProject,
+      cwd: childCwd,
+      branch: session?.branch ?? "",
+      ...(session?.isWorktree !== undefined
+        ? { isWorktree: session.isWorktree }
+        : {}),
+      ...(session?.isManagedWorktree !== undefined
+        ? { isManagedWorktree: session.isManagedWorktree }
+        : {}),
+      ...(session?.repoRoot ? { repoRoot: session.repoRoot } : {}),
+      ...(session?.mainRepoRoot ? { mainRepoRoot: session.mainRepoRoot } : {}),
+      origin: "subagent",
+      parentSessionId: sessionId,
+      subagentMode: eventSubagentMode ?? "one-shot",
+      ...(title ? { subagentLabel: title } : {}),
+      ...(description ? { subagentName: description } : {}),
+      ...(event.canCancel !== undefined
+        ? { subagentCanCancel: event.canCancel }
+        : {}),
+      status: session?.archived ? "archived" : childStatus,
+      unread: false,
+      pinned: false,
+      archived: Boolean(session?.archived),
+      ...(session?.archivedAtMs !== undefined
+        ? { archivedAtMs: session.archivedAtMs }
+        : {}),
+      updatedLabel: formatRelativeTime(ts, nowMs),
+      updatedAtMs: ts,
+      ...(session?.engineLabel
+        ? { engineLabel: session.engineLabel }
+        : driverId
+          ? { engineLabel: driverId }
+          : {}),
+      ...(session?.provider
+        ? { provider: session.provider }
+        : driverId
+          ? { provider: `acp:${driverId}` }
+          : {}),
+      ...(childModel ? { model: childModel } : {}),
+      ...(childEffort ? { effort: childEffort } : {}),
+      telemetry: childTelemetry,
+    };
+    state.sessions.push(childSession);
+  }
+
+  if (session) {
+    upsertSubagentChildEntry(session, {
+      id: childId,
+      mode: existingChild?.subagentMode ?? event.subagentMode ?? "one-shot",
+      createdAt: ts,
+      ...(title ? { label: title } : {}),
+      ...(description ? { name: description } : {}),
+    });
+  }
+  return true;
 }
 
 function applySingleMetisSessionEvent(
-  state: DesktopSnapshot,
-  session: SessionItem | undefined,
-  nodeId: string,
-  sessionId: string,
+  ctx: BatchApplyContext,
   event: MetisSessionEvent,
 ): boolean {
   switch (event.kind) {
     case "user_message":
-      return applyUserMessageEvent(state, sessionId, event);
+      return applyUserMessageEvent(ctx, event);
     case "assistant_delta":
-      return applyAssistantDeltaEvent(state, session, sessionId, event);
+      return applyAssistantDeltaEvent(ctx, event);
     case "thinking_delta":
-      return applyThinkingDeltaEvent(state, session, sessionId, event);
+      return applyThinkingDeltaEvent(ctx, event);
     case "assistant_message":
-      return applyAssistantMessageEvent(state, sessionId, event);
+      return applyAssistantMessageEvent(ctx, event);
     case "tool_call":
-      return applyToolCallEvent(state, session, sessionId, event);
+      return applyToolCallEvent(ctx, event);
     case "permission_request":
-      return applyPermissionRequestEvent(
-        state,
-        session,
-        nodeId,
-        sessionId,
-        event,
-      );
+      return applyPermissionRequestEvent(ctx, event);
     case "permission_resolved":
-      return applyPermissionResolvedEvent(state, session, sessionId, event);
+      return applyPermissionResolvedEvent(ctx, event);
     case "command_receipt":
-      return applyCommandReceiptEvent(state, session, nodeId, sessionId, event);
+      return applyCommandReceiptEvent(ctx, event);
     case "available_commands":
-      return syncAvailableCommands(state, sessionId, event.commands);
+      return syncAvailableCommands(
+        ctx.state,
+        ctx.nodeId,
+        ctx.sessionId,
+        event.commands,
+        ctx.opts,
+      );
     case "state_change":
-      return applyStateChangeFields(session, event);
+      return applyStateChangeEvent(ctx, event);
     case "usage":
-      return applyUsageEvent(session, event);
+      return applyUsageEvent(ctx, event);
     case "turn_complete":
-      return applyTurnCompleteEvent(state, session, sessionId, event);
+      return applyTurnCompleteEvent(ctx, event);
     case "system_notice":
-      return applySystemNoticeEvent(state, sessionId, event);
+      return applySystemNoticeEvent(ctx, event);
     case "quota_update":
-      return applyQuotaUpdateEvent(state, nodeId, event);
+      return applyQuotaUpdateEvent(ctx, event);
+    case "subagent":
+      return applySubagentEvent(ctx, event);
   }
+}
+
+function syncPendingPermissionsFromResponse(
+  ctx: BatchApplyContext,
+  pendingPermissions: readonly HostPendingPermissionSummary[] | undefined,
+  effectiveState: HostSessionState | undefined,
+  isArchived: boolean,
+): boolean {
+  if (pendingPermissions === undefined) return false;
+  const { state, session, nodeId, sessionId, opts } = ctx;
+  const existing = state.pendingApprovalsBySession[sessionId];
+
+  if (isArchived) {
+    if (existing) {
+      delete state.pendingApprovalsBySession[sessionId];
+      opts?.onPermissionCleared?.(existing.id);
+      return true;
+    }
+    return false;
+  }
+
+  if (pendingPermissions.length > 0) {
+    const first = pendingPermissions[0]!;
+    if (Array.isArray(first.options) && first.options.length > 0) {
+      opts?.onPermissionOptions?.(first.requestId, first.options);
+    }
+    if (existing?.id !== first.requestId) {
+      if (existing?.id) {
+        opts?.onPermissionCleared?.(existing.id);
+      }
+      const host = state.hosts.find((h) => h.id === nodeId);
+      state.pendingApprovalsBySession[sessionId] = {
+        id: first.requestId,
+        sessionId,
+        hostName: session?.hostName ?? host?.name ?? nodeId,
+        cwd: session?.cwd ?? "",
+        toolName: first.toolName || first.title || "工具调用",
+        command:
+          first.command ?? first.title ?? first.toolName ?? "请求执行操作",
+        riskLevel: "write",
+        reason: first.reason ?? first.title ?? "外部引擎请求权限确认",
+      };
+      if (session) session.status = "approval";
+      return true;
+    }
+    return false;
+  }
+
+  if (existing) {
+    delete state.pendingApprovalsBySession[sessionId];
+    opts?.onPermissionCleared?.(existing.id);
+    if (session && session.status === "approval") {
+      session.status = effectiveState === "running" ? "running" : "idle";
+    }
+    return true;
+  }
+  return false;
+}
+
+function syncResponseEngineMetadata(
+  state: DesktopSnapshot,
+  nodeId: string,
+  engine: HostSessionEventsEngineSummary | undefined,
+): boolean {
+  if (!engine) return false;
+  let changed = false;
+  if (engine.quota) {
+    if (
+      upsertNodeQuotaSnapshot(state, nodeId, engine.quota, {
+        onlyIfNewer: true,
+      })
+    ) {
+      changed = true;
+    }
+  }
+  const enginesList = state.externalEnginesByNode?.[nodeId];
+  if (enginesList && enginesList.length > 0) {
+    const normalizedId = engine.engineId.replace(/^acp:/u, "").trim();
+    const idx = enginesList.findIndex(
+      (e) => e.id === normalizedId || `acp:${e.id}` === engine.engineId,
+    );
+    if (idx >= 0) {
+      const prev = enginesList[idx]!;
+      let next = prev;
+      if (
+        engine.tier &&
+        JSON.stringify(prev.tier) !== JSON.stringify(engine.tier)
+      ) {
+        next = { ...next, tier: { ...engine.tier } };
+      }
+      if (engine.displayName && prev.displayName !== engine.displayName) {
+        next = { ...next, displayName: engine.displayName };
+      }
+      if (next !== prev) {
+        const copy = [...enginesList];
+        copy[idx] = next;
+        state.externalEnginesByNode[nodeId] = copy;
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+function cloneSubagentTiming(
+  timing: HostSubagentTimingSummary,
+): NonNullable<SessionItem["subagentTiming"]> {
+  return {
+    settledMs: timing.settledMs,
+    ...(timing.active
+      ? { active: { since: timing.active.since, through: timing.active.through } }
+      : {}),
+    ...(timing.lastTurnCompleted !== undefined
+      ? { lastTurnCompleted: timing.lastTurnCompleted }
+      : {}),
+  };
+}
+
+function cloneSubagentChildren(
+  children: readonly HostSubagentChildSummary[],
+): NonNullable<SessionItem["subagentChildren"]> {
+  return children.map((child) => ({
+    id: child.id,
+    mode: child.mode,
+    ...(child.createdAt !== undefined ? { createdAt: child.createdAt } : {}),
+    ...(child.label ? { label: child.label } : {}),
+    ...(child.name ? { name: child.name } : {}),
+  }));
 }
 
 /**
@@ -874,21 +2192,66 @@ export function applyMetisSessionEventsToDesktopState(
   state: DesktopSnapshot,
   nodeId: string,
   response: HostSessionEventsResponse,
+  opts?: ApplyMetisSessionEventsOptions,
 ): ApplyMetisSessionEventsResult {
   const sessionId = response.sessionId;
   const session = state.sessions.find((s) => s.id === sessionId);
-  const appliedMap = getAppliedSeqMap(state);
+  const track = getSessionTrack(state, sessionId);
+  const nowMs = opts?.now ? opts.now() : Date.now();
   const truncated = response.truncated === true;
-  const prevAppliedSeq = truncated ? 0 : (appliedMap.get(sessionId) ?? 0);
-  let maxBatchSeq = prevAppliedSeq;
+  const prevAppliedSeq = truncated ? 0 : track.appliedSeq;
+
+  const wasBusyBeforeBatch = Boolean(
+    session &&
+      !session.archived &&
+      (session.status === "running" || session.status === "approval"),
+  );
+  const needsCleanRebuild = truncated || opts?.forceCleanRebuild === true;
+  const isHistoricalReplay =
+    opts?.isReplay ??
+    (needsCleanRebuild || (prevAppliedSeq === 0 && !wasBusyBeforeBatch));
+  const isErrorReplay = opts?.isReplay ?? (truncated || prevAppliedSeq === 0);
+
   let changed = false;
+  let deferredOptimistic: MessageItem[] = [];
+  if (needsCleanRebuild && response.events.length > 0) {
+    deferredOptimistic = extractTrailingOptimisticUsers(
+      state.messagesBySession[sessionId],
+    );
+    track.appliedSeq = 0;
+    track.turnStartTs = undefined;
+    track.lastEventTs = undefined;
+    track.toolStartedAt.clear();
+    state.messagesBySession[sessionId] = [];
+    changed = true;
+  }
+
+  const ctx: BatchApplyContext = {
+    state,
+    nodeId,
+    sessionId,
+    session,
+    track,
+    nowMs,
+    isHistoricalReplay,
+    isErrorReplay,
+    opts,
+    settledLiveThisBatch: false,
+    permissionRequestedThisBatch: false,
+    lastStopReason:
+      response.lastTelemetry?.stopReason ??
+      response.session?.lastTelemetry?.stopReason,
+  };
+
+  let maxBatchSeq = prevAppliedSeq;
   let appliedEvents = 0;
 
   for (const event of response.events) {
     if (!truncated && event.seq <= prevAppliedSeq) continue;
-    if (
-      applySingleMetisSessionEvent(state, session, nodeId, sessionId, event)
-    ) {
+    if (event.timestampMs > 0) {
+      track.lastEventTs = event.timestampMs;
+    }
+    if (applySingleMetisSessionEvent(ctx, event)) {
       changed = true;
       appliedEvents += 1;
     }
@@ -897,29 +2260,245 @@ export function applyMetisSessionEventsToDesktopState(
     }
   }
 
+  if (deferredOptimistic.length > 0) {
+    if (restoreUnmatchedOptimisticUsers(state, sessionId, deferredOptimistic)) {
+      changed = true;
+    }
+  }
+
   if (truncated) {
-    appliedMap.set(sessionId, maxBatchSeq);
+    track.appliedSeq = maxBatchSeq;
   } else if (maxBatchSeq > prevAppliedSeq) {
-    appliedMap.set(sessionId, maxBatchSeq);
+    track.appliedSeq = maxBatchSeq;
   }
 
+  if (syncResponseEngineMetadata(state, nodeId, response.engine)) {
+    changed = true;
+  }
+
+  const respSession = response.session;
+  const isArchived = Boolean(session?.archived || respSession?.archived === true);
+  const effectiveState =
+    response.state ??
+    respSession?.state ??
+    (isArchived ? ("archived" as const) : undefined);
+
+  const pendingPermissions =
+    response.pendingPermissions ?? respSession?.pendingPermissions;
   if (
-    applyStateChangeFields(session, {
-      state: response.state,
-      permissionMode: response.permissionMode,
-      model: response.model,
-      effort: response.effort,
-      title: response.title,
-    })
+    syncPendingPermissionsFromResponse(
+      ctx,
+      pendingPermissions,
+      effectiveState,
+      isArchived,
+    )
   ) {
     changed = true;
   }
 
+  const availableCommands =
+    response.availableCommands ?? respSession?.availableCommands;
   if (
-    response.availableCommands !== undefined &&
-    syncAvailableCommands(state, sessionId, response.availableCommands)
+    availableCommands !== undefined &&
+    syncAvailableCommands(state, nodeId, sessionId, availableCommands, opts)
   ) {
     changed = true;
+  }
+
+  const configOptions = response.configOptions ?? respSession?.configOptions;
+  const configMeta = extractConfigModelAndEffort(configOptions);
+  const effectiveModel =
+    response.model ?? configMeta.model ?? respSession?.model;
+  const effectiveEffort =
+    response.effort ?? configMeta.effort ?? respSession?.effort;
+  const effectivePermissionMode =
+    normalizePermissionMode(response.permissionMode) ??
+    normalizePermissionMode(respSession?.permissionMode) ??
+    mapAcpConfigOptionsToMode(configOptions);
+  const effectiveTitle = response.title ?? respSession?.title;
+
+  if (session) {
+    if (respSession?.archived === true && !session.archived) {
+      session.archived = true;
+      session.status = "archived";
+      session.telemetry.backgroundJobs = 0;
+      if (respSession.archivedAtMs !== undefined) {
+        (session as { archivedAtMs?: number }).archivedAtMs =
+          respSession.archivedAtMs;
+      }
+      changed = true;
+    }
+
+    const nextTiming = response.subagentTiming ?? respSession?.subagentTiming;
+    if (nextTiming) {
+      const clonedTiming = cloneSubagentTiming(nextTiming);
+      if (
+        JSON.stringify(session.subagentTiming) !== JSON.stringify(clonedTiming)
+      ) {
+        session.subagentTiming = clonedTiming;
+        changed = true;
+      }
+    }
+
+    const nextChildren =
+      response.subagentChildren ?? respSession?.subagentChildren;
+    if (nextChildren && nextChildren.length > 0) {
+      const clonedChildren = cloneSubagentChildren(nextChildren);
+      if (
+        JSON.stringify(session.subagentChildren) !==
+        JSON.stringify(clonedChildren)
+      ) {
+        session.subagentChildren = clonedChildren;
+        changed = true;
+      }
+    }
+
+    const nextLabel = str(response.subagentLabel ?? respSession?.subagentLabel);
+    if (nextLabel && session.subagentLabel !== nextLabel) {
+      session.subagentLabel = nextLabel;
+      changed = true;
+    }
+
+    const nextName = str(response.subagentName ?? respSession?.subagentName);
+    if (nextName && session.subagentName !== nextName) {
+      session.subagentName = nextName;
+      changed = true;
+    }
+
+    const nextCanCancel =
+      response.subagentCanCancel ?? respSession?.subagentCanCancel;
+    if (
+      nextCanCancel !== undefined &&
+      session.subagentCanCancel !== nextCanCancel
+    ) {
+      session.subagentCanCancel = nextCanCancel;
+      changed = true;
+    }
+
+    const nextLastTelemetry =
+      response.lastTelemetry ?? respSession?.lastTelemetry;
+    if (
+      nextLastTelemetry &&
+      applyHostTelemetryToTelemetry(session.telemetry, nextLastTelemetry)
+    ) {
+      changed = true;
+    }
+
+    const nextUsage = response.usage ?? respSession?.usage;
+    if (nextUsage && applyHostUsageToTelemetry(session.telemetry, nextUsage)) {
+      changed = true;
+    }
+
+    const hasActiveApproval =
+      !isArchived &&
+      Boolean(state.pendingApprovalsBySession[sessionId]) &&
+      ((pendingPermissions !== undefined && pendingPermissions.length > 0) ||
+        ctx.permissionRequestedThisBatch);
+    const effectiveStateForFields = hasActiveApproval
+      ? ("approval" as const)
+      : effectiveState;
+
+    if (
+      applyStateChangeFields(session, {
+        state: effectiveStateForFields,
+        permissionMode: effectivePermissionMode,
+        model: effectiveModel,
+        effort: effectiveEffort,
+        title: effectiveTitle,
+      })
+    ) {
+      changed = true;
+    }
+  }
+
+  const effectiveTiming =
+    response.subagentTiming ??
+    respSession?.subagentTiming ??
+    session?.subagentTiming;
+  const effectiveTelemetry =
+    response.lastTelemetry ?? respSession?.lastTelemetry;
+  const telemetryDurationMs =
+    effectiveTelemetry?.durationMs ?? ctx.usageDurationMs;
+  const list = state.messagesBySession[sessionId] ?? [];
+  const isSettledState =
+    isArchived || effectiveState === "idle" || effectiveState === "error";
+
+  if (isSettledState) {
+    track.turnStartTs = undefined;
+    const fallbackEndTs = track.lastEventTs ?? respSession?.lastActivityMs;
+    if (settleStreamingAssistants(list, fallbackEndTs)) {
+      changed = true;
+    }
+    let finalAssistant: MessageItem | undefined;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const m = list[i];
+      if (isAssistantTurnMessage(m)) {
+        finalAssistant = m;
+        break;
+      }
+    }
+    if (finalAssistant) {
+      const validTelemetryDuration =
+        telemetryDurationMs !== undefined && telemetryDurationMs > 0
+          ? Math.round(telemetryDurationMs)
+          : undefined;
+      const validSubagentSettledMs =
+        effectiveTiming && effectiveTiming.settledMs > 0
+          ? Math.round(effectiveTiming.settledMs)
+          : undefined;
+      const isSubagentSess =
+        session?.origin === "subagent" || respSession?.origin === "subagent";
+      const fallbackDuration =
+        validTelemetryDuration ??
+        (isSubagentSess ? validSubagentSettledMs : undefined);
+      if (
+        fallbackDuration !== undefined &&
+        (finalAssistant.elapsedMs === undefined ||
+          finalAssistant.elapsedMs === 0)
+      ) {
+        finalAssistant.elapsedMs = fallbackDuration;
+        changed = true;
+      }
+    }
+    if (
+      session &&
+      !isArchived &&
+      wasBusyBeforeBatch &&
+      !ctx.settledLiveThisBatch &&
+      !isHistoricalReplay
+    ) {
+      const stopReason = effectiveTelemetry?.stopReason ?? ctx.lastStopReason;
+      recordLiveSettlement(
+        ctx,
+        track.lastEventTs ?? respSession?.lastActivityMs,
+        stopReason,
+      );
+      changed = true;
+    }
+  } else if (effectiveState === "running") {
+    const activeSince = effectiveTiming?.active?.since;
+    if (
+      typeof activeSince === "number" &&
+      Number.isFinite(activeSince) &&
+      activeSince > 0
+    ) {
+      track.turnStartTs = activeSince;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const m = list[i];
+        if (!m || m.receipt) continue;
+        if (m.role === "user" || m.systemContext) break;
+        if (m.role === "assistant") {
+          if (
+            (m.streaming || m.elapsedMs === undefined) &&
+            m.startedAt !== activeSince
+          ) {
+            m.startedAt = activeSince;
+            changed = true;
+          }
+          break;
+        }
+      }
+    }
   }
 
   return {

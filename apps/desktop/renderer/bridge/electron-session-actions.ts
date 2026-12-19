@@ -1,5 +1,6 @@
 import {
   parseSlashCommandLine,
+  type MetisPromptAttachment,
   type ParsedSlashCommand,
 } from "@metis/protocol/runtime";
 import { serializePromptWithAttachments } from "./context-serialization";
@@ -155,8 +156,22 @@ type MutableSessionArchiveFields = {
 function extractCreatedSessionId(data: unknown): string | undefined {
   if (typeof data !== "object" || data === null) return undefined;
   const rec = data as Record<string, unknown>;
-  if (typeof rec.sessionId === "string") return rec.sessionId;
-  if (typeof rec.id === "string") return rec.id;
+  if (typeof rec.sessionId === "string" && rec.sessionId.trim()) {
+    return rec.sessionId.trim();
+  }
+  if (typeof rec.id === "string" && rec.id.trim()) {
+    return rec.id.trim();
+  }
+  if (
+    typeof rec.session === "object" &&
+    rec.session !== null &&
+    typeof (rec.session as Record<string, unknown>).sessionId === "string"
+  ) {
+    const nested = (
+      (rec.session as Record<string, unknown>).sessionId as string
+    ).trim();
+    if (nested) return nested;
+  }
   return undefined;
 }
 
@@ -186,32 +201,27 @@ function buildOptimisticSessionTitle(content: string): string | undefined {
   return `${chars.slice(0, 28).join("")}…`;
 }
 
-function buildAcpPromptPayload(
-  serializedText: string,
+function buildAcpPromptAttachments(
   mediaAttachments: readonly ComposerAttachment[],
 ):
   | {
       readonly ok: true;
-      readonly text?: string;
-      readonly blocks?: readonly Record<string, unknown>[];
+      readonly attachments: readonly MetisPromptAttachment[];
     }
   | { readonly ok: false; readonly error: string } {
   if (mediaAttachments.length === 0) {
-    return { ok: true, text: serializedText };
+    return { ok: true, attachments: [] };
   }
-  const blocks: Record<string, unknown>[] = [];
-  if (serializedText.length > 0) {
-    blocks.push({ type: "text", text: serializedText });
-  }
+  const out: MetisPromptAttachment[] = [];
   for (const att of mediaAttachments) {
     if (att.kind === "image") {
       if (!att.dataBase64) {
         return { ok: false, error: "图片数据无效，请重新选择图片" };
       }
       const name = att.fileName ?? att.label;
-      blocks.push({
+      out.push({
         type: "image",
-        mimeType: att.mediaType || "image/png",
+        mediaType: att.mediaType || "image/png",
         data: att.dataBase64,
         ...(name ? { name } : {}),
       });
@@ -230,21 +240,22 @@ function buildAcpPromptPayload(
           error: "当前 ACP 引擎仅支持上传图片或文本文件",
         };
       }
-      blocks.push({
-        type: "resource",
-        resource: {
-          uri: `file:///uploaded/${encodeURIComponent(name)}`,
-          mimeType: att.mediaType || "text/plain",
-          text: decodedText,
-        },
+      const rawMime = att.mediaType?.split(";")[0]?.trim().toLowerCase() ?? "";
+      const wireMime =
+        rawMime.startsWith("text/") ||
+        rawMime === "application/json" ||
+        rawMime === "application/xml"
+          ? att.mediaType!
+          : "text/plain";
+      out.push({
+        type: "file",
+        name,
+        mediaType: wireMime,
+        data: att.dataBase64,
       });
     }
   }
-  return {
-    ok: true,
-    ...(serializedText.length > 0 ? { text: serializedText } : {}),
-    blocks,
-  };
+  return { ok: true, attachments: out };
 }
 
 async function buildDshMultimodalAttachments(params: {
@@ -1639,14 +1650,14 @@ export function createElectronSessionActions(
             (isAcpProvider(state.activeProvider)
               ? state.activeProvider
               : undefined);
-          const draftAcpPayload =
+          const draftAcpAttachments =
             !preparedSlashLine && isAcpProvider(draftTargetProvider)
-              ? buildAcpPromptPayload(serializedText, mediaComposerAttachments)
+              ? buildAcpPromptAttachments(mediaComposerAttachments)
               : null;
-          if (draftAcpPayload && !draftAcpPayload.ok) {
-            state.lastError = draftAcpPayload.error;
+          if (draftAcpAttachments && !draftAcpAttachments.ok) {
+            state.lastError = draftAcpAttachments.error;
             emit();
-            return { ok: false, error: draftAcpPayload.error };
+            return { ok: false, error: draftAcpAttachments.error };
           }
 
           if (opts?.model && !draft.model) draft.model = opts.model;
@@ -1845,19 +1856,22 @@ export function createElectronSessionActions(
                 draftHost?.workspaceEntries?.[0]?.cwd?.trim() ||
                 "/");
             const created = await safeInvoke(() =>
-              api.acp?.sessionCreate({ nodeId, driverId, cwd }),
+              api.sessions?.create({
+                nodeId,
+                provider: targetProvider!,
+                cwd,
+                ...(worktreeResult
+                  ? {
+                      isWorktree: true,
+                      mainRepoRoot: worktreeResult.repoRoot,
+                      branch: worktreeResult.branch,
+                    }
+                  : {}),
+              }),
             );
-            const createdSess =
-              created?.ok &&
-              typeof created.data === "object" &&
-              created.data !== null
-                ? ((created.data as Record<string, unknown>).session as
-                    Record<string, unknown> | undefined)
-                : undefined;
-            const newAcpId =
-              typeof createdSess?.sessionId === "string"
-                ? createdSess.sessionId
-                : undefined;
+            const newAcpId = created?.ok
+              ? extractCreatedSessionId(created.data)
+              : undefined;
             if (!created?.ok || !newAcpId) {
               rollbackDraft();
               recordError(created, "启动外部引擎会话失败");
@@ -1879,32 +1893,21 @@ export function createElectronSessionActions(
               }
             }
 
-            const cfgTasks: Promise<unknown>[] = [];
-            if (draft.model && draft.model !== "default") {
-              cfgTasks.push(
-                safeInvoke(() =>
-                  api.acp?.sessionConfig({
-                    nodeId,
-                    sessionId: newAcpId,
-                    configId: "model",
-                    value: draft.model!,
-                  }),
-                ),
+            const effectiveDraftModel =
+              draft.model && draft.model !== "default"
+                ? draft.model
+                : undefined;
+            if (effectiveDraftModel || draft.effort) {
+              await safeInvoke(() =>
+                api.models?.select({
+                  nodeId,
+                  sessionId: newAcpId,
+                  provider: targetProvider!,
+                  ...(effectiveDraftModel ? { model: effectiveDraftModel } : {}),
+                  ...(draft.effort ? { reasoningEffort: draft.effort } : {}),
+                }),
               );
             }
-            if (draft.effort) {
-              cfgTasks.push(
-                safeInvoke(() =>
-                  api.acp?.sessionConfig({
-                    nodeId,
-                    sessionId: newAcpId,
-                    configId: "thought_level",
-                    value: draft.effort!,
-                  }),
-                ),
-              );
-            }
-            if (cfgTasks.length > 0) await Promise.all(cfgTasks);
 
             const {
               isDraft: _dropDraft,
@@ -2030,18 +2033,19 @@ export function createElectronSessionActions(
               });
             }
 
-            const acpPayload =
-              draftAcpPayload && draftAcpPayload.ok
-                ? draftAcpPayload
-                : { ok: true as const, text: serializedText };
+            const acpAttachments =
+              draftAcpAttachments && draftAcpAttachments.ok
+                ? draftAcpAttachments.attachments
+                : [];
             const promptRes = await safeInvoke(() =>
-              api.acp?.sessionPrompt({
+              api.chat?.send({
                 nodeId,
                 sessionId: newAcpId,
-                ...(acpPayload.text !== undefined
-                  ? { text: acpPayload.text }
+                text: serializedText,
+                ...(acpAttachments.length > 0
+                  ? { attachments: acpAttachments }
                   : {}),
-                ...(acpPayload.blocks ? { blocks: acpPayload.blocks } : {}),
+                mode: "send",
                 async: true,
               }),
             );
@@ -2360,14 +2364,13 @@ export function createElectronSessionActions(
       );
       const targetProvider = session?.provider;
       if (sessionAdapter.id === "acp") {
-        const acpPayload = buildAcpPromptPayload(
-          serializedText,
+        const acpAttachmentsRes = buildAcpPromptAttachments(
           mediaComposerAttachments,
         );
-        if (!acpPayload.ok) {
-          state.lastError = acpPayload.error;
+        if (!acpAttachmentsRes.ok) {
+          state.lastError = acpAttachmentsRes.error;
           emit();
-          return { ok: false, error: acpPayload.error };
+          return { ok: false, error: acpAttachmentsRes.error };
         }
         // Optimistically append user message & enter running state immediately so the
         // UI transitions into the conversation view with zero perceived freeze while
@@ -2405,22 +2408,17 @@ export function createElectronSessionActions(
 
         let activeAcpId = sessionId;
         if (!isAcpSessionId(activeAcpId)) {
-          const driverId = acpDriverIdFromProvider(targetProvider!);
           const cwd = session?.cwd?.trim() || "/";
           const created = await safeInvoke(() =>
-            api.acp?.sessionCreate({ nodeId, driverId, cwd }),
+            api.sessions?.create({
+              nodeId,
+              provider: targetProvider!,
+              cwd,
+            }),
           );
-          const createdSess =
-            created?.ok &&
-            typeof created.data === "object" &&
-            created.data !== null
-              ? ((created.data as Record<string, unknown>).session as
-                  Record<string, unknown> | undefined)
-              : undefined;
-          const newAcpId =
-            typeof createdSess?.sessionId === "string"
-              ? createdSess.sessionId
-              : undefined;
+          const newAcpId = created?.ok
+            ? extractCreatedSessionId(created.data)
+            : undefined;
           if (!created?.ok || !newAcpId) {
             rollbackAcpOptimistic(sessionId);
             recordError(created, "启动外部引擎会话失败");
@@ -2429,33 +2427,21 @@ export function createElectronSessionActions(
               error: state.lastError ?? "启动外部引擎会话失败",
             };
           }
-          // Apply chosen model & reasoning effort if specified (in parallel to minimize latency)
-          const cfgTasks: Promise<unknown>[] = [];
-          if (session?.model && session.model !== "default") {
-            cfgTasks.push(
-              safeInvoke(() =>
-                api.acp?.sessionConfig({
-                  nodeId,
-                  sessionId: newAcpId,
-                  configId: "model",
-                  value: session.model!,
-                }),
-              ),
+          const effectiveModel =
+            session?.model && session.model !== "default"
+              ? session.model
+              : undefined;
+          if (effectiveModel || session?.effort) {
+            await safeInvoke(() =>
+              api.models?.select({
+                nodeId,
+                sessionId: newAcpId,
+                provider: targetProvider!,
+                ...(effectiveModel ? { model: effectiveModel } : {}),
+                ...(session?.effort ? { reasoningEffort: session.effort } : {}),
+              }),
             );
           }
-          if (session?.effort) {
-            cfgTasks.push(
-              safeInvoke(() =>
-                api.acp?.sessionConfig({
-                  nodeId,
-                  sessionId: newAcpId,
-                  configId: "thought_level",
-                  value: session.effort!,
-                }),
-              ),
-            );
-          }
-          if (cfgTasks.length > 0) await Promise.all(cfgTasks);
           if (session?.permissionPreset) {
             const permissionRes = await safeInvoke(() =>
               api.sessions?.setPermission?.({
@@ -2491,11 +2477,14 @@ export function createElectronSessionActions(
         }
 
         const promptRes = await safeInvoke(() =>
-          api.acp?.sessionPrompt({
+          api.chat?.send({
             nodeId,
             sessionId: activeAcpId,
-            ...(acpPayload.text !== undefined ? { text: acpPayload.text } : {}),
-            ...(acpPayload.blocks ? { blocks: acpPayload.blocks } : {}),
+            text: serializedText,
+            ...(acpAttachmentsRes.attachments.length > 0
+              ? { attachments: acpAttachmentsRes.attachments }
+              : {}),
+            mode: "send",
             async: true,
           }),
         );
