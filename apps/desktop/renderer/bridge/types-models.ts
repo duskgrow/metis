@@ -152,6 +152,8 @@ export interface ExternalEngineInfo {
   readonly authMethods?: readonly HostEngineAuthMethod[]
   readonly capabilities?: HostEngineCapabilities
   readonly authStatus?: HostEngineAuthStatus
+  readonly maxMcpSchemaBytes?: number
+  readonly defaultMcpServerNames?: readonly string[]
   readonly tier?: { readonly id: string; readonly name: string; readonly upgradeUri?: string }
   readonly quota?: ExternalQuotaSnapshot
   readonly supportsImagePrompt?: boolean

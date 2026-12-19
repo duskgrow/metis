@@ -17,6 +17,10 @@
     "./config-options": {
       "types": "./dist/config-options.d.ts",
       "default": "./dist/config-options.js"
+    },
+    "./mcp-budget": {
+      "types": "./dist/mcp-budget.d.ts",
+      "default": "./dist/mcp-budget.js"
     }
   },
   "scripts": {

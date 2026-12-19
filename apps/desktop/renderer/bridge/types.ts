@@ -12,6 +12,11 @@ import type {
   HostEngineAuthenticateResponse,
   HostEngineCapabilities,
   HostEngineLogoutResponse,
+  HostEngineMcpBudgetState,
+  HostEngineMcpDefaultsResponse,
+  HostMcpCatalogResponse,
+  HostMcpServerSummary,
+  HostMcpTransport,
   HostPendingQuestion,
   HostQuotaRefreshRequest,
   HostQuotasResponse,
@@ -114,6 +119,11 @@ export type {
   HostEngineAuthenticateResponse,
   HostEngineCapabilities,
   HostEngineLogoutResponse,
+  HostEngineMcpBudgetState,
+  HostEngineMcpDefaultsResponse,
+  HostMcpCatalogResponse,
+  HostMcpServerSummary,
+  HostMcpTransport,
   HostPendingQuestion,
   HostQuotaRefreshRequest,
   HostQuotasResponse,
@@ -342,6 +352,9 @@ export interface SessionItem {
   readonly baselineBranch?: string;
   readonly branchDrift?: BranchDriftInfo | null;
   readonly draftGit?: DraftGitConfig;
+  readonly additionalDirectories?: readonly string[];
+  readonly mcpServerNames?: readonly string[];
+  draftAdditionalDirectories?: readonly string[];
   status: SessionStatus;
   unread: boolean;
   pinned: boolean;
@@ -416,6 +429,7 @@ export interface DesktopSnapshot {
   modelCatalogByNode: Record<string, ModelCatalogEntry[]>;
   providersByNode: Record<string, ConfigurableProviderInfo[]>;
   mcpServersByNode: Record<string, McpServerSummary[]>;
+  mcpCatalogByNode: Record<string, HostMcpCatalogResponse>;
   externalEnginesByNode: Record<string, ExternalEngineInfo[]>;
   quotaByNodeSource: Record<string, ProviderQuotaSnapshot>;
   activeProvider?: string;
@@ -531,6 +545,7 @@ export interface RendererBridge {
   ): Promise<RemoveWorktreeResult>;
   discoverHostWorktrees?(hostIds?: readonly string[]): Promise<void>;
   setDraftGitConfig(config: DraftGitConfig): void;
+  setDraftAdditionalDirectories?(sessionId: string, dirs: readonly string[]): void;
   acknowledgeBranchDrift(sessionId: string): void;
   renameSession(sessionId: string, title: string): Promise<void>;
   toggleArchiveSession(sessionId: string): Promise<void>;
@@ -651,6 +666,29 @@ export interface RendererBridge {
     nodeId: string,
     path?: string,
   ): Promise<{ ok: boolean; listing?: RemoteDirectoryListing; error?: string }>;
+  pickDirectory?(
+    nodeId: string,
+    opts?: { defaultPath?: string; title?: string },
+  ): Promise<{
+    ok: boolean;
+    path?: string | null;
+    code?: string;
+    error?: string;
+  }>;
+  getMcpCatalog?(nodeId: string): Promise<{
+    ok: boolean;
+    catalog?: HostMcpCatalogResponse;
+    error?: string;
+  }>;
+  setEngineMcpDefaults?(
+    nodeId: string,
+    engineId: string,
+    serverNames: readonly string[],
+  ): Promise<{
+    ok: boolean;
+    response?: HostEngineMcpDefaultsResponse;
+    error?: string;
+  }>;
   listExternalEngines?(
     nodeId: string,
     opts?: { probe?: boolean },

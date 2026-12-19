@@ -5658,3 +5658,288 @@ test("NodeRpcAdapter dispatches runtime:sessionFork, runtime:sessionRewind, ACP 
     await adapter.dispose();
   }
 });
+
+test("node-rpc-adapter: M6 runtime:mcpCatalog, runtime:setEngineMcpDefaults, 404 fallbacks, and sessions:create pass-through", async () => {
+  let mode: "unified" | "legacy404" = "unified";
+  const fetchCalls: Array<{
+    path: string;
+    method: string;
+    body?: Record<string, unknown>;
+  }> = [];
+
+  const fakePool = createFakePool((nodeId) =>
+    createFakeHandle(nodeId, {
+      async fetchJson(path, init) {
+        const method = init?.method ?? "GET";
+        const body =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : undefined;
+        fetchCalls.push({ path, method, body });
+
+        if (mode === "legacy404") {
+          if (path === "/api/metis/runtime/mcp") {
+            throw new Error("HTTP 404: not found");
+          }
+          if (path === "/api/metis/sessions" && method === "POST") {
+            throw new Error("HTTP 404: not found");
+          }
+          if (path === "/api/metis/acp/sessions" && method === "POST") {
+            return {
+              ok: true,
+              sessionId: "acp-agy-legacy-m6",
+              session: {
+                sessionId: "acp-agy-legacy-m6",
+                driverId: "agy",
+                cwd: "/repo/main",
+                state: "idle",
+                additionalDirectories: ["/repo/shared"],
+                mcpServerNames: ["filesystem"],
+              },
+            };
+          }
+        }
+
+        if (path === "/api/metis/runtime/mcp" && method === "GET") {
+          return {
+            servers: [
+              {
+                name: "filesystem",
+                transport: "stdio",
+                enabled: true,
+                status: "connected",
+                toolsCount: 4,
+                estimatedSchemaBytes: 4096,
+              },
+              {
+                name: "remote-docs",
+                transport: "http",
+                enabled: true,
+              },
+            ],
+            engines: {
+              "acp:agy": {
+                maxMcpSchemaBytes: 12288,
+                defaultServerNames: ["filesystem"],
+              },
+            },
+          };
+        }
+
+        if (path === "/api/metis/runtime/mcp" && method === "POST") {
+          const names = Array.isArray(body?.serverNames) ? body.serverNames : [];
+          if (names.includes("huge-server")) {
+            return {
+              ok: false,
+              engineId: String(body?.engineId ?? "acp:agy"),
+              serverNames: names,
+              totalEstimatedBytes: 14000,
+              maxMcpSchemaBytes: 12288,
+              message: "所选 MCP 工具估算体积超出引擎预算上限，请取消部分服务",
+            };
+          }
+          return {
+            ok: true,
+            engineId: String(body?.engineId ?? "acp:agy"),
+            serverNames: names,
+            totalEstimatedBytes: 4096,
+            maxMcpSchemaBytes: 12288,
+          };
+        }
+
+        if (path === "/api/metis/sessions" && method === "POST") {
+          return {
+            ok: true,
+            sessionId: "acp-agy-m6-1",
+            session: {
+              sessionId: "acp-agy-m6-1",
+              engineId: "acp:agy",
+              protocol: "acp",
+              cwd: String(body?.cwd ?? "/repo/main"),
+              state: "idle",
+              archived: false,
+              additionalDirectories: body?.additionalDirectories,
+              mcpServerNames: body?.mcpServerNames ?? ["filesystem"],
+              capabilities: {
+                supportsQueue: false,
+                supportsSteer: false,
+                supportsFork: false,
+                supportsDelete: true,
+                supportsResume: true,
+                supportsQuestions: false,
+                supportsPermissionModes: true,
+                supportsTurnDiff: false,
+                supportsSubagentCancel: true,
+                supportsCompact: false,
+                supportsAdditionalDirectories: true,
+                supportsStdioMcp: true,
+                supportsHttpMcp: false,
+              },
+            },
+          };
+        }
+
+        throw new Error(`unexpected fetchJson: ${method} ${path}`);
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-m6-1",
+  });
+
+  try {
+    // 1. GET /api/metis/runtime/mcp
+    const catRes = await adapter.call<{
+      servers: ReadonlyArray<{
+        name: string;
+        transport: string;
+        estimatedSchemaBytes?: number;
+      }>;
+      engines: Record<
+        string,
+        { maxMcpSchemaBytes?: number; defaultServerNames: readonly string[] }
+      >;
+    }>("local-private", "runtime:mcpCatalog", { nodeId: "local-private" });
+    assert.equal(catRes.ok, true);
+    if (catRes.ok) {
+      assert.equal(catRes.data.servers.length, 2);
+      assert.equal(catRes.data.servers[0]?.name, "filesystem");
+      assert.equal(catRes.data.servers[0]?.estimatedSchemaBytes, 4096);
+      assert.equal(catRes.data.servers[1]?.estimatedSchemaBytes, undefined);
+      assert.equal(catRes.data.engines["acp:agy"]?.maxMcpSchemaBytes, 12288);
+      assert.deepEqual(catRes.data.engines["acp:agy"]?.defaultServerNames, [
+        "filesystem",
+      ]);
+    }
+
+    // 2. POST /api/metis/runtime/mcp (success & budget rejection)
+    const setOk = await adapter.call<{
+      ok: boolean;
+      engineId: string;
+      serverNames: readonly string[];
+      totalEstimatedBytes?: number;
+      maxMcpSchemaBytes?: number;
+    }>("local-private", "runtime:setEngineMcpDefaults", {
+      nodeId: "local-private",
+      engineId: "acp:agy",
+      serverNames: ["filesystem"],
+    });
+    assert.equal(setOk.ok, true);
+    if (setOk.ok) {
+      assert.equal(setOk.data.ok, true);
+      assert.deepEqual(setOk.data.serverNames, ["filesystem"]);
+      assert.equal(setOk.data.maxMcpSchemaBytes, 12288);
+    }
+
+    const setOver = await adapter.call<{
+      ok: boolean;
+      message?: string;
+    }>("local-private", "runtime:setEngineMcpDefaults", {
+      nodeId: "local-private",
+      engineId: "acp:agy",
+      serverNames: ["huge-server"],
+    });
+    assert.equal(setOver.ok, true);
+    if (setOver.ok) {
+      assert.equal(setOver.data.ok, false);
+      assert.match(setOver.data.message ?? "", /超出/);
+    }
+
+    // Validation error when fields missing
+    const setInvalid = await adapter.call(
+      "local-private",
+      "runtime:setEngineMcpDefaults",
+      { nodeId: "local-private", engineId: "" },
+    );
+    assert.equal(setInvalid.ok, false);
+
+    // 3. sessions:create forwards additionalDirectories & mcpServerNames
+    const createRes = await adapter.call<{
+      ok: true;
+      sessionId: string;
+      session?: {
+        additionalDirectories?: readonly string[];
+        mcpServerNames?: readonly string[];
+      };
+    }>("local-private", "sessions:create", {
+      nodeId: "local-private",
+      provider: "acp:agy",
+      cwd: "/repo/main",
+      additionalDirectories: [" /repo/docs ", "", "/repo/shared"],
+      mcpServerNames: ["filesystem", " "],
+    });
+    assert.equal(createRes.ok, true);
+    const createCall = fetchCalls.find(
+      (c) => c.path === "/api/metis/sessions" && c.method === "POST",
+    );
+    assert.ok(createCall);
+    assert.deepEqual(createCall.body?.additionalDirectories, [
+      "/repo/docs",
+      "/repo/shared",
+    ]);
+    assert.deepEqual(createCall.body?.mcpServerNames, ["filesystem"]);
+
+    // 4. 404 fallbacks for older remote nodes
+    mode = "legacy404";
+    const legacyCatalog = await adapter.call<{
+      servers: readonly unknown[];
+      engines: Record<string, unknown>;
+    }>("local-private", "runtime:mcpCatalog", { nodeId: "local-private" });
+    assert.equal(legacyCatalog.ok, true);
+    if (legacyCatalog.ok) {
+      assert.deepEqual(legacyCatalog.data, { servers: [], engines: {} });
+    }
+
+    const legacySet = await adapter.call<{
+      ok: boolean;
+      engineId: string;
+      serverNames: readonly string[];
+      message?: string;
+    }>("local-private", "runtime:setEngineMcpDefaults", {
+      nodeId: "local-private",
+      engineId: "acp:agy",
+      serverNames: ["filesystem"],
+    });
+    assert.equal(legacySet.ok, true);
+    if (legacySet.ok) {
+      assert.equal(legacySet.data.ok, false);
+      assert.equal(legacySet.data.engineId, "acp:agy");
+      assert.deepEqual(legacySet.data.serverNames, ["filesystem"]);
+      assert.equal(
+        legacySet.data.message,
+        "远端节点版本过旧，暂不支持引擎默认 MCP 配置",
+      );
+    }
+
+    // Legacy ACP session creation fallback preserves additionalDirectories & mcpServerNames
+    const legacyCreate = await adapter.call<{
+      ok: true;
+      sessionId: string;
+      session?: {
+        additionalDirectories?: readonly string[];
+        mcpServerNames?: readonly string[];
+      };
+    }>("local-private", "sessions:create", {
+      nodeId: "local-private",
+      provider: "acp:agy",
+      cwd: "/repo/main",
+      additionalDirectories: ["/repo/shared"],
+    });
+    assert.equal(legacyCreate.ok, true);
+    if (legacyCreate.ok) {
+      assert.deepEqual(legacyCreate.data.session?.additionalDirectories, [
+        "/repo/shared",
+      ]);
+      assert.deepEqual(legacyCreate.data.session?.mcpServerNames, [
+        "filesystem",
+      ]);
+    }
+  } finally {
+    await adapter.dispose();
+  }
+});

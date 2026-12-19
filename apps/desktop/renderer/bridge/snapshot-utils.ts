@@ -475,3 +475,17 @@ export async function writeClipboardText(text: string): Promise<boolean> {
   }
   return false;
 }
+
+export function emitInfoToast(message: string): void {
+  const trimmed = message.trim();
+  if (!trimmed) return;
+  if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+    try {
+      window.dispatchEvent(
+        new CustomEvent("metis:info-toast", { detail: { message: trimmed } }),
+      );
+    } catch {
+      // Ignore in non-DOM environments.
+    }
+  }
+}

@@ -4,7 +4,9 @@ import type {
   HostEngineAuthStatusResponse,
   HostEngineAuthenticateResponse,
   HostEngineLogoutResponse,
+  HostEngineMcpDefaultsResponse,
   HostEnginesListResponse,
+  HostMcpCatalogResponse,
   HostPermissionMode,
   HostPromptDeliveryMode,
   HostQuotasResponse,
@@ -275,6 +277,7 @@ export interface ElectronDesktopApi {
       permissionMode?: HostPermissionMode;
       agentPreset?: string;
       additionalDirectories?: readonly string[];
+      mcpServerNames?: readonly string[];
       mcpServers?: readonly unknown[];
       isWorktree?: boolean;
       mainRepoRoot?: string;
@@ -407,6 +410,12 @@ export interface ElectronDesktopApi {
       sourceKey?: string;
       mode?: "manual" | "auto";
     }): RpcRes<HostQuotasResponse>;
+    mcpCatalog?(req: { nodeId: string }): RpcRes<HostMcpCatalogResponse>;
+    setEngineMcpDefaults?(req: {
+      nodeId: string;
+      engineId: string;
+      serverNames: readonly string[];
+    }): RpcRes<HostEngineMcpDefaultsResponse>;
     engineAuthStatus?(req: {
       nodeId: string;
       engineId: string;
@@ -471,6 +480,7 @@ export interface ElectronDesktopApi {
       title?: string;
       cwd?: string;
       additionalDirectories?: readonly string[];
+      mcpServerNames?: readonly string[];
       mcpServers?: readonly unknown[];
     }): RpcRes<HostSessionForkResponse>;
     sessionRewind?(req: {

@@ -62,6 +62,8 @@ const CHANNELS: MetisIpcChannels = {
     runtimeEngines: "metis:runtime:engines",
     runtimeQuotas: "metis:runtime:quotas",
     runtimeQuotaRefresh: "metis:runtime:quotaRefresh",
+    runtimeMcpCatalog: "metis:runtime:mcpCatalog",
+    runtimeSetEngineMcpDefaults: "metis:runtime:setEngineMcpDefaults",
     runtimeEngineAuthStatus: "metis:runtime:engineAuthStatus",
     runtimeEngineAuthenticate: "metis:runtime:engineAuthenticate",
     runtimeEngineLogout: "metis:runtime:engineLogout",
@@ -239,6 +241,9 @@ const api: MetisDesktopBridge = {
         engines: (req) => call(CHANNELS.runtimeEngines, req),
         quotas: (req) => call(CHANNELS.runtimeQuotas, req),
         quotaRefresh: (req) => call(CHANNELS.runtimeQuotaRefresh, req),
+        mcpCatalog: (req) => call(CHANNELS.runtimeMcpCatalog, req),
+        setEngineMcpDefaults: (req) =>
+            call(CHANNELS.runtimeSetEngineMcpDefaults, req),
         engineAuthStatus: (req) => call(CHANNELS.runtimeEngineAuthStatus, req),
         engineAuthenticate: (req) =>
             call(CHANNELS.runtimeEngineAuthenticate, req),

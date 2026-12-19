@@ -4,6 +4,7 @@ import {
   parseHostAuthTerminalState,
   parseHostEngineAuthState,
   parseHostEngineProtocol,
+  parseHostMcpTransport,
   parseHostPermissionDecision,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
@@ -39,8 +40,13 @@ import {
   type HostEngineAuthenticateResponse,
   type HostEngineLogoutRequest,
   type HostEngineLogoutResponse,
+  type HostEngineMcpBudgetState,
+  type HostEngineMcpDefaultsRequest,
+  type HostEngineMcpDefaultsResponse,
   type HostEngineProtocol,
   type HostEnginesListResponse,
+  type HostMcpCatalogResponse,
+  type HostMcpServerSummary,
   type HostPendingPermissionSummary,
   type HostPendingQuestion,
   type HostQuotaRefreshRequest,
@@ -113,6 +119,8 @@ export interface MetisRuntimeClient {
   listEngines(): Promise<HostEnginesListResponse>
   getQuotas(): Promise<HostQuotasResponse>
   refreshQuotas(req?: HostQuotaRefreshRequest): Promise<HostQuotasResponse>
+  getMcpCatalog(): Promise<HostMcpCatalogResponse>
+  setEngineMcpDefaults(req: HostEngineMcpDefaultsRequest): Promise<HostEngineMcpDefaultsResponse>
   getEngineAuthStatus(query: HostEngineAuthStatusQuery): Promise<HostEngineAuthStatusResponse>
   authenticateEngine(req: HostEngineAuthenticateRequest): Promise<HostEngineAuthenticateResponse>
   logoutEngine(req: HostEngineLogoutRequest): Promise<HostEngineLogoutResponse>
@@ -248,6 +256,24 @@ function finiteNumber(value: unknown): number | undefined {
 function nonNegativeInt(value: unknown): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined
   return Math.floor(value)
+}
+
+function positiveInt(value: unknown): number | undefined {
+  const n = nonNegativeInt(value)
+  return n !== undefined && n > 0 ? n : undefined
+}
+
+function normalizeUniqueStringList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    const value = nonEmptyString(item)
+    if (!value || seen.has(value)) continue
+    seen.add(value)
+    out.push(value)
+  }
+  return out
 }
 
 function normalizeCommandName(value: unknown): string | undefined {
@@ -471,6 +497,8 @@ function normalizeEngineDescriptor(value: unknown): HostRuntimeEngineDescriptor 
   const protocol = parseHostEngineProtocol(value.protocol) ?? 'dsh'
   const available = typeof value.available === 'boolean' ? value.available : true
   const authStatus = normalizeEngineAuthStatus(value.authStatus, engineId)
+  const maxMcpSchemaBytes = positiveInt(value.maxMcpSchemaBytes)
+  const defaultMcpServerNames = normalizeUniqueStringList(value.defaultMcpServerNames)
   return {
     engineId,
     displayName,
@@ -478,7 +506,71 @@ function normalizeEngineDescriptor(value: unknown): HostRuntimeEngineDescriptor 
     available,
     capabilities: normalizeCapabilities(value.capabilities),
     ...(authStatus !== undefined ? { authStatus } : {}),
+    ...(maxMcpSchemaBytes !== undefined ? { maxMcpSchemaBytes } : {}),
+    ...(defaultMcpServerNames !== undefined ? { defaultMcpServerNames } : {}),
   }
+}
+
+/**
+ * Strictly normalize a sanitized host MCP server summary.
+ * Defensively strips any unexpected keys such as `env`, `headers`, `command`, `args`, `url`, or secrets.
+ */
+function normalizeMcpServerSummary(value: unknown): HostMcpServerSummary | undefined {
+  if (!isRecord(value)) return undefined
+  const name = nonEmptyString(value.name)
+  if (!name) return undefined
+  const transport = parseHostMcpTransport(value.transport)
+  if (!transport) return undefined
+  const enabled = typeof value.enabled === 'boolean' ? value.enabled : undefined
+  const status = nonEmptyString(value.status)
+  const toolsCount = nonNegativeInt(value.toolsCount)
+  const estimatedSchemaBytes = nonNegativeInt(value.estimatedSchemaBytes)
+  const errorMessage = nonEmptyString(value.errorMessage)
+  return {
+    name,
+    transport,
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(toolsCount !== undefined ? { toolsCount } : {}),
+    ...(estimatedSchemaBytes !== undefined ? { estimatedSchemaBytes } : {}),
+    ...(errorMessage !== undefined ? { errorMessage } : {}),
+  }
+}
+
+function normalizeEngineMcpBudgetState(value: unknown): HostEngineMcpBudgetState | undefined {
+  if (!isRecord(value)) return undefined
+  const maxMcpSchemaBytes = positiveInt(value.maxMcpSchemaBytes)
+  const defaultServerNames = normalizeUniqueStringList(value.defaultServerNames) ?? []
+  return {
+    ...(maxMcpSchemaBytes !== undefined ? { maxMcpSchemaBytes } : {}),
+    defaultServerNames,
+  }
+}
+
+function normalizeMcpCatalogResponse(raw: unknown): HostMcpCatalogResponse {
+  if (!isRecord(raw)) {
+    return { servers: [], engines: {} }
+  }
+  const servers: HostMcpServerSummary[] = []
+  const seenNames = new Set<string>()
+  if (Array.isArray(raw.servers)) {
+    for (const item of raw.servers) {
+      const summary = normalizeMcpServerSummary(item)
+      if (!summary || seenNames.has(summary.name)) continue
+      seenNames.add(summary.name)
+      servers.push(summary)
+    }
+  }
+  const engines: Record<string, HostEngineMcpBudgetState> = {}
+  if (isRecord(raw.engines)) {
+    for (const [rawKey, stateRaw] of Object.entries(raw.engines)) {
+      const engineId = nonEmptyString(rawKey)
+      if (!engineId) continue
+      const state = normalizeEngineMcpBudgetState(stateRaw)
+      if (state) engines[engineId] = state
+    }
+  }
+  return { servers, engines }
 }
 
 function normalizeEnginesListResponse(raw: unknown): HostEnginesListResponse {
@@ -1225,6 +1317,8 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
   const forkedAtSeq = nonNegativeInt(value.forkedAtSeq)
   const forkedAtCursorId = nonEmptyString(value.forkedAtCursorId)
   const latestCursorId = nonEmptyString(value.latestCursorId)
+  const additionalDirectories = normalizeUniqueStringList(value.additionalDirectories)
+  const mcpServerNames = normalizeUniqueStringList(value.mcpServerNames)
 
   return {
     sessionId,
@@ -1274,6 +1368,8 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
     ...(forkedAtSeq !== undefined ? { forkedAtSeq } : {}),
     ...(forkedAtCursorId !== undefined ? { forkedAtCursorId } : {}),
     ...(latestCursorId !== undefined ? { latestCursorId } : {}),
+    ...(additionalDirectories !== undefined ? { additionalDirectories } : {}),
+    ...(mcpServerNames !== undefined ? { mcpServerNames } : {}),
     capabilities: normalizeCapabilities(value.capabilities),
   }
 }
@@ -2145,6 +2241,46 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       return normalizeHostQuotasResponse(raw)
     },
 
+    async getMcpCatalog(): Promise<HostMcpCatalogResponse> {
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.mcpCatalog)
+      assertNotErrorResponse(raw, 'getMcpCatalog')
+      return normalizeMcpCatalogResponse(raw)
+    },
+
+    async setEngineMcpDefaults(
+      req: HostEngineMcpDefaultsRequest,
+    ): Promise<HostEngineMcpDefaultsResponse> {
+      const engineId = requireEngineId(req.engineId, 'setEngineMcpDefaults')
+      if (!Array.isArray(req.serverNames)) {
+        throw new Error('metis-client: setEngineMcpDefaults requires a serverNames array')
+      }
+      const serverNames = normalizeUniqueStringList(req.serverNames) ?? []
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.mcpCatalog,
+        jsonPostInit({ engineId, serverNames }),
+      )
+      const ok = isRecord(raw) && typeof raw.ok === 'boolean' ? raw.ok : false
+      const resolvedEngineId =
+        (isRecord(raw) ? nonEmptyString(raw.engineId) : undefined) ?? engineId
+      const resolvedServerNames =
+        (isRecord(raw) ? normalizeUniqueStringList(raw.serverNames) : undefined) ?? serverNames
+      const totalEstimatedBytes = isRecord(raw)
+        ? nonNegativeInt(raw.totalEstimatedBytes)
+        : undefined
+      const maxMcpSchemaBytes = isRecord(raw) ? positiveInt(raw.maxMcpSchemaBytes) : undefined
+      const message = isRecord(raw)
+        ? (nonEmptyString(raw.message) ?? nonEmptyString(raw.error))
+        : undefined
+      return {
+        ok,
+        engineId: resolvedEngineId,
+        serverNames: resolvedServerNames,
+        ...(totalEstimatedBytes !== undefined ? { totalEstimatedBytes } : {}),
+        ...(maxMcpSchemaBytes !== undefined ? { maxMcpSchemaBytes } : {}),
+        ...(message !== undefined ? { message } : {}),
+      }
+    },
+
     async getEngineAuthStatus(
       query: HostEngineAuthStatusQuery,
     ): Promise<HostEngineAuthStatusResponse> {
@@ -2302,6 +2438,9 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       if (req.reasoningEffort !== undefined) payload.reasoningEffort = req.reasoningEffort
       if (req.additionalDirectories !== undefined && req.additionalDirectories.length > 0) {
         payload.additionalDirectories = req.additionalDirectories
+      }
+      if (req.mcpServerNames !== undefined) {
+        payload.mcpServerNames = normalizeUniqueStringList(req.mcpServerNames) ?? []
       }
       if (req.mcpServers !== undefined && req.mcpServers.length > 0) {
         payload.mcpServers = req.mcpServers

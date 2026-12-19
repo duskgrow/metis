@@ -20,6 +20,8 @@ import type {
   DesktopSnapshot,
   ExternalEngineInfo,
   ExternalQuotaSnapshot,
+  HostEngineMcpBudgetState,
+  HostMcpCatalogResponse,
   HostQuotasResponse,
   ProviderQuotaSnapshot,
   RemoteDirectoryListing,
@@ -49,6 +51,9 @@ export type ElectronProviderActions = Pick<
   | "deleteCustomProvider"
   | "discoverProviderModels"
   | "browseRemoteDirectory"
+  | "pickDirectory"
+  | "getMcpCatalog"
+  | "setEngineMcpDefaults"
   | "listExternalEngines"
   | "connectExternalEngine"
   | "disconnectExternalEngine"
@@ -381,6 +386,168 @@ export function createElectronProviderActions(
       const listing = normalizeRemoteListing(res.data);
       if (!listing) return { ok: false, error: "无法解析远程目录列表。" };
       return { ok: true, listing, ...listing };
+    },
+    async pickDirectory(nodeId, opts) {
+      if (!api.workspaces?.pickDir) {
+        return {
+          ok: false,
+          code: "UNSUPPORTED",
+          error: "当前宿主暂不支持本地目录选择",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.workspaces?.pickDir({
+          nodeId,
+          ...(opts?.defaultPath ? { defaultPath: opts.defaultPath } : {}),
+          ...(opts?.title ? { title: opts.title } : {}),
+        }),
+      );
+      if (!res?.ok) {
+        return {
+          ok: false,
+          code: res?.code,
+          error: formatUserError(res?.error),
+        };
+      }
+      const rec = isRec(res.data) ? res.data : null;
+      const selectedPath =
+        typeof res.data === "string"
+          ? res.data.trim() || null
+          : typeof rec?.path === "string"
+            ? rec.path.trim() || null
+            : null;
+      return { ok: true, path: selectedPath };
+    },
+    async getMcpCatalog(nodeId) {
+      if (!api.runtime?.mcpCatalog) {
+        const empty: HostMcpCatalogResponse = { servers: [], engines: {} };
+        return { ok: true, catalog: empty };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.mcpCatalog?.({ nodeId }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, error: formatUserError(res?.error) };
+      }
+      const catalog = res.data;
+      if (!state.mcpCatalogByNode) state.mcpCatalogByNode = {};
+      state.mcpCatalogByNode[nodeId] = catalog;
+      const enginesList = state.externalEnginesByNode?.[nodeId];
+      if (enginesList && enginesList.length > 0) {
+        let changed = false;
+        const nextEngines = enginesList.map((engine) => {
+          const budget =
+            catalog.engines[`acp:${engine.id}`] ?? catalog.engines[engine.id];
+          if (!budget) return engine;
+          const nextMax =
+            budget.maxMcpSchemaBytes !== undefined
+              ? budget.maxMcpSchemaBytes
+              : engine.maxMcpSchemaBytes;
+          const nextDefaults = [...budget.defaultServerNames];
+          if (
+            engine.maxMcpSchemaBytes === nextMax &&
+            JSON.stringify(engine.defaultMcpServerNames ?? []) ===
+              JSON.stringify(nextDefaults)
+          ) {
+            return engine;
+          }
+          changed = true;
+          return {
+            ...engine,
+            ...(nextMax !== undefined ? { maxMcpSchemaBytes: nextMax } : {}),
+            defaultMcpServerNames: nextDefaults,
+          };
+        });
+        if (changed) {
+          state.externalEnginesByNode[nodeId] = nextEngines;
+        }
+      }
+      emit();
+      return { ok: true, catalog };
+    },
+    async setEngineMcpDefaults(nodeId, engineId, serverNames) {
+      if (!api.runtime?.setEngineMcpDefaults) {
+        return {
+          ok: false,
+          error: "当前宿主暂不支持引擎默认 MCP 配置",
+        };
+      }
+      const trimmedId = engineId.trim();
+      if (!trimmedId) {
+        return { ok: false, error: "缺少引擎标识" };
+      }
+      const wireEngineId =
+        trimmedId.includes(":") || trimmedId.toLowerCase() === "dsh"
+          ? trimmedId
+          : `acp:${trimmedId}`;
+      const res = await safeInvoke(() =>
+        api.runtime?.setEngineMcpDefaults?.({
+          nodeId,
+          engineId: wireEngineId,
+          serverNames,
+        }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, error: formatUserError(res?.error) };
+      }
+      const data = res.data;
+      if (!data.ok) {
+        return {
+          ok: false,
+          response: data,
+          error: data.message ?? "保存默认 MCP 配置失败",
+        };
+      }
+      const savedNames = [...data.serverNames];
+      const driverId = normalizeDriverId(data.engineId || wireEngineId);
+      const canonicalKey = driverId ? `acp:${driverId}` : wireEngineId;
+      if (!state.mcpCatalogByNode) state.mcpCatalogByNode = {};
+      const prevCatalog = state.mcpCatalogByNode[nodeId] ?? {
+        servers: [],
+        engines: {},
+      };
+      const prevEngineBudget =
+        prevCatalog.engines[canonicalKey] ??
+        prevCatalog.engines[driverId] ??
+        prevCatalog.engines[data.engineId];
+      const nextMax =
+        data.maxMcpSchemaBytes !== undefined
+          ? data.maxMcpSchemaBytes
+          : prevEngineBudget?.maxMcpSchemaBytes;
+      const nextBudgetState: HostEngineMcpBudgetState = {
+        ...(nextMax !== undefined ? { maxMcpSchemaBytes: nextMax } : {}),
+        defaultServerNames: savedNames,
+      };
+      const nextEnginesMap: Record<string, HostEngineMcpBudgetState> = {
+        ...prevCatalog.engines,
+        [canonicalKey]: nextBudgetState,
+      };
+      if (data.engineId && data.engineId !== canonicalKey) {
+        nextEnginesMap[data.engineId] = nextBudgetState;
+      }
+      state.mcpCatalogByNode[nodeId] = {
+        servers: prevCatalog.servers,
+        engines: nextEnginesMap,
+      };
+
+      const enginesList = state.externalEnginesByNode?.[nodeId];
+      if (enginesList && enginesList.length > 0 && driverId) {
+        const idx = enginesList.findIndex(
+          (item) => item.id === driverId || `acp:${item.id}` === canonicalKey,
+        );
+        if (idx >= 0) {
+          const prev = enginesList[idx]!;
+          const copy = [...enginesList];
+          copy[idx] = {
+            ...prev,
+            ...(nextMax !== undefined ? { maxMcpSchemaBytes: nextMax } : {}),
+            defaultMcpServerNames: savedNames,
+          };
+          state.externalEnginesByNode[nodeId] = copy;
+        }
+      }
+      emit();
+      return { ok: true, response: data };
     },
     async listExternalEngines(nodeId, opts) {
       if (!api.acp?.enginesList)

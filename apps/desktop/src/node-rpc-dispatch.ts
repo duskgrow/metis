@@ -1037,6 +1037,14 @@ export async function dispatchNodeRpc(
               )
               .map((item) => item.trim())
           : undefined;
+        const mcpServerNames = Array.isArray(p.mcpServerNames)
+          ? p.mcpServerNames
+              .filter(
+                (item): item is string =>
+                  typeof item === "string" && item.trim().length > 0,
+              )
+              .map((item) => item.trim())
+          : undefined;
         const mcpServers = Array.isArray(p.mcpServers)
           ? p.mcpServers
           : undefined;
@@ -1064,6 +1072,7 @@ export async function dispatchNodeRpc(
               ...(additionalDirectories && additionalDirectories.length > 0
                 ? { additionalDirectories }
                 : {}),
+              ...(mcpServerNames !== undefined ? { mcpServerNames } : {}),
               ...(mcpServers && mcpServers.length > 0 ? { mcpServers } : {}),
               ...(isWorktree !== undefined ? { isWorktree } : {}),
               ...(mainRepoRoot ? { mainRepoRoot } : {}),
@@ -1090,6 +1099,7 @@ export async function dispatchNodeRpc(
                       additionalDirectories && additionalDirectories.length > 0
                         ? additionalDirectories
                         : undefined,
+                    mcpServerNames,
                     mcpServers:
                       mcpServers && mcpServers.length > 0
                         ? mcpServers
@@ -1552,6 +1562,48 @@ export async function dispatchNodeRpc(
               }
               return toAcpHttpError(legacyError);
             }
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:mcpCatalog": {
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(await runtimeClient.getMcpCatalog());
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({ servers: [], engines: {} });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:setEngineMcpDefaults": {
+        const engineId = strTrim(p, "engineId");
+        if (!engineId || !Array.isArray(p.serverNames)) {
+          return invalid("missing_engine_mcp_defaults_fields");
+        }
+        const serverNames = p.serverNames
+          .filter(
+            (item): item is string =>
+              typeof item === "string" && item.trim().length > 0,
+          )
+          .map((item) => item.trim());
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.setEngineMcpDefaults({
+              engineId,
+              serverNames,
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({
+              ok: false,
+              engineId,
+              serverNames,
+              message: "远端节点版本过旧，暂不支持引擎默认 MCP 配置",
+            });
           }
           return toAcpHttpError(error);
         }

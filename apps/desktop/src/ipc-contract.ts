@@ -4,7 +4,9 @@ import type {
   HostEngineAuthStatusResponse,
   HostEngineAuthenticateResponse,
   HostEngineLogoutResponse,
+  HostEngineMcpDefaultsResponse,
   HostEnginesListResponse,
+  HostMcpCatalogResponse,
   HostPromptDeliveryMode,
   HostQuotasResponse,
   HostSessionConfigResponse,
@@ -72,6 +74,8 @@ export const METIS_IPC_CHANNELS = {
   runtimeEngines: "metis:runtime:engines",
   runtimeQuotas: "metis:runtime:quotas",
   runtimeQuotaRefresh: "metis:runtime:quotaRefresh",
+  runtimeMcpCatalog: "metis:runtime:mcpCatalog",
+  runtimeSetEngineMcpDefaults: "metis:runtime:setEngineMcpDefaults",
   runtimeEngineAuthStatus: "metis:runtime:engineAuthStatus",
   runtimeEngineAuthenticate: "metis:runtime:engineAuthenticate",
   runtimeEngineLogout: "metis:runtime:engineLogout",
@@ -394,6 +398,7 @@ export interface SessionCreateRequest extends NodeScopedRequest {
   readonly permissionMode?: SessionPermissionMode;
   readonly agentPreset?: string;
   readonly additionalDirectories?: readonly string[];
+  readonly mcpServerNames?: readonly string[];
   readonly mcpServers?: readonly unknown[];
   readonly isWorktree?: boolean;
   readonly mainRepoRoot?: string;
@@ -444,6 +449,7 @@ export interface RuntimeSessionForkRequest extends SessionScopedRequest {
   readonly title?: string;
   readonly cwd?: string;
   readonly additionalDirectories?: readonly string[];
+  readonly mcpServerNames?: readonly string[];
   readonly mcpServers?: readonly unknown[];
 }
 export interface RuntimeSessionRewindRequest extends SessionScopedRequest {
@@ -453,6 +459,10 @@ export interface RuntimeSessionRewindRequest extends SessionScopedRequest {
 export interface RuntimeQuotaRefreshRequest extends NodeScopedRequest {
   readonly sourceKey?: string;
   readonly mode?: "manual" | "auto";
+}
+export interface RuntimeSetEngineMcpDefaultsRequest extends NodeScopedRequest {
+  readonly engineId: string;
+  readonly serverNames: readonly string[];
 }
 export interface RuntimeEngineAuthStatusRequest extends NodeScopedRequest {
   readonly engineId: string;
@@ -487,6 +497,7 @@ export interface SessionForkRequest extends SessionScopedRequest {
   readonly title?: string;
   readonly cwd?: string;
   readonly additionalDirectories?: readonly string[];
+  readonly mcpServerNames?: readonly string[];
   readonly mcpServers?: readonly unknown[];
 }
 export interface SessionReorderRequest extends SessionScopedRequest {
@@ -861,6 +872,12 @@ export interface MetisDesktopBridge {
     quotaRefresh(
       req: RuntimeQuotaRefreshRequest,
     ): Promise<IpcResult<HostQuotasResponse>>;
+    mcpCatalog(
+      req: NodeScopedRequest,
+    ): Promise<IpcResult<HostMcpCatalogResponse>>;
+    setEngineMcpDefaults(
+      req: RuntimeSetEngineMcpDefaultsRequest,
+    ): Promise<IpcResult<HostEngineMcpDefaultsResponse>>;
     engineAuthStatus(
       req: RuntimeEngineAuthStatusRequest,
     ): Promise<IpcResult<HostEngineAuthStatusResponse>>;

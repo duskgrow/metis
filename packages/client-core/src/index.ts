@@ -339,6 +339,7 @@ export {
   HOST_AUTH_TERMINAL_STATES,
   HOST_ENGINE_AUTH_STATES,
   HOST_ENGINE_PROTOCOLS,
+  HOST_MCP_TRANSPORTS,
   HOST_PERMISSION_DECISIONS,
   HOST_PERMISSION_MODES,
   HOST_PROMPT_DELIVERY_MODES,
@@ -359,6 +360,7 @@ export {
   parseHostAuthTerminalState,
   parseHostEngineAuthState,
   parseHostEngineProtocol,
+  parseHostMcpTransport,
   parseHostPermissionDecision,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
@@ -400,8 +402,14 @@ export {
   type HostEngineCapabilities,
   type HostEngineLogoutRequest,
   type HostEngineLogoutResponse,
+  type HostEngineMcpBudgetState,
+  type HostEngineMcpDefaultsRequest,
+  type HostEngineMcpDefaultsResponse,
   type HostEngineProtocol,
   type HostEnginesListResponse,
+  type HostMcpCatalogResponse,
+  type HostMcpServerSummary,
+  type HostMcpTransport,
   type HostPendingPermissionSummary,
   type HostPendingQuestion,
   type HostPermissionDecision,
@@ -512,6 +520,7 @@ export {
 
 export * from './config-options.js'
 export * from './external-store.js'
+export * from './mcp-budget.js'
 export * from './quota-selectors.js'
 export * from './runtime-client.js'
 export * from './runtime-event-feed.js'

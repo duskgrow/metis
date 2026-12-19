@@ -15,6 +15,12 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import {
+  evaluateMcpBudget,
+  formatBytesKb,
+  isMcpTransportSupportedByEngine,
+  wouldExceedMcpBudget,
+} from "@metis/client-core/mcp-budget";
 import { sanitizeExternalElicitationUrl } from "@metis/protocol/runtime";
 import { useMetisBridge } from "../bridge/context";
 import {
@@ -26,6 +32,7 @@ import type {
   ExternalEngineInfo,
   HostAuthTerminalState,
   HostEngineAuthMethod,
+  HostMcpCatalogResponse,
   ProviderQuotaSnapshot,
 } from "../bridge/types";
 import {
@@ -35,6 +42,10 @@ import {
   formatAuthAccountTooltip,
   mergeAuthTerminalOutput,
 } from "./auth-display-utils";
+import {
+  resolveEngineMcpState,
+  shouldShowEngineMcpSection,
+} from "./mcp-dirs-utils";
 import {
   formatFreshnessAge,
   formatMeterRemainingForPopover,
@@ -286,6 +297,20 @@ export function ExternalEnginesSection({
     action: "disconnect" | "delete" | "logout";
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [fallbackMcpCatalog, setFallbackMcpCatalog] =
+    useState<HostMcpCatalogResponse | null>(null);
+  const [mcpSectionOpen, setMcpSectionOpen] = useState<Record<string, boolean>>(
+    {},
+  );
+  const [mcpDraftByEngine, setMcpDraftByEngine] = useState<
+    Record<string, readonly string[]>
+  >({});
+  const [mcpSavingByEngine, setMcpSavingByEngine] = useState<
+    Record<string, boolean>
+  >({});
+  const [mcpErrorByEngine, setMcpErrorByEngine] = useState<
+    Record<string, string>
+  >({});
 
   const [customOpen, setCustomOpen] = useState(false);
   const [customId, setCustomId] = useState("");
@@ -303,9 +328,26 @@ export function ExternalEnginesSection({
   const supported = Boolean(bridge.listExternalEngines);
   const snapshotEngines = snapshot?.externalEnginesByNode?.[nodeId];
   const engines = snapshotEngines ?? fallbackEngines;
+  const mcpCatalog =
+    snapshot?.mcpCatalogByNode?.[nodeId] ?? fallbackMcpCatalog ?? undefined;
+  const mcpServers = mcpCatalog?.servers ?? [];
   const quotaByNodeSource = snapshot?.quotaByNodeSource ?? {};
   const selectedHost = snapshot?.hosts.find((h) => h.id === nodeId);
   const hostOffline = Boolean(selectedHost && selectedHost.status !== "online");
+
+  const loadMcpCatalog = useCallback(async () => {
+    if (!bridge.getMcpCatalog) return;
+    const reqNodeId = nodeId;
+    try {
+      const res = await bridge.getMcpCatalog(reqNodeId);
+      if (nodeIdRef.current !== reqNodeId) return;
+      if (res.ok && res.catalog) {
+        setFallbackMcpCatalog(res.catalog);
+      }
+    } catch {
+      // Non-blocking: MCP section simply stays hidden when catalog is unavailable.
+    }
+  }, [bridge, nodeId]);
 
   const loadEngines = useCallback(
     async (probe: boolean) => {
@@ -337,6 +379,10 @@ export function ExternalEnginesSection({
     setExpandedId(null);
     setCustomOpen(false);
     setFallbackEngines([]);
+    setFallbackMcpCatalog(null);
+    setMcpDraftByEngine({});
+    setMcpSavingByEngine({});
+    setMcpErrorByEngine({});
     setAuthTerminal(null);
     setTerminalInput("");
     setPendingAgentAuthByEngine({});
@@ -382,8 +428,9 @@ export function ExternalEnginesSection({
   useEffect(() => {
     if (sectionOpen && supported) {
       void loadEngines(false);
+      void loadMcpCatalog();
     }
-  }, [sectionOpen, supported, loadEngines]);
+  }, [sectionOpen, supported, loadEngines, loadMcpCatalog]);
 
   // Poll host-controlled login terminal while running, with cleanup on unmount / close / node change.
   const activeLoginSessionId = authTerminal?.loginSessionId ?? null;
@@ -499,6 +546,88 @@ export function ExternalEnginesSection({
       () => setCopiedKey((cur) => (cur === key ? null : cur)),
       1600,
     );
+  };
+
+  const handleToggleMcpServer = async (
+    engine: ExternalEngineInfo,
+    serverName: string,
+    currentSelected: readonly string[],
+    nextChecked: boolean,
+  ) => {
+    if (!bridge.setEngineMcpDefaults || hostOffline) return;
+    if (mcpSavingByEngine[engine.id]) return;
+    const reqNodeId = nodeId;
+    const nextNames = nextChecked
+      ? [...new Set([...currentSelected, serverName])]
+      : currentSelected.filter((name) => name !== serverName);
+
+    setMcpDraftByEngine((prev) => ({ ...prev, [engine.id]: nextNames }));
+    setMcpSavingByEngine((prev) => ({ ...prev, [engine.id]: true }));
+    setMcpErrorByEngine((prev) => {
+      if (!(engine.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[engine.id];
+      return next;
+    });
+    try {
+      const res = await bridge.setEngineMcpDefaults(
+        reqNodeId,
+        `acp:${engine.id}`,
+        nextNames,
+      );
+      if (nodeIdRef.current !== reqNodeId) return;
+      if (!res.ok) {
+        setMcpDraftByEngine((prev) => {
+          const next = { ...prev };
+          delete next[engine.id];
+          return next;
+        });
+        setMcpErrorByEngine((prev) => ({
+          ...prev,
+          [engine.id]:
+            res.error ?? res.response?.message ?? "保存默认 MCP 配置失败",
+        }));
+        return;
+      }
+      const savedNames = res.response?.serverNames ?? nextNames;
+      setMcpDraftByEngine((prev) => {
+        const next = { ...prev };
+        delete next[engine.id];
+        return next;
+      });
+      setFallbackMcpCatalog((prev) => {
+        if (!prev) return prev;
+        const canonicalKey = `acp:${engine.id}`;
+        const prevState = prev.engines[canonicalKey] ?? prev.engines[engine.id];
+        const nextMax =
+          res.response?.maxMcpSchemaBytes ?? prevState?.maxMcpSchemaBytes;
+        return {
+          ...prev,
+          engines: {
+            ...prev.engines,
+            [canonicalKey]: {
+              ...(nextMax !== undefined ? { maxMcpSchemaBytes: nextMax } : {}),
+              defaultServerNames: [...savedNames],
+            },
+          },
+        };
+      });
+    } catch (err) {
+      if (nodeIdRef.current !== reqNodeId) return;
+      setMcpDraftByEngine((prev) => {
+        const next = { ...prev };
+        delete next[engine.id];
+        return next;
+      });
+      setMcpErrorByEngine((prev) => ({
+        ...prev,
+        [engine.id]: err instanceof Error ? err.message : "保存默认 MCP 配置失败",
+      }));
+    } finally {
+      if (nodeIdRef.current === reqNodeId) {
+        setMcpSavingByEngine((prev) => ({ ...prev, [engine.id]: false }));
+      }
+    }
   };
 
   const handleConnect = async (engine: ExternalEngineInfo) => {
@@ -1706,6 +1835,238 @@ export function ExternalEnginesSection({
                         )}
 
                         {liveQuota && <QuotaReadout quota={liveQuota} />}
+
+                        {shouldShowEngineMcpSection(
+                          mcpServers,
+                          engine.capabilities,
+                        ) &&
+                          (() => {
+                            const engineMcpState = resolveEngineMcpState(
+                              mcpCatalog,
+                              engine,
+                            );
+                            const selectedNames =
+                              mcpDraftByEngine[engine.id] ??
+                              engineMcpState.defaultServerNames;
+                            const selectedSet = new Set(selectedNames);
+                            const maxBytes = engineMcpState.maxMcpSchemaBytes;
+                            const budget = evaluateMcpBudget(
+                              mcpServers,
+                              selectedNames,
+                              maxBytes,
+                            );
+                            const isMcpOpen =
+                              mcpSectionOpen[engine.id] ?? true;
+                            const isMcpSaving = Boolean(
+                              mcpSavingByEngine[engine.id],
+                            );
+                            const mcpInlineError = mcpErrorByEngine[engine.id];
+                            const barPct =
+                              budget.ratio !== undefined
+                                ? Math.min(100, Math.max(0, budget.ratio * 100))
+                                : 0;
+
+                            return (
+                              <div
+                                className="st-mcp-section"
+                                data-testid={`engine-mcp-section-${engine.id}`}
+                              >
+                                <button
+                                  type="button"
+                                  className="st-hidden-toggle st-mcp-toggle"
+                                  aria-expanded={isMcpOpen}
+                                  data-testid={`engine-mcp-toggle-${engine.id}`}
+                                  onClick={() =>
+                                    setMcpSectionOpen((prev) => ({
+                                      ...prev,
+                                      [engine.id]: !(prev[engine.id] ?? true),
+                                    }))
+                                  }
+                                >
+                                  {isMcpOpen ? (
+                                    <ChevronDown size={12} />
+                                  ) : (
+                                    <ChevronRight size={12} />
+                                  )}
+                                  <span>
+                                    附加 MCP 工具（已选 {budget.selectedCount}/
+                                    {budget.totalCount}）
+                                  </span>
+                                  {isMcpSaving && (
+                                    <span className="st-muted">保存中…</span>
+                                  )}
+                                </button>
+
+                                {isMcpOpen && (
+                                  <div className="st-mcp-body">
+                                    {maxBytes !== undefined && maxBytes > 0 && (
+                                      <div
+                                        className={`st-mcp-budget level-${budget.level}`}
+                                        data-testid={`engine-mcp-budget-${engine.id}`}
+                                        data-budget-level={budget.level}
+                                      >
+                                        <div className="st-mcp-budget-head">
+                                          <span className="st-muted">
+                                            工具 Schema 估算预算
+                                          </span>
+                                          <span className="st-mcp-budget-val mono">
+                                            {formatBytesKb(
+                                              budget.totalEstimatedBytes,
+                                              { approximate: true },
+                                            )}{" "}
+                                            / {formatBytesKb(maxBytes)}
+                                            {budget.hasUnknownSize
+                                              ? " · 含未知大小"
+                                              : ""}
+                                          </span>
+                                        </div>
+                                        <div
+                                          className="st-mcp-budget-track"
+                                          role="progressbar"
+                                          aria-label="MCP 工具体积预算"
+                                          aria-valuemin={0}
+                                          aria-valuemax={maxBytes}
+                                          aria-valuenow={Math.min(
+                                            budget.totalEstimatedBytes,
+                                            maxBytes,
+                                          )}
+                                        >
+                                          <div
+                                            className={`st-mcp-budget-fill level-${budget.level}`}
+                                            style={{ width: `${barPct}%` }}
+                                          />
+                                        </div>
+                                        {budget.level === "exceeded" && (
+                                          <div
+                                            className="st-mcp-budget-alert"
+                                            role="alert"
+                                            data-testid={`engine-mcp-exceeded-${engine.id}`}
+                                          >
+                                            超出{" "}
+                                            {formatBytesKb(budget.overageBytes)}
+                                            ，请取消部分服务（避免 -32602）
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+
+                                    <div className="st-mcp-list">
+                                      {mcpServers.map((server) => {
+                                        const transportSupported =
+                                          isMcpTransportSupportedByEngine(
+                                            server.transport,
+                                            engine.capabilities,
+                                          );
+                                        const hostDisabled =
+                                          server.enabled === false;
+                                        const checked = selectedSet.has(
+                                          server.name,
+                                        );
+                                        const wouldExceed =
+                                          !checked &&
+                                          transportSupported &&
+                                          !hostDisabled &&
+                                          wouldExceedMcpBudget(
+                                            mcpServers,
+                                            selectedNames,
+                                            server.name,
+                                            maxBytes,
+                                          );
+                                        const rowDisabled =
+                                          hostOffline ||
+                                          isMcpSaving ||
+                                          !bridge.setEngineMcpDefaults ||
+                                          (!checked &&
+                                            (!transportSupported ||
+                                              hostDisabled ||
+                                              wouldExceed));
+                                        const sizeText = formatBytesKb(
+                                          server.estimatedSchemaBytes,
+                                          { approximate: true },
+                                        );
+
+                                        return (
+                                          <label
+                                            key={server.name}
+                                            className={`st-mcp-row ${rowDisabled ? "is-disabled" : ""} ${!transportSupported ? "is-unsupported" : ""}`}
+                                            data-testid={`engine-mcp-row-${engine.id}-${server.name}`}
+                                          >
+                                            <span className="st-mcp-row-left">
+                                              <input
+                                                type="checkbox"
+                                                className="st-mcp-checkbox"
+                                                checked={checked}
+                                                disabled={rowDisabled}
+                                                aria-label={`默认附加 MCP 服务 ${server.name}`}
+                                                onChange={(e) =>
+                                                  void handleToggleMcpServer(
+                                                    engine,
+                                                    server.name,
+                                                    selectedNames,
+                                                    e.target.checked,
+                                                  )
+                                                }
+                                              />
+                                              <span className="st-mcp-row-name mono">
+                                                {server.name}
+                                              </span>
+                                              <span className="st-mcp-transport-pill mono">
+                                                {server.transport}
+                                              </span>
+                                              {!transportSupported && (
+                                                <span
+                                                  className="st-mcp-row-reason"
+                                                  data-testid={`engine-mcp-unsupported-${engine.id}-${server.name}`}
+                                                >
+                                                  当前引擎不支持{" "}
+                                                  {server.transport} MCP
+                                                </span>
+                                              )}
+                                              {transportSupported &&
+                                                hostDisabled && (
+                                                  <span
+                                                    className="st-mcp-row-reason"
+                                                    data-testid={`engine-mcp-disabled-${engine.id}-${server.name}`}
+                                                  >
+                                                    已在主机禁用
+                                                  </span>
+                                                )}
+                                              {wouldExceed &&
+                                                maxBytes !== undefined && (
+                                                  <span
+                                                    className="st-mcp-row-warn"
+                                                    data-testid={`engine-mcp-warn-${engine.id}-${server.name}`}
+                                                  >
+                                                    勾选将超出{" "}
+                                                    {formatBytesKb(maxBytes)}
+                                                  </span>
+                                                )}
+                                            </span>
+                                            <span
+                                              className="st-mcp-row-size mono"
+                                              data-testid={`engine-mcp-size-${engine.id}-${server.name}`}
+                                            >
+                                              {sizeText}
+                                            </span>
+                                          </label>
+                                        );
+                                      })}
+                                    </div>
+
+                                    {mcpInlineError && (
+                                      <div
+                                        className="st-error"
+                                        role="alert"
+                                        data-testid={`engine-mcp-error-${engine.id}`}
+                                      >
+                                        {mcpInlineError}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
 
                         <button
                           type="button"

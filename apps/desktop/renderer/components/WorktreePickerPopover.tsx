@@ -1512,6 +1512,36 @@ export function WorktreePickerPopover({
             })()}
           </div>
 
+          {!isDraft &&
+            Array.isArray(session.additionalDirectories) &&
+            session.additionalDirectories.length > 0 && (
+              <>
+                <div className="gp-divider" />
+                <div
+                  className="gp-extra-dirs"
+                  data-testid="worktree-popover-extra-dirs"
+                >
+                  <div className="gp-section-label">
+                    <span>
+                      附加参考目录（只读 · {session.additionalDirectories.length}）
+                    </span>
+                  </div>
+                  <div className="gp-extra-dirs-list">
+                    {session.additionalDirectories.map((dir) => (
+                      <div key={dir} className="gp-extra-dir-row" title={dir}>
+                        <FolderPlus
+                          size={11}
+                          className="gp-extra-dir-icon"
+                          aria-hidden="true"
+                        />
+                        <span className="gp-extra-dir-path mono">{dir}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+
           <div className="gp-footer-strip">
             {effectiveCwd && (
               <button

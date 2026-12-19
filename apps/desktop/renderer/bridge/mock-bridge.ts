@@ -26,6 +26,7 @@ import {
 } from "./mock-helpers";
 import {
   isLikelyManagedWorktreePath,
+  normalizeAdditionalDirectories,
   pathBaseName,
   sameWorkspacePath,
   workspaceGitKey,
@@ -300,6 +301,14 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
           : {}),
       };
       ensureCommandsForSession(state.draftSession);
+      emit();
+    },
+    setDraftAdditionalDirectories(sessionId, dirs) {
+      if (!state.draftSession || state.draftSession.id !== sessionId) return;
+      const primaryCwd = effectiveDraftCwd(state.draftSession) || state.draftSession.cwd;
+      const normalized = normalizeAdditionalDirectories(dirs, primaryCwd);
+      state.draftSession.draftAdditionalDirectories =
+        normalized.length > 0 ? normalized : undefined;
       emit();
     },
     async renameSession(sessionId, title) {
@@ -898,6 +907,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
           isDraft: _dropDraft,
           draftPrefill: _dropPrefill,
           draftGit,
+          draftAdditionalDirectories,
           workspaceId: prevWorkspaceId,
           ...rest
         } = draft;
@@ -1086,8 +1096,15 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
           });
         }
         const isAnyWorktreeMode = isWorktreeMode || isExistingWorktreeMode;
+        const effectiveAdditionalDirs = normalizeAdditionalDirectories(
+          draftAdditionalDirectories,
+          isAnyWorktreeMode ? wtPath : rest.cwd,
+        );
         const materialized: SessionItem = {
           ...rest,
+          ...(effectiveAdditionalDirs.length > 0
+            ? { additionalDirectories: effectiveAdditionalDirs }
+            : {}),
           ...(isAnyWorktreeMode
             ? {
                 project: mainProjectName,

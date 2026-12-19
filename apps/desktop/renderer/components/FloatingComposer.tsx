@@ -21,6 +21,7 @@ import {
   CornerUpRight,
   FileDiff,
   FileText,
+  FolderPlus,
   Image as ImageIcon,
   Paperclip,
   Plus,
@@ -65,6 +66,10 @@ import type { DiffCommentPayload } from "../bridge/types-session";
 import { useKeyboard } from "../keyboard/context";
 import { isMacPlatform } from "../keyboard/registry";
 import { ImageLightbox, type LightboxImage } from "./MediaAttachments";
+import {
+  canAttachAdditionalDirectories,
+  formatDirBasename,
+} from "./mcp-dirs-utils";
 import { EffortPicker, ModelPicker } from "./ModelEffortPicker";
 import { SessionOptionsPopover } from "./SessionOptionsPopover";
 import { SessionTelemetryStrip } from "./SessionTelemetryStrip";
@@ -125,6 +130,10 @@ interface FloatingComposerProps {
   queuedMessages?: readonly QueuedMessageItem[];
   onRemoveQueued?: (itemId: string) => void;
   gitStatus?: WorkspaceGitStatus;
+  canAttachDirectories?: boolean;
+  onAddAdditionalDirectory?: (dirPath: string) => void;
+  onRemoveAdditionalDirectory?: (dirPath: string) => void;
+  onPickAdditionalDirectory?: () => Promise<string | null> | void;
 }
 
 export function AttachmentKindIcon({
@@ -363,6 +372,10 @@ export function FloatingComposer({
   queuedMessages = [],
   onRemoveQueued,
   gitStatus,
+  canAttachDirectories,
+  onAddAdditionalDirectory,
+  onRemoveAdditionalDirectory,
+  onPickAdditionalDirectory,
 }: FloatingComposerProps) {
   const kb = useKeyboard();
   const [draft, setDraft] = useState(
@@ -375,6 +388,8 @@ export function FloatingComposer({
     "attach" | "perm" | "options" | "model" | "effort" | null
   >(null);
   const [confirmFull, setConfirmFull] = useState(false);
+  const [remoteDirInputOpen, setRemoteDirInputOpen] = useState(false);
+  const [remoteDirDraft, setRemoteDirDraft] = useState("");
   const [permPulse, setPermPulse] = useState(false);
   const [previewChipId, setPreviewChipId] = useState<string | null>(null);
   const [pulsingChipId, setPulsingChipId] = useState<string | null>(null);
@@ -488,6 +503,8 @@ export function FloatingComposer({
     setPermPulse(false);
     setCursorPos(null);
     setDismissedTokenKey(null);
+    setRemoteDirInputOpen(false);
+    setRemoteDirDraft("");
     if (session.draftPrefill)
       window.setTimeout(() => taRef.current?.focus(), 0);
   }, [session.id, session.draftPrefill]);
@@ -553,6 +570,7 @@ export function FloatingComposer({
         setOpenPop(null);
         setConfirmFull(false);
         setPreviewChipId(null);
+        setRemoteDirInputOpen(false);
       }
     };
     window.addEventListener("keydown", kd);
@@ -586,6 +604,7 @@ export function FloatingComposer({
       setOpenPop(null);
       setConfirmFull(false);
       setPreviewChipId(null);
+      setRemoteDirInputOpen(false);
       window.setTimeout(() => taRef.current?.focus(), 0);
     };
     window.addEventListener("keydown", onEscapePopover, true);
@@ -598,6 +617,12 @@ export function FloatingComposer({
   const isAcpSession =
     isAcpSessionId(session.id) || isAcpProvider(provider ?? session.provider);
   const canUploadNonImageFile = !(isSubagent && !isAcpSession);
+  const showAttachDirAction =
+    canAttachDirectories ??
+    canAttachAdditionalDirectories(session, session.capabilities, hostOnline);
+  const draftAdditionalDirs = session.isDraft
+    ? (session.draftAdditionalDirectories ?? [])
+    : [];
   const configuredModelsCount = useMemo(
     () => activeModels.filter((m) => m.configured).length,
     [activeModels],
@@ -1212,8 +1237,44 @@ export function FloatingComposer({
             <span>释放以上传图片或文件</span>
           </div>
         )}
-        {(attachments.length > 0 || effectiveDiffCommentsCount > 0) && (
+        {(attachments.length > 0 ||
+          effectiveDiffCommentsCount > 0 ||
+          draftAdditionalDirs.length > 0) && (
           <div className="composer-tray" data-testid="composer-tray">
+            {draftAdditionalDirs.map((dirPath) => {
+              const baseName = formatDirBasename(dirPath);
+              return (
+                <span
+                  key={`dir:${dirPath}`}
+                  className="composer-att-chip composer-dir-chip mono"
+                  data-testid="composer-dir-chip"
+                  title={`附加参考目录：${dirPath}`}
+                >
+                  <span className="composer-dir-chip-main">
+                    <FolderPlus
+                      size={11}
+                      className="composer-att-icon"
+                      aria-hidden="true"
+                    />
+                    <span className="composer-att-label">{baseName}</span>
+                  </span>
+                  {onRemoveAdditionalDirectory && (
+                    <button
+                      type="button"
+                      className="composer-att-remove"
+                      aria-label={`移除参考目录 ${baseName}`}
+                      title={`移除 ${dirPath}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRemoveAdditionalDirectory(dirPath);
+                      }}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </span>
+              );
+            })}
             {attachments.map((att) => {
               if (att.kind === "image") {
                 const imgSrc =
@@ -1780,6 +1841,79 @@ export function FloatingComposer({
                     </span>
                     <span className="kbd mono">@</span>
                   </button>
+                  {showAttachDirAction && (
+                    <>
+                      <button
+                        type="button"
+                        className="popover-item"
+                        data-testid="composer-attach-dir-btn"
+                        onClick={() => {
+                          if (onPickAdditionalDirectory) {
+                            setOpenPop(null);
+                            setRemoteDirInputOpen(false);
+                            void onPickAdditionalDirectory();
+                          } else {
+                            setRemoteDirInputOpen((v) => !v);
+                          }
+                        }}
+                      >
+                        <span className="composer-inline">
+                          <FolderPlus size={13} /> 附加参考目录…
+                        </span>
+                      </button>
+                      {remoteDirInputOpen && (
+                        <div
+                          className="composer-remote-dir-inline"
+                          data-testid="composer-remote-dir-inline"
+                        >
+                          <input
+                            type="text"
+                            className="composer-remote-dir-input mono"
+                            value={remoteDirDraft}
+                            autoFocus
+                            placeholder="输入绝对路径，按 Enter 附加…"
+                            aria-label="附加参考目录绝对路径"
+                            onChange={(e) => setRemoteDirDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (
+                                e.nativeEvent.isComposing ||
+                                e.keyCode === 229
+                              ) {
+                                return;
+                              }
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                const trimmed = remoteDirDraft.trim();
+                                if (trimmed) {
+                                  onAddAdditionalDirectory?.(trimmed);
+                                  setRemoteDirDraft("");
+                                  setRemoteDirInputOpen(false);
+                                  setOpenPop(null);
+                                  taRef.current?.focus();
+                                }
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn-primary composer-remote-dir-confirm"
+                            disabled={!remoteDirDraft.trim()}
+                            onClick={() => {
+                              const trimmed = remoteDirDraft.trim();
+                              if (!trimmed) return;
+                              onAddAdditionalDirectory?.(trimmed);
+                              setRemoteDirDraft("");
+                              setRemoteDirInputOpen(false);
+                              setOpenPop(null);
+                              taRef.current?.focus();
+                            }}
+                          >
+                            附加
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
                   <button
                     type="button"
                     className="popover-item"

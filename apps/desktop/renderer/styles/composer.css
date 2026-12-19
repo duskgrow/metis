@@ -4458,6 +4458,107 @@
   color: var(--metis-text-muted);
 }
 
+/* Additional Reference Directories (FloatingComposer chips & ThreadHeader +N pill) */
+.composer-dir-chip {
+  padding-left: 7px;
+  background: var(--metis-bg-elevated);
+  border-color: var(--metis-border-subtle);
+}
+.composer-dir-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 180px;
+}
+.composer-remote-dir-inline {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 6px 2px;
+}
+.composer-remote-dir-input {
+  flex: 1 1 0%;
+  min-width: 150px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--metis-border-strong);
+  background: var(--metis-bg-canvas);
+  color: var(--metis-text-primary);
+  font-size: 11.5px;
+}
+.composer-remote-dir-input:focus {
+  outline: none;
+  border-color: var(--metis-accent);
+  box-shadow: 0 0 0 2px var(--metis-focus-ring);
+}
+.composer-remote-dir-confirm {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+.thread-extra-dirs-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 19px;
+  padding: 0 5px;
+  margin-left: 4px;
+  border-radius: 5px;
+  border: 1px solid var(--metis-border-subtle);
+  background: var(--metis-bg-surface);
+  color: var(--metis-text-secondary);
+  font-size: 10.5px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+button.thread-extra-dirs-pill {
+  cursor: pointer;
+}
+button.thread-extra-dirs-pill:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+  border-color: var(--metis-border-strong);
+}
+.thread-ws-extra-dirs {
+  padding: 2px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.thread-ws-extra-dirs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 120px;
+  overflow-y: auto;
+  padding: 0 6px 4px;
+}
+.thread-ws-extra-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: var(--metis-bg-canvas);
+  font-size: 11px;
+  color: var(--metis-text-secondary);
+}
+.thread-ws-extra-dir-icon {
+  flex-shrink: 0;
+  color: var(--metis-text-muted);
+}
+.thread-ws-extra-dir-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .plan-strip,
   .plan-strip-bar,
@@ -4465,7 +4566,8 @@
   .elicitation-chip,
   .elicitation-switch,
   .elicitation-switch-thumb,
-  .session-option-seg {
+  .session-option-seg,
+  .thread-extra-dirs-pill {
     transition: none;
   }
   .elicitation-spin,

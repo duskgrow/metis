@@ -161,6 +161,25 @@ import {
   type AcpQuotaTierLike,
   type NormalizeAcpQuotaEventContext,
 } from "./quota-mapper.ts";
+import {
+  EMPTY_HOST_MCP_CATALOG_PROVIDER,
+  createHostMcpCatalogProvider,
+  estimateMcpToolSchemasBytes,
+  normalizeHostMcpTransport,
+  sanitizeHostMcpServerSummary,
+  type DshMcpKeyValueMapOrPairsLike,
+  type DshMcpManagerLike,
+  type DshMcpManagerServerEntryLike,
+  type DshMcpManagerStatusLike,
+  type DshMcpManagerViewLike,
+  type DshMcpManagerVolatileLike,
+  type DshSettingsLike,
+  type DshSettingsNamespaceLike,
+  type DshToolSchemaLike,
+  type DshToolsRegistryLike,
+  type HostMcpCatalogProvider,
+  type HostMcpContextLike,
+} from "./mcp-catalog.ts";
 import { loadOrCreateNodeIdentity } from "./node-identity.js";
 import { startNodeTunnelClient, type NodeTunnelClient } from "./tunnel.js";
 import {
@@ -396,6 +415,25 @@ export {
   type AuthTerminalTimerHandle,
   type StartAuthTerminalOptions,
 };
+export {
+  EMPTY_HOST_MCP_CATALOG_PROVIDER,
+  createHostMcpCatalogProvider,
+  estimateMcpToolSchemasBytes,
+  normalizeHostMcpTransport,
+  sanitizeHostMcpServerSummary,
+  type DshMcpKeyValueMapOrPairsLike,
+  type DshMcpManagerLike,
+  type DshMcpManagerServerEntryLike,
+  type DshMcpManagerStatusLike,
+  type DshMcpManagerViewLike,
+  type DshMcpManagerVolatileLike,
+  type DshSettingsLike,
+  type DshSettingsNamespaceLike,
+  type DshToolSchemaLike,
+  type DshToolsRegistryLike,
+  type HostMcpCatalogProvider,
+  type HostMcpContextLike,
+};
 export { createAuthExchangeHandler } from "./auth-exchange.js";
 export { loadOrCreateNodeIdentity } from "./node-identity.js";
 export {
@@ -627,9 +665,11 @@ export function apply(
   );
 
   const sessionEventBus = new SessionEventBus();
+  const mcpCatalogProvider = createHostMcpCatalogProvider(ctx);
   const acpService = new MetisAcpService({
     configFile: join(metisHome, "acp-engines.json"),
     eventBus: sessionEventBus,
+    mcpCatalogProvider,
   });
   const acpFetchHandler = createAcpFetchHandler(acpService);
 
@@ -711,7 +751,7 @@ export function apply(
       createAcpEngineRuntime(acpService),
       createDshEngineRuntime(ctx, { eventBus: sessionEventBus }),
     ],
-    { eventBus: sessionEventBus },
+    { eventBus: sessionEventBus, mcpCatalogProvider },
   );
   const hostRuntimeFetchHandler = createHostRuntimeFetchHandler(hostRuntime);
   const hostRuntimeRouteDefs: ReadonlyArray<{
@@ -720,6 +760,7 @@ export function apply(
   }> = [
     { path: METIS_RUNTIME_ROUTES.engines, methods: ["GET"] },
     { path: METIS_RUNTIME_ROUTES.quotas, methods: ["GET", "POST"] },
+    { path: METIS_RUNTIME_ROUTES.mcpCatalog, methods: ["GET", "POST"] },
     { path: METIS_RUNTIME_ROUTES.engineAuthStatus, methods: ["GET"] },
     { path: METIS_RUNTIME_ROUTES.engineAuthenticate, methods: ["POST"] },
     { path: METIS_RUNTIME_ROUTES.engineLogout, methods: ["POST"] },

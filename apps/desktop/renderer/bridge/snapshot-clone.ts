@@ -6,7 +6,9 @@ import type {
   HostElicitationFormSchema,
   HostEngineAuthMethod,
   HostEngineAuthStatus,
+  HostEngineMcpBudgetState,
   HostHydrationState,
+  HostMcpCatalogResponse,
   HostNode,
   HostSessionConfigOption,
   MessageItem,
@@ -206,12 +208,33 @@ function cloneEngineAuthStatus(
   };
 }
 
+function cloneMcpCatalogResponse(
+  catalog: HostMcpCatalogResponse,
+): HostMcpCatalogResponse {
+  const engines: Record<string, HostEngineMcpBudgetState> = {};
+  for (const [k, v] of Object.entries(catalog.engines ?? {})) {
+    engines[k] = {
+      ...(v.maxMcpSchemaBytes !== undefined
+        ? { maxMcpSchemaBytes: v.maxMcpSchemaBytes }
+        : {}),
+      defaultServerNames: [...v.defaultServerNames],
+    };
+  }
+  return {
+    servers: (catalog.servers ?? []).map((s) => ({ ...s })),
+    engines,
+  };
+}
+
 function cloneExternalEngineInfo(engine: ExternalEngineInfo): ExternalEngineInfo {
   return {
     ...engine,
     ...(engine.args ? { args: [...engine.args] } : {}),
     ...(engine.tier ? { tier: { ...engine.tier } } : {}),
     ...(engine.capabilities ? { capabilities: { ...engine.capabilities } } : {}),
+    ...(engine.defaultMcpServerNames
+      ? { defaultMcpServerNames: [...engine.defaultMcpServerNames] }
+      : {}),
     ...(engine.authMethods
       ? { authMethods: engine.authMethods.map(cloneAuthMethod) }
       : {}),
@@ -265,6 +288,15 @@ function cloneSessionItem(session: SessionItem): SessionItem {
     ...session,
     telemetry: { ...session.telemetry },
     ...(session.draftGit ? { draftGit: { ...session.draftGit } } : {}),
+    ...(session.additionalDirectories
+      ? { additionalDirectories: [...session.additionalDirectories] }
+      : {}),
+    ...(session.mcpServerNames
+      ? { mcpServerNames: [...session.mcpServerNames] }
+      : {}),
+    ...(session.draftAdditionalDirectories
+      ? { draftAdditionalDirectories: [...session.draftAdditionalDirectories] }
+      : {}),
     ...(session.branchDrift ? { branchDrift: { ...session.branchDrift } } : {}),
     ...(session.subagentTiming
       ? {
@@ -599,6 +631,11 @@ export function cloneDesktopSnapshotShallow(
     externalEnginesByNode[k] = list.map(cloneExternalEngineInfo);
   }
 
+  const mcpCatalogByNode: Record<string, HostMcpCatalogResponse> = {};
+  for (const [k, catalog] of Object.entries(state.mcpCatalogByNode ?? {})) {
+    mcpCatalogByNode[k] = cloneMcpCatalogResponse(catalog);
+  }
+
   const quotaByNodeSource: Record<string, ProviderQuotaSnapshot> = {};
   for (const [k, snap] of Object.entries(state.quotaByNodeSource)) {
     quotaByNodeSource[k] = cloneProviderQuotaSnapshot(snap);
@@ -615,6 +652,7 @@ export function cloneDesktopSnapshotShallow(
     modelCatalogByNode: { ...state.modelCatalogByNode },
     providersByNode: { ...state.providersByNode },
     mcpServersByNode: { ...state.mcpServersByNode },
+    mcpCatalogByNode,
     externalEnginesByNode,
     quotaByNodeSource,
     ...(state.commandsBySessionKey

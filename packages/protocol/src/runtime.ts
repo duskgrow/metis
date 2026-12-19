@@ -14,6 +14,7 @@ export function parseHostPermissionMode(value: unknown): HostPermissionMode | un
 export const METIS_RUNTIME_ROUTES = {
   engines: '/api/metis/runtime/engines',
   quotas: '/api/metis/runtime/quotas',
+  mcpCatalog: '/api/metis/runtime/mcp',
   engineAuthStatus: '/api/metis/runtime/auth/status',
   engineAuthenticate: '/api/metis/runtime/auth/login',
   engineLogout: '/api/metis/runtime/auth/logout',
@@ -220,6 +221,61 @@ export interface HostAuthTerminalResponse {
   readonly authStatus?: HostEngineAuthStatus
 }
 
+// ---------------------------------------------------------------------------
+// Sanitized Host MCP Catalog & Engine Default MCP Attachment Contracts
+// ---------------------------------------------------------------------------
+
+/** Canonical MCP server transport kinds exposed in the sanitized host catalog. */
+export const HOST_MCP_TRANSPORTS = ['stdio', 'http', 'sse'] as const
+
+export type HostMcpTransport = (typeof HOST_MCP_TRANSPORTS)[number]
+
+/** Narrow an arbitrary value to a canonical `HostMcpTransport`. */
+export function parseHostMcpTransport(value: unknown): HostMcpTransport | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return HOST_MCP_TRANSPORTS.find((transport) => transport === normalized)
+}
+
+/**
+ * Sanitized summary of a configured host MCP server.
+ * Security invariant: NEVER includes raw `env`, `headers`, `command`, `args`, `url`,
+ * tokens, or secrets.
+ */
+export interface HostMcpServerSummary {
+  readonly name: string
+  readonly transport: HostMcpTransport
+  readonly enabled?: boolean
+  readonly status?: string
+  readonly toolsCount?: number
+  readonly estimatedSchemaBytes?: number
+  readonly errorMessage?: string
+}
+
+export interface HostEngineMcpBudgetState {
+  readonly maxMcpSchemaBytes?: number
+  readonly defaultServerNames: readonly string[]
+}
+
+export interface HostMcpCatalogResponse {
+  readonly servers: readonly HostMcpServerSummary[]
+  readonly engines: Readonly<Record<string, HostEngineMcpBudgetState>>
+}
+
+export interface HostEngineMcpDefaultsRequest {
+  readonly engineId: string
+  readonly serverNames: readonly string[]
+}
+
+export interface HostEngineMcpDefaultsResponse {
+  readonly ok: boolean
+  readonly engineId: string
+  readonly serverNames: readonly string[]
+  readonly totalEstimatedBytes?: number
+  readonly maxMcpSchemaBytes?: number
+  readonly message?: string
+}
+
 export interface HostRuntimeEngineDescriptor {
   readonly engineId: string
   readonly displayName: string
@@ -227,6 +283,8 @@ export interface HostRuntimeEngineDescriptor {
   readonly available: boolean
   readonly capabilities: HostRuntimeCapabilities
   readonly authStatus?: HostEngineAuthStatus
+  readonly maxMcpSchemaBytes?: number
+  readonly defaultMcpServerNames?: readonly string[]
 }
 
 export interface HostEnginesListResponse {
@@ -367,6 +425,8 @@ export interface HostSessionSummary {
   readonly forkedAtSeq?: number
   readonly forkedAtCursorId?: string
   readonly latestCursorId?: string
+  readonly additionalDirectories?: readonly string[]
+  readonly mcpServerNames?: readonly string[]
   readonly capabilities: HostRuntimeCapabilities
 }
 
@@ -385,6 +445,7 @@ export interface HostCreateSessionRequest {
   readonly model?: string
   readonly reasoningEffort?: string
   readonly additionalDirectories?: readonly string[]
+  readonly mcpServerNames?: readonly string[]
   readonly mcpServers?: readonly unknown[]
   readonly isWorktree?: boolean
   readonly mainRepoRoot?: string

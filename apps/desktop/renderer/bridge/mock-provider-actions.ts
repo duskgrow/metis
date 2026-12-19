@@ -8,6 +8,7 @@ import type {
   ConfigurableProviderInfo,
   DesktopSnapshot,
   HostEngineAuthStatus,
+  HostMcpCatalogResponse,
   ModelCatalogEntry,
   RemoteDirectoryListing,
   RendererBridge,
@@ -19,6 +20,9 @@ export type MockProviderActions = Pick<
   | 'deleteCustomProvider'
   | 'discoverProviderModels'
   | 'browseRemoteDirectory'
+  | 'pickDirectory'
+  | 'getMcpCatalog'
+  | 'setEngineMcpDefaults'
   | 'getEngineAuthStatus'
   | 'authenticateEngine'
   | 'logoutEngine'
@@ -114,6 +118,47 @@ export function createMockProviderActions(
     async browseRemoteDirectory(_nodeId, path) {
       const listing = buildMockListing(path)
       return { ok: true, listing, ...listing }
+    },
+    async pickDirectory(_nodeId, opts) {
+      return { ok: true, path: opts?.defaultPath ?? null }
+    },
+    async getMcpCatalog(nodeId) {
+      const existing: HostMcpCatalogResponse = state.mcpCatalogByNode?.[nodeId] ?? {
+        servers: [],
+        engines: {},
+      }
+      return { ok: true, catalog: existing }
+    },
+    async setEngineMcpDefaults(nodeId, engineId, serverNames) {
+      const canonicalKey = engineId.includes(':') ? engineId : `acp:${engineId}`
+      const deduped = [...new Set(serverNames.map((s) => s.trim()).filter(Boolean))]
+      if (!state.mcpCatalogByNode) state.mcpCatalogByNode = {}
+      const prev = state.mcpCatalogByNode[nodeId] ?? { servers: [], engines: {} }
+      const prevBudget = prev.engines[canonicalKey] ?? prev.engines[engineId]
+      state.mcpCatalogByNode[nodeId] = {
+        servers: prev.servers,
+        engines: {
+          ...prev.engines,
+          [canonicalKey]: {
+            ...(prevBudget?.maxMcpSchemaBytes !== undefined
+              ? { maxMcpSchemaBytes: prevBudget.maxMcpSchemaBytes }
+              : {}),
+            defaultServerNames: deduped,
+          },
+        },
+      }
+      emit()
+      return {
+        ok: true,
+        response: {
+          ok: true,
+          engineId: canonicalKey,
+          serverNames: deduped,
+          ...(prevBudget?.maxMcpSchemaBytes !== undefined
+            ? { maxMcpSchemaBytes: prevBudget.maxMcpSchemaBytes }
+            : {}),
+        },
+      }
     },
     async getEngineAuthStatus(nodeId, engineId) {
       const driverId = engineId.replace(/^acp:/u, '').trim()

@@ -26,6 +26,9 @@ export interface SessionRuntimeCapabilities {
   readonly canPin: boolean;
   readonly supportsTurnDiff: boolean;
   readonly supportsCompact?: boolean;
+  readonly supportsAdditionalDirectories?: boolean;
+  readonly supportsStdioMcp?: boolean;
+  readonly supportsHttpMcp?: boolean;
 }
 
 export interface SessionRuntimeArchiveResult {
@@ -142,6 +145,9 @@ export const DSH_CAPABILITIES: SessionRuntimeCapabilities = {
   canPin: true,
   supportsTurnDiff: true,
   supportsCompact: true,
+  supportsAdditionalDirectories: false,
+  supportsStdioMcp: false,
+  supportsHttpMcp: false,
 };
 
 export const ACP_CAPABILITIES: SessionRuntimeCapabilities = {
@@ -156,6 +162,9 @@ export const ACP_CAPABILITIES: SessionRuntimeCapabilities = {
   canPin: false,
   supportsTurnDiff: false,
   supportsCompact: false,
+  supportsAdditionalDirectories: false,
+  supportsStdioMcp: false,
+  supportsHttpMcp: false,
 };
 
 function extractAcpEngineDriverId(session: SessionItem): string | undefined {
@@ -197,6 +206,10 @@ export function resolveSessionRuntimeCapabilities(
   const sessCaps = session.capabilities;
 
   if (!isAcp) {
+    const dshRuntimeEngine = runtimeEngines?.find(
+      (e) => e.engineId === "dsh" || e.protocol === "dsh",
+    );
+    const dshRtCaps = dshRuntimeEngine?.capabilities;
     return {
       canFork: sessCaps?.supportsFork ?? DSH_CAPABILITIES.canFork,
       canCursorFork:
@@ -212,6 +225,21 @@ export function resolveSessionRuntimeCapabilities(
         sessCaps?.supportsTurnDiff ?? DSH_CAPABILITIES.supportsTurnDiff,
       supportsCompact:
         sessCaps?.supportsCompact ?? DSH_CAPABILITIES.supportsCompact,
+      supportsAdditionalDirectories: Boolean(
+        sessCaps?.supportsAdditionalDirectories ??
+          dshRtCaps?.supportsAdditionalDirectories ??
+          DSH_CAPABILITIES.supportsAdditionalDirectories,
+      ),
+      supportsStdioMcp: Boolean(
+        sessCaps?.supportsStdioMcp ??
+          dshRtCaps?.supportsStdioMcp ??
+          DSH_CAPABILITIES.supportsStdioMcp,
+      ),
+      supportsHttpMcp: Boolean(
+        sessCaps?.supportsHttpMcp ??
+          dshRtCaps?.supportsHttpMcp ??
+          DSH_CAPABILITIES.supportsHttpMcp,
+      ),
     };
   }
 
@@ -283,6 +311,24 @@ export function resolveSessionRuntimeCapabilities(
       sessCaps?.supportsCompact ??
         rtCaps?.supportsCompact ??
         ACP_CAPABILITIES.supportsCompact,
+    ),
+    supportsAdditionalDirectories: Boolean(
+      sessCaps?.supportsAdditionalDirectories ??
+        rtCaps?.supportsAdditionalDirectories ??
+        extCaps?.supportsAdditionalDirectories ??
+        ACP_CAPABILITIES.supportsAdditionalDirectories,
+    ),
+    supportsStdioMcp: Boolean(
+      sessCaps?.supportsStdioMcp ??
+        rtCaps?.supportsStdioMcp ??
+        extCaps?.supportsStdioMcp ??
+        ACP_CAPABILITIES.supportsStdioMcp,
+    ),
+    supportsHttpMcp: Boolean(
+      sessCaps?.supportsHttpMcp ??
+        rtCaps?.supportsHttpMcp ??
+        extCaps?.supportsHttpMcp ??
+        ACP_CAPABILITIES.supportsHttpMcp,
     ),
   };
 }

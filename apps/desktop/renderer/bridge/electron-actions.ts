@@ -36,6 +36,7 @@ import {
   type ScopedErrorScope,
 } from "./scoped-error-store";
 import {
+  emitInfoToast,
   isDraftSessionId,
   pruneWorktreeFromCache,
   purgeHostWorktreesFromCache,
@@ -47,6 +48,7 @@ import {
 } from "./snapshot-utils";
 import {
   createDefaultSessionRuntimeRegistry,
+  resolveSessionRuntimeCapabilities,
   type SessionRuntimeRegistry,
 } from "./session-runtime";
 import {
@@ -578,6 +580,9 @@ export type ElectronExtraActions = Pick<
   | "deleteCustomProvider"
   | "discoverProviderModels"
   | "browseRemoteDirectory"
+  | "pickDirectory"
+  | "getMcpCatalog"
+  | "setEngineMcpDefaults"
   | "listExternalEngines"
   | "connectExternalEngine"
   | "disconnectExternalEngine"
@@ -2045,6 +2050,20 @@ export function createElectronExtraActions(
         state.draftSession.model = model;
         if (reasoningEffort) state.draftSession.effort = reasoningEffort;
         else if (modelChanged) state.draftSession.effort = undefined;
+        if (
+          state.draftSession.draftAdditionalDirectories &&
+          state.draftSession.draftAdditionalDirectories.length > 0
+        ) {
+          const nextCaps = resolveSessionRuntimeCapabilities(
+            state.draftSession,
+            state.externalEnginesByNode?.[nodeId],
+            state.runtimeEnginesByNode?.[nodeId],
+          );
+          if (nextCaps.supportsAdditionalDirectories !== true) {
+            state.draftSession.draftAdditionalDirectories = undefined;
+            emitInfoToast("当前引擎不支持附加参考目录，已自动清空");
+          }
+        }
         if (reasoningEffort) {
           state.effortByModel[`${provider}/${model}`] = reasoningEffort;
           void safeInvoke(() =>

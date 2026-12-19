@@ -848,11 +848,148 @@
 .st-auth-terminal-banner.error {
   color: var(--metis-status-danger);
 }
+
+/* Engine Default MCP Checklist & Budget Meter */
+.st-mcp-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--metis-bg-canvas);
+  border: 1px solid var(--metis-border-hairline);
+}
+.st-mcp-toggle {
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 2px 0;
+}
+.st-mcp-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.st-mcp-budget {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.st-mcp-budget-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+.st-mcp-budget-val {
+  font-variant-numeric: tabular-nums;
+  color: var(--metis-text-secondary);
+}
+.st-mcp-budget.level-warning .st-mcp-budget-val {
+  color: var(--metis-status-degraded);
+}
+.st-mcp-budget.level-exceeded .st-mcp-budget-val {
+  color: var(--metis-status-danger);
+}
+.st-mcp-budget-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--metis-border-subtle);
+  overflow: hidden;
+}
+.st-mcp-budget-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--metis-text-secondary);
+  transition: width 140ms ease, background-color 140ms ease;
+}
+.st-mcp-budget-fill.level-warning {
+  background: var(--metis-status-degraded);
+}
+.st-mcp-budget-fill.level-exceeded {
+  background: var(--metis-status-danger);
+}
+.st-mcp-budget-alert {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--metis-status-danger);
+}
+.st-mcp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.st-mcp-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: var(--metis-bg-surface);
+  border: 1px solid var(--metis-border-hairline);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 100ms ease, border-color 100ms ease;
+}
+.st-mcp-row:hover:not(.is-disabled) {
+  background: var(--metis-bg-hover);
+  border-color: var(--metis-border-subtle);
+}
+.st-mcp-row.is-disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+.st-mcp-row-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.st-mcp-checkbox {
+  margin: 0;
+  accent-color: var(--metis-accent);
+  cursor: inherit;
+}
+.st-mcp-row-name {
+  font-size: 11.5px;
+  color: var(--metis-text-primary);
+}
+.st-mcp-transport-pill {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--metis-text-secondary);
+  background: var(--metis-bg-hover);
+  border: 1px solid var(--metis-border-hairline);
+}
+.st-mcp-row-reason {
+  font-size: 11px;
+  color: var(--metis-text-muted);
+}
+.st-mcp-row-warn {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--metis-status-degraded);
+  background: color-mix(in oklch, var(--metis-status-degraded) 14%, transparent);
+}
+.st-mcp-row-size {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--metis-text-muted);
+}
 @media (prefers-reduced-motion: reduce) {
   .st-ghost-btn,
   .st-input,
   .st-select,
-  .st-auth-url-btn {
+  .st-auth-url-btn,
+  .st-mcp-budget-fill,
+  .st-mcp-row {
     transition: none;
   }
 }

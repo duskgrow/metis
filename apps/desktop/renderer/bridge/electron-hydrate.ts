@@ -1,4 +1,7 @@
-import type { HostSessionSummary } from "@metis/protocol/runtime";
+import type {
+  HostMcpCatalogResponse,
+  HostSessionSummary,
+} from "@metis/protocol/runtime";
 import {
   buildWorkspaceEntries,
   bumpDiffRevision,
@@ -120,6 +123,7 @@ export function buildInitialLiveSnapshot(): DesktopSnapshot {
     modelCatalogByNode: {},
     providersByNode: {},
     mcpServersByNode: {},
+    mcpCatalogByNode: {},
     externalEnginesByNode: {},
     quotaByNodeSource: {},
     activeProvider: undefined,
@@ -489,6 +493,14 @@ export function mergeNodeSessions(
       s.configOptions !== undefined ? s.configOptions : prev.configOptions;
     const nextCapabilities =
       s.capabilities !== undefined ? s.capabilities : prev.capabilities;
+    const nextAdditionalDirectories =
+      s.additionalDirectories !== undefined
+        ? [...s.additionalDirectories]
+        : prev.additionalDirectories;
+    const nextMcpServerNames =
+      s.mcpServerNames !== undefined
+        ? [...s.mcpServerNames]
+        : prev.mcpServerNames;
     return {
       ...s,
       project: wt.project,
@@ -568,6 +580,12 @@ export function mergeNodeSessions(
         : {}),
       ...(nextCapabilities !== undefined
         ? { capabilities: { ...nextCapabilities } }
+        : {}),
+      ...(nextAdditionalDirectories !== undefined
+        ? { additionalDirectories: [...nextAdditionalDirectories] }
+        : {}),
+      ...(nextMcpServerNames !== undefined
+        ? { mcpServerNames: [...nextMcpServerNames] }
         : {}),
       provider: s.provider ?? prev.provider,
       model: s.model ?? prev.model,
@@ -684,6 +702,25 @@ export async function hydrateNodeModelsAndSettings(
     nodeId,
     acpEnginesRes,
   );
+  const hydratedCatalog: HostMcpCatalogResponse | undefined =
+    state.mcpCatalogByNode?.[nodeId];
+  if (hydratedCatalog && state.externalEnginesByNode?.[nodeId]) {
+    state.externalEnginesByNode[nodeId] = state.externalEnginesByNode[
+      nodeId
+    ]!.map((engine) => {
+      const budgetState =
+        hydratedCatalog.engines[`acp:${engine.id}`] ??
+        hydratedCatalog.engines[engine.id];
+      if (!budgetState) return engine;
+      return {
+        ...engine,
+        ...(budgetState.maxMcpSchemaBytes !== undefined
+          ? { maxMcpSchemaBytes: budgetState.maxMcpSchemaBytes }
+          : {}),
+        defaultMcpServerNames: [...budgetState.defaultServerNames],
+      };
+    });
+  }
   const hydration = ensureHostHydration(state, nodeId);
 
   if (modelsRes?.ok && modelsRes.data !== undefined) {
@@ -1148,6 +1185,12 @@ export function normalizeHostSessionSummaries(
       ...(summary.capabilities
         ? { capabilities: { ...summary.capabilities } }
         : {}),
+      ...(summary.additionalDirectories && summary.additionalDirectories.length > 0
+        ? { additionalDirectories: [...summary.additionalDirectories] }
+        : {}),
+      ...(summary.mcpServerNames && summary.mcpServerNames.length > 0
+        ? { mcpServerNames: [...summary.mcpServerNames] }
+        : {}),
       telemetry,
     };
 
@@ -1472,18 +1515,32 @@ export async function hydrateNodeTier2(
   }
 
   const hasAcpEnginesList = typeof api.acp?.enginesList === "function";
-  const [mcpRes, cfgProvRes, settingsRes, acpEnginesRes, runtimeEnginesRes] =
-    await Promise.all([
-      safeInvoke(() => api.mcp?.status({ nodeId })),
-      safeInvoke(() => api.models?.listConfigurable({ nodeId })),
-      safeInvoke(() => api.settings?.describe({ nodeId })),
-      hasAcpEnginesList
-        ? safeInvoke(() => api.acp?.enginesList({ nodeId, probe: false }))
-        : Promise.resolve(undefined),
-      !hasAcpEnginesList && typeof api.runtime?.engines === "function"
-        ? safeInvoke(() => api.runtime?.engines({ nodeId }))
-        : Promise.resolve(undefined),
-    ]);
+  const [
+    mcpRes,
+    cfgProvRes,
+    settingsRes,
+    acpEnginesRes,
+    runtimeEnginesRes,
+    mcpCatalogRes,
+  ] = await Promise.all([
+    safeInvoke(() => api.mcp?.status({ nodeId })),
+    safeInvoke(() => api.models?.listConfigurable({ nodeId })),
+    safeInvoke(() => api.settings?.describe({ nodeId })),
+    hasAcpEnginesList
+      ? safeInvoke(() => api.acp?.enginesList({ nodeId, probe: false }))
+      : Promise.resolve(undefined),
+    !hasAcpEnginesList && typeof api.runtime?.engines === "function"
+      ? safeInvoke(() => api.runtime?.engines({ nodeId }))
+      : Promise.resolve(undefined),
+    typeof api.runtime?.mcpCatalog === "function"
+      ? safeInvoke(() => api.runtime?.mcpCatalog?.({ nodeId }))
+      : Promise.resolve(undefined),
+  ]);
+
+  if (mcpCatalogRes?.ok && mcpCatalogRes.data) {
+    if (!state.mcpCatalogByNode) state.mcpCatalogByNode = {};
+    state.mcpCatalogByNode[nodeId] = mcpCatalogRes.data;
+  }
 
   if (
     runtimeEnginesRes?.ok &&
@@ -1508,6 +1565,25 @@ export async function hydrateNodeTier2(
     nodeId,
     acpEnginesRes,
   );
+  const hydratedCatalog: HostMcpCatalogResponse | undefined =
+    state.mcpCatalogByNode?.[nodeId];
+  if (hydratedCatalog && state.externalEnginesByNode?.[nodeId]) {
+    state.externalEnginesByNode[nodeId] = state.externalEnginesByNode[
+      nodeId
+    ]!.map((engine) => {
+      const budgetState =
+        hydratedCatalog.engines[`acp:${engine.id}`] ??
+        hydratedCatalog.engines[engine.id];
+      if (!budgetState) return engine;
+      return {
+        ...engine,
+        ...(budgetState.maxMcpSchemaBytes !== undefined
+          ? { maxMcpSchemaBytes: budgetState.maxMcpSchemaBytes }
+          : {}),
+        defaultMcpServerNames: [...budgetState.defaultServerNames],
+      };
+    });
+  }
   if (acpEnginesRes?.ok) {
     state.modelCatalogByNode[nodeId] = mergeNodeModelCatalog(
       state.modelCatalogByNode[nodeId],

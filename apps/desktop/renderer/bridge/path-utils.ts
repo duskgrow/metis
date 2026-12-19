@@ -41,6 +41,33 @@ export function pathBaseName(raw?: string | null): string {
   return parts[parts.length - 1] ?? norm;
 }
 
+/**
+ * Normalize an `additionalDirectories` list: trim whitespace, drop empty entries,
+ * deduplicate by normalized workspace path key, and exclude any exact match with
+ * `primaryCwd`.
+ */
+export function normalizeAdditionalDirectories(
+  dirs: readonly string[] | undefined | null,
+  primaryCwd?: string | null,
+): string[] {
+  if (!Array.isArray(dirs) || dirs.length === 0) return [];
+  const primaryKey = primaryCwd ? workspacePathKey(primaryCwd) : "";
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of dirs) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = workspacePathKey(trimmed);
+    if (!key) continue;
+    if (primaryKey && key === primaryKey) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 export function workspaceGitKey(hostId: string, cwd: string): string {
   return `${hostId}::${workspacePathKey(cwd)}`;
 }

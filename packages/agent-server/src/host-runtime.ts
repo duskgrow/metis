@@ -24,7 +24,12 @@ import {
   type HostEngineCapabilities,
   type HostEngineLogoutRequest,
   type HostEngineLogoutResponse,
+  type HostEngineMcpBudgetState,
+  type HostEngineMcpDefaultsRequest,
+  type HostEngineMcpDefaultsResponse,
   type HostEnginesListResponse,
+  type HostMcpCatalogResponse,
+  type HostMcpServerSummary,
   type HostPendingPermissionSummary,
   type HostPendingQuestion,
   type HostPermissionDecision,
@@ -108,6 +113,10 @@ import {
   computeSessionMetaVersion,
 } from './session-event-bus.ts'
 import { MAX_AUTH_TERMINAL_INPUT_CHARS } from './auth-terminal-manager.ts'
+import {
+  sanitizeHostMcpServerSummary,
+  type HostMcpCatalogProvider,
+} from './mcp-catalog.ts'
 
 export type HostRuntimeErrorCode =
   | 'BAD_REQUEST'
@@ -188,6 +197,8 @@ export interface HostEngineRuntime {
   listCachedQuotas?(): readonly ProviderQuotaSnapshot[]
   getQuotaRevision?(): number
   refreshQuotas?(req?: HostQuotaRefreshRequest): Promise<HostQuotasResponse>
+  getMcpCatalog?(): Promise<HostMcpCatalogResponse>
+  setEngineMcpDefaults?(req: HostEngineMcpDefaultsRequest): Promise<HostEngineMcpDefaultsResponse>
   getEngineAuthStatus?(query: HostEngineAuthStatusQuery): Promise<HostEngineAuthStatusResponse>
   authenticateEngine?(req: HostEngineAuthenticateRequest): Promise<HostEngineAuthenticateResponse>
   logoutEngine?(req: HostEngineLogoutRequest): Promise<HostEngineLogoutResponse>
@@ -603,6 +614,8 @@ export interface AcpEngineSummaryLike {
   readonly status: string
   readonly capabilities?: AcpCapabilitiesLike
   readonly authStatus?: HostEngineAuthStatus
+  readonly maxMcpSchemaBytes?: number
+  readonly defaultMcpServerNames?: readonly string[]
 }
 
 export interface AcpConfigOptionChoiceLike {
@@ -754,6 +767,8 @@ export interface AcpSessionViewLike {
   readonly forkedAtSeq?: number
   readonly forkedAtCursorId?: string
   readonly latestCursorId?: string
+  readonly additionalDirectories?: readonly string[]
+  readonly mcpServerNames?: readonly string[]
 }
 
 export interface AcpSessionEventsResultLike {
@@ -810,6 +825,11 @@ export interface AcpEngineServiceLike {
   listCachedQuotas?(): readonly ProviderQuotaSnapshot[]
   getQuotaRevision?(): number
   refreshQuotas?(req?: HostQuotaRefreshRequest): Promise<HostQuotasResponse>
+  getMcpCatalog?(): Promise<HostMcpCatalogResponse>
+  setEngineMcpDefaults?(
+    engineId: string,
+    serverNames: readonly string[],
+  ): Promise<HostEngineMcpDefaultsResponse>
   getEngineAuthStatus?(
     driverId: string,
     opts?: { readonly refresh?: boolean },
@@ -832,6 +852,7 @@ export interface AcpEngineServiceLike {
     readonly driverId: string
     readonly cwd: string
     readonly additionalDirectories?: readonly string[]
+    readonly mcpServerNames?: readonly string[]
     readonly mcpServers?: readonly AcpMcpServerSpecLike[]
     readonly title?: string
     readonly isWorktree?: boolean
@@ -3677,6 +3698,12 @@ export function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessio
       : {}),
     ...(session.forkedAtCursorId ? { forkedAtCursorId: session.forkedAtCursorId } : {}),
     ...(session.latestCursorId ? { latestCursorId: session.latestCursorId } : {}),
+    ...(session.additionalDirectories && session.additionalDirectories.length > 0
+      ? { additionalDirectories: [...session.additionalDirectories] }
+      : {}),
+    ...(session.mcpServerNames && session.mcpServerNames.length > 0
+      ? { mcpServerNames: [...session.mcpServerNames] }
+      : {}),
     capabilities: toAcpHostRuntimeCapabilities(session.capabilities),
   }
 }
@@ -3802,8 +3829,30 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
           available: Boolean(engine.enabled && engine.status === 'ready'),
           capabilities: toAcpHostRuntimeCapabilities(engine.capabilities),
           ...(engine.authStatus ? { authStatus: engine.authStatus } : {}),
+          ...(engine.maxMcpSchemaBytes !== undefined
+            ? { maxMcpSchemaBytes: engine.maxMcpSchemaBytes }
+            : {}),
+          ...(engine.defaultMcpServerNames !== undefined
+            ? { defaultMcpServerNames: [...engine.defaultMcpServerNames] }
+            : {}),
         }),
       )
+    },
+
+    async getMcpCatalog(): Promise<HostMcpCatalogResponse> {
+      if (typeof acpService.getMcpCatalog !== 'function') {
+        return { servers: [], engines: {} }
+      }
+      return acpService.getMcpCatalog()
+    },
+
+    async setEngineMcpDefaults(
+      req: HostEngineMcpDefaultsRequest,
+    ): Promise<HostEngineMcpDefaultsResponse> {
+      if (typeof acpService.setEngineMcpDefaults !== 'function') {
+        throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP MCP 默认配置服务不可用')
+      }
+      return acpService.setEngineMcpDefaults(req.engineId, req.serverNames)
     },
 
     async getEngineAuthStatus(
@@ -3925,6 +3974,11 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
             .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
             .map((d) => d.trim())
         : undefined
+      const mcpServerNames = Array.isArray(req.mcpServerNames)
+        ? req.mcpServerNames
+            .filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+            .map((n) => n.trim())
+        : undefined
       const mcpServers = parseAcpMcpServerSpecs(req.mcpServers)
       const title = optStr(req.title)
       const mainRepoRoot = optStr(req.mainRepoRoot)
@@ -3936,6 +3990,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
         ...(additionalDirectories && additionalDirectories.length > 0
           ? { additionalDirectories }
           : {}),
+        ...(mcpServerNames !== undefined ? { mcpServerNames } : {}),
         ...(mcpServers ? { mcpServers } : {}),
         ...(title ? { title } : {}),
         ...(typeof req.isWorktree === 'boolean' ? { isWorktree: req.isWorktree } : {}),
@@ -4421,12 +4476,15 @@ export interface MetisHostRuntimeOptions {
   readonly eventBus?: SessionEventBus
   /** Coalesce micro-batch window in ms for long-poll wakeup (default: `40`). */
   readonly coalesceMs?: number
+  /** Optional host-local MCP catalog provider for sanitized catalog listing. */
+  readonly mcpCatalogProvider?: HostMcpCatalogProvider
 }
 
 export class MetisHostRuntime {
   private readonly runtimes: HostEngineRuntime[]
   private readonly explicitEventBus?: SessionEventBus
   private readonly coalesceMs: number
+  private readonly mcpCatalogProvider?: HostMcpCatalogProvider
 
   constructor(
     runtimes: readonly HostEngineRuntime[] = [],
@@ -4440,6 +4498,7 @@ export class MetisHostRuntime {
       options.coalesceMs >= 0
         ? Math.floor(options.coalesceMs)
         : DEFAULT_SESSION_EVENT_COALESCE_MS
+    this.mcpCatalogProvider = options.mcpCatalogProvider
   }
 
   getEventBus(): SessionEventBus | undefined {
@@ -4646,6 +4705,63 @@ export class MetisHostRuntime {
     )
 
     return this.getQuotas()
+  }
+
+  async getMcpCatalog(): Promise<HostMcpCatalogResponse> {
+    const serverMap = new Map<string, HostMcpServerSummary>()
+    const engines: Record<string, HostEngineMcpBudgetState> = {}
+
+    if (this.mcpCatalogProvider) {
+      const hostServers = await this.mcpCatalogProvider.listSanitizedServers()
+      for (const raw of hostServers) {
+        const sanitized = sanitizeHostMcpServerSummary(raw)
+        if (sanitized.name && !serverMap.has(sanitized.name)) {
+          serverMap.set(sanitized.name, sanitized)
+        }
+      }
+    }
+
+    const runtimeCatalogs = await Promise.all(
+      this.runtimes
+        .filter((runtime) => typeof runtime.getMcpCatalog === 'function')
+        .map((runtime) => runtime.getMcpCatalog!()),
+    )
+
+    for (const catalog of runtimeCatalogs) {
+      for (const raw of catalog.servers) {
+        const sanitized = sanitizeHostMcpServerSummary(raw)
+        if (sanitized.name && !serverMap.has(sanitized.name)) {
+          serverMap.set(sanitized.name, sanitized)
+        }
+      }
+      for (const [engineId, state] of Object.entries(catalog.engines)) {
+        engines[engineId] = {
+          ...(state.maxMcpSchemaBytes !== undefined
+            ? { maxMcpSchemaBytes: state.maxMcpSchemaBytes }
+            : {}),
+          defaultServerNames: [...state.defaultServerNames],
+        }
+      }
+    }
+
+    return {
+      servers: [...serverMap.values()],
+      engines,
+    }
+  }
+
+  async setEngineMcpDefaults(
+    req: HostEngineMcpDefaultsRequest,
+  ): Promise<HostEngineMcpDefaultsResponse> {
+    const runtime = this.resolveRuntimeForEngine(req.engineId)
+    if (typeof runtime.setEngineMcpDefaults !== 'function') {
+      throw new HostRuntimeError(
+        400,
+        'UNSUPPORTED_OPERATION',
+        `引擎 ${req.engineId} 不支持默认 MCP 配置`,
+      )
+    }
+    return runtime.setEngineMcpDefaults(req)
   }
 
   async listSessions(): Promise<HostSessionsListResponse> {
@@ -5417,6 +5533,44 @@ export function createHostRuntimeFetchHandler(
         return jsonResponse(result)
       }
 
+      if (pathname === METIS_RUNTIME_ROUTES.mcpCatalog && method === 'GET') {
+        const result = await hostRuntime.getMcpCatalog()
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.mcpCatalog && method === 'POST') {
+        const body = await readJsonObject(request)
+        const engineId = optStr(body.engineId)
+        if (!engineId) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Missing required field: engineId',
+            },
+            400,
+          )
+        }
+        if (
+          !Array.isArray(body.serverNames) ||
+          body.serverNames.some((name) => typeof name !== 'string')
+        ) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Missing or invalid field: serverNames (must be an array of strings)',
+            },
+            400,
+          )
+        }
+        const serverNames = body.serverNames
+          .map((name) => name.trim())
+          .filter((name) => name.length > 0)
+        const result = await hostRuntime.setEngineMcpDefaults({ engineId, serverNames })
+        return jsonResponse(result)
+      }
+
       if (pathname === METIS_RUNTIME_ROUTES.engineAuthStatus && method === 'GET') {
         const engineId = optStr(url.searchParams.get('engineId'))
         if (!engineId) {
@@ -5601,10 +5755,27 @@ export function createHostRuntimeFetchHandler(
         const title = optStr(body.title)
         const model = optStr(body.model)
         const reasoningEffort = optStr(body.reasoningEffort)
+        if (
+          body.mcpServerNames !== undefined &&
+          (!Array.isArray(body.mcpServerNames) ||
+            body.mcpServerNames.some((name) => typeof name !== 'string'))
+        ) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Invalid mcpServerNames: must be an array of strings',
+            },
+            400,
+          )
+        }
         const additionalDirectories = Array.isArray(body.additionalDirectories)
           ? body.additionalDirectories
               .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
               .map((d) => d.trim())
+          : undefined
+        const mcpServerNames = Array.isArray(body.mcpServerNames)
+          ? body.mcpServerNames.map((n) => n.trim()).filter((n) => n.length > 0)
           : undefined
         const mcpServers = Array.isArray(body.mcpServers) ? body.mcpServers : undefined
         const isWorktree = typeof body.isWorktree === 'boolean' ? body.isWorktree : undefined
@@ -5624,6 +5795,7 @@ export function createHostRuntimeFetchHandler(
           ...(additionalDirectories && additionalDirectories.length > 0
             ? { additionalDirectories }
             : {}),
+          ...(mcpServerNames !== undefined ? { mcpServerNames } : {}),
           ...(mcpServers && mcpServers.length > 0 ? { mcpServers } : {}),
           ...(isWorktree !== undefined ? { isWorktree } : {}),
           ...(mainRepoRoot ? { mainRepoRoot } : {}),

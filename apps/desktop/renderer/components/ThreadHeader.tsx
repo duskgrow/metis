@@ -411,6 +411,22 @@ export function ThreadHeader({
 
   const cwdPath = session.cwd?.trim() ?? "";
   const hasPath = cwdPath.length > 0;
+  const attachedAdditionalDirs = useMemo(
+    () =>
+      !isDraft &&
+      Array.isArray(session.additionalDirectories) &&
+      session.additionalDirectories.length > 0
+        ? session.additionalDirectories
+        : [],
+    [isDraft, session.additionalDirectories],
+  );
+  const extraDirsTooltip = useMemo(
+    () =>
+      attachedAdditionalDirs.length > 0
+        ? `附加参考目录 (${attachedAdditionalDirs.length})：\n${attachedAdditionalDirs.join("\n")}`
+        : undefined,
+    [attachedAdditionalDirs],
+  );
   const canOpenDir = Boolean(!session.isRemote && hasPath);
   const workspaceHostBadge = session.isRemote
     ? session.hostName || "远程"
@@ -1165,6 +1181,15 @@ export function ThreadHeader({
                 <span className="thread-ws-branch mono">{branchName}</span>
               </>
             )}
+            {attachedAdditionalDirs.length > 0 && (
+              <span
+                className="thread-extra-dirs-pill mono"
+                data-testid="thread-extra-dirs-pill"
+                title={extraDirsTooltip}
+              >
+                +{attachedAdditionalDirs.length}
+              </span>
+            )}
           </span>
         ) : isGitRepo ? (
           <div className="thread-git-cluster">
@@ -1200,6 +1225,19 @@ export function ThreadHeader({
                 )}
                 <ChevronDown size={11} className="thread-ws-chevron" />
               </button>
+
+              {attachedAdditionalDirs.length > 0 && (
+                <button
+                  type="button"
+                  className="thread-extra-dirs-pill mono"
+                  data-testid="thread-extra-dirs-pill"
+                  aria-label={`附加参考目录 ${attachedAdditionalDirs.length} 个`}
+                  title={extraDirsTooltip}
+                  onClick={() => toggleHeaderPicker("worktree")}
+                >
+                  +{attachedAdditionalDirs.length}
+                </button>
+              )}
 
               {openPicker === "worktree" && (
                 <WorktreePickerPopover
@@ -1312,6 +1350,21 @@ export function ThreadHeader({
               <span className="thread-ws-project">{mainProjectName}</span>
               <ChevronDown size={11} className="thread-ws-chevron" />
             </button>
+
+            {attachedAdditionalDirs.length > 0 && (
+              <button
+                type="button"
+                className="thread-extra-dirs-pill mono"
+                data-testid="thread-extra-dirs-pill"
+                aria-label={`附加参考目录 ${attachedAdditionalDirs.length} 个`}
+                title={extraDirsTooltip}
+                onClick={() =>
+                  setOpenPicker((v) => (v === "plain-ws" ? null : "plain-ws"))
+                }
+              >
+                +{attachedAdditionalDirs.length}
+              </button>
+            )}
 
             {openPicker === "plain-ws" && (
               <div
@@ -1444,6 +1497,38 @@ export function ThreadHeader({
                         </span>
                       </button>
                     )}
+                  </>
+                )}
+
+                {attachedAdditionalDirs.length > 0 && (
+                  <>
+                    <div className="popover-sep" />
+                    <div
+                      className="thread-ws-extra-dirs"
+                      data-testid="plain-ws-popover-extra-dirs"
+                    >
+                      <div className="popover-label">
+                        附加参考目录（只读 · {attachedAdditionalDirs.length}）
+                      </div>
+                      <div className="thread-ws-extra-dirs-list">
+                        {attachedAdditionalDirs.map((dir) => (
+                          <div
+                            key={dir}
+                            className="thread-ws-extra-dir-row"
+                            title={dir}
+                          >
+                            <FolderPlus
+                              size={11}
+                              className="thread-ws-extra-dir-icon"
+                              aria-hidden="true"
+                            />
+                            <span className="thread-ws-extra-dir-path mono">
+                              {dir}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
                   </>
                 )}
 

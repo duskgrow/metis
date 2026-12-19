@@ -4,6 +4,7 @@ import {
   HOST_AUTH_TERMINAL_STATES,
   HOST_ENGINE_AUTH_STATES,
   HOST_ENGINE_PROTOCOLS,
+  HOST_MCP_TRANSPORTS,
   HOST_PERMISSION_MODES,
   METIS_RUNTIME_ROUTES,
   buildAuthTerminalCancelPath,
@@ -16,6 +17,7 @@ import {
   parseHostAuthTerminalState,
   parseHostEngineAuthState,
   parseHostEngineProtocol,
+  parseHostMcpTransport,
   parseHostPermissionDecision,
   parseHostPermissionMode,
   parseSlashCommandLine,
@@ -52,10 +54,13 @@ describe('client-core runtime re-exports', () => {
     ])
     assert.deepEqual(HOST_AUTH_TERMINAL_STATES, ['running', 'exited', 'cancelled', 'failed'])
     assert.equal(METIS_RUNTIME_ROUTES.commands, '/api/metis/commands')
+    assert.equal(METIS_RUNTIME_ROUTES.mcpCatalog, '/api/metis/runtime/mcp')
     assert.equal(METIS_RUNTIME_ROUTES.engineAuthStatus, '/api/metis/runtime/auth/status')
     assert.equal(METIS_RUNTIME_ROUTES.engineAuthenticate, '/api/metis/runtime/auth/login')
     assert.equal(METIS_RUNTIME_ROUTES.engineLogout, '/api/metis/runtime/auth/logout')
     assert.equal(METIS_RUNTIME_ROUTES.engineAuthTerminal, '/api/metis/runtime/auth/terminal')
+    assert.deepEqual(HOST_MCP_TRANSPORTS, ['stdio', 'http', 'sse'])
+    assert.equal(parseHostMcpTransport('HTTP'), 'http')
     assert.equal(parseHostPermissionMode('plan'), 'plan')
     assert.equal(parseHostEngineAuthState('AUTHENTICATED'), 'authenticated')
     assert.equal(parseHostAuthTerminalState('EXITED'), 'exited')
@@ -2207,5 +2212,241 @@ describe('M4 unified engine auth, controlled auth terminal, and capabilities nor
       /atSeq/u,
     )
     await assert.rejects(() => client.rewindSession({ sessionId: '' }), /sessionId/u)
+  })
+
+  it('normalizes M6 MCP catalog (stripping secrets), engine defaults, and session additionalDirectories/mcpServerNames', async () => {
+    let postCallCount = 0
+    const { transport, calls } = makeMockTransport((path, init) => {
+      if (path === METIS_RUNTIME_ROUTES.mcpCatalog && !init) {
+        return {
+          servers: [
+            {
+              name: '  filesystem  ',
+              transport: 'STDIO',
+              enabled: true,
+              status: 'connected',
+              toolsCount: 6,
+              estimatedSchemaBytes: 4096,
+              // Sensitive fields that MUST be stripped defensively
+              env: { API_TOKEN: 'secret-value' },
+              headers: { Authorization: 'Bearer super-secret' },
+              command: '/usr/local/bin/mcp-fs',
+              args: ['--secret'],
+              url: 'https://internal.example/mcp?token=abc',
+            },
+            {
+              name: 'filesystem',
+              transport: 'stdio',
+              toolsCount: 99,
+            },
+            {
+              name: 'docs-http',
+              transport: 'http',
+              enabled: false,
+              status: 'error',
+              errorMessage: 'Auth failed',
+              headers: { 'X-Api-Key': 'secret-key' },
+            },
+            {
+              name: 'invalid-transport',
+              transport: 'grpc',
+            },
+            {
+              name: '   ',
+              transport: 'sse',
+            },
+          ],
+          engines: {
+            'acp:codex': {
+              maxMcpSchemaBytes: 12288,
+              defaultServerNames: ['filesystem', 'filesystem', '  '],
+            },
+            'acp:claude': {
+              maxMcpSchemaBytes: 0,
+              defaultServerNames: [],
+            },
+          },
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.mcpCatalog && init?.method === 'POST') {
+        postCallCount += 1
+        if (postCallCount === 1) {
+          return {
+            ok: true,
+            engineId: 'acp:codex',
+            serverNames: ['filesystem'],
+            totalEstimatedBytes: 4096,
+            maxMcpSchemaBytes: 12288,
+          }
+        }
+        return {
+          ok: false,
+          engineId: 'acp:codex',
+          serverNames: ['filesystem', 'docs-http'],
+          totalEstimatedBytes: 16384,
+          maxMcpSchemaBytes: 12288,
+          message: 'Schema budget exceeded',
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.engines) {
+        return {
+          engines: [
+            {
+              engineId: 'acp:codex',
+              displayName: 'Codex ACP',
+              protocol: 'acp',
+              available: true,
+              maxMcpSchemaBytes: 12288,
+              defaultMcpServerNames: ['filesystem', 'filesystem'],
+              capabilities: {
+                supportsAdditionalDirectories: true,
+                supportsStdioMcp: true,
+                supportsHttpMcp: false,
+              },
+            },
+            {
+              engineId: 'acp:claude',
+              displayName: 'Claude Code',
+              protocol: 'acp',
+              available: true,
+              defaultMcpServerNames: [],
+              capabilities: { supportsStdioMcp: true, supportsHttpMcp: true },
+            },
+          ],
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessions && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        return {
+          ok: true,
+          sessionId: 'acp-m6-1',
+          session: {
+            sessionId: 'acp-m6-1',
+            engineId: 'acp:codex',
+            protocol: 'acp',
+            cwd: '/repo',
+            state: 'idle',
+            archived: false,
+            additionalDirectories: body.additionalDirectories ?? ['/shared/lib'],
+            mcpServerNames: body.mcpServerNames ?? ['filesystem'],
+            capabilities: { supportsAdditionalDirectories: true, supportsStdioMcp: true },
+          },
+        }
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    // 1. getMcpCatalog strips secrets & deduplicates
+    const catalog = await client.getMcpCatalog()
+    assert.equal(calls[0]?.path, METIS_RUNTIME_ROUTES.mcpCatalog)
+    assert.deepEqual(catalog, {
+      servers: [
+        {
+          name: 'filesystem',
+          transport: 'stdio',
+          enabled: true,
+          status: 'connected',
+          toolsCount: 6,
+          estimatedSchemaBytes: 4096,
+        },
+        {
+          name: 'docs-http',
+          transport: 'http',
+          enabled: false,
+          status: 'error',
+          errorMessage: 'Auth failed',
+        },
+      ],
+      engines: {
+        'acp:codex': {
+          maxMcpSchemaBytes: 12288,
+          defaultServerNames: ['filesystem'],
+        },
+        'acp:claude': {
+          defaultServerNames: [],
+        },
+      },
+    })
+    const serializedCatalog = JSON.stringify(catalog)
+    assert.equal(serializedCatalog.includes('secret-value'), false)
+    assert.equal(serializedCatalog.includes('super-secret'), false)
+    assert.equal(serializedCatalog.includes('secret-key'), false)
+    assert.equal(serializedCatalog.includes('/usr/local/bin/mcp-fs'), false)
+    assert.equal(serializedCatalog.includes('internal.example'), false)
+
+    // 2. setEngineMcpDefaults (ok: true & ok: false budget rejection)
+    const saved = await client.setEngineMcpDefaults({
+      engineId: 'acp:codex',
+      serverNames: ['filesystem', 'filesystem', '  '],
+    })
+    assert.equal(calls[1]?.path, METIS_RUNTIME_ROUTES.mcpCatalog)
+    assert.equal(calls[1]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[1]?.init?.body)), {
+      engineId: 'acp:codex',
+      serverNames: ['filesystem'],
+    })
+    assert.deepEqual(saved, {
+      ok: true,
+      engineId: 'acp:codex',
+      serverNames: ['filesystem'],
+      totalEstimatedBytes: 4096,
+      maxMcpSchemaBytes: 12288,
+    })
+
+    const rejected = await client.setEngineMcpDefaults({
+      engineId: 'acp:codex',
+      serverNames: ['filesystem', 'docs-http'],
+    })
+    assert.deepEqual(rejected, {
+      ok: false,
+      engineId: 'acp:codex',
+      serverNames: ['filesystem', 'docs-http'],
+      totalEstimatedBytes: 16384,
+      maxMcpSchemaBytes: 12288,
+      message: 'Schema budget exceeded',
+    })
+
+    // 3. listEngines preserves maxMcpSchemaBytes & defaultMcpServerNames
+    const engines = await client.listEngines()
+    assert.equal(engines.engines[0]?.maxMcpSchemaBytes, 12288)
+    assert.deepEqual(engines.engines[0]?.defaultMcpServerNames, ['filesystem'])
+    assert.equal(engines.engines[1]?.maxMcpSchemaBytes, undefined)
+    assert.deepEqual(engines.engines[1]?.defaultMcpServerNames, [])
+
+    // 4. createSession preserves mcpServerNames (including explicit empty []) & summary fields
+    const createdWithMcp = await client.createSession({
+      provider: 'acp:codex',
+      cwd: '/repo',
+      additionalDirectories: ['/shared/lib'],
+      mcpServerNames: ['filesystem', 'filesystem'],
+    })
+    assert.deepEqual(JSON.parse(String(calls[4]?.init?.body)), {
+      provider: 'acp:codex',
+      cwd: '/repo',
+      additionalDirectories: ['/shared/lib'],
+      mcpServerNames: ['filesystem'],
+    })
+    assert.deepEqual(createdWithMcp.session?.additionalDirectories, ['/shared/lib'])
+    assert.deepEqual(createdWithMcp.session?.mcpServerNames, ['filesystem'])
+
+    const createdOptOutMcp = await client.createSession({
+      provider: 'acp:codex',
+      cwd: '/repo',
+      mcpServerNames: [],
+    })
+    assert.deepEqual(JSON.parse(String(calls[5]?.init?.body)), {
+      provider: 'acp:codex',
+      cwd: '/repo',
+      mcpServerNames: [],
+    })
+    assert.deepEqual(createdOptOutMcp.session?.mcpServerNames, [])
+
+    // Validation error
+    await assert.rejects(
+      () => client.setEngineMcpDefaults({ engineId: '  ', serverNames: [] }),
+      /engineId/u,
+    )
   })
 })

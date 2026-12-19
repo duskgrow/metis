@@ -3205,6 +3205,28 @@ export function applyMetisSessionEventsToDesktopState(
       session.latestCursorId = respSession.latestCursorId;
       changed = true;
     }
+    if (
+      respSession?.additionalDirectories &&
+      JSON.stringify(session.additionalDirectories ?? []) !==
+        JSON.stringify(respSession.additionalDirectories)
+    ) {
+      (session as { additionalDirectories?: readonly string[] }).additionalDirectories =
+        respSession.additionalDirectories.length > 0
+          ? [...respSession.additionalDirectories]
+          : undefined;
+      changed = true;
+    }
+    if (
+      respSession?.mcpServerNames &&
+      JSON.stringify(session.mcpServerNames ?? []) !==
+        JSON.stringify(respSession.mcpServerNames)
+    ) {
+      (session as { mcpServerNames?: readonly string[] }).mcpServerNames =
+        respSession.mcpServerNames.length > 0
+          ? [...respSession.mcpServerNames]
+          : undefined;
+      changed = true;
+    }
 
     const hasActiveApproval =
       !isArchived &&

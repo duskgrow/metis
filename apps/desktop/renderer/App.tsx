@@ -497,6 +497,24 @@ function DesktopWorkspace({
   }, [workspaceToast?.nonce]);
 
   useEffect(() => {
+    const onInfoToast = (ev: Event) => {
+      const msg = (
+        ev as CustomEvent<{ readonly message?: string } | undefined>
+      ).detail?.message?.trim();
+      if (!msg) return;
+      setWorktreeNotice({
+        id: ++worktreeNoticeSeqRef.current,
+        tone: "info",
+        message: msg,
+      });
+    };
+    window.addEventListener("metis:info-toast", onInfoToast);
+    return () => {
+      window.removeEventListener("metis:info-toast", onInfoToast);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!worktreeNotice) return;
     const id = worktreeNotice.id;
     const ms = worktreeNotice.tone === "warn" ? 7000 : 5000;

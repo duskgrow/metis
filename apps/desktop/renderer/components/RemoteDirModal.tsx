@@ -16,6 +16,8 @@ import "../styles/settings.css";
 export interface RemoteDirModalProps {
   nodeId: string;
   hostName: string;
+  title?: string;
+  confirmLabel?: string;
   onSelectPath: (path: string) => Promise<void> | void;
   onClose: () => void;
 }
@@ -23,6 +25,8 @@ export interface RemoteDirModalProps {
 export function RemoteDirModal({
   nodeId,
   hostName,
+  title = "选择项目文件夹",
+  confirmLabel = "选择此目录",
   onSelectPath,
   onClose,
 }: RemoteDirModalProps) {
@@ -106,14 +110,14 @@ export function RemoteDirModal({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="选择远程项目文件夹"
+      aria-label={`${title} · ${hostName}`}
       onClick={onClose}
     >
       <div className="remote-dir-modal" onClick={(e) => e.stopPropagation()}>
         <header className="settings-header">
           <div className="st-row-ctrl">
             <FolderOpen size={15} style={{ color: "var(--metis-accent)" }} />
-            <h2>选择项目文件夹 · {hostName}</h2>
+            <h2>{title} · {hostName}</h2>
           </div>
           <button
             type="button"
@@ -248,7 +252,7 @@ export function RemoteDirModal({
               disabled={!selectedTarget || submitting}
               onClick={() => void handleConfirm()}
             >
-              <span>{submitting ? "创建中…" : "选择此目录"}</span>
+              <span>{submitting ? "处理中…" : confirmLabel}</span>
             </button>
           </div>
         </footer>

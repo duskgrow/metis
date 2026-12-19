@@ -1383,6 +1383,21 @@ export function convertLegacyAcpSessionSummary(
   const forkedAtSeq = nonNegInt(raw.forkedAtSeq);
   const forkedAtCursorId = strTrim(raw, "forkedAtCursorId");
   const latestCursorId = strTrim(raw, "latestCursorId");
+  const normalizeStrList = (value: unknown): string[] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of value) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+    return out.length > 0 ? out : undefined;
+  };
+  const additionalDirectories = normalizeStrList(raw.additionalDirectories);
+  const mcpServerNames = normalizeStrList(raw.mcpServerNames);
   const state = mapAcpStateToHostState(
     strTrim(raw, "state"),
     archived,
@@ -1433,6 +1448,8 @@ export function convertLegacyAcpSessionSummary(
     ...(forkedAtSeq !== undefined ? { forkedAtSeq } : {}),
     ...(forkedAtCursorId ? { forkedAtCursorId } : {}),
     ...(latestCursorId ? { latestCursorId } : {}),
+    ...(additionalDirectories ? { additionalDirectories } : {}),
+    ...(mcpServerNames ? { mcpServerNames } : {}),
     capabilities: mergeLegacyRuntimeCapabilities(
       LEGACY_ACP_CAPABILITIES,
       raw.capabilities,

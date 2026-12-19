@@ -38,6 +38,7 @@ import {
 import { optimisticMatchesAuthoritative } from "./optimistic-matching";
 import {
   isLikelyManagedWorktreePath,
+  normalizeAdditionalDirectories,
   pathBaseName,
   sameWorkspacePath,
 } from "./path-utils";
@@ -63,6 +64,7 @@ import {
   upsertCommandReceiptMessage,
 } from "./slash-commands";
 import {
+  emitInfoToast,
   nextSeqFor,
   normalizeDraftGitConfig,
   reconcileActiveSession,
@@ -71,6 +73,7 @@ import {
 } from "./snapshot-utils";
 import {
   createDefaultSessionRuntimeRegistry,
+  resolveSessionRuntimeCapabilities,
   type SessionRuntimeRegistry,
 } from "./session-runtime";
 import {
@@ -153,6 +156,7 @@ export type ElectronSessionActions = Pick<
   RendererBridge,
   | "createSession"
   | "setDraftGitConfig"
+  | "setDraftAdditionalDirectories"
   | "renameSession"
   | "toggleArchiveSession"
   | "archiveSession"
@@ -199,6 +203,42 @@ function extractCreatedSessionId(data: unknown): string | undefined {
     if (nested) return nested;
   }
   return undefined;
+}
+
+function extractCreatedSessionSummary(
+  data: unknown,
+): {
+  readonly additionalDirectories?: readonly string[];
+  readonly mcpServerNames?: readonly string[];
+} {
+  if (typeof data !== "object" || data === null) return {};
+  const rec = data as Record<string, unknown>;
+  const sessionRec =
+    typeof rec.session === "object" && rec.session !== null
+      ? (rec.session as Record<string, unknown>)
+      : rec;
+  const additionalDirectories = Array.isArray(sessionRec.additionalDirectories)
+    ? sessionRec.additionalDirectories
+        .filter(
+          (item): item is string =>
+            typeof item === "string" && item.trim().length > 0,
+        )
+        .map((item) => item.trim())
+    : undefined;
+  const mcpServerNames = Array.isArray(sessionRec.mcpServerNames)
+    ? sessionRec.mcpServerNames
+        .filter(
+          (item): item is string =>
+            typeof item === "string" && item.trim().length > 0,
+        )
+        .map((item) => item.trim())
+    : undefined;
+  return {
+    ...(additionalDirectories && additionalDirectories.length > 0
+      ? { additionalDirectories }
+      : {}),
+    ...(mcpServerNames && mcpServerNames.length > 0 ? { mcpServerNames } : {}),
+  };
 }
 
 function isFilesystemPath(value: string): boolean {
@@ -757,6 +797,19 @@ export function createElectronSessionActions(
       if (prevDraft && prevDraft.id !== draftId) {
         delete state.messagesBySession[prevDraft.id];
       }
+      if (
+        prevDraft?.draftAdditionalDirectories &&
+        prevDraft.draftAdditionalDirectories.length > 0
+      ) {
+        const prevCwd = effectiveDraftCwd(prevDraft) || prevDraft.cwd;
+        const nextCwd = effectiveDraftCwd(draft) || draft.cwd;
+        if (
+          prevDraft.hostId !== host.id ||
+          !sameWorkspacePath(prevCwd, nextCwd)
+        ) {
+          emitInfoToast("已切换工作区，附加参考目录已清空");
+        }
+      }
       state.draftSession = draft;
       state.activeSessionId = null;
       state.activeWorkspace = {
@@ -782,8 +835,22 @@ export function createElectronSessionActions(
     },
     setDraftGitConfig(config) {
       if (!state.draftSession) return;
+      const prevCwd =
+        effectiveDraftCwd(state.draftSession) || state.draftSession.cwd;
       const next = normalizeDraftGitConfig(config);
       (state.draftSession as { draftGit?: DraftGitConfig }).draftGit = next;
+      const nextCwd =
+        effectiveDraftCwd(state.draftSession) || state.draftSession.cwd;
+      if (
+        state.draftSession.draftAdditionalDirectories &&
+        state.draftSession.draftAdditionalDirectories.length > 0 &&
+        prevCwd &&
+        nextCwd &&
+        !sameWorkspacePath(prevCwd, nextCwd)
+      ) {
+        state.draftSession.draftAdditionalDirectories = undefined;
+        emitInfoToast("已切换工作区目录，附加参考目录已清空");
+      }
       state.activeWorkspace = {
         hostId: state.draftSession.hostId,
         project: state.draftSession.project,
@@ -801,6 +868,15 @@ export function createElectronSessionActions(
       ) {
         onGitRefresh?.(state.draftSession.hostId, next.worktreePath);
       }
+    },
+    setDraftAdditionalDirectories(sessionId, dirs) {
+      const draft = state.draftSession;
+      if (!draft || draft.id !== sessionId) return;
+      const primaryCwd = effectiveDraftCwd(draft) || draft.cwd;
+      const normalized = normalizeAdditionalDirectories(dirs, primaryCwd);
+      draft.draftAdditionalDirectories =
+        normalized.length > 0 ? normalized : undefined;
+      emit();
     },
     async renameSession(sessionId, title) {
       const nodeId = nodeIdFor(sessionId);
@@ -2082,6 +2158,11 @@ export function createElectronSessionActions(
             (isAcpProvider(state.activeProvider)
               ? state.activeProvider
               : undefined);
+          const resolvedDraftCaps = resolveSessionRuntimeCapabilities(
+            { ...draft, ...(targetProvider ? { provider: targetProvider } : {}) },
+            state.externalEnginesByNode?.[nodeId],
+            state.runtimeEnginesByNode?.[nodeId],
+          );
           if (isAcpProvider(targetProvider)) {
             const driverId = acpDriverIdFromProvider(targetProvider!);
             const draftHost = state.hosts.find((h) => h.id === nodeId);
@@ -2090,11 +2171,21 @@ export function createElectronSessionActions(
               (draft.cwd?.trim() ||
                 draftHost?.workspaceEntries?.[0]?.cwd?.trim() ||
                 "/");
+            const effectiveAdditionalDirs =
+              resolvedDraftCaps.supportsAdditionalDirectories === true
+                ? normalizeAdditionalDirectories(
+                    draft.draftAdditionalDirectories,
+                    cwd,
+                  )
+                : [];
             const created = await safeInvoke(() =>
               api.sessions?.create({
                 nodeId,
                 provider: targetProvider!,
                 cwd,
+                ...(effectiveAdditionalDirs.length > 0
+                  ? { additionalDirectories: effectiveAdditionalDirs }
+                  : {}),
                 ...(worktreeResult
                   ? {
                       isWorktree: true,
@@ -2144,10 +2235,17 @@ export function createElectronSessionActions(
               );
             }
 
+            const createdMeta = extractCreatedSessionSummary(created.data);
+            const finalAdditionalDirs =
+              createdMeta.additionalDirectories ??
+              (effectiveAdditionalDirs.length > 0
+                ? effectiveAdditionalDirs
+                : undefined);
             const {
               isDraft: _dropDraft,
               draftPrefill: _dropPrefill,
               draftGit: _dropDraftGit,
+              draftAdditionalDirectories: _dropDraftAdditionalDirs,
               workspaceId: prevWorkspaceId,
               ...rest
             } = draft;
@@ -2213,6 +2311,12 @@ export function createElectronSessionActions(
               provider: targetProvider,
               engineLabel: driverId,
               cwdExists: true,
+              ...(finalAdditionalDirs
+                ? { additionalDirectories: finalAdditionalDirs }
+                : {}),
+              ...(createdMeta.mcpServerNames
+                ? { mcpServerNames: createdMeta.mcpServerNames }
+                : {}),
               updatedLabel: "刚刚",
               updatedAtMs: Date.now(),
               status: preparedSlashLine ? "idle" : "running",
@@ -2318,13 +2422,26 @@ export function createElectronSessionActions(
             ? undefined
             : (draft.workspaceId ??
               resolveWorkspaceId(nodeId, draft.project || draft.cwd));
-          const createReq = worktreeResult
-            ? { nodeId, cwd: worktreeResult.worktreePath }
-            : resolvedWsId
-              ? { nodeId, workspaceId: resolvedWsId }
-              : draft.cwd && isFilesystemPath(draft.cwd)
-                ? { nodeId, cwd: draft.cwd }
-                : { nodeId };
+          const dshPrimaryCwd = worktreeResult?.worktreePath ?? draft.cwd;
+          const dshAdditionalDirs =
+            resolvedDraftCaps.supportsAdditionalDirectories === true
+              ? normalizeAdditionalDirectories(
+                  draft.draftAdditionalDirectories,
+                  dshPrimaryCwd,
+                )
+              : [];
+          const createReq = {
+            ...(worktreeResult
+              ? { nodeId, cwd: worktreeResult.worktreePath }
+              : resolvedWsId
+                ? { nodeId, workspaceId: resolvedWsId }
+                : draft.cwd && isFilesystemPath(draft.cwd)
+                  ? { nodeId, cwd: draft.cwd }
+                  : { nodeId }),
+            ...(dshAdditionalDirs.length > 0
+              ? { additionalDirectories: dshAdditionalDirs }
+              : {}),
+          };
           const createdRes = await safeInvoke(() =>
             api.sessions?.create(createReq),
           );
@@ -2395,10 +2512,15 @@ export function createElectronSessionActions(
             }
           }
 
+          const createdDshMeta = extractCreatedSessionSummary(createdRes.data);
+          const finalDshAdditionalDirs =
+            createdDshMeta.additionalDirectories ??
+            (dshAdditionalDirs.length > 0 ? dshAdditionalDirs : undefined);
           const {
             isDraft: _dropDraft,
             draftPrefill: _dropPrefill,
             draftGit: _dropDraftGit,
+            draftAdditionalDirectories: _dropDraftAdditionalDirs,
             workspaceId: prevWorkspaceId,
             ...rest
           } = draft;
@@ -2432,6 +2554,12 @@ export function createElectronSessionActions(
             : rest.project;
           const realSession: SessionItem = {
             ...rest,
+            ...(finalDshAdditionalDirs
+              ? { additionalDirectories: finalDshAdditionalDirs }
+              : {}),
+            ...(createdDshMeta.mcpServerNames
+              ? { mcpServerNames: createdDshMeta.mcpServerNames }
+              : {}),
             project: effectiveProject,
             ...(worktreeResult
               ? {

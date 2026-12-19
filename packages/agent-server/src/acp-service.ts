@@ -25,6 +25,9 @@ import {
   type HostEngineAuthenticateResponse,
   type HostEngineCapabilities,
   type HostEngineLogoutResponse,
+  type HostEngineMcpBudgetState,
+  type HostEngineMcpDefaultsResponse,
+  type HostMcpCatalogResponse,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
   type HostSessionForkResponse,
@@ -74,6 +77,11 @@ import {
   computeSessionMetaVersion,
 } from './session-event-bus.ts'
 import {
+  EMPTY_HOST_MCP_CATALOG_PROVIDER,
+  sanitizeHostMcpServerSummary,
+  type HostMcpCatalogProvider,
+} from './mcp-catalog.ts'
+import {
   AcpClient,
   AcpSupervisor,
   BUILTIN_ACP_DRIVERS,
@@ -86,6 +94,7 @@ import {
   readAgySubagentTranscript,
   readAgySubagentTranscriptEntries,
   resolveTerminalAuthLaunchSpec,
+  validateMcpBudget,
   type AcpAgentCapabilities,
   type AcpAuthAccount,
   type AcpAuthMethod,
@@ -204,6 +213,7 @@ export interface StoredCustomDriver {
 export interface StoredEngineEntry {
   readonly enabled: boolean
   readonly commandOverride?: string
+  readonly defaultMcpServerNames?: readonly string[]
 }
 
 export interface AcpEnginesConfigFile {
@@ -228,6 +238,8 @@ export interface AcpEngineSummary {
   readonly installDocsUrl?: string
   readonly installCommandHint?: string
   readonly capabilities?: AcpAgentCapabilities
+  readonly maxMcpSchemaBytes?: number
+  readonly defaultMcpServerNames?: readonly string[]
   readonly supportsImagePrompt?: boolean
   readonly supportsAudioPrompt?: boolean
   readonly authMethods?: readonly HostEngineAuthMethod[]
@@ -397,6 +409,8 @@ export interface AcpSessionSummary {
   readonly forkedAtSeq?: number
   readonly forkedAtCursorId?: string
   readonly latestCursorId?: string
+  readonly additionalDirectories?: readonly string[]
+  readonly mcpServerNames?: readonly string[]
 }
 
 export interface PersistedAcpSessionFile {
@@ -441,6 +455,8 @@ export interface PersistedAcpSessionFile {
   readonly forkedAtSeq?: number
   readonly forkedAtCursorId?: string
   readonly latestCursorId?: string
+  readonly additionalDirectories?: readonly string[]
+  readonly mcpServerNames?: readonly string[]
   /** Monotonic counter bumped on history-rewriting operations such as rewind. */
   readonly historyRevision?: number
   /** Highest seq affected by coalescing/truncation; cursors below it require a full replay. */
@@ -481,6 +497,8 @@ export interface MetisAcpServiceOptions {
   readonly readAgySubagentTranscriptEntries?: typeof readAgySubagentTranscriptEntries
   /** Optional shared session event bus for long-poll wakeup (created automatically when omitted). */
   readonly eventBus?: SessionEventBus
+  /** Optional host-local MCP catalog & secret resolver (defaults to empty provider). */
+  readonly mcpCatalogProvider?: HostMcpCatalogProvider
   readonly probeClient?: (
     driver: AcpEngineDriver,
     commandOverride?: string,
@@ -567,6 +585,8 @@ interface TrackedSession {
   forkedAtSeq?: number
   forkedAtCursorId?: string
   latestCursorId?: string
+  additionalDirectories?: readonly string[]
+  mcpServerNames?: readonly string[]
   readonly events: AcpSessionEventEnvelope[]
   nextSeq: number
   compactedUpToSeq: number
@@ -1118,6 +1138,54 @@ export function normalizeAcpDriverId(raw: string): string {
     return trimmed.slice('acp:'.length).trim()
   }
   return trimmed
+}
+
+function normalizeMcpServerNames(names: readonly string[] | undefined): readonly string[] {
+  if (!Array.isArray(names) || names.length === 0) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of names) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
+}
+
+function normalizeAdditionalDirectories(
+  dirs: readonly string[] | undefined,
+  resolvedCwd: string,
+): readonly string[] {
+  if (!Array.isArray(dirs) || dirs.length === 0) return []
+  const normalizedCwd = resolve(resolvedCwd)
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of dirs) {
+    if (typeof raw !== 'string') continue
+    const expanded = expandHostCwd(raw)
+    if (!expanded) continue
+    const normalizedDir = resolve(expanded)
+    if (expanded === resolvedCwd || normalizedDir === normalizedCwd) continue
+    if (seen.has(normalizedDir)) continue
+    seen.add(normalizedDir)
+    out.push(expanded)
+  }
+  return out
+}
+
+function filterMcpSpecsByCapabilities(
+  specs: readonly AcpMcpServerSpec[],
+  capabilities?: AcpAgentCapabilities,
+): readonly AcpMcpServerSpec[] {
+  if (!capabilities || specs.length === 0) return specs
+  return specs.filter((spec) => {
+    if (spec.transport === 'http') {
+      return capabilities.supportsHttpMcp !== false
+    }
+    return capabilities.supportsStdioMcp !== false
+  })
 }
 
 /** Strip raw `env` secrets from `AcpAuthMethod[]` before exposing over HTTP or summaries. */
@@ -2127,6 +2195,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   private readonly supervisor: AcpSupervisor
   private readonly authTerminalManager: AuthTerminalManager
   private readonly eventBus: SessionEventBus
+  private readonly mcpCatalogProvider: HostMcpCatalogProvider
   private runtimeEnvPromise?: Promise<NodeJS.ProcessEnv>
   private readonly engineCache = new Map<string, EngineRuntimeCache>()
   private readonly quotaInFlight = new Map<string, Promise<DriverQuotaProbeOutcome>>()
@@ -2169,6 +2238,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           }
         : readAgySubagentTranscriptEntries)
     this.eventBus = options.eventBus ?? new SessionEventBus()
+    this.mcpCatalogProvider = options.mcpCatalogProvider ?? EMPTY_HOST_MCP_CATALOG_PROVIDER
     this.config = this.loadConfig()
     this.persistedLoadPromise = this.loadPersistedSessionsAsync()
 
@@ -2854,7 +2924,14 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         cache.quotaErrorCode = probe.errorCode ?? 'INELIGIBLE'
         cache.quotaErrorMessage = sanitizeQuotaErrorMessage(probe.reason)
         this.quotaRevision += 1
-        this.saveEngineEntry(driverId, { enabled: false, ...(commandOverride ? { commandOverride } : {}) })
+        const existingDefaults = this.config.engines[driverId]?.defaultMcpServerNames
+        this.saveEngineEntry(driverId, {
+          enabled: false,
+          ...(commandOverride ? { commandOverride } : {}),
+          ...(existingDefaults && existingDefaults.length > 0
+            ? { defaultMcpServerNames: existingDefaults }
+            : {}),
+        })
         return this.buildEngineSummary(driver, commandOverride)
       }
       if (probe.kind === 'auth_required') {
@@ -2901,7 +2978,14 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
 
     cache.status = 'ready'
-    this.saveEngineEntry(driverId, { enabled: true, ...(commandOverride ? { commandOverride } : {}) })
+    const existingDefaults = this.config.engines[driverId]?.defaultMcpServerNames
+    this.saveEngineEntry(driverId, {
+      enabled: true,
+      ...(commandOverride ? { commandOverride } : {}),
+      ...(existingDefaults && existingDefaults.length > 0
+        ? { defaultMcpServerNames: existingDefaults }
+        : {}),
+    })
     return this.buildEngineSummary(driver, commandOverride)
   }
 
@@ -2916,6 +3000,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.saveEngineEntry(driverId, {
       enabled: false,
       ...(existing?.commandOverride ? { commandOverride: existing.commandOverride } : {}),
+      ...(existing?.defaultMcpServerNames && existing.defaultMcpServerNames.length > 0
+        ? { defaultMcpServerNames: existing.defaultMcpServerNames }
+        : {}),
     })
 
     const cache = this.engineCache.get(driverId)
@@ -2967,6 +3054,92 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
     this.engineCache.delete(driverId)
     this.persistConfig()
+  }
+
+  /**
+   * Return the sanitized host MCP catalog alongside per-engine MCP schema budgets
+   * and persisted default server selections.
+   * Security invariant: NEVER exposes `env`, `headers`, `command`, `args`, `url`, or secrets.
+   */
+  async getMcpCatalog(): Promise<HostMcpCatalogResponse> {
+    const rawServers = await this.mcpCatalogProvider.listSanitizedServers()
+    const servers = rawServers.map(sanitizeHostMcpServerSummary)
+    const engines: Record<string, HostEngineMcpBudgetState> = {}
+    for (const driver of this.getAllDrivers()) {
+      const defaultServerNames = normalizeMcpServerNames(
+        this.config.engines[driver.id]?.defaultMcpServerNames,
+      )
+      engines[`acp:${driver.id}`] = {
+        ...(driver.maxMcpSchemaBytes !== undefined
+          ? { maxMcpSchemaBytes: driver.maxMcpSchemaBytes }
+          : {}),
+        defaultServerNames,
+      }
+    }
+    return { servers, engines }
+  }
+
+  /**
+   * Validate and persist default MCP server names for an ACP engine in `$METIS_HOME/acp-engines.json`.
+   * Rejects selections whose estimated schema bytes exceed `driver.maxMcpSchemaBytes` without saving.
+   */
+  async setEngineMcpDefaults(
+    engineId: string,
+    serverNames: readonly string[],
+  ): Promise<HostEngineMcpDefaultsResponse> {
+    const driverId = normalizeAcpDriverId(engineId)
+    const driver = this.getDriver(driverId)
+    if (!driver) {
+      throw new AcpServiceError(404, 'ENGINE_NOT_FOUND', `Unknown ACP engine driver: ${engineId}`)
+    }
+    const canonicalId = `acp:${driver.id}`
+    const deduped = normalizeMcpServerNames(serverNames)
+    const rawServers = await this.mcpCatalogProvider.listSanitizedServers()
+    const serverByName = new Map(
+      rawServers.map((server) => {
+        const sanitized = sanitizeHostMcpServerSummary(server)
+        return [sanitized.name, sanitized] as const
+      }),
+    )
+
+    let totalEstimatedBytes = 0
+    for (const name of deduped) {
+      const server = serverByName.get(name)
+      if (server?.estimatedSchemaBytes !== undefined) {
+        totalEstimatedBytes += server.estimatedSchemaBytes
+      }
+    }
+
+    if (
+      driver.maxMcpSchemaBytes !== undefined &&
+      totalEstimatedBytes > driver.maxMcpSchemaBytes
+    ) {
+      return {
+        ok: false,
+        engineId: canonicalId,
+        serverNames: deduped,
+        totalEstimatedBytes,
+        maxMcpSchemaBytes: driver.maxMcpSchemaBytes,
+        message: '所选 MCP 工具估算体积超出引擎预算上限，请取消部分服务',
+      }
+    }
+
+    const existing = this.config.engines[driver.id]
+    this.saveEngineEntry(driver.id, {
+      enabled: existing?.enabled === true,
+      ...(existing?.commandOverride ? { commandOverride: existing.commandOverride } : {}),
+      ...(deduped.length > 0 ? { defaultMcpServerNames: deduped } : {}),
+    })
+
+    return {
+      ok: true,
+      engineId: canonicalId,
+      serverNames: deduped,
+      totalEstimatedBytes,
+      ...(driver.maxMcpSchemaBytes !== undefined
+        ? { maxMcpSchemaBytes: driver.maxMcpSchemaBytes }
+        : {}),
+    }
   }
 
   async refreshQuota(
@@ -3470,6 +3643,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly driverId: string
     readonly cwd: string
     readonly additionalDirectories?: readonly string[]
+    readonly mcpServerNames?: readonly string[]
     readonly mcpServers?: readonly AcpMcpServerSpec[]
     readonly title?: string
     readonly isWorktree?: boolean
@@ -3481,15 +3655,70 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       throw new JsonRpcError(-32602, `Unknown ACP engine driver: ${params.driverId}`)
     }
     const commandOverride = this.config.engines[driver.id]?.commandOverride
-    const cachedVersion = this.engineCache.get(driver.id)?.capabilities?.protocolVersion
+    const cachedCaps = this.engineCache.get(driver.id)?.capabilities
+    const cachedVersion = cachedCaps?.protocolVersion
     const sessionKey = `acp-${driver.id}-${randomUUID()}`
     const env = await this.getRuntimeEnv()
 
     const resolvedCwd = expandHostCwd(params.cwd)
+    const normalizedAdditionalDirs = normalizeAdditionalDirectories(
+      params.additionalDirectories,
+      resolvedCwd,
+    )
+
+    let resolvedMcpSpecs: readonly AcpMcpServerSpec[] | undefined
+    let persistedMcpServerNames: readonly string[] | undefined
+
+    if (params.mcpServerNames !== undefined) {
+      const requestedNames = normalizeMcpServerNames(params.mcpServerNames)
+      if (requestedNames.length > 0) {
+        const hostSpecs = await this.mcpCatalogProvider.resolveServerSpecs(requestedNames)
+        const filtered = filterMcpSpecsByCapabilities(hostSpecs, cachedCaps)
+        if (filtered.length > 0) {
+          resolvedMcpSpecs = filtered
+          persistedMcpServerNames = normalizeMcpServerNames(filtered.map((s) => s.name))
+        }
+      }
+    } else if (params.mcpServers !== undefined) {
+      const filtered = filterMcpSpecsByCapabilities(params.mcpServers, cachedCaps)
+      if (filtered.length > 0) {
+        resolvedMcpSpecs = filtered
+      }
+    } else {
+      const defaultNames = normalizeMcpServerNames(
+        this.config.engines[driver.id]?.defaultMcpServerNames,
+      )
+      if (defaultNames.length > 0) {
+        const hostSpecs = await this.mcpCatalogProvider.resolveServerSpecs(defaultNames)
+        const filtered = filterMcpSpecsByCapabilities(hostSpecs, cachedCaps)
+        if (filtered.length > 0) {
+          resolvedMcpSpecs = filtered
+          persistedMcpServerNames = normalizeMcpServerNames(filtered.map((s) => s.name))
+        }
+      }
+    }
+
+    if (
+      driver.maxMcpSchemaBytes !== undefined &&
+      resolvedMcpSpecs &&
+      resolvedMcpSpecs.length > 0
+    ) {
+      const budgetCheck = validateMcpBudget(resolvedMcpSpecs, driver.maxMcpSchemaBytes)
+      if (!budgetCheck.ok) {
+        throw new JsonRpcError(
+          -32602,
+          `MCP schema budget exceeded for ${driver.id}: ${budgetCheck.totalBytes}B > ${budgetCheck.maxBytes}B`,
+          budgetCheck,
+        )
+      }
+    }
+
     const { session, created } = await this.supervisor.openSession(sessionKey, driver, {
       cwd: resolvedCwd,
-      additionalDirectories: params.additionalDirectories,
-      mcpServers: params.mcpServers,
+      ...(normalizedAdditionalDirs.length > 0
+        ? { additionalDirectories: normalizedAdditionalDirs }
+        : {}),
+      ...(resolvedMcpSpecs && resolvedMcpSpecs.length > 0 ? { mcpServers: resolvedMcpSpecs } : {}),
       commandOverride,
       env,
       preferredProtocolVersion: cachedVersion,
@@ -3523,6 +3752,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(params.isWorktree !== undefined ? { isWorktree: params.isWorktree } : {}),
       ...(params.mainRepoRoot ? { mainRepoRoot: params.mainRepoRoot } : {}),
       ...(params.branch ? { branch: params.branch } : {}),
+      ...(normalizedAdditionalDirs.length > 0
+        ? { additionalDirectories: normalizedAdditionalDirs }
+        : {}),
+      ...(persistedMcpServerNames && persistedMcpServerNames.length > 0
+        ? { mcpServerNames: persistedMcpServerNames }
+        : {}),
       configOptions: created.configOptions,
       availableCommands: created.availableCommands,
       plan: null,
@@ -4384,21 +4619,52 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const newSessionId = `acp-${driver.id}-${randomUUID()}`
     const requestedCursorId = optStr(opts?.cursorId)
     const resolvedCwd = opts?.cwd?.trim() ? expandHostCwd(opts.cwd) : tracked.cwd
-    const additionalDirectories =
-      opts?.additionalDirectories && opts.additionalDirectories.length > 0
-        ? opts.additionalDirectories
-            .map((d) => d.trim())
-            .filter((d) => d.length > 0)
-            .map((d) => expandHostCwd(d))
-        : undefined
+    const additionalDirectories = normalizeAdditionalDirectories(
+      opts?.additionalDirectories ?? tracked.additionalDirectories,
+      resolvedCwd,
+    )
+    const requestedForkMcpServerNames =
+      opts?.mcpServers !== undefined ? undefined : tracked.mcpServerNames
+    let forkedMcpServers: readonly AcpMcpServerSpec[] | undefined = opts?.mcpServers
+    let persistedForkMcpServerNames: readonly string[] | undefined
+    if (
+      forkedMcpServers === undefined &&
+      requestedForkMcpServerNames &&
+      requestedForkMcpServerNames.length > 0
+    ) {
+      const resolvedSpecs = await this.mcpCatalogProvider.resolveServerSpecs(
+        requestedForkMcpServerNames,
+      )
+      const filtered = filterMcpSpecsByCapabilities(
+        resolvedSpecs,
+        tracked.capabilities ?? this.engineCache.get(driver.id)?.capabilities,
+      )
+      if (filtered.length > 0) {
+        forkedMcpServers = filtered
+        persistedForkMcpServerNames = normalizeMcpServerNames(filtered.map((s) => s.name))
+      }
+    }
+
+    if (
+      driver.maxMcpSchemaBytes !== undefined &&
+      forkedMcpServers &&
+      forkedMcpServers.length > 0
+    ) {
+      const budgetCheck = validateMcpBudget(forkedMcpServers, driver.maxMcpSchemaBytes)
+      if (!budgetCheck.ok) {
+        throw new JsonRpcError(
+          -32602,
+          `MCP schema budget exceeded for ${driver.id}: ${budgetCheck.totalBytes}B > ${budgetCheck.maxBytes}B`,
+          budgetCheck,
+        )
+      }
+    }
 
     const result = await this.supervisor.forkSession(sessionId, {
       ...(requestedCursorId ? { cursorId: requestedCursorId } : {}),
       cwd: resolvedCwd,
-      ...(additionalDirectories && additionalDirectories.length > 0
-        ? { additionalDirectories }
-        : {}),
-      ...(opts?.mcpServers !== undefined ? { mcpServers: opts.mcpServers } : {}),
+      ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+      ...(forkedMcpServers !== undefined ? { mcpServers: forkedMcpServers } : {}),
       ...(driver.supportsSharedProcess === true ? { newSessionKey: newSessionId } : {}),
     })
 
@@ -4494,6 +4760,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.isWorktree !== undefined ? { isWorktree: tracked.isWorktree } : {}),
       ...(tracked.mainRepoRoot ? { mainRepoRoot: tracked.mainRepoRoot } : {}),
       ...(tracked.branch ? { branch: tracked.branch } : {}),
+      ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+      ...(persistedForkMcpServerNames && persistedForkMcpServerNames.length > 0
+        ? { mcpServerNames: [...persistedForkMcpServerNames] }
+        : {}),
       configOptions: effectiveConfigOptions,
       availableCommands: effectiveCommands,
       plan: null,
@@ -4705,10 +4975,37 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       const preferredProtocolVersion =
         tracked.protocolVersion ?? this.engineCache.get(driver.id)?.capabilities?.protocolVersion
       const env = await this.getRuntimeEnv()
+      const knownCapabilities =
+        tracked.capabilities ?? this.engineCache.get(driver.id)?.capabilities
+
+      let resolvedMcpSpecs: readonly AcpMcpServerSpec[] | undefined
+      if (tracked.mcpServerNames && tracked.mcpServerNames.length > 0) {
+        const hostSpecs = await this.mcpCatalogProvider.resolveServerSpecs(tracked.mcpServerNames)
+        const filtered = filterMcpSpecsByCapabilities(hostSpecs, knownCapabilities)
+        if (filtered.length > 0) {
+          if (driver.maxMcpSchemaBytes !== undefined) {
+            const budgetCheck = validateMcpBudget(filtered, driver.maxMcpSchemaBytes)
+            if (!budgetCheck.ok) {
+              throw new JsonRpcError(
+                -32602,
+                `MCP schema budget exceeded for ${driver.id}: ${budgetCheck.totalBytes}B > ${budgetCheck.maxBytes}B`,
+                budgetCheck,
+              )
+            }
+          }
+          resolvedMcpSpecs = filtered
+        }
+      }
 
       const { session, created } = await this.supervisor.resumeSession(tracked.sessionId, driver, {
         cwd: tracked.cwd,
         driverSessionId: tracked.driverSessionId,
+        ...(tracked.additionalDirectories && tracked.additionalDirectories.length > 0
+          ? { additionalDirectories: tracked.additionalDirectories }
+          : {}),
+        ...(resolvedMcpSpecs && resolvedMcpSpecs.length > 0
+          ? { mcpServers: resolvedMcpSpecs }
+          : {}),
         commandOverride,
         env,
         preferredProtocolVersion,
@@ -6253,6 +6550,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             supportsAudioPrompt: cache.capabilities.supportsAudioPrompt,
           }
         : {}),
+      ...(driver.maxMcpSchemaBytes !== undefined
+        ? { maxMcpSchemaBytes: driver.maxMcpSchemaBytes }
+        : {}),
+      defaultMcpServerNames: [...normalizeMcpServerNames(stored?.defaultMcpServerNames)],
       ...(cache?.authMethods ? { authMethods: toPublicAuthMethods(cache.authMethods) } : {}),
       ...(cache?.authStatus ? { authStatus: cache.authStatus } : {}),
       ...(cache?.models ? { models: cache.models } : {}),
@@ -6319,6 +6620,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.forkedAtSeq !== undefined ? { forkedAtSeq: tracked.forkedAtSeq } : {}),
       ...(tracked.forkedAtCursorId ? { forkedAtCursorId: tracked.forkedAtCursorId } : {}),
       ...(tracked.latestCursorId ? { latestCursorId: tracked.latestCursorId } : {}),
+      ...(tracked.additionalDirectories && tracked.additionalDirectories.length > 0
+        ? { additionalDirectories: [...tracked.additionalDirectories] }
+        : {}),
+      ...(tracked.mcpServerNames && tracked.mcpServerNames.length > 0
+        ? { mcpServerNames: [...tracked.mcpServerNames] }
+        : {}),
     }
   }
 
@@ -6573,6 +6880,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.forkedAtSeq !== undefined ? { forkedAtSeq: tracked.forkedAtSeq } : {}),
       ...(tracked.forkedAtCursorId ? { forkedAtCursorId: tracked.forkedAtCursorId } : {}),
       ...(tracked.latestCursorId ? { latestCursorId: tracked.latestCursorId } : {}),
+      ...(tracked.additionalDirectories && tracked.additionalDirectories.length > 0
+        ? { additionalDirectories: [...tracked.additionalDirectories] }
+        : {}),
+      ...(tracked.mcpServerNames && tracked.mcpServerNames.length > 0
+        ? { mcpServerNames: [...tracked.mcpServerNames] }
+        : {}),
       ...(tracked.historyRevision > 0 ? { historyRevision: tracked.historyRevision } : {}),
       ...(compactedUpToSeq > 0 ? { compactedUpToSeq } : {}),
       nextSeq: tracked.nextSeq,
@@ -6809,6 +7122,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         : undefined
     const forkedAtCursorId = optStr(raw.forkedAtCursorId)
     const latestCursorId = optStr(raw.latestCursorId) ?? findLastCursorId(events)
+    const additionalDirectories = Array.isArray(raw.additionalDirectories)
+      ? normalizeAdditionalDirectories(
+          raw.additionalDirectories.filter((d): d is string => typeof d === 'string'),
+          cwd,
+        )
+      : []
+    const mcpServerNames = Array.isArray(raw.mcpServerNames)
+      ? normalizeMcpServerNames(
+          raw.mcpServerNames.filter((n): n is string => typeof n === 'string'),
+        )
+      : []
     const historyRevision =
       typeof raw.historyRevision === 'number' &&
       Number.isFinite(raw.historyRevision) &&
@@ -6865,6 +7189,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(forkedAtSeq !== undefined ? { forkedAtSeq } : {}),
       ...(forkedAtCursorId ? { forkedAtCursorId } : {}),
       ...(latestCursorId ? { latestCursorId } : {}),
+      ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+      ...(mcpServerNames.length > 0 ? { mcpServerNames } : {}),
       events,
       nextSeq,
       compactedUpToSeq: loadedCompactedUpToSeq,
@@ -6886,9 +7212,15 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         for (const [id, entry] of Object.entries(parsed.engines)) {
           if (!isRec(entry)) continue
           const override = optStr(entry.commandOverride)
+          const defaultMcpServerNames = Array.isArray(entry.defaultMcpServerNames)
+            ? normalizeMcpServerNames(
+                entry.defaultMcpServerNames.filter((n): n is string => typeof n === 'string'),
+              )
+            : []
           engines[id] = {
             enabled: entry.enabled === true,
             ...(override ? { commandOverride: override } : {}),
+            ...(defaultMcpServerNames.length > 0 ? { defaultMcpServerNames } : {}),
           }
         }
       }
@@ -7077,11 +7409,17 @@ export function createAcpFetchHandler(
         const additionalDirectories = Array.isArray(body.additionalDirectories)
           ? body.additionalDirectories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
           : undefined
+        const mcpServerNames = Array.isArray(body.mcpServerNames)
+          ? body.mcpServerNames
+              .filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+              .map((n) => n.trim())
+          : undefined
         const mcpServers = Array.isArray(body.mcpServers) ? (body.mcpServers as AcpMcpServerSpec[]) : undefined
         const session = await service.createSession({
           driverId,
           cwd,
           additionalDirectories,
+          ...(mcpServerNames !== undefined ? { mcpServerNames } : {}),
           mcpServers,
           title: optStr(body.title),
           isWorktree: typeof body.isWorktree === 'boolean' ? body.isWorktree : undefined,

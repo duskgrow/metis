@@ -128,6 +128,8 @@ import {
   onWheel as onScrollFollowWheel,
   type ScrollMetrics,
 } from "./scroll-follow";
+import { canAttachAdditionalDirectories } from "./mcp-dirs-utils";
+import { RemoteDirModal } from "./RemoteDirModal";
 import { SessionTelemetryStrip } from "./SessionTelemetryStrip";
 import {
   CompactionDivider,
@@ -817,6 +819,11 @@ export function ConversationPane({
   const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(
     null,
   );
+  const [remoteExtraDirModal, setRemoteExtraDirModal] = useState<{
+    readonly sessionId: string;
+    readonly nodeId: string;
+    readonly hostName: string;
+  } | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const columnRef = useRef<HTMLDivElement | null>(null);
   const scrollFollowRef = useRef(createScrollFollowState());
@@ -937,10 +944,13 @@ export function ConversationPane({
   const sessionMessages = sessionId
     ? (snapshot.messagesBySession[sessionId] ?? [])
     : [];
-  const sessionCapsForHooks = useMemo(
-    () => resolveSessionCapabilities(session, snapshot),
-    [session, snapshot],
-  );
+  const sessionCapsForHooks = useMemo(() => {
+    const effective =
+      session?.isDraft && !session.provider && snapshot.activeProvider
+        ? { ...session, provider: snapshot.activeProvider }
+        : session;
+    return resolveSessionCapabilities(effective, snapshot);
+  }, [session, snapshot]);
   const sessionMessagesRef = useRef(sessionMessages);
   sessionMessagesRef.current = sessionMessages;
 
@@ -3008,6 +3018,71 @@ export function ConversationPane({
                 : undefined
             }
             gitStatus={sessionGitStatus}
+            canAttachDirectories={canAttachAdditionalDirectories(
+              session,
+              sessionCaps,
+              composerHostOnline,
+            )}
+            onAddAdditionalDirectory={
+              bridge.setDraftAdditionalDirectories
+                ? (dirPath) => {
+                    const prev = session.draftAdditionalDirectories ?? [];
+                    bridge.setDraftAdditionalDirectories!(session.id, [
+                      ...prev,
+                      dirPath,
+                    ]);
+                  }
+                : undefined
+            }
+            onRemoveAdditionalDirectory={
+              bridge.setDraftAdditionalDirectories
+                ? (dirPath) => {
+                    const prev = session.draftAdditionalDirectories ?? [];
+                    bridge.setDraftAdditionalDirectories!(
+                      session.id,
+                      prev.filter((d) => d !== dirPath),
+                    );
+                  }
+                : undefined
+            }
+            onPickAdditionalDirectory={
+              bridge.setDraftAdditionalDirectories
+                ? async () => {
+                    if (!session.isDraft) return null;
+                    if (session.isRemote) {
+                      setRemoteExtraDirModal({
+                        sessionId: session.id,
+                        nodeId: session.hostId,
+                        hostName: session.hostName || "远程主机",
+                      });
+                      return null;
+                    }
+                    if (!bridge.pickDirectory) return null;
+                    const res = await bridge.pickDirectory(session.hostId, {
+                      defaultPath: session.cwd || undefined,
+                      title: "选择附加参考目录",
+                    });
+                    if (!res.ok) {
+                      if (res.code === "BROWSE_REQUIRED") {
+                        setRemoteExtraDirModal({
+                          sessionId: session.id,
+                          nodeId: session.hostId,
+                          hostName: session.hostName || "远程主机",
+                        });
+                      }
+                      return null;
+                    }
+                    const picked = res.path?.trim();
+                    if (!picked) return null;
+                    const prev = session.draftAdditionalDirectories ?? [];
+                    bridge.setDraftAdditionalDirectories!(session.id, [
+                      ...prev,
+                      picked,
+                    ]);
+                    return picked;
+                  }
+                : undefined
+            }
           />
         )}
       </div>
@@ -3040,6 +3115,28 @@ export function ConversationPane({
           sessions={[session]}
           onCancel={() => setDeleteModalOpen(false)}
           onConfirm={handleConfirmDeleteArchived}
+        />
+      )}
+      {remoteExtraDirModal && (
+        <RemoteDirModal
+          nodeId={remoteExtraDirModal.nodeId}
+          hostName={remoteExtraDirModal.hostName}
+          title="附加参考目录"
+          confirmLabel="附加此目录"
+          onSelectPath={(dirPath) => {
+            if (
+              bridge.setDraftAdditionalDirectories &&
+              session.isDraft &&
+              session.id === remoteExtraDirModal.sessionId
+            ) {
+              const prev = session.draftAdditionalDirectories ?? [];
+              bridge.setDraftAdditionalDirectories(session.id, [
+                ...prev,
+                dirPath,
+              ]);
+            }
+          }}
+          onClose={() => setRemoteExtraDirModal(null)}
         />
       )}
       <ImageLightbox

@@ -5,6 +5,7 @@ import {
   HOST_AUTH_TERMINAL_STATES,
   HOST_ENGINE_AUTH_STATES,
   HOST_ENGINE_PROTOCOLS,
+  HOST_MCP_TRANSPORTS,
   HOST_PERMISSION_DECISIONS,
   HOST_PERMISSION_MODES,
   HOST_PROMPT_DELIVERY_MODES,
@@ -25,6 +26,7 @@ import {
   parseHostAuthTerminalState,
   parseHostEngineAuthState,
   parseHostEngineProtocol,
+  parseHostMcpTransport,
   parseHostPermissionDecision,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
@@ -59,6 +61,12 @@ import {
   type HostEngineCapabilities,
   type HostEngineLogoutRequest,
   type HostEngineLogoutResponse,
+  type HostEngineMcpBudgetState,
+  type HostEngineMcpDefaultsRequest,
+  type HostEngineMcpDefaultsResponse,
+  type HostMcpCatalogResponse,
+  type HostMcpServerSummary,
+  type HostMcpTransport,
   type HostPendingPermissionSummary,
   type HostPendingQuestion,
   type HostQuotaRefreshRequest,
@@ -99,10 +107,11 @@ import {
 describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
   it('exposes the canonical permission mode list and route constants', () => {
     assert.deepEqual(HOST_PERMISSION_MODES, ['plan', 'default', 'auto-edit', 'full-access'])
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 22)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 23)
     assert.deepEqual(METIS_RUNTIME_ROUTES, {
       engines: '/api/metis/runtime/engines',
       quotas: '/api/metis/runtime/quotas',
+      mcpCatalog: '/api/metis/runtime/mcp',
       engineAuthStatus: '/api/metis/runtime/auth/status',
       engineAuthenticate: '/api/metis/runtime/auth/login',
       engineLogout: '/api/metis/runtime/auth/logout',
@@ -1093,6 +1102,96 @@ describe('Phase 2 & 3 runtime constants, parsers, and contracts', () => {
     assert.equal(asUnion.kind, 'cursor_update')
     assert.equal(asUnion.cursorId, 'cur-43')
     assert.equal(asUnion.turnIndex, 2)
+  })
+
+  it('validates M6 sanitized MCP catalog, engine MCP defaults, and session summary contracts', () => {
+    assert.deepEqual(HOST_MCP_TRANSPORTS, ['stdio', 'http', 'sse'])
+    assert.equal(parseHostMcpTransport('stdio'), 'stdio')
+    assert.equal(parseHostMcpTransport('  HTTP '), 'http')
+    assert.equal(parseHostMcpTransport('SSE'), 'sse')
+    assert.equal(parseHostMcpTransport('ws'), undefined)
+    assert.equal(parseHostMcpTransport(null), undefined)
+
+    const transport: HostMcpTransport = 'stdio'
+    const server: HostMcpServerSummary = {
+      name: 'filesystem',
+      transport,
+      enabled: true,
+      status: 'connected',
+      toolsCount: 6,
+      estimatedSchemaBytes: 4096,
+    }
+    const degradedServer: HostMcpServerSummary = {
+      name: 'remote-docs',
+      transport: 'http',
+      enabled: true,
+      status: 'error',
+      errorMessage: 'Connection refused',
+    }
+    const budgetState: HostEngineMcpBudgetState = {
+      maxMcpSchemaBytes: 12288,
+      defaultServerNames: ['filesystem'],
+    }
+    const catalog: HostMcpCatalogResponse = {
+      servers: [server, degradedServer],
+      engines: {
+        'acp:codex': budgetState,
+      },
+    }
+    const defaultsReq: HostEngineMcpDefaultsRequest = {
+      engineId: 'acp:codex',
+      serverNames: ['filesystem', 'remote-docs'],
+    }
+    const defaultsRes: HostEngineMcpDefaultsResponse = {
+      ok: true,
+      engineId: 'acp:codex',
+      serverNames: ['filesystem', 'remote-docs'],
+      totalEstimatedBytes: 4096,
+      maxMcpSchemaBytes: 12288,
+      message: 'Saved default MCP servers',
+    }
+    const engine: HostRuntimeEngineDescriptor = {
+      engineId: 'acp:codex',
+      displayName: 'Codex ACP',
+      protocol: 'acp',
+      available: true,
+      capabilities: {
+        ...DEFAULT_HOST_RUNTIME_CAPABILITIES,
+        supportsAdditionalDirectories: true,
+        supportsStdioMcp: true,
+        supportsHttpMcp: true,
+      },
+      maxMcpSchemaBytes: 12288,
+      defaultMcpServerNames: ['filesystem'],
+    }
+    const createReq: HostCreateSessionRequest = {
+      provider: 'acp:codex',
+      cwd: '/repo',
+      additionalDirectories: ['/shared/types'],
+      mcpServerNames: ['filesystem'],
+    }
+    const summary: HostSessionSummary = {
+      sessionId: 'acp-codex-m6',
+      engineId: 'acp:codex',
+      protocol: 'acp',
+      cwd: '/repo',
+      state: 'idle',
+      archived: false,
+      additionalDirectories: ['/shared/types'],
+      mcpServerNames: ['filesystem'],
+      capabilities: engine.capabilities,
+    }
+
+    assert.equal(METIS_RUNTIME_ROUTES.mcpCatalog, '/api/metis/runtime/mcp')
+    assert.equal(catalog.servers.length, 2)
+    assert.equal(catalog.engines['acp:codex']?.maxMcpSchemaBytes, 12288)
+    assert.deepEqual(defaultsReq.serverNames, ['filesystem', 'remote-docs'])
+    assert.equal(defaultsRes.ok, true)
+    assert.equal(engine.maxMcpSchemaBytes, 12288)
+    assert.deepEqual(engine.defaultMcpServerNames, ['filesystem'])
+    assert.deepEqual(createReq.mcpServerNames, ['filesystem'])
+    assert.deepEqual(summary.additionalDirectories, ['/shared/types'])
+    assert.deepEqual(summary.mcpServerNames, ['filesystem'])
   })
 })
 
