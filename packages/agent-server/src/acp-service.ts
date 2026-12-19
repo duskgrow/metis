@@ -27,6 +27,8 @@ import {
   type HostEngineLogoutResponse,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
+  type HostSessionForkResponse,
+  type HostSessionRewindResponse,
   type MetisElicitationAction,
   type MetisNoticeSeverity,
   type MetisPlanEntry,
@@ -41,7 +43,11 @@ import {
   AuthTerminalManager,
   type AuthTerminalSpawnFn,
 } from './auth-terminal-manager.ts'
-import { MAX_HOST_RUNTIME_BODY_BYTES } from './host-runtime.ts'
+import {
+  MAX_HOST_RUNTIME_BODY_BYTES,
+  toAcpHostSessionSummary,
+} from './host-runtime.ts'
+import { toHostSessionConfigOptions } from './host-runtime-events.ts'
 import {
   sanitizeQuotaErrorMessage,
   toProviderQuotaSnapshot,
@@ -387,6 +393,10 @@ export interface AcpSessionSummary {
   readonly subagentCanCancel?: boolean
   readonly subagentTiming?: AcpSubagentTiming
   readonly subagentChildren?: ReadonlyArray<AcpSubagentChildSummary>
+  readonly forkedFromSessionId?: string
+  readonly forkedAtSeq?: number
+  readonly forkedAtCursorId?: string
+  readonly latestCursorId?: string
 }
 
 export interface PersistedAcpSessionFile {
@@ -427,6 +437,12 @@ export interface PersistedAcpSessionFile {
   readonly subagentSource?: AcpSubagentSource
   readonly subagentTiming?: AcpSubagentTiming
   readonly subagentChildren?: ReadonlyArray<AcpSubagentChildSummary>
+  readonly forkedFromSessionId?: string
+  readonly forkedAtSeq?: number
+  readonly forkedAtCursorId?: string
+  readonly latestCursorId?: string
+  /** Monotonic counter bumped on history-rewriting operations such as rewind. */
+  readonly historyRevision?: number
   /** Highest seq affected by coalescing/truncation; cursors below it require a full replay. */
   readonly compactedUpToSeq?: number
   readonly nextSeq: number
@@ -547,9 +563,14 @@ interface TrackedSession {
   subagentSource?: AcpSubagentSource
   subagentTiming?: AcpSubagentTiming
   subagentChildren?: AcpSubagentChildSummary[]
+  forkedFromSessionId?: string
+  forkedAtSeq?: number
+  forkedAtCursorId?: string
+  latestCursorId?: string
   readonly events: AcpSessionEventEnvelope[]
   nextSeq: number
   compactedUpToSeq: number
+  historyRevision: number
   activePrompts: number
   readonly pendingPermissions: Map<string, PendingPermissionEntry>
   readonly pendingElicitations: Map<string, PendingElicitationEntry>
@@ -1002,6 +1023,50 @@ export function coalesceSessionEvents(
     out.push(env)
   }
   return out
+}
+
+function findLastCursorId(events: readonly AcpSessionEventEnvelope[]): string | undefined {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]?.event
+    if (ev?.kind === 'cursor_update') {
+      const id = optStr(ev.cursorId)
+      if (id) return id
+    }
+  }
+  return undefined
+}
+
+function findRewindBoundaryIndex(
+  events: readonly AcpSessionEventEnvelope[],
+  cursorId: string | undefined,
+  messageId: string | undefined,
+): number {
+  if (cursorId) {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]?.event
+      if (ev?.kind === 'cursor_update' && ev.cursorId === cursorId) {
+        return i
+      }
+    }
+  }
+  if (messageId) {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]?.event
+      if (ev?.kind === 'cursor_update' && ev.messageId === messageId) {
+        return i
+      }
+    }
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]?.event
+      if (
+        (ev?.kind === 'message_chunk' || ev?.kind === 'session_message') &&
+        ev.messageId === messageId
+      ) {
+        return i
+      }
+    }
+  }
+  return -1
 }
 
 function resolveUserShellPath(): Promise<string | undefined> {
@@ -2154,6 +2219,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       subagentName: tracked.subagentName,
       subagentCanCancel: tracked.subagentCanCancel,
       pendingPermissionIds: Array.from(tracked.pendingPermissions.keys()),
+      latestCursorId: tracked.latestCursorId,
+      historyRevision: tracked.historyRevision,
     })
   }
 
@@ -3412,6 +3479,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       events: [],
       nextSeq: 1,
       compactedUpToSeq: 0,
+      historyRevision: 0,
       activePrompts: 0,
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),
@@ -4229,6 +4297,307 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     await this.deleteSession(sessionId, { force: true })
   }
 
+  async forkSession(
+    sessionId: string,
+    opts?: {
+      readonly cursorId?: string
+      readonly title?: string
+      readonly cwd?: string
+      readonly additionalDirectories?: readonly string[]
+      readonly mcpServers?: readonly AcpMcpServerSpec[]
+    },
+  ): Promise<HostSessionForkResponse> {
+    await this.ensurePersistedSessionsLoaded()
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) {
+      throw new AcpServiceError(404, 'SESSION_NOT_FOUND', `Unknown ACP session: ${sessionId}`)
+    }
+    if (tracked.origin === 'subagent') {
+      throw new AcpServiceError(400, 'SUBAGENT_READ_ONLY', '子代理会话不支持分叉')
+    }
+    if (this.isTrackedSessionBusy(tracked)) {
+      throw new AcpServiceError(
+        409,
+        'SESSION_BUSY',
+        '会话正在运行或等待交互，请先停止后再分叉',
+      )
+    }
+
+    const driver = this.getDriver(tracked.driverId)
+    if (!driver) {
+      throw new JsonRpcError(-32602, `Unknown ACP engine driver: ${tracked.driverId}`)
+    }
+
+    await this.ensureSessionLive(tracked)
+
+    const newSessionId = `acp-${driver.id}-${randomUUID()}`
+    const requestedCursorId = optStr(opts?.cursorId)
+    const resolvedCwd = opts?.cwd?.trim() ? expandHostCwd(opts.cwd) : tracked.cwd
+    const additionalDirectories =
+      opts?.additionalDirectories && opts.additionalDirectories.length > 0
+        ? opts.additionalDirectories
+            .map((d) => d.trim())
+            .filter((d) => d.length > 0)
+            .map((d) => expandHostCwd(d))
+        : undefined
+
+    const result = await this.supervisor.forkSession(sessionId, {
+      ...(requestedCursorId ? { cursorId: requestedCursorId } : {}),
+      cwd: resolvedCwd,
+      ...(additionalDirectories && additionalDirectories.length > 0
+        ? { additionalDirectories }
+        : {}),
+      ...(opts?.mcpServers !== undefined ? { mcpServers: opts.mcpServers } : {}),
+      ...(driver.supportsSharedProcess === true ? { newSessionKey: newSessionId } : {}),
+    })
+
+    if (!result.supported) {
+      return {
+        ok: false,
+        supported: false,
+        message: '当前引擎不支持会话分叉',
+      }
+    }
+    if (!result.sessionId) {
+      return {
+        ok: false,
+        supported: true,
+        message: '会话分叉未返回新会话标识',
+      }
+    }
+
+    const sourceEvents = coalesceSessionEvents(tracked.events)
+    let prefixEvents: AcpSessionEventEnvelope[]
+    let forkedAtSeq: number | undefined
+
+    if (requestedCursorId) {
+      const cursorIdx = findRewindBoundaryIndex(sourceEvents, requestedCursorId, undefined)
+      if (cursorIdx >= 0) {
+        prefixEvents = sourceEvents.slice(0, cursorIdx + 1)
+        forkedAtSeq = sourceEvents[cursorIdx]!.seq
+      } else {
+        prefixEvents = [...sourceEvents]
+        forkedAtSeq =
+          sourceEvents[sourceEvents.length - 1]?.seq ??
+          (tracked.nextSeq > 1 ? tracked.nextSeq - 1 : 0)
+      }
+    } else {
+      prefixEvents = [...sourceEvents]
+      forkedAtSeq =
+        sourceEvents[sourceEvents.length - 1]?.seq ??
+        (tracked.nextSeq > 1 ? tracked.nextSeq - 1 : 0)
+    }
+
+    const forkedAtCursorId =
+      requestedCursorId ?? tracked.latestCursorId ?? findLastCursorId(prefixEvents)
+    const nowMs = this.now()
+    const clonedEvents: AcpSessionEventEnvelope[] = prefixEvents.map((env, index) => {
+      const clonedEvent = structuredClone(env.event)
+      const rewrittenEvent: AcpSessionEvent =
+        'sessionId' in clonedEvent && clonedEvent.sessionId !== undefined
+          ? ({ ...clonedEvent, sessionId: newSessionId } as AcpSessionEvent)
+          : clonedEvent
+      return {
+        seq: index + 1,
+        timestamp: Number.isFinite(env.timestamp) ? env.timestamp : nowMs,
+        event: rewrittenEvent,
+      }
+    })
+
+    const effectiveConfigOptions =
+      result.configOptions && result.configOptions.length > 0
+        ? result.configOptions
+        : tracked.configOptions
+    const effectiveCommands =
+      result.availableCommands && result.availableCommands.length > 0
+        ? result.availableCommands
+        : tracked.availableCommands
+    const meta = deriveConfigMetadata(effectiveConfigOptions)
+    const liveSession =
+      this.supervisor.getSession(newSessionId) ?? this.supervisor.getSession(sessionId)
+    const effectiveCapabilities = liveSession?.capabilities ?? tracked.capabilities
+    const resolvedTitle = optStr(opts?.title) ?? tracked.title
+    const resolvedModel = meta.model ?? tracked.model
+    const resolvedMode = meta.mode ?? tracked.mode
+    const resolvedThoughtLevel = meta.thoughtLevel ?? tracked.thoughtLevel
+    const resolvedProtocolVersion =
+      effectiveCapabilities?.protocolVersion ?? tracked.protocolVersion
+
+    const forkedTracked: TrackedSession = {
+      sessionId: newSessionId,
+      driverId: tracked.driverId,
+      driverName: tracked.driverName,
+      cwd: resolvedCwd,
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
+      state: 'idle',
+      createdAtMs: nowMs,
+      lastActivityMs: nowMs,
+      archived: false,
+      driverSessionId: result.sessionId,
+      permissionMode: this.resolvePermissionMode(tracked),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(resolvedMode ? { mode: resolvedMode } : {}),
+      ...(resolvedThoughtLevel ? { thoughtLevel: resolvedThoughtLevel } : {}),
+      ...(resolvedProtocolVersion ? { protocolVersion: resolvedProtocolVersion } : {}),
+      ...(effectiveCapabilities ? { capabilities: effectiveCapabilities } : {}),
+      ...(tracked.isWorktree !== undefined ? { isWorktree: tracked.isWorktree } : {}),
+      ...(tracked.mainRepoRoot ? { mainRepoRoot: tracked.mainRepoRoot } : {}),
+      ...(tracked.branch ? { branch: tracked.branch } : {}),
+      configOptions: effectiveConfigOptions,
+      availableCommands: effectiveCommands,
+      plan: null,
+      ...(tracked.tier ? { tier: tracked.tier } : {}),
+      forkedFromSessionId: sessionId,
+      ...(forkedAtSeq !== undefined ? { forkedAtSeq } : {}),
+      ...(forkedAtCursorId ? { forkedAtCursorId } : {}),
+      ...(forkedAtCursorId ? { latestCursorId: forkedAtCursorId } : {}),
+      events: clonedEvents,
+      nextSeq: clonedEvents.length + 1,
+      compactedUpToSeq: 0,
+      historyRevision: 0,
+      activePrompts: 0,
+      pendingPermissions: new Map(),
+      pendingElicitations: new Map(),
+      compactionSummaryBuffers: new Map(),
+    }
+
+    this.trackedSessions.set(newSessionId, forkedTracked)
+    if (driver.supportsSharedProcess === true) {
+      await this.ensureEnginePermissionBaseline(forkedTracked)
+    }
+    this.flushSessionNow(forkedTracked)
+    this.eventBus.notify(newSessionId)
+
+    const summary = toAcpHostSessionSummary(this.toSessionSummary(forkedTracked))
+    return {
+      ok: true,
+      supported: true,
+      session: summary,
+      sessionId: newSessionId,
+      forkedFromSessionId: sessionId,
+      ...(forkedAtSeq !== undefined ? { forkedAtSeq } : {}),
+      ...(forkedAtCursorId ? { forkedAtCursorId } : {}),
+    }
+  }
+
+  async rewindSession(
+    sessionId: string,
+    opts?: {
+      readonly cursorId?: string
+      readonly messageId?: string
+    },
+  ): Promise<HostSessionRewindResponse> {
+    await this.ensurePersistedSessionsLoaded()
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) {
+      throw new AcpServiceError(404, 'SESSION_NOT_FOUND', `Unknown ACP session: ${sessionId}`)
+    }
+    if (tracked.origin === 'subagent') {
+      throw new AcpServiceError(400, 'SUBAGENT_READ_ONLY', '子代理会话不支持回退')
+    }
+    if (tracked.archived) {
+      throw new AcpServiceError(409, 'SESSION_ARCHIVED', '该会话已归档，请先恢复后再回退')
+    }
+    if (this.isTrackedSessionBusy(tracked)) {
+      throw new AcpServiceError(
+        409,
+        'SESSION_BUSY',
+        '会话正在运行或等待交互，请先停止后再回退',
+      )
+    }
+
+    await this.ensureSessionLive(tracked)
+
+    const requestedCursorId = optStr(opts?.cursorId)
+    const requestedMessageId = optStr(opts?.messageId)
+    const result = await this.supervisor.rewindSession(sessionId, {
+      ...(requestedCursorId ? { cursorId: requestedCursorId } : {}),
+      ...(requestedMessageId ? { messageId: requestedMessageId } : {}),
+    })
+
+    if (!result.supported) {
+      return {
+        ok: false,
+        supported: false,
+        sessionId,
+        message: '当前引擎不支持会话回退',
+      }
+    }
+    if (!result.ok) {
+      const unresolvedCursor = optStr(result.cursorId) ?? requestedCursorId
+      return {
+        ok: false,
+        supported: true,
+        sessionId,
+        ...(unresolvedCursor ? { cursorId: unresolvedCursor } : {}),
+        message: '会话回退未完成',
+      }
+    }
+
+    const preRewindNextSeq = tracked.nextSeq
+    const targetCursorId = optStr(result.cursorId) ?? requestedCursorId
+    let boundaryIdx = findRewindBoundaryIndex(tracked.events, targetCursorId, requestedMessageId)
+    if (boundaryIdx < 0 && requestedCursorId && requestedCursorId !== targetCursorId) {
+      boundaryIdx = findRewindBoundaryIndex(tracked.events, requestedCursorId, requestedMessageId)
+    }
+
+    let truncatedFromSeq: number | undefined
+    if (boundaryIdx >= 0 && boundaryIdx + 1 < tracked.events.length) {
+      const removed = tracked.events.splice(boundaryIdx + 1)
+      truncatedFromSeq = removed[0]?.seq
+    }
+
+    this.cancelPendingInteractions(tracked, { emitEvents: false })
+    tracked.plan = null
+    tracked.compactionSummaryBuffers.clear()
+    tracked.state = 'idle'
+    tracked.lastActivityMs = this.now()
+
+    const resolvedCursorId =
+      optStr(result.cursorId) ?? requestedCursorId ?? findLastCursorId(tracked.events)
+    tracked.latestCursorId = resolvedCursorId
+
+    if (result.configOptions && result.configOptions.length > 0) {
+      tracked.configOptions = result.configOptions
+      this.syncDerivedConfigMeta(tracked)
+    }
+
+    tracked.historyRevision += 1
+    if (truncatedFromSeq !== undefined) {
+      // Advance compactedUpToSeq to preRewindNextSeq and nextSeq past it so every
+      // client holding a pre-rewind sinceSeq (including truncatedFromSeq..preRewindLastSeq)
+      // fails closed with truncated: true and reloads cleanly without looping.
+      tracked.compactedUpToSeq = Math.max(tracked.compactedUpToSeq, preRewindNextSeq)
+      tracked.nextSeq = Math.max(tracked.nextSeq, preRewindNextSeq) + 1
+    }
+
+    this.flushSessionNow(tracked)
+    this.eventBus.notify(sessionId)
+
+    const rewindsFiles =
+      result.rewindsFiles !== undefined
+        ? result.rewindsFiles
+        : tracked.capabilities?.rewindsFiles
+    const normalizedConfigOptions =
+      result.configOptions && result.configOptions.length > 0
+        ? toHostSessionConfigOptions(result.configOptions)
+        : undefined
+    const summary = toAcpHostSessionSummary(this.toSessionSummary(tracked))
+
+    return {
+      ok: true,
+      supported: true,
+      sessionId,
+      ...(resolvedCursorId ? { cursorId: resolvedCursorId } : {}),
+      ...(rewindsFiles !== undefined ? { rewindsFiles } : {}),
+      ...(truncatedFromSeq !== undefined ? { truncatedFromSeq } : {}),
+      ...(normalizedConfigOptions && normalizedConfigOptions.length > 0
+        ? { configOptions: normalizedConfigOptions }
+        : {}),
+      session: summary,
+    }
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true
     this.eventBus.dispose()
@@ -4552,6 +4921,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         events: [],
         nextSeq: 1,
         compactedUpToSeq: 0,
+        historyRevision: 0,
         activePrompts: 0,
         pendingPermissions: new Map(),
         pendingElicitations: new Map(),
@@ -4776,6 +5146,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             events: [],
             nextSeq: 1,
             compactedUpToSeq: 0,
+            historyRevision: 0,
             activePrompts: 0,
             pendingPermissions: new Map(),
             pendingElicitations: new Map(),
@@ -5425,6 +5796,22 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         cache.verificationUrl = event.verificationUrl
         break
       }
+      case 'cursor_update': {
+        const cursorId = optStr(event.cursorId)
+        if (!cursorId) return
+        tracked.latestCursorId = cursorId
+        this.appendTrackedEvent(
+          tracked,
+          {
+            ...event,
+            sessionId: tracked.sessionId,
+            cursorId,
+          },
+          ts,
+        )
+        this.flushSessionNow(tracked)
+        return
+      }
     }
 
     this.appendTrackedEvent(tracked, event, ts)
@@ -5877,6 +6264,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         : {}),
       ...(tracked.subagentTiming ? { subagentTiming: tracked.subagentTiming } : {}),
       ...(subagentChildren ? { subagentChildren } : {}),
+      ...(tracked.forkedFromSessionId ? { forkedFromSessionId: tracked.forkedFromSessionId } : {}),
+      ...(tracked.forkedAtSeq !== undefined ? { forkedAtSeq: tracked.forkedAtSeq } : {}),
+      ...(tracked.forkedAtCursorId ? { forkedAtCursorId: tracked.forkedAtCursorId } : {}),
+      ...(tracked.latestCursorId ? { latestCursorId: tracked.latestCursorId } : {}),
     }
   }
 
@@ -6127,6 +6518,11 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.subagentSource ? { subagentSource: tracked.subagentSource } : {}),
       ...(tracked.subagentTiming ? { subagentTiming: tracked.subagentTiming } : {}),
       ...(subagentChildren ? { subagentChildren } : {}),
+      ...(tracked.forkedFromSessionId ? { forkedFromSessionId: tracked.forkedFromSessionId } : {}),
+      ...(tracked.forkedAtSeq !== undefined ? { forkedAtSeq: tracked.forkedAtSeq } : {}),
+      ...(tracked.forkedAtCursorId ? { forkedAtCursorId: tracked.forkedAtCursorId } : {}),
+      ...(tracked.latestCursorId ? { latestCursorId: tracked.latestCursorId } : {}),
+      ...(tracked.historyRevision > 0 ? { historyRevision: tracked.historyRevision } : {}),
       ...(compactedUpToSeq > 0 ? { compactedUpToSeq } : {}),
       nextSeq: tracked.nextSeq,
       events: boundedEvents,
@@ -6355,6 +6751,19 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       origin === 'subagent' && raw.state === 'error' ? 'error' : 'idle'
     const subagentTiming = parsePersistedSubagentTiming(raw.subagentTiming, true)
     const subagentChildren = parsePersistedSubagentChildren(raw.subagentChildren)
+    const forkedFromSessionId = optStr(raw.forkedFromSessionId)
+    const forkedAtSeq =
+      typeof raw.forkedAtSeq === 'number' && Number.isFinite(raw.forkedAtSeq) && raw.forkedAtSeq >= 0
+        ? Math.floor(raw.forkedAtSeq)
+        : undefined
+    const forkedAtCursorId = optStr(raw.forkedAtCursorId)
+    const latestCursorId = optStr(raw.latestCursorId) ?? findLastCursorId(events)
+    const historyRevision =
+      typeof raw.historyRevision === 'number' &&
+      Number.isFinite(raw.historyRevision) &&
+      raw.historyRevision >= 0
+        ? Math.floor(raw.historyRevision)
+        : 0
 
     return {
       sessionId,
@@ -6401,9 +6810,14 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(subagentSource ? { subagentSource } : {}),
       ...(subagentTiming ? { subagentTiming } : {}),
       ...(subagentChildren ? { subagentChildren } : {}),
+      ...(forkedFromSessionId ? { forkedFromSessionId } : {}),
+      ...(forkedAtSeq !== undefined ? { forkedAtSeq } : {}),
+      ...(forkedAtCursorId ? { forkedAtCursorId } : {}),
+      ...(latestCursorId ? { latestCursorId } : {}),
       events,
       nextSeq,
       compactedUpToSeq: loadedCompactedUpToSeq,
+      historyRevision,
       activePrompts: 0,
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),

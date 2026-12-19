@@ -31,6 +31,7 @@ interface CachedSessionMessages {
   tailElapsedMs: number | undefined;
   tailTurnChangesSeq: number | undefined;
   tailTurnNumber: number | undefined;
+  tailCursorId: string | undefined;
   tailReceiptStatus: string | undefined;
   tailCompactionKey: string | undefined;
   tailSystemContextKey: string | undefined;
@@ -383,6 +384,7 @@ function prefixMessageMatchesClone(src: MessageItem, cloned: MessageItem): boole
     src.streaming !== cloned.streaming ||
     src.turnChangesSeq !== cloned.turnChangesSeq ||
     src.turnNumber !== cloned.turnNumber ||
+    src.cursorId !== cloned.cursorId ||
     src.elapsedMs !== cloned.elapsedMs ||
     (src.mediaAttachments?.length ?? -1) !== (cloned.mediaAttachments?.length ?? -1) ||
     src.receipt?.status !== cloned.receipt?.status ||
@@ -453,6 +455,7 @@ function measureTailSignature(list: MessageItem[]): Omit<
     tailElapsedMs: tail?.elapsedMs,
     tailTurnChangesSeq: tail?.turnChangesSeq,
     tailTurnNumber: tail?.turnNumber,
+    tailCursorId: tail?.cursorId,
     tailReceiptStatus: tail?.receipt?.status,
     tailCompactionKey: messageCompactionKey(tail),
     tailSystemContextKey: messageSystemContextKey(tail),
@@ -476,6 +479,7 @@ function tailSignatureMatches(
     cached.tailElapsedMs === sig.tailElapsedMs &&
     cached.tailTurnChangesSeq === sig.tailTurnChangesSeq &&
     cached.tailTurnNumber === sig.tailTurnNumber &&
+    cached.tailCursorId === sig.tailCursorId &&
     cached.tailReceiptStatus === sig.tailReceiptStatus &&
     cached.tailCompactionKey === sig.tailCompactionKey &&
     cached.tailSystemContextKey === sig.tailSystemContextKey

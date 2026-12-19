@@ -723,6 +723,25 @@
 .msg-action-btn.copied {
   color: var(--metis-status-online);
 }
+.msg-action-divider {
+  width: 1px;
+  height: 11px;
+  margin: 0 2px;
+  background: var(--metis-border-hairline, var(--metis-border-subtle));
+  flex-shrink: 0;
+}
+.msg-action-btn-rewind {
+  color: var(--metis-text-muted);
+}
+.msg-action-btn-rewind:hover,
+.msg-action-btn-rewind:focus-visible {
+  background: color-mix(
+    in oklch,
+    var(--metis-status-danger) 10%,
+    var(--metis-bg-hover)
+  );
+  color: var(--metis-status-danger);
+}
 
 /* Jump-to-Message Highlight Flash */
 @keyframes metis-msg-jump-flash-assistant {

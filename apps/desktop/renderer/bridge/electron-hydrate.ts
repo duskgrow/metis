@@ -455,6 +455,11 @@ export function mergeNodeSessions(
           : undefined;
     const nextOrigin = s.origin ?? prev.origin;
     const nextParentSessionId = s.parentSessionId ?? prev.parentSessionId;
+    const nextForkedFromSessionId =
+      s.forkedFromSessionId ?? prev.forkedFromSessionId;
+    const nextForkedAtSeq = s.forkedAtSeq ?? prev.forkedAtSeq;
+    const nextForkedAtCursorId = s.forkedAtCursorId ?? prev.forkedAtCursorId;
+    const nextLatestCursorId = s.latestCursorId ?? prev.latestCursorId;
     const nextSubagentMode = s.subagentMode ?? prev.subagentMode;
     const nextSubagentLabel = s.subagentLabel ?? prev.subagentLabel;
     const nextSubagentName = s.subagentName ?? prev.subagentName;
@@ -520,6 +525,18 @@ export function mergeNodeSessions(
       ...(nextOrigin !== undefined ? { origin: nextOrigin } : {}),
       ...(nextParentSessionId !== undefined
         ? { parentSessionId: nextParentSessionId }
+        : {}),
+      ...(nextForkedFromSessionId !== undefined
+        ? { forkedFromSessionId: nextForkedFromSessionId }
+        : {}),
+      ...(nextForkedAtSeq !== undefined
+        ? { forkedAtSeq: nextForkedAtSeq }
+        : {}),
+      ...(nextForkedAtCursorId !== undefined
+        ? { forkedAtCursorId: nextForkedAtCursorId }
+        : {}),
+      ...(nextLatestCursorId !== undefined
+        ? { latestCursorId: nextLatestCursorId }
         : {}),
       ...(nextSubagentMode !== undefined
         ? { subagentMode: nextSubagentMode }
@@ -1091,6 +1108,19 @@ export function normalizeHostSessionSummaries(
       ...(engineLabel ? { engineLabel } : {}),
       ...(summary.parentSessionId
         ? { parentSessionId: summary.parentSessionId }
+        : {}),
+      ...(summary.forkedFromSessionId
+        ? { forkedFromSessionId: summary.forkedFromSessionId }
+        : {}),
+      ...(typeof summary.forkedAtSeq === "number" &&
+      Number.isFinite(summary.forkedAtSeq)
+        ? { forkedAtSeq: summary.forkedAtSeq }
+        : {}),
+      ...(summary.forkedAtCursorId
+        ? { forkedAtCursorId: summary.forkedAtCursorId }
+        : {}),
+      ...(summary.latestCursorId
+        ? { latestCursorId: summary.latestCursorId }
         : {}),
       ...(origin ? { origin } : {}),
       ...(subagentMode ? { subagentMode } : {}),

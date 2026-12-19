@@ -76,6 +76,7 @@ import {
   SessionContextMenu,
   type ContextMenuState,
 } from "./SessionContextMenu";
+import { resolveSessionCapabilities } from "./fork-rewind-utils";
 import { SessionPeekCard, type PeekState } from "./SessionPeekCard";
 import { type SettingsTab } from "./SettingsModal";
 import { SidebarRow, type RowDragHandlers } from "./SidebarRow";
@@ -3302,13 +3303,18 @@ export function Sidebar({
         when: (ctx) => {
           if (!canRunRowAction(ctx)) return false;
           const target = resolveTargetSession();
-          return Boolean(target && !target.archived && !isSubagentSession(target));
+          if (!target || target.archived || isSubagentSession(target)) {
+            return false;
+          }
+          return resolveSessionCapabilities(target, sidebarCmdRef.current.snapshot)
+            .canFork;
         },
         run: () => {
           const target = resolveTargetSession();
           if (!target || target.archived || isSubagentSession(target)) return;
           const s = sidebarCmdRef.current;
           if (
+            resolveSessionCapabilities(target, s.snapshot).canFork &&
             hasCompletedTurn(target, s.snapshot.messagesBySession[target.id])
           ) {
             void s.bridge.forkSession(target.id);
@@ -3496,7 +3502,10 @@ export function Sidebar({
         onRestore={(item) => restoreSession(item.id)}
         liveNowMs={s.status === "running" ? liveNowMs : undefined}
         onFork={(item) => {
-          if (hasCompletedTurn(item, snapshot.messagesBySession[item.id]))
+          if (
+            resolveSessionCapabilities(item, snapshot).canFork &&
+            hasCompletedTurn(item, snapshot.messagesBySession[item.id])
+          )
             void bridge.forkSession(item.id);
         }}
         onStartRename={(id) => {
@@ -4433,6 +4442,10 @@ export function Sidebar({
       {contextMenu && (
         <SessionContextMenu
           menu={contextMenu}
+          capabilities={resolveSessionCapabilities(
+            contextMenu.session,
+            snapshot,
+          )}
           isAttachedSubagent={isAttachedSubagent(
             snapshot.sessions,
             contextMenu.session,

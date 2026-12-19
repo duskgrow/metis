@@ -66,6 +66,8 @@ const LEGACY_DSH_CAPABILITIES: HostRuntimeCapabilities = {
   supportsQueue: true,
   supportsSteer: true,
   supportsFork: true,
+  supportsCursorFork: true,
+  supportsRewind: false,
   supportsDelete: false,
   supportsResume: true,
   supportsQuestions: true,
@@ -1377,6 +1379,10 @@ export function convertLegacyAcpSessionSummary(
       : undefined;
   const subagentTiming = normalizeSubagentTiming(raw.subagentTiming);
   const subagentChildren = normalizeSubagentChildren(raw.subagentChildren);
+  const forkedFromSessionId = strTrim(raw, "forkedFromSessionId");
+  const forkedAtSeq = nonNegInt(raw.forkedAtSeq);
+  const forkedAtCursorId = strTrim(raw, "forkedAtCursorId");
+  const latestCursorId = strTrim(raw, "latestCursorId");
   const state = mapAcpStateToHostState(
     strTrim(raw, "state"),
     archived,
@@ -1423,6 +1429,10 @@ export function convertLegacyAcpSessionSummary(
     ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
     ...(subagentTiming ? { subagentTiming } : {}),
     ...(subagentChildren ? { subagentChildren } : {}),
+    ...(forkedFromSessionId ? { forkedFromSessionId } : {}),
+    ...(forkedAtSeq !== undefined ? { forkedAtSeq } : {}),
+    ...(forkedAtCursorId ? { forkedAtCursorId } : {}),
+    ...(latestCursorId ? { latestCursorId } : {}),
     capabilities: mergeLegacyRuntimeCapabilities(
       LEGACY_ACP_CAPABILITIES,
       raw.capabilities,
@@ -2354,6 +2364,19 @@ function convertLegacyAcpEventEnvelope(
         ...base,
         kind: "quota_update",
         quota,
+      };
+    }
+    case "cursor_update": {
+      const cursorId = strTrim(ev, "cursorId") ?? strTrim(ev, "cursor");
+      if (!cursorId) return undefined;
+      const messageId = strTrim(ev, "messageId") ?? strTrim(ev, "id");
+      const turnIndex = parseIntOpt(ev.turnIndex);
+      return {
+        ...base,
+        kind: "cursor_update",
+        cursorId,
+        ...(messageId ? { messageId } : {}),
+        ...(turnIndex !== undefined ? { turnIndex } : {}),
       };
     }
     default:

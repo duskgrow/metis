@@ -10,7 +10,9 @@ import type {
   HostQuotasResponse,
   HostSessionConfigResponse,
   HostSessionEventsResponse,
+  HostSessionForkResponse,
   HostSessionQuestionReplyResponse,
+  HostSessionRewindResponse,
   HostSessionsListResponse,
   MetisElicitationAction,
   MetisPromptResourceLink,
@@ -296,6 +298,7 @@ export interface ElectronDesktopApi {
       nodeId: string;
       sessionId: string;
       atSeq?: number;
+      cursorId?: string;
       messageId?: string;
       title?: string;
     }): RpcRes;
@@ -459,6 +462,23 @@ export interface ElectronDesktopApi {
       content?: Readonly<Record<string, unknown>>;
       answers?: Readonly<Record<string, unknown>>;
     }): RpcRes<HostSessionQuestionReplyResponse>;
+    sessionFork?(req: {
+      nodeId: string;
+      sessionId: string;
+      cursorId?: string;
+      atSeq?: number;
+      allowMigration?: boolean;
+      title?: string;
+      cwd?: string;
+      additionalDirectories?: readonly string[];
+      mcpServers?: readonly unknown[];
+    }): RpcRes<HostSessionForkResponse>;
+    sessionRewind?(req: {
+      nodeId: string;
+      sessionId: string;
+      cursorId?: string;
+      messageId?: string;
+    }): RpcRes<HostSessionRewindResponse>;
   };
   readonly chat?: {
     history(req: {

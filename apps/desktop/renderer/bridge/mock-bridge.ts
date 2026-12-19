@@ -538,7 +538,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       const cloned: SessionItem = {
         ...structuredClone(src),
         id,
-        title: `${src.title} (分支)`,
+        title: opts?.title?.trim() || `${src.title} (分支)`,
         status: "idle",
         unread: false,
         pinned: false,
@@ -546,16 +546,22 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         elapsed: undefined,
         updatedLabel: "刚刚",
         parentSessionId: src.id,
+        forkedFromSessionId: src.id,
         forkedAtSeq: opts?.atSeq,
+        ...(opts?.cursorId ? { forkedAtCursorId: opts.cursorId } : {}),
         draftPrefill: opts?.prefillDraft,
       };
       const srcMessages = state.messagesBySession[sessionId] ?? [];
       const atSeq = opts?.atSeq;
-      state.messagesBySession[id] = structuredClone(
-        atSeq !== undefined
-          ? srcMessages.filter((m) => m.seq <= atSeq)
-          : srcMessages,
-      );
+      const cursorId = opts?.cursorId;
+      let slicedMessages = srcMessages;
+      if (cursorId) {
+        const idx = srcMessages.findIndex((m) => m.cursorId === cursorId);
+        if (idx >= 0) slicedMessages = srcMessages.slice(0, idx + 1);
+      } else if (atSeq !== undefined) {
+        slicedMessages = srcMessages.filter((m) => m.seq <= atSeq);
+      }
+      state.messagesBySession[id] = structuredClone(slicedMessages);
       const srcIdx = state.sessions.findIndex((s) => s.id === sessionId);
       state.sessions.splice(srcIdx >= 0 ? srcIdx + 1 : 0, 0, cloned);
       if (state.draftSession) {
@@ -565,6 +571,41 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       state.activeSessionId = id;
       emit();
       return structuredClone(cloned);
+    },
+    async rewindSession(sessionId, opts) {
+      const target = state.sessions.find((s) => s.id === sessionId);
+      if (!target) {
+        return {
+          ok: false,
+          supported: false,
+          sessionId,
+          message: "未找到目标会话",
+        };
+      }
+      const list = state.messagesBySession[sessionId] ?? [];
+      let cutIdx = -1;
+      if (opts?.cursorId) {
+        cutIdx = list.findIndex((m) => m.cursorId === opts.cursorId);
+      }
+      if (cutIdx < 0 && opts?.messageId) {
+        cutIdx = list.findIndex((m) => m.id === opts.messageId);
+      }
+      if (cutIdx >= 0) {
+        state.messagesBySession[sessionId] = list.slice(0, cutIdx + 1);
+      }
+      target.plan = null;
+      const tail = state.messagesBySession[sessionId]?.at(-1);
+      if (tail?.cursorId) target.latestCursorId = tail.cursorId;
+      else if (opts?.cursorId) target.latestCursorId = opts.cursorId;
+      else delete target.latestCursorId;
+      emit();
+      return {
+        ok: true,
+        supported: true,
+        sessionId,
+        ...(target.latestCursorId ? { cursorId: target.latestCursorId } : {}),
+        rewindsFiles: Boolean(target.capabilities?.rewindsFiles),
+      };
     },
     async stopRun(sessionId) {
       await bridge.stopSession(sessionId);

@@ -75,6 +75,8 @@ export interface SessionMetaVersionInput {
   readonly pendingPermissionIds?: readonly string[]
   readonly provider?: string
   readonly queuedCount?: number
+  readonly latestCursorId?: string
+  readonly historyRevision?: number
 }
 
 /**
@@ -166,6 +168,8 @@ export function computeSessionMetaVersion(input: SessionMetaVersionInput): strin
     input.pendingPermissionIds ? [...input.pendingPermissionIds].sort() : [],
     input.provider ?? '',
     input.queuedCount ?? 0,
+    input.latestCursorId ?? '',
+    input.historyRevision ?? 0,
   ]
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex').slice(0, 16)
 }

@@ -16,6 +16,7 @@ import {
   type MetisAssistantMessageEvent,
   type MetisCommandReceiptEvent,
   type MetisCompactionEvent,
+  type MetisCursorUpdateEvent,
   type MetisMessageAttachment,
   type MetisPermissionRequestEvent,
   type MetisPermissionResolvedEvent,
@@ -135,6 +136,7 @@ interface SessionEventRuntimeTrack {
   turnStartTs?: number;
   lastEventTs?: number;
   toolStartedAt: Map<string, number>;
+  pendingCursorByMessageId: Map<string, string>;
 }
 
 const trackBySnapshot = new WeakMap<
@@ -153,7 +155,11 @@ function getSessionTrack(
   }
   let track = bySession.get(sessionId);
   if (!track) {
-    track = { appliedSeq: 0, toolStartedAt: new Map<string, number>() };
+    track = {
+      appliedSeq: 0,
+      toolStartedAt: new Map<string, number>(),
+      pendingCursorByMessageId: new Map<string, string>(),
+    };
     bySession.set(sessionId, track);
   }
   return track;
@@ -804,6 +810,13 @@ function ensureStreamingAssistantMessage(
   const existing = findAssistantTarget(list, opts.messageId);
   if (existing) {
     existing.streaming = true;
+    if (opts.messageId) {
+      const pendingCursor = track.pendingCursorByMessageId.get(opts.messageId);
+      if (pendingCursor) {
+        existing.cursorId = pendingCursor;
+        track.pendingCursorByMessageId.delete(opts.messageId);
+      }
+    }
     if (
       existing.startedAt === undefined &&
       (track.turnStartTs !== undefined || eventTs !== undefined)
@@ -817,6 +830,14 @@ function ensureStreamingAssistantMessage(
   const createdAt = eventTs ?? opts.nowMs;
   const startedAt = track.turnStartTs ?? eventTs ?? createdAt;
   const id = opts.messageId ?? `metis-a-${sessionId}-${opts.seq}`;
+  const pendingCursor =
+    (opts.messageId
+      ? track.pendingCursorByMessageId.get(opts.messageId)
+      : undefined) ?? track.pendingCursorByMessageId.get(id);
+  if (pendingCursor) {
+    if (opts.messageId) track.pendingCursorByMessageId.delete(opts.messageId);
+    track.pendingCursorByMessageId.delete(id);
+  }
   const created: MessageItem = {
     id,
     renderKey: id,
@@ -827,6 +848,7 @@ function ensureStreamingAssistantMessage(
     timestamp: formatClockTime(createdAt),
     createdAt,
     startedAt,
+    ...(pendingCursor ? { cursorId: pendingCursor } : {}),
     streaming: true,
   };
   list.push(created);
@@ -1136,6 +1158,14 @@ function applyUserMessageEvent(
       if (mergedMedia && mergedMedia.length > 0) {
         candidate.mediaAttachments = mergedMedia;
       }
+      const pendingCursor =
+        (event.id ? track.pendingCursorByMessageId.get(event.id) : undefined) ??
+        track.pendingCursorByMessageId.get(stableId);
+      if (pendingCursor) {
+        candidate.cursorId = pendingCursor;
+        if (event.id) track.pendingCursorByMessageId.delete(event.id);
+        track.pendingCursorByMessageId.delete(stableId);
+      }
       return true;
     }
     break;
@@ -1143,6 +1173,14 @@ function applyUserMessageEvent(
 
   settleStreamingAssistants(list, eventTs);
   track.turnStartTs = ts;
+
+  const pendingCursor =
+    (event.id ? track.pendingCursorByMessageId.get(event.id) : undefined) ??
+    track.pendingCursorByMessageId.get(stableId);
+  if (pendingCursor) {
+    if (event.id) track.pendingCursorByMessageId.delete(event.id);
+    track.pendingCursorByMessageId.delete(stableId);
+  }
 
   list.push({
     id: stableId,
@@ -1153,6 +1191,7 @@ function applyUserMessageEvent(
     timestamp: formatClockTime(ts),
     createdAt: ts,
     ...(event.mode !== undefined ? { mode: event.mode } : {}),
+    ...(pendingCursor ? { cursorId: pendingCursor } : {}),
   });
   return true;
 }
@@ -1312,6 +1351,14 @@ function applyAssistantMessageEvent(
     }
     target.blocks = blocks;
     if (event.turnNumber !== undefined) target.turnNumber = event.turnNumber;
+    const pendingCursor =
+      (event.id ? track.pendingCursorByMessageId.get(event.id) : undefined) ??
+      track.pendingCursorByMessageId.get(stableId);
+    if (pendingCursor) {
+      target.cursorId = pendingCursor;
+      if (event.id) track.pendingCursorByMessageId.delete(event.id);
+      track.pendingCursorByMessageId.delete(stableId);
+    }
     target.streaming = false;
     if (
       eventTs !== undefined &&
@@ -1336,6 +1383,13 @@ function applyAssistantMessageEvent(
   if (event.text) {
     blocks.push({ kind: "text", text: event.text });
   }
+  const pendingCursor =
+    (event.id ? track.pendingCursorByMessageId.get(event.id) : undefined) ??
+    track.pendingCursorByMessageId.get(stableId);
+  if (pendingCursor) {
+    if (event.id) track.pendingCursorByMessageId.delete(event.id);
+    track.pendingCursorByMessageId.delete(stableId);
+  }
   list.push({
     id: stableId,
     renderKey: stableId,
@@ -1347,6 +1401,7 @@ function applyAssistantMessageEvent(
     timestamp: formatClockTime(ts),
     createdAt: ts,
     ...(event.turnNumber !== undefined ? { turnNumber: event.turnNumber } : {}),
+    ...(pendingCursor ? { cursorId: pendingCursor } : {}),
     streaming: false,
   });
   return true;
@@ -2530,6 +2585,71 @@ function syncResponsePendingQuestions(
   return false;
 }
 
+function applyCursorUpdateEvent(
+  ctx: BatchApplyContext,
+  event: MetisCursorUpdateEvent,
+): boolean {
+  const cursorId = str(event.cursorId);
+  if (!cursorId) return false;
+  const { state, session, sessionId, track } = ctx;
+  let changed = false;
+
+  if (session && session.latestCursorId !== cursorId) {
+    session.latestCursorId = cursorId;
+    changed = true;
+  }
+
+  const list = state.messagesBySession[sessionId];
+  const rawMessageId = str(event.messageId);
+  let target: MessageItem | undefined;
+
+  if (list && list.length > 0) {
+    if (rawMessageId) {
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const msg = list[i];
+        if (!msg) continue;
+        if (
+          msg.id === rawMessageId ||
+          msg.mergedIds?.includes(rawMessageId) ||
+          msg.renderKey === rawMessageId
+        ) {
+          target = msg;
+          break;
+        }
+      }
+    } else {
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const msg = list[i];
+        if (!msg || msg.receipt || msg.systemContext || msg.compaction) {
+          continue;
+        }
+        target = msg;
+        break;
+      }
+    }
+  }
+
+  if (target) {
+    if (target.cursorId !== cursorId) {
+      target.cursorId = cursorId;
+      changed = true;
+    }
+  } else if (rawMessageId) {
+    if (
+      !track.pendingCursorByMessageId.has(rawMessageId) &&
+      track.pendingCursorByMessageId.size >= 256
+    ) {
+      const oldestKey = track.pendingCursorByMessageId.keys().next().value;
+      if (oldestKey !== undefined) {
+        track.pendingCursorByMessageId.delete(oldestKey);
+      }
+    }
+    track.pendingCursorByMessageId.set(rawMessageId, cursorId);
+  }
+
+  return changed;
+}
+
 function applySingleMetisSessionEvent(
   ctx: BatchApplyContext,
   event: MetisSessionEvent,
@@ -2579,6 +2699,8 @@ function applySingleMetisSessionEvent(
       return applyPlanUpdateEvent(ctx.session, event);
     case "subagent":
       return applySubagentEvent(ctx, event);
+    case "cursor_update":
+      return applyCursorUpdateEvent(ctx, event);
   }
 }
 
@@ -2807,14 +2929,21 @@ export function applyMetisSessionEventsToDesktopState(
       );
     }
   }
-  if (needsCleanRebuild && response.events.length > 0) {
+  if (truncated || (needsCleanRebuild && response.events.length > 0)) {
     track.appliedSeq = 0;
     track.turnStartTs = undefined;
     track.lastEventTs = undefined;
     track.toolStartedAt.clear();
+    track.pendingCursorByMessageId.clear();
     state.messagesBySession[sessionId] = [];
     if (session && session.activeCompaction != null) {
       session.activeCompaction = null;
+    }
+    if (truncated && session) {
+      if (session.plan != null) session.plan = null;
+      if (session.latestCursorId !== undefined) {
+        delete session.latestCursorId;
+      }
     }
     const existingApproval = state.pendingApprovalsBySession[sessionId];
     if (existingApproval) {
@@ -3045,6 +3174,35 @@ export function applyMetisSessionEventsToDesktopState(
       JSON.stringify(session.capabilities) !== JSON.stringify(nextCapabilities)
     ) {
       session.capabilities = { ...nextCapabilities };
+      changed = true;
+    }
+
+    if (
+      respSession?.forkedFromSessionId &&
+      session.forkedFromSessionId !== respSession.forkedFromSessionId
+    ) {
+      session.forkedFromSessionId = respSession.forkedFromSessionId;
+      changed = true;
+    }
+    if (
+      respSession?.forkedAtSeq !== undefined &&
+      session.forkedAtSeq !== respSession.forkedAtSeq
+    ) {
+      session.forkedAtSeq = respSession.forkedAtSeq;
+      changed = true;
+    }
+    if (
+      respSession?.forkedAtCursorId &&
+      session.forkedAtCursorId !== respSession.forkedAtCursorId
+    ) {
+      session.forkedAtCursorId = respSession.forkedAtCursorId;
+      changed = true;
+    }
+    if (
+      respSession?.latestCursorId &&
+      session.latestCursorId !== respSession.latestCursorId
+    ) {
+      session.latestCursorId = respSession.latestCursorId;
       changed = true;
     }
 

@@ -1982,4 +1982,230 @@ describe('M4 unified engine auth, controlled auth terminal, and capabilities nor
     assert.deepEqual(eventsRes.engine?.capabilities, extendedCaps)
     assert.deepEqual(eventsRes.engine?.authStatus, authStatus)
   })
+
+  it('supports forkSession, rewindSession, cursor_update normalization, and fork lineage on session summaries', async () => {
+    const forkResponses: unknown[] = [
+      {
+        ok: true,
+        supported: true,
+        session: {
+          sessionId: 'acp-claude-fork-1',
+          engineId: 'acp:claude',
+          protocol: 'acp',
+          cwd: '/repo-fork',
+          title: 'Branch A',
+          state: 'idle',
+          archived: false,
+          forkedFromSessionId: 'acp-claude-1',
+          forkedAtSeq: 12,
+          forkedAtCursorId: 'cur-12',
+          latestCursorId: 'cur-12',
+          capabilities: { supportsFork: true, supportsRewind: true, supportsCursorFork: true },
+        },
+      },
+      {
+        ok: false,
+        supported: false,
+        message: 'Fork is not supported by this engine',
+      },
+    ]
+    const rewindResponses: unknown[] = [
+      {
+        ok: true,
+        supported: true,
+        sessionId: 'acp-claude-fork-1',
+        cursorId: 'cur-10',
+        rewindsFiles: true,
+        truncatedFromSeq: 11,
+        configOptions: [
+          { id: 'model', name: 'Model', type: 'select', currentValue: 'claude-sonnet-4-6' },
+        ],
+        session: {
+          sessionId: 'acp-claude-fork-1',
+          engineId: 'acp:claude',
+          protocol: 'acp',
+          cwd: '/repo-fork',
+          state: 'idle',
+          archived: false,
+          forkedFromSessionId: 'acp-claude-1',
+          forkedAtSeq: 12,
+          forkedAtCursorId: 'cur-12',
+          latestCursorId: 'cur-10',
+          capabilities: { supportsFork: true, supportsRewind: true, rewindsFiles: true },
+        },
+        message: 'Rewound session',
+      },
+      {
+        ok: false,
+        supported: false,
+        message: 'Rewind is not supported',
+      },
+    ]
+    let forkIdx = 0
+    let rewindIdx = 0
+
+    const { transport, calls } = makeMockTransport((path, init) => {
+      if (path === METIS_RUNTIME_ROUTES.sessionFork && init?.method === 'POST') {
+        return forkResponses[forkIdx++]
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessionRewind && init?.method === 'POST') {
+        return rewindResponses[rewindIdx++]
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessions) {
+        return {
+          sessions: [
+            {
+              sessionId: 'acp-claude-fork-1',
+              engineId: 'acp:claude',
+              protocol: 'acp',
+              cwd: '/repo-fork',
+              state: 'idle',
+              archived: false,
+              forkedFromSessionId: 'acp-claude-1',
+              forkedAtSeq: 12,
+              forkedAtCursorId: 'cur-12',
+              latestCursorId: 'cur-14',
+              capabilities: { supportsFork: true },
+            },
+          ],
+        }
+      }
+      if (path.startsWith(METIS_RUNTIME_ROUTES.sessionEvents)) {
+        return {
+          sessionId: 'acp-claude-fork-1',
+          protocol: 'acp',
+          lastSeq: 15,
+          hasMore: false,
+          events: [
+            {
+              seq: 14,
+              kind: 'cursor_update',
+              cursorId: 'cur-14',
+              messageId: 'msg-7',
+              turnIndex: 3,
+              timestampMs: 1700000500000,
+            },
+            {
+              seq: 15,
+              kind: 'cursor_update',
+              cursorId: '   ',
+              timestampMs: 1700000500001,
+            },
+          ],
+          session: {
+            sessionId: 'acp-claude-fork-1',
+            engineId: 'acp:claude',
+            protocol: 'acp',
+            cwd: '/repo-fork',
+            state: 'idle',
+            archived: false,
+            forkedFromSessionId: 'acp-claude-1',
+            forkedAtSeq: 12,
+            forkedAtCursorId: 'cur-12',
+            latestCursorId: 'cur-14',
+            capabilities: { supportsFork: true },
+          },
+        }
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    const forkRes = await client.forkSession({
+      sessionId: 'acp-claude-1',
+      cursorId: 'cur-12',
+      atSeq: 12,
+      allowMigration: true,
+      title: 'Branch A',
+      cwd: '/repo-fork',
+      additionalDirectories: ['/extra'],
+      mcpServers: [{ name: 'docs', command: 'mcp-docs' }],
+    })
+    assert.equal(calls[0]?.path, METIS_RUNTIME_ROUTES.sessionFork)
+    assert.equal(calls[0]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[0]?.init?.body)), {
+      sessionId: 'acp-claude-1',
+      cursorId: 'cur-12',
+      atSeq: 12,
+      allowMigration: true,
+      title: 'Branch A',
+      cwd: '/repo-fork',
+      additionalDirectories: ['/extra'],
+      mcpServers: [{ name: 'docs', command: 'mcp-docs' }],
+    })
+    assert.equal(forkRes.ok, true)
+    assert.equal(forkRes.supported, true)
+    assert.equal(forkRes.sessionId, 'acp-claude-fork-1')
+    assert.equal(forkRes.forkedFromSessionId, 'acp-claude-1')
+    assert.equal(forkRes.forkedAtSeq, 12)
+    assert.equal(forkRes.forkedAtCursorId, 'cur-12')
+    assert.equal(forkRes.session?.latestCursorId, 'cur-12')
+
+    const forkUnsupported = await client.forkSession({ sessionId: 'dsh-1' })
+    assert.deepEqual(forkUnsupported, {
+      ok: false,
+      supported: false,
+      message: 'Fork is not supported by this engine',
+    })
+
+    const rewindRes = await client.rewindSession({
+      sessionId: 'acp-claude-fork-1',
+      cursorId: 'cur-10',
+      messageId: 'msg-5',
+    })
+    assert.equal(calls[2]?.path, METIS_RUNTIME_ROUTES.sessionRewind)
+    assert.equal(calls[2]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[2]?.init?.body)), {
+      sessionId: 'acp-claude-fork-1',
+      cursorId: 'cur-10',
+      messageId: 'msg-5',
+    })
+    assert.equal(rewindRes.ok, true)
+    assert.equal(rewindRes.supported, true)
+    assert.equal(rewindRes.sessionId, 'acp-claude-fork-1')
+    assert.equal(rewindRes.cursorId, 'cur-10')
+    assert.equal(rewindRes.rewindsFiles, true)
+    assert.equal(rewindRes.truncatedFromSeq, 11)
+    assert.equal(rewindRes.configOptions?.[0]?.currentValue, 'claude-sonnet-4-6')
+    assert.equal(rewindRes.session?.latestCursorId, 'cur-10')
+    assert.equal(rewindRes.message, 'Rewound session')
+
+    const rewindUnsupported = await client.rewindSession({ sessionId: 'dsh-1' })
+    assert.deepEqual(rewindUnsupported, {
+      ok: false,
+      supported: false,
+      sessionId: 'dsh-1',
+      message: 'Rewind is not supported',
+    })
+
+    const listRes = await client.listSessions()
+    assert.equal(listRes.sessions[0]?.forkedFromSessionId, 'acp-claude-1')
+    assert.equal(listRes.sessions[0]?.forkedAtSeq, 12)
+    assert.equal(listRes.sessions[0]?.forkedAtCursorId, 'cur-12')
+    assert.equal(listRes.sessions[0]?.latestCursorId, 'cur-14')
+
+    const eventsRes = await client.getSessionEvents({ sessionId: 'acp-claude-fork-1' })
+    assert.equal(eventsRes.events.length, 1)
+    assert.deepEqual(eventsRes.events[0], {
+      seq: 14,
+      sessionId: 'acp-claude-fork-1',
+      protocol: 'acp',
+      timestampMs: 1700000500000,
+      kind: 'cursor_update',
+      cursorId: 'cur-14',
+      messageId: 'msg-7',
+      turnIndex: 3,
+    })
+    assert.equal(eventsRes.session?.forkedFromSessionId, 'acp-claude-1')
+    assert.equal(eventsRes.session?.latestCursorId, 'cur-14')
+
+    // Validation errors
+    await assert.rejects(() => client.forkSession({ sessionId: '  ' }), /sessionId/u)
+    await assert.rejects(
+      () => client.forkSession({ sessionId: 'acp-claude-1', atSeq: -1 }),
+      /atSeq/u,
+    )
+    await assert.rejects(() => client.rewindSession({ sessionId: '' }), /sessionId/u)
+  })
 })

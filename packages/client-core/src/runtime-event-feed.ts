@@ -36,6 +36,7 @@ export interface SessionEventFeedMetadata {
   readonly availableCommands?: readonly SlashCommandDescriptor[]
   readonly turnTelemetry?: MetisTurnTelemetry
   readonly quota?: ProviderQuotaSnapshot
+  readonly latestCursorId?: string
 }
 
 export interface SessionEventBatch {
@@ -296,7 +297,8 @@ function metadataEqual(a: SessionEventFeedMetadata, b: SessionEventFeedMetadata)
     pendingQuestionsEqual(a.pendingQuestions, b.pendingQuestions) &&
     commandsEqual(a.availableCommands, b.availableCommands) &&
     turnTelemetryEqual(a.turnTelemetry, b.turnTelemetry) &&
-    quotaSnapshotEqual(a.quota, b.quota)
+    quotaSnapshotEqual(a.quota, b.quota) &&
+    a.latestCursorId === b.latestCursorId
   )
 }
 
@@ -317,6 +319,7 @@ function mergeMetadata(
   let availableCommands = previous.availableCommands
   let turnTelemetry = previous.turnTelemetry
   let quota = previous.quota
+  let latestCursorId = previous.latestCursorId
 
   for (const event of events) {
     protocol = event.protocol
@@ -360,6 +363,8 @@ function mergeMetadata(
       availableCommands = event.commands
     } else if (event.kind === 'quota_update') {
       quota = event.quota
+    } else if (event.kind === 'cursor_update') {
+      latestCursorId = event.cursorId
     }
   }
 
@@ -375,6 +380,9 @@ function mergeMetadata(
   if (response.availableCommands !== undefined) availableCommands = response.availableCommands
   if (response.turnTelemetry !== undefined) turnTelemetry = response.turnTelemetry
   if (response.quota !== undefined) quota = response.quota
+  if (response.session?.latestCursorId !== undefined) {
+    latestCursorId = response.session.latestCursorId
+  }
 
   return {
     ...(protocol !== undefined ? { protocol } : {}),
@@ -389,6 +397,7 @@ function mergeMetadata(
     ...(availableCommands !== undefined ? { availableCommands } : {}),
     ...(turnTelemetry !== undefined ? { turnTelemetry } : {}),
     ...(quota !== undefined ? { quota } : {}),
+    ...(latestCursorId !== undefined ? { latestCursorId } : {}),
   }
 }
 
@@ -511,6 +520,9 @@ export function createSessionEventFeed(
     }
     if (event.kind === 'subagent') {
       return `${event.seq}:subagent:${event.childSessionId}`
+    }
+    if (event.kind === 'cursor_update') {
+      return `${event.seq}:cursor_update:${event.cursorId}`
     }
     return `${event.seq}:${event.kind}`
   }
@@ -777,6 +789,7 @@ export interface MetisSessionMessage {
   readonly mode?: HostPromptDeliveryMode
   readonly reasoningTokens?: number
   readonly turnNumber?: number
+  readonly cursorId?: string
   readonly streaming: boolean
   readonly seq: number
   readonly timestampMs: number
@@ -889,6 +902,7 @@ export interface MetisSessionSnapshot {
   readonly usage?: MetisSessionUsage
   readonly turnTelemetry?: MetisTurnTelemetry
   readonly latestQuota?: ProviderQuotaSnapshot
+  readonly latestCursorId?: string
   readonly lastStopReason?: string
   readonly lastError?: string
 }
@@ -1070,6 +1084,7 @@ function applySingleSessionEvent(
           ...(thinking !== undefined ? { thinking } : {}),
           ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
           ...(turnNumber !== undefined ? { turnNumber } : {}),
+          ...(existing.cursorId !== undefined ? { cursorId: existing.cursorId } : {}),
           streaming: false,
           seq: event.seq,
           timestampMs: event.timestampMs,
@@ -1561,6 +1576,40 @@ function applySingleSessionEvent(
         ...basePatch,
       }
     }
+
+    case 'cursor_update': {
+      let targetIdx = -1
+      if (event.messageId !== undefined) {
+        for (let i = snapshot.messages.length - 1; i >= 0; i -= 1) {
+          if (snapshot.messages[i]?.id === event.messageId) {
+            targetIdx = i
+            break
+          }
+        }
+      } else if (snapshot.messages.length > 0) {
+        targetIdx = snapshot.messages.length - 1
+      }
+
+      if (targetIdx >= 0) {
+        const existing = snapshot.messages[targetIdx]!
+        if (existing.cursorId !== event.cursorId) {
+          const messages = [...snapshot.messages]
+          messages[targetIdx] = { ...existing, cursorId: event.cursorId }
+          return {
+            ...snapshot,
+            ...basePatch,
+            latestCursorId: event.cursorId,
+            messages,
+          }
+        }
+      }
+
+      return {
+        ...snapshot,
+        ...basePatch,
+        latestCursorId: event.cursorId,
+      }
+    }
   }
 }
 
@@ -1590,6 +1639,7 @@ function applyMetadataToSnapshot(
       : {}),
     ...(metadata.turnTelemetry !== undefined ? { turnTelemetry: metadata.turnTelemetry } : {}),
     ...(metadata.quota !== undefined ? { latestQuota: metadata.quota } : {}),
+    ...(metadata.latestCursorId !== undefined ? { latestCursorId: metadata.latestCursorId } : {}),
     ...(clearActiveCompaction && snapshot.activeCompaction !== null
       ? { activeCompaction: null }
       : {}),

@@ -8,9 +8,13 @@ import {
   RotateCcw,
   Square,
 } from "lucide-react";
-import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
+import type { SessionRuntimeCapabilities } from "../bridge/session-runtime";
 import type { SessionItem } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
+import {
+  getForkDisabledReason,
+  resolveSessionCapabilities,
+} from "./fork-rewind-utils";
 import {
   getSubagentDisplayTitle,
   isSubagentSession,
@@ -25,6 +29,7 @@ export interface ContextMenuState {
 
 interface SessionContextMenuProps {
   menu: ContextMenuState;
+  capabilities?: SessionRuntimeCapabilities;
   isAttachedSubagent?: boolean;
   onClose: () => void;
   onRename: (session: SessionItem) => void;
@@ -38,6 +43,7 @@ interface SessionContextMenuProps {
 
 export function SessionContextMenu({
   menu,
+  capabilities,
   isAttachedSubagent = false,
   onClose,
   onRename,
@@ -63,22 +69,19 @@ export function SessionContextMenu({
     session.status === "running" ||
     session.status === "approval" ||
     session.status === "question";
-  const isAcpSession =
-    isAcpSessionId(session.id) || isAcpProvider(session.provider);
+  const caps = capabilities ?? resolveSessionCapabilities(session);
   const canFork =
     !isSubagent &&
     !session.archived &&
     hasCompletedTurn &&
     !isBusy &&
-    !isAcpSession &&
+    caps.canFork &&
     !session.isDraft;
-  const forkDisabledReason = isAcpSession
-    ? "外部引擎会话暂不支持 Fork"
-    : isBusy
-      ? "会话运行中，停止或完成后可 Fork"
-      : !hasCompletedTurn
-        ? "完成首轮对话后可 Fork"
-        : undefined;
+  const forkDisabledReason = getForkDisabledReason(
+    session,
+    caps,
+    hasCompletedTurn,
+  );
 
   useLayoutEffect(() => {
     const el = menuRef.current;

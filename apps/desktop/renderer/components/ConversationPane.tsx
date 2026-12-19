@@ -90,6 +90,17 @@ import {
   type IncomingComposerAttachment,
 } from "./FloatingComposer";
 import {
+  canEditAndForkMessage,
+  canForkFromAssistantMessage,
+  canRewindToMessage,
+  computeRewindPreview,
+  findPreviousRewindTarget,
+  resolveSessionCapabilities,
+  SESSION_REWIND_OPEN_EVENT,
+  type SessionRewindOpenDetail,
+} from "./fork-rewind-utils";
+import { RewindConfirmModal } from "./RewindConfirmModal";
+import {
   ImageLightbox,
   SessionMediaAttachmentGrid,
   type LightboxImage,
@@ -526,12 +537,16 @@ function AssistantFooter({
   isLatestCompleted,
   canFork,
   onFork,
+  canRewind = false,
+  onRewind,
 }: {
   msg: MessageItem;
   isActiveTurn: boolean;
   isLatestCompleted: boolean;
   canFork: boolean;
   onFork: () => void;
+  canRewind?: boolean;
+  onRewind?: () => void;
 }) {
   const [copied, setCopied] = useState(false),
     copyTimer = useRef<number | undefined>(undefined);
@@ -592,6 +607,20 @@ function AssistantFooter({
             <button type="button" className="msg-action-btn" onClick={onFork}>
               <GitFork size={11} />
               <span>从此 Fork</span>
+            </button>
+          )}
+          {!isActiveTurn && canFork && canRewind && onRewind && (
+            <span className="msg-action-divider" aria-hidden="true" />
+          )}
+          {!isActiveTurn && canRewind && onRewind && (
+            <button
+              type="button"
+              className="msg-action-btn msg-action-btn-rewind"
+              data-testid="msg-assistant-rewind-btn"
+              onClick={onRewind}
+            >
+              <RotateCcw size={11} />
+              <span>回退到此处</span>
             </button>
           )}
         </div>
@@ -777,6 +806,14 @@ export function ConversationPane({
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [rewindModal, setRewindModal] = useState<{
+    readonly cursorId: string;
+    readonly messageId: string;
+    readonly removedTurnCount: number;
+    readonly firstRemovedSnippet?: string;
+  } | null>(null);
+  const [rewinding, setRewinding] = useState(false);
+  const [rewindError, setRewindError] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(
     null,
   );
@@ -870,6 +907,9 @@ export function ConversationPane({
     setRestoreError(null);
     setRestoring(false);
     setDeleteModalOpen(false);
+    setRewindModal(null);
+    setRewinding(false);
+    setRewindError(null);
     setLightboxImage(null);
   }, [sessionId, isArchived]);
   const hostOffline = session
@@ -897,6 +937,58 @@ export function ConversationPane({
   const sessionMessages = sessionId
     ? (snapshot.messagesBySession[sessionId] ?? [])
     : [];
+  const sessionCapsForHooks = useMemo(
+    () => resolveSessionCapabilities(session, snapshot),
+    [session, snapshot],
+  );
+  const sessionMessagesRef = useRef(sessionMessages);
+  sessionMessagesRef.current = sessionMessages;
+
+  useEffect(() => {
+    if (!session || session.isDraft || isArchived || isSubagent || hostOffline) {
+      return;
+    }
+    if (!sessionCapsForHooks.canRewind) return;
+    const onOpenRewind = (ev: Event) => {
+      const detail = (ev as CustomEvent<SessionRewindOpenDetail | undefined>)
+        .detail;
+      if (detail?.sessionId && detail.sessionId !== session.id) return;
+      const list = sessionMessagesRef.current;
+      if (detail?.cursorId && detail?.messageId) {
+        const preview = computeRewindPreview(list, detail.messageId);
+        setRewindError(null);
+        setRewindModal({
+          cursorId: detail.cursorId,
+          messageId: detail.messageId,
+          removedTurnCount: preview.removedTurnCount,
+          ...(preview.firstRemovedSnippet
+            ? { firstRemovedSnippet: preview.firstRemovedSnippet }
+            : {}),
+        });
+        return;
+      }
+      const target = findPreviousRewindTarget(list);
+      if (!target) return;
+      setRewindError(null);
+      setRewindModal({
+        cursorId: target.cursorId,
+        messageId: target.messageId,
+        removedTurnCount: target.preview.removedTurnCount,
+        ...(target.preview.firstRemovedSnippet
+          ? { firstRemovedSnippet: target.preview.firstRemovedSnippet }
+          : {}),
+      });
+    };
+    window.addEventListener(SESSION_REWIND_OPEN_EVENT, onOpenRewind);
+    return () =>
+      window.removeEventListener(SESSION_REWIND_OPEN_EVENT, onOpenRewind);
+  }, [
+    session,
+    isArchived,
+    isSubagent,
+    hostOffline,
+    sessionCapsForHooks.canRewind,
+  ]);
   const hasMessages = sessionMessages.length > 0;
   const lastSessionMsg = sessionMessages[sessionMessages.length - 1];
   const scrollSignal = `${sessionMessages.length}:${lastSessionMsg?.id ?? ""}:${lastSessionMsg?.content.length ?? 0}:${lastSessionMsg?.thinking?.length ?? 0}:${lastSessionMsg?.blocks?.length ?? 0}:${lastSessionMsg?.toolCalls?.length ?? 0}`;
@@ -1761,12 +1853,12 @@ export function ConversationPane({
   const isAcpSession =
     isAcpSessionId(session.id) || isAcpProvider(session.provider);
   const sessionError = snapshot.sessionErrorsBySession?.[session.id] ?? null;
-  const canForkSession =
+  const sessionCaps = sessionCapsForHooks;
+  const canMutateSession =
     !hostOffline &&
     !isArchived &&
     !isSubagent &&
     !session.isDraft &&
-    !isAcpSession &&
     !isSessionBusy;
   const activeAssistantIdx = resolveActiveAssistantIndex(
     messages,
@@ -1876,17 +1968,61 @@ export function ConversationPane({
     return undefined;
   };
   const handleEditAndFork = async (
-    prevSeq: number,
+    target: { readonly atSeq?: number; readonly cursorId?: string },
     content: string,
     attachments?: ComposerAttachment[],
   ) => {
     const forked = await bridge.forkSession(session.id, {
-      atSeq: prevSeq,
+      ...(target.atSeq !== undefined ? { atSeq: target.atSeq } : {}),
+      ...(target.cursorId ? { cursorId: target.cursorId } : {}),
       prefillDraft: content,
     });
     if (forked?.id) {
       setLocalDraft({ text: content, attachments, nonce: Date.now() });
     }
+  };
+  const openRewindModalForMessage = (msg: MessageItem) => {
+    if (!msg.cursorId) return;
+    const preview = computeRewindPreview(messages, msg.id);
+    setRewindError(null);
+    setRewindModal({
+      cursorId: msg.cursorId,
+      messageId: msg.id,
+      removedTurnCount: preview.removedTurnCount,
+      ...(preview.firstRemovedSnippet
+        ? { firstRemovedSnippet: preview.firstRemovedSnippet }
+        : {}),
+    });
+  };
+  const handleConfirmRewind = async () => {
+    if (!rewindModal || rewinding) return;
+    setRewinding(true);
+    setRewindError(null);
+    try {
+      const res = await bridge.rewindSession(session.id, {
+        cursorId: rewindModal.cursorId,
+        messageId: rewindModal.messageId,
+      });
+      if (res.ok) {
+        setRewindModal(null);
+      } else {
+        setRewindError(res.message?.trim() || "回退会话失败");
+      }
+    } catch (err) {
+      setRewindError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRewinding(false);
+    }
+  };
+  const handleForkInsteadOfRewind = async () => {
+    if (!rewindModal || rewinding) return;
+    const targetCursor = rewindModal.cursorId;
+    setRewindModal(null);
+    setRewindError(null);
+    await bridge.forkSession(
+      session.id,
+      sessionCaps.canCursorFork ? { cursorId: targetCursor } : undefined,
+    );
   };
 
   return (
@@ -2356,8 +2492,18 @@ export function ConversationPane({
                   );
                 }
                 if (msg.role === "user") {
-                  const canEditAndFork =
-                    canForkSession && !msg.id.startsWith("u-");
+                  const canEditAndFork = canEditAndForkMessage(
+                    session,
+                    msg,
+                    sessionCaps,
+                    canMutateSession,
+                  );
+                  const canRewindHere = canRewindToMessage(
+                    session,
+                    msg,
+                    sessionCaps,
+                    canMutateSession,
+                  );
                   return (
                     <div
                       key={msg.renderKey ?? msg.id}
@@ -2393,22 +2539,44 @@ export function ConversationPane({
                             )}
                           {msg.content.length > 0 && <div>{msg.content}</div>}
                         </div>
-                        {canEditAndFork && (
+                        {(canEditAndFork || canRewindHere) && (
                           <div className="msg-hover-bar">
-                            <button
-                              type="button"
-                              className="msg-action-btn"
-                              onClick={() =>
-                                void handleEditAndFork(
-                                  prevSeq,
-                                  msg.content,
-                                  msg.attachments,
-                                )
-                              }
-                            >
-                              <Pencil size={11} />
-                              <span>编辑并 Fork</span>
-                            </button>
+                            {canEditAndFork && (
+                              <button
+                                type="button"
+                                className="msg-action-btn"
+                                data-testid="msg-edit-fork-btn"
+                                onClick={() =>
+                                  void handleEditAndFork(
+                                    isAcpSession
+                                      ? { cursorId: msg.cursorId }
+                                      : { atSeq: prevSeq },
+                                    msg.content,
+                                    msg.attachments,
+                                  )
+                                }
+                              >
+                                <Pencil size={11} />
+                                <span>编辑并 Fork</span>
+                              </button>
+                            )}
+                            {canEditAndFork && canRewindHere && (
+                              <span
+                                className="msg-action-divider"
+                                aria-hidden="true"
+                              />
+                            )}
+                            {canRewindHere && (
+                              <button
+                                type="button"
+                                className="msg-action-btn msg-action-btn-rewind"
+                                data-testid="msg-rewind-btn"
+                                onClick={() => openRewindModalForMessage(msg)}
+                              >
+                                <RotateCcw size={11} />
+                                <span>回退到此处</span>
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>
@@ -2463,10 +2631,33 @@ export function ConversationPane({
                       msg={msg}
                       isActiveTurn={isActiveTurn}
                       isLatestCompleted={msg.id === lastCompletedId}
-                      canFork={canForkSession}
+                      canFork={canForkFromAssistantMessage(
+                        session,
+                        msg,
+                        msg.id === lastCompletedId,
+                        sessionCaps,
+                        canMutateSession,
+                      )}
                       onFork={() =>
-                        void bridge.forkSession(session.id, { atSeq: msg.seq })
+                        void bridge.forkSession(
+                          session.id,
+                          isAcpSession
+                            ? sessionCaps.canCursorFork && msg.cursorId
+                              ? { cursorId: msg.cursorId }
+                              : undefined
+                            : { atSeq: msg.seq },
+                        )
                       }
+                      canRewind={
+                        canRewindToMessage(
+                          session,
+                          msg,
+                          sessionCaps,
+                          canMutateSession,
+                        ) &&
+                        (msg.id !== lastCompletedId || sessionCaps.rewindsFiles)
+                      }
+                      onRewind={() => openRewindModalForMessage(msg)}
                     />
                   </article>
                 );
@@ -2820,6 +3011,29 @@ export function ConversationPane({
           />
         )}
       </div>
+      {rewindModal && (
+        <RewindConfirmModal
+          sessionTitle={session.title}
+          removedTurnCount={rewindModal.removedTurnCount}
+          firstRemovedSnippet={rewindModal.firstRemovedSnippet}
+          rewindsFiles={sessionCaps.rewindsFiles}
+          canFork={sessionCaps.canFork}
+          submitting={rewinding}
+          error={rewindError}
+          onCancel={() => {
+            if (!rewinding) {
+              setRewindModal(null);
+              setRewindError(null);
+            }
+          }}
+          onConfirmRewind={() => void handleConfirmRewind()}
+          onForkInstead={
+            sessionCaps.canFork
+              ? () => void handleForkInsteadOfRewind()
+              : undefined
+          }
+        />
+      )}
       {deleteModalOpen && isArchivedAcp && (
         <DeleteAcpSessionsModal
           title="永久删除此 ACP 会话？"

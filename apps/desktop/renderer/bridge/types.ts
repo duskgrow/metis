@@ -19,6 +19,10 @@ import type {
   HostRuntimeEngineDescriptor,
   HostSessionConfigChoice,
   HostSessionConfigOption,
+  HostSessionForkRequest,
+  HostSessionForkResponse,
+  HostSessionRewindRequest,
+  HostSessionRewindResponse,
   MetisElicitationAction,
   MetisNoticeSeverity,
   MetisPlanEntry,
@@ -67,6 +71,7 @@ import type {
   QueuedMessageItem,
   RemoveWorkspaceWorktreeOptions,
   RemoveWorktreeResult,
+  RewindSessionOptions,
   SendMessageOptions,
   SendMessageResult,
   SessionImageLimits,
@@ -116,6 +121,10 @@ export type {
   HostRuntimeEngineDescriptor,
   HostSessionConfigChoice,
   HostSessionConfigOption,
+  HostSessionForkRequest,
+  HostSessionForkResponse,
+  HostSessionRewindRequest,
+  HostSessionRewindResponse,
   MetisElicitationAction,
   MetisNoticeSeverity,
   MetisPlanEntry,
@@ -172,6 +181,7 @@ export type {
   QueuedMessageItem,
   RemoveWorkspaceWorktreeOptions,
   RemoveWorktreeResult,
+  RewindSessionOptions,
   SendMessageOptions,
   SendMessageResult,
   SessionImageLimits,
@@ -347,7 +357,10 @@ export interface SessionItem {
   readonly engineLabel?: string;
   telemetry: SessionTelemetry;
   parentSessionId?: string;
+  forkedFromSessionId?: string;
   forkedAtSeq?: number;
+  forkedAtCursorId?: string;
+  latestCursorId?: string;
   origin?: "subagent";
   subagentMode?: "one-shot" | "continuable" | "unknown";
   subagentLabel?: string;
@@ -543,6 +556,10 @@ export interface RendererBridge {
     sessionId: string,
     opts?: ForkSessionOptions,
   ): Promise<SessionItem | null>;
+  rewindSession(
+    sessionId: string,
+    opts?: RewindSessionOptions,
+  ): Promise<HostSessionRewindResponse>;
   stopRun(sessionId: string): Promise<void>;
   stopSession(sessionId: string): Promise<void>;
   removeQueuedMessage(sessionId: string, itemId: string): Promise<void>;

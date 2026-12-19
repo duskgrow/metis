@@ -9,7 +9,9 @@ import type {
   HostQuotasResponse,
   HostSessionConfigResponse,
   HostSessionEventsResponse,
+  HostSessionForkResponse,
   HostSessionQuestionReplyResponse,
+  HostSessionRewindResponse,
   HostSessionsListResponse,
   MetisElicitationAction,
   MetisPromptResourceLink,
@@ -80,6 +82,8 @@ export const METIS_IPC_CHANNELS = {
   runtimeSessionEvents: "metis:runtime:sessionEvents",
   runtimeSessionConfig: "metis:runtime:sessionConfig",
   runtimeSessionQuestion: "metis:runtime:sessionQuestion",
+  runtimeSessionFork: "metis:runtime:sessionFork",
+  runtimeSessionRewind: "metis:runtime:sessionRewind",
 
   chatHistory: "metis:chat:history",
   chatSend: "metis:chat:send",
@@ -433,6 +437,19 @@ export interface RuntimeSessionQuestionRequest extends SessionScopedRequest {
   readonly content?: Readonly<Record<string, unknown>>;
   readonly answers?: Readonly<Record<string, unknown>>;
 }
+export interface RuntimeSessionForkRequest extends SessionScopedRequest {
+  readonly cursorId?: string;
+  readonly atSeq?: number;
+  readonly allowMigration?: boolean;
+  readonly title?: string;
+  readonly cwd?: string;
+  readonly additionalDirectories?: readonly string[];
+  readonly mcpServers?: readonly unknown[];
+}
+export interface RuntimeSessionRewindRequest extends SessionScopedRequest {
+  readonly cursorId?: string;
+  readonly messageId?: string;
+}
 export interface RuntimeQuotaRefreshRequest extends NodeScopedRequest {
   readonly sourceKey?: string;
   readonly mode?: "manual" | "auto";
@@ -464,8 +481,13 @@ export interface SessionPinRequest extends SessionScopedRequest {
 }
 export interface SessionForkRequest extends SessionScopedRequest {
   readonly atSeq?: number;
+  readonly cursorId?: string;
   readonly messageId?: string;
+  readonly allowMigration?: boolean;
   readonly title?: string;
+  readonly cwd?: string;
+  readonly additionalDirectories?: readonly string[];
+  readonly mcpServers?: readonly unknown[];
 }
 export interface SessionReorderRequest extends SessionScopedRequest {
   readonly workspaceId: string;
@@ -869,6 +891,12 @@ export interface MetisDesktopBridge {
     sessionQuestion(
       req: RuntimeSessionQuestionRequest,
     ): Promise<IpcResult<HostSessionQuestionReplyResponse>>;
+    sessionFork(
+      req: RuntimeSessionForkRequest,
+    ): Promise<IpcResult<HostSessionForkResponse>>;
+    sessionRewind(
+      req: RuntimeSessionRewindRequest,
+    ): Promise<IpcResult<HostSessionRewindResponse>>;
   };
   readonly chat: {
     history(req: ChatHistoryRequest): RpcRes;

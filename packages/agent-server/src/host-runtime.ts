@@ -47,12 +47,16 @@ import {
   type HostSessionEventsEngineSummary,
   type HostSessionEventsQuery,
   type HostSessionEventsResponse,
+  type HostSessionForkRequest,
+  type HostSessionForkResponse,
   type HostSessionMutationResponse,
   type HostSessionPromptRequest,
   type HostSessionPromptResponse,
   type HostSessionQuestionReplyRequest,
   type HostSessionQuestionReplyResponse,
   type HostSessionRestoreRequest,
+  type HostSessionRewindRequest,
+  type HostSessionRewindResponse,
   type HostSessionState,
   type HostSessionSubagentMode,
   type HostSessionSummary,
@@ -200,6 +204,8 @@ export interface HostEngineRuntime {
   archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse>
   restoreSession(req: HostSessionRestoreRequest): Promise<HostSessionMutationResponse>
   deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse>
+  forkSession?(req: HostSessionForkRequest): Promise<HostSessionForkResponse>
+  rewindSession?(req: HostSessionRewindRequest): Promise<HostSessionRewindResponse>
   getSessionEvents(
     query: HostSessionEventsQuery,
     signal?: AbortSignal,
@@ -325,6 +331,16 @@ export interface DshSessionCreateValueLike {
   readonly agentPreset?: string
 }
 
+export interface DshSessionForkRequestLike {
+  readonly sessionId: string
+  readonly atSeq?: number
+  readonly allowMigration?: boolean
+}
+
+export interface DshSessionForkValueLike {
+  readonly sessionId: string
+}
+
 export interface DshSessionSelectModelRequestLike extends DshModelSelectionLike {
   readonly sessionId: string
 }
@@ -401,6 +417,7 @@ export interface DshSessionControllerLike {
     signal: AbortSignal,
   ): Promise<{ readonly items: readonly DshSessionSummaryLike[] }>
   create?(request: DshSessionCreateRequestLike): Promise<DshSessionCreateValueLike>
+  fork?(request: DshSessionForkRequestLike): Promise<DshSessionForkValueLike>
   selectModel?(
     request: DshSessionSelectModelRequestLike,
   ): Promise<DshSessionSelectModelValueLike | void>
@@ -733,6 +750,10 @@ export interface AcpSessionViewLike {
   readonly availableCommands: readonly AcpSlashCommandLike[]
   readonly capabilities?: AcpCapabilitiesLike
   readonly lastSeq?: number
+  readonly forkedFromSessionId?: string
+  readonly forkedAtSeq?: number
+  readonly forkedAtCursorId?: string
+  readonly latestCursorId?: string
 }
 
 export interface AcpSessionEventsResultLike {
@@ -873,6 +894,23 @@ export interface AcpEngineServiceLike {
   archiveSession?(sessionId: string, opts?: { readonly force?: boolean }): Promise<unknown>
   restoreSession?(sessionId: string): Promise<unknown>
   deleteSession?(sessionId: string, opts?: { readonly force?: boolean }): Promise<unknown>
+  forkSession?(
+    sessionId: string,
+    opts?: {
+      readonly cursorId?: string
+      readonly title?: string
+      readonly cwd?: string
+      readonly additionalDirectories?: readonly string[]
+      readonly mcpServers?: readonly AcpMcpServerSpecLike[]
+    },
+  ): Promise<HostSessionForkResponse>
+  rewindSession?(
+    sessionId: string,
+    opts?: {
+      readonly cursorId?: string
+      readonly messageId?: string
+    },
+  ): Promise<HostSessionRewindResponse>
   getSessionEvents?(sessionId: string, sinceSeq?: number): AcpSessionEventsResultLike
   hydrateSessionEvents?(sessionId: string, opts?: { readonly force?: boolean }): Promise<void>
   refreshAgySubagents?(opts?: { readonly force?: boolean }): Promise<void>
@@ -1113,6 +1151,12 @@ function rethrowDshError(err: unknown, fallbackMessage: string): never {
     if (code === 'subagent/not-resumable') {
       throw new HostRuntimeError(400, 'SUBAGENT_READ_ONLY', message)
     }
+    if (code === 'session/fork-unavailable') {
+      throw new HostRuntimeError(400, 'UNSUPPORTED_OPERATION', message)
+    }
+    if (code === 'session/migration-required') {
+      throw new HostRuntimeError(409, 'BAD_REQUEST', message)
+    }
     if (
       code === 'session/model-unavailable' ||
       code === 'session/provider-models-unavailable' ||
@@ -1132,6 +1176,7 @@ function formatCapabilitiesSummary(capabilities: HostRuntimeCapabilities): strin
   if (capabilities.supportsQueue) labels.push('队列')
   if (capabilities.supportsSteer) labels.push('实时插话')
   if (capabilities.supportsFork) labels.push('分叉')
+  if (capabilities.supportsRewind) labels.push('回退')
   if (capabilities.supportsDelete) labels.push('永久删除')
   if (capabilities.supportsResume) labels.push('恢复')
   if (capabilities.supportsQuestions) labels.push('交互问答')
@@ -1830,6 +1875,7 @@ function computeHostResponseMetaVersion(
     pendingPermissionIds: response.pendingPermissions?.map((p) => p.requestId),
     provider: response.session?.provider,
     queuedCount: response.session?.queuedCount,
+    latestCursorId: response.session?.latestCursorId,
   })
 }
 
@@ -2742,6 +2788,59 @@ export function createDshEngineRuntime(
       )
     },
 
+    async forkSession(req: HostSessionForkRequest): Promise<HostSessionForkResponse> {
+      const controller = readCtxService<DshSessionControllerLike>(ctx, 'sessionController')
+      if (typeof controller?.fork !== 'function') {
+        return {
+          ok: false,
+          supported: false,
+          message: '当前内置引擎服务不支持会话分叉',
+        }
+      }
+      const atSeq =
+        typeof req.atSeq === 'number' && Number.isFinite(req.atSeq) && req.atSeq >= 0
+          ? Math.floor(req.atSeq)
+          : undefined
+      let forked: DshSessionForkValueLike
+      try {
+        forked = await controller.fork({
+          sessionId: req.sessionId,
+          ...(atSeq !== undefined ? { atSeq } : {}),
+          ...(typeof req.allowMigration === 'boolean'
+            ? { allowMigration: req.allowMigration }
+            : {}),
+        })
+      } catch (err) {
+        rethrowDshError(err, `分叉 DSH 会话 ${req.sessionId} 失败`)
+      }
+      const summary = await getDshSessionSummaryPassive(forked.sessionId)
+      const enrichedSummary: HostSessionSummary | undefined = summary
+        ? {
+            ...summary,
+            forkedFromSessionId: req.sessionId,
+            ...(atSeq !== undefined ? { forkedAtSeq: atSeq } : {}),
+          }
+        : undefined
+      eventBus?.notify(forked.sessionId)
+      return {
+        ok: true,
+        supported: true,
+        sessionId: forked.sessionId,
+        forkedFromSessionId: req.sessionId,
+        ...(atSeq !== undefined ? { forkedAtSeq: atSeq } : {}),
+        ...(enrichedSummary ? { session: enrichedSummary } : {}),
+      }
+    },
+
+    async rewindSession(req: HostSessionRewindRequest): Promise<HostSessionRewindResponse> {
+      return {
+        ok: false,
+        supported: false,
+        sessionId: req.sessionId,
+        message: '内置引擎暂不支持原地回退，请使用“编辑并分叉”',
+      }
+    },
+
     async respondPermission(
       req: HostRespondPermissionRequest,
     ): Promise<HostRespondPermissionResponse> {
@@ -3502,7 +3601,7 @@ function resolveAcpPermissionDispatch(
   }
 }
 
-function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessionSummary {
+export function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessionSummary {
   const archived = Boolean(session.archived)
   const pendingPermissions = toHostPendingPermissions(session.pendingPermissions)
   const state =
@@ -3572,6 +3671,12 @@ function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessionSummar
     ...(session.subagentChildren ? { subagentChildren: session.subagentChildren } : {}),
     ...(session.plan !== undefined ? { plan: session.plan } : {}),
     ...(pendingQuestions.length > 0 ? { pendingQuestions } : {}),
+    ...(session.forkedFromSessionId ? { forkedFromSessionId: session.forkedFromSessionId } : {}),
+    ...(typeof session.forkedAtSeq === 'number' && Number.isFinite(session.forkedAtSeq)
+      ? { forkedAtSeq: session.forkedAtSeq }
+      : {}),
+    ...(session.forkedAtCursorId ? { forkedAtCursorId: session.forkedAtCursorId } : {}),
+    ...(session.latestCursorId ? { latestCursorId: session.latestCursorId } : {}),
     capabilities: toAcpHostRuntimeCapabilities(session.capabilities),
   }
 }
@@ -3982,6 +4087,53 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
         sessionId: req.sessionId,
         ...(affectedSessionIds && affectedSessionIds.length > 0 ? { affectedSessionIds } : {}),
       }
+    },
+
+    async forkSession(req: HostSessionForkRequest): Promise<HostSessionForkResponse> {
+      await ensureLoaded()
+      if (typeof acpService.forkSession !== 'function') {
+        return {
+          ok: false,
+          supported: false,
+          message: '当前引擎不支持会话分叉',
+        }
+      }
+      const additionalDirectories = Array.isArray(req.additionalDirectories)
+        ? req.additionalDirectories
+            .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+            .map((d) => d.trim())
+        : undefined
+      const mcpServers = parseAcpMcpServerSpecs(req.mcpServers)
+      const cursorId = optStr(req.cursorId)
+      const title = optStr(req.title)
+      const cwd = optStr(req.cwd)
+      return acpService.forkSession(req.sessionId, {
+        ...(cursorId ? { cursorId } : {}),
+        ...(title ? { title } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(additionalDirectories && additionalDirectories.length > 0
+          ? { additionalDirectories }
+          : {}),
+        ...(mcpServers ? { mcpServers } : {}),
+      })
+    },
+
+    async rewindSession(req: HostSessionRewindRequest): Promise<HostSessionRewindResponse> {
+      await ensureLoaded()
+      if (typeof acpService.rewindSession !== 'function') {
+        return {
+          ok: false,
+          supported: false,
+          sessionId: req.sessionId,
+          message: '当前引擎不支持会话回退',
+        }
+      }
+      const cursorId = optStr(req.cursorId)
+      const messageId = optStr(req.messageId)
+      return acpService.rewindSession(req.sessionId, {
+        ...(cursorId ? { cursorId } : {}),
+        ...(messageId ? { messageId } : {}),
+      })
     },
 
     async respondPermission(
@@ -4542,6 +4694,31 @@ export class MetisHostRuntime {
   async deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse> {
     const runtime = this.resolveRuntimeForSession(req.sessionId)
     return runtime.deleteSession(req)
+  }
+
+  async forkSession(req: HostSessionForkRequest): Promise<HostSessionForkResponse> {
+    const runtime = this.resolveRuntimeForSession(req.sessionId)
+    if (typeof runtime.forkSession !== 'function') {
+      return {
+        ok: false,
+        supported: false,
+        message: '当前引擎不支持会话分叉',
+      }
+    }
+    return runtime.forkSession(req)
+  }
+
+  async rewindSession(req: HostSessionRewindRequest): Promise<HostSessionRewindResponse> {
+    const runtime = this.resolveRuntimeForSession(req.sessionId)
+    if (typeof runtime.rewindSession !== 'function') {
+      return {
+        ok: false,
+        supported: false,
+        sessionId: req.sessionId,
+        message: '当前引擎不支持会话回退',
+      }
+    }
+    return runtime.rewindSession(req)
   }
 
   async getSessionEvents(
@@ -5773,6 +5950,90 @@ export function createHostRuntimeFetchHandler(
         const result = await hostRuntime.deleteSession({
           sessionId,
           ...(typeof body.force === 'boolean' ? { force: body.force } : {}),
+        })
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.sessionFork && method === 'POST') {
+        const body = await readJsonObject(request)
+        const sessionId = optStr(body.sessionId)
+        if (!sessionId) {
+          return jsonResponse(
+            { ok: false, code: 'BAD_REQUEST', error: 'Missing required field: sessionId' },
+            400,
+          )
+        }
+        let atSeq: number | undefined
+        if (body.atSeq !== undefined) {
+          if (
+            typeof body.atSeq !== 'number' ||
+            !Number.isInteger(body.atSeq) ||
+            body.atSeq < 0
+          ) {
+            return jsonResponse(
+              { ok: false, code: 'BAD_REQUEST', error: 'Invalid atSeq: must be a non-negative integer' },
+              400,
+            )
+          }
+          atSeq = body.atSeq
+        }
+        if (body.additionalDirectories !== undefined && !Array.isArray(body.additionalDirectories)) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Invalid additionalDirectories: must be an array',
+            },
+            400,
+          )
+        }
+        if (body.mcpServers !== undefined && !Array.isArray(body.mcpServers)) {
+          return jsonResponse(
+            { ok: false, code: 'BAD_REQUEST', error: 'Invalid mcpServers: must be an array' },
+            400,
+          )
+        }
+        const cursorId = optStr(body.cursorId)
+        const allowMigration =
+          typeof body.allowMigration === 'boolean' ? body.allowMigration : undefined
+        const title = optStr(body.title)
+        const cwd = optStr(body.cwd)
+        const additionalDirectories = Array.isArray(body.additionalDirectories)
+          ? body.additionalDirectories
+              .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+              .map((d) => d.trim())
+          : undefined
+        const mcpServers = Array.isArray(body.mcpServers) ? body.mcpServers : undefined
+        const result = await hostRuntime.forkSession({
+          sessionId,
+          ...(cursorId ? { cursorId } : {}),
+          ...(atSeq !== undefined ? { atSeq } : {}),
+          ...(allowMigration !== undefined ? { allowMigration } : {}),
+          ...(title ? { title } : {}),
+          ...(cwd ? { cwd } : {}),
+          ...(additionalDirectories && additionalDirectories.length > 0
+            ? { additionalDirectories }
+            : {}),
+          ...(mcpServers && mcpServers.length > 0 ? { mcpServers } : {}),
+        })
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.sessionRewind && method === 'POST') {
+        const body = await readJsonObject(request)
+        const sessionId = optStr(body.sessionId)
+        if (!sessionId) {
+          return jsonResponse(
+            { ok: false, code: 'BAD_REQUEST', error: 'Missing required field: sessionId' },
+            400,
+          )
+        }
+        const cursorId = optStr(body.cursorId)
+        const messageId = optStr(body.messageId)
+        const result = await hostRuntime.rewindSession({
+          sessionId,
+          ...(cursorId ? { cursorId } : {}),
+          ...(messageId ? { messageId } : {}),
         })
         return jsonResponse(result)
       }

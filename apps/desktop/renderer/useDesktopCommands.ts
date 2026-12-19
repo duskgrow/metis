@@ -9,6 +9,13 @@ import type {
   RendererBridge,
   SessionItem,
 } from "./bridge/types";
+import {
+  findPreviousRewindTarget,
+  isSessionBusyStatus,
+  resolveForkParentSessionId,
+  resolveSessionCapabilities,
+  SESSION_REWIND_OPEN_EVENT,
+} from "./components/fork-rewind-utils";
 import type { SettingsTab } from "./components/SettingsModal";
 import { useKeyboard, type KeyboardContextValue } from "./keyboard/context";
 import {
@@ -169,6 +176,9 @@ export interface DesktopCommandFlags {
   readonly hasActiveSession: boolean;
   readonly hasActiveGitSession: boolean;
   readonly isActiveWorktreeSession: boolean;
+  readonly canForkActiveSession?: boolean;
+  readonly canRewindActiveSession?: boolean;
+  readonly hasForkParentSession?: boolean;
   readonly hasActiveQuota?: boolean;
   readonly hasActivePlan?: boolean;
   readonly hasActiveExtraOptions?: boolean;
@@ -183,6 +193,9 @@ export function createDesktopCommands(
     hasActiveSession,
     hasActiveGitSession,
     isActiveWorktreeSession,
+    canForkActiveSession = false,
+    canRewindActiveSession = false,
+    hasForkParentSession = false,
     hasActiveQuota = false,
     hasActivePlan = false,
     hasActiveExtraOptions = false,
@@ -407,6 +420,135 @@ export function createDesktopCommands(
               ],
               defaultBindings: [] as readonly string[],
               run: exportActiveMarkdown,
+            },
+          ]
+        : []),
+      ...(canForkActiveSession
+        ? [
+            {
+              id: "session.fork",
+              title: "Fork 当前会话",
+              category: "会话" as const,
+              description: "从当前状态无损分叉为独立新会话",
+              keywords: ["fork", "branch", "clone", "分叉", "分支", "会话"],
+              defaultBindings: [] as readonly string[],
+              when: () => {
+                const s = ref.current;
+                const cur = s.activeSession;
+                if (
+                  !cur ||
+                  cur.isDraft ||
+                  cur.archived ||
+                  cur.origin === "subagent" ||
+                  isSessionBusyStatus(cur.status)
+                ) {
+                  return false;
+                }
+                const host = s.snapshot.hosts.find((h) => h.id === cur.hostId);
+                if (host?.status === "offline") return false;
+                return resolveSessionCapabilities(cur, s.snapshot).canFork;
+              },
+              run: () => {
+                const s = ref.current;
+                const cur = s.activeSession;
+                if (!cur) return;
+                void s.bridge.forkSession(cur.id);
+              },
+            },
+          ]
+        : []),
+      ...(canRewindActiveSession
+        ? [
+            {
+              id: "session.rewind-last-turn",
+              title: "回退上一轮…",
+              category: "会话" as const,
+              description: "打开确认弹窗，将当前会话回退至上一轮检查点",
+              keywords: [
+                "rewind",
+                "rollback",
+                "undo",
+                "turn",
+                "回退",
+                "撤销",
+                "上一轮",
+              ],
+              defaultBindings: [] as readonly string[],
+              when: () => {
+                const s = ref.current;
+                const cur = s.activeSession;
+                if (
+                  !cur ||
+                  cur.isDraft ||
+                  cur.archived ||
+                  cur.origin === "subagent" ||
+                  isSessionBusyStatus(cur.status)
+                ) {
+                  return false;
+                }
+                const host = s.snapshot.hosts.find((h) => h.id === cur.hostId);
+                if (host?.status === "offline") return false;
+                if (!resolveSessionCapabilities(cur, s.snapshot).canRewind) {
+                  return false;
+                }
+                const msgs = s.snapshot.messagesBySession[cur.id] ?? [];
+                return findPreviousRewindTarget(msgs) !== null;
+              },
+              run: () => {
+                const s = ref.current;
+                const cur = s.activeSession;
+                if (!cur) return;
+                const msgs = s.snapshot.messagesBySession[cur.id] ?? [];
+                const target = findPreviousRewindTarget(msgs);
+                if (!target) return;
+                window.dispatchEvent(
+                  new CustomEvent(SESSION_REWIND_OPEN_EVENT, {
+                    detail: {
+                      sessionId: cur.id,
+                      cursorId: target.cursorId,
+                      messageId: target.messageId,
+                    },
+                  }),
+                );
+              },
+            },
+          ]
+        : []),
+      ...(hasForkParentSession
+        ? [
+            {
+              id: "session.jump-fork-parent",
+              title: "返回分叉父会话",
+              category: "导航" as const,
+              description: "跳转到创建当前分叉会话的父会话",
+              keywords: [
+                "fork",
+                "parent",
+                "lineage",
+                "back",
+                "分叉",
+                "父会话",
+                "返回",
+              ],
+              defaultBindings: [] as readonly string[],
+              when: () => {
+                const s = ref.current;
+                const parentId = resolveForkParentSessionId(s.activeSession);
+                return Boolean(
+                  parentId &&
+                    s.snapshot.sessions.some((item) => item.id === parentId),
+                );
+              },
+              run: () => {
+                const s = ref.current;
+                const parentId = resolveForkParentSessionId(s.activeSession);
+                if (!parentId) return;
+                if (s.onSelectSession) s.onSelectSession(parentId);
+                else {
+                  s.setPrimaryTab("sessions");
+                  void s.bridge.selectSession(parentId);
+                }
+              },
             },
           ]
         : []),
@@ -987,12 +1129,51 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
         0,
   );
   const hasThemeToggle = Boolean(bindings.onToggleTheme);
+  const activeHostOffline = Boolean(
+    bindings.activeSession &&
+      bindings.snapshot.hosts.find(
+        (h) => h.id === bindings.activeSession?.hostId,
+      )?.status === "offline",
+  );
+  const activeCaps = resolveSessionCapabilities(
+    bindings.activeSession,
+    bindings.snapshot,
+  );
+  const activeMsgs = bindings.activeSession
+    ? (bindings.snapshot.messagesBySession[bindings.activeSession.id] ?? [])
+    : [];
+  const activeMutatable = Boolean(
+    bindings.activeSession &&
+      !bindings.activeSession.isDraft &&
+      !bindings.activeSession.archived &&
+      bindings.activeSession.origin !== "subagent" &&
+      !isSessionBusyStatus(bindings.activeSession.status) &&
+      !activeHostOffline,
+  );
+  const canForkActiveSession = Boolean(
+    activeMutatable &&
+      activeCaps.canFork &&
+      activeMsgs.some((m) => m.role === "assistant" && !m.streaming && !m.receipt),
+  );
+  const canRewindActiveSession = Boolean(
+    activeMutatable &&
+      activeCaps.canRewind &&
+      findPreviousRewindTarget(activeMsgs) !== null,
+  );
+  const forkParentId = resolveForkParentSessionId(bindings.activeSession);
+  const hasForkParentSession = Boolean(
+    forkParentId &&
+      bindings.snapshot.sessions.some((item) => item.id === forkParentId),
+  );
 
   useEffect(() => {
     const cmds = createDesktopCommands(ref, {
       hasActiveSession,
       hasActiveGitSession,
       isActiveWorktreeSession,
+      canForkActiveSession,
+      canRewindActiveSession,
+      hasForkParentSession,
       hasActiveQuota,
       hasActivePlan,
       hasActiveExtraOptions,
@@ -1003,6 +1184,9 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
     hasActiveSession,
     hasActiveGitSession,
     isActiveWorktreeSession,
+    canForkActiveSession,
+    canRewindActiveSession,
+    hasForkParentSession,
     hasActiveQuota,
     hasActivePlan,
     hasActiveExtraOptions,

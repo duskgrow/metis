@@ -1160,6 +1160,10 @@ export function createElectronBridge(
         void sessionHistoryCache.delete(hostId, id);
       }
     },
+    onInvalidateSessionHistoryCache: async (hostId, sessionId) => {
+      cachedHydratedBySession.delete(sessionId);
+      await sessionHistoryCache.delete(hostId, sessionId);
+    },
     onUserActivityPreempt: (reason) => {
       prefetchScheduler.preempt(reason);
     },

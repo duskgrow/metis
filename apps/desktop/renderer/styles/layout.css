@@ -601,6 +601,37 @@ html[data-platform="darwin"] .topbar {
   border-color: var(--metis-border-hairline);
   background: var(--metis-bg-surface);
 }
+.thread-header.thread-header-surface .thread-fork-pill-link {
+  cursor: pointer;
+  color: var(--metis-text-secondary);
+  transition:
+    background-color 95ms ease,
+    border-color 95ms ease,
+    color 95ms ease;
+}
+.thread-header.thread-header-surface .thread-fork-pill-link:hover,
+.thread-header.thread-header-surface .thread-fork-pill-link:focus-visible {
+  border-color: color-mix(
+    in oklch,
+    var(--metis-accent) 40%,
+    var(--metis-border-subtle)
+  );
+  background: color-mix(
+    in oklch,
+    var(--metis-accent) 10%,
+    var(--metis-bg-surface)
+  );
+  color: var(--metis-text-primary);
+}
+.thread-header.thread-header-surface .thread-fork-pill-missing {
+  opacity: 0.72;
+  cursor: default;
+}
+@media (prefers-reduced-motion: reduce) {
+  .thread-header.thread-header-surface .thread-fork-pill-link {
+    transition: none;
+  }
+}
 .thread-header.thread-header-surface .thread-draft-pill {
   border-color: color-mix(in oklch, var(--metis-accent) 28%, transparent);
   background: color-mix(in oklch, var(--metis-accent) 12%, transparent);

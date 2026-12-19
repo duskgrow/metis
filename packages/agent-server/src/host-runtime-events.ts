@@ -1282,6 +1282,21 @@ export function normalizeAcpEventsToMetis(
         break
       }
 
+      case 'cursor_update': {
+        const cursorId = optStr(ev.cursorId)
+        if (!cursorId) break
+        const messageId = optStr(ev.messageId)
+        const turnIndex = finiteNumber(ev.turnIndex)
+        pushEvent({
+          ...base,
+          kind: 'cursor_update',
+          cursorId,
+          ...(messageId ? { messageId } : {}),
+          ...(turnIndex !== undefined ? { turnIndex } : {}),
+        })
+        break
+      }
+
       default:
         break
     }

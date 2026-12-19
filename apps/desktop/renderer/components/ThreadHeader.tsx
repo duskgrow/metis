@@ -51,6 +51,7 @@ import type {
 import { useRegisterOverlay } from "../keyboard/context";
 import { isAcpSession, isSessionCwdMissing } from "./ArchiveView";
 import { BranchPickerPopover } from "./BranchPickerPopover";
+import { resolveForkParentSessionId } from "./fork-rewind-utils";
 import type { SettingsTab } from "./SettingsModal";
 import {
   WorktreePickerPopover,
@@ -255,6 +256,17 @@ export function ThreadHeader({
           null)
         : null,
     [isSubagent, session.parentSessionId, snapshot?.sessions],
+  );
+  const forkParentSessionId = useMemo(
+    () => resolveForkParentSessionId(session),
+    [session],
+  );
+  const forkParentSession = useMemo(
+    () =>
+      forkParentSessionId
+        ? (snapshot?.sessions.find((s) => s.id === forkParentSessionId) ?? null)
+        : null,
+    [forkParentSessionId, snapshot?.sessions],
   );
   const isGitRepo = gitStatus
     ? gitStatus.isGitRepo
@@ -1081,20 +1093,50 @@ export function ThreadHeader({
           </button>
         )}
 
-        {!isDraft && session.parentSessionId && !isSubagent && (
-          <span
-            className="thread-fork-pill mono"
-            title={`Fork 自 ${session.parentSessionId}`}
-          >
-            <GitFork size={11} />
-            <span>
-              Fork
-              {session.forkedAtSeq !== undefined
-                ? ` #${session.forkedAtSeq}`
-                : ""}
+        {!isDraft && !isSubagent && forkParentSessionId &&
+          (forkParentSession ? (
+            <button
+              type="button"
+              className="thread-fork-pill thread-fork-pill-link mono"
+              data-testid="thread-fork-lineage-btn"
+              title={
+                forkParentSession.archived
+                  ? `返回分叉父会话（已归档）：${forkParentSession.title}`
+                  : `返回分叉父会话：${forkParentSession.title}`
+              }
+              aria-label={
+                forkParentSession.archived
+                  ? `返回分叉父会话（已归档）：${forkParentSession.title}`
+                  : `返回分叉父会话：${forkParentSession.title}`
+              }
+              onClick={() => {
+                if (onSelectSession) onSelectSession(forkParentSession.id);
+                else void bridge.selectSession(forkParentSession.id);
+              }}
+            >
+              <GitFork size={11} aria-hidden="true" />
+              <span>
+                Fork
+                {session.forkedAtSeq !== undefined
+                  ? ` #${session.forkedAtSeq}`
+                  : ""}
+              </span>
+            </button>
+          ) : (
+            <span
+              className="thread-fork-pill thread-fork-pill-missing mono"
+              data-testid="thread-fork-lineage-missing"
+              title="原会话已删除"
+            >
+              <GitFork size={11} aria-hidden="true" />
+              <span>
+                Fork
+                {session.forkedAtSeq !== undefined
+                  ? ` #${session.forkedAtSeq}`
+                  : ""}
+              </span>
             </span>
-          </span>
-        )}
+          ))}
 
         <span className="thread-header-divider" aria-hidden="true" />
 

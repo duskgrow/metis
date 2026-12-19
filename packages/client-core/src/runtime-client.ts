@@ -63,6 +63,8 @@ import {
   type HostSessionEventsEngineSummary,
   type HostSessionEventsQuery,
   type HostSessionEventsResponse,
+  type HostSessionForkRequest,
+  type HostSessionForkResponse,
   type HostSessionMutationResponse,
   type HostSessionOrigin,
   type HostSessionPromptRequest,
@@ -70,6 +72,8 @@ import {
   type HostSessionQuestionReplyRequest,
   type HostSessionQuestionReplyResponse,
   type HostSessionRestoreRequest,
+  type HostSessionRewindRequest,
+  type HostSessionRewindResponse,
   type HostSessionSubagentMode,
   type HostSessionSummary,
   type HostSessionTelemetrySummary,
@@ -129,6 +133,8 @@ export interface MetisRuntimeClient {
   archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse>
   restoreSession(req: HostSessionRestoreRequest): Promise<HostSessionMutationResponse>
   deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse>
+  forkSession(req: HostSessionForkRequest): Promise<HostSessionForkResponse>
+  rewindSession(req: HostSessionRewindRequest): Promise<HostSessionRewindResponse>
   getSessionEvents(
     query: HostSessionEventsQuery,
     options?: { readonly signal?: AbortSignal },
@@ -1215,6 +1221,10 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
   const plan =
     value.plan === null ? null : value.plan !== undefined ? normalizePlanSnapshot(value.plan) : undefined
   const pendingQuestions = normalizePendingQuestionsList(value.pendingQuestions, sessionId)
+  const forkedFromSessionId = nonEmptyString(value.forkedFromSessionId)
+  const forkedAtSeq = nonNegativeInt(value.forkedAtSeq)
+  const forkedAtCursorId = nonEmptyString(value.forkedAtCursorId)
+  const latestCursorId = nonEmptyString(value.latestCursorId)
 
   return {
     sessionId,
@@ -1260,6 +1270,10 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
     ...(subagentChildren !== undefined ? { subagentChildren } : {}),
     ...(plan !== undefined ? { plan } : {}),
     ...(pendingQuestions !== undefined ? { pendingQuestions } : {}),
+    ...(forkedFromSessionId !== undefined ? { forkedFromSessionId } : {}),
+    ...(forkedAtSeq !== undefined ? { forkedAtSeq } : {}),
+    ...(forkedAtCursorId !== undefined ? { forkedAtCursorId } : {}),
+    ...(latestCursorId !== undefined ? { latestCursorId } : {}),
     capabilities: normalizeCapabilities(value.capabilities),
   }
 }
@@ -1888,6 +1902,19 @@ function normalizeMetisSessionEvent(
         ...(effort !== undefined ? { effort } : {}),
         ...(usage !== undefined ? { usage } : {}),
         ...(raw.payload !== undefined ? { payload: raw.payload } : {}),
+      }
+    }
+    case 'cursor_update': {
+      const cursorId = nonEmptyString(raw.cursorId)
+      if (!cursorId) return undefined
+      const messageId = nonEmptyString(raw.messageId)
+      const turnIndex = nonNegativeInt(raw.turnIndex)
+      return {
+        ...base,
+        kind: 'cursor_update',
+        cursorId,
+        ...(messageId !== undefined ? { messageId } : {}),
+        ...(turnIndex !== undefined ? { turnIndex } : {}),
       }
     }
     default:
@@ -2583,6 +2610,100 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
         sessionId: (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? sessionId,
         ...(session !== undefined ? { session } : {}),
         ...(affectedSessionIds !== undefined ? { affectedSessionIds } : {}),
+      }
+    },
+
+    async forkSession(req: HostSessionForkRequest): Promise<HostSessionForkResponse> {
+      const sessionId = requireSessionId(req.sessionId, 'forkSession')
+      const payload: Record<string, unknown> = { sessionId }
+      const cursorId = nonEmptyString(req.cursorId)
+      if (cursorId !== undefined) payload.cursorId = cursorId
+      if (req.atSeq !== undefined) {
+        const atSeq = nonNegativeInt(req.atSeq)
+        if (atSeq === undefined) {
+          throw new Error('metis-client: forkSession atSeq must be a non-negative finite integer')
+        }
+        payload.atSeq = atSeq
+      }
+      if (req.allowMigration !== undefined) payload.allowMigration = req.allowMigration
+      if (req.title !== undefined) payload.title = req.title
+      if (req.cwd !== undefined) payload.cwd = req.cwd
+      if (req.additionalDirectories !== undefined && req.additionalDirectories.length > 0) {
+        payload.additionalDirectories = req.additionalDirectories
+      }
+      if (req.mcpServers !== undefined && req.mcpServers.length > 0) {
+        payload.mcpServers = req.mcpServers
+      }
+
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.sessionFork, jsonPostInit(payload))
+      const ok = isRecord(raw) && typeof raw.ok === 'boolean' ? raw.ok : false
+      const supported = isRecord(raw) && typeof raw.supported === 'boolean' ? raw.supported : ok
+      const session = isRecord(raw) ? normalizeSessionSummary(raw.session) : undefined
+      const resolvedSessionId =
+        (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? session?.sessionId
+      const forkedFromSessionId =
+        (isRecord(raw) ? nonEmptyString(raw.forkedFromSessionId) : undefined) ??
+        session?.forkedFromSessionId
+      const forkedAtSeq =
+        (isRecord(raw) ? nonNegativeInt(raw.forkedAtSeq) : undefined) ?? session?.forkedAtSeq
+      const forkedAtCursorId =
+        (isRecord(raw) ? nonEmptyString(raw.forkedAtCursorId) : undefined) ??
+        session?.forkedAtCursorId
+      const message = isRecord(raw)
+        ? (nonEmptyString(raw.message) ?? nonEmptyString(raw.error))
+        : undefined
+
+      return {
+        ok,
+        supported,
+        ...(session !== undefined ? { session } : {}),
+        ...(resolvedSessionId !== undefined ? { sessionId: resolvedSessionId } : {}),
+        ...(forkedFromSessionId !== undefined ? { forkedFromSessionId } : {}),
+        ...(forkedAtSeq !== undefined ? { forkedAtSeq } : {}),
+        ...(forkedAtCursorId !== undefined ? { forkedAtCursorId } : {}),
+        ...(message !== undefined ? { message } : {}),
+      }
+    },
+
+    async rewindSession(req: HostSessionRewindRequest): Promise<HostSessionRewindResponse> {
+      const sessionId = requireSessionId(req.sessionId, 'rewindSession')
+      const payload: Record<string, unknown> = { sessionId }
+      const cursorId = nonEmptyString(req.cursorId)
+      if (cursorId !== undefined) payload.cursorId = cursorId
+      const messageId = nonEmptyString(req.messageId)
+      if (messageId !== undefined) payload.messageId = messageId
+
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.sessionRewind,
+        jsonPostInit(payload),
+      )
+      const ok = isRecord(raw) && typeof raw.ok === 'boolean' ? raw.ok : false
+      const supported = isRecord(raw) && typeof raw.supported === 'boolean' ? raw.supported : ok
+      const session = isRecord(raw) ? normalizeSessionSummary(raw.session) : undefined
+      const resolvedSessionId =
+        (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? session?.sessionId ?? sessionId
+      const resolvedCursorId =
+        (isRecord(raw) ? nonEmptyString(raw.cursorId) : undefined) ?? session?.latestCursorId
+      const rewindsFiles =
+        isRecord(raw) && typeof raw.rewindsFiles === 'boolean' ? raw.rewindsFiles : undefined
+      const truncatedFromSeq = isRecord(raw) ? nonNegativeInt(raw.truncatedFromSeq) : undefined
+      const configOptions = isRecord(raw)
+        ? normalizeConfigOptionsList(raw.configOptions)
+        : undefined
+      const message = isRecord(raw)
+        ? (nonEmptyString(raw.message) ?? nonEmptyString(raw.error))
+        : undefined
+
+      return {
+        ok,
+        supported,
+        sessionId: resolvedSessionId,
+        ...(resolvedCursorId !== undefined ? { cursorId: resolvedCursorId } : {}),
+        ...(rewindsFiles !== undefined ? { rewindsFiles } : {}),
+        ...(truncatedFromSeq !== undefined ? { truncatedFromSeq } : {}),
+        ...(configOptions !== undefined ? { configOptions } : {}),
+        ...(session !== undefined ? { session } : {}),
+        ...(message !== undefined ? { message } : {}),
       }
     },
 

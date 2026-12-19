@@ -8,10 +8,17 @@ import {
   type ElectronDesktopApi,
   type ElectronIpcResult,
 } from "./electron-ipc-types";
-import type { SessionItem } from "./types";
+import type {
+  ExternalEngineInfo,
+  HostRuntimeEngineDescriptor,
+  SessionItem,
+} from "./types";
 
 export interface SessionRuntimeCapabilities {
   readonly canFork: boolean;
+  readonly canCursorFork: boolean;
+  readonly canRewind: boolean;
+  readonly rewindsFiles: boolean;
   readonly canDelete: boolean;
   readonly canQueue: boolean;
   readonly canSteer: boolean;
@@ -123,8 +130,11 @@ export interface DefaultSessionRuntimeDeps {
   readonly acpPoller?: AcpSessionPoller;
 }
 
-const DSH_CAPABILITIES: SessionRuntimeCapabilities = {
+export const DSH_CAPABILITIES: SessionRuntimeCapabilities = {
   canFork: true,
+  canCursorFork: true,
+  canRewind: false,
+  rewindsFiles: false,
   canDelete: false,
   canQueue: true,
   canSteer: true,
@@ -134,8 +144,11 @@ const DSH_CAPABILITIES: SessionRuntimeCapabilities = {
   supportsCompact: true,
 };
 
-const ACP_CAPABILITIES: SessionRuntimeCapabilities = {
+export const ACP_CAPABILITIES: SessionRuntimeCapabilities = {
   canFork: false,
+  canCursorFork: false,
+  canRewind: false,
+  rewindsFiles: false,
   canDelete: true,
   canQueue: false,
   canSteer: false,
@@ -144,6 +157,135 @@ const ACP_CAPABILITIES: SessionRuntimeCapabilities = {
   supportsTurnDiff: false,
   supportsCompact: false,
 };
+
+function extractAcpEngineDriverId(session: SessionItem): string | undefined {
+  if (session.provider && isAcpProvider(session.provider)) {
+    const id = session.provider.slice("acp:".length).trim();
+    if (id) return id;
+  }
+  if (session.id.startsWith("acp-")) {
+    const raw = session.id.slice("acp-".length);
+    const dashIdx = raw.indexOf("-");
+    const id = (dashIdx > 0 ? raw.slice(0, dashIdx) : raw).trim();
+    if (id) return id;
+  }
+  if (session.id.startsWith("acp:")) {
+    const raw = session.id.slice("acp:".length);
+    const sepIdx = raw.search(/[-:]/u);
+    const id = (sepIdx > 0 ? raw.slice(0, sepIdx) : raw).trim();
+    if (id) return id;
+  }
+  return undefined;
+}
+
+/**
+ * Capability-driven resolver for a session's runtime operations.
+ * Reads `session.capabilities` first, then falls back to `runtimeEngines` and
+ * `externalEngines` descriptors on the session's host node.
+ * DSH defaults to `canFork: true, canCursorFork: true, canRewind: false`.
+ */
+export function resolveSessionRuntimeCapabilities(
+  session: SessionItem | null | undefined,
+  externalEngines?: readonly ExternalEngineInfo[],
+  runtimeEngines?: readonly HostRuntimeEngineDescriptor[],
+): SessionRuntimeCapabilities {
+  if (!session) return DSH_CAPABILITIES;
+  const isAcp =
+    isAcpSessionId(session.id) ||
+    session.id.startsWith("acp:") ||
+    isAcpProvider(session.provider);
+  const sessCaps = session.capabilities;
+
+  if (!isAcp) {
+    return {
+      canFork: sessCaps?.supportsFork ?? DSH_CAPABILITIES.canFork,
+      canCursorFork:
+        sessCaps?.supportsCursorFork ?? DSH_CAPABILITIES.canCursorFork,
+      canRewind: sessCaps?.supportsRewind ?? DSH_CAPABILITIES.canRewind,
+      rewindsFiles: sessCaps?.rewindsFiles ?? DSH_CAPABILITIES.rewindsFiles,
+      canDelete: sessCaps?.supportsDelete ?? DSH_CAPABILITIES.canDelete,
+      canQueue: sessCaps?.supportsQueue ?? DSH_CAPABILITIES.canQueue,
+      canSteer: sessCaps?.supportsSteer ?? DSH_CAPABILITIES.canSteer,
+      canRename: DSH_CAPABILITIES.canRename,
+      canPin: DSH_CAPABILITIES.canPin,
+      supportsTurnDiff:
+        sessCaps?.supportsTurnDiff ?? DSH_CAPABILITIES.supportsTurnDiff,
+      supportsCompact:
+        sessCaps?.supportsCompact ?? DSH_CAPABILITIES.supportsCompact,
+    };
+  }
+
+  const driverId = extractAcpEngineDriverId(session);
+  const runtimeEngine = driverId
+    ? runtimeEngines?.find(
+        (e) =>
+          e.engineId === session.provider ||
+          e.engineId === `acp:${driverId}` ||
+          e.engineId === driverId,
+      )
+    : undefined;
+  const externalEngine = driverId
+    ? externalEngines?.find(
+        (e) => e.id === driverId || `acp:${e.id}` === session.provider,
+      )
+    : undefined;
+  const rtCaps = runtimeEngine?.capabilities;
+  const extCaps = externalEngine?.capabilities;
+
+  return {
+    canFork: Boolean(
+      sessCaps?.supportsFork ??
+        rtCaps?.supportsFork ??
+        extCaps?.supportsFork ??
+        ACP_CAPABILITIES.canFork,
+    ),
+    canCursorFork: Boolean(
+      sessCaps?.supportsCursorFork ??
+        rtCaps?.supportsCursorFork ??
+        extCaps?.supportsCursorFork ??
+        ACP_CAPABILITIES.canCursorFork,
+    ),
+    canRewind: Boolean(
+      sessCaps?.supportsRewind ??
+        rtCaps?.supportsRewind ??
+        extCaps?.supportsRewind ??
+        ACP_CAPABILITIES.canRewind,
+    ),
+    rewindsFiles: Boolean(
+      sessCaps?.rewindsFiles ??
+        rtCaps?.rewindsFiles ??
+        extCaps?.rewindsFiles ??
+        ACP_CAPABILITIES.rewindsFiles,
+    ),
+    canDelete: Boolean(
+      sessCaps?.supportsDelete ??
+        rtCaps?.supportsDelete ??
+        ACP_CAPABILITIES.canDelete,
+    ),
+    canQueue: Boolean(
+      sessCaps?.supportsQueue ??
+        rtCaps?.supportsQueue ??
+        ACP_CAPABILITIES.canQueue,
+    ),
+    canSteer: Boolean(
+      sessCaps?.supportsSteer ??
+        rtCaps?.supportsSteer ??
+        ACP_CAPABILITIES.canSteer,
+    ),
+    canRename: ACP_CAPABILITIES.canRename,
+    canPin: ACP_CAPABILITIES.canPin,
+    supportsTurnDiff: Boolean(
+      sessCaps?.supportsTurnDiff ??
+        rtCaps?.supportsTurnDiff ??
+        ACP_CAPABILITIES.supportsTurnDiff,
+    ),
+    supportsCompact: Boolean(
+      sessCaps?.supportsCompact ??
+        rtCaps?.supportsCompact ??
+        ACP_CAPABILITIES.supportsCompact,
+    ),
+  };
+}
 
 export function createDshSessionRuntimeAdapter(
   deps: DefaultSessionRuntimeDeps,

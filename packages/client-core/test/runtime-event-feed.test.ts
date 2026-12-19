@@ -1165,4 +1165,102 @@ describe('reduceMetisSessionEvents', () => {
     )
     assert.equal(s5.activeCompaction, null)
   })
+
+  it('reduces cursor_update events onto snapshot latestCursorId and matching/latest messages cleanly', () => {
+    const s1 = reduceMetisSessionEvents(undefined, [
+      { ...BASE, sessionId: 'sess-cur', seq: 1, kind: 'user_message', id: 'u1', text: 'hello' },
+      { ...BASE, sessionId: 'sess-cur', seq: 2, kind: 'assistant_delta', messageId: 'a1', text: 'part 1' },
+      {
+        ...BASE,
+        sessionId: 'sess-cur',
+        seq: 3,
+        kind: 'cursor_update',
+        cursorId: 'cur-1',
+        messageId: 'a1',
+        turnIndex: 0,
+      },
+      { ...BASE, sessionId: 'sess-cur', seq: 4, kind: 'assistant_message', id: 'a1', text: 'part 1 done' },
+    ])
+
+    assert.equal(s1.latestCursorId, 'cur-1')
+    assert.equal(s1.messages[0]?.cursorId, undefined)
+    assert.equal(s1.messages[1]?.id, 'a1')
+    assert.equal(s1.messages[1]?.text, 'part 1 done')
+    assert.equal(s1.messages[1]?.cursorId, 'cur-1')
+
+    // Explicit messageId that doesn't match any message still updates latestCursorId without mis-attaching
+    const s2 = reduceMetisSessionEvents(s1, [
+      {
+        ...BASE,
+        sessionId: 'sess-cur',
+        seq: 5,
+        kind: 'cursor_update',
+        cursorId: 'cur-2',
+        messageId: 'non-existent',
+      },
+    ])
+    assert.equal(s2.latestCursorId, 'cur-2')
+    assert.equal(s2.messages[1]?.cursorId, 'cur-1')
+
+    // Omitted messageId attaches cursorId onto the latest message
+    const s3 = reduceMetisSessionEvents(s2, [
+      { ...BASE, sessionId: 'sess-cur', seq: 6, kind: 'user_message', id: 'u2', text: 'next' },
+      { ...BASE, sessionId: 'sess-cur', seq: 7, kind: 'cursor_update', cursorId: 'cur-3' },
+    ])
+    assert.equal(s3.latestCursorId, 'cur-3')
+    assert.equal(s3.messages[2]?.id, 'u2')
+    assert.equal(s3.messages[2]?.cursorId, 'cur-3')
+  })
+
+  it('deduplicates cursor_update events by (seq, cursorId) and propagates latestCursorId in feed metadata', async () => {
+    const responses: HostSessionEventsResponse[] = [
+      {
+        sessionId: 'sess-feed-cur',
+        protocol: 'acp',
+        lastSeq: 5,
+        hasMore: false,
+        events: [
+          {
+            ...BASE,
+            sessionId: 'sess-feed-cur',
+            seq: 5,
+            kind: 'cursor_update',
+            cursorId: 'cur-a',
+          },
+          {
+            ...BASE,
+            sessionId: 'sess-feed-cur',
+            seq: 5,
+            kind: 'cursor_update',
+            cursorId: 'cur-a',
+          },
+          {
+            ...BASE,
+            sessionId: 'sess-feed-cur',
+            seq: 5,
+            kind: 'cursor_update',
+            cursorId: 'cur-b',
+          },
+        ],
+      },
+    ]
+
+    let idx = 0
+    const feed = createSessionEventFeed(
+      {
+        async getSessionEvents() {
+          return responses[idx++]!
+        },
+      },
+      { sessionId: 'sess-feed-cur' },
+    )
+
+    const batch = await feed.pollOnce()
+    assert.equal(batch.events.length, 2)
+    assert.equal(batch.metadata.latestCursorId, 'cur-b')
+    assert.equal(feed.getMetadata().latestCursorId, 'cur-b')
+
+    const snap = reduceMetisSessionEvents(undefined, [], batch.metadata)
+    assert.equal(snap.latestCursorId, 'cur-b')
+  })
 })

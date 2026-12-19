@@ -31,6 +31,8 @@ export const METIS_RUNTIME_ROUTES = {
   sessionArchive: '/api/metis/sessions/archive',
   sessionRestore: '/api/metis/sessions/restore',
   sessionDelete: '/api/metis/sessions/delete',
+  sessionFork: '/api/metis/sessions/fork',
+  sessionRewind: '/api/metis/sessions/rewind',
   sessionEvents: '/api/metis/sessions/events',
 } as const
 
@@ -361,6 +363,10 @@ export interface HostSessionSummary {
   readonly subagentChildren?: readonly HostSubagentChildSummary[]
   readonly plan?: MetisPlanSnapshot | null
   readonly pendingQuestions?: readonly HostPendingQuestion[]
+  readonly forkedFromSessionId?: string
+  readonly forkedAtSeq?: number
+  readonly forkedAtCursorId?: string
+  readonly latestCursorId?: string
   readonly capabilities: HostRuntimeCapabilities
 }
 
@@ -509,6 +515,46 @@ export interface HostSessionMutationResponse {
   readonly sessionId: string
   readonly session?: HostSessionSummary
   readonly affectedSessionIds?: readonly string[]
+}
+
+export interface HostSessionForkRequest {
+  readonly sessionId: string
+  readonly cursorId?: string
+  readonly atSeq?: number
+  readonly allowMigration?: boolean
+  readonly title?: string
+  readonly cwd?: string
+  readonly additionalDirectories?: readonly string[]
+  readonly mcpServers?: readonly unknown[]
+}
+
+export interface HostSessionForkResponse {
+  readonly ok: boolean
+  readonly supported: boolean
+  readonly session?: HostSessionSummary
+  readonly sessionId?: string
+  readonly forkedFromSessionId?: string
+  readonly forkedAtSeq?: number
+  readonly forkedAtCursorId?: string
+  readonly message?: string
+}
+
+export interface HostSessionRewindRequest {
+  readonly sessionId: string
+  readonly cursorId?: string
+  readonly messageId?: string
+}
+
+export interface HostSessionRewindResponse {
+  readonly ok: boolean
+  readonly supported: boolean
+  readonly sessionId: string
+  readonly cursorId?: string
+  readonly rewindsFiles?: boolean
+  readonly truncatedFromSeq?: number
+  readonly configOptions?: readonly HostSessionConfigOption[]
+  readonly session?: HostSessionSummary
+  readonly message?: string
 }
 
 export const HOST_PERMISSION_DECISIONS = [
@@ -1273,6 +1319,14 @@ export interface MetisSubagentEvent extends MetisSessionEventBase {
   readonly usage?: HostSessionUsageSummary
   readonly payload?: unknown
 }
+
+export interface MetisCursorUpdateEvent extends MetisSessionEventBase {
+  readonly kind: 'cursor_update'
+  readonly cursorId: string
+  readonly messageId?: string
+  readonly turnIndex?: number
+}
+
 export type MetisSessionEvent =
   | MetisUserMessageEvent
   | MetisAssistantDeltaEvent
@@ -1293,6 +1347,7 @@ export type MetisSessionEvent =
   | MetisQuotaUpdateEvent
   | MetisPlanUpdateEvent
   | MetisSubagentEvent
+  | MetisCursorUpdateEvent
 
 export interface HostSessionEventsEngineSummary {
   readonly engineId: string

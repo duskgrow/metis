@@ -5386,3 +5386,275 @@ test("dispatches unified runtime auth & auth-terminal RPCs, handles older remote
     await adapter.dispose();
   }
 });
+
+test("NodeRpcAdapter dispatches runtime:sessionFork, runtime:sessionRewind, ACP sessions:fork delegation, older-node 404 fallbacks, and legacy cursor_update", async () => {
+  const fetchCalls: Array<{ path: string; body?: unknown }> = [];
+  const invokeCalls: Array<{
+    service: string;
+    method: string;
+    args: readonly unknown[];
+  }> = [];
+  let mode: "unified" | "legacy404" | "busyRewind" = "unified";
+
+  const fakePool = createFakePool((nodeId) =>
+    createFakeHandle(nodeId, {
+      invoke: (service, method, args) => {
+        invokeCalls.push({ service, method, args });
+        if (service === "session" && method === "fork") {
+          return { sessionId: "dsh-fork-legacy-1" };
+        }
+        return {};
+      },
+      fetchJson: (path, init) => {
+        const body =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as unknown)
+            : undefined;
+        fetchCalls.push({ path, body });
+
+        if (mode === "legacy404") {
+          if (path.startsWith("/api/metis/acp/sessions/events")) {
+            return {
+              session: {
+                sessionId: "acp-claude-1",
+                driverId: "claude-code",
+                cwd: "/repo/metis",
+                state: "idle",
+                forkedFromSessionId: "acp-claude-parent",
+                forkedAtCursorId: "cur-0",
+                latestCursorId: "cur-2",
+              },
+              events: [
+                {
+                  seq: 1,
+                  kind: "user_message",
+                  id: "u1",
+                  text: "hello",
+                  timestampMs: 1_700_000_001_000,
+                },
+                {
+                  seq: 2,
+                  kind: "cursor_update",
+                  cursorId: "cur-2",
+                  messageId: "u1",
+                  turnIndex: 1,
+                  timestampMs: 1_700_000_002_000,
+                },
+              ],
+              lastSeq: 2,
+            };
+          }
+          throw new Error(
+            'HTTP 404: {"ok":false,"code":"NOT_FOUND","error":"route not found"}',
+          );
+        }
+
+        if (path === "/api/metis/sessions/fork") {
+          const req = body as Record<string, unknown>;
+          return {
+            ok: true,
+            supported: true,
+            sessionId: `${String(req.sessionId)}-forked`,
+            forkedFromSessionId: req.sessionId,
+            ...(req.cursorId ? { forkedAtCursorId: req.cursorId } : {}),
+            ...(req.atSeq !== undefined ? { forkedAtSeq: req.atSeq } : {}),
+          };
+        }
+
+        if (path === "/api/metis/sessions/rewind") {
+          if (mode === "busyRewind") {
+            throw new Error(
+              'HTTP 409: {"ok":false,"code":"SESSION_BUSY","error":"session is busy"}',
+            );
+          }
+          const req = body as Record<string, unknown>;
+          return {
+            ok: true,
+            supported: true,
+            sessionId: req.sessionId,
+            cursorId: req.cursorId,
+            rewindsFiles: true,
+            truncatedFromSeq: 5,
+          };
+        }
+
+        throw new Error(`unexpected path: ${path}`);
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-m5-1",
+  });
+
+  try {
+    // 1. Unified runtime:sessionFork for ACP
+    const acpFork = await adapter.call<{
+      ok: boolean;
+      supported: boolean;
+      sessionId?: string;
+      forkedFromSessionId?: string;
+      forkedAtCursorId?: string;
+    }>("local-private", "runtime:sessionFork", {
+      nodeId: "local-private",
+      sessionId: "acp-claude-1",
+      cursorId: "cur-1",
+    });
+    assert.equal(acpFork.ok, true);
+    if (acpFork.ok) {
+      assert.equal(acpFork.data.ok, true);
+      assert.equal(acpFork.data.sessionId, "acp-claude-1-forked");
+      assert.equal(acpFork.data.forkedFromSessionId, "acp-claude-1");
+      assert.equal(acpFork.data.forkedAtCursorId, "cur-1");
+    }
+
+    // 2. Existing sessions:fork with acp: prefix delegates to /api/metis/sessions/fork
+    const delegatedFork = await adapter.call<{
+      ok: boolean;
+      sessionId?: string;
+    }>("local-private", "sessions:fork", {
+      nodeId: "local-private",
+      sessionId: "acp:claude-1",
+      cursorId: "cur-2",
+    });
+    assert.equal(delegatedFork.ok, true);
+    if (delegatedFork.ok) {
+      assert.equal(delegatedFork.data.sessionId, "acp:claude-1-forked");
+    }
+    assert.equal(invokeCalls.length, 0);
+
+    // 3. Unified runtime:sessionRewind happy path
+    const rewindOk = await adapter.call<{
+      ok: boolean;
+      supported: boolean;
+      sessionId: string;
+      cursorId?: string;
+      rewindsFiles?: boolean;
+    }>("local-private", "runtime:sessionRewind", {
+      nodeId: "local-private",
+      sessionId: "acp-claude-1",
+      cursorId: "cur-1",
+      messageId: "m-1",
+    });
+    assert.equal(rewindOk.ok, true);
+    if (rewindOk.ok) {
+      assert.equal(rewindOk.data.ok, true);
+      assert.equal(rewindOk.data.rewindsFiles, true);
+      assert.equal(rewindOk.data.cursorId, "cur-1");
+    }
+
+    // 4. 409 SESSION_BUSY propagates cleanly
+    mode = "busyRewind";
+    const rewindBusy = await adapter.call(
+      "local-private",
+      "runtime:sessionRewind",
+      {
+        nodeId: "local-private",
+        sessionId: "acp-claude-1",
+        cursorId: "cur-1",
+      },
+    );
+    assert.equal(rewindBusy.ok, false);
+    if (!rewindBusy.ok) {
+      assert.equal(rewindBusy.code, "SESSION_BUSY");
+    }
+
+    // 5. Older remote node 404 fallbacks
+    mode = "legacy404";
+    const legacyAcpFork = await adapter.call<{
+      ok: boolean;
+      supported: boolean;
+      message?: string;
+    }>("local-private", "runtime:sessionFork", {
+      nodeId: "local-private",
+      sessionId: "acp-claude-1",
+    });
+    assert.equal(legacyAcpFork.ok, true);
+    if (legacyAcpFork.ok) {
+      assert.equal(legacyAcpFork.data.ok, false);
+      assert.equal(legacyAcpFork.data.supported, false);
+      assert.equal(
+        legacyAcpFork.data.message,
+        "远端节点版本过旧，暂不支持 ACP 会话分叉",
+      );
+    }
+
+    const legacyDshFork = await adapter.call<{
+      ok: boolean;
+      supported: boolean;
+      sessionId?: string;
+      forkedFromSessionId?: string;
+      forkedAtSeq?: number;
+    }>("local-private", "runtime:sessionFork", {
+      nodeId: "local-private",
+      sessionId: "dsh-sess-1",
+      atSeq: 7,
+    });
+    assert.equal(legacyDshFork.ok, true);
+    if (legacyDshFork.ok) {
+      assert.equal(legacyDshFork.data.ok, true);
+      assert.equal(legacyDshFork.data.sessionId, "dsh-fork-legacy-1");
+      assert.equal(legacyDshFork.data.forkedFromSessionId, "dsh-sess-1");
+      assert.equal(legacyDshFork.data.forkedAtSeq, 7);
+    }
+    assert.equal(invokeCalls.length, 1);
+    assert.equal(invokeCalls[0]?.service, "session");
+    assert.equal(invokeCalls[0]?.method, "fork");
+
+    const legacyRewind = await adapter.call<{
+      ok: boolean;
+      supported: boolean;
+      sessionId: string;
+      message?: string;
+    }>("local-private", "runtime:sessionRewind", {
+      nodeId: "local-private",
+      sessionId: "acp-claude-1",
+      cursorId: "cur-1",
+    });
+    assert.equal(legacyRewind.ok, true);
+    if (legacyRewind.ok) {
+      assert.equal(legacyRewind.data.ok, false);
+      assert.equal(legacyRewind.data.supported, false);
+      assert.equal(legacyRewind.data.sessionId, "acp-claude-1");
+      assert.equal(
+        legacyRewind.data.message,
+        "远端节点版本过旧，暂不支持会话回退",
+      );
+    }
+
+    // 6. Legacy ACP events fallback preserves cursor_update and lineage fields
+    const legacyEvents = await adapter.call<{
+      events: ReadonlyArray<{ kind: string; cursorId?: string; messageId?: string }>;
+      session?: {
+        forkedFromSessionId?: string;
+        forkedAtCursorId?: string;
+        latestCursorId?: string;
+      };
+    }>("local-private", "runtime:sessionEvents", {
+      nodeId: "local-private",
+      sessionId: "acp-claude-1",
+      sinceSeq: 0,
+    });
+    assert.equal(legacyEvents.ok, true);
+    if (legacyEvents.ok) {
+      const cursorEv = legacyEvents.data.events.find(
+        (ev) => ev.kind === "cursor_update",
+      );
+      assert.ok(cursorEv);
+      assert.equal(cursorEv.cursorId, "cur-2");
+      assert.equal(cursorEv.messageId, "u1");
+      assert.equal(legacyEvents.data.session?.forkedFromSessionId, "acp-claude-parent");
+      assert.equal(legacyEvents.data.session?.forkedAtCursorId, "cur-0");
+      assert.equal(legacyEvents.data.session?.latestCursorId, "cur-2");
+    }
+
+    assert.ok(fetchCalls.some((c) => c.path === "/api/metis/sessions/fork"));
+    assert.ok(fetchCalls.some((c) => c.path === "/api/metis/sessions/rewind"));
+  } finally {
+    await adapter.dispose();
+  }
+});

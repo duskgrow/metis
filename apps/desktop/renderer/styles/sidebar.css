@@ -1450,6 +1450,113 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
   gap: 8px;
   margin-top: 4px;
 }
+.rewind-confirm-panel {
+  width: min(460px, 100%);
+}
+.rewind-icon-danger {
+  background: color-mix(
+    in oklch,
+    var(--metis-status-danger) 16%,
+    transparent
+  );
+  color: var(--metis-status-danger);
+}
+.rewind-icon-warn {
+  background: color-mix(
+    in oklch,
+    var(--metis-status-approval) 16%,
+    transparent
+  );
+  color: var(--metis-status-approval);
+}
+.rewind-removed-snippet {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--metis-text-secondary);
+}
+.rewind-removed-label {
+  color: var(--metis-text-muted);
+  flex-shrink: 0;
+}
+.rewind-removed-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rewind-boundary-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  border: 1px solid var(--metis-border-subtle);
+}
+.rewind-boundary-callout svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.rewind-boundary-callout.is-danger {
+  background: color-mix(
+    in oklch,
+    var(--metis-status-danger) 10%,
+    var(--metis-bg-canvas)
+  );
+  border-color: color-mix(
+    in oklch,
+    var(--metis-status-danger) 36%,
+    var(--metis-border-subtle)
+  );
+  color: var(--metis-status-danger);
+}
+.rewind-boundary-callout.is-info {
+  background: var(--metis-bg-canvas);
+  border-color: var(--metis-border-subtle);
+  color: var(--metis-text-secondary);
+}
+.rewind-boundary-title {
+  font-weight: 500;
+}
+.rewind-boundary-desc {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--metis-text-secondary);
+}
+.rewind-confirm-error {
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--metis-status-danger);
+  background: color-mix(
+    in oklch,
+    var(--metis-status-danger) 10%,
+    transparent
+  );
+  border: 1px solid
+    color-mix(in oklch, var(--metis-status-danger) 30%, transparent);
+}
+.rewind-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+}
+.rewind-confirm-primary-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.rewind-fork-alt-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
 .modal-backdrop.ws-remove-backdrop {
   z-index: 90;
 }

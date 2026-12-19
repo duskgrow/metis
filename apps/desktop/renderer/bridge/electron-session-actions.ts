@@ -1,5 +1,6 @@
 import {
   parseSlashCommandLine,
+  type HostSessionRewindResponse,
   type MetisPromptAttachment,
   type ParsedSlashCommand,
 } from "@metis/protocol/runtime";
@@ -18,6 +19,7 @@ import {
   acpDriverIdFromProvider,
   isAcpProvider,
   isAcpSessionId,
+  normalizeAcpConfigOptions,
   type AcpSessionPoller,
 } from "./electron-acp";
 import {
@@ -139,6 +141,10 @@ export interface ElectronSessionActionDeps {
     hostId: string,
     sessionIds: readonly string[],
   ) => void;
+  readonly onInvalidateSessionHistoryCache?: (
+    hostId: string,
+    sessionId: string,
+  ) => Promise<void> | void;
   readonly onUserActivityPreempt?: (reason: string) => void;
   readonly onMessagesMutated?: (sessionId: string) => void;
 }
@@ -156,6 +162,7 @@ export type ElectronSessionActions = Pick<
   | "togglePinSession"
   | "reorderSessionInWorkspace"
   | "forkSession"
+  | "rewindSession"
   | "stopRun"
   | "stopSession"
   | "removeQueuedMessage"
@@ -1249,11 +1256,35 @@ export function createElectronSessionActions(
     async forkSession(sessionId, opts) {
       const nodeId = nodeIdFor(sessionId);
       if (!nodeId) return null;
-      const res = await safeInvoke(() =>
-        api.sessions?.fork({ nodeId, sessionId, atSeq: opts?.atSeq }),
-      );
+      const forkPayload = {
+        nodeId,
+        sessionId,
+        ...(opts?.atSeq !== undefined ? { atSeq: opts.atSeq } : {}),
+        ...(opts?.cursorId ? { cursorId: opts.cursorId } : {}),
+        ...(opts?.title ? { title: opts.title } : {}),
+      };
+      const res: ElectronIpcResult<unknown> | undefined = api.runtime?.sessionFork
+        ? await safeInvoke(() => api.runtime?.sessionFork?.(forkPayload))
+        : await safeInvoke(() => api.sessions?.fork(forkPayload));
       if (!res?.ok) {
-        recordError(res, "分叉会话失败");
+        recordError(res, "分叉会话失败", {
+          scope: "action",
+          hostId: nodeId,
+          sessionId,
+        });
+        return null;
+      }
+      const rawData =
+        res.data && typeof res.data === "object" && !Array.isArray(res.data)
+          ? (res.data as Record<string, unknown>)
+          : undefined;
+      if (rawData && rawData.ok === false) {
+        const msg =
+          typeof rawData.message === "string" && rawData.message.trim()
+            ? rawData.message.trim()
+            : "当前引擎暂不支持分叉会话";
+        setSessionActionError(sessionId, nodeId, msg, rawData.message);
+        emit();
         return null;
       }
       await hydrateAndSync(nodeId);
@@ -1262,6 +1293,32 @@ export function createElectronSessionActions(
         ? (state.sessions.find((s) => s.id === newId) ?? null)
         : null;
       if (created) {
+        if (!created.forkedFromSessionId) {
+          created.forkedFromSessionId =
+            typeof rawData?.forkedFromSessionId === "string" &&
+            rawData.forkedFromSessionId.trim()
+              ? rawData.forkedFromSessionId.trim()
+              : sessionId;
+        }
+        if (
+          created.forkedAtSeq === undefined &&
+          typeof rawData?.forkedAtSeq === "number" &&
+          Number.isFinite(rawData.forkedAtSeq)
+        ) {
+          created.forkedAtSeq = rawData.forkedAtSeq;
+        } else if (
+          created.forkedAtSeq === undefined &&
+          opts?.atSeq !== undefined
+        ) {
+          created.forkedAtSeq = opts.atSeq;
+        }
+        if (!created.forkedAtCursorId) {
+          const cursor =
+            (typeof rawData?.forkedAtCursorId === "string" &&
+              rawData.forkedAtCursorId.trim()) ||
+            opts?.cursorId;
+          if (cursor) created.forkedAtCursorId = cursor;
+        }
         if (state.draftSession) {
           delete state.messagesBySession[state.draftSession.id];
           state.draftSession = null;
@@ -1271,6 +1328,105 @@ export function createElectronSessionActions(
         await followActive(nodeId, created.id);
       }
       return created ? structuredClone(created) : null;
+    },
+    async rewindSession(sessionId, opts): Promise<HostSessionRewindResponse> {
+      const nodeId = nodeIdFor(sessionId);
+      if (!nodeId) {
+        const message = "无法确定目标宿主节点";
+        setSessionActionError(sessionId, undefined, message);
+        emit();
+        return { ok: false, supported: false, sessionId, message };
+      }
+      if (!api.runtime?.sessionRewind) {
+        const message = "当前宿主暂不支持会话回退";
+        setSessionActionError(sessionId, nodeId, message);
+        emit();
+        return { ok: false, supported: false, sessionId, message };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.sessionRewind?.({
+          nodeId,
+          sessionId,
+          ...(opts?.cursorId ? { cursorId: opts.cursorId } : {}),
+          ...(opts?.messageId ? { messageId: opts.messageId } : {}),
+        }),
+      );
+      if (!res?.ok || !res.data) {
+        const isBusy =
+          res?.code === "SESSION_BUSY" ||
+          (res?.error ? /\b409\b|SESSION_BUSY/i.test(res.error) : false);
+        const message = isBusy
+          ? "会话正在运行中，请先停止后再回退"
+          : res?.error?.trim()
+            ? formatUserError(res.error)
+            : "回退会话失败";
+        const supported =
+          res?.code !== "UNSUPPORTED_OPERATION" &&
+          res?.code !== "UNSUPPORTED_METHOD";
+        setSessionActionError(sessionId, nodeId, message, res?.error, res?.code);
+        emit();
+        return { ok: false, supported, sessionId, message };
+      }
+      const data = res.data;
+      if (!data.ok) {
+        const message = data.message?.trim() || "回退会话失败";
+        setSessionActionError(sessionId, nodeId, message, data.message);
+        emit();
+        return data;
+      }
+
+      clearSessionAndActionErrors(sessionId);
+      const shouldResumePolling =
+        acpPoller?.isPolling?.(sessionId) === true ||
+        state.activeSessionId === sessionId;
+      await deps.onInvalidateSessionHistoryCache?.(nodeId, sessionId);
+      acpPoller?.resetSession?.(sessionId);
+      state.messagesBySession[sessionId] = [];
+      delete state.pendingApprovalsBySession[sessionId];
+      delete state.pendingQuestionsBySession[sessionId];
+      const target = state.sessions.find((s) => s.id === sessionId);
+      if (target) {
+        target.plan = null;
+        target.activeCompaction = null;
+        if (data.cursorId) {
+          target.latestCursorId = data.cursorId;
+        } else if (data.session?.latestCursorId) {
+          target.latestCursorId = data.session.latestCursorId;
+        } else {
+          delete target.latestCursorId;
+        }
+        const normalizedOpts = normalizeAcpConfigOptions(
+          data.configOptions ?? data.session?.configOptions,
+        );
+        if (normalizedOpts !== undefined) {
+          target.configOptions = normalizedOpts;
+        }
+        if (
+          data.session?.lastSeq !== undefined &&
+          Number.isFinite(data.session.lastSeq)
+        ) {
+          (target as { lastSeq?: number }).lastSeq = data.session.lastSeq;
+        }
+      }
+      onMessagesMutated?.(sessionId);
+      emit();
+
+      if (isAcpSessionId(sessionId) || isAcpProvider(target?.provider)) {
+        await acpPoller?.pollOnce(nodeId, sessionId);
+        if (
+          shouldResumePolling &&
+          state.activeSessionId === sessionId &&
+          !target?.archived
+        ) {
+          acpPoller?.startPolling(nodeId, sessionId);
+        }
+      } else {
+        await followActive(nodeId, sessionId);
+      }
+      if (data.rewindsFiles && target?.cwd) {
+        onGitRefresh?.(nodeId, target.cwd, sessionId);
+      }
+      return data;
     },
     async stopRun(sessionId) {
       await actions.stopSession(sessionId);

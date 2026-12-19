@@ -371,6 +371,75 @@ async function restoreAcpSessionLegacy(
   }
 }
 
+async function dispatchRuntimeSessionFork(
+  handle: MetisNodeHandle,
+  sessionId: string,
+  p: Record<string, unknown>,
+): Promise<IpcResult<unknown>> {
+  const cursorId = strTrim(p, "cursorId");
+  const atSeq = parseIntOpt(p.atSeq) ?? parseIntOpt(p.messageId);
+  const allowMigration =
+    typeof p.allowMigration === "boolean" ? p.allowMigration : undefined;
+  const title = strTrim(p, "title");
+  const cwd = strTrim(p, "cwd");
+  const additionalDirectories = Array.isArray(p.additionalDirectories)
+    ? p.additionalDirectories
+        .filter(
+          (item): item is string =>
+            typeof item === "string" && item.trim().length > 0,
+        )
+        .map((item) => item.trim())
+    : undefined;
+  const mcpServers = Array.isArray(p.mcpServers) ? p.mcpServers : undefined;
+
+  try {
+    const runtimeClient = createHandleRuntimeClient(handle);
+    return ok(
+      await runtimeClient.forkSession({
+        sessionId,
+        ...(cursorId ? { cursorId } : {}),
+        ...(atSeq !== undefined ? { atSeq } : {}),
+        ...(allowMigration !== undefined ? { allowMigration } : {}),
+        ...(title ? { title } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(additionalDirectories && additionalDirectories.length > 0
+          ? { additionalDirectories }
+          : {}),
+        ...(mcpServers && mcpServers.length > 0 ? { mcpServers } : {}),
+      }),
+    );
+  } catch (error) {
+    if (isRuntimeRouteNotFound(error)) {
+      if (isAcpSessionIdHint(sessionId)) {
+        return ok({
+          ok: false,
+          supported: false,
+          message: "远端节点版本过旧，暂不支持 ACP 会话分叉",
+        });
+      }
+      const raw = await handle.invoke("session", "fork", [
+        compactObj({
+          sessionId,
+          atSeq,
+          allowMigration,
+        }),
+      ]);
+      const forkedSessionId = isRecord(raw)
+        ? (strTrim(raw, "sessionId") ?? strTrim(raw, "id"))
+        : undefined;
+      return ok({
+        ...(isRecord(raw) ? raw : {}),
+        ok: true,
+        supported: true,
+        ...(forkedSessionId ? { sessionId: forkedSessionId } : {}),
+        forkedFromSessionId: sessionId,
+        ...(atSeq !== undefined ? { forkedAtSeq: atSeq } : {}),
+      });
+    }
+    return toAcpHttpError(error);
+  }
+}
+
 async function deleteAcpSessionLegacy(
   handle: MetisNodeHandle,
   sessionId: string,
@@ -1833,8 +1902,40 @@ export async function dispatchNodeRpc(
           return toAcpHttpError(error);
         }
       }
+      case "runtime:sessionFork": {
+        if (!sessionId) return invalid("missing_session_id");
+        return await dispatchRuntimeSessionFork(handle, sessionId, p);
+      }
+      case "runtime:sessionRewind": {
+        if (!sessionId) return invalid("missing_session_id");
+        const cursorId = strTrim(p, "cursorId");
+        const messageId = strTrim(p, "messageId");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.rewindSession({
+              sessionId,
+              ...(cursorId ? { cursorId } : {}),
+              ...(messageId ? { messageId } : {}),
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({
+              ok: false,
+              supported: false,
+              sessionId,
+              message: "远端节点版本过旧，暂不支持会话回退",
+            });
+          }
+          return toAcpHttpError(error);
+        }
+      }
       case "sessions:fork": {
         if (!sessionId) return invalid("missing_session_id");
+        if (isAcpSessionIdHint(sessionId)) {
+          return await dispatchRuntimeSessionFork(handle, sessionId, p);
+        }
         const atSeq = parseIntOpt(p.atSeq) ?? parseIntOpt(p.messageId);
         return ok(
           await handle.invoke("session", "fork", [

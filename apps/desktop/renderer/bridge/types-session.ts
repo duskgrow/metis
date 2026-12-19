@@ -211,6 +211,7 @@ export interface MessageItem {
   mode?: "send" | "queue" | "steer";
   turnChangesSeq?: number;
   turnNumber?: number;
+  cursorId?: string;
 }
 
 export interface PendingApproval {
@@ -282,7 +283,14 @@ export interface SendMessageResult {
 
 export interface ForkSessionOptions {
   atSeq?: number;
+  cursorId?: string;
+  title?: string;
   prefillDraft?: string;
+}
+
+export interface RewindSessionOptions {
+  cursorId?: string;
+  messageId?: string;
 }
 
 export interface SendMessageOptions {

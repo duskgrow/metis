@@ -1665,3 +1665,210 @@ test("applyMetisSessionEventsToDesktopState keeps approval status when permissio
   assert.equal(state.pendingApprovalsBySession["acp-perm-1"], undefined);
   assert.equal(state.sessions[0]?.status, "running");
 });
+
+test("applyMetisSessionEventsToDesktopState binds cursor_update to matching/latest messages, preserves cursorId across streaming finalization, and handles truncated rewind", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [
+    makeSession("acp-cur-1", {
+      provider: "acp:claude-code",
+      plan: {
+        entries: [{ content: "Old step", status: "in_progress" }],
+      },
+    }),
+  ] as never;
+  state.activeSessionId = "acp-cur-1";
+
+  const batch1: HostSessionEventsResponse = {
+    sessionId: "acp-cur-1",
+    protocol: "acp",
+    lastSeq: 5,
+    hasMore: false,
+    state: "running",
+    events: [
+      {
+        seq: 1,
+        sessionId: "acp-cur-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_100_000,
+        kind: "user_message",
+        id: "msg-u1",
+        text: "First prompt",
+      },
+      {
+        seq: 2,
+        sessionId: "acp-cur-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_100_500,
+        kind: "cursor_update",
+        cursorId: "cur-u1",
+        messageId: "msg-u1",
+        turnIndex: 1,
+      },
+      {
+        seq: 3,
+        sessionId: "acp-cur-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_101_000,
+        kind: "assistant_delta",
+        messageId: "msg-a1",
+        text: "Working on it",
+      },
+      {
+        seq: 4,
+        sessionId: "acp-cur-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_101_500,
+        kind: "cursor_update",
+        cursorId: "cur-a1",
+        turnIndex: 1,
+      },
+      {
+        seq: 5,
+        sessionId: "acp-cur-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_102_000,
+        kind: "assistant_message",
+        id: "msg-a1",
+        text: "Done!",
+      },
+    ],
+  };
+
+  const res1 = applyMetisSessionEventsToDesktopState(state, "local", batch1);
+  assert.equal(res1.changed, true);
+  const msgs1 = state.messagesBySession["acp-cur-1"] ?? [];
+  assert.equal(msgs1.length, 2);
+  assert.equal(msgs1[0]?.id, "msg-u1");
+  assert.equal(msgs1[0]?.cursorId, "cur-u1");
+  assert.equal(msgs1[1]?.id, "msg-a1");
+  assert.equal(msgs1[1]?.streaming, false);
+  // cursorId attached during streaming must survive assistant_message finalization
+  assert.equal(msgs1[1]?.cursorId, "cur-a1");
+  assert.equal(state.sessions[0]?.latestCursorId, "cur-a1");
+
+  // Rewind causes truncated response with remaining turn 1 user message only + cleared plan
+  const rewound: HostSessionEventsResponse = {
+    sessionId: "acp-cur-1",
+    protocol: "acp",
+    lastSeq: 2,
+    hasMore: false,
+    truncated: true,
+    state: "idle",
+    plan: null,
+    events: [
+      {
+        seq: 1,
+        sessionId: "acp-cur-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_100_000,
+        kind: "user_message",
+        id: "msg-u1",
+        text: "First prompt",
+      },
+      {
+        seq: 2,
+        sessionId: "acp-cur-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_100_500,
+        kind: "cursor_update",
+        cursorId: "cur-u1",
+        messageId: "msg-u1",
+      },
+    ],
+  };
+
+  const res2 = applyMetisSessionEventsToDesktopState(state, "local", rewound);
+  assert.equal(res2.truncated, true);
+  assert.equal(state.messagesBySession["acp-cur-1"]?.length, 1);
+  assert.equal(state.messagesBySession["acp-cur-1"]?.[0]?.cursorId, "cur-u1");
+  assert.equal(state.sessions[0]?.latestCursorId, "cur-u1");
+  assert.equal(state.sessions[0]?.plan, null);
+});
+
+test("applyMetisSessionEventsToDesktopState keeps explicit messageId cursor_update pending without clobbering prior turns", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [
+    makeSession("acp-cur-2", {
+      provider: "acp:claude-code",
+    }),
+  ] as never;
+  state.activeSessionId = "acp-cur-2";
+
+  // Turn 1 establishes cur-a1 on msg-a1
+  applyMetisSessionEventsToDesktopState(state, "local", {
+    sessionId: "acp-cur-2",
+    protocol: "acp",
+    lastSeq: 3,
+    hasMore: false,
+    state: "idle",
+    events: [
+      {
+        seq: 1,
+        sessionId: "acp-cur-2",
+        protocol: "acp",
+        timestampMs: 1_700_000_200_000,
+        kind: "user_message",
+        id: "msg-u1",
+        text: "Turn 1",
+      },
+      {
+        seq: 2,
+        sessionId: "acp-cur-2",
+        protocol: "acp",
+        timestampMs: 1_700_000_201_000,
+        kind: "assistant_message",
+        id: "msg-a1",
+        text: "Reply 1",
+      },
+      {
+        seq: 3,
+        sessionId: "acp-cur-2",
+        protocol: "acp",
+        timestampMs: 1_700_000_201_100,
+        kind: "cursor_update",
+        cursorId: "cur-a1",
+        messageId: "msg-a1",
+      },
+    ],
+  });
+
+  // Out-of-order cursor_update for msg-a2 arrives BEFORE msg-a2 assistant_delta:
+  // must NOT overwrite msg-a1.cursorId, and must attach once msg-a2 streams in.
+  applyMetisSessionEventsToDesktopState(state, "local", {
+    sessionId: "acp-cur-2",
+    protocol: "acp",
+    lastSeq: 5,
+    hasMore: false,
+    state: "running",
+    events: [
+      {
+        seq: 4,
+        sessionId: "acp-cur-2",
+        protocol: "acp",
+        timestampMs: 1_700_000_202_000,
+        kind: "cursor_update",
+        cursorId: "cur-a2",
+        messageId: "msg-a2",
+      },
+      {
+        seq: 5,
+        sessionId: "acp-cur-2",
+        protocol: "acp",
+        timestampMs: 1_700_000_202_500,
+        kind: "assistant_delta",
+        messageId: "msg-a2",
+        text: "Reply 2",
+      },
+    ],
+  });
+
+  const msgs = state.messagesBySession["acp-cur-2"] ?? [];
+  assert.equal(msgs.length, 3);
+  assert.equal(msgs[1]?.id, "msg-a1");
+  assert.equal(msgs[1]?.cursorId, "cur-a1");
+  assert.equal(msgs[2]?.id, "msg-a2");
+  assert.equal(msgs[2]?.cursorId, "cur-a2");
+  assert.equal(state.sessions[0]?.latestCursorId, "cur-a2");
+});

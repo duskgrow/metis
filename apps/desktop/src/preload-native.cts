@@ -72,6 +72,8 @@ const CHANNELS: MetisIpcChannels = {
     runtimeSessionEvents: "metis:runtime:sessionEvents",
     runtimeSessionConfig: "metis:runtime:sessionConfig",
     runtimeSessionQuestion: "metis:runtime:sessionQuestion",
+    runtimeSessionFork: "metis:runtime:sessionFork",
+    runtimeSessionRewind: "metis:runtime:sessionRewind",
 
     chatHistory: "metis:chat:history",
     chatSend: "metis:chat:send",
@@ -250,6 +252,8 @@ const api: MetisDesktopBridge = {
         sessionEvents: (req) => call(CHANNELS.runtimeSessionEvents, req),
         sessionConfig: (req) => call(CHANNELS.runtimeSessionConfig, req),
         sessionQuestion: (req) => call(CHANNELS.runtimeSessionQuestion, req),
+        sessionFork: (req) => call(CHANNELS.runtimeSessionFork, req),
+        sessionRewind: (req) => call(CHANNELS.runtimeSessionRewind, req),
     },
     chat: {
         history: (req) => call(CHANNELS.chatHistory, req),

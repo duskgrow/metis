@@ -669,6 +669,10 @@ export function normalizeAcpSessionSummary(
   const origin: SessionItem["origin"] =
     raw.origin === "subagent" ? "subagent" : undefined;
   const parentSessionId = str(raw.parentSessionId);
+  const forkedFromSessionId = str(raw.forkedFromSessionId);
+  const forkedAtSeq = num(raw.forkedAtSeq);
+  const forkedAtCursorId = str(raw.forkedAtCursorId);
+  const latestCursorId = str(raw.latestCursorId);
   const subagentMode =
     normalizeAcpSubagentMode(raw.subagentMode) ??
     (origin === "subagent" ? "one-shot" : undefined);
@@ -731,6 +735,10 @@ export function normalizeAcpSessionSummary(
     ...(mainRepoRoot ? { mainRepoRoot } : {}),
     ...(origin ? { origin } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
+    ...(forkedFromSessionId ? { forkedFromSessionId } : {}),
+    ...(forkedAtSeq !== undefined ? { forkedAtSeq } : {}),
+    ...(forkedAtCursorId ? { forkedAtCursorId } : {}),
+    ...(latestCursorId ? { latestCursorId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
     ...(subagentLabel ? { subagentLabel } : {}),
     ...(subagentName ? { subagentName } : {}),
@@ -789,6 +797,7 @@ export interface AcpSessionPoller {
   stopPolling(sessionId: string): void;
   pollOnce(nodeId: string, sessionId: string): Promise<void>;
   seedFromCache?(sessionId: string, entry: SessionHistoryCacheEntry): void;
+  resetSession?(sessionId: string): void;
   hydrateIfNeeded?(nodeId: string, sessionId: string): Promise<void>;
   isHydrated?(sessionId: string): boolean;
   isPolling?(sessionId: string): boolean;
@@ -1476,6 +1485,17 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
   const isPolling = (sessionId: string): boolean =>
     pollingSessions.has(sessionId) && !pausedSessions.has(sessionId);
 
+  const resetSession = (sessionId: string): void => {
+    stopPolling(sessionId);
+    clearCacheWriteTimer(sessionId);
+    lastSeqBySession.delete(sessionId);
+    lastCommittedServerSeqBySession.delete(sessionId);
+    metaVersionBySession.delete(sessionId);
+    hydratedSessions.delete(sessionId);
+    seededCacheBySession.delete(sessionId);
+    resetAppliedSessionEventState(state, sessionId);
+  };
+
   const resolvePermissionOptionId = (
     requestId: string,
     decision: "allow_once" | "allow_session" | "deny",
@@ -1506,6 +1526,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     stopPolling,
     pollOnce,
     seedFromCache,
+    resetSession,
     hydrateIfNeeded,
     isHydrated,
     isPolling,

@@ -73,11 +73,16 @@ import {
   type HostSessionConfigRequest,
   type HostSessionConfigResponse,
   type HostSessionEventsResponse,
+  type HostSessionForkRequest,
+  type HostSessionForkResponse,
   type HostSessionMutationResponse,
   type HostSessionPromptRequest,
   type HostSessionQuestionReplyRequest,
+  type HostSessionRewindRequest,
+  type HostSessionRewindResponse,
   type HostSessionSummary,
   type MetisCompactionEvent,
+  type MetisCursorUpdateEvent,
   type MetisMessageAttachment,
   type MetisPlanSnapshot,
   type MetisPromptAttachment,
@@ -94,7 +99,7 @@ import {
 describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
   it('exposes the canonical permission mode list and route constants', () => {
     assert.deepEqual(HOST_PERMISSION_MODES, ['plan', 'default', 'auto-edit', 'full-access'])
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 20)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 22)
     assert.deepEqual(METIS_RUNTIME_ROUTES, {
       engines: '/api/metis/runtime/engines',
       quotas: '/api/metis/runtime/quotas',
@@ -115,6 +120,8 @@ describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
       sessionArchive: '/api/metis/sessions/archive',
       sessionRestore: '/api/metis/sessions/restore',
       sessionDelete: '/api/metis/sessions/delete',
+      sessionFork: '/api/metis/sessions/fork',
+      sessionRewind: '/api/metis/sessions/rewind',
       sessionEvents: '/api/metis/sessions/events',
     })
   })
@@ -993,6 +1000,99 @@ describe('Phase 2 & 3 runtime constants, parsers, and contracts', () => {
     assert.equal(writeReq.input, 'y\n')
     assert.equal(cancelReq.loginSessionId, 'login-1')
     assert.equal(termRes.authStatus?.engineId, 'acp:codex')
+  })
+
+  it('validates M5 session fork, rewind, cursor_update event, and lineage contracts', () => {
+    const forkReq: HostSessionForkRequest = {
+      sessionId: 'acp-codex-1',
+      cursorId: 'cur-42',
+      atSeq: 18,
+      allowMigration: true,
+      title: 'Explore alternative',
+      cwd: '/repo-alt',
+      additionalDirectories: ['/shared'],
+      mcpServers: [{ name: 'local', command: 'node' }],
+    }
+
+    const forkedSession: HostSessionSummary = {
+      sessionId: 'acp-codex-2',
+      engineId: 'acp:codex',
+      protocol: 'acp',
+      cwd: '/repo-alt',
+      title: 'Explore alternative',
+      state: 'idle',
+      archived: false,
+      forkedFromSessionId: 'acp-codex-1',
+      forkedAtSeq: 18,
+      forkedAtCursorId: 'cur-42',
+      latestCursorId: 'cur-42',
+      capabilities: {
+        ...DEFAULT_HOST_RUNTIME_CAPABILITIES,
+        supportsFork: true,
+        supportsRewind: true,
+        supportsCursorFork: true,
+        rewindsFiles: true,
+      },
+    }
+
+    const forkRes: HostSessionForkResponse = {
+      ok: true,
+      supported: true,
+      session: forkedSession,
+      sessionId: 'acp-codex-2',
+      forkedFromSessionId: 'acp-codex-1',
+      forkedAtSeq: 18,
+      forkedAtCursorId: 'cur-42',
+    }
+
+    const rewindReq: HostSessionRewindRequest = {
+      sessionId: 'acp-codex-2',
+      cursorId: 'cur-40',
+      messageId: 'msg-3',
+    }
+
+    const rewindRes: HostSessionRewindResponse = {
+      ok: true,
+      supported: true,
+      sessionId: 'acp-codex-2',
+      cursorId: 'cur-40',
+      rewindsFiles: true,
+      truncatedFromSeq: 14,
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          type: 'select',
+          currentValue: 'gpt-5',
+        },
+      ],
+      session: { ...forkedSession, latestCursorId: 'cur-40' },
+      message: 'Rewound to checkpoint cur-40',
+    }
+
+    const cursorEvent: MetisCursorUpdateEvent = {
+      seq: 19,
+      sessionId: 'acp-codex-2',
+      protocol: 'acp',
+      timestampMs: 1700000003000,
+      kind: 'cursor_update',
+      cursorId: 'cur-43',
+      messageId: 'msg-4',
+      turnIndex: 2,
+    }
+    const asUnion: MetisSessionEvent = cursorEvent
+
+    assert.equal(forkReq.allowMigration, true)
+    assert.equal(forkRes.session?.forkedFromSessionId, 'acp-codex-1')
+    assert.equal(forkRes.forkedAtSeq, 18)
+    assert.equal(forkRes.forkedAtCursorId, 'cur-42')
+    assert.equal(rewindReq.cursorId, 'cur-40')
+    assert.equal(rewindRes.rewindsFiles, true)
+    assert.equal(rewindRes.truncatedFromSeq, 14)
+    assert.equal(rewindRes.session?.latestCursorId, 'cur-40')
+    assert.equal(asUnion.kind, 'cursor_update')
+    assert.equal(asUnion.cursorId, 'cur-43')
+    assert.equal(asUnion.turnIndex, 2)
   })
 })
 
