@@ -179,6 +179,7 @@ export type MockExtraActions = Pick<
   | "deleteCustomProvider"
   | "discoverProviderModels"
   | "browseRemoteDirectory"
+  | "refreshQuota"
   | "updateSettingsNamespace"
   | "updateHubConfig"
   | "setZoomFactor"

@@ -5,10 +5,17 @@ import {
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseHostSessionState,
+  parseQuotaErrorCode,
+  parseQuotaMeterStatus,
+  parseQuotaPoolState,
+  parseQuotaSnapshotStatus,
+  parseQuotaSourceKind,
   type HostCreateSessionRequest,
   type HostCreateSessionResponse,
   type HostEngineProtocol,
   type HostEnginesListResponse,
+  type HostQuotaRefreshRequest,
+  type HostQuotasResponse,
   type HostRuntimeCapabilities,
   type HostRuntimeEngineDescriptor,
   type HostSessionArchiveRequest,
@@ -33,6 +40,10 @@ import {
   type MetisPermissionRequestOption,
   type MetisSessionEvent,
   type MetisSessionEventBase,
+  type ProviderQuotaSnapshot,
+  type QuotaCreditsSummary,
+  type QuotaMeter,
+  type QuotaPool,
   type SlashCommandDescriptor,
   type SlashCommandExecuteRequest,
   type SlashCommandExecuteResult,
@@ -50,6 +61,8 @@ export interface RuntimeJsonTransport {
 
 export interface MetisRuntimeClient {
   listEngines(): Promise<HostEnginesListResponse>
+  getQuotas(): Promise<HostQuotasResponse>
+  refreshQuotas(req?: HostQuotaRefreshRequest): Promise<HostQuotasResponse>
   listCommands(query?: SlashCommandListQuery): Promise<SlashCommandListResponse>
   executeCommand(req: SlashCommandExecuteRequest): Promise<SlashCommandExecuteResult>
   listSessions(): Promise<HostSessionsListResponse>
@@ -105,6 +118,17 @@ function nonEmptyString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   const trimmed = value.trim()
   return trimmed.length > 0 ? trimmed : undefined
+}
+
+function safeHttpsUrl(value: unknown): string | undefined {
+  const raw = nonEmptyString(value)
+  if (!raw) return undefined
+  try {
+    const parsed = new URL(raw)
+    return parsed.protocol === 'https:' ? raw : undefined
+  } catch {
+    return undefined
+  }
 }
 
 function finiteNumber(value: unknown): number | undefined {
@@ -194,6 +218,177 @@ function normalizeEnginesListResponse(raw: unknown): HostEnginesListResponse {
     if (descriptor) engines.push(descriptor)
   }
   return { engines }
+}
+
+function normalizeQuotaMeter(value: unknown): QuotaMeter | undefined {
+  if (!isRecord(value)) return undefined
+  const meterId = nonEmptyString(value.meterId) ?? nonEmptyString(value.id)
+  if (!meterId) return undefined
+
+  const label = nonEmptyString(value.label)
+  const window = nonEmptyString(value.window)
+  const usedPercent = finiteNumber(value.usedPercent)
+  const remainingPercent = finiteNumber(value.remainingPercent)
+  const usedAmount = finiteNumber(value.usedAmount) ?? finiteNumber(value.used)
+  const limitAmount = finiteNumber(value.limitAmount) ?? finiteNumber(value.limit)
+  const remainingAmount = finiteNumber(value.remainingAmount) ?? finiteNumber(value.remaining)
+  const unit = nonEmptyString(value.unit)
+  const resetsAt = nonEmptyString(value.resetsAt)
+  const status = parseQuotaMeterStatus(value.status)
+
+  return {
+    meterId,
+    ...(label !== undefined ? { label } : {}),
+    ...(window !== undefined ? { window } : {}),
+    ...(usedPercent !== undefined ? { usedPercent } : {}),
+    ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+    ...(usedAmount !== undefined ? { usedAmount } : {}),
+    ...(limitAmount !== undefined ? { limitAmount } : {}),
+    ...(remainingAmount !== undefined ? { remainingAmount } : {}),
+    ...(unit !== undefined ? { unit } : {}),
+    ...(resetsAt !== undefined ? { resetsAt } : {}),
+    ...(status !== undefined ? { status } : {}),
+  }
+}
+
+function normalizeQuotaPool(value: unknown): QuotaPool | undefined {
+  if (!isRecord(value)) return undefined
+  const poolId = nonEmptyString(value.poolId) ?? nonEmptyString(value.id)
+  if (!poolId) return undefined
+
+  const label = nonEmptyString(value.label)
+  const description = nonEmptyString(value.description)
+  const url = safeHttpsUrl(value.url)
+  const informational = value.informational === true ? true : undefined
+  const models = Array.isArray(value.models)
+    ? value.models
+        .map((item) => nonEmptyString(item))
+        .filter((item): item is string => item !== undefined)
+    : undefined
+
+  const meters: QuotaMeter[] = []
+  if (Array.isArray(value.meters)) {
+    for (const item of value.meters) {
+      const meter = normalizeQuotaMeter(item)
+      if (meter) meters.push(meter)
+    }
+  }
+
+  const state =
+    parseQuotaPoolState(value.state) ??
+    (informational || meters.length === 0
+      ? 'unavailable'
+      : meters.some((m) => m.status === 'exceeded')
+        ? 'exhausted'
+        : meters.every((m) => m.status === 'unavailable')
+          ? 'unavailable'
+          : 'available')
+
+  return {
+    poolId,
+    ...(label !== undefined ? { label } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(url !== undefined ? { url } : {}),
+    ...(informational !== undefined ? { informational } : {}),
+    state,
+    ...(models && models.length > 0 ? { models } : {}),
+    meters,
+  }
+}
+
+function normalizeQuotaCredits(value: unknown): QuotaCreditsSummary | undefined {
+  if (!isRecord(value)) return undefined
+  const balance = finiteNumber(value.balance)
+  const currency = nonEmptyString(value.currency)
+  const unit = nonEmptyString(value.unit)
+  const resetsAt = nonEmptyString(value.resetsAt)
+  if (
+    balance === undefined &&
+    currency === undefined &&
+    unit === undefined &&
+    resetsAt === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(balance !== undefined ? { balance } : {}),
+    ...(currency !== undefined ? { currency } : {}),
+    ...(unit !== undefined ? { unit } : {}),
+    ...(resetsAt !== undefined ? { resetsAt } : {}),
+  }
+}
+
+function normalizeProviderQuotaSnapshot(value: unknown): ProviderQuotaSnapshot | undefined {
+  if (!isRecord(value)) return undefined
+  const sourceKey = nonEmptyString(value.sourceKey)
+  if (!sourceKey) return undefined
+
+  const engineId = nonEmptyString(value.engineId)
+  const providerId = nonEmptyString(value.providerId)
+  const displayName = nonEmptyString(value.displayName)
+  const source = parseQuotaSourceKind(value.source) ?? 'cli_probe'
+  const status = parseQuotaSnapshotStatus(value.status) ?? 'unavailable'
+  const capturedAtMs = finiteNumber(value.capturedAtMs)
+  const fetchedAt = finiteNumber(value.fetchedAt) ?? capturedAtMs ?? 0
+
+  const pools: QuotaPool[] = []
+  if (Array.isArray(value.pools)) {
+    for (const item of value.pools) {
+      const pool = normalizeQuotaPool(item)
+      if (pool) pools.push(pool)
+    }
+  }
+
+  let tier: ProviderQuotaSnapshot['tier']
+  if (isRecord(value.tier)) {
+    const id = nonEmptyString(value.tier.id)
+    const name = nonEmptyString(value.tier.name)
+    if (id && name) {
+      const upgradeUri = safeHttpsUrl(value.tier.upgradeUri)
+      tier = { id, name, ...(upgradeUri !== undefined ? { upgradeUri } : {}) }
+    }
+  }
+
+  const credits = normalizeQuotaCredits(value.credits)
+  const errorCode = parseQuotaErrorCode(value.errorCode)
+  const errorMessage = nonEmptyString(value.errorMessage)
+  const verificationUrl = safeHttpsUrl(value.verificationUrl)
+  const refreshing = typeof value.refreshing === 'boolean' ? value.refreshing : undefined
+  const cooldownUntilMs = finiteNumber(value.cooldownUntilMs)
+
+  return {
+    sourceKey,
+    ...(engineId !== undefined ? { engineId } : {}),
+    ...(providerId !== undefined ? { providerId } : {}),
+    ...(displayName !== undefined ? { displayName } : {}),
+    source,
+    status,
+    fetchedAt,
+    ...(capturedAtMs !== undefined ? { capturedAtMs } : {}),
+    pools,
+    ...(tier !== undefined ? { tier } : {}),
+    ...(credits !== undefined ? { credits } : {}),
+    ...(errorCode !== undefined ? { errorCode } : {}),
+    ...(errorMessage !== undefined ? { errorMessage } : {}),
+    ...(verificationUrl !== undefined ? { verificationUrl } : {}),
+    ...(refreshing !== undefined ? { refreshing } : {}),
+    ...(cooldownUntilMs !== undefined ? { cooldownUntilMs } : {}),
+  }
+}
+
+function normalizeHostQuotasResponse(raw: unknown): HostQuotasResponse {
+  if (!isRecord(raw)) {
+    return { quotas: [], revision: 0 }
+  }
+  const quotas: ProviderQuotaSnapshot[] = []
+  if (Array.isArray(raw.quotas)) {
+    for (const item of raw.quotas) {
+      const snapshot = normalizeProviderQuotaSnapshot(item)
+      if (snapshot) quotas.push(snapshot)
+    }
+  }
+  const revision = nonNegativeInt(raw.revision) ?? 0
+  return { quotas, revision }
 }
 
 function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined {
@@ -627,6 +822,15 @@ function normalizeMetisSessionEvent(
         ...(form !== undefined ? { form } : {}),
       }
     }
+    case 'quota_update': {
+      const quota = normalizeProviderQuotaSnapshot(raw.quota)
+      if (!quota) return undefined
+      return {
+        ...base,
+        kind: 'quota_update',
+        quota,
+      }
+    }
     default:
       return undefined
   }
@@ -730,6 +934,22 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
     async listEngines(): Promise<HostEnginesListResponse> {
       const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.engines)
       return normalizeEnginesListResponse(raw)
+    },
+
+    async getQuotas(): Promise<HostQuotasResponse> {
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.quotas)
+      assertNotErrorResponse(raw, 'getQuotas')
+      return normalizeHostQuotasResponse(raw)
+    },
+
+    async refreshQuotas(req?: HostQuotaRefreshRequest): Promise<HostQuotasResponse> {
+      const payload: Record<string, unknown> = {}
+      const sourceKey = nonEmptyString(req?.sourceKey)
+      if (sourceKey !== undefined) payload.sourceKey = sourceKey
+      if (req?.mode === 'manual' || req?.mode === 'auto') payload.mode = req.mode
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.quotas, jsonPostInit(payload))
+      assertNotErrorResponse(raw, 'refreshQuotas')
+      return normalizeHostQuotasResponse(raw)
     },
 
     async listCommands(query?: SlashCommandListQuery): Promise<SlashCommandListResponse> {

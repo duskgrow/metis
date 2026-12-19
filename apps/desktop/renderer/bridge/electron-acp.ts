@@ -22,6 +22,12 @@ import {
   normalizeAcpAvailableCommands,
   slashCommandsSignature,
 } from "./slash-commands";
+import {
+  convertExternalEngineToProviderQuota,
+  convertRawQuotaUpdateToProviderSnapshot,
+  upsertExternalEngineInState,
+  upsertNodeQuotaSnapshot,
+} from "./quota-store";
 import { nextSeqFor } from "./snapshot-utils";
 import type {
   AssistantBlock,
@@ -1612,6 +1618,23 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     if (kind === "available_commands" && Array.isArray(ev.commands)) {
       return syncAcpAvailableCommands(nodeId, sessionId, ev.commands);
     }
+    if (kind === "quota_update") {
+      const driverId =
+        str(ev.driverId) ?? extractAcpDriverId(sessionId, session?.provider);
+      const engineMeta = (state.externalEnginesByNode?.[nodeId] ?? []).find(
+        (e) => e.id === driverId,
+      );
+      const quotaSnap = convertRawQuotaUpdateToProviderSnapshot(
+        ev,
+        driverId,
+        engineMeta,
+        eventTs ?? now(),
+      );
+      if (quotaSnap) {
+        return upsertNodeQuotaSnapshot(state, nodeId, quotaSnap);
+      }
+      return false;
+    }
     if (kind === "ineligible_detected") {
       state.lastError =
         str(ev.reason) ??
@@ -1840,6 +1863,33 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     if (deferredOptimistic.length > 0) {
       if (restoreUnmatchedOptimisticUsers(sessionId, deferredOptimistic)) {
         changed = true;
+      }
+    }
+    if (isRec(res.data.engine)) {
+      const rawEngine = res.data.engine;
+      const engineId = str(rawEngine.id);
+      if (engineId) {
+        if (
+          upsertExternalEngineInState(
+            state,
+            nodeId,
+            rawEngine as unknown as ExternalEngineInfo,
+          )
+        ) {
+          changed = true;
+        }
+        const quotaFromEngine = convertExternalEngineToProviderQuota(
+          rawEngine,
+          now(),
+        );
+        if (
+          quotaFromEngine &&
+          upsertNodeQuotaSnapshot(state, nodeId, quotaFromEngine, {
+            onlyIfNewer: true,
+          })
+        ) {
+          changed = true;
+        }
       }
     }
     hydratedSessions.add(sessionId);

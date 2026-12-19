@@ -530,4 +530,36 @@ describe('reduceMetisSessionEvents', () => {
     assert.equal(folded.messages[1]?.text, 'Streamed text')
     assert.equal(folded.messages[1]?.streaming, false)
   })
+
+  it('records latestQuota when reducing quota_update events without disturbing other state', () => {
+    const folded = reduceMetisSessionEvents(undefined, [
+      { ...BASE, seq: 1, kind: 'state_change', state: 'running', model: 'gemini-4-neon-high' },
+      {
+        ...BASE,
+        seq: 2,
+        kind: 'quota_update',
+        quota: {
+          sourceKey: 'acp:agy',
+          engineId: 'agy',
+          source: 'cli_probe',
+          status: 'ok',
+          fetchedAt: BASE.timestampMs,
+          pools: [
+            {
+              poolId: 'gemini-models',
+              label: 'Gemini Models',
+              state: 'available',
+              meters: [{ meterId: 'five_hour', window: 'PT5H', remainingPercent: 42, status: 'ok' }],
+            },
+          ],
+        },
+      },
+    ])
+
+    assert.equal(folded.lastSeq, 2)
+    assert.equal(folded.state, 'running')
+    assert.equal(folded.model, 'gemini-4-neon-high')
+    assert.equal(folded.latestQuota?.sourceKey, 'acp:agy')
+    assert.equal(folded.latestQuota?.pools[0]?.meters[0]?.remainingPercent, 42)
+  })
 })

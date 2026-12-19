@@ -1,5 +1,6 @@
 import type {
   HostEnginesListResponse,
+  HostQuotasResponse,
   HostSessionEventsResponse,
   SlashCommandExecuteResult,
   SlashCommandListResponse,
@@ -47,6 +48,8 @@ export const METIS_IPC_CHANNELS = {
   commandsExecute: "metis:commands:execute",
 
   runtimeEngines: "metis:runtime:engines",
+  runtimeQuotas: "metis:runtime:quotas",
+  runtimeQuotaRefresh: "metis:runtime:quotaRefresh",
   runtimeSessionEvents: "metis:runtime:sessionEvents",
 
   chatHistory: "metis:chat:history",
@@ -366,6 +369,10 @@ export interface RuntimeSessionEventsRequest extends SessionScopedRequest {
   readonly sinceSeq?: number;
   readonly limit?: number;
 }
+export interface RuntimeQuotaRefreshRequest extends NodeScopedRequest {
+  readonly sourceKey?: string;
+  readonly mode?: "manual" | "auto";
+}
 export interface SessionPinRequest extends SessionScopedRequest {
   readonly pinned: boolean;
 }
@@ -621,6 +628,7 @@ export interface AcpEngineCustomRequest extends NodeScopedRequest {
 }
 export interface AcpQuotaRequest extends NodeScopedRequest {
   readonly driverId?: string;
+  readonly mode?: "manual" | "auto";
 }
 export interface AcpSessionCreateRequest extends NodeScopedRequest {
   readonly driverId: string;
@@ -751,6 +759,12 @@ export interface MetisDesktopBridge {
     engines(
       req: NodeScopedRequest,
     ): Promise<IpcResult<HostEnginesListResponse>>;
+    quotas(
+      req: NodeScopedRequest,
+    ): Promise<IpcResult<HostQuotasResponse>>;
+    quotaRefresh(
+      req: RuntimeQuotaRefreshRequest,
+    ): Promise<IpcResult<HostQuotasResponse>>;
     sessionEvents(
       req: RuntimeSessionEventsRequest,
     ): Promise<IpcResult<HostSessionEventsResponse>>;

@@ -10,11 +10,21 @@ import {
   Trash2,
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
+import {
+  convertExternalEngineToProviderQuota,
+  quotaNodeSourceKey,
+} from "../bridge/quota-store";
 import { writeClipboardText } from "../bridge/snapshot-utils";
 import type {
   ExternalEngineInfo,
-  ExternalQuotaSnapshot,
+  ProviderQuotaSnapshot,
 } from "../bridge/types";
+import {
+  formatFreshnessAge,
+  formatMeterRemainingForPopover,
+  formatQuotaWindowLabel,
+  isSafeHttpsUrl,
+} from "./quota-display-utils";
 
 export interface ExternalEnginesSectionProps {
   nodeId: string;
@@ -64,17 +74,9 @@ function formatResetTime(raw?: string): { short: string; full: string } | null {
   return { short, full };
 }
 
-function formatCapturedAge(capturedAtMs: number): string {
-  const diffSec = Math.max(0, Math.floor((Date.now() - capturedAtMs) / 1000));
-  if (diffSec < 60) return "刚刚更新";
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin} 分钟前更新`;
-  const diffHr = Math.floor(diffMin / 60);
-  return `${diffHr} 小时前更新`;
-}
-
-function QuotaReadout({ quota }: { quota: ExternalQuotaSnapshot }) {
+function QuotaReadout({ quota }: { quota: ProviderQuotaSnapshot }) {
   if (quota.pools.length === 0) return null;
+  const capturedAtMs = quota.capturedAtMs ?? quota.fetchedAt;
   return (
     <div
       style={{
@@ -113,7 +115,7 @@ function QuotaReadout({ quota }: { quota: ExternalQuotaSnapshot }) {
                 </span>
               )}
             </div>
-            {pool.state && (
+            {!pool.informational && pool.state && (
               <span
                 className={`st-pill ${pool.state === "available" ? "online" : ""}`}
               >
@@ -125,82 +127,79 @@ function QuotaReadout({ quota }: { quota: ExternalQuotaSnapshot }) {
               </span>
             )}
           </div>
-          {pool.meters.map((m) => {
-            const usedPct =
-              m.usedPercent !== undefined
-                ? Math.max(0, Math.min(100, m.usedPercent))
-                : undefined;
-            const remainingPct =
-              usedPct !== undefined
-                ? Math.round((100 - usedPct) * 10) / 10
-                : undefined;
-            const resetLabel = formatResetTime(m.resetsAt);
-            return (
-              <div
-                key={m.meterId}
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "4px",
-                  marginTop: "6px",
-                }}
-              >
+          {!pool.informational &&
+            pool.meters.map((m) => {
+              const meterView = formatMeterRemainingForPopover(m);
+              const resetLabel = formatResetTime(m.resetsAt);
+              const windowLabel =
+                formatQuotaWindowLabel(m.window) || m.label || m.meterId;
+              return (
                 <div
+                  key={m.meterId}
                   style={{
                     display: "flex",
-                    justifyContent: "space-between",
-                    gap: "8px",
+                    flexDirection: "column",
+                    gap: "4px",
+                    marginTop: "6px",
                   }}
                 >
-                  <span className="st-muted">{m.label ?? m.meterId}</span>
-                  <span
-                    className="mono"
-                    style={{ color: "var(--metis-text-secondary)" }}
-                    title={
-                      resetLabel
-                        ? `本地重置时间：${resetLabel.full}`
-                        : undefined
-                    }
-                  >
-                    {remainingPct !== undefined
-                      ? `剩余 ${remainingPct}%`
-                      : m.remaining !== undefined
-                        ? `剩余 ${m.remaining} ${m.unit ?? ""}`
-                        : "—"}
-                    {resetLabel ? ` · 重置 ${resetLabel.short}` : ""}
-                  </span>
-                </div>
-                {remainingPct !== undefined && (
                   <div
                     style={{
-                      height: "4px",
-                      borderRadius: "999px",
-                      background: "var(--metis-border-subtle)",
-                      overflow: "hidden",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      gap: "8px",
                     }}
                   >
-                    <div
-                      style={{
-                        width: `${Math.max(0, Math.min(100, remainingPct))}%`,
-                        height: "100%",
-                        background:
-                          remainingPct <= 0 || m.status === "exceeded"
-                            ? "var(--metis-status-danger)"
-                            : remainingPct <= 15 || m.status === "warning"
-                              ? "var(--metis-status-degraded)"
-                              : "var(--metis-status-online)",
-                      }}
-                    />
+                    <span className="st-muted">{windowLabel}</span>
+                    <span
+                      className="mono"
+                      style={{ color: "var(--metis-text-secondary)" }}
+                      title={
+                        resetLabel
+                          ? `本地重置时间：${resetLabel.full}`
+                          : undefined
+                      }
+                    >
+                      {meterView.unavailable
+                        ? "不可用"
+                        : meterView.pct !== undefined
+                          ? `剩余 ${meterView.text}`
+                          : meterView.text}
+                      {resetLabel ? ` · 重置 ${resetLabel.short}` : ""}
+                    </span>
                   </div>
-                )}
-              </div>
-            );
-          })}
+                  {!meterView.unavailable &&
+                    meterView.pct !== undefined &&
+                    meterView.barTone !== null && (
+                      <div
+                        style={{
+                          height: "4px",
+                          borderRadius: "999px",
+                          background: "var(--metis-border-subtle)",
+                          overflow: "hidden",
+                        }}
+                      >
+                        <div
+                          style={{
+                            width: `${Math.max(0, Math.min(100, meterView.pct))}%`,
+                            height: "100%",
+                            background:
+                              meterView.barTone === "danger"
+                                ? "var(--metis-status-danger)"
+                                : meterView.barTone === "warning"
+                                  ? "var(--metis-status-degraded)"
+                                  : "var(--metis-text-secondary)",
+                          }}
+                        />
+                      </div>
+                    )}
+                </div>
+              );
+            })}
         </div>
       ))}
       <div className="st-muted" style={{ fontSize: "11px" }}>
-        {formatCapturedAge(quota.capturedAtMs)} · 对话结束后每 5
-        分钟自动低频同步（空闲不轮询）
+        更新于 {formatFreshnessAge(capturedAtMs)} · 对话结束后自动低频同步（空闲不轮询）
       </div>
     </div>
   );
@@ -210,9 +209,11 @@ export function ExternalEnginesSection({
   nodeId,
   onOpenGoogleApiKey,
 }: ExternalEnginesSectionProps) {
-  const { bridge } = useMetisBridge();
+  const { bridge, snapshot } = useMetisBridge();
   const [sectionOpen, setSectionOpen] = useState(false);
-  const [engines, setEngines] = useState<readonly ExternalEngineInfo[]>([]);
+  const [fallbackEngines, setFallbackEngines] = useState<
+    readonly ExternalEngineInfo[]
+  >([]);
   const [loading, setLoading] = useState(false);
   const [probing, setProbing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -233,6 +234,9 @@ export function ExternalEnginesSection({
   const [customArgs, setCustomArgs] = useState("acp");
 
   const supported = Boolean(bridge.listExternalEngines);
+  const snapshotEngines = snapshot?.externalEnginesByNode?.[nodeId];
+  const engines = snapshotEngines ?? fallbackEngines;
+  const quotaByNodeSource = snapshot?.quotaByNodeSource ?? {};
 
   const loadEngines = useCallback(
     async (probe: boolean) => {
@@ -246,7 +250,7 @@ export function ExternalEnginesSection({
           setError(res.error ?? "读取外部引擎状态失败");
           return;
         }
-        setEngines(res.engines);
+        setFallbackEngines(res.engines);
       } finally {
         setLoading(false);
         setProbing(false);
@@ -259,6 +263,7 @@ export function ExternalEnginesSection({
     setPendingConfirm(null);
     setExpandedId(null);
     setCustomOpen(false);
+    setFallbackEngines([]);
   }, [nodeId]);
 
   useEffect(() => {
@@ -302,7 +307,7 @@ export function ExternalEnginesSection({
         return;
       }
       if (res.engine) {
-        setEngines((prev) =>
+        setFallbackEngines((prev) =>
           prev.map((item) => (item.id === res.engine!.id ? res.engine! : item)),
         );
         setExpandedId(res.engine.id);
@@ -324,7 +329,9 @@ export function ExternalEnginesSection({
         setError(res.error ?? "断开引擎失败");
         return;
       }
-      await loadEngines(false);
+      if (snapshotEngines === undefined) {
+        await loadEngines(false);
+      }
     } finally {
       setPendingConfirm((cur) => (cur?.engineId === driverId ? null : cur));
       setBusyId(null);
@@ -332,20 +339,26 @@ export function ExternalEnginesSection({
   };
 
   const handleRefreshQuota = async (driverId: string) => {
-    if (!bridge.refreshExternalQuota || busyId) return;
+    if ((!bridge.refreshQuota && !bridge.refreshExternalQuota) || busyId) return;
     setBusyId(`quota:${driverId}`);
     setError(null);
     try {
-      const res = await bridge.refreshExternalQuota(nodeId, driverId);
-      if (!res.ok) {
-        setError(res.error ?? "刷新额度失败");
+      if (bridge.refreshQuota) {
+        await bridge.refreshQuota(nodeId, `acp:${driverId}`, "manual");
         return;
       }
-      const nextQuota = res.quotas[driverId];
-      if (nextQuota) {
-        setEngines((prev) =>
-          prev.map((e) => (e.id === driverId ? { ...e, quota: nextQuota } : e)),
-        );
+      if (bridge.refreshExternalQuota) {
+        const res = await bridge.refreshExternalQuota(nodeId, driverId);
+        if (!res.ok) {
+          setError(res.error ?? "刷新额度失败");
+          return;
+        }
+        const nextQuota = res.quotas[driverId];
+        if (nextQuota) {
+          setFallbackEngines((prev) =>
+            prev.map((e) => (e.id === driverId ? { ...e, quota: nextQuota } : e)),
+          );
+        }
       }
     } finally {
       setBusyId(null);
@@ -545,6 +558,13 @@ export function ExternalEnginesSection({
                   engine.id === "agy"
                     ? "agy acp --login"
                     : `${engine.command} ${engine.args.join(" ")}`.trim();
+                const liveQuota =
+                  quotaByNodeSource[
+                    quotaNodeSourceKey(nodeId, `acp:${engine.id}`)
+                  ] ?? convertExternalEngineToProviderQuota(engine);
+                const quotaBusy =
+                  busyId === `quota:${engine.id}` ||
+                  Boolean(liveQuota?.refreshing);
 
                 return (
                   <div
@@ -636,12 +656,12 @@ export function ExternalEnginesSection({
                                 )}
                                 <span>复制重登命令（切换账号）</span>
                               </button>
-                              {engine.verificationUrl && (
+                              {isSafeHttpsUrl(engine.verificationUrl) && (
                                 <a
                                   className="st-ghost-btn"
                                   href={engine.verificationUrl}
                                   target="_blank"
-                                  rel="noreferrer"
+                                  rel="noreferrer noopener"
                                 >
                                   <ExternalLink size={12} />
                                   <span>打开官方说明</span>
@@ -714,12 +734,12 @@ export function ExternalEnginesSection({
                               className="st-row-ctrl"
                               style={{ flexWrap: "wrap" }}
                             >
-                              {engine.installDocsUrl && (
+                              {isSafeHttpsUrl(engine.installDocsUrl) && (
                                 <a
                                   className="st-ghost-btn"
                                   href={engine.installDocsUrl}
                                   target="_blank"
-                                  rel="noreferrer"
+                                  rel="noreferrer noopener"
                                 >
                                   <ExternalLink size={12} />
                                   <span>官方安装文档</span>
@@ -752,7 +772,7 @@ export function ExternalEnginesSection({
                           <div className="st-error">{engine.reason}</div>
                         )}
 
-                        {engine.quota && <QuotaReadout quota={engine.quota} />}
+                        {liveQuota && <QuotaReadout quota={liveQuota} />}
 
                         <button
                           type="button"
@@ -846,16 +866,14 @@ export function ExternalEnginesSection({
                                     <button
                                       type="button"
                                       className="st-ghost-btn"
-                                      disabled={busyId === `quota:${engine.id}`}
+                                      disabled={quotaBusy}
                                       onClick={() =>
                                         void handleRefreshQuota(engine.id)
                                       }
                                     >
                                       <RefreshCw size={12} />
                                       <span>
-                                        {busyId === `quota:${engine.id}`
-                                          ? "刷新中…"
-                                          : "刷新额度"}
+                                        {quotaBusy ? "刷新中…" : "刷新额度"}
                                       </span>
                                     </button>
                                     <button

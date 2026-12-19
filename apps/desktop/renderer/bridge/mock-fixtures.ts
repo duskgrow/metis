@@ -899,6 +899,8 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
       local: buildMockMcpServers("local"),
       "nix-home": buildMockMcpServers("nix-home"),
     },
+    externalEnginesByNode: {},
+    quotaByNodeSource: {},
     activeProvider: "anthropic",
     lastError: null,
     sessionErrorsBySession: {},

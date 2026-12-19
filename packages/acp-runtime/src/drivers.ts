@@ -1,9 +1,16 @@
-import { detectIneligibleSignal, isSubagentToolName } from './normalizer.ts'
+import {
+  computeQuotaMeterStatus,
+  computeQuotaPoolState,
+  detectIneligibleSignal,
+  extractModelsFromQuotaGroup,
+  isSubagentToolName,
+} from './normalizer.ts'
 import type {
   AcpEngineDriver,
   AcpMcpServerSpec,
   AcpModelCatalogItem,
   AcpVendorPlugin,
+  QuotaErrorCode,
   QuotaMeter,
   QuotaPool,
   QuotaProbeResult,
@@ -75,107 +82,403 @@ function mapWindowDuration(rawWindow: string | undefined, label: string): { read
   return { meterId: rawWindow?.trim() || 'quota', label: label.trim() || 'Quota' }
 }
 
+type Rec = Record<string, unknown>
+
+const isRec = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v)
+const nonEmptyStr = (v: unknown): string | undefined =>
+  typeof v === 'string' && v.trim() ? v.trim() : undefined
+const finiteNum = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) ? v : undefined
+const clampPct = (v: number): number => Math.round(Math.max(0, Math.min(100, v)) * 10) / 10
+
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g
+
+function stripAnsi(input: string): string {
+  return input
+    .replace(ANSI_ESCAPE_RE, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+}
+
+function extractBalancedJsonSlice(text: string, startIndex: number): string | undefined {
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let i = startIndex; i < text.length; i += 1) {
+    const ch = text[i]
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+    } else if (ch === '{') {
+      depth += 1
+    } else if (ch === '}') {
+      depth -= 1
+      if (depth === 0) {
+        return text.slice(startIndex, i + 1)
+      }
+    }
+  }
+  return undefined
+}
+
+function extractJsonObject(text: string): Rec | undefined {
+  const trimmed = text.trim()
+  if (!trimmed) return undefined
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (isRec(parsed)) return parsed
+    } catch {
+      // Fall through to balanced-slice extraction.
+    }
+  }
+
+  let searchFrom = 0
+  while (searchFrom < text.length) {
+    const braceIdx = text.indexOf('{', searchFrom)
+    if (braceIdx === -1) break
+    const candidate = extractBalancedJsonSlice(text, braceIdx)
+    if (candidate) {
+      try {
+        const parsed: unknown = JSON.parse(candidate)
+        if (isRec(parsed)) return parsed
+      } catch {
+        // Keep scanning for a valid JSON object.
+      }
+    }
+    searchFrom = braceIdx + 1
+  }
+  return undefined
+}
+
+const AUTH_REQUIRED_RE =
+  /authentication\s+required|not\s+logged\s+in|please\s+sign\s+in|sign\s+in\s+required|login\s+required|unauthenticated/i
+const RATE_LIMITED_RE = /rate\s*limit|too\s+many\s+requests|\b429\b/i
+const BYOK_OR_UNSUPPORTED_RE =
+  /gemini_api_key|api[\s_-]*key|byok|bring\s+your\s+own|(?:usage|quota)\s+(?:tracking\s+)?(?:is\s+)?(?:not\s+available|unavailable|unsupported)/i
+
+function firstLine(text: string, fallback: string): string {
+  const line = text
+    .split('\n')
+    .map((l) => l.trim())
+    .find((l) => l.length > 0)
+  return line || fallback
+}
+
+function extractErrorMessage(parsed: Rec): string | undefined {
+  const command = isRec(parsed.command) ? parsed.command : undefined
+  const candidates: unknown[] = [
+    parsed.error,
+    command?.error,
+    parsed.message,
+    command?.message,
+  ]
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) return c.trim()
+    if (isRec(c)) {
+      const nested = nonEmptyStr(c.message) ?? nonEmptyStr(c.detail) ?? nonEmptyStr(c.error)
+      if (nested) return nested
+    }
+  }
+  return undefined
+}
+
+function classifyAgyQuotaError(
+  message: string,
+  defaultCode: QuotaErrorCode = 'UNKNOWN',
+): QuotaProbeResult {
+  const ineligible = detectIneligibleSignal(message)
+  if (ineligible) {
+    return {
+      kind: 'ineligible',
+      reason: ineligible.reason,
+      ...(ineligible.verificationUrl ? { verificationUrl: ineligible.verificationUrl } : {}),
+      errorCode: 'INELIGIBLE',
+    }
+  }
+  if (AUTH_REQUIRED_RE.test(message)) {
+    return {
+      kind: 'auth_required',
+      reason: firstLine(message, 'Authentication required'),
+      errorCode: 'AUTH_REQUIRED',
+    }
+  }
+  if (RATE_LIMITED_RE.test(message)) {
+    return {
+      kind: 'unavailable',
+      reason: firstLine(message, 'Rate limited'),
+      errorCode: 'RATE_LIMITED',
+    }
+  }
+  if (BYOK_OR_UNSUPPORTED_RE.test(message)) {
+    return {
+      kind: 'unavailable',
+      reason: firstLine(message, 'Quota is not available for API key / BYOK sessions'),
+      errorCode: 'UNSUPPORTED',
+    }
+  }
+  return {
+    kind: 'unavailable',
+    reason: firstLine(message, 'agy usage probe failed'),
+    errorCode: defaultCode,
+  }
+}
+
+function extractRawGroupsFromJson(parsed: Rec): readonly unknown[] | undefined {
+  const command = isRec(parsed.command) ? parsed.command : undefined
+  const commandData = command && isRec(command.data) ? command.data : undefined
+  const topData = isRec(parsed.data) ? parsed.data : undefined
+
+  for (const candidate of [
+    commandData?.groups,
+    topData?.groups,
+    parsed.groups,
+    commandData?.pools,
+    topData?.pools,
+    parsed.pools,
+  ]) {
+    if (Array.isArray(candidate)) return candidate
+  }
+  return undefined
+}
+
+function parseAgyJsonBucket(rawBucket: unknown): QuotaMeter | undefined {
+  if (!isRec(rawBucket)) return undefined
+  const disabled = rawBucket.disabled === true
+
+  const remFrac =
+    finiteNum(rawBucket.remaining_fraction) ?? finiteNum(rawBucket.remainingFraction)
+  const rawRemPct =
+    finiteNum(rawBucket.remaining_percent) ?? finiteNum(rawBucket.remainingPercent)
+  const rawUsedPct =
+    finiteNum(rawBucket.used_percent) ?? finiteNum(rawBucket.usedPercent)
+
+  let remainingPercent: number | undefined
+  let usedPercent: number | undefined
+  if (remFrac !== undefined) {
+    remainingPercent = clampPct(remFrac * 100)
+    usedPercent = clampPct((1 - remFrac) * 100)
+  } else if (rawRemPct !== undefined && rawUsedPct !== undefined) {
+    remainingPercent = clampPct(rawRemPct)
+    usedPercent = clampPct(rawUsedPct)
+  } else if (rawRemPct !== undefined) {
+    remainingPercent = clampPct(rawRemPct)
+    usedPercent = clampPct(100 - remainingPercent)
+  } else if (rawUsedPct !== undefined) {
+    usedPercent = clampPct(rawUsedPct)
+    remainingPercent = clampPct(100 - usedPercent)
+  }
+
+  const limitAmount =
+    finiteNum(rawBucket.limit_amount) ??
+    finiteNum(rawBucket.limitAmount) ??
+    finiteNum(rawBucket.limit)
+  let remainingAmount =
+    finiteNum(rawBucket.remaining_amount) ??
+    finiteNum(rawBucket.remainingAmount) ??
+    finiteNum(rawBucket.remaining)
+  let usedAmount =
+    finiteNum(rawBucket.used_amount) ??
+    finiteNum(rawBucket.usedAmount) ??
+    finiteNum(rawBucket.used)
+
+  if (limitAmount !== undefined && limitAmount > 0) {
+    if (usedAmount === undefined && remainingAmount !== undefined) {
+      usedAmount = Math.max(0, limitAmount - remainingAmount)
+    } else if (remainingAmount === undefined && usedAmount !== undefined) {
+      remainingAmount = Math.max(0, limitAmount - usedAmount)
+    }
+  }
+
+  const unit = nonEmptyStr(rawBucket.unit)
+  const mapped = mapWindowDuration(
+    nonEmptyStr(rawBucket.window),
+    nonEmptyStr(rawBucket.name) ?? nonEmptyStr(rawBucket.label) ?? '',
+  )
+  const meterId =
+    nonEmptyStr(rawBucket.id) ??
+    nonEmptyStr(rawBucket.meterId) ??
+    nonEmptyStr(rawBucket.meter_id) ??
+    mapped.meterId
+  const resetsAt =
+    nonEmptyStr(rawBucket.reset_time) ??
+    nonEmptyStr(rawBucket.resetsAt) ??
+    nonEmptyStr(rawBucket.resets_at) ??
+    nonEmptyStr(rawBucket.resetTime)
+
+  const status = computeQuotaMeterStatus({
+    remainingPercent,
+    usedPercent,
+    remainingAmount,
+    limitAmount,
+    usedAmount,
+    disabled,
+  })
+
+  return {
+    meterId,
+    label: mapped.label,
+    ...(usedPercent !== undefined ? { usedPercent } : {}),
+    ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+    ...(usedAmount !== undefined ? { used: usedAmount, usedAmount } : {}),
+    ...(limitAmount !== undefined ? { limit: limitAmount, limitAmount } : {}),
+    ...(remainingAmount !== undefined ? { remaining: remainingAmount, remainingAmount } : {}),
+    ...(unit ? { unit } : {}),
+    ...(mapped.window ? { window: mapped.window } : {}),
+    ...(resetsAt ? { resetsAt } : {}),
+    status,
+  }
+}
+
 /**
- * Tolerant parser for `agy usage --json` (structured) and fallback tabular text
- * output (`agy usage` / `agy -p "/usage"`). Never throws.
+ * Tolerant parser for `agy usage --json` (v1.5.28–v1.5.32 structured JSON) and
+ * fallback tabular text output (`agy usage` / `agy -p "/usage"`). Never throws.
  */
 export function parseAgyUsageProbeOutput(
   stdout: string,
   stderr: string,
   nowMs: number,
 ): QuotaProbeResult {
-  const combined = `${stdout}\n${stderr}`.trim()
+  const cleanStdout = stripAnsi(stdout)
+  const cleanStderr = stripAnsi(stderr)
+  const combined = `${cleanStdout}\n${cleanStderr}`.trim()
   if (!combined) {
-    return { kind: 'unavailable', reason: 'Empty output from agy usage probe' }
+    return {
+      kind: 'unavailable',
+      reason: 'Empty output from agy usage probe',
+      errorCode: 'PARSE_FAILED',
+    }
   }
 
+  // 1. Prefer official structured JSON from `agy usage --json` (tolerating ANSI & leading spinner lines)
+  const parsed = extractJsonObject(cleanStdout) ?? extractJsonObject(cleanStderr)
+  if (parsed) {
+    const statusStr = nonEmptyStr(parsed.status)?.toUpperCase()
+    const command = isRec(parsed.command) ? parsed.command : undefined
+    const hasErrorField = parsed.error !== undefined || command?.error !== undefined
+    if (statusStr === 'ERROR' || hasErrorField) {
+      const errMsg = extractErrorMessage(parsed) ?? 'agy usage returned an error'
+      return classifyAgyQuotaError(errMsg, 'UNKNOWN')
+    }
+
+    const rawGroups = extractRawGroupsFromJson(parsed)
+    if (rawGroups) {
+      const pools: QuotaPool[] = []
+      for (const rawGroup of rawGroups) {
+        if (!isRec(rawGroup)) continue
+        const rawGroupName = nonEmptyStr(rawGroup.name) ?? nonEmptyStr(rawGroup.label)
+        const groupDesc = nonEmptyStr(rawGroup.description)
+        const groupUrl =
+          nonEmptyStr(rawGroup.url) ??
+          nonEmptyStr(rawGroup.docs_url) ??
+          nonEmptyStr(rawGroup.upgrade_url)
+        const groupName = rawGroupName ?? 'Antigravity Plan'
+        const poolId =
+          nonEmptyStr(rawGroup.poolId) ??
+          nonEmptyStr(rawGroup.id) ??
+          (groupName
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-|-$/g, '') || 'antigravity-plan')
+        const models = extractModelsFromQuotaGroup(rawGroup, groupDesc)
+
+        const rawBuckets = Array.isArray(rawGroup.buckets)
+          ? rawGroup.buckets
+          : Array.isArray(rawGroup.meters)
+            ? rawGroup.meters
+            : []
+        const meters: QuotaMeter[] = []
+        for (const rawBucket of rawBuckets) {
+          const meter = parseAgyJsonBucket(rawBucket)
+          if (meter) meters.push(meter)
+        }
+
+        const isInformational =
+          rawGroup.informational === true ||
+          (meters.length === 0 && (rawGroupName !== undefined || groupDesc !== undefined))
+
+        if (isInformational) {
+          pools.push({
+            poolId,
+            label: groupName,
+            ...(groupDesc ? { description: groupDesc } : {}),
+            ...(groupUrl ? { url: groupUrl } : {}),
+            informational: true,
+            state: 'unavailable',
+            ...(models ? { models } : {}),
+            meters: [],
+          })
+        } else if (meters.length > 0) {
+          pools.push({
+            poolId,
+            label: groupName,
+            ...(groupDesc ? { description: groupDesc } : {}),
+            ...(groupUrl ? { url: groupUrl } : {}),
+            state: computeQuotaPoolState(meters, false),
+            ...(models ? { models } : {}),
+            meters,
+          })
+        }
+      }
+
+      if (pools.length > 0) {
+        return {
+          kind: 'ok',
+          snapshot: { source: 'cli_probe', capturedAtMs: nowMs, pools },
+        }
+      }
+
+      const detail = extractErrorMessage(parsed)
+      if (detail) {
+        return classifyAgyQuotaError(detail, 'UNSUPPORTED')
+      }
+      return {
+        kind: 'unavailable',
+        reason: 'No quota groups reported by agy usage',
+        errorCode: 'UNSUPPORTED',
+      }
+    }
+  }
+
+  // 2. Check known plain-text / stderr error conditions (ineligible, auth_required)
   const ineligible = detectIneligibleSignal(combined)
   if (ineligible) {
     return {
       kind: 'ineligible',
       reason: ineligible.reason,
       ...(ineligible.verificationUrl ? { verificationUrl: ineligible.verificationUrl } : {}),
+      errorCode: 'INELIGIBLE',
     }
   }
 
-  if (/authentication\s+required|not\s+logged\s+in|please\s+sign\s+in/i.test(combined)) {
-    return { kind: 'auth_required', reason: combined.split(/\r?\n/)[0]?.trim() || 'Authentication required' }
-  }
-
-  // 1. Prefer official structured JSON from `agy usage --json`
-  const trimmedStdout = stdout.trim()
-  if (trimmedStdout.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(trimmedStdout) as Record<string, unknown>
-      const command = typeof parsed.command === 'object' && parsed.command !== null
-        ? (parsed.command as Record<string, unknown>)
-        : undefined
-      const data = command && typeof command.data === 'object' && command.data !== null
-        ? (command.data as Record<string, unknown>)
-        : undefined
-      const rawGroups = Array.isArray(data?.groups) ? data.groups : []
-      if (rawGroups.length > 0) {
-        const pools: QuotaPool[] = []
-        for (const rawGroup of rawGroups) {
-          if (typeof rawGroup !== 'object' || rawGroup === null) continue
-          const g = rawGroup as Record<string, unknown>
-          const groupName = typeof g.name === 'string' && g.name.trim() ? g.name.trim() : 'Antigravity Plan'
-          const groupDesc = typeof g.description === 'string' && g.description.trim() ? g.description.trim() : undefined
-          const poolId = groupName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'antigravity-plan'
-          const rawBuckets = Array.isArray(g.buckets) ? g.buckets : []
-          const meters: QuotaMeter[] = []
-          for (const rawBucket of rawBuckets) {
-            if (typeof rawBucket !== 'object' || rawBucket === null) continue
-            const b = rawBucket as Record<string, unknown>
-            const remFrac = typeof b.remaining_fraction === 'number' && Number.isFinite(b.remaining_fraction)
-              ? b.remaining_fraction
-              : undefined
-            const usedPercent = remFrac !== undefined
-              ? Math.round(Math.max(0, Math.min(100, (1 - remFrac) * 100)) * 10) / 10
-              : undefined
-            const mapped = mapWindowDuration(
-              typeof b.window === 'string' ? b.window : undefined,
-              typeof b.name === 'string' ? b.name : '',
-            )
-            const meterId = typeof b.id === 'string' && b.id.trim() ? b.id.trim() : mapped.meterId
-            const resetsAt = typeof b.reset_time === 'string' && b.reset_time.trim() ? b.reset_time.trim() : undefined
-            meters.push({
-              meterId,
-              label: mapped.label,
-              ...(usedPercent !== undefined ? { usedPercent } : {}),
-              ...(mapped.window ? { window: mapped.window } : {}),
-              ...(resetsAt ? { resetsAt } : {}),
-              ...(usedPercent !== undefined
-                ? { status: usedPercent >= 100 ? 'exceeded' : usedPercent >= 85 ? 'warning' : 'ok' }
-                : {}),
-            })
-          }
-          if (meters.length > 0) {
-            pools.push({
-              poolId,
-              label: groupName,
-              ...(groupDesc ? { description: groupDesc } : {}),
-              state: meters.some((m) => m.status === 'exceeded') ? 'exhausted' : 'available',
-              meters,
-            })
-          }
-        }
-        if (pools.length > 0) {
-          return {
-            kind: 'ok',
-            snapshot: { source: 'cli_probe', capturedAtMs: nowMs, pools },
-          }
-        }
-      }
-    } catch {
-      // Fall through to tabular text parsing.
+  if (AUTH_REQUIRED_RE.test(combined)) {
+    return {
+      kind: 'auth_required',
+      reason: firstLine(combined, 'Authentication required'),
+      errorCode: 'AUTH_REQUIRED',
     }
   }
 
-  // 2. Fallback: parse Tab-separated (`\t`) or multi-space tabular / colon text output
-  const poolsById = new Map<string, { readonly poolId: string; readonly label: string; readonly meters: QuotaMeter[] }>()
+  // 3. Fallback: parse Tab-separated (`\t`) or multi-space tabular / colon text output
+  const poolsById = new Map<
+    string,
+    { readonly poolId: string; readonly label: string; readonly meters: QuotaMeter[] }
+  >()
   const addMeter = (poolLabel: string, meter: QuotaMeter): void => {
-    const poolId = poolLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'antigravity-plan'
+    const poolId =
+      poolLabel
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'antigravity-plan'
     let pool = poolsById.get(poolId)
     if (!pool) {
       pool = { poolId, label: poolLabel, meters: [] }
@@ -184,7 +487,7 @@ export function parseAgyUsageProbeOutput(
     pool.meters.push(meter)
   }
 
-  const lines = combined.split(/\r?\n/)
+  const lines = combined.split('\n')
   for (const rawLine of lines) {
     const line = rawLine.trim()
     if (!line || /^quota:?$/i.test(line)) continue
@@ -202,11 +505,13 @@ export function parseAgyUsageProbeOutput(
     const poolLabel = isTabular ? (columns[0] || 'Antigravity Plan') : 'Antigravity Plan'
     const metricText = isTabular ? (columns[1] ?? line) : line
     const isRemaining = /remain|left/i.test(metricText) || (!isTabular && /remain|left/i.test(line))
-    const usedPercent = isRemaining
-      ? Math.max(0, Math.min(100, 100 - rawPct))
-      : Math.max(0, Math.min(100, rawPct))
+    const remainingPercent = isRemaining ? clampPct(rawPct) : clampPct(100 - rawPct)
+    const usedPercent = isRemaining ? clampPct(100 - rawPct) : clampPct(rawPct)
 
-    const mapped = mapWindowDuration(undefined, isTabular ? metricText : (line.split(':')[0]?.trim() || line))
+    const mapped = mapWindowDuration(
+      undefined,
+      isTabular ? metricText : (line.split(':')[0]?.trim() || line),
+    )
     const isoMatch = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})/.exec(line)
     const localTimeCol = isTabular && columns[3] ? columns[3] : undefined
     const resetsAt = isoMatch?.[0] ?? localTimeCol
@@ -215,20 +520,39 @@ export function parseAgyUsageProbeOutput(
       meterId: mapped.meterId,
       label: mapped.label,
       usedPercent,
+      remainingPercent,
       ...(mapped.window ? { window: mapped.window } : {}),
       ...(resetsAt ? { resetsAt } : {}),
-      status: usedPercent >= 100 ? 'exceeded' : usedPercent >= 85 ? 'warning' : 'ok',
+      status: computeQuotaMeterStatus({ remainingPercent, usedPercent }),
     })
   }
 
   if (poolsById.size === 0) {
-    return { kind: 'unavailable', reason: 'No parseable quota meters found in agy usage output' }
+    if (RATE_LIMITED_RE.test(combined)) {
+      return {
+        kind: 'unavailable',
+        reason: firstLine(combined, 'Rate limited'),
+        errorCode: 'RATE_LIMITED',
+      }
+    }
+    if (BYOK_OR_UNSUPPORTED_RE.test(combined)) {
+      return {
+        kind: 'unavailable',
+        reason: firstLine(combined, 'Quota is not available for API key / BYOK sessions'),
+        errorCode: 'UNSUPPORTED',
+      }
+    }
+    return {
+      kind: 'unavailable',
+      reason: 'No parseable quota meters found in agy usage output',
+      errorCode: 'PARSE_FAILED',
+    }
   }
 
   const pools: QuotaPool[] = [...poolsById.values()].map((p) => ({
     poolId: p.poolId,
     label: p.label,
-    state: p.meters.some((m) => m.status === 'exceeded') ? 'exhausted' : 'available',
+    state: computeQuotaPoolState(p.meters, false),
     meters: p.meters,
   }))
 

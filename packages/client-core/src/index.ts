@@ -162,10 +162,20 @@ export {
   HOST_PROMPT_DELIVERY_MODES,
   HOST_SESSION_STATES,
   METIS_RUNTIME_ROUTES,
+  QUOTA_ERROR_CODES,
+  QUOTA_METER_STATUSES,
+  QUOTA_POOL_STATES,
+  QUOTA_SNAPSHOT_STATUSES,
+  QUOTA_SOURCE_KINDS,
   parseHostEngineProtocol,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseHostSessionState,
+  parseQuotaErrorCode,
+  parseQuotaMeterStatus,
+  parseQuotaPoolState,
+  parseQuotaSnapshotStatus,
+  parseQuotaSourceKind,
   parseSlashCommandLine,
   type HostCreateSessionRequest,
   type HostCreateSessionResponse,
@@ -173,6 +183,8 @@ export {
   type HostEnginesListResponse,
   type HostPermissionMode,
   type HostPromptDeliveryMode,
+  type HostQuotaRefreshRequest,
+  type HostQuotasResponse,
   type HostRuntimeCapabilities,
   type HostRuntimeEngineDescriptor,
   type HostSessionArchiveRequest,
@@ -201,6 +213,7 @@ export {
   type MetisPermissionRequestEvent,
   type MetisPermissionRequestOption,
   type MetisPermissionResolvedEvent,
+  type MetisQuotaUpdateEvent,
   type MetisSessionEvent,
   type MetisSessionEventBase,
   type MetisStateChangeEvent,
@@ -211,6 +224,15 @@ export {
   type MetisUsageEvent,
   type MetisUserMessageEvent,
   type ParsedSlashCommand,
+  type ProviderQuotaSnapshot,
+  type QuotaCreditsSummary,
+  type QuotaErrorCode,
+  type QuotaMeter,
+  type QuotaMeterStatus,
+  type QuotaPool,
+  type QuotaPoolState,
+  type QuotaSnapshotStatus,
+  type QuotaSourceKind,
   type SlashCommandDescriptor,
   type SlashCommandExecuteRequest,
   type SlashCommandExecuteResult,
@@ -223,6 +245,7 @@ export {
 } from '@metis/protocol'
 
 export * from './external-store.js'
+export * from './quota-selectors.js'
 export * from './runtime-client.js'
 export * from './runtime-event-feed.js'
 export * from './workbench-types.js'

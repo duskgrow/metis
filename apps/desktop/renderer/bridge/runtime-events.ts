@@ -6,6 +6,7 @@ import type {
   MetisCommandReceiptEvent,
   MetisPermissionRequestEvent,
   MetisPermissionResolvedEvent,
+  MetisQuotaUpdateEvent,
   MetisSessionEvent,
   MetisStateChangeEvent,
   MetisSystemNoticeEvent,
@@ -27,6 +28,7 @@ import {
   slashCommandsSignature,
   upsertCommandReceiptMessage,
 } from "./slash-commands";
+import { upsertNodeQuotaSnapshot } from "./quota-store";
 import { nextSeqFor } from "./snapshot-utils";
 import type {
   AssistantBlock,
@@ -810,6 +812,14 @@ function applySystemNoticeEvent(
   return true;
 }
 
+function applyQuotaUpdateEvent(
+  state: DesktopSnapshot,
+  nodeId: string,
+  event: MetisQuotaUpdateEvent,
+): boolean {
+  return upsertNodeQuotaSnapshot(state, nodeId, event.quota);
+}
+
 function applySingleMetisSessionEvent(
   state: DesktopSnapshot,
   session: SessionItem | undefined,
@@ -850,6 +860,8 @@ function applySingleMetisSessionEvent(
       return applyTurnCompleteEvent(state, session, sessionId, event);
     case "system_notice":
       return applySystemNoticeEvent(state, sessionId, event);
+    case "quota_update":
+      return applyQuotaUpdateEvent(state, nodeId, event);
   }
 }
 

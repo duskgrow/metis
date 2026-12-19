@@ -14,12 +14,14 @@ import {
   MetisAcpService,
   coalesceSessionEvents,
   createAcpFetchHandler,
+  type AcpBroadcastQuotaUpdateEvent,
   type AcpEngineSummary,
   type AcpEnginesConfigFile,
   type AcpPendingPermissionView,
   type AcpQuotaRefreshDriverMeta,
   type AcpQuotaRefreshOptions,
   type AcpQuotaRefreshResponse,
+  type AcpSessionEvent,
   type AcpSessionEventEnvelope,
   type AcpSessionSummary,
   type AcpSubagentChildMode,
@@ -86,8 +88,22 @@ import {
   normalizeAcpEventsToMetis,
   normalizeDshEventsToMetis,
   type AcpEventEnvelope,
+  type NormalizeAcpEventsContext,
   type NormalizeDshEventsOptions,
 } from "./host-runtime-events.ts";
+import {
+  normalizeRawQuotaUpdateEvent,
+  sanitizeQuotaErrorMessage,
+  toProtocolQuotaMeter,
+  toProtocolQuotaPool,
+  toProviderQuotaSnapshot,
+  type AcpQuotaMeterLike,
+  type AcpQuotaPoolLike,
+  type AcpQuotaSnapshotLike,
+  type AcpQuotaSnapshotMappingInput,
+  type AcpQuotaTierLike,
+  type NormalizeAcpQuotaEventContext,
+} from "./quota-mapper.ts";
 import { loadOrCreateNodeIdentity } from "./node-identity.js";
 import { startNodeTunnelClient, type NodeTunnelClient } from "./tunnel.js";
 import {
@@ -217,7 +233,21 @@ export {
   normalizeAcpEventsToMetis,
   normalizeDshEventsToMetis,
   type AcpEventEnvelope,
+  type NormalizeAcpEventsContext,
   type NormalizeDshEventsOptions,
+};
+export {
+  normalizeRawQuotaUpdateEvent,
+  sanitizeQuotaErrorMessage,
+  toProtocolQuotaMeter,
+  toProtocolQuotaPool,
+  toProviderQuotaSnapshot,
+  type AcpQuotaMeterLike,
+  type AcpQuotaPoolLike,
+  type AcpQuotaSnapshotLike,
+  type AcpQuotaSnapshotMappingInput,
+  type AcpQuotaTierLike,
+  type NormalizeAcpQuotaEventContext,
 };
 export {
   resolveHostConfigOptionId,
@@ -233,12 +263,14 @@ export {
   MetisAcpService,
   coalesceSessionEvents,
   createAcpFetchHandler,
+  type AcpBroadcastQuotaUpdateEvent,
   type AcpEngineSummary,
   type AcpEnginesConfigFile,
   type AcpPendingPermissionView,
   type AcpQuotaRefreshDriverMeta,
   type AcpQuotaRefreshOptions,
   type AcpQuotaRefreshResponse,
+  type AcpSessionEvent,
   type AcpSessionEventEnvelope,
   type AcpSessionSummary,
   type AcpSubagentChildMode,
@@ -533,6 +565,7 @@ export function apply(
     readonly methods: readonly string[];
   }> = [
     { path: METIS_RUNTIME_ROUTES.engines, methods: ["GET"] },
+    { path: METIS_RUNTIME_ROUTES.quotas, methods: ["GET", "POST"] },
     { path: METIS_RUNTIME_ROUTES.commands, methods: ["GET"] },
     { path: METIS_RUNTIME_ROUTES.commandExecute, methods: ["POST"] },
     { path: METIS_RUNTIME_ROUTES.sessions, methods: ["GET", "POST"] },

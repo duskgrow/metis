@@ -11,6 +11,12 @@ import {
   type SlashCommandDescriptor,
   type SlashCommandSource,
 } from '@metis/protocol'
+import {
+  normalizeRawQuotaUpdateEvent,
+  type NormalizeAcpQuotaEventContext,
+} from './quota-mapper.ts'
+
+export type NormalizeAcpEventsContext = NormalizeAcpQuotaEventContext
 
 export interface AcpEventEnvelope {
   readonly seq: number
@@ -285,6 +291,7 @@ export function normalizeAcpEventsToMetis(
   sessionId: string,
   envelopes: readonly AcpEventEnvelope[],
   nowMs: () => number = Date.now,
+  context?: NormalizeAcpEventsContext,
 ): MetisSessionEvent[] {
   if (!Array.isArray(envelopes)) return []
   const out: MetisSessionEvent[] = []
@@ -643,6 +650,18 @@ export function normalizeAcpEventsToMetis(
           label: 'ineligible',
           detail,
         })
+        break
+      }
+
+      case 'quota_update': {
+        const quota = normalizeRawQuotaUpdateEvent(ev, timestampMs, context)
+        if (quota) {
+          pushEvent({
+            ...base,
+            kind: 'quota_update',
+            quota,
+          })
+        }
         break
       }
 

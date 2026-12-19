@@ -7,17 +7,30 @@ import {
   HOST_PROMPT_DELIVERY_MODES,
   HOST_SESSION_STATES,
   METIS_RUNTIME_ROUTES,
+  QUOTA_ERROR_CODES,
+  QUOTA_METER_STATUSES,
+  QUOTA_POOL_STATES,
+  QUOTA_SNAPSHOT_STATUSES,
+  QUOTA_SOURCE_KINDS,
   parseHostEngineProtocol,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseHostSessionState,
+  parseQuotaErrorCode,
+  parseQuotaMeterStatus,
+  parseQuotaPoolState,
+  parseQuotaSnapshotStatus,
+  parseQuotaSourceKind,
   parseSlashCommandLine,
+  type HostQuotaRefreshRequest,
+  type HostQuotasResponse,
   type HostRuntimeCapabilities,
   type HostSessionEventsResponse,
   type HostSessionPromptRequest,
   type MetisMessageAttachment,
   type MetisPromptAttachment,
   type MetisSessionEvent,
+  type ProviderQuotaSnapshot,
   type SlashCommandStatePatch,
 } from '../dist/index.js'
 
@@ -26,6 +39,7 @@ describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
     assert.deepEqual(HOST_PERMISSION_MODES, ['plan', 'default', 'auto-edit', 'full-access'])
     assert.deepEqual(METIS_RUNTIME_ROUTES, {
       engines: '/api/metis/runtime/engines',
+      quotas: '/api/metis/runtime/quotas',
       commands: '/api/metis/commands',
       commandExecute: '/api/metis/commands/execute',
       sessions: '/api/metis/sessions',
@@ -299,5 +313,86 @@ describe('Phase 2 & 3 runtime constants, parsers, and contracts', () => {
     }
     assert.equal(caps.imageInput, true)
     assert.equal(caps.fileUpload, true)
+  })
+
+  it('exposes provider-neutral quota constants, parsers, and event/route contracts', () => {
+    assert.deepEqual(QUOTA_SOURCE_KINDS, [
+      'acp_protocol',
+      'cli_probe',
+      'provider_api',
+      'local_estimate',
+    ])
+    assert.deepEqual(QUOTA_SNAPSHOT_STATUSES, [
+      'ok',
+      'degraded',
+      'auth_required',
+      'ineligible',
+      'unavailable',
+    ])
+    assert.deepEqual(QUOTA_POOL_STATES, ['available', 'exhausted', 'unavailable'])
+    assert.deepEqual(QUOTA_METER_STATUSES, ['ok', 'warning', 'exceeded', 'unavailable'])
+    assert.deepEqual(QUOTA_ERROR_CODES, [
+      'AUTH_REQUIRED',
+      'INELIGIBLE',
+      'CLI_NOT_FOUND',
+      'PROBE_TIMEOUT',
+      'PARSE_FAILED',
+      'RATE_LIMITED',
+      'UNSUPPORTED',
+      'UNKNOWN',
+    ])
+
+    assert.equal(parseQuotaSourceKind(' CLI_PROBE '), 'cli_probe')
+    assert.equal(parseQuotaSourceKind('unknown'), undefined)
+    assert.equal(parseQuotaSnapshotStatus('DEGRADED'), 'degraded')
+    assert.equal(parseQuotaSnapshotStatus(123), undefined)
+    assert.equal(parseQuotaPoolState('exhausted'), 'exhausted')
+    assert.equal(parseQuotaMeterStatus('unavailable'), 'unavailable')
+    assert.equal(parseQuotaErrorCode('rate_limited'), 'RATE_LIMITED')
+    assert.equal(parseQuotaErrorCode('bad'), undefined)
+
+    const quota: ProviderQuotaSnapshot = {
+      sourceKey: 'acp:agy',
+      engineId: 'agy',
+      providerId: 'google-antigravity',
+      displayName: 'Google Antigravity',
+      source: 'cli_probe',
+      status: 'ok',
+      fetchedAt: 1700000000000,
+      capturedAtMs: 1700000000000,
+      pools: [
+        {
+          poolId: 'gemini-models',
+          label: 'Gemini Models',
+          state: 'available',
+          models: ['Gemini 4 Neon'],
+          meters: [
+            {
+              meterId: 'five_hour',
+              window: 'PT5H',
+              remainingPercent: 80,
+              usedPercent: 20,
+              status: 'ok',
+            },
+          ],
+        },
+      ],
+    }
+
+    const listResp: HostQuotasResponse = { quotas: [quota], revision: 3 }
+    const refreshReq: HostQuotaRefreshRequest = { sourceKey: 'acp:agy', mode: 'manual' }
+    const quotaEvent: MetisSessionEvent = {
+      seq: 14,
+      sessionId: 's-1',
+      protocol: 'acp',
+      timestampMs: 1700000000000,
+      kind: 'quota_update',
+      quota,
+    }
+
+    assert.equal(listResp.revision, 3)
+    assert.equal(refreshReq.mode, 'manual')
+    assert.equal(quotaEvent.kind, 'quota_update')
+    assert.equal(quotaEvent.quota.sourceKey, 'acp:agy')
   })
 })

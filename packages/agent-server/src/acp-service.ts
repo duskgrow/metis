@@ -12,8 +12,20 @@ import {
 } from 'node:fs'
 import { readFile, readdir, rmdir, stat, unlink } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
+import {
+  type HostQuotaRefreshRequest,
+  type HostQuotasResponse,
+  type ProviderQuotaSnapshot,
+  type QuotaErrorCode,
+  type QuotaSnapshotStatus,
+  type QuotaSourceKind,
+} from '@metis/protocol'
 import { resolveMetisAcpSessionsDir } from '@metis/dsh-adapter'
 import { MAX_HOST_RUNTIME_BODY_BYTES } from './host-runtime.ts'
+import {
+  sanitizeQuotaErrorMessage,
+  toProviderQuotaSnapshot,
+} from './quota-mapper.ts'
 import {
   expandHostCwd,
   resolveHostCommandEnv,
@@ -196,6 +208,7 @@ export interface AcpQuotaRefreshDriverMeta {
   readonly cooldownUntilMs?: number
   readonly joinedInFlight?: boolean
   readonly probeKind?: QuotaProbeResult['kind'] | 'acp_protocol' | 'unsupported'
+  readonly errorCode?: QuotaErrorCode
   readonly error?: string
 }
 
@@ -219,10 +232,22 @@ export interface AcpPendingPermissionView {
   readonly createdAtMs: number
 }
 
+export interface AcpBroadcastQuotaUpdateEvent {
+  readonly kind: 'quota_update'
+  readonly snapshot: QuotaSnapshot
+  readonly driverId?: string
+  readonly displayName?: string
+  readonly fetchedAt?: number
+  readonly cooldownUntilMs?: number
+  readonly tier?: AcpTierInfo
+}
+
+export type AcpSessionEvent = NormalizedSessionEvent | AcpBroadcastQuotaUpdateEvent
+
 export interface AcpSessionEventEnvelope {
   readonly seq: number
   readonly timestamp: number
-  readonly event: NormalizedSessionEvent
+  readonly event: AcpSessionEvent
 }
 
 export interface AcpSessionSummary {
@@ -352,6 +377,11 @@ interface EngineRuntimeCache {
   models?: readonly AcpModelCatalogItem[]
   tier?: AcpTierInfo
   quota?: QuotaSnapshot
+  quotaFetchedAtMs?: number
+  quotaStatus?: QuotaSnapshotStatus
+  quotaErrorCode?: QuotaErrorCode
+  quotaErrorMessage?: string
+  quotaSource?: QuotaSourceKind
   reason?: string
   verificationUrl?: string
 }
@@ -416,6 +446,7 @@ interface AgyChildHydrationState {
 interface DriverQuotaProbeOutcome {
   readonly quota: QuotaSnapshot | null
   readonly probeKind: QuotaProbeResult['kind'] | 'acp_protocol' | 'unsupported'
+  readonly errorCode?: QuotaErrorCode
   readonly error?: string
 }
 
@@ -462,10 +493,12 @@ function isQuotaOrAuthError(err: unknown): boolean {
 function isLowQuotaSnapshot(snapshot: QuotaSnapshot | undefined): boolean {
   if (!snapshot) return false
   for (const pool of snapshot.pools) {
+    if (pool.informational) continue
     if (pool.state === 'exhausted') return true
     for (const meter of pool.meters) {
       if (meter.status === 'warning' || meter.status === 'exceeded') return true
       if (meter.usedPercent !== undefined && meter.usedPercent >= 80) return true
+      if (meter.remainingPercent !== undefined && meter.remainingPercent <= 20) return true
     }
   }
   return false
@@ -707,12 +740,12 @@ function defaultExecCommand(
       },
       (error, stdout, stderr) => {
         if (error) {
-          const err = error as NodeJS.ErrnoException & { status?: number }
+          const err = error as NodeJS.ErrnoException & { status?: number; killed?: boolean }
           resolvePromise({
             ok: false,
             stdout: typeof stdout === 'string' ? stdout : '',
             stderr: typeof stderr === 'string' ? stderr : error.message,
-            code: err.code ?? err.status,
+            code: err.code ?? (err.killed ? 'ETIMEDOUT' : err.status),
           })
           return
         }
@@ -1665,13 +1698,19 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       return this.buildEngineSummary(driver, commandOverride)
     }
 
-    // Run zero-inference eligibility & quota probe if the driver declares one (e.g. `agy -p "/usage"`).
+    // Run zero-inference eligibility & quota probe if the driver declares one (e.g. `agy usage --json`).
     if (driver.quotaProbeCommand && driver.parseQuotaProbeOutput) {
       const probe = await this.runCliQuotaProbe(driver, commandOverride)
+      const probeNow = this.now()
       if (probe.kind === 'ineligible') {
         cache.status = 'ineligible'
         cache.reason = probe.reason
         cache.verificationUrl = probe.verificationUrl
+        cache.quotaFetchedAtMs = probeNow
+        cache.quotaStatus = 'ineligible'
+        cache.quotaSource = cache.quota?.source ?? 'cli_probe'
+        cache.quotaErrorCode = probe.errorCode ?? 'INELIGIBLE'
+        cache.quotaErrorMessage = sanitizeQuotaErrorMessage(probe.reason)
         this.quotaRevision += 1
         this.saveEngineEntry(driverId, { enabled: false, ...(commandOverride ? { commandOverride } : {}) })
         return this.buildEngineSummary(driver, commandOverride)
@@ -1680,12 +1719,30 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         cache.status = 'auth_required'
         cache.reason = probe.reason
         cache.verificationUrl = undefined
+        cache.quotaFetchedAtMs = probeNow
+        cache.quotaStatus = 'auth_required'
+        cache.quotaSource = cache.quota?.source ?? 'cli_probe'
+        cache.quotaErrorCode = probe.errorCode ?? 'AUTH_REQUIRED'
+        cache.quotaErrorMessage = sanitizeQuotaErrorMessage(probe.reason)
         this.quotaRevision += 1
         return this.buildEngineSummary(driver, commandOverride)
       }
       if (probe.kind === 'ok') {
         cache.quota = probe.snapshot
-        this.lastQuotaProbeAt.set(driverId, this.now())
+        cache.quotaFetchedAtMs = probeNow
+        cache.quotaStatus = 'ok'
+        cache.quotaSource = probe.snapshot.source
+        cache.quotaErrorCode = undefined
+        cache.quotaErrorMessage = undefined
+        this.lastQuotaProbeAt.set(driverId, probeNow)
+        this.quotaRevision += 1
+      } else if (probe.kind === 'unavailable') {
+        cache.quotaFetchedAtMs = probeNow
+        cache.quotaStatus =
+          cache.quota && cache.quota.pools.length > 0 ? 'degraded' : 'unavailable'
+        cache.quotaSource = cache.quota?.source ?? 'cli_probe'
+        cache.quotaErrorCode = probe.errorCode ?? 'UNKNOWN'
+        cache.quotaErrorMessage = sanitizeQuotaErrorMessage(probe.reason)
         this.quotaRevision += 1
       }
     }
@@ -1713,8 +1770,13 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     })
 
     const cache = this.engineCache.get(driverId)
-    if (cache && cache.status === 'ready') {
-      cache.status = 'installed'
+    if (cache) {
+      if (cache.status === 'ready') {
+        cache.status = 'installed'
+      }
+      if (cache.quota || cache.quotaStatus) {
+        this.quotaRevision += 1
+      }
     }
   }
 
@@ -1811,6 +1873,104 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
   }
 
+  /**
+   * Read-only snapshot of cached provider-neutral quotas for enabled/active
+   * ACP engines. Never blocks or spawns external probe subprocesses.
+   */
+  listCachedQuotas(): ProviderQuotaSnapshot[] {
+    const out: ProviderQuotaSnapshot[] = []
+    for (const driver of this.getAllDrivers()) {
+      const snap = this.buildProviderQuotaSnapshot(driver)
+      if (snap) out.push(snap)
+    }
+    return out
+  }
+
+  /**
+   * Cooldown-protected refresh for provider-neutral quota snapshots.
+   * Targets either the matching `acp:<driverId>` `sourceKey` or all enabled
+   * quota-capable engines when omitted, and returns the updated host-view
+   * cached list and monotonic revision.
+   */
+  async refreshQuotas(req: HostQuotaRefreshRequest = {}): Promise<HostQuotasResponse> {
+    const mode = req.mode === 'auto' ? 'auto' : 'manual'
+    const sourceKey = optStr(req.sourceKey)
+
+    let targets = this.getAllDrivers().filter(
+      (driver) => this.isDriverQuotaEligible(driver.id) && this.canProbeQuota(driver),
+    )
+
+    if (sourceKey) {
+      if (!sourceKey.startsWith('acp:')) {
+        targets = []
+      } else {
+        const requestedDriverId = sourceKey.slice('acp:'.length).trim()
+        targets = requestedDriverId
+          ? targets.filter((driver) => driver.id === requestedDriverId)
+          : []
+      }
+    }
+
+    for (const driver of targets) {
+      await this.refreshDriverQuotaGuarded(driver, { mode })
+    }
+
+    return {
+      quotas: this.listCachedQuotas(),
+      revision: this.getQuotaRevision(),
+    }
+  }
+
+  private isDriverQuotaEligible(driverId: string): boolean {
+    if (this.config.engines[driverId]?.enabled === true) return true
+    for (const tracked of this.trackedSessions.values()) {
+      if (tracked.driverId === driverId && !tracked.archived) return true
+    }
+    return false
+  }
+
+  private buildProviderQuotaSnapshot(driver: AcpEngineDriver): ProviderQuotaSnapshot | undefined {
+    if (!this.isDriverQuotaEligible(driver.id)) return undefined
+    const cache = this.engineCache.get(driver.id)
+    const refreshing = this.quotaInFlight.has(driver.id)
+    if (!cache?.quota && !cache?.quotaStatus && !refreshing) return undefined
+
+    const nowMs = this.now()
+    const lastAt = this.lastQuotaProbeAt.get(driver.id) ?? cache?.quota?.capturedAtMs ?? 0
+    const cooldownUntilMs =
+      lastAt > 0 && lastAt + MANUAL_QUOTA_COOLDOWN_MS > nowMs
+        ? lastAt + MANUAL_QUOTA_COOLDOWN_MS
+        : undefined
+
+    const status: QuotaSnapshotStatus =
+      cache?.quotaStatus ??
+      (cache?.status === 'auth_required'
+        ? 'auth_required'
+        : cache?.status === 'ineligible'
+          ? 'ineligible'
+          : cache?.quota
+            ? 'ok'
+            : 'unavailable')
+
+    return toProviderQuotaSnapshot({
+      driverId: driver.id,
+      displayName: driver.displayName,
+      ...(cache?.quota ? { snapshot: cache.quota } : {}),
+      status,
+      fetchedAt: cache?.quotaFetchedAtMs ?? cache?.quota?.capturedAtMs ?? nowMs,
+      ...(cache?.tier ? { tier: cache.tier } : {}),
+      ...(cache?.quotaErrorCode ? { errorCode: cache.quotaErrorCode } : {}),
+      ...(cache?.quotaErrorMessage ?? cache?.reason
+        ? { errorMessage: cache?.quotaErrorMessage ?? cache?.reason }
+        : {}),
+      ...(cache?.verificationUrl ? { verificationUrl: cache.verificationUrl } : {}),
+      refreshing,
+      ...(cooldownUntilMs !== undefined ? { cooldownUntilMs } : {}),
+      fallbackSource: cache?.quotaSource ?? 'cli_probe',
+      nowMs,
+    })
+  }
+
   private canProbeQuota(driver: AcpEngineDriver): boolean {
     if (driver.quotaProbeCommand && driver.parseQuotaProbeOutput) return true
     for (const tracked of this.trackedSessions.values()) {
@@ -1837,7 +1997,13 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     cache: EngineRuntimeCache,
     snapshot: QuotaSnapshot,
   ): void {
+    const nowMs = this.now()
     cache.quota = snapshot
+    cache.quotaFetchedAtMs = nowMs
+    cache.quotaStatus = 'ok'
+    cache.quotaSource = snapshot.source
+    cache.quotaErrorCode = undefined
+    cache.quotaErrorMessage = undefined
     const hasActiveSession = [...this.trackedSessions.values()].some(
       (s) => s.driverId === driverId && !s.archived,
     )
@@ -1858,9 +2024,25 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
   private broadcastQuotaUpdateToSessions(driverId: string, snapshot: QuotaSnapshot): void {
     const ts = this.now()
+    const driver = this.getDriver(driverId)
+    const cache = this.engineCache.get(driverId)
+    const lastAt = this.lastQuotaProbeAt.get(driverId) ?? snapshot.capturedAtMs
+    const cooldownUntilMs =
+      lastAt > 0 && lastAt + MANUAL_QUOTA_COOLDOWN_MS > ts
+        ? lastAt + MANUAL_QUOTA_COOLDOWN_MS
+        : undefined
+    const event: AcpBroadcastQuotaUpdateEvent = {
+      kind: 'quota_update',
+      snapshot,
+      driverId,
+      displayName: driver?.displayName ?? snapshot.displayName ?? driverId,
+      fetchedAt: cache?.quotaFetchedAtMs ?? ts,
+      ...(cooldownUntilMs !== undefined ? { cooldownUntilMs } : {}),
+      ...(cache?.tier ? { tier: cache.tier } : {}),
+    }
     for (const tracked of this.trackedSessions.values()) {
       if (tracked.driverId !== driverId || tracked.archived || tracked.origin === 'subagent') continue
-      this.appendTrackedEvent(tracked, { kind: 'quota_update', snapshot }, ts, false)
+      this.appendTrackedEvent(tracked, event, ts, false)
       this.scheduleSessionFlush(tracked.sessionId)
     }
   }
@@ -1892,6 +2074,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ...(cooldownUntilMs !== undefined ? { cooldownUntilMs } : {}),
         joinedInFlight: true,
         probeKind: outcome.probeKind,
+        ...(outcome.errorCode ? { errorCode: outcome.errorCode } : {}),
         ...(outcome.error ? { error: outcome.error } : {}),
       }
     }
@@ -1955,28 +2138,64 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       if (driver.quotaProbeCommand && driver.parseQuotaProbeOutput) {
         const override = this.config.engines[driver.id]?.commandOverride
         const probe = await this.runCliQuotaProbe(driver, override)
-        this.lastQuotaProbeAt.set(driver.id, this.now())
+        const probeNow = this.now()
+        this.lastQuotaProbeAt.set(driver.id, probeNow)
         if (probe.kind === 'ok') {
           this.applyQuotaSuccess(driver.id, cache, probe.snapshot)
           return { quota: probe.snapshot, probeKind: 'ok' }
         }
         if (probe.kind === 'ineligible') {
+          const errorCode: QuotaErrorCode = probe.errorCode ?? 'INELIGIBLE'
           cache.status = 'ineligible'
           cache.reason = probe.reason
           cache.verificationUrl = probe.verificationUrl
+          cache.quotaFetchedAtMs = probeNow
+          cache.quotaStatus = 'ineligible'
+          cache.quotaSource = cache.quota?.source ?? 'cli_probe'
+          cache.quotaErrorCode = errorCode
+          cache.quotaErrorMessage = sanitizeQuotaErrorMessage(probe.reason)
           this.quotaRevision += 1
-          return { quota: cache.quota ?? null, probeKind: 'ineligible', error: probe.reason }
+          return {
+            quota: cache.quota ?? null,
+            probeKind: 'ineligible',
+            errorCode,
+            error: probe.reason,
+          }
         }
         if (probe.kind === 'auth_required') {
+          const errorCode: QuotaErrorCode = probe.errorCode ?? 'AUTH_REQUIRED'
           cache.status = 'auth_required'
           cache.reason = probe.reason
           cache.verificationUrl = undefined
+          cache.quotaFetchedAtMs = probeNow
+          cache.quotaStatus = 'auth_required'
+          cache.quotaSource = cache.quota?.source ?? 'cli_probe'
+          cache.quotaErrorCode = errorCode
+          cache.quotaErrorMessage = sanitizeQuotaErrorMessage(probe.reason)
           this.quotaRevision += 1
-          return { quota: cache.quota ?? null, probeKind: 'auth_required', error: probe.reason }
+          return {
+            quota: cache.quota ?? null,
+            probeKind: 'auth_required',
+            errorCode,
+            error: probe.reason,
+          }
         }
-        return { quota: cache.quota ?? null, probeKind: 'unavailable', error: probe.reason }
+        const errorCode: QuotaErrorCode = probe.errorCode ?? 'UNKNOWN'
+        cache.quotaFetchedAtMs = probeNow
+        cache.quotaStatus =
+          cache.quota && cache.quota.pools.length > 0 ? 'degraded' : 'unavailable'
+        cache.quotaSource = cache.quota?.source ?? 'cli_probe'
+        cache.quotaErrorCode = errorCode
+        cache.quotaErrorMessage = sanitizeQuotaErrorMessage(probe.reason)
+        this.quotaRevision += 1
+        return {
+          quota: cache.quota ?? null,
+          probeKind: 'unavailable',
+          errorCode,
+          error: probe.reason,
+        }
       }
-      return { quota: cache.quota ?? null, probeKind: 'unsupported' }
+      return { quota: cache.quota ?? null, probeKind: 'unsupported', errorCode: 'UNSUPPORTED' }
     })()
 
     this.quotaInFlight.set(driver.id, task)
@@ -1996,6 +2215,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         cooldownRemainingMs: 0,
         ...(cooldownUntilMs !== undefined ? { cooldownUntilMs } : {}),
         probeKind: outcome.probeKind,
+        ...(outcome.errorCode ? { errorCode: outcome.errorCode } : {}),
         ...(outcome.error ? { error: outcome.error } : {}),
       }
     } finally {
@@ -2885,7 +3105,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
   private appendTrackedEvent(
     tracked: TrackedSession,
-    event: NormalizedSessionEvent,
+    event: AcpSessionEvent,
     ts = this.now(),
     touchActivity = true,
   ): void {
@@ -3734,7 +3954,28 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       case 'quota_update': {
         const cache = this.ensureCache(tracked.driverId)
         cache.quota = event.snapshot
-        break
+        cache.quotaFetchedAtMs = ts
+        cache.quotaStatus = 'ok'
+        cache.quotaSource = event.snapshot.source
+        cache.quotaErrorCode = undefined
+        cache.quotaErrorMessage = undefined
+        this.quotaRevision += 1
+        const driver = this.getDriver(tracked.driverId)
+        const enrichedEvent: AcpBroadcastQuotaUpdateEvent = {
+          kind: 'quota_update',
+          snapshot: event.snapshot,
+          driverId: tracked.driverId,
+          displayName:
+            driver?.displayName ??
+            event.snapshot.displayName ??
+            tracked.driverName ??
+            tracked.driverId,
+          fetchedAt: ts,
+          ...(cache.tier ? { tier: cache.tier } : {}),
+        }
+        this.appendTrackedEvent(tracked, enrichedEvent, ts)
+        this.scheduleSessionFlush(sessionKey)
+        return
       }
       case 'ineligible_detected': {
         const cache = this.ensureCache(tracked.driverId)
@@ -3863,12 +4104,32 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     commandOverride?: string,
   ): Promise<QuotaProbeResult> {
     if (!driver.quotaProbeCommand || !driver.parseQuotaProbeOutput) {
-      return { kind: 'unavailable', reason: 'No CLI quota probe configured' }
+      return {
+        kind: 'unavailable',
+        reason: 'No CLI quota probe configured',
+        errorCode: 'UNSUPPORTED',
+      }
     }
     const [baseCmd, ...restArgs] = driver.quotaProbeCommand
     const cmd = commandOverride?.trim() || baseCmd || driver.command
     const env = await this.getRuntimeEnv()
     const res = await this.execCommand(cmd, restArgs, DEFAULT_PROBE_TIMEOUT_MS, env)
+    if (!res.ok) {
+      if (res.code === 'ENOENT') {
+        return {
+          kind: 'unavailable',
+          reason: `Command not found: ${cmd}`,
+          errorCode: 'CLI_NOT_FOUND',
+        }
+      }
+      if (res.code === 'ETIMEDOUT') {
+        return {
+          kind: 'unavailable',
+          reason: `Quota probe timed out for ${cmd}`,
+          errorCode: 'PROBE_TIMEOUT',
+        }
+      }
+    }
     return driver.parseQuotaProbeOutput(res.stdout, res.stderr, this.now())
   }
 

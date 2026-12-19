@@ -60,6 +60,8 @@ const CHANNELS: MetisIpcChannels = {
     commandsExecute: "metis:commands:execute",
 
     runtimeEngines: "metis:runtime:engines",
+    runtimeQuotas: "metis:runtime:quotas",
+    runtimeQuotaRefresh: "metis:runtime:quotaRefresh",
     runtimeSessionEvents: "metis:runtime:sessionEvents",
 
     chatHistory: "metis:chat:history",
@@ -230,6 +232,8 @@ const api: MetisDesktopBridge = {
     },
     runtime: {
         engines: (req) => call(CHANNELS.runtimeEngines, req),
+        quotas: (req) => call(CHANNELS.runtimeQuotas, req),
+        quotaRefresh: (req) => call(CHANNELS.runtimeQuotaRefresh, req),
         sessionEvents: (req) => call(CHANNELS.runtimeSessionEvents, req),
     },
     chat: {

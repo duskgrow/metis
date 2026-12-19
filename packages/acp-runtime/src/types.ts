@@ -172,15 +172,28 @@ export interface AcpUsageSnapshot {
 
 /** Aligned with ACP Quotas & Limits RFD (2026-12-07). */
 export type QuotaPoolState = 'available' | 'exhausted' | 'unavailable'
-export type QuotaMeterStatus = 'ok' | 'warning' | 'exceeded'
+export type QuotaMeterStatus = 'ok' | 'warning' | 'exceeded' | 'unavailable'
+export type QuotaErrorCode =
+  | 'AUTH_REQUIRED'
+  | 'INELIGIBLE'
+  | 'CLI_NOT_FOUND'
+  | 'PROBE_TIMEOUT'
+  | 'PARSE_FAILED'
+  | 'RATE_LIMITED'
+  | 'UNSUPPORTED'
+  | 'UNKNOWN'
 
 export interface QuotaMeter {
   readonly meterId: string
   readonly label?: string
   readonly usedPercent?: number
+  readonly remainingPercent?: number
   readonly used?: number
   readonly limit?: number
   readonly remaining?: number
+  readonly usedAmount?: number
+  readonly limitAmount?: number
+  readonly remainingAmount?: number
   readonly unit?: string
   readonly window?: string
   readonly resetsAt?: string
@@ -192,7 +205,9 @@ export interface QuotaPool {
   readonly label?: string
   readonly description?: string
   readonly url?: string
-  readonly state?: QuotaPoolState
+  readonly informational?: boolean
+  readonly state: QuotaPoolState
+  readonly models?: readonly string[]
   readonly meters: readonly QuotaMeter[]
 }
 
@@ -200,6 +215,8 @@ export interface QuotaSnapshot {
   readonly source: 'acp_protocol' | 'cli_probe' | 'local_estimate'
   readonly capturedAtMs: number
   readonly pools: readonly QuotaPool[]
+  readonly displayName?: string
+  readonly errorCode?: QuotaErrorCode
 }
 
 export interface AcpTurnTelemetry {
@@ -338,9 +355,9 @@ export interface AcpEngineDriver {
 
 export type QuotaProbeResult =
   | { readonly kind: 'ok'; readonly snapshot: QuotaSnapshot }
-  | { readonly kind: 'ineligible'; readonly reason: string; readonly verificationUrl?: string }
-  | { readonly kind: 'auth_required'; readonly reason: string }
-  | { readonly kind: 'unavailable'; readonly reason: string }
+  | { readonly kind: 'ineligible'; readonly reason: string; readonly verificationUrl?: string; readonly errorCode?: QuotaErrorCode }
+  | { readonly kind: 'auth_required'; readonly reason: string; readonly errorCode?: QuotaErrorCode }
+  | { readonly kind: 'unavailable'; readonly reason: string; readonly errorCode?: QuotaErrorCode }
 
 export interface AcpEngineProbeReport {
   readonly driverId: string

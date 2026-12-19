@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./quota-selectors": {
+      "types": "./dist/quota-selectors.d.ts",
+      "default": "./dist/quota-selectors.js"
     }
   },
   "scripts": {

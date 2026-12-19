@@ -6,6 +6,7 @@ import type {
   HostSessionState,
   MetisPermissionRequestOption,
   MetisSessionEvent,
+  ProviderQuotaSnapshot,
   SlashCommandDescriptor,
 } from '@metis/protocol'
 import type { MetisRuntimeClient } from './runtime-client.js'
@@ -196,6 +197,9 @@ export function createSessionEventFeed(
   function batchDedupKey(event: MetisSessionEvent): string {
     if (event.kind === 'tool_call') {
       return `${event.seq}:tool_call:${event.callId}`
+    }
+    if (event.kind === 'quota_update') {
+      return `${event.seq}:quota_update:${event.quota.sourceKey}`
     }
     return `${event.seq}:${event.kind}`
   }
@@ -425,6 +429,7 @@ export interface MetisSessionSnapshot {
   readonly commandReceipts: readonly MetisSessionCommandReceipt[]
   readonly notices: readonly MetisSessionNotice[]
   readonly usage?: MetisSessionUsage
+  readonly latestQuota?: ProviderQuotaSnapshot
   readonly lastStopReason?: string
   readonly lastError?: string
 }
@@ -843,6 +848,14 @@ function applySingleSessionEvent(
         ...snapshot,
         ...basePatch,
         notices: [...snapshot.notices, notice],
+      }
+    }
+
+    case 'quota_update': {
+      return {
+        ...snapshot,
+        ...basePatch,
+        latestQuota: event.quota,
       }
     }
   }

@@ -1,5 +1,10 @@
 import type {
+  HostQuotaRefreshRequest,
+  HostQuotasResponse,
   HostRuntimeEngineDescriptor,
+  ProviderQuotaSnapshot,
+  QuotaMeter,
+  QuotaPool,
   SlashCommandDescriptor,
   SlashCommandExecuteResult,
   SlashCommandListResponse,
@@ -62,7 +67,12 @@ import type {
 } from "./types-workspace";
 
 export type {
+  HostQuotaRefreshRequest,
+  HostQuotasResponse,
   HostRuntimeEngineDescriptor,
+  ProviderQuotaSnapshot,
+  QuotaMeter,
+  QuotaPool,
   SlashCommandDescriptor,
   SlashCommandExecuteResult,
   SlashCommandListResponse,
@@ -311,6 +321,8 @@ export interface DesktopSnapshot {
   modelCatalogByNode: Record<string, ModelCatalogEntry[]>;
   providersByNode: Record<string, ConfigurableProviderInfo[]>;
   mcpServersByNode: Record<string, McpServerSummary[]>;
+  externalEnginesByNode: Record<string, ExternalEngineInfo[]>;
+  quotaByNodeSource: Record<string, ProviderQuotaSnapshot>;
   activeProvider?: string;
   commandsBySessionKey?: Record<string, readonly SlashCommandDescriptor[]>;
   runtimeEnginesByNode?: Record<
@@ -567,6 +579,11 @@ export interface RendererBridge {
     quotas: Readonly<Record<string, ExternalQuotaSnapshot | null>>;
     error?: string;
   }>;
+  refreshQuota(
+    nodeId: string,
+    sourceKey?: string,
+    mode?: "manual" | "auto",
+  ): Promise<void>;
   updateSettingsNamespace(
     nodeId: string,
     namespace: string,

@@ -5,7 +5,17 @@ import {
 import type { MetisNodeHandle } from "@metis/dsh-adapter";
 import {
   parseHostPermissionMode,
+  parseQuotaErrorCode,
+  parseQuotaMeterStatus,
+  parseQuotaPoolState,
+  parseQuotaSnapshotStatus,
+  parseQuotaSourceKind,
   type HostPermissionMode,
+  type HostQuotasResponse,
+  type ProviderQuotaSnapshot,
+  type QuotaMeter,
+  type QuotaPool,
+  type QuotaSnapshotStatus,
 } from "@metis/protocol";
 import type {
   IpcResult,
@@ -82,6 +92,270 @@ function isRuntimeRouteNotFound(error: unknown): boolean {
   const parsed = parseHttpErrorPayload(error.message);
   if (parsed.status !== 404) return false;
   return parsed.code === undefined || parsed.code === "NOT_FOUND";
+}
+
+function clampQuotaPercent(value: number): number {
+  return Math.round(Math.max(0, Math.min(100, value)) * 100) / 100;
+}
+
+function safeHttpsUrl(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const raw = value.trim();
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeLegacyQuotaMeter(raw: unknown): QuotaMeter | undefined {
+  if (!isRecord(raw)) return undefined;
+  const meterId = strTrim(raw, "meterId") ?? strTrim(raw, "id");
+  if (!meterId) return undefined;
+
+  const label = strTrim(raw, "label");
+  const window = strTrim(raw, "window");
+  const rawUsedPct = finiteNum(raw, "usedPercent");
+  const rawRemainingPct = finiteNum(raw, "remainingPercent");
+  const usedPercent =
+    rawUsedPct !== undefined
+      ? clampQuotaPercent(rawUsedPct)
+      : rawRemainingPct !== undefined
+        ? clampQuotaPercent(100 - rawRemainingPct)
+        : undefined;
+  const remainingPercent =
+    rawRemainingPct !== undefined
+      ? clampQuotaPercent(rawRemainingPct)
+      : rawUsedPct !== undefined
+        ? clampQuotaPercent(100 - rawUsedPct)
+        : undefined;
+  const usedAmount = finiteNum(raw, "usedAmount") ?? finiteNum(raw, "used");
+  const limitAmount = finiteNum(raw, "limitAmount") ?? finiteNum(raw, "limit");
+  const remainingAmount =
+    finiteNum(raw, "remainingAmount") ?? finiteNum(raw, "remaining");
+  const unit = strTrim(raw, "unit");
+  const resetsAt = strTrim(raw, "resetsAt");
+  const status = parseQuotaMeterStatus(raw.status);
+
+  return {
+    meterId,
+    ...(label ? { label } : {}),
+    ...(window ? { window } : {}),
+    ...(usedPercent !== undefined ? { usedPercent } : {}),
+    ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+    ...(usedAmount !== undefined ? { usedAmount } : {}),
+    ...(limitAmount !== undefined ? { limitAmount } : {}),
+    ...(remainingAmount !== undefined ? { remainingAmount } : {}),
+    ...(unit ? { unit } : {}),
+    ...(resetsAt ? { resetsAt } : {}),
+    ...(status ? { status } : {}),
+  };
+}
+
+function normalizeLegacyQuotaPool(raw: unknown): QuotaPool | undefined {
+  if (!isRecord(raw)) return undefined;
+  const poolId = strTrim(raw, "poolId") ?? strTrim(raw, "id");
+  if (!poolId) return undefined;
+
+  const label = strTrim(raw, "label");
+  const description = strTrim(raw, "description");
+  const url = safeHttpsUrl(raw.url);
+  const informational = raw.informational === true ? true : undefined;
+  const models = Array.isArray(raw.models)
+    ? raw.models
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim())
+        .filter(Boolean)
+    : undefined;
+  const meters = Array.isArray(raw.meters)
+    ? raw.meters
+        .map((m) => normalizeLegacyQuotaMeter(m))
+        .filter((m): m is QuotaMeter => m !== undefined)
+    : [];
+  const state =
+    parseQuotaPoolState(raw.state) ??
+    (informational || meters.length === 0
+      ? "unavailable"
+      : meters.some((m) => m.status === "exceeded")
+        ? "exhausted"
+        : meters.every((m) => m.status === "unavailable")
+          ? "unavailable"
+          : "available");
+
+  return {
+    poolId,
+    ...(label ? { label } : {}),
+    ...(description ? { description } : {}),
+    ...(url ? { url } : {}),
+    ...(informational ? { informational } : {}),
+    state,
+    ...(models && models.length > 0 ? { models } : {}),
+    meters,
+  };
+}
+
+function convertLegacyAcpQuotaSnapshot(
+  driverId: string,
+  rawQuota: Record<string, unknown> | null,
+  engine?: Record<string, unknown>,
+): ProviderQuotaSnapshot | undefined {
+  if (!rawQuota && !engine) return undefined;
+  const pools: QuotaPool[] =
+    rawQuota && Array.isArray(rawQuota.pools)
+      ? rawQuota.pools
+          .map((pool) => normalizeLegacyQuotaPool(pool))
+          .filter((pool): pool is QuotaPool => pool !== undefined)
+      : [];
+
+  const engineStatus = engine ? strTrim(engine, "status") : undefined;
+  const rawStatus = rawQuota ? parseQuotaSnapshotStatus(rawQuota.status) : undefined;
+  const status: QuotaSnapshotStatus =
+    rawStatus ??
+    (engineStatus === "auth_required"
+      ? "auth_required"
+      : engineStatus === "ineligible"
+        ? "ineligible"
+        : rawQuota
+          ? "ok"
+          : "unavailable");
+
+  const capturedAtMs = rawQuota ? finiteNum(rawQuota, "capturedAtMs") : undefined;
+  const fetchedAt =
+    (rawQuota ? finiteNum(rawQuota, "fetchedAt") : undefined) ??
+    capturedAtMs ??
+    Date.now();
+  const displayName =
+    (engine ? strTrim(engine, "displayName") : undefined) ??
+    (rawQuota ? strTrim(rawQuota, "displayName") : undefined) ??
+    driverId;
+  const source =
+    (rawQuota ? parseQuotaSourceKind(rawQuota.source) : undefined) ??
+    "cli_probe";
+
+  const rawTier =
+    (engine && isRecord(engine.tier) ? engine.tier : undefined) ??
+    (rawQuota && isRecord(rawQuota.tier) ? rawQuota.tier : undefined);
+  const tierId = rawTier ? strTrim(rawTier, "id") : undefined;
+  const tierName = rawTier ? strTrim(rawTier, "name") : undefined;
+  const tierUpgrade = rawTier ? safeHttpsUrl(rawTier.upgradeUri) : undefined;
+  const tier =
+    tierId && tierName
+      ? { id: tierId, name: tierName, ...(tierUpgrade ? { upgradeUri: tierUpgrade } : {}) }
+      : undefined;
+
+  const errorCode =
+    status !== "ok"
+      ? (rawQuota ? parseQuotaErrorCode(rawQuota.errorCode) : undefined) ??
+        (status === "auth_required"
+          ? "AUTH_REQUIRED"
+          : status === "ineligible"
+            ? "INELIGIBLE"
+            : undefined)
+      : undefined;
+  const errorMessage =
+    status !== "ok"
+      ? (rawQuota ? strTrim(rawQuota, "errorMessage") : undefined) ??
+        (engine ? strTrim(engine, "reason") : undefined)
+      : undefined;
+  const verificationUrl =
+    status !== "ok"
+      ? (rawQuota ? safeHttpsUrl(rawQuota.verificationUrl) : undefined) ??
+        (engine ? safeHttpsUrl(engine.verificationUrl) : undefined)
+      : undefined;
+
+  return {
+    sourceKey: `acp:${driverId}`,
+    engineId: driverId,
+    displayName,
+    source,
+    status,
+    fetchedAt,
+    ...(capturedAtMs !== undefined ? { capturedAtMs } : {}),
+    pools,
+    ...(tier ? { tier } : {}),
+    ...(errorCode ? { errorCode } : {}),
+    ...(errorMessage ? { errorMessage } : {}),
+    ...(verificationUrl ? { verificationUrl } : {}),
+  };
+}
+
+function legacyAcpEnginesToQuotasResponse(raw: unknown): HostQuotasResponse {
+  if (!isRecord(raw) || !Array.isArray(raw.engines)) {
+    return { quotas: [], revision: 0 };
+  }
+  const quotas: ProviderQuotaSnapshot[] = [];
+  for (const item of raw.engines) {
+    if (!isRecord(item)) continue;
+    const driverId = strTrim(item, "id");
+    if (!driverId) continue;
+    if (isRecord(item.quota)) {
+      const snap = convertLegacyAcpQuotaSnapshot(driverId, item.quota, item);
+      if (snap) quotas.push(snap);
+    } else if (
+      item.enabled === true &&
+      (item.status === "auth_required" || item.status === "ineligible")
+    ) {
+      const snap = convertLegacyAcpQuotaSnapshot(driverId, null, item);
+      if (snap) quotas.push(snap);
+    }
+  }
+  return { quotas, revision: 0 };
+}
+
+function legacyAcpQuotaRefreshToResponse(raw: unknown): HostQuotasResponse {
+  if (!isRecord(raw)) {
+    return { quotas: [], revision: 0 };
+  }
+  const engineById = new Map<string, Record<string, unknown>>();
+  if (Array.isArray(raw.engines)) {
+    for (const item of raw.engines) {
+      if (!isRecord(item)) continue;
+      const id = strTrim(item, "id");
+      if (id) engineById.set(id, item);
+    }
+  }
+  const quotas: ProviderQuotaSnapshot[] = [];
+  const seen = new Set<string>();
+  if (isRecord(raw.quotas)) {
+    for (const [driverId, val] of Object.entries(raw.quotas)) {
+      const id = driverId.trim();
+      if (!id) continue;
+      const engine = engineById.get(id);
+      if (isRecord(val)) {
+        const snap = convertLegacyAcpQuotaSnapshot(id, val, engine);
+        if (snap) {
+          quotas.push(snap);
+          seen.add(id);
+        }
+      } else if (
+        engine &&
+        (engine.status === "auth_required" || engine.status === "ineligible")
+      ) {
+        const snap = convertLegacyAcpQuotaSnapshot(id, null, engine);
+        if (snap) {
+          quotas.push(snap);
+          seen.add(id);
+        }
+      }
+    }
+  }
+  for (const [id, engine] of engineById) {
+    if (seen.has(id)) continue;
+    if (isRecord(engine.quota)) {
+      const snap = convertLegacyAcpQuotaSnapshot(id, engine.quota, engine);
+      if (snap) quotas.push(snap);
+    } else if (
+      engine.enabled === true &&
+      (engine.status === "auth_required" || engine.status === "ineligible")
+    ) {
+      const snap = convertLegacyAcpQuotaSnapshot(id, null, engine);
+      if (snap) quotas.push(snap);
+    }
+  }
+  const revision = parseIntOpt(raw.quotaRevision) ?? 0;
+  return { quotas, revision };
 }
 
 async function setAcpPermissionMode(
@@ -222,8 +496,15 @@ async function dispatchAcp(
       );
     case "acp:quota": {
       const driverId = strTrim(p, "driverId");
-      const qs = driverId ? `?driverId=${encodeURIComponent(driverId)}` : "";
-      return ok(await handle.fetchJson(`/api/metis/acp/quota${qs}`));
+      const mode =
+        p.mode === "manual" || p.mode === "auto" ? p.mode : undefined;
+      const q = new URLSearchParams();
+      if (driverId) q.set("driverId", driverId);
+      if (mode) q.set("mode", mode);
+      const qs = q.toString();
+      return ok(
+        await handle.fetchJson(`/api/metis/acp/quota${qs ? `?${qs}` : ""}`),
+      );
     }
     case "acp:sessionsList":
       return ok(await handle.fetchJson("/api/metis/acp/sessions"));
@@ -1158,6 +1439,67 @@ export async function dispatchNodeRpc(
           const runtimeClient = createHandleRuntimeClient(handle);
           return ok(await runtimeClient.listEngines());
         } catch (error) {
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:quotas": {
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(await runtimeClient.getQuotas());
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            try {
+              const legacy = await handle.fetchJson("/api/metis/acp/engines");
+              return ok(legacyAcpEnginesToQuotasResponse(legacy));
+            } catch (legacyError) {
+              if (isRuntimeRouteNotFound(legacyError)) {
+                return ok({ quotas: [], revision: 0 });
+              }
+              return toAcpHttpError(legacyError);
+            }
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:quotaRefresh": {
+        const sourceKey = strTrim(p, "sourceKey");
+        const mode =
+          p.mode === "manual" || p.mode === "auto" ? p.mode : undefined;
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.refreshQuotas({
+              ...(sourceKey ? { sourceKey } : {}),
+              ...(mode ? { mode } : {}),
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            if (sourceKey && !sourceKey.startsWith("acp:")) {
+              return ok({ quotas: [], revision: 0 });
+            }
+            const driverId = sourceKey
+              ? sourceKey.slice("acp:".length).trim()
+              : undefined;
+            if (sourceKey && !driverId) {
+              return ok({ quotas: [], revision: 0 });
+            }
+            try {
+              const q = new URLSearchParams();
+              if (driverId) q.set("driverId", driverId);
+              if (mode) q.set("mode", mode);
+              const qs = q.toString();
+              const legacy = await handle.fetchJson(
+                `/api/metis/acp/quota${qs ? `?${qs}` : ""}`,
+              );
+              return ok(legacyAcpQuotaRefreshToResponse(legacy));
+            } catch (legacyError) {
+              if (isRuntimeRouteNotFound(legacyError)) {
+                return ok({ quotas: [], revision: 0 });
+              }
+              return toAcpHttpError(legacyError);
+            }
+          }
           return toAcpHttpError(error);
         }
       }

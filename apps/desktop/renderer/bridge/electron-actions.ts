@@ -565,6 +565,7 @@ export type ElectronExtraActions = Pick<
   | "saveCustomExternalEngine"
   | "deleteCustomExternalEngine"
   | "refreshExternalQuota"
+  | "refreshQuota"
   | "updateSettingsNamespace"
   | "updateHubConfig"
   | "setZoomFactor"

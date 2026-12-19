@@ -239,6 +239,126 @@ export function normalizeSlashCommands(raw: unknown): AcpSlashCommand[] {
   return out
 }
 
+function clampQuotaPercent(value: number): number {
+  return Math.round(Math.max(0, Math.min(100, value)) * 10) / 10
+}
+
+/**
+ * Compute canonical meter threshold status using the unified Metis rule:
+ * - disabled or no numeric values => `'unavailable'` (never 0% / exhausted)
+ * - remaining === 0 (or usedPercent >= 100) => `'exceeded'`
+ * - remaining <= 20% (or remainingAmount / limitAmount <= 0.2) => `'warning'`
+ * - otherwise => `'ok'`
+ */
+export function computeQuotaMeterStatus(params: {
+  readonly remainingPercent?: number
+  readonly usedPercent?: number
+  readonly remainingAmount?: number
+  readonly limitAmount?: number
+  readonly usedAmount?: number
+  readonly disabled?: boolean
+}): QuotaMeterStatus {
+  if (params.disabled === true) return 'unavailable'
+
+  let remPct = params.remainingPercent
+  if (remPct === undefined && params.usedPercent !== undefined) {
+    remPct = clampQuotaPercent(100 - params.usedPercent)
+  }
+  if (remPct !== undefined) {
+    if (remPct <= 0 || (params.usedPercent !== undefined && params.usedPercent >= 100)) {
+      return 'exceeded'
+    }
+    if (remPct <= 20) {
+      return 'warning'
+    }
+    return 'ok'
+  }
+
+  if (params.remainingAmount !== undefined) {
+    if (params.remainingAmount <= 0) return 'exceeded'
+    if (params.limitAmount !== undefined && params.limitAmount > 0) {
+      if (params.remainingAmount / params.limitAmount <= 0.2) return 'warning'
+    }
+    return 'ok'
+  }
+
+  if (
+    params.usedAmount !== undefined &&
+    params.limitAmount !== undefined &&
+    params.limitAmount > 0
+  ) {
+    const remaining = Math.max(0, params.limitAmount - params.usedAmount)
+    if (remaining <= 0) return 'exceeded'
+    if (remaining / params.limitAmount <= 0.2) return 'warning'
+    return 'ok'
+  }
+
+  return 'unavailable'
+}
+
+/**
+ * Derive aggregate pool state from its meters and informational flag:
+ * - informational or empty or all meters unavailable => `'unavailable'`
+ * - any valid meter exceeded => `'exhausted'`
+ * - otherwise => `'available'`
+ */
+export function computeQuotaPoolState(
+  meters: readonly QuotaMeter[],
+  informational?: boolean,
+): QuotaPoolState {
+  if (informational === true || meters.length === 0) return 'unavailable'
+  if (meters.some((m) => m.status === 'exceeded')) return 'exhausted'
+  if (meters.every((m) => m.status === 'unavailable')) return 'unavailable'
+  return 'available'
+}
+
+const MODELS_IN_GROUP_RE = /(?:models\s+(?:within|in)\s+this\s+group|included\s+models)\s*:\s*([^\n]+)/i
+
+/**
+ * Extract model names/IDs associated with a quota pool from structured fields
+ * (`models`, `model_ids`, `modelIds`) and/or description text (`Models within this group: ...`).
+ */
+export function extractModelsFromQuotaGroup(
+  group: Record<string, unknown>,
+  description?: string,
+): string[] | undefined {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const add = (candidate: string | undefined): void => {
+    if (!candidate) return
+    const cleaned = candidate.replace(/\.+$/, '').trim()
+    if (!cleaned) return
+    const key = cleaned.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(cleaned)
+  }
+
+  for (const field of [group.models, group.model_ids, group.modelIds]) {
+    if (!Array.isArray(field)) continue
+    for (const item of field) {
+      if (typeof item === 'string') {
+        add(item)
+      } else if (isRec(item)) {
+        add(str(item.id) ?? str(item.model_id) ?? str(item.modelId) ?? str(item.name))
+      }
+    }
+  }
+
+  const desc = description ?? str(group.description)
+  if (desc) {
+    const match = MODELS_IN_GROUP_RE.exec(desc)
+    if (match?.[1]) {
+      const parts = match[1].split(/[,;·]|\s+and\s+/i)
+      for (const part of parts) {
+        add(part)
+      }
+    }
+  }
+
+  return out.length > 0 ? out : undefined
+}
+
 export function normalizeQuotaSnapshot(
   raw: unknown,
   source: QuotaSnapshot['source'],
@@ -252,48 +372,125 @@ export function normalizeQuotaSnapshot(
     if (!isRec(p)) continue
     const poolId = str(p.poolId) ?? str(p.id)
     if (!poolId) continue
+    const description = str(p.description)
+    const informational = p.informational === true ? true : undefined
+    const models = extractModelsFromQuotaGroup(p, description)
     const rawState = str(p.state)
-    const state: QuotaPoolState | undefined =
+    const explicitState: QuotaPoolState | undefined =
       rawState === 'available' || rawState === 'exhausted' || rawState === 'unavailable'
         ? rawState
         : rawState
           ? 'unavailable'
           : undefined
-    const rawMeters = Array.isArray(p.meters) ? p.meters : []
+    const rawMeters = Array.isArray(p.meters) ? p.meters : Array.isArray(p.buckets) ? p.buckets : []
     const meters: QuotaMeter[] = []
     for (const m of rawMeters) {
       if (!isRec(m)) continue
       const meterId = str(m.meterId) ?? str(m.id)
       if (!meterId) continue
+
+      const disabled = m.disabled === true
+      const remFrac = num(m.remaining_fraction) ?? num(m.remainingFraction)
+      const rawRemPct = num(m.remainingPercent) ?? num(m.remaining_percent)
+      const rawUsedPct = num(m.usedPercent) ?? num(m.used_percent)
+
+      let remainingPercent: number | undefined
+      let usedPercent: number | undefined
+      if (remFrac !== undefined) {
+        remainingPercent = clampQuotaPercent(remFrac * 100)
+        usedPercent = clampQuotaPercent((1 - remFrac) * 100)
+      } else if (rawRemPct !== undefined && rawUsedPct !== undefined) {
+        remainingPercent = clampQuotaPercent(rawRemPct)
+        usedPercent = clampQuotaPercent(rawUsedPct)
+      } else if (rawRemPct !== undefined) {
+        remainingPercent = clampQuotaPercent(rawRemPct)
+        usedPercent = clampQuotaPercent(100 - remainingPercent)
+      } else if (rawUsedPct !== undefined) {
+        usedPercent = clampQuotaPercent(rawUsedPct)
+        remainingPercent = clampQuotaPercent(100 - usedPercent)
+      }
+
+      const limitAmount = num(m.limitAmount) ?? num(m.limit_amount) ?? num(m.limit)
+      let usedAmount = num(m.usedAmount) ?? num(m.used_amount) ?? num(m.used)
+      let remainingAmount = num(m.remainingAmount) ?? num(m.remaining_amount) ?? num(m.remaining)
+      if (limitAmount !== undefined && limitAmount > 0) {
+        if (usedAmount === undefined && remainingAmount !== undefined) {
+          usedAmount = Math.max(0, limitAmount - remainingAmount)
+        } else if (remainingAmount === undefined && usedAmount !== undefined) {
+          remainingAmount = Math.max(0, limitAmount - usedAmount)
+        }
+      }
+
       const rawStatus = str(m.status)
-      const status: QuotaMeterStatus | undefined =
-        rawStatus === 'ok' || rawStatus === 'warning' || rawStatus === 'exceeded'
+      const explicitStatus: QuotaMeterStatus | undefined =
+        rawStatus === 'ok' ||
+        rawStatus === 'warning' ||
+        rawStatus === 'exceeded' ||
+        rawStatus === 'unavailable'
           ? rawStatus
           : undefined
+
+      const hasNumeric =
+        remainingPercent !== undefined ||
+        usedPercent !== undefined ||
+        remainingAmount !== undefined ||
+        (usedAmount !== undefined && limitAmount !== undefined && limitAmount > 0)
+
+      const status: QuotaMeterStatus =
+        disabled || explicitStatus === 'unavailable'
+          ? 'unavailable'
+          : hasNumeric
+            ? computeQuotaMeterStatus({
+                remainingPercent,
+                usedPercent,
+                remainingAmount,
+                limitAmount,
+                usedAmount,
+                disabled,
+              })
+            : (explicitStatus ?? 'unavailable')
+
+      const resetsAt = str(m.resetsAt) ?? str(m.reset_time) ?? str(m.resetTime)
       meters.push({
         meterId,
         ...(str(m.label) ? { label: str(m.label) } : {}),
-        ...(num(m.usedPercent) !== undefined ? { usedPercent: num(m.usedPercent) } : {}),
-        ...(num(m.used) !== undefined ? { used: num(m.used) } : {}),
-        ...(num(m.limit) !== undefined ? { limit: num(m.limit) } : {}),
-        ...(num(m.remaining) !== undefined ? { remaining: num(m.remaining) } : {}),
+        ...(usedPercent !== undefined ? { usedPercent } : {}),
+        ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+        ...(usedAmount !== undefined ? { used: usedAmount, usedAmount } : {}),
+        ...(limitAmount !== undefined ? { limit: limitAmount, limitAmount } : {}),
+        ...(remainingAmount !== undefined ? { remaining: remainingAmount, remainingAmount } : {}),
         ...(str(m.unit) ? { unit: str(m.unit) } : {}),
         ...(str(m.window) ? { window: str(m.window) } : {}),
-        ...(str(m.resetsAt) ? { resetsAt: str(m.resetsAt) } : {}),
-        ...(status ? { status } : {}),
+        ...(resetsAt ? { resetsAt } : {}),
+        status,
       })
     }
+
+    const derivedState = computeQuotaPoolState(meters, informational)
+    const state: QuotaPoolState =
+      explicitState === 'unavailable' || explicitState === 'exhausted'
+        ? explicitState
+        : derivedState
+
     pools.push({
       poolId,
       ...(str(p.label) ? { label: str(p.label) } : {}),
-      ...(str(p.description) ? { description: str(p.description) } : {}),
+      ...(description ? { description } : {}),
       ...(str(p.url) ? { url: str(p.url) } : {}),
-      ...(state ? { state } : {}),
+      ...(informational ? { informational: true } : {}),
+      state,
+      ...(models ? { models } : {}),
       meters,
     })
   }
 
-  return { source, capturedAtMs: nowMs, pools }
+  const displayName = str(rec.displayName)
+  return {
+    source,
+    capturedAtMs: nowMs,
+    pools,
+    ...(displayName ? { displayName } : {}),
+  }
 }
 
 function extractTextFromContent(content: unknown): string {

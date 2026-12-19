@@ -38,6 +38,10 @@ import {
   sameWorkspacePath,
   workspaceGitKey,
 } from "./path-utils";
+import {
+  convertExternalEngineToProviderQuota,
+  replaceNodeQuotas,
+} from "./quota-store";
 import { propagateArchivedToDescendants } from "./session-tree";
 import type {
   DesktopSnapshot,
@@ -64,6 +68,8 @@ export function buildInitialLiveSnapshot(): DesktopSnapshot {
     modelCatalogByNode: {},
     providersByNode: {},
     mcpServersByNode: {},
+    externalEnginesByNode: {},
+    quotaByNodeSource: {},
     activeProvider: undefined,
     commandsBySessionKey: {},
     runtimeEnginesByNode: {},
@@ -454,14 +460,14 @@ export async function hydrateNodeModelsAndSettings(
   state: DesktopSnapshot,
   nodeId: string,
 ): Promise<void> {
-  const [modelsRes, cfgProvRes, settingsRes, acpEnginesRes] = await Promise.all(
-    [
+  const [modelsRes, cfgProvRes, settingsRes, acpEnginesRes, runtimeQuotasRes] =
+    await Promise.all([
       safeInvoke(() => api.models?.list({ nodeId })),
       safeInvoke(() => api.models?.listConfigurable({ nodeId })),
       safeInvoke(() => api.settings?.describe({ nodeId })),
       safeInvoke(() => api.acp?.enginesList({ nodeId, probe: false })),
-    ],
-  );
+      safeInvoke(() => api.runtime?.quotas?.({ nodeId })),
+    ]);
   const routableProviders = new Set<string>();
   let failuresByProvider: Record<string, string> = {};
   const acpData =
@@ -473,6 +479,25 @@ export async function hydrateNodeModelsAndSettings(
   const acpEngines = Array.isArray(acpData?.engines)
     ? (acpData.engines as ExternalEngineInfo[])
     : [];
+  if (acpEnginesRes?.ok && Array.isArray(acpData?.engines)) {
+    if (!state.externalEnginesByNode) state.externalEnginesByNode = {};
+    state.externalEnginesByNode[nodeId] = acpEngines;
+  }
+  if (
+    runtimeQuotasRes?.ok &&
+    Array.isArray(runtimeQuotasRes.data?.quotas)
+  ) {
+    replaceNodeQuotas(state, nodeId, runtimeQuotasRes.data.quotas, {
+      pruneMissing: true,
+    });
+  } else if (acpEngines.length > 0) {
+    const derived = acpEngines
+      .map((engine) => convertExternalEngineToProviderQuota(engine))
+      .filter((q): q is NonNullable<typeof q> => q !== undefined);
+    if (derived.length > 0) {
+      replaceNodeQuotas(state, nodeId, derived, { pruneMissing: false });
+    }
+  }
   const externalModelEntries = buildExternalModelEntries(acpEngines);
 
   if (modelsRes?.ok && modelsRes.data !== undefined) {

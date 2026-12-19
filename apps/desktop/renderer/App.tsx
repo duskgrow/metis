@@ -1460,6 +1460,7 @@ function DesktopWorkspace({
           mcpServers={
             activeNodeId ? snapshot.mcpServersByNode[activeNodeId] : undefined
           }
+          quotaByNodeSource={snapshot.quotaByNodeSource}
           zoomFactor={snapshot.zoomFactor}
           theme={theme}
           themePreference={snapshot.themePreference}
@@ -1472,6 +1473,9 @@ function DesktopWorkspace({
           onToggleTheme={toggleTheme}
           onSelectThemePreference={applyThemePref}
           onOpenShortcuts={openShortcuts}
+          onRefreshQuota={(nodeId, sourceKey, mode) =>
+            void bridge.refreshQuota(nodeId, sourceKey, mode)
+          }
         />
       </div>
       <CommandPalette

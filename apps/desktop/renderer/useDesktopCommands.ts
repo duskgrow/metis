@@ -1,5 +1,6 @@
 import { useEffect, useRef, type MutableRefObject } from "react";
 import { pathBaseName, workspaceGitKey } from "./bridge/path-utils";
+import { resolveSessionQuotaSourceKey } from "./bridge/quota-store";
 import type {
   DesktopSnapshot,
   ModelCatalogEntry,
@@ -167,6 +168,7 @@ export interface DesktopCommandFlags {
   readonly hasActiveSession: boolean;
   readonly hasActiveGitSession: boolean;
   readonly isActiveWorktreeSession: boolean;
+  readonly hasActiveQuota?: boolean;
   readonly hasThemeToggle: boolean;
 }
 
@@ -178,6 +180,7 @@ export function createDesktopCommands(
     hasActiveSession,
     hasActiveGitSession,
     isActiveWorktreeSession,
+    hasActiveQuota = false,
     hasThemeToggle,
   } = flags;
   const toggleInspector = (focusOnlyWhenOpen: boolean) => {
@@ -718,6 +721,32 @@ export function createDesktopCommands(
         when: (ctx) => !ctx.hasOverlay,
         run: () => ref.current.openSettings("models"),
       },
+      ...(hasActiveQuota
+        ? [
+            {
+              id: "chord.quota",
+              title: "查看当前引擎配额",
+              chordLabel: "配额",
+              category: "视图" as const,
+              description: "展开或关闭底部状态栏配额详情弹层",
+              keywords: ["quota", "usage", "limit", "配额", "额度"],
+              defaultBindings: ["g q"] as readonly string[],
+              when: (ctx: { hasOverlay: boolean }) =>
+                !ctx.hasOverlay &&
+                Boolean(
+                  resolveSessionQuotaSourceKey(
+                    ref.current.activeSession,
+                    ref.current.snapshot.quotaByNodeSource,
+                  ),
+                ),
+              run: () => {
+                window.dispatchEvent(
+                  new CustomEvent("metis:quota-popover-toggle"),
+                );
+              },
+            },
+          ]
+        : []),
       ...(hasThemeToggle
         ? [
             {
@@ -841,6 +870,12 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
       !isSubagentSession &&
       (bindings.activeSession.isWorktree || activeGitStatus?.isWorktree),
   );
+  const hasActiveQuota = Boolean(
+    resolveSessionQuotaSourceKey(
+      bindings.activeSession,
+      bindings.snapshot.quotaByNodeSource,
+    ),
+  );
   const hasThemeToggle = Boolean(bindings.onToggleTheme);
 
   useEffect(() => {
@@ -848,6 +883,7 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
       hasActiveSession,
       hasActiveGitSession,
       isActiveWorktreeSession,
+      hasActiveQuota,
       hasThemeToggle,
     });
     return kb.registerCommands(cmds);
@@ -855,6 +891,7 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
     hasActiveSession,
     hasActiveGitSession,
     isActiveWorktreeSession,
+    hasActiveQuota,
     hasSubagentParent,
     hasThemeToggle,
     kb.registerCommands,

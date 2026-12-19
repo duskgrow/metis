@@ -1,3 +1,4 @@
+import { quotaNodeSourceKey, setNodeQuotaRefreshing } from './quota-store'
 import type {
   ConfigurableProviderInfo,
   DesktopSnapshot,
@@ -12,6 +13,7 @@ export type MockProviderActions = Pick<
   | 'deleteCustomProvider'
   | 'discoverProviderModels'
   | 'browseRemoteDirectory'
+  | 'refreshQuota'
 >
 
 function buildMockListing(path?: string): RemoteDirectoryListing {
@@ -100,6 +102,39 @@ export function createMockProviderActions(
     async browseRemoteDirectory(_nodeId, path) {
       const listing = buildMockListing(path)
       return { ok: true, listing, ...listing }
+    },
+    async refreshQuota(nodeId, sourceKey, _mode = 'manual') {
+      if (!nodeId || !state.quotaByNodeSource) return
+      const trimmed = sourceKey?.trim() || undefined
+      if (setNodeQuotaRefreshing(state, nodeId, trimmed, true)) {
+        emit()
+      }
+      const nowMs = Date.now()
+      if (trimmed) {
+        const key = quotaNodeSourceKey(nodeId, trimmed)
+        const existing = state.quotaByNodeSource[key]
+        if (existing) {
+          state.quotaByNodeSource[key] = {
+            ...existing,
+            fetchedAt: nowMs,
+            capturedAtMs: nowMs,
+            refreshing: false,
+          }
+        }
+      } else {
+        const prefix = `${nodeId}::`
+        for (const [key, existing] of Object.entries(state.quotaByNodeSource)) {
+          if (key.startsWith(prefix)) {
+            state.quotaByNodeSource[key] = {
+              ...existing,
+              fetchedAt: nowMs,
+              capturedAtMs: nowMs,
+              refreshing: false,
+            }
+          }
+        }
+      }
+      emit()
     },
   }
 }

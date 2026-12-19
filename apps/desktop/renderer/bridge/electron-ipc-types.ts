@@ -1,5 +1,6 @@
 import type {
   HostEnginesListResponse,
+  HostQuotasResponse,
   HostSessionEventsResponse,
   SlashCommandExecuteResult,
   SlashCommandListResponse,
@@ -321,6 +322,12 @@ export interface ElectronDesktopApi {
   };
   readonly runtime?: {
     engines(req: { nodeId: string }): RpcRes<HostEnginesListResponse>;
+    quotas?(req: { nodeId: string }): RpcRes<HostQuotasResponse>;
+    quotaRefresh?(req: {
+      nodeId: string;
+      sourceKey?: string;
+      mode?: "manual" | "auto";
+    }): RpcRes<HostQuotasResponse>;
     sessionEvents(req: {
       nodeId: string;
       sessionId: string;
@@ -456,7 +463,11 @@ export interface ElectronDesktopApi {
       command?: string;
       args?: readonly string[] | string;
     }): RpcRes;
-    quota(req: { nodeId: string; driverId?: string }): RpcRes;
+    quota(req: {
+      nodeId: string;
+      driverId?: string;
+      mode?: "manual" | "auto";
+    }): RpcRes;
     sessionsList(req: { nodeId: string }): RpcRes;
     sessionCreate(req: {
       nodeId: string;

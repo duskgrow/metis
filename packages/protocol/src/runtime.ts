@@ -13,6 +13,7 @@ export function parseHostPermissionMode(value: unknown): HostPermissionMode | un
 /** Canonical HTTP route paths for the unified Metis host runtime surface. */
 export const METIS_RUNTIME_ROUTES = {
   engines: '/api/metis/runtime/engines',
+  quotas: '/api/metis/runtime/quotas',
   commands: '/api/metis/commands',
   commandExecute: '/api/metis/commands/execute',
   sessions: '/api/metis/sessions',
@@ -306,6 +307,156 @@ export interface HostSetPermissionModeResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Provider-Neutral Quota Contract
+// ---------------------------------------------------------------------------
+
+/** Sources from which a provider quota snapshot can be obtained. */
+export const QUOTA_SOURCE_KINDS = [
+  'acp_protocol',
+  'cli_probe',
+  'provider_api',
+  'local_estimate',
+] as const
+
+export type QuotaSourceKind = (typeof QUOTA_SOURCE_KINDS)[number]
+
+/** Narrow an arbitrary value to a canonical `QuotaSourceKind`. */
+export function parseQuotaSourceKind(value: unknown): QuotaSourceKind | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return QUOTA_SOURCE_KINDS.find((kind) => kind === normalized)
+}
+
+/** High-level health/availability status of a provider quota snapshot. */
+export const QUOTA_SNAPSHOT_STATUSES = [
+  'ok',
+  'degraded',
+  'auth_required',
+  'ineligible',
+  'unavailable',
+] as const
+
+export type QuotaSnapshotStatus = (typeof QUOTA_SNAPSHOT_STATUSES)[number]
+
+/** Narrow an arbitrary value to a canonical `QuotaSnapshotStatus`. */
+export function parseQuotaSnapshotStatus(value: unknown): QuotaSnapshotStatus | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return QUOTA_SNAPSHOT_STATUSES.find((status) => status === normalized)
+}
+
+/** Aggregate availability state of a quota pool. */
+export const QUOTA_POOL_STATES = ['available', 'exhausted', 'unavailable'] as const
+
+export type QuotaPoolState = (typeof QUOTA_POOL_STATES)[number]
+
+/** Narrow an arbitrary value to a canonical `QuotaPoolState`. */
+export function parseQuotaPoolState(value: unknown): QuotaPoolState | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return QUOTA_POOL_STATES.find((state) => state === normalized)
+}
+
+/** Threshold status of a single quota meter. */
+export const QUOTA_METER_STATUSES = ['ok', 'warning', 'exceeded', 'unavailable'] as const
+
+export type QuotaMeterStatus = (typeof QUOTA_METER_STATUSES)[number]
+
+/** Narrow an arbitrary value to a canonical `QuotaMeterStatus`. */
+export function parseQuotaMeterStatus(value: unknown): QuotaMeterStatus | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return QUOTA_METER_STATUSES.find((status) => status === normalized)
+}
+
+/** Canonical error codes for quota retrieval failures. */
+export const QUOTA_ERROR_CODES = [
+  'AUTH_REQUIRED',
+  'INELIGIBLE',
+  'CLI_NOT_FOUND',
+  'PROBE_TIMEOUT',
+  'PARSE_FAILED',
+  'RATE_LIMITED',
+  'UNSUPPORTED',
+  'UNKNOWN',
+] as const
+
+export type QuotaErrorCode = (typeof QUOTA_ERROR_CODES)[number]
+
+/** Narrow an arbitrary value to a canonical `QuotaErrorCode`. */
+export function parseQuotaErrorCode(value: unknown): QuotaErrorCode | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toUpperCase()
+  return QUOTA_ERROR_CODES.find((code) => code === normalized)
+}
+
+export interface QuotaMeter {
+  readonly meterId: string
+  readonly label?: string
+  readonly window?: string
+  readonly usedPercent?: number
+  readonly remainingPercent?: number
+  readonly usedAmount?: number
+  readonly limitAmount?: number
+  readonly remainingAmount?: number
+  readonly unit?: string
+  readonly resetsAt?: string
+  readonly status?: QuotaMeterStatus
+}
+
+export interface QuotaPool {
+  readonly poolId: string
+  readonly label?: string
+  readonly description?: string
+  readonly url?: string
+  readonly informational?: boolean
+  readonly state: QuotaPoolState
+  readonly models?: readonly string[]
+  readonly meters: readonly QuotaMeter[]
+}
+
+/** Reserved optional summary for credit-backed plans (unused by default). */
+export interface QuotaCreditsSummary {
+  readonly balance?: number
+  readonly currency?: string
+  readonly unit?: string
+  readonly resetsAt?: string
+}
+
+export interface ProviderQuotaSnapshot {
+  readonly sourceKey: string
+  readonly engineId?: string
+  readonly providerId?: string
+  readonly displayName?: string
+  readonly source: QuotaSourceKind
+  readonly status: QuotaSnapshotStatus
+  readonly fetchedAt: number
+  readonly capturedAtMs?: number
+  readonly pools: readonly QuotaPool[]
+  readonly tier?: {
+    readonly id: string
+    readonly name: string
+    readonly upgradeUri?: string
+  }
+  readonly credits?: QuotaCreditsSummary
+  readonly errorCode?: QuotaErrorCode
+  readonly errorMessage?: string
+  readonly verificationUrl?: string
+  readonly refreshing?: boolean
+  readonly cooldownUntilMs?: number
+}
+
+export interface HostQuotasResponse {
+  readonly quotas: readonly ProviderQuotaSnapshot[]
+  readonly revision: number
+}
+
+export interface HostQuotaRefreshRequest {
+  readonly sourceKey?: string
+  readonly mode?: 'manual' | 'auto'
+}
+
+// ---------------------------------------------------------------------------
 // Phase 3: Unified Session Event Envelope (`MetisSessionEvent`)
 // ---------------------------------------------------------------------------
 
@@ -426,6 +577,11 @@ export interface MetisSystemNoticeEvent extends MetisSessionEventBase {
   readonly form?: string
 }
 
+export interface MetisQuotaUpdateEvent extends MetisSessionEventBase {
+  readonly kind: 'quota_update'
+  readonly quota: ProviderQuotaSnapshot
+}
+
 export type MetisSessionEvent =
   | MetisUserMessageEvent
   | MetisAssistantDeltaEvent
@@ -440,6 +596,7 @@ export type MetisSessionEvent =
   | MetisUsageEvent
   | MetisTurnCompleteEvent
   | MetisSystemNoticeEvent
+  | MetisQuotaUpdateEvent
 
 export interface HostSessionEventsQuery {
   readonly sessionId: string

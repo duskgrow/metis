@@ -9,6 +9,8 @@ import {
   type HostCreateSessionResponse,
   type HostEnginesListResponse,
   type HostPermissionMode,
+  type HostQuotaRefreshRequest,
+  type HostQuotasResponse,
   type HostRuntimeCapabilities,
   type HostRuntimeEngineDescriptor,
   type HostSessionArchiveRequest,
@@ -31,6 +33,7 @@ import {
   type HostSetPermissionModeResponse,
   type MetisPromptAttachment,
   type ParsedSlashCommand,
+  type ProviderQuotaSnapshot,
   type SlashCommandDescriptor,
   type SlashCommandExecuteRequest,
   type SlashCommandExecuteResult,
@@ -118,6 +121,9 @@ export interface HostEngineRuntime {
   ownsSession(sessionId: string): boolean
   ownsProvider(provider?: string): boolean
   listEngineDescriptors(): Promise<readonly HostRuntimeEngineDescriptor[]>
+  listCachedQuotas?(): readonly ProviderQuotaSnapshot[]
+  getQuotaRevision?(): number
+  refreshQuotas?(req?: HostQuotaRefreshRequest): Promise<HostQuotasResponse>
   listSessions(): Promise<readonly HostSessionSummary[]>
   getSessionSummary?(sessionId: string): Promise<HostSessionSummary | undefined>
   createSession(req: HostCreateSessionRequest): Promise<HostCreateSessionResponse>
@@ -420,6 +426,16 @@ export interface AcpSessionEventsResultLike {
   readonly session: AcpSessionViewLike
   readonly events: readonly AcpEventEnvelope[]
   readonly resetRequired?: boolean
+  readonly engine?: {
+    readonly id?: string
+    readonly displayName?: string
+    readonly tier?: {
+      readonly id: string
+      readonly name: string
+      readonly upgradeUri?: string
+    }
+    readonly quotaCooldownUntilMs?: number
+  }
 }
 
 export type AcpPromptBlockLike =
@@ -444,6 +460,9 @@ export interface AcpEngineServiceLike {
   getSessionSummary(sessionId: string): AcpSessionViewLike | undefined
   listSessions(): readonly AcpSessionViewLike[]
   listEngines?(options?: { readonly probe?: boolean }): Promise<readonly AcpEngineSummaryLike[]>
+  listCachedQuotas?(): readonly ProviderQuotaSnapshot[]
+  getQuotaRevision?(): number
+  refreshQuotas?(req?: HostQuotaRefreshRequest): Promise<HostQuotasResponse>
   createSession?(params: {
     readonly driverId: string
     readonly cwd: string
@@ -1811,6 +1830,34 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
       )
     },
 
+    listCachedQuotas(): readonly ProviderQuotaSnapshot[] {
+      return typeof acpService.listCachedQuotas === 'function'
+        ? acpService.listCachedQuotas()
+        : []
+    },
+
+    getQuotaRevision(): number {
+      return typeof acpService.getQuotaRevision === 'function'
+        ? acpService.getQuotaRevision()
+        : 0
+    },
+
+    async refreshQuotas(req?: HostQuotaRefreshRequest): Promise<HostQuotasResponse> {
+      if (typeof acpService.refreshQuotas === 'function') {
+        return acpService.refreshQuotas(req)
+      }
+      return {
+        quotas:
+          typeof acpService.listCachedQuotas === 'function'
+            ? acpService.listCachedQuotas()
+            : [],
+        revision:
+          typeof acpService.getQuotaRevision === 'function'
+            ? acpService.getQuotaRevision()
+            : 0,
+      }
+    },
+
     async listSessions(): Promise<readonly HostSessionSummary[]> {
       if (typeof acpService.refreshAgySubagents === 'function') {
         await acpService.refreshAgySubagents().catch(() => {})
@@ -1961,7 +2008,14 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
           : undefined
 
       const raw = acpService.getSessionEvents(query.sessionId, sinceSeq)
-      const normalized = normalizeAcpEventsToMetis(query.sessionId, raw.events)
+      const normalized = normalizeAcpEventsToMetis(query.sessionId, raw.events, undefined, {
+        driverId: raw.session.driverId,
+        displayName: raw.engine?.displayName ?? raw.session.driverName,
+        ...(raw.engine?.tier ? { tier: raw.engine.tier } : {}),
+        ...(raw.engine?.quotaCooldownUntilMs !== undefined
+          ? { cooldownUntilMs: raw.engine.quotaCooldownUntilMs }
+          : {}),
+      })
       const filtered =
         sinceSeq > 0 && !raw.resetRequired
           ? normalized.filter((ev) => ev.seq > sinceSeq)
@@ -2133,6 +2187,41 @@ export class MetisHostRuntime {
       engines.push(...chunk)
     }
     return { engines }
+  }
+
+  getQuotas(): HostQuotasResponse {
+    const quotas: ProviderQuotaSnapshot[] = []
+    let revision = 0
+    for (const runtime of this.runtimes) {
+      if (typeof runtime.listCachedQuotas === 'function') {
+        quotas.push(...runtime.listCachedQuotas())
+      }
+      if (typeof runtime.getQuotaRevision === 'function') {
+        revision += runtime.getQuotaRevision()
+      }
+    }
+    return { quotas, revision }
+  }
+
+  async refreshQuotas(req: HostQuotaRefreshRequest = {}): Promise<HostQuotasResponse> {
+    const sourceKey = optStr(req.sourceKey)
+    const targetRuntimes = sourceKey
+      ? this.runtimes.filter(
+          (runtime) =>
+            typeof runtime.refreshQuotas === 'function' && runtime.ownsProvider(sourceKey),
+        )
+      : this.runtimes.filter((runtime) => typeof runtime.refreshQuotas === 'function')
+
+    await Promise.all(
+      targetRuntimes.map((runtime) =>
+        runtime.refreshQuotas!({
+          ...(sourceKey ? { sourceKey } : {}),
+          ...(req.mode ? { mode: req.mode } : {}),
+        }),
+      ),
+    )
+
+    return this.getQuotas()
   }
 
   async listSessions(): Promise<HostSessionsListResponse> {
@@ -2739,6 +2828,35 @@ export function createHostRuntimeFetchHandler(
     try {
       if (pathname === METIS_RUNTIME_ROUTES.engines && method === 'GET') {
         const result = await hostRuntime.listEngines()
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.quotas && method === 'GET') {
+        const result = hostRuntime.getQuotas()
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.quotas && method === 'POST') {
+        const body = await readJsonObject(request, { allowEmpty: true })
+        const sourceKey = optStr(body.sourceKey)
+        let mode: HostQuotaRefreshRequest['mode']
+        if (body.mode !== undefined) {
+          if (body.mode !== 'manual' && body.mode !== 'auto') {
+            return jsonResponse(
+              {
+                ok: false,
+                code: 'BAD_REQUEST',
+                error: 'Invalid mode (manual | auto)',
+              },
+              400,
+            )
+          }
+          mode = body.mode
+        }
+        const result = await hostRuntime.refreshQuotas({
+          ...(sourceKey ? { sourceKey } : {}),
+          ...(mode ? { mode } : {}),
+        })
         return jsonResponse(result)
       }
 

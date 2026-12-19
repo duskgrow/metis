@@ -4116,3 +4116,398 @@ test("workspace:diff turn mode aggregates DSH subagent turns with same-cwd dedup
     await adapter.dispose();
   }
 });
+
+test("runtime:quotas, runtime:quotaRefresh, and acp:quota mode dispatch against modern runtime routes", async () => {
+  const calls: Array<{ path: string; method?: string; body?: string }> = [];
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path, init) => {
+        calls.push({
+          path,
+          method: init?.method,
+          body: typeof init?.body === "string" ? init.body : undefined,
+        });
+        if (path === "/api/metis/runtime/quotas" && !init?.method) {
+          return {
+            revision: 7,
+            quotas: [
+              {
+                sourceKey: "acp:agy",
+                engineId: "agy",
+                displayName: "Antigravity",
+                source: "cli_probe",
+                status: "ok",
+                fetchedAt: 1_700_000_000_000,
+                capturedAtMs: 1_700_000_000_000,
+                pools: [
+                  {
+                    poolId: "gemini-pro",
+                    label: "Gemini Pro",
+                    state: "available",
+                    meters: [
+                      {
+                        meterId: "5h",
+                        window: "PT5H",
+                        remainingPercent: 80,
+                        status: "ok",
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        if (path === "/api/metis/runtime/quotas" && init?.method === "POST") {
+          return {
+            revision: 8,
+            quotas: [
+              {
+                sourceKey: "acp:agy",
+                engineId: "agy",
+                displayName: "Antigravity",
+                source: "cli_probe",
+                status: "ok",
+                fetchedAt: 1_700_000_005_000,
+                capturedAtMs: 1_700_000_005_000,
+                pools: [
+                  {
+                    poolId: "gemini-pro",
+                    label: "Gemini Pro",
+                    state: "available",
+                    meters: [
+                      {
+                        meterId: "5h",
+                        window: "PT5H",
+                        remainingPercent: 72,
+                        status: "ok",
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        if (path.startsWith("/api/metis/acp/quota")) {
+          return { quotas: {}, engines: [] };
+        }
+        return {};
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-runtime-quotas",
+  });
+
+  try {
+    const getRes = await adapter.call<{
+      quotas: Array<{ sourceKey: string; pools: unknown[] }>;
+      revision: number;
+    }>("local-private", "runtime:quotas", { nodeId: "local-private" });
+    assert.equal(getRes.ok, true);
+    if (getRes.ok) {
+      assert.equal(getRes.data.revision, 7);
+      assert.equal(getRes.data.quotas.length, 1);
+      assert.equal(getRes.data.quotas[0]?.sourceKey, "acp:agy");
+    }
+    assert.equal(calls[0]?.path, "/api/metis/runtime/quotas");
+    assert.equal(calls[0]?.method, undefined);
+
+    const postRes = await adapter.call<{
+      quotas: Array<{ sourceKey: string; fetchedAt: number }>;
+      revision: number;
+    }>("local-private", "runtime:quotaRefresh", {
+      nodeId: "local-private",
+      sourceKey: "acp:agy",
+      mode: "manual",
+    });
+    assert.equal(postRes.ok, true);
+    if (postRes.ok) {
+      assert.equal(postRes.data.revision, 8);
+      assert.equal(postRes.data.quotas[0]?.fetchedAt, 1_700_000_005_000);
+    }
+    assert.equal(calls[1]?.path, "/api/metis/runtime/quotas");
+    assert.equal(calls[1]?.method, "POST");
+    assert.deepEqual(JSON.parse(calls[1]?.body ?? "{}"), {
+      sourceKey: "acp:agy",
+      mode: "manual",
+    });
+
+    const acpRes = await adapter.call("local-private", "acp:quota", {
+      nodeId: "local-private",
+      driverId: "agy",
+      mode: "auto",
+    });
+    assert.equal(acpRes.ok, true);
+    assert.equal(calls[2]?.path, "/api/metis/acp/quota?driverId=agy&mode=auto");
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("runtime:quotas and runtime:quotaRefresh gracefully fall back on 404 from older remote nodes", async () => {
+  const calls: Array<{ path: string; method?: string }> = [];
+  let acpNotFound = false;
+
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path, init) => {
+        calls.push({ path, method: init?.method });
+        if (path === "/api/metis/runtime/quotas") {
+          throw new Error(
+            'dsh-adapter: fetchJson(/api/metis/runtime/quotas) failed on node "local-private" with HTTP 404: {"ok":false,"code":"NOT_FOUND","error":"not_found"}',
+          );
+        }
+        if (acpNotFound) {
+          throw new Error(
+            `dsh-adapter: fetchJson(${path}) failed on node "local-private" with HTTP 404: {"error":"not_found"}`,
+          );
+        }
+        if (path === "/api/metis/acp/engines") {
+          return {
+            engines: [
+              {
+                id: "agy",
+                displayName: "Antigravity",
+                enabled: true,
+                status: "ready",
+                tier: { id: "pro", name: "Pro" },
+                quota: {
+                  source: "cli_probe",
+                  capturedAtMs: 1_700_000_100_000,
+                  pools: [
+                    {
+                      poolId: "gemini-pro",
+                      label: "Gemini Pro",
+                      state: "available",
+                      meters: [
+                        {
+                          meterId: "5h",
+                          window: "PT5H",
+                          usedPercent: 25,
+                          status: "ok",
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+              {
+                id: "custom-no-quota",
+                displayName: "Custom",
+                enabled: true,
+                status: "ready",
+              },
+            ],
+          };
+        }
+        if (path === "/api/metis/acp/quota?driverId=agy&mode=manual") {
+          return {
+            quotaRevision: 3,
+            quotas: {
+              agy: {
+                source: "cli_probe",
+                capturedAtMs: 1_700_000_200_000,
+                pools: [
+                  {
+                    poolId: "gemini-pro",
+                    label: "Gemini Pro",
+                    state: "available",
+                    meters: [
+                      {
+                        meterId: "5h",
+                        window: "PT5H",
+                        usedPercent: 85,
+                        status: "warning",
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+            engines: [
+              {
+                id: "agy",
+                displayName: "Antigravity",
+                enabled: true,
+                status: "ready",
+              },
+            ],
+          };
+        }
+        return {};
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-runtime-quotas-fallback",
+  });
+
+  try {
+    // 1. GET fallback to /api/metis/acp/engines (no ?probe=1!)
+    const getRes = await adapter.call<{
+      quotas: Array<{
+        sourceKey: string;
+        displayName?: string;
+        tier?: { id: string; name: string };
+        pools: Array<{
+          poolId: string;
+          meters: Array<{ remainingPercent?: number }>;
+        }>;
+      }>;
+      revision: number;
+    }>("local-private", "runtime:quotas", { nodeId: "local-private" });
+    assert.equal(getRes.ok, true);
+    if (getRes.ok) {
+      assert.equal(getRes.data.quotas.length, 1);
+      assert.equal(getRes.data.quotas[0]?.sourceKey, "acp:agy");
+      assert.equal(getRes.data.quotas[0]?.displayName, "Antigravity");
+      assert.equal(getRes.data.quotas[0]?.tier?.name, "Pro");
+      assert.equal(
+        getRes.data.quotas[0]?.pools[0]?.meters[0]?.remainingPercent,
+        75,
+      );
+    }
+    assert.equal(calls[1]?.path, "/api/metis/acp/engines");
+
+    // 2. POST fallback strips acp: prefix and calls GET /api/metis/acp/quota
+    const refreshRes = await adapter.call<{
+      quotas: Array<{
+        sourceKey: string;
+        pools: Array<{
+          meters: Array<{ remainingPercent?: number }>;
+        }>;
+      }>;
+      revision: number;
+    }>("local-private", "runtime:quotaRefresh", {
+      nodeId: "local-private",
+      sourceKey: "acp:agy",
+      mode: "manual",
+    });
+    assert.equal(refreshRes.ok, true);
+    if (refreshRes.ok) {
+      assert.equal(refreshRes.data.revision, 3);
+      assert.equal(refreshRes.data.quotas.length, 1);
+      assert.equal(refreshRes.data.quotas[0]?.sourceKey, "acp:agy");
+      assert.equal(
+        refreshRes.data.quotas[0]?.pools[0]?.meters[0]?.remainingPercent,
+        15,
+      );
+    }
+    assert.equal(
+      calls[3]?.path,
+      "/api/metis/acp/quota?driverId=agy&mode=manual",
+    );
+
+    // 3. When ACP routes also return 404, both return empty quotas cleanly
+    acpNotFound = true;
+    const emptyGet = await adapter.call<{ quotas: unknown[]; revision: number }>(
+      "local-private",
+      "runtime:quotas",
+      { nodeId: "local-private" },
+    );
+    assert.equal(emptyGet.ok, true);
+    if (emptyGet.ok) {
+      assert.deepEqual(emptyGet.data, { quotas: [], revision: 0 });
+    }
+
+    const emptyPost = await adapter.call<{
+      quotas: unknown[];
+      revision: number;
+    }>("local-private", "runtime:quotaRefresh", {
+      nodeId: "local-private",
+      sourceKey: "acp:agy",
+      mode: "manual",
+    });
+    assert.equal(emptyPost.ok, true);
+    if (emptyPost.ok) {
+      assert.deepEqual(emptyPost.data, { quotas: [], revision: 0 });
+    }
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("runtime:quotas legacy fallback preserves auth_required/ineligible engines without quota payload and strips non-https URLs", async () => {
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: async (path) => {
+        if (path === "/api/metis/runtime/quotas") {
+          throw new Error(
+            'dsh-adapter: fetchJson(/api/metis/runtime/quotas) failed on node "local-private" with HTTP 404: {"ok":false,"code":"NOT_FOUND"}',
+          );
+        }
+        if (path === "/api/metis/acp/engines") {
+          return {
+            engines: [
+              {
+                id: "agy",
+                displayName: "Antigravity",
+                enabled: true,
+                status: "ineligible",
+                reason: "Account verification required",
+                verificationUrl: "http://insecure.example.com/verify",
+              },
+              {
+                id: "claude",
+                displayName: "Claude",
+                enabled: true,
+                status: "auth_required",
+                reason: "Login required",
+                verificationUrl: "https://accounts.example.com/login",
+              },
+            ],
+          };
+        }
+        return {};
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "gen-legacy-auth",
+  });
+
+  try {
+    const res = await adapter.call<{
+      quotas: Array<{
+        sourceKey: string;
+        status: string;
+        errorCode?: string;
+        verificationUrl?: string;
+      }>;
+      revision: number;
+    }>("local-private", "runtime:quotas", { nodeId: "local-private" });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.data.quotas.length, 2);
+      const agy = res.data.quotas.find((q) => q.sourceKey === "acp:agy");
+      const claude = res.data.quotas.find((q) => q.sourceKey === "acp:claude");
+      assert.equal(agy?.status, "ineligible");
+      assert.equal(agy?.errorCode, "INELIGIBLE");
+      assert.equal(agy?.verificationUrl, undefined);
+      assert.equal(claude?.status, "auth_required");
+      assert.equal(claude?.errorCode, "AUTH_REQUIRED");
+      assert.equal(
+        claude?.verificationUrl,
+        "https://accounts.example.com/login",
+      );
+    }
+  } finally {
+    await adapter.dispose();
+  }
+});

@@ -607,4 +607,136 @@ describe('buildSessionEventsPath & getSessionEvents', () => {
       ])
     }
   })
+
+  it('fetches, refreshes, and normalizes host quotas and quota_update session events', async () => {
+    const { transport, calls } = makeMockTransport((path, init) => {
+      if (path === METIS_RUNTIME_ROUTES.quotas && !init) {
+        return {
+          revision: 4,
+          quotas: [
+            {
+              sourceKey: 'acp:agy',
+              engineId: 'agy',
+              displayName: 'Google Antigravity',
+              source: 'cli_probe',
+              status: 'ok',
+              fetchedAt: 1700000001000,
+              capturedAtMs: 1700000001000,
+              refreshing: false,
+              cooldownUntilMs: 1700000016000,
+              tier: { id: 'pro', name: 'Antigravity Pro', upgradeUri: 'https://example.test/up' },
+              pools: [
+                {
+                  poolId: 'gemini-models',
+                  label: 'Gemini Models',
+                  state: 'available',
+                  models: ['Gemini 4 Neon', '  '],
+                  meters: [
+                    {
+                      meterId: 'five_hour',
+                      window: 'PT5H',
+                      remainingPercent: 80,
+                      usedPercent: 20,
+                      status: 'ok',
+                    },
+                  ],
+                },
+                {
+                  poolId: 'teams',
+                  label: 'Gemini Teams Quota',
+                  informational: true,
+                  meters: [],
+                },
+              ],
+            },
+            { sourceKey: '' },
+          ],
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.quotas && init?.method === 'POST') {
+        return {
+          revision: 5,
+          quotas: [
+            {
+              sourceKey: 'acp:agy',
+              source: 'cli_probe',
+              status: 'auth_required',
+              fetchedAt: 1700000005000,
+              pools: [],
+              errorCode: 'AUTH_REQUIRED',
+              errorMessage: 'Please sign in again',
+            },
+          ],
+        }
+      }
+      return {
+        sessionId: 's-q',
+        protocol: 'acp',
+        lastSeq: 2,
+        hasMore: false,
+        events: [
+          {
+            seq: 2,
+            sessionId: 's-q',
+            protocol: 'acp',
+            timestampMs: 1700000006000,
+            kind: 'quota_update',
+            quota: {
+              sourceKey: 'acp:agy',
+              source: 'cli_probe',
+              status: 'ok',
+              fetchedAt: 1700000006000,
+              pools: [
+                {
+                  poolId: 'gemini-models',
+                  state: 'available',
+                  meters: [{ meterId: 'five_hour', remainingPercent: 60, status: 'ok' }],
+                },
+              ],
+            },
+          },
+          {
+            seq: 3,
+            sessionId: 's-q',
+            protocol: 'acp',
+            timestampMs: 1700000007000,
+            kind: 'quota_update',
+            quota: null,
+          },
+        ],
+      }
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    const fetched = await client.getQuotas()
+    assert.equal(calls[0]?.path, '/api/metis/runtime/quotas')
+    assert.equal(calls[0]?.init, undefined)
+    assert.equal(fetched.revision, 4)
+    assert.equal(fetched.quotas.length, 1)
+    assert.equal(fetched.quotas[0]?.sourceKey, 'acp:agy')
+    assert.deepEqual(fetched.quotas[0]?.pools[0]?.models, ['Gemini 4 Neon'])
+    assert.equal(fetched.quotas[0]?.pools[1]?.informational, true)
+    assert.equal(fetched.quotas[0]?.pools[1]?.state, 'unavailable')
+    assert.equal(fetched.quotas[0]?.tier?.name, 'Antigravity Pro')
+
+    const refreshed = await client.refreshQuotas({ sourceKey: 'acp:agy', mode: 'manual' })
+    assert.equal(calls[1]?.path, '/api/metis/runtime/quotas')
+    assert.equal(calls[1]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[1]?.init?.body)), {
+      sourceKey: 'acp:agy',
+      mode: 'manual',
+    })
+    assert.equal(refreshed.revision, 5)
+    assert.equal(refreshed.quotas[0]?.status, 'auth_required')
+    assert.equal(refreshed.quotas[0]?.errorCode, 'AUTH_REQUIRED')
+
+    const evRes = await client.getSessionEvents({ sessionId: 's-q' })
+    assert.equal(evRes.events.length, 1)
+    assert.equal(evRes.events[0]?.kind, 'quota_update')
+    if (evRes.events[0]?.kind === 'quota_update') {
+      assert.equal(evRes.events[0].quota.sourceKey, 'acp:agy')
+      assert.equal(evRes.events[0].quota.pools[0]?.meters[0]?.remainingPercent, 60)
+    }
+  })
 })
