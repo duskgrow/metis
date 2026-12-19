@@ -99,7 +99,7 @@ export interface TerminalTab {
   nodeId: string
   title: string
   cwd: string
-  status: 'open' | 'exited' | 'connecting'
+  status: 'open' | 'exited' | 'connecting' | 'error'
 }
 
 export interface DirectNodeConfig {

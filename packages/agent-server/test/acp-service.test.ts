@@ -1045,6 +1045,7 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
       spawnImpl: () => createFakeAcpChild(),
     })
     try {
+      await service2.ensurePersistedSessionsLoaded()
       const sessions = service2.listSessions()
       assert.equal(sessions.length, 1)
       assert.equal(sessions[0]?.sessionId, sid)
@@ -1950,6 +1951,7 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
         spawnImpl: createChunkyChild,
       })
       try {
+        await service2.ensurePersistedSessionsLoaded()
         const reloaded = service2.getSessionEvents(created.sessionId, 0)
         const reloadedUsers = reloaded.events
           .filter((e) => e.event.kind === 'message_chunk' && e.event.role === 'user')

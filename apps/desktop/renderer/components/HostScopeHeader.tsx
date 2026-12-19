@@ -13,6 +13,12 @@ import { normalizeWorkspacePath, pathBaseName } from "../bridge/path-utils";
 import type { HostNode } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
 import { RemoteDirModal } from "./RemoteDirModal";
+import {
+  formatHostStatusFull,
+  formatHostStatusShort,
+  hostStatusDotClass,
+  isHostConnecting,
+} from "./host-status-utils";
 
 interface HostScopeHeaderProps {
   hosts: HostNode[];
@@ -220,7 +226,7 @@ export function HostScopeHeader({
               >
                 <span className="menu-item-label">
                   <span
-                    className={`status-dot ${host.status === "online" ? "dot-online" : host.status === "degraded" ? "dot-degraded" : "dot-offline"}`}
+                    className={`status-dot ${hostStatusDotClass(host.status)}`}
                   />
                   <span>{host.name}</span>
                 </span>
@@ -228,21 +234,20 @@ export function HostScopeHeader({
                   className="tnum"
                   style={{
                     fontSize: 11,
-                    color:
-                      host.status === "degraded"
+                    color: isHostConnecting(host.status)
+                      ? "var(--metis-status-working)"
+                      : host.status === "degraded"
                         ? "var(--metis-status-degraded)"
                         : "var(--metis-text-muted)",
                   }}
                 >
-                  {host.status === "offline"
-                    ? "离线"
-                    : host.status === "degraded"
-                      ? "连接异常"
-                      : host.pendingCount > 0
-                        ? `待处理 ${host.pendingCount}`
-                        : host.runningCount > 0
-                          ? `运行 ${host.runningCount}`
-                          : "在线"}
+                  {host.status !== "online"
+                    ? formatHostStatusFull(host.status)
+                    : host.pendingCount > 0
+                      ? `待处理 ${host.pendingCount}`
+                      : host.runningCount > 0
+                        ? `运行 ${host.runningCount}`
+                        : "在线"}
                 </span>
               </button>
             ))}
@@ -310,7 +315,10 @@ export function HostScopeHeader({
                       key={`${host.id}:${proj}`}
                       type="button"
                       className="popover-item"
-                      disabled={host.status === "offline"}
+                      disabled={
+                        host.status === "offline" ||
+                        isHostConnecting(host.status)
+                      }
                       onClick={() => {
                         onCreateSession(host.id, proj);
                         setNewMenuOpen(false);
@@ -319,16 +327,18 @@ export function HostScopeHeader({
                       <span>
                         {host.name} / {proj}
                       </span>
-                      {host.status === "offline" ? (
-                        <span style={{ fontSize: 11 }}>离线</span>
-                      ) : host.status === "degraded" ? (
+                      {host.status !== "online" ? (
                         <span
                           style={{
                             fontSize: 11,
-                            color: "var(--metis-status-degraded)",
+                            color: isHostConnecting(host.status)
+                              ? "var(--metis-status-working)"
+                              : host.status === "degraded"
+                                ? "var(--metis-status-degraded)"
+                                : undefined,
                           }}
                         >
-                          异常
+                          {formatHostStatusShort(host.status)}
                         </span>
                       ) : null}
                     </button>
@@ -336,21 +346,26 @@ export function HostScopeHeader({
                   <button
                     type="button"
                     className="popover-item"
-                    disabled={host.status === "offline"}
+                    disabled={
+                      host.status === "offline" ||
+                      isHostConnecting(host.status)
+                    }
                     onClick={() => handlePickProject(host)}
                   >
                     <span className="menu-item-label">
                       <FolderPlus size={12} />
                       <span>{host.name} · 添加项目文件夹…</span>
                     </span>
-                    {host.status === "degraded" && (
+                    {host.status !== "online" && host.status !== "offline" && (
                       <span
                         style={{
                           fontSize: 11,
-                          color: "var(--metis-status-degraded)",
+                          color: isHostConnecting(host.status)
+                            ? "var(--metis-status-working)"
+                            : "var(--metis-status-degraded)",
                         }}
                       >
-                        异常
+                        {formatHostStatusShort(host.status)}
                       </span>
                     )}
                   </button>
@@ -360,23 +375,27 @@ export function HostScopeHeader({
                   key={`${host.id}:pick`}
                   type="button"
                   className="popover-item"
-                  disabled={host.status === "offline"}
+                  disabled={
+                    host.status === "offline" || isHostConnecting(host.status)
+                  }
                   onClick={() => handlePickProject(host)}
                 >
                   <span className="menu-item-label">
                     <FolderPlus size={12} />
                     <span>{host.name} · 选择项目文件夹开始</span>
                   </span>
-                  {host.status === "offline" ? (
-                    <span style={{ fontSize: 11 }}>离线</span>
-                  ) : host.status === "degraded" ? (
+                  {host.status !== "online" ? (
                     <span
                       style={{
                         fontSize: 11,
-                        color: "var(--metis-status-degraded)",
+                        color: isHostConnecting(host.status)
+                          ? "var(--metis-status-working)"
+                          : host.status === "degraded"
+                            ? "var(--metis-status-degraded)"
+                            : undefined,
                       }}
                     >
-                      异常
+                      {formatHostStatusShort(host.status)}
                     </span>
                   ) : null}
                 </button>

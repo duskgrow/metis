@@ -14,7 +14,9 @@ import {
   createSighupShutdownHandler,
   ensureServerPresence,
   resolveServerPresenceConfig,
+  waitForServerOrigin,
   type MetisNodeKind,
+  type ResolvedServerPresenceConfig,
   type ServerPresenceContext,
 } from "./presence.js";
 import {
@@ -89,6 +91,147 @@ export async function bootstrapServerDefaultWorkspace(
   }
 }
 
+export const DEFAULT_SHELL_PATH_STARTUP_GRACE_MS = 500;
+
+export interface BackgroundShellPathHydrationOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly resolveShellPath?: () => Promise<string | undefined>;
+  readonly now?: () => number;
+}
+
+export interface BackgroundShellPathHydrationHandle {
+  /** Resolves with the merged PATH once the background probe completes (or `undefined` on win32/error). */
+  readonly settled: Promise<string | undefined>;
+  /**
+   * Wait up to `graceMs` (measured from probe start) for the shell PATH probe
+   * to complete. Returns `true` if it finished within the grace window, or
+   * `false` if startup proceeded while hydration continues in the background.
+   */
+  readonly waitWithGrace: (graceMs?: number) => Promise<boolean>;
+}
+
+/**
+ * Start probing the user's login interactive shell `PATH` in the background and
+ * safely merge any discovered entries into `env.PATH` whenever it resolves
+ * without clobbering existing entries.
+ */
+export function startBackgroundShellPathHydration(
+  options: BackgroundShellPathHydrationOptions = {},
+): BackgroundShellPathHydrationHandle {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const now = options.now ?? (() => Date.now());
+  const resolveShellPath = options.resolveShellPath ?? resolveHostUserShellPath;
+
+  if (platform === "win32") {
+    const settled = Promise.resolve<string | undefined>(undefined);
+    return {
+      settled,
+      waitWithGrace: async () => true,
+    };
+  }
+
+  const startedAt = now();
+  let completed = false;
+  const settled = Promise.resolve()
+    .then(() => resolveShellPath())
+    .catch(() => undefined)
+    .then((userShellPath) => {
+      completed = true;
+      const mergedPath = mergePathEntries(userShellPath, env.PATH);
+      if (mergedPath) {
+        env.PATH = mergedPath;
+      }
+      return mergedPath;
+    });
+
+  const waitWithGrace = async (
+    graceMs = DEFAULT_SHELL_PATH_STARTUP_GRACE_MS,
+  ): Promise<boolean> => {
+    if (completed) return true;
+    const elapsed = Math.max(0, now() - startedAt);
+    const remaining = Math.max(0, Math.floor(graceMs) - elapsed);
+    if (remaining <= 0) {
+      return completed;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        settled.then(() => undefined),
+        new Promise<void>((resolveWait) => {
+          timer = setTimeout(resolveWait, remaining);
+          timer.unref?.();
+        }),
+      ]);
+      return completed;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
+  return { settled, waitWithGrace };
+}
+
+export interface FinalizeServerReadinessOptions {
+  readonly metisHome: string;
+  readonly ctx: ServerPresenceContext;
+  readonly nodeId: string;
+  readonly presence: ResolvedServerPresenceConfig;
+  readonly logger?: DefaultWorkspaceBootstrapLogger;
+  readonly ensurePresence?: typeof ensureServerPresence;
+  readonly bootstrapWorkspace?: typeof bootstrapServerDefaultWorkspace;
+  readonly resolveOrigin?: (
+    ctx: ServerPresenceContext,
+  ) => Promise<string | undefined>;
+}
+
+/**
+ * Complete post-boot readiness steps (presence file write + clean-home default
+ * workspace bootstrap) BEFORE emitting `[metis-server] listening: <origin>` so
+ * clients (Desktop / CLI / smoke tests) never race against uninitialized state.
+ */
+export async function finalizeServerReadiness(
+  options: FinalizeServerReadinessOptions,
+): Promise<{ readonly originUrl?: string; readonly presenceWritten: boolean }> {
+  const logger = options.logger ?? {
+    log: (line) => console.log(line),
+    warn: (line) => console.warn(line),
+  };
+  const ensurePresenceFn = options.ensurePresence ?? ensureServerPresence;
+  const bootstrapWorkspaceFn =
+    options.bootstrapWorkspace ?? bootstrapServerDefaultWorkspace;
+  const resolveOriginFn =
+    options.resolveOrigin ?? ((ctx) => waitForServerOrigin(ctx));
+
+  let presenceWritten = false;
+  try {
+    presenceWritten = await ensurePresenceFn(options.metisHome, options.ctx, {
+      nodeId: options.nodeId,
+      kind: options.presence.kind,
+      ownerDeviceId: options.presence.ownerDeviceId,
+      hubUrl: options.presence.hubUrl,
+    });
+    if (!presenceWritten) {
+      logger.warn(
+        "[metis-server] presence: HTTP origin unavailable after boot; skipping presence file",
+      );
+    }
+  } catch (error) {
+    logger.warn(
+      `[metis-server] presence: failed to write presence file: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  await bootstrapWorkspaceFn(options.ctx, options.metisHome, logger);
+
+  const originUrl = await resolveOriginFn(options.ctx).catch(() => undefined);
+  if (originUrl) {
+    logger.log(`[metis-server] listening: ${originUrl}`);
+  }
+  return { originUrl, presenceWritten };
+}
+
 /**
  * Boot a Metis Server instance backed by an isolated underlying runtime under
  * `$METIS_HOME/host` so host `~/.dsh` and `~/.agents` are never touched.
@@ -121,22 +264,20 @@ export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
   mkdirSync(isolated.hostHome, { recursive: true });
   mkdirSync(isolated.agentsHome, { recursive: true });
 
-  // Hydrate process PATH from the user's login interactive shell on POSIX hosts
-  // so systemd user services and non-login SSH daemons can locate `git` and CLI
-  // tools inside both DSH runtime services and Metis workspace/engine handlers.
-  if (process.platform !== "win32") {
-    const userShellPath = await resolveHostUserShellPath().catch(() => undefined);
-    const mergedPath = mergePathEntries(userShellPath, process.env.PATH);
-    if (mergedPath) {
-      process.env.PATH = mergedPath;
-    }
-  }
+  // Hydrate process PATH from the user's login interactive shell concurrently
+  // with profile preparation & runtime module load, bounded by a short startup
+  // grace window so slow shells (oh-my-zsh/nvm/conda) never stall boot by 3-10s.
+  const shellPathHydration = startBackgroundShellPathHydration();
 
   const profileDir = ensureMetisServerProfile(
     options.profileDir ?? join(isolated.hostHome, "profile"),
     { headless },
   );
 
+  // Defer the `[metis-server] listening:` readiness announcement until
+  // `finalizeServerReadiness` has written server.json and bootstrapped the
+  // default workspace.
+  process.env.METIS_DEFER_LISTENING_LOG = "1";
   if (headless) {
     process.env.METIS_API_ONLY = "1";
   }
@@ -177,6 +318,8 @@ export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
     webArgs.push("--trusted-host", th);
   }
 
+  await shellPathHydration.waitWithGrace(DEFAULT_SHELL_PATH_STARTUP_GRACE_MS);
+
   console.log(
     `[metis-server] booting runtime (baseline ${DSH_TARGET_VERSION}, mode=${headless ? "headless" : "full"})`,
   );
@@ -210,31 +353,13 @@ export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
     }
   }
 
-  // ADR 0010: announce this node once the HTTP listener has actually bound a
-  // port, and remove the presence file when the booted fiber is disposed.
-  try {
-    const presenceWritten = await ensureServerPresence(
-      isolated.metisHome,
-      booted.ctx as ServerPresenceContext,
-      {
-        nodeId,
-        kind: presence.kind,
-        ownerDeviceId: presence.ownerDeviceId,
-        hubUrl: presence.hubUrl,
-      },
-    );
-    if (!presenceWritten) {
-      console.warn(
-        "[metis-server] presence: HTTP origin unavailable after boot; skipping presence file",
-      );
-    }
-  } catch (error) {
-    console.warn(
-      `[metis-server] presence: failed to write presence file: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-
-  await bootstrapServerDefaultWorkspace(booted.ctx, isolated.metisHome);
+  // ADR 0010: announce this node once presence & default workspace are ready.
+  await finalizeServerReadiness({
+    metisHome: isolated.metisHome,
+    ctx: booted.ctx as ServerPresenceContext,
+    nodeId,
+    presence,
+  });
 
   return booted;
 }

@@ -35,6 +35,11 @@ import {
   workspaceGitKey,
 } from "../bridge/path-utils";
 import { writeClipboardText } from "../bridge/snapshot-utils";
+import {
+  formatHostStatusFull,
+  hostStatusDotClass,
+  isHostConnecting,
+} from "./host-status-utils";
 import type {
   DraftGitConfig,
   HostNode,
@@ -680,7 +685,9 @@ export function ThreadHeader({
       ? "offline"
       : sessionHost?.status === "degraded"
         ? "degraded"
-        : "";
+        : isHostConnecting(sessionHost?.status)
+          ? "connecting"
+          : "";
 
   const startRename = () => {
     if (isDraft || isArchived) return;
@@ -1428,17 +1435,15 @@ export function ThreadHeader({
           <span
             className={`thread-remote-chip ${remoteStatusClass}`}
             title={
-              sessionHost?.status === "offline"
-                ? `${session.hostName} · 离线`
-                : sessionHost?.status === "degraded"
-                  ? `${session.hostName} · 连接异常`
-                  : `远程节点 · ${session.hostName}`
+              sessionHost && sessionHost.status !== "online"
+                ? `${session.hostName} · ${formatHostStatusFull(sessionHost.status)}`
+                : `远程节点 · ${session.hostName}`
             }
             data-testid="thread-remote-chip"
           >
             {sessionHost && sessionHost.status !== "online" && (
               <span
-                className={`status-dot ${sessionHost.status === "offline" ? "dot-offline" : "dot-degraded"}`}
+                className={`status-dot ${hostStatusDotClass(sessionHost.status)}`}
                 aria-hidden="true"
               />
             )}

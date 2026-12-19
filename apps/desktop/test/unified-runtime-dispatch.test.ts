@@ -2073,3 +2073,97 @@ test("10. runtime:sessionEvents legacy 404 fallback preserves session_message, s
     await adapter.dispose();
   }
 });
+
+test("runtime:sessionEvents forwards waitMs, includeMeta, and metaVersion through unified and legacy fallback paths", async () => {
+  const fetches: string[] = [];
+  let unified404 = false;
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path) => {
+        fetches.push(path);
+        if (path.startsWith("/api/metis/sessions/events?")) {
+          if (unified404) throw ROUTE_404_ERR(path);
+          return {
+            sessionId: "acp-agy-lp",
+            protocol: "acp",
+            events: [],
+            lastSeq: 10,
+            hasMore: false,
+            state: "idle",
+            metaVersion: "mv-unified",
+          };
+        }
+        if (path.startsWith("/api/metis/acp/sessions/events?")) {
+          return {
+            session: {
+              sessionId: "acp-agy-lp",
+              driverId: "agy",
+              cwd: "/tmp",
+              state: "idle",
+              lastSeq: 10,
+              permissionMode: "default",
+            },
+            events: [],
+            metaVersion: "mv-legacy",
+          };
+        }
+        throw ROUTE_404_ERR(path);
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+  });
+
+  try {
+    const unifiedRes = await adapter.call<HostSessionEventsResponse>(
+      "local-private",
+      "runtime:sessionEvents",
+      {
+        nodeId: "local-private",
+        sessionId: "acp-agy-lp",
+        sinceSeq: 10,
+        limit: 50,
+        waitMs: 15_000,
+        includeMeta: false,
+        metaVersion: "mv-prev",
+      },
+    );
+    assert.equal(unifiedRes.ok, true);
+    if (unifiedRes.ok) {
+      assert.equal(unifiedRes.data.metaVersion, "mv-unified");
+    }
+    assert.equal(
+      fetches[0],
+      "/api/metis/sessions/events?sessionId=acp-agy-lp&sinceSeq=10&limit=50&waitMs=15000&includeMeta=0&metaVersion=mv-prev",
+    );
+
+    unified404 = true;
+    const legacyRes = await adapter.call<HostSessionEventsResponse>(
+      "local-private",
+      "runtime:sessionEvents",
+      {
+        nodeId: "local-private",
+        sessionId: "acp-agy-lp",
+        sinceSeq: 10,
+        waitMs: 12_000,
+        includeMeta: false,
+        metaVersion: "mv-prev",
+      },
+    );
+    assert.equal(legacyRes.ok, true);
+    if (legacyRes.ok) {
+      assert.equal(legacyRes.data.metaVersion, "mv-legacy");
+    }
+    assert.equal(
+      fetches[2],
+      "/api/metis/acp/sessions/events?sessionId=acp-agy-lp&sinceSeq=10&waitMs=12000&includeMeta=0&metaVersion=mv-prev",
+    );
+  } finally {
+    await adapter.dispose();
+  }
+});

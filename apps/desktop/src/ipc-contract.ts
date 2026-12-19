@@ -15,6 +15,15 @@ import type {
   DesktopTheme,
 } from "./config-store.js";
 import type { DesktopNodeItem, DesktopSnapshot } from "./coordinator.js";
+import type {
+  SessionHistoryCacheEntry,
+  SessionHistoryCacheWatermark,
+} from "./session-history-cache-store.js";
+
+export type {
+  SessionHistoryCacheEntry,
+  SessionHistoryCacheWatermark,
+};
 
 export const METIS_IPC_CHANNELS = {
   workbenchSnapshot: "metis:workbench:snapshot",
@@ -110,6 +119,11 @@ export const METIS_IPC_CHANNELS = {
   hostsHide: "metis:hosts:hide",
   hostsUnhide: "metis:hosts:unhide",
   hostsRemove: "metis:hosts:remove",
+
+  cacheReadSession: "metis:cache:readSession",
+  cacheWriteSession: "metis:cache:writeSession",
+  cacheDeleteSession: "metis:cache:deleteSession",
+  cacheClearHost: "metis:cache:clearHost",
 
   streamBatch: "metis:stream:batch",
 } as const;
@@ -380,6 +394,9 @@ export interface SessionDeleteRequest {
 export interface RuntimeSessionEventsRequest extends SessionScopedRequest {
   readonly sinceSeq?: number;
   readonly limit?: number;
+  readonly waitMs?: number;
+  readonly includeMeta?: boolean;
+  readonly metaVersion?: string;
 }
 export interface RuntimeQuotaRefreshRequest extends NodeScopedRequest {
   readonly sourceKey?: string;
@@ -493,6 +510,7 @@ export interface SessionStopRequest extends SessionScopedRequest {
 export interface ChatHistoryRequest extends SessionScopedRequest {
   readonly cursor?: string;
   readonly limit?: number;
+  readonly maxMessages?: number;
   readonly subagent?: SubagentSessionRef;
 }
 export interface ChatMessageRequest extends SessionScopedRequest {
@@ -676,6 +694,14 @@ export interface AcpEngineCustomRequest extends NodeScopedRequest {
   readonly args?: readonly string[] | string;
 }
 
+export interface CacheSessionKeyRequest {
+  readonly hostId: string;
+  readonly sessionId: string;
+}
+export interface CacheClearHostRequest {
+  readonly hostId: string;
+}
+
 export interface MetisDesktopBridge {
   readonly platform: string;
   readonly workbench: { snapshot(): Promise<IpcResult<DesktopPublicSnapshot>> };
@@ -827,6 +853,20 @@ export interface MetisDesktopBridge {
     hide(req: NodeScopedRequest): Promise<IpcResult<HostMutationResult>>;
     unhide(req: NodeScopedRequest): Promise<IpcResult<HostMutationResult>>;
     remove(req: NodeScopedRequest): Promise<IpcResult<HostMutationResult>>;
+  };
+  readonly cache: {
+    readSession(
+      req: CacheSessionKeyRequest,
+    ): Promise<IpcResult<SessionHistoryCacheEntry | null>>;
+    writeSession(
+      entry: SessionHistoryCacheEntry,
+    ): Promise<IpcResult<{ readonly written: boolean }>>;
+    deleteSession(
+      req: CacheSessionKeyRequest,
+    ): Promise<IpcResult<{ readonly deleted: boolean }>>;
+    clearHost(
+      req: CacheClearHostRequest,
+    ): Promise<IpcResult<{ readonly cleared: number }>>;
   };
   readonly stream: {
     onBatch(listener: (batch: StreamEventBatch) => void): () => void;

@@ -34,6 +34,10 @@ import {
   formatRelativeTime,
 } from "./dsh-normalizers";
 import { formatTokenCount } from "./dsh-telemetry";
+import {
+  clearSessionErrorsOnState,
+  recordScopedErrorOnState,
+} from "./scoped-error-store";
 import { formatUserError } from "./error-messages";
 import { buildSafeImageDataUrl } from "./media-attachments";
 import {
@@ -150,6 +154,18 @@ export function resetAppliedSessionEventState(
   sessionId: string,
 ): void {
   trackBySnapshot.get(state)?.delete(sessionId);
+}
+
+export function seedAppliedSessionEventSeq(
+  state: DesktopSnapshot,
+  sessionId: string,
+  seq: number,
+): void {
+  if (!Number.isFinite(seq) || seq <= 0) return;
+  const track = getSessionTrack(state, sessionId);
+  if (seq > track.appliedSeq) {
+    track.appliedSeq = seq;
+  }
 }
 
 function isCancelledStopReason(reason: string | undefined): boolean {
@@ -1735,13 +1751,18 @@ function applyTurnCompleteEvent(
   if (event.error) {
     if (!isErrorReplay) {
       const formatted = formatUserError(event.error);
-      state.lastError = formatted;
-      if (!state.sessionErrorsBySession) state.sessionErrorsBySession = {};
-      state.sessionErrorsBySession[sessionId] = formatted;
+      recordScopedErrorOnState(state, {
+        scope: "session",
+        hostId: ctx.nodeId,
+        sessionId,
+        message: formatted,
+        rawError: event.error,
+      });
       changed = true;
     }
-  } else if (state.sessionErrorsBySession?.[sessionId]) {
-    delete state.sessionErrorsBySession[sessionId];
+  } else if (
+    clearSessionErrorsOnState(state, sessionId, { includeAction: true })
+  ) {
     changed = true;
   }
 
@@ -1758,9 +1779,15 @@ function applySystemNoticeEvent(
 
   if (event.label === "ineligible") {
     if (!isErrorReplay) {
-      state.lastError =
-        event.detail.trim() ||
-        "当前账号暂无该外部引擎使用资格，请在「设置 → 模型 → 外部智能体引擎」查看详情。";
+      recordScopedErrorOnState(state, {
+        scope: "session",
+        hostId: ctx.nodeId,
+        sessionId,
+        message:
+          event.detail.trim() ||
+          "当前账号暂无该外部引擎使用资格，请在「设置 → 模型 → 外部智能体引擎」查看详情。",
+        transient: false,
+      });
       return true;
     }
     return false;
@@ -2498,6 +2525,17 @@ export function applyMetisSessionEventsToDesktopState(
           break;
         }
       }
+    }
+  }
+
+  if (
+    session &&
+    typeof response.lastSeq === "number" &&
+    Number.isFinite(response.lastSeq)
+  ) {
+    const nextLastSeq = Math.max(response.lastSeq, maxBatchSeq);
+    if (session.lastSeq !== nextLastSeq) {
+      (session as { lastSeq?: number }).lastSeq = nextLastSeq;
     }
   }
 

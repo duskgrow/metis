@@ -1491,9 +1491,10 @@ test("draft sessions handle /status, /状态, /model, and /模型 locally withou
   assert.equal(afterMock.draftSession?.effort, "max");
 });
 
-test("electron-bridge silently fetches runtime:engines during node hydration and ignores failures on old nodes", async () => {
-  let failEngines = false;
-  const api = {
+test("electron-bridge avoids duplicate runtime:engines when acp:enginesList is present and silently falls back when absent", async () => {
+  let runtimeEnginesCalls = 0;
+  let acpEnginesCalls = 0;
+  const baseApi = {
     workbench: {
       snapshot: async () => ({
         ok: true,
@@ -1517,10 +1518,34 @@ test("electron-bridge silently fetches runtime:engines during node hydration and
     },
     settings: { describe: async () => ({ ok: true, data: [] }) },
     mcp: { status: async () => ({ ok: true, data: [] }) },
+  };
+
+  // 1. When acp.enginesList is available, hydration must NOT also call runtime.engines
+  const bridgeWithAcp = createElectronBridge({
+    ...baseApi,
     acp: {
-      enginesList: async () => ({ ok: true, data: { engines: [] } }),
-      sessionsList: async () => ({ ok: true, data: { sessions: [] } }),
+      enginesList: async () => {
+        acpEnginesCalls += 1;
+        return { ok: true, data: { engines: [] } };
+      },
     },
+    runtime: {
+      engines: async () => {
+        runtimeEnginesCalls += 1;
+        return { ok: true, data: { engines: [] } };
+      },
+    },
+  } as never);
+  await flushMicrotasks();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(acpEnginesCalls, 1);
+  assert.equal(runtimeEnginesCalls, 0);
+  assert.equal((await bridgeWithAcp.getSnapshot()).lastError, null);
+
+  // 2. When acp.enginesList is absent, falls back to runtime.engines and ignores 404 on old nodes
+  let failEngines = false;
+  const bridgeFallback = createElectronBridge({
+    ...baseApi,
     runtime: {
       engines: async () => {
         if (failEngines) {
@@ -1553,20 +1578,20 @@ test("electron-bridge silently fetches runtime:engines during node hydration and
         };
       },
     },
-  };
-
-  const bridge = createElectronBridge(api as never);
+  } as never);
   await flushMicrotasks();
-  const snap1 = await bridge.getSnapshot();
+  await new Promise((r) => setTimeout(r, 10));
+  const snap1 = await bridgeFallback.getSnapshot();
   assert.equal(snap1.runtimeEnginesByNode?.["local"]?.length, 1);
   assert.equal(snap1.runtimeEnginesByNode?.["local"]?.[0]?.engineId, "dsh");
   assert.equal(snap1.lastError, null);
 
   // Old node returning 404 does not surface lastError
   failEngines = true;
-  await bridge.refreshLiveState();
+  await bridgeFallback.refreshLiveState();
   await flushMicrotasks();
-  const snap2 = await bridge.getSnapshot();
+  await new Promise((r) => setTimeout(r, 10));
+  const snap2 = await bridgeFallback.getSnapshot();
   assert.equal(snap2.lastError, null);
 });
 

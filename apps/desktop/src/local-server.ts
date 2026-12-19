@@ -311,8 +311,10 @@ export class PrivateLocalServerManager extends EventEmitter {
           `[metis-desktop] reusing running local ${probed.kind} server (${probed.originUrl}, pid=${String(probed.pid)}, nodeId=${probed.nodeId})`,
         );
         finish(this.buildExternalReadyState(probed));
+        this.emit("external-probe-complete", probed);
         return;
       }
+      this.emit("external-probe-complete", undefined);
 
       const runtime = resolveLocalServerExecutable({
         explicitExecutable: this.options.runtimeExecutable,

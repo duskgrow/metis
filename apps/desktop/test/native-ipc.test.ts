@@ -930,6 +930,75 @@ test("launchNativeDesktopWindow reloads a crashed renderer and suppresses stream
   }
 });
 
+test("launchNativeDesktopWindow recovers stream delivery after transient webContents.send error without permanent silence", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "metis-native-transient-send-"));
+  try {
+    writeFileSync(join(dir, "preload-native.cjs"), "");
+    const configStore = new DesktopConfigStore(
+      join(dir, "desktop-config.json"),
+    );
+    const fakeIpc = createFakeIpcMain();
+    let sendCalls = 0;
+    let shouldThrow = true;
+    class LiveWindow implements NativeBrowserWindowLike {
+      readonly webContents = {
+        loadURL: async () => {},
+        send: () => {
+          sendCalls += 1;
+          if (shouldThrow) throw new Error("transient IPC hiccup");
+        },
+        setWindowOpenHandler: () => {},
+        isDestroyed: () => false,
+        isCrashed: () => false,
+        on: () => {},
+      };
+      isDestroyed = () => false;
+      loadURL = async () => {};
+      loadFile = async () => {};
+      on = () => {};
+    }
+    const session = await launchNativeDesktopWindow({
+      BrowserWindow: LiveWindow,
+      ipcMain: fakeIpc.ipcMain,
+      shell: { openExternal: async () => {} },
+      currentDir: dir,
+      configStore,
+      getSnapshot: () => makeSnapshot(configStore),
+      refreshNodes: async () => {},
+      onConfigUpdated: async (p) => configStore.updateConfig(p as never),
+      nodeRpc: { call: async () => ({ ok: true, data: {} as never }) },
+      env: { METIS_RENDERER_DEV_URL: "http://127.0.0.1:5173" },
+      platform: "linux",
+      rendererRecoveryDelayMs: 20,
+    });
+
+    const emitZoom = () => {
+      session.nativeIpc.emitStreamEvent({
+        type: "view.zoom",
+        timestamp: Date.now(),
+        payload: { zoomFactor: 1.1 },
+      });
+      session.nativeIpc.flushStream();
+    };
+
+    // First send throws -> paused immediately so burst does not spam
+    emitZoom();
+    assert.equal(sendCalls, 1);
+    shouldThrow = false;
+    emitZoom();
+    assert.equal(sendCalls, 1);
+
+    // After bounded recovery delay on live window, delivery resumes WITHOUT needing did-finish-load
+    await new Promise((r) => setTimeout(r, 40));
+    emitZoom();
+    assert.equal(sendCalls, 2);
+
+    session.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("registerNativeIpc swallows stream batch send failures without killing the coalescer", () => {
   const dir = mkdtempSync(join(tmpdir(), "metis-native-send-fail-"));
   try {

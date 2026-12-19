@@ -20,6 +20,7 @@ import {
   Moon,
   PanelLeft,
   Plus,
+  RefreshCw,
   Search,
   Server,
   Settings,
@@ -38,6 +39,7 @@ import type {
   ThemeMode,
 } from "../bridge/types";
 import { useKeyboard, useRegisterOverlay } from "../keyboard/context";
+import { formatHostStatusFull } from "./host-status-utils";
 import { formatBinding, formatBindingKeycaps } from "../keyboard/registry";
 import type {
   ApprovalRiskLevel,
@@ -80,6 +82,7 @@ type EntryIconKind =
   | "sidebar"
   | "export"
   | "zoom"
+  | "refresh"
   | "command";
 
 type PaletteGroup = "会话" | "工作区" | "节点" | "操作";
@@ -193,6 +196,8 @@ function resolveCommandIcon(cmd: CommandDefinition): EntryIconKind {
   if (cmd.id.includes("approval") || cmd.category === "审批") return "approval";
   if (cmd.id.includes("sidebar")) return "sidebar";
   if (cmd.id.includes("zoom")) return "zoom";
+  if (cmd.id === "workbench.refresh" || cmd.id === "node.reconnect")
+    return "refresh";
   return "command";
 }
 
@@ -213,6 +218,7 @@ function EntryIcon({ icon, theme }: { icon: EntryIconKind; theme: ThemeMode }) {
   if (icon === "sidebar") return <PanelLeft size={14} />;
   if (icon === "export") return <Download size={14} />;
   if (icon === "zoom") return <ZoomIn size={14} />;
+  if (icon === "refresh") return <RefreshCw size={14} />;
   if (icon === "theme")
     return theme === "dark" ? <Sun size={14} /> : <Moon size={14} />;
   return <Command size={14} />;
@@ -489,7 +495,7 @@ export function CommandPalette({
       id: `host:${h.id}`,
       group: "节点",
       title: `在 ${h.name} 新建会话`,
-      subtitle: `${h.status === "online" ? "在线" : h.status === "degraded" ? "连接异常" : "离线"} · ${h.endpoint}`,
+      subtitle: `${formatHostStatusFull(h.status)} · ${h.endpoint}`,
       keywords: `${h.name} ${h.endpoint} ${h.projects.join(" ")} host node 节点`,
       icon: "host",
       run: () => onCreateSession(h.id, h.projects[0] ?? ""),

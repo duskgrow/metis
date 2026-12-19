@@ -90,7 +90,19 @@ import {
   type DshWorkspaceRegistryLike,
   type HostEngineRuntime,
   type HostRuntimeErrorCode,
+  type MetisHostRuntimeOptions,
 } from "./host-runtime.ts";
+import {
+  DEFAULT_SESSION_EVENT_COALESCE_MS,
+  MAX_SESSION_EVENTS_WAIT_MS,
+  SessionEventBus,
+  clampSessionEventsWaitMs,
+  computeSessionMetaVersion,
+  type SessionEventBusOptions,
+  type SessionEventWaitResult,
+  type SessionMetaVersionInput,
+  type WaitForSessionChangeOptions,
+} from "./session-event-bus.ts";
 import {
   extractDshRecordSeq,
   mapAcpTrackedStateToHostState,
@@ -244,6 +256,18 @@ export {
   type DshWorkspaceRegistryLike,
   type HostEngineRuntime,
   type HostRuntimeErrorCode,
+  type MetisHostRuntimeOptions,
+};
+export {
+  DEFAULT_SESSION_EVENT_COALESCE_MS,
+  MAX_SESSION_EVENTS_WAIT_MS,
+  SessionEventBus,
+  clampSessionEventsWaitMs,
+  computeSessionMetaVersion,
+  type SessionEventBusOptions,
+  type SessionEventWaitResult,
+  type SessionMetaVersionInput,
+  type WaitForSessionChangeOptions,
 };
 export {
   extractDshRecordSeq,
@@ -400,6 +424,80 @@ function normalizePlatform(platform: NodeJS.Platform): NodePlatform {
   return "other";
 }
 
+async function bridgeNodeRequestToFetch(
+  req: IncomingMessage,
+  res: ServerResponse,
+  fallbackPath: string,
+  fetchHandler: (request: Request) => Promise<Response>,
+): Promise<void> {
+  const ac = new AbortController();
+  const onDisconnect = (): void => {
+    if (!res.writableEnded) {
+      ac.abort();
+    }
+  };
+  const onAborted = (): void => {
+    ac.abort();
+  };
+  req.on("aborted", onAborted);
+  res.on("close", onDisconnect);
+
+  try {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.byteLength;
+      if (totalBytes > MAX_HOST_RUNTIME_BODY_BYTES) {
+        if (!res.writableEnded && !res.destroyed) {
+          res.writeHead(413, {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+          });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: "PAYLOAD_TOO_LARGE",
+              error: "Request body too large",
+            }),
+          );
+        }
+        return;
+      }
+      chunks.push(buf);
+    }
+    if (ac.signal.aborted || res.destroyed || res.writableEnded) {
+      return;
+    }
+    const method = (req.method ?? "GET").toUpperCase();
+    const body =
+      method === "GET" || method === "HEAD" ? undefined : Buffer.concat(chunks);
+    const request = new Request(
+      new URL(req.url ?? fallbackPath, "http://127.0.0.1"),
+      {
+        method,
+        signal: ac.signal,
+        ...(body && body.length > 0
+          ? { body, headers: { "content-type": "application/json" } }
+          : {}),
+      },
+    );
+    const response = await fetchHandler(request);
+    if (ac.signal.aborted || res.destroyed || res.writableEnded) {
+      return;
+    }
+    const headers: Record<string, string> = {};
+    response.headers.forEach((value, key) => {
+      headers[key] = value;
+    });
+    res.writeHead(response.status, headers);
+    res.end(await response.text());
+  } finally {
+    req.off("aborted", onAborted);
+    res.off("close", onDisconnect);
+  }
+}
+
 export function apply(
   ctx: Record<string, any>,
   config: MetisServerConfig = {},
@@ -456,8 +554,10 @@ export function apply(
     }),
   );
 
+  const sessionEventBus = new SessionEventBus();
   const acpService = new MetisAcpService({
     configFile: join(metisHome, "acp-engines.json"),
+    eventBus: sessionEventBus,
   });
   const acpFetchHandler = createAcpFetchHandler(acpService);
 
@@ -521,48 +621,7 @@ export function apply(
               res.end("forbidden");
               return;
             }
-            const chunks: Buffer[] = [];
-            let totalBytes = 0;
-            for await (const chunk of req) {
-              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-              totalBytes += buf.byteLength;
-              if (totalBytes > MAX_HOST_RUNTIME_BODY_BYTES) {
-                res.writeHead(413, {
-                  "content-type": "application/json; charset=utf-8",
-                  "cache-control": "no-store",
-                });
-                res.end(
-                  JSON.stringify({
-                    ok: false,
-                    code: "PAYLOAD_TOO_LARGE",
-                    error: "Request body too large",
-                  }),
-                );
-                return;
-              }
-              chunks.push(buf);
-            }
-            const method = (req.method ?? "GET").toUpperCase();
-            const body =
-              method === "GET" || method === "HEAD"
-                ? undefined
-                : Buffer.concat(chunks);
-            const request = new Request(
-              new URL(req.url ?? def.path, "http://127.0.0.1"),
-              {
-                method,
-                ...(body && body.length > 0
-                  ? { body, headers: { "content-type": "application/json" } }
-                  : {}),
-              },
-            );
-            const response = await acpFetchHandler(request);
-            const headers: Record<string, string> = {};
-            response.headers.forEach((value, key) => {
-              headers[key] = value;
-            });
-            res.writeHead(response.status, headers);
-            res.end(await response.text());
+            await bridgeNodeRequestToFetch(req, res, def.path, acpFetchHandler);
           },
         }),
       );
@@ -570,13 +629,17 @@ export function apply(
   }
 
   ctx.effect?.(() => () => {
+    sessionEventBus.dispose();
     void acpService.dispose();
   });
 
-  const hostRuntime = new MetisHostRuntime([
-    createAcpEngineRuntime(acpService),
-    createDshEngineRuntime(ctx),
-  ]);
+  const hostRuntime = new MetisHostRuntime(
+    [
+      createAcpEngineRuntime(acpService),
+      createDshEngineRuntime(ctx, { eventBus: sessionEventBus }),
+    ],
+    { eventBus: sessionEventBus },
+  );
   const hostRuntimeFetchHandler = createHostRuntimeFetchHandler(hostRuntime);
   const hostRuntimeRouteDefs: ReadonlyArray<{
     readonly path: string;
@@ -636,48 +699,12 @@ export function apply(
               res.end("forbidden");
               return;
             }
-            const chunks: Buffer[] = [];
-            let totalBytes = 0;
-            for await (const chunk of req) {
-              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-              totalBytes += buf.byteLength;
-              if (totalBytes > MAX_HOST_RUNTIME_BODY_BYTES) {
-                res.writeHead(413, {
-                  "content-type": "application/json; charset=utf-8",
-                  "cache-control": "no-store",
-                });
-                res.end(
-                  JSON.stringify({
-                    ok: false,
-                    code: "PAYLOAD_TOO_LARGE",
-                    error: "Request body too large",
-                  }),
-                );
-                return;
-              }
-              chunks.push(buf);
-            }
-            const method = (req.method ?? "GET").toUpperCase();
-            const body =
-              method === "GET" || method === "HEAD"
-                ? undefined
-                : Buffer.concat(chunks);
-            const request = new Request(
-              new URL(req.url ?? def.path, "http://127.0.0.1"),
-              {
-                method,
-                ...(body && body.length > 0
-                  ? { body, headers: { "content-type": "application/json" } }
-                  : {}),
-              },
+            await bridgeNodeRequestToFetch(
+              req,
+              res,
+              def.path,
+              hostRuntimeFetchHandler,
             );
-            const response = await hostRuntimeFetchHandler(request);
-            const headers: Record<string, string> = {};
-            response.headers.forEach((value, key) => {
-              headers[key] = value;
-            });
-            res.writeHead(response.status, headers);
-            res.end(await response.text());
           },
         }),
       );
@@ -899,6 +926,9 @@ export function apply(
   }
 
   ctx.effect?.(() => {
+    if (process.env.METIS_DEFER_LISTENING_LOG === "1") {
+      return;
+    }
     let cancelled = false;
     const announceListening = (): void => {
       if (cancelled || typeof ctx.webServer?.getOrigin !== "function") return;
@@ -953,8 +983,9 @@ export function apply(
     // handshake, reconnect with exponential backoff, go offline on disconnect.
     ctx.effect?.(() => {
       let client: NodeTunnelClient | undefined;
+      let cancelled = false;
       const start = (): void => {
-        if (client) return;
+        if (cancelled || client) return;
         client = startNodeTunnelClient({
           hubUrl,
           hubToken: config.hubToken,
@@ -982,6 +1013,7 @@ export function apply(
         start();
       }
       return () => {
+        cancelled = true;
         client?.close();
         client = undefined;
       };

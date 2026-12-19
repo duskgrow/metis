@@ -29,6 +29,11 @@ import {
 } from "../bridge/path-utils";
 import { computeRootWorkspaceSessionStats } from "../bridge/session-tree";
 import { writeClipboardText } from "../bridge/snapshot-utils";
+import {
+  formatHostStatusFull,
+  hostStatusDotClass,
+  isHostConnecting,
+} from "./host-status-utils";
 import type {
   DesktopSnapshot,
   DraftGitConfig,
@@ -2112,21 +2117,13 @@ export function WorkspaceSettingsSection({
             <div className="st-section-head">
               <div className="ws-host-title-group">
                 <span
-                  className={`status-dot ${
-                    host.status === "online"
-                      ? "dot-online"
-                      : host.status === "degraded"
-                        ? "dot-degraded"
-                        : "dot-offline"
-                  }`}
+                  className={`status-dot ${hostStatusDotClass(host.status)}`}
                 />
                 <span className="st-section-title">{host.name}</span>
-                <span className={`st-pill ${host.status}`}>
-                  {host.status === "online"
-                    ? "在线"
-                    : host.status === "degraded"
-                      ? "连接异常"
-                      : "离线"}
+                <span
+                  className={`st-pill ${isHostConnecting(host.status) ? "connecting" : host.status}`}
+                >
+                  {formatHostStatusFull(host.status)}
                 </span>
               </div>
               <span className="st-muted tnum">{cards.length} 个工作区</span>

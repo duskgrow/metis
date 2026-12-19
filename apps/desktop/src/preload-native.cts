@@ -119,6 +119,11 @@ const CHANNELS: MetisIpcChannels = {
     hostsUnhide: "metis:hosts:unhide",
     hostsRemove: "metis:hosts:remove",
 
+    cacheReadSession: "metis:cache:readSession",
+    cacheWriteSession: "metis:cache:writeSession",
+    cacheDeleteSession: "metis:cache:deleteSession",
+    cacheClearHost: "metis:cache:clearHost",
+
     streamBatch: "metis:stream:batch",
 };
 
@@ -287,6 +292,12 @@ const api: MetisDesktopBridge = {
         hide: (req) => call(CHANNELS.hostsHide, req),
         unhide: (req) => call(CHANNELS.hostsUnhide, req),
         remove: (req) => call(CHANNELS.hostsRemove, req),
+    },
+    cache: {
+        readSession: (req) => call(CHANNELS.cacheReadSession, req),
+        writeSession: (entry) => call(CHANNELS.cacheWriteSession, entry),
+        deleteSession: (req) => call(CHANNELS.cacheDeleteSession, req),
+        clearHost: (req) => call(CHANNELS.cacheClearHost, req),
     },
     stream: {
         onBatch: (listener) => {

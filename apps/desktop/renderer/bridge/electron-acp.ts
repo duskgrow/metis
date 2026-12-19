@@ -4,6 +4,7 @@ import {
   parseSubagentTiming,
 } from "./dsh-normalizers";
 import { safeInvoke, type ElectronDesktopApi } from "./electron-ipc-types";
+import { formatUserError } from "./error-messages";
 import {
   isLikelyManagedWorktreePath,
   pathBaseName,
@@ -20,11 +21,24 @@ import {
   applyHostUsageToTelemetry,
   applyMetisSessionEventsToDesktopState,
   resetAppliedSessionEventState,
+  seedAppliedSessionEventSeq,
 } from "./runtime-events";
+import {
+  clearSessionErrorsOnState,
+  recordScopedErrorOnState,
+} from "./scoped-error-store";
+import {
+  buildSessionHistoryCacheEntry,
+  extractCommittedMessagesForCache,
+  shouldInvalidateCachedHistory,
+  type SessionHistoryCacheAdapter,
+  type SessionHistoryCacheEntry,
+} from "./session-history-cache";
 import type {
   DesktopSnapshot,
   ExternalEngineInfo,
   HostNode,
+  HostStatus,
   ModelCatalogEntry,
   SessionItem,
   SessionTelemetry,
@@ -45,8 +59,12 @@ export const acpDriverIdFromProvider = (provider: string): string =>
 export const isAcpSessionId = (sessionId?: string | null): boolean =>
   Boolean(sessionId && sessionId.startsWith("acp-"));
 
-const DEFAULT_ACTIVE_POLL_INTERVAL_MS = 250;
+const DEFAULT_ACTIVE_POLL_INTERVAL_MS = 50;
 const DEFAULT_CHILD_WAIT_POLL_INTERVAL_MS = 1000;
+const DEFAULT_LONG_POLL_WAIT_MS = 20_000;
+const DEFAULT_ERROR_BACKOFF_SCHEDULE_MS: readonly number[] = [
+  500, 1_000, 2_000, 4_000, 8_000, 15_000,
+];
 
 function normalizeAcpSubagentMode(
   raw: unknown,
@@ -261,6 +279,7 @@ export function normalizeAcpSessionSummary(
       ? raw.cwdExists
       : matchedHostWs?.pathExists;
   const updatedAtMs = num(raw.lastActivityMs) ?? num(raw.createdAtMs);
+  const lastSeq = num(raw.lastSeq);
   const engineLabel =
     str(raw.driverName) ?? str(raw.engineDisplayName) ?? driverId;
   const branch = str(raw.branch) ?? "";
@@ -346,6 +365,7 @@ export function normalizeAcpSessionSummary(
     archived,
     updatedLabel: formatRelativeTime(updatedAtMs ?? Date.now()),
     ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+    ...(lastSeq !== undefined ? { lastSeq } : {}),
     ...(archived && archivedAtMs !== undefined ? { archivedAtMs } : {}),
     ...(cwdExists !== undefined ? { cwdExists } : {}),
     engineLabel,
@@ -361,14 +381,21 @@ export interface AcpPollerDeps {
   readonly api: ElectronDesktopApi;
   readonly state: DesktopSnapshot;
   readonly emit: () => void;
+  readonly sessionHistoryCache?: SessionHistoryCacheAdapter;
+  readonly cacheWriteDebounceMs?: number;
+  readonly onSessionRunning?: (nodeId: string, sessionId: string) => void;
+  readonly onSessionSettled?: (nodeId: string, sessionId: string) => void;
   readonly onGitRefresh?: (
     hostId: string,
     cwd: string,
     sessionId?: string,
   ) => void;
   readonly onCommandsChanged?: (nodeId: string, sessionId: string) => void;
+  readonly onMessagesMutated?: (sessionId: string) => void;
   readonly activePollIntervalMs?: number;
   readonly childWaitPollIntervalMs?: number;
+  readonly longPollWaitMs?: number;
+  readonly errorBackoffScheduleMs?: readonly number[];
   readonly now?: () => number;
 }
 
@@ -376,9 +403,11 @@ export interface AcpSessionPoller {
   startPolling(nodeId: string, sessionId: string): void;
   stopPolling(sessionId: string): void;
   pollOnce(nodeId: string, sessionId: string): Promise<void>;
+  seedFromCache?(sessionId: string, entry: SessionHistoryCacheEntry): void;
   hydrateIfNeeded?(nodeId: string, sessionId: string): Promise<void>;
   isHydrated?(sessionId: string): boolean;
   isPolling?(sessionId: string): boolean;
+  onHostStatusChanged?(nodeId: string, status: HostStatus): void;
   resolvePermissionOptionId(
     requestId: string,
     decision: "allow_once" | "allow_session" | "deny",
@@ -391,27 +420,140 @@ export interface AcpSessionPoller {
  * Unified session event feed poller backed by `api.runtime.sessionEvents`
  * (`GET /api/metis/sessions/events`) and `applyMetisSessionEventsToDesktopState`.
  *
- * Preserves active polling (`activePollIntervalMs`), background child-subagent
- * watch polling (`childWaitPollIntervalMs`), cursor regression recovery, and
- * clean stop/abort semantics.
+ * Uses Server Long-Polling (`waitMs` + `includeMeta: false` + `metaVersion`) on
+ * active incremental polls, pauses cleanly while a host is offline/reconnecting,
+ * applies exponential backoff on transient failures, and surfaces initial load
+ * failures honestly via `historyStatusBySession` + `sessionErrorsBySession`.
  */
 export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
-  const { api, state, emit, onGitRefresh, onCommandsChanged } = deps;
+  const {
+    api,
+    state,
+    emit,
+    sessionHistoryCache,
+    onSessionRunning,
+    onSessionSettled,
+    onGitRefresh,
+    onCommandsChanged,
+    onMessagesMutated,
+  } = deps;
   const now = deps.now ?? (() => Date.now());
+  const cacheWriteDebounceMs = deps.cacheWriteDebounceMs ?? 1_000;
   const activePollMs =
     deps.activePollIntervalMs ?? DEFAULT_ACTIVE_POLL_INTERVAL_MS;
   const childWaitPollMs =
     deps.childWaitPollIntervalMs ?? DEFAULT_CHILD_WAIT_POLL_INTERVAL_MS;
+  const longPollWaitMs = deps.longPollWaitMs ?? DEFAULT_LONG_POLL_WAIT_MS;
+  const errorBackoffScheduleMs =
+    deps.errorBackoffScheduleMs && deps.errorBackoffScheduleMs.length > 0
+      ? deps.errorBackoffScheduleMs
+      : DEFAULT_ERROR_BACKOFF_SCHEDULE_MS;
   const lastSeqBySession = new Map<string, number>();
+  const lastCommittedServerSeqBySession = new Map<string, number>();
+  const metaVersionBySession = new Map<string, string>();
   const hydratedSessions = new Set<string>();
+  const seededCacheBySession = new Map<string, SessionHistoryCacheEntry>();
+  const cacheWriteTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const pollingSessions = new Map<string, string>();
+  const pausedSessions = new Map<string, string>();
+  const consecutiveErrorsBySession = new Map<string, number>();
   const inFlightPolls = new Map<string, Promise<void>>();
-  const timers = new Map<string, ReturnType<typeof setInterval>>();
-  const timerIntervals = new Map<string, number>();
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
   const pollGeneration = new Map<string, number>();
   const permOptionsByRequest = new Map<
     string,
     ReadonlyArray<{ readonly optionId: string; readonly kind?: string }>
   >();
+
+  const clearCacheWriteTimer = (sessionId: string): void => {
+    const existing = cacheWriteTimers.get(sessionId);
+    if (existing) {
+      clearTimeout(existing);
+      cacheWriteTimers.delete(sessionId);
+    }
+  };
+
+  const persistSessionCacheNow = (
+    nodeId: string,
+    sessionId: string,
+    lastSeq: number,
+  ): void => {
+    clearCacheWriteTimer(sessionId);
+    if (!sessionHistoryCache || sessionHistoryCache.isNoop) return;
+    const msgs = state.messagesBySession[sessionId];
+    if (!msgs) return;
+    const committedMsgs = extractCommittedMessagesForCache(msgs);
+    const wasStripped = committedMsgs.length < msgs.length;
+    if (!wasStripped) {
+      lastCommittedServerSeqBySession.set(sessionId, lastSeq);
+    }
+    const committedLastSeq = lastCommittedServerSeqBySession.get(sessionId);
+    if (wasStripped && committedLastSeq === undefined) {
+      // Nothing committed on server yet (e.g. Turn 1 still streaming): skip
+      // mid-turn cache write rather than recording a local message ordinal as server seq.
+      return;
+    }
+    const sess = state.sessions.find((s) => s.id === sessionId);
+    const entry = buildSessionHistoryCacheEntry({
+      hostId: nodeId,
+      sessionId,
+      protocol: "acp",
+      messages: msgs,
+      lastSeq,
+      ...(committedLastSeq !== undefined ? { committedLastSeq } : {}),
+      updatedAtMs: sess?.updatedAtMs,
+      now,
+    });
+    void sessionHistoryCache.set(entry);
+  };
+
+  const scheduleDebouncedCacheWrite = (
+    nodeId: string,
+    sessionId: string,
+    lastSeq: number,
+  ): void => {
+    if (!sessionHistoryCache || sessionHistoryCache.isNoop) return;
+    clearCacheWriteTimer(sessionId);
+    const timer = setTimeout(() => {
+      cacheWriteTimers.delete(sessionId);
+      persistSessionCacheNow(nodeId, sessionId, lastSeq);
+    }, Math.max(0, cacheWriteDebounceMs));
+    if (typeof timer === "object" && timer !== null && "unref" in timer) {
+      (timer as { unref?: () => void }).unref?.();
+    }
+    cacheWriteTimers.set(sessionId, timer);
+  };
+
+  const seedFromCache = (
+    sessionId: string,
+    entry: SessionHistoryCacheEntry,
+  ): void => {
+    seededCacheBySession.set(sessionId, entry);
+    const cachedSeq = entry.watermark.lastSeq;
+    if (typeof cachedSeq === "number" && Number.isFinite(cachedSeq) && cachedSeq > 0) {
+      const prev = lastSeqBySession.get(sessionId) ?? 0;
+      if (cachedSeq > prev) {
+        lastSeqBySession.set(sessionId, cachedSeq);
+      }
+      const prevCommitted = lastCommittedServerSeqBySession.get(sessionId) ?? 0;
+      if (cachedSeq > prevCommitted) {
+        lastCommittedServerSeqBySession.set(sessionId, cachedSeq);
+      }
+      hydratedSessions.add(sessionId);
+      seedAppliedSessionEventSeq(state, sessionId, cachedSeq);
+    }
+  };
+
+  const isHostUnavailableForPolling = (nodeId: string): boolean => {
+    const host = state.hosts.find((h) => h.id === nodeId);
+    return Boolean(
+      host &&
+        (host.status === "offline" ||
+          host.status === "reconnecting" ||
+          host.status === "connecting" ||
+          host.status === "starting"),
+    );
+  };
 
   const hasActiveSubagentChildren = (parentId: string): boolean =>
     state.sessions.some(
@@ -423,41 +565,115 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           child.status === "question"),
     );
 
-  const scheduleTimer = (
+  const clearTimer = (sessionId: string): void => {
+    const existing = timers.get(sessionId);
+    if (existing) {
+      clearTimeout(existing);
+      timers.delete(sessionId);
+    }
+  };
+
+  const scheduleNextPoll = (
     nodeId: string,
     sessionId: string,
-    intervalMs: number,
+    delayMs: number,
+    expectedGen: number,
   ): void => {
-    if (
-      timers.has(sessionId) &&
-      timerIntervals.get(sessionId) === intervalMs
-    ) {
-      return;
-    }
-    const existingTimer = timers.get(sessionId);
-    if (existingTimer) {
-      clearInterval(existingTimer);
-    }
-    const timer = setInterval(() => {
-      void pollOnce(nodeId, sessionId);
-    }, intervalMs);
+    clearTimer(sessionId);
+    if ((pollGeneration.get(sessionId) ?? 0) !== expectedGen) return;
+    if (!pollingSessions.has(sessionId) || pausedSessions.has(sessionId)) return;
+    const timer = setTimeout(() => {
+      timers.delete(sessionId);
+      if ((pollGeneration.get(sessionId) ?? 0) !== expectedGen) return;
+      if (!pollingSessions.has(sessionId) || pausedSessions.has(sessionId)) {
+        return;
+      }
+      void pollOnceWithMode(nodeId, sessionId, true);
+    }, Math.max(0, delayMs));
     timers.set(sessionId, timer);
-    timerIntervals.set(sessionId, intervalMs);
+  };
+
+  const pauseSession = (nodeId: string, sessionId: string): void => {
+    clearTimer(sessionId);
+    pausedSessions.set(sessionId, nodeId);
   };
 
   const pollOnceInternal = async (
     nodeId: string,
     sessionId: string,
     forceFullReplay = false,
+    fromActiveLoop = false,
   ): Promise<void> => {
     if (!api.runtime?.sessionEvents) return;
+    const isActiveLoop = fromActiveLoop || pollingSessions.has(sessionId);
+    if (isActiveLoop && isHostUnavailableForPolling(nodeId)) {
+      pauseSession(nodeId, sessionId);
+      return;
+    }
+
     const gen = pollGeneration.get(sessionId) ?? 0;
     const sinceSeq = forceFullReplay ? 0 : (lastSeqBySession.get(sessionId) ?? 0);
+    const isIncremental = !forceFullReplay && hydratedSessions.has(sessionId);
+    const waitMs = isActiveLoop && isIncremental ? longPollWaitMs : 0;
+    const lastMetaVersion = isIncremental
+      ? metaVersionBySession.get(sessionId)
+      : undefined;
+
     const res = await safeInvoke(() =>
-      api.runtime?.sessionEvents({ nodeId, sessionId, sinceSeq }),
+      api.runtime?.sessionEvents({
+        nodeId,
+        sessionId,
+        sinceSeq,
+        waitMs,
+        ...(isIncremental
+          ? {
+              includeMeta: false,
+              ...(lastMetaVersion ? { metaVersion: lastMetaVersion } : {}),
+            }
+          : {}),
+      }),
     );
     if ((pollGeneration.get(sessionId) ?? 0) !== gen) return;
-    if (!res?.ok || !res.data) return;
+
+    if (!res?.ok || !res.data) {
+      const nextErrors = (consecutiveErrorsBySession.get(sessionId) ?? 0) + 1;
+      consecutiveErrorsBySession.set(sessionId, nextErrors);
+
+      const hasCachedMessages = Boolean(
+        state.messagesBySession[sessionId] &&
+          state.messagesBySession[sessionId]!.length > 0,
+      );
+      if (!hydratedSessions.has(sessionId) && !hasCachedMessages) {
+        if (!state.historyStatusBySession) state.historyStatusBySession = {};
+        state.historyStatusBySession[sessionId] = "error";
+        const errRaw = res?.error?.trim() || res?.code?.trim();
+        recordScopedErrorOnState(state, {
+          scope: "session",
+          hostId: nodeId,
+          sessionId,
+          code: res?.code,
+          rawError: res?.error ?? res?.code,
+          message: errRaw ? formatUserError(errRaw) : "加载会话历史失败",
+        });
+        emit();
+      }
+
+      if (pollingSessions.has(sessionId)) {
+        if (isHostUnavailableForPolling(nodeId)) {
+          pauseSession(nodeId, sessionId);
+        } else {
+          const backoffIdx = Math.min(
+            nextErrors - 1,
+            errorBackoffScheduleMs.length - 1,
+          );
+          const backoffMs = errorBackoffScheduleMs[backoffIdx] ?? 15_000;
+          scheduleNextPoll(nodeId, sessionId, backoffMs, gen);
+        }
+      }
+      return;
+    }
+
+    consecutiveErrorsBySession.delete(sessionId);
 
     const response = res.data;
     const serverLastSeq =
@@ -468,19 +684,62 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           ? response.session.lastSeq
           : undefined;
     const serverTruncated = response.truncated === true;
+    const serverResetRequired =
+      (response as { readonly resetRequired?: unknown }).resetRequired === true;
     const cursorRegressed =
       !forceFullReplay &&
       sinceSeq > 0 &&
       serverLastSeq !== undefined &&
       serverLastSeq < sinceSeq;
+    const cachedEntry =
+      seededCacheBySession.get(sessionId) ??
+      sessionHistoryCache?.getSync(nodeId, sessionId) ??
+      null;
+    const cacheInvalidated = Boolean(
+      cachedEntry &&
+        shouldInvalidateCachedHistory({
+          protocol: "acp",
+          cached: cachedEntry,
+          truncated: serverTruncated,
+          resetRequired: serverResetRequired,
+          serverLastSeq,
+        }),
+    );
 
-    // If the server's lastSeq regressed without signaling truncation,
-    // immediately perform one full replay from seq 0 so history stays intact.
-    if (cursorRegressed && !serverTruncated) {
+    if (cacheInvalidated) {
+      seededCacheBySession.delete(sessionId);
+      clearCacheWriteTimer(sessionId);
+      void sessionHistoryCache?.delete(nodeId, sessionId);
+    }
+
+    // If the server's lastSeq regressed or resetRequired without signaling
+    // truncation, immediately perform one clean full replay from seq 0 so
+    // history stays authoritative and fails closed.
+    if (!forceFullReplay && (cursorRegressed || serverResetRequired) && !serverTruncated) {
       lastSeqBySession.set(sessionId, 0);
+      lastCommittedServerSeqBySession.delete(sessionId);
+      metaVersionBySession.delete(sessionId);
+      hydratedSessions.delete(sessionId);
+      if (cacheInvalidated) {
+        state.messagesBySession[sessionId] = [];
+      }
       resetAppliedSessionEventState(state, sessionId);
-      await pollOnceInternal(nodeId, sessionId, true);
+      await pollOnceInternal(nodeId, sessionId, true, fromActiveLoop);
       return;
+    }
+
+    if (serverTruncated || forceFullReplay) {
+      metaVersionBySession.delete(sessionId);
+      if (cacheInvalidated && response.events.length === 0) {
+        state.messagesBySession[sessionId] = [];
+        resetAppliedSessionEventState(state, sessionId);
+      }
+    }
+    if (
+      typeof response.metaVersion === "string" &&
+      response.metaVersion.trim().length > 0
+    ) {
+      metaVersionBySession.set(sessionId, response.metaVersion.trim());
     }
 
     const existingList = state.messagesBySession[sessionId];
@@ -495,6 +754,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     const forceCleanRebuild =
       forceFullReplay || hasOnlyOptimisticBeforeInitialHydrate;
 
+    const clearedError = clearSessionErrorsOnState(state, sessionId);
     const applied = applyMetisSessionEventsToDesktopState(
       state,
       nodeId,
@@ -518,6 +778,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         },
       },
     );
+    if (applied.appliedEvents > 0 || cacheInvalidated || forceCleanRebuild) {
+      onMessagesMutated?.(sessionId);
+    }
 
     const maxEventSeq = response.events.reduce(
       (max, ev) => (ev.seq > max ? ev.seq : max),
@@ -532,6 +795,19 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         );
     lastSeqBySession.set(sessionId, nextSeq);
     hydratedSessions.add(sessionId);
+    seededCacheBySession.delete(sessionId);
+    const currentMsgs = state.messagesBySession[sessionId];
+    if (
+      currentMsgs &&
+      extractCommittedMessagesForCache(currentMsgs).length === currentMsgs.length
+    ) {
+      lastCommittedServerSeqBySession.set(sessionId, nextSeq);
+    }
+
+    if (!state.historyStatusBySession) state.historyStatusBySession = {};
+    const historyStatusChanged =
+      state.historyStatusBySession[sessionId] !== "ready";
+    state.historyStatusBySession[sessionId] = "ready";
 
     const currentSess = state.sessions.find((s) => s.id === sessionId);
     const isArchivedNow = Boolean(
@@ -550,28 +826,101 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           effectiveState === "approval" ||
           effectiveState === "question");
 
+    const needsPaginationDrain =
+      response.hasMore === true &&
+      response.events.length > 0 &&
+      nextSeq > sinceSeq;
+
     if (isArchivedNow) {
-      if (timers.has(sessionId)) stopPolling(sessionId);
+      if (needsPaginationDrain) {
+        if (!isHostUnavailableForPolling(nodeId)) {
+          scheduleNextPoll(nodeId, sessionId, 0, gen);
+        }
+      } else {
+        if (pollingSessions.has(sessionId)) stopPolling(sessionId);
+        const alreadyFreshInCache =
+          applied.appliedEvents === 0 &&
+          !cacheInvalidated &&
+          cachedEntry !== null &&
+          cachedEntry.watermark.lastSeq === nextSeq;
+        if (!alreadyFreshInCache) {
+          persistSessionCacheNow(nodeId, sessionId, nextSeq);
+        }
+      }
     } else if (selfActive) {
-      if (timers.has(sessionId)) {
-        scheduleTimer(nodeId, sessionId, activePollMs);
+      onSessionRunning?.(nodeId, sessionId);
+      if (applied.appliedEvents > 0 || cacheInvalidated) {
+        scheduleDebouncedCacheWrite(nodeId, sessionId, nextSeq);
+      }
+      if (pollingSessions.has(sessionId)) {
+        if (isHostUnavailableForPolling(nodeId)) {
+          pauseSession(nodeId, sessionId);
+        } else {
+          scheduleNextPoll(
+            nodeId,
+            sessionId,
+            response.hasMore ? 0 : activePollMs,
+            gen,
+          );
+        }
       }
     } else if (activeChildren) {
-      scheduleTimer(nodeId, sessionId, childWaitPollMs);
-    } else if (timers.has(sessionId)) {
-      stopPolling(sessionId);
+      if (applied.appliedEvents > 0 || cacheInvalidated) {
+        persistSessionCacheNow(nodeId, sessionId, nextSeq);
+      }
+      if (!pollingSessions.has(sessionId)) {
+        pollingSessions.set(sessionId, nodeId);
+      }
+      if (isHostUnavailableForPolling(nodeId)) {
+        pauseSession(nodeId, sessionId);
+      } else {
+        scheduleNextPoll(
+          nodeId,
+          sessionId,
+          needsPaginationDrain ? 0 : childWaitPollMs,
+          gen,
+        );
+      }
+    } else {
+      if (needsPaginationDrain) {
+        if (!isHostUnavailableForPolling(nodeId)) {
+          scheduleNextPoll(nodeId, sessionId, 0, gen);
+        }
+      } else {
+        if (pollingSessions.has(sessionId)) {
+          stopPolling(sessionId);
+        }
+        const alreadyFreshInCache =
+          applied.appliedEvents === 0 &&
+          !cacheInvalidated &&
+          cachedEntry !== null &&
+          cachedEntry.watermark.lastSeq === nextSeq;
+        if (!alreadyFreshInCache) {
+          persistSessionCacheNow(nodeId, sessionId, nextSeq);
+        }
+        onSessionSettled?.(nodeId, sessionId);
+      }
     }
 
-    if (applied.changed) emit();
+    if (applied.changed || historyStatusChanged || clearedError || cacheInvalidated) emit();
   };
 
-  const pollOnce = async (nodeId: string, sessionId: string): Promise<void> => {
+  const pollOnceWithMode = async (
+    nodeId: string,
+    sessionId: string,
+    fromActiveLoop: boolean,
+  ): Promise<void> => {
     const existingFlight = inFlightPolls.get(sessionId);
     if (existingFlight) {
       await existingFlight;
       return;
     }
-    const task = pollOnceInternal(nodeId, sessionId, false).finally(() => {
+    const task = pollOnceInternal(
+      nodeId,
+      sessionId,
+      false,
+      fromActiveLoop,
+    ).finally(() => {
       if (inFlightPolls.get(sessionId) === task) {
         inFlightPolls.delete(sessionId);
       }
@@ -579,6 +928,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     inFlightPolls.set(sessionId, task);
     await task;
   };
+
+  const pollOnce = async (nodeId: string, sessionId: string): Promise<void> =>
+    pollOnceWithMode(nodeId, sessionId, false);
 
   const hydrateIfNeeded = async (
     nodeId: string,
@@ -594,32 +946,64 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
   const stopPolling = (sessionId: string): void => {
     pollGeneration.set(sessionId, (pollGeneration.get(sessionId) ?? 0) + 1);
     inFlightPolls.delete(sessionId);
-    const t = timers.get(sessionId);
-    if (t) {
-      clearInterval(t);
-      timers.delete(sessionId);
-    }
-    timerIntervals.delete(sessionId);
+    pollingSessions.delete(sessionId);
+    pausedSessions.delete(sessionId);
+    consecutiveErrorsBySession.delete(sessionId);
+    clearTimer(sessionId);
   };
 
   const startPolling = (nodeId: string, sessionId: string): void => {
-    const sess = state.sessions.find((s) => s.id === sessionId);
-    const selfActive =
-      !sess ||
-      sess.status === "running" ||
-      sess.status === "approval" ||
-      sess.status === "question";
-    const intervalMs =
-      !selfActive && hasActiveSubagentChildren(sessionId)
-        ? childWaitPollMs
-        : activePollMs;
-    scheduleTimer(nodeId, sessionId, intervalMs);
+    pollingSessions.set(sessionId, nodeId);
+    if (isHostUnavailableForPolling(nodeId)) {
+      pauseSession(nodeId, sessionId);
+      return;
+    }
+    pausedSessions.delete(sessionId);
+    clearTimer(sessionId);
     if (!inFlightPolls.has(sessionId)) {
-      void pollOnce(nodeId, sessionId);
+      void pollOnceWithMode(nodeId, sessionId, true);
     }
   };
 
-  const isPolling = (sessionId: string): boolean => timers.has(sessionId);
+  const onHostStatusChanged = (nodeId: string, status: HostStatus): void => {
+    if (
+      status === "offline" ||
+      status === "reconnecting" ||
+      status === "connecting" ||
+      status === "starting"
+    ) {
+      for (const [sid, pollNodeId] of pollingSessions.entries()) {
+        if (pollNodeId !== nodeId) continue;
+        pollGeneration.set(sid, (pollGeneration.get(sid) ?? 0) + 1);
+        inFlightPolls.delete(sid);
+        pauseSession(nodeId, sid);
+      }
+      return;
+    }
+    if (status === "online") {
+      const toResume: string[] = [];
+      for (const [sid, pausedNodeId] of pausedSessions.entries()) {
+        if (pausedNodeId === nodeId) {
+          toResume.push(sid);
+        }
+      }
+      for (const sid of toResume) {
+        pausedSessions.delete(sid);
+        consecutiveErrorsBySession.delete(sid);
+        const sess = state.sessions.find((s) => s.id === sid);
+        if (sess?.archived) {
+          stopPolling(sid);
+          continue;
+        }
+        if (pollingSessions.has(sid)) {
+          startPolling(nodeId, sid);
+        }
+      }
+    }
+  };
+
+  const isPolling = (sessionId: string): boolean =>
+    pollingSessions.has(sessionId) && !pausedSessions.has(sessionId);
 
   const resolvePermissionOptionId = (
     requestId: string,
@@ -650,20 +1034,29 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     startPolling,
     stopPolling,
     pollOnce,
+    seedFromCache,
     hydrateIfNeeded,
     isHydrated,
     isPolling,
+    onHostStatusChanged,
     resolvePermissionOptionId,
     clearPermissionOptions,
     dispose() {
-      for (const sid of timers.keys()) {
+      for (const sid of pollingSessions.keys()) {
         pollGeneration.set(sid, (pollGeneration.get(sid) ?? 0) + 1);
       }
-      for (const t of timers.values()) clearInterval(t);
+      for (const t of timers.values()) clearTimeout(t);
       timers.clear();
-      timerIntervals.clear();
+      for (const t of cacheWriteTimers.values()) clearTimeout(t);
+      cacheWriteTimers.clear();
+      seededCacheBySession.clear();
+      pollingSessions.clear();
+      pausedSessions.clear();
+      consecutiveErrorsBySession.clear();
       inFlightPolls.clear();
       hydratedSessions.clear();
+      lastCommittedServerSeqBySession.clear();
+      metaVersionBySession.clear();
       permOptionsByRequest.clear();
     },
   };

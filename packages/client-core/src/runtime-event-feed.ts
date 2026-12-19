@@ -29,6 +29,7 @@ export interface SessionEventBatch {
   readonly hasMore: boolean
   readonly truncated: boolean
   readonly metadata: SessionEventFeedMetadata
+  readonly metaVersion?: string
 }
 
 export type SessionEventBatchListener = (batch: SessionEventBatch) => void
@@ -41,12 +42,31 @@ export interface SessionEventFeedOptions {
   readonly pollIntervalMs?: number
   /** Optional maximum number of events requested per poll batch. */
   readonly limit?: number
-  /** Whether `start()` should also trigger an immediate `pollOnce()` (default: `false`). */
+  /**
+   * Optional server-side long-poll wait window in milliseconds. When `> 0`, passes `waitMs`
+   * to `getSessionEvents` and immediately re-polls after each response instead of waiting
+   * a fixed `pollIntervalMs`.
+   */
+  readonly waitMs?: number
+  /**
+   * When `false`, once the feed has hydrated a `metaVersion` from the server it requests
+   * `includeMeta: false, metaVersion: lastMetaVersion` so unchanged bulky metadata is omitted.
+   */
+  readonly includeMeta?: boolean
+  /** Initial exponential error backoff delay in milliseconds (default: `500`). */
+  readonly initialErrorBackoffMs?: number
+  /** Maximum exponential error backoff delay in milliseconds (default: `15_000`). */
+  readonly maxErrorBackoffMs?: number
+  /** Whether `start()` should also trigger an immediate `pollOnce()` (default: `false`, or `true` when `waitMs > 0`). */
   readonly immediate?: boolean
   /** Injectable interval scheduler for deterministic testing. */
   readonly setInterval?: (callback: () => void, intervalMs: number) => unknown
   /** Injectable interval canceller paired with `setInterval`. */
   readonly clearInterval?: (handle: unknown) => void
+  /** Injectable timeout scheduler for deterministic testing (long-poll re-poll, `hasMore` drain, error backoff). */
+  readonly setTimeout?: (callback: () => void, delayMs: number) => unknown
+  /** Injectable timeout canceller paired with `setTimeout`. */
+  readonly clearTimeout?: (handle: unknown) => void
   /** Optional hook invoked when a background scheduled poll rejects. */
   readonly onError?: (error: unknown) => void
 }
@@ -173,12 +193,38 @@ export function createSessionEventFeed(
     typeof options.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0
       ? Math.floor(options.limit)
       : undefined
+  const waitMs =
+    typeof options.waitMs === 'number' && Number.isFinite(options.waitMs) && options.waitMs > 0
+      ? Math.floor(options.waitMs)
+      : 0
+  const useLongPoll = waitMs > 0
+  const omitUnchangedMeta = options.includeMeta === false
+  const initialErrorBackoffMs =
+    typeof options.initialErrorBackoffMs === 'number' &&
+    Number.isFinite(options.initialErrorBackoffMs) &&
+    options.initialErrorBackoffMs > 0
+      ? Math.floor(options.initialErrorBackoffMs)
+      : 500
+  const maxErrorBackoffMs =
+    typeof options.maxErrorBackoffMs === 'number' &&
+    Number.isFinite(options.maxErrorBackoffMs) &&
+    options.maxErrorBackoffMs > 0
+      ? Math.max(initialErrorBackoffMs, Math.floor(options.maxErrorBackoffMs))
+      : Math.max(initialErrorBackoffMs, 15_000)
+
   const scheduleInterval =
     options.setInterval ?? ((callback: () => void, ms: number) => globalThis.setInterval(callback, ms))
   const cancelInterval =
     options.clearInterval ??
     ((handle: unknown) => {
       globalThis.clearInterval(handle as ReturnType<typeof globalThis.setInterval>)
+    })
+  const scheduleTimeout =
+    options.setTimeout ?? ((callback: () => void, ms: number) => globalThis.setTimeout(callback, ms))
+  const cancelTimeout =
+    options.clearTimeout ??
+    ((handle: unknown) => {
+      globalThis.clearTimeout(handle as ReturnType<typeof globalThis.setTimeout>)
     })
 
   let cursor =
@@ -188,11 +234,45 @@ export function createSessionEventFeed(
       ? Math.floor(options.initialSinceSeq)
       : 0
   let metadata: SessionEventFeedMetadata = {}
+  let lastMetaVersion: string | undefined
   let timerHandle: unknown = null
+  let loopTimerHandle: unknown = null
+  let drainTimerHandle: unknown = null
+  let backoffTimerHandle: unknown = null
+  let backingOff = false
+  let consecutiveErrors = 0
   let running = false
   let generation = 0
   let inFlight: Promise<SessionEventBatch> | null = null
+  let activeController: AbortController | null = null
   const listeners = new Set<SessionEventBatchListener>()
+
+  function clearTimeoutHandle(handle: unknown): void {
+    if (handle !== null && handle !== undefined) {
+      cancelTimeout(handle)
+    }
+  }
+
+  function clearAllPendingTimeouts(): void {
+    clearTimeoutHandle(loopTimerHandle)
+    loopTimerHandle = null
+    clearTimeoutHandle(drainTimerHandle)
+    drainTimerHandle = null
+    clearTimeoutHandle(backoffTimerHandle)
+    backoffTimerHandle = null
+    backingOff = false
+  }
+
+  function abortInFlight(): void {
+    const ctrl = activeController
+    activeController = null
+    ctrl?.abort()
+  }
+
+  function computeErrorBackoffMs(): number {
+    const raw = initialErrorBackoffMs * 2 ** consecutiveErrors
+    return Math.min(maxErrorBackoffMs, Number.isFinite(raw) ? Math.floor(raw) : maxErrorBackoffMs)
+  }
 
   function batchDedupKey(event: MetisSessionEvent): string {
     if (event.kind === 'tool_call') {
@@ -208,12 +288,24 @@ export function createSessionEventFeed(
   }
 
   async function executePoll(pollGen: number): Promise<SessionEventBatch> {
+    const shouldOmitMeta = omitUnchangedMeta && lastMetaVersion !== undefined
     const query = {
       sessionId,
       sinceSeq: cursor,
       ...(limit !== undefined ? { limit } : {}),
+      ...(waitMs > 0 ? { waitMs } : {}),
+      ...(shouldOmitMeta ? { includeMeta: false, metaVersion: lastMetaVersion } : {}),
     }
-    const response = await client.getSessionEvents(query)
+    const controller = new AbortController()
+    activeController = controller
+    let response: HostSessionEventsResponse
+    try {
+      response = await client.getSessionEvents(query, { signal: controller.signal })
+    } finally {
+      if (activeController === controller) {
+        activeController = null
+      }
+    }
     if (pollGen !== generation) {
       return {
         sessionId: response.sessionId || sessionId,
@@ -223,6 +315,7 @@ export function createSessionEventFeed(
         hasMore: false,
         truncated: false,
         metadata,
+        ...(lastMetaVersion !== undefined ? { metaVersion: lastMetaVersion } : {}),
       }
     }
     const truncated = response.truncated === true
@@ -246,6 +339,10 @@ export function createSessionEventFeed(
       cursor = Math.max(cursor, response.lastSeq, maxEventSeq)
     }
 
+    if (typeof response.metaVersion === 'string' && response.metaVersion.trim().length > 0) {
+      lastMetaVersion = response.metaVersion.trim()
+    }
+
     const nextMetadata = mergeMetadata(metadata, dedupedEvents, response)
     const didMetadataChange = !metadataEqual(metadata, nextMetadata)
     metadata = nextMetadata
@@ -258,6 +355,7 @@ export function createSessionEventFeed(
       hasMore: response.hasMore,
       truncated,
       metadata,
+      ...(lastMetaVersion !== undefined ? { metaVersion: lastMetaVersion } : {}),
     }
 
     if (dedupedEvents.length > 0 || truncated || didMetadataChange) {
@@ -283,13 +381,85 @@ export function createSessionEventFeed(
     return pending
   }
 
-  function triggerScheduledPoll(): void {
+  function scheduleLongPollNext(delayMs: number, expectedGen: number): void {
+    clearTimeoutHandle(loopTimerHandle)
+    loopTimerHandle = scheduleTimeout(() => {
+      loopTimerHandle = null
+      if (!running || expectedGen !== generation) return
+      runLongPollIteration()
+    }, delayMs)
+  }
+
+  function runLongPollIteration(): void {
+    if (!running) return
     const pollGen = generation
-    void pollOnce().catch((error: unknown) => {
-      if (pollGen === generation && running) {
-        options.onError?.(error)
-      }
-    })
+    void pollOnce().then(
+      () => {
+        if (!running || pollGen !== generation) return
+        consecutiveErrors = 0
+        scheduleLongPollNext(0, pollGen)
+      },
+      (error: unknown) => {
+        if (!running || pollGen !== generation) return
+        try {
+          options.onError?.(error)
+        } catch {
+          // Isolate consumer callback errors from the feed loop.
+        }
+        if (!running || pollGen !== generation) return
+        const delayMs = computeErrorBackoffMs()
+        consecutiveErrors += 1
+        scheduleLongPollNext(delayMs, pollGen)
+      },
+    )
+  }
+
+  function triggerScheduledPoll(): void {
+    if (!running) return
+    const pollGen = generation
+    void pollOnce().then(
+      (batch) => {
+        if (!running || pollGen !== generation) return
+        consecutiveErrors = 0
+        if (backingOff) {
+          backingOff = false
+          clearTimeoutHandle(backoffTimerHandle)
+          backoffTimerHandle = null
+        }
+        if (batch.hasMore) {
+          clearTimeoutHandle(drainTimerHandle)
+          drainTimerHandle = scheduleTimeout(() => {
+            drainTimerHandle = null
+            if (!running || pollGen !== generation) return
+            triggerScheduledPoll()
+          }, 0)
+        }
+      },
+      (error: unknown) => {
+        if (pollGen !== generation || !running) return
+        try {
+          options.onError?.(error)
+        } catch {
+          // Isolate consumer callback errors from the feed loop.
+        }
+        if (pollGen !== generation || !running) return
+        const delayMs = computeErrorBackoffMs()
+        consecutiveErrors += 1
+        backingOff = true
+        clearTimeoutHandle(backoffTimerHandle)
+        backoffTimerHandle = scheduleTimeout(() => {
+          backoffTimerHandle = null
+          backingOff = false
+          if (!running || pollGen !== generation) return
+          triggerScheduledPoll()
+        }, delayMs)
+      },
+    )
+  }
+
+  function onIntervalTick(): void {
+    if (!running || backingOff || inFlight !== null) return
+    triggerScheduledPoll()
   }
 
   return {
@@ -299,7 +469,17 @@ export function createSessionEventFeed(
     start(): void {
       if (running) return
       running = true
-      timerHandle = scheduleInterval(triggerScheduledPoll, pollIntervalMs)
+      consecutiveErrors = 0
+      backingOff = false
+      if (useLongPoll) {
+        if (options.immediate === false) {
+          scheduleLongPollNext(pollIntervalMs, generation)
+        } else {
+          runLongPollIteration()
+        }
+        return
+      }
+      timerHandle = scheduleInterval(onIntervalTick, pollIntervalMs)
       if (options.immediate === true) {
         triggerScheduledPoll()
       }
@@ -310,9 +490,14 @@ export function createSessionEventFeed(
       running = false
       generation += 1
       inFlight = null
+      consecutiveErrors = 0
+      abortInFlight()
+      clearAllPendingTimeouts()
       const handle = timerHandle
       timerHandle = null
-      cancelInterval(handle)
+      if (handle !== null) {
+        cancelInterval(handle)
+      }
     },
 
     isRunning(): boolean {
@@ -326,10 +511,17 @@ export function createSessionEventFeed(
     resetCursor(sinceSeq = 0): void {
       generation += 1
       inFlight = null
+      lastMetaVersion = undefined
+      consecutiveErrors = 0
+      abortInFlight()
+      clearAllPendingTimeouts()
       cursor =
         typeof sinceSeq === 'number' && Number.isFinite(sinceSeq) && sinceSeq >= 0
           ? Math.floor(sinceSeq)
           : 0
+      if (running && useLongPoll) {
+        scheduleLongPollNext(0, generation)
+      }
     },
 
     getMetadata(): SessionEventFeedMetadata {

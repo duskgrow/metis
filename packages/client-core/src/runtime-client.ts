@@ -89,7 +89,10 @@ export interface MetisRuntimeClient {
   archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse>
   restoreSession(req: HostSessionRestoreRequest): Promise<HostSessionMutationResponse>
   deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse>
-  getSessionEvents(query: HostSessionEventsQuery): Promise<HostSessionEventsResponse>
+  getSessionEvents(
+    query: HostSessionEventsQuery,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<HostSessionEventsResponse>
 }
 
 const SLASH_COMMAND_SOURCES: ReadonlySet<string> = new Set<SlashCommandSource>([
@@ -1322,6 +1325,7 @@ function normalizeSessionEventsResponse(
     typeof raw.subagentCanCancel === 'boolean' ? raw.subagentCanCancel : undefined
   const session = normalizeSessionSummary(raw.session)
   const engine = normalizeEventsEngineSummary(raw.engine)
+  const metaVersion = nonEmptyString(raw.metaVersion)
 
   return {
     sessionId,
@@ -1347,6 +1351,7 @@ function normalizeSessionEventsResponse(
     ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
     ...(session !== undefined ? { session } : {}),
     ...(engine !== undefined ? { engine } : {}),
+    ...(metaVersion !== undefined ? { metaVersion } : {}),
   }
 }
 
@@ -1376,6 +1381,17 @@ export function buildSessionEventsPath(query: HostSessionEventsQuery): string {
   const limit = nonNegativeInt(query.limit)
   if (limit !== undefined && limit > 0) {
     params.set('limit', String(limit))
+  }
+  const waitMs = nonNegativeInt(query.waitMs)
+  if (waitMs !== undefined && waitMs > 0) {
+    params.set('waitMs', String(waitMs))
+  }
+  if (query.includeMeta === false) {
+    params.set('includeMeta', '0')
+  }
+  const metaVersion = nonEmptyString(query.metaVersion)
+  if (metaVersion !== undefined) {
+    params.set('metaVersion', metaVersion)
   }
   return `${METIS_RUNTIME_ROUTES.sessionEvents}?${params.toString()}`
 }
@@ -1752,9 +1768,15 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       }
     },
 
-    async getSessionEvents(query: HostSessionEventsQuery): Promise<HostSessionEventsResponse> {
+    async getSessionEvents(
+      query: HostSessionEventsQuery,
+      options?: { readonly signal?: AbortSignal },
+    ): Promise<HostSessionEventsResponse> {
       const path = buildSessionEventsPath(query)
-      const raw = await transport.fetchJson(path)
+      const raw =
+        options?.signal !== undefined
+          ? await transport.fetchJson(path, { signal: options.signal })
+          : await transport.fetchJson(path)
       return normalizeSessionEventsResponse(raw, query)
     },
   }

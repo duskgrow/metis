@@ -4,7 +4,6 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  readdirSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -42,6 +41,11 @@ import {
   parseHostPermissionMode,
   type HostPermissionMode,
 } from './permission-policy.ts'
+import {
+  SessionEventBus,
+  clampSessionEventsWaitMs,
+  computeSessionMetaVersion,
+} from './session-event-bus.ts'
 import {
   AcpClient,
   AcpSupervisor,
@@ -357,6 +361,8 @@ export interface MetisAcpServiceOptions {
   readonly discoverAgySubagents?: typeof discoverAgySubagents
   readonly readAgySubagentTranscript?: typeof readAgySubagentTranscript
   readonly readAgySubagentTranscriptEntries?: typeof readAgySubagentTranscriptEntries
+  /** Optional shared session event bus for long-poll wakeup (created automatically when omitted). */
+  readonly eventBus?: SessionEventBus
   readonly probeClient?: (
     driver: AcpEngineDriver,
     commandOverride?: string,
@@ -1504,12 +1510,16 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   private readonly discoverAgySubagentsImpl: typeof discoverAgySubagents
   private readonly readAgySubagentTranscriptEntriesImpl: typeof readAgySubagentTranscriptEntries
   private readonly supervisor: AcpSupervisor
+  private readonly eventBus: SessionEventBus
   private runtimeEnvPromise?: Promise<NodeJS.ProcessEnv>
   private readonly engineCache = new Map<string, EngineRuntimeCache>()
   private readonly quotaInFlight = new Map<string, Promise<DriverQuotaProbeOutcome>>()
   private readonly lastQuotaProbeAt = new Map<string, number>()
   private quotaRevision = 0
   private readonly trackedSessions = new Map<string, TrackedSession>()
+  private persistedLoaded = false
+  private persistedLoadPromise?: Promise<void>
+  private disposed = false
   private readonly dirtySessions = new Set<string>()
   private readonly flushTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly respawningSessions = new Map<string, Promise<void>>()
@@ -1540,8 +1550,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             return events.map((event) => ({ event }))
           }
         : readAgySubagentTranscriptEntries)
+    this.eventBus = options.eventBus ?? new SessionEventBus()
     this.config = this.loadConfig()
-    this.loadPersistedSessions()
+    this.persistedLoadPromise = this.loadPersistedSessionsAsync()
 
     this.supervisor =
       options.supervisor ??
@@ -1560,6 +1571,56 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }, 60_000)
       this.idleTimer.unref?.()
     }
+  }
+
+  /** Return the shared in-process wakeup bus for session event long-polling. */
+  getEventBus(): SessionEventBus {
+    return this.eventBus
+  }
+
+  /** Whether the async persisted session warm-up has finished. */
+  isPersistedSessionsLoaded(): boolean {
+    return this.persistedLoaded
+  }
+
+  /** Await single-flight async loading of persisted ACP session files from disk. */
+  async ensurePersistedSessionsLoaded(): Promise<void> {
+    if (this.persistedLoaded) return
+    if (this.persistedLoadPromise) {
+      await this.persistedLoadPromise
+    }
+  }
+
+  private computeTrackedMetaVersion(
+    tracked: TrackedSession,
+    engine?: AcpEngineSummary,
+  ): string {
+    const subagentChildren = this.buildSubagentChildrenSummary(tracked)?.map((child) => ({
+      id: child.id,
+      mode: child.mode,
+      label: child.label,
+      name: child.name,
+      state: this.trackedSessions.get(child.id)?.state,
+    }))
+    return computeSessionMetaVersion({
+      state: tracked.state,
+      archived: tracked.archived,
+      model: tracked.model,
+      effort: tracked.thoughtLevel,
+      permissionMode: this.resolvePermissionMode(tracked),
+      title: tracked.title,
+      configOptions: tracked.configOptions,
+      availableCommands: tracked.availableCommands,
+      quotaRevision: this.quotaRevision,
+      engineTierId: engine?.tier?.id ?? tracked.tier?.id,
+      engineQuotaCooldownUntilMs: engine?.quotaCooldownUntilMs,
+      engineQuotaCapturedAtMs: engine?.quota?.capturedAtMs,
+      subagentChildren,
+      subagentLabel: tracked.subagentLabel,
+      subagentName: tracked.subagentName,
+      subagentCanCancel: tracked.subagentCanCancel,
+      pendingPermissionIds: Array.from(tracked.pendingPermissions.keys()),
+    })
   }
 
   private getRuntimeEnv(): Promise<NodeJS.ProcessEnv> {
@@ -1758,6 +1819,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   }
 
   async disconnectEngine(driverId: string): Promise<void> {
+    await this.ensurePersistedSessionsLoaded()
     const matchingKeys = [...this.trackedSessions.values()]
       .filter((s) => s.driverId === driverId)
       .map((s) => s.sessionId)
@@ -2239,6 +2301,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   }
 
   async refreshAgySubagents(opts?: { readonly force?: boolean }): Promise<void> {
+    await this.ensurePersistedSessionsLoaded()
     const nowMs = this.now()
     const parents: TrackedSession[] = []
     for (const tracked of this.trackedSessions.values()) {
@@ -2275,6 +2338,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     sessionId: string,
     opts?: { readonly force?: boolean },
   ): Promise<void> {
+    await this.ensurePersistedSessionsLoaded()
     const tracked = this.trackedSessions.get(sessionId)
     if (!tracked) return
     if (this.usesAgyBrainSidecar(tracked)) {
@@ -2313,6 +2377,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         tracked.state = 'idle'
       }
       this.flushSessionNow(tracked)
+      this.eventBus.notify(key)
     }
     return reaped
   }
@@ -2385,6 +2450,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.trackedSessions.set(sessionKey, tracked)
     await this.ensureEnginePermissionBaseline(tracked)
     this.flushSessionNow(tracked)
+    this.eventBus.notify(sessionKey)
     return this.toSessionSummary(tracked)
   }
 
@@ -2394,6 +2460,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly resetRequired?: boolean
     readonly hasPriorMessages?: boolean
     readonly engine?: AcpEngineSummary
+    readonly metaVersion: string
   } {
     const tracked = this.trackedSessions.get(sessionId)
     if (!tracked) {
@@ -2401,6 +2468,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
     const lastSeq = tracked.nextSeq - 1
     const driver = this.getDriver(tracked.driverId)
+    const engine = driver ? this.buildEngineSummary(driver) : undefined
+    const metaVersion = this.computeTrackedMetaVersion(tracked, engine)
     const cursorLaggingCompaction =
       sinceSeq > 0 && tracked.compactedUpToSeq > 0 && sinceSeq < tracked.compactedUpToSeq
     const cursorRegressed = sinceSeq > 0 && sinceSeq > lastSeq
@@ -2409,7 +2478,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         session: this.toSessionSummary(tracked),
         events: coalesceSessionEvents(tracked.events),
         resetRequired: true,
-        ...(driver ? { engine: this.buildEngineSummary(driver) } : {}),
+        ...(engine ? { engine } : {}),
+        metaVersion,
       }
     }
     const events =
@@ -2430,8 +2500,81 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       session: this.toSessionSummary(tracked),
       events,
       ...(hasPriorMessages !== undefined ? { hasPriorMessages } : {}),
-      ...(driver ? { engine: this.buildEngineSummary(driver) } : {}),
+      ...(engine ? { engine } : {}),
+      metaVersion,
     }
+  }
+
+  /**
+   * Async long-poll aware event reader for compat `/api/metis/acp/sessions/events`.
+   * Waits for persisted warm-up, optionally waits on the shared `SessionEventBus`
+   * when no new events are present, and strips bulky unchanged metadata when
+   * `includeMeta === false` and `metaVersion` matches.
+   */
+  async getSessionEventsAsync(
+    sessionId: string,
+    opts: {
+      readonly sinceSeq?: number
+      readonly waitMs?: number
+      readonly includeMeta?: boolean
+      readonly metaVersion?: string
+      readonly signal?: AbortSignal
+    } = {},
+  ): Promise<{
+    readonly session: AcpSessionSummary | Omit<AcpSessionSummary, 'availableCommands' | 'configOptions'>
+    readonly events: readonly AcpSessionEventEnvelope[]
+    readonly resetRequired?: boolean
+    readonly hasPriorMessages?: boolean
+    readonly engine?: AcpEngineSummary
+    readonly metaVersion: string
+  }> {
+    await this.ensurePersistedSessionsLoaded()
+    await this.hydrateSessionEvents(sessionId)
+
+    const sinceSeq =
+      typeof opts.sinceSeq === 'number' && Number.isFinite(opts.sinceSeq) && opts.sinceSeq > 0
+        ? Math.floor(opts.sinceSeq)
+        : 0
+    const waitMs = clampSessionEventsWaitMs(opts.waitMs)
+    const clientMetaVersion = opts.metaVersion?.trim() || undefined
+
+    let data = this.getSessionEvents(sessionId, sinceSeq)
+    const metaAlreadyChanged =
+      clientMetaVersion !== undefined && clientMetaVersion !== data.metaVersion
+
+    if (
+      data.events.length === 0 &&
+      !data.resetRequired &&
+      !metaAlreadyChanged &&
+      waitMs > 0 &&
+      !opts.signal?.aborted
+    ) {
+      const waitResult = await this.eventBus.waitForChange(sessionId, {
+        waitMs,
+        signal: opts.signal,
+      })
+      if (waitResult === 'notified' && !opts.signal?.aborted) {
+        data = this.getSessionEvents(sessionId, sinceSeq)
+      }
+    }
+
+    if (
+      opts.includeMeta === false &&
+      sinceSeq > 0 &&
+      !data.resetRequired &&
+      clientMetaVersion !== undefined &&
+      clientMetaVersion === data.metaVersion
+    ) {
+      const { availableCommands: _ac, configOptions: _co, ...compactSession } = data.session
+      return {
+        session: compactSession,
+        events: data.events,
+        ...(data.hasPriorMessages !== undefined ? { hasPriorMessages: data.hasPriorMessages } : {}),
+        metaVersion: data.metaVersion,
+      }
+    }
+
+    return data
   }
 
   startPromptAsync(params: {
@@ -2472,6 +2615,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const startSeq = tracked.nextSeq
     tracked.state = 'running'
     tracked.lastActivityMs = this.now()
+    this.eventBus.notify(params.sessionId)
     void this.sendPrompt(params)
       .catch((err) => {
         const current = this.trackedSessions.get(params.sessionId)
@@ -2499,6 +2643,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           current.pendingPermissions.size === 0
         ) {
           current.state = 'idle'
+          this.eventBus.notify(params.sessionId)
         }
         this.flushSessionNow(current)
       })
@@ -2516,6 +2661,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly telemetry: AcpTurnTelemetry
     readonly ineligible?: { readonly reason: string; readonly verificationUrl?: string }
   }> {
+    await this.ensurePersistedSessionsLoaded()
     const tracked = this.trackedSessions.get(params.sessionId)
     if (!tracked) {
       throw new JsonRpcError(-32002, `Unknown ACP session: ${params.sessionId}`)
@@ -2721,6 +2867,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     sessionId: string,
     mode: HostPermissionMode,
   ): Promise<AcpSessionSummary> {
+    await this.ensurePersistedSessionsLoaded()
     const tracked = this.trackedSessions.get(sessionId)
     if (!tracked) {
       throw new JsonRpcError(-32002, `Unknown ACP session: ${sessionId}`)
@@ -2743,6 +2890,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     tracked.lastActivityMs = this.now()
     await this.ensureEnginePermissionBaseline(tracked)
     this.flushSessionNow(tracked)
+    this.eventBus.notify(sessionId)
     return this.toSessionSummary(tracked)
   }
 
@@ -2751,6 +2899,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly configId: string
     readonly value: string
   }): Promise<readonly AcpConfigOption[]> {
+    await this.ensurePersistedSessionsLoaded()
     const tracked = this.trackedSessions.get(params.sessionId)
     if (!tracked) {
       throw new JsonRpcError(-32002, `Unknown ACP session: ${params.sessionId}`)
@@ -2794,6 +2943,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.syncDerivedConfigMeta(tracked)
     tracked.lastActivityMs = this.now()
     this.flushSessionNow(tracked)
+    this.eventBus.notify(params.sessionId)
     return tracked.configOptions
   }
 
@@ -2863,6 +3013,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ? { outcome: { outcome: 'cancelled' } }
         : { outcome: { outcome: 'selected', optionId: params.optionId } }
     pending.resolve(response)
+    this.eventBus.notify(params.sessionId)
   }
 
   async archiveSession(
@@ -2873,6 +3024,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly session: AcpSessionSummary
     readonly affectedSessionIds: readonly string[]
   }> {
+    await this.ensurePersistedSessionsLoaded()
     const tracked = this.trackedSessions.get(sessionId)
     if (!tracked) {
       throw new AcpServiceError(404, 'SESSION_NOT_FOUND', `Unknown ACP session: ${sessionId}`)
@@ -2911,6 +3063,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         entry.subagentTiming = updateSubagentTiming(entry.subagentTiming, entry.state, archivedAtMs)
       }
       this.flushSessionNow(entry)
+      this.eventBus.notify(id)
     }
     return { ok: true, session: this.toSessionSummary(tracked), affectedSessionIds: allIds }
   }
@@ -2922,6 +3075,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly session: AcpSessionSummary
     readonly affectedSessionIds: readonly string[]
   }> {
+    await this.ensurePersistedSessionsLoaded()
     const tracked = this.trackedSessions.get(sessionId)
     if (!tracked) {
       throw new AcpServiceError(404, 'SESSION_NOT_FOUND', `Unknown ACP session: ${sessionId}`)
@@ -2939,6 +3093,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     tracked.archivedAtMs = undefined
     tracked.state = tracked.origin === 'subagent' && tracked.state === 'error' ? 'error' : 'idle'
     this.flushSessionNow(tracked)
+    this.eventBus.notify(sessionId)
 
     for (const descId of descendantIds) {
       const desc = this.trackedSessions.get(descId)
@@ -2947,6 +3102,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       desc.archivedAtMs = undefined
       desc.state = desc.state === 'error' ? 'error' : 'idle'
       this.flushSessionNow(desc)
+      this.eventBus.notify(descId)
     }
     return { ok: true, session: this.toSessionSummary(tracked), affectedSessionIds: allIds }
   }
@@ -2955,6 +3111,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     sessionId: string,
     opts?: { readonly force?: boolean },
   ): Promise<{ readonly ok: true }> {
+    await this.ensurePersistedSessionsLoaded()
     const tracked = this.trackedSessions.get(sessionId)
     if (!tracked) {
       try {
@@ -2996,6 +3153,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       this.agyChildHydration.delete(id)
       this.agyChildHydrateInFlight.delete(id)
       this.trackedSessions.delete(id)
+      this.eventBus.notify(id)
       try {
         await this.supervisor.closeSession(id)
       } catch {
@@ -3010,6 +3168,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         const nextChildren = parent.subagentChildren.filter((c) => c.id !== sessionId)
         parent.subagentChildren = nextChildren.length > 0 ? nextChildren : undefined
         this.flushSessionNow(parent)
+        this.eventBus.notify(parentIdToUpdate)
       }
     }
     return { ok: true }
@@ -3020,6 +3179,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true
+    this.eventBus.dispose()
     if (this.idleTimer) clearInterval(this.idleTimer)
     for (const timer of this.flushTimers.values()) {
       clearTimeout(timer)
@@ -3135,6 +3296,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       const tailSeq = tracked.events[tracked.events.length - 1]?.seq ?? 0
       tracked.compactedUpToSeq = Math.max(tracked.compactedUpToSeq, tailSeq)
     }
+    this.eventBus.notify(tracked.sessionId)
   }
 
   private collectDescendantSessionIds(rootSessionId: string): string[] {
@@ -3397,6 +3559,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
 
     this.upsertParentSubagentChild(parent, child)
+    this.eventBus.notify(child.sessionId)
     const settled = nextState === 'idle' || nextState === 'error'
     if (isNew || (prevState !== nextState && settled)) {
       this.flushSessionNow(child)
@@ -3633,6 +3796,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         }
 
         if (isNew || stateChanged || labelChanged || telemetryChanged) {
+          this.eventBus.notify(child.sessionId)
           this.flushSessionNow(child)
         } else if (snap.state === 'running') {
           this.scheduleSessionFlush(child.sessionId)
@@ -3957,6 +4121,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           if (tracked.origin === 'subagent' && tracked.parentSessionId) {
             const parent = this.trackedSessions.get(tracked.parentSessionId)
             if (parent && this.upsertParentSubagentChild(parent, tracked)) {
+              this.eventBus.notify(parent.sessionId)
               this.scheduleSessionFlush(parent.sessionId)
             }
           }
@@ -4054,6 +4219,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
     return new Promise<AcpPermissionResponse>((resolve) => {
       tracked.pendingPermissions.set(requestId, { view, grantKey, resolve })
+      this.eventBus.notify(sessionKey)
     })
   }
 
@@ -4326,6 +4492,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
     readonly data: string
   }> {
+    await this.ensurePersistedSessionsLoaded()
     const tracked = this.trackedSessions.get(sessionId)
     if (!tracked) {
       throw new AcpServiceError(404, 'SESSION_NOT_FOUND', 'session_not_found')
@@ -4547,198 +4714,230 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     await this.removeSessionAttachmentsDir(sessionId)
   }
 
-  private loadPersistedSessions(): void {
-    if (!existsSync(this.sessionsDir)) return
-    let entries: string[]
+  private async loadPersistedSessionsAsync(): Promise<void> {
     try {
-      entries = readdirSync(this.sessionsDir)
-    } catch (err) {
-      console.warn(`[metis-acp] failed to read sessions directory ${this.sessionsDir}:`, err)
-      return
-    }
-    for (const entry of entries) {
-      if (!entry.endsWith('.json')) continue
-      const fullPath = join(this.sessionsDir, entry)
+      let entries: string[]
       try {
-        const raw = JSON.parse(readFileSync(fullPath, 'utf8')) as unknown
-        if (!isRec(raw)) {
-          console.warn(`[metis-acp] skipping invalid persisted session file: ${entry}`)
-          continue
-        }
-        const sessionId = optStr(raw.sessionId)
-        const driverId = optStr(raw.driverId)
-        const cwd = optStr(raw.cwd)
-        if (!sessionId || !driverId || !cwd) {
-          console.warn(`[metis-acp] skipping incomplete persisted session file: ${entry}`)
-          continue
-        }
-        const createdAtMs =
-          typeof raw.createdAtMs === 'number' && Number.isFinite(raw.createdAtMs)
-            ? raw.createdAtMs
-            : this.now()
-        const lastActivityMs =
-          typeof raw.lastActivityMs === 'number' && Number.isFinite(raw.lastActivityMs)
-            ? raw.lastActivityMs
-            : createdAtMs
-        const rawEvents = Array.isArray(raw.events) ? raw.events : []
-        const events: AcpSessionEventEnvelope[] = []
-        let maxSeq = 0
-        for (const item of rawEvents) {
-          if (
-            isRec(item) &&
-            typeof item.seq === 'number' &&
-            Number.isFinite(item.seq) &&
-            typeof item.timestamp === 'number' &&
-            Number.isFinite(item.timestamp) &&
-            isRec(item.event) &&
-            typeof item.event.kind === 'string'
-          ) {
-            events.push({
-              seq: item.seq,
-              timestamp: item.timestamp,
-              event: item.event as unknown as NormalizedSessionEvent,
-            })
-            if (item.seq > maxSeq) maxSeq = item.seq
-          }
-        }
-        const coalescedLoaded = coalesceSessionEvents(events)
-        if (coalescedLoaded.length > MAX_BUFFERED_EVENTS_PER_SESSION) {
-          coalescedLoaded.splice(0, coalescedLoaded.length - MAX_BUFFERED_EVENTS_PER_SESSION)
-        }
-        events.splice(0, events.length, ...coalescedLoaded)
-        const persistedCompactedUpToSeq =
-          typeof raw.compactedUpToSeq === 'number' &&
-          Number.isFinite(raw.compactedUpToSeq)
-            ? Math.max(0, raw.compactedUpToSeq)
-            : 0
-        let loadedCompactedUpToSeq = persistedCompactedUpToSeq
-        for (let i = 0; i < events.length; i += 1) {
-          const prevSeq = i === 0 ? 0 : (events[i - 1]?.seq ?? 0)
-          const currentSeq = events[i]?.seq ?? 0
-          if (currentSeq > prevSeq + 1) {
-            loadedCompactedUpToSeq = Math.max(loadedCompactedUpToSeq, currentSeq)
-          }
-        }
-        const parsedNextSeq =
-          typeof raw.nextSeq === 'number' && Number.isFinite(raw.nextSeq) ? raw.nextSeq : 1
-        const nextSeq = Math.max(parsedNextSeq, maxSeq + 1, 1)
-        const configOptions = Array.isArray(raw.configOptions)
-          ? (raw.configOptions as AcpConfigOption[])
-          : []
-        const availableCommands = Array.isArray(raw.availableCommands)
-          ? (raw.availableCommands as AcpSlashCommand[])
-          : []
-        const derived = deriveConfigMetadata(configOptions)
-        const model = optStr(raw.model) ?? derived.model
-        const mode = optStr(raw.mode) ?? derived.mode
-        const permissionMode =
-          parseHostPermissionMode(raw.permissionMode) ??
-          legacyHostPermissionModeFromAcpMode(mode) ??
-          'default'
-        const permissionGrants = new Set(
-          Array.isArray(raw.permissionGrants)
-            ? raw.permissionGrants.filter(
-                (value): value is string =>
-                  typeof value === 'string' && value.trim().length > 0,
-              )
-            : [],
-        )
-        const thoughtLevel = optStr(raw.thoughtLevel) ?? derived.thoughtLevel
-        const protocolVersion: AcpProtocolVersion | undefined =
-          raw.protocolVersion === 1 || raw.protocolVersion === 2 ? raw.protocolVersion : undefined
-        const driverName =
-          optStr(raw.driverName) ?? this.getDriver(driverId)?.displayName ?? driverId
-        const origin = raw.origin === 'subagent' ? ('subagent' as const) : undefined
-        const parentSessionId = optStr(raw.parentSessionId)
-        const subagentMode =
-          parsePersistedSubagentMode(raw.subagentMode) ?? (origin === 'subagent' ? 'one-shot' : undefined)
-        const subagentLabel = optStr(raw.subagentLabel)
-        const subagentName = optStr(raw.subagentName)
-        const subagentCanCancel =
-          typeof raw.subagentCanCancel === 'boolean' ? raw.subagentCanCancel : undefined
-        const subagentSource: AcpSubagentSource | undefined =
-          raw.subagentSource === 'protocol' || raw.subagentSource === 'agy-brain'
-            ? raw.subagentSource
-            : undefined
-        const restoredState: AcpTrackedSessionState =
-          origin === 'subagent' && raw.state === 'error' ? 'error' : 'idle'
-        const subagentTiming = parsePersistedSubagentTiming(raw.subagentTiming, true)
-        const subagentChildren = parsePersistedSubagentChildren(raw.subagentChildren)
-
-        const tracked: TrackedSession = {
-          sessionId,
-          driverId,
-          driverName,
-          cwd,
-          ...(optStr(raw.title) ? { title: optStr(raw.title) } : {}),
-          state: restoredState,
-          createdAtMs,
-          lastActivityMs,
-          archived: raw.archived === true,
-          ...(typeof raw.archivedAtMs === 'number' && Number.isFinite(raw.archivedAtMs)
-            ? { archivedAtMs: raw.archivedAtMs }
-            : {}),
-          ...(optStr(raw.driverSessionId) ? { driverSessionId: optStr(raw.driverSessionId) } : {}),
-          ...(model ? { model } : {}),
-          ...(mode ? { mode } : {}),
-          permissionMode,
-          ...(permissionGrants.size > 0 ? { permissionGrants } : {}),
-          ...(thoughtLevel ? { thoughtLevel } : {}),
-          ...(protocolVersion ? { protocolVersion } : {}),
-          ...(isRec(raw.capabilities)
-            ? { capabilities: raw.capabilities as unknown as AcpAgentCapabilities }
-            : {}),
-          ...(typeof raw.isWorktree === 'boolean' ? { isWorktree: raw.isWorktree } : {}),
-          ...(optStr(raw.mainRepoRoot) ? { mainRepoRoot: optStr(raw.mainRepoRoot) } : {}),
-          ...(optStr(raw.branch) ? { branch: optStr(raw.branch) } : {}),
-          configOptions,
-          availableCommands,
-          ...(isRec(raw.tier) ? { tier: raw.tier as unknown as AcpTierInfo } : {}),
-          ...(isRec(raw.usage) ? { usage: raw.usage as unknown as AcpUsageSnapshot } : {}),
-          ...(isRec(raw.lastTelemetry)
-            ? { lastTelemetry: raw.lastTelemetry as unknown as AcpTurnTelemetry }
-            : {}),
-          ...(origin ? { origin } : {}),
-          ...(parentSessionId ? { parentSessionId } : {}),
-          ...(subagentMode ? { subagentMode } : {}),
-          ...(subagentLabel ? { subagentLabel } : {}),
-          ...(subagentName ? { subagentName } : {}),
-          ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
-          ...(subagentSource ? { subagentSource } : {}),
-          ...(subagentTiming ? { subagentTiming } : {}),
-          ...(subagentChildren ? { subagentChildren } : {}),
-          events,
-          nextSeq,
-          compactedUpToSeq: loadedCompactedUpToSeq,
-          activePrompts: 0,
-          pendingPermissions: new Map(),
-        }
-        this.trackedSessions.set(sessionId, tracked)
+        entries = await readdir(this.sessionsDir)
       } catch (err) {
-        console.warn(`[metis-acp] skipping corrupt persisted session file ${entry}:`, err)
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          return
+        }
+        console.warn(`[metis-acp] failed to read sessions directory ${this.sessionsDir}:`, err)
+        return
+      }
+      if (this.disposed) return
+
+      const jsonEntries = entries.filter((entry) => entry.endsWith('.json'))
+      const parsedSessions: Array<TrackedSession | undefined> = new Array(jsonEntries.length)
+      const concurrency = Math.min(24, Math.max(1, jsonEntries.length))
+      let cursor = 0
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (cursor < jsonEntries.length && !this.disposed) {
+            const index = cursor
+            cursor += 1
+            const entry = jsonEntries[index]!
+            const fullPath = join(this.sessionsDir, entry)
+            try {
+              const content = await readFile(fullPath, 'utf8')
+              const raw = JSON.parse(content) as unknown
+              parsedSessions[index] = this.parsePersistedSession(entry, raw)
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+                console.warn(`[metis-acp] skipping corrupt persisted session file ${entry}:`, err)
+              }
+              parsedSessions[index] = undefined
+            }
+          }
+        }),
+      )
+
+      if (this.disposed) return
+
+      for (const tracked of parsedSessions) {
+        if (!tracked) continue
+        // Never overwrite a session created concurrently in memory before warm-up finished.
+        if (this.trackedSessions.has(tracked.sessionId)) continue
+        this.trackedSessions.set(tracked.sessionId, tracked)
+      }
+
+      // Reconcile parent subagentChildren catalogs from loaded child sessions in creation order.
+      const loadedChildren = [...this.trackedSessions.values()]
+        .filter((s) => s.origin === 'subagent' && s.parentSessionId)
+        .sort((a, b) => {
+          if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs
+          return a.sessionId.localeCompare(b.sessionId)
+        })
+      for (const child of loadedChildren) {
+        const parent = child.parentSessionId
+          ? this.trackedSessions.get(child.parentSessionId)
+          : undefined
+        if (parent) {
+          if (parent.archived && !child.archived) {
+            child.archived = true
+            child.archivedAtMs =
+              parent.archivedAtMs ?? child.archivedAtMs ?? child.lastActivityMs
+            child.state = child.state === 'error' ? 'error' : 'idle'
+          }
+          this.upsertParentSubagentChild(parent, child)
+        }
+      }
+    } finally {
+      this.persistedLoaded = true
+    }
+  }
+
+  private parsePersistedSession(entry: string, raw: unknown): TrackedSession | undefined {
+    if (!isRec(raw)) {
+      console.warn(`[metis-acp] skipping invalid persisted session file: ${entry}`)
+      return undefined
+    }
+    const sessionId = optStr(raw.sessionId)
+    const driverId = optStr(raw.driverId)
+    const cwd = optStr(raw.cwd)
+    if (!sessionId || !driverId || !cwd) {
+      console.warn(`[metis-acp] skipping incomplete persisted session file: ${entry}`)
+      return undefined
+    }
+    const createdAtMs =
+      typeof raw.createdAtMs === 'number' && Number.isFinite(raw.createdAtMs)
+        ? raw.createdAtMs
+        : this.now()
+    const lastActivityMs =
+      typeof raw.lastActivityMs === 'number' && Number.isFinite(raw.lastActivityMs)
+        ? raw.lastActivityMs
+        : createdAtMs
+    const rawEvents = Array.isArray(raw.events) ? raw.events : []
+    const events: AcpSessionEventEnvelope[] = []
+    let maxSeq = 0
+    for (const item of rawEvents) {
+      if (
+        isRec(item) &&
+        typeof item.seq === 'number' &&
+        Number.isFinite(item.seq) &&
+        typeof item.timestamp === 'number' &&
+        Number.isFinite(item.timestamp) &&
+        isRec(item.event) &&
+        typeof item.event.kind === 'string'
+      ) {
+        events.push({
+          seq: item.seq,
+          timestamp: item.timestamp,
+          event: item.event as unknown as NormalizedSessionEvent,
+        })
+        if (item.seq > maxSeq) maxSeq = item.seq
       }
     }
-
-    // Reconcile parent subagentChildren catalogs from loaded child sessions in creation order.
-    const loadedChildren = [...this.trackedSessions.values()]
-      .filter((s) => s.origin === 'subagent' && s.parentSessionId)
-      .sort((a, b) => {
-        if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs
-        return a.sessionId.localeCompare(b.sessionId)
-      })
-    for (const child of loadedChildren) {
-      const parent = child.parentSessionId
-        ? this.trackedSessions.get(child.parentSessionId)
-        : undefined
-      if (parent) {
-        if (parent.archived && !child.archived) {
-          child.archived = true
-          child.archivedAtMs =
-            parent.archivedAtMs ?? child.archivedAtMs ?? child.lastActivityMs
-          child.state = child.state === 'error' ? 'error' : 'idle'
-        }
-        this.upsertParentSubagentChild(parent, child)
+    const coalescedLoaded = coalesceSessionEvents(events)
+    if (coalescedLoaded.length > MAX_BUFFERED_EVENTS_PER_SESSION) {
+      coalescedLoaded.splice(0, coalescedLoaded.length - MAX_BUFFERED_EVENTS_PER_SESSION)
+    }
+    events.splice(0, events.length, ...coalescedLoaded)
+    const persistedCompactedUpToSeq =
+      typeof raw.compactedUpToSeq === 'number' && Number.isFinite(raw.compactedUpToSeq)
+        ? Math.max(0, raw.compactedUpToSeq)
+        : 0
+    let loadedCompactedUpToSeq = persistedCompactedUpToSeq
+    for (let i = 0; i < events.length; i += 1) {
+      const prevSeq = i === 0 ? 0 : (events[i - 1]?.seq ?? 0)
+      const currentSeq = events[i]?.seq ?? 0
+      if (currentSeq > prevSeq + 1) {
+        loadedCompactedUpToSeq = Math.max(loadedCompactedUpToSeq, currentSeq)
       }
+    }
+    const parsedNextSeq =
+      typeof raw.nextSeq === 'number' && Number.isFinite(raw.nextSeq) ? raw.nextSeq : 1
+    const nextSeq = Math.max(parsedNextSeq, maxSeq + 1, 1)
+    const configOptions = Array.isArray(raw.configOptions)
+      ? (raw.configOptions as AcpConfigOption[])
+      : []
+    const availableCommands = Array.isArray(raw.availableCommands)
+      ? (raw.availableCommands as AcpSlashCommand[])
+      : []
+    const derived = deriveConfigMetadata(configOptions)
+    const model = optStr(raw.model) ?? derived.model
+    const mode = optStr(raw.mode) ?? derived.mode
+    const permissionMode =
+      parseHostPermissionMode(raw.permissionMode) ??
+      legacyHostPermissionModeFromAcpMode(mode) ??
+      'default'
+    const permissionGrants = new Set(
+      Array.isArray(raw.permissionGrants)
+        ? raw.permissionGrants.filter(
+            (value): value is string => typeof value === 'string' && value.trim().length > 0,
+          )
+        : [],
+    )
+    const thoughtLevel = optStr(raw.thoughtLevel) ?? derived.thoughtLevel
+    const protocolVersion: AcpProtocolVersion | undefined =
+      raw.protocolVersion === 1 || raw.protocolVersion === 2 ? raw.protocolVersion : undefined
+    const driverName =
+      optStr(raw.driverName) ?? this.getDriver(driverId)?.displayName ?? driverId
+    const origin = raw.origin === 'subagent' ? ('subagent' as const) : undefined
+    const parentSessionId = optStr(raw.parentSessionId)
+    const subagentMode =
+      parsePersistedSubagentMode(raw.subagentMode) ?? (origin === 'subagent' ? 'one-shot' : undefined)
+    const subagentLabel = optStr(raw.subagentLabel)
+    const subagentName = optStr(raw.subagentName)
+    const subagentCanCancel =
+      typeof raw.subagentCanCancel === 'boolean' ? raw.subagentCanCancel : undefined
+    const subagentSource: AcpSubagentSource | undefined =
+      raw.subagentSource === 'protocol' || raw.subagentSource === 'agy-brain'
+        ? raw.subagentSource
+        : undefined
+    const restoredState: AcpTrackedSessionState =
+      origin === 'subagent' && raw.state === 'error' ? 'error' : 'idle'
+    const subagentTiming = parsePersistedSubagentTiming(raw.subagentTiming, true)
+    const subagentChildren = parsePersistedSubagentChildren(raw.subagentChildren)
+
+    return {
+      sessionId,
+      driverId,
+      driverName,
+      cwd,
+      ...(optStr(raw.title) ? { title: optStr(raw.title) } : {}),
+      state: restoredState,
+      createdAtMs,
+      lastActivityMs,
+      archived: raw.archived === true,
+      ...(typeof raw.archivedAtMs === 'number' && Number.isFinite(raw.archivedAtMs)
+        ? { archivedAtMs: raw.archivedAtMs }
+        : {}),
+      ...(optStr(raw.driverSessionId) ? { driverSessionId: optStr(raw.driverSessionId) } : {}),
+      ...(model ? { model } : {}),
+      ...(mode ? { mode } : {}),
+      permissionMode,
+      ...(permissionGrants.size > 0 ? { permissionGrants } : {}),
+      ...(thoughtLevel ? { thoughtLevel } : {}),
+      ...(protocolVersion ? { protocolVersion } : {}),
+      ...(isRec(raw.capabilities)
+        ? { capabilities: raw.capabilities as unknown as AcpAgentCapabilities }
+        : {}),
+      ...(typeof raw.isWorktree === 'boolean' ? { isWorktree: raw.isWorktree } : {}),
+      ...(optStr(raw.mainRepoRoot) ? { mainRepoRoot: optStr(raw.mainRepoRoot) } : {}),
+      ...(optStr(raw.branch) ? { branch: optStr(raw.branch) } : {}),
+      configOptions,
+      availableCommands,
+      ...(isRec(raw.tier) ? { tier: raw.tier as unknown as AcpTierInfo } : {}),
+      ...(isRec(raw.usage) ? { usage: raw.usage as unknown as AcpUsageSnapshot } : {}),
+      ...(isRec(raw.lastTelemetry)
+        ? { lastTelemetry: raw.lastTelemetry as unknown as AcpTurnTelemetry }
+        : {}),
+      ...(origin ? { origin } : {}),
+      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(subagentMode ? { subagentMode } : {}),
+      ...(subagentLabel ? { subagentLabel } : {}),
+      ...(subagentName ? { subagentName } : {}),
+      ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
+      ...(subagentSource ? { subagentSource } : {}),
+      ...(subagentTiming ? { subagentTiming } : {}),
+      ...(subagentChildren ? { subagentChildren } : {}),
+      events,
+      nextSeq,
+      compactedUpToSeq: loadedCompactedUpToSeq,
+      activePrompts: 0,
+      pendingPermissions: new Map(),
     }
   }
 
@@ -4929,6 +5128,7 @@ export function createAcpFetchHandler(
       }
 
       if (pathname === ACP_ROUTES.sessions && method === 'GET') {
+        await service.ensurePersistedSessionsLoaded()
         await service.refreshAgySubagents()
         return jsonResponse({ sessions: service.listSessions() })
       }
@@ -4960,8 +5160,19 @@ export function createAcpFetchHandler(
         if (!sessionId) return jsonResponse({ error: 'missing_session_id' }, 400)
         const rawSince = url.searchParams.get('sinceSeq') ?? url.searchParams.get('afterSeq')
         const sinceSeq = rawSince ? Number(rawSince) : 0
-        await service.hydrateSessionEvents(sessionId)
-        const data = service.getSessionEvents(sessionId, Number.isFinite(sinceSeq) ? sinceSeq : 0)
+        const rawWaitMs = url.searchParams.get('waitMs')
+        const waitMs = rawWaitMs !== null && rawWaitMs.trim() !== '' ? Number(rawWaitMs) : undefined
+        const rawIncludeMeta = url.searchParams.get('includeMeta')
+        const includeMeta =
+          rawIncludeMeta === '0' || rawIncludeMeta === 'false' ? false : undefined
+        const metaVersion = optStr(url.searchParams.get('metaVersion'))
+        const data = await service.getSessionEventsAsync(sessionId, {
+          sinceSeq: Number.isFinite(sinceSeq) ? sinceSeq : 0,
+          ...(waitMs !== undefined && Number.isFinite(waitMs) ? { waitMs } : {}),
+          ...(includeMeta !== undefined ? { includeMeta } : {}),
+          ...(metaVersion ? { metaVersion } : {}),
+          signal: request.signal,
+        })
         return jsonResponse(data)
       }
 
@@ -4991,6 +5202,7 @@ export function createAcpFetchHandler(
           idempotencyKey: optStr(body.idempotencyKey),
         }
         if (body.async === true) {
+          await service.ensurePersistedSessionsLoaded()
           return jsonResponse(service.startPromptAsync(promptParams))
         }
         const result = await service.sendPrompt(promptParams)
@@ -5020,6 +5232,7 @@ export function createAcpFetchHandler(
         const body = await readJsonBody(request)
         const sessionId = optStr(body.sessionId)
         if (!sessionId) return jsonResponse({ error: 'missing_session_id' }, 400)
+        await service.ensurePersistedSessionsLoaded()
         service.cancelSession(sessionId)
         return jsonResponse({ ok: true })
       }
@@ -5029,6 +5242,7 @@ export function createAcpFetchHandler(
         const sessionId = optStr(body.sessionId)
         const requestId = optStr(body.requestId)
         if (!sessionId || !requestId) return jsonResponse({ error: 'missing_permission_fields' }, 400)
+        await service.ensurePersistedSessionsLoaded()
         service.respondPermission({
           sessionId,
           requestId,

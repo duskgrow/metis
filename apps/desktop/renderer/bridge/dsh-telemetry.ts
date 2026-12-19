@@ -368,11 +368,11 @@ export function extractTurnEndError(entry: unknown): string | null {
   if (reason && reason.kind === 'error') {
     const err = reason.error
     const raw = typeof err === 'string' ? err : isRec(err) ? str(err.message) ?? str(err.code) : str(reason.message) ?? str(reason.code) ?? str(data.error)
-    return formatUserError(raw ?? '会话执行出错')
+    return formatUserError(raw ?? '会话执行出错', { source: 'provider' })
   }
   if (data.reason === 'error' || ev.reason === 'error') {
     const raw = isRec(data.error) ? str(data.error.message) ?? str(data.error.code) : str(data.error)
-    return formatUserError(raw ?? '会话执行出错')
+    return formatUserError(raw ?? '会话执行出错', { source: 'provider' })
   }
   return null
 }

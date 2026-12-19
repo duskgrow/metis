@@ -10,6 +10,10 @@ import {
   type SshNodeConnectRequest, type SshNodeConnectResult,
   type StreamEvent, type StreamEventBatch,
 } from './ipc-contract.js'
+import {
+  sanitizeSessionHistoryCacheEntry,
+  type SessionHistoryCacheStore,
+} from './session-history-cache-store.js'
 import { StreamCoalescer } from './stream-coalescer.js'
 
 export interface NativeIpcMain {
@@ -34,6 +38,7 @@ export interface NativeIpcDeps {
   }>
   readonly onConfigUpdated?: (patch: DesktopConfigPatch) => Promise<DesktopConfig> | DesktopConfig
   readonly nodeRpc?: NativeNodeRpcAdapter
+  readonly sessionHistoryCacheStore?: SessionHistoryCacheStore
   readonly pickLocalDirectory?: (opts: { readonly defaultPath?: string; readonly title?: string }) => Promise<string | null>
   readonly openLocalPath?: (localPath: string) => Promise<string | void>
   readonly sendStreamBatch?: (batch: StreamEventBatch) => void
@@ -60,6 +65,8 @@ const NON_RPC_CHANNELS = new Set<string>([
   METIS_IPC_CHANNELS.configGet, METIS_IPC_CHANNELS.configUpdate,
   METIS_IPC_CHANNELS.viewGetZoom, METIS_IPC_CHANNELS.viewSetZoom,
   METIS_IPC_CHANNELS.hostsHide, METIS_IPC_CHANNELS.hostsUnhide, METIS_IPC_CHANNELS.hostsRemove,
+  METIS_IPC_CHANNELS.cacheReadSession, METIS_IPC_CHANNELS.cacheWriteSession,
+  METIS_IPC_CHANNELS.cacheDeleteSession, METIS_IPC_CHANNELS.cacheClearHost,
   METIS_IPC_CHANNELS.workspacesPickDir, METIS_IPC_CHANNELS.workspacesOpenPath, METIS_IPC_CHANNELS.streamBatch,
 ])
 
@@ -271,7 +278,48 @@ export function registerNativeIpc(deps: NativeIpcDeps): NativeIpcHandle {
     if (cur.lastActiveNodeId === nodeId || (removedDirect && cur.lastActiveNodeId === `direct:${directId}`)) {
       patch.lastActiveNodeId = undefined
     }
+    if (deps.sessionHistoryCacheStore) {
+      await deps.sessionHistoryCacheStore.clearHost(nodeId).catch(() => undefined)
+      if (removedDirect && directId !== nodeId) {
+        await deps.sessionHistoryCacheStore.clearHost(directId).catch(() => undefined)
+        await deps.sessionHistoryCacheStore.clearHost(`direct:${directId}`).catch(() => undefined)
+      }
+    }
     return applyHostMutation(patch)
+  })
+
+  bind(METIS_IPC_CHANNELS.cacheReadSession, async (payload) => {
+    if (!isRecord(payload)) return INVALID_REQ
+    const hostId = optStr(payload, 'hostId')
+    const sessionId = optStr(payload, 'sessionId')
+    if (!hostId || !sessionId) return INVALID_REQ
+    if (!deps.sessionHistoryCacheStore) return { ok: true, data: null }
+    const entry = await deps.sessionHistoryCacheStore.readSession(hostId, sessionId)
+    return { ok: true, data: entry }
+  })
+  bind(METIS_IPC_CHANNELS.cacheWriteSession, async (payload) => {
+    const entry = sanitizeSessionHistoryCacheEntry(payload)
+    if (!entry) return INVALID_REQ
+    if (!deps.sessionHistoryCacheStore) return { ok: true, data: { written: false } }
+    const written = await deps.sessionHistoryCacheStore.writeSession(entry)
+    return { ok: true, data: { written } }
+  })
+  bind(METIS_IPC_CHANNELS.cacheDeleteSession, async (payload) => {
+    if (!isRecord(payload)) return INVALID_REQ
+    const hostId = optStr(payload, 'hostId')
+    const sessionId = optStr(payload, 'sessionId')
+    if (!hostId || !sessionId) return INVALID_REQ
+    if (!deps.sessionHistoryCacheStore) return { ok: true, data: { deleted: false } }
+    const deleted = await deps.sessionHistoryCacheStore.deleteSession(hostId, sessionId)
+    return { ok: true, data: { deleted } }
+  })
+  bind(METIS_IPC_CHANNELS.cacheClearHost, async (payload) => {
+    if (!isRecord(payload)) return INVALID_REQ
+    const hostId = optStr(payload, 'hostId')
+    if (!hostId) return INVALID_REQ
+    if (!deps.sessionHistoryCacheStore) return { ok: true, data: { cleared: 0 } }
+    const cleared = await deps.sessionHistoryCacheStore.clearHost(hostId)
+    return { ok: true, data: { cleared } }
   })
 
   bind(METIS_IPC_CHANNELS.workspacesPickDir, async (payload) => {

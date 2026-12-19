@@ -836,7 +836,15 @@ export interface HostSessionEventsQuery {
   readonly sessionId: string
   readonly sinceSeq?: number
   readonly limit?: number
+  /** Optional long-poll wait window in milliseconds (server clamps to `[0, 25_000]`). */
+  readonly waitMs?: number
+  /** When `false`, serialized as `includeMeta=0` so server omits bulky unchanged metadata. */
+  readonly includeMeta?: boolean
+  /** Client's last observed `metaVersion`; server includes fresh metadata if current version differs. */
+  readonly metaVersion?: string
 }
+
+export type HostSessionEventsRequest = HostSessionEventsQuery
 
 export interface HostSessionEventsResponse {
   readonly sessionId: string
@@ -862,6 +870,7 @@ export interface HostSessionEventsResponse {
   readonly subagentCanCancel?: boolean
   readonly session?: HostSessionSummary
   readonly engine?: HostSessionEventsEngineSummary
+  readonly metaVersion?: string
 }
 
 export interface ParsedSlashCommand {
@@ -908,3 +917,5 @@ export function parseSlashCommandLine(input: string): ParsedSlashCommand | undef
     line,
   }
 }
+
+export * from './transport-errors.js'

@@ -107,6 +107,40 @@ export interface WorkspaceDiffRequest {
   readonly fileIndex?: number;
 }
 
+export interface ElectronSessionCacheWatermark {
+  readonly lastSeq?: number;
+  readonly asOfSeq?: number;
+  readonly updatedAtMs?: number;
+}
+
+export interface ElectronSessionCacheEntry {
+  readonly schemaVersion: number;
+  readonly hostId: string;
+  readonly sessionId: string;
+  readonly protocol: "dsh" | "acp";
+  readonly watermark: ElectronSessionCacheWatermark;
+  readonly tailMsgId?: string;
+  readonly messages: readonly unknown[];
+  readonly cachedAtMs: number;
+}
+
+export interface ElectronSessionCacheApi {
+  readSession(req: {
+    readonly hostId: string;
+    readonly sessionId: string;
+  }): RpcRes<ElectronSessionCacheEntry | null>;
+  writeSession(
+    entry: ElectronSessionCacheEntry,
+  ): RpcRes<{ readonly written: boolean }>;
+  deleteSession(req: {
+    readonly hostId: string;
+    readonly sessionId: string;
+  }): RpcRes<{ readonly deleted: boolean }>;
+  clearHost(req: {
+    readonly hostId: string;
+  }): RpcRes<{ readonly cleared: number }>;
+}
+
 type RpcRes<T = unknown> = Promise<ElectronIpcResult<T>>;
 
 export interface ElectronDesktopApi {
@@ -369,6 +403,9 @@ export interface ElectronDesktopApi {
       sessionId: string;
       sinceSeq?: number;
       limit?: number;
+      waitMs?: number;
+      includeMeta?: boolean;
+      metaVersion?: string;
     }): RpcRes<HostSessionEventsResponse>;
   };
   readonly chat?: {
@@ -377,6 +414,7 @@ export interface ElectronDesktopApi {
       sessionId: string;
       cursor?: string;
       limit?: number;
+      maxMessages?: number;
       subagent?: SubagentSessionRef;
     }): RpcRes;
     send(req: {
@@ -569,6 +607,7 @@ export interface ElectronDesktopApi {
     unhide(req: { nodeId: string }): RpcRes<ElectronHostMutationResult>;
     remove(req: { nodeId: string }): RpcRes<ElectronHostMutationResult>;
   };
+  readonly cache?: ElectronSessionCacheApi;
   readonly stream?: {
     onBatch(listener: (batch: ElectronStreamBatch) => void): () => void;
   };
@@ -580,13 +619,10 @@ export interface ElectronDesktopApi {
 
 export function mapHostStatus(raw: string): HostStatus {
   if (raw === "online" || raw === "connected") return "online";
-  if (
-    raw === "degraded" ||
-    raw === "starting" ||
-    raw === "connecting" ||
-    raw === "reconnecting"
-  )
-    return "degraded";
+  if (raw === "starting") return "starting";
+  if (raw === "connecting") return "connecting";
+  if (raw === "reconnecting") return "reconnecting";
+  if (raw === "degraded") return "degraded";
   return "offline";
 }
 

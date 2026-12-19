@@ -36,6 +36,7 @@ export interface CreateNodeRpcAdapterDeps {
   readonly onStreamEvent?: (event: StreamEvent) => void
   readonly pool?: NodeConnectionPoolLike
   readonly getHubClient?: () => MetisClientCore | undefined
+  readonly onHubClientRefreshed?: (client: MetisClientCore) => void
   readonly exchangeCookie?: NodeCookieExchanger
   readonly fetchImpl?: typeof fetch
   readonly now?: () => number
@@ -51,6 +52,7 @@ export interface NodeRpcReconnectResult {
 export interface NodeRpcAdapterHandle extends NativeNodeRpcAdapter {
   connectNode(nodeId: string): Promise<IpcResult<{ readonly nodeId: string; readonly state: NodeConnectionState }>>
   refreshNode(nodeId: string): Promise<IpcResult<NodeRpcReconnectResult>>
+  verifyConnectionsOnWake(): Promise<void>
   disconnectNode(nodeId: string): Promise<void>
   dispose(): Promise<void>
 }
@@ -251,14 +253,19 @@ export function createNodeRpcAdapter(deps: CreateNodeRpcAdapterDeps): NodeRpcAda
       if (entries.has(nodeId)) await disconnectNode(nodeId)
       return { ok: false, error: `Unknown node: ${nodeId}`, code: 'NODE_NOT_FOUND' }
     }
-    if (node.status !== 'online' || !node.baseUrl) {
+    // Align with `refreshNode`: a Hub-proxied node may still look offline in a
+    // stale 15s poll snapshot even while its tunnel is up or reconnecting.
+    if (!node.baseUrl || (node.status !== 'online' && node.kind !== 'hub')) {
       return { ok: false, error: `Node ${nodeId} is ${node.status}`, code: 'NODE_OFFLINE' }
     }
 
     const baseUrl = normalizeNodeBaseUrl(node.baseUrl)
     const cached = entries.get(nodeId)
     if (cached && cached.baseUrl === baseUrl && pool.getNode(nodeId) === cached.handle) {
-      return { ok: true, entry: cached }
+      const cachedState = cached.handle.getState()
+      if (cachedState !== 'disconnected' && cachedState !== 'error') {
+        return { ok: true, entry: cached }
+      }
     }
 
     let pending = connecting.get(nodeId)
@@ -282,6 +289,62 @@ export function createNodeRpcAdapter(deps: CreateNodeRpcAdapterDeps): NodeRpcAda
     }
   }
 
+  const refreshNode = async (nodeId: string): Promise<IpcResult<NodeRpcReconnectResult>> => {
+    if (disposed) return { ok: false, error: 'adapter_disposed', code: 'ADAPTER_DISPOSED' }
+    const node = deps.getNodes().find((n) => n.id === nodeId)
+    if (!node) return { ok: false, error: `Unknown node: ${nodeId}`, code: 'NODE_NOT_FOUND' }
+    // A Hub-proxied node can be momentarily offline in the last polled list
+    // while its tunnel is reconnecting; force the connection attempt instead
+    // of failing immediately so recovery does not wait for the next poll.
+    if (!node.baseUrl || (node.status !== 'online' && node.kind !== 'hub')) {
+      return { ok: false, error: `Node ${nodeId} is ${node.status}`, code: 'NODE_OFFLINE' }
+    }
+    const baseUrl = normalizeNodeBaseUrl(node.baseUrl)
+    const pending = connecting.get(nodeId)
+    if (pending) {
+      try { await pending.promise } catch { /* superseded */ }
+    }
+    try {
+      const entry = await startConnection(node, baseUrl, entries.get(nodeId))
+      const state = await waitForConnected(entry.handle, reconnectTimeoutMs)
+      if (state !== 'connected') {
+        return {
+          ok: false,
+          error: `Node ${nodeId} did not reconnect (state: ${state})`,
+          code: 'RECONNECT_FAILED',
+        }
+      }
+      return { ok: true, data: { nodeId, state } }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error), code: 'CONNECT_ERROR' }
+    }
+  }
+
+  const verifyConnectionsOnWake = async (): Promise<void> => {
+    if (disposed) return
+    const cachedIds = [...entries.keys()]
+    await Promise.allSettled(
+      cachedIds.map(async (nodeId) => {
+        if (disposed) return
+        const entry = entries.get(nodeId)
+        if (!entry) return
+        const state = entry.handle.getState()
+        if (state !== 'connected') {
+          await refreshNode(nodeId)
+          return
+        }
+        const node = deps.getNodes().find((n) => n.id === nodeId)
+        if (node && node.kind !== 'local-private') {
+          try {
+            await entry.handle.fetchJson('/metis/health')
+          } catch {
+            await refreshNode(nodeId)
+          }
+        }
+      }),
+    )
+  }
+
   return {
     async call<T = unknown>(nodeId: string, method: string, params: unknown): Promise<IpcResult<T>> {
       const resolved = await ensureEntry(nodeId)
@@ -294,36 +357,8 @@ export function createNodeRpcAdapter(deps: CreateNodeRpcAdapterDeps): NodeRpcAda
       if (!resolved.ok) return resolved
       return { ok: true, data: { nodeId, state: resolved.entry.handle.getState() } }
     },
-    async refreshNode(nodeId: string): Promise<IpcResult<NodeRpcReconnectResult>> {
-      if (disposed) return { ok: false, error: 'adapter_disposed', code: 'ADAPTER_DISPOSED' }
-      const node = deps.getNodes().find((n) => n.id === nodeId)
-      if (!node) return { ok: false, error: `Unknown node: ${nodeId}`, code: 'NODE_NOT_FOUND' }
-      // A Hub-proxied node can be momentarily offline in the last polled list
-      // while its tunnel is reconnecting; force the connection attempt instead
-      // of failing immediately so recovery does not wait for the next poll.
-      if (!node.baseUrl || (node.status !== 'online' && node.kind !== 'hub')) {
-        return { ok: false, error: `Node ${nodeId} is ${node.status}`, code: 'NODE_OFFLINE' }
-      }
-      const baseUrl = normalizeNodeBaseUrl(node.baseUrl)
-      const pending = connecting.get(nodeId)
-      if (pending) {
-        try { await pending.promise } catch { /* superseded */ }
-      }
-      try {
-        const entry = await startConnection(node, baseUrl, entries.get(nodeId))
-        const state = await waitForConnected(entry.handle, reconnectTimeoutMs)
-        if (state !== 'connected') {
-          return {
-            ok: false,
-            error: `Node ${nodeId} did not reconnect (state: ${state})`,
-            code: 'RECONNECT_FAILED',
-          }
-        }
-        return { ok: true, data: { nodeId, state } }
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error), code: 'CONNECT_ERROR' }
-      }
-    },
+    refreshNode,
+    verifyConnectionsOnWake,
     disconnectNode,
     dispose(): Promise<void> {
       if (disposePromise) return disposePromise

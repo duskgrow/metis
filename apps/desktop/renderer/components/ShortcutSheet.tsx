@@ -9,7 +9,7 @@ export interface ShortcutSheetProps {
   onClose?: () => void
 }
 
-const CATEGORY_ORDER: readonly CommandCategory[] = ['导航', '会话', '输入', '审批', '审阅', '视图']
+const CATEGORY_ORDER: readonly CommandCategory[] = ['导航', '会话', '输入', '审批', '审阅', '视图', '连接与同步']
 
 const REGION_LABELS: Readonly<Record<FocusRegionId, string>> = {
   sidebar: '侧边栏',

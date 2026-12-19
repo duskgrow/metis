@@ -95,6 +95,9 @@ export function normalizeHostNodes(
       endpointUrl: n.baseUrl,
       errorMessage,
       projects: prev ? [...prev.projects] : [],
+      ...(prev?.workspaceEntries && status === "online"
+        ? { workspaceEntries: prev.workspaceEntries }
+        : {}),
       pendingCount: n.pendingApprovals ?? prev?.pendingCount ?? 0,
       runningCount: prev?.runningCount ?? 0,
     };

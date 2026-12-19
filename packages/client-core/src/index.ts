@@ -1,4 +1,6 @@
 import {
+  METIS_TRANSPORT_ERROR_CODES,
+  isTransientTransportError,
   signAuthExchangeRequest,
   signHubLoginRequest,
   type ExchangeMode,
@@ -21,6 +23,32 @@ export interface MetisHubClientOptions {
   readonly hubUrl: string
   readonly device?: DeviceCredentials
   readonly fetchImpl?: typeof fetch
+  readonly requestTimeoutMs?: number
+  readonly healthTimeoutMs?: number
+  readonly maxRetries?: number
+  readonly retryBaseDelayMs?: number
+  readonly sleep?: (ms: number) => Promise<void>
+  readonly random?: () => number
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
+const DEFAULT_HEALTH_TIMEOUT_MS = 5_000
+const DEFAULT_MAX_RETRIES = 2
+const DEFAULT_RETRY_BASE_DELAY_MS = 200
+const RETRYABLE_HTTP_STATUSES = new Set([502, 503, 504])
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+}
+
+function createTimeoutError(timeoutMs: number): Error {
+  const err = new Error(`metis-client: request timed out after ${String(timeoutMs)}ms`)
+  err.name = 'TimeoutError'
+  ;(err as { code?: string }).code = METIS_TRANSPORT_ERROR_CODES.TIMEOUT
+  return err
 }
 
 /**
@@ -32,12 +60,99 @@ export class MetisClientCore {
   private readonly hubUrl: string
   private readonly fetchImpl: typeof fetch
   private readonly device?: DeviceCredentials
+  private readonly requestTimeoutMs: number
+  private readonly healthTimeoutMs: number
+  private readonly maxRetries: number
+  private readonly retryBaseDelayMs: number
+  private readonly sleep: (ms: number) => Promise<void>
+  private readonly random: () => number
   private hubCookieHeader?: string
+  private loginInFlight?: Promise<string>
 
   constructor(options: MetisHubClientOptions) {
     this.hubUrl = options.hubUrl.replace(/\/+$/, '')
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch
     this.device = options.device
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
+    this.healthTimeoutMs = options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS
+    this.maxRetries = Math.max(0, options.maxRetries ?? DEFAULT_MAX_RETRIES)
+    this.retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS)
+    this.sleep = options.sleep ?? defaultSleep
+    this.random = options.random ?? (() => Math.random())
+  }
+
+  /** Return the currently retained Hub session cookie header, if any. */
+  getHubCookieHeader(): string | undefined {
+    return this.hubCookieHeader
+  }
+
+  /** Clear any cached Hub session cookie so the next request re-authenticates. */
+  clearHubCookie(): void {
+    this.hubCookieHeader = undefined
+  }
+
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit,
+    timeoutMs: number,
+  ): Promise<Response> {
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      return this.fetchImpl(url, init)
+    }
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort(createTimeoutError(timeoutMs))
+    }, timeoutMs)
+    timer.unref?.()
+    const signal =
+      init.signal !== undefined && init.signal !== null
+        ? AbortSignal.any([init.signal, controller.signal])
+        : controller.signal
+    try {
+      return await this.fetchImpl(url, { ...init, signal })
+    } catch (error) {
+      if (timedOut && !(init.signal?.aborted)) {
+        throw createTimeoutError(timeoutMs)
+      }
+      throw error
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private computeRetryDelayMs(attempt: number): number {
+    const base = this.retryBaseDelayMs * 2 ** attempt
+    const jitterFactor = 0.75 + 0.5 * Math.min(1, Math.max(0, this.random()))
+    return Math.round(base * jitterFactor)
+  }
+
+  private async fetchIdempotentGet(
+    url: string,
+    buildInit: () => RequestInit,
+    timeoutMs: number,
+  ): Promise<Response> {
+    let lastError: unknown
+    for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
+      try {
+        const res = await this.fetchWithTimeout(url, buildInit(), timeoutMs)
+        if (RETRYABLE_HTTP_STATUSES.has(res.status) && attempt < this.maxRetries) {
+          void res.body?.cancel().catch(() => undefined)
+          await this.sleep(this.computeRetryDelayMs(attempt))
+          continue
+        }
+        return res
+      } catch (error) {
+        lastError = error
+        if (attempt < this.maxRetries && isTransientTransportError(error)) {
+          await this.sleep(this.computeRetryDelayMs(attempt))
+          continue
+        }
+        throw error
+      }
+    }
+    throw lastError
   }
 
   /** Authenticate this device against the Hub and retain its `metis-hub-session` cookie. */
@@ -46,38 +161,78 @@ export class MetisClientCore {
     if (!creds) {
       throw new Error('metis-client: DeviceCredentials are required for loginToHub')
     }
-    const target = new URL(`${this.hubUrl}/api/hub/auth/login`)
-    const signed = signHubLoginRequest({
-      host: target.host,
-      deviceId: creds.deviceId,
-      privateKeyPem: creds.privateKeyPem,
-    })
-    const res = await this.fetchImpl(target.href, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(signed),
-    })
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '')
-      throw new Error(`metis-client: Hub login failed (${res.status}): ${detail}`)
+    const useCoalesced = device === undefined
+    if (useCoalesced && this.loginInFlight !== undefined) {
+      return this.loginInFlight
     }
-    const setCookie = res.headers.get('set-cookie')
-    if (setCookie) {
-      this.hubCookieHeader = setCookie.split(';', 1)[0] ?? undefined
+    const run = (async (): Promise<string> => {
+      const target = new URL(`${this.hubUrl}/api/hub/auth/login`)
+      const signed = signHubLoginRequest({
+        host: target.host,
+        deviceId: creds.deviceId,
+        privateKeyPem: creds.privateKeyPem,
+      })
+      const res = await this.fetchWithTimeout(
+        target.href,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(signed),
+        },
+        this.requestTimeoutMs,
+      )
+      if (!res.ok) {
+        const detail = await res.text().catch(() => '')
+        const err = new Error(`metis-client: Hub login failed (${res.status}): ${detail}`)
+        ;(err as { status?: number }).status = res.status
+        if (res.status === 401) {
+          ;(err as { code?: string }).code = METIS_TRANSPORT_ERROR_CODES.HUB_AUTH_EXPIRED
+        }
+        throw err
+      }
+      const setCookie = res.headers.get('set-cookie')
+      if (setCookie) {
+        this.hubCookieHeader = setCookie.split(';', 1)[0] ?? undefined
+      }
+      return this.hubCookieHeader ?? ''
+    })()
+
+    if (useCoalesced) {
+      const tracked = run.finally(() => {
+        if (this.loginInFlight === tracked) this.loginInFlight = undefined
+      })
+      this.loginInFlight = tracked
+      return tracked
     }
-    return this.hubCookieHeader ?? ''
+    return run
   }
 
-  /** List all nodes currently known to the Hub. */
+  /** List all nodes currently known to the Hub. Reuses the cached cookie and auto-relogins once on HTTP 401. */
   async listNodes(): Promise<NodeDescriptor[]> {
-    const res = await this.fetchImpl(`${this.hubUrl}/api/hub/nodes`, {
+    if (!this.hubCookieHeader && this.device) {
+      await this.loginToHub()
+    }
+    const url = `${this.hubUrl}/api/hub/nodes`
+    const buildInit = (): RequestInit => ({
       headers: {
         accept: 'application/json',
         ...(this.hubCookieHeader ? { cookie: this.hubCookieHeader } : {}),
       },
     })
+    let res = await this.fetchIdempotentGet(url, buildInit, this.requestTimeoutMs)
+    if (res.status === 401 && this.device) {
+      void res.body?.cancel().catch(() => undefined)
+      this.hubCookieHeader = undefined
+      await this.loginToHub()
+      res = await this.fetchIdempotentGet(url, buildInit, this.requestTimeoutMs)
+    }
     if (!res.ok) {
-      throw new Error(`metis-client: Hub listNodes failed with HTTP ${res.status}`)
+      const err = new Error(`metis-client: Hub listNodes failed with HTTP ${res.status}`)
+      ;(err as { status?: number }).status = res.status
+      if (res.status === 401) {
+        ;(err as { code?: string }).code = METIS_TRANSPORT_ERROR_CODES.HUB_AUTH_EXPIRED
+      }
+      throw err
     }
     const body = (await res.json()) as { nodes: NodeDescriptor[] }
     return body.nodes
@@ -91,14 +246,20 @@ export class MetisClientCore {
   /** Probe a node directly (or via Hub proxy URL). */
   async checkHealth(baseUrl: string): Promise<NodeHealthSnapshot> {
     const clean = baseUrl.replace(/\/+$/, '')
-    const res = await this.fetchImpl(`${clean}/metis/health`, {
-      headers: {
-        accept: 'application/json',
-        ...(this.hubCookieHeader ? { cookie: this.hubCookieHeader } : {}),
-      },
-    })
+    const res = await this.fetchIdempotentGet(
+      `${clean}/metis/health`,
+      () => ({
+        headers: {
+          accept: 'application/json',
+          ...(this.hubCookieHeader ? { cookie: this.hubCookieHeader } : {}),
+        },
+      }),
+      this.healthTimeoutMs,
+    )
     if (!res.ok) {
-      throw new Error(`metis-client: health check failed with HTTP ${res.status}`)
+      const err = new Error(`metis-client: health check failed with HTTP ${res.status}`)
+      ;(err as { status?: number }).status = res.status
+      throw err
     }
     return (await res.json()) as NodeHealthSnapshot
   }
@@ -127,19 +288,28 @@ export class MetisClientCore {
       interactions: params.interactions ?? 'answer',
     })
 
-    const res = await this.fetchImpl(target.href, {
-      method: 'POST',
-      redirect: 'manual',
-      headers: {
-        'content-type': 'application/json',
-        ...(this.hubCookieHeader ? { cookie: this.hubCookieHeader } : {}),
+    const res = await this.fetchWithTimeout(
+      target.href,
+      {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          'content-type': 'application/json',
+          ...(this.hubCookieHeader ? { cookie: this.hubCookieHeader } : {}),
+        },
+        body: JSON.stringify(signed),
       },
-      body: JSON.stringify(signed),
-    })
+      this.requestTimeoutMs,
+    )
 
     if (res.status !== 302 && res.status !== 303 && res.status !== 200) {
       const detail = await res.text().catch(() => '')
-      throw new Error(`metis-client: auth exchange failed (${res.status}): ${detail}`)
+      const err = new Error(`metis-client: auth exchange failed (${res.status}): ${detail}`)
+      ;(err as { status?: number }).status = res.status
+      if (res.status === 401) {
+        ;(err as { code?: string }).code = METIS_TRANSPORT_ERROR_CODES.SESSION_AUTH_EXPIRED
+      }
+      throw err
     }
 
     const setCookie = res.headers.get('set-cookie')
@@ -154,6 +324,15 @@ export class MetisClientCore {
     return { cookieHeader: combinedCookie, muxPath }
   }
 }
+
+export {
+  METIS_TRANSPORT_ERROR_CODES,
+  classifyTransportError,
+  isSessionAuthError,
+  isTransientTransportError,
+  type ClassifyTransportErrorOptions,
+  type MetisTransportErrorCode,
+} from '@metis/protocol'
 
 export {
   DEFAULT_HOST_RUNTIME_CAPABILITIES,
@@ -205,6 +384,7 @@ export {
   type HostSessionDeleteRequest,
   type HostSessionEventsEngineSummary,
   type HostSessionEventsQuery,
+  type HostSessionEventsRequest,
   type HostSessionEventsResponse,
   type HostSessionMutationResponse,
   type HostSessionOrigin,

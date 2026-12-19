@@ -1443,6 +1443,7 @@ function DesktopWorkspace({
               draftRequiresMessage={Boolean(
                 activeSession?.isDraft && !borrowedSessionId,
               )}
+              isLiveMode={snapshot.isLiveMode}
               cwd={activeCwd}
               theme={theme}
               visible={terminalOpen}
@@ -1468,6 +1469,7 @@ function DesktopWorkspace({
           escStopHint={kb.escStopHint}
           onSelectHost={selectHost}
           onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
+          onResyncHost={(hostId) => void bridge.resyncHost(hostId)}
           onOpenSettings={() => openSettings("hosts")}
           onResetZoom={() => void bridge.setZoomFactor(1)}
           onToggleTheme={toggleTheme}

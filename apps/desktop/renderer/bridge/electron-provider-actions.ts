@@ -6,6 +6,7 @@ import {
   type ElectronIpcResult,
 } from "./electron-ipc-types";
 import { formatUserError } from "./error-messages";
+import { getAttachedScopedErrorStore } from "./scoped-error-store";
 import {
   convertExternalEngineToProviderQuota,
   removeNodeQuota,
@@ -194,6 +195,10 @@ export function createElectronProviderActions(
           p.settingsPath.join("/") === input.settingsPath.join("/"),
       );
       if (ready.length > 0) {
+        const store = getAttachedScopedErrorStore(state);
+        if (store) {
+          store.clearActionErrors(state.activeSessionId ?? undefined);
+        }
         state.lastError = null;
         const active = state.sessions.find(
           (s) => s.id === state.activeSessionId && s.hostId === nodeId,

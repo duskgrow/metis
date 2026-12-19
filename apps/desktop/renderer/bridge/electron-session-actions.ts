@@ -40,6 +40,12 @@ import {
   sameWorkspacePath,
 } from "./path-utils";
 import {
+  clearSessionErrorsOnState,
+  getAttachedScopedErrorStore,
+  recordScopedErrorOnState,
+  type ScopedErrorScope,
+} from "./scoped-error-store";
+import {
   effectiveDraftCwd,
   FALLBACK_METIS_PLATFORM_COMMANDS,
   findSlashCommandDescriptor,
@@ -96,6 +102,13 @@ export interface ElectronSessionActionDeps {
   readonly recordError: (
     res: ElectronIpcResult | undefined,
     fallback: string,
+    scopeOpts?: {
+      readonly scope?: ScopedErrorScope;
+      readonly hostId?: string;
+      readonly sessionId?: string;
+      readonly transient?: boolean;
+      readonly id?: string;
+    },
   ) => void;
   readonly nodeIdFor: (sessionId: string) => string | undefined;
   readonly resolveWorkspaceId: (
@@ -122,6 +135,12 @@ export interface ElectronSessionActionDeps {
   readonly onActiveSessionTransition?: (
     result: ReconcileActiveSessionResult,
   ) => void;
+  readonly onSessionsDeleted?: (
+    hostId: string,
+    sessionIds: readonly string[],
+  ) => void;
+  readonly onUserActivityPreempt?: (reason: string) => void;
+  readonly onMessagesMutated?: (sessionId: string) => void;
 }
 
 export type ElectronSessionActions = Pick<
@@ -373,11 +392,42 @@ export function createElectronSessionActions(
     onWorktreeListRefresh,
     onRefreshCommands,
     onActiveSessionTransition,
+    onMessagesMutated,
   } = deps;
   const materializingDrafts = new WeakSet<SessionItem>();
   const runtimeRegistry =
     deps.runtimeRegistry ??
     createDefaultSessionRuntimeRegistry({ api, acpPoller });
+
+  const setSessionActionError = (
+    sessionId: string,
+    hostId: string | undefined,
+    message: string,
+    rawError?: unknown,
+    code?: string,
+  ): void => {
+    recordScopedErrorOnState(state, {
+      scope: "action",
+      hostId,
+      sessionId,
+      message,
+      ...(code ? { code } : {}),
+      ...(rawError !== undefined ? { rawError } : {}),
+      transient: false,
+    });
+  };
+
+  const clearSessionAndActionErrors = (sessionId: string): void => {
+    const store = getAttachedScopedErrorStore(state);
+    if (store) {
+      clearSessionErrorsOnState(state, sessionId, { includeAction: true });
+    } else {
+      state.lastError = null;
+      if (state.sessionErrorsBySession?.[sessionId]) {
+        delete state.sessionErrorsBySession[sessionId];
+      }
+    }
+  };
 
   const appendOptimisticCommandReceipt = (
     targetSessionId: string,
@@ -414,6 +464,7 @@ export function createElectronSessionActions(
     };
     upsertCommandReceiptMessage(list, msg);
     state.messagesBySession[targetSessionId] = list;
+    onMessagesMutated?.(targetSessionId);
   };
 
   const executeSlashCommandOnSession = async (params: {
@@ -438,7 +489,7 @@ export function createElectronSessionActions(
     } = params;
     if (!api.commands?.execute) {
       const error = "当前宿主暂不支持统一斜杠命令执行";
-      state.lastError = error;
+      setSessionActionError(sessionId, nodeId, error);
       emit();
       return { ok: false, error };
     }
@@ -449,7 +500,7 @@ export function createElectronSessionActions(
       const error = res?.error?.trim()
         ? formatUserError(res.error)
         : "执行斜杠命令失败";
-      state.lastError = error;
+      setSessionActionError(sessionId, nodeId, error, res?.error, res?.code);
       emit();
       return { ok: false, error };
     }
@@ -497,7 +548,7 @@ export function createElectronSessionActions(
       if (patched) emit();
     }
     if (result.outcome === "executed") {
-      state.lastError = null;
+      clearSessionAndActionErrors(sessionId);
       const commandName = result.commandName ?? parsed.name;
       const detail = result.message?.trim() || `已执行 /${commandName}`;
       appendOptimisticCommandReceipt(sessionId, {
@@ -512,7 +563,7 @@ export function createElectronSessionActions(
       return { ok: true };
     }
     if (result.outcome === "dispatched") {
-      state.lastError = null;
+      clearSessionAndActionErrors(sessionId);
       const list = state.messagesBySession[sessionId] ?? [];
       const optCandidate: MessageItem = {
         id: `u-${Date.now()}`,
@@ -533,6 +584,7 @@ export function createElectronSessionActions(
       if (!alreadyAppended) {
         list.push(optCandidate);
         state.messagesBySession[sessionId] = list;
+        onMessagesMutated?.(sessionId);
       }
       if (session && !session.archived) {
         if (!session.title || session.title === DEFAULT_SESSION_TITLE) {
@@ -560,7 +612,7 @@ export function createElectronSessionActions(
       (result.outcome === "unmatched"
         ? `未找到命令 /${parsed.rawName}`
         : "执行斜杠命令失败");
-    state.lastError = error;
+    setSessionActionError(sessionId, nodeId, error);
     emit();
     return { ok: false, error };
   };
@@ -578,6 +630,11 @@ export function createElectronSessionActions(
     async createSession(nodeId, workspaceId = "", initialDraftGit) {
       const host = state.hosts.find((h) => h.id === nodeId) ?? state.hosts[0];
       if (!host) return null;
+      if (state.activeSessionId) {
+        clearSessionErrorsOnState(state, state.activeSessionId, {
+          includeAction: true,
+        });
+      }
       const trimmed = (workspaceId ?? "").trim();
       const wsInfo = resolveWorkspaceInfo?.(host.id, trimmed);
       const resolvedWsId =
@@ -1102,12 +1159,20 @@ export function createElectronSessionActions(
         });
       for (const id of affectedSet) {
         delete state.messagesBySession[id];
+        if (state.historyStatusBySession) {
+          delete state.historyStatusBySession[id];
+        }
         delete state.pendingApprovalsBySession[id];
         delete state.pendingQuestionsBySession[id];
         if (state.queuedMessagesBySession) {
           delete state.queuedMessagesBySession[id];
         }
+        if (state.commandsBySessionKey) {
+          delete state.commandsBySessionKey[id];
+        }
+        clearSessionErrorsOnState(state, id, { includeAction: true });
       }
+      deps.onSessionsDeleted?.(nodeId, Array.from(affectedSet));
       if (
         state.lastUndoArchive &&
         affectedSet.has(state.lastUndoArchive.sessionId)
@@ -1236,6 +1301,7 @@ export function createElectronSessionActions(
       delete state.pendingApprovalsBySession[sessionId];
       delete state.pendingQuestionsBySession[sessionId];
       markStepEnded(state, sessionId);
+      onMessagesMutated?.(sessionId);
       queuedMap[sessionId] = [];
       const target = state.sessions.find((s) => s.id === sessionId);
       const prevStatus = target?.status;
@@ -1375,27 +1441,33 @@ export function createElectronSessionActions(
       return { ok: true };
     },
     async sendMessage(sessionId, content, opts) {
+      deps.onUserActivityPreempt?.("sendMessage");
       const draft =
         state.draftSession?.id === sessionId ? state.draftSession : null;
       if (draft && materializingDrafts.has(draft)) return;
 
       const session = draft ?? state.sessions.find((s) => s.id === sessionId);
+      const preNodeId = draft?.hostId ?? nodeIdFor(sessionId);
+      clearSessionErrorsOnState(state, sessionId, { includeAction: true });
       if (!draft && session?.archived) {
         const error = "该会话已归档，请先恢复后再发送消息";
-        state.lastError = error;
+        setSessionActionError(sessionId, preNodeId, error);
         emit();
         return { ok: false, error };
       }
 
-      const nodeId = draft?.hostId ?? nodeIdFor(sessionId);
+      const nodeId = preNodeId;
       if (!nodeId) {
-        recordError(undefined, "无法确定目标宿主节点");
+        recordError(undefined, "无法确定目标宿主节点", {
+          scope: "action",
+          sessionId,
+        });
         return { ok: false, error: state.lastError ?? "无法确定目标宿主节点" };
       }
       const isSubagentSession = session?.origin === "subagent";
       if (!draft && isSubagentSession && session?.subagentMode === "one-shot") {
         const error = "该子代理为一次性任务，仅支持只读查看";
-        state.lastError = error;
+        setSessionActionError(sessionId, nodeId, error);
         emit();
         return { ok: false, error };
       }
@@ -1407,7 +1479,7 @@ export function createElectronSessionActions(
       const parsedSlash = parseSlashCommandLine(content);
       if (!draft && isSubagentSession && parsedSlash) {
         const error = "子代理会话暂不支持斜杠命令";
-        state.lastError = error;
+        setSessionActionError(sessionId, nodeId, error);
         emit();
         return { ok: false, error };
       }
@@ -1422,7 +1494,13 @@ export function createElectronSessionActions(
           configuredCount === 0 &&
           (catalog !== undefined || !(session?.provider && session?.model))
         ) {
-          state.lastError = formatUserError("has no provider/model");
+          setSessionActionError(
+            sessionId,
+            nodeId,
+            formatUserError("has no provider/model"),
+            "has no provider/model",
+            "PROVIDER_API_KEY",
+          );
           emit();
           return false;
         }
@@ -1485,7 +1563,7 @@ export function createElectronSessionActions(
             );
             if (!matchedCmd) {
               const error = `未找到命令 /${parsedSlash.rawName}，可输入 / 查看当前可用命令`;
-              state.lastError = error;
+              setSessionActionError(draft.id, nodeId, error);
               emit();
               return { ok: false, error };
             }
@@ -1495,7 +1573,7 @@ export function createElectronSessionActions(
               attachments,
             );
             if (!prepared.ok) {
-              state.lastError = prepared.error;
+              setSessionActionError(draft.id, nodeId, prepared.error);
               emit();
               return { ok: false, error: prepared.error };
             }
@@ -1511,7 +1589,7 @@ export function createElectronSessionActions(
                 ? "已退出计划模式，恢复默认权限模式（default）"
                 : "已切入计划模式（plan）";
               draft.permissionPreset = nextMode;
-              state.lastError = null;
+              clearSessionAndActionErrors(draft.id);
               appendOptimisticCommandReceipt(draft.id, {
                 commandName: "plan",
                 commandLine: parsedSlash.line,
@@ -1527,7 +1605,7 @@ export function createElectronSessionActions(
               if (!parsedSlash.args) {
                 const current = draft.permissionPreset ?? "default";
                 const detail = `当前权限模式：${current}（可选：${formatValidPermissionModes()}）`;
-                state.lastError = null;
+                clearSessionAndActionErrors(draft.id);
                 appendOptimisticCommandReceipt(draft.id, {
                   commandName: "permission",
                   commandLine: parsedSlash.line,
@@ -1542,12 +1620,12 @@ export function createElectronSessionActions(
               const nextMode = parsePermissionModeArg(parsedSlash.args);
               if (!nextMode) {
                 const error = `无效的权限模式「${parsedSlash.args}」，可选值：${formatValidPermissionModes()}`;
-                state.lastError = error;
+                setSessionActionError(draft.id, nodeId, error);
                 emit();
                 return { ok: false, error };
               }
               draft.permissionPreset = nextMode;
-              state.lastError = null;
+              clearSessionAndActionErrors(draft.id);
               appendOptimisticCommandReceipt(draft.id, {
                 commandName: "permission",
                 commandLine: parsedSlash.line,
@@ -1561,7 +1639,7 @@ export function createElectronSessionActions(
             }
             if (platformCmd === "compact") {
               const error = "当前尚无会话内容可压缩";
-              state.lastError = error;
+              setSessionActionError(draft.id, nodeId, error);
               emit();
               return { ok: false, error };
             }
@@ -1570,7 +1648,7 @@ export function createElectronSessionActions(
                 draft,
                 state.activeProvider,
               );
-              state.lastError = null;
+              clearSessionAndActionErrors(draft.id);
               appendOptimisticCommandReceipt(draft.id, {
                 commandName: "status",
                 commandLine: parsedSlash.line,
@@ -1588,7 +1666,7 @@ export function createElectronSessionActions(
                   draft,
                   state.activeProvider,
                 );
-                state.lastError = null;
+                clearSessionAndActionErrors(draft.id);
                 appendOptimisticCommandReceipt(draft.id, {
                   commandName: "model",
                   commandLine: parsedSlash.line,
@@ -1608,7 +1686,7 @@ export function createElectronSessionActions(
               });
               if (!parsedModel) {
                 const error = "用法：/model [provider/]model [effort]";
-                state.lastError = error;
+                setSessionActionError(draft.id, nodeId, error);
                 emit();
                 return { ok: false, error };
               }
@@ -1624,7 +1702,7 @@ export function createElectronSessionActions(
               const effortText = parsedModel.effort
                 ? `（推理强度：${parsedModel.effort}）`
                 : "";
-              state.lastError = null;
+              clearSessionAndActionErrors(draft.id);
               appendOptimisticCommandReceipt(draft.id, {
                 commandName: "model",
                 commandLine: parsedSlash.line,
@@ -1655,7 +1733,7 @@ export function createElectronSessionActions(
               ? buildAcpPromptAttachments(mediaComposerAttachments)
               : null;
           if (draftAcpAttachments && !draftAcpAttachments.ok) {
-            state.lastError = draftAcpAttachments.error;
+            setSessionActionError(draft.id, nodeId, draftAcpAttachments.error);
             emit();
             return { ok: false, error: draftAcpAttachments.error };
           }
@@ -1686,10 +1764,11 @@ export function createElectronSessionActions(
             const draftMsgs = state.messagesBySession[draft.id] ?? [];
             draftMsgs.push(optimisticMsg);
             state.messagesBySession[draft.id] = draftMsgs;
+            onMessagesMutated?.(draft.id);
             draft.status = "running";
           }
           draft.draftPrefill = undefined;
-          state.lastError = null;
+          clearSessionAndActionErrors(draft.id);
           emit();
 
           const rollbackDraft = (): void => {
@@ -1718,7 +1797,7 @@ export function createElectronSessionActions(
             if (!targetCwd) {
               rollbackDraft();
               const error = "请选择有效的 Worktree";
-              state.lastError = error;
+              setSessionActionError(draft.id, nodeId, error);
               emit();
               return { ok: false, error };
             }
@@ -2064,7 +2143,14 @@ export function createElectronSessionActions(
               const error = promptRes?.error?.trim()
                 ? formatUserError(promptRes.error)
                 : "发送消息到外部引擎失败";
-              state.lastError = error;
+              setSessionActionError(
+                newAcpId,
+                nodeId,
+                error,
+                promptRes?.error,
+                promptRes?.code,
+              );
+              onMessagesMutated?.(newAcpId);
               emit();
               return { ok: false, error };
             }
@@ -2246,9 +2332,16 @@ export function createElectronSessionActions(
             state.messagesBySession[realSessionId] = optimisticMsg
               ? prevMsgs.filter((m) => m.id !== optimisticMsg.id)
               : prevMsgs;
-            state.lastError = sendRes?.error?.trim()
-              ? formatUserError(sendRes.error)
-              : "发送消息失败";
+            onMessagesMutated?.(realSessionId);
+            setSessionActionError(
+              realSessionId,
+              nodeId,
+              sendRes?.error?.trim()
+                ? formatUserError(sendRes.error)
+                : "发送消息失败",
+              sendRes?.error,
+              sendRes?.code,
+            );
           }
           if (wasActiveDraft) {
             delete state.messagesBySession[draft.id];
@@ -2336,7 +2429,7 @@ export function createElectronSessionActions(
           attachments,
         );
         if (!prepared.ok) {
-          state.lastError = prepared.error;
+          setSessionActionError(sessionId, nodeId, prepared.error);
           emit();
           return { ok: false, error: prepared.error };
         }
@@ -2368,7 +2461,7 @@ export function createElectronSessionActions(
           mediaComposerAttachments,
         );
         if (!acpAttachmentsRes.ok) {
-          state.lastError = acpAttachmentsRes.error;
+          setSessionActionError(sessionId, nodeId, acpAttachmentsRes.error);
           emit();
           return { ok: false, error: acpAttachmentsRes.error };
         }
@@ -2393,6 +2486,7 @@ export function createElectronSessionActions(
           mode,
         });
         state.messagesBySession[sessionId] = initialList;
+        onMessagesMutated?.(sessionId);
         if (session && !session.archived) session.status = "running";
         emit();
 
@@ -2490,10 +2584,17 @@ export function createElectronSessionActions(
         );
         if (!promptRes?.ok) {
           rollbackAcpOptimistic(activeAcpId);
+          onMessagesMutated?.(activeAcpId);
           const error = promptRes?.error?.trim()
             ? formatUserError(promptRes.error)
             : "发送消息到外部引擎失败";
-          state.lastError = error;
+          setSessionActionError(
+            activeAcpId,
+            nodeId,
+            error,
+            promptRes?.error,
+            promptRes?.code,
+          );
           emit();
           return { ok: false, error };
         }
@@ -2526,7 +2627,7 @@ export function createElectronSessionActions(
         mediaAttachments: mediaComposerAttachments,
       });
       if (!dshPartsRes.ok) {
-        state.lastError = dshPartsRes.error;
+        setSessionActionError(sessionId, nodeId, dshPartsRes.error);
         emit();
         return { ok: false, error: dshPartsRes.error };
       }
@@ -2564,7 +2665,7 @@ export function createElectronSessionActions(
         const error = res?.error?.trim()
           ? formatUserError(res.error)
           : "发送消息失败";
-        state.lastError = error;
+        setSessionActionError(sessionId, nodeId, error, res?.error, res?.code);
         emit();
         return { ok: false, error };
       }
@@ -2615,6 +2716,7 @@ export function createElectronSessionActions(
         mode,
       });
       state.messagesBySession[sessionId] = list;
+      onMessagesMutated?.(sessionId);
       if (session && !session.archived) {
         if (!session.title || session.title === DEFAULT_SESSION_TITLE) {
           const optimisticTitle = buildOptimisticSessionTitle(content);

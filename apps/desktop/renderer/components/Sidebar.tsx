@@ -39,6 +39,7 @@ import {
   workspaceGitKey,
 } from "../bridge/path-utils";
 import { writeClipboardText } from "../bridge/snapshot-utils";
+import { isHostConnecting } from "./host-status-utils";
 import type {
   ActiveWorkspaceContext,
   DesktopSnapshot,
@@ -3608,6 +3609,29 @@ export function Sidebar({
     () => projectTree.map((ws) => ws.nodeId),
     [projectTree],
   );
+  const isSidebarHydrating = useMemo(() => {
+    if (snapshot.bootStatus === "booting") return true;
+    if (!snapshot.isLiveMode) return false;
+    const visibleHosts = snapshot.hosts.filter((h) => h.lifecycle !== "hidden");
+    const scopedHosts =
+      hostScope === "all"
+        ? visibleHosts
+        : visibleHosts.filter((h) => h.id === hostScope);
+    if (scopedHosts.length === 0) return false;
+    return scopedHosts.some((h) => {
+      if (isHostConnecting(h.status)) return true;
+      if (h.status !== "online") return false;
+      if (snapshot.hostHydrationByNode === undefined) return false;
+      const hyd = snapshot.hostHydrationByNode[h.id];
+      return !hyd || hyd.tier1 === "idle" || hyd.tier1 === "loading";
+    });
+  }, [
+    snapshot.bootStatus,
+    snapshot.isLiveMode,
+    snapshot.hosts,
+    snapshot.hostHydrationByNode,
+    hostScope,
+  ]);
 
   return (
     <aside
@@ -3721,7 +3745,28 @@ export function Sidebar({
         }}
       >
         {isMainListEmpty ? (
-          hiddenByFilterCount > 0 ? (
+          isSidebarHydrating ? (
+            <div
+              className="sidebar-loading-skeleton"
+              role="status"
+              aria-live="polite"
+              aria-label="正在同步工作区与会话…"
+              data-testid="sidebar-loading-skeleton"
+            >
+              {[0, 1, 2, 3].map((idx) => (
+                <div key={idx} className="sidebar-skeleton-row" aria-hidden="true">
+                  <span
+                    className="sidebar-skeleton-line primary"
+                    style={{ width: `${72 - idx * 7}%` }}
+                  />
+                  <span
+                    className="sidebar-skeleton-line secondary"
+                    style={{ width: `${46 + (idx % 2) * 14}%` }}
+                  />
+                </div>
+              ))}
+            </div>
+          ) : hiddenByFilterCount > 0 ? (
             <div className="sidebar-empty" data-empty-kind="filtered">
               <span className="sidebar-empty-icon" aria-hidden="true">
                 <Filter size={15} />

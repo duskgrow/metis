@@ -1501,6 +1501,10 @@ export async function dispatchNodeRpc(
         if (!sessionId) return invalid("missing_session_id");
         const sinceSeq = parseIntOpt(p.sinceSeq);
         const limit = parseIntOpt(p.limit);
+        const waitMs = parseIntOpt(p.waitMs);
+        const includeMeta =
+          typeof p.includeMeta === "boolean" ? p.includeMeta : undefined;
+        const metaVersion = strTrim(p, "metaVersion");
         try {
           const runtimeClient = createHandleRuntimeClient(handle);
           return ok(
@@ -1508,6 +1512,9 @@ export async function dispatchNodeRpc(
               sessionId,
               ...(sinceSeq !== undefined ? { sinceSeq } : {}),
               ...(limit !== undefined && limit > 0 ? { limit } : {}),
+              ...(waitMs !== undefined && waitMs > 0 ? { waitMs } : {}),
+              ...(includeMeta !== undefined ? { includeMeta } : {}),
+              ...(metaVersion ? { metaVersion } : {}),
             }),
           );
         } catch (error) {
@@ -1515,6 +1522,10 @@ export async function dispatchNodeRpc(
             try {
               const q = new URLSearchParams({ sessionId });
               if (sinceSeq !== undefined) q.set("sinceSeq", String(sinceSeq));
+              if (waitMs !== undefined && waitMs > 0)
+                q.set("waitMs", String(waitMs));
+              if (includeMeta === false) q.set("includeMeta", "0");
+              if (metaVersion) q.set("metaVersion", metaVersion);
               const legacy = await handle.fetchJson(
                 `/api/metis/acp/sessions/events?${q.toString()}`,
               );
@@ -1599,7 +1610,7 @@ export async function dispatchNodeRpc(
           ),
           beforeSeq: parseIntOpt(p.beforeSeq) ?? parseIntOpt(p.cursor),
           throughSeq: parseIntOpt(p.throughSeq),
-          maxMessages: finiteNum(p, "limit"),
+          maxMessages: finiteNum(p, "limit") ?? finiteNum(p, "maxMessages"),
         });
         return ok(await handle.invoke("session", "events", [req]));
       }

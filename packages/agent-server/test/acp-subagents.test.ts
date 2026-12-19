@@ -779,6 +779,7 @@ describe('ACP subagents materialization, agy discovery/hydration, persistence, a
     const handler2 = createAcpFetchHandler(service2)
 
     try {
+      await service2.ensurePersistedSessionsLoaded()
       const sessions = service2.listSessions()
       const restoredParent = sessions.find((s) => s.sessionId === parentId)
       const restoredChild = sessions.find((s) => s.sessionId === childId)

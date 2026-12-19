@@ -56,6 +56,10 @@ import type {
   WorkspaceGitWorktreesResult,
 } from "./types-session";
 import type {
+  ScopedErrorEntry,
+  ScopedErrorScope,
+} from "./scoped-error-store";
+import type {
   DiffFileEntry as BaseDiffFileEntry,
   DirectNodeConfig,
   HubConfigPatch,
@@ -130,6 +134,8 @@ export type {
   WorkspaceGitWorktreeEntry,
   WorkspaceGitWorktreesResult,
 } from "./types-session";
+
+export type { ScopedErrorEntry, ScopedErrorScope };
 
 export type {
   DiffHunk,
@@ -212,7 +218,23 @@ export type SessionGroupBy = "status" | "project";
 export type ReadingDensity = "compact" | "standard" | "detailed";
 export type PermissionMode = "plan" | "default" | "auto-edit" | "full-access";
 export type ReasoningEffort = string;
-export type HostStatus = "online" | "degraded" | "offline";
+export type HostStatus =
+  | "starting"
+  | "connecting"
+  | "reconnecting"
+  | "online"
+  | "degraded"
+  | "offline";
+export type BootStatus = "booting" | "ready" | "error";
+export type HydrationPhase = "idle" | "loading" | "ready" | "error";
+export interface HostHydrationState {
+  tier1: HydrationPhase;
+  tier2: HydrationPhase;
+  workspacesLoaded: boolean;
+  sessionsLoaded: boolean;
+  modelsLoaded: boolean;
+}
+export type SessionHistoryStatus = "idle" | "loading" | "ready" | "error";
 export type SessionStatus =
   "idle" | "running" | "approval" | "question" | "archived";
 export type ApprovalDecision = "allow_once" | "allow_session" | "deny";
@@ -268,6 +290,8 @@ export interface SessionItem {
   diffStat?: string;
   updatedLabel: string;
   readonly updatedAtMs?: number;
+  readonly lastSeq?: number;
+  readonly asOfSeq?: number;
   readonly archivedAtMs?: number;
   readonly cwdExists?: boolean;
   readonly engineLabel?: string;
@@ -314,6 +338,9 @@ export interface ActiveWorkspaceContext {
 export interface DesktopSnapshot {
   fixture: FixtureName;
   isLiveMode: boolean;
+  bootStatus?: BootStatus;
+  hostHydrationByNode?: Record<string, HostHydrationState>;
+  historyStatusBySession?: Record<string, SessionHistoryStatus>;
   zoomFactor: number;
   themePreference: ThemePreference;
   defaultDensity: ReadingDensity;
@@ -332,6 +359,8 @@ export interface DesktopSnapshot {
   >;
   lastError?: string | null;
   sessionErrorsBySession?: Record<string, string>;
+  scopedErrors?: ScopedErrorEntry[];
+  hubError?: string | null;
   hosts: HostNode[];
   sessions: SessionItem[];
   draftSession: SessionItem | null;
@@ -602,6 +631,7 @@ export interface RendererBridge {
   unhideHost(hostId: string): Promise<void>;
   removeHost(hostId: string): Promise<void>;
   dismissError(): void;
+  dismissSessionError(sessionId: string): void;
   getWorkspaceDiff(
     nodeId: string,
     workspaceId?: string,
@@ -642,6 +672,8 @@ export interface RendererBridge {
     },
   ): Promise<string | null>;
   reconnectHost(hostId: string): Promise<void>;
+  resyncHost(hostId: string): Promise<void>;
+  refreshWorkbench(): Promise<void>;
   copyPublicKey(): Promise<boolean>;
   subscribe(listener: (snapshot: DesktopSnapshot) => void): () => void;
 }

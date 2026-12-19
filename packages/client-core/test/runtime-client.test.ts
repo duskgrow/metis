@@ -1090,4 +1090,43 @@ describe('buildSessionEventsPath & getSessionEvents', () => {
       /requestId/u,
     )
   })
+
+  it('serializes long-poll waitMs, includeMeta=0, metaVersion, forwards AbortSignal, and preserves metaVersion', async () => {
+    const calls: Array<{ path: string; init?: RequestInit }> = []
+    const client = createMetisRuntimeClient({
+      async fetchJson(path, init) {
+        calls.push({ path, init })
+        return {
+          sessionId: 's-lp',
+          protocol: 'acp',
+          events: [],
+          lastSeq: 12,
+          hasMore: false,
+          state: 'idle',
+          metaVersion: 'v-abc123',
+        }
+      },
+    })
+
+    const ac = new AbortController()
+    const res = await client.getSessionEvents(
+      {
+        sessionId: 's-lp',
+        sinceSeq: 12,
+        limit: 50,
+        waitMs: 20_000,
+        includeMeta: false,
+        metaVersion: 'v-prev',
+      },
+      { signal: ac.signal },
+    )
+
+    assert.equal(res.metaVersion, 'v-abc123')
+    assert.equal(calls.length, 1)
+    assert.equal(
+      calls[0]?.path,
+      '/api/metis/sessions/events?sessionId=s-lp&sinceSeq=12&limit=50&waitMs=20000&includeMeta=0&metaVersion=v-prev',
+    )
+    assert.equal(calls[0]?.init?.signal, ac.signal)
+  })
 })

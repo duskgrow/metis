@@ -3,6 +3,30 @@ import type { MetisNodeHandle, MetisRemoteStream } from '@metis/dsh-adapter'
 import type { IpcResult, StreamEvent, SubagentSessionRef } from './ipc-contract.js'
 
 export const DEFAULT_FOLLOW_MAX_MESSAGES = 2000
+export const DEFAULT_FIRST_STREAM_FRAME_TIMEOUT_MS = 15_000
+export const DEFAULT_RESTORE_FOLLOW_RETRY_DELAYS_MS: readonly number[] = [500, 1_500, 3_000, 5_000]
+
+export interface ReadFirstStreamFrameOptions {
+  readonly timeoutMs?: number
+}
+
+export interface NodeStreamManagerOptions {
+  readonly maxRestoreRetries?: number
+  readonly restoreRetryDelaysMs?: readonly number[]
+  readonly schedule?: (callback: () => void, delayMs: number) => unknown
+  readonly cancel?: (handle: unknown) => void
+  readonly random?: () => number
+}
+
+function defaultSchedule(callback: () => void, delayMs: number): ReturnType<typeof setTimeout> {
+  const timer = setTimeout(callback, delayMs)
+  timer.unref?.()
+  return timer
+}
+
+function defaultCancel(handle: unknown): void {
+  clearTimeout(handle as ReturnType<typeof setTimeout>)
+}
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -58,13 +82,36 @@ function extractStreamErrorMessage(error: unknown): string {
 
 export async function readFirstStreamFrame<T = unknown>(
   stream: MetisRemoteStream<T, unknown>,
+  options: ReadFirstStreamFrameOptions = {},
 ): Promise<T | undefined> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_FIRST_STREAM_FRAME_TIMEOUT_MS
   const iterator = stream[Symbol.asyncIterator]()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
   try {
-    const first = await iterator.next()
+    const first = await new Promise<IteratorResult<T>>((resolve, reject) => {
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          timedOut = true
+          try { stream.dispose() } catch { /* ignore */ }
+          const err = new Error(`Stream timed out waiting for first frame after ${String(timeoutMs)}ms`)
+          err.name = 'TimeoutError'
+          ;(err as { code?: string }).code = 'TIMEOUT'
+          reject(err)
+        }, timeoutMs)
+        timer.unref?.()
+      }
+      iterator.next().then(resolve, reject)
+    })
     return first.done ? undefined : first.value
   } finally {
-    try { await iterator.return?.() } catch { /* ignore */ }
+    if (timer !== undefined) clearTimeout(timer)
+    if (timedOut) {
+      // Avoid hanging `finally` if a wedged iterator's `return()` never resolves.
+      try { void Promise.resolve(iterator.return?.()).catch(() => undefined) } catch { /* ignore */ }
+    } else {
+      try { await iterator.return?.() } catch { /* ignore */ }
+    }
     try { stream.dispose() } catch { /* ignore */ }
   }
 }
@@ -127,6 +174,11 @@ export class NodeStreamManager {
   private readonly nodeId: string
   private readonly emit: (event: StreamEvent) => void
   private readonly now: () => number
+  private readonly maxRestoreRetries: number
+  private readonly restoreRetryDelaysMs: readonly number[]
+  private readonly schedule: (callback: () => void, delayMs: number) => unknown
+  private readonly cancel: (handle: unknown) => void
+  private readonly random: () => number
   private readonly sessionFollows = new Map<string, MetisRemoteStream<unknown, unknown>>()
   private readonly projectionFollows = new Map<string, MetisRemoteStream<unknown, unknown>>()
   private readonly terminals = new Map<string, AttachedTerminal>()
@@ -134,12 +186,73 @@ export class NodeStreamManager {
   private readonly terminalSpecs = new Map<string, TerminalSpec>()
   private readonly retainedTerminalSpecs = new Map<string, TerminalSpec>()
   private followedSession: FollowedSessionState | undefined
+  private followGeneration = 0
+  private restoreRetryTimer: unknown
+  private restoreRetryAttempt = 0
   private disposed = false
 
-  constructor(nodeId: string, emit: (event: StreamEvent) => void, now: () => number) {
+  constructor(
+    nodeId: string,
+    emit: (event: StreamEvent) => void,
+    now: () => number,
+    options: NodeStreamManagerOptions = {},
+  ) {
     this.nodeId = nodeId
     this.emit = emit
     this.now = now
+    this.maxRestoreRetries = Math.max(0, options.maxRestoreRetries ?? DEFAULT_RESTORE_FOLLOW_RETRY_DELAYS_MS.length)
+    this.restoreRetryDelaysMs = options.restoreRetryDelaysMs ?? DEFAULT_RESTORE_FOLLOW_RETRY_DELAYS_MS
+    this.schedule = options.schedule ?? defaultSchedule
+    this.cancel = options.cancel ?? defaultCancel
+    this.random = options.random ?? Math.random
+  }
+
+  private clearRestoreRetry(): void {
+    if (this.restoreRetryTimer !== undefined) {
+      this.cancel(this.restoreRetryTimer)
+      this.restoreRetryTimer = undefined
+    }
+  }
+
+  private scheduleSessionFollowRestoreRetry(
+    handle: MetisNodeHandle,
+    target: FollowedSessionState,
+    expectedGeneration: number,
+  ): void {
+    if (
+      this.disposed
+      || this.restoreRetryTimer !== undefined
+      || this.followGeneration !== expectedGeneration
+      || this.followedSession !== target
+      || this.restoreRetryAttempt >= this.maxRestoreRetries
+    ) {
+      return
+    }
+    const baseDelay =
+      this.restoreRetryDelaysMs[
+        Math.min(this.restoreRetryAttempt, Math.max(0, this.restoreRetryDelaysMs.length - 1))
+      ] ?? 1_500
+    const jitter = 0.8 + 0.4 * Math.min(1, Math.max(0, this.random()))
+    const delayMs = Math.max(0, Math.round(baseDelay * jitter))
+    this.restoreRetryAttempt += 1
+    this.restoreRetryTimer = this.schedule(() => {
+      this.restoreRetryTimer = undefined
+      if (
+        this.disposed
+        || this.followGeneration !== expectedGeneration
+        || this.followedSession !== target
+      ) {
+        return
+      }
+      if (handle.getState() === 'disconnected') return
+      this.disposeMapEntry(this.sessionFollows)
+      this.disposeMapEntry(this.projectionFollows)
+      try {
+        this.openSessionFollowStreams(handle, target, expectedGeneration)
+      } catch {
+        this.scheduleSessionFollowRestoreRetry(handle, target, expectedGeneration)
+      }
+    }, delayMs)
   }
 
   followSession(
@@ -155,9 +268,12 @@ export class NodeStreamManager {
       ...(normalizedSubagent ? { subagent: normalizedSubagent } : {}),
       address,
     }
+    this.followGeneration += 1
+    const generation = this.followGeneration
     this.followedSession = nextState
+    this.restoreRetryAttempt = 0
     try {
-      this.openSessionFollowStreams(handle, nextState)
+      this.openSessionFollowStreams(handle, nextState, generation)
     } catch (error) {
       this.followedSession = undefined
       throw error
@@ -165,7 +281,11 @@ export class NodeStreamManager {
     return { ok: true, data: { following: true, sessionId } }
   }
 
-  private openSessionFollowStreams(handle: MetisNodeHandle, target: FollowedSessionState): void {
+  private openSessionFollowStreams(
+    handle: MetisNodeHandle,
+    target: FollowedSessionState,
+    generation: number,
+  ): void {
     const { sessionId, address } = target
     // Passive follow avoids eagerly acquiring DSH's cross-process session.lock on cold
     // sessions just for viewing; write/interactive RPCs (prompt, selectModel, rename,
@@ -179,7 +299,7 @@ export class NodeStreamManager {
       },
     ])
     this.sessionFollows.set(sessionId, stream)
-    void this.pumpSessionFollow(sessionId, stream)
+    void this.pumpSessionFollow(handle, target, generation, stream)
     try {
       const projStream = handle.openStream('session', 'observeProjections', [{ sessionId }])
       this.projectionFollows.set(sessionId, projStream)
@@ -200,12 +320,20 @@ export class NodeStreamManager {
 
   unfollowSession(sessionId?: string): IpcResult<{ readonly unfollowed: true }> {
     if (sessionId === undefined) {
+      this.followGeneration += 1
+      this.clearRestoreRetry()
+      this.restoreRetryAttempt = 0
       this.followedSession = undefined
       this.disposeMapEntry(this.sessionFollows)
       this.disposeMapEntry(this.projectionFollows)
       return { ok: true, data: { unfollowed: true } }
     }
-    if (this.followedSession?.sessionId === sessionId) this.followedSession = undefined
+    if (this.followedSession?.sessionId === sessionId) {
+      this.followGeneration += 1
+      this.clearRestoreRetry()
+      this.restoreRetryAttempt = 0
+      this.followedSession = undefined
+    }
     this.disposeMapEntry(this.sessionFollows, sessionId)
     this.disposeMapEntry(this.projectionFollows, sessionId)
     return { ok: true, data: { unfollowed: true } }
@@ -214,12 +342,18 @@ export class NodeStreamManager {
   /** Re-open session follows, terminals, and retentions after a connection generation is restored. */
   handleConnectionRestored(handle: MetisNodeHandle): void {
     if (this.disposed) return
+    this.clearRestoreRetry()
+    this.restoreRetryAttempt = 0
     this.disposeMapEntry(this.sessionFollows)
     this.disposeMapEntry(this.projectionFollows)
     if (this.followedSession !== undefined) {
+      const target = this.followedSession
+      const generation = this.followGeneration
       try {
-        this.openSessionFollowStreams(handle, this.followedSession)
-      } catch { /* retried on the next reconnect */ }
+        this.openSessionFollowStreams(handle, target, generation)
+      } catch {
+        this.scheduleSessionFollowRestoreRetry(handle, target, generation)
+      }
     }
     for (const [terminalId, entry] of [...this.terminals]) {
       this.terminals.delete(terminalId)
@@ -251,35 +385,46 @@ export class NodeStreamManager {
     }
   }
 
-  private async pumpSessionFollow(sessionId: string, stream: MetisRemoteStream<unknown, unknown>): Promise<void> {
+  private async pumpSessionFollow(
+    handle: MetisNodeHandle,
+    target: FollowedSessionState,
+    generation: number,
+    stream: MetisRemoteStream<unknown, unknown>,
+  ): Promise<void> {
+    const { sessionId } = target
     try {
       for await (const frame of stream) {
         if (this.disposed || this.sessionFollows.get(sessionId) !== stream) break
+        this.restoreRetryAttempt = 0
         this.forwardSessionFrame(sessionId, frame)
       }
     } catch (error) {
-      if (
-        !this.disposed
-        && this.sessionFollows.get(sessionId) === stream
-        && !isTransientRemoteStreamError(error)
-      ) {
-        const message = extractStreamErrorMessage(error)
-        const code =
-          isRecord(error) && typeof error.code === 'string' && error.code.trim().length > 0
-            ? error.code.trim()
-            : undefined
-        this.emit({
-          type: 'session.error',
-          nodeId: this.nodeId,
-          sessionId,
-          timestamp: this.now(),
-          payload: {
-            message,
-            ...(code ? { code } : {}),
-            source: 'session.follow',
-          },
-        })
+      if (this.disposed || this.sessionFollows.get(sessionId) !== stream) return
+      if (isTransientRemoteStreamError(error)) {
+        // If the handle is still connected when a restored follow stream fails
+        // transiently, schedule a bounded jittered retry so the session is never
+        // left permanently unfollowed.
+        if (handle.getState() === 'connected') {
+          this.scheduleSessionFollowRestoreRetry(handle, target, generation)
+        }
+        return
       }
+      const message = extractStreamErrorMessage(error)
+      const code =
+        isRecord(error) && typeof error.code === 'string' && error.code.trim().length > 0
+          ? error.code.trim()
+          : undefined
+      this.emit({
+        type: 'session.error',
+        nodeId: this.nodeId,
+        sessionId,
+        timestamp: this.now(),
+        payload: {
+          message,
+          ...(code ? { code } : {}),
+          source: 'session.follow',
+        },
+      })
     } finally {
       if (this.sessionFollows.get(sessionId) === stream) this.sessionFollows.delete(sessionId)
     }
@@ -447,6 +592,9 @@ export class NodeStreamManager {
 
   dispose(): void {
     this.disposed = true
+    this.followGeneration += 1
+    this.clearRestoreRetry()
+    this.restoreRetryAttempt = 0
     this.followedSession = undefined
     this.disposeMapEntry(this.sessionFollows)
     this.disposeMapEntry(this.projectionFollows)

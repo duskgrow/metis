@@ -1829,5 +1829,8 @@ export function convertLegacyAcpSessionEventsResponse(
       : {}),
     ...(session ? { session } : {}),
     ...(engine ? { engine } : {}),
+    ...(strTrim(raw, "metaVersion")
+      ? { metaVersion: strTrim(raw, "metaVersion") }
+      : {}),
   };
 }

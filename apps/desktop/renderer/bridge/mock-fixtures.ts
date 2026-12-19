@@ -879,6 +879,9 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
   const snap: DesktopSnapshot = {
     fixture,
     isLiveMode: false,
+    bootStatus: "ready",
+    hostHydrationByNode: {},
+    historyStatusBySession: {},
     zoomFactor: 1,
     themePreference: "system",
     defaultDensity: "standard",
@@ -904,6 +907,8 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
     activeProvider: "anthropic",
     lastError: null,
     sessionErrorsBySession: {},
+    scopedErrors: [],
+    hubError: null,
     hosts: BASE_HOSTS.map((h) => ({
       ...h,
       projects: [...h.projects],
@@ -986,6 +991,21 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
     ];
   }
   snap.commandsBySessionKey = commandsMap;
+  snap.hostHydrationByNode = Object.fromEntries(
+    snap.hosts.map((h) => [
+      h.id,
+      {
+        tier1: "ready" as const,
+        tier2: "ready" as const,
+        workspacesLoaded: true,
+        sessionsLoaded: true,
+        modelsLoaded: true,
+      },
+    ]),
+  );
+  snap.historyStatusBySession = Object.fromEntries(
+    snap.sessions.map((s) => [s.id, "ready" as const]),
+  );
 
   if (fixture === "empty") {
     snap.sessions = [];

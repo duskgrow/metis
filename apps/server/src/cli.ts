@@ -158,7 +158,8 @@ export async function runMetisCli(
       const publicUrl = getFlag(argv, '--public-url') ?? io.env.METIS_PUBLIC_URL
       const nodeSecret = getFlag(argv, '--node-secret') ?? io.env.METIS_HUB_TOKEN
       const authDisabled = argv.includes('--disable-auth') || io.env.METIS_HUB_DISABLE_AUTH === '1'
-      applyIsolatedRuntimeEnv({ metisHome: resolveMetisHome(io.env) }, io.env)
+      const metisHome = resolveMetisHome(io.env)
+      applyIsolatedRuntimeEnv({ metisHome }, io.env)
       const deviceStore = authDisabled ? undefined : new AuthorizedDeviceStore(devicesFile)
 
       const { server } = createHubServer({
@@ -166,6 +167,7 @@ export async function runMetisCli(
         port,
         publicUrl,
         nodeSecret,
+        stateDir: metisHome,
         deviceStore,
         disableAuth: authDisabled,
       })

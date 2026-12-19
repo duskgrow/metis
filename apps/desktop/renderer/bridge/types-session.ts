@@ -191,6 +191,7 @@ export interface PendingApproval {
   command: string;
   riskLevel: "destructive" | "write";
   reason: string;
+  receivedAtMs?: number;
 }
 
 export interface PendingQuestion {
@@ -198,6 +199,7 @@ export interface PendingQuestion {
   sessionId: string;
   prompt: string;
   options: Array<{ key: string; label: string; detail: string }>;
+  receivedAtMs?: number;
 }
 
 export interface QueuedMessageItem {

@@ -25,6 +25,11 @@ export interface NodeConnectionConfig {
   readonly refreshCookie?: CookieRefreshProvider
   readonly fetchImpl?: typeof fetch
   readonly webSocketImpl?: WebSocketConstructorLike
+  readonly requestTimeoutMs?: number
+  readonly maxGetRetries?: number
+  readonly retryDelaysMs?: readonly number[]
+  readonly sleep?: (ms: number) => Promise<void>
+  readonly random?: () => number
 }
 
 export class MetisRemoteInvokeError extends Error {

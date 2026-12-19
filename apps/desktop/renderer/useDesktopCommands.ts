@@ -768,6 +768,56 @@ export function createDesktopCommands(
           ]
         : []),
       {
+        id: "workbench.refresh",
+        title: "刷新工作台 / 同步全部节点",
+        category: "连接与同步",
+        description: "重新同步全部在线节点状态、会话列表与当前对话",
+        keywords: [
+          "refresh",
+          "resync",
+          "sync",
+          "reload",
+          "workbench",
+          "nodes",
+          "刷新",
+          "同步",
+          "工作台",
+          "节点",
+        ],
+        defaultBindings: [],
+        run: () => {
+          void ref.current.bridge.refreshWorkbench();
+        },
+      },
+      {
+        id: "node.reconnect",
+        title: "立即重连当前节点",
+        category: "连接与同步",
+        description: "跳过退避等待，立即重建当前活动节点连接并重新同步",
+        keywords: [
+          "reconnect",
+          "retry",
+          "node",
+          "host",
+          "connect",
+          "重连",
+          "节点",
+          "主机",
+          "连接",
+        ],
+        defaultBindings: [],
+        when: () =>
+          Boolean(
+            ref.current.activeNodeId || ref.current.snapshot.hosts[0]?.id,
+          ),
+        run: () => {
+          const s = ref.current;
+          const targetHostId = s.activeNodeId || s.snapshot.hosts[0]?.id;
+          if (!targetHostId) return;
+          void s.bridge.reconnectHost(targetHostId);
+        },
+      },
+      {
         id: "view.zoom-in",
         title: "放大界面",
         category: "视图",

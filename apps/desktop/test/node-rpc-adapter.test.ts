@@ -10,9 +10,11 @@ import {
   type NodeConnectionState,
 } from "@metis/dsh-adapter";
 import {
+  NodeStreamManager,
   buildSessionAddress,
   createNodeRpcAdapter,
   parseLocalServerReadinessLine,
+  readFirstStreamFrame,
   resolveWorkspaceCwd,
   type DesktopConfig,
   type DesktopNodeItem,
@@ -243,6 +245,15 @@ const SAMPLE_NODES: readonly DesktopNodeItem[] = [
     status: "offline",
     tags: [],
     baseUrl: "https://hub.example.com/nodes/sleeping",
+  },
+  {
+    id: "direct:offline-box",
+    name: "Offline Direct",
+    kind: "direct",
+    platform: "linux",
+    status: "offline",
+    tags: ["direct"],
+    baseUrl: "http://10.0.0.99:4790",
   },
 ];
 
@@ -508,10 +519,17 @@ test("dispatches real DSH 0.2.2-rc.5 RPCs, streams, HTTP diff/markdown, and erro
     { ok: false, error: "Session is active", code: "workspace/session-active" },
   );
   assert.deepEqual(
-    await adapter.call("hub:sleeping", "sessions:list", {
-      nodeId: "hub:sleeping",
+    await adapter.call("direct:offline-box", "sessions:list", {
+      nodeId: "direct:offline-box",
     }),
-    { ok: false, error: "Node hub:sleeping is offline", code: "NODE_OFFLINE" },
+    { ok: false, error: "Node direct:offline-box is offline", code: "NODE_OFFLINE" },
+  );
+  // Hub nodes are NOT blindly blocked by stale poll snapshots when a baseUrl is available
+  assert.equal(
+    (await adapter.call("hub:sleeping", "sessions:list", {
+      nodeId: "hub:sleeping",
+    })).ok,
+    true,
   );
   await adapter.dispose();
 });
@@ -4623,5 +4641,158 @@ test("runtime:quotas legacy fallback preserves auth_required/ineligible engines 
     }
   } finally {
     await adapter.dispose();
+  }
+});
+
+test("ensureEntry reconnects dead cached handles and does not false-block Hub nodes on stale offline polls", async () => {
+  let connectCount = 0;
+  const createdHandles: Array<ReturnType<typeof createFakeHandle>> = [];
+  const fakePool = createFakePool((cfg) => {
+    connectCount += 1;
+    const h = createFakeHandle(cfg.nodeId, {
+      invoke: (_s, _m) => ({ generation: connectCount }),
+    });
+    createdHandles.push(h);
+    return h;
+  });
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=live",
+  });
+
+  try {
+    // 1. Hub node with stale 'offline' snapshot still connects cleanly
+    const hubRes = await adapter.call<{ generation: number }>(
+      "hub:sleeping",
+      "sessions:list",
+      { nodeId: "hub:sleeping" },
+    );
+    assert.equal(hubRes.ok, true);
+    if (hubRes.ok) assert.equal(hubRes.data.generation, 1);
+
+    // 2. If cached handle transitions to 'disconnected' or 'error', next call triggers clean reconnect
+    createdHandles[0]!.setState("disconnected");
+    const afterDisconnect = await adapter.call<{ generation: number }>(
+      "hub:sleeping",
+      "sessions:list",
+      { nodeId: "hub:sleeping" },
+    );
+    assert.equal(afterDisconnect.ok, true);
+    if (afterDisconnect.ok) assert.equal(afterDisconnect.data.generation, 2);
+    assert.equal(createdHandles[0]!.isDisposed(), true);
+
+    createdHandles[1]!.setState("error");
+    const afterError = await adapter.call<{ generation: number }>(
+      "hub:sleeping",
+      "sessions:list",
+      { nodeId: "hub:sleeping" },
+    );
+    assert.equal(afterError.ok, true);
+    if (afterError.ok) assert.equal(afterError.data.generation, 3);
+    assert.equal(createdHandles[1]!.isDisposed(), true);
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("readFirstStreamFrame times out cleanly on a wedged stream and disposes it", async () => {
+  let disposed = false;
+  const wedgedStream: MetisRemoteStream<unknown, unknown> = {
+    send() {},
+    end() {},
+    dispose() {
+      disposed = true;
+    },
+    [Symbol.asyncIterator]() {
+      return {
+        next: () => new Promise(() => {}),
+        // Even a wedged return() must not hang timeout cleanup
+        return: () => new Promise(() => {}),
+      };
+    },
+  };
+
+  await assert.rejects(
+    () => readFirstStreamFrame(wedgedStream, { timeoutMs: 25 }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal(err.name, "TimeoutError");
+      assert.match(err.message, /timed out waiting for first frame/u);
+      return true;
+    },
+  );
+  assert.equal(disposed, true);
+});
+
+test("NodeStreamManager.handleConnectionRestored retries failed session follow and cancels on unfollow", async () => {
+  const events: StreamEvent[] = [];
+  const scheduled: Array<{ delayMs: number; fn: () => void; cancelled: boolean }> = [];
+  let followAttempts = 0;
+  let succeedAfter = 2;
+  const openedStreams: FakeStreamCtrl[] = [];
+
+  const fake = createFakeHandle("hub:gpu", {
+    openStream: (service, method) => {
+      if (service === "session" && method === "follow") {
+        followAttempts += 1;
+        if (followAttempts > 1 && followAttempts <= succeedAfter) {
+          throw new Error("socket not ready yet");
+        }
+        const ctrl = createFakeStream();
+        openedStreams.push(ctrl);
+        return ctrl.stream;
+      }
+      return createFakeStream().stream;
+    },
+  });
+
+  const manager = new NodeStreamManager("hub:gpu", (e) => events.push(e), () => 1000, {
+    maxRestoreRetries: 3,
+    restoreRetryDelaysMs: [500, 1500, 3000],
+    random: () => 0.5, // factor 1.0 -> exact delays
+    schedule: (fn, delayMs) => {
+      const entry = { delayMs, fn, cancelled: false };
+      scheduled.push(entry);
+      return entry;
+    },
+    cancel: (handle) => {
+      (handle as { cancelled: boolean }).cancelled = true;
+    },
+  });
+
+  try {
+    // Initial follow succeeds (attempt #1)
+    manager.followSession(fake.handle, "sess-1");
+    assert.equal(followAttempts, 1);
+    assert.equal(openedStreams.length, 1);
+
+    // Connection restored -> attempt #2 throws synchronously -> retry scheduled at 500ms
+    manager.handleConnectionRestored(fake.handle);
+    assert.equal(followAttempts, 2);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0]?.delayMs, 500);
+
+    // Run retry -> attempt #3 succeeds and re-opens session follow stream!
+    scheduled[0]!.fn();
+    assert.equal(followAttempts, 3);
+    assert.equal(openedStreams.length, 2);
+    openedStreams[1]!.push({ type: "snapshot", header: { id: "sess-1" } });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(events.some((e) => e.type === "session.snapshot" && e.sessionId === "sess-1"));
+
+    // If a subsequent restore fails and user unfollows before retry fires, retry is cancelled
+    succeedAfter = 10;
+    manager.handleConnectionRestored(fake.handle);
+    assert.equal(scheduled.length, 2);
+    manager.unfollowSession("sess-1");
+    assert.equal(scheduled[1]?.cancelled, true);
+    const beforeFire = followAttempts;
+    scheduled[1]!.fn();
+    assert.equal(followAttempts, beforeFire);
+  } finally {
+    manager.dispose();
   }
 });

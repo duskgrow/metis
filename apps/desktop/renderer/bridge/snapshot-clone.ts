@@ -1,0 +1,459 @@
+import type {
+  AssistantBlock,
+  DesktopSnapshot,
+  HostHydrationState,
+  HostNode,
+  MessageItem,
+  PendingApproval,
+  PendingQuestion,
+  SessionItem,
+} from "./types";
+
+interface CachedSessionMessages {
+  sourceRef: MessageItem[];
+  length: number;
+  tailId: string | undefined;
+  tailContentLen: number;
+  tailThinkingLen: number;
+  tailBlocksLen: number;
+  tailLastBlockLen: number;
+  tailStreaming: boolean | undefined;
+  tailToolsLen: number;
+  tailRunningTools: number;
+  tailElapsedMs: number | undefined;
+  tailTurnChangesSeq: number | undefined;
+  tailTurnNumber: number | undefined;
+  tailReceiptStatus: string | undefined;
+  cloned: MessageItem[];
+}
+
+export interface SnapshotCloneCache {
+  readonly messagesBySession: Map<string, CachedSessionMessages>;
+  readonly dirtyMessageSessions: Set<string>;
+  allMessagesDirty: boolean;
+}
+
+export function createSnapshotCloneCache(): SnapshotCloneCache {
+  return {
+    messagesBySession: new Map(),
+    dirtyMessageSessions: new Set(),
+    allMessagesDirty: false,
+  };
+}
+
+export function markSnapshotMessagesDirty(
+  cache: SnapshotCloneCache,
+  sessionId?: string,
+): void {
+  if (sessionId === undefined) {
+    cache.allMessagesDirty = true;
+    return;
+  }
+  cache.dirtyMessageSessions.add(sessionId);
+}
+
+function cloneAssistantBlock(block: AssistantBlock): AssistantBlock {
+  if (block.kind === "tools") {
+    return {
+      kind: "tools",
+      tools: block.tools.map((t) => ({ ...t })),
+    };
+  }
+  if (block.kind === "system_context") {
+    return {
+      kind: "system_context",
+      note: { ...block.note },
+    };
+  }
+  return { ...block };
+}
+
+function cloneMessageItem(msg: MessageItem): MessageItem {
+  return {
+    ...msg,
+    ...(msg.mergedIds ? { mergedIds: [...msg.mergedIds] } : {}),
+    ...(msg.blocks ? { blocks: msg.blocks.map(cloneAssistantBlock) } : {}),
+    ...(msg.committedBlocks
+      ? { committedBlocks: msg.committedBlocks.map(cloneAssistantBlock) }
+      : {}),
+    ...(msg.tools ? { tools: msg.tools.map((t) => ({ ...t })) } : {}),
+    ...(msg.toolCalls
+      ? { toolCalls: msg.toolCalls.map((t) => ({ ...t })) }
+      : {}),
+    ...(msg.attachments
+      ? {
+          attachments: msg.attachments.map((att) => ({
+            ...att,
+            ...(att.comments
+              ? { comments: att.comments.map((c) => ({ ...c })) }
+              : {}),
+          })),
+        }
+      : {}),
+    ...(msg.mediaAttachments
+      ? {
+          mediaAttachments: msg.mediaAttachments.map((m) => ({
+            ...m,
+            ...(m.originalDimensions
+              ? { originalDimensions: { ...m.originalDimensions } }
+              : {}),
+          })),
+        }
+      : {}),
+    ...(msg.deliverables
+      ? { deliverables: msg.deliverables.map((d) => ({ ...d })) }
+      : {}),
+    ...(msg.receipt ? { receipt: { ...msg.receipt } } : {}),
+    ...(msg.systemContext ? { systemContext: { ...msg.systemContext } } : {}),
+  };
+}
+
+function cloneHostNode(host: HostNode): HostNode {
+  return {
+    ...host,
+    projects: [...host.projects],
+    ...(host.workspaceEntries
+      ? { workspaceEntries: host.workspaceEntries.map((w) => ({ ...w })) }
+      : {}),
+  };
+}
+
+function cloneSessionItem(session: SessionItem): SessionItem {
+  return {
+    ...session,
+    telemetry: { ...session.telemetry },
+    ...(session.draftGit ? { draftGit: { ...session.draftGit } } : {}),
+    ...(session.branchDrift ? { branchDrift: { ...session.branchDrift } } : {}),
+    ...(session.subagentTiming
+      ? {
+          subagentTiming: {
+            ...session.subagentTiming,
+            ...(session.subagentTiming.active
+              ? { active: { ...session.subagentTiming.active } }
+              : {}),
+          },
+        }
+      : {}),
+    ...(session.subagentChildren
+      ? {
+          subagentChildren: session.subagentChildren.map((c) => ({ ...c })),
+        }
+      : {}),
+    ...(session.turnChanges
+      ? {
+          turnChanges: session.turnChanges.map((tc) => ({
+            ...tc,
+            ...(tc.subagentTurns
+              ? { subagentTurns: tc.subagentTurns.map((r) => ({ ...r })) }
+              : {}),
+          })),
+        }
+      : {}),
+    ...(session.imageLimits
+      ? {
+          imageLimits: {
+            ...session.imageLimits,
+            ...(session.imageLimits.mediaTypes
+              ? { mediaTypes: [...session.imageLimits.mediaTypes] }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+function countRunningTools(msg: MessageItem | undefined): number {
+  if (!msg) return 0;
+  let running = 0;
+  const list = msg.toolCalls ?? msg.tools;
+  if (list) {
+    for (const t of list) {
+      if (t.status === "running") running += 1;
+    }
+  }
+  if (msg.blocks) {
+    for (const block of msg.blocks) {
+      if (block.kind === "tools") {
+        for (const t of block.tools) {
+          if (t.status === "running") running += 1;
+        }
+      }
+    }
+  }
+  return running;
+}
+
+function toolListMatchesClone(
+  src: readonly { readonly id: string; readonly status: string; readonly outputPreview?: string; readonly durationMs: number }[] | undefined,
+  cloned: readonly { readonly id: string; readonly status: string; readonly outputPreview?: string; readonly durationMs: number }[] | undefined,
+): boolean {
+  if (src === cloned) return true;
+  if (!src || !cloned || src.length !== cloned.length) return false;
+  for (let i = 0; i < src.length; i += 1) {
+    const a = src[i]!;
+    const b = cloned[i]!;
+    if (
+      a.id !== b.id ||
+      a.status !== b.status ||
+      a.durationMs !== b.durationMs ||
+      (a.outputPreview?.length ?? -1) !== (b.outputPreview?.length ?? -1)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function prefixMessageMatchesClone(src: MessageItem, cloned: MessageItem): boolean {
+  if (
+    src.id !== cloned.id ||
+    src.content.length !== cloned.content.length ||
+    (src.thinking?.length ?? -1) !== (cloned.thinking?.length ?? -1) ||
+    src.streaming !== cloned.streaming ||
+    src.turnChangesSeq !== cloned.turnChangesSeq ||
+    src.turnNumber !== cloned.turnNumber ||
+    src.elapsedMs !== cloned.elapsedMs ||
+    (src.mediaAttachments?.length ?? -1) !== (cloned.mediaAttachments?.length ?? -1) ||
+    src.receipt?.status !== cloned.receipt?.status ||
+    (src.receipt?.detail?.length ?? -1) !== (cloned.receipt?.detail?.length ?? -1) ||
+    (src.blocks?.length ?? -1) !== (cloned.blocks?.length ?? -1)
+  ) {
+    return false;
+  }
+  if (!toolListMatchesClone(src.toolCalls, cloned.toolCalls)) return false;
+  if (!toolListMatchesClone(src.tools, cloned.tools)) return false;
+  if (src.blocks && cloned.blocks) {
+    for (let i = 0; i < src.blocks.length; i += 1) {
+      const a = src.blocks[i]!;
+      const b = cloned.blocks[i]!;
+      if (a.kind !== b.kind) return false;
+      if (a.kind === "tools" && b.kind === "tools") {
+        if (!toolListMatchesClone(a.tools, b.tools)) return false;
+      } else if (a.kind === "system_context" && b.kind === "system_context") {
+        if (a.note.detail.length !== b.note.detail.length) return false;
+      } else if (
+        a.kind !== "tools" &&
+        a.kind !== "system_context" &&
+        b.kind !== "tools" &&
+        b.kind !== "system_context"
+      ) {
+        if (a.text.length !== b.text.length) return false;
+      }
+    }
+  }
+  return true;
+}
+
+function measureTailSignature(list: MessageItem[]): Omit<
+  CachedSessionMessages,
+  "sourceRef" | "cloned"
+> {
+  const length = list.length;
+  const tail = length > 0 ? list[length - 1] : undefined;
+  const tailBlocks = tail?.blocks;
+  const tailLastBlock =
+    tailBlocks && tailBlocks.length > 0
+      ? tailBlocks[tailBlocks.length - 1]
+      : undefined;
+  const tailLastBlockLen = tailLastBlock
+    ? tailLastBlock.kind === "tools"
+      ? tailLastBlock.tools.length
+      : tailLastBlock.kind === "system_context"
+        ? tailLastBlock.note.detail.length
+        : tailLastBlock.text.length
+    : -1;
+  return {
+    length,
+    tailId: tail?.id,
+    tailContentLen: tail ? tail.content.length : -1,
+    tailThinkingLen: tail?.thinking !== undefined ? tail.thinking.length : -1,
+    tailBlocksLen: tailBlocks ? tailBlocks.length : -1,
+    tailLastBlockLen,
+    tailStreaming: tail?.streaming,
+    tailToolsLen:
+      tail?.toolCalls !== undefined
+        ? tail.toolCalls.length
+        : tail?.tools !== undefined
+          ? tail.tools.length
+          : -1,
+    tailRunningTools: countRunningTools(tail),
+    tailElapsedMs: tail?.elapsedMs,
+    tailTurnChangesSeq: tail?.turnChangesSeq,
+    tailTurnNumber: tail?.turnNumber,
+    tailReceiptStatus: tail?.receipt?.status,
+  };
+}
+
+function tailSignatureMatches(
+  cached: CachedSessionMessages,
+  sig: Omit<CachedSessionMessages, "sourceRef" | "cloned">,
+): boolean {
+  return (
+    cached.length === sig.length &&
+    cached.tailId === sig.tailId &&
+    cached.tailContentLen === sig.tailContentLen &&
+    cached.tailThinkingLen === sig.tailThinkingLen &&
+    cached.tailBlocksLen === sig.tailBlocksLen &&
+    cached.tailLastBlockLen === sig.tailLastBlockLen &&
+    cached.tailStreaming === sig.tailStreaming &&
+    cached.tailToolsLen === sig.tailToolsLen &&
+    cached.tailRunningTools === sig.tailRunningTools &&
+    cached.tailElapsedMs === sig.tailElapsedMs &&
+    cached.tailTurnChangesSeq === sig.tailTurnChangesSeq &&
+    cached.tailTurnNumber === sig.tailTurnNumber &&
+    cached.tailReceiptStatus === sig.tailReceiptStatus
+  );
+}
+
+/**
+ * Fast structural snapshot cloner replacing 60Hz deep `structuredClone(state)`.
+ *
+ * Clones the top-level `DesktopSnapshot`, top-level arrays, record maps, and
+ * any active/dirty session's messages while reusing detached immutable arrays
+ * for untouched inactive sessions (e.g., 2000-message histories).
+ */
+export function cloneDesktopSnapshotShallow(
+  state: DesktopSnapshot,
+  opts?: {
+    readonly cache?: SnapshotCloneCache;
+    readonly dirtyMessageSessions?: ReadonlySet<string>;
+  },
+): DesktopSnapshot {
+  const cache = opts?.cache;
+  const extraDirty = opts?.dirtyMessageSessions;
+  const messagesBySession: Record<string, MessageItem[]> = {};
+
+  if (cache) {
+    const presentIds = new Set<string>();
+    for (const [sid, list] of Object.entries(state.messagesBySession)) {
+      presentIds.add(sid);
+      const sig = measureTailSignature(list);
+      const cached = cache.messagesBySession.get(sid);
+      const isExplicitlyDirty =
+        cache.allMessagesDirty ||
+        cache.dirtyMessageSessions.has(sid) ||
+        Boolean(extraDirty?.has(sid));
+
+      if (
+        cached &&
+        !isExplicitlyDirty &&
+        cached.sourceRef === list &&
+        tailSignatureMatches(cached, sig)
+      ) {
+        messagesBySession[sid] = cached.cloned;
+        continue;
+      }
+
+      let nextCloned: MessageItem[];
+      const tail = list.length > 0 ? list[list.length - 1] : undefined;
+      if (
+        cached &&
+        !cache.allMessagesDirty &&
+        cached.sourceRef === list &&
+        list.length === cached.length &&
+        list.length > 0 &&
+        cached.cloned.length === list.length &&
+        tail &&
+        tail.streaming === true &&
+        cached.tailId === tail.id
+      ) {
+        // Streaming fast-path: reuse untouched prefix clones while still
+        // detecting and re-cloning any earlier message mutated in place.
+        nextCloned = cached.cloned.slice();
+        for (let i = 0; i < list.length - 1; i += 1) {
+          if (!prefixMessageMatchesClone(list[i]!, cached.cloned[i]!)) {
+            nextCloned[i] = cloneMessageItem(list[i]!);
+          }
+        }
+        nextCloned[nextCloned.length - 1] = cloneMessageItem(tail);
+      } else {
+        nextCloned = list.map(cloneMessageItem);
+      }
+
+      cache.messagesBySession.set(sid, {
+        sourceRef: list,
+        ...sig,
+        cloned: nextCloned,
+      });
+      messagesBySession[sid] = nextCloned;
+    }
+
+    for (const cachedSid of cache.messagesBySession.keys()) {
+      if (!presentIds.has(cachedSid)) {
+        cache.messagesBySession.delete(cachedSid);
+      }
+    }
+    cache.dirtyMessageSessions.clear();
+    cache.allMessagesDirty = false;
+  } else {
+    for (const [sid, list] of Object.entries(state.messagesBySession)) {
+      messagesBySession[sid] = list.map(cloneMessageItem);
+    }
+  }
+
+  let hostHydrationByNode: Record<string, HostHydrationState> | undefined;
+  if (state.hostHydrationByNode) {
+    hostHydrationByNode = {};
+    for (const [k, v] of Object.entries(state.hostHydrationByNode)) {
+      hostHydrationByNode[k] = { ...v };
+    }
+  }
+
+  const pendingApprovalsBySession: Record<string, PendingApproval> = {};
+  for (const [k, v] of Object.entries(state.pendingApprovalsBySession)) {
+    pendingApprovalsBySession[k] = { ...v };
+  }
+
+  const pendingQuestionsBySession: Record<string, PendingQuestion> = {};
+  for (const [k, v] of Object.entries(state.pendingQuestionsBySession)) {
+    pendingQuestionsBySession[k] = {
+      ...v,
+      options: v.options.map((o) => ({ ...o })),
+    };
+  }
+
+  return {
+    ...state,
+    ...(hostHydrationByNode ? { hostHydrationByNode } : {}),
+    ...(state.historyStatusBySession
+      ? { historyStatusBySession: { ...state.historyStatusBySession } }
+      : {}),
+    hiddenHostIds: [...state.hiddenHostIds],
+    effortByModel: { ...state.effortByModel },
+    modelCatalogByNode: { ...state.modelCatalogByNode },
+    providersByNode: { ...state.providersByNode },
+    mcpServersByNode: { ...state.mcpServersByNode },
+    externalEnginesByNode: { ...state.externalEnginesByNode },
+    quotaByNodeSource: { ...state.quotaByNodeSource },
+    ...(state.commandsBySessionKey
+      ? { commandsBySessionKey: { ...state.commandsBySessionKey } }
+      : {}),
+    ...(state.runtimeEnginesByNode
+      ? { runtimeEnginesByNode: { ...state.runtimeEnginesByNode } }
+      : {}),
+    ...(state.sessionErrorsBySession
+      ? { sessionErrorsBySession: { ...state.sessionErrorsBySession } }
+      : {}),
+    scopedErrors: (state.scopedErrors ?? []).map((e) => ({ ...e })),
+    hosts: state.hosts.map(cloneHostNode),
+    sessions: state.sessions.map(cloneSessionItem),
+    draftSession: state.draftSession
+      ? cloneSessionItem(state.draftSession)
+      : null,
+    activeWorkspace: state.activeWorkspace ? { ...state.activeWorkspace } : null,
+    messagesBySession,
+    pendingApprovalsBySession,
+    pendingQuestionsBySession,
+    queuedMessagesBySession: { ...state.queuedMessagesBySession },
+    workItems: state.workItems.map((w) => ({ ...w })),
+    directNodes: state.directNodes.map((n) => ({ ...n })),
+    settingsByNode: { ...state.settingsByNode },
+    terminals: state.terminals.map((t) => ({ ...t })),
+    gitStatusByCwd: { ...state.gitStatusByCwd },
+    worktreesByRepo: { ...state.worktreesByRepo },
+    ...(state.diffRevisionByCwd
+      ? { diffRevisionByCwd: { ...state.diffRevisionByCwd } }
+      : {}),
+    lastUndoArchive: state.lastUndoArchive ? { ...state.lastUndoArchive } : null,
+  };
+}

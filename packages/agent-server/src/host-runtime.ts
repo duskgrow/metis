@@ -75,6 +75,12 @@ import {
   toProviderQuotaSnapshot,
   type AcpQuotaSnapshotLike,
 } from './quota-mapper.ts'
+import {
+  DEFAULT_SESSION_EVENT_COALESCE_MS,
+  SessionEventBus,
+  clampSessionEventsWaitMs,
+  computeSessionMetaVersion,
+} from './session-event-bus.ts'
 
 export type HostRuntimeErrorCode =
   | 'BAD_REQUEST'
@@ -156,7 +162,11 @@ export interface HostEngineRuntime {
   archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse>
   restoreSession(req: HostSessionRestoreRequest): Promise<HostSessionMutationResponse>
   deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse>
-  getSessionEvents(query: HostSessionEventsQuery): Promise<HostSessionEventsResponse>
+  getSessionEvents(
+    query: HostSessionEventsQuery,
+    signal?: AbortSignal,
+  ): Promise<HostSessionEventsResponse>
+  getEventBus?(): SessionEventBus | undefined
   getPermissionMode?(sessionId: string): Promise<HostPermissionMode | undefined>
   setPermissionMode(
     sessionId: string,
@@ -467,10 +477,14 @@ export interface DshHostContextLike {
   readonly commands?: DshCommandsLike
   readonly permissionPresets?: DshPermissionPresetsLike
   get?(serviceName: string): unknown
+  on?(event: string, listener: (...args: unknown[]) => void): (() => void) | void
+  effect?(setup: () => (() => void) | void): unknown
 }
 
 export interface CreateDshEngineRuntimeOptions {
   readonly idGenerator?: () => string
+  /** Optional shared wakeup bus subscribed passively to DSH `'session/event'` notifications. */
+  readonly eventBus?: SessionEventBus
 }
 
 // ---------------------------------------------------------------------------
@@ -609,6 +623,7 @@ export interface AcpSessionEventsResultLike {
   readonly events: readonly AcpEventEnvelope[]
   readonly resetRequired?: boolean
   readonly hasPriorMessages?: boolean
+  readonly metaVersion?: string
   readonly engine?: {
     readonly id?: string
     readonly displayName?: string
@@ -704,6 +719,8 @@ export interface AcpEngineServiceLike {
   getSessionEvents?(sessionId: string, sinceSeq?: number): AcpSessionEventsResultLike
   hydrateSessionEvents?(sessionId: string, opts?: { readonly force?: boolean }): Promise<void>
   refreshAgySubagents?(opts?: { readonly force?: boolean }): Promise<void>
+  ensurePersistedSessionsLoaded?(): Promise<void>
+  getEventBus?(): SessionEventBus
 }
 
 // ---------------------------------------------------------------------------
@@ -1606,11 +1623,72 @@ function readLiveAgentSession(agent: DshAgentLike | undefined): DshSessionLike |
   return agent.session as DshSessionLike
 }
 
+function extractDshEventSessionId(args: readonly unknown[]): string | undefined {
+  const first = args[0]
+  if (typeof first === 'string' && first.trim().length > 0) {
+    return first.trim()
+  }
+  if (isRecord(first)) {
+    const direct = optStr(first.sessionId)
+    if (direct) return direct
+    if (isRecord(first.session)) {
+      const nested = optStr(first.session.id) ?? optStr(first.session.sessionId)
+      if (nested) return nested
+    }
+    const id = optStr(first.id)
+    if (id) return id
+  }
+  return undefined
+}
+
+function computeHostResponseMetaVersion(
+  response: HostSessionEventsResponse,
+  quotaRevision?: number,
+): string {
+  return computeSessionMetaVersion({
+    state: response.state,
+    archived: response.session?.archived,
+    model: response.model,
+    effort: response.effort,
+    permissionMode: response.permissionMode,
+    title: response.title,
+    configOptions: response.configOptions,
+    availableCommands: response.availableCommands,
+    quotaRevision,
+    engineTierId: response.engine?.tier?.id,
+    engineQuotaCooldownUntilMs: response.engine?.quotaCooldownUntilMs,
+    engineQuotaCapturedAtMs: response.engine?.quota?.capturedAtMs,
+    subagentChildren: response.subagentChildren,
+    subagentLabel: response.subagentLabel,
+    subagentName: response.subagentName,
+    subagentCanCancel: response.subagentCanCancel,
+    pendingPermissionIds: response.pendingPermissions?.map((p) => p.requestId),
+    provider: response.session?.provider,
+    queuedCount: response.session?.queuedCount,
+  })
+}
+
 export function createDshEngineRuntime(
   ctx: DshHostContextLike,
   options: CreateDshEngineRuntimeOptions = {},
 ): HostEngineRuntime {
   const nextId = options.idGenerator ?? randomUUID
+  const eventBus = options.eventBus
+
+  if (eventBus && typeof ctx.on === 'function') {
+    const registerPassiveListener = (): (() => void) | void =>
+      ctx.on!('session/event', (...args: unknown[]) => {
+        const sid = extractDshEventSessionId(args)
+        if (sid) {
+          eventBus.notify(sid)
+        }
+      })
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(registerPassiveListener)
+    } else {
+      registerPassiveListener()
+    }
+  }
 
   async function resolveAgent(sessionId: string): Promise<DshAgentLike> {
     const agents = readCtxService<DshAgentsLike>(ctx, 'agents')
@@ -2081,6 +2159,7 @@ export function createDshEngineRuntime(
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'DSH 未注册 /permission 命令')
       }
       if (execution.result.kind === 'success') {
+        eventBus?.notify(sessionId)
         return
       }
       lastError = execution.result.text
@@ -2162,6 +2241,7 @@ export function createDshEngineRuntime(
       const finalModel = selected?.model ?? resolvedModel
       const finalEffort = selected?.reasoningEffort ?? resolvedEffort
       const updatedSummary = await getDshSessionSummaryPassive(req.sessionId)
+      eventBus?.notify(req.sessionId)
       return {
         ok: true,
         sessionId: req.sessionId,
@@ -2382,6 +2462,7 @@ export function createDshEngineRuntime(
             ...(req.stopActivity !== undefined ? { stopActivity: req.stopActivity } : {}),
           })
           const summary = await getDshSessionSummaryPassive(req.sessionId)
+          eventBus?.notify(req.sessionId)
           return {
             ok: true,
             sessionId: req.sessionId,
@@ -2400,6 +2481,7 @@ export function createDshEngineRuntime(
             req.stopActivity !== undefined ? { stopActivity: req.stopActivity } : undefined,
           )
           const summary = await getDshSessionSummaryPassive(req.sessionId)
+          eventBus?.notify(req.sessionId)
           return {
             ok: true,
             sessionId: req.sessionId,
@@ -2422,6 +2504,7 @@ export function createDshEngineRuntime(
         try {
           await workspaceController.unarchiveSession({ sessionId: req.sessionId })
           const summary = await getDshSessionSummaryPassive(req.sessionId)
+          eventBus?.notify(req.sessionId)
           return {
             ok: true,
             sessionId: req.sessionId,
@@ -2437,6 +2520,7 @@ export function createDshEngineRuntime(
         try {
           await workspaceRegistry.unarchiveSession(req.sessionId)
           const summary = await getDshSessionSummaryPassive(req.sessionId)
+          eventBus?.notify(req.sessionId)
           return {
             ok: true,
             sessionId: req.sessionId,
@@ -2651,7 +2735,7 @@ export function createDshEngineRuntime(
           ? pageHasOlder
           : pageHasOlder && firstRecordSeq !== undefined && firstRecordSeq > sinceSeq
 
-      return {
+      const baseResponse: HostSessionEventsResponse = {
         sessionId: query.sessionId,
         protocol: 'dsh',
         events: sliced,
@@ -2672,6 +2756,14 @@ export function createDshEngineRuntime(
         ...(summary?.subagentName ? { subagentName: summary.subagentName } : {}),
         ...(summary ? { session: summary } : {}),
       }
+      return {
+        ...baseResponse,
+        metaVersion: computeHostResponseMetaVersion(baseResponse),
+      }
+    },
+
+    getEventBus(): SessionEventBus | undefined {
+      return eventBus
     },
 
     async getPermissionMode(sessionId: string): Promise<HostPermissionMode | undefined> {
@@ -3163,9 +3255,16 @@ function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessionSummar
 }
 
 export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEngineRuntime {
+  async function ensureLoaded(): Promise<void> {
+    if (typeof acpService.ensurePersistedSessionsLoaded === 'function') {
+      await acpService.ensurePersistedSessionsLoaded()
+    }
+  }
+
   async function applyAcpConfig(
     req: HostSessionConfigRequest,
   ): Promise<HostSessionConfigResponse> {
+    await ensureLoaded()
     if (typeof acpService.setConfigOption !== 'function') {
       throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 配置服务不可用')
     }
@@ -3299,6 +3398,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     },
 
     async listSessions(): Promise<readonly HostSessionSummary[]> {
+      await ensureLoaded()
       if (typeof acpService.refreshAgySubagents === 'function') {
         await acpService.refreshAgySubagents().catch(() => {})
       }
@@ -3306,6 +3406,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     },
 
     async getSessionSummary(sessionId: string): Promise<HostSessionSummary | undefined> {
+      await ensureLoaded()
       const session = acpService.getSessionSummary(sessionId)
       return session ? toAcpHostSessionSummary(session) : undefined
     },
@@ -3369,6 +3470,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     },
 
     async sendPrompt(req: HostSessionPromptRequest): Promise<HostSessionPromptResponse> {
+      await ensureLoaded()
       const session = acpService.getSessionSummary(req.sessionId)
       if (!session) {
         throw new HostRuntimeError(404, 'SESSION_NOT_FOUND', `未找到 ACP 会话 ${req.sessionId}`)
@@ -3406,6 +3508,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     },
 
     async cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse> {
+      await ensureLoaded()
       if (typeof acpService.cancelSession !== 'function') {
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 取消服务不可用')
       }
@@ -3422,6 +3525,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     },
 
     async archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse> {
+      await ensureLoaded()
       if (typeof acpService.archiveSession !== 'function') {
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 归档服务不可用')
       }
@@ -3448,6 +3552,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     },
 
     async restoreSession(req: HostSessionRestoreRequest): Promise<HostSessionMutationResponse> {
+      await ensureLoaded()
       if (typeof acpService.restoreSession !== 'function') {
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 恢复服务不可用')
       }
@@ -3471,6 +3576,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     },
 
     async deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse> {
+      await ensureLoaded()
       if (typeof acpService.deleteSession !== 'function') {
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 删除服务不可用')
       }
@@ -3494,6 +3600,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     async respondPermission(
       req: HostRespondPermissionRequest,
     ): Promise<HostRespondPermissionResponse> {
+      await ensureLoaded()
       if (typeof acpService.respondPermission !== 'function') {
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 权限审批服务不可用')
       }
@@ -3528,6 +3635,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     async getSessionAttachment(
       req: HostSessionAttachmentRequest,
     ): Promise<HostSessionAttachmentResponse> {
+      await ensureLoaded()
       if (typeof acpService.getSessionAttachment !== 'function') {
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 附件读取服务不可用')
       }
@@ -3548,6 +3656,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     },
 
     async getSessionEvents(query: HostSessionEventsQuery): Promise<HostSessionEventsResponse> {
+      await ensureLoaded()
       if (typeof acpService.getSessionEvents !== 'function') {
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 事件服务不可用')
       }
@@ -3599,7 +3708,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
       const availableCommands = summary.availableCommands ?? []
       const engine = toHostEventsEngineSummary(raw.engine, raw.session)
 
-      return {
+      const baseResponse: HostSessionEventsResponse = {
         sessionId: query.sessionId,
         protocol: 'acp',
         events: sliced,
@@ -3626,13 +3735,27 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
         session: summary,
         ...(engine ? { engine } : {}),
       }
+      const quotaRevision =
+        typeof acpService.getQuotaRevision === 'function'
+          ? acpService.getQuotaRevision()
+          : undefined
+      return {
+        ...baseResponse,
+        metaVersion: raw.metaVersion ?? computeHostResponseMetaVersion(baseResponse, quotaRevision),
+      }
+    },
+
+    getEventBus(): SessionEventBus | undefined {
+      return typeof acpService.getEventBus === 'function' ? acpService.getEventBus() : undefined
     },
 
     async getPermissionMode(sessionId: string): Promise<HostPermissionMode | undefined> {
+      await ensureLoaded()
       return acpService.getSessionSummary(sessionId)?.permissionMode
     },
 
     async setPermissionMode(sessionId: string, mode: HostPermissionMode): Promise<void> {
+      await ensureLoaded()
       const session = acpService.getSessionSummary(sessionId)
       if (session?.origin === 'subagent') {
         throw new HostRuntimeError(400, 'SUBAGENT_READ_ONLY', '子代理会话不支持修改权限模式')
@@ -3643,6 +3766,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     async listNativeCommands(
       query: SlashCommandListQuery,
     ): Promise<readonly SlashCommandDescriptor[]> {
+      await ensureLoaded()
       if (query.sessionId) {
         const session = acpService.getSessionSummary(query.sessionId)
         if (!session) return []
@@ -3672,6 +3796,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     async executeNativeCommand(
       req: SlashCommandExecuteRequest,
     ): Promise<SlashCommandExecuteResult> {
+      await ensureLoaded()
       const parsed = parseSlashCommandLine(req.line)
       if (!parsed) return { outcome: 'unmatched' }
 
@@ -3714,11 +3839,39 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
 // MetisHostRuntime: Unified Strategy Hub
 // ---------------------------------------------------------------------------
 
+export interface MetisHostRuntimeOptions {
+  /** Shared session event bus for long-poll wakeup across all hosted engines. */
+  readonly eventBus?: SessionEventBus
+  /** Coalesce micro-batch window in ms for long-poll wakeup (default: `40`). */
+  readonly coalesceMs?: number
+}
+
 export class MetisHostRuntime {
   private readonly runtimes: HostEngineRuntime[]
+  private readonly explicitEventBus?: SessionEventBus
+  private readonly coalesceMs: number
 
-  constructor(runtimes: readonly HostEngineRuntime[] = []) {
+  constructor(
+    runtimes: readonly HostEngineRuntime[] = [],
+    options: MetisHostRuntimeOptions = {},
+  ) {
     this.runtimes = [...runtimes]
+    this.explicitEventBus = options.eventBus
+    this.coalesceMs =
+      typeof options.coalesceMs === 'number' &&
+      Number.isFinite(options.coalesceMs) &&
+      options.coalesceMs >= 0
+        ? Math.floor(options.coalesceMs)
+        : DEFAULT_SESSION_EVENT_COALESCE_MS
+  }
+
+  getEventBus(): SessionEventBus | undefined {
+    if (this.explicitEventBus) return this.explicitEventBus
+    for (const runtime of this.runtimes) {
+      const bus = runtime.getEventBus?.()
+      if (bus) return bus
+    }
+    return undefined
   }
 
   registerRuntime(runtime: HostEngineRuntime): void {
@@ -3850,9 +4003,73 @@ export class MetisHostRuntime {
     return runtime.deleteSession(req)
   }
 
-  async getSessionEvents(query: HostSessionEventsQuery): Promise<HostSessionEventsResponse> {
+  async getSessionEvents(
+    query: HostSessionEventsQuery,
+    signal?: AbortSignal,
+  ): Promise<HostSessionEventsResponse> {
     const runtime = this.resolveRuntimeForSession(query.sessionId)
-    return runtime.getSessionEvents(query)
+    const sinceSeq =
+      typeof query.sinceSeq === 'number' && Number.isFinite(query.sinceSeq) && query.sinceSeq > 0
+        ? Math.floor(query.sinceSeq)
+        : 0
+    const waitMs = clampSessionEventsWaitMs(query.waitMs)
+    const clientMetaVersion = optStr(query.metaVersion)
+    const eventBus = runtime.getEventBus?.() ?? this.getEventBus()
+
+    const readNormalized = async (): Promise<HostSessionEventsResponse> => {
+      const res = await runtime.getSessionEvents(query, signal)
+      if (res.metaVersion) return res
+      const quotaRev =
+        typeof runtime.getQuotaRevision === 'function' ? runtime.getQuotaRevision() : undefined
+      return {
+        ...res,
+        metaVersion: computeHostResponseMetaVersion(res, quotaRev),
+      }
+    }
+
+    let result = await readNormalized()
+    const metaAlreadyChanged =
+      clientMetaVersion !== undefined &&
+      result.metaVersion !== undefined &&
+      clientMetaVersion !== result.metaVersion
+
+    if (
+      result.events.length === 0 &&
+      !result.truncated &&
+      !metaAlreadyChanged &&
+      waitMs > 0 &&
+      !signal?.aborted &&
+      eventBus
+    ) {
+      const waitResult = await eventBus.waitForChange(query.sessionId, {
+        waitMs,
+        coalesceMs: this.coalesceMs,
+        signal,
+      })
+      if (waitResult === 'notified' && !signal?.aborted) {
+        result = await readNormalized()
+      }
+    }
+
+    if (
+      query.includeMeta === false &&
+      sinceSeq > 0 &&
+      !result.truncated &&
+      clientMetaVersion !== undefined &&
+      result.metaVersion !== undefined &&
+      clientMetaVersion === result.metaVersion
+    ) {
+      const {
+        engine: _engine,
+        availableCommands: _availableCommands,
+        configOptions: _configOptions,
+        session: _session,
+        ...compact
+      } = result
+      return compact
+    }
+
+    return result
   }
 
   async respondPermission(
@@ -4825,11 +5042,26 @@ export function createHostRuntimeFetchHandler(
         )
         const rawLimit = parseOptionalNonNegInt(url.searchParams.get('limit'))
         const limit = rawLimit !== undefined && rawLimit > 0 ? rawLimit : undefined
-        const result = await hostRuntime.getSessionEvents({
-          sessionId,
-          ...(sinceSeq !== undefined ? { sinceSeq } : {}),
-          ...(limit !== undefined ? { limit } : {}),
-        })
+        const rawWaitMs = parseOptionalNonNegInt(url.searchParams.get('waitMs'))
+        const waitMs =
+          rawWaitMs !== undefined && rawWaitMs > 0
+            ? clampSessionEventsWaitMs(rawWaitMs)
+            : undefined
+        const rawIncludeMeta = url.searchParams.get('includeMeta')
+        const includeMeta =
+          rawIncludeMeta === '0' || rawIncludeMeta === 'false' ? false : undefined
+        const metaVersion = optStr(url.searchParams.get('metaVersion'))
+        const result = await hostRuntime.getSessionEvents(
+          {
+            sessionId,
+            ...(sinceSeq !== undefined ? { sinceSeq } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+            ...(waitMs !== undefined ? { waitMs } : {}),
+            ...(includeMeta !== undefined ? { includeMeta } : {}),
+            ...(metaVersion !== undefined ? { metaVersion } : {}),
+          },
+          request.signal,
+        )
         return jsonResponse(result)
       }
 
