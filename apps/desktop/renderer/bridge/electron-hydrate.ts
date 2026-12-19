@@ -482,6 +482,8 @@ export function mergeNodeSessions(
         : prev.activeCompaction;
     const nextConfigOptions =
       s.configOptions !== undefined ? s.configOptions : prev.configOptions;
+    const nextCapabilities =
+      s.capabilities !== undefined ? s.capabilities : prev.capabilities;
     return {
       ...s,
       project: wt.project,
@@ -546,6 +548,9 @@ export function mergeNodeSessions(
         : {}),
       ...(nextConfigOptions !== undefined
         ? { configOptions: nextConfigOptions }
+        : {}),
+      ...(nextCapabilities !== undefined
+        ? { capabilities: { ...nextCapabilities } }
         : {}),
       provider: s.provider ?? prev.provider,
       model: s.model ?? prev.model,
@@ -1109,6 +1114,9 @@ export function normalizeHostSessionSummaries(
       ...(normalizedPlan !== undefined ? { plan: normalizedPlan } : {}),
       ...(normalizedConfigOptions && normalizedConfigOptions.length > 0
         ? { configOptions: normalizedConfigOptions }
+        : {}),
+      ...(summary.capabilities
+        ? { capabilities: { ...summary.capabilities } }
         : {}),
       telemetry,
     };

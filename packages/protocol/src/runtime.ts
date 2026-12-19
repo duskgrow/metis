@@ -14,6 +14,10 @@ export function parseHostPermissionMode(value: unknown): HostPermissionMode | un
 export const METIS_RUNTIME_ROUTES = {
   engines: '/api/metis/runtime/engines',
   quotas: '/api/metis/runtime/quotas',
+  engineAuthStatus: '/api/metis/runtime/auth/status',
+  engineAuthenticate: '/api/metis/runtime/auth/login',
+  engineLogout: '/api/metis/runtime/auth/logout',
+  engineAuthTerminal: '/api/metis/runtime/auth/terminal',
   commands: '/api/metis/commands',
   commandExecute: '/api/metis/commands/execute',
   sessions: '/api/metis/sessions',
@@ -42,8 +46,22 @@ export function parseHostEngineProtocol(value: unknown): HostEngineProtocol | un
   return HOST_ENGINE_PROTOCOLS.find((protocol) => protocol === normalized)
 }
 
+/** Optional engine-level capability flags shared across engine descriptors and session summaries. */
+export interface HostEngineCapabilities {
+  readonly supportsFork?: boolean
+  readonly supportsRewind?: boolean
+  readonly supportsCursorFork?: boolean
+  readonly rewindsFiles?: boolean
+  readonly supportsAuthStatus?: boolean
+  readonly supportsLogout?: boolean
+  readonly supportsSessionOptions?: boolean
+  readonly supportsAdditionalDirectories?: boolean
+  readonly supportsStdioMcp?: boolean
+  readonly supportsHttpMcp?: boolean
+}
+
 /** Capability flags advertised by a host runtime engine or session. */
-export interface HostRuntimeCapabilities {
+export interface HostRuntimeCapabilities extends HostEngineCapabilities {
   readonly supportsQueue: boolean
   readonly supportsSteer: boolean
   readonly supportsFork: boolean
@@ -71,12 +89,142 @@ export const DEFAULT_HOST_RUNTIME_CAPABILITIES: HostRuntimeCapabilities = {
   supportsCompact: false,
 }
 
+// ---------------------------------------------------------------------------
+// Unified Engine Auth & Controlled Auth Terminal Contracts
+// ---------------------------------------------------------------------------
+
+/** Canonical authentication states reported by a host runtime engine. */
+export const HOST_ENGINE_AUTH_STATES = [
+  'authenticated',
+  'unauthenticated',
+  'not_required',
+  'unknown',
+  'other',
+] as const
+
+export type HostEngineAuthState = (typeof HOST_ENGINE_AUTH_STATES)[number]
+
+/** Narrow an arbitrary value to a canonical `HostEngineAuthState`. */
+export function parseHostEngineAuthState(value: unknown): HostEngineAuthState | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return HOST_ENGINE_AUTH_STATES.find((state) => state === normalized)
+}
+
+/** Public descriptor for an engine login method (never includes raw environment secrets). */
+export interface HostEngineAuthMethod {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+  readonly type?: 'agent' | 'terminal' | string
+  readonly args?: readonly string[]
+}
+
+export interface HostEngineAuthAccount {
+  readonly id?: string
+  readonly label: string
+  readonly email?: string
+  readonly plan?: string
+  readonly active?: boolean
+}
+
+export interface HostEngineAuthStatus {
+  readonly engineId: string
+  readonly supported: boolean
+  readonly state: HostEngineAuthState
+  readonly accounts: readonly HostEngineAuthAccount[]
+  readonly authMethods: readonly HostEngineAuthMethod[]
+  readonly checkedAtMs: number
+  readonly errorMessage?: string
+}
+
+/** Canonical lifecycle states for a host-controlled auth terminal login session. */
+export const HOST_AUTH_TERMINAL_STATES = ['running', 'exited', 'cancelled', 'failed'] as const
+
+export type HostAuthTerminalState = (typeof HOST_AUTH_TERMINAL_STATES)[number]
+
+/** Narrow an arbitrary value to a canonical `HostAuthTerminalState`. */
+export function parseHostAuthTerminalState(value: unknown): HostAuthTerminalState | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return HOST_AUTH_TERMINAL_STATES.find((state) => state === normalized)
+}
+
+export interface HostAuthTerminalSnapshot {
+  readonly loginSessionId: string
+  readonly engineId: string
+  readonly methodId: string
+  readonly state: HostAuthTerminalState
+  readonly output: string
+  readonly outputSeq: number
+  readonly truncated?: boolean
+  readonly exitCode?: number | null
+  readonly errorMessage?: string
+  readonly startedAtMs: number
+  readonly updatedAtMs: number
+}
+
+export interface HostEngineAuthStatusQuery {
+  readonly engineId: string
+  readonly refresh?: boolean
+}
+
+export interface HostEngineAuthStatusResponse {
+  readonly status: HostEngineAuthStatus
+}
+
+export interface HostEngineAuthenticateRequest {
+  readonly engineId: string
+  readonly methodId: string
+}
+
+export interface HostEngineAuthenticateResponse {
+  readonly ok: boolean
+  readonly supported: boolean
+  readonly mode: 'agent' | 'terminal'
+  readonly status?: HostEngineAuthStatus
+  readonly verificationUrl?: string
+  readonly message?: string
+  readonly terminalSession?: HostAuthTerminalSnapshot
+}
+
+export interface HostEngineLogoutRequest {
+  readonly engineId: string
+}
+
+export interface HostEngineLogoutResponse {
+  readonly ok: boolean
+  readonly supported: boolean
+  readonly status?: HostEngineAuthStatus
+  readonly message?: string
+}
+
+export interface HostAuthTerminalPollQuery {
+  readonly loginSessionId: string
+  readonly afterSeq?: number
+}
+
+export interface HostAuthTerminalWriteRequest {
+  readonly loginSessionId: string
+  readonly input: string
+}
+
+export interface HostAuthTerminalCancelRequest {
+  readonly loginSessionId: string
+}
+
+export interface HostAuthTerminalResponse {
+  readonly terminalSession: HostAuthTerminalSnapshot
+  readonly authStatus?: HostEngineAuthStatus
+}
+
 export interface HostRuntimeEngineDescriptor {
   readonly engineId: string
   readonly displayName: string
   readonly protocol: HostEngineProtocol
   readonly available: boolean
   readonly capabilities: HostRuntimeCapabilities
+  readonly authStatus?: HostEngineAuthStatus
 }
 
 export interface HostEnginesListResponse {
@@ -1157,6 +1305,8 @@ export interface HostSessionEventsEngineSummary {
   }
   readonly quota?: ProviderQuotaSnapshot
   readonly quotaCooldownUntilMs?: number
+  readonly capabilities?: HostRuntimeCapabilities
+  readonly authStatus?: HostEngineAuthStatus
 }
 
 export interface HostSessionEventsQuery {
@@ -1199,6 +1349,7 @@ export interface HostSessionEventsResponse {
   readonly subagentLabel?: string
   readonly subagentName?: string
   readonly subagentCanCancel?: boolean
+  readonly capabilities?: HostRuntimeCapabilities
   readonly session?: HostSessionSummary
   readonly engine?: HostSessionEventsEngineSummary
   readonly metaVersion?: string

@@ -13,6 +13,7 @@ import type {
   DesktopSnapshot,
   ExternalEngineInfo,
   ExternalQuotaSnapshot,
+  HostEngineAuthStatus,
   SessionItem,
 } from "./types";
 
@@ -522,5 +523,52 @@ export function upsertExternalEngineInState(
     return true;
   }
   state.externalEnginesByNode[nodeId] = [...list, engine];
+  return true;
+}
+
+export function upsertEngineAuthStatusInState(
+  state: DesktopSnapshot,
+  nodeId: string,
+  engineId: string,
+  authStatus: HostEngineAuthStatus,
+  opts?: { readonly clearQuota?: boolean },
+): boolean {
+  if (!nodeId || !engineId) return false;
+  const list = state.externalEnginesByNode?.[nodeId];
+  if (!list || list.length === 0) return false;
+  const driverId = engineId.replace(/^acp:/u, "").trim();
+  const idx = list.findIndex(
+    (item) => item.id === driverId || `acp:${item.id}` === engineId,
+  );
+  if (idx < 0) return false;
+  const prev = list[idx]!;
+  let nextStatus = prev.status;
+  if (
+    authStatus.state === "unauthenticated" &&
+    (prev.status === "ready" || prev.status === "installed")
+  ) {
+    nextStatus = "auth_required";
+  } else if (
+    (authStatus.state === "authenticated" ||
+      authStatus.state === "not_required") &&
+    prev.status === "auth_required"
+  ) {
+    nextStatus = prev.enabled ? "ready" : "installed";
+  }
+  const nextAuthMethods =
+    authStatus.authMethods.length > 0
+      ? authStatus.authMethods
+      : prev.authMethods;
+  const next: ExternalEngineInfo = {
+    ...prev,
+    status: nextStatus,
+    authStatus,
+    ...(nextAuthMethods ? { authMethods: nextAuthMethods } : {}),
+    ...(opts?.clearQuota ? { quota: undefined } : {}),
+  };
+  if (JSON.stringify(prev) === JSON.stringify(next)) return false;
+  const copy = [...list];
+  copy[idx] = next;
+  state.externalEnginesByNode[nodeId] = copy;
   return true;
 }

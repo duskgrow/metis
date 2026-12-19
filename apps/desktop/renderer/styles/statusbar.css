@@ -504,6 +504,19 @@
   color: var(--metis-text-secondary);
   text-decoration: none;
 }
+.sb-pop-action-primary {
+  background: var(--metis-accent);
+  color: var(--metis-accent-fg);
+  border-color: transparent;
+}
+.sb-pop-action-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+  color: var(--metis-accent-fg);
+}
+.sb-pop-action-primary:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
 
 .sb-quota-footer {
   padding: 4px 2px 0;

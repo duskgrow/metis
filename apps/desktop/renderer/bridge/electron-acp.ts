@@ -6,6 +6,7 @@ import {
   sanitizeExternalElicitationUrl,
   type HostElicitationFieldSchema,
   type HostElicitationFormSchema,
+  type HostRuntimeCapabilities,
   type HostSessionConfigChoice,
   type HostSessionConfigOption,
   type MetisPlanEntry,
@@ -690,6 +691,9 @@ export function normalizeAcpSessionSummary(
     : [];
   const normalizedConfigOptions = normalizeAcpConfigOptions(configOptions);
   const normalizedPlan = normalizeAcpPlanSnapshot(raw.plan);
+  const capabilities = isRec(raw.capabilities)
+    ? ({ ...(raw.capabilities as unknown as HostRuntimeCapabilities) })
+    : undefined;
   const configMeta = extractAcpConfigModelAndEffort(configOptions);
   const modeOpt = findAcpModeConfigOption(configOptions);
   const permissionPreset =
@@ -751,6 +755,7 @@ export function normalizeAcpSessionSummary(
     ...(normalizedConfigOptions && normalizedConfigOptions.length > 0
       ? { configOptions: normalizedConfigOptions }
       : {}),
+    ...(capabilities ? { capabilities } : {}),
     telemetry,
   };
 }

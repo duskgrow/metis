@@ -1,7 +1,13 @@
-import { quotaNodeSourceKey, setNodeQuotaRefreshing } from './quota-store'
+import {
+  quotaNodeSourceKey,
+  removeNodeQuota,
+  setNodeQuotaRefreshing,
+  upsertEngineAuthStatusInState,
+} from './quota-store'
 import type {
   ConfigurableProviderInfo,
   DesktopSnapshot,
+  HostEngineAuthStatus,
   ModelCatalogEntry,
   RemoteDirectoryListing,
   RendererBridge,
@@ -13,6 +19,12 @@ export type MockProviderActions = Pick<
   | 'deleteCustomProvider'
   | 'discoverProviderModels'
   | 'browseRemoteDirectory'
+  | 'getEngineAuthStatus'
+  | 'authenticateEngine'
+  | 'logoutEngine'
+  | 'pollAuthTerminal'
+  | 'writeAuthTerminal'
+  | 'cancelAuthTerminal'
   | 'refreshQuota'
 >
 
@@ -102,6 +114,128 @@ export function createMockProviderActions(
     async browseRemoteDirectory(_nodeId, path) {
       const listing = buildMockListing(path)
       return { ok: true, listing, ...listing }
+    },
+    async getEngineAuthStatus(nodeId, engineId) {
+      const driverId = engineId.replace(/^acp:/u, '').trim()
+      const engine = (state.externalEnginesByNode?.[nodeId] ?? []).find(
+        (item) => item.id === driverId || `acp:${item.id}` === engineId,
+      )
+      const status: HostEngineAuthStatus = engine?.authStatus ?? {
+        engineId: driverId || engineId,
+        supported: true,
+        state: engine?.status === 'auth_required' ? 'unauthenticated' : 'authenticated',
+        accounts:
+          engine?.status === 'auth_required'
+            ? []
+            : [{ label: 'preview@metis.local', email: 'preview@metis.local', active: true }],
+        authMethods: engine?.authMethods ?? [],
+        checkedAtMs: Date.now(),
+      }
+      return { ok: true, supported: status.supported, status }
+    },
+    async authenticateEngine(nodeId, engineId, methodId) {
+      const driverId = engineId.replace(/^acp:/u, '').trim()
+      const status: HostEngineAuthStatus = {
+        engineId: driverId || engineId,
+        supported: true,
+        state: 'authenticated',
+        accounts: [{ label: 'preview@metis.local', email: 'preview@metis.local', active: true }],
+        authMethods: [],
+        checkedAtMs: Date.now(),
+      }
+      upsertEngineAuthStatusInState(state, nodeId, engineId, status)
+      emit()
+      return {
+        ok: true,
+        response: {
+          ok: true,
+          supported: true,
+          mode: 'agent',
+          status,
+          message: `已完成预览登录 (${methodId})`,
+        },
+      }
+    },
+    async logoutEngine(nodeId, engineId) {
+      const driverId = engineId.replace(/^acp:/u, '').trim()
+      const status: HostEngineAuthStatus = {
+        engineId: driverId || engineId,
+        supported: true,
+        state: 'unauthenticated',
+        accounts: [],
+        authMethods: [],
+        checkedAtMs: Date.now(),
+      }
+      if (driverId) {
+        removeNodeQuota(state, nodeId, `acp:${driverId}`)
+      }
+      upsertEngineAuthStatusInState(state, nodeId, engineId, status, { clearQuota: true })
+      emit()
+      return {
+        ok: true,
+        response: {
+          ok: true,
+          supported: true,
+          status,
+          message: '已退出登录',
+        },
+      }
+    },
+    async pollAuthTerminal(_nodeId, loginSessionId) {
+      const nowMs = Date.now()
+      return {
+        ok: true,
+        response: {
+          terminalSession: {
+            loginSessionId,
+            engineId: '',
+            methodId: '',
+            state: 'exited',
+            output: '',
+            outputSeq: 0,
+            exitCode: 0,
+            startedAtMs: nowMs,
+            updatedAtMs: nowMs,
+          },
+        },
+      }
+    },
+    async writeAuthTerminal(_nodeId, loginSessionId) {
+      const nowMs = Date.now()
+      return {
+        ok: true,
+        response: {
+          terminalSession: {
+            loginSessionId,
+            engineId: '',
+            methodId: '',
+            state: 'exited',
+            output: '',
+            outputSeq: 0,
+            exitCode: 0,
+            startedAtMs: nowMs,
+            updatedAtMs: nowMs,
+          },
+        },
+      }
+    },
+    async cancelAuthTerminal(_nodeId, loginSessionId) {
+      const nowMs = Date.now()
+      return {
+        ok: true,
+        response: {
+          terminalSession: {
+            loginSessionId,
+            engineId: '',
+            methodId: '',
+            state: 'cancelled',
+            output: '',
+            outputSeq: 0,
+            startedAtMs: nowMs,
+            updatedAtMs: nowMs,
+          },
+        },
+      }
     },
     async refreshQuota(nodeId, sourceKey, _mode = 'manual') {
       if (!nodeId || !state.quotaByNodeSource) return

@@ -6,6 +6,7 @@ import {
   Folder,
   GitBranch,
   HelpCircle,
+  KeyRound,
   Laptop,
   Layers,
   Loader2,
@@ -26,6 +27,7 @@ import type {
   ThemePreference,
 } from "../bridge/types";
 import { ProviderGlyph } from "./ProviderGlyph";
+import { dispatchOpenEngineAuth } from "./auth-display-utils";
 import {
   formatHostStatusFull,
   formatHostStatusShort,
@@ -636,6 +638,13 @@ export function GlobalStatusBar({
           const safeVerificationUrl = isSafeHttpsUrl(snap.verificationUrl)
             ? snap.verificationUrl!.trim()
             : null;
+          const authEngineId =
+            snap.engineId?.trim() ||
+            (activeQuota.sourceKey.startsWith("acp:")
+              ? activeQuota.sourceKey.slice("acp:".length).trim()
+              : "");
+          const showLoginAction =
+            snap.status === "auth_required" && authEngineId.length > 0;
 
           return (
             <>
@@ -841,6 +850,29 @@ export function GlobalStatusBar({
                         {snap.errorMessage || resolveQuotaFallbackNotice(snap)}
                       </div>
                       <div className="sb-quota-notice-actions">
+                        {showLoginAction && (
+                          <button
+                            type="button"
+                            className="sb-pop-action sb-pop-action-primary"
+                            disabled={isQuotaHostOffline}
+                            data-testid="sb-quota-login-btn"
+                            title={
+                              isQuotaHostOffline
+                                ? "主机离线，重连后可前往登录"
+                                : `前往 ${displayName} 登录`
+                            }
+                            onClick={() => {
+                              closeQuotaPopover(false);
+                              dispatchOpenEngineAuth(
+                                activeSession.hostId,
+                                authEngineId,
+                              );
+                            }}
+                          >
+                            <KeyRound size={10} aria-hidden="true" />
+                            <span>立即登录</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="sb-pop-action"

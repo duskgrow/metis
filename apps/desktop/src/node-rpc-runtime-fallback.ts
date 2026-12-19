@@ -1,4 +1,5 @@
 import {
+  parseHostEngineAuthState,
   parseHostPermissionDecision,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
@@ -18,6 +19,9 @@ import {
   sanitizeExternalElicitationUrl,
   type HostElicitationFieldSchema,
   type HostElicitationFormSchema,
+  type HostEngineAuthAccount,
+  type HostEngineAuthMethod,
+  type HostEngineAuthStatus,
   type HostPendingPermissionSummary,
   type HostPendingQuestion,
   type HostPermissionDecision,
@@ -87,6 +91,155 @@ const LEGACY_ACP_CAPABILITIES: HostRuntimeCapabilities = {
   imageInput: true,
   fileUpload: false,
 };
+
+function mergeLegacyRuntimeCapabilities(
+  base: HostRuntimeCapabilities,
+  raw: unknown,
+): HostRuntimeCapabilities {
+  if (!isRecord(raw)) return base;
+  return {
+    supportsQueue:
+      typeof raw.supportsQueue === "boolean"
+        ? raw.supportsQueue
+        : base.supportsQueue,
+    supportsSteer:
+      typeof raw.supportsSteer === "boolean"
+        ? raw.supportsSteer
+        : base.supportsSteer,
+    supportsFork:
+      typeof raw.supportsFork === "boolean"
+        ? raw.supportsFork
+        : base.supportsFork,
+    supportsDelete:
+      typeof raw.supportsDelete === "boolean"
+        ? raw.supportsDelete
+        : base.supportsDelete,
+    supportsResume:
+      typeof raw.supportsResume === "boolean"
+        ? raw.supportsResume
+        : base.supportsResume,
+    supportsQuestions:
+      typeof raw.supportsQuestions === "boolean"
+        ? raw.supportsQuestions
+        : base.supportsQuestions,
+    supportsPermissionModes:
+      typeof raw.supportsPermissionModes === "boolean"
+        ? raw.supportsPermissionModes
+        : base.supportsPermissionModes,
+    supportsTurnDiff:
+      typeof raw.supportsTurnDiff === "boolean"
+        ? raw.supportsTurnDiff
+        : base.supportsTurnDiff,
+    supportsSubagentCancel:
+      typeof raw.supportsSubagentCancel === "boolean"
+        ? raw.supportsSubagentCancel
+        : base.supportsSubagentCancel,
+    supportsCompact:
+      typeof raw.supportsCompact === "boolean"
+        ? raw.supportsCompact
+        : base.supportsCompact,
+    ...(typeof raw.imageInput === "boolean"
+      ? { imageInput: raw.imageInput }
+      : base.imageInput !== undefined
+        ? { imageInput: base.imageInput }
+        : {}),
+    ...(typeof raw.fileUpload === "boolean"
+      ? { fileUpload: raw.fileUpload }
+      : base.fileUpload !== undefined
+        ? { fileUpload: base.fileUpload }
+        : {}),
+    ...(typeof raw.supportsRewind === "boolean"
+      ? { supportsRewind: raw.supportsRewind }
+      : {}),
+    ...(typeof raw.supportsCursorFork === "boolean"
+      ? { supportsCursorFork: raw.supportsCursorFork }
+      : {}),
+    ...(typeof raw.rewindsFiles === "boolean"
+      ? { rewindsFiles: raw.rewindsFiles }
+      : {}),
+    ...(typeof raw.supportsAuthStatus === "boolean"
+      ? { supportsAuthStatus: raw.supportsAuthStatus }
+      : {}),
+    ...(typeof raw.supportsLogout === "boolean"
+      ? { supportsLogout: raw.supportsLogout }
+      : {}),
+    ...(typeof raw.supportsSessionOptions === "boolean"
+      ? { supportsSessionOptions: raw.supportsSessionOptions }
+      : {}),
+    ...(typeof raw.supportsAdditionalDirectories === "boolean"
+      ? { supportsAdditionalDirectories: raw.supportsAdditionalDirectories }
+      : {}),
+    ...(typeof raw.supportsStdioMcp === "boolean"
+      ? { supportsStdioMcp: raw.supportsStdioMcp }
+      : {}),
+    ...(typeof raw.supportsHttpMcp === "boolean"
+      ? { supportsHttpMcp: raw.supportsHttpMcp }
+      : {}),
+  };
+}
+
+function normalizeLegacyEngineAuthStatus(
+  raw: unknown,
+  fallbackEngineId?: string,
+): HostEngineAuthStatus | undefined {
+  if (!isRecord(raw)) return undefined;
+  const engineId = strTrim(raw, "engineId") ?? fallbackEngineId;
+  if (!engineId) return undefined;
+  const supported = typeof raw.supported === "boolean" ? raw.supported : true;
+  const state = parseHostEngineAuthState(raw.state) ?? "unknown";
+  const accounts: HostEngineAuthAccount[] = [];
+  if (Array.isArray(raw.accounts)) {
+    for (const item of raw.accounts) {
+      if (!isRecord(item)) continue;
+      const id = strTrim(item, "id");
+      const email = strTrim(item, "email");
+      const label = strTrim(item, "label") ?? email ?? id;
+      if (!label) continue;
+      const plan = strTrim(item, "plan");
+      const active =
+        typeof item.active === "boolean" ? item.active : undefined;
+      accounts.push({
+        ...(id ? { id } : {}),
+        label,
+        ...(email ? { email } : {}),
+        ...(plan ? { plan } : {}),
+        ...(active !== undefined ? { active } : {}),
+      });
+    }
+  }
+  const authMethods: HostEngineAuthMethod[] = [];
+  if (Array.isArray(raw.authMethods)) {
+    for (const item of raw.authMethods) {
+      if (!isRecord(item)) continue;
+      const id = strTrim(item, "id");
+      if (!id) continue;
+      const name = strTrim(item, "name") ?? id;
+      const description = strTrim(item, "description");
+      const type = strTrim(item, "type");
+      const args = Array.isArray(item.args)
+        ? item.args.filter((v): v is string => typeof v === "string")
+        : undefined;
+      authMethods.push({
+        id,
+        name,
+        ...(description ? { description } : {}),
+        ...(type ? { type } : {}),
+        ...(args && args.length > 0 ? { args } : {}),
+      });
+    }
+  }
+  const checkedAtMs = finiteNum(raw, "checkedAtMs") ?? 0;
+  const errorMessage = strTrim(raw, "errorMessage");
+  return {
+    engineId,
+    supported,
+    state,
+    accounts,
+    authMethods,
+    checkedAtMs,
+    ...(errorMessage ? { errorMessage } : {}),
+  };
+}
 
 const VALID_SUBAGENT_MODES: ReadonlySet<string> =
   new Set<HostSessionSubagentMode>([
@@ -1270,7 +1423,10 @@ export function convertLegacyAcpSessionSummary(
     ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
     ...(subagentTiming ? { subagentTiming } : {}),
     ...(subagentChildren ? { subagentChildren } : {}),
-    capabilities: LEGACY_ACP_CAPABILITIES,
+    capabilities: mergeLegacyRuntimeCapabilities(
+      LEGACY_ACP_CAPABILITIES,
+      raw.capabilities,
+    ),
   };
 }
 
@@ -1441,7 +1597,10 @@ export function convertLegacyDshSessionSummary(
     ...(subagentMode ? { subagentMode } : {}),
     ...(subagentLabel ? { subagentLabel } : {}),
     ...(subagentName ? { subagentName } : {}),
-    capabilities: LEGACY_DSH_CAPABILITIES,
+    capabilities: mergeLegacyRuntimeCapabilities(
+      LEGACY_DSH_CAPABILITIES,
+      raw.capabilities,
+    ),
   };
 }
 
@@ -2300,6 +2459,16 @@ export function convertLegacyAcpSessionEventsResponse(
         raw.engine,
         "quotaCooldownUntilMs",
       );
+      const engineCapabilities = isRecord(raw.engine.capabilities)
+        ? mergeLegacyRuntimeCapabilities(
+            LEGACY_ACP_CAPABILITIES,
+            raw.engine.capabilities,
+          )
+        : undefined;
+      const engineAuthStatus = normalizeLegacyEngineAuthStatus(
+        raw.engine.authStatus,
+        engineId,
+      );
       engine = {
         engineId,
         ...(displayName ? { displayName } : {}),
@@ -2307,6 +2476,8 @@ export function convertLegacyAcpSessionEventsResponse(
         ...(tier ? { tier } : {}),
         ...(quota ? { quota } : {}),
         ...(quotaCooldownUntilMs !== undefined ? { quotaCooldownUntilMs } : {}),
+        ...(engineCapabilities ? { capabilities: engineCapabilities } : {}),
+        ...(engineAuthStatus ? { authStatus: engineAuthStatus } : {}),
       };
     }
   }
@@ -2339,6 +2510,13 @@ export function convertLegacyAcpSessionEventsResponse(
           isRecord(raw.engine) ? raw.engine : undefined,
         )
       : engine?.quota;
+
+  const responseCapabilities = isRecord(raw.capabilities)
+    ? mergeLegacyRuntimeCapabilities(
+        session?.capabilities ?? LEGACY_ACP_CAPABILITIES,
+        raw.capabilities,
+      )
+    : session?.capabilities;
 
   return {
     sessionId,
@@ -2380,6 +2558,7 @@ export function convertLegacyAcpSessionEventsResponse(
     ...(session?.subagentCanCancel !== undefined
       ? { subagentCanCancel: session.subagentCanCancel }
       : {}),
+    ...(responseCapabilities ? { capabilities: responseCapabilities } : {}),
     ...(session ? { session } : {}),
     ...(engine ? { engine } : {}),
     ...(strTrim(raw, "metaVersion")

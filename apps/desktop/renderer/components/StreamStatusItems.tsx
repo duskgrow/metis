@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Gauge,
   Info,
+  KeyRound,
   Loader2,
   RotateCcw,
 } from "lucide-react";
@@ -17,10 +18,14 @@ import type {
   MetisNoticeSeverity,
   SystemContextNote,
 } from "../bridge/types";
+import { dispatchOpenEngineAuth } from "./auth-display-utils";
 
 const QUOTA_CODE_RE = /quota|rate.?limit|429|exhausted|credit|limit/i;
 const QUOTA_TEXT_RE =
   /配额|额度|限流|速率限制|rate.?limit|quota|too many requests|\b429\b/i;
+const AUTH_CODE_RE = /^AUTH_REQUIRED$|unauthenticated|unauthorized|login.?required/i;
+const AUTH_TEXT_RE =
+  /auth.?required|not.?authenticated|unauthorized|login.?required|未登录|请先登录|待登录|登录已过期|登录失效/i;
 
 function trimTrailingZero(formatted: string): string {
   return formatted.endsWith(".0") ? formatted.slice(0, -2) : formatted;
@@ -66,6 +71,14 @@ export function isQuotaRelatedNotice(note: SystemContextNote): boolean {
   if (note.code && QUOTA_CODE_RE.test(note.code)) return true;
   const text = `${note.title ?? ""} ${note.label} ${note.detail}`;
   return QUOTA_TEXT_RE.test(text);
+}
+
+export function isAuthRequiredNotice(note: SystemContextNote): boolean {
+  if (note.code && AUTH_CODE_RE.test(note.code.trim())) return true;
+  const severity = note.severity ?? "info";
+  if (severity !== "warning" && severity !== "error") return false;
+  const text = `${note.title ?? ""} ${note.label} ${note.detail}`;
+  return AUTH_TEXT_RE.test(text);
 }
 
 export function CompactionInProgressLine({
@@ -157,8 +170,11 @@ export interface StreamNoticeCardProps {
   timestamp?: string;
   hasQuotaSlot?: boolean;
   canRetryCommand?: boolean;
+  authTarget?: { readonly nodeId: string; readonly engineId: string } | null;
+  hostOffline?: boolean;
   onRetryCommand?: (command: string) => void;
   onOpenQuotaPopover?: () => void;
+  onOpenEngineAuth?: (nodeId: string, engineId: string) => void;
   onOpenExternalUrl?: (url: string) => void;
 }
 
@@ -167,8 +183,11 @@ export function StreamNoticeCard({
   timestamp,
   hasQuotaSlot = false,
   canRetryCommand = true,
+  authTarget = null,
+  hostOffline = false,
   onRetryCommand,
   onOpenQuotaPopover,
+  onOpenEngineAuth,
   onOpenExternalUrl,
 }: StreamNoticeCardProps) {
   const severity: MetisNoticeSeverity = note.severity ?? "info";
@@ -181,9 +200,17 @@ export function StreamNoticeCard({
     (severity === "warning" || severity === "error") &&
     hasQuotaSlot &&
     isQuotaRelatedNotice(note);
+  const showAuthAction = Boolean(
+    !hostOffline &&
+      authTarget?.nodeId &&
+      authTarget?.engineId &&
+      isAuthRequiredNotice(note),
+  );
   const retryCmd = note.retryCommand?.trim() || undefined;
   const showActionUrl = Boolean(safeActionUrl && onOpenExternalUrl);
-  const hasActions = Boolean(retryCmd || showQuotaAction || showActionUrl);
+  const hasActions = Boolean(
+    retryCmd || showAuthAction || showQuotaAction || showActionUrl,
+  );
 
   const normalizedDetail = note.detail.trim();
   const explicitTitle = note.title?.trim();
@@ -211,6 +238,15 @@ export function StreamNoticeCard({
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("metis:quota-popover-toggle"));
     }
+  };
+
+  const handleOpenEngineAuth = () => {
+    if (!authTarget) return;
+    if (onOpenEngineAuth) {
+      onOpenEngineAuth(authTarget.nodeId, authTarget.engineId);
+      return;
+    }
+    dispatchOpenEngineAuth(authTarget.nodeId, authTarget.engineId);
   };
 
   return (
@@ -251,6 +287,17 @@ export function StreamNoticeCard({
       {heading && body && <div className="stream-notice-body">{body}</div>}
       {hasActions && (
         <div className="stream-notice-actions">
+          {showAuthAction && (
+            <button
+              type="button"
+              className="stream-notice-action-btn"
+              data-testid="notice-login-btn"
+              onClick={handleOpenEngineAuth}
+            >
+              <KeyRound size={11} aria-hidden="true" />
+              <span>前往登录</span>
+            </button>
+          )}
           {retryCmd && (
             <button
               type="button"

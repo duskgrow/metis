@@ -2323,6 +2323,20 @@ export function ConversationPane({
                           timestamp={msg.timestamp}
                           hasQuotaSlot={hasQuotaSlot}
                           canRetryCommand={canRetryNoticeCommand}
+                          authTarget={(() => {
+                            const engineId = session.provider?.startsWith("acp:")
+                              ? session.provider.slice("acp:".length).trim()
+                              : session.id.startsWith("acp-")
+                                ? (session.id
+                                    .slice("acp-".length)
+                                    .split("-")[0]
+                                    ?.trim() ?? "")
+                                : "";
+                            return engineId
+                              ? { nodeId: session.hostId, engineId }
+                              : null;
+                          })()}
+                          hostOffline={Boolean(hostOffline)}
                           onRetryCommand={handleNoticeRetryCommand}
                           onOpenExternalUrl={
                             bridge.openExternalUrl

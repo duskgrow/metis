@@ -1,14 +1,21 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
   ExternalLink,
+  KeyRound,
+  LogOut,
   Plus,
   RefreshCw,
+  Send,
+  Square,
+  Terminal,
   Trash2,
+  X,
 } from "lucide-react";
+import { sanitizeExternalElicitationUrl } from "@metis/protocol/runtime";
 import { useMetisBridge } from "../bridge/context";
 import {
   convertExternalEngineToProviderQuota,
@@ -17,8 +24,17 @@ import {
 import { writeClipboardText } from "../bridge/snapshot-utils";
 import type {
   ExternalEngineInfo,
+  HostAuthTerminalState,
+  HostEngineAuthMethod,
   ProviderQuotaSnapshot,
 } from "../bridge/types";
+import {
+  buildDynamicLoginCommand,
+  extractSafeAuthUrls,
+  formatAuthAccountBadge,
+  formatAuthAccountTooltip,
+  mergeAuthTerminalOutput,
+} from "./auth-display-utils";
 import {
   formatFreshnessAge,
   formatMeterRemainingForPopover,
@@ -29,19 +45,43 @@ import {
 export interface ExternalEnginesSectionProps {
   nodeId: string;
   onOpenGoogleApiKey?: () => void;
+  focusEngineId?: string | null;
+  onFocusEngineHandled?: () => void;
 }
 
-function statusMeta(status: ExternalEngineInfo["status"]): {
+interface ActiveAuthTerminalState {
+  readonly engineId: string;
+  readonly loginSessionId: string;
+  readonly methodId: string;
+  readonly state: HostAuthTerminalState;
+  readonly output: string;
+  readonly outputSeq: number;
+  readonly exitCode?: number | null;
+  readonly errorMessage?: string;
+}
+
+interface PendingAgentAuthState {
+  readonly verificationUrl?: string;
+  readonly message?: string;
+}
+
+const AUTH_TERMINAL_POLL_INTERVAL_MS = 400;
+
+function statusMeta(engine: ExternalEngineInfo): {
   dot: string;
   label: string;
 } {
-  switch (status) {
+  if (
+    engine.status === "auth_required" ||
+    engine.authStatus?.state === "unauthenticated"
+  ) {
+    return { dot: "dot-degraded", label: "待登录" };
+  }
+  switch (engine.status) {
     case "ready":
       return { dot: "dot-online", label: "已就绪" };
     case "installed":
       return { dot: "dot-degraded", label: "已安装 · 未连接" };
-    case "auth_required":
-      return { dot: "dot-degraded", label: "待登录" };
     case "ineligible":
       return { dot: "dot-degraded", label: "当前账号无使用资格" };
     case "connecting":
@@ -208,22 +248,42 @@ function QuotaReadout({ quota }: { quota: ProviderQuotaSnapshot }) {
 export function ExternalEnginesSection({
   nodeId,
   onOpenGoogleApiKey,
+  focusEngineId,
+  onFocusEngineHandled,
 }: ExternalEnginesSectionProps) {
   const { bridge, snapshot } = useMetisBridge();
-  const [sectionOpen, setSectionOpen] = useState(false);
+  const [sectionOpen, setSectionOpen] = useState(Boolean(focusEngineId));
   const [fallbackEngines, setFallbackEngines] = useState<
     readonly ExternalEngineInfo[]
   >([]);
   const [loading, setLoading] = useState(false);
   const [probing, setProbing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(() =>
+    focusEngineId ? focusEngineId.replace(/^acp:/u, "").trim() || null : null,
+  );
   const [advPathOpen, setAdvPathOpen] = useState<Record<string, boolean>>({});
+  const [cmdFallbackOpen, setCmdFallbackOpen] = useState<
+    Record<string, boolean>
+  >({});
   const [pathDrafts, setPathDrafts] = useState<Record<string, string>>({});
+  const [selectedMethodByEngine, setSelectedMethodByEngine] = useState<
+    Record<string, string>
+  >({});
+  const [pendingAgentAuthByEngine, setPendingAgentAuthByEngine] = useState<
+    Record<string, PendingAgentAuthState>
+  >({});
+  const [authNoticeByEngine, setAuthNoticeByEngine] = useState<
+    Record<string, { tone: "ok" | "error" | "info"; text: string }>
+  >({});
+  const [authTerminal, setAuthTerminal] =
+    useState<ActiveAuthTerminalState | null>(null);
+  const [terminalInput, setTerminalInput] = useState("");
+  const [terminalSending, setTerminalSending] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<{
     engineId: string;
-    action: "disconnect" | "delete";
+    action: "disconnect" | "delete" | "logout";
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -233,27 +293,40 @@ export function ExternalEnginesSection({
   const [customCmd, setCustomCmd] = useState("");
   const [customArgs, setCustomArgs] = useState("acp");
 
+  const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const terminalOutputRef = useRef<HTMLPreElement | null>(null);
+  const authTerminalRef = useRef<ActiveAuthTerminalState | null>(null);
+  authTerminalRef.current = authTerminal;
+  const nodeIdRef = useRef(nodeId);
+  nodeIdRef.current = nodeId;
+
   const supported = Boolean(bridge.listExternalEngines);
   const snapshotEngines = snapshot?.externalEnginesByNode?.[nodeId];
   const engines = snapshotEngines ?? fallbackEngines;
   const quotaByNodeSource = snapshot?.quotaByNodeSource ?? {};
+  const selectedHost = snapshot?.hosts.find((h) => h.id === nodeId);
+  const hostOffline = Boolean(selectedHost && selectedHost.status !== "online");
 
   const loadEngines = useCallback(
     async (probe: boolean) => {
       if (!bridge.listExternalEngines) return;
+      const reqNodeId = nodeId;
       if (probe) setProbing(true);
       else setLoading(true);
       setError(null);
       try {
-        const res = await bridge.listExternalEngines(nodeId, { probe });
+        const res = await bridge.listExternalEngines(reqNodeId, { probe });
+        if (nodeIdRef.current !== reqNodeId) return;
         if (!res.ok) {
           setError(res.error ?? "读取外部引擎状态失败");
           return;
         }
         setFallbackEngines(res.engines);
       } finally {
-        setLoading(false);
-        setProbing(false);
+        if (nodeIdRef.current === reqNodeId) {
+          setLoading(false);
+          setProbing(false);
+        }
       }
     },
     [bridge, nodeId],
@@ -264,7 +337,37 @@ export function ExternalEnginesSection({
     setExpandedId(null);
     setCustomOpen(false);
     setFallbackEngines([]);
+    setAuthTerminal(null);
+    setTerminalInput("");
+    setPendingAgentAuthByEngine({});
+    setAuthNoticeByEngine({});
   }, [nodeId]);
+
+  useEffect(() => {
+    if (!focusEngineId) return;
+    const normalized = focusEngineId.replace(/^acp:/u, "").trim();
+    if (!normalized) return;
+    setSectionOpen(true);
+    setExpandedId(normalized);
+  }, [focusEngineId, nodeId]);
+
+  useEffect(() => {
+    if (!focusEngineId || !sectionOpen) return;
+    const normalized = focusEngineId.replace(/^acp:/u, "").trim();
+    if (!normalized) return;
+    const cardEl = cardRefs.current[normalized];
+    if (!cardEl) return;
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (typeof cardEl.scrollIntoView === "function") {
+      cardEl.scrollIntoView({
+        behavior: prefersReduced ? "auto" : "smooth",
+        block: "nearest",
+      });
+    }
+    onFocusEngineHandled?.();
+  }, [focusEngineId, sectionOpen, engines.length, onFocusEngineHandled]);
 
   useEffect(() => {
     if (!sectionOpen) setPendingConfirm(null);
@@ -281,6 +384,113 @@ export function ExternalEnginesSection({
       void loadEngines(false);
     }
   }, [sectionOpen, supported, loadEngines]);
+
+  // Poll host-controlled login terminal while running, with cleanup on unmount / close / node change.
+  const activeLoginSessionId = authTerminal?.loginSessionId ?? null;
+  const activeLoginState = authTerminal?.state ?? null;
+  useEffect(() => {
+    if (
+      !activeLoginSessionId ||
+      activeLoginState !== "running" ||
+      !bridge.pollAuthTerminal ||
+      hostOffline
+    ) {
+      return;
+    }
+    let cancelled = false;
+    let timerId: number | undefined;
+
+    const schedule = () => {
+      if (cancelled) return;
+      timerId = window.setTimeout(() => {
+        void pollOnce();
+      }, AUTH_TERMINAL_POLL_INTERVAL_MS);
+    };
+
+    const pollOnce = async () => {
+      const current = authTerminalRef.current;
+      if (
+        cancelled ||
+        !current ||
+        current.loginSessionId !== activeLoginSessionId ||
+        current.state !== "running"
+      ) {
+        return;
+      }
+      const res = await bridge.pollAuthTerminal!(
+        nodeId,
+        activeLoginSessionId,
+        current.outputSeq,
+      );
+      if (cancelled) return;
+      if (!res.ok || !res.response) {
+        setAuthTerminal((prev) =>
+          prev && prev.loginSessionId === activeLoginSessionId
+            ? {
+                ...prev,
+                state: "failed",
+                errorMessage: res.error ?? "读取登录终端输出失败",
+              }
+            : prev,
+        );
+        return;
+      }
+      const snap = res.response.terminalSession;
+      setAuthTerminal((prev) => {
+        if (!prev || prev.loginSessionId !== activeLoginSessionId) return prev;
+        return {
+          ...prev,
+          state: snap.state,
+          output: mergeAuthTerminalOutput(prev.output, snap, true),
+          outputSeq: snap.outputSeq,
+          exitCode: snap.exitCode,
+          errorMessage: snap.errorMessage,
+        };
+      });
+      if (snap.state === "running") {
+        schedule();
+      } else if (snap.state === "exited" && snap.exitCode === 0) {
+        const targetEngineId =
+          res.response.authStatus?.engineId ||
+          snap.engineId ||
+          current.engineId;
+        if (targetEngineId) {
+          const driverId = targetEngineId.replace(/^acp:/u, "").trim();
+          setAuthNoticeByEngine((prev) => ({
+            ...prev,
+            [driverId]: {
+              tone: "ok",
+              text: "登录成功，已自动刷新状态与额度。",
+            },
+          }));
+        }
+      }
+    };
+
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [activeLoginSessionId, activeLoginState, bridge, hostOffline, nodeId]);
+
+  // Auto-scroll login terminal output to bottom on new chunks.
+  useEffect(() => {
+    const el = terminalOutputRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [authTerminal?.output]);
+
+  const openExternalSafely = useCallback(
+    (rawUrl: string) => {
+      const check = sanitizeExternalElicitationUrl(rawUrl);
+      if (!check.safe || !check.url) return;
+      if (bridge.openExternalUrl) {
+        void bridge.openExternalUrl(check.url);
+      }
+    },
+    [bridge],
+  );
 
   const copyCommand = async (key: string, text: string) => {
     await writeClipboardText(text);
@@ -335,6 +545,300 @@ export function ExternalEnginesSection({
     } finally {
       setPendingConfirm((cur) => (cur?.engineId === driverId ? null : cur));
       setBusyId(null);
+    }
+  };
+
+  const handleRefreshAuthStatus = async (engine: ExternalEngineInfo) => {
+    if (!bridge.getEngineAuthStatus || busyId || hostOffline) return;
+    const reqNodeId = nodeId;
+    setBusyId(`auth-status:${engine.id}`);
+    setError(null);
+    try {
+      const res = await bridge.getEngineAuthStatus(reqNodeId, engine.id, true);
+      if (nodeIdRef.current !== reqNodeId) return;
+      if (!res.ok) {
+        setAuthNoticeByEngine((prev) => ({
+          ...prev,
+          [engine.id]: {
+            tone: "error",
+            text: res.error ?? "刷新登录状态失败",
+          },
+        }));
+        return;
+      }
+      if (res.status?.state === "authenticated") {
+        setPendingAgentAuthByEngine((prev) => {
+          const next = { ...prev };
+          delete next[engine.id];
+          return next;
+        });
+        setAuthNoticeByEngine((prev) => ({
+          ...prev,
+          [engine.id]: { tone: "ok", text: "已确认登录状态。" },
+        }));
+      } else if (res.supported === false) {
+        setAuthNoticeByEngine((prev) => ({
+          ...prev,
+          [engine.id]: {
+            tone: "info",
+            text: "当前宿主节点暂不支持在线检测登录态。",
+          },
+        }));
+      } else if (res.status?.errorMessage) {
+        setAuthNoticeByEngine((prev) => ({
+          ...prev,
+          [engine.id]: { tone: "error", text: res.status!.errorMessage! },
+        }));
+      }
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleAuthenticate = async (
+    engine: ExternalEngineInfo,
+    method: HostEngineAuthMethod,
+  ) => {
+    if (!bridge.authenticateEngine || busyId || hostOffline) return;
+    const reqNodeId = nodeId;
+    setBusyId(`auth:${engine.id}`);
+    setError(null);
+    setAuthNoticeByEngine((prev) => {
+      const next = { ...prev };
+      delete next[engine.id];
+      return next;
+    });
+    try {
+      const res = await bridge.authenticateEngine(reqNodeId, engine.id, method.id);
+      if (nodeIdRef.current !== reqNodeId) return;
+      if (!res.ok || !res.response) {
+        setAuthNoticeByEngine((prev) => ({
+          ...prev,
+          [engine.id]: {
+            tone: "error",
+            text: res.error ?? "发起登录失败",
+          },
+        }));
+        return;
+      }
+      const data = res.response;
+      if (!data.supported) {
+        setCmdFallbackOpen((prev) => ({ ...prev, [engine.id]: true }));
+        setAuthNoticeByEngine((prev) => ({
+          ...prev,
+          [engine.id]: {
+            tone: "info",
+            text:
+              data.message ||
+              "当前宿主节点不支持应用内一键登录，请复制命令在终端执行。",
+          },
+        }));
+        return;
+      }
+      if (data.mode === "terminal" && data.terminalSession) {
+        const snap = data.terminalSession;
+        setPendingAgentAuthByEngine((prev) => {
+          const next = { ...prev };
+          delete next[engine.id];
+          return next;
+        });
+        setTerminalInput("");
+        setAuthTerminal({
+          engineId: engine.id,
+          loginSessionId: snap.loginSessionId,
+          methodId: snap.methodId || method.id,
+          state: snap.state,
+          output: mergeAuthTerminalOutput("", snap, false),
+          outputSeq: snap.outputSeq,
+          exitCode: snap.exitCode,
+          errorMessage: snap.errorMessage,
+        });
+        return;
+      }
+      if (data.verificationUrl) {
+        const checked = sanitizeExternalElicitationUrl(data.verificationUrl);
+        if (checked.safe && checked.url) {
+          setPendingAgentAuthByEngine((prev) => ({
+            ...prev,
+            [engine.id]: {
+              verificationUrl: checked.url,
+              message: data.message,
+            },
+          }));
+          return;
+        }
+      }
+      if (data.ok && data.status?.state === "authenticated") {
+        setPendingAgentAuthByEngine((prev) => {
+          const next = { ...prev };
+          delete next[engine.id];
+          return next;
+        });
+        setAuthNoticeByEngine((prev) => ({
+          ...prev,
+          [engine.id]: {
+            tone: "ok",
+            text: data.message || "登录成功，已自动刷新状态与额度。",
+          },
+        }));
+      } else if (!data.ok) {
+        setAuthNoticeByEngine((prev) => ({
+          ...prev,
+          [engine.id]: {
+            tone: "error",
+            text: data.message || "登录未完成，请重试或复制命令手动登录。",
+          },
+        }));
+      } else if (data.message) {
+        setAuthNoticeByEngine((prev) => ({
+          ...prev,
+          [engine.id]: { tone: "info", text: data.message! },
+        }));
+      }
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleLogout = async (engine: ExternalEngineInfo) => {
+    if (!bridge.logoutEngine || busyId || hostOffline) return;
+    const reqNodeId = nodeId;
+    setBusyId(`logout:${engine.id}`);
+    setError(null);
+    setAuthNoticeByEngine((prev) => {
+      const next = { ...prev };
+      delete next[engine.id];
+      return next;
+    });
+    try {
+      const res = await bridge.logoutEngine(reqNodeId, engine.id);
+      if (nodeIdRef.current !== reqNodeId) return;
+      if (!res.ok) {
+        setAuthNoticeByEngine((prev) => ({
+          ...prev,
+          [engine.id]: {
+            tone: "error",
+            text:
+              res.code === "ENGINE_BUSY"
+                ? "该引擎有正在运行的会话，请先停止会话后再退出登录"
+                : (res.error ?? "退出登录失败"),
+          },
+        }));
+        return;
+      }
+      if (res.response && !res.response.ok) {
+        setAuthNoticeByEngine((prev) => ({
+          ...prev,
+          [engine.id]: {
+            tone: "error",
+            text: res.response!.message ?? "退出登录失败",
+          },
+        }));
+        return;
+      }
+      setPendingAgentAuthByEngine((prev) => {
+        const next = { ...prev };
+        delete next[engine.id];
+        return next;
+      });
+      if (authTerminal?.engineId === engine.id) {
+        setAuthTerminal(null);
+      }
+      setAuthNoticeByEngine((prev) => ({
+        ...prev,
+        [engine.id]: { tone: "info", text: "已退出登录并清除旧配额缓存。" },
+      }));
+    } finally {
+      setPendingConfirm((cur) => (cur?.engineId === engine.id ? null : cur));
+      setBusyId(null);
+    }
+  };
+
+  const handleSendTerminalInput = async () => {
+    if (
+      !authTerminal ||
+      authTerminal.state !== "running" ||
+      !bridge.writeAuthTerminal ||
+      terminalSending
+    ) {
+      return;
+    }
+    const reqNodeId = nodeId;
+    const targetSessionId = authTerminal.loginSessionId;
+    const payload = `${terminalInput}\n`;
+    setTerminalSending(true);
+    try {
+      const res = await bridge.writeAuthTerminal(
+        reqNodeId,
+        targetSessionId,
+        payload,
+      );
+      if (nodeIdRef.current !== reqNodeId) return;
+      if (res.ok && res.response) {
+        const snap = res.response.terminalSession;
+        setTerminalInput("");
+        setAuthTerminal((prev) => {
+          if (!prev || prev.loginSessionId !== snap.loginSessionId) return prev;
+          // Server write() returns an empty delta at latest outputSeq; keep prev.outputSeq
+          // when snap.output is empty so the next poll fetches any unread intermediate chunks.
+          const hasOutput = snap.output.length > 0;
+          return {
+            ...prev,
+            state: snap.state,
+            output: hasOutput
+              ? mergeAuthTerminalOutput(prev.output, snap, true)
+              : prev.output,
+            outputSeq: hasOutput ? snap.outputSeq : prev.outputSeq,
+            exitCode: snap.exitCode,
+            errorMessage: snap.errorMessage,
+          };
+        });
+      } else if (!res.ok) {
+        setAuthTerminal((prev) =>
+          prev && prev.loginSessionId === targetSessionId
+            ? { ...prev, errorMessage: res.error ?? "向登录终端发送输入失败" }
+            : prev,
+        );
+      }
+    } finally {
+      setTerminalSending(false);
+    }
+  };
+
+  const handleCancelTerminal = async () => {
+    if (!authTerminal || !bridge.cancelAuthTerminal) return;
+    const reqNodeId = nodeId;
+    const targetSessionId = authTerminal.loginSessionId;
+    const res = await bridge.cancelAuthTerminal(reqNodeId, targetSessionId);
+    if (nodeIdRef.current !== reqNodeId) return;
+    if (res.ok && res.response) {
+      const snap = res.response.terminalSession;
+      setAuthTerminal((prev) => {
+        if (!prev || prev.loginSessionId !== snap.loginSessionId) return prev;
+        // Server cancel() returns the full retained buffer (not an afterSeq delta).
+        const nextOutput =
+          snap.output.length > 0
+            ? mergeAuthTerminalOutput(prev.output, snap, false)
+            : prev.output;
+        return {
+          ...prev,
+          state: snap.state,
+          output: nextOutput,
+          outputSeq: Math.max(prev.outputSeq, snap.outputSeq),
+          exitCode: snap.exitCode,
+          errorMessage: snap.errorMessage,
+        };
+      });
+    } else {
+      setAuthTerminal((prev) =>
+        prev && prev.loginSessionId === targetSessionId
+          ? {
+              ...prev,
+              state: "cancelled",
+              errorMessage: res.error ?? "已取消登录",
+            }
+          : prev,
+      );
     }
   };
 
@@ -457,7 +961,7 @@ export function ExternalEnginesSection({
                 <button
                   type="button"
                   className="st-ghost-btn"
-                  disabled={probing || loading}
+                  disabled={probing || loading || hostOffline}
                   onClick={() => void loadEngines(true)}
                 >
                   <RefreshCw size={12} />
@@ -466,6 +970,7 @@ export function ExternalEnginesSection({
                 <button
                   type="button"
                   className="st-ghost-btn"
+                  disabled={hostOffline}
                   onClick={() => setCustomOpen((v) => !v)}
                 >
                   <Plus size={12} />
@@ -550,14 +1055,56 @@ export function ExternalEnginesSection({
             ) : (
               engines.map((engine) => {
                 const expanded = expandedId === engine.id;
-                const meta = statusMeta(engine.status);
+                const meta = statusMeta(engine);
                 const isAdvOpen = Boolean(advPathOpen[engine.id]);
                 const pathDraft =
                   pathDrafts[engine.id] ?? engine.commandOverride ?? "";
-                const loginCmd =
-                  engine.id === "agy"
-                    ? "agy acp --login"
-                    : `${engine.command} ${engine.args.join(" ")}`.trim();
+                const authMethods: readonly HostEngineAuthMethod[] =
+                  engine.authStatus?.authMethods &&
+                  engine.authStatus.authMethods.length > 0
+                    ? engine.authStatus.authMethods
+                    : (engine.authMethods ?? []);
+                const selectedMethodId =
+                  selectedMethodByEngine[engine.id] ?? authMethods[0]?.id;
+                const selectedMethod =
+                  authMethods.find((m) => m.id === selectedMethodId) ??
+                  authMethods[0];
+                const loginCmd = buildDynamicLoginCommand(
+                  engine,
+                  selectedMethod,
+                );
+                const accountBadge = formatAuthAccountBadge(engine.authStatus);
+                const accountTooltip = formatAuthAccountTooltip(
+                  engine.authStatus,
+                );
+                const engineTerminal =
+                  authTerminal?.engineId === engine.id ? authTerminal : null;
+                const terminalRunning = engineTerminal?.state === "running";
+                const terminalUrls = engineTerminal
+                  ? extractSafeAuthUrls(engineTerminal.output)
+                  : [];
+                const pendingAgentAuth = pendingAgentAuthByEngine[engine.id];
+                const authNotice = authNoticeByEngine[engine.id];
+                const isAuthenticated =
+                  engine.authStatus?.state === "authenticated";
+                const isUnauthenticated =
+                  engine.status === "auth_required" ||
+                  engine.authStatus?.state === "unauthenticated";
+                const canLogout = Boolean(
+                  bridge.logoutEngine &&
+                    engine.capabilities?.supportsLogout === true &&
+                    (isAuthenticated || engine.status === "ready"),
+                );
+                const isAuthBusy =
+                  busyId === `auth:${engine.id}` ||
+                  busyId === `logout:${engine.id}` ||
+                  busyId === `auth-status:${engine.id}`;
+                const loginDisabled =
+                  hostOffline ||
+                  loading ||
+                  busyId !== null ||
+                  terminalRunning ||
+                  !bridge.authenticateEngine;
                 const liveQuota =
                   quotaByNodeSource[
                     quotaNodeSourceKey(nodeId, `acp:${engine.id}`)
@@ -569,7 +1116,11 @@ export function ExternalEnginesSection({
                 return (
                   <div
                     key={`${nodeId}:${engine.id}`}
+                    ref={(el) => {
+                      cardRefs.current[engine.id] = el;
+                    }}
                     className={`st-provider-card ${expanded ? "expanded" : ""}`}
+                    data-testid={`external-engine-card-${engine.id}`}
                   >
                     <button
                       type="button"
@@ -581,7 +1132,7 @@ export function ExternalEnginesSection({
                         )
                       }
                     >
-                      <span className="st-row-ctrl">
+                      <span className="st-row-ctrl st-engine-head-left">
                         {expanded ? (
                           <ChevronDown size={13} />
                         ) : (
@@ -596,6 +1147,15 @@ export function ExternalEnginesSection({
                         {engine.version && (
                           <span className="st-muted mono">
                             v{engine.version}
+                          </span>
+                        )}
+                        {accountBadge && (
+                          <span
+                            className="st-pill st-auth-account-pill"
+                            title={accountTooltip ?? accountBadge}
+                            data-testid={`engine-account-badge-${engine.id}`}
+                          >
+                            {accountBadge}
                           </span>
                         )}
                         {engine.tier?.name && (
@@ -657,15 +1217,16 @@ export function ExternalEnginesSection({
                                 <span>复制重登命令（切换账号）</span>
                               </button>
                               {isSafeHttpsUrl(engine.verificationUrl) && (
-                                <a
+                                <button
+                                  type="button"
                                   className="st-ghost-btn"
-                                  href={engine.verificationUrl}
-                                  target="_blank"
-                                  rel="noreferrer noopener"
+                                  onClick={() =>
+                                    openExternalSafely(engine.verificationUrl!)
+                                  }
                                 >
                                   <ExternalLink size={12} />
                                   <span>打开官方说明</span>
-                                </a>
+                                </button>
                               )}
                               {engine.id === "agy" && onOpenGoogleApiKey && (
                                 <button
@@ -680,39 +1241,410 @@ export function ExternalEnginesSection({
                           </div>
                         )}
 
-                        {engine.status === "auth_required" && (
+                        {engine.status !== "not_installed" && (
                           <div
-                            className="st-hint-banner"
-                            style={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "6px",
-                            }}
+                            className="st-auth-panel"
+                            data-testid={`engine-auth-panel-${engine.id}`}
                           >
-                            <div>
-                              节点上尚未完成官方 CLI
-                              登录。请在对应节点终端执行官方登录命令后再点击「连接」：
-                            </div>
-                            <div className="st-row-ctrl">
-                              <code className="mono">{loginCmd}</code>
-                              <button
-                                type="button"
-                                className="st-ghost-btn"
-                                onClick={() =>
-                                  void copyCommand(
-                                    `login:${engine.id}`,
-                                    loginCmd,
-                                  )
-                                }
-                              >
-                                {copiedKey === `login:${engine.id}` ? (
-                                  <Check size={12} />
-                                ) : (
-                                  <Copy size={12} />
+                            <div className="st-auth-panel-head">
+                              <div className="st-row-ctrl">
+                                <KeyRound size={12} aria-hidden="true" />
+                                <span className="st-row-label">
+                                  节点账号与登录态
+                                </span>
+                                {isAuthenticated && accountBadge ? (
+                                  <span
+                                    className="st-pill online st-auth-account-pill"
+                                    title={accountTooltip ?? accountBadge}
+                                  >
+                                    {accountBadge}
+                                  </span>
+                                ) : isUnauthenticated ? (
+                                  <span className="st-pill degraded">
+                                    待登录
+                                  </span>
+                                ) : null}
+                              </div>
+                              {engine.capabilities?.supportsAuthStatus &&
+                                bridge.getEngineAuthStatus && (
+                                  <button
+                                    type="button"
+                                    className="st-ghost-btn"
+                                    disabled={hostOffline || isAuthBusy}
+                                    data-testid={`engine-auth-refresh-${engine.id}`}
+                                    onClick={() =>
+                                      void handleRefreshAuthStatus(engine)
+                                    }
+                                  >
+                                    <RefreshCw size={11} />
+                                    <span>
+                                      {busyId === `auth-status:${engine.id}`
+                                        ? "检查中…"
+                                        : "刷新登录状态"}
+                                    </span>
+                                  </button>
                                 )}
-                                <span>复制命令</span>
-                              </button>
                             </div>
+
+                            {authMethods.length > 0 ? (
+                              <>
+                                {authMethods.length > 1 && (
+                                  <div
+                                    className="st-auth-method-pills"
+                                    role="radiogroup"
+                                    aria-label="选择登录方式"
+                                  >
+                                    {authMethods.map((method) => {
+                                      const active =
+                                        selectedMethod?.id === method.id;
+                                      return (
+                                        <button
+                                          key={method.id}
+                                          type="button"
+                                          role="radio"
+                                          aria-checked={active}
+                                          className={`st-model-chip ${active ? "active" : ""}`}
+                                          title={
+                                            method.description || method.name
+                                          }
+                                          onClick={() =>
+                                            setSelectedMethodByEngine(
+                                              (prev) => ({
+                                                ...prev,
+                                                [engine.id]: method.id,
+                                              }),
+                                            )
+                                          }
+                                        >
+                                          {method.type === "terminal" && (
+                                            <Terminal size={11} />
+                                          )}
+                                          <span>{method.name}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+
+                                {selectedMethod && (
+                                  <div className="st-auth-action-row">
+                                    <button
+                                      type="button"
+                                      className={
+                                        isAuthenticated
+                                          ? "st-ghost-btn"
+                                          : "btn-primary st-btn-sm"
+                                      }
+                                      disabled={loginDisabled}
+                                      data-testid={`engine-login-btn-${engine.id}`}
+                                      onClick={() =>
+                                        void handleAuthenticate(
+                                          engine,
+                                          selectedMethod,
+                                        )
+                                      }
+                                    >
+                                      {selectedMethod.type === "terminal" ? (
+                                        <Terminal size={12} />
+                                      ) : (
+                                        <KeyRound size={12} />
+                                      )}
+                                      <span>
+                                        {busyId === `auth:${engine.id}`
+                                          ? "启动登录中…"
+                                          : selectedMethod.type === "terminal"
+                                            ? "在终端中一键登录"
+                                            : "一键登录"}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="st-ghost-btn"
+                                      data-testid={`engine-copy-login-cmd-${engine.id}`}
+                                      onClick={() => {
+                                        setCmdFallbackOpen((prev) => ({
+                                          ...prev,
+                                          [engine.id]: true,
+                                        }));
+                                        void copyCommand(
+                                          `login:${engine.id}`,
+                                          loginCmd,
+                                        );
+                                      }}
+                                    >
+                                      {copiedKey === `login:${engine.id}` ? (
+                                        <Check size={12} />
+                                      ) : (
+                                        <Copy size={12} />
+                                      )}
+                                      <span>
+                                        {copiedKey === `login:${engine.id}`
+                                          ? "已复制命令"
+                                          : "复制命令"}
+                                      </span>
+                                    </button>
+                                  </div>
+                                )}
+
+                                {(cmdFallbackOpen[engine.id] ||
+                                  isUnauthenticated) && (
+                                  <div className="st-auth-cmd-fallback">
+                                    <code className="mono">{loginCmd}</code>
+                                  </div>
+                                )}
+                              </>
+                            ) : !engine.capabilities?.supportsAuthStatus ? (
+                              <div
+                                className="st-muted"
+                                data-testid={`engine-self-managed-auth-${engine.id}`}
+                              >
+                                由外部 CLI 自行管理登录态
+                              </div>
+                            ) : isUnauthenticated ? (
+                              <div className="st-auth-cmd-fallback">
+                                <code className="mono">{loginCmd}</code>
+                                <button
+                                  type="button"
+                                  className="st-ghost-btn"
+                                  onClick={() =>
+                                    void copyCommand(
+                                      `login:${engine.id}`,
+                                      loginCmd,
+                                    )
+                                  }
+                                >
+                                  {copiedKey === `login:${engine.id}` ? (
+                                    <Check size={12} />
+                                  ) : (
+                                    <Copy size={12} />
+                                  )}
+                                  <span>复制命令</span>
+                                </button>
+                              </div>
+                            ) : null}
+
+                            {pendingAgentAuth?.verificationUrl && (
+                              <div
+                                className="st-auth-agent-handoff"
+                                data-testid={`engine-agent-handoff-${engine.id}`}
+                              >
+                                <div className="st-row-ctrl">
+                                  <button
+                                    type="button"
+                                    className="btn-primary st-btn-sm"
+                                    onClick={() =>
+                                      openExternalSafely(
+                                        pendingAgentAuth.verificationUrl!,
+                                      )
+                                    }
+                                  >
+                                    <span>在浏览器中打开登录页</span>
+                                    <ExternalLink size={11} />
+                                  </button>
+                                  {bridge.getEngineAuthStatus && (
+                                    <button
+                                      type="button"
+                                      className="st-ghost-btn"
+                                      disabled={hostOffline || isAuthBusy}
+                                      onClick={() =>
+                                        void handleRefreshAuthStatus(engine)
+                                      }
+                                    >
+                                      <RefreshCw size={11} />
+                                      <span>刷新登录状态</span>
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="st-muted">
+                                  {pendingAgentAuth.message ||
+                                    "等待外部登录确认…"}
+                                </div>
+                              </div>
+                            )}
+
+                            {engineTerminal && (
+                              <div
+                                className="st-auth-terminal"
+                                data-testid={`engine-auth-terminal-${engine.id}`}
+                              >
+                                <div className="st-auth-terminal-head">
+                                  <span className="st-row-ctrl">
+                                    <Terminal size={12} aria-hidden="true" />
+                                    <span className="st-row-label">
+                                      受控登录终端
+                                    </span>
+                                    <span
+                                      className={`st-pill ${
+                                        engineTerminal.state === "running"
+                                          ? "connecting"
+                                          : engineTerminal.state === "exited" &&
+                                              engineTerminal.exitCode === 0
+                                            ? "online"
+                                            : "degraded"
+                                      }`}
+                                    >
+                                      {engineTerminal.state === "running"
+                                        ? "运行中…"
+                                        : engineTerminal.state === "exited" &&
+                                            engineTerminal.exitCode === 0
+                                          ? "已完成"
+                                          : engineTerminal.state === "cancelled"
+                                            ? "已取消"
+                                            : engineTerminal.exitCode != null
+                                              ? `已退出 (${engineTerminal.exitCode})`
+                                              : "失败"}
+                                    </span>
+                                  </span>
+                                  <div className="st-row-ctrl">
+                                    {engineTerminal.state === "running" ? (
+                                      <button
+                                        type="button"
+                                        className="st-ghost-btn danger"
+                                        data-testid="auth-terminal-cancel-btn"
+                                        onClick={() =>
+                                          void handleCancelTerminal()
+                                        }
+                                      >
+                                        <Square size={10} />
+                                        <span>取消</span>
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        className="st-ghost-btn"
+                                        data-testid="auth-terminal-close-btn"
+                                        onClick={() => setAuthTerminal(null)}
+                                      >
+                                        <X size={11} />
+                                        <span>关闭</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <pre
+                                  ref={terminalOutputRef}
+                                  className="st-auth-terminal-output mono"
+                                  data-testid="auth-terminal-output"
+                                >
+                                  {engineTerminal.output ||
+                                    (engineTerminal.state === "running"
+                                      ? "正在等待登录命令输出…"
+                                      : "（无输出）")}
+                                </pre>
+
+                                {terminalUrls.length > 0 && (
+                                  <div className="st-auth-terminal-urls">
+                                    {terminalUrls.map((url) => (
+                                      <button
+                                        key={url}
+                                        type="button"
+                                        className="st-ghost-btn st-auth-url-btn"
+                                        title={url}
+                                        data-testid="auth-terminal-open-url-btn"
+                                        onClick={() => openExternalSafely(url)}
+                                      >
+                                        <ExternalLink size={11} />
+                                        <span className="st-auth-url-label">
+                                          打开登录链接
+                                        </span>
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {engineTerminal.state === "running" && (
+                                  <div className="st-auth-terminal-input-row">
+                                    <input
+                                      type="text"
+                                      className="st-input st-input-grow mono"
+                                      value={terminalInput}
+                                      disabled={terminalSending || hostOffline}
+                                      placeholder="输入授权码或按 Enter 发送确认…"
+                                      aria-label="登录终端输入"
+                                      onChange={(e) =>
+                                        setTerminalInput(e.target.value)
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (
+                                          e.nativeEvent.isComposing ||
+                                          e.keyCode === 229
+                                        ) {
+                                          return;
+                                        }
+                                        if (e.key === "Enter") {
+                                          e.preventDefault();
+                                          void handleSendTerminalInput();
+                                        }
+                                      }}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="btn-secondary st-btn-sm"
+                                      disabled={terminalSending || hostOffline}
+                                      onClick={() =>
+                                        void handleSendTerminalInput()
+                                      }
+                                    >
+                                      <Send size={11} />
+                                      <span>发送</span>
+                                    </button>
+                                  </div>
+                                )}
+
+                                {engineTerminal.state === "exited" &&
+                                  engineTerminal.exitCode === 0 && (
+                                    <div
+                                      className="st-auth-terminal-banner ok"
+                                      role="status"
+                                    >
+                                      <Check size={12} />
+                                      <span>登录成功，已自动刷新状态与额度。</span>
+                                    </div>
+                                  )}
+
+                                {engineTerminal.state !== "running" &&
+                                  !(
+                                    engineTerminal.state === "exited" &&
+                                    engineTerminal.exitCode === 0
+                                  ) && (
+                                    <div
+                                      className="st-auth-terminal-banner error"
+                                      role="alert"
+                                    >
+                                      <span>
+                                        {engineTerminal.errorMessage ||
+                                          (engineTerminal.state === "cancelled"
+                                            ? "已取消本次终端登录。"
+                                            : `登录命令未能完成（退出码 ${engineTerminal.exitCode ?? "未知"}）。`)}
+                                      </span>
+                                    </div>
+                                  )}
+                              </div>
+                            )}
+
+                            {authNotice && (
+                              <div
+                                className={
+                                  authNotice.tone === "error"
+                                    ? "st-error"
+                                    : authNotice.tone === "ok"
+                                      ? "st-saved-badge"
+                                      : "st-muted"
+                                }
+                                role={
+                                  authNotice.tone === "error"
+                                    ? "alert"
+                                    : "status"
+                                }
+                                data-testid={`engine-auth-notice-${engine.id}`}
+                              >
+                                {authNotice.tone === "ok" && (
+                                  <Check size={12} />
+                                )}
+                                <span>{authNotice.text}</span>
+                              </div>
+                            )}
                           </div>
                         )}
 
@@ -735,15 +1667,16 @@ export function ExternalEnginesSection({
                               style={{ flexWrap: "wrap" }}
                             >
                               {isSafeHttpsUrl(engine.installDocsUrl) && (
-                                <a
+                                <button
+                                  type="button"
                                   className="st-ghost-btn"
-                                  href={engine.installDocsUrl}
-                                  target="_blank"
-                                  rel="noreferrer noopener"
+                                  onClick={() =>
+                                    openExternalSafely(engine.installDocsUrl!)
+                                  }
                                 >
                                   <ExternalLink size={12} />
                                   <span>官方安装文档</span>
-                                </a>
+                                </button>
                               )}
                               {engine.installCommandHint && (
                                 <button
@@ -823,36 +1756,56 @@ export function ExternalEnginesSection({
                                 <button
                                   type="button"
                                   className="btn-danger st-btn-sm"
-                                  disabled={busyId === engine.id}
+                                  disabled={
+                                    busyId === engine.id ||
+                                    busyId === `logout:${engine.id}`
+                                  }
                                   aria-label={
                                     pendingConfirm.action === "disconnect"
                                       ? `确认断开外部引擎 ${engine.displayName}`
-                                      : `确认删除自定义引擎 ${engine.displayName}`
+                                      : pendingConfirm.action === "logout"
+                                        ? `确认退出外部引擎 ${engine.displayName} 登录`
+                                        : `确认删除自定义引擎 ${engine.displayName}`
                                   }
                                   onClick={() => {
                                     if (pendingConfirm.action === "disconnect")
                                       void handleDisconnect(engine.id);
+                                    else if (pendingConfirm.action === "logout")
+                                      void handleLogout(engine);
                                     else void handleDeleteCustom(engine.id);
                                   }}
                                 >
                                   <span>
-                                    {busyId === engine.id
+                                    {busyId === engine.id ||
+                                    busyId === `logout:${engine.id}`
                                       ? pendingConfirm.action === "disconnect"
                                         ? "断开中…"
-                                        : "删除中…"
+                                        : pendingConfirm.action === "logout"
+                                          ? "退出中…"
+                                          : "删除中…"
                                       : pendingConfirm.action === "disconnect"
                                         ? "确认断开"
-                                        : "确认删除"}
+                                        : pendingConfirm.action === "logout"
+                                          ? "确认退出登录"
+                                          : "确认删除"}
                                   </span>
                                 </button>
                                 <button
                                   type="button"
                                   className="st-ghost-btn"
-                                  disabled={busyId === engine.id}
+                                  autoFocus={
+                                    pendingConfirm.action === "logout"
+                                  }
+                                  disabled={
+                                    busyId === engine.id ||
+                                    busyId === `logout:${engine.id}`
+                                  }
                                   aria-label={
                                     pendingConfirm.action === "disconnect"
                                       ? `取消断开外部引擎 ${engine.displayName}`
-                                      : `取消删除自定义引擎 ${engine.displayName}`
+                                      : pendingConfirm.action === "logout"
+                                        ? `取消退出外部引擎 ${engine.displayName} 登录`
+                                        : `取消删除自定义引擎 ${engine.displayName}`
                                   }
                                   onClick={() => setPendingConfirm(null)}
                                 >
@@ -866,7 +1819,7 @@ export function ExternalEnginesSection({
                                     <button
                                       type="button"
                                       className="st-ghost-btn"
-                                      disabled={quotaBusy}
+                                      disabled={quotaBusy || hostOffline}
                                       onClick={() =>
                                         void handleRefreshQuota(engine.id)
                                       }
@@ -879,7 +1832,9 @@ export function ExternalEnginesSection({
                                     <button
                                       type="button"
                                       className="st-ghost-btn"
-                                      disabled={busyId === engine.id}
+                                      disabled={
+                                        busyId === engine.id || hostOffline
+                                      }
                                       onClick={() => void handleConnect(engine)}
                                     >
                                       <span>
@@ -888,6 +1843,26 @@ export function ExternalEnginesSection({
                                           : "重新验证"}
                                       </span>
                                     </button>
+                                    {canLogout && (
+                                      <button
+                                        type="button"
+                                        className="st-ghost-btn"
+                                        disabled={
+                                          busyId !== null || hostOffline
+                                        }
+                                        data-testid={`engine-logout-btn-${engine.id}`}
+                                        aria-label={`退出外部引擎 ${engine.displayName} 登录`}
+                                        onClick={() =>
+                                          setPendingConfirm({
+                                            engineId: engine.id,
+                                            action: "logout",
+                                          })
+                                        }
+                                      >
+                                        <LogOut size={12} />
+                                        <span>退出登录</span>
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       className="st-ghost-btn danger"
@@ -904,18 +1879,42 @@ export function ExternalEnginesSection({
                                     </button>
                                   </>
                                 ) : (
-                                  <button
-                                    type="button"
-                                    className="btn-primary st-btn-sm"
-                                    disabled={busyId === engine.id}
-                                    onClick={() => void handleConnect(engine)}
-                                  >
-                                    <span>
-                                      {busyId === engine.id
-                                        ? "连接中…"
-                                        : "连接"}
-                                    </span>
-                                  </button>
+                                  <>
+                                    {canLogout && (
+                                      <button
+                                        type="button"
+                                        className="st-ghost-btn"
+                                        disabled={
+                                          busyId !== null || hostOffline
+                                        }
+                                        data-testid={`engine-logout-btn-${engine.id}`}
+                                        aria-label={`退出外部引擎 ${engine.displayName} 登录`}
+                                        onClick={() =>
+                                          setPendingConfirm({
+                                            engineId: engine.id,
+                                            action: "logout",
+                                          })
+                                        }
+                                      >
+                                        <LogOut size={12} />
+                                        <span>退出登录</span>
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="btn-primary st-btn-sm"
+                                      disabled={
+                                        busyId === engine.id || hostOffline
+                                      }
+                                      onClick={() => void handleConnect(engine)}
+                                    >
+                                      <span>
+                                        {busyId === engine.id
+                                          ? "连接中…"
+                                          : "连接"}
+                                      </span>
+                                    </button>
+                                  </>
                                 )}
                                 {!engine.builtin && (
                                   <button

@@ -1487,6 +1487,193 @@ export async function dispatchNodeRpc(
           return toAcpHttpError(error);
         }
       }
+      case "runtime:engineAuthStatus": {
+        const engineId = strTrim(p, "engineId");
+        if (!engineId) return invalid("missing_engine_id");
+        const refresh = p.refresh === true ? true : undefined;
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.getEngineAuthStatus({
+              engineId,
+              ...(refresh ? { refresh } : {}),
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({
+              supported: false,
+              status: {
+                engineId,
+                supported: false,
+                state: "unknown",
+                accounts: [],
+                authMethods: [],
+                checkedAtMs: Date.now(),
+              },
+            });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:engineAuthenticate": {
+        const engineId = strTrim(p, "engineId");
+        const methodId = strTrim(p, "methodId");
+        if (!engineId || !methodId) {
+          return invalid("missing_engine_auth_fields");
+        }
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.authenticateEngine({
+              engineId,
+              methodId,
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({
+              ok: false,
+              supported: false,
+              mode: "agent",
+              message: "当前宿主节点版本不支持应用内一键登录，请复制命令在终端执行",
+            });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:engineLogout": {
+        const engineId = strTrim(p, "engineId");
+        if (!engineId) return invalid("missing_engine_id");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(await runtimeClient.logoutEngine({ engineId }));
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({
+              ok: false,
+              supported: false,
+              message: "当前宿主节点版本不支持应用内退出登录",
+            });
+          }
+          if (error instanceof Error) {
+            const parsed = parseHttpErrorPayload(error.message);
+            if (
+              parsed.code === "ENGINE_BUSY" ||
+              (parsed.status === 409 && !parsed.code)
+            ) {
+              return {
+                ok: false,
+                code: "ENGINE_BUSY",
+                error: "该引擎有正在运行的会话，请先停止会话后再退出登录",
+              };
+            }
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:authTerminalPoll": {
+        const loginSessionId = strTrim(p, "loginSessionId");
+        if (!loginSessionId) return invalid("missing_login_session_id");
+        const afterSeq = parseIntOpt(p.afterSeq);
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.pollAuthTerminal({
+              loginSessionId,
+              ...(afterSeq !== undefined ? { afterSeq } : {}),
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            const nowMs = Date.now();
+            return ok({
+              supported: false,
+              terminalSession: {
+                loginSessionId,
+                engineId: "",
+                methodId: "",
+                state: "failed",
+                output: "",
+                outputSeq: 0,
+                errorMessage: "当前宿主节点版本不支持内置登录终端",
+                startedAtMs: 0,
+                updatedAtMs: nowMs,
+              },
+            });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:authTerminalWrite": {
+        const loginSessionId = strTrim(p, "loginSessionId");
+        const input =
+          typeof p.input === "string" && p.input.length > 0
+            ? p.input
+            : undefined;
+        if (!loginSessionId || input === undefined) {
+          return invalid("missing_auth_terminal_write_fields");
+        }
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.writeAuthTerminal({
+              loginSessionId,
+              input,
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            const nowMs = Date.now();
+            return ok({
+              supported: false,
+              terminalSession: {
+                loginSessionId,
+                engineId: "",
+                methodId: "",
+                state: "failed",
+                output: "",
+                outputSeq: 0,
+                errorMessage: "当前宿主节点版本不支持内置登录终端",
+                startedAtMs: 0,
+                updatedAtMs: nowMs,
+              },
+            });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:authTerminalCancel": {
+        const loginSessionId = strTrim(p, "loginSessionId");
+        if (!loginSessionId) return invalid("missing_login_session_id");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.cancelAuthTerminal({
+              loginSessionId,
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            const nowMs = Date.now();
+            return ok({
+              supported: false,
+              terminalSession: {
+                loginSessionId,
+                engineId: "",
+                methodId: "",
+                state: "cancelled",
+                output: "",
+                outputSeq: 0,
+                errorMessage: "当前宿主节点版本不支持内置登录终端",
+                startedAtMs: 0,
+                updatedAtMs: nowMs,
+              },
+            });
+          }
+          return toAcpHttpError(error);
+        }
+      }
       case "runtime:sessions": {
         try {
           const runtimeClient = createHandleRuntimeClient(handle);

@@ -2676,6 +2676,50 @@ function syncResponseEngineMetadata(
       if (engine.displayName && prev.displayName !== engine.displayName) {
         next = { ...next, displayName: engine.displayName };
       }
+      if (
+        engine.capabilities &&
+        JSON.stringify(prev.capabilities) !== JSON.stringify(engine.capabilities)
+      ) {
+        next = { ...next, capabilities: { ...engine.capabilities } };
+      }
+      if (
+        engine.authStatus &&
+        JSON.stringify(prev.authStatus) !== JSON.stringify(engine.authStatus)
+      ) {
+        let nextEngineStatus = next.status;
+        if (
+          engine.authStatus.state === "unauthenticated" &&
+          (next.status === "ready" || next.status === "installed")
+        ) {
+          nextEngineStatus = "auth_required";
+        } else if (
+          (engine.authStatus.state === "authenticated" ||
+            engine.authStatus.state === "not_required") &&
+          next.status === "auth_required"
+        ) {
+          nextEngineStatus = next.enabled ? "ready" : "installed";
+        }
+        next = {
+          ...next,
+          status: nextEngineStatus,
+          authStatus: {
+            ...engine.authStatus,
+            accounts: engine.authStatus.accounts.map((a) => ({ ...a })),
+            authMethods: engine.authStatus.authMethods.map((m) => ({
+              ...m,
+              ...(m.args ? { args: [...m.args] } : {}),
+            })),
+          },
+          ...(engine.authStatus.authMethods.length > 0
+            ? {
+                authMethods: engine.authStatus.authMethods.map((m) => ({
+                  ...m,
+                  ...(m.args ? { args: [...m.args] } : {}),
+                })),
+              }
+            : {}),
+        };
+      }
       if (next !== prev) {
         const copy = [...enginesList];
         copy[idx] = next;
@@ -2991,6 +3035,16 @@ export function applyMetisSessionEventsToDesktopState(
 
     const nextUsage = response.usage ?? respSession?.usage;
     if (nextUsage && applyHostUsageToTelemetry(session.telemetry, nextUsage)) {
+      changed = true;
+    }
+
+    const nextCapabilities =
+      response.capabilities ?? respSession?.capabilities;
+    if (
+      nextCapabilities &&
+      JSON.stringify(session.capabilities) !== JSON.stringify(nextCapabilities)
+    ) {
+      session.capabilities = { ...nextCapabilities };
       changed = true;
     }
 

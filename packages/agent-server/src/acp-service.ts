@@ -18,6 +18,13 @@ import {
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
   sanitizeExternalElicitationUrl,
+  type HostAuthTerminalResponse,
+  type HostEngineAuthAccount,
+  type HostEngineAuthMethod,
+  type HostEngineAuthStatus,
+  type HostEngineAuthenticateResponse,
+  type HostEngineCapabilities,
+  type HostEngineLogoutResponse,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
   type MetisElicitationAction,
@@ -30,6 +37,10 @@ import {
   type QuotaSourceKind,
 } from '@metis/protocol'
 import { resolveMetisAcpSessionsDir } from '@metis/dsh-adapter'
+import {
+  AuthTerminalManager,
+  type AuthTerminalSpawnFn,
+} from './auth-terminal-manager.ts'
 import { MAX_HOST_RUNTIME_BODY_BYTES } from './host-runtime.ts'
 import {
   sanitizeQuotaErrorMessage,
@@ -68,8 +79,12 @@ import {
   makeAcpSubagentSessionId,
   readAgySubagentTranscript,
   readAgySubagentTranscriptEntries,
+  resolveTerminalAuthLaunchSpec,
   type AcpAgentCapabilities,
+  type AcpAuthAccount,
   type AcpAuthMethod,
+  type AcpAuthStatusResult,
+  type AcpAuthStatusUpdateNotification,
   type AcpConfigOption,
   type AcpElicitationFormSchema,
   type AcpElicitationRequest,
@@ -131,6 +146,10 @@ export type AcpServiceErrorCode =
   | 'BODY_TOO_LARGE'
   | 'INVALID_PROMPT_BLOCKS'
   | 'ATTACHMENT_NOT_FOUND'
+  | 'ENGINE_NOT_FOUND'
+  | 'ENGINE_BUSY'
+  | 'ENGINE_DISABLED'
+  | 'AUTH_METHOD_NOT_FOUND'
   | 'INVALID_REQUEST'
 
 export type AcpTrackedSessionState =
@@ -205,7 +224,8 @@ export interface AcpEngineSummary {
   readonly capabilities?: AcpAgentCapabilities
   readonly supportsImagePrompt?: boolean
   readonly supportsAudioPrompt?: boolean
-  readonly authMethods?: readonly AcpAuthMethod[]
+  readonly authMethods?: readonly HostEngineAuthMethod[]
+  readonly authStatus?: HostEngineAuthStatus
   readonly models?: readonly AcpModelCatalogItem[]
   readonly defaultConfigOptions?: readonly AcpConfigOption[]
   readonly tier?: AcpTierInfo
@@ -357,6 +377,7 @@ export interface AcpSessionSummary {
   readonly lastTelemetry?: AcpTurnTelemetry
   readonly pendingPermissions: readonly AcpPendingPermissionView[]
   readonly pendingElicitations: readonly AcpPendingElicitationView[]
+  readonly capabilities?: AcpAgentCapabilities
   readonly lastSeq: number
   readonly origin?: 'subagent'
   readonly parentSessionId?: string
@@ -435,6 +456,8 @@ export interface MetisAcpServiceOptions {
   readonly execCommand?: ExecCommandFn
   readonly spawnImpl?: AcpSpawnFn
   readonly supervisor?: AcpSupervisor
+  readonly authTerminalManager?: AuthTerminalManager
+  readonly authTerminalSpawn?: AuthTerminalSpawnFn
   readonly resolveUserShellPath?: () => Promise<string | undefined>
   readonly agyBrainDir?: string
   readonly discoverAgySubagents?: typeof discoverAgySubagents
@@ -459,6 +482,7 @@ interface EngineRuntimeCache {
   versionWarning?: string
   capabilities?: AcpAgentCapabilities
   authMethods?: readonly AcpAuthMethod[]
+  authStatus?: HostEngineAuthStatus
   models?: readonly AcpModelCatalogItem[]
   defaultConfigOptions?: readonly AcpConfigOption[]
   sessionOptionsProbed?: boolean
@@ -1021,6 +1045,96 @@ function defaultExecCommand(
       },
     )
   })
+}
+
+export function normalizeAcpDriverId(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('acp:')) {
+    return trimmed.slice('acp:'.length).trim()
+  }
+  return trimmed
+}
+
+/** Strip raw `env` secrets from `AcpAuthMethod[]` before exposing over HTTP or summaries. */
+export function toPublicAuthMethods(
+  methods: readonly AcpAuthMethod[] | undefined,
+): readonly HostEngineAuthMethod[] {
+  if (!methods || methods.length === 0) return []
+  return methods.map((m): HostEngineAuthMethod => ({
+    id: m.id,
+    name: m.name,
+    ...(m.description ? { description: m.description } : {}),
+    ...(m.type ? { type: m.type } : {}),
+    ...(m.args && m.args.length > 0 ? { args: [...m.args] } : {}),
+  }))
+}
+
+function toPublicAuthAccounts(
+  accounts: readonly AcpAuthAccount[] | undefined,
+): readonly HostEngineAuthAccount[] {
+  if (!accounts || accounts.length === 0) return []
+  return accounts.map((a): HostEngineAuthAccount => ({
+    ...(a.id ? { id: a.id } : {}),
+    label: a.label,
+    ...(a.email ? { email: a.email } : {}),
+    ...(a.plan ? { plan: a.plan } : {}),
+    ...(a.active !== undefined ? { active: a.active } : {}),
+  }))
+}
+
+export function toHostEngineCapabilities(
+  caps: AcpAgentCapabilities | undefined,
+): HostEngineCapabilities | undefined {
+  if (!caps) return undefined
+  return {
+    supportsFork: caps.supportsFork,
+    supportsRewind: caps.supportsRewind,
+    supportsCursorFork: caps.supportsCursorFork,
+    ...(caps.rewindsFiles !== undefined ? { rewindsFiles: caps.rewindsFiles } : {}),
+    supportsAuthStatus: caps.supportsAuthStatus,
+    supportsLogout: caps.supportsLogout,
+    supportsSessionOptions: caps.supportsSessionOptions,
+    supportsAdditionalDirectories: caps.supportsAdditionalDirectories,
+    supportsStdioMcp: caps.supportsStdioMcp,
+    supportsHttpMcp: caps.supportsHttpMcp,
+  }
+}
+
+function createProbeClientWithSpawn(
+  spawnImpl: AcpSpawnFn,
+): NonNullable<MetisAcpServiceOptions['probeClient']> {
+  return async (driver, commandOverride, env) => {
+    const command = commandOverride?.trim() || driver.command
+    const connected = await AcpClient.connectWithNegotiation(
+      () => {
+        const child = spawnImpl({
+          command,
+          args: [...driver.args],
+          ...(env ? { env } : {}),
+        })
+        return {
+          input: child.stdout,
+          output: child.stdin,
+          dispose: () => {
+            try {
+              child.kill('SIGTERM')
+            } catch {
+              // Ignore already exited process.
+            }
+          },
+        }
+      },
+      { defaultTimeoutMs: DEFAULT_PROBE_TIMEOUT_MS },
+    )
+    try {
+      return {
+        capabilities: connected.capabilities,
+        authMethods: connected.authMethods,
+      }
+    } finally {
+      connected.client.close()
+    }
+  }
 }
 
 async function defaultProbeClient(
@@ -1895,6 +2009,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   private readonly discoverAgySubagentsImpl: typeof discoverAgySubagents
   private readonly readAgySubagentTranscriptEntriesImpl: typeof readAgySubagentTranscriptEntries
   private readonly supervisor: AcpSupervisor
+  private readonly authTerminalManager: AuthTerminalManager
   private readonly eventBus: SessionEventBus
   private runtimeEnvPromise?: Promise<NodeJS.ProcessEnv>
   private readonly engineCache = new Map<string, EngineRuntimeCache>()
@@ -1922,7 +2037,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       : resolveMetisAcpSessionsDir(dirname(resolve(options.configFile)))
     this.now = options.now ?? (() => Date.now())
     this.execCommand = options.execCommand ?? defaultExecCommand
-    this.probeClient = options.probeClient ?? defaultProbeClient
+    this.probeClient =
+      options.probeClient ??
+      (options.spawnImpl ? createProbeClientWithSpawn(options.spawnImpl) : defaultProbeClient)
     this.userShellPathResolver = options.resolveUserShellPath ?? resolveUserShellPath
     this.agyBrainDir = options.agyBrainDir
     this.discoverAgySubagentsImpl = options.discoverAgySubagents ?? discoverAgySubagents
@@ -1939,6 +2056,13 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.config = this.loadConfig()
     this.persistedLoadPromise = this.loadPersistedSessionsAsync()
 
+    this.authTerminalManager =
+      options.authTerminalManager ??
+      new AuthTerminalManager({
+        now: this.now,
+        ...(options.authTerminalSpawn ? { spawnProcess: options.authTerminalSpawn } : {}),
+      })
+
     this.supervisor =
       options.supervisor ??
       new AcpSupervisor({
@@ -1947,6 +2071,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         now: this.now,
         spawnImpl: options.spawnImpl,
         onEvent: (sessionKey, event) => this.handleSessionEvent(sessionKey, event),
+        onAuthStatusUpdate: (update) => this.handleAuthStatusUpdate(update),
         onPermissionRequest: (sessionKey, req) => this.handlePermissionRequest(sessionKey, req),
         onElicitationRequest: (sessionKey, req) => this.handleElicitationRequest(sessionKey, req),
       })
@@ -2075,10 +2200,431 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   }
 
   getDriver(driverId: string): AcpEngineDriver | undefined {
-    const builtin = BUILTIN_ACP_DRIVERS[driverId]
+    const normalized = normalizeAcpDriverId(driverId)
+    const builtin = BUILTIN_ACP_DRIVERS[normalized]
     if (builtin) return builtin
-    const custom = this.config.customDrivers.find((d) => d.id === driverId)
+    const custom = this.config.customDrivers.find((d) => d.id === normalized)
     return custom ? createCustomAcpDriver(custom) : undefined
+  }
+
+  hasDriver(driverId: string): boolean {
+    return this.getDriver(driverId) !== undefined
+  }
+
+  private toHostEngineAuthStatus(
+    driverId: string,
+    result: AcpAuthStatusResult,
+    fallbackMethods?: readonly AcpAuthMethod[],
+  ): HostEngineAuthStatus {
+    const methods =
+      result.authMethods && result.authMethods.length > 0 ? result.authMethods : fallbackMethods
+    return {
+      engineId: `acp:${driverId}`,
+      supported: result.supported,
+      state: result.state,
+      accounts: toPublicAuthAccounts(result.accounts),
+      authMethods: toPublicAuthMethods(methods),
+      checkedAtMs: result.checkedAtMs || this.now(),
+    }
+  }
+
+  private notifyDriverSessions(driverId: string): void {
+    for (const tracked of this.trackedSessions.values()) {
+      if (tracked.driverId === driverId) {
+        this.eventBus.notify(tracked.sessionId)
+      }
+    }
+  }
+
+  private handleAuthStatusUpdate(update: AcpAuthStatusUpdateNotification): void {
+    const driverId = normalizeAcpDriverId(update.driverId)
+    const cache = this.ensureCache(driverId)
+    const previousState = cache.authStatus?.state
+    if (update.status.authMethods && update.status.authMethods.length > 0) {
+      cache.authMethods = update.status.authMethods
+    }
+    cache.authStatus = this.toHostEngineAuthStatus(driverId, update.status, cache.authMethods)
+    if (update.status.state === 'unauthenticated' && cache.status === 'ready') {
+      cache.status = 'auth_required'
+    } else if (
+      (update.status.state === 'authenticated' || update.status.state === 'not_required') &&
+      cache.status === 'auth_required'
+    ) {
+      cache.status = this.config.engines[driverId]?.enabled === true ? 'ready' : 'installed'
+    }
+    this.quotaRevision += 1
+    this.notifyDriverSessions(driverId)
+
+    if (update.status.state === 'authenticated' && previousState !== 'authenticated') {
+      const driver = this.getDriver(driverId)
+      if (driver && this.isDriverQuotaEligible(driverId) && this.canProbeQuota(driver)) {
+        void this.refreshDriverQuotaGuarded(driver, { mode: 'auto' }).catch(() => {})
+      }
+    }
+  }
+
+  private async refreshEngineAuthStatusLive(driver: AcpEngineDriver): Promise<HostEngineAuthStatus> {
+    const driverId = driver.id
+    const cache = this.ensureCache(driverId)
+    const commandOverride = this.config.engines[driverId]?.commandOverride
+    const preferredProtocolVersion = cache.capabilities?.protocolVersion
+    const env = await this.getRuntimeEnv()
+    try {
+      const result = await this.supervisor.getAuthStatus(driver, {
+        ...(commandOverride ? { commandOverride } : {}),
+        env,
+        ...(preferredProtocolVersion ? { preferredProtocolVersion } : {}),
+      })
+      if (result.authMethods && result.authMethods.length > 0) {
+        cache.authMethods = result.authMethods
+      }
+      const nextStatus = this.toHostEngineAuthStatus(driverId, result, cache.authMethods)
+      cache.authStatus = nextStatus
+      if (nextStatus.state === 'unauthenticated' && cache.status === 'ready') {
+        cache.status = 'auth_required'
+      } else if (
+        (nextStatus.state === 'authenticated' || nextStatus.state === 'not_required') &&
+        cache.status === 'auth_required'
+      ) {
+        cache.status = this.config.engines[driverId]?.enabled === true ? 'ready' : 'installed'
+      }
+      this.quotaRevision += 1
+      this.notifyDriverSessions(driverId)
+      return nextStatus
+    } catch (err) {
+      const errMessage = sanitizeSingleLineText(
+        err instanceof Error ? err.message : String(err),
+        400,
+      )
+      const fallback: HostEngineAuthStatus = {
+        engineId: `acp:${driverId}`,
+        supported: cache.capabilities?.supportsAuthStatus ?? false,
+        state: 'unknown',
+        accounts: [],
+        authMethods: toPublicAuthMethods(cache.authMethods),
+        checkedAtMs: this.now(),
+        ...(errMessage ? { errorMessage: errMessage } : {}),
+      }
+      cache.authStatus = fallback
+      return fallback
+    }
+  }
+
+  /**
+   * Read engine authentication status.
+   * - Never spawns subprocesses for disabled engines.
+   * - Returns cached status when `!opts.refresh` and cache is populated.
+   * - Queries `supervisor.getAuthStatus` when `opts.refresh` or uncached on an enabled engine.
+   */
+  async getEngineAuthStatus(
+    rawDriverId: string,
+    opts?: { readonly refresh?: boolean },
+  ): Promise<HostEngineAuthStatus> {
+    const driverId = normalizeAcpDriverId(rawDriverId)
+    const driver = this.getDriver(driverId)
+    if (!driver) {
+      throw new AcpServiceError(404, 'ENGINE_NOT_FOUND', `Unknown ACP engine: ${rawDriverId}`)
+    }
+    const enabled = this.config.engines[driverId]?.enabled === true
+    const cache = this.engineCache.get(driverId)
+
+    // Never spawn subprocesses for disabled engines.
+    if (!enabled) {
+      if (cache?.authStatus) return cache.authStatus
+      return {
+        engineId: `acp:${driverId}`,
+        supported: cache?.capabilities?.supportsAuthStatus ?? false,
+        state: 'unknown',
+        accounts: [],
+        authMethods: toPublicAuthMethods(cache?.authMethods),
+        checkedAtMs: this.now(),
+      }
+    }
+
+    if (!opts?.refresh && cache?.authStatus) {
+      return cache.authStatus
+    }
+
+    return this.refreshEngineAuthStatusLive(driver)
+  }
+
+  /**
+   * Initiate authentication for an ACP engine using either an agent-side method
+   * (`authenticate` / `auth/login`) or a host-controlled auth terminal (`type === 'terminal'`).
+   * Never spawns subprocesses for disabled engines.
+   */
+  async authenticateEngine(
+    rawDriverId: string,
+    methodId: string,
+  ): Promise<HostEngineAuthenticateResponse> {
+    const driverId = normalizeAcpDriverId(rawDriverId)
+    const driver = this.getDriver(driverId)
+    if (!driver) {
+      throw new AcpServiceError(404, 'ENGINE_NOT_FOUND', `Unknown ACP engine: ${rawDriverId}`)
+    }
+    const trimmedMethodId = typeof methodId === 'string' ? methodId.trim() : ''
+    if (!trimmedMethodId) {
+      throw new AcpServiceError(400, 'INVALID_REQUEST', 'Missing required field: methodId')
+    }
+
+    const enabled = this.config.engines[driverId]?.enabled === true
+    const existingCache = this.engineCache.get(driverId)
+    if (!enabled && existingCache?.status !== 'auth_required') {
+      throw new AcpServiceError(
+        409,
+        'ENGINE_DISABLED',
+        `ACP engine "${driverId}" is disabled; enable it before authenticating`,
+      )
+    }
+
+    const cache = this.ensureCache(driverId)
+    const commandOverride = this.config.engines[driverId]?.commandOverride
+    const env = await this.getRuntimeEnv()
+
+    if ((!cache.authMethods || cache.authMethods.length === 0) && enabled) {
+      try {
+        const probed = await this.probeClient(driver, commandOverride, env)
+        cache.capabilities = probed.capabilities
+        if (probed.authMethods.length > 0) {
+          cache.authMethods = probed.authMethods
+        }
+      } catch {
+        // Fall through to check auth/status or return clear method-not-found error.
+      }
+      if (!cache.authMethods || cache.authMethods.length === 0) {
+        await this.refreshEngineAuthStatusLive(driver)
+      }
+    }
+
+    const method = cache.authMethods?.find((m) => m.id === trimmedMethodId)
+    if (!method) {
+      throw new AcpServiceError(
+        404,
+        'AUTH_METHOD_NOT_FOUND',
+        `Unknown auth method "${trimmedMethodId}" for engine "${driverId}"`,
+      )
+    }
+
+    if (method.type?.trim().toLowerCase() === 'terminal') {
+      const resolvedCommand = commandOverride?.trim() || cache.commandPath || driver.command
+      let spec: ReturnType<typeof resolveTerminalAuthLaunchSpec>
+      try {
+        spec = resolveTerminalAuthLaunchSpec(resolvedCommand, driver.args, method)
+      } catch (err) {
+        throw new AcpServiceError(
+          400,
+          'INVALID_REQUEST',
+          err instanceof Error ? err.message : String(err),
+        )
+      }
+
+      const terminalSession = this.authTerminalManager.start(`acp:${driverId}`, spec, {
+        baseEnv: env,
+        onLoginSuccess: async () => {
+          const refreshed = await this.refreshEngineAuthStatusLive(driver)
+          if (this.canProbeQuota(driver)) {
+            await this.refreshDriverQuotaGuarded(driver, {
+              mode: 'auto',
+              force: true,
+            }).catch(() => {})
+          }
+          return refreshed
+        },
+      })
+
+      return {
+        ok: true,
+        supported: true,
+        mode: 'terminal',
+        terminalSession,
+      }
+    }
+
+    const preferredProtocolVersion = cache.capabilities?.protocolVersion
+    const result = await this.supervisor.authenticate(driver, method.id, {
+      ...(commandOverride ? { commandOverride } : {}),
+      env,
+      ...(preferredProtocolVersion ? { preferredProtocolVersion } : {}),
+    })
+
+    let safeVerificationUrl: string | undefined
+    if (result.verificationUrl) {
+      const check = sanitizeExternalElicitationUrl(result.verificationUrl)
+      if (check.safe && check.url) {
+        safeVerificationUrl = check.url
+      }
+    }
+
+    if (!result.supported) {
+      return {
+        ok: false,
+        supported: false,
+        mode: 'agent',
+        ...(result.message ? { message: result.message } : {}),
+      }
+    }
+
+    let finalStatus: HostEngineAuthStatus | undefined
+    if (result.status) {
+      if (result.status.authMethods && result.status.authMethods.length > 0) {
+        cache.authMethods = result.status.authMethods
+      }
+      finalStatus = this.toHostEngineAuthStatus(driverId, result.status, cache.authMethods)
+      cache.authStatus = finalStatus
+    } else if (result.ok) {
+      const refreshed = await this.refreshEngineAuthStatusLive(driver)
+      if (!refreshed.supported && refreshed.state === 'unknown') {
+        finalStatus = {
+          engineId: `acp:${driverId}`,
+          supported: false,
+          state: 'authenticated',
+          accounts: [],
+          authMethods: toPublicAuthMethods(cache.authMethods),
+          checkedAtMs: this.now(),
+        }
+        cache.authStatus = finalStatus
+      } else {
+        finalStatus = refreshed
+      }
+    }
+
+    if (
+      finalStatus?.state === 'authenticated' ||
+      finalStatus?.state === 'not_required'
+    ) {
+      if (cache.status === 'auth_required') {
+        cache.status = enabled ? 'ready' : 'installed'
+      }
+      this.quotaRevision += 1
+      this.notifyDriverSessions(driverId)
+      if (this.canProbeQuota(driver)) {
+        void this.refreshDriverQuotaGuarded(driver, { mode: 'auto' }).catch(() => {})
+      }
+    }
+
+    return {
+      ok: result.ok,
+      supported: result.supported,
+      mode: 'agent',
+      ...(finalStatus ? { status: finalStatus } : {}),
+      ...(safeVerificationUrl ? { verificationUrl: safeVerificationUrl } : {}),
+      ...(result.message ? { message: result.message } : {}),
+    }
+  }
+
+  /**
+   * Log out an ACP engine via `logout` / `auth/logout`.
+   * Rejects with `409 ENGINE_BUSY` if any session for this engine is actively running
+   * or awaiting user approval/elicitation. Never spawns subprocesses for disabled engines.
+   */
+  async logoutEngine(rawDriverId: string): Promise<HostEngineLogoutResponse> {
+    const driverId = normalizeAcpDriverId(rawDriverId)
+    const driver = this.getDriver(driverId)
+    if (!driver) {
+      throw new AcpServiceError(404, 'ENGINE_NOT_FOUND', `Unknown ACP engine: ${rawDriverId}`)
+    }
+
+    for (const tracked of this.trackedSessions.values()) {
+      if (tracked.driverId !== driverId || tracked.archived) continue
+      const liveSession = this.supervisor.getSession(tracked.sessionId)
+      if (
+        tracked.activePrompts > 0 ||
+        tracked.state === 'running' ||
+        tracked.state === 'waiting_permission' ||
+        tracked.state === 'waiting_elicitation' ||
+        liveSession?.running === true
+      ) {
+        throw new AcpServiceError(
+          409,
+          'ENGINE_BUSY',
+          `Cannot log out engine "${driverId}" while session "${tracked.sessionId}" is active`,
+        )
+      }
+    }
+
+    const enabled = this.config.engines[driverId]?.enabled === true
+    const existingCache = this.engineCache.get(driverId)
+    if (!enabled && existingCache?.status !== 'auth_required') {
+      throw new AcpServiceError(
+        409,
+        'ENGINE_DISABLED',
+        `ACP engine "${driverId}" is disabled`,
+      )
+    }
+
+    const cache = this.ensureCache(driverId)
+    const commandOverride = this.config.engines[driverId]?.commandOverride
+    const preferredProtocolVersion = cache.capabilities?.protocolVersion
+    const env = await this.getRuntimeEnv()
+    const result = await this.supervisor.logout(driver, {
+      ...(commandOverride ? { commandOverride } : {}),
+      env,
+      ...(preferredProtocolVersion ? { preferredProtocolVersion } : {}),
+    })
+
+    if (!result.supported) {
+      return {
+        ok: false,
+        supported: false,
+        ...(cache.authStatus ? { status: cache.authStatus } : {}),
+        message: 'Engine does not support logout',
+      }
+    }
+
+    if (!result.ok) {
+      return {
+        ok: false,
+        supported: true,
+        ...(cache.authStatus ? { status: cache.authStatus } : {}),
+        message: 'Logout failed',
+      }
+    }
+
+    this.authTerminalManager.cancelForEngine(`acp:${driverId}`)
+    const nextStatus: HostEngineAuthStatus = {
+      engineId: `acp:${driverId}`,
+      supported: cache.capabilities?.supportsAuthStatus ?? true,
+      state: 'unauthenticated',
+      accounts: [],
+      authMethods: toPublicAuthMethods(cache.authMethods),
+      checkedAtMs: this.now(),
+    }
+    cache.authStatus = nextStatus
+    cache.quota = undefined
+    cache.quotaFetchedAtMs = undefined
+    cache.quotaStatus = undefined
+    cache.quotaErrorCode = undefined
+    cache.quotaErrorMessage = undefined
+    cache.quotaSource = undefined
+    cache.tier = undefined
+    this.lastQuotaProbeAt.delete(driverId)
+    if (cache.status === 'ready') {
+      cache.status = 'auth_required'
+    }
+    this.quotaRevision += 1
+    this.notifyDriverSessions(driverId)
+
+    return {
+      ok: true,
+      supported: true,
+      status: nextStatus,
+    }
+  }
+
+  hasAuthTerminalSession(loginSessionId: string): boolean {
+    return this.authTerminalManager.hasSession(loginSessionId)
+  }
+
+  pollAuthTerminal(loginSessionId: string, afterSeq?: number): Promise<HostAuthTerminalResponse> {
+    return this.authTerminalManager.poll(loginSessionId, afterSeq)
+  }
+
+  writeAuthTerminal(loginSessionId: string, input: string): HostAuthTerminalResponse {
+    return this.authTerminalManager.write(loginSessionId, input)
+  }
+
+  cancelAuthTerminal(loginSessionId: string): HostAuthTerminalResponse {
+    return this.authTerminalManager.cancel(loginSessionId)
   }
 
   hasEnabledEngines(): boolean {
@@ -3711,6 +4257,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.agyParentSyncInFlight.clear()
     this.agyChildHydration.clear()
     this.agyChildHydrateInFlight.clear()
+    this.authTerminalManager.dispose()
     await this.supervisor.dispose()
   }
 
@@ -5268,7 +5815,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             supportsAudioPrompt: cache.capabilities.supportsAudioPrompt,
           }
         : {}),
-      ...(cache?.authMethods ? { authMethods: cache.authMethods } : {}),
+      ...(cache?.authMethods ? { authMethods: toPublicAuthMethods(cache.authMethods) } : {}),
+      ...(cache?.authStatus ? { authStatus: cache.authStatus } : {}),
       ...(cache?.models ? { models: cache.models } : {}),
       ...(cache?.defaultConfigOptions ? { defaultConfigOptions: cache.defaultConfigOptions } : {}),
       ...(cache?.tier ? { tier: cache.tier } : {}),
@@ -5289,6 +5837,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
   private toSessionSummary(tracked: TrackedSession): AcpSessionSummary {
     const subagentChildren = this.buildSubagentChildrenSummary(tracked)
+    const capabilities = tracked.capabilities ?? this.engineCache.get(tracked.driverId)?.capabilities
     return {
       sessionId: tracked.sessionId,
       driverId: tracked.driverId,
@@ -5316,6 +5865,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.lastTelemetry ? { lastTelemetry: tracked.lastTelemetry } : {}),
       pendingPermissions: [...tracked.pendingPermissions.values()].map((p) => p.view),
       pendingElicitations: [...tracked.pendingElicitations.values()].map((p) => p.view),
+      ...(capabilities ? { capabilities } : {}),
       lastSeq: tracked.nextSeq - 1,
       ...(tracked.origin ? { origin: tracked.origin } : {}),
       ...(tracked.parentSessionId ? { parentSessionId: tracked.parentSessionId } : {}),

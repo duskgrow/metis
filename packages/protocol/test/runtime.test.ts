@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   DEFAULT_HOST_RUNTIME_CAPABILITIES,
+  HOST_AUTH_TERMINAL_STATES,
+  HOST_ENGINE_AUTH_STATES,
   HOST_ENGINE_PROTOCOLS,
   HOST_PERMISSION_DECISIONS,
   HOST_PERMISSION_MODES,
@@ -20,6 +22,8 @@ import {
   QUOTA_POOL_STATES,
   QUOTA_SNAPSHOT_STATUSES,
   QUOTA_SOURCE_KINDS,
+  parseHostAuthTerminalState,
+  parseHostEngineAuthState,
   parseHostEngineProtocol,
   parseHostPermissionDecision,
   parseHostPermissionMode,
@@ -39,7 +43,22 @@ import {
   parseQuotaSourceKind,
   parseSlashCommandLine,
   sanitizeExternalElicitationUrl,
+  type HostAuthTerminalCancelRequest,
+  type HostAuthTerminalPollQuery,
+  type HostAuthTerminalResponse,
+  type HostAuthTerminalSnapshot,
+  type HostAuthTerminalWriteRequest,
   type HostCreateSessionRequest,
+  type HostEngineAuthAccount,
+  type HostEngineAuthMethod,
+  type HostEngineAuthStatus,
+  type HostEngineAuthStatusQuery,
+  type HostEngineAuthStatusResponse,
+  type HostEngineAuthenticateRequest,
+  type HostEngineAuthenticateResponse,
+  type HostEngineCapabilities,
+  type HostEngineLogoutRequest,
+  type HostEngineLogoutResponse,
   type HostPendingPermissionSummary,
   type HostPendingQuestion,
   type HostQuotaRefreshRequest,
@@ -47,6 +66,7 @@ import {
   type HostRespondPermissionRequest,
   type HostRespondPermissionResponse,
   type HostRuntimeCapabilities,
+  type HostRuntimeEngineDescriptor,
   type HostSessionAttachmentRequest,
   type HostSessionAttachmentResponse,
   type HostSessionConfigOption,
@@ -74,9 +94,14 @@ import {
 describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
   it('exposes the canonical permission mode list and route constants', () => {
     assert.deepEqual(HOST_PERMISSION_MODES, ['plan', 'default', 'auto-edit', 'full-access'])
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 20)
     assert.deepEqual(METIS_RUNTIME_ROUTES, {
       engines: '/api/metis/runtime/engines',
       quotas: '/api/metis/runtime/quotas',
+      engineAuthStatus: '/api/metis/runtime/auth/status',
+      engineAuthenticate: '/api/metis/runtime/auth/login',
+      engineLogout: '/api/metis/runtime/auth/logout',
+      engineAuthTerminal: '/api/metis/runtime/auth/terminal',
       commands: '/api/metis/commands',
       commandExecute: '/api/metis/commands/execute',
       sessions: '/api/metis/sessions',
@@ -828,6 +853,146 @@ describe('Phase 2 & 3 runtime constants, parsers, and contracts', () => {
     assert.equal(cfgRes.configOptions?.length, 1)
     assert.equal(mutRes.affectedSessionIds?.length, 2)
     assert.equal(subagentEvent.kind, 'subagent')
+  })
+
+  it('validates M4 engine capabilities, unified engine auth, and auth terminal contracts', () => {
+    assert.deepEqual(HOST_ENGINE_AUTH_STATES, [
+      'authenticated',
+      'unauthenticated',
+      'not_required',
+      'unknown',
+      'other',
+    ])
+    assert.equal(parseHostEngineAuthState('authenticated'), 'authenticated')
+    assert.equal(parseHostEngineAuthState('  UNAUTHENTICATED '), 'unauthenticated')
+    assert.equal(parseHostEngineAuthState('Not_Required'), 'not_required')
+    assert.equal(parseHostEngineAuthState('unknown'), 'unknown')
+    assert.equal(parseHostEngineAuthState('OTHER'), 'other')
+    assert.equal(parseHostEngineAuthState('expired'), undefined)
+    assert.equal(parseHostEngineAuthState(null), undefined)
+
+    assert.deepEqual(HOST_AUTH_TERMINAL_STATES, ['running', 'exited', 'cancelled', 'failed'])
+    assert.equal(parseHostAuthTerminalState('running'), 'running')
+    assert.equal(parseHostAuthTerminalState('  EXITED '), 'exited')
+    assert.equal(parseHostAuthTerminalState('Cancelled'), 'cancelled')
+    assert.equal(parseHostAuthTerminalState('FAILED'), 'failed')
+    assert.equal(parseHostAuthTerminalState('pending'), undefined)
+    assert.equal(parseHostAuthTerminalState(42), undefined)
+
+    const engineCaps: HostEngineCapabilities = {
+      supportsFork: true,
+      supportsRewind: true,
+      supportsCursorFork: true,
+      rewindsFiles: true,
+      supportsAuthStatus: true,
+      supportsLogout: true,
+      supportsSessionOptions: true,
+      supportsAdditionalDirectories: true,
+      supportsStdioMcp: true,
+      supportsHttpMcp: false,
+    }
+    const runtimeCaps: HostRuntimeCapabilities = {
+      ...DEFAULT_HOST_RUNTIME_CAPABILITIES,
+      ...engineCaps,
+      supportsFork: true,
+    }
+
+    const authMethod: HostEngineAuthMethod = {
+      id: 'oauth-browser',
+      name: 'Sign in with Browser',
+      description: 'Opens OAuth consent flow',
+      type: 'agent',
+      args: ['login', '--oauth'],
+    }
+    const authAccount: HostEngineAuthAccount = {
+      id: 'acct-1',
+      label: 'Primary Account',
+      email: 'dev@example.com',
+      plan: 'Pro',
+      active: true,
+    }
+    const authStatus: HostEngineAuthStatus = {
+      engineId: 'acp:codex',
+      supported: true,
+      state: 'authenticated',
+      accounts: [authAccount],
+      authMethods: [authMethod],
+      checkedAtMs: 1700000000000,
+    }
+    const descriptor: HostRuntimeEngineDescriptor = {
+      engineId: 'acp:codex',
+      displayName: 'Codex ACP',
+      protocol: 'acp',
+      available: true,
+      capabilities: runtimeCaps,
+      authStatus,
+    }
+    const sessionSummary: HostSessionSummary = {
+      sessionId: 'acp-codex-1',
+      engineId: 'acp:codex',
+      protocol: 'acp',
+      cwd: '/repo',
+      state: 'idle',
+      archived: false,
+      capabilities: runtimeCaps,
+    }
+
+    const terminalSnapshot: HostAuthTerminalSnapshot = {
+      loginSessionId: 'login-1',
+      engineId: 'acp:codex',
+      methodId: 'cli-terminal',
+      state: 'running',
+      output: 'Open https://auth.example.com/device\n',
+      outputSeq: 2,
+      truncated: false,
+      exitCode: null,
+      startedAtMs: 1700000001000,
+      updatedAtMs: 1700000002000,
+    }
+
+    const statusQuery: HostEngineAuthStatusQuery = { engineId: 'acp:codex', refresh: true }
+    const statusRes: HostEngineAuthStatusResponse = { status: authStatus }
+    const authReq: HostEngineAuthenticateRequest = {
+      engineId: 'acp:codex',
+      methodId: 'cli-terminal',
+    }
+    const authRes: HostEngineAuthenticateResponse = {
+      ok: true,
+      supported: true,
+      mode: 'terminal',
+      status: authStatus,
+      verificationUrl: 'https://auth.example.com/device',
+      terminalSession: terminalSnapshot,
+    }
+    const logoutReq: HostEngineLogoutRequest = { engineId: 'acp:codex' }
+    const logoutRes: HostEngineLogoutResponse = {
+      ok: true,
+      supported: true,
+      status: { ...authStatus, state: 'unauthenticated', accounts: [] },
+      message: 'Signed out',
+    }
+    const pollQuery: HostAuthTerminalPollQuery = { loginSessionId: 'login-1', afterSeq: 2 }
+    const writeReq: HostAuthTerminalWriteRequest = { loginSessionId: 'login-1', input: 'y\n' }
+    const cancelReq: HostAuthTerminalCancelRequest = { loginSessionId: 'login-1' }
+    const termRes: HostAuthTerminalResponse = {
+      terminalSession: terminalSnapshot,
+      authStatus,
+    }
+
+    assert.equal(descriptor.capabilities.supportsRewind, true)
+    assert.equal(descriptor.capabilities.supportsAuthStatus, true)
+    assert.equal(descriptor.authStatus?.state, 'authenticated')
+    assert.equal(sessionSummary.capabilities.rewindsFiles, true)
+    assert.equal(statusQuery.refresh, true)
+    assert.equal(statusRes.status.accounts[0]?.email, 'dev@example.com')
+    assert.equal(authReq.methodId, 'cli-terminal')
+    assert.equal(authRes.terminalSession?.outputSeq, 2)
+    assert.equal(logoutReq.engineId, 'acp:codex')
+    assert.equal(logoutRes.status?.state, 'unauthenticated')
+    assert.equal(pollQuery.afterSeq, 2)
+    assert.equal(writeReq.input, 'y\n')
+    assert.equal(cancelReq.loginSessionId, 'login-1')
+    assert.equal(termRes.authStatus?.engineId, 'acp:codex')
   })
 })
 

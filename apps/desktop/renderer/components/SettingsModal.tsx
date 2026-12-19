@@ -49,6 +49,8 @@ export interface SettingsModalProps {
   initialTab?: SettingsTab;
   initialProvider?: string;
   initialNodeId?: string;
+  initialFocusEngineId?: string | null;
+  onFocusEngineHandled?: () => void;
 }
 
 const NAV_ITEMS: Array<{ id: SettingsTab; label: string }> = [
@@ -109,6 +111,8 @@ export function SettingsModal({
   initialTab,
   initialProvider,
   initialNodeId,
+  initialFocusEngineId,
+  onFocusEngineHandled,
 }: SettingsModalProps) {
   const { bridge } = useMetisBridge();
   const [tab, setTab] = useState<SettingsTab>(() => initialTab ?? "models");
@@ -167,6 +171,16 @@ export function SettingsModal({
     }
     prevInitialTabRef.current = initialTab;
   }, [initialTab]);
+  useEffect(() => {
+    if (initialNodeId) {
+      setNodeId(initialNodeId);
+    }
+  }, [initialNodeId]);
+  useEffect(() => {
+    if (initialFocusEngineId) {
+      setTab("models");
+    }
+  }, [initialFocusEngineId]);
   useEffect(() => {
     setConfirmRemoveId(null);
     setConfirmRemoveDirectKey(null);
@@ -375,6 +389,8 @@ export function SettingsModal({
                 nodeId={effectiveNodeId}
                 onChangeNodeId={setNodeId}
                 initialProvider={initialProvider}
+                focusEngineId={initialFocusEngineId}
+                onFocusEngineHandled={onFocusEngineHandled}
               />
             )}
             {tab === "appearance" && (

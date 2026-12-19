@@ -5034,3 +5034,355 @@ test("NodeStreamManager.handleConnectionRestored retries failed session follow a
     manager.dispose();
   }
 });
+
+test("dispatches unified runtime auth & auth-terminal RPCs, handles older remote 404 fallback, and surfaces 409 ENGINE_BUSY", async () => {
+  const calls: Array<{ path: string; method: string; body?: unknown }> = [];
+  let mode: "ok" | "legacy404" | "busyLogout" | "disabledLogout" = "ok";
+
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path, init) => {
+        const method = init?.method ?? "GET";
+        const body =
+          typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        calls.push({ path, method, body });
+
+        if (mode === "legacy404") {
+          throw new Error("HTTP 404 Not Found");
+        }
+
+        if (path.startsWith("/api/metis/runtime/auth/status")) {
+          return {
+            status: {
+              engineId: "agy",
+              supported: true,
+              state: "authenticated",
+              accounts: [
+                {
+                  id: "acc-1",
+                  label: "Alice",
+                  email: "alice@example.com",
+                  plan: "Pro",
+                  active: true,
+                },
+              ],
+              authMethods: [
+                {
+                  id: "google-terminal",
+                  name: "Google CLI 登录",
+                  type: "terminal",
+                  args: ["acp", "--login"],
+                },
+              ],
+              checkedAtMs: 1_700_000_000_000,
+            },
+          };
+        }
+
+        if (path === "/api/metis/runtime/auth/login" && method === "POST") {
+          return {
+            ok: true,
+            supported: true,
+            mode: "terminal",
+            terminalSession: {
+              loginSessionId: "login-1",
+              engineId: "agy",
+              methodId: "google-terminal",
+              state: "running",
+              output: "Open https://accounts.google.com/o/oauth2\n",
+              outputSeq: 1,
+              startedAtMs: 1_700_000_000_000,
+              updatedAtMs: 1_700_000_000_100,
+            },
+          };
+        }
+
+        if (path === "/api/metis/runtime/auth/logout" && method === "POST") {
+          if (mode === "busyLogout") {
+            throw new Error(
+              'HTTP 409 Conflict: {"ok":false,"code":"ENGINE_BUSY","error":"Active sessions running"}',
+            );
+          }
+          if (mode === "disabledLogout") {
+            throw new Error(
+              'HTTP 409 Conflict: {"ok":false,"code":"ENGINE_DISABLED","error":"ACP engine agy is disabled"}',
+            );
+          }
+          return {
+            ok: true,
+            supported: true,
+            status: {
+              engineId: "agy",
+              supported: true,
+              state: "unauthenticated",
+              accounts: [],
+              authMethods: [],
+              checkedAtMs: 1_700_000_000_500,
+            },
+          };
+        }
+
+        if (
+          path.startsWith("/api/metis/runtime/auth/terminal") &&
+          method === "GET"
+        ) {
+          return {
+            terminalSession: {
+              loginSessionId: "login-1",
+              engineId: "agy",
+              methodId: "google-terminal",
+              state: "exited",
+              output: "Login complete!\n",
+              outputSeq: 2,
+              exitCode: 0,
+              startedAtMs: 1_700_000_000_000,
+              updatedAtMs: 1_700_000_000_300,
+            },
+            authStatus: {
+              engineId: "agy",
+              supported: true,
+              state: "authenticated",
+              accounts: [{ label: "alice@example.com", active: true }],
+              authMethods: [],
+              checkedAtMs: 1_700_000_000_300,
+            },
+          };
+        }
+
+        if (path === "/api/metis/runtime/auth/terminal" && method === "POST") {
+          return {
+            terminalSession: {
+              loginSessionId: "login-1",
+              engineId: "agy",
+              methodId: "google-terminal",
+              state: "running",
+              output: "",
+              outputSeq: 2,
+              startedAtMs: 1_700_000_000_000,
+              updatedAtMs: 1_700_000_000_200,
+            },
+          };
+        }
+
+        if (
+          path.startsWith("/api/metis/runtime/auth/terminal") &&
+          method === "DELETE"
+        ) {
+          return {
+            terminalSession: {
+              loginSessionId: "login-1",
+              engineId: "agy",
+              methodId: "google-terminal",
+              state: "cancelled",
+              output: "",
+              outputSeq: 2,
+              startedAtMs: 1_700_000_000_000,
+              updatedAtMs: 1_700_000_000_400,
+            },
+          };
+        }
+
+        throw new Error(`Unexpected path: ${method} ${path}`);
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-auth-1",
+  });
+
+  try {
+    // 1. Happy path across all 6 routes
+    const statusRes = await adapter.call<{
+      status: { engineId: string; state: string; supported: boolean };
+    }>("local-private", "runtime:engineAuthStatus", {
+      nodeId: "local-private",
+      engineId: "agy",
+      refresh: true,
+    });
+    assert.equal(statusRes.ok, true);
+    if (statusRes.ok) {
+      assert.equal(statusRes.data.status.state, "authenticated");
+      assert.equal(statusRes.data.status.supported, true);
+    }
+
+    const authRes = await adapter.call<{
+      ok: boolean;
+      mode: string;
+      terminalSession?: { loginSessionId: string; outputSeq: number };
+    }>("local-private", "runtime:engineAuthenticate", {
+      nodeId: "local-private",
+      engineId: "agy",
+      methodId: "google-terminal",
+    });
+    assert.equal(authRes.ok, true);
+    if (authRes.ok) {
+      assert.equal(authRes.data.mode, "terminal");
+      assert.equal(authRes.data.terminalSession?.loginSessionId, "login-1");
+    }
+
+    const pollRes = await adapter.call<{
+      terminalSession: { state: string; exitCode?: number | null };
+      authStatus?: { state: string };
+    }>("local-private", "runtime:authTerminalPoll", {
+      nodeId: "local-private",
+      loginSessionId: "login-1",
+      afterSeq: 1,
+    });
+    assert.equal(pollRes.ok, true);
+    if (pollRes.ok) {
+      assert.equal(pollRes.data.terminalSession.state, "exited");
+      assert.equal(pollRes.data.terminalSession.exitCode, 0);
+      assert.equal(pollRes.data.authStatus?.state, "authenticated");
+    }
+
+    const writeRes = await adapter.call<{
+      terminalSession: { loginSessionId: string };
+    }>("local-private", "runtime:authTerminalWrite", {
+      nodeId: "local-private",
+      loginSessionId: "login-1",
+      input: "code-123\n",
+    });
+    assert.equal(writeRes.ok, true);
+
+    const cancelRes = await adapter.call<{
+      terminalSession: { state: string };
+    }>("local-private", "runtime:authTerminalCancel", {
+      nodeId: "local-private",
+      loginSessionId: "login-1",
+    });
+    assert.equal(cancelRes.ok, true);
+    if (cancelRes.ok) {
+      assert.equal(cancelRes.data.terminalSession.state, "cancelled");
+    }
+
+    const logoutRes = await adapter.call<{
+      ok: boolean;
+      supported: boolean;
+      status?: { state: string };
+    }>("local-private", "runtime:engineLogout", {
+      nodeId: "local-private",
+      engineId: "agy",
+    });
+    assert.equal(logoutRes.ok, true);
+    if (logoutRes.ok) {
+      assert.equal(logoutRes.data.ok, true);
+      assert.equal(logoutRes.data.status?.state, "unauthenticated");
+    }
+
+    // 2. 409 ENGINE_BUSY surfaces clear Chinese error message, while 409 ENGINE_DISABLED keeps its own code
+    mode = "busyLogout";
+    const busyRes = await adapter.call("local-private", "runtime:engineLogout", {
+      nodeId: "local-private",
+      engineId: "agy",
+    });
+    assert.deepEqual(busyRes, {
+      ok: false,
+      code: "ENGINE_BUSY",
+      error: "该引擎有正在运行的会话，请先停止会话后再退出登录",
+    });
+
+    mode = "disabledLogout";
+    const disabledRes = await adapter.call(
+      "local-private",
+      "runtime:engineLogout",
+      {
+        nodeId: "local-private",
+        engineId: "agy",
+      },
+    );
+    assert.equal(disabledRes.ok, false);
+    if (!disabledRes.ok) {
+      assert.equal(disabledRes.code, "ENGINE_DISABLED");
+      assert.match(disabledRes.error, /disabled/i);
+    }
+
+    // 3. Older remote agent-server 404 returns graceful { supported: false, ... } without throwing
+    mode = "legacy404";
+    const legacyStatus = await adapter.call<{
+      supported?: boolean;
+      status: { supported: boolean; state: string };
+    }>("local-private", "runtime:engineAuthStatus", {
+      nodeId: "local-private",
+      engineId: "agy",
+    });
+    assert.equal(legacyStatus.ok, true);
+    if (legacyStatus.ok) {
+      assert.equal(legacyStatus.data.supported, false);
+      assert.equal(legacyStatus.data.status.supported, false);
+      assert.equal(legacyStatus.data.status.state, "unknown");
+    }
+
+    const legacyAuth = await adapter.call<{ ok: boolean; supported: boolean }>(
+      "local-private",
+      "runtime:engineAuthenticate",
+      { nodeId: "local-private", engineId: "agy", methodId: "google-terminal" },
+    );
+    assert.equal(legacyAuth.ok, true);
+    if (legacyAuth.ok) {
+      assert.equal(legacyAuth.data.ok, false);
+      assert.equal(legacyAuth.data.supported, false);
+    }
+
+    const legacyLogout = await adapter.call<{
+      ok: boolean;
+      supported: boolean;
+    }>("local-private", "runtime:engineLogout", {
+      nodeId: "local-private",
+      engineId: "agy",
+    });
+    assert.equal(legacyLogout.ok, true);
+    if (legacyLogout.ok) {
+      assert.equal(legacyLogout.data.ok, false);
+      assert.equal(legacyLogout.data.supported, false);
+    }
+
+    const legacyPoll = await adapter.call<{
+      supported?: boolean;
+      terminalSession: { state: string };
+    }>("local-private", "runtime:authTerminalPoll", {
+      nodeId: "local-private",
+      loginSessionId: "login-1",
+    });
+    assert.equal(legacyPoll.ok, true);
+    if (legacyPoll.ok) {
+      assert.equal(legacyPoll.data.supported, false);
+      assert.equal(legacyPoll.data.terminalSession.state, "failed");
+    }
+
+    const legacyWrite = await adapter.call<{
+      supported?: boolean;
+      terminalSession: { state: string };
+    }>("local-private", "runtime:authTerminalWrite", {
+      nodeId: "local-private",
+      loginSessionId: "login-1",
+      input: "\n",
+    });
+    assert.equal(legacyWrite.ok, true);
+    if (legacyWrite.ok) {
+      assert.equal(legacyWrite.data.supported, false);
+    }
+
+    const legacyCancel = await adapter.call<{
+      supported?: boolean;
+      terminalSession: { state: string };
+    }>("local-private", "runtime:authTerminalCancel", {
+      nodeId: "local-private",
+      loginSessionId: "login-1",
+    });
+    assert.equal(legacyCancel.ok, true);
+    if (legacyCancel.ok) {
+      assert.equal(legacyCancel.data.supported, false);
+      assert.equal(legacyCancel.data.terminalSession.state, "cancelled");
+    }
+
+    assert.ok(calls.some((c) => c.path.includes("refresh=1")));
+    assert.ok(calls.some((c) => c.path.includes("afterSeq=1")));
+  } finally {
+    await adapter.dispose();
+  }
+});

@@ -62,6 +62,12 @@ const CHANNELS: MetisIpcChannels = {
     runtimeEngines: "metis:runtime:engines",
     runtimeQuotas: "metis:runtime:quotas",
     runtimeQuotaRefresh: "metis:runtime:quotaRefresh",
+    runtimeEngineAuthStatus: "metis:runtime:engineAuthStatus",
+    runtimeEngineAuthenticate: "metis:runtime:engineAuthenticate",
+    runtimeEngineLogout: "metis:runtime:engineLogout",
+    runtimeAuthTerminalPoll: "metis:runtime:authTerminalPoll",
+    runtimeAuthTerminalWrite: "metis:runtime:authTerminalWrite",
+    runtimeAuthTerminalCancel: "metis:runtime:authTerminalCancel",
     runtimeSessions: "metis:runtime:sessions",
     runtimeSessionEvents: "metis:runtime:sessionEvents",
     runtimeSessionConfig: "metis:runtime:sessionConfig",
@@ -231,6 +237,15 @@ const api: MetisDesktopBridge = {
         engines: (req) => call(CHANNELS.runtimeEngines, req),
         quotas: (req) => call(CHANNELS.runtimeQuotas, req),
         quotaRefresh: (req) => call(CHANNELS.runtimeQuotaRefresh, req),
+        engineAuthStatus: (req) => call(CHANNELS.runtimeEngineAuthStatus, req),
+        engineAuthenticate: (req) =>
+            call(CHANNELS.runtimeEngineAuthenticate, req),
+        engineLogout: (req) => call(CHANNELS.runtimeEngineLogout, req),
+        authTerminalPoll: (req) => call(CHANNELS.runtimeAuthTerminalPoll, req),
+        authTerminalWrite: (req) =>
+            call(CHANNELS.runtimeAuthTerminalWrite, req),
+        authTerminalCancel: (req) =>
+            call(CHANNELS.runtimeAuthTerminalCancel, req),
         sessions: (req) => call(CHANNELS.runtimeSessions, req),
         sessionEvents: (req) => call(CHANNELS.runtimeSessionEvents, req),
         sessionConfig: (req) => call(CHANNELS.runtimeSessionConfig, req),

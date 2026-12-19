@@ -49,9 +49,17 @@ test('apply registers every ACP and Metis host runtime route with the fetch rout
         `missing fetch route registration for ${path}`,
       )
     }
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 16)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 20)
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engines), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.quotas), ['GET', 'POST'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engineAuthStatus), ['GET'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engineAuthenticate), ['POST'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engineLogout), ['POST'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engineAuthTerminal), [
+      'GET',
+      'POST',
+      'DELETE',
+    ])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.commands), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.commandExecute), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessions), ['GET', 'POST'])

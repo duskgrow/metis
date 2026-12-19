@@ -30,6 +30,8 @@ export interface ModelSettingsTabProps {
   nodeId: string;
   onChangeNodeId: (nodeId: string) => void;
   initialProvider?: string;
+  focusEngineId?: string | null;
+  onFocusEngineHandled?: () => void;
 }
 
 const OFFICIAL_META: ReadonlyArray<{ keys: readonly string[]; label: string }> =
@@ -326,6 +328,8 @@ export function ModelSettingsTab({
   nodeId,
   onChangeNodeId,
   initialProvider,
+  focusEngineId,
+  onFocusEngineHandled,
 }: ModelSettingsTabProps) {
   const { bridge } = useMetisBridge();
   const providers = useMemo(
@@ -658,6 +662,8 @@ export function ModelSettingsTab({
       <ExternalEnginesSection
         nodeId={nodeId}
         onOpenGoogleApiKey={() => setExpandedKey("google")}
+        focusEngineId={focusEngineId}
+        onFocusEngineHandled={onFocusEngineHandled}
       />
     </>
   );

@@ -4,6 +4,8 @@ import type {
   ExternalEngineInfo,
   HostElicitationFieldSchema,
   HostElicitationFormSchema,
+  HostEngineAuthMethod,
+  HostEngineAuthStatus,
   HostHydrationState,
   HostNode,
   HostSessionConfigOption,
@@ -186,11 +188,35 @@ function cloneProviderQuotaSnapshot(
   };
 }
 
+function cloneAuthMethod(method: HostEngineAuthMethod): HostEngineAuthMethod {
+  return {
+    ...method,
+    ...(method.args ? { args: [...method.args] } : {}),
+  };
+}
+
+function cloneEngineAuthStatus(
+  authStatus: HostEngineAuthStatus,
+): HostEngineAuthStatus {
+  return {
+    ...authStatus,
+    accounts: authStatus.accounts.map((account) => ({ ...account })),
+    authMethods: authStatus.authMethods.map(cloneAuthMethod),
+  };
+}
+
 function cloneExternalEngineInfo(engine: ExternalEngineInfo): ExternalEngineInfo {
   return {
     ...engine,
     ...(engine.args ? { args: [...engine.args] } : {}),
     ...(engine.tier ? { tier: { ...engine.tier } } : {}),
+    ...(engine.capabilities ? { capabilities: { ...engine.capabilities } } : {}),
+    ...(engine.authMethods
+      ? { authMethods: engine.authMethods.map(cloneAuthMethod) }
+      : {}),
+    ...(engine.authStatus
+      ? { authStatus: cloneEngineAuthStatus(engine.authStatus) }
+      : {}),
     ...(engine.models
       ? {
           models: engine.models.map((m) => ({
@@ -286,6 +312,9 @@ function cloneSessionItem(session: SessionItem): SessionItem {
       : {}),
     ...(session.configOptions
       ? { configOptions: cloneConfigOptions(session.configOptions) }
+      : {}),
+    ...(session.capabilities
+      ? { capabilities: { ...session.capabilities } }
       : {}),
   };
 }

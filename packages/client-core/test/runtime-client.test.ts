@@ -1,13 +1,20 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  HOST_AUTH_TERMINAL_STATES,
+  HOST_ENGINE_AUTH_STATES,
   HOST_ENGINE_PROTOCOLS,
   HOST_PERMISSION_MODES,
   METIS_RUNTIME_ROUTES,
+  buildAuthTerminalCancelPath,
+  buildAuthTerminalPollPath,
+  buildEngineAuthStatusPath,
   buildSessionAttachmentPath,
   buildSessionEventsPath,
   buildSlashCommandsListPath,
   createMetisRuntimeClient,
+  parseHostAuthTerminalState,
+  parseHostEngineAuthState,
   parseHostEngineProtocol,
   parseHostPermissionDecision,
   parseHostPermissionMode,
@@ -36,8 +43,22 @@ function makeMockTransport(
 describe('client-core runtime re-exports', () => {
   it('re-exports protocol runtime constants and parsers', () => {
     assert.deepEqual(HOST_PERMISSION_MODES, ['plan', 'default', 'auto-edit', 'full-access'])
+    assert.deepEqual(HOST_ENGINE_AUTH_STATES, [
+      'authenticated',
+      'unauthenticated',
+      'not_required',
+      'unknown',
+      'other',
+    ])
+    assert.deepEqual(HOST_AUTH_TERMINAL_STATES, ['running', 'exited', 'cancelled', 'failed'])
     assert.equal(METIS_RUNTIME_ROUTES.commands, '/api/metis/commands')
+    assert.equal(METIS_RUNTIME_ROUTES.engineAuthStatus, '/api/metis/runtime/auth/status')
+    assert.equal(METIS_RUNTIME_ROUTES.engineAuthenticate, '/api/metis/runtime/auth/login')
+    assert.equal(METIS_RUNTIME_ROUTES.engineLogout, '/api/metis/runtime/auth/logout')
+    assert.equal(METIS_RUNTIME_ROUTES.engineAuthTerminal, '/api/metis/runtime/auth/terminal')
     assert.equal(parseHostPermissionMode('plan'), 'plan')
+    assert.equal(parseHostEngineAuthState('AUTHENTICATED'), 'authenticated')
+    assert.equal(parseHostAuthTerminalState('EXITED'), 'exited')
     assert.equal(parseSlashCommandLine('/plan test')?.name, 'plan')
   })
 })
@@ -1503,5 +1524,462 @@ describe('buildSessionEventsPath & getSessionEvents', () => {
       '/api/metis/sessions/events?sessionId=s-lp&sinceSeq=12&limit=50&waitMs=20000&includeMeta=0&metaVersion=v-prev',
     )
     assert.equal(calls[0]?.init?.signal, ac.signal)
+  })
+})
+
+describe('M4 unified engine auth, controlled auth terminal, and capabilities normalization', () => {
+  it('builds encoded engine auth and terminal paths and validates required IDs', () => {
+    assert.equal(
+      buildEngineAuthStatusPath({ engineId: 'acp:codex' }),
+      '/api/metis/runtime/auth/status?engineId=acp%3Acodex',
+    )
+    assert.equal(
+      buildEngineAuthStatusPath({ engineId: 'acp:codex', refresh: true }),
+      '/api/metis/runtime/auth/status?engineId=acp%3Acodex&refresh=1',
+    )
+    assert.equal(
+      buildEngineAuthStatusPath({ engineId: 'acp:codex', refresh: false }),
+      '/api/metis/runtime/auth/status?engineId=acp%3Acodex',
+    )
+    assert.throws(() => buildEngineAuthStatusPath({ engineId: '   ' }), /engineId/u)
+
+    assert.equal(
+      buildAuthTerminalPollPath({ loginSessionId: 'login/1 a' }),
+      '/api/metis/runtime/auth/terminal?loginSessionId=login%2F1+a',
+    )
+    assert.equal(
+      buildAuthTerminalPollPath({ loginSessionId: 'login-1', afterSeq: 7.9 }),
+      '/api/metis/runtime/auth/terminal?loginSessionId=login-1&afterSeq=7',
+    )
+    assert.equal(
+      buildAuthTerminalPollPath({ loginSessionId: 'login-1', afterSeq: 0 }),
+      '/api/metis/runtime/auth/terminal?loginSessionId=login-1&afterSeq=0',
+    )
+    assert.throws(() => buildAuthTerminalPollPath({ loginSessionId: '' }), /loginSessionId/u)
+
+    assert.equal(
+      buildAuthTerminalCancelPath({ loginSessionId: 'login/1 a' }),
+      '/api/metis/runtime/auth/terminal?loginSessionId=login%2F1+a',
+    )
+    assert.throws(() => buildAuthTerminalCancelPath({ loginSessionId: '  ' }), /loginSessionId/u)
+  })
+
+  it('supports getEngineAuthStatus, authenticateEngine, logoutEngine, and auth terminal lifecycle with URL sanitization', async () => {
+    let loginCallCount = 0
+    const { transport, calls } = makeMockTransport((path, init) => {
+      if (path.startsWith(METIS_RUNTIME_ROUTES.engineAuthStatus)) {
+        return {
+          status: {
+            engineId: 'acp:codex',
+            supported: true,
+            state: 'AUTHENTICATED',
+            accounts: [
+              {
+                id: 'acct-1',
+                label: 'Dev Account',
+                email: 'dev@example.com',
+                plan: 'Pro',
+                active: true,
+              },
+              { email: 'fallback@example.com' },
+              {},
+            ],
+            authMethods: [
+              {
+                id: 'oauth',
+                name: 'Browser OAuth',
+                description: 'Sign in in browser',
+                type: 'agent',
+                args: ['login', '--browser'],
+                env: { SECRET_TOKEN: 'must-never-leak' },
+              },
+              { id: '   ', name: 'invalid' },
+            ],
+            checkedAtMs: 1700000100000,
+          },
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.engineAuthenticate && init?.method === 'POST') {
+        loginCallCount += 1
+        if (loginCallCount === 1) {
+          return {
+            ok: true,
+            supported: true,
+            mode: 'agent',
+            verificationUrl: 'https://auth.example.com/device?code=ABCD',
+            message: 'Complete verification in browser',
+            status: {
+              engineId: 'acp:codex',
+              supported: true,
+              state: 'unauthenticated',
+              accounts: [],
+              authMethods: [{ id: 'oauth', name: 'Browser OAuth', type: 'agent' }],
+              checkedAtMs: 1700000101000,
+            },
+          }
+        }
+        if (loginCallCount === 2) {
+          return {
+            ok: true,
+            supported: true,
+            mode: 'agent',
+            verificationUrl: 'http://127.0.0.1:4123/oauth/callback',
+          }
+        }
+        if (loginCallCount === 3) {
+          return {
+            ok: true,
+            supported: true,
+            mode: 'agent',
+            verificationUrl: 'javascript:alert(1)',
+          }
+        }
+        if (loginCallCount === 4) {
+          return {
+            ok: true,
+            supported: true,
+            mode: 'agent',
+            verificationUrl: 'http://evil.example.com/phish',
+          }
+        }
+        if (loginCallCount === 5) {
+          return {
+            ok: true,
+            supported: true,
+            mode: 'terminal',
+            terminalSession: {
+              loginSessionId: 'login-term-1',
+              engineId: 'acp:codex',
+              methodId: 'cli-login',
+              state: 'RUNNING',
+              output: 'Enter one-time code: ',
+              outputSeq: 1,
+              truncated: false,
+              exitCode: null,
+              startedAtMs: 1700000102000,
+              updatedAtMs: 1700000102500,
+            },
+          }
+        }
+        return {
+          ok: false,
+          supported: false,
+          mode: 'agent',
+          message: 'Auth not supported for this engine',
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.engineLogout && init?.method === 'POST') {
+        return {
+          ok: true,
+          supported: true,
+          status: {
+            engineId: 'acp:codex',
+            supported: true,
+            state: 'unauthenticated',
+            accounts: [],
+            authMethods: [{ id: 'oauth', name: 'Browser OAuth' }],
+            checkedAtMs: 1700000109000,
+          },
+          message: 'Logged out',
+        }
+      }
+      if (path.startsWith(METIS_RUNTIME_ROUTES.engineAuthTerminal) && !init) {
+        return {
+          terminalSession: {
+            loginSessionId: 'login-term-1',
+            engineId: 'acp:codex',
+            methodId: 'cli-login',
+            state: 'running',
+            output: 'Waiting for confirmation...\n',
+            outputSeq: 2,
+            exitCode: null,
+            startedAtMs: 1700000102000,
+            updatedAtMs: 1700000103000,
+          },
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.engineAuthTerminal && init?.method === 'POST') {
+        return {
+          terminalSession: {
+            loginSessionId: 'login-term-1',
+            engineId: 'acp:codex',
+            methodId: 'cli-login',
+            state: 'exited',
+            output: 'Signed in!\n',
+            outputSeq: 3,
+            exitCode: 0,
+            startedAtMs: 1700000102000,
+            updatedAtMs: 1700000104000,
+          },
+          authStatus: {
+            engineId: 'acp:codex',
+            supported: true,
+            state: 'authenticated',
+            accounts: [{ label: 'Dev Account', active: true }],
+            authMethods: [],
+            checkedAtMs: 1700000104000,
+          },
+        }
+      }
+      if (path.startsWith(METIS_RUNTIME_ROUTES.engineAuthTerminal) && init?.method === 'DELETE') {
+        return {
+          terminalSession: {
+            loginSessionId: 'login-term-1',
+            engineId: 'acp:codex',
+            methodId: 'cli-login',
+            state: 'cancelled',
+            output: '',
+            outputSeq: 4,
+            exitCode: null,
+            errorMessage: 'Cancelled by user',
+            startedAtMs: 1700000102000,
+            updatedAtMs: 1700000105000,
+          },
+        }
+      }
+      return {}
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    const statusRes = await client.getEngineAuthStatus({ engineId: 'acp:codex', refresh: true })
+    assert.equal(
+      calls[0]?.path,
+      '/api/metis/runtime/auth/status?engineId=acp%3Acodex&refresh=1',
+    )
+    assert.equal(statusRes.status.state, 'authenticated')
+    assert.equal(statusRes.status.accounts.length, 2)
+    assert.equal(statusRes.status.accounts[1]?.label, 'fallback@example.com')
+    assert.deepEqual(statusRes.status.authMethods, [
+      {
+        id: 'oauth',
+        name: 'Browser OAuth',
+        description: 'Sign in in browser',
+        type: 'agent',
+        args: ['login', '--browser'],
+      },
+    ])
+    assert.equal('env' in (statusRes.status.authMethods[0] as unknown as Record<string, unknown>), false)
+
+    // 1. Safe https:// verificationUrl
+    const authHttps = await client.authenticateEngine({ engineId: 'acp:codex', methodId: 'oauth' })
+    assert.equal(calls[1]?.path, METIS_RUNTIME_ROUTES.engineAuthenticate)
+    assert.equal(calls[1]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[1]?.init?.body)), {
+      engineId: 'acp:codex',
+      methodId: 'oauth',
+    })
+    assert.equal(authHttps.ok, true)
+    assert.equal(authHttps.mode, 'agent')
+    assert.equal(authHttps.verificationUrl, 'https://auth.example.com/device?code=ABCD')
+
+    // 2. Allowed loopback http:// verificationUrl
+    const authLoopback = await client.authenticateEngine({
+      engineId: 'acp:codex',
+      methodId: 'oauth',
+    })
+    assert.equal(authLoopback.verificationUrl, 'http://127.0.0.1:4123/oauth/callback')
+
+    // 3. Disallowed javascript: verificationUrl stripped
+    const authJs = await client.authenticateEngine({ engineId: 'acp:codex', methodId: 'oauth' })
+    assert.equal(authJs.verificationUrl, undefined)
+
+    // 4. Disallowed remote http:// verificationUrl stripped
+    const authEvilHttp = await client.authenticateEngine({
+      engineId: 'acp:codex',
+      methodId: 'oauth',
+    })
+    assert.equal(authEvilHttp.verificationUrl, undefined)
+
+    // 5. Terminal auth mode
+    const authTerminal = await client.authenticateEngine({
+      engineId: 'acp:codex',
+      methodId: 'cli-login',
+    })
+    assert.equal(authTerminal.mode, 'terminal')
+    assert.equal(authTerminal.terminalSession?.loginSessionId, 'login-term-1')
+    assert.equal(authTerminal.terminalSession?.state, 'running')
+    assert.equal(authTerminal.terminalSession?.exitCode, null)
+
+    // 6. Structured unsupported response (ok: false, supported: false) returned without throwing
+    const authUnsupported = await client.authenticateEngine({
+      engineId: 'dsh',
+      methodId: 'none',
+    })
+    assert.deepEqual(authUnsupported, {
+      ok: false,
+      supported: false,
+      mode: 'agent',
+      message: 'Auth not supported for this engine',
+    })
+
+    // 7. Logout
+    const logoutRes = await client.logoutEngine({ engineId: 'acp:codex' })
+    assert.equal(calls[7]?.path, METIS_RUNTIME_ROUTES.engineLogout)
+    assert.equal(calls[7]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[7]?.init?.body)), { engineId: 'acp:codex' })
+    assert.equal(logoutRes.ok, true)
+    assert.equal(logoutRes.supported, true)
+    assert.equal(logoutRes.status?.state, 'unauthenticated')
+    assert.equal(logoutRes.message, 'Logged out')
+
+    // 8. Poll auth terminal
+    const pollRes = await client.pollAuthTerminal({
+      loginSessionId: 'login-term-1',
+      afterSeq: 1,
+    })
+    assert.equal(
+      calls[8]?.path,
+      '/api/metis/runtime/auth/terminal?loginSessionId=login-term-1&afterSeq=1',
+    )
+    assert.equal(pollRes.terminalSession.outputSeq, 2)
+    assert.equal(pollRes.terminalSession.state, 'running')
+
+    // 9. Write auth terminal (preserves raw whitespace/newlines)
+    const writeRes = await client.writeAuthTerminal({
+      loginSessionId: 'login-term-1',
+      input: '  123456\n',
+    })
+    assert.equal(calls[9]?.path, METIS_RUNTIME_ROUTES.engineAuthTerminal)
+    assert.equal(calls[9]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[9]?.init?.body)), {
+      loginSessionId: 'login-term-1',
+      input: '  123456\n',
+    })
+    assert.equal(writeRes.terminalSession.state, 'exited')
+    assert.equal(writeRes.terminalSession.exitCode, 0)
+    assert.equal(writeRes.authStatus?.state, 'authenticated')
+
+    // 10. Cancel auth terminal
+    const cancelRes = await client.cancelAuthTerminal({ loginSessionId: 'login-term-1' })
+    assert.equal(
+      calls[10]?.path,
+      '/api/metis/runtime/auth/terminal?loginSessionId=login-term-1',
+    )
+    assert.equal(calls[10]?.init?.method, 'DELETE')
+    assert.equal(cancelRes.terminalSession.state, 'cancelled')
+    assert.equal(cancelRes.terminalSession.errorMessage, 'Cancelled by user')
+
+    // Validation errors
+    await assert.rejects(() => client.getEngineAuthStatus({ engineId: ' ' }), /engineId/u)
+    await assert.rejects(
+      () => client.authenticateEngine({ engineId: 'acp:codex', methodId: '  ' }),
+      /methodId/u,
+    )
+    await assert.rejects(() => client.logoutEngine({ engineId: '' }), /engineId/u)
+    await assert.rejects(() => client.pollAuthTerminal({ loginSessionId: ' ' }), /loginSessionId/u)
+    await assert.rejects(
+      () => client.writeAuthTerminal({ loginSessionId: '', input: '\n' }),
+      /loginSessionId/u,
+    )
+    await assert.rejects(
+      () => client.cancelAuthTerminal({ loginSessionId: '  ' }),
+      /loginSessionId/u,
+    )
+  })
+
+  it('preserves extended capabilities and authStatus on listEngines, listSessions, and getSessionEvents', async () => {
+    const extendedCaps = {
+      supportsQueue: true,
+      supportsSteer: false,
+      supportsFork: true,
+      supportsDelete: true,
+      supportsResume: true,
+      supportsQuestions: true,
+      supportsPermissionModes: true,
+      supportsTurnDiff: false,
+      supportsSubagentCancel: true,
+      supportsCompact: true,
+      imageInput: true,
+      fileUpload: false,
+      supportsRewind: true,
+      supportsCursorFork: true,
+      rewindsFiles: true,
+      supportsAuthStatus: true,
+      supportsLogout: true,
+      supportsSessionOptions: true,
+      supportsAdditionalDirectories: true,
+      supportsStdioMcp: true,
+      supportsHttpMcp: false,
+    }
+    const authStatus = {
+      engineId: 'acp:claude',
+      supported: true,
+      state: 'authenticated',
+      accounts: [{ id: 'a1', label: 'Alice', email: 'alice@example.com', active: true }],
+      authMethods: [{ id: 'oauth', name: 'OAuth', type: 'agent' }],
+      checkedAtMs: 1700000200000,
+    }
+
+    const { transport } = makeMockTransport((path) => {
+      if (path === METIS_RUNTIME_ROUTES.engines) {
+        return {
+          engines: [
+            {
+              engineId: 'acp:claude',
+              displayName: 'Claude Code',
+              protocol: 'acp',
+              available: true,
+              capabilities: extendedCaps,
+              authStatus,
+            },
+          ],
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessions) {
+        return {
+          sessions: [
+            {
+              sessionId: 'acp-claude-9',
+              engineId: 'acp:claude',
+              protocol: 'acp',
+              cwd: '/repo',
+              state: 'idle',
+              archived: false,
+              capabilities: extendedCaps,
+            },
+          ],
+        }
+      }
+      return {
+        sessionId: 'acp-claude-9',
+        protocol: 'acp',
+        lastSeq: 1,
+        hasMore: false,
+        events: [],
+        capabilities: extendedCaps,
+        session: {
+          sessionId: 'acp-claude-9',
+          engineId: 'acp:claude',
+          protocol: 'acp',
+          cwd: '/repo',
+          state: 'idle',
+          archived: false,
+          capabilities: extendedCaps,
+        },
+        engine: {
+          engineId: 'acp:claude',
+          displayName: 'Claude Code',
+          protocol: 'acp',
+          capabilities: extendedCaps,
+          authStatus,
+        },
+      }
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    const enginesRes = await client.listEngines()
+    assert.deepEqual(enginesRes.engines[0]?.capabilities, extendedCaps)
+    assert.deepEqual(enginesRes.engines[0]?.authStatus, authStatus)
+
+    const sessionsRes = await client.listSessions()
+    assert.deepEqual(sessionsRes.sessions[0]?.capabilities, extendedCaps)
+
+    const eventsRes = await client.getSessionEvents({ sessionId: 'acp-claude-9' })
+    assert.deepEqual(eventsRes.capabilities, extendedCaps)
+    assert.deepEqual(eventsRes.session?.capabilities, extendedCaps)
+    assert.deepEqual(eventsRes.engine?.capabilities, extendedCaps)
+    assert.deepEqual(eventsRes.engine?.authStatus, authStatus)
   })
 })

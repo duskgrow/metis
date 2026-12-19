@@ -1,9 +1,21 @@
 import type {
+  HostAuthTerminalResponse,
+  HostAuthTerminalSnapshot,
+  HostAuthTerminalState,
   HostElicitationFieldSchema,
   HostElicitationFormSchema,
+  HostEngineAuthAccount,
+  HostEngineAuthMethod,
+  HostEngineAuthState,
+  HostEngineAuthStatus,
+  HostEngineAuthStatusResponse,
+  HostEngineAuthenticateResponse,
+  HostEngineCapabilities,
+  HostEngineLogoutResponse,
   HostPendingQuestion,
   HostQuotaRefreshRequest,
   HostQuotasResponse,
+  HostRuntimeCapabilities,
   HostRuntimeEngineDescriptor,
   HostSessionConfigChoice,
   HostSessionConfigOption,
@@ -84,11 +96,23 @@ import type {
 } from "./types-workspace";
 
 export type {
+  HostAuthTerminalResponse,
+  HostAuthTerminalSnapshot,
+  HostAuthTerminalState,
   HostElicitationFieldSchema,
   HostElicitationFormSchema,
+  HostEngineAuthAccount,
+  HostEngineAuthMethod,
+  HostEngineAuthState,
+  HostEngineAuthStatus,
+  HostEngineAuthStatusResponse,
+  HostEngineAuthenticateResponse,
+  HostEngineCapabilities,
+  HostEngineLogoutResponse,
   HostPendingQuestion,
   HostQuotaRefreshRequest,
   HostQuotasResponse,
+  HostRuntimeCapabilities,
   HostRuntimeEngineDescriptor,
   HostSessionConfigChoice,
   HostSessionConfigOption,
@@ -352,6 +376,7 @@ export interface SessionItem {
   plan?: MetisPlanSnapshot | null;
   activeCompaction?: ActiveCompactionState | null;
   configOptions?: readonly HostSessionConfigOption[];
+  capabilities?: HostRuntimeCapabilities;
   queuedCount?: number;
   turnChanges?: TurnChangeAnnouncement[];
   imageLimits?: SessionImageLimits;
@@ -640,6 +665,66 @@ export interface RendererBridge {
     nodeId: string,
     driverId: string,
   ): Promise<{ ok: boolean; error?: string }>;
+  getEngineAuthStatus?(
+    nodeId: string,
+    engineId: string,
+    refresh?: boolean,
+  ): Promise<{
+    ok: boolean;
+    status?: HostEngineAuthStatus;
+    supported?: boolean;
+    error?: string;
+    code?: string;
+  }>;
+  authenticateEngine?(
+    nodeId: string,
+    engineId: string,
+    methodId: string,
+  ): Promise<{
+    ok: boolean;
+    response?: HostEngineAuthenticateResponse;
+    error?: string;
+    code?: string;
+  }>;
+  logoutEngine?(
+    nodeId: string,
+    engineId: string,
+  ): Promise<{
+    ok: boolean;
+    response?: HostEngineLogoutResponse;
+    error?: string;
+    code?: string;
+  }>;
+  pollAuthTerminal?(
+    nodeId: string,
+    loginSessionId: string,
+    afterSeq?: number,
+  ): Promise<{
+    ok: boolean;
+    response?: HostAuthTerminalResponse;
+    supported?: boolean;
+    error?: string;
+    code?: string;
+  }>;
+  writeAuthTerminal?(
+    nodeId: string,
+    loginSessionId: string,
+    input: string,
+  ): Promise<{
+    ok: boolean;
+    response?: HostAuthTerminalResponse;
+    error?: string;
+    code?: string;
+  }>;
+  cancelAuthTerminal?(
+    nodeId: string,
+    loginSessionId: string,
+  ): Promise<{
+    ok: boolean;
+    response?: HostAuthTerminalResponse;
+    error?: string;
+    code?: string;
+  }>;
   refreshExternalQuota?(
     nodeId: string,
     driverId?: string,

@@ -35,6 +35,10 @@ import type {
 } from "./bridge/types";
 import type { DiffCommentPayload } from "./bridge/types-session";
 import { ArchiveView } from "./components/ArchiveView";
+import {
+  OPEN_ENGINE_AUTH_EVENT,
+  type OpenEngineAuthEventDetail,
+} from "./components/auth-display-utils";
 import { findNextPendingAttention } from "./components/attention-summary";
 import { ChordHint } from "./components/ChordHint";
 import { CommandPalette } from "./components/CommandPalette";
@@ -76,14 +80,25 @@ import {
 } from "./useDesktopCommands";
 import "./styles/workbench-panels.css";
 
+interface SettingsTargetState {
+  tab: SettingsTab;
+  provider?: string;
+  nodeId?: string;
+  focusEngineId?: string | null;
+}
+
 interface ShellProps {
   snapshot: DesktopSnapshot;
   cmdOpen: boolean;
   setCmdOpen: (next: boolean | ((v: boolean) => boolean)) => void;
   settingsOpen: boolean;
   setSettingsOpen: (next: boolean | ((v: boolean) => boolean)) => void;
-  settingsTarget: { tab: SettingsTab; provider?: string };
-  setSettingsTarget: (target: { tab: SettingsTab; provider?: string }) => void;
+  settingsTarget: SettingsTargetState;
+  setSettingsTarget: (
+    target:
+      | SettingsTargetState
+      | ((prev: SettingsTargetState) => SettingsTargetState),
+  ) => void;
   composerRef: MutableRefObject<HTMLTextAreaElement | null>;
 }
 
@@ -616,11 +631,31 @@ function DesktopWorkspace({
     (tab: SettingsTab = "models", provider?: string) => {
       setCmdOpen(false);
       kb.setShortcutSheetOpen(false);
-      setSettingsTarget({ tab, provider });
+      setSettingsTarget({ tab, provider, nodeId: undefined, focusEngineId: null });
       setSettingsOpen(true);
     },
     [kb, setCmdOpen, setSettingsOpen, setSettingsTarget],
   );
+
+  useEffect(() => {
+    const onOpenEngineAuth = (ev: Event) => {
+      const detail = (ev as CustomEvent<OpenEngineAuthEventDetail>).detail;
+      const targetEngineId = detail?.engineId?.replace(/^acp:/u, "").trim();
+      if (!targetEngineId) return;
+      const targetNodeId = detail?.nodeId?.trim() || activeNodeId || undefined;
+      setCmdOpen(false);
+      kb.setShortcutSheetOpen(false);
+      setSettingsTarget({
+        tab: "models",
+        nodeId: targetNodeId,
+        focusEngineId: targetEngineId,
+      });
+      setSettingsOpen(true);
+    };
+    window.addEventListener(OPEN_ENGINE_AUTH_EVENT, onOpenEngineAuth);
+    return () =>
+      window.removeEventListener(OPEN_ENGINE_AUTH_EVENT, onOpenEngineAuth);
+  }, [activeNodeId, kb, setCmdOpen, setSettingsOpen, setSettingsTarget]);
   const handleRestoreSession = useCallback(
     async (
       sessionId: string,
@@ -1507,10 +1542,19 @@ function DesktopWorkspace({
           theme={theme}
           onChangeTheme={setTheme}
           onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
-          onClose={() => setSettingsOpen(false)}
+          onClose={() => {
+            setSettingsOpen(false);
+            setSettingsTarget((prev) => ({ ...prev, focusEngineId: null }));
+          }}
           initialTab={settingsTarget.tab}
           initialProvider={settingsTarget.provider}
-          initialNodeId={activeNodeId || undefined}
+          initialNodeId={settingsTarget.nodeId ?? (activeNodeId || undefined)}
+          initialFocusEngineId={settingsTarget.focusEngineId}
+          onFocusEngineHandled={() =>
+            setSettingsTarget((prev) =>
+              prev.focusEngineId ? { ...prev, focusEngineId: null } : prev,
+            )
+          }
         />
       )}
       {remoteDirHost && (
@@ -1651,10 +1695,9 @@ export function App() {
   const { bridge, snapshot } = useMetisBridge();
   const [cmdOpen, setCmdOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTarget, setSettingsTarget] = useState<{
-    tab: SettingsTab;
-    provider?: string;
-  }>({ tab: "models" });
+  const [settingsTarget, setSettingsTarget] = useState<SettingsTargetState>({
+    tab: "models",
+  });
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const activeSession = snapshot
     ? (snapshot.sessions.find((s) => s.id === snapshot.activeSessionId) ??

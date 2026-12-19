@@ -1,4 +1,9 @@
-import type { HostSessionConfigOption } from '@metis/protocol/runtime'
+import type {
+  HostEngineAuthMethod,
+  HostEngineAuthStatus,
+  HostEngineCapabilities,
+  HostSessionConfigOption,
+} from '@metis/protocol/runtime'
 
 export type ThemePreference = 'system' | 'light' | 'dark'
 
@@ -144,7 +149,9 @@ export interface ExternalEngineInfo {
   readonly models?: readonly ExternalEngineModelInfo[]
   readonly defaultConfigOptions?: readonly HostSessionConfigOption[]
   readonly configOptions?: readonly HostSessionConfigOption[]
-  readonly authMethods?: readonly { readonly id: string; readonly name: string; readonly type?: string; readonly args?: readonly string[] }[]
+  readonly authMethods?: readonly HostEngineAuthMethod[]
+  readonly capabilities?: HostEngineCapabilities
+  readonly authStatus?: HostEngineAuthStatus
   readonly tier?: { readonly id: string; readonly name: string; readonly upgradeUri?: string }
   readonly quota?: ExternalQuotaSnapshot
   readonly supportsImagePrompt?: boolean

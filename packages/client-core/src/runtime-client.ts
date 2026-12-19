@@ -1,6 +1,8 @@
 import {
   DEFAULT_HOST_RUNTIME_CAPABILITIES,
   METIS_RUNTIME_ROUTES,
+  parseHostAuthTerminalState,
+  parseHostEngineAuthState,
   parseHostEngineProtocol,
   parseHostPermissionDecision,
   parseHostPermissionMode,
@@ -19,10 +21,24 @@ import {
   parseQuotaSnapshotStatus,
   parseQuotaSourceKind,
   sanitizeExternalElicitationUrl,
+  type HostAuthTerminalCancelRequest,
+  type HostAuthTerminalPollQuery,
+  type HostAuthTerminalResponse,
+  type HostAuthTerminalSnapshot,
+  type HostAuthTerminalWriteRequest,
   type HostCreateSessionRequest,
   type HostCreateSessionResponse,
   type HostElicitationFieldSchema,
   type HostElicitationFormSchema,
+  type HostEngineAuthAccount,
+  type HostEngineAuthMethod,
+  type HostEngineAuthStatus,
+  type HostEngineAuthStatusQuery,
+  type HostEngineAuthStatusResponse,
+  type HostEngineAuthenticateRequest,
+  type HostEngineAuthenticateResponse,
+  type HostEngineLogoutRequest,
+  type HostEngineLogoutResponse,
   type HostEngineProtocol,
   type HostEnginesListResponse,
   type HostPendingPermissionSummary,
@@ -93,6 +109,12 @@ export interface MetisRuntimeClient {
   listEngines(): Promise<HostEnginesListResponse>
   getQuotas(): Promise<HostQuotasResponse>
   refreshQuotas(req?: HostQuotaRefreshRequest): Promise<HostQuotasResponse>
+  getEngineAuthStatus(query: HostEngineAuthStatusQuery): Promise<HostEngineAuthStatusResponse>
+  authenticateEngine(req: HostEngineAuthenticateRequest): Promise<HostEngineAuthenticateResponse>
+  logoutEngine(req: HostEngineLogoutRequest): Promise<HostEngineLogoutResponse>
+  pollAuthTerminal(query: HostAuthTerminalPollQuery): Promise<HostAuthTerminalResponse>
+  writeAuthTerminal(req: HostAuthTerminalWriteRequest): Promise<HostAuthTerminalResponse>
+  cancelAuthTerminal(req: HostAuthTerminalCancelRequest): Promise<HostAuthTerminalResponse>
   listCommands(query?: SlashCommandListQuery): Promise<SlashCommandListResponse>
   executeCommand(req: SlashCommandExecuteRequest): Promise<SlashCommandExecuteResult>
   listSessions(): Promise<HostSessionsListResponse>
@@ -237,6 +259,22 @@ function requireSessionId(sessionId: unknown, operation: string): string {
   return normalized
 }
 
+function requireEngineId(engineId: unknown, operation: string): string {
+  const normalized = nonEmptyString(engineId)
+  if (!normalized) {
+    throw new Error(`metis-client: ${operation} requires a non-empty engineId`)
+  }
+  return normalized
+}
+
+function requireLoginSessionId(loginSessionId: unknown, operation: string): string {
+  const normalized = nonEmptyString(loginSessionId)
+  if (!normalized) {
+    throw new Error(`metis-client: ${operation} requires a non-empty loginSessionId`)
+  }
+  return normalized
+}
+
 function assertNotErrorResponse(raw: unknown, operation: string): void {
   if (isRecord(raw) && raw.ok === false) {
     const detail = nonEmptyString(raw.error) ?? nonEmptyString(raw.message)
@@ -271,6 +309,151 @@ function normalizeCapabilities(raw: unknown): HostRuntimeCapabilities {
     supportsCompact: Boolean(raw.supportsCompact),
     ...(typeof raw.imageInput === 'boolean' ? { imageInput: raw.imageInput } : {}),
     ...(typeof raw.fileUpload === 'boolean' ? { fileUpload: raw.fileUpload } : {}),
+    ...(typeof raw.supportsRewind === 'boolean' ? { supportsRewind: raw.supportsRewind } : {}),
+    ...(typeof raw.supportsCursorFork === 'boolean'
+      ? { supportsCursorFork: raw.supportsCursorFork }
+      : {}),
+    ...(typeof raw.rewindsFiles === 'boolean' ? { rewindsFiles: raw.rewindsFiles } : {}),
+    ...(typeof raw.supportsAuthStatus === 'boolean'
+      ? { supportsAuthStatus: raw.supportsAuthStatus }
+      : {}),
+    ...(typeof raw.supportsLogout === 'boolean' ? { supportsLogout: raw.supportsLogout } : {}),
+    ...(typeof raw.supportsSessionOptions === 'boolean'
+      ? { supportsSessionOptions: raw.supportsSessionOptions }
+      : {}),
+    ...(typeof raw.supportsAdditionalDirectories === 'boolean'
+      ? { supportsAdditionalDirectories: raw.supportsAdditionalDirectories }
+      : {}),
+    ...(typeof raw.supportsStdioMcp === 'boolean'
+      ? { supportsStdioMcp: raw.supportsStdioMcp }
+      : {}),
+    ...(typeof raw.supportsHttpMcp === 'boolean' ? { supportsHttpMcp: raw.supportsHttpMcp } : {}),
+  }
+}
+
+function normalizeEngineAuthMethod(value: unknown): HostEngineAuthMethod | undefined {
+  if (!isRecord(value)) return undefined
+  const id = nonEmptyString(value.id)
+  if (!id) return undefined
+  const name = nonEmptyString(value.name) ?? id
+  const description = nonEmptyString(value.description)
+  const type = nonEmptyString(value.type)
+  const args = Array.isArray(value.args)
+    ? value.args.filter((item): item is string => typeof item === 'string')
+    : undefined
+  return {
+    id,
+    name,
+    ...(description !== undefined ? { description } : {}),
+    ...(type !== undefined ? { type } : {}),
+    ...(args !== undefined && args.length > 0 ? { args } : {}),
+  }
+}
+
+function normalizeEngineAuthAccount(value: unknown): HostEngineAuthAccount | undefined {
+  if (!isRecord(value)) return undefined
+  const id = nonEmptyString(value.id)
+  const email = nonEmptyString(value.email)
+  const label = nonEmptyString(value.label) ?? email ?? id
+  if (!label) return undefined
+  const plan = nonEmptyString(value.plan)
+  const active = typeof value.active === 'boolean' ? value.active : undefined
+  return {
+    ...(id !== undefined ? { id } : {}),
+    label,
+    ...(email !== undefined ? { email } : {}),
+    ...(plan !== undefined ? { plan } : {}),
+    ...(active !== undefined ? { active } : {}),
+  }
+}
+
+function normalizeEngineAuthStatus(
+  raw: unknown,
+  fallbackEngineId?: string,
+): HostEngineAuthStatus | undefined {
+  if (!isRecord(raw)) return undefined
+  const engineId = nonEmptyString(raw.engineId) ?? fallbackEngineId
+  if (!engineId) return undefined
+  const supported = typeof raw.supported === 'boolean' ? raw.supported : true
+  const state = parseHostEngineAuthState(raw.state) ?? 'unknown'
+  const accounts: HostEngineAuthAccount[] = []
+  if (Array.isArray(raw.accounts)) {
+    for (const item of raw.accounts) {
+      const account = normalizeEngineAuthAccount(item)
+      if (account) accounts.push(account)
+    }
+  }
+  const authMethods: HostEngineAuthMethod[] = []
+  if (Array.isArray(raw.authMethods)) {
+    for (const item of raw.authMethods) {
+      const method = normalizeEngineAuthMethod(item)
+      if (method) authMethods.push(method)
+    }
+  }
+  const checkedAtMs = finiteNumber(raw.checkedAtMs) ?? 0
+  const errorMessage = nonEmptyString(raw.errorMessage)
+  return {
+    engineId,
+    supported,
+    state,
+    accounts,
+    authMethods,
+    checkedAtMs,
+    ...(errorMessage !== undefined ? { errorMessage } : {}),
+  }
+}
+
+function normalizeAuthTerminalSnapshot(
+  raw: unknown,
+  fallbackLoginSessionId?: string,
+): HostAuthTerminalSnapshot | undefined {
+  if (!isRecord(raw)) return undefined
+  const loginSessionId = nonEmptyString(raw.loginSessionId) ?? fallbackLoginSessionId
+  if (!loginSessionId) return undefined
+  const engineId = nonEmptyString(raw.engineId) ?? ''
+  const methodId = nonEmptyString(raw.methodId) ?? ''
+  const state = parseHostAuthTerminalState(raw.state) ?? 'running'
+  const output = typeof raw.output === 'string' ? raw.output : ''
+  const outputSeq = nonNegativeInt(raw.outputSeq) ?? 0
+  const truncated = typeof raw.truncated === 'boolean' ? raw.truncated : undefined
+  const exitCode =
+    raw.exitCode === null ? null : finiteNumber(raw.exitCode)
+  const errorMessage = nonEmptyString(raw.errorMessage)
+  const startedAtMs = finiteNumber(raw.startedAtMs) ?? 0
+  const updatedAtMs = finiteNumber(raw.updatedAtMs) ?? startedAtMs
+  return {
+    loginSessionId,
+    engineId,
+    methodId,
+    state,
+    output,
+    outputSeq,
+    ...(truncated !== undefined ? { truncated } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(errorMessage !== undefined ? { errorMessage } : {}),
+    startedAtMs,
+    updatedAtMs,
+  }
+}
+
+function normalizeAuthTerminalResponse(
+  raw: unknown,
+  fallbackLoginSessionId: string,
+  operation: string,
+): HostAuthTerminalResponse {
+  assertNotErrorResponse(raw, operation)
+  const terminalSession = isRecord(raw)
+    ? normalizeAuthTerminalSnapshot(raw.terminalSession, fallbackLoginSessionId)
+    : undefined
+  if (!terminalSession) {
+    throw new Error(`metis-client: ${operation} response missing terminalSession`)
+  }
+  const authStatus = isRecord(raw)
+    ? normalizeEngineAuthStatus(raw.authStatus, terminalSession.engineId || undefined)
+    : undefined
+  return {
+    terminalSession,
+    ...(authStatus !== undefined ? { authStatus } : {}),
   }
 }
 
@@ -281,12 +464,14 @@ function normalizeEngineDescriptor(value: unknown): HostRuntimeEngineDescriptor 
   const displayName = nonEmptyString(value.displayName) ?? engineId
   const protocol = parseHostEngineProtocol(value.protocol) ?? 'dsh'
   const available = typeof value.available === 'boolean' ? value.available : true
+  const authStatus = normalizeEngineAuthStatus(value.authStatus, engineId)
   return {
     engineId,
     displayName,
     protocol,
     available,
     capabilities: normalizeCapabilities(value.capabilities),
+    ...(authStatus !== undefined ? { authStatus } : {}),
   }
 }
 
@@ -947,6 +1132,10 @@ function normalizeEventsEngineSummary(raw: unknown): HostSessionEventsEngineSumm
   }
   const quota = normalizeProviderQuotaSnapshot(raw.quota)
   const quotaCooldownUntilMs = finiteNumber(raw.quotaCooldownUntilMs)
+  const capabilities = isRecord(raw.capabilities)
+    ? normalizeCapabilities(raw.capabilities)
+    : undefined
+  const authStatus = normalizeEngineAuthStatus(raw.authStatus, engineId)
   return {
     engineId,
     ...(displayName !== undefined ? { displayName } : {}),
@@ -954,6 +1143,8 @@ function normalizeEventsEngineSummary(raw: unknown): HostSessionEventsEngineSumm
     ...(tier !== undefined ? { tier } : {}),
     ...(quota !== undefined ? { quota } : {}),
     ...(quotaCooldownUntilMs !== undefined ? { quotaCooldownUntilMs } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
+    ...(authStatus !== undefined ? { authStatus } : {}),
   }
 }
 
@@ -1760,6 +1951,9 @@ function normalizeSessionEventsResponse(
   const subagentName = nonEmptyString(raw.subagentName)
   const subagentCanCancel =
     typeof raw.subagentCanCancel === 'boolean' ? raw.subagentCanCancel : undefined
+  const capabilities = isRecord(raw.capabilities)
+    ? normalizeCapabilities(raw.capabilities)
+    : undefined
   const session = normalizeSessionSummary(raw.session)
   const engine = normalizeEventsEngineSummary(raw.engine)
   const metaVersion = nonEmptyString(raw.metaVersion)
@@ -1790,10 +1984,42 @@ function normalizeSessionEventsResponse(
     ...(subagentLabel !== undefined ? { subagentLabel } : {}),
     ...(subagentName !== undefined ? { subagentName } : {}),
     ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
     ...(session !== undefined ? { session } : {}),
     ...(engine !== undefined ? { engine } : {}),
     ...(metaVersion !== undefined ? { metaVersion } : {}),
   }
+}
+
+/** Build the GET path + encoded query string for `METIS_RUNTIME_ROUTES.engineAuthStatus`. */
+export function buildEngineAuthStatusPath(query: HostEngineAuthStatusQuery): string {
+  const engineId = requireEngineId(query.engineId, 'buildEngineAuthStatusPath')
+  const params = new URLSearchParams()
+  params.set('engineId', engineId)
+  if (query.refresh === true) {
+    params.set('refresh', '1')
+  }
+  return `${METIS_RUNTIME_ROUTES.engineAuthStatus}?${params.toString()}`
+}
+
+/** Build the GET path + encoded query string for `METIS_RUNTIME_ROUTES.engineAuthTerminal`. */
+export function buildAuthTerminalPollPath(query: HostAuthTerminalPollQuery): string {
+  const loginSessionId = requireLoginSessionId(query.loginSessionId, 'buildAuthTerminalPollPath')
+  const params = new URLSearchParams()
+  params.set('loginSessionId', loginSessionId)
+  const afterSeq = nonNegativeInt(query.afterSeq)
+  if (afterSeq !== undefined) {
+    params.set('afterSeq', String(afterSeq))
+  }
+  return `${METIS_RUNTIME_ROUTES.engineAuthTerminal}?${params.toString()}`
+}
+
+/** Build the DELETE path + encoded query string for `METIS_RUNTIME_ROUTES.engineAuthTerminal`. */
+export function buildAuthTerminalCancelPath(req: HostAuthTerminalCancelRequest): string {
+  const loginSessionId = requireLoginSessionId(req.loginSessionId, 'buildAuthTerminalCancelPath')
+  const params = new URLSearchParams()
+  params.set('loginSessionId', loginSessionId)
+  return `${METIS_RUNTIME_ROUTES.engineAuthTerminal}?${params.toString()}`
 }
 
 /** Build the GET path + encoded query string for `METIS_RUNTIME_ROUTES.commands`. */
@@ -1890,6 +2116,118 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.quotas, jsonPostInit(payload))
       assertNotErrorResponse(raw, 'refreshQuotas')
       return normalizeHostQuotasResponse(raw)
+    },
+
+    async getEngineAuthStatus(
+      query: HostEngineAuthStatusQuery,
+    ): Promise<HostEngineAuthStatusResponse> {
+      const engineId = requireEngineId(query.engineId, 'getEngineAuthStatus')
+      const raw = await transport.fetchJson(buildEngineAuthStatusPath({ ...query, engineId }))
+      assertNotErrorResponse(raw, 'getEngineAuthStatus')
+      const status =
+        (isRecord(raw) ? normalizeEngineAuthStatus(raw.status, engineId) : undefined) ?? {
+          engineId,
+          supported: false,
+          state: 'unknown' as const,
+          accounts: [],
+          authMethods: [],
+          checkedAtMs: 0,
+        }
+      return { status }
+    },
+
+    async authenticateEngine(
+      req: HostEngineAuthenticateRequest,
+    ): Promise<HostEngineAuthenticateResponse> {
+      const engineId = requireEngineId(req.engineId, 'authenticateEngine')
+      const methodId = nonEmptyString(req.methodId)
+      if (!methodId) {
+        throw new Error('metis-client: authenticateEngine requires a non-empty methodId')
+      }
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.engineAuthenticate,
+        jsonPostInit({ engineId, methodId }),
+      )
+      const ok = isRecord(raw) && typeof raw.ok === 'boolean' ? raw.ok : false
+      const supported = isRecord(raw) && typeof raw.supported === 'boolean' ? raw.supported : ok
+      const terminalSession = isRecord(raw)
+        ? normalizeAuthTerminalSnapshot(raw.terminalSession)
+        : undefined
+      const mode: 'agent' | 'terminal' =
+        isRecord(raw) && (raw.mode === 'agent' || raw.mode === 'terminal')
+          ? raw.mode
+          : terminalSession !== undefined
+            ? 'terminal'
+            : 'agent'
+      const status = isRecord(raw) ? normalizeEngineAuthStatus(raw.status, engineId) : undefined
+      const verificationUrl = isRecord(raw)
+        ? safeExternalActionUrl(raw.verificationUrl)
+        : undefined
+      const message = isRecord(raw)
+        ? (nonEmptyString(raw.message) ?? nonEmptyString(raw.error))
+        : undefined
+      return {
+        ok,
+        supported,
+        mode,
+        ...(status !== undefined ? { status } : {}),
+        ...(verificationUrl !== undefined ? { verificationUrl } : {}),
+        ...(message !== undefined ? { message } : {}),
+        ...(terminalSession !== undefined ? { terminalSession } : {}),
+      }
+    },
+
+    async logoutEngine(req: HostEngineLogoutRequest): Promise<HostEngineLogoutResponse> {
+      const engineId = requireEngineId(req.engineId, 'logoutEngine')
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.engineLogout,
+        jsonPostInit({ engineId }),
+      )
+      const ok = isRecord(raw) && typeof raw.ok === 'boolean' ? raw.ok : false
+      const supported = isRecord(raw) && typeof raw.supported === 'boolean' ? raw.supported : ok
+      const status = isRecord(raw) ? normalizeEngineAuthStatus(raw.status, engineId) : undefined
+      const message = isRecord(raw)
+        ? (nonEmptyString(raw.message) ?? nonEmptyString(raw.error))
+        : undefined
+      return {
+        ok,
+        supported,
+        ...(status !== undefined ? { status } : {}),
+        ...(message !== undefined ? { message } : {}),
+      }
+    },
+
+    async pollAuthTerminal(query: HostAuthTerminalPollQuery): Promise<HostAuthTerminalResponse> {
+      const loginSessionId = requireLoginSessionId(query.loginSessionId, 'pollAuthTerminal')
+      const raw = await transport.fetchJson(
+        buildAuthTerminalPollPath({ ...query, loginSessionId }),
+      )
+      return normalizeAuthTerminalResponse(raw, loginSessionId, 'pollAuthTerminal')
+    },
+
+    async writeAuthTerminal(
+      req: HostAuthTerminalWriteRequest,
+    ): Promise<HostAuthTerminalResponse> {
+      const loginSessionId = requireLoginSessionId(req.loginSessionId, 'writeAuthTerminal')
+      if (typeof req.input !== 'string') {
+        throw new Error('metis-client: writeAuthTerminal requires string input')
+      }
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.engineAuthTerminal,
+        jsonPostInit({ loginSessionId, input: req.input }),
+      )
+      return normalizeAuthTerminalResponse(raw, loginSessionId, 'writeAuthTerminal')
+    },
+
+    async cancelAuthTerminal(
+      req: HostAuthTerminalCancelRequest,
+    ): Promise<HostAuthTerminalResponse> {
+      const loginSessionId = requireLoginSessionId(req.loginSessionId, 'cancelAuthTerminal')
+      const raw = await transport.fetchJson(
+        buildAuthTerminalCancelPath({ loginSessionId }),
+        { method: 'DELETE' },
+      )
+      return normalizeAuthTerminalResponse(raw, loginSessionId, 'cancelAuthTerminal')
     },
 
     async listCommands(query?: SlashCommandListQuery): Promise<SlashCommandListResponse> {

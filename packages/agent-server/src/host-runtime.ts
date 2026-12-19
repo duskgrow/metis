@@ -9,9 +9,21 @@ import {
   parseMetisElicitationAction,
   parseSlashCommandLine,
   sanitizeExternalElicitationUrl,
+  type HostAuthTerminalCancelRequest,
+  type HostAuthTerminalPollQuery,
+  type HostAuthTerminalResponse,
+  type HostAuthTerminalWriteRequest,
   type HostCreateSessionRequest,
   type HostCreateSessionResponse,
   type HostElicitationFormSchema,
+  type HostEngineAuthStatus,
+  type HostEngineAuthStatusQuery,
+  type HostEngineAuthStatusResponse,
+  type HostEngineAuthenticateRequest,
+  type HostEngineAuthenticateResponse,
+  type HostEngineCapabilities,
+  type HostEngineLogoutRequest,
+  type HostEngineLogoutResponse,
   type HostEnginesListResponse,
   type HostPendingPermissionSummary,
   type HostPendingQuestion,
@@ -91,6 +103,7 @@ import {
   clampSessionEventsWaitMs,
   computeSessionMetaVersion,
 } from './session-event-bus.ts'
+import { MAX_AUTH_TERMINAL_INPUT_CHARS } from './auth-terminal-manager.ts'
 
 export type HostRuntimeErrorCode =
   | 'BAD_REQUEST'
@@ -105,6 +118,13 @@ export type HostRuntimeErrorCode =
   | 'UNSUPPORTED_OPERATION'
   | 'CWD_MISSING'
   | 'RUNTIME_UNAVAILABLE'
+  | 'ENGINE_NOT_FOUND'
+  | 'ENGINE_BUSY'
+  | 'ENGINE_DISABLED'
+  | 'AUTH_METHOD_NOT_FOUND'
+  | 'AUTH_TERMINAL_NOT_FOUND'
+  | 'AUTH_TERMINAL_NOT_RUNNING'
+  | 'AUTH_TERMINAL_LIMIT'
   | 'INTERNAL_ERROR'
 
 export class HostRuntimeError extends Error {
@@ -159,10 +179,18 @@ export interface HostEngineRuntime {
   readonly capabilities: HostRuntimeCapabilities
   ownsSession(sessionId: string): boolean
   ownsProvider(provider?: string): boolean
+  ownsEngine?(engineId: string): boolean
   listEngineDescriptors(): Promise<readonly HostRuntimeEngineDescriptor[]>
   listCachedQuotas?(): readonly ProviderQuotaSnapshot[]
   getQuotaRevision?(): number
   refreshQuotas?(req?: HostQuotaRefreshRequest): Promise<HostQuotasResponse>
+  getEngineAuthStatus?(query: HostEngineAuthStatusQuery): Promise<HostEngineAuthStatusResponse>
+  authenticateEngine?(req: HostEngineAuthenticateRequest): Promise<HostEngineAuthenticateResponse>
+  logoutEngine?(req: HostEngineLogoutRequest): Promise<HostEngineLogoutResponse>
+  hasAuthTerminalSession?(loginSessionId: string): boolean
+  pollAuthTerminal?(query: HostAuthTerminalPollQuery): Promise<HostAuthTerminalResponse>
+  writeAuthTerminal?(req: HostAuthTerminalWriteRequest): Promise<HostAuthTerminalResponse>
+  cancelAuthTerminal?(req: HostAuthTerminalCancelRequest): Promise<HostAuthTerminalResponse>
   listSessions(): Promise<readonly HostSessionSummary[]>
   getSessionSummary?(sessionId: string): Promise<HostSessionSummary | undefined>
   createSession(req: HostCreateSessionRequest): Promise<HostCreateSessionResponse>
@@ -510,11 +538,54 @@ export interface AcpSlashCommandLike {
   readonly category?: string
 }
 
+export interface AcpCapabilitiesLike extends HostEngineCapabilities {
+  readonly supportsImagePrompt?: boolean
+  readonly imageInput?: boolean
+  readonly supportsResume?: boolean
+  readonly supportsDelete?: boolean
+}
+
+export function toAcpHostRuntimeCapabilities(
+  rawCaps?: AcpCapabilitiesLike,
+): HostRuntimeCapabilities {
+  if (!rawCaps) return ACP_RUNTIME_CAPABILITIES
+  return {
+    ...ACP_RUNTIME_CAPABILITIES,
+    supportsFork: rawCaps.supportsFork ?? ACP_RUNTIME_CAPABILITIES.supportsFork,
+    ...(rawCaps.supportsImagePrompt !== undefined
+      ? { imageInput: rawCaps.supportsImagePrompt }
+      : rawCaps.imageInput !== undefined
+        ? { imageInput: rawCaps.imageInput }
+        : {}),
+    ...(rawCaps.supportsRewind !== undefined ? { supportsRewind: rawCaps.supportsRewind } : {}),
+    ...(rawCaps.supportsCursorFork !== undefined
+      ? { supportsCursorFork: rawCaps.supportsCursorFork }
+      : {}),
+    ...(rawCaps.rewindsFiles !== undefined ? { rewindsFiles: rawCaps.rewindsFiles } : {}),
+    ...(rawCaps.supportsAuthStatus !== undefined
+      ? { supportsAuthStatus: rawCaps.supportsAuthStatus }
+      : {}),
+    ...(rawCaps.supportsLogout !== undefined ? { supportsLogout: rawCaps.supportsLogout } : {}),
+    ...(rawCaps.supportsSessionOptions !== undefined
+      ? { supportsSessionOptions: rawCaps.supportsSessionOptions }
+      : {}),
+    ...(rawCaps.supportsAdditionalDirectories !== undefined
+      ? { supportsAdditionalDirectories: rawCaps.supportsAdditionalDirectories }
+      : {}),
+    ...(rawCaps.supportsStdioMcp !== undefined
+      ? { supportsStdioMcp: rawCaps.supportsStdioMcp }
+      : {}),
+    ...(rawCaps.supportsHttpMcp !== undefined ? { supportsHttpMcp: rawCaps.supportsHttpMcp } : {}),
+  }
+}
+
 export interface AcpEngineSummaryLike {
   readonly id: string
   readonly displayName: string
   readonly enabled: boolean
   readonly status: string
+  readonly capabilities?: AcpCapabilitiesLike
+  readonly authStatus?: HostEngineAuthStatus
 }
 
 export interface AcpConfigOptionChoiceLike {
@@ -660,6 +731,7 @@ export interface AcpSessionViewLike {
   readonly pendingElicitations?: readonly AcpPendingElicitationViewLike[]
   readonly pendingQuestions?: readonly HostPendingQuestion[]
   readonly availableCommands: readonly AcpSlashCommandLike[]
+  readonly capabilities?: AcpCapabilitiesLike
   readonly lastSeq?: number
 }
 
@@ -680,6 +752,8 @@ export interface AcpSessionEventsResultLike {
     readonly quota?: AcpQuotaSnapshotLike
     readonly quotaRefreshing?: boolean
     readonly quotaCooldownUntilMs?: number
+    readonly capabilities?: AcpCapabilitiesLike
+    readonly authStatus?: HostEngineAuthStatus
   }
 }
 
@@ -708,12 +782,31 @@ export type AcpPromptBlockLike =
 
 export interface AcpEngineServiceLike {
   hasSession(sessionId: string): boolean
+  hasDriver?(driverId: string): boolean
   getSessionSummary(sessionId: string): AcpSessionViewLike | undefined
   listSessions(): readonly AcpSessionViewLike[]
   listEngines?(options?: { readonly probe?: boolean }): Promise<readonly AcpEngineSummaryLike[]>
   listCachedQuotas?(): readonly ProviderQuotaSnapshot[]
   getQuotaRevision?(): number
   refreshQuotas?(req?: HostQuotaRefreshRequest): Promise<HostQuotasResponse>
+  getEngineAuthStatus?(
+    driverId: string,
+    opts?: { readonly refresh?: boolean },
+  ): Promise<HostEngineAuthStatus>
+  authenticateEngine?(driverId: string, methodId: string): Promise<HostEngineAuthenticateResponse>
+  logoutEngine?(driverId: string): Promise<HostEngineLogoutResponse>
+  hasAuthTerminalSession?(loginSessionId: string): boolean
+  pollAuthTerminal?(
+    loginSessionId: string,
+    afterSeq?: number,
+  ): Promise<HostAuthTerminalResponse>
+  writeAuthTerminal?(
+    loginSessionId: string,
+    input: string,
+  ): HostAuthTerminalResponse | Promise<HostAuthTerminalResponse>
+  cancelAuthTerminal?(
+    loginSessionId: string,
+  ): HostAuthTerminalResponse | Promise<HostAuthTerminalResponse>
   createSession?(params: {
     readonly driverId: string
     readonly cwd: string
@@ -2341,6 +2434,10 @@ export function createDshEngineRuntime(
       return !provider || !provider.startsWith('acp:')
     },
 
+    ownsEngine(engineId: string): boolean {
+      return engineId.trim().toLowerCase() === 'dsh'
+    },
+
     async listEngineDescriptors(): Promise<readonly HostRuntimeEngineDescriptor[]> {
       const available = Boolean(
         readCtxService<DshSessionControllerLike>(ctx, 'sessionController') ||
@@ -2355,6 +2452,36 @@ export function createDshEngineRuntime(
           capabilities: DSH_RUNTIME_CAPABILITIES,
         },
       ]
+    },
+
+    async getEngineAuthStatus(): Promise<HostEngineAuthStatusResponse> {
+      return {
+        status: {
+          engineId: 'dsh',
+          supported: false,
+          state: 'not_required',
+          accounts: [],
+          authMethods: [],
+          checkedAtMs: Date.now(),
+        },
+      }
+    },
+
+    async authenticateEngine(): Promise<HostEngineAuthenticateResponse> {
+      return {
+        ok: false,
+        supported: false,
+        mode: 'agent',
+        message: 'Built-in runtime does not require engine authentication',
+      }
+    },
+
+    async logoutEngine(): Promise<HostEngineLogoutResponse> {
+      return {
+        ok: false,
+        supported: false,
+        message: 'Built-in runtime does not support engine logout',
+      }
     },
 
     async listSessions(): Promise<readonly HostSessionSummary[]> {
@@ -3251,6 +3378,7 @@ function toHostEventsEngineSummary(
           : {}),
       })
     : undefined
+  const effectiveCapabilities = rawEngine.capabilities ?? session.capabilities
   return {
     engineId: driverId.startsWith('acp:') ? driverId : `acp:${driverId}`,
     ...(displayName ? { displayName } : {}),
@@ -3260,6 +3388,10 @@ function toHostEventsEngineSummary(
     ...(rawEngine.quotaCooldownUntilMs !== undefined
       ? { quotaCooldownUntilMs: rawEngine.quotaCooldownUntilMs }
       : {}),
+    ...(effectiveCapabilities
+      ? { capabilities: toAcpHostRuntimeCapabilities(effectiveCapabilities) }
+      : {}),
+    ...(rawEngine.authStatus ? { authStatus: rawEngine.authStatus } : {}),
   }
 }
 
@@ -3440,7 +3572,7 @@ function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessionSummar
     ...(session.subagentChildren ? { subagentChildren: session.subagentChildren } : {}),
     ...(session.plan !== undefined ? { plan: session.plan } : {}),
     ...(pendingQuestions.length > 0 ? { pendingQuestions } : {}),
-    capabilities: ACP_RUNTIME_CAPABILITIES,
+    capabilities: toAcpHostRuntimeCapabilities(session.capabilities),
   }
 }
 
@@ -3544,6 +3676,16 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
       return Boolean(provider && provider.startsWith('acp:'))
     },
 
+    ownsEngine(engineId: string): boolean {
+      const trimmed = engineId.trim()
+      if (!trimmed) return false
+      if (trimmed.startsWith('acp:')) return true
+      if (typeof acpService.hasDriver === 'function') {
+        return acpService.hasDriver(trimmed)
+      }
+      return false
+    },
+
     async listEngineDescriptors(): Promise<readonly HostRuntimeEngineDescriptor[]> {
       if (typeof acpService.listEngines !== 'function') return []
       const engines = await acpService.listEngines({ probe: false })
@@ -3553,9 +3695,65 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
           displayName: engine.displayName || engine.id,
           protocol: 'acp',
           available: Boolean(engine.enabled && engine.status === 'ready'),
-          capabilities: ACP_RUNTIME_CAPABILITIES,
+          capabilities: toAcpHostRuntimeCapabilities(engine.capabilities),
+          ...(engine.authStatus ? { authStatus: engine.authStatus } : {}),
         }),
       )
+    },
+
+    async getEngineAuthStatus(
+      query: HostEngineAuthStatusQuery,
+    ): Promise<HostEngineAuthStatusResponse> {
+      if (typeof acpService.getEngineAuthStatus !== 'function') {
+        throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 认证状态服务不可用')
+      }
+      const status = await acpService.getEngineAuthStatus(query.engineId, {
+        ...(query.refresh ? { refresh: true } : {}),
+      })
+      return { status }
+    },
+
+    async authenticateEngine(
+      req: HostEngineAuthenticateRequest,
+    ): Promise<HostEngineAuthenticateResponse> {
+      if (typeof acpService.authenticateEngine !== 'function') {
+        throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 认证登录服务不可用')
+      }
+      return acpService.authenticateEngine(req.engineId, req.methodId)
+    },
+
+    async logoutEngine(req: HostEngineLogoutRequest): Promise<HostEngineLogoutResponse> {
+      if (typeof acpService.logoutEngine !== 'function') {
+        throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 退出登录服务不可用')
+      }
+      return acpService.logoutEngine(req.engineId)
+    },
+
+    hasAuthTerminalSession(loginSessionId: string): boolean {
+      return typeof acpService.hasAuthTerminalSession === 'function'
+        ? acpService.hasAuthTerminalSession(loginSessionId)
+        : false
+    },
+
+    async pollAuthTerminal(query: HostAuthTerminalPollQuery): Promise<HostAuthTerminalResponse> {
+      if (typeof acpService.pollAuthTerminal !== 'function') {
+        throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 认证终端服务不可用')
+      }
+      return acpService.pollAuthTerminal(query.loginSessionId, query.afterSeq)
+    },
+
+    async writeAuthTerminal(req: HostAuthTerminalWriteRequest): Promise<HostAuthTerminalResponse> {
+      if (typeof acpService.writeAuthTerminal !== 'function') {
+        throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 认证终端服务不可用')
+      }
+      return acpService.writeAuthTerminal(req.loginSessionId, req.input)
+    },
+
+    async cancelAuthTerminal(req: HostAuthTerminalCancelRequest): Promise<HostAuthTerminalResponse> {
+      if (typeof acpService.cancelAuthTerminal !== 'function') {
+        throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 认证终端服务不可用')
+      }
+      return acpService.cancelAuthTerminal(req.loginSessionId)
     },
 
     listCachedQuotas(): readonly ProviderQuotaSnapshot[] {
@@ -3928,6 +4126,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
         ...(summary.subagentCanCancel !== undefined
           ? { subagentCanCancel: summary.subagentCanCancel }
           : {}),
+        capabilities: summary.capabilities,
         session: summary,
         ...(engine ? { engine } : {}),
       }
@@ -4133,6 +4332,122 @@ export class MetisHostRuntime {
       return this.runtimes.find((candidate) => candidate.ownsSession(query.sessionId!))
     }
     return this.runtimes.find((candidate) => candidate.ownsProvider(query.provider))
+  }
+
+  private resolveRuntimeForEngine(engineId: string): HostEngineRuntime {
+    const trimmed = engineId.trim()
+    const explicit = this.runtimes.find((candidate) => candidate.ownsEngine?.(trimmed) === true)
+    if (explicit) return explicit
+    if (trimmed.startsWith('acp:')) {
+      const acpRuntime = this.runtimes.find((candidate) => candidate.protocol === 'acp')
+      if (acpRuntime) return acpRuntime
+    }
+    if (trimmed.toLowerCase() === 'dsh') {
+      const dshRuntime = this.runtimes.find((candidate) => candidate.protocol === 'dsh')
+      if (dshRuntime) return dshRuntime
+    }
+    throw new HostRuntimeError(404, 'ENGINE_NOT_FOUND', `未找到引擎 ${engineId}`)
+  }
+
+  private resolveRuntimeForAuthTerminal(loginSessionId: string): HostEngineRuntime {
+    const owner = this.runtimes.find(
+      (candidate) => candidate.hasAuthTerminalSession?.(loginSessionId) === true,
+    )
+    if (owner) return owner
+    const fallback = this.runtimes.find(
+      (candidate) =>
+        typeof candidate.pollAuthTerminal === 'function' ||
+        typeof candidate.writeAuthTerminal === 'function' ||
+        typeof candidate.cancelAuthTerminal === 'function',
+    )
+    if (fallback) return fallback
+    throw new HostRuntimeError(
+      404,
+      'AUTH_TERMINAL_NOT_FOUND',
+      `Unknown auth terminal session: ${loginSessionId}`,
+    )
+  }
+
+  async getEngineAuthStatus(
+    query: HostEngineAuthStatusQuery,
+  ): Promise<HostEngineAuthStatusResponse> {
+    const runtime = this.resolveRuntimeForEngine(query.engineId)
+    if (typeof runtime.getEngineAuthStatus !== 'function') {
+      return {
+        status: {
+          engineId: query.engineId,
+          supported: false,
+          state: 'unknown',
+          accounts: [],
+          authMethods: [],
+          checkedAtMs: Date.now(),
+        },
+      }
+    }
+    return runtime.getEngineAuthStatus(query)
+  }
+
+  async authenticateEngine(
+    req: HostEngineAuthenticateRequest,
+  ): Promise<HostEngineAuthenticateResponse> {
+    const runtime = this.resolveRuntimeForEngine(req.engineId)
+    if (typeof runtime.authenticateEngine !== 'function') {
+      return {
+        ok: false,
+        supported: false,
+        mode: 'agent',
+        message: 'Engine does not support authentication',
+      }
+    }
+    return runtime.authenticateEngine(req)
+  }
+
+  async logoutEngine(req: HostEngineLogoutRequest): Promise<HostEngineLogoutResponse> {
+    const runtime = this.resolveRuntimeForEngine(req.engineId)
+    if (typeof runtime.logoutEngine !== 'function') {
+      return {
+        ok: false,
+        supported: false,
+        message: 'Engine does not support logout',
+      }
+    }
+    return runtime.logoutEngine(req)
+  }
+
+  async pollAuthTerminal(query: HostAuthTerminalPollQuery): Promise<HostAuthTerminalResponse> {
+    const runtime = this.resolveRuntimeForAuthTerminal(query.loginSessionId)
+    if (typeof runtime.pollAuthTerminal !== 'function') {
+      throw new HostRuntimeError(
+        404,
+        'AUTH_TERMINAL_NOT_FOUND',
+        `Unknown auth terminal session: ${query.loginSessionId}`,
+      )
+    }
+    return runtime.pollAuthTerminal(query)
+  }
+
+  async writeAuthTerminal(req: HostAuthTerminalWriteRequest): Promise<HostAuthTerminalResponse> {
+    const runtime = this.resolveRuntimeForAuthTerminal(req.loginSessionId)
+    if (typeof runtime.writeAuthTerminal !== 'function') {
+      throw new HostRuntimeError(
+        404,
+        'AUTH_TERMINAL_NOT_FOUND',
+        `Unknown auth terminal session: ${req.loginSessionId}`,
+      )
+    }
+    return runtime.writeAuthTerminal(req)
+  }
+
+  async cancelAuthTerminal(req: HostAuthTerminalCancelRequest): Promise<HostAuthTerminalResponse> {
+    const runtime = this.resolveRuntimeForAuthTerminal(req.loginSessionId)
+    if (typeof runtime.cancelAuthTerminal !== 'function') {
+      throw new HostRuntimeError(
+        404,
+        'AUTH_TERMINAL_NOT_FOUND',
+        `Unknown auth terminal session: ${req.loginSessionId}`,
+      )
+    }
+    return runtime.cancelAuthTerminal(req)
   }
 
   async listEngines(): Promise<HostEnginesListResponse> {
@@ -4922,6 +5237,128 @@ export function createHostRuntimeFetchHandler(
           ...(sourceKey ? { sourceKey } : {}),
           ...(mode ? { mode } : {}),
         })
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.engineAuthStatus && method === 'GET') {
+        const engineId = optStr(url.searchParams.get('engineId'))
+        if (!engineId) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Missing required query param: engineId',
+            },
+            400,
+          )
+        }
+        const rawRefresh = url.searchParams.get('refresh')
+        const refresh = rawRefresh === '1' || rawRefresh === 'true'
+        const result = await hostRuntime.getEngineAuthStatus({
+          engineId,
+          ...(refresh ? { refresh: true } : {}),
+        })
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.engineAuthenticate && method === 'POST') {
+        const body = await readJsonObject(request)
+        const engineId = optStr(body.engineId)
+        const methodId = optStr(body.methodId)
+        if (!engineId || !methodId) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Missing required fields: engineId and methodId',
+            },
+            400,
+          )
+        }
+        const result = await hostRuntime.authenticateEngine({ engineId, methodId })
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.engineLogout && method === 'POST') {
+        const body = await readJsonObject(request)
+        const engineId = optStr(body.engineId)
+        if (!engineId) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Missing required field: engineId',
+            },
+            400,
+          )
+        }
+        const result = await hostRuntime.logoutEngine({ engineId })
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.engineAuthTerminal && method === 'GET') {
+        const loginSessionId = optStr(url.searchParams.get('loginSessionId'))
+        if (!loginSessionId) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Missing required query param: loginSessionId',
+            },
+            400,
+          )
+        }
+        const afterSeq = parseOptionalNonNegInt(url.searchParams.get('afterSeq'))
+        const result = await hostRuntime.pollAuthTerminal({
+          loginSessionId,
+          ...(afterSeq !== undefined ? { afterSeq } : {}),
+        })
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.engineAuthTerminal && method === 'POST') {
+        const body = await readJsonObject(request)
+        const loginSessionId = optStr(body.loginSessionId)
+        const input = typeof body.input === 'string' ? body.input : undefined
+        if (!loginSessionId || input === undefined || input.length === 0) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Missing required fields: loginSessionId and input',
+            },
+            400,
+          )
+        }
+        if (input.length > MAX_AUTH_TERMINAL_INPUT_CHARS) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: `Input exceeds maximum length (${MAX_AUTH_TERMINAL_INPUT_CHARS} characters)`,
+            },
+            400,
+          )
+        }
+        const result = await hostRuntime.writeAuthTerminal({ loginSessionId, input })
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.engineAuthTerminal && method === 'DELETE') {
+        const querySessionId = optStr(url.searchParams.get('loginSessionId'))
+        const body = querySessionId ? {} : await readJsonObject(request, { allowEmpty: true })
+        const loginSessionId = querySessionId ?? optStr(body.loginSessionId)
+        if (!loginSessionId) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Missing required loginSessionId',
+            },
+            400,
+          )
+        }
+        const result = await hostRuntime.cancelAuthTerminal({ loginSessionId })
         return jsonResponse(result)
       }
 

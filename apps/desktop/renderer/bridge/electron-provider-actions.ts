@@ -12,6 +12,7 @@ import {
   removeNodeQuota,
   replaceNodeQuotas,
   setNodeQuotaRefreshing,
+  upsertEngineAuthStatusInState,
   upsertExternalEngineInState,
   upsertNodeQuotaSnapshot,
 } from "./quota-store";
@@ -53,6 +54,12 @@ export type ElectronProviderActions = Pick<
   | "disconnectExternalEngine"
   | "saveCustomExternalEngine"
   | "deleteCustomExternalEngine"
+  | "getEngineAuthStatus"
+  | "authenticateEngine"
+  | "logoutEngine"
+  | "pollAuthTerminal"
+  | "writeAuthTerminal"
+  | "cancelAuthTerminal"
   | "refreshExternalQuota"
   | "refreshQuota"
 >;
@@ -110,7 +117,21 @@ export function createElectronProviderActions(
 ): ElectronProviderActions {
   const { api, state, emit, recordError } = deps;
 
-  return {
+  const normalizeDriverId = (engineId: string): string =>
+    engineId.replace(/^acp:/u, "").trim();
+
+  const findEngineAuthState = (
+    nodeId: string,
+    engineId: string,
+  ): string | undefined => {
+    const driverId = normalizeDriverId(engineId);
+    const engine = (state.externalEnginesByNode?.[nodeId] ?? []).find(
+      (item) => item.id === driverId || `acp:${item.id}` === engineId,
+    );
+    return engine?.authStatus?.state;
+  };
+
+  const actions: ElectronProviderActions = {
     async saveProviderConfig(nodeId, input) {
       const ops: Array<{
         op: "set" | "unset";
@@ -460,6 +481,257 @@ export function createElectronProviderActions(
       emit();
       return { ok: true };
     },
+    async getEngineAuthStatus(nodeId, engineId, refresh) {
+      if (!api.runtime?.engineAuthStatus) {
+        return {
+          ok: true,
+          supported: false,
+          status: {
+            engineId,
+            supported: false,
+            state: "unknown",
+            accounts: [],
+            authMethods: [],
+            checkedAtMs: Date.now(),
+          },
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.engineAuthStatus?.({
+          nodeId,
+          engineId,
+          ...(refresh ? { refresh: true } : {}),
+        }),
+      );
+      if (!res?.ok) {
+        return {
+          ok: false,
+          code: res?.code,
+          error: formatUserError(res?.error),
+        };
+      }
+      const status = res.data?.status;
+      if (status) {
+        const prevAuthState = findEngineAuthState(nodeId, engineId);
+        if (upsertEngineAuthStatusInState(state, nodeId, engineId, status)) {
+          emit();
+        }
+        if (
+          status.state === "authenticated" &&
+          prevAuthState !== "authenticated"
+        ) {
+          const driverId = normalizeDriverId(engineId);
+          if (driverId) {
+            void actions.refreshQuota(nodeId, `acp:${driverId}`, "auto");
+            void actions.listExternalEngines?.(nodeId, { probe: false });
+          }
+        }
+      }
+      return {
+        ok: true,
+        supported: status?.supported ?? false,
+        ...(status ? { status } : {}),
+      };
+    },
+    async authenticateEngine(nodeId, engineId, methodId) {
+      if (!api.runtime?.engineAuthenticate) {
+        return {
+          ok: true,
+          response: {
+            ok: false,
+            supported: false,
+            mode: "agent",
+            message: "当前宿主暂不支持应用内一键登录，请复制命令在终端执行",
+          },
+        };
+      }
+      const prevAuthState = findEngineAuthState(nodeId, engineId);
+      const res = await safeInvoke(() =>
+        api.runtime?.engineAuthenticate?.({ nodeId, engineId, methodId }),
+      );
+      if (!res?.ok || !res.data) {
+        return {
+          ok: false,
+          code: res?.code,
+          error: formatUserError(res?.error),
+        };
+      }
+      const data = res.data;
+      if (data.status) {
+        if (upsertEngineAuthStatusInState(state, nodeId, engineId, data.status)) {
+          emit();
+        }
+        if (
+          data.status.state === "authenticated" &&
+          prevAuthState !== "authenticated"
+        ) {
+          const driverId = normalizeDriverId(engineId);
+          if (driverId) {
+            void actions.refreshQuota(nodeId, `acp:${driverId}`, "auto");
+            void actions.listExternalEngines?.(nodeId, { probe: false });
+          }
+        }
+      }
+      return { ok: true, response: data };
+    },
+    async logoutEngine(nodeId, engineId) {
+      if (!api.runtime?.engineLogout) {
+        return {
+          ok: true,
+          response: {
+            ok: false,
+            supported: false,
+            message: "当前宿主暂不支持应用内退出登录",
+          },
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.engineLogout?.({ nodeId, engineId }),
+      );
+      if (!res?.ok || !res.data) {
+        return {
+          ok: false,
+          code: res?.code,
+          error:
+            res?.code === "ENGINE_BUSY"
+              ? "该引擎有正在运行的会话，请先停止会话后再退出登录"
+              : formatUserError(res?.error),
+        };
+      }
+      const data = res.data;
+      const driverId = normalizeDriverId(engineId);
+      let mutated = false;
+      if (data.ok && driverId) {
+        if (removeNodeQuota(state, nodeId, `acp:${driverId}`)) {
+          mutated = true;
+        }
+      }
+      if (data.status) {
+        if (
+          upsertEngineAuthStatusInState(state, nodeId, engineId, data.status, {
+            clearQuota: data.ok,
+          })
+        ) {
+          mutated = true;
+        }
+      } else if (data.ok && driverId) {
+        const list = state.externalEnginesByNode?.[nodeId];
+        const existing = list?.find((item) => item.id === driverId);
+        if (existing?.quota) {
+          upsertExternalEngineInState(state, nodeId, {
+            ...existing,
+            quota: undefined,
+          });
+          mutated = true;
+        }
+      }
+      if (mutated) {
+        emit();
+      }
+      if (data.ok) {
+        void actions.listExternalEngines?.(nodeId, { probe: false });
+      }
+      return { ok: true, response: data };
+    },
+    async pollAuthTerminal(nodeId, loginSessionId, afterSeq) {
+      if (!api.runtime?.authTerminalPoll) {
+        return {
+          ok: false,
+          supported: false,
+          error: "当前宿主暂不支持内置登录终端",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.authTerminalPoll?.({
+          nodeId,
+          loginSessionId,
+          ...(afterSeq !== undefined ? { afterSeq } : {}),
+        }),
+      );
+      if (!res?.ok || !res.data) {
+        return {
+          ok: false,
+          code: res?.code,
+          error: formatUserError(res?.error),
+        };
+      }
+      const data = res.data;
+      const rawSupported = (data as { readonly supported?: boolean }).supported;
+      const targetEngineId =
+        data.authStatus?.engineId || data.terminalSession.engineId;
+      if (data.authStatus && targetEngineId) {
+        const prevAuthState = findEngineAuthState(nodeId, targetEngineId);
+        if (
+          upsertEngineAuthStatusInState(
+            state,
+            nodeId,
+            targetEngineId,
+            data.authStatus,
+          )
+        ) {
+          emit();
+        }
+        const transitionedToAuthed =
+          data.authStatus.state === "authenticated" &&
+          (prevAuthState !== "authenticated" ||
+            (data.terminalSession.state === "exited" &&
+              data.terminalSession.exitCode === 0));
+        if (transitionedToAuthed) {
+          const driverId = normalizeDriverId(targetEngineId);
+          if (driverId) {
+            void actions.refreshQuota(nodeId, `acp:${driverId}`, "auto");
+            void actions.listExternalEngines?.(nodeId, { probe: false });
+          }
+        }
+      } else if (
+        data.terminalSession.state === "exited" &&
+        data.terminalSession.exitCode === 0 &&
+        targetEngineId
+      ) {
+        const driverId = normalizeDriverId(targetEngineId);
+        if (driverId) {
+          void actions.refreshQuota(nodeId, `acp:${driverId}`, "auto");
+          void actions.listExternalEngines?.(nodeId, { probe: false });
+        }
+      }
+      return {
+        ok: true,
+        response: data,
+        ...(rawSupported !== undefined ? { supported: rawSupported } : {}),
+      };
+    },
+    async writeAuthTerminal(nodeId, loginSessionId, input) {
+      if (!api.runtime?.authTerminalWrite) {
+        return { ok: false, error: "当前宿主暂不支持内置登录终端" };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.authTerminalWrite?.({ nodeId, loginSessionId, input }),
+      );
+      if (!res?.ok || !res.data) {
+        return {
+          ok: false,
+          code: res?.code,
+          error: formatUserError(res?.error),
+        };
+      }
+      return { ok: true, response: res.data };
+    },
+    async cancelAuthTerminal(nodeId, loginSessionId) {
+      if (!api.runtime?.authTerminalCancel) {
+        return { ok: false, error: "当前宿主暂不支持内置登录终端" };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.authTerminalCancel?.({ nodeId, loginSessionId }),
+      );
+      if (!res?.ok || !res.data) {
+        return {
+          ok: false,
+          code: res?.code,
+          error: formatUserError(res?.error),
+        };
+      }
+      return { ok: true, response: res.data };
+    },
     async refreshExternalQuota(nodeId, driverId) {
       const invokeQuota:
         | (() => Promise<ElectronIpcResult<HostQuotasResponse>> | undefined)
@@ -595,4 +867,6 @@ export function createElectronProviderActions(
       }
     },
   };
+
+  return actions;
 }

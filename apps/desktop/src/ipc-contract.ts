@@ -1,5 +1,9 @@
 import type {
+  HostAuthTerminalResponse,
   HostCreateSessionResponse,
+  HostEngineAuthStatusResponse,
+  HostEngineAuthenticateResponse,
+  HostEngineLogoutResponse,
   HostEnginesListResponse,
   HostPromptDeliveryMode,
   HostQuotasResponse,
@@ -66,6 +70,12 @@ export const METIS_IPC_CHANNELS = {
   runtimeEngines: "metis:runtime:engines",
   runtimeQuotas: "metis:runtime:quotas",
   runtimeQuotaRefresh: "metis:runtime:quotaRefresh",
+  runtimeEngineAuthStatus: "metis:runtime:engineAuthStatus",
+  runtimeEngineAuthenticate: "metis:runtime:engineAuthenticate",
+  runtimeEngineLogout: "metis:runtime:engineLogout",
+  runtimeAuthTerminalPoll: "metis:runtime:authTerminalPoll",
+  runtimeAuthTerminalWrite: "metis:runtime:authTerminalWrite",
+  runtimeAuthTerminalCancel: "metis:runtime:authTerminalCancel",
   runtimeSessions: "metis:runtime:sessions",
   runtimeSessionEvents: "metis:runtime:sessionEvents",
   runtimeSessionConfig: "metis:runtime:sessionConfig",
@@ -426,6 +436,28 @@ export interface RuntimeSessionQuestionRequest extends SessionScopedRequest {
 export interface RuntimeQuotaRefreshRequest extends NodeScopedRequest {
   readonly sourceKey?: string;
   readonly mode?: "manual" | "auto";
+}
+export interface RuntimeEngineAuthStatusRequest extends NodeScopedRequest {
+  readonly engineId: string;
+  readonly refresh?: boolean;
+}
+export interface RuntimeEngineAuthenticateRequest extends NodeScopedRequest {
+  readonly engineId: string;
+  readonly methodId: string;
+}
+export interface RuntimeEngineLogoutRequest extends NodeScopedRequest {
+  readonly engineId: string;
+}
+export interface RuntimeAuthTerminalPollRequest extends NodeScopedRequest {
+  readonly loginSessionId: string;
+  readonly afterSeq?: number;
+}
+export interface RuntimeAuthTerminalWriteRequest extends NodeScopedRequest {
+  readonly loginSessionId: string;
+  readonly input: string;
+}
+export interface RuntimeAuthTerminalCancelRequest extends NodeScopedRequest {
+  readonly loginSessionId: string;
 }
 export interface SessionPinRequest extends SessionScopedRequest {
   readonly pinned: boolean;
@@ -807,6 +839,24 @@ export interface MetisDesktopBridge {
     quotaRefresh(
       req: RuntimeQuotaRefreshRequest,
     ): Promise<IpcResult<HostQuotasResponse>>;
+    engineAuthStatus(
+      req: RuntimeEngineAuthStatusRequest,
+    ): Promise<IpcResult<HostEngineAuthStatusResponse>>;
+    engineAuthenticate(
+      req: RuntimeEngineAuthenticateRequest,
+    ): Promise<IpcResult<HostEngineAuthenticateResponse>>;
+    engineLogout(
+      req: RuntimeEngineLogoutRequest,
+    ): Promise<IpcResult<HostEngineLogoutResponse>>;
+    authTerminalPoll(
+      req: RuntimeAuthTerminalPollRequest,
+    ): Promise<IpcResult<HostAuthTerminalResponse>>;
+    authTerminalWrite(
+      req: RuntimeAuthTerminalWriteRequest,
+    ): Promise<IpcResult<HostAuthTerminalResponse>>;
+    authTerminalCancel(
+      req: RuntimeAuthTerminalCancelRequest,
+    ): Promise<IpcResult<HostAuthTerminalResponse>>;
     sessions(
       req: NodeScopedRequest,
     ): Promise<IpcResult<HostSessionsListResponse>>;

@@ -1,5 +1,9 @@
 import type {
+  HostAuthTerminalResponse,
   HostCreateSessionResponse,
+  HostEngineAuthStatusResponse,
+  HostEngineAuthenticateResponse,
+  HostEngineLogoutResponse,
   HostEnginesListResponse,
   HostPermissionMode,
   HostPromptDeliveryMode,
@@ -400,6 +404,34 @@ export interface ElectronDesktopApi {
       sourceKey?: string;
       mode?: "manual" | "auto";
     }): RpcRes<HostQuotasResponse>;
+    engineAuthStatus?(req: {
+      nodeId: string;
+      engineId: string;
+      refresh?: boolean;
+    }): RpcRes<HostEngineAuthStatusResponse>;
+    engineAuthenticate?(req: {
+      nodeId: string;
+      engineId: string;
+      methodId: string;
+    }): RpcRes<HostEngineAuthenticateResponse>;
+    engineLogout?(req: {
+      nodeId: string;
+      engineId: string;
+    }): RpcRes<HostEngineLogoutResponse>;
+    authTerminalPoll?(req: {
+      nodeId: string;
+      loginSessionId: string;
+      afterSeq?: number;
+    }): RpcRes<HostAuthTerminalResponse>;
+    authTerminalWrite?(req: {
+      nodeId: string;
+      loginSessionId: string;
+      input: string;
+    }): RpcRes<HostAuthTerminalResponse>;
+    authTerminalCancel?(req: {
+      nodeId: string;
+      loginSessionId: string;
+    }): RpcRes<HostAuthTerminalResponse>;
     sessions?(req: { nodeId: string }): RpcRes<HostSessionsListResponse>;
     sessionEvents(req: {
       nodeId: string;

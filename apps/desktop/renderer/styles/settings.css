@@ -718,6 +718,145 @@
   flex-wrap: wrap;
 }
 
+/* External Engine Auth & Controlled Login Terminal */
+.st-engine-head-left {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.st-auth-account-pill {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.st-auth-panel {
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--metis-bg-surface);
+  border: 1px solid var(--metis-border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.st-auth-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.st-auth-method-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.st-auth-action-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.st-auth-cmd-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--metis-bg-code);
+  border: 1px solid var(--metis-border-hairline);
+  font-size: 11.5px;
+  color: var(--metis-text-secondary);
+  overflow-x: auto;
+}
+.st-auth-cmd-fallback code {
+  user-select: text;
+  -webkit-user-select: text;
+  white-space: nowrap;
+}
+.st-auth-agent-handoff {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--metis-bg-canvas);
+  border: 1px solid var(--metis-border-subtle);
+}
+.st-auth-terminal {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--metis-bg-code);
+  border: 1px solid var(--metis-border-subtle);
+}
+.st-auth-terminal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.st-auth-terminal-output {
+  margin: 0;
+  padding: 8px 9px;
+  max-height: 180px;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--metis-bg-chrome);
+  border: 1px solid var(--metis-border-hairline);
+  font-size: 11.5px;
+  line-height: 1.48;
+  color: var(--metis-text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.st-auth-terminal-urls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.st-auth-url-btn {
+  border: 1px solid var(--metis-border-subtle);
+  background: var(--metis-bg-surface);
+  color: var(--metis-accent);
+}
+.st-auth-url-btn:hover {
+  border-color: var(--metis-accent);
+  background: var(--metis-accent-subtle);
+  color: var(--metis-text-primary);
+}
+.st-auth-terminal-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.st-auth-terminal-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.st-auth-terminal-banner.ok {
+  color: var(--metis-status-online);
+}
+.st-auth-terminal-banner.error {
+  color: var(--metis-status-danger);
+}
+@media (prefers-reduced-motion: reduce) {
+  .st-ghost-btn,
+  .st-input,
+  .st-select,
+  .st-auth-url-btn {
+    transition: none;
+  }
+}
+
 /* Remote Directory Picker Modal */
 .remote-dir-modal {
   width: min(560px, 92vw);
