@@ -1,7 +1,16 @@
 import type {
+  HostElicitationFieldSchema,
+  HostElicitationFormSchema,
+  HostPendingQuestion,
   HostQuotaRefreshRequest,
   HostQuotasResponse,
   HostRuntimeEngineDescriptor,
+  HostSessionConfigChoice,
+  HostSessionConfigOption,
+  MetisElicitationAction,
+  MetisPlanEntry,
+  MetisPlanSnapshot,
+  MetisQuestionMode,
   ProviderQuotaSnapshot,
   QuotaMeter,
   QuotaPool,
@@ -32,6 +41,7 @@ import type {
   CreateWorkspaceWorktreeOptions,
   CreateWorkspaceWorktreeResult,
   DraftGitConfig,
+  ElicitationReplyPayload,
   ForkSessionOptions,
   LastUndoArchive,
   ListWorkspaceWorktreesOptions,
@@ -67,9 +77,18 @@ import type {
 } from "./types-workspace";
 
 export type {
+  HostElicitationFieldSchema,
+  HostElicitationFormSchema,
+  HostPendingQuestion,
   HostQuotaRefreshRequest,
   HostQuotasResponse,
   HostRuntimeEngineDescriptor,
+  HostSessionConfigChoice,
+  HostSessionConfigOption,
+  MetisElicitationAction,
+  MetisPlanEntry,
+  MetisPlanSnapshot,
+  MetisQuestionMode,
   ProviderQuotaSnapshot,
   QuotaMeter,
   QuotaPool,
@@ -109,6 +128,7 @@ export type {
   CreateWorkspaceWorktreeResult,
   DiffCommentPayload,
   DraftGitConfig,
+  ElicitationReplyPayload,
   ForkSessionOptions,
   LastUndoArchive,
   ListWorkspaceWorktreesOptions,
@@ -298,6 +318,8 @@ export interface SessionItem {
   model?: string;
   permissionPreset?: PermissionMode;
   effort?: ReasoningEffort;
+  plan?: MetisPlanSnapshot | null;
+  configOptions?: readonly HostSessionConfigOption[];
   queuedCount?: number;
   turnChanges?: TurnChangeAnnouncement[];
   imageLimits?: SessionImageLimits;
@@ -501,6 +523,16 @@ export interface RendererBridge {
   ): Promise<boolean>;
   answerQuestion(questionId: string, answer: string): Promise<boolean>;
   respondQuestion(itemId: string, answer: string): Promise<boolean>;
+  respondElicitation?(
+    itemId: string,
+    reply: ElicitationReplyPayload,
+  ): Promise<boolean>;
+  setSessionConfigOption?(
+    sessionId: string,
+    configId: string,
+    value: string | boolean,
+  ): Promise<{ ok: boolean; error?: string }>;
+  openExternalUrl?(url: string): Promise<{ ok: boolean; error?: string }>;
   exportMarkdown(sessionId: string): string;
   selectModel(
     nodeId: string,

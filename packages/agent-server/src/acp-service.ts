@@ -13,8 +13,15 @@ import {
 import { readFile, readdir, rmdir, stat, unlink } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
 import {
+  parseMetisElicitationAction,
+  parseMetisPlanEntryPriority,
+  parseMetisPlanEntryStatus,
+  sanitizeExternalElicitationUrl,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
+  type MetisElicitationAction,
+  type MetisPlanEntry,
+  type MetisPlanSnapshot,
   type ProviderQuotaSnapshot,
   type QuotaErrorCode,
   type QuotaSnapshotStatus,
@@ -57,6 +64,9 @@ import {
   type AcpAgentCapabilities,
   type AcpAuthMethod,
   type AcpConfigOption,
+  type AcpElicitationFormSchema,
+  type AcpElicitationRequest,
+  type AcpElicitationResponse,
   type AcpEngineDriver,
   type AcpEngineStatus,
   type AcpMcpServerSpec,
@@ -97,6 +107,7 @@ export const ACP_ROUTES = {
   sessionPermissionMode: `${ACP_ROUTE_PREFIX}/sessions/permission-mode`,
   sessionCancel: `${ACP_ROUTE_PREFIX}/sessions/cancel`,
   sessionPermission: `${ACP_ROUTE_PREFIX}/sessions/permission`,
+  sessionElicitation: `${ACP_ROUTE_PREFIX}/sessions/elicitation`,
   sessionClose: `${ACP_ROUTE_PREFIX}/sessions/close`,
   sessionArchive: `${ACP_ROUTE_PREFIX}/sessions/archive`,
   sessionRestore: `${ACP_ROUTE_PREFIX}/sessions/restore`,
@@ -115,7 +126,11 @@ export type AcpServiceErrorCode =
   | 'ATTACHMENT_NOT_FOUND'
   | 'INVALID_REQUEST'
 
-export type AcpTrackedSessionState = AcpSessionState | 'waiting_permission' | 'error'
+export type AcpTrackedSessionState =
+  | AcpSessionState
+  | 'waiting_permission'
+  | 'waiting_elicitation'
+  | 'error'
 export type AcpSubagentMode = 'one-shot' | 'continuable' | 'unknown'
 export type AcpSubagentChildMode = 'one-shot' | 'continuable' | 'external' | 'unknown'
 export type AcpSubagentSource = 'protocol' | 'agy-brain'
@@ -185,6 +200,7 @@ export interface AcpEngineSummary {
   readonly supportsAudioPrompt?: boolean
   readonly authMethods?: readonly AcpAuthMethod[]
   readonly models?: readonly AcpModelCatalogItem[]
+  readonly defaultConfigOptions?: readonly AcpConfigOption[]
   readonly tier?: AcpTierInfo
   readonly quota?: QuotaSnapshot
   readonly quotaRefreshing?: boolean
@@ -232,6 +248,20 @@ export interface AcpPendingPermissionView {
   readonly createdAtMs: number
 }
 
+export interface AcpPendingElicitationView {
+  readonly requestId: string
+  readonly elicitationId?: string
+  readonly sessionId: string
+  readonly mode: 'form' | 'url'
+  readonly title?: string
+  readonly message: string
+  readonly url?: string
+  readonly urlLocalhost?: boolean
+  readonly schema?: AcpElicitationFormSchema
+  readonly awaitingExternal?: boolean
+  readonly createdAtMs: number
+}
+
 export interface AcpBroadcastQuotaUpdateEvent {
   readonly kind: 'quota_update'
   readonly snapshot: QuotaSnapshot
@@ -242,7 +272,46 @@ export interface AcpBroadcastQuotaUpdateEvent {
   readonly tier?: AcpTierInfo
 }
 
-export type AcpSessionEvent = NormalizedSessionEvent | AcpBroadcastQuotaUpdateEvent
+export interface AcpQuestionRequestSessionEvent {
+  readonly kind: 'question_request'
+  readonly sessionId: string
+  readonly requestId: string
+  readonly elicitationId?: string
+  readonly mode: 'form' | 'url'
+  readonly title?: string
+  readonly message?: string
+  readonly prompt?: string
+  readonly url?: string
+  readonly schema?: AcpElicitationFormSchema
+  readonly awaitingExternal?: boolean
+  readonly source: 'acp'
+}
+
+export interface AcpQuestionResolvedSessionEvent {
+  readonly kind: 'question_resolved'
+  readonly sessionId: string
+  readonly requestId: string
+  readonly elicitationId?: string
+  readonly action?: MetisElicitationAction
+  readonly status?: 'resolved' | 'cancelled' | 'declined' | 'completed'
+  readonly content?: Readonly<Record<string, unknown>>
+  readonly note?: string
+}
+
+export interface AcpSystemNoticeSessionEvent {
+  readonly kind: 'system_notice'
+  readonly sessionId: string
+  readonly label: string
+  readonly detail: string
+  readonly form?: string
+}
+
+export type AcpSessionEvent =
+  | NormalizedSessionEvent
+  | AcpBroadcastQuotaUpdateEvent
+  | AcpQuestionRequestSessionEvent
+  | AcpQuestionResolvedSessionEvent
+  | AcpSystemNoticeSessionEvent
 
 export interface AcpSessionEventEnvelope {
   readonly seq: number
@@ -271,10 +340,12 @@ export interface AcpSessionSummary {
   readonly branch?: string
   readonly configOptions: readonly AcpConfigOption[]
   readonly availableCommands: readonly AcpSlashCommand[]
+  readonly plan?: MetisPlanSnapshot | null
   readonly tier?: AcpTierInfo
   readonly usage?: AcpUsageSnapshot
   readonly lastTelemetry?: AcpTurnTelemetry
   readonly pendingPermissions: readonly AcpPendingPermissionView[]
+  readonly pendingElicitations: readonly AcpPendingElicitationView[]
   readonly lastSeq: number
   readonly origin?: 'subagent'
   readonly parentSessionId?: string
@@ -308,6 +379,7 @@ export interface PersistedAcpSessionFile {
   readonly capabilities?: AcpAgentCapabilities
   readonly configOptions: readonly AcpConfigOption[]
   readonly availableCommands: readonly AcpSlashCommand[]
+  readonly plan?: MetisPlanSnapshot | null
   readonly tier?: AcpTierInfo
   readonly usage?: AcpUsageSnapshot
   readonly lastTelemetry?: AcpTurnTelemetry
@@ -375,6 +447,8 @@ interface EngineRuntimeCache {
   capabilities?: AcpAgentCapabilities
   authMethods?: readonly AcpAuthMethod[]
   models?: readonly AcpModelCatalogItem[]
+  defaultConfigOptions?: readonly AcpConfigOption[]
+  sessionOptionsProbed?: boolean
   tier?: AcpTierInfo
   quota?: QuotaSnapshot
   quotaFetchedAtMs?: number
@@ -390,6 +464,13 @@ interface PendingPermissionEntry {
   readonly view: AcpPendingPermissionView
   readonly grantKey?: string
   readonly resolve: (response: AcpPermissionResponse) => void
+}
+
+interface PendingElicitationEntry {
+  readonly view: AcpPendingElicitationView
+  readonly elicitationId?: string
+  readonly resolve: (response: AcpElicitationResponse) => void
+  resolved: boolean
 }
 
 interface TrackedSession {
@@ -416,6 +497,7 @@ interface TrackedSession {
   branch?: string
   configOptions: readonly AcpConfigOption[]
   availableCommands: readonly AcpSlashCommand[]
+  plan: MetisPlanSnapshot | null
   tier?: AcpTierInfo
   usage?: AcpUsageSnapshot
   lastTelemetry?: AcpTurnTelemetry
@@ -433,6 +515,7 @@ interface TrackedSession {
   compactedUpToSeq: number
   activePrompts: number
   readonly pendingPermissions: Map<string, PendingPermissionEntry>
+  readonly pendingElicitations: Map<string, PendingElicitationEntry>
 }
 
 interface AgyChildHydrationState {
@@ -1104,6 +1187,134 @@ function extractUserPromptContent(
   }
 }
 
+const STANDARD_EFFORT_CONFIG_IDS: readonly string[] = [
+  'thought_level',
+  'reasoning_effort',
+  'thinking_level',
+  'effort',
+  'variant',
+]
+
+/**
+ * Pure helper deriving an engine's `AcpModelCatalogItem[]` from ACP `configOptions`
+ * (e.g. returned by `session/options`, `session/new`, `session/resume`, or `config_options`
+ * notifications). Matches `category === 'model'` (or `id === 'model'`) and attaches
+ * reasoning/thinking effort choices when an effort option is advertised alongside it.
+ */
+export function deriveModelCatalogFromConfigOptions(
+  configOptions: readonly AcpConfigOption[],
+  effortConfigIds?: readonly string[],
+): AcpModelCatalogItem[] {
+  if (!Array.isArray(configOptions) || configOptions.length === 0) return []
+
+  const modelOption =
+    configOptions.find((opt) => opt.category?.toLowerCase() === 'model' && opt.options.length > 0) ??
+    configOptions.find((opt) => opt.id.toLowerCase() === 'model' && opt.options.length > 0)
+  if (!modelOption || modelOption.options.length === 0) return []
+
+  const preferredEffortIds = [...(effortConfigIds ?? []), ...STANDARD_EFFORT_CONFIG_IDS]
+  let effortOption: AcpConfigOption | undefined
+  for (const candidate of preferredEffortIds) {
+    const matched = configOptions.find(
+      (opt) => opt.id.toLowerCase() === candidate.toLowerCase() && opt.options.length > 0,
+    )
+    if (matched) {
+      effortOption = matched
+      break
+    }
+  }
+  if (!effortOption) {
+    effortOption = configOptions.find((opt) => {
+      if (opt.options.length === 0) return false
+      const cat = opt.category?.toLowerCase() ?? ''
+      return (
+        cat.includes('thought') ||
+        cat.includes('reason') ||
+        cat.includes('think') ||
+        cat.includes('effort')
+      )
+    })
+  }
+
+  const efforts =
+    effortOption && effortOption.options.length > 0
+      ? effortOption.options
+          .filter((choice) => typeof choice.value === 'string' && choice.value.trim().length > 0)
+          .map((choice) => ({
+            id: choice.value.trim(),
+            label: choice.name?.trim() || choice.value.trim(),
+          }))
+      : undefined
+  const defaultEffort = effortOption
+    ? (optStr(effortOption.currentValue) ?? optStr(effortOption.defaultValue) ?? efforts?.[0]?.id)
+    : undefined
+
+  const seen = new Set<string>()
+  const out: AcpModelCatalogItem[] = []
+  for (const choice of modelOption.options) {
+    const id = optStr(choice.value)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push({
+      id,
+      displayName: optStr(choice.name) ?? id,
+      ...(efforts && efforts.length > 0 ? { efforts } : {}),
+      ...(defaultEffort ? { defaultEffort } : {}),
+    })
+  }
+  return out
+}
+
+/**
+ * Redact values for fields marked `format: 'password'` before writing elicitation
+ * responses to event buffers or persisted session files.
+ */
+export function redactSensitiveElicitationContent(
+  content: Readonly<Record<string, unknown>> | undefined,
+  schema: AcpElicitationFormSchema | undefined,
+): Record<string, unknown> | undefined {
+  if (!content) return undefined
+  const redacted: Record<string, unknown> = {}
+  const properties = schema?.properties
+  for (const [key, value] of Object.entries(content)) {
+    const fieldSchema = properties?.[key]
+    const isPassword = fieldSchema?.format?.trim().toLowerCase() === 'password'
+    redacted[key] = isPassword ? '[REDACTED]' : value
+  }
+  return redacted
+}
+
+function normalizePersistedPlanSnapshot(raw: unknown): MetisPlanSnapshot | null {
+  if (!isRec(raw) || !Array.isArray(raw.entries)) return null
+  const entries: MetisPlanEntry[] = []
+  for (const item of raw.entries) {
+    if (!isRec(item)) continue
+    const content = optStr(item.content)
+    if (!content) continue
+    const id = optStr(item.id)
+    const status = parseMetisPlanEntryStatus(item.status) ?? 'pending'
+    const priority = parseMetisPlanEntryPriority(item.priority)
+    entries.push({
+      ...(id ? { id } : {}),
+      content,
+      ...(priority ? { priority } : {}),
+      status,
+    })
+  }
+  const planId = optStr(raw.planId)
+  const title = optStr(raw.title)
+  const updatedAtMs =
+    typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs)
+      ? raw.updatedAtMs
+      : undefined
+  return {
+    ...(planId ? { planId } : {}),
+    ...(title ? { title } : {}),
+    entries,
+    ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+  }
+}
+
 function deriveConfigMetadata(options: readonly AcpConfigOption[]): {
   readonly model?: string
   readonly mode?: string
@@ -1273,7 +1484,7 @@ function mapSubagentState(state?: AcpSubagentState): AcpTrackedSessionState | un
 }
 
 function isSubagentActiveState(state: AcpTrackedSessionState): boolean {
-  return state === 'running' || state === 'waiting_permission'
+  return state === 'running' || state === 'waiting_permission' || state === 'waiting_elicitation'
 }
 
 function updateSubagentTiming(
@@ -1457,7 +1668,7 @@ async function statAgyTranscriptFile(
   return undefined
 }
 
-function eventSignature(event: NormalizedSessionEvent): string {
+function eventSignature(event: AcpSessionEvent): string {
   return JSON.stringify(event)
 }
 
@@ -1552,6 +1763,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         spawnImpl: options.spawnImpl,
         onEvent: (sessionKey, event) => this.handleSessionEvent(sessionKey, event),
         onPermissionRequest: (sessionKey, req) => this.handlePermissionRequest(sessionKey, req),
+        onElicitationRequest: (sessionKey, req) => this.handleElicitationRequest(sessionKey, req),
       })
 
     if (!options.supervisor) {
@@ -1646,6 +1858,14 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             cache.status = 'ready'
           }
         }
+        if (
+          cache.status === 'ready' &&
+          !cache.models &&
+          !cache.sessionOptionsProbed &&
+          !driver.modelsProbeCommand
+        ) {
+          await this.probeSessionOptionsForEngine(driver, override)
+        }
         if (cache.status === 'ready' && !cache.quota && this.canProbeQuota(driver)) {
           void this.refreshDriverQuotaGuarded(driver, { mode: 'auto' }).catch(() => {})
         }
@@ -1656,7 +1876,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
   async connectEngine(
     driverId: string,
-    options: { readonly commandOverride?: string } = {},
+    options: { readonly commandOverride?: string; readonly cwd?: string } = {},
   ): Promise<AcpEngineSummary> {
     const driver = this.getDriver(driverId)
     if (!driver) {
@@ -1750,6 +1970,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (driver.modelsProbeCommand && driver.parseModelsProbeOutput) {
       const models = await this.runCliModelsProbe(driver, commandOverride)
       if (models.length > 0) cache.models = models
+    } else {
+      await this.probeSessionOptionsForEngine(
+        driver,
+        commandOverride,
+        options.cwd ? expandHostCwd(options.cwd) : undefined,
+      )
     }
 
     cache.status = 'ready'
@@ -2305,10 +2531,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     for (const key of reaped) {
       const tracked = this.trackedSessions.get(key)
       if (!tracked) continue
-      for (const pending of tracked.pendingPermissions.values()) {
-        pending.resolve({ outcome: { outcome: 'cancelled' } })
-      }
-      tracked.pendingPermissions.clear()
+      this.cancelPendingInteractions(tracked, { emitEvents: true, note: 'session_reaped' })
       if (tracked.activePrompts === 0) {
         tracked.state = 'idle'
       }
@@ -2351,6 +2574,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     cache.authMethods = session.authMethods
     if (created.tier) cache.tier = created.tier
     cache.status = 'ready'
+    this.backfillEngineCatalogFromConfigOptions(driver, created.configOptions)
 
     const meta = deriveConfigMetadata(created.configOptions)
     const tracked: TrackedSession = {
@@ -2375,12 +2599,14 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(params.branch ? { branch: params.branch } : {}),
       configOptions: created.configOptions,
       availableCommands: created.availableCommands,
+      plan: null,
       ...(created.tier ? { tier: created.tier } : {}),
       events: [],
       nextSeq: 1,
       compactedUpToSeq: 0,
       activePrompts: 0,
       pendingPermissions: new Map(),
+      pendingElicitations: new Map(),
     }
     this.trackedSessions.set(sessionKey, tracked)
     await this.ensureEnginePermissionBaseline(tracked)
@@ -2484,7 +2710,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         if (
           current.activePrompts === 0 &&
           current.state === 'running' &&
-          current.pendingPermissions.size === 0
+          current.pendingPermissions.size === 0 &&
+          current.pendingElicitations.size === 0
         ) {
           current.state = 'idle'
         }
@@ -2608,15 +2835,15 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       tracked.activePrompts = Math.max(0, tracked.activePrompts - 1)
       const isAlive = this.supervisor.getSession(params.sessionId) !== undefined
       if (tracked.activePrompts === 0 && !isAlive) {
-        for (const pending of tracked.pendingPermissions.values()) {
-          pending.resolve({ outcome: { outcome: 'cancelled' } })
-        }
-        tracked.pendingPermissions.clear()
+        this.cancelPendingInteractions(tracked, { emitEvents: true, note: 'session_disconnected' })
       }
       if (
         tracked.activePrompts === 0 &&
         tracked.pendingPermissions.size === 0 &&
-        (tracked.state === 'running' || (tracked.state === 'requires_action' && !isAlive))
+        tracked.pendingElicitations.size === 0 &&
+        (tracked.state === 'running' ||
+          ((tracked.state === 'requires_action' || tracked.state === 'waiting_elicitation') &&
+            !isAlive))
       ) {
         const alreadyEmittedIdle = tracked.events.some(
           (e) => e.seq >= turnStartSeq && e.event.kind === 'state_update' && e.event.state === 'idle',
@@ -2737,7 +2964,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   async setConfigOption(params: {
     readonly sessionId: string
     readonly configId: string
-    readonly value: string
+    readonly value: string | boolean
   }): Promise<readonly AcpConfigOption[]> {
     const tracked = this.trackedSessions.get(params.sessionId)
     if (!tracked) {
@@ -2756,14 +2983,26 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       params.configId,
       driver?.vendorPlugin?.effortConfigIds,
     )
+    const existingOpt = tracked.configOptions.find((o) => o.id === targetConfigId)
+    const resolvedType =
+      existingOpt?.type ?? (typeof params.value === 'boolean' ? 'boolean' : 'select')
     const managed = this.supervisor.getSession(params.sessionId)
     if (managed) {
-      const updated = await managed.client.setConfigOption(managed.sessionId, targetConfigId, params.value)
+      const updated = await managed.client.setConfigOption(
+        managed.sessionId,
+        targetConfigId,
+        params.value,
+        resolvedType,
+      )
       if (updated.length > 0) {
         tracked.configOptions = updated
+      } else if (existingOpt) {
+        tracked.configOptions = tracked.configOptions.map((o) =>
+          o.id === targetConfigId ? { ...o, currentValue: params.value } : o,
+        )
       }
     } else {
-      const hasExisting = tracked.configOptions.some((o) => o.id === targetConfigId)
+      const hasExisting = existingOpt !== undefined
       tracked.configOptions = hasExisting
         ? tracked.configOptions.map((o) =>
             o.id === targetConfigId ? { ...o, currentValue: params.value } : o,
@@ -2773,9 +3012,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             {
               id: targetConfigId,
               name: targetConfigId,
-              type: 'select',
+              type: resolvedType,
               currentValue: params.value,
-              options: [{ value: params.value, name: params.value }],
+              options:
+                typeof params.value === 'string'
+                  ? [{ value: params.value, name: params.value }]
+                  : [],
             },
           ]
     }
@@ -2825,17 +3067,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
     tracked.pendingPermissions.delete(params.requestId)
     const ts = this.now()
-    if (
-      tracked.pendingPermissions.size === 0 &&
-      (tracked.state === 'requires_action' || tracked.state === 'waiting_permission')
-    ) {
-      const managed = this.supervisor.getSession(params.sessionId)
-      const isPromptActive = tracked.activePrompts > 0 || managed?.running === true
-      tracked.state = isPromptActive ? 'running' : 'idle'
-      if (tracked.origin === 'subagent') {
-        tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, tracked.state, ts)
-      }
-    }
+    this.restoreTrackedSessionStateAfterAction(tracked, ts)
     tracked.lastActivityMs = ts
     if (params.rememberSession && !params.cancel && params.optionId && pending.grantKey) {
       const selectedOption = pending.view.options.find(
@@ -2851,6 +3083,86 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ? { outcome: { outcome: 'cancelled' } }
         : { outcome: { outcome: 'selected', optionId: params.optionId } }
     pending.resolve(response)
+  }
+
+  respondElicitation(params: {
+    readonly sessionId: string
+    readonly requestId: string
+    readonly action: MetisElicitationAction
+    readonly content?: Readonly<Record<string, unknown>>
+  }): {
+    readonly ok: true
+    readonly sessionId: string
+    readonly requestId: string
+    readonly action: MetisElicitationAction
+  } {
+    const tracked = this.trackedSessions.get(params.sessionId)
+    if (!tracked) {
+      throw new JsonRpcError(-32002, `Unknown ACP session: ${params.sessionId}`)
+    }
+    let matchedKey: string | undefined
+    let pending = tracked.pendingElicitations.get(params.requestId)
+    if (pending) {
+      matchedKey = params.requestId
+    } else {
+      for (const [key, entry] of tracked.pendingElicitations.entries()) {
+        if (entry.elicitationId === params.requestId) {
+          matchedKey = key
+          pending = entry
+          break
+        }
+      }
+    }
+    if (!pending || !matchedKey) {
+      throw new JsonRpcError(-32602, `Unknown elicitation request: ${params.requestId}`)
+    }
+    tracked.pendingElicitations.delete(matchedKey)
+    const ts = this.now()
+    this.restoreTrackedSessionStateAfterAction(tracked, ts)
+    tracked.lastActivityMs = ts
+
+    const safeContent =
+      params.action === 'accept'
+        ? redactSensitiveElicitationContent(params.content, pending.view.schema)
+        : undefined
+    const status =
+      params.action === 'accept'
+        ? 'resolved'
+        : params.action === 'decline'
+          ? 'declined'
+          : 'cancelled'
+
+    this.appendTrackedEvent(
+      tracked,
+      {
+        kind: 'question_resolved',
+        sessionId: tracked.sessionId,
+        requestId: pending.view.requestId,
+        ...(pending.elicitationId ? { elicitationId: pending.elicitationId } : {}),
+        action: params.action,
+        status,
+        ...(safeContent !== undefined ? { content: safeContent } : {}),
+      },
+      ts,
+    )
+    this.flushSessionNow(tracked)
+
+    if (!pending.resolved) {
+      pending.resolved = true
+      pending.resolve({
+        action: params.action,
+        ...(params.action === 'accept' && params.content !== undefined
+          ? { content: params.content }
+          : {}),
+      })
+    }
+
+    return {
+      ok: true,
+      sessionId: tracked.sessionId,
+      requestId: pending.view.requestId,
+      action: params.action,
+    }
   }
 
   async archiveSession(
@@ -2882,10 +3194,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     for (const id of allIds) {
       const entry = this.trackedSessions.get(id)
       if (!entry) continue
-      for (const pending of entry.pendingPermissions.values()) {
-        pending.resolve({ outcome: { outcome: 'cancelled' } })
-      }
-      entry.pendingPermissions.clear()
+      this.cancelPendingInteractions(entry, { emitEvents: true, note: 'session_archived' })
       try {
         await this.supervisor.closeSession(id)
       } catch {
@@ -2971,10 +3280,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     for (const id of idsToDelete) {
       const item = this.trackedSessions.get(id)
       if (item) {
-        for (const pending of item.pendingPermissions.values()) {
-          pending.resolve({ outcome: { outcome: 'cancelled' } })
-        }
-        item.pendingPermissions.clear()
+        this.cancelPendingInteractions(item, { emitEvents: false })
         item.state = 'idle'
         item.activePrompts = 0
       }
@@ -3025,10 +3331,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
     this.dirtySessions.clear()
     for (const tracked of this.trackedSessions.values()) {
-      for (const pending of tracked.pendingPermissions.values()) {
-        pending.resolve({ outcome: { outcome: 'cancelled' } })
-      }
-      tracked.pendingPermissions.clear()
+      this.cancelPendingInteractions(tracked, { emitEvents: false })
     }
     this.trackedSessions.clear()
     this.agyParentLastSyncAt.clear()
@@ -3076,6 +3379,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       cache.authMethods = session.authMethods
       if (created.tier) cache.tier = created.tier
       cache.status = 'ready'
+      this.backfillEngineCatalogFromConfigOptions(driver, created.configOptions)
 
       tracked.driverName = driver.displayName
       tracked.driverSessionId = created.sessionId
@@ -3157,8 +3461,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       entry.state === 'running' ||
       entry.state === 'requires_action' ||
       entry.state === 'waiting_permission' ||
+      entry.state === 'waiting_elicitation' ||
       entry.activePrompts > 0 ||
-      entry.pendingPermissions.size > 0
+      entry.pendingPermissions.size > 0 ||
+      entry.pendingElicitations.size > 0
     )
   }
 
@@ -3314,6 +3620,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ...(parent.branch ? { branch: parent.branch } : {}),
         configOptions: [],
         availableCommands: [],
+        plan: null,
         origin: 'subagent',
         parentSessionId: parent.sessionId,
         subagentMode: 'one-shot',
@@ -3326,6 +3633,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         compactedUpToSeq: 0,
         activePrompts: 0,
         pendingPermissions: new Map(),
+        pendingElicitations: new Map(),
       }
       child.subagentTiming = updateSubagentTiming(undefined, nextState, ts, {
         stopReason: event.stopReason,
@@ -3531,6 +3839,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             ...(currentParent.branch ? { branch: currentParent.branch } : {}),
             configOptions: [],
             availableCommands: [],
+            plan: null,
             ...(nextUsage ? { usage: nextUsage } : {}),
             ...(nextLastTelemetry ? { lastTelemetry: nextLastTelemetry } : {}),
             origin: 'subagent',
@@ -3546,6 +3855,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             compactedUpToSeq: 0,
             activePrompts: 0,
             pendingPermissions: new Map(),
+            pendingElicitations: new Map(),
           }
           if (currentParent.archived && child.state === 'running') {
             child.state = 'idle'
@@ -3846,7 +4156,22 @@ export class MetisAcpService implements HostExternalEngineRuntime {
               return
             }
           }
-          tracked.state = event.state
+          if (
+            event.state === 'idle' &&
+            (event.stopReason === 'error' ||
+              event.error !== undefined ||
+              !this.supervisor.getSession(sessionKey))
+          ) {
+            this.cancelPendingInteractions(tracked, {
+              emitEvents: true,
+              note: event.error?.message ?? 'session_ended',
+            })
+          }
+          const hasPendingInteraction =
+            tracked.pendingPermissions.size > 0 || tracked.pendingElicitations.size > 0
+          if (event.state !== 'running' || !hasPendingInteraction) {
+            tracked.state = event.state
+          }
           if (event.state === 'idle') {
             flushImmediately = true
             if (this.usesAgyBrainSidecar(tracked)) {
@@ -3879,11 +4204,86 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, tracked.state, ts)
         }
         break
-      case 'config_options':
+      case 'config_options': {
         tracked.configOptions = event.options
         this.syncDerivedConfigMeta(tracked)
+        const driver = this.getDriver(tracked.driverId)
+        if (driver) {
+          this.backfillEngineCatalogFromConfigOptions(driver, event.options)
+        }
         flushImmediately = true
         break
+      }
+      case 'plan': {
+        if (event.removed === true) {
+          tracked.plan = null
+        } else {
+          tracked.plan = {
+            ...(event.planId ? { planId: event.planId } : {}),
+            ...(event.title ? { title: event.title } : {}),
+            entries: event.entries.map((entry) => ({
+              ...(entry.id ? { id: entry.id } : {}),
+              content: entry.content,
+              ...(entry.priority ? { priority: entry.priority } : {}),
+              status: entry.status,
+            })),
+            updatedAtMs: ts,
+          }
+        }
+        flushImmediately = true
+        break
+      }
+      case 'elicitation_complete': {
+        let matchedKey: string | undefined
+        let pending: PendingElicitationEntry | undefined
+        if (tracked.pendingElicitations.has(event.elicitationId)) {
+          matchedKey = event.elicitationId
+          pending = tracked.pendingElicitations.get(event.elicitationId)
+        } else {
+          for (const [key, entry] of tracked.pendingElicitations.entries()) {
+            if (entry.elicitationId === event.elicitationId) {
+              matchedKey = key
+              pending = entry
+              break
+            }
+          }
+        }
+        if (matchedKey && pending) {
+          tracked.pendingElicitations.delete(matchedKey)
+          if (!pending.resolved) {
+            pending.resolved = true
+            pending.resolve({ action: 'accept' })
+          }
+          this.restoreTrackedSessionStateAfterAction(tracked, ts)
+          this.appendTrackedEvent(
+            tracked,
+            {
+              kind: 'question_resolved',
+              sessionId: tracked.sessionId,
+              requestId: pending.view.requestId,
+              elicitationId: event.elicitationId,
+              action: 'accept',
+              status: 'completed',
+            },
+            ts,
+          )
+        } else {
+          this.restoreTrackedSessionStateAfterAction(tracked, ts)
+          this.appendTrackedEvent(
+            tracked,
+            {
+              kind: 'question_resolved',
+              sessionId: tracked.sessionId,
+              requestId: event.elicitationId,
+              elicitationId: event.elicitationId,
+              status: 'completed',
+            },
+            ts,
+          )
+        }
+        this.flushSessionNow(tracked)
+        return
+      }
       case 'available_commands':
         tracked.availableCommands = event.commands
         break
@@ -4045,6 +4445,200 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     })
   }
 
+  private handleElicitationRequest(
+    sessionKey: string,
+    req: AcpElicitationRequest,
+  ): Promise<AcpElicitationResponse> {
+    const tracked = this.trackedSessions.get(sessionKey)
+    if (!tracked) {
+      return Promise.resolve({ action: 'cancel' })
+    }
+    const ts = this.now()
+    let safeUrl: string | undefined
+    let urlLocalhost = false
+
+    if (req.mode === 'url') {
+      const check = sanitizeExternalElicitationUrl(req.url ?? '')
+      if (!check.safe) {
+        this.appendTrackedEvent(
+          tracked,
+          {
+            kind: 'system_notice',
+            sessionId: sessionKey,
+            label: 'elicitation_blocked',
+            detail: `Blocked unsafe external elicitation URL (${check.reason ?? 'disallowed scheme'})`,
+            form: 'warning',
+          },
+          ts,
+        )
+        this.scheduleSessionFlush(sessionKey)
+        return Promise.resolve({ action: 'decline' })
+      }
+      safeUrl = check.url
+      urlLocalhost = check.isLocalhost === true
+    }
+
+    const preferredId = optStr(req.elicitationId)
+    const requestId =
+      preferredId && !tracked.pendingElicitations.has(preferredId) ? preferredId : randomUUID()
+    const view: AcpPendingElicitationView = {
+      requestId,
+      ...(preferredId ? { elicitationId: preferredId } : {}),
+      sessionId: sessionKey,
+      mode: req.mode,
+      ...(req.title ? { title: req.title } : {}),
+      message: req.message,
+      ...(safeUrl ? { url: safeUrl } : {}),
+      ...(urlLocalhost ? { urlLocalhost: true } : {}),
+      ...(req.schema ? { schema: req.schema } : {}),
+      ...(req.mode === 'url' ? { awaitingExternal: true } : {}),
+      createdAtMs: ts,
+    }
+
+    tracked.state = 'waiting_elicitation'
+    if (tracked.origin === 'subagent') {
+      tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, tracked.state, ts)
+    }
+
+    this.appendTrackedEvent(
+      tracked,
+      {
+        kind: 'question_request',
+        sessionId: sessionKey,
+        requestId,
+        ...(preferredId ? { elicitationId: preferredId } : {}),
+        mode: req.mode,
+        ...(req.title ? { title: req.title } : {}),
+        message: req.message,
+        prompt: req.message,
+        ...(safeUrl ? { url: safeUrl } : {}),
+        ...(req.schema ? { schema: req.schema } : {}),
+        ...(req.mode === 'url' ? { awaitingExternal: true } : {}),
+        source: 'acp',
+      },
+      ts,
+    )
+    this.flushSessionNow(tracked)
+
+    return new Promise<AcpElicitationResponse>((resolve) => {
+      tracked.pendingElicitations.set(requestId, {
+        view,
+        ...(preferredId ? { elicitationId: preferredId } : {}),
+        resolve,
+        resolved: false,
+      })
+    })
+  }
+
+  private restoreTrackedSessionStateAfterAction(tracked: TrackedSession, ts: number): void {
+    if (tracked.pendingPermissions.size > 0) {
+      tracked.state = tracked.origin === 'subagent' ? 'waiting_permission' : 'requires_action'
+    } else if (tracked.pendingElicitations.size > 0) {
+      tracked.state = 'waiting_elicitation'
+    } else if (
+      tracked.state === 'requires_action' ||
+      tracked.state === 'waiting_permission' ||
+      tracked.state === 'waiting_elicitation'
+    ) {
+      const managed = this.supervisor.getSession(tracked.sessionId)
+      const isPromptActive = tracked.activePrompts > 0 || managed?.running === true
+      tracked.state = isPromptActive ? 'running' : 'idle'
+    }
+    if (tracked.origin === 'subagent') {
+      tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, tracked.state, ts)
+    }
+  }
+
+  private cancelPendingInteractions(
+    tracked: TrackedSession,
+    opts: { readonly emitEvents: boolean; readonly note?: string },
+  ): void {
+    for (const pending of tracked.pendingPermissions.values()) {
+      pending.resolve({ outcome: { outcome: 'cancelled' } })
+    }
+    tracked.pendingPermissions.clear()
+
+    if (tracked.pendingElicitations.size > 0) {
+      const ts = this.now()
+      const entries = [...tracked.pendingElicitations.values()]
+      tracked.pendingElicitations.clear()
+      for (const pending of entries) {
+        if (!pending.resolved) {
+          pending.resolved = true
+          pending.resolve({ action: 'cancel' })
+        }
+        if (opts.emitEvents) {
+          this.appendTrackedEvent(
+            tracked,
+            {
+              kind: 'question_resolved',
+              sessionId: tracked.sessionId,
+              requestId: pending.view.requestId,
+              ...(pending.elicitationId ? { elicitationId: pending.elicitationId } : {}),
+              action: 'cancel',
+              status: 'cancelled',
+              ...(opts.note ? { note: opts.note } : {}),
+            },
+            ts,
+            false,
+          )
+        }
+      }
+    }
+  }
+
+  private backfillEngineCatalogFromConfigOptions(
+    driver: AcpEngineDriver,
+    configOptions: readonly AcpConfigOption[],
+  ): void {
+    if (configOptions.length === 0) return
+    const cache = this.ensureCache(driver.id)
+    if (!cache.defaultConfigOptions || cache.defaultConfigOptions.length === 0) {
+      cache.defaultConfigOptions = configOptions
+    }
+    if (!cache.models || cache.models.length === 0) {
+      const derived = deriveModelCatalogFromConfigOptions(
+        configOptions,
+        driver.vendorPlugin?.effortConfigIds,
+      )
+      if (derived.length > 0) {
+        cache.models = derived
+      }
+    }
+  }
+
+  private async probeSessionOptionsForEngine(
+    driver: AcpEngineDriver,
+    commandOverride?: string,
+    cwd?: string,
+  ): Promise<void> {
+    const cache = this.ensureCache(driver.id)
+    cache.sessionOptionsProbed = true
+    try {
+      const env = await this.getRuntimeEnv()
+      const result = await this.supervisor.getSessionOptions(driver, {
+        ...(cwd ? { cwd } : {}),
+        ...(commandOverride ? { commandOverride } : {}),
+        env,
+        ...(cache.capabilities?.protocolVersion
+          ? { preferredProtocolVersion: cache.capabilities.protocolVersion }
+          : {}),
+      })
+      if (result.supported && result.configOptions.length > 0) {
+        cache.defaultConfigOptions = result.configOptions
+        const derived = deriveModelCatalogFromConfigOptions(
+          result.configOptions,
+          driver.vendorPlugin?.effortConfigIds,
+        )
+        if (derived.length > 0) {
+          cache.models = derived
+        }
+      }
+    } catch {
+      // Best-effort discovery: engines without session/options still backfill on first session.
+    }
+  }
+
   private async probeBinary(driver: AcpEngineDriver, commandOverride?: string): Promise<boolean> {
     const cmd = commandOverride?.trim() || driver.command
     const cache = this.ensureCache(driver.id)
@@ -4181,6 +4775,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         : {}),
       ...(cache?.authMethods ? { authMethods: cache.authMethods } : {}),
       ...(cache?.models ? { models: cache.models } : {}),
+      ...(cache?.defaultConfigOptions ? { defaultConfigOptions: cache.defaultConfigOptions } : {}),
       ...(cache?.tier ? { tier: cache.tier } : {}),
       ...(cache?.quota ? { quota: cache.quota } : {}),
       quotaRefreshing,
@@ -4220,10 +4815,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.branch ? { branch: tracked.branch } : {}),
       configOptions: tracked.configOptions,
       availableCommands: tracked.availableCommands,
+      plan: tracked.plan,
       ...(tracked.tier ? { tier: tracked.tier } : {}),
       ...(tracked.usage ? { usage: tracked.usage } : {}),
       ...(tracked.lastTelemetry ? { lastTelemetry: tracked.lastTelemetry } : {}),
       pendingPermissions: [...tracked.pendingPermissions.values()].map((p) => p.view),
+      pendingElicitations: [...tracked.pendingElicitations.values()].map((p) => p.view),
       lastSeq: tracked.nextSeq - 1,
       ...(tracked.origin ? { origin: tracked.origin } : {}),
       ...(tracked.parentSessionId ? { parentSessionId: tracked.parentSessionId } : {}),
@@ -4466,6 +5063,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.capabilities ? { capabilities: tracked.capabilities } : {}),
       configOptions: tracked.configOptions,
       availableCommands: tracked.availableCommands,
+      ...(tracked.plan ? { plan: tracked.plan } : {}),
       ...(tracked.tier ? { tier: tracked.tier } : {}),
       ...(tracked.usage ? { usage: tracked.usage } : {}),
       ...(tracked.lastTelemetry ? { lastTelemetry: tracked.lastTelemetry } : {}),
@@ -4681,6 +5279,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           ...(optStr(raw.branch) ? { branch: optStr(raw.branch) } : {}),
           configOptions,
           availableCommands,
+          plan: normalizePersistedPlanSnapshot(raw.plan),
           ...(isRec(raw.tier) ? { tier: raw.tier as unknown as AcpTierInfo } : {}),
           ...(isRec(raw.usage) ? { usage: raw.usage as unknown as AcpUsageSnapshot } : {}),
           ...(isRec(raw.lastTelemetry)
@@ -4700,6 +5299,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           compactedUpToSeq: loadedCompactedUpToSeq,
           activePrompts: 0,
           pendingPermissions: new Map(),
+          pendingElicitations: new Map(),
         }
         this.trackedSessions.set(sessionId, tracked)
       } catch (err) {
@@ -4871,6 +5471,7 @@ export function createAcpFetchHandler(
         if (!driverId) return jsonResponse({ error: 'missing_driver_id' }, 400)
         const engine = await service.connectEngine(driverId, {
           commandOverride: typeof body.commandOverride === 'string' ? body.commandOverride : undefined,
+          ...(optStr(body.cwd) ? { cwd: optStr(body.cwd) } : {}),
         })
         return jsonResponse({ engine })
       }
@@ -4989,8 +5590,11 @@ export function createAcpFetchHandler(
         const body = await readJsonBody(request)
         const sessionId = optStr(body.sessionId)
         const configId = optStr(body.configId)
-        const value = optStr(body.value)
-        if (!sessionId || !configId || !value) return jsonResponse({ error: 'missing_config_fields' }, 400)
+        const value: string | boolean | undefined =
+          typeof body.value === 'boolean' ? body.value : optStr(body.value)
+        if (!sessionId || !configId || value === undefined) {
+          return jsonResponse({ error: 'missing_config_fields' }, 400)
+        }
         const configOptions = await service.setConfigOption({ sessionId, configId, value })
         return jsonResponse({ configOptions })
       }
@@ -5025,6 +5629,26 @@ export function createAcpFetchHandler(
           rememberSession: body.rememberSession === true,
         })
         return jsonResponse({ ok: true })
+      }
+
+      if (pathname === ACP_ROUTES.sessionElicitation && method === 'POST') {
+        const body = await readJsonBody(request)
+        const sessionId = optStr(body.sessionId)
+        const requestId = optStr(body.requestId)
+        const action = parseMetisElicitationAction(body.action)
+        if (!sessionId || !requestId || !action) {
+          return jsonResponse({ ok: false, code: 'INVALID_REQUEST', error: 'missing_elicitation_fields' }, 400)
+        }
+        if (body.content !== undefined && !isRec(body.content)) {
+          return jsonResponse({ ok: false, code: 'INVALID_REQUEST', error: 'invalid_elicitation_content' }, 400)
+        }
+        const result = service.respondElicitation({
+          sessionId,
+          requestId,
+          action,
+          ...(isRec(body.content) ? { content: body.content } : {}),
+        })
+        return jsonResponse(result)
       }
 
       if (pathname === ACP_ROUTES.sessionClose && method === 'POST') {

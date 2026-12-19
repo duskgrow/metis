@@ -1,4 +1,6 @@
 import type {
+  HostPendingQuestion,
+  HostSessionConfigOption,
   HostSessionEventsResponse,
   HostSessionState,
   MetisAssistantDeltaEvent,
@@ -6,6 +8,10 @@ import type {
   MetisCommandReceiptEvent,
   MetisPermissionRequestEvent,
   MetisPermissionResolvedEvent,
+  MetisPlanSnapshot,
+  MetisPlanUpdateEvent,
+  MetisQuestionRequestEvent,
+  MetisQuestionResolvedEvent,
   MetisQuotaUpdateEvent,
   MetisSessionEvent,
   MetisStateChangeEvent,
@@ -35,6 +41,7 @@ import type {
   DesktopSnapshot,
   MessageItem,
   PendingApproval,
+  PendingQuestion,
   SessionItem,
   SessionStatus,
   ToolCallItem,
@@ -606,6 +613,7 @@ function applyStateChangeFields(
     readonly model?: string;
     readonly effort?: string;
     readonly title?: string;
+    readonly configOptions?: readonly HostSessionConfigOption[];
   },
 ): boolean {
   if (!session) return false;
@@ -652,6 +660,15 @@ function applyStateChangeFields(
   if (patch.title !== undefined && session.title !== patch.title) {
     session.title = patch.title;
     changed = true;
+  }
+  if (patch.configOptions !== undefined) {
+    if (
+      JSON.stringify(session.configOptions ?? null) !==
+      JSON.stringify(patch.configOptions)
+    ) {
+      session.configOptions = patch.configOptions;
+      changed = true;
+    }
   }
   return changed;
 }
@@ -820,6 +837,164 @@ function applyQuotaUpdateEvent(
   return upsertNodeQuotaSnapshot(state, nodeId, event.quota);
 }
 
+function applyPlanSnapshot(
+  session: SessionItem | undefined,
+  nextPlan: MetisPlanSnapshot | null,
+): boolean {
+  if (!session) return false;
+  const normalized: MetisPlanSnapshot | null =
+    nextPlan && nextPlan.entries.length > 0 ? nextPlan : null;
+  if (JSON.stringify(session.plan ?? null) === JSON.stringify(normalized)) {
+    return false;
+  }
+  session.plan = normalized;
+  return true;
+}
+
+function applyPlanUpdateEvent(
+  session: SessionItem | undefined,
+  event: MetisPlanUpdateEvent,
+): boolean {
+  if (event.removed === true || event.plan === null || event.entries.length === 0) {
+    return applyPlanSnapshot(session, null);
+  }
+  const snapshot: MetisPlanSnapshot = event.plan ?? {
+    ...(event.planId ? { planId: event.planId } : {}),
+    entries: event.entries,
+    updatedAtMs: event.timestampMs,
+  };
+  return applyPlanSnapshot(session, snapshot);
+}
+
+function toDesktopPendingQuestion(
+  sessionId: string,
+  raw: Pick<
+    HostPendingQuestion,
+    | "requestId"
+    | "mode"
+    | "title"
+    | "message"
+    | "prompt"
+    | "url"
+    | "schema"
+    | "awaitingExternal"
+    | "source"
+  >,
+): PendingQuestion {
+  return {
+    id: raw.requestId,
+    sessionId,
+    prompt: raw.prompt ?? raw.message ?? raw.title ?? "",
+    options: [],
+    mode: raw.mode,
+    ...(raw.title ? { title: raw.title } : {}),
+    ...(raw.message !== undefined ? { message: raw.message } : {}),
+    ...(raw.schema ? { schema: raw.schema } : {}),
+    ...(raw.url ? { url: raw.url } : {}),
+    ...(raw.source ? { source: raw.source } : {}),
+    ...(raw.awaitingExternal !== undefined
+      ? { awaitingExternal: raw.awaitingExternal }
+      : {}),
+  };
+}
+
+function applyQuestionRequestEvent(
+  state: DesktopSnapshot,
+  session: SessionItem | undefined,
+  sessionId: string,
+  event: MetisQuestionRequestEvent,
+): boolean {
+  if (session?.archived) return false;
+  const nextQuestion = toDesktopPendingQuestion(sessionId, event);
+  const existing = state.pendingQuestionsBySession[sessionId];
+  const changedQuestion =
+    JSON.stringify(existing ?? null) !== JSON.stringify(nextQuestion);
+  if (changedQuestion) {
+    state.pendingQuestionsBySession[sessionId] = nextQuestion;
+  }
+  let changedStatus = false;
+  if (
+    session &&
+    !session.archived &&
+    !state.pendingApprovalsBySession[sessionId] &&
+    session.status !== "question"
+  ) {
+    session.status = "question";
+    changedStatus = true;
+  }
+  return changedQuestion || changedStatus;
+}
+
+function applyQuestionResolvedEvent(
+  state: DesktopSnapshot,
+  session: SessionItem | undefined,
+  sessionId: string,
+  event: MetisQuestionResolvedEvent,
+): boolean {
+  let changed = false;
+  const existing = state.pendingQuestionsBySession[sessionId];
+  if (existing && existing.id === event.requestId) {
+    delete state.pendingQuestionsBySession[sessionId];
+    changed = true;
+  }
+  if (
+    session &&
+    !session.archived &&
+    session.status === "question" &&
+    !state.pendingQuestionsBySession[sessionId]
+  ) {
+    session.status = state.pendingApprovalsBySession[sessionId]
+      ? "approval"
+      : "running";
+    changed = true;
+  }
+  return changed;
+}
+
+function syncResponsePendingQuestions(
+  state: DesktopSnapshot,
+  session: SessionItem | undefined,
+  sessionId: string,
+  pendingQuestions: readonly HostPendingQuestion[],
+): boolean {
+  const existing = state.pendingQuestionsBySession[sessionId];
+  if (session?.archived) {
+    if (existing) {
+      delete state.pendingQuestionsBySession[sessionId];
+      return true;
+    }
+    return false;
+  }
+  const first = pendingQuestions[0];
+  if (first) {
+    const nextQuestion = toDesktopPendingQuestion(sessionId, first);
+    let changed = false;
+    if (JSON.stringify(existing ?? null) !== JSON.stringify(nextQuestion)) {
+      state.pendingQuestionsBySession[sessionId] = nextQuestion;
+      changed = true;
+    }
+    if (
+      session &&
+      !state.pendingApprovalsBySession[sessionId] &&
+      session.status !== "question"
+    ) {
+      session.status = "question";
+      changed = true;
+    }
+    return changed;
+  }
+  if (existing && (existing.source === "acp" || existing.mode === "form" || existing.mode === "url")) {
+    delete state.pendingQuestionsBySession[sessionId];
+    if (session && session.status === "question") {
+      session.status = state.pendingApprovalsBySession[sessionId]
+        ? "approval"
+        : "idle";
+    }
+    return true;
+  }
+  return false;
+}
+
 function applySingleMetisSessionEvent(
   state: DesktopSnapshot,
   session: SessionItem | undefined,
@@ -848,6 +1023,10 @@ function applySingleMetisSessionEvent(
       );
     case "permission_resolved":
       return applyPermissionResolvedEvent(state, session, sessionId, event);
+    case "question_request":
+      return applyQuestionRequestEvent(state, session, sessionId, event);
+    case "question_resolved":
+      return applyQuestionResolvedEvent(state, session, sessionId, event);
     case "command_receipt":
       return applyCommandReceiptEvent(state, session, nodeId, sessionId, event);
     case "available_commands":
@@ -862,6 +1041,8 @@ function applySingleMetisSessionEvent(
       return applySystemNoticeEvent(state, sessionId, event);
     case "quota_update":
       return applyQuotaUpdateEvent(state, nodeId, event);
+    case "plan_update":
+      return applyPlanUpdateEvent(session, event);
   }
 }
 
@@ -910,7 +1091,29 @@ export function applyMetisSessionEventsToDesktopState(
       model: response.model,
       effort: response.effort,
       title: response.title,
+      ...(response.configOptions !== undefined
+        ? { configOptions: response.configOptions }
+        : {}),
     })
+  ) {
+    changed = true;
+  }
+
+  if (
+    response.plan !== undefined &&
+    applyPlanSnapshot(session, response.plan)
+  ) {
+    changed = true;
+  }
+
+  if (
+    response.pendingQuestions !== undefined &&
+    syncResponsePendingQuestions(
+      state,
+      session,
+      sessionId,
+      response.pendingQuestions,
+    )
   ) {
     changed = true;
   }

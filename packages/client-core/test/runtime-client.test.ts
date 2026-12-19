@@ -739,4 +739,218 @@ describe('buildSessionEventsPath & getSessionEvents', () => {
       assert.equal(evRes.events[0].quota.pools[0]?.meters[0]?.remainingPercent, 60)
     }
   })
+
+  it('supports replyQuestion, boolean setSessionConfig, and normalizes plan, configOptions, and question events', async () => {
+    const { transport, calls } = makeMockTransport((path, init) => {
+      if (path === METIS_RUNTIME_ROUTES.sessionQuestion && init?.method === 'POST') {
+        return {
+          ok: true,
+          sessionId: 's-m2',
+          requestId: 'q-form-1',
+          action: 'accept',
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessionConfig && init?.method === 'POST') {
+        return {
+          ok: true,
+          sessionId: 's-m2',
+          configOptions: [
+            {
+              id: 'web_search',
+              name: 'Web Search',
+              type: 'boolean',
+              currentValue: true,
+              defaultValue: false,
+            },
+          ],
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessions && !init) {
+        return {
+          sessions: [
+            {
+              sessionId: 's-m2',
+              engineId: 'agy',
+              protocol: 'acp',
+              cwd: '/repo',
+              state: 'question',
+              archived: false,
+              plan: {
+                planId: 'plan-1',
+                title: 'Build feature',
+                updatedAtMs: 1700000010000,
+                entries: [
+                  { id: '1', content: 'Edit protocol', priority: 'high', status: 'completed' },
+                ],
+              },
+              configOptions: [
+                {
+                  id: 'web_search',
+                  name: 'Web Search',
+                  type: 'boolean',
+                  currentValue: true,
+                  defaultValue: false,
+                },
+              ],
+              pendingQuestions: [
+                {
+                  requestId: 'q-url-1',
+                  sessionId: 's-m2',
+                  mode: 'url',
+                  message: 'Sign in externally',
+                  url: 'https://auth.example.com/start',
+                  awaitingExternal: true,
+                  source: 'acp',
+                },
+              ],
+            },
+          ],
+        }
+      }
+      return {
+        sessionId: 's-m2',
+        protocol: 'acp',
+        lastSeq: 4,
+        hasMore: false,
+        plan: {
+          planId: 'plan-1',
+          entries: [{ id: '1', content: 'Edit protocol', status: 'completed' }],
+        },
+        configOptions: [
+          {
+            id: 'web_search',
+            name: 'Web Search',
+            type: 'boolean',
+            currentValue: true,
+            defaultValue: false,
+          },
+        ],
+        pendingQuestions: [
+          {
+            requestId: 'q-url-1',
+            sessionId: 's-m2',
+            mode: 'url',
+            url: 'https://auth.example.com/start',
+            awaitingExternal: true,
+            source: 'acp',
+          },
+        ],
+        events: [
+          {
+            seq: 1,
+            sessionId: 's-m2',
+            protocol: 'acp',
+            timestampMs: 1000,
+            kind: 'plan_update',
+            planId: 'plan-1',
+            plan: {
+              planId: 'plan-1',
+              title: 'Build feature',
+              entries: [
+                { id: '1', content: 'Edit protocol', priority: 'high', status: 'in_progress' },
+              ],
+            },
+            entries: [
+              { id: '1', content: 'Edit protocol', priority: 'high', status: 'in_progress' },
+            ],
+          },
+          {
+            seq: 2,
+            sessionId: 's-m2',
+            protocol: 'acp',
+            timestampMs: 2000,
+            kind: 'state_change',
+            configOptions: [
+              {
+                id: 'web_search',
+                name: 'Web Search',
+                type: 'boolean',
+                currentValue: true,
+                defaultValue: false,
+              },
+            ],
+          },
+          {
+            seq: 3,
+            sessionId: 's-m2',
+            protocol: 'acp',
+            timestampMs: 3000,
+            kind: 'question_request',
+            requestId: 'q-form-1',
+            mode: 'form',
+            title: 'Deploy config',
+            message: 'Select region',
+            source: 'acp',
+            schema: {
+              type: 'object',
+              properties: {
+                region: { type: 'string', enum: ['us-east', 'eu-west'] },
+              },
+              required: ['region'],
+            },
+          },
+          {
+            seq: 4,
+            sessionId: 's-m2',
+            protocol: 'acp',
+            timestampMs: 4000,
+            kind: 'question_resolved',
+            requestId: 'q-form-1',
+            action: 'accept',
+            status: 'resolved',
+            content: { region: 'us-east' },
+          },
+        ],
+      }
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    const replyRes = await client.replyQuestion({
+      sessionId: 's-m2',
+      requestId: 'q-form-1',
+      action: 'accept',
+      content: { region: 'us-east' },
+    })
+    assert.equal(calls[0]?.path, '/api/metis/sessions/question')
+    assert.equal(calls[0]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[0]?.init?.body)), {
+      sessionId: 's-m2',
+      requestId: 'q-form-1',
+      action: 'accept',
+      content: { region: 'us-east' },
+    })
+    assert.deepEqual(replyRes, {
+      ok: true,
+      sessionId: 's-m2',
+      requestId: 'q-form-1',
+      action: 'accept',
+    })
+
+    await assert.rejects(() =>
+      client.replyQuestion({ sessionId: 's-m2', requestId: '  ' }),
+    )
+
+    const cfgRes = await client.setSessionConfig({
+      sessionId: 's-m2',
+      configId: 'web_search',
+      value: true,
+    })
+    assert.equal(cfgRes.configOptions?.[0]?.currentValue, true)
+
+    const sessionsRes = await client.listSessions()
+    assert.equal(sessionsRes.sessions[0]?.plan?.planId, 'plan-1')
+    assert.equal(sessionsRes.sessions[0]?.configOptions?.[0]?.currentValue, true)
+    assert.equal(sessionsRes.sessions[0]?.pendingQuestions?.[0]?.mode, 'url')
+
+    const eventsRes = await client.getSessionEvents({ sessionId: 's-m2' })
+    assert.equal(eventsRes.plan?.planId, 'plan-1')
+    assert.equal(eventsRes.configOptions?.[0]?.id, 'web_search')
+    assert.equal(eventsRes.pendingQuestions?.[0]?.requestId, 'q-url-1')
+    assert.equal(eventsRes.events.length, 4)
+    assert.equal(eventsRes.events[0]?.kind, 'plan_update')
+    assert.equal(eventsRes.events[1]?.kind, 'state_change')
+    assert.equal(eventsRes.events[2]?.kind, 'question_request')
+    assert.equal(eventsRes.events[3]?.kind, 'question_resolved')
+  })
 })

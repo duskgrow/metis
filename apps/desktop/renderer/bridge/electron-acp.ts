@@ -1,4 +1,17 @@
 import {
+  parseHostSessionConfigOptionType,
+  parseMetisPlanEntryPriority,
+  parseMetisPlanEntryStatus,
+  parseMetisQuestionMode,
+  sanitizeExternalElicitationUrl,
+  type HostElicitationFieldSchema,
+  type HostElicitationFormSchema,
+  type HostSessionConfigChoice,
+  type HostSessionConfigOption,
+  type MetisPlanEntry,
+  type MetisPlanSnapshot,
+} from "@metis/protocol/runtime";
+import {
   bumpDiffRevision,
   formatClockTime,
   formatRelativeTime,
@@ -38,10 +51,12 @@ import type {
   MessageMediaAttachment,
   ModelCatalogEntry,
   PendingApproval,
+  PendingQuestion,
   SessionItem,
   SessionTelemetry,
   ToolCallItem,
 } from "./types";
+import type { ExternalEngineModelInfo } from "./types-models";
 
 type Rec = Record<string, unknown>;
 const isRec = (v: unknown): v is Rec =>
@@ -157,9 +172,11 @@ function mapAcpStateToSessionStatus(
   rawState?: string,
   hasPendingPerms?: boolean,
   archived?: boolean,
+  hasPendingElicitations?: boolean,
 ): SessionItem["status"] {
   if (archived) return "archived";
   if (hasPendingPerms) return "approval";
+  if (hasPendingElicitations) return "question";
   const lower = rawState?.trim().toLowerCase();
   if (
     lower === "running" ||
@@ -177,6 +194,9 @@ function mapAcpStateToSessionStatus(
     lower === "paused"
   ) {
     return "approval";
+  }
+  if (lower === "waiting_elicitation" || lower === "question") {
+    return "question";
   }
   return "idle";
 }
@@ -373,17 +393,363 @@ function upsertSubagentChildEntry(
   parent.subagentChildren = list;
 }
 
+export function normalizeAcpPlanSnapshot(
+  raw: unknown,
+): MetisPlanSnapshot | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!isRec(raw)) return undefined;
+  if (raw.removed === true) return null;
+  const rawEntries = Array.isArray(raw.entries) ? raw.entries : [];
+  const entries: MetisPlanEntry[] = [];
+  for (const item of rawEntries) {
+    if (!isRec(item)) continue;
+    const content = str(item.content) ?? str(item.title) ?? str(item.text);
+    if (!content) continue;
+    const status = parseMetisPlanEntryStatus(item.status) ?? "pending";
+    const priority = parseMetisPlanEntryPriority(item.priority);
+    const id = str(item.id);
+    entries.push({
+      ...(id ? { id } : {}),
+      content,
+      ...(priority ? { priority } : {}),
+      status,
+    });
+  }
+  if (entries.length === 0) return null;
+  const planId = str(raw.planId);
+  const title = str(raw.title);
+  const updatedAtMs = num(raw.updatedAtMs);
+  return {
+    ...(planId ? { planId } : {}),
+    ...(title ? { title } : {}),
+    entries,
+    ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+  };
+}
+
+export function normalizeAcpConfigOptions(
+  raw: unknown,
+): HostSessionConfigOption[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: HostSessionConfigOption[] = [];
+  for (const item of raw) {
+    if (!isRec(item)) continue;
+    const id = str(item.id);
+    if (!id) continue;
+    const name = str(item.name) ?? id;
+    const description = str(item.description);
+    const category = str(item.category);
+    const parsedType = parseHostSessionConfigOptionType(item.type);
+    const type: HostSessionConfigOption["type"] =
+      parsedType ??
+      (typeof item.currentValue === "boolean" ? "boolean" : "select");
+    const currentValue: string | boolean =
+      type === "boolean"
+        ? item.currentValue === true || item.currentValue === "true"
+        : typeof item.currentValue === "string"
+          ? item.currentValue
+          : item.currentValue !== undefined && item.currentValue !== null
+            ? String(item.currentValue)
+            : "";
+    const defaultValue: string | boolean | undefined =
+      type === "boolean"
+        ? typeof item.defaultValue === "boolean"
+          ? item.defaultValue
+          : undefined
+        : typeof item.defaultValue === "string"
+          ? item.defaultValue
+          : undefined;
+    let options: HostSessionConfigChoice[] | undefined;
+    if (Array.isArray(item.options)) {
+      const choices: HostSessionConfigChoice[] = [];
+      for (const opt of item.options) {
+        if (!isRec(opt)) continue;
+        // Support grouped ACP option shapes (`{ group, name, options: [...] }`)
+        if (Array.isArray(opt.options)) {
+          const groupLabel = str(opt.name) ?? str(opt.group);
+          for (const sub of opt.options) {
+            if (!isRec(sub)) continue;
+            const subVal = str(sub.value);
+            if (!subVal) continue;
+            choices.push({
+              value: subVal,
+              name: str(sub.name) ?? subVal,
+              ...(str(sub.description)
+                ? { description: str(sub.description) }
+                : {}),
+              ...(groupLabel ? { group: groupLabel } : {}),
+            });
+          }
+          continue;
+        }
+        const optVal = str(opt.value);
+        if (!optVal) continue;
+        choices.push({
+          value: optVal,
+          name: str(opt.name) ?? optVal,
+          ...(str(opt.description)
+            ? { description: str(opt.description) }
+            : {}),
+          ...(str(opt.group) ? { group: str(opt.group) } : {}),
+        });
+      }
+      if (choices.length > 0) options = choices;
+    }
+    out.push({
+      id,
+      name,
+      ...(description ? { description } : {}),
+      ...(category ? { category } : {}),
+      type,
+      currentValue,
+      ...(defaultValue !== undefined ? { defaultValue } : {}),
+      ...(options ? { options } : {}),
+    });
+  }
+  return out;
+}
+
+function normalizeAcpElicitationFieldSchema(
+  raw: unknown,
+): HostElicitationFieldSchema | undefined {
+  if (!isRec(raw)) return undefined;
+  const rawType = str(raw.type)?.toLowerCase();
+  if (
+    rawType !== "string" &&
+    rawType !== "number" &&
+    rawType !== "integer" &&
+    rawType !== "boolean" &&
+    rawType !== "array"
+  ) {
+    return undefined;
+  }
+  const title = str(raw.title);
+  const description = str(raw.description);
+  const format = str(raw.format);
+  const enumVals = Array.isArray(raw.enum)
+    ? raw.enum.filter((v): v is string => typeof v === "string")
+    : undefined;
+  const enumNames = Array.isArray(raw.enumNames)
+    ? raw.enumNames.filter((v): v is string => typeof v === "string")
+    : undefined;
+  const minLength = num(raw.minLength);
+  const maxLength = num(raw.maxLength);
+  const minimum = num(raw.minimum);
+  const maximum = num(raw.maximum);
+  const defaultVal =
+    typeof raw.default === "string" ||
+    typeof raw.default === "number" ||
+    typeof raw.default === "boolean"
+      ? raw.default
+      : Array.isArray(raw.default)
+        ? raw.default.filter((v): v is string => typeof v === "string")
+        : undefined;
+  let items: HostElicitationFieldSchema["items"];
+  if (isRec(raw.items)) {
+    const itemEnum = Array.isArray(raw.items.enum)
+      ? raw.items.enum.filter((v): v is string => typeof v === "string")
+      : undefined;
+    const itemEnumNames = Array.isArray(raw.items.enumNames)
+      ? raw.items.enumNames.filter((v): v is string => typeof v === "string")
+      : undefined;
+    items = {
+      ...(raw.items.type === "string" ? { type: "string" as const } : {}),
+      ...(itemEnum ? { enum: itemEnum } : {}),
+      ...(itemEnumNames ? { enumNames: itemEnumNames } : {}),
+    };
+  }
+  return {
+    type: rawType,
+    ...(title ? { title } : {}),
+    ...(description ? { description } : {}),
+    ...(format ? { format } : {}),
+    ...(enumVals ? { enum: enumVals } : {}),
+    ...(enumNames ? { enumNames } : {}),
+    ...(minLength !== undefined ? { minLength } : {}),
+    ...(maxLength !== undefined ? { maxLength } : {}),
+    ...(minimum !== undefined ? { minimum } : {}),
+    ...(maximum !== undefined ? { maximum } : {}),
+    ...(defaultVal !== undefined ? { default: defaultVal } : {}),
+    ...(items ? { items } : {}),
+  };
+}
+
+function normalizeAcpElicitationFormSchema(
+  raw: unknown,
+): HostElicitationFormSchema | undefined {
+  if (!isRec(raw) || !isRec(raw.properties)) return undefined;
+  const properties: Record<string, HostElicitationFieldSchema> = {};
+  for (const [key, val] of Object.entries(raw.properties)) {
+    const field = normalizeAcpElicitationFieldSchema(val);
+    if (field) properties[key] = field;
+  }
+  const title = str(raw.title);
+  const description = str(raw.description);
+  const required = Array.isArray(raw.required)
+    ? raw.required.filter((v): v is string => typeof v === "string")
+    : undefined;
+  return {
+    type: "object",
+    ...(title ? { title } : {}),
+    ...(description ? { description } : {}),
+    properties,
+    ...(required && required.length > 0 ? { required } : {}),
+  };
+}
+
+export function normalizeAcpPendingElicitation(
+  raw: unknown,
+  sessionId: string,
+): PendingQuestion | null {
+  if (!isRec(raw)) return null;
+  const requestId = str(raw.requestId) ?? str(raw.elicitationId) ?? str(raw.id);
+  if (!requestId) return null;
+  const mode = parseMetisQuestionMode(raw.mode) ?? (str(raw.url) ? "url" : "form");
+  const title = str(raw.title);
+  const message =
+    typeof raw.message === "string" ? raw.message : undefined;
+  const prompt =
+    (typeof raw.prompt === "string" && raw.prompt) ||
+    message ||
+    title ||
+    "";
+  const rawUrl = typeof raw.url === "string" ? raw.url.trim() : undefined;
+  const safeUrl = rawUrl
+    ? (() => {
+        const check = sanitizeExternalElicitationUrl(rawUrl);
+        return check.safe && check.url ? check.url : rawUrl;
+      })()
+    : undefined;
+  const schema = normalizeAcpElicitationFormSchema(raw.schema);
+  const awaitingExternal =
+    typeof raw.awaitingExternal === "boolean"
+      ? raw.awaitingExternal
+      : mode === "url"
+        ? true
+        : undefined;
+  const source = raw.source === "dsh" || raw.source === "acp" ? raw.source : "acp";
+  return {
+    id: requestId,
+    sessionId,
+    prompt,
+    options: [],
+    mode,
+    ...(title ? { title } : {}),
+    ...(message !== undefined ? { message } : {}),
+    ...(schema ? { schema } : {}),
+    ...(safeUrl ? { url: safeUrl } : {}),
+    source,
+    ...(awaitingExternal !== undefined ? { awaitingExternal } : {}),
+  };
+}
+
+function deriveModelsFromConfigOptions(
+  configOptions: readonly HostSessionConfigOption[] | undefined,
+): ExternalEngineModelInfo[] {
+  if (!configOptions || configOptions.length === 0) return [];
+  const modelOpt =
+    configOptions.find(
+      (opt) =>
+        opt.category?.trim().toLowerCase() === "model" &&
+        (opt.options?.length ?? 0) > 0,
+    ) ??
+    configOptions.find(
+      (opt) =>
+        opt.id.trim().toLowerCase() === "model" &&
+        (opt.options?.length ?? 0) > 0,
+    );
+  if (!modelOpt?.options || modelOpt.options.length === 0) return [];
+
+  const effortOpt = configOptions.find((opt) => {
+    if (!opt.options || opt.options.length === 0) return false;
+    const idLower = opt.id.trim().toLowerCase();
+    const catLower = opt.category?.trim().toLowerCase() ?? "";
+    return (
+      idLower === "thought_level" ||
+      idLower === "thoughtlevel" ||
+      idLower === "reasoning_effort" ||
+      idLower === "thinking_level" ||
+      idLower === "effort" ||
+      catLower.includes("thought") ||
+      catLower.includes("reason") ||
+      catLower.includes("think") ||
+      catLower.includes("effort")
+    );
+  });
+  const efforts = effortOpt?.options?.map((c) => ({
+    id: c.value,
+    label: c.name,
+  }));
+  const defaultEffort =
+    typeof effortOpt?.defaultValue === "string"
+      ? effortOpt.defaultValue
+      : typeof effortOpt?.currentValue === "string"
+        ? effortOpt.currentValue
+        : undefined;
+
+  const models: ExternalEngineModelInfo[] = [];
+  const seen = new Set<string>();
+  for (const choice of modelOpt.options) {
+    const id = choice.value.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    models.push({
+      id,
+      displayName: choice.name.trim() || id,
+      ...(efforts && efforts.length > 0 ? { efforts } : {}),
+      ...(defaultEffort ? { defaultEffort } : {}),
+    });
+  }
+  return models;
+}
+
 export function buildExternalModelEntries(
   engines: readonly ExternalEngineInfo[],
+  sessions?: readonly SessionItem[],
 ): ModelCatalogEntry[] {
   const entries: ModelCatalogEntry[] = [];
   for (const engine of engines) {
     if (!engine.enabled || engine.status !== "ready") continue;
     const provider = `acp:${engine.id}`;
-    const models =
-      engine.models && engine.models.length > 0
-        ? engine.models
-        : [{ id: "default", displayName: `${engine.displayName} (Default)` }];
+    const explicitModels = (engine.models ?? []).filter(
+      (m) => m.id.trim().length > 0,
+    );
+    const realExplicitModels = explicitModels.filter(
+      (m) => m.id.trim().toLowerCase() !== "default",
+    );
+    let resolvedModels: readonly ExternalEngineModelInfo[] =
+      realExplicitModels.length > 0 ? realExplicitModels : [];
+
+    if (resolvedModels.length === 0) {
+      const fromEngineConfig = deriveModelsFromConfigOptions(
+        engine.defaultConfigOptions ?? engine.configOptions,
+      );
+      if (fromEngineConfig.length > 0) {
+        resolvedModels = fromEngineConfig;
+      }
+    }
+
+    if (resolvedModels.length === 0 && sessions && sessions.length > 0) {
+      for (const sess of sessions) {
+        if (sess.provider !== provider || !sess.configOptions) continue;
+        const fromSessionConfig = deriveModelsFromConfigOptions(
+          sess.configOptions,
+        );
+        if (fromSessionConfig.length > 0) {
+          resolvedModels = fromSessionConfig;
+          break;
+        }
+      }
+    }
+
+    const models: readonly ExternalEngineModelInfo[] =
+      resolvedModels.length > 0
+        ? resolvedModels
+        : explicitModels.length > 0
+          ? explicitModels
+          : [{ id: "default", displayName: `${engine.displayName} (Default)` }];
+
     for (const m of models) {
       const efforts = m.efforts ?? [];
       entries.push({
@@ -649,10 +1015,16 @@ export function normalizeAcpSessionSummary(
   const pendingPerms = Array.isArray(raw.pendingPermissions)
     ? raw.pendingPermissions
     : [];
+  const pendingElicitations = Array.isArray(raw.pendingElicitations)
+    ? raw.pendingElicitations
+    : Array.isArray(raw.pendingQuestions)
+      ? raw.pendingQuestions
+      : [];
   const status = mapAcpStateToSessionStatus(
     rawState,
     pendingPerms.length > 0,
     archived,
+    pendingElicitations.length > 0,
   );
 
   const origin: SessionItem["origin"] =
@@ -674,6 +1046,8 @@ export function normalizeAcpSessionSummary(
   const configOptions = Array.isArray(raw.configOptions)
     ? raw.configOptions
     : [];
+  const normalizedConfigOptions = normalizeAcpConfigOptions(configOptions);
+  const normalizedPlan = normalizeAcpPlanSnapshot(raw.plan);
   const configMeta = extractAcpConfigModelAndEffort(configOptions);
   const modeOpt = findAcpModeConfigOption(configOptions);
   const permissionPreset =
@@ -729,6 +1103,10 @@ export function normalizeAcpSessionSummary(
     model,
     effort,
     ...(permissionPreset ? { permissionPreset } : {}),
+    ...(normalizedPlan !== undefined ? { plan: normalizedPlan } : {}),
+    ...(normalizedConfigOptions && normalizedConfigOptions.length > 0
+      ? { configOptions: normalizedConfigOptions }
+      : {}),
     telemetry,
   };
 }
@@ -1531,25 +1909,6 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       return true;
     }
 
-    if (kind === "config_options" && session && Array.isArray(ev.options)) {
-      const cfg = extractAcpConfigModelAndEffort(ev.options);
-      const nextPerm = mapAcpConfigOptionsToMode(ev.options);
-      let updated = false;
-      if (cfg.model && session.model !== cfg.model) {
-        session.model = cfg.model;
-        updated = true;
-      }
-      if (cfg.effort && session.effort !== cfg.effort) {
-        session.effort = cfg.effort;
-        updated = true;
-      }
-      if (nextPerm && session.permissionPreset !== nextPerm) {
-        session.permissionPreset = nextPerm;
-        updated = true;
-      }
-      return updated;
-    }
-
     if (kind === "usage" && session && isRec(ev.usage)) {
       return applyAcpUsageToTelemetry(session.telemetry, ev.usage);
     }
@@ -1612,8 +1971,107 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         if (!session.archived) {
           session.status = "approval";
         }
+      } else if (st === "waiting_elicitation" || st === "question") {
+        if (!session.archived && !state.pendingApprovalsBySession[sessionId]) {
+          session.status = "question";
+        }
       }
       return true;
+    }
+    if (kind === "plan" || kind === "plan_update") {
+      if (!session) return false;
+      const nextPlan =
+        ev.removed === true
+          ? null
+          : normalizeAcpPlanSnapshot(isRec(ev.plan) ? ev.plan : ev) ?? null;
+      if (JSON.stringify(session.plan ?? null) === JSON.stringify(nextPlan)) {
+        return false;
+      }
+      session.plan = nextPlan;
+      return true;
+    }
+    if (kind === "config_options" || kind === "config_update") {
+      if (!session) return false;
+      const rawOpts = ev.options ?? ev.configOptions;
+      const normalized = normalizeAcpConfigOptions(rawOpts);
+      let updated = false;
+      if (
+        normalized !== undefined &&
+        JSON.stringify(session.configOptions ?? null) !==
+          JSON.stringify(normalized)
+      ) {
+        session.configOptions = normalized;
+        updated = true;
+      }
+      const nextMeta = extractAcpConfigModelAndEffort(rawOpts);
+      const nextModel = nextMeta.model ?? str(ev.model);
+      if (nextModel && session.model !== nextModel) {
+        session.model = nextModel;
+        updated = true;
+      }
+      const nextEffort =
+        nextMeta.effort ??
+        str(ev.effort) ??
+        str(ev.reasoningEffort) ??
+        str(ev.thoughtLevel);
+      if (nextEffort && session.effort !== nextEffort) {
+        session.effort = nextEffort;
+        updated = true;
+      }
+      const nextPerm =
+        normalizePermissionMode(ev.permissionMode) ??
+        mapAcpConfigOptionsToMode(rawOpts);
+      if (nextPerm && session.permissionPreset !== nextPerm) {
+        session.permissionPreset = nextPerm;
+        updated = true;
+      }
+      if (normalized && normalized.length > 0 && session.provider) {
+        if (backfillNodeModelsFromConfigOptions(nodeId, session.provider, normalized)) {
+          updated = true;
+        }
+      }
+      return updated;
+    }
+    if (kind === "question_request") {
+      if (session?.archived) return false;
+      const nextQuestion = normalizeAcpPendingElicitation(ev, sessionId);
+      if (!nextQuestion) return false;
+      const existing = state.pendingQuestionsBySession[sessionId];
+      let updated = false;
+      if (JSON.stringify(existing ?? null) !== JSON.stringify(nextQuestion)) {
+        state.pendingQuestionsBySession[sessionId] = nextQuestion;
+        updated = true;
+      }
+      if (
+        session &&
+        !state.pendingApprovalsBySession[sessionId] &&
+        session.status !== "question"
+      ) {
+        session.status = "question";
+        updated = true;
+      }
+      return updated;
+    }
+    if (kind === "question_resolved" || kind === "elicitation_complete") {
+      const reqId = str(ev.requestId) ?? str(ev.elicitationId);
+      const existing = state.pendingQuestionsBySession[sessionId];
+      let updated = false;
+      if (existing && (!reqId || existing.id === reqId)) {
+        delete state.pendingQuestionsBySession[sessionId];
+        updated = true;
+      }
+      if (
+        session &&
+        !session.archived &&
+        session.status === "question" &&
+        !state.pendingQuestionsBySession[sessionId]
+      ) {
+        session.status = state.pendingApprovalsBySession[sessionId]
+          ? "approval"
+          : "running";
+        updated = true;
+      }
+      return updated;
     }
     if (kind === "available_commands" && Array.isArray(ev.commands)) {
       return syncAcpAvailableCommands(nodeId, sessionId, ev.commands);
@@ -1639,6 +2097,116 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       state.lastError =
         str(ev.reason) ??
         "当前账号暂无该外部引擎使用资格，请在「设置 → 模型 → 外部智能体引擎」查看详情。";
+      return true;
+    }
+    return false;
+  };
+
+  const backfillNodeModelsFromConfigOptions = (
+    nodeId: string,
+    provider: string,
+    configOptions: readonly HostSessionConfigOption[] | undefined,
+  ): boolean => {
+    if (!configOptions || configOptions.length === 0) return false;
+    const derived = deriveModelsFromConfigOptions(configOptions);
+    if (derived.length === 0) return false;
+    const existingCatalog = state.modelCatalogByNode[nodeId] ?? [];
+    const existingForProvider = existingCatalog.filter(
+      (e) => e.provider === provider,
+    );
+    const hasRealExisting = existingForProvider.some(
+      (e) => e.id.trim().toLowerCase() !== "default",
+    );
+    if (hasRealExisting) return false;
+    const driverId = isAcpProvider(provider)
+      ? acpDriverIdFromProvider(provider)
+      : provider;
+    const engineMeta = (state.externalEnginesByNode?.[nodeId] ?? []).find(
+      (e) => e.id === driverId,
+    );
+    const providerName =
+      engineMeta?.displayName ?? existingForProvider[0]?.providerName ?? driverId;
+    const nextEntries: ModelCatalogEntry[] = derived.map((m) => {
+      const efforts = m.efforts ?? [];
+      return {
+        id: m.id,
+        provider,
+        providerName,
+        displayName: m.displayName,
+        contextWindow: m.contextWindow,
+        supportsTools: true,
+        supportsVision: true,
+        reasoning:
+          efforts.length > 1
+            ? {
+                kind: "levels",
+                levels: efforts.map((e) => ({ id: e.id, label: e.label })),
+                ...(m.defaultEffort ? { defaultLevel: m.defaultEffort } : {}),
+              }
+            : { kind: "none" },
+        configured: true,
+      };
+    });
+    state.modelCatalogByNode[nodeId] = [
+      ...existingCatalog.filter((e) => e.provider !== provider),
+      ...nextEntries,
+    ];
+    return true;
+  };
+
+  const syncPendingElicitations = (
+    sessionId: string,
+    rawSession: Rec,
+  ): boolean => {
+    const rawList = Array.isArray(rawSession.pendingElicitations)
+      ? rawSession.pendingElicitations
+      : Array.isArray(rawSession.pendingQuestions)
+        ? rawSession.pendingQuestions
+        : null;
+    if (rawList === null) return false;
+    const session = state.sessions.find((s) => s.id === sessionId);
+    const existing = state.pendingQuestionsBySession[sessionId];
+    if (session?.archived || rawSession.archived === true) {
+      if (existing) {
+        delete state.pendingQuestionsBySession[sessionId];
+        return true;
+      }
+      return false;
+    }
+    const first =
+      rawList.length > 0
+        ? normalizeAcpPendingElicitation(rawList[0], sessionId)
+        : null;
+    if (first) {
+      let updated = false;
+      if (JSON.stringify(existing ?? null) !== JSON.stringify(first)) {
+        state.pendingQuestionsBySession[sessionId] = first;
+        updated = true;
+      }
+      if (
+        session &&
+        !state.pendingApprovalsBySession[sessionId] &&
+        session.status !== "question"
+      ) {
+        session.status = "question";
+        updated = true;
+      }
+      return updated;
+    }
+    if (
+      existing &&
+      (existing.source === "acp" ||
+        existing.mode === "form" ||
+        existing.mode === "url")
+    ) {
+      delete state.pendingQuestionsBySession[sessionId];
+      if (session && session.status === "question") {
+        session.status = state.pendingApprovalsBySession[sessionId]
+          ? "approval"
+          : str(rawSession.state) === "running"
+            ? "running"
+            : "idle";
+      }
       return true;
     }
     return false;
@@ -1794,7 +2362,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     const wasBusyBeforePoll = Boolean(
       preSess &&
         !preSess.archived &&
-        (preSess.status === "running" || preSess.status === "approval"),
+        (preSess.status === "running" ||
+          preSess.status === "approval" ||
+          preSess.status === "question"),
     );
     const res = await safeInvoke(() =>
       api.acp?.sessionEvents({ nodeId, sessionId, sinceSeq }),
@@ -1896,6 +2466,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     let rawSessState: string | undefined;
     if (isRec(res.data.session)) {
       if (syncPendingPermissions(sessionId, res.data.session)) changed = true;
+      if (syncPendingElicitations(sessionId, res.data.session)) changed = true;
       const rawSess = res.data.session;
       if (
         Array.isArray(rawSess.availableCommands) &&
@@ -1934,6 +2505,36 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         const nextConfigMeta = extractAcpConfigModelAndEffort(
           rawSess.configOptions,
         );
+        if ("plan" in rawSess) {
+          const nextPlan = normalizeAcpPlanSnapshot(rawSess.plan) ?? null;
+          if (JSON.stringify(sess.plan ?? null) !== JSON.stringify(nextPlan)) {
+            sess.plan = nextPlan;
+            changed = true;
+          }
+        }
+        const normalizedConfigOpts = normalizeAcpConfigOptions(
+          rawSess.configOptions,
+        );
+        if (
+          normalizedConfigOpts !== undefined &&
+          JSON.stringify(sess.configOptions ?? null) !==
+            JSON.stringify(normalizedConfigOpts)
+        ) {
+          sess.configOptions = normalizedConfigOpts;
+          changed = true;
+        }
+        if (
+          normalizedConfigOpts &&
+          normalizedConfigOpts.length > 0 &&
+          sess.provider &&
+          backfillNodeModelsFromConfigOptions(
+            nodeId,
+            sess.provider,
+            normalizedConfigOpts,
+          )
+        ) {
+          changed = true;
+        }
         const nextModel = nextConfigMeta.model ?? str(rawSess.model);
         if (nextModel && sess.model !== nextModel) {
           sess.model = nextModel;
@@ -2116,6 +2717,14 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       ) {
         sess.status = "approval";
         changed = true;
+      } else if (
+        rawSessState === "waiting_elicitation" &&
+        sess &&
+        !state.pendingApprovalsBySession[sessionId] &&
+        sess.status !== "question"
+      ) {
+        sess.status = "question";
+        changed = true;
       }
     }
 
@@ -2134,7 +2743,8 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           currentSess.status === "question"
         : rawSessState === "running" ||
           rawSessState === "requires_action" ||
-          rawSessState === "waiting_permission");
+          rawSessState === "waiting_permission" ||
+          rawSessState === "waiting_elicitation");
 
     if (isArchivedNow) {
       if (timers.has(sessionId)) stopPolling(sessionId);

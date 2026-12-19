@@ -5,8 +5,11 @@ import {
   extractTierInfo,
   extractTurnUsage,
   normalizeConfigOptions,
+  normalizeElicitationComplete,
+  normalizeElicitationRequest,
   normalizeInitializeResult,
   normalizeQuotaSnapshot,
+  normalizeSessionOptionsResult,
   normalizeSessionUpdate,
   normalizeSlashCommands,
 } from './normalizer.ts'
@@ -14,6 +17,7 @@ import type {
   AcpAgentCapabilities,
   AcpAuthMethod,
   AcpConfigOption,
+  AcpConfigOptionType,
   AcpElicitationRequest,
   AcpElicitationResponse,
   AcpMcpServerSpec,
@@ -21,6 +25,8 @@ import type {
   AcpPermissionResponse,
   AcpPromptBlock,
   AcpProtocolVersion,
+  AcpSessionOptionsParams,
+  AcpSessionOptionsResult,
   AcpSlashCommand,
   AcpStopReason,
   AcpTierInfo,
@@ -279,6 +285,7 @@ export class AcpClient {
             capabilities: {
               ...(advertiseTerminalAuth ? { auth: { terminal: {} } } : {}),
               elicitation: { form: {}, url: {} },
+              plan: {},
               subagents: {},
             },
           }
@@ -291,6 +298,7 @@ export class AcpClient {
             clientCapabilities: {
               ...(advertiseTerminalAuth ? { auth: { terminal: true } } : {}),
               elicitation: { form: {}, url: {} },
+              plan: {},
               subagents: {},
             },
           }
@@ -377,18 +385,44 @@ export class AcpClient {
     }
   }
 
+  async getSessionOptions(params: AcpSessionOptionsParams = {}): Promise<AcpSessionOptionsResult> {
+    const wireParams: Record<string, unknown> = {}
+    if (params.cwd) {
+      wireParams.cwd = params.cwd
+    }
+    if (params.additionalDirectories && params.additionalDirectories.length > 0) {
+      wireParams.additionalDirectories = [...params.additionalDirectories]
+    }
+    if (params.sessionId) {
+      wireParams.sessionId = params.sessionId
+    }
+    try {
+      const raw = await this.rpc.request('session/options', wireParams)
+      return normalizeSessionOptionsResult(raw)
+    } catch (err) {
+      if (
+        err instanceof JsonRpcError &&
+        (err.code === -32601 || /not\s+(?:supported|implemented|found)/i.test(err.message))
+      ) {
+        return { supported: false, configOptions: [] }
+      }
+      throw err
+    }
+  }
+
   async setConfigOption(
     sessionId: string,
     configId: string,
-    value: string,
-    type = 'select',
+    value: string | boolean,
+    type?: AcpConfigOptionType | string,
   ): Promise<readonly AcpConfigOption[]> {
     const isV2 = this.capabilitiesValue?.protocolVersion === 2
+    const resolvedType = type ?? (typeof value === 'boolean' ? 'boolean' : 'select')
     const raw = await this.rpc.request('session/set_config_option', {
       sessionId,
       configId,
       value,
-      ...(isV2 ? { type } : {}),
+      ...(isV2 ? { type: resolvedType } : {}),
     })
     return isRec(raw) ? normalizeConfigOptions(raw.configOptions) : []
   }
@@ -613,6 +647,14 @@ export class AcpClient {
       return
     }
 
+    if (method === 'elicitation/complete') {
+      const event = normalizeElicitationComplete(params)
+      if (event) {
+        this.emit(event)
+      }
+      return
+    }
+
     if (method !== 'session/update' || !isRec(params)) {
       return
     }
@@ -700,15 +742,7 @@ export class AcpClient {
     }
 
     if (method === 'elicitation/create') {
-      const rec = isRec(params) ? params : {}
-      const req: AcpElicitationRequest = {
-        ...(str(rec.sessionId) ? { sessionId: str(rec.sessionId) } : {}),
-        message: str(rec.message) ?? '',
-        ...(str(rec.mode) ? { mode: str(rec.mode) } : {}),
-        ...(rec.requestedSchema !== undefined ? { schema: rec.requestedSchema } : {}),
-        ...(str(rec.url) ? { url: str(rec.url) } : {}),
-        raw: params,
-      }
+      const req = normalizeElicitationRequest(params)
       if (!this.onElicitationRequest) {
         return { action: 'cancel' } satisfies AcpElicitationResponse
       }

@@ -13,6 +13,10 @@
     "./quota-selectors": {
       "types": "./dist/quota-selectors.d.ts",
       "default": "./dist/quota-selectors.js"
+    },
+    "./config-options": {
+      "types": "./dist/config-options.d.ts",
+      "default": "./dist/config-options.js"
     }
   },
   "scripts": {

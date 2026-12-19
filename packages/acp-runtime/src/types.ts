@@ -33,6 +33,7 @@ export interface AcpAgentCapabilities {
   readonly supportsFork: boolean
   readonly supportsClose: boolean
   readonly supportsDelete: boolean
+  readonly supportsSessionOptions: boolean
   readonly supportsAdditionalDirectories: boolean
   readonly supportsImagePrompt: boolean
   readonly supportsAudioPrompt: boolean
@@ -46,19 +47,58 @@ export interface AcpAgentCapabilities {
   readonly vendorMeta?: Readonly<Record<string, unknown>>
 }
 
+export type AcpConfigOptionType = 'select' | 'boolean'
+
 export interface AcpConfigOptionChoice {
   readonly value: string
   readonly name: string
   readonly description?: string
+  readonly group?: string
 }
 
 export interface AcpConfigOption {
   readonly id: string
   readonly name: string
+  readonly description?: string
   readonly category?: string
-  readonly type: string
-  readonly currentValue?: string
+  readonly type: AcpConfigOptionType
+  readonly currentValue?: string | boolean
+  readonly defaultValue?: string | boolean
   readonly options: readonly AcpConfigOptionChoice[]
+}
+
+export interface AcpSessionModeChoice {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+}
+
+export interface AcpSessionModesSnapshot {
+  readonly currentModeId?: string
+  readonly availableModes: readonly AcpSessionModeChoice[]
+}
+
+export interface AcpSessionOptionsParams {
+  readonly cwd?: string
+  readonly additionalDirectories?: readonly string[]
+  readonly sessionId?: string
+}
+
+export interface AcpSessionOptionsResult {
+  readonly supported: boolean
+  readonly configOptions: readonly AcpConfigOption[]
+  readonly modes?: AcpSessionModesSnapshot
+}
+
+export type AcpPlanEntryStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled' | 'failed'
+
+export type AcpPlanEntryPriority = 'high' | 'medium' | 'low'
+
+export interface AcpPlanEntry {
+  readonly id?: string
+  readonly content: string
+  readonly priority?: AcpPlanEntryPriority
+  readonly status: AcpPlanEntryStatus
 }
 
 export interface AcpSlashCommand {
@@ -245,7 +285,15 @@ export type NormalizedSessionEvent =
   | { readonly kind: 'available_commands'; readonly sessionId: string; readonly commands: readonly AcpSlashCommand[] }
   | { readonly kind: 'usage'; readonly sessionId: string; readonly usage: AcpUsageSnapshot }
   | { readonly kind: 'session_info'; readonly sessionId: string; readonly title?: string }
-  | { readonly kind: 'plan'; readonly sessionId: string; readonly entries: readonly unknown[] }
+  | {
+      readonly kind: 'plan'
+      readonly sessionId: string
+      readonly planId?: string
+      readonly title?: string
+      readonly entries: readonly AcpPlanEntry[]
+      readonly removed?: boolean
+    }
+  | { readonly kind: 'elicitation_complete'; readonly sessionId?: string; readonly elicitationId: string }
   | {
       readonly kind: 'subagent'
       readonly sessionId: string
@@ -292,11 +340,40 @@ export interface AcpPermissionResponse {
     | { readonly outcome: 'cancelled' }
 }
 
+export interface AcpElicitationFieldSchema {
+  readonly type: 'string' | 'number' | 'integer' | 'boolean' | 'array'
+  readonly title?: string
+  readonly description?: string
+  readonly format?: string
+  readonly enum?: readonly string[]
+  readonly enumNames?: readonly string[]
+  readonly minLength?: number
+  readonly maxLength?: number
+  readonly minimum?: number
+  readonly maximum?: number
+  readonly default?: string | number | boolean | readonly string[]
+  readonly items?: {
+    readonly type?: 'string'
+    readonly enum?: readonly string[]
+    readonly enumNames?: readonly string[]
+  }
+}
+
+export interface AcpElicitationFormSchema {
+  readonly type: 'object'
+  readonly title?: string
+  readonly description?: string
+  readonly properties: Readonly<Record<string, AcpElicitationFieldSchema>>
+  readonly required?: readonly string[]
+}
+
 export interface AcpElicitationRequest {
+  readonly elicitationId?: string
   readonly sessionId?: string
   readonly message: string
-  readonly mode?: 'form' | 'url' | string
-  readonly schema?: unknown
+  readonly mode: 'form' | 'url'
+  readonly title?: string
+  readonly schema?: AcpElicitationFormSchema
   readonly url?: string
   readonly raw: unknown
 }

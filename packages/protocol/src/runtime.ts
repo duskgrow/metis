@@ -21,6 +21,7 @@ export const METIS_RUNTIME_ROUTES = {
   sessionCancel: '/api/metis/sessions/cancel',
   sessionConfig: '/api/metis/sessions/config',
   sessionPermissionMode: '/api/metis/sessions/permission-mode',
+  sessionQuestion: '/api/metis/sessions/question',
   sessionArchive: '/api/metis/sessions/archive',
   sessionRestore: '/api/metis/sessions/restore',
   sessionDelete: '/api/metis/sessions/delete',
@@ -120,6 +121,9 @@ export interface HostSessionSummary {
   readonly origin?: HostSessionOrigin
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
+  readonly plan?: MetisPlanSnapshot | null
+  readonly configOptions?: readonly HostSessionConfigOption[]
+  readonly pendingQuestions?: readonly HostPendingQuestion[]
   readonly capabilities: HostRuntimeCapabilities
 }
 
@@ -219,7 +223,7 @@ export interface HostSessionConfigRequest {
   readonly model?: string
   readonly reasoningEffort?: string
   readonly configId?: string
-  readonly value?: string
+  readonly value?: string | boolean
 }
 
 export interface HostSessionConfigResponse {
@@ -228,6 +232,7 @@ export interface HostSessionConfigResponse {
   readonly provider?: string
   readonly model?: string
   readonly reasoningEffort?: string
+  readonly configOptions?: readonly HostSessionConfigOption[]
 }
 
 export interface HostSessionArchiveRequest {
@@ -304,6 +309,233 @@ export interface HostSetPermissionModeResponse {
   readonly ok: true
   readonly sessionId: string
   readonly mode: HostPermissionMode
+}
+
+// ---------------------------------------------------------------------------
+// Structured Plan, Generic Config Options, and Elicitation / Question Contracts
+// ---------------------------------------------------------------------------
+
+/** Canonical lifecycle statuses for an agent plan entry. */
+export const METIS_PLAN_ENTRY_STATUSES = [
+  'pending',
+  'in_progress',
+  'completed',
+  'cancelled',
+  'failed',
+] as const
+
+export type MetisPlanEntryStatus = (typeof METIS_PLAN_ENTRY_STATUSES)[number]
+
+/** Narrow an arbitrary value to a canonical `MetisPlanEntryStatus`. */
+export function parseMetisPlanEntryStatus(value: unknown): MetisPlanEntryStatus | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return METIS_PLAN_ENTRY_STATUSES.find((status) => status === normalized)
+}
+
+/** Canonical priority levels for an agent plan entry. */
+export const METIS_PLAN_ENTRY_PRIORITIES = ['high', 'medium', 'low'] as const
+
+export type MetisPlanEntryPriority = (typeof METIS_PLAN_ENTRY_PRIORITIES)[number]
+
+/** Narrow an arbitrary value to a canonical `MetisPlanEntryPriority`. */
+export function parseMetisPlanEntryPriority(value: unknown): MetisPlanEntryPriority | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return METIS_PLAN_ENTRY_PRIORITIES.find((priority) => priority === normalized)
+}
+
+export interface MetisPlanEntry {
+  readonly id?: string
+  readonly content: string
+  readonly priority?: MetisPlanEntryPriority
+  readonly status: MetisPlanEntryStatus
+}
+
+export interface MetisPlanSnapshot {
+  readonly planId?: string
+  readonly title?: string
+  readonly entries: readonly MetisPlanEntry[]
+  readonly updatedAtMs?: number
+}
+
+/** Canonical generic session config option types beyond canonical model/effort/mode. */
+export const HOST_SESSION_CONFIG_OPTION_TYPES = ['select', 'boolean'] as const
+
+export type HostSessionConfigOptionType = (typeof HOST_SESSION_CONFIG_OPTION_TYPES)[number]
+
+/** Narrow an arbitrary value to a canonical `HostSessionConfigOptionType`. */
+export function parseHostSessionConfigOptionType(
+  value: unknown,
+): HostSessionConfigOptionType | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return HOST_SESSION_CONFIG_OPTION_TYPES.find((type) => type === normalized)
+}
+
+export interface HostSessionConfigChoice {
+  readonly value: string
+  readonly name: string
+  readonly description?: string
+  readonly group?: string
+}
+
+export interface HostSessionConfigOption {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+  readonly category?: string
+  readonly type: HostSessionConfigOptionType
+  readonly currentValue: string | boolean
+  readonly defaultValue?: string | boolean
+  readonly options?: readonly HostSessionConfigChoice[]
+}
+
+/** Canonical interaction modes for unified host questions & ACP elicitations. */
+export const METIS_QUESTION_MODES = ['choice', 'form', 'url'] as const
+
+export type MetisQuestionMode = (typeof METIS_QUESTION_MODES)[number]
+
+/** Narrow an arbitrary value to a canonical `MetisQuestionMode`. */
+export function parseMetisQuestionMode(value: unknown): MetisQuestionMode | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return METIS_QUESTION_MODES.find((mode) => mode === normalized)
+}
+
+/** Canonical user decision actions for elicitation / question replies. */
+export const METIS_ELICITATION_ACTIONS = ['accept', 'decline', 'cancel'] as const
+
+export type MetisElicitationAction = (typeof METIS_ELICITATION_ACTIONS)[number]
+
+/** Narrow an arbitrary value to a canonical `MetisElicitationAction`. */
+export function parseMetisElicitationAction(value: unknown): MetisElicitationAction | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return METIS_ELICITATION_ACTIONS.find((action) => action === normalized)
+}
+
+export type HostElicitationStringFormat = 'password' | 'uri' | 'email' | 'date' | 'date-time'
+
+export interface HostElicitationFieldSchema {
+  readonly type: 'string' | 'number' | 'integer' | 'boolean' | 'array'
+  readonly title?: string
+  readonly description?: string
+  readonly format?: HostElicitationStringFormat | string
+  readonly enum?: readonly string[]
+  readonly enumNames?: readonly string[]
+  readonly minLength?: number
+  readonly maxLength?: number
+  readonly minimum?: number
+  readonly maximum?: number
+  readonly default?: string | number | boolean | readonly string[]
+  readonly items?: {
+    readonly type?: 'string'
+    readonly enum?: readonly string[]
+    readonly enumNames?: readonly string[]
+  }
+}
+
+export interface HostElicitationFormSchema {
+  readonly type: 'object'
+  readonly title?: string
+  readonly description?: string
+  readonly properties: Readonly<Record<string, HostElicitationFieldSchema>>
+  readonly required?: readonly string[]
+}
+
+export interface HostPendingQuestion {
+  readonly requestId: string
+  readonly sessionId: string
+  readonly mode: MetisQuestionMode
+  readonly title?: string
+  readonly message?: string
+  readonly prompt?: string
+  readonly url?: string
+  readonly schema?: HostElicitationFormSchema
+  readonly awaitingExternal?: boolean
+  readonly createdAtMs?: number
+  readonly source?: 'dsh' | 'acp'
+}
+
+export interface HostSessionQuestionReplyRequest {
+  readonly sessionId: string
+  readonly requestId: string
+  readonly action?: MetisElicitationAction
+  readonly content?: Readonly<Record<string, unknown>>
+  readonly answers?: Readonly<Record<string, unknown>>
+}
+
+export interface HostSessionQuestionReplyResponse {
+  readonly ok: true
+  readonly sessionId: string
+  readonly requestId: string
+  readonly action?: MetisElicitationAction
+}
+
+export interface ExternalElicitationUrlCheck {
+  readonly safe: boolean
+  readonly url?: string
+  readonly origin?: string
+  readonly host?: string
+  readonly protocol?: 'https:' | 'http:'
+  readonly isLocalhost?: boolean
+  readonly reason?: string
+}
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase()
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '[::1]' || lower === '::1'
+}
+
+/**
+ * Validate and sanitize an external elicitation URL (e.g. OAuth / login handoff).
+ * - Allows `https://` URLs (`safe: true`).
+ * - Allows loopback `http://localhost`, `http://127.0.0.1`, and `http://[::1]`
+ *   with `isLocalhost: true` so local callbacks work with an explicit UI warning.
+ * - Rejects `javascript:`, `file:`, `data:`, `vbscript:`, `blob:`, and remote `http://`.
+ */
+export function sanitizeExternalElicitationUrl(rawUrl: string): ExternalElicitationUrlCheck {
+  if (typeof rawUrl !== 'string') {
+    return { safe: false, reason: 'URL must be a string' }
+  }
+  if (CONTROL_CHAR_RE.test(rawUrl)) {
+    return { safe: false, reason: 'URL contains control characters' }
+  }
+  const trimmed = rawUrl.trim()
+  if (!trimmed) {
+    return { safe: false, reason: 'URL is empty' }
+  }
+
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return { safe: false, reason: 'Invalid URL' }
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { safe: false, reason: `Disallowed URL protocol: ${parsed.protocol}` }
+  }
+  if (!parsed.hostname) {
+    return { safe: false, reason: 'URL is missing a hostname' }
+  }
+
+  const localhost = isLoopbackHostname(parsed.hostname)
+  if (parsed.protocol === 'http:' && !localhost) {
+    return { safe: false, reason: 'Remote http:// URLs are not allowed; use https://' }
+  }
+
+  return {
+    safe: true,
+    url: parsed.href,
+    origin: parsed.origin,
+    host: parsed.host,
+    protocol: parsed.protocol,
+    isLocalhost: localhost,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -554,6 +786,7 @@ export interface MetisStateChangeEvent extends MetisSessionEventBase {
   readonly model?: string
   readonly effort?: string
   readonly title?: string
+  readonly configOptions?: readonly HostSessionConfigOption[]
 }
 
 export interface MetisUsageEvent extends MetisSessionEventBase {
@@ -582,6 +815,36 @@ export interface MetisQuotaUpdateEvent extends MetisSessionEventBase {
   readonly quota: ProviderQuotaSnapshot
 }
 
+export interface MetisPlanUpdateEvent extends MetisSessionEventBase {
+  readonly kind: 'plan_update'
+  readonly plan: MetisPlanSnapshot | null
+  readonly entries: readonly MetisPlanEntry[]
+  readonly planId?: string
+  readonly removed?: boolean
+}
+
+export interface MetisQuestionRequestEvent extends MetisSessionEventBase {
+  readonly kind: 'question_request'
+  readonly requestId: string
+  readonly mode: MetisQuestionMode
+  readonly title?: string
+  readonly message?: string
+  readonly prompt?: string
+  readonly url?: string
+  readonly schema?: HostElicitationFormSchema
+  readonly awaitingExternal?: boolean
+  readonly source?: 'dsh' | 'acp'
+}
+
+export interface MetisQuestionResolvedEvent extends MetisSessionEventBase {
+  readonly kind: 'question_resolved'
+  readonly requestId: string
+  readonly action?: MetisElicitationAction
+  readonly status?: 'resolved' | 'cancelled' | 'declined' | 'completed'
+  readonly content?: Readonly<Record<string, unknown>>
+  readonly note?: string
+}
+
 export type MetisSessionEvent =
   | MetisUserMessageEvent
   | MetisAssistantDeltaEvent
@@ -590,6 +853,8 @@ export type MetisSessionEvent =
   | MetisToolCallEvent
   | MetisPermissionRequestEvent
   | MetisPermissionResolvedEvent
+  | MetisQuestionRequestEvent
+  | MetisQuestionResolvedEvent
   | MetisCommandReceiptEvent
   | MetisAvailableCommandsEvent
   | MetisStateChangeEvent
@@ -597,6 +862,7 @@ export type MetisSessionEvent =
   | MetisTurnCompleteEvent
   | MetisSystemNoticeEvent
   | MetisQuotaUpdateEvent
+  | MetisPlanUpdateEvent
 
 export interface HostSessionEventsQuery {
   readonly sessionId: string
@@ -616,6 +882,9 @@ export interface HostSessionEventsResponse {
   readonly model?: string
   readonly effort?: string
   readonly title?: string
+  readonly plan?: MetisPlanSnapshot | null
+  readonly configOptions?: readonly HostSessionConfigOption[]
+  readonly pendingQuestions?: readonly HostPendingQuestion[]
   readonly availableCommands?: readonly SlashCommandDescriptor[]
 }
 

@@ -1,4 +1,5 @@
 import { useEffect, useRef, type MutableRefObject } from "react";
+import { getExtraSessionConfigOptions } from "@metis/client-core/config-options";
 import { pathBaseName, workspaceGitKey } from "./bridge/path-utils";
 import { resolveSessionQuotaSourceKey } from "./bridge/quota-store";
 import type {
@@ -169,6 +170,8 @@ export interface DesktopCommandFlags {
   readonly hasActiveGitSession: boolean;
   readonly isActiveWorktreeSession: boolean;
   readonly hasActiveQuota?: boolean;
+  readonly hasActivePlan?: boolean;
+  readonly hasActiveExtraOptions?: boolean;
   readonly hasThemeToggle: boolean;
 }
 
@@ -181,6 +184,8 @@ export function createDesktopCommands(
     hasActiveGitSession,
     isActiveWorktreeSession,
     hasActiveQuota = false,
+    hasActivePlan = false,
+    hasActiveExtraOptions = false,
     hasThemeToggle,
   } = flags;
   const toggleInspector = (focusOnlyWhenOpen: boolean) => {
@@ -721,6 +726,48 @@ export function createDesktopCommands(
         when: (ctx) => !ctx.hasOverlay,
         run: () => ref.current.openSettings("models"),
       },
+      ...(hasActivePlan
+        ? [
+            {
+              id: "chord.plan",
+              title: "展开 / 收起执行计划",
+              chordLabel: "计划",
+              category: "视图" as const,
+              description: "展开或收起当前会话的执行计划条",
+              keywords: ["plan", "steps", "checklist", "计划", "步骤"],
+              defaultBindings: ["g l"] as readonly string[],
+              when: (ctx: { hasOverlay: boolean }) =>
+                !ctx.hasOverlay &&
+                Boolean(ref.current.activeSession?.plan?.entries.length),
+              run: () => {
+                window.dispatchEvent(new CustomEvent("metis:plan-strip-toggle"));
+              },
+            },
+          ]
+        : []),
+      ...(hasActiveExtraOptions
+        ? [
+            {
+              id: "chord.sessionOptions",
+              title: "打开会话选项",
+              chordLabel: "选项",
+              category: "视图" as const,
+              description: "展开或关闭当前会话的扩展配置选项弹层",
+              keywords: ["options", "config", "settings", "选项", "配置"],
+              defaultBindings: ["g o"] as readonly string[],
+              when: (ctx: { hasOverlay: boolean }) =>
+                !ctx.hasOverlay &&
+                getExtraSessionConfigOptions(
+                  ref.current.activeSession?.configOptions,
+                ).length > 0,
+              run: () => {
+                window.dispatchEvent(
+                  new CustomEvent("metis:session-options-toggle"),
+                );
+              },
+            },
+          ]
+        : []),
       ...(hasActiveQuota
         ? [
             {
@@ -876,6 +923,19 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
       bindings.snapshot.quotaByNodeSource,
     ),
   );
+  const hasActivePlan = Boolean(
+    bindings.activeSession &&
+      !bindings.activeSession.archived &&
+      bindings.activeSession.plan &&
+      bindings.activeSession.plan.entries.length > 0,
+  );
+  const hasActiveExtraOptions = Boolean(
+    bindings.activeSession &&
+      !bindings.activeSession.archived &&
+      bindings.activeSession.origin !== "subagent" &&
+      getExtraSessionConfigOptions(bindings.activeSession.configOptions).length >
+        0,
+  );
   const hasThemeToggle = Boolean(bindings.onToggleTheme);
 
   useEffect(() => {
@@ -884,6 +944,8 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
       hasActiveGitSession,
       isActiveWorktreeSession,
       hasActiveQuota,
+      hasActivePlan,
+      hasActiveExtraOptions,
       hasThemeToggle,
     });
     return kb.registerCommands(cmds);
@@ -892,6 +954,8 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
     hasActiveGitSession,
     isActiveWorktreeSession,
     hasActiveQuota,
+    hasActivePlan,
+    hasActiveExtraOptions,
     hasSubagentParent,
     hasThemeToggle,
     kb.registerCommands,

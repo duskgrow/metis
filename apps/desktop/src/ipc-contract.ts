@@ -1,7 +1,10 @@
 import type {
   HostEnginesListResponse,
   HostQuotasResponse,
+  HostSessionConfigResponse,
   HostSessionEventsResponse,
+  HostSessionQuestionReplyResponse,
+  MetisElicitationAction,
   SlashCommandExecuteResult,
   SlashCommandListResponse,
 } from "@metis/protocol";
@@ -51,6 +54,8 @@ export const METIS_IPC_CHANNELS = {
   runtimeQuotas: "metis:runtime:quotas",
   runtimeQuotaRefresh: "metis:runtime:quotaRefresh",
   runtimeSessionEvents: "metis:runtime:sessionEvents",
+  runtimeSessionConfig: "metis:runtime:sessionConfig",
+  runtimeSessionQuestion: "metis:runtime:sessionQuestion",
 
   chatHistory: "metis:chat:history",
   chatSend: "metis:chat:send",
@@ -88,6 +93,7 @@ export const METIS_IPC_CHANNELS = {
   acpSessionConfig: "metis:acp:sessionConfig",
   acpSessionCancel: "metis:acp:sessionCancel",
   acpSessionPermission: "metis:acp:sessionPermission",
+  acpSessionElicitation: "metis:acp:sessionElicitation",
   acpSessionClose: "metis:acp:sessionClose",
   acpSessionArchive: "metis:acp:sessionArchive",
   acpSessionRestore: "metis:acp:sessionRestore",
@@ -114,6 +120,7 @@ export const METIS_IPC_CHANNELS = {
 
   viewGetZoom: "metis:view:getZoom",
   viewSetZoom: "metis:view:setZoom",
+  viewOpenExternal: "metis:view:openExternal",
   hostsHide: "metis:hosts:hide",
   hostsUnhide: "metis:hosts:unhide",
   hostsRemove: "metis:hosts:remove",
@@ -175,6 +182,12 @@ export interface DesktopConfigPatch {
 
 export interface ViewZoomPayload {
   readonly zoomFactor: number;
+}
+export interface ViewOpenExternalRequest {
+  readonly url: string;
+}
+export interface ViewOpenExternalResult {
+  readonly url: string;
 }
 export interface WorkspaceOpenPathResult {
   readonly path: string;
@@ -368,6 +381,19 @@ export interface SessionDeleteRequest extends SessionScopedRequest {
 export interface RuntimeSessionEventsRequest extends SessionScopedRequest {
   readonly sinceSeq?: number;
   readonly limit?: number;
+}
+export interface RuntimeSessionConfigRequest extends SessionScopedRequest {
+  readonly provider?: string;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly configId?: string;
+  readonly value?: string | boolean;
+}
+export interface RuntimeSessionQuestionRequest extends SessionScopedRequest {
+  readonly requestId: string;
+  readonly action?: MetisElicitationAction;
+  readonly content?: Readonly<Record<string, unknown>>;
+  readonly answers?: Readonly<Record<string, unknown>>;
 }
 export interface RuntimeQuotaRefreshRequest extends NodeScopedRequest {
   readonly sourceKey?: string;
@@ -647,12 +673,17 @@ export interface AcpSessionPromptRequest extends SessionScopedRequest {
 }
 export interface AcpSessionConfigRequest extends SessionScopedRequest {
   readonly configId: string;
-  readonly value: string;
+  readonly value: string | boolean;
 }
 export interface AcpSessionPermissionRequest extends SessionScopedRequest {
   readonly requestId: string;
   readonly optionId?: string;
   readonly cancel?: boolean;
+}
+export interface AcpSessionElicitationRequest extends SessionScopedRequest {
+  readonly requestId: string;
+  readonly action: MetisElicitationAction;
+  readonly content?: Readonly<Record<string, unknown>>;
 }
 export interface AcpSessionArchiveRequest {
   readonly nodeId?: string;
@@ -768,6 +799,12 @@ export interface MetisDesktopBridge {
     sessionEvents(
       req: RuntimeSessionEventsRequest,
     ): Promise<IpcResult<HostSessionEventsResponse>>;
+    sessionConfig(
+      req: RuntimeSessionConfigRequest,
+    ): Promise<IpcResult<HostSessionConfigResponse>>;
+    sessionQuestion(
+      req: RuntimeSessionQuestionRequest,
+    ): Promise<IpcResult<HostSessionQuestionReplyResponse>>;
   };
   readonly chat: {
     history(req: ChatHistoryRequest): RpcRes;
@@ -815,6 +852,7 @@ export interface MetisDesktopBridge {
     sessionConfig(req: AcpSessionConfigRequest): RpcRes;
     sessionCancel(req: SessionScopedRequest): RpcRes;
     sessionPermission(req: AcpSessionPermissionRequest): RpcRes;
+    sessionElicitation(req: AcpSessionElicitationRequest): RpcRes;
     sessionClose(req: SessionScopedRequest): RpcRes;
     sessionArchive(
       req: AcpSessionArchiveRequest,
@@ -845,6 +883,9 @@ export interface MetisDesktopBridge {
   readonly view: {
     getZoom(): Promise<IpcResult<ViewZoomPayload>>;
     setZoom(req: ViewZoomPayload): Promise<IpcResult<ViewZoomPayload>>;
+    openExternal(
+      req: ViewOpenExternalRequest,
+    ): Promise<IpcResult<ViewOpenExternalResult>>;
   };
   readonly hosts: {
     hide(req: NodeScopedRequest): Promise<IpcResult<HostMutationResult>>;

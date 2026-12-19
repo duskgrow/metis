@@ -4,7 +4,12 @@ import {
   parseHostEngineProtocol,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
+  parseHostSessionConfigOptionType,
   parseHostSessionState,
+  parseMetisElicitationAction,
+  parseMetisPlanEntryPriority,
+  parseMetisPlanEntryStatus,
+  parseMetisQuestionMode,
   parseQuotaErrorCode,
   parseQuotaMeterStatus,
   parseQuotaPoolState,
@@ -12,8 +17,11 @@ import {
   parseQuotaSourceKind,
   type HostCreateSessionRequest,
   type HostCreateSessionResponse,
+  type HostElicitationFieldSchema,
+  type HostElicitationFormSchema,
   type HostEngineProtocol,
   type HostEnginesListResponse,
+  type HostPendingQuestion,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
   type HostRuntimeCapabilities,
@@ -21,6 +29,9 @@ import {
   type HostSessionArchiveRequest,
   type HostSessionCancelRequest,
   type HostSessionCancelResponse,
+  type HostSessionConfigChoice,
+  type HostSessionConfigOption,
+  type HostSessionConfigOptionType,
   type HostSessionConfigRequest,
   type HostSessionConfigResponse,
   type HostSessionDeleteRequest,
@@ -30,6 +41,8 @@ import {
   type HostSessionOrigin,
   type HostSessionPromptRequest,
   type HostSessionPromptResponse,
+  type HostSessionQuestionReplyRequest,
+  type HostSessionQuestionReplyResponse,
   type HostSessionRestoreRequest,
   type HostSessionSubagentMode,
   type HostSessionSummary,
@@ -38,6 +51,8 @@ import {
   type HostSetPermissionModeResponse,
   type MetisMessageAttachment,
   type MetisPermissionRequestOption,
+  type MetisPlanEntry,
+  type MetisPlanSnapshot,
   type MetisSessionEvent,
   type MetisSessionEventBase,
   type ProviderQuotaSnapshot,
@@ -71,6 +86,7 @@ export interface MetisRuntimeClient {
   cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse>
   setSessionConfig(req: HostSessionConfigRequest): Promise<HostSessionConfigResponse>
   setPermissionMode(req: HostSetPermissionModeRequest): Promise<HostSetPermissionModeResponse>
+  replyQuestion(req: HostSessionQuestionReplyRequest): Promise<HostSessionQuestionReplyResponse>
   archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse>
   restoreSession(req: HostSessionRestoreRequest): Promise<HostSessionMutationResponse>
   deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse>
@@ -109,6 +125,15 @@ const TOOL_CALL_STATUSES: ReadonlySet<string> = new Set(['running', 'done', 'err
 const PERMISSION_RISKS: ReadonlySet<string> = new Set(['low', 'medium', 'high'])
 
 const COMMAND_RECEIPT_STATUSES: ReadonlySet<string> = new Set(['running', 'success', 'error'])
+
+const QUESTION_RESOLVED_STATUSES: ReadonlySet<string> = new Set([
+  'resolved',
+  'cancelled',
+  'declined',
+  'completed',
+])
+
+const QUESTION_SOURCES: ReadonlySet<string> = new Set(['dsh', 'acp'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -391,6 +416,277 @@ function normalizeHostQuotasResponse(raw: unknown): HostQuotasResponse {
   return { quotas, revision }
 }
 
+function normalizePlanEntry(value: unknown): MetisPlanEntry | undefined {
+  if (!isRecord(value)) return undefined
+  const content = nonEmptyString(value.content)
+  if (!content) return undefined
+  const id = nonEmptyString(value.id)
+  const priority = parseMetisPlanEntryPriority(value.priority)
+  const status = parseMetisPlanEntryStatus(value.status) ?? 'pending'
+  return {
+    ...(id !== undefined ? { id } : {}),
+    content,
+    ...(priority !== undefined ? { priority } : {}),
+    status,
+  }
+}
+
+function normalizePlanEntries(raw: unknown): MetisPlanEntry[] {
+  if (!Array.isArray(raw)) return []
+  const entries: MetisPlanEntry[] = []
+  for (const item of raw) {
+    const entry = normalizePlanEntry(item)
+    if (entry) entries.push(entry)
+  }
+  return entries
+}
+
+function normalizePlanSnapshot(raw: unknown): MetisPlanSnapshot | undefined {
+  if (!isRecord(raw)) return undefined
+  if (!Array.isArray(raw.entries)) return undefined
+  const planId = nonEmptyString(raw.planId)
+  const title = nonEmptyString(raw.title)
+  const updatedAtMs = finiteNumber(raw.updatedAtMs)
+  return {
+    ...(planId !== undefined ? { planId } : {}),
+    ...(title !== undefined ? { title } : {}),
+    entries: normalizePlanEntries(raw.entries),
+    ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+  }
+}
+
+function normalizeConfigChoice(value: unknown): HostSessionConfigChoice | undefined {
+  if (!isRecord(value)) return undefined
+  const choiceValue = nonEmptyString(value.value)
+  if (!choiceValue) return undefined
+  const name = nonEmptyString(value.name) ?? choiceValue
+  const description = nonEmptyString(value.description)
+  const group = nonEmptyString(value.group)
+  return {
+    value: choiceValue,
+    name,
+    ...(description !== undefined ? { description } : {}),
+    ...(group !== undefined ? { group } : {}),
+  }
+}
+
+function normalizeConfigOption(value: unknown): HostSessionConfigOption | undefined {
+  if (!isRecord(value)) return undefined
+  const id = nonEmptyString(value.id)
+  if (!id) return undefined
+  const name = nonEmptyString(value.name) ?? id
+  const description = nonEmptyString(value.description)
+  const category = nonEmptyString(value.category)
+  const explicitType = parseHostSessionConfigOptionType(value.type)
+  const type: HostSessionConfigOptionType =
+    explicitType ?? (typeof value.currentValue === 'boolean' ? 'boolean' : 'select')
+
+  let currentValue: string | boolean
+  if (type === 'boolean') {
+    if (typeof value.currentValue === 'boolean') {
+      currentValue = value.currentValue
+    } else if (typeof value.currentValue === 'string') {
+      currentValue = value.currentValue.trim().toLowerCase() === 'true'
+    } else {
+      currentValue = false
+    }
+  } else {
+    currentValue = nonEmptyString(value.currentValue) ?? ''
+  }
+
+  let defaultValue: string | boolean | undefined
+  if (type === 'boolean') {
+    if (typeof value.defaultValue === 'boolean') {
+      defaultValue = value.defaultValue
+    } else if (typeof value.defaultValue === 'string') {
+      const lower = value.defaultValue.trim().toLowerCase()
+      if (lower === 'true') defaultValue = true
+      else if (lower === 'false') defaultValue = false
+    }
+  } else {
+    defaultValue = nonEmptyString(value.defaultValue)
+  }
+
+  let options: HostSessionConfigChoice[] | undefined
+  if (type === 'select' && Array.isArray(value.options)) {
+    const choices: HostSessionConfigChoice[] = []
+    for (const item of value.options) {
+      const choice = normalizeConfigChoice(item)
+      if (choice) choices.push(choice)
+    }
+    options = choices
+  }
+
+  return {
+    id,
+    name,
+    ...(description !== undefined ? { description } : {}),
+    ...(category !== undefined ? { category } : {}),
+    type,
+    currentValue,
+    ...(defaultValue !== undefined ? { defaultValue } : {}),
+    ...(options !== undefined ? { options } : {}),
+  }
+}
+
+function normalizeConfigOptionsList(raw: unknown): HostSessionConfigOption[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const options: HostSessionConfigOption[] = []
+  for (const item of raw) {
+    const option = normalizeConfigOption(item)
+    if (option) options.push(option)
+  }
+  return options
+}
+
+function normalizeStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out = raw.filter((item): item is string => typeof item === 'string')
+  return out.length > 0 ? out : undefined
+}
+
+function normalizeElicitationFieldSchema(raw: unknown): HostElicitationFieldSchema | undefined {
+  if (!isRecord(raw)) return undefined
+  const rawType = nonEmptyString(raw.type)?.toLowerCase()
+  let type: HostElicitationFieldSchema['type'] | undefined
+  if (
+    rawType === 'string' ||
+    rawType === 'number' ||
+    rawType === 'integer' ||
+    rawType === 'boolean' ||
+    rawType === 'array'
+  ) {
+    type = rawType
+  } else if (Array.isArray(raw.enum)) {
+    type = 'string'
+  }
+  if (!type) return undefined
+
+  const title = nonEmptyString(raw.title)
+  const description = nonEmptyString(raw.description)
+  const format = nonEmptyString(raw.format)
+  const enumVals = normalizeStringArray(raw.enum)
+  const enumNames = normalizeStringArray(raw.enumNames)
+  const minLength = finiteNumber(raw.minLength)
+  const maxLength = finiteNumber(raw.maxLength)
+  const minimum = finiteNumber(raw.minimum)
+  const maximum = finiteNumber(raw.maximum)
+
+  let defaultVal: HostElicitationFieldSchema['default']
+  if (
+    typeof raw.default === 'string' ||
+    typeof raw.default === 'boolean' ||
+    (typeof raw.default === 'number' && Number.isFinite(raw.default))
+  ) {
+    defaultVal = raw.default
+  } else if (Array.isArray(raw.default)) {
+    const arr = raw.default.filter((v): v is string => typeof v === 'string')
+    if (arr.length === raw.default.length) defaultVal = arr
+  }
+
+  let items: HostElicitationFieldSchema['items']
+  if (type === 'array' && isRecord(raw.items)) {
+    const itemEnum = normalizeStringArray(raw.items.enum)
+    const itemEnumNames = normalizeStringArray(raw.items.enumNames)
+    items = {
+      type: 'string',
+      ...(itemEnum !== undefined ? { enum: itemEnum } : {}),
+      ...(itemEnumNames !== undefined ? { enumNames: itemEnumNames } : {}),
+    }
+  }
+
+  return {
+    type,
+    ...(title !== undefined ? { title } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(format !== undefined ? { format } : {}),
+    ...(enumVals !== undefined ? { enum: enumVals } : {}),
+    ...(enumNames !== undefined ? { enumNames } : {}),
+    ...(minLength !== undefined ? { minLength } : {}),
+    ...(maxLength !== undefined ? { maxLength } : {}),
+    ...(minimum !== undefined ? { minimum } : {}),
+    ...(maximum !== undefined ? { maximum } : {}),
+    ...(defaultVal !== undefined ? { default: defaultVal } : {}),
+    ...(items !== undefined ? { items } : {}),
+  }
+}
+
+function normalizeElicitationFormSchema(raw: unknown): HostElicitationFormSchema | undefined {
+  if (!isRecord(raw) || !isRecord(raw.properties)) return undefined
+  const properties: Record<string, HostElicitationFieldSchema> = {}
+  for (const [key, fieldRaw] of Object.entries(raw.properties)) {
+    const field = normalizeElicitationFieldSchema(fieldRaw)
+    if (field) properties[key] = field
+  }
+  const title = nonEmptyString(raw.title)
+  const description = nonEmptyString(raw.description)
+  const required = Array.isArray(raw.required)
+    ? raw.required
+        .map((item) => nonEmptyString(item))
+        .filter((item): item is string => item !== undefined)
+    : undefined
+
+  return {
+    type: 'object',
+    ...(title !== undefined ? { title } : {}),
+    ...(description !== undefined ? { description } : {}),
+    properties,
+    ...(required && required.length > 0 ? { required } : {}),
+  }
+}
+
+function normalizePendingQuestion(
+  value: unknown,
+  fallbackSessionId?: string,
+): HostPendingQuestion | undefined {
+  if (!isRecord(value)) return undefined
+  const requestId = nonEmptyString(value.requestId)
+  const sessionId = nonEmptyString(value.sessionId) ?? fallbackSessionId
+  if (!requestId || !sessionId) return undefined
+
+  const url = nonEmptyString(value.url)
+  const schema = normalizeElicitationFormSchema(value.schema)
+  const mode =
+    parseMetisQuestionMode(value.mode) ?? (url !== undefined ? 'url' : schema !== undefined ? 'form' : 'choice')
+  const title = nonEmptyString(value.title)
+  const message = typeof value.message === 'string' ? value.message : undefined
+  const prompt = typeof value.prompt === 'string' ? value.prompt : undefined
+  const awaitingExternal =
+    typeof value.awaitingExternal === 'boolean' ? value.awaitingExternal : undefined
+  const createdAtMs = finiteNumber(value.createdAtMs)
+  const source =
+    typeof value.source === 'string' && QUESTION_SOURCES.has(value.source)
+      ? (value.source as 'dsh' | 'acp')
+      : undefined
+
+  return {
+    requestId,
+    sessionId,
+    mode,
+    ...(title !== undefined ? { title } : {}),
+    ...(message !== undefined ? { message } : {}),
+    ...(prompt !== undefined ? { prompt } : {}),
+    ...(url !== undefined ? { url } : {}),
+    ...(schema !== undefined ? { schema } : {}),
+    ...(awaitingExternal !== undefined ? { awaitingExternal } : {}),
+    ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+    ...(source !== undefined ? { source } : {}),
+  }
+}
+
+function normalizePendingQuestionsList(
+  raw: unknown,
+  fallbackSessionId?: string,
+): HostPendingQuestion[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const questions: HostPendingQuestion[] = []
+  for (const item of raw) {
+    const q = normalizePendingQuestion(item, fallbackSessionId)
+    if (q) questions.push(q)
+  }
+  return questions
+}
+
 function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined {
   if (!isRecord(value)) return undefined
   const sessionId = nonEmptyString(value.sessionId)
@@ -417,6 +713,10 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
     typeof value.subagentMode === 'string' && SESSION_SUBAGENT_MODES.has(value.subagentMode)
       ? (value.subagentMode as HostSessionSubagentMode)
       : undefined
+  const plan =
+    value.plan === null ? null : value.plan !== undefined ? normalizePlanSnapshot(value.plan) : undefined
+  const configOptions = normalizeConfigOptionsList(value.configOptions)
+  const pendingQuestions = normalizePendingQuestionsList(value.pendingQuestions, sessionId)
 
   return {
     sessionId,
@@ -435,6 +735,9 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
     ...(origin !== undefined ? { origin } : {}),
     ...(parentSessionId !== undefined ? { parentSessionId } : {}),
     ...(subagentMode !== undefined ? { subagentMode } : {}),
+    ...(plan !== undefined ? { plan } : {}),
+    ...(configOptions !== undefined ? { configOptions } : {}),
+    ...(pendingQuestions !== undefined ? { pendingQuestions } : {}),
     capabilities: normalizeCapabilities(value.capabilities),
   }
 }
@@ -743,6 +1046,57 @@ function normalizeMetisSessionEvent(
         ...(note !== undefined ? { note } : {}),
       }
     }
+    case 'question_request': {
+      const requestId = nonEmptyString(raw.requestId)
+      if (!requestId) return undefined
+      const url = nonEmptyString(raw.url)
+      const schema = normalizeElicitationFormSchema(raw.schema)
+      const mode =
+        parseMetisQuestionMode(raw.mode) ??
+        (url !== undefined ? 'url' : schema !== undefined ? 'form' : 'choice')
+      const title = nonEmptyString(raw.title)
+      const message = typeof raw.message === 'string' ? raw.message : undefined
+      const prompt = typeof raw.prompt === 'string' ? raw.prompt : undefined
+      const awaitingExternal =
+        typeof raw.awaitingExternal === 'boolean' ? raw.awaitingExternal : undefined
+      const source =
+        typeof raw.source === 'string' && QUESTION_SOURCES.has(raw.source)
+          ? (raw.source as 'dsh' | 'acp')
+          : undefined
+      return {
+        ...base,
+        kind: 'question_request',
+        requestId,
+        mode,
+        ...(title !== undefined ? { title } : {}),
+        ...(message !== undefined ? { message } : {}),
+        ...(prompt !== undefined ? { prompt } : {}),
+        ...(url !== undefined ? { url } : {}),
+        ...(schema !== undefined ? { schema } : {}),
+        ...(awaitingExternal !== undefined ? { awaitingExternal } : {}),
+        ...(source !== undefined ? { source } : {}),
+      }
+    }
+    case 'question_resolved': {
+      const requestId = nonEmptyString(raw.requestId)
+      if (!requestId) return undefined
+      const action = parseMetisElicitationAction(raw.action)
+      const status =
+        typeof raw.status === 'string' && QUESTION_RESOLVED_STATUSES.has(raw.status)
+          ? (raw.status as 'resolved' | 'cancelled' | 'declined' | 'completed')
+          : undefined
+      const content = isRecord(raw.content) ? raw.content : undefined
+      const note = typeof raw.note === 'string' ? raw.note : undefined
+      return {
+        ...base,
+        kind: 'question_resolved',
+        requestId,
+        ...(action !== undefined ? { action } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(content !== undefined ? { content } : {}),
+        ...(note !== undefined ? { note } : {}),
+      }
+    }
     case 'command_receipt': {
       const name = normalizeCommandName(raw.name)
       if (!name) return undefined
@@ -776,6 +1130,7 @@ function normalizeMetisSessionEvent(
       const model = nonEmptyString(raw.model)
       const effort = nonEmptyString(raw.effort)
       const title = nonEmptyString(raw.title)
+      const configOptions = normalizeConfigOptionsList(raw.configOptions)
       return {
         ...base,
         kind: 'state_change',
@@ -784,6 +1139,7 @@ function normalizeMetisSessionEvent(
         ...(model !== undefined ? { model } : {}),
         ...(effort !== undefined ? { effort } : {}),
         ...(title !== undefined ? { title } : {}),
+        ...(configOptions !== undefined ? { configOptions } : {}),
       }
     }
     case 'usage': {
@@ -831,6 +1187,34 @@ function normalizeMetisSessionEvent(
         quota,
       }
     }
+    case 'plan_update': {
+      const removed = raw.removed === true
+      const rawPlan = raw.plan === null ? null : normalizePlanSnapshot(raw.plan)
+      const entries = removed
+        ? []
+        : Array.isArray(raw.entries)
+          ? normalizePlanEntries(raw.entries)
+          : rawPlan
+            ? [...rawPlan.entries]
+            : []
+      const planId = nonEmptyString(raw.planId) ?? rawPlan?.planId
+      const plan: MetisPlanSnapshot | null =
+        removed || raw.plan === null
+          ? null
+          : rawPlan ?? {
+              ...(planId !== undefined ? { planId } : {}),
+              entries,
+              updatedAtMs: base.timestampMs,
+            }
+      return {
+        ...base,
+        kind: 'plan_update',
+        plan,
+        entries,
+        ...(planId !== undefined ? { planId } : {}),
+        ...(removed ? { removed: true } : {}),
+      }
+    }
     default:
       return undefined
   }
@@ -874,6 +1258,10 @@ function normalizeSessionEventsResponse(
   const model = nonEmptyString(raw.model)
   const effort = nonEmptyString(raw.effort)
   const title = nonEmptyString(raw.title)
+  const plan =
+    raw.plan === null ? null : raw.plan !== undefined ? normalizePlanSnapshot(raw.plan) : undefined
+  const configOptions = normalizeConfigOptionsList(raw.configOptions)
+  const pendingQuestions = normalizePendingQuestionsList(raw.pendingQuestions, sessionId)
   const availableCommands = Array.isArray(raw.availableCommands)
     ? normalizeSlashCommandList(raw.availableCommands)
     : undefined
@@ -890,6 +1278,9 @@ function normalizeSessionEventsResponse(
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
     ...(title !== undefined ? { title } : {}),
+    ...(plan !== undefined ? { plan } : {}),
+    ...(configOptions !== undefined ? { configOptions } : {}),
+    ...(pendingQuestions !== undefined ? { pendingQuestions } : {}),
     ...(availableCommands !== undefined ? { availableCommands } : {}),
   }
 }
@@ -1091,6 +1482,7 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       const reasoningEffort =
         (isRecord(raw) ? nonEmptyString(raw.reasoningEffort) : undefined) ??
         nonEmptyString(req.reasoningEffort)
+      const configOptions = isRecord(raw) ? normalizeConfigOptionsList(raw.configOptions) : undefined
 
       return {
         ok: true,
@@ -1098,6 +1490,7 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
         ...(provider !== undefined ? { provider } : {}),
         ...(model !== undefined ? { model } : {}),
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+        ...(configOptions !== undefined ? { configOptions } : {}),
       }
     },
 
@@ -1122,6 +1515,46 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
         ok: true,
         sessionId,
         mode,
+      }
+    },
+
+    async replyQuestion(
+      req: HostSessionQuestionReplyRequest,
+    ): Promise<HostSessionQuestionReplyResponse> {
+      const sessionId = requireSessionId(req.sessionId, 'replyQuestion')
+      const requestId = nonEmptyString(req.requestId)
+      if (!requestId) {
+        throw new Error('metis-client: replyQuestion requires a non-empty requestId')
+      }
+      let action = req.action
+      if (action !== undefined) {
+        const parsed = parseMetisElicitationAction(action)
+        if (!parsed) {
+          throw new Error(`metis-client: invalid elicitation action "${String(req.action)}"`)
+        }
+        action = parsed
+      }
+
+      const payload: Record<string, unknown> = { sessionId, requestId }
+      if (action !== undefined) payload.action = action
+      if (req.content !== undefined) payload.content = req.content
+      if (req.answers !== undefined) payload.answers = req.answers
+
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.sessionQuestion,
+        jsonPostInit(payload),
+      )
+      assertNotErrorResponse(raw, 'replyQuestion')
+
+      const resolvedSessionId = (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? sessionId
+      const resolvedRequestId = (isRecord(raw) ? nonEmptyString(raw.requestId) : undefined) ?? requestId
+      const resolvedAction =
+        (isRecord(raw) ? parseMetisElicitationAction(raw.action) : undefined) ?? action
+      return {
+        ok: true,
+        sessionId: resolvedSessionId,
+        requestId: resolvedRequestId,
+        ...(resolvedAction !== undefined ? { action: resolvedAction } : {}),
       }
     },
 

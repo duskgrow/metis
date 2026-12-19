@@ -4511,3 +4511,227 @@ test("runtime:quotas legacy fallback preserves auth_required/ineligible engines 
     await adapter.dispose();
   }
 });
+
+
+test("runtime:sessionQuestion dispatches to modern route and falls back on 404 to acp:sessionElicitation", async () => {
+  const calls: Array<{ path: string; method?: string; body?: unknown }> = [];
+  let runtimeRouteMissing = false;
+
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path, init) => {
+        const body =
+          typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        calls.push({ path, method: init?.method, body });
+        if (path === "/api/metis/sessions/question") {
+          if (runtimeRouteMissing) {
+            throw new Error(
+              'dsh-adapter: fetchJson(/api/metis/sessions/question) failed on node "local-private" with HTTP 404: {"ok":false,"code":"NOT_FOUND","error":"not_found"}',
+            );
+          }
+          return {
+            ok: true,
+            sessionId: "acp-agy-1",
+            requestId: "req-1",
+            action: "accept",
+          };
+        }
+        if (path === "/api/metis/acp/sessions/elicitation") {
+          return {
+            ok: true,
+            sessionId: "acp-agy-1",
+            requestId: "req-2",
+            action: "decline",
+          };
+        }
+        return {};
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-m2-question",
+  });
+
+  try {
+    // 1. Modern unified route success
+    const modernRes = await adapter.call<{
+      ok: boolean;
+      sessionId: string;
+      requestId: string;
+      action?: string;
+    }>("local-private", "runtime:sessionQuestion", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-1",
+      requestId: "req-1",
+      action: "accept",
+      content: { apiKey: "secret-val", region: "us-east" },
+    });
+    assert.equal(modernRes.ok, true);
+    if (modernRes.ok) {
+      assert.equal(modernRes.data.sessionId, "acp-agy-1");
+      assert.equal(modernRes.data.requestId, "req-1");
+      assert.equal(modernRes.data.action, "accept");
+    }
+    assert.equal(calls[0]?.path, "/api/metis/sessions/question");
+    assert.deepEqual(calls[0]?.body, {
+      sessionId: "acp-agy-1",
+      requestId: "req-1",
+      action: "accept",
+      content: { apiKey: "secret-val", region: "us-east" },
+    });
+
+    // 2. Older remote node 404 -> falls back to /api/metis/acp/sessions/elicitation
+    runtimeRouteMissing = true;
+    const fallbackRes = await adapter.call<{
+      ok: boolean;
+      requestId: string;
+      action: string;
+    }>("local-private", "runtime:sessionQuestion", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-1",
+      requestId: "req-2",
+      action: "decline",
+    });
+    assert.equal(fallbackRes.ok, true);
+    if (fallbackRes.ok) {
+      assert.equal(fallbackRes.data.requestId, "req-2");
+      assert.equal(fallbackRes.data.action, "decline");
+    }
+    assert.equal(calls[1]?.path, "/api/metis/sessions/question");
+    assert.equal(calls[2]?.path, "/api/metis/acp/sessions/elicitation");
+    assert.deepEqual(calls[2]?.body, {
+      sessionId: "acp-agy-1",
+      requestId: "req-2",
+      action: "decline",
+    });
+
+    // 3. Direct acp:sessionElicitation dispatch
+    const directRes = await adapter.call("local-private", "acp:sessionElicitation", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-1",
+      requestId: "req-3",
+      action: "cancel",
+    });
+    assert.equal(directRes.ok, true);
+    assert.equal(calls[3]?.path, "/api/metis/acp/sessions/elicitation");
+    assert.deepEqual(calls[3]?.body, {
+      sessionId: "acp-agy-1",
+      requestId: "req-3",
+      action: "cancel",
+    });
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("runtime:sessionConfig and acp:sessionConfig accept boolean values and fall back cleanly on 404", async () => {
+  const calls: Array<{ path: string; body?: unknown }> = [];
+  let runtimeConfig404 = false;
+
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path, init) => {
+        const body =
+          typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        calls.push({ path, body });
+        if (path === "/api/metis/sessions/config") {
+          if (runtimeConfig404) {
+            throw new Error(
+              'dsh-adapter: fetchJson(/api/metis/sessions/config) failed on node "local-private" with HTTP 404: {"ok":false,"code":"NOT_FOUND"}',
+            );
+          }
+          return {
+            ok: true,
+            sessionId: "acp-agy-1",
+            configOptions: [
+              {
+                id: "web_search",
+                name: "Web Search",
+                type: "boolean",
+                currentValue: false,
+                defaultValue: true,
+              },
+            ],
+          };
+        }
+        if (path === "/api/metis/acp/sessions/config") {
+          return {
+            ok: true,
+            sessionId: "acp-agy-1",
+            configOptions: [
+              {
+                id: "web_search",
+                name: "Web Search",
+                type: "boolean",
+                currentValue: true,
+                defaultValue: true,
+              },
+            ],
+          };
+        }
+        return {};
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-m2-config",
+  });
+
+  try {
+    // 1. Boolean false via runtime:sessionConfig (must not fail falsy validation!)
+    const res1 = await adapter.call<{
+      ok: boolean;
+      configOptions?: Array<{ id: string; currentValue: boolean }>;
+    }>("local-private", "runtime:sessionConfig", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-1",
+      configId: "web_search",
+      value: false,
+    });
+    assert.equal(res1.ok, true);
+    if (res1.ok) {
+      assert.equal(res1.data.configOptions?.[0]?.id, "web_search");
+      assert.equal(res1.data.configOptions?.[0]?.currentValue, false);
+    }
+    assert.equal(calls[0]?.path, "/api/metis/sessions/config");
+    assert.deepEqual(calls[0]?.body, {
+      sessionId: "acp-agy-1",
+      configId: "web_search",
+      value: false,
+    });
+
+    // 2. Fallback to /api/metis/acp/sessions/config on 404 with boolean true
+    runtimeConfig404 = true;
+    const res2 = await adapter.call<{
+      ok: boolean;
+      configOptions?: Array<{ id: string; currentValue: boolean }>;
+    }>("local-private", "runtime:sessionConfig", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-1",
+      configId: "web_search",
+      value: true,
+    });
+    assert.equal(res2.ok, true);
+    if (res2.ok) {
+      assert.equal(res2.data.configOptions?.[0]?.currentValue, true);
+    }
+    assert.equal(calls[2]?.path, "/api/metis/acp/sessions/config");
+    assert.deepEqual(calls[2]?.body, {
+      sessionId: "acp-agy-1",
+      configId: "web_search",
+      value: true,
+    });
+  } finally {
+    await adapter.dispose();
+  }
+});

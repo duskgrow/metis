@@ -3,7 +3,17 @@ import type {
   AcpAuthMethod,
   AcpConfigOption,
   AcpConfigOptionChoice,
+  AcpConfigOptionType,
+  AcpElicitationFieldSchema,
+  AcpElicitationFormSchema,
+  AcpElicitationRequest,
+  AcpPlanEntry,
+  AcpPlanEntryPriority,
+  AcpPlanEntryStatus,
   AcpProtocolVersion,
+  AcpSessionModeChoice,
+  AcpSessionModesSnapshot,
+  AcpSessionOptionsResult,
   AcpSessionState,
   AcpSlashCommand,
   AcpSubagentState,
@@ -173,6 +183,7 @@ export function normalizeInitializeResult(raw: unknown): {
     supportsFork: hasMarker(sessionCaps.fork),
     supportsClose: hasV2SessionBaseline || hasMarker(sessionCaps.close),
     supportsDelete: hasMarker(sessionCaps.delete),
+    supportsSessionOptions: hasMarker(sessionCaps.options) || hasMarker(caps.sessionOptions),
     supportsAdditionalDirectories: hasMarker(sessionCaps.additionalDirectories),
     supportsImagePrompt: hasMarker(promptCaps.image),
     supportsAudioPrompt: hasMarker(promptCaps.audio),
@@ -189,6 +200,31 @@ export function normalizeInitializeResult(raw: unknown): {
   return { capabilities, authMethods }
 }
 
+function parseBooleanValue(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase()
+    if (lower === 'true') return true
+    if (lower === 'false') return false
+  }
+  return undefined
+}
+
+function normalizeConfigChoice(raw: unknown, inheritedGroup?: string): AcpConfigOptionChoice | undefined {
+  if (!isRec(raw)) return undefined
+  const value = str(raw.value) ?? str(raw.id)
+  if (!value) return undefined
+  const name = str(raw.name) ?? str(raw.label) ?? value
+  const description = str(raw.description)
+  const group = str(raw.group) ?? inheritedGroup
+  return {
+    value,
+    name,
+    ...(description ? { description } : {}),
+    ...(group ? { group } : {}),
+  }
+}
+
 export function normalizeConfigOptions(raw: unknown): AcpConfigOption[] {
   if (!Array.isArray(raw)) return []
   const out: AcpConfigOption[] = []
@@ -196,34 +232,282 @@ export function normalizeConfigOptions(raw: unknown): AcpConfigOption[] {
     if (!isRec(item)) continue
     const id = str(item.configId) ?? str(item.id)
     if (!id) continue
-    const name = str(item.name) ?? id
+    const name = str(item.name) ?? str(item.label) ?? id
+    const description = str(item.description)
     const category = str(item.category)
-    const type = str(item.type) ?? 'select'
-    const currentValue = str(item.currentValue)
+    const rawType = str(item.type)?.toLowerCase()
     const rawOptions = Array.isArray(item.options) ? item.options : []
+
     const options: AcpConfigOptionChoice[] = []
     for (const opt of rawOptions) {
       if (!isRec(opt)) continue
-      const value = str(opt.value) ?? str(opt.id)
-      if (!value) continue
-      const optName = str(opt.name) ?? value
-      const desc = str(opt.description)
-      options.push({
-        value,
-        name: optName,
-        ...(desc ? { description: desc } : {}),
-      })
+      if (Array.isArray(opt.options)) {
+        const groupName = str(opt.name) ?? str(opt.label) ?? str(opt.group)
+        for (const child of opt.options) {
+          const normalized = normalizeConfigChoice(child, groupName)
+          if (normalized) options.push(normalized)
+        }
+        continue
+      }
+      const normalized = normalizeConfigChoice(opt)
+      if (normalized) options.push(normalized)
     }
+
+    const isBoolean =
+      rawType === 'boolean' ||
+      rawType === 'bool' ||
+      rawType === 'toggle' ||
+      (rawType === undefined && typeof item.currentValue === 'boolean' && options.length === 0)
+    const type: AcpConfigOptionType = isBoolean ? 'boolean' : 'select'
+
+    const currentValue: string | boolean | undefined =
+      type === 'boolean' ? parseBooleanValue(item.currentValue) : str(item.currentValue)
+    const rawDefault = item.defaultValue !== undefined ? item.defaultValue : item.default
+    const defaultValue: string | boolean | undefined =
+      type === 'boolean' ? parseBooleanValue(rawDefault) : str(rawDefault)
+
     out.push({
       id,
       name,
+      ...(description ? { description } : {}),
       ...(category ? { category } : {}),
       type,
-      ...(currentValue ? { currentValue } : {}),
-      options,
+      ...(currentValue !== undefined ? { currentValue } : {}),
+      ...(defaultValue !== undefined ? { defaultValue } : {}),
+      options: type === 'boolean' ? [] : options,
     })
   }
   return out
+}
+
+export function normalizeSessionOptionsResult(raw: unknown): AcpSessionOptionsResult {
+  const rec = isRec(raw) ? raw : {}
+  const configOptions = normalizeConfigOptions(
+    Array.isArray(rec.configOptions) ? rec.configOptions : rec.options,
+  )
+
+  let modes: AcpSessionModesSnapshot | undefined
+  if (isRec(rec.modes)) {
+    const currentModeId = str(rec.modes.currentModeId) ?? str(rec.modes.currentMode)
+    const rawModes = Array.isArray(rec.modes.availableModes)
+      ? rec.modes.availableModes
+      : Array.isArray(rec.modes.modes)
+        ? rec.modes.modes
+        : []
+    const availableModes: AcpSessionModeChoice[] = []
+    for (const item of rawModes) {
+      if (!isRec(item)) continue
+      const id = str(item.id) ?? str(item.modeId) ?? str(item.value)
+      if (!id) continue
+      const name = str(item.name) ?? str(item.label) ?? id
+      const description = str(item.description)
+      availableModes.push({
+        id,
+        name,
+        ...(description ? { description } : {}),
+      })
+    }
+    if (currentModeId !== undefined || availableModes.length > 0) {
+      modes = {
+        ...(currentModeId !== undefined ? { currentModeId } : {}),
+        availableModes,
+      }
+    }
+  }
+
+  return {
+    supported: true,
+    configOptions,
+    ...(modes ? { modes } : {}),
+  }
+}
+
+function normalizePlanEntryStatus(value: unknown): AcpPlanEntryStatus {
+  const raw = str(value)?.toLowerCase()
+  switch (raw) {
+    case 'in_progress':
+    case 'in-progress':
+    case 'running':
+    case 'active':
+      return 'in_progress'
+    case 'completed':
+    case 'done':
+    case 'finished':
+      return 'completed'
+    case 'cancelled':
+    case 'canceled':
+    case 'skipped':
+      return 'cancelled'
+    case 'failed':
+    case 'error':
+      return 'failed'
+    case 'pending':
+    case 'todo':
+    case 'queued':
+    default:
+      return 'pending'
+  }
+}
+
+function normalizePlanEntryPriority(value: unknown): AcpPlanEntryPriority | undefined {
+  const raw = str(value)?.toLowerCase()
+  if (raw === 'high' || raw === 'medium' || raw === 'low') {
+    return raw
+  }
+  return undefined
+}
+
+export function normalizePlanEntries(raw: unknown): AcpPlanEntry[] {
+  if (!Array.isArray(raw)) return []
+  const out: AcpPlanEntry[] = []
+  for (const item of raw) {
+    if (!isRec(item)) continue
+    const content =
+      str(item.content) ?? str(item.title) ?? str(item.text) ?? str(item.label)
+    if (!content) continue
+    const id = str(item.id) ?? str(item.entryId)
+    const priority = normalizePlanEntryPriority(item.priority)
+    const status = normalizePlanEntryStatus(item.status)
+    out.push({
+      ...(id ? { id } : {}),
+      content,
+      ...(priority ? { priority } : {}),
+      status,
+    })
+  }
+  return out
+}
+
+function normalizeStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out = raw.filter((v): v is string => typeof v === 'string')
+  return out.length > 0 ? out : undefined
+}
+
+function normalizeElicitationFieldSchema(raw: unknown): AcpElicitationFieldSchema | undefined {
+  if (!isRec(raw)) return undefined
+  const rawType = str(raw.type)?.toLowerCase()
+  let type: AcpElicitationFieldSchema['type'] | undefined
+  if (
+    rawType === 'string' ||
+    rawType === 'number' ||
+    rawType === 'integer' ||
+    rawType === 'boolean' ||
+    rawType === 'array'
+  ) {
+    type = rawType
+  } else if (Array.isArray(raw.enum)) {
+    type = 'string'
+  }
+  if (!type) return undefined
+
+  const title = str(raw.title)
+  const description = str(raw.description)
+  const format = str(raw.format)
+  const enumVals = normalizeStringArray(raw.enum)
+  const enumNames = normalizeStringArray(raw.enumNames)
+  const minLength = num(raw.minLength)
+  const maxLength = num(raw.maxLength)
+  const minimum = num(raw.minimum)
+  const maximum = num(raw.maximum)
+
+  let defaultVal: AcpElicitationFieldSchema['default']
+  if (
+    typeof raw.default === 'string' ||
+    typeof raw.default === 'boolean' ||
+    (typeof raw.default === 'number' && Number.isFinite(raw.default))
+  ) {
+    defaultVal = raw.default
+  } else if (Array.isArray(raw.default)) {
+    const arr = raw.default.filter((v): v is string => typeof v === 'string')
+    if (arr.length === raw.default.length) defaultVal = arr
+  }
+
+  let items: AcpElicitationFieldSchema['items']
+  if (type === 'array' && isRec(raw.items)) {
+    const itemEnum = normalizeStringArray(raw.items.enum)
+    const itemEnumNames = normalizeStringArray(raw.items.enumNames)
+    items = {
+      type: 'string',
+      ...(itemEnum ? { enum: itemEnum } : {}),
+      ...(itemEnumNames ? { enumNames: itemEnumNames } : {}),
+    }
+  }
+
+  return {
+    type,
+    ...(title ? { title } : {}),
+    ...(description ? { description } : {}),
+    ...(format ? { format } : {}),
+    ...(enumVals ? { enum: enumVals } : {}),
+    ...(enumNames ? { enumNames } : {}),
+    ...(minLength !== undefined ? { minLength } : {}),
+    ...(maxLength !== undefined ? { maxLength } : {}),
+    ...(minimum !== undefined ? { minimum } : {}),
+    ...(maximum !== undefined ? { maximum } : {}),
+    ...(defaultVal !== undefined ? { default: defaultVal } : {}),
+    ...(items ? { items } : {}),
+  }
+}
+
+export function normalizeElicitationFormSchema(raw: unknown): AcpElicitationFormSchema | undefined {
+  if (!isRec(raw) || !isRec(raw.properties)) return undefined
+  const properties: Record<string, AcpElicitationFieldSchema> = {}
+  for (const [key, fieldRaw] of Object.entries(raw.properties)) {
+    const normalized = normalizeElicitationFieldSchema(fieldRaw)
+    if (normalized) properties[key] = normalized
+  }
+  const title = str(raw.title)
+  const description = str(raw.description)
+  const required = Array.isArray(raw.required)
+    ? raw.required.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    : undefined
+  return {
+    type: 'object',
+    ...(title ? { title } : {}),
+    ...(description ? { description } : {}),
+    properties,
+    ...(required && required.length > 0 ? { required } : {}),
+  }
+}
+
+export function normalizeElicitationRequest(raw: unknown): AcpElicitationRequest {
+  const rec = isRec(raw) ? raw : {}
+  const elicitationId = str(rec.elicitationId) ?? str(rec.id)
+  const sessionId = str(rec.sessionId)
+  const title = str(rec.title)
+  const url = str(rec.url)
+  const rawMode = str(rec.mode)?.toLowerCase()
+  const mode: 'form' | 'url' = rawMode === 'url' || (!rawMode && url !== undefined) ? 'url' : 'form'
+  const message = str(rec.message) ?? str(rec.prompt) ?? ''
+  const schema = normalizeElicitationFormSchema(
+    rec.requestedSchema !== undefined ? rec.requestedSchema : rec.schema,
+  )
+
+  return {
+    ...(elicitationId ? { elicitationId } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    message,
+    mode,
+    ...(title ? { title } : {}),
+    ...(schema ? { schema } : {}),
+    ...(url ? { url } : {}),
+    raw,
+  }
+}
+
+export function normalizeElicitationComplete(
+  raw: unknown,
+): { readonly kind: 'elicitation_complete'; readonly sessionId?: string; readonly elicitationId: string } | null {
+  if (!isRec(raw)) return null
+  const elicitationId = str(raw.elicitationId) ?? str(raw.id)
+  if (!elicitationId) return null
+  const sessionId = str(raw.sessionId)
+  return {
+    kind: 'elicitation_complete',
+    ...(sessionId ? { sessionId } : {}),
+    elicitationId,
+  }
 }
 
 export function normalizeSlashCommands(raw: unknown): AcpSlashCommand[] {
@@ -803,8 +1087,48 @@ export function normalizeSessionUpdate(
     }
 
     case 'plan':
-    case 'plan_update':
-      return [{ kind: 'plan', sessionId, entries: Array.isArray(rawUpdate.entries) ? rawUpdate.entries : [] }]
+    case 'plan_update': {
+      const planRec = isRec(rawUpdate.plan) ? rawUpdate.plan : undefined
+      const planId =
+        str(rawUpdate.planId) ??
+        str(rawUpdate.id) ??
+        (planRec ? str(planRec.planId) ?? str(planRec.id) : undefined)
+      const title = str(rawUpdate.title) ?? (planRec ? str(planRec.title) : undefined)
+      const rawEntries = Array.isArray(rawUpdate.entries)
+        ? rawUpdate.entries
+        : planRec && Array.isArray(planRec.entries)
+          ? planRec.entries
+          : []
+      const removed = rawUpdate.removed === true
+      return [
+        {
+          kind: 'plan',
+          sessionId,
+          ...(planId ? { planId } : {}),
+          ...(title ? { title } : {}),
+          entries: removed ? [] : normalizePlanEntries(rawEntries),
+          ...(removed ? { removed: true } : {}),
+        },
+      ]
+    }
+
+    case 'plan_removed': {
+      const planId = str(rawUpdate.planId) ?? str(rawUpdate.id)
+      return [
+        {
+          kind: 'plan',
+          sessionId,
+          ...(planId ? { planId } : {}),
+          entries: [],
+          removed: true,
+        },
+      ]
+    }
+
+    case 'elicitation_complete': {
+      const complete = normalizeElicitationComplete({ ...rawUpdate, sessionId })
+      return complete ? [complete] : []
+    }
 
     case 'subagent_update':
     case 'subagent_spawned':

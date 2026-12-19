@@ -1,7 +1,10 @@
 import type {
   HostEnginesListResponse,
   HostQuotasResponse,
+  HostSessionConfigResponse,
   HostSessionEventsResponse,
+  HostSessionQuestionReplyResponse,
+  MetisElicitationAction,
   SlashCommandExecuteResult,
   SlashCommandListResponse,
 } from "@metis/protocol/runtime";
@@ -334,6 +337,23 @@ export interface ElectronDesktopApi {
       sinceSeq?: number;
       limit?: number;
     }): RpcRes<HostSessionEventsResponse>;
+    sessionConfig?(req: {
+      nodeId: string;
+      sessionId: string;
+      provider?: string;
+      model?: string;
+      reasoningEffort?: string;
+      configId?: string;
+      value?: string | boolean;
+    }): RpcRes<HostSessionConfigResponse>;
+    sessionQuestion?(req: {
+      nodeId: string;
+      sessionId: string;
+      requestId: string;
+      action?: MetisElicitationAction;
+      content?: Readonly<Record<string, unknown>>;
+      answers?: Readonly<Record<string, unknown>>;
+    }): RpcRes<HostSessionQuestionReplyResponse>;
   };
   readonly chat?: {
     history(req: {
@@ -491,7 +511,7 @@ export interface ElectronDesktopApi {
       nodeId: string;
       sessionId: string;
       configId: string;
-      value: string;
+      value: string | boolean;
     }): RpcRes;
     sessionCancel(req: { nodeId: string; sessionId: string }): RpcRes;
     sessionPermission(req: {
@@ -501,6 +521,13 @@ export interface ElectronDesktopApi {
       optionId?: string;
       cancel?: boolean;
       rememberSession?: boolean;
+    }): RpcRes;
+    sessionElicitation?(req: {
+      nodeId: string;
+      sessionId: string;
+      requestId: string;
+      action: MetisElicitationAction;
+      content?: Readonly<Record<string, unknown>>;
     }): RpcRes;
     sessionClose(req: { nodeId: string; sessionId: string }): RpcRes;
     sessionArchive?(req: {
@@ -559,6 +586,7 @@ export interface ElectronDesktopApi {
     setZoom(req: {
       zoomFactor: number;
     }): RpcRes<{ readonly zoomFactor: number }>;
+    openExternal?(req: { url: string }): RpcRes<{ readonly url: string }>;
   };
   readonly hosts?: {
     hide(req: { nodeId: string }): RpcRes<ElectronHostMutationResult>;

@@ -66,6 +66,7 @@ import { useKeyboard } from "../keyboard/context";
 import { isMacPlatform } from "../keyboard/registry";
 import { ImageLightbox, type LightboxImage } from "./MediaAttachments";
 import { EffortPicker, ModelPicker } from "./ModelEffortPicker";
+import { SessionOptionsPopover } from "./SessionOptionsPopover";
 import { SessionTelemetryStrip } from "./SessionTelemetryStrip";
 
 export interface ComposerDraftOverride {
@@ -115,6 +116,10 @@ interface FloatingComposerProps {
   activeProvider?: string;
   onSelectModel?: (provider: string, model: string, effort?: string) => void;
   onPermissionModeChange?: (mode: PermissionMode) => void;
+  onSetConfigOption?: (
+    configId: string,
+    value: string | boolean,
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
   queuedMessages?: readonly QueuedMessageItem[];
   onRemoveQueued?: (itemId: string) => void;
   gitStatus?: WorkspaceGitStatus;
@@ -350,6 +355,7 @@ export function FloatingComposer({
   activeProvider,
   onSelectModel,
   onPermissionModeChange,
+  onSetConfigOption,
   queuedMessages = [],
   onRemoveQueued,
   gitStatus,
@@ -362,7 +368,7 @@ export function FloatingComposer({
     draftOverride?.attachments ? [...draftOverride.attachments] : [],
   );
   const [openPop, setOpenPop] = useState<
-    "attach" | "perm" | "model" | "effort" | null
+    "attach" | "perm" | "options" | "model" | "effort" | null
   >(null);
   const [confirmFull, setConfirmFull] = useState(false);
   const [permPulse, setPermPulse] = useState(false);
@@ -1887,6 +1893,18 @@ export function FloatingComposer({
           <div className="composer-right">
             {!isSubagent && (
               <>
+                <SessionOptionsPopover
+                  sessionId={session.id}
+                  configOptions={session.configOptions}
+                  disabled={disabled}
+                  open={openPop === "options"}
+                  onOpenChange={(next) => {
+                    setOpenPop(next ? "options" : null);
+                    setConfirmFull(false);
+                  }}
+                  onUpdateOption={onSetConfigOption}
+                  onReturnFocus={() => taRef.current?.focus()}
+                />
                 <ModelPicker
                   models={activeModels}
                   providers={configurableProviders}

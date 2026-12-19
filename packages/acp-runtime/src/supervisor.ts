@@ -18,6 +18,8 @@ import type {
   AcpPromptBlock,
   AcpSandboxSpec,
   AcpSandboxWrapper,
+  AcpSessionOptionsParams,
+  AcpSessionOptionsResult,
   AcpSpawnCommand,
   NormalizedSessionEvent,
 } from './types.ts'
@@ -85,9 +87,18 @@ export interface AcpResumeSessionResult {
   readonly resumed: boolean
 }
 
+export interface AcpGetSessionOptionsParams extends AcpSessionOptionsParams {
+  readonly sessionKey?: string
+  readonly commandOverride?: string
+  readonly env?: Readonly<Record<string, string | undefined>>
+  readonly sandbox?: AcpSandboxSpec
+  readonly preferredProtocolVersion?: 1 | 2
+}
+
 const MAX_PENDING_EVENT_SESSIONS = 64
 const MAX_PENDING_EVENTS_PER_SESSION = 256
 const MAX_IGNORED_DRIVER_SESSIONS = 64
+const MAX_ELICITATION_SESSION_KEYS = 256
 
 interface RegistrationGrace {
   readonly sessionKey: string
@@ -107,6 +118,7 @@ interface ManagedAcpConnection {
   readonly pendingEvents: Map<string, NormalizedSessionEvent[]>
   readonly registrationGrace: Map<string, RegistrationGrace>
   readonly ignoredDriverSessions: Set<string>
+  readonly elicitationSessionKeys: Map<string, string>
   inFlight: number
   closed: boolean
   clientDisposed: boolean
@@ -251,6 +263,51 @@ export class AcpSupervisor {
     if (!session || session.client.isClosed) return false
     session.client.cancelSession(session.sessionId)
     return true
+  }
+
+  /**
+   * Query `session/options` either on an already-open session (`params.sessionKey`)
+   * or by acquiring a connection for `driver` to preview available models/modes/options
+   * before creating a session. Returns `{ supported: false, configOptions: [] }` on `-32601`.
+   */
+  async getSessionOptions(
+    driver: AcpEngineDriver,
+    params: AcpGetSessionOptionsParams = {},
+  ): Promise<AcpSessionOptionsResult> {
+    if (params.sessionKey) {
+      const existing = this.sessions.get(params.sessionKey) ?? this.childSessions.get(params.sessionKey)
+      if (existing && !existing.client.isClosed) {
+        return existing.client.getSessionOptions({
+          cwd: params.cwd ?? existing.cwd,
+          additionalDirectories: params.additionalDirectories,
+          sessionId: params.sessionId ?? existing.sessionId,
+        })
+      }
+    }
+
+    const openParams: AcpOpenSessionParams = {
+      cwd: params.cwd ?? resolveSharedSpawnCwd(),
+      ...(params.additionalDirectories ? { additionalDirectories: params.additionalDirectories } : {}),
+      ...(params.commandOverride ? { commandOverride: params.commandOverride } : {}),
+      ...(params.env ? { env: params.env } : {}),
+      ...(params.sandbox ? { sandbox: params.sandbox } : {}),
+      ...(params.preferredProtocolVersion !== undefined
+        ? { preferredProtocolVersion: params.preferredProtocolVersion }
+        : {}),
+    }
+
+    const connection = await this.acquireConnection(`options:${driver.id}`, driver, openParams)
+    connection.inFlight += 1
+    try {
+      return await connection.client.getSessionOptions({
+        ...(params.cwd ? { cwd: params.cwd } : {}),
+        ...(params.additionalDirectories ? { additionalDirectories: params.additionalDirectories } : {}),
+        ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      })
+    } finally {
+      connection.inFlight = Math.max(0, connection.inFlight - 1)
+      this.closeConnectionIfEmpty(connection)
+    }
   }
 
   async openSession(
@@ -526,7 +583,22 @@ export class AcpSupervisor {
             if (!connection) return { action: 'cancel' }
             const sessionKey = this.resolveRequestSessionKey(connection, req.sessionId)
             if (!sessionKey) return { action: 'cancel' }
-            return this.onElicitationRequest!(sessionKey, req)
+            if (req.elicitationId) {
+              connection.elicitationSessionKeys.set(req.elicitationId, sessionKey)
+              while (connection.elicitationSessionKeys.size > MAX_ELICITATION_SESSION_KEYS) {
+                const oldest = connection.elicitationSessionKeys.keys().next().value
+                if (oldest === undefined) break
+                connection.elicitationSessionKeys.delete(oldest)
+              }
+            }
+            const response = this.onElicitationRequest!(sessionKey, req)
+            if (req.elicitationId && req.mode === 'form') {
+              const elicId = req.elicitationId
+              void Promise.resolve(response).finally(() => {
+                connection?.elicitationSessionKeys.delete(elicId)
+              })
+            }
+            return response
           }
         : undefined,
       onClose: () => {
@@ -556,6 +628,7 @@ export class AcpSupervisor {
       pendingEvents: new Map(),
       registrationGrace: new Map(),
       ignoredDriverSessions: new Set(),
+      elicitationSessionKeys: new Map(),
       inFlight: 0,
       closed: false,
       clientDisposed: false,
@@ -665,6 +738,17 @@ export class AcpSupervisor {
   }
 
   private routeConnectionEvent(connection: ManagedAcpConnection, event: NormalizedSessionEvent): void {
+    if (event.kind === 'elicitation_complete') {
+      const mappedKey =
+        (event.sessionId ? connection.driverSessionToKey.get(event.sessionId) : undefined) ??
+        connection.elicitationSessionKeys.get(event.elicitationId)
+      connection.elicitationSessionKeys.delete(event.elicitationId)
+      if (mappedKey) {
+        this.deliverSessionEvent(connection, mappedKey, event)
+        return
+      }
+    }
+
     const sessionId = 'sessionId' in event ? event.sessionId : undefined
     if (sessionId) {
       if (connection.ignoredDriverSessions.has(sessionId)) return
@@ -801,6 +885,7 @@ export class AcpSupervisor {
     connection.pendingEvents.clear()
     connection.registrationGrace.clear()
     connection.ignoredDriverSessions.clear()
+    connection.elicitationSessionKeys.clear()
     for (const key of childKeys) {
       this.childSessions.delete(key)
       this.sessionConnections.delete(key)
@@ -889,6 +974,11 @@ export class AcpSupervisor {
       connection.registrationGrace.delete(session.sessionId)
       connection.pendingEvents.delete(session.sessionId)
       connection.ignoredDriverSessions.add(session.sessionId)
+      for (const [elicId, ownerKey] of [...connection.elicitationSessionKeys.entries()]) {
+        if (ownerKey === sessionKey) {
+          connection.elicitationSessionKeys.delete(elicId)
+        }
+      }
       this.cleanupDescendantSubagents(connection, sessionKey)
       while (connection.ignoredDriverSessions.size > MAX_IGNORED_DRIVER_SESSIONS) {
         const oldest = connection.ignoredDriverSessions.values().next().value

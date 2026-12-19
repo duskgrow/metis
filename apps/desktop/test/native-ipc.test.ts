@@ -967,3 +967,71 @@ test("registerNativeIpc swallows stream batch send failures without killing the 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("registerNativeIpc view:openExternal strictly enforces sanitizeExternalElicitationUrl", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "metis-native-open-ext-"));
+  try {
+    const configStore = new DesktopConfigStore(
+      join(dir, "desktop-config.json"),
+    );
+    const fakeIpc = createFakeIpcMain();
+    const openedUrls: string[] = [];
+    const handle = registerNativeIpc({
+      ipcMain: fakeIpc.ipcMain,
+      configStore,
+      getSnapshot: () => makeSnapshot(configStore),
+      refreshNodes: async () => {},
+      openExternalUrl: async (url) => {
+        openedUrls.push(url);
+      },
+    });
+
+    const rejectedPayloads: unknown[] = [
+      null,
+      undefined,
+      123,
+      {},
+      { url: 42 },
+      { url: "" },
+      { url: "   " },
+      { url: "javascript:alert(1)" },
+      { url: "file:///etc/passwd" },
+      { url: "data:text/html,<script>alert(1)</script>" },
+      { url: "http://evil.example.com/oauth" },
+      { url: "https://example.com/oauth\r\n" },
+      { url: "\thttps://example.com/oauth" },
+      { url: "https://example.com/\u0000bad" },
+    ];
+    for (const payload of rejectedPayloads) {
+      const res = (await fakeIpc.invoke(
+        METIS_IPC_CHANNELS.viewOpenExternal,
+        payload,
+      )) as { ok: boolean; code?: string };
+      assert.equal(res.ok, false, `Expected reject for ${JSON.stringify(payload)}`);
+      assert.equal(res.code, "UNSAFE_URL");
+    }
+    assert.deepEqual(openedUrls, []);
+
+    const okHttps = (await fakeIpc.invoke(
+      METIS_IPC_CHANNELS.viewOpenExternal,
+      { url: "  https://accounts.example.com/oauth?state=1  " },
+    )) as { ok: boolean; data?: { url: string } };
+    assert.equal(okHttps.ok, true);
+    assert.equal(okHttps.data?.url, "https://accounts.example.com/oauth?state=1");
+
+    const okLocal = (await fakeIpc.invoke(
+      METIS_IPC_CHANNELS.viewOpenExternal,
+      { url: "http://127.0.0.1:8765/callback" },
+    )) as { ok: boolean; data?: { url: string } };
+    assert.equal(okLocal.ok, true);
+    assert.equal(okLocal.data?.url, "http://127.0.0.1:8765/callback");
+    assert.deepEqual(openedUrls, [
+      "https://accounts.example.com/oauth?state=1",
+      "http://127.0.0.1:8765/callback",
+    ]);
+
+    handle.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

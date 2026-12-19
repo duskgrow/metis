@@ -599,3 +599,190 @@ test("applyMetisSessionEventsToDesktopState is strictly idempotent when re-apply
   applyMetisSessionEventsToDesktopState(state, "local", truncatedBatch);
   assert.equal(state.messagesBySession["s-idem"]?.length, 2);
 });
+
+
+test("applyMetisSessionEventsToDesktopState handles plan_update (set + remove), question_request (form + url), question_resolved, and state_change.configOptions", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [makeSession("s-m2-1")];
+
+  // 1. plan_update set + state_change.configOptions + form question_request
+  const batch1: HostSessionEventsResponse = {
+    sessionId: "s-m2-1",
+    protocol: "acp",
+    lastSeq: 3,
+    hasMore: false,
+    events: [
+      {
+        seq: 1,
+        sessionId: "s-m2-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_010_000,
+        kind: "plan_update",
+        planId: "plan-1",
+        plan: {
+          planId: "plan-1",
+          entries: [
+            { id: "e1", content: "Inspect codebase", status: "completed" },
+            {
+              id: "e2",
+              content: "Implement Desktop UI",
+              status: "in_progress",
+              priority: "high",
+            },
+            { id: "e3", content: "Run tests", status: "pending" },
+          ],
+          updatedAtMs: 1_700_000_010_000,
+        },
+        entries: [
+          { id: "e1", content: "Inspect codebase", status: "completed" },
+          {
+            id: "e2",
+            content: "Implement Desktop UI",
+            status: "in_progress",
+            priority: "high",
+          },
+          { id: "e3", content: "Run tests", status: "pending" },
+        ],
+      },
+      {
+        seq: 2,
+        sessionId: "s-m2-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_011_000,
+        kind: "state_change",
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "claude-sonnet-4",
+            options: [{ value: "claude-sonnet-4", name: "Claude Sonnet 4" }],
+          },
+          {
+            id: "web_search",
+            name: "Web Search",
+            type: "boolean",
+            currentValue: true,
+            defaultValue: false,
+          },
+        ],
+      },
+      {
+        seq: 3,
+        sessionId: "s-m2-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_012_000,
+        kind: "question_request",
+        requestId: "elicit-form-1",
+        mode: "form",
+        title: "API Credentials",
+        message: "Enter your deployment token",
+        schema: {
+          type: "object",
+          properties: {
+            token: { type: "string", format: "password", title: "Token" },
+          },
+          required: ["token"],
+        },
+        source: "acp",
+      },
+    ],
+  };
+
+  const r1 = applyMetisSessionEventsToDesktopState(state, "local", batch1);
+  assert.equal(r1.changed, true);
+  assert.equal(r1.appliedEvents, 3);
+  const sess = state.sessions[0]!;
+  assert.equal(sess.plan?.entries.length, 3);
+  assert.equal(sess.plan?.entries[1]?.priority, "high");
+  assert.equal(sess.configOptions?.length, 2);
+  assert.equal(sess.configOptions?.[1]?.currentValue, true);
+  assert.equal(sess.status, "question");
+  assert.equal(state.pendingQuestionsBySession["s-m2-1"]?.id, "elicit-form-1");
+  assert.equal(state.pendingQuestionsBySession["s-m2-1"]?.mode, "form");
+  assert.equal(
+    state.pendingQuestionsBySession["s-m2-1"]?.schema?.properties.token?.format,
+    "password",
+  );
+
+  // 2. question_resolved clears form question + url question_request arrives
+  const batch2: HostSessionEventsResponse = {
+    sessionId: "s-m2-1",
+    protocol: "acp",
+    lastSeq: 5,
+    hasMore: false,
+    events: [
+      {
+        seq: 4,
+        sessionId: "s-m2-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_013_000,
+        kind: "question_resolved",
+        requestId: "elicit-form-1",
+        action: "accept",
+        status: "resolved",
+      },
+      {
+        seq: 5,
+        sessionId: "s-m2-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_014_000,
+        kind: "question_request",
+        requestId: "elicit-url-1",
+        mode: "url",
+        title: "Sign in to GitHub",
+        message: "Complete browser authentication",
+        url: "https://github.com/login/device",
+        awaitingExternal: true,
+        source: "acp",
+      },
+    ],
+  };
+
+  const r2 = applyMetisSessionEventsToDesktopState(state, "local", batch2);
+  assert.equal(r2.changed, true);
+  assert.equal(state.pendingQuestionsBySession["s-m2-1"]?.id, "elicit-url-1");
+  assert.equal(state.pendingQuestionsBySession["s-m2-1"]?.mode, "url");
+  assert.equal(
+    state.pendingQuestionsBySession["s-m2-1"]?.url,
+    "https://github.com/login/device",
+  );
+  assert.equal(sess.status, "question");
+
+  // 3. question_resolved + plan_update removed clears both cleanly
+  const batch3: HostSessionEventsResponse = {
+    sessionId: "s-m2-1",
+    protocol: "acp",
+    lastSeq: 7,
+    hasMore: false,
+    events: [
+      {
+        seq: 6,
+        sessionId: "s-m2-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_015_000,
+        kind: "question_resolved",
+        requestId: "elicit-url-1",
+        status: "completed",
+      },
+      {
+        seq: 7,
+        sessionId: "s-m2-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_016_000,
+        kind: "plan_update",
+        plan: null,
+        entries: [],
+        removed: true,
+      },
+    ],
+  };
+
+  const r3 = applyMetisSessionEventsToDesktopState(state, "local", batch3);
+  assert.equal(r3.changed, true);
+  assert.equal(state.pendingQuestionsBySession["s-m2-1"], undefined);
+  assert.equal(sess.status, "running");
+  assert.equal(sess.plan, null);
+});

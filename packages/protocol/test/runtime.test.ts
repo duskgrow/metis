@@ -5,7 +5,12 @@ import {
   HOST_ENGINE_PROTOCOLS,
   HOST_PERMISSION_MODES,
   HOST_PROMPT_DELIVERY_MODES,
+  HOST_SESSION_CONFIG_OPTION_TYPES,
   HOST_SESSION_STATES,
+  METIS_ELICITATION_ACTIONS,
+  METIS_PLAN_ENTRY_PRIORITIES,
+  METIS_PLAN_ENTRY_STATUSES,
+  METIS_QUESTION_MODES,
   METIS_RUNTIME_ROUTES,
   QUOTA_ERROR_CODES,
   QUOTA_METER_STATUSES,
@@ -15,19 +20,31 @@ import {
   parseHostEngineProtocol,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
+  parseHostSessionConfigOptionType,
   parseHostSessionState,
+  parseMetisElicitationAction,
+  parseMetisPlanEntryPriority,
+  parseMetisPlanEntryStatus,
+  parseMetisQuestionMode,
   parseQuotaErrorCode,
   parseQuotaMeterStatus,
   parseQuotaPoolState,
   parseQuotaSnapshotStatus,
   parseQuotaSourceKind,
   parseSlashCommandLine,
+  sanitizeExternalElicitationUrl,
+  type HostPendingQuestion,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
   type HostRuntimeCapabilities,
+  type HostSessionConfigOption,
+  type HostSessionConfigRequest,
   type HostSessionEventsResponse,
   type HostSessionPromptRequest,
+  type HostSessionQuestionReplyRequest,
+  type HostSessionSummary,
   type MetisMessageAttachment,
+  type MetisPlanSnapshot,
   type MetisPromptAttachment,
   type MetisSessionEvent,
   type ProviderQuotaSnapshot,
@@ -47,6 +64,7 @@ describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
       sessionCancel: '/api/metis/sessions/cancel',
       sessionConfig: '/api/metis/sessions/config',
       sessionPermissionMode: '/api/metis/sessions/permission-mode',
+      sessionQuestion: '/api/metis/sessions/question',
       sessionArchive: '/api/metis/sessions/archive',
       sessionRestore: '/api/metis/sessions/restore',
       sessionDelete: '/api/metis/sessions/delete',
@@ -394,5 +412,216 @@ describe('Phase 2 & 3 runtime constants, parsers, and contracts', () => {
     assert.equal(refreshReq.mode, 'manual')
     assert.equal(quotaEvent.kind, 'quota_update')
     assert.equal(quotaEvent.quota.sourceKey, 'acp:agy')
+  })
+
+  it('validates plan, generic configOptions, and elicitation contracts and parsers', () => {
+    assert.deepEqual(METIS_PLAN_ENTRY_STATUSES, [
+      'pending',
+      'in_progress',
+      'completed',
+      'cancelled',
+      'failed',
+    ])
+    assert.deepEqual(METIS_PLAN_ENTRY_PRIORITIES, ['high', 'medium', 'low'])
+    assert.deepEqual(HOST_SESSION_CONFIG_OPTION_TYPES, ['select', 'boolean'])
+    assert.deepEqual(METIS_QUESTION_MODES, ['choice', 'form', 'url'])
+    assert.deepEqual(METIS_ELICITATION_ACTIONS, ['accept', 'decline', 'cancel'])
+
+    assert.equal(parseMetisPlanEntryStatus(' IN_PROGRESS '), 'in_progress')
+    assert.equal(parseMetisPlanEntryStatus('unknown'), undefined)
+    assert.equal(parseMetisPlanEntryPriority('HIGH'), 'high')
+    assert.equal(parseMetisPlanEntryPriority(null), undefined)
+    assert.equal(parseHostSessionConfigOptionType('BOOLEAN'), 'boolean')
+    assert.equal(parseHostSessionConfigOptionType('text'), undefined)
+    assert.equal(parseMetisQuestionMode(' URL '), 'url')
+    assert.equal(parseMetisQuestionMode('other'), undefined)
+    assert.equal(parseMetisElicitationAction('Decline'), 'decline')
+    assert.equal(parseMetisElicitationAction('reject'), undefined)
+
+    const plan: MetisPlanSnapshot = {
+      planId: 'plan-1',
+      title: 'Implement ACP capabilities',
+      updatedAtMs: 1700000000000,
+      entries: [
+        { id: 'step-1', content: 'Update protocol contracts', priority: 'high', status: 'completed' },
+        { id: 'step-2', content: 'Add tests', priority: 'medium', status: 'in_progress' },
+      ],
+    }
+
+    const configOptions: readonly HostSessionConfigOption[] = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'claude-sonnet-4-6',
+        defaultValue: 'claude-sonnet-4-6',
+        options: [{ value: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', group: 'Anthropic' }],
+      },
+      {
+        id: 'web_search',
+        name: 'Web Search',
+        description: 'Allow live search tool',
+        type: 'boolean',
+        currentValue: true,
+        defaultValue: false,
+      },
+    ]
+
+    const pendingQuestion: HostPendingQuestion = {
+      requestId: 'q-1',
+      sessionId: 's-1',
+      mode: 'form',
+      title: 'Project details',
+      message: 'Provide release target',
+      source: 'acp',
+      schema: {
+        type: 'object',
+        properties: {
+          env: { type: 'string', enum: ['staging', 'prod'], default: 'staging' },
+          dryRun: { type: 'boolean', default: true },
+        },
+        required: ['env'],
+      },
+    }
+
+    const summary: HostSessionSummary = {
+      sessionId: 's-1',
+      engineId: 'agy',
+      protocol: 'acp',
+      cwd: '/workspace',
+      state: 'question',
+      archived: false,
+      plan,
+      configOptions,
+      pendingQuestions: [pendingQuestion],
+      capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES,
+    }
+
+    const cfgReq: HostSessionConfigRequest = {
+      sessionId: 's-1',
+      configId: 'web_search',
+      value: true,
+    }
+    const qReply: HostSessionQuestionReplyRequest = {
+      sessionId: 's-1',
+      requestId: 'q-1',
+      action: 'accept',
+      content: { env: 'staging', dryRun: true },
+    }
+
+    const events: readonly MetisSessionEvent[] = [
+      {
+        seq: 15,
+        sessionId: 's-1',
+        protocol: 'acp',
+        timestampMs: 1700000000001,
+        kind: 'plan_update',
+        plan,
+        entries: plan.entries,
+        planId: 'plan-1',
+      },
+      {
+        seq: 16,
+        sessionId: 's-1',
+        protocol: 'acp',
+        timestampMs: 1700000000002,
+        kind: 'state_change',
+        configOptions,
+      },
+      {
+        seq: 17,
+        sessionId: 's-1',
+        protocol: 'acp',
+        timestampMs: 1700000000003,
+        kind: 'question_request',
+        requestId: 'q-1',
+        mode: 'form',
+        message: 'Provide release target',
+        schema: pendingQuestion.schema,
+        source: 'acp',
+      },
+      {
+        seq: 18,
+        sessionId: 's-1',
+        protocol: 'acp',
+        timestampMs: 1700000000004,
+        kind: 'question_resolved',
+        requestId: 'q-1',
+        action: 'accept',
+        status: 'resolved',
+        content: { env: 'staging' },
+      },
+    ]
+
+    assert.equal(summary.plan?.entries.length, 2)
+    assert.equal(summary.configOptions?.[1]?.currentValue, true)
+    assert.equal(cfgReq.value, true)
+    assert.equal(qReply.action, 'accept')
+    assert.equal(events.length, 4)
+  })
+})
+
+describe('sanitizeExternalElicitationUrl', () => {
+  it('allows https:// URLs and marks remote vs localhost accurately', () => {
+    const remote = sanitizeExternalElicitationUrl('  https://accounts.example.com/oauth?state=abc  ')
+    assert.deepEqual(remote, {
+      safe: true,
+      url: 'https://accounts.example.com/oauth?state=abc',
+      origin: 'https://accounts.example.com',
+      host: 'accounts.example.com',
+      protocol: 'https:',
+      isLocalhost: false,
+    })
+
+    const localHttps = sanitizeExternalElicitationUrl('https://localhost:8443/callback')
+    assert.equal(localHttps.safe, true)
+    assert.equal(localHttps.protocol, 'https:')
+    assert.equal(localHttps.isLocalhost, true)
+  })
+
+  it('allows loopback http:// URLs with isLocalhost: true for local OAuth callbacks', () => {
+    for (const candidate of [
+      'http://localhost:3000/oauth/callback',
+      'http://127.0.0.1:4123/auth',
+      'http://[::1]:8080/login',
+    ]) {
+      const checked = sanitizeExternalElicitationUrl(candidate)
+      assert.equal(checked.safe, true, `expected ${candidate} to be allowed`)
+      assert.equal(checked.protocol, 'http:')
+      assert.equal(checked.isLocalhost, true)
+      assert.ok(checked.url)
+      assert.ok(checked.origin)
+      assert.ok(checked.host)
+    }
+  })
+
+  it('rejects dangerous schemes, remote http://, control characters, and malformed URLs', () => {
+    const rejected = [
+      '',
+      '   ',
+      'not-a-url',
+      'http://example.com/login',
+      'http://192.168.1.10:3000/login',
+      'http://localhost.evil.com/login',
+      'javascript:alert(1)',
+      'JAVASCRIPT:void(0)',
+      'file:///etc/passwd',
+      'data:text/html,<script>alert(1)</script>',
+      'vbscript:msgbox(1)',
+      'blob:https://example.com/1234',
+      'ftp://example.com/file',
+      'https://example.com/\nnewline',
+      'https://example.com/\r\n',
+      '\thttps://example.com/login',
+      '\u0000https://example.com/login',
+    ]
+
+    for (const candidate of rejected) {
+      const checked = sanitizeExternalElicitationUrl(candidate)
+      assert.equal(checked.safe, false, `expected ${candidate} to be rejected`)
+      assert.ok(checked.reason)
+      assert.equal(checked.url, undefined)
+    }
   })
 })

@@ -1,3 +1,4 @@
+import { sanitizeExternalElicitationUrl } from "@metis/protocol/runtime";
 import {
   normalizeChatHistory,
   normalizeHostNodes,
@@ -13,6 +14,7 @@ import {
   createAcpSessionPoller,
   isAcpProvider,
   isAcpSessionId,
+  normalizeAcpConfigOptions,
 } from "./electron-acp";
 import {
   applyPublicConfig,
@@ -804,10 +806,95 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     async answerQuestion(id, answer) {
       return await bridge.respondQuestion(id, answer);
     },
+    async respondElicitation(itemId, reply) {
+      const matched = Object.values(state.pendingQuestionsBySession).find(
+        (q) => q.id === itemId,
+      );
+      const sid = matched?.sessionId ?? state.activeSessionId;
+      const nodeId = sid ? nodeIdFor(sid) : undefined;
+      if (!sid || !nodeId) return false;
+
+      const prevQuestion = state.pendingQuestionsBySession[sid];
+      const target = state.sessions.find((s) => s.id === sid);
+      const prevStatus = target?.status;
+
+      if (prevQuestion?.id === itemId) {
+        delete state.pendingQuestionsBySession[sid];
+      }
+      abortingSessions.delete(sid);
+      if (target && target.status === "question") {
+        const nextStatus = state.pendingApprovalsBySession[sid]
+          ? "approval"
+          : "running";
+        target.status = nextStatus;
+        if (nextStatus === "running") {
+          optimisticRunningUntil.set(sid, Date.now() + 8_000);
+        }
+      }
+      emit();
+
+      let res: ElectronIpcResult<unknown> | undefined = api.runtime
+        ?.sessionQuestion
+        ? await safeInvoke(() =>
+            api.runtime?.sessionQuestion?.({
+              nodeId,
+              sessionId: sid,
+              requestId: itemId,
+              action: reply.action,
+              ...(reply.content !== undefined ? { content: reply.content } : {}),
+            }),
+          )
+        : undefined;
+      if (
+        (!res || (!res.ok && res.code === "UNSUPPORTED_METHOD")) &&
+        api.acp?.sessionElicitation
+      ) {
+        res = await safeInvoke(() =>
+          api.acp?.sessionElicitation?.({
+            nodeId,
+            sessionId: sid,
+            requestId: itemId,
+            action: reply.action,
+            ...(reply.content !== undefined ? { content: reply.content } : {}),
+          }),
+        );
+      }
+
+      if (!res?.ok) {
+        if (prevQuestion && !state.pendingQuestionsBySession[sid]) {
+          state.pendingQuestionsBySession[sid] = prevQuestion;
+        }
+        if (
+          target &&
+          prevStatus !== undefined &&
+          target.status !== "archived"
+        ) {
+          target.status = prevStatus;
+        }
+        optimisticRunningUntil.delete(sid);
+        recordError(res, "提交交互回复失败");
+        return false;
+      }
+      if (isAcpSessionId(sid)) {
+        acpPoller.startPolling(nodeId, sid);
+      }
+      return true;
+    },
     async respondQuestion(itemId, answer) {
       const matched = Object.values(state.pendingQuestionsBySession).find(
         (q) => q.id === itemId,
       );
+      if (
+        matched &&
+        (matched.source === "acp" ||
+          matched.mode === "form" ||
+          matched.mode === "url")
+      ) {
+        return await bridge.respondElicitation!(itemId, {
+          action: "accept",
+          content: { answer },
+        });
+      }
       const sid = matched?.sessionId ?? state.activeSessionId;
       const nodeId = sid ? nodeIdFor(sid) : undefined;
       if (!sid || !nodeId) return false;
@@ -856,6 +943,100 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
         return false;
       }
       return true;
+    },
+    async setSessionConfigOption(sessionId, configId, value) {
+      const target =
+        state.draftSession?.id === sessionId
+          ? state.draftSession
+          : state.sessions.find((s) => s.id === sessionId);
+      if (!target) {
+        return { ok: false, error: "未找到对应会话" };
+      }
+      const prevOptions = target.configOptions
+        ? [...target.configOptions]
+        : undefined;
+      if (prevOptions) {
+        target.configOptions = prevOptions.map((opt) =>
+          opt.id === configId ? { ...opt, currentValue: value } : opt,
+        );
+        emit();
+      }
+      if (target.isDraft) {
+        return { ok: true };
+      }
+      const nodeId = target.hostId || nodeIdFor(sessionId);
+      if (!nodeId) {
+        if (prevOptions !== undefined) {
+          target.configOptions = prevOptions;
+          emit();
+        }
+        return { ok: false, error: "节点不可用" };
+      }
+      let res: ElectronIpcResult<unknown> | undefined = api.runtime?.sessionConfig
+        ? await safeInvoke(() =>
+            api.runtime?.sessionConfig?.({
+              nodeId,
+              sessionId,
+              configId,
+              value,
+            }),
+          )
+        : undefined;
+      if (
+        (!res || (!res.ok && res.code === "UNSUPPORTED_METHOD")) &&
+        api.acp?.sessionConfig
+      ) {
+        res = await safeInvoke(() =>
+          api.acp?.sessionConfig({
+            nodeId,
+            sessionId,
+            configId,
+            value,
+          }),
+        );
+      }
+      if (!res?.ok) {
+        target.configOptions = prevOptions;
+        emit();
+        const message = res?.error
+          ? formatUserError(res.error)
+          : "更新会话选项失败";
+        return { ok: false, error: message };
+      }
+      if (
+        res.data &&
+        typeof res.data === "object" &&
+        !Array.isArray(res.data)
+      ) {
+        const rawOpts = (res.data as Record<string, unknown>).configOptions;
+        const normalized = normalizeAcpConfigOptions(rawOpts);
+        if (normalized !== undefined) {
+          target.configOptions = normalized;
+          emit();
+        }
+      }
+      return { ok: true };
+    },
+    async openExternalUrl(url) {
+      const check = sanitizeExternalElicitationUrl(url);
+      if (!check.safe || !check.url) {
+        return { ok: false, error: check.reason ?? "不安全的外部链接" };
+      }
+      if (api.view?.openExternal) {
+        const res = await safeInvoke(() =>
+          api.view?.openExternal?.({ url: check.url! }),
+        );
+        if (res?.ok) return { ok: true };
+        return {
+          ok: false,
+          error: res?.error ? formatUserError(res.error) : "无法打开外部链接",
+        };
+      }
+      if (typeof window !== "undefined" && typeof window.open === "function") {
+        window.open(check.url, "_blank", "noopener,noreferrer");
+        return { ok: true };
+      }
+      return { ok: false, error: "当前环境不支持打开外部浏览器" };
     },
     exportMarkdown(sessionId) {
       return formatSessionMarkdown(state, sessionId);

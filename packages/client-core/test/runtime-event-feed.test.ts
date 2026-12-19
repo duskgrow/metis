@@ -562,4 +562,113 @@ describe('reduceMetisSessionEvents', () => {
     assert.equal(folded.latestQuota?.sourceKey, 'acp:agy')
     assert.equal(folded.latestQuota?.pools[0]?.meters[0]?.remainingPercent, 42)
   })
+
+  it('reduces plan_update (set and removed), state_change configOptions, and form/url question lifecycle', () => {
+    const step1 = reduceMetisSessionEvents(undefined, [
+      {
+        ...BASE,
+        seq: 1,
+        kind: 'plan_update',
+        planId: 'plan-1',
+        plan: {
+          planId: 'plan-1',
+          title: 'Milestone 2',
+          updatedAtMs: BASE.timestampMs,
+          entries: [
+            { id: 'a', content: 'Protocol contracts', priority: 'high', status: 'completed' },
+            { id: 'b', content: 'ACP runtime', priority: 'medium', status: 'in_progress' },
+          ],
+        },
+        entries: [
+          { id: 'a', content: 'Protocol contracts', priority: 'high', status: 'completed' },
+          { id: 'b', content: 'ACP runtime', priority: 'medium', status: 'in_progress' },
+        ],
+      },
+      {
+        ...BASE,
+        seq: 2,
+        kind: 'state_change',
+        configOptions: [
+          {
+            id: 'web_search',
+            name: 'Web Search',
+            type: 'boolean',
+            currentValue: true,
+            defaultValue: false,
+          },
+        ],
+      },
+      {
+        ...BASE,
+        seq: 3,
+        kind: 'question_request',
+        requestId: 'q-form',
+        mode: 'form',
+        title: 'API Settings',
+        message: 'Provide key',
+        source: 'acp',
+        schema: {
+          type: 'object',
+          properties: {
+            token: { type: 'string', format: 'password' },
+          },
+          required: ['token'],
+        },
+      },
+      {
+        ...BASE,
+        seq: 4,
+        kind: 'question_request',
+        requestId: 'q-url',
+        mode: 'url',
+        message: 'Sign in on browser',
+        url: 'https://auth.example.com/oauth',
+        awaitingExternal: true,
+        source: 'acp',
+      },
+    ])
+
+    assert.equal(step1.plan?.planId, 'plan-1')
+    assert.equal(step1.plan?.entries.length, 2)
+    assert.equal(step1.configOptions.length, 1)
+    assert.equal(step1.configOptions[0]?.currentValue, true)
+    assert.equal(step1.pendingQuestions.length, 2)
+    assert.equal(step1.pendingQuestions[0]?.mode, 'form')
+    assert.equal(step1.pendingQuestions[1]?.mode, 'url')
+    assert.equal(step1.questions.length, 2)
+
+    const step2 = reduceMetisSessionEvents(step1, [
+      {
+        ...BASE,
+        seq: 5,
+        kind: 'question_resolved',
+        requestId: 'q-form',
+        action: 'accept',
+        status: 'resolved',
+        content: { token: '***' },
+      },
+      {
+        ...BASE,
+        seq: 6,
+        kind: 'question_resolved',
+        requestId: 'q-url',
+        status: 'completed',
+      },
+      {
+        ...BASE,
+        seq: 7,
+        kind: 'plan_update',
+        planId: 'plan-1',
+        plan: null,
+        entries: [],
+        removed: true,
+      },
+    ])
+
+    assert.equal(step2.plan, null)
+    assert.equal(step2.pendingQuestions.length, 0)
+    assert.equal(step2.questions[0]?.status, 'resolved')
+    assert.equal(step2.questions[0]?.action, 'accept')
+    assert.equal(step2.questions[1]?.status, 'completed')
+  })
 })

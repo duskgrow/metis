@@ -1,3 +1,5 @@
+import type { HostSessionConfigOption } from '@metis/protocol/runtime'
+
 export type ThemePreference = 'system' | 'light' | 'dark'
 
 export type HostLifecycleState = 'active' | 'ephemeral' | 'discovered' | 'hidden'
@@ -140,6 +142,8 @@ export interface ExternalEngineInfo {
   readonly installDocsUrl?: string
   readonly installCommandHint?: string
   readonly models?: readonly ExternalEngineModelInfo[]
+  readonly defaultConfigOptions?: readonly HostSessionConfigOption[]
+  readonly configOptions?: readonly HostSessionConfigOption[]
   readonly authMethods?: readonly { readonly id: string; readonly name: string; readonly type?: string; readonly args?: readonly string[] }[]
   readonly tier?: { readonly id: string; readonly name: string; readonly upgradeUri?: string }
   readonly quota?: ExternalQuotaSnapshot

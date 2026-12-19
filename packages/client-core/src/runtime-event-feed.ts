@@ -1,10 +1,16 @@
 import type {
+  HostElicitationFormSchema,
   HostEngineProtocol,
+  HostPendingQuestion,
   HostPermissionMode,
   HostPromptDeliveryMode,
+  HostSessionConfigOption,
   HostSessionEventsResponse,
   HostSessionState,
+  MetisElicitationAction,
   MetisPermissionRequestOption,
+  MetisPlanSnapshot,
+  MetisQuestionMode,
   MetisSessionEvent,
   ProviderQuotaSnapshot,
   SlashCommandDescriptor,
@@ -18,6 +24,9 @@ export interface SessionEventFeedMetadata {
   readonly model?: string
   readonly effort?: string
   readonly title?: string
+  readonly plan?: MetisPlanSnapshot | null
+  readonly configOptions?: readonly HostSessionConfigOption[]
+  readonly pendingQuestions?: readonly HostPendingQuestion[]
   readonly availableCommands?: readonly SlashCommandDescriptor[]
 }
 
@@ -93,6 +102,101 @@ function commandsEqual(
   return true
 }
 
+function plansEqual(
+  a: MetisPlanSnapshot | null | undefined,
+  b: MetisPlanSnapshot | null | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (a.planId !== b.planId || a.title !== b.title || a.updatedAtMs !== b.updatedAtMs) {
+    return false
+  }
+  if (a.entries.length !== b.entries.length) return false
+  for (let i = 0; i < a.entries.length; i += 1) {
+    const left = a.entries[i]
+    const right = b.entries[i]
+    if (!left || !right) return false
+    if (
+      left.id !== right.id ||
+      left.content !== right.content ||
+      left.priority !== right.priority ||
+      left.status !== right.status
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function configOptionsEqual(
+  a: readonly HostSessionConfigOption[] | undefined,
+  b: readonly HostSessionConfigOption[] | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]
+    const right = b[i]
+    if (!left || !right) return false
+    if (
+      left.id !== right.id ||
+      left.name !== right.name ||
+      left.description !== right.description ||
+      left.category !== right.category ||
+      left.type !== right.type ||
+      left.currentValue !== right.currentValue ||
+      left.defaultValue !== right.defaultValue
+    ) {
+      return false
+    }
+    const leftOpts = left.options ?? []
+    const rightOpts = right.options ?? []
+    if (leftOpts.length !== rightOpts.length) return false
+    for (let j = 0; j < leftOpts.length; j += 1) {
+      const lo = leftOpts[j]
+      const ro = rightOpts[j]
+      if (
+        !lo ||
+        !ro ||
+        lo.value !== ro.value ||
+        lo.name !== ro.name ||
+        lo.description !== ro.description ||
+        lo.group !== ro.group
+      ) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+function pendingQuestionsEqual(
+  a: readonly HostPendingQuestion[] | undefined,
+  b: readonly HostPendingQuestion[] | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]
+    const right = b[i]
+    if (!left || !right) return false
+    if (
+      left.requestId !== right.requestId ||
+      left.sessionId !== right.sessionId ||
+      left.mode !== right.mode ||
+      left.title !== right.title ||
+      left.message !== right.message ||
+      left.prompt !== right.prompt ||
+      left.url !== right.url ||
+      left.awaitingExternal !== right.awaitingExternal ||
+      left.source !== right.source
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 function metadataEqual(a: SessionEventFeedMetadata, b: SessionEventFeedMetadata): boolean {
   return (
     a.protocol === b.protocol &&
@@ -101,6 +205,9 @@ function metadataEqual(a: SessionEventFeedMetadata, b: SessionEventFeedMetadata)
     a.model === b.model &&
     a.effort === b.effort &&
     a.title === b.title &&
+    plansEqual(a.plan, b.plan) &&
+    configOptionsEqual(a.configOptions, b.configOptions) &&
+    pendingQuestionsEqual(a.pendingQuestions, b.pendingQuestions) &&
     commandsEqual(a.availableCommands, b.availableCommands)
   )
 }
@@ -116,6 +223,9 @@ function mergeMetadata(
   let model = previous.model
   let effort = previous.effort
   let title = previous.title
+  let plan = previous.plan
+  let configOptions = previous.configOptions
+  let pendingQuestions = previous.pendingQuestions
   let availableCommands = previous.availableCommands
 
   for (const event of events) {
@@ -126,6 +236,36 @@ function mergeMetadata(
       if (event.model !== undefined) model = event.model
       if (event.effort !== undefined) effort = event.effort
       if (event.title !== undefined) title = event.title
+      if (event.configOptions !== undefined) configOptions = event.configOptions
+    } else if (event.kind === 'plan_update') {
+      plan = event.removed === true || event.plan === null ? null : event.plan
+    } else if (event.kind === 'question_request') {
+      const nextItem: HostPendingQuestion = {
+        requestId: event.requestId,
+        sessionId: event.sessionId,
+        mode: event.mode,
+        ...(event.title !== undefined ? { title: event.title } : {}),
+        ...(event.message !== undefined ? { message: event.message } : {}),
+        ...(event.prompt !== undefined ? { prompt: event.prompt } : {}),
+        ...(event.url !== undefined ? { url: event.url } : {}),
+        ...(event.schema !== undefined ? { schema: event.schema } : {}),
+        ...(event.awaitingExternal !== undefined ? { awaitingExternal: event.awaitingExternal } : {}),
+        createdAtMs: event.timestampMs,
+        ...(event.source !== undefined ? { source: event.source } : {}),
+      }
+      const existing = pendingQuestions ?? []
+      const idx = existing.findIndex((item) => item.requestId === event.requestId)
+      if (idx >= 0) {
+        const copy = [...existing]
+        copy[idx] = nextItem
+        pendingQuestions = copy
+      } else {
+        pendingQuestions = [...existing, nextItem]
+      }
+    } else if (event.kind === 'question_resolved') {
+      if (pendingQuestions !== undefined) {
+        pendingQuestions = pendingQuestions.filter((item) => item.requestId !== event.requestId)
+      }
     } else if (event.kind === 'available_commands') {
       availableCommands = event.commands
     }
@@ -137,6 +277,9 @@ function mergeMetadata(
   if (response.model !== undefined) model = response.model
   if (response.effort !== undefined) effort = response.effort
   if (response.title !== undefined) title = response.title
+  if (response.plan !== undefined) plan = response.plan
+  if (response.configOptions !== undefined) configOptions = response.configOptions
+  if (response.pendingQuestions !== undefined) pendingQuestions = response.pendingQuestions
   if (response.availableCommands !== undefined) availableCommands = response.availableCommands
 
   return {
@@ -146,6 +289,9 @@ function mergeMetadata(
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
     ...(title !== undefined ? { title } : {}),
+    ...(plan !== undefined ? { plan } : {}),
+    ...(configOptions !== undefined ? { configOptions } : {}),
+    ...(pendingQuestions !== undefined ? { pendingQuestions } : {}),
     ...(availableCommands !== undefined ? { availableCommands } : {}),
   }
 }
@@ -200,6 +346,9 @@ export function createSessionEventFeed(
     }
     if (event.kind === 'quota_update') {
       return `${event.seq}:quota_update:${event.quota.sourceKey}`
+    }
+    if (event.kind === 'question_request' || event.kind === 'question_resolved') {
+      return `${event.seq}:${event.kind}:${event.requestId}`
     }
     return `${event.seq}:${event.kind}`
   }
@@ -388,6 +537,25 @@ export interface MetisSessionPermissionRequest {
   readonly timestampMs: number
 }
 
+export interface MetisSessionQuestion {
+  readonly requestId: string
+  readonly sessionId: string
+  readonly mode: MetisQuestionMode
+  readonly title?: string
+  readonly message?: string
+  readonly prompt?: string
+  readonly url?: string
+  readonly schema?: HostElicitationFormSchema
+  readonly awaitingExternal?: boolean
+  readonly source?: 'dsh' | 'acp'
+  readonly status: 'pending' | 'resolved' | 'cancelled' | 'declined' | 'completed'
+  readonly action?: MetisElicitationAction
+  readonly content?: Readonly<Record<string, unknown>>
+  readonly note?: string
+  readonly seq: number
+  readonly timestampMs: number
+}
+
 export interface MetisSessionCommandReceipt {
   readonly commandId: string
   readonly name: string
@@ -422,6 +590,10 @@ export interface MetisSessionSnapshot {
   readonly model?: string
   readonly effort?: string
   readonly title?: string
+  readonly plan: MetisPlanSnapshot | null
+  readonly configOptions: readonly HostSessionConfigOption[]
+  readonly pendingQuestions: readonly HostPendingQuestion[]
+  readonly questions: readonly MetisSessionQuestion[]
   readonly availableCommands: readonly SlashCommandDescriptor[]
   readonly messages: readonly MetisSessionMessage[]
   readonly toolCalls: readonly MetisSessionToolCall[]
@@ -441,6 +613,10 @@ export function createInitialMetisSessionSnapshot(
   return {
     lastSeq: 0,
     state: 'idle',
+    plan: null,
+    configOptions: [],
+    pendingQuestions: [],
+    questions: [],
     availableCommands: [],
     messages: [],
     toolCalls: [],
@@ -737,6 +913,107 @@ function applySingleSessionEvent(
       }
     }
 
+    case 'question_request': {
+      const pendingEntry: HostPendingQuestion = {
+        requestId: event.requestId,
+        sessionId: event.sessionId,
+        mode: event.mode,
+        ...(event.title !== undefined ? { title: event.title } : {}),
+        ...(event.message !== undefined ? { message: event.message } : {}),
+        ...(event.prompt !== undefined ? { prompt: event.prompt } : {}),
+        ...(event.url !== undefined ? { url: event.url } : {}),
+        ...(event.schema !== undefined ? { schema: event.schema } : {}),
+        ...(event.awaitingExternal !== undefined ? { awaitingExternal: event.awaitingExternal } : {}),
+        createdAtMs: event.timestampMs,
+        ...(event.source !== undefined ? { source: event.source } : {}),
+      }
+      const pendingIdx = snapshot.pendingQuestions.findIndex(
+        (item) => item.requestId === event.requestId,
+      )
+      const pendingQuestions =
+        pendingIdx >= 0
+          ? snapshot.pendingQuestions.map((item, i) => (i === pendingIdx ? pendingEntry : item))
+          : [...snapshot.pendingQuestions, pendingEntry]
+
+      const questionEntry: MetisSessionQuestion = {
+        requestId: event.requestId,
+        sessionId: event.sessionId,
+        mode: event.mode,
+        ...(event.title !== undefined ? { title: event.title } : {}),
+        ...(event.message !== undefined ? { message: event.message } : {}),
+        ...(event.prompt !== undefined ? { prompt: event.prompt } : {}),
+        ...(event.url !== undefined ? { url: event.url } : {}),
+        ...(event.schema !== undefined ? { schema: event.schema } : {}),
+        ...(event.awaitingExternal !== undefined ? { awaitingExternal: event.awaitingExternal } : {}),
+        ...(event.source !== undefined ? { source: event.source } : {}),
+        status: 'pending',
+        seq: event.seq,
+        timestampMs: event.timestampMs,
+      }
+      const qIdx = snapshot.questions.findIndex((item) => item.requestId === event.requestId)
+      const questions =
+        qIdx >= 0
+          ? snapshot.questions.map((item, i) => (i === qIdx ? questionEntry : item))
+          : [...snapshot.questions, questionEntry]
+
+      return {
+        ...snapshot,
+        ...basePatch,
+        pendingQuestions,
+        questions,
+      }
+    }
+
+    case 'question_resolved': {
+      const resolvedStatus: MetisSessionQuestion['status'] =
+        event.status ??
+        (event.action === 'cancel'
+          ? 'cancelled'
+          : event.action === 'decline'
+            ? 'declined'
+            : 'resolved')
+      const pendingQuestions = snapshot.pendingQuestions.filter(
+        (item) => item.requestId !== event.requestId,
+      )
+      const qIdx = snapshot.questions.findIndex((item) => item.requestId === event.requestId)
+      let questions: MetisSessionQuestion[]
+      if (qIdx >= 0) {
+        const existing = snapshot.questions[qIdx]!
+        const updated: MetisSessionQuestion = {
+          ...existing,
+          status: resolvedStatus,
+          ...(event.action !== undefined ? { action: event.action } : {}),
+          ...(event.content !== undefined ? { content: event.content } : {}),
+          ...(event.note !== undefined ? { note: event.note } : {}),
+          seq: event.seq,
+          timestampMs: event.timestampMs,
+        }
+        questions = [...snapshot.questions]
+        questions[qIdx] = updated
+      } else {
+        questions = [
+          ...snapshot.questions,
+          {
+            requestId: event.requestId,
+            sessionId: event.sessionId,
+            mode: 'choice',
+            status: resolvedStatus,
+            ...(event.action !== undefined ? { action: event.action } : {}),
+            ...(event.content !== undefined ? { content: event.content } : {}),
+            ...(event.note !== undefined ? { note: event.note } : {}),
+            seq: event.seq,
+            timestampMs: event.timestampMs,
+          },
+        ]
+      }
+      return {
+        ...snapshot,
+        ...basePatch,
+        pendingQuestions,
+        questions,
+      }
+    }
+
     case 'command_receipt': {
       const key = event.commandId ?? `cmd-${event.seq}`
       const idx =
@@ -793,6 +1070,7 @@ function applySingleSessionEvent(
         ...(event.model !== undefined ? { model: event.model } : {}),
         ...(event.effort !== undefined ? { effort: event.effort } : {}),
         ...(event.title !== undefined ? { title: event.title } : {}),
+        ...(event.configOptions !== undefined ? { configOptions: [...event.configOptions] } : {}),
       }
     }
 
@@ -856,6 +1134,18 @@ function applySingleSessionEvent(
         ...snapshot,
         ...basePatch,
         latestQuota: event.quota,
+      }
+    }
+
+    case 'plan_update': {
+      const nextPlan: MetisPlanSnapshot | null =
+        event.removed === true || event.plan === null
+          ? null
+          : event.plan
+      return {
+        ...snapshot,
+        ...basePatch,
+        plan: nextPlan,
       }
     }
   }

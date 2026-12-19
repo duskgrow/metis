@@ -1,3 +1,9 @@
+import type {
+  HostElicitationFormSchema,
+  MetisElicitationAction,
+  MetisQuestionMode,
+} from "@metis/protocol/runtime";
+
 export type ComposerAttachmentKind =
   | "file"
   | "file_snippet"
@@ -198,6 +204,18 @@ export interface PendingQuestion {
   sessionId: string;
   prompt: string;
   options: Array<{ key: string; label: string; detail: string }>;
+  mode?: MetisQuestionMode;
+  title?: string;
+  message?: string;
+  schema?: HostElicitationFormSchema;
+  url?: string;
+  source?: "dsh" | "acp";
+  awaitingExternal?: boolean;
+}
+
+export interface ElicitationReplyPayload {
+  readonly action: MetisElicitationAction;
+  readonly content?: Readonly<Record<string, unknown>>;
 }
 
 export interface QueuedMessageItem {

@@ -1,3 +1,4 @@
+import { sanitizeExternalElicitationUrl } from '@metis/protocol'
 import {
   DEFAULT_ZOOM_FACTOR, clampZoomFactor, sanitizeDensity, sanitizeDirectNodes,
   sanitizeEffortByModel, sanitizeHiddenNodeIds, sanitizeTheme,
@@ -36,6 +37,7 @@ export interface NativeIpcDeps {
   readonly nodeRpc?: NativeNodeRpcAdapter
   readonly pickLocalDirectory?: (opts: { readonly defaultPath?: string; readonly title?: string }) => Promise<string | null>
   readonly openLocalPath?: (localPath: string) => Promise<string | void>
+  readonly openExternalUrl?: (url: string) => Promise<void>
   readonly sendStreamBatch?: (batch: StreamEventBatch) => void
   readonly getZoomFactor?: () => number
   readonly applyZoomFactor?: (zoomFactor: number) => void
@@ -58,7 +60,7 @@ const NON_RPC_CHANNELS = new Set<string>([
   METIS_IPC_CHANNELS.nodesReconnect,
   METIS_IPC_CHANNELS.sshNodeConnect,
   METIS_IPC_CHANNELS.configGet, METIS_IPC_CHANNELS.configUpdate,
-  METIS_IPC_CHANNELS.viewGetZoom, METIS_IPC_CHANNELS.viewSetZoom,
+  METIS_IPC_CHANNELS.viewGetZoom, METIS_IPC_CHANNELS.viewSetZoom, METIS_IPC_CHANNELS.viewOpenExternal,
   METIS_IPC_CHANNELS.hostsHide, METIS_IPC_CHANNELS.hostsUnhide, METIS_IPC_CHANNELS.hostsRemove,
   METIS_IPC_CHANNELS.workspacesPickDir, METIS_IPC_CHANNELS.workspacesOpenPath, METIS_IPC_CHANNELS.streamBatch,
 ])
@@ -243,6 +245,26 @@ export function registerNativeIpc(deps: NativeIpcDeps): NativeIpcHandle {
     deps.configStore.updateConfig({ zoomFactor })
     coalescer.push({ type: 'view.zoom', timestamp: now(), payload: { zoomFactor } })
     return { ok: true, data: { zoomFactor } }
+  })
+  bind(METIS_IPC_CHANNELS.viewOpenExternal, async (payload) => {
+    const rawUrl = typeof payload === 'string'
+      ? payload
+      : isRecord(payload) && typeof payload.url === 'string'
+        ? payload.url
+        : ''
+    const check = sanitizeExternalElicitationUrl(rawUrl)
+    if (!check.safe || !check.url) {
+      return { ok: false, error: check.reason ?? 'unsafe_external_url', code: 'UNSAFE_URL' }
+    }
+    if (!deps.openExternalUrl) {
+      return { ok: false, error: 'open_external_unavailable', code: 'UNAVAILABLE' }
+    }
+    try {
+      await deps.openExternalUrl(check.url)
+      return { ok: true, data: { url: check.url } }
+    } catch (error) {
+      return { ok: false, error: errorMessage(error), code: 'OPEN_EXTERNAL_FAILED' }
+    }
   })
 
   bind(METIS_IPC_CHANNELS.hostsHide, async (payload) => {

@@ -10,6 +10,7 @@ import {
   buildSpawnSpec,
   checkRecommendedVersion,
   createCustomAcpDriver,
+  normalizeConfigOptions,
   normalizeInitializeResult,
   normalizeSessionUpdate,
   parseAgyModelsProbeOutput,
@@ -1475,5 +1476,489 @@ describe('packages/acp-runtime vendor plugin triggers', () => {
     assert.equal(trigger({ name: 'spawn_agent' }), true)
     assert.equal(trigger({ isSubagentTool: true }), true)
     assert.equal(trigger({ name: 'read_file', title: 'Read file' }), false)
+  })
+})
+
+describe('packages/acp-runtime Milestone 2 Layer 1 capabilities', () => {
+  it('detects supportsSessionOptions across v1.39 and v2 initialize shapes and advertises client plan capability', async () => {
+    const v1 = normalizeInitializeResult({
+      protocolVersion: 1,
+      agentInfo: { name: 'v1-agent', version: '1.39.0' },
+      agentCapabilities: {
+        sessionCapabilities: {
+          options: {},
+          fork: {},
+        },
+      },
+    })
+    assert.equal(v1.capabilities.supportsSessionOptions, true)
+
+    const v2 = normalizeInitializeResult({
+      protocolVersion: 2,
+      info: { name: 'v2-agent', version: '2.0.0' },
+      capabilities: {
+        session: {
+          options: {},
+        },
+      },
+    })
+    assert.equal(v2.capabilities.supportsSessionOptions, true)
+
+    const v2Without = normalizeInitializeResult({
+      protocolVersion: 2,
+      info: { name: 'v2-minimal', version: '2.0.0' },
+      capabilities: { session: {} },
+    })
+    assert.equal(v2Without.capabilities.supportsSessionOptions, false)
+
+    const initParams: Record<string, unknown>[] = []
+    const peer = createMockAgentPeer((msg, p) => {
+      if (msg.method === 'initialize') {
+        initParams.push(msg.params as Record<string, unknown>)
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: 2,
+            info: { name: 'cap-check', version: '2.0.0' },
+            capabilities: { session: { options: {} } },
+          },
+        })
+      }
+    })
+    const client = new AcpClient({ transport: peer.transport })
+    try {
+      await client.initialize({ preferredVersion: 2 })
+      const caps = initParams[0]?.capabilities as Record<string, unknown> | undefined
+      assert.deepEqual(caps?.plan, {})
+      assert.deepEqual(caps?.elicitation, { form: {}, url: {} })
+    } finally {
+      client.close()
+    }
+  })
+
+  it('supports AcpClient.getSessionOptions success and graceful -32601 fallback without poisoning the connection', async () => {
+    const successPeer = createMockAgentPeer((msg, p) => {
+      if (msg.method === 'initialize') {
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: 2,
+            info: { name: 'opts-agent', version: '2.0.0' },
+            capabilities: { session: { options: {} } },
+          },
+        })
+      } else if (msg.method === 'session/options') {
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            configOptions: [
+              {
+                id: 'model',
+                name: 'Model',
+                category: 'model',
+                type: 'select',
+                currentValue: 'sonnet-4',
+                defaultValue: 'sonnet-4',
+                options: [
+                  {
+                    name: 'Recommended',
+                    options: [
+                      { value: 'sonnet-4', name: 'Claude Sonnet 4', description: 'Balanced' },
+                      { value: 'opus-4', name: 'Claude Opus 4' },
+                    ],
+                  },
+                ],
+              },
+              {
+                id: 'web_search',
+                name: 'Web Search',
+                description: 'Enable live web queries',
+                type: 'boolean',
+                currentValue: true,
+                defaultValue: false,
+              },
+            ],
+            modes: {
+              currentModeId: 'default',
+              availableModes: [
+                { id: 'plan', name: 'Plan', description: 'Read-only planning' },
+                { id: 'default', name: 'Default' },
+              ],
+            },
+          },
+        })
+      }
+    })
+    const client = new AcpClient({ transport: successPeer.transport })
+    try {
+      await client.initialize({ preferredVersion: 2 })
+      const res = await client.getSessionOptions({ cwd: '/workspace', additionalDirectories: ['/extra'] })
+      assert.equal(res.supported, true)
+      assert.equal(res.configOptions.length, 2)
+      assert.equal(res.configOptions[0]?.type, 'select')
+      assert.equal(res.configOptions[0]?.options[0]?.group, 'Recommended')
+      assert.equal(res.configOptions[1]?.type, 'boolean')
+      assert.equal(res.configOptions[1]?.currentValue, true)
+      assert.equal(res.configOptions[1]?.defaultValue, false)
+      assert.equal(res.modes?.currentModeId, 'default')
+      assert.equal(res.modes?.availableModes.length, 2)
+    } finally {
+      client.close()
+    }
+
+    // -32601 Method Not Found should return supported: false and keep the connection usable
+    const fallbackPeer = createMockAgentPeer((msg, p) => {
+      if (msg.method === 'initialize') {
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentInfo: { name: 'legacy-agent', version: '1.0.0' },
+            agentCapabilities: {},
+          },
+        })
+      } else if (msg.method === 'session/options') {
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32601, message: 'Method not found: session/options' },
+        })
+      } else if (msg.method === 'session/new') {
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { sessionId: 'still-alive-1', configOptions: [] },
+        })
+      }
+    })
+    const fallbackClient = new AcpClient({ transport: fallbackPeer.transport })
+    try {
+      await fallbackClient.initialize({ preferredVersion: 1 })
+      const res = await fallbackClient.getSessionOptions({ cwd: '/workspace' })
+      assert.deepEqual(res, { supported: false, configOptions: [] })
+      assert.equal(fallbackClient.isClosed, false)
+      const created = await fallbackClient.createSession({ cwd: '/workspace' })
+      assert.equal(created.sessionId, 'still-alive-1')
+    } finally {
+      fallbackClient.close()
+    }
+  })
+
+  it('supports AcpSupervisor.getSessionOptions pre-session preview and closes temporary connection afterward', async () => {
+    const supervisor = new AcpSupervisor({
+      spawnImpl: () => {
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 2,
+                info: { name: 'sup-opts', version: '2.0.0' },
+                capabilities: { session: { options: {} } },
+              },
+            })
+          } else if (msg.method === 'session/options') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                configOptions: [
+                  { id: 'fast_mode', name: 'Fast Mode', type: 'boolean', currentValue: false },
+                ],
+              },
+            })
+          }
+        })
+        return peer.child
+      },
+    })
+    try {
+      const res = await supervisor.getSessionOptions(AGY_DRIVER, { cwd: '/repo' })
+      assert.equal(res.supported, true)
+      assert.equal(res.configOptions[0]?.id, 'fast_mode')
+      assert.equal(res.configOptions[0]?.currentValue, false)
+      assert.equal(supervisor.activeConnectionCount, 0)
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('normalizes strongly typed plan, plan_update, and plan_removed updates', () => {
+    const initial = normalizeSessionUpdate('s-plan', {
+      sessionUpdate: 'plan',
+      planId: 'p-1',
+      title: 'Rollout plan',
+      entries: [
+        { id: 'e-1', content: 'Design protocol', priority: 'high', status: 'completed' },
+        { id: 'e-2', content: 'Implement client', priority: 'MEDIUM', status: 'in-progress' },
+        { content: 'Run tests', status: 'todo' },
+        { content: 'Legacy cleanup', priority: 'low', status: 'canceled' },
+        { content: 'Broken step', status: 'error' },
+        { content: '' },
+      ],
+    })
+    assert.equal(initial.length, 1)
+    assert.deepEqual(initial[0], {
+      kind: 'plan',
+      sessionId: 's-plan',
+      planId: 'p-1',
+      title: 'Rollout plan',
+      entries: [
+        { id: 'e-1', content: 'Design protocol', priority: 'high', status: 'completed' },
+        { id: 'e-2', content: 'Implement client', priority: 'medium', status: 'in_progress' },
+        { content: 'Run tests', status: 'pending' },
+        { content: 'Legacy cleanup', priority: 'low', status: 'cancelled' },
+        { content: 'Broken step', status: 'failed' },
+      ],
+    })
+
+    const updated = normalizeSessionUpdate('s-plan', {
+      sessionUpdate: 'plan_update',
+      plan: {
+        id: 'p-1',
+        title: 'Updated plan',
+        entries: [{ title: 'Ship release', priority: 'high', status: 'done' }],
+      },
+    })
+    assert.deepEqual(updated[0], {
+      kind: 'plan',
+      sessionId: 's-plan',
+      planId: 'p-1',
+      title: 'Updated plan',
+      entries: [{ content: 'Ship release', priority: 'high', status: 'completed' }],
+    })
+
+    const removed = normalizeSessionUpdate('s-plan', {
+      sessionUpdate: 'plan_removed',
+      planId: 'p-1',
+    })
+    assert.deepEqual(removed[0], {
+      kind: 'plan',
+      sessionId: 's-plan',
+      planId: 'p-1',
+      entries: [],
+      removed: true,
+    })
+  })
+
+  it('normalizes select (flat & grouped) and boolean configOptions and sends boolean setConfigOption', async () => {
+    const normalized = normalizeConfigOptions([
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'm-a',
+        defaultValue: 'm-a',
+        options: [
+          { value: 'm-a', name: 'Model A', group: 'Fast' },
+          {
+            name: 'Reasoning',
+            options: [{ value: 'm-b', name: 'Model B', description: 'Deep' }],
+          },
+        ],
+      },
+      {
+        id: 'strict_sandbox',
+        name: 'Strict Sandbox',
+        description: 'Restrict network access',
+        type: 'boolean',
+        currentValue: true,
+        defaultValue: false,
+      },
+      {
+        id: 'inferred_bool',
+        name: 'Inferred Bool',
+        currentValue: false,
+      },
+    ])
+
+    assert.equal(normalized.length, 3)
+    assert.equal(normalized[0]?.options.length, 2)
+    assert.equal(normalized[0]?.options[0]?.group, 'Fast')
+    assert.equal(normalized[0]?.options[1]?.group, 'Reasoning')
+    assert.equal(normalized[1]?.type, 'boolean')
+    assert.equal(normalized[1]?.currentValue, true)
+    assert.equal(normalized[1]?.defaultValue, false)
+    assert.deepEqual(normalized[1]?.options, [])
+    assert.equal(normalized[2]?.type, 'boolean')
+    assert.equal(normalized[2]?.currentValue, false)
+
+    const setRequests: Record<string, unknown>[] = []
+    const peer = createMockAgentPeer((msg, p) => {
+      if (msg.method === 'initialize') {
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: 2,
+            info: { name: 'cfg-agent', version: '2.0.0' },
+            capabilities: { session: {} },
+          },
+        })
+      } else if (msg.method === 'session/set_config_option') {
+        setRequests.push(msg.params as Record<string, unknown>)
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            configOptions: [
+              { id: 'strict_sandbox', name: 'Strict Sandbox', type: 'boolean', currentValue: true },
+            ],
+          },
+        })
+      }
+    })
+    const client = new AcpClient({ transport: peer.transport })
+    try {
+      await client.initialize({ preferredVersion: 2 })
+      const updated = await client.setConfigOption('s-cfg', 'strict_sandbox', true)
+      assert.deepEqual(setRequests[0], {
+        sessionId: 's-cfg',
+        configId: 'strict_sandbox',
+        value: true,
+        type: 'boolean',
+      })
+      assert.equal(updated[0]?.type, 'boolean')
+      assert.equal(updated[0]?.currentValue, true)
+    } finally {
+      client.close()
+    }
+  })
+
+  it('handles elicitation/create (form + url) and routes elicitation/complete to the owning session', async () => {
+    const receivedElicitations: Array<{ sessionKey: string; req: unknown }> = []
+    const receivedEvents: Array<{ sessionKey: string; event: NormalizedSessionEvent }> = []
+    let activePeer: MockAgentPeer | undefined
+    let sessionSeq = 0
+
+    const supervisor = new AcpSupervisor({
+      onEvent: (sessionKey, event) => {
+        receivedEvents.push({ sessionKey, event })
+      },
+      onElicitationRequest: (sessionKey, req) => {
+        receivedElicitations.push({ sessionKey, req })
+        if (req.mode === 'form') {
+          return { action: 'accept', content: { apiKey: 'secret-token', retries: 3 } }
+        }
+        return { action: 'accept' }
+      },
+      spawnImpl: () => {
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 2,
+                info: { name: 'elic-agent', version: '2.0.0' },
+                capabilities: { session: {} },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { sessionId: `drv-${++sessionSeq}`, configOptions: [] },
+            })
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+        })
+        activePeer = peer
+        return peer.child
+      },
+    })
+
+    try {
+      await supervisor.openSession('key-1', AGY_DRIVER, { cwd: '/repo-1' })
+      await supervisor.openSession('key-2', AGY_DRIVER, { cwd: '/repo-2' })
+      assert.ok(activePeer)
+
+      // 1. Form elicitation targeting session drv-1
+      activePeer.send({
+        jsonrpc: '2.0',
+        id: 'agent-req-1',
+        method: 'elicitation/create',
+        params: {
+          elicitationId: 'el-form-1',
+          sessionId: 'drv-1',
+          mode: 'form',
+          title: 'Credentials',
+          message: 'Enter API token',
+          requestedSchema: {
+            type: 'object',
+            properties: {
+              apiKey: { type: 'string', format: 'password', minLength: 4 },
+              retries: { type: 'integer', minimum: 1, maximum: 5, default: 2 },
+              tags: { type: 'array', items: { type: 'string', enum: ['prod', 'dev'] } },
+            },
+            required: ['apiKey'],
+          },
+        },
+      })
+
+      // 2. URL elicitation targeting session drv-2
+      activePeer.send({
+        jsonrpc: '2.0',
+        id: 'agent-req-2',
+        method: 'elicitation/create',
+        params: {
+          elicitationId: 'el-url-2',
+          sessionId: 'drv-2',
+          mode: 'url',
+          message: 'Complete OAuth login',
+          url: 'https://auth.example.com/authorize?state=123',
+        },
+      })
+
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      assert.equal(receivedElicitations.length, 2)
+      assert.equal(receivedElicitations[0]?.sessionKey, 'key-1')
+      const formReq = receivedElicitations[0]?.req as {
+        elicitationId?: string
+        mode: string
+        schema?: { properties: Record<string, { type: string; format?: string }>; required?: string[] }
+      }
+      assert.equal(formReq.elicitationId, 'el-form-1')
+      assert.equal(formReq.mode, 'form')
+      assert.equal(formReq.schema?.properties.apiKey?.format, 'password')
+      assert.deepEqual(formReq.schema?.required, ['apiKey'])
+
+      assert.equal(receivedElicitations[1]?.sessionKey, 'key-2')
+      const urlReq = receivedElicitations[1]?.req as {
+        elicitationId?: string
+        mode: string
+        url?: string
+      }
+      assert.equal(urlReq.elicitationId, 'el-url-2')
+      assert.equal(urlReq.mode, 'url')
+      assert.equal(urlReq.url, 'https://auth.example.com/authorize?state=123')
+
+      // 3. elicitation/complete notification WITHOUT sessionId should route via elicitationId -> key-2
+      activePeer.send({
+        jsonrpc: '2.0',
+        method: 'elicitation/complete',
+        params: { elicitationId: 'el-url-2' },
+      })
+
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      const completeEvents = receivedEvents.filter((entry) => entry.event.kind === 'elicitation_complete')
+      assert.equal(completeEvents.length, 1)
+      assert.equal(completeEvents[0]?.sessionKey, 'key-2')
+      assert.deepEqual(completeEvents[0]?.event, {
+        kind: 'elicitation_complete',
+        elicitationId: 'el-url-2',
+      })
+    } finally {
+      await supervisor.dispose()
+    }
   })
 })

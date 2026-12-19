@@ -4,10 +4,14 @@ import {
   METIS_RUNTIME_ROUTES,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
+  parseMetisElicitationAction,
   parseSlashCommandLine,
+  sanitizeExternalElicitationUrl,
   type HostCreateSessionRequest,
   type HostCreateSessionResponse,
+  type HostElicitationFormSchema,
   type HostEnginesListResponse,
+  type HostPendingQuestion,
   type HostPermissionMode,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
@@ -16,6 +20,7 @@ import {
   type HostSessionArchiveRequest,
   type HostSessionCancelRequest,
   type HostSessionCancelResponse,
+  type HostSessionConfigOption,
   type HostSessionConfigRequest,
   type HostSessionConfigResponse,
   type HostSessionDeleteRequest,
@@ -24,6 +29,8 @@ import {
   type HostSessionMutationResponse,
   type HostSessionPromptRequest,
   type HostSessionPromptResponse,
+  type HostSessionQuestionReplyRequest,
+  type HostSessionQuestionReplyResponse,
   type HostSessionRestoreRequest,
   type HostSessionState,
   type HostSessionSubagentMode,
@@ -31,6 +38,8 @@ import {
   type HostSessionsListResponse,
   type HostSetPermissionModeRequest,
   type HostSetPermissionModeResponse,
+  type MetisElicitationAction,
+  type MetisPlanSnapshot,
   type MetisPromptAttachment,
   type ParsedSlashCommand,
   type ProviderQuotaSnapshot,
@@ -51,6 +60,7 @@ import {
   mapAcpTrackedStateToHostState,
   normalizeAcpEventsToMetis,
   normalizeDshEventsToMetis,
+  toHostSessionConfigOptions,
   type AcpEventEnvelope,
 } from './host-runtime-events.ts'
 
@@ -101,7 +111,7 @@ export const ACP_RUNTIME_CAPABILITIES: HostRuntimeCapabilities = {
   supportsFork: false,
   supportsDelete: true,
   supportsResume: true,
-  supportsQuestions: false,
+  supportsQuestions: true,
   supportsPermissionModes: true,
   supportsTurnDiff: false,
   supportsSubagentCancel: true,
@@ -140,6 +150,7 @@ export interface HostEngineRuntime {
     mode: HostPermissionMode,
     signal?: AbortSignal,
   ): Promise<void>
+  replyQuestion?(req: HostSessionQuestionReplyRequest): Promise<HostSessionQuestionReplyResponse>
   listNativeCommands(query: SlashCommandListQuery): Promise<readonly SlashCommandDescriptor[]>
   executeNativeCommand(
     req: SlashCommandExecuteRequest,
@@ -401,6 +412,35 @@ export interface AcpEngineSummaryLike {
   readonly status: string
 }
 
+export interface AcpConfigOptionChoiceLike {
+  readonly value: string
+  readonly name: string
+  readonly description?: string
+  readonly group?: string
+}
+
+export interface AcpConfigOptionLike extends HostConfigOptionLike {
+  readonly name?: string
+  readonly description?: string
+  readonly type?: 'select' | 'boolean'
+  readonly currentValue?: string | boolean
+  readonly defaultValue?: string | boolean
+  readonly options?: readonly AcpConfigOptionChoiceLike[]
+}
+
+export interface AcpPendingElicitationViewLike {
+  readonly requestId: string
+  readonly elicitationId?: string
+  readonly sessionId: string
+  readonly mode: 'form' | 'url'
+  readonly title?: string
+  readonly message?: string
+  readonly url?: string
+  readonly schema?: HostElicitationFormSchema
+  readonly awaitingExternal?: boolean
+  readonly createdAtMs?: number
+}
+
 export interface AcpSessionViewLike {
   readonly sessionId: string
   readonly driverId: string
@@ -417,7 +457,10 @@ export interface AcpSessionViewLike {
   readonly parentSessionId?: string
   readonly subagentMode?: string
   readonly permissionMode: HostPermissionMode
-  readonly configOptions?: readonly HostConfigOptionLike[]
+  readonly plan?: MetisPlanSnapshot | null
+  readonly configOptions?: readonly AcpConfigOptionLike[]
+  readonly pendingElicitations?: readonly AcpPendingElicitationViewLike[]
+  readonly pendingQuestions?: readonly HostPendingQuestion[]
   readonly availableCommands: readonly AcpSlashCommandLike[]
   readonly lastSeq?: number
 }
@@ -472,8 +515,26 @@ export interface AcpEngineServiceLike {
   setConfigOption?(params: {
     readonly sessionId: string
     readonly configId: string
-    readonly value: string
+    readonly value: string | boolean
   }): Promise<unknown>
+  respondElicitation?(params: {
+    readonly sessionId: string
+    readonly requestId: string
+    readonly action: MetisElicitationAction
+    readonly content?: Readonly<Record<string, unknown>>
+  }):
+    | {
+        readonly ok: true
+        readonly sessionId: string
+        readonly requestId: string
+        readonly action: MetisElicitationAction
+      }
+    | Promise<{
+        readonly ok: true
+        readonly sessionId: string
+        readonly requestId: string
+        readonly action: MetisElicitationAction
+      }>
   startPromptAsync(params: {
     readonly sessionId: string
     readonly text: string
@@ -1202,14 +1263,15 @@ export function createDshEngineRuntime(
 
     const configId = optStr(req.configId)?.toLowerCase()
     const configValue = optStr(req.value)
-    if (configId && configValue) {
-      if (configId === 'model') {
+    if (configId && (configValue !== undefined || typeof req.value === 'boolean')) {
+      if (configId === 'model' && configValue) {
         explicitModel = explicitModel ?? configValue
       } else if (
-        configId === 'effort' ||
-        configId === 'reasoning_effort' ||
-        configId === 'thought_level' ||
-        configId === 'thinking_level'
+        (configId === 'effort' ||
+          configId === 'reasoning_effort' ||
+          configId === 'thought_level' ||
+          configId === 'thinking_level') &&
+        configValue
       ) {
         explicitEffort = explicitEffort ?? configValue
       } else if (!explicitModel && !explicitEffort) {
@@ -1630,6 +1692,14 @@ export function createDshEngineRuntime(
       return setDshPermissionMode(sessionId, mode, signal)
     },
 
+    async replyQuestion(): Promise<HostSessionQuestionReplyResponse> {
+      throw new HostRuntimeError(
+        501,
+        'UNSUPPORTED_OPERATION',
+        '内置运行时问答请使用 DSH 原生通道',
+      )
+    },
+
     async listNativeCommands(
       query: SlashCommandListQuery,
     ): Promise<readonly SlashCommandDescriptor[]> {
@@ -1702,12 +1772,51 @@ export function createDshEngineRuntime(
 // ACP Engine Runtime
 // ---------------------------------------------------------------------------
 
+function toHostPendingQuestions(session: AcpSessionViewLike): HostPendingQuestion[] {
+  const out: HostPendingQuestion[] = []
+  const seen = new Set<string>()
+  if (Array.isArray(session.pendingQuestions)) {
+    for (const q of session.pendingQuestions) {
+      if (!q?.requestId || seen.has(q.requestId)) continue
+      seen.add(q.requestId)
+      out.push(q)
+    }
+  }
+  if (Array.isArray(session.pendingElicitations)) {
+    for (const e of session.pendingElicitations) {
+      if (!e?.requestId || seen.has(e.requestId)) continue
+      seen.add(e.requestId)
+      let safeUrl: string | undefined
+      if (e.mode === 'url') {
+        const check = sanitizeExternalElicitationUrl(e.url ?? '')
+        if (!check.safe || !check.url) continue
+        safeUrl = check.url
+      }
+      out.push({
+        requestId: e.requestId,
+        sessionId: e.sessionId || session.sessionId,
+        mode: e.mode,
+        ...(e.title ? { title: e.title } : {}),
+        ...(e.message !== undefined ? { message: e.message, prompt: e.message } : {}),
+        ...(safeUrl ? { url: safeUrl } : {}),
+        ...(e.schema ? { schema: e.schema } : {}),
+        ...(e.awaitingExternal !== undefined ? { awaitingExternal: e.awaitingExternal } : {}),
+        ...(typeof e.createdAtMs === 'number' ? { createdAtMs: e.createdAtMs } : {}),
+        source: 'acp',
+      })
+    }
+  }
+  return out
+}
+
 function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessionSummary {
   const archived = Boolean(session.archived)
   const state = mapAcpTrackedStateToHostState(session.state, archived)
   const origin = session.origin === 'subagent' ? 'subagent' : 'user'
   const subagentMode = parseSubagentMode(session.subagentMode)
   const engineId = `acp:${session.driverId}`
+  const configOptions = toHostSessionConfigOptions(session.configOptions)
+  const pendingQuestions = toHostPendingQuestions(session)
 
   return {
     sessionId: session.sessionId,
@@ -1728,6 +1837,9 @@ function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessionSummar
     origin,
     ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
+    ...(session.plan !== undefined ? { plan: session.plan } : {}),
+    ...(configOptions.length > 0 ? { configOptions } : {}),
+    ...(pendingQuestions.length > 0 ? { pendingQuestions } : {}),
     capabilities: ACP_RUNTIME_CAPABILITIES,
   }
 }
@@ -1752,11 +1864,12 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
 
     const configOptions = session.configOptions ?? []
     const configId = optStr(req.configId)
-    const configValue = optStr(req.value)
+    const configValue: string | boolean | undefined =
+      typeof req.value === 'boolean' ? req.value : optStr(req.value)
     const model = optStr(req.model)
     const reasoningEffort = optStr(req.reasoningEffort)
 
-    if (!model && !reasoningEffort && !(configId && configValue)) {
+    if (!model && !reasoningEffort && !(configId && configValue !== undefined)) {
       throw new HostRuntimeError(
         400,
         'BAD_REQUEST',
@@ -1764,7 +1877,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
       )
     }
 
-    if (configId && configValue) {
+    if (configId && configValue !== undefined) {
       const targetId = resolveHostConfigOptionId(configOptions, configId)
       await acpService.setConfigOption({
         sessionId: req.sessionId,
@@ -1794,12 +1907,16 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     const updated = acpService.getSessionSummary(req.sessionId) ?? session
     const finalModel = updated.model ?? model
     const finalEffort = updated.thoughtLevel ?? reasoningEffort
+    const normalizedConfigOptions: readonly HostSessionConfigOption[] = toHostSessionConfigOptions(
+      updated.configOptions,
+    )
     return {
       ok: true,
       sessionId: req.sessionId,
       provider: `acp:${updated.driverId}`,
       ...(finalModel ? { model: finalModel } : {}),
       ...(finalEffort ? { reasoningEffort: finalEffort } : {}),
+      ...(normalizedConfigOptions.length > 0 ? { configOptions: normalizedConfigOptions } : {}),
     }
   }
 
@@ -2033,6 +2150,8 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
 
       const state = mapAcpTrackedStateToHostState(raw.session.state, raw.session.archived)
       const availableCommands = normalizeAcpCommands(raw.session.availableCommands ?? [])
+      const configOptions = toHostSessionConfigOptions(raw.session.configOptions)
+      const pendingQuestions = toHostPendingQuestions(raw.session)
 
       return {
         sessionId: query.sessionId,
@@ -2046,6 +2165,9 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
         ...(raw.session.model ? { model: raw.session.model } : {}),
         ...(raw.session.thoughtLevel ? { effort: raw.session.thoughtLevel } : {}),
         ...(raw.session.title ? { title: raw.session.title } : {}),
+        ...(raw.session.plan !== undefined ? { plan: raw.session.plan } : {}),
+        ...(configOptions.length > 0 ? { configOptions } : {}),
+        ...(pendingQuestions.length > 0 ? { pendingQuestions } : {}),
         availableCommands,
       }
     },
@@ -2060,6 +2182,36 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
         throw new HostRuntimeError(400, 'SUBAGENT_READ_ONLY', '子代理会话不支持修改权限模式')
       }
       await acpService.setPermissionMode(sessionId, mode)
+    },
+
+    async replyQuestion(
+      req: HostSessionQuestionReplyRequest,
+    ): Promise<HostSessionQuestionReplyResponse> {
+      if (typeof acpService.respondElicitation !== 'function') {
+        throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 问答回复服务不可用')
+      }
+      const content = req.content ?? req.answers
+      const action: MetisElicitationAction | undefined =
+        req.action ?? (content !== undefined ? 'accept' : undefined)
+      if (!action) {
+        throw new HostRuntimeError(
+          400,
+          'BAD_REQUEST',
+          'Missing or invalid action (accept | decline | cancel)',
+        )
+      }
+      const result = await acpService.respondElicitation({
+        sessionId: req.sessionId,
+        requestId: req.requestId,
+        action,
+        ...(content !== undefined ? { content } : {}),
+      })
+      return {
+        ok: true,
+        sessionId: result.sessionId,
+        requestId: result.requestId,
+        action: result.action,
+      }
     },
 
     async listNativeCommands(
@@ -2332,6 +2484,20 @@ export class MetisHostRuntime {
       sessionId: req.sessionId,
       mode: req.mode,
     }
+  }
+
+  async replyQuestion(
+    req: HostSessionQuestionReplyRequest,
+  ): Promise<HostSessionQuestionReplyResponse> {
+    const runtime = this.resolveRuntimeForSession(req.sessionId)
+    if (typeof runtime.replyQuestion !== 'function') {
+      throw new HostRuntimeError(
+        501,
+        'UNSUPPORTED_OPERATION',
+        `运行时 ${runtime.id} 暂不支持通过统一接口回复问答`,
+      )
+    }
+    return runtime.replyQuestion(req)
   }
 
   private async executePlatformCommand(
@@ -3015,8 +3181,9 @@ export function createHostRuntimeFetchHandler(
         const model = optStr(body.model)
         const reasoningEffort = optStr(body.reasoningEffort)
         const configId = optStr(body.configId)
-        const value = optStr(body.value)
-        if (!model && !reasoningEffort && !(configId && value)) {
+        const value: string | boolean | undefined =
+          typeof body.value === 'boolean' ? body.value : optStr(body.value)
+        if (!model && !reasoningEffort && !(configId && value !== undefined)) {
           return jsonResponse(
             {
               ok: false,
@@ -3032,7 +3199,7 @@ export function createHostRuntimeFetchHandler(
           ...(model ? { model } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(configId ? { configId } : {}),
-          ...(value ? { value } : {}),
+          ...(value !== undefined ? { value } : {}),
         })
         return jsonResponse(result)
       }
@@ -3052,6 +3219,77 @@ export function createHostRuntimeFetchHandler(
           )
         }
         const result = await hostRuntime.setPermissionMode({ sessionId, mode }, request.signal)
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.sessionQuestion && method === 'POST') {
+        const body = await readJsonObject(request)
+        const sessionId = optStr(body.sessionId)
+        const requestId = optStr(body.requestId)
+        if (!sessionId || !requestId) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Missing required fields: sessionId and requestId',
+            },
+            400,
+          )
+        }
+        let action: MetisElicitationAction | undefined
+        if (body.action !== undefined) {
+          const parsedAction = parseMetisElicitationAction(body.action)
+          if (!parsedAction) {
+            return jsonResponse(
+              {
+                ok: false,
+                code: 'BAD_REQUEST',
+                error: 'Invalid action (accept | decline | cancel)',
+              },
+              400,
+            )
+          }
+          action = parsedAction
+        }
+        if (body.content !== undefined && !isRecord(body.content)) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Invalid content: must be an object',
+            },
+            400,
+          )
+        }
+        if (body.answers !== undefined && !isRecord(body.answers)) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Invalid answers: must be an object',
+            },
+            400,
+          )
+        }
+        const content = isRecord(body.content) ? body.content : undefined
+        const answers = isRecord(body.answers) ? body.answers : undefined
+        if (!action && !content && !answers) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Missing action, content, or answers',
+            },
+            400,
+          )
+        }
+        const result = await hostRuntime.replyQuestion({
+          sessionId,
+          requestId,
+          ...(action ? { action } : {}),
+          ...(content ? { content } : {}),
+          ...(answers ? { answers } : {}),
+        })
         return jsonResponse(result)
       }
 

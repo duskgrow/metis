@@ -19,6 +19,7 @@ import { mergeSessionTelemetry } from "./dsh-telemetry";
 import {
   buildExternalModelEntries,
   isAcpSessionId,
+  normalizeAcpPendingElicitation,
   normalizeAcpSessionSummary,
 } from "./electron-acp";
 import {
@@ -381,6 +382,9 @@ export function mergeNodeSessions(
         ? s.turnChanges
         : prev.turnChanges;
     const nextImageLimits = s.imageLimits ?? prev.imageLimits;
+    const nextPlan = s.plan !== undefined ? s.plan : prev.plan;
+    const nextConfigOptions =
+      s.configOptions !== undefined ? s.configOptions : prev.configOptions;
     return {
       ...s,
       project: wt.project,
@@ -430,6 +434,10 @@ export function mergeNodeSessions(
       ...(nextTurnChanges !== undefined ? { turnChanges: nextTurnChanges } : {}),
       ...(queuedCount !== undefined ? { queuedCount } : {}),
       ...(nextImageLimits !== undefined ? { imageLimits: nextImageLimits } : {}),
+      ...(nextPlan !== undefined ? { plan: nextPlan } : {}),
+      ...(nextConfigOptions !== undefined
+        ? { configOptions: nextConfigOptions }
+        : {}),
       provider: s.provider ?? prev.provider,
       model: s.model ?? prev.model,
       effort: s.effort ?? prev.effort,
@@ -498,7 +506,11 @@ export async function hydrateNodeModelsAndSettings(
       replaceNodeQuotas(state, nodeId, derived, { pruneMissing: false });
     }
   }
-  const externalModelEntries = buildExternalModelEntries(acpEngines);
+  const nodeSessions = state.sessions.filter((s) => s.hostId === nodeId);
+  const externalModelEntries = buildExternalModelEntries(
+    acpEngines,
+    nodeSessions,
+  );
 
   if (modelsRes?.ok && modelsRes.data !== undefined) {
     const rawCatalog = modelsRes.data as Record<string, unknown>;
@@ -613,22 +625,47 @@ export async function hydrateNodeData(
     ? acpSessRaw
         .map((raw) => {
           const normalized = normalizeAcpSessionSummary(raw, host);
-          if (
-            normalized &&
-            typeof raw === "object" &&
-            raw !== null &&
-            Array.isArray((raw as Record<string, unknown>).availableCommands)
-          ) {
-            const cmds = normalizeAcpAvailableCommands(
-              (raw as Record<string, unknown>).availableCommands,
-            );
-            if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
-            const prev = state.commandsBySessionKey[normalized.id];
-            if (
-              !prev ||
-              slashCommandsSignature(prev) !== slashCommandsSignature(cmds)
-            ) {
-              state.commandsBySessionKey[normalized.id] = cmds;
+          if (normalized && typeof raw === "object" && raw !== null) {
+            const rawRec = raw as Record<string, unknown>;
+            if (Array.isArray(rawRec.availableCommands)) {
+              const cmds = normalizeAcpAvailableCommands(
+                rawRec.availableCommands,
+              );
+              if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
+              const prev = state.commandsBySessionKey[normalized.id];
+              if (
+                !prev ||
+                slashCommandsSignature(prev) !== slashCommandsSignature(cmds)
+              ) {
+                state.commandsBySessionKey[normalized.id] = cmds;
+              }
+            }
+            const rawPending = Array.isArray(rawRec.pendingElicitations)
+              ? rawRec.pendingElicitations
+              : Array.isArray(rawRec.pendingQuestions)
+                ? rawRec.pendingQuestions
+                : null;
+            if (rawPending && !normalized.archived) {
+              const first =
+                rawPending.length > 0
+                  ? normalizeAcpPendingElicitation(rawPending[0], normalized.id)
+                  : null;
+              if (first) {
+                const prevQ = state.pendingQuestionsBySession[normalized.id];
+                if (JSON.stringify(prevQ ?? null) !== JSON.stringify(first)) {
+                  state.pendingQuestionsBySession[normalized.id] = first;
+                }
+              } else {
+                const prevQ = state.pendingQuestionsBySession[normalized.id];
+                if (
+                  prevQ &&
+                  (prevQ.source === "acp" ||
+                    prevQ.mode === "form" ||
+                    prevQ.mode === "url")
+                ) {
+                  delete state.pendingQuestionsBySession[normalized.id];
+                }
+              }
             }
           }
           return normalized;

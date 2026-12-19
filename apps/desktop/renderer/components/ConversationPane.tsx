@@ -94,6 +94,7 @@ import {
   SelectionPopover,
   type SelectionPopoverAction,
 } from "./SelectionPopover";
+import { SessionPlanStrip } from "./SessionPlanStrip";
 import { getSelectionRect } from "./selection-utils";
 import {
   createScrollFollowState,
@@ -2255,6 +2256,16 @@ export function ConversationPane({
             </div>
           </div>
         )}
+        {!isArchived && session.plan && session.plan.entries.length > 0 && (
+          <div className="composer-inner plan-strip-slot">
+            <SessionPlanStrip
+              sessionId={session.id}
+              plan={session.plan}
+              hostOffline={Boolean(hostOffline)}
+              hasBottomDock={Boolean(approval || question)}
+            />
+          </div>
+        )}
         {isArchived ? (
           <div className="composer-inner">
             <div
@@ -2331,6 +2342,16 @@ export function ConversationPane({
               onAnswerQuestion={onAnswerQuestion}
               onRespondApproval={(id, d, n) => bridge.respondApproval(id, d, n)}
               onRespondQuestion={(id, a) => bridge.respondQuestion(id, a)}
+              onRespondElicitation={
+                bridge.respondElicitation
+                  ? (id, r) => bridge.respondElicitation!(id, r)
+                  : undefined
+              }
+              onOpenExternalUrl={
+                bridge.openExternalUrl
+                  ? (url) => bridge.openExternalUrl!(url)
+                  : undefined
+              }
             />
           </div>
         ) : isSubagentReadOnly ? (
@@ -2437,6 +2458,12 @@ export function ConversationPane({
               void bridge.selectModel(session.hostId, p, m, eff, session.id)
             }
             onPermissionModeChange={handlePermissionModeChange}
+            onSetConfigOption={
+              bridge.setSessionConfigOption
+                ? (configId, value) =>
+                    bridge.setSessionConfigOption!(session.id, configId, value)
+                : undefined
+            }
             gitStatus={sessionGitStatus}
           />
         )}

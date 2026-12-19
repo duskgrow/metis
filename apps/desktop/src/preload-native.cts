@@ -63,6 +63,8 @@ const CHANNELS: MetisIpcChannels = {
     runtimeQuotas: "metis:runtime:quotas",
     runtimeQuotaRefresh: "metis:runtime:quotaRefresh",
     runtimeSessionEvents: "metis:runtime:sessionEvents",
+    runtimeSessionConfig: "metis:runtime:sessionConfig",
+    runtimeSessionQuestion: "metis:runtime:sessionQuestion",
 
     chatHistory: "metis:chat:history",
     chatSend: "metis:chat:send",
@@ -100,6 +102,7 @@ const CHANNELS: MetisIpcChannels = {
     acpSessionConfig: "metis:acp:sessionConfig",
     acpSessionCancel: "metis:acp:sessionCancel",
     acpSessionPermission: "metis:acp:sessionPermission",
+    acpSessionElicitation: "metis:acp:sessionElicitation",
     acpSessionClose: "metis:acp:sessionClose",
     acpSessionArchive: "metis:acp:sessionArchive",
     acpSessionRestore: "metis:acp:sessionRestore",
@@ -126,6 +129,7 @@ const CHANNELS: MetisIpcChannels = {
 
     viewGetZoom: "metis:view:getZoom",
     viewSetZoom: "metis:view:setZoom",
+    viewOpenExternal: "metis:view:openExternal",
     hostsHide: "metis:hosts:hide",
     hostsUnhide: "metis:hosts:unhide",
     hostsRemove: "metis:hosts:remove",
@@ -235,6 +239,8 @@ const api: MetisDesktopBridge = {
         quotas: (req) => call(CHANNELS.runtimeQuotas, req),
         quotaRefresh: (req) => call(CHANNELS.runtimeQuotaRefresh, req),
         sessionEvents: (req) => call(CHANNELS.runtimeSessionEvents, req),
+        sessionConfig: (req) => call(CHANNELS.runtimeSessionConfig, req),
+        sessionQuestion: (req) => call(CHANNELS.runtimeSessionQuestion, req),
     },
     chat: {
         history: (req) => call(CHANNELS.chatHistory, req),
@@ -280,6 +286,7 @@ const api: MetisDesktopBridge = {
         sessionConfig: (req) => call(CHANNELS.acpSessionConfig, req),
         sessionCancel: (req) => call(CHANNELS.acpSessionCancel, req),
         sessionPermission: (req) => call(CHANNELS.acpSessionPermission, req),
+        sessionElicitation: (req) => call(CHANNELS.acpSessionElicitation, req),
         sessionClose: (req) => call(CHANNELS.acpSessionClose, req),
         sessionArchive: (req) => call(CHANNELS.acpSessionArchive, req),
         sessionRestore: (req) => call(CHANNELS.acpSessionRestore, req),
@@ -304,6 +311,7 @@ const api: MetisDesktopBridge = {
     view: {
         getZoom: () => call(CHANNELS.viewGetZoom),
         setZoom: (req) => call(CHANNELS.viewSetZoom, req),
+        openExternal: (req) => call(CHANNELS.viewOpenExternal, req),
     },
     hosts: {
         hide: (req) => call(CHANNELS.hostsHide, req),

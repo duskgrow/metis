@@ -1,4 +1,7 @@
-import { parseSlashCommandLine } from "@metis/protocol/runtime";
+import {
+  parseSlashCommandLine,
+  sanitizeExternalElicitationUrl,
+} from "@metis/protocol/runtime";
 import { clearSessionUnreadOnSelect } from "./dsh-normalizers";
 import { validateWorktreeBranchName } from "./electron-actions";
 import { isAcpSessionId } from "./electron-acp";
@@ -1247,6 +1250,39 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
     async answerQuestion(id, answer) {
       return await bridge.respondQuestion(id, answer);
     },
+    async respondElicitation(itemId, reply) {
+      const q = Object.values(state.pendingQuestionsBySession).find(
+        (item) => item.id === itemId,
+      );
+      if (!q) return false;
+      delete state.pendingQuestionsBySession[q.sessionId];
+      const target = state.sessions.find((s) => s.id === q.sessionId);
+      if (target)
+        target.status = state.pendingApprovalsBySession[q.sessionId]
+          ? "approval"
+          : "idle";
+      const label =
+        reply.action === "accept"
+          ? "已提交"
+          : reply.action === "decline"
+            ? "已拒绝"
+            : "已取消";
+      appendReceiptMessage(
+        state,
+        q.sessionId,
+        nextId("m-q"),
+        `审计回执：${label}交互请求「${q.title ?? q.prompt}」。`,
+        {
+          kind: "question",
+          decision: reply.action,
+          detail: q.prompt,
+          hostLabel: target?.hostName ?? "local-mac",
+          cwd: target?.cwd,
+        },
+      );
+      emit();
+      return true;
+    },
     async respondQuestion(itemId, answer) {
       const q = Object.values(state.pendingQuestionsBySession).find(
         (item) => item.id === itemId,
@@ -1273,6 +1309,30 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       );
       emit();
       return true;
+    },
+    async setSessionConfigOption(sessionId, configId, value) {
+      const target =
+        state.draftSession?.id === sessionId
+          ? state.draftSession
+          : state.sessions.find((s) => s.id === sessionId);
+      if (!target) return { ok: false, error: "未找到对应会话" };
+      if (target.configOptions) {
+        target.configOptions = target.configOptions.map((opt) =>
+          opt.id === configId ? { ...opt, currentValue: value } : opt,
+        );
+        emit();
+      }
+      return { ok: true };
+    },
+    async openExternalUrl(url) {
+      const check = sanitizeExternalElicitationUrl(url);
+      if (!check.safe || !check.url) {
+        return { ok: false, error: check.reason ?? "不安全的外部链接" };
+      }
+      if (typeof window !== "undefined" && typeof window.open === "function") {
+        window.open(check.url, "_blank", "noopener,noreferrer");
+      }
+      return { ok: true };
     },
     exportMarkdown(sessionId) {
       return formatSessionMarkdown(state, sessionId);

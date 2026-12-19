@@ -5,6 +5,7 @@ import {
 import type { MetisNodeHandle } from "@metis/dsh-adapter";
 import {
   parseHostPermissionMode,
+  parseMetisElicitationAction,
   parseQuotaErrorCode,
   parseQuotaMeterStatus,
   parseQuotaPoolState,
@@ -564,8 +565,9 @@ async function dispatchAcp(
     }
     case "acp:sessionConfig": {
       const configId = strTrim(p, "configId");
-      const value = strTrim(p, "value");
-      if (!sessionId || !configId || !value)
+      const value =
+        typeof p.value === "boolean" ? p.value : strTrim(p, "value");
+      if (!sessionId || !configId || value === undefined)
         return invalid("missing_config_fields");
       try {
         return ok(
@@ -608,6 +610,31 @@ async function dispatchAcp(
           ),
         ),
       );
+    }
+    case "acp:sessionElicitation": {
+      const requestId = strTrim(p, "requestId");
+      const action = parseMetisElicitationAction(p.action);
+      if (!sessionId || !requestId || !action) {
+        return invalid("missing_elicitation_fields");
+      }
+      const content = isRecord(p.content) ? p.content : undefined;
+      try {
+        return ok(
+          await handle.fetchJson(
+            "/api/metis/acp/sessions/elicitation",
+            jsonPostInit(
+              compactObj({
+                sessionId,
+                requestId,
+                action,
+                content,
+              }),
+            ),
+          ),
+        );
+      } catch (error) {
+        return toAcpHttpError(error);
+      }
     }
     case "acp:sessionClose": {
       if (!sessionId) return invalid("missing_session_id");
@@ -1517,6 +1544,101 @@ export async function dispatchNodeRpc(
             }),
           );
         } catch (error) {
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:sessionConfig": {
+        if (!sessionId) return invalid("missing_session_id");
+        const provider = strTrim(p, "provider");
+        const model = strTrim(p, "model");
+        const reasoningEffort = strTrim(p, "reasoningEffort");
+        const configId = strTrim(p, "configId");
+        const value =
+          typeof p.value === "boolean" ? p.value : strTrim(p, "value");
+        const hasGenericConfig = Boolean(configId && value !== undefined);
+        const hasModelConfig = Boolean(model || reasoningEffort);
+        if (!hasGenericConfig && !hasModelConfig) {
+          return invalid("missing_config_fields");
+        }
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.setSessionConfig({
+              sessionId,
+              ...(provider ? { provider } : {}),
+              ...(model ? { model } : {}),
+              ...(reasoningEffort ? { reasoningEffort } : {}),
+              ...(configId ? { configId } : {}),
+              ...(value !== undefined ? { value } : {}),
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            if (hasGenericConfig) {
+              return (
+                (await dispatchAcp(
+                  handle,
+                  "acp:sessionConfig",
+                  { sessionId, configId, value },
+                  sessionId,
+                )) ?? toAcpHttpError(error)
+              );
+            }
+            if (sessionId.startsWith("acp-") && model) {
+              return await selectAcpModelLegacy(
+                handle,
+                sessionId,
+                model,
+                reasoningEffort,
+              );
+            }
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:sessionQuestion": {
+        const requestId = strTrim(p, "requestId");
+        if (!sessionId || !requestId) {
+          return invalid("missing_question_fields");
+        }
+        const action =
+          p.action !== undefined
+            ? parseMetisElicitationAction(p.action)
+            : undefined;
+        if (p.action !== undefined && !action) {
+          return invalid("invalid_elicitation_action");
+        }
+        const content = isRecord(p.content) ? p.content : undefined;
+        const answers = isRecord(p.answers) ? p.answers : undefined;
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.replyQuestion({
+              sessionId,
+              requestId,
+              ...(action ? { action } : {}),
+              ...(content ? { content } : {}),
+              ...(answers ? { answers } : {}),
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            const fallbackAction = action ?? "accept";
+            const fallbackContent = content ?? answers;
+            return (
+              (await dispatchAcp(
+                handle,
+                "acp:sessionElicitation",
+                compactObj({
+                  sessionId,
+                  requestId,
+                  action: fallbackAction,
+                  content: fallbackContent,
+                }),
+                sessionId,
+              )) ?? toAcpHttpError(error)
+            );
+          }
           return toAcpHttpError(error);
         }
       }

@@ -1,11 +1,23 @@
 import {
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
+  parseHostSessionConfigOptionType,
   parseHostSessionState,
+  parseMetisElicitationAction,
+  parseMetisPlanEntryPriority,
+  parseMetisPlanEntryStatus,
+  parseMetisQuestionMode,
+  sanitizeExternalElicitationUrl,
+  type HostElicitationFieldSchema,
+  type HostElicitationFormSchema,
   type HostPermissionMode,
+  type HostSessionConfigChoice,
+  type HostSessionConfigOption,
   type HostSessionState,
   type MetisMessageAttachment,
   type MetisPermissionRequestOption,
+  type MetisPlanEntry,
+  type MetisPlanSnapshot,
   type MetisSessionEvent,
   type MetisSessionEventBase,
   type SlashCommandDescriptor,
@@ -143,6 +155,7 @@ export function mapAcpTrackedStateToHostState(
     case 'waiting_permission':
     case 'approval':
       return 'approval'
+    case 'waiting_elicitation':
     case 'question':
       return 'question'
     case 'archived':
@@ -241,6 +254,192 @@ function normalizePermissionOptions(raw: unknown): MetisPermissionRequestOption[
     })
   }
   return options.length > 0 ? options : undefined
+}
+
+export function toHostSessionConfigOptions(rawOptions: unknown): HostSessionConfigOption[] {
+  if (!Array.isArray(rawOptions)) return []
+  const seen = new Set<string>()
+  const out: HostSessionConfigOption[] = []
+
+  for (const item of rawOptions) {
+    if (!isRecord(item)) continue
+    const id = optStr(item.id)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+
+    const name = optStr(item.name) ?? id
+    const description = optStr(item.description)
+    const category = optStr(item.category)
+    const parsedType = parseHostSessionConfigOptionType(item.type)
+    const inferredType =
+      parsedType ??
+      (typeof item.currentValue === 'boolean' || typeof item.defaultValue === 'boolean'
+        ? 'boolean'
+        : 'select')
+
+    if (inferredType === 'boolean') {
+      const defaultValue = typeof item.defaultValue === 'boolean' ? item.defaultValue : undefined
+      const currentValue =
+        typeof item.currentValue === 'boolean'
+          ? item.currentValue
+          : typeof item.value === 'boolean'
+            ? item.value
+            : (defaultValue ?? false)
+      out.push({
+        id,
+        name,
+        ...(description ? { description } : {}),
+        ...(category ? { category } : {}),
+        type: 'boolean',
+        currentValue,
+        ...(defaultValue !== undefined ? { defaultValue } : {}),
+      })
+      continue
+    }
+
+    const choices: HostSessionConfigChoice[] = []
+    if (Array.isArray(item.options)) {
+      const seenValues = new Set<string>()
+      for (const rawChoice of item.options) {
+        if (!isRecord(rawChoice)) continue
+        const value = optStr(rawChoice.value) ?? optStr(rawChoice.id)
+        if (!value || seenValues.has(value)) continue
+        seenValues.add(value)
+        const choiceName = optStr(rawChoice.name) ?? optStr(rawChoice.label) ?? value
+        const choiceDesc = optStr(rawChoice.description)
+        const choiceGroup = optStr(rawChoice.group)
+        choices.push({
+          value,
+          name: choiceName,
+          ...(choiceDesc ? { description: choiceDesc } : {}),
+          ...(choiceGroup ? { group: choiceGroup } : {}),
+        })
+      }
+    }
+
+    const defaultValue = optStr(item.defaultValue)
+    const currentValue =
+      optStr(item.currentValue) ?? optStr(item.value) ?? defaultValue ?? choices[0]?.value ?? ''
+
+    out.push({
+      id,
+      name,
+      ...(description ? { description } : {}),
+      ...(category ? { category } : {}),
+      type: 'select',
+      currentValue,
+      ...(defaultValue !== undefined ? { defaultValue } : {}),
+      ...(choices.length > 0 ? { options: choices } : {}),
+    })
+  }
+
+  return out
+}
+
+function normalizePlanEntries(rawEntries: unknown): MetisPlanEntry[] {
+  if (!Array.isArray(rawEntries)) return []
+  const out: MetisPlanEntry[] = []
+  for (const item of rawEntries) {
+    if (!isRecord(item)) continue
+    const content = optStr(item.content) ?? optStr(item.title) ?? optStr(item.text)
+    if (!content) continue
+    const id = optStr(item.id)
+    const status = parseMetisPlanEntryStatus(item.status) ?? 'pending'
+    const priority = parseMetisPlanEntryPriority(item.priority)
+    out.push({
+      ...(id ? { id } : {}),
+      content,
+      ...(priority ? { priority } : {}),
+      status,
+    })
+  }
+  return out
+}
+
+function normalizeElicitationFieldSchema(raw: unknown): HostElicitationFieldSchema | undefined {
+  if (!isRecord(raw)) return undefined
+  const rawType = optStr(raw.type)?.toLowerCase()
+  const type: HostElicitationFieldSchema['type'] =
+    rawType === 'string' ||
+    rawType === 'number' ||
+    rawType === 'integer' ||
+    rawType === 'boolean' ||
+    rawType === 'array'
+      ? rawType
+      : 'string'
+  const title = optStr(raw.title)
+  const description = optStr(raw.description)
+  const format = optStr(raw.format)
+  const enumVals = Array.isArray(raw.enum)
+    ? raw.enum.filter((v): v is string => typeof v === 'string')
+    : undefined
+  const enumNames = Array.isArray(raw.enumNames)
+    ? raw.enumNames.filter((v): v is string => typeof v === 'string')
+    : undefined
+  const minLength = finiteNumber(raw.minLength)
+  const maxLength = finiteNumber(raw.maxLength)
+  const minimum = finiteNumber(raw.minimum)
+  const maximum = finiteNumber(raw.maximum)
+  let defaultVal: HostElicitationFieldSchema['default']
+  if (
+    typeof raw.default === 'string' ||
+    typeof raw.default === 'number' ||
+    typeof raw.default === 'boolean'
+  ) {
+    defaultVal = raw.default
+  } else if (Array.isArray(raw.default)) {
+    const arr = raw.default.filter((v): v is string => typeof v === 'string')
+    defaultVal = arr
+  }
+  let items: HostElicitationFieldSchema['items']
+  if (isRecord(raw.items)) {
+    const itemEnum = Array.isArray(raw.items.enum)
+      ? raw.items.enum.filter((v): v is string => typeof v === 'string')
+      : undefined
+    const itemEnumNames = Array.isArray(raw.items.enumNames)
+      ? raw.items.enumNames.filter((v): v is string => typeof v === 'string')
+      : undefined
+    items = {
+      ...(raw.items.type === 'string' ? { type: 'string' as const } : {}),
+      ...(itemEnum && itemEnum.length > 0 ? { enum: itemEnum } : {}),
+      ...(itemEnumNames && itemEnumNames.length > 0 ? { enumNames: itemEnumNames } : {}),
+    }
+  }
+  return {
+    type,
+    ...(title ? { title } : {}),
+    ...(description ? { description } : {}),
+    ...(format ? { format } : {}),
+    ...(enumVals && enumVals.length > 0 ? { enum: enumVals } : {}),
+    ...(enumNames && enumNames.length > 0 ? { enumNames } : {}),
+    ...(minLength !== undefined ? { minLength } : {}),
+    ...(maxLength !== undefined ? { maxLength } : {}),
+    ...(minimum !== undefined ? { minimum } : {}),
+    ...(maximum !== undefined ? { maximum } : {}),
+    ...(defaultVal !== undefined ? { default: defaultVal } : {}),
+    ...(items ? { items } : {}),
+  }
+}
+
+function normalizeElicitationFormSchema(raw: unknown): HostElicitationFormSchema | undefined {
+  if (!isRecord(raw) || !isRecord(raw.properties)) return undefined
+  const properties: Record<string, HostElicitationFieldSchema> = {}
+  for (const [key, value] of Object.entries(raw.properties)) {
+    const field = normalizeElicitationFieldSchema(value)
+    if (field) properties[key] = field
+  }
+  const title = optStr(raw.title)
+  const description = optStr(raw.description)
+  const required = Array.isArray(raw.required)
+    ? raw.required.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    : undefined
+  return {
+    type: 'object',
+    ...(title ? { title } : {}),
+    ...(description ? { description } : {}),
+    properties,
+    ...(required && required.length > 0 ? { required } : {}),
+  }
 }
 
 function extractConfigChangesFromOptions(rawOptions: unknown): {
@@ -487,7 +686,9 @@ export function normalizeAcpEventsToMetis(
 
       case 'config_options':
       case 'config_update': {
-        const fromOptions = extractConfigChangesFromOptions(ev.options ?? ev.configOptions)
+        const rawOptions = ev.options ?? ev.configOptions
+        const fromOptions = extractConfigChangesFromOptions(rawOptions)
+        const configOptions = toHostSessionConfigOptions(rawOptions)
         const model = optStr(ev.model) ?? fromOptions.model
         const effort = optStr(ev.effort) ?? optStr(ev.reasoningEffort) ?? optStr(ev.thoughtLevel) ?? fromOptions.effort
         const permissionMode =
@@ -498,6 +699,109 @@ export function normalizeAcpEventsToMetis(
           ...(permissionMode ? { permissionMode } : {}),
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
+          ...(configOptions.length > 0 ? { configOptions } : {}),
+        })
+        break
+      }
+
+      case 'plan':
+      case 'plan_update': {
+        const removed = ev.removed === true
+        const rawPlan = isRecord(ev.plan) ? ev.plan : undefined
+        const rawEntries = Array.isArray(ev.entries)
+          ? ev.entries
+          : rawPlan && Array.isArray(rawPlan.entries)
+            ? rawPlan.entries
+            : []
+        const entries = removed ? [] : normalizePlanEntries(rawEntries)
+        const planId = optStr(ev.planId) ?? (rawPlan ? optStr(rawPlan.planId) : undefined)
+        const title = optStr(ev.title) ?? (rawPlan ? optStr(rawPlan.title) : undefined)
+        const updatedAtMs =
+          (rawPlan ? finiteNumber(rawPlan.updatedAtMs) : undefined) ?? timestampMs
+        const plan: MetisPlanSnapshot | null = removed
+          ? null
+          : {
+              ...(planId ? { planId } : {}),
+              ...(title ? { title } : {}),
+              entries,
+              updatedAtMs,
+            }
+        pushEvent({
+          ...base,
+          kind: 'plan_update',
+          plan,
+          entries,
+          ...(planId ? { planId } : {}),
+          ...(removed ? { removed: true } : {}),
+        })
+        break
+      }
+
+      case 'question_request': {
+        const requestId = optStr(ev.requestId) ?? optStr(ev.elicitationId) ?? `question-${seq}`
+        const mode = parseMetisQuestionMode(ev.mode) ?? 'form'
+        const title = optStr(ev.title)
+        const message = typeof ev.message === 'string' ? ev.message : undefined
+        const prompt = typeof ev.prompt === 'string' ? ev.prompt : message
+        let safeUrl: string | undefined
+        if (typeof ev.url === 'string' && ev.url.trim().length > 0) {
+          const check = sanitizeExternalElicitationUrl(ev.url)
+          if (check.safe && check.url) {
+            safeUrl = check.url
+          }
+        }
+        const schema = normalizeElicitationFormSchema(ev.schema)
+        const awaitingExternal =
+          typeof ev.awaitingExternal === 'boolean' ? ev.awaitingExternal : undefined
+        const source = ev.source === 'dsh' || ev.source === 'acp' ? ev.source : 'acp'
+        pushEvent({
+          ...base,
+          kind: 'question_request',
+          requestId,
+          mode,
+          ...(title ? { title } : {}),
+          ...(message !== undefined ? { message } : {}),
+          ...(prompt !== undefined ? { prompt } : {}),
+          ...(safeUrl ? { url: safeUrl } : {}),
+          ...(schema ? { schema } : {}),
+          ...(awaitingExternal !== undefined ? { awaitingExternal } : {}),
+          source,
+        })
+        break
+      }
+
+      case 'question_resolved': {
+        const requestId = optStr(ev.requestId) ?? optStr(ev.elicitationId) ?? `question-${seq}`
+        const action = parseMetisElicitationAction(ev.action)
+        const rawStatus = optStr(ev.status)?.toLowerCase()
+        const status =
+          rawStatus === 'resolved' ||
+          rawStatus === 'cancelled' ||
+          rawStatus === 'declined' ||
+          rawStatus === 'completed'
+            ? rawStatus
+            : undefined
+        const content = isRecord(ev.content) ? ev.content : undefined
+        const note = typeof ev.note === 'string' ? ev.note : undefined
+        pushEvent({
+          ...base,
+          kind: 'question_resolved',
+          requestId,
+          ...(action ? { action } : {}),
+          ...(status ? { status } : {}),
+          ...(content ? { content } : {}),
+          ...(note !== undefined ? { note } : {}),
+        })
+        break
+      }
+
+      case 'elicitation_complete': {
+        const requestId = optStr(ev.elicitationId) ?? optStr(ev.requestId) ?? `question-${seq}`
+        pushEvent({
+          ...base,
+          kind: 'question_resolved',
+          requestId,
+          status: 'completed',
         })
         break
       }
@@ -521,6 +825,7 @@ export function normalizeAcpEventsToMetis(
         const model = optStr(ev.model)
         const effort = optStr(ev.effort) ?? optStr(ev.reasoningEffort) ?? optStr(ev.thoughtLevel)
         const title = optStr(ev.title)
+        const configOptions = toHostSessionConfigOptions(ev.configOptions)
         pushEvent({
           ...base,
           kind: 'state_change',
@@ -529,6 +834,7 @@ export function normalizeAcpEventsToMetis(
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
           ...(title ? { title } : {}),
+          ...(configOptions.length > 0 ? { configOptions } : {}),
         })
         break
       }

@@ -120,6 +120,7 @@ export interface LaunchNativeWindowDeps {
     readonly title?: string;
   }) => Promise<string | null>;
   readonly openLocalPath?: (localPath: string) => Promise<string | void>;
+  readonly openExternalUrl?: (url: string) => Promise<void>;
   readonly currentDir: string;
   readonly configStore: DesktopConfigStore;
   readonly getSnapshot: () => DesktopSnapshot;
@@ -335,6 +336,10 @@ export async function launchNativeDesktopWindow(
       ? (localPath: string): Promise<string> => deps.shell.openPath!(localPath)
       : undefined);
 
+  const openExternalUrl =
+    deps.openExternalUrl ??
+    ((url: string): Promise<void> => deps.shell.openExternal(url));
+
   nativeIpc = registerNativeIpc({
     ipcMain: deps.ipcMain,
     configStore: deps.configStore,
@@ -346,6 +351,7 @@ export async function launchNativeDesktopWindow(
     nodeRpc: activeNodeRpc,
     pickLocalDirectory,
     openLocalPath,
+    openExternalUrl,
     applyTheme,
     getZoomFactor: () =>
       clampZoomFactor(

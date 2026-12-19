@@ -71,7 +71,7 @@ interface BridgeContextValue {
   setTheme: (next: ThemeMode) => void
 }
 
-const MetisBridgeContext = createContext<BridgeContextValue | null>(null)
+export const MetisBridgeContext = createContext<BridgeContextValue | null>(null)
 
 export function MetisBridgeProvider({ children }: { children: ReactNode }) {
   const { fixture, initialTheme, hasExplicitTheme } = useMemo(() => readQueryConfig(), [])

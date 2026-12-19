@@ -19,17 +19,18 @@
 ### 1. 共享协议层（`packages/protocol/src/runtime.ts`）
 
 - 在 `packages/protocol/src/runtime.ts` 定义零 Node.js 依赖的运行时契约，并通过子路径 `@metis/protocol/runtime` 导出，供服务端、Electron 主进程、浏览器渲染层、TUI 与 Mobile 同构复用。
-- **13 条统一路由 SSOT (`METIS_RUNTIME_ROUTES`)**：
+- **14 条统一路由 SSOT (`METIS_RUNTIME_ROUTES`)**：
   - 引擎、配额与命令：`GET /api/metis/runtime/engines`、`GET/POST /api/metis/runtime/quotas`（`GET` 严格只读缓存不阻塞，`POST` 冷却保护刷新，响应带 `Cache-Control: no-store`）、`GET /api/metis/commands`、`POST /api/metis/commands/execute`；
-  - 会话生命周期与控制：`GET/POST /api/metis/sessions`、`POST /api/metis/sessions/prompt`、`POST /api/metis/sessions/cancel`、`POST /api/metis/sessions/config`、`POST /api/metis/sessions/permission-mode`、`POST /api/metis/sessions/archive`、`POST /api/metis/sessions/restore`、`POST /api/metis/sessions/delete`；
-  - 统一事件流：`GET /api/metis/sessions/events`（支持 `sinceSeq` / `limit` 增量游标查询与 `lastSeq` / `hasMore` / `truncated` 信号）。
-- **核心领域类型 SSOT**：统一定义权限模式 `HOST_PERMISSION_MODES`（`plan` / `default` / `auto-edit` / `full-access`）、引擎协议标识 `HOST_ENGINE_PROTOCOLS`（`dsh` / `acp` / `rpc`）、能力声明 `HostRuntimeCapabilities`（含 `imageInput` / `fileUpload` 多模态能力标志）、多模态附件契约（`MetisPromptAttachment` / `MetisMessageAttachment`）、Provider 中立配额契约（`ProviderQuotaSnapshot`、`QuotaPool`、`QuotaMeter`、`HostQuotasResponse`、`HostQuotaRefreshRequest`）、会话摘要 `HostSessionSummary`、斜杠命令描述符与执行结果（`SlashCommandDescriptor`、`SlashCommandExecuteResult`、`parseSlashCommandLine`）。
-- **14 类引擎无关统一事件信封 (`MetisSessionEvent`)**：统一覆盖 `user_message`、`assistant_delta`、`assistant_message`、`thinking_delta`、`tool_call`、`permission_request`、`permission_resolved`、`command_receipt`、`available_commands`、`state_change`、`usage`、`turn_complete`、`system_notice` 与 `quota_update`，所有事件均携带单调递增 `seq`、`sessionId`、`protocol` 与 `timestampMs`。
+  - 会话生命周期与控制：`GET/POST /api/metis/sessions`、`POST /api/metis/sessions/prompt`、`POST /api/metis/sessions/cancel`、`POST /api/metis/sessions/config`（支持 `model` / `reasoningEffort` 以及泛型 `select` / `boolean` 配置项）、`POST /api/metis/sessions/permission-mode`、`POST /api/metis/sessions/question`（统一问答与 ACP `elicitation` 回复，含 `accept` / `decline` / `cancel` 与密码字段脱敏落盘）、`POST /api/metis/sessions/archive`、`POST /api/metis/sessions/restore`、`POST /api/metis/sessions/delete`；
+  - 统一事件流：`GET /api/metis/sessions/events`（支持 `sinceSeq` / `limit` 增量游标查询与 `lastSeq` / `hasMore` / `truncated` 信号，并附带最新 `plan`、`configOptions` 与 `pendingQuestions` 快照）。
+- **核心领域类型 SSOT**：统一定义权限模式 `HOST_PERMISSION_MODES`（`plan` / `default` / `auto-edit` / `full-access`）、引擎协议标识 `HOST_ENGINE_PROTOCOLS`（`dsh` / `acp` / `rpc`）、能力声明 `HostRuntimeCapabilities`（含 `imageInput` / `fileUpload` 多模态能力标志）、多模态附件契约（`MetisPromptAttachment` / `MetisMessageAttachment`）、Provider 中立配额契约（`ProviderQuotaSnapshot`、`QuotaPool`、`QuotaMeter`、`HostQuotasResponse`、`HostQuotaRefreshRequest`）、会话配置项与计划/问答契约（`HostSessionConfigOption`、`MetisPlanSnapshot`、`HostPendingQuestion`、`sanitizeExternalElicitationUrl`）、会话摘要 `HostSessionSummary`、斜杠命令描述符与执行结果（`SlashCommandDescriptor`、`SlashCommandExecuteResult`、`parseSlashCommandLine`）。
+- **17 类引擎无关统一事件信封 (`MetisSessionEvent`)**：统一覆盖 `user_message`、`assistant_delta`、`assistant_message`、`thinking_delta`、`tool_call`、`permission_request`、`permission_resolved`、`question_request`、`question_resolved`、`command_receipt`、`available_commands`、`state_change`、`usage`、`turn_complete`、`system_notice`、`quota_update` 与 `plan_update`，所有事件均携带单调递增 `seq`、`sessionId`、`protocol` 与 `timestampMs`。
 
 ### 2. 跨端客户端核心（`packages/client-core`）
 
-- **`runtime-client.ts` (`createMetisRuntimeClient`)**：无 UI 框架依赖的统一客户端，面向任意注入的 `RuntimeJsonTransport` 封装 13 条路由的参数校验、错误检测与响应归一化（含 `getQuotas` / `refreshQuotas`）。
+- **`runtime-client.ts` (`createMetisRuntimeClient`)**：无 UI 框架依赖的统一客户端，面向任意注入的 `RuntimeJsonTransport` 封装 14 条路由的参数校验、错误检测与响应归一化（含 `getQuotas` / `refreshQuotas`、`setSessionConfig` 与 `replyQuestion`）。
 - **`quota-selectors.ts` (`@metis/client-core/quota-selectors`)**：无 UI 框架依赖的配额模型匹配与分级选择器（精确模型名 → 模型家族 → 最紧张池 → 首池兜底），供 Desktop、TUI 与 Mobile 同构复用。
+- **`config-options.ts` (`@metis/client-core/config-options`)**：无 UI 框架依赖的浏览器安全子路径，统一将 `HostSessionConfigOption[]` 切分为标准工具栏项（`mode` / `model` / `effort`）与扩展项（`extra`），并计算偏离默认值的计数供各端展示徽标与重置。
 - **`runtime-event-feed.ts` (`createSessionEventFeed` & `reduceMetisSessionEvents`)**：
   - `createSessionEventFeed` 封装游标推进、同批复合去重、截断重置（`truncated: true`）、并发 `pollOnce()` 合并、可注入定时器、`onError` 非中断回调，以及 `stop()` / `resetCursor()` 代际失效保护（确保停止后在途请求不会再触发回调或污染游标）；
   - `reduceMetisSessionEvents` 提供纯不可变状态归约器，将 `MetisSessionEvent` 序列直接折叠为 `MetisSessionSnapshot`，供 TUI、Mobile 与无头测试直接消费；Desktop 渲染层通过 `apps/desktop/renderer/bridge/runtime-events.ts` 将同一事件信封按 `seq` 幂等合并至 `DesktopSnapshot`。
