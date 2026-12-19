@@ -1,6 +1,10 @@
 import type {
   AcpAgentCapabilities,
+  AcpAuthAccount,
   AcpAuthMethod,
+  AcpAuthState,
+  AcpAuthStatusResult,
+  AcpAuthenticateResult,
   AcpCompactionStatus,
   AcpConfigOption,
   AcpConfigOptionChoice,
@@ -8,17 +12,20 @@ import type {
   AcpElicitationFieldSchema,
   AcpElicitationFormSchema,
   AcpElicitationRequest,
+  AcpForkSessionResult,
   AcpNoticeSeverity,
   AcpPlanEntry,
   AcpPlanEntryPriority,
   AcpPlanEntryStatus,
   AcpProtocolVersion,
+  AcpRewindSessionResult,
   AcpSessionModeChoice,
   AcpSessionModesSnapshot,
   AcpSessionOptionsResult,
   AcpSessionState,
   AcpSlashCommand,
   AcpSubagentState,
+  AcpTerminalAuthLaunchSpec,
   AcpTierInfo,
   AcpToolCallSnapshot,
   AcpUsageSnapshot,
@@ -199,6 +206,260 @@ export function normalizeAuthMethods(raw: unknown): AcpAuthMethod[] {
   return out
 }
 
+const VALID_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+const BLOCKED_TERMINAL_AUTH_ENV_KEYS = new Set([
+  'PATH',
+  'PATHEXT',
+  'COMSPEC',
+  'SYSTEMROOT',
+  'SHELL',
+  'ZDOTDIR',
+  'NODE_OPTIONS',
+  'NODE_PATH',
+  'ELECTRON_RUN_AS_NODE',
+  'BASH_ENV',
+  'ENV',
+  'IFS',
+  'CDPATH',
+  'PROMPT_COMMAND',
+  'FPATH',
+  'PYTHONPATH',
+  'PYTHONSTARTUP',
+  'RUBYOPT',
+  'PERL5OPT',
+  'GIT_SSH_COMMAND',
+  'GIT_EXEC_PATH',
+])
+
+function isBlockedTerminalAuthEnvKey(key: string): boolean {
+  const upper = key.toUpperCase()
+  if (upper.startsWith('LD_') || upper.startsWith('DYLD_')) return true
+  return BLOCKED_TERMINAL_AUTH_ENV_KEYS.has(upper)
+}
+
+function normalizeAuthState(
+  rawState: unknown,
+  hints: { readonly authenticated?: boolean; readonly required?: boolean; readonly hasAccounts: boolean },
+): AcpAuthState {
+  const s = str(rawState)?.toLowerCase()
+  if (s) {
+    switch (s) {
+      case 'authenticated':
+      case 'logged_in':
+      case 'logged-in':
+      case 'signed_in':
+      case 'signed-in':
+      case 'active':
+      case 'ok':
+      case 'valid':
+        return 'authenticated'
+      case 'unauthenticated':
+      case 'logged_out':
+      case 'logged-out':
+      case 'signed_out':
+      case 'signed-out':
+      case 'auth_required':
+      case 'login_required':
+      case 'expired':
+      case 'invalid':
+        return 'unauthenticated'
+      case 'not_required':
+      case 'not-required':
+      case 'none':
+      case 'disabled':
+      case 'anonymous':
+        return 'not_required'
+      case 'unknown':
+        return 'unknown'
+      case 'other':
+      default:
+        return 'other'
+    }
+  }
+  if (hints.authenticated === true) return 'authenticated'
+  if (hints.authenticated === false) return 'unauthenticated'
+  if (hints.required === false) return 'not_required'
+  if (hints.hasAccounts) return 'authenticated'
+  return 'unknown'
+}
+
+function normalizeAuthAccount(raw: unknown): AcpAuthAccount | undefined {
+  if (!isRec(raw)) return undefined
+  const id = str(raw.id) ?? str(raw.accountId) ?? str(raw.account_id) ?? str(raw.sub)
+  const email = str(raw.email) ?? str(raw.mail)
+  const label =
+    str(raw.label) ??
+    str(raw.displayName) ??
+    str(raw.display_name) ??
+    str(raw.name) ??
+    email ??
+    id
+  if (!label) return undefined
+  const tierObj = isRec(raw.tier) ? raw.tier : undefined
+  const plan =
+    str(raw.plan) ??
+    str(raw.tier) ??
+    str(raw.subscription) ??
+    (tierObj ? str(tierObj.name) ?? str(tierObj.id) : undefined)
+  const active =
+    typeof raw.active === 'boolean'
+      ? raw.active
+      : typeof raw.isActive === 'boolean'
+        ? raw.isActive
+        : typeof raw.selected === 'boolean'
+          ? raw.selected
+          : undefined
+  return {
+    ...(id ? { id } : {}),
+    label,
+    ...(email ? { email } : {}),
+    ...(plan ? { plan } : {}),
+    ...(active !== undefined ? { active } : {}),
+  }
+}
+
+export function normalizeAuthStatusResult(raw: unknown, nowMs: number): AcpAuthStatusResult {
+  const rec = isRec(raw) ? raw : {}
+  const accounts: AcpAuthAccount[] = []
+  if (Array.isArray(rec.accounts)) {
+    for (const item of rec.accounts) {
+      const normalized = normalizeAuthAccount(item)
+      if (normalized) accounts.push(normalized)
+    }
+  } else if (isRec(rec.account)) {
+    const normalized = normalizeAuthAccount(rec.account)
+    if (normalized) accounts.push(normalized)
+  } else if (isRec(rec.user)) {
+    const normalized = normalizeAuthAccount(rec.user)
+    if (normalized) accounts.push(normalized)
+  }
+
+  const rawMethods = Array.isArray(rec.authMethods)
+    ? rec.authMethods
+    : Array.isArray(rec.auth_methods)
+      ? rec.auth_methods
+      : undefined
+  const authMethods = rawMethods ? normalizeAuthMethods(rawMethods) : undefined
+
+  const state = normalizeAuthState(rec.state ?? rec.status, {
+    authenticated: typeof rec.authenticated === 'boolean' ? rec.authenticated : undefined,
+    required: typeof rec.required === 'boolean' ? rec.required : undefined,
+    hasAccounts: accounts.length > 0,
+  })
+
+  return {
+    supported: true,
+    state,
+    accounts,
+    ...(authMethods !== undefined ? { authMethods } : {}),
+    checkedAtMs: nowMs,
+  }
+}
+
+export function normalizeAuthenticateResult(raw: unknown, nowMs: number): AcpAuthenticateResult {
+  const rec = isRec(raw) ? raw : {}
+  const verificationUrl = sanitizeExternalActionUrl(
+    rec.verificationUrl ??
+      rec.verification_url ??
+      rec.url ??
+      rec.authUrl ??
+      rec.auth_url ??
+      rec.loginUrl ??
+      rec.login_url,
+  )
+
+  let status: AcpAuthStatusResult | undefined
+  if (isRec(rec.status)) {
+    status = normalizeAuthStatusResult(rec.status, nowMs)
+  } else if (
+    rec.state !== undefined ||
+    (typeof rec.status === 'string' && rec.status.trim().length > 0) ||
+    Array.isArray(rec.accounts) ||
+    isRec(rec.account) ||
+    typeof rec.authenticated === 'boolean'
+  ) {
+    status = normalizeAuthStatusResult(rec, nowMs)
+  }
+
+  const hasErrorField =
+    (typeof rec.error === 'string' && rec.error.trim().length > 0) || isRec(rec.error)
+
+  const message =
+    str(rec.message) ??
+    str(rec.detail) ??
+    (typeof rec.error === 'string' && rec.error.trim() ? rec.error.trim() : undefined) ??
+    (isRec(rec.error) ? str(rec.error.message) ?? str(rec.error.detail) : undefined)
+
+  let ok: boolean
+  if (typeof rec.ok === 'boolean') {
+    ok = rec.ok
+  } else if (typeof rec.authenticated === 'boolean') {
+    ok = rec.authenticated
+  } else if (typeof rec.success === 'boolean') {
+    ok = rec.success
+  } else if (hasErrorField) {
+    ok = false
+  } else if (status !== undefined) {
+    ok = status.state === 'authenticated' || status.state === 'not_required'
+  } else {
+    ok = true
+  }
+
+  return {
+    supported: true,
+    ok,
+    ...(status ? { status } : {}),
+    ...(verificationUrl ? { verificationUrl } : {}),
+    ...(message ? { message } : {}),
+  }
+}
+
+export function resolveTerminalAuthLaunchSpec(
+  driverCommand: string,
+  driverArgs: readonly string[],
+  method: AcpAuthMethod,
+): AcpTerminalAuthLaunchSpec {
+  if (method.type?.trim().toLowerCase() !== 'terminal') {
+    throw new Error(
+      `Auth method "${method.id}" is not a terminal auth method (type: ${method.type ?? 'agent'})`,
+    )
+  }
+  if (typeof driverCommand !== 'string' || CONTROL_CHAR_RE.test(driverCommand)) {
+    throw new Error('Terminal auth launch requires a valid non-empty driver command')
+  }
+  const command = driverCommand.trim()
+  if (!command) {
+    throw new Error('Terminal auth launch requires a valid non-empty driver command')
+  }
+
+  const rawArgs = method.args && method.args.length > 0 ? method.args : driverArgs
+  const args: string[] = []
+  for (const arg of rawArgs) {
+    if (typeof arg !== 'string' || arg.includes('\0')) {
+      throw new Error(`Invalid argument in terminal auth launch spec for method "${method.id}"`)
+    }
+    args.push(arg)
+  }
+
+  const env: Record<string, string> = {}
+  if (method.env) {
+    for (const [key, value] of Object.entries(method.env)) {
+      if (typeof value !== 'string' || value.includes('\0')) continue
+      if (!VALID_ENV_KEY_RE.test(key)) continue
+      if (isBlockedTerminalAuthEnvKey(key)) continue
+      env[key] = value
+    }
+  }
+
+  return {
+    methodId: method.id,
+    command,
+    args,
+    env,
+    ...(method.description ? { description: method.description } : {}),
+  }
+}
+
 /**
  * Postel-tolerant normalization of ACP v1 and v2 `initialize` responses.
  */
@@ -248,6 +509,32 @@ export function normalizeInitializeResult(raw: unknown): {
   const authMethods = normalizeAuthMethods(rec.authMethods)
   const hasV2SessionBaseline = protocolVersion === 2 && isRec(caps.session)
 
+  const forkCaps = isRec(sessionCaps.fork) ? sessionCaps.fork : undefined
+  const rewindCaps = isRec(sessionCaps.rewind) ? sessionCaps.rewind : undefined
+  const supportsFork = hasMarker(sessionCaps.fork)
+  const supportsRewind = hasMarker(sessionCaps.rewind)
+  const supportsCursorFork =
+    supportsFork &&
+    (hasMarker(forkCaps?.cursor) ||
+      hasMarker(forkCaps?.cursors) ||
+      hasMarker(sessionCaps.cursors) ||
+      hasMarker(sessionCaps.cursor))
+
+  let rewindsFiles: boolean | undefined
+  if (rewindCaps) {
+    if (typeof rewindCaps.rewindsFiles === 'boolean') {
+      rewindsFiles = rewindCaps.rewindsFiles
+    } else if (typeof rewindCaps.rewinds_files === 'boolean') {
+      rewindsFiles = rewindCaps.rewinds_files
+    } else if (typeof rewindCaps.files === 'boolean') {
+      rewindsFiles = rewindCaps.files
+    } else if (isRec(rewindCaps.files)) {
+      rewindsFiles = true
+    } else if (typeof rewindCaps.rollbackFiles === 'boolean') {
+      rewindsFiles = rewindCaps.rollbackFiles
+    }
+  }
+
   const capabilities: AcpAgentCapabilities = {
     protocolVersion,
     agentName,
@@ -255,7 +542,10 @@ export function normalizeInitializeResult(raw: unknown): {
     supportsList: hasV2SessionBaseline || hasMarker(sessionCaps.list),
     supportsLoad: protocolVersion === 1 && (hasMarker(caps.loadSession) || hasMarker(caps.load_session) || hasMarker(sessionCaps.load)),
     supportsResume: hasV2SessionBaseline || hasMarker(sessionCaps.resume),
-    supportsFork: hasMarker(sessionCaps.fork),
+    supportsFork,
+    supportsRewind,
+    supportsCursorFork,
+    ...(rewindsFiles !== undefined ? { rewindsFiles } : {}),
     supportsClose: hasV2SessionBaseline || hasMarker(sessionCaps.close),
     supportsDelete: hasMarker(sessionCaps.delete),
     supportsSessionOptions: hasMarker(sessionCaps.options) || hasMarker(caps.sessionOptions),
@@ -355,45 +645,99 @@ export function normalizeConfigOptions(raw: unknown): AcpConfigOption[] {
   return out
 }
 
+function normalizeSessionModes(raw: unknown): AcpSessionModesSnapshot | undefined {
+  if (!isRec(raw)) return undefined
+  const currentModeId = str(raw.currentModeId) ?? str(raw.currentMode)
+  const rawModes = Array.isArray(raw.availableModes)
+    ? raw.availableModes
+    : Array.isArray(raw.modes)
+      ? raw.modes
+      : []
+  const availableModes: AcpSessionModeChoice[] = []
+  for (const item of rawModes) {
+    if (!isRec(item)) continue
+    const id = str(item.id) ?? str(item.modeId) ?? str(item.value)
+    if (!id) continue
+    const name = str(item.name) ?? str(item.label) ?? id
+    const description = str(item.description)
+    availableModes.push({
+      id,
+      name,
+      ...(description ? { description } : {}),
+    })
+  }
+  if (currentModeId === undefined && availableModes.length === 0) return undefined
+  return {
+    ...(currentModeId !== undefined ? { currentModeId } : {}),
+    availableModes,
+  }
+}
+
 export function normalizeSessionOptionsResult(raw: unknown): AcpSessionOptionsResult {
   const rec = isRec(raw) ? raw : {}
   const configOptions = normalizeConfigOptions(
     Array.isArray(rec.configOptions) ? rec.configOptions : rec.options,
   )
-
-  let modes: AcpSessionModesSnapshot | undefined
-  if (isRec(rec.modes)) {
-    const currentModeId = str(rec.modes.currentModeId) ?? str(rec.modes.currentMode)
-    const rawModes = Array.isArray(rec.modes.availableModes)
-      ? rec.modes.availableModes
-      : Array.isArray(rec.modes.modes)
-        ? rec.modes.modes
-        : []
-    const availableModes: AcpSessionModeChoice[] = []
-    for (const item of rawModes) {
-      if (!isRec(item)) continue
-      const id = str(item.id) ?? str(item.modeId) ?? str(item.value)
-      if (!id) continue
-      const name = str(item.name) ?? str(item.label) ?? id
-      const description = str(item.description)
-      availableModes.push({
-        id,
-        name,
-        ...(description ? { description } : {}),
-      })
-    }
-    if (currentModeId !== undefined || availableModes.length > 0) {
-      modes = {
-        ...(currentModeId !== undefined ? { currentModeId } : {}),
-        availableModes,
-      }
-    }
-  }
+  const modes = normalizeSessionModes(rec.modes)
 
   return {
     supported: true,
     configOptions,
     ...(modes ? { modes } : {}),
+  }
+}
+
+export function normalizeForkSessionResult(raw: unknown): AcpForkSessionResult {
+  const rec = isRec(raw) ? raw : {}
+  const sessionId = str(rec.sessionId) ?? str(rec.session_id)
+  const configOptions = Array.isArray(rec.configOptions)
+    ? normalizeConfigOptions(rec.configOptions)
+    : undefined
+  const modes = normalizeSessionModes(rec.modes)
+  const availableCommands = Array.isArray(rec.availableCommands)
+    ? normalizeSlashCommands(rec.availableCommands)
+    : undefined
+
+  return {
+    supported: true,
+    ...(sessionId ? { sessionId } : {}),
+    ...(configOptions !== undefined ? { configOptions } : {}),
+    ...(modes ? { modes } : {}),
+    ...(availableCommands !== undefined ? { availableCommands } : {}),
+  }
+}
+
+export function normalizeRewindSessionResult(raw: unknown): AcpRewindSessionResult {
+  const rec = isRec(raw) ? raw : {}
+  const ok =
+    typeof rec.ok === 'boolean'
+      ? rec.ok
+      : typeof rec.success === 'boolean'
+        ? rec.success
+        : true
+  const cursorObj = isRec(rec.cursor) ? rec.cursor : undefined
+  const cursorId =
+    str(rec.cursorId) ??
+    str(rec.cursor_id) ??
+    (cursorObj ? str(cursorObj.cursorId) ?? str(cursorObj.id) : str(rec.cursor))
+  const rewindsFiles =
+    typeof rec.rewindsFiles === 'boolean'
+      ? rec.rewindsFiles
+      : typeof rec.rewinds_files === 'boolean'
+        ? rec.rewinds_files
+        : typeof rec.filesRewound === 'boolean'
+          ? rec.filesRewound
+          : undefined
+  const configOptions = Array.isArray(rec.configOptions)
+    ? normalizeConfigOptions(rec.configOptions)
+    : undefined
+
+  return {
+    supported: true,
+    ok,
+    ...(cursorId ? { cursorId } : {}),
+    ...(rewindsFiles !== undefined ? { rewindsFiles } : {}),
+    ...(configOptions !== undefined ? { configOptions } : {}),
   }
 }
 
@@ -1514,6 +1858,33 @@ export function normalizeSessionUpdate(
           text,
           ...(isChunk ? { isChunk: true } : {}),
           ...(role ? { role } : {}),
+        },
+      ]
+    }
+
+    case 'cursor_update': {
+      const cursorObj = isRec(rawUpdate.cursor) ? rawUpdate.cursor : undefined
+      const cursorId =
+        str(rawUpdate.cursorId) ??
+        str(rawUpdate.cursor_id) ??
+        (cursorObj ? str(cursorObj.cursorId) ?? str(cursorObj.id) : str(rawUpdate.cursor)) ??
+        str(rawUpdate.id)
+      if (!cursorId) return []
+      const messageId =
+        str(rawUpdate.messageId) ??
+        str(rawUpdate.message_id) ??
+        (cursorObj ? str(cursorObj.messageId) ?? str(cursorObj.message_id) : undefined)
+      const turnIndex =
+        num(rawUpdate.turnIndex) ??
+        num(rawUpdate.turn_index) ??
+        (cursorObj ? num(cursorObj.turnIndex) ?? num(cursorObj.turn_index) : undefined)
+      return [
+        {
+          kind: 'cursor_update',
+          sessionId,
+          cursorId,
+          ...(messageId ? { messageId } : {}),
+          ...(turnIndex !== undefined ? { turnIndex } : {}),
         },
       ]
     }

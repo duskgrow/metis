@@ -10,12 +10,20 @@ import { extractTierInfo, normalizeConfigOptions, normalizeSlashCommands } from 
 import type {
   AcpAgentCapabilities,
   AcpAuthMethod,
+  AcpAuthStatusResult,
+  AcpAuthStatusUpdateNotification,
+  AcpAuthenticateResult,
   AcpElicitationRequest,
   AcpElicitationResponse,
   AcpEngineDriver,
+  AcpForkSessionParams,
+  AcpForkSessionResult,
+  AcpLogoutResult,
   AcpPermissionRequest,
   AcpPermissionResponse,
   AcpPromptBlock,
+  AcpRewindSessionParams,
+  AcpRewindSessionResult,
   AcpSandboxSpec,
   AcpSandboxWrapper,
   AcpSessionOptionsParams,
@@ -41,6 +49,7 @@ export interface AcpSupervisorOptions {
   readonly sandboxWrapper?: AcpSandboxWrapper
   readonly makeChildSessionKey?: (parentKey: string, childDriverSessionId: string, driverId: string) => string
   readonly onEvent?: (sessionKey: string, event: NormalizedSessionEvent) => void
+  readonly onAuthStatusUpdate?: (update: AcpAuthStatusUpdateNotification) => void
   readonly onPermissionRequest?: (sessionKey: string, req: AcpPermissionRequest) => Promise<AcpPermissionResponse> | AcpPermissionResponse
   readonly onElicitationRequest?: (sessionKey: string, req: AcpElicitationRequest) => Promise<AcpElicitationResponse> | AcpElicitationResponse
 }
@@ -95,6 +104,31 @@ export interface AcpGetSessionOptionsParams extends AcpSessionOptionsParams {
   readonly preferredProtocolVersion?: 1 | 2
 }
 
+export interface AcpAuthCommandOptions {
+  readonly sessionKey?: string
+  readonly cwd?: string
+  readonly commandOverride?: string
+  readonly env?: Readonly<Record<string, string | undefined>>
+  readonly sandbox?: AcpSandboxSpec
+  readonly preferredProtocolVersion?: 1 | 2
+}
+
+export interface AcpSupervisorForkSessionParams extends AcpForkSessionParams {
+  /**
+   * Optional new logical sessionKey to immediately register the forked session under
+   * on the same connection. Only supported when the session's driver enables
+   * `supportsSharedProcess`; isolated (per-session) drivers should omit this and
+   * open the returned `sessionId` via `resumeSession` in its own process.
+   */
+  readonly newSessionKey?: string
+  /** Optional override for MCP schema byte budget validation (defaults to the session driver's maxMcpSchemaBytes). */
+  readonly maxMcpSchemaBytes?: number
+}
+
+export interface AcpSupervisorForkSessionResult extends AcpForkSessionResult {
+  readonly session?: ManagedAcpSession
+}
+
 const MAX_PENDING_EVENT_SESSIONS = 64
 const MAX_PENDING_EVENTS_PER_SESSION = 256
 const MAX_IGNORED_DRIVER_SESSIONS = 64
@@ -108,6 +142,9 @@ interface RegistrationGrace {
 interface ManagedAcpConnection {
   readonly key: string
   readonly driverId: string
+  readonly shared: boolean
+  readonly hasCustomSpawnOverrides: boolean
+  readonly maxMcpSchemaBytes?: number
   readonly client: AcpClient
   readonly capabilities: AcpAgentCapabilities
   readonly authMethods: readonly AcpAuthMethod[]
@@ -212,6 +249,7 @@ export class AcpSupervisor {
   private readonly sandboxWrapper?: AcpSandboxWrapper
   private readonly makeChildSessionKey?: AcpSupervisorOptions['makeChildSessionKey']
   private readonly onEvent?: AcpSupervisorOptions['onEvent']
+  private readonly onAuthStatusUpdate?: AcpSupervisorOptions['onAuthStatusUpdate']
   private readonly onPermissionRequest?: AcpSupervisorOptions['onPermissionRequest']
   private readonly onElicitationRequest?: AcpSupervisorOptions['onElicitationRequest']
 
@@ -234,6 +272,7 @@ export class AcpSupervisor {
     this.sandboxWrapper = options.sandboxWrapper
     this.makeChildSessionKey = options.makeChildSessionKey
     this.onEvent = options.onEvent
+    this.onAuthStatusUpdate = options.onAuthStatusUpdate
     this.onPermissionRequest = options.onPermissionRequest
     this.onElicitationRequest = options.onElicitationRequest
   }
@@ -310,12 +349,213 @@ export class AcpSupervisor {
     }
   }
 
+  private async withDriverConnection<T>(
+    purpose: string,
+    driver: AcpEngineDriver,
+    options: AcpAuthCommandOptions,
+    fn: (client: AcpClient) => Promise<T>,
+  ): Promise<T> {
+    if (this.disposed) {
+      throw new JsonRpcError(-32099, 'ACP supervisor disposed')
+    }
+    if (options.sessionKey) {
+      const existingSession =
+        this.sessions.get(options.sessionKey) ?? this.childSessions.get(options.sessionKey)
+      if (existingSession && existingSession.driverId === driver.id && !existingSession.client.isClosed) {
+        const existingConn = this.sessionConnections.get(options.sessionKey)
+        if (existingConn && !existingConn.closed) {
+          existingConn.inFlight += 1
+          try {
+            return await fn(existingSession.client)
+          } finally {
+            existingConn.inFlight = Math.max(0, existingConn.inFlight - 1)
+            this.closeConnectionIfEmpty(existingConn)
+          }
+        }
+        return fn(existingSession.client)
+      }
+    }
+
+    const hasCustomSpawnOverrides =
+      options.commandOverride !== undefined ||
+      options.env !== undefined ||
+      (options.sandbox !== undefined && options.sandbox.mode !== 'off') ||
+      options.preferredProtocolVersion !== undefined
+    if (!hasCustomSpawnOverrides) {
+      for (const conn of this.connections.values()) {
+        if (
+          conn.driverId === driver.id &&
+          !conn.hasCustomSpawnOverrides &&
+          !conn.closed &&
+          !conn.client.isClosed
+        ) {
+          conn.inFlight += 1
+          try {
+            return await fn(conn.client)
+          } finally {
+            conn.inFlight = Math.max(0, conn.inFlight - 1)
+            this.closeConnectionIfEmpty(conn)
+          }
+        }
+      }
+    }
+
+    const openParams: AcpOpenSessionParams = {
+      cwd: options.cwd ?? resolveSharedSpawnCwd(),
+      ...(options.commandOverride ? { commandOverride: options.commandOverride } : {}),
+      ...(options.env ? { env: options.env } : {}),
+      ...(options.sandbox ? { sandbox: options.sandbox } : {}),
+      ...(options.preferredProtocolVersion !== undefined
+        ? { preferredProtocolVersion: options.preferredProtocolVersion }
+        : {}),
+    }
+
+    const connection = await this.acquireConnection(`${purpose}:${driver.id}`, driver, openParams)
+    connection.inFlight += 1
+    try {
+      return await fn(connection.client)
+    } finally {
+      connection.inFlight = Math.max(0, connection.inFlight - 1)
+      this.closeConnectionIfEmpty(connection)
+    }
+  }
+
+  /**
+   * Query `auth/status` reusing an existing live connection for `driver` or acquiring
+   * and cleanly releasing a temporary connection. Returns `{ supported: false, ... }` on `-32601`.
+   */
+  async getAuthStatus(
+    driver: AcpEngineDriver,
+    options: AcpAuthCommandOptions = {},
+  ): Promise<AcpAuthStatusResult> {
+    return this.withDriverConnection('auth-status', driver, options, (client) => client.getAuthStatus())
+  }
+
+  /**
+   * Invoke agent-side `authenticate` (v1) or `auth/login` (v2) reusing an existing live
+   * connection or acquiring and cleanly releasing a temporary connection.
+   */
+  async authenticate(
+    driver: AcpEngineDriver,
+    methodId: string,
+    options: AcpAuthCommandOptions = {},
+  ): Promise<AcpAuthenticateResult> {
+    return this.withDriverConnection('auth-login', driver, options, (client) =>
+      client.authenticate(methodId),
+    )
+  }
+
+  /**
+   * Invoke `logout` (v1) or `auth/logout` (v2) reusing an existing live connection or
+   * acquiring and cleanly releasing a temporary connection.
+   */
+  async logout(
+    driver: AcpEngineDriver,
+    options: AcpAuthCommandOptions = {},
+  ): Promise<AcpLogoutResult> {
+    return this.withDriverConnection('auth-logout', driver, options, (client) => client.logout())
+  }
+
+  /**
+   * Fork an active session via `session/fork` (optionally from a `cursorId` and/or with
+   * updated `cwd`, `additionalDirectories`, `mcpServers`). Enforces `validateMcpBudget`
+   * when `mcpServers` are provided and optionally registers the forked session under `newSessionKey`.
+   */
+  async forkSession(
+    sessionKey: string,
+    params?: AcpSupervisorForkSessionParams,
+  ): Promise<AcpSupervisorForkSessionResult> {
+    const session = this.sessions.get(sessionKey)
+    const connection = this.sessionConnections.get(sessionKey)
+    if (!session || !connection || connection.closed || session.client.isClosed) {
+      throw new JsonRpcError(-32002, `Unknown or closed ACP session key: ${sessionKey}`)
+    }
+    if (
+      params?.newSessionKey &&
+      (this.sessions.has(params.newSessionKey) || this.childSessions.has(params.newSessionKey))
+    ) {
+      throw new Error(`ACP session already open for key: ${params.newSessionKey}`)
+    }
+    if (params?.newSessionKey && !connection.shared) {
+      throw new JsonRpcError(
+        -32602,
+        `Cannot register forked session "${params.newSessionKey}" on isolated (non-shared) driver "${session.driverId}"; omit newSessionKey and open the returned sessionId via resumeSession`,
+      )
+    }
+
+    const budget = params?.maxMcpSchemaBytes ?? connection.maxMcpSchemaBytes
+    if (budget !== undefined && params?.mcpServers && params.mcpServers.length > 0) {
+      const check = validateMcpBudget(params.mcpServers, budget)
+      if (!check.ok) {
+        throw new JsonRpcError(
+          -32602,
+          `MCP schema budget exceeded for ${session.driverId}: ${check.totalBytes}B > ${check.maxBytes}B`,
+          check,
+        )
+      }
+    }
+
+    connection.inFlight += 1
+    try {
+      const forkParams: AcpForkSessionParams | undefined = params
+        ? {
+            ...(params.cursorId ? { cursorId: params.cursorId } : {}),
+            ...(params.cwd ? { cwd: params.cwd } : {}),
+            ...(params.additionalDirectories
+              ? { additionalDirectories: params.additionalDirectories }
+              : {}),
+            ...(params.mcpServers !== undefined ? { mcpServers: params.mcpServers } : {}),
+          }
+        : undefined
+      const result = await session.client.forkSession(session.sessionId, forkParams)
+      session.lastActivityMs = this.now()
+      if (result.supported && result.sessionId && params?.newSessionKey) {
+        const managed = this.registerManagedSession(
+          params.newSessionKey,
+          session.driverId,
+          params.cwd ?? session.cwd,
+          result.sessionId,
+          connection,
+        )
+        return { ...result, session: managed }
+      }
+      return result
+    } finally {
+      connection.inFlight = Math.max(0, connection.inFlight - 1)
+      this.closeConnectionIfEmpty(connection)
+    }
+  }
+
+  /**
+   * Rewind an active session via `session/rewind` to a `cursorId` or `messageId`.
+   */
+  async rewindSession(
+    sessionKey: string,
+    params?: AcpRewindSessionParams,
+  ): Promise<AcpRewindSessionResult> {
+    const session = this.sessions.get(sessionKey)
+    const connection = this.sessionConnections.get(sessionKey)
+    if (!session || !connection || connection.closed || session.client.isClosed) {
+      throw new JsonRpcError(-32002, `Unknown or closed ACP session key: ${sessionKey}`)
+    }
+
+    connection.inFlight += 1
+    try {
+      const result = await session.client.rewindSession(session.sessionId, params)
+      session.lastActivityMs = this.now()
+      return result
+    } finally {
+      connection.inFlight = Math.max(0, connection.inFlight - 1)
+      this.closeConnectionIfEmpty(connection)
+    }
+  }
+
   async openSession(
     sessionKey: string,
     driver: AcpEngineDriver,
     params: AcpOpenSessionParams,
   ): Promise<{ readonly session: ManagedAcpSession; readonly created: AcpCreateSessionResult }> {
-    if (this.sessions.has(sessionKey)) {
+    if (this.sessions.has(sessionKey) || this.childSessions.has(sessionKey)) {
       throw new Error(`ACP session already open for key: ${sessionKey}`)
     }
 
@@ -361,7 +601,7 @@ export class AcpSupervisor {
     driver: AcpEngineDriver,
     params: AcpResumeSessionParams,
   ): Promise<AcpResumeSessionResult> {
-    if (this.sessions.has(sessionKey)) {
+    if (this.sessions.has(sessionKey) || this.childSessions.has(sessionKey)) {
       throw new Error(`ACP session already open for key: ${sessionKey}`)
     }
 
@@ -570,6 +810,16 @@ export class AcpSupervisor {
         if (!connection || connection.closed) return
         this.routeConnectionEvent(connection, event)
       },
+      onAuthStatusUpdate: this.onAuthStatusUpdate
+        ? (status) => {
+            if (this.disposed || connection?.closed) return
+            try {
+              this.onAuthStatusUpdate?.({ driverId: driver.id, status })
+            } catch {
+              // Keep wire alive even if a subscriber throws.
+            }
+          }
+        : undefined,
       onPermissionRequest: this.onPermissionRequest
         ? (req) => {
             if (!connection) return { outcome: { outcome: 'cancelled' } }
@@ -615,9 +865,18 @@ export class AcpSupervisor {
       throw new JsonRpcError(-32099, `ACP connection closed during initialization for ${driver.id}`)
     }
 
+    const hasCustomSpawnOverrides =
+      params.commandOverride !== undefined ||
+      params.env !== undefined ||
+      sandboxActive ||
+      params.preferredProtocolVersion !== undefined
+
     connection = {
       key,
       driverId: driver.id,
+      shared,
+      hasCustomSpawnOverrides,
+      ...(driver.maxMcpSchemaBytes !== undefined ? { maxMcpSchemaBytes: driver.maxMcpSchemaBytes } : {}),
       client: result.client,
       capabilities: result.capabilities,
       authMethods: result.authMethods,
@@ -799,7 +1058,7 @@ export class AcpSupervisor {
     if (connection.closed || connection.client.isClosed) {
       throw new JsonRpcError(-32099, 'ACP connection closed before session registration')
     }
-    if (this.sessions.has(sessionKey)) {
+    if (this.sessions.has(sessionKey) || this.childSessions.has(sessionKey)) {
       throw new Error(`ACP session already open for key: ${sessionKey}`)
     }
     if (connection.driverSessionToKey.has(driverSessionId) || connection.registrationGrace.has(driverSessionId)) {

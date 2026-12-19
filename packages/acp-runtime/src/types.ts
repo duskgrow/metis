@@ -23,6 +23,58 @@ export interface AcpAuthMethod {
   readonly env?: Readonly<Record<string, string>>
 }
 
+export const ACP_AUTH_STATES = [
+  'authenticated',
+  'unauthenticated',
+  'not_required',
+  'unknown',
+  'other',
+] as const
+
+export type AcpAuthState = (typeof ACP_AUTH_STATES)[number]
+
+export interface AcpAuthAccount {
+  readonly id?: string
+  readonly label: string
+  readonly email?: string
+  readonly plan?: string
+  readonly active?: boolean
+}
+
+export interface AcpAuthStatusResult {
+  readonly supported: boolean
+  readonly state: AcpAuthState
+  readonly accounts: readonly AcpAuthAccount[]
+  readonly authMethods?: readonly AcpAuthMethod[]
+  readonly checkedAtMs: number
+}
+
+export interface AcpAuthenticateResult {
+  readonly supported: boolean
+  readonly ok: boolean
+  readonly status?: AcpAuthStatusResult
+  readonly verificationUrl?: string
+  readonly message?: string
+}
+
+export interface AcpLogoutResult {
+  readonly supported: boolean
+  readonly ok: boolean
+}
+
+export interface AcpTerminalAuthLaunchSpec {
+  readonly methodId: string
+  readonly command: string
+  readonly args: readonly string[]
+  readonly env: Readonly<Record<string, string>>
+  readonly description?: string
+}
+
+export interface AcpAuthStatusUpdateNotification {
+  readonly driverId: string
+  readonly status: AcpAuthStatusResult
+}
+
 export interface AcpAgentCapabilities {
   readonly protocolVersion: AcpProtocolVersion
   readonly agentName: string
@@ -31,6 +83,9 @@ export interface AcpAgentCapabilities {
   readonly supportsLoad: boolean
   readonly supportsResume: boolean
   readonly supportsFork: boolean
+  readonly supportsRewind: boolean
+  readonly supportsCursorFork: boolean
+  readonly rewindsFiles?: boolean
   readonly supportsClose: boolean
   readonly supportsDelete: boolean
   readonly supportsSessionOptions: boolean
@@ -88,6 +143,34 @@ export interface AcpSessionOptionsResult {
   readonly supported: boolean
   readonly configOptions: readonly AcpConfigOption[]
   readonly modes?: AcpSessionModesSnapshot
+}
+
+export interface AcpForkSessionParams {
+  readonly cursorId?: string
+  readonly cwd?: string
+  readonly additionalDirectories?: readonly string[]
+  readonly mcpServers?: readonly AcpMcpServerSpec[]
+}
+
+export interface AcpForkSessionResult {
+  readonly supported: boolean
+  readonly sessionId?: string
+  readonly configOptions?: readonly AcpConfigOption[]
+  readonly modes?: AcpSessionModesSnapshot
+  readonly availableCommands?: readonly AcpSlashCommand[]
+}
+
+export interface AcpRewindSessionParams {
+  readonly cursorId?: string
+  readonly messageId?: string
+}
+
+export interface AcpRewindSessionResult {
+  readonly supported: boolean
+  readonly ok: boolean
+  readonly cursorId?: string
+  readonly rewindsFiles?: boolean
+  readonly configOptions?: readonly AcpConfigOption[]
 }
 
 export type AcpPlanEntryStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled' | 'failed'
@@ -350,6 +433,13 @@ export type NormalizedSessionEvent =
       readonly compactionId?: string
       readonly text: string
     }
+  | {
+      readonly kind: 'cursor_update'
+      readonly sessionId: string
+      readonly cursorId: string
+      readonly messageId?: string
+      readonly turnIndex?: number
+    }
   | { readonly kind: 'replay_complete'; readonly sessionId: string }
   | { readonly kind: 'ineligible_detected'; readonly sessionId: string; readonly reason: string; readonly verificationUrl?: string }
   | { readonly kind: 'quota_update'; readonly snapshot: QuotaSnapshot }
@@ -427,6 +517,8 @@ export interface AcpVendorPlugin {
   readonly effortConfigIds?: readonly string[]
   /** Optional local filesystem sidecar strategy for subagent discovery when the agent lacks native ACP subagent events. */
   readonly subagentSidecarKind?: 'agy-brain'
+  /** Optional local filesystem sidecar strategy for session artifact discovery when the agent stores artifacts on disk. */
+  readonly artifactSidecarKind?: 'agy-brain'
   /** Detect vendor-specific tool calls that spawn/delegate a subagent. */
   isSubagentTriggerTool?(tool: {
     readonly name?: string
@@ -498,3 +590,31 @@ export type AcpSandboxWrapper = (
   spawnSpec: AcpSpawnCommand,
   sandbox: AcpSandboxSpec,
 ) => AcpSpawnCommand
+
+export const ACP_SESSION_ARTIFACT_KINDS = ['markdown', 'image', 'text'] as const
+export type AcpSessionArtifactKind = (typeof ACP_SESSION_ARTIFACT_KINDS)[number]
+
+export const ACP_SESSION_ARTIFACT_SOURCES = ['agy-brain', 'acp-resource'] as const
+export type AcpSessionArtifactSource = (typeof ACP_SESSION_ARTIFACT_SOURCES)[number]
+
+export interface AcpSessionArtifactEntry {
+  readonly id: string
+  readonly name: string
+  readonly title?: string
+  readonly summary?: string
+  readonly artifactType?: string
+  readonly kind: AcpSessionArtifactKind
+  readonly relativePath: string
+  readonly mimeType: string
+  readonly bytes: number
+  readonly updatedAtMs: number
+  readonly revision: string
+  readonly source: AcpSessionArtifactSource
+}
+
+export interface AcpSessionArtifactContent {
+  readonly entry: AcpSessionArtifactEntry
+  readonly encoding: 'utf8' | 'base64'
+  readonly content: string
+  readonly truncated?: boolean
+}

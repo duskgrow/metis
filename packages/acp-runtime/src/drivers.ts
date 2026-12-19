@@ -627,6 +627,7 @@ export function parseAgyModelsProbeOutput(stdout: string): readonly AcpModelCata
 export const AGY_VENDOR_PLUGIN: AcpVendorPlugin = {
   effortConfigIds: ['thought_level', 'reasoning_effort', 'thinking_level'],
   subagentSidecarKind: 'agy-brain',
+  artifactSidecarKind: 'agy-brain',
   isSubagentTriggerTool(tool) {
     if (
       tool.isSubagentTool ||
@@ -734,6 +735,7 @@ export function createCustomAcpDriver(spec: {
   readonly command: string
   readonly args?: readonly string[]
   readonly maxMcpSchemaBytes?: number
+  readonly supportsSharedProcess?: boolean
 }): AcpEngineDriver {
   return {
     id: spec.id,
@@ -741,5 +743,8 @@ export function createCustomAcpDriver(spec: {
     command: spec.command,
     args: spec.args ?? [],
     ...(spec.maxMcpSchemaBytes !== undefined ? { maxMcpSchemaBytes: spec.maxMcpSchemaBytes } : {}),
+    ...(spec.supportsSharedProcess !== undefined
+      ? { supportsSharedProcess: spec.supportsSharedProcess }
+      : {}),
   }
 }

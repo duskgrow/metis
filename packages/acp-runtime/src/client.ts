@@ -4,11 +4,15 @@ import { JsonRpcError, NdjsonJsonRpcConnection } from './jsonrpc.ts'
 import {
   extractTierInfo,
   extractTurnUsage,
+  normalizeAuthStatusResult,
+  normalizeAuthenticateResult,
   normalizeConfigOptions,
   normalizeElicitationComplete,
   normalizeElicitationRequest,
+  normalizeForkSessionResult,
   normalizeInitializeResult,
   normalizeQuotaSnapshot,
+  normalizeRewindSessionResult,
   normalizeSessionOptionsResult,
   normalizeSessionUpdate,
   normalizeSlashCommands,
@@ -16,15 +20,22 @@ import {
 import type {
   AcpAgentCapabilities,
   AcpAuthMethod,
+  AcpAuthStatusResult,
+  AcpAuthenticateResult,
   AcpConfigOption,
   AcpConfigOptionType,
   AcpElicitationRequest,
   AcpElicitationResponse,
+  AcpForkSessionParams,
+  AcpForkSessionResult,
+  AcpLogoutResult,
   AcpMcpServerSpec,
   AcpPermissionRequest,
   AcpPermissionResponse,
   AcpPromptBlock,
   AcpProtocolVersion,
+  AcpRewindSessionParams,
+  AcpRewindSessionResult,
   AcpSessionOptionsParams,
   AcpSessionOptionsResult,
   AcpSlashCommand,
@@ -51,6 +62,7 @@ export interface AcpClientOptions {
   readonly defaultTimeoutMs?: number
   readonly promptTimeoutMs?: number
   readonly onEvent?: (event: NormalizedSessionEvent) => void
+  readonly onAuthStatusUpdate?: (status: AcpAuthStatusResult) => void
   readonly onPermissionRequest?: (req: AcpPermissionRequest) => Promise<AcpPermissionResponse> | AcpPermissionResponse
   readonly onElicitationRequest?: (req: AcpElicitationRequest) => Promise<AcpElicitationResponse> | AcpElicitationResponse
   readonly onClose?: (error?: Error) => void
@@ -230,6 +242,7 @@ export class AcpClient {
   private readonly now: () => number
   private readonly promptTimeoutMs: number
   private readonly onEvent?: (event: NormalizedSessionEvent) => void
+  private readonly onAuthStatusUpdate?: (status: AcpAuthStatusResult) => void
   private readonly onPermissionRequest?: AcpClientOptions['onPermissionRequest']
   private readonly onElicitationRequest?: AcpClientOptions['onElicitationRequest']
 
@@ -245,6 +258,7 @@ export class AcpClient {
     this.now = options.now ?? (() => Date.now())
     this.promptTimeoutMs = options.promptTimeoutMs ?? 0
     this.onEvent = options.onEvent
+    this.onAuthStatusUpdate = options.onAuthStatusUpdate
     this.onPermissionRequest = options.onPermissionRequest
     this.onElicitationRequest = options.onElicitationRequest
 
@@ -366,7 +380,9 @@ export class AcpClient {
     try {
       const first = await firstClient.initialize({ preferredVersion, advertiseTerminalAuth })
       if (preferredVersion === 2 && first.capabilities.protocolVersion === 1 && advertiseTerminalAuth) {
-        const hasTerminalAuth = first.authMethods.some((m) => m.type === 'terminal')
+        const hasTerminalAuth = first.authMethods.some(
+          (m) => m.type?.trim().toLowerCase() === 'terminal',
+        )
         if (!hasTerminalAuth) {
           firstClient.close()
           const v1Client = new AcpClient({ ...options, transport: createTransport() })
@@ -471,12 +487,130 @@ export class AcpClient {
     })
   }
 
-  async forkSession(sessionId: string): Promise<{ readonly sessionId: string }> {
-    const raw = await this.rpc.request('session/fork', { sessionId })
-    if (!isRec(raw) || typeof raw.sessionId !== 'string') {
-      throw new JsonRpcError(-32603, 'ACP session/fork returned no sessionId')
+  async forkSession(
+    sessionId: string,
+    params?: AcpForkSessionParams,
+  ): Promise<AcpForkSessionResult> {
+    const wireParams: Record<string, unknown> = { sessionId }
+    if (params?.cursorId) {
+      wireParams.cursorId = params.cursorId
     }
-    return { sessionId: raw.sessionId }
+    if (params?.cwd) {
+      wireParams.cwd = params.cwd
+    }
+    if (params?.additionalDirectories && params.additionalDirectories.length > 0) {
+      wireParams.additionalDirectories = [...params.additionalDirectories]
+    }
+    if (params?.mcpServers !== undefined) {
+      wireParams.mcpServers = toWireMcpServers(params.mcpServers)
+    }
+    try {
+      const raw = await this.rpc.request('session/fork', wireParams)
+      const normalized = normalizeForkSessionResult(raw)
+      if (!normalized.sessionId) {
+        throw new JsonRpcError(-32603, 'ACP session/fork returned no sessionId')
+      }
+      return normalized
+    } catch (err) {
+      if (err instanceof JsonRpcError && err.code === -32601) {
+        return { supported: false }
+      }
+      throw err
+    }
+  }
+
+  async rewindSession(
+    sessionId: string,
+    params?: AcpRewindSessionParams,
+  ): Promise<AcpRewindSessionResult> {
+    const wireParams: Record<string, unknown> = {
+      sessionId,
+      ...(params?.cursorId ? { cursorId: params.cursorId } : {}),
+      ...(params?.messageId ? { messageId: params.messageId } : {}),
+    }
+    try {
+      const raw = await this.rpc.request('session/rewind', wireParams)
+      return normalizeRewindSessionResult(raw)
+    } catch (err) {
+      if (err instanceof JsonRpcError && err.code === -32601) {
+        return { supported: false, ok: false }
+      }
+      throw err
+    }
+  }
+
+  async getAuthStatus(): Promise<AcpAuthStatusResult> {
+    try {
+      const raw = await this.rpc.request('auth/status', {})
+      const normalized = normalizeAuthStatusResult(raw, this.now())
+      if (normalized.authMethods !== undefined) {
+        this.authMethodsValue = normalized.authMethods
+      }
+      return normalized
+    } catch (err) {
+      if (err instanceof JsonRpcError && err.code === -32601) {
+        return {
+          supported: false,
+          state: 'unknown',
+          accounts: [],
+          checkedAtMs: this.now(),
+        }
+      }
+      throw err
+    }
+  }
+
+  async authenticate(methodId: string): Promise<AcpAuthenticateResult> {
+    const trimmedMethodId = typeof methodId === 'string' ? methodId.trim() : ''
+    if (!trimmedMethodId) {
+      throw new Error('ACP authenticate requires a non-empty methodId')
+    }
+    if (this.authMethodsValue.length === 0 && this.capabilitiesValue?.supportsAuthStatus) {
+      try {
+        await this.getAuthStatus()
+      } catch {
+        // Best-effort refresh to discover terminal auth methods before login RPC.
+      }
+    }
+    const lowerMethodId = trimmedMethodId.toLowerCase()
+    const matchedMethod =
+      this.authMethodsValue.find((m) => m.id === trimmedMethodId) ??
+      this.authMethodsValue.find((m) => m.id.toLowerCase() === lowerMethodId)
+    if (matchedMethod?.type?.trim().toLowerCase() === 'terminal') {
+      throw new Error(
+        `Terminal auth method "${trimmedMethodId}" must be launched via PTY, not JSON-RPC authenticate`,
+      )
+    }
+    const isV2 = this.capabilitiesValue?.protocolVersion === 2
+    const rpcMethod = isV2 ? 'auth/login' : 'authenticate'
+    try {
+      const raw = await this.rpc.request(rpcMethod, { methodId: trimmedMethodId })
+      const normalized = normalizeAuthenticateResult(raw, this.now())
+      if (normalized.status?.authMethods !== undefined) {
+        this.authMethodsValue = normalized.status.authMethods
+      }
+      return normalized
+    } catch (err) {
+      if (err instanceof JsonRpcError && err.code === -32601) {
+        return { supported: false, ok: false }
+      }
+      throw err
+    }
+  }
+
+  async logout(): Promise<AcpLogoutResult> {
+    const isV2 = this.capabilitiesValue?.protocolVersion === 2
+    const rpcMethod = isV2 ? 'auth/logout' : 'logout'
+    try {
+      const raw = await this.rpc.request(rpcMethod, {})
+      const ok = isRec(raw) && typeof raw.ok === 'boolean' ? raw.ok : true
+      return { supported: true, ok }
+    } catch (err) {
+      if (err instanceof JsonRpcError && err.code === -32601) {
+        return { supported: false, ok: false }
+      }
+      throw err
+    }
   }
 
   async closeSession(sessionId: string): Promise<void> {
@@ -673,6 +807,19 @@ export class AcpClient {
   }
 
   private handleAgentNotification(method: string, params: unknown): void {
+    if (method === 'auth/status_update') {
+      const status = normalizeAuthStatusResult(params, this.now())
+      if (status.authMethods !== undefined) {
+        this.authMethodsValue = status.authMethods
+      }
+      try {
+        this.onAuthStatusUpdate?.(status)
+      } catch {
+        // Keep wire alive even if a subscriber throws.
+      }
+      return
+    }
+
     if (method === 'quota/status_update') {
       const snapshot = normalizeQuotaSnapshot(params, 'acp_protocol', this.now())
       this.emit({ kind: 'quota_update', snapshot })
