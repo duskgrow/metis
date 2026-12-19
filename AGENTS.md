@@ -4,9 +4,11 @@
 
 ## Commands (`pnpm run` is the single entry point)
 
-- Full local gate: `pnpm run ci` (non-short-circuiting summary across all checks)
-- Static checks: `pnpm run ci:checks` (`check:node`, `verify:contract`, `check:docs`, `check:secrets`)
-- Build & test: `pnpm run ci:workspace` (`build`, `typecheck`, `test`)
+- Full local gate: `pnpm run ci` (non-short-circuiting summary across all local checks, including `lint` and `verify:ui`)
+- Static checks: `pnpm run ci:checks` (`check:node`, `verify:contract`, `check:docs`, `check:secrets`; used by GitHub CI)
+- Build & test: `pnpm run ci:workspace` (`build`, `typecheck`, `test`; used by GitHub CI)
+- Local lint (included in `pnpm run ci`, excluded from GitHub CI): `pnpm run lint` (Desktop renderer `react-hooks/rules-of-hooks`)
+- Local UI smoke (included in `pnpm run ci`, excluded from GitHub CI): `pnpm run verify:ui` (multi-fixture matrix incl. `hydrating`)
 - Live smoke (opt-in): `pnpm run smoke:server` / `pnpm run smoke:desktop`
 - Commit check: `printf '%s\n\n%s\n' "$TITLE" "$BODY" | pnpm run check:commit -- -`
 

@@ -9,7 +9,8 @@
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.preload.json && vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.preload.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
     "test": "node --experimental-strip-types --test --test-isolation=none test/*.test.ts",
-    "verify:ui": "node scripts/verify-ui.mjs"
+    "verify:ui": "node scripts/verify-ui.mjs",
+    "lint": "eslint renderer"
   },
   "dependencies": {
     "@metis/client-core": "workspace:*",
@@ -34,8 +35,11 @@
     "@types/node": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
+    "@typescript-eslint/parser": "catalog:",
     "@vitejs/plugin-react": "catalog:",
     "electron": "catalog:",
+    "eslint": "catalog:",
+    "eslint-plugin-react-hooks": "catalog:",
     "playwright-core": "catalog:",
     "typescript": "catalog:",
     "vite": "catalog:"

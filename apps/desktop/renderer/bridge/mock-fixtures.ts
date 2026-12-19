@@ -1008,7 +1008,7 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
     snap.sessions.map((s) => [s.id, "ready" as const]),
   );
 
-  if (fixture === "empty") {
+  if (fixture === "empty" || fixture === "hydrating") {
     snap.sessions = [];
     snap.activeSessionId = null;
     snap.activeWorkspace = null;

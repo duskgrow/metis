@@ -16,6 +16,7 @@ const VALID_FIXTURES: ReadonlySet<string> = new Set([
   'approval',
   'question',
   'offline',
+  'hydrating',
 ])
 
 function readSystemTheme(): ThemeMode {

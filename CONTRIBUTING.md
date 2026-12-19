@@ -13,9 +13,11 @@
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm run ci             # 完整本地质量门禁（非短路跑完全部检查并输出汇总表）
+pnpm run ci             # 完整本地质量门禁（包含 lint 与 verify:ui；非短路跑完全部检查并输出汇总表）
 pnpm run ci:checks      # 仅静态检查（Node 版本、运行时契约、文档链接、密钥扫描）
 pnpm run ci:workspace   # 构建、TypeScript 类型检查与全部测试
+pnpm run lint           # Desktop 渲染层 ESLint（React Hooks 规则，已纳入本地 ci，不进入 GitHub CI）
+pnpm run verify:ui      # Desktop 渲染层多 fixture UI 冒烟与截图（含 hydrating fixture，已纳入本地 ci，不进入 GitHub CI）
 pnpm run package:host   # 构建自包含无头主机发行包（dist/release/metis-host-<os>-<arch>.tar.gz）
 pnpm run smoke:server   # 真实主机运行冒烟测试
 pnpm run smoke:desktop  # Desktop 私有本地 Server 冒烟测试
@@ -44,7 +46,7 @@ printf '%s\n\n%s\n' "$TITLE" "$BODY" | pnpm run check:commit -- -
 
 按改动面选择最快的验证层级，不要每次改代码都走完整打包流程：
 
-1. **秒级（单包逻辑与门禁）**：针对改动包运行单测（如 `pnpm --filter @metis/hub test`）或 `pnpm run ci:checks`，全量逻辑门禁 `pnpm run ci` 通常在十秒内完成。
+1. **秒级（单包逻辑与门禁）**：针对改动包运行单测（如 `pnpm --filter @metis/hub test`）或 `pnpm run ci:checks`；完整本地门禁 `pnpm run ci` 会额外运行 `lint` 与 `verify:ui`。
 2. **十秒级（多机链路隔离联调）**：运行 `pnpm run dev:stack`，在隔离目录 `.metis-dev` 下同时拉起开发态 Hub（默认 `127.0.0.1:4781`）与一个自动注册的开发态本地 Server，零风险验证登录、代理与切换，绝不触碰生产 `~/.metis`。
 3. **分钟级（真实运行时与发版前验收）**：运行 `pnpm run smoke:server` 与 `pnpm run smoke:desktop` 校验真实运行时冷启动与 Desktop 托管进程回收。
 
@@ -86,3 +88,5 @@ printf '%s\n\n%s\n' "$TITLE" "$BODY" | pnpm run check:commit -- -
 | `ci.yml` → `workspace (ubuntu / macos / windows)` | 三平台并行执行 `pnpm run ci:workspace`（构建、类型检查、单元测试） |
 | `commits.yml` → `conventional commits` | 校验 PR 标题（英文 Conventional Commit）与正文 |
 | `pr-guard.yml` → `pr guard` | 对 PR 改动执行密钥泄露扫描 |
+
+`pnpm run lint` 与 `pnpm run verify:ui` 已纳入本地 `pnpm run ci`，但不会进入 GitHub CI：`ci.yml` 只调用 `ci:checks` 与 `ci:workspace`。

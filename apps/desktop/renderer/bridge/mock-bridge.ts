@@ -96,14 +96,32 @@ function sessionOrAncestorMatchesWorkspace(
 export function createMockBridge(fixture: FixtureName): RendererBridge {
   const state = buildFixtureSnapshot(fixture);
   state.diffRevisionByCwd = {};
+  const hydrationTarget =
+    fixture === "hydrating" ? buildFixtureSnapshot("normal") : null;
   const listeners = new Set<(snapshot: DesktopSnapshot) => void>();
   let seqCounter = 100;
   const nextId = (prefix: string): string => `${prefix}-${++seqCounter}`;
+  let hydrationTimer: ReturnType<typeof setTimeout> | undefined;
+  let hydrationApplied = false;
 
   const emit = (): void => {
     recomputeHostCounts(state);
     const copy = structuredClone(state);
     listeners.forEach((fn) => fn(copy));
+  };
+
+  // Simulate the real Electron bridge: first a synchronous empty snapshot is
+  // rendered (no active session), then host hydration asynchronously emits a
+  // populated snapshot. This exercises the null -> session transition that
+  // SSR snapshot tests and static fixtures never render.
+  const scheduleHydration = (): void => {
+    if (!hydrationTarget || hydrationApplied || hydrationTimer !== undefined) return;
+    hydrationTimer = setTimeout(() => {
+      hydrationTimer = undefined;
+      hydrationApplied = true;
+      Object.assign(state, hydrationTarget);
+      emit();
+    }, 150);
   };
 
   const ensureCommandsForSession = (session: SessionItem): void => {
@@ -1435,6 +1453,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
     },
     subscribe(listener) {
       listeners.add(listener);
+      scheduleHydration();
       return () => {
         listeners.delete(listener);
       };

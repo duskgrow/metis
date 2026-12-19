@@ -9,7 +9,16 @@ import { chromium, _electron as electron } from 'playwright-core'
 const DESKTOP_DIR = resolve(fileURLToPath(new URL('.', import.meta.url)), '..')
 const DIST_DIR = join(DESKTOP_DIR, 'dist', 'renderer')
 const SNAPSHOT_DIR = join(resolve(DESKTOP_DIR, '..', '..'), '.metis-dev', 'ui-snapshots')
-const FIXTURES = ['normal', 'empty', 'running', 'approval', 'question', 'offline']
+const FIXTURES = [
+  { name: 'normal' },
+  { name: 'empty' },
+  { name: 'running' },
+  { name: 'approval' },
+  { name: 'question' },
+  { name: 'offline' },
+  // Simulates Electron's initial empty snapshot hydrating into an active session.
+  { name: 'hydrating', readySelector: '[data-testid="session-telemetry-strip"]' },
+]
 const THEMES = ['light', 'dark']
 const VIEWPORTS = [{ name: '1440x900', width: 1440, height: 900 }, { name: '960x720', width: 960, height: 720 }]
 const LANDMARKS = ['[data-testid="topbar"]', '[data-testid="sidebar"]', '[data-testid="main-pane"]', '[data-testid="global-statusbar"]']
@@ -70,13 +79,15 @@ async function verifyMatrix(page, baseUrl) {
   const captured = [], failures = []
   for (const vp of VIEWPORTS) {
     await page.setViewportSize({ width: vp.width, height: vp.height })
-    for (const fixture of FIXTURES) {
+    for (const fixtureSpec of FIXTURES) {
+      const fixture = fixtureSpec.name
       for (const theme of THEMES) {
         const pageErrors = [], consoleErrors = []
         const onErr = (err) => pageErrors.push(err.message), onCon = (msg) => { if (msg.type() === 'error') consoleErrors.push(msg.text()) }
         page.on('pageerror', onErr); page.on('console', onCon)
         await page.goto(`${baseUrl}/?fixture=${fixture}&theme=${theme}`, { waitUntil: 'networkidle' })
         await page.waitForSelector('[data-testid="main-pane"]', { timeout: 10000 })
+        if (fixtureSpec.readySelector) await page.waitForSelector(fixtureSpec.readySelector, { state: 'visible', timeout: 10000 })
         const check = await page.evaluate((selectors) => ({
           overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
           themeAttr: document.documentElement.dataset.theme,

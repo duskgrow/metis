@@ -294,7 +294,13 @@ export interface SettingsNamespaceSchema extends BaseSettingsNamespaceSchema {
 
 export type ThemeMode = "light" | "dark";
 export type FixtureName =
-  "normal" | "empty" | "running" | "approval" | "question" | "offline";
+  | "normal"
+  | "empty"
+  | "running"
+  | "approval"
+  | "question"
+  | "offline"
+  | "hydrating";
 export type PrimaryTab = "sessions" | "work";
 export type SessionGroupBy = "status" | "project";
 export type ReadingDensity = "compact" | "standard" | "detailed";

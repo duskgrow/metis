@@ -1440,6 +1440,43 @@ export function ConversationPane({
     [bridge, sessionId],
   );
 
+  const handleExecuteArtifactCommand = useCallback(
+    async (query: string) => {
+      if (!session) return;
+      let list: readonly MetisSessionArtifact[] = session.artifacts ?? [];
+      if (
+        list.length === 0 &&
+        !session.isDraft &&
+        !hostOffline &&
+        bridge.listSessionArtifacts
+      ) {
+        try {
+          list = await bridge.listSessionArtifacts(session.id);
+        } catch {
+          list = session.artifacts ?? [];
+        }
+      }
+      if (list.length === 0) {
+        emitInfoToast("当前会话暂无产物文档");
+        return;
+      }
+      const trimmed = query.trim();
+      const matched = findArtifactByQuery(list, trimmed);
+      if (trimmed && !matched) {
+        emitInfoToast(`未找到匹配「${trimmed}」的产物文档，已打开产物列表`);
+        dispatchOpenArtifact({ sessionId: session.id });
+        return;
+      }
+      dispatchOpenArtifact({
+        sessionId: session.id,
+        ...(matched
+          ? { artifactId: matched.id, relativePath: matched.relativePath }
+          : {}),
+      });
+    },
+    [bridge, hostOffline, session],
+  );
+
   if (!session) {
     const landingWs = activeWorkspace ?? snapshot.activeWorkspace ?? null;
     if (landingWs) {
@@ -2062,43 +2099,6 @@ export function ConversationPane({
     onSendPrompt(session.id, text, mode);
     return undefined;
   };
-  const handleExecuteArtifactCommand = useCallback(
-    async (query: string) => {
-      if (!session) return;
-      let list: readonly MetisSessionArtifact[] = session.artifacts ?? [];
-      if (
-        list.length === 0 &&
-        !session.isDraft &&
-        !hostOffline &&
-        bridge.listSessionArtifacts
-      ) {
-        try {
-          list = await bridge.listSessionArtifacts(session.id);
-        } catch {
-          list = session.artifacts ?? [];
-        }
-      }
-      if (list.length === 0) {
-        emitInfoToast("当前会话暂无产物文档");
-        return;
-      }
-      const trimmed = query.trim();
-      const matched = findArtifactByQuery(list, trimmed);
-      if (trimmed && !matched) {
-        emitInfoToast(`未找到匹配「${trimmed}」的产物文档，已打开产物列表`);
-        dispatchOpenArtifact({ sessionId: session.id });
-        return;
-      }
-      dispatchOpenArtifact({
-        sessionId: session.id,
-        ...(matched
-          ? { artifactId: matched.id, relativePath: matched.relativePath }
-          : {}),
-      });
-    },
-    [bridge, hostOffline, session],
-  );
-
   const handleEditAndFork = async (
     target: { readonly atSeq?: number; readonly cursorId?: string },
     content: string,
