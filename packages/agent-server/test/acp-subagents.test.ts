@@ -702,6 +702,126 @@ describe('ACP subagents materialization, agy discovery/hydration, persistence, a
     }
   })
 
+  it('does not regress persisted completed tool calls back to in_progress when hydrating modern snapshots', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-subagent-legacy-'))
+    const workDir = join(dir, 'workspace')
+    mkdirSync(workDir, { recursive: true })
+    const configFile = join(dir, 'acp-engines.json')
+    const clock = 1_700_300_000_000
+    const parentDriverId = 'agy-parent-legacy'
+    const childDriverId = 'agy-child-legacy'
+    const childId = makeAcpSubagentSessionId('agy', childDriverId)
+
+    const completedTool = {
+      toolCallId: 'tc-legacy-1',
+      name: 'run_command',
+      title: 'Legacy command',
+      status: 'completed' as const,
+      rawInput: { CommandLine: 'pnpm test' },
+      rawOutput: { exitCode: 0, output: 'ok' },
+    }
+
+    const makeDiscover = () => async (parentId: string) => [
+      {
+        childDriverSessionId: childDriverId,
+        parentDriverSessionId: parentId,
+        title: 'Legacy Tool Analyst',
+        role: 'Legacy Tool Analyst',
+        typeName: 'analysis',
+        state: 'idle' as const,
+        lastTurnCompleted: true,
+        createdAtMs: clock,
+        updatedAtMs: clock,
+      },
+    ]
+
+    const service1 = new MetisAcpService({
+      configFile,
+      agyBrainDir: join(dir, 'brain'),
+      now: () => clock,
+      spawnImpl: () => createFakeSubagentAcpController(parentDriverId).spawn(),
+      discoverAgySubagents: makeDiscover(),
+      readAgySubagentTranscriptEntries: async (_childId, opts) => [
+        {
+          event: {
+            kind: 'tool_call' as const,
+            sessionId: opts?.sessionId ?? childDriverId,
+            tool: completedTool,
+          },
+          timestampMs: clock - 1_000,
+        },
+      ],
+    })
+    try {
+      await service1.createSession({ driverId: 'agy', cwd: workDir })
+      const handler = createAcpFetchHandler(service1)
+      await handler(new Request(`http://127.0.0.1${ACP_ROUTES.sessions}`))
+      await handler(
+        new Request(
+          `http://127.0.0.1${ACP_ROUTES.sessionEvents}?sessionId=${encodeURIComponent(childId)}&sinceSeq=0`,
+        ),
+      )
+      const before = service1
+        .getSessionEvents(childId, 0)
+        .events.filter((e) => e.event.kind === 'tool_call')
+      assert.equal(before.length, 1)
+      assert.equal(before[0]?.event.kind === 'tool_call' && before[0].event.tool.status, 'completed')
+    } finally {
+      await service1.dispose()
+    }
+
+    // Restart with a modern parser snapshot that emits in_progress + completed
+    // for the same legacy toolCallId.
+    const service2 = new MetisAcpService({
+      configFile,
+      agyBrainDir: join(dir, 'brain'),
+      now: () => clock + 2_000,
+      spawnImpl: () => createFakeSubagentAcpController(parentDriverId).spawn(),
+      discoverAgySubagents: async () => [],
+      readAgySubagentTranscriptEntries: async (_childId, opts) => {
+        const sessionId = opts?.sessionId ?? childDriverId
+        return [
+          {
+            event: {
+              kind: 'tool_call' as const,
+              sessionId,
+              tool: {
+                toolCallId: completedTool.toolCallId,
+                name: completedTool.name,
+                title: completedTool.title,
+                status: 'in_progress' as const,
+                rawInput: completedTool.rawInput,
+              },
+            },
+            timestampMs: clock - 1_000,
+          },
+          {
+            event: {
+              kind: 'tool_call' as const,
+              sessionId,
+              tool: completedTool,
+            },
+            timestampMs: clock - 500,
+          },
+        ]
+      },
+    })
+    try {
+      await service2.ensurePersistedSessionsLoaded()
+      await service2.hydrateSessionEvents(childId, { force: true })
+      const after = service2
+        .getSessionEvents(childId, 0)
+        .events.filter((e) => e.event.kind === 'tool_call')
+      assert.equal(after.length, 1)
+      const finalTool = after[after.length - 1]?.event
+      assert.equal(finalTool?.kind, 'tool_call')
+      assert.equal(finalTool?.kind === 'tool_call' && finalTool.tool.status, 'completed')
+    } finally {
+      await service2.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
   it('persists child subagent metadata & parent subagentChildren across restarts and enforces read-only + cascade guards', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'metis-acp-subagent-persist-'))
     const workDir = join(dir, 'workspace')

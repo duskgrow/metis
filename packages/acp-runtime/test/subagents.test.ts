@@ -775,6 +775,192 @@ describe('packages/acp-runtime agy subagent bridge', () => {
     }
   })
 
+  it('resolves background task tool calls from completion notices and keeps state running while waiting', async () => {
+    const brainDir = await mkdtemp(join(tmpdir(), 'metis-agy-background-'))
+    const parentId = 'parent-bg-001'
+    const childId = 'child-bg-001'
+    const okChildId = 'child-bg-cancel-001'
+
+    try {
+      const subDir = join(brainDir, parentId, '.system_generated', 'subagents')
+      const logsDir = join(brainDir, childId, '.system_generated', 'logs')
+      const cancelLogsDir = join(brainDir, okChildId, '.system_generated', 'logs')
+      await mkdir(subDir, { recursive: true })
+      await mkdir(logsDir, { recursive: true })
+      await mkdir(cancelLogsDir, { recursive: true })
+
+      const writeMeta = async (id: string, role: string, spawnStepIndex: number): Promise<void> => {
+        await writeFile(
+          join(subDir, `${id}.json`),
+          JSON.stringify({
+            conversationId: id,
+            subagentDescriptor: { typeName: 'builder', role },
+            state: 'SUBAGENT_STATE_ALIVE',
+            spawnStepIndex,
+          }),
+          'utf8',
+        )
+      }
+      await writeMeta(childId, 'Background Builder', 1)
+      await writeMeta(okChildId, 'Cancelled Builder', 2)
+
+      const transcriptPath = join(logsDir, 'transcript_full.jsonl')
+      const baseLines = [
+        {
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-19T01:00:00.000Z',
+          content: 'Run the test suite.',
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-19T01:00:01.000Z',
+          tool_calls: [
+            {
+              name: 'run_command',
+              args: { CommandLine: 'pnpm test', toolSummary: 'Run tests' },
+            },
+          ],
+        },
+        {
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'RUNNING',
+          created_at: '2026-12-19T01:00:02.000Z',
+          content: `Created At: 2026-12-19T01:00:02.000Z\nTool is running as a background task with task id: ${childId}/task-2\nTask Description: pnpm test`,
+        },
+        {
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-19T01:00:03.000Z',
+          content: 'Waiting for the test command to finish.',
+        },
+      ]
+      await writeFile(
+        transcriptPath,
+        baseLines.map((l) => JSON.stringify(l)).join('\n') + '\n',
+        'utf8',
+      )
+
+      // A "Waiting for ..." planner response with an unfinished background task
+      // must not be reported as a completed turn.
+      const waitingSnaps = await discoverAgySubagents(parentId, { brainDir })
+      const waitingSnap = waitingSnaps.find((s) => s.childDriverSessionId === childId)
+      assert.equal(waitingSnap?.state, 'running')
+      assert.notEqual(waitingSnap?.lastTurnCompleted, true)
+
+      const doneLines = [
+        ...baseLines,
+        {
+          step_index: 4,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-19T01:00:08.000Z',
+          content: `The following is a <SYSTEM_MESSAGE>\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-19T01:00:08.000Z sender=${childId}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id "${childId}/task-2" finished with result:\nDuration: 5s\nCommand exited with code 0.\n\nCommand output:\nall green`,
+        },
+        {
+          step_index: 5,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-19T01:00:09.000Z',
+          content: 'Tests passed.',
+        },
+      ]
+      await writeFile(
+        transcriptPath,
+        doneLines.map((l) => JSON.stringify(l)).join('\n') + '\n',
+        'utf8',
+      )
+      const doneSnaps = await discoverAgySubagents(parentId, { brainDir })
+      const doneSnap = doneSnaps.find((s) => s.childDriverSessionId === childId)
+      assert.equal(doneSnap?.state, 'idle')
+      assert.equal(doneSnap?.lastTurnCompleted, true)
+
+      const events = await readAgySubagentTranscript(childId, {
+        brainDir,
+        parentDriverSessionId: parentId,
+        sessionId: `acp-agy-sub-${childId}`,
+      })
+      const runToolEvents = events.filter(
+        (e) => e.kind === 'tool_call' && e.tool.toolCallId === 'agy-step-1-tc-0',
+      )
+      const finalRunTool = runToolEvents[runToolEvents.length - 1]
+      assert.ok(finalRunTool && finalRunTool.kind === 'tool_call')
+      assert.equal(finalRunTool.tool.status, 'completed')
+      assert.match(finalRunTool.tool.textContent ?? '', /all green/)
+      assert.deepEqual(finalRunTool.tool.rawOutput, {
+        output: 'Duration: 5s\nCommand exited with code 0.\n\nCommand output:\nall green',
+        exitCode: 0,
+      })
+
+      // Cancelled background tasks settle as cancelled rather than staying in_progress.
+      await writeFile(
+        join(cancelLogsDir, 'transcript_full.jsonl'),
+        [
+          {
+            step_index: 0,
+            source: 'SYSTEM',
+            type: 'SYSTEM_MESSAGE',
+            status: 'DONE',
+            created_at: '2026-12-19T01:01:00.000Z',
+            content: 'Run a long command.',
+          },
+          {
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-12-19T01:01:01.000Z',
+            tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 99' } }],
+          },
+          {
+            step_index: 2,
+            source: 'MODEL',
+            type: 'GENERIC',
+            status: 'RUNNING',
+            created_at: '2026-12-19T01:01:02.000Z',
+            content: `Tool is running as a background task with task id: ${okChildId}/task-2\nTask Description: sleep 99`,
+          },
+          {
+            step_index: 3,
+            source: 'SYSTEM',
+            type: 'SYSTEM_MESSAGE',
+            status: 'DONE',
+            created_at: '2026-12-19T01:01:04.000Z',
+            content: `[Message] timestamp=2026-12-19T01:01:04.000Z sender=${okChildId}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id "${okChildId}/task-2" was canceled with result:\nTool execution was canceled`,
+          },
+        ]
+          .map((l) => JSON.stringify(l))
+          .join('\n') + '\n',
+        'utf8',
+      )
+      const cancelEvents = await readAgySubagentTranscript(okChildId, {
+        brainDir,
+        parentDriverSessionId: parentId,
+        sessionId: `acp-agy-sub-${okChildId}`,
+      })
+      const cancelTool = cancelEvents
+        .filter(
+          (e) => e.kind === 'tool_call' && e.tool.toolCallId === 'agy-step-1-tc-0',
+        )
+        .at(-1)
+      assert.ok(cancelTool && cancelTool.kind === 'tool_call')
+      assert.equal(cancelTool.tool.status, 'cancelled')
+    } finally {
+      await safeRemoveTree(brainDir)
+    }
+  })
+
   it('falls back to transcript.jsonl and parent inbox reply when transcript_full.jsonl is missing', async () => {
     const brainDir = await mkdtemp(join(tmpdir(), 'metis-agy-fallback-'))
     const parentId = 'parent-uuid-1'

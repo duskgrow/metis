@@ -2031,6 +2031,10 @@ function eventSignature(event: AcpSessionEvent): string {
   return JSON.stringify(event)
 }
 
+function isTerminalToolCallStatus(status: string | undefined): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'error'
+}
+
 function diffHydratedTranscriptEvents(
   tracked: TrackedSession,
   state: AgyChildHydrationState | undefined,
@@ -2040,6 +2044,15 @@ function diffHydratedTranscriptEvents(
   readonly emittedCounts: Map<string, number>
 } {
   const emittedCounts = new Map<string, number>(state?.emittedCounts)
+  const lastEmittedToolSig = new Map<string, string>()
+  const lastEmittedToolStatus = new Map<string, string | undefined>()
+  for (const env of tracked.events) {
+    if (env.event.kind === 'tool_call') {
+      const toolCallId = env.event.tool.toolCallId
+      lastEmittedToolSig.set(toolCallId, eventSignature(env.event))
+      lastEmittedToolStatus.set(toolCallId, env.event.tool.status)
+    }
+  }
   if (!state && tracked.events.length > 0) {
     for (const env of tracked.events) {
       const sig = eventSignature(env.event)
@@ -2047,10 +2060,48 @@ function diffHydratedTranscriptEvents(
     }
   }
 
+  const lastToolIndex = new Map<string, number>()
+  for (let i = 0; i < nextEntries.length; i += 1) {
+    const ev = nextEntries[i]!.event
+    if (ev.kind === 'tool_call') lastToolIndex.set(ev.tool.toolCallId, i)
+  }
+
   const seenInSnapshot = new Map<string, number>()
   const toAppend: AgySubagentTranscriptEntry[] = []
-  for (const entry of nextEntries) {
-    const sig = eventSignature(entry.event)
+  for (let i = 0; i < nextEntries.length; i += 1) {
+    const entry = nextEntries[i]!
+    const ev = entry.event
+    if (ev.kind === 'tool_call') {
+      const toolCallId = ev.tool.toolCallId
+      const sig = eventSignature(ev)
+      const prevStatus = lastEmittedToolStatus.get(toolCallId)
+      if (lastToolIndex.get(toolCallId) !== i) {
+        // Intermediate state for a tool whose final snapshot state is later in
+        // this batch. Never regress an already-settled legacy tool back to
+        // in_progress just because a newer parser also emits starts.
+        if (isTerminalToolCallStatus(prevStatus) && prevStatus !== ev.tool.status) continue
+        const occ = (seenInSnapshot.get(sig) ?? 0) + 1
+        seenInSnapshot.set(sig, occ)
+        const alreadyEmitted = emittedCounts.get(sig) ?? 0
+        if (occ > alreadyEmitted) {
+          toAppend.push(entry)
+          emittedCounts.set(sig, alreadyEmitted + 1)
+          lastEmittedToolSig.set(toolCallId, sig)
+          lastEmittedToolStatus.set(toolCallId, ev.tool.status)
+        }
+        continue
+      }
+      if (lastEmittedToolSig.get(toolCallId) === sig) continue
+      if (isTerminalToolCallStatus(prevStatus) && !isTerminalToolCallStatus(ev.tool.status)) {
+        continue
+      }
+      toAppend.push(entry)
+      emittedCounts.set(sig, (emittedCounts.get(sig) ?? 0) + 1)
+      lastEmittedToolSig.set(toolCallId, sig)
+      lastEmittedToolStatus.set(toolCallId, ev.tool.status)
+      continue
+    }
+    const sig = eventSignature(ev)
     const occ = (seenInSnapshot.get(sig) ?? 0) + 1
     seenInSnapshot.set(sig, occ)
     const alreadyEmitted = emittedCounts.get(sig) ?? 0

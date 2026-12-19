@@ -56,6 +56,10 @@ type Rec = Record<string, unknown>
 
 const DEFAULT_IDLE_STALE_THRESHOLD_MS = 10_000
 const REPLY_PREVIEW_MAX_CHARS = 240
+const BACKGROUND_TASK_STARTED_RE =
+  /Tool is running as a background task with task id:\s*([^\s\n]+)/i
+const BACKGROUND_TASK_FINISHED_RE =
+  /Task id "([^"]+)"\s+(?:finished|was\s+cancel(?:l)?ed)\s+with result:\s*/i
 
 const isRec = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v)
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
@@ -227,6 +231,7 @@ async function inspectTranscriptSummary(
   let sawOutputTokens = false
   let latestContextUsedTokens: number | undefined
   let turnCount = 0
+  const pendingBackgroundTasks = new Set<string>()
 
   for (const line of rawText.split(/\r?\n/)) {
     const trimmed = line.trim()
@@ -286,6 +291,14 @@ async function inspectTranscriptSummary(
         }
       }
     }
+    // Long-running commands execute asynchronously in agy ("background tasks").
+    // Track their lifetime by task id so a "Waiting for ..." planner response
+    // does not prematurely look like a completed turn while a task still runs.
+    const entryContent = typeof parsed.content === 'string' ? parsed.content : ''
+    const startedTaskId = entryContent.match(BACKGROUND_TASK_STARTED_RE)?.[1]
+    if (startedTaskId) pendingBackgroundTasks.add(startedTaskId)
+    const finishedTaskId = entryContent.match(BACKGROUND_TASK_FINISHED_RE)?.[1]
+    if (finishedTaskId) pendingBackgroundTasks.delete(finishedTaskId)
     lastEntry = parsed
   }
 
@@ -336,6 +349,7 @@ async function inspectTranscriptSummary(
 
   const isTerminalDone =
     !isTerminalError &&
+    pendingBackgroundTasks.size === 0 &&
     ((lastType === 'PLANNER_RESPONSE' &&
       (lastStatus === 'DONE' || lastStatus === 'COMPLETED') &&
       !lastHasToolCalls) ||
@@ -626,6 +640,7 @@ export async function readAgySubagentTranscriptEntries(
     }
 
     const pendingTools: PendingToolCall[] = []
+    const backgroundTools = new Map<string, PendingToolCall>()
     let sawFirstSystemMessage = false
 
     for (const line of rawText.split(/\r?\n/)) {
@@ -656,6 +671,48 @@ export async function readAgySubagentTranscriptEntries(
       const exitCode = num(entry.exit_code)
 
       if (type === 'SYSTEM_MESSAGE' || (source === 'USER' && content !== undefined)) {
+        if (type === 'SYSTEM_MESSAGE' && content) {
+          const finishedMatch = BACKGROUND_TASK_FINISHED_RE.exec(content)
+          if (finishedMatch) {
+            const taskId = finishedMatch[1]!
+            const pending = backgroundTools.get(taskId)
+            if (pending) {
+              backgroundTools.delete(taskId)
+              const resultText = content.slice(finishedMatch.index + finishedMatch[0].length).trim()
+              const exitCodeMatch = resultText.match(/Command exited with code (-?\d+)/i)
+              const exitCode = exitCodeMatch ? Number(exitCodeMatch[1]) : undefined
+              const cancelled = /was\s+cancel(?:l)?ed/i.test(finishedMatch[0])
+              const failed =
+                !cancelled &&
+                ((exitCode !== undefined && exitCode !== 0) ||
+                  /terminated by signal|command was terminated/i.test(resultText))
+              const toolStatus = cancelled ? 'cancelled' : failed ? 'failed' : 'completed'
+              pushEvent(
+                {
+                  kind: 'tool_call',
+                  sessionId: targetSessionId,
+                  tool: {
+                    toolCallId: pending.toolCallId,
+                    name: pending.name,
+                    ...(pending.title ? { title: pending.title } : {}),
+                    status: toolStatus,
+                    ...(pending.args !== undefined ? { rawInput: pending.args } : {}),
+                    ...(resultText ? { textContent: resultText } : {}),
+                    ...(exitCode !== undefined || resultText
+                      ? {
+                          rawOutput: {
+                            ...(resultText ? { output: resultText } : {}),
+                            ...(exitCode !== undefined ? { exitCode } : {}),
+                          },
+                        }
+                      : {}),
+                  },
+                },
+                eventTs,
+              )
+            }
+          }
+        }
         if (content && content.trim()) {
           const isInitialPrompt = !sawFirstSystemMessage
           sawFirstSystemMessage = true
@@ -826,6 +883,10 @@ export async function readAgySubagentTranscriptEntries(
             : content
 
         if (matched) {
+          const backgroundTaskId = textContent?.match(BACKGROUND_TASK_STARTED_RE)?.[1]
+          if (backgroundTaskId) {
+            backgroundTools.set(backgroundTaskId, matched)
+          }
           pushEvent(
             {
               kind: 'tool_call',
