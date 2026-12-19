@@ -578,7 +578,7 @@ test("applyMetisSessionEventsToDesktopState is strictly idempotent when re-apply
   assert.equal(state.messagesBySession["s-idem"]?.[0]?.thinking, "Think ");
   assert.equal(state.messagesBySession["s-idem"]?.[0]?.content, "Final ID-less message");
 
-  // A truncated resync replay updates ID-less assistant_message in place without duplicating it
+  // A truncated resync replay performs a clean rebuild from the authoritative replay payload
   const truncatedBatch: HostSessionEventsResponse = {
     sessionId: "s-idem",
     protocol: "dsh",
@@ -586,6 +586,32 @@ test("applyMetisSessionEventsToDesktopState is strictly idempotent when re-apply
     hasMore: false,
     truncated: true,
     events: [
+      {
+        seq: 1,
+        sessionId: "s-idem",
+        protocol: "dsh",
+        timestampMs: 1_700_000_001_000,
+        kind: "thinking_delta",
+        messageId: "m-1",
+        text: "Think ",
+      },
+      {
+        seq: 2,
+        sessionId: "s-idem",
+        protocol: "dsh",
+        timestampMs: 1_700_000_001_100,
+        kind: "assistant_delta",
+        messageId: "m-1",
+        text: "Answer",
+      },
+      {
+        seq: 3,
+        sessionId: "s-idem",
+        protocol: "dsh",
+        timestampMs: 1_700_000_001_200,
+        kind: "assistant_message",
+        text: "Final ID-less message",
+      },
       {
         seq: 4,
         sessionId: "s-idem",
@@ -599,8 +625,6 @@ test("applyMetisSessionEventsToDesktopState is strictly idempotent when re-apply
   applyMetisSessionEventsToDesktopState(state, "local", truncatedBatch);
   assert.equal(state.messagesBySession["s-idem"]?.length, 2);
 });
-
-
 test("applyMetisSessionEventsToDesktopState handles plan_update (set + remove), question_request (form + url), question_resolved, and state_change.configOptions", () => {
   const state = buildInitialLiveSnapshot();
   state.hosts = [makeHost()] as never;
@@ -1129,4 +1153,515 @@ test("applyMetisSessionEventsToDesktopState handles M3 compaction_update, rich u
       ?.remainingPercent,
     88,
   );
+});
+
+test("applyMetisSessionEventsToDesktopState handles subagent events, rich response metadata, and child diff bumps", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [
+    makeSession("acp-agy-parent", {
+      provider: "acp:agy",
+      engineLabel: "Antigravity",
+      status: "running",
+      cwd: "/repo/metis",
+    }),
+  ];
+
+  const batch1: HostSessionEventsResponse = {
+    sessionId: "acp-agy-parent",
+    protocol: "acp",
+    lastSeq: 2,
+    hasMore: false,
+    state: "running",
+    subagentTiming: {
+      settledMs: 0,
+      active: { since: 1_700_000_000_000, through: 1_700_000_002_000 },
+    },
+    subagentLabel: "Lead Orchestrator",
+    subagentName: "orchestrator",
+    subagentCanCancel: true,
+    events: [
+      {
+        seq: 1,
+        sessionId: "acp-agy-parent",
+        protocol: "acp",
+        timestampMs: 1_700_000_001_000,
+        kind: "subagent",
+        childSessionId: "child-uuid-1",
+        title: "Codebase Researcher",
+        description: "research",
+        state: "running",
+        subagentMode: "one-shot",
+        canCancel: true,
+        model: "gemini-4-flash",
+        effort: "medium",
+        usage: {
+          contextUsedTokens: 12_000,
+          contextWindowTokens: 100_000,
+          inputTokens: 2_000,
+          cacheReadTokens: 10_000,
+          outputTokens: 500,
+        },
+      },
+    ],
+  };
+
+  const r1 = applyMetisSessionEventsToDesktopState(state, "local", batch1);
+  assert.equal(r1.changed, true);
+
+  const parent = state.sessions.find((s) => s.id === "acp-agy-parent")!;
+  assert.equal(parent.subagentLabel, "Lead Orchestrator");
+  assert.equal(parent.subagentName, "orchestrator");
+  assert.equal(parent.subagentCanCancel, true);
+  assert.equal(parent.subagentTiming?.active?.since, 1_700_000_000_000);
+  assert.equal(parent.subagentChildren?.length, 1);
+  assert.equal(parent.subagentChildren?.[0]?.id, "acp-agy-sub-child-uuid-1");
+
+  const child = state.sessions.find((s) => s.id === "acp-agy-sub-child-uuid-1");
+  assert.ok(child);
+  assert.equal(child.origin, "subagent");
+  assert.equal(child.parentSessionId, "acp-agy-parent");
+  assert.equal(child.subagentLabel, "Codebase Researcher");
+  assert.equal(child.subagentName, "research");
+  assert.equal(child.subagentCanCancel, true);
+  assert.equal(child.model, "gemini-4-flash");
+  assert.equal(child.effort, "medium");
+  assert.equal(child.status, "running");
+  assert.equal(child.telemetry.contextUsedTokens, 12_000);
+  assert.equal(child.telemetry.cacheHitPct, 83);
+
+  // Live child transition running -> idle bumps diffRevisionByCwd
+  const batch2: HostSessionEventsResponse = {
+    sessionId: "acp-agy-parent",
+    protocol: "acp",
+    lastSeq: 3,
+    hasMore: false,
+    state: "running",
+    events: [
+      {
+        seq: 3,
+        sessionId: "acp-agy-parent",
+        protocol: "acp",
+        timestampMs: 1_700_000_005_000,
+        kind: "subagent",
+        childSessionId: "acp-agy-sub-child-uuid-1",
+        state: "idle",
+        canCancel: false,
+      },
+    ],
+  };
+  applyMetisSessionEventsToDesktopState(state, "local", batch2);
+  assert.equal(child.status, "idle");
+  assert.equal(child.subagentCanCancel, false);
+  assert.equal(state.diffRevisionByCwd?.["local::/repo/metis"], 1);
+});
+
+test("applyMetisSessionEventsToDesktopState maps user_message attachments and preserves optimistic mediaAttachments", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [makeSession("acp-agy-media", { provider: "acp:agy", status: "running" })];
+  state.messagesBySession["acp-agy-media"] = [
+    {
+      id: "u-opt-media",
+      seq: 1,
+      role: "user",
+      content: "",
+      mediaAttachments: [
+        {
+          id: "opt-img-1",
+          kind: "image",
+          mediaType: "image/png",
+          name: "shot.png",
+          dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+        },
+      ],
+      timestamp: "10:00",
+    },
+  ];
+
+  const batch: HostSessionEventsResponse = {
+    sessionId: "acp-agy-media",
+    protocol: "acp",
+    lastSeq: 2,
+    hasMore: false,
+    state: "running",
+    events: [
+      {
+        seq: 1,
+        sessionId: "acp-agy-media",
+        protocol: "acp",
+        timestampMs: 1_700_000_010_000,
+        kind: "user_message",
+        text: "",
+        attachments: [
+          {
+            type: "image",
+            attachmentId: "att-server-1",
+            mediaType: "image/png",
+            name: "shot.png",
+            bytes: 128,
+          },
+        ],
+      },
+      {
+        seq: 2,
+        sessionId: "acp-agy-media",
+        protocol: "acp",
+        timestampMs: 1_700_000_011_000,
+        kind: "user_message",
+        text: "With file",
+        attachments: [
+          {
+            type: "file",
+            attachmentId: "att-file-2",
+            mediaType: "text/plain",
+            name: "notes.txt",
+            bytes: 42,
+          },
+        ],
+      },
+    ],
+  };
+
+  applyMetisSessionEventsToDesktopState(state, "local", batch);
+  const msgs = state.messagesBySession["acp-agy-media"] ?? [];
+  assert.equal(msgs.length, 2);
+  // First message matched optimistic bubble in place and merged optimistic dataUrl onto server attachmentId
+  assert.equal(msgs[0]?.renderKey, "u-opt-media");
+  assert.equal(msgs[0]?.mediaAttachments?.[0]?.attachmentId, "att-server-1");
+  assert.equal(
+    msgs[0]?.mediaAttachments?.[0]?.dataUrl,
+    "data:image/png;base64,iVBORw0KGgo=",
+  );
+  // Second message carries file attachment metadata
+  assert.equal(msgs[1]?.mediaAttachments?.[0]?.kind, "file");
+  assert.equal(msgs[1]?.mediaAttachments?.[0]?.name, "notes.txt");
+});
+
+test("applyMetisSessionEventsToDesktopState handles truncated clean rebuild while preserving unmatched trailing optimistic users", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [makeSession("acp-agy-trunc", { provider: "acp:agy", status: "running" })];
+  state.messagesBySession["acp-agy-trunc"] = [
+    {
+      id: "stale-old-msg",
+      seq: 1,
+      role: "assistant",
+      content: "Stale partial content",
+      timestamp: "09:59",
+    },
+    {
+      id: "u-opt-pending",
+      seq: 2,
+      role: "user",
+      content: "Pending turn 2 prompt",
+      timestamp: "10:01",
+    },
+  ];
+
+  const truncatedResp: HostSessionEventsResponse = {
+    sessionId: "acp-agy-trunc",
+    protocol: "acp",
+    lastSeq: 2,
+    hasMore: false,
+    truncated: true,
+    state: "running",
+    events: [
+      {
+        seq: 1,
+        sessionId: "acp-agy-trunc",
+        protocol: "acp",
+        timestampMs: 1_700_000_020_000,
+        kind: "user_message",
+        text: "Turn 1 prompt",
+      },
+      {
+        seq: 2,
+        sessionId: "acp-agy-trunc",
+        protocol: "acp",
+        timestampMs: 1_700_000_021_000,
+        kind: "assistant_delta",
+        text: "Turn 1 reply",
+      },
+    ],
+  };
+
+  const res = applyMetisSessionEventsToDesktopState(state, "local", truncatedResp);
+  assert.equal(res.truncated, true);
+  assert.equal(res.changed, true);
+  const msgs = state.messagesBySession["acp-agy-trunc"] ?? [];
+  assert.deepEqual(
+    msgs.map((m) => [m.role, m.content]),
+    [
+      ["user", "Turn 1 prompt"],
+      ["assistant", "Turn 1 reply"],
+      ["user", "Pending turn 2 prompt"],
+    ],
+  );
+});
+
+test("applyMetisSessionEventsToDesktopState applies full usage telemetry and session_message subagent roles", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [
+    makeSession("acp-agy-sub-7", {
+      provider: "acp:agy",
+      origin: "subagent",
+      parentSessionId: "acp-agy-p",
+      status: "running",
+    }),
+  ];
+
+  const batch: HostSessionEventsResponse = {
+    sessionId: "acp-agy-sub-7",
+    protocol: "acp",
+    lastSeq: 6,
+    hasMore: false,
+    state: "idle",
+    events: [
+      {
+        seq: 1,
+        sessionId: "acp-agy-sub-7",
+        protocol: "acp",
+        timestampMs: 1_700_000_030_000,
+        kind: "user_message",
+        id: "task-1",
+        text: "Inspect ",
+        subagentRole: "delegated_task",
+        isChunk: true,
+      },
+      {
+        seq: 2,
+        sessionId: "acp-agy-sub-7",
+        protocol: "acp",
+        timestampMs: 1_700_000_030_100,
+        kind: "user_message",
+        id: "task-1",
+        text: "bridge files",
+        subagentRole: "delegated_task",
+        isChunk: true,
+      },
+      {
+        seq: 3,
+        sessionId: "acp-agy-sub-7",
+        protocol: "acp",
+        timestampMs: 1_700_000_031_000,
+        kind: "assistant_delta",
+        messageId: "reply-1",
+        text: "All clear.",
+        subagentRole: "child_reply",
+      },
+      {
+        seq: 4,
+        sessionId: "acp-agy-sub-7",
+        protocol: "acp",
+        timestampMs: 1_700_000_032_000,
+        kind: "system_notice",
+        id: "sys-note-1",
+        label: "system",
+        detail: "Subagent finished cleanly",
+        subagentRole: "system",
+      },
+      {
+        seq: 5,
+        sessionId: "acp-agy-sub-7",
+        protocol: "acp",
+        timestampMs: 1_700_000_032_500,
+        kind: "usage",
+        contextUsedTokens: 25_000,
+        contextWindowTokens: 100_000,
+        inputTokens: 5_000,
+        outputTokens: 1_200,
+        cacheReadTokens: 20_000,
+        cacheWriteTokens: 500,
+        cacheHitPct: 78,
+        tokPerSec: 84.5,
+        ttftMs: 310,
+        llmMs: 4_200,
+        toolMs: 900,
+        durationMs: 5_100,
+        stopReason: "end_turn",
+      },
+    ],
+  };
+
+  applyMetisSessionEventsToDesktopState(state, "local", batch);
+  const msgs = state.messagesBySession["acp-agy-sub-7"] ?? [];
+  assert.equal(msgs.length, 3);
+  assert.equal(msgs[0]?.role, "user");
+  assert.equal(msgs[0]?.content, "Inspect bridge files");
+  assert.equal(msgs[1]?.role, "assistant");
+  assert.equal(msgs[1]?.content, "All clear.");
+  assert.equal(msgs[1]?.streaming, false);
+  assert.equal(msgs[2]?.systemContext?.label, "子代理通知");
+  assert.equal(msgs[2]?.systemContext?.detail, "Subagent finished cleanly");
+
+  const tel = state.sessions[0]!.telemetry;
+  assert.equal(tel.contextUsedTokens, 25_000);
+  assert.equal(tel.contextWindow, 100_000);
+  assert.equal(tel.contextPct, 25);
+  assert.equal(tel.uncachedInputTokens, 5_000);
+  assert.equal(tel.outputTokens, 1_200);
+  assert.equal(tel.cacheReadTokens, 20_000);
+  assert.equal(tel.cacheWriteTokens, 500);
+  assert.equal(tel.cacheHitPct, 78);
+  assert.equal(tel.tokPerSec, 84.5);
+  assert.equal(tel.ttftMs, 310);
+  assert.equal(tel.llmMs, 4_200);
+  assert.equal(tel.toolMs, 900);
+});
+
+test("applyMetisSessionEventsToDesktopState fires side-effect callbacks and guards against resurrecting historical errors on replay", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.activeSessionId = "other-active";
+  state.sessions = [
+    makeSession("acp-bg-1", {
+      provider: "acp:agy",
+      status: "idle",
+      cwd: "/repo/metis",
+    }),
+  ];
+
+  const gitRefreshes: string[] = [];
+  const commandUpdates: string[] = [];
+
+  // 1. Initial replay (prevAppliedSeq === 0) with historical error must NOT resurrect into state.lastError or flip unread
+  const initialReplay: HostSessionEventsResponse = {
+    sessionId: "acp-bg-1",
+    protocol: "acp",
+    lastSeq: 2,
+    hasMore: false,
+    state: "idle",
+    events: [
+      {
+        seq: 1,
+        sessionId: "acp-bg-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_040_000,
+        kind: "user_message",
+        text: "Old turn",
+      },
+      {
+        seq: 2,
+        sessionId: "acp-bg-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_041_000,
+        kind: "turn_complete",
+        stopReason: "error",
+        error: "Historical network error",
+      },
+    ],
+  };
+  applyMetisSessionEventsToDesktopState(state, "local", initialReplay, {
+    onGitRefresh: (_h, _c, sid) => gitRefreshes.push(sid ?? ""),
+    onCommandsChanged: (_n, sid) => commandUpdates.push(sid),
+  });
+  assert.equal(state.lastError, null);
+  assert.equal(state.sessions[0]?.unread, false);
+  assert.equal(gitRefreshes.length, 0);
+
+  // 2. Truncated replay with historical error must also NOT resurrect into state.lastError
+  const truncatedErrorReplay: HostSessionEventsResponse = {
+    ...initialReplay,
+    truncated: true,
+  };
+  applyMetisSessionEventsToDesktopState(state, "local", truncatedErrorReplay);
+  assert.equal(state.lastError, null);
+
+  // 3. Live non-replay batch: file-modifying tool_call bumps diff, availableCommands fires onCommandsChanged,
+  // running -> idle flips unread & fires onGitRefresh, and live turn_complete error sets state.lastError
+  state.sessions[0]!.status = "running";
+  const liveBatch: HostSessionEventsResponse = {
+    sessionId: "acp-bg-1",
+    protocol: "acp",
+    lastSeq: 5,
+    hasMore: false,
+    state: "idle",
+    availableCommands: [
+      {
+        name: "review",
+        description: "Review diff",
+        source: "engine",
+        executionKind: "prompt",
+      },
+    ],
+    events: [
+      {
+        seq: 3,
+        sessionId: "acp-bg-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_050_000,
+        kind: "tool_call",
+        callId: "edit-1",
+        name: "edit_file",
+        toolKind: "edit",
+        status: "done",
+      },
+      {
+        seq: 4,
+        sessionId: "acp-bg-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_051_000,
+        kind: "turn_complete",
+        stopReason: "error",
+        error: "Live upstream failure",
+      },
+    ],
+  };
+  applyMetisSessionEventsToDesktopState(state, "local", liveBatch, {
+    onGitRefresh: (_h, _c, sid) => gitRefreshes.push(sid ?? ""),
+    onCommandsChanged: (_n, sid) => commandUpdates.push(sid),
+  });
+  assert.equal(state.diffRevisionByCwd?.["local::/repo/metis"], 2); // 1 from edit_file + 1 from running->idle
+  assert.equal(state.sessions[0]?.unread, true);
+  assert.deepEqual(gitRefreshes, ["acp-bg-1"]);
+  assert.deepEqual(commandUpdates, ["acp-bg-1"]);
+  assert.ok(state.lastError);
+});
+
+test("applyMetisSessionEventsToDesktopState keeps approval status when permission_request or pendingPermissions is active even if response.state is running", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [makeSession("acp-perm-1", { status: "running" })] as never;
+  state.activeSessionId = "acp-perm-1";
+
+  const batch: HostSessionEventsResponse = {
+    sessionId: "acp-perm-1",
+    protocol: "acp",
+    lastSeq: 1,
+    hasMore: false,
+    state: "running",
+    events: [
+      {
+        seq: 1,
+        sessionId: "acp-perm-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_060_000,
+        kind: "permission_request",
+        requestId: "perm-keep-1",
+        toolName: "bash",
+        command: "rm -rf build",
+        risk: "high",
+      },
+    ],
+  };
+
+  applyMetisSessionEventsToDesktopState(state, "local", batch);
+  assert.equal(state.pendingApprovalsBySession["acp-perm-1"]?.id, "perm-keep-1");
+  assert.equal(state.sessions[0]?.status, "approval");
+
+  // Explicit empty pendingPermissions clears the approval and allows transition back to running
+  const cleared: HostSessionEventsResponse = {
+    sessionId: "acp-perm-1",
+    protocol: "acp",
+    lastSeq: 2,
+    hasMore: false,
+    state: "running",
+    pendingPermissions: [],
+    events: [],
+  };
+  applyMetisSessionEventsToDesktopState(state, "local", cleared);
+  assert.equal(state.pendingApprovalsBySession["acp-perm-1"], undefined);
+  assert.equal(state.sessions[0]?.status, "running");
 });

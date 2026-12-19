@@ -6,9 +6,9 @@ import {
   type ElectronIpcResult,
 } from "./electron-ipc-types";
 import { formatUserError } from "./error-messages";
+import { getAttachedScopedErrorStore } from "./scoped-error-store";
 import {
   convertExternalEngineToProviderQuota,
-  convertExternalQuotaToProviderSnapshot,
   removeNodeQuota,
   replaceNodeQuotas,
   setNodeQuotaRefreshing,
@@ -19,6 +19,8 @@ import type {
   DesktopSnapshot,
   ExternalEngineInfo,
   ExternalQuotaSnapshot,
+  HostQuotasResponse,
+  ProviderQuotaSnapshot,
   RemoteDirectoryListing,
   RendererBridge,
 } from "./types";
@@ -193,6 +195,10 @@ export function createElectronProviderActions(
           p.settingsPath.join("/") === input.settingsPath.join("/"),
       );
       if (ready.length > 0) {
+        const store = getAttachedScopedErrorStore(state);
+        if (store) {
+          store.clearActionErrors(state.activeSessionId ?? undefined);
+        }
         state.lastError = null;
         const active = state.sessions.find(
           (s) => s.id === state.activeSessionId && s.hostId === nodeId,
@@ -455,52 +461,97 @@ export function createElectronProviderActions(
       return { ok: true };
     },
     async refreshExternalQuota(nodeId, driverId) {
-      if (!api.acp?.quota)
+      const invokeQuota:
+        | (() => Promise<ElectronIpcResult<HostQuotasResponse>> | undefined)
+        | undefined = api.runtime?.quotaRefresh
+        ? () =>
+            api.runtime?.quotaRefresh?.({
+              nodeId,
+              ...(driverId ? { sourceKey: `acp:${driverId}` } : {}),
+              mode: "manual",
+            })
+        : api.runtime?.quotas
+          ? () => api.runtime?.quotas?.({ nodeId })
+          : undefined;
+      if (!invokeQuota)
         return {
           ok: false,
           quotas: {},
-          error: "当前宿主暂不支持外部智能体引擎。",
+          error: "当前宿主暂不支持刷新外部引擎额度。",
         };
       const targetSourceKey = driverId ? `acp:${driverId}` : undefined;
       if (setNodeQuotaRefreshing(state, nodeId, targetSourceKey, true)) {
         emit();
       }
       try {
-        const res = await safeInvoke(() =>
-          api.acp?.quota({ nodeId, driverId, mode: "manual" }),
-        );
+        const res = await safeInvoke(invokeQuota);
         if (!res?.ok)
           return { ok: false, quotas: {}, error: formatUserError(res?.error) };
-        const data = isRec(res.data) ? res.data : {};
-        const quotas = isRec(data.quotas)
-          ? (data.quotas as Record<string, ExternalQuotaSnapshot | null>)
-          : {};
-        const returnedEngines = Array.isArray(data.engines)
-          ? (data.engines as ExternalEngineInfo[])
+        const returnedQuotas: readonly ProviderQuotaSnapshot[] = Array.isArray(
+          res.data?.quotas,
+        )
+          ? res.data.quotas
           : [];
-        for (const eng of returnedEngines) {
-          upsertExternalEngineInState(state, nodeId, eng);
-          const snap = convertExternalEngineToProviderQuota(eng);
-          if (snap) upsertNodeQuotaSnapshot(state, nodeId, snap);
-        }
+        replaceNodeQuotas(state, nodeId, returnedQuotas, {
+          pruneMissing: !targetSourceKey,
+        });
+        const quotas: Record<string, ExternalQuotaSnapshot | null> = {};
         const existingEngines = state.externalEnginesByNode?.[nodeId] ?? [];
-        for (const [id, q] of Object.entries(quotas)) {
-          if (!q) continue;
-          const matchedEngine =
-            returnedEngines.find((e) => e.id === id) ??
-            existingEngines.find((e) => e.id === id);
-          if (matchedEngine && !returnedEngines.some((e) => e.id === id)) {
+        for (const snap of returnedQuotas) {
+          const engineId =
+            snap.engineId?.trim() ||
+            (snap.sourceKey.startsWith("acp:")
+              ? snap.sourceKey.slice("acp:".length).trim()
+              : "");
+          if (!engineId) continue;
+          if (driverId && engineId !== driverId) continue;
+          const externalSource: ExternalQuotaSnapshot["source"] =
+            snap.source === "acp_protocol" || snap.source === "local_estimate"
+              ? snap.source
+              : "cli_probe";
+          const externalQuota: ExternalQuotaSnapshot = {
+            source: externalSource,
+            capturedAtMs: snap.capturedAtMs ?? snap.fetchedAt,
+            pools: snap.pools.map((pool) => ({
+              poolId: pool.poolId,
+              ...(pool.label ? { label: pool.label } : {}),
+              ...(pool.description ? { description: pool.description } : {}),
+              state: pool.state,
+              meters: pool.meters.map((meter) => ({
+                meterId: meter.meterId,
+                ...(meter.label ? { label: meter.label } : {}),
+                ...(meter.usedPercent !== undefined
+                  ? { usedPercent: meter.usedPercent }
+                  : {}),
+                ...(meter.usedAmount !== undefined
+                  ? { used: meter.usedAmount }
+                  : {}),
+                ...(meter.limitAmount !== undefined
+                  ? { limit: meter.limitAmount }
+                  : {}),
+                ...(meter.remainingAmount !== undefined
+                  ? { remaining: meter.remainingAmount }
+                  : {}),
+                ...(meter.unit ? { unit: meter.unit } : {}),
+                ...(meter.window ? { window: meter.window } : {}),
+                ...(meter.resetsAt ? { resetsAt: meter.resetsAt } : {}),
+                ...(meter.status === "ok" ||
+                meter.status === "warning" ||
+                meter.status === "exceeded"
+                  ? { status: meter.status }
+                  : {}),
+              })),
+            })),
+          };
+          quotas[engineId] = externalQuota;
+          const matchedEngine = existingEngines.find((e) => e.id === engineId);
+          if (matchedEngine) {
             upsertExternalEngineInState(state, nodeId, {
               ...matchedEngine,
-              quota: q,
+              ...(snap.tier ? { tier: { ...snap.tier } } : {}),
+              quota: externalQuota,
             });
           }
-          const snap = convertExternalQuotaToProviderSnapshot(
-            id,
-            q,
-            matchedEngine,
-          );
-          if (snap) upsertNodeQuotaSnapshot(state, nodeId, snap);
         }
         return { ok: true, quotas };
       } finally {
@@ -530,40 +581,12 @@ export function createElectronProviderActions(
           }
           return;
         }
-        if (api.acp?.quota) {
-          if (trimmedSourceKey && !trimmedSourceKey.startsWith("acp:")) {
-            return;
-          }
-          const driverId = trimmedSourceKey
-            ? trimmedSourceKey.slice("acp:".length).trim()
-            : undefined;
-          const res = await safeInvoke(() =>
-            api.acp?.quota({ nodeId, ...(driverId ? { driverId } : {}), mode }),
-          );
-          if (!res?.ok || !isRec(res.data)) return;
-          const data = res.data;
-          const returnedEngines = Array.isArray(data.engines)
-            ? (data.engines as ExternalEngineInfo[])
-            : [];
-          for (const eng of returnedEngines) {
-            upsertExternalEngineInState(state, nodeId, eng);
-            const snap = convertExternalEngineToProviderQuota(eng);
-            if (snap) upsertNodeQuotaSnapshot(state, nodeId, snap);
-          }
-          if (isRec(data.quotas)) {
-            const existingEngines = state.externalEnginesByNode?.[nodeId] ?? [];
-            for (const [id, q] of Object.entries(data.quotas)) {
-              if (!isRec(q)) continue;
-              const matchedEngine =
-                returnedEngines.find((e) => e.id === id) ??
-                existingEngines.find((e) => e.id === id);
-              const snap = convertExternalQuotaToProviderSnapshot(
-                id,
-                q,
-                matchedEngine,
-              );
-              if (snap) upsertNodeQuotaSnapshot(state, nodeId, snap);
-            }
+        if (api.runtime?.quotas) {
+          const res = await safeInvoke(() => api.runtime?.quotas?.({ nodeId }));
+          if (res?.ok && Array.isArray(res.data?.quotas)) {
+            replaceNodeQuotas(state, nodeId, res.data.quotas, {
+              pruneMissing: !trimmedSourceKey,
+            });
           }
         }
       } finally {

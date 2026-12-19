@@ -205,27 +205,56 @@ test("electron-bridge dynamically fetches, caches, guards out-of-order responses
     mcp: { status: async () => ({ ok: true, data: [] }) },
     acp: {
       enginesList: async () => ({ ok: true, data: { engines: [] } }),
-      sessionsList: async () => ({
+    },
+    runtime: {
+      engines: async () => ({ ok: true, data: { engines: [] } }),
+      sessions: async () => ({
         ok: true,
         data: {
           sessions: [
             {
+              sessionId: "s-1",
+              engineId: "dsh",
+              protocol: "dsh",
+              cwd: "/repo/metis",
+              title: "S1",
+              state: "idle",
+              archived: false,
+              capabilities: {},
+            },
+            {
+              sessionId: "s-2",
+              engineId: "dsh",
+              protocol: "dsh",
+              cwd: "/repo/metis",
+              title: "S2",
+              state: "idle",
+              archived: false,
+              capabilities: {},
+            },
+            {
               sessionId: "acp-agy-1",
-              driverId: "agy",
+              engineId: "acp:agy",
+              protocol: "acp",
               cwd: "/repo/metis",
               state: "idle",
+              archived: false,
               availableCommands: [
                 {
                   name: "review",
                   description: "Review changes",
+                  source: "engine",
                   inputHint: "[path]",
+                  executionKind: "prompt",
                 },
                 {
                   name: "skill:doc-maintenance",
                   description: "Doc maintenance skill",
-                  category: "skill",
+                  source: "skill",
+                  executionKind: "prompt",
                 },
               ],
+              capabilities: {},
             },
           ],
         },
@@ -358,38 +387,42 @@ test("ACP session poller syncs availableCommands updates from session summary an
 
   const changedSessions: string[] = [];
   let pollPayload: unknown = {
+    sessionId: "acp-agy-1",
+    protocol: "acp",
+    lastSeq: 1,
+    hasMore: false,
+    state: "idle",
     events: [
       {
         seq: 1,
-        timestamp: 1000,
-        event: {
-          kind: "available_commands",
-          commands: [
-            {
-              name: "skill:grill-me",
-              description: "Design interview skill",
-              category: "skill",
-            },
-          ],
-        },
+        sessionId: "acp-agy-1",
+        protocol: "acp",
+        timestampMs: 1000,
+        kind: "available_commands",
+        commands: [
+          {
+            name: "skill:grill-me",
+            description: "Design interview skill",
+            source: "skill",
+            executionKind: "prompt",
+          },
+        ],
       },
     ],
-    session: {
-      sessionId: "acp-agy-1",
-      state: "idle",
-      availableCommands: [
-        {
-          name: "skill:grill-me",
-          description: "Design interview skill",
-          category: "skill",
-        },
-      ],
-    },
+    availableCommands: [
+      {
+        name: "skill:grill-me",
+        description: "Design interview skill",
+        source: "skill",
+        executionKind: "prompt",
+      },
+    ],
   };
 
   const poller = createAcpSessionPoller({
     api: {
-      acp: {
+      runtime: {
+        engines: async () => ({ ok: true, data: { engines: [] } }),
         sessionEvents: async () => ({ ok: true, data: pollPayload }),
       },
     } as never,
@@ -1458,9 +1491,10 @@ test("draft sessions handle /status, /状态, /model, and /模型 locally withou
   assert.equal(afterMock.draftSession?.effort, "max");
 });
 
-test("electron-bridge silently fetches runtime:engines during node hydration and ignores failures on old nodes", async () => {
-  let failEngines = false;
-  const api = {
+test("electron-bridge avoids duplicate runtime:engines when acp:enginesList is present and silently falls back when absent", async () => {
+  let runtimeEnginesCalls = 0;
+  let acpEnginesCalls = 0;
+  const baseApi = {
     workbench: {
       snapshot: async () => ({
         ok: true,
@@ -1484,10 +1518,34 @@ test("electron-bridge silently fetches runtime:engines during node hydration and
     },
     settings: { describe: async () => ({ ok: true, data: [] }) },
     mcp: { status: async () => ({ ok: true, data: [] }) },
+  };
+
+  // 1. When acp.enginesList is available, hydration must NOT also call runtime.engines
+  const bridgeWithAcp = createElectronBridge({
+    ...baseApi,
     acp: {
-      enginesList: async () => ({ ok: true, data: { engines: [] } }),
-      sessionsList: async () => ({ ok: true, data: { sessions: [] } }),
+      enginesList: async () => {
+        acpEnginesCalls += 1;
+        return { ok: true, data: { engines: [] } };
+      },
     },
+    runtime: {
+      engines: async () => {
+        runtimeEnginesCalls += 1;
+        return { ok: true, data: { engines: [] } };
+      },
+    },
+  } as never);
+  await flushMicrotasks();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(acpEnginesCalls, 1);
+  assert.equal(runtimeEnginesCalls, 0);
+  assert.equal((await bridgeWithAcp.getSnapshot()).lastError, null);
+
+  // 2. When acp.enginesList is absent, falls back to runtime.engines and ignores 404 on old nodes
+  let failEngines = false;
+  const bridgeFallback = createElectronBridge({
+    ...baseApi,
     runtime: {
       engines: async () => {
         if (failEngines) {
@@ -1520,20 +1578,20 @@ test("electron-bridge silently fetches runtime:engines during node hydration and
         };
       },
     },
-  };
-
-  const bridge = createElectronBridge(api as never);
+  } as never);
   await flushMicrotasks();
-  const snap1 = await bridge.getSnapshot();
+  await new Promise((r) => setTimeout(r, 10));
+  const snap1 = await bridgeFallback.getSnapshot();
   assert.equal(snap1.runtimeEnginesByNode?.["local"]?.length, 1);
   assert.equal(snap1.runtimeEnginesByNode?.["local"]?.[0]?.engineId, "dsh");
   assert.equal(snap1.lastError, null);
 
   // Old node returning 404 does not surface lastError
   failEngines = true;
-  await bridge.refreshLiveState();
+  await bridgeFallback.refreshLiveState();
   await flushMicrotasks();
-  const snap2 = await bridge.getSnapshot();
+  await new Promise((r) => setTimeout(r, 10));
+  const snap2 = await bridgeFallback.getSnapshot();
   assert.equal(snap2.lastError, null);
 });
 

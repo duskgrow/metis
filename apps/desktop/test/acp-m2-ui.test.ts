@@ -766,91 +766,100 @@ test("createAcpSessionPoller syncs plan, configOptions, pendingElicitations, and
     state,
     emit: () => {},
     api: {
-      acp: {
+      runtime: {
+        engines: async () => ({ ok: true, data: { engines: [] } }),
         sessionEvents: async () => {
           pollCount += 1;
           if (pollCount === 1) {
             return {
               ok: true,
               data: {
+                sessionId: "acp-agy-1",
+                protocol: "acp",
+                state: "question",
+                lastSeq: 2,
+                hasMore: false,
                 events: [
                   {
                     seq: 1,
+                    sessionId: "acp-agy-1",
+                    protocol: "acp",
                     timestampMs: 1_700_000_000_100,
-                    event: {
-                      kind: "plan",
+                    kind: "plan_update",
+                    plan: {
                       entries: [
                         { id: "s1", content: "Analyze", status: "completed" },
                         { id: "s2", content: "Patch", status: "in_progress" },
                       ],
                     },
+                    entries: [
+                      { id: "s1", content: "Analyze", status: "completed" },
+                      { id: "s2", content: "Patch", status: "in_progress" },
+                    ],
                   },
                   {
                     seq: 2,
+                    sessionId: "acp-agy-1",
+                    protocol: "acp",
                     timestampMs: 1_700_000_000_200,
-                    event: {
-                      kind: "config_options",
-                      options: [
-                        {
-                          id: "model",
-                          name: "Model",
-                          category: "model",
-                          type: "select",
-                          currentValue: "gemini-pro",
-                          options: [
-                            { value: "gemini-pro", name: "Gemini Pro" },
-                            { value: "gemini-flash", name: "Gemini Flash" },
-                          ],
-                        },
-                        {
-                          id: "web_search",
-                          name: "Web Search",
-                          type: "boolean",
-                          currentValue: true,
-                          defaultValue: false,
-                        },
-                      ],
-                    },
+                    kind: "state_change",
+                    configOptions: [
+                      {
+                        id: "model",
+                        name: "Model",
+                        category: "model",
+                        type: "select",
+                        currentValue: "gemini-pro",
+                        options: [
+                          { value: "gemini-pro", name: "Gemini Pro" },
+                          { value: "gemini-flash", name: "Gemini Flash" },
+                        ],
+                      },
+                      {
+                        id: "web_search",
+                        name: "Web Search",
+                        type: "boolean",
+                        currentValue: true,
+                        defaultValue: false,
+                      },
+                    ],
                   },
                 ],
-                session: {
-                  sessionId: "acp-agy-1",
-                  state: "waiting_elicitation",
-                  lastSeq: 2,
-                  pendingElicitations: [
-                    {
-                      requestId: "elicit-1",
-                      sessionId: "acp-agy-1",
-                      mode: "url",
-                      title: "Authenticate",
-                      message: "Open browser to continue",
-                      url: "https://auth.example.com/device",
-                      awaitingExternal: true,
-                    },
-                  ],
-                },
+                pendingQuestions: [
+                  {
+                    requestId: "elicit-1",
+                    sessionId: "acp-agy-1",
+                    mode: "url",
+                    title: "Authenticate",
+                    message: "Open browser to continue",
+                    url: "https://auth.example.com/device",
+                    awaitingExternal: true,
+                    source: "acp",
+                  },
+                ],
               },
             };
           }
           return {
             ok: true,
             data: {
+              sessionId: "acp-agy-1",
+              protocol: "acp",
+              state: "running",
+              lastSeq: 3,
+              hasMore: false,
               events: [
                 {
                   seq: 3,
+                  sessionId: "acp-agy-1",
+                  protocol: "acp",
                   timestampMs: 1_700_000_001_000,
-                  event: {
-                    kind: "elicitation_complete",
-                    elicitationId: "elicit-1",
-                  },
+                  kind: "question_resolved",
+                  requestId: "elicit-1",
+                  status: "completed",
                 },
               ],
-              session: {
-                sessionId: "acp-agy-1",
-                state: "running",
-                lastSeq: 3,
-                pendingElicitations: [],
-              },
+              pendingQuestions: [],
             },
           };
         },

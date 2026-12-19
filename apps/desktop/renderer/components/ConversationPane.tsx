@@ -42,6 +42,8 @@ import {
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
 import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
+import { getVisibleErrorsFromSnapshot } from "../bridge/scoped-error-store";
+import { isHostConnecting } from "./host-status-utils";
 import {
   resolveUniqueWorkspaceFilePath,
   workspaceGitKey,
@@ -59,6 +61,7 @@ import type {
   ComposerAttachment,
   DesktopSnapshot,
   DraftGitConfig,
+  HostStatus,
   InlineDiffComment,
   MessageItem,
   PermissionMode,
@@ -1421,6 +1424,68 @@ export function ConversationPane({
                   ? "重连后即可在此工作区发起对话或使用终端"
                   : "当前工作区暂无活跃会话 · 点击新建后进入草稿，发送首条消息再落盘"}
               </div>
+              {(() => {
+                const hostStatusById: Record<string, HostStatus> = {};
+                for (const h of snapshot.hosts) hostStatusById[h.id] = h.status;
+                const hasScopedStoreEntries = Boolean(
+                  snapshot.scopedErrors && snapshot.scopedErrors.length > 0,
+                );
+                const scopedVisible = hasScopedStoreEntries
+                  ? getVisibleErrorsFromSnapshot(snapshot, {
+                      activeHostId: landingWs.hostId,
+                      activeSessionId: null,
+                      hostStatusById,
+                    })
+                  : [];
+                const wsError = hasScopedStoreEntries
+                  ? (scopedVisible[scopedVisible.length - 1]?.message ?? null)
+                  : (snapshot.hubError ?? snapshot.lastError ?? null);
+                if (!wsError) return null;
+                return (
+                  <div
+                    className="composer-error-bar"
+                    role="alert"
+                    data-testid="workbench-error-banner"
+                    style={{ marginTop: 14, maxWidth: 460, width: "100%" }}
+                  >
+                    <span className="composer-inline">
+                      <AlertCircle
+                        size={13}
+                        style={{
+                          color: "var(--metis-status-danger)",
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span>{wsError}</span>
+                    </span>
+                    <span className="composer-error-actions">
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        data-testid="workbench-error-retry-btn"
+                        onClick={() => {
+                          bridge.dismissError();
+                          void (bridge.refreshWorkbench
+                            ? bridge.refreshWorkbench()
+                            : bridge.refreshLiveState());
+                        }}
+                      >
+                        重试
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn icon-btn-sm"
+                        aria-label="关闭错误提示"
+                        title="关闭"
+                        data-testid="workbench-error-dismiss-btn"
+                        onClick={() => bridge.dismissError()}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </section>
@@ -1429,6 +1494,18 @@ export function ConversationPane({
 
     const defaultHost =
         snapshot.hosts.find((h) => h.status === "online") ?? snapshot.hosts[0],
+      defaultHostHydration = defaultHost
+        ? snapshot.hostHydrationByNode?.[defaultHost.id]
+        : undefined,
+      isBootingOrHydratingWorkspace =
+        snapshot.bootStatus === "booting" ||
+        (snapshot.isLiveMode &&
+          Boolean(defaultHost) &&
+          (isHostConnecting(defaultHost!.status) ||
+            (defaultHost!.status === "online" &&
+              snapshot.hostHydrationByNode !== undefined &&
+              defaultHostHydration?.tier1 !== "ready" &&
+              !defaultHostHydration?.workspacesLoaded))),
       defaultProj = defaultHost
         ? defaultHost.workspaceEntries
           ? (defaultHost.workspaceEntries.find(
@@ -1437,6 +1514,102 @@ export function ConversationPane({
           : (defaultHost.projects[0] ?? "")
         : "",
       needsProject = Boolean(defaultHost && !defaultProj);
+    const emptyHostStatusById: Record<string, HostStatus> = {};
+    for (const h of snapshot.hosts) emptyHostStatusById[h.id] = h.status;
+    const hasEmptyScopedEntries = Boolean(
+      snapshot.scopedErrors && snapshot.scopedErrors.length > 0,
+    );
+    const emptyVisibleErrors = hasEmptyScopedEntries
+      ? getVisibleErrorsFromSnapshot(snapshot, {
+          activeHostId: defaultHost?.id ?? null,
+          activeSessionId: null,
+          hostStatusById: emptyHostStatusById,
+        })
+      : [];
+    const emptyViewError = hasEmptyScopedEntries
+      ? (emptyVisibleErrors[emptyVisibleErrors.length - 1]?.message ??
+        (snapshot.bootStatus === "error"
+          ? (snapshot.lastError ??
+            "工作台启动或连接失败，请检查服务状态后重试。")
+          : null))
+      : (snapshot.hubError ??
+        snapshot.lastError ??
+        (snapshot.bootStatus === "error"
+          ? "工作台启动或连接失败，请检查服务状态后重试。"
+          : null));
+    if (isBootingOrHydratingWorkspace) {
+      return (
+        <section
+          className="main-pane"
+          data-testid="main-pane"
+          data-region-active={isRegionActive ? "true" : undefined}
+        >
+          <div
+            className="empty-state loading-state"
+            role="status"
+            aria-live="polite"
+            data-testid="workspace-loading-state"
+          >
+            <div className="loading-state-head">
+              <span className="status-dot dot-working" aria-hidden="true" />
+              <span className="loading-state-title">正在连接并同步工作区…</span>
+            </div>
+            <div className="loading-skeleton-stack" aria-hidden="true">
+              <span className="metis-skeleton-bar" style={{ width: 220 }} />
+              <span className="metis-skeleton-bar" style={{ width: 164 }} />
+            </div>
+          </div>
+        </section>
+      );
+    }
+    if (snapshot.bootStatus === "error") {
+      return (
+        <section
+          className="main-pane"
+          data-testid="main-pane"
+          data-region-active={isRegionActive ? "true" : undefined}
+        >
+          <div
+            className="session-empty-canvas session-error-canvas"
+            role="alert"
+            data-testid="workbench-error-banner"
+          >
+            <div className="session-error-icon-wrap" aria-hidden="true">
+              <AlertCircle size={18} />
+            </div>
+            <div className="session-empty-title">工作台连接失败</div>
+            <div className="session-empty-sub session-error-detail">
+              {emptyViewError}
+            </div>
+            <div className="session-error-actions">
+              <button
+                type="button"
+                className="btn-primary"
+                data-testid="workbench-error-retry-btn"
+                onClick={() => {
+                  bridge.dismissError();
+                  void (bridge.refreshWorkbench
+                    ? bridge.refreshWorkbench()
+                    : bridge.refreshLiveState());
+                }}
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+                <span>重试</span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                data-testid="workbench-error-dismiss-btn"
+                onClick={() => bridge.dismissError()}
+              >
+                <X size={13} aria-hidden="true" />
+                <span>关闭</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      );
+    }
     return (
       <section
         className="main-pane"
@@ -1444,6 +1617,47 @@ export function ConversationPane({
         data-region-active={isRegionActive ? "true" : undefined}
       >
         <div className="empty-state">
+          {emptyViewError && (
+            <div
+              className="composer-error-bar"
+              role="alert"
+              data-testid="workbench-error-banner"
+              style={{ marginBottom: 14, maxWidth: 460, width: "100%" }}
+            >
+              <span className="composer-inline">
+                <AlertCircle
+                  size={13}
+                  style={{ color: "var(--metis-status-danger)", flexShrink: 0 }}
+                />
+                <span>{emptyViewError}</span>
+              </span>
+              <span className="composer-error-actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  data-testid="workbench-error-retry-btn"
+                  onClick={() => {
+                    bridge.dismissError();
+                    void (bridge.refreshWorkbench
+                      ? bridge.refreshWorkbench()
+                      : bridge.refreshLiveState());
+                  }}
+                >
+                  重试
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn icon-btn-sm"
+                  aria-label="关闭错误提示"
+                  title="关闭"
+                  data-testid="workbench-error-dismiss-btn"
+                  onClick={() => bridge.dismissError()}
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            </div>
+          )}
           <div style={{ fontSize: 16, fontWeight: 600 }}>
             {needsProject ? "选择项目文件夹" : "新会话"}
           </div>
@@ -1494,6 +1708,28 @@ export function ConversationPane({
   }
 
   const messages = sessionMessages;
+  const sessionHost = snapshot.hosts.find((h) => h.id === session.hostId);
+  const sessionHostHydration = snapshot.hostHydrationByNode?.[session.hostId];
+  const sessionHistoryStatus = snapshot.historyStatusBySession?.[session.id];
+  const isHistoryLoading =
+    !session.isDraft &&
+    !session.id.startsWith("draft:") &&
+    (sessionHistoryStatus === "loading" ||
+      ((sessionHistoryStatus === undefined || sessionHistoryStatus === "idle") &&
+        snapshot.isLiveMode &&
+        Boolean(
+          sessionHost &&
+            (isHostConnecting(sessionHost.status) ||
+              sessionHostHydration?.tier1 === "loading"),
+        )));
+  const composerModelsLoaded = !snapshot.isLiveMode
+    ? true
+    : snapshot.hostHydrationByNode === undefined
+      ? true
+      : Boolean(sessionHostHydration?.modelsLoaded);
+  const composerHostOnline = !snapshot.isLiveMode
+    ? true
+    : sessionHost?.status === "online";
   const streamGap =
       density === "compact" ? 8 : density === "detailed" ? 16 : 12,
     nodeModels = snapshot.modelCatalogByNode[session.hostId] ?? [],
@@ -1942,6 +2178,40 @@ export function ConversationPane({
                   )}
                 </div>
               </div>
+            ) : isHistoryLoading ? (
+              <div
+                className="session-loading-canvas"
+                role="status"
+                aria-live="polite"
+                data-testid="session-loading-canvas"
+              >
+                <div className="loading-state-head">
+                  <span className="status-dot dot-working" aria-hidden="true" />
+                  <span className="loading-state-title">正在加载对话内容…</span>
+                </div>
+                <div className="session-loading-skeletons" aria-hidden="true">
+                  <div className="session-skeleton-row is-user">
+                    <span
+                      className="metis-skeleton-bar"
+                      style={{ width: "42%" }}
+                    />
+                  </div>
+                  <div className="session-skeleton-row">
+                    <span
+                      className="metis-skeleton-bar"
+                      style={{ width: "78%" }}
+                    />
+                    <span
+                      className="metis-skeleton-bar"
+                      style={{ width: "62%" }}
+                    />
+                    <span
+                      className="metis-skeleton-bar"
+                      style={{ width: "48%" }}
+                    />
+                  </div>
+                </div>
+              </div>
             ) : (
               <div
                 className="session-empty-canvas"
@@ -2245,38 +2515,46 @@ export function ConversationPane({
         )}
       </div>
       <div className="composer-dock-wrap">
-        {sessionError &&
-          messages.length > 0 &&
-          sessionError !== snapshot.lastError && (
-            <div className="composer-inner" style={{ marginBottom: 7 }}>
-              <div
-                className="composer-error-bar"
-                role="alert"
-                data-testid="session-inline-error-bar"
-              >
-                <span className="composer-inline">
-                  <AlertCircle
-                    size={13}
-                    style={{
-                      color: "var(--metis-status-danger)",
-                      flexShrink: 0,
-                    }}
-                  />
-                  <span>{sessionError}</span>
-                </span>
-                <span className="composer-error-actions">
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => void bridge.selectSession(session.id)}
-                  >
-                    重试
-                  </button>
-                </span>
-              </div>
+        {sessionError && messages.length > 0 && (
+          <div className="composer-inner" style={{ marginBottom: 7 }}>
+            <div
+              className="composer-error-bar"
+              role="alert"
+              data-testid="session-inline-error-bar"
+            >
+              <span className="composer-inline">
+                <AlertCircle
+                  size={13}
+                  style={{
+                    color: "var(--metis-status-danger)",
+                    flexShrink: 0,
+                  }}
+                />
+                <span>{sessionError}</span>
+              </span>
+              <span className="composer-error-actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => void bridge.selectSession(session.id)}
+                >
+                  重试
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn icon-btn-sm"
+                  aria-label="关闭错误提示"
+                  title="关闭"
+                  data-testid="session-inline-error-dismiss-btn"
+                  onClick={() => bridge.dismissSessionError(session.id)}
+                >
+                  <X size={12} />
+                </button>
+              </span>
             </div>
-          )}
-        {snapshot.lastError && (
+          </div>
+        )}
+        {snapshot.lastError && snapshot.lastError !== sessionError && (
           <div className="composer-inner" style={{ marginBottom: 7 }}>
             <div
               className="composer-error-bar"
@@ -2296,7 +2574,9 @@ export function ConversationPane({
                   className="btn-secondary"
                   onClick={() => {
                     bridge.dismissError();
-                    void bridge.refreshLiveState();
+                    void (bridge.refreshWorkbench
+                      ? bridge.refreshWorkbench()
+                      : bridge.refreshLiveState());
                   }}
                 >
                   重试
@@ -2476,6 +2756,8 @@ export function ConversationPane({
             session={session}
             disabled={Boolean(hostOffline)}
             isLiveMode={snapshot.isLiveMode}
+            modelsLoaded={composerModelsLoaded}
+            hostOnline={composerHostOnline}
             hasGlobalError={Boolean(snapshot.lastError)}
             onSend={handleSend}
             onStop={() => onStopRun(session.id)}

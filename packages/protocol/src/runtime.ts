@@ -21,7 +21,9 @@ export const METIS_RUNTIME_ROUTES = {
   sessionCancel: '/api/metis/sessions/cancel',
   sessionConfig: '/api/metis/sessions/config',
   sessionPermissionMode: '/api/metis/sessions/permission-mode',
+  sessionPermission: '/api/metis/sessions/permission',
   sessionQuestion: '/api/metis/sessions/question',
+  sessionAttachment: '/api/metis/sessions/attachment',
   sessionArchive: '/api/metis/sessions/archive',
   sessionRestore: '/api/metis/sessions/restore',
   sessionDelete: '/api/metis/sessions/delete',
@@ -104,25 +106,112 @@ export type HostSessionOrigin = 'user' | 'subagent'
 
 export type HostSessionSubagentMode = 'one-shot' | 'continuable' | 'external' | 'unknown'
 
+export interface HostPendingPermissionSummary {
+  readonly requestId: string
+  readonly toolName: string
+  readonly callId?: string
+  readonly title?: string
+  readonly reason?: string
+  readonly command?: string
+  readonly rawInput?: unknown
+  readonly options?: readonly MetisPermissionRequestOption[]
+  readonly createdAtMs?: number
+}
+
+export interface HostSessionUsageSummary {
+  readonly contextUsedTokens?: number
+  readonly contextWindowTokens?: number
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly cacheReadTokens?: number
+  readonly cacheWriteTokens?: number
+  readonly cachedReadTokens?: number
+  readonly cachedWriteTokens?: number
+  readonly cacheHitPct?: number
+  readonly thoughtTokens?: number
+  readonly totalTokens?: number
+  readonly costUsd?: number
+  readonly costCurrency?: string
+  readonly systemTokens?: number
+  readonly toolsTokens?: number
+  readonly messageTokens?: number
+}
+
+export interface HostSessionTelemetrySummary {
+  readonly turnId?: string
+  readonly startedAtMs?: number
+  readonly completedAtMs?: number
+  readonly tokPerSec?: number
+  readonly ttftMs?: number
+  readonly llmMs?: number
+  readonly toolMs?: number
+  readonly durationMs?: number
+  readonly toolCallCount?: number
+  readonly outputChars?: number
+  readonly stopReason?: string
+  readonly usage?: HostSessionUsageSummary
+}
+
+export interface HostSubagentTimingSummary {
+  readonly settledMs: number
+  readonly active?: {
+    readonly since: number
+    readonly through: number
+  }
+  readonly lastTurnCompleted?: boolean
+}
+
+export interface HostSubagentChildSummary {
+  readonly id: string
+  readonly createdAt?: number
+  readonly mode: HostSessionSubagentMode
+  readonly label?: string
+  readonly name?: string
+}
+
 export interface HostSessionSummary {
   readonly sessionId: string
   readonly engineId: string
+  readonly engineDisplayName?: string
   readonly protocol: HostEngineProtocol
   readonly cwd: string
+  readonly workspaceId?: string
   readonly title?: string
   readonly state: HostSessionState
   readonly archived: boolean
+  readonly archivedAtMs?: number
+  readonly pinned?: boolean
+  readonly blank?: boolean
+  readonly agentAvailable?: boolean
+  readonly agentPreset?: string
+  readonly cwdExists?: boolean
+  readonly isWorktree?: boolean
+  readonly mainRepoRoot?: string
+  readonly branch?: string
   readonly createdAtMs?: number
   readonly lastActivityMs?: number
   readonly provider?: string
   readonly model?: string
   readonly effort?: string
   readonly permissionMode?: HostPermissionMode
+  readonly lastSeq?: number
+  readonly asOfSeq?: number
+  readonly queuedCount?: number
+  readonly tier?: string
+  readonly configOptions?: readonly HostSessionConfigOption[]
+  readonly availableCommands?: readonly HostSlashCommandDescriptor[]
+  readonly pendingPermissions?: readonly HostPendingPermissionSummary[]
+  readonly usage?: HostSessionUsageSummary
+  readonly lastTelemetry?: HostSessionTelemetrySummary
   readonly origin?: HostSessionOrigin
   readonly parentSessionId?: string
   readonly subagentMode?: HostSessionSubagentMode
+  readonly subagentLabel?: string
+  readonly subagentName?: string
+  readonly subagentCanCancel?: boolean
+  readonly subagentTiming?: HostSubagentTimingSummary
+  readonly subagentChildren?: readonly HostSubagentChildSummary[]
   readonly plan?: MetisPlanSnapshot | null
-  readonly configOptions?: readonly HostSessionConfigOption[]
   readonly pendingQuestions?: readonly HostPendingQuestion[]
   readonly capabilities: HostRuntimeCapabilities
 }
@@ -137,9 +226,15 @@ export interface HostCreateSessionRequest {
   readonly workspaceId?: string
   readonly sessionId?: string
   readonly agentPreset?: string
+  readonly title?: string
   readonly permissionMode?: HostPermissionMode
   readonly model?: string
   readonly reasoningEffort?: string
+  readonly additionalDirectories?: readonly string[]
+  readonly mcpServers?: readonly unknown[]
+  readonly isWorktree?: boolean
+  readonly mainRepoRoot?: string
+  readonly branch?: string
 }
 
 export interface HostCreateSessionResponse {
@@ -177,6 +272,12 @@ export interface MetisPromptFileAttachment {
 
 export type MetisPromptAttachment = MetisPromptImageAttachment | MetisPromptFileAttachment
 
+export interface MetisPromptResourceLink {
+  readonly uri: string
+  readonly name?: string
+  readonly mediaType?: string
+}
+
 export interface MetisMessageAttachment {
   readonly type: 'image' | 'file'
   readonly attachmentId?: string
@@ -185,6 +286,10 @@ export interface MetisMessageAttachment {
   readonly bytes?: number
   readonly width?: number
   readonly height?: number
+  readonly originalDimensions?: {
+    readonly width: number
+    readonly height: number
+  }
   readonly data?: string
 }
 
@@ -192,6 +297,7 @@ export interface HostSessionPromptRequest {
   readonly sessionId: string
   readonly text: string
   readonly attachments?: readonly MetisPromptAttachment[]
+  readonly resourceLinks?: readonly MetisPromptResourceLink[]
   readonly mode?: HostPromptDeliveryMode
   readonly requestId?: string
   readonly isSubagent?: boolean
@@ -233,6 +339,7 @@ export interface HostSessionConfigResponse {
   readonly model?: string
   readonly reasoningEffort?: string
   readonly configOptions?: readonly HostSessionConfigOption[]
+  readonly session?: HostSessionSummary
 }
 
 export interface HostSessionArchiveRequest {
@@ -252,6 +359,58 @@ export interface HostSessionDeleteRequest {
 export interface HostSessionMutationResponse {
   readonly ok: true
   readonly sessionId: string
+  readonly session?: HostSessionSummary
+  readonly affectedSessionIds?: readonly string[]
+}
+
+export const HOST_PERMISSION_DECISIONS = [
+  'allow_once',
+  'allow_session',
+  'reject',
+  'cancel',
+] as const
+
+export type HostPermissionDecision = (typeof HOST_PERMISSION_DECISIONS)[number]
+
+/** Narrow an arbitrary value to a canonical `HostPermissionDecision`. */
+export function parseHostPermissionDecision(value: unknown): HostPermissionDecision | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return HOST_PERMISSION_DECISIONS.find((decision) => decision === normalized)
+}
+
+export interface HostRespondPermissionRequest {
+  readonly sessionId: string
+  readonly requestId: string
+  readonly decision: HostPermissionDecision
+  readonly optionId?: string
+  readonly rememberSession?: boolean
+}
+
+export interface HostRespondPermissionResponse {
+  readonly ok: true
+  readonly sessionId: string
+  readonly requestId: string
+  readonly decision: string
+  readonly session?: HostSessionSummary
+}
+
+export interface HostSessionAttachmentRequest {
+  readonly sessionId: string
+  readonly attachmentId: string
+  readonly mediaType?: string
+  readonly bytes?: number
+  readonly width?: number
+  readonly height?: number
+  readonly name?: string
+  readonly originalWidth?: number
+  readonly originalHeight?: number
+}
+
+export interface HostSessionAttachmentResponse {
+  readonly ok: true
+  readonly attachment: MetisMessageAttachment
+  readonly data: string
 }
 
 export type SlashCommandSource = 'metis' | 'engine' | 'skill'
@@ -268,6 +427,8 @@ export interface SlashCommandDescriptor {
   readonly acceptsAttachments?: boolean
   readonly executionKind: SlashCommandExecutionKind
 }
+
+export type HostSlashCommandDescriptor = SlashCommandDescriptor
 
 export interface SlashCommandListQuery {
   readonly sessionId?: string
@@ -379,6 +540,8 @@ export interface HostSessionConfigChoice {
   readonly description?: string
   readonly group?: string
 }
+
+export type HostSessionConfigOptionChoice = HostSessionConfigChoice
 
 export interface HostSessionConfigOption {
   readonly id: string
@@ -711,12 +874,17 @@ export interface MetisUserMessageEvent extends MetisSessionEventBase {
   readonly text: string
   readonly attachments?: readonly MetisMessageAttachment[]
   readonly mode?: HostPromptDeliveryMode
+  readonly subagentRole?: 'delegated_task'
+  readonly isChunk?: boolean
+  readonly senderSessionId?: string
 }
 
 export interface MetisAssistantDeltaEvent extends MetisSessionEventBase {
   readonly kind: 'assistant_delta'
   readonly messageId?: string
   readonly text: string
+  readonly subagentRole?: 'child_reply'
+  readonly senderSessionId?: string
 }
 
 export interface MetisAssistantMessageEvent extends MetisSessionEventBase {
@@ -726,6 +894,8 @@ export interface MetisAssistantMessageEvent extends MetisSessionEventBase {
   readonly thinking?: string
   readonly reasoningTokens?: number
   readonly turnNumber?: number
+  readonly subagentRole?: 'child_reply'
+  readonly senderSessionId?: string
 }
 
 export interface MetisThinkingDeltaEvent extends MetisSessionEventBase {
@@ -738,10 +908,13 @@ export interface MetisToolCallEvent extends MetisSessionEventBase {
   readonly kind: 'tool_call'
   readonly callId: string
   readonly name: string
+  readonly toolKind?: string
   readonly summary?: string
   readonly status: 'running' | 'done' | 'error'
   readonly inputPreview?: string
   readonly outputPreview?: string
+  readonly rawInput?: unknown
+  readonly rawOutput?: unknown
   readonly durationMs?: number
   readonly exitCode?: number
   readonly isSubagent?: boolean
@@ -820,10 +993,19 @@ export interface MetisSessionUsage {
   readonly outputTokens?: number
   readonly cachedReadTokens?: number
   readonly cachedWriteTokens?: number
+  readonly cacheReadTokens?: number
+  readonly cacheWriteTokens?: number
+  readonly cacheHitPct?: number
   readonly thoughtTokens?: number
   readonly totalTokens?: number
   readonly costUsd?: number
   readonly costCurrency?: string
+  readonly tokPerSec?: number
+  readonly ttftMs?: number
+  readonly llmMs?: number
+  readonly toolMs?: number
+  readonly durationMs?: number
+  readonly stopReason?: string
 }
 
 export interface MetisTurnTelemetry {
@@ -844,10 +1026,19 @@ export interface MetisUsageEvent extends MetisSessionEventBase {
   readonly outputTokens?: number
   readonly cachedReadTokens?: number
   readonly cachedWriteTokens?: number
+  readonly cacheReadTokens?: number
+  readonly cacheWriteTokens?: number
+  readonly cacheHitPct?: number
   readonly thoughtTokens?: number
   readonly totalTokens?: number
   readonly costUsd?: number
   readonly costCurrency?: string
+  readonly tokPerSec?: number
+  readonly ttftMs?: number
+  readonly llmMs?: number
+  readonly toolMs?: number
+  readonly durationMs?: number
+  readonly stopReason?: string
 }
 
 export interface MetisTurnCompleteEvent extends MetisSessionEventBase {
@@ -858,6 +1049,7 @@ export interface MetisTurnCompleteEvent extends MetisSessionEventBase {
 
 export interface MetisSystemNoticeEvent extends MetisSessionEventBase {
   readonly kind: 'system_notice'
+  readonly id?: string
   readonly label: string
   readonly detail: string
   readonly form?: string
@@ -865,6 +1057,9 @@ export interface MetisSystemNoticeEvent extends MetisSessionEventBase {
   readonly title?: string
   readonly code?: string
   readonly actionUrl?: string
+  readonly subagentRole?: 'system'
+  readonly isChunk?: boolean
+  readonly senderSessionId?: string
 }
 
 export interface MetisCompactionEvent extends MetisSessionEventBase {
@@ -912,6 +1107,24 @@ export interface MetisQuestionResolvedEvent extends MetisSessionEventBase {
   readonly note?: string
 }
 
+export interface MetisSubagentEvent extends MetisSessionEventBase {
+  readonly kind: 'subagent'
+  readonly childSessionId: string
+  readonly driverChildSessionId?: string
+  readonly title?: string
+  readonly description?: string
+  readonly cwd?: string
+  readonly state?: HostSessionState
+  readonly subagentMode?: HostSessionSubagentMode
+  readonly stopReason?: string
+  readonly errorMessage?: string
+  readonly canCancel?: boolean
+  readonly source?: string
+  readonly model?: string
+  readonly effort?: string
+  readonly usage?: HostSessionUsageSummary
+  readonly payload?: unknown
+}
 export type MetisSessionEvent =
   | MetisUserMessageEvent
   | MetisAssistantDeltaEvent
@@ -931,12 +1144,34 @@ export type MetisSessionEvent =
   | MetisCompactionEvent
   | MetisQuotaUpdateEvent
   | MetisPlanUpdateEvent
+  | MetisSubagentEvent
+
+export interface HostSessionEventsEngineSummary {
+  readonly engineId: string
+  readonly displayName?: string
+  readonly protocol?: HostEngineProtocol
+  readonly tier?: {
+    readonly id: string
+    readonly name: string
+    readonly upgradeUri?: string
+  }
+  readonly quota?: ProviderQuotaSnapshot
+  readonly quotaCooldownUntilMs?: number
+}
 
 export interface HostSessionEventsQuery {
   readonly sessionId: string
   readonly sinceSeq?: number
   readonly limit?: number
+  /** Optional long-poll wait window in milliseconds (server clamps to `[0, 25_000]`). */
+  readonly waitMs?: number
+  /** When `false`, serialized as `includeMeta=0` so server omits bulky unchanged metadata. */
+  readonly includeMeta?: boolean
+  /** Client's last observed `metaVersion`; server includes fresh metadata if current version differs. */
+  readonly metaVersion?: string
 }
+
+export type HostSessionEventsRequest = HostSessionEventsQuery
 
 export interface HostSessionEventsResponse {
   readonly sessionId: string
@@ -954,8 +1189,19 @@ export interface HostSessionEventsResponse {
   readonly configOptions?: readonly HostSessionConfigOption[]
   readonly pendingQuestions?: readonly HostPendingQuestion[]
   readonly availableCommands?: readonly SlashCommandDescriptor[]
+  readonly pendingPermissions?: readonly HostPendingPermissionSummary[]
+  readonly usage?: HostSessionUsageSummary
+  readonly lastTelemetry?: HostSessionTelemetrySummary
   readonly turnTelemetry?: MetisTurnTelemetry
   readonly quota?: ProviderQuotaSnapshot
+  readonly subagentChildren?: readonly HostSubagentChildSummary[]
+  readonly subagentTiming?: HostSubagentTimingSummary
+  readonly subagentLabel?: string
+  readonly subagentName?: string
+  readonly subagentCanCancel?: boolean
+  readonly session?: HostSessionSummary
+  readonly engine?: HostSessionEventsEngineSummary
+  readonly metaVersion?: string
 }
 
 export interface ParsedSlashCommand {
@@ -1002,3 +1248,5 @@ export function parseSlashCommandLine(input: string): ParsedSlashCommand | undef
     line,
   }
 }
+
+export * from './transport-errors.js'

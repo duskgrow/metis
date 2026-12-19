@@ -1,5 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { dirname, join } from 'node:path'
 import {
   AuthorizedDeviceStore,
   verifyHubLoginRequest,
@@ -7,6 +9,49 @@ import {
 } from '@metis/protocol'
 
 export const HUB_SESSION_COOKIE_NAME = 'metis-hub-session'
+
+const SESSION_SECRET_BYTES = 32
+const SESSION_SECRET_HEX_RE = /^[0-9a-f]{64}$/iu
+
+function readExistingHubSessionSecret(secretPath: string): Buffer {
+  const raw = readFileSync(secretPath, 'utf8').trim()
+  if (!SESSION_SECRET_HEX_RE.test(raw)) {
+    throw new Error(`metis: malformed hub session secret at ${secretPath}`)
+  }
+  return Buffer.from(raw, 'hex')
+}
+
+/**
+ * Load or atomically create a persistent 32-byte HMAC secret under
+ * `<stateDir>/hub/session-secret` with mode `0600`, so Hub restarts do not
+ * invalidate active client session cookies.
+ */
+export function loadOrCreateHubSessionSecret(stateDir: string): Buffer {
+  const secretPath = join(stateDir, 'hub', 'session-secret')
+  try {
+    return readExistingHubSessionSecret(secretPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error
+    }
+  }
+
+  const secret = randomBytes(SESSION_SECRET_BYTES)
+  mkdirSync(dirname(secretPath), { recursive: true, mode: 0o700 })
+  try {
+    writeFileSync(secretPath, `${secret.toString('hex')}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+      flag: 'wx',
+    })
+    return secret
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      return readExistingHubSessionSecret(secretPath)
+    }
+    throw error
+  }
+}
 
 interface HubSessionPayload {
   readonly v: 1

@@ -31,9 +31,9 @@ flowchart TD
     C1 -. 离线/本机自举 .-> LOCAL[本机私有 Metis Server\n127.0.0.1:随机端口]
 ```
 
-节点在隧道握手时携带注册信息与节点 token，断线后自动重连，新连接会顶替同节点的旧连接。握手成功即在线；隧道关闭后经过短暂重连宽限标记离线，不再有心跳端点、`upstreamUrl` 或 `METIS_UPSTREAM_URL`。
+节点在隧道握手时携带注册信息与节点 token，断线后自动重连，新连接会顶替同节点的旧连接。握手成功即在线；隧道通过 WS ping/pong 与 yamux 生命周期联动保活，异常断开后经过短暂重连宽限标记离线，不再有心跳端点、`upstreamUrl` 或 `METIS_UPSTREAM_URL`。
 
-上图节点到 Hub 的箭头表示**连接建立方向**，数据面则双向复用这条连接：Hub 将 `/nodes/<nodeId>/*` 的每个 HTTP 请求或 WebSocket Upgrade 编码为一条 yamux 流，节点再转发到自己的本地 Web 服务。Hub 永不向节点发起回拨连接。
+上图节点到 Hub 的箭头表示**连接建立方向**，数据面则双向复用这条连接：Hub 将 `/nodes/<nodeId>/*` 的每个 HTTP 请求或 WebSocket Upgrade 编码为一条 yamux 流，节点再转发到自己的本地 Web 服务。Hub 代理层同时提供 Keep-Alive 连接复用、节点重连宽限保持（Reconnect Hold，短暂闪断期间挂起请求并对幂等 `GET`/`HEAD` 执行单次透明重试）以及文本/JSON 响应按需 gzip 压缩（自动跳过流式 SSE、范围响应及已压缩载荷）。Hub 永不向节点发起回拨连接。
 
 项目文件、Git 状态与智能体会话历史始终保存在各自所在的受管主机上。跨设备接续工作的本质是另一台客户端重新接入原主机，而不是把会话迁移或复制到其他机器。
 
@@ -53,7 +53,7 @@ flowchart TD
 
 桌面端对每个节点分配独立的视图与存储分区（`persist:metis-node-<nodeId>`），切换机器时保留各自页面状态，避免不同主机的会话状态串扰。
 
-Desktop 为每个节点维护独立的连接与 Cookie 生命周期：Server 或本机 Desktop 重启后，节点连接会自动重新交换会话 Cookie、恢复活动会话 follow 与终端流；重连期间的瞬态 Remote stream WebSocket 载体中断属于传输层自恢复过程，不会误报为会话内容加载错误，只有业务或会话本身的终态失败才会呈现为会话错误；本机私有 Server 异常退出后按退避自动重启；手动“重连”会强制重建该节点连接并等待就绪后再重新拉取数据。
+Desktop 由主进程 `HostConnectionController` 统一编排本机、Hub 与 SSH 节点连接（含 2-strike 离线滞回、系统睡眠唤醒自恢复与 POSIX SSH ControlMaster 探测复用），并为每个节点维护独立的连接与 Cookie 生命周期：Server 或本机 Desktop 重启后，节点连接会自动单飞重新交换会话 Cookie、恢复活动会话 follow 与终端流；渲染层采用分层水合（Tier 1 优先首屏、Tier 2 后台补齐）、只读本地历史缓存（`$METIS_HOME/cache/sessions/`，仅持久化已提交前缀并按水位校验/fail-closed 失效）与低优先级后台预取，并以作用域错误模型隔离瞬态传输抖动与终态业务错误；本机私有 Server 异常退出后按退避自动重启；手动“重连”或“刷新工作台”会强制重建节点连接并同步最新状态。
 
 ## 单一状态根（`METIS_HOME`）
 
@@ -63,8 +63,11 @@ Desktop 为每个节点维护独立的连接与 Cookie 生命周期：Server 或
 ~/.metis/
   authorized_devices.json   已配对客户端 Ed25519 公钥白名单（Server / Hub 共用）
   acp-engines.json          按需启用的外部 ACP 智能体引擎配置与自定义命令（未启用时不存在）
+  acp-sessions/             持久化的外部 ACP 智能体引擎会话记录
   desktop-config.json       Metis Desktop 本机设备密钥对、Hub 地址与直连书签（0600）
   electron-data/            Desktop 独立浏览器分区与本地视图缓存
+  cache/sessions/           Desktop 会话历史只读本地缓存（仅已提交前缀，受容量上限约束）
+  hub/                      Metis Hub 持久状态（0600 权限的 session-secret 与节点公钥固定记录）
   host/                     隔离后的底层主机运行时根目录（强制覆盖 DSH_HOME，绝不读写宿主 ~/.dsh）
     server.json             当前 Server 的 presence 运行信息（监听成功后写入，优雅退出时删除）
     profile/                Metis Server 托管的运行时 profile 与用户覆盖 patch
@@ -86,7 +89,7 @@ POSIX 主机上，`packages/dsh-adapter` 不再使用上游固定的 `bash -c` �
 - **zsh 完成缓存**：沙箱内 `$HOME` 只读会使 `compinit` 写 completion dump 报错，适配器为 zsh 生成指向用户启动文件的临时 `ZDOTDIR`，并把该临时目录追加为 `workspace-write` 可写根，避免每次命令输出启动错误。
 - **宿主命令与外部引擎 PATH 对齐**：`packages/agent-server/src/host-runtime-env.ts` 统一解析并缓存 POSIX 用户登录交互 shell 的 `PATH` 以及 `~` 路径展开，复用于工作区 Git 状态/Diff/Worktree 命令、外部 ACP 引擎探测与子进程拉起，并在 `apps/server` 启动期补齐进程 `PATH`（NixOS `systemd --user` 模块同步声明 `pkgs.git`），避免最小化守护进程或非登录 SSH 环境下找不到 `git` 或 `agy` 等命令。
 - **统一多引擎会话抽象**：宿主侧通过 `packages/agent-server/src/engine-contract.ts` 与 `host-runtime.ts`（`HostEngineRuntime` SPI、`MetisHostRuntime`）以及 `packages/acp-runtime` 的 `AcpVendorPlugin` 解耦引擎协议与厂商扩展；客户端通过 `apps/desktop/renderer/bridge/session-runtime.ts`、`runtime-events.ts` 与 `session-tree.ts`（引擎无关的子代理树谱系、子树忙态与级联归档/恢复/删除规则）统一内置运行时、ACP 引擎及后续原生 RPC 引擎（如 `codex`、`opencode`、`pi`）的会话生命周期。
-- **统一宿主运行时、跨引擎命令与事件流**：三层统一契约的设计权衡与扩展规范见 [ADR 0011](decisions/0011-unified-host-runtime-and-event-contract.md)。`packages/protocol`（`@metis/protocol/runtime`）定义 14 条 `METIS_RUNTIME_ROUTES`（含 Provider 中立配额路由 `GET/POST /api/metis/runtime/quotas` 与统一问答/信息采集回复路由 `POST /api/metis/sessions/question`）、会话计划/配置项/问答/遥测契约（`MetisPlanSnapshot`、`HostSessionConfigOption`、`HostPendingQuestion`、`MetisSessionUsage`、`MetisTurnTelemetry`）与 18 类引擎无关事件信封 `MetisSessionEvent`（含扩展 `usage`、三级结构化 `system_notice`、`compaction_update`、`quota_update`、`plan_update`、`question_request`、`question_resolved`，并在 `HostSessionEventsResponse` 附带 `turnTelemetry` 与 `quota` 快照）；`packages/client-core` 提供 `createMetisRuntimeClient`、`createSessionEventFeed`、`reduceMetisSessionEvents`、`@metis/client-core/quota-selectors` 与 `@metis/client-core/config-options`；服务端由 `MetisHostRuntime` 平级托管 `DshEngineRuntime` 与 `AcpEngineRuntime`（兼保留旧 `/api/metis/acp/*` 供旧节点与子代理侧车回退），Desktop 标准 ACP 会话已渐进收敛至统一事件流并在旧节点返回 404 时自动回退。平台层掌控 `/plan`、`/permission`、`/compact`、`/status`、`/model` 并遮蔽底层同名命令，引擎原生命令与技能动态发现透传，未匹配命令直接报错且不误发模型；所有只读查询与事件拉取严格保护 DSH 冷会话不被唤醒。
+- **统一宿主运行时、跨引擎命令与事件流**：三层统一契约的设计权衡与扩展规范见 [ADR 0011](decisions/0011-unified-host-runtime-and-event-contract.md)。`packages/protocol`（`@metis/protocol/runtime`）定义 16 条 `METIS_RUNTIME_ROUTES`（含审批响应 `POST /api/metis/sessions/permission`、统一问答/信息采集回复 `POST /api/metis/sessions/question`、会话附件读取 `GET /api/metis/sessions/attachment` 及 Provider 中立配额路由 `GET/POST /api/metis/runtime/quotas`）、覆盖子代理谱系与计划/配置项/问答/遥测的丰富化 `HostSessionSummary` 以及 19 类引擎无关事件信封 `MetisSessionEvent`（含扩展 `usage`、三级结构化 `system_notice`、`compaction_update`、`quota_update`、`plan_update`、`question_request`、`question_resolved` 与 `subagent`，并在 `HostSessionEventsResponse` 附带 `plan`、`configOptions`、`pendingQuestions`、`turnTelemetry`、`quota` 与子代理侧车元数据）；`packages/client-core` 提供 `createMetisRuntimeClient`、`createSessionEventFeed`、`reduceMetisSessionEvents`、`@metis/client-core/quota-selectors` 与 `@metis/client-core/config-options`；服务端由 `MetisHostRuntime` 平级托管 `DshEngineRuntime` 与 `AcpEngineRuntime`（兼保留旧 `/api/metis/acp/*` 供旧节点回退），并通过共享 `SessionEventBus` 为 `GET /api/metis/sessions/events` 提供最长 25 秒长轮询、`includeMeta=0` / `metaVersion` 元数据裁剪与断连即释放能力。Desktop 已将全部会话控制面与外部引擎事件消费收敛至 `/api/metis/*` 并退役 12 条旧 `acp.*` 会话/配额 IPC 通道（按 [ADR 0008](decisions/0008-multi-engine-acp-runtime.md) 仅保留 4 条外部引擎安装管理通道，保留内置 DSH 的实时 WebSocket `session/follow` 推送与审批 waterfall 以维持零退化实时流体验，并在连接旧远程节点遇 HTTP 404 时自动回退）。平台层掌控 `/plan`、`/permission`、`/compact`、`/status`、`/model` 并遮蔽底层同名命令，引擎原生命令与技能动态发现透传，未匹配命令直接报错且不误发模型；所有只读查询与事件拉取严格保护 DSH 冷会话不被唤醒。
 - **跨引擎权限模式由 Metis 自身掌控**：`plan` / `default` / `auto-edit` / `full-access` 四种权限模式由 Metis 持有并执行，不再把审批语义映射给外部引擎的模式预设。DSH 通过 `@metis/agent-base` 在 `tools/pre-execute` 按模式落实审批门禁（`permissionPresets` 仅用于沙箱边界与默认预设）；ACP 会话由 `Metis Server` 持久化 `permissionMode` 并始终保持引擎处于最基本的“逐个询问”基线，`handlePermissionRequest` 按 Metis 模式与工具类别（编辑 / 命令 / 只读 / 其他）自主决定 `allow` / `ask` / `deny`：`full-access` 自动允许全部，`auto-edit` 自动允许编辑而命令仍需审批，`plan` 拒绝编辑并允许只读操作，`default` 全部询问。「本会话允许」也由 Metis 自己执行：DSH 在节点审批 waterfall 记录会话 + 工具授权，ACP 在会话文件中持久化 `permissionGrants` 并在后续同类请求上直接放行（引擎侧始终选择一次性的允许选项，避免绕过 Metis 策略）。桌面端 `sessions:setPermission` 统一收口至 `POST /api/metis/sessions/permission-mode`（仅在旧节点路由返回 404 时回退到旧 DSH / ACP 兼容路径），当前模式从 DSH `permissions` 会话投影与 ACP 会话摘要的 `permissionMode` 回读，避免界面状态与真实审批策略漂移。
 - **平台边界**：Windows 保留上游 `pwsh` 工具栈；direnv 等 workspace 级环境加载属于后续能力，不在 shell 适配层内处理。
 
@@ -115,7 +118,7 @@ Hub 的节点数据面不再根据节点上报地址发起出站连接，因此�
 1. **Hub 外层门禁**：
     - Hub 默认仅监听回环地址（`127.0.0.1:4780`）。
     - `GET /api/hub/health` 仅返回最小存活状态，不暴露节点列表与内网地址。
-    - 客户端向 `POST /api/hub/auth/login` 提交绑定目标 `Host`、时间戳（±60 秒容差）与一次性 `nonce` 的 Ed25519 签名请求，通过后获得 `HttpOnly; SameSite=Strict` 的 HMAC 签名会话 Cookie（`metis-hub-session`）。
+    - 客户端向 `POST /api/hub/auth/login` 提交绑定目标 `Host`、时间戳（±60 秒容差）与一次性 `nonce` 的 Ed25519 签名请求，通过后获得 `HttpOnly; SameSite=Strict` 的 HMAC 签名会话 Cookie（`metis-hub-session`）；Hub 会话签名密钥持久化于 `<METIS_HOME>/hub/session-secret`（`0600`），重启后既有客户端会话保持有效。
     - 所有 `/api/hub/nodes` 与 `/nodes/:nodeId/*` 流量（含 WebSocket Upgrade）均校验会话 Cookie，并实时检查对应设备是否已在白名单中被吊销。
     - Hub 在经隧道将请求转发到节点前自动剥离 `metis-hub-session`，并在节点响应返回客户端时将 `Set-Cookie` 的 `Path` 重写为 `/nodes/<nodeId>/`，实现单域名下多台主机 Cookie 完全隔离。
 2. **节点内层会话交换**：

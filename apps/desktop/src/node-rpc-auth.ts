@@ -12,6 +12,7 @@ export type NodeCookieExchanger = (
 
 export interface DefaultCookieExchangeDeps {
   readonly getHubClient?: () => MetisClientCore | undefined
+  readonly onHubClientRefreshed?: (client: MetisClientCore) => void
   readonly fetchImpl?: typeof fetch
 }
 
@@ -148,16 +149,37 @@ export async function defaultExchangeNodeCookie(
     if (!config.hubUrl) throw new Error(`Hub URL is not configured for node ${node.id}`)
     const existingHub = reason === 'initial' ? deps.getHubClient?.() : undefined
     const client = existingHub ?? new MetisClientCore({ hubUrl: config.hubUrl, device: creds, fetchImpl })
-    if (!existingHub || reason === 'refresh') {
-      await client.loginToHub(creds)
+    const needsLogin = !existingHub || !existingHub.getHubCookieHeader() || reason === 'refresh'
+    if (needsLogin) {
+      await client.loginToHub()
+      deps.onHubClientRefreshed?.(client)
     }
-    const exchanged = await client.exchangeSessionCookie({
-      baseUrl: node.baseUrl,
-      mode: 'api',
-      interactions: 'answer',
-      device: creds,
-    })
-    return exchanged.cookieHeader
+    try {
+      const exchanged = await client.exchangeSessionCookie({
+        baseUrl: node.baseUrl,
+        mode: 'api',
+        interactions: 'answer',
+        device: creds,
+      })
+      return exchanged.cookieHeader
+    } catch (error) {
+      const status = typeof error === 'object' && error !== null
+        ? (error as { status?: unknown }).status
+        : undefined
+      if (existingHub && !needsLogin && status === 401) {
+        client.clearHubCookie()
+        await client.loginToHub()
+        deps.onHubClientRefreshed?.(client)
+        const retried = await client.exchangeSessionCookie({
+          baseUrl: node.baseUrl,
+          mode: 'api',
+          interactions: 'answer',
+          device: creds,
+        })
+        return retried.cookieHeader
+      }
+      throw error
+    }
   }
 
   // Local-private and direct nodes use an isolated client so Hub cookies never leak.

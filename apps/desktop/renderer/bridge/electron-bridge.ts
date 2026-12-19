@@ -19,8 +19,10 @@ import {
 import {
   applyPublicConfig,
   buildInitialLiveSnapshot,
-  hydrateNodeData,
+  ensureHostHydration,
   hydrateNodeModelsAndSettings,
+  hydrateNodeTier1,
+  hydrateNodeTier2,
 } from "./electron-hydrate";
 import {
   mapApprovalDecision,
@@ -28,8 +30,21 @@ import {
   type CoordinatorSnapshot,
   type ElectronDesktopApi,
   type ElectronIpcResult,
+  type SubagentSessionRef,
 } from "./electron-ipc-types";
 import { createElectronSessionActions } from "./electron-session-actions";
+import {
+  buildSessionHistoryCacheEntry,
+  createElectronSessionHistoryCache,
+  createNoopSessionHistoryCache,
+  isCacheWatermarkFresh,
+  shouldInvalidateCachedHistory,
+  type SessionHistoryCacheAdapter,
+  type SessionHistoryCacheEntry,
+} from "./session-history-cache";
+import {
+  createSessionPrefetchScheduler,
+} from "./session-prefetch-scheduler";
 import {
   createDefaultSessionRuntimeRegistry,
 } from "./session-runtime";
@@ -49,11 +64,24 @@ import {
   slashCommandsSignature,
 } from "./slash-commands";
 import {
+  attachScopedErrorStore,
+  createScopedErrorStore,
+  projectScopedErrorsToSnapshot,
+  type ScopedErrorScope,
+} from "./scoped-error-store";
+import {
+  cloneDesktopSnapshotShallow,
+  createSnapshotCloneCache,
+  markSnapshotMessagesDirty,
+} from "./snapshot-clone";
+import {
   formatSessionMarkdown,
   reconcileActiveSession,
   recomputeHostCounts,
   type ReconcileActiveSessionResult,
 } from "./snapshot-utils";
+
+export { cloneDesktopSnapshotShallow };
 import type {
   ActiveWorkspaceContext,
   DesktopSnapshot,
@@ -63,6 +91,26 @@ import type {
 } from "./types";
 
 export type { ElectronDesktopApi } from "./electron-ipc-types";
+
+export interface ElectronBridgeOptions {
+  readonly followSnapshotGraceMs?: number;
+  readonly longPollWaitMs?: number;
+  readonly activePollIntervalMs?: number;
+  readonly errorBackoffScheduleMs?: readonly number[];
+  readonly sessionHistoryCache?: SessionHistoryCacheAdapter;
+  readonly prefetch?: {
+    readonly enabled?: boolean;
+    readonly maxCandidatesPerHost?: number;
+    readonly spacingMs?: number;
+    readonly cooldownMs?: number;
+    readonly maxDshMessages?: number;
+    readonly schedule?: (fn: () => void, delayMs: number) => unknown;
+    readonly cancel?: (handle: unknown) => void;
+  };
+  readonly now?: () => number;
+}
+
+const DEFAULT_FOLLOW_SNAPSHOT_GRACE_MS = 4_000;
 
 function sessionMatchesTargetWorkspace(
   session: SessionItem,
@@ -93,33 +141,208 @@ function sessionOrAncestorMatchesWorkspace(
   return false;
 }
 
-export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
+export function createElectronBridge(
+  api: ElectronDesktopApi,
+  opts?: ElectronBridgeOptions,
+): RendererBridge {
   const state = buildInitialLiveSnapshot();
   const listeners = new Set<(snapshot: DesktopSnapshot) => void>();
+  const now = opts?.now ?? (() => Date.now());
+  const errorStore = createScopedErrorStore({ now });
+  attachScopedErrorStore(state, errorStore);
+  const snapshotCloneCache = createSnapshotCloneCache();
+  const markMessagesDirty = (sessionId?: string): void => {
+    markSnapshotMessagesDirty(snapshotCloneCache, sessionId);
+  };
   const workspacesByNode = new Map<string, NormalizedWorkspaceData>();
   const abortingSessions = new Map<string, number>();
   const optimisticRunningUntil = new Map<string, number>();
   const commandFetchSeq = new Map<string, number>();
+  const inFlightHydrateByNode = new Map<string, Promise<void>>();
+  const inFlightTier2ByNode = new Map<string, Promise<void>>();
+  const snapshotGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const snapshotListeners = new Map<string, Set<() => void>>();
   const attachmentDataUrlCache = new Map<string, string>();
   const attachmentInFlight = new Map<
     string,
     Promise<{ dataUrl: string } | null>
   >();
   const MAX_ATTACHMENT_CACHE_ENTRIES = 64;
+  const followSnapshotGraceMs =
+    opts?.followSnapshotGraceMs ?? DEFAULT_FOLLOW_SNAPSHOT_GRACE_MS;
+  const sessionHistoryCache: SessionHistoryCacheAdapter =
+    opts?.sessionHistoryCache ??
+    (api.cache
+      ? createElectronSessionHistoryCache(api.cache, { now })
+      : createNoopSessionHistoryCache());
+  const prefetchEnabled =
+    opts?.prefetch?.enabled ?? !sessionHistoryCache.isNoop;
+  const cachedHydratedBySession = new Map<string, SessionHistoryCacheEntry>();
+  const hasStreamChannel =
+    typeof (api.stream?.onBatch ?? api.onStreamBatch) === "function";
   let followed: { nodeId: string; sessionId: string } | null = null;
+  let followSeq = 0;
+
+  const prefetchScheduler = createSessionPrefetchScheduler({
+    api,
+    state,
+    cache: sessionHistoryCache,
+    enabled: prefetchEnabled,
+    now,
+    ...(opts?.prefetch?.maxCandidatesPerHost !== undefined
+      ? { maxCandidatesPerHost: opts.prefetch.maxCandidatesPerHost }
+      : {}),
+    ...(opts?.prefetch?.spacingMs !== undefined
+      ? { spacingMs: opts.prefetch.spacingMs }
+      : {}),
+    ...(opts?.prefetch?.cooldownMs !== undefined
+      ? { cooldownMs: opts.prefetch.cooldownMs }
+      : {}),
+    ...(opts?.prefetch?.maxDshMessages !== undefined
+      ? { maxDshMessages: opts.prefetch.maxDshMessages }
+      : {}),
+    ...(opts?.prefetch?.schedule ? { schedule: opts.prefetch.schedule } : {}),
+    ...(opts?.prefetch?.cancel ? { cancel: opts.prefetch.cancel } : {}),
+  });
+
+  const clearSnapshotGraceTimers = (sessionId?: string): void => {
+    if (sessionId !== undefined) {
+      const t = snapshotGraceTimers.get(sessionId);
+      if (t) {
+        clearTimeout(t);
+        snapshotGraceTimers.delete(sessionId);
+      }
+      return;
+    }
+    for (const t of snapshotGraceTimers.values()) clearTimeout(t);
+    snapshotGraceTimers.clear();
+  };
+
+  const notifySessionSnapshot = (sessionId: string): void => {
+    clearSnapshotGraceTimers(sessionId);
+    const set = snapshotListeners.get(sessionId);
+    if (!set) return;
+    snapshotListeners.delete(sessionId);
+    for (const fn of set) fn();
+  };
+
+  const hasRealSessionMessages = (sessionId: string): boolean => {
+    const existing = state.messagesBySession[sessionId];
+    return Boolean(
+      existing &&
+        existing.length > 0 &&
+        !existing.every(
+          (m) => isOptimisticUserMessage(m) || isOptimisticCommandReceipt(m),
+        ),
+    );
+  };
+
+  const hydrateSessionFromCache = (
+    sessionId: string,
+    cached: SessionHistoryCacheEntry,
+  ): boolean => {
+    if (!sessionId || sessionId.startsWith("draft:")) return false;
+    if (hasRealSessionMessages(sessionId)) return false;
+    if (cached.messages.length === 0) return false;
+    const cloned = structuredClone(
+      cached.messages,
+    ) as DesktopSnapshot["messagesBySession"][string];
+    const existing = state.messagesBySession[sessionId];
+    state.messagesBySession[sessionId] =
+      existing && existing.length > 0
+        ? mergeSnapshotMessages(existing, cloned)
+        : cloned;
+    markMessagesDirty(sessionId);
+    if (!state.historyStatusBySession) state.historyStatusBySession = {};
+    state.historyStatusBySession[sessionId] = "ready";
+    cachedHydratedBySession.set(sessionId, cached);
+    return true;
+  };
+
+  const persistDshSessionToCache = (
+    nodeId: string,
+    sessionId: string,
+    asOfSeq?: number,
+  ): void => {
+    if (
+      sessionHistoryCache.isNoop ||
+      !nodeId ||
+      !sessionId ||
+      sessionId.startsWith("draft:") ||
+      isAcpSessionId(sessionId)
+    ) {
+      return;
+    }
+    const msgs = state.messagesBySession[sessionId];
+    if (!msgs) return;
+    const session = state.sessions.find((s) => s.id === sessionId);
+    const entry = buildSessionHistoryCacheEntry({
+      hostId: nodeId,
+      sessionId,
+      protocol: "dsh",
+      messages: msgs,
+      asOfSeq: asOfSeq ?? session?.asOfSeq,
+      updatedAtMs: session?.updatedAtMs,
+      now,
+    });
+    void sessionHistoryCache.set(entry);
+  };
+
+  const markHistoryLoadingIfUnpopulated = (sessionId: string): boolean => {
+    if (!sessionId || sessionId.startsWith("draft:")) return false;
+    if (!state.historyStatusBySession) state.historyStatusBySession = {};
+    if (
+      state.historyStatusBySession[sessionId] === "ready" ||
+      hasRealSessionMessages(sessionId)
+    ) {
+      return false;
+    }
+    if (state.historyStatusBySession[sessionId] === "loading") return false;
+    state.historyStatusBySession[sessionId] = "loading";
+    return true;
+  };
 
   const emit = (): void => {
     recomputeHostCounts(state);
-    const copy = structuredClone(state);
+    projectScopedErrorsToSnapshot(errorStore, state);
+    const copy = cloneDesktopSnapshotShallow(state, {
+      cache: snapshotCloneCache,
+    });
     listeners.forEach((fn) => fn(copy));
   };
 
   const recordError = (
     res: ElectronIpcResult | undefined,
     fallback: string,
+    scopeOpts?: {
+      readonly scope?: ScopedErrorScope;
+      readonly hostId?: string;
+      readonly sessionId?: string;
+      readonly transient?: boolean;
+      readonly id?: string;
+    },
   ): void => {
     const raw = res?.error?.trim() || res?.code?.trim();
-    state.lastError = raw ? formatUserError(raw) : fallback;
+    const message = raw ? formatUserError(raw) : fallback;
+    const scope: ScopedErrorScope =
+      scopeOpts?.scope ??
+      (scopeOpts?.sessionId
+        ? "action"
+        : scopeOpts?.hostId
+          ? "host"
+          : "action");
+    errorStore.recordError({
+      ...(scopeOpts?.id ? { id: scopeOpts.id } : {}),
+      scope,
+      message,
+      ...(res?.code ? { code: res.code } : {}),
+      ...(raw ? { rawError: raw } : {}),
+      ...(scopeOpts?.hostId ? { hostId: scopeOpts.hostId } : {}),
+      ...(scopeOpts?.sessionId ? { sessionId: scopeOpts.sessionId } : {}),
+      ...(scopeOpts?.transient !== undefined
+        ? { transient: scopeOpts.transient }
+        : {}),
+    });
     emit();
   };
 
@@ -214,6 +437,23 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     state,
     emit,
     abortingSessions,
+    sessionHistoryCache,
+    now,
+    onSessionRunning: () => {
+      prefetchScheduler.preempt("session_running");
+    },
+    onSessionSettled: (nodeId) => {
+      prefetchScheduler.scheduleHost(nodeId);
+    },
+    ...(opts?.longPollWaitMs !== undefined
+      ? { longPollWaitMs: opts.longPollWaitMs }
+      : {}),
+    ...(opts?.activePollIntervalMs !== undefined
+      ? { activePollIntervalMs: opts.activePollIntervalMs }
+      : {}),
+    ...(opts?.errorBackoffScheduleMs !== undefined
+      ? { errorBackoffScheduleMs: opts.errorBackoffScheduleMs }
+      : {}),
     onGitRefresh: (hostId, cwd, sessionId) => {
       void extra.refreshWorkspaceGit(hostId, cwd, {
         mode: "head",
@@ -224,6 +464,7 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       const target = state.sessions.find((s) => s.id === sessionId);
       if (target) void refreshCommandsForSession(target);
     },
+    onMessagesMutated: markMessagesDirty,
   });
   const runtimeRegistry = createDefaultSessionRuntimeRegistry({
     api,
@@ -234,6 +475,8 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     nodeId: string | undefined,
     sessionId: string,
   ): void => {
+    clearSnapshotGraceTimers(sessionId);
+    snapshotListeners.delete(sessionId);
     const adapter = runtimeRegistry.adapterForSession(
       sessionId,
       state.sessions.find((s) => s.id === sessionId),
@@ -251,59 +494,36 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     }
   };
 
-  const followActive = async (
+  const fetchHistoryFallback = async (
     nodeId: string,
     sessionId: string,
+    subagent: SubagentSessionRef | undefined,
+    expectedFollowSeq: number,
   ): Promise<void> => {
-    if (isAcpSessionId(sessionId)) {
-      const target = state.sessions.find((s) => s.id === sessionId);
-      if (
-        !target?.archived &&
-        (target?.status === "running" || target?.status === "approval")
-      ) {
-        acpPoller.startPolling(nodeId, sessionId);
-      } else {
-        await acpPoller.pollOnce(nodeId, sessionId);
+    if (!api.chat?.history) {
+      if (followSeq !== expectedFollowSeq) return;
+      if (!state.messagesBySession[sessionId]?.length) {
+        if (!state.historyStatusBySession) state.historyStatusBySession = {};
+        state.historyStatusBySession[sessionId] = "error";
+        emit();
       }
       return;
     }
-    if (
-      followed &&
-      (followed.nodeId !== nodeId || followed.sessionId !== sessionId)
-    ) {
-      const prev = followed;
-      followed = null;
-      void safeInvoke(() => api.sessions?.unfollow(prev));
-    }
-    followed = { nodeId, sessionId };
-    const targetSession = state.sessions.find((s) => s.id === sessionId);
-    const subagent =
-      targetSession?.origin === "subagent" && targetSession.parentSessionId
-        ? {
-            parentSessionId: targetSession.parentSessionId,
-            mode: targetSession.subagentMode ?? ("unknown" as const),
-          }
-        : undefined;
-    const [followRes, histRes] = await Promise.all([
-      safeInvoke(() =>
-        api.sessions?.follow({
-          nodeId,
-          sessionId,
-          ...(subagent ? { subagent } : {}),
-        }),
-      ),
-      safeInvoke(() =>
-        api.chat?.history({
-          nodeId,
-          sessionId,
-          limit: 2000,
-          ...(subagent ? { subagent } : {}),
-        }),
-      ),
-    ]);
-    if (!state.sessionErrorsBySession) state.sessionErrorsBySession = {};
+    const histRes = await safeInvoke(() =>
+      api.chat?.history({
+        nodeId,
+        sessionId,
+        limit: 2000,
+        ...(subagent ? { subagent } : {}),
+      }),
+    );
+    if (followSeq !== expectedFollowSeq) return;
+
+    if (!state.historyStatusBySession) state.historyStatusBySession = {};
+
     if (histRes?.ok && histRes.data !== undefined) {
-      delete state.sessionErrorsBySession[sessionId];
+      errorStore.clearSessionErrors(sessionId);
+      state.historyStatusBySession[sessionId] = "ready";
       const existing = state.messagesBySession[sessionId];
       const session = state.sessions.find((s) => s.id === sessionId);
       const histTelemetry = session
@@ -319,8 +539,35 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
           }
         : undefined;
       const msgs = normalizeChatHistory(histRes.data, histTelemetry);
+      const rawAsOfSeq =
+        typeof histRes.data === "object" &&
+        histRes.data !== null &&
+        !Array.isArray(histRes.data)
+          ? typeof (histRes.data as Record<string, unknown>).asOfSeq === "number"
+            ? ((histRes.data as Record<string, unknown>).asOfSeq as number)
+            : typeof (histRes.data as Record<string, unknown>).lastSeq ===
+                "number"
+              ? ((histRes.data as Record<string, unknown>).lastSeq as number)
+              : undefined
+          : undefined;
       if (session && histTelemetry) {
         mergeFallbackTelemetry(session.telemetry, histTelemetry);
+      }
+      const cachedEntry =
+        cachedHydratedBySession.get(sessionId) ??
+        sessionHistoryCache.getSync(nodeId, sessionId);
+      const cacheInvalidated = Boolean(
+        cachedEntry &&
+          shouldInvalidateCachedHistory({
+            protocol: "dsh",
+            cached: cachedEntry,
+            incomingMessages: msgs,
+            incomingAsOfSeq: rawAsOfSeq,
+          }),
+      );
+      cachedHydratedBySession.delete(sessionId);
+      if (cacheInvalidated) {
+        void sessionHistoryCache.delete(nodeId, sessionId);
       }
       const onlyOptimisticExisting = Boolean(
         existing &&
@@ -330,43 +577,246 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
               isOptimisticUserMessage(m) || isOptimisticCommandReceipt(m),
           ),
       );
-      if (!existing || existing.length === 0) {
-        if (msgs.length > 0 || !existing)
+      const hasTrailingOptimistic = Boolean(
+        existing &&
+          existing.length > 0 &&
+          (isOptimisticUserMessage(existing[existing.length - 1]!) ||
+            isOptimisticCommandReceipt(existing[existing.length - 1]!)),
+      );
+      if (cacheInvalidated) {
+        state.messagesBySession[sessionId] = msgs;
+        markMessagesDirty(sessionId);
+      } else if (!existing || existing.length === 0) {
+        if (msgs.length > 0 || !existing) {
           state.messagesBySession[sessionId] = msgs;
-      } else if (onlyOptimisticExisting && msgs.length > 0) {
+          markMessagesDirty(sessionId);
+        }
+      } else if ((onlyOptimisticExisting || hasTrailingOptimistic) && msgs.length > 0) {
         state.messagesBySession[sessionId] = mergeSnapshotMessages(
           existing,
           msgs,
         );
+        markMessagesDirty(sessionId);
       } else if (msgs.length > 0) {
-        const firstExistingSeq = existing[0]?.seq ?? 0;
-        const firstHistSeq = msgs[0]?.seq ?? 0;
-        if (firstHistSeq > 0 && firstExistingSeq > firstHistSeq) {
-          const existingIds = new Set(existing.map((m) => m.id));
-          const earlier = msgs.filter(
-            (m) => m.seq > 0 && m.seq < firstExistingSeq && !existingIds.has(m.id),
-          );
-          if (earlier.length > 0) {
-            state.messagesBySession[sessionId] = [...earlier, ...existing];
-          }
+        const existingIds = new Set(existing.map((m) => m.id));
+        const firstExistingSeq = existing.reduce(
+          (min, m) => (m.seq > 0 && m.seq < min ? m.seq : min),
+          Number.POSITIVE_INFINITY,
+        );
+        const lastExistingSeq = existing.reduce(
+          (max, m) => (m.seq > max ? m.seq : max),
+          0,
+        );
+        const earlier = Number.isFinite(firstExistingSeq)
+          ? msgs.filter(
+              (m) =>
+                m.seq > 0 &&
+                m.seq < firstExistingSeq &&
+                !existingIds.has(m.id),
+            )
+          : [];
+        const newer =
+          lastExistingSeq > 0
+            ? msgs.filter(
+                (m) => m.seq > lastExistingSeq && !existingIds.has(m.id),
+              )
+            : [];
+        if (earlier.length > 0 || newer.length > 0) {
+          state.messagesBySession[sessionId] = [
+            ...earlier,
+            ...existing,
+            ...newer,
+          ];
+          markMessagesDirty(sessionId);
         }
       }
+      persistDshSessionToCache(nodeId, sessionId, rawAsOfSeq);
+      prefetchScheduler.scheduleHost(nodeId);
     } else if (histRes && !histRes.ok) {
       const errRaw = histRes.error?.trim() || histRes.code?.trim();
-      state.sessionErrorsBySession[sessionId] = errRaw
-        ? formatUserError(errRaw)
-        : "加载会话历史失败";
-    }
-    if (followRes && !followRes.ok && followRes.code !== "UNSUPPORTED_METHOD") {
-      const followErr = followRes.error
-        ? formatUserError(followRes.error)
-        : "会话订阅失败";
-      state.lastError = followErr;
-      if (!state.sessionErrorsBySession[sessionId]) {
-        state.sessionErrorsBySession[sessionId] = followErr;
+      errorStore.recordError({
+        scope: "session",
+        hostId: nodeId,
+        sessionId,
+        code: histRes.code,
+        rawError: histRes.error ?? histRes.code,
+        message: errRaw ? formatUserError(errRaw) : "加载会话历史失败",
+      });
+      if (!state.messagesBySession[sessionId]?.length) {
+        state.historyStatusBySession[sessionId] = "error";
       }
     }
     emit();
+  };
+
+  const followActive = async (
+    nodeId: string,
+    sessionId: string,
+  ): Promise<void> => {
+    const mySeq = ++followSeq;
+    clearSnapshotGraceTimers();
+
+    // Always unfollow any previously followed DSH session before switching,
+    // including DSH -> ACP transitions so stale DSH streams never leak.
+    if (
+      followed &&
+      (followed.nodeId !== nodeId || followed.sessionId !== sessionId)
+    ) {
+      const prev = followed;
+      followed = null;
+      void safeInvoke(() => api.sessions?.unfollow(prev));
+    }
+
+    let cached: SessionHistoryCacheEntry | null =
+      cachedHydratedBySession.get(sessionId) ??
+      sessionHistoryCache.getSync(nodeId, sessionId);
+    if (
+      !cached &&
+      !sessionHistoryCache.isNoop &&
+      !sessionId.startsWith("draft:") &&
+      !hasRealSessionMessages(sessionId)
+    ) {
+      if (markHistoryLoadingIfUnpopulated(sessionId)) {
+        emit();
+      }
+      cached = await sessionHistoryCache.get(nodeId, sessionId);
+      if (followSeq !== mySeq) return;
+    }
+
+    if (cached && cached.messages.length > 0 && !hasRealSessionMessages(sessionId)) {
+      if (hydrateSessionFromCache(sessionId, cached)) {
+        emit();
+      }
+    } else if (markHistoryLoadingIfUnpopulated(sessionId)) {
+      emit();
+    }
+
+    if (isAcpSessionId(sessionId)) {
+      if (cached) {
+        acpPoller.seedFromCache?.(sessionId, cached);
+      }
+      const target = state.sessions.find((s) => s.id === sessionId);
+      if (
+        !target?.archived &&
+        (target?.status === "running" ||
+          target?.status === "approval" ||
+          target?.status === "question")
+      ) {
+        acpPoller.startPolling(nodeId, sessionId);
+      } else if (cached && isCacheWatermarkFresh(cached, target)) {
+        // Fresh idle ACP watermark: skip blocking wait while keeping cursor aligned.
+        void acpPoller.pollOnce(nodeId, sessionId);
+        prefetchScheduler.scheduleHost(nodeId);
+      } else {
+        await acpPoller.pollOnce(nodeId, sessionId);
+        prefetchScheduler.scheduleHost(nodeId);
+      }
+      return;
+    }
+
+    if (cached) {
+      cachedHydratedBySession.set(sessionId, cached);
+    }
+
+    followed = { nodeId, sessionId };
+    const targetSession = state.sessions.find((s) => s.id === sessionId);
+    const subagent: SubagentSessionRef | undefined =
+      targetSession?.origin === "subagent" && targetSession.parentSessionId
+        ? {
+            parentSessionId: targetSession.parentSessionId,
+            mode: targetSession.subagentMode ?? ("unknown" as const),
+          }
+        : undefined;
+
+    let snapshotArrived = false;
+    const onSnap = () => {
+      snapshotArrived = true;
+    };
+    let listenerSet = snapshotListeners.get(sessionId);
+    if (!listenerSet) {
+      listenerSet = new Set();
+      snapshotListeners.set(sessionId, listenerSet);
+    }
+    listenerSet.add(onSnap);
+
+    const removeListener = () => {
+      const set = snapshotListeners.get(sessionId);
+      if (!set) return;
+      set.delete(onSnap);
+      if (set.size === 0) snapshotListeners.delete(sessionId);
+    };
+
+    const followRes = await safeInvoke(() =>
+      api.sessions?.follow({
+        nodeId,
+        sessionId,
+        ...(subagent ? { subagent } : {}),
+      }),
+    );
+
+    if (followSeq !== mySeq) {
+      removeListener();
+      return;
+    }
+
+    let clearedFollowError = false;
+    if (followRes?.ok) {
+      clearedFollowError = errorStore.clearSessionErrors(sessionId);
+    } else if (followRes && !followRes.ok && followRes.code !== "UNSUPPORTED_METHOD") {
+      const followErr = followRes.error
+        ? formatUserError(followRes.error)
+        : "会话订阅失败";
+      errorStore.recordError({
+        scope: "session",
+        hostId: nodeId,
+        sessionId,
+        code: followRes.code,
+        rawError: followRes.error ?? followRes.code,
+        message: followErr,
+      });
+    }
+
+    if (snapshotArrived) {
+      removeListener();
+      if (
+        clearedFollowError ||
+        (followRes && !followRes.ok && followRes.code !== "UNSUPPORTED_METHOD")
+      ) {
+        emit();
+      }
+      return;
+    }
+
+    // Fall back immediately to `chat:history` only if `sessions:follow` failed
+    // or if no stream channel is attached (e.g., read-only / unit test mocks).
+    if (!followRes?.ok || !api.sessions?.follow || !hasStreamChannel) {
+      removeListener();
+      if (api.chat?.history) {
+        await fetchHistoryFallback(nodeId, sessionId, subagent, mySeq);
+      } else {
+        if (!state.messagesBySession[sessionId]?.length) {
+          if (!state.historyStatusBySession) state.historyStatusBySession = {};
+          state.historyStatusBySession[sessionId] = "error";
+        }
+        emit();
+      }
+      return;
+    }
+
+    if (clearedFollowError) {
+      emit();
+    }
+
+    // Stream channel is active and `sessions:follow` succeeded: wait up to
+    // `followSnapshotGraceMs` for the authoritative `session.snapshot` push
+    // before falling back to `chat:history`.
+    const timer = setTimeout(() => {
+      snapshotGraceTimers.delete(sessionId);
+      removeListener();
+      if (followSeq !== mySeq || snapshotArrived) return;
+      void fetchHistoryFallback(nodeId, sessionId, subagent, mySeq);
+    }, Math.max(0, followSnapshotGraceMs));
+    snapshotGraceTimers.set(sessionId, timer);
   };
 
   const transitionActiveSession = (
@@ -398,30 +848,108 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     }
   };
 
-  const hydrateAndSync = async (nodeId: string): Promise<void> => {
-    const prevSessions = [...state.sessions];
-    const wsData = await hydrateNodeData(api, state, nodeId, {
-      abortingSessions,
-      optimisticRunningUntil,
-    });
-    if (wsData) workspacesByNode.set(nodeId, wsData);
-    // Defensive reconciliation: if activeSessionId was deleted remotely, transition cleanly;
-    // if activeSessionId is empty and activeWorkspace is explicitly set, preserve workspace-only view;
-    // only auto-select a fallback when both activeSessionId and activeWorkspace are empty (and no draft).
-    const transition = reconcileActiveSession(state, { prevSessions });
-    if (transition.changed) {
-      transitionActiveSession(transition);
+  const hydrateAndSync = async (
+    nodeId: string,
+    hydrateOpts?: { readonly awaitTier2?: boolean },
+  ): Promise<void> => {
+    const existingFlight = inFlightHydrateByNode.get(nodeId);
+    if (existingFlight) {
+      await existingFlight;
+      if (hydrateOpts?.awaitTier2) {
+        const pendingTier2 = inFlightTier2ByNode.get(nodeId);
+        if (pendingTier2) await pendingTier2;
+      }
+      return;
     }
-    emit();
-    refreshActiveCommands(nodeId);
-    const hydratedHost = state.hosts.find((h) => h.id === nodeId);
-    if (
-      hydratedHost?.status === "online" &&
-      hydratedHost.workspaceEntries?.some(
-        (entry) => Boolean(entry.cwd) && entry.isGitRepo === undefined,
-      )
-    ) {
-      void extra.checkWorkspacePaths(nodeId);
+
+    let tier2Promise: Promise<void> | undefined;
+    const run = (async (): Promise<void> => {
+      const targetHost = state.hosts.find((h) => h.id === nodeId);
+      if (
+        !targetHost ||
+        targetHost.status !== "online" ||
+        targetHost.lifecycle === "hidden"
+      ) {
+        return;
+      }
+
+      const hydration = ensureHostHydration(state, nodeId);
+      if (hydration.tier1 === "idle" || hydration.tier1 === "error") {
+        hydration.tier1 = "loading";
+        emit();
+      }
+
+      const prevSessions = [...state.sessions];
+      const tier1 = await hydrateNodeTier1(api, state, nodeId, {
+        abortingSessions,
+        optimisticRunningUntil,
+        onSessionsRemoved: (removedHostId, removedIds) => {
+          for (const id of removedIds) {
+            acpPoller.stopPolling(id);
+            cachedHydratedBySession.delete(id);
+            markMessagesDirty(id);
+            void sessionHistoryCache.delete(removedHostId, id);
+          }
+        },
+      });
+      if (!tier1) return;
+      workspacesByNode.set(nodeId, tier1.wsData);
+
+      // Defensive reconciliation: if activeSessionId was deleted remotely, transition cleanly;
+      // if activeSessionId is empty and activeWorkspace is explicitly set, preserve workspace-only view;
+      // only auto-select a fallback when both activeSessionId and activeWorkspace are empty (and no draft).
+      const transition = reconcileActiveSession(state, { prevSessions });
+      if (transition.changed) {
+        transitionActiveSession(transition);
+      }
+      emit();
+
+      // Avoid duplicate commands:list when transitionActiveSession already triggered refreshCommandsForSession.
+      if (!transition.changed) {
+        refreshActiveCommands(nodeId);
+      }
+
+      prefetchScheduler.scheduleHost(nodeId);
+
+      // Tier 2 runs asynchronously in the background and NEVER blocks Tier 1 first paint.
+      const existingTier2 = inFlightTier2ByNode.get(nodeId);
+      if (existingTier2) {
+        tier2Promise = existingTier2;
+      } else {
+        const tier2Task = (async () => {
+          const updated = await hydrateNodeTier2(api, state, nodeId, tier1);
+          if (updated) emit();
+          const hydratedHost = state.hosts.find((h) => h.id === nodeId);
+          if (hydratedHost?.status === "online") {
+            const needsPathCheck = hydratedHost.workspaceEntries?.some(
+              (entry) => Boolean(entry.cwd) && entry.isGitRepo === undefined,
+            );
+            if (api.workspaces?.gitWorktrees) {
+              void extra.discoverHostWorktrees([nodeId]);
+            } else if (needsPathCheck) {
+              void extra.checkWorkspacePaths(nodeId);
+            }
+          }
+        })().finally(() => {
+          if (inFlightTier2ByNode.get(nodeId) === tier2Task) {
+            inFlightTier2ByNode.delete(nodeId);
+          }
+        });
+        inFlightTier2ByNode.set(nodeId, tier2Task);
+        tier2Promise = tier2Task;
+      }
+    })();
+
+    inFlightHydrateByNode.set(nodeId, run);
+    try {
+      await run;
+    } finally {
+      if (inFlightHydrateByNode.get(nodeId) === run) {
+        inFlightHydrateByNode.delete(nodeId);
+      }
+    }
+    if (hydrateOpts?.awaitTier2 && tier2Promise) {
+      await tier2Promise;
     }
   };
 
@@ -474,12 +1002,41 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     });
     if (coord.hubUrl !== undefined) state.hubUrl = coord.hubUrl;
     state.hubConnected = coord.hubConnected;
+    const rawHubErr = coord.hubError?.trim();
+    if (coord.hubConnected || !rawHubErr) {
+      state.hubError = null;
+      errorStore.dismissError("global:hub");
+    } else {
+      const formattedHubErr = formatUserError(rawHubErr, { source: "hub" });
+      state.hubError = formattedHubErr;
+      errorStore.recordError({
+        id: "global:hub",
+        scope: "global",
+        message: formattedHubErr,
+        rawError: rawHubErr,
+      });
+    }
+    errorStore.dismissError("global:bootstrap");
     if (coord.publicKeyPem) state.publicKeyPem = coord.publicKeyPem;
     if (coord.deviceId) {
       state.deviceId = coord.deviceId;
       state.identityFingerprint = `ed25519:${coord.deviceId.slice(0, 19)}`;
     }
     if (coord.deviceLabel !== undefined) state.deviceLabel = coord.deviceLabel;
+    state.bootStatus = "ready";
+    for (const h of state.hosts) {
+      if (h.status === "online") {
+        errorStore.clearHostErrors(h.id);
+      }
+      const prevStatus = prevById.get(h.id)?.status;
+      if (prevStatus !== h.status) {
+        acpPoller.onHostStatusChanged?.(h.id, h.status);
+        if (h.status !== "online") {
+          prefetchScheduler.preempt("host_offline");
+          prefetchScheduler.clearHost(h.id);
+        }
+      }
+    }
     emit();
     if (hydrateNew) {
       for (const h of state.hosts) {
@@ -500,11 +1057,20 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       safeInvoke(() => api.config?.get()),
       safeInvoke(() => api.view?.getZoom()),
     ]);
-    if (cfgRes?.ok && cfgRes.data) applyPublicConfig(state, cfgRes.data);
-    else if (cfgRes && !cfgRes.ok)
-      state.lastError = cfgRes.error
-        ? formatUserError(cfgRes.error)
-        : "加载配置失败";
+    if (cfgRes?.ok && cfgRes.data) {
+      errorStore.dismissError("global:config");
+      applyPublicConfig(state, cfgRes.data);
+    } else if (cfgRes && !cfgRes.ok) {
+      errorStore.recordError({
+        id: "global:config",
+        scope: "global",
+        code: cfgRes.code,
+        rawError: cfgRes.error ?? cfgRes.code,
+        message: cfgRes.error
+          ? formatUserError(cfgRes.error)
+          : "加载配置失败",
+      });
+    }
     if (
       zoomRes?.ok &&
       zoomRes.data &&
@@ -512,12 +1078,24 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     ) {
       state.zoomFactor = zoomRes.data.zoomFactor;
     }
-    if (snapRes?.ok && snapRes.data) applyCoordinator(snapRes.data, false);
-    else {
-      if (snapRes && !snapRes.ok)
-        state.lastError = snapRes.error
-          ? formatUserError(snapRes.error)
-          : "获取工作台状态失败";
+    if (snapRes?.ok && snapRes.data) {
+      errorStore.dismissError("global:bootstrap");
+      applyCoordinator(snapRes.data, false);
+    } else {
+      if (snapRes && !snapRes.ok) {
+        errorStore.recordError({
+          id: "global:bootstrap",
+          scope: "global",
+          code: snapRes.code,
+          rawError: snapRes.error ?? snapRes.code,
+          message: snapRes.error
+            ? formatUserError(snapRes.error)
+            : "获取工作台状态失败",
+        });
+      }
+      if (state.hosts.length === 0 && state.bootStatus === "booting") {
+        state.bootStatus = "error";
+      }
       emit();
     }
 
@@ -544,6 +1122,10 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       void refreshCommandsForSession(target);
     },
     onActiveSessionTransition: transitionActiveSession,
+    onHostRemoved: (hostId) => {
+      prefetchScheduler.clearHost(hostId);
+      void sessionHistoryCache.clearHost(hostId);
+    },
   });
   const sessionActions = createElectronSessionActions({
     api,
@@ -572,6 +1154,16 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       void refreshCommandsForSession(target);
     },
     onActiveSessionTransition: transitionActiveSession,
+    onSessionsDeleted: (hostId, sessionIds) => {
+      for (const id of sessionIds) {
+        cachedHydratedBySession.delete(id);
+        void sessionHistoryCache.delete(hostId, id);
+      }
+    },
+    onUserActivityPreempt: (reason) => {
+      prefetchScheduler.preempt(reason);
+    },
+    onMessagesMutated: markMessagesDirty,
   });
 
   (api.stream?.onBatch ?? api.onStreamBatch)?.((batch) => {
@@ -593,8 +1185,64 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       },
       onSessionRemoved: (sessionId, nodeId) => {
         unfollowSession(nodeId, sessionId);
+        cachedHydratedBySession.delete(sessionId);
+        const hostId = nodeId ?? nodeIdFor(sessionId);
+        if (hostId) {
+          void sessionHistoryCache.delete(hostId, sessionId);
+        }
+      },
+      onBeforeSessionSnapshotApply: (
+        sessionId,
+        nodeId,
+        incomingMessages,
+        incomingAsOfSeq,
+      ) => {
+        const hostId = nodeId ?? nodeIdFor(sessionId);
+        const cached =
+          cachedHydratedBySession.get(sessionId) ??
+          (hostId ? sessionHistoryCache.getSync(hostId, sessionId) : null);
+        cachedHydratedBySession.delete(sessionId);
+        if (
+          cached &&
+          shouldInvalidateCachedHistory({
+            protocol: "dsh",
+            cached,
+            incomingMessages,
+            incomingAsOfSeq,
+          })
+        ) {
+          if (hostId) {
+            void sessionHistoryCache.delete(hostId, sessionId);
+          }
+          return true;
+        }
+        return false;
+      },
+      onSessionSnapshot: (sessionId) => {
+        notifySessionSnapshot(sessionId);
+      },
+      onSessionSettled: (sessionId, nodeId, _reason, asOfSeq) => {
+        const hostId = nodeId ?? nodeIdFor(sessionId);
+        if (hostId) {
+          persistDshSessionToCache(hostId, sessionId, asOfSeq);
+          prefetchScheduler.scheduleHost(hostId);
+        }
+      },
+      onSessionRunning: () => {
+        prefetchScheduler.preempt("session_running");
+      },
+      onHostStatusChange: (nodeId, nextStatus) => {
+        if (nextStatus === "online") {
+          errorStore.clearHostErrors(nodeId);
+        }
+        acpPoller.onHostStatusChanged?.(nodeId, nextStatus);
+        if (nextStatus !== "online") {
+          prefetchScheduler.preempt("host_offline");
+          prefetchScheduler.clearHost(nodeId);
+        }
       },
       onActiveSessionTransition: transitionActiveSession,
+      onMessagesMutated: markMessagesDirty,
     });
     if (changed) emit();
   });
@@ -605,7 +1253,11 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     ...extra,
     ...sessionActions,
     async getSnapshot() {
-      return structuredClone(state);
+      recomputeHostCounts(state);
+      projectScopedErrorsToSnapshot(errorStore, state);
+      return cloneDesktopSnapshotShallow(state, {
+        cache: snapshotCloneCache,
+      });
     },
     refreshLiveState,
     async connectSshNode(request) {
@@ -621,8 +1273,15 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       return { ok: true };
     },
     async selectSession(sessionId) {
+      prefetchScheduler.preempt("selectSession");
+      const prevSessionId = state.activeSessionId ?? state.draftSession?.id;
+      if (prevSessionId && prevSessionId !== sessionId) {
+        errorStore.clearActionErrors(prevSessionId);
+      }
       if (state.draftSession) {
-        delete state.messagesBySession[state.draftSession.id];
+        const oldDraftId = state.draftSession.id;
+        delete state.messagesBySession[oldDraftId];
+        markMessagesDirty(oldDraftId);
         state.draftSession = null;
       }
       state.activeSessionId = sessionId;
@@ -635,6 +1294,14 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
           cwd: target.cwd,
         };
       }
+      const nid = target?.hostId ?? nodeIdFor(sessionId);
+      if (nid && !sessionId.startsWith("draft:")) {
+        const cachedSync = sessionHistoryCache.getSync(nid, sessionId);
+        if (cachedSync && cachedSync.messages.length > 0) {
+          hydrateSessionFromCache(sessionId, cachedSync);
+        }
+      }
+      markHistoryLoadingIfUnpopulated(sessionId);
       emit();
       if (target) {
         void refreshCommandsForSession(target);
@@ -645,7 +1312,6 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
           sessionId,
         });
       }
-      const nid = target?.hostId ?? nodeIdFor(sessionId);
       if (nid) await followActive(nid, sessionId);
     },
     async selectWorkspace(ctx: ActiveWorkspaceContext, opts) {
@@ -703,11 +1369,15 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
 
       const prevActiveId = state.activeSessionId;
       if (prevActiveId) {
+        errorStore.clearActionErrors(prevActiveId);
         const prevNodeId = nodeIdFor(prevActiveId);
         unfollowSession(prevNodeId, prevActiveId);
       }
       if (state.draftSession) {
-        delete state.messagesBySession[state.draftSession.id];
+        const oldDraftId = state.draftSession.id;
+        errorStore.clearActionErrors(oldDraftId);
+        delete state.messagesBySession[oldDraftId];
+        markMessagesDirty(oldDraftId);
         state.draftSession = null;
       }
       state.activeSessionId = "";
@@ -767,40 +1437,33 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
           target.status = prevStatus;
         }
         optimisticRunningUntil.delete(sid);
-        recordError(res, fallback);
+        recordError(res, fallback, {
+          scope: "action",
+          hostId: nodeId,
+          sessionId: sid,
+        });
         return false;
       };
 
-      if (isAcpSessionId(sid)) {
-        const optionId = acpPoller.resolvePermissionOptionId(itemId, decision);
-        const res = await safeInvoke(() =>
-          api.acp?.sessionPermission({
-            nodeId,
-            sessionId: sid,
-            requestId: itemId,
-            ...(optionId ? { optionId } : {}),
-            cancel: decision === "deny" && !optionId,
-            ...(decision === "allow_session" ? { rememberSession: true } : {}),
-          }),
-        );
-        if (!res?.ok) {
-          return rollback(res, "提交外部引擎审批决定失败");
-        }
-        acpPoller.clearPermissionOptions?.(itemId);
-        acpPoller.startPolling(nodeId, sid);
-        return true;
-      }
+      const optionId = acpPoller.resolvePermissionOptionId(itemId, decision);
       const res = await safeInvoke(() =>
         api.attention?.respondApproval({
           nodeId,
           sessionId: sid,
           approvalId: itemId,
+          requestId: itemId,
           decision: mapApprovalDecision(decision),
-          reason: redirectNote,
+          ...(optionId ? { optionId } : {}),
+          ...(decision === "allow_session" ? { rememberSession: true } : {}),
+          ...(redirectNote !== undefined ? { reason: redirectNote } : {}),
         }),
       );
       if (!res?.ok) {
         return rollback(res, "提交审批决定失败");
+      }
+      acpPoller.clearPermissionOptions?.(itemId);
+      if (runtimeRegistry.adapterForSession(sid, target).id !== "dsh") {
+        acpPoller.startPolling(nodeId, sid);
       }
       return true;
     },
@@ -834,7 +1497,7 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       }
       emit();
 
-      let res: ElectronIpcResult<unknown> | undefined = api.runtime
+      const res: ElectronIpcResult<unknown> | undefined = api.runtime
         ?.sessionQuestion
         ? await safeInvoke(() =>
             api.runtime?.sessionQuestion?.({
@@ -846,20 +1509,6 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
             }),
           )
         : undefined;
-      if (
-        (!res || (!res.ok && res.code === "UNSUPPORTED_METHOD")) &&
-        api.acp?.sessionElicitation
-      ) {
-        res = await safeInvoke(() =>
-          api.acp?.sessionElicitation?.({
-            nodeId,
-            sessionId: sid,
-            requestId: itemId,
-            action: reply.action,
-            ...(reply.content !== undefined ? { content: reply.content } : {}),
-          }),
-        );
-      }
 
       if (!res?.ok) {
         if (prevQuestion && !state.pendingQuestionsBySession[sid]) {
@@ -873,10 +1522,14 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
           target.status = prevStatus;
         }
         optimisticRunningUntil.delete(sid);
-        recordError(res, "提交交互回复失败");
+        recordError(res, "提交交互回复失败", {
+          scope: "action",
+          hostId: nodeId,
+          sessionId: sid,
+        });
         return false;
       }
-      if (isAcpSessionId(sid)) {
+      if (runtimeRegistry.adapterForSession(sid, target).id !== "dsh") {
         acpPoller.startPolling(nodeId, sid);
       }
       return true;
@@ -940,7 +1593,11 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
           target.status = prevStatus;
         }
         optimisticRunningUntil.delete(sid);
-        recordError(res, "提交问题回答失败");
+        recordError(res, "提交问题回答失败", {
+          scope: "action",
+          hostId: nodeId,
+          sessionId: sid,
+        });
         return false;
       }
       return true;
@@ -973,7 +1630,8 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
         }
         return { ok: false, error: "节点不可用" };
       }
-      let res: ElectronIpcResult<unknown> | undefined = api.runtime?.sessionConfig
+      const res: ElectronIpcResult<unknown> | undefined = api.runtime
+        ?.sessionConfig
         ? await safeInvoke(() =>
             api.runtime?.sessionConfig?.({
               nodeId,
@@ -983,19 +1641,6 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
             }),
           )
         : undefined;
-      if (
-        (!res || (!res.ok && res.code === "UNSUPPORTED_METHOD")) &&
-        api.acp?.sessionConfig
-      ) {
-        res = await safeInvoke(() =>
-          api.acp?.sessionConfig({
-            nodeId,
-            sessionId,
-            configId,
-            value,
-          }),
-        );
-      }
       if (!res?.ok) {
         target.configOptions = prevOptions;
         emit();

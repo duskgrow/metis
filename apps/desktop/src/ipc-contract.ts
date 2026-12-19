@@ -1,10 +1,14 @@
 import type {
+  HostCreateSessionResponse,
   HostEnginesListResponse,
+  HostPromptDeliveryMode,
   HostQuotasResponse,
   HostSessionConfigResponse,
   HostSessionEventsResponse,
   HostSessionQuestionReplyResponse,
+  HostSessionsListResponse,
   MetisElicitationAction,
+  MetisPromptResourceLink,
   SlashCommandExecuteResult,
   SlashCommandListResponse,
 } from "@metis/protocol";
@@ -14,6 +18,15 @@ import type {
   DesktopTheme,
 } from "./config-store.js";
 import type { DesktopNodeItem, DesktopSnapshot } from "./coordinator.js";
+import type {
+  SessionHistoryCacheEntry,
+  SessionHistoryCacheWatermark,
+} from "./session-history-cache-store.js";
+
+export type {
+  SessionHistoryCacheEntry,
+  SessionHistoryCacheWatermark,
+};
 
 export const METIS_IPC_CHANNELS = {
   workbenchSnapshot: "metis:workbench:snapshot",
@@ -53,6 +66,7 @@ export const METIS_IPC_CHANNELS = {
   runtimeEngines: "metis:runtime:engines",
   runtimeQuotas: "metis:runtime:quotas",
   runtimeQuotaRefresh: "metis:runtime:quotaRefresh",
+  runtimeSessions: "metis:runtime:sessions",
   runtimeSessionEvents: "metis:runtime:sessionEvents",
   runtimeSessionConfig: "metis:runtime:sessionConfig",
   runtimeSessionQuestion: "metis:runtime:sessionQuestion",
@@ -85,19 +99,6 @@ export const METIS_IPC_CHANNELS = {
   acpEngineConnect: "metis:acp:engineConnect",
   acpEngineDisconnect: "metis:acp:engineDisconnect",
   acpEngineCustom: "metis:acp:engineCustom",
-  acpQuota: "metis:acp:quota",
-  acpSessionsList: "metis:acp:sessionsList",
-  acpSessionCreate: "metis:acp:sessionCreate",
-  acpSessionEvents: "metis:acp:sessionEvents",
-  acpSessionPrompt: "metis:acp:sessionPrompt",
-  acpSessionConfig: "metis:acp:sessionConfig",
-  acpSessionCancel: "metis:acp:sessionCancel",
-  acpSessionPermission: "metis:acp:sessionPermission",
-  acpSessionElicitation: "metis:acp:sessionElicitation",
-  acpSessionClose: "metis:acp:sessionClose",
-  acpSessionArchive: "metis:acp:sessionArchive",
-  acpSessionRestore: "metis:acp:sessionRestore",
-  acpSessionDelete: "metis:acp:sessionDelete",
 
   workspaceDiff: "metis:workspace:diff",
   workspaceFiles: "metis:workspace:files",
@@ -124,6 +125,11 @@ export const METIS_IPC_CHANNELS = {
   hostsHide: "metis:hosts:hide",
   hostsUnhide: "metis:hosts:unhide",
   hostsRemove: "metis:hosts:remove",
+
+  cacheReadSession: "metis:cache:readSession",
+  cacheWriteSession: "metis:cache:writeSession",
+  cacheDeleteSession: "metis:cache:deleteSession",
+  cacheClearHost: "metis:cache:clearHost",
 
   streamBatch: "metis:stream:batch",
 } as const;
@@ -366,21 +372,43 @@ export interface SessionCreateRequest extends NodeScopedRequest {
   readonly title?: string;
   readonly cwd?: string;
   readonly workspaceId?: string;
+  readonly sessionId?: string;
+  readonly provider?: string;
+  readonly engineId?: string;
   readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly permissionMode?: SessionPermissionMode;
+  readonly agentPreset?: string;
+  readonly additionalDirectories?: readonly string[];
+  readonly mcpServers?: readonly unknown[];
+  readonly isWorktree?: boolean;
+  readonly mainRepoRoot?: string;
+  readonly branch?: string;
 }
 export interface SessionRenameRequest extends SessionScopedRequest {
   readonly title: string;
 }
-export interface SessionArchiveRequest extends SessionScopedRequest {
+export interface SessionArchiveRequest {
+  readonly nodeId?: string;
+  readonly sessionId: string;
   readonly stopActivity?: boolean;
   readonly force?: boolean;
 }
-export interface SessionDeleteRequest extends SessionScopedRequest {
+export interface SessionRestoreRequest {
+  readonly nodeId?: string;
+  readonly sessionId: string;
+}
+export interface SessionDeleteRequest {
+  readonly nodeId?: string;
+  readonly sessionId: string;
   readonly force?: boolean;
 }
 export interface RuntimeSessionEventsRequest extends SessionScopedRequest {
   readonly sinceSeq?: number;
   readonly limit?: number;
+  readonly waitMs?: number;
+  readonly includeMeta?: boolean;
+  readonly metaVersion?: string;
 }
 export interface RuntimeSessionConfigRequest extends SessionScopedRequest {
   readonly provider?: string;
@@ -463,10 +491,26 @@ export type SessionAttachmentRequest =
       readonly attachment: SessionAttachmentRef;
     })
   | (SessionScopedRequest & {
-      readonly engine: "acp";
+      readonly engine?: "acp";
       readonly attachment: AcpSessionAttachmentRef;
+    })
+  | (SessionScopedRequest & {
+      readonly engine?: "dsh" | "acp";
+      readonly attachmentId: string;
+      readonly mediaType?: string;
+      readonly bytes?: number;
+      readonly width?: number;
+      readonly height?: number;
+      readonly name?: string;
+      readonly originalWidth?: number;
+      readonly originalHeight?: number;
+      readonly originalDimensions?: {
+        readonly width: number;
+        readonly height: number;
+      };
     });
 export interface SessionAttachmentResult {
+  readonly ok?: true;
   readonly attachment: SessionAttachmentRef | AcpSessionAttachmentRef;
   readonly data: string;
 }
@@ -491,14 +535,20 @@ export interface SessionStopRequest extends SessionScopedRequest {
 export interface ChatHistoryRequest extends SessionScopedRequest {
   readonly cursor?: string;
   readonly limit?: number;
+  readonly maxMessages?: number;
   readonly subagent?: SubagentSessionRef;
 }
 export interface ChatMessageRequest extends SessionScopedRequest {
-  readonly text: string;
+  readonly text?: string;
   readonly attachments?: readonly unknown[];
+  readonly resourceLinks?: readonly MetisPromptResourceLink[];
+  readonly mode?: HostPromptDeliveryMode;
+  readonly requestId?: string;
+  readonly idempotencyKey?: string;
   readonly isSubagent?: boolean;
-  readonly subagentMode?: "one-shot" | "continuable" | "unknown";
+  readonly subagentMode?: "one-shot" | "continuable" | "external" | "unknown";
   readonly clientTimeZone?: string;
+  readonly async?: boolean;
 }
 export interface ChatUploadFileRequest extends NodeScopedRequest {
   readonly sessionId?: string;
@@ -514,9 +564,23 @@ export interface ChatUploadFileResult {
     readonly bytes: number;
   };
 }
-export interface ApprovalResponseRequest extends SessionScopedRequest {
-  readonly approvalId: string;
-  readonly decision: "approve" | "deny" | "always";
+export type ApprovalResponseDecision =
+  | "allow_once"
+  | "allow_session"
+  | "reject"
+  | "cancel"
+  | "allow"
+  | "deny"
+  | "approve"
+  | "always";
+export interface ApprovalResponseRequest {
+  readonly nodeId?: string;
+  readonly sessionId: string;
+  readonly approvalId?: string;
+  readonly requestId?: string;
+  readonly decision: ApprovalResponseDecision;
+  readonly optionId?: string;
+  readonly rememberSession?: boolean;
   readonly reason?: string;
 }
 export interface QuestionResponseRequest extends SessionScopedRequest {
@@ -541,9 +605,11 @@ export interface ModelsDiscoverRequest extends NodeScopedRequest {
 }
 export interface ModelsSelectRequest extends NodeScopedRequest {
   readonly sessionId?: string;
-  readonly provider: string;
-  readonly model: string;
+  readonly provider?: string;
+  readonly model?: string;
   readonly reasoningEffort?: string;
+  readonly configId?: string;
+  readonly value?: string;
 }
 export interface CredentialsDescribeRequest extends NodeScopedRequest {
   readonly refs: readonly string[];
@@ -652,69 +718,12 @@ export interface AcpEngineCustomRequest extends NodeScopedRequest {
   readonly command?: string;
   readonly args?: readonly string[] | string;
 }
-export interface AcpQuotaRequest extends NodeScopedRequest {
-  readonly driverId?: string;
-  readonly mode?: "manual" | "auto";
-}
-export interface AcpSessionCreateRequest extends NodeScopedRequest {
-  readonly driverId: string;
-  readonly cwd: string;
-  readonly additionalDirectories?: readonly string[];
-  readonly mcpServers?: readonly unknown[];
-}
-export interface AcpSessionEventsRequest extends SessionScopedRequest {
-  readonly sinceSeq?: number;
-}
-export interface AcpSessionPromptRequest extends SessionScopedRequest {
-  readonly text?: string;
-  readonly blocks?: readonly unknown[];
-  readonly idempotencyKey?: string;
-  readonly async?: boolean;
-}
-export interface AcpSessionConfigRequest extends SessionScopedRequest {
-  readonly configId: string;
-  readonly value: string | boolean;
-}
-export interface AcpSessionPermissionRequest extends SessionScopedRequest {
-  readonly requestId: string;
-  readonly optionId?: string;
-  readonly cancel?: boolean;
-}
-export interface AcpSessionElicitationRequest extends SessionScopedRequest {
-  readonly requestId: string;
-  readonly action: MetisElicitationAction;
-  readonly content?: Readonly<Record<string, unknown>>;
-}
-export interface AcpSessionArchiveRequest {
-  readonly nodeId?: string;
-  readonly sessionId: string;
-  readonly force?: boolean;
-}
-export interface AcpSessionRestoreRequest {
-  readonly nodeId?: string;
+export interface CacheSessionKeyRequest {
+  readonly hostId: string;
   readonly sessionId: string;
 }
-export interface AcpSessionDeleteRequest {
-  readonly nodeId?: string;
-  readonly sessionId: string;
-  readonly force?: boolean;
-}
-export interface AcpSessionArchiveResult {
-  readonly ok: boolean;
-  readonly session?: unknown;
-  readonly code?: string;
-  readonly error?: string;
-}
-export interface AcpSessionRestoreResult {
-  readonly ok: boolean;
-  readonly session?: unknown;
-  readonly code?: string;
-  readonly error?: string;
-}
-export interface AcpSessionDeleteResult {
-  readonly ok: boolean;
-  readonly code?: string;
-  readonly error?: string;
+export interface CacheClearHostRequest {
+  readonly hostId: string;
 }
 
 export interface MetisDesktopBridge {
@@ -763,10 +772,12 @@ export interface MetisDesktopBridge {
   };
   readonly sessions: {
     list(req: NodeScopedRequest): RpcRes;
-    create(req: SessionCreateRequest): RpcRes;
+    create(
+      req: SessionCreateRequest,
+    ): Promise<IpcResult<HostCreateSessionResponse | Record<string, unknown>>>;
     rename(req: SessionRenameRequest): RpcRes;
     archive(req: SessionArchiveRequest): RpcRes;
-    restore(req: SessionScopedRequest): RpcRes;
+    restore(req: SessionRestoreRequest): RpcRes;
     delete(req: SessionDeleteRequest): RpcRes;
     pin(req: SessionPinRequest): RpcRes;
     fork(req: SessionForkRequest): RpcRes;
@@ -796,6 +807,9 @@ export interface MetisDesktopBridge {
     quotaRefresh(
       req: RuntimeQuotaRefreshRequest,
     ): Promise<IpcResult<HostQuotasResponse>>;
+    sessions(
+      req: NodeScopedRequest,
+    ): Promise<IpcResult<HostSessionsListResponse>>;
     sessionEvents(
       req: RuntimeSessionEventsRequest,
     ): Promise<IpcResult<HostSessionEventsResponse>>;
@@ -844,25 +858,6 @@ export interface MetisDesktopBridge {
     engineConnect(req: AcpEngineConnectRequest): RpcRes;
     engineDisconnect(req: AcpEngineDisconnectRequest): RpcRes;
     engineCustom(req: AcpEngineCustomRequest): RpcRes;
-    quota(req: AcpQuotaRequest): RpcRes;
-    sessionsList(req: NodeScopedRequest): RpcRes;
-    sessionCreate(req: AcpSessionCreateRequest): RpcRes;
-    sessionEvents(req: AcpSessionEventsRequest): RpcRes;
-    sessionPrompt(req: AcpSessionPromptRequest): RpcRes;
-    sessionConfig(req: AcpSessionConfigRequest): RpcRes;
-    sessionCancel(req: SessionScopedRequest): RpcRes;
-    sessionPermission(req: AcpSessionPermissionRequest): RpcRes;
-    sessionElicitation(req: AcpSessionElicitationRequest): RpcRes;
-    sessionClose(req: SessionScopedRequest): RpcRes;
-    sessionArchive(
-      req: AcpSessionArchiveRequest,
-    ): Promise<IpcResult<AcpSessionArchiveResult>>;
-    sessionRestore(
-      req: AcpSessionRestoreRequest,
-    ): Promise<IpcResult<AcpSessionRestoreResult>>;
-    sessionDelete(
-      req: AcpSessionDeleteRequest,
-    ): Promise<IpcResult<AcpSessionDeleteResult>>;
   };
   readonly workspace: {
     diff(req: WorkspaceDiffRequest): RpcRes;
@@ -891,6 +886,20 @@ export interface MetisDesktopBridge {
     hide(req: NodeScopedRequest): Promise<IpcResult<HostMutationResult>>;
     unhide(req: NodeScopedRequest): Promise<IpcResult<HostMutationResult>>;
     remove(req: NodeScopedRequest): Promise<IpcResult<HostMutationResult>>;
+  };
+  readonly cache: {
+    readSession(
+      req: CacheSessionKeyRequest,
+    ): Promise<IpcResult<SessionHistoryCacheEntry | null>>;
+    writeSession(
+      entry: SessionHistoryCacheEntry,
+    ): Promise<IpcResult<{ readonly written: boolean }>>;
+    deleteSession(
+      req: CacheSessionKeyRequest,
+    ): Promise<IpcResult<{ readonly deleted: boolean }>>;
+    clearHost(
+      req: CacheClearHostRequest,
+    ): Promise<IpcResult<{ readonly cleared: number }>>;
   };
   readonly stream: {
     onBatch(listener: (batch: StreamEventBatch) => void): () => void;

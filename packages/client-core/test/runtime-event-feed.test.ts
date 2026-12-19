@@ -314,6 +314,210 @@ describe('createSessionEventFeed', () => {
       ['assistant_message', 'tool_call:tc-1', 'tool_call:tc-2'],
     )
   })
+
+  it('supports long-poll waitMs with immediate re-poll, includeMeta/metaVersion tracking, and AbortSignal cancellation on stop/resetCursor', async () => {
+    const queries: HostSessionEventsQuery[] = []
+    const signals: AbortSignal[] = []
+    const scheduledTimeouts: Array<{ ms: number; cb: () => void; cleared: boolean }> = []
+    let call = 0
+    let resolveBlocked!: (res: HostSessionEventsResponse) => void
+
+    const client = {
+      getSessionEvents(
+        query: HostSessionEventsQuery,
+        opts?: { readonly signal?: AbortSignal },
+      ): Promise<HostSessionEventsResponse> {
+        queries.push(query)
+        if (opts?.signal) signals.push(opts.signal)
+        call += 1
+        if (call === 1) {
+          return Promise.resolve({
+            sessionId: 'lp-1',
+            protocol: 'acp',
+            lastSeq: 1,
+            hasMore: false,
+            state: 'running',
+            metaVersion: 'mv-1',
+            events: [{ ...BASE, sessionId: 'lp-1', seq: 1, kind: 'user_message', text: 'hi' }],
+          })
+        }
+        if (call === 2) {
+          return Promise.resolve({
+            sessionId: 'lp-1',
+            protocol: 'acp',
+            lastSeq: 2,
+            hasMore: false,
+            state: 'idle',
+            metaVersion: 'mv-2',
+            events: [{ ...BASE, sessionId: 'lp-1', seq: 2, kind: 'assistant_message', text: 'ok' }],
+          })
+        }
+        return new Promise<HostSessionEventsResponse>((resolve) => {
+          resolveBlocked = resolve
+        })
+      },
+    }
+
+    const feed = createSessionEventFeed(client, {
+      sessionId: 'lp-1',
+      waitMs: 20_000,
+      includeMeta: false,
+      setTimeout: (cb, ms) => {
+        const entry = { ms, cb, cleared: false }
+        scheduledTimeouts.push(entry)
+        return entry
+      },
+      clearTimeout: (handle) => {
+        ;(handle as { cleared: boolean }).cleared = true
+      },
+    })
+
+    feed.start()
+    await new Promise((r) => setTimeout(r, 0))
+    // Poll #1 hydrated without includeMeta=false (no metaVersion yet), and scheduled immediate 0ms re-poll
+    assert.deepEqual(queries[0], { sessionId: 'lp-1', sinceSeq: 0, waitMs: 20_000 })
+    assert.equal(scheduledTimeouts[0]?.ms, 0)
+
+    // Fire immediate re-poll #2 -> includes includeMeta: false & metaVersion: 'mv-1'
+    scheduledTimeouts[0]!.cb()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.deepEqual(queries[1], {
+      sessionId: 'lp-1',
+      sinceSeq: 1,
+      waitMs: 20_000,
+      includeMeta: false,
+      metaVersion: 'mv-1',
+    })
+    assert.equal(scheduledTimeouts[1]?.ms, 0)
+
+    // Fire immediate re-poll #3 -> uses updated metaVersion 'mv-2' and blocks in flight
+    scheduledTimeouts[1]!.cb()
+    assert.deepEqual(queries[2], {
+      sessionId: 'lp-1',
+      sinceSeq: 2,
+      waitMs: 20_000,
+      includeMeta: false,
+      metaVersion: 'mv-2',
+    })
+    assert.equal(signals[2]?.aborted, false)
+
+    // resetCursor aborts in-flight poll #3, clears metaVersion, and schedules fresh re-poll
+    feed.resetCursor(0)
+    assert.equal(signals[2]?.aborted, true)
+    assert.equal(scheduledTimeouts[2]?.ms, 0)
+    scheduledTimeouts[2]!.cb()
+    assert.deepEqual(queries[3], { sessionId: 'lp-1', sinceSeq: 0, waitMs: 20_000 })
+    assert.equal(signals[3]?.aborted, false)
+
+    // stop() aborts in-flight poll #4
+    feed.stop()
+    assert.equal(signals[3]?.aborted, true)
+    resolveBlocked({
+      sessionId: 'lp-1',
+      protocol: 'acp',
+      lastSeq: 99,
+      hasMore: false,
+      events: [],
+    })
+  })
+
+  it('applies exponential error backoff and drains immediately when hasMore is true', async () => {
+    const scheduledTimeouts: Array<{ ms: number; cb: () => void; cleared: boolean }> = []
+    let intervalCb: (() => void) | null = null
+    let call = 0
+    const errors: unknown[] = []
+
+    const client = {
+      async getSessionEvents(): Promise<HostSessionEventsResponse> {
+        call += 1
+        if (call === 1) {
+          return {
+            sessionId: 'drain-1',
+            protocol: 'acp',
+            lastSeq: 1,
+            hasMore: true,
+            events: [{ ...BASE, sessionId: 'drain-1', seq: 1, kind: 'assistant_delta', text: 'a' }],
+          }
+        }
+        if (call === 2) {
+          return {
+            sessionId: 'drain-1',
+            protocol: 'acp',
+            lastSeq: 2,
+            hasMore: false,
+            events: [{ ...BASE, sessionId: 'drain-1', seq: 2, kind: 'assistant_delta', text: 'b' }],
+          }
+        }
+        if (call <= 5) {
+          throw new Error(`fail-${call}`)
+        }
+        return {
+          sessionId: 'drain-1',
+          protocol: 'acp',
+          lastSeq: 3,
+          hasMore: false,
+          events: [{ ...BASE, sessionId: 'drain-1', seq: 3, kind: 'assistant_delta', text: 'c' }],
+        }
+      },
+    }
+
+    const feed = createSessionEventFeed(client, {
+      sessionId: 'drain-1',
+      pollIntervalMs: 500,
+      initialErrorBackoffMs: 500,
+      maxErrorBackoffMs: 1_500,
+      setInterval: (cb) => {
+        intervalCb = cb
+        return { id: 'iv' }
+      },
+      clearInterval: () => {},
+      setTimeout: (cb, ms) => {
+        const entry = { ms, cb, cleared: false }
+        scheduledTimeouts.push(entry)
+        return entry
+      },
+      clearTimeout: (handle) => {
+        ;(handle as { cleared: boolean }).cleared = true
+      },
+      onError: (err) => errors.push(err),
+    })
+
+    feed.start()
+    // First tick returns hasMore: true -> immediately schedules 0ms drain poll
+    intervalCb!()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(call, 1)
+    assert.equal(scheduledTimeouts[0]?.ms, 0)
+
+    // Drain poll completes with hasMore: false
+    scheduledTimeouts[0]!.cb()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(call, 2)
+    assert.equal(feed.getCursor(), 2)
+
+    // Three consecutive errors -> 500ms -> 1000ms -> 1500ms (clamped maxErrorBackoffMs)
+    intervalCb!()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(scheduledTimeouts[1]?.ms, 500)
+    // Interval tick during active backoff must be skipped (no 500ms hammering!)
+    intervalCb!()
+    assert.equal(call, 3)
+
+    scheduledTimeouts[1]!.cb()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(scheduledTimeouts[2]?.ms, 1000)
+
+    scheduledTimeouts[2]!.cb()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(scheduledTimeouts[3]?.ms, 1500)
+    assert.equal(errors.length, 3)
+
+    // Recovery succeeds and resets backoff counter
+    scheduledTimeouts[3]!.cb()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(feed.getCursor(), 3)
+    feed.stop()
+  })
 })
 
 describe('reduceMetisSessionEvents', () => {

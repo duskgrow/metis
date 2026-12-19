@@ -17,6 +17,10 @@ import {
   type NodeConnectionConfig,
   type NodeConnectionState,
 } from './node-handle.ts'
+import {
+  createSingleFlightCookieRefresh,
+  executeResilientNodeFetch,
+} from './node-http.ts'
 import { extractAgentId, METIS_AGENT_ID_SYMBOL } from './node-streams.ts'
 
 export {
@@ -73,29 +77,40 @@ export class MetisNodeConnectionPool {
 
     const normalizedBaseUrl = normalizeNodeBaseUrl(config.baseUrl)
     const fetchImpl = config.fetchImpl ?? globalThis.fetch
+    const coalescedRefreshCookie = createSingleFlightCookieRefresh(config.refreshCookie)
     const modules = await loadDshClientRuntimeModules()
     const ctx = new Context()
 
-    const handle = new ManagedNodeHandle(config, normalizedBaseUrl, ctx, (detached) => {
-      if (this.handles.get(detached.nodeId) === detached) {
-        this.handles.delete(detached.nodeId)
-      }
-    })
+    const handle = new ManagedNodeHandle(
+      config,
+      normalizedBaseUrl,
+      ctx,
+      (detached) => {
+        if (this.handles.get(detached.nodeId) === detached) {
+          this.handles.delete(detached.nodeId)
+        }
+      },
+      coalescedRefreshCookie,
+    )
 
     const rpcFetch: RpcFetch = async (input, init) => {
       const target = typeof input === 'string' ? input : input.toString()
       const url = resolveNodeUrl(target, normalizedBaseUrl)
-      const headers = new Headers(init.headers)
-      const cookie = (await config.getCookieHeader()).trim()
-      if (cookie.length > 0) {
-        headers.set('cookie', cookie)
-      }
-      return fetchImpl(url, { ...init, headers })
+      return executeResilientNodeFetch(url, init, {
+        fetchImpl,
+        getCookieHeader: config.getCookieHeader,
+        refreshCookie: coalescedRefreshCookie,
+        requestTimeoutMs: config.requestTimeoutMs,
+        maxGetRetries: config.maxGetRetries,
+        retryDelaysMs: config.retryDelaysMs,
+        sleep: config.sleep,
+        random: config.random,
+      })
     }
 
     const NodeWebSocket = createDeferredCookieWebSocketClass(
       config.getCookieHeader,
-      config.refreshCookie,
+      coalescedRefreshCookie,
       config.webSocketImpl === undefined ? {} : { BaseWebSocket: config.webSocketImpl },
     )
 
@@ -124,6 +139,16 @@ export class MetisNodeConnectionPool {
     if (this.disposed) {
       await handle.dispose()
       throw new Error('dsh-adapter: MetisNodeConnectionPool was disposed while connecting')
+    }
+
+    const superseded = this.handles.get(config.nodeId)
+    if (superseded !== undefined) {
+      this.handles.delete(config.nodeId)
+      await superseded.dispose()
+      if (this.disposed) {
+        await handle.dispose()
+        throw new Error('dsh-adapter: MetisNodeConnectionPool was disposed while connecting')
+      }
     }
 
     this.handles.set(config.nodeId, handle)

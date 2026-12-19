@@ -115,6 +115,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const diff = spawnSync('git', ['diff', '--cached', '--unified=0'], {
       cwd: rootDir,
       encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
     })
     if (diff.status !== 0) {
       console.error('[pr-guard] failed to read staged git diff')

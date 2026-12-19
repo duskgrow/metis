@@ -59,6 +59,7 @@ export function mapApprovalDecision(
   switch (decision.trim().toLowerCase()) {
     case "allow_once":
     case "allow_session":
+    case "allow":
     case "approve":
     case "always":
     case "allowed-once":
@@ -365,9 +366,14 @@ export class NodeWaterfallRegistry {
     });
   }
 
+  hasPendingApproval(approvalId: string): boolean {
+    return this.pendingApprovals.has(approvalId);
+  }
+
   respondApproval(
     approvalId: string,
     decision: string,
+    rememberSession?: boolean,
   ): IpcResult<{ readonly resolved: boolean }> {
     const outcome = mapApprovalDecision(decision);
     if (!outcome)
@@ -380,8 +386,10 @@ export class NodeWaterfallRegistry {
     if (!entry) return { ok: true, data: { resolved: false } };
     const normalizedDecision = decision.trim().toLowerCase();
     if (
-      normalizedDecision === "allow_session" ||
-      normalizedDecision === "always"
+      outcome === "allowed-once" &&
+      (rememberSession === true ||
+        normalizedDecision === "allow_session" ||
+        normalizedDecision === "always")
     ) {
       const grantKey = this.approvalGrantKey(entry.sessionId, entry.toolName);
       if (grantKey !== undefined) this.sessionApprovalGrants.add(grantKey);

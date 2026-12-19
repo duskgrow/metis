@@ -1587,3 +1587,37 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
 .work-card-time.running {
   color: var(--metis-status-working);
 }
+
+/* Honest Sidebar Hydration Skeleton */
+.sidebar-loading-skeleton {
+  padding: 10px 10px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sidebar-skeleton-row {
+  padding: 8px 10px;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sidebar-skeleton-line {
+  display: block;
+  border-radius: 5px;
+  background: var(--metis-bg-surface);
+  border: 1px solid var(--metis-border-hairline);
+  opacity: 0.68;
+}
+.sidebar-skeleton-line.primary {
+  height: 10px;
+}
+.sidebar-skeleton-line.secondary {
+  height: 8px;
+  opacity: 0.48;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar-skeleton-line {
+    animation: metis-skeleton-breathe 1.6s ease-in-out infinite;
+  }
+}

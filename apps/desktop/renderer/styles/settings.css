@@ -602,6 +602,14 @@
     transparent
   );
 }
+.st-pill.connecting {
+  color: var(--metis-status-working);
+  border-color: color-mix(
+    in oklch,
+    var(--metis-status-working) 35%,
+    transparent
+  );
+}
 .st-pill.degraded {
   color: var(--metis-status-degraded);
   border-color: color-mix(

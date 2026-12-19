@@ -122,6 +122,14 @@
 .sb-dot.online {
   background: var(--metis-status-online);
 }
+.sb-dot.connecting {
+  background: var(--metis-status-working);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sb-dot.connecting {
+    animation: metis-pulse 1.5s ease-in-out infinite;
+  }
+}
 .sb-dot.degraded {
   background: var(--metis-status-degraded);
 }
@@ -129,6 +137,15 @@
   background: var(--metis-status-danger);
 }
 
+.sb-host-connecting {
+  color: var(--metis-text-secondary);
+}
+.sb-pop-status {
+  font-size: 10.5px;
+  color: var(--metis-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
 .sb-host-degraded {
   color: var(--metis-status-degraded);
   background: color-mix(
@@ -572,11 +589,22 @@ button.sb-pop-row:hover {
   min-width: 0;
   white-space: nowrap;
 }
+.sb-popover.sb-host-popover {
+  min-width: 260px;
+  max-width: 348px;
+}
+.sb-pop-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
 .sb-pop-action {
   padding: 2px 7px;
   border-radius: 5px;
   border: 1px solid var(--metis-border-strong);
   font-size: 11px;
+  color: var(--metis-text-primary);
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -585,6 +613,14 @@ button.sb-pop-row:hover {
 }
 .sb-pop-action:hover {
   background: var(--metis-bg-hover);
+}
+.sb-pop-action-subtle {
+  border-color: var(--metis-border-subtle);
+  color: var(--metis-text-secondary);
+}
+.sb-pop-action-subtle:hover {
+  border-color: var(--metis-border-strong);
+  color: var(--metis-text-primary);
 }
 
 /* ShortcutSheet Modal */

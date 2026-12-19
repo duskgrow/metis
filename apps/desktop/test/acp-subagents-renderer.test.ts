@@ -287,7 +287,8 @@ test("createAcpSessionPoller handles live subagent upserts, session_message stre
   const seenSinceSeqBySession: Record<string, number[]> = {};
 
   const api = {
-    acp: {
+    runtime: {
+      engines: async () => ({ ok: true, data: { engines: [] } }),
       sessionEvents: async (req: {
         nodeId: string;
         sessionId: string;
@@ -298,88 +299,79 @@ test("createAcpSessionPoller handles live subagent upserts, session_message stre
           return {
             ok: true,
             data: {
-              session: { sessionId: parentId, state: "running" },
+              sessionId: parentId,
+              protocol: "acp",
+              lastSeq: 5,
+              hasMore: false,
+              state: "running",
               events: [
                 {
                   seq: 1,
-                  timestamp: 10_000,
-                  event: {
-                    kind: "subagent",
-                    sessionId: parentId,
-                    childSessionId: "11111111-2222-3333-4444-555555555555",
-                    title: "AGY Integration Researcher",
-                    description: "research",
-                    state: "running",
-                    payload: {},
-                  },
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: 10_000,
+                  kind: "subagent",
+                  childSessionId: "11111111-2222-3333-4444-555555555555",
+                  title: "AGY Integration Researcher",
+                  description: "research",
+                  state: "running",
+                  payload: {},
                 },
                 {
                   seq: 2,
-                  timestamp: 10_500,
-                  event: {
-                    kind: "tool_call",
-                    sessionId: parentId,
-                    tool: {
-                      toolCallId: "tc-sub-1",
-                      name: "invoke_subagent",
-                      title: "Run invoke_subagent",
-                      status: "in_progress",
-                      rawInput: {
-                        Prompt: longPrompt,
-                        Role: "AGY Integration Researcher",
-                        TypeName: "research",
-                      },
-                      isSubagentTool: true,
-                    },
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: 10_500,
+                  kind: "tool_call",
+                  callId: "tc-sub-1",
+                  name: "invoke_subagent",
+                  summary: "Run invoke_subagent",
+                  status: "running",
+                  rawInput: {
+                    Prompt: longPrompt,
+                    Role: "AGY Integration Researcher",
+                    TypeName: "research",
                   },
+                  isSubagent: true,
                 },
                 {
                   seq: 3,
-                  timestamp: 12_250,
-                  event: {
-                    kind: "tool_call",
-                    sessionId: parentId,
-                    tool: {
-                      toolCallId: "tc-sub-1",
-                      // Intentionally omits name/title/rawInput/rawOutput to test preservation + textContent fallback
-                      status: "completed",
-                      textContent: "Research findings ready.",
-                      referencedSessionIds: [
-                        "11111111-2222-3333-4444-555555555555",
-                      ],
-                    },
-                  },
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: 12_250,
+                  kind: "tool_call",
+                  callId: "tc-sub-1",
+                  // Intentionally uses generic name & omits summary/rawInput to test preservation + outputPreview
+                  name: "tool",
+                  status: "done",
+                  outputPreview: "Research findings ready.",
+                  childSessionId: "11111111-2222-3333-4444-555555555555",
                 },
                 {
                   seq: 4,
-                  timestamp: 12_500,
-                  event: {
-                    kind: "tool_call",
-                    sessionId: parentId,
-                    tool: {
-                      toolCallId:
-                        "11111111-2222-3333-4444-555555555555:call_perm_9",
-                      name: "run_command",
-                      title: "git status",
-                      status: "completed",
-                      originChildDriverSessionId:
-                        "11111111-2222-3333-4444-555555555555",
-                      content: [{ type: "text", text: "On branch main" }],
-                    },
-                  },
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: 12_500,
+                  kind: "tool_call",
+                  callId:
+                    "11111111-2222-3333-4444-555555555555:call_perm_9",
+                  name: "run_command",
+                  summary: "git status",
+                  status: "done",
+                  outputPreview: "On branch main",
+                  childSessionId: "11111111-2222-3333-4444-555555555555",
                 },
                 {
                   seq: 5,
-                  timestamp: 13_000,
-                  event: {
-                    kind: "subagent",
-                    sessionId: parentId,
-                    childSessionId: childId,
-                    title: "AGY Integration Researcher",
-                    description: "research",
-                    state: "idle",
-                    payload: {},
-                  },
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: 13_000,
+                  kind: "subagent",
+                  childSessionId: childId,
+                  title: "AGY Integration Researcher",
+                  description: "research",
+                  state: "idle",
+                  payload: {},
                 },
               ],
             },
@@ -390,71 +382,77 @@ test("createAcpSessionPoller handles live subagent upserts, session_message stre
           return {
             ok: true,
             data: {
-              session: { sessionId: childId, state: "idle", archived: false },
+              sessionId: childId,
+              protocol: "acp",
+              lastSeq: 5,
+              hasMore: false,
+              state: "idle",
               events: [
                 {
                   seq: 1,
-                  timestamp: 10_100,
-                  event: {
-                    kind: "session_message",
-                    sessionId: childId,
-                    messageId: "task-1",
-                    role: "delegated_task",
-                    isChunk: true,
-                    text: "Audit ACP ",
-                  },
+                  sessionId: childId,
+                  protocol: "acp",
+                  timestampMs: 10_100,
+                  kind: "user_message",
+                  id: "task-1",
+                  subagentRole: "delegated_task",
+                  isChunk: true,
+                  text: "Audit ACP ",
                 },
                 {
                   seq: 2,
-                  timestamp: 10_150,
-                  event: {
-                    kind: "session_message",
-                    sessionId: childId,
-                    messageId: "task-1",
-                    role: "delegated_task",
-                    isChunk: true,
-                    text: "subagent events.",
-                  },
+                  sessionId: childId,
+                  protocol: "acp",
+                  timestampMs: 10_150,
+                  kind: "user_message",
+                  id: "task-1",
+                  subagentRole: "delegated_task",
+                  isChunk: true,
+                  text: "subagent events.",
                 },
                 {
                   seq: 3,
-                  timestamp: 10_800,
-                  event: {
-                    kind: "thought_chunk",
-                    sessionId: childId,
-                    text: "Checking normalizer...",
-                  },
+                  sessionId: childId,
+                  protocol: "acp",
+                  timestampMs: 10_800,
+                  kind: "thinking_delta",
+                  text: "Checking normalizer...",
                 },
                 {
                   seq: 4,
-                  timestamp: 11_000,
-                  event: {
-                    kind: "session_message",
-                    sessionId: childId,
-                    messageId: "reply-1",
-                    role: "child_reply",
-                    isChunk: true,
-                    text: "Verified ",
-                  },
+                  sessionId: childId,
+                  protocol: "acp",
+                  timestampMs: 11_000,
+                  kind: "assistant_delta",
+                  messageId: "reply-1",
+                  subagentRole: "child_reply",
+                  text: "Verified ",
                 },
                 {
                   seq: 5,
-                  timestamp: 11_200,
-                  event: {
-                    kind: "session_message",
-                    sessionId: childId,
-                    messageId: "reply-1",
-                    role: "child_reply",
-                    isChunk: true,
-                    text: "all subagent contracts.",
-                  },
+                  sessionId: childId,
+                  protocol: "acp",
+                  timestampMs: 11_200,
+                  kind: "assistant_delta",
+                  messageId: "reply-1",
+                  subagentRole: "child_reply",
+                  text: "all subagent contracts.",
                 },
               ],
             },
           };
         }
 
-        return { ok: true, data: { events: [] } };
+        return {
+          ok: true,
+          data: {
+            sessionId: req.sessionId,
+            protocol: "acp",
+            lastSeq: 0,
+            hasMore: false,
+            events: [],
+          },
+        };
       },
     },
   } as unknown as ElectronDesktopApi;
@@ -551,7 +549,8 @@ test("createAcpSessionPoller keeps polling parent session while child subagent i
 
   let step = 0;
   const api = {
-    acp: {
+    runtime: {
+      engines: async () => ({ ok: true, data: { engines: [] } }),
       sessionEvents: async () => {
         step += 1;
         if (step === 1) {
@@ -559,28 +558,30 @@ test("createAcpSessionPoller keeps polling parent session while child subagent i
           return {
             ok: true,
             data: {
-              session: { sessionId: parentId, state: "idle" },
+              sessionId: parentId,
+              protocol: "acp",
+              lastSeq: 2,
+              hasMore: false,
+              state: "idle",
               events: [
                 {
                   seq: 1,
-                  timestamp: 20_000,
-                  event: {
-                    kind: "subagent",
-                    sessionId: parentId,
-                    childSessionId: childDriverId,
-                    title: "Background Worker",
-                    state: "running",
-                    payload: {},
-                  },
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: 20_000,
+                  kind: "subagent",
+                  childSessionId: childDriverId,
+                  title: "Background Worker",
+                  state: "running",
+                  payload: {},
                 },
                 {
                   seq: 2,
-                  timestamp: 20_100,
-                  event: {
-                    kind: "state_update",
-                    sessionId: parentId,
-                    state: "idle",
-                  },
+                  sessionId: parentId,
+                  protocol: "acp",
+                  timestampMs: 20_100,
+                  kind: "state_change",
+                  state: "idle",
                 },
               ],
             },
@@ -590,19 +591,22 @@ test("createAcpSessionPoller keeps polling parent session while child subagent i
         return {
           ok: true,
           data: {
-            session: { sessionId: parentId, state: "idle" },
+            sessionId: parentId,
+            protocol: "acp",
+            lastSeq: 3,
+            hasMore: false,
+            state: "idle",
             events: [
               {
                 seq: 3,
-                timestamp: 21_000,
-                event: {
-                  kind: "subagent",
-                  sessionId: parentId,
-                  childSessionId: childDriverId,
-                  title: "Background Worker",
-                  state: "idle",
-                  payload: {},
-                },
+                sessionId: parentId,
+                protocol: "acp",
+                timestampMs: 21_000,
+                kind: "subagent",
+                childSessionId: childDriverId,
+                title: "Background Worker",
+                state: "idle",
+                payload: {},
               },
             ],
           },
@@ -814,7 +818,6 @@ test("hydrateNodeData / mergeNodeSessions preserves ACP subagent metadata across
   // Incoming partial refresh omits optional subagent fields and no longer includes child2Id
   const api = {
     workspaces: { list: async () => ({ ok: true, data: { items: [] } }) },
-    sessions: { list: async () => ({ ok: true, data: { items: [] } }) },
     mcp: { status: async () => ({ ok: true, data: { servers: [] } }) },
     models: { list: async () => ({ ok: true, data: { providers: [] } }) },
     providers: {
@@ -823,29 +826,36 @@ test("hydrateNodeData / mergeNodeSessions preserves ACP subagent metadata across
     settings: { get: async () => ({ ok: true, data: {} }) },
     acp: {
       enginesList: async () => ({ ok: true, data: { engines: [] } }),
-      sessionsList: async () => ({
+    },
+    runtime: {
+      engines: async () => ({ ok: true, data: { engines: [] } }),
+      sessions: async () => ({
         ok: true,
         data: {
           sessions: [
             {
               sessionId: parentId,
-              driverId: "agy",
-              driverName: "Antigravity",
+              engineId: "acp:agy",
+              engineDisplayName: "Antigravity",
+              protocol: "acp",
               cwd: "/work/metis",
               state: "idle",
               createdAtMs: 1000,
               lastActivityMs: 2000,
               archived: false,
+              capabilities: {},
             },
             {
               sessionId: child1Id,
-              driverId: "agy",
-              driverName: "Antigravity",
+              engineId: "acp:agy",
+              engineDisplayName: "Antigravity",
+              protocol: "acp",
               cwd: "/work/metis",
               state: "idle",
               createdAtMs: 1000,
               lastActivityMs: 2000,
               archived: false,
+              capabilities: {},
             },
           ],
         },
@@ -897,8 +907,8 @@ test("stopSession restores running status and resumes polling when ACP subagent 
   const stoppedPolls: string[] = [];
 
   const api = {
-    acp: {
-      sessionCancel: async () => ({
+    sessions: {
+      stop: async () => ({
         ok: false,
         code: "SUBAGENT_NOT_CANCELLABLE",
         error: "ACP subagent session does not support cancellation",
@@ -954,8 +964,8 @@ test("stopSession resumes ACP polling after successful cancel to consume termina
   const startedPolls: string[] = [];
   const stoppedPolls: string[] = [];
   const api = {
-    acp: {
-      sessionCancel: async () => ({ ok: true, data: {} }),
+    sessions: {
+      stop: async () => ({ ok: true, data: {} }),
     },
   } as unknown as ElectronDesktopApi;
 
@@ -1004,22 +1014,26 @@ test("createAcpSessionPoller resolves hyphenated driverId child IDs even without
   });
 
   const api = {
-    acp: {
+    runtime: {
+      engines: async () => ({ ok: true, data: { engines: [] } }),
       sessionEvents: async () => ({
         ok: true,
         data: {
-          session: { sessionId: parentId, state: "running" },
+          sessionId: parentId,
+          protocol: "acp",
+          lastSeq: 1,
+          hasMore: false,
+          state: "running",
           events: [
             {
               seq: 1,
-              timestamp: 30_000,
-              event: {
-                kind: "subagent",
-                sessionId: parentId,
-                childSessionId: childDriverId,
-                title: "Claude Subagent",
-                state: "running",
-              },
+              sessionId: parentId,
+              protocol: "acp",
+              timestampMs: 30_000,
+              kind: "subagent",
+              childSessionId: childDriverId,
+              title: "Claude Subagent",
+              state: "running",
             },
           ],
         },
@@ -1063,30 +1077,33 @@ test("createAcpSessionPoller handles resetRequired full replay without losing tr
   });
 
   const api = {
-    acp: {
+    runtime: {
+      engines: async () => ({ ok: true, data: { engines: [] } }),
       sessionEvents: async () => ({
         ok: true,
         data: {
-          resetRequired: true,
-          session: { sessionId: sid, state: "running", lastSeq: 2 },
+          sessionId: sid,
+          protocol: "acp",
+          lastSeq: 2,
+          hasMore: false,
+          truncated: true,
+          state: "running",
           events: [
             {
               seq: 1,
-              timestamp: 10_000,
-              event: {
-                kind: "message_chunk",
-                role: "user",
-                text: "Turn 1 prompt",
-              },
+              sessionId: sid,
+              protocol: "acp",
+              timestampMs: 10_000,
+              kind: "user_message",
+              text: "Turn 1 prompt",
             },
             {
               seq: 2,
-              timestamp: 10_500,
-              event: {
-                kind: "message_chunk",
-                role: "assistant",
-                text: "Turn 1 answer",
-              },
+              sessionId: sid,
+              protocol: "acp",
+              timestampMs: 10_500,
+              kind: "assistant_delta",
+              text: "Turn 1 answer",
             },
           ],
         },
@@ -1140,21 +1157,25 @@ test("createAcpSessionPoller resetRequired replay deduplicates attachment-only o
   });
 
   const api = {
-    acp: {
+    runtime: {
+      engines: async () => ({ ok: true, data: { engines: [] } }),
       sessionEvents: async () => ({
         ok: true,
         data: {
-          resetRequired: true,
-          session: { sessionId: sid, state: "running", lastSeq: 1 },
+          sessionId: sid,
+          protocol: "acp",
+          lastSeq: 1,
+          hasMore: false,
+          truncated: true,
+          state: "running",
           events: [
             {
               seq: 1,
-              timestamp: 10_000,
-              event: {
-                kind: "message_chunk",
-                role: "user",
-                text: serializePromptWithAttachments("", [attachment]),
-              },
+              sessionId: sid,
+              protocol: "acp",
+              timestampMs: 10_000,
+              kind: "user_message",
+              text: serializePromptWithAttachments("", [attachment]),
             },
           ],
         },

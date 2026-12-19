@@ -16,6 +16,8 @@ import {
   type HostSessionConfigChoice,
   type HostSessionConfigOption,
   type HostSessionState,
+  type HostSessionSubagentMode,
+  type HostSessionUsageSummary,
   type MetisMessageAttachment,
   type MetisPermissionRequestOption,
   type MetisPlanEntry,
@@ -30,7 +32,11 @@ import {
   type NormalizeAcpQuotaEventContext,
 } from './quota-mapper.ts'
 
-export type NormalizeAcpEventsContext = NormalizeAcpQuotaEventContext
+export interface NormalizeAcpEventsContext extends NormalizeAcpQuotaEventContext {
+  readonly origin?: 'user' | 'subagent'
+  readonly parentSessionId?: string
+  readonly hasPriorMessages?: boolean
+}
 
 export interface AcpEventEnvelope {
   readonly seq: number
@@ -61,6 +67,91 @@ const MODE_OPTION_IDS: ReadonlySet<string> = new Set([
 ])
 
 const MODEL_OPTION_IDS: ReadonlySet<string> = new Set(['model'])
+
+const VALID_SUBAGENT_MODES: ReadonlySet<string> = new Set<HostSessionSubagentMode>([
+  'one-shot',
+  'continuable',
+  'external',
+  'unknown',
+])
+
+function parseSubagentMode(raw: unknown): HostSessionSubagentMode | undefined {
+  if (typeof raw !== 'string') return undefined
+  const normalized = raw.trim().toLowerCase()
+  return VALID_SUBAGENT_MODES.has(normalized)
+    ? (normalized as HostSessionSubagentMode)
+    : undefined
+}
+
+function normalizeUsageSummary(raw: unknown): HostSessionUsageSummary | undefined {
+  if (!isRecord(raw)) return undefined
+  const contextUsedTokens =
+    finiteNumber(raw.contextUsedTokens) ?? finiteNumber(raw.contextUsed)
+  const contextWindowTokens =
+    finiteNumber(raw.contextWindowTokens) ?? finiteNumber(raw.contextWindow)
+  const inputTokens = finiteNumber(raw.inputTokens) ?? finiteNumber(raw.uncachedInputTokens)
+  const outputTokens = finiteNumber(raw.outputTokens)
+  const cacheReadTokens = finiteNumber(raw.cacheReadTokens) ?? finiteNumber(raw.cachedReadTokens)
+  const cacheWriteTokens = finiteNumber(raw.cacheWriteTokens) ?? finiteNumber(raw.cachedWriteTokens)
+  let cacheHitPct = finiteNumber(raw.cacheHitPct)
+  if (
+    cacheHitPct === undefined &&
+    (cacheReadTokens !== undefined || cacheWriteTokens !== undefined)
+  ) {
+    const totalIn = (inputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
+    cacheHitPct = totalIn > 0 ? Math.round(((cacheReadTokens ?? 0) / totalIn) * 100) : 0
+  }
+  const thoughtTokens = finiteNumber(raw.thoughtTokens) ?? finiteNumber(raw.reasoningTokens)
+  const totalTokens = finiteNumber(raw.totalTokens)
+  const rawCurrency = optStr(raw.costCurrency)
+  const costCurrency = rawCurrency ? rawCurrency.toUpperCase() : undefined
+  const rawCostUsd = finiteNumber(raw.costUsd)
+  const costUsd =
+    rawCostUsd !== undefined &&
+    rawCostUsd >= 0 &&
+    (costCurrency === undefined || costCurrency === 'USD')
+      ? rawCostUsd
+      : undefined
+  const systemTokens = finiteNumber(raw.systemTokens)
+  const toolsTokens = finiteNumber(raw.toolsTokens)
+  const messageTokens = finiteNumber(raw.messageTokens)
+
+  if (
+    contextUsedTokens === undefined &&
+    contextWindowTokens === undefined &&
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    cacheReadTokens === undefined &&
+    cacheWriteTokens === undefined &&
+    cacheHitPct === undefined &&
+    thoughtTokens === undefined &&
+    totalTokens === undefined &&
+    costUsd === undefined &&
+    costCurrency === undefined &&
+    systemTokens === undefined &&
+    toolsTokens === undefined &&
+    messageTokens === undefined
+  ) {
+    return undefined
+  }
+
+  return {
+    ...(contextUsedTokens !== undefined ? { contextUsedTokens } : {}),
+    ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(cacheHitPct !== undefined ? { cacheHitPct } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(costCurrency !== undefined ? { costCurrency } : {}),
+    ...(systemTokens !== undefined ? { systemTokens } : {}),
+    ...(toolsTokens !== undefined ? { toolsTokens } : {}),
+    ...(messageTokens !== undefined ? { messageTokens } : {}),
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -503,6 +594,7 @@ export function normalizeAcpEventsToMetis(
   if (!Array.isArray(envelopes)) return []
   const out: MetisSessionEvent[] = []
   let prevSeq = 0
+  let seenSessionMessage = context?.hasPriorMessages === true
 
   for (const envelope of envelopes) {
     if (!isRecord(envelope)) continue
@@ -534,6 +626,7 @@ export function normalizeAcpEventsToMetis(
         const id = optStr(ev.id) ?? optStr(ev.messageId)
         const mode = parseHostPromptDeliveryMode(ev.mode)
         const attachments = normalizeMessageAttachmentsFromRaw(ev.attachments)
+        seenSessionMessage = true
         pushEvent({
           ...base,
           kind: 'user_message',
@@ -547,18 +640,22 @@ export function normalizeAcpEventsToMetis(
 
       case 'message_delta':
       case 'message_chunk': {
-        if (typeof ev.text !== 'string') break
         const messageId = optStr(ev.messageId) ?? optStr(ev.id)
         if (ev.role === 'user') {
+          const text = typeof ev.text === 'string' ? ev.text : ''
           const attachments = normalizeMessageAttachmentsFromRaw(ev.attachments)
+          if (typeof ev.text !== 'string' && !attachments?.length) break
+          seenSessionMessage = true
           pushEvent({
             ...base,
             kind: 'user_message',
             ...(messageId ? { id: messageId } : {}),
-            text: ev.text,
+            text,
             ...(attachments !== undefined ? { attachments } : {}),
           })
         } else {
+          if (typeof ev.text !== 'string') break
+          seenSessionMessage = true
           pushEvent({
             ...base,
             kind: 'assistant_delta',
@@ -575,6 +672,7 @@ export function normalizeAcpEventsToMetis(
         const thinking = typeof ev.thinking === 'string' ? ev.thinking : undefined
         const reasoningTokens = finiteNumber(ev.reasoningTokens)
         const turnNumber = finiteNumber(ev.turnNumber)
+        seenSessionMessage = true
         pushEvent({
           ...base,
           kind: 'assistant_message',
@@ -611,13 +709,16 @@ export function normalizeAcpEventsToMetis(
           optStr(tool.title) ??
           optStr(ev.name) ??
           'tool'
+        const toolKind = optStr(tool.kind) ?? optStr(ev.toolKind)
         const summary = optStr(tool.title) ?? optStr(ev.summary)
         const status = mapToolStatus(tool.status ?? ev.status)
+        const rawInput = tool.rawInput !== undefined ? tool.rawInput : ev.rawInput
+        const rawOutput = tool.rawOutput !== undefined ? tool.rawOutput : ev.rawOutput
         const inputPreview =
-          optStr(ev.inputPreview) ?? stringifyPreview(tool.rawInput ?? ev.rawInput)
+          optStr(ev.inputPreview) ?? stringifyPreview(rawInput)
         const outputPreview =
           optStr(ev.outputPreview) ??
-          stringifyPreview(tool.textContent ?? tool.rawOutput ?? tool.content ?? ev.rawOutput)
+          stringifyPreview(tool.textContent ?? rawOutput ?? tool.content)
         const durationMs = finiteNumber(tool.durationMs) ?? finiteNumber(ev.durationMs)
         const exitCode = finiteNumber(tool.exitCode) ?? finiteNumber(ev.exitCode)
         const isSubagent =
@@ -635,10 +736,13 @@ export function normalizeAcpEventsToMetis(
           kind: 'tool_call',
           callId,
           name,
+          ...(toolKind ? { toolKind } : {}),
           ...(summary ? { summary } : {}),
           status,
           ...(inputPreview ? { inputPreview } : {}),
           ...(outputPreview ? { outputPreview } : {}),
+          ...(rawInput !== undefined ? { rawInput } : {}),
+          ...(rawOutput !== undefined ? { rawOutput } : {}),
           ...(durationMs !== undefined ? { durationMs } : {}),
           ...(exitCode !== undefined ? { exitCode } : {}),
           ...(isSubagent !== undefined ? { isSubagent } : {}),
@@ -874,36 +978,62 @@ export function normalizeAcpEventsToMetis(
 
       case 'usage': {
         const usage = isRecord(ev.usage) ? ev.usage : ev
-        const contextUsedTokens =
-          finiteNumber(usage.contextUsedTokens) ?? finiteNumber(usage.contextUsed)
-        const contextWindowTokens =
-          finiteNumber(usage.contextWindowTokens) ?? finiteNumber(usage.contextWindow)
-        const inputTokens = finiteNumber(usage.inputTokens)
-        const outputTokens = finiteNumber(usage.outputTokens)
-        const cachedReadTokens = finiteNumber(usage.cachedReadTokens)
-        const cachedWriteTokens = finiteNumber(usage.cachedWriteTokens)
-        const thoughtTokens =
-          finiteNumber(usage.thoughtTokens) ?? finiteNumber(usage.reasoningTokens)
-        const totalTokens = finiteNumber(usage.totalTokens)
-        const rawCurrency = optStr(usage.costCurrency)
-        const costCurrency = rawCurrency ? rawCurrency.toUpperCase() : undefined
-        const costUsd =
-          costCurrency === undefined || costCurrency === 'USD'
-            ? finiteNumber(usage.costUsd)
-            : undefined
+        const telemetry = isRecord(ev.telemetry) ? ev.telemetry : undefined
+        const normalizedUsage = normalizeUsageSummary(usage)
+        const cachedReadTokens =
+          finiteNumber(usage.cachedReadTokens) ?? finiteNumber(usage.cacheReadTokens)
+        const cachedWriteTokens =
+          finiteNumber(usage.cachedWriteTokens) ?? finiteNumber(usage.cacheWriteTokens)
+        const explicitCacheHitPct =
+          finiteNumber(usage.cacheHitPct) ??
+          finiteNumber(telemetry?.cacheHitPct) ??
+          finiteNumber(ev.cacheHitPct)
+        const tokPerSec =
+          finiteNumber(usage.tokPerSec) ??
+          finiteNumber(usage.estimatedTokPerSec) ??
+          finiteNumber(telemetry?.tokPerSec) ??
+          finiteNumber(telemetry?.estimatedTokPerSec) ??
+          finiteNumber(ev.tokPerSec) ??
+          finiteNumber(ev.estimatedTokPerSec)
+        const ttftMs =
+          finiteNumber(usage.ttftMs) ??
+          finiteNumber(telemetry?.ttftMs) ??
+          finiteNumber(ev.ttftMs)
+        const llmMs =
+          finiteNumber(usage.llmMs) ??
+          finiteNumber(telemetry?.llmMs) ??
+          finiteNumber(ev.llmMs)
+        const toolMs =
+          finiteNumber(usage.toolMs) ??
+          finiteNumber(usage.toolDurationMs) ??
+          finiteNumber(telemetry?.toolMs) ??
+          finiteNumber(telemetry?.toolDurationMs) ??
+          finiteNumber(ev.toolMs) ??
+          finiteNumber(ev.toolDurationMs)
+        const durationMs =
+          finiteNumber(usage.durationMs) ??
+          finiteNumber(usage.totalMs) ??
+          finiteNumber(telemetry?.durationMs) ??
+          finiteNumber(telemetry?.totalMs) ??
+          finiteNumber(ev.durationMs) ??
+          finiteNumber(ev.totalMs)
+        const stopReason =
+          optStr(usage.stopReason) ??
+          optStr(telemetry?.stopReason) ??
+          optStr(ev.stopReason)
         pushEvent({
           ...base,
           kind: 'usage',
-          ...(contextUsedTokens !== undefined ? { contextUsedTokens } : {}),
-          ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
-          ...(inputTokens !== undefined ? { inputTokens } : {}),
-          ...(outputTokens !== undefined ? { outputTokens } : {}),
+          ...(normalizedUsage ?? {}),
           ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
           ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
-          ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
-          ...(totalTokens !== undefined ? { totalTokens } : {}),
-          ...(costUsd !== undefined ? { costUsd } : {}),
-          ...(costCurrency !== undefined ? { costCurrency } : {}),
+          ...(explicitCacheHitPct !== undefined ? { cacheHitPct: explicitCacheHitPct } : {}),
+          ...(tokPerSec !== undefined ? { tokPerSec } : {}),
+          ...(ttftMs !== undefined ? { ttftMs } : {}),
+          ...(llmMs !== undefined ? { llmMs } : {}),
+          ...(toolMs !== undefined ? { toolMs } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(stopReason ? { stopReason } : {}),
         })
         break
       }
@@ -924,38 +1054,132 @@ export function normalizeAcpEventsToMetis(
         break
       }
 
+      case 'subagent': {
+        const rawChildId = optStr(ev.childSessionId)
+        const payloadRec = isRecord(ev.payload) ? ev.payload : undefined
+        const explicitMetisId =
+          optStr(ev.childMetisSessionId) ??
+          (payloadRec ? optStr(payloadRec.childMetisSessionId) : undefined)
+        if (!explicitMetisId && !rawChildId) break
+
+        const childSessionId =
+          explicitMetisId ??
+          (context?.driverId && rawChildId && !rawChildId.startsWith('acp-')
+            ? `acp-${context.driverId}-sub-${rawChildId}`
+            : rawChildId!)
+        const driverChildSessionId =
+          rawChildId && rawChildId !== childSessionId ? rawChildId : undefined
+        const title = optStr(ev.title)
+        const description = optStr(ev.description)
+        const cwd = optStr(ev.cwd)
+        const rawState = optStr(ev.state)
+        const state = rawState
+          ? (parseHostSessionState(rawState) ?? mapAcpTrackedStateToHostState(rawState))
+          : undefined
+        const subagentMode = parseSubagentMode(
+          ev.subagentMode ?? payloadRec?.subagentMode ?? payloadRec?.mode,
+        )
+        const stopReason = optStr(ev.stopReason)
+        const errorMessage = optStr(ev.errorMessage)
+        const canCancel = typeof ev.canCancel === 'boolean' ? ev.canCancel : undefined
+        const source = optStr(ev.source)
+        const model = optStr(ev.model) ?? (payloadRec ? optStr(payloadRec.model) : undefined)
+        const effort =
+          optStr(ev.effort) ??
+          (payloadRec
+            ? (optStr(payloadRec.thoughtLevel) ??
+              optStr(payloadRec.reasoningEffort) ??
+              optStr(payloadRec.effort))
+            : undefined)
+        const usage = normalizeUsageSummary(ev.usage ?? payloadRec?.usage)
+
+        pushEvent({
+          ...base,
+          kind: 'subagent',
+          childSessionId,
+          ...(driverChildSessionId ? { driverChildSessionId } : {}),
+          ...(title ? { title } : {}),
+          ...(description ? { description } : {}),
+          ...(cwd ? { cwd } : {}),
+          ...(state ? { state } : {}),
+          ...(subagentMode ? { subagentMode } : {}),
+          ...(stopReason ? { stopReason } : {}),
+          ...(errorMessage ? { errorMessage } : {}),
+          ...(canCancel !== undefined ? { canCancel } : {}),
+          ...(source ? { source } : {}),
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+          ...(usage ? { usage } : {}),
+          ...(ev.payload !== undefined ? { payload: ev.payload } : {}),
+        })
+        break
+      }
+
       case 'session_message': {
-        if (typeof ev.text !== 'string') break
+        const text = typeof ev.text === 'string' ? ev.text : ''
+        const attachments = normalizeMessageAttachmentsFromRaw(ev.attachments)
+        if (!text && !attachments?.length) break
         const messageId = optStr(ev.messageId)
-        if (ev.role === 'system') {
+        const senderSessionId = optStr(ev.senderSessionId)
+        const isChunk = ev.isChunk === true
+        const rawRole = optStr(ev.role)
+        const senderMatchesParent = Boolean(
+          senderSessionId &&
+            context?.parentSessionId &&
+            (senderSessionId === context.parentSessionId ||
+              context.parentSessionId.endsWith(senderSessionId)),
+        )
+        const effectiveRole: 'delegated_task' | 'child_reply' | 'system' =
+          rawRole === 'delegated_task' || rawRole === 'child_reply' || rawRole === 'system'
+            ? rawRole
+            : context?.origin === 'subagent' && !seenSessionMessage
+              ? 'delegated_task'
+              : senderMatchesParent
+                ? 'delegated_task'
+                : context?.origin === 'subagent'
+                  ? 'child_reply'
+                  : 'system'
+        seenSessionMessage = true
+
+        if (effectiveRole === 'system') {
           pushEvent({
             ...base,
             kind: 'system_notice',
+            ...(messageId ? { id: messageId } : {}),
             label: 'system',
-            detail: ev.text,
+            detail: text,
+            subagentRole: 'system',
+            ...(isChunk ? { isChunk: true } : {}),
+            ...(senderSessionId ? { senderSessionId } : {}),
           })
-        } else if (ev.role === 'delegated_task') {
-          const attachments = normalizeMessageAttachmentsFromRaw(ev.attachments)
+        } else if (effectiveRole === 'delegated_task') {
           pushEvent({
             ...base,
             kind: 'user_message',
             ...(messageId ? { id: messageId } : {}),
-            text: ev.text,
+            text,
             ...(attachments !== undefined ? { attachments } : {}),
+            subagentRole: 'delegated_task',
+            ...(isChunk ? { isChunk: true } : {}),
+            ...(senderSessionId ? { senderSessionId } : {}),
           })
-        } else if (ev.isChunk === true) {
+        } else if (isChunk) {
           pushEvent({
             ...base,
             kind: 'assistant_delta',
             ...(messageId ? { messageId } : {}),
-            text: ev.text,
+            text,
+            subagentRole: 'child_reply',
+            ...(senderSessionId ? { senderSessionId } : {}),
           })
         } else {
           pushEvent({
             ...base,
             kind: 'assistant_message',
             ...(messageId ? { id: messageId } : {}),
-            text: ev.text,
+            text,
+            subagentRole: 'child_reply',
+            ...(senderSessionId ? { senderSessionId } : {}),
           })
         }
         break
@@ -1077,6 +1301,20 @@ interface UnwrappedDshEvent {
   readonly data: unknown
 }
 
+/** Extract the non-negative numeric `seq` from a raw DSH event record if present. */
+export function extractDshRecordSeq(raw: unknown): number | undefined {
+  if (!isRecord(raw)) return undefined
+  const inner = raw.type === 'event' && isRecord(raw.event) ? raw.event : raw
+  if (typeof inner.seq === 'number' && Number.isFinite(inner.seq) && inner.seq >= 0) {
+    return Math.floor(inner.seq)
+  }
+  if (typeof inner.seq === 'string' && inner.seq.trim().length > 0) {
+    const numeric = Number(inner.seq.trim())
+    if (Number.isFinite(numeric) && numeric >= 0) return Math.floor(numeric)
+  }
+  return undefined
+}
+
 function unwrapDshEvent(
   raw: unknown,
   fallbackSeq: number,
@@ -1085,6 +1323,15 @@ function unwrapDshEvent(
   if (!isRecord(raw)) return undefined
   const inner =
     raw.type === 'event' && isRecord(raw.event) ? raw.event : raw
+  const surfaceOp =
+    inner.surfaceOp !== undefined
+      ? inner.surfaceOp
+      : raw !== inner
+        ? raw.surfaceOp
+        : undefined
+  if (surfaceOp !== undefined && surfaceOp !== 'append') {
+    return undefined
+  }
   const type = optStr(inner.type)
   if (!type) return undefined
   const seq = toNonNegativeSeq(inner.seq, fallbackSeq)
@@ -1141,6 +1388,13 @@ function extractAttachmentsFromDshContent(content: unknown): MetisMessageAttachm
       const bytes = finiteNumber(att?.bytes) ?? finiteNumber(block.bytes)
       const width = finiteNumber(att?.width) ?? finiteNumber(block.width)
       const height = finiteNumber(att?.height) ?? finiteNumber(block.height)
+      const rawOrig = isRecord(att?.originalDimensions)
+        ? att.originalDimensions
+        : isRecord(block.originalDimensions)
+          ? block.originalDimensions
+          : undefined
+      const origW = rawOrig ? finiteNumber(rawOrig.width) : undefined
+      const origH = rawOrig ? finiteNumber(rawOrig.height) : undefined
       const data = typeof block.data === 'string' && block.data.length > 0 ? block.data : undefined
       attachments.push({
         type: 'image',
@@ -1150,6 +1404,9 @@ function extractAttachmentsFromDshContent(content: unknown): MetisMessageAttachm
         ...(bytes !== undefined ? { bytes } : {}),
         ...(width !== undefined ? { width } : {}),
         ...(height !== undefined ? { height } : {}),
+        ...(origW !== undefined && origH !== undefined
+          ? { originalDimensions: { width: origW, height: origH } }
+          : {}),
         ...(data !== undefined ? { data } : {}),
       })
     } else if (block.type === 'file') {
@@ -1405,6 +1662,7 @@ export function normalizeDshEventsToMetis(
               name: tc.name,
               status: 'running',
               ...(inputPreview ? { inputPreview } : {}),
+              ...(tc.arguments !== undefined ? { rawInput: tc.arguments } : {}),
             })
           }
         }
@@ -1415,7 +1673,8 @@ export function normalizeDshEventsToMetis(
         const callId = optStr(data.callId) ?? optStr(data.id) ?? `tool-${ev.seq}`
         const name = optStr(data.name) ?? 'tool'
         toolNameByCallId.set(callId, name)
-        const inputPreview = stringifyPreview(data.arguments ?? data.input)
+        const rawInput = data.arguments !== undefined ? data.arguments : data.input
+        const inputPreview = stringifyPreview(rawInput)
         const summary = optStr(data.summary) ?? optStr(data.title)
         const childSessionId = optStr(data.childSessionId)
         const isSubagent = data.isSubagent === true ? true : undefined
@@ -1427,6 +1686,7 @@ export function normalizeDshEventsToMetis(
           ...(summary ? { summary } : {}),
           status: 'running',
           ...(inputPreview ? { inputPreview } : {}),
+          ...(rawInput !== undefined ? { rawInput } : {}),
           ...(isSubagent !== undefined ? { isSubagent } : {}),
           ...(childSessionId ? { childSessionId } : {}),
         })
@@ -1445,8 +1705,13 @@ export function normalizeDshEventsToMetis(
         const name = optStr(data.name) ?? toolNameByCallId.get(callId) ?? 'tool'
         const isError = Boolean(msg?.isError === true || data.isError === true || isRecord(data.error))
         const errorReason = isRecord(data.error) ? optStr(data.error.reason) : undefined
-        const outputPreview =
-          stringifyPreview(msg?.content ?? data.content ?? data.output) ?? errorReason
+        const rawOutput =
+          msg?.content !== undefined
+            ? msg.content
+            : data.content !== undefined
+              ? data.content
+              : data.output
+        const outputPreview = stringifyPreview(rawOutput) ?? errorReason
         const durationMs = finiteNumber(meta?.durationMs) ?? finiteNumber(data.durationMs)
         const exitCode = finiteNumber(meta?.exitCode) ?? finiteNumber(data.exitCode)
         const childSessionId =
@@ -1463,6 +1728,7 @@ export function normalizeDshEventsToMetis(
           name,
           status: isError ? 'error' : 'done',
           ...(outputPreview ? { outputPreview } : {}),
+          ...(rawOutput !== undefined ? { rawOutput } : {}),
           ...(durationMs !== undefined ? { durationMs } : {}),
           ...(exitCode !== undefined ? { exitCode } : {}),
           ...(isSubagent !== undefined ? { isSubagent } : {}),
@@ -1612,23 +1878,41 @@ export function normalizeDshEventsToMetis(
       case 'usage':
       case 'session/usage': {
         const usage = isRecord(data.usage) ? data.usage : data
-        const contextUsedTokens = finiteNumber(usage.contextUsedTokens)
-        const contextWindowTokens = finiteNumber(usage.contextWindowTokens)
-        const inputTokens = finiteNumber(usage.inputTokens)
-        const outputTokens = finiteNumber(usage.outputTokens)
+        const normalizedUsage = normalizeUsageSummary(usage)
+        const tokPerSec =
+          finiteNumber(usage.tokPerSec) ??
+          finiteNumber(usage.estimatedTokPerSec) ??
+          finiteNumber(data.tokPerSec)
+        const ttftMs = finiteNumber(usage.ttftMs) ?? finiteNumber(data.ttftMs)
+        const llmMs = finiteNumber(usage.llmMs) ?? finiteNumber(data.llmMs)
+        const toolMs =
+          finiteNumber(usage.toolMs) ??
+          finiteNumber(usage.toolDurationMs) ??
+          finiteNumber(data.toolMs)
+        const durationMs =
+          finiteNumber(usage.durationMs) ??
+          finiteNumber(usage.totalMs) ??
+          finiteNumber(data.durationMs)
+        const stopReason = optStr(usage.stopReason) ?? optStr(data.stopReason)
         if (
-          contextUsedTokens !== undefined ||
-          contextWindowTokens !== undefined ||
-          inputTokens !== undefined ||
-          outputTokens !== undefined
+          normalizedUsage !== undefined ||
+          tokPerSec !== undefined ||
+          ttftMs !== undefined ||
+          llmMs !== undefined ||
+          toolMs !== undefined ||
+          durationMs !== undefined ||
+          stopReason !== undefined
         ) {
           out.push({
             ...base,
             kind: 'usage',
-            ...(contextUsedTokens !== undefined ? { contextUsedTokens } : {}),
-            ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
-            ...(inputTokens !== undefined ? { inputTokens } : {}),
-            ...(outputTokens !== undefined ? { outputTokens } : {}),
+            ...(normalizedUsage ?? {}),
+            ...(tokPerSec !== undefined ? { tokPerSec } : {}),
+            ...(ttftMs !== undefined ? { ttftMs } : {}),
+            ...(llmMs !== undefined ? { llmMs } : {}),
+            ...(toolMs !== undefined ? { toolMs } : {}),
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            ...(stopReason ? { stopReason } : {}),
           })
         }
         break

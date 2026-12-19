@@ -596,6 +596,7 @@ export function normalizeSessions(
       typeof matchedHostWs?.pathExists === "boolean"
         ? matchedHostWs.pathExists
         : undefined;
+    const asOfSeq = num(row.asOfSeq) ?? num(row.lastSeq);
     const parentSessionId =
       str(row.parentSessionId) ?? str(projSub?.parentSessionId);
     const item: SessionItem = {
@@ -619,6 +620,7 @@ export function normalizeSessions(
       archived,
       updatedLabel: formatRelativeTime(row.updatedAt),
       ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+      ...(asOfSeq !== undefined ? { asOfSeq } : {}),
       ...(cwdExists !== undefined ? { cwdExists } : {}),
       parentSessionId,
       ...(origin ? { origin } : {}),

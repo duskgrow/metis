@@ -15,8 +15,16 @@ const ERROR_RULES: ReadonlyArray<{
     message: '该会话正被另一个 Metis 服务进程占用，无法同时写入；请关闭重复的本地服务实例，或从原主机窗口继续操作。',
   },
   {
-    match: /has\s+no\s+provider\/model|no\s+provider\/model|MISSING_CREDENTIAL|api[\s_-]*key|\b401\b/i,
+    match: /\bSESSION_AUTH_EXPIRED\b|\bHUB_AUTH_EXPIRED\b/i,
+    message: '节点会话认证已过期，正在重新验证连接，请稍后重试。',
+  },
+  {
+    match: /\bPROVIDER_API_KEY\b|has\s+no\s+provider\/model|no\s+provider\/model|MISSING_CREDENTIAL|invalid[\s_-]*api[\s_-]*key|incorrect\s+api[\s_-]*key|api[\s_-]*key|authentication_error|(?:provider|model|llm|openai|anthropic|deepseek|gemini).{0,40}\b(?:401|unauthorized)\b|\b(?:401|unauthorized)\b.{0,40}(?:provider|model|llm|credential)/i,
     message: '当前尚未配置可用模型或 API Key，请先在「设置 → 模型」中完成配置。',
+  },
+  {
+    match: /\bHTTP\s+401\b|\b401\s+Unauthorized\b|auth\s+exchange\s+failed\s*\(401\)|Hub\s+(?:login|listNodes)\s+failed\s*\(?401\)?/i,
+    message: '节点会话认证已过期，正在重新验证连接，请稍后重试。',
   },
   {
     match: /workspace\/not-found/i,
@@ -72,9 +80,20 @@ function cleanFallback(raw: string): string {
   return text.length > 180 ? `${text.slice(0, 179)}…` : text
 }
 
-export function formatUserError(raw?: string | null): string {
+export interface FormatUserErrorOptions {
+  readonly source?: 'hub' | 'node' | 'provider'
+}
+
+export function formatUserError(raw?: string | null, options?: FormatUserErrorOptions): string {
   if (typeof raw !== 'string' || !raw.trim()) return '操作失败，请稍后重试。'
   const text = raw.trim()
+  if (
+    options?.source === 'provider'
+    && /\b(?:401|unauthorized)\b/i.test(text)
+    && !/\b(?:SESSION_AUTH_EXPIRED|HUB_AUTH_EXPIRED)\b|dsh-adapter:|metis-client:|\/api\/hub\//i.test(text)
+  ) {
+    return '当前尚未配置可用模型或 API Key，请先在「设置 → 模型」中完成配置。'
+  }
   for (const rule of ERROR_RULES) {
     if (rule.match.test(text)) return rule.message
   }

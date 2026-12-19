@@ -426,7 +426,7 @@ test("StreamNoticeCard renders 3 tiers (info/warning/error), contextual quota/re
   assert.doesNotMatch(noHandlerHtml, /data-testid="notice-action-url-btn"/);
 });
 
-test("createAcpSessionPoller prefers unified runtime:sessionEvents for standard ACP sessions, falls back on 404, and keeps agy on legacy subagent stream", async () => {
+test("createAcpSessionPoller consumes unified runtime:sessionEvents for both standard ACP sessions and agy subagent sessions", async () => {
   // 1. Standard ACP session (claude) uses runtime:sessionEvents and applies compaction/notice/usage/turnTelemetry/quota
   {
     const state = buildInitialLiveSnapshot();
@@ -438,7 +438,6 @@ test("createAcpSessionPoller prefers unified runtime:sessionEvents for standard 
       }),
     ];
     let runtimeCalls = 0;
-    let legacyCalls = 0;
     const poller = createAcpSessionPoller({
       state,
       emit: () => {},
@@ -505,30 +504,11 @@ test("createAcpSessionPoller prefers unified runtime:sessionEvents for standard 
             return { ok: true, data: payload };
           },
         },
-        acp: {
-          enginesList: async () => ({ ok: true }),
-          engineConnect: async () => ({ ok: true }),
-          engineDisconnect: async () => ({ ok: true }),
-          engineCustom: async () => ({ ok: true }),
-          quota: async () => ({ ok: true }),
-          sessionsList: async () => ({ ok: true }),
-          sessionCreate: async () => ({ ok: true }),
-          sessionEvents: async () => {
-            legacyCalls += 1;
-            return { ok: true, data: { events: [] } };
-          },
-          sessionPrompt: async () => ({ ok: true }),
-          sessionConfig: async () => ({ ok: true }),
-          sessionCancel: async () => ({ ok: true }),
-          sessionPermission: async () => ({ ok: true }),
-          sessionClose: async () => ({ ok: true }),
-        },
       },
     });
 
     await poller.pollOnce("local", "acp-claude-1");
     assert.equal(runtimeCalls, 1);
-    assert.equal(legacyCalls, 0);
     const sess = state.sessions[0]!;
     assert.equal(sess.status, "idle");
     assert.equal(sess.telemetry.tokPerSec, 48);
@@ -550,83 +530,7 @@ test("createAcpSessionPoller prefers unified runtime:sessionEvents for standard 
     poller.dispose();
   }
 
-  // 2. Older remote node returning 404 on runtime:sessionEvents falls back immediately to legacy acp:sessionEvents and remembers the node
-  {
-    const state = buildInitialLiveSnapshot();
-    state.hosts = [makeHost("old-remote", "旧节点")];
-    state.sessions = [
-      makeSession("acp-codex-1", {
-        hostId: "old-remote",
-        provider: "acp:codex",
-        status: "running",
-      }),
-    ];
-    let runtimeCalls = 0;
-    let legacyCalls = 0;
-    const poller = createAcpSessionPoller({
-      state,
-      emit: () => {},
-      api: {
-        runtime: {
-          engines: async () => ({ ok: true, data: { engines: [] } }),
-          sessionEvents: async () => {
-            runtimeCalls += 1;
-            return { ok: false, code: "NOT_FOUND", error: "HTTP 404 Not Found" };
-          },
-        },
-        acp: {
-          enginesList: async () => ({ ok: true }),
-          engineConnect: async () => ({ ok: true }),
-          engineDisconnect: async () => ({ ok: true }),
-          engineCustom: async () => ({ ok: true }),
-          quota: async () => ({ ok: true }),
-          sessionsList: async () => ({ ok: true }),
-          sessionCreate: async () => ({ ok: true }),
-          sessionEvents: async () => {
-            legacyCalls += 1;
-            return {
-              ok: true,
-              data: {
-                events:
-                  legacyCalls === 1
-                    ? [
-                        {
-                          seq: 1,
-                          timestamp: 1_700_000_200_000,
-                          event: {
-                            kind: "notice",
-                            severity: "warning",
-                            title: "Legacy notice",
-                            message: "Fallback worked",
-                          },
-                        },
-                      ]
-                    : [],
-                session: { state: "idle", lastSeq: 1 },
-              },
-            };
-          },
-          sessionPrompt: async () => ({ ok: true }),
-          sessionConfig: async () => ({ ok: true }),
-          sessionCancel: async () => ({ ok: true }),
-          sessionPermission: async () => ({ ok: true }),
-          sessionClose: async () => ({ ok: true }),
-        },
-      },
-    });
-
-    await poller.pollOnce("old-remote", "acp-codex-1");
-    await poller.pollOnce("old-remote", "acp-codex-1");
-    assert.equal(runtimeCalls, 1); // Only probed once; cached fallback for node
-    assert.equal(legacyCalls, 2);
-    assert.equal(
-      state.messagesBySession["acp-codex-1"]?.[0]?.systemContext?.title,
-      "Legacy notice",
-    );
-    poller.dispose();
-  }
-
-  // 3. agy session stays on legacy acp:sessionEvents (preserving subagent sidecar metadata + new compaction/usage/notice)
+  // 2. agy session also flows cleanly through unified runtime:sessionEvents (carrying subagent + compaction + structured notice)
   {
     const state = buildInitialLiveSnapshot();
     state.hosts = [makeHost("local", "本机")];
@@ -637,7 +541,6 @@ test("createAcpSessionPoller prefers unified runtime:sessionEvents for standard 
       }),
     ];
     let runtimeCalls = 0;
-    let legacyCalls = 0;
     const poller = createAcpSessionPoller({
       state,
       emit: () => {},
@@ -646,80 +549,62 @@ test("createAcpSessionPoller prefers unified runtime:sessionEvents for standard 
           engines: async () => ({ ok: true, data: { engines: [] } }),
           sessionEvents: async () => {
             runtimeCalls += 1;
-            return {
-              ok: true,
-              data: {
-                sessionId: "acp-agy-1",
-                protocol: "acp",
-                events: [],
-                lastSeq: 0,
-                hasMore: false,
-              },
-            };
-          },
-        },
-        acp: {
-          enginesList: async () => ({ ok: true }),
-          engineConnect: async () => ({ ok: true }),
-          engineDisconnect: async () => ({ ok: true }),
-          engineCustom: async () => ({ ok: true }),
-          quota: async () => ({ ok: true }),
-          sessionsList: async () => ({ ok: true }),
-          sessionCreate: async () => ({ ok: true }),
-          sessionEvents: async () => {
-            legacyCalls += 1;
-            return {
-              ok: true,
-              data: {
-                events: [
-                  {
-                    seq: 1,
-                    timestamp: 1_700_000_300_000,
-                    event: {
-                      kind: "subagent",
-                      childSessionId: "child-42",
-                      title: "Research Worker",
-                      state: "running",
-                    },
-                  },
-                  {
-                    seq: 2,
-                    timestamp: 1_700_000_301_000,
-                    event: {
-                      kind: "compaction_update",
-                      compactionId: "agy-cmp-1",
-                      status: "completed",
-                      beforeTokens: 120_000,
-                      afterTokens: 30_000,
-                    },
-                  },
-                ],
-                session: {
-                  state: "running",
-                  lastSeq: 2,
-                  subagentChildren: [
-                    {
-                      id: "acp-agy-sub-child-42",
-                      mode: "one-shot",
-                      label: "Research Worker",
-                    },
-                  ],
+            const payload: HostSessionEventsResponse = {
+              sessionId: "acp-agy-1",
+              protocol: "acp",
+              state: "running",
+              lastSeq: 3,
+              hasMore: false,
+              subagentChildren: [
+                {
+                  id: "acp-agy-sub-child-42",
+                  mode: "one-shot",
+                  label: "Research Worker",
                 },
-              },
+              ],
+              events: [
+                {
+                  seq: 1,
+                  sessionId: "acp-agy-1",
+                  protocol: "acp",
+                  timestampMs: 1_700_000_300_000,
+                  kind: "subagent",
+                  childSessionId: "child-42",
+                  title: "Research Worker",
+                  state: "running",
+                },
+                {
+                  seq: 2,
+                  sessionId: "acp-agy-1",
+                  protocol: "acp",
+                  timestampMs: 1_700_000_301_000,
+                  kind: "compaction_update",
+                  compactionId: "agy-cmp-1",
+                  status: "completed",
+                  beforeTokens: 120_000,
+                  afterTokens: 30_000,
+                },
+                {
+                  seq: 3,
+                  sessionId: "acp-agy-1",
+                  protocol: "acp",
+                  timestampMs: 1_700_000_302_000,
+                  kind: "system_notice",
+                  label: "提醒",
+                  title: "Subagent active",
+                  detail: "Unified stream carries both subagent and M3 notices",
+                  severity: "warning",
+                },
+              ],
             };
+            return { ok: true, data: payload };
           },
-          sessionPrompt: async () => ({ ok: true }),
-          sessionConfig: async () => ({ ok: true }),
-          sessionCancel: async () => ({ ok: true }),
-          sessionPermission: async () => ({ ok: true }),
-          sessionClose: async () => ({ ok: true }),
         },
       },
     });
 
     await poller.pollOnce("local", "acp-agy-1");
-    assert.equal(runtimeCalls, 0);
-    assert.equal(legacyCalls, 1);
+    assert.equal(runtimeCalls, 1);
     assert.equal(
       state.sessions.some((s) => s.id === "acp-agy-sub-child-42"),
       true,
@@ -727,6 +612,12 @@ test("createAcpSessionPoller prefers unified runtime:sessionEvents for standard 
     assert.equal(
       state.messagesBySession["acp-agy-1"]?.some(
         (m) => m.compaction?.compactionId === "agy-cmp-1",
+      ),
+      true,
+    );
+    assert.equal(
+      state.messagesBySession["acp-agy-1"]?.some(
+        (m) => m.systemContext?.title === "Subagent active",
       ),
       true,
     );

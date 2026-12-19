@@ -1,13 +1,63 @@
-import { once } from 'node:events'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
-import { toUint8Array, writeToStream, type TunnelStream } from '@metis/protocol/tunnel'
+import { createGzip } from 'node:zlib'
+import { toUint8Array, waitForDrain, writeToStream, type TunnelStream } from '@metis/protocol/tunnel'
 import {
   scopeLocationToNode,
   scopeSetCookieToNode,
   stripHubSessionCookie,
 } from './auth.js'
 import type { HubTunnel } from './tunnel.js'
+
+const DEFAULT_HEADER_TIMEOUT_MS = 45_000
+const DEFAULT_IDLE_TIMEOUT_MS = 60_000
+const DEFAULT_MAX_CHUNKED_BODY_BYTES = 32 * 1024 * 1024
+const GZIP_MIN_BYTES = 1_024
+const MAX_INTERIM_RESPONSES = 8
+
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'proxy-connection',
+  'te',
+  'trailer',
+])
+
+class PayloadTooLargeError extends Error {
+  readonly maxBytes: number
+  constructor(maxBytes: number) {
+    super(`chunked request body exceeded ${maxBytes} bytes`)
+    this.maxBytes = maxBytes
+  }
+}
+
+class ProxyTimeoutError extends Error {
+  constructor(message: string) {
+    super(message)
+  }
+}
+
+class ProxyAbortedError extends Error {
+  constructor(message = 'client disconnected') {
+    super(message)
+  }
+}
+
+export interface ProxyHttpOptions {
+  /** Maximum time to wait for upstream response headers. Default: 45s. */
+  readonly headerTimeoutMs?: number
+  /** Maximum idle time between response body chunks (0 disables). Default: 60s (disabled for SSE). */
+  readonly idleTimeoutMs?: number
+  /** Maximum buffered bytes for chunked request bodies. Default: 32 MiB. */
+  readonly maxChunkedBodyBytes?: number
+  /**
+   * Optional reconnect waiter used when the tunnel closes before upstream
+   * response headers arrive (retrying once for idempotent GET/HEAD requests,
+   * or returning 503 node-offline otherwise).
+   */
+  readonly waitForReconnect?: (signal: AbortSignal) => Promise<HubTunnel | undefined>
+}
 
 export interface ParsedNodeRoute {
   readonly nodeId: string
@@ -18,16 +68,28 @@ export interface ParsedNodeRoute {
 export function parseNodeRoute(rawUrl: string): ParsedNodeRoute | undefined {
   const exactMatch = /^\/nodes\/([^/?#]+)(\?.*)?$/u.exec(rawUrl)
   if (exactMatch && exactMatch[1]) {
+    let nodeId: string
+    try {
+      nodeId = decodeURIComponent(exactMatch[1])
+    } catch {
+      return undefined
+    }
     return {
-      nodeId: decodeURIComponent(exactMatch[1]),
+      nodeId,
       restPath: `/${exactMatch[2] ?? ''}`,
       missingTrailingSlash: true,
     }
   }
   const match = /^\/nodes\/([^/]+)(\/.*)$/u.exec(rawUrl)
   if (!match || !match[1] || !match[2]) return undefined
+  let nodeId: string
+  try {
+    nodeId = decodeURIComponent(match[1])
+  } catch {
+    return undefined
+  }
   return {
-    nodeId: decodeURIComponent(match[1]),
+    nodeId,
     restPath: match[2],
     missingTrailingSlash: false,
   }
@@ -94,10 +156,21 @@ function buildRequestHead(
   return Buffer.from(lines.join('\r\n'), 'utf8')
 }
 
-async function bufferChunkedBody(req: IncomingMessage): Promise<Buffer | undefined> {
+async function bufferChunkedBody(
+  req: IncomingMessage,
+  maxBytes = DEFAULT_MAX_CHUNKED_BODY_BYTES,
+): Promise<Buffer | undefined> {
   if (!/\bchunked\b/iu.test(req.headers['transfer-encoding'] ?? '')) return undefined
   const chunks: Buffer[] = []
-  for await (const chunk of req) chunks.push(Buffer.from(chunk))
+  let totalBytes = 0
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    totalBytes += buf.byteLength
+    if (totalBytes > maxBytes) {
+      throw new PayloadTooLargeError(maxBytes)
+    }
+    chunks.push(buf)
+  }
   return Buffer.concat(chunks)
 }
 
@@ -122,11 +195,109 @@ function parseResponseHead(head: Buffer): ParsedResponseHead | undefined {
       headers[name] = existing === undefined
         ? [value]
         : [...(Array.isArray(existing) ? existing : [existing]), value]
+    } else if (headers[name] !== undefined && name !== 'content-length') {
+      const existing = headers[name]
+      headers[name] = Array.isArray(existing)
+        ? `${existing.join(', ')}, ${value}`
+        : `${existing}, ${value}`
     } else {
       headers[name] = value
     }
   }
   return { statusCode: Number(match[1]), headers }
+}
+
+function clientAcceptsGzip(req: IncomingMessage): boolean {
+  const header = req.headers['accept-encoding']
+  if (typeof header !== 'string') return false
+  for (const part of header.split(',')) {
+    const segments = part.split(';').map((s) => s.trim().toLowerCase())
+    const coding = segments[0]
+    if (coding !== 'gzip' && coding !== 'x-gzip') continue
+    let q = 1
+    for (let i = 1; i < segments.length; i++) {
+      const seg = segments[i] ?? ''
+      if (seg.startsWith('q=')) {
+        const parsed = Number(seg.slice(2))
+        q = Number.isFinite(parsed) ? parsed : 0
+      }
+    }
+    if (q > 0) return true
+  }
+  return false
+}
+
+function extractMediaType(contentType: string | string[] | undefined): string {
+  const raw = Array.isArray(contentType) ? contentType[0] : contentType
+  if (!raw) return ''
+  return raw.split(';', 1)[0]?.trim().toLowerCase() ?? ''
+}
+
+function isCompressibleMediaType(mediaType: string): boolean {
+  if (!mediaType || mediaType === 'text/event-stream') return false
+  return (
+    mediaType.startsWith('text/')
+    || mediaType === 'application/json'
+    || mediaType === 'application/javascript'
+    || mediaType === 'application/xml'
+    || mediaType.endsWith('+json')
+    || mediaType.endsWith('+xml')
+  )
+}
+
+function shouldGzipResponse(
+  req: IncomingMessage,
+  statusCode: number,
+  headers: Record<string, string | string[] | undefined>,
+): boolean {
+  if (!clientAcceptsGzip(req)) return false
+  if ((req.method ?? 'GET').toUpperCase() === 'HEAD') return false
+  if (statusCode < 200 || statusCode === 204 || statusCode === 206 || statusCode === 304) return false
+  if (headers['content-encoding'] !== undefined || headers['content-range'] !== undefined) return false
+
+  const mediaType = extractMediaType(headers['content-type'])
+  if (!isCompressibleMediaType(mediaType)) return false
+
+  const rawLength = headers['content-length']
+  if (typeof rawLength === 'string' && rawLength.trim().length > 0) {
+    const parsedLen = Number(rawLength)
+    if (Number.isFinite(parsedLen) && parsedLen < GZIP_MIN_BYTES) {
+      return false
+    }
+  }
+  return true
+}
+
+function appendVaryAcceptEncoding(
+  headers: Record<string, string | string[] | undefined>,
+): void {
+  const existing = headers.vary
+  if (typeof existing === 'string' && existing.trim().length > 0) {
+    if (!/\baccept-encoding\b/iu.test(existing)) {
+      headers.vary = `${existing}, Accept-Encoding`
+    }
+  } else if (Array.isArray(existing)) {
+    if (!existing.some((v) => /\baccept-encoding\b/iu.test(v))) {
+      headers.vary = [...existing, 'Accept-Encoding']
+    }
+  } else {
+    headers.vary = 'Accept-Encoding'
+  }
+}
+
+function stripHopByHopHeaders(
+  headers: Record<string, string | string[] | undefined>,
+): void {
+  const connectionHeader = headers.connection
+  if (typeof connectionHeader === 'string') {
+    for (const token of connectionHeader.split(',')) {
+      const name = token.trim().toLowerCase()
+      if (name) delete headers[name]
+    }
+  }
+  for (const name of HOP_BY_HOP_HEADERS) {
+    delete headers[name]
+  }
 }
 
 /** Reads the HTTP response head off a tunnel stream, then yields the body. */
@@ -138,8 +309,60 @@ class TunnelResponseReader {
     this.iterator = stream[Symbol.asyncIterator]()
   }
 
-  async readHead(maxBytes = 64 * 1024): Promise<Buffer | undefined> {
-    let buffer = Buffer.alloc(0)
+  private async nextChunk(
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<IteratorResult<Uint8Array | { subarray(): Uint8Array }>> {
+    if (signal?.aborted) throw new ProxyAbortedError()
+    const nextPromise = this.iterator.next()
+    if (timeoutMs <= 0 && !signal) {
+      return nextPromise
+    }
+
+    let timer: NodeJS.Timeout | undefined
+    let onAbort: (() => void) | undefined
+    try {
+      return await new Promise<IteratorResult<Uint8Array | { subarray(): Uint8Array }>>(
+        (resolve, reject) => {
+          let settled = false
+          const done = (fn: () => void): void => {
+            if (settled) return
+            settled = true
+            fn()
+          }
+
+          if (timeoutMs > 0) {
+            timer = setTimeout(() => {
+              done(() => reject(new ProxyTimeoutError(`upstream read timed out after ${timeoutMs}ms`)))
+            }, timeoutMs)
+            timer.unref?.()
+          }
+          if (signal) {
+            onAbort = (): void => {
+              done(() => reject(new ProxyAbortedError()))
+            }
+            signal.addEventListener('abort', onAbort, { once: true })
+          }
+
+          nextPromise.then(
+            (result) => done(() => resolve(result)),
+            (error) => done(() => reject(error)),
+          )
+        },
+      )
+    } finally {
+      if (timer) clearTimeout(timer)
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  async readHead(
+    maxBytes = 64 * 1024,
+    deadlineMs?: number,
+    signal?: AbortSignal,
+  ): Promise<Buffer | undefined> {
+    let buffer: Buffer = this.pending ? Buffer.from(this.pending) : Buffer.alloc(0)
+    this.pending = undefined
     for (;;) {
       const idx = buffer.indexOf('\r\n\r\n')
       if (idx !== -1) {
@@ -148,28 +371,45 @@ class TunnelResponseReader {
         return Buffer.from(buffer.subarray(0, idx))
       }
       if (buffer.length > maxBytes) return undefined
-      const next = await this.iterator.next()
+      const remainingMs = deadlineMs !== undefined ? deadlineMs - Date.now() : 0
+      if (deadlineMs !== undefined && remainingMs <= 0) {
+        throw new ProxyTimeoutError('upstream response headers timed out')
+      }
+      const next = await this.nextChunk(deadlineMs !== undefined ? remainingMs : 0, signal)
       if (next.done) return undefined
       buffer = Buffer.concat([buffer, Buffer.from(toUint8Array(next.value))])
     }
   }
 
-  async *rest(): AsyncIterable<Uint8Array> {
+  async *rest(idleTimeoutMs = 0, signal?: AbortSignal): AsyncIterable<Uint8Array> {
     if (this.pending) {
       yield this.pending
       this.pending = undefined
     }
     for (;;) {
-      const next = await this.iterator.next()
+      const next = await this.nextChunk(idleTimeoutMs, signal)
       if (next.done) return
       yield toUint8Array(next.value)
     }
   }
 }
 
+function writeJsonError(
+  res: ServerResponse,
+  statusCode: number,
+  body: Record<string, unknown>,
+  extraHeaders?: Record<string, string>,
+): void {
+  if (res.headersSent || res.destroyed || res.writableEnded) return
+  res.writeHead(statusCode, {
+    'content-type': 'application/json; charset=utf-8',
+    ...extraHeaders,
+  })
+  res.end(JSON.stringify(body))
+}
+
 function writeUpstreamUnreachable(res: ServerResponse, detail: string): void {
-  res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' })
-  res.end(JSON.stringify({ ok: false, error: 'upstream-unreachable', detail }))
+  writeJsonError(res, 502, { ok: false, error: 'upstream-unreachable', detail })
 }
 
 function abortTunnelStream(stream: TunnelStream, error: Error): void {
@@ -178,26 +418,6 @@ function abortTunnelStream(stream: TunnelStream, error: Error): void {
   } catch {
     // Stream already closed.
   }
-}
-
-/** Resolves true once the response drains, false when the client disconnects. */
-function waitForResponseDrain(res: ServerResponse): Promise<boolean> {
-  return new Promise((resolve) => {
-    const onDrain = (): void => {
-      cleanup()
-      resolve(true)
-    }
-    const onClose = (): void => {
-      cleanup()
-      resolve(false)
-    }
-    const cleanup = (): void => {
-      res.off('drain', onDrain)
-      res.off('close', onClose)
-    }
-    res.on('drain', onDrain)
-    res.on('close', onClose)
-  })
 }
 
 /**
@@ -211,104 +431,299 @@ export async function proxyHttpToNode(
   tunnel: HubTunnel,
   restPath: string,
   forceSecureCookie: boolean,
+  options: ProxyHttpOptions = {},
 ): Promise<void> {
+  const headerTimeoutMs = options.headerTimeoutMs ?? DEFAULT_HEADER_TIMEOUT_MS
+  const maxChunkedBodyBytes = options.maxChunkedBodyBytes ?? DEFAULT_MAX_CHUNKED_BODY_BYTES
+
   let bufferedBody: Buffer | undefined
   try {
-    bufferedBody = await bufferChunkedBody(req)
-  } catch {
+    bufferedBody = await bufferChunkedBody(req, maxChunkedBodyBytes)
+  } catch (error) {
+    if (error instanceof PayloadTooLargeError) {
+      writeJsonError(
+        res,
+        413,
+        { ok: false, error: 'payload-too-large', maxBytes: error.maxBytes },
+        { connection: 'close' },
+      )
+      return
+    }
     writeUpstreamUnreachable(res, 'client request aborted')
     return
+  }
+
+  const handlePreHeaderTunnelClosed = async (
+    signal: AbortSignal,
+  ): Promise<'retried' | 'offline'> => {
+    const method = (req.method ?? 'GET').toUpperCase()
+    if (
+      options.waitForReconnect
+      && (method === 'GET' || method === 'HEAD')
+      && !signal.aborted
+      && !res.destroyed
+    ) {
+      const replacement = await options.waitForReconnect(signal)
+      if (replacement && !signal.aborted && !res.destroyed && !res.headersSent) {
+        await proxyHttpToNode(req, res, replacement, restPath, forceSecureCookie, {
+          ...options,
+          waitForReconnect: undefined,
+        })
+        return 'retried'
+      }
+    }
+    writeJsonError(res, 503, { ok: false, error: 'node-offline', nodeId: tunnel.nodeId })
+    return 'offline'
   }
 
   let stream: TunnelStream
   try {
     stream = await tunnel.openStream()
   } catch (error) {
+    if (tunnel.closed) {
+      const ac = new AbortController()
+      const onEarlyClose = (): void => {
+        if (!res.writableEnded) ac.abort()
+      }
+      res.once('close', onEarlyClose)
+      req.once('aborted', onEarlyClose)
+      try {
+        await handlePreHeaderTunnelClosed(ac.signal)
+      } finally {
+        res.off('close', onEarlyClose)
+        req.off('aborted', onEarlyClose)
+      }
+      return
+    }
     writeUpstreamUnreachable(res, error instanceof Error ? error.message : String(error))
     return
   }
 
   let responseComplete = false
-
-  void (async () => {
-    try {
-      stream.send(buildRequestHead(req, restPath, false, bufferedBody?.length))
-      const body = bufferedBody === undefined
-        ? req
-        : bufferedBody.length > 0 ? [bufferedBody] : []
-      await writeToStream(stream, body)
-      // Do NOT close the request stream here: a FIN makes the node relay
-      // half-close the local HTTP socket before the response is written, and
-      // Node's HTTP server drops async responses after a client half-close.
-      // The node closes the stream after the local response finishes instead.
-    } catch {
-      if (!responseComplete) {
-        abortTunnelStream(stream, new Error('client request aborted'))
-      }
+  let clientAborted = false
+  const abortController = new AbortController()
+  const onClientDisconnect = (): void => {
+    if (!res.writableEnded) {
+      clientAborted = true
+      abortController.abort()
+      abortTunnelStream(stream, new Error('client disconnected'))
     }
-  })()
+  }
+  res.on('close', onClientDisconnect)
+  req.on('aborted', onClientDisconnect)
 
-  let head: Buffer
-  const reader = new TunnelResponseReader(stream)
   try {
-    const result = await reader.readHead()
-    if (!result) {
-      abortTunnelStream(stream, new Error('empty response head'))
-      writeUpstreamUnreachable(res, 'empty response head')
+    if (res.destroyed) {
+      clientAborted = true
+      abortController.abort()
+      abortTunnelStream(stream, new Error('client disconnected'))
       return
     }
-    head = result
-  } catch (error) {
-    const failure = error instanceof Error ? error : new Error(String(error))
-    abortTunnelStream(stream, failure)
-    writeUpstreamUnreachable(res, failure.message)
-    return
-  }
 
-  const parsed = parseResponseHead(head)
-  if (!parsed) {
-    abortTunnelStream(stream, new Error('malformed response head'))
-    writeUpstreamUnreachable(res, 'malformed response head')
-    return
-  }
+    void (async () => {
+      try {
+        stream.send(buildRequestHead(req, restPath, false, bufferedBody?.length))
+        const body = bufferedBody === undefined
+          ? req
+          : bufferedBody.length > 0 ? [bufferedBody] : []
+        await writeToStream(stream, body)
+        // Do NOT close the request stream here: a FIN makes the node relay
+        // half-close the local HTTP socket before the response is written, and
+        // Node's HTTP server drops async responses after a client half-close.
+        // The node closes the stream after the local response finishes instead.
+      } catch {
+        if (!responseComplete && !clientAborted) {
+          abortTunnelStream(stream, new Error('client request aborted'))
+        }
+      }
+    })()
 
-  const responseHeaders: Record<string, string | string[] | undefined> = { ...parsed.headers }
-  const scopedCookie = scopeSetCookieToNode(parsed.headers['set-cookie'], tunnel.nodeId, forceSecureCookie)
-  if (scopedCookie !== undefined) {
-    responseHeaders['set-cookie'] = scopedCookie
-  }
-  if (typeof parsed.headers.location === 'string') {
-    responseHeaders.location = scopeLocationToNode(parsed.headers.location, tunnel.nodeId)
-  }
+    const reader = new TunnelResponseReader(stream)
+    const headerDeadline = headerTimeoutMs > 0 ? Date.now() + headerTimeoutMs : undefined
+    let parsed: ParsedResponseHead | undefined
 
-  res.writeHead(parsed.statusCode, responseHeaders)
-  try {
-    for await (const chunk of reader.rest()) {
-      if (res.destroyed) {
-        abortTunnelStream(stream, new Error('client response closed'))
+    try {
+      for (let interim = 0; interim < MAX_INTERIM_RESPONSES; interim++) {
+        const head = await reader.readHead(64 * 1024, headerDeadline, abortController.signal)
+        if (!head) {
+          if (clientAborted) return
+          abortTunnelStream(stream, new Error('empty response head'))
+          if (tunnel.closed) {
+            await handlePreHeaderTunnelClosed(abortController.signal)
+            return
+          }
+          writeUpstreamUnreachable(res, 'empty response head')
+          return
+        }
+        const candidate = parseResponseHead(head)
+        if (!candidate) {
+          abortTunnelStream(stream, new Error('malformed response head'))
+          writeUpstreamUnreachable(res, 'malformed response head')
+          return
+        }
+        // Skip 1xx interim responses (e.g. 100 Continue, 103 Early Hints).
+        if (candidate.statusCode >= 100 && candidate.statusCode < 200) {
+          continue
+        }
+        parsed = candidate
+        break
+      }
+    } catch (error) {
+      if (clientAborted || error instanceof ProxyAbortedError) {
+        abortTunnelStream(stream, new Error('client disconnected'))
         return
       }
-      if (!res.write(chunk) && !(await waitForResponseDrain(res))) {
-        abortTunnelStream(stream, new Error('client response closed'))
+      const failure = error instanceof Error ? error : new Error(String(error))
+      abortTunnelStream(stream, failure)
+      if (tunnel.closed) {
+        await handlePreHeaderTunnelClosed(abortController.signal)
+        return
+      }
+      if (error instanceof ProxyTimeoutError) {
+        writeJsonError(res, 504, { ok: false, error: 'upstream-timeout', detail: failure.message })
+        return
+      }
+      writeUpstreamUnreachable(res, failure.message)
+      return
+    }
+
+    if (!parsed) {
+      abortTunnelStream(stream, new Error('too many interim responses'))
+      writeUpstreamUnreachable(res, 'too many interim responses')
+      return
+    }
+
+    const responseHeaders: Record<string, string | string[] | undefined> = { ...parsed.headers }
+    // Strip hop-by-hop headers (notably upstream `connection: close` from the
+    // HTTP/1.0 tunnel leg) so Hub preserves HTTP/1.1 Keep-Alive toward clients.
+    stripHopByHopHeaders(responseHeaders)
+
+    const scopedCookie = scopeSetCookieToNode(parsed.headers['set-cookie'], tunnel.nodeId, forceSecureCookie)
+    if (scopedCookie !== undefined) {
+      responseHeaders['set-cookie'] = scopedCookie
+    }
+    if (typeof parsed.headers.location === 'string') {
+      responseHeaders.location = scopeLocationToNode(parsed.headers.location, tunnel.nodeId)
+    }
+
+    const mediaType = extractMediaType(responseHeaders['content-type'])
+    const effectiveIdleTimeoutMs = options.idleTimeoutMs !== undefined
+      ? options.idleTimeoutMs
+      : mediaType === 'text/event-stream'
+        ? 0
+        : DEFAULT_IDLE_TIMEOUT_MS
+
+    const useGzip = shouldGzipResponse(req, parsed.statusCode, responseHeaders)
+    if (useGzip) {
+      delete responseHeaders['content-length']
+      delete responseHeaders['accept-ranges']
+      if (typeof responseHeaders.etag === 'string' && !responseHeaders.etag.startsWith('W/')) {
+        responseHeaders.etag = `W/${responseHeaders.etag}`
+      }
+      responseHeaders['content-encoding'] = 'gzip'
+      appendVaryAcceptEncoding(responseHeaders)
+    }
+
+    if (clientAborted || res.destroyed) {
+      abortTunnelStream(stream, new Error('client disconnected'))
+      return
+    }
+
+    res.writeHead(parsed.statusCode, responseHeaders)
+
+    if (useGzip) {
+      const gzip = createGzip()
+      const onGzipAbort = (): void => {
+        gzip.unpipe(res)
+        gzip.destroy()
+      }
+      abortController.signal.addEventListener('abort', onGzipAbort, { once: true })
+
+      let cleanupGzipDone: (() => void) | undefined
+      const gzipDone = new Promise<void>((resolve, reject) => {
+        const onFinish = (): void => {
+          cleanup()
+          resolve()
+        }
+        const onClose = (): void => {
+          cleanup()
+          resolve()
+        }
+        const onError = (err: Error): void => {
+          cleanup()
+          reject(err)
+        }
+        const cleanup = (): void => {
+          res.off('finish', onFinish)
+          res.off('close', onClose)
+          gzip.off('error', onError)
+        }
+        cleanupGzipDone = cleanup
+        res.on('finish', onFinish)
+        res.on('close', onClose)
+        gzip.on('error', onError)
+      })
+      // Avoid unhandled rejection if we exit early before awaiting gzipDone.
+      gzipDone.catch(() => {})
+
+      gzip.pipe(res)
+      try {
+        for await (const chunk of reader.rest(effectiveIdleTimeoutMs, abortController.signal)) {
+          if (clientAborted || res.destroyed || gzip.destroyed) {
+            abortTunnelStream(stream, new Error('client response closed'))
+            gzip.unpipe(res)
+            gzip.destroy()
+            if (!res.destroyed) res.destroy()
+            return
+          }
+          if (!gzip.write(chunk)) {
+            await waitForDrain(gzip, abortController.signal)
+          }
+        }
+        gzip.end()
+        await gzipDone
+      } catch (error) {
+        gzip.unpipe(res)
+        gzip.destroy()
+        abortTunnelStream(stream, error instanceof Error ? error : new Error(String(error)))
+        if (!res.destroyed) res.destroy()
+        return
+      } finally {
+        cleanupGzipDone?.()
+        abortController.signal.removeEventListener('abort', onGzipAbort)
+      }
+    } else {
+      try {
+        for await (const chunk of reader.rest(effectiveIdleTimeoutMs, abortController.signal)) {
+          if (clientAborted || res.destroyed) {
+            abortTunnelStream(stream, new Error('client response closed'))
+            return
+          }
+          if (!res.write(chunk)) {
+            await waitForDrain(res, abortController.signal)
+          }
+        }
+        res.end()
+      } catch (error) {
+        abortTunnelStream(stream, error instanceof Error ? error : new Error(String(error)))
+        if (!res.destroyed) res.destroy()
         return
       }
     }
-    res.end()
-  } catch (error) {
-    abortTunnelStream(stream, error instanceof Error ? error : new Error(String(error)))
-    res.destroy()
-    return
-  }
 
-  responseComplete = true
-  // The node closed its write side with the response FIN; close ours as well
-  // so both yamux muxers retire the stream. Otherwise every proxied HTTP
-  // request leaks one outbound stream on the Hub until the default 1000-stream
-  // quota is exhausted ("max outbound streams exceeded").
-  try {
-    await stream.close()
-  } catch {
-    // Response already delivered; only stream cleanup failed.
+    responseComplete = true
+    // The node closed its write side with the response FIN; close ours as well
+    // so both yamux muxers retire the stream. Otherwise every proxied HTTP
+    // request leaks one outbound stream on the Hub until the default 1000-stream
+    // quota is exhausted ("max outbound streams exceeded").
+    try {
+      await stream.close()
+    } catch {
+      // Response already delivered; only stream cleanup failed.
+    }
+  } finally {
+    res.off('close', onClientDisconnect)
+    req.off('aborted', onClientDisconnect)
   }
 }
 
@@ -333,13 +748,11 @@ export async function proxyUpgradeToNode(
     return
   }
 
-  clientSocket.on('error', () => {
-    try {
-      stream.abort(new Error('client socket closed'))
-    } catch {
-      // Stream already closed.
-    }
-  })
+  const onSocketClosed = (): void => {
+    abortTunnelStream(stream, new Error('client socket closed'))
+  }
+  clientSocket.on('error', onSocketClosed)
+  clientSocket.on('close', onSocketClosed)
 
   void (async () => {
     try {
@@ -348,21 +761,22 @@ export async function proxyUpgradeToNode(
       await writeToStream(stream, clientSocket)
       await stream.close()
     } catch {
-      try {
-        stream.abort(new Error('client upgrade aborted'))
-      } catch {
-        // Stream already closed.
-      }
+      abortTunnelStream(stream, new Error('client upgrade aborted'))
     }
   })()
 
   try {
     for await (const chunk of stream) {
       if (clientSocket.destroyed) return
-      if (!clientSocket.write(toUint8Array(chunk))) await once(clientSocket, 'drain')
+      if (!clientSocket.write(toUint8Array(chunk))) {
+        await waitForDrain(clientSocket)
+      }
     }
     clientSocket.end()
   } catch {
     clientSocket.destroy()
+  } finally {
+    clientSocket.off('error', onSocketClosed)
+    clientSocket.off('close', onSocketClosed)
   }
 }

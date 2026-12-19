@@ -49,7 +49,7 @@ test('apply registers every ACP and Metis host runtime route with the fetch rout
         `missing fetch route registration for ${path}`,
       )
     }
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 14)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 16)
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engines), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.quotas), ['GET', 'POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.commands), ['GET'])
@@ -58,12 +58,14 @@ test('apply registers every ACP and Metis host runtime route with the fetch rout
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionPrompt), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionCancel), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionConfig), ['POST'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionPermission), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionPermissionMode), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionQuestion), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionArchive), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionRestore), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionDelete), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionEvents), ['GET'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionAttachment), ['GET'])
   } finally {
     for (const dispose of disposers) dispose()
     if (previousHome === undefined) delete process.env.METIS_HOME

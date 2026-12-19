@@ -4,10 +4,12 @@ import {
   HOST_ENGINE_PROTOCOLS,
   HOST_PERMISSION_MODES,
   METIS_RUNTIME_ROUTES,
+  buildSessionAttachmentPath,
   buildSessionEventsPath,
   buildSlashCommandsListPath,
   createMetisRuntimeClient,
   parseHostEngineProtocol,
+  parseHostPermissionDecision,
   parseHostPermissionMode,
   parseSlashCommandLine,
   type RuntimeJsonTransport,
@@ -1113,5 +1115,393 @@ describe('buildSessionEventsPath & getSessionEvents', () => {
       assert.equal(res.events[4].afterTokens, 22000)
       assert.equal(res.events[4].summary, 'Compacted earlier turns')
     }
+  })
+
+  it('responds to permissions, fetches session attachments, and preserves enriched session & event fields', async () => {
+    assert.equal(parseHostPermissionDecision('allow_once'), 'allow_once')
+
+    const attPath = buildSessionAttachmentPath({
+      sessionId: 'dsh/1',
+      attachmentId: 'att-99',
+      mediaType: 'image/png',
+      bytes: 1024,
+      width: 320,
+      height: 240,
+      name: 'screen.png',
+    })
+    const parsedAttUrl = new URL(`http://metis.local${attPath}`)
+    assert.equal(parsedAttUrl.pathname, METIS_RUNTIME_ROUTES.sessionAttachment)
+    assert.equal(parsedAttUrl.searchParams.get('sessionId'), 'dsh/1')
+    assert.equal(parsedAttUrl.searchParams.get('attachmentId'), 'att-99')
+    assert.equal(parsedAttUrl.searchParams.get('mediaType'), 'image/png')
+    assert.equal(parsedAttUrl.searchParams.get('bytes'), '1024')
+    assert.equal(parsedAttUrl.searchParams.get('width'), '320')
+    assert.equal(parsedAttUrl.searchParams.get('height'), '240')
+    assert.equal(parsedAttUrl.searchParams.get('name'), 'screen.png')
+    assert.throws(() => buildSessionAttachmentPath({ sessionId: 's-1', attachmentId: '  ' }), /attachmentId/u)
+
+    const enrichedSummary = {
+      sessionId: 'acp-claude-1',
+      engineId: 'acp:claude',
+      engineDisplayName: 'Claude Code',
+      protocol: 'acp',
+      cwd: '/repo',
+      workspaceId: 'ws-1',
+      title: 'Unified',
+      state: 'approval',
+      archived: false,
+      pinned: true,
+      blank: false,
+      agentAvailable: true,
+      cwdExists: true,
+      isWorktree: true,
+      mainRepoRoot: '/repo-main',
+      branch: 'feat/unified',
+      lastSeq: 12,
+      asOfSeq: 12,
+      queuedCount: 2,
+      tier: 'Pro',
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'claude-sonnet-4',
+          options: [{ value: 'claude-sonnet-4', name: 'Claude Sonnet 4' }],
+        },
+      ],
+      availableCommands: [{ name: '/review', description: 'Review diff', source: 'engine', executionKind: 'prompt' }],
+      pendingPermissions: [
+        {
+          requestId: 'perm-1',
+          toolName: 'bash',
+          callId: 'tc-1',
+          title: 'Run tests',
+          command: 'pnpm test',
+          options: [{ optionId: 'allow_once', label: 'Allow once', kind: 'allow_once' }],
+          createdAtMs: 1700000000000,
+        },
+      ],
+      usage: {
+        contextUsedTokens: 1500,
+        contextWindowTokens: 200000,
+        cacheReadTokens: 900,
+        cacheWriteTokens: 100,
+        cacheHitPct: 60,
+      },
+      lastTelemetry: {
+        tokPerSec: 38.4,
+        ttftMs: 210,
+        llmMs: 1100,
+        toolMs: 300,
+        durationMs: 1400,
+        stopReason: 'end_turn',
+      },
+      subagentLabel: 'Parent',
+      subagentName: 'Main Agent',
+      subagentCanCancel: true,
+      subagentTiming: { settledMs: 500, lastTurnCompleted: true },
+      subagentChildren: [{ id: 'acp-claude-sub-1', mode: 'one-shot', label: 'Researcher' }],
+      capabilities: { supportsResume: true, supportsPermissionModes: true },
+    }
+
+    const { transport, calls } = makeMockTransport((path, init) => {
+      if (path === METIS_RUNTIME_ROUTES.sessions && !init) {
+        return { sessions: [enrichedSummary] }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessions && init?.method === 'POST') {
+        return { ok: true, sessionId: 'acp-claude-1', session: enrichedSummary }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessionPrompt) {
+        return { ok: true, accepted: true, sessionId: 'acp-claude-1' }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessionPermission) {
+        return {
+          ok: true,
+          sessionId: 'acp-claude-1',
+          requestId: 'perm-1',
+          decision: 'allow_session',
+          session: { ...enrichedSummary, state: 'running', pendingPermissions: [] },
+        }
+      }
+      if (path.startsWith(METIS_RUNTIME_ROUTES.sessionAttachment)) {
+        return {
+          ok: true,
+          attachment: {
+            type: 'image',
+            attachmentId: 'att-99',
+            mediaType: 'image/png',
+            bytes: 1024,
+            width: 320,
+            height: 240,
+            name: 'screen.png',
+          },
+          data: 'iVBORw0KGgo=',
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessionConfig) {
+        return {
+          ok: true,
+          sessionId: 'acp-claude-1',
+          model: 'claude-opus-4',
+          configOptions: enrichedSummary.configOptions,
+          session: enrichedSummary,
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessionArchive) {
+        return {
+          ok: true,
+          sessionId: 'acp-claude-1',
+          session: { ...enrichedSummary, archived: true, state: 'archived', archivedAtMs: 1700000005000 },
+          affectedSessionIds: ['acp-claude-1', 'acp-claude-sub-1'],
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessionRestore) {
+        return {
+          ok: true,
+          sessionId: 'acp-claude-1',
+          session: enrichedSummary,
+          affectedSessionIds: ['acp-claude-1', 'acp-claude-sub-1'],
+        }
+      }
+      if (path.startsWith(METIS_RUNTIME_ROUTES.sessionEvents)) {
+        return {
+          sessionId: 'acp-claude-1',
+          protocol: 'acp',
+          lastSeq: 3,
+          hasMore: false,
+          pendingPermissions: enrichedSummary.pendingPermissions,
+          configOptions: enrichedSummary.configOptions,
+          usage: enrichedSummary.usage,
+          lastTelemetry: enrichedSummary.lastTelemetry,
+          subagentChildren: enrichedSummary.subagentChildren,
+          subagentTiming: enrichedSummary.subagentTiming,
+          subagentLabel: enrichedSummary.subagentLabel,
+          subagentName: enrichedSummary.subagentName,
+          subagentCanCancel: true,
+          session: enrichedSummary,
+          engine: {
+            engineId: 'acp:claude',
+            displayName: 'Claude Code',
+            protocol: 'acp',
+            tier: { id: 'pro', name: 'Pro' },
+            quotaCooldownUntilMs: 1700000099000,
+          },
+          events: [
+            {
+              seq: 1,
+              kind: 'tool_call',
+              callId: 'tc-1',
+              name: 'bash',
+              toolKind: 'execute',
+              status: 'done',
+              rawInput: { cmd: 'pnpm test' },
+              rawOutput: { exitCode: 0 },
+              timestampMs: 100,
+            },
+            {
+              seq: 2,
+              kind: 'usage',
+              contextUsedTokens: 1500,
+              contextWindowTokens: 200000,
+              cacheReadTokens: 900,
+              cacheWriteTokens: 100,
+              cacheHitPct: 60,
+              tokPerSec: 38.4,
+              ttftMs: 210,
+              llmMs: 1100,
+              toolMs: 300,
+              durationMs: 1400,
+              stopReason: 'end_turn',
+              timestampMs: 110,
+            },
+            {
+              seq: 3,
+              kind: 'subagent',
+              childSessionId: 'acp-claude-sub-1',
+              driverChildSessionId: 'sub-1',
+              title: 'Researcher',
+              description: 'Inspects tests',
+              cwd: '/repo',
+              state: 'running',
+              subagentMode: 'one-shot',
+              canCancel: true,
+              source: 'protocol',
+              model: 'claude-sonnet-4',
+              effort: 'high',
+              usage: { contextUsedTokens: 400, contextWindowTokens: 200000 },
+              timestampMs: 120,
+            },
+          ],
+        }
+      }
+      return {}
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    const listed = await client.listSessions()
+    assert.equal(listed.sessions[0]?.workspaceId, 'ws-1')
+    assert.equal(listed.sessions[0]?.pinned, true)
+    assert.equal(listed.sessions[0]?.isWorktree, true)
+    assert.equal(listed.sessions[0]?.branch, 'feat/unified')
+    assert.equal(listed.sessions[0]?.queuedCount, 2)
+    assert.equal(listed.sessions[0]?.tier, 'Pro')
+    assert.equal(listed.sessions[0]?.configOptions?.[0]?.currentValue, 'claude-sonnet-4')
+    assert.equal(listed.sessions[0]?.pendingPermissions?.[0]?.requestId, 'perm-1')
+    assert.equal(listed.sessions[0]?.usage?.cacheReadTokens, 900)
+    assert.equal(listed.sessions[0]?.lastTelemetry?.tokPerSec, 38.4)
+    assert.equal(listed.sessions[0]?.subagentChildren?.[0]?.id, 'acp-claude-sub-1')
+
+    await client.createSession({
+      provider: 'acp:claude',
+      cwd: '/repo',
+      title: 'Unified',
+      additionalDirectories: ['/extra'],
+      mcpServers: [{ name: 'local', command: 'node' }],
+      isWorktree: true,
+      mainRepoRoot: '/repo-main',
+      branch: 'feat/unified',
+    })
+    const createBody = JSON.parse(String(calls[1]?.init?.body))
+    assert.equal(createBody.title, 'Unified')
+    assert.deepEqual(createBody.additionalDirectories, ['/extra'])
+    assert.equal(createBody.isWorktree, true)
+    assert.equal(createBody.mainRepoRoot, '/repo-main')
+    assert.equal(createBody.branch, 'feat/unified')
+
+    await client.sendPrompt({
+      sessionId: 'acp-claude-1',
+      text: 'Inspect file',
+      resourceLinks: [{ uri: 'file:///repo/README.md', name: 'README.md', mediaType: 'text/markdown' }],
+    })
+    const promptBody = JSON.parse(String(calls[2]?.init?.body))
+    assert.deepEqual(promptBody.resourceLinks, [
+      { uri: 'file:///repo/README.md', name: 'README.md', mediaType: 'text/markdown' },
+    ])
+
+    const permRes = await client.respondPermission({
+      sessionId: 'acp-claude-1',
+      requestId: 'perm-1',
+      decision: 'allow_session',
+      rememberSession: true,
+    })
+    assert.equal(permRes.ok, true)
+    assert.equal(permRes.decision, 'allow_session')
+    assert.equal(permRes.session?.state, 'running')
+    assert.deepEqual(permRes.session?.pendingPermissions, [])
+
+    const attRes = await client.getSessionAttachment({
+      sessionId: 'acp-claude-1',
+      attachmentId: 'att-99',
+    })
+    assert.equal(attRes.ok, true)
+    assert.equal(attRes.attachment.attachmentId, 'att-99')
+    assert.equal(attRes.data, 'iVBORw0KGgo=')
+
+    const cfgRes = await client.setSessionConfig({
+      sessionId: 'acp-claude-1',
+      model: 'claude-opus-4',
+    })
+    assert.equal(cfgRes.configOptions?.[0]?.id, 'model')
+    assert.equal(cfgRes.session?.sessionId, 'acp-claude-1')
+
+    const archRes = await client.archiveSession({ sessionId: 'acp-claude-1', stopActivity: true })
+    assert.equal(archRes.session?.archived, true)
+    assert.equal(archRes.session?.archivedAtMs, 1700000005000)
+    assert.deepEqual(archRes.affectedSessionIds, ['acp-claude-1', 'acp-claude-sub-1'])
+
+    const restRes = await client.restoreSession({ sessionId: 'acp-claude-1' })
+    assert.equal(restRes.session?.archived, false)
+    assert.deepEqual(restRes.affectedSessionIds, ['acp-claude-1', 'acp-claude-sub-1'])
+
+    const evRes = await client.getSessionEvents({ sessionId: 'acp-claude-1' })
+    assert.equal(evRes.pendingPermissions?.[0]?.requestId, 'perm-1')
+    assert.equal(evRes.configOptions?.[0]?.id, 'model')
+    assert.equal(evRes.usage?.cacheReadTokens, 900)
+    assert.equal(evRes.lastTelemetry?.durationMs, 1400)
+    assert.equal(evRes.subagentChildren?.[0]?.id, 'acp-claude-sub-1')
+    assert.equal(evRes.subagentTiming?.settledMs, 500)
+    assert.equal(evRes.subagentLabel, 'Parent')
+    assert.equal(evRes.subagentName, 'Main Agent')
+    assert.equal(evRes.subagentCanCancel, true)
+    assert.equal(evRes.session?.engineDisplayName, 'Claude Code')
+    assert.equal(evRes.engine?.tier?.name, 'Pro')
+    assert.equal(evRes.events.length, 3)
+    if (evRes.events[0]?.kind === 'tool_call') {
+      assert.equal(evRes.events[0].toolKind, 'execute')
+      assert.deepEqual(evRes.events[0].rawInput, { cmd: 'pnpm test' })
+      assert.deepEqual(evRes.events[0].rawOutput, { exitCode: 0 })
+    }
+    if (evRes.events[1]?.kind === 'usage') {
+      assert.equal(evRes.events[1].tokPerSec, 38.4)
+      assert.equal(evRes.events[1].cacheHitPct, 60)
+      assert.equal(evRes.events[1].stopReason, 'end_turn')
+    }
+    if (evRes.events[2]?.kind === 'subagent') {
+      assert.equal(evRes.events[2].childSessionId, 'acp-claude-sub-1')
+      assert.equal(evRes.events[2].driverChildSessionId, 'sub-1')
+      assert.equal(evRes.events[2].state, 'running')
+      assert.equal(evRes.events[2].usage?.contextUsedTokens, 400)
+    }
+
+    await assert.rejects(
+      () =>
+        client.respondPermission({
+          sessionId: 'acp-claude-1',
+          requestId: 'perm-1',
+          decision: 'bogus' as 'reject',
+        }),
+      /permission decision/u,
+    )
+    await assert.rejects(
+      () =>
+        client.respondPermission({
+          sessionId: 'acp-claude-1',
+          requestId: '   ',
+          decision: 'reject',
+        }),
+      /requestId/u,
+    )
+  })
+
+  it('serializes long-poll waitMs, includeMeta=0, metaVersion, forwards AbortSignal, and preserves metaVersion', async () => {
+    const calls: Array<{ path: string; init?: RequestInit }> = []
+    const client = createMetisRuntimeClient({
+      async fetchJson(path, init) {
+        calls.push({ path, init })
+        return {
+          sessionId: 's-lp',
+          protocol: 'acp',
+          events: [],
+          lastSeq: 12,
+          hasMore: false,
+          state: 'idle',
+          metaVersion: 'v-abc123',
+        }
+      },
+    })
+
+    const ac = new AbortController()
+    const res = await client.getSessionEvents(
+      {
+        sessionId: 's-lp',
+        sinceSeq: 12,
+        limit: 50,
+        waitMs: 20_000,
+        includeMeta: false,
+        metaVersion: 'v-prev',
+      },
+      { signal: ac.signal },
+    )
+
+    assert.equal(res.metaVersion, 'v-abc123')
+    assert.equal(calls.length, 1)
+    assert.equal(
+      calls[0]?.path,
+      '/api/metis/sessions/events?sessionId=s-lp&sinceSeq=12&limit=50&waitMs=20000&includeMeta=0&metaVersion=v-prev',
+    )
+    assert.equal(calls[0]?.init?.signal, ac.signal)
   })
 })

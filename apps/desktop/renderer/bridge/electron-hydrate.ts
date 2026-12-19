@@ -1,3 +1,4 @@
+import type { HostSessionSummary } from "@metis/protocol/runtime";
 import {
   buildWorkspaceEntries,
   bumpDiffRevision,
@@ -18,14 +19,11 @@ export { diffRevisionKey };
 import { mergeSessionTelemetry } from "./dsh-telemetry";
 import {
   buildExternalModelEntries,
-  isAcpSessionId,
+  normalizeAcpConfigOptions,
   normalizeAcpPendingElicitation,
-  normalizeAcpSessionSummary,
+  normalizeAcpPlanSnapshot,
 } from "./electron-acp";
-import {
-  normalizeAcpAvailableCommands,
-  slashCommandsSignature,
-} from "./slash-commands";
+import { slashCommandsSignature } from "./slash-commands";
 import {
   safeInvoke,
   type ElectronDesktopApi,
@@ -40,14 +38,33 @@ import {
   workspaceGitKey,
 } from "./path-utils";
 import {
+  mapAcpConfigOptionsToMode,
+  normalizePermissionMode,
+} from "./permission-modes";
+import {
   convertExternalEngineToProviderQuota,
   replaceNodeQuotas,
 } from "./quota-store";
+import {
+  applyHostTelemetryToTelemetry,
+  applyHostUsageToTelemetry,
+  extractConfigModelAndEffort,
+} from "./runtime-events";
+import {
+  clearHostErrorsOnState,
+  clearSessionErrorsOnState,
+  recordScopedErrorOnState,
+} from "./scoped-error-store";
 import { propagateArchivedToDescendants } from "./session-tree";
 import type {
   DesktopSnapshot,
   ExternalEngineInfo,
+  HostHydrationState,
+  HostNode,
+  ModelCatalogEntry,
   SessionItem,
+  SessionStatus,
+  SessionTelemetry,
   WorkspaceEntry,
 } from "./types";
 
@@ -55,12 +72,46 @@ export interface HydrateNodeOptions {
   readonly abortingSessions?: Map<string, number>;
   readonly optimisticRunningUntil?: Map<string, number>;
   readonly now?: () => number;
+  readonly onSessionsRemoved?: (
+    nodeId: string,
+    sessionIds: readonly string[],
+  ) => void;
+  readonly fetchStartedAtMs?: number;
+  readonly allowApprovalPruning?: boolean;
+}
+
+export interface HydrateTier1Result {
+  readonly wsData: NormalizedWorkspaceData;
+  readonly routableProviders: ReadonlySet<string>;
+  readonly failuresByProvider: Readonly<Record<string, string>>;
+}
+
+export function ensureHostHydration(
+  state: DesktopSnapshot,
+  nodeId: string,
+): HostHydrationState {
+  if (!state.hostHydrationByNode) state.hostHydrationByNode = {};
+  let entry = state.hostHydrationByNode[nodeId];
+  if (!entry) {
+    entry = {
+      tier1: "idle",
+      tier2: "idle",
+      workspacesLoaded: false,
+      sessionsLoaded: false,
+      modelsLoaded: false,
+    };
+    state.hostHydrationByNode[nodeId] = entry;
+  }
+  return entry;
 }
 
 export function buildInitialLiveSnapshot(): DesktopSnapshot {
   return {
     fixture: "normal",
     isLiveMode: true,
+    bootStatus: "booting",
+    hostHydrationByNode: {},
+    historyStatusBySession: {},
     zoomFactor: 1,
     themePreference: "system",
     defaultDensity: "standard",
@@ -76,6 +127,8 @@ export function buildInitialLiveSnapshot(): DesktopSnapshot {
     runtimeEnginesByNode: {},
     lastError: null,
     sessionErrorsBySession: {},
+    scopedErrors: [],
+    hubError: null,
     hosts: [],
     sessions: [],
     draftSession: null,
@@ -302,21 +355,56 @@ export function mergeNodeSessions(
     let nextStatus = s.status;
     if (s.archived) {
       nextStatus = "archived";
+      if (state.pendingApprovalsBySession) {
+        delete state.pendingApprovalsBySession[s.id];
+      }
+      if (state.pendingQuestionsBySession) {
+        delete state.pendingQuestionsBySession[s.id];
+      }
     } else if (aborting) {
       nextStatus = "idle";
+    } else if (s.status === "idle") {
+      // Authoritative server summary reports settled idle with no pending permissions:
+      // prune stale ghost approvals/questions captured BEFORE this fetch started,
+      // while never wiping freshly-arrived live WS approvals/questions.
+      const fetchStartedAt = opts?.fetchStartedAtMs;
+      const allowApprovalPruning = opts?.allowApprovalPruning !== false;
+      const existingApproval = state.pendingApprovalsBySession?.[s.id];
+      if (
+        allowApprovalPruning &&
+        existingApproval &&
+        (fetchStartedAt === undefined ||
+          existingApproval.receivedAtMs === undefined ||
+          existingApproval.receivedAtMs < fetchStartedAt)
+      ) {
+        delete state.pendingApprovalsBySession[s.id];
+      }
+      const existingQuestion = state.pendingQuestionsBySession?.[s.id];
+      if (
+        allowApprovalPruning &&
+        existingQuestion &&
+        (fetchStartedAt === undefined ||
+          existingQuestion.receivedAtMs === undefined ||
+          existingQuestion.receivedAtMs < fetchStartedAt)
+      ) {
+        delete state.pendingQuestionsBySession[s.id];
+      }
+      if (state.pendingApprovalsBySession?.[s.id]) {
+        nextStatus = "approval";
+      } else if (state.pendingQuestionsBySession?.[s.id]) {
+        nextStatus = "question";
+      } else if (prev.status === "running" && optimisticRunning) {
+        nextStatus = "running";
+      } else {
+        nextStatus = "idle";
+      }
     } else if (
       (prev.status === "approval" &&
-        Boolean(state.pendingApprovalsBySession[s.id])) ||
+        Boolean(state.pendingApprovalsBySession?.[s.id])) ||
       (prev.status === "question" &&
-        Boolean(state.pendingQuestionsBySession[s.id]))
+        Boolean(state.pendingQuestionsBySession?.[s.id]))
     ) {
       nextStatus = prev.status;
-    } else if (
-      prev.status === "running" &&
-      s.status === "idle" &&
-      optimisticRunning
-    ) {
-      nextStatus = "running";
     } else {
       nextStatus = s.status;
     }
@@ -334,7 +422,9 @@ export function mergeNodeSessions(
         ? true
         : prev.unread;
     const queuedCount =
-      state.queuedMessagesBySession?.[s.id]?.length ?? prev.queuedCount;
+      state.queuedMessagesBySession?.[s.id]?.length ??
+      s.queuedCount ??
+      prev.queuedCount;
     const nextTitle =
       s.title === DEFAULT_SESSION_TITLE &&
       prev.title &&
@@ -368,6 +458,8 @@ export function mergeNodeSessions(
     const nextSubagentMode = s.subagentMode ?? prev.subagentMode;
     const nextSubagentLabel = s.subagentLabel ?? prev.subagentLabel;
     const nextSubagentName = s.subagentName ?? prev.subagentName;
+    const nextSubagentCanCancel =
+      s.subagentCanCancel ?? prev.subagentCanCancel;
     const nextSubagentTiming = s.subagentTiming ?? prev.subagentTiming;
     const preservedPrevChildren = prev.subagentChildren?.filter((child) =>
       incomingIds.has(child.id),
@@ -383,8 +475,9 @@ export function mergeNodeSessions(
         : prev.turnChanges;
     const nextImageLimits = s.imageLimits ?? prev.imageLimits;
     const nextPlan = s.plan !== undefined ? s.plan : prev.plan;
-    const nextActiveCompaction =
-      s.activeCompaction !== undefined
+    const nextActiveCompaction = s.archived
+      ? null
+      : s.activeCompaction !== undefined
         ? s.activeCompaction
         : prev.activeCompaction;
     const nextConfigOptions =
@@ -408,6 +501,12 @@ export function mergeNodeSessions(
         ? { branchDrift: prev.branchDrift }
         : {}),
       ...(nextUpdatedAtMs !== undefined ? { updatedAtMs: nextUpdatedAtMs } : {}),
+      ...(s.lastSeq !== undefined || prev.lastSeq !== undefined
+        ? { lastSeq: s.lastSeq ?? prev.lastSeq }
+        : {}),
+      ...(s.asOfSeq !== undefined || prev.asOfSeq !== undefined
+        ? { asOfSeq: s.asOfSeq ?? prev.asOfSeq }
+        : {}),
       ...(nextArchivedAtMs !== undefined
         ? { archivedAtMs: nextArchivedAtMs }
         : {}),
@@ -428,6 +527,9 @@ export function mergeNodeSessions(
         : {}),
       ...(nextSubagentName !== undefined
         ? { subagentName: nextSubagentName }
+        : {}),
+      ...(nextSubagentCanCancel !== undefined
+        ? { subagentCanCancel: nextSubagentCanCancel }
         : {}),
       ...(nextSubagentTiming !== undefined
         ? { subagentTiming: nextSubagentTiming }
@@ -470,21 +572,31 @@ export function mergeNodeSessions(
   return [...others, ...mergedIncoming];
 }
 
-export async function hydrateNodeModelsAndSettings(
+function mergeNodeModelCatalog(
+  existing: readonly ModelCatalogEntry[] | undefined,
+  opts: {
+    readonly nativeEntries?: readonly ModelCatalogEntry[];
+    readonly externalEntries?: readonly ModelCatalogEntry[];
+  },
+): ModelCatalogEntry[] {
+  const prev = existing ?? [];
+  const nativePart =
+    opts.nativeEntries !== undefined
+      ? [...opts.nativeEntries]
+      : prev.filter((m) => !m.provider.startsWith("acp:"));
+  const externalPart =
+    opts.externalEntries !== undefined
+      ? [...opts.externalEntries]
+      : prev.filter((m) => m.provider.startsWith("acp:"));
+  return [...nativePart, ...externalPart];
+}
+
+async function applyAcpEnginesAndQuotas(
   api: ElectronDesktopApi,
   state: DesktopSnapshot,
   nodeId: string,
-): Promise<void> {
-  const [modelsRes, cfgProvRes, settingsRes, acpEnginesRes, runtimeQuotasRes] =
-    await Promise.all([
-      safeInvoke(() => api.models?.list({ nodeId })),
-      safeInvoke(() => api.models?.listConfigurable({ nodeId })),
-      safeInvoke(() => api.settings?.describe({ nodeId })),
-      safeInvoke(() => api.acp?.enginesList({ nodeId, probe: false })),
-      safeInvoke(() => api.runtime?.quotas?.({ nodeId })),
-    ]);
-  const routableProviders = new Set<string>();
-  let failuresByProvider: Record<string, string> = {};
+  acpEnginesRes: Awaited<ReturnType<typeof safeInvoke>>,
+): Promise<ModelCatalogEntry[]> {
   const acpData =
     acpEnginesRes?.ok &&
     typeof acpEnginesRes.data === "object" &&
@@ -498,26 +610,59 @@ export async function hydrateNodeModelsAndSettings(
     if (!state.externalEnginesByNode) state.externalEnginesByNode = {};
     state.externalEnginesByNode[nodeId] = acpEngines;
   }
-  if (
-    runtimeQuotasRes?.ok &&
-    Array.isArray(runtimeQuotasRes.data?.quotas)
-  ) {
-    replaceNodeQuotas(state, nodeId, runtimeQuotasRes.data.quotas, {
-      pruneMissing: true,
-    });
-  } else if (acpEngines.length > 0) {
-    const derived = acpEngines
-      .map((engine) => convertExternalEngineToProviderQuota(engine))
-      .filter((q): q is NonNullable<typeof q> => q !== undefined);
-    if (derived.length > 0) {
-      replaceNodeQuotas(state, nodeId, derived, { pruneMissing: false });
+
+  const derivedQuotas = acpEngines
+    .map((engine) => convertExternalEngineToProviderQuota(engine))
+    .filter((q): q is NonNullable<typeof q> => q !== undefined);
+  const enabledReadyEngines = acpEngines.filter(
+    (engine) => engine.enabled && engine.status === "ready",
+  );
+  const acpAlreadyHydratedQuotas =
+    derivedQuotas.length > 0 &&
+    enabledReadyEngines.every((engine) => Boolean(engine.quota));
+
+  if (acpAlreadyHydratedQuotas) {
+    replaceNodeQuotas(state, nodeId, derivedQuotas, { pruneMissing: false });
+  } else {
+    const runtimeQuotasRes = await safeInvoke(() =>
+      api.runtime?.quotas?.({ nodeId }),
+    );
+    if (
+      runtimeQuotasRes?.ok &&
+      Array.isArray(runtimeQuotasRes.data?.quotas)
+    ) {
+      replaceNodeQuotas(state, nodeId, runtimeQuotasRes.data.quotas, {
+        pruneMissing: true,
+      });
+    } else if (derivedQuotas.length > 0) {
+      replaceNodeQuotas(state, nodeId, derivedQuotas, { pruneMissing: false });
     }
   }
   const nodeSessions = state.sessions.filter((s) => s.hostId === nodeId);
-  const externalModelEntries = buildExternalModelEntries(
-    acpEngines,
-    nodeSessions,
+  return buildExternalModelEntries(acpEngines, nodeSessions);
+}
+
+export async function hydrateNodeModelsAndSettings(
+  api: ElectronDesktopApi,
+  state: DesktopSnapshot,
+  nodeId: string,
+): Promise<void> {
+  const [modelsRes, cfgProvRes, settingsRes, acpEnginesRes] =
+    await Promise.all([
+      safeInvoke(() => api.models?.list({ nodeId })),
+      safeInvoke(() => api.models?.listConfigurable({ nodeId })),
+      safeInvoke(() => api.settings?.describe({ nodeId })),
+      safeInvoke(() => api.acp?.enginesList({ nodeId, probe: false })),
+    ]);
+  const routableProviders = new Set<string>();
+  let failuresByProvider: Record<string, string> = {};
+  const externalModelEntries = await applyAcpEnginesAndQuotas(
+    api,
+    state,
+    nodeId,
+    acpEnginesRes,
   );
+  const hydration = ensureHostHydration(state, nodeId);
 
   if (modelsRes?.ok && modelsRes.data !== undefined) {
     const rawCatalog = modelsRes.data as Record<string, unknown>;
@@ -535,8 +680,14 @@ export async function hydrateNodeModelsAndSettings(
       failuresByProvider: failures,
     } = normalizeModelCatalog(modelsRes.data);
     failuresByProvider = failures;
-    const mergedEntries = [...entries, ...externalModelEntries];
-    state.modelCatalogByNode[nodeId] = mergedEntries;
+    state.modelCatalogByNode[nodeId] = mergeNodeModelCatalog(
+      state.modelCatalogByNode[nodeId],
+      {
+        nativeEntries: entries,
+        externalEntries: externalModelEntries,
+      },
+    );
+    hydration.modelsLoaded = true;
     if (
       defaultSelection &&
       entries.some((e) => e.configured) &&
@@ -547,7 +698,11 @@ export async function hydrateNodeModelsAndSettings(
       state.activeProvider = externalModelEntries[0]?.provider;
     }
   } else if (externalModelEntries.length > 0) {
-    state.modelCatalogByNode[nodeId] = externalModelEntries;
+    state.modelCatalogByNode[nodeId] = mergeNodeModelCatalog(
+      state.modelCatalogByNode[nodeId],
+      { externalEntries: externalModelEntries },
+    );
+    hydration.modelsLoaded = true;
     if (!state.activeProvider)
       state.activeProvider = externalModelEntries[0]?.provider;
   }
@@ -581,24 +736,715 @@ function shouldSurfaceError(
   );
 }
 
-export async function hydrateNodeData(
+function mapHostSummaryStateToDesktopStatus(
+  state: HostSessionSummary["state"],
+  hasPendingPerms: boolean,
+  archived: boolean,
+  hasPendingQuestions = false,
+): SessionStatus {
+  if (archived || state === "archived") return "archived";
+  if (hasPendingPerms) return "approval";
+  if (hasPendingQuestions) return "question";
+  if (state === "error") return "idle";
+  return state;
+}
+
+function narrowSummarySubagentMode(
+  raw: HostSessionSummary["subagentMode"],
+): SessionItem["subagentMode"] {
+  if (raw === "one-shot" || raw === "continuable" || raw === "unknown") {
+    return raw;
+  }
+  return undefined;
+}
+
+export function normalizeHostSessionSummaries(
+  summaries: readonly HostSessionSummary[],
+  host: HostNode,
+  ws: NormalizedWorkspaceData,
+  state: DesktopSnapshot,
+  nowMs = Date.now(),
+  fetchStartedAtMs?: number,
+): SessionItem[] {
+  const entries: Array<{
+    item: SessionItem;
+    explicitTitle: string | undefined;
+    ownSubagentLabel: string | undefined;
+    hasMatchedWorkspace: boolean;
+    isAcp: boolean;
+  }> = [];
+
+  for (const summary of summaries) {
+    const id = summary.sessionId?.trim();
+    if (!id) continue;
+    const isAcp = summary.protocol !== "dsh";
+    const driverId = summary.engineId.replace(/^acp:/u, "").trim() || "acp";
+    const origin: SessionItem["origin"] =
+      summary.origin === "subagent" ? "subagent" : undefined;
+    const subagentMode =
+      narrowSummarySubagentMode(summary.subagentMode) ??
+      (isAcp && origin === "subagent" ? "one-shot" : undefined);
+    const subagentLabel = summary.subagentLabel?.trim() || undefined;
+    const subagentName = summary.subagentName?.trim() || undefined;
+    const subagentCanCancel =
+      typeof summary.subagentCanCancel === "boolean"
+        ? summary.subagentCanCancel
+        : undefined;
+    const subagentTiming = summary.subagentTiming
+      ? {
+          settledMs: summary.subagentTiming.settledMs,
+          ...(summary.subagentTiming.active
+            ? {
+                active: {
+                  since: summary.subagentTiming.active.since,
+                  through: summary.subagentTiming.active.through,
+                },
+              }
+            : {}),
+          ...(summary.subagentTiming.lastTurnCompleted !== undefined
+            ? { lastTurnCompleted: summary.subagentTiming.lastTurnCompleted }
+            : {}),
+        }
+      : undefined;
+    const subagentChildren =
+      summary.subagentChildren && summary.subagentChildren.length > 0
+        ? summary.subagentChildren.map((child) => ({
+            id: child.id,
+            mode: child.mode,
+            ...(child.createdAt !== undefined
+              ? { createdAt: child.createdAt }
+              : {}),
+            ...(child.label ? { label: child.label } : {}),
+            ...(child.name ? { name: child.name } : {}),
+          }))
+        : undefined;
+
+    const rawCwd = summary.cwd?.trim() ?? "";
+    const matchedWs =
+      ws.bySessionId.get(id) ??
+      (summary.workspaceId
+        ? ws.entries.find((e) => e.id === summary.workspaceId)
+        : undefined) ??
+      (rawCwd
+        ? (ws.byPath.get(rawCwd) ??
+          ws.entries.find((e) => sameWorkspacePath(e.path, rawCwd)))
+        : undefined);
+    const effectiveCwd = rawCwd || matchedWs?.path || "";
+    const matchedHostWs = effectiveCwd
+      ? host.workspaceEntries?.find((e) => sameWorkspacePath(e.cwd, effectiveCwd))
+      : undefined;
+    const hasMatchedWorkspace = Boolean(matchedWs || matchedHostWs);
+
+    const isWorktree =
+      summary.isWorktree === true || matchedHostWs?.isWorktree === true
+        ? true
+        : undefined;
+    const rawMainRepoRoot = summary.mainRepoRoot?.trim() || undefined;
+    const mainRepoRoot = isWorktree
+      ? resolveMainRepoRootFromGit(
+          {
+            cwd: effectiveCwd,
+            isWorktree: true,
+            mainRepoRoot: rawMainRepoRoot,
+          },
+          matchedHostWs?.mainRepoRoot,
+        )
+      : rawMainRepoRoot;
+    const repoRoot = isWorktree ? mainRepoRoot : rawMainRepoRoot;
+    const isManagedWorktree = isWorktree
+      ? matchedHostWs?.isManagedWorktree ||
+        isLikelyManagedWorktreePath(effectiveCwd) ||
+        undefined
+      : undefined;
+    const mainHostWs =
+      isWorktree && mainRepoRoot
+        ? (host.workspaceEntries?.find(
+            (e) => !e.isWorktree && sameWorkspacePath(e.cwd, mainRepoRoot),
+          ) ??
+          host.workspaceEntries?.find((e) =>
+            sameWorkspacePath(e.cwd, mainRepoRoot),
+          ))
+        : undefined;
+    const mainRawWs =
+      isWorktree && mainRepoRoot
+        ? ws.entries.find((e) => sameWorkspacePath(e.path, mainRepoRoot))
+        : undefined;
+    const project =
+      isWorktree && mainRepoRoot
+        ? mainHostWs?.project ||
+          mainRawWs?.title ||
+          pathBaseName(mainRepoRoot) ||
+          matchedWs?.title ||
+          pathBaseName(effectiveCwd) ||
+          effectiveCwd ||
+          (isAcp ? "workspace" : host.name)
+        : isAcp
+          ? (!matchedHostWs?.isWorktree && matchedHostWs?.project) ||
+            matchedWs?.title ||
+            pathBaseName(effectiveCwd) ||
+            effectiveCwd ||
+            "workspace"
+          : (matchedWs?.title ??
+            (effectiveCwd ? pathBaseName(effectiveCwd) || effectiveCwd : host.name));
+
+    const archived =
+      summary.archived === true ||
+      summary.state === "archived" ||
+      ws.archivedIds.has(id);
+    const archivedAtMs =
+      archived &&
+      typeof summary.archivedAtMs === "number" &&
+      Number.isFinite(summary.archivedAtMs)
+        ? summary.archivedAtMs
+        : undefined;
+    const pinned = summary.pinned === true || ws.pinnedIds.has(id);
+    const cwdExists =
+      typeof summary.cwdExists === "boolean"
+        ? summary.cwdExists
+        : matchedHostWs?.pathExists;
+    const updatedAtMs = summary.lastActivityMs ?? summary.createdAtMs;
+    const branch = summary.branch?.trim() ?? "";
+
+    const pendingPerms = summary.pendingPermissions ?? [];
+    const pendingQuestions = summary.pendingQuestions;
+    const hasPendingQuestions = Boolean(
+      pendingQuestions && pendingQuestions.length > 0,
+    );
+    const status = mapHostSummaryStateToDesktopStatus(
+      summary.state,
+      pendingPerms.length > 0,
+      archived,
+      hasPendingQuestions,
+    );
+
+    const normalizedConfigOptions = normalizeAcpConfigOptions(
+      summary.configOptions,
+    );
+    const normalizedPlan = normalizeAcpPlanSnapshot(summary.plan);
+    const configMeta = extractConfigModelAndEffort(
+      normalizedConfigOptions ?? summary.configOptions,
+    );
+    const provider =
+      summary.provider?.trim() || (isAcp ? summary.engineId : undefined);
+    const model = configMeta.model ?? summary.model?.trim() ?? undefined;
+    const effort = configMeta.effort ?? summary.effort?.trim() ?? undefined;
+    const permissionPreset =
+      normalizePermissionMode(summary.permissionMode) ??
+      mapAcpConfigOptionsToMode(summary.configOptions);
+    const engineLabel = isAcp
+      ? summary.engineDisplayName?.trim() || driverId
+      : undefined;
+
+    const explicitTitle = summary.title?.trim() || undefined;
+    const title =
+      origin === "subagent"
+        ? explicitTitle ||
+          subagentLabel ||
+          subagentName ||
+          (isAcp ? "Subagent" : DEFAULT_SESSION_TITLE)
+        : (explicitTitle ??
+          (isAcp ? `${driverId} 会话` : DEFAULT_SESSION_TITLE));
+
+    const telemetry: SessionTelemetry = {
+      hostName: host.name,
+      branch,
+      mcpConnected: 0,
+      backgroundJobs: status === "running" ? 1 : 0,
+      tokPerSec: 0,
+      cacheHitPct: 0,
+      contextPct: 0,
+      contextTokens: "",
+    };
+    applyHostTelemetryToTelemetry(telemetry, summary.lastTelemetry);
+    applyHostUsageToTelemetry(telemetry, summary.usage);
+
+    if (Array.isArray(summary.availableCommands)) {
+      if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
+      const prevCmds = state.commandsBySessionKey[id];
+      if (
+        !prevCmds ||
+        slashCommandsSignature(prevCmds) !==
+          slashCommandsSignature(summary.availableCommands)
+      ) {
+        state.commandsBySessionKey[id] = [...summary.availableCommands];
+      }
+    }
+
+    if (!archived && pendingPerms.length > 0) {
+      const first = pendingPerms[0]!;
+      const existing = state.pendingApprovalsBySession[id];
+      if (!existing || existing.id !== first.requestId) {
+        state.pendingApprovalsBySession[id] = {
+          id: first.requestId,
+          sessionId: id,
+          hostName: host.name,
+          cwd: effectiveCwd,
+          toolName: first.toolName || first.title || "工具调用",
+          command:
+            first.command ?? first.title ?? first.toolName ?? "请求执行操作",
+          riskLevel: "write",
+          reason: first.reason ?? first.title ?? "外部引擎请求权限确认",
+        };
+      }
+    } else if (archived) {
+      if (state.pendingApprovalsBySession) {
+        delete state.pendingApprovalsBySession[id];
+      }
+      if (state.pendingQuestionsBySession) {
+        delete state.pendingQuestionsBySession[id];
+      }
+    } else if (summary.state === "idle" || summary.state === "error") {
+      // Only prune approvals/questions captured strictly before this HTTP fetch started
+      // so an in-flight WS approval/question cannot be wiped by a slower HTTP response.
+      const existingApproval = state.pendingApprovalsBySession?.[id];
+      if (
+        existingApproval &&
+        (fetchStartedAtMs === undefined ||
+          existingApproval.receivedAtMs === undefined ||
+          existingApproval.receivedAtMs < fetchStartedAtMs)
+      ) {
+        delete state.pendingApprovalsBySession[id];
+      }
+      const existingQuestion = state.pendingQuestionsBySession?.[id];
+      if (
+        existingQuestion &&
+        (fetchStartedAtMs === undefined ||
+          existingQuestion.receivedAtMs === undefined ||
+          existingQuestion.receivedAtMs < fetchStartedAtMs)
+      ) {
+        delete state.pendingQuestionsBySession[id];
+      }
+    }
+
+    if (!archived && pendingQuestions !== undefined) {
+      const firstQuestion =
+        pendingQuestions.length > 0
+          ? normalizeAcpPendingElicitation(pendingQuestions[0], id)
+          : null;
+      if (firstQuestion) {
+        const prevQ = state.pendingQuestionsBySession[id];
+        const prevComparable = prevQ
+          ? { ...prevQ, receivedAtMs: undefined }
+          : null;
+        if (JSON.stringify(prevComparable) !== JSON.stringify(firstQuestion)) {
+          state.pendingQuestionsBySession[id] = {
+            ...firstQuestion,
+            ...(prevQ?.receivedAtMs !== undefined
+              ? { receivedAtMs: prevQ.receivedAtMs }
+              : {}),
+          };
+        }
+      } else {
+        const prevQ = state.pendingQuestionsBySession[id];
+        if (
+          prevQ &&
+          (prevQ.source === "acp" ||
+            prevQ.mode === "form" ||
+            prevQ.mode === "url") &&
+          (fetchStartedAtMs === undefined ||
+            prevQ.receivedAtMs === undefined ||
+            prevQ.receivedAtMs < fetchStartedAtMs)
+        ) {
+          delete state.pendingQuestionsBySession[id];
+        }
+      }
+    }
+
+    const workspaceId = summary.workspaceId ?? matchedWs?.id;
+    const item: SessionItem = {
+      id,
+      title,
+      hostId: host.id,
+      hostName: host.name,
+      isRemote: !host.isLocal,
+      project,
+      ...(workspaceId ? { workspaceId } : {}),
+      cwd: effectiveCwd,
+      branch,
+      ...(isWorktree !== undefined ? { isWorktree } : {}),
+      ...(isManagedWorktree !== undefined ? { isManagedWorktree } : {}),
+      ...(repoRoot ? { repoRoot } : {}),
+      ...(mainRepoRoot ? { mainRepoRoot } : {}),
+      ...(!isWorktree && branch ? { baselineBranch: branch } : {}),
+      status,
+      unread: false,
+      pinned,
+      archived,
+      updatedLabel: formatRelativeTime(
+        isAcp ? (updatedAtMs ?? nowMs) : updatedAtMs,
+        nowMs,
+      ),
+      ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+      ...(typeof summary.lastSeq === "number" && Number.isFinite(summary.lastSeq)
+        ? { lastSeq: summary.lastSeq }
+        : {}),
+      ...(typeof summary.asOfSeq === "number" && Number.isFinite(summary.asOfSeq)
+        ? { asOfSeq: summary.asOfSeq }
+        : {}),
+      ...(archivedAtMs !== undefined ? { archivedAtMs } : {}),
+      ...(cwdExists !== undefined ? { cwdExists } : {}),
+      ...(engineLabel ? { engineLabel } : {}),
+      ...(summary.parentSessionId
+        ? { parentSessionId: summary.parentSessionId }
+        : {}),
+      ...(origin ? { origin } : {}),
+      ...(subagentMode ? { subagentMode } : {}),
+      ...(subagentLabel ? { subagentLabel } : {}),
+      ...(subagentName ? { subagentName } : {}),
+      ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
+      ...(subagentTiming ? { subagentTiming } : {}),
+      ...(subagentChildren ? { subagentChildren } : {}),
+      ...(summary.agentPreset ? { agentPreset: summary.agentPreset } : {}),
+      ...(permissionPreset ? { permissionPreset } : {}),
+      ...(summary.agentAvailable !== undefined
+        ? { agentAvailable: summary.agentAvailable }
+        : {}),
+      ...(summary.blank !== undefined ? { blank: summary.blank } : {}),
+      ...(summary.queuedCount !== undefined
+        ? { queuedCount: summary.queuedCount }
+        : {}),
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      ...(normalizedPlan !== undefined ? { plan: normalizedPlan } : {}),
+      ...(normalizedConfigOptions && normalizedConfigOptions.length > 0
+        ? { configOptions: normalizedConfigOptions }
+        : {}),
+      telemetry,
+    };
+
+    entries.push({
+      item,
+      explicitTitle,
+      ownSubagentLabel: subagentLabel,
+      hasMatchedWorkspace,
+      isAcp,
+    });
+  }
+
+  // Second pass: cross-reference parent subagentChildren catalog, title fallback, and workspace inheritance.
+  const metaById = new Map(entries.map((e) => [e.item.id, e]));
+  const catalogByChildId = new Map<
+    string,
+    {
+      parentId: string;
+      entry: NonNullable<SessionItem["subagentChildren"]>[number];
+    }
+  >();
+  for (const { item } of entries) {
+    if (!item.subagentChildren) continue;
+    for (const child of item.subagentChildren) {
+      catalogByChildId.set(child.id, { parentId: item.id, entry: child });
+    }
+  }
+
+  for (const entry of entries) {
+    const { item } = entry;
+    if (item.origin !== "subagent") continue;
+
+    const cat = catalogByChildId.get(item.id);
+    if (!item.parentSessionId && cat?.parentId) {
+      item.parentSessionId = cat.parentId;
+    }
+    if (cat) {
+      if (cat.entry.name && !item.subagentName) {
+        item.subagentName = cat.entry.name;
+      }
+      if (cat.entry.label && !item.subagentLabel) {
+        item.subagentLabel = cat.entry.label;
+      }
+      if (
+        !item.subagentMode &&
+        cat.entry.mode &&
+        cat.entry.mode !== "external"
+      ) {
+        item.subagentMode = cat.entry.mode;
+      }
+    }
+
+    item.title =
+      entry.explicitTitle ||
+      entry.ownSubagentLabel ||
+      cat?.entry.label ||
+      cat?.entry.name ||
+      item.subagentName ||
+      (entry.isAcp ? "Subagent" : DEFAULT_SESSION_TITLE);
+
+    if (!entry.hasMatchedWorkspace && item.parentSessionId) {
+      let ancestorId: string | undefined = item.parentSessionId;
+      const visited = new Set<string>([item.id]);
+      let resolvedAncestor: SessionItem | undefined;
+      while (ancestorId && !visited.has(ancestorId)) {
+        visited.add(ancestorId);
+        const ancMeta = metaById.get(ancestorId);
+        if (!ancMeta) break;
+        resolvedAncestor = ancMeta.item;
+        if (ancMeta.hasMatchedWorkspace) break;
+        ancestorId = ancMeta.item.parentSessionId;
+      }
+      if (resolvedAncestor) {
+        if (resolvedAncestor.project) item.project = resolvedAncestor.project;
+        if (resolvedAncestor.cwd) item.cwd = resolvedAncestor.cwd;
+        if (!item.workspaceId && resolvedAncestor.workspaceId) {
+          item.workspaceId = resolvedAncestor.workspaceId;
+        }
+      }
+    }
+  }
+
+  const items = entries.map((e) => e.item);
+  propagateArchivedToDescendants(items);
+  return items;
+}
+
+/**
+ * Tier 1 (Critical First-Paint): ONLY fetches `workspaces:list`, unified
+ * `runtime:sessions` (or legacy `sessions:list`), and lightweight `models:list`.
+ * Never blocks on slow ACP CLI probes, `credentials:describe`, or `settings:describe`.
+ */
+export async function hydrateNodeTier1(
   api: ElectronDesktopApi,
   state: DesktopSnapshot,
   nodeId: string,
   opts?: HydrateNodeOptions,
-): Promise<NormalizedWorkspaceData | undefined> {
+): Promise<HydrateTier1Result | undefined> {
   const host = state.hosts.find((h) => h.id === nodeId);
-  if (!host || host.status !== "online" || host.lifecycle === "hidden")
+  if (!host || host.status !== "online" || host.lifecycle === "hidden") {
     return undefined;
+  }
 
-  const [wsRes, sessRes, mcpRes, acpSessRes, runtimeEnginesRes] =
+  const hydration = ensureHostHydration(state, nodeId);
+  if (hydration.tier1 === "idle" || hydration.tier1 === "error") {
+    hydration.tier1 = "loading";
+  }
+
+  const useUnifiedSessions = typeof api.runtime?.sessions === "function";
+  const fetchStartedAtMs = opts?.now ? opts.now() : Date.now();
+  const [wsRes, unifiedSessRes, legacySessRes, modelsRes] = await Promise.all([
+    safeInvoke(() => api.workspaces?.list({ nodeId })),
+    useUnifiedSessions
+      ? safeInvoke(() => api.runtime?.sessions?.({ nodeId }))
+      : Promise.resolve(undefined),
+    useUnifiedSessions
+      ? Promise.resolve(undefined)
+      : safeInvoke(() => api.sessions?.list({ nodeId })),
+    safeInvoke(() => api.models?.list({ nodeId })),
+  ]);
+
+  const liveHost = state.hosts.find((h) => h.id === nodeId);
+  if (
+    !liveHost ||
+    liveHost.status !== "online" ||
+    liveHost.lifecycle === "hidden"
+  ) {
+    return undefined;
+  }
+
+  const wsData = normalizeWorkspaces(wsRes?.ok ? wsRes.data : undefined);
+  if (wsRes?.ok) {
+    liveHost.projects = wsData.projects;
+    (
+      liveHost as { workspaceEntries?: readonly WorkspaceEntry[] }
+    ).workspaceEntries = buildWorkspaceEntries(
+      wsData,
+      liveHost.workspaceEntries,
+      liveHost.status === "online",
+      { hostId: nodeId, gitStatusByCwd: state.gitStatusByCwd },
+    );
+    hydration.workspacesLoaded = true;
+  } else if (!api.workspaces?.list) {
+    hydration.workspacesLoaded = true;
+  }
+
+  const nowMs = opts?.now ? opts.now() : Date.now();
+  const hasUnifiedSessions = Boolean(
+    unifiedSessRes?.ok && Array.isArray(unifiedSessRes.data?.sessions),
+  );
+  const hasLegacySessions = Boolean(
+    !useUnifiedSessions &&
+      legacySessRes?.ok &&
+      legacySessRes.data !== undefined,
+  );
+
+  let surfacedTier1Error = false;
+  if (hasUnifiedSessions || hasLegacySessions) {
+    const prevNodeSessionIds = state.sessions
+      .filter((s) => s.hostId === nodeId)
+      .map((s) => s.id);
+    const incoming = hasUnifiedSessions
+      ? normalizeHostSessionSummaries(
+          unifiedSessRes!.data!.sessions,
+          liveHost,
+          wsData,
+          state,
+          nowMs,
+          fetchStartedAtMs,
+        )
+      : normalizeSessions(legacySessRes!.data, liveHost, wsData);
+    state.sessions = mergeNodeSessions(
+      state.sessions,
+      nodeId,
+      incoming,
+      state,
+      {
+        ...opts,
+        fetchStartedAtMs,
+        allowApprovalPruning: hasUnifiedSessions,
+      },
+    );
+    propagateArchivedToDescendants(state.sessions);
+    const presentNodeSessionIds = new Set(
+      state.sessions.filter((s) => s.hostId === nodeId).map((s) => s.id),
+    );
+    const activeNodeSessionIds = new Set(
+      state.sessions
+        .filter((s) => s.hostId === nodeId && !s.archived)
+        .map((s) => s.id),
+    );
+    const removedSessionIds: string[] = [];
+    for (const prevId of prevNodeSessionIds) {
+      if (!activeNodeSessionIds.has(prevId)) {
+        delete state.pendingApprovalsBySession[prevId];
+        delete state.pendingQuestionsBySession[prevId];
+        if (state.queuedMessagesBySession) {
+          delete state.queuedMessagesBySession[prevId];
+        }
+      }
+      if (!presentNodeSessionIds.has(prevId)) {
+        removedSessionIds.push(prevId);
+        delete state.messagesBySession[prevId];
+        if (state.historyStatusBySession) {
+          delete state.historyStatusBySession[prevId];
+        }
+        if (state.commandsBySessionKey) {
+          delete state.commandsBySessionKey[prevId];
+        }
+        clearSessionErrorsOnState(state, prevId, { includeAction: true });
+      }
+    }
+    if (removedSessionIds.length > 0) {
+      opts?.onSessionsRemoved?.(nodeId, removedSessionIds);
+    }
+    const activeMcp = (state.mcpServersByNode[nodeId] ?? []).filter(
+      (m) => m.status === "connected",
+    ).length;
+    for (const s of state.sessions) {
+      if (s.hostId === nodeId) s.telemetry.mcpConnected = activeMcp;
+    }
+    hydration.sessionsLoaded = true;
+  } else {
+    const primaryRes = useUnifiedSessions ? unifiedSessRes : legacySessRes;
+    if (!primaryRes) {
+      hydration.sessionsLoaded = true;
+    } else if (shouldSurfaceError(primaryRes)) {
+      surfacedTier1Error = true;
+      recordScopedErrorOnState(state, {
+        id: `host:tier1:${nodeId}`,
+        scope: "host",
+        hostId: nodeId,
+        code: primaryRes.code,
+        rawError: primaryRes.error ?? primaryRes.code,
+        message: primaryRes?.error
+          ? formatUserError(primaryRes.error)
+          : `加载节点 ${host.name} 会话列表失败`,
+      });
+    }
+  }
+
+  const routableProviders = new Set<string>();
+  let failuresByProvider: Record<string, string> = {};
+  if (modelsRes?.ok && modelsRes.data !== undefined) {
+    const rawCatalog = modelsRes.data as Record<string, unknown>;
+    if (
+      typeof rawCatalog === "object" &&
+      rawCatalog !== null &&
+      Array.isArray(rawCatalog.routableProviders)
+    ) {
+      for (const p of rawCatalog.routableProviders) {
+        if (typeof p === "string") routableProviders.add(p);
+      }
+    }
+    const {
+      entries,
+      defaultSelection,
+      failuresByProvider: failures,
+    } = normalizeModelCatalog(modelsRes.data);
+    failuresByProvider = failures;
+    const existingExternal = buildExternalModelEntries(
+      state.externalEnginesByNode?.[nodeId] ?? [],
+      state.sessions.filter((s) => s.hostId === nodeId),
+    );
+    state.modelCatalogByNode[nodeId] = mergeNodeModelCatalog(
+      state.modelCatalogByNode[nodeId],
+      {
+        nativeEntries: entries,
+        ...(existingExternal.length > 0
+          ? { externalEntries: existingExternal }
+          : {}),
+      },
+    );
+    hydration.modelsLoaded = true;
+    if (
+      defaultSelection &&
+      entries.some((e) => e.configured) &&
+      !state.activeProvider
+    ) {
+      state.activeProvider = defaultSelection.provider;
+    } else if (!state.activeProvider && existingExternal.length > 0) {
+      state.activeProvider = existingExternal[0]?.provider;
+    }
+  } else if (!api.models?.list) {
+    hydration.modelsLoaded = true;
+  }
+
+  hydration.tier1 =
+    hydration.workspacesLoaded ||
+    hydration.sessionsLoaded ||
+    hydration.modelsLoaded
+      ? "ready"
+      : "error";
+
+  if (hydration.tier1 === "ready" && !surfacedTier1Error) {
+    clearHostErrorsOnState(state, nodeId);
+  }
+
+  return { wsData, routableProviders, failuresByProvider };
+}
+
+/**
+ * Tier 2 (Background Non-Blocking): fetches `mcp:status`, `models:listConfigurable`
+ * -> `credentials:describe`, `settings:describe`, `acp:enginesList` (`probe: false`),
+ * and deduplicated `runtime:quotas`. Never calls both `runtime:engines` and
+ * `acp:enginesList` on the same node.
+ */
+export async function hydrateNodeTier2(
+  api: ElectronDesktopApi,
+  state: DesktopSnapshot,
+  nodeId: string,
+  tier1Ctx?: Pick<HydrateTier1Result, "routableProviders" | "failuresByProvider">,
+): Promise<boolean> {
+  const host = state.hosts.find((h) => h.id === nodeId);
+  if (!host || host.status !== "online" || host.lifecycle === "hidden") {
+    return false;
+  }
+
+  const hydration = ensureHostHydration(state, nodeId);
+  if (hydration.tier2 === "idle" || hydration.tier2 === "error") {
+    hydration.tier2 = "loading";
+  }
+
+  const hasAcpEnginesList = typeof api.acp?.enginesList === "function";
+  const [mcpRes, cfgProvRes, settingsRes, acpEnginesRes, runtimeEnginesRes] =
     await Promise.all([
-      safeInvoke(() => api.workspaces?.list({ nodeId })),
-      safeInvoke(() => api.sessions?.list({ nodeId })),
       safeInvoke(() => api.mcp?.status({ nodeId })),
-      safeInvoke(() => api.acp?.sessionsList({ nodeId })),
-      safeInvoke(() => api.runtime?.engines({ nodeId })),
-      hydrateNodeModelsAndSettings(api, state, nodeId),
+      safeInvoke(() => api.models?.listConfigurable({ nodeId })),
+      safeInvoke(() => api.settings?.describe({ nodeId })),
+      hasAcpEnginesList
+        ? safeInvoke(() => api.acp?.enginesList({ nodeId, probe: false }))
+        : Promise.resolve(undefined),
+      !hasAcpEnginesList && typeof api.runtime?.engines === "function"
+        ? safeInvoke(() => api.runtime?.engines({ nodeId }))
+        : Promise.resolve(undefined),
     ]);
 
   if (
@@ -609,125 +1455,6 @@ export async function hydrateNodeData(
     state.runtimeEnginesByNode[nodeId] = [...runtimeEnginesRes.data.engines];
   }
 
-  const wsData = normalizeWorkspaces(wsRes?.ok ? wsRes.data : undefined);
-  if (wsRes?.ok) {
-    host.projects = wsData.projects;
-    (
-      host as { workspaceEntries?: readonly WorkspaceEntry[] }
-    ).workspaceEntries = buildWorkspaceEntries(
-      wsData,
-      host.workspaceEntries,
-      host.status === "online",
-      { hostId: nodeId, gitStatusByCwd: state.gitStatusByCwd },
-    );
-  }
-
-  const acpSessRaw =
-    acpSessRes?.ok &&
-    typeof acpSessRes.data === "object" &&
-    acpSessRes.data !== null
-      ? (acpSessRes.data as Record<string, unknown>).sessions
-      : undefined;
-  const acpSessions: SessionItem[] = Array.isArray(acpSessRaw)
-    ? acpSessRaw
-        .map((raw) => {
-          const normalized = normalizeAcpSessionSummary(raw, host);
-          if (normalized && typeof raw === "object" && raw !== null) {
-            const rawRec = raw as Record<string, unknown>;
-            if (Array.isArray(rawRec.availableCommands)) {
-              const cmds = normalizeAcpAvailableCommands(
-                rawRec.availableCommands,
-              );
-              if (!state.commandsBySessionKey) state.commandsBySessionKey = {};
-              const prev = state.commandsBySessionKey[normalized.id];
-              if (
-                !prev ||
-                slashCommandsSignature(prev) !== slashCommandsSignature(cmds)
-              ) {
-                state.commandsBySessionKey[normalized.id] = cmds;
-              }
-            }
-            const rawPending = Array.isArray(rawRec.pendingElicitations)
-              ? rawRec.pendingElicitations
-              : Array.isArray(rawRec.pendingQuestions)
-                ? rawRec.pendingQuestions
-                : null;
-            if (rawPending && !normalized.archived) {
-              const first =
-                rawPending.length > 0
-                  ? normalizeAcpPendingElicitation(rawPending[0], normalized.id)
-                  : null;
-              if (first) {
-                const prevQ = state.pendingQuestionsBySession[normalized.id];
-                if (JSON.stringify(prevQ ?? null) !== JSON.stringify(first)) {
-                  state.pendingQuestionsBySession[normalized.id] = first;
-                }
-              } else {
-                const prevQ = state.pendingQuestionsBySession[normalized.id];
-                if (
-                  prevQ &&
-                  (prevQ.source === "acp" ||
-                    prevQ.mode === "form" ||
-                    prevQ.mode === "url")
-                ) {
-                  delete state.pendingQuestionsBySession[normalized.id];
-                }
-              }
-            }
-          }
-          return normalized;
-        })
-        .filter((s): s is SessionItem => s !== null)
-    : state.sessions.filter((s) => s.hostId === nodeId && isAcpSessionId(s.id));
-
-  if (sessRes?.ok && sessRes.data !== undefined) {
-    const prevNodeSessionIds = state.sessions
-      .filter((s) => s.hostId === nodeId)
-      .map((s) => s.id);
-    const normalized = normalizeSessions(sessRes.data, host, wsData);
-    state.sessions = mergeNodeSessions(
-      state.sessions,
-      nodeId,
-      [...acpSessions, ...normalized],
-      state,
-      opts,
-    );
-    propagateArchivedToDescendants(state.sessions);
-    const activeNodeSessionIds = new Set(
-      state.sessions
-        .filter((s) => s.hostId === nodeId && !s.archived)
-        .map((s) => s.id),
-    );
-    for (const prevId of prevNodeSessionIds) {
-      if (!activeNodeSessionIds.has(prevId)) {
-        delete state.pendingApprovalsBySession[prevId];
-        delete state.pendingQuestionsBySession[prevId];
-        if (state.queuedMessagesBySession) {
-          delete state.queuedMessagesBySession[prevId];
-        }
-      }
-    }
-    const activeMcp = (state.mcpServersByNode[nodeId] ?? []).filter(
-      (m) => m.status === "connected",
-    ).length;
-    for (const s of state.sessions) {
-      if (s.hostId === nodeId) s.telemetry.mcpConnected = activeMcp;
-    }
-  } else if (acpSessions.length > 0) {
-    state.sessions = mergeNodeSessions(
-      state.sessions,
-      nodeId,
-      acpSessions,
-      state,
-      opts,
-    );
-    propagateArchivedToDescendants(state.sessions);
-  } else if (shouldSurfaceError(sessRes)) {
-    state.lastError = sessRes?.error
-      ? formatUserError(sessRes.error)
-      : `加载节点 ${host.name} 会话列表失败`;
-  }
-
   if (mcpRes?.ok && mcpRes.data !== undefined) {
     const servers = normalizeMcpStatus(mcpRes.data);
     state.mcpServersByNode[nodeId] = servers;
@@ -736,5 +1463,84 @@ export async function hydrateNodeData(
       if (s.hostId === nodeId) s.telemetry.mcpConnected = activeMcp;
     }
   }
-  return wsData;
+
+  const externalModelEntries = await applyAcpEnginesAndQuotas(
+    api,
+    state,
+    nodeId,
+    acpEnginesRes,
+  );
+  if (acpEnginesRes?.ok) {
+    state.modelCatalogByNode[nodeId] = mergeNodeModelCatalog(
+      state.modelCatalogByNode[nodeId],
+      { externalEntries: externalModelEntries },
+    );
+    if (!state.activeProvider && externalModelEntries.length > 0) {
+      state.activeProvider = externalModelEntries[0]?.provider;
+    }
+  }
+
+  if (settingsRes?.ok && settingsRes.data !== undefined) {
+    state.settingsByNode[nodeId] = normalizeSettingsDescribe(settingsRes.data);
+  }
+
+  if (cfgProvRes?.ok && cfgProvRes.data !== undefined) {
+    const refs = extractCredentialRefs(cfgProvRes.data, settingsRes?.data);
+    const credRes =
+      refs.length > 0
+        ? await safeInvoke(() => api.credentials?.describe({ nodeId, refs }))
+        : undefined;
+    state.providersByNode[nodeId] = normalizeConfigurableProviders(
+      cfgProvRes.data,
+      settingsRes?.data,
+      credRes?.ok ? credRes.data : undefined,
+      tier1Ctx?.routableProviders,
+      tier1Ctx?.failuresByProvider,
+    );
+  }
+
+  const liveHost = state.hosts.find((h) => h.id === nodeId);
+  if (
+    !liveHost ||
+    liveHost.status !== "online" ||
+    liveHost.lifecycle === "hidden"
+  ) {
+    hydration.tier2 = "idle";
+    return false;
+  }
+
+  const attemptedCount = [
+    mcpRes,
+    cfgProvRes,
+    settingsRes,
+    acpEnginesRes,
+    runtimeEnginesRes,
+  ].filter((r) => r !== undefined).length;
+  const succeededCount = [
+    mcpRes,
+    cfgProvRes,
+    settingsRes,
+    acpEnginesRes,
+    runtimeEnginesRes,
+  ].filter((r) => r?.ok).length;
+
+  if (attemptedCount > 0 && succeededCount === 0) {
+    hydration.tier2 = "error";
+    return false;
+  }
+
+  hydration.tier2 = "ready";
+  return true;
+}
+
+export async function hydrateNodeData(
+  api: ElectronDesktopApi,
+  state: DesktopSnapshot,
+  nodeId: string,
+  opts?: HydrateNodeOptions,
+): Promise<NormalizedWorkspaceData | undefined> {
+  const tier1 = await hydrateNodeTier1(api, state, nodeId, opts);
+  if (!tier1) return undefined;
+  await hydrateNodeTier2(api, state, nodeId, tier1);
+  return tier1.wsData;
 }

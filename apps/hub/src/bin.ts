@@ -22,6 +22,7 @@ const { server } = createHubServer({
   port,
   publicUrl,
   nodeSecret,
+  stateDir: metisHome,
   nodePinsFile: join(metisHome, 'hub-nodes.json'),
   deviceStore,
   disableAuth: authDisabled,

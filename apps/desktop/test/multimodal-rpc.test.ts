@@ -182,6 +182,7 @@ test("node-rpc-dispatch supports attachment-only chat:send/steer, chat:uploadFil
   }> = [];
 
   const fetches: string[] = [];
+  const legacyAcpFetches: string[] = [];
 
   const handle = createStubHandle(
     "local-private",
@@ -207,6 +208,12 @@ test("node-rpc-dispatch supports attachment-only chat:send/steer, chat:uploadFil
     },
     (path) => {
       fetches.push(path);
+      if (path.startsWith("/api/metis/sessions/")) {
+        throw new Error(
+          `dsh-adapter: fetchJson(${path}) failed with HTTP 404: {"ok":false,"code":"NOT_FOUND"}`,
+        );
+      }
+      legacyAcpFetches.push(path);
       return {
         ok: true,
         attachment: {
@@ -408,7 +415,7 @@ test("node-rpc-dispatch supports attachment-only chat:send/steer, chat:uploadFil
       });
     }
     assert.equal(
-      fetches[0],
+      legacyAcpFetches[0],
       "/api/metis/acp/sessions/attachment?sessionId=custom-acp-sess&attachmentId=11111111-2222-3333-4444-555555555555",
     );
 
@@ -425,9 +432,10 @@ test("node-rpc-dispatch supports attachment-only chat:send/steer, chat:uploadFil
     );
     assert.equal(acpPrefixRes.ok, true);
     assert.equal(
-      fetches[1],
+      legacyAcpFetches[1],
       "/api/metis/acp/sessions/attachment?sessionId=acp%3Aagy-1&attachmentId=11111111-2222-3333-4444-555555555555",
     );
+    assert.ok(fetches.some((p) => p.startsWith("/api/metis/sessions/attachment?")));
 
     // ACP rejects invalid attachmentId (traversal)
     const acpBadId = await adapter.call(

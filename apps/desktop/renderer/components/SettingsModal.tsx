@@ -30,6 +30,12 @@ import "../styles/settings.css";
 import { ModelSettingsTab } from "./ModelSettingsTab";
 import { SchemaForm } from "./SchemaForm";
 import { WorkspaceSettingsSection } from "./WorkspaceSettingsSection";
+import {
+  formatHostStatusFull,
+  formatHostStatusShort,
+  hostStatusDotClass,
+  isHostConnecting,
+} from "./host-status-utils";
 
 export type SettingsTab =
   "models" | "appearance" | "hosts" | "workspaces" | "identity" | "runtime";
@@ -64,8 +70,6 @@ const DENSITY_OPTIONS: Array<{ id: ReadingDensity; label: string }> = [
   { id: "standard", label: "标准" },
   { id: "detailed", label: "完整" },
 ];
-const formatHostStatusShort = (status: HostNode["status"]): string =>
-  status === "online" ? "在线" : status === "degraded" ? "异常" : "离线";
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\"'\"'")}'`;
@@ -84,8 +88,7 @@ function buildPairCommand(
   return `${prefix} --pubkey /dev/stdin <<'METIS_PUBKEY_EOF'\n${publicKeyPem.trim()}\nMETIS_PUBKEY_EOF`;
 }
 const formatHostStatus = (host: HostNode): string => {
-  if (host.status === "offline") return "离线";
-  if (host.status === "degraded") return "连接异常";
+  if (host.status !== "online") return formatHostStatusFull(host.status);
   const latency = (host as HostNode & { latencyMs?: number }).latencyMs;
   return typeof latency === "number" && Number.isFinite(latency)
     ? `在线 · ${Math.round(latency)}ms`
@@ -670,10 +673,12 @@ export function SettingsModal({
                         <div className="st-row-meta">
                           <div className="st-row-ctrl">
                             <span
-                              className={`status-dot ${host.status === "online" ? "dot-online" : host.status === "degraded" ? "dot-degraded" : "dot-offline"}`}
+                              className={`status-dot ${hostStatusDotClass(host.status)}`}
                             />
                             <span className="st-row-label">{host.name}</span>
-                            <span className={`st-pill tnum ${host.status}`}>
+                            <span
+                              className={`st-pill tnum ${isHostConnecting(host.status) ? "connecting" : host.status}`}
+                            >
                               {formatHostStatus(host)}
                             </span>
                           </div>

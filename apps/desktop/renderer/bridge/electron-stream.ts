@@ -53,6 +53,11 @@ import {
 } from "./snapshot-utils";
 import { mapDshPermissionPreset } from "./permission-modes";
 import {
+  clearHostErrorsOnState,
+  clearSessionErrorsOnState,
+  recordScopedErrorOnState,
+} from "./scoped-error-store";
+import {
   hasArchivedAncestor,
   propagateArchivedToDescendants,
 } from "./session-tree";
@@ -68,6 +73,7 @@ import {
 } from "./slash-commands";
 import type {
   DesktopSnapshot,
+  HostStatus,
   MessageItem,
   PermissionMode,
   QueuedMessageItem,
@@ -388,9 +394,28 @@ export interface StreamGuardHooks {
     sessionId?: string,
   ) => void;
   readonly onSessionRemoved?: (sessionId: string, nodeId?: string) => void;
+  readonly onSessionSnapshot?: (sessionId: string) => void;
+  readonly onBeforeSessionSnapshotApply?: (
+    sessionId: string,
+    nodeId: string | undefined,
+    incomingMessages: readonly MessageItem[],
+    incomingAsOfSeq: number | undefined,
+  ) => boolean;
+  readonly onSessionSettled?: (
+    sessionId: string,
+    nodeId: string | undefined,
+    reason: "snapshot" | "turn_end" | "status_idle",
+    asOfSeq?: number,
+  ) => void;
+  readonly onSessionRunning?: (
+    sessionId: string,
+    nodeId: string | undefined,
+  ) => void;
+  readonly onHostStatusChange?: (nodeId: string, status: HostStatus) => void;
   readonly onActiveSessionTransition?: (
     result: ReconcileActiveSessionResult,
   ) => void;
+  readonly onMessagesMutated?: (sessionId: string) => void;
 }
 
 export interface StreamHooks extends StreamGuardHooks {
@@ -1057,6 +1082,7 @@ function rollupSubagentTurnChange(
   state: DesktopSnapshot,
   child: SessionItem,
   childSeq: number,
+  hooks?: StreamGuardHooks,
 ): boolean {
   if (child.origin !== "subagent" || !child.parentSessionId) return false;
   const childLabel = child.subagentLabel || child.title || undefined;
@@ -1126,6 +1152,7 @@ function rollupSubagentTurnChange(
           targetEntry.seq,
           targetEntry.turn,
         );
+        hooks?.onMessagesMutated?.(parent.id);
       } else {
         list.sort((a, b) => a.turn - b.turn);
         const targetEntry = list[list.length - 1]!;
@@ -1156,12 +1183,19 @@ function applySessionSnapshot(
   sessionId: string,
   rawPayload: Rec,
   hooks?: StreamGuardHooks,
+  nodeId?: string,
 ): void {
   const payload = isRec(rawPayload.snapshot) ? rawPayload.snapshot : rawPayload;
   const session = state.sessions.find((s) => s.id === sessionId);
+  const resolvedNodeId = nodeId ?? session?.hostId;
   const aborting = isSessionAborting(hooks, sessionId);
   const rawHistory =
     payload.records ?? payload.messages ?? payload.events ?? payload;
+  const incomingAsOfSeq =
+    num(payload.asOfSeq) ??
+    num(payload.lastSeq) ??
+    num(rawPayload.asOfSeq) ??
+    num(rawPayload.lastSeq);
   const snapshotRunning =
     typeof payload.running === "boolean"
       ? payload.running && !aborting
@@ -1197,12 +1231,32 @@ function applySessionSnapshot(
   } else {
     getTurnStarts(state).delete(sessionId);
   }
-  if (msgs.length > 0 || !state.messagesBySession[sessionId]) {
+  const cacheInvalidated =
+    hooks?.onBeforeSessionSnapshotApply?.(
+      sessionId,
+      resolvedNodeId,
+      msgs,
+      incomingAsOfSeq,
+    ) === true;
+  if (cacheInvalidated) {
+    state.messagesBySession[sessionId] = msgs;
+    hooks?.onMessagesMutated?.(sessionId);
+  } else if (msgs.length > 0 || !state.messagesBySession[sessionId]) {
     const merged = mergeSnapshotMessages(state.messagesBySession[sessionId], msgs);
     preserveSnapshotRenderKeys(state.messagesBySession[sessionId], merged);
     state.messagesBySession[sessionId] = merged;
+    hooks?.onMessagesMutated?.(sessionId);
   }
   if (session) {
+    const maxMsgSeq = (state.messagesBySession[sessionId] ?? []).reduce(
+      (max, m) => (m.seq > max && !m.streaming ? m.seq : max),
+      0,
+    );
+    const nextAsOfSeq =
+      incomingAsOfSeq ?? (maxMsgSeq > 0 ? maxMsgSeq : undefined);
+    if (nextAsOfSeq !== undefined) {
+      (session as { asOfSeq?: number }).asOfSeq = nextAsOfSeq;
+    }
     const rawList = Array.isArray(rawHistory)
       ? rawHistory
       : isRec(rawHistory)
@@ -1264,8 +1318,13 @@ function applySessionSnapshot(
     if (modelSel.model) session.model = modelSel.model;
     if (modelSel.effort) session.effort = modelSel.effort;
   }
-  if (state.sessionErrorsBySession?.[sessionId]) {
-    delete state.sessionErrorsBySession[sessionId];
+  clearSessionErrorsOnState(state, sessionId);
+  if (!state.historyStatusBySession) state.historyStatusBySession = {};
+  state.historyStatusBySession[sessionId] = "ready";
+  hooks?.onSessionSnapshot?.(sessionId);
+  hooks?.onSessionSettled?.(sessionId, resolvedNodeId, "snapshot", incomingAsOfSeq);
+  if (snapshotRunning) {
+    hooks?.onSessionRunning?.(sessionId, resolvedNodeId);
   }
   const queued = extractQueuedMessagesFromProjections(
     payload.projections ?? payload,
@@ -1283,15 +1342,23 @@ function applySessionSnapshot(
         sessionId,
         payload.pendingApproval,
       );
-      if (ap) state.pendingApprovalsBySession[ap.sessionId] = ap;
+      if (ap) {
+        ap.receivedAtMs = Date.now();
+        state.pendingApprovalsBySession[ap.sessionId] = ap;
+      }
     } else if (!payload.pendingApproval) {
       delete state.pendingApprovalsBySession[sessionId];
     }
+  } else if (payload.running === false) {
+    delete state.pendingApprovalsBySession[sessionId];
   }
   if ("pendingQuestion" in payload) {
     if (payload.pendingQuestion && !aborting) {
       const q = normalizeQuestionPayload(sessionId, payload.pendingQuestion);
-      if (q) state.pendingQuestionsBySession[q.sessionId] = q;
+      if (q) {
+        q.receivedAtMs = Date.now();
+        state.pendingQuestionsBySession[q.sessionId] = q;
+      }
     } else if (!payload.pendingQuestion) {
       delete state.pendingQuestionsBySession[sessionId];
     }
@@ -1513,6 +1580,7 @@ export function applySessionEvent(
     };
     const applied = upsertCommandReceiptMessage(list, nextMsg);
     state.messagesBySession[sessionId] = list;
+    if (applied) hooks?.onMessagesMutated?.(sessionId);
     return applied;
   }
   if (kind === "session/title") {
@@ -1533,7 +1601,7 @@ export function applySessionEvent(
         upsertParentOwnTurnChange(state, session, evSeq, turn);
         bumpDiffRevision(state, session.hostId, session.cwd);
         if (session.origin === "subagent" && session.parentSessionId) {
-          rollupSubagentTurnChange(state, session, evSeq);
+          rollupSubagentTurnChange(state, session, evSeq, hooks);
         }
       }
       stampTurnChangesOnAssistant(
@@ -1541,6 +1609,7 @@ export function applySessionEvent(
         evSeq,
         turn,
       );
+      hooks?.onMessagesMutated?.(sessionId);
       triggerGitRefresh(state, session, "workspace/changes", hooks, sessionId);
       return true;
     }
@@ -1561,15 +1630,27 @@ export function applySessionEvent(
     }
     if (subType === "end") {
       markStepEnded(state, sessionId);
+      hooks?.onMessagesMutated?.(sessionId);
       const err = extractTurnEndError({ type: "turn/end", data: sub });
       if (err) {
-        state.lastError = err;
+        recordScopedErrorOnState(state, {
+          scope: "session",
+          hostId: session?.hostId,
+          sessionId,
+          message: err,
+          rawError: sub,
+        });
         appendErrorNotice(state, sessionId, err, batchSeq);
       }
       return true;
     }
     if (aborting) return false;
-    return applyStreamChunk(state, sessionId, sub, batchSeq, eventTimestamp);
+    const hit = applyStreamChunk(state, sessionId, sub, batchSeq, eventTimestamp);
+    if (hit) {
+      hooks?.onMessagesMutated?.(sessionId);
+      clearSessionErrorsOnState(state, sessionId, { includeAction: true });
+    }
+    return hit;
   }
   if (
     kind === "text-delta" ||
@@ -1578,13 +1659,18 @@ export function applySessionEvent(
     kind === "chunk"
   ) {
     if (aborting) return false;
-    return applyStreamChunk(
+    const hit = applyStreamChunk(
       state,
       sessionId,
       payload,
       batchSeq,
       eventTimestamp,
     );
+    if (hit) {
+      hooks?.onMessagesMutated?.(sessionId);
+      clearSessionErrorsOnState(state, sessionId, { includeAction: true });
+    }
+    return hit;
   }
   if (kind === "model/selection" || kind === "request/header") {
     if (!session) return false;
@@ -1626,6 +1712,9 @@ export function applySessionEvent(
       : false;
   if (kind === "turn/start") {
     hooks?.abortingSessions?.delete(sessionId);
+    const cleared = clearSessionErrorsOnState(state, sessionId, {
+      includeAction: true,
+    });
     getTurnStarts(state).set(sessionId, num(payload.time) ?? Date.now());
     getParentTurnPending(state).add(sessionId);
     getSyntheticTurnActive(state).delete(sessionId);
@@ -1640,15 +1729,17 @@ export function applySessionEvent(
     triggerGitRefresh(state, session, "turn/start", hooks, sessionId);
     if (session && !session.archived) {
       session.status = "running";
+      hooks?.onSessionRunning?.(sessionId, session.hostId);
       return true;
     }
-    return false;
+    return cleared;
   }
   if (kind === "running") {
     if (aborting) return false;
     getTurnStarts(state).set(sessionId, num(payload.time) ?? Date.now());
     if (session && !session.archived) {
       session.status = "running";
+      hooks?.onSessionRunning?.(sessionId, session.hostId);
       return true;
     }
     return false;
@@ -1656,8 +1747,15 @@ export function applySessionEvent(
   if (kind === "turn/end" || kind === "completed" || kind === "finish") {
     hooks?.abortingSessions?.delete(sessionId);
     hooks?.optimisticRunningUntil?.delete(sessionId);
+    if (state.pendingApprovalsBySession) {
+      delete state.pendingApprovalsBySession[sessionId];
+    }
+    if (state.pendingQuestionsBySession) {
+      delete state.pendingQuestionsBySession[sessionId];
+    }
     recordTurnElapsed(state, sessionId, payload.time);
     finishStreaming(state, sessionId);
+    hooks?.onMessagesMutated?.(sessionId);
     if (
       session &&
       !session.archived &&
@@ -1673,10 +1771,19 @@ export function applySessionEvent(
     bumpDiffRevision(state, session?.hostId, session?.cwd);
     const err = extractTurnEndError(payload);
     if (err) {
-      state.lastError = err;
+      recordScopedErrorOnState(state, {
+        scope: "session",
+        hostId: session?.hostId,
+        sessionId,
+        message: err,
+        rawError: payload,
+      });
       appendErrorNotice(state, sessionId, err, batchSeq);
+    } else {
+      clearSessionErrorsOnState(state, sessionId, { includeAction: true });
     }
     triggerGitRefresh(state, session, "turn/end", hooks, sessionId);
+    hooks?.onSessionSettled?.(sessionId, session?.hostId, "turn_end");
     return true;
   }
   if (kind === "tool/result" || kind === "tool_result") {
@@ -1705,6 +1812,7 @@ export function applySessionEvent(
       payload,
       timingOpts,
     );
+    if (applied) hooks?.onMessagesMutated?.(sessionId);
     const toolName = resolveToolResultName(state, sessionId, payload, callId);
     let diffBumped = false;
     if (toolName && FILE_MODIFYING_TOOL_NAME_RE.test(toolName)) {
@@ -1746,6 +1854,7 @@ export function applySessionEvent(
       ...msg,
       timestamp: msg.timestamp || nowClock(),
     });
+    hooks?.onMessagesMutated?.(sessionId);
     if (msg.role === "user") {
       pruneMatchedQueuedMessage(state, sessionId, msg);
     }
@@ -1754,6 +1863,7 @@ export function applySessionEvent(
   const stamped = Boolean(
     usage && stampReasoningTokens(state, sessionId, usage),
   );
+  if (stamped) hooks?.onMessagesMutated?.(sessionId);
   return usageChanged || stamped;
 }
 
@@ -1788,7 +1898,8 @@ export function applyElectronStreamBatch(
         host = raw ? state.hosts.find((h) => h.id === ev.nodeId) : undefined;
       if (host && raw) {
         const nextStatus = mapHostStatus(raw),
-          becameOnline = host.status !== "online" && nextStatus === "online";
+          prevStatus = host.status,
+          becameOnline = prevStatus !== "online" && nextStatus === "online";
         host.status = nextStatus;
         if (nextStatus !== "online" && host.workspaceEntries) {
           (
@@ -1798,6 +1909,12 @@ export function applyElectronStreamBatch(
           );
         }
         changed = true;
+        if (nextStatus === "online") {
+          clearHostErrorsOnState(state, ev.nodeId);
+        }
+        if (prevStatus !== nextStatus) {
+          hooks.onHostStatusChange?.(ev.nodeId, nextStatus);
+        }
         if (becameOnline && host.lifecycle !== "hidden")
           hooks.onHydrateNode(ev.nodeId);
       }
@@ -1864,12 +1981,14 @@ export function applyElectronStreamBatch(
             existingSession.agentAvailable = false;
             existingSession.telemetry.backgroundJobs = 0;
             finishStreaming(state, removedSid);
+            hooks.onMessagesMutated?.(removedSid);
             hooks.abortingSessions?.delete(removedSid);
             hooks.optimisticRunningUntil?.delete(removedSid);
             changed = true;
             if (ev.nodeId) hooks.onHydrateNode(ev.nodeId);
             continue;
           }
+          const removedHostId = ev.nodeId ?? existingSession?.hostId;
           const prevSessions = [...state.sessions];
           const prevLen = state.sessions.length;
           state.sessions = state.sessions.filter((s) => s.id !== removedSid);
@@ -1878,10 +1997,14 @@ export function applyElectronStreamBatch(
           }
           if (state.messagesBySession?.[removedSid]) {
             delete state.messagesBySession[removedSid];
+            hooks.onMessagesMutated?.(removedSid);
             changed = true;
           }
-          if (state.sessionErrorsBySession?.[removedSid]) {
-            delete state.sessionErrorsBySession[removedSid];
+          if (clearSessionErrorsOnState(state, removedSid, { includeAction: true })) {
+            changed = true;
+          }
+          if (state.historyStatusBySession?.[removedSid]) {
+            delete state.historyStatusBySession[removedSid];
             changed = true;
           }
           if (state.pendingApprovalsBySession?.[removedSid]) {
@@ -1906,7 +2029,7 @@ export function applyElectronStreamBatch(
           }
           hooks.abortingSessions?.delete(removedSid);
           hooks.optimisticRunningUntil?.delete(removedSid);
-          hooks.onSessionRemoved?.(removedSid, ev.nodeId);
+          hooks.onSessionRemoved?.(removedSid, removedHostId);
           const transition = reconcileActiveSession(state, {
             affectedSessionIds: new Set([removedSid]),
             prevSessions,
@@ -1935,16 +2058,35 @@ export function applyElectronStreamBatch(
     if (ev.type === "conversation.error" || ev.type === "session.error") {
       const errMsg = extractSessionError(ev.payload);
       if (sid) {
+        const errSession = state.sessions.find((s) => s.id === sid);
         hooks.abortingSessions?.delete(sid);
         hooks.optimisticRunningUntil?.delete(sid);
         finishStreaming(state, sid);
-        if (!state.sessionErrorsBySession) state.sessionErrorsBySession = {};
-        state.sessionErrorsBySession[sid] = errMsg;
+        hooks.onMessagesMutated?.(sid);
+        recordScopedErrorOnState(state, {
+          scope: "session",
+          hostId: ev.nodeId ?? errSession?.hostId,
+          sessionId: sid,
+          message: errMsg,
+          rawError: ev.payload,
+        });
+        if (
+          !(state.messagesBySession[sid] && state.messagesBySession[sid]!.length > 0)
+        ) {
+          if (!state.historyStatusBySession) state.historyStatusBySession = {};
+          state.historyStatusBySession[sid] = "error";
+        }
         if (!(p && p.source === "session.follow")) {
           appendErrorNotice(state, sid, errMsg, batch.seq);
         }
+      } else {
+        recordScopedErrorOnState(state, {
+          scope: "global",
+          hostId: ev.nodeId,
+          message: errMsg,
+          rawError: ev.payload,
+        });
       }
-      state.lastError = errMsg;
       changed = true;
       continue;
     }
@@ -1956,7 +2098,7 @@ export function applyElectronStreamBatch(
         "";
     const aborting = isSessionAborting(hooks, sid);
     if (ev.type === "session.snapshot" && p) {
-      applySessionSnapshot(state, sid, p, hooks);
+      applySessionSnapshot(state, sid, p, hooks, ev.nodeId);
       changed = true;
     } else if (ev.type === "session.projections" && p) {
       if (
@@ -2059,12 +2201,14 @@ export function applyElectronStreamBatch(
           session.status !== "question"
         ) {
           finishStreaming(state, sid);
+          hooks.onMessagesMutated?.(sid);
           if (wasRunning && !aborting) {
             const doneTs =
               ev.timestamp ?? (hooks.now ? hooks.now() : Date.now());
             markTurnCompletedUnread(state, session, doneTs);
             bumpDiffRevision(state, session.hostId, session.cwd);
           }
+          hooks.onSessionSettled?.(sid, ev.nodeId ?? session.hostId, "status_idle");
           changed = true;
         }
       } else if (
@@ -2074,13 +2218,21 @@ export function applyElectronStreamBatch(
         session.status !== "question"
       ) {
         session.status = "running";
+        hooks.onSessionRunning?.(sid, ev.nodeId ?? session.hostId);
         changed = true;
       }
     } else if (ev.type === "assistant.stepEnd") {
       markStepEnded(state, sid);
+      hooks.onMessagesMutated?.(sid);
       const err = p ? extractTurnEndError({ type: "turn/end", data: p }) : null;
       if (err) {
-        state.lastError = err;
+        recordScopedErrorOnState(state, {
+          scope: "session",
+          hostId: ev.nodeId ?? session?.hostId,
+          sessionId: sid,
+          message: err,
+          rawError: p,
+        });
         appendErrorNotice(state, sid, err, batch.seq);
       }
       changed = true;
@@ -2107,8 +2259,12 @@ export function applyElectronStreamBatch(
       if (
         !aborting &&
         applyStreamChunk(state, sid, ev.payload, batch.seq, ev.timestamp)
-      )
+      ) {
+        hooks.onMessagesMutated?.(sid);
+        clearSessionErrorsOnState(state, sid, { includeAction: true });
+        hooks.onSessionRunning?.(sid, ev.nodeId ?? session?.hostId);
         changed = true;
+      }
     } else if (ev.type === "conversation.message" && p) {
       if (
         applySessionEvent(
@@ -2128,8 +2284,15 @@ export function applyElectronStreamBatch(
     ) {
       hooks.abortingSessions?.delete(sid);
       hooks.optimisticRunningUntil?.delete(sid);
+      if (state.pendingApprovalsBySession) {
+        delete state.pendingApprovalsBySession[sid];
+      }
+      if (state.pendingQuestionsBySession) {
+        delete state.pendingQuestionsBySession[sid];
+      }
       recordTurnElapsed(state, sid, p?.time);
       finishStreaming(state, sid);
+      hooks.onMessagesMutated?.(sid);
       if (
         session &&
         !session.archived &&
@@ -2145,15 +2308,25 @@ export function applyElectronStreamBatch(
       bumpDiffRevision(state, session?.hostId, session?.cwd);
       const err = p ? extractTurnEndError({ type: "turn/end", data: p }) : null;
       if (err) {
-        state.lastError = err;
+        recordScopedErrorOnState(state, {
+          scope: "session",
+          hostId: ev.nodeId ?? session?.hostId,
+          sessionId: sid,
+          message: err,
+          rawError: p,
+        });
         appendErrorNotice(state, sid, err, batch.seq);
+      } else {
+        clearSessionErrorsOnState(state, sid, { includeAction: true });
       }
       triggerGitRefresh(state, session, "turn/end", hooks, sid);
+      hooks.onSessionSettled?.(sid, ev.nodeId ?? session?.hostId, "turn_end");
       changed = true;
     } else if (ev.type === "approval.requested") {
       if (!aborting) {
         const ap = normalizeApprovalPayload(hostName, sid, ev.payload);
         if (ap) {
+          ap.receivedAtMs = hooks.now ? hooks.now() : Date.now();
           if (!state.pendingApprovalsBySession)
             state.pendingApprovalsBySession = {};
           state.pendingApprovalsBySession[ap.sessionId] = ap;
@@ -2186,6 +2359,7 @@ export function applyElectronStreamBatch(
       if (!aborting) {
         const q = normalizeQuestionPayload(sid, ev.payload);
         if (q) {
+          q.receivedAtMs = hooks.now ? hooks.now() : Date.now();
           if (!state.pendingQuestionsBySession)
             state.pendingQuestionsBySession = {};
           state.pendingQuestionsBySession[q.sessionId] = q;

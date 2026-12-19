@@ -6,6 +6,7 @@ import {
   DSH_WEB_UI_DISABLED_ROW_IDS,
   MetisNodeConnectionPool,
   normalizeNodeBaseUrl,
+  resolveNodeRequestTimeoutMs,
   type NodeConnectionState,
   type NodeWebSocketInit,
 } from '../dist/index.js'
@@ -276,6 +277,158 @@ test('MetisNodeHandle preserves structured HTTP error payloads up to 2048 chars 
         assert.equal(suffix.length, 2048)
         return true
       },
+    )
+  } finally {
+    await pool.dispose()
+  }
+})
+
+test('MetisNodeHandle and rpcFetch coalesce single-flight 401/403 auth refresh and retry once', async () => {
+  const pool = new MetisNodeConnectionPool()
+  let currentCookie = 'dsh_sid=expired-cookie'
+  let refreshCount = 0
+  let releaseRefresh!: (cookie: string) => void
+  const seenCookies: Array<{ url: string; cookie: string | null }> = []
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    const cookie = new Headers(init?.headers).get('cookie')
+    seenCookies.push({ url, cookie })
+    if (url.includes('/domain-403')) {
+      return new Response(JSON.stringify({ ok: false, code: 'PERMISSION_DENIED', error: 'no read access' }), {
+        status: 403,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (cookie === 'dsh_sid=expired-cookie') {
+      if (url.includes('/auth-403')) {
+        return new Response('forbidden', { status: 403 })
+      }
+      return new Response('unauthorized', { status: 401 })
+    }
+    return new Response(JSON.stringify({ ok: true, cookie }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+
+  const handle = await pool.connectNode({
+    nodeId: 'node-auth-refresh',
+    baseUrl: 'https://hub.example.com/nodes/node-auth-refresh',
+    getCookieHeader: () => currentCookie,
+    refreshCookie: () => {
+      refreshCount += 1
+      return new Promise<string>((resolve) => {
+        releaseRefresh = (next) => {
+          currentCookie = next
+          resolve(next)
+        }
+      })
+    },
+    fetchImpl: mockFetch,
+    webSocketImpl: MockWebSocket,
+    sleep: async () => {},
+  })
+
+  try {
+    // Launch 2 concurrent requests that both hit 401/403 auth rejection -> coalesced into 1 refreshCookie()
+    const p1 = handle.fetchJson<{ ok: boolean; cookie: string }>('/api/metis/sessions')
+    const p2 = handle.fetchJson<{ ok: boolean; cookie: string }>('/api/metis/auth-403')
+    await waitFor(() => refreshCount === 1 && releaseRefresh !== undefined)
+    releaseRefresh('dsh_sid=fresh-cookie')
+
+    const [r1, r2] = await Promise.all([p1, p2])
+    assert.equal(refreshCount, 1)
+    assert.equal(r1.cookie, 'dsh_sid=fresh-cookie')
+    assert.equal(r2.cookie, 'dsh_sid=fresh-cookie')
+
+    // Structured domain 403 (PERMISSION_DENIED) must NOT trigger a cookie refresh
+    await assert.rejects(() => handle.fetchJson('/api/metis/domain-403'), /HTTP 403/u)
+    assert.equal(refreshCount, 1)
+  } finally {
+    await pool.dispose()
+  }
+})
+
+test('MetisNodeHandle retries idempotent GET on 502/503/network error, skips retry on waitMs long-poll, and extends timeout for waitMs', async () => {
+  assert.equal(
+    resolveNodeRequestTimeoutMs(new URL('http://127.0.0.1:4310/api/metis/sessions'), 30_000),
+    30_000,
+  )
+  assert.equal(
+    resolveNodeRequestTimeoutMs(new URL('http://127.0.0.1:4310/api/metis/events?waitMs=25000'), 30_000),
+    40_000,
+  )
+
+  const pool = new MetisNodeConnectionPool()
+  const sleeps: number[] = []
+  let getAttempts = 0
+  let longPollAttempts = 0
+  let postAttempts = 0
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    if (url.includes('/flaky-get')) {
+      getAttempts += 1
+      if (getAttempts === 1) return new Response('bad gateway', { status: 502 })
+      if (getAttempts === 2) {
+        const err = new TypeError('fetch failed')
+        ;(err as { cause?: unknown }).cause = Object.assign(new Error('reset'), { code: 'ECONNRESET' })
+        throw err
+      }
+      return new Response(JSON.stringify({ ok: true, attempts: getAttempts }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (url.includes('waitMs=')) {
+      longPollAttempts += 1
+      return new Response('gateway timeout', { status: 504 })
+    }
+    if (url.includes('/non-idempotent') && init?.method === 'POST') {
+      postAttempts += 1
+      return new Response('unavailable', { status: 503 })
+    }
+    if (url.includes('/hang')) {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(init.signal?.reason ?? new Error('aborted'))
+        }, { once: true })
+      })
+    }
+    return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+
+  const handle = await pool.connectNode({
+    nodeId: 'node-retry',
+    baseUrl: 'http://127.0.0.1:4310',
+    getCookieHeader: () => 'dsh_sid=ok',
+    fetchImpl: mockFetch,
+    webSocketImpl: MockWebSocket,
+    requestTimeoutMs: 25,
+    maxGetRetries: 2,
+    retryDelaysMs: [200, 600],
+    random: () => 0.5, // factor 1.0 -> exact 200, 600
+    sleep: async (ms) => { sleeps.push(ms) },
+  })
+
+  try {
+    const res = await handle.fetchJson<{ ok: boolean; attempts: number }>('/api/flaky-get')
+    assert.deepEqual(res, { ok: true, attempts: 3 })
+    assert.deepEqual(sleeps, [200, 600])
+
+    // Long-poll (waitMs > 0) must NOT retry
+    await assert.rejects(() => handle.fetchJson('/api/events?waitMs=20000'), /HTTP 504/u)
+    assert.equal(longPollAttempts, 1)
+
+    // POST must NOT retry on 503
+    await assert.rejects(() => handle.fetchJson('/api/non-idempotent', { method: 'POST' }), /HTTP 503/u)
+    assert.equal(postAttempts, 1)
+
+    // Bounded timeout aborts hanging fetch
+    await assert.rejects(
+      () => handle.fetchJson('/api/hang', { method: 'POST' }),
+      (err: unknown) => err instanceof Error && err.name === 'TimeoutError',
     )
   } finally {
     await pool.dispose()

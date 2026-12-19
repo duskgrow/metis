@@ -24,7 +24,9 @@ import {
   bootstrapServerDefaultWorkspace,
   buildApiOnlyPatchContent,
   ensureMetisServerProfile,
+  finalizeServerReadiness,
   resolveServerProfileBundles,
+  startBackgroundShellPathHydration,
   unlinkMetisProfileLinks,
 } from "../dist/launcher.js";
 
@@ -369,4 +371,89 @@ test("bootstrapServerDefaultWorkspace initializes empty registry to <METIS_HOME>
   });
   assert.equal(failed, undefined);
   assert.ok(errWarns.some((line) => line.includes("disk full")));
+});
+
+test("startBackgroundShellPathHydration does not block startup on slow shells and merges safely when resolved", async () => {
+  let resolveSlow!: (value: string | undefined) => void;
+  const slowEnv: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin" };
+
+  const slow = startBackgroundShellPathHydration({
+    platform: "linux",
+    env: slowEnv,
+    resolveShellPath: () =>
+      new Promise<string | undefined>((resolvePromise) => {
+        resolveSlow = resolvePromise;
+      }),
+  });
+
+  const startMs = Date.now();
+  const completedInGrace = await slow.waitWithGrace(25);
+  const elapsedMs = Date.now() - startMs;
+  assert.equal(completedInGrace, false);
+  assert.ok(elapsedMs < 300, `expected bounded grace wait, took ${elapsedMs}ms`);
+  assert.equal(slowEnv.PATH, "/usr/bin:/bin");
+
+  // Simulate another startup step appending to PATH before the slow shell finishes
+  slowEnv.PATH = "/custom/runtime/bin:/usr/bin:/bin";
+  resolveSlow("/home/user/.nvm/bin:/usr/bin");
+  await slow.settled;
+  assert.equal(
+    slowEnv.PATH,
+    "/home/user/.nvm/bin:/usr/bin:/custom/runtime/bin:/bin",
+  );
+
+  // Fast shell resolves within grace window
+  const fastEnv: NodeJS.ProcessEnv = { PATH: "/usr/bin" };
+  const fast = startBackgroundShellPathHydration({
+    platform: "linux",
+    env: fastEnv,
+    resolveShellPath: async () => "/opt/homebrew/bin:/usr/bin",
+  });
+  assert.equal(await fast.waitWithGrace(200), true);
+  assert.equal(fastEnv.PATH, "/opt/homebrew/bin:/usr/bin");
+});
+
+test("finalizeServerReadiness emits [metis-server] listening: strictly after presence and default workspace bootstrap", async () => {
+  const order: string[] = [];
+  const logs: string[] = [];
+  const warns: string[] = [];
+
+  const result = await finalizeServerReadiness({
+    metisHome: resolve("/tmp/metis-readiness-order"),
+    ctx: {
+      webServer: { getOrigin: () => "http://127.0.0.1:4899" },
+    },
+    nodeId: "test-node",
+    presence: {
+      kind: "private",
+      ownerDeviceId: "dev-1",
+      hubUrl: null,
+    },
+    logger: {
+      log: (line) => {
+        logs.push(line);
+        if (line.startsWith("[metis-server] listening:")) {
+          order.push("listening");
+        }
+      },
+      warn: (line) => warns.push(line),
+    },
+    ensurePresence: async () => {
+      await Promise.resolve();
+      order.push("presence");
+      return true;
+    },
+    bootstrapWorkspace: async () => {
+      await Promise.resolve();
+      order.push("workspace");
+      return undefined;
+    },
+    resolveOrigin: async () => "http://127.0.0.1:4899",
+  });
+
+  assert.equal(result.presenceWritten, true);
+  assert.equal(result.originUrl, "http://127.0.0.1:4899");
+  assert.deepEqual(order, ["presence", "workspace", "listening"]);
+  assert.deepEqual(warns, []);
+  assert.ok(logs.includes("[metis-server] listening: http://127.0.0.1:4899"));
 });

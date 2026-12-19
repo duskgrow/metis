@@ -527,6 +527,7 @@ describe('Milestone 2 Layer 2: session/options, plan, elicitation, and generic c
       await service.dispose()
       const reloaded = new MetisAcpService({ configFile })
       try {
+        await reloaded.ensurePersistedSessionsLoaded()
         const restored = reloaded.getSessionSummary(created.sessionId)
         assert.equal(restored?.plan?.planId, 'plan-1')
         assert.equal(restored?.plan?.entries.length, 2)

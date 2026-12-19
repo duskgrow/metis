@@ -19,8 +19,22 @@ export interface TunnelKeepaliveSocket {
   ping(): void
   terminate(): void
   on(event: 'pong', listener: () => void): unknown
+  on(event: 'message', listener: () => void): unknown
   off(event: 'pong', listener: () => void): unknown
+  off(event: 'message', listener: () => void): unknown
   addEventListener(type: 'close', listener: () => void, options?: { once?: boolean }): unknown
+}
+
+/** Minimal writable socket/stream handle for `waitForDrain`. */
+export interface DrainableSocket {
+  readonly destroyed?: boolean
+  readonly writableEnded?: boolean
+  on(event: 'drain', listener: () => void): unknown
+  on(event: 'close', listener: () => void): unknown
+  on(event: 'error', listener: (error: Error) => void): unknown
+  off(event: 'drain', listener: () => void): unknown
+  off(event: 'close', listener: () => void): unknown
+  off(event: 'error', listener: (error: Error) => void): unknown
 }
 
 type YamuxFactory = ReturnType<ReturnType<typeof yamux>>
@@ -106,17 +120,19 @@ class MessageStreamCloseEvent extends Event {
   }
 }
 
+export type DuplexMessageStreamStatus = 'open' | 'closing' | 'closed' | 'aborted'
+
 /**
  * Adapts a `{ source, sink }` byte duplex to the MessageStream surface
  * `@libp2p/yamux` v8 consumes (event-driven `message`/`drain`/`close`
- * plus `send`/`abort`/`direction`). This is plumbing, not framing.
+ * plus `send`/`abort`/`close`/`direction`). This is plumbing, not framing.
  */
-class DuplexMessageStream extends EventTarget {
+export class DuplexMessageStream extends EventTarget {
   readonly direction: 'inbound' | 'outbound'
   readonly log = createNoopLogger()
-  readonly status = 'open'
-  readonly timeline = { open: Date.now() }
-  readonly readableEnded = false
+  status: DuplexMessageStreamStatus = 'open'
+  readonly timeline: { open: number; close?: number } = { open: Date.now() }
+  readableEnded = false
   readonly inactivityTimeout = 120_000
   readonly maxReadBufferLength = 4 * 1024 * 1024
   writableNeedsDrain = false
@@ -141,13 +157,13 @@ class DuplexMessageStream extends EventTarget {
         }
       },
       cancel: () => {
-        this.closed = true
+        this.finish(undefined, 'closed')
       },
     })
     void duplex
       .sink(this.outStream)
       .catch((error: unknown) => {
-        this.finish(error instanceof Error ? error : new Error(String(error)))
+        this.finish(error instanceof Error ? error : new Error(String(error)), 'aborted')
       })
     void this.pump(duplex.source)
   }
@@ -158,9 +174,11 @@ class DuplexMessageStream extends EventTarget {
         if (this.closed) return
         this.dispatchEvent(new MessageStreamDataEvent(chunk))
       }
-      this.finish()
+      this.readableEnded = true
+      this.finish(undefined, 'closed')
     } catch (error) {
-      this.finish(error instanceof Error ? error : new Error(String(error)))
+      this.readableEnded = true
+      this.finish(error instanceof Error ? error : new Error(String(error)), 'aborted')
     }
   }
 
@@ -175,25 +193,44 @@ class DuplexMessageStream extends EventTarget {
     return ok
   }
 
-  abort(error: Error): void {
-    this.finish(error)
-    try {
-      this.controller!.error(error)
-    } catch {
-      // Stream already finalized.
-    }
+  async close(): Promise<void> {
+    if (this.closed) return
+    this.status = 'closing'
+    this.finish(undefined, 'closed')
   }
 
-  private finish(error?: Error): void {
+  abort(error: Error): void {
+    this.finish(error, 'aborted', true)
+  }
+
+  private finish(
+    error?: Error,
+    nextStatus: 'closed' | 'aborted' = error ? 'aborted' : 'closed',
+    errorController = false,
+  ): void {
     if (this.closed) return
     this.closed = true
+    this.status = nextStatus
+    this.readableEnded = true
+    this.writableNeedsDrain = false
+    this.drainPending = false
+    this.timeline.close = Date.now()
     try {
-      this.controller!.close()
+      if (errorController && error) {
+        this.controller!.error(error)
+      } else {
+        this.controller!.close()
+      }
     } catch {
       // Stream already finalized.
     }
     this.dispatchEvent(new MessageStreamCloseEvent(error))
   }
+}
+
+export interface CreateTunnelMuxerOptions {
+  /** Invoked once when either the yamux muxer or underlying message stream closes/aborts. */
+  readonly onClose?: (error?: Error) => void
 }
 
 /**
@@ -204,16 +241,64 @@ class DuplexMessageStream extends EventTarget {
 export function createTunnelMuxer(
   duplex: TunnelDuplex,
   direction: 'inbound' | 'outbound',
+  options: CreateTunnelMuxerOptions = {},
 ): TunnelMuxer {
   const factory = yamux()()
   const adapter = new DuplexMessageStream(duplex, direction)
-  return factory.createStreamMuxer(
+  const muxer = factory.createStreamMuxer(
     adapter as unknown as Parameters<typeof factory.createStreamMuxer>[0],
   )
+
+  if (options.onClose) {
+    const onClose = options.onClose
+    let notified = false
+    const notifyClose = (error?: Error): void => {
+      if (notified) return
+      notified = true
+      onClose(error)
+    }
+
+    adapter.addEventListener('close', (evt) => {
+      notifyClose((evt as { error?: Error }).error)
+    })
+
+    const origClose = muxer.close.bind(muxer)
+    muxer.close = async (closeOpts) => {
+      try {
+        return await origClose(closeOpts)
+      } finally {
+        notifyClose()
+      }
+    }
+
+    const origAbort = muxer.abort.bind(muxer)
+    muxer.abort = (error: Error) => {
+      try {
+        return origAbort(error)
+      } finally {
+        notifyClose(error)
+      }
+    }
+
+    const origOnTransportClosed = muxer.onTransportClosed.bind(muxer)
+    muxer.onTransportClosed = () => {
+      try {
+        return origOnTransportClosed()
+      } finally {
+        notifyClose()
+      }
+    }
+
+    if (adapter.status !== 'open' || muxer.status !== 'open') {
+      notifyClose()
+    }
+  }
+
+  return muxer
 }
 
-/** Wait until a paused stream drains or the stream closes. */
-async function waitForDrain(stream: TunnelStream): Promise<void> {
+/** Wait until a paused tunnel stream drains or the stream closes. */
+async function waitForStreamDrain(stream: TunnelStream): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const onDrain = (): void => {
       cleanup()
@@ -233,6 +318,47 @@ async function waitForDrain(stream: TunnelStream): Promise<void> {
   })
 }
 
+/**
+ * Wait until a writable socket/stream drains, racing against `'close'`,
+ * `'error'`, and an optional `AbortSignal` so abrupt disconnects never hang.
+ */
+export function waitForDrain(socket: DrainableSocket, signal?: AbortSignal): Promise<void> {
+  if (socket.destroyed || socket.writableEnded) {
+    return Promise.reject(new Error('socket closed while draining'))
+  }
+  if (signal?.aborted) {
+    return Promise.reject(new Error('drain aborted'))
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onDrain = (): void => {
+      cleanup()
+      resolve()
+    }
+    const onClose = (): void => {
+      cleanup()
+      reject(new Error('socket closed while draining'))
+    }
+    const onError = (error: Error): void => {
+      cleanup()
+      reject(error)
+    }
+    const onAbort = (): void => {
+      cleanup()
+      reject(new Error('drain aborted'))
+    }
+    const cleanup = (): void => {
+      socket.off('drain', onDrain)
+      socket.off('close', onClose)
+      socket.off('error', onError)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    socket.on('drain', onDrain)
+    socket.on('close', onClose)
+    socket.on('error', onError)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 /** Write all chunks to a tunnel stream, respecting yamux flow control. */
 export async function writeToStream(
   stream: TunnelStream,
@@ -240,43 +366,63 @@ export async function writeToStream(
 ): Promise<void> {
   for await (const chunk of chunks) {
     if (!stream.send(chunk)) {
-      await waitForDrain(stream)
+      await waitForStreamDrain(stream)
     }
   }
 }
 
 export interface WsKeepaliveOptions {
-  /** Ping period; must stay well under common proxy idle timeouts. Default: 30s. */
+  /** Ping period; must stay well under common proxy idle timeouts. Default: 15s. */
   readonly intervalMs?: number
-  /** Invoked (once) when no pong arrives within three ping periods. */
+  /** Silence threshold before declaring socket dead. Default: 40s (or 2.5x custom intervalMs). */
+  readonly deadTimeoutMs?: number
+  /** Clock for deterministic testing. Default: Date.now. */
+  readonly now?: () => number
+  /** Invoked (once) when no pong or message arrives within deadTimeoutMs. */
   readonly onDead?: (error: Error) => void
+}
+
+export type WsKeepaliveHandle = (() => void) & {
+  /** Record inbound activity to refresh liveness deadline. */
+  readonly markAlive: () => void
 }
 
 /**
  * WS-level ping/pong keepalive. Proxies (e.g. Cloudflare's 100s idle timeout)
- * count any websocket traffic, and a missing pong reveals a dead connection
- * even when no tunnel traffic flows.
+ * count any websocket traffic, and any inbound message or pong proves liveness
+ * while a silent socket past `deadTimeoutMs` is terminated promptly.
  */
 export function startWsKeepalive(
   socket: TunnelKeepaliveSocket,
   options: WsKeepaliveOptions = {},
-): () => void {
-  const intervalMs = options.intervalMs ?? 30_000
+): WsKeepaliveHandle {
+  const intervalMs = options.intervalMs ?? 15_000
+  const deadTimeoutMs = options.deadTimeoutMs
+    ?? (options.intervalMs !== undefined ? options.intervalMs * 2.5 : 40_000)
+  const now = options.now ?? Date.now
   const onDead = options.onDead ?? ((): void => {})
-  let lastPongAt = Date.now()
+  let lastActivityAt = now()
   let dead = false
 
-  const onPong = (): void => {
-    lastPongAt = Date.now()
+  const markAlive = (): void => {
+    lastActivityAt = now()
   }
-  socket.on('pong', onPong)
+  socket.on('pong', markAlive)
+  socket.on('message', markAlive)
+
+  const stop = (): void => {
+    dead = true
+    clearInterval(timer)
+    socket.off('pong', markAlive)
+    socket.off('message', markAlive)
+  }
 
   const timer = setInterval(() => {
     if (dead) return
-    const silentFor = Date.now() - lastPongAt
-    if (silentFor > intervalMs * 3) {
-      dead = true
-      onDead(new Error(`tunnel keepalive: no pong within ${silentFor}ms`))
+    const silentFor = now() - lastActivityAt
+    if (silentFor > deadTimeoutMs) {
+      stop()
+      onDead(new Error(`tunnel keepalive: no activity within ${silentFor}ms`))
       try {
         socket.terminate()
       } catch {
@@ -294,9 +440,5 @@ export function startWsKeepalive(
   }, intervalMs)
   timer.unref?.()
 
-  return () => {
-    dead = true
-    clearInterval(timer)
-    socket.off('pong', onPong)
-  }
+  return Object.assign(stop, { markAlive })
 }

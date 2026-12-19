@@ -189,10 +189,13 @@ export type MockExtraActions = Pick<
   | "unhideHost"
   | "removeHost"
   | "dismissError"
+  | "dismissSessionError"
   | "getWorkspaceDiff"
   | "getWorkspaceFiles"
   | "readWorkspaceFile"
   | "reconnectHost"
+  | "resyncHost"
+  | "refreshWorkbench"
   | "copyPublicKey"
 > &
   Required<
@@ -1512,6 +1515,22 @@ export function createMockExtraActions(
     },
     dismissError() {
       state.lastError = null;
+      state.hubError = null;
+      state.scopedErrors = [];
+      emit();
+    },
+    dismissSessionError(sessionId) {
+      if (state.sessionErrorsBySession?.[sessionId]) {
+        delete state.sessionErrorsBySession[sessionId];
+      }
+      if (state.scopedErrors) {
+        state.scopedErrors = state.scopedErrors.filter(
+          (e) => e.sessionId !== sessionId,
+        );
+      }
+      if (state.activeSessionId === sessionId) {
+        state.lastError = null;
+      }
       emit();
     },
     async getWorkspaceDiff(nodeId, workspaceId, opts) {
@@ -1574,6 +1593,14 @@ export function createMockExtraActions(
     async reconnectHost(hostId) {
       const host = state.hosts.find((h) => h.id === hostId);
       if (host) host.status = "online";
+      emit();
+    },
+    async resyncHost(hostId) {
+      const host = state.hosts.find((h) => h.id === hostId);
+      if (host && host.status !== "online") host.status = "online";
+      emit();
+    },
+    async refreshWorkbench() {
       emit();
     },
     async copyPublicKey() {

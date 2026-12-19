@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import {
+  HOST_PERMISSION_DECISIONS,
   HOST_PERMISSION_MODES,
   METIS_RUNTIME_ROUTES,
+  parseHostPermissionDecision,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseMetisElicitationAction,
@@ -11,19 +13,26 @@ import {
   type HostCreateSessionResponse,
   type HostElicitationFormSchema,
   type HostEnginesListResponse,
+  type HostPendingPermissionSummary,
   type HostPendingQuestion,
+  type HostPermissionDecision,
   type HostPermissionMode,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
+  type HostRespondPermissionRequest,
+  type HostRespondPermissionResponse,
   type HostRuntimeCapabilities,
   type HostRuntimeEngineDescriptor,
   type HostSessionArchiveRequest,
+  type HostSessionAttachmentRequest,
+  type HostSessionAttachmentResponse,
   type HostSessionCancelRequest,
   type HostSessionCancelResponse,
   type HostSessionConfigOption,
   type HostSessionConfigRequest,
   type HostSessionConfigResponse,
   type HostSessionDeleteRequest,
+  type HostSessionEventsEngineSummary,
   type HostSessionEventsQuery,
   type HostSessionEventsResponse,
   type HostSessionMutationResponse,
@@ -35,12 +44,19 @@ import {
   type HostSessionState,
   type HostSessionSubagentMode,
   type HostSessionSummary,
+  type HostSessionTelemetrySummary,
+  type HostSessionUsageSummary,
   type HostSessionsListResponse,
   type HostSetPermissionModeRequest,
   type HostSetPermissionModeResponse,
+  type HostSubagentChildSummary,
+  type HostSubagentTimingSummary,
   type MetisElicitationAction,
+  type MetisMessageAttachment,
+  type MetisPermissionRequestOption,
   type MetisPlanSnapshot,
   type MetisPromptAttachment,
+  type MetisPromptResourceLink,
   type MetisTurnTelemetry,
   type ParsedSlashCommand,
   type ProviderQuotaSnapshot,
@@ -58,6 +74,7 @@ import {
   type HostConfigOptionLike,
 } from './engine-contract.ts'
 import {
+  extractDshRecordSeq,
   mapAcpTrackedStateToHostState,
   normalizeAcpEventsToMetis,
   normalizeDshEventsToMetis,
@@ -68,6 +85,12 @@ import {
   toProviderQuotaSnapshot,
   type AcpQuotaSnapshotLike,
 } from './quota-mapper.ts'
+import {
+  DEFAULT_SESSION_EVENT_COALESCE_MS,
+  SessionEventBus,
+  clampSessionEventsWaitMs,
+  computeSessionMetaVersion,
+} from './session-event-bus.ts'
 
 export type HostRuntimeErrorCode =
   | 'BAD_REQUEST'
@@ -76,6 +99,7 @@ export type HostRuntimeErrorCode =
   | 'SESSION_NOT_FOUND'
   | 'SESSION_ARCHIVED'
   | 'SESSION_BUSY'
+  | 'ATTACHMENT_NOT_FOUND'
   | 'SUBAGENT_READ_ONLY'
   | 'SUBAGENT_NOT_CANCELLABLE'
   | 'UNSUPPORTED_OPERATION'
@@ -148,14 +172,26 @@ export interface HostEngineRuntime {
   archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse>
   restoreSession(req: HostSessionRestoreRequest): Promise<HostSessionMutationResponse>
   deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse>
-  getSessionEvents(query: HostSessionEventsQuery): Promise<HostSessionEventsResponse>
+  getSessionEvents(
+    query: HostSessionEventsQuery,
+    signal?: AbortSignal,
+  ): Promise<HostSessionEventsResponse>
+  getEventBus?(): SessionEventBus | undefined
   getPermissionMode?(sessionId: string): Promise<HostPermissionMode | undefined>
   setPermissionMode(
     sessionId: string,
     mode: HostPermissionMode,
     signal?: AbortSignal,
   ): Promise<void>
+  respondPermission?(
+    req: HostRespondPermissionRequest,
+    signal?: AbortSignal,
+  ): Promise<HostRespondPermissionResponse>
   replyQuestion?(req: HostSessionQuestionReplyRequest): Promise<HostSessionQuestionReplyResponse>
+  getSessionAttachment?(
+    req: HostSessionAttachmentRequest,
+    signal?: AbortSignal,
+  ): Promise<HostSessionAttachmentResponse>
   listNativeCommands(query: SlashCommandListQuery): Promise<readonly SlashCommandDescriptor[]>
   executeNativeCommand(
     req: SlashCommandExecuteRequest,
@@ -222,11 +258,26 @@ export interface DshSessionSummaryLike {
   readonly agentAvailable?: boolean
   readonly sessionId: string
   readonly updatedAt?: number
+  readonly createdAt?: number
   readonly running?: boolean
   readonly blank?: boolean
+  readonly archived?: boolean
+  readonly archivedAtMs?: number
+  readonly pinned?: boolean
+  readonly workspaceId?: string
+  readonly agentPreset?: string
   readonly parentSessionId?: string
   readonly origin?: 'subagent'
   readonly cwd?: string
+  readonly branch?: string
+  readonly isWorktree?: boolean
+  readonly mainRepoRoot?: string
+  readonly title?: string
+  readonly subagentMode?: string
+  readonly subagentLabel?: string
+  readonly subagentName?: string
+  readonly permissionPreset?: string
+  readonly queuedCount?: number
   readonly projections?: {
     readonly kind?: 'cached' | 'sequenced'
     readonly asOfSeq?: number
@@ -292,6 +343,29 @@ export interface DshSessionEventsPageLike {
   readonly cursor?: number
 }
 
+export interface DshSessionAttachmentSpecLike {
+  readonly attachmentId: string
+  readonly mediaType: string
+  readonly bytes: number
+  readonly width: number
+  readonly height: number
+  readonly name?: string
+  readonly originalDimensions?: {
+    readonly width: number
+    readonly height: number
+  }
+}
+
+export interface DshSessionAttachmentRequestLike {
+  readonly sessionId: string
+  readonly attachment: DshSessionAttachmentSpecLike
+}
+
+export interface DshSessionAttachmentResultLike {
+  readonly attachment?: Readonly<Record<string, unknown>>
+  readonly data: string
+}
+
 export interface DshSessionControllerLike {
   resolveAgent?(sessionId: string): Promise<DshResolveAgentResultLike>
   list?(
@@ -313,6 +387,10 @@ export interface DshSessionControllerLike {
     request: DshSessionEventsRequestLike,
     signal: AbortSignal,
   ): Promise<DshSessionEventsPageLike>
+  attachment?(
+    request: DshSessionAttachmentRequestLike,
+    signal?: AbortSignal,
+  ): Promise<DshSessionAttachmentResultLike>
 }
 
 export interface DshWorkspaceControllerLike {
@@ -325,8 +403,26 @@ export interface DshWorkspaceControllerLike {
   }): Promise<{ readonly archivedSessionIds?: readonly string[] } | void>
 }
 
+export interface DshWorkspaceItemLike {
+  readonly workspaceId?: string
+  readonly id?: string
+  readonly path?: string
+  readonly cwd?: string
+  readonly title?: string
+  readonly sessionIds?: readonly string[]
+}
+
 export interface DshWorkspaceRegistryLike {
   readonly archivedSessionIds?: readonly string[]
+  readonly pinnedSessionIds?: readonly string[]
+  readonly items?: readonly DshWorkspaceItemLike[]
+  readonly workspaces?: readonly DshWorkspaceItemLike[]
+  list?(): readonly DshWorkspaceItemLike[]
+  snapshot?(): {
+    readonly items?: readonly DshWorkspaceItemLike[]
+    readonly archivedSessionIds?: readonly string[]
+    readonly pinnedSessionIds?: readonly string[]
+  }
   archiveSession?(
     sessionId: string,
     options?: { readonly stopActivity?: boolean },
@@ -392,10 +488,14 @@ export interface DshHostContextLike {
   readonly commands?: DshCommandsLike
   readonly permissionPresets?: DshPermissionPresetsLike
   get?(serviceName: string): unknown
+  on?(event: string, listener: (...args: unknown[]) => void): (() => void) | void
+  effect?(setup: () => (() => void) | void): unknown
 }
 
 export interface CreateDshEngineRuntimeOptions {
   readonly idGenerator?: () => string
+  /** Optional shared wakeup bus subscribed passively to DSH `'session/event'` notifications. */
+  readonly eventBus?: SessionEventBus
 }
 
 // ---------------------------------------------------------------------------
@@ -446,21 +546,78 @@ export interface AcpPendingElicitationViewLike {
   readonly createdAtMs?: number
 }
 
-export interface AcpTurnTelemetryLike {
-  readonly estimatedTokPerSec?: number
-  readonly tokPerSec?: number
-  readonly ttftMs?: number
-  readonly llmMs?: number
-  readonly toolDurationMs?: number
-  readonly toolMs?: number
-  readonly totalMs?: number
-  readonly outputTokens?: number
-  readonly thinkingMs?: number
-  readonly usage?: {
-    readonly outputTokens?: number
-  }
+export interface AcpPendingPermissionLike {
+  readonly requestId: string
+  readonly sessionId?: string
+  readonly toolCallId?: string
+  readonly toolName?: string
+  readonly title?: string
+  readonly reason?: string
+  readonly command?: string
+  readonly rawInput?: unknown
+  readonly options: readonly {
+    readonly optionId: string
+    readonly name?: string
+    readonly label?: string
+    readonly kind?: string
+  }[]
+  readonly createdAtMs?: number
 }
 
+export interface AcpUsageLike {
+  readonly contextUsedTokens?: number
+  readonly contextWindowTokens?: number
+  readonly costUsd?: number
+  readonly costCurrency?: string
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly cachedReadTokens?: number
+  readonly cacheReadTokens?: number
+  readonly cachedWriteTokens?: number
+  readonly cacheWriteTokens?: number
+  readonly cacheHitPct?: number
+  readonly thoughtTokens?: number
+  readonly totalTokens?: number
+}
+
+export interface AcpTurnTelemetryLike {
+  readonly turnId?: string
+  readonly sessionId?: string
+  readonly startedAtMs?: number
+  readonly firstChunkAtMs?: number
+  readonly completedAtMs?: number
+  readonly ttftMs?: number
+  readonly totalMs?: number
+  readonly durationMs?: number
+  readonly toolDurationMs?: number
+  readonly toolMs?: number
+  readonly llmMs?: number
+  readonly toolCallCount?: number
+  readonly outputChars?: number
+  readonly outputTokens?: number
+  readonly thinkingMs?: number
+  readonly estimatedTokPerSec?: number
+  readonly tokPerSec?: number
+  readonly stopReason?: string
+  readonly usage?: AcpUsageLike
+}
+
+export type AcpMcpServerSpecLike =
+  | {
+      readonly transport?: 'stdio'
+      readonly name: string
+      readonly command: string
+      readonly args?: readonly string[]
+      readonly env?: ReadonlyArray<{ readonly name: string; readonly value: string }>
+      readonly estimatedSchemaBytes?: number
+    }
+  | {
+      readonly transport: 'http'
+      readonly name: string
+      readonly url: string
+      readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>
+      readonly estimatedSchemaBytes?: number
+    }
 export interface AcpSessionViewLike {
   readonly sessionId: string
   readonly driverId: string
@@ -471,18 +628,38 @@ export interface AcpSessionViewLike {
   readonly createdAtMs?: number
   readonly lastActivityMs: number
   readonly archived?: boolean
+  readonly archivedAtMs?: number
+  readonly cwdExists?: boolean
   readonly model?: string
+  readonly mode?: string
   readonly thoughtLevel?: string
+  readonly isWorktree?: boolean
+  readonly mainRepoRoot?: string
+  readonly branch?: string
+  readonly tier?:
+    | string
+    | {
+        readonly id: string
+        readonly name: string
+        readonly upgradeUri?: string
+      }
+  readonly usage?: AcpUsageLike
+  readonly lastTelemetry?: AcpTurnTelemetryLike
+  readonly pendingPermissions?: readonly AcpPendingPermissionLike[]
   readonly origin?: 'subagent'
   readonly parentSessionId?: string
   readonly subagentMode?: string
+  readonly subagentLabel?: string
+  readonly subagentName?: string
+  readonly subagentCanCancel?: boolean
+  readonly subagentTiming?: HostSubagentTimingSummary
+  readonly subagentChildren?: readonly HostSubagentChildSummary[]
   readonly permissionMode: HostPermissionMode
   readonly plan?: MetisPlanSnapshot | null
-  readonly configOptions?: readonly AcpConfigOptionLike[]
+  readonly configOptions?: readonly (AcpConfigOptionLike & Partial<HostSessionConfigOption>)[]
   readonly pendingElicitations?: readonly AcpPendingElicitationViewLike[]
   readonly pendingQuestions?: readonly HostPendingQuestion[]
   readonly availableCommands: readonly AcpSlashCommandLike[]
-  readonly lastTelemetry?: AcpTurnTelemetryLike
   readonly lastSeq?: number
 }
 
@@ -490,6 +667,8 @@ export interface AcpSessionEventsResultLike {
   readonly session: AcpSessionViewLike
   readonly events: readonly AcpEventEnvelope[]
   readonly resetRequired?: boolean
+  readonly hasPriorMessages?: boolean
+  readonly metaVersion?: string
   readonly engine?: {
     readonly id?: string
     readonly displayName?: string
@@ -520,6 +699,12 @@ export type AcpPromptBlockLike =
         readonly text: string
       }
     }
+  | {
+      readonly type: 'resource_link'
+      readonly uri: string
+      readonly name?: string
+      readonly mimeType?: string
+    }
 
 export interface AcpEngineServiceLike {
   hasSession(sessionId: string): boolean
@@ -532,9 +717,36 @@ export interface AcpEngineServiceLike {
   createSession?(params: {
     readonly driverId: string
     readonly cwd: string
+    readonly additionalDirectories?: readonly string[]
+    readonly mcpServers?: readonly AcpMcpServerSpecLike[]
     readonly title?: string
+    readonly isWorktree?: boolean
+    readonly mainRepoRoot?: string
+    readonly branch?: string
   }): Promise<AcpSessionViewLike>
   setPermissionMode(sessionId: string, mode: HostPermissionMode): Promise<unknown>
+  respondPermission?(params: {
+    readonly sessionId: string
+    readonly requestId: string
+    readonly optionId?: string
+    readonly cancel?: boolean
+    readonly rememberSession?: boolean
+  }): void | Promise<void>
+  getSessionAttachment?(
+    sessionId: string,
+    attachmentId: string,
+  ): Promise<{
+    readonly ok: true
+    readonly attachment: {
+      readonly attachmentId: string
+      readonly mediaType: string
+      readonly bytes: number
+      readonly name?: string
+      readonly width?: number
+      readonly height?: number
+    }
+    readonly data: string
+  }>
   setConfigOption?(params: {
     readonly sessionId: string
     readonly configId: string
@@ -571,6 +783,8 @@ export interface AcpEngineServiceLike {
   getSessionEvents?(sessionId: string, sinceSeq?: number): AcpSessionEventsResultLike
   hydrateSessionEvents?(sessionId: string, opts?: { readonly force?: boolean }): Promise<void>
   refreshAgySubagents?(opts?: { readonly force?: boolean }): Promise<void>
+  ensurePersistedSessionsLoaded?(): Promise<void>
+  getEventBus?(): SessionEventBus
 }
 
 // ---------------------------------------------------------------------------
@@ -785,8 +999,15 @@ function rethrowDshError(err: unknown, fallbackMessage: string): never {
           ? err.message
           : fallbackMessage
 
-    if (code === 'session/not-found' || name === 'WorkspaceUnknownSessionError') {
+    if (
+      code === 'session/not-found' ||
+      code === 'subagent/not-found' ||
+      name === 'WorkspaceUnknownSessionError'
+    ) {
       throw new HostRuntimeError(404, 'SESSION_NOT_FOUND', message)
+    }
+    if (code === 'attachment/not-found' || code === 'ENOENT') {
+      throw new HostRuntimeError(404, 'ATTACHMENT_NOT_FOUND', message)
     }
     if (
       code === 'session/agent-busy' ||
@@ -803,6 +1024,7 @@ function rethrowDshError(err: unknown, fallbackMessage: string): never {
       code === 'session/model-unavailable' ||
       code === 'session/provider-models-unavailable' ||
       code === 'session/provider-credentials-unavailable' ||
+      code === 'session/attachment-invalid' ||
       code === 'gateway/bad-request'
     ) {
       throw new HostRuntimeError(400, 'BAD_REQUEST', message)
@@ -830,52 +1052,486 @@ function formatCapabilitiesSummary(capabilities: HostRuntimeCapabilities): strin
 // DSH Engine Runtime
 // ---------------------------------------------------------------------------
 
-function extractDshProjectionMetadata(values: Readonly<Record<string, unknown>> | undefined): {
+function finiteNum(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function nonNegInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined
+  return Math.floor(value)
+}
+
+function parseDshSubagentTiming(raw: unknown): HostSubagentTimingSummary | undefined {
+  if (!isRecord(raw)) return undefined
+  const settledMs = finiteNum(raw.settledMs)
+  let active: { readonly since: number; readonly through: number } | undefined
+  if (isRecord(raw.active)) {
+    const since = finiteNum(raw.active.since)
+    const through = finiteNum(raw.active.through)
+    if (since !== undefined && through !== undefined) {
+      active = { since, through }
+    }
+  }
+  const lastTurnCompleted =
+    typeof raw.lastTurnCompleted === 'boolean' ? raw.lastTurnCompleted : undefined
+  if (settledMs === undefined && active === undefined && lastTurnCompleted === undefined) {
+    return undefined
+  }
+  return {
+    settledMs: settledMs ?? 0,
+    ...(active ? { active } : {}),
+    ...(lastTurnCompleted !== undefined ? { lastTurnCompleted } : {}),
+  }
+}
+
+function parseDshSubagentCatalog(raw: unknown): HostSubagentChildSummary[] | undefined {
+  const parseEntry = (item: unknown, fallbackId?: string): HostSubagentChildSummary | undefined => {
+    if (!isRecord(item)) return undefined
+    const id =
+      optStr(item.id) ??
+      optStr(item.childSessionId) ??
+      optStr(item.sessionId) ??
+      fallbackId
+    if (!id) return undefined
+    const createdAt =
+      finiteNum(item.createdAt) ??
+      (typeof item.createdAt === 'string'
+        ? (() => {
+            const parsed = Date.parse(item.createdAt)
+            return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
+          })()
+        : undefined)
+    const mode = parseSubagentMode(item.mode) ?? 'unknown'
+    const label = optStr(item.label)
+    const name = optStr(item.name)
+    return {
+      id,
+      ...(createdAt !== undefined ? { createdAt } : {}),
+      mode,
+      ...(label ? { label } : {}),
+      ...(name ? { name } : {}),
+    }
+  }
+
+  const list = Array.isArray(raw)
+    ? raw
+    : isRecord(raw)
+      ? Array.isArray(raw.children)
+        ? raw.children
+        : Array.isArray(raw.items)
+          ? raw.items
+          : Array.isArray(raw.entries)
+            ? raw.entries
+            : Array.isArray(raw.subagents)
+              ? raw.subagents
+              : null
+      : null
+
+  const out: HostSubagentChildSummary[] = []
+  if (list) {
+    for (const item of list) {
+      const entry = parseEntry(item)
+      if (entry) out.push(entry)
+    }
+  } else if (isRecord(raw)) {
+    for (const [key, val] of Object.entries(raw)) {
+      const trimmedKey = key.trim()
+      if (!trimmedKey || !isRecord(val)) continue
+      const entry = parseEntry(val, trimmedKey)
+      if (entry) out.push(entry)
+    }
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function parsePromptResourceLinks(raw: unknown): MetisPromptResourceLink[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw)) {
+    throw new HostRuntimeError(400, 'BAD_REQUEST', 'Invalid resourceLinks: must be an array')
+  }
+  if (raw.length > MAX_PROMPT_ATTACHMENTS) {
+    throw new HostRuntimeError(
+      400,
+      'BAD_REQUEST',
+      `Too many resource links (max ${MAX_PROMPT_ATTACHMENTS})`,
+    )
+  }
+  const out: MetisPromptResourceLink[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) {
+      throw new HostRuntimeError(400, 'BAD_REQUEST', 'Invalid resourceLinks entry')
+    }
+    const uri = optStr(item.uri)
+    if (!uri) {
+      throw new HostRuntimeError(400, 'BAD_REQUEST', 'Resource link requires a non-empty uri')
+    }
+    const name = optStr(item.name)
+    const mediaType = optStr(item.mediaType) ?? optStr(item.mimeType)
+    out.push({
+      uri,
+      ...(name ? { name } : {}),
+      ...(mediaType ? { mediaType } : {}),
+    })
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function extractDshQueuedCount(values: Readonly<Record<string, unknown>>): number | undefined {
+  const direct = nonNegInt(values.queuedCount)
+  if (direct !== undefined) return direct
+  const meta = isRecord(values.sessionListMetadata) ? values.sessionListMetadata : undefined
+  const metaCount = meta ? nonNegInt(meta.queuedCount) : undefined
+  if (metaCount !== undefined) return metaCount
+
+  for (const key of ['queue', 'promptQueue', 'inbox'] as const) {
+    const candidate = values[key]
+    if (Array.isArray(candidate)) return candidate.length
+    if (isRecord(candidate)) {
+      if (Array.isArray(candidate.items)) return candidate.items.length
+      const count = nonNegInt(candidate.count ?? candidate.length ?? candidate.queuedCount)
+      if (count !== undefined) return count
+    }
+  }
+  return undefined
+}
+
+function parseDshPendingApprovalItem(raw: unknown): HostPendingPermissionSummary | undefined {
+  if (!isRecord(raw)) return undefined
+  const requestId = optStr(raw.requestId) ?? optStr(raw.approvalId) ?? optStr(raw.id)
+  if (!requestId) return undefined
+  const title = optStr(raw.title)
+  const toolName = optStr(raw.toolName) ?? optStr(raw.tool) ?? title ?? 'command'
+  const callId = optStr(raw.callId) ?? optStr(raw.toolCallId)
+  const displayReason = isRecord(raw.displayReason)
+    ? (optStr(raw.displayReason.zh) ?? optStr(raw.displayReason.en))
+    : undefined
+  const reason = displayReason ?? optStr(raw.reason) ?? optStr(raw.description)
+  const command = typeof raw.command === 'string' ? raw.command : undefined
+  const createdAtMs = finiteNum(raw.createdAtMs) ?? finiteNum(raw.createdAt)
+  const options: MetisPermissionRequestOption[] | undefined = Array.isArray(raw.options)
+    ? raw.options
+        .map((opt): MetisPermissionRequestOption | undefined => {
+          if (!isRecord(opt)) return undefined
+          const optionId = optStr(opt.optionId) ?? optStr(opt.id)
+          const label = optStr(opt.label) ?? optStr(opt.name) ?? optionId
+          if (!optionId || !label) return undefined
+          const kind = optStr(opt.kind)
+          return { optionId, label, ...(kind ? { kind } : {}) }
+        })
+        .filter((item): item is MetisPermissionRequestOption => item !== undefined)
+    : undefined
+  return {
+    requestId,
+    toolName,
+    ...(callId ? { callId } : {}),
+    ...(title ? { title } : {}),
+    ...(reason ? { reason } : {}),
+    ...(command !== undefined ? { command } : {}),
+    ...(raw.rawInput !== undefined
+      ? { rawInput: raw.rawInput }
+      : raw.input !== undefined
+        ? { rawInput: raw.input }
+        : {}),
+    ...(options && options.length > 0 ? { options } : {}),
+    ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+  }
+}
+
+function extractDshApprovalProjection(values: Readonly<Record<string, unknown>>): {
+  readonly waitingApproval: boolean
+  readonly waitingQuestion: boolean
+  readonly pendingPermissions?: readonly HostPendingPermissionSummary[]
+} {
+  let waitingApproval = false
+  const pending: HostPendingPermissionSummary[] = []
+  const approvalRaw = values.approvalState ?? values.pendingApproval ?? values.pendingPermissions
+  if (Array.isArray(approvalRaw)) {
+    for (const item of approvalRaw) {
+      const parsed = parseDshPendingApprovalItem(item)
+      if (parsed) pending.push(parsed)
+    }
+    if (pending.length > 0) waitingApproval = true
+  } else if (isRecord(approvalRaw)) {
+    const status = optStr(approvalRaw.status)?.toLowerCase()
+    const isPendingFlag =
+      approvalRaw.pending === true ||
+      approvalRaw.active === true ||
+      approvalRaw.waiting === true ||
+      status === 'pending' ||
+      status === 'waiting' ||
+      status === 'approval' ||
+      status === 'requires_action'
+    if (Array.isArray(approvalRaw.items)) {
+      for (const item of approvalRaw.items) {
+        const parsed = parseDshPendingApprovalItem(item)
+        if (parsed) pending.push(parsed)
+      }
+    } else if (Array.isArray(approvalRaw.pending)) {
+      for (const item of approvalRaw.pending) {
+        const parsed = parseDshPendingApprovalItem(item)
+        if (parsed) pending.push(parsed)
+      }
+    } else {
+      const direct = parseDshPendingApprovalItem(approvalRaw)
+      if (direct) pending.push(direct)
+    }
+    if (isPendingFlag || pending.length > 0) waitingApproval = true
+  }
+
+  let waitingQuestion = false
+  const questionRaw = values.questionState ?? values.pendingQuestion
+  if (isRecord(questionRaw)) {
+    const status = optStr(questionRaw.status)?.toLowerCase()
+    if (
+      questionRaw.pending === true ||
+      questionRaw.active === true ||
+      questionRaw.waiting === true ||
+      status === 'pending' ||
+      status === 'waiting' ||
+      status === 'question' ||
+      Boolean(optStr(questionRaw.questionId) ?? optStr(questionRaw.id))
+    ) {
+      waitingQuestion = true
+    }
+  } else if (Array.isArray(questionRaw) && questionRaw.length > 0) {
+    waitingQuestion = true
+  }
+
+  return {
+    waitingApproval,
+    waitingQuestion,
+    ...(pending.length > 0 ? { pendingPermissions: pending } : {}),
+  }
+}
+
+function extractDshProjectionUsageAndTelemetry(values: Readonly<Record<string, unknown>>): {
+  readonly usage?: HostSessionUsageSummary
+  readonly lastTelemetry?: HostSessionTelemetrySummary
+} {
+  const cp = isRecord(values.contextPressure) ? values.contextPressure : undefined
+  const cb = isRecord(values.contextBreakdown) ? values.contextBreakdown : undefined
+  const tu = isRecord(values.tokenUsage) ? values.tokenUsage : undefined
+  const ss = isRecord(values.sessionStats) ? values.sessionStats : undefined
+
+  const contextWindowTokens = cp ? finiteNum(cp.contextWindow) : undefined
+  const contextUsedTokens = cp
+    ? (finiteNum(cp.projectedTokens) ?? finiteNum(cp.pressureTokens))
+    : undefined
+  const systemTokens = cb ? finiteNum(cb.systemTokens) : undefined
+  const toolsTokens = cb ? finiteNum(cb.toolsTokens) : undefined
+  const messageTokens = cb ? finiteNum(cb.messageTokens) : undefined
+  const inputTokens = tu
+    ? (finiteNum(tu.uncachedInputTokens) ?? finiteNum(tu.inputTokens))
+    : undefined
+  const outputTokens = tu ? finiteNum(tu.outputTokens) : undefined
+  const cacheReadTokens = tu ? finiteNum(tu.cacheReadTokens) : undefined
+  const cacheWriteTokens = tu ? finiteNum(tu.cacheWriteTokens) : undefined
+  let cacheHitPct: number | undefined
+  if (inputTokens !== undefined || cacheReadTokens !== undefined || cacheWriteTokens !== undefined) {
+    const totalIn = (inputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
+    cacheHitPct = totalIn > 0 ? Math.round(((cacheReadTokens ?? 0) / totalIn) * 100) : 0
+  }
+
+  const hasUsage =
+    contextUsedTokens !== undefined ||
+    contextWindowTokens !== undefined ||
+    inputTokens !== undefined ||
+    outputTokens !== undefined ||
+    cacheReadTokens !== undefined ||
+    cacheWriteTokens !== undefined ||
+    systemTokens !== undefined ||
+    toolsTokens !== undefined ||
+    messageTokens !== undefined
+
+  const usage: HostSessionUsageSummary | undefined = hasUsage
+    ? {
+        ...(contextUsedTokens !== undefined ? { contextUsedTokens: Math.round(contextUsedTokens) } : {}),
+        ...(contextWindowTokens !== undefined && contextWindowTokens > 0
+          ? { contextWindowTokens: Math.round(contextWindowTokens) }
+          : {}),
+        ...(inputTokens !== undefined ? { inputTokens: Math.round(inputTokens) } : {}),
+        ...(outputTokens !== undefined ? { outputTokens: Math.round(outputTokens) } : {}),
+        ...(cacheReadTokens !== undefined ? { cacheReadTokens: Math.round(cacheReadTokens) } : {}),
+        ...(cacheWriteTokens !== undefined ? { cacheWriteTokens: Math.round(cacheWriteTokens) } : {}),
+        ...(cacheHitPct !== undefined ? { cacheHitPct } : {}),
+        ...(systemTokens !== undefined ? { systemTokens: Math.round(systemTokens) } : {}),
+        ...(toolsTokens !== undefined ? { toolsTokens: Math.round(toolsTokens) } : {}),
+        ...(messageTokens !== undefined ? { messageTokens: Math.round(messageTokens) } : {}),
+      }
+    : undefined
+
+  let lastTelemetry: HostSessionTelemetrySummary | undefined
+  if (ss) {
+    const decodeTokens = finiteNum(ss.decodeTokens)
+    const decodeMs = finiteNum(ss.decodeMs)
+    const tokPerSec =
+      decodeTokens !== undefined && decodeMs !== undefined && decodeTokens > 0 && decodeMs > 0
+        ? Math.round((decodeTokens / (decodeMs / 1000)) * 10) / 10
+        : undefined
+    const rawTtftMs = finiteNum(ss.ttftMs)
+    const ttftSteps = finiteNum(ss.ttftSteps)
+    const ttftMs =
+      rawTtftMs !== undefined && ttftSteps !== undefined && ttftSteps > 0
+        ? Math.round(rawTtftMs / ttftSteps)
+        : undefined
+    const llmMs = finiteNum(ss.llmMs)
+    const toolMs = finiteNum(ss.toolMs)
+    if (
+      tokPerSec !== undefined ||
+      ttftMs !== undefined ||
+      llmMs !== undefined ||
+      toolMs !== undefined
+    ) {
+      lastTelemetry = {
+        ...(tokPerSec !== undefined ? { tokPerSec } : {}),
+        ...(ttftMs !== undefined ? { ttftMs } : {}),
+        ...(llmMs !== undefined ? { llmMs: Math.round(llmMs) } : {}),
+        ...(toolMs !== undefined ? { toolMs: Math.round(toolMs) } : {}),
+      }
+    }
+  }
+
+  return {
+    ...(usage ? { usage } : {}),
+    ...(lastTelemetry ? { lastTelemetry } : {}),
+  }
+}
+
+function extractDshProjectionMetadata(
+  values: Readonly<Record<string, unknown>> | undefined,
+  opts?: { readonly preferLastUsed?: boolean },
+): {
   readonly title?: string
+  readonly workspaceId?: string
+  readonly blank?: boolean
+  readonly archivedAtMs?: number
+  readonly queuedCount?: number
+  readonly agentPreset?: string
+  readonly isWorktree?: boolean
+  readonly mainRepoRoot?: string
+  readonly branch?: string
   readonly provider?: string
   readonly model?: string
   readonly effort?: string
   readonly permissionMode?: HostPermissionMode
+  readonly waitingApproval?: boolean
+  readonly waitingQuestion?: boolean
+  readonly pendingPermissions?: readonly HostPendingPermissionSummary[]
+  readonly usage?: HostSessionUsageSummary
+  readonly lastTelemetry?: HostSessionTelemetrySummary
+  readonly parentSessionId?: string
+  readonly subagentMode?: HostSessionSubagentMode
+  readonly subagentLabel?: string
+  readonly subagentName?: string
+  readonly subagentTiming?: HostSubagentTimingSummary
+  readonly subagentChildren?: readonly HostSubagentChildSummary[]
 } {
   if (!values) return {}
-  const title = optStr(values.title)
+  const listMeta = isRecord(values.sessionListMetadata) ? values.sessionListMetadata : undefined
+  const title = optStr(values.title) ?? optStr(values.sessionTitle) ?? optStr(listMeta?.title)
+  const workspaceId = optStr(values.workspaceId) ?? optStr(listMeta?.workspaceId)
+  const blank =
+    typeof listMeta?.blank === 'boolean'
+      ? listMeta.blank
+      : typeof values.blank === 'boolean'
+        ? values.blank
+        : undefined
+  const archivedAtMs = finiteNum(values.archivedAtMs) ?? finiteNum(listMeta?.archivedAtMs)
+  const queuedCount = extractDshQueuedCount(values)
+  const agentPreset = optStr(values.agentPreset)
+  const isWorktree =
+    values.isWorktree === true ? true : values.isWorktree === false ? false : undefined
+  const mainRepoRoot = optStr(values.mainRepoRoot) ?? optStr(values.repoRoot)
+  const branch = optStr(values.gitBranch) ?? optStr(values.branch)
+
+  const subagentRec = isRecord(values.subagent) ? values.subagent : undefined
+  const parentSessionId = optStr(subagentRec?.parentSessionId)
+  const subagentMode = parseSubagentMode(subagentRec?.mode)
+  const subagentLabel = optStr(subagentRec?.label)
+  const subagentName = optStr(subagentRec?.name)
+  const subagentTiming = parseDshSubagentTiming(values.subagentTiming)
+  const subagentChildren = parseDshSubagentCatalog(values.subagentCatalog)
 
   let provider: string | undefined
   let model: string | undefined
   let effort: string | undefined
-  const modelSel = values.modelSelection
-  if (isRecord(modelSel)) {
-    const activeSel = isRecord(modelSel.next)
-      ? modelSel.next
-      : isRecord(modelSel.lastUsed)
-        ? modelSel.lastUsed
-        : undefined
-    if (activeSel) {
-      provider = optStr(activeSel.provider)
-      model = optStr(activeSel.model)
-      effort = optStr(activeSel.reasoningEffort)
-    }
-  }
+  const modelSel = isRecord(values.modelSelection) ? values.modelSelection : undefined
+  const nextSel = modelSel && isRecord(modelSel.next) ? modelSel.next : undefined
+  const lastUsedSel = modelSel && isRecord(modelSel.lastUsed) ? modelSel.lastUsed : undefined
+  const hasModelOrProvider = (rec: Record<string, unknown> | undefined): boolean =>
+    Boolean(rec && (optStr(rec.model) || optStr(rec.provider)))
+  const preferLast =
+    opts?.preferLastUsed === true ||
+    (subagentMode !== undefined && subagentMode !== 'continuable')
+  const activeSel = preferLast
+    ? hasModelOrProvider(lastUsedSel)
+      ? lastUsedSel
+      : hasModelOrProvider(nextSel)
+        ? nextSel
+        : modelSel
+    : hasModelOrProvider(nextSel)
+      ? nextSel
+      : hasModelOrProvider(lastUsedSel)
+        ? lastUsedSel
+        : modelSel
+  const modelObj = isRecord(values.model) ? values.model : undefined
+  provider = optStr(activeSel?.provider) ?? optStr(modelObj?.provider)
+  model = optStr(activeSel?.model) ?? optStr(modelObj?.model)
+  effort =
+    optStr(activeSel?.reasoningEffort) ??
+    optStr(activeSel?.effort) ??
+    optStr(modelObj?.reasoningEffort) ??
+    optStr(modelObj?.effort)
 
   let permissionMode: HostPermissionMode | undefined
-  const permVal = values.permission
-  if (typeof permVal === 'string') {
-    permissionMode = mapDshPresetToHostPermissionMode(permVal)
-  } else if (isRecord(permVal)) {
-    permissionMode = mapDshPresetToHostPermissionMode(
-      optStr(permVal.preset) ?? optStr(permVal.mode),
-    )
+  const permissionsObj = isRecord(values.permissions) ? values.permissions : undefined
+  if (permissionsObj && typeof permissionsObj.currentValue === 'string') {
+    permissionMode = mapDshPresetToHostPermissionMode(permissionsObj.currentValue)
+  }
+  const permVal = values.permission ?? values.permissionPreset
+  if (!permissionMode) {
+    if (typeof permVal === 'string') {
+      permissionMode = mapDshPresetToHostPermissionMode(permVal)
+    } else if (isRecord(permVal)) {
+      permissionMode = mapDshPresetToHostPermissionMode(
+        optStr(permVal.currentValue) ?? optStr(permVal.preset) ?? optStr(permVal.mode),
+      )
+    }
   }
   if (isRecord(values.plan) && values.plan.active === true) {
     permissionMode = 'plan'
   }
 
+  const approvalInfo = extractDshApprovalProjection(values)
+  const telemetryInfo = extractDshProjectionUsageAndTelemetry(values)
+
   return {
     ...(title ? { title } : {}),
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(blank !== undefined ? { blank } : {}),
+    ...(archivedAtMs !== undefined ? { archivedAtMs } : {}),
+    ...(queuedCount !== undefined ? { queuedCount } : {}),
+    ...(agentPreset ? { agentPreset } : {}),
+    ...(isWorktree !== undefined ? { isWorktree } : {}),
+    ...(mainRepoRoot ? { mainRepoRoot } : {}),
+    ...(branch ? { branch } : {}),
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
     ...(permissionMode ? { permissionMode } : {}),
+    ...(approvalInfo.waitingApproval ? { waitingApproval: true } : {}),
+    ...(approvalInfo.waitingQuestion ? { waitingQuestion: true } : {}),
+    ...(approvalInfo.pendingPermissions
+      ? { pendingPermissions: approvalInfo.pendingPermissions }
+      : {}),
+    ...(telemetryInfo.usage ? { usage: telemetryInfo.usage } : {}),
+    ...(telemetryInfo.lastTelemetry ? { lastTelemetry: telemetryInfo.lastTelemetry } : {}),
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(subagentMode ? { subagentMode } : {}),
+    ...(subagentLabel ? { subagentLabel } : {}),
+    ...(subagentName ? { subagentName } : {}),
+    ...(subagentTiming ? { subagentTiming } : {}),
+    ...(subagentChildren ? { subagentChildren } : {}),
   }
 }
 
@@ -943,68 +1599,87 @@ function isAcpTextCompatibleMime(mediaType: string | undefined): boolean {
 function buildAcpPromptBlocks(
   text: string,
   attachments?: readonly MetisPromptAttachment[],
+  resourceLinks?: readonly MetisPromptResourceLink[],
 ): AcpPromptBlockLike[] | undefined {
-  if (!Array.isArray(attachments) || attachments.length === 0) return undefined
-  const attachmentBlocks: AcpPromptBlockLike[] = []
-  for (const att of attachments) {
-    if (att.type === 'image') {
-      const mimeType = optStr(att.mediaType)?.toLowerCase()
-      if (
-        mimeType &&
-        ALLOWED_PROMPT_IMAGE_MEDIA_TYPES.has(mimeType) &&
-        typeof att.data === 'string' &&
-        att.data.length > 0
-      ) {
-        const name = optStr(att.name)
-        attachmentBlocks.push({
-          type: 'image',
-          mimeType,
-          data: att.data,
-          ...(name ? { name } : {}),
-        })
-      }
-    } else if (att.type === 'file') {
-      const mediaType = optStr(att.mediaType)
-      if (
-        typeof att.data === 'string' &&
-        att.data.length > 0 &&
-        isValidBase64Payload(att.data) &&
-        isAcpTextCompatibleMime(mediaType)
-      ) {
-        let decodedText: string
-        try {
-          decodedText = new TextDecoder('utf-8', { fatal: true }).decode(
-            Buffer.from(att.data, 'base64'),
-          )
-        } catch {
+  const hasAttachments = Array.isArray(attachments) && attachments.length > 0
+  const hasLinks = Array.isArray(resourceLinks) && resourceLinks.length > 0
+  if (!hasAttachments && !hasLinks) return undefined
+  const extraBlocks: AcpPromptBlockLike[] = []
+  if (hasAttachments) {
+    for (const att of attachments) {
+      if (att.type === 'image') {
+        const mimeType = optStr(att.mediaType)?.toLowerCase()
+        if (
+          mimeType &&
+          ALLOWED_PROMPT_IMAGE_MEDIA_TYPES.has(mimeType) &&
+          typeof att.data === 'string' &&
+          att.data.length > 0
+        ) {
+          const name = optStr(att.name)
+          extraBlocks.push({
+            type: 'image',
+            mimeType,
+            data: att.data,
+            ...(name ? { name } : {}),
+          })
+        }
+      } else if (att.type === 'file') {
+        const mediaType = optStr(att.mediaType)
+        if (
+          typeof att.data === 'string' &&
+          att.data.length > 0 &&
+          isValidBase64Payload(att.data) &&
+          isAcpTextCompatibleMime(mediaType)
+        ) {
+          let decodedText: string
+          try {
+            decodedText = new TextDecoder('utf-8', { fatal: true }).decode(
+              Buffer.from(att.data, 'base64'),
+            )
+          } catch {
+            throw new HostRuntimeError(
+              400,
+              'UNSUPPORTED_OPERATION',
+              'ACP engine does not support binary file attachments',
+            )
+          }
+          const fileName = optStr(att.name) ?? 'file.txt'
+          extraBlocks.push({
+            type: 'resource',
+            resource: {
+              uri: `file:///uploaded/${encodeURIComponent(fileName)}`,
+              mimeType: mediaType ?? 'text/plain',
+              text: decodedText,
+            },
+          })
+        } else {
           throw new HostRuntimeError(
             400,
             'UNSUPPORTED_OPERATION',
             'ACP engine does not support binary file attachments',
           )
         }
-        const fileName = optStr(att.name) ?? 'file.txt'
-        attachmentBlocks.push({
-          type: 'resource',
-          resource: {
-            uri: `file:///uploaded/${encodeURIComponent(fileName)}`,
-            mimeType: mediaType ?? 'text/plain',
-            text: decodedText,
-          },
-        })
-      } else {
-        throw new HostRuntimeError(
-          400,
-          'UNSUPPORTED_OPERATION',
-          'ACP engine does not support binary file attachments',
-        )
       }
     }
   }
-  if (attachmentBlocks.length === 0) return undefined
+  if (hasLinks) {
+    for (const link of resourceLinks) {
+      const uri = optStr(link.uri)
+      if (!uri) continue
+      const name = optStr(link.name)
+      const mimeType = optStr(link.mediaType)
+      extraBlocks.push({
+        type: 'resource_link',
+        uri,
+        ...(name ? { name } : {}),
+        ...(mimeType ? { mimeType } : {}),
+      })
+    }
+  }
+  if (extraBlocks.length === 0) return undefined
   return text.trim().length > 0
-    ? [{ type: 'text', text }, ...attachmentBlocks]
-    : attachmentBlocks
+    ? [{ type: 'text', text }, ...extraBlocks]
+    : extraBlocks
 }
 
 function readLiveAgentSession(agent: DshAgentLike | undefined): DshSessionLike | undefined {
@@ -1012,11 +1687,80 @@ function readLiveAgentSession(agent: DshAgentLike | undefined): DshSessionLike |
   return agent.session as DshSessionLike
 }
 
+function extractDshEventSessionId(args: readonly unknown[]): string | undefined {
+  const first = args[0]
+  if (typeof first === 'string' && first.trim().length > 0) {
+    return first.trim()
+  }
+  if (isRecord(first)) {
+    const direct = optStr(first.sessionId)
+    if (direct) return direct
+    if (isRecord(first.session)) {
+      const nested = optStr(first.session.id) ?? optStr(first.session.sessionId)
+      if (nested) return nested
+    }
+    const id = optStr(first.id)
+    if (id) return id
+  }
+  return undefined
+}
+
+function computeHostResponseMetaVersion(
+  response: HostSessionEventsResponse,
+  quotaRevision?: number,
+): string {
+  const effectiveQuota = response.quota ?? response.engine?.quota
+  return computeSessionMetaVersion({
+    state: response.state,
+    archived: response.session?.archived,
+    model: response.model,
+    effort: response.effort,
+    permissionMode: response.permissionMode,
+    title: response.title,
+    configOptions: response.configOptions,
+    availableCommands: response.availableCommands,
+    plan: response.plan !== undefined ? response.plan : response.session?.plan,
+    pendingQuestions: response.pendingQuestions ?? response.session?.pendingQuestions,
+    turnTelemetry: response.turnTelemetry,
+    quotaRevision,
+    quotaSourceKey: effectiveQuota?.sourceKey,
+    quotaStatus: effectiveQuota?.status,
+    quotaFetchedAt: effectiveQuota?.fetchedAt,
+    quotaCapturedAtMs: effectiveQuota?.capturedAtMs,
+    engineTierId: response.engine?.tier?.id,
+    engineQuotaCooldownUntilMs: response.engine?.quotaCooldownUntilMs,
+    engineQuotaCapturedAtMs: response.engine?.quota?.capturedAtMs,
+    subagentChildren: response.subagentChildren,
+    subagentLabel: response.subagentLabel,
+    subagentName: response.subagentName,
+    subagentCanCancel: response.subagentCanCancel,
+    pendingPermissionIds: response.pendingPermissions?.map((p) => p.requestId),
+    provider: response.session?.provider,
+    queuedCount: response.session?.queuedCount,
+  })
+}
+
 export function createDshEngineRuntime(
   ctx: DshHostContextLike,
   options: CreateDshEngineRuntimeOptions = {},
 ): HostEngineRuntime {
   const nextId = options.idGenerator ?? randomUUID
+  const eventBus = options.eventBus
+
+  if (eventBus && typeof ctx.on === 'function') {
+    const registerPassiveListener = (): (() => void) | void =>
+      ctx.on!('session/event', (...args: unknown[]) => {
+        const sid = extractDshEventSessionId(args)
+        if (sid) {
+          eventBus.notify(sid)
+        }
+      })
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(registerPassiveListener)
+    } else {
+      registerPassiveListener()
+    }
+  }
 
   async function resolveAgent(sessionId: string): Promise<DshAgentLike> {
     const agents = readCtxService<DshAgentsLike>(ctx, 'agents')
@@ -1093,21 +1837,73 @@ export function createDshEngineRuntime(
     return out
   }
 
-  function getArchivedSet(): ReadonlySet<string> {
+  interface PassiveWorkspaceIndex {
+    readonly archivedSet: ReadonlySet<string>
+    readonly pinnedSet: ReadonlySet<string>
+    readonly workspaceIdBySessionId: ReadonlyMap<string, string>
+    readonly workspaceIdByPath: ReadonlyMap<string, string>
+  }
+
+  function readWorkspaceIndexPassive(): PassiveWorkspaceIndex {
     const registry = readCtxService<DshWorkspaceRegistryLike>(ctx, 'workspaceRegistry')
-    const ids = registry?.archivedSessionIds
-    return ids ? new Set(ids) : new Set<string>()
+    const snap = typeof registry?.snapshot === 'function' ? registry.snapshot() : undefined
+    const archivedIds = registry?.archivedSessionIds ?? snap?.archivedSessionIds ?? []
+    const pinnedIds = registry?.pinnedSessionIds ?? snap?.pinnedSessionIds ?? []
+    const archivedSet = new Set<string>(archivedIds)
+    const pinnedSet = new Set<string>(pinnedIds)
+    const workspaceIdBySessionId = new Map<string, string>()
+    const workspaceIdByPath = new Map<string, string>()
+
+    let wsItems: readonly DshWorkspaceItemLike[] = []
+    if (typeof registry?.list === 'function') {
+      try {
+        wsItems = registry.list() ?? []
+      } catch {
+        wsItems = []
+      }
+    } else if (Array.isArray(registry?.items)) {
+      wsItems = registry.items
+    } else if (Array.isArray(registry?.workspaces)) {
+      wsItems = registry.workspaces
+    } else if (Array.isArray(snap?.items)) {
+      wsItems = snap.items
+    }
+
+    for (const item of wsItems) {
+      const wsId = optStr(item.id) ?? optStr(item.workspaceId)
+      if (!wsId) continue
+      const wsPath = optStr(item.path) ?? optStr(item.cwd)
+      if (wsPath) workspaceIdByPath.set(wsPath, wsId)
+      if (Array.isArray(item.sessionIds)) {
+        for (const sid of item.sessionIds) {
+          if (typeof sid === 'string' && sid.trim().length > 0) {
+            workspaceIdBySessionId.set(sid.trim(), wsId)
+          }
+        }
+      }
+    }
+
+    return { archivedSet, pinnedSet, workspaceIdBySessionId, workspaceIdByPath }
+  }
+
+  function getArchivedSet(): ReadonlySet<string> {
+    return readWorkspaceIndexPassive().archivedSet
   }
 
   function buildPassiveSummaryFromLiveAgent(
     agent: DshAgentLike,
-    archivedSet: ReadonlySet<string>,
+    wsIndex: PassiveWorkspaceIndex,
   ): HostSessionSummary | undefined {
     const session = readLiveAgentSession(agent)
     const sessionId = optStr(agent.id) ?? optStr(session?.id)
     if (!sessionId) return undefined
     const header = session?.header
-    const archived = archivedSet.has(sessionId)
+    const cwd = header?.cwd ?? ''
+    const workspaceId =
+      wsIndex.workspaceIdBySessionId.get(sessionId) ??
+      (cwd ? wsIndex.workspaceIdByPath.get(cwd) : undefined)
+    const archived = wsIndex.archivedSet.has(sessionId)
+    const pinned = wsIndex.pinnedSet.has(sessionId)
     const state: HostSessionState = archived
       ? 'archived'
       : agent.status === 'running'
@@ -1121,19 +1917,27 @@ export function createDshEngineRuntime(
         : undefined
     const permissionMode = mapDshPresetToHostPermissionMode(preset)
     const origin = header?.origin === 'subagent' ? 'subagent' : 'user'
+    const lastSeq =
+      typeof session?.seq === 'number' && Number.isFinite(session.seq)
+        ? Math.max(0, Math.floor(session.seq) - 1)
+        : undefined
 
     return {
       sessionId,
       engineId: 'dsh',
       protocol: 'dsh',
-      cwd: header?.cwd ?? '',
+      cwd,
+      ...(workspaceId ? { workspaceId } : {}),
       state,
       archived,
+      ...(pinned ? { pinned: true } : {}),
+      agentAvailable: true,
       ...(typeof header?.createdAt === 'number' ? { createdAtMs: header.createdAt } : {}),
       ...(sel?.provider ? { provider: sel.provider } : {}),
       ...(sel?.model ? { model: sel.model } : {}),
       ...(sel?.reasoningEffort ? { effort: sel.reasoningEffort } : {}),
       ...(permissionMode ? { permissionMode } : {}),
+      ...(lastSeq !== undefined ? { lastSeq } : {}),
       origin,
       ...(header?.parentSession ? { parentSessionId: header.parentSession } : {}),
       capabilities: DSH_RUNTIME_CAPABILITIES,
@@ -1145,7 +1949,7 @@ export function createDshEngineRuntime(
    * `sessionController.resolveAgent`.
    */
   async function listDshSessionsPassive(): Promise<readonly HostSessionSummary[]> {
-    const archivedSet = getArchivedSet()
+    const wsIndex = readWorkspaceIndexPassive()
     const agents = readCtxService<DshAgentsLike>(ctx, 'agents')
     const permissionPresets = readCtxService<DshPermissionPresetsLike>(ctx, 'permissionPresets')
     const controller = readCtxService<DshSessionControllerLike>(ctx, 'sessionController')
@@ -1153,46 +1957,165 @@ export function createDshEngineRuntime(
     if (typeof controller?.list === 'function') {
       const result = await controller.list({}, new AbortController().signal)
       const items = result?.items ?? []
-      return items.map((item): HostSessionSummary => {
+      const mapped = items.map((item): HostSessionSummary => {
         const live = agents?.get?.(item.sessionId)
         const liveSession = readLiveAgentSession(live)
         const liveModel = live?.model?.current?.()
-        const proj = extractDshProjectionMetadata(item.projections?.values)
+        const origin = item.origin === 'subagent' ? 'subagent' : 'user'
+        const rawSubMode = parseSubagentMode(item.subagentMode)
+        const proj = extractDshProjectionMetadata(item.projections?.values, {
+          preferLastUsed: origin === 'subagent' && rawSubMode !== 'continuable',
+        })
         const livePreset =
           live?.session !== undefined && typeof permissionPresets?.current === 'function'
             ? mapDshPresetToHostPermissionMode(permissionPresets.current(live.session))
             : undefined
-        const archived = archivedSet.has(item.sessionId)
+        const archived = wsIndex.archivedSet.has(item.sessionId) || item.archived === true
+        const pinned =
+          wsIndex.pinnedSet.has(item.sessionId) || item.pinned === true
+            ? true
+            : item.pinned === false
+              ? false
+              : undefined
         const running = Boolean(item.running || live?.status === 'running')
-        const state: HostSessionState = archived ? 'archived' : running ? 'running' : 'idle'
+        const state: HostSessionState = archived
+          ? 'archived'
+          : proj.waitingApproval
+            ? 'approval'
+            : proj.waitingQuestion
+              ? 'question'
+              : running
+                ? 'running'
+                : 'idle'
+
+        const cwd = item.cwd ?? liveSession?.header?.cwd ?? ''
+        const workspaceId =
+          optStr(item.workspaceId) ??
+          proj.workspaceId ??
+          wsIndex.workspaceIdBySessionId.get(item.sessionId) ??
+          (cwd ? wsIndex.workspaceIdByPath.get(cwd) : undefined)
+        const title = optStr(item.title) ?? proj.title
+        const blank =
+          typeof item.blank === 'boolean' ? item.blank : proj.blank
+        const agentAvailable =
+          typeof item.agentAvailable === 'boolean'
+            ? item.agentAvailable
+            : live !== undefined
+              ? true
+              : undefined
+        const agentPreset = optStr(item.agentPreset) ?? proj.agentPreset
+        const archivedAtMs = finiteNum(item.archivedAtMs) ?? proj.archivedAtMs
+        const isWorktree =
+          typeof item.isWorktree === 'boolean' ? item.isWorktree : proj.isWorktree
+        const mainRepoRoot = optStr(item.mainRepoRoot) ?? proj.mainRepoRoot
+        const branch = optStr(item.branch) ?? proj.branch
+        const queuedCount = nonNegInt(item.queuedCount) ?? proj.queuedCount
 
         const provider = liveModel?.provider ?? proj.provider
         const model = liveModel?.model ?? proj.model
         const effort = liveModel?.reasoningEffort ?? proj.effort
-        const permissionMode = livePreset ?? proj.permissionMode
+        const permissionMode =
+          livePreset ??
+          proj.permissionMode ??
+          mapDshPresetToHostPermissionMode(item.permissionPreset)
         const createdAtMs =
-          typeof liveSession?.header?.createdAt === 'number'
+          finiteNum(item.createdAt) ??
+          (typeof liveSession?.header?.createdAt === 'number'
             ? liveSession.header.createdAt
+            : undefined)
+        const asOfSeq = nonNegInt(item.projections?.asOfSeq)
+        const liveLastSeq =
+          typeof liveSession?.seq === 'number' && Number.isFinite(liveSession.seq)
+            ? Math.max(0, Math.floor(liveSession.seq) - 1)
             : undefined
-        const origin = item.origin === 'subagent' ? 'subagent' : 'user'
+        const lastSeq = liveLastSeq ?? asOfSeq
+
+        const parentSessionId = optStr(item.parentSessionId) ?? proj.parentSessionId
+        const subagentMode = proj.subagentMode ?? rawSubMode
+        const subagentLabel = proj.subagentLabel ?? optStr(item.subagentLabel)
+        const subagentName = proj.subagentName ?? optStr(item.subagentName)
 
         return {
           sessionId: item.sessionId,
           engineId: 'dsh',
           protocol: 'dsh',
-          cwd: item.cwd ?? liveSession?.header?.cwd ?? '',
-          ...(proj.title ? { title: proj.title } : {}),
+          cwd,
+          ...(workspaceId ? { workspaceId } : {}),
+          ...(title ? { title } : {}),
           state,
           archived,
+          ...(archivedAtMs !== undefined ? { archivedAtMs } : {}),
+          ...(pinned !== undefined ? { pinned } : {}),
+          ...(blank !== undefined ? { blank } : {}),
+          ...(agentAvailable !== undefined ? { agentAvailable } : {}),
+          ...(agentPreset ? { agentPreset } : {}),
+          ...(isWorktree !== undefined ? { isWorktree } : {}),
+          ...(mainRepoRoot ? { mainRepoRoot } : {}),
+          ...(branch ? { branch } : {}),
           ...(createdAtMs !== undefined ? { createdAtMs } : {}),
           ...(typeof item.updatedAt === 'number' ? { lastActivityMs: item.updatedAt } : {}),
           ...(provider ? { provider } : {}),
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
           ...(permissionMode ? { permissionMode } : {}),
+          ...(lastSeq !== undefined ? { lastSeq } : {}),
+          ...(asOfSeq !== undefined ? { asOfSeq } : {}),
+          ...(queuedCount !== undefined ? { queuedCount } : {}),
+          ...(proj.pendingPermissions ? { pendingPermissions: proj.pendingPermissions } : {}),
+          ...(proj.usage ? { usage: proj.usage } : {}),
+          ...(proj.lastTelemetry ? { lastTelemetry: proj.lastTelemetry } : {}),
           origin,
-          ...(item.parentSessionId ? { parentSessionId: item.parentSessionId } : {}),
+          ...(parentSessionId ? { parentSessionId } : {}),
+          ...(subagentMode ? { subagentMode } : {}),
+          ...(subagentLabel ? { subagentLabel } : {}),
+          ...(subagentName ? { subagentName } : {}),
+          ...(proj.subagentTiming ? { subagentTiming: proj.subagentTiming } : {}),
+          ...(proj.subagentChildren ? { subagentChildren: proj.subagentChildren } : {}),
           capabilities: DSH_RUNTIME_CAPABILITIES,
+        }
+      })
+
+      // Passive second pass: cross-reference parent subagentChildren catalogs so
+      // cold DSH subagent rows carry parentSessionId, mode, label, and name.
+      const catalogByChildId = new Map<
+        string,
+        { readonly parentId: string; readonly child: HostSubagentChildSummary }
+      >()
+      for (const s of mapped) {
+        if (!s.subagentChildren) continue
+        for (const child of s.subagentChildren) {
+          catalogByChildId.set(child.id, { parentId: s.sessionId, child })
+        }
+      }
+      if (catalogByChildId.size === 0) return mapped
+
+      return mapped.map((s) => {
+        const cat = catalogByChildId.get(s.sessionId)
+        if (!cat) return s
+        const parentSessionId = s.parentSessionId ?? cat.parentId
+        const subagentMode =
+          s.subagentMode ?? (cat.child.mode !== 'external' ? cat.child.mode : undefined)
+        const subagentLabel = s.subagentLabel ?? cat.child.label
+        const subagentName = s.subagentName ?? cat.child.name
+        const title = s.title ?? subagentLabel ?? subagentName
+        if (
+          s.origin === 'subagent' &&
+          parentSessionId === s.parentSessionId &&
+          subagentMode === s.subagentMode &&
+          subagentLabel === s.subagentLabel &&
+          subagentName === s.subagentName &&
+          title === s.title
+        ) {
+          return s
+        }
+        return {
+          ...s,
+          origin: 'subagent' as const,
+          ...(title ? { title } : {}),
+          ...(parentSessionId ? { parentSessionId } : {}),
+          ...(subagentMode ? { subagentMode } : {}),
+          ...(subagentLabel ? { subagentLabel } : {}),
+          ...(subagentName ? { subagentName } : {}),
         }
       })
     }
@@ -1200,7 +2123,7 @@ export function createDshEngineRuntime(
     const liveList = agents?.list?.() ?? []
     const out: HostSessionSummary[] = []
     for (const agent of liveList) {
-      const summary = buildPassiveSummaryFromLiveAgent(agent, archivedSet)
+      const summary = buildPassiveSummaryFromLiveAgent(agent, wsIndex)
       if (summary) out.push(summary)
     }
     return out
@@ -1217,7 +2140,62 @@ export function createDshEngineRuntime(
     }
     const live = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(sessionId)
     if (!live) return undefined
-    return buildPassiveSummaryFromLiveAgent(live, getArchivedSet())
+    return buildPassiveSummaryFromLiveAgent(live, readWorkspaceIndexPassive())
+  }
+
+  function resolveDshEventsAddress(
+    sessionId: string,
+    summary: HostSessionSummary | undefined,
+    liveSession: DshSessionLike | undefined,
+  ): DshSessionEventsRequestLike['address'] {
+    const isSubagent =
+      summary?.origin === 'subagent' || liveSession?.header?.origin === 'subagent'
+    const parentSessionId =
+      summary?.parentSessionId ?? optStr(liveSession?.header?.parentSession)
+    if (isSubagent && parentSessionId) {
+      const rawMode = summary?.subagentMode
+      const mode: 'one-shot' | 'continuable' | 'unknown' =
+        rawMode === 'one-shot' || rawMode === 'continuable' || rawMode === 'unknown'
+          ? rawMode
+          : 'unknown'
+      return {
+        kind: 'subagent',
+        parentSessionId,
+        childSessionId: sessionId,
+        mode,
+      }
+    }
+    return { kind: 'session', sessionId }
+  }
+
+  async function lookupDshAttachmentMetadataPassive(
+    sessionId: string,
+    attachmentId: string,
+  ): Promise<MetisMessageAttachment | undefined> {
+    const controller = readCtxService<DshSessionControllerLike>(ctx, 'sessionController')
+    const liveAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(sessionId)
+    const liveSession = readLiveAgentSession(liveAgent)
+    let rawRecords: readonly unknown[] = []
+    try {
+      if (typeof controller?.events === 'function') {
+        const summary = await getDshSessionSummaryPassive(sessionId)
+        const address = resolveDshEventsAddress(sessionId, summary, liveSession)
+        const page = await controller.events({ address }, new AbortController().signal)
+        rawRecords = page?.records ?? []
+      } else if (typeof liveSession?.snapshotEvents === 'function') {
+        rawRecords = liveSession.snapshotEvents()
+      }
+    } catch {
+      return undefined
+    }
+    const normalized = normalizeDshEventsToMetis(sessionId, rawRecords)
+    for (let i = normalized.length - 1; i >= 0; i -= 1) {
+      const ev = normalized[i]
+      if (ev?.kind !== 'user_message' || !ev.attachments) continue
+      const hit = ev.attachments.find((att) => att.attachmentId === attachmentId)
+      if (hit) return hit
+    }
+    return undefined
   }
 
   async function setDshPermissionMode(
@@ -1253,6 +2231,7 @@ export function createDshEngineRuntime(
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'DSH 未注册 /permission 命令')
       }
       if (execution.result.kind === 'success') {
+        eventBus?.notify(sessionId)
         return
       }
       lastError = execution.result.text
@@ -1334,12 +2313,15 @@ export function createDshEngineRuntime(
       const finalProvider = selected?.provider ?? resolvedProvider
       const finalModel = selected?.model ?? resolvedModel
       const finalEffort = selected?.reasoningEffort ?? resolvedEffort
+      const updatedSummary = await getDshSessionSummaryPassive(req.sessionId)
+      eventBus?.notify(req.sessionId)
       return {
         ok: true,
         sessionId: req.sessionId,
         provider: finalProvider,
         model: finalModel,
         ...(finalEffort ? { reasoningEffort: finalEffort } : {}),
+        ...(updatedSummary ? { session: updatedSummary } : {}),
       }
     } catch (err) {
       rethrowDshError(err, `切换 DSH 会话 ${req.sessionId} 模型配置失败`)
@@ -1431,6 +2413,13 @@ export function createDshEngineRuntime(
       req: HostSessionPromptRequest,
       signal?: AbortSignal,
     ): Promise<HostSessionPromptResponse> {
+      if (getArchivedSet().has(req.sessionId)) {
+        throw new HostRuntimeError(
+          409,
+          'SESSION_ARCHIVED',
+          '该会话已归档，请先恢复后再发送消息',
+        )
+      }
       const effectiveSignal = signal ?? new AbortController().signal
       const delivery: 'queue' | 'steer' = req.mode === 'steer' ? 'steer' : 'queue'
       const requestId = optStr(req.requestId) ?? nextId()
@@ -1545,7 +2534,13 @@ export function createDshEngineRuntime(
             sessionId: req.sessionId,
             ...(req.stopActivity !== undefined ? { stopActivity: req.stopActivity } : {}),
           })
-          return { ok: true, sessionId: req.sessionId }
+          const summary = await getDshSessionSummaryPassive(req.sessionId)
+          eventBus?.notify(req.sessionId)
+          return {
+            ok: true,
+            sessionId: req.sessionId,
+            ...(summary ? { session: summary } : {}),
+          }
         } catch (err) {
           rethrowDshError(err, `归档 DSH 会话 ${req.sessionId} 失败`)
         }
@@ -1558,7 +2553,13 @@ export function createDshEngineRuntime(
             req.sessionId,
             req.stopActivity !== undefined ? { stopActivity: req.stopActivity } : undefined,
           )
-          return { ok: true, sessionId: req.sessionId }
+          const summary = await getDshSessionSummaryPassive(req.sessionId)
+          eventBus?.notify(req.sessionId)
+          return {
+            ok: true,
+            sessionId: req.sessionId,
+            ...(summary ? { session: summary } : {}),
+          }
         } catch (err) {
           rethrowDshError(err, `归档 DSH 会话 ${req.sessionId} 失败`)
         }
@@ -1575,7 +2576,13 @@ export function createDshEngineRuntime(
       if (typeof workspaceController?.unarchiveSession === 'function') {
         try {
           await workspaceController.unarchiveSession({ sessionId: req.sessionId })
-          return { ok: true, sessionId: req.sessionId }
+          const summary = await getDshSessionSummaryPassive(req.sessionId)
+          eventBus?.notify(req.sessionId)
+          return {
+            ok: true,
+            sessionId: req.sessionId,
+            ...(summary ? { session: summary } : {}),
+          }
         } catch (err) {
           rethrowDshError(err, `恢复 DSH 会话 ${req.sessionId} 失败`)
         }
@@ -1585,7 +2592,13 @@ export function createDshEngineRuntime(
       if (typeof workspaceRegistry?.unarchiveSession === 'function') {
         try {
           await workspaceRegistry.unarchiveSession(req.sessionId)
-          return { ok: true, sessionId: req.sessionId }
+          const summary = await getDshSessionSummaryPassive(req.sessionId)
+          eventBus?.notify(req.sessionId)
+          return {
+            ok: true,
+            sessionId: req.sessionId,
+            ...(summary ? { session: summary } : {}),
+          }
         } catch (err) {
           rethrowDshError(err, `恢复 DSH 会话 ${req.sessionId} 失败`)
         }
@@ -1602,10 +2615,127 @@ export function createDshEngineRuntime(
       )
     },
 
+    async respondPermission(
+      req: HostRespondPermissionRequest,
+    ): Promise<HostRespondPermissionResponse> {
+      // DSH live approvals are delivered and answered over the DSH WebSocket
+      // waterfall (`dsh-api-remotes` / `approval/request`). We intentionally do
+      // NOT install a competing `prepend: true` interceptor on `approval/request`
+      // here because doing so would break Desktop's live approval waterfall until
+      // a unified push stream replaces it. Desktop Main routes live DSH waterfall
+      // approvals to the waterfall and routes all other approvals here.
+      throw new HostRuntimeError(
+        501,
+        'UNSUPPORTED_OPERATION',
+        `DSH 会话 ${req.sessionId} 的实时审批请求由当前 WS 审批通道处理（requestId: ${req.requestId}）`,
+      )
+    },
+
+    async getSessionAttachment(
+      req: HostSessionAttachmentRequest,
+      signal?: AbortSignal,
+    ): Promise<HostSessionAttachmentResponse> {
+      const controller = readCtxService<DshSessionControllerLike>(ctx, 'sessionController')
+      if (typeof controller?.attachment !== 'function') {
+        throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'DSH 附件读取服务不可用')
+      }
+
+      let mediaType = optStr(req.mediaType)?.toLowerCase()
+      let bytes = finiteNum(req.bytes)
+      let width = finiteNum(req.width)
+      let height = finiteNum(req.height)
+      let name = optStr(req.name)
+      let originalDimensions: { readonly width: number; readonly height: number } | undefined =
+        req.originalWidth !== undefined && req.originalHeight !== undefined
+          ? { width: req.originalWidth, height: req.originalHeight }
+          : undefined
+
+      // When a caller omits DSH integrity hints (mediaType/bytes/width/height),
+      // passively resolve them from the session's events without waking cold agents.
+      if (
+        mediaType === undefined ||
+        bytes === undefined ||
+        width === undefined ||
+        height === undefined
+      ) {
+        const matched = await lookupDshAttachmentMetadataPassive(req.sessionId, req.attachmentId)
+        if (matched) {
+          mediaType = mediaType ?? matched.mediaType?.toLowerCase()
+          bytes = bytes ?? matched.bytes
+          width = width ?? matched.width
+          height = height ?? matched.height
+          name = name ?? matched.name
+          originalDimensions = originalDimensions ?? matched.originalDimensions
+        }
+      }
+
+      if (
+        !mediaType ||
+        bytes === undefined ||
+        width === undefined ||
+        height === undefined
+      ) {
+        throw new HostRuntimeError(
+          400,
+          'BAD_REQUEST',
+          'DSH 附件读取需要完整的 mediaType、bytes、width 与 height 元数据',
+        )
+      }
+      if (!ALLOWED_PROMPT_IMAGE_MEDIA_TYPES.has(mediaType)) {
+        throw new HostRuntimeError(
+          400,
+          'BAD_REQUEST',
+          `不支持的图片附件格式：${mediaType}`,
+        )
+      }
+
+      try {
+        const result = await controller.attachment(
+          {
+            sessionId: req.sessionId,
+            attachment: {
+              attachmentId: req.attachmentId,
+              mediaType,
+              bytes,
+              width,
+              height,
+              ...(name ? { name } : {}),
+              ...(originalDimensions ? { originalDimensions } : {}),
+            },
+          },
+          signal,
+        )
+        if (!result || typeof result.data !== 'string') {
+          throw new HostRuntimeError(404, 'ATTACHMENT_NOT_FOUND', '未找到附件数据')
+        }
+        const resAtt = isRecord(result.attachment) ? result.attachment : undefined
+        const resolvedName = optStr(resAtt?.name) ?? name
+        const resolvedAttachment: MetisMessageAttachment = {
+          type: 'image',
+          attachmentId: optStr(resAtt?.attachmentId) ?? req.attachmentId,
+          mediaType: optStr(resAtt?.mediaType) ?? mediaType,
+          bytes: finiteNum(resAtt?.bytes) ?? bytes,
+          width: finiteNum(resAtt?.width) ?? width,
+          height: finiteNum(resAtt?.height) ?? height,
+          ...(resolvedName ? { name: resolvedName } : {}),
+          ...(originalDimensions ? { originalDimensions } : {}),
+        }
+        return {
+          ok: true,
+          attachment: resolvedAttachment,
+          data: result.data,
+        }
+      } catch (err) {
+        rethrowDshError(err, `读取 DSH 会话 ${req.sessionId} 附件 ${req.attachmentId} 失败`)
+      }
+    },
+
     async getSessionEvents(query: HostSessionEventsQuery): Promise<HostSessionEventsResponse> {
       const controller = readCtxService<DshSessionControllerLike>(ctx, 'sessionController')
       const liveAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(query.sessionId)
       const liveSession = readLiveAgentSession(liveAgent)
+      const summary = await getDshSessionSummaryPassive(query.sessionId)
+      const address = resolveDshEventsAddress(query.sessionId, summary, liveSession)
 
       let rawRecords: readonly unknown[]
       let pageCursor: number | undefined
@@ -1614,9 +2744,7 @@ export function createDshEngineRuntime(
       if (typeof controller?.events === 'function') {
         try {
           const page = await controller.events(
-            {
-              address: { kind: 'session', sessionId: query.sessionId },
-            },
+            { address },
             new AbortController().signal,
           )
           rawRecords = page?.records ?? []
@@ -1637,6 +2765,15 @@ export function createDshEngineRuntime(
         throw new HostRuntimeError(404, 'SESSION_NOT_FOUND', `未找到 DSH 会话 ${query.sessionId}`)
       } else {
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'DSH 会话事件服务不可用')
+      }
+
+      let firstRecordSeq: number | undefined
+      for (const rec of rawRecords) {
+        const recSeq = extractDshRecordSeq(rec)
+        if (recSeq !== undefined) {
+          firstRecordSeq = recSeq
+          break
+        }
       }
 
       const normalized = normalizeDshEventsToMetis(query.sessionId, rawRecords)
@@ -1666,21 +2803,40 @@ export function createDshEngineRuntime(
         ? sliced[sliced.length - 1]!.seq
         : actualMaxSeq
       const hasMore = hasMoreByLimit
+      const truncated =
+        sinceSeq === 0
+          ? pageHasOlder
+          : pageHasOlder && firstRecordSeq !== undefined && firstRecordSeq > sinceSeq
 
-      const summary = await getDshSessionSummaryPassive(query.sessionId)
-      return {
+      const baseResponse: HostSessionEventsResponse = {
         sessionId: query.sessionId,
         protocol: 'dsh',
         events: sliced,
         lastSeq,
         hasMore,
-        ...(sinceSeq === 0 && pageHasOlder ? { truncated: true } : {}),
+        ...(truncated ? { truncated: true } : {}),
         ...(summary?.state ? { state: summary.state } : {}),
         ...(summary?.permissionMode ? { permissionMode: summary.permissionMode } : {}),
         ...(summary?.model ? { model: summary.model } : {}),
         ...(summary?.effort ? { effort: summary.effort } : {}),
         ...(summary?.title ? { title: summary.title } : {}),
+        ...(summary?.pendingPermissions ? { pendingPermissions: summary.pendingPermissions } : {}),
+        ...(summary?.usage ? { usage: summary.usage } : {}),
+        ...(summary?.lastTelemetry ? { lastTelemetry: summary.lastTelemetry } : {}),
+        ...(summary?.subagentChildren ? { subagentChildren: summary.subagentChildren } : {}),
+        ...(summary?.subagentTiming ? { subagentTiming: summary.subagentTiming } : {}),
+        ...(summary?.subagentLabel ? { subagentLabel: summary.subagentLabel } : {}),
+        ...(summary?.subagentName ? { subagentName: summary.subagentName } : {}),
+        ...(summary ? { session: summary } : {}),
       }
+      return {
+        ...baseResponse,
+        metaVersion: computeHostResponseMetaVersion(baseResponse),
+      }
+    },
+
+    getEventBus(): SessionEventBus | undefined {
+      return eventBus
     },
 
     async getPermissionMode(sessionId: string): Promise<HostPermissionMode | undefined> {
@@ -1755,6 +2911,31 @@ export function createDshEngineRuntime(
     ): Promise<SlashCommandExecuteResult> {
       const parsed = parseSlashCommandLine(req.line)
       if (!parsed) return { outcome: 'unmatched' }
+
+      if (getArchivedSet().has(req.sessionId)) {
+        throw new HostRuntimeError(
+          409,
+          'SESSION_ARCHIVED',
+          '该会话已归档，请先恢复后再执行命令',
+        )
+      }
+      const liveAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(req.sessionId)
+      if (readLiveAgentSession(liveAgent)?.header?.origin === 'subagent') {
+        throw new HostRuntimeError(400, 'SUBAGENT_READ_ONLY', '子代理会话暂不支持斜杠命令')
+      }
+      if (!liveAgent) {
+        const passiveSummary = await getDshSessionSummaryPassive(req.sessionId)
+        if (passiveSummary?.archived) {
+          throw new HostRuntimeError(
+            409,
+            'SESSION_ARCHIVED',
+            '该会话已归档，请先恢复后再执行命令',
+          )
+        }
+        if (passiveSummary?.origin === 'subagent') {
+          throw new HostRuntimeError(400, 'SUBAGENT_READ_ONLY', '子代理会话暂不支持斜杠命令')
+        }
+      }
 
       const agent = await resolveAgent(req.sessionId)
       const commands = readCtxService<DshCommandsLike>(ctx, 'commands')
@@ -1846,7 +3027,7 @@ function toMetisTurnTelemetry(
   const llmMs = finiteTelemetryNumber(raw.llmMs)
   const toolMs =
     finiteTelemetryNumber(raw.toolMs) ?? finiteTelemetryNumber(raw.toolDurationMs)
-  const totalMs = finiteTelemetryNumber(raw.totalMs)
+  const totalMs = finiteTelemetryNumber(raw.totalMs) ?? finiteTelemetryNumber(raw.durationMs)
   const outputTokens =
     finiteTelemetryNumber(raw.outputTokens) ?? finiteTelemetryNumber(raw.usage?.outputTokens)
   const thinkingMs = finiteTelemetryNumber(raw.thinkingMs)
@@ -1902,23 +3083,334 @@ function resolveCachedAcpSessionQuota(
   return undefined
 }
 
+function toHostPendingPermissions(
+  raw: readonly AcpPendingPermissionLike[] | undefined,
+): HostPendingPermissionSummary[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  return raw.map((perm): HostPendingPermissionSummary => {
+    const rawOptions: AcpPendingPermissionLike['options'] = Array.isArray(perm.options)
+      ? perm.options
+      : []
+    const options: MetisPermissionRequestOption[] = rawOptions
+      .map((opt): MetisPermissionRequestOption | undefined => {
+        const optionId = optStr(opt.optionId)
+        const label = optStr(opt.label) ?? optStr(opt.name) ?? optionId
+        if (!optionId || !label) return undefined
+        const kind = optStr(opt.kind)
+        return {
+          optionId,
+          label,
+          ...(kind ? { kind } : {}),
+        }
+      })
+      .filter((item): item is MetisPermissionRequestOption => item !== undefined)
+    const toolName = optStr(perm.toolName) ?? optStr(perm.title) ?? 'tool'
+    const callId = optStr(perm.toolCallId)
+    const title = optStr(perm.title)
+    const reason = optStr(perm.reason)
+    const command = typeof perm.command === 'string' ? perm.command : undefined
+    return {
+      requestId: perm.requestId,
+      toolName,
+      ...(callId ? { callId } : {}),
+      ...(title ? { title } : {}),
+      ...(reason ? { reason } : {}),
+      ...(command !== undefined ? { command } : {}),
+      ...(perm.rawInput !== undefined ? { rawInput: perm.rawInput } : {}),
+      ...(options.length > 0 ? { options } : {}),
+      ...(typeof perm.createdAtMs === 'number' && Number.isFinite(perm.createdAtMs)
+        ? { createdAtMs: perm.createdAtMs }
+        : {}),
+    }
+  })
+}
+
+function toHostUsageSummary(raw: AcpUsageLike | undefined): HostSessionUsageSummary | undefined {
+  if (!raw) return undefined
+  const contextUsedTokens = finiteNum(raw.contextUsedTokens)
+  const contextWindowTokens = finiteNum(raw.contextWindowTokens)
+  const inputTokens = finiteNum(raw.inputTokens)
+  const outputTokens = finiteNum(raw.outputTokens)
+  const cacheReadTokens = finiteNum(raw.cacheReadTokens) ?? finiteNum(raw.cachedReadTokens)
+  const cacheWriteTokens = finiteNum(raw.cacheWriteTokens) ?? finiteNum(raw.cachedWriteTokens)
+  let cacheHitPct = finiteNum(raw.cacheHitPct)
+  if (
+    cacheHitPct === undefined &&
+    (cacheReadTokens !== undefined || cacheWriteTokens !== undefined)
+  ) {
+    const totalIn = (inputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
+    cacheHitPct = totalIn > 0 ? Math.round(((cacheReadTokens ?? 0) / totalIn) * 100) : 0
+  }
+  const thoughtTokens = finiteNum(raw.thoughtTokens)
+  const totalTokens = finiteNum(raw.totalTokens)
+  const rawCurrency = optStr(raw.costCurrency)
+  const costCurrency = rawCurrency ? rawCurrency.toUpperCase() : undefined
+  const rawCostUsd = finiteNum(raw.costUsd)
+  const costUsd =
+    rawCostUsd !== undefined &&
+    rawCostUsd >= 0 &&
+    (costCurrency === undefined || costCurrency === 'USD')
+      ? rawCostUsd
+      : undefined
+  if (
+    contextUsedTokens === undefined &&
+    contextWindowTokens === undefined &&
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    cacheReadTokens === undefined &&
+    cacheWriteTokens === undefined &&
+    cacheHitPct === undefined &&
+    thoughtTokens === undefined &&
+    totalTokens === undefined &&
+    costUsd === undefined &&
+    costCurrency === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(contextUsedTokens !== undefined ? { contextUsedTokens } : {}),
+    ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(cacheHitPct !== undefined ? { cacheHitPct } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(costCurrency !== undefined ? { costCurrency } : {}),
+  }
+}
+
+function toHostTelemetrySummary(
+  raw: AcpTurnTelemetryLike | undefined,
+): HostSessionTelemetrySummary | undefined {
+  if (!raw) return undefined
+  const turnId = optStr(raw.turnId)
+  const startedAtMs = finiteNum(raw.startedAtMs)
+  const completedAtMs = finiteNum(raw.completedAtMs)
+  const tokPerSec = finiteNum(raw.tokPerSec) ?? finiteNum(raw.estimatedTokPerSec)
+  const ttftMs = finiteNum(raw.ttftMs)
+  const llmMs = finiteNum(raw.llmMs)
+  const toolMs = finiteNum(raw.toolMs) ?? finiteNum(raw.toolDurationMs)
+  const durationMs = finiteNum(raw.durationMs) ?? finiteNum(raw.totalMs)
+  const toolCallCount = finiteNum(raw.toolCallCount)
+  const outputChars = finiteNum(raw.outputChars)
+  const stopReason = optStr(raw.stopReason)
+  const usage = toHostUsageSummary(raw.usage)
+  if (
+    turnId === undefined &&
+    startedAtMs === undefined &&
+    completedAtMs === undefined &&
+    tokPerSec === undefined &&
+    ttftMs === undefined &&
+    llmMs === undefined &&
+    toolMs === undefined &&
+    durationMs === undefined &&
+    toolCallCount === undefined &&
+    outputChars === undefined &&
+    stopReason === undefined &&
+    usage === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(turnId ? { turnId } : {}),
+    ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+    ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+    ...(tokPerSec !== undefined ? { tokPerSec } : {}),
+    ...(ttftMs !== undefined ? { ttftMs } : {}),
+    ...(llmMs !== undefined ? { llmMs } : {}),
+    ...(toolMs !== undefined ? { toolMs } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(toolCallCount !== undefined ? { toolCallCount } : {}),
+    ...(outputChars !== undefined ? { outputChars } : {}),
+    ...(stopReason ? { stopReason } : {}),
+    ...(usage ? { usage } : {}),
+  }
+}
+
+function toHostEventsEngineSummary(
+  rawEngine: AcpSessionEventsResultLike['engine'],
+  session: AcpSessionViewLike,
+): HostSessionEventsEngineSummary | undefined {
+  if (!rawEngine) return undefined
+  const driverId = optStr(rawEngine.id) ?? session.driverId
+  const displayName = optStr(rawEngine.displayName) ?? optStr(session.driverName)
+  const quota = rawEngine.quota
+    ? toProviderQuotaSnapshot({
+        driverId,
+        ...(displayName ? { displayName } : {}),
+        snapshot: rawEngine.quota,
+        ...(rawEngine.tier ? { tier: rawEngine.tier } : {}),
+        ...(typeof rawEngine.quotaRefreshing === 'boolean'
+          ? { refreshing: rawEngine.quotaRefreshing }
+          : {}),
+        ...(rawEngine.quotaCooldownUntilMs !== undefined
+          ? { cooldownUntilMs: rawEngine.quotaCooldownUntilMs }
+          : {}),
+      })
+    : undefined
+  return {
+    engineId: driverId.startsWith('acp:') ? driverId : `acp:${driverId}`,
+    ...(displayName ? { displayName } : {}),
+    protocol: 'acp',
+    ...(rawEngine.tier ? { tier: rawEngine.tier } : {}),
+    ...(quota ? { quota } : {}),
+    ...(rawEngine.quotaCooldownUntilMs !== undefined
+      ? { quotaCooldownUntilMs: rawEngine.quotaCooldownUntilMs }
+      : {}),
+  }
+}
+
+function parseAcpMcpServerSpecs(raw: readonly unknown[] | undefined): AcpMcpServerSpecLike[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out: AcpMcpServerSpecLike[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) {
+      throw new HostRuntimeError(400, 'BAD_REQUEST', 'Invalid mcpServers entry: must be an object')
+    }
+    const name = optStr(item.name)
+    if (!name) {
+      throw new HostRuntimeError(400, 'BAD_REQUEST', 'Invalid mcpServers entry: missing name')
+    }
+    const estimatedSchemaBytes = finiteNum(item.estimatedSchemaBytes)
+    if (item.transport === 'http') {
+      const url = optStr(item.url)
+      if (!url) {
+        throw new HostRuntimeError(400, 'BAD_REQUEST', `Invalid http mcpServer "${name}": missing url`)
+      }
+      const headers = Array.isArray(item.headers)
+        ? item.headers
+            .filter(
+              (h): h is { readonly name: string; readonly value: string } =>
+                isRecord(h) && typeof h.name === 'string' && typeof h.value === 'string',
+            )
+            .map((h) => ({ name: h.name, value: h.value }))
+        : undefined
+      out.push({
+        transport: 'http',
+        name,
+        url,
+        ...(headers && headers.length > 0 ? { headers } : {}),
+        ...(estimatedSchemaBytes !== undefined ? { estimatedSchemaBytes } : {}),
+      })
+    } else {
+      const command = optStr(item.command)
+      if (!command) {
+        throw new HostRuntimeError(400, 'BAD_REQUEST', `Invalid stdio mcpServer "${name}": missing command`)
+      }
+      const args = Array.isArray(item.args)
+        ? item.args.filter((a): a is string => typeof a === 'string')
+        : undefined
+      const env = Array.isArray(item.env)
+        ? item.env
+            .filter(
+              (e): e is { readonly name: string; readonly value: string } =>
+                isRecord(e) && typeof e.name === 'string' && typeof e.value === 'string',
+            )
+            .map((e) => ({ name: e.name, value: e.value }))
+        : undefined
+      out.push({
+        ...(item.transport === 'stdio' ? { transport: 'stdio' as const } : {}),
+        name,
+        command,
+        ...(args && args.length > 0 ? { args } : {}),
+        ...(env && env.length > 0 ? { env } : {}),
+        ...(estimatedSchemaBytes !== undefined ? { estimatedSchemaBytes } : {}),
+      })
+    }
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function resolveAcpPermissionDispatch(
+  decision: HostPermissionDecision,
+  explicitOptionId: string | undefined,
+  explicitRememberSession: boolean | undefined,
+  options: readonly { readonly optionId: string; readonly kind?: string }[],
+): {
+  readonly optionId?: string
+  readonly cancel?: boolean
+  readonly rememberSession?: boolean
+} {
+  if (decision === 'cancel') {
+    return { cancel: true }
+  }
+  if (decision === 'reject') {
+    if (explicitOptionId) {
+      return { optionId: explicitOptionId }
+    }
+    const matched =
+      options.find((o) => /reject_once|deny_once/i.test(o.kind ?? o.optionId)) ??
+      options.find((o) => /reject|deny/i.test(o.kind ?? o.optionId))
+    if (matched) {
+      return { optionId: matched.optionId }
+    }
+    return { cancel: true }
+  }
+
+  // For both `allow_once` and `allow_session`, prefer a one-shot engine option
+  // when available because Metis Server records session-scoped permission grants
+  // itself, keeping future permission mode switches authoritative.
+  const rememberSession =
+    decision === 'allow_session'
+      ? (explicitRememberSession ?? true)
+      : explicitRememberSession === true
+  const resolvedOptionId =
+    explicitOptionId ??
+    options.find((o) => /allow_once|once/i.test(o.kind ?? o.optionId))?.optionId ??
+    options.find((o) => /allow/i.test(o.kind ?? o.optionId))?.optionId ??
+    options[0]?.optionId ??
+    'allow_once'
+
+  return {
+    optionId: resolvedOptionId,
+    ...(rememberSession ? { rememberSession: true } : {}),
+  }
+}
+
 function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessionSummary {
   const archived = Boolean(session.archived)
-  const state = mapAcpTrackedStateToHostState(session.state, archived)
+  const pendingPermissions = toHostPendingPermissions(session.pendingPermissions)
+  const state =
+    !archived && pendingPermissions && pendingPermissions.length > 0
+      ? 'approval'
+      : mapAcpTrackedStateToHostState(session.state, archived)
   const origin = session.origin === 'subagent' ? 'subagent' : 'user'
   const subagentMode = parseSubagentMode(session.subagentMode)
   const engineId = `acp:${session.driverId}`
+  const engineDisplayName = optStr(session.driverName)
+  const tier =
+    typeof session.tier === 'string'
+      ? optStr(session.tier)
+      : session.tier
+        ? (optStr(session.tier.name) ?? optStr(session.tier.id))
+        : undefined
   const configOptions = toHostSessionConfigOptions(session.configOptions)
   const pendingQuestions = toHostPendingQuestions(session)
+  const availableCommands = Array.isArray(session.availableCommands)
+    ? normalizeAcpCommands(session.availableCommands)
+    : undefined
+  const usage = toHostUsageSummary(session.usage)
+  const lastTelemetry = toHostTelemetrySummary(session.lastTelemetry)
 
   return {
     sessionId: session.sessionId,
     engineId,
+    ...(engineDisplayName ? { engineDisplayName } : {}),
     protocol: 'acp',
     cwd: session.cwd ?? '',
     ...(session.title ? { title: session.title } : {}),
     state,
     archived,
+    ...(typeof session.archivedAtMs === 'number' && Number.isFinite(session.archivedAtMs)
+      ? { archivedAtMs: session.archivedAtMs }
+      : {}),
+    ...(typeof session.cwdExists === 'boolean' ? { cwdExists: session.cwdExists } : {}),
+    ...(typeof session.isWorktree === 'boolean' ? { isWorktree: session.isWorktree } : {}),
+    ...(session.mainRepoRoot ? { mainRepoRoot: session.mainRepoRoot } : {}),
+    ...(session.branch ? { branch: session.branch } : {}),
     ...(typeof session.createdAtMs === 'number' ? { createdAtMs: session.createdAtMs } : {}),
     ...(typeof session.lastActivityMs === 'number'
       ? { lastActivityMs: session.lastActivityMs }
@@ -1927,20 +3419,42 @@ function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessionSummar
     ...(session.model ? { model: session.model } : {}),
     ...(session.thoughtLevel ? { effort: session.thoughtLevel } : {}),
     permissionMode: session.permissionMode,
+    ...(typeof session.lastSeq === 'number' && Number.isFinite(session.lastSeq)
+      ? { lastSeq: session.lastSeq }
+      : {}),
+    ...(tier ? { tier } : {}),
+    ...(configOptions.length > 0 ? { configOptions } : {}),
+    ...(availableCommands ? { availableCommands } : {}),
+    ...(pendingPermissions ? { pendingPermissions } : {}),
+    ...(usage ? { usage } : {}),
+    ...(lastTelemetry ? { lastTelemetry } : {}),
     origin,
     ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
     ...(subagentMode ? { subagentMode } : {}),
+    ...(session.subagentLabel ? { subagentLabel: session.subagentLabel } : {}),
+    ...(session.subagentName ? { subagentName: session.subagentName } : {}),
+    ...(typeof session.subagentCanCancel === 'boolean'
+      ? { subagentCanCancel: session.subagentCanCancel }
+      : {}),
+    ...(session.subagentTiming ? { subagentTiming: session.subagentTiming } : {}),
+    ...(session.subagentChildren ? { subagentChildren: session.subagentChildren } : {}),
     ...(session.plan !== undefined ? { plan: session.plan } : {}),
-    ...(configOptions.length > 0 ? { configOptions } : {}),
     ...(pendingQuestions.length > 0 ? { pendingQuestions } : {}),
     capabilities: ACP_RUNTIME_CAPABILITIES,
   }
 }
 
 export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEngineRuntime {
+  async function ensureLoaded(): Promise<void> {
+    if (typeof acpService.ensurePersistedSessionsLoaded === 'function') {
+      await acpService.ensurePersistedSessionsLoaded()
+    }
+  }
+
   async function applyAcpConfig(
     req: HostSessionConfigRequest,
   ): Promise<HostSessionConfigResponse> {
+    await ensureLoaded()
     if (typeof acpService.setConfigOption !== 'function') {
       throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 配置服务不可用')
     }
@@ -1970,9 +3484,10 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
       )
     }
 
+    let lastReturnedOptions: unknown
     if (configId && configValue !== undefined) {
       const targetId = resolveHostConfigOptionId(configOptions, configId)
-      await acpService.setConfigOption({
+      lastReturnedOptions = await acpService.setConfigOption({
         sessionId: req.sessionId,
         configId: targetId,
         value: configValue,
@@ -1981,7 +3496,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
 
     if (model) {
       const targetId = resolveHostConfigOptionId(configOptions, 'model')
-      await acpService.setConfigOption({
+      lastReturnedOptions = await acpService.setConfigOption({
         sessionId: req.sessionId,
         configId: targetId,
         value: model,
@@ -1990,7 +3505,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
 
     if (reasoningEffort) {
       const targetId = resolveHostConfigOptionId(configOptions, 'effort')
-      await acpService.setConfigOption({
+      lastReturnedOptions = await acpService.setConfigOption({
         sessionId: req.sessionId,
         configId: targetId,
         value: reasoningEffort,
@@ -2000,16 +3515,19 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     const updated = acpService.getSessionSummary(req.sessionId) ?? session
     const finalModel = updated.model ?? model
     const finalEffort = updated.thoughtLevel ?? reasoningEffort
-    const normalizedConfigOptions: readonly HostSessionConfigOption[] = toHostSessionConfigOptions(
-      updated.configOptions,
-    )
+    const normalizedFromSession = toHostSessionConfigOptions(updated.configOptions)
+    const resolvedConfigOptions =
+      normalizedFromSession.length > 0
+        ? normalizedFromSession
+        : toHostSessionConfigOptions(lastReturnedOptions)
     return {
       ok: true,
       sessionId: req.sessionId,
       provider: `acp:${updated.driverId}`,
       ...(finalModel ? { model: finalModel } : {}),
       ...(finalEffort ? { reasoningEffort: finalEffort } : {}),
-      ...(normalizedConfigOptions.length > 0 ? { configOptions: normalizedConfigOptions } : {}),
+      ...(resolvedConfigOptions.length > 0 ? { configOptions: resolvedConfigOptions } : {}),
+      session: toAcpHostSessionSummary(updated),
     }
   }
 
@@ -2069,6 +3587,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     },
 
     async listSessions(): Promise<readonly HostSessionSummary[]> {
+      await ensureLoaded()
       if (typeof acpService.refreshAgySubagents === 'function') {
         await acpService.refreshAgySubagents().catch(() => {})
       }
@@ -2076,6 +3595,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     },
 
     async getSessionSummary(sessionId: string): Promise<HostSessionSummary | undefined> {
+      await ensureLoaded()
       const session = acpService.getSessionSummary(sessionId)
       return session ? toAcpHostSessionSummary(session) : undefined
     },
@@ -2097,7 +3617,28 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
         )
       }
 
-      const created = await acpService.createSession({ driverId, cwd })
+      const additionalDirectories = Array.isArray(req.additionalDirectories)
+        ? req.additionalDirectories
+            .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+            .map((d) => d.trim())
+        : undefined
+      const mcpServers = parseAcpMcpServerSpecs(req.mcpServers)
+      const title = optStr(req.title)
+      const mainRepoRoot = optStr(req.mainRepoRoot)
+      const branch = optStr(req.branch)
+
+      const created = await acpService.createSession({
+        driverId,
+        cwd,
+        ...(additionalDirectories && additionalDirectories.length > 0
+          ? { additionalDirectories }
+          : {}),
+        ...(mcpServers ? { mcpServers } : {}),
+        ...(title ? { title } : {}),
+        ...(typeof req.isWorktree === 'boolean' ? { isWorktree: req.isWorktree } : {}),
+        ...(mainRepoRoot ? { mainRepoRoot } : {}),
+        ...(branch ? { branch } : {}),
+      })
       if (req.permissionMode) {
         await acpService.setPermissionMode(created.sessionId, req.permissionMode)
       }
@@ -2118,6 +3659,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     },
 
     async sendPrompt(req: HostSessionPromptRequest): Promise<HostSessionPromptResponse> {
+      await ensureLoaded()
       const session = acpService.getSessionSummary(req.sessionId)
       if (!session) {
         throw new HostRuntimeError(404, 'SESSION_NOT_FOUND', `未找到 ACP 会话 ${req.sessionId}`)
@@ -2140,7 +3682,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
         )
       }
 
-      const blocks = buildAcpPromptBlocks(req.text, req.attachments)
+      const blocks = buildAcpPromptBlocks(req.text, req.attachments, req.resourceLinks)
       await acpService.startPromptAsync({
         sessionId: req.sessionId,
         text: req.text,
@@ -2155,6 +3697,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     },
 
     async cancelSession(req: HostSessionCancelRequest): Promise<HostSessionCancelResponse> {
+      await ensureLoaded()
       if (typeof acpService.cancelSession !== 'function') {
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 取消服务不可用')
       }
@@ -2171,36 +3714,138 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     },
 
     async archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse> {
+      await ensureLoaded()
       if (typeof acpService.archiveSession !== 'function') {
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 归档服务不可用')
       }
-      await acpService.archiveSession(
+      const raw = await acpService.archiveSession(
         req.sessionId,
         req.stopActivity !== undefined ? { force: req.stopActivity } : undefined,
       )
-      return { ok: true, sessionId: req.sessionId }
+      const affectedSessionIds =
+        isRecord(raw) && Array.isArray(raw.affectedSessionIds)
+          ? raw.affectedSessionIds.filter(
+              (id): id is string => typeof id === 'string' && id.trim().length > 0,
+            )
+          : undefined
+      const rawSession =
+        isRecord(raw) && isRecord(raw.session)
+          ? (raw.session as unknown as AcpSessionViewLike)
+          : acpService.getSessionSummary(req.sessionId)
+      return {
+        ok: true,
+        sessionId: req.sessionId,
+        ...(rawSession ? { session: toAcpHostSessionSummary(rawSession) } : {}),
+        ...(affectedSessionIds && affectedSessionIds.length > 0 ? { affectedSessionIds } : {}),
+      }
     },
 
     async restoreSession(req: HostSessionRestoreRequest): Promise<HostSessionMutationResponse> {
+      await ensureLoaded()
       if (typeof acpService.restoreSession !== 'function') {
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 恢复服务不可用')
       }
-      await acpService.restoreSession(req.sessionId)
-      return { ok: true, sessionId: req.sessionId }
+      const raw = await acpService.restoreSession(req.sessionId)
+      const affectedSessionIds =
+        isRecord(raw) && Array.isArray(raw.affectedSessionIds)
+          ? raw.affectedSessionIds.filter(
+              (id): id is string => typeof id === 'string' && id.trim().length > 0,
+            )
+          : undefined
+      const rawSession =
+        isRecord(raw) && isRecord(raw.session)
+          ? (raw.session as unknown as AcpSessionViewLike)
+          : acpService.getSessionSummary(req.sessionId)
+      return {
+        ok: true,
+        sessionId: req.sessionId,
+        ...(rawSession ? { session: toAcpHostSessionSummary(rawSession) } : {}),
+        ...(affectedSessionIds && affectedSessionIds.length > 0 ? { affectedSessionIds } : {}),
+      }
     },
 
     async deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse> {
+      await ensureLoaded()
       if (typeof acpService.deleteSession !== 'function') {
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 删除服务不可用')
       }
-      await acpService.deleteSession(
+      const raw = await acpService.deleteSession(
         req.sessionId,
         req.force !== undefined ? { force: req.force } : undefined,
       )
-      return { ok: true, sessionId: req.sessionId }
+      const affectedSessionIds =
+        isRecord(raw) && Array.isArray(raw.affectedSessionIds)
+          ? raw.affectedSessionIds.filter(
+              (id): id is string => typeof id === 'string' && id.trim().length > 0,
+            )
+          : undefined
+      return {
+        ok: true,
+        sessionId: req.sessionId,
+        ...(affectedSessionIds && affectedSessionIds.length > 0 ? { affectedSessionIds } : {}),
+      }
+    },
+
+    async respondPermission(
+      req: HostRespondPermissionRequest,
+    ): Promise<HostRespondPermissionResponse> {
+      await ensureLoaded()
+      if (typeof acpService.respondPermission !== 'function') {
+        throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 权限审批服务不可用')
+      }
+      const session = acpService.getSessionSummary(req.sessionId)
+      if (!session) {
+        throw new HostRuntimeError(404, 'SESSION_NOT_FOUND', `未找到 ACP 会话 ${req.sessionId}`)
+      }
+      const pending = session.pendingPermissions?.find((p) => p.requestId === req.requestId)
+      const dispatch = resolveAcpPermissionDispatch(
+        req.decision,
+        optStr(req.optionId),
+        req.rememberSession,
+        pending?.options ?? [],
+      )
+      await acpService.respondPermission({
+        sessionId: req.sessionId,
+        requestId: req.requestId,
+        ...(dispatch.optionId ? { optionId: dispatch.optionId } : {}),
+        ...(dispatch.cancel ? { cancel: true } : {}),
+        ...(dispatch.rememberSession ? { rememberSession: true } : {}),
+      })
+      const updated = acpService.getSessionSummary(req.sessionId)
+      return {
+        ok: true,
+        sessionId: req.sessionId,
+        requestId: req.requestId,
+        decision: req.decision,
+        ...(updated ? { session: toAcpHostSessionSummary(updated) } : {}),
+      }
+    },
+
+    async getSessionAttachment(
+      req: HostSessionAttachmentRequest,
+    ): Promise<HostSessionAttachmentResponse> {
+      await ensureLoaded()
+      if (typeof acpService.getSessionAttachment !== 'function') {
+        throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 附件读取服务不可用')
+      }
+      const res = await acpService.getSessionAttachment(req.sessionId, req.attachmentId)
+      return {
+        ok: true,
+        attachment: {
+          type: 'image',
+          attachmentId: res.attachment.attachmentId,
+          mediaType: res.attachment.mediaType,
+          bytes: res.attachment.bytes,
+          ...(res.attachment.name ? { name: res.attachment.name } : {}),
+          ...(res.attachment.width !== undefined ? { width: res.attachment.width } : {}),
+          ...(res.attachment.height !== undefined ? { height: res.attachment.height } : {}),
+        },
+        data: res.data,
+      }
     },
 
     async getSessionEvents(query: HostSessionEventsQuery): Promise<HostSessionEventsResponse> {
+      await ensureLoaded()
       if (typeof acpService.getSessionEvents !== 'function') {
         throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'ACP 事件服务不可用')
       }
@@ -2218,9 +3863,16 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
           : undefined
 
       const raw = acpService.getSessionEvents(query.sessionId, sinceSeq)
+      const hasPriorMessages =
+        raw.hasPriorMessages !== undefined
+          ? raw.hasPriorMessages
+          : sinceSeq > 0 && !raw.resetRequired
       const normalized = normalizeAcpEventsToMetis(query.sessionId, raw.events, undefined, {
         driverId: raw.session.driverId,
         displayName: raw.engine?.displayName ?? raw.session.driverName,
+        ...(raw.session.origin ? { origin: raw.session.origin } : {}),
+        ...(raw.session.parentSessionId ? { parentSessionId: raw.session.parentSessionId } : {}),
+        ...(hasPriorMessages ? { hasPriorMessages: true } : {}),
         ...(raw.engine?.tier ? { tier: raw.engine.tier } : {}),
         ...(raw.engine?.quotaCooldownUntilMs !== undefined
           ? { cooldownUntilMs: raw.engine.quotaCooldownUntilMs }
@@ -2241,39 +3893,65 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
           ? sessionMaxSeq
           : sinceSeq
 
-      const state = mapAcpTrackedStateToHostState(raw.session.state, raw.session.archived)
-      const availableCommands = normalizeAcpCommands(raw.session.availableCommands ?? [])
-      const configOptions = toHostSessionConfigOptions(raw.session.configOptions)
+      const summary = toAcpHostSessionSummary(raw.session)
+      const availableCommands = summary.availableCommands ?? []
       const pendingQuestions = toHostPendingQuestions(raw.session)
       const turnTelemetry = toMetisTurnTelemetry(raw.session.lastTelemetry)
       const quota = resolveCachedAcpSessionQuota(acpService, raw)
+      const engine = toHostEventsEngineSummary(raw.engine, raw.session)
 
-      return {
+      const baseResponse: HostSessionEventsResponse = {
         sessionId: query.sessionId,
         protocol: 'acp',
         events: sliced,
         lastSeq,
         hasMore,
         ...(raw.resetRequired ? { truncated: true } : {}),
-        state,
+        state: summary.state,
         permissionMode: raw.session.permissionMode,
-        ...(raw.session.model ? { model: raw.session.model } : {}),
-        ...(raw.session.thoughtLevel ? { effort: raw.session.thoughtLevel } : {}),
-        ...(raw.session.title ? { title: raw.session.title } : {}),
+        ...(summary.model ? { model: summary.model } : {}),
+        ...(summary.effort ? { effort: summary.effort } : {}),
+        ...(summary.title ? { title: summary.title } : {}),
         ...(raw.session.plan !== undefined ? { plan: raw.session.plan } : {}),
-        ...(configOptions.length > 0 ? { configOptions } : {}),
         ...(pendingQuestions.length > 0 ? { pendingQuestions } : {}),
         availableCommands,
+        ...(summary.pendingPermissions ? { pendingPermissions: summary.pendingPermissions } : {}),
+        ...(summary.configOptions ? { configOptions: summary.configOptions } : {}),
+        ...(summary.usage ? { usage: summary.usage } : {}),
+        ...(summary.lastTelemetry ? { lastTelemetry: summary.lastTelemetry } : {}),
         ...(turnTelemetry ? { turnTelemetry } : {}),
         ...(quota ? { quota } : {}),
+        ...(summary.subagentChildren ? { subagentChildren: summary.subagentChildren } : {}),
+        ...(summary.subagentTiming ? { subagentTiming: summary.subagentTiming } : {}),
+        ...(summary.subagentLabel ? { subagentLabel: summary.subagentLabel } : {}),
+        ...(summary.subagentName ? { subagentName: summary.subagentName } : {}),
+        ...(summary.subagentCanCancel !== undefined
+          ? { subagentCanCancel: summary.subagentCanCancel }
+          : {}),
+        session: summary,
+        ...(engine ? { engine } : {}),
+      }
+      const quotaRevision =
+        typeof acpService.getQuotaRevision === 'function'
+          ? acpService.getQuotaRevision()
+          : undefined
+      return {
+        ...baseResponse,
+        metaVersion: raw.metaVersion ?? computeHostResponseMetaVersion(baseResponse, quotaRevision),
       }
     },
 
+    getEventBus(): SessionEventBus | undefined {
+      return typeof acpService.getEventBus === 'function' ? acpService.getEventBus() : undefined
+    },
+
     async getPermissionMode(sessionId: string): Promise<HostPermissionMode | undefined> {
+      await ensureLoaded()
       return acpService.getSessionSummary(sessionId)?.permissionMode
     },
 
     async setPermissionMode(sessionId: string, mode: HostPermissionMode): Promise<void> {
+      await ensureLoaded()
       const session = acpService.getSessionSummary(sessionId)
       if (session?.origin === 'subagent') {
         throw new HostRuntimeError(400, 'SUBAGENT_READ_ONLY', '子代理会话不支持修改权限模式')
@@ -2314,6 +3992,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     async listNativeCommands(
       query: SlashCommandListQuery,
     ): Promise<readonly SlashCommandDescriptor[]> {
+      await ensureLoaded()
       if (query.sessionId) {
         const session = acpService.getSessionSummary(query.sessionId)
         if (!session) return []
@@ -2343,6 +4022,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
     async executeNativeCommand(
       req: SlashCommandExecuteRequest,
     ): Promise<SlashCommandExecuteResult> {
+      await ensureLoaded()
       const parsed = parseSlashCommandLine(req.line)
       if (!parsed) return { outcome: 'unmatched' }
 
@@ -2385,11 +4065,39 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
 // MetisHostRuntime: Unified Strategy Hub
 // ---------------------------------------------------------------------------
 
+export interface MetisHostRuntimeOptions {
+  /** Shared session event bus for long-poll wakeup across all hosted engines. */
+  readonly eventBus?: SessionEventBus
+  /** Coalesce micro-batch window in ms for long-poll wakeup (default: `40`). */
+  readonly coalesceMs?: number
+}
+
 export class MetisHostRuntime {
   private readonly runtimes: HostEngineRuntime[]
+  private readonly explicitEventBus?: SessionEventBus
+  private readonly coalesceMs: number
 
-  constructor(runtimes: readonly HostEngineRuntime[] = []) {
+  constructor(
+    runtimes: readonly HostEngineRuntime[] = [],
+    options: MetisHostRuntimeOptions = {},
+  ) {
     this.runtimes = [...runtimes]
+    this.explicitEventBus = options.eventBus
+    this.coalesceMs =
+      typeof options.coalesceMs === 'number' &&
+      Number.isFinite(options.coalesceMs) &&
+      options.coalesceMs >= 0
+        ? Math.floor(options.coalesceMs)
+        : DEFAULT_SESSION_EVENT_COALESCE_MS
+  }
+
+  getEventBus(): SessionEventBus | undefined {
+    if (this.explicitEventBus) return this.explicitEventBus
+    for (const runtime of this.runtimes) {
+      const bus = runtime.getEventBus?.()
+      if (bus) return bus
+    }
+    return undefined
   }
 
   registerRuntime(runtime: HostEngineRuntime): void {
@@ -2521,9 +4229,103 @@ export class MetisHostRuntime {
     return runtime.deleteSession(req)
   }
 
-  async getSessionEvents(query: HostSessionEventsQuery): Promise<HostSessionEventsResponse> {
+  async getSessionEvents(
+    query: HostSessionEventsQuery,
+    signal?: AbortSignal,
+  ): Promise<HostSessionEventsResponse> {
     const runtime = this.resolveRuntimeForSession(query.sessionId)
-    return runtime.getSessionEvents(query)
+    const sinceSeq =
+      typeof query.sinceSeq === 'number' && Number.isFinite(query.sinceSeq) && query.sinceSeq > 0
+        ? Math.floor(query.sinceSeq)
+        : 0
+    const waitMs = clampSessionEventsWaitMs(query.waitMs)
+    const clientMetaVersion = optStr(query.metaVersion)
+    const eventBus = runtime.getEventBus?.() ?? this.getEventBus()
+
+    const readNormalized = async (): Promise<HostSessionEventsResponse> => {
+      const res = await runtime.getSessionEvents(query, signal)
+      if (res.metaVersion) return res
+      const quotaRev =
+        typeof runtime.getQuotaRevision === 'function' ? runtime.getQuotaRevision() : undefined
+      return {
+        ...res,
+        metaVersion: computeHostResponseMetaVersion(res, quotaRev),
+      }
+    }
+
+    let result = await readNormalized()
+    const metaAlreadyChanged =
+      clientMetaVersion !== undefined &&
+      result.metaVersion !== undefined &&
+      clientMetaVersion !== result.metaVersion
+
+    if (
+      result.events.length === 0 &&
+      !result.truncated &&
+      !metaAlreadyChanged &&
+      waitMs > 0 &&
+      !signal?.aborted &&
+      eventBus
+    ) {
+      const waitResult = await eventBus.waitForChange(query.sessionId, {
+        waitMs,
+        coalesceMs: this.coalesceMs,
+        signal,
+      })
+      if (waitResult === 'notified' && !signal?.aborted) {
+        result = await readNormalized()
+      }
+    }
+
+    if (
+      query.includeMeta === false &&
+      sinceSeq > 0 &&
+      !result.truncated &&
+      clientMetaVersion !== undefined &&
+      result.metaVersion !== undefined &&
+      clientMetaVersion === result.metaVersion
+    ) {
+      const {
+        engine: _engine,
+        availableCommands: _availableCommands,
+        configOptions: _configOptions,
+        session: _session,
+        ...compact
+      } = result
+      return compact
+    }
+
+    return result
+  }
+
+  async respondPermission(
+    req: HostRespondPermissionRequest,
+    signal?: AbortSignal,
+  ): Promise<HostRespondPermissionResponse> {
+    const runtime = this.resolveRuntimeForSession(req.sessionId)
+    if (typeof runtime.respondPermission !== 'function') {
+      throw new HostRuntimeError(
+        501,
+        'UNSUPPORTED_OPERATION',
+        `运行时「${runtime.id}」暂不支持通过统一接口响应审批请求`,
+      )
+    }
+    return runtime.respondPermission(req, signal)
+  }
+
+  async getSessionAttachment(
+    req: HostSessionAttachmentRequest,
+    signal?: AbortSignal,
+  ): Promise<HostSessionAttachmentResponse> {
+    const runtime = this.resolveRuntimeForSession(req.sessionId)
+    if (typeof runtime.getSessionAttachment !== 'function') {
+      throw new HostRuntimeError(
+        501,
+        'UNSUPPORTED_OPERATION',
+        `运行时「${runtime.id}」暂不支持读取会话附件`,
+      )
+    }
+    return runtime.getSessionAttachment(req, signal)
   }
 
   async listCommands(query: SlashCommandListQuery = {}): Promise<readonly SlashCommandDescriptor[]> {
@@ -3182,8 +4984,18 @@ export function createHostRuntimeFetchHandler(
         const workspaceId = optStr(body.workspaceId)
         const sessionId = optStr(body.sessionId)
         const agentPreset = optStr(body.agentPreset)
+        const title = optStr(body.title)
         const model = optStr(body.model)
         const reasoningEffort = optStr(body.reasoningEffort)
+        const additionalDirectories = Array.isArray(body.additionalDirectories)
+          ? body.additionalDirectories
+              .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+              .map((d) => d.trim())
+          : undefined
+        const mcpServers = Array.isArray(body.mcpServers) ? body.mcpServers : undefined
+        const isWorktree = typeof body.isWorktree === 'boolean' ? body.isWorktree : undefined
+        const mainRepoRoot = optStr(body.mainRepoRoot)
+        const branch = optStr(body.branch)
 
         const result = await hostRuntime.createSession({
           ...(provider ? { provider } : {}),
@@ -3191,9 +5003,17 @@ export function createHostRuntimeFetchHandler(
           ...(workspaceId ? { workspaceId } : {}),
           ...(sessionId ? { sessionId } : {}),
           ...(agentPreset ? { agentPreset } : {}),
+          ...(title ? { title } : {}),
           ...(permissionMode ? { permissionMode } : {}),
           ...(model ? { model } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(additionalDirectories && additionalDirectories.length > 0
+            ? { additionalDirectories }
+            : {}),
+          ...(mcpServers && mcpServers.length > 0 ? { mcpServers } : {}),
+          ...(isWorktree !== undefined ? { isWorktree } : {}),
+          ...(mainRepoRoot ? { mainRepoRoot } : {}),
+          ...(branch ? { branch } : {}),
         })
         return jsonResponse(result)
       }
@@ -3205,12 +5025,14 @@ export function createHostRuntimeFetchHandler(
         const hasText = rawText.trim().length > 0
         const attachments = parsePromptAttachments(body.attachments)
         const hasAttachments = attachments !== undefined && attachments.length > 0
-        if (!sessionId || (!hasText && !hasAttachments)) {
+        const resourceLinks = parsePromptResourceLinks(body.resourceLinks)
+        const hasResourceLinks = resourceLinks !== undefined && resourceLinks.length > 0
+        if (!sessionId || (!hasText && !hasAttachments && !hasResourceLinks)) {
           return jsonResponse(
             {
               ok: false,
               code: 'BAD_REQUEST',
-              error: 'Missing required fields: sessionId and text (or attachments)',
+              error: 'Missing required fields: sessionId and text (or attachments/resourceLinks)',
             },
             400,
           )
@@ -3238,6 +5060,7 @@ export function createHostRuntimeFetchHandler(
             sessionId,
             text: rawText,
             ...(hasAttachments ? { attachments } : {}),
+            ...(hasResourceLinks ? { resourceLinks } : {}),
             ...(deliveryMode ? { mode: deliveryMode } : {}),
             ...(requestId ? { requestId } : {}),
             ...(typeof body.isSubagent === 'boolean' ? { isSubagent: body.isSubagent } : {}),
@@ -3319,6 +5142,37 @@ export function createHostRuntimeFetchHandler(
         return jsonResponse(result)
       }
 
+      if (pathname === METIS_RUNTIME_ROUTES.sessionPermission && method === 'POST') {
+        const body = await readJsonObject(request)
+        const sessionId = optStr(body.sessionId)
+        const requestId = optStr(body.requestId)
+        const decision = parseHostPermissionDecision(body.decision)
+        if (!sessionId || !requestId || !decision) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: `Missing or invalid fields: sessionId, requestId, and decision (${HOST_PERMISSION_DECISIONS.join(' | ')})`,
+            },
+            400,
+          )
+        }
+        const optionId = optStr(body.optionId)
+        const rememberSession =
+          typeof body.rememberSession === 'boolean' ? body.rememberSession : undefined
+        const result = await hostRuntime.respondPermission(
+          {
+            sessionId,
+            requestId,
+            decision,
+            ...(optionId ? { optionId } : {}),
+            ...(rememberSession !== undefined ? { rememberSession } : {}),
+          },
+          request.signal,
+        )
+        return jsonResponse(result)
+      }
+
       if (pathname === METIS_RUNTIME_ROUTES.sessionQuestion && method === 'POST') {
         const body = await readJsonObject(request)
         const sessionId = optStr(body.sessionId)
@@ -3390,6 +5244,57 @@ export function createHostRuntimeFetchHandler(
         return jsonResponse(result)
       }
 
+      if (pathname === METIS_RUNTIME_ROUTES.sessionAttachment && method === 'GET') {
+        const sessionId = optStr(url.searchParams.get('sessionId'))
+        const attachmentId = optStr(url.searchParams.get('attachmentId'))
+        if (!sessionId || !attachmentId) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Missing required query params: sessionId and attachmentId',
+            },
+            400,
+          )
+        }
+        if (
+          attachmentId.includes('..') ||
+          attachmentId.includes('/') ||
+          attachmentId.includes('\\') ||
+          /[\s\u0000-\u001f]/u.test(attachmentId)
+        ) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Invalid attachmentId',
+            },
+            400,
+          )
+        }
+        const mediaType = optStr(url.searchParams.get('mediaType'))
+        const bytes = parseOptionalNonNegInt(url.searchParams.get('bytes'))
+        const width = parseOptionalNonNegInt(url.searchParams.get('width'))
+        const height = parseOptionalNonNegInt(url.searchParams.get('height'))
+        const name = optStr(url.searchParams.get('name'))
+        const originalWidth = parseOptionalNonNegInt(url.searchParams.get('originalWidth'))
+        const originalHeight = parseOptionalNonNegInt(url.searchParams.get('originalHeight'))
+        const result = await hostRuntime.getSessionAttachment(
+          {
+            sessionId,
+            attachmentId,
+            ...(mediaType ? { mediaType } : {}),
+            ...(bytes !== undefined ? { bytes } : {}),
+            ...(width !== undefined ? { width } : {}),
+            ...(height !== undefined ? { height } : {}),
+            ...(name ? { name } : {}),
+            ...(originalWidth !== undefined ? { originalWidth } : {}),
+            ...(originalHeight !== undefined ? { originalHeight } : {}),
+          },
+          request.signal,
+        )
+        return jsonResponse(result)
+      }
       if (pathname === METIS_RUNTIME_ROUTES.sessionArchive && method === 'POST') {
         const body = await readJsonObject(request)
         const sessionId = optStr(body.sessionId)
@@ -3448,11 +5353,26 @@ export function createHostRuntimeFetchHandler(
         )
         const rawLimit = parseOptionalNonNegInt(url.searchParams.get('limit'))
         const limit = rawLimit !== undefined && rawLimit > 0 ? rawLimit : undefined
-        const result = await hostRuntime.getSessionEvents({
-          sessionId,
-          ...(sinceSeq !== undefined ? { sinceSeq } : {}),
-          ...(limit !== undefined ? { limit } : {}),
-        })
+        const rawWaitMs = parseOptionalNonNegInt(url.searchParams.get('waitMs'))
+        const waitMs =
+          rawWaitMs !== undefined && rawWaitMs > 0
+            ? clampSessionEventsWaitMs(rawWaitMs)
+            : undefined
+        const rawIncludeMeta = url.searchParams.get('includeMeta')
+        const includeMeta =
+          rawIncludeMeta === '0' || rawIncludeMeta === 'false' ? false : undefined
+        const metaVersion = optStr(url.searchParams.get('metaVersion'))
+        const result = await hostRuntime.getSessionEvents(
+          {
+            sessionId,
+            ...(sinceSeq !== undefined ? { sinceSeq } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+            ...(waitMs !== undefined ? { waitMs } : {}),
+            ...(includeMeta !== undefined ? { includeMeta } : {}),
+            ...(metaVersion !== undefined ? { metaVersion } : {}),
+          },
+          request.signal,
+        )
         return jsonResponse(result)
       }
 

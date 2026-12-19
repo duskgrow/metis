@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import createWsDuplex from 'it-ws/duplex'
@@ -23,6 +24,8 @@ import { NodeRegistry } from './registry.js'
 export { TUNNEL_CHALLENGE_PATH, TUNNEL_PATH }
 
 const CHALLENGE_TTL_MS = 60_000
+const DEFAULT_OFFLINE_GRACE_MS = 8_000
+const DEFAULT_RECONNECT_HOLD_MS = 4_000
 
 function rejectUpgrade(socket: Duplex, status: string): void {
   socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`)
@@ -52,8 +55,14 @@ export interface TunnelRegistryOptions {
   /** Persistent TOFU store; omit only for an explicitly in-memory registry. */
   readonly nodePinsFile?: string
   readonly registry: NodeRegistry
-  /** Delay between tunnel close and marking the node offline (reconnect grace). */
+  /** Delay between tunnel close and marking the node offline (reconnect grace). Default: 8s. */
   readonly offlineGraceMs?: number
+  /** Default time `waitForTunnel` holds a request during a reconnect grace window. Default: 4s. */
+  readonly reconnectHoldMs?: number
+  /** Optional WS keepalive interval override (for deterministic tests). */
+  readonly keepaliveIntervalMs?: number
+  /** Optional WS keepalive dead threshold override (for deterministic tests). */
+  readonly keepaliveDeadTimeoutMs?: number
 }
 
 /**
@@ -65,6 +74,7 @@ export class TunnelRegistry {
   private readonly wss = new WebSocketServer({ noServer: true })
   private readonly tunnels = new Map<string, TunnelEntry>()
   private readonly offlineTimers = new Map<string, NodeJS.Timeout>()
+  private readonly tunnelWaiters = new Map<string, Set<(tunnel: HubTunnel | undefined) => void>>()
   private readonly challenges = new Map<string, { nodeId: string; expiresAt: number }>()
   private readonly pins: HubNodePinStore
   private readonly options: TunnelRegistryOptions
@@ -152,25 +162,83 @@ export class TunnelRegistry {
   }
 
   get(nodeId: string): HubTunnel | undefined {
-    return this.tunnels.get(nodeId)
+    const entry = this.tunnels.get(nodeId)
+    if (!entry) return undefined
+    if (entry.closed || entry.muxer.status !== 'open') {
+      this.disposeEntry(entry)
+      return undefined
+    }
+    return entry
+  }
+
+  /**
+   * Return an active tunnel for `nodeId` immediately, or—if the node is
+   * currently inside its reconnect grace window—wait up to `holdMs` for a
+   * replacement tunnel to arrive. Genuinely offline nodes fail fast.
+   */
+  async waitForTunnel(
+    nodeId: string,
+    holdMs = this.options.reconnectHoldMs ?? DEFAULT_RECONNECT_HOLD_MS,
+    signal?: AbortSignal,
+  ): Promise<HubTunnel | undefined> {
+    const live = this.get(nodeId)
+    if (live) return live
+    if (!this.offlineTimers.has(nodeId)) return undefined
+    if (holdMs <= 0 || signal?.aborted) return undefined
+
+    return new Promise<HubTunnel | undefined>((resolve) => {
+      let settled = false
+      const finish = (tunnel: HubTunnel | undefined): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+        const set = this.tunnelWaiters.get(nodeId)
+        if (set) {
+          set.delete(finish)
+          if (set.size === 0) this.tunnelWaiters.delete(nodeId)
+        }
+        resolve(tunnel)
+      }
+      const onAbort = (): void => {
+        finish(undefined)
+      }
+      const timer = setTimeout(() => {
+        finish(undefined)
+      }, holdMs)
+      timer.unref?.()
+      signal?.addEventListener('abort', onAbort, { once: true })
+
+      let set = this.tunnelWaiters.get(nodeId)
+      if (!set) {
+        set = new Set()
+        this.tunnelWaiters.set(nodeId, set)
+      }
+      set.add(finish)
+    })
   }
 
   /** Close every live tunnel and cancel pending offline transitions. */
   close(): void {
     for (const entry of Array.from(this.tunnels.values())) {
-      this.disposeEntry(entry)
+      this.disposeEntry(entry, false)
     }
     this.tunnels.clear()
     for (const timer of this.offlineTimers.values()) {
       clearTimeout(timer)
     }
     this.offlineTimers.clear()
+    for (const nodeId of Array.from(this.tunnelWaiters.keys())) {
+      this.resolveWaiters(nodeId, undefined)
+    }
     this.challenges.clear()
   }
 
   private hasValidBearer(req: IncomingMessage): boolean {
-    return !this.options.nodeSecret
-      || req.headers.authorization === `Bearer ${this.options.nodeSecret}`
+    if (!this.options.nodeSecret) return true
+    const expected = Buffer.from(`Bearer ${this.options.nodeSecret}`, 'utf8')
+    const actual = Buffer.from(req.headers.authorization ?? '', 'utf8')
+    return expected.length === actual.length && timingSafeEqual(expected, actual)
   }
 
   private authenticateProof(nodeId: string, req: IncomingMessage): string | undefined {
@@ -208,6 +276,11 @@ export class TunnelRegistry {
     remotePort: number | undefined,
     fingerprint: string,
   ): void {
+    if (remoteAddress === undefined || remotePort === undefined) {
+      ws.terminate()
+      return
+    }
+
     const nodeId = payload.nodeId
 
     // Only the pinned identity may replace an existing tunnel for this node.
@@ -216,16 +289,11 @@ export class TunnelRegistry {
       ws.terminate()
       return
     }
-    if (previous) this.disposeEntry(previous)
+    if (previous) this.disposeEntry(previous, false)
     const pendingOffline = this.offlineTimers.get(nodeId)
     if (pendingOffline) {
       clearTimeout(pendingOffline)
       this.offlineTimers.delete(nodeId)
-    }
-
-    if (remoteAddress === undefined || remotePort === undefined) {
-      ws.terminate()
-      return
     }
 
     this.options.registry.register(payload)
@@ -234,60 +302,103 @@ export class TunnelRegistry {
       remotePort,
       closeOnEnd: false,
     })
-    const muxer = createTunnelMuxer(wsDuplex, 'inbound')
+
+    let entry: TunnelEntry | undefined
+    const muxer = createTunnelMuxer(wsDuplex, 'inbound', {
+      onClose: () => {
+        if (entry) this.disposeEntry(entry)
+      },
+    })
     // The node never opens streams in this protocol; reset any it sends.
     muxer.addEventListener('stream', (evt) => {
       const stream = (evt as CustomEvent<TunnelStream>).detail
       stream.abort(new Error('unexpected inbound tunnel stream'))
     })
 
-    const entry: TunnelEntry = {
+    entry = {
       nodeId,
       fingerprint,
       muxer,
       ws,
       stopKeepalive: startWsKeepalive(ws, {
+        intervalMs: this.options.keepaliveIntervalMs,
+        deadTimeoutMs: this.options.keepaliveDeadTimeoutMs,
         onDead: () => {
-          this.disposeEntry(entry)
+          if (entry) this.disposeEntry(entry)
         },
       }),
       closed: false,
-      openStream: () => muxer.createStream(),
+      openStream: async () => {
+        if (!entry || entry.closed || muxer.status !== 'open') {
+          if (entry) this.disposeEntry(entry)
+          throw new Error('tunnel muxer closed')
+        }
+        try {
+          return await muxer.createStream()
+        } catch (error) {
+          if (muxer.status !== 'open') {
+            this.disposeEntry(entry)
+          }
+          throw error
+        }
+      },
     }
     this.tunnels.set(nodeId, entry)
 
     ws.on('close', () => {
-      if (this.tunnels.get(nodeId) !== entry) return // superseded by a reconnect
-      this.tunnels.delete(nodeId)
-      entry.stopKeepalive()
-      this.scheduleOffline(nodeId)
+      if (entry) this.disposeEntry(entry)
     })
+    ws.on('error', () => {
+      if (entry) this.disposeEntry(entry)
+    })
+
+    if (muxer.status !== 'open' || ws.readyState !== 1) {
+      this.disposeEntry(entry)
+      return
+    }
+
+    this.resolveWaiters(nodeId, entry)
   }
 
   private scheduleOffline(nodeId: string): void {
-    const graceMs = this.options.offlineGraceMs ?? 3_000
+    const graceMs = this.options.offlineGraceMs ?? DEFAULT_OFFLINE_GRACE_MS
     const existing = this.offlineTimers.get(nodeId)
     if (existing) clearTimeout(existing)
     const timer = setTimeout(() => {
       this.offlineTimers.delete(nodeId)
       if (this.tunnels.has(nodeId)) return // reconnected within the grace
+      this.resolveWaiters(nodeId, undefined)
       this.options.registry.markOffline(nodeId)
     }, graceMs)
     timer.unref?.()
     this.offlineTimers.set(nodeId, timer)
   }
 
-  private disposeEntry(entry: TunnelEntry): void {
+  private resolveWaiters(nodeId: string, tunnel: HubTunnel | undefined): void {
+    const set = this.tunnelWaiters.get(nodeId)
+    if (!set) return
+    this.tunnelWaiters.delete(nodeId)
+    for (const finish of Array.from(set)) {
+      finish(tunnel)
+    }
+  }
+
+  private disposeEntry(entry: TunnelEntry, scheduleOffline = true): void {
     if (entry.closed) return
     entry.closed = true
     entry.stopKeepalive()
+    const wasCurrent = this.tunnels.get(entry.nodeId) === entry
+    if (wasCurrent) {
+      this.tunnels.delete(entry.nodeId)
+    }
     void entry.muxer.close().catch(() => {})
     try {
       entry.ws.terminate()
     } catch {
       // Socket already closed.
     }
-    this.tunnels.delete(entry.nodeId)
-    this.scheduleOffline(entry.nodeId)
+    if (wasCurrent && scheduleOffline) {
+      this.scheduleOffline(entry.nodeId)
+    }
   }
 }

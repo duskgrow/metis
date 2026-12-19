@@ -1307,7 +1307,6 @@ test("sendMessage with draftGit existing-worktree reuses worktree without gitWor
 
   let wtCreateCalls = 0;
   const sessionCreateReqs: Array<Record<string, unknown>> = [];
-  const acpCreateReqs: Array<Record<string, unknown>> = [];
   const gitRefreshes: Array<{ hostId: string; cwd: string; sessionId?: string }> = [];
 
   const api = {
@@ -1320,6 +1319,9 @@ test("sendMessage with draftGit existing-worktree reuses worktree without gitWor
     sessions: {
       create: async (req: Record<string, unknown>) => {
         sessionCreateReqs.push(req);
+        if (typeof req.provider === "string" && req.provider.startsWith("acp:")) {
+          return { ok: true, data: { sessionId: "acp-reused-1" } };
+        }
         return { ok: true, data: { sessionId: "s-reused-dsh" } };
       },
     },
@@ -1328,16 +1330,6 @@ test("sendMessage with draftGit existing-worktree reuses worktree without gitWor
     },
     chat: {
       send: async () => ({ ok: true, data: {} }),
-    },
-    acp: {
-      sessionCreate: async (req: Record<string, unknown>) => {
-        acpCreateReqs.push(req);
-        return {
-          ok: true,
-          data: { session: { sessionId: "acp-reused-1" } },
-        };
-      },
-      sessionPrompt: async () => ({ ok: true, data: {} }),
     },
   };
 
@@ -1416,8 +1408,15 @@ test("sendMessage with draftGit existing-worktree reuses worktree without gitWor
   state.draftSession!.model = "default";
   await sessionActions.sendMessage(draftAcp!.id, "inspect external worktree");
   assert.equal(wtCreateCalls, 0);
-  assert.deepEqual(acpCreateReqs, [
-    { nodeId: "local", driverId: "claude-code", cwd: externalWtPath },
+  assert.deepEqual(sessionCreateReqs.slice(1), [
+    {
+      nodeId: "local",
+      provider: "acp:claude-code",
+      cwd: externalWtPath,
+      isWorktree: true,
+      mainRepoRoot: "/work/metis",
+      branch: "fix/external",
+    },
   ]);
   const acpSession = state.sessions.find((s) => s.id === "acp-reused-1");
   assert.ok(acpSession);
@@ -2955,7 +2954,7 @@ test("discoverHostWorktrees checks unknown paths, populates worktreesByRepo for 
   );
 });
 
-test("removeWorkspaceWorktree archives idle ACP (acp-agy-*) session via api.acp.sessionArchive before removal, preserves history with cwdExists: false, reconciles activeSessionId, prunes worktreesByRepo, and retries WORKTREE_REMOVE_FAILED", async () => {
+test("removeWorkspaceWorktree archives idle ACP (acp-agy-*) session via unified api.sessions.archive before removal, preserves history with cwdExists: false, reconciles activeSessionId, prunes worktreesByRepo, and retries WORKTREE_REMOVE_FAILED", async () => {
   const state = buildInitialLiveSnapshot();
   const wtCwd = "/home/user/.metis/worktrees/metis/feat-agy";
   const wtCwdRetry = "/home/user/.metis/worktrees/metis/feat-agy-lock";
@@ -3073,26 +3072,6 @@ test("removeWorkspaceWorktree archives idle ACP (acp-agy-*) session via api.acp.
   let retryAttempts = 0;
 
   const api = {
-    acp: {
-      sessionArchive: async (req: {
-        nodeId?: string;
-        sessionId: string;
-        force?: boolean;
-      }) => {
-        events.push(`acp:sessionArchive:${req.nodeId}:${req.sessionId}`);
-        return {
-          ok: true,
-          data: {
-            ok: true,
-            session: {
-              sessionId: req.sessionId,
-              archived: true,
-              archivedAtMs: 1_700_000_001_000,
-            },
-          },
-        };
-      },
-    },
     workspaces: {
       gitWorktreeRemove: async (req: { worktreePath: string }) => {
         events.push(`gitWorktreeRemove:${req.worktreePath}`);
@@ -3141,9 +3120,23 @@ test("removeWorkspaceWorktree archives idle ACP (acp-agy-*) session via api.acp.
       }),
     },
     sessions: {
-      archive: async () => {
-        events.push("dsh:sessions.archive");
-        return { ok: true, data: {} };
+      archive: async (req: {
+        nodeId?: string;
+        sessionId: string;
+        force?: boolean;
+      }) => {
+        events.push(`sessions:archive:${req.nodeId}:${req.sessionId}`);
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            session: {
+              sessionId: req.sessionId,
+              archived: true,
+              archivedAtMs: 1_700_000_001_000,
+            },
+          },
+        };
       },
     },
   } as unknown as ElectronDesktopApi;
@@ -3180,10 +3173,9 @@ test("removeWorkspaceWorktree archives idle ACP (acp-agy-*) session via api.acp.
   });
   assert.equal(res1.ok, true);
   assert.deepEqual(events.slice(0, 2), [
-    `acp:sessionArchive:local:${acpId}`,
+    `sessions:archive:local:${acpId}`,
     `gitWorktreeRemove:${wtCwd}`,
   ]);
-  assert.equal(events.includes("dsh:sessions.archive"), false);
   assert.deepEqual(stoppedPolls, [acpId]);
   const archivedAcp1 = state.sessions.find((s) => s.id === acpId);
   assert.ok(archivedAcp1, "ACP session must remain in sessions as archived");
@@ -3210,7 +3202,7 @@ test("removeWorkspaceWorktree archives idle ACP (acp-agy-*) session via api.acp.
   assert.equal(res2.ok, true);
   assert.deepEqual(events.slice(eventsBeforeRetry), [
     `gitWorktreeRemove:${wtCwdRetry}`,
-    `acp:sessionArchive:local:${acpRetryId}`,
+    `sessions:archive:local:${acpRetryId}`,
     `gitWorktreeRemove:${wtCwdRetry}`,
   ]);
   const archivedAcp2 = state.sessions.find((s) => s.id === acpRetryId);
@@ -3227,7 +3219,7 @@ test("removeWorkspaceWorktree archives idle ACP (acp-agy-*) session via api.acp.
   );
 });
 
-test("archiveSession on an ACP (acp-agy-*) session routes to api.acp.sessionArchive, keeps archived session & messages, records lastUndoArchive, and reconciles activeSessionId", async () => {
+test("archiveSession on an ACP (acp-agy-*) session routes to unified api.sessions.archive, keeps archived session & messages, records lastUndoArchive, and reconciles activeSessionId", async () => {
   const state = buildInitialLiveSnapshot();
   state.hosts.push(makeHost());
   const acpId = "acp-agy-arch-1";
@@ -3255,23 +3247,22 @@ test("archiveSession on an ACP (acp-agy-*) session routes to api.acp.sessionArch
     },
   ];
 
-  const acpArchiveCalls: Array<{
+  const archiveCalls: Array<{
     nodeId?: string;
     sessionId: string;
     force?: boolean;
   }> = [];
-  const dshArchiveCalls: string[] = [];
   const stoppedPolls: string[] = [];
   const followed: string[] = [];
 
   const api = {
-    acp: {
-      sessionArchive: async (req: {
+    sessions: {
+      archive: async (req: {
         nodeId?: string;
         sessionId: string;
         force?: boolean;
       }) => {
-        acpArchiveCalls.push(req);
+        archiveCalls.push(req);
         return {
           ok: true,
           data: {
@@ -3283,12 +3274,6 @@ test("archiveSession on an ACP (acp-agy-*) session routes to api.acp.sessionArch
             },
           },
         };
-      },
-    },
-    sessions: {
-      archive: async (req: { sessionId: string }) => {
-        dshArchiveCalls.push(req.sessionId);
-        return { ok: true, data: {} };
       },
     },
   } as unknown as ElectronDesktopApi;
@@ -3318,17 +3303,15 @@ test("archiveSession on an ACP (acp-agy-*) session routes to api.acp.sessionArch
   // Busy ACP session without force requires confirmation
   const needConfirm = await actions.archiveSession(acpId);
   assert.deepEqual(needConfirm, { ok: false, requiresConfirm: true });
-  assert.equal(acpArchiveCalls.length, 0);
-  assert.equal(dshArchiveCalls.length, 0);
+  assert.equal(archiveCalls.length, 0);
 
-  // Forced archive routes to api.acp.sessionArchive, keeps session as archived with messages & undo, reconciles activeSessionId
+  // Forced archive routes to unified api.sessions.archive, keeps session as archived with messages & undo, reconciles activeSessionId
   const archivedRes = await actions.archiveSession(acpId, { force: true });
   assert.equal(archivedRes.ok, true);
   assert.ok(archivedRes.undoId);
-  assert.deepEqual(acpArchiveCalls, [
-    { nodeId: "local", sessionId: acpId, force: true },
+  assert.deepEqual(archiveCalls, [
+    { nodeId: "local", sessionId: acpId, force: true, stopActivity: true },
   ]);
-  assert.deepEqual(dshArchiveCalls, []);
   assert.deepEqual(stoppedPolls, [acpId]);
   const archivedSess = state.sessions.find((s) => s.id === acpId);
   assert.ok(archivedSess);
@@ -3342,7 +3325,7 @@ test("archiveSession on an ACP (acp-agy-*) session routes to api.acp.sessionArch
   assert.deepEqual(followed, ["s-sibling"]);
 });
 
-test("deleteWorkspace with an idle ACP (acp-agy-*) session archives it cleanly via api.acp.sessionArchive, preserves messages, and reconciles activeSessionId", async () => {
+test("deleteWorkspace with an idle ACP (acp-agy-*) session archives it cleanly via unified api.sessions.archive, preserves messages, and reconciles activeSessionId", async () => {
   const state = buildInitialLiveSnapshot();
   const mainCwd = "/work/metis";
   state.hosts.push(
@@ -3404,15 +3387,14 @@ test("deleteWorkspace with an idle ACP (acp-agy-*) session archives it cleanly v
     },
   ];
 
-  const acpArchiveCalls: Array<{ nodeId?: string; sessionId: string }> = [];
-  const dshArchiveCalls: string[] = [];
+  const archiveCalls: Array<{ nodeId?: string; sessionId: string }> = [];
   const deletedWorkspaces: string[] = [];
   const stoppedPolls: string[] = [];
 
   const api = {
-    acp: {
-      sessionArchive: async (req: { nodeId?: string; sessionId: string }) => {
-        acpArchiveCalls.push(req);
+    sessions: {
+      archive: async (req: { nodeId?: string; sessionId: string }) => {
+        archiveCalls.push({ nodeId: req.nodeId, sessionId: req.sessionId });
         return {
           ok: true,
           data: {
@@ -3424,12 +3406,6 @@ test("deleteWorkspace with an idle ACP (acp-agy-*) session archives it cleanly v
             },
           },
         };
-      },
-    },
-    sessions: {
-      archive: async (req: { sessionId: string }) => {
-        dshArchiveCalls.push(req.sessionId);
-        return { ok: true, data: {} };
       },
     },
     workspaces: {
@@ -3463,9 +3439,11 @@ test("deleteWorkspace with an idle ACP (acp-agy-*) session archives it cleanly v
     archiveActiveSessions: true,
   });
   assert.equal(delRes.ok, true);
-  assert.deepEqual(acpArchiveCalls, [{ nodeId: "local", sessionId: acpId }]);
+  assert.deepEqual(archiveCalls, [
+    { nodeId: "local", sessionId: acpId },
+    { nodeId: "local", sessionId: "s-dsh-ws-1" },
+  ]);
   assert.deepEqual(stoppedPolls, [acpId]);
-  assert.deepEqual(dshArchiveCalls, ["s-dsh-ws-1"]);
   assert.deepEqual(deletedWorkspaces, ["ws-metis"]);
   const archivedAcp = state.sessions.find((s) => s.id === acpId);
   assert.ok(archivedAcp);
@@ -3511,8 +3489,8 @@ test("restoreSession on an ACP session handles CWD_MISSING cleanly and restores 
   let emitCount = 0;
 
   const api = {
-    acp: {
-      sessionRestore: async (req: { nodeId?: string; sessionId: string }) => {
+    sessions: {
+      restore: async (req: { nodeId?: string; sessionId: string }) => {
         restoreCalls.push(req);
         if (req.sessionId === missingId) {
           return {
@@ -3597,7 +3575,7 @@ test("restoreSession on an ACP session handles CWD_MISSING cleanly and restores 
   );
 });
 
-test("deleteSession permanently deletes ACP sessions via api.acp.sessionDelete and rejects DSH sessions with UNSUPPORTED (Electron & Mock)", async () => {
+test("deleteSession permanently deletes ACP sessions via unified api.sessions.delete and rejects DSH sessions with UNSUPPORTED (Electron & Mock)", async () => {
   const state = buildInitialLiveSnapshot();
   state.hosts.push(makeHost());
   const acpId = "acp-agy-del-1";
@@ -3641,8 +3619,8 @@ test("deleteSession permanently deletes ACP sessions via api.acp.sessionDelete a
   const stoppedPolls: string[] = [];
 
   const api = {
-    acp: {
-      sessionDelete: async (req: {
+    sessions: {
+      delete: async (req: {
         nodeId?: string;
         sessionId: string;
         force?: boolean;
@@ -3744,7 +3722,7 @@ test("createAcpSessionPoller materializes persisted user message_chunk events, d
   ];
 
   const api = {
-    acp: {
+    runtime: {
       sessionEvents: async (req: {
         nodeId: string;
         sessionId: string;
@@ -3754,6 +3732,10 @@ test("createAcpSessionPoller materializes persisted user message_chunk events, d
           return {
             ok: true,
             data: {
+              sessionId: liveId,
+              engineId: "agy",
+              lastSeq: 3,
+              truncated: false,
               session: {
                 sessionId: liveId,
                 state: "idle",
@@ -3763,29 +3745,24 @@ test("createAcpSessionPoller materializes persisted user message_chunk events, d
               events: [
                 {
                   seq: 1,
-                  timestamp: 1_700_000_000_050,
-                  event: {
-                    kind: "message_chunk",
-                    role: "user",
-                    text: "Explain ACP archive flow",
-                  },
+                  timestampMs: 1_700_000_000_050,
+                  sessionId: liveId,
+                  kind: "user_message",
+                  text: "Explain ACP archive flow",
                 },
                 {
                   seq: 2,
-                  timestamp: 1_700_000_000_100,
-                  event: {
-                    kind: "message_chunk",
-                    role: "assistant",
-                    text: "ACP sessions now persist history cleanly.",
-                  },
+                  timestampMs: 1_700_000_000_100,
+                  sessionId: liveId,
+                  kind: "assistant_delta",
+                  text: "ACP sessions now persist history cleanly.",
                 },
                 {
                   seq: 3,
-                  timestamp: 1_700_000_000_200,
-                  event: {
-                    kind: "state_update",
-                    state: "idle",
-                  },
+                  timestampMs: 1_700_000_000_200,
+                  sessionId: liveId,
+                  kind: "status",
+                  status: "idle",
                 },
               ],
             },
@@ -3794,6 +3771,10 @@ test("createAcpSessionPoller materializes persisted user message_chunk events, d
         return {
           ok: true,
           data: {
+            sessionId: archivedId,
+            engineId: "agy",
+            lastSeq: 4,
+            truncated: false,
             session: {
               sessionId: archivedId,
               state: "closed",
@@ -3803,39 +3784,31 @@ test("createAcpSessionPoller materializes persisted user message_chunk events, d
             events: [
               {
                 seq: 1,
-                timestamp: 1_700_000_001_000,
-                event: {
-                  kind: "message_chunk",
-                  role: "user",
-                  text: "First archived prompt",
-                },
+                timestampMs: 1_700_000_001_000,
+                sessionId: archivedId,
+                kind: "user_message",
+                text: "First archived prompt",
               },
               {
                 seq: 2,
-                timestamp: 1_700_000_001_500,
-                event: {
-                  kind: "message_chunk",
-                  role: "assistant",
-                  text: "First archived reply",
-                },
+                timestampMs: 1_700_000_001_500,
+                sessionId: archivedId,
+                kind: "assistant_delta",
+                text: "First archived reply",
               },
               {
                 seq: 3,
-                timestamp: 1_700_000_002_000,
-                event: {
-                  kind: "message_chunk",
-                  role: "user",
-                  text: "Second archived prompt",
-                },
+                timestampMs: 1_700_000_002_000,
+                sessionId: archivedId,
+                kind: "user_message",
+                text: "Second archived prompt",
               },
               {
                 seq: 4,
-                timestamp: 1_700_000_002_500,
-                event: {
-                  kind: "message_chunk",
-                  role: "assistant",
-                  text: "Second archived reply",
-                },
+                timestampMs: 1_700_000_002_500,
+                sessionId: archivedId,
+                kind: "assistant_delta",
+                text: "Second archived reply",
               },
             ],
           },
@@ -3855,7 +3828,7 @@ test("createAcpSessionPoller materializes persisted user message_chunk events, d
   const liveMsgs = state.messagesBySession[liveId] ?? [];
   assert.equal(liveMsgs.length, 2);
   assert.equal(liveMsgs[0]?.role, "user");
-  assert.equal(liveMsgs[0]?.id, `acp-u-${liveId}-1`);
+  assert.equal(liveMsgs[0]?.id, `metis-u-${liveId}-1`);
   assert.equal(liveMsgs[0]?.renderKey, "u-1700000000001");
   assert.equal(liveMsgs[1]?.role, "assistant");
   assert.equal(
@@ -3869,13 +3842,13 @@ test("createAcpSessionPoller materializes persisted user message_chunk events, d
   const archMsgs = state.messagesBySession[archivedId] ?? [];
   assert.equal(archMsgs.length, 4);
   assert.equal(archMsgs[0]?.role, "user");
-  assert.equal(archMsgs[0]?.id, `acp-u-${archivedId}-1`);
+  assert.equal(archMsgs[0]?.id, `metis-u-${archivedId}-1`);
   assert.equal(archMsgs[0]?.content, "First archived prompt");
   assert.equal(archMsgs[1]?.role, "assistant");
   assert.equal(archMsgs[1]?.content, "First archived reply");
   assert.equal(archMsgs[1]?.streaming, false);
   assert.equal(archMsgs[2]?.role, "user");
-  assert.equal(archMsgs[2]?.id, `acp-u-${archivedId}-3`);
+  assert.equal(archMsgs[2]?.id, `metis-u-${archivedId}-3`);
   assert.equal(archMsgs[2]?.content, "Second archived prompt");
   assert.equal(archMsgs[3]?.role, "assistant");
   assert.equal(archMsgs[3]?.content, "Second archived reply");
@@ -3982,7 +3955,7 @@ test("cold DSH session is not hijacked into ACP by global activeProvider in send
   state.activeSessionId = "s-cold-dsh";
 
   const dshSendCalls: string[] = [];
-  const acpCreateCalls: string[] = [];
+  const sessionsCreateCalls: Array<Record<string, unknown>> = [];
   const followCalls: string[] = [];
   const api = {
     chat: {
@@ -3991,10 +3964,10 @@ test("cold DSH session is not hijacked into ACP by global activeProvider in send
         return { ok: true, data: {} };
       },
     },
-    acp: {
-      sessionCreate: async (req: { driverId: string }) => {
-        acpCreateCalls.push(req.driverId);
-        return { ok: true, data: { session: { sessionId: "acp-agy-hijack" } } };
+    sessions: {
+      create: async (req: Record<string, unknown>) => {
+        sessionsCreateCalls.push(req);
+        return { ok: true, data: { sessionId: "acp-agy-hijack" } };
       },
     },
     models: {
@@ -4032,7 +4005,7 @@ test("cold DSH session is not hijacked into ACP by global activeProvider in send
   assert.equal(explicitMismatch, false);
   assert.equal(dshSession.provider, undefined);
 
-  // 3. Sending a message on the cold DSH session routes to api.chat.send (NOT api.acp.sessionCreate) and triggers followActive
+  // 3. Sending a message on the cold DSH session routes to api.chat.send (NOT spawning a new ACP session) and triggers followActive
   const sessionActions = createElectronSessionActions({
     api,
     state,
@@ -4048,7 +4021,7 @@ test("cold DSH session is not hijacked into ACP by global activeProvider in send
 
   await sessionActions.sendMessage("s-cold-dsh", "Continue DSH conversation");
   assert.deepEqual(dshSendCalls, ["s-cold-dsh"]);
-  assert.deepEqual(acpCreateCalls, []);
+  assert.deepEqual(sessionsCreateCalls, []);
   assert.equal(dshSession.id, "s-cold-dsh");
   assert.deepEqual(followCalls, ["s-cold-dsh"]);
 });
@@ -4087,39 +4060,39 @@ test("archiveSession, restoreSession, and deleteSession cascade across DSH and A
   const api = {
     sessions: {
       archive: async (req: { sessionId: string; stopActivity?: boolean }) => {
+        if (req.sessionId.startsWith("acp-")) {
+          acpArchiveCalls.push(req.sessionId);
+          return {
+            ok: true,
+            data: {
+              ok: true,
+              session: { sessionId: req.sessionId, archived: true, archivedAtMs: 1_700_000_010_000 },
+              affectedSessionIds: [req.sessionId, "acp-agy-sub-c1"],
+            },
+          };
+        }
         dshArchiveCalls.push(req);
         return { ok: true, data: {} };
       },
       restore: async (req: { sessionId: string }) => {
+        if (req.sessionId.startsWith("acp-")) {
+          return {
+            ok: true,
+            data: {
+              ok: true,
+              session: { sessionId: req.sessionId, archived: false },
+              affectedSessionIds: [req.sessionId, "acp-agy-sub-c1"],
+            },
+          };
+        }
         dshRestoreCalls.push(req.sessionId);
         return { ok: true, data: {} };
       },
-      unfollow: async () => ({ ok: true, data: {} }),
-    },
-    acp: {
-      sessionArchive: async (req: { sessionId: string }) => {
-        acpArchiveCalls.push(req.sessionId);
-        return {
-          ok: true,
-          data: {
-            ok: true,
-            session: { sessionId: req.sessionId, archived: true, archivedAtMs: 1_700_000_010_000 },
-            affectedSessionIds: [req.sessionId, "acp-agy-sub-c1"],
-          },
-        };
-      },
-      sessionRestore: async (req: { sessionId: string }) => ({
-        ok: true,
-        data: {
-          ok: true,
-          session: { sessionId: req.sessionId, archived: false },
-          affectedSessionIds: [req.sessionId, "acp-agy-sub-c1"],
-        },
-      }),
-      sessionDelete: async (req: { sessionId: string }) => {
+      delete: async (req: { sessionId: string }) => {
         acpDeleteCalls.push(req.sessionId);
         return { ok: true, data: { ok: true } };
       },
+      unfollow: async () => ({ ok: true, data: {} }),
     },
   } as unknown as ElectronDesktopApi;
 

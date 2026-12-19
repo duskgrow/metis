@@ -24,6 +24,7 @@ import {
   type NodeConnectionPoolLike,
   type NodeRpcAdapterHandle,
 } from "./node-rpc-adapter.js";
+import type { SessionHistoryCacheStore } from "./session-history-cache-store.js";
 
 // Exact CSS Color 4 sRGB conversions of renderer/styles/tokens.css `--metis-bg-chrome`:
 // light: oklch(0.962 0.004 85) -> #f4f2ef, dark: oklch(0.188 0.007 260) -> #121317
@@ -85,6 +86,7 @@ export interface NativeBrowserWindowLike {
   setMenuBarVisibility?(visible: boolean): void;
   setBackgroundColor?(backgroundColor: string): void;
   setTitleBarOverlay?(options: WindowTitleBarOverlay): void;
+  isDestroyed?(): boolean;
   isMinimized?(): boolean;
   restore?(): void;
   show?(): void;
@@ -131,8 +133,11 @@ export interface LaunchNativeWindowDeps {
     patch: DesktopConfigPatch,
   ) => Promise<DesktopConfig>;
   readonly nodeRpc?: NativeNodeRpcAdapter;
+  readonly sessionHistoryCacheStore?: SessionHistoryCacheStore;
   readonly pool?: NodeConnectionPoolLike;
   readonly getHubClient?: () => MetisClientCore | undefined;
+  readonly onHubClientRefreshed?: (client: MetisClientCore) => void;
+  readonly rendererRecoveryDelayMs?: number;
   readonly env?: NodeJS.ProcessEnv;
   readonly platform?: NodeJS.Platform;
   readonly setApplicationMenu?: (menu: null) => void;
@@ -260,8 +265,38 @@ export async function launchNativeDesktopWindow(
   let mainWindow: NativeBrowserWindowLike | undefined;
   let nativeIpc: NativeIpcHandle | undefined;
   let rendererUnavailable = false;
+  let rendererRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
   let windowClosed = false;
   let rendererCrashTimestamps: number[] = [];
+  const rendererRecoveryDelayMs = deps.rendererRecoveryDelayMs ?? 250;
+
+  const clearRendererRecoveryTimer = (): void => {
+    if (rendererRecoveryTimer !== undefined) {
+      clearTimeout(rendererRecoveryTimer);
+      rendererRecoveryTimer = undefined;
+    }
+  };
+
+  const scheduleRendererRecoveryCheck = (): void => {
+    if (rendererRecoveryTimer !== undefined || cleanedUp || windowClosed) return;
+    const win = mainWindow;
+    if (!win || win.isDestroyed?.() || win.webContents.isDestroyed?.() || win.webContents.isCrashed?.()) {
+      return;
+    }
+    rendererRecoveryTimer = setTimeout(() => {
+      rendererRecoveryTimer = undefined;
+      if (cleanedUp || windowClosed || !mainWindow) return;
+      if (
+        mainWindow.isDestroyed?.() ||
+        mainWindow.webContents.isDestroyed?.() ||
+        mainWindow.webContents.isCrashed?.()
+      ) {
+        return;
+      }
+      rendererUnavailable = false;
+    }, rendererRecoveryDelayMs);
+    rendererRecoveryTimer.unref?.();
+  };
 
   const syncWindowChrome = (theme: DesktopTheme): void => {
     const chrome = resolveWindowChromeColors(
@@ -292,6 +327,7 @@ export async function launchNativeDesktopWindow(
         getNodes: () => deps.getSnapshot().nodes,
         getConfig: () => deps.configStore.loadOrInit(),
         getHubClient: deps.getHubClient,
+        onHubClientRefreshed: deps.onHubClientRefreshed,
         pool: deps.pool,
         onStreamEvent: (event) => {
           nativeIpc?.emitStreamEvent(event);
@@ -303,6 +339,7 @@ export async function launchNativeDesktopWindow(
     if (cleanedUp) return;
     cleanedUp = true;
     rendererUnavailable = true;
+    clearRendererRecoveryTimer();
     if (activeNativeTheme?.removeListener) {
       activeNativeTheme.removeListener("updated", onNativeThemeUpdated);
     } else {
@@ -349,6 +386,7 @@ export async function launchNativeDesktopWindow(
     connectSshNode: deps.connectSshNode,
     onConfigUpdated: deps.onConfigUpdated,
     nodeRpc: activeNodeRpc,
+    sessionHistoryCacheStore: deps.sessionHistoryCacheStore,
     pickLocalDirectory,
     openLocalPath,
     openExternalUrl,
@@ -365,14 +403,21 @@ export async function launchNativeDesktopWindow(
     sendStreamBatch: (batch) => {
       if (!mainWindow || rendererUnavailable || windowClosed || cleanedUp)
         return;
+      if (mainWindow.isDestroyed?.()) {
+        rendererUnavailable = true;
+        clearRendererRecoveryTimer();
+        return;
+      }
       const webContents = mainWindow.webContents;
       if (webContents.isDestroyed?.() || webContents.isCrashed?.()) return;
       try {
         webContents.send(METIS_IPC_CHANNELS.streamBatch, batch);
       } catch (error) {
-        // A crashed/destroyed render frame must not keep throwing from the
-        // coalescer timer; pause delivery until the renderer reloads.
+        // Pause immediate burst delivery so a mid-reload/disposed frame does not
+        // spam errors, and schedule a bounded recovery check if the window and
+        // webContents are still alive (avoiding permanent stream silence).
         rendererUnavailable = true;
+        scheduleRendererRecoveryCheck();
         console.warn(
           "[metis-desktop] failed to send stream batch to renderer:",
           error instanceof Error ? error.message : String(error),
@@ -429,11 +474,13 @@ export async function launchNativeDesktopWindow(
     mainWindow.once?.("ready-to-show", applySavedZoom);
     mainWindow.webContents.on?.("did-finish-load", () => {
       if (cleanedUp || windowClosed) return;
+      clearRendererRecoveryTimer();
       rendererUnavailable = false;
       applySavedZoom();
     });
     mainWindow.webContents.on?.("render-process-gone", (_event, details) => {
       if (cleanedUp || windowClosed) return;
+      clearRendererRecoveryTimer();
       rendererUnavailable = true;
       const reason =
         typeof details === "object" &&
@@ -465,6 +512,7 @@ export async function launchNativeDesktopWindow(
       }
     });
     mainWindow.webContents.on?.("destroyed", () => {
+      clearRendererRecoveryTimer();
       rendererUnavailable = true;
     });
 

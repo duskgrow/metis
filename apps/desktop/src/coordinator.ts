@@ -5,12 +5,14 @@ import type { LocalServerState } from './local-server.js'
 
 export type DesktopNodeKind = 'local-private' | 'hub' | 'direct'
 
+export type DesktopNodeStatus = NodeStatus | 'starting' | 'connecting' | 'reconnecting' | 'error'
+
 export interface DesktopNodeItem {
   readonly id: string
   readonly name: string
   readonly kind: DesktopNodeKind
   readonly platform: string
-  readonly status: NodeStatus | 'starting' | 'error'
+  readonly status: DesktopNodeStatus
   readonly tags: readonly string[]
   readonly baseUrl?: string
   readonly authenticatedUrl?: string

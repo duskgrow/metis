@@ -966,6 +966,19 @@
   white-space: nowrap;
   flex-shrink: 0;
 }
+.thread-remote-chip.connecting {
+  border-color: color-mix(
+    in oklch,
+    var(--metis-status-working) 35%,
+    transparent
+  );
+  background: color-mix(
+    in oklch,
+    var(--metis-status-working) 8%,
+    transparent
+  );
+  color: var(--metis-text-secondary);
+}
 .thread-remote-chip.degraded {
   border-color: color-mix(
     in oklch,

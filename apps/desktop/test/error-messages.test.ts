@@ -48,3 +48,37 @@ test('formatUserError preserves existing rules and cleans fallback errors', () =
     '外部引擎子会话为只读视图，请在父会话中继续对话。',
   )
 })
+
+test('formatUserError maps Hub/Node session 401 errors to session-auth message and only provider errors to API key hint', () => {
+  const SESSION_AUTH_MESSAGE = '节点会话认证已过期，正在重新验证连接，请稍后重试。'
+  const PROVIDER_KEY_MESSAGE = '当前尚未配置可用模型或 API Key，请先在「设置 → 模型」中完成配置。'
+
+  assert.equal(formatUserError('SESSION_AUTH_EXPIRED'), SESSION_AUTH_MESSAGE)
+  assert.equal(formatUserError('HUB_AUTH_EXPIRED'), SESSION_AUTH_MESSAGE)
+  assert.equal(
+    formatUserError('dsh-adapter: fetchJson(/api/metis/sessions) failed on node "hub:gpu" with HTTP 401: unauthorized'),
+    SESSION_AUTH_MESSAGE,
+  )
+  assert.equal(
+    formatUserError('metis-client: Hub listNodes failed with HTTP 401'),
+    SESSION_AUTH_MESSAGE,
+  )
+  assert.equal(
+    formatUserError('HTTP 401 Unauthorized'),
+    SESSION_AUTH_MESSAGE,
+  )
+
+  assert.equal(formatUserError('PROVIDER_API_KEY'), PROVIDER_KEY_MESSAGE)
+  assert.equal(
+    formatUserError('HTTP 401 Unauthorized: invalid_api_key'),
+    PROVIDER_KEY_MESSAGE,
+  )
+  assert.equal(
+    formatUserError('Provider DeepSeek returned 401 unauthorized'),
+    PROVIDER_KEY_MESSAGE,
+  )
+  assert.equal(
+    formatUserError('Session has no provider/model configured'),
+    PROVIDER_KEY_MESSAGE,
+  )
+})

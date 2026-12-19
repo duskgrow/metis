@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import {
   DEFAULT_HOST_RUNTIME_CAPABILITIES,
   HOST_ENGINE_PROTOCOLS,
+  HOST_PERMISSION_DECISIONS,
   HOST_PERMISSION_MODES,
   HOST_PROMPT_DELIVERY_MODES,
   HOST_SESSION_CONFIG_OPTION_TYPES,
@@ -20,6 +21,7 @@ import {
   QUOTA_SNAPSHOT_STATUSES,
   QUOTA_SOURCE_KINDS,
   parseHostEngineProtocol,
+  parseHostPermissionDecision,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseHostSessionConfigOptionType,
@@ -37,13 +39,21 @@ import {
   parseQuotaSourceKind,
   parseSlashCommandLine,
   sanitizeExternalElicitationUrl,
+  type HostCreateSessionRequest,
+  type HostPendingPermissionSummary,
   type HostPendingQuestion,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
+  type HostRespondPermissionRequest,
+  type HostRespondPermissionResponse,
   type HostRuntimeCapabilities,
+  type HostSessionAttachmentRequest,
+  type HostSessionAttachmentResponse,
   type HostSessionConfigOption,
   type HostSessionConfigRequest,
+  type HostSessionConfigResponse,
   type HostSessionEventsResponse,
+  type HostSessionMutationResponse,
   type HostSessionPromptRequest,
   type HostSessionQuestionReplyRequest,
   type HostSessionSummary,
@@ -53,6 +63,7 @@ import {
   type MetisPromptAttachment,
   type MetisSessionEvent,
   type MetisSessionUsage,
+  type MetisSubagentEvent,
   type MetisSystemNoticeEvent,
   type MetisTurnTelemetry,
   type MetisUsageEvent,
@@ -73,7 +84,9 @@ describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
       sessionCancel: '/api/metis/sessions/cancel',
       sessionConfig: '/api/metis/sessions/config',
       sessionPermissionMode: '/api/metis/sessions/permission-mode',
+      sessionPermission: '/api/metis/sessions/permission',
       sessionQuestion: '/api/metis/sessions/question',
+      sessionAttachment: '/api/metis/sessions/attachment',
       sessionArchive: '/api/metis/sessions/archive',
       sessionRestore: '/api/metis/sessions/restore',
       sessionDelete: '/api/metis/sessions/delete',
@@ -666,6 +679,155 @@ describe('Phase 2 & 3 runtime constants, parsers, and contracts', () => {
     assert.equal(usageEvent.costUsd, 0.042)
     assert.equal(noticeEvent.severity, 'warning')
     assert.equal(compactionEvent.afterTokens, 18000)
+  })
+
+  it('supports permission decisions, session attachments, enriched session metadata, and subagent events', () => {
+    assert.deepEqual(HOST_PERMISSION_DECISIONS, [
+      'allow_once',
+      'allow_session',
+      'reject',
+      'cancel',
+    ])
+    assert.equal(parseHostPermissionDecision('allow_once'), 'allow_once')
+    assert.equal(parseHostPermissionDecision(' ALLOW_SESSION '), 'allow_session')
+    assert.equal(parseHostPermissionDecision('REJECT'), 'reject')
+    assert.equal(parseHostPermissionDecision('cancel'), 'cancel')
+    assert.equal(parseHostPermissionDecision('deny'), undefined)
+    assert.equal(parseHostPermissionDecision(null), undefined)
+
+    const configOption: HostSessionConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: 'claude-sonnet-4',
+      options: [{ value: 'claude-sonnet-4', name: 'Claude Sonnet 4' }],
+    }
+    const pendingPerm: HostPendingPermissionSummary = {
+      requestId: 'perm-1',
+      toolName: 'bash',
+      callId: 'tc-1',
+      title: 'Run tests',
+      command: 'pnpm test',
+      options: [{ optionId: 'allow_once', label: 'Allow once', kind: 'allow_once' }],
+      createdAtMs: 1700000000000,
+    }
+    const summary: HostSessionSummary = {
+      sessionId: 'acp-claude-1',
+      engineId: 'acp:claude',
+      engineDisplayName: 'Claude Code',
+      protocol: 'acp',
+      cwd: '/repo',
+      workspaceId: 'ws-1',
+      state: 'approval',
+      archived: false,
+      pinned: true,
+      cwdExists: true,
+      isWorktree: true,
+      mainRepoRoot: '/repo-main',
+      branch: 'feat/adr-0011',
+      lastSeq: 12,
+      asOfSeq: 12,
+      queuedCount: 0,
+      tier: 'Pro',
+      configOptions: [configOption],
+      pendingPermissions: [pendingPerm],
+      usage: {
+        contextUsedTokens: 1200,
+        contextWindowTokens: 200000,
+        cacheReadTokens: 800,
+        cacheHitPct: 67,
+      },
+      lastTelemetry: {
+        tokPerSec: 42.5,
+        ttftMs: 320,
+        llmMs: 1200,
+        toolMs: 400,
+        durationMs: 1600,
+        stopReason: 'end_turn',
+      },
+      subagentChildren: [{ id: 'acp-claude-sub-1', mode: 'one-shot', label: 'Researcher' }],
+      capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES,
+    }
+
+    const permReq: HostRespondPermissionRequest = {
+      sessionId: 'acp-claude-1',
+      requestId: 'perm-1',
+      decision: 'allow_session',
+      rememberSession: true,
+    }
+    const permRes: HostRespondPermissionResponse = {
+      ok: true,
+      sessionId: permReq.sessionId,
+      requestId: permReq.requestId,
+      decision: permReq.decision,
+      session: summary,
+    }
+    const attReq: HostSessionAttachmentRequest = {
+      sessionId: 'dsh-1',
+      attachmentId: 'att-1',
+      mediaType: 'image/png',
+      bytes: 2048,
+      width: 640,
+      height: 480,
+      name: 'shot.png',
+    }
+    const attRes: HostSessionAttachmentResponse = {
+      ok: true,
+      attachment: {
+        type: 'image',
+        attachmentId: 'att-1',
+        mediaType: 'image/png',
+        bytes: 2048,
+        width: 640,
+        height: 480,
+        name: 'shot.png',
+      },
+      data: 'iVBORw0KGgo=',
+    }
+    const createReq: HostCreateSessionRequest = {
+      provider: 'acp:claude',
+      cwd: '/repo',
+      title: 'Unified Session',
+      additionalDirectories: ['/extra'],
+      mcpServers: [{ name: 'local', command: 'node' }],
+      isWorktree: true,
+      mainRepoRoot: '/repo-main',
+      branch: 'feat/adr-0011',
+    }
+    const cfgRes: HostSessionConfigResponse = {
+      ok: true,
+      sessionId: 'acp-claude-1',
+      configOptions: [configOption],
+      session: summary,
+    }
+    const mutRes: HostSessionMutationResponse = {
+      ok: true,
+      sessionId: 'acp-claude-1',
+      session: summary,
+      affectedSessionIds: ['acp-claude-1', 'acp-claude-sub-1'],
+    }
+    const subagentEvent: MetisSubagentEvent = {
+      seq: 15,
+      sessionId: 'acp-claude-1',
+      protocol: 'acp',
+      timestampMs: 1700000001000,
+      kind: 'subagent',
+      childSessionId: 'acp-claude-sub-1',
+      driverChildSessionId: 'sub-1',
+      title: 'Researcher',
+      state: 'running',
+      canCancel: true,
+      source: 'protocol',
+    }
+
+    assert.equal(permRes.decision, 'allow_session')
+    assert.equal(attReq.attachmentId, 'att-1')
+    assert.equal(attRes.attachment.bytes, 2048)
+    assert.equal(createReq.branch, 'feat/adr-0011')
+    assert.equal(cfgRes.configOptions?.length, 1)
+    assert.equal(mutRes.affectedSessionIds?.length, 2)
+    assert.equal(subagentEvent.kind, 'subagent')
   })
 })
 

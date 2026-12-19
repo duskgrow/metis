@@ -28,6 +28,14 @@ import {
   workspacePathKey,
 } from "./path-utils";
 import {
+  clearHostErrorsOnState,
+  clearSessionErrorsOnState,
+  getAttachedScopedErrorStore,
+  recordScopedErrorOnState,
+  resolveActiveViewScope,
+  type ScopedErrorScope,
+} from "./scoped-error-store";
+import {
   isDraftSessionId,
   pruneWorktreeFromCache,
   purgeHostWorktreesFromCache,
@@ -517,12 +525,22 @@ export interface ElectronActionDeps {
   readonly recordError: (
     res: ElectronIpcResult | undefined,
     fallback: string,
+    scopeOpts?: {
+      readonly scope?: ScopedErrorScope;
+      readonly hostId?: string;
+      readonly sessionId?: string;
+      readonly transient?: boolean;
+      readonly id?: string;
+    },
   ) => void;
   readonly applyCoordinator: (
     coord: CoordinatorSnapshot,
     hydrateNew?: boolean,
   ) => void;
-  readonly hydrateAndSync: (nodeId: string) => Promise<void>;
+  readonly hydrateAndSync: (
+    nodeId: string,
+    opts?: { readonly awaitTier2?: boolean },
+  ) => Promise<void>;
   readonly refreshLiveState: () => Promise<void>;
   readonly followActive?: (nodeId: string, sessionId: string) => Promise<void>;
   readonly acpPoller?: AcpSessionPoller;
@@ -540,6 +558,7 @@ export interface ElectronActionDeps {
   readonly onActiveSessionTransition?: (
     result: ReconcileActiveSessionResult,
   ) => void;
+  readonly onHostRemoved?: (hostId: string) => void;
   readonly now?: () => number;
 }
 
@@ -575,10 +594,13 @@ export type ElectronExtraActions = Pick<
   | "unhideHost"
   | "removeHost"
   | "dismissError"
+  | "dismissSessionError"
   | "getWorkspaceDiff"
   | "getWorkspaceFiles"
   | "readWorkspaceFile"
   | "reconnectHost"
+  | "resyncHost"
+  | "refreshWorkbench"
   | "copyPublicKey"
 > &
   Required<
@@ -617,6 +639,7 @@ export function createElectronExtraActions(
     Promise<WorkspaceGitWorktreesResult | null>
   >();
   const inFlightPathChecks = new Map<string, Promise<void>>();
+  const inFlightGitByKey = new Map<string, Promise<WorkspaceGitStatus | null>>();
 
   const switchDraftToNextWorkspace = async (
     hostId: string,
@@ -988,7 +1011,11 @@ export function createElectronExtraActions(
 
       if (!api.workspaces?.delete) {
         const msg = "当前宿主暂不支持移除工作区";
-        state.lastError = msg;
+        recordScopedErrorOnState(state, {
+          scope: "action",
+          hostId,
+          message: msg,
+        });
         emit();
         return {
           ok: false,
@@ -1121,30 +1148,52 @@ export function createElectronExtraActions(
         opts?.sessionId && !isDraftSessionId(opts.sessionId)
           ? opts.sessionId
           : undefined;
-      const res = await safeInvoke(() =>
-        api.workspaces?.gitStatus?.({
-          nodeId: hostId,
-          cwd: trimmedCwd,
-          mode,
-          ...(opts?.includeBranches !== undefined
-            ? { includeBranches: opts.includeBranches }
-            : {}),
-          ...(sid ? { sessionId: sid } : {}),
-        }),
-      );
-      if (!res?.ok || !res.data) return null;
-      const merged = applyWorkspaceGitStatus(
-        state,
-        hostId,
-        trimmedCwd,
-        res.data,
-        {
-          mode,
-          now,
-        },
-      );
-      emit();
-      return structuredClone(merged);
+      const dedupKey = `${workspaceGitKey(hostId, trimmedCwd)}::${mode}::${opts?.includeBranches ? "b" : ""}`;
+      if (mode === "head") {
+        const existingFlight = inFlightGitByKey.get(dedupKey);
+        if (existingFlight) {
+          const shared = await existingFlight;
+          return shared ? structuredClone(shared) : null;
+        }
+      }
+
+      const task = (async (): Promise<WorkspaceGitStatus | null> => {
+        const res = await safeInvoke(() =>
+          api.workspaces?.gitStatus?.({
+            nodeId: hostId,
+            cwd: trimmedCwd,
+            mode,
+            ...(opts?.includeBranches !== undefined
+              ? { includeBranches: opts.includeBranches }
+              : {}),
+            ...(sid ? { sessionId: sid } : {}),
+          }),
+        );
+        if (!res?.ok || !res.data) return null;
+        const merged = applyWorkspaceGitStatus(
+          state,
+          hostId,
+          trimmedCwd,
+          res.data,
+          {
+            mode,
+            now,
+          },
+        );
+        emit();
+        return structuredClone(merged);
+      })();
+
+      if (mode === "head") {
+        inFlightGitByKey.set(dedupKey, task);
+      }
+      try {
+        return await task;
+      } finally {
+        if (inFlightGitByKey.get(dedupKey) === task) {
+          inFlightGitByKey.delete(dedupKey);
+        }
+      }
     },
     async checkoutWorkspaceBranch(hostId, cwd, req) {
       const trimmedCwd = cwd.trim();
@@ -2018,8 +2067,13 @@ export function createElectronExtraActions(
       );
 
       if (engineMismatch && sessionId !== undefined) {
-        state.lastError =
-          "已创建的会话无法切换底层引擎，请新建会话后再选择目标引擎";
+        recordScopedErrorOnState(state, {
+          scope: "action",
+          hostId: nodeId,
+          sessionId: sid,
+          message:
+            "已创建的会话无法切换底层引擎，请新建会话后再选择目标引擎",
+        });
         emit();
         return false;
       }
@@ -2147,10 +2201,25 @@ export function createElectronExtraActions(
         return;
       }
       applyPublicConfig(state, res.data.config);
+      const prevSessions = [...state.sessions];
+      const removedIds: string[] = [];
       for (const s of state.sessions) {
         if (s.hostId === hostId) {
+          removedIds.push(s.id);
+          acpPoller?.stopPolling(s.id);
+          delete state.messagesBySession[s.id];
+          if (state.historyStatusBySession) {
+            delete state.historyStatusBySession[s.id];
+          }
           delete state.pendingApprovalsBySession[s.id];
           delete state.pendingQuestionsBySession[s.id];
+          if (state.queuedMessagesBySession) {
+            delete state.queuedMessagesBySession[s.id];
+          }
+          if (state.commandsBySessionKey) {
+            delete state.commandsBySessionKey[s.id];
+          }
+          clearSessionErrorsOnState(state, s.id, { includeAction: true });
         }
       }
       state.sessions = state.sessions.filter((s) => s.hostId !== hostId);
@@ -2158,18 +2227,43 @@ export function createElectronExtraActions(
         delete state.messagesBySession[state.draftSession.id];
         state.draftSession = null;
       }
+      clearHostErrorsOnState(state, hostId);
       purgeHostWorktreesFromCache(state, hostId);
-      if (
-        state.activeSessionId &&
-        !state.sessions.some((s) => s.id === state.activeSessionId)
-      ) {
-        state.activeSessionId =
-          state.sessions.find((s) => !s.archived)?.id ?? null;
+      deps.onHostRemoved?.(hostId);
+      const transition = reconcileActiveSession(state, {
+        affectedSessionIds: new Set(removedIds),
+        prevSessions,
+      });
+      if (transition.changed) {
+        onActiveSessionTransition?.(transition);
       }
       applyCoordinator(res.data.snapshot, false);
     },
     dismissError() {
-      state.lastError = null;
+      if (state.bootStatus === "error") {
+        state.bootStatus = "ready";
+      }
+      const store = getAttachedScopedErrorStore(state);
+      if (store) {
+        const view = resolveActiveViewScope(state);
+        const visible = store.getVisibleErrorsForView(view);
+        for (const entry of visible) {
+          store.dismissError(entry.id);
+          if (entry.id === "global:hub") {
+            state.hubError = null;
+          }
+        }
+        if (visible.length === 0 && state.hubError) {
+          state.hubError = null;
+        }
+      } else {
+        state.lastError = null;
+        state.hubError = null;
+      }
+      emit();
+    },
+    dismissSessionError(sessionId) {
+      clearSessionErrorsOnState(state, sessionId, { includeAction: true });
       emit();
     },
     async getWorkspaceDiff(nodeId, _workspaceId, opts) {
@@ -2344,7 +2438,12 @@ export function createElectronExtraActions(
       return normalizeWorkspaceFileText(res.data);
     },
     async reconnectHost(hostId) {
-      state.lastError = null;
+      const store = getAttachedScopedErrorStore(state);
+      if (store) {
+        clearHostErrorsOnState(state, hostId);
+      } else {
+        state.lastError = null;
+      }
       emit();
       const res = await safeInvoke(() =>
         api.nodes?.reconnect
@@ -2352,13 +2451,13 @@ export function createElectronExtraActions(
           : api.nodes?.refresh(),
       );
       if (!res?.ok) {
-        recordError(res, "重连节点失败");
+        recordError(res, "重连节点失败", { scope: "host", hostId });
         return;
       }
       if (res.data) applyCoordinator(res.data, false);
       const host = state.hosts.find((h) => h.id === hostId);
       if (!host || host.status !== "online") {
-        recordError(undefined, "重连节点失败");
+        recordError(undefined, "重连节点失败", { scope: "host", hostId });
         return;
       }
       await hydrateAndSync(hostId);
@@ -2372,6 +2471,45 @@ export function createElectronExtraActions(
         followActive
       ) {
         await followActive(hostId, active.id);
+      }
+    },
+    async resyncHost(hostId) {
+      const host = state.hosts.find((h) => h.id === hostId);
+      if (!host || host.status !== "online") {
+        await extraActions.reconnectHost(hostId);
+        return;
+      }
+      clearHostErrorsOnState(state, hostId);
+      await hydrateAndSync(hostId, { awaitTier2: true });
+      const active = state.activeSessionId
+        ? state.sessions.find((s) => s.id === state.activeSessionId)
+        : undefined;
+      if (
+        active &&
+        active.hostId === hostId &&
+        !active.archived &&
+        !active.isDraft &&
+        followActive
+      ) {
+        await followActive(hostId, active.id);
+      }
+    },
+    async refreshWorkbench() {
+      await refreshLiveState();
+      const onlineVisible = state.hosts.filter(
+        (h) => h.status === "online" && h.lifecycle !== "hidden",
+      );
+      await Promise.all(
+        onlineVisible.map((h) => hydrateAndSync(h.id, { awaitTier2: true })),
+      );
+      const active = state.activeSessionId
+        ? state.sessions.find((s) => s.id === state.activeSessionId)
+        : undefined;
+      if (active && !active.archived && !active.isDraft && followActive) {
+        const activeHost = state.hosts.find((h) => h.id === active.hostId);
+        if (activeHost?.status === "online") {
+          await followActive(active.hostId, active.id);
+        }
       }
     },
     async copyPublicKey() {

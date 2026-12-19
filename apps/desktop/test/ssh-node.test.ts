@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ServerPresenceFile } from "@metis/server/dist/presence.js";
 import {
+  buildBaseSshArgs,
+  buildSshExecuteArgs,
+  buildSshForwardArgs,
   checksumForAsset,
   connectSshNode,
   probeSshNode,
   recoverSshConnectionFromBookmark,
   releaseTagForVersion,
   resolveReleaseLocation,
+  sshControlPath,
   sshDirectNodeId,
   type SshExecResult,
   type SshForwardRequest,
@@ -492,4 +496,69 @@ test("recoverSshConnectionFromBookmark reconstructs legacy SSH bookmark defaults
     recoverSshConnectionFromBookmark({ id: "direct-1", name: "SSH box" }),
     undefined,
   );
+});
+
+test("SSH args enable ServerAlive keepalives and POSIX ControlMaster/ControlPath (< 104 bytes) while keeping forwards isolated", () => {
+  const conn = { host: "gpu.example.com", user: "alice", port: 2222 };
+  const baseArgs = buildBaseSshArgs(conn);
+  assert.ok(baseArgs.includes("ServerAliveInterval=15"));
+  assert.ok(baseArgs.includes("ServerAliveCountMax=3"));
+  assert.ok(baseArgs.includes("TCPKeepAlive=yes"));
+  assert.ok(baseArgs.includes("BatchMode=yes"));
+
+  // POSIX execute uses ControlMaster=auto + ControlPersist=60 + short deterministic ControlPath
+  const controlPath = sshControlPath(conn, { platform: "linux", tmpDir: "/tmp" });
+  assert.ok(controlPath);
+  assert.equal(controlPath, sshControlPath(conn, { platform: "linux", tmpDir: "/tmp" }));
+  assert.ok(Buffer.byteLength(controlPath, "utf8") < 104);
+  assert.match(controlPath, /metis-ssh-[0-9a-f]{16}\.sock$/u);
+
+  // Extremely long tmpDir (and macOS 60-byte TMPDIR) falls back to /tmp to stay <= 80 bytes
+  // so OpenSSH's 17-byte temp suffix still fits inside macOS's 104-byte sockaddr_un.sun_path.
+  const longTmp = "/var/folders/" + "a".repeat(95) + "/T";
+  const safePath = sshControlPath(conn, { platform: "darwin", tmpDir: longTmp });
+  assert.ok(safePath);
+  assert.ok(Buffer.byteLength(safePath, "utf8") <= 80);
+  assert.ok(safePath.startsWith("/tmp/metis-ssh-"));
+
+  const mediumTmp = "/var/folders/" + "b".repeat(42) + "/T";
+  const mediumSafePath = sshControlPath(conn, { platform: "darwin", tmpDir: mediumTmp });
+  assert.ok(mediumSafePath);
+  assert.ok(Buffer.byteLength(mediumSafePath, "utf8") <= 80);
+  assert.ok(mediumSafePath.startsWith("/tmp/metis-ssh-"));
+
+  // Different OS UIDs get distinct socket paths under shared /tmp.
+  const uidA = sshControlPath(conn, { platform: "linux", tmpDir: "/tmp", uid: 1000 });
+  const uidB = sshControlPath(conn, { platform: "linux", tmpDir: "/tmp", uid: 1001 });
+  assert.notEqual(uidA, uidB);
+
+  const execArgs = buildSshExecuteArgs(conn, "uname -s", { platform: "linux", tmpDir: "/tmp" });
+  assert.ok(execArgs.includes("ControlMaster=auto"));
+  assert.ok(execArgs.includes("ControlPersist=60"));
+  assert.ok(execArgs.includes(`ControlPath=${controlPath}`));
+  assert.ok(execArgs.includes("ServerAliveInterval=15"));
+
+  // Forward tunnel keeps keepalives and isolates itself from the probe ControlMaster
+  const forwardArgs = buildSshForwardArgs(
+    conn,
+    { localPort: 41000, remotePort: 4790 },
+    { platform: "linux" },
+  );
+  assert.ok(forwardArgs.includes("ServerAliveInterval=15"));
+  assert.ok(forwardArgs.includes("ServerAliveCountMax=3"));
+  assert.ok(forwardArgs.includes("ExitOnForwardFailure=yes"));
+  assert.ok(forwardArgs.includes("ControlMaster=no"));
+  assert.ok(forwardArgs.includes("ControlPath=none"));
+
+  // Windows omits POSIX ControlMaster/ControlPath cleanly while keeping keepalives
+  assert.equal(sshControlPath(conn, { platform: "win32" }), undefined);
+  const winExecArgs = buildSshExecuteArgs(conn, "uname -s", { platform: "win32" });
+  assert.equal(winExecArgs.some((a) => a.startsWith("Control")), false);
+  assert.ok(winExecArgs.includes("ServerAliveInterval=15"));
+  const winForwardArgs = buildSshForwardArgs(
+    conn,
+    { localPort: 41000, remotePort: 4790 },
+    { platform: "win32" },
+  );
+  assert.equal(winForwardArgs.some((a) => a.startsWith("Control")), false);
 });

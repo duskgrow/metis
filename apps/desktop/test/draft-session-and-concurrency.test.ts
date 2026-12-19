@@ -424,7 +424,7 @@ test("findBorrowableSessionId matches real non-archived non-ACP session by cwd t
   );
 });
 
-test("ACP draft materializes directly via acp.sessionCreate without sessions.create and guards rapid double-send", async () => {
+test("ACP draft materializes via unified sessions.create + models.select + chat.send and guards rapid double-send", async () => {
   const state = buildInitialLiveSnapshot();
   state.hosts = [
     {
@@ -456,6 +456,8 @@ test("ACP draft materializes directly via acp.sessionCreate without sessions.cre
   ];
 
   const calls: string[] = [];
+  const createReqs: Array<Record<string, unknown>> = [];
+  const selectReqs: Array<Record<string, unknown>> = [];
   let releaseCreate: (() => void) | null = null;
   const createGate = new Promise<void>((resolve) => {
     releaseCreate = resolve;
@@ -465,9 +467,11 @@ test("ACP draft materializes directly via acp.sessionCreate without sessions.cre
   const api = {
     sessions: {
       list: async () => ({ ok: true, data: [] }),
-      create: async () => {
+      create: async (req: Record<string, unknown>) => {
         calls.push("sessions.create");
-        return { ok: true, data: { sessionId: "should-not-happen" } };
+        createReqs.push(req);
+        await createGate;
+        return { ok: true, data: { sessionId: "acp-99" } };
       },
       rename: async () => ({ ok: true, data: {} }),
       archive: async () => ({ ok: true, data: {} }),
@@ -479,32 +483,20 @@ test("ACP draft materializes directly via acp.sessionCreate without sessions.cre
       unfollow: async () => ({ ok: true, data: {} }),
       reorder: async () => ({ ok: true, data: {} }),
     },
-    acp: {
-      enginesList: async () => ({ ok: true, data: {} }),
-      engineConnect: async () => ({ ok: true, data: {} }),
-      engineDisconnect: async () => ({ ok: true, data: {} }),
-      engineCustom: async () => ({ ok: true, data: {} }),
-      quota: async () => ({ ok: true, data: {} }),
-      sessionsList: async () => ({ ok: true, data: [] }),
-      sessionCreate: async () => {
-        calls.push("acp.sessionCreate");
-        await createGate;
-        return { ok: true, data: { session: { sessionId: "acp-99" } } };
-      },
-      sessionEvents: async () => ({ ok: true, data: {} }),
-      sessionPrompt: async () => {
-        calls.push("acp.sessionPrompt");
+    models: {
+      select: async (req: Record<string, unknown>) => {
+        calls.push("models.select");
+        selectReqs.push(req);
         return { ok: true, data: {} };
       },
-      sessionConfig: async (req: { configId: string }) => {
-        calls.push(`acp.sessionConfig:${req.configId}`);
-        return { ok: true, data: {} };
-      },
-      sessionCancel: async () => ({ ok: true, data: {} }),
-      sessionPermission: async () => ({ ok: true, data: {} }),
-      sessionClose: async () => ({ ok: true, data: {} }),
     },
-  };
+    chat: {
+      send: async () => {
+        calls.push("chat.send");
+        return { ok: true, data: {} };
+      },
+    },
+  } as unknown as ElectronDesktopApi;
 
   const actions = createElectronSessionActions({
     api,
@@ -539,11 +531,12 @@ test("ACP draft materializes directly via acp.sessionCreate without sessions.cre
   releaseCreate!();
   await Promise.all([first, second]);
 
-  assert.equal(calls.includes("sessions.create"), false);
-  assert.equal(calls.filter((c) => c === "acp.sessionCreate").length, 1);
-  assert.ok(calls.includes("acp.sessionConfig:model"));
-  assert.ok(calls.includes("acp.sessionConfig:thought_level"));
-  assert.equal(calls.filter((c) => c === "acp.sessionPrompt").length, 1);
+  assert.equal(calls.filter((c) => c === "sessions.create").length, 1);
+  assert.equal(createReqs[0]?.provider, "acp:claude-code");
+  assert.equal(calls.filter((c) => c === "models.select").length, 1);
+  assert.equal(selectReqs[0]?.model, "claude-code-sonnet");
+  assert.equal(selectReqs[0]?.reasoningEffort, "high");
+  assert.equal(calls.filter((c) => c === "chat.send").length, 1);
   assert.equal(state.draftSession, null);
   assert.equal(state.activeSessionId, "acp-99");
   assert.equal(state.sessions.length, 1);
@@ -1059,7 +1052,7 @@ test("stopSession removes backend queue items, clears pending approval, and bloc
   ];
   const acpPoller = createAcpSessionPoller({
     api: {
-      acp: {
+      runtime: {
         sessionEvents: () =>
           new Promise((resolve) => {
             resolveAcpPoll = resolve;
@@ -1075,10 +1068,17 @@ test("stopSession removes backend queue items, clears pending approval, and bloc
   resolveAcpPoll!({
     ok: true,
     data: {
+      sessionId: "acp-1",
+      engineId: "codex",
+      lastSeq: 1,
+      truncated: false,
       events: [
         {
           seq: 1,
-          event: { kind: "message_chunk", role: "assistant", text: "stale" },
+          timestampMs: 1_700_000_000_000,
+          sessionId: "acp-1",
+          kind: "assistant_delta",
+          text: "stale",
         },
       ],
       session: { state: "running" },
@@ -1636,14 +1636,12 @@ test("deleteWorkspace blocks busy sessions, archives idle sessions on demand, an
         },
       }),
       archive: async (req: { sessionId: string }) => {
+        if (req.sessionId.startsWith("acp-")) {
+          acpArchivedSids.push(req.sessionId);
+          return { ok: true, data: { ok: true } };
+        }
         archivedSids.push(req.sessionId);
         return { ok: true, data: {} };
-      },
-    },
-    acp: {
-      sessionArchive: async (req: { sessionId: string }) => {
-        acpArchivedSids.push(req.sessionId);
-        return { ok: true, data: { ok: true } };
       },
     },
   } as unknown as ElectronDesktopApi;
@@ -2586,14 +2584,12 @@ test("listWorkspaceWorktrees and removeWorkspaceWorktree guard active sessions, 
     sessions: {
       list: async () => ({ ok: true, data: { items: [] } }),
       archive: async (req: { sessionId: string }) => {
+        if (req.sessionId.startsWith("acp-")) {
+          acpClosedSids.push(req.sessionId);
+          return { ok: true, data: { ok: true } };
+        }
         archivedSids.push(req.sessionId);
         return { ok: true, data: {} };
-      },
-    },
-    acp: {
-      sessionArchive: async (req: { sessionId: string }) => {
-        acpClosedSids.push(req.sessionId);
-        return { ok: true, data: { ok: true } };
       },
     },
   } as unknown as ElectronDesktopApi;

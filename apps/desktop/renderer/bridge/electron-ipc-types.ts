@@ -1,10 +1,15 @@
 import type {
+  HostCreateSessionResponse,
   HostEnginesListResponse,
+  HostPermissionMode,
+  HostPromptDeliveryMode,
   HostQuotasResponse,
   HostSessionConfigResponse,
   HostSessionEventsResponse,
   HostSessionQuestionReplyResponse,
+  HostSessionsListResponse,
   MetisElicitationAction,
+  MetisPromptResourceLink,
   SlashCommandExecuteResult,
   SlashCommandListResponse,
 } from "@metis/protocol/runtime";
@@ -103,6 +108,40 @@ export interface WorkspaceDiffRequest {
   readonly mode?: "working-tree" | "turn";
   readonly summaryOnly?: boolean;
   readonly fileIndex?: number;
+}
+
+export interface ElectronSessionCacheWatermark {
+  readonly lastSeq?: number;
+  readonly asOfSeq?: number;
+  readonly updatedAtMs?: number;
+}
+
+export interface ElectronSessionCacheEntry {
+  readonly schemaVersion: number;
+  readonly hostId: string;
+  readonly sessionId: string;
+  readonly protocol: "dsh" | "acp";
+  readonly watermark: ElectronSessionCacheWatermark;
+  readonly tailMsgId?: string;
+  readonly messages: readonly unknown[];
+  readonly cachedAtMs: number;
+}
+
+export interface ElectronSessionCacheApi {
+  readSession(req: {
+    readonly hostId: string;
+    readonly sessionId: string;
+  }): RpcRes<ElectronSessionCacheEntry | null>;
+  writeSession(
+    entry: ElectronSessionCacheEntry,
+  ): RpcRes<{ readonly written: boolean }>;
+  deleteSession(req: {
+    readonly hostId: string;
+    readonly sessionId: string;
+  }): RpcRes<{ readonly deleted: boolean }>;
+  clearHost(req: {
+    readonly hostId: string;
+  }): RpcRes<{ readonly cleared: number }>;
 }
 
 type RpcRes<T = unknown> = Promise<ElectronIpcResult<T>>;
@@ -222,17 +261,29 @@ export interface ElectronDesktopApi {
       title?: string;
       cwd?: string;
       workspaceId?: string;
+      sessionId?: string;
+      provider?: string;
+      engineId?: string;
       model?: string;
-    }): RpcRes;
+      reasoningEffort?: string;
+      permissionMode?: HostPermissionMode;
+      agentPreset?: string;
+      additionalDirectories?: readonly string[];
+      mcpServers?: readonly unknown[];
+      isWorktree?: boolean;
+      mainRepoRoot?: string;
+      branch?: string;
+    }): RpcRes<HostCreateSessionResponse | Record<string, unknown>>;
     rename(req: { nodeId: string; sessionId: string; title: string }): RpcRes;
     archive(req: {
-      nodeId: string;
+      nodeId?: string;
       sessionId: string;
       stopActivity?: boolean;
+      force?: boolean;
     }): RpcRes;
-    restore(req: { nodeId: string; sessionId: string }): RpcRes;
+    restore(req: { nodeId?: string; sessionId: string }): RpcRes;
     delete?(req: {
-      nodeId: string;
+      nodeId?: string;
       sessionId: string;
       force?: boolean;
     }): RpcRes;
@@ -281,23 +332,41 @@ export interface ElectronDesktopApi {
       sessionId: string;
       mode: "plan" | "default" | "auto-edit" | "full-access";
     }): RpcRes;
-    getAttachment?(req: {
-      nodeId: string;
-      sessionId: string;
-      engine?: "dsh" | "acp";
-      attachment: {
-        attachmentId: string;
-        mediaType: string;
-        bytes?: number;
-        width?: number;
-        height?: number;
-        name?: string;
-        originalDimensions?: { width: number; height: number };
-      };
-    }): RpcRes<{
+    getAttachment?(
+      req:
+        | {
+            nodeId: string;
+            sessionId: string;
+            engine?: "dsh" | "acp";
+            attachment: {
+              attachmentId: string;
+              mediaType?: string;
+              bytes?: number;
+              width?: number;
+              height?: number;
+              name?: string;
+              originalDimensions?: { width: number; height: number };
+            };
+          }
+        | {
+            nodeId: string;
+            sessionId: string;
+            engine?: "dsh" | "acp";
+            attachmentId: string;
+            mediaType?: string;
+            bytes?: number;
+            width?: number;
+            height?: number;
+            name?: string;
+            originalWidth?: number;
+            originalHeight?: number;
+            originalDimensions?: { width: number; height: number };
+          },
+    ): RpcRes<{
+      readonly ok?: true;
       readonly attachment: {
-        readonly attachmentId: string;
-        readonly mediaType: string;
+        readonly attachmentId?: string;
+        readonly mediaType?: string;
         readonly bytes?: number;
         readonly width?: number;
         readonly height?: number;
@@ -331,11 +400,15 @@ export interface ElectronDesktopApi {
       sourceKey?: string;
       mode?: "manual" | "auto";
     }): RpcRes<HostQuotasResponse>;
+    sessions?(req: { nodeId: string }): RpcRes<HostSessionsListResponse>;
     sessionEvents(req: {
       nodeId: string;
       sessionId: string;
       sinceSeq?: number;
       limit?: number;
+      waitMs?: number;
+      includeMeta?: boolean;
+      metaVersion?: string;
     }): RpcRes<HostSessionEventsResponse>;
     sessionConfig?(req: {
       nodeId: string;
@@ -361,33 +434,43 @@ export interface ElectronDesktopApi {
       sessionId: string;
       cursor?: string;
       limit?: number;
+      maxMessages?: number;
       subagent?: SubagentSessionRef;
     }): RpcRes;
     send(req: {
       nodeId: string;
       sessionId: string;
-      text: string;
+      text?: string;
       attachments?: readonly unknown[];
+      resourceLinks?: readonly MetisPromptResourceLink[];
+      mode?: HostPromptDeliveryMode;
+      requestId?: string;
+      idempotencyKey?: string;
       isSubagent?: boolean;
-      subagentMode?: "one-shot" | "continuable" | "unknown";
+      subagentMode?: "one-shot" | "continuable" | "external" | "unknown";
       clientTimeZone?: string;
+      async?: boolean;
     }): RpcRes;
     steer(req: {
       nodeId: string;
       sessionId: string;
-      text: string;
+      text?: string;
       attachments?: readonly unknown[];
+      resourceLinks?: readonly MetisPromptResourceLink[];
+      requestId?: string;
       isSubagent?: boolean;
-      subagentMode?: "one-shot" | "continuable" | "unknown";
+      subagentMode?: "one-shot" | "continuable" | "external" | "unknown";
       clientTimeZone?: string;
     }): RpcRes;
     queue(req: {
       nodeId: string;
       sessionId: string;
-      text: string;
+      text?: string;
       attachments?: readonly unknown[];
+      resourceLinks?: readonly MetisPromptResourceLink[];
+      requestId?: string;
       isSubagent?: boolean;
-      subagentMode?: "one-shot" | "continuable" | "unknown";
+      subagentMode?: "one-shot" | "continuable" | "external" | "unknown";
       clientTimeZone?: string;
     }): RpcRes;
     abort(req: {
@@ -413,10 +496,21 @@ export interface ElectronDesktopApi {
   };
   readonly attention?: {
     respondApproval(req: {
-      nodeId: string;
+      nodeId?: string;
       sessionId: string;
-      approvalId: string;
-      decision: "approve" | "deny" | "always";
+      approvalId?: string;
+      requestId?: string;
+      decision:
+        | "allow_once"
+        | "allow_session"
+        | "reject"
+        | "cancel"
+        | "allow"
+        | "deny"
+        | "approve"
+        | "always";
+      optionId?: string;
+      rememberSession?: boolean;
       reason?: string;
     }): RpcRes;
     respondQuestion(req: {
@@ -454,9 +548,11 @@ export interface ElectronDesktopApi {
     select(req: {
       nodeId: string;
       sessionId?: string;
-      provider: string;
-      model: string;
+      provider?: string;
+      model?: string;
       reasoningEffort?: string;
+      configId?: string;
+      value?: string;
     }): RpcRes;
   };
   readonly credentials?: {
@@ -483,67 +579,6 @@ export interface ElectronDesktopApi {
       command?: string;
       args?: readonly string[] | string;
     }): RpcRes;
-    quota(req: {
-      nodeId: string;
-      driverId?: string;
-      mode?: "manual" | "auto";
-    }): RpcRes;
-    sessionsList(req: { nodeId: string }): RpcRes;
-    sessionCreate(req: {
-      nodeId: string;
-      driverId: string;
-      cwd: string;
-    }): RpcRes;
-    sessionEvents(req: {
-      nodeId: string;
-      sessionId: string;
-      sinceSeq?: number;
-    }): RpcRes;
-    sessionPrompt(req: {
-      nodeId: string;
-      sessionId: string;
-      text?: string;
-      blocks?: readonly unknown[];
-      idempotencyKey?: string;
-      async?: boolean;
-    }): RpcRes;
-    sessionConfig(req: {
-      nodeId: string;
-      sessionId: string;
-      configId: string;
-      value: string | boolean;
-    }): RpcRes;
-    sessionCancel(req: { nodeId: string; sessionId: string }): RpcRes;
-    sessionPermission(req: {
-      nodeId: string;
-      sessionId: string;
-      requestId: string;
-      optionId?: string;
-      cancel?: boolean;
-      rememberSession?: boolean;
-    }): RpcRes;
-    sessionElicitation?(req: {
-      nodeId: string;
-      sessionId: string;
-      requestId: string;
-      action: MetisElicitationAction;
-      content?: Readonly<Record<string, unknown>>;
-    }): RpcRes;
-    sessionClose(req: { nodeId: string; sessionId: string }): RpcRes;
-    sessionArchive?(req: {
-      nodeId?: string;
-      sessionId: string;
-      force?: boolean;
-    }): RpcRes<{ ok: boolean; session?: unknown; code?: string; error?: string }>;
-    sessionRestore?(req: {
-      nodeId?: string;
-      sessionId: string;
-    }): RpcRes<{ ok: boolean; session?: unknown; code?: string; error?: string }>;
-    sessionDelete?(req: {
-      nodeId?: string;
-      sessionId: string;
-      force?: boolean;
-    }): RpcRes<{ ok: boolean; code?: string; error?: string }>;
   };
   readonly workspace?: {
     diff(req: WorkspaceDiffRequest): RpcRes;
@@ -593,6 +628,7 @@ export interface ElectronDesktopApi {
     unhide(req: { nodeId: string }): RpcRes<ElectronHostMutationResult>;
     remove(req: { nodeId: string }): RpcRes<ElectronHostMutationResult>;
   };
+  readonly cache?: ElectronSessionCacheApi;
   readonly stream?: {
     onBatch(listener: (batch: ElectronStreamBatch) => void): () => void;
   };
@@ -604,13 +640,10 @@ export interface ElectronDesktopApi {
 
 export function mapHostStatus(raw: string): HostStatus {
   if (raw === "online" || raw === "connected") return "online";
-  if (
-    raw === "degraded" ||
-    raw === "starting" ||
-    raw === "connecting" ||
-    raw === "reconnecting"
-  )
-    return "degraded";
+  if (raw === "starting") return "starting";
+  if (raw === "connecting") return "connecting";
+  if (raw === "reconnecting") return "reconnecting";
+  if (raw === "degraded") return "degraded";
   return "offline";
 }
 

@@ -1,7 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
+import { unlink } from "node:fs";
 import { createServer } from "node:net";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AuthorizedDevicesFile } from "@metis/protocol";
 import type { ServerPresenceFile } from "@metis/server/dist/presence.js";
 import { METIS_VERSION } from "@metis/server/dist/version.generated.js";
@@ -176,11 +179,187 @@ export function sshDestination(connection: SshConnectionOptions): string {
   return clean.user ? `${clean.user}@${clean.host}` : clean.host;
 }
 
-function baseSshArgs(connection: SshConnectionOptions): string[] {
+// Leave >= 23 bytes headroom under macOS's 104-byte sockaddr_un.sun_path limit
+// so OpenSSH muxserver_listen() can append its 17-byte temporary rename suffix.
+const MAX_CONTROL_PATH_BYTES = 80;
+const SIGKILL_ESCALATION_MS = 1_000;
+
+/**
+ * Deterministic short POSIX Unix domain socket path for SSH ControlMaster
+ * multiplexing. Returns `undefined` on Windows where OpenSSH ControlMaster
+ * sockets are unsupported. Guarantees path length stays strictly below the
+ * ~104-byte macOS/Linux `sockaddr_un.sun_path` limit (including OpenSSH's
+ * 17-byte temporary suffix) and isolates sockets per OS UID.
+ */
+export function sshControlPath(
+  connection: SshConnectionOptions,
+  options: {
+    readonly platform?: NodeJS.Platform;
+    readonly tmpDir?: string;
+    readonly uid?: number;
+  } = {},
+): string | undefined {
+  const platform = options.platform ?? process.platform;
+  if (platform === "win32") return undefined;
   const clean = validateSshConnection(connection);
-  const args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
+  const uid =
+    options.uid ??
+    (typeof process.getuid === "function" ? process.getuid() : 0);
+  const key = JSON.stringify({
+    uid,
+    host: clean.host,
+    user: clean.user ?? "",
+    port: clean.port ?? 22,
+    identityFile: clean.identityFile ?? "",
+  });
+  const digest = createHash("sha256").update(key).digest("hex").slice(0, 16);
+  const filename = `metis-ssh-${digest}.sock`;
+  const baseDir = (options.tmpDir ?? tmpdir()).replace(/\/+$/u, "") || "/tmp";
+  const candidate = join(baseDir, filename);
+  if (Buffer.byteLength(candidate, "utf8") <= MAX_CONTROL_PATH_BYTES) {
+    return candidate;
+  }
+  return `/tmp/${filename}`;
+}
+
+function scheduleSigkillEscalation(child: ChildProcess): ReturnType<typeof setTimeout> {
+  const killTimer = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Process already exited.
+      }
+    }
+  }, SIGKILL_ESCALATION_MS);
+  killTimer.unref?.();
+  return killTimer;
+}
+
+/**
+ * Best-effort teardown of a cached POSIX SSH ControlMaster socket (used after
+ * timeout/transport errors, OS sleep/wake, or host removal/shutdown so probes
+ * never keep attaching to a half-open ControlPersist master).
+ */
+export function closeSshControlMaster(
+  connection: SshConnectionOptions,
+  options: {
+    readonly platform?: NodeJS.Platform;
+    readonly tmpDir?: string;
+  } = {},
+): void {
+  const controlPath = sshControlPath(connection, options);
+  if (!controlPath) return;
+  try {
+    const dest = sshDestination(connection);
+    const child = spawn(
+      "ssh",
+      [
+        "-O",
+        "exit",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        `ControlPath=${controlPath}`,
+        dest,
+      ],
+      { stdio: "ignore", windowsHide: true },
+    );
+    const killTimer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      unlink(controlPath, () => undefined);
+    }, 1_500);
+    killTimer.unref?.();
+    child.once("error", () => {
+      clearTimeout(killTimer);
+      unlink(controlPath, () => undefined);
+    });
+    child.once("close", (code) => {
+      clearTimeout(killTimer);
+      if (code !== 0) {
+        unlink(controlPath, () => undefined);
+      }
+    });
+  } catch {
+    unlink(controlPath, () => undefined);
+  }
+}
+
+export function buildBaseSshArgs(connection: SshConnectionOptions): string[] {
+  const clean = validateSshConnection(connection);
+  const args = [
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+    "-o",
+    "TCPKeepAlive=yes",
+  ];
   if (clean.port !== undefined) args.push("-p", String(clean.port));
   if (clean.identityFile) args.push("-i", clean.identityFile);
+  return args;
+}
+
+export function buildSshExecuteArgs(
+  connection: SshConnectionOptions,
+  command: string,
+  options: {
+    readonly platform?: NodeJS.Platform;
+    readonly tmpDir?: string;
+  } = {},
+): string[] {
+  const args = [...buildBaseSshArgs(connection)];
+  const controlPath = sshControlPath(connection, options);
+  if (controlPath) {
+    args.push(
+      "-o",
+      "ControlMaster=auto",
+      "-o",
+      "ControlPersist=60",
+      "-o",
+      `ControlPath=${controlPath}`,
+    );
+  }
+  args.push("-T", sshDestination(connection), command);
+  return args;
+}
+
+export function buildSshForwardArgs(
+  connection: SshConnectionOptions,
+  request: SshForwardRequest,
+  options: { readonly platform?: NodeJS.Platform } = {},
+): string[] {
+  const localPort = validatePort(request.localPort, "Local forwarding port")!;
+  const remotePort = validatePort(request.remotePort, "Remote node port")!;
+  const platform = options.platform ?? process.platform;
+  const args = [
+    ...buildBaseSshArgs(connection),
+    "-o",
+    "ExitOnForwardFailure=yes",
+  ];
+  if (platform !== "win32") {
+    // Keep long-lived forwarding tunnels isolated from the probe ControlMaster
+    // so closing/reconnecting a forward cannot disrupt or hang multiplexed probes.
+    args.push("-o", "ControlMaster=no", "-o", "ControlPath=none");
+  }
+  args.push("-L", `127.0.0.1:${localPort}:127.0.0.1:${remotePort}`);
+  if (request.remoteCommand) {
+    // A pty gives the foreground remote server a reliable SIGHUP when sshd
+    // loses the session, including an abrupt local network disconnect.
+    args.push("-tt");
+  } else {
+    args.push("-T", "-N");
+  }
+  args.push(sshDestination(connection));
+  if (request.remoteCommand) args.push(request.remoteCommand);
   return args;
 }
 
@@ -214,12 +393,7 @@ export class SystemSshRunner implements SshRunner {
     options: { readonly timeoutMs?: number } = {},
   ): Promise<SshExecResult> {
     const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
-    const args = [
-      ...baseSshArgs(this.connection),
-      "-T",
-      sshDestination(this.connection),
-      command,
-    ];
+    const args = buildSshExecuteArgs(this.connection, command);
     let child: ChildProcess;
     try {
       child = spawn("ssh", args, {
@@ -235,15 +409,23 @@ export class SystemSshRunner implements SshRunner {
       let stderr = "";
       let settled = false;
       let timedOut = false;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
       const finish = (callback: () => void): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (killTimer !== undefined) clearTimeout(killTimer);
         callback();
       };
       const timer = setTimeout(() => {
         timedOut = true;
-        child.kill();
+        try {
+          child.kill();
+        } catch {
+          // Process already exited.
+        }
+        killTimer = scheduleSigkillEscalation(child);
+        closeSshControlMaster(this.connection);
       }, timeoutMs);
       child.stdout?.setEncoding("utf8");
       child.stderr?.setEncoding("utf8");
@@ -257,6 +439,9 @@ export class SystemSshRunner implements SshRunner {
         finish(() => reject(sshSpawnError(error)));
       });
       child.once("close", (code, signal) => {
+        if (code === 255) {
+          closeSshControlMaster(this.connection);
+        }
         finish(() => {
           if (timedOut) {
             reject(new Error(`SSH command timed out after ${timeoutMs}ms`));
@@ -269,24 +454,7 @@ export class SystemSshRunner implements SshRunner {
   }
 
   openForward(request: SshForwardRequest): SshForwardSession {
-    const localPort = validatePort(request.localPort, "Local forwarding port")!;
-    const remotePort = validatePort(request.remotePort, "Remote node port")!;
-    const args = [
-      ...baseSshArgs(this.connection),
-      "-o",
-      "ExitOnForwardFailure=yes",
-      "-L",
-      `127.0.0.1:${localPort}:127.0.0.1:${remotePort}`,
-    ];
-    if (request.remoteCommand) {
-      // A pty gives the foreground remote server a reliable SIGHUP when sshd
-      // loses the session, including an abrupt local network disconnect.
-      args.push("-tt");
-    } else {
-      args.push("-T", "-N");
-    }
-    args.push(sshDestination(this.connection));
-    if (request.remoteCommand) args.push(request.remoteCommand);
+    const args = buildSshForwardArgs(this.connection, request);
 
     let child: ChildProcess;
     try {
@@ -301,6 +469,7 @@ export class SystemSshRunner implements SshRunner {
     let stderr = "";
     let closed = false;
     let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
     let resolveExit!: (exit: SshSessionExit) => void;
     const exited = new Promise<SshSessionExit>((resolve) => {
       resolveExit = resolve;
@@ -308,6 +477,7 @@ export class SystemSshRunner implements SshRunner {
     const finish = (exit: SshSessionExit): void => {
       if (settled) return;
       settled = true;
+      if (killTimer !== undefined) clearTimeout(killTimer);
       resolveExit(exit);
     };
     child.stderr?.setEncoding("utf8");
@@ -336,6 +506,9 @@ export class SystemSshRunner implements SshRunner {
           child.kill();
         } catch {
           // The SSH process already exited.
+        }
+        if (child.exitCode === null && child.signalCode === null) {
+          killTimer = scheduleSigkillEscalation(child);
         }
       },
     };

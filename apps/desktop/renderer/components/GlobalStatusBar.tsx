@@ -27,6 +27,11 @@ import type {
 } from "../bridge/types";
 import { ProviderGlyph } from "./ProviderGlyph";
 import {
+  formatHostStatusFull,
+  formatHostStatusShort,
+  isHostConnecting,
+} from "./host-status-utils";
+import {
   formatFreshnessAge,
   formatMeterRemainingForPopover,
   formatQuotaWindowLabel,
@@ -53,6 +58,7 @@ export interface GlobalStatusBarProps {
   initialOpenSlot?: PopoverSlot | null;
   onSelectHost: (hostId: string) => void;
   onReconnectHost: (hostId: string) => void;
+  onResyncHost?: (hostId: string) => void;
   onOpenSettings: () => void;
   onResetZoom: () => void;
   onToggleTheme: () => void;
@@ -74,7 +80,7 @@ const THEME_OPTIONS: readonly [ThemePreference, string][] = [
 ];
 
 const mcpDotClass = (s: McpServerSummary["status"]) =>
-  s === "connected" ? "online" : s === "connecting" ? "degraded" : "offline";
+  s === "connected" ? "online" : s === "connecting" ? "connecting" : "offline";
 
 function isEditableElement(el: Element | null): boolean {
   if (!el) return false;
@@ -153,6 +159,7 @@ export function GlobalStatusBar({
   initialOpenSlot = null,
   onSelectHost,
   onReconnectHost,
+  onResyncHost,
   onOpenSettings,
   onResetZoom,
   onToggleTheme,
@@ -312,20 +319,36 @@ export function GlobalStatusBar({
     alertHosts.find((h) => h.status === "offline") ??
     alertHosts.find((h) => h.status === "degraded") ??
     null;
+  const connectingHost = !alertHost
+    ? (alertHosts.find((h) => isHostConnecting(h.status)) ?? null)
+    : null;
+  const isInitialBootHost = !alertHost && !connectingHost && visibleHosts.length === 0;
   const hostClass = alertHost
     ? alertHost.status === "offline"
       ? "sb-host-offline"
       : "sb-host-degraded"
-    : "";
+    : connectingHost || isInitialBootHost
+      ? "sb-host-connecting"
+      : "";
   const isRemoteHealthy = Boolean(
-    !alertHost && visibleHosts.length > 1 && activeHost && !activeHost.isLocal,
+    !alertHost &&
+      !connectingHost &&
+      !isInitialBootHost &&
+      visibleHosts.length > 1 &&
+      activeHost &&
+      !activeHost.isLocal,
   );
-  const isQuietLocal = !alertHost && !isRemoteHealthy;
+  const isQuietLocal =
+    !alertHost && !connectingHost && !isInitialBootHost && !isRemoteHealthy;
   const hostTooltip = alertHost
-    ? `${alertHost.name} · ${alertHost.status === "offline" ? "离线" : "连接异常"}`
-    : visibleHosts.length > 1 && isQuietLocal
-      ? `${activeHost?.name ?? "本机"} · 在线（共 ${visibleHosts.length} 个节点）`
-      : `${activeHost?.name ?? "本机"} · 在线`;
+    ? `${alertHost.name} · ${formatHostStatusFull(alertHost.status)}`
+    : connectingHost
+      ? `${connectingHost.name} · ${formatHostStatusFull(connectingHost.status)}`
+      : isInitialBootHost
+        ? "正在启动并连接节点…"
+        : visibleHosts.length > 1 && isQuietLocal
+          ? `${activeHost?.name ?? "本机"} · 在线（共 ${visibleHosts.length} 个节点）`
+          : `${activeHost?.name ?? "本机"} · 在线`;
 
   const branchName = activeSession?.branch?.trim() ?? "";
   const hasBranch = branchName.length > 0;
@@ -352,9 +375,21 @@ export function GlobalStatusBar({
               <>
                 <AlertTriangle size={12} />
                 <span className="sb-truncate">
-                  {alertHost.name} ·{" "}
-                  {alertHost.status === "offline" ? "离线" : "异常"}
+                  {alertHost.name} · {formatHostStatusShort(alertHost.status)}
                 </span>
+              </>
+            ) : connectingHost ? (
+              <>
+                <span className="sb-dot connecting" />
+                <span className="sb-truncate">
+                  {connectingHost.name} ·{" "}
+                  {formatHostStatusShort(connectingHost.status)}
+                </span>
+              </>
+            ) : isInitialBootHost ? (
+              <>
+                <span className="sb-dot connecting" />
+                <span className="sb-truncate">正在连接…</span>
               </>
             ) : isRemoteHealthy && activeHost ? (
               <>
@@ -371,7 +406,11 @@ export function GlobalStatusBar({
             )}
           </button>
           {openSlot === "host" && (
-            <div className="sb-popover" role="dialog" aria-label="节点列表">
+            <div
+              className="sb-popover sb-host-popover"
+              role="dialog"
+              aria-label="节点列表"
+            >
               <div className="sb-pop-title">节点连接</div>
               {visibleHosts.map((h) => (
                 <div
@@ -387,22 +426,60 @@ export function GlobalStatusBar({
                       setOpenSlot(null);
                     }}
                   >
-                    <span className={`sb-dot ${h.status}`} />
+                    <span
+                      className={`sb-dot ${isHostConnecting(h.status) ? "connecting" : h.status}`}
+                    />
                     <span className="sb-truncate">{h.name}</span>
                   </button>
-                  {h.status !== "online" && (
-                    <button
-                      type="button"
-                      className="sb-pop-action"
-                      onClick={() => {
-                        onReconnectHost(h.id);
-                        setOpenSlot(null);
-                      }}
-                    >
-                      <RefreshCw size={10} />
-                      重连
-                    </button>
-                  )}
+                  <span className="sb-pop-actions">
+                    {h.status === "online" ? (
+                      <>
+                        <button
+                          type="button"
+                          className="sb-pop-action sb-pop-action-subtle"
+                          data-testid={`sb-host-resync-${h.id}`}
+                          onClick={() => {
+                            (onResyncHost ?? onReconnectHost)(h.id);
+                            setOpenSlot(null);
+                          }}
+                        >
+                          <RefreshCw size={10} />
+                          重新同步
+                        </button>
+                        <button
+                          type="button"
+                          className="sb-pop-action sb-pop-action-subtle"
+                          data-testid={`sb-host-reconnect-${h.id}`}
+                          onClick={() => {
+                            onReconnectHost(h.id);
+                            setOpenSlot(null);
+                          }}
+                        >
+                          重连
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        {isHostConnecting(h.status) && (
+                          <span className="sb-pop-status">
+                            {formatHostStatusShort(h.status)}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="sb-pop-action"
+                          data-testid={`sb-host-reconnect-${h.id}`}
+                          onClick={() => {
+                            onReconnectHost(h.id);
+                            setOpenSlot(null);
+                          }}
+                        >
+                          <RefreshCw size={10} />
+                          立即重连
+                        </button>
+                      </>
+                    )}
+                  </span>
                 </div>
               ))}
               <div className="sb-pop-sep" />

@@ -19,6 +19,11 @@ import type {
 } from "../bridge/types";
 import { CustomProviderForm } from "./CustomProviderForm";
 import { ExternalEnginesSection } from "./ExternalEnginesSection";
+import {
+  formatHostStatusFull,
+  formatHostStatusShort,
+  isHostConnecting,
+} from "./host-status-utils";
 
 export interface ModelSettingsTabProps {
   snapshot: DesktopSnapshot;
@@ -55,10 +60,6 @@ const defaultEffortFor = (entry: ModelCatalogEntry): string | undefined =>
         ? "on"
         : "off"
       : undefined;
-const formatHostStatusShort = (
-  status: DesktopSnapshot["hosts"][number]["status"],
-): string =>
-  status === "online" ? "在线" : status === "degraded" ? "异常" : "离线";
 
 function ProviderCard({
   nodeId,
@@ -351,6 +352,7 @@ export function ModelSettingsTab({
     if (initialProvider) setExpandedKey(initialProvider);
   }, [initialProvider]);
   useEffect(() => {
+    setSelectedKey(null);
     setCustomOpen(false);
     setEditingCustom(null);
   }, [nodeId]);
@@ -392,7 +394,7 @@ export function ModelSettingsTab({
   }, [moreList, moreQuery]);
 
   const activeSession = snapshot.sessions.find(
-    (s) => s.id === snapshot.activeSessionId,
+    (s) => s.id === snapshot.activeSessionId && s.hostId === nodeId,
   );
   const currentKey =
     selectedKey ??
@@ -421,6 +423,22 @@ export function ModelSettingsTab({
       setSelecting(null);
     }
   };
+
+  const selectedHost = snapshot.hosts.find((h) => h.id === nodeId);
+  const hostHydration = snapshot.hostHydrationByNode?.[nodeId];
+  const modelsLoaded = !snapshot.isLiveMode
+    ? true
+    : snapshot.hostHydrationByNode === undefined
+      ? true
+      : Boolean(hostHydration?.modelsLoaded);
+  const hostOnline = selectedHost
+    ? selectedHost.status === "online"
+    : !snapshot.isLiveMode;
+  const isWaitingForModels =
+    snapshot.isLiveMode &&
+    (snapshot.bootStatus === "booting" ||
+      isHostConnecting(selectedHost?.status) ||
+      (hostOnline && !modelsLoaded));
 
   return (
     <>
@@ -478,10 +496,28 @@ export function ModelSettingsTab({
           />
         )}
         {readyModels.length === 0 ? (
-          <div className="st-hint-banner">
-            尚未配置可用模型，请在下方填入任意一家 API Key 或添加自定义
-            Provider。
-          </div>
+          isWaitingForModels ? (
+            <div
+              className="st-hint-banner"
+              role="status"
+              data-testid="models-loading-banner"
+            >
+              {selectedHost && isHostConnecting(selectedHost.status)
+                ? `${selectedHost.name} ${formatHostStatusFull(selectedHost.status)}，就绪后将自动加载可用模型。`
+                : "正在加载可用模型列表…"}
+            </div>
+          ) : !hostOnline && selectedHost ? (
+            <div className="st-hint-banner" role="status">
+              节点 {selectedHost.name} 当前
+              {formatHostStatusFull(selectedHost.status)}
+              ，重连后将自动同步可用模型。
+            </div>
+          ) : (
+            <div className="st-hint-banner">
+              尚未配置可用模型，请在下方填入任意一家 API Key 或添加自定义
+              Provider。
+            </div>
+          )
         ) : (
           <div className="st-list">
             {readyModels.map((entry) => {

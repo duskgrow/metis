@@ -19,30 +19,30 @@
 ### 1. 共享协议层（`packages/protocol/src/runtime.ts`）
 
 - 在 `packages/protocol/src/runtime.ts` 定义零 Node.js 依赖的运行时契约，并通过子路径 `@metis/protocol/runtime` 导出，供服务端、Electron 主进程、浏览器渲染层、TUI 与 Mobile 同构复用。
-- **14 条统一路由 SSOT (`METIS_RUNTIME_ROUTES`)**：
+- **16 条统一路由 SSOT (`METIS_RUNTIME_ROUTES`)**：
   - 引擎、配额与命令：`GET /api/metis/runtime/engines`、`GET/POST /api/metis/runtime/quotas`（`GET` 严格只读缓存不阻塞，`POST` 冷却保护刷新，响应带 `Cache-Control: no-store`）、`GET /api/metis/commands`、`POST /api/metis/commands/execute`；
-  - 会话生命周期与控制：`GET/POST /api/metis/sessions`、`POST /api/metis/sessions/prompt`、`POST /api/metis/sessions/cancel`、`POST /api/metis/sessions/config`（支持 `model` / `reasoningEffort` 以及泛型 `select` / `boolean` 配置项）、`POST /api/metis/sessions/permission-mode`、`POST /api/metis/sessions/question`（统一问答与 ACP `elicitation` 回复，含 `accept` / `decline` / `cancel` 与密码字段脱敏落盘）、`POST /api/metis/sessions/archive`、`POST /api/metis/sessions/restore`、`POST /api/metis/sessions/delete`；
-  - 统一事件流：`GET /api/metis/sessions/events`（支持 `sinceSeq` / `limit` 增量游标查询与 `lastSeq` / `hasMore` / `truncated` 信号，并附带最新 `plan`、`configOptions`、`pendingQuestions`、`turnTelemetry`（`MetisTurnTelemetry`）与 `quota`（`ProviderQuotaSnapshot`）快照）。
-- **核心领域类型 SSOT**：统一定义权限模式 `HOST_PERMISSION_MODES`（`plan` / `default` / `auto-edit` / `full-access`）、引擎协议标识 `HOST_ENGINE_PROTOCOLS`（`dsh` / `acp` / `rpc`）、能力声明 `HostRuntimeCapabilities`（含 `imageInput` / `fileUpload` 多模态能力标志）、多模态附件契约（`MetisPromptAttachment` / `MetisMessageAttachment`）、Provider 中立配额契约（`ProviderQuotaSnapshot`、`QuotaPool`、`QuotaMeter`、`HostQuotasResponse`、`HostQuotaRefreshRequest`）、会话用量与轮次遥测契约（`MetisSessionUsage`、`MetisTurnTelemetry`）、会话配置项与计划/问答契约（`HostSessionConfigOption`、`MetisPlanSnapshot`、`HostPendingQuestion`、`sanitizeExternalElicitationUrl`）、通知级别与压缩状态枚举（`METIS_NOTICE_SEVERITIES`、`METIS_COMPACTION_STATUSES`）、会话摘要 `HostSessionSummary`、斜杠命令描述符与执行结果（`SlashCommandDescriptor`、`SlashCommandExecuteResult`、`parseSlashCommandLine`）。
-- **18 类引擎无关统一事件信封 (`MetisSessionEvent`)**：统一覆盖 `user_message`、`assistant_delta`、`assistant_message`、`thinking_delta`、`tool_call`、`permission_request`、`permission_resolved`、`question_request`、`question_resolved`、`command_receipt`、`available_commands`、`state_change`、`usage`（含缓存读写 Token、思考 Token 与 USD/币种费用）、`turn_complete`、`system_notice`（含 `severity`、`title`、`code` 与经校验的 `actionUrl`）、`compaction_update`（含 `status`、`beforeTokens`、`afterTokens`、`summary`、`errorMessage`）、`quota_update` 与 `plan_update`，所有事件均携带单调递增 `seq`、`sessionId`、`protocol` 与 `timestampMs`。
+  - 会话生命周期、控制、审批、问答与附件：`GET/POST /api/metis/sessions`、`POST /api/metis/sessions/prompt`、`POST /api/metis/sessions/cancel`、`POST /api/metis/sessions/config`（支持 `model` / `reasoningEffort` 以及泛型 `select` / `boolean` 配置项）、`POST /api/metis/sessions/permission-mode`、`POST /api/metis/sessions/permission`、`POST /api/metis/sessions/question`（统一问答与 ACP `elicitation` 回复，含 `accept` / `decline` / `cancel` 与密码字段脱敏落盘）、`GET /api/metis/sessions/attachment`、`POST /api/metis/sessions/archive`、`POST /api/metis/sessions/restore`、`POST /api/metis/sessions/delete`；
+  - 统一事件流：`GET /api/metis/sessions/events`（支持 `sinceSeq` / `limit` 增量游标查询、`waitMs` 长轮询等待（服务端上限钳制为 25 秒）、`includeMeta=0` 与 `metaVersion` 元数据版本指纹裁剪、`lastSeq` / `hasMore` / `truncated` 信号，并按需附带待审批摘要、计划 `plan`、配置选项 `configOptions`、待回复问答 `pendingQuestions`、用量与轮次遥测 `usage` / `lastTelemetry` / `turnTelemetry`、子代理元数据、会话摘要与引擎配额快照 `quota`）。
+- **核心领域类型 SSOT**：统一定义权限模式 `HOST_PERMISSION_MODES`（`plan` / `default` / `auto-edit` / `full-access`）、审批决定 `HOST_PERMISSION_DECISIONS`（`allow_once` / `allow_session` / `reject` / `cancel`）、引擎协议标识 `HOST_ENGINE_PROTOCOLS`（`dsh` / `acp` / `rpc`）、能力声明 `HostRuntimeCapabilities`（含 `imageInput` / `fileUpload` 多模态能力标志）、多模态附件与读取契约（`MetisPromptAttachment` / `MetisPromptResourceLink` / `MetisMessageAttachment` / `HostSessionAttachmentRequest`）、Provider 中立配额契约（`ProviderQuotaSnapshot`、`QuotaPool`、`QuotaMeter`、`HostQuotasResponse`、`HostQuotaRefreshRequest`）、会话用量与轮次遥测契约（`MetisSessionUsage`、`MetisTurnTelemetry`、`HostSessionUsageSummary`、`HostSessionTelemetrySummary`）、会话配置项与计划/问答契约（`HostSessionConfigOption`、`MetisPlanSnapshot`、`HostPendingQuestion`、`sanitizeExternalElicitationUrl`）、通知级别与压缩状态枚举（`METIS_NOTICE_SEVERITIES`、`METIS_COMPACTION_STATUSES`）、丰富化会话摘要 `HostSessionSummary`（含 Worktree 元数据、待审批摘要 `HostPendingPermissionSummary`、子代理谱系与计时 `HostSubagentChildSummary` / `HostSubagentTimingSummary`）、斜杠命令描述符与执行结果（`SlashCommandDescriptor`、`SlashCommandExecuteResult`、`parseSlashCommandLine`）。
+- **19 类引擎无关统一事件信封 (`MetisSessionEvent`)**：统一覆盖 `user_message`、`assistant_delta`、`assistant_message`、`thinking_delta`、`tool_call`、`permission_request`、`permission_resolved`、`question_request`、`question_resolved`、`command_receipt`、`available_commands`、`state_change`（含 `configOptions`）、`usage`（含缓存读写 Token、思考 Token、USD/币种费用及吞吐/首字/耗时遥测）、`turn_complete`、`system_notice`（含 `severity`、`title`、`code`、经校验的 `actionUrl` 及子代理通知角色）、`compaction_update`（含 `status`、`beforeTokens`、`afterTokens`、`summary`、`errorMessage`）、`quota_update`、`plan_update` 与 `subagent`（`MetisSubagentEvent`），所有事件均携带单调递增 `seq`、`sessionId`、`protocol` 与 `timestampMs`。
 
 ### 2. 跨端客户端核心（`packages/client-core`）
 
-- **`runtime-client.ts` (`createMetisRuntimeClient`)**：无 UI 框架依赖的统一客户端，面向任意注入的 `RuntimeJsonTransport` 封装 14 条路由的参数校验、错误检测与响应归一化（含 `getQuotas` / `refreshQuotas`、`setSessionConfig` 与 `replyQuestion`）。
+- **`runtime-client.ts` (`createMetisRuntimeClient`)**：无 UI 框架依赖的统一客户端，面向任意注入的 `RuntimeJsonTransport` 封装 16 条路由的参数校验、错误检测与响应归一化（含 `getQuotas` / `refreshQuotas`、`setSessionConfig`、`respondPermission`、`replyQuestion`、`getSessionAttachment` 及丰富化会话摘要与事件响应）。
 - **`quota-selectors.ts` (`@metis/client-core/quota-selectors`)**：无 UI 框架依赖的配额模型匹配与分级选择器（精确模型名 → 模型家族 → 最紧张池 → 首池兜底），供 Desktop、TUI 与 Mobile 同构复用。
 - **`config-options.ts` (`@metis/client-core/config-options`)**：无 UI 框架依赖的浏览器安全子路径，统一将 `HostSessionConfigOption[]` 切分为标准工具栏项（`mode` / `model` / `effort`）与扩展项（`extra`），并计算偏离默认值的计数供各端展示徽标与重置。
 - **`runtime-event-feed.ts` (`createSessionEventFeed` & `reduceMetisSessionEvents`)**：
-  - `createSessionEventFeed` 封装游标推进、同批复合去重、截断重置（`truncated: true`）、并发 `pollOnce()` 合并、可注入定时器、`onError` 非中断回调，以及 `stop()` / `resetCursor()` 代际失效保护（确保停止后在途请求不会再触发回调或污染游标）；
-  - `reduceMetisSessionEvents` 提供纯不可变状态归约器，将 `MetisSessionEvent` 序列直接折叠为 `MetisSessionSnapshot`，供 TUI、Mobile 与无头测试直接消费；Desktop 渲染层通过 `apps/desktop/renderer/bridge/runtime-events.ts` 将同一事件信封按 `seq` 幂等合并至 `DesktopSnapshot`。
+  - `createSessionEventFeed` 封装游标推进、长轮询（`waitMs`）与元数据裁剪（`includeMeta=0` / `metaVersion`）、同批复合去重（含 `tool_call`、`quota_update`、`subagent`）、截断重置（`truncated: true`）、并发 `pollOnce()` 合并、可注入定时器、`onError` 非中断回调与指数退避恢复，以及 `stop()` / `resetCursor()` 代际失效保护（确保停止后在途请求不会再触发回调或污染游标）；
+  - `reduceMetisSessionEvents` 提供纯不可变状态归约器，将 `MetisSessionEvent` 序列直接折叠为 `MetisSessionSnapshot`，供 TUI、Mobile 与无头测试直接消费；Desktop 渲染层通过 `apps/desktop/renderer/bridge/runtime-events.ts` 与 `electron-acp.ts`（`createAcpSessionPoller`）直接消费同一事件信封并按 `seq` 幂等合并至 `DesktopSnapshot`。
 
 ### 3. 服务端统一宿主网关（`packages/agent-server`）
 
 - **`host-runtime.ts` (`HostEngineRuntime` SPI + `MetisHostRuntime`)**：
-  - 定义引擎无关的服务端 SPI `HostEngineRuntime`，覆盖引擎描述、会话枚举与只读摘要、全生命周期控制、配置与权限模式切换、原生命令发现与执行以及统一事件查询；
-  - `MetisHostRuntime` 作为平台策略中枢平级托管 `DshEngineRuntime` 与 `AcpEngineRuntime`；
-  - `DshEngineRuntime` 严格遵守 [ADR 0002](./0002-compose-upstream-runtime-without-forking.md)，仅通过结构化上下文契约访问宿主服务，零 `@deepseek-ai/dsh*` 越界导入；
-  - `createHostRuntimeFetchHandler` 在 `packages/agent-server/src/index.ts` 中挂载于已鉴权的节点连接层，强制请求体上限（20 MiB，兼容多模态附件载荷）与结构化错误码映射（`BAD_REQUEST`、`SESSION_NOT_FOUND`、`SESSION_ARCHIVED`、`SESSION_BUSY`、`SUBAGENT_READ_ONLY`、`SUBAGENT_NOT_CANCELLABLE`、`UNSUPPORTED_OPERATION`、`CWD_MISSING` 等）。
-- **`host-runtime-events.ts`**：提供 `normalizeDshEventsToMetis` 与 `normalizeAcpEventsToMetis`，在服务端将 DSH 会话日志与 ACP 事件信封归一化为 `MetisSessionEvent`，保障单调 `seq`、同 `seq` 分页不撕裂以及异常载荷容错。
+  - 定义引擎无关的服务端 SPI `HostEngineRuntime`，覆盖引擎描述、会话枚举与只读摘要、全生命周期控制、配置与权限模式切换、审批响应（`respondPermission`）、附件读取（`getSessionAttachment`）、原生命令发现与执行以及统一事件查询；
+  - `MetisHostRuntime` 作为平台策略中枢平级托管 `DshEngineRuntime` 与 `AcpEngineRuntime`，并共享进程内事件唤醒总线 `SessionEventBus`（`packages/agent-server/src/session-event-bus.ts`）驱动长轮询即时唤醒、短窗口微批合并及客户端断连 `AbortSignal` 释放；
+  - `DshEngineRuntime` 严格遵守 [ADR 0002](./0002-compose-upstream-runtime-without-forking.md)，仅通过结构化上下文契约访问宿主服务，零 `@deepseek-ai/dsh*` 越界导入；对已归档/子代理会话执行被动守卫而不唤醒冷会话，且 DSH 实时审批继续由 WebSocket waterfall 处理（`POST /api/metis/sessions/permission` 对 DSH 返回 `501 UNSUPPORTED_OPERATION` 以避免与实时审批通道冲突）；
+  - `createHostRuntimeFetchHandler` 在 `packages/agent-server/src/index.ts` 中挂载全部 16 条统一路由于已鉴权的节点连接层，强制请求体上限（20 MiB，兼容多模态附件载荷）、附件 ID 路径穿越校验与结构化错误码映射（`BAD_REQUEST`、`SESSION_NOT_FOUND`、`SESSION_ARCHIVED`、`SESSION_BUSY`、`ATTACHMENT_NOT_FOUND`、`SUBAGENT_READ_ONLY`、`SUBAGENT_NOT_CANCELLABLE`、`UNSUPPORTED_OPERATION`、`CWD_MISSING` 等）。
+- **`host-runtime-events.ts`**：提供 `normalizeDshEventsToMetis` 与 `normalizeAcpEventsToMetis`，在服务端将 DSH 会话日志与 ACP 事件信封（含 `subagent`、`session_message` 子代理角色与全量遥测字段）归一化为 `MetisSessionEvent`，保障单调 `seq`、同 `seq` 分页不撕裂、增量游标语义一致以及异常载荷容错。
 
 ### 4. 平台所有权与边界规则
 
@@ -51,10 +51,11 @@
 - **冷会话严格只读保护**：`listSessions`、`getSessionSummary`、`getSessionEvents`、`listCommands` 以及 `/status`、无参 `/permission` 查询对 DSH 冷会话仅读取被动索引与缓存投影，绝不调用 `sessionController.resolveAgent` 唤醒冷会话。
 - **归档与子代理防护**：已归档会话拒绝提示词、模型配置、权限修改与命令执行（`409 SESSION_ARCHIVED`）；只读或一次性子代理拒绝写入、配置、权限修改与命令执行（`400 SUBAGENT_READ_ONLY`），不支持取消的子代理返回 `400 SUBAGENT_NOT_CANCELLABLE`。
 
-### 5. 向后兼容与渐进迁移策略
+### 5. Desktop 全面收敛与向后兼容策略
 
-- 服务端继续保留既有 `/api/metis/acp/*` 端点与 DSH 原生 RPC 接口，保证旧版客户端以及新版客户端连接旧远程节点时的平滑过渡。
-- 客户端（如 Desktop `apps/desktop/src/node-rpc-dispatch.ts` 与 `apps/desktop/renderer/bridge/electron-acp.ts`）优先调用 `/api/metis/*` 统一路由（标准 ACP 会话的实时轮询已优先收敛到统一 `GET /api/metis/sessions/events` 并经 `runtime-events.ts` 投影，仅 `agy` 及含子代理侧车元数据的会话继续走旧 `/api/metis/acp/sessions/events` 以确保子代理零回归），**仅当旧节点未挂载对应路由返回 HTTP 404（无业务错误码或 `code === 'NOT_FOUND'`）时才按节点自动回退到旧路径**；对于新节点返回的业务 `404 SESSION_NOT_FOUND` 等领域错误，直接向上暴露，绝不误回退。
+- **Desktop 统一控制面与 IPC 退役**：Desktop 已完成全部会话控制面（`runtime:sessions`、`runtime:sessionEvents`、`runtime:sessionConfig`、`runtime:sessionQuestion`、`runtime:quotas`、`runtime:quotaRefresh`、`sessions:create/archive/restore/delete/stop/setPermission/attachment`、`chat:send/queue/steer/abort`、`models:select`、`attention:respondApproval`）与外部引擎事件消费向 `/api/metis/*` 的收敛，退役了 12 条旧 `api.acp.*` 会话与配额 IPC 通道，按 [ADR 0008](./0008-multi-engine-acp-runtime.md) 仅保留 4 条外部引擎安装管理通道（`acp:enginesList`、`acp:engineConnect`、`acp:engineDisconnect`、`acp:engineCustom`）。
+- **零退化实时流保留**：为维持内置 DSH 的毫秒级增量推送与低延迟交互，Desktop 继续保留内置 DSH 的 WebSocket `session/follow` 实时推送流与 `approval/request` 审批 waterfall（审批响应优先命中活跃 waterfall，未命中再走 `POST /api/metis/sessions/permission`）。
+- **旧节点兼容回退**：服务端继续保留既有 `/api/metis/acp/*` 兼容路由与 DSH 原生 RPC 接口，保证旧版客户端以及新版客户端连接旧远程节点时的平滑过渡。Desktop 主进程（`apps/desktop/src/node-rpc-dispatch.ts`、`node-rpc-runtime-fallback.ts`）优先调用 `/api/metis/*` 统一路由，**仅当旧节点未挂载对应路由返回 HTTP 404（无业务错误码或 `code === 'NOT_FOUND'`）时才回退到旧路径**（含 `runtime:sessionConfig` 回退至 `/api/metis/acp/sessions/config` 与 `runtime:sessionQuestion` 回退至 `/api/metis/acp/sessions/elicitation`）；对于新节点返回的业务 `404 SESSION_NOT_FOUND`、`409 SESSION_ARCHIVED` 等领域错误，直接向上暴露，绝不误回退。
 
 ## 后续功能展开规范
 

@@ -84,6 +84,8 @@ interface FloatingComposerProps {
   session: SessionItem;
   disabled: boolean;
   isLiveMode?: boolean;
+  modelsLoaded?: boolean;
+  hostOnline?: boolean;
   hasGlobalError?: boolean;
   onSend: (
     text: string,
@@ -330,6 +332,8 @@ export function FloatingComposer({
   session,
   disabled,
   isLiveMode = false,
+  modelsLoaded,
+  hostOnline,
   hasGlobalError = false,
   onSend,
   onStop,
@@ -598,8 +602,12 @@ export function FloatingComposer({
     () => activeModels.filter((m) => m.configured).length,
     [activeModels],
   );
+  const modelsReady = modelsLoaded !== false;
+  const hostReadyForModels = hostOnline !== false;
   const noModelConfigured =
     !isSubagent &&
+    modelsReady &&
+    hostReadyForModels &&
     (isLiveMode || activeModels.length === 0) &&
     configuredModelsCount === 0;
   useEffect(() => {

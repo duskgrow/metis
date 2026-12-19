@@ -1,4 +1,4 @@
-import type { CookieHeaderProvider } from './deferred-cookie-ws.ts'
+import type { CookieHeaderProvider, CookieRefreshProvider } from './deferred-cookie-ws.ts'
 import {
   isRemoteResultEnvelope,
   mapConnectionState,
@@ -14,6 +14,10 @@ import {
   type NodeConnectionState,
   type RemoteServiceLike,
 } from './node-handle-types.ts'
+import {
+  createSingleFlightCookieRefresh,
+  executeResilientNodeFetch,
+} from './node-http.ts'
 import { wrapRemoteStream, wrapWaterfallListener } from './node-streams.ts'
 
 export {
@@ -33,11 +37,18 @@ export class ManagedNodeHandle implements MetisNodeHandle {
   readonly nodeId: string
   private readonly normalizedBaseUrl: string
   private readonly getCookieHeader: CookieHeaderProvider
+  private readonly refreshCookie?: CookieRefreshProvider
   private readonly fetchImpl: typeof fetch
+  private readonly requestTimeoutMs?: number
+  private readonly maxGetRetries?: number
+  private readonly retryDelaysMs?: readonly number[]
+  private readonly sleep?: (ms: number) => Promise<void>
+  private readonly random?: () => number
   private readonly ctx: InternalContextLike
   private readonly onPoolDetach: (handle: ManagedNodeHandle) => void
   private readonly stateListeners = new Set<(state: NodeConnectionState) => void>()
   private readonly activeDisposers = new Set<() => void>()
+  private readonly abortController = new AbortController()
   private unsubscribeConnectionState: (() => void) | undefined
   private state: NodeConnectionState = 'connecting'
   private hasEverConnected = false
@@ -49,11 +60,18 @@ export class ManagedNodeHandle implements MetisNodeHandle {
     normalizedBaseUrl: string,
     ctx: InternalContextLike,
     onPoolDetach: (handle: ManagedNodeHandle) => void,
+    coalescedRefreshCookie?: CookieRefreshProvider,
   ) {
     this.nodeId = config.nodeId
     this.normalizedBaseUrl = normalizedBaseUrl
     this.getCookieHeader = config.getCookieHeader
+    this.refreshCookie = coalescedRefreshCookie ?? createSingleFlightCookieRefresh(config.refreshCookie)
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch
+    this.requestTimeoutMs = config.requestTimeoutMs
+    this.maxGetRetries = config.maxGetRetries
+    this.retryDelaysMs = config.retryDelaysMs
+    this.sleep = config.sleep
+    this.random = config.random
     this.ctx = ctx
     this.onPoolDetach = onPoolDetach
   }
@@ -143,6 +161,7 @@ export class ManagedNodeHandle implements MetisNodeHandle {
   dispose(): Promise<void> {
     if (this.disposePromise !== undefined) return this.disposePromise
     this.disposed = true
+    this.abortController.abort(new Error(`dsh-adapter: node handle "${this.nodeId}" has been disposed`))
     this.onPoolDetach(this)
     this.disposePromise = (async () => {
       this.unsubscribeConnectionState?.()
@@ -207,17 +226,36 @@ export class ManagedNodeHandle implements MetisNodeHandle {
   ): Promise<Response> {
     this.assertActive()
     const url = resolveNodeUrl(path, this.normalizedBaseUrl)
-    const headers = new Headers(init.headers)
-    if (!headers.has('accept')) headers.set('accept', defaultAccept)
-    const cookie = (await this.getCookieHeader()).trim()
-    if (cookie.length > 0) headers.set('cookie', cookie)
-    const response = await this.fetchImpl(url, { ...init, headers })
+    const signal =
+      init.signal !== undefined && init.signal !== null
+        ? AbortSignal.any([init.signal, this.abortController.signal])
+        : this.abortController.signal
+    const response = await executeResilientNodeFetch(
+      url,
+      { ...init, signal },
+      {
+        fetchImpl: this.fetchImpl,
+        getCookieHeader: this.getCookieHeader,
+        refreshCookie: this.refreshCookie,
+        requestTimeoutMs: this.requestTimeoutMs,
+        maxGetRetries: this.maxGetRetries,
+        retryDelaysMs: this.retryDelaysMs,
+        sleep: this.sleep,
+        random: this.random,
+      },
+      defaultAccept,
+    )
     if (!response.ok) {
       const bodySnippet = await response.text().then((t) => t.slice(0, 2048), () => '')
       const suffix = bodySnippet.length > 0 ? `: ${bodySnippet}` : ''
-      throw new Error(
+      const err = new Error(
         `dsh-adapter: ${methodName}(${url.pathname}) failed on node "${this.nodeId}" with HTTP ${String(response.status)}${suffix}`,
       )
+      ;(err as { status?: number }).status = response.status
+      if (response.status === 401) {
+        ;(err as { code?: string }).code = 'SESSION_AUTH_EXPIRED'
+      }
+      throw err
     }
     return response
   }

@@ -16,7 +16,7 @@ export interface KeyContext {
 }
 
 export type CommandCategory =
-  "导航" | "会话" | "输入" | "审批" | "审阅" | "视图";
+  "导航" | "会话" | "输入" | "审批" | "审阅" | "视图" | "连接与同步";
 
 export interface CommandDefinition {
   id: string;

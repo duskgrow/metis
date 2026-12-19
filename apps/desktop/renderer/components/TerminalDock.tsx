@@ -26,12 +26,24 @@ import {
 import type { ElectronStreamBatch } from "../bridge/electron-ipc-types";
 import type { ThemeMode } from "../bridge/types";
 import { formatBinding } from "../keyboard/registry";
+import {
+  resolveTerminalConnectOutcome,
+  TerminalErrorOverlay,
+  type TerminalConnectOutcome,
+} from "./terminal-status-utils";
+
+export {
+  resolveTerminalConnectOutcome,
+  TerminalErrorOverlay,
+  type TerminalConnectOutcome,
+};
 
 interface TerminalDockProps {
   nodeId: string;
   hostName: string;
   sessionId?: string;
   draftRequiresMessage?: boolean;
+  isLiveMode?: boolean;
   cwd: string;
   theme: ThemeMode;
   visible: boolean;
@@ -43,15 +55,17 @@ interface ShellOption {
   readonly name: string;
 }
 
-interface DockTab {
+export interface DockTab {
   readonly id: string;
   readonly nodeId: string;
+  readonly sessionId?: string;
   remoteId: string | null;
   title: string;
   readonly cwd: string;
   readonly shellPath?: string;
-  status: "connecting" | "open" | "exited";
+  status: "connecting" | "open" | "exited" | "error";
   exitCode?: number | null;
+  errorMessage?: string;
   readonly attachExisting?: boolean;
 }
 
@@ -62,6 +76,7 @@ interface TerminalInstance {
   webglAddon: WebglAddon | null;
   webglFailed: boolean;
   remoteId: string | null;
+  readonly sessionId?: string;
   lineBuf: string;
   fitRaf: number | null;
   resizeTimer: number | null;
@@ -401,6 +416,7 @@ export function TerminalDock({
   hostName,
   sessionId,
   draftRequiresMessage = false,
+  isLiveMode,
   cwd,
   theme,
   visible,
@@ -418,6 +434,7 @@ export function TerminalDock({
       {
         id: "term-1",
         nodeId,
+        sessionId,
         remoteId: null,
         title: "shell 1",
         cwd,
@@ -444,12 +461,22 @@ export function TerminalDock({
   const themeRef = useRef<ThemeMode>(theme);
   const visibleRef = useRef<boolean>(visible);
   const activeTabIdRef = useRef<string>(activeTabId);
+  const nodeIdRef = useRef<string>(nodeId);
   const sessionIdRef = useRef<string | undefined>(sessionId);
+  const isLiveModeRef = useRef<boolean | undefined>(isLiveMode);
 
   themeRef.current = theme;
   visibleRef.current = visible;
   activeTabIdRef.current = activeTabId;
+  nodeIdRef.current = nodeId;
   sessionIdRef.current = sessionId;
+  isLiveModeRef.current = isLiveMode;
+
+  useEffect(() => {
+    if (tabs.length > 0 && !tabs.some((t) => t.id === activeTabId)) {
+      setActiveTabId(tabs[0]!.id);
+    }
+  }, [tabs, activeTabId]);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null;
 
@@ -560,7 +587,7 @@ export function TerminalDock({
       if (closeRemote && remoteId && api?.terminal) {
         void api.terminal.close({
           nodeId,
-          sessionId: sessionIdRef.current,
+          sessionId: inst.sessionId ?? sessionIdRef.current,
           terminalId: remoteId,
         });
       }
@@ -612,6 +639,7 @@ export function TerminalDock({
         webglAddon: null,
         webglFailed: false,
         remoteId: tab.remoteId,
+        sessionId: tab.sessionId ?? sessionIdRef.current,
         lineBuf: "",
         fitRaf: null,
         resizeTimer: null,
@@ -627,15 +655,30 @@ export function TerminalDock({
 
       const prompt = `\x1b[32mmetis@${hostName}\x1b[0m:\x1b[34m~\x1b[0m$ `;
       const api = readLiveApi();
+      const isLiveRuntime = isLiveModeRef.current ?? Boolean(api?.terminal);
 
       const startMockShell = () => {
         setTabs((prev) =>
-          prev.map((t) => (t.id === tab.id ? { ...t, status: "open" } : t)),
+          prev.map((t) =>
+            t.id === tab.id
+              ? { ...t, status: "open", errorMessage: undefined }
+              : t,
+          ),
         );
         term.writeln(
           `\x1b[90m# Metis 节点终端预览 (${hostName} · ${tab.cwd})\x1b[0m`,
         );
         term.write(prompt);
+      };
+      const markTabError = (errorMessage: string) => {
+        inst.remoteId = null;
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === tab.id
+              ? { ...t, remoteId: null, status: "error", errorMessage }
+              : t,
+          ),
+        );
       };
       const runMockCommand = (cmd: string) => {
         if (!cmd) return;
@@ -757,6 +800,7 @@ export function TerminalDock({
             });
             return;
           }
+          if (isLiveRuntime) return;
           if (data === "\r") {
             term.write("\r\n");
             runMockCommand(inst.lineBuf.trim());
@@ -816,7 +860,9 @@ export function TerminalDock({
         }
       };
 
-      if (api?.terminal) {
+      if (isLiveRuntime && !api?.terminal) {
+        markTabError("当前桌面运行时未启用终端通道");
+      } else if (isLiveRuntime && api?.terminal) {
         const terminalApi = api.terminal;
         if (tab.attachExisting && tab.remoteId && terminalApi.attach) {
           const existingId = tab.remoteId;
@@ -832,18 +878,36 @@ export function TerminalDock({
             })
             .then((res) => {
               if (inst.disposed) return;
-              if (!res.ok) startMockShell();
-              else
+              const outcome = resolveTerminalConnectOutcome({
+                isLiveRuntime: true,
+                operation: "attach",
+                ok: res.ok,
+                remoteId: res.ok ? existingId : null,
+                error: res.error,
+              });
+              if (outcome.kind === "open") {
                 setTabs((prev) =>
                   prev.map((t) =>
                     t.id === tab.id && t.status === "connecting"
-                      ? { ...t, status: "open" }
+                      ? { ...t, status: "open", errorMessage: undefined }
                       : t,
                   ),
                 );
+              } else if (outcome.kind === "error") {
+                markTabError(outcome.errorMessage);
+              }
             })
-            .catch(() => {
-              if (!inst.disposed) startMockShell();
+            .catch((err: unknown) => {
+              if (inst.disposed) return;
+              const outcome = resolveTerminalConnectOutcome({
+                isLiveRuntime: true,
+                operation: "attach",
+                ok: false,
+                error: err,
+              });
+              if (outcome.kind === "error") {
+                markTabError(outcome.errorMessage);
+              }
             });
         } else {
           void terminalApi
@@ -867,22 +931,43 @@ export function TerminalDock({
                   });
                 return;
               }
-              if (id) {
-                inst.remoteId = id;
-                retainRemote(id);
+              const outcome = resolveTerminalConnectOutcome({
+                isLiveRuntime: true,
+                operation: "open",
+                ok: res.ok,
+                remoteId: id,
+                error: res.error,
+              });
+              if (outcome.kind === "open") {
+                inst.remoteId = outcome.remoteId;
+                retainRemote(outcome.remoteId);
                 setTabs((prev) =>
                   prev.map((t) =>
                     t.id === tab.id
-                      ? { ...t, remoteId: id, status: "open" }
+                      ? {
+                          ...t,
+                          remoteId: outcome.remoteId,
+                          status: "open",
+                          errorMessage: undefined,
+                        }
                       : t,
                   ),
                 );
-              } else {
-                startMockShell();
+              } else if (outcome.kind === "error") {
+                markTabError(outcome.errorMessage);
               }
             })
-            .catch(() => {
-              if (!inst.disposed) startMockShell();
+            .catch((err: unknown) => {
+              if (inst.disposed) return;
+              const outcome = resolveTerminalConnectOutcome({
+                isLiveRuntime: true,
+                operation: "open",
+                ok: false,
+                error: err,
+              });
+              if (outcome.kind === "error") {
+                markTabError(outcome.errorMessage);
+              }
             });
         }
       } else {
@@ -900,6 +985,7 @@ export function TerminalDock({
     return subscribe((batch) => {
       for (const ev of batch.events) {
         if (!ev.terminalId) continue;
+        if (ev.nodeId && ev.nodeId !== nodeIdRef.current) continue;
         let matchedTabId: string | null = null;
         let matchedInst: TerminalInstance | null = null;
         for (const [tabId, inst] of instancesRef.current) {
@@ -945,11 +1031,11 @@ export function TerminalDock({
       setTabs((prev) => {
         if (prev.length > 0) return prev;
         const id = `term-${seqRef.current}`;
-        setActiveTabId(id);
         return [
           {
             id,
             nodeId,
+            sessionId,
             remoteId: null,
             title: `shell ${seqRef.current}`,
             cwd,
@@ -979,7 +1065,10 @@ export function TerminalDock({
         .then((res) => {
           if (cancelled) return;
           const remoteTabs = res.ok
-            ? parseRemoteTerminals(res.data, nodeId, cwd)
+            ? parseRemoteTerminals(res.data, nodeId, cwd).map((rt) => ({
+                ...rt,
+                sessionId,
+              }))
             : [];
           if (remoteTabs.length === 0) {
             ensureDefaultTab();
@@ -994,7 +1083,6 @@ export function TerminalDock({
             );
             if (toAdd.length === 0) return prev;
             if (prev.length === 0) {
-              setActiveTabId(toAdd[0]!.id);
               return toAdd;
             }
             return [...prev, ...toAdd];
@@ -1116,6 +1204,7 @@ export function TerminalDock({
       {
         id,
         nodeId,
+        sessionId,
         remoteId: null,
         title,
         cwd,
@@ -1137,6 +1226,7 @@ export function TerminalDock({
         {
           id: freshId,
           nodeId,
+          sessionId,
           remoteId: null,
           title: `shell ${seqRef.current}`,
           cwd,
@@ -1158,6 +1248,7 @@ export function TerminalDock({
     const replacement: DockTab = {
       id: freshId,
       nodeId: tab.nodeId,
+      sessionId: tab.sessionId ?? sessionId,
       remoteId: null,
       title: tab.title,
       cwd: tab.cwd,
@@ -1187,7 +1278,7 @@ export function TerminalDock({
       void api.terminal
         .rename({
           nodeId: tab.nodeId,
-          sessionId: sessionIdRef.current,
+          sessionId: tab.sessionId ?? sessionIdRef.current,
           terminalId: remoteId,
           title: nextTitle,
         })
@@ -1319,24 +1410,30 @@ export function TerminalDock({
                       >
                         <TerminalIcon size={11} />
                         <span>{tab.title}</span>
-                        {tab.status === "exited" && (
+                        {(tab.status === "exited" || tab.status === "error") && (
                           <span
-                            className={`terminal-tab-exit-dot ${tab.exitCode === 0 ? "ok" : ""}`}
+                            className={`terminal-tab-exit-dot ${tab.status === "exited" && tab.exitCode === 0 ? "ok" : ""}`}
                             title={
-                              tab.exitCode != null
-                                ? `已退出 (${tab.exitCode})`
-                                : "已退出"
+                              tab.status === "error"
+                                ? (tab.errorMessage ?? "连接失败")
+                                : tab.exitCode != null
+                                  ? `已退出 (${tab.exitCode})`
+                                  : "已退出"
                             }
                           />
                         )}
                       </button>
                     )}
-                    {tab.status === "exited" && (
+                    {(tab.status === "exited" || tab.status === "error") && (
                       <button
                         type="button"
                         className="terminal-tab-close"
-                        aria-label={`重启 ${tab.title}`}
-                        title="重启终端"
+                        aria-label={
+                          tab.status === "error"
+                            ? `重试连接 ${tab.title}`
+                            : `重启 ${tab.title}`
+                        }
+                        title={tab.status === "error" ? "重试连接" : "重启终端"}
                         onClick={() => restartTab(tab)}
                       >
                         <RotateCw size={10} />
@@ -1503,6 +1600,13 @@ export function TerminalDock({
                   }}
                 />
               ))}
+              {activeTab?.status === "error" && (
+                <TerminalErrorOverlay
+                  hostName={hostName}
+                  errorMessage={activeTab.errorMessage}
+                  onRetry={() => restartTab(activeTab)}
+                />
+              )}
             </div>
           )}
         </div>

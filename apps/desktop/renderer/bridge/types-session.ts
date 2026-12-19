@@ -222,6 +222,7 @@ export interface PendingApproval {
   command: string;
   riskLevel: "destructive" | "write";
   reason: string;
+  receivedAtMs?: number;
 }
 
 export interface PendingQuestion {
@@ -236,6 +237,7 @@ export interface PendingQuestion {
   url?: string;
   source?: "dsh" | "acp";
   awaitingExternal?: boolean;
+  receivedAtMs?: number;
 }
 
 export interface ElicitationReplyPayload {

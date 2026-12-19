@@ -296,6 +296,7 @@ describe('MetisAcpService multimodal prompts & persistence', () => {
         sessionsDir,
       })
       const reloadedHandler = createAcpFetchHandler(reloaded)
+      await reloaded.ensurePersistedSessionsLoaded()
       const replayed = reloaded.getSessionEvents(created.sessionId, 0)
       const replayedUsers = replayed.events.filter(
         (env) => env.event.kind === 'message_chunk' && env.event.role === 'user',
