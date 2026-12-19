@@ -45,7 +45,7 @@
   --metis-status-online: oklch(0.68 0.145 152);
   --metis-status-working: oklch(0.76 0.145 78);
   --metis-status-approval: oklch(0.69 0.165 44);
-  --metis-status-unread: oklch(0.685 0.155 256);
+  --metis-status-unread: oklch(0.70 0.115 162);
   --metis-status-degraded: oklch(0.72 0.145 64);
   --metis-status-offline: oklch(0.62 0.009 260);
   --metis-status-danger: oklch(0.64 0.19 25);
@@ -112,7 +112,7 @@
   --metis-status-online: oklch(0.52 0.14 148);
   --metis-status-working: oklch(0.59 0.145 72);
   --metis-status-approval: oklch(0.56 0.165 42);
-  --metis-status-unread: oklch(0.53 0.185 260);
+  --metis-status-unread: oklch(0.53 0.115 160);
   --metis-status-degraded: oklch(0.57 0.145 64);
   --metis-status-offline: oklch(0.6 0.008 85);
   --metis-status-danger: oklch(0.55 0.205 26);

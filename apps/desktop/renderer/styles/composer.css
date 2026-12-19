@@ -1933,13 +1933,13 @@
 .composer-chip.perm-plan {
   border-color: color-mix(
     in oklch,
-    var(--metis-status-unread) 34%,
+    var(--metis-accent) 34%,
     var(--metis-border-hairline, var(--metis-border-subtle))
   );
-  background: color-mix(in oklch, var(--metis-status-unread) 8%, transparent);
+  background: color-mix(in oklch, var(--metis-accent) 8%, transparent);
   color: color-mix(
     in oklch,
-    var(--metis-status-unread) 85%,
+    var(--metis-accent) 85%,
     var(--metis-text-primary)
   );
 }

@@ -199,7 +199,11 @@
 }
 .hljs-title,
 .hljs-section {
-  color: var(--metis-status-unread);
+  color: oklch(0.685 0.155 256);
+}
+[data-theme="light"] .hljs-title,
+[data-theme="light"] .hljs-section {
+  color: oklch(0.53 0.185 260);
 }
 .hljs-deletion,
 .hljs-symbol {
