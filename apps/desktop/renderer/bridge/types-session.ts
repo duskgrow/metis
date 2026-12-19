@@ -1,6 +1,7 @@
 import type {
   HostElicitationFormSchema,
   MetisElicitationAction,
+  MetisNoticeSeverity,
   MetisQuestionMode,
 } from "@metis/protocol/runtime";
 
@@ -64,11 +65,16 @@ export interface SessionTelemetry {
   ttftMs?: number;
   llmMs?: number;
   toolMs?: number;
+  totalMs?: number;
+  thinkingMs?: number;
   cacheHitPct: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   uncachedInputTokens?: number;
   outputTokens?: number;
+  thoughtTokens?: number;
+  costUsd?: number;
+  costCurrency?: string;
   contextPct: number;
   contextTokens: string;
   contextUsedTokens?: number;
@@ -158,6 +164,24 @@ export interface SystemContextNote {
   label: string;
   detail: string;
   form?: string;
+  severity?: MetisNoticeSeverity;
+  title?: string;
+  code?: string;
+  actionUrl?: string;
+  retryCommand?: string;
+}
+
+export interface ActiveCompactionState {
+  readonly compactionId?: string;
+  readonly beforeTokens?: number;
+  readonly startedAtMs?: number;
+}
+
+export interface CompactionRecord {
+  readonly compactionId?: string;
+  readonly beforeTokens?: number;
+  readonly afterTokens?: number;
+  readonly summary?: string;
 }
 
 export interface MessageItem {
@@ -171,6 +195,7 @@ export interface MessageItem {
   blocks?: AssistantBlock[];
   committedBlocks?: AssistantBlock[];
   systemContext?: SystemContextNote;
+  compaction?: CompactionRecord;
   timestamp: string;
   createdAt?: number;
   startedAt?: number;

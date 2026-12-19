@@ -41,6 +41,7 @@ import {
   type MetisElicitationAction,
   type MetisPlanSnapshot,
   type MetisPromptAttachment,
+  type MetisTurnTelemetry,
   type ParsedSlashCommand,
   type ProviderQuotaSnapshot,
   type SlashCommandDescriptor,
@@ -63,6 +64,10 @@ import {
   toHostSessionConfigOptions,
   type AcpEventEnvelope,
 } from './host-runtime-events.ts'
+import {
+  toProviderQuotaSnapshot,
+  type AcpQuotaSnapshotLike,
+} from './quota-mapper.ts'
 
 export type HostRuntimeErrorCode =
   | 'BAD_REQUEST'
@@ -441,6 +446,21 @@ export interface AcpPendingElicitationViewLike {
   readonly createdAtMs?: number
 }
 
+export interface AcpTurnTelemetryLike {
+  readonly estimatedTokPerSec?: number
+  readonly tokPerSec?: number
+  readonly ttftMs?: number
+  readonly llmMs?: number
+  readonly toolDurationMs?: number
+  readonly toolMs?: number
+  readonly totalMs?: number
+  readonly outputTokens?: number
+  readonly thinkingMs?: number
+  readonly usage?: {
+    readonly outputTokens?: number
+  }
+}
+
 export interface AcpSessionViewLike {
   readonly sessionId: string
   readonly driverId: string
@@ -462,6 +482,7 @@ export interface AcpSessionViewLike {
   readonly pendingElicitations?: readonly AcpPendingElicitationViewLike[]
   readonly pendingQuestions?: readonly HostPendingQuestion[]
   readonly availableCommands: readonly AcpSlashCommandLike[]
+  readonly lastTelemetry?: AcpTurnTelemetryLike
   readonly lastSeq?: number
 }
 
@@ -477,6 +498,8 @@ export interface AcpSessionEventsResultLike {
       readonly name: string
       readonly upgradeUri?: string
     }
+    readonly quota?: AcpQuotaSnapshotLike
+    readonly quotaRefreshing?: boolean
     readonly quotaCooldownUntilMs?: number
   }
 }
@@ -1809,6 +1832,76 @@ function toHostPendingQuestions(session: AcpSessionViewLike): HostPendingQuestio
   return out
 }
 
+function finiteTelemetryNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function toMetisTurnTelemetry(
+  raw: AcpTurnTelemetryLike | undefined,
+): MetisTurnTelemetry | undefined {
+  if (!raw) return undefined
+  const tokPerSec =
+    finiteTelemetryNumber(raw.tokPerSec) ?? finiteTelemetryNumber(raw.estimatedTokPerSec)
+  const ttftMs = finiteTelemetryNumber(raw.ttftMs)
+  const llmMs = finiteTelemetryNumber(raw.llmMs)
+  const toolMs =
+    finiteTelemetryNumber(raw.toolMs) ?? finiteTelemetryNumber(raw.toolDurationMs)
+  const totalMs = finiteTelemetryNumber(raw.totalMs)
+  const outputTokens =
+    finiteTelemetryNumber(raw.outputTokens) ?? finiteTelemetryNumber(raw.usage?.outputTokens)
+  const thinkingMs = finiteTelemetryNumber(raw.thinkingMs)
+  if (
+    tokPerSec === undefined &&
+    ttftMs === undefined &&
+    llmMs === undefined &&
+    toolMs === undefined &&
+    totalMs === undefined &&
+    outputTokens === undefined &&
+    thinkingMs === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(tokPerSec !== undefined ? { tokPerSec } : {}),
+    ...(ttftMs !== undefined ? { ttftMs } : {}),
+    ...(llmMs !== undefined ? { llmMs } : {}),
+    ...(toolMs !== undefined ? { toolMs } : {}),
+    ...(totalMs !== undefined ? { totalMs } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(thinkingMs !== undefined ? { thinkingMs } : {}),
+  }
+}
+
+function resolveCachedAcpSessionQuota(
+  acpService: AcpEngineServiceLike,
+  raw: AcpSessionEventsResultLike,
+): ProviderQuotaSnapshot | undefined {
+  const driverId = raw.engine?.id ?? raw.session.driverId
+  if (typeof acpService.listCachedQuotas === 'function') {
+    const expectedSourceKey = `acp:${driverId}`
+    const cached = acpService.listCachedQuotas()
+    const matched = cached.find(
+      (snap) => snap.engineId === driverId || snap.sourceKey === expectedSourceKey,
+    )
+    if (matched) return matched
+  }
+  if (raw.engine?.quota) {
+    return toProviderQuotaSnapshot({
+      driverId,
+      displayName: raw.engine.displayName ?? raw.session.driverName,
+      snapshot: raw.engine.quota,
+      ...(raw.engine.tier ? { tier: raw.engine.tier } : {}),
+      ...(typeof raw.engine.quotaRefreshing === 'boolean'
+        ? { refreshing: raw.engine.quotaRefreshing }
+        : {}),
+      ...(raw.engine.quotaCooldownUntilMs !== undefined
+        ? { cooldownUntilMs: raw.engine.quotaCooldownUntilMs }
+        : {}),
+    })
+  }
+  return undefined
+}
+
 function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessionSummary {
   const archived = Boolean(session.archived)
   const state = mapAcpTrackedStateToHostState(session.state, archived)
@@ -2152,6 +2245,8 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
       const availableCommands = normalizeAcpCommands(raw.session.availableCommands ?? [])
       const configOptions = toHostSessionConfigOptions(raw.session.configOptions)
       const pendingQuestions = toHostPendingQuestions(raw.session)
+      const turnTelemetry = toMetisTurnTelemetry(raw.session.lastTelemetry)
+      const quota = resolveCachedAcpSessionQuota(acpService, raw)
 
       return {
         sessionId: query.sessionId,
@@ -2169,6 +2264,8 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
         ...(configOptions.length > 0 ? { configOptions } : {}),
         ...(pendingQuestions.length > 0 ? { pendingQuestions } : {}),
         availableCommands,
+        ...(turnTelemetry ? { turnTelemetry } : {}),
+        ...(quota ? { quota } : {}),
       }
     },
 

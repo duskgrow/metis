@@ -1,12 +1,14 @@
 import type {
   AcpAgentCapabilities,
   AcpAuthMethod,
+  AcpCompactionStatus,
   AcpConfigOption,
   AcpConfigOptionChoice,
   AcpConfigOptionType,
   AcpElicitationFieldSchema,
   AcpElicitationFormSchema,
   AcpElicitationRequest,
+  AcpNoticeSeverity,
   AcpPlanEntry,
   AcpPlanEntryPriority,
   AcpPlanEntryStatus,
@@ -36,6 +38,79 @@ const num = (v: unknown): number | undefined => (typeof v === 'number' && Number
 const hasMarker = (v: unknown): boolean => v === true || isRec(v)
 
 const URL_REGEX = /https?:\/\/[^\s"'<>]+/i
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase()
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '[::1]' || lower === '::1'
+}
+
+/**
+ * Defense-in-depth URL sanitization matching `@metis/protocol`'s
+ * `sanitizeExternalElicitationUrl` without coupling `@metis/acp-runtime` to external packages.
+ */
+function sanitizeExternalActionUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  if (CONTROL_CHAR_RE.test(raw)) return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined
+  if (!parsed.hostname) return undefined
+  if (parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname)) return undefined
+  return parsed.href
+}
+
+function normalizeNoticeSeverity(value: unknown): AcpNoticeSeverity {
+  const raw = str(value)?.toLowerCase()
+  switch (raw) {
+    case 'warn':
+    case 'warning':
+      return 'warning'
+    case 'error':
+    case 'fatal':
+    case 'critical':
+      return 'error'
+    case 'info':
+    default:
+      return 'info'
+  }
+}
+
+function normalizeCompactionStatus(
+  value: unknown,
+  hints?: { readonly hasError?: boolean; readonly hasCompletion?: boolean },
+): AcpCompactionStatus {
+  const raw = str(value)?.toLowerCase()
+  switch (raw) {
+    case 'completed':
+    case 'done':
+    case 'finished':
+    case 'succeeded':
+    case 'success':
+      return 'completed'
+    case 'failed':
+    case 'error':
+    case 'errored':
+      return 'failed'
+    case 'started':
+    case 'in_progress':
+    case 'in-progress':
+    case 'running':
+    case 'pending':
+    case 'active':
+      return 'started'
+    default:
+      if (hints?.hasError) return 'failed'
+      if (hints?.hasCompletion) return 'completed'
+      return 'started'
+  }
+}
 
 const UUID_PREFIXED_TOOL_CALL_RE =
   /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i
@@ -914,25 +989,64 @@ export function extractTierInfo(raw: unknown): AcpTierInfo | undefined {
   }
 }
 
-export function extractTurnUsage(raw: unknown): AcpUsageSnapshot | undefined {
-  if (!isRec(raw)) return undefined
-  const direct = isRec(raw.usage) ? raw.usage : undefined
-  const meta = isRec(raw._meta) ? raw._meta : undefined
-  const agyMeta = meta && isRec(meta.antigravity) ? meta.antigravity : undefined
-  const turnUsage = agyMeta && isRec(agyMeta.turnUsage) ? agyMeta.turnUsage : undefined
-  const src = turnUsage ?? direct
-  if (!src) return undefined
+function extractCostFields(src: Rec): {
+  readonly costUsd?: number
+  readonly costCurrency?: string
+} {
+  const costObj = isRec(src.cost) ? src.cost : undefined
+  const rawCurrency =
+    (costObj ? str(costObj.currency) : undefined) ??
+    str(src.costCurrency) ??
+    str(src.cost_currency) ??
+    str(src.currency)
+  const costCurrency = rawCurrency ? rawCurrency.toUpperCase() : undefined
 
+  const explicitCostUsd = num(src.costUsd) ?? num(src.cost_usd)
+  const genericAmount = costObj ? num(costObj.amount) : undefined
+
+  let costUsd: number | undefined
+  if (explicitCostUsd !== undefined && explicitCostUsd >= 0) {
+    if (costCurrency === undefined || costCurrency === 'USD') {
+      costUsd = explicitCostUsd
+    }
+  } else if (genericAmount !== undefined && genericAmount >= 0) {
+    if (costCurrency === undefined || costCurrency === 'USD') {
+      costUsd = genericAmount
+    }
+  }
+
+  return {
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(costCurrency !== undefined ? { costCurrency } : {}),
+  }
+}
+
+function extractUsageFields(src: Rec): AcpUsageSnapshot | undefined {
   const inputTokens = num(src.inputTokens) ?? num(src.input_tokens) ?? num(src.promptTokens)
   const outputTokens = num(src.outputTokens) ?? num(src.output_tokens) ?? num(src.completionTokens)
-  const cachedReadTokens = num(src.cachedReadTokens) ?? num(src.cached_read_tokens) ?? num(src.cachedTokens)
-  const cachedWriteTokens = num(src.cachedWriteTokens) ?? num(src.cached_write_tokens)
-  const thoughtTokens = num(src.thoughtTokens) ?? num(src.thought_tokens)
+  const cachedReadTokens =
+    num(src.cachedReadTokens) ??
+    num(src.cached_read_tokens) ??
+    num(src.cachedTokens) ??
+    num(src.cacheReadInputTokens) ??
+    num(src.cache_read_input_tokens)
+  const cachedWriteTokens =
+    num(src.cachedWriteTokens) ??
+    num(src.cached_write_tokens) ??
+    num(src.cacheCreationInputTokens) ??
+    num(src.cache_creation_input_tokens)
+  const thoughtTokens =
+    num(src.thoughtTokens) ??
+    num(src.thought_tokens) ??
+    num(src.reasoningTokens) ??
+    num(src.reasoning_tokens)
   const totalTokens = num(src.totalTokens) ?? num(src.total_tokens)
-  const contextUsedTokens = num(src.used) ?? num(src.contextUsedTokens)
-  const contextWindowTokens = num(src.size) ?? num(src.contextWindowTokens)
-  const costObj = isRec(src.cost) ? src.cost : undefined
-  const costUsd = num(src.costUsd) ?? (costObj ? num(costObj.amount) : undefined)
+  const contextUsedTokens =
+    num(src.used) ?? num(src.contextUsedTokens) ?? num(src.context_used_tokens)
+  const contextWindowTokens =
+    num(src.size) ?? num(src.contextWindowTokens) ?? num(src.context_window_tokens)
+  const model = str(src.model)
+  const { costUsd, costCurrency } = extractCostFields(src)
 
   if (
     inputTokens === undefined &&
@@ -943,7 +1057,9 @@ export function extractTurnUsage(raw: unknown): AcpUsageSnapshot | undefined {
     totalTokens === undefined &&
     contextUsedTokens === undefined &&
     contextWindowTokens === undefined &&
-    costUsd === undefined
+    model === undefined &&
+    costUsd === undefined &&
+    costCurrency === undefined
   ) {
     return undefined
   }
@@ -956,8 +1072,45 @@ export function extractTurnUsage(raw: unknown): AcpUsageSnapshot | undefined {
     ...(totalTokens !== undefined ? { totalTokens } : {}),
     ...(contextUsedTokens !== undefined ? { contextUsedTokens } : {}),
     ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+    ...(model !== undefined ? { model } : {}),
     ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(costCurrency !== undefined ? { costCurrency } : {}),
   }
+}
+
+function mergeUsageSnapshots(
+  base: AcpUsageSnapshot | undefined,
+  override: AcpUsageSnapshot | undefined,
+): AcpUsageSnapshot {
+  const merged: Record<string, unknown> = {
+    ...base,
+    ...override,
+  }
+  if (
+    override?.costCurrency !== undefined &&
+    override.costCurrency !== 'USD' &&
+    override.costUsd === undefined
+  ) {
+    delete merged.costUsd
+  } else if (
+    override?.costCurrency === undefined &&
+    override?.costUsd !== undefined &&
+    typeof base?.costCurrency === 'string' &&
+    base.costCurrency !== 'USD'
+  ) {
+    merged.costCurrency = 'USD'
+  }
+  return merged as AcpUsageSnapshot
+}
+
+export function extractTurnUsage(raw: unknown): AcpUsageSnapshot | undefined {
+  if (!isRec(raw)) return undefined
+  const direct = isRec(raw.usage) ? extractUsageFields(raw.usage) : undefined
+  const meta = isRec(raw._meta) ? raw._meta : undefined
+  const agyMeta = meta && isRec(meta.antigravity) ? meta.antigravity : undefined
+  const turnUsage = agyMeta && isRec(agyMeta.turnUsage) ? extractUsageFields(agyMeta.turnUsage) : undefined
+  if (!direct && !turnUsage) return undefined
+  return mergeUsageSnapshots(direct, turnUsage)
 }
 
 /**
@@ -969,7 +1122,7 @@ export function normalizeSessionUpdate(
   rawUpdate: unknown,
 ): NormalizedSessionEvent[] {
   if (!isRec(rawUpdate)) return []
-  const kind = str(rawUpdate.sessionUpdate) ?? 'unknown'
+  const kind = str(rawUpdate.sessionUpdate) ?? str(rawUpdate.type) ?? 'unknown'
 
   switch (kind) {
     case 'agent_message_chunk':
@@ -1046,16 +1199,141 @@ export function normalizeSessionUpdate(
     case 'available_commands_update':
       return [{ kind: 'available_commands', sessionId, commands: normalizeSlashCommands(rawUpdate.availableCommands) }]
 
-    case 'usage_update': {
-      const costObj = isRec(rawUpdate.cost) ? rawUpdate.cost : undefined
+    case 'usage_update':
+    case 'token_usage': {
       const turnUsage = extractTurnUsage(rawUpdate)
-      const usage: AcpUsageSnapshot = {
-        ...turnUsage,
-        ...(num(rawUpdate.used) !== undefined ? { contextUsedTokens: num(rawUpdate.used) } : {}),
-        ...(num(rawUpdate.size) !== undefined ? { contextWindowTokens: num(rawUpdate.size) } : {}),
-        ...(costObj && num(costObj.amount) !== undefined ? { costUsd: num(costObj.amount) } : {}),
-      }
+      const directUsage = extractUsageFields(rawUpdate)
+      const usage = mergeUsageSnapshots(turnUsage, directUsage)
       return [{ kind: 'usage', sessionId, usage }]
+    }
+
+    case 'notice': {
+      const nested = isRec(rawUpdate.notice) ? rawUpdate.notice : undefined
+      const src = nested ?? rawUpdate
+      const severity = normalizeNoticeSeverity(
+        src.severity ?? src.level ?? rawUpdate.severity ?? rawUpdate.level,
+      )
+      const title = str(src.title) ?? str(rawUpdate.title)
+      const rawMessage =
+        str(src.description) ??
+        str(src.message) ??
+        str(src.detail) ??
+        str(src.text) ??
+        str(rawUpdate.description) ??
+        str(rawUpdate.message) ??
+        str(rawUpdate.detail) ??
+        (src.content !== undefined ? extractTextFromContent(src.content).trim() || undefined : undefined)
+      const message = rawMessage ?? title ?? ''
+      const code = str(src.code) ?? str(rawUpdate.code)
+      const actionObj = isRec(src.action) ? src.action : isRec(rawUpdate.action) ? rawUpdate.action : undefined
+      const actionUrl = sanitizeExternalActionUrl(
+        src.actionUrl ??
+          src.action_url ??
+          src.url ??
+          rawUpdate.actionUrl ??
+          rawUpdate.action_url ??
+          rawUpdate.url ??
+          actionObj?.url,
+      )
+      return [
+        {
+          kind: 'notice',
+          sessionId,
+          severity,
+          ...(title ? { title } : {}),
+          message,
+          ...(code ? { code } : {}),
+          ...(actionUrl ? { actionUrl } : {}),
+        },
+      ]
+    }
+
+    case 'compaction_update': {
+      const nested = isRec(rawUpdate.compaction) ? rawUpdate.compaction : undefined
+      const src = nested ?? rawUpdate
+      const tokensObj = isRec(src.tokens)
+        ? src.tokens
+        : isRec(rawUpdate.tokens)
+          ? rawUpdate.tokens
+          : undefined
+      const compactionId =
+        str(src.compactionId) ??
+        str(src.compaction_id) ??
+        str(src.id) ??
+        str(rawUpdate.compactionId) ??
+        str(rawUpdate.compaction_id) ??
+        str(rawUpdate.id)
+      const beforeTokens =
+        num(src.beforeTokens) ??
+        num(src.before_tokens) ??
+        num(src.tokensBefore) ??
+        num(src.tokens_before) ??
+        num(src.previousTokens) ??
+        num(src.previous_tokens) ??
+        (tokensObj ? num(tokensObj.before) : undefined)
+      const afterTokens =
+        num(src.afterTokens) ??
+        num(src.after_tokens) ??
+        num(src.tokensAfter) ??
+        num(src.tokens_after) ??
+        num(src.newTokens) ??
+        num(src.new_tokens) ??
+        (tokensObj ? num(tokensObj.after) : undefined)
+      const rawSummary = src.summary !== undefined ? src.summary : rawUpdate.summary
+      const summary =
+        typeof rawSummary === 'string' && rawSummary.length > 0
+          ? rawSummary
+          : isRec(rawSummary)
+            ? extractTextFromContent(rawSummary) || undefined
+            : undefined
+      const rawError = src.error !== undefined ? src.error : rawUpdate.error
+      const errorMessage =
+        str(src.errorMessage) ??
+        str(src.error_message) ??
+        str(rawUpdate.errorMessage) ??
+        str(rawUpdate.error_message) ??
+        (typeof rawError === 'string' && rawError.trim() ? rawError.trim() : undefined) ??
+        (isRec(rawError) ? str(rawError.message) ?? str(rawError.detail) : undefined)
+      const status = normalizeCompactionStatus(
+        src.status ?? src.state ?? rawUpdate.status ?? rawUpdate.state,
+        {
+          hasError: errorMessage !== undefined,
+          hasCompletion: afterTokens !== undefined || summary !== undefined,
+        },
+      )
+      return [
+        {
+          kind: 'compaction_update',
+          sessionId,
+          ...(compactionId ? { compactionId } : {}),
+          status,
+          ...(beforeTokens !== undefined ? { beforeTokens } : {}),
+          ...(afterTokens !== undefined ? { afterTokens } : {}),
+          ...(summary !== undefined ? { summary } : {}),
+          ...(errorMessage ? { errorMessage } : {}),
+        },
+      ]
+    }
+
+    case 'compaction_summary_chunk': {
+      const compactionId =
+        str(rawUpdate.compactionId) ?? str(rawUpdate.compaction_id) ?? str(rawUpdate.id)
+      const text =
+        rawUpdate.content !== undefined
+          ? extractTextFromContent(rawUpdate.content)
+          : rawUpdate.delta !== undefined
+            ? extractTextFromContent(rawUpdate.delta)
+            : typeof rawUpdate.text === 'string'
+              ? rawUpdate.text
+              : ''
+      return [
+        {
+          kind: 'compaction_summary_chunk',
+          sessionId,
+          ...(compactionId ? { compactionId } : {}),
+          text,
+        },
+      ]
     }
 
     case 'session_info_update': {

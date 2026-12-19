@@ -1,27 +1,30 @@
-import type {
-  HostPendingQuestion,
-  HostSessionConfigOption,
-  HostSessionEventsResponse,
-  HostSessionState,
-  MetisAssistantDeltaEvent,
-  MetisAssistantMessageEvent,
-  MetisCommandReceiptEvent,
-  MetisPermissionRequestEvent,
-  MetisPermissionResolvedEvent,
-  MetisPlanSnapshot,
-  MetisPlanUpdateEvent,
-  MetisQuestionRequestEvent,
-  MetisQuestionResolvedEvent,
-  MetisQuotaUpdateEvent,
-  MetisSessionEvent,
-  MetisStateChangeEvent,
-  MetisSystemNoticeEvent,
-  MetisThinkingDeltaEvent,
-  MetisToolCallEvent,
-  MetisTurnCompleteEvent,
-  MetisUsageEvent,
-  MetisUserMessageEvent,
-  SlashCommandDescriptor,
+import {
+  sanitizeExternalElicitationUrl,
+  type HostPendingQuestion,
+  type HostSessionConfigOption,
+  type HostSessionEventsResponse,
+  type HostSessionState,
+  type MetisAssistantDeltaEvent,
+  type MetisAssistantMessageEvent,
+  type MetisCommandReceiptEvent,
+  type MetisCompactionEvent,
+  type MetisPermissionRequestEvent,
+  type MetisPermissionResolvedEvent,
+  type MetisPlanSnapshot,
+  type MetisPlanUpdateEvent,
+  type MetisQuestionRequestEvent,
+  type MetisQuestionResolvedEvent,
+  type MetisQuotaUpdateEvent,
+  type MetisSessionEvent,
+  type MetisStateChangeEvent,
+  type MetisSystemNoticeEvent,
+  type MetisThinkingDeltaEvent,
+  type MetisToolCallEvent,
+  type MetisTurnCompleteEvent,
+  type MetisTurnTelemetry,
+  type MetisUsageEvent,
+  type MetisUserMessageEvent,
+  type SlashCommandDescriptor,
 } from "@metis/protocol/runtime";
 import { formatClockTime } from "./dsh-normalizers";
 import { formatTokenCount } from "./dsh-telemetry";
@@ -62,7 +65,11 @@ function mapHostStateToDesktopStatus(state: HostSessionState): SessionStatus {
 
 function isAssistantTurnMessage(msg: MessageItem | undefined): msg is MessageItem {
   return Boolean(
-    msg && msg.role === "assistant" && !msg.receipt && !msg.systemContext,
+    msg &&
+      msg.role === "assistant" &&
+      !msg.receipt &&
+      !msg.systemContext &&
+      !msg.compaction,
   );
 }
 
@@ -222,7 +229,12 @@ function applyUserMessageEvent(
     const candidate = list[i];
     if (!candidate) continue;
     if (candidate.role !== "user") {
-      if (!candidate.streaming && !candidate.receipt && !candidate.systemContext) {
+      if (
+        !candidate.streaming &&
+        !candidate.receipt &&
+        !candidate.systemContext &&
+        !candidate.compaction
+      ) {
         break;
       }
       continue;
@@ -306,6 +318,13 @@ function getAppliedSeqMap(state: DesktopSnapshot): Map<string, number> {
     appliedSeqBySnapshot.set(state, map);
   }
   return map;
+}
+
+export function resetMetisSessionEventsCursor(
+  state: DesktopSnapshot,
+  sessionId: string,
+): void {
+  appliedSeqBySnapshot.get(state)?.delete(sessionId);
 }
 
 function applyAssistantMessageEvent(
@@ -626,6 +645,10 @@ function applyStateChangeFields(
         session.telemetry.backgroundJobs = 0;
         changed = true;
       }
+      if (session.activeCompaction != null) {
+        session.activeCompaction = null;
+        changed = true;
+      }
     } else if (!session.archived) {
       const nextStatus = mapHostStateToDesktopStatus(patch.state);
       if (session.status !== nextStatus) {
@@ -638,6 +661,10 @@ function applyStateChangeFields(
           : 0;
       if (session.telemetry.backgroundJobs !== nextBg) {
         session.telemetry.backgroundJobs = nextBg;
+        changed = true;
+      }
+      if (patch.state === "error" && session.activeCompaction != null) {
+        session.activeCompaction = null;
         changed = true;
       }
     }
@@ -680,34 +707,136 @@ function applyUsageEvent(
   if (!session) return false;
   let changed = false;
   const telemetry = session.telemetry;
-  if (event.contextUsedTokens !== undefined) {
+  if (
+    event.contextUsedTokens !== undefined &&
+    Number.isFinite(event.contextUsedTokens) &&
+    event.contextUsedTokens >= 0
+  ) {
     const used = Math.round(event.contextUsedTokens);
     if (telemetry.contextUsedTokens !== used) {
       telemetry.contextUsedTokens = used;
       changed = true;
     }
   }
-  if (event.contextWindowTokens !== undefined && event.contextWindowTokens > 0) {
+  if (
+    event.contextWindowTokens !== undefined &&
+    Number.isFinite(event.contextWindowTokens) &&
+    event.contextWindowTokens > 0
+  ) {
     const win = Math.round(event.contextWindowTokens);
     if (telemetry.contextWindow !== win) {
       telemetry.contextWindow = win;
       changed = true;
     }
   }
-  if (event.inputTokens !== undefined) {
+  if (
+    event.inputTokens !== undefined &&
+    Number.isFinite(event.inputTokens) &&
+    event.inputTokens >= 0
+  ) {
     const inp = Math.round(event.inputTokens);
     if (telemetry.uncachedInputTokens !== inp) {
       telemetry.uncachedInputTokens = inp;
       changed = true;
     }
   }
-  if (event.outputTokens !== undefined) {
+  if (
+    event.outputTokens !== undefined &&
+    Number.isFinite(event.outputTokens) &&
+    event.outputTokens >= 0
+  ) {
     const out = Math.round(event.outputTokens);
     if (telemetry.outputTokens !== out) {
       telemetry.outputTokens = out;
       changed = true;
     }
   }
+  if (
+    event.cachedReadTokens !== undefined &&
+    Number.isFinite(event.cachedReadTokens) &&
+    event.cachedReadTokens >= 0
+  ) {
+    const cachedRead = Math.round(event.cachedReadTokens);
+    if (telemetry.cacheReadTokens !== cachedRead) {
+      telemetry.cacheReadTokens = cachedRead;
+      changed = true;
+    }
+  }
+  if (
+    event.cachedWriteTokens !== undefined &&
+    Number.isFinite(event.cachedWriteTokens) &&
+    event.cachedWriteTokens >= 0
+  ) {
+    const cachedWrite = Math.round(event.cachedWriteTokens);
+    if (telemetry.cacheWriteTokens !== cachedWrite) {
+      telemetry.cacheWriteTokens = cachedWrite;
+      changed = true;
+    }
+  }
+  if (
+    event.thoughtTokens !== undefined &&
+    Number.isFinite(event.thoughtTokens) &&
+    event.thoughtTokens >= 0
+  ) {
+    const thought = Math.round(event.thoughtTokens);
+    if (telemetry.thoughtTokens !== thought) {
+      telemetry.thoughtTokens = thought;
+      changed = true;
+    }
+  }
+  if (
+    event.inputTokens !== undefined ||
+    event.cachedReadTokens !== undefined ||
+    event.cachedWriteTokens !== undefined
+  ) {
+    const totalIn =
+      (telemetry.uncachedInputTokens ?? 0) +
+      (telemetry.cacheReadTokens ?? 0) +
+      (telemetry.cacheWriteTokens ?? 0);
+    const nextCachePct =
+      totalIn > 0
+        ? Math.round(((telemetry.cacheReadTokens ?? 0) / totalIn) * 100)
+        : 0;
+    if (telemetry.cacheHitPct !== nextCachePct) {
+      telemetry.cacheHitPct = nextCachePct;
+      changed = true;
+    }
+  }
+
+  const rawCurrency =
+    typeof event.costCurrency === "string" && event.costCurrency.trim().length > 0
+      ? event.costCurrency.trim().toUpperCase()
+      : undefined;
+  if (rawCurrency && rawCurrency !== "USD") {
+    if (telemetry.costCurrency !== rawCurrency) {
+      telemetry.costCurrency = rawCurrency;
+      changed = true;
+    }
+    if (telemetry.costUsd !== undefined) {
+      delete telemetry.costUsd;
+      changed = true;
+    }
+  } else {
+    if (rawCurrency === "USD" && telemetry.costCurrency !== "USD") {
+      telemetry.costCurrency = "USD";
+      changed = true;
+    }
+    if (
+      event.costUsd !== undefined &&
+      Number.isFinite(event.costUsd) &&
+      event.costUsd >= 0
+    ) {
+      if (telemetry.costUsd !== event.costUsd) {
+        telemetry.costUsd = event.costUsd;
+        changed = true;
+      }
+      if (telemetry.costCurrency && telemetry.costCurrency !== "USD") {
+        telemetry.costCurrency = "USD";
+        changed = true;
+      }
+    }
+  }
+
   const used = telemetry.contextUsedTokens;
   const win = telemetry.contextWindow;
   if (used !== undefined) {
@@ -723,6 +852,91 @@ function applyUsageEvent(
     }
     if (telemetry.contextTokens !== nextTokens) {
       telemetry.contextTokens = nextTokens;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function applyTurnTelemetry(
+  session: SessionItem | undefined,
+  turnTelemetry: MetisTurnTelemetry,
+): boolean {
+  if (!session) return false;
+  let changed = false;
+  const telemetry = session.telemetry;
+  if (
+    turnTelemetry.tokPerSec !== undefined &&
+    Number.isFinite(turnTelemetry.tokPerSec) &&
+    turnTelemetry.tokPerSec >= 0 &&
+    telemetry.tokPerSec !== turnTelemetry.tokPerSec
+  ) {
+    telemetry.tokPerSec = turnTelemetry.tokPerSec;
+    changed = true;
+  }
+  if (
+    turnTelemetry.ttftMs !== undefined &&
+    Number.isFinite(turnTelemetry.ttftMs) &&
+    turnTelemetry.ttftMs >= 0
+  ) {
+    const rounded = Math.round(turnTelemetry.ttftMs);
+    if (telemetry.ttftMs !== rounded) {
+      telemetry.ttftMs = rounded;
+      changed = true;
+    }
+  }
+  if (
+    turnTelemetry.llmMs !== undefined &&
+    Number.isFinite(turnTelemetry.llmMs) &&
+    turnTelemetry.llmMs >= 0
+  ) {
+    const rounded = Math.round(turnTelemetry.llmMs);
+    if (telemetry.llmMs !== rounded) {
+      telemetry.llmMs = rounded;
+      changed = true;
+    }
+  }
+  if (
+    turnTelemetry.toolMs !== undefined &&
+    Number.isFinite(turnTelemetry.toolMs) &&
+    turnTelemetry.toolMs >= 0
+  ) {
+    const rounded = Math.round(turnTelemetry.toolMs);
+    if (telemetry.toolMs !== rounded) {
+      telemetry.toolMs = rounded;
+      changed = true;
+    }
+  }
+  if (
+    turnTelemetry.totalMs !== undefined &&
+    Number.isFinite(turnTelemetry.totalMs) &&
+    turnTelemetry.totalMs >= 0
+  ) {
+    const rounded = Math.round(turnTelemetry.totalMs);
+    if (telemetry.totalMs !== rounded) {
+      telemetry.totalMs = rounded;
+      changed = true;
+    }
+  }
+  if (
+    turnTelemetry.thinkingMs !== undefined &&
+    Number.isFinite(turnTelemetry.thinkingMs) &&
+    turnTelemetry.thinkingMs >= 0
+  ) {
+    const rounded = Math.round(turnTelemetry.thinkingMs);
+    if (telemetry.thinkingMs !== rounded) {
+      telemetry.thinkingMs = rounded;
+      changed = true;
+    }
+  }
+  if (
+    turnTelemetry.outputTokens !== undefined &&
+    Number.isFinite(turnTelemetry.outputTokens) &&
+    turnTelemetry.outputTokens >= 0
+  ) {
+    const rounded = Math.round(turnTelemetry.outputTokens);
+    if (telemetry.outputTokens !== rounded) {
+      telemetry.outputTokens = rounded;
       changed = true;
     }
   }
@@ -790,6 +1004,16 @@ function applyTurnCompleteEvent(
     changed = true;
   }
 
+  if (session && session.activeCompaction != null) {
+    session.activeCompaction = null;
+    changed = true;
+  }
+
+  if (state.pendingApprovalsBySession[sessionId]) {
+    delete state.pendingApprovalsBySession[sessionId];
+    changed = true;
+  }
+
   if (event.error) {
     const formatted = formatUserError(event.error);
     state.lastError = formatted;
@@ -813,6 +1037,11 @@ function applySystemNoticeEvent(
   const stableId = `sys-${sessionId}-${event.seq}`;
   if (list.some((m) => m.id === stableId)) return false;
   const ts = event.timestampMs > 0 ? event.timestampMs : Date.now();
+  const checkedUrl = event.actionUrl
+    ? sanitizeExternalElicitationUrl(event.actionUrl)
+    : undefined;
+  const safeActionUrl =
+    checkedUrl?.safe && checkedUrl.url ? checkedUrl.url : undefined;
   list.push({
     id: stableId,
     seq: nextSeqFor(list),
@@ -822,6 +1051,112 @@ function applySystemNoticeEvent(
       label: event.label,
       detail: event.detail,
       ...(event.form ? { form: event.form } : {}),
+      ...(event.severity ? { severity: event.severity } : {}),
+      ...(event.title ? { title: event.title } : {}),
+      ...(event.code ? { code: event.code } : {}),
+      ...(safeActionUrl ? { actionUrl: safeActionUrl } : {}),
+    },
+    timestamp: formatClockTime(ts),
+    createdAt: ts,
+  });
+  return true;
+}
+
+function applyCompactionUpdateEvent(
+  state: DesktopSnapshot,
+  session: SessionItem | undefined,
+  sessionId: string,
+  event: MetisCompactionEvent,
+): boolean {
+  const ts = event.timestampMs > 0 ? event.timestampMs : Date.now();
+  const beforeTokens =
+    event.beforeTokens !== undefined &&
+    Number.isFinite(event.beforeTokens) &&
+    event.beforeTokens >= 0
+      ? Math.round(event.beforeTokens)
+      : undefined;
+  const afterTokens =
+    event.afterTokens !== undefined &&
+    Number.isFinite(event.afterTokens) &&
+    event.afterTokens >= 0
+      ? Math.round(event.afterTokens)
+      : undefined;
+
+  if (event.status === "started") {
+    if (!session) return false;
+    const nextActive = {
+      ...(event.compactionId ? { compactionId: event.compactionId } : {}),
+      ...(beforeTokens !== undefined ? { beforeTokens } : {}),
+      startedAtMs: ts,
+    };
+    if (
+      JSON.stringify(session.activeCompaction ?? null) ===
+      JSON.stringify(nextActive)
+    ) {
+      return false;
+    }
+    session.activeCompaction = nextActive;
+    return true;
+  }
+
+  let changed = false;
+  if (session && session.activeCompaction != null) {
+    session.activeCompaction = null;
+    changed = true;
+  }
+
+  const list = getOrCreateMessageList(state, sessionId);
+
+  if (event.status === "completed") {
+    const stableId = event.compactionId
+      ? `compact-${sessionId}-${event.compactionId}`
+      : `compact-${sessionId}-${event.seq}`;
+    const alreadyExists = list.some(
+      (m) =>
+        m.id === stableId ||
+        Boolean(
+          event.compactionId &&
+            m.compaction?.compactionId === event.compactionId,
+        ),
+    );
+    if (alreadyExists) return changed;
+    const summary = event.summary?.trim() || undefined;
+    list.push({
+      id: stableId,
+      seq: nextSeqFor(list),
+      role: "user",
+      content: summary ?? "",
+      compaction: {
+        ...(event.compactionId ? { compactionId: event.compactionId } : {}),
+        ...(beforeTokens !== undefined ? { beforeTokens } : {}),
+        ...(afterTokens !== undefined ? { afterTokens } : {}),
+        ...(summary ? { summary } : {}),
+      },
+      timestamp: formatClockTime(ts),
+      createdAt: ts,
+    });
+    return true;
+  }
+
+  // status === "failed" -> downgrade to warning notice with /compact retry action
+  const stableId = event.compactionId
+    ? `compact-err-${sessionId}-${event.compactionId}`
+    : `compact-err-${sessionId}-${event.seq}`;
+  if (list.some((m) => m.id === stableId)) return changed;
+  const detail =
+    event.errorMessage?.trim() || "上下文压缩未完成，可稍后重试 /compact。";
+  list.push({
+    id: stableId,
+    seq: nextSeqFor(list),
+    role: "user",
+    content: detail,
+    systemContext: {
+      label: "上下文压缩失败",
+      title: "上下文压缩失败",
+      detail,
+      severity: "warning",
+      code: "COMPACTION_FAILED",
+      retryCommand: "/compact",
     },
     timestamp: formatClockTime(ts),
     createdAt: ts,
@@ -1039,6 +1374,8 @@ function applySingleMetisSessionEvent(
       return applyTurnCompleteEvent(state, session, sessionId, event);
     case "system_notice":
       return applySystemNoticeEvent(state, sessionId, event);
+    case "compaction_update":
+      return applyCompactionUpdateEvent(state, session, sessionId, event);
     case "quota_update":
       return applyQuotaUpdateEvent(state, nodeId, event);
     case "plan_update":
@@ -1116,11 +1453,55 @@ export function applyMetisSessionEventsToDesktopState(
     )
   ) {
     changed = true;
+  } else if (
+    response.pendingQuestions === undefined &&
+    (response.state === "idle" ||
+      response.state === "archived" ||
+      response.state === "error") &&
+    syncResponsePendingQuestions(state, session, sessionId, [])
+  ) {
+    changed = true;
+  }
+
+  if (
+    response.state === "idle" ||
+    response.state === "archived" ||
+    response.state === "error"
+  ) {
+    if (state.pendingApprovalsBySession[sessionId]) {
+      delete state.pendingApprovalsBySession[sessionId];
+      changed = true;
+    }
+    const list = state.messagesBySession[sessionId];
+    if (list) {
+      for (const msg of list) {
+        if (msg.streaming) {
+          msg.streaming = false;
+          changed = true;
+        }
+      }
+    }
   }
 
   if (
     response.availableCommands !== undefined &&
     syncAvailableCommands(state, sessionId, response.availableCommands)
+  ) {
+    changed = true;
+  }
+
+  if (
+    response.turnTelemetry !== undefined &&
+    applyTurnTelemetry(session, response.turnTelemetry)
+  ) {
+    changed = true;
+  }
+
+  if (
+    response.quota !== undefined &&
+    upsertNodeQuotaSnapshot(state, nodeId, response.quota, {
+      onlyIfNewer: true,
+    })
   ) {
     changed = true;
   }

@@ -1961,4 +1961,283 @@ describe('packages/acp-runtime Milestone 2 Layer 1 capabilities', () => {
       await supervisor.dispose()
     }
   })
+
+  it('advertises session.compaction and session.notices in both v2 and v1 initialize capabilities', async () => {
+    const v2Seen: Record<string, unknown>[] = []
+    const v2Peer = createMockAgentPeer((msg, p) => {
+      if (msg.method === 'initialize') {
+        v2Seen.push(msg.params as Record<string, unknown>)
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { protocolVersion: 2, info: { name: 'cap-v2' }, capabilities: { session: {} } },
+        })
+      }
+    })
+    const v2Client = new AcpClient({ transport: v2Peer.transport })
+    try {
+      await v2Client.initialize({ preferredVersion: 2 })
+      const caps = v2Seen[0]?.capabilities as Record<string, unknown> | undefined
+      assert.deepEqual(caps?.session, { compaction: {}, notices: {} })
+      assert.deepEqual(caps?.elicitation, { form: {}, url: {} })
+      assert.deepEqual(caps?.plan, {})
+      assert.deepEqual(caps?.subagents, {})
+    } finally {
+      v2Client.close()
+    }
+
+    const v1Seen: Record<string, unknown>[] = []
+    const v1Peer = createMockAgentPeer((msg, p) => {
+      if (msg.method === 'initialize') {
+        v1Seen.push(msg.params as Record<string, unknown>)
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { protocolVersion: 1, agentInfo: { name: 'cap-v1' }, agentCapabilities: {} },
+        })
+      }
+    })
+    const v1Client = new AcpClient({ transport: v1Peer.transport })
+    try {
+      await v1Client.initialize({ preferredVersion: 1 })
+      const clientCaps = v1Seen[0]?.clientCapabilities as Record<string, unknown> | undefined
+      assert.deepEqual(clientCaps?.session, { compaction: {}, notices: {} })
+      assert.deepEqual(clientCaps?.elicitation, { form: {}, url: {} })
+      assert.deepEqual(clientCaps?.plan, {})
+      assert.deepEqual(clientCaps?.subagents, {})
+    } finally {
+      v1Client.close()
+    }
+  })
+
+  it('normalizes ACP notice updates across severities, field aliases, and actionUrl sanitization', () => {
+    const warnNotice = normalizeSessionUpdate('s-notice', {
+      sessionUpdate: 'notice',
+      severity: 'warn',
+      title: 'Approaching Rate Limit',
+      description: 'You have 10% quota remaining.',
+      code: 'RATE_LIMIT_WARN',
+      actionUrl: 'https://status.example.com/quota',
+    })
+    assert.deepEqual(warnNotice, [
+      {
+        kind: 'notice',
+        sessionId: 's-notice',
+        severity: 'warning',
+        title: 'Approaching Rate Limit',
+        message: 'You have 10% quota remaining.',
+        code: 'RATE_LIMIT_WARN',
+        actionUrl: 'https://status.example.com/quota',
+      },
+    ])
+
+    const fatalByType = normalizeSessionUpdate('s-notice', {
+      type: 'notice',
+      severity: 'fatal',
+      message: 'Backend session expired',
+      code: 'SESSION_EXPIRED',
+      url: 'javascript:alert(1)',
+    })
+    assert.deepEqual(fatalByType, [
+      {
+        kind: 'notice',
+        sessionId: 's-notice',
+        severity: 'error',
+        message: 'Backend session expired',
+        code: 'SESSION_EXPIRED',
+      },
+    ])
+
+    const remoteHttpRejected = normalizeSessionUpdate('s-notice', {
+      sessionUpdate: 'notice',
+      severity: 'info',
+      message: 'Check status',
+      actionUrl: 'http://evil.example.com/phish',
+    })
+    assert.deepEqual(remoteHttpRejected, [
+      {
+        kind: 'notice',
+        sessionId: 's-notice',
+        severity: 'info',
+        message: 'Check status',
+      },
+    ])
+
+    const localhostAllowed = normalizeSessionUpdate('s-notice', {
+      sessionUpdate: 'notice',
+      severity: 'info',
+      message: 'Local docs',
+      actionUrl: 'http://localhost:4123/help',
+    })
+    assert.equal(localhostAllowed[0]?.kind, 'notice')
+    if (localhostAllowed[0]?.kind === 'notice') {
+      assert.equal(localhostAllowed[0].actionUrl, 'http://localhost:4123/help')
+    }
+  })
+
+  it('normalizes compaction_update lifecycle variants and compaction_summary_chunk streams', () => {
+    const started = normalizeSessionUpdate('s-cmp', {
+      sessionUpdate: 'compaction_update',
+      compactionId: 'cmp-1',
+      status: 'in_progress',
+      previousTokens: 120_000,
+    })
+    assert.deepEqual(started, [
+      {
+        kind: 'compaction_update',
+        sessionId: 's-cmp',
+        compactionId: 'cmp-1',
+        status: 'started',
+        beforeTokens: 120_000,
+      },
+    ])
+
+    const completed = normalizeSessionUpdate('s-cmp', {
+      sessionUpdate: 'compaction_update',
+      compactionId: 'cmp-1',
+      status: 'done',
+      tokensBefore: 120_000,
+      tokensAfter: 24_500,
+      summary: 'Retained architecture constraints and active tasks.',
+    })
+    assert.deepEqual(completed, [
+      {
+        kind: 'compaction_update',
+        sessionId: 's-cmp',
+        compactionId: 'cmp-1',
+        status: 'completed',
+        beforeTokens: 120_000,
+        afterTokens: 24_500,
+        summary: 'Retained architecture constraints and active tasks.',
+      },
+    ])
+
+    const failed = normalizeSessionUpdate('s-cmp', {
+      sessionUpdate: 'compaction_update',
+      compactionId: 'cmp-2',
+      status: 'error',
+      beforeTokens: 90_000,
+      error: { message: 'Summary model timed out' },
+    })
+    assert.deepEqual(failed, [
+      {
+        kind: 'compaction_update',
+        sessionId: 's-cmp',
+        compactionId: 'cmp-2',
+        status: 'failed',
+        beforeTokens: 90_000,
+        errorMessage: 'Summary model timed out',
+      },
+    ])
+
+    const chunkFromContent = normalizeSessionUpdate('s-cmp', {
+      sessionUpdate: 'compaction_summary_chunk',
+      compactionId: 'cmp-1',
+      content: { type: 'text', text: 'Kept files: ' },
+    })
+    const chunkFromDelta = normalizeSessionUpdate('s-cmp', {
+      sessionUpdate: 'compaction_summary_chunk',
+      compactionId: 'cmp-1',
+      delta: 'runtime.ts, ',
+    })
+    const chunkFromText = normalizeSessionUpdate('s-cmp', {
+      sessionUpdate: 'compaction_summary_chunk',
+      compactionId: 'cmp-1',
+      text: 'normalizer.ts',
+    })
+    assert.deepEqual(chunkFromContent, [
+      { kind: 'compaction_summary_chunk', sessionId: 's-cmp', compactionId: 'cmp-1', text: 'Kept files: ' },
+    ])
+    assert.deepEqual(chunkFromDelta, [
+      { kind: 'compaction_summary_chunk', sessionId: 's-cmp', compactionId: 'cmp-1', text: 'runtime.ts, ' },
+    ])
+    assert.deepEqual(chunkFromText, [
+      { kind: 'compaction_summary_chunk', sessionId: 's-cmp', compactionId: 'cmp-1', text: 'normalizer.ts' },
+    ])
+  })
+
+  it('normalizes token_usage, rich usage_update, and guards non-USD costCurrency from polluting costUsd', () => {
+    const tokenUsage = normalizeSessionUpdate('s-usage', {
+      sessionUpdate: 'token_usage',
+      inputTokens: 4200,
+      outputTokens: 650,
+      thoughtTokens: 320,
+      cachedReadTokens: 2100,
+      cachedWriteTokens: 400,
+      totalTokens: 5170,
+      model: 'claude-sonnet-4-6',
+      cost: { amount: 0.0185, currency: 'usd' },
+    })
+    assert.deepEqual(tokenUsage, [
+      {
+        kind: 'usage',
+        sessionId: 's-usage',
+        usage: {
+          inputTokens: 4200,
+          outputTokens: 650,
+          thoughtTokens: 320,
+          cachedReadTokens: 2100,
+          cachedWriteTokens: 400,
+          totalTokens: 5170,
+          model: 'claude-sonnet-4-6',
+          costUsd: 0.0185,
+          costCurrency: 'USD',
+        },
+      },
+    ])
+
+    const eurUsage = normalizeSessionUpdate('s-usage', {
+      sessionUpdate: 'usage_update',
+      used: 18_000,
+      size: 200_000,
+      cost: { amount: 0.45, currency: 'EUR' },
+    })
+    assert.deepEqual(eurUsage, [
+      {
+        kind: 'usage',
+        sessionId: 's-usage',
+        usage: {
+          contextUsedTokens: 18_000,
+          contextWindowTokens: 200_000,
+          costCurrency: 'EUR',
+        },
+      },
+    ])
+
+    const omittedCurrencyUsage = normalizeSessionUpdate('s-usage', {
+      sessionUpdate: 'usage_update',
+      used: 9_000,
+      size: 100_000,
+      cost: { amount: 0.02 },
+    })
+    assert.deepEqual(omittedCurrencyUsage, [
+      {
+        kind: 'usage',
+        sessionId: 's-usage',
+        usage: {
+          contextUsedTokens: 9_000,
+          contextWindowTokens: 100_000,
+          costUsd: 0.02,
+        },
+      },
+    ])
+
+    const negativeCostUsage = normalizeSessionUpdate('s-usage', {
+      sessionUpdate: 'usage_update',
+      used: 10_000,
+      size: 100_000,
+      cost: { amount: -0.05, currency: 'USD' },
+    })
+    assert.deepEqual(negativeCostUsage, [
+      {
+        kind: 'usage',
+        sessionId: 's-usage',
+        usage: {
+          contextUsedTokens: 10_000,
+          contextWindowTokens: 100_000,
+          costCurrency: 'USD',
+        },
+      },
+    ])
+  })
 })

@@ -3,7 +3,9 @@ import {
   parseHostPromptDeliveryMode,
   parseHostSessionConfigOptionType,
   parseHostSessionState,
+  parseMetisCompactionStatus,
   parseMetisElicitationAction,
+  parseMetisNoticeSeverity,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
   parseMetisQuestionMode,
@@ -72,6 +74,12 @@ function optStr(value: unknown): string | undefined {
 
 function finiteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function sanitizeNoticeActionUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.trim().length === 0) return undefined
+  const check = sanitizeExternalElicitationUrl(value)
+  return check.safe && check.url ? check.url : undefined
 }
 
 function toNonNegativeSeq(value: unknown, fallback: number): number {
@@ -866,10 +874,23 @@ export function normalizeAcpEventsToMetis(
 
       case 'usage': {
         const usage = isRecord(ev.usage) ? ev.usage : ev
-        const contextUsedTokens = finiteNumber(usage.contextUsedTokens)
-        const contextWindowTokens = finiteNumber(usage.contextWindowTokens)
+        const contextUsedTokens =
+          finiteNumber(usage.contextUsedTokens) ?? finiteNumber(usage.contextUsed)
+        const contextWindowTokens =
+          finiteNumber(usage.contextWindowTokens) ?? finiteNumber(usage.contextWindow)
         const inputTokens = finiteNumber(usage.inputTokens)
         const outputTokens = finiteNumber(usage.outputTokens)
+        const cachedReadTokens = finiteNumber(usage.cachedReadTokens)
+        const cachedWriteTokens = finiteNumber(usage.cachedWriteTokens)
+        const thoughtTokens =
+          finiteNumber(usage.thoughtTokens) ?? finiteNumber(usage.reasoningTokens)
+        const totalTokens = finiteNumber(usage.totalTokens)
+        const rawCurrency = optStr(usage.costCurrency)
+        const costCurrency = rawCurrency ? rawCurrency.toUpperCase() : undefined
+        const costUsd =
+          costCurrency === undefined || costCurrency === 'USD'
+            ? finiteNumber(usage.costUsd)
+            : undefined
         pushEvent({
           ...base,
           kind: 'usage',
@@ -877,6 +898,12 @@ export function normalizeAcpEventsToMetis(
           ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
           ...(inputTokens !== undefined ? { inputTokens } : {}),
           ...(outputTokens !== undefined ? { outputTokens } : {}),
+          ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+          ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+          ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+          ...(totalTokens !== undefined ? { totalTokens } : {}),
+          ...(costUsd !== undefined ? { costUsd } : {}),
+          ...(costCurrency !== undefined ? { costCurrency } : {}),
         })
         break
       }
@@ -934,16 +961,76 @@ export function normalizeAcpEventsToMetis(
         break
       }
 
-      case 'system_notice': {
-        const label = optStr(ev.label) ?? 'system'
-        const detail = typeof ev.detail === 'string' ? ev.detail : ''
+      case 'notice': {
+        const severity = parseMetisNoticeSeverity(ev.severity) ?? 'info'
+        const title = optStr(ev.title)
+        const code = optStr(ev.code)
+        const rawMessage =
+          typeof ev.message === 'string' && ev.message.trim().length > 0
+            ? ev.message.trim()
+            : typeof ev.detail === 'string' && ev.detail.trim().length > 0
+              ? ev.detail.trim()
+              : undefined
+        const detail = rawMessage ?? title ?? ''
+        const label = optStr(ev.label) ?? title ?? code ?? severity
         const form = optStr(ev.form)
+        const actionUrl = sanitizeNoticeActionUrl(ev.actionUrl)
         pushEvent({
           ...base,
           kind: 'system_notice',
           label,
           detail,
           ...(form ? { form } : {}),
+          severity,
+          ...(title ? { title } : {}),
+          ...(code ? { code } : {}),
+          ...(actionUrl ? { actionUrl } : {}),
+        })
+        break
+      }
+
+      case 'system_notice': {
+        const label = optStr(ev.label) ?? 'system'
+        const detail = typeof ev.detail === 'string' ? ev.detail : ''
+        const form = optStr(ev.form)
+        const severity = parseMetisNoticeSeverity(ev.severity) ?? parseMetisNoticeSeverity(form)
+        const title = optStr(ev.title)
+        const code = optStr(ev.code)
+        const actionUrl = sanitizeNoticeActionUrl(ev.actionUrl)
+        pushEvent({
+          ...base,
+          kind: 'system_notice',
+          label,
+          detail,
+          ...(form ? { form } : {}),
+          ...(severity ? { severity } : {}),
+          ...(title ? { title } : {}),
+          ...(code ? { code } : {}),
+          ...(actionUrl ? { actionUrl } : {}),
+        })
+        break
+      }
+
+      case 'compaction_update': {
+        const status = parseMetisCompactionStatus(ev.status)
+        if (!status) break
+        const compactionId = optStr(ev.compactionId)
+        const beforeTokens = finiteNumber(ev.beforeTokens)
+        const afterTokens = finiteNumber(ev.afterTokens)
+        const summary =
+          typeof ev.summary === 'string' && ev.summary.trim().length > 0
+            ? ev.summary
+            : undefined
+        const errorMessage = optStr(ev.errorMessage)
+        pushEvent({
+          ...base,
+          kind: 'compaction_update',
+          ...(compactionId ? { compactionId } : {}),
+          status,
+          ...(beforeTokens !== undefined ? { beforeTokens } : {}),
+          ...(afterTokens !== undefined ? { afterTokens } : {}),
+          ...(summary !== undefined ? { summary } : {}),
+          ...(errorMessage ? { errorMessage } : {}),
         })
         break
       }

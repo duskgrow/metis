@@ -789,12 +789,65 @@ export interface MetisStateChangeEvent extends MetisSessionEventBase {
   readonly configOptions?: readonly HostSessionConfigOption[]
 }
 
+/** Canonical severity levels for protocol-level system notices. */
+export const METIS_NOTICE_SEVERITIES = ['info', 'warning', 'error'] as const
+
+export type MetisNoticeSeverity = (typeof METIS_NOTICE_SEVERITIES)[number]
+
+/** Narrow an arbitrary value to a canonical `MetisNoticeSeverity`. */
+export function parseMetisNoticeSeverity(value: unknown): MetisNoticeSeverity | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return METIS_NOTICE_SEVERITIES.find((severity) => severity === normalized)
+}
+
+/** Canonical lifecycle statuses for context compaction events. */
+export const METIS_COMPACTION_STATUSES = ['started', 'completed', 'failed'] as const
+
+export type MetisCompactionStatus = (typeof METIS_COMPACTION_STATUSES)[number]
+
+/** Narrow an arbitrary value to a canonical `MetisCompactionStatus`. */
+export function parseMetisCompactionStatus(value: unknown): MetisCompactionStatus | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return METIS_COMPACTION_STATUSES.find((status) => status === normalized)
+}
+
+export interface MetisSessionUsage {
+  readonly contextUsedTokens?: number
+  readonly contextWindowTokens?: number
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly cachedReadTokens?: number
+  readonly cachedWriteTokens?: number
+  readonly thoughtTokens?: number
+  readonly totalTokens?: number
+  readonly costUsd?: number
+  readonly costCurrency?: string
+}
+
+export interface MetisTurnTelemetry {
+  readonly tokPerSec?: number
+  readonly ttftMs?: number
+  readonly llmMs?: number
+  readonly toolMs?: number
+  readonly totalMs?: number
+  readonly outputTokens?: number
+  readonly thinkingMs?: number
+}
+
 export interface MetisUsageEvent extends MetisSessionEventBase {
   readonly kind: 'usage'
   readonly contextUsedTokens?: number
   readonly contextWindowTokens?: number
   readonly inputTokens?: number
   readonly outputTokens?: number
+  readonly cachedReadTokens?: number
+  readonly cachedWriteTokens?: number
+  readonly thoughtTokens?: number
+  readonly totalTokens?: number
+  readonly costUsd?: number
+  readonly costCurrency?: string
 }
 
 export interface MetisTurnCompleteEvent extends MetisSessionEventBase {
@@ -808,6 +861,20 @@ export interface MetisSystemNoticeEvent extends MetisSessionEventBase {
   readonly label: string
   readonly detail: string
   readonly form?: string
+  readonly severity?: MetisNoticeSeverity
+  readonly title?: string
+  readonly code?: string
+  readonly actionUrl?: string
+}
+
+export interface MetisCompactionEvent extends MetisSessionEventBase {
+  readonly kind: 'compaction_update'
+  readonly compactionId?: string
+  readonly status: MetisCompactionStatus
+  readonly beforeTokens?: number
+  readonly afterTokens?: number
+  readonly summary?: string
+  readonly errorMessage?: string
 }
 
 export interface MetisQuotaUpdateEvent extends MetisSessionEventBase {
@@ -861,6 +928,7 @@ export type MetisSessionEvent =
   | MetisUsageEvent
   | MetisTurnCompleteEvent
   | MetisSystemNoticeEvent
+  | MetisCompactionEvent
   | MetisQuotaUpdateEvent
   | MetisPlanUpdateEvent
 
@@ -886,6 +954,8 @@ export interface HostSessionEventsResponse {
   readonly configOptions?: readonly HostSessionConfigOption[]
   readonly pendingQuestions?: readonly HostPendingQuestion[]
   readonly availableCommands?: readonly SlashCommandDescriptor[]
+  readonly turnTelemetry?: MetisTurnTelemetry
+  readonly quota?: ProviderQuotaSnapshot
 }
 
 export interface ParsedSlashCommand {

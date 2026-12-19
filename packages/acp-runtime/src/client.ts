@@ -164,6 +164,31 @@ function estimateGeneratedTokens(
   return Math.round(outputChars / 4)
 }
 
+function mergeAcpUsage(
+  previous: AcpUsageSnapshot | undefined,
+  incoming: AcpUsageSnapshot,
+): AcpUsageSnapshot {
+  const merged: Record<string, unknown> = {
+    ...previous,
+    ...incoming,
+  }
+  if (
+    incoming.costCurrency !== undefined &&
+    incoming.costCurrency !== 'USD' &&
+    incoming.costUsd === undefined
+  ) {
+    delete merged.costUsd
+  } else if (
+    incoming.costCurrency === undefined &&
+    incoming.costUsd !== undefined &&
+    typeof previous?.costCurrency === 'string' &&
+    previous.costCurrency !== 'USD'
+  ) {
+    merged.costCurrency = 'USD'
+  }
+  return merged as AcpUsageSnapshot
+}
+
 function isRec(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
@@ -273,6 +298,11 @@ export class AcpClient {
     const preferredVersion: AcpProtocolVersion = options.preferredVersion ?? 2
     const advertiseTerminalAuth = options.advertiseTerminalAuth ?? true
 
+    const sessionCapabilities = {
+      compaction: {},
+      notices: {},
+    }
+
     const params =
       preferredVersion === 2
         ? {
@@ -287,6 +317,7 @@ export class AcpClient {
               elicitation: { form: {}, url: {} },
               plan: {},
               subagents: {},
+              session: { ...sessionCapabilities },
             },
           }
         : {
@@ -300,6 +331,7 @@ export class AcpClient {
               elicitation: { form: {}, url: {} },
               plan: {},
               subagents: {},
+              session: { ...sessionCapabilities },
             },
           }
 
@@ -517,7 +549,7 @@ export class AcpClient {
         const stopReason = isRec(raw) ? str(raw.stopReason) : undefined
         const turnUsage = extractTurnUsage(raw)
         if (turnUsage) {
-          tracker.lastUsage = { ...tracker.lastUsage, ...turnUsage }
+          tracker.lastUsage = mergeAcpUsage(tracker.lastUsage, turnUsage)
           this.emit({ kind: 'usage', sessionId, usage: tracker.lastUsage })
         }
         tracker.idleEmitted = true
@@ -700,7 +732,7 @@ export class AcpClient {
         tracker.toolStarts.delete(id)
       }
     } else if (event.kind === 'usage') {
-      tracker.lastUsage = { ...tracker.lastUsage, ...event.usage }
+      tracker.lastUsage = mergeAcpUsage(tracker.lastUsage, event.usage)
     } else if (event.kind === 'ineligible_detected') {
       tracker.ineligible = {
         reason: event.reason,

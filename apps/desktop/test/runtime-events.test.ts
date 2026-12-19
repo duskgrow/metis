@@ -786,3 +786,347 @@ test("applyMetisSessionEventsToDesktopState handles plan_update (set + remove), 
   assert.equal(sess.status, "running");
   assert.equal(sess.plan, null);
 });
+
+test("applyMetisSessionEventsToDesktopState handles M3 compaction_update, rich usage + non-USD guard, structured system_notice, turnTelemetry, and quota", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [makeSession("s-m3-1", { provider: "acp:claude" })];
+
+  // 1. Rich usage (cache tokens, thoughtTokens, USD cost) + compaction started + structured notices + turnTelemetry + quota
+  const batch1: HostSessionEventsResponse = {
+    sessionId: "s-m3-1",
+    protocol: "acp",
+    lastSeq: 4,
+    hasMore: false,
+    turnTelemetry: {
+      tokPerSec: 64.5,
+      ttftMs: 420,
+      llmMs: 2100,
+      toolMs: 850,
+      totalMs: 2950,
+      outputTokens: 1_200,
+      thinkingMs: 600,
+    },
+    quota: {
+      sourceKey: "acp:claude",
+      engineId: "claude",
+      displayName: "Claude Code",
+      source: "acp_protocol",
+      status: "ok",
+      fetchedAt: 1_700_000_020_000,
+      pools: [
+        {
+          poolId: "session",
+          label: "5h Window",
+          state: "available",
+          meters: [
+            {
+              meterId: "m1",
+              usedPercent: 35,
+              remainingPercent: 65,
+              status: "ok",
+            },
+          ],
+        },
+      ],
+    },
+    events: [
+      {
+        seq: 1,
+        sessionId: "s-m3-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_020_000,
+        kind: "usage",
+        contextUsedTokens: 142_000,
+        contextWindowTokens: 200_000,
+        inputTokens: 20_000,
+        cachedReadTokens: 80_000,
+        cachedWriteTokens: 0,
+        outputTokens: 1_200,
+        thoughtTokens: 4_500,
+        costUsd: 0.0042,
+        costCurrency: "USD",
+      },
+      {
+        seq: 2,
+        sessionId: "s-m3-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_021_000,
+        kind: "compaction_update",
+        compactionId: "cmp-1",
+        status: "started",
+        beforeTokens: 142_000,
+      },
+      {
+        seq: 3,
+        sessionId: "s-m3-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_022_000,
+        kind: "system_notice",
+        label: "配额提醒",
+        title: "速率接近上限",
+        detail: "当前 5h 配额已使用 85%",
+        severity: "warning",
+        code: "RATE_LIMIT_WARN",
+        actionUrl: "https://console.example.com/usage",
+      },
+      {
+        seq: 4,
+        sessionId: "s-m3-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_023_000,
+        kind: "system_notice",
+        label: "unsafe",
+        detail: "should strip bad url",
+        severity: "info",
+        actionUrl: "javascript:alert(1)",
+      },
+    ],
+  };
+
+  const r1 = applyMetisSessionEventsToDesktopState(state, "local", batch1);
+  assert.equal(r1.changed, true);
+  assert.equal(r1.appliedEvents, 4);
+
+  const sess = state.sessions[0]!;
+  assert.equal(sess.telemetry.cacheReadTokens, 80_000);
+  assert.equal(sess.telemetry.cacheWriteTokens, 0);
+  assert.equal(sess.telemetry.cacheHitPct, 80);
+  assert.equal(sess.telemetry.thoughtTokens, 4_500);
+  assert.equal(sess.telemetry.costUsd, 0.0042);
+  assert.equal(sess.telemetry.costCurrency, "USD");
+  assert.equal(sess.telemetry.tokPerSec, 64.5);
+  assert.equal(sess.telemetry.ttftMs, 420);
+  assert.equal(sess.telemetry.llmMs, 2100);
+  assert.equal(sess.telemetry.toolMs, 850);
+  assert.equal(sess.telemetry.totalMs, 2950);
+  assert.equal(sess.telemetry.thinkingMs, 600);
+  assert.equal(state.quotaByNodeSource["local::acp:claude"]?.status, "ok");
+
+  assert.equal(sess.activeCompaction?.compactionId, "cmp-1");
+  assert.equal(sess.activeCompaction?.beforeTokens, 142_000);
+
+  const msgs = state.messagesBySession["s-m3-1"] ?? [];
+  assert.equal(msgs.length, 2);
+  assert.equal(msgs[0]?.systemContext?.severity, "warning");
+  assert.equal(msgs[0]?.systemContext?.title, "速率接近上限");
+  assert.equal(msgs[0]?.systemContext?.code, "RATE_LIMIT_WARN");
+  assert.equal(
+    msgs[0]?.systemContext?.actionUrl,
+    "https://console.example.com/usage",
+  );
+  assert.equal(msgs[1]?.systemContext?.severity, "info");
+  assert.equal(msgs[1]?.systemContext?.actionUrl, undefined);
+
+  // 2. Compaction completed clears activeCompaction and appends deduplicated timeline record;
+  //    switching to non-USD currency clears stale costUsd.
+  const batch2: HostSessionEventsResponse = {
+    sessionId: "s-m3-1",
+    protocol: "acp",
+    lastSeq: 6,
+    hasMore: false,
+    events: [
+      {
+        seq: 5,
+        sessionId: "s-m3-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_025_000,
+        kind: "compaction_update",
+        compactionId: "cmp-1",
+        status: "completed",
+        beforeTokens: 142_000,
+        afterTokens: 38_000,
+        summary: "保留了核心接口设计与待验证测试清单。",
+      },
+      {
+        seq: 6,
+        sessionId: "s-m3-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_026_000,
+        kind: "usage",
+        costCurrency: "EUR",
+        costUsd: 0.99,
+      },
+    ],
+  };
+
+  const r2 = applyMetisSessionEventsToDesktopState(state, "local", batch2);
+  assert.equal(r2.changed, true);
+  assert.equal(sess.activeCompaction, null);
+  assert.equal(sess.telemetry.costCurrency, "EUR");
+  assert.equal(sess.telemetry.costUsd, undefined);
+
+  const compactionMsg = state.messagesBySession["s-m3-1"]?.find(
+    (m) => m.compaction?.compactionId === "cmp-1",
+  );
+  assert.ok(compactionMsg);
+  assert.equal(compactionMsg?.compaction?.beforeTokens, 142_000);
+  assert.equal(compactionMsg?.compaction?.afterTokens, 38_000);
+  assert.equal(
+    compactionMsg?.compaction?.summary,
+    "保留了核心接口设计与待验证测试清单。",
+  );
+
+  // 3. Compaction failed clears activeCompaction and downgrades to warning notice with /compact retry
+  const batch3: HostSessionEventsResponse = {
+    sessionId: "s-m3-1",
+    protocol: "acp",
+    lastSeq: 8,
+    hasMore: false,
+    events: [
+      {
+        seq: 7,
+        sessionId: "s-m3-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_030_000,
+        kind: "compaction_update",
+        compactionId: "cmp-2",
+        status: "started",
+      },
+      {
+        seq: 8,
+        sessionId: "s-m3-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_031_000,
+        kind: "compaction_update",
+        compactionId: "cmp-2",
+        status: "failed",
+        errorMessage: "摘要模型超时",
+      },
+    ],
+  };
+
+  const r3 = applyMetisSessionEventsToDesktopState(state, "local", batch3);
+  assert.equal(r3.changed, true);
+  assert.equal(sess.activeCompaction, null);
+  const failedNotice = state.messagesBySession["s-m3-1"]?.find(
+    (m) => m.systemContext?.code === "COMPACTION_FAILED",
+  );
+  assert.ok(failedNotice);
+  assert.equal(failedNotice?.systemContext?.severity, "warning");
+  assert.equal(failedNotice?.systemContext?.detail, "摘要模型超时");
+  assert.equal(failedNotice?.systemContext?.retryCommand, "/compact");
+
+  // 4. Stuck activeCompaction clears on turn_complete, settled state clears stale approvals/questions/streaming,
+  //    and stale cached quota never overwrites a newer snapshot (onlyIfNewer: true)
+  const batch4: HostSessionEventsResponse = {
+    sessionId: "s-m3-1",
+    protocol: "acp",
+    lastSeq: 12,
+    hasMore: false,
+    state: "running",
+    quota: {
+      sourceKey: "acp:claude",
+      engineId: "claude",
+      displayName: "Claude Code",
+      source: "acp_protocol",
+      status: "ok",
+      fetchedAt: 1_700_000_099_000,
+      pools: [
+        {
+          poolId: "session",
+          label: "5h Window",
+          state: "available",
+          meters: [{ meterId: "5h", remainingPercent: 88, status: "ok" }],
+        },
+      ],
+    },
+    events: [
+      {
+        seq: 9,
+        sessionId: "s-m3-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_040_000,
+        kind: "assistant_delta",
+        text: "working...",
+      },
+      {
+        seq: 10,
+        sessionId: "s-m3-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_041_000,
+        kind: "compaction_update",
+        compactionId: "cmp-orphan",
+        status: "started",
+      },
+      {
+        seq: 11,
+        sessionId: "s-m3-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_042_000,
+        kind: "permission_request",
+        requestId: "perm-stale-1",
+        toolName: "bash",
+        command: "rm -rf /tmp/demo",
+      },
+      {
+        seq: 12,
+        sessionId: "s-m3-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_043_000,
+        kind: "question_request",
+        requestId: "q-stale-1",
+        mode: "form",
+        message: "Confirm?",
+      },
+    ],
+  };
+  applyMetisSessionEventsToDesktopState(state, "local", batch4);
+  assert.equal(sess.activeCompaction?.compactionId, "cmp-orphan");
+  assert.equal(state.pendingApprovalsBySession["s-m3-1"]?.id, "perm-stale-1");
+  assert.equal(state.pendingQuestionsBySession["s-m3-1"]?.id, "q-stale-1");
+  assert.equal(
+    state.quotaByNodeSource["local::acp:claude"]?.pools[0]?.meters[0]
+      ?.remainingPercent,
+    88,
+  );
+
+  // Settled idle response with an older cached quota and turn_complete clears activeCompaction + stale interactions
+  const batch5: HostSessionEventsResponse = {
+    sessionId: "s-m3-1",
+    protocol: "acp",
+    lastSeq: 13,
+    hasMore: false,
+    state: "idle",
+    quota: {
+      sourceKey: "acp:claude",
+      engineId: "claude",
+      displayName: "Claude Code",
+      source: "acp_protocol",
+      status: "ok",
+      fetchedAt: 1_700_000_050_000,
+      pools: [
+        {
+          poolId: "session",
+          label: "5h Window",
+          state: "available",
+          meters: [{ meterId: "5h", remainingPercent: 12, status: "warning" }],
+        },
+      ],
+    },
+    events: [
+      {
+        seq: 13,
+        sessionId: "s-m3-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_045_000,
+        kind: "turn_complete",
+        stopReason: "end_turn",
+      },
+    ],
+  };
+  applyMetisSessionEventsToDesktopState(state, "local", batch5);
+  assert.equal(sess.activeCompaction, null);
+  assert.equal(state.pendingApprovalsBySession["s-m3-1"], undefined);
+  assert.equal(state.pendingQuestionsBySession["s-m3-1"], undefined);
+  assert.equal(
+    state.messagesBySession["s-m3-1"]?.some((m) => m.streaming),
+    false,
+  );
+  // Newer quota (88%) must NOT be overwritten by older cached poll snapshot (12%)
+  assert.equal(
+    state.quotaByNodeSource["local::acp:claude"]?.pools[0]?.meters[0]
+      ?.remainingPercent,
+    88,
+  );
+});

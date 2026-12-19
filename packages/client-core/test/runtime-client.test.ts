@@ -953,4 +953,165 @@ describe('buildSessionEventsPath & getSessionEvents', () => {
     assert.equal(eventsRes.events[2]?.kind, 'question_request')
     assert.equal(eventsRes.events[3]?.kind, 'question_resolved')
   })
+
+  it('normalizes rich usage, sanitized system_notice, compaction_update, and top-level turnTelemetry + quota', async () => {
+    const { transport } = makeMockTransport(() => ({
+      sessionId: 's-m3',
+      protocol: 'acp',
+      lastSeq: 6,
+      hasMore: false,
+      turnTelemetry: {
+        tokPerSec: 72.4,
+        ttftMs: 140,
+        llmMs: 1850,
+        toolMs: 320,
+        totalMs: 2170,
+        outputTokens: 640,
+        thinkingMs: 410,
+      },
+      quota: {
+        sourceKey: 'acp:agy',
+        engineId: 'agy',
+        source: 'acp_protocol',
+        status: 'ok',
+        fetchedAt: 1700000010000,
+        pools: [
+          {
+            poolId: 'gemini-models',
+            state: 'available',
+            meters: [{ meterId: 'five_hour', remainingPercent: 85, status: 'ok' }],
+          },
+        ],
+      },
+      events: [
+        {
+          seq: 1,
+          sessionId: 's-m3',
+          protocol: 'acp',
+          timestampMs: 1000,
+          kind: 'usage',
+          contextUsedTokens: 28000,
+          contextWindowTokens: 200000,
+          inputTokens: 10000,
+          outputTokens: 640,
+          cachedReadTokens: 6500,
+          cachedWriteTokens: 250,
+          thoughtTokens: 480,
+          totalTokens: 11120,
+          costUsd: 0.031,
+          costCurrency: 'usd',
+        },
+        {
+          seq: 2,
+          sessionId: 's-m3',
+          protocol: 'acp',
+          timestampMs: 2000,
+          kind: 'usage',
+          costUsd: 0.5,
+          costCurrency: 'EUR',
+        },
+        {
+          seq: 3,
+          sessionId: 's-m3',
+          protocol: 'acp',
+          timestampMs: 3000,
+          kind: 'system_notice',
+          label: 'Quota',
+          detail: 'Approaching quota limit',
+          severity: 'warning',
+          title: 'Quota Warning',
+          code: 'QUOTA_WARN',
+          actionUrl: 'https://status.example.com/quota',
+        },
+        {
+          seq: 4,
+          sessionId: 's-m3',
+          protocol: 'acp',
+          timestampMs: 4000,
+          kind: 'system_notice',
+          label: 'Unsafe',
+          detail: 'Contains unsafe link',
+          severity: 'error',
+          actionUrl: 'javascript:alert(1)',
+        },
+        {
+          seq: 5,
+          sessionId: 's-m3',
+          protocol: 'acp',
+          timestampMs: 5000,
+          kind: 'compaction_update',
+          compactionId: 'cmp-1',
+          status: 'completed',
+          beforeTokens: 110000,
+          afterTokens: 22000,
+          summary: 'Compacted earlier turns',
+        },
+        {
+          seq: 6,
+          sessionId: 's-m3',
+          protocol: 'acp',
+          timestampMs: 6000,
+          kind: 'compaction_update',
+          status: 'not-a-valid-status',
+        },
+      ],
+    }))
+
+    const client = createMetisRuntimeClient(transport)
+    const res = await client.getSessionEvents({ sessionId: 's-m3' })
+
+    assert.deepEqual(res.turnTelemetry, {
+      tokPerSec: 72.4,
+      ttftMs: 140,
+      llmMs: 1850,
+      toolMs: 320,
+      totalMs: 2170,
+      outputTokens: 640,
+      thinkingMs: 410,
+    })
+    assert.equal(res.quota?.sourceKey, 'acp:agy')
+    assert.equal(res.quota?.pools[0]?.meters[0]?.remainingPercent, 85)
+
+    // Invalid compaction status event (#6) should be dropped
+    assert.equal(res.events.length, 5)
+
+    assert.equal(res.events[0]?.kind, 'usage')
+    if (res.events[0]?.kind === 'usage') {
+      assert.equal(res.events[0].cachedReadTokens, 6500)
+      assert.equal(res.events[0].cachedWriteTokens, 250)
+      assert.equal(res.events[0].thoughtTokens, 480)
+      assert.equal(res.events[0].totalTokens, 11120)
+      assert.equal(res.events[0].costUsd, 0.031)
+      assert.equal(res.events[0].costCurrency, 'USD')
+    }
+
+    assert.equal(res.events[1]?.kind, 'usage')
+    if (res.events[1]?.kind === 'usage') {
+      assert.equal(res.events[1].costUsd, undefined)
+      assert.equal(res.events[1].costCurrency, 'EUR')
+    }
+
+    assert.equal(res.events[2]?.kind, 'system_notice')
+    if (res.events[2]?.kind === 'system_notice') {
+      assert.equal(res.events[2].severity, 'warning')
+      assert.equal(res.events[2].title, 'Quota Warning')
+      assert.equal(res.events[2].code, 'QUOTA_WARN')
+      assert.equal(res.events[2].actionUrl, 'https://status.example.com/quota')
+    }
+
+    assert.equal(res.events[3]?.kind, 'system_notice')
+    if (res.events[3]?.kind === 'system_notice') {
+      assert.equal(res.events[3].severity, 'error')
+      assert.equal(res.events[3].actionUrl, undefined)
+    }
+
+    assert.equal(res.events[4]?.kind, 'compaction_update')
+    if (res.events[4]?.kind === 'compaction_update') {
+      assert.equal(res.events[4].compactionId, 'cmp-1')
+      assert.equal(res.events[4].status, 'completed')
+      assert.equal(res.events[4].beforeTokens, 110000)
+      assert.equal(res.events[4].afterTokens, 22000)
+      assert.equal(res.events[4].summary, 'Compacted earlier turns')
+    }
+  })
 })

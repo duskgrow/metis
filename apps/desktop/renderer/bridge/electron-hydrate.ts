@@ -383,6 +383,10 @@ export function mergeNodeSessions(
         : prev.turnChanges;
     const nextImageLimits = s.imageLimits ?? prev.imageLimits;
     const nextPlan = s.plan !== undefined ? s.plan : prev.plan;
+    const nextActiveCompaction =
+      s.activeCompaction !== undefined
+        ? s.activeCompaction
+        : prev.activeCompaction;
     const nextConfigOptions =
       s.configOptions !== undefined ? s.configOptions : prev.configOptions;
     return {
@@ -435,6 +439,9 @@ export function mergeNodeSessions(
       ...(queuedCount !== undefined ? { queuedCount } : {}),
       ...(nextImageLimits !== undefined ? { imageLimits: nextImageLimits } : {}),
       ...(nextPlan !== undefined ? { plan: nextPlan } : {}),
+      ...(nextActiveCompaction !== undefined
+        ? { activeCompaction: nextActiveCompaction }
+        : {}),
       ...(nextConfigOptions !== undefined
         ? { configOptions: nextConfigOptions }
         : {}),

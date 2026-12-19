@@ -7,6 +7,7 @@ export interface SessionTelemetryStripProps {
   session: SessionItem;
   activeModelsCount: number;
   showModel?: boolean;
+  initialOpenSlot?: StripSlot | null;
   onCompactContext?: () => void;
   onOpenModelSettings?: () => void;
 }
@@ -21,6 +22,11 @@ function fmtTok(n?: number): string {
   return String(Math.round(n));
 }
 
+export function formatCostUsd(costUsd: number): string {
+  if (!Number.isFinite(costUsd) || costUsd < 0) return "$0.0000";
+  return costUsd < 0.01 ? `$${costUsd.toFixed(4)}` : `$${costUsd.toFixed(2)}`;
+}
+
 const fmtDurSec = (ms?: number): string =>
   ms == null || !Number.isFinite(ms) ? "—" : `${(ms / 1000).toFixed(1)}s`;
 
@@ -28,10 +34,11 @@ export function SessionTelemetryStrip({
   session,
   activeModelsCount,
   showModel = false,
+  initialOpenSlot = null,
   onCompactContext,
   onOpenModelSettings,
 }: SessionTelemetryStripProps) {
-  const [openSlot, setOpenSlot] = useState<StripSlot | null>(null);
+  const [openSlot, setOpenSlot] = useState<StripSlot | null>(initialOpenSlot);
   useRegisterOverlay(openSlot !== null);
   const stripRef = useRef<HTMLDivElement | null>(null);
 
@@ -90,8 +97,25 @@ export function SessionTelemetryStrip({
     (t.cacheReadTokens ?? 0) +
     (t.cacheWriteTokens ?? 0);
   const outputTokens = t.outputTokens ?? 0;
+  const thoughtTokens = t.thoughtTokens;
+  const hasThoughtTokens =
+    thoughtTokens != null && Number.isFinite(thoughtTokens) && thoughtTokens > 0;
+  const hasCostUsd =
+    t.costUsd != null && Number.isFinite(t.costUsd) && t.costUsd >= 0;
+  const costSummary = hasCostUsd ? formatCostUsd(t.costUsd!) : null;
   const totalTokens = totalInputTokens + outputTokens;
-  const showTps = t.tokPerSec > 0 || outputTokens > 0 || totalInputTokens > 0;
+  const showTps =
+    t.tokPerSec > 0 ||
+    outputTokens > 0 ||
+    totalInputTokens > 0 ||
+    hasThoughtTokens ||
+    hasCostUsd;
+  const tokSlotTitle = [
+    t.tokPerSec > 0 ? `生成速度 ${t.tokPerSec} TPS` : `累计 ${fmtTok(totalTokens)} tok`,
+    costSummary ? `会话费用 ${costSummary}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const showCache =
     t.cacheHitPct > 0 ||
     (t.cacheReadTokens ?? 0) > 0 ||
@@ -204,6 +228,8 @@ export function SessionTelemetryStrip({
                 <button
                   type="button"
                   className={`sts-slot mono ${openSlot === "tok" ? "open" : ""}`}
+                  data-testid="sts-slot-tok"
+                  title={tokSlotTitle}
                   onClick={() => toggle("tok")}
                   aria-expanded={openSlot === "tok"}
                   aria-label={t.tokPerSec > 0 ? "生成速度详情" : "Token 用量详情"}
@@ -216,6 +242,7 @@ export function SessionTelemetryStrip({
                   <div
                     className="sb-popover align-right"
                     role="dialog"
+                    data-testid="sts-popover-tok"
                     aria-label={t.tokPerSec > 0 ? "生成速度详情" : "Token 用量详情"}
                   >
                     <div className="sb-pop-title">
@@ -249,6 +276,28 @@ export function SessionTelemetryStrip({
                         {outputTokens > 0 ? fmtTok(outputTokens) : "—"}
                       </span>
                     </div>
+                    {hasThoughtTokens && (
+                      <div
+                        className="sb-pop-row"
+                        data-testid="sts-thought-tokens-row"
+                      >
+                        <span>思考 Token</span>
+                        <span className="sb-pop-meta mono tnum">
+                          {fmtTok(thoughtTokens)}
+                        </span>
+                      </div>
+                    )}
+                    {costSummary && (
+                      <div
+                        className="sb-pop-row"
+                        data-testid="sts-cost-usd-row"
+                      >
+                        <span>会话费用</span>
+                        <span className="sb-pop-meta mono tnum">
+                          {costSummary}
+                        </span>
+                      </div>
+                    )}
                     {hasPhaseTiming && (
                       <div className="sb-pop-row">
                         <span>模型 / 工具耗时</span>

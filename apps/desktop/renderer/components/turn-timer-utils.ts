@@ -67,7 +67,7 @@ export function resolveActiveAssistantIndex(
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i];
     if (!m || m.receipt) continue;
-    if (m.systemContext) return -1;
+    if (m.systemContext || m.compaction) return -1;
     if (m.role === "user") return -1;
     if (m.role === "assistant") {
       if (m.elapsedMs !== undefined && !m.streaming) return -1;

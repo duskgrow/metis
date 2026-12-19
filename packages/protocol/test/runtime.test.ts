@@ -7,7 +7,9 @@ import {
   HOST_PROMPT_DELIVERY_MODES,
   HOST_SESSION_CONFIG_OPTION_TYPES,
   HOST_SESSION_STATES,
+  METIS_COMPACTION_STATUSES,
   METIS_ELICITATION_ACTIONS,
+  METIS_NOTICE_SEVERITIES,
   METIS_PLAN_ENTRY_PRIORITIES,
   METIS_PLAN_ENTRY_STATUSES,
   METIS_QUESTION_MODES,
@@ -22,7 +24,9 @@ import {
   parseHostPromptDeliveryMode,
   parseHostSessionConfigOptionType,
   parseHostSessionState,
+  parseMetisCompactionStatus,
   parseMetisElicitationAction,
+  parseMetisNoticeSeverity,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
   parseMetisQuestionMode,
@@ -43,10 +47,15 @@ import {
   type HostSessionPromptRequest,
   type HostSessionQuestionReplyRequest,
   type HostSessionSummary,
+  type MetisCompactionEvent,
   type MetisMessageAttachment,
   type MetisPlanSnapshot,
   type MetisPromptAttachment,
   type MetisSessionEvent,
+  type MetisSessionUsage,
+  type MetisSystemNoticeEvent,
+  type MetisTurnTelemetry,
+  type MetisUsageEvent,
   type ProviderQuotaSnapshot,
   type SlashCommandStatePatch,
 } from '../dist/index.js'
@@ -559,6 +568,104 @@ describe('Phase 2 & 3 runtime constants, parsers, and contracts', () => {
     assert.equal(cfgReq.value, true)
     assert.equal(qReply.action, 'accept')
     assert.equal(events.length, 4)
+  })
+
+  it('validates Milestone 3 usage, turnTelemetry, notice, compaction, and event-response parity contracts', () => {
+    assert.deepEqual(METIS_NOTICE_SEVERITIES, ['info', 'warning', 'error'])
+    assert.equal(parseMetisNoticeSeverity('info'), 'info')
+    assert.equal(parseMetisNoticeSeverity('  WARNING '), 'warning')
+    assert.equal(parseMetisNoticeSeverity('Error'), 'error')
+    assert.equal(parseMetisNoticeSeverity('fatal'), undefined)
+    assert.equal(parseMetisNoticeSeverity(null), undefined)
+
+    assert.deepEqual(METIS_COMPACTION_STATUSES, ['started', 'completed', 'failed'])
+    assert.equal(parseMetisCompactionStatus('started'), 'started')
+    assert.equal(parseMetisCompactionStatus(' COMPLETED '), 'completed')
+    assert.equal(parseMetisCompactionStatus('Failed'), 'failed')
+    assert.equal(parseMetisCompactionStatus('running'), undefined)
+    assert.equal(parseMetisCompactionStatus(42), undefined)
+
+    const usageSnapshot: MetisSessionUsage = {
+      contextUsedTokens: 32000,
+      contextWindowTokens: 200000,
+      inputTokens: 12000,
+      outputTokens: 1800,
+      cachedReadTokens: 8000,
+      cachedWriteTokens: 500,
+      thoughtTokens: 900,
+      totalTokens: 14700,
+      costUsd: 0.042,
+      costCurrency: 'USD',
+    }
+    const usageEvent: MetisUsageEvent = {
+      seq: 20,
+      sessionId: 's-m3',
+      protocol: 'acp',
+      timestampMs: 1700000000020,
+      kind: 'usage',
+      ...usageSnapshot,
+    }
+    const noticeEvent: MetisSystemNoticeEvent = {
+      seq: 21,
+      sessionId: 's-m3',
+      protocol: 'acp',
+      timestampMs: 1700000000021,
+      kind: 'system_notice',
+      label: 'Rate limit',
+      detail: 'Approaching 5-hour quota threshold',
+      severity: 'warning',
+      title: 'Quota Warning',
+      code: 'QUOTA_NEAR_LIMIT',
+      actionUrl: 'https://status.example.com/quota',
+    }
+    const compactionEvent: MetisCompactionEvent = {
+      seq: 22,
+      sessionId: 's-m3',
+      protocol: 'acp',
+      timestampMs: 1700000000022,
+      kind: 'compaction_update',
+      compactionId: 'cmp-1',
+      status: 'completed',
+      beforeTokens: 95000,
+      afterTokens: 18000,
+      summary: 'Preserved architecture decisions and test status.',
+    }
+    const telemetry: MetisTurnTelemetry = {
+      tokPerSec: 64.5,
+      ttftMs: 180,
+      llmMs: 2100,
+      toolMs: 450,
+      totalMs: 2550,
+      outputTokens: 1800,
+      thinkingMs: 600,
+    }
+    const quota: ProviderQuotaSnapshot = {
+      sourceKey: 'acp:agy',
+      engineId: 'agy',
+      source: 'acp_protocol',
+      status: 'ok',
+      fetchedAt: 1700000000022,
+      pools: [],
+    }
+    const events: readonly MetisSessionEvent[] = [usageEvent, noticeEvent, compactionEvent]
+    const response: HostSessionEventsResponse = {
+      sessionId: 's-m3',
+      protocol: 'acp',
+      events,
+      lastSeq: 22,
+      hasMore: false,
+      turnTelemetry: telemetry,
+      quota,
+    }
+
+    assert.equal(response.events.length, 3)
+    assert.equal(response.turnTelemetry?.tokPerSec, 64.5)
+    assert.equal(response.turnTelemetry?.thinkingMs, 600)
+    assert.equal(response.quota?.sourceKey, 'acp:agy')
+    assert.equal(usageEvent.cachedReadTokens, 8000)
+    assert.equal(usageEvent.costUsd, 0.042)
+    assert.equal(noticeEvent.severity, 'warning')
+    assert.equal(compactionEvent.afterTokens, 18000)
   })
 })
 

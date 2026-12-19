@@ -8,6 +8,7 @@ import type {
   HostSessionConfigChoice,
   HostSessionConfigOption,
   MetisElicitationAction,
+  MetisNoticeSeverity,
   MetisPlanEntry,
   MetisPlanSnapshot,
   MetisQuestionMode,
@@ -35,9 +36,11 @@ import type {
   ThemePreference,
 } from "./types-models";
 import type {
+  ActiveCompactionState,
   ArchiveSessionResult,
   AssistantBlock as BaseAssistantBlock,
   BranchDriftInfo,
+  CompactionRecord,
   CreateWorkspaceWorktreeOptions,
   CreateWorkspaceWorktreeResult,
   DraftGitConfig,
@@ -86,6 +89,7 @@ export type {
   HostSessionConfigChoice,
   HostSessionConfigOption,
   MetisElicitationAction,
+  MetisNoticeSeverity,
   MetisPlanEntry,
   MetisPlanSnapshot,
   MetisQuestionMode,
@@ -118,10 +122,12 @@ export type {
 } from "./types-models";
 
 export type {
+  ActiveCompactionState,
   ArchiveSessionResult,
   SystemContextNote,
   AuditReceipt,
   BranchDriftInfo,
+  CompactionRecord,
   ComposerAttachment,
   ComposerAttachmentKind,
   CreateWorkspaceWorktreeOptions,
@@ -319,6 +325,7 @@ export interface SessionItem {
   permissionPreset?: PermissionMode;
   effort?: ReasoningEffort;
   plan?: MetisPlanSnapshot | null;
+  activeCompaction?: ActiveCompactionState | null;
   configOptions?: readonly HostSessionConfigOption[];
   queuedCount?: number;
   turnChanges?: TurnChangeAnnouncement[];

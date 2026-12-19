@@ -1,5 +1,7 @@
 import {
   parseHostSessionConfigOptionType,
+  parseMetisCompactionStatus,
+  parseMetisNoticeSeverity,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
   parseMetisQuestionMode,
@@ -8,6 +10,7 @@ import {
   type HostElicitationFormSchema,
   type HostSessionConfigChoice,
   type HostSessionConfigOption,
+  type HostSessionEventsResponse,
   type MetisPlanEntry,
   type MetisPlanSnapshot,
 } from "@metis/protocol/runtime";
@@ -19,7 +22,15 @@ import {
   parseSubagentTiming,
 } from "./dsh-normalizers";
 import { formatTokenCount } from "./dsh-telemetry";
-import { safeInvoke, type ElectronDesktopApi } from "./electron-ipc-types";
+import {
+  safeInvoke,
+  type ElectronDesktopApi,
+  type ElectronIpcResult,
+} from "./electron-ipc-types";
+import {
+  applyMetisSessionEventsToDesktopState,
+  resetMetisSessionEventsCursor,
+} from "./runtime-events";
 import { buildSafeImageDataUrl } from "./media-attachments";
 import {
   mergeOptimisticMediaAttachments,
@@ -828,6 +839,10 @@ function applyAcpUsageToTelemetry(
     num(rawUsage.cachedReadTokens) ?? num(rawUsage.cacheReadTokens);
   const cacheWrite =
     num(rawUsage.cachedWriteTokens) ?? num(rawUsage.cacheWriteTokens);
+  const thought =
+    num(rawUsage.thoughtTokens) ?? num(rawUsage.reasoningTokens);
+  const rawCostUsd = num(rawUsage.costUsd);
+  const rawCurrency = str(rawUsage.costCurrency)?.toUpperCase();
 
   if (used !== undefined && used >= 0) {
     const rounded = Math.round(used);
@@ -892,6 +907,38 @@ function applyAcpUsageToTelemetry(
       changed = true;
     }
   }
+  if (thought !== undefined && thought >= 0) {
+    const rounded = Math.round(thought);
+    if (telemetry.thoughtTokens !== rounded) {
+      telemetry.thoughtTokens = rounded;
+      changed = true;
+    }
+  }
+  if (rawCurrency && rawCurrency !== "USD") {
+    if (telemetry.costCurrency !== rawCurrency) {
+      telemetry.costCurrency = rawCurrency;
+      changed = true;
+    }
+    if (telemetry.costUsd !== undefined) {
+      delete telemetry.costUsd;
+      changed = true;
+    }
+  } else {
+    if (rawCurrency === "USD" && telemetry.costCurrency !== "USD") {
+      telemetry.costCurrency = "USD";
+      changed = true;
+    }
+    if (rawCostUsd !== undefined && rawCostUsd >= 0) {
+      if (telemetry.costUsd !== rawCostUsd) {
+        telemetry.costUsd = rawCostUsd;
+        changed = true;
+      }
+      if (telemetry.costCurrency && telemetry.costCurrency !== "USD") {
+        telemetry.costCurrency = "USD";
+        changed = true;
+      }
+    }
+  }
   if (
     inp !== undefined ||
     cacheRead !== undefined ||
@@ -923,6 +970,8 @@ function applyAcpTurnTelemetryToTelemetry(
   const ttft = num(rawTelemetry.ttftMs);
   const llmMs = num(rawTelemetry.llmMs);
   const toolMs = num(rawTelemetry.toolDurationMs);
+  const totalMs = num(rawTelemetry.totalMs);
+  const thinkingMs = num(rawTelemetry.thinkingMs);
   if (tps !== undefined && tps >= 0 && telemetry.tokPerSec !== tps) {
     telemetry.tokPerSec = tps;
     changed = true;
@@ -941,6 +990,22 @@ function applyAcpTurnTelemetryToTelemetry(
     telemetry.toolMs !== Math.round(toolMs)
   ) {
     telemetry.toolMs = Math.round(toolMs);
+    changed = true;
+  }
+  if (
+    totalMs !== undefined &&
+    totalMs >= 0 &&
+    telemetry.totalMs !== Math.round(totalMs)
+  ) {
+    telemetry.totalMs = Math.round(totalMs);
+    changed = true;
+  }
+  if (
+    thinkingMs !== undefined &&
+    thinkingMs >= 0 &&
+    telemetry.thinkingMs !== Math.round(thinkingMs)
+  ) {
+    telemetry.thinkingMs = Math.round(thinkingMs);
     changed = true;
   }
   if (isRec(rawTelemetry.usage)) {
@@ -1147,7 +1212,8 @@ function settleStreamingAssistants(
 ): boolean {
   let changed = false;
   for (const m of list) {
-    if (m.role !== "assistant" || m.receipt || m.systemContext) continue;
+    if (m.role !== "assistant" || m.receipt || m.systemContext || m.compaction)
+      continue;
     if (!m.streaming) continue;
     m.streaming = false;
     changed = true;
@@ -1411,6 +1477,54 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     string,
     ReadonlyArray<{ readonly optionId: string; readonly kind?: string }>
   >();
+  const runtimeEventsUnsupportedNodes = new Set<string>();
+
+  /**
+   * Gradual Unified Event Stream Convergence rule:
+   * - Prefer unified `runtime:sessionEvents` (`GET /api/metis/sessions/events`)
+   *   for standard ACP sessions (e.g. claude, codex, gemini, opencode, custom)
+   *   so Desktop consumes `MetisSessionEvent` (`compaction_update`, structured
+   *   `system_notice`, rich `usage`, `turnTelemetry`, and `quota`).
+   * - Keep legacy `acp:sessionEvents` (`GET /api/metis/acp/sessions/events`) for:
+   *   1. Nodes whose server returned 404/NOT_FOUND/UNSUPPORTED on the unified
+   *      route (automatic per-node fallback for older remote `agent-server`s).
+   *   2. Sessions requiring legacy subagent sidecar metadata not carried by
+   *      `HostSessionEventsResponse` (`subagent` events, `subagentChildren`,
+   *      `subagentTiming`, `subagentLabel`, `subagentName`), specifically `agy`
+   *      sessions, subagent child sessions, or sessions with known subagent
+   *      children — guaranteeing ZERO regression on `agy` subagents.
+   */
+  const shouldUseUnifiedRuntimeEvents = (
+    nodeId: string,
+    sessionId: string,
+    session: SessionItem | undefined,
+  ): boolean => {
+    if (!api.runtime?.sessionEvents) return false;
+    if (runtimeEventsUnsupportedNodes.has(nodeId)) return false;
+    if (session?.origin === "subagent") return false;
+    if (session?.parentSessionId) return false;
+    if (session?.subagentChildren && session.subagentChildren.length > 0) {
+      return false;
+    }
+    if (sessionId.includes("-sub-")) return false;
+    const driverId = extractAcpDriverId(sessionId, session?.provider).toLowerCase();
+    if (driverId === "agy") return false;
+    return true;
+  };
+
+  const isRuntimeEventsRouteNotFound = (
+    res: ElectronIpcResult | undefined,
+  ): boolean => {
+    if (!res || res.ok) return false;
+    if (res.code === "SESSION_NOT_FOUND") return false;
+    if (res.code === "NOT_FOUND" || res.code === "UNSUPPORTED") return true;
+    const err = typeof res.error === "string" ? res.error : "";
+    return (
+      /\b404\b/.test(err) ||
+      /\bnot found\b/i.test(err) ||
+      /\bunsupported\b/i.test(err)
+    );
+  };
 
   const syncAcpAvailableCommands = (
     nodeId: string,
@@ -1921,6 +2035,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
             m.role === "assistant" &&
             !m.receipt &&
             !m.systemContext &&
+            !m.compaction &&
             Boolean(m.streaming),
         );
         const wasRunning =
@@ -2097,6 +2212,151 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       state.lastError =
         str(ev.reason) ??
         "当前账号暂无该外部引擎使用资格，请在「设置 → 模型 → 外部智能体引擎」查看详情。";
+      return true;
+    }
+    if (kind === "notice" || kind === "system_notice") {
+      const list = state.messagesBySession[sessionId] ?? [];
+      state.messagesBySession[sessionId] = list;
+      const stableId =
+        seq !== undefined
+          ? `acp-notice-${sessionId}-${seq}`
+          : `acp-notice-${sessionId}-${list.length}`;
+      if (list.some((m) => m.id === stableId)) return false;
+      const severity =
+        parseMetisNoticeSeverity(ev.severity) ??
+        parseMetisNoticeSeverity(ev.form) ??
+        (kind === "notice" ? "info" : undefined);
+      const title = str(ev.title);
+      const code = str(ev.code);
+      const detail =
+        (typeof ev.message === "string" && ev.message.trim()
+          ? ev.message.trim()
+          : undefined) ??
+        (typeof ev.detail === "string" && ev.detail.trim()
+          ? ev.detail.trim()
+          : undefined) ??
+        title ??
+        "";
+      const label = str(ev.label) ?? title ?? code ?? severity ?? "系统通知";
+      const form = str(ev.form);
+      const checkedUrl =
+        typeof ev.actionUrl === "string" && ev.actionUrl.trim().length > 0
+          ? sanitizeExternalElicitationUrl(ev.actionUrl)
+          : undefined;
+      const safeActionUrl =
+        checkedUrl?.safe && checkedUrl.url ? checkedUrl.url : undefined;
+      const ts = eventTs ?? now();
+      list.push({
+        id: stableId,
+        seq: nextSeqFor(list),
+        role: "user",
+        content: detail,
+        systemContext: {
+          label,
+          detail,
+          ...(form ? { form } : {}),
+          ...(severity ? { severity } : {}),
+          ...(title ? { title } : {}),
+          ...(code ? { code } : {}),
+          ...(safeActionUrl ? { actionUrl: safeActionUrl } : {}),
+        },
+        timestamp: formatClockTime(ts),
+        createdAt: ts,
+      });
+      return true;
+    }
+    if (kind === "compaction_update") {
+      const status = parseMetisCompactionStatus(ev.status);
+      if (!status) return false;
+      const ts = eventTs ?? now();
+      const compactionId = str(ev.compactionId);
+      const beforeTokens =
+        num(ev.beforeTokens) !== undefined && num(ev.beforeTokens)! >= 0
+          ? Math.round(num(ev.beforeTokens)!)
+          : undefined;
+      const afterTokens =
+        num(ev.afterTokens) !== undefined && num(ev.afterTokens)! >= 0
+          ? Math.round(num(ev.afterTokens)!)
+          : undefined;
+
+      if (status === "started") {
+        if (!session) return false;
+        const nextActive = {
+          ...(compactionId ? { compactionId } : {}),
+          ...(beforeTokens !== undefined ? { beforeTokens } : {}),
+          startedAtMs: ts,
+        };
+        if (
+          JSON.stringify(session.activeCompaction ?? null) ===
+          JSON.stringify(nextActive)
+        ) {
+          return false;
+        }
+        session.activeCompaction = nextActive;
+        return true;
+      }
+
+      let updated = false;
+      if (session && session.activeCompaction != null) {
+        session.activeCompaction = null;
+        updated = true;
+      }
+      const list = state.messagesBySession[sessionId] ?? [];
+      state.messagesBySession[sessionId] = list;
+
+      if (status === "completed") {
+        const stableId = compactionId
+          ? `compact-${sessionId}-${compactionId}`
+          : `compact-${sessionId}-${seq ?? list.length}`;
+        const alreadyExists = list.some(
+          (m) =>
+            m.id === stableId ||
+            Boolean(compactionId && m.compaction?.compactionId === compactionId),
+        );
+        if (alreadyExists) return updated;
+        const summary =
+          typeof ev.summary === "string" && ev.summary.trim().length > 0
+            ? ev.summary.trim()
+            : undefined;
+        list.push({
+          id: stableId,
+          seq: nextSeqFor(list),
+          role: "user",
+          content: summary ?? "",
+          compaction: {
+            ...(compactionId ? { compactionId } : {}),
+            ...(beforeTokens !== undefined ? { beforeTokens } : {}),
+            ...(afterTokens !== undefined ? { afterTokens } : {}),
+            ...(summary ? { summary } : {}),
+          },
+          timestamp: formatClockTime(ts),
+          createdAt: ts,
+        });
+        return true;
+      }
+
+      const stableId = compactionId
+        ? `compact-err-${sessionId}-${compactionId}`
+        : `compact-err-${sessionId}-${seq ?? list.length}`;
+      if (list.some((m) => m.id === stableId)) return updated;
+      const detail =
+        str(ev.errorMessage) ?? "上下文压缩未完成，可稍后重试 /compact。";
+      list.push({
+        id: stableId,
+        seq: nextSeqFor(list),
+        role: "user",
+        content: detail,
+        systemContext: {
+          label: "上下文压缩失败",
+          title: "上下文压缩失败",
+          detail,
+          severity: "warning",
+          code: "COMPACTION_FAILED",
+          retryCommand: "/compact",
+        },
+        timestamp: formatClockTime(ts),
+        createdAt: ts,
+      });
       return true;
     }
     return false;
@@ -2350,12 +2610,236 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     return restored;
   };
 
+  const pollOnceUnified = async (
+    nodeId: string,
+    sessionId: string,
+    gen: number,
+    sinceSeq: number,
+    wasBusyBeforePoll: boolean,
+    forceFullReplay: boolean,
+  ): Promise<"handled" | "fallback"> => {
+    if (!api.runtime?.sessionEvents) return "fallback";
+    const res = await safeInvoke(() =>
+      api.runtime?.sessionEvents({ nodeId, sessionId, sinceSeq }),
+    );
+    if ((pollGeneration.get(sessionId) ?? 0) !== gen) return "handled";
+    if (isRuntimeEventsRouteNotFound(res)) {
+      runtimeEventsUnsupportedNodes.add(nodeId);
+      return "fallback";
+    }
+    if (!res?.ok || !res.data) return "handled";
+
+    const data: HostSessionEventsResponse = res.data;
+    const rawLastSeq =
+      typeof data.lastSeq === "number" && Number.isFinite(data.lastSeq)
+        ? data.lastSeq
+        : undefined;
+    const serverTruncated = data.truncated === true;
+    const cursorRegressed =
+      !forceFullReplay &&
+      sinceSeq > 0 &&
+      rawLastSeq !== undefined &&
+      rawLastSeq < sinceSeq;
+
+    if (cursorRegressed && !serverTruncated) {
+      lastSeqBySession.set(sessionId, 0);
+      resetMetisSessionEventsCursor(state, sessionId);
+      await pollOnceInternal(nodeId, sessionId, true);
+      return "handled";
+    }
+
+    let changed = false;
+    const existingList = state.messagesBySession[sessionId];
+    const hasOnlyOptimisticBeforeInitialHydrate =
+      sinceSeq === 0 &&
+      !hydratedSessions.has(sessionId) &&
+      Boolean(
+        existingList &&
+          existingList.length > 0 &&
+          existingList.every((m) => m.role === "user" && m.id.startsWith("u-")),
+      );
+    const needsCleanRebuild =
+      serverTruncated ||
+      forceFullReplay ||
+      hasOnlyOptimisticBeforeInitialHydrate;
+    const isHistoricalReplay =
+      (sinceSeq === 0 && !wasBusyBeforePoll) || needsCleanRebuild;
+
+    let deferredOptimistic: MessageItem[] = [];
+    if (needsCleanRebuild && data.events.length > 0) {
+      deferredOptimistic = extractTrailingOptimisticUsers(existingList);
+      lastSeqBySession.set(sessionId, 0);
+      resetMetisSessionEventsCursor(state, sessionId);
+      turnStartTsBySession.delete(sessionId);
+      lastEventTsBySession.delete(sessionId);
+      state.messagesBySession[sessionId] = [];
+      const rebuildSess = state.sessions.find((s) => s.id === sessionId);
+      if (rebuildSess && rebuildSess.activeCompaction != null) {
+        rebuildSess.activeCompaction = null;
+      }
+      const existingApproval = state.pendingApprovalsBySession[sessionId];
+      if (existingApproval) {
+        permOptionsByRequest.delete(existingApproval.id);
+        delete state.pendingApprovalsBySession[sessionId];
+      }
+      changed = true;
+    }
+
+    const prevCmds = state.commandsBySessionKey?.[sessionId];
+    const prevCmdSig = prevCmds ? slashCommandsSignature(prevCmds) : null;
+    const prevApprovalId = state.pendingApprovalsBySession[sessionId]?.id;
+
+    let modifiedFileInBatch = false;
+    let settledTurnStopReason: string | undefined;
+    let lastEventTs: number | undefined;
+    let sawFreshCompactionStarted = false;
+
+    for (const ev of data.events) {
+      if (ev.timestampMs > 0) {
+        lastEventTs = ev.timestampMs;
+        lastEventTsBySession.set(sessionId, ev.timestampMs);
+      }
+      if (ev.kind === "permission_request" && ev.options && ev.options.length > 0) {
+        permOptionsByRequest.set(
+          ev.requestId,
+          ev.options
+            .map((o) => ({ optionId: o.optionId, kind: o.kind }))
+            .filter((o) => o.optionId.length > 0),
+        );
+      } else if (ev.kind === "permission_resolved") {
+        permOptionsByRequest.delete(ev.requestId);
+      } else if (
+        !isHistoricalReplay &&
+        ev.kind === "tool_call" &&
+        ev.status === "done" &&
+        ACP_FILE_MODIFYING_TOOL_NAME_RE.test(ev.name)
+      ) {
+        modifiedFileInBatch = true;
+      } else if (ev.kind === "turn_complete") {
+        settledTurnStopReason = ev.stopReason ?? "";
+        sawFreshCompactionStarted = false;
+      } else if (ev.kind === "compaction_update") {
+        sawFreshCompactionStarted = ev.status === "started";
+      }
+    }
+
+    const applyRes = applyMetisSessionEventsToDesktopState(state, nodeId, data);
+    if (applyRes.changed) changed = true;
+    if (
+      prevApprovalId &&
+      state.pendingApprovalsBySession[sessionId]?.id !== prevApprovalId
+    ) {
+      permOptionsByRequest.delete(prevApprovalId);
+    }
+
+    const nextSeq = Math.max(
+      needsCleanRebuild ? 0 : sinceSeq,
+      applyRes.lastSeq,
+    );
+    lastSeqBySession.set(sessionId, nextSeq);
+
+    if (deferredOptimistic.length > 0) {
+      if (restoreUnmatchedOptimisticUsers(sessionId, deferredOptimistic)) {
+        changed = true;
+      }
+    }
+
+    const nextCmds = state.commandsBySessionKey?.[sessionId];
+    const nextCmdSig = nextCmds ? slashCommandsSignature(nextCmds) : null;
+    if (nextCmdSig !== null && nextCmdSig !== prevCmdSig) {
+      onCommandsChanged?.(nodeId, sessionId);
+    }
+
+    const sess = state.sessions.find((s) => s.id === sessionId);
+    if (
+      sess &&
+      sess.configOptions &&
+      sess.configOptions.length > 0 &&
+      sess.provider &&
+      backfillNodeModelsFromConfigOptions(nodeId, sess.provider, sess.configOptions)
+    ) {
+      changed = true;
+    }
+
+    if (modifiedFileInBatch && sess) {
+      bumpDiffRevision(state, sess.hostId || nodeId, sess.cwd);
+    }
+
+    const isArchivedNow = Boolean(sess?.archived || data.state === "archived");
+    const isNowIdle = Boolean(
+      !isArchivedNow &&
+        (sess?.status === "idle" ||
+          data.state === "idle" ||
+          data.state === "error"),
+    );
+    if (
+      sess &&
+      sess.activeCompaction != null &&
+      (isArchivedNow ||
+        data.state === "error" ||
+        (wasBusyBeforePoll && isNowIdle && !sawFreshCompactionStarted))
+    ) {
+      sess.activeCompaction = null;
+      changed = true;
+    }
+    if (
+      !isHistoricalReplay &&
+      wasBusyBeforePoll &&
+      (settledTurnStopReason !== undefined || isNowIdle) &&
+      sess &&
+      !isArchivedNow
+    ) {
+      bumpDiffRevision(state, sess.hostId || nodeId, sess.cwd);
+      if (
+        sessionId !== state.activeSessionId &&
+        !isCancelledStopReason(settledTurnStopReason)
+      ) {
+        sess.unread = true;
+        const ts = lastEventTs ?? lastEventTsBySession.get(sessionId) ?? now();
+        (sess as { updatedAtMs?: number }).updatedAtMs = ts;
+        sess.updatedLabel = formatRelativeTime(ts, ts);
+        changed = true;
+      }
+      if (sess.hostId && sess.cwd) {
+        onGitRefresh?.(sess.hostId, sess.cwd, sessionId);
+      }
+    }
+
+    hydratedSessions.add(sessionId);
+
+    const activeChildren =
+      !isArchivedNow && hasActiveSubagentChildren(sessionId);
+    const selfActive =
+      !isArchivedNow &&
+      (sess
+        ? sess.status === "running" ||
+          sess.status === "approval" ||
+          sess.status === "question"
+        : data.state === "running" ||
+          data.state === "approval" ||
+          data.state === "question");
+
+    if (isArchivedNow) {
+      if (timers.has(sessionId)) stopPolling(sessionId);
+    } else if (selfActive) {
+      if (timers.has(sessionId)) {
+        scheduleTimer(nodeId, sessionId, activePollMs);
+      }
+    } else if (activeChildren) {
+      scheduleTimer(nodeId, sessionId, childWaitPollMs);
+    } else if (timers.has(sessionId)) {
+      stopPolling(sessionId);
+    }
+
+    if (changed) emit();
+    return "handled";
+  };
+
   const pollOnceInternal = async (
     nodeId: string,
     sessionId: string,
     forceFullReplay = false,
   ): Promise<void> => {
-    if (!api.acp?.sessionEvents) return;
     const gen = pollGeneration.get(sessionId) ?? 0;
     const sinceSeq = forceFullReplay ? 0 : (lastSeqBySession.get(sessionId) ?? 0);
     const preSess = state.sessions.find((s) => s.id === sessionId);
@@ -2366,6 +2850,18 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           preSess.status === "approval" ||
           preSess.status === "question"),
     );
+    if (shouldUseUnifiedRuntimeEvents(nodeId, sessionId, preSess)) {
+      const outcome = await pollOnceUnified(
+        nodeId,
+        sessionId,
+        gen,
+        sinceSeq,
+        wasBusyBeforePoll,
+        forceFullReplay,
+      );
+      if (outcome === "handled") return;
+    }
+    if (!api.acp?.sessionEvents) return;
     const res = await safeInvoke(() =>
       api.acp?.sessionEvents({ nodeId, sessionId, sinceSeq }),
     );
@@ -2414,10 +2910,27 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       turnStartTsBySession.delete(sessionId);
       lastEventTsBySession.delete(sessionId);
       state.messagesBySession[sessionId] = [];
+      const rebuildSess = state.sessions.find((s) => s.id === sessionId);
+      if (rebuildSess && rebuildSess.activeCompaction != null) {
+        rebuildSess.activeCompaction = null;
+      }
       changed = true;
     }
     let markedLiveSettledThisPoll = false;
+    let sawFreshCompactionStarted = false;
     for (const env of events) {
+      if (isRec(env) && isRec(env.event)) {
+        const evKind = str(env.event.kind);
+        if (evKind === "compaction_update") {
+          sawFreshCompactionStarted =
+            parseMetisCompactionStatus(env.event.status) === "started";
+        } else if (evKind === "state_update") {
+          const st = str(env.event.state);
+          if (st === "idle" || st === "closed" || st === "error") {
+            sawFreshCompactionStarted = false;
+          }
+        }
+      }
       if (
         isRec(env) &&
         applyEventEnvelope(nodeId, sessionId, env, {
@@ -2583,6 +3096,17 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
 
       if (isSettledState) {
         turnStartTsBySession.delete(sessionId);
+        if (
+          sess &&
+          sess.activeCompaction != null &&
+          (isArchived ||
+            rawSessState === "error" ||
+            rawSessState === "closed" ||
+            (wasBusyBeforePoll && !sawFreshCompactionStarted))
+        ) {
+          sess.activeCompaction = null;
+          changed = true;
+        }
         const fallbackEndTs =
           lastEventTsBySession.get(sessionId) ?? num(rawSess.lastActivityMs);
         if (settleStreamingAssistants(list, fallbackEndTs)) {
@@ -2591,7 +3115,13 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         let finalAssistant: MessageItem | undefined;
         for (let i = list.length - 1; i >= 0; i -= 1) {
           const m = list[i];
-          if (m && m.role === "assistant" && !m.receipt && !m.systemContext) {
+          if (
+            m &&
+            m.role === "assistant" &&
+            !m.receipt &&
+            !m.systemContext &&
+            !m.compaction
+          ) {
             finalAssistant = m;
             break;
           }
@@ -2630,7 +3160,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           for (let i = list.length - 1; i >= 0; i -= 1) {
             const m = list[i];
             if (!m || m.receipt) continue;
-            if (m.role === "user" || m.systemContext) break;
+            if (m.role === "user" || m.systemContext || m.compaction) break;
             if (m.role === "assistant") {
               if (
                 (m.streaming || m.elapsedMs === undefined) &&
@@ -2864,6 +3394,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       lastEventTsBySession.clear();
       toolStartedAt.clear();
       permOptionsByRequest.clear();
+      runtimeEventsUnsupportedNodes.clear();
     },
   };
 }

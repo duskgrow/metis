@@ -13,13 +13,16 @@ import {
 import { readFile, readdir, rmdir, stat, unlink } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
 import {
+  parseMetisCompactionStatus,
   parseMetisElicitationAction,
+  parseMetisNoticeSeverity,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
   sanitizeExternalElicitationUrl,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
   type MetisElicitationAction,
+  type MetisNoticeSeverity,
   type MetisPlanEntry,
   type MetisPlanSnapshot,
   type ProviderQuotaSnapshot,
@@ -304,6 +307,10 @@ export interface AcpSystemNoticeSessionEvent {
   readonly label: string
   readonly detail: string
   readonly form?: string
+  readonly severity?: MetisNoticeSeverity
+  readonly title?: string
+  readonly code?: string
+  readonly actionUrl?: string
 }
 
 export type AcpSessionEvent =
@@ -516,6 +523,7 @@ interface TrackedSession {
   activePrompts: number
   readonly pendingPermissions: Map<string, PendingPermissionEntry>
   readonly pendingElicitations: Map<string, PendingElicitationEntry>
+  readonly compactionSummaryBuffers: Map<string, string>
 }
 
 interface AgyChildHydrationState {
@@ -545,6 +553,19 @@ const AGY_PARENT_SYNC_ACTIVE_THROTTLE_MS = 750
 const AGY_PARENT_SYNC_IDLE_THROTTLE_MS = 2_000
 const AGY_LIST_RECENT_WINDOW_MS = 10 * 60 * 1000
 const AGY_CHILD_HYDRATE_THROTTLE_MS = 500
+const MAX_NOTICE_TITLE_CHARS = 240
+const MAX_NOTICE_CODE_CHARS = 120
+const MAX_NOTICE_MESSAGE_CHARS = 2_000
+const MAX_COMPACTION_SUMMARY_BYTES = 16 * 1024
+const MAX_COMPACTION_BUFFER_ENTRIES = 16
+const ACTIVE_COMPACTION_BUFFER_KEY = '__active__'
+
+// eslint-disable-next-line no-control-regex -- intentionally stripping terminal escape sequences and control characters
+const NOTICE_ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g
+// eslint-disable-next-line no-control-regex -- intentionally stripping control characters
+const SINGLE_LINE_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g
+// eslint-disable-next-line no-control-regex -- intentionally stripping non-whitespace control characters
+const MULTILINE_CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
 
 const QUOTA_OR_AUTH_ERROR_PATTERN =
   /quota|rate[\s_-]*limit|resource[\s_-]*exhausted|too\s+many\s+requests|\b429\b|limit\s+(?:exceeded|reached)|exhausted|auth(?:entication|orization)?[\s_-]*(?:required|failed|expired)|unauthenticated|unauthorized|not\s+logged\s+in|please\s+sign\s+in|\b401\b|token\s+expired/i
@@ -664,14 +685,167 @@ function mergeToolCallSnapshots(
   }
 }
 
-function mergeUsageSnapshots(
-  prev: AcpUsageSnapshot,
-  next: AcpUsageSnapshot,
-): AcpUsageSnapshot {
-  return {
-    ...prev,
-    ...next,
+function sanitizeSingleLineText(raw: string | undefined, maxChars: number): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const cleaned = raw
+    .replace(NOTICE_ANSI_ESCAPE_RE, '')
+    .replace(SINGLE_LINE_CONTROL_CHAR_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return undefined
+  if (cleaned.length <= maxChars) return cleaned
+  return `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`
+}
+
+function sanitizeMultilineText(raw: string | undefined, maxChars: number): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const cleaned = raw
+    .replace(NOTICE_ANSI_ESCAPE_RE, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(MULTILINE_CONTROL_CHAR_RE, '')
+    .trim()
+  if (!cleaned) return undefined
+  if (cleaned.length <= maxChars) return cleaned
+  return `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`
+}
+
+function truncateToUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) return ''
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  let bytes = 0
+  let endIdx = 0
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, 'utf8')
+    if (bytes + chBytes > maxBytes) break
+    bytes += chBytes
+    endIdx += ch.length
   }
+  return text.slice(0, endIdx)
+}
+
+function sanitizeCompactionSummaryText(raw: string | undefined): string {
+  if (typeof raw !== 'string' || raw.length === 0) return ''
+  const cleaned = raw
+    .replace(NOTICE_ANSI_ESCAPE_RE, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(MULTILINE_CONTROL_CHAR_RE, '')
+  return truncateToUtf8Bytes(cleaned, MAX_COMPACTION_SUMMARY_BYTES)
+}
+
+function appendCompactionSummaryChunk(
+  buffers: Map<string, string>,
+  key: string,
+  rawChunk: string,
+): void {
+  const chunk = rawChunk
+    .replace(NOTICE_ANSI_ESCAPE_RE, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(MULTILINE_CONTROL_CHAR_RE, '')
+  if (chunk.length === 0) return
+  if (!buffers.has(key) && buffers.size >= MAX_COMPACTION_BUFFER_ENTRIES) {
+    const oldestKey = buffers.keys().next().value
+    if (oldestKey !== undefined) {
+      buffers.delete(oldestKey)
+    }
+  }
+  const existing = buffers.get(key) ?? ''
+  const existingBytes = Buffer.byteLength(existing, 'utf8')
+  if (existingBytes >= MAX_COMPACTION_SUMMARY_BYTES) return
+  const remainingBytes = MAX_COMPACTION_SUMMARY_BYTES - existingBytes
+  const piece = truncateToUtf8Bytes(chunk, remainingBytes)
+  if (piece.length > 0) {
+    buffers.set(key, `${existing}${piece}`)
+  }
+}
+
+function combineCompactionSummaries(
+  buffered: string | undefined,
+  explicit: string | undefined,
+): string | undefined {
+  const cleanBuffered = sanitizeCompactionSummaryText(buffered).trim()
+  const cleanExplicit = sanitizeCompactionSummaryText(explicit).trim()
+  if (!cleanBuffered && !cleanExplicit) return undefined
+  if (!cleanBuffered) return cleanExplicit
+  if (!cleanExplicit) return cleanBuffered
+  if (cleanExplicit === cleanBuffered || cleanExplicit.includes(cleanBuffered)) {
+    return cleanExplicit
+  }
+  if (cleanBuffered.includes(cleanExplicit)) {
+    return cleanBuffered
+  }
+  return truncateToUtf8Bytes(`${cleanBuffered}\n${cleanExplicit}`, MAX_COMPACTION_SUMMARY_BYTES)
+}
+
+function mergeUsageSnapshots(
+  prev: AcpUsageSnapshot | undefined,
+  next: AcpUsageSnapshot | undefined,
+): AcpUsageSnapshot {
+  const merged: Record<string, unknown> = {}
+  const applyDefined = (src: AcpUsageSnapshot | undefined): void => {
+    if (!src) return
+    if (typeof src.contextUsedTokens === 'number' && Number.isFinite(src.contextUsedTokens)) {
+      merged.contextUsedTokens = src.contextUsedTokens
+    }
+    if (typeof src.contextWindowTokens === 'number' && Number.isFinite(src.contextWindowTokens)) {
+      merged.contextWindowTokens = src.contextWindowTokens
+    }
+    if (typeof src.inputTokens === 'number' && Number.isFinite(src.inputTokens)) {
+      merged.inputTokens = src.inputTokens
+    }
+    if (typeof src.outputTokens === 'number' && Number.isFinite(src.outputTokens)) {
+      merged.outputTokens = src.outputTokens
+    }
+    if (typeof src.cachedReadTokens === 'number' && Number.isFinite(src.cachedReadTokens)) {
+      merged.cachedReadTokens = src.cachedReadTokens
+    }
+    if (typeof src.cachedWriteTokens === 'number' && Number.isFinite(src.cachedWriteTokens)) {
+      merged.cachedWriteTokens = src.cachedWriteTokens
+    }
+    if (typeof src.thoughtTokens === 'number' && Number.isFinite(src.thoughtTokens)) {
+      merged.thoughtTokens = src.thoughtTokens
+    }
+    if (typeof src.totalTokens === 'number' && Number.isFinite(src.totalTokens)) {
+      merged.totalTokens = src.totalTokens
+    }
+    if (typeof src.model === 'string' && src.model.trim().length > 0) {
+      merged.model = src.model.trim()
+    }
+    if (typeof src.costUsd === 'number' && Number.isFinite(src.costUsd)) {
+      merged.costUsd = src.costUsd
+    }
+    if (typeof src.costCurrency === 'string') {
+      const normalizedCurrency = src.costCurrency.trim().toUpperCase()
+      if (normalizedCurrency.length > 0) {
+        merged.costCurrency = normalizedCurrency
+      } else {
+        delete merged.costCurrency
+      }
+    }
+  }
+
+  applyDefined(prev)
+  applyDefined(next)
+
+  const nextCurrency =
+    typeof next?.costCurrency === 'string' && next.costCurrency.trim().length > 0
+      ? next.costCurrency.trim().toUpperCase()
+      : undefined
+  const nextHasUsd = typeof next?.costUsd === 'number' && Number.isFinite(next.costUsd)
+
+  if (nextCurrency !== undefined && nextCurrency !== 'USD') {
+    delete merged.costUsd
+  } else if (
+    nextCurrency === undefined &&
+    nextHasUsd &&
+    typeof merged.costCurrency === 'string' &&
+    merged.costCurrency !== 'USD'
+  ) {
+    delete merged.costCurrency
+  } else if (typeof merged.costCurrency === 'string' && merged.costCurrency !== 'USD') {
+    delete merged.costUsd
+  }
+
+  return merged as AcpUsageSnapshot
 }
 
 /**
@@ -2607,6 +2781,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       activePrompts: 0,
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),
+      compactionSummaryBuffers: new Map(),
     }
     this.trackedSessions.set(sessionKey, tracked)
     await this.ensureEnginePermissionBaseline(tracked)
@@ -2798,7 +2973,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       promptStopReason = res.stopReason
       tracked.lastTelemetry = res.telemetry
       if (res.telemetry.usage) {
-        tracked.usage = { ...tracked.usage, ...res.telemetry.usage }
+        tracked.usage = mergeUsageSnapshots(tracked.usage, res.telemetry.usage)
       }
       tracked.lastActivityMs = this.now()
       if (res.ineligible) {
@@ -3281,6 +3456,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       const item = this.trackedSessions.get(id)
       if (item) {
         this.cancelPendingInteractions(item, { emitEvents: false })
+        item.compactionSummaryBuffers.clear()
         item.state = 'idle'
         item.activePrompts = 0
       }
@@ -3332,6 +3508,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.dirtySessions.clear()
     for (const tracked of this.trackedSessions.values()) {
       this.cancelPendingInteractions(tracked, { emitEvents: false })
+      tracked.compactionSummaryBuffers.clear()
     }
     this.trackedSessions.clear()
     this.agyParentLastSyncAt.clear()
@@ -3634,6 +3811,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         activePrompts: 0,
         pendingPermissions: new Map(),
         pendingElicitations: new Map(),
+        compactionSummaryBuffers: new Map(),
       }
       child.subagentTiming = updateSubagentTiming(undefined, nextState, ts, {
         stopReason: event.stopReason,
@@ -3856,6 +4034,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             activePrompts: 0,
             pendingPermissions: new Map(),
             pendingElicitations: new Map(),
+            compactionSummaryBuffers: new Map(),
           }
           if (currentParent.archived && child.state === 'running') {
             child.state = 'idle'
@@ -4288,7 +4467,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         tracked.availableCommands = event.commands
         break
       case 'usage': {
-        let nextUsage: AcpUsageSnapshot = { ...tracked.usage, ...event.usage }
+        let nextUsage = mergeUsageSnapshots(tracked.usage, event.usage)
         if (
           nextUsage.contextWindowTokens === undefined &&
           tracked.origin === 'subagent' &&
@@ -4337,7 +4516,122 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             usage: nextUsage,
           }
         }
-        break
+        this.appendTrackedEvent(
+          tracked,
+          {
+            kind: 'usage',
+            sessionId: tracked.sessionId,
+            usage: nextUsage,
+          },
+          ts,
+        )
+        this.scheduleSessionFlush(sessionKey)
+        return
+      }
+      case 'notice': {
+        const severity = parseMetisNoticeSeverity(event.severity) ?? 'info'
+        const title = sanitizeSingleLineText(event.title, MAX_NOTICE_TITLE_CHARS)
+        const code = sanitizeSingleLineText(event.code, MAX_NOTICE_CODE_CHARS)
+        const rawMessage =
+          severity === 'error'
+            ? (sanitizeQuotaErrorMessage(event.message) ??
+              sanitizeMultilineText(event.message, MAX_NOTICE_MESSAGE_CHARS))
+            : sanitizeMultilineText(event.message, MAX_NOTICE_MESSAGE_CHARS)
+        const message = rawMessage ?? title ?? ''
+        let safeActionUrl: string | undefined
+        if (typeof event.actionUrl === 'string' && event.actionUrl.trim().length > 0) {
+          const check = sanitizeExternalElicitationUrl(event.actionUrl)
+          if (check.safe && check.url) {
+            safeActionUrl = check.url
+          }
+        }
+        this.appendTrackedEvent(
+          tracked,
+          {
+            kind: 'notice',
+            sessionId: tracked.sessionId,
+            severity,
+            ...(title ? { title } : {}),
+            message,
+            ...(code ? { code } : {}),
+            ...(safeActionUrl ? { actionUrl: safeActionUrl } : {}),
+          },
+          ts,
+        )
+        if (severity === 'error') {
+          this.flushSessionNow(tracked)
+        } else {
+          this.scheduleSessionFlush(sessionKey)
+        }
+        return
+      }
+      case 'compaction_summary_chunk': {
+        const bufferKey = optStr(event.compactionId) ?? ACTIVE_COMPACTION_BUFFER_KEY
+        if (typeof event.text === 'string' && event.text.length > 0) {
+          appendCompactionSummaryChunk(tracked.compactionSummaryBuffers, bufferKey, event.text)
+        }
+        return
+      }
+      case 'compaction_update': {
+        const compactionId = optStr(event.compactionId)
+        const bufferKey = compactionId ?? ACTIVE_COMPACTION_BUFFER_KEY
+        const status = parseMetisCompactionStatus(event.status) ?? 'started'
+        let resolvedSummary: string | undefined
+        let sanitizedErrorMessage: string | undefined
+
+        if (status === 'started') {
+          tracked.compactionSummaryBuffers.delete(bufferKey)
+        } else if (status === 'completed') {
+          let buffered = tracked.compactionSummaryBuffers.get(bufferKey)
+          tracked.compactionSummaryBuffers.delete(bufferKey)
+          if (
+            buffered === undefined &&
+            compactionId !== undefined &&
+            tracked.compactionSummaryBuffers.has(ACTIVE_COMPACTION_BUFFER_KEY)
+          ) {
+            buffered = tracked.compactionSummaryBuffers.get(ACTIVE_COMPACTION_BUFFER_KEY)
+            tracked.compactionSummaryBuffers.delete(ACTIVE_COMPACTION_BUFFER_KEY)
+          }
+          resolvedSummary = combineCompactionSummaries(buffered, event.summary)
+          flushImmediately = true
+        } else if (status === 'failed') {
+          tracked.compactionSummaryBuffers.delete(bufferKey)
+          if (
+            compactionId !== undefined &&
+            tracked.compactionSummaryBuffers.has(ACTIVE_COMPACTION_BUFFER_KEY)
+          ) {
+            tracked.compactionSummaryBuffers.delete(ACTIVE_COMPACTION_BUFFER_KEY)
+          }
+          sanitizedErrorMessage =
+            sanitizeQuotaErrorMessage(event.errorMessage) ??
+            sanitizeSingleLineText(event.errorMessage, MAX_NOTICE_MESSAGE_CHARS)
+          flushImmediately = true
+        }
+
+        this.appendTrackedEvent(
+          tracked,
+          {
+            kind: 'compaction_update',
+            sessionId: tracked.sessionId,
+            ...(compactionId ? { compactionId } : {}),
+            status,
+            ...(typeof event.beforeTokens === 'number' && Number.isFinite(event.beforeTokens)
+              ? { beforeTokens: event.beforeTokens }
+              : {}),
+            ...(typeof event.afterTokens === 'number' && Number.isFinite(event.afterTokens)
+              ? { afterTokens: event.afterTokens }
+              : {}),
+            ...(resolvedSummary ? { summary: resolvedSummary } : {}),
+            ...(sanitizedErrorMessage ? { errorMessage: sanitizedErrorMessage } : {}),
+          },
+          ts,
+        )
+        if (flushImmediately) {
+          this.flushSessionNow(tracked)
+        } else {
+          this.scheduleSessionFlush(sessionKey)
+        }
+        return
       }
       case 'session_info':
         if (event.title) {
@@ -5281,7 +5575,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           availableCommands,
           plan: normalizePersistedPlanSnapshot(raw.plan),
           ...(isRec(raw.tier) ? { tier: raw.tier as unknown as AcpTierInfo } : {}),
-          ...(isRec(raw.usage) ? { usage: raw.usage as unknown as AcpUsageSnapshot } : {}),
+          ...(isRec(raw.usage)
+            ? { usage: mergeUsageSnapshots(undefined, raw.usage as unknown as AcpUsageSnapshot) }
+            : {}),
           ...(isRec(raw.lastTelemetry)
             ? { lastTelemetry: raw.lastTelemetry as unknown as AcpTurnTelemetry }
             : {}),
@@ -5300,6 +5596,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           activePrompts: 0,
           pendingPermissions: new Map(),
           pendingElicitations: new Map(),
+          compactionSummaryBuffers: new Map(),
         }
         this.trackedSessions.set(sessionId, tracked)
       } catch (err) {

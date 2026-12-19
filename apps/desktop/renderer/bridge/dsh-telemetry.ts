@@ -72,7 +72,8 @@ export function mergeSessionTelemetry(
     (incoming.uncachedInputTokens ?? 0) > 0 ||
     (incoming.cacheReadTokens ?? 0) > 0 ||
     (incoming.cacheWriteTokens ?? 0) > 0 ||
-    (incoming.outputTokens ?? 0) > 0
+    (incoming.outputTokens ?? 0) > 0 ||
+    (incoming.thoughtTokens ?? 0) > 0
   if (incomingHasTokens) {
     if (incoming.uncachedInputTokens !== undefined) {
       next.uncachedInputTokens = incoming.uncachedInputTokens
@@ -85,6 +86,9 @@ export function mergeSessionTelemetry(
     }
     if (incoming.outputTokens !== undefined) {
       next.outputTokens = incoming.outputTokens
+    }
+    if (incoming.thoughtTokens !== undefined) {
+      next.thoughtTokens = incoming.thoughtTokens
     }
     if (incoming.cacheHitPct > 0) {
       next.cacheHitPct = incoming.cacheHitPct
@@ -152,6 +156,26 @@ export function mergeSessionTelemetry(
   if (incoming.ttftMs !== undefined && incoming.ttftMs > 0) next.ttftMs = incoming.ttftMs
   if (incoming.llmMs !== undefined && incoming.llmMs > 0) next.llmMs = incoming.llmMs
   if (incoming.toolMs !== undefined && incoming.toolMs > 0) next.toolMs = incoming.toolMs
+  if (incoming.totalMs !== undefined && incoming.totalMs > 0) next.totalMs = incoming.totalMs
+  if (incoming.thinkingMs !== undefined && incoming.thinkingMs > 0) next.thinkingMs = incoming.thinkingMs
+
+  if (incoming.costCurrency !== undefined) {
+    const normalizedCurrency = incoming.costCurrency.trim().toUpperCase()
+    if (normalizedCurrency && normalizedCurrency !== 'USD') {
+      next.costCurrency = normalizedCurrency
+      delete next.costUsd
+    } else if (normalizedCurrency === 'USD') {
+      next.costCurrency = 'USD'
+      if (incoming.costUsd !== undefined && Number.isFinite(incoming.costUsd) && incoming.costUsd >= 0) {
+        next.costUsd = incoming.costUsd
+      }
+    }
+  } else if (incoming.costUsd !== undefined && Number.isFinite(incoming.costUsd) && incoming.costUsd >= 0) {
+    next.costUsd = incoming.costUsd
+    if (next.costCurrency && next.costCurrency !== 'USD') {
+      next.costCurrency = 'USD'
+    }
+  }
 
   if (overrides) {
     if (overrides.hostName !== undefined) next.hostName = overrides.hostName

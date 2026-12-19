@@ -7,15 +7,21 @@ import type {
   HostSessionConfigOption,
   HostSessionEventsResponse,
   HostSessionState,
+  MetisCompactionStatus,
   MetisElicitationAction,
+  MetisNoticeSeverity,
   MetisPermissionRequestOption,
   MetisPlanSnapshot,
   MetisQuestionMode,
   MetisSessionEvent,
+  MetisSessionUsage,
+  MetisTurnTelemetry,
   ProviderQuotaSnapshot,
   SlashCommandDescriptor,
 } from '@metis/protocol'
 import type { MetisRuntimeClient } from './runtime-client.js'
+
+export type { MetisSessionUsage } from '@metis/protocol'
 
 export interface SessionEventFeedMetadata {
   readonly protocol?: HostEngineProtocol
@@ -28,6 +34,8 @@ export interface SessionEventFeedMetadata {
   readonly configOptions?: readonly HostSessionConfigOption[]
   readonly pendingQuestions?: readonly HostPendingQuestion[]
   readonly availableCommands?: readonly SlashCommandDescriptor[]
+  readonly turnTelemetry?: MetisTurnTelemetry
+  readonly quota?: ProviderQuotaSnapshot
 }
 
 export interface SessionEventBatch {
@@ -197,6 +205,64 @@ function pendingQuestionsEqual(
   return true
 }
 
+function turnTelemetryEqual(
+  a: MetisTurnTelemetry | undefined,
+  b: MetisTurnTelemetry | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.tokPerSec === b.tokPerSec &&
+    a.ttftMs === b.ttftMs &&
+    a.llmMs === b.llmMs &&
+    a.toolMs === b.toolMs &&
+    a.totalMs === b.totalMs &&
+    a.outputTokens === b.outputTokens &&
+    a.thinkingMs === b.thinkingMs
+  )
+}
+
+function quotaSnapshotEqual(
+  a: ProviderQuotaSnapshot | undefined,
+  b: ProviderQuotaSnapshot | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (
+    a.sourceKey !== b.sourceKey ||
+    a.status !== b.status ||
+    a.fetchedAt !== b.fetchedAt ||
+    a.capturedAtMs !== b.capturedAtMs ||
+    a.errorCode !== b.errorCode ||
+    a.refreshing !== b.refreshing ||
+    a.pools.length !== b.pools.length
+  ) {
+    return false
+  }
+  for (let i = 0; i < a.pools.length; i += 1) {
+    const lp = a.pools[i]
+    const rp = b.pools[i]
+    if (!lp || !rp || lp.poolId !== rp.poolId || lp.state !== rp.state || lp.meters.length !== rp.meters.length) {
+      return false
+    }
+    for (let j = 0; j < lp.meters.length; j += 1) {
+      const lm = lp.meters[j]
+      const rm = rp.meters[j]
+      if (
+        !lm ||
+        !rm ||
+        lm.meterId !== rm.meterId ||
+        lm.status !== rm.status ||
+        lm.remainingPercent !== rm.remainingPercent ||
+        lm.usedPercent !== rm.usedPercent
+      ) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
 function metadataEqual(a: SessionEventFeedMetadata, b: SessionEventFeedMetadata): boolean {
   return (
     a.protocol === b.protocol &&
@@ -208,7 +274,9 @@ function metadataEqual(a: SessionEventFeedMetadata, b: SessionEventFeedMetadata)
     plansEqual(a.plan, b.plan) &&
     configOptionsEqual(a.configOptions, b.configOptions) &&
     pendingQuestionsEqual(a.pendingQuestions, b.pendingQuestions) &&
-    commandsEqual(a.availableCommands, b.availableCommands)
+    commandsEqual(a.availableCommands, b.availableCommands) &&
+    turnTelemetryEqual(a.turnTelemetry, b.turnTelemetry) &&
+    quotaSnapshotEqual(a.quota, b.quota)
   )
 }
 
@@ -227,6 +295,8 @@ function mergeMetadata(
   let configOptions = previous.configOptions
   let pendingQuestions = previous.pendingQuestions
   let availableCommands = previous.availableCommands
+  let turnTelemetry = previous.turnTelemetry
+  let quota = previous.quota
 
   for (const event of events) {
     protocol = event.protocol
@@ -268,6 +338,8 @@ function mergeMetadata(
       }
     } else if (event.kind === 'available_commands') {
       availableCommands = event.commands
+    } else if (event.kind === 'quota_update') {
+      quota = event.quota
     }
   }
 
@@ -281,6 +353,8 @@ function mergeMetadata(
   if (response.configOptions !== undefined) configOptions = response.configOptions
   if (response.pendingQuestions !== undefined) pendingQuestions = response.pendingQuestions
   if (response.availableCommands !== undefined) availableCommands = response.availableCommands
+  if (response.turnTelemetry !== undefined) turnTelemetry = response.turnTelemetry
+  if (response.quota !== undefined) quota = response.quota
 
   return {
     ...(protocol !== undefined ? { protocol } : {}),
@@ -293,6 +367,8 @@ function mergeMetadata(
     ...(configOptions !== undefined ? { configOptions } : {}),
     ...(pendingQuestions !== undefined ? { pendingQuestions } : {}),
     ...(availableCommands !== undefined ? { availableCommands } : {}),
+    ...(turnTelemetry !== undefined ? { turnTelemetry } : {}),
+    ...(quota !== undefined ? { quota } : {}),
   }
 }
 
@@ -349,6 +425,9 @@ export function createSessionEventFeed(
     }
     if (event.kind === 'question_request' || event.kind === 'question_resolved') {
       return `${event.seq}:${event.kind}:${event.requestId}`
+    }
+    if (event.kind === 'compaction_update') {
+      return `${event.seq}:compaction_update:${event.compactionId ?? event.status}`
     }
     return `${event.seq}:${event.kind}`
   }
@@ -570,15 +649,25 @@ export interface MetisSessionNotice {
   readonly label: string
   readonly detail: string
   readonly form?: string
+  readonly severity?: MetisNoticeSeverity
+  readonly title?: string
+  readonly code?: string
+  readonly actionUrl?: string
   readonly seq: number
   readonly timestampMs: number
 }
 
-export interface MetisSessionUsage {
-  readonly contextUsedTokens?: number
-  readonly contextWindowTokens?: number
-  readonly inputTokens?: number
-  readonly outputTokens?: number
+export interface MetisSessionCompaction {
+  readonly compactionId: string
+  readonly status: MetisCompactionStatus
+  readonly beforeTokens?: number
+  readonly afterTokens?: number
+  readonly summary?: string
+  readonly errorMessage?: string
+  readonly startedAtMs?: number
+  readonly completedAtMs?: number
+  readonly seq: number
+  readonly timestampMs: number
 }
 
 export interface MetisSessionSnapshot {
@@ -600,7 +689,10 @@ export interface MetisSessionSnapshot {
   readonly permissions: readonly MetisSessionPermissionRequest[]
   readonly commandReceipts: readonly MetisSessionCommandReceipt[]
   readonly notices: readonly MetisSessionNotice[]
+  readonly compactions: readonly MetisSessionCompaction[]
+  readonly activeCompaction: MetisSessionCompaction | null
   readonly usage?: MetisSessionUsage
+  readonly turnTelemetry?: MetisTurnTelemetry
   readonly latestQuota?: ProviderQuotaSnapshot
   readonly lastStopReason?: string
   readonly lastError?: string
@@ -623,6 +715,8 @@ export function createInitialMetisSessionSnapshot(
     permissions: [],
     commandReceipts: [],
     notices: [],
+    compactions: [],
+    activeCompaction: null,
     ...overrides,
   }
 }
@@ -1062,6 +1156,8 @@ function applySingleSessionEvent(
     }
 
     case 'state_change': {
+      const clearActiveCompaction =
+        event.state === 'archived' || event.state === 'error'
       return {
         ...snapshot,
         ...basePatch,
@@ -1071,6 +1167,9 @@ function applySingleSessionEvent(
         ...(event.effort !== undefined ? { effort: event.effort } : {}),
         ...(event.title !== undefined ? { title: event.title } : {}),
         ...(event.configOptions !== undefined ? { configOptions: [...event.configOptions] } : {}),
+        ...(clearActiveCompaction && snapshot.activeCompaction !== null
+          ? { activeCompaction: null }
+          : {}),
       }
     }
 
@@ -1080,6 +1179,19 @@ function applySingleSessionEvent(
       const contextWindowTokens = event.contextWindowTokens ?? prev.contextWindowTokens
       const inputTokens = event.inputTokens ?? prev.inputTokens
       const outputTokens = event.outputTokens ?? prev.outputTokens
+      const cachedReadTokens = event.cachedReadTokens ?? prev.cachedReadTokens
+      const cachedWriteTokens = event.cachedWriteTokens ?? prev.cachedWriteTokens
+      const thoughtTokens = event.thoughtTokens ?? prev.thoughtTokens
+      const totalTokens = event.totalTokens ?? prev.totalTokens
+      const eventCurrency = event.costCurrency?.trim().toUpperCase() || undefined
+      const prevCurrency = prev.costCurrency?.trim().toUpperCase() || undefined
+      const costCurrency =
+        eventCurrency ??
+        (event.costUsd !== undefined && prevCurrency !== undefined && prevCurrency !== 'USD'
+          ? 'USD'
+          : prevCurrency)
+      const isNonUsdCurrency = costCurrency !== undefined && costCurrency !== 'USD'
+      const costUsd = isNonUsdCurrency ? undefined : (event.costUsd ?? prev.costUsd)
       return {
         ...snapshot,
         ...basePatch,
@@ -1088,6 +1200,12 @@ function applySingleSessionEvent(
           ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
           ...(inputTokens !== undefined ? { inputTokens } : {}),
           ...(outputTokens !== undefined ? { outputTokens } : {}),
+          ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+          ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+          ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+          ...(totalTokens !== undefined ? { totalTokens } : {}),
+          ...(costUsd !== undefined ? { costUsd } : {}),
+          ...(costCurrency !== undefined ? { costCurrency } : {}),
         },
       }
     }
@@ -1104,6 +1222,7 @@ function applySingleSessionEvent(
         ...basePatch,
         state: nextState,
         messages,
+        ...(snapshot.activeCompaction !== null ? { activeCompaction: null } : {}),
         ...(event.stopReason !== undefined ? { lastStopReason: event.stopReason } : {}),
         ...(event.error !== undefined ? { lastError: event.error } : { lastError: undefined }),
       }
@@ -1119,6 +1238,10 @@ function applySingleSessionEvent(
         label: event.label,
         detail: event.detail,
         ...(event.form !== undefined ? { form: event.form } : {}),
+        ...(event.severity !== undefined ? { severity: event.severity } : {}),
+        ...(event.title !== undefined ? { title: event.title } : {}),
+        ...(event.code !== undefined ? { code: event.code } : {}),
+        ...(event.actionUrl !== undefined ? { actionUrl: event.actionUrl } : {}),
         seq: event.seq,
         timestampMs: event.timestampMs,
       }
@@ -1126,6 +1249,77 @@ function applySingleSessionEvent(
         ...snapshot,
         ...basePatch,
         notices: [...snapshot.notices, notice],
+      }
+    }
+
+    case 'compaction_update': {
+      const lookupId =
+        event.compactionId ??
+        (event.status !== 'started' ? snapshot.activeCompaction?.compactionId : undefined)
+      const idx =
+        lookupId !== undefined
+          ? snapshot.compactions.findIndex((item) => item.compactionId === lookupId)
+          : -1
+
+      let entry: MetisSessionCompaction
+      let compactions: MetisSessionCompaction[]
+      if (idx >= 0) {
+        const existing = snapshot.compactions[idx]!
+        const beforeTokens = event.beforeTokens ?? existing.beforeTokens
+        const afterTokens = event.afterTokens ?? existing.afterTokens
+        const summary = event.summary ?? existing.summary
+        const errorMessage = event.errorMessage ?? existing.errorMessage
+        const startedAtMs =
+          existing.startedAtMs ?? (event.status === 'started' ? event.timestampMs : undefined)
+        const completedAtMs =
+          event.status === 'completed' || event.status === 'failed'
+            ? event.timestampMs
+            : existing.completedAtMs
+        entry = {
+          compactionId: existing.compactionId,
+          status: event.status,
+          ...(beforeTokens !== undefined ? { beforeTokens } : {}),
+          ...(afterTokens !== undefined ? { afterTokens } : {}),
+          ...(summary !== undefined ? { summary } : {}),
+          ...(errorMessage !== undefined ? { errorMessage } : {}),
+          ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+          ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+          seq: event.seq,
+          timestampMs: event.timestampMs,
+        }
+        compactions = [...snapshot.compactions]
+        compactions[idx] = entry
+      } else {
+        const compactionId = event.compactionId ?? `compaction-${event.seq}`
+        entry = {
+          compactionId,
+          status: event.status,
+          ...(event.beforeTokens !== undefined ? { beforeTokens: event.beforeTokens } : {}),
+          ...(event.afterTokens !== undefined ? { afterTokens: event.afterTokens } : {}),
+          ...(event.summary !== undefined ? { summary: event.summary } : {}),
+          ...(event.errorMessage !== undefined ? { errorMessage: event.errorMessage } : {}),
+          ...(event.status === 'started' ? { startedAtMs: event.timestampMs } : {}),
+          ...(event.status === 'completed' || event.status === 'failed'
+            ? { completedAtMs: event.timestampMs }
+            : {}),
+          seq: event.seq,
+          timestampMs: event.timestampMs,
+        }
+        compactions = [...snapshot.compactions, entry]
+      }
+
+      const activeCompaction =
+        event.status === 'started'
+          ? entry
+          : snapshot.activeCompaction?.compactionId === entry.compactionId
+            ? null
+            : snapshot.activeCompaction
+
+      return {
+        ...snapshot,
+        ...basePatch,
+        compactions,
+        activeCompaction,
       }
     }
 
@@ -1151,18 +1345,55 @@ function applySingleSessionEvent(
   }
 }
 
+function applyMetadataToSnapshot(
+  snapshot: MetisSessionSnapshot,
+  metadata: SessionEventFeedMetadata,
+): MetisSessionSnapshot {
+  const clearActiveCompaction =
+    metadata.state === 'archived' || metadata.state === 'error'
+  return {
+    ...snapshot,
+    ...(metadata.protocol !== undefined ? { protocol: metadata.protocol } : {}),
+    ...(metadata.state !== undefined ? { state: metadata.state } : {}),
+    ...(metadata.permissionMode !== undefined ? { permissionMode: metadata.permissionMode } : {}),
+    ...(metadata.model !== undefined ? { model: metadata.model } : {}),
+    ...(metadata.effort !== undefined ? { effort: metadata.effort } : {}),
+    ...(metadata.title !== undefined ? { title: metadata.title } : {}),
+    ...(metadata.plan !== undefined ? { plan: metadata.plan } : {}),
+    ...(metadata.configOptions !== undefined
+      ? { configOptions: [...metadata.configOptions] }
+      : {}),
+    ...(metadata.pendingQuestions !== undefined
+      ? { pendingQuestions: [...metadata.pendingQuestions] }
+      : {}),
+    ...(metadata.availableCommands !== undefined
+      ? { availableCommands: [...metadata.availableCommands] }
+      : {}),
+    ...(metadata.turnTelemetry !== undefined ? { turnTelemetry: metadata.turnTelemetry } : {}),
+    ...(metadata.quota !== undefined ? { latestQuota: metadata.quota } : {}),
+    ...(clearActiveCompaction && snapshot.activeCompaction !== null
+      ? { activeCompaction: null }
+      : {}),
+  }
+}
+
 /**
  * Pure immutable reducer folding a sequence of `MetisSessionEvent` envelopes
+ * (and optional response/feed metadata such as `turnTelemetry` and `quota`)
  * into a structured session snapshot for Desktop, TUI, and Mobile consumers.
  */
 export function reduceMetisSessionEvents(
   initialState: MetisSessionSnapshot | undefined,
   events: readonly MetisSessionEvent[],
+  metadata?: SessionEventFeedMetadata,
 ): MetisSessionSnapshot {
   let state = initialState ?? createInitialMetisSessionSnapshot()
-  if (events.length === 0) return state
+  if (events.length === 0 && metadata === undefined) return state
   for (const event of events) {
     state = applySingleSessionEvent(state, event)
+  }
+  if (metadata !== undefined) {
+    state = applyMetadataToSnapshot(state, metadata)
   }
   return state
 }

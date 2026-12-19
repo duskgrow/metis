@@ -516,7 +516,12 @@ function DesktopWorkspace({
     const sessionMsgs = snapshot.messagesBySession[activeSession.id] ?? [];
     let runningTurn = 0;
     for (const msg of sessionMsgs) {
-      if (!msg.receipt && !msg.systemContext && msg.role === "user")
+      if (
+        !msg.receipt &&
+        !msg.systemContext &&
+        !msg.compaction &&
+        msg.role === "user"
+      )
         runningTurn += 1;
       if (typeof msg.turnChangesSeq === "number") {
         const turn =

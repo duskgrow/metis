@@ -51,6 +51,7 @@ import {
   FALLBACK_METIS_PLATFORM_COMMANDS,
   slashCommandCacheKeyForSession,
 } from "../bridge/slash-commands";
+import { resolveSessionQuotaSnapshot } from "../bridge/quota-store";
 import { findBorrowableSessionId } from "../bridge/snapshot-utils";
 import type {
   ActiveWorkspaceContext,
@@ -114,6 +115,11 @@ import {
   type ScrollMetrics,
 } from "./scroll-follow";
 import { SessionTelemetryStrip } from "./SessionTelemetryStrip";
+import {
+  CompactionDivider,
+  CompactionInProgressLine,
+  StreamNoticeCard,
+} from "./StreamStatusItems";
 import type { SettingsTab } from "./SettingsModal";
 import { ThreadHeader } from "./ThreadHeader";
 import {
@@ -1497,12 +1503,16 @@ export function ConversationPane({
       slashCommandCacheKeyForSession(session, snapshot.activeProvider)
     ] ?? FALLBACK_METIS_PLATFORM_COMMANDS;
   const userTurns = messages.filter(
-    (msg) => msg.role === "user" && !msg.systemContext && !msg.receipt,
+    (msg) =>
+      msg.role === "user" &&
+      !msg.systemContext &&
+      !msg.receipt &&
+      !msg.compaction,
   );
   const turnIndexById = new Map<string, number>();
   let runningTurnIdx = 0;
   for (const m of messages) {
-    if (m.receipt || m.systemContext) continue;
+    if (m.receipt || m.systemContext || m.compaction) continue;
     if (m.role === "user") runningTurnIdx += 1;
     turnIndexById.set(m.id, runningTurnIdx > 0 ? runningTurnIdx : 1);
   }
@@ -1535,6 +1545,7 @@ export function ConversationPane({
         m.role !== "assistant" ||
         m.receipt ||
         m.systemContext ||
+        m.compaction ||
         m.streaming ||
         i === activeAssistantIdx
       )
@@ -1543,6 +1554,19 @@ export function ConversationPane({
     }
     return null;
   })();
+  const hasQuotaSlot = Boolean(
+    resolveSessionQuotaSnapshot(session, snapshot.quotaByNodeSource),
+  );
+  const canRetryNoticeCommand =
+    !hostOffline && !isArchived && !isSubagentReadOnly && !isSessionBusy;
+  const handleNoticeRetryCommand = (command: string) => {
+    if (!canRetryNoticeCommand) return;
+    if (command === "/compact" && onCompactContext) {
+      onCompactContext();
+      return;
+    }
+    void handleSend(command, "send");
+  };
   const handleExportMarkdown = (id: string) => {
     const md = bridge.exportMarkdown(id);
     if (!md) return;
@@ -1877,7 +1901,7 @@ export function ConversationPane({
             });
           }}
         >
-          {messages.length === 0 ? (
+          {messages.length === 0 && !session.activeCompaction ? (
             sessionError ? (
               <div
                 className="session-empty-canvas session-error-canvas"
@@ -2003,6 +2027,18 @@ export function ConversationPane({
                       />
                     </div>
                   );
+                if (msg.compaction) {
+                  return (
+                    <div
+                      key={msg.renderKey ?? msg.id}
+                      ref={(el) => {
+                        msgRefs.current[msg.id] = el;
+                      }}
+                    >
+                      <CompactionDivider record={msg.compaction} />
+                    </div>
+                  );
+                }
                 if (msg.systemContext) {
                   return (
                     <div
@@ -2011,10 +2047,27 @@ export function ConversationPane({
                         msgRefs.current[msg.id] = el;
                       }}
                     >
-                      <SystemContextRow
-                        note={msg.systemContext}
-                        density={density}
-                      />
+                      {msg.systemContext.severity ? (
+                        <StreamNoticeCard
+                          note={msg.systemContext}
+                          timestamp={msg.timestamp}
+                          hasQuotaSlot={hasQuotaSlot}
+                          canRetryCommand={canRetryNoticeCommand}
+                          onRetryCommand={handleNoticeRetryCommand}
+                          onOpenExternalUrl={
+                            bridge.openExternalUrl
+                              ? (url) => {
+                                  void bridge.openExternalUrl!(url);
+                                }
+                              : undefined
+                          }
+                        />
+                      ) : (
+                        <SystemContextRow
+                          note={msg.systemContext}
+                          density={density}
+                        />
+                      )}
                     </div>
                   );
                 }
@@ -2134,6 +2187,9 @@ export function ConversationPane({
                   </article>
                 );
               })}
+              {session.activeCompaction && (
+                <CompactionInProgressLine active={session.activeCompaction} />
+              )}
             </div>
           )}
         </div>

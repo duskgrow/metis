@@ -22,9 +22,9 @@
 - **14 条统一路由 SSOT (`METIS_RUNTIME_ROUTES`)**：
   - 引擎、配额与命令：`GET /api/metis/runtime/engines`、`GET/POST /api/metis/runtime/quotas`（`GET` 严格只读缓存不阻塞，`POST` 冷却保护刷新，响应带 `Cache-Control: no-store`）、`GET /api/metis/commands`、`POST /api/metis/commands/execute`；
   - 会话生命周期与控制：`GET/POST /api/metis/sessions`、`POST /api/metis/sessions/prompt`、`POST /api/metis/sessions/cancel`、`POST /api/metis/sessions/config`（支持 `model` / `reasoningEffort` 以及泛型 `select` / `boolean` 配置项）、`POST /api/metis/sessions/permission-mode`、`POST /api/metis/sessions/question`（统一问答与 ACP `elicitation` 回复，含 `accept` / `decline` / `cancel` 与密码字段脱敏落盘）、`POST /api/metis/sessions/archive`、`POST /api/metis/sessions/restore`、`POST /api/metis/sessions/delete`；
-  - 统一事件流：`GET /api/metis/sessions/events`（支持 `sinceSeq` / `limit` 增量游标查询与 `lastSeq` / `hasMore` / `truncated` 信号，并附带最新 `plan`、`configOptions` 与 `pendingQuestions` 快照）。
-- **核心领域类型 SSOT**：统一定义权限模式 `HOST_PERMISSION_MODES`（`plan` / `default` / `auto-edit` / `full-access`）、引擎协议标识 `HOST_ENGINE_PROTOCOLS`（`dsh` / `acp` / `rpc`）、能力声明 `HostRuntimeCapabilities`（含 `imageInput` / `fileUpload` 多模态能力标志）、多模态附件契约（`MetisPromptAttachment` / `MetisMessageAttachment`）、Provider 中立配额契约（`ProviderQuotaSnapshot`、`QuotaPool`、`QuotaMeter`、`HostQuotasResponse`、`HostQuotaRefreshRequest`）、会话配置项与计划/问答契约（`HostSessionConfigOption`、`MetisPlanSnapshot`、`HostPendingQuestion`、`sanitizeExternalElicitationUrl`）、会话摘要 `HostSessionSummary`、斜杠命令描述符与执行结果（`SlashCommandDescriptor`、`SlashCommandExecuteResult`、`parseSlashCommandLine`）。
-- **17 类引擎无关统一事件信封 (`MetisSessionEvent`)**：统一覆盖 `user_message`、`assistant_delta`、`assistant_message`、`thinking_delta`、`tool_call`、`permission_request`、`permission_resolved`、`question_request`、`question_resolved`、`command_receipt`、`available_commands`、`state_change`、`usage`、`turn_complete`、`system_notice`、`quota_update` 与 `plan_update`，所有事件均携带单调递增 `seq`、`sessionId`、`protocol` 与 `timestampMs`。
+  - 统一事件流：`GET /api/metis/sessions/events`（支持 `sinceSeq` / `limit` 增量游标查询与 `lastSeq` / `hasMore` / `truncated` 信号，并附带最新 `plan`、`configOptions`、`pendingQuestions`、`turnTelemetry`（`MetisTurnTelemetry`）与 `quota`（`ProviderQuotaSnapshot`）快照）。
+- **核心领域类型 SSOT**：统一定义权限模式 `HOST_PERMISSION_MODES`（`plan` / `default` / `auto-edit` / `full-access`）、引擎协议标识 `HOST_ENGINE_PROTOCOLS`（`dsh` / `acp` / `rpc`）、能力声明 `HostRuntimeCapabilities`（含 `imageInput` / `fileUpload` 多模态能力标志）、多模态附件契约（`MetisPromptAttachment` / `MetisMessageAttachment`）、Provider 中立配额契约（`ProviderQuotaSnapshot`、`QuotaPool`、`QuotaMeter`、`HostQuotasResponse`、`HostQuotaRefreshRequest`）、会话用量与轮次遥测契约（`MetisSessionUsage`、`MetisTurnTelemetry`）、会话配置项与计划/问答契约（`HostSessionConfigOption`、`MetisPlanSnapshot`、`HostPendingQuestion`、`sanitizeExternalElicitationUrl`）、通知级别与压缩状态枚举（`METIS_NOTICE_SEVERITIES`、`METIS_COMPACTION_STATUSES`）、会话摘要 `HostSessionSummary`、斜杠命令描述符与执行结果（`SlashCommandDescriptor`、`SlashCommandExecuteResult`、`parseSlashCommandLine`）。
+- **18 类引擎无关统一事件信封 (`MetisSessionEvent`)**：统一覆盖 `user_message`、`assistant_delta`、`assistant_message`、`thinking_delta`、`tool_call`、`permission_request`、`permission_resolved`、`question_request`、`question_resolved`、`command_receipt`、`available_commands`、`state_change`、`usage`（含缓存读写 Token、思考 Token 与 USD/币种费用）、`turn_complete`、`system_notice`（含 `severity`、`title`、`code` 与经校验的 `actionUrl`）、`compaction_update`（含 `status`、`beforeTokens`、`afterTokens`、`summary`、`errorMessage`）、`quota_update` 与 `plan_update`，所有事件均携带单调递增 `seq`、`sessionId`、`protocol` 与 `timestampMs`。
 
 ### 2. 跨端客户端核心（`packages/client-core`）
 
@@ -54,7 +54,7 @@
 ### 5. 向后兼容与渐进迁移策略
 
 - 服务端继续保留既有 `/api/metis/acp/*` 端点与 DSH 原生 RPC 接口，保证旧版客户端以及新版客户端连接旧远程节点时的平滑过渡。
-- 客户端（如 Desktop `apps/desktop/src/node-rpc-dispatch.ts`）优先调用 `/api/metis/*` 统一路由，**仅当旧节点未挂载对应路由返回 HTTP 404（无业务错误码或 `code === 'NOT_FOUND'`）时才回退到旧路径**；对于新节点返回的业务 `404 SESSION_NOT_FOUND` 等领域错误，直接向上暴露，绝不误回退。
+- 客户端（如 Desktop `apps/desktop/src/node-rpc-dispatch.ts` 与 `apps/desktop/renderer/bridge/electron-acp.ts`）优先调用 `/api/metis/*` 统一路由（标准 ACP 会话的实时轮询已优先收敛到统一 `GET /api/metis/sessions/events` 并经 `runtime-events.ts` 投影，仅 `agy` 及含子代理侧车元数据的会话继续走旧 `/api/metis/acp/sessions/events` 以确保子代理零回归），**仅当旧节点未挂载对应路由返回 HTTP 404（无业务错误码或 `code === 'NOT_FOUND'`）时才按节点自动回退到旧路径**；对于新节点返回的业务 `404 SESSION_NOT_FOUND` 等领域错误，直接向上暴露，绝不误回退。
 
 ## 后续功能展开规范
 

@@ -198,16 +198,22 @@ export interface AcpTierInfo {
   readonly upgradeUri?: string
 }
 
+export type AcpNoticeSeverity = 'info' | 'warning' | 'error'
+
+export type AcpCompactionStatus = 'started' | 'completed' | 'failed'
+
 export interface AcpUsageSnapshot {
   readonly contextUsedTokens?: number
   readonly contextWindowTokens?: number
   readonly costUsd?: number
+  readonly costCurrency?: string
   readonly inputTokens?: number
   readonly outputTokens?: number
   readonly cachedReadTokens?: number
   readonly cachedWriteTokens?: number
   readonly thoughtTokens?: number
   readonly totalTokens?: number
+  readonly model?: string
 }
 
 /** Aligned with ACP Quotas & Limits RFD (2026-12-07). */
@@ -318,6 +324,31 @@ export type NormalizedSessionEvent =
       readonly attachments?: readonly AcpMessageAttachment[]
       readonly isChunk?: boolean
       readonly role?: 'delegated_task' | 'child_reply' | 'system'
+    }
+  | {
+      readonly kind: 'notice'
+      readonly sessionId: string
+      readonly severity: AcpNoticeSeverity
+      readonly title?: string
+      readonly message: string
+      readonly code?: string
+      readonly actionUrl?: string
+    }
+  | {
+      readonly kind: 'compaction_update'
+      readonly sessionId: string
+      readonly compactionId?: string
+      readonly status: AcpCompactionStatus
+      readonly beforeTokens?: number
+      readonly afterTokens?: number
+      readonly summary?: string
+      readonly errorMessage?: string
+    }
+  | {
+      readonly kind: 'compaction_summary_chunk'
+      readonly sessionId: string
+      readonly compactionId?: string
+      readonly text: string
     }
   | { readonly kind: 'replay_complete'; readonly sessionId: string }
   | { readonly kind: 'ineligible_detected'; readonly sessionId: string; readonly reason: string; readonly verificationUrl?: string }

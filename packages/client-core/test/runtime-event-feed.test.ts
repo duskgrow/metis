@@ -671,4 +671,294 @@ describe('reduceMetisSessionEvents', () => {
     assert.equal(step2.questions[0]?.action, 'accept')
     assert.equal(step2.questions[1]?.status, 'completed')
   })
+
+  it('reduces compaction_update lifecycle, rich usage, structured notices, and feed metadata turnTelemetry + quota', async () => {
+    // 1. Feed metadata propagation for turnTelemetry & quota
+    const responses: HostSessionEventsResponse[] = [
+      {
+        sessionId: 'sess-m3',
+        protocol: 'acp',
+        lastSeq: 1,
+        hasMore: false,
+        turnTelemetry: { tokPerSec: 58.2, ttftMs: 110, llmMs: 1200, toolMs: 200, totalMs: 1400, outputTokens: 250, thinkingMs: 300 },
+        quota: {
+          sourceKey: 'acp:agy',
+          engineId: 'agy',
+          source: 'acp_protocol',
+          status: 'ok',
+          fetchedAt: 1700000001000,
+          pools: [
+            {
+              poolId: 'gemini',
+              state: 'available',
+              meters: [{ meterId: 'm1', remainingPercent: 75, status: 'ok' }],
+            },
+          ],
+        },
+        events: [
+          {
+            ...BASE,
+            sessionId: 'sess-m3',
+            seq: 1,
+            kind: 'usage',
+            contextUsedTokens: 40000,
+            contextWindowTokens: 200000,
+            inputTokens: 12000,
+            outputTokens: 250,
+            cachedReadTokens: 9000,
+            cachedWriteTokens: 300,
+            thoughtTokens: 450,
+            totalTokens: 12700,
+            costUsd: 0.024,
+            costCurrency: 'USD',
+          },
+        ],
+      },
+      {
+        // Identical metadata + no events -> idle no-op
+        sessionId: 'sess-m3',
+        protocol: 'acp',
+        lastSeq: 1,
+        hasMore: false,
+        turnTelemetry: { tokPerSec: 58.2, ttftMs: 110, llmMs: 1200, toolMs: 200, totalMs: 1400, outputTokens: 250, thinkingMs: 300 },
+        quota: {
+          sourceKey: 'acp:agy',
+          engineId: 'agy',
+          source: 'acp_protocol',
+          status: 'ok',
+          fetchedAt: 1700000001000,
+          pools: [
+            {
+              poolId: 'gemini',
+              state: 'available',
+              meters: [{ meterId: 'm1', remainingPercent: 75, status: 'ok' }],
+            },
+          ],
+        },
+        events: [],
+      },
+      {
+        // Updated turnTelemetry with empty events -> triggers listener
+        sessionId: 'sess-m3',
+        protocol: 'acp',
+        lastSeq: 1,
+        hasMore: false,
+        turnTelemetry: { tokPerSec: 65.0, ttftMs: 95, llmMs: 900, toolMs: 0, totalMs: 900, outputTokens: 310, thinkingMs: 180 },
+        events: [],
+      },
+    ]
+
+    let idx = 0
+    const batches: SessionEventBatch[] = []
+    const feed = createSessionEventFeed(
+      { async getSessionEvents() { return responses[idx++]! } },
+      { sessionId: 'sess-m3' },
+    )
+    feed.onBatch((b) => batches.push(b))
+
+    const b1 = await feed.pollOnce()
+    await feed.pollOnce() // no-op
+    const b3 = await feed.pollOnce()
+    assert.equal(batches.length, 2)
+    assert.equal(b1.metadata.turnTelemetry?.tokPerSec, 58.2)
+    assert.equal(b1.metadata.quota?.sourceKey, 'acp:agy')
+    assert.equal(b3.metadata.turnTelemetry?.tokPerSec, 65.0)
+    assert.equal(b3.metadata.quota?.sourceKey, 'acp:agy')
+
+    // 2. Reducer folding for usage, notices, compaction lifecycle, and metadata
+    const s1 = reduceMetisSessionEvents(
+      undefined,
+      [
+        ...b1.events,
+        {
+          ...BASE,
+          sessionId: 'sess-m3',
+          seq: 2,
+          kind: 'system_notice',
+          label: 'Quota',
+          detail: '75% remaining',
+          severity: 'warning',
+          title: 'Quota Notice',
+          code: 'QUOTA_75',
+          actionUrl: 'https://status.example.com/quota',
+        },
+        {
+          ...BASE,
+          sessionId: 'sess-m3',
+          seq: 3,
+          kind: 'compaction_update',
+          compactionId: 'cmp-1',
+          status: 'started',
+          beforeTokens: 120000,
+        },
+      ],
+      b1.metadata,
+    )
+
+    assert.deepEqual(s1.usage, {
+      contextUsedTokens: 40000,
+      contextWindowTokens: 200000,
+      inputTokens: 12000,
+      outputTokens: 250,
+      cachedReadTokens: 9000,
+      cachedWriteTokens: 300,
+      thoughtTokens: 450,
+      totalTokens: 12700,
+      costUsd: 0.024,
+      costCurrency: 'USD',
+    })
+    assert.equal(s1.turnTelemetry?.tokPerSec, 58.2)
+    assert.equal(s1.latestQuota?.sourceKey, 'acp:agy')
+    assert.deepEqual(s1.notices[0], {
+      label: 'Quota',
+      detail: '75% remaining',
+      severity: 'warning',
+      title: 'Quota Notice',
+      code: 'QUOTA_75',
+      actionUrl: 'https://status.example.com/quota',
+      seq: 2,
+      timestampMs: BASE.timestampMs,
+    })
+    assert.equal(s1.activeCompaction?.compactionId, 'cmp-1')
+    assert.equal(s1.activeCompaction?.status, 'started')
+    assert.equal(s1.activeCompaction?.beforeTokens, 120000)
+    assert.equal(s1.compactions.length, 1)
+
+    const s2 = reduceMetisSessionEvents(
+      s1,
+      [
+        {
+          ...BASE,
+          sessionId: 'sess-m3',
+          seq: 4,
+          timestampMs: BASE.timestampMs + 500,
+          kind: 'compaction_update',
+          compactionId: 'cmp-1',
+          status: 'completed',
+          afterTokens: 24000,
+          summary: 'Kept active milestones',
+        },
+        {
+          ...BASE,
+          sessionId: 'sess-m3',
+          seq: 5,
+          timestampMs: BASE.timestampMs + 600,
+          kind: 'compaction_update',
+          status: 'started',
+          beforeTokens: 80000,
+        },
+        {
+          ...BASE,
+          sessionId: 'sess-m3',
+          seq: 6,
+          timestampMs: BASE.timestampMs + 700,
+          kind: 'compaction_update',
+          status: 'failed',
+          errorMessage: 'Summarizer unavailable',
+        },
+        {
+          ...BASE,
+          sessionId: 'sess-m3',
+          seq: 7,
+          kind: 'usage',
+          costCurrency: 'EUR',
+        },
+      ],
+      b3.metadata,
+    )
+
+    assert.equal(s2.activeCompaction, null)
+    assert.equal(s2.compactions.length, 2)
+    assert.deepEqual(s2.compactions[0], {
+      compactionId: 'cmp-1',
+      status: 'completed',
+      beforeTokens: 120000,
+      afterTokens: 24000,
+      summary: 'Kept active milestones',
+      startedAtMs: BASE.timestampMs,
+      completedAtMs: BASE.timestampMs + 500,
+      seq: 4,
+      timestampMs: BASE.timestampMs + 500,
+    })
+    assert.deepEqual(s2.compactions[1], {
+      compactionId: 'compaction-5',
+      status: 'failed',
+      beforeTokens: 80000,
+      errorMessage: 'Summarizer unavailable',
+      startedAtMs: BASE.timestampMs + 600,
+      completedAtMs: BASE.timestampMs + 700,
+      seq: 6,
+      timestampMs: BASE.timestampMs + 700,
+    })
+    assert.equal(s2.turnTelemetry?.tokPerSec, 65.0)
+    // Switching to non-USD currency clears stale costUsd
+    assert.equal(s2.usage?.costCurrency, 'EUR')
+    assert.equal(s2.usage?.costUsd, undefined)
+
+    // Switching back to USD via explicit costUsd restores costUsd and normalizes currency
+    const s3 = reduceMetisSessionEvents(s2, [
+      {
+        ...BASE,
+        sessionId: 'sess-m3',
+        seq: 8,
+        kind: 'usage',
+        costUsd: 0.05,
+      },
+      {
+        ...BASE,
+        sessionId: 'sess-m3',
+        seq: 9,
+        kind: 'compaction_update',
+        compactionId: 'cmp-stuck-turn',
+        status: 'started',
+        beforeTokens: 90000,
+      },
+      {
+        ...BASE,
+        sessionId: 'sess-m3',
+        seq: 10,
+        kind: 'turn_complete',
+        stopReason: 'end_turn',
+      },
+    ])
+    assert.equal(s3.usage?.costUsd, 0.05)
+    assert.equal(s3.usage?.costCurrency, 'USD')
+    assert.equal(s3.activeCompaction, null)
+
+    // Archived / error state transitions also clear stuck activeCompaction
+    const s4 = reduceMetisSessionEvents(s3, [
+      {
+        ...BASE,
+        sessionId: 'sess-m3',
+        seq: 11,
+        kind: 'compaction_update',
+        compactionId: 'cmp-stuck-err',
+        status: 'started',
+      },
+      {
+        ...BASE,
+        sessionId: 'sess-m3',
+        seq: 12,
+        kind: 'state_change',
+        state: 'error',
+      },
+    ])
+    assert.equal(s4.activeCompaction, null)
+
+    const s5 = reduceMetisSessionEvents(
+      s4,
+      [
+        {
+          ...BASE,
+          sessionId: 'sess-m3',
+          seq: 13,
+          kind: 'compaction_update',
+          compactionId: 'cmp-stuck-arch',
+          status: 'started',
+        },
+      ],
+      { state: 'archived' },
+    )
+    assert.equal(s5.activeCompaction, null)
+  })
 })

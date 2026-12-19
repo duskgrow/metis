@@ -6,7 +6,9 @@ import {
   parseHostPromptDeliveryMode,
   parseHostSessionConfigOptionType,
   parseHostSessionState,
+  parseMetisCompactionStatus,
   parseMetisElicitationAction,
+  parseMetisNoticeSeverity,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
   parseMetisQuestionMode,
@@ -15,6 +17,7 @@ import {
   parseQuotaPoolState,
   parseQuotaSnapshotStatus,
   parseQuotaSourceKind,
+  sanitizeExternalElicitationUrl,
   type HostCreateSessionRequest,
   type HostCreateSessionResponse,
   type HostElicitationFieldSchema,
@@ -55,6 +58,7 @@ import {
   type MetisPlanSnapshot,
   type MetisSessionEvent,
   type MetisSessionEventBase,
+  type MetisTurnTelemetry,
   type ProviderQuotaSnapshot,
   type QuotaCreditsSummary,
   type QuotaMeter,
@@ -153,6 +157,43 @@ function safeHttpsUrl(value: unknown): string | undefined {
     return parsed.protocol === 'https:' ? raw : undefined
   } catch {
     return undefined
+  }
+}
+
+function safeExternalActionUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const checked = sanitizeExternalElicitationUrl(value)
+  return checked.safe ? checked.url : undefined
+}
+
+function normalizeTurnTelemetry(raw: unknown): MetisTurnTelemetry | undefined {
+  if (!isRecord(raw)) return undefined
+  const tokPerSec = finiteNumber(raw.tokPerSec)
+  const ttftMs = finiteNumber(raw.ttftMs)
+  const llmMs = finiteNumber(raw.llmMs)
+  const toolMs = finiteNumber(raw.toolMs)
+  const totalMs = finiteNumber(raw.totalMs)
+  const outputTokens = finiteNumber(raw.outputTokens)
+  const thinkingMs = finiteNumber(raw.thinkingMs)
+  if (
+    tokPerSec === undefined &&
+    ttftMs === undefined &&
+    llmMs === undefined &&
+    toolMs === undefined &&
+    totalMs === undefined &&
+    outputTokens === undefined &&
+    thinkingMs === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(tokPerSec !== undefined ? { tokPerSec } : {}),
+    ...(ttftMs !== undefined ? { ttftMs } : {}),
+    ...(llmMs !== undefined ? { llmMs } : {}),
+    ...(toolMs !== undefined ? { toolMs } : {}),
+    ...(totalMs !== undefined ? { totalMs } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(thinkingMs !== undefined ? { thinkingMs } : {}),
   }
 }
 
@@ -1147,6 +1188,19 @@ function normalizeMetisSessionEvent(
       const contextWindowTokens = finiteNumber(raw.contextWindowTokens)
       const inputTokens = finiteNumber(raw.inputTokens)
       const outputTokens = finiteNumber(raw.outputTokens)
+      const cachedReadTokens = finiteNumber(raw.cachedReadTokens)
+      const cachedWriteTokens = finiteNumber(raw.cachedWriteTokens)
+      const thoughtTokens = finiteNumber(raw.thoughtTokens)
+      const totalTokens = finiteNumber(raw.totalTokens)
+      const rawCurrency = nonEmptyString(raw.costCurrency)
+      const costCurrency = rawCurrency ? rawCurrency.toUpperCase() : undefined
+      const rawCostUsd = finiteNumber(raw.costUsd)
+      const costUsd =
+        rawCostUsd !== undefined &&
+        rawCostUsd >= 0 &&
+        (costCurrency === undefined || costCurrency === 'USD')
+          ? rawCostUsd
+          : undefined
       return {
         ...base,
         kind: 'usage',
@@ -1154,6 +1208,12 @@ function normalizeMetisSessionEvent(
         ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
         ...(inputTokens !== undefined ? { inputTokens } : {}),
         ...(outputTokens !== undefined ? { outputTokens } : {}),
+        ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+        ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+        ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+        ...(totalTokens !== undefined ? { totalTokens } : {}),
+        ...(costUsd !== undefined ? { costUsd } : {}),
+        ...(costCurrency !== undefined ? { costCurrency } : {}),
       }
     }
     case 'turn_complete': {
@@ -1167,15 +1227,48 @@ function normalizeMetisSessionEvent(
       }
     }
     case 'system_notice': {
-      const label = nonEmptyString(raw.label)
-      if (!label || typeof raw.detail !== 'string') return undefined
+      const severity = parseMetisNoticeSeverity(raw.severity)
+      const title = nonEmptyString(raw.title)
+      const label = nonEmptyString(raw.label) ?? title ?? severity
+      const detail =
+        typeof raw.detail === 'string'
+          ? raw.detail
+          : typeof raw.message === 'string'
+            ? raw.message
+            : undefined
+      if (!label || detail === undefined) return undefined
       const form = nonEmptyString(raw.form)
+      const code = nonEmptyString(raw.code)
+      const actionUrl = safeExternalActionUrl(raw.actionUrl)
       return {
         ...base,
         kind: 'system_notice',
         label,
-        detail: raw.detail,
+        detail,
         ...(form !== undefined ? { form } : {}),
+        ...(severity !== undefined ? { severity } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(code !== undefined ? { code } : {}),
+        ...(actionUrl !== undefined ? { actionUrl } : {}),
+      }
+    }
+    case 'compaction_update': {
+      const status = parseMetisCompactionStatus(raw.status)
+      if (!status) return undefined
+      const compactionId = nonEmptyString(raw.compactionId)
+      const beforeTokens = finiteNumber(raw.beforeTokens)
+      const afterTokens = finiteNumber(raw.afterTokens)
+      const summary = typeof raw.summary === 'string' ? raw.summary : undefined
+      const errorMessage = nonEmptyString(raw.errorMessage)
+      return {
+        ...base,
+        kind: 'compaction_update',
+        ...(compactionId !== undefined ? { compactionId } : {}),
+        status,
+        ...(beforeTokens !== undefined ? { beforeTokens } : {}),
+        ...(afterTokens !== undefined ? { afterTokens } : {}),
+        ...(summary !== undefined ? { summary } : {}),
+        ...(errorMessage !== undefined ? { errorMessage } : {}),
       }
     }
     case 'quota_update': {
@@ -1265,6 +1358,8 @@ function normalizeSessionEventsResponse(
   const availableCommands = Array.isArray(raw.availableCommands)
     ? normalizeSlashCommandList(raw.availableCommands)
     : undefined
+  const turnTelemetry = normalizeTurnTelemetry(raw.turnTelemetry)
+  const quota = normalizeProviderQuotaSnapshot(raw.quota)
 
   return {
     sessionId,
@@ -1282,6 +1377,8 @@ function normalizeSessionEventsResponse(
     ...(configOptions !== undefined ? { configOptions } : {}),
     ...(pendingQuestions !== undefined ? { pendingQuestions } : {}),
     ...(availableCommands !== undefined ? { availableCommands } : {}),
+    ...(turnTelemetry !== undefined ? { turnTelemetry } : {}),
+    ...(quota !== undefined ? { quota } : {}),
   }
 }
 
