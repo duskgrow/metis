@@ -54,6 +54,10 @@ const ERROR_RULES: ReadonlyArray<{
     match: /GIT_DUBIOUS_OWNERSHIP|detected dubious ownership/i,
     message: 'Git 因目录所有权校验拒绝访问该仓库，请在目标主机执行 `git config --global --add safe.directory <目录>` 后重试。',
   },
+  {
+    match: /ARTIFACT_TOO_LARGE|PAYLOAD_TOO_LARGE|\bHTTP\s+413\b/i,
+    message: '产物文件体积超出预览上限，无法直接读取。',
+  },
 ]
 
 const PREFIX_PATTERNS: readonly RegExp[] = [

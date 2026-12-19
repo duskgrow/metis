@@ -22,7 +22,8 @@ export type PlatformCommandName =
   | "permission"
   | "compact"
   | "status"
-  | "model";
+  | "model"
+  | "artifact";
 
 export const FALLBACK_METIS_PLATFORM_COMMANDS: readonly SlashCommandDescriptor[] =
   [
@@ -62,6 +63,14 @@ export const FALLBACK_METIS_PLATFORM_COMMANDS: readonly SlashCommandDescriptor[]
       source: "metis",
       aliases: ["模型"],
       inputHint: "[provider/]model [effort]",
+      executionKind: "action",
+    },
+    {
+      name: "artifact",
+      description: "查看当前会话的产物文档",
+      source: "metis",
+      aliases: ["文档", "产物", "artifacts"],
+      inputHint: "[文档名]",
       executionKind: "action",
     },
   ];
@@ -299,7 +308,8 @@ export function prepareSlashCommandSubmission(
     platformName === "permission" ||
     platformName === "compact" ||
     platformName === "status" ||
-    platformName === "model"
+    platformName === "model" ||
+    platformName === "artifact"
   ) {
     return { ok: false, error: SLASH_COMMAND_ATTACHMENTS_UNSUPPORTED_ERROR };
   }

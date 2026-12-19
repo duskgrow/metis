@@ -14,6 +14,15 @@ import type {
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (
+      specifier.endsWith(".css") &&
+      context.parentURL?.includes("/renderer/")
+    ) {
+      return {
+        url: "data:text/javascript,export default {};",
+        shortCircuit: true,
+      };
+    }
+    if (
       (specifier.startsWith("./") || specifier.startsWith("../")) &&
       !/\.[cm]?[jt]sx?$/i.test(specifier) &&
       context.parentURL?.includes("/renderer/")

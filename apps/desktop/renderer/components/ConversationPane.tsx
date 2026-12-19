@@ -12,6 +12,7 @@ import {
   Archive,
   ArrowDown,
   ArrowLeft,
+  ArrowUpRight,
   Bot,
   Check,
   CheckCircle2,
@@ -20,6 +21,7 @@ import {
   Copy,
   CornerUpRight,
   FileDiff,
+  FileText,
   Folder,
   FolderPlus,
   FolderTree,
@@ -40,6 +42,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
+import type { MetisSessionArtifact } from "@metis/protocol/runtime";
 import { useMetisBridge } from "../bridge/context";
 import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
 import { getVisibleErrorsFromSnapshot } from "../bridge/scoped-error-store";
@@ -54,7 +57,10 @@ import {
   slashCommandCacheKeyForSession,
 } from "../bridge/slash-commands";
 import { resolveSessionQuotaSnapshot } from "../bridge/quota-store";
-import { findBorrowableSessionId } from "../bridge/snapshot-utils";
+import {
+  emitInfoToast,
+  findBorrowableSessionId,
+} from "../bridge/snapshot-utils";
 import type {
   ActiveWorkspaceContext,
   AuditReceipt,
@@ -80,6 +86,11 @@ import {
   isSessionCwdMissing,
 } from "./ArchiveView";
 import { AssistantBlocks, SystemContextRow } from "./AssistantBlocks";
+import {
+  dispatchOpenArtifact,
+  findArtifactByQuery,
+  getArtifactDisplayTitle,
+} from "./artifacts-utils";
 import { BottomDock } from "./BottomDock";
 import { DeliverablesCard } from "./DeliverablesCard";
 import {
@@ -196,10 +207,12 @@ export interface ConversationPaneProps {
   onOpenDiffFile?: (path: string, turnSeq?: number) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
   onOpenDiff?: () => void;
+  onOpenArtifacts?: () => void;
   onOpenFiles?: () => void;
   onOpenTerminal?: () => void;
   onOpenSettings?: (tab?: SettingsTab) => void;
   diffPanelOpen?: boolean;
+  artifactsPanelOpen?: boolean;
   workspaceHighlightNonce?: number;
   diffComments?: readonly InlineDiffComment[];
   diffCommentsCount?: number;
@@ -533,6 +546,76 @@ function ElapsedTimer({
   );
 }
 
+const MAX_INLINE_ARTIFACT_PILLS = 3;
+
+export function AssistantArtifactsBar({
+  sessionId,
+  artifacts,
+}: {
+  sessionId: string;
+  artifacts: readonly MetisSessionArtifact[];
+}) {
+  if (artifacts.length === 0) return null;
+  const visible = artifacts.slice(0, MAX_INLINE_ARTIFACT_PILLS);
+  const overflow = artifacts.length - visible.length;
+  return (
+    <div
+      className="msg-artifacts-bar"
+      role="group"
+      aria-label="本轮产物文档"
+      data-testid="assistant-artifacts-bar"
+    >
+      {visible.map((artifact) => {
+        const label = getArtifactDisplayTitle(artifact);
+        return (
+          <button
+            key={artifact.id}
+            type="button"
+            className="msg-artifact-pill"
+            title={`${label} · ${artifact.relativePath}`}
+            data-testid="assistant-artifact-pill"
+            data-artifact-id={artifact.id}
+            onClick={() =>
+              dispatchOpenArtifact({
+                sessionId,
+                artifactId: artifact.id,
+                relativePath: artifact.relativePath,
+              })
+            }
+          >
+            <FileText
+              size={12}
+              className="msg-artifact-pill-icon"
+              aria-hidden="true"
+            />
+            <span className="msg-artifact-pill-name">{label}</span>
+            <span className="msg-artifact-pill-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="msg-artifact-pill-tag">产物</span>
+            <ArrowUpRight
+              size={11}
+              className="msg-artifact-pill-arrow"
+              aria-hidden="true"
+            />
+          </button>
+        );
+      })}
+      {overflow > 0 && (
+        <button
+          type="button"
+          className="msg-artifact-pill msg-artifact-overflow tnum"
+          title={`查看全部 ${artifacts.length} 个产物文档`}
+          data-testid="assistant-artifact-overflow"
+          onClick={() => dispatchOpenArtifact({ sessionId })}
+        >
+          +{overflow}
+        </button>
+      )}
+    </div>
+  );
+}
+
 function AssistantFooter({
   msg,
   isActiveTurn,
@@ -766,10 +849,12 @@ export function ConversationPane({
   onOpenDiffFile,
   onOpenFile,
   onOpenDiff,
+  onOpenArtifacts,
   onOpenFiles,
   onOpenTerminal,
   onOpenSettings,
   diffPanelOpen = false,
+  artifactsPanelOpen = false,
   workspaceHighlightNonce = 0,
   diffComments,
   diffCommentsCount,
@@ -1977,6 +2062,43 @@ export function ConversationPane({
     onSendPrompt(session.id, text, mode);
     return undefined;
   };
+  const handleExecuteArtifactCommand = useCallback(
+    async (query: string) => {
+      if (!session) return;
+      let list: readonly MetisSessionArtifact[] = session.artifacts ?? [];
+      if (
+        list.length === 0 &&
+        !session.isDraft &&
+        !hostOffline &&
+        bridge.listSessionArtifacts
+      ) {
+        try {
+          list = await bridge.listSessionArtifacts(session.id);
+        } catch {
+          list = session.artifacts ?? [];
+        }
+      }
+      if (list.length === 0) {
+        emitInfoToast("当前会话暂无产物文档");
+        return;
+      }
+      const trimmed = query.trim();
+      const matched = findArtifactByQuery(list, trimmed);
+      if (trimmed && !matched) {
+        emitInfoToast(`未找到匹配「${trimmed}」的产物文档，已打开产物列表`);
+        dispatchOpenArtifact({ sessionId: session.id });
+        return;
+      }
+      dispatchOpenArtifact({
+        sessionId: session.id,
+        ...(matched
+          ? { artifactId: matched.id, relativePath: matched.relativePath }
+          : {}),
+      });
+    },
+    [bridge, hostOffline, session],
+  );
+
   const handleEditAndFork = async (
     target: { readonly atSeq?: number; readonly cursorId?: string },
     content: string,
@@ -2047,6 +2169,7 @@ export function ConversationPane({
         gitStatus={sessionGitStatus}
         sidebarOpen={sidebarOpen}
         diffPanelOpen={diffPanelOpen}
+        artifactsPanelOpen={artifactsPanelOpen}
         workspaceHighlightNonce={workspaceHighlightNonce}
         density={density}
         onChangeDensity={setDensityOverride}
@@ -2063,6 +2186,7 @@ export function ConversationPane({
         }
         onExportMarkdown={handleExportMarkdown}
         onOpenDiff={onOpenDiff}
+        onOpenArtifacts={onOpenArtifacts}
         onOpenSettings={onOpenSettings}
         onSwitchWorkspace={(hostId, project) => onCreateSession(hostId, project)}
         onCreateSessionInWorktree={(hostId, project, cfg) =>
@@ -2637,6 +2761,12 @@ export function ConversationPane({
                         }
                       />
                     )}
+                    {msg.artifacts && msg.artifacts.length > 0 && (
+                      <AssistantArtifactsBar
+                        sessionId={session.id}
+                        artifacts={msg.artifacts}
+                      />
+                    )}
                     <AssistantFooter
                       msg={msg}
                       isActiveTurn={isActiveTurn}
@@ -3003,6 +3133,7 @@ export function ConversationPane({
             onFocusComposer={onFocusComposer}
             onOpenModelSettings={onOpenModelSettings}
             onCompactContext={onCompactContext}
+            onExecuteArtifactCommand={handleExecuteArtifactCommand}
             activeModels={nodeModels}
             configurableProviders={nodeProviders}
             effortByModel={snapshot.effortByModel}

@@ -16,6 +16,8 @@ import {
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
   parseMetisQuestionMode,
+  parseMetisSessionArtifactKind,
+  parseMetisSessionArtifactSource,
   parseQuotaErrorCode,
   parseQuotaMeterStatus,
   parseQuotaPoolState,
@@ -56,6 +58,10 @@ import {
   type HostRuntimeCapabilities,
   type HostRuntimeEngineDescriptor,
   type HostSessionArchiveRequest,
+  type HostSessionArtifactReadQuery,
+  type HostSessionArtifactReadResponse,
+  type HostSessionArtifactsQuery,
+  type HostSessionArtifactsResponse,
   type HostSessionAttachmentRequest,
   type HostSessionAttachmentResponse,
   type HostSessionCancelRequest,
@@ -93,6 +99,8 @@ import {
   type MetisPermissionRequestOption,
   type MetisPlanEntry,
   type MetisPlanSnapshot,
+  type MetisSessionArtifact,
+  type MetisSessionArtifactContent,
   type MetisSessionEvent,
   type MetisSessionEventBase,
   type MetisTurnTelemetry,
@@ -147,6 +155,10 @@ export interface MetisRuntimeClient {
     query: HostSessionEventsQuery,
     options?: { readonly signal?: AbortSignal },
   ): Promise<HostSessionEventsResponse>
+  listSessionArtifacts(sessionId: string): Promise<HostSessionArtifactsResponse>
+  readSessionArtifact(
+    query: HostSessionArtifactReadQuery,
+  ): Promise<HostSessionArtifactReadResponse>
 }
 
 const SLASH_COMMAND_SOURCES: ReadonlySet<string> = new Set<SlashCommandSource>([
@@ -1256,6 +1268,86 @@ function normalizeStringArray(raw: unknown): string[] | undefined {
   return out.length > 0 ? out : undefined
 }
 
+function normalizeSessionArtifact(
+  value: unknown,
+  fallbackSessionId?: string,
+): MetisSessionArtifact | undefined {
+  if (!isRecord(value)) return undefined
+  const id = nonEmptyString(value.id)
+  const sessionId = nonEmptyString(value.sessionId) ?? fallbackSessionId
+  const relativePath = nonEmptyString(value.relativePath)
+  const kind = parseMetisSessionArtifactKind(value.kind)
+  const source = parseMetisSessionArtifactSource(value.source)
+  if (!id || !sessionId || !relativePath || !kind || !source) return undefined
+
+  const fallbackName = relativePath.split('/').filter(Boolean).pop() ?? relativePath
+  const name = nonEmptyString(value.name) ?? fallbackName
+  const title = nonEmptyString(value.title)
+  const summary = nonEmptyString(value.summary)
+  const artifactType = nonEmptyString(value.artifactType)
+  const mimeType =
+    nonEmptyString(value.mimeType) ??
+    (kind === 'markdown'
+      ? 'text/markdown'
+      : kind === 'image'
+        ? 'application/octet-stream'
+        : 'text/plain')
+  const bytes = nonNegativeInt(value.bytes) ?? 0
+  const updatedAtMs = finiteNumber(value.updatedAtMs) ?? 0
+  const revision = nonEmptyString(value.revision) ?? `${updatedAtMs}:${bytes}`
+
+  return {
+    id,
+    sessionId,
+    name,
+    ...(title !== undefined ? { title } : {}),
+    ...(summary !== undefined ? { summary } : {}),
+    ...(artifactType !== undefined ? { artifactType } : {}),
+    kind,
+    relativePath,
+    mimeType,
+    bytes,
+    updatedAtMs,
+    revision,
+    source,
+  }
+}
+
+function normalizeSessionArtifactsList(
+  raw: unknown,
+  fallbackSessionId?: string,
+): MetisSessionArtifact[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: MetisSessionArtifact[] = []
+  const seenIds = new Set<string>()
+  for (const item of raw) {
+    const artifact = normalizeSessionArtifact(item, fallbackSessionId)
+    if (!artifact || seenIds.has(artifact.id)) continue
+    seenIds.add(artifact.id)
+    out.push(artifact)
+  }
+  return out
+}
+
+function normalizeSessionArtifactContent(
+  raw: unknown,
+  fallbackSessionId?: string,
+): MetisSessionArtifactContent | undefined {
+  if (!isRecord(raw)) return undefined
+  const artifact = normalizeSessionArtifact(raw.artifact, fallbackSessionId)
+  if (!artifact) return undefined
+  const encoding = raw.encoding === 'utf8' || raw.encoding === 'base64' ? raw.encoding : undefined
+  if (!encoding) return undefined
+  if (typeof raw.content !== 'string') return undefined
+  const truncated = typeof raw.truncated === 'boolean' ? raw.truncated : undefined
+  return {
+    artifact,
+    encoding,
+    content: raw.content,
+    ...(truncated !== undefined ? { truncated } : {}),
+  }
+}
+
 function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined {
   if (!isRecord(value)) return undefined
   const sessionId = nonEmptyString(value.sessionId)
@@ -1319,6 +1411,8 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
   const latestCursorId = nonEmptyString(value.latestCursorId)
   const additionalDirectories = normalizeUniqueStringList(value.additionalDirectories)
   const mcpServerNames = normalizeUniqueStringList(value.mcpServerNames)
+  const artifacts = normalizeSessionArtifactsList(value.artifacts, sessionId)
+  const artifactCount = nonNegativeInt(value.artifactCount)
 
   return {
     sessionId,
@@ -1370,6 +1464,8 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
     ...(latestCursorId !== undefined ? { latestCursorId } : {}),
     ...(additionalDirectories !== undefined ? { additionalDirectories } : {}),
     ...(mcpServerNames !== undefined ? { mcpServerNames } : {}),
+    ...(artifactCount !== undefined ? { artifactCount } : {}),
+    ...(artifacts !== undefined ? { artifacts } : {}),
     capabilities: normalizeCapabilities(value.capabilities),
   }
 }
@@ -2013,6 +2109,17 @@ function normalizeMetisSessionEvent(
         ...(turnIndex !== undefined ? { turnIndex } : {}),
       }
     }
+    case 'artifact_update': {
+      const artifacts = normalizeSessionArtifactsList(raw.artifacts, base.sessionId)
+      if (artifacts === undefined) return undefined
+      const changedIds = normalizeUniqueStringList(raw.changedIds)
+      return {
+        ...base,
+        kind: 'artifact_update',
+        artifacts,
+        ...(changedIds !== undefined && changedIds.length > 0 ? { changedIds } : {}),
+      }
+    }
     default:
       return undefined
   }
@@ -2074,6 +2181,8 @@ function normalizeSessionEventsResponse(
   const subagentName = nonEmptyString(raw.subagentName)
   const subagentCanCancel =
     typeof raw.subagentCanCancel === 'boolean' ? raw.subagentCanCancel : undefined
+  const artifacts = normalizeSessionArtifactsList(raw.artifacts, sessionId)
+  const artifactCount = nonNegativeInt(raw.artifactCount)
   const capabilities = isRecord(raw.capabilities)
     ? normalizeCapabilities(raw.capabilities)
     : undefined
@@ -2107,6 +2216,8 @@ function normalizeSessionEventsResponse(
     ...(subagentLabel !== undefined ? { subagentLabel } : {}),
     ...(subagentName !== undefined ? { subagentName } : {}),
     ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
+    ...(artifactCount !== undefined ? { artifactCount } : {}),
+    ...(artifacts !== undefined ? { artifacts } : {}),
     ...(capabilities !== undefined ? { capabilities } : {}),
     ...(session !== undefined ? { session } : {}),
     ...(engine !== undefined ? { engine } : {}),
@@ -2211,6 +2322,28 @@ export function buildSessionAttachmentPath(req: HostSessionAttachmentRequest): s
   const originalHeight = nonNegativeInt(req.originalHeight)
   if (originalHeight !== undefined) params.set('originalHeight', String(originalHeight))
   return `${METIS_RUNTIME_ROUTES.sessionAttachment}?${params.toString()}`
+}
+
+/** Build the GET path + encoded query string for `METIS_RUNTIME_ROUTES.sessionArtifacts`. */
+export function buildSessionArtifactsPath(
+  query: HostSessionArtifactsQuery | HostSessionArtifactReadQuery,
+): string {
+  const sessionId = requireSessionId(query.sessionId, 'buildSessionArtifactsPath')
+  const params = new URLSearchParams()
+  params.set('sessionId', sessionId)
+  if ('artifactId' in query) {
+    const artifactId = nonEmptyString(query.artifactId)
+    if (artifactId !== undefined) {
+      params.set('artifactId', artifactId)
+    }
+  }
+  if ('relativePath' in query) {
+    const relativePath = nonEmptyString(query.relativePath)
+    if (relativePath !== undefined) {
+      params.set('relativePath', relativePath)
+    }
+  }
+  return `${METIS_RUNTIME_ROUTES.sessionArtifacts}?${params.toString()}`
 }
 
 /**
@@ -2856,6 +2989,45 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
           ? await transport.fetchJson(path, { signal: options.signal })
           : await transport.fetchJson(path)
       return normalizeSessionEventsResponse(raw, query)
+    },
+
+    async listSessionArtifacts(sessionId: string): Promise<HostSessionArtifactsResponse> {
+      const resolvedSessionId = requireSessionId(sessionId, 'listSessionArtifacts')
+      const path = buildSessionArtifactsPath({ sessionId: resolvedSessionId })
+      const raw = await transport.fetchJson(path)
+      assertNotErrorResponse(raw, 'listSessionArtifacts')
+      const responseSessionId =
+        (isRecord(raw) ? nonEmptyString(raw.sessionId) : undefined) ?? resolvedSessionId
+      const artifacts = isRecord(raw)
+        ? (normalizeSessionArtifactsList(raw.artifacts, responseSessionId) ?? [])
+        : []
+      return {
+        sessionId: responseSessionId,
+        artifacts,
+      }
+    },
+
+    async readSessionArtifact(
+      query: HostSessionArtifactReadQuery,
+    ): Promise<HostSessionArtifactReadResponse> {
+      const sessionId = requireSessionId(query.sessionId, 'readSessionArtifact')
+      const artifactId = nonEmptyString(query.artifactId)
+      const relativePath = nonEmptyString(query.relativePath)
+      if (!artifactId && !relativePath) {
+        throw new Error('metis-client: readSessionArtifact requires artifactId or relativePath')
+      }
+      const path = buildSessionArtifactsPath({
+        sessionId,
+        ...(artifactId !== undefined ? { artifactId } : {}),
+        ...(relativePath !== undefined ? { relativePath } : {}),
+      })
+      const raw = await transport.fetchJson(path)
+      assertNotErrorResponse(raw, 'readSessionArtifact')
+      if (!isRecord(raw) || raw.content === null || raw.content === undefined) {
+        return { content: null }
+      }
+      const content = normalizeSessionArtifactContent(raw.content, sessionId) ?? null
+      return { content }
     },
   }
 }

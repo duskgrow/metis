@@ -1382,6 +1382,44 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       }
       return { ok: true };
     },
+    async listSessionArtifacts(sessionId) {
+      const target =
+        state.draftSession?.id === sessionId
+          ? state.draftSession
+          : state.sessions.find((s) => s.id === sessionId);
+      return target?.artifacts ? target.artifacts.map((a) => ({ ...a })) : [];
+    },
+    async readSessionArtifact(sessionId, query) {
+      const target = state.sessions.find((s) => s.id === sessionId);
+      const list = target?.artifacts ?? [];
+      const hit = list.find(
+        (a) =>
+          (query.artifactId && a.id === query.artifactId) ||
+          (query.relativePath && a.relativePath === query.relativePath),
+      );
+      if (!hit) return null;
+      if (hit.kind === "image") {
+        return {
+          artifact: { ...hit },
+          encoding: "base64",
+          content: "",
+        };
+      }
+      return {
+        artifact: { ...hit },
+        encoding: "utf8",
+        content: hit.summary
+          ? `# ${hit.title ?? hit.name}\n\n${hit.summary}\n`
+          : `# ${hit.title ?? hit.name}\n`,
+      };
+    },
+    markArtifactsRead(sessionId) {
+      const target = state.sessions.find((s) => s.id === sessionId);
+      if (target && target.hasUnreadArtifacts) {
+        target.hasUnreadArtifacts = false;
+        emit();
+      }
+    },
     async openExternalUrl(url) {
       const check = sanitizeExternalElicitationUrl(url);
       if (!check.safe || !check.url) {

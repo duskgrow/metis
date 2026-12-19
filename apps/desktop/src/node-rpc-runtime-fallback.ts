@@ -11,6 +11,8 @@ import {
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
   parseMetisQuestionMode,
+  parseMetisSessionArtifactKind,
+  parseMetisSessionArtifactSource,
   parseQuotaErrorCode,
   parseQuotaMeterStatus,
   parseQuotaPoolState,
@@ -44,6 +46,7 @@ import {
   type MetisPlanSnapshot,
   type MetisPromptAttachment,
   type MetisPromptResourceLink,
+  type MetisSessionArtifact,
   type MetisSessionEvent,
   type MetisSessionEventBase,
   type MetisTurnTelemetry,
@@ -1316,6 +1319,67 @@ function normalizeLegacyAcpCommands(
   return out;
 }
 
+function normalizeLegacySessionArtifact(
+  raw: unknown,
+  fallbackSessionId: string,
+): MetisSessionArtifact | undefined {
+  if (!isRecord(raw)) return undefined;
+  const id = strTrim(raw, "id");
+  const name = strTrim(raw, "name");
+  const relativePath = strTrim(raw, "relativePath");
+  const mimeType = strTrim(raw, "mimeType");
+  const revision = strTrim(raw, "revision");
+  const kind = parseMetisSessionArtifactKind(raw.kind);
+  const source = parseMetisSessionArtifactSource(raw.source);
+  const bytes = nonNegInt(raw.bytes);
+  const updatedAtMs = finiteNum(raw, "updatedAtMs");
+  if (
+    !id ||
+    !name ||
+    !relativePath ||
+    !mimeType ||
+    !revision ||
+    !kind ||
+    !source ||
+    bytes === undefined ||
+    updatedAtMs === undefined
+  ) {
+    return undefined;
+  }
+  const sessionId = strTrim(raw, "sessionId") ?? fallbackSessionId;
+  const title = strTrim(raw, "title");
+  const summary = strTrim(raw, "summary");
+  const artifactType = strTrim(raw, "artifactType");
+  return {
+    id,
+    sessionId,
+    name,
+    ...(title ? { title } : {}),
+    ...(summary ? { summary } : {}),
+    ...(artifactType ? { artifactType } : {}),
+    kind,
+    relativePath,
+    mimeType,
+    bytes,
+    updatedAtMs,
+    revision,
+    source,
+  };
+}
+
+function normalizeLegacySessionArtifactsList(
+  raw: unknown,
+  fallbackSessionId: string,
+): MetisSessionArtifact[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: MetisSessionArtifact[] = [];
+  for (const item of raw) {
+    const normalized = normalizeLegacySessionArtifact(item, fallbackSessionId);
+    if (normalized) out.push(normalized);
+  }
+  return out;
+}
+
 export function convertLegacyAcpSessionSummary(
   raw: unknown,
 ): HostSessionSummary | undefined {
@@ -1398,6 +1462,10 @@ export function convertLegacyAcpSessionSummary(
   };
   const additionalDirectories = normalizeStrList(raw.additionalDirectories);
   const mcpServerNames = normalizeStrList(raw.mcpServerNames);
+  const artifacts = normalizeLegacySessionArtifactsList(raw.artifacts, sessionId);
+  const artifactCount =
+    nonNegInt(raw.artifactCount) ??
+    (artifacts !== undefined ? artifacts.length : undefined);
   const state = mapAcpStateToHostState(
     strTrim(raw, "state"),
     archived,
@@ -1450,6 +1518,8 @@ export function convertLegacyAcpSessionSummary(
     ...(latestCursorId ? { latestCursorId } : {}),
     ...(additionalDirectories ? { additionalDirectories } : {}),
     ...(mcpServerNames ? { mcpServerNames } : {}),
+    ...(artifacts !== undefined ? { artifacts } : {}),
+    ...(artifactCount !== undefined ? { artifactCount } : {}),
     capabilities: mergeLegacyRuntimeCapabilities(
       LEGACY_ACP_CAPABILITIES,
       raw.capabilities,
@@ -2396,6 +2466,25 @@ function convertLegacyAcpEventEnvelope(
         ...(turnIndex !== undefined ? { turnIndex } : {}),
       };
     }
+    case "artifact_update": {
+      const artifacts = normalizeLegacySessionArtifactsList(
+        ev.artifacts,
+        sessionId,
+      );
+      if (artifacts === undefined) return undefined;
+      const changedIds = Array.isArray(ev.changedIds)
+        ? ev.changedIds
+            .filter((item): item is string => typeof item === "string")
+            .map((item) => item.trim())
+            .filter(Boolean)
+        : undefined;
+      return {
+        ...base,
+        kind: "artifact_update",
+        artifacts,
+        ...(changedIds && changedIds.length > 0 ? { changedIds } : {}),
+      };
+    }
     default:
       return undefined;
   }
@@ -2557,6 +2646,13 @@ export function convertLegacyAcpSessionEventsResponse(
         raw.capabilities,
       )
     : session?.capabilities;
+  const responseArtifacts =
+    normalizeLegacySessionArtifactsList(raw.artifacts, sessionId) ??
+    session?.artifacts;
+  const responseArtifactCount =
+    nonNegInt(raw.artifactCount) ??
+    session?.artifactCount ??
+    (responseArtifacts !== undefined ? responseArtifacts.length : undefined);
 
   return {
     sessionId,
@@ -2597,6 +2693,10 @@ export function convertLegacyAcpSessionEventsResponse(
     ...(session?.subagentName ? { subagentName: session.subagentName } : {}),
     ...(session?.subagentCanCancel !== undefined
       ? { subagentCanCancel: session.subagentCanCancel }
+      : {}),
+    ...(responseArtifacts !== undefined ? { artifacts: responseArtifacts } : {}),
+    ...(responseArtifactCount !== undefined
+      ? { artifactCount: responseArtifactCount }
       : {}),
     ...(responseCapabilities ? { capabilities: responseCapabilities } : {}),
     ...(session ? { session } : {}),

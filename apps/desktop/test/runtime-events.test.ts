@@ -1872,3 +1872,188 @@ test("applyMetisSessionEventsToDesktopState keeps explicit messageId cursor_upda
   assert.equal(msgs[2]?.cursorId, "cur-a2");
   assert.equal(state.sessions[0]?.latestCursorId, "cur-a2");
 });
+
+test("M7 artifact_update updates session.artifacts, sets hasUnreadArtifacts, attaches changed artifacts onto latest assistant message (Scheme B), and syncs response.artifacts", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [
+    makeSession("acp-art-1", {
+      provider: "acp:agy",
+      engineLabel: "Antigravity",
+      status: "running",
+    }),
+  ];
+
+  const planV1 = {
+    id: "art-plan",
+    sessionId: "acp-art-1",
+    name: "implementation_plan.md",
+    relativePath: "implementation_plan.md",
+    kind: "markdown" as const,
+    title: "M7 实现计划",
+    bytes: 1200,
+    updatedAtMs: 1_700_000_300_000,
+    revision: "1",
+    mimeType: "text/markdown",
+    source: "agy-brain" as const,
+  };
+  const planV2 = {
+    ...planV1,
+    bytes: 1560,
+    updatedAtMs: 1_700_000_305_000,
+    revision: "2",
+  };
+  const diagramV1 = {
+    id: "art-arch",
+    sessionId: "acp-art-1",
+    name: "architecture.svg",
+    relativePath: "diagrams/architecture.svg",
+    kind: "image" as const,
+    title: "架构图",
+    bytes: 4200,
+    updatedAtMs: 1_700_000_306_000,
+    revision: "1",
+    mimeType: "image/svg+xml",
+    source: "agy-brain" as const,
+  };
+
+  // 1. Assistant streams + first artifact_update arrives with changedIds
+  const r1 = applyMetisSessionEventsToDesktopState(state, "local", {
+    sessionId: "acp-art-1",
+    protocol: "acp",
+    lastSeq: 3,
+    hasMore: false,
+    state: "running",
+    events: [
+      {
+        seq: 1,
+        sessionId: "acp-art-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_299_000,
+        kind: "user_message",
+        id: "u-1",
+        text: "请制定 M7 方案",
+      },
+      {
+        seq: 2,
+        sessionId: "acp-art-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_299_500,
+        kind: "assistant_delta",
+        messageId: "a-1",
+        text: "已生成方案文档。",
+      },
+      {
+        seq: 3,
+        sessionId: "acp-art-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_300_000,
+        kind: "artifact_update",
+        artifacts: [planV1],
+        changedIds: ["art-plan"],
+      },
+    ],
+  });
+
+  assert.equal(r1.changed, true);
+  const sess = state.sessions[0]!;
+  assert.equal(sess.artifactCount, 1);
+  assert.equal(sess.artifacts?.length, 1);
+  assert.equal(sess.artifacts?.[0]?.revision, "1");
+  assert.equal(sess.hasUnreadArtifacts, true);
+
+  const a1 = state.messagesBySession["acp-art-1"]?.find((m) => m.id === "a-1");
+  assert.equal(a1?.artifacts?.length, 1);
+  assert.equal(a1?.artifacts?.[0]?.id, "art-plan");
+  assert.equal(a1?.artifacts?.[0]?.revision, "1");
+
+  // User clears unread flag
+  sess.hasUnreadArtifacts = false;
+
+  // 2. Subsequent artifact_update updates plan revision to 2 and adds diagramV1 (dedup by id)
+  const r2 = applyMetisSessionEventsToDesktopState(state, "local", {
+    sessionId: "acp-art-1",
+    protocol: "acp",
+    lastSeq: 4,
+    hasMore: false,
+    state: "idle",
+    events: [
+      {
+        seq: 4,
+        sessionId: "acp-art-1",
+        protocol: "acp",
+        timestampMs: 1_700_000_306_000,
+        kind: "artifact_update",
+        artifacts: [planV2, diagramV1],
+        changedIds: ["art-plan", "art-arch"],
+      },
+    ],
+  });
+  assert.equal(r2.changed, true);
+  assert.equal(sess.artifactCount, 2);
+  assert.equal(sess.hasUnreadArtifacts, true);
+  assert.equal(a1?.artifacts?.length, 2);
+  assert.equal(a1?.artifacts?.[0]?.id, "art-plan");
+  assert.equal(a1?.artifacts?.[0]?.revision, "2");
+  assert.equal(a1?.artifacts?.[1]?.id, "art-arch");
+
+  // 3. Replay batch (isReplay: true) must NOT spuriously set hasUnreadArtifacts
+  const replayState = buildInitialLiveSnapshot();
+  replayState.hosts = [makeHost()] as never;
+  replayState.sessions = [makeSession("acp-art-replay")];
+  applyMetisSessionEventsToDesktopState(
+    replayState,
+    "local",
+    {
+      sessionId: "acp-art-replay",
+      protocol: "acp",
+      lastSeq: 2,
+      hasMore: false,
+      state: "idle",
+      events: [
+        {
+          seq: 1,
+          sessionId: "acp-art-replay",
+          protocol: "acp",
+          timestampMs: 1_700_000_310_000,
+          kind: "assistant_message",
+          id: "a-r1",
+          text: "历史回复",
+        },
+        {
+          seq: 2,
+          sessionId: "acp-art-replay",
+          protocol: "acp",
+          timestampMs: 1_700_000_311_000,
+          kind: "artifact_update",
+          artifacts: [planV1],
+          changedIds: ["art-plan"],
+        },
+      ],
+    },
+    { isReplay: true },
+  );
+  assert.equal(replayState.sessions[0]?.artifactCount, 1);
+  assert.notEqual(replayState.sessions[0]?.hasUnreadArtifacts, true);
+  assert.equal(
+    replayState.messagesBySession["acp-art-replay"]?.[0]?.artifacts?.[0]?.id,
+    "art-plan",
+  );
+
+  // 4. Top-level response.artifacts & artifactCount sync without artifact_update event
+  const syncState = buildInitialLiveSnapshot();
+  syncState.hosts = [makeHost()] as never;
+  syncState.sessions = [makeSession("acp-art-sync")];
+  const rSync = applyMetisSessionEventsToDesktopState(syncState, "local", {
+    sessionId: "acp-art-sync",
+    protocol: "acp",
+    lastSeq: 0,
+    hasMore: false,
+    artifacts: [planV2],
+    artifactCount: 1,
+    events: [],
+  });
+  assert.equal(rSync.changed, true);
+  assert.equal(syncState.sessions[0]?.artifactCount, 1);
+  assert.equal(syncState.sessions[0]?.artifacts?.[0]?.id, "art-plan");
+});

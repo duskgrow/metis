@@ -9,6 +9,8 @@ import {
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
   parseMetisQuestionMode,
+  parseMetisSessionArtifactKind,
+  parseMetisSessionArtifactSource,
   sanitizeExternalElicitationUrl,
   type HostElicitationFieldSchema,
   type HostElicitationFormSchema,
@@ -22,6 +24,7 @@ import {
   type MetisPermissionRequestOption,
   type MetisPlanEntry,
   type MetisPlanSnapshot,
+  type MetisSessionArtifact,
   type MetisSessionEvent,
   type MetisSessionEventBase,
   type SlashCommandDescriptor,
@@ -450,6 +453,59 @@ function normalizePlanEntries(rawEntries: unknown): MetisPlanEntry[] {
       content,
       ...(priority ? { priority } : {}),
       status,
+    })
+  }
+  return out
+}
+
+function normalizeSessionArtifactsFromRaw(
+  sessionId: string,
+  rawArtifacts: unknown,
+): MetisSessionArtifact[] {
+  if (!Array.isArray(rawArtifacts)) return []
+  const out: MetisSessionArtifact[] = []
+  for (const item of rawArtifacts) {
+    if (!isRecord(item)) continue
+    const id = optStr(item.id)
+    const name = optStr(item.name)
+    const relativePath = optStr(item.relativePath)
+    const mimeType = optStr(item.mimeType)
+    const revision = optStr(item.revision)
+    const kind = parseMetisSessionArtifactKind(item.kind)
+    const source = parseMetisSessionArtifactSource(item.source)
+    const bytes = finiteNumber(item.bytes)
+    const updatedAtMs = finiteNumber(item.updatedAtMs)
+    if (
+      !id ||
+      !name ||
+      !relativePath ||
+      !mimeType ||
+      !revision ||
+      !kind ||
+      !source ||
+      bytes === undefined ||
+      bytes < 0 ||
+      updatedAtMs === undefined
+    ) {
+      continue
+    }
+    const title = optStr(item.title)
+    const summary = optStr(item.summary)
+    const artifactType = optStr(item.artifactType)
+    out.push({
+      id,
+      sessionId: optStr(item.sessionId) ?? sessionId,
+      name,
+      ...(title ? { title } : {}),
+      ...(summary ? { summary } : {}),
+      ...(artifactType ? { artifactType } : {}),
+      kind,
+      relativePath,
+      mimeType,
+      bytes,
+      updatedAtMs,
+      revision,
+      source,
     })
   }
   return out
@@ -1293,6 +1349,22 @@ export function normalizeAcpEventsToMetis(
           cursorId,
           ...(messageId ? { messageId } : {}),
           ...(turnIndex !== undefined ? { turnIndex } : {}),
+        })
+        break
+      }
+
+      case 'artifact_update': {
+        const artifacts = normalizeSessionArtifactsFromRaw(sessionId, ev.artifacts)
+        const changedIds = Array.isArray(ev.changedIds)
+          ? ev.changedIds.filter(
+              (item): item is string => typeof item === 'string' && item.trim().length > 0,
+            )
+          : undefined
+        pushEvent({
+          ...base,
+          kind: 'artifact_update',
+          artifacts,
+          ...(changedIds !== undefined ? { changedIds } : {}),
         })
         break
       }

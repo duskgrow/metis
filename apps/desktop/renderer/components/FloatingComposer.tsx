@@ -31,6 +31,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { parseSlashCommandLine } from "@metis/protocol/runtime";
 import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
 import { validateWorktreeBranchName } from "../bridge/electron-actions";
 import {
@@ -47,7 +48,10 @@ import {
   FALLBACK_METIS_PLATFORM_COMMANDS,
   filterSlashCommands,
   formatSlashCommandSourceLabel,
+  resolvePlatformCommandName,
+  SLASH_COMMAND_ATTACHMENTS_UNSUPPORTED_ERROR,
 } from "../bridge/slash-commands";
+import { emitInfoToast } from "../bridge/snapshot-utils";
 import type {
   ComposerAttachment,
   ConfigurableProviderInfo,
@@ -65,6 +69,10 @@ import type {
 import type { DiffCommentPayload } from "../bridge/types-session";
 import { useKeyboard } from "../keyboard/context";
 import { isMacPlatform } from "../keyboard/registry";
+import {
+  dispatchOpenArtifact,
+  findArtifactByQuery,
+} from "./artifacts-utils";
 import { ImageLightbox, type LightboxImage } from "./MediaAttachments";
 import {
   canAttachAdditionalDirectories,
@@ -117,6 +125,7 @@ interface FloatingComposerProps {
   onFocusComposer?: () => void;
   onOpenModelSettings?: (provider?: string) => void;
   onCompactContext?: () => void;
+  onExecuteArtifactCommand?: (query: string) => void | Promise<void>;
   activeModels?: readonly ModelCatalogEntry[];
   configurableProviders?: readonly ConfigurableProviderInfo[];
   effortByModel?: Readonly<Record<string, string>>;
@@ -362,6 +371,7 @@ export function FloatingComposer({
   onFocusComposer,
   onOpenModelSettings,
   onCompactContext,
+  onExecuteArtifactCommand,
   activeModels = [],
   configurableProviders = [],
   effortByModel = {},
@@ -911,13 +921,6 @@ export function FloatingComposer({
     const clean = draft.trim();
     if ((!clean && !hasSubmittableAttachment) || disabled || session.archived)
       return;
-    if (noModelConfigured) {
-      setNeedModelWarn(true);
-      return;
-    }
-    if (draftBranchError) return;
-    setSendError(null);
-    setAttachmentError(null);
     const diffAttachment: ComposerAttachment[] =
       effectiveDiffCommentsCount > 0
         ? [
@@ -929,6 +932,47 @@ export function FloatingComposer({
           ]
         : [];
     const merged: ComposerAttachment[] = [...attachments, ...diffAttachment];
+    const parsedSlash = clean ? parseSlashCommandLine(clean) : undefined;
+    if (
+      parsedSlash &&
+      !isSubagent &&
+      resolvePlatformCommandName(parsedSlash.name) === "artifact"
+    ) {
+      if (merged.length > 0) {
+        setSendError(SLASH_COMMAND_ATTACHMENTS_UNSUPPORTED_ERROR);
+        return;
+      }
+      setSendError(null);
+      setAttachmentError(null);
+      setDraft("");
+      setCursorPos(null);
+      setDismissedTokenKey(null);
+      setPreviewChipId(null);
+      if (onExecuteArtifactCommand) {
+        void onExecuteArtifactCommand(parsedSlash.args);
+      } else {
+        const list = session.artifacts ?? [];
+        if (list.length === 0) {
+          emitInfoToast("当前会话暂无产物文档");
+        } else {
+          const matched = findArtifactByQuery(list, parsedSlash.args);
+          dispatchOpenArtifact({
+            sessionId: session.id,
+            ...(matched
+              ? { artifactId: matched.id, relativePath: matched.relativePath }
+              : {}),
+          });
+        }
+      }
+      return;
+    }
+    if (noModelConfigured) {
+      setNeedModelWarn(true);
+      return;
+    }
+    if (draftBranchError) return;
+    setSendError(null);
+    setAttachmentError(null);
     const prevDraft = draft;
     const prevAttachments = attachments;
     const submitSessionId = session.id;

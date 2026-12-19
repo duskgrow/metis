@@ -501,6 +501,19 @@ export function mergeNodeSessions(
       s.mcpServerNames !== undefined
         ? [...s.mcpServerNames]
         : prev.mcpServerNames;
+    const nextArtifacts =
+      s.artifacts !== undefined
+        ? s.artifacts.map((a) => ({ ...a }))
+        : prev.artifacts;
+    const nextArtifactCount =
+      s.artifactCount !== undefined
+        ? s.artifactCount
+        : s.artifacts !== undefined
+          ? s.artifacts.length
+          : prev.artifactCount;
+    const nextHasUnreadArtifacts = s.archived
+      ? false
+      : (s.hasUnreadArtifacts ?? prev.hasUnreadArtifacts);
     return {
       ...s,
       project: wt.project,
@@ -586,6 +599,15 @@ export function mergeNodeSessions(
         : {}),
       ...(nextMcpServerNames !== undefined
         ? { mcpServerNames: [...nextMcpServerNames] }
+        : {}),
+      ...(nextArtifacts !== undefined
+        ? { artifacts: nextArtifacts.map((a) => ({ ...a })) }
+        : {}),
+      ...(nextArtifactCount !== undefined
+        ? { artifactCount: nextArtifactCount }
+        : {}),
+      ...(nextHasUnreadArtifacts !== undefined
+        ? { hasUnreadArtifacts: nextHasUnreadArtifacts }
         : {}),
       provider: s.provider ?? prev.provider,
       model: s.model ?? prev.model,
@@ -1191,6 +1213,14 @@ export function normalizeHostSessionSummaries(
       ...(summary.mcpServerNames && summary.mcpServerNames.length > 0
         ? { mcpServerNames: [...summary.mcpServerNames] }
         : {}),
+      ...(summary.artifacts !== undefined
+        ? { artifacts: summary.artifacts.map((a) => ({ ...a })) }
+        : {}),
+      ...(summary.artifactCount !== undefined
+        ? { artifactCount: summary.artifactCount }
+        : summary.artifacts !== undefined
+          ? { artifactCount: summary.artifacts.length }
+          : {}),
       telemetry,
     };
 

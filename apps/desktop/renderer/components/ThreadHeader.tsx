@@ -12,6 +12,7 @@ import {
   CornerUpRight,
   Download,
   FileDiff,
+  FileText,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -67,6 +68,7 @@ interface ThreadHeaderProps {
   gitStatus?: WorkspaceGitStatus;
   sidebarOpen: boolean;
   diffPanelOpen?: boolean;
+  artifactsPanelOpen?: boolean;
   workspaceHighlightNonce?: number;
   density: ReadingDensity;
   onChangeDensity: (d: ReadingDensity) => void;
@@ -79,6 +81,7 @@ interface ThreadHeaderProps {
   onRequestDeleteSession?: (session: SessionItem) => void;
   onExportMarkdown?: (id: string) => void;
   onOpenDiff?: () => void;
+  onOpenArtifacts?: () => void;
   onOpenSettings?: (tab?: SettingsTab) => void;
   onSwitchWorkspace?: (hostId: string, project: string) => void;
   onCreateSessionInWorktree?: (
@@ -110,6 +113,7 @@ export function ThreadHeader({
   gitStatus,
   sidebarOpen,
   diffPanelOpen = false,
+  artifactsPanelOpen = false,
   workspaceHighlightNonce = 0,
   density,
   onChangeDensity,
@@ -122,6 +126,7 @@ export function ThreadHeader({
   onRequestDeleteSession,
   onExportMarkdown,
   onOpenDiff,
+  onOpenArtifacts,
   onOpenSettings,
   onSwitchWorkspace,
   onCreateSessionInWorktree,
@@ -708,6 +713,8 @@ export function ThreadHeader({
   const diffMatch = diffStatText
     ? /^(\+\d+)\s+(-\d+)$/.exec(diffStatText)
     : null;
+  const artifactCount =
+    session.artifactCount ?? session.artifacts?.length ?? 0;
   const remoteStatusClass =
     sessionHost?.status === "offline"
       ? "offline"
@@ -1598,6 +1605,32 @@ export function ThreadHeader({
             ) : (
               <span>{diffStatText}</span>
             )}
+          </button>
+        )}
+
+        {artifactCount > 0 && (
+          <button
+            type="button"
+            className={`thread-artifact-pill ${artifactsPanelOpen ? "active" : ""}`}
+            onClick={() => {
+              bridge.markArtifactsRead?.(session.id);
+              onOpenArtifacts?.();
+            }}
+            aria-label={`查看产物文档 (${artifactCount})`}
+            aria-pressed={artifactsPanelOpen}
+            title="打开产物文档面板 (g r)"
+            data-testid="thread-artifact-pill"
+          >
+            {session.hasUnreadArtifacts && (
+              <span
+                className="thread-artifact-unread-dot"
+                aria-hidden="true"
+                data-testid="thread-artifact-unread-dot"
+              />
+            )}
+            <FileText size={12} className="thread-artifact-icon" />
+            <span>文档</span>
+            <span className="thread-artifact-count tnum">{artifactCount}</span>
           </button>
         )}
 

@@ -6,10 +6,13 @@ import {
   HOST_ENGINE_PROTOCOLS,
   HOST_MCP_TRANSPORTS,
   HOST_PERMISSION_MODES,
+  METIS_ARTIFACT_KINDS,
+  METIS_ARTIFACT_SOURCES,
   METIS_RUNTIME_ROUTES,
   buildAuthTerminalCancelPath,
   buildAuthTerminalPollPath,
   buildEngineAuthStatusPath,
+  buildSessionArtifactsPath,
   buildSessionAttachmentPath,
   buildSessionEventsPath,
   buildSlashCommandsListPath,
@@ -20,6 +23,8 @@ import {
   parseHostMcpTransport,
   parseHostPermissionDecision,
   parseHostPermissionMode,
+  parseMetisSessionArtifactKind,
+  parseMetisSessionArtifactSource,
   parseSlashCommandLine,
   type RuntimeJsonTransport,
 } from '../dist/index.js'
@@ -55,6 +60,11 @@ describe('client-core runtime re-exports', () => {
     assert.deepEqual(HOST_AUTH_TERMINAL_STATES, ['running', 'exited', 'cancelled', 'failed'])
     assert.equal(METIS_RUNTIME_ROUTES.commands, '/api/metis/commands')
     assert.equal(METIS_RUNTIME_ROUTES.mcpCatalog, '/api/metis/runtime/mcp')
+    assert.equal(METIS_RUNTIME_ROUTES.sessionArtifacts, '/api/metis/sessions/artifacts')
+    assert.deepEqual(METIS_ARTIFACT_KINDS, ['markdown', 'image', 'text'])
+    assert.deepEqual(METIS_ARTIFACT_SOURCES, ['agy-brain', 'acp-resource', 'metis-file'])
+    assert.equal(parseMetisSessionArtifactKind('IMAGE'), 'image')
+    assert.equal(parseMetisSessionArtifactSource('agy-brain'), 'agy-brain')
     assert.equal(METIS_RUNTIME_ROUTES.engineAuthStatus, '/api/metis/runtime/auth/status')
     assert.equal(METIS_RUNTIME_ROUTES.engineAuthenticate, '/api/metis/runtime/auth/login')
     assert.equal(METIS_RUNTIME_ROUTES.engineLogout, '/api/metis/runtime/auth/logout')
@@ -2447,6 +2457,228 @@ describe('M4 unified engine auth, controlled auth terminal, and capabilities nor
     await assert.rejects(
       () => client.setEngineMcpDefaults({ engineId: '  ', serverNames: [] }),
       /engineId/u,
+    )
+  })
+
+  it('supports M7 listSessionArtifacts, readSessionArtifact, artifact_update normalization, and summary/event artifact fields', async () => {
+    assert.equal(
+      buildSessionArtifactsPath({ sessionId: 'sess-art' }),
+      '/api/metis/sessions/artifacts?sessionId=sess-art',
+    )
+    assert.equal(
+      buildSessionArtifactsPath({ sessionId: 'sess-art', artifactId: 'art-1' }),
+      '/api/metis/sessions/artifacts?sessionId=sess-art&artifactId=art-1',
+    )
+    assert.equal(
+      buildSessionArtifactsPath({ sessionId: 'sess-art', relativePath: 'notes/plan.md' }),
+      '/api/metis/sessions/artifacts?sessionId=sess-art&relativePath=notes%2Fplan.md',
+    )
+    assert.throws(() => buildSessionArtifactsPath({ sessionId: '   ' }), /sessionId/u)
+
+    const rawArtifact1 = {
+      id: 'art-1',
+      sessionId: 'sess-art',
+      name: 'plan.md',
+      title: 'Implementation Plan',
+      summary: 'M7 layer breakdown',
+      artifactType: 'implementation_plan',
+      kind: 'MARKDOWN',
+      relativePath: 'plan.md',
+      mimeType: 'text/markdown',
+      bytes: 256,
+      updatedAtMs: 1700000010000,
+      revision: 'rev-1',
+      source: 'AGY-BRAIN',
+    }
+    const rawArtifact2 = {
+      id: 'art-2',
+      relativePath: 'shots/preview.png',
+      kind: 'image',
+      mimeType: 'image/png',
+      bytes: 4096,
+      updatedAtMs: 1700000011000,
+      source: 'metis-file',
+    }
+
+    const { transport, calls } = makeMockTransport((path) => {
+      if (path === '/api/metis/sessions/artifacts?sessionId=sess-art') {
+        return {
+          sessionId: 'sess-art',
+          artifacts: [
+            rawArtifact1,
+            // Duplicate id must be dropped
+            { ...rawArtifact1, title: 'Duplicate' },
+            rawArtifact2,
+            // Malformed entries must be dropped
+            { id: 'bad-kind', relativePath: 'x.bin', kind: 'pdf', source: 'agy-brain' },
+            { id: 'bad-source', relativePath: 'y.md', kind: 'markdown', source: 'unknown' },
+          ],
+        }
+      }
+      if (path === '/api/metis/sessions/artifacts?sessionId=sess-art&artifactId=art-1') {
+        return {
+          content: {
+            artifact: rawArtifact1,
+            encoding: 'utf8',
+            content: '# Plan\n\nDetails',
+            truncated: false,
+          },
+        }
+      }
+      if (path === '/api/metis/sessions/artifacts?sessionId=sess-art&relativePath=shots%2Fpreview.png') {
+        return {
+          content: {
+            artifact: rawArtifact2,
+            encoding: 'base64',
+            content: 'iVBORw0KGgo=',
+            truncated: true,
+          },
+        }
+      }
+      if (path === '/api/metis/sessions/artifacts?sessionId=sess-art&artifactId=missing') {
+        return { content: null }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessions) {
+        return {
+          sessions: [
+            {
+              sessionId: 'sess-art',
+              engineId: 'acp:agy',
+              protocol: 'acp',
+              cwd: '/repo',
+              state: 'idle',
+              archived: false,
+              artifactCount: 2,
+              artifacts: [rawArtifact1, rawArtifact2],
+              capabilities: {},
+            },
+          ],
+        }
+      }
+      if (path.startsWith(METIS_RUNTIME_ROUTES.sessionEvents)) {
+        return {
+          sessionId: 'sess-art',
+          protocol: 'acp',
+          lastSeq: 12,
+          hasMore: false,
+          artifactCount: 2,
+          artifacts: [rawArtifact1, rawArtifact2],
+          events: [
+            {
+              seq: 11,
+              sessionId: 'sess-art',
+              protocol: 'acp',
+              timestampMs: 1700000012000,
+              kind: 'artifact_update',
+              artifacts: [rawArtifact1, rawArtifact2],
+              changedIds: ['art-2', 'art-2', '  '],
+            },
+            // Malformed artifact_update (non-array artifacts) must be dropped
+            {
+              seq: 12,
+              sessionId: 'sess-art',
+              protocol: 'acp',
+              timestampMs: 1700000012500,
+              kind: 'artifact_update',
+              artifacts: 'invalid',
+            },
+          ],
+          session: {
+            sessionId: 'sess-art',
+            engineId: 'acp:agy',
+            protocol: 'acp',
+            cwd: '/repo',
+            state: 'idle',
+            archived: false,
+            artifactCount: 2,
+            artifacts: [rawArtifact1],
+            capabilities: {},
+          },
+        }
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    // 1. listSessionArtifacts
+    const listed = await client.listSessionArtifacts('sess-art')
+    assert.equal(calls[0]?.path, '/api/metis/sessions/artifacts?sessionId=sess-art')
+    assert.equal(listed.sessionId, 'sess-art')
+    assert.deepEqual(listed.artifacts, [
+      {
+        id: 'art-1',
+        sessionId: 'sess-art',
+        name: 'plan.md',
+        title: 'Implementation Plan',
+        summary: 'M7 layer breakdown',
+        artifactType: 'implementation_plan',
+        kind: 'markdown',
+        relativePath: 'plan.md',
+        mimeType: 'text/markdown',
+        bytes: 256,
+        updatedAtMs: 1700000010000,
+        revision: 'rev-1',
+        source: 'agy-brain',
+      },
+      {
+        id: 'art-2',
+        sessionId: 'sess-art',
+        name: 'preview.png',
+        kind: 'image',
+        relativePath: 'shots/preview.png',
+        mimeType: 'image/png',
+        bytes: 4096,
+        updatedAtMs: 1700000011000,
+        revision: '1700000011000:4096',
+        source: 'metis-file',
+      },
+    ])
+
+    // 2. readSessionArtifact by artifactId, relativePath, and missing null response
+    const readById = await client.readSessionArtifact({ sessionId: 'sess-art', artifactId: 'art-1' })
+    assert.equal(readById.content?.encoding, 'utf8')
+    assert.equal(readById.content?.content, '# Plan\n\nDetails')
+    assert.equal(readById.content?.truncated, false)
+    assert.equal(readById.content?.artifact.id, 'art-1')
+
+    const readByPath = await client.readSessionArtifact({
+      sessionId: 'sess-art',
+      relativePath: 'shots/preview.png',
+    })
+    assert.equal(readByPath.content?.encoding, 'base64')
+    assert.equal(readByPath.content?.content, 'iVBORw0KGgo=')
+    assert.equal(readByPath.content?.truncated, true)
+    assert.equal(readByPath.content?.artifact.name, 'preview.png')
+
+    const readMissing = await client.readSessionArtifact({
+      sessionId: 'sess-art',
+      artifactId: 'missing',
+    })
+    assert.deepEqual(readMissing, { content: null })
+
+    // 3. listSessions preserves artifactCount & artifacts on summary
+    const sessionsRes = await client.listSessions()
+    assert.equal(sessionsRes.sessions[0]?.artifactCount, 2)
+    assert.equal(sessionsRes.sessions[0]?.artifacts?.length, 2)
+
+    // 4. getSessionEvents normalizes artifact_update and top-level/session artifacts & artifactCount
+    const eventsRes = await client.getSessionEvents({ sessionId: 'sess-art', sinceSeq: 0 })
+    assert.equal(eventsRes.artifactCount, 2)
+    assert.equal(eventsRes.artifacts?.length, 2)
+    assert.equal(eventsRes.session?.artifactCount, 2)
+    assert.equal(eventsRes.session?.artifacts?.length, 1)
+    assert.equal(eventsRes.events.length, 1)
+    const ev = eventsRes.events[0]
+    assert.ok(ev && ev.kind === 'artifact_update')
+    assert.equal(ev.artifacts.length, 2)
+    assert.deepEqual(ev.changedIds, ['art-2'])
+
+    // 5. Validation errors
+    await assert.rejects(() => client.listSessionArtifacts('   '), /sessionId/u)
+    await assert.rejects(
+      () => client.readSessionArtifact({ sessionId: 'sess-art' }),
+      /artifactId or relativePath/u,
     )
   })
 })

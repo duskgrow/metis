@@ -374,7 +374,7 @@ test("electron-bridge dynamically fetches, caches, guards out-of-order responses
   assert.equal(snapFallback.lastError, null);
   assert.deepEqual(
     snapFallback.commandsBySessionKey?.["s-2"]?.map((c) => c.name),
-    ["plan", "permission", "compact", "status", "model"],
+    ["plan", "permission", "compact", "status", "model", "artifact"],
   );
 });
 

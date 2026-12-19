@@ -19,6 +19,7 @@ import {
   redactSensitiveElicitationContent,
   toHostEngineCapabilities,
   toPublicAuthMethods,
+  type AcpArtifactUpdateSessionEvent,
   type AcpBroadcastQuotaUpdateEvent,
   type AcpEngineSummary,
   type AcpEnginesConfigFile,
@@ -180,6 +181,16 @@ import {
   type HostMcpCatalogProvider,
   type HostMcpContextLike,
 } from "./mcp-catalog.ts";
+import {
+  createAgyBrainArtifactReader,
+  diffSessionArtifacts,
+  toMetisSessionArtifact,
+  toMetisSessionArtifactContent,
+  type AgyBrainArtifactReader,
+  type HostSessionArtifactProvider,
+  type HostSessionArtifactReadTarget,
+  type SessionArtifactsDiffResult,
+} from "./session-artifacts.ts";
 import { loadOrCreateNodeIdentity } from "./node-identity.js";
 import { startNodeTunnelClient, type NodeTunnelClient } from "./tunnel.js";
 import {
@@ -374,6 +385,7 @@ export {
   redactSensitiveElicitationContent,
   toHostEngineCapabilities,
   toPublicAuthMethods,
+  type AcpArtifactUpdateSessionEvent,
   type AcpBroadcastQuotaUpdateEvent,
   type AcpEngineSummary,
   type AcpEnginesConfigFile,
@@ -433,6 +445,16 @@ export {
   type DshToolsRegistryLike,
   type HostMcpCatalogProvider,
   type HostMcpContextLike,
+};
+export {
+  createAgyBrainArtifactReader,
+  diffSessionArtifacts,
+  toMetisSessionArtifact,
+  toMetisSessionArtifactContent,
+  type AgyBrainArtifactReader,
+  type HostSessionArtifactProvider,
+  type HostSessionArtifactReadTarget,
+  type SessionArtifactsDiffResult,
 };
 export { createAuthExchangeHandler } from "./auth-exchange.js";
 export { loadOrCreateNodeIdentity } from "./node-identity.js";
@@ -781,6 +803,7 @@ export function apply(
     { path: METIS_RUNTIME_ROUTES.sessionRewind, methods: ["POST"] },
     { path: METIS_RUNTIME_ROUTES.sessionEvents, methods: ["GET"] },
     { path: METIS_RUNTIME_ROUTES.sessionAttachment, methods: ["GET"] },
+    { path: METIS_RUNTIME_ROUTES.sessionArtifacts, methods: ["GET"] },
   ];
 
   if (typeof ctx.connection?.fetch?.register === "function") {

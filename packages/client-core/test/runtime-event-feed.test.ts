@@ -6,6 +6,7 @@ import {
   reduceMetisSessionEvents,
   type HostSessionEventsQuery,
   type HostSessionEventsResponse,
+  type MetisSessionArtifact,
   type MetisSessionEvent,
   type SessionEventBatch,
 } from '../dist/index.js'
@@ -1262,5 +1263,141 @@ describe('reduceMetisSessionEvents', () => {
 
     const snap = reduceMetisSessionEvents(undefined, [], batch.metadata)
     assert.equal(snap.latestCursorId, 'cur-b')
+  })
+
+  it('deduplicates artifact_update events, tracks artifacts/artifactCount in feed metadata, and reduces onto snapshot', async () => {
+    const initial = createInitialMetisSessionSnapshot()
+    assert.deepEqual(initial.artifacts, [])
+    assert.equal(initial.artifactCount, 0)
+
+    const art1: MetisSessionArtifact = {
+      id: 'art-1',
+      sessionId: 'sess-art-feed',
+      name: 'plan.md',
+      title: 'Plan',
+      kind: 'markdown',
+      relativePath: 'plan.md',
+      mimeType: 'text/markdown',
+      bytes: 120,
+      updatedAtMs: 1700000010000,
+      revision: 'r1',
+      source: 'agy-brain',
+    }
+    const art1v2: MetisSessionArtifact = {
+      ...art1,
+      bytes: 240,
+      updatedAtMs: 1700000020000,
+      revision: 'r2',
+    }
+    const art2: MetisSessionArtifact = {
+      id: 'art-2',
+      sessionId: 'sess-art-feed',
+      name: 'diagram.png',
+      kind: 'image',
+      relativePath: 'diagram.png',
+      mimeType: 'image/png',
+      bytes: 2048,
+      updatedAtMs: 1700000025000,
+      revision: 'r1',
+      source: 'acp-resource',
+    }
+
+    const responses: HostSessionEventsResponse[] = [
+      {
+        sessionId: 'sess-art-feed',
+        protocol: 'acp',
+        lastSeq: 6,
+        hasMore: false,
+        events: [
+          {
+            ...BASE,
+            sessionId: 'sess-art-feed',
+            seq: 6,
+            kind: 'artifact_update',
+            artifacts: [art1],
+            changedIds: ['art-1'],
+          },
+          // Identical duplicate at same seq must be dropped
+          {
+            ...BASE,
+            sessionId: 'sess-art-feed',
+            seq: 6,
+            kind: 'artifact_update',
+            artifacts: [art1],
+            changedIds: ['art-1'],
+          },
+          // Distinct revision at same seq must be preserved
+          {
+            ...BASE,
+            sessionId: 'sess-art-feed',
+            seq: 6,
+            kind: 'artifact_update',
+            artifacts: [art1v2, art2],
+            changedIds: ['art-1', 'art-2'],
+          },
+        ],
+      },
+      {
+        // Idle poll with identical artifacts metadata must not notify listeners
+        sessionId: 'sess-art-feed',
+        protocol: 'acp',
+        lastSeq: 6,
+        hasMore: false,
+        artifacts: [art1v2, art2],
+        artifactCount: 2,
+        events: [],
+      },
+      {
+        // Metadata-only update with cleared artifacts must trigger listener
+        sessionId: 'sess-art-feed',
+        protocol: 'acp',
+        lastSeq: 6,
+        hasMore: false,
+        artifacts: [],
+        artifactCount: 0,
+        events: [],
+      },
+    ]
+
+    let idx = 0
+    const feed = createSessionEventFeed(
+      {
+        async getSessionEvents() {
+          return responses[idx++]!
+        },
+      },
+      { sessionId: 'sess-art-feed' },
+    )
+
+    const observed: SessionEventBatch[] = []
+    feed.onBatch((batch) => observed.push(batch))
+
+    const batch1 = await feed.pollOnce()
+    assert.equal(batch1.events.length, 2)
+    assert.equal(batch1.metadata.artifactCount, 2)
+    assert.deepEqual(batch1.metadata.artifacts, [art1v2, art2])
+    assert.equal(observed.length, 1)
+
+    await feed.pollOnce()
+    // Unchanged metadata -> no duplicate listener notification
+    assert.equal(observed.length, 1)
+
+    const batch3 = await feed.pollOnce()
+    assert.equal(batch3.metadata.artifactCount, 0)
+    assert.deepEqual(batch3.metadata.artifacts, [])
+    assert.equal(observed.length, 2)
+
+    // Reducer applies artifact_update events and metadata overrides cleanly
+    const s1 = reduceMetisSessionEvents(undefined, batch1.events)
+    assert.equal(s1.artifactCount, 2)
+    assert.deepEqual(s1.artifacts, [art1v2, art2])
+
+    const s2 = reduceMetisSessionEvents(s1, [], { artifactCount: 5 })
+    assert.equal(s2.artifactCount, 5)
+    assert.deepEqual(s2.artifacts, [art1v2, art2])
+
+    const s3 = reduceMetisSessionEvents(s2, [], batch3.metadata)
+    assert.equal(s3.artifactCount, 0)
+    assert.deepEqual(s3.artifacts, [])
   })
 })

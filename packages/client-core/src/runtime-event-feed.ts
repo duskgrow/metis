@@ -13,6 +13,7 @@ import type {
   MetisPermissionRequestOption,
   MetisPlanSnapshot,
   MetisQuestionMode,
+  MetisSessionArtifact,
   MetisSessionEvent,
   MetisSessionUsage,
   MetisTurnTelemetry,
@@ -37,6 +38,8 @@ export interface SessionEventFeedMetadata {
   readonly turnTelemetry?: MetisTurnTelemetry
   readonly quota?: ProviderQuotaSnapshot
   readonly latestCursorId?: string
+  readonly artifacts?: readonly MetisSessionArtifact[]
+  readonly artifactCount?: number
 }
 
 export interface SessionEventBatch {
@@ -284,6 +287,37 @@ function quotaSnapshotEqual(
   return true
 }
 
+function artifactsEqual(
+  a: readonly MetisSessionArtifact[] | undefined,
+  b: readonly MetisSessionArtifact[] | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]
+    const right = b[i]
+    if (!left || !right) return false
+    if (
+      left.id !== right.id ||
+      left.sessionId !== right.sessionId ||
+      left.name !== right.name ||
+      left.title !== right.title ||
+      left.summary !== right.summary ||
+      left.artifactType !== right.artifactType ||
+      left.kind !== right.kind ||
+      left.relativePath !== right.relativePath ||
+      left.mimeType !== right.mimeType ||
+      left.bytes !== right.bytes ||
+      left.updatedAtMs !== right.updatedAtMs ||
+      left.revision !== right.revision ||
+      left.source !== right.source
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 function metadataEqual(a: SessionEventFeedMetadata, b: SessionEventFeedMetadata): boolean {
   return (
     a.protocol === b.protocol &&
@@ -298,7 +332,9 @@ function metadataEqual(a: SessionEventFeedMetadata, b: SessionEventFeedMetadata)
     commandsEqual(a.availableCommands, b.availableCommands) &&
     turnTelemetryEqual(a.turnTelemetry, b.turnTelemetry) &&
     quotaSnapshotEqual(a.quota, b.quota) &&
-    a.latestCursorId === b.latestCursorId
+    a.latestCursorId === b.latestCursorId &&
+    artifactsEqual(a.artifacts, b.artifacts) &&
+    a.artifactCount === b.artifactCount
   )
 }
 
@@ -320,6 +356,8 @@ function mergeMetadata(
   let turnTelemetry = previous.turnTelemetry
   let quota = previous.quota
   let latestCursorId = previous.latestCursorId
+  let artifacts = previous.artifacts
+  let artifactCount = previous.artifactCount
 
   for (const event of events) {
     protocol = event.protocol
@@ -365,6 +403,9 @@ function mergeMetadata(
       quota = event.quota
     } else if (event.kind === 'cursor_update') {
       latestCursorId = event.cursorId
+    } else if (event.kind === 'artifact_update') {
+      artifacts = event.artifacts
+      artifactCount = event.artifacts.length
     }
   }
 
@@ -383,6 +424,17 @@ function mergeMetadata(
   if (response.session?.latestCursorId !== undefined) {
     latestCursorId = response.session.latestCursorId
   }
+  if (response.artifacts !== undefined) {
+    artifacts = response.artifacts
+    artifactCount = response.artifactCount ?? response.artifacts.length
+  } else if (response.artifactCount !== undefined) {
+    artifactCount = response.artifactCount
+  } else if (response.session?.artifacts !== undefined) {
+    artifacts = response.session.artifacts
+    artifactCount = response.session.artifactCount ?? response.session.artifacts.length
+  } else if (response.session?.artifactCount !== undefined) {
+    artifactCount = response.session.artifactCount
+  }
 
   return {
     ...(protocol !== undefined ? { protocol } : {}),
@@ -398,6 +450,8 @@ function mergeMetadata(
     ...(turnTelemetry !== undefined ? { turnTelemetry } : {}),
     ...(quota !== undefined ? { quota } : {}),
     ...(latestCursorId !== undefined ? { latestCursorId } : {}),
+    ...(artifacts !== undefined ? { artifacts } : {}),
+    ...(artifactCount !== undefined ? { artifactCount } : {}),
   }
 }
 
@@ -523,6 +577,11 @@ export function createSessionEventFeed(
     }
     if (event.kind === 'cursor_update') {
       return `${event.seq}:cursor_update:${event.cursorId}`
+    }
+    if (event.kind === 'artifact_update') {
+      const changedSig = event.changedIds?.join(',') ?? ''
+      const artifactsSig = event.artifacts.map((artifact) => `${artifact.id}@${artifact.revision}`).join(',')
+      return `${event.seq}:artifact_update:${changedSig}:${artifactsSig}`
     }
     return `${event.seq}:${event.kind}`
   }
@@ -892,6 +951,8 @@ export interface MetisSessionSnapshot {
   readonly pendingQuestions: readonly HostPendingQuestion[]
   readonly questions: readonly MetisSessionQuestion[]
   readonly availableCommands: readonly SlashCommandDescriptor[]
+  readonly artifacts: readonly MetisSessionArtifact[]
+  readonly artifactCount: number
   readonly messages: readonly MetisSessionMessage[]
   readonly toolCalls: readonly MetisSessionToolCall[]
   readonly permissions: readonly MetisSessionPermissionRequest[]
@@ -911,6 +972,7 @@ export interface MetisSessionSnapshot {
 export function createInitialMetisSessionSnapshot(
   overrides: Partial<MetisSessionSnapshot> = {},
 ): MetisSessionSnapshot {
+  const artifacts = overrides.artifacts ?? []
   return {
     lastSeq: 0,
     state: 'idle',
@@ -919,6 +981,8 @@ export function createInitialMetisSessionSnapshot(
     pendingQuestions: [],
     questions: [],
     availableCommands: [],
+    artifacts,
+    artifactCount: overrides.artifactCount ?? artifacts.length,
     messages: [],
     toolCalls: [],
     permissions: [],
@@ -1610,6 +1674,16 @@ function applySingleSessionEvent(
         latestCursorId: event.cursorId,
       }
     }
+
+    case 'artifact_update': {
+      const artifacts = [...event.artifacts]
+      return {
+        ...snapshot,
+        ...basePatch,
+        artifacts,
+        artifactCount: artifacts.length,
+      }
+    }
   }
 }
 
@@ -1640,6 +1714,14 @@ function applyMetadataToSnapshot(
     ...(metadata.turnTelemetry !== undefined ? { turnTelemetry: metadata.turnTelemetry } : {}),
     ...(metadata.quota !== undefined ? { latestQuota: metadata.quota } : {}),
     ...(metadata.latestCursorId !== undefined ? { latestCursorId: metadata.latestCursorId } : {}),
+    ...(metadata.artifacts !== undefined
+      ? {
+          artifacts: [...metadata.artifacts],
+          artifactCount: metadata.artifactCount ?? metadata.artifacts.length,
+        }
+      : metadata.artifactCount !== undefined
+        ? { artifactCount: metadata.artifactCount }
+        : {}),
     ...(clearActiveCompaction && snapshot.activeCompaction !== null
       ? { activeCompaction: null }
       : {}),

@@ -5,7 +5,15 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { FileDiff, FolderTree, Maximize2, Minimize2, X } from "lucide-react";
+import {
+  FileDiff,
+  FileText,
+  FolderTree,
+  Maximize2,
+  Minimize2,
+  X,
+} from "lucide-react";
+import type { MetisSessionArtifact } from "@metis/protocol/runtime";
 import { useMetisBridge } from "../bridge/context";
 import { diffRevisionKey } from "../bridge/dsh-normalizers";
 import { workspaceGitKey } from "../bridge/path-utils";
@@ -15,25 +23,38 @@ import type {
   InlineDiffComment,
   TurnChangeAnnouncement,
 } from "../bridge/types";
+import { ArtifactsPane } from "./ArtifactsPane";
+import type { FocusedArtifactTarget } from "./artifacts-utils";
 import { computeGitStatusFingerprint, DiffView } from "./DiffView";
 import { FilesView, type FocusedFileTarget } from "./FilesView";
 
-export type { FocusedFileTarget };
-export type InspectorTab = "diff" | "files";
+export type { FocusedArtifactTarget, FocusedFileTarget };
+export type InspectorTab = "diff" | "files" | "artifacts";
 
-const INSPECTOR_TABS: readonly InspectorTab[] = ["diff", "files"];
+const BASE_INSPECTOR_TABS: readonly InspectorTab[] = ["diff", "files"];
+
+export function resolveVisibleInspectorTabs(
+  artifactCount: number,
+  activeTab: InspectorTab,
+): readonly InspectorTab[] {
+  return artifactCount > 0 || activeTab === "artifacts"
+    ? (["diff", "files", "artifacts"] as const)
+    : BASE_INSPECTOR_TABS;
+}
 
 export function stepInspectorTab(
   current: InspectorTab,
   direction: "prev" | "next",
+  visibleTabs: readonly InspectorTab[] = BASE_INSPECTOR_TABS,
 ): InspectorTab {
-  const idx = INSPECTOR_TABS.indexOf(current);
-  if (idx < 0) return "diff";
+  const tabs = visibleTabs.length > 0 ? visibleTabs : BASE_INSPECTOR_TABS;
+  const idx = tabs.indexOf(current);
+  if (idx < 0) return tabs[0] ?? "diff";
   const nextIdx =
     direction === "next"
-      ? (idx + 1) % INSPECTOR_TABS.length
-      : (idx - 1 + INSPECTOR_TABS.length) % INSPECTOR_TABS.length;
-  return INSPECTOR_TABS[nextIdx] ?? "diff";
+      ? (idx + 1) % tabs.length
+      : (idx - 1 + tabs.length) % tabs.length;
+  return tabs[nextIdx] ?? tabs[0] ?? "diff";
 }
 
 export function getWorkspaceDisplayLabel(
@@ -178,6 +199,12 @@ interface InspectorPaneProps {
   focusedFilePath?: string | null;
   focusedDiffTarget?: FocusedDiffTarget | null;
   focusedFileTarget?: FocusedFileTarget | null;
+  focusedArtifactTarget?: FocusedArtifactTarget | null;
+  artifacts?: readonly MetisSessionArtifact[];
+  hasUnreadArtifacts?: boolean;
+  hostOffline?: boolean;
+  onMarkArtifactsRead?: (sessionId: string) => void;
+  onReturnFocusToCanvas?: () => void;
   availableTurns?: readonly AvailableTurn[];
   inlineComments: InlineDiffComment[];
   onAddComment: (comment: Omit<InlineDiffComment, "id">) => void;
@@ -208,6 +235,12 @@ export function InspectorPane({
   focusedFilePath,
   focusedDiffTarget,
   focusedFileTarget,
+  focusedArtifactTarget,
+  artifacts,
+  hasUnreadArtifacts,
+  hostOffline,
+  onMarkArtifactsRead,
+  onReturnFocusToCanvas,
   availableTurns,
   inlineComments,
   onAddComment,
@@ -253,18 +286,54 @@ export function InspectorPane({
       : undefined);
   const effectiveTurnSignal = computeTurnSignal(availableTurns);
 
+  const matchedSession = sessionId
+    ? snapshot?.sessions.find((s) => s.id === sessionId)
+    : undefined;
+  const effectiveArtifacts: readonly MetisSessionArtifact[] =
+    artifacts ?? matchedSession?.artifacts ?? [];
+  const effectiveArtifactCount =
+    effectiveArtifacts.length > 0
+      ? effectiveArtifacts.length
+      : (matchedSession?.artifactCount ?? 0);
+  const effectiveHasUnreadArtifacts =
+    hasUnreadArtifacts ?? Boolean(matchedSession?.hasUnreadArtifacts);
+  const effectiveHostOffline =
+    hostOffline ??
+    Boolean(
+      effectiveNodeId &&
+        snapshot?.hosts.find((h) => h.id === effectiveNodeId)?.status ===
+          "offline",
+    );
+  const visibleTabs = resolveVisibleInspectorTabs(
+    effectiveArtifactCount,
+    activeTab,
+  );
+  const showArtifactsTab = visibleTabs.includes("artifacts");
+
   const [width, setWidth] = useState(440);
   const [dragging, setDragging] = useState(false);
   const [diffMounted, setDiffMounted] = useState(activeTab === "diff");
   const [filesMounted, setFilesMounted] = useState(activeTab === "files");
+  const [artifactsMounted, setArtifactsMounted] = useState(
+    activeTab === "artifacts",
+  );
   const dragStartRef = useRef<{ x: number; width: number } | null>(null);
   const diffTabRef = useRef<HTMLButtonElement | null>(null);
   const filesTabRef = useRef<HTMLButtonElement | null>(null);
+  const artifactsTabRef = useRef<HTMLButtonElement | null>(null);
 
   const selectAndFocusTab = (tab: InspectorTab) => {
     onChangeTab(tab);
+    if (tab === "artifacts" && sessionId) {
+      onMarkArtifactsRead?.(sessionId);
+    }
     window.requestAnimationFrame(() => {
-      const btn = tab === "diff" ? diffTabRef.current : filesTabRef.current;
+      const btn =
+        tab === "diff"
+          ? diffTabRef.current
+          : tab === "files"
+            ? filesTabRef.current
+            : artifactsTabRef.current;
       btn?.focus({ preventScroll: true });
     });
   };
@@ -275,25 +344,25 @@ export function InspectorPane({
     if (e.key === "ArrowLeft" || e.key === "[") {
       e.preventDefault();
       e.stopPropagation();
-      selectAndFocusTab(stepInspectorTab(activeTab, "prev"));
+      selectAndFocusTab(stepInspectorTab(activeTab, "prev", visibleTabs));
       return;
     }
     if (e.key === "ArrowRight" || e.key === "]") {
       e.preventDefault();
       e.stopPropagation();
-      selectAndFocusTab(stepInspectorTab(activeTab, "next"));
+      selectAndFocusTab(stepInspectorTab(activeTab, "next", visibleTabs));
       return;
     }
     if (e.key === "Home") {
       e.preventDefault();
       e.stopPropagation();
-      selectAndFocusTab("diff");
+      selectAndFocusTab(visibleTabs[0] ?? "diff");
       return;
     }
     if (e.key === "End") {
       e.preventDefault();
       e.stopPropagation();
-      selectAndFocusTab("files");
+      selectAndFocusTab(visibleTabs[visibleTabs.length - 1] ?? "files");
     }
   };
 
@@ -305,20 +374,24 @@ export function InspectorPane({
     if (e.key === "{" || (e.altKey && e.key === "[")) {
       e.preventDefault();
       e.stopPropagation();
-      onChangeTab(stepInspectorTab(activeTab, "prev"));
+      onChangeTab(stepInspectorTab(activeTab, "prev", visibleTabs));
       return;
     }
     if (e.key === "}" || (e.altKey && e.key === "]")) {
       e.preventDefault();
       e.stopPropagation();
-      onChangeTab(stepInspectorTab(activeTab, "next"));
+      onChangeTab(stepInspectorTab(activeTab, "next", visibleTabs));
       return;
     }
     if (!e.altKey && !e.shiftKey && (e.key === "[" || e.key === "]")) {
       e.preventDefault();
       e.stopPropagation();
       onChangeTab(
-        stepInspectorTab(activeTab, e.key === "[" ? "prev" : "next"),
+        stepInspectorTab(
+          activeTab,
+          e.key === "[" ? "prev" : "next",
+          visibleTabs,
+        ),
       );
     }
   };
@@ -326,7 +399,25 @@ export function InspectorPane({
   useEffect(() => {
     if (activeTab === "diff") setDiffMounted(true);
     else if (activeTab === "files") setFilesMounted(true);
+    else if (activeTab === "artifacts") setArtifactsMounted(true);
   }, [activeTab]);
+
+  useEffect(() => {
+    if (
+      visible &&
+      activeTab === "artifacts" &&
+      sessionId &&
+      effectiveHasUnreadArtifacts
+    ) {
+      onMarkArtifactsRead?.(sessionId);
+    }
+  }, [
+    visible,
+    activeTab,
+    sessionId,
+    effectiveHasUnreadArtifacts,
+    onMarkArtifactsRead,
+  ]);
 
   useEffect(() => {
     if (!visible) {
@@ -437,6 +528,36 @@ export function InspectorPane({
                 <FolderTree size={13} />
                 <span>Files</span>
               </button>
+              {showArtifactsTab && (
+                <button
+                  ref={artifactsTabRef}
+                  type="button"
+                  role="tab"
+                  tabIndex={activeTab === "artifacts" ? 0 : -1}
+                  aria-selected={activeTab === "artifacts"}
+                  className={`inspector-tab ${activeTab === "artifacts" ? "active" : ""}`}
+                  onClick={() => {
+                    onChangeTab("artifacts");
+                    if (sessionId) onMarkArtifactsRead?.(sessionId);
+                  }}
+                  data-testid="inspector-tab-artifacts"
+                >
+                  <FileText size={13} />
+                  <span>文档</span>
+                  {effectiveArtifactCount > 0 && (
+                    <span className="inspector-badge tnum">
+                      {effectiveArtifactCount}
+                    </span>
+                  )}
+                  {effectiveHasUnreadArtifacts && activeTab !== "artifacts" && (
+                    <span
+                      className="inspector-tab-unread-dot"
+                      aria-hidden="true"
+                      data-testid="inspector-tab-artifacts-unread"
+                    />
+                  )}
+                </button>
+              )}
             </div>
             {headerIndicator && (
               <span
@@ -532,6 +653,27 @@ export function InspectorPane({
                 turnSignal={effectiveTurnSignal}
                 focusedFileTarget={focusedFileTarget}
                 onAddAttachment={onAddAttachment}
+              />
+            </div>
+          )}
+          {(artifactsMounted || activeTab === "artifacts") && (
+            <div
+              style={{
+                display: activeTab === "artifacts" ? "flex" : "none",
+                flex: 1,
+                minHeight: 0,
+                flexDirection: "column",
+              }}
+            >
+              <ArtifactsPane
+                sessionId={sessionId}
+                artifacts={effectiveArtifacts}
+                wide={isWide}
+                active={visible && activeTab === "artifacts"}
+                hostOffline={effectiveHostOffline}
+                focusedArtifactTarget={focusedArtifactTarget}
+                onAddAttachment={onAddAttachment}
+                onReturnFocusToCanvas={onReturnFocusToCanvas}
               />
             </div>
           )}

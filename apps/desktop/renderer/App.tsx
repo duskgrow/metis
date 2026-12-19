@@ -36,6 +36,11 @@ import type {
 import type { DiffCommentPayload } from "./bridge/types-session";
 import { ArchiveView } from "./components/ArchiveView";
 import {
+  OPEN_ARTIFACT_EVENT,
+  type FocusedArtifactTarget,
+  type OpenArtifactEventDetail,
+} from "./components/artifacts-utils";
+import {
   OPEN_ENGINE_AUTH_EVENT,
   type OpenEngineAuthEventDetail,
 } from "./components/auth-display-utils";
@@ -139,6 +144,8 @@ function DesktopWorkspace({
     useState<FocusedFileTarget | null>(null);
   const [focusedDiffTarget, setFocusedDiffTarget] =
     useState<FocusedDiffTarget | null>(null);
+  const [focusedArtifactTarget, setFocusedArtifactTarget] =
+    useState<FocusedArtifactTarget | null>(null);
   const [focusedMessageTarget, setFocusedMessageTarget] =
     useState<FocusedMessageTarget | null>(null);
   const [comments, setComments] = useState<InlineDiffComment[]>([]);
@@ -355,11 +362,36 @@ function DesktopWorkspace({
   useEffect(() => {
     setFocusedFileTarget(null);
     setFocusedDiffTarget(null);
+    setFocusedArtifactTarget(null);
     setFocusedMessageTarget(null);
     setComments([]);
     setIncomingAttachment(null);
     setAttentionBanner(null);
   }, [activeContextKey]);
+
+  const activeSessionArtifactCount =
+    activeSession?.artifactCount ?? activeSession?.artifacts?.length ?? 0;
+  const prevArtifactSessionRef = useRef<{
+    sessionKey: string | null;
+    count: number;
+  }>({ sessionKey: activeSessionKey, count: activeSessionArtifactCount });
+
+  useEffect(() => {
+    const prev = prevArtifactSessionRef.current;
+    const sessionChanged = prev.sessionKey !== activeSessionKey;
+    const droppedToZero = prev.count > 0 && activeSessionArtifactCount === 0;
+    prevArtifactSessionRef.current = {
+      sessionKey: activeSessionKey,
+      count: activeSessionArtifactCount,
+    };
+    if (
+      inspectorTab === "artifacts" &&
+      activeSessionArtifactCount === 0 &&
+      (sessionChanged || droppedToZero)
+    ) {
+      setInspectorTab("diff");
+    }
+  }, [activeSessionKey, activeSessionArtifactCount, inspectorTab]);
 
   const nextOtherPending = useMemo(
     () =>
@@ -674,6 +706,37 @@ function DesktopWorkspace({
     return () =>
       window.removeEventListener(OPEN_ENGINE_AUTH_EVENT, onOpenEngineAuth);
   }, [activeNodeId, kb, setCmdOpen, setSettingsOpen, setSettingsTarget]);
+
+  useEffect(() => {
+    const onOpenArtifact = (ev: Event) => {
+      const detail = (ev as CustomEvent<OpenArtifactEventDetail | undefined>)
+        .detail;
+      const targetSid = detail?.sessionId?.trim() || activeSession?.id;
+      if (
+        targetSid &&
+        targetSid !== activeSession?.id &&
+        snapshot.sessions.some((s) => s.id === targetSid)
+      ) {
+        selectPrimaryTab("sessions");
+        void bridge.selectSession(targetSid);
+      }
+      jumpSeqRef.current += 1;
+      setFocusedArtifactTarget({
+        ...(detail?.artifactId ? { artifactId: detail.artifactId } : {}),
+        ...(detail?.relativePath ? { relativePath: detail.relativePath } : {}),
+        nonce: jumpSeqRef.current,
+      });
+      setInspectorTab("artifacts");
+      setDiffOpen(true);
+      if (targetSid) {
+        bridge.markArtifactsRead?.(targetSid);
+      }
+      requestAnimationFrame(() => kb.focusRegion("inspector"));
+    };
+    window.addEventListener(OPEN_ARTIFACT_EVENT, onOpenArtifact);
+    return () =>
+      window.removeEventListener(OPEN_ARTIFACT_EVENT, onOpenArtifact);
+  }, [activeSession?.id, bridge, kb, selectPrimaryTab, snapshot.sessions]);
   const handleRestoreSession = useCallback(
     async (
       sessionId: string,
@@ -853,6 +916,20 @@ function DesktopWorkspace({
     setDiffOpen(true);
     requestAnimationFrame(() => kb.focusRegion("inspector"));
   }, [kb]);
+  const openSessionArtifacts = useCallback(() => {
+    if (activeSession?.id) {
+      bridge.markArtifactsRead?.(activeSession.id);
+    }
+    setInspectorTab("artifacts");
+    setDiffOpen(true);
+    requestAnimationFrame(() => kb.focusRegion("inspector"));
+  }, [activeSession?.id, bridge, kb]);
+  const handleMarkArtifactsRead = useCallback(
+    (sid: string) => {
+      bridge.markArtifactsRead?.(sid);
+    },
+    [bridge],
+  );
   const openSessionFiles = useCallback(() => {
     setInspectorTab("files");
     setDiffOpen(true);
@@ -1359,11 +1436,13 @@ function DesktopWorkspace({
                 onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
                 onOpenDiffFile={openDiffFile}
                 onOpenDiff={openSessionDiff}
+                onOpenArtifacts={openSessionArtifacts}
                 onOpenFile={handleOpenReferencedFile}
                 onOpenFiles={openSessionFiles}
                 onOpenTerminal={openTerminal}
                 onOpenSettings={openSettings}
                 diffPanelOpen={diffOpen && inspectorTab === "diff"}
+                artifactsPanelOpen={diffOpen && inspectorTab === "artifacts"}
                 workspaceHighlightNonce={workspaceHighlightNonce}
                 diffComments={comments}
                 diffCommentsCount={comments.length}
@@ -1397,6 +1476,12 @@ function DesktopWorkspace({
                 gitStatusFingerprint={activeGitStatusFingerprint}
                 focusedDiffTarget={focusedDiffTarget}
                 focusedFileTarget={focusedFileTarget}
+                focusedArtifactTarget={focusedArtifactTarget}
+                artifacts={activeSession?.artifacts}
+                hasUnreadArtifacts={Boolean(activeSession?.hasUnreadArtifacts)}
+                hostOffline={!activeContextHostOnline && Boolean(activeNodeId)}
+                onMarkArtifactsRead={handleMarkArtifactsRead}
+                onReturnFocusToCanvas={() => kb.focusRegion("stream")}
                 availableTurns={availableTurns}
                 inlineComments={comments}
                 onAddComment={addComment}

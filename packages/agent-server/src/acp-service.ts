@@ -17,6 +17,8 @@ import {
   parseMetisNoticeSeverity,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
+  parseMetisSessionArtifactKind,
+  parseMetisSessionArtifactSource,
   sanitizeExternalElicitationUrl,
   type HostAuthTerminalResponse,
   type HostEngineAuthAccount,
@@ -36,6 +38,8 @@ import {
   type MetisNoticeSeverity,
   type MetisPlanEntry,
   type MetisPlanSnapshot,
+  type MetisSessionArtifact,
+  type MetisSessionArtifactContent,
   type ProviderQuotaSnapshot,
   type QuotaErrorCode,
   type QuotaSnapshotStatus,
@@ -82,8 +86,14 @@ import {
   type HostMcpCatalogProvider,
 } from './mcp-catalog.ts'
 import {
+  createAgyBrainArtifactReader,
+  diffSessionArtifacts,
+  type AgyBrainArtifactReader,
+} from './session-artifacts.ts'
+import {
   AcpClient,
   AcpSupervisor,
+  AgyArtifactError,
   BUILTIN_ACP_DRIVERS,
   JsonRpcError,
   checkRecommendedVersion,
@@ -166,6 +176,11 @@ export type AcpServiceErrorCode =
   | 'ENGINE_DISABLED'
   | 'AUTH_METHOD_NOT_FOUND'
   | 'INVALID_REQUEST'
+  | 'INVALID_PATH'
+  | 'INVALID_SESSION_ID'
+  | 'ARTIFACT_TOO_LARGE'
+  | 'UNSUPPORTED_TYPE'
+  | 'ARTIFACT_READ_FAILED'
 
 export type AcpTrackedSessionState =
   | AcpSessionState
@@ -355,12 +370,20 @@ export interface AcpSystemNoticeSessionEvent {
   readonly actionUrl?: string
 }
 
+export interface AcpArtifactUpdateSessionEvent {
+  readonly kind: 'artifact_update'
+  readonly sessionId: string
+  readonly artifacts: readonly MetisSessionArtifact[]
+  readonly changedIds?: readonly string[]
+}
+
 export type AcpSessionEvent =
   | NormalizedSessionEvent
   | AcpBroadcastQuotaUpdateEvent
   | AcpQuestionRequestSessionEvent
   | AcpQuestionResolvedSessionEvent
   | AcpSystemNoticeSessionEvent
+  | AcpArtifactUpdateSessionEvent
 
 export interface AcpSessionEventEnvelope {
   readonly seq: number
@@ -411,6 +434,8 @@ export interface AcpSessionSummary {
   readonly latestCursorId?: string
   readonly additionalDirectories?: readonly string[]
   readonly mcpServerNames?: readonly string[]
+  readonly artifactCount?: number
+  readonly artifacts?: readonly MetisSessionArtifact[]
 }
 
 export interface PersistedAcpSessionFile {
@@ -457,6 +482,7 @@ export interface PersistedAcpSessionFile {
   readonly latestCursorId?: string
   readonly additionalDirectories?: readonly string[]
   readonly mcpServerNames?: readonly string[]
+  readonly artifacts?: readonly MetisSessionArtifact[]
   /** Monotonic counter bumped on history-rewriting operations such as rewind. */
   readonly historyRevision?: number
   /** Highest seq affected by coalescing/truncation; cursors below it require a full replay. */
@@ -587,6 +613,7 @@ interface TrackedSession {
   latestCursorId?: string
   additionalDirectories?: readonly string[]
   mcpServerNames?: readonly string[]
+  artifacts?: readonly MetisSessionArtifact[]
   readonly events: AcpSessionEventEnvelope[]
   nextSeq: number
   compactedUpToSeq: number
@@ -1742,6 +1769,91 @@ function normalizePersistedPlanSnapshot(raw: unknown): MetisPlanSnapshot | null 
   }
 }
 
+function mapAgyArtifactErrorToAcpServiceError(err: AgyArtifactError): AcpServiceError {
+  switch (err.code) {
+    case 'ARTIFACT_TOO_LARGE':
+      return new AcpServiceError(
+        413,
+        'ARTIFACT_TOO_LARGE',
+        'Artifact exceeds maximum readable size',
+      )
+    case 'INVALID_SESSION_ID':
+      return new AcpServiceError(
+        400,
+        'INVALID_SESSION_ID',
+        'Invalid session identifier for artifact access',
+      )
+    case 'UNSUPPORTED_TYPE':
+      return new AcpServiceError(
+        400,
+        'UNSUPPORTED_TYPE',
+        'Unsupported artifact file type',
+      )
+    case 'INVALID_PATH':
+    case 'PATH_ESCAPE':
+    default:
+      return new AcpServiceError(400, 'INVALID_PATH', 'Invalid artifact path')
+  }
+}
+
+function normalizePersistedArtifacts(
+  sessionId: string,
+  raw: unknown,
+): readonly MetisSessionArtifact[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: MetisSessionArtifact[] = []
+  for (const item of raw) {
+    if (!isRec(item)) continue
+    const id = optStr(item.id)
+    const name = optStr(item.name)
+    const relativePath = optStr(item.relativePath)
+    const mimeType = optStr(item.mimeType)
+    const revision = optStr(item.revision)
+    const kind = parseMetisSessionArtifactKind(item.kind)
+    const source = parseMetisSessionArtifactSource(item.source)
+    const bytes =
+      typeof item.bytes === 'number' && Number.isFinite(item.bytes) && item.bytes >= 0
+        ? item.bytes
+        : undefined
+    const updatedAtMs =
+      typeof item.updatedAtMs === 'number' && Number.isFinite(item.updatedAtMs)
+        ? item.updatedAtMs
+        : undefined
+    if (
+      !id ||
+      !name ||
+      !relativePath ||
+      !mimeType ||
+      !revision ||
+      !kind ||
+      !source ||
+      bytes === undefined ||
+      updatedAtMs === undefined
+    ) {
+      continue
+    }
+    const title = optStr(item.title)
+    const summary = optStr(item.summary)
+    const artifactType = optStr(item.artifactType)
+    out.push({
+      id,
+      sessionId,
+      name,
+      ...(title ? { title } : {}),
+      ...(summary ? { summary } : {}),
+      ...(artifactType ? { artifactType } : {}),
+      kind,
+      relativePath,
+      mimeType,
+      bytes,
+      updatedAtMs,
+      revision,
+      source,
+    })
+  }
+  return out.length > 0 ? out : undefined
+}
+
 function deriveConfigMetadata(options: readonly AcpConfigOption[]): {
   readonly model?: string
   readonly mode?: string
@@ -2190,6 +2302,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   private readonly probeClient: NonNullable<MetisAcpServiceOptions['probeClient']>
   private readonly userShellPathResolver: () => Promise<string | undefined>
   private readonly agyBrainDir?: string
+  private readonly agyArtifactReader: AgyBrainArtifactReader
   private readonly discoverAgySubagentsImpl: typeof discoverAgySubagents
   private readonly readAgySubagentTranscriptEntriesImpl: typeof readAgySubagentTranscriptEntries
   private readonly supervisor: AcpSupervisor
@@ -2212,6 +2325,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   private readonly agyParentSyncInFlight = new Map<string, Promise<void>>()
   private readonly agyChildHydration = new Map<string, AgyChildHydrationState>()
   private readonly agyChildHydrateInFlight = new Map<string, Promise<number>>()
+  private readonly artifactRefreshQueue = new Map<string, Promise<unknown>>()
   private readonly idleTimer?: ReturnType<typeof setInterval>
   private config: AcpEnginesConfigFile
 
@@ -2227,6 +2341,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       (options.spawnImpl ? createProbeClientWithSpawn(options.spawnImpl) : defaultProbeClient)
     this.userShellPathResolver = options.resolveUserShellPath ?? resolveUserShellPath
     this.agyBrainDir = options.agyBrainDir
+    this.agyArtifactReader = createAgyBrainArtifactReader(options.agyBrainDir)
     this.discoverAgySubagentsImpl = options.discoverAgySubagents ?? discoverAgySubagents
     const legacyTranscriptReader = options.readAgySubagentTranscript
     this.readAgySubagentTranscriptEntriesImpl =
@@ -2342,6 +2457,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       pendingPermissionIds: Array.from(tracked.pendingPermissions.keys()),
       latestCursorId: tracked.latestCursorId,
       historyRevision: tracked.historyRevision,
+      artifacts: tracked.artifacts,
     })
   }
 
@@ -2363,6 +2479,11 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       driver?.vendorPlugin?.subagentSidecarKind === 'agy-brain' ||
       tracked.driverId === 'agy'
     )
+  }
+
+  private usesAgyArtifactSidecar(tracked: TrackedSession): boolean {
+    const driver = this.getDriver(tracked.driverId)
+    return driver?.vendorPlugin?.artifactSidecarKind === 'agy-brain'
   }
 
   private isSubagentTriggerToolForSession(
@@ -3778,6 +3899,122 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     return this.toSessionSummary(tracked)
   }
 
+  async refreshSessionArtifacts(sessionId: string): Promise<{
+    readonly artifacts: readonly MetisSessionArtifact[]
+    readonly changedIds: readonly string[]
+  }> {
+    await this.ensurePersistedSessionsLoaded()
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) {
+      throw new JsonRpcError(-32002, `Unknown ACP session: ${sessionId}`)
+    }
+    if (!this.usesAgyArtifactSidecar(tracked) || !tracked.driverSessionId) {
+      return { artifacts: [], changedIds: [] }
+    }
+
+    const prevTask = this.artifactRefreshQueue.get(sessionId) ?? Promise.resolve()
+    const run = async (): Promise<{
+      readonly artifacts: readonly MetisSessionArtifact[]
+      readonly changedIds: readonly string[]
+    }> => {
+      const currentBefore = this.trackedSessions.get(sessionId)
+      if (!currentBefore || !this.usesAgyArtifactSidecar(currentBefore) || !currentBefore.driverSessionId) {
+        return { artifacts: [], changedIds: [] }
+      }
+      let next: readonly MetisSessionArtifact[]
+      try {
+        next = await this.agyArtifactReader.list(
+          currentBefore.sessionId,
+          currentBefore.driverSessionId,
+        )
+      } catch (err) {
+        if (err instanceof AgyArtifactError) {
+          throw mapAgyArtifactErrorToAcpServiceError(err)
+        }
+        if (err instanceof AcpServiceError) {
+          throw err
+        }
+        throw new AcpServiceError(
+          500,
+          'ARTIFACT_READ_FAILED',
+          'Failed to list session artifacts',
+        )
+      }
+      const currentAfter = this.trackedSessions.get(sessionId)
+      if (!currentAfter) {
+        return { artifacts: [], changedIds: [] }
+      }
+      const diff = diffSessionArtifacts(currentAfter.artifacts ?? [], next)
+      if (diff.changed) {
+        currentAfter.artifacts = next
+        this.appendTrackedEvent(
+          currentAfter,
+          {
+            kind: 'artifact_update',
+            sessionId: currentAfter.sessionId,
+            artifacts: next,
+            changedIds: diff.changedIds,
+          },
+          this.now(),
+          false,
+        )
+        this.scheduleSessionFlush(currentAfter.sessionId)
+      }
+      return { artifacts: next, changedIds: diff.changedIds }
+    }
+
+    const nextTask = prevTask.catch(() => undefined).then(run)
+    this.artifactRefreshQueue.set(sessionId, nextTask)
+    try {
+      return await nextTask
+    } finally {
+      if (this.artifactRefreshQueue.get(sessionId) === nextTask) {
+        this.artifactRefreshQueue.delete(sessionId)
+      }
+    }
+  }
+
+  async readSessionArtifact(
+    sessionId: string,
+    query: {
+      readonly artifactId?: string
+      readonly relativePath?: string
+    },
+  ): Promise<MetisSessionArtifactContent | null> {
+    await this.ensurePersistedSessionsLoaded()
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) {
+      throw new JsonRpcError(-32002, `Unknown ACP session: ${sessionId}`)
+    }
+    const targetPath =
+      query.relativePath !== undefined ? query.relativePath : query.artifactId
+    if (typeof targetPath !== 'string' || targetPath.trim().length === 0) {
+      throw new AcpServiceError(400, 'INVALID_PATH', 'Invalid artifact path')
+    }
+    if (!this.usesAgyArtifactSidecar(tracked) || !tracked.driverSessionId) {
+      return null
+    }
+    try {
+      return await this.agyArtifactReader.read(
+        tracked.sessionId,
+        tracked.driverSessionId,
+        targetPath,
+      )
+    } catch (err) {
+      if (err instanceof AgyArtifactError) {
+        throw mapAgyArtifactErrorToAcpServiceError(err)
+      }
+      if (err instanceof AcpServiceError) {
+        throw err
+      }
+      throw new AcpServiceError(
+        500,
+        'ARTIFACT_READ_FAILED',
+        'Failed to read session artifact',
+      )
+    }
+  }
+
   getSessionEvents(sessionId: string, sinceSeq = 0): {
     readonly session: AcpSessionSummary
     readonly events: readonly AcpSessionEventEnvelope[]
@@ -4093,7 +4330,11 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       if (tracked.activePrompts === 0 && !isAlive) {
         this.cancelPendingInteractions(tracked, { emitEvents: true, note: 'session_disconnected' })
       }
+      if (this.trackedSessions.has(params.sessionId) && this.usesAgyArtifactSidecar(tracked)) {
+        await this.refreshSessionArtifacts(tracked.sessionId).catch(() => {})
+      }
       if (
+        this.trackedSessions.has(params.sessionId) &&
         tracked.activePrompts === 0 &&
         tracked.pendingPermissions.size === 0 &&
         tracked.pendingElicitations.size === 0 &&
@@ -5780,7 +6021,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, nextState, ts, {
             stopReason: event.stopReason,
           })
-          if (nextState === 'idle' || nextState === 'error') flushImmediately = true
+          if (nextState === 'idle' || nextState === 'error') {
+            flushImmediately = true
+            if (this.usesAgyArtifactSidecar(tracked)) {
+              void this.refreshSessionArtifacts(tracked.sessionId).catch(() => {})
+            }
+          }
         } else {
           if (
             event.state === 'running' &&
@@ -5820,6 +6066,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             flushImmediately = true
             if (this.usesAgyBrainSidecar(tracked)) {
               void this.syncAgySubagentsForParent(tracked, { force: true }).catch(() => {})
+            }
+            if (this.usesAgyArtifactSidecar(tracked)) {
+              void this.refreshSessionArtifacts(tracked.sessionId).catch(() => {})
             }
           }
         }
@@ -6626,6 +6875,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.mcpServerNames && tracked.mcpServerNames.length > 0
         ? { mcpServerNames: [...tracked.mcpServerNames] }
         : {}),
+      ...(tracked.artifacts !== undefined
+        ? { artifactCount: tracked.artifacts.length, artifacts: tracked.artifacts }
+        : {}),
     }
   }
 
@@ -6886,6 +7138,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.mcpServerNames && tracked.mcpServerNames.length > 0
         ? { mcpServerNames: [...tracked.mcpServerNames] }
         : {}),
+      ...(tracked.artifacts && tracked.artifacts.length > 0
+        ? { artifacts: tracked.artifacts }
+        : {}),
       ...(tracked.historyRevision > 0 ? { historyRevision: tracked.historyRevision } : {}),
       ...(compactedUpToSeq > 0 ? { compactedUpToSeq } : {}),
       nextSeq: tracked.nextSeq,
@@ -7133,6 +7388,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           raw.mcpServerNames.filter((n): n is string => typeof n === 'string'),
         )
       : []
+    const artifacts = normalizePersistedArtifacts(sessionId, raw.artifacts)
     const historyRevision =
       typeof raw.historyRevision === 'number' &&
       Number.isFinite(raw.historyRevision) &&
@@ -7191,6 +7447,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(latestCursorId ? { latestCursorId } : {}),
       ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
       ...(mcpServerNames.length > 0 ? { mcpServerNames } : {}),
+      ...(artifacts ? { artifacts } : {}),
       events,
       nextSeq,
       compactedUpToSeq: loadedCompactedUpToSeq,

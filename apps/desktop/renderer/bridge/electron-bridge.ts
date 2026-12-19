@@ -1667,6 +1667,70 @@ export function createElectronBridge(
       }
       return { ok: true };
     },
+    async listSessionArtifacts(sessionId) {
+      const target =
+        state.draftSession?.id === sessionId
+          ? state.draftSession
+          : state.sessions.find((s) => s.id === sessionId);
+      if (!target || target.isDraft || sessionId.startsWith("draft:")) {
+        return target?.artifacts ? target.artifacts.map((a) => ({ ...a })) : [];
+      }
+      const nodeId = target.hostId || nodeIdFor(sessionId);
+      if (!nodeId || !api.runtime?.sessionArtifactsList) {
+        return target.artifacts ? target.artifacts.map((a) => ({ ...a })) : [];
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.sessionArtifactsList?.({ nodeId, sessionId }),
+      );
+      if (res?.ok && res.data && Array.isArray(res.data.artifacts)) {
+        const nextArtifacts = res.data.artifacts.map((a) => ({ ...a }));
+        target.artifacts = nextArtifacts;
+        target.artifactCount = nextArtifacts.length;
+        emit();
+        return nextArtifacts.map((a) => ({ ...a }));
+      }
+      return target.artifacts ? target.artifacts.map((a) => ({ ...a })) : [];
+    },
+    async readSessionArtifact(sessionId, query) {
+      const target =
+        state.draftSession?.id === sessionId
+          ? state.draftSession
+          : state.sessions.find((s) => s.id === sessionId);
+      if (!target || target.isDraft || sessionId.startsWith("draft:")) {
+        return null;
+      }
+      const nodeId = target.hostId || nodeIdFor(sessionId);
+      if (!nodeId || !api.runtime?.sessionArtifactRead) {
+        return null;
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.sessionArtifactRead?.({
+          nodeId,
+          sessionId,
+          ...(query.artifactId ? { artifactId: query.artifactId } : {}),
+          ...(query.relativePath ? { relativePath: query.relativePath } : {}),
+        }),
+      );
+      if (!res?.ok) {
+        if (res?.code === "ARTIFACT_TOO_LARGE" || res?.code === "PAYLOAD_TOO_LARGE") {
+          throw new Error(
+            res.error?.trim() || "产物文件体积超出预览上限，无法直接读取",
+          );
+        }
+        const msg = res?.error?.trim()
+          ? formatUserError(res.error)
+          : "读取产物文档失败";
+        throw new Error(msg);
+      }
+      return res.data?.content ?? null;
+    },
+    markArtifactsRead(sessionId) {
+      const target = state.sessions.find((s) => s.id === sessionId);
+      if (target && target.hasUnreadArtifacts) {
+        target.hasUnreadArtifacts = false;
+        emit();
+      }
+    },
     async openExternalUrl(url) {
       const check = sanitizeExternalElicitationUrl(url);
       if (!check.safe || !check.url) {

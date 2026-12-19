@@ -1875,6 +1875,12 @@ export function createElectronSessionActions(
               emit();
               return { ok: false, error };
             }
+            if (platformCmd === "artifact") {
+              clearSessionAndActionErrors(draft.id);
+              emitInfoToast("当前会话暂无产物文档");
+              emit();
+              return { ok: true };
+            }
             if (platformCmd === "status") {
               const detail = formatSessionStatusSummary(
                 draft,

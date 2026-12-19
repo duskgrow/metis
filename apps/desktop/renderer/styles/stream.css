@@ -664,6 +664,89 @@
   font-size: 11px;
   color: var(--metis-text-muted);
 }
+
+/* Scheme B — Assistant Turn Artifact Delivery Bar */
+.msg-artifacts-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+}
+.msg-artifact-pill {
+  height: 25px;
+  max-width: 260px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  background: var(--metis-bg-surface);
+  box-shadow: var(--metis-surface-highlight);
+  color: var(--metis-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  transition:
+    background-color 110ms ease,
+    border-color 110ms ease,
+    color 110ms ease;
+}
+.msg-artifact-pill:hover,
+.msg-artifact-pill:focus-visible {
+  border-color: color-mix(in oklch, var(--metis-accent) 42%, transparent);
+  background: color-mix(
+    in oklch,
+    var(--metis-accent-subtle) 55%,
+    var(--metis-bg-elevated)
+  );
+  color: var(--metis-text-primary);
+}
+.msg-artifact-pill-icon {
+  flex-shrink: 0;
+  color: var(--metis-text-muted);
+}
+.msg-artifact-pill:hover .msg-artifact-pill-icon {
+  color: var(--metis-accent);
+}
+.msg-artifact-pill-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.msg-artifact-pill-sep,
+.msg-artifact-pill-tag {
+  font-size: 10.5px;
+  color: var(--metis-text-muted);
+  flex-shrink: 0;
+}
+.msg-artifact-pill-arrow {
+  flex-shrink: 0;
+  color: var(--metis-text-muted);
+  transition: transform 110ms ease, color 110ms ease;
+}
+.msg-artifact-pill:hover .msg-artifact-pill-arrow {
+  color: var(--metis-accent);
+  transform: translate(1px, -1px);
+}
+.msg-artifact-overflow {
+  padding: 0 7px;
+  font-size: 11px;
+  color: var(--metis-text-muted);
+}
+@media (prefers-reduced-motion: reduce) {
+  .msg-artifact-pill,
+  .msg-artifact-pill-arrow {
+    transition: none;
+  }
+  .msg-artifact-pill:hover .msg-artifact-pill-arrow {
+    transform: none;
+  }
+}
 .msg-footer-meta {
   display: inline-flex;
   align-items: center;

@@ -77,6 +77,10 @@ export interface SessionMetaVersionInput {
   readonly queuedCount?: number
   readonly latestCursorId?: string
   readonly historyRevision?: number
+  readonly artifacts?: ReadonlyArray<{
+    readonly id: string
+    readonly revision: string
+  }>
 }
 
 /**
@@ -170,6 +174,7 @@ export function computeSessionMetaVersion(input: SessionMetaVersionInput): strin
     input.queuedCount ?? 0,
     input.latestCursorId ?? '',
     input.historyRevision ?? 0,
+    (input.artifacts ?? []).map((art) => `${art.id}@${art.revision}`).sort(),
   ]
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex').slice(0, 16)
 }

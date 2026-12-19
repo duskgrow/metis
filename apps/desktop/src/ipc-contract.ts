@@ -9,6 +9,8 @@ import type {
   HostMcpCatalogResponse,
   HostPromptDeliveryMode,
   HostQuotasResponse,
+  HostSessionArtifactReadResponse,
+  HostSessionArtifactsResponse,
   HostSessionConfigResponse,
   HostSessionEventsResponse,
   HostSessionForkResponse,
@@ -88,6 +90,8 @@ export const METIS_IPC_CHANNELS = {
   runtimeSessionQuestion: "metis:runtime:sessionQuestion",
   runtimeSessionFork: "metis:runtime:sessionFork",
   runtimeSessionRewind: "metis:runtime:sessionRewind",
+  runtimeSessionArtifactsList: "metis:runtime:sessionArtifactsList",
+  runtimeSessionArtifactRead: "metis:runtime:sessionArtifactRead",
 
   chatHistory: "metis:chat:history",
   chatSend: "metis:chat:send",
@@ -455,6 +459,11 @@ export interface RuntimeSessionForkRequest extends SessionScopedRequest {
 export interface RuntimeSessionRewindRequest extends SessionScopedRequest {
   readonly cursorId?: string;
   readonly messageId?: string;
+}
+export type RuntimeSessionArtifactsListRequest = SessionScopedRequest;
+export interface RuntimeSessionArtifactReadRequest extends SessionScopedRequest {
+  readonly artifactId?: string;
+  readonly relativePath?: string;
 }
 export interface RuntimeQuotaRefreshRequest extends NodeScopedRequest {
   readonly sourceKey?: string;
@@ -914,6 +923,12 @@ export interface MetisDesktopBridge {
     sessionRewind(
       req: RuntimeSessionRewindRequest,
     ): Promise<IpcResult<HostSessionRewindResponse>>;
+    sessionArtifactsList(
+      req: RuntimeSessionArtifactsListRequest,
+    ): Promise<IpcResult<HostSessionArtifactsResponse>>;
+    sessionArtifactRead(
+      req: RuntimeSessionArtifactReadRequest,
+    ): Promise<IpcResult<HostSessionArtifactReadResponse>>;
   };
   readonly chat: {
     history(req: ChatHistoryRequest): RpcRes;

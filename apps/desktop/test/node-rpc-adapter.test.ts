@@ -5943,3 +5943,173 @@ test("node-rpc-adapter: M6 runtime:mcpCatalog, runtime:setEngineMcpDefaults, 404
     await adapter.dispose();
   }
 });
+
+test("M7 runtime:sessionArtifactsList and runtime:sessionArtifactRead route to /api/metis/sessions/artifacts, fallback cleanly on 404, and preserve 413 oversized error", async () => {
+  const fetchCalls: string[] = [];
+  let mode: "ok" | "404" | "413" = "ok";
+  const sampleArtifact = {
+    id: "art-plan",
+    sessionId: "acp-agy-7",
+    name: "implementation_plan.md",
+    relativePath: "implementation_plan.md",
+    kind: "markdown",
+    title: "Implementation Plan",
+    bytes: 512,
+    updatedAtMs: 1_700_000_050_000,
+    revision: "rev-2",
+    mimeType: "text/markdown",
+    source: "agy-brain",
+  };
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path) => {
+        fetchCalls.push(path);
+        if (mode === "404") {
+          throw new Error(
+            `dsh-adapter: fetchJson(${path}) failed on node "local-private" with HTTP 404: {"error":"not_found"}`,
+          );
+        }
+        if (mode === "413") {
+          throw new Error(
+            `dsh-adapter: fetchJson(${path}) failed on node "local-private" with HTTP 413: {"ok":false,"code":"ARTIFACT_TOO_LARGE","error":"产物文件过大（超过 5MB 上限），暂不支持直接预览"}`,
+          );
+        }
+        if (path === "/api/metis/sessions/artifacts?sessionId=acp-agy-7") {
+          return {
+            sessionId: "acp-agy-7",
+            artifacts: [sampleArtifact],
+          };
+        }
+        if (
+          path ===
+            "/api/metis/sessions/artifacts?sessionId=acp-agy-7&artifactId=art-plan" ||
+          path ===
+            "/api/metis/sessions/artifacts?sessionId=acp-agy-7&relativePath=implementation_plan.md"
+        ) {
+          return {
+            content: {
+              artifact: sampleArtifact,
+              encoding: "utf8",
+              content: "# Implementation Plan\n\nStep 1",
+              truncated: false,
+            },
+          };
+        }
+        throw new Error(`Unexpected path: ${path}`);
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-m7",
+  });
+
+  try {
+    // 1. List artifacts
+    const listRes = await adapter.call<{
+      sessionId: string;
+      artifacts: readonly { id: string; relativePath: string }[];
+    }>("local-private", "runtime:sessionArtifactsList", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-7",
+    });
+    assert.equal(listRes.ok, true);
+    if (listRes.ok) {
+      assert.equal(listRes.data.sessionId, "acp-agy-7");
+      assert.equal(listRes.data.artifacts.length, 1);
+      assert.equal(listRes.data.artifacts[0]?.id, "art-plan");
+    }
+    assert.equal(
+      fetchCalls[0],
+      "/api/metis/sessions/artifacts?sessionId=acp-agy-7",
+    );
+
+    // 2. Read artifact by artifactId & relativePath
+    const readById = await adapter.call<{
+      content: { encoding: string; content: string } | null;
+    }>("local-private", "runtime:sessionArtifactRead", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-7",
+      artifactId: "art-plan",
+    });
+    assert.equal(readById.ok, true);
+    if (readById.ok) {
+      assert.equal(readById.data.content?.encoding, "utf8");
+      assert.match(readById.data.content?.content ?? "", /Implementation Plan/);
+    }
+
+    const readByPath = await adapter.call<{
+      content: { encoding: string; content: string } | null;
+    }>("local-private", "runtime:sessionArtifactRead", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-7",
+      relativePath: "implementation_plan.md",
+    });
+    assert.equal(readByPath.ok, true);
+    if (readByPath.ok) {
+      assert.equal(readByPath.data.content?.encoding, "utf8");
+    }
+
+    // 3. Invalid request validation
+    const invalidList = await adapter.call(
+      "local-private",
+      "runtime:sessionArtifactsList",
+      { nodeId: "local-private", sessionId: "  " },
+    );
+    assert.equal(invalidList.ok, false);
+    assert.equal(invalidList.code, "INVALID_REQUEST");
+
+    const invalidRead = await adapter.call(
+      "local-private",
+      "runtime:sessionArtifactRead",
+      { nodeId: "local-private", sessionId: "acp-agy-7" },
+    );
+    assert.equal(invalidRead.ok, false);
+    assert.equal(invalidRead.code, "INVALID_REQUEST");
+
+    // 4. 404 route fallback on older remote hosts
+    mode = "404";
+    const list404 = await adapter.call<{
+      sessionId: string;
+      artifacts: readonly unknown[];
+    }>("local-private", "runtime:sessionArtifactsList", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-7",
+    });
+    assert.deepEqual(list404, {
+      ok: true,
+      data: { sessionId: "acp-agy-7", artifacts: [] },
+    });
+
+    const read404 = await adapter.call<{ content: null }>(
+      "local-private",
+      "runtime:sessionArtifactRead",
+      {
+        nodeId: "local-private",
+        sessionId: "acp-agy-7",
+        artifactId: "art-plan",
+      },
+    );
+    assert.deepEqual(read404, { ok: true, data: { content: null } });
+
+    // 5. 413 oversized payload preserves clear human message & structured code
+    mode = "413";
+    const read413 = await adapter.call(
+      "local-private",
+      "runtime:sessionArtifactRead",
+      {
+        nodeId: "local-private",
+        sessionId: "acp-agy-7",
+        artifactId: "art-huge",
+      },
+    );
+    assert.equal(read413.ok, false);
+    assert.equal(read413.code, "ARTIFACT_TOO_LARGE");
+    assert.match(read413.error ?? "", /过大|上限/);
+  } finally {
+    await adapter.dispose();
+  }
+});

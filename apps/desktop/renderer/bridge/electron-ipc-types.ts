@@ -10,6 +10,8 @@ import type {
   HostPermissionMode,
   HostPromptDeliveryMode,
   HostQuotasResponse,
+  HostSessionArtifactReadResponse,
+  HostSessionArtifactsResponse,
   HostSessionConfigResponse,
   HostSessionEventsResponse,
   HostSessionForkResponse,
@@ -489,6 +491,16 @@ export interface ElectronDesktopApi {
       cursorId?: string;
       messageId?: string;
     }): RpcRes<HostSessionRewindResponse>;
+    sessionArtifactsList?(req: {
+      nodeId: string;
+      sessionId: string;
+    }): RpcRes<HostSessionArtifactsResponse>;
+    sessionArtifactRead?(req: {
+      nodeId: string;
+      sessionId: string;
+      artifactId?: string;
+      relativePath?: string;
+    }): RpcRes<HostSessionArtifactReadResponse>;
   };
   readonly chat?: {
     history(req: {

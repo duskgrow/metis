@@ -24,6 +24,8 @@ import type {
   HostRuntimeEngineDescriptor,
   HostSessionConfigChoice,
   HostSessionConfigOption,
+  HostSessionArtifactReadResponse,
+  HostSessionArtifactsResponse,
   HostSessionForkRequest,
   HostSessionForkResponse,
   HostSessionRewindRequest,
@@ -33,6 +35,10 @@ import type {
   MetisPlanEntry,
   MetisPlanSnapshot,
   MetisQuestionMode,
+  MetisSessionArtifact,
+  MetisSessionArtifactContent,
+  MetisSessionArtifactKind,
+  MetisSessionArtifactSource,
   ProviderQuotaSnapshot,
   QuotaMeter,
   QuotaPool,
@@ -131,6 +137,8 @@ export type {
   HostRuntimeEngineDescriptor,
   HostSessionConfigChoice,
   HostSessionConfigOption,
+  HostSessionArtifactReadResponse,
+  HostSessionArtifactsResponse,
   HostSessionForkRequest,
   HostSessionForkResponse,
   HostSessionRewindRequest,
@@ -140,6 +148,10 @@ export type {
   MetisPlanEntry,
   MetisPlanSnapshot,
   MetisQuestionMode,
+  MetisSessionArtifact,
+  MetisSessionArtifactContent,
+  MetisSessionArtifactKind,
+  MetisSessionArtifactSource,
   ProviderQuotaSnapshot,
   QuotaMeter,
   QuotaPool,
@@ -406,6 +418,9 @@ export interface SessionItem {
   queuedCount?: number;
   turnChanges?: TurnChangeAnnouncement[];
   imageLimits?: SessionImageLimits;
+  artifacts?: readonly MetisSessionArtifact[];
+  artifactCount?: number;
+  hasUnreadArtifacts?: boolean;
 }
 
 export interface ActiveWorkspaceContext {
@@ -626,6 +641,14 @@ export interface RendererBridge {
     configId: string,
     value: string | boolean,
   ): Promise<{ ok: boolean; error?: string }>;
+  listSessionArtifacts(
+    sessionId: string,
+  ): Promise<readonly MetisSessionArtifact[]>;
+  readSessionArtifact(
+    sessionId: string,
+    query: { readonly artifactId?: string; readonly relativePath?: string },
+  ): Promise<MetisSessionArtifactContent | null>;
+  markArtifactsRead(sessionId: string): void;
   openExternalUrl?(url: string): Promise<{ ok: boolean; error?: string }>;
   exportMarkdown(sessionId: string): string;
   selectModel(

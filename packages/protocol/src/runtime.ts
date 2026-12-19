@@ -35,6 +35,7 @@ export const METIS_RUNTIME_ROUTES = {
   sessionFork: '/api/metis/sessions/fork',
   sessionRewind: '/api/metis/sessions/rewind',
   sessionEvents: '/api/metis/sessions/events',
+  sessionArtifacts: '/api/metis/sessions/artifacts',
 } as const
 
 /** Canonical engine transport protocols hosted behind the unified Metis runtime API. */
@@ -427,6 +428,8 @@ export interface HostSessionSummary {
   readonly latestCursorId?: string
   readonly additionalDirectories?: readonly string[]
   readonly mcpServerNames?: readonly string[]
+  readonly artifactCount?: number
+  readonly artifacts?: readonly MetisSessionArtifact[]
   readonly capabilities: HostRuntimeCapabilities
 }
 
@@ -1107,6 +1110,80 @@ export interface HostQuotaRefreshRequest {
 }
 
 // ---------------------------------------------------------------------------
+// Provider-Neutral Session Artifact Contract
+// ---------------------------------------------------------------------------
+
+/** Canonical preview/content kinds for unified session artifacts. */
+export const METIS_ARTIFACT_KINDS = ['markdown', 'image', 'text'] as const
+
+export type MetisSessionArtifactKind = (typeof METIS_ARTIFACT_KINDS)[number]
+
+/** Narrow an arbitrary value to a canonical `MetisSessionArtifactKind`. */
+export function parseMetisSessionArtifactKind(
+  value: unknown,
+): MetisSessionArtifactKind | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return METIS_ARTIFACT_KINDS.find((kind) => kind === normalized)
+}
+
+/** Canonical provenance sources for unified session artifacts across Metis engines. */
+export const METIS_ARTIFACT_SOURCES = ['agy-brain', 'acp-resource', 'metis-file'] as const
+
+export type MetisSessionArtifactSource = (typeof METIS_ARTIFACT_SOURCES)[number]
+
+/** Narrow an arbitrary value to a canonical `MetisSessionArtifactSource`. */
+export function parseMetisSessionArtifactSource(
+  value: unknown,
+): MetisSessionArtifactSource | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return METIS_ARTIFACT_SOURCES.find((source) => source === normalized)
+}
+
+export interface MetisSessionArtifact {
+  readonly id: string
+  readonly sessionId: string
+  readonly name: string
+  readonly title?: string
+  readonly summary?: string
+  readonly artifactType?: string
+  readonly kind: MetisSessionArtifactKind
+  readonly relativePath: string
+  readonly mimeType: string
+  readonly bytes: number
+  readonly updatedAtMs: number
+  readonly revision: string
+  readonly source: MetisSessionArtifactSource
+}
+
+export interface MetisSessionArtifactContent {
+  readonly artifact: MetisSessionArtifact
+  readonly encoding: 'utf8' | 'base64'
+  readonly content: string
+  readonly truncated?: boolean
+}
+
+export interface HostSessionArtifactsQuery {
+  readonly sessionId: string
+}
+
+export interface HostSessionArtifactsResponse {
+  readonly sessionId: string
+  readonly artifacts: readonly MetisSessionArtifact[]
+}
+
+export interface HostSessionArtifactReadQuery {
+  readonly sessionId: string
+  readonly artifactId?: string
+  readonly relativePath?: string
+}
+
+export interface HostSessionArtifactReadResponse {
+  readonly content: MetisSessionArtifactContent | null
+}
+
+// ---------------------------------------------------------------------------
 // Phase 3: Unified Session Event Envelope (`MetisSessionEvent`)
 // ---------------------------------------------------------------------------
 
@@ -1388,6 +1465,12 @@ export interface MetisCursorUpdateEvent extends MetisSessionEventBase {
   readonly turnIndex?: number
 }
 
+export interface MetisArtifactUpdateEvent extends MetisSessionEventBase {
+  readonly kind: 'artifact_update'
+  readonly artifacts: readonly MetisSessionArtifact[]
+  readonly changedIds?: readonly string[]
+}
+
 export type MetisSessionEvent =
   | MetisUserMessageEvent
   | MetisAssistantDeltaEvent
@@ -1409,6 +1492,7 @@ export type MetisSessionEvent =
   | MetisPlanUpdateEvent
   | MetisSubagentEvent
   | MetisCursorUpdateEvent
+  | MetisArtifactUpdateEvent
 
 export interface HostSessionEventsEngineSummary {
   readonly engineId: string
@@ -1465,6 +1549,8 @@ export interface HostSessionEventsResponse {
   readonly subagentLabel?: string
   readonly subagentName?: string
   readonly subagentCanCancel?: boolean
+  readonly artifactCount?: number
+  readonly artifacts?: readonly MetisSessionArtifact[]
   readonly capabilities?: HostRuntimeCapabilities
   readonly session?: HostSessionSummary
   readonly engine?: HostSessionEventsEngineSummary

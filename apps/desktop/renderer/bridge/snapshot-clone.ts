@@ -37,6 +37,7 @@ interface CachedSessionMessages {
   tailReceiptStatus: string | undefined;
   tailCompactionKey: string | undefined;
   tailSystemContextKey: string | undefined;
+  tailArtifactsKey: string | undefined;
   cloned: MessageItem[];
 }
 
@@ -115,6 +116,9 @@ function cloneMessageItem(msg: MessageItem): MessageItem {
       : {}),
     ...(msg.deliverables
       ? { deliverables: msg.deliverables.map((d) => ({ ...d })) }
+      : {}),
+    ...(msg.artifacts
+      ? { artifacts: msg.artifacts.map((a) => ({ ...a })) }
       : {}),
     ...(msg.receipt ? { receipt: { ...msg.receipt } } : {}),
     ...(msg.systemContext ? { systemContext: { ...msg.systemContext } } : {}),
@@ -349,6 +353,9 @@ function cloneSessionItem(session: SessionItem): SessionItem {
     ...(session.capabilities
       ? { capabilities: { ...session.capabilities } }
       : {}),
+    ...(session.artifacts
+      ? { artifacts: session.artifacts.map((a) => ({ ...a })) }
+      : {}),
   };
 }
 
@@ -408,6 +415,12 @@ function messageSystemContextKey(
   return `${s.label}:${s.severity ?? ""}:${s.code ?? ""}:${s.title ?? ""}:${s.detail.length}:${s.actionUrl ?? ""}:${s.retryCommand ?? ""}`;
 }
 
+function messageArtifactsKey(msg: MessageItem | undefined): string | undefined {
+  const list = msg?.artifacts;
+  if (!list || list.length === 0) return undefined;
+  return list.map((a) => `${a.id}:${a.revision}`).join("|");
+}
+
 function prefixMessageMatchesClone(src: MessageItem, cloned: MessageItem): boolean {
   if (
     src.id !== cloned.id ||
@@ -423,6 +436,7 @@ function prefixMessageMatchesClone(src: MessageItem, cloned: MessageItem): boole
     (src.receipt?.detail?.length ?? -1) !== (cloned.receipt?.detail?.length ?? -1) ||
     messageCompactionKey(src) !== messageCompactionKey(cloned) ||
     messageSystemContextKey(src) !== messageSystemContextKey(cloned) ||
+    messageArtifactsKey(src) !== messageArtifactsKey(cloned) ||
     (src.blocks?.length ?? -1) !== (cloned.blocks?.length ?? -1)
   ) {
     return false;
@@ -491,6 +505,7 @@ function measureTailSignature(list: MessageItem[]): Omit<
     tailReceiptStatus: tail?.receipt?.status,
     tailCompactionKey: messageCompactionKey(tail),
     tailSystemContextKey: messageSystemContextKey(tail),
+    tailArtifactsKey: messageArtifactsKey(tail),
   };
 }
 
@@ -514,7 +529,8 @@ function tailSignatureMatches(
     cached.tailCursorId === sig.tailCursorId &&
     cached.tailReceiptStatus === sig.tailReceiptStatus &&
     cached.tailCompactionKey === sig.tailCompactionKey &&
-    cached.tailSystemContextKey === sig.tailSystemContextKey
+    cached.tailSystemContextKey === sig.tailSystemContextKey &&
+    cached.tailArtifactsKey === sig.tailArtifactsKey
   );
 }
 

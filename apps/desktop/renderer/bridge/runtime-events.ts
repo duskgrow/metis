@@ -12,6 +12,7 @@ import {
   type HostSessionUsageSummary,
   type HostSubagentChildSummary,
   type HostSubagentTimingSummary,
+  type MetisArtifactUpdateEvent,
   type MetisAssistantDeltaEvent,
   type MetisAssistantMessageEvent,
   type MetisCommandReceiptEvent,
@@ -25,6 +26,7 @@ import {
   type MetisQuestionRequestEvent,
   type MetisQuestionResolvedEvent,
   type MetisQuotaUpdateEvent,
+  type MetisSessionArtifact,
   type MetisSessionEvent,
   type MetisStateChangeEvent,
   type MetisSubagentEvent,
@@ -2650,6 +2652,118 @@ function applyCursorUpdateEvent(
   return changed;
 }
 
+function artifactsSignature(
+  list: readonly MetisSessionArtifact[] | undefined,
+): string {
+  if (!list || list.length === 0) return "";
+  return list
+    .map(
+      (a) =>
+        `${a.id}:${a.revision}:${a.updatedAtMs}:${a.bytes}:${a.title ?? ""}:${a.relativePath}`,
+    )
+    .join("|");
+}
+
+function attachArtifactsToLatestAssistantMessage(
+  state: DesktopSnapshot,
+  sessionId: string,
+  incoming: readonly MetisSessionArtifact[],
+): boolean {
+  if (incoming.length === 0) return false;
+  const list = state.messagesBySession[sessionId];
+  if (!list || list.length === 0) return false;
+  let target: MessageItem | undefined;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const candidate = list[i];
+    if (isAssistantTurnMessage(candidate)) {
+      target = candidate;
+      break;
+    }
+  }
+  if (!target) return false;
+  const prev = target.artifacts ?? [];
+  const next = prev.map((item) => ({ ...item }));
+  let changed = false;
+  for (const art of incoming) {
+    const idx = next.findIndex((existing) => existing.id === art.id);
+    if (idx >= 0) {
+      const existing = next[idx]!;
+      if (
+        existing.revision !== art.revision ||
+        existing.updatedAtMs !== art.updatedAtMs ||
+        existing.bytes !== art.bytes ||
+        existing.title !== art.title ||
+        existing.relativePath !== art.relativePath
+      ) {
+        next[idx] = { ...art };
+        changed = true;
+      }
+    } else {
+      next.push({ ...art });
+      changed = true;
+    }
+  }
+  if (!changed) return false;
+  target.artifacts = next;
+  return true;
+}
+
+function applyArtifactUpdateEvent(
+  ctx: BatchApplyContext,
+  event: MetisArtifactUpdateEvent,
+): boolean {
+  const { state, session, sessionId, opts } = ctx;
+  const prevArtifacts = session?.artifacts ?? [];
+  const prevById = new Map<string, MetisSessionArtifact>(
+    prevArtifacts.map((a) => [a.id, a]),
+  );
+  const nextArtifacts = event.artifacts.map((a) => ({ ...a }));
+
+  let changedArtifacts: MetisSessionArtifact[];
+  if (event.changedIds && event.changedIds.length > 0) {
+    const changedSet = new Set(event.changedIds);
+    changedArtifacts = nextArtifacts.filter((a) => changedSet.has(a.id));
+  } else {
+    changedArtifacts = nextArtifacts.filter((a) => {
+      const prev = prevById.get(a.id);
+      return !prev || prev.revision !== a.revision;
+    });
+  }
+
+  let changed = false;
+  if (session) {
+    if (
+      artifactsSignature(session.artifacts) !==
+      artifactsSignature(nextArtifacts)
+    ) {
+      session.artifacts = nextArtifacts;
+      changed = true;
+    }
+    if (session.artifactCount !== nextArtifacts.length) {
+      session.artifactCount = nextArtifacts.length;
+      changed = true;
+    }
+    if (
+      changedArtifacts.length > 0 &&
+      opts?.isReplay !== true &&
+      !session.archived &&
+      !session.hasUnreadArtifacts
+    ) {
+      session.hasUnreadArtifacts = true;
+      changed = true;
+    }
+  }
+
+  if (
+    changedArtifacts.length > 0 &&
+    attachArtifactsToLatestAssistantMessage(state, sessionId, changedArtifacts)
+  ) {
+    changed = true;
+  }
+
+  return changed;
+}
+
 function applySingleMetisSessionEvent(
   ctx: BatchApplyContext,
   event: MetisSessionEvent,
@@ -2701,6 +2815,8 @@ function applySingleMetisSessionEvent(
       return applySubagentEvent(ctx, event);
     case "cursor_update":
       return applyCursorUpdateEvent(ctx, event);
+    case "artifact_update":
+      return applyArtifactUpdateEvent(ctx, event);
   }
 }
 
@@ -3225,6 +3341,31 @@ export function applyMetisSessionEventsToDesktopState(
         respSession.mcpServerNames.length > 0
           ? [...respSession.mcpServerNames]
           : undefined;
+      changed = true;
+    }
+
+    const nextArtifacts = response.artifacts ?? respSession?.artifacts;
+    const nextArtifactCount =
+      response.artifactCount ?? respSession?.artifactCount;
+    if (nextArtifacts !== undefined) {
+      const clonedArtifacts = nextArtifacts.map((a) => ({ ...a }));
+      if (
+        artifactsSignature(session.artifacts) !==
+        artifactsSignature(clonedArtifacts)
+      ) {
+        session.artifacts = clonedArtifacts;
+        changed = true;
+      }
+      const effectiveCount = nextArtifactCount ?? clonedArtifacts.length;
+      if (session.artifactCount !== effectiveCount) {
+        session.artifactCount = effectiveCount;
+        changed = true;
+      }
+    } else if (
+      nextArtifactCount !== undefined &&
+      session.artifactCount !== nextArtifactCount
+    ) {
+      session.artifactCount = nextArtifactCount;
       changed = true;
     }
 

@@ -11,6 +11,8 @@ import {
   HOST_PROMPT_DELIVERY_MODES,
   HOST_SESSION_CONFIG_OPTION_TYPES,
   HOST_SESSION_STATES,
+  METIS_ARTIFACT_KINDS,
+  METIS_ARTIFACT_SOURCES,
   METIS_COMPACTION_STATUSES,
   METIS_ELICITATION_ACTIONS,
   METIS_NOTICE_SEVERITIES,
@@ -38,6 +40,8 @@ import {
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
   parseMetisQuestionMode,
+  parseMetisSessionArtifactKind,
+  parseMetisSessionArtifactSource,
   parseQuotaErrorCode,
   parseQuotaMeterStatus,
   parseQuotaPoolState,
@@ -75,6 +79,10 @@ import {
   type HostRespondPermissionResponse,
   type HostRuntimeCapabilities,
   type HostRuntimeEngineDescriptor,
+  type HostSessionArtifactReadQuery,
+  type HostSessionArtifactReadResponse,
+  type HostSessionArtifactsQuery,
+  type HostSessionArtifactsResponse,
   type HostSessionAttachmentRequest,
   type HostSessionAttachmentResponse,
   type HostSessionConfigOption,
@@ -89,11 +97,16 @@ import {
   type HostSessionRewindRequest,
   type HostSessionRewindResponse,
   type HostSessionSummary,
+  type MetisArtifactUpdateEvent,
   type MetisCompactionEvent,
   type MetisCursorUpdateEvent,
   type MetisMessageAttachment,
   type MetisPlanSnapshot,
   type MetisPromptAttachment,
+  type MetisSessionArtifact,
+  type MetisSessionArtifactContent,
+  type MetisSessionArtifactKind,
+  type MetisSessionArtifactSource,
   type MetisSessionEvent,
   type MetisSessionUsage,
   type MetisSubagentEvent,
@@ -107,7 +120,7 @@ import {
 describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
   it('exposes the canonical permission mode list and route constants', () => {
     assert.deepEqual(HOST_PERMISSION_MODES, ['plan', 'default', 'auto-edit', 'full-access'])
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 23)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 24)
     assert.deepEqual(METIS_RUNTIME_ROUTES, {
       engines: '/api/metis/runtime/engines',
       quotas: '/api/metis/runtime/quotas',
@@ -132,6 +145,7 @@ describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
       sessionFork: '/api/metis/sessions/fork',
       sessionRewind: '/api/metis/sessions/rewind',
       sessionEvents: '/api/metis/sessions/events',
+      sessionArtifacts: '/api/metis/sessions/artifacts',
     })
   })
 
@@ -1192,6 +1206,103 @@ describe('Phase 2 & 3 runtime constants, parsers, and contracts', () => {
     assert.deepEqual(createReq.mcpServerNames, ['filesystem'])
     assert.deepEqual(summary.additionalDirectories, ['/shared/types'])
     assert.deepEqual(summary.mcpServerNames, ['filesystem'])
+  })
+
+  it('validates M7 unified session artifact constants, parsers, events, and query/response contracts', () => {
+    assert.deepEqual(METIS_ARTIFACT_KINDS, ['markdown', 'image', 'text'])
+    assert.equal(parseMetisSessionArtifactKind('markdown'), 'markdown')
+    assert.equal(parseMetisSessionArtifactKind('  IMAGE '), 'image')
+    assert.equal(parseMetisSessionArtifactKind('Text'), 'text')
+    assert.equal(parseMetisSessionArtifactKind('pdf'), undefined)
+    assert.equal(parseMetisSessionArtifactKind(null), undefined)
+
+    assert.deepEqual(METIS_ARTIFACT_SOURCES, ['agy-brain', 'acp-resource', 'metis-file'])
+    assert.equal(parseMetisSessionArtifactSource('agy-brain'), 'agy-brain')
+    assert.equal(parseMetisSessionArtifactSource('  ACP-RESOURCE '), 'acp-resource')
+    assert.equal(parseMetisSessionArtifactSource('Metis-File'), 'metis-file')
+    assert.equal(parseMetisSessionArtifactSource('local'), undefined)
+    assert.equal(parseMetisSessionArtifactSource(42), undefined)
+
+    const kind: MetisSessionArtifactKind = 'markdown'
+    const source: MetisSessionArtifactSource = 'agy-brain'
+    const artifact: MetisSessionArtifact = {
+      id: 'art-plan',
+      sessionId: 'acp-agy-1',
+      name: 'implementation_plan.md',
+      title: 'Implementation Plan',
+      summary: 'M7 session artifacts plan',
+      artifactType: 'implementation_plan',
+      kind,
+      relativePath: 'implementation_plan.md',
+      mimeType: 'text/markdown',
+      bytes: 1024,
+      updatedAtMs: 1700000010000,
+      revision: 'rev-1',
+      source,
+    }
+    const content: MetisSessionArtifactContent = {
+      artifact,
+      encoding: 'utf8',
+      content: '# Plan\n\n- Layer 1\n',
+      truncated: false,
+    }
+    const listQuery: HostSessionArtifactsQuery = { sessionId: 'acp-agy-1' }
+    const listRes: HostSessionArtifactsResponse = {
+      sessionId: 'acp-agy-1',
+      artifacts: [artifact],
+    }
+    const readQuery: HostSessionArtifactReadQuery = {
+      sessionId: 'acp-agy-1',
+      artifactId: 'art-plan',
+      relativePath: 'implementation_plan.md',
+    }
+    const readRes: HostSessionArtifactReadResponse = { content }
+    const missingRes: HostSessionArtifactReadResponse = { content: null }
+
+    const artifactEvent: MetisArtifactUpdateEvent = {
+      seq: 25,
+      sessionId: 'acp-agy-1',
+      protocol: 'acp',
+      timestampMs: 1700000010500,
+      kind: 'artifact_update',
+      artifacts: [artifact],
+      changedIds: ['art-plan'],
+    }
+    const asUnion: MetisSessionEvent = artifactEvent
+
+    const summary: HostSessionSummary = {
+      sessionId: 'acp-agy-1',
+      engineId: 'acp:agy',
+      protocol: 'acp',
+      cwd: '/repo',
+      state: 'idle',
+      archived: false,
+      artifactCount: 1,
+      artifacts: [artifact],
+      capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES,
+    }
+    const eventsRes: HostSessionEventsResponse = {
+      sessionId: 'acp-agy-1',
+      protocol: 'acp',
+      events: [asUnion],
+      lastSeq: 25,
+      hasMore: false,
+      artifactCount: 1,
+      artifacts: [artifact],
+      session: summary,
+    }
+
+    assert.equal(METIS_RUNTIME_ROUTES.sessionArtifacts, '/api/metis/sessions/artifacts')
+    assert.equal(listQuery.sessionId, 'acp-agy-1')
+    assert.equal(listRes.artifacts.length, 1)
+    assert.equal(readQuery.artifactId, 'art-plan')
+    assert.equal(readRes.content?.encoding, 'utf8')
+    assert.equal(missingRes.content, null)
+    assert.equal(asUnion.kind, 'artifact_update')
+    assert.deepEqual(asUnion.changedIds, ['art-plan'])
+    assert.equal(summary.artifactCount, 1)
+    assert.equal(eventsRes.artifacts?.[0]?.id, 'art-plan')
+    assert.equal(eventsRes.artifactCount, 1)
   })
 })
 

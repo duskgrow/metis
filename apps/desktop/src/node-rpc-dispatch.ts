@@ -1983,6 +1983,56 @@ export async function dispatchNodeRpc(
           return toAcpHttpError(error);
         }
       }
+      case "runtime:sessionArtifactsList": {
+        if (!sessionId) return invalid("missing_session_id");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(await runtimeClient.listSessionArtifacts(sessionId));
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({ sessionId, artifacts: [] });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:sessionArtifactRead": {
+        if (!sessionId) return invalid("missing_session_id");
+        const artifactId = strTrim(p, "artifactId");
+        const relativePath = strTrim(p, "relativePath");
+        if (!artifactId && !relativePath) {
+          return invalid("missing_artifact_target");
+        }
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.readSessionArtifact({
+              sessionId,
+              ...(artifactId ? { artifactId } : {}),
+              ...(relativePath ? { relativePath } : {}),
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({ content: null });
+          }
+          if (error instanceof Error) {
+            const parsed = parseHttpErrorPayload(error.message);
+            if (
+              parsed.status === 413 ||
+              parsed.code === "ARTIFACT_TOO_LARGE" ||
+              parsed.code === "PAYLOAD_TOO_LARGE"
+            ) {
+              return {
+                ok: false,
+                code: parsed.code ?? "ARTIFACT_TOO_LARGE",
+                error:
+                  parsed.error ?? "产物文件体积超出预览上限，无法直接读取",
+              };
+            }
+          }
+          return toAcpHttpError(error);
+        }
+      }
       case "sessions:fork": {
         if (!sessionId) return invalid("missing_session_id");
         if (isAcpSessionIdHint(sessionId)) {

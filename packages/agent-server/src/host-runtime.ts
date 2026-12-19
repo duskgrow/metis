@@ -41,6 +41,8 @@ import {
   type HostRuntimeCapabilities,
   type HostRuntimeEngineDescriptor,
   type HostSessionArchiveRequest,
+  type HostSessionArtifactReadResponse,
+  type HostSessionArtifactsResponse,
   type HostSessionAttachmentRequest,
   type HostSessionAttachmentResponse,
   type HostSessionCancelRequest,
@@ -78,6 +80,8 @@ import {
   type MetisPlanSnapshot,
   type MetisPromptAttachment,
   type MetisPromptResourceLink,
+  type MetisSessionArtifact,
+  type MetisSessionArtifactContent,
   type MetisTurnTelemetry,
   type ParsedSlashCommand,
   type ProviderQuotaSnapshot,
@@ -237,6 +241,14 @@ export interface HostEngineRuntime {
     req: HostSessionAttachmentRequest,
     signal?: AbortSignal,
   ): Promise<HostSessionAttachmentResponse>
+  listSessionArtifacts?(sessionId: string): Promise<HostSessionArtifactsResponse>
+  readSessionArtifact?(
+    sessionId: string,
+    query: {
+      readonly artifactId?: string
+      readonly relativePath?: string
+    },
+  ): Promise<HostSessionArtifactReadResponse>
   listNativeCommands(query: SlashCommandListQuery): Promise<readonly SlashCommandDescriptor[]>
   executeNativeCommand(
     req: SlashCommandExecuteRequest,
@@ -769,6 +781,8 @@ export interface AcpSessionViewLike {
   readonly latestCursorId?: string
   readonly additionalDirectories?: readonly string[]
   readonly mcpServerNames?: readonly string[]
+  readonly artifactCount?: number
+  readonly artifacts?: readonly MetisSessionArtifact[]
 }
 
 export interface AcpSessionEventsResultLike {
@@ -935,6 +949,17 @@ export interface AcpEngineServiceLike {
   getSessionEvents?(sessionId: string, sinceSeq?: number): AcpSessionEventsResultLike
   hydrateSessionEvents?(sessionId: string, opts?: { readonly force?: boolean }): Promise<void>
   refreshAgySubagents?(opts?: { readonly force?: boolean }): Promise<void>
+  refreshSessionArtifacts?(sessionId: string): Promise<{
+    readonly artifacts: readonly MetisSessionArtifact[]
+    readonly changedIds: readonly string[]
+  }>
+  readSessionArtifact?(
+    sessionId: string,
+    query: {
+      readonly artifactId?: string
+      readonly relativePath?: string
+    },
+  ): Promise<MetisSessionArtifactContent | null>
   ensurePersistedSessionsLoaded?(): Promise<void>
   getEventBus?(): SessionEventBus
 }
@@ -991,7 +1016,13 @@ const VALID_SUBAGENT_MODES: ReadonlySet<string> = new Set<HostSessionSubagentMod
   'unknown',
 ])
 
-type PlatformCommandName = 'plan' | 'permission' | 'compact' | 'status' | 'model'
+type PlatformCommandName =
+  | 'plan'
+  | 'permission'
+  | 'compact'
+  | 'status'
+  | 'model'
+  | 'artifact'
 
 export const METIS_PLATFORM_COMMANDS: readonly SlashCommandDescriptor[] = [
   {
@@ -1030,6 +1061,14 @@ export const METIS_PLATFORM_COMMANDS: readonly SlashCommandDescriptor[] = [
     source: 'metis',
     aliases: ['模型'],
     inputHint: '[provider/]model [effort]',
+    executionKind: 'action',
+  },
+  {
+    name: 'artifact',
+    description: '查看当前会话的产物文档',
+    source: 'metis',
+    aliases: ['文档', '产物', 'artifacts'],
+    inputHint: '[文档名]',
     executionKind: 'action',
   },
 ]
@@ -1897,6 +1936,7 @@ function computeHostResponseMetaVersion(
     provider: response.session?.provider,
     queuedCount: response.session?.queuedCount,
     latestCursorId: response.session?.latestCursorId,
+    artifacts: response.artifacts ?? response.session?.artifacts,
   })
 }
 
@@ -3704,6 +3744,12 @@ export function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessio
     ...(session.mcpServerNames && session.mcpServerNames.length > 0
       ? { mcpServerNames: [...session.mcpServerNames] }
       : {}),
+    ...(typeof session.artifactCount === 'number' && Number.isFinite(session.artifactCount)
+      ? { artifactCount: session.artifactCount }
+      : session.artifacts
+        ? { artifactCount: session.artifacts.length }
+        : {}),
+    ...(session.artifacts ? { artifacts: session.artifacts } : {}),
     capabilities: toAcpHostRuntimeCapabilities(session.capabilities),
   }
 }
@@ -4333,6 +4379,8 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
         ...(summary.subagentCanCancel !== undefined
           ? { subagentCanCancel: summary.subagentCanCancel }
           : {}),
+        ...(summary.artifactCount !== undefined ? { artifactCount: summary.artifactCount } : {}),
+        ...(summary.artifacts ? { artifacts: summary.artifacts } : {}),
         capabilities: summary.capabilities,
         session: summary,
         ...(engine ? { engine } : {}),
@@ -4349,6 +4397,39 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
 
     getEventBus(): SessionEventBus | undefined {
       return typeof acpService.getEventBus === 'function' ? acpService.getEventBus() : undefined
+    },
+
+    async listSessionArtifacts(sessionId: string): Promise<HostSessionArtifactsResponse> {
+      await ensureLoaded()
+      if (typeof acpService.refreshSessionArtifacts !== 'function') {
+        if (!acpService.hasSession(sessionId)) {
+          throw new HostRuntimeError(404, 'SESSION_NOT_FOUND', `未找到 ACP 会话 ${sessionId}`)
+        }
+        return { sessionId, artifacts: [] }
+      }
+      const res = await acpService.refreshSessionArtifacts(sessionId)
+      return {
+        sessionId,
+        artifacts: res.artifacts,
+      }
+    },
+
+    async readSessionArtifact(
+      sessionId: string,
+      query: {
+        readonly artifactId?: string
+        readonly relativePath?: string
+      },
+    ): Promise<HostSessionArtifactReadResponse> {
+      await ensureLoaded()
+      if (typeof acpService.readSessionArtifact !== 'function') {
+        if (!acpService.hasSession(sessionId)) {
+          throw new HostRuntimeError(404, 'SESSION_NOT_FOUND', `未找到 ACP 会话 ${sessionId}`)
+        }
+        return { content: null }
+      }
+      const content = await acpService.readSessionArtifact(sessionId, query)
+      return { content }
     },
 
     async getPermissionMode(sessionId: string): Promise<HostPermissionMode | undefined> {
@@ -4897,6 +4978,7 @@ export class MetisHostRuntime {
         engine: _engine,
         availableCommands: _availableCommands,
         configOptions: _configOptions,
+        artifacts: _artifacts,
         session: _session,
         ...compact
       } = result
@@ -4934,6 +5016,43 @@ export class MetisHostRuntime {
       )
     }
     return runtime.getSessionAttachment(req, signal)
+  }
+
+  async listSessionArtifacts(sessionId: string): Promise<HostSessionArtifactsResponse> {
+    const runtime = this.resolveRuntimeForSession(sessionId)
+    if (typeof runtime.listSessionArtifacts === 'function') {
+      return runtime.listSessionArtifacts(sessionId)
+    }
+    if (typeof runtime.getSessionSummary === 'function') {
+      const summary = await runtime.getSessionSummary(sessionId)
+      if (!summary) {
+        throw new HostRuntimeError(404, 'SESSION_NOT_FOUND', `未找到会话 ${sessionId}`)
+      }
+    }
+    return {
+      sessionId,
+      artifacts: [],
+    }
+  }
+
+  async readSessionArtifact(
+    sessionId: string,
+    query: {
+      readonly artifactId?: string
+      readonly relativePath?: string
+    },
+  ): Promise<HostSessionArtifactReadResponse> {
+    const runtime = this.resolveRuntimeForSession(sessionId)
+    if (typeof runtime.readSessionArtifact === 'function') {
+      return runtime.readSessionArtifact(sessionId, query)
+    }
+    if (typeof runtime.getSessionSummary === 'function') {
+      const summary = await runtime.getSessionSummary(sessionId)
+      if (!summary) {
+        throw new HostRuntimeError(404, 'SESSION_NOT_FOUND', `未找到会话 ${sessionId}`)
+      }
+    }
+    return { content: null }
   }
 
   async listCommands(query: SlashCommandListQuery = {}): Promise<readonly SlashCommandDescriptor[]> {
@@ -5025,6 +5144,8 @@ export class MetisHostRuntime {
         return this.executeStatusCommand(runtime, sessionId)
       case 'model':
         return this.executeModelCommand(runtime, sessionId, parsed.args)
+      case 'artifact':
+        return this.executeArtifactCommand(sessionId, parsed.args)
     }
   }
 
@@ -5278,6 +5399,62 @@ export class MetisHostRuntime {
       ...(Object.keys(patch).length > 0 ? { statePatch: patch } : {}),
     }
   }
+
+  private async executeArtifactCommand(
+    sessionId: string,
+    args: string,
+  ): Promise<SlashCommandExecuteResult> {
+    const { artifacts } = await this.listSessionArtifacts(sessionId)
+    if (artifacts.length === 0) {
+      return {
+        outcome: 'executed',
+        commandName: 'artifact',
+        message: '当前会话暂无产物文档',
+      }
+    }
+    const query = args.trim()
+    if (!query) {
+      const lines = artifacts.map((art) => {
+        const label = art.title ? `${art.title}（${art.relativePath}）` : art.relativePath
+        return `- ${label}`
+      })
+      return {
+        outcome: 'executed',
+        commandName: 'artifact',
+        message: `当前会话共有 ${artifacts.length} 份产物文档：\n${lines.join('\n')}`,
+      }
+    }
+    const lower = query.toLowerCase()
+    const matched =
+      artifacts.find(
+        (art) =>
+          art.id.toLowerCase() === lower ||
+          art.relativePath.toLowerCase() === lower ||
+          art.name.toLowerCase() === lower,
+      ) ??
+      artifacts.find(
+        (art) =>
+          art.name.toLowerCase().includes(lower) ||
+          art.relativePath.toLowerCase().includes(lower) ||
+          (art.title?.toLowerCase().includes(lower) ?? false),
+      )
+    if (!matched) {
+      const available = artifacts.map((art) => art.name).join('、')
+      return {
+        outcome: 'executed',
+        commandName: 'artifact',
+        message: `未找到名为「${query}」的产物文档（当前可用：${available}）`,
+      }
+    }
+    const label = matched.title
+      ? `${matched.title}（${matched.relativePath}）`
+      : matched.relativePath
+    return {
+      outcome: 'executed',
+      commandName: 'artifact',
+      message: `产物文档：${label}`,
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -5471,6 +5648,31 @@ function mapErrorToResponse(err: unknown): Response {
 
     if (status !== undefined && typeof code === 'string') {
       return jsonResponse({ ok: false, code, error: message }, status)
+    }
+    if (rec.name === 'AgyArtifactError' && typeof code === 'string') {
+      if (code === 'ARTIFACT_TOO_LARGE') {
+        return jsonResponse(
+          { ok: false, code: 'ARTIFACT_TOO_LARGE', error: 'Artifact exceeds maximum readable size' },
+          413,
+        )
+      }
+      if (code === 'INVALID_SESSION_ID') {
+        return jsonResponse(
+          {
+            ok: false,
+            code: 'INVALID_SESSION_ID',
+            error: 'Invalid session identifier for artifact access',
+          },
+          400,
+        )
+      }
+      if (code === 'UNSUPPORTED_TYPE') {
+        return jsonResponse(
+          { ok: false, code: 'UNSUPPORTED_TYPE', error: 'Unsupported artifact file type' },
+          400,
+        )
+      }
+      return jsonResponse({ ok: false, code: 'INVALID_PATH', error: 'Invalid artifact path' }, 400)
     }
     if (code === -32002 || code === 'session/not-found') {
       return jsonResponse({ ok: false, code: 'SESSION_NOT_FOUND', error: message }, 404)
@@ -6243,6 +6445,47 @@ export function createHostRuntimeFetchHandler(
           },
           request.signal,
         )
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.sessionArtifacts && method === 'GET') {
+        const sessionId = optStr(url.searchParams.get('sessionId'))
+        if (!sessionId) {
+          return jsonResponse(
+            { ok: false, code: 'BAD_REQUEST', error: 'Missing required query param: sessionId' },
+            400,
+          )
+        }
+        const hasArtifactId = url.searchParams.has('artifactId')
+        const hasRelativePath = url.searchParams.has('relativePath')
+        if (hasArtifactId || hasRelativePath) {
+          const rawRelativePath = hasRelativePath
+            ? (url.searchParams.get('relativePath') ?? '')
+            : undefined
+          const rawArtifactId = hasArtifactId
+            ? (url.searchParams.get('artifactId') ?? '')
+            : undefined
+          const effectiveTarget =
+            rawRelativePath !== undefined && rawRelativePath.trim().length > 0
+              ? rawRelativePath
+              : rawArtifactId
+          if (!effectiveTarget || effectiveTarget.trim().length === 0) {
+            return jsonResponse(
+              { ok: false, code: 'INVALID_PATH', error: 'Invalid artifact path' },
+              400,
+            )
+          }
+          const result = await hostRuntime.readSessionArtifact(sessionId, {
+            ...(rawArtifactId !== undefined && rawArtifactId.trim().length > 0
+              ? { artifactId: rawArtifactId }
+              : {}),
+            ...(rawRelativePath !== undefined && rawRelativePath.trim().length > 0
+              ? { relativePath: rawRelativePath }
+              : {}),
+          })
+          return jsonResponse(result)
+        }
+        const result = await hostRuntime.listSessionArtifacts(sessionId)
         return jsonResponse(result)
       }
 

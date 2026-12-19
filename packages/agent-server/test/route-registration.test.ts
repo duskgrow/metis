@@ -49,7 +49,7 @@ test('apply registers every ACP and Metis host runtime route with the fetch rout
         `missing fetch route registration for ${path}`,
       )
     }
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 23)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 24)
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engines), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.quotas), ['GET', 'POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.mcpCatalog), ['GET', 'POST'])
@@ -77,6 +77,7 @@ test('apply registers every ACP and Metis host runtime route with the fetch rout
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionRewind), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionEvents), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionAttachment), ['GET'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionArtifacts), ['GET'])
   } finally {
     for (const dispose of disposers) dispose()
     if (previousHome === undefined) delete process.env.METIS_HOME

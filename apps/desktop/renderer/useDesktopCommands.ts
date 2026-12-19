@@ -16,6 +16,7 @@ import {
   resolveSessionCapabilities,
   SESSION_REWIND_OPEN_EVENT,
 } from "./components/fork-rewind-utils";
+import type { InspectorTab } from "./components/InspectorPane";
 import type { SettingsTab } from "./components/SettingsModal";
 import { useKeyboard, type KeyboardContextValue } from "./keyboard/context";
 import {
@@ -35,14 +36,14 @@ export interface DesktopCommandBindings {
   primaryTab: PrimaryTab | "archive";
   sidebarOpen: boolean;
   diffPanelOpen: boolean;
-  inspectorTab?: "diff" | "files";
+  inspectorTab?: InspectorTab;
   terminalOpen: boolean;
   composerTextareaRef: MutableRefObject<HTMLTextAreaElement | null>;
   setPrimaryTab: (tab: PrimaryTab) => void;
   toggleArchiveView?: () => void;
   setSidebarOpen: (next: boolean | ((v: boolean) => boolean)) => void;
   setDiffPanelOpen: (next: boolean | ((v: boolean) => boolean)) => void;
-  setInspectorTab?: (tab: "diff" | "files") => void;
+  setInspectorTab?: (tab: InspectorTab) => void;
   setInspectorFullWidth: (next: boolean) => void;
   setTerminalOpen: (next: boolean | ((v: boolean) => boolean)) => void;
   toggleCommandPalette: () => void;
@@ -182,6 +183,7 @@ export interface DesktopCommandFlags {
   readonly hasActiveQuota?: boolean;
   readonly hasActivePlan?: boolean;
   readonly hasActiveExtraOptions?: boolean;
+  readonly hasActiveArtifacts?: boolean;
   readonly hasThemeToggle: boolean;
 }
 
@@ -199,6 +201,7 @@ export function createDesktopCommands(
     hasActiveQuota = false,
     hasActivePlan = false,
     hasActiveExtraOptions = false,
+    hasActiveArtifacts = false,
     hasThemeToggle,
   } = flags;
   const toggleInspector = (focusOnlyWhenOpen: boolean) => {
@@ -812,6 +815,50 @@ export function createDesktopCommands(
           requestAnimationFrame(() => s.kb.focusRegion("inspector"));
         },
       },
+      ...(hasActiveArtifacts
+        ? [
+            {
+              id: "chord.artifacts",
+              title: "查看当前会话产物文档",
+              chordLabel: "文档",
+              category: "审阅" as const,
+              description: "在右侧审阅面板打开当前会话的产物文档",
+              keywords: [
+                "artifact",
+                "artifacts",
+                "doc",
+                "document",
+                "plan",
+                "文档",
+                "产物",
+              ],
+              defaultBindings: ["g r"] as readonly string[],
+              when: (ctx: { hasOverlay: boolean }) =>
+                !ctx.hasOverlay &&
+                ((ref.current.activeSession?.artifacts?.length ?? 0) > 0 ||
+                  (ref.current.activeSession?.artifactCount ?? 0) > 0),
+              run: () => {
+                const s = ref.current;
+                if (
+                  s.diffPanelOpen &&
+                  s.inspectorTab === "artifacts" &&
+                  s.kb.activeRegion === "inspector"
+                ) {
+                  s.setDiffPanelOpen(false);
+                  s.setInspectorFullWidth(false);
+                  s.kb.focusRegion("stream");
+                  return;
+                }
+                if (s.activeSession?.id) {
+                  s.bridge.markArtifactsRead?.(s.activeSession.id);
+                }
+                s.setInspectorTab?.("artifacts");
+                s.setDiffPanelOpen(true);
+                requestAnimationFrame(() => s.kb.focusRegion("inspector"));
+              },
+            },
+          ]
+        : []),
       {
         id: "chord.parent-session",
         title: "返回父会话",
@@ -1128,6 +1175,11 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
       getExtraSessionConfigOptions(bindings.activeSession.configOptions).length >
         0,
   );
+  const hasActiveArtifacts = Boolean(
+    bindings.activeSession &&
+      ((bindings.activeSession.artifacts?.length ?? 0) > 0 ||
+        (bindings.activeSession.artifactCount ?? 0) > 0),
+  );
   const hasThemeToggle = Boolean(bindings.onToggleTheme);
   const activeHostOffline = Boolean(
     bindings.activeSession &&
@@ -1177,6 +1229,7 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
       hasActiveQuota,
       hasActivePlan,
       hasActiveExtraOptions,
+      hasActiveArtifacts,
       hasThemeToggle,
     });
     return kb.registerCommands(cmds);
@@ -1190,6 +1243,7 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
     hasActiveQuota,
     hasActivePlan,
     hasActiveExtraOptions,
+    hasActiveArtifacts,
     hasSubagentParent,
     hasThemeToggle,
     kb.registerCommands,

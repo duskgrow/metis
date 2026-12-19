@@ -259,30 +259,31 @@ test('listCommands puts Metis platform commands first, shadows plan/permission/c
   const dshCommands = await hostRuntime.listCommands({ sessionId: 'dsh-1' })
   assert.deepEqual(
     dshCommands.map((c) => c.name),
-    ['plan', 'permission', 'compact', 'status', 'model', 'goal', 'feedback'],
+    ['plan', 'permission', 'compact', 'status', 'model', 'artifact', 'goal', 'feedback'],
   )
   assert.equal(dshCommands[0]?.source, 'metis')
   assert.equal(dshCommands[1]?.source, 'metis')
   assert.equal(dshCommands[2]?.source, 'metis')
   assert.equal(dshCommands[3]?.source, 'metis')
   assert.equal(dshCommands[4]?.source, 'metis')
-  assert.deepEqual(dshCommands[5]?.aliases, ['目标'])
-  assert.equal(dshCommands[5]?.source, 'engine')
-  assert.equal(dshCommands[5]?.executionKind, 'action')
-  assert.equal(dshCommands[5]?.inputHint, '<goal>')
-  assert.deepEqual(dshCommands[6]?.aliases, ['反馈'])
-  assert.equal(dshCommands[6]?.acceptsAttachments, true)
+  assert.equal(dshCommands[5]?.source, 'metis')
+  assert.deepEqual(dshCommands[6]?.aliases, ['目标'])
+  assert.equal(dshCommands[6]?.source, 'engine')
+  assert.equal(dshCommands[6]?.executionKind, 'action')
+  assert.equal(dshCommands[6]?.inputHint, '<goal>')
+  assert.deepEqual(dshCommands[7]?.aliases, ['反馈'])
+  assert.equal(dshCommands[7]?.acceptsAttachments, true)
 
   const acpCommands = await hostRuntime.listCommands({ sessionId: 'acp-claude-1' })
   assert.deepEqual(
     acpCommands.map((c) => c.name),
-    ['plan', 'permission', 'compact', 'status', 'model', 'review:pr', 'skill:audit'],
+    ['plan', 'permission', 'compact', 'status', 'model', 'artifact', 'review:pr', 'skill:audit'],
   )
-  assert.equal(acpCommands[5]?.source, 'engine')
-  assert.equal(acpCommands[5]?.executionKind, 'prompt')
-  assert.equal(acpCommands[5]?.inputHint, '[pr-number]')
-  assert.equal(acpCommands[6]?.source, 'skill')
+  assert.equal(acpCommands[6]?.source, 'engine')
   assert.equal(acpCommands[6]?.executionKind, 'prompt')
+  assert.equal(acpCommands[6]?.inputHint, '[pr-number]')
+  assert.equal(acpCommands[7]?.source, 'skill')
+  assert.equal(acpCommands[7]?.executionKind, 'prompt')
 })
 
 test('listCommands supports draft mode for ACP provider and DSH provider', async () => {
@@ -291,19 +292,19 @@ test('listCommands supports draft mode for ACP provider and DSH provider', async
   const acpDraft = await hostRuntime.listCommands({ provider: 'acp:claude' })
   assert.deepEqual(
     acpDraft.map((c) => c.name),
-    ['plan', 'permission', 'compact', 'status', 'model', 'review:pr', 'skill:audit'],
+    ['plan', 'permission', 'compact', 'status', 'model', 'artifact', 'review:pr', 'skill:audit'],
   )
 
   const acpUnknownDriver = await hostRuntime.listCommands({ provider: 'acp:unknown-driver' })
   assert.deepEqual(
     acpUnknownDriver.map((c) => c.name),
-    ['plan', 'permission', 'compact', 'status', 'model'],
+    ['plan', 'permission', 'compact', 'status', 'model', 'artifact'],
   )
 
   const dshDraft = await hostRuntime.listCommands({ provider: 'dsh' })
   assert.deepEqual(
     dshDraft.map((c) => c.name),
-    ['plan', 'permission', 'compact', 'status', 'model', 'goal', 'feedback'],
+    ['plan', 'permission', 'compact', 'status', 'model', 'artifact', 'goal', 'feedback'],
   )
 
   // Verify fallback when ctx.commands.list(undefined) throws
@@ -312,7 +313,7 @@ test('listCommands supports draft mode for ACP provider and DSH provider', async
   const fallbackCommands = await fallbackRuntime.listCommands({ provider: 'dsh' })
   assert.deepEqual(
     fallbackCommands.map((c) => c.name),
-    ['plan', 'permission', 'compact', 'status', 'model', 'goal', 'feedback'],
+    ['plan', 'permission', 'compact', 'status', 'model', 'artifact', 'goal', 'feedback'],
   )
 })
 
@@ -574,7 +575,7 @@ test('createHostRuntimeFetchHandler handles GET commands, POST execute, POST per
   const listJson = (await listRes.json()) as SlashCommandListResponse
   assert.deepEqual(
     listJson.commands.map((c) => c.name),
-    ['plan', 'permission', 'compact', 'status', 'model', 'review:pr', 'skill:audit'],
+    ['plan', 'permission', 'compact', 'status', 'model', 'artifact', 'review:pr', 'skill:audit'],
   )
 
   // POST /api/metis/commands/execute (valid)

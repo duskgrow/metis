@@ -3,6 +3,7 @@ import type {
   MetisElicitationAction,
   MetisNoticeSeverity,
   MetisQuestionMode,
+  MetisSessionArtifact,
 } from "@metis/protocol/runtime";
 
 export type ComposerAttachmentKind =
@@ -204,6 +205,7 @@ export interface MessageItem {
   tools?: ToolTrace[];
   toolCalls?: ToolCallItem[];
   deliverables?: TurnDeliverable[];
+  artifacts?: readonly MetisSessionArtifact[];
   receipt?: AuditReceipt;
   attachments?: ComposerAttachment[];
   mediaAttachments?: MessageMediaAttachment[];
