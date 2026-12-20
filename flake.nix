@@ -58,6 +58,45 @@
       let
         pkgs = import nixpkgs { inherit system; };
         node = pkgs.callPackage ./nix/node.nix { inherit system; };
+        isLinux = pkgs.stdenv.hostPlatform.isLinux;
+        # Shared libraries required at runtime by the npm-unpacked SSOT Electron
+        # binary (version pinned in pnpm-workspace.yaml catalog:) and native
+        # addons such as node-addon-require-builtin (libstdc++.so.6).
+        electronRuntimeLibs = pkgs.lib.optionals isLinux (
+          with pkgs;
+          [
+            glib
+            nspr
+            nss
+            at-spi2-core
+            cups
+            dbus
+            cairo
+            gtk3
+            pango
+            libx11
+            libxcomposite
+            libxdamage
+            libxext
+            libxfixes
+            libxrandr
+            libxcb
+            libgbm
+            expat
+            libxkbcommon
+            systemdLibs
+            alsa-lib
+            stdenv.cc.cc.lib
+          ]
+        );
+        electronRuntimeLibPath = pkgs.lib.makeLibraryPath electronRuntimeLibs;
+        gitHooksHook = ''
+          if [ -d .git/hooks ] && [ -z "''${CI:-}" ]; then
+            printf '%s\n' '#!/bin/sh' 'set -e' 'exec node scripts/pr-guard.mjs --staged' > .git/hooks/pre-commit
+            printf '%s\n' '#!/bin/sh' 'set -e' 'exec node scripts/check-commit.mjs "$1"' > .git/hooks/commit-msg
+            chmod +x .git/hooks/pre-commit .git/hooks/commit-msg
+          fi
+        '';
         mkMetisHost =
           channelName: channel:
           pkgs.callPackage ./nix/metis-host.nix {
@@ -75,28 +114,46 @@
           metis-host-nightly = mkMetisHost "nightly" metisHostChannels.nightly;
         };
 
-        devShells.default = pkgs.mkShell {
-          packages = [
-            node
-            pkgs.pnpm
-            pkgs.git
-          ]
-          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-            pkgs.electron
-          ];
+        devShells =
+          {
+            default = pkgs.mkShell {
+              packages = [
+                node
+                pkgs.pnpm
+                pkgs.git
+              ]
+              ++ pkgs.lib.optionals isLinux [
+                pkgs.chromium
+              ];
 
-          shellHook = ''
-            ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-              export METIS_ELECTRON_EXECUTABLE="''${METIS_ELECTRON_EXECUTABLE:-${pkgs.electron}/bin/electron}"
-              export METIS_LOCAL_SERVER_EXECUTABLE="''${METIS_LOCAL_SERVER_EXECUTABLE:-${node}/bin/node}"
-            ''}
-            if [ -d .git/hooks ] && [ -z "''${CI:-}" ]; then
-              printf '%s\n' '#!/bin/sh' 'set -e' 'exec node scripts/pr-guard.mjs --staged' > .git/hooks/pre-commit
-              printf '%s\n' '#!/bin/sh' 'set -e' 'exec node scripts/check-commit.mjs "$1"' > .git/hooks/commit-msg
-              chmod +x .git/hooks/pre-commit .git/hooks/commit-msg
-            fi
-          '';
-        };
+              shellHook = ''
+                ${pkgs.lib.optionalString isLinux ''
+                  export NIX_LD_LIBRARY_PATH="''${NIX_LD_LIBRARY_PATH:+$NIX_LD_LIBRARY_PATH:}${electronRuntimeLibPath}"
+                  export METIS_PLAYWRIGHT_BROWSER="''${METIS_PLAYWRIGHT_BROWSER:-${pkgs.chromium}/bin/chromium}"
+                ''}
+                ${gitHooksHook}
+              '';
+            };
+          }
+          // pkgs.lib.optionalAttrs isLinux {
+            # FHS fallback for NixOS hosts without programs.nix-ld.enable = true:
+            # exposes standard /lib64/ld-linux-x86-64.so.2 + electronRuntimeLibs
+            # so the npm-installed SSOT Electron binary runs unmodified.
+            fhs =
+              (pkgs.buildFHSEnv {
+                name = "metis-fhs";
+                targetPkgs = _: [
+                  node
+                  pkgs.pnpm
+                  pkgs.git
+                  pkgs.chromium
+                ] ++ electronRuntimeLibs;
+                profile = ''
+                  export METIS_PLAYWRIGHT_BROWSER="''${METIS_PLAYWRIGHT_BROWSER:-${pkgs.chromium}/bin/chromium}"
+                  ${gitHooksHook}
+                '';
+              }).env;
+          };
       }
     )
     // {

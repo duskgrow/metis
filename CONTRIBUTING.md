@@ -3,7 +3,7 @@
 ## 环境与依赖
 
 - Node.js 版本锁定在 [.node-version](./.node-version)，pnpm 版本锁定在 [package.json](./package.json) 的 `packageManager`；
-- Linux / macOS（Nix 用户）可直接运行 `nix develop` 或 `direnv allow` 进入预配置的开发环境（自动提供官方构建的 Node.js、pnpm，并在 Linux 下提供 Nix 版 Electron 及本地 git hooks）；
+- Linux / macOS（Nix 用户）可直接运行 `nix develop` 或 `direnv allow` 进入预配置的开发环境（自动提供官方构建的 Node.js、pnpm 与本地 git hooks；Linux 下额外通过 `NIX_LD_LIBRARY_PATH` 补齐 `pnpm-workspace.yaml` 锁定版 Electron 所需的动态库并导出 `METIS_PLAYWRIGHT_BROWSER` 供 `verify:ui` 使用，未启用 `programs.nix-ld` 的 NixOS 主机可改用 `nix develop .#fhs`）；
 - 共享第三方依赖与底层运行时版本统一声明在 [pnpm-workspace.yaml](./pnpm-workspace.yaml) 的 `catalog:` 中，成员包使用 `"catalog:"` 引用；
 - 不要手工编辑 `pnpm-lock.yaml`，统一通过 `pnpm install` 更新；需要运行构建脚本的依赖须在 `onlyBuiltDependencies` 中显式声明。
 
