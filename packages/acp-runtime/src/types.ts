@@ -258,6 +258,11 @@ export type AcpStopReason =
   | 'error'
   | string
 
+export interface AcpTerminalExitStatus {
+  readonly exitCode?: number | null
+  readonly signal?: string | null
+}
+
 export interface AcpToolCallSnapshot {
   readonly toolCallId: string
   readonly name?: string
@@ -270,7 +275,10 @@ export interface AcpToolCallSnapshot {
   readonly locations?: readonly unknown[]
   readonly parentToolCallId?: string
   readonly referencedSessionIds?: readonly string[]
+  readonly terminalIds?: readonly string[]
   readonly textContent?: string
+  readonly streaming?: boolean
+  readonly truncated?: boolean
   readonly durationMs?: number
   readonly exitCode?: number
   readonly originChildDriverSessionId?: string
@@ -443,6 +451,14 @@ export type NormalizedSessionEvent =
       readonly turnIndex?: number
     }
   | { readonly kind: 'replay_complete'; readonly sessionId: string }
+  | {
+      readonly kind: 'terminal_output'
+      readonly sessionId?: string
+      readonly terminalId: string
+      readonly output: string
+      readonly truncated: boolean
+      readonly exitStatus?: AcpTerminalExitStatus
+    }
   | { readonly kind: 'ineligible_detected'; readonly sessionId: string; readonly reason: string; readonly verificationUrl?: string }
   | { readonly kind: 'quota_update'; readonly snapshot: QuotaSnapshot }
   | { readonly kind: 'raw_unknown'; readonly sessionId?: string; readonly updateType: string; readonly payload: unknown }

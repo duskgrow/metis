@@ -496,6 +496,393 @@ export interface MetisPromptResourceLink {
   readonly mediaType?: string
 }
 
+/**
+ * Ordered prompt content part preserving exact WYSIWYG ("所见即所发") interleaving
+ * across text, media attachments, resource links, file references, pasted blocks, and quotes.
+ */
+export type MetisPromptContentPart =
+  | { readonly type: 'text'; readonly text: string }
+  | {
+      readonly type: 'image'
+      readonly name: string
+      readonly mimeType: string
+      readonly dataBase64?: string
+      readonly sizeBytes?: number
+      readonly width?: number
+      readonly height?: number
+      readonly receiptId?: string
+      readonly previewUrl?: string
+    }
+  | {
+      readonly type: 'file'
+      readonly name: string
+      readonly mimeType: string
+      readonly dataBase64?: string
+      readonly sizeBytes?: number
+      readonly receiptId?: string
+    }
+  | {
+      readonly type: 'resource_link'
+      readonly uri: string
+      readonly name: string
+      readonly mimeType?: string
+      readonly title?: string
+      readonly description?: string
+      readonly sizeBytes?: number
+    }
+  | {
+      readonly type: 'file_ref'
+      readonly path: string
+      readonly startLine?: number
+      readonly endLine?: number
+      readonly label?: string
+      readonly snippet?: string
+    }
+  | {
+      readonly type: 'pasted_text'
+      readonly label: string
+      readonly text: string
+      readonly lineCount?: number
+    }
+  | {
+      readonly type: 'quote'
+      readonly text: string
+      readonly source?: string
+      readonly label?: string
+    }
+
+export const MAX_METIS_PROMPT_CONTENT_PARTS = 64
+const MAX_METIS_PROMPT_PART_TEXT_CHARS = 1_000_000
+const MAX_METIS_PROMPT_PART_BASE64_CHARS = 20 * 1024 * 1024
+const MAX_METIS_PROMPT_PART_META_CHARS = 4_096
+const MAX_METIS_PROMPT_PART_DESC_CHARS = 16_384
+
+function escapeInlineContextAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\r/g, '&#13;')
+    .replace(/\n/g, '&#10;')
+}
+
+function formatInlineContextAttrs(
+  entries: ReadonlyArray<readonly [string, string | undefined]>,
+): string {
+  const out: string[] = []
+  for (const [key, value] of entries) {
+    if (value !== undefined && value.length > 0) {
+      out.push(`${key}="${escapeInlineContextAttr(value)}"`)
+    }
+  }
+  return out.length > 0 ? ` ${out.join(' ')}` : ''
+}
+
+function formatInlineContextLineRange(startLine?: number, endLine?: number): string | undefined {
+  if (startLine === undefined || !Number.isFinite(startLine)) return undefined
+  const s = Math.trunc(startLine)
+  if (s < 1) return undefined
+  if (endLine !== undefined && Number.isFinite(endLine)) {
+    const e = Math.trunc(endLine)
+    if (e > s) return `${s}-${e}`
+    if (e === s) return String(s)
+  }
+  return String(s)
+}
+
+const ESCAPABLE_INLINE_CLOSE_TAG_RE =
+  /<(\\*)\/(file_snippet|pasted_text|quote|resource_link)>/g
+
+function escapeInlineContextBody(value: string): string {
+  return value.replace(ESCAPABLE_INLINE_CLOSE_TAG_RE, '<$1\\/$2>')
+}
+
+/**
+ * Shared pure formatter turning an inline context `MetisPromptContentPart` into a
+ * well-formed XML-like text fragment so server and clients render identical wire text.
+ */
+export function formatMetisInlineContextPart(part: MetisPromptContentPart): string {
+  switch (part.type) {
+    case 'text':
+      return part.text
+    case 'file_ref': {
+      const lines = formatInlineContextLineRange(part.startLine, part.endLine)
+      const attrs = formatInlineContextAttrs([
+        ['path', part.path],
+        ['lines', lines],
+        ['label', part.label],
+      ])
+      if (part.snippet !== undefined && part.snippet.length > 0) {
+        return `<file_snippet${attrs}>\n${escapeInlineContextBody(part.snippet)}\n</file_snippet>`
+      }
+      return `<file_ref${attrs} />`
+    }
+    case 'pasted_text': {
+      const attrs = formatInlineContextAttrs([['label', part.label]])
+      return `<pasted_text${attrs}>\n${escapeInlineContextBody(part.text)}\n</pasted_text>`
+    }
+    case 'quote': {
+      const attrs = formatInlineContextAttrs([
+        ['source', part.source],
+        ['label', part.label],
+      ])
+      return `<quote${attrs}>\n${escapeInlineContextBody(part.text)}\n</quote>`
+    }
+    case 'resource_link': {
+      const attrs = formatInlineContextAttrs([
+        ['uri', part.uri],
+        ['name', part.name],
+        ['mime_type', part.mimeType],
+        ['title', part.title],
+      ])
+      if (part.description !== undefined && part.description.length > 0) {
+        return `<resource_link${attrs}>\n${escapeInlineContextBody(part.description)}\n</resource_link>`
+      }
+      return `<resource_link${attrs} />`
+    }
+    case 'image':
+      return part.name ? `[image: ${part.name}]` : '[image]'
+    case 'file':
+      return part.name ? `[file: ${part.name}]` : '[file]'
+  }
+}
+
+function parsePromptMetaString(
+  value: unknown,
+  maxLen = MAX_METIS_PROMPT_PART_META_CHARS,
+): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > maxLen) return undefined
+  return trimmed
+}
+
+function parsePromptNonNegInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined
+  return Math.floor(value)
+}
+
+function parsePromptPosInt(value: unknown): number | undefined {
+  const n = parsePromptNonNegInt(value)
+  return n !== undefined && n > 0 ? n : undefined
+}
+
+function parsePromptBase64(value: unknown): string | undefined {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > MAX_METIS_PROMPT_PART_BASE64_CHARS
+  ) {
+    return undefined
+  }
+  return value
+}
+
+const SAFE_RASTER_PREVIEW_DATA_URL_RE =
+  /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i
+
+function sanitizePromptPreviewUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  if (CONTROL_CHAR_RE.test(value)) return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0) return undefined
+  const lower = trimmed.toLowerCase()
+  if (lower.startsWith('data:')) {
+    return trimmed.length <= MAX_METIS_PROMPT_PART_BASE64_CHARS &&
+      SAFE_RASTER_PREVIEW_DATA_URL_RE.test(trimmed)
+      ? trimmed
+      : undefined
+  }
+  if (trimmed.length > MAX_METIS_PROMPT_PART_META_CHARS) return undefined
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return trimmed
+  }
+  if (
+    lower.startsWith('https://') ||
+    lower.startsWith('http://') ||
+    lower.startsWith('blob:')
+  ) {
+    try {
+      const parsed = new URL(trimmed)
+      if (
+        parsed.protocol === 'https:' ||
+        parsed.protocol === 'http:' ||
+        parsed.protocol === 'blob:'
+      ) {
+        return trimmed
+      }
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+/**
+ * Validate and normalize an arbitrary value into a bounded list of canonical
+ * `MetisPromptContentPart` entries. Unrecognized or malformed entries are dropped.
+ */
+export function parseMetisPromptContentParts(
+  value: unknown,
+): MetisPromptContentPart[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined
+  const out: MetisPromptContentPart[] = []
+  for (const raw of value) {
+    if (out.length >= MAX_METIS_PROMPT_CONTENT_PARTS) break
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) continue
+    const item = raw as Record<string, unknown>
+    const type = item.type
+    if (typeof type !== 'string') continue
+
+    switch (type) {
+      case 'text': {
+        if (
+          typeof item.text !== 'string' ||
+          item.text.length === 0 ||
+          item.text.length > MAX_METIS_PROMPT_PART_TEXT_CHARS
+        ) {
+          continue
+        }
+        out.push({ type: 'text', text: item.text })
+        break
+      }
+      case 'image': {
+        const mimeType = (
+          parsePromptMetaString(item.mimeType) ?? parsePromptMetaString(item.mediaType)
+        )?.toLowerCase()
+        if (!mimeType) continue
+        const name = parsePromptMetaString(item.name) ?? 'image'
+        const dataBase64 = parsePromptBase64(item.dataBase64)
+        const sizeBytes = parsePromptNonNegInt(item.sizeBytes)
+        const width = parsePromptPosInt(item.width)
+        const height = parsePromptPosInt(item.height)
+        const receiptId = parsePromptMetaString(item.receiptId)
+        const previewUrl = sanitizePromptPreviewUrl(item.previewUrl)
+        out.push({
+          type: 'image',
+          name,
+          mimeType,
+          ...(dataBase64 !== undefined ? { dataBase64 } : {}),
+          ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+          ...(width !== undefined ? { width } : {}),
+          ...(height !== undefined ? { height } : {}),
+          ...(receiptId !== undefined ? { receiptId } : {}),
+          ...(previewUrl !== undefined ? { previewUrl } : {}),
+        })
+        break
+      }
+      case 'file': {
+        const rawName = parsePromptMetaString(item.name)
+        const rawMimeType = (
+          parsePromptMetaString(item.mimeType) ?? parsePromptMetaString(item.mediaType)
+        )?.toLowerCase()
+        const dataBase64 = parsePromptBase64(item.dataBase64)
+        const receiptId = parsePromptMetaString(item.receiptId)
+        if (!rawName && !receiptId && dataBase64 === undefined) continue
+        const name = rawName ?? 'file'
+        const mimeType = rawMimeType ?? 'application/octet-stream'
+        const sizeBytes = parsePromptNonNegInt(item.sizeBytes)
+        out.push({
+          type: 'file',
+          name,
+          mimeType,
+          ...(dataBase64 !== undefined ? { dataBase64 } : {}),
+          ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+          ...(receiptId !== undefined ? { receiptId } : {}),
+        })
+        break
+      }
+      case 'resource_link': {
+        const uri = parsePromptMetaString(item.uri)
+        if (!uri) continue
+        const name = parsePromptMetaString(item.name) ?? uri
+        const mimeType = (
+          parsePromptMetaString(item.mimeType) ?? parsePromptMetaString(item.mediaType)
+        )?.toLowerCase()
+        const title = parsePromptMetaString(item.title)
+        const description = parsePromptMetaString(item.description, MAX_METIS_PROMPT_PART_DESC_CHARS)
+        const sizeBytes = parsePromptNonNegInt(item.sizeBytes)
+        out.push({
+          type: 'resource_link',
+          uri,
+          name,
+          ...(mimeType !== undefined ? { mimeType } : {}),
+          ...(title !== undefined ? { title } : {}),
+          ...(description !== undefined ? { description } : {}),
+          ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+        })
+        break
+      }
+      case 'file_ref': {
+        const path = parsePromptMetaString(item.path)
+        if (!path) continue
+        const startLine = parsePromptPosInt(item.startLine)
+        const rawEndLine = parsePromptPosInt(item.endLine)
+        const endLine =
+          rawEndLine !== undefined && (startLine === undefined || rawEndLine >= startLine)
+            ? rawEndLine
+            : undefined
+        const label = parsePromptMetaString(item.label)
+        const snippet =
+          typeof item.snippet === 'string' &&
+          item.snippet.length > 0 &&
+          item.snippet.length <= MAX_METIS_PROMPT_PART_TEXT_CHARS
+            ? item.snippet
+            : undefined
+        out.push({
+          type: 'file_ref',
+          path,
+          ...(startLine !== undefined ? { startLine } : {}),
+          ...(endLine !== undefined ? { endLine } : {}),
+          ...(label !== undefined ? { label } : {}),
+          ...(snippet !== undefined ? { snippet } : {}),
+        })
+        break
+      }
+      case 'pasted_text': {
+        if (
+          typeof item.text !== 'string' ||
+          item.text.length === 0 ||
+          item.text.length > MAX_METIS_PROMPT_PART_TEXT_CHARS
+        ) {
+          continue
+        }
+        const label = parsePromptMetaString(item.label) ?? 'Pasted text'
+        const lineCount = parsePromptPosInt(item.lineCount)
+        out.push({
+          type: 'pasted_text',
+          label,
+          text: item.text,
+          ...(lineCount !== undefined ? { lineCount } : {}),
+        })
+        break
+      }
+      case 'quote': {
+        if (
+          typeof item.text !== 'string' ||
+          item.text.length === 0 ||
+          item.text.length > MAX_METIS_PROMPT_PART_TEXT_CHARS
+        ) {
+          continue
+        }
+        const source = parsePromptMetaString(item.source)
+        const label = parsePromptMetaString(item.label)
+        out.push({
+          type: 'quote',
+          text: item.text,
+          ...(source !== undefined ? { source } : {}),
+          ...(label !== undefined ? { label } : {}),
+        })
+        break
+      }
+      default:
+        continue
+    }
+  }
+  return out.length > 0 ? out : undefined
+}
+
 export interface MetisMessageAttachment {
   readonly type: 'image' | 'file'
   readonly attachmentId?: string
@@ -516,6 +903,7 @@ export interface HostSessionPromptRequest {
   readonly text: string
   readonly attachments?: readonly MetisPromptAttachment[]
   readonly resourceLinks?: readonly MetisPromptResourceLink[]
+  readonly contentParts?: readonly MetisPromptContentPart[]
   readonly mode?: HostPromptDeliveryMode
   readonly requestId?: string
   readonly isSubagent?: boolean
@@ -1205,6 +1593,7 @@ export interface MetisUserMessageEvent extends MetisSessionEventBase {
   readonly id?: string
   readonly text: string
   readonly attachments?: readonly MetisMessageAttachment[]
+  readonly contentParts?: readonly MetisPromptContentPart[]
   readonly mode?: HostPromptDeliveryMode
   readonly subagentRole?: 'delegated_task'
   readonly isChunk?: boolean
@@ -1236,21 +1625,751 @@ export interface MetisThinkingDeltaEvent extends MetisSessionEventBase {
   readonly text: string
 }
 
+/** Canonical normalized tool kinds shared across DSH and ACP runtimes. */
+export const METIS_TOOL_KINDS = [
+  'read',
+  'edit',
+  'delete',
+  'move',
+  'search',
+  'execute',
+  'fetch',
+  'think',
+  'subagent',
+  'mcp',
+  'ask_user',
+  'todo',
+  'skill',
+  'other',
+] as const
+
+export type MetisToolKind = (typeof METIS_TOOL_KINDS)[number]
+
+/** Narrow an arbitrary value to a canonical `MetisToolKind`. */
+export function parseMetisToolKind(value: unknown): MetisToolKind | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return METIS_TOOL_KINDS.find((kind) => kind === normalized)
+}
+
+/** Structured file location referenced by a tool call. */
+export interface MetisToolLocation {
+  readonly path: string
+  readonly line?: number
+  readonly endLine?: number
+}
+
+/** Bounded structured diff preview extracted from a file-modifying tool call. */
+export interface MetisToolDiffPreview {
+  readonly path?: string
+  readonly unified?: string
+  readonly before?: string
+  readonly after?: string
+  readonly added?: number
+  readonly removed?: number
+}
+
+/** Bounded structured view payload tailored to each canonical tool category. */
+export type MetisToolViewPayload =
+  | {
+      readonly kind: 'read'
+      readonly path: string
+      readonly startLine?: number
+      readonly endLine?: number
+      readonly totalLines?: number
+      readonly language?: string
+      readonly content: string
+      readonly truncated?: boolean
+    }
+  | {
+      readonly kind: 'search'
+      readonly query?: string
+      readonly scope?: string
+      readonly totalMatches?: number
+      readonly totalFiles?: number
+      readonly groups: readonly {
+        readonly path: string
+        readonly matches: readonly { readonly line?: number; readonly text: string }[]
+      }[]
+      readonly truncated?: boolean
+    }
+  | {
+      readonly kind: 'edit'
+      readonly path?: string
+      readonly oldStartLine?: number
+      readonly newStartLine?: number
+      readonly added?: number
+      readonly removed?: number
+      readonly unified?: string
+      readonly before?: string
+      readonly after?: string
+      readonly truncated?: boolean
+    }
+  | {
+      readonly kind: 'delete_move'
+      readonly operation: 'delete' | 'move'
+      readonly entries: readonly { readonly path: string; readonly targetPath?: string }[]
+    }
+  | {
+      readonly kind: 'execute'
+      readonly command: string
+      readonly cwd?: string
+      readonly stdout?: string
+      readonly stderr?: string
+      readonly combined?: string
+      readonly exitCode?: number
+      readonly truncated?: boolean
+    }
+  | {
+      readonly kind: 'todo'
+      readonly items: readonly {
+        readonly id?: string
+        readonly content: string
+        readonly status: 'pending' | 'in_progress' | 'completed' | 'cancelled'
+        readonly priority?: string
+      }[]
+    }
+  | {
+      readonly kind: 'ask_user'
+      readonly questions: readonly {
+        readonly question: string
+        readonly options?: readonly string[]
+        readonly answer?: string
+      }[]
+    }
+  | {
+      readonly kind: 'web'
+      readonly mode: 'search' | 'fetch'
+      readonly query?: string
+      readonly url?: string
+      readonly results?: readonly {
+        readonly title: string
+        readonly url: string
+        readonly domain?: string
+        readonly snippet?: string
+      }[]
+      readonly markdown?: string
+      readonly truncated?: boolean
+    }
+  | {
+      readonly kind: 'skill'
+      readonly name: string
+      readonly path?: string
+      readonly description?: string
+    }
+  | {
+      readonly kind: 'mcp'
+      readonly server?: string
+      readonly tool: string
+      readonly args?: Readonly<Record<string, unknown>>
+      readonly resultText?: string
+      readonly truncated?: boolean
+    }
+
+const MAX_TOOL_VIEW_READ_CHARS = 12 * 1024
+const MAX_TOOL_VIEW_EDIT_CHARS = 16 * 1024
+const MAX_TOOL_VIEW_EXECUTE_CHARS = 16 * 1024
+const MAX_TOOL_VIEW_WEB_MARKDOWN_CHARS = 8 * 1024
+const MAX_TOOL_VIEW_MCP_RESULT_CHARS = 8 * 1024
+const MAX_TOOL_VIEW_SEARCH_GROUPS = 40
+const MAX_TOOL_VIEW_SEARCH_MATCHES = 120
+const MAX_TOOL_VIEW_DELETE_MOVE_ENTRIES = 64
+const MAX_TOOL_VIEW_TODO_ITEMS = 100
+const MAX_TOOL_VIEW_ASK_USER_QUESTIONS = 32
+const MAX_TOOL_VIEW_ASK_USER_OPTIONS = 32
+const MAX_TOOL_VIEW_WEB_RESULTS = 30
+const MAX_TOOL_VIEW_MCP_ARGS_KEYS = 20
+const MAX_TOOL_VIEW_META_CHARS = 4_096
+const MAX_TOOL_VIEW_SHORT_CHARS = 1_024
+const FORBIDDEN_RECORD_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+])
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function parseViewTrimmedString(
+  value: unknown,
+  maxLen = MAX_TOOL_VIEW_META_CHARS,
+): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0) return undefined
+  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed
+}
+
+function parseViewNonNegInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined
+  return Math.floor(value)
+}
+
+function parseViewPosInt(value: unknown): number | undefined {
+  const n = parseViewNonNegInt(value)
+  return n !== undefined && n > 0 ? n : undefined
+}
+
+function parseViewInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
+  return Math.trunc(value)
+}
+
+function boundHeadString(
+  value: string,
+  maxChars: number,
+): { readonly text: string; readonly truncated: boolean } {
+  const cleaned = value.includes('\u0000') ? value.replace(/\u0000/g, '') : value
+  if (cleaned.length <= maxChars) {
+    return { text: cleaned, truncated: false }
+  }
+  return { text: cleaned.slice(0, maxChars), truncated: true }
+}
+
+function boundTailString(
+  value: string,
+  maxChars: number,
+): { readonly text: string; readonly truncated: boolean } {
+  const cleaned = value.includes('\u0000') ? value.replace(/\u0000/g, '') : value
+  if (cleaned.length <= maxChars) {
+    return { text: cleaned, truncated: false }
+  }
+  return { text: cleaned.slice(cleaned.length - maxChars), truncated: true }
+}
+
+function sanitizeHttpWebUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string' || CONTROL_CHAR_RE.test(value)) return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > MAX_TOOL_VIEW_META_CHARS) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined
+    if (!parsed.hostname) return undefined
+    return parsed.href
+  } catch {
+    return undefined
+  }
+}
+
+function normalizeTodoViewStatus(
+  value: unknown,
+): 'pending' | 'in_progress' | 'completed' | 'cancelled' {
+  if (typeof value !== 'string') return 'pending'
+  switch (value.trim().toLowerCase()) {
+    case 'in_progress':
+    case 'in-progress':
+    case 'inprogress':
+    case 'running':
+    case 'active':
+      return 'in_progress'
+    case 'completed':
+    case 'done':
+    case 'finished':
+      return 'completed'
+    case 'cancelled':
+    case 'canceled':
+    case 'skipped':
+    case 'failed':
+      return 'cancelled'
+    case 'pending':
+    default:
+      return 'pending'
+  }
+}
+
+function sanitizeMcpArgValue(value: unknown, depth = 0): unknown {
+  if (value === null || typeof value === 'boolean') return value
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined
+  if (typeof value === 'string') {
+    const cleaned = value.includes('\u0000') ? value.replace(/\u0000/g, '') : value
+    return cleaned.length > MAX_TOOL_VIEW_SHORT_CHARS
+      ? `${cleaned.slice(0, MAX_TOOL_VIEW_SHORT_CHARS - 1)}…`
+      : cleaned
+  }
+  if (depth >= 3) {
+    if (Array.isArray(value)) return `[Array(${value.length})]`
+    if (isPlainObject(value)) return '[Object]'
+    return undefined
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = []
+    const limit = Math.min(value.length, 20)
+    for (let i = 0; i < limit; i += 1) {
+      const sanitized = sanitizeMcpArgValue(value[i], depth + 1)
+      if (sanitized !== undefined) out.push(sanitized)
+    }
+    return out
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {}
+    let count = 0
+    for (const [k, v] of Object.entries(value)) {
+      if (count >= MAX_TOOL_VIEW_MCP_ARGS_KEYS) break
+      if (!k || k.length > 128 || FORBIDDEN_RECORD_KEYS.has(k)) continue
+      const sanitized = sanitizeMcpArgValue(v, depth + 1)
+      if (sanitized !== undefined) {
+        out[k] = sanitized
+        count += 1
+      }
+    }
+    return out
+  }
+  return undefined
+}
+
+function sanitizeMcpArgs(value: unknown): Readonly<Record<string, unknown>> | undefined {
+  if (!isPlainObject(value)) return undefined
+  const out: Record<string, unknown> = {}
+  let count = 0
+  for (const [k, v] of Object.entries(value)) {
+    if (count >= MAX_TOOL_VIEW_MCP_ARGS_KEYS) break
+    if (!k || k.length > 128 || FORBIDDEN_RECORD_KEYS.has(k)) continue
+    const sanitized = sanitizeMcpArgValue(v, 0)
+    if (sanitized !== undefined) {
+      out[k] = sanitized
+      count += 1
+    }
+  }
+  return count > 0 ? out : undefined
+}
+
+/**
+ * Validate and normalize an arbitrary value into a bounded canonical `MetisToolViewPayload`.
+ * Returns `undefined` when the value does not conform to any known view payload shape.
+ */
+export function parseMetisToolViewPayload(value: unknown): MetisToolViewPayload | undefined {
+  if (!isPlainObject(value)) return undefined
+  const kind = typeof value.kind === 'string' ? value.kind.trim().toLowerCase() : ''
+
+  switch (kind) {
+    case 'read': {
+      const path = parseViewTrimmedString(value.path)
+      if (!path || typeof value.content !== 'string') return undefined
+      const startLine = parseViewPosInt(value.startLine)
+      const rawEndLine = parseViewPosInt(value.endLine)
+      const endLine =
+        rawEndLine !== undefined && (startLine === undefined || rawEndLine >= startLine)
+          ? rawEndLine
+          : undefined
+      const totalLines = parseViewNonNegInt(value.totalLines)
+      const language = parseViewTrimmedString(value.language, 64)
+      const bounded = boundHeadString(value.content, MAX_TOOL_VIEW_READ_CHARS)
+      const truncated = value.truncated === true || bounded.truncated ? true : undefined
+      return {
+        kind: 'read',
+        path,
+        ...(startLine !== undefined ? { startLine } : {}),
+        ...(endLine !== undefined ? { endLine } : {}),
+        ...(totalLines !== undefined ? { totalLines } : {}),
+        ...(language !== undefined ? { language } : {}),
+        content: bounded.text,
+        ...(truncated !== undefined ? { truncated } : {}),
+      }
+    }
+
+    case 'search': {
+      if (!Array.isArray(value.groups)) return undefined
+      const query = parseViewTrimmedString(value.query, MAX_TOOL_VIEW_SHORT_CHARS)
+      const scope = parseViewTrimmedString(value.scope)
+      const totalMatches = parseViewNonNegInt(value.totalMatches)
+      const totalFiles = parseViewNonNegInt(value.totalFiles)
+      const groups: Array<{
+        readonly path: string
+        readonly matches: readonly { readonly line?: number; readonly text: string }[]
+      }> = []
+      let totalCollectedMatches = 0
+      let wasTruncated = value.truncated === true
+
+      for (const rawGroup of value.groups) {
+        if (groups.length >= MAX_TOOL_VIEW_SEARCH_GROUPS) {
+          wasTruncated = true
+          break
+        }
+        if (!isPlainObject(rawGroup)) continue
+        const path = parseViewTrimmedString(rawGroup.path)
+        if (!path) continue
+        const rawMatches = Array.isArray(rawGroup.matches) ? rawGroup.matches : []
+        const matches: Array<{ readonly line?: number; readonly text: string }> = []
+        for (const rawMatch of rawMatches) {
+          if (totalCollectedMatches >= MAX_TOOL_VIEW_SEARCH_MATCHES) {
+            wasTruncated = true
+            break
+          }
+          if (!isPlainObject(rawMatch) || typeof rawMatch.text !== 'string') continue
+          const line = parseViewPosInt(rawMatch.line)
+          const text = boundHeadString(rawMatch.text, 2_048).text
+          matches.push({
+            ...(line !== undefined ? { line } : {}),
+            text,
+          })
+          totalCollectedMatches += 1
+        }
+        groups.push({ path, matches })
+      }
+
+      return {
+        kind: 'search',
+        ...(query !== undefined ? { query } : {}),
+        ...(scope !== undefined ? { scope } : {}),
+        ...(totalMatches !== undefined ? { totalMatches } : {}),
+        ...(totalFiles !== undefined ? { totalFiles } : {}),
+        groups,
+        ...(wasTruncated ? { truncated: true } : {}),
+      }
+    }
+
+    case 'edit': {
+      const path = parseViewTrimmedString(value.path)
+      const oldStartLine = parseViewNonNegInt(value.oldStartLine)
+      const newStartLine = parseViewNonNegInt(value.newStartLine)
+      const added = parseViewNonNegInt(value.added)
+      const removed = parseViewNonNegInt(value.removed)
+      let wasTruncated = value.truncated === true
+      let unified: string | undefined
+      if (typeof value.unified === 'string' && value.unified.length > 0) {
+        const b = boundHeadString(value.unified, MAX_TOOL_VIEW_EDIT_CHARS)
+        unified = b.text
+        if (b.truncated) wasTruncated = true
+      }
+      let before: string | undefined
+      let after: string | undefined
+      if (typeof value.before === 'string' && typeof value.after === 'string') {
+        if (value.before.length + value.after.length <= MAX_TOOL_VIEW_EDIT_CHARS) {
+          before = boundHeadString(value.before, MAX_TOOL_VIEW_EDIT_CHARS).text
+          after = boundHeadString(value.after, MAX_TOOL_VIEW_EDIT_CHARS).text
+        } else {
+          const half = Math.floor(MAX_TOOL_VIEW_EDIT_CHARS / 2)
+          let beforeBudget = half
+          let afterBudget = MAX_TOOL_VIEW_EDIT_CHARS - half
+          if (value.before.length < beforeBudget) {
+            afterBudget += beforeBudget - value.before.length
+            beforeBudget = value.before.length
+          } else if (value.after.length < afterBudget) {
+            beforeBudget += afterBudget - value.after.length
+            afterBudget = value.after.length
+          }
+          before = boundHeadString(value.before, beforeBudget).text
+          after = boundHeadString(value.after, afterBudget).text
+          wasTruncated = true
+        }
+      } else if (typeof value.before === 'string') {
+        const b = boundHeadString(value.before, MAX_TOOL_VIEW_EDIT_CHARS)
+        before = b.text
+        if (b.truncated) wasTruncated = true
+      } else if (typeof value.after === 'string') {
+        const b = boundHeadString(value.after, MAX_TOOL_VIEW_EDIT_CHARS)
+        after = b.text
+        if (b.truncated) wasTruncated = true
+      }
+      if (
+        path === undefined &&
+        unified === undefined &&
+        before === undefined &&
+        after === undefined &&
+        added === undefined &&
+        removed === undefined
+      ) {
+        return undefined
+      }
+      return {
+        kind: 'edit',
+        ...(path !== undefined ? { path } : {}),
+        ...(oldStartLine !== undefined ? { oldStartLine } : {}),
+        ...(newStartLine !== undefined ? { newStartLine } : {}),
+        ...(added !== undefined ? { added } : {}),
+        ...(removed !== undefined ? { removed } : {}),
+        ...(unified !== undefined ? { unified } : {}),
+        ...(before !== undefined ? { before } : {}),
+        ...(after !== undefined ? { after } : {}),
+        ...(wasTruncated ? { truncated: true } : {}),
+      }
+    }
+
+    case 'delete_move': {
+      const rawOp = typeof value.operation === 'string' ? value.operation.trim().toLowerCase() : ''
+      if (rawOp !== 'delete' && rawOp !== 'move') return undefined
+      if (!Array.isArray(value.entries)) return undefined
+      const entries: Array<{ readonly path: string; readonly targetPath?: string }> = []
+      for (const rawEntry of value.entries) {
+        if (entries.length >= MAX_TOOL_VIEW_DELETE_MOVE_ENTRIES) break
+        if (!isPlainObject(rawEntry)) continue
+        const path = parseViewTrimmedString(rawEntry.path)
+        if (!path) continue
+        const targetPath = parseViewTrimmedString(rawEntry.targetPath)
+        entries.push({
+          path,
+          ...(targetPath !== undefined ? { targetPath } : {}),
+        })
+      }
+      if (entries.length === 0) return undefined
+      return {
+        kind: 'delete_move',
+        operation: rawOp,
+        entries,
+      }
+    }
+
+    case 'execute': {
+      if (typeof value.command !== 'string') return undefined
+      const command = parseViewTrimmedString(value.command) ?? ''
+      const cwd = parseViewTrimmedString(value.cwd)
+      let wasTruncated = value.truncated === true
+      let stdout: string | undefined
+      let stderr: string | undefined
+      let combined: string | undefined
+      if (typeof value.stdout === 'string') {
+        const b = boundTailString(value.stdout, MAX_TOOL_VIEW_EXECUTE_CHARS)
+        stdout = b.text
+        if (b.truncated) wasTruncated = true
+      }
+      if (typeof value.stderr === 'string') {
+        const b = boundTailString(value.stderr, MAX_TOOL_VIEW_EXECUTE_CHARS)
+        stderr = b.text
+        if (b.truncated) wasTruncated = true
+      }
+      if (typeof value.combined === 'string') {
+        const b = boundTailString(value.combined, MAX_TOOL_VIEW_EXECUTE_CHARS)
+        combined = b.text
+        if (b.truncated) wasTruncated = true
+      }
+      const exitCode = parseViewInt(value.exitCode)
+      if (
+        command.length === 0 &&
+        stdout === undefined &&
+        stderr === undefined &&
+        combined === undefined
+      ) {
+        return undefined
+      }
+      return {
+        kind: 'execute',
+        command,
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(stdout !== undefined ? { stdout } : {}),
+        ...(stderr !== undefined ? { stderr } : {}),
+        ...(combined !== undefined ? { combined } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(wasTruncated ? { truncated: true } : {}),
+      }
+    }
+
+    case 'todo': {
+      if (!Array.isArray(value.items)) return undefined
+      const items: Array<{
+        readonly id?: string
+        readonly content: string
+        readonly status: 'pending' | 'in_progress' | 'completed' | 'cancelled'
+        readonly priority?: string
+      }> = []
+      for (const rawItem of value.items) {
+        if (items.length >= MAX_TOOL_VIEW_TODO_ITEMS) break
+        if (!isPlainObject(rawItem)) continue
+        const content = parseViewTrimmedString(rawItem.content, 2_048)
+        if (!content) continue
+        const id = parseViewTrimmedString(rawItem.id, 128)
+        const priority = parseViewTrimmedString(rawItem.priority, 64)
+        const status = normalizeTodoViewStatus(rawItem.status)
+        items.push({
+          ...(id !== undefined ? { id } : {}),
+          content,
+          status,
+          ...(priority !== undefined ? { priority } : {}),
+        })
+      }
+      return {
+        kind: 'todo',
+        items,
+      }
+    }
+
+    case 'ask_user': {
+      if (!Array.isArray(value.questions)) return undefined
+      const questions: Array<{
+        readonly question: string
+        readonly options?: readonly string[]
+        readonly answer?: string
+      }> = []
+      for (const rawQ of value.questions) {
+        if (questions.length >= MAX_TOOL_VIEW_ASK_USER_QUESTIONS) break
+        if (!isPlainObject(rawQ)) continue
+        const question = parseViewTrimmedString(rawQ.question, 2_048)
+        if (!question) continue
+        let options: string[] | undefined
+        if (Array.isArray(rawQ.options)) {
+          const collected: string[] = []
+          for (const opt of rawQ.options) {
+            if (collected.length >= MAX_TOOL_VIEW_ASK_USER_OPTIONS) break
+            const text = parseViewTrimmedString(opt, 512)
+            if (text) collected.push(text)
+          }
+          if (collected.length > 0) options = collected
+        }
+        const answer = parseViewTrimmedString(rawQ.answer)
+        questions.push({
+          question,
+          ...(options !== undefined ? { options } : {}),
+          ...(answer !== undefined ? { answer } : {}),
+        })
+      }
+      if (questions.length === 0) return undefined
+      return {
+        kind: 'ask_user',
+        questions,
+      }
+    }
+
+    case 'web': {
+      const rawMode = typeof value.mode === 'string' ? value.mode.trim().toLowerCase() : ''
+      if (rawMode !== 'search' && rawMode !== 'fetch') return undefined
+      const query = parseViewTrimmedString(value.query, MAX_TOOL_VIEW_SHORT_CHARS)
+      const url = sanitizeHttpWebUrl(value.url)
+      let wasTruncated = value.truncated === true
+      let results:
+        | Array<{
+            readonly title: string
+            readonly url: string
+            readonly domain?: string
+            readonly snippet?: string
+          }>
+        | undefined
+      if (Array.isArray(value.results)) {
+        const collected: Array<{
+          readonly title: string
+          readonly url: string
+          readonly domain?: string
+          readonly snippet?: string
+        }> = []
+        for (const rawRes of value.results) {
+          if (collected.length >= MAX_TOOL_VIEW_WEB_RESULTS) {
+            wasTruncated = true
+            break
+          }
+          if (!isPlainObject(rawRes)) continue
+          const resUrl = sanitizeHttpWebUrl(rawRes.url)
+          if (!resUrl) continue
+          const title = parseViewTrimmedString(rawRes.title, 512) ?? resUrl
+          let domain = parseViewTrimmedString(rawRes.domain, 256)
+          if (!domain) {
+            try {
+              domain = new URL(resUrl).hostname
+            } catch {
+              domain = undefined
+            }
+          }
+          const snippet = parseViewTrimmedString(rawRes.snippet, MAX_TOOL_VIEW_SHORT_CHARS)
+          collected.push({
+            title,
+            url: resUrl,
+            ...(domain !== undefined ? { domain } : {}),
+            ...(snippet !== undefined ? { snippet } : {}),
+          })
+        }
+        results = collected
+      }
+      let markdown: string | undefined
+      if (typeof value.markdown === 'string' && value.markdown.length > 0) {
+        const b = boundHeadString(value.markdown, MAX_TOOL_VIEW_WEB_MARKDOWN_CHARS)
+        markdown = b.text
+        if (b.truncated) wasTruncated = true
+      }
+      if (
+        query === undefined &&
+        url === undefined &&
+        results === undefined &&
+        markdown === undefined
+      ) {
+        return undefined
+      }
+      return {
+        kind: 'web',
+        mode: rawMode,
+        ...(query !== undefined ? { query } : {}),
+        ...(url !== undefined ? { url } : {}),
+        ...(results !== undefined ? { results } : {}),
+        ...(markdown !== undefined ? { markdown } : {}),
+        ...(wasTruncated ? { truncated: true } : {}),
+      }
+    }
+
+    case 'skill': {
+      const name = parseViewTrimmedString(value.name, 256)
+      if (!name) return undefined
+      const path = parseViewTrimmedString(value.path)
+      const description = parseViewTrimmedString(value.description, MAX_TOOL_VIEW_SHORT_CHARS)
+      return {
+        kind: 'skill',
+        name,
+        ...(path !== undefined ? { path } : {}),
+        ...(description !== undefined ? { description } : {}),
+      }
+    }
+
+    case 'mcp': {
+      const tool = parseViewTrimmedString(value.tool, 256)
+      if (!tool) return undefined
+      const server = parseViewTrimmedString(value.server, 256)
+      const args = sanitizeMcpArgs(value.args)
+      let wasTruncated = value.truncated === true
+      let resultText: string | undefined
+      if (typeof value.resultText === 'string' && value.resultText.length > 0) {
+        const b = boundHeadString(value.resultText, MAX_TOOL_VIEW_MCP_RESULT_CHARS)
+        resultText = b.text
+        if (b.truncated) wasTruncated = true
+      }
+      return {
+        kind: 'mcp',
+        ...(server !== undefined ? { server } : {}),
+        tool,
+        ...(args !== undefined ? { args } : {}),
+        ...(resultText !== undefined ? { resultText } : {}),
+        ...(wasTruncated ? { truncated: true } : {}),
+      }
+    }
+
+    default:
+      return undefined
+  }
+}
+
+/** Canonical slash command receipt categories distinguishing state mutations from read-only queries. */
+export const METIS_COMMAND_CATEGORIES = ['mutation', 'query'] as const
+
+export type MetisCommandCategory = (typeof METIS_COMMAND_CATEGORIES)[number]
+
+/** Narrow an arbitrary value to a canonical `MetisCommandCategory`. */
+export function parseMetisCommandCategory(value: unknown): MetisCommandCategory | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return METIS_COMMAND_CATEGORIES.find((category) => category === normalized)
+}
+
 export interface MetisToolCallEvent extends MetisSessionEventBase {
   readonly kind: 'tool_call'
   readonly callId: string
   readonly name: string
-  readonly toolKind?: string
+  readonly toolKind?: MetisToolKind | (string & {})
   readonly summary?: string
   readonly status: 'running' | 'done' | 'error'
   readonly inputPreview?: string
   readonly outputPreview?: string
+  readonly outputTail?: string
+  readonly streaming?: boolean
+  readonly viewPayload?: MetisToolViewPayload
   readonly rawInput?: unknown
   readonly rawOutput?: unknown
   readonly durationMs?: number
   readonly exitCode?: number
+  readonly locations?: readonly MetisToolLocation[]
+  readonly diff?: MetisToolDiffPreview
+  readonly command?: string
+  readonly mcpServer?: string
+  readonly mcpTool?: string
+  readonly parentToolCallId?: string
   readonly isSubagent?: boolean
   readonly childSessionId?: string
+  readonly delegatedChildSessionId?: string
+  readonly originChildSessionId?: string
 }
 
 export interface MetisPermissionRequestEvent extends MetisSessionEventBase {
@@ -1275,6 +2394,8 @@ export interface MetisCommandReceiptEvent extends MetisSessionEventBase {
   readonly commandId?: string
   readonly name: string
   readonly args?: string
+  readonly commandArgs?: string
+  readonly commandCategory?: MetisCommandCategory
   readonly status: 'running' | 'success' | 'error'
   readonly text?: string
 }

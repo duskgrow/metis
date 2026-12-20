@@ -3,14 +3,18 @@ import {
   parseHostPromptDeliveryMode,
   parseHostSessionConfigOptionType,
   parseHostSessionState,
+  parseMetisCommandCategory,
   parseMetisCompactionStatus,
   parseMetisElicitationAction,
   parseMetisNoticeSeverity,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
+  parseMetisPromptContentParts,
   parseMetisQuestionMode,
   parseMetisSessionArtifactKind,
   parseMetisSessionArtifactSource,
+  parseMetisToolKind,
+  parseMetisToolViewPayload,
   sanitizeExternalElicitationUrl,
   type HostElicitationFieldSchema,
   type HostElicitationFormSchema,
@@ -20,13 +24,19 @@ import {
   type HostSessionState,
   type HostSessionSubagentMode,
   type HostSessionUsageSummary,
+  type MetisCommandCategory,
   type MetisMessageAttachment,
   type MetisPermissionRequestOption,
   type MetisPlanEntry,
   type MetisPlanSnapshot,
+  type MetisPromptContentPart,
   type MetisSessionArtifact,
   type MetisSessionEvent,
   type MetisSessionEventBase,
+  type MetisToolDiffPreview,
+  type MetisToolKind,
+  type MetisToolLocation,
+  type MetisToolViewPayload,
   type SlashCommandDescriptor,
   type SlashCommandSource,
 } from '@metis/protocol'
@@ -53,7 +63,312 @@ export interface NormalizeDshEventsOptions {
 }
 
 const MAX_PREVIEW_CHARS = 500
+const MAX_OUTPUT_TAIL_CHARS = 16 * 1024
+const MAX_TOOL_VIEW_READ_CHARS = 12 * 1024
+const MAX_TOOL_VIEW_EDIT_CHARS = 16 * 1024
+const MAX_TOOL_VIEW_EXECUTE_CHARS = 16 * 1024
+const MAX_TOOL_VIEW_WEB_MARKDOWN_CHARS = 8 * 1024
+const MAX_TOOL_VIEW_MCP_RESULT_CHARS = 8 * 1024
+const MAX_TOOL_VIEW_SEARCH_GROUPS = 40
+const MAX_TOOL_VIEW_SEARCH_MATCHES = 120
+const MAX_TOOL_VIEW_SKILL_DESC_CHARS = 500
+const MAX_TOOL_VIEW_MCP_ARGS_KEYS = 20
+const MAX_TOOL_LOCATIONS = 8
+const MAX_TOOL_DIFF_CHARS = 8_000
+const MAX_TOOL_COMMAND_CHARS = 2_000
+const MAX_LCS_MATRIX_CELLS = 40_000
 const SYSTEM_REMINDER_RE = /<system-reminder>([\s\S]*?)<\/system-reminder>/gi
+const UUID_PREFIXED_TOOL_CALL_RE =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i
+
+const MUTATION_SLASH_COMMANDS: ReadonlySet<string> = new Set([
+  'compact',
+  '压缩',
+  'clear',
+  'reset',
+  'new',
+  'model',
+  '模型',
+  'permission',
+  '权限',
+  'mode',
+  'plan',
+  '计划',
+  'rewind',
+  'undo',
+  'fork',
+  'archive',
+  'restore',
+  'delete',
+  'effort',
+  'reasoning',
+  'think',
+  'thinking',
+  'config',
+  'set',
+  'init',
+  'login',
+  'logout',
+  'rename',
+  'title',
+  'resume',
+  'cancel',
+  'stop',
+  'add-dir',
+  'remove-dir',
+])
+
+const ASK_USER_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'ask_user',
+  'askuser',
+  'ask_question',
+  'askquestion',
+  'ask_user_question',
+  'askuserquestion',
+  'user_input',
+  'request_user_input',
+  'elicitation',
+])
+
+const TODO_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'todo',
+  'todos',
+  'todo_write',
+  'todowrite',
+  'todo_read',
+  'todoread',
+  'write_todos',
+  'update_todos',
+  'update_plan',
+  'update_steps',
+  'task_create',
+  'taskcreate',
+  'task_update',
+  'taskupdate',
+  'task_list',
+  'tasklist',
+])
+
+const SUBAGENT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'subagent',
+  'sub_agent',
+  'invoke_subagent',
+  'manage_subagents',
+  'spawn_agent',
+  'spawnagent',
+  'spawn_subagent',
+  'create_subagent',
+  'call_subagent',
+  'run_subagent',
+  'delegate_subagent',
+  'delegate_task',
+  'agent',
+  'task',
+])
+
+const FETCH_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'web',
+  'fetch',
+  'web_fetch',
+  'webfetch',
+  'web_search',
+  'websearch',
+  'search_web',
+  'fetch_url',
+  'read_url',
+  'read_url_content',
+  'http_request',
+  'curl',
+  'browse',
+  'open_url',
+])
+
+const READ_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'read',
+  'read_file',
+  'readfile',
+  'view_file',
+  'view_file_outline',
+  'view_code_item',
+  'cat',
+  'head',
+  'tail',
+  'open_file',
+  'get_file',
+  'read_notebook',
+  'notebook_read',
+  'notebookread',
+  'read_resource',
+  'read_terminal',
+])
+
+const EDIT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'write',
+  'write_file',
+  'writefile',
+  'write_to_file',
+  'edit',
+  'edit_file',
+  'editfile',
+  'apply_patch',
+  'patch',
+  'str_replace',
+  'str_replace_editor',
+  'str_replace_based_edit_tool',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'create_file',
+  'update_file',
+  'insert_text',
+  'notebook_edit',
+  'notebookedit',
+  'save_file',
+  'file_edit',
+  'file_write',
+])
+
+const WRITE_LIKE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'write',
+  'write_file',
+  'writefile',
+  'write_to_file',
+  'create_file',
+  'save_file',
+  'file_write',
+])
+
+const PATCH_LIKE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'apply_patch',
+  'patch',
+])
+
+const DELETE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'delete',
+  'delete_file',
+  'deletefile',
+  'remove_file',
+  'remove',
+  'rm',
+  'unlink',
+])
+
+const MOVE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'move',
+  'move_file',
+  'movefile',
+  'rename',
+  'rename_file',
+  'mv',
+])
+
+const SEARCH_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'fs_search',
+  'search',
+  'grep',
+  'grep_search',
+  'ripgrep',
+  'ripgrep_search',
+  'rg',
+  'glob',
+  'find',
+  'find_by_name',
+  'find_files',
+  'find_in_files',
+  'list_dir',
+  'list_files',
+  'ls',
+  'codebase_search',
+  'file_search',
+  'search_files',
+  'search_code',
+])
+
+const EXECUTE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'bash',
+  'pwsh',
+  'powershell',
+  'zsh',
+  'fish',
+  'sh',
+  'shell',
+  'cmd',
+  'terminal',
+  'exec',
+  'execute',
+  'run_code',
+  'run_command',
+  'run_shell',
+  'run_shell_command',
+  'execute_command',
+  'command_status',
+  'send_command_input',
+  'shell_command',
+  'local_shell',
+  'exec_command',
+  'write_stdin',
+])
+
+const SKILL_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'skill',
+  'skills',
+  'load_skill',
+  'loadskill',
+  'use_skill',
+  'useskill',
+  'read_skill',
+  'readskill',
+  'invoke_skill',
+  'invokeskill',
+  'activate_skill',
+  'activateskill',
+  'get_skill',
+  'getskill',
+  'run_skill',
+  'runskill',
+])
+
+const THINK_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'think',
+  'thinking',
+  'sequential_thinking',
+  'sequentialthinking',
+  'plan',
+  'scratchpad',
+  'reason',
+  'reflect',
+])
+
+const RAW_TOOL_KIND_ALIASES: Readonly<Record<string, MetisToolKind>> = {
+  write: 'edit',
+  patch: 'edit',
+  replace: 'edit',
+  create: 'edit',
+  remove: 'delete',
+  rm: 'delete',
+  rename: 'move',
+  mv: 'move',
+  find: 'search',
+  grep: 'search',
+  glob: 'search',
+  list: 'search',
+  bash: 'execute',
+  shell: 'execute',
+  terminal: 'execute',
+  command: 'execute',
+  run: 'execute',
+  web: 'fetch',
+  http: 'fetch',
+  browser: 'fetch',
+  url: 'fetch',
+  thought: 'think',
+  reasoning: 'think',
+  plan: 'think',
+  question: 'ask_user',
+  ask: 'ask_user',
+  elicitation: 'ask_user',
+  todos: 'todo',
+  checklist: 'todo',
+}
 
 const EFFORT_OPTION_IDS: ReadonlySet<string> = new Set([
   'thought_level',
@@ -290,6 +605,2308 @@ function mapDshPresetToPermissionMode(preset: unknown): HostPermissionMode | und
 
 function stripLeadingSlash(name: string): string {
   return name.trim().replace(/^\/+/, '')
+}
+
+/** Classify a slash command name into a canonical `MetisCommandCategory`. */
+export function classifyMetisCommandCategory(name: string): MetisCommandCategory {
+  const normalized = stripLeadingSlash(name).toLowerCase()
+  return MUTATION_SLASH_COMMANDS.has(normalized) ? 'mutation' : 'query'
+}
+
+function truncateBoundedText(text: string, maxChars: number): string {
+  if (maxChars <= 0) return ''
+  if (text.length <= maxChars) return text
+  if (maxChars === 1) return '…'
+  return `${text.slice(0, maxChars - 1)}…`
+}
+
+function stripToolNamespace(rawName: string): string {
+  const trimmed = rawName.trim()
+  const lower = trimmed.toLowerCase()
+  if (
+    lower.startsWith('mcp__') ||
+    lower.startsWith('mcp_') ||
+    lower.startsWith('mcp:') ||
+    lower.startsWith('mcp/')
+  ) {
+    return trimmed
+  }
+  const colonIdx = trimmed.lastIndexOf(':')
+  if (colonIdx >= 0 && colonIdx < trimmed.length - 1) {
+    return trimmed.slice(colonIdx + 1)
+  }
+  const slashIdx = trimmed.lastIndexOf('/')
+  if (slashIdx >= 0 && slashIdx < trimmed.length - 1) {
+    return trimmed.slice(slashIdx + 1)
+  }
+  return trimmed
+}
+
+function isMcpPrefixedToolName(name: string): boolean {
+  const lower = name.trim().toLowerCase()
+  return (
+    lower.startsWith('mcp__') ||
+    lower.startsWith('mcp_') ||
+    lower.startsWith('mcp:') ||
+    lower.startsWith('mcp/')
+  )
+}
+
+function parseMcpToolMetadata(
+  name: string | undefined,
+  tool?: Record<string, unknown>,
+  ev?: Record<string, unknown>,
+): { readonly mcpServer?: string; readonly mcpTool?: string } {
+  const toolMeta = tool && isRecord(tool._meta) ? tool._meta : undefined
+  const mcpMeta =
+    toolMeta && isRecord(toolMeta.mcp)
+      ? toolMeta.mcp
+      : tool && isRecord(tool.meta)
+        ? tool.meta
+        : undefined
+
+  let mcpServer =
+    (tool ? optStr(tool.mcpServer) ?? optStr(tool.serverName) : undefined) ??
+    (ev ? optStr(ev.mcpServer) ?? optStr(ev.serverName) : undefined) ??
+    (mcpMeta ? optStr(mcpMeta.server) ?? optStr(mcpMeta.serverName) ?? optStr(mcpMeta.mcpServer) : undefined)
+  let mcpTool =
+    (tool ? optStr(tool.mcpTool) : undefined) ??
+    (ev ? optStr(ev.mcpTool) : undefined) ??
+    (mcpMeta ? optStr(mcpMeta.tool) ?? optStr(mcpMeta.toolName) ?? optStr(mcpMeta.mcpTool) : undefined)
+
+  if (name && (!mcpServer || !mcpTool)) {
+    const candidates = [name.trim(), stripToolNamespace(name)]
+    for (const candidate of candidates) {
+      const lower = candidate.toLowerCase()
+      if (lower.startsWith('mcp__')) {
+        const rest = candidate.slice(5)
+        const sepIdx = rest.indexOf('__')
+        if (sepIdx > 0 && sepIdx < rest.length - 2) {
+          mcpServer ??= rest.slice(0, sepIdx)
+          mcpTool ??= rest.slice(sepIdx + 2)
+          break
+        }
+      } else if (lower.startsWith('mcp:') || lower.startsWith('mcp/')) {
+        const sep = candidate[3]!
+        const rest = candidate.slice(4)
+        const sepIdx = rest.indexOf(sep)
+        if (sepIdx > 0 && sepIdx < rest.length - 1) {
+          mcpServer ??= rest.slice(0, sepIdx)
+          mcpTool ??= rest.slice(sepIdx + 1)
+          break
+        }
+      } else if (lower.startsWith('mcp_')) {
+        const rest = candidate.slice(4)
+        const sepIdx = rest.indexOf('_')
+        if (sepIdx > 0 && sepIdx < rest.length - 1) {
+          mcpServer ??= rest.slice(0, sepIdx)
+          mcpTool ??= rest.slice(sepIdx + 1)
+          break
+        } else if (rest.length > 0) {
+          mcpTool ??= rest
+          break
+        }
+      }
+    }
+  }
+
+  return {
+    ...(mcpServer ? { mcpServer } : {}),
+    ...(mcpTool ? { mcpTool } : {}),
+  }
+}
+
+export interface ClassifyMetisToolKindInput {
+  readonly name?: string
+  readonly rawKind?: string
+  readonly isSubagent?: boolean
+  readonly mcpServer?: string
+}
+
+/**
+ * Classify an ACP or DSH tool call into a canonical `MetisToolKind`.
+ */
+export function classifyMetisToolKind(input: ClassifyMetisToolKindInput): MetisToolKind {
+  if (input.isSubagent === true) return 'subagent'
+
+  const rawName = optStr(input.name)
+  const strippedName = rawName ? stripToolNamespace(rawName) : undefined
+  const lowerName = strippedName?.toLowerCase()
+  const rawKindNormalized = optStr(input.rawKind)?.toLowerCase()
+
+  if (
+    optStr(input.mcpServer) !== undefined ||
+    rawKindNormalized === 'mcp' ||
+    (rawName !== undefined && isMcpPrefixedToolName(rawName)) ||
+    (strippedName !== undefined && isMcpPrefixedToolName(strippedName))
+  ) {
+    return 'mcp'
+  }
+
+  if (lowerName) {
+    if (ASK_USER_TOOL_NAMES.has(lowerName)) return 'ask_user'
+    if (TODO_TOOL_NAMES.has(lowerName)) return 'todo'
+    if (
+      SKILL_TOOL_NAMES.has(lowerName) ||
+      /(?:^|[:/._-])(load_skill|use_skill|invoke_skill|activate_skill|read_skill|run_skill)$/.test(
+        lowerName,
+      )
+    ) {
+      return 'skill'
+    }
+    if (
+      SUBAGENT_TOOL_NAMES.has(lowerName) ||
+      /(?:^|[:/._-])(invoke_subagent|spawn_agent|spawnagent|subagent|sub_agent)$/.test(lowerName)
+    ) {
+      return 'subagent'
+    }
+  }
+
+  if (rawKindNormalized && rawKindNormalized !== 'other' && rawKindNormalized !== 'unknown' && rawKindNormalized !== 'tool') {
+    const direct = parseMetisToolKind(rawKindNormalized)
+    if (direct && direct !== 'other') return direct
+    const aliased = RAW_TOOL_KIND_ALIASES[rawKindNormalized]
+    if (aliased) return aliased
+  }
+
+  if (lowerName) {
+    if (FETCH_TOOL_NAMES.has(lowerName)) return 'fetch'
+    if (READ_TOOL_NAMES.has(lowerName)) return 'read'
+    if (EDIT_TOOL_NAMES.has(lowerName)) return 'edit'
+    if (DELETE_TOOL_NAMES.has(lowerName)) return 'delete'
+    if (MOVE_TOOL_NAMES.has(lowerName)) return 'move'
+    if (SEARCH_TOOL_NAMES.has(lowerName)) return 'search'
+    if (EXECUTE_TOOL_NAMES.has(lowerName)) return 'execute'
+    if (THINK_TOOL_NAMES.has(lowerName)) return 'think'
+  }
+
+  return 'other'
+}
+
+function parseStructuredToolInput(rawInput: unknown): Record<string, unknown> | undefined {
+  if (isRecord(rawInput)) return rawInput
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim()
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        if (isRecord(parsed)) return parsed
+      } catch {
+        // Not valid JSON object input; treat as plain text.
+      }
+    }
+  }
+  return undefined
+}
+
+function positiveLineNumber(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
+  const floored = Math.floor(value)
+  return floored >= 0 ? floored : undefined
+}
+
+function normalizeLocationPath(raw: Record<string, unknown>): string | undefined {
+  const direct =
+    optStr(raw.path) ??
+    optStr(raw.filePath) ??
+    optStr(raw.file_path) ??
+    optStr(raw.target_file) ??
+    optStr(raw.targetFile) ??
+    optStr(raw.TargetFile) ??
+    optStr(raw.AbsolutePath) ??
+    optStr(raw.Path)
+  if (direct) return direct
+  const uri = optStr(raw.uri)
+  if (uri && uri.toLowerCase().startsWith('file://')) {
+    try {
+      const parsed = new URL(uri)
+      const pathname = decodeURIComponent(parsed.pathname)
+      return pathname.length > 0 ? pathname : undefined
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+function extractPatchFilePaths(patchText: string): string[] {
+  const paths: string[] = []
+  const seen = new Set<string>()
+  const lines = patchText.split(/\r?\n/)
+  for (const line of lines) {
+    let candidate: string | undefined
+    const applyPatchMatch = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/.exec(line)
+    if (applyPatchMatch) {
+      candidate = applyPatchMatch[1]?.trim()
+    } else if (line.startsWith('+++ ')) {
+      const rest = line.slice(4).split('\t')[0]?.trim()
+      if (rest && rest !== '/dev/null') {
+        candidate = rest.startsWith('b/') ? rest.slice(2) : rest
+      }
+    }
+    if (candidate && !seen.has(candidate)) {
+      seen.add(candidate)
+      paths.push(candidate)
+    }
+  }
+  return paths
+}
+
+function extractToolLocations(
+  rawLocations: unknown,
+  rawContent: unknown,
+  rawInput: unknown,
+  structuredInput: Record<string, unknown> | undefined,
+): MetisToolLocation[] {
+  const out: MetisToolLocation[] = []
+  const seenExact = new Set<string>()
+  const seenPaths = new Set<string>()
+
+  const pushLoc = (path: string | undefined, line?: number, endLine?: number): void => {
+    if (!path || out.length >= MAX_TOOL_LOCATIONS) return
+    const normalizedEndLine =
+      endLine !== undefined && (line === undefined || endLine >= line) ? endLine : undefined
+    const key = `${path}\0${line ?? ''}\0${normalizedEndLine ?? ''}`
+    if (seenExact.has(key)) return
+    if (line === undefined && normalizedEndLine === undefined && seenPaths.has(path)) return
+    seenExact.add(key)
+    seenPaths.add(path)
+    out.push({
+      path,
+      ...(line !== undefined ? { line } : {}),
+      ...(normalizedEndLine !== undefined ? { endLine: normalizedEndLine } : {}),
+    })
+  }
+
+  if (Array.isArray(rawLocations)) {
+    for (const item of rawLocations) {
+      if (typeof item === 'string') {
+        pushLoc(optStr(item))
+      } else if (isRecord(item)) {
+        const path = normalizeLocationPath(item)
+        const line = positiveLineNumber(item.line ?? item.startLine ?? item.start_line)
+        const endLine = positiveLineNumber(item.endLine ?? item.end_line)
+        pushLoc(path, line, endLine)
+      }
+    }
+  }
+
+  if (Array.isArray(rawContent)) {
+    for (const item of rawContent) {
+      if (!isRecord(item)) continue
+      const inner = item.type === 'content' && isRecord(item.content) ? item.content : item
+      if (inner.type === 'diff') {
+        pushLoc(normalizeLocationPath(inner))
+      }
+    }
+  }
+
+  if (structuredInput) {
+    const primaryPath =
+      optStr(structuredInput.path) ??
+      optStr(structuredInput.file_path) ??
+      optStr(structuredInput.filePath) ??
+      optStr(structuredInput.target_file) ??
+      optStr(structuredInput.targetFile) ??
+      optStr(structuredInput.TargetFile) ??
+      optStr(structuredInput.AbsolutePath) ??
+      optStr(structuredInput.Path) ??
+      optStr(structuredInput.filename) ??
+      optStr(structuredInput.file)
+    if (primaryPath) {
+      const line = positiveLineNumber(
+        structuredInput.line ??
+          structuredInput.start_line ??
+          structuredInput.startLine ??
+          structuredInput.StartLine,
+      )
+      const endLine = positiveLineNumber(
+        structuredInput.end_line ?? structuredInput.endLine ?? structuredInput.EndLine,
+      )
+      pushLoc(primaryPath, line, endLine)
+    }
+
+    for (const key of ['source_path', 'old_path', 'from', 'destination_path', 'new_path', 'to'] as const) {
+      pushLoc(optStr(structuredInput[key]))
+    }
+
+    for (const listKey of ['paths', 'files', 'file_paths', 'filePaths', 'targets', 'SearchPaths'] as const) {
+      const list = structuredInput[listKey]
+      if (!Array.isArray(list)) continue
+      for (const entry of list) {
+        if (typeof entry === 'string') {
+          pushLoc(optStr(entry))
+        } else if (isRecord(entry)) {
+          const p = normalizeLocationPath(entry)
+          const l = positiveLineNumber(entry.line ?? entry.startLine ?? entry.start_line)
+          const el = positiveLineNumber(entry.endLine ?? entry.end_line)
+          pushLoc(p, l, el)
+        }
+      }
+    }
+
+    for (const patchKey of ['patch', 'diff', 'unified', 'input'] as const) {
+      const candidate = structuredInput[patchKey]
+      if (typeof candidate === 'string' && (candidate.includes('*** ') || candidate.includes('+++ '))) {
+        for (const p of extractPatchFilePaths(candidate)) {
+          pushLoc(p)
+        }
+      }
+    }
+  } else if (
+    typeof rawInput === 'string' &&
+    (rawInput.includes('*** ') || rawInput.includes('+++ '))
+  ) {
+    for (const p of extractPatchFilePaths(rawInput)) {
+      pushLoc(p)
+    }
+  }
+
+  return out
+}
+
+function splitTextLines(text: string): string[] {
+  if (text.length === 0) return []
+  const parts = text.split(/\r?\n/)
+  if (parts.length > 0 && parts[parts.length - 1] === '') {
+    parts.pop()
+  }
+  return parts
+}
+
+function countBeforeAfterDiffLines(
+  before: string,
+  after: string,
+): { readonly added: number; readonly removed: number } {
+  const aLines = splitTextLines(before)
+  const bLines = splitTextLines(after)
+  let start = 0
+  const minLen = Math.min(aLines.length, bLines.length)
+  while (start < minLen && aLines[start] === bLines[start]) {
+    start += 1
+  }
+  let aEnd = aLines.length - 1
+  let bEnd = bLines.length - 1
+  while (aEnd >= start && bEnd >= start && aLines[aEnd] === bLines[bEnd]) {
+    aEnd -= 1
+    bEnd -= 1
+  }
+  const m = aEnd - start + 1
+  const n = bEnd - start + 1
+  if (m <= 0) return { added: Math.max(0, n), removed: 0 }
+  if (n <= 0) return { added: 0, removed: Math.max(0, m) }
+
+  let unchanged = 0
+  if (m * n <= MAX_LCS_MATRIX_CELLS) {
+    let prev = new Uint32Array(n + 1)
+    let curr = new Uint32Array(n + 1)
+    for (let i = 0; i < m; i += 1) {
+      const aLine = aLines[start + i]
+      for (let j = 0; j < n; j += 1) {
+        if (aLine === bLines[start + j]) {
+          curr[j + 1] = prev[j]! + 1
+        } else {
+          const up = prev[j + 1]!
+          const left = curr[j]!
+          curr[j + 1] = up >= left ? up : left
+        }
+      }
+      const swap = prev
+      prev = curr
+      curr = swap
+      curr.fill(0)
+    }
+    unchanged = prev[n]!
+  } else {
+    const counts = new Map<string, number>()
+    for (let i = 0; i < m; i += 1) {
+      const line = aLines[start + i]!
+      counts.set(line, (counts.get(line) ?? 0) + 1)
+    }
+    for (let j = 0; j < n; j += 1) {
+      const line = bLines[start + j]!
+      const remaining = counts.get(line) ?? 0
+      if (remaining > 0) {
+        unchanged += 1
+        counts.set(line, remaining - 1)
+      }
+    }
+  }
+
+  return {
+    added: n - unchanged,
+    removed: m - unchanged,
+  }
+}
+
+function countUnifiedDiffLines(unified: string): { readonly added: number; readonly removed: number } {
+  let added = 0
+  let removed = 0
+  const lines = unified.split(/\r?\n/)
+  for (const line of lines) {
+    if (
+      line.startsWith('+++ ') ||
+      line.startsWith('--- ') ||
+      line.startsWith('diff --git ') ||
+      line.startsWith('index ') ||
+      line.startsWith('@@ ') ||
+      line.startsWith('*** ')
+    ) {
+      continue
+    }
+    if (line.startsWith('+') && line !== '+++') {
+      added += 1
+    } else if (line.startsWith('-') && line !== '---') {
+      removed += 1
+    }
+  }
+  return { added, removed }
+}
+
+function boundBeforeAfterPreview(
+  before: string | undefined,
+  after: string | undefined,
+  maxChars = MAX_TOOL_DIFF_CHARS,
+): { readonly before?: string; readonly after?: string; readonly truncated: boolean } {
+  if (before !== undefined && after !== undefined) {
+    if (before.length + after.length <= maxChars) {
+      return { before, after, truncated: false }
+    }
+    const half = Math.floor(maxChars / 2)
+    let beforeBudget = half
+    let afterBudget = maxChars - half
+    if (before.length < beforeBudget) {
+      afterBudget += beforeBudget - before.length
+      beforeBudget = before.length
+    } else if (after.length < afterBudget) {
+      beforeBudget += afterBudget - after.length
+      afterBudget = after.length
+    }
+    return {
+      before: truncateBoundedText(before, beforeBudget),
+      after: truncateBoundedText(after, afterBudget),
+      truncated: true,
+    }
+  }
+  if (before !== undefined) {
+    return {
+      before: truncateBoundedText(before, maxChars),
+      truncated: before.length > maxChars,
+    }
+  }
+  if (after !== undefined) {
+    return {
+      after: truncateBoundedText(after, maxChars),
+      truncated: after.length > maxChars,
+    }
+  }
+  return { truncated: false }
+}
+
+function firstStringField(
+  obj: Record<string, unknown>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const val = obj[key]
+    if (typeof val === 'string') return val
+  }
+  return undefined
+}
+
+const UNIFIED_HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/m
+
+function extractUnifiedStartLines(unified: string): {
+  readonly oldStartLine?: number
+  readonly newStartLine?: number
+} {
+  const match = UNIFIED_HUNK_HEADER_RE.exec(unified)
+  if (!match) return {}
+  const oldStartLine = Number.parseInt(match[1]!, 10)
+  const newStartLine = Number.parseInt(match[2]!, 10)
+  return {
+    ...(Number.isFinite(oldStartLine) && oldStartLine >= 0 ? { oldStartLine } : {}),
+    ...(Number.isFinite(newStartLine) && newStartLine >= 0 ? { newStartLine } : {}),
+  }
+}
+
+interface ExtractedToolDiffResult {
+  readonly preview: MetisToolDiffPreview
+  readonly oldStartLine?: number
+  readonly newStartLine?: number
+  readonly truncated: boolean
+}
+
+function buildDiffResultFromRecord(
+  rec: Record<string, unknown>,
+  fallbackPath?: string,
+  maxChars = MAX_TOOL_DIFF_CHARS,
+): ExtractedToolDiffResult | undefined {
+  const path = normalizeLocationPath(rec) ?? fallbackPath
+  const unifiedRaw = firstStringField(rec, ['unified', 'diff', 'patch'])
+  const beforeRaw = firstStringField(rec, [
+    'before',
+    'oldText',
+    'old_text',
+    'old_string',
+    'oldString',
+    'old_str',
+    'TargetContent',
+    'Target',
+  ])
+  const afterRaw = firstStringField(rec, [
+    'after',
+    'newText',
+    'new_text',
+    'new_string',
+    'newString',
+    'new_str',
+    'ReplacementContent',
+    'Replacement',
+  ])
+  const explicitAdded = finiteNumber(rec.added)
+  const explicitRemoved = finiteNumber(rec.removed)
+  const recOldStart = positiveLineNumber(
+    rec.oldStartLine ?? rec.old_start_line ?? rec.StartLine ?? rec.startLine ?? rec.start_line ?? rec.line,
+  )
+  const recNewStart = positiveLineNumber(
+    rec.newStartLine ?? rec.new_start_line ?? rec.StartLine ?? rec.startLine ?? rec.start_line ?? rec.line,
+  )
+
+  if (unifiedRaw !== undefined && unifiedRaw.trim().length > 0) {
+    const counts =
+      explicitAdded !== undefined && explicitRemoved !== undefined
+        ? { added: explicitAdded, removed: explicitRemoved }
+        : countUnifiedDiffLines(unifiedRaw)
+    const resolvedPath = path ?? extractPatchFilePaths(unifiedRaw)[0]
+    const hunkLines = extractUnifiedStartLines(unifiedRaw)
+    const oldStartLine = recOldStart ?? hunkLines.oldStartLine
+    const newStartLine = recNewStart ?? hunkLines.newStartLine
+    return {
+      preview: {
+        ...(resolvedPath ? { path: resolvedPath } : {}),
+        unified: truncateBoundedText(unifiedRaw, maxChars),
+        added: explicitAdded ?? counts.added,
+        removed: explicitRemoved ?? counts.removed,
+      },
+      ...(oldStartLine !== undefined ? { oldStartLine } : {}),
+      ...(newStartLine !== undefined ? { newStartLine } : {}),
+      truncated: unifiedRaw.length > maxChars,
+    }
+  }
+
+  if (beforeRaw !== undefined || afterRaw !== undefined) {
+    const counts =
+      explicitAdded !== undefined && explicitRemoved !== undefined
+        ? { added: explicitAdded, removed: explicitRemoved }
+        : countBeforeAfterDiffLines(beforeRaw ?? '', afterRaw ?? '')
+    const bounded = boundBeforeAfterPreview(beforeRaw, afterRaw, maxChars)
+    return {
+      preview: {
+        ...(path ? { path } : {}),
+        ...(bounded.before !== undefined ? { before: bounded.before } : {}),
+        ...(bounded.after !== undefined ? { after: bounded.after } : {}),
+        added: explicitAdded ?? counts.added,
+        removed: explicitRemoved ?? counts.removed,
+      },
+      ...(recOldStart !== undefined ? { oldStartLine: recOldStart } : {}),
+      ...(recNewStart !== undefined ? { newStartLine: recNewStart } : {}),
+      truncated: bounded.truncated,
+    }
+  }
+
+  return undefined
+}
+
+function extractToolDiffResult(options: {
+  readonly explicitDiff?: unknown
+  readonly content?: unknown
+  readonly rawInput?: unknown
+  readonly structuredInput?: Record<string, unknown>
+  readonly name?: string
+  readonly toolKind: MetisToolKind
+  readonly fallbackPath?: string
+  readonly maxChars?: number
+}): ExtractedToolDiffResult | undefined {
+  const {
+    explicitDiff,
+    content,
+    rawInput,
+    structuredInput,
+    name,
+    toolKind,
+    fallbackPath,
+    maxChars = MAX_TOOL_DIFF_CHARS,
+  } = options
+
+  // 1. Explicit diff object or unified diff string on event/tool/meta
+  if (typeof explicitDiff === 'string' && explicitDiff.trim().length > 0) {
+    const counts = countUnifiedDiffLines(explicitDiff)
+    const path = fallbackPath ?? extractPatchFilePaths(explicitDiff)[0]
+    const hunkLines = extractUnifiedStartLines(explicitDiff)
+    return {
+      preview: {
+        ...(path ? { path } : {}),
+        unified: truncateBoundedText(explicitDiff, maxChars),
+        added: counts.added,
+        removed: counts.removed,
+      },
+      ...hunkLines,
+      truncated: explicitDiff.length > maxChars,
+    }
+  }
+  if (isRecord(explicitDiff)) {
+    const built = buildDiffResultFromRecord(explicitDiff, fallbackPath, maxChars)
+    if (built) return built
+  }
+
+  // 2. ACP tool.content[] diff blocks
+  if (Array.isArray(content)) {
+    for (const item of content) {
+      if (!isRecord(item)) continue
+      const inner = item.type === 'content' && isRecord(item.content) ? item.content : item
+      if (inner.type === 'diff') {
+        const built = buildDiffResultFromRecord(inner, fallbackPath, maxChars)
+        if (built) return built
+      }
+    }
+  }
+
+  // 3. Edit / patch / write structured inputs (DSH & ACP)
+  const baseName = name ? stripToolNamespace(name).toLowerCase() : undefined
+  const isPatchTool = baseName !== undefined && PATCH_LIKE_TOOL_NAMES.has(baseName)
+  const isWriteTool = baseName !== undefined && WRITE_LIKE_TOOL_NAMES.has(baseName)
+  const isEditLike = toolKind === 'edit' || isPatchTool || isWriteTool
+
+  if (!isEditLike) return undefined
+
+  if (
+    !structuredInput &&
+    typeof rawInput === 'string' &&
+    (isPatchTool || rawInput.includes('*** Begin Patch') || rawInput.includes('@@ '))
+  ) {
+    const trimmed = rawInput.trim()
+    if (trimmed.length > 0) {
+      const counts = countUnifiedDiffLines(rawInput)
+      const path = fallbackPath ?? extractPatchFilePaths(rawInput)[0]
+      const hunkLines = extractUnifiedStartLines(rawInput)
+      return {
+        preview: {
+          ...(path ? { path } : {}),
+          unified: truncateBoundedText(rawInput, maxChars),
+          added: counts.added,
+          removed: counts.removed,
+        },
+        ...hunkLines,
+        truncated: rawInput.length > maxChars,
+      }
+    }
+  }
+
+  if (!structuredInput) return undefined
+
+  const inputPath = normalizeLocationPath(structuredInput) ?? fallbackPath
+
+  // 3a. Unified / apply_patch text field inside input object
+  const patchField =
+    firstStringField(structuredInput, ['unified', 'diff', 'patch']) ??
+    (isPatchTool ? firstStringField(structuredInput, ['input']) : undefined)
+  if (patchField !== undefined && patchField.trim().length > 0) {
+    const counts = countUnifiedDiffLines(patchField)
+    const path = inputPath ?? extractPatchFilePaths(patchField)[0]
+    const hunkLines = extractUnifiedStartLines(patchField)
+    return {
+      preview: {
+        ...(path ? { path } : {}),
+        unified: truncateBoundedText(patchField, maxChars),
+        added: counts.added,
+        removed: counts.removed,
+      },
+      ...hunkLines,
+      truncated: patchField.length > maxChars,
+    }
+  }
+
+  // 3b. Direct before/after replacement fields (edit, str_replace_editor, replace_file_content)
+  const directEdit = buildDiffResultFromRecord(structuredInput, inputPath, maxChars)
+  if (directEdit) return directEdit
+
+  // 3c. Multi-chunk edits arrays (Edits, edits, ReplacementChunks)
+  const rawChunks =
+    Array.isArray(structuredInput.Edits)
+      ? structuredInput.Edits
+      : Array.isArray(structuredInput.edits)
+        ? structuredInput.edits
+        : Array.isArray(structuredInput.ReplacementChunks)
+          ? structuredInput.ReplacementChunks
+          : undefined
+  if (rawChunks && rawChunks.length > 0) {
+    const beforeParts: string[] = []
+    const afterParts: string[] = []
+    let totalAdded = 0
+    let totalRemoved = 0
+    let foundChunk = false
+    let firstStartLine: number | undefined
+    for (const chunk of rawChunks) {
+      if (!isRecord(chunk)) continue
+      const b = firstStringField(chunk, [
+        'Target',
+        'TargetContent',
+        'old_string',
+        'oldString',
+        'old_str',
+        'oldText',
+        'before',
+      ])
+      const a = firstStringField(chunk, [
+        'Replacement',
+        'ReplacementContent',
+        'new_string',
+        'newString',
+        'new_str',
+        'newText',
+        'after',
+      ])
+      if (b === undefined && a === undefined) continue
+      foundChunk = true
+      if (firstStartLine === undefined) {
+        firstStartLine = positiveLineNumber(
+          chunk.StartLine ?? chunk.startLine ?? chunk.start_line ?? chunk.line,
+        )
+      }
+      const counts = countBeforeAfterDiffLines(b ?? '', a ?? '')
+      totalAdded += counts.added
+      totalRemoved += counts.removed
+      if (b !== undefined) beforeParts.push(b)
+      if (a !== undefined) afterParts.push(a)
+    }
+    if (foundChunk) {
+      const combinedBefore = beforeParts.length > 0 ? beforeParts.join('\n') : undefined
+      const combinedAfter = afterParts.length > 0 ? afterParts.join('\n') : undefined
+      const bounded = boundBeforeAfterPreview(combinedBefore, combinedAfter, maxChars)
+      return {
+        preview: {
+          ...(inputPath ? { path: inputPath } : {}),
+          ...(bounded.before !== undefined ? { before: bounded.before } : {}),
+          ...(bounded.after !== undefined ? { after: bounded.after } : {}),
+          added: totalAdded,
+          removed: totalRemoved,
+        },
+        ...(firstStartLine !== undefined
+          ? { oldStartLine: firstStartLine, newStartLine: firstStartLine }
+          : {}),
+        truncated: bounded.truncated,
+      }
+    }
+  }
+
+  // 3d. Whole-file write / create inputs
+  const isCreateMode =
+    isWriteTool ||
+    optStr(structuredInput.command)?.toLowerCase() === 'create'
+  if (isCreateMode) {
+    const contentText = firstStringField(structuredInput, [
+      'content',
+      'Content',
+      'CodeContent',
+      'file_text',
+      'text',
+    ])
+    if (contentText !== undefined) {
+      const added = splitTextLines(contentText).length
+      return {
+        preview: {
+          ...(inputPath ? { path: inputPath } : {}),
+          after: truncateBoundedText(contentText, maxChars),
+          added,
+          removed: 0,
+        },
+        oldStartLine: 1,
+        newStartLine: 1,
+        truncated: contentText.length > maxChars,
+      }
+    }
+  }
+
+  return undefined
+}
+
+function extractToolDiffPreview(options: {
+  readonly explicitDiff?: unknown
+  readonly content?: unknown
+  readonly rawInput?: unknown
+  readonly structuredInput?: Record<string, unknown>
+  readonly name?: string
+  readonly toolKind: MetisToolKind
+  readonly fallbackPath?: string
+}): MetisToolDiffPreview | undefined {
+  return extractToolDiffResult(options)?.preview
+}
+
+function extractCommandString(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed.length > 0 ? truncateBoundedText(trimmed, MAX_TOOL_COMMAND_CHARS) : undefined
+  }
+  if (Array.isArray(value)) {
+    const parts = value.filter((item): item is string => typeof item === 'string' && item.length > 0)
+    if (parts.length > 0) {
+      return truncateBoundedText(parts.join(' ').trim(), MAX_TOOL_COMMAND_CHARS)
+    }
+  }
+  return undefined
+}
+
+function extractToolCommand(options: {
+  readonly explicitCommand?: unknown
+  readonly structuredInput?: Record<string, unknown>
+  readonly toolKind: MetisToolKind
+}): string | undefined {
+  const direct = extractCommandString(options.explicitCommand)
+  if (direct) return direct
+  if (options.toolKind !== 'execute' || !options.structuredInput) return undefined
+  return (
+    extractCommandString(options.structuredInput.command) ??
+    extractCommandString(options.structuredInput.cmd) ??
+    extractCommandString(options.structuredInput.CommandLine) ??
+    extractCommandString(options.structuredInput.command_line) ??
+    extractCommandString(options.structuredInput.script) ??
+    extractCommandString(options.structuredInput.code)
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Full Output Extraction & Structured Tool View Payload Builders
+// ---------------------------------------------------------------------------
+
+const FILE_EXT_LANGUAGE_MAP: Readonly<Record<string, string>> = {
+  ts: 'typescript',
+  mts: 'typescript',
+  cts: 'typescript',
+  tsx: 'tsx',
+  js: 'javascript',
+  mjs: 'javascript',
+  cjs: 'javascript',
+  jsx: 'jsx',
+  json: 'json',
+  jsonc: 'json',
+  py: 'python',
+  rs: 'rust',
+  go: 'go',
+  md: 'markdown',
+  mdx: 'markdown',
+  css: 'css',
+  scss: 'scss',
+  less: 'less',
+  html: 'html',
+  htm: 'html',
+  xml: 'xml',
+  svg: 'xml',
+  yml: 'yaml',
+  yaml: 'yaml',
+  toml: 'toml',
+  sh: 'bash',
+  bash: 'bash',
+  zsh: 'bash',
+  fish: 'fish',
+  ps1: 'powershell',
+  sql: 'sql',
+  c: 'c',
+  h: 'c',
+  cpp: 'cpp',
+  cc: 'cpp',
+  cxx: 'cpp',
+  hpp: 'cpp',
+  java: 'java',
+  kt: 'kotlin',
+  kts: 'kotlin',
+  swift: 'swift',
+  rb: 'ruby',
+  php: 'php',
+  cs: 'csharp',
+  vue: 'vue',
+  svelte: 'svelte',
+  graphql: 'graphql',
+  gql: 'graphql',
+  proto: 'protobuf',
+  ini: 'ini',
+  env: 'dotenv',
+}
+
+function inferLanguageFromPath(path: string): string | undefined {
+  const trimmed = path.trim()
+  if (!trimmed) return undefined
+  const base = trimmed.split(/[\\/]/).pop() ?? trimmed
+  const lowerBase = base.toLowerCase()
+  if (lowerBase === 'dockerfile' || lowerBase.startsWith('dockerfile.')) return 'dockerfile'
+  if (lowerBase === 'makefile' || lowerBase === 'gnumakefile') return 'makefile'
+  const dotIdx = lowerBase.lastIndexOf('.')
+  if (dotIdx <= 0 || dotIdx === lowerBase.length - 1) return undefined
+  const ext = lowerBase.slice(dotIdx + 1)
+  return FILE_EXT_LANGUAGE_MAP[ext]
+}
+
+function stripNulBytes(text: string): string {
+  return text.includes('\u0000') ? text.replace(/\u0000/g, '') : text
+}
+
+function boundHeadWithFlag(
+  text: string,
+  maxChars: number,
+): { readonly text: string; readonly truncated: boolean } {
+  const cleaned = stripNulBytes(text)
+  if (cleaned.length <= maxChars) return { text: cleaned, truncated: false }
+  return { text: cleaned.slice(0, maxChars), truncated: true }
+}
+
+function boundTailWithFlag(
+  text: string,
+  maxChars: number,
+): { readonly text: string; readonly truncated: boolean } {
+  const cleaned = stripNulBytes(text)
+  if (cleaned.length <= maxChars) return { text: cleaned, truncated: false }
+  return { text: cleaned.slice(cleaned.length - maxChars), truncated: true }
+}
+
+/**
+ * Extract full un-truncated output text (preserving ANSI SGR sequences and indentation)
+ * from raw ACP/DSH tool output fields prior to 500-char preview truncation.
+ */
+function extractFullOutputText(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value === 'string') {
+    const cleaned = stripNulBytes(value)
+    return cleaned.length > 0 ? cleaned : undefined
+  }
+  if (Array.isArray(value)) {
+    const parts: string[] = []
+    for (const item of value) {
+      if (typeof item === 'string') {
+        if (item.length > 0) parts.push(item)
+      } else if (isRecord(item)) {
+        if (item.type === 'session' || item.type === 'terminal') continue
+        if (typeof item.text === 'string' && item.text.length > 0) {
+          parts.push(item.text)
+        } else if (isRecord(item.content) && typeof item.content.text === 'string' && item.content.text.length > 0) {
+          parts.push(item.content.text)
+        }
+      }
+    }
+    if (parts.length > 0) {
+      return stripNulBytes(parts.join('\n'))
+    }
+    return undefined
+  }
+  if (isRecord(value)) {
+    if (typeof value.combined === 'string' && value.combined.length > 0) {
+      return stripNulBytes(value.combined)
+    }
+    if (typeof value.stdout === 'string' || typeof value.stderr === 'string') {
+      const stdout = typeof value.stdout === 'string' ? value.stdout : ''
+      const stderr = typeof value.stderr === 'string' ? value.stderr : ''
+      const joined =
+        stdout.length > 0 && stderr.length > 0
+          ? `${stdout}${stdout.endsWith('\n') ? '' : '\n'}${stderr}`
+          : stdout || stderr
+      if (joined.length > 0) return stripNulBytes(joined)
+    }
+    const direct = firstStringField(value, ['text', 'content', 'output', 'markdown', 'body', 'result'])
+    if (direct !== undefined && direct.length > 0) {
+      return stripNulBytes(direct)
+    }
+    try {
+      const serialized = JSON.stringify(value)
+      if (serialized && serialized !== '{}') return stripNulBytes(serialized)
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+function extractOutputTail(options: {
+  readonly explicitOutputTail?: unknown
+  readonly fullOutputText?: string
+  readonly streaming?: boolean
+}): string | undefined {
+  if (typeof options.explicitOutputTail === 'string' && options.explicitOutputTail.length > 0) {
+    return boundTailWithFlag(options.explicitOutputTail, MAX_OUTPUT_TAIL_CHARS).text
+  }
+  const full = options.fullOutputText
+  if (full === undefined || full.length === 0) return undefined
+  if (full.length <= MAX_PREVIEW_CHARS && options.streaming !== true) {
+    return undefined
+  }
+  return boundTailWithFlag(full, MAX_OUTPUT_TAIL_CHARS).text
+}
+
+const READ_HEADER_LINE_RE = /^Showing lines (\d+)-(\d+) of (\d+)\s*$/i
+const NUMBERED_LINE_RE = /^\s*(\d+)(?:→|: |\t|\| |:$)(.*)$/
+
+function parseReadFileContent(rawText: string): {
+  readonly content: string
+  readonly startLine?: number
+  readonly endLine?: number
+  readonly totalLines?: number
+} {
+  let working = rawText
+  let headerStart: number | undefined
+  let headerEnd: number | undefined
+  let totalLines: number | undefined
+
+  const firstNewline = working.indexOf('\n')
+  const firstLine = firstNewline >= 0 ? working.slice(0, firstNewline).replace(/\r$/, '') : working
+  const headerMatch = READ_HEADER_LINE_RE.exec(firstLine)
+  if (headerMatch) {
+    headerStart = Number.parseInt(headerMatch[1]!, 10)
+    headerEnd = Number.parseInt(headerMatch[2]!, 10)
+    totalLines = Number.parseInt(headerMatch[3]!, 10)
+    working = firstNewline >= 0 ? working.slice(firstNewline + 1) : ''
+  }
+
+  const lines = working.split(/\r?\n/)
+  const hasTrailingEmpty = lines.length > 1 && lines[lines.length - 1] === ''
+  const inspectLines = hasTrailingEmpty ? lines.slice(0, -1) : lines
+
+  let matchedCount = 0
+  let nonEmptyCount = 0
+  let firstNum: number | undefined
+  let prevNum: number | undefined
+  let monotonicCount = 0
+  const stripped: string[] = []
+
+  for (const line of inspectLines) {
+    if (line.length === 0) {
+      stripped.push('')
+      continue
+    }
+    nonEmptyCount += 1
+    const match = NUMBERED_LINE_RE.exec(line)
+    if (match) {
+      const n = Number.parseInt(match[1]!, 10)
+      if (Number.isFinite(n) && n >= 1) {
+        matchedCount += 1
+        if (firstNum === undefined) firstNum = n
+        if (prevNum !== undefined && n === prevNum + 1) {
+          monotonicCount += 1
+        }
+        prevNum = n
+        stripped.push(match[2] ?? '')
+        continue
+      }
+    }
+    stripped.push(line)
+  }
+
+  const isNumbered =
+    nonEmptyCount > 0 &&
+    ((nonEmptyCount === 1 && matchedCount === 1 && /^\s*\d+(?:→|: |\t)/.test(inspectLines[0] ?? '')) ||
+      (matchedCount >= 2 &&
+        matchedCount / nonEmptyCount >= 0.8 &&
+        monotonicCount >= matchedCount - 2))
+
+  if (isNumbered) {
+    return {
+      content: stripped.join('\n'),
+      ...(headerStart !== undefined ? { startLine: headerStart } : firstNum !== undefined ? { startLine: firstNum } : {}),
+      ...(headerEnd !== undefined ? { endLine: headerEnd } : prevNum !== undefined ? { endLine: prevNum } : {}),
+      ...(totalLines !== undefined ? { totalLines } : {}),
+    }
+  }
+
+  return {
+    content: working,
+    ...(headerStart !== undefined ? { startLine: headerStart } : {}),
+    ...(headerEnd !== undefined ? { endLine: headerEnd } : {}),
+    ...(totalLines !== undefined ? { totalLines } : {}),
+  }
+}
+
+const GREP_LINE_RE = /^((?:[A-Za-z]:[\\/])?[^:\r\n]+):(\d+)(?::\d+)?:\s?(.*)$/
+const HEADING_LINE_NUM_RE = /^(\d+)[:-](.*)$/
+const FILE_PATH_LIKE_RE = /^(?:[A-Za-z]:[\\/]|[./~]|[^\s:]+[\\/][^\s:]+|[^\s:]+\.[A-Za-z0-9]{1,12})$/
+
+function parseSearchViewResults(
+  rawOutput: unknown,
+  fullOutputText: string | undefined,
+): {
+  readonly groups: readonly {
+    readonly path: string
+    readonly matches: readonly { readonly line?: number; readonly text: string }[]
+  }[]
+  readonly totalMatches: number
+  readonly totalFiles: number
+  readonly truncated: boolean
+} {
+  const byFile = new Map<string, Array<{ readonly line?: number; readonly text: string }>>()
+  let totalMatches = 0
+
+  const addFileOnly = (path: string): void => {
+    const cleaned = path.trim()
+    if (!cleaned) return
+    if (!byFile.has(cleaned)) {
+      byFile.set(cleaned, [])
+    }
+  }
+
+  const addMatch = (path: string, line: number | undefined, text: string): void => {
+    const cleaned = path.trim()
+    if (!cleaned) return
+    let list = byFile.get(cleaned)
+    if (!list) {
+      list = []
+      byFile.set(cleaned, list)
+    }
+    list.push({
+      ...(line !== undefined && line >= 1 ? { line } : {}),
+      text,
+    })
+    totalMatches += 1
+  }
+
+  const ingestStructured = (source: unknown): boolean => {
+    let items: unknown[] | undefined
+    if (Array.isArray(source)) {
+      items = source
+    } else if (isRecord(source)) {
+      for (const key of ['matches', 'results', 'hits', 'items', 'entries', 'files'] as const) {
+        if (Array.isArray(source[key])) {
+          items = source[key] as unknown[]
+          break
+        }
+      }
+    }
+    if (!items || items.length === 0) return false
+    let parsedAny = false
+    for (const item of items) {
+      if (typeof item === 'string') {
+        const trimmed = item.trim()
+        if (trimmed.length === 0) continue
+        const m = GREP_LINE_RE.exec(trimmed)
+        if (m) {
+          addMatch(m[1]!, Number.parseInt(m[2]!, 10), m[3] ?? '')
+        } else {
+          addFileOnly(trimmed)
+        }
+        parsedAny = true
+      } else if (isRecord(item)) {
+        const path =
+          normalizeLocationPath(item) ??
+          optStr(item.file) ??
+          optStr(item.filename)
+        if (!path) continue
+        if (Array.isArray(item.matches)) {
+          addFileOnly(path)
+          for (const sub of item.matches) {
+            if (isRecord(sub)) {
+              const line = positiveLineNumber(sub.line ?? sub.lineNumber ?? sub.line_number)
+              const text = firstStringField(sub, ['text', 'content', 'match', 'lineText', 'snippet']) ?? ''
+              addMatch(path, line, text)
+            } else if (typeof sub === 'string') {
+              addMatch(path, undefined, sub)
+            }
+          }
+          parsedAny = true
+          continue
+        }
+        const line = positiveLineNumber(item.line ?? item.lineNumber ?? item.line_number)
+        const text = firstStringField(item, ['text', 'content', 'match', 'lineText', 'snippet'])
+        if (text !== undefined) {
+          addMatch(path, line, text)
+        } else {
+          addFileOnly(path)
+        }
+        parsedAny = true
+      }
+    }
+    return parsedAny
+  }
+
+  let parsedStructured = false
+  if (rawOutput !== undefined && typeof rawOutput !== 'string') {
+    parsedStructured = ingestStructured(rawOutput)
+  }
+
+  if (!parsedStructured && fullOutputText) {
+    const trimmed = fullOutputText.trim()
+    if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        parsedStructured = ingestStructured(parsed)
+      } catch {
+        // Fall through to line-based parsing.
+      }
+    }
+  }
+
+  if (!parsedStructured && fullOutputText) {
+    const lines = fullOutputText.split(/\r?\n/)
+    // Pass 1: path:line:text grep/ripgrep lines
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd()
+      if (!line || line === '--') continue
+      const match = GREP_LINE_RE.exec(line)
+      if (match) {
+        const filePath = match[1]!.trim()
+        if (filePath.length > 0 && !filePath.startsWith('http://') && !filePath.startsWith('https://')) {
+          addMatch(filePath, Number.parseInt(match[2]!, 10), match[3] ?? '')
+        }
+      }
+    }
+
+    // Pass 2: ripgrep --heading mode (path line followed by lineNum:text)
+    if (byFile.size === 0) {
+      let currentFile: string | undefined
+      for (const rawLine of lines) {
+        const line = rawLine.trimEnd()
+        if (!line || line === '--') {
+          currentFile = undefined
+          continue
+        }
+        const numMatch = currentFile ? HEADING_LINE_NUM_RE.exec(line) : null
+        if (numMatch && currentFile) {
+          addMatch(currentFile, Number.parseInt(numMatch[1]!, 10), numMatch[2] ?? '')
+        } else if (FILE_PATH_LIKE_RE.test(line.trim())) {
+          currentFile = line.trim()
+        } else {
+          currentFile = undefined
+        }
+      }
+    }
+
+    // Pass 3: glob / find_files path-per-line list
+    if (byFile.size === 0) {
+      const pathCandidates: string[] = []
+      for (const rawLine of lines) {
+        const line = rawLine.trim()
+        if (!line) continue
+        if (/^(?:found|total|showing|matched)\s+\d+/i.test(line)) continue
+        if (FILE_PATH_LIKE_RE.test(line)) {
+          pathCandidates.push(line)
+        }
+      }
+      for (const p of pathCandidates) {
+        addFileOnly(p)
+      }
+    }
+  }
+
+  const totalFiles = byFile.size
+  const groups: Array<{
+    readonly path: string
+    readonly matches: readonly { readonly line?: number; readonly text: string }[]
+  }> = []
+  let emittedMatches = 0
+  let truncated = false
+
+  for (const [path, fileMatches] of byFile.entries()) {
+    if (groups.length >= MAX_TOOL_VIEW_SEARCH_GROUPS) {
+      truncated = true
+      break
+    }
+    const kept: Array<{ readonly line?: number; readonly text: string }> = []
+    for (const m of fileMatches) {
+      if (emittedMatches >= MAX_TOOL_VIEW_SEARCH_MATCHES) {
+        truncated = true
+        break
+      }
+      kept.push(m)
+      emittedMatches += 1
+    }
+    groups.push({ path, matches: kept })
+  }
+
+  return {
+    groups,
+    totalMatches,
+    totalFiles,
+    truncated,
+  }
+}
+
+function normalizeTodoItemStatus(
+  rawStatus: unknown,
+  completedFlag?: unknown,
+): 'pending' | 'in_progress' | 'completed' | 'cancelled' {
+  if (typeof rawStatus === 'string') {
+    switch (rawStatus.trim().toLowerCase()) {
+      case 'in_progress':
+      case 'in-progress':
+      case 'inprogress':
+      case 'running':
+      case 'active':
+      case 'doing':
+      case 'working':
+        return 'in_progress'
+      case 'completed':
+      case 'done':
+      case 'finished':
+      case 'complete':
+      case 'checked':
+        return 'completed'
+      case 'cancelled':
+      case 'canceled':
+      case 'skipped':
+      case 'aborted':
+      case 'dropped':
+      case 'failed':
+        return 'cancelled'
+      case 'pending':
+      default:
+        return 'pending'
+    }
+  }
+  if (completedFlag === true) return 'completed'
+  return 'pending'
+}
+
+function extractTodoItemsFromSource(
+  source: unknown,
+): Array<{
+  readonly id?: string
+  readonly content: string
+  readonly status: 'pending' | 'in_progress' | 'completed' | 'cancelled'
+  readonly priority?: string
+}> | undefined {
+  let obj: unknown = source
+  if (typeof source === 'string') {
+    const trimmed = source.trim()
+    if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+      try {
+        obj = JSON.parse(trimmed) as unknown
+      } catch {
+        return undefined
+      }
+    } else {
+      return undefined
+    }
+  }
+
+  let rawList: unknown[] | undefined
+  if (Array.isArray(obj)) {
+    rawList = obj
+  } else if (isRecord(obj)) {
+    for (const key of ['todos', 'items', 'steps', 'tasks', 'entries', 'checklist', 'plan'] as const) {
+      if (Array.isArray(obj[key])) {
+        rawList = obj[key] as unknown[]
+        break
+      }
+    }
+    if (!rawList) {
+      const singleContent =
+        optStr(obj.content) ?? optStr(obj.subject) ?? optStr(obj.title) ?? optStr(obj.text)
+      if (singleContent) {
+        const id = optStr(obj.id) ?? optStr(obj.taskId) ?? optStr(obj.task_id)
+        const priority = optStr(obj.priority)
+        return [
+          {
+            ...(id ? { id } : {}),
+            content: singleContent,
+            status: normalizeTodoItemStatus(obj.status, obj.completed ?? obj.done),
+            ...(priority ? { priority } : {}),
+          },
+        ]
+      }
+    }
+  }
+
+  if (!rawList) return undefined
+  const out: Array<{
+    readonly id?: string
+    readonly content: string
+    readonly status: 'pending' | 'in_progress' | 'completed' | 'cancelled'
+    readonly priority?: string
+  }> = []
+  for (const item of rawList) {
+    if (out.length >= 100) break
+    if (typeof item === 'string') {
+      const text = item.trim()
+      if (text) out.push({ content: text, status: 'pending' })
+      continue
+    }
+    if (!isRecord(item)) continue
+    const content =
+      optStr(item.content) ??
+      optStr(item.title) ??
+      optStr(item.subject) ??
+      optStr(item.text) ??
+      optStr(item.task) ??
+      optStr(item.description)
+    if (!content) continue
+    const id = optStr(item.id) ?? optStr(item.taskId) ?? optStr(item.task_id)
+    const priority = optStr(item.priority)
+    out.push({
+      ...(id ? { id } : {}),
+      content,
+      status: normalizeTodoItemStatus(item.status, item.completed ?? item.done),
+      ...(priority ? { priority } : {}),
+    })
+  }
+  return out
+}
+
+function formatAnswerValue(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value)
+  }
+  if (Array.isArray(value)) {
+    const parts = value
+      .map((item) => formatAnswerValue(item))
+      .filter((item): item is string => item !== undefined)
+    return parts.length > 0 ? parts.join(', ') : undefined
+  }
+  if (isRecord(value)) {
+    return (
+      formatAnswerValue(value.answer) ??
+      formatAnswerValue(value.value) ??
+      formatAnswerValue(value.label) ??
+      formatAnswerValue(value.selected)
+    )
+  }
+  return undefined
+}
+
+function parseAskUserQuestions(
+  structuredInput: Record<string, unknown> | undefined,
+  rawOutput: unknown,
+  fullOutputText: string | undefined,
+): Array<{
+  readonly question: string
+  readonly options?: readonly string[]
+  readonly answer?: string
+}> {
+  const rawQuestions: Array<{ readonly question: string; readonly options?: readonly string[] }> = []
+
+  const extractOptions = (rawOpts: unknown): string[] | undefined => {
+    if (!Array.isArray(rawOpts)) return undefined
+    const opts: string[] = []
+    for (const opt of rawOpts) {
+      if (typeof opt === 'string') {
+        const s = opt.trim()
+        if (s) opts.push(s)
+      } else if (isRecord(opt)) {
+        const label =
+          optStr(opt.label) ?? optStr(opt.name) ?? optStr(opt.value) ?? optStr(opt.text)
+        if (label) opts.push(label)
+      }
+    }
+    return opts.length > 0 ? opts : undefined
+  }
+
+  if (structuredInput) {
+    if (Array.isArray(structuredInput.questions)) {
+      for (const item of structuredInput.questions) {
+        if (typeof item === 'string') {
+          const q = item.trim()
+          if (q) rawQuestions.push({ question: q })
+        } else if (isRecord(item)) {
+          const q =
+            optStr(item.question) ??
+            optStr(item.prompt) ??
+            optStr(item.text) ??
+            optStr(item.message) ??
+            optStr(item.header)
+          if (!q) continue
+          const options = extractOptions(item.options ?? item.choices)
+          rawQuestions.push({
+            question: q,
+            ...(options ? { options } : {}),
+          })
+        }
+      }
+    } else {
+      const singleQ =
+        optStr(structuredInput.question) ??
+        optStr(structuredInput.prompt) ??
+        optStr(structuredInput.message) ??
+        optStr(structuredInput.text)
+      if (singleQ) {
+        const options = extractOptions(structuredInput.options ?? structuredInput.choices)
+        rawQuestions.push({
+          question: singleQ,
+          ...(options ? { options } : {}),
+        })
+      }
+    }
+  }
+
+  if (rawQuestions.length === 0) return []
+
+  // Parse answers from rawOutput / fullOutputText
+  let parsedOut: unknown = rawOutput
+  if (parsedOut === undefined && fullOutputText) {
+    const trimmed = fullOutputText.trim()
+    if (
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    ) {
+      try {
+        parsedOut = JSON.parse(trimmed) as unknown
+      } catch {
+        parsedOut = trimmed
+      }
+    } else {
+      parsedOut = trimmed
+    }
+  } else if (typeof parsedOut === 'string') {
+    const trimmed = parsedOut.trim()
+    if (
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    ) {
+      try {
+        parsedOut = JSON.parse(trimmed) as unknown
+      } catch {
+        // Keep string answer.
+      }
+    }
+  }
+
+  const answerMap = new Map<string, string>()
+  const indexedAnswers: Array<string | undefined> = []
+  let singleAnswer: string | undefined
+
+  const ingestAnswerContainer = (container: unknown): void => {
+    if (Array.isArray(container)) {
+      container.forEach((item, idx) => {
+        if (isRecord(item) && typeof item.question === 'string') {
+          const ans = formatAnswerValue(item.answer ?? item.answers ?? item.value ?? item.response)
+          if (ans) answerMap.set(item.question.trim(), ans)
+        } else {
+          const ans = formatAnswerValue(item)
+          if (ans) indexedAnswers[idx] = ans
+        }
+      })
+    } else if (isRecord(container)) {
+      if (container.answers !== undefined) {
+        ingestAnswerContainer(container.answers)
+        return
+      }
+      if (container.responses !== undefined) {
+        ingestAnswerContainer(container.responses)
+        return
+      }
+      if (container.answer !== undefined) {
+        singleAnswer = formatAnswerValue(container.answer)
+        return
+      }
+      for (const [key, val] of Object.entries(container)) {
+        const ans = formatAnswerValue(val)
+        if (!ans) continue
+        answerMap.set(key.trim(), ans)
+        const idx = Number.parseInt(key, 10)
+        if (Number.isFinite(idx) && String(idx) === key.trim() && idx >= 0) {
+          indexedAnswers[idx] = ans
+        }
+      }
+    } else {
+      singleAnswer = formatAnswerValue(container)
+    }
+  }
+
+  if (parsedOut !== undefined) {
+    ingestAnswerContainer(parsedOut)
+  }
+
+  return rawQuestions.map((q, idx) => {
+    const answer =
+      answerMap.get(q.question) ??
+      indexedAnswers[idx] ??
+      (rawQuestions.length === 1 ? singleAnswer : undefined)
+    return {
+      question: q.question,
+      ...(q.options ? { options: q.options } : {}),
+      ...(answer ? { answer } : {}),
+    }
+  })
+}
+
+function sanitizeSafeHttpUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
+    if (!parsed.hostname) return undefined
+    return parsed.href
+  } catch {
+    return undefined
+  }
+}
+
+const MARKDOWN_LINK_RE = /\[([^\]\r\n]+)\]\((https?:\/\/[^\s)]+)\)/g
+
+function parseWebSearchResults(
+  rawOutput: unknown,
+  fullOutputText: string | undefined,
+): Array<{
+  readonly title: string
+  readonly url: string
+  readonly domain?: string
+  readonly snippet?: string
+}> {
+  const results: Array<{
+    readonly title: string
+    readonly url: string
+    readonly domain?: string
+    readonly snippet?: string
+  }> = []
+  const seenUrls = new Set<string>()
+
+  const pushResult = (
+    rawUrl: unknown,
+    rawTitle?: unknown,
+    rawDomain?: unknown,
+    rawSnippet?: unknown,
+  ): void => {
+    if (results.length >= 30) return
+    const url = sanitizeSafeHttpUrl(rawUrl)
+    if (!url || seenUrls.has(url)) return
+    seenUrls.add(url)
+    const title = optStr(rawTitle) ?? url
+    let domain = optStr(rawDomain)
+    if (!domain) {
+      try {
+        domain = new URL(url).hostname
+      } catch {
+        domain = undefined
+      }
+    }
+    const snippet = optStr(rawSnippet)
+    results.push({
+      title,
+      url,
+      ...(domain ? { domain } : {}),
+      ...(snippet ? { snippet } : {}),
+    })
+  }
+
+  const ingestStructured = (source: unknown): void => {
+    let list: unknown[] | undefined
+    if (Array.isArray(source)) {
+      list = source
+    } else if (isRecord(source)) {
+      for (const key of ['results', 'items', 'organic', 'links', 'hits', 'sources'] as const) {
+        if (Array.isArray(source[key])) {
+          list = source[key] as unknown[]
+          break
+        }
+      }
+    }
+    if (!list) return
+    for (const item of list) {
+      if (!isRecord(item)) continue
+      pushResult(
+        item.url ?? item.href ?? item.link,
+        item.title ?? item.name,
+        item.domain ?? item.host ?? item.source,
+        item.snippet ?? item.description ?? item.summary ?? item.content,
+      )
+    }
+  }
+
+  if (rawOutput !== undefined && typeof rawOutput !== 'string') {
+    ingestStructured(rawOutput)
+  }
+
+  if (results.length === 0 && fullOutputText) {
+    const trimmed = fullOutputText.trim()
+    if (
+      (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
+      (trimmed.startsWith('{') && trimmed.endsWith('}'))
+    ) {
+      try {
+        ingestStructured(JSON.parse(trimmed) as unknown)
+      } catch {
+        // Fall through to markdown link parsing.
+      }
+    }
+  }
+
+  if (results.length === 0 && fullOutputText) {
+    const lines = fullOutputText.split(/\r?\n/)
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]!
+      MARKDOWN_LINK_RE.lastIndex = 0
+      let match: RegExpExecArray | null
+      while ((match = MARKDOWN_LINK_RE.exec(line)) !== null) {
+        const title = match[1]?.trim()
+        const url = match[2]?.trim()
+        // Optional trailing snippet on the same line (after ` - ` or `: `) or next indented line
+        const afterLink = line.slice(match.index + match[0].length).replace(/^\s*[-—:]\s*/, '').trim()
+        const nextLine = lines[i + 1]?.trim() ?? ''
+        const snippet =
+          afterLink.length > 0
+            ? afterLink
+            : nextLine.length > 0 && !nextLine.startsWith('-') && !nextLine.startsWith('[') && !nextLine.startsWith('#')
+              ? nextLine
+              : undefined
+        pushResult(url, title, undefined, snippet)
+      }
+    }
+  }
+
+  return results
+}
+
+function parseSkillFrontmatter(text: string): {
+  readonly name?: string
+  readonly description?: string
+} {
+  const trimmed = text.trimStart()
+  if (!trimmed.startsWith('---')) return {}
+  const match = /^---\r?\n([\s\S]{1,4096}?)\r?\n---/.exec(trimmed)
+  if (!match) return {}
+  const block = match[1]!
+  let name: string | undefined
+  let description: string | undefined
+  for (const line of block.split(/\r?\n/)) {
+    const kv = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line)
+    if (!kv) continue
+    const key = kv[1]!.toLowerCase()
+    const val = kv[2]!.trim().replace(/^["']|["']$/g, '').trim()
+    if (!val) continue
+    if (key === 'name' && !name) name = val
+    if (key === 'description' && !description) description = val
+  }
+  return {
+    ...(name ? { name } : {}),
+    ...(description ? { description } : {}),
+  }
+}
+
+function boundMcpArgs(
+  structuredInput: Record<string, unknown> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  if (!structuredInput) return undefined
+  const out: Record<string, unknown> = {}
+  let count = 0
+  for (const [key, val] of Object.entries(structuredInput)) {
+    if (count >= MAX_TOOL_VIEW_MCP_ARGS_KEYS) break
+    if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue
+    if (val === undefined) continue
+    out[key] = val
+    count += 1
+  }
+  return count > 0 ? out : undefined
+}
+
+export interface BuildMetisToolViewPayloadInput {
+  readonly name: string
+  readonly toolKind: MetisToolKind
+  readonly status: 'running' | 'done' | 'error'
+  readonly summary?: string
+  readonly rawInput?: unknown
+  readonly structuredInput?: Record<string, unknown>
+  readonly rawOutput?: unknown
+  readonly content?: unknown
+  readonly textContent?: string
+  readonly fullOutputText?: string
+  readonly explicitDiff?: unknown
+  readonly locations?: readonly MetisToolLocation[]
+  readonly command?: string
+  readonly cwd?: string
+  readonly exitCode?: number
+  readonly truncated?: boolean
+  readonly mcpServer?: string
+  readonly mcpTool?: string
+}
+
+/**
+ * Build a bounded canonical `MetisToolViewPayload` from full (pre-500-char-truncation)
+ * ACP or DSH tool call inputs and outputs.
+ */
+export function buildMetisToolViewPayload(
+  input: BuildMetisToolViewPayloadInput,
+): MetisToolViewPayload | undefined {
+  const {
+    name,
+    toolKind,
+    status,
+    summary,
+    rawInput,
+    structuredInput,
+    rawOutput,
+    content,
+    textContent,
+    explicitDiff,
+    locations = [],
+    command,
+    exitCode,
+    mcpServer,
+    mcpTool,
+  } = input
+
+  const fullOutputText =
+    input.fullOutputText ??
+    extractFullOutputText(textContent ?? rawOutput ?? content)
+
+  switch (toolKind) {
+    case 'read': {
+      const path =
+        locations[0]?.path ??
+        (structuredInput ? normalizeLocationPath(structuredInput) : undefined) ??
+        (structuredInput ? optStr(structuredInput.filename) ?? optStr(structuredInput.file) : undefined)
+      if (!path) return undefined
+      // Don't fabricate an empty file view while a read call is still running without output.
+      if (fullOutputText === undefined && rawOutput === undefined && textContent === undefined && status === 'running') {
+        return undefined
+      }
+      const rawReadText =
+        typeof textContent === 'string'
+          ? textContent
+          : isRecord(rawOutput) && typeof rawOutput.content === 'string'
+            ? rawOutput.content
+            : fullOutputText ?? ''
+      const parsed = parseReadFileContent(rawReadText)
+      const bounded = boundHeadWithFlag(parsed.content, MAX_TOOL_VIEW_READ_CHARS)
+      const inputStart =
+        locations[0]?.line ??
+        (structuredInput
+          ? positiveLineNumber(
+              structuredInput.startLine ??
+                structuredInput.start_line ??
+                structuredInput.StartLine ??
+                structuredInput.from_line ??
+                structuredInput.fromLine ??
+                structuredInput.line ??
+                structuredInput.offset,
+            )
+          : undefined)
+      const normalizedInputStart = inputStart === 0 ? 1 : inputStart
+      const startLine = normalizedInputStart ?? parsed.startLine
+      const inputLimit = structuredInput
+        ? positiveLineNumber(structuredInput.limit ?? structuredInput.line_count ?? structuredInput.num_lines)
+        : undefined
+      const rawEnd =
+        locations[0]?.endLine ??
+        (structuredInput
+          ? positiveLineNumber(
+              structuredInput.endLine ??
+                structuredInput.end_line ??
+                structuredInput.EndLine ??
+                structuredInput.to_line ??
+                structuredInput.toLine,
+            )
+          : undefined) ??
+        parsed.endLine ??
+        (startLine !== undefined && inputLimit !== undefined && inputLimit > 0
+          ? startLine + inputLimit - 1
+          : undefined)
+      const endLine =
+        rawEnd !== undefined && (startLine === undefined || rawEnd >= startLine)
+          ? rawEnd
+          : undefined
+      const totalLines =
+        (isRecord(rawOutput)
+          ? positiveLineNumber(rawOutput.totalLines ?? rawOutput.total_lines ?? rawOutput.lineCount)
+          : undefined) ?? parsed.totalLines
+      const language =
+        (isRecord(rawOutput) ? optStr(rawOutput.language) : undefined) ??
+        (structuredInput ? optStr(structuredInput.language) : undefined) ??
+        inferLanguageFromPath(path)
+
+      return parseMetisToolViewPayload({
+        kind: 'read',
+        path,
+        ...(startLine !== undefined && startLine >= 1 ? { startLine } : {}),
+        ...(endLine !== undefined && endLine >= 1 ? { endLine } : {}),
+        ...(totalLines !== undefined ? { totalLines } : {}),
+        ...(language ? { language } : {}),
+        content: bounded.text,
+        ...(bounded.truncated || input.truncated ? { truncated: true } : {}),
+      })
+    }
+
+    case 'search': {
+      const query = structuredInput
+        ? optStr(structuredInput.query) ??
+          optStr(structuredInput.Query) ??
+          optStr(structuredInput.pattern) ??
+          optStr(structuredInput.Pattern) ??
+          optStr(structuredInput.regex) ??
+          optStr(structuredInput.search) ??
+          optStr(structuredInput.term) ??
+          optStr(structuredInput.glob) ??
+          optStr(structuredInput.text)
+        : undefined
+      const scope =
+        (structuredInput
+          ? optStr(structuredInput.path) ??
+            optStr(structuredInput.SearchPath) ??
+            optStr(structuredInput.SearchDirectory) ??
+            optStr(structuredInput.directory) ??
+            optStr(structuredInput.dir) ??
+            optStr(structuredInput.cwd) ??
+            optStr(structuredInput.root) ??
+            optStr(structuredInput.scope) ??
+            optStr(structuredInput.include)
+          : undefined) ?? locations[0]?.path
+      const parsed = parseSearchViewResults(rawOutput, fullOutputText)
+      if (!query && !scope && parsed.groups.length === 0) return undefined
+      return parseMetisToolViewPayload({
+        kind: 'search',
+        ...(query ? { query } : {}),
+        ...(scope ? { scope } : {}),
+        totalMatches: parsed.totalMatches,
+        totalFiles: parsed.totalFiles,
+        groups: parsed.groups,
+        ...(parsed.truncated || input.truncated ? { truncated: true } : {}),
+      })
+    }
+
+    case 'edit': {
+      const diffRes = extractToolDiffResult({
+        explicitDiff,
+        content,
+        rawInput,
+        structuredInput,
+        name,
+        toolKind,
+        fallbackPath: locations[0]?.path,
+        maxChars: MAX_TOOL_VIEW_EDIT_CHARS,
+      })
+      if (!diffRes) return undefined
+      const oldStartLine = diffRes.oldStartLine ?? locations[0]?.line
+      const newStartLine = diffRes.newStartLine ?? locations[0]?.line
+      return parseMetisToolViewPayload({
+        kind: 'edit',
+        ...(diffRes.preview.path ? { path: diffRes.preview.path } : {}),
+        ...(oldStartLine !== undefined ? { oldStartLine } : {}),
+        ...(newStartLine !== undefined ? { newStartLine } : {}),
+        ...(diffRes.preview.added !== undefined ? { added: diffRes.preview.added } : {}),
+        ...(diffRes.preview.removed !== undefined ? { removed: diffRes.preview.removed } : {}),
+        ...(diffRes.preview.unified !== undefined ? { unified: diffRes.preview.unified } : {}),
+        ...(diffRes.preview.before !== undefined ? { before: diffRes.preview.before } : {}),
+        ...(diffRes.preview.after !== undefined ? { after: diffRes.preview.after } : {}),
+        ...(diffRes.truncated || input.truncated ? { truncated: true } : {}),
+      })
+    }
+
+    case 'delete':
+    case 'move': {
+      const operation: 'delete' | 'move' = toolKind === 'move' ? 'move' : 'delete'
+      const entries: Array<{ readonly path: string; readonly targetPath?: string }> = []
+      const seen = new Set<string>()
+      const pushEntry = (path: string | undefined, targetPath?: string): void => {
+        if (!path || entries.length >= 64) return
+        const key = `${path}\0${targetPath ?? ''}`
+        if (seen.has(key)) return
+        seen.add(key)
+        entries.push({
+          path,
+          ...(targetPath ? { targetPath } : {}),
+        })
+      }
+
+      if (structuredInput) {
+        if (operation === 'move') {
+          const src =
+            optStr(structuredInput.source_path) ??
+            optStr(structuredInput.sourcePath) ??
+            optStr(structuredInput.old_path) ??
+            optStr(structuredInput.oldPath) ??
+            optStr(structuredInput.from) ??
+            optStr(structuredInput.source) ??
+            optStr(structuredInput.src) ??
+            normalizeLocationPath(structuredInput)
+          const dst =
+            optStr(structuredInput.destination_path) ??
+            optStr(structuredInput.destinationPath) ??
+            optStr(structuredInput.new_path) ??
+            optStr(structuredInput.newPath) ??
+            optStr(structuredInput.to) ??
+            optStr(structuredInput.destination) ??
+            optStr(structuredInput.dest) ??
+            optStr(structuredInput.targetPath) ??
+            optStr(structuredInput.target_path) ??
+            optStr(structuredInput.target)
+          if (src) pushEntry(src, dst)
+        } else {
+          pushEntry(normalizeLocationPath(structuredInput))
+        }
+
+        for (const listKey of ['entries', 'moves', 'renames', 'paths', 'files', 'targets'] as const) {
+          const rawList = structuredInput[listKey]
+          if (!Array.isArray(rawList)) continue
+          for (const item of rawList) {
+            if (typeof item === 'string') {
+              pushEntry(optStr(item))
+            } else if (isRecord(item)) {
+              const p =
+                optStr(item.source_path) ??
+                optStr(item.old_path) ??
+                optStr(item.from) ??
+                optStr(item.source) ??
+                normalizeLocationPath(item)
+              const t =
+                operation === 'move'
+                  ? (optStr(item.destination_path) ??
+                    optStr(item.new_path) ??
+                    optStr(item.to) ??
+                    optStr(item.destination) ??
+                    optStr(item.targetPath) ??
+                    optStr(item.target_path))
+                  : undefined
+              pushEntry(p, t)
+            }
+          }
+        }
+      }
+
+      if (entries.length === 0) {
+        if (operation === 'move' && locations.length >= 2) {
+          pushEntry(locations[0]!.path, locations[1]!.path)
+        } else {
+          for (const loc of locations) {
+            pushEntry(loc.path)
+          }
+        }
+      }
+
+      if (entries.length === 0) return undefined
+      return parseMetisToolViewPayload({
+        kind: 'delete_move',
+        operation,
+        entries,
+      })
+    }
+
+    case 'execute': {
+      const resolvedCommand = command ?? summary ?? name
+      const cwd =
+        input.cwd ??
+        (structuredInput
+          ? optStr(structuredInput.cwd) ??
+            optStr(structuredInput.Cwd) ??
+            optStr(structuredInput.workdir) ??
+            optStr(structuredInput.working_directory) ??
+            optStr(structuredInput.workingDirectory) ??
+            optStr(structuredInput.dir)
+          : undefined)
+      const resolvedExitCode =
+        exitCode ??
+        (isRecord(rawOutput)
+          ? finiteNumber(rawOutput.exitCode ?? rawOutput.exit_code ?? rawOutput.code)
+          : undefined)
+
+      let stdout: string | undefined
+      let stderr: string | undefined
+      let combined: string | undefined
+      let wasTruncated = input.truncated === true
+
+      if (isRecord(rawOutput) && (typeof rawOutput.stdout === 'string' || typeof rawOutput.stderr === 'string')) {
+        if (typeof rawOutput.stdout === 'string' && rawOutput.stdout.length > 0) {
+          const b = boundTailWithFlag(rawOutput.stdout, MAX_TOOL_VIEW_EXECUTE_CHARS)
+          stdout = b.text
+          if (b.truncated) wasTruncated = true
+        }
+        if (typeof rawOutput.stderr === 'string' && rawOutput.stderr.length > 0) {
+          const b = boundTailWithFlag(rawOutput.stderr, MAX_TOOL_VIEW_EXECUTE_CHARS)
+          stderr = b.text
+          if (b.truncated) wasTruncated = true
+        }
+        if (typeof textContent === 'string' && textContent.length > 0) {
+          const b = boundTailWithFlag(textContent, MAX_TOOL_VIEW_EXECUTE_CHARS)
+          combined = b.text
+          if (b.truncated) wasTruncated = true
+        }
+      } else if (fullOutputText !== undefined && fullOutputText.length > 0) {
+        const b = boundTailWithFlag(fullOutputText, MAX_TOOL_VIEW_EXECUTE_CHARS)
+        combined = b.text
+        if (b.truncated) wasTruncated = true
+      }
+
+      return parseMetisToolViewPayload({
+        kind: 'execute',
+        command: resolvedCommand,
+        ...(cwd ? { cwd } : {}),
+        ...(stdout !== undefined ? { stdout } : {}),
+        ...(stderr !== undefined ? { stderr } : {}),
+        ...(combined !== undefined ? { combined } : {}),
+        ...(resolvedExitCode !== undefined ? { exitCode: resolvedExitCode } : {}),
+        ...(wasTruncated ? { truncated: true } : {}),
+      })
+    }
+
+    case 'todo': {
+      const items =
+        extractTodoItemsFromSource(structuredInput) ??
+        extractTodoItemsFromSource(rawOutput) ??
+        extractTodoItemsFromSource(fullOutputText)
+      if (items === undefined) return undefined
+      return parseMetisToolViewPayload({
+        kind: 'todo',
+        items,
+      })
+    }
+
+    case 'ask_user': {
+      const questions = parseAskUserQuestions(structuredInput, rawOutput, fullOutputText)
+      if (questions.length === 0) return undefined
+      return parseMetisToolViewPayload({
+        kind: 'ask_user',
+        questions,
+      })
+    }
+
+    case 'fetch': {
+      const baseName = stripToolNamespace(name).toLowerCase()
+      const query = structuredInput
+        ? optStr(structuredInput.query) ??
+          optStr(structuredInput.Query) ??
+          optStr(structuredInput.q) ??
+          optStr(structuredInput.search_query)
+        : undefined
+      const url = sanitizeSafeHttpUrl(
+        structuredInput
+          ? structuredInput.url ??
+              structuredInput.Url ??
+              structuredInput.uri ??
+              structuredInput.href ??
+              structuredInput.link
+          : undefined,
+      )
+      const parsedResults = parseWebSearchResults(rawOutput, fullOutputText)
+      const isSearchMode =
+        baseName.includes('search') ||
+        (query !== undefined && url === undefined) ||
+        (parsedResults.length > 0 && url === undefined)
+      const mode: 'search' | 'fetch' = isSearchMode ? 'search' : 'fetch'
+
+      let markdown: string | undefined
+      let wasTruncated = input.truncated === true
+      if (mode === 'fetch' || parsedResults.length === 0) {
+        const rawMarkdown =
+          isRecord(rawOutput) && typeof rawOutput.markdown === 'string'
+            ? rawOutput.markdown
+            : fullOutputText
+        if (rawMarkdown !== undefined && rawMarkdown.trim().length > 0) {
+          const b = boundHeadWithFlag(rawMarkdown, MAX_TOOL_VIEW_WEB_MARKDOWN_CHARS)
+          markdown = b.text
+          if (b.truncated) wasTruncated = true
+        }
+      }
+
+      if (!query && !url && parsedResults.length === 0 && markdown === undefined) {
+        return undefined
+      }
+
+      return parseMetisToolViewPayload({
+        kind: 'web',
+        mode,
+        ...(query ? { query } : {}),
+        ...(url ? { url } : {}),
+        ...(mode === 'search' && parsedResults.length > 0 ? { results: parsedResults } : {}),
+        ...(markdown !== undefined ? { markdown } : {}),
+        ...(wasTruncated ? { truncated: true } : {}),
+      })
+    }
+
+    case 'skill': {
+      const frontmatter = fullOutputText ? parseSkillFrontmatter(fullOutputText) : {}
+      const path =
+        (structuredInput
+          ? optStr(structuredInput.path) ??
+            optStr(structuredInput.skillPath) ??
+            optStr(structuredInput.skill_path) ??
+            normalizeLocationPath(structuredInput)
+          : undefined) ??
+        (isRecord(rawOutput) ? optStr(rawOutput.path) ?? optStr(rawOutput.skillPath) : undefined) ??
+        locations[0]?.path
+      let pathDerivedName: string | undefined
+      if (path) {
+        const parts = path.split(/[\\/]/).filter(Boolean)
+        const last = parts[parts.length - 1]
+        if (last && last.toLowerCase() === 'skill.md' && parts.length >= 2) {
+          pathDerivedName = parts[parts.length - 2]
+        } else if (last) {
+          pathDerivedName = last.replace(/\.md$/i, '')
+        }
+      }
+      const skillName =
+        (structuredInput
+          ? optStr(structuredInput.name) ??
+            optStr(structuredInput.skill) ??
+            optStr(structuredInput.skillName) ??
+            optStr(structuredInput.skill_name) ??
+            optStr(structuredInput.id)
+          : undefined) ??
+        (isRecord(rawOutput)
+          ? optStr(rawOutput.name) ?? optStr(rawOutput.skillName) ?? optStr(rawOutput.skill)
+          : undefined) ??
+        frontmatter.name ??
+        pathDerivedName ??
+        summary ??
+        name
+      const rawDesc =
+        (structuredInput ? optStr(structuredInput.description) : undefined) ??
+        (isRecord(rawOutput)
+          ? optStr(rawOutput.description) ?? optStr(rawOutput.summary)
+          : undefined) ??
+        frontmatter.description
+      const description = rawDesc
+        ? truncateBoundedText(rawDesc, MAX_TOOL_VIEW_SKILL_DESC_CHARS)
+        : undefined
+      return parseMetisToolViewPayload({
+        kind: 'skill',
+        name: skillName,
+        ...(path ? { path } : {}),
+        ...(description ? { description } : {}),
+      })
+    }
+
+    case 'mcp': {
+      const resolvedTool = mcpTool ?? stripToolNamespace(name) ?? name
+      const args = boundMcpArgs(structuredInput)
+      let resultText: string | undefined
+      let wasTruncated = input.truncated === true
+      if (fullOutputText !== undefined && fullOutputText.length > 0) {
+        const b = boundHeadWithFlag(fullOutputText, MAX_TOOL_VIEW_MCP_RESULT_CHARS)
+        resultText = b.text
+        if (b.truncated) wasTruncated = true
+      }
+      return parseMetisToolViewPayload({
+        kind: 'mcp',
+        ...(mcpServer ? { server: mcpServer } : {}),
+        tool: resolvedTool,
+        ...(args ? { args } : {}),
+        ...(resultText !== undefined ? { resultText } : {}),
+        ...(wasTruncated ? { truncated: true } : {}),
+      })
+    }
+
+    default:
+      return undefined
+  }
+}
+
+function extractParentToolCallId(
+  tool?: Record<string, unknown>,
+  ev?: Record<string, unknown>,
+): string | undefined {
+  const toolMeta = tool && isRecord(tool._meta) ? tool._meta : undefined
+  const claudeCodeMeta = toolMeta && isRecord(toolMeta.claudeCode) ? toolMeta.claudeCode : undefined
+  return (
+    (tool ? optStr(tool.parentToolCallId) : undefined) ??
+    (ev ? optStr(ev.parentToolCallId) : undefined) ??
+    (claudeCodeMeta ? optStr(claudeCodeMeta.parentToolUseId) : undefined)
+  )
+}
+
+function resolveAcpChildSessionId(rawId: string, driverId?: string): string {
+  if (rawId.startsWith('acp-')) return rawId
+  return driverId ? `acp-${driverId}-sub-${rawId}` : rawId
+}
+
+function extractUuidPrefixFromCallId(callId: string): string | undefined {
+  const match = UUID_PREFIXED_TOOL_CALL_RE.exec(callId)
+  return match ? match[1] : undefined
 }
 
 function classifySlashCommandSource(
@@ -651,6 +3268,18 @@ export function normalizeAcpEventsToMetis(
   const out: MetisSessionEvent[] = []
   let prevSeq = 0
   let seenSessionMessage = context?.hasPriorMessages === true
+  const acpToolContextByCallId = new Map<
+    string,
+    {
+      readonly name?: string
+      readonly rawInput?: unknown
+      readonly structuredInput?: Record<string, unknown>
+      readonly locations?: readonly MetisToolLocation[]
+      readonly command?: string
+      readonly mcpServer?: string
+      readonly mcpTool?: string
+    }
+  >()
 
   for (const envelope of envelopes) {
     if (!isRecord(envelope)) continue
@@ -678,17 +3307,19 @@ export function normalizeAcpEventsToMetis(
 
     switch (kind) {
       case 'user_message': {
-        if (typeof ev.text !== 'string') break
+        const contentParts = parseMetisPromptContentParts(ev.contentParts)
+        const attachments = normalizeMessageAttachmentsFromRaw(ev.attachments)
+        if (typeof ev.text !== 'string' && !attachments?.length && !contentParts?.length) break
         const id = optStr(ev.id) ?? optStr(ev.messageId)
         const mode = parseHostPromptDeliveryMode(ev.mode)
-        const attachments = normalizeMessageAttachmentsFromRaw(ev.attachments)
         seenSessionMessage = true
         pushEvent({
           ...base,
           kind: 'user_message',
           ...(id ? { id } : {}),
-          text: ev.text,
+          text: typeof ev.text === 'string' ? ev.text : '',
           ...(attachments !== undefined ? { attachments } : {}),
+          ...(contentParts !== undefined ? { contentParts } : {}),
           ...(mode ? { mode } : {}),
         })
         break
@@ -700,7 +3331,8 @@ export function normalizeAcpEventsToMetis(
         if (ev.role === 'user') {
           const text = typeof ev.text === 'string' ? ev.text : ''
           const attachments = normalizeMessageAttachmentsFromRaw(ev.attachments)
-          if (typeof ev.text !== 'string' && !attachments?.length) break
+          const contentParts = parseMetisPromptContentParts(ev.contentParts)
+          if (typeof ev.text !== 'string' && !attachments?.length && !contentParts?.length) break
           seenSessionMessage = true
           pushEvent({
             ...base,
@@ -708,6 +3340,7 @@ export function normalizeAcpEventsToMetis(
             ...(messageId ? { id: messageId } : {}),
             text,
             ...(attachments !== undefined ? { attachments } : {}),
+            ...(contentParts !== undefined ? { contentParts } : {}),
           })
         } else {
           if (typeof ev.text !== 'string') break
@@ -759,50 +3392,232 @@ export function normalizeAcpEventsToMetis(
         const tool = isRecord(ev.tool) ? ev.tool : ev
         const callId =
           optStr(tool.toolCallId) ?? optStr(tool.callId) ?? optStr(ev.callId) ?? `tool-${seq}`
+        const priorCtx = acpToolContextByCallId.get(callId)
         const name =
           optStr(tool.name) ??
           optStr(tool.kind) ??
           optStr(tool.title) ??
           optStr(ev.name) ??
+          priorCtx?.name ??
           'tool'
-        const toolKind = optStr(tool.kind) ?? optStr(ev.toolKind)
+        const rawToolKind = optStr(tool.kind) ?? optStr(ev.toolKind)
         const summary = optStr(tool.title) ?? optStr(ev.summary)
         const status = mapToolStatus(tool.status ?? ev.status)
         const rawInput = tool.rawInput !== undefined ? tool.rawInput : ev.rawInput
         const rawOutput = tool.rawOutput !== undefined ? tool.rawOutput : ev.rawOutput
+        const structuredInput = parseStructuredToolInput(rawInput)
+        const effectiveRawInput = rawInput !== undefined ? rawInput : priorCtx?.rawInput
+        const effectiveStructuredInput = structuredInput ?? priorCtx?.structuredInput
+        const textContent =
+          typeof tool.textContent === 'string'
+            ? tool.textContent
+            : typeof ev.textContent === 'string'
+              ? ev.textContent
+              : undefined
+        const fullOutputText = extractFullOutputText(textContent ?? rawOutput ?? tool.content ?? ev.content)
         const inputPreview =
           optStr(ev.inputPreview) ?? stringifyPreview(rawInput)
         const outputPreview =
           optStr(ev.outputPreview) ??
-          stringifyPreview(tool.textContent ?? rawOutput ?? tool.content)
+          stringifyPreview(textContent ?? rawOutput ?? tool.content)
+        const streaming =
+          typeof tool.streaming === 'boolean'
+            ? tool.streaming
+            : typeof ev.streaming === 'boolean'
+              ? ev.streaming
+              : undefined
+        const outputTail = extractOutputTail({
+          explicitOutputTail: tool.outputTail ?? ev.outputTail,
+          fullOutputText,
+          streaming,
+        })
         const durationMs = finiteNumber(tool.durationMs) ?? finiteNumber(ev.durationMs)
         const exitCode = finiteNumber(tool.exitCode) ?? finiteNumber(ev.exitCode)
-        const isSubagent =
-          tool.isSubagentTool === true || ev.isSubagent === true ? true : undefined
-        const refs = Array.isArray(tool.referencedSessionIds)
-          ? tool.referencedSessionIds.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-          : []
-        const childSessionId =
+        const parentToolCallId = extractParentToolCallId(tool, ev)
+
+        const rawOriginChildId =
+          optStr(tool.originChildSessionId) ??
+          optStr(ev.originChildSessionId) ??
           optStr(tool.originChildDriverSessionId) ??
-          optStr(ev.childSessionId) ??
-          refs[0]
+          optStr(ev.originChildDriverSessionId) ??
+          extractUuidPrefixFromCallId(callId)
+        const candidateOriginChildSessionId = rawOriginChildId
+          ? resolveAcpChildSessionId(rawOriginChildId, context?.driverId)
+          : undefined
+        // Guard: on a child session's own stream, a UUID prefix matching the session itself
+        // is NOT a leaked nested child tool.
+        const originChildSessionId =
+          candidateOriginChildSessionId &&
+          candidateOriginChildSessionId !== sessionId &&
+          !(rawOriginChildId && sessionId.endsWith(`-sub-${rawOriginChildId}`))
+            ? candidateOriginChildSessionId
+            : undefined
+
+        let isSubagent: boolean | undefined
+        let delegatedChildSessionId: string | undefined
+        let childSessionId: string | undefined
+
+        if (originChildSessionId) {
+          isSubagent = false
+          childSessionId = originChildSessionId
+        } else {
+          const refs = Array.isArray(tool.referencedSessionIds)
+            ? tool.referencedSessionIds.filter(
+                (item): item is string => typeof item === 'string' && item.trim().length > 0,
+              )
+            : []
+          const rawDelegatedId =
+            optStr(tool.delegatedChildSessionId) ??
+            optStr(ev.delegatedChildSessionId) ??
+            refs[0] ??
+            optStr(ev.childSessionId)
+          if (tool.isSubagentTool === true || ev.isSubagent === true || rawDelegatedId !== undefined) {
+            isSubagent = true
+            if (rawDelegatedId) {
+              delegatedChildSessionId = resolveAcpChildSessionId(rawDelegatedId, context?.driverId)
+              childSessionId = delegatedChildSessionId
+            }
+          }
+        }
+
+        const parsedMcp = parseMcpToolMetadata(name, tool, ev)
+        const mcpServer = parsedMcp.mcpServer ?? priorCtx?.mcpServer
+        const mcpTool = parsedMcp.mcpTool ?? priorCtx?.mcpTool
+        const toolKind = classifyMetisToolKind({
+          name,
+          ...(rawToolKind ? { rawKind: rawToolKind } : {}),
+          ...(isSubagent !== undefined ? { isSubagent } : {}),
+          ...(mcpServer ? { mcpServer } : {}),
+        })
+
+        const locations = extractToolLocations(
+          tool.locations ?? ev.locations,
+          tool.content ?? ev.content,
+          rawInput,
+          structuredInput,
+        )
+        const diff = extractToolDiffPreview({
+          explicitDiff: tool.diff ?? ev.diff,
+          content: tool.content ?? ev.content,
+          rawInput,
+          structuredInput,
+          name,
+          toolKind,
+          fallbackPath: locations[0]?.path,
+        })
+        if (
+          diff?.path &&
+          locations.length < MAX_TOOL_LOCATIONS &&
+          !locations.some((loc) => loc.path === diff.path)
+        ) {
+          locations.push({ path: diff.path })
+        }
+        const command = extractToolCommand({
+          explicitCommand: tool.command ?? ev.command,
+          structuredInput,
+          toolKind,
+        })
+        const effectiveLocations = locations.length > 0 ? locations : (priorCtx?.locations ?? [])
+        const effectiveCommand = command ?? priorCtx?.command
+        const explicitViewPayload = parseMetisToolViewPayload(tool.viewPayload ?? ev.viewPayload)
+        const viewPayload =
+          explicitViewPayload ??
+          buildMetisToolViewPayload({
+            name,
+            toolKind,
+            status,
+            ...(summary ? { summary } : {}),
+            ...(effectiveRawInput !== undefined ? { rawInput: effectiveRawInput } : {}),
+            ...(effectiveStructuredInput ? { structuredInput: effectiveStructuredInput } : {}),
+            ...(rawOutput !== undefined ? { rawOutput } : {}),
+            ...(tool.content !== undefined
+              ? { content: tool.content }
+              : ev.content !== undefined
+                ? { content: ev.content }
+                : {}),
+            ...(textContent !== undefined ? { textContent } : {}),
+            ...(fullOutputText !== undefined ? { fullOutputText } : {}),
+            ...(tool.diff !== undefined
+              ? { explicitDiff: tool.diff }
+              : ev.diff !== undefined
+                ? { explicitDiff: ev.diff }
+                : {}),
+            locations: effectiveLocations,
+            ...(effectiveCommand ? { command: effectiveCommand } : {}),
+            ...(optStr(tool.cwd) ?? optStr(ev.cwd) ? { cwd: optStr(tool.cwd) ?? optStr(ev.cwd) } : {}),
+            ...(exitCode !== undefined ? { exitCode } : {}),
+            ...(tool.truncated === true || ev.truncated === true ? { truncated: true } : {}),
+            ...(mcpServer ? { mcpServer } : {}),
+            ...(mcpTool ? { mcpTool } : {}),
+          })
+
+        acpToolContextByCallId.set(callId, {
+          name,
+          ...(effectiveRawInput !== undefined ? { rawInput: effectiveRawInput } : {}),
+          ...(effectiveStructuredInput ? { structuredInput: effectiveStructuredInput } : {}),
+          ...(effectiveLocations.length > 0 ? { locations: effectiveLocations } : {}),
+          ...(effectiveCommand ? { command: effectiveCommand } : {}),
+          ...(mcpServer ? { mcpServer } : {}),
+          ...(mcpTool ? { mcpTool } : {}),
+        })
 
         pushEvent({
           ...base,
           kind: 'tool_call',
           callId,
           name,
-          ...(toolKind ? { toolKind } : {}),
+          toolKind,
           ...(summary ? { summary } : {}),
           status,
           ...(inputPreview ? { inputPreview } : {}),
           ...(outputPreview ? { outputPreview } : {}),
+          ...(outputTail !== undefined ? { outputTail } : {}),
+          ...(streaming !== undefined ? { streaming } : {}),
+          ...(viewPayload !== undefined ? { viewPayload } : {}),
           ...(rawInput !== undefined ? { rawInput } : {}),
           ...(rawOutput !== undefined ? { rawOutput } : {}),
           ...(durationMs !== undefined ? { durationMs } : {}),
           ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(locations.length > 0 ? { locations } : {}),
+          ...(diff ? { diff } : {}),
+          ...(command ? { command } : {}),
+          ...(mcpServer ? { mcpServer } : {}),
+          ...(mcpTool ? { mcpTool } : {}),
+          ...(parentToolCallId ? { parentToolCallId } : {}),
           ...(isSubagent !== undefined ? { isSubagent } : {}),
           ...(childSessionId ? { childSessionId } : {}),
+          ...(delegatedChildSessionId ? { delegatedChildSessionId } : {}),
+          ...(originChildSessionId ? { originChildSessionId } : {}),
+        })
+        break
+      }
+
+      case 'command_receipt': {
+        const rawName = optStr(ev.name)
+        if (!rawName) break
+        const name = stripLeadingSlash(rawName)
+        const commandId = optStr(ev.commandId)
+        const args =
+          typeof ev.commandArgs === 'string' && ev.commandArgs.length > 0
+            ? ev.commandArgs
+            : typeof ev.args === 'string' && ev.args.length > 0
+              ? ev.args
+              : undefined
+        const rawStatus = optStr(ev.status)?.toLowerCase()
+        const status: 'running' | 'success' | 'error' =
+          rawStatus === 'running' || rawStatus === 'error' ? rawStatus : 'success'
+        const text = typeof ev.text === 'string' ? ev.text : undefined
+        const commandCategory =
+          parseMetisCommandCategory(ev.commandCategory) ?? classifyMetisCommandCategory(name)
+        pushEvent({
+          ...base,
+          kind: 'command_receipt',
+          ...(commandId ? { commandId } : {}),
+          name,
+          ...(args !== undefined ? { args, commandArgs: args } : {}),
+          commandCategory,
+          status,
+          ...(text !== undefined ? { text } : {}),
         })
         break
       }
@@ -1174,7 +3989,8 @@ export function normalizeAcpEventsToMetis(
       case 'session_message': {
         const text = typeof ev.text === 'string' ? ev.text : ''
         const attachments = normalizeMessageAttachmentsFromRaw(ev.attachments)
-        if (!text && !attachments?.length) break
+        const contentParts = parseMetisPromptContentParts(ev.contentParts)
+        if (!text && !attachments?.length && !contentParts?.length) break
         const messageId = optStr(ev.messageId)
         const senderSessionId = optStr(ev.senderSessionId)
         const isChunk = ev.isChunk === true
@@ -1215,6 +4031,7 @@ export function normalizeAcpEventsToMetis(
             ...(messageId ? { id: messageId } : {}),
             text,
             ...(attachments !== undefined ? { attachments } : {}),
+            ...(contentParts !== undefined ? { contentParts } : {}),
             subagentRole: 'delegated_task',
             ...(isChunk ? { isChunk: true } : {}),
             ...(senderSessionId ? { senderSessionId } : {}),
@@ -1514,6 +4331,106 @@ function extractAttachmentsFromDshContent(content: unknown): MetisMessageAttachm
   return attachments.length > 0 ? attachments : undefined
 }
 
+function extractContentPartsFromDshContent(
+  content: unknown,
+): MetisPromptContentPart[] | undefined {
+  if (!Array.isArray(content)) return undefined
+  const parts: MetisPromptContentPart[] = []
+  const toNonNegInt = (v: unknown): number | undefined => {
+    const n = finiteNumber(v)
+    return n !== undefined && n >= 0 ? Math.floor(n) : undefined
+  }
+  const toPosInt = (v: unknown): number | undefined => {
+    const n = toNonNegInt(v)
+    return n !== undefined && n > 0 ? n : undefined
+  }
+  for (const block of content) {
+    if (typeof block === 'string') {
+      const cleaned = block.includes('<system-reminder>')
+        ? block.replace(SYSTEM_REMINDER_RE, '').trim()
+        : block
+      if (cleaned.length > 0) parts.push({ type: 'text', text: cleaned })
+      continue
+    }
+    if (!isRecord(block)) continue
+    if (block.type === 'text' && typeof block.text === 'string') {
+      const cleaned = block.text.includes('<system-reminder>')
+        ? block.text.replace(SYSTEM_REMINDER_RE, '').trim()
+        : block.text
+      if (cleaned.length > 0) parts.push({ type: 'text', text: cleaned })
+    } else if (block.type === 'image') {
+      const att = isRecord(block.attachment) ? block.attachment : undefined
+      const receiptId =
+        optStr(att?.attachmentId) ??
+        optStr(block.attachmentId) ??
+        optStr(att?.receiptId) ??
+        optStr(block.receiptId)
+      const mimeType = (
+        optStr(att?.mediaType) ??
+        optStr(block.mediaType) ??
+        optStr(block.mimeType) ??
+        'image/png'
+      ).toLowerCase()
+      const name = optStr(att?.name) ?? optStr(block.name) ?? 'image'
+      const sizeBytes =
+        toNonNegInt(att?.bytes) ??
+        toNonNegInt(block.bytes) ??
+        toNonNegInt(att?.sizeBytes) ??
+        toNonNegInt(block.sizeBytes)
+      const width = toPosInt(att?.width) ?? toPosInt(block.width)
+      const height = toPosInt(att?.height) ?? toPosInt(block.height)
+      const dataBase64 =
+        typeof block.data === 'string' && block.data.length > 0 ? block.data : undefined
+      parts.push({
+        type: 'image',
+        name,
+        mimeType,
+        ...(dataBase64 !== undefined ? { dataBase64 } : {}),
+        ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+        ...(receiptId ? { receiptId } : {}),
+      })
+    } else if (block.type === 'file') {
+      const att = isRecord(block.attachment) ? block.attachment : undefined
+      const receiptId =
+        optStr(att?.attachmentId) ??
+        optStr(block.attachmentId) ??
+        optStr(att?.receiptId) ??
+        optStr(block.receiptId)
+      const mimeType = (
+        optStr(att?.mediaType) ??
+        optStr(block.mediaType) ??
+        optStr(block.mimeType) ??
+        'application/octet-stream'
+      ).toLowerCase()
+      const name = optStr(att?.name) ?? optStr(block.name) ?? 'file'
+      const sizeBytes =
+        toNonNegInt(att?.bytes) ??
+        toNonNegInt(block.bytes) ??
+        toNonNegInt(att?.sizeBytes) ??
+        toNonNegInt(block.sizeBytes)
+      parts.push({
+        type: 'file',
+        name,
+        mimeType,
+        ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+        ...(receiptId ? { receiptId } : {}),
+      })
+    } else {
+      const parsed = parseMetisPromptContentParts([block])
+      if (parsed && parsed.length > 0) {
+        parts.push(...parsed)
+      }
+    }
+  }
+  if (parts.length === 0) return undefined
+  if (!parts.some((p) => p.type !== 'text') && parts.length <= 1) {
+    return undefined
+  }
+  return parts
+}
+
 function extractTextFromDshContent(content: unknown): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
@@ -1638,7 +4555,20 @@ export function normalizeDshEventsToMetis(
   }
 
   const toolNameByCallId = new Map<string, string>()
+  const toolContextByCallId = new Map<
+    string,
+    {
+      readonly rawInput?: unknown
+      readonly structuredInput?: Record<string, unknown>
+      readonly locations?: readonly MetisToolLocation[]
+      readonly command?: string
+      readonly summary?: string
+      readonly mcpServer?: string
+      readonly mcpTool?: string
+    }
+  >()
   const commandNameById = new Map<string, string>()
+  const commandArgsById = new Map<string, string>()
   const out: MetisSessionEvent[] = []
   let prevEventSeq = 0
 
@@ -1707,12 +4637,14 @@ export function normalizeDshEventsToMetis(
         const id = optStr(msg.id)
         const mode = parseHostPromptDeliveryMode(data.mode ?? source?.delivery)
         const attachments = extractAttachmentsFromDshContent(msg.content)
+        const contentParts = extractContentPartsFromDshContent(msg.content)
         out.push({
           ...base,
           kind: 'user_message',
           ...(id ? { id } : {}),
           text: userText,
           ...(attachments !== undefined ? { attachments } : {}),
+          ...(contentParts !== undefined ? { contentParts } : {}),
           ...(mode ? { mode } : {}),
         })
         break
@@ -1740,16 +4672,67 @@ export function normalizeDshEventsToMetis(
 
         for (const tc of parts.toolCalls) {
           toolNameByCallId.set(tc.callId, tc.name)
+          const structuredInput = parseStructuredToolInput(tc.arguments)
+          const { mcpServer, mcpTool } = parseMcpToolMetadata(tc.name)
+          const toolKind = classifyMetisToolKind({
+            name: tc.name,
+            ...(mcpServer ? { mcpServer } : {}),
+          })
+          const locations = extractToolLocations(undefined, undefined, tc.arguments, structuredInput)
+          const diff = extractToolDiffPreview({
+            rawInput: tc.arguments,
+            structuredInput,
+            name: tc.name,
+            toolKind,
+            fallbackPath: locations[0]?.path,
+          })
+          if (
+            diff?.path &&
+            locations.length < MAX_TOOL_LOCATIONS &&
+            !locations.some((loc) => loc.path === diff.path)
+          ) {
+            locations.push({ path: diff.path })
+          }
+          const command = extractToolCommand({
+            structuredInput,
+            toolKind,
+          })
+          toolContextByCallId.set(tc.callId, {
+            ...(tc.arguments !== undefined ? { rawInput: tc.arguments } : {}),
+            ...(structuredInput ? { structuredInput } : {}),
+            ...(locations.length > 0 ? { locations } : {}),
+            ...(command ? { command } : {}),
+            ...(mcpServer ? { mcpServer } : {}),
+            ...(mcpTool ? { mcpTool } : {}),
+          })
           if (!dedicatedToolCallIds.has(tc.callId)) {
             const inputPreview = stringifyPreview(tc.arguments)
+            const viewPayload = buildMetisToolViewPayload({
+              name: tc.name,
+              toolKind,
+              status: 'running',
+              ...(tc.arguments !== undefined ? { rawInput: tc.arguments } : {}),
+              ...(structuredInput ? { structuredInput } : {}),
+              locations,
+              ...(command ? { command } : {}),
+              ...(mcpServer ? { mcpServer } : {}),
+              ...(mcpTool ? { mcpTool } : {}),
+            })
             out.push({
               ...base,
               kind: 'tool_call',
               callId: tc.callId,
               name: tc.name,
+              toolKind,
               status: 'running',
               ...(inputPreview ? { inputPreview } : {}),
+              ...(viewPayload !== undefined ? { viewPayload } : {}),
               ...(tc.arguments !== undefined ? { rawInput: tc.arguments } : {}),
+              ...(locations.length > 0 ? { locations } : {}),
+              ...(diff ? { diff } : {}),
+              ...(command ? { command } : {}),
+              ...(mcpServer ? { mcpServer } : {}),
+              ...(mcpTool ? { mcpTool } : {}),
             })
           }
         }
@@ -1757,25 +4740,127 @@ export function normalizeDshEventsToMetis(
       }
 
       case 'tool/call': {
+        const meta = isRecord(data.meta) ? data.meta : undefined
         const callId = optStr(data.callId) ?? optStr(data.id) ?? `tool-${ev.seq}`
         const name = optStr(data.name) ?? 'tool'
         toolNameByCallId.set(callId, name)
         const rawInput = data.arguments !== undefined ? data.arguments : data.input
+        const structuredInput = parseStructuredToolInput(rawInput)
         const inputPreview = stringifyPreview(rawInput)
         const summary = optStr(data.summary) ?? optStr(data.title)
-        const childSessionId = optStr(data.childSessionId)
-        const isSubagent = data.isSubagent === true ? true : undefined
+        const parentToolCallId = optStr(data.parentToolCallId) ?? optStr(meta?.parentToolCallId)
+
+        const rawOriginChildId =
+          optStr(data.originChildSessionId) ?? optStr(meta?.originChildSessionId)
+        let isSubagent: boolean | undefined
+        let delegatedChildSessionId: string | undefined
+        let originChildSessionId: string | undefined
+        let childSessionId: string | undefined
+
+        if (rawOriginChildId && rawOriginChildId !== sessionId) {
+          originChildSessionId = rawOriginChildId
+          isSubagent = false
+          childSessionId = rawOriginChildId
+        } else {
+          const rawDelegatedId =
+            optStr(data.delegatedChildSessionId) ??
+            optStr(meta?.delegatedChildSessionId) ??
+            optStr(meta?.childSessionId) ??
+            optStr(data.childSessionId)
+          if (data.isSubagent === true || meta?.isSubagent === true || rawDelegatedId !== undefined) {
+            isSubagent = true
+            if (rawDelegatedId) {
+              delegatedChildSessionId = rawDelegatedId
+              childSessionId = rawDelegatedId
+            }
+          }
+        }
+
+        const { mcpServer, mcpTool } = parseMcpToolMetadata(name, data)
+        const rawToolKind = optStr(data.toolKind) ?? optStr(data.kind)
+        const toolKind = classifyMetisToolKind({
+          name,
+          ...(rawToolKind ? { rawKind: rawToolKind } : {}),
+          ...(isSubagent !== undefined ? { isSubagent } : {}),
+          ...(mcpServer ? { mcpServer } : {}),
+        })
+        const locations = extractToolLocations(
+          data.locations ?? meta?.locations,
+          undefined,
+          rawInput,
+          structuredInput,
+        )
+        const diff = extractToolDiffPreview({
+          explicitDiff: data.diff ?? meta?.diff,
+          rawInput,
+          structuredInput,
+          name,
+          toolKind,
+          fallbackPath: locations[0]?.path,
+        })
+        if (
+          diff?.path &&
+          locations.length < MAX_TOOL_LOCATIONS &&
+          !locations.some((loc) => loc.path === diff.path)
+        ) {
+          locations.push({ path: diff.path })
+        }
+        const command = extractToolCommand({
+          explicitCommand: data.command,
+          structuredInput,
+          toolKind,
+        })
+        const viewPayload =
+          parseMetisToolViewPayload(data.viewPayload ?? meta?.viewPayload) ??
+          buildMetisToolViewPayload({
+            name,
+            toolKind,
+            status: 'running',
+            ...(summary ? { summary } : {}),
+            ...(rawInput !== undefined ? { rawInput } : {}),
+            ...(structuredInput ? { structuredInput } : {}),
+            ...(data.diff !== undefined
+              ? { explicitDiff: data.diff }
+              : meta?.diff !== undefined
+                ? { explicitDiff: meta.diff }
+                : {}),
+            locations,
+            ...(command ? { command } : {}),
+            ...(optStr(data.cwd) ?? optStr(meta?.cwd) ? { cwd: optStr(data.cwd) ?? optStr(meta?.cwd) } : {}),
+            ...(mcpServer ? { mcpServer } : {}),
+            ...(mcpTool ? { mcpTool } : {}),
+          })
+        toolContextByCallId.set(callId, {
+          ...(rawInput !== undefined ? { rawInput } : {}),
+          ...(structuredInput ? { structuredInput } : {}),
+          ...(locations.length > 0 ? { locations } : {}),
+          ...(command ? { command } : {}),
+          ...(summary ? { summary } : {}),
+          ...(mcpServer ? { mcpServer } : {}),
+          ...(mcpTool ? { mcpTool } : {}),
+        })
+
         out.push({
           ...base,
           kind: 'tool_call',
           callId,
           name,
+          toolKind,
           ...(summary ? { summary } : {}),
           status: 'running',
           ...(inputPreview ? { inputPreview } : {}),
+          ...(viewPayload !== undefined ? { viewPayload } : {}),
           ...(rawInput !== undefined ? { rawInput } : {}),
+          ...(locations.length > 0 ? { locations } : {}),
+          ...(diff ? { diff } : {}),
+          ...(command ? { command } : {}),
+          ...(mcpServer ? { mcpServer } : {}),
+          ...(mcpTool ? { mcpTool } : {}),
+          ...(parentToolCallId ? { parentToolCallId } : {}),
           ...(isSubagent !== undefined ? { isSubagent } : {}),
           ...(childSessionId ? { childSessionId } : {}),
+          ...(delegatedChildSessionId ? { delegatedChildSessionId } : {}),
+          ...(originChildSessionId ? { originChildSessionId } : {}),
         })
         break
       }
@@ -1798,28 +4883,122 @@ export function normalizeDshEventsToMetis(
             : data.content !== undefined
               ? data.content
               : data.output
+        const fullOutputText = extractFullOutputText(rawOutput) ?? errorReason
         const outputPreview = stringifyPreview(rawOutput) ?? errorReason
+        const outputTail = extractOutputTail({
+          explicitOutputTail: data.outputTail ?? meta?.outputTail,
+          fullOutputText,
+        })
         const durationMs = finiteNumber(meta?.durationMs) ?? finiteNumber(data.durationMs)
         const exitCode = finiteNumber(meta?.exitCode) ?? finiteNumber(data.exitCode)
-        const childSessionId =
-          optStr(meta?.childSessionId) ?? optStr(meta?.sessionId) ?? optStr(data.childSessionId)
-        const isSubagent =
-          meta?.isSubagent === true || data.isSubagent === true || childSessionId !== undefined
-            ? true
-            : undefined
+        const parentToolCallId = optStr(meta?.parentToolCallId) ?? optStr(data.parentToolCallId)
+        const priorCtx = toolContextByCallId.get(callId)
+
+        const rawOriginChildId =
+          optStr(meta?.originChildSessionId) ?? optStr(data.originChildSessionId)
+        let isSubagent: boolean | undefined
+        let delegatedChildSessionId: string | undefined
+        let originChildSessionId: string | undefined
+        let childSessionId: string | undefined
+
+        if (rawOriginChildId && rawOriginChildId !== sessionId) {
+          originChildSessionId = rawOriginChildId
+          isSubagent = false
+          childSessionId = rawOriginChildId
+        } else {
+          const rawDelegatedId =
+            optStr(meta?.delegatedChildSessionId) ??
+            optStr(data.delegatedChildSessionId) ??
+            optStr(meta?.childSessionId) ??
+            optStr(meta?.sessionId) ??
+            optStr(data.childSessionId)
+          if (meta?.isSubagent === true || data.isSubagent === true || rawDelegatedId !== undefined) {
+            isSubagent = true
+            if (rawDelegatedId) {
+              delegatedChildSessionId = rawDelegatedId
+              childSessionId = rawDelegatedId
+            }
+          }
+        }
+
+        const parsedMcp = parseMcpToolMetadata(name, data)
+        const mcpServer = parsedMcp.mcpServer ?? priorCtx?.mcpServer
+        const mcpTool = parsedMcp.mcpTool ?? priorCtx?.mcpTool
+        const rawToolKind = optStr(data.toolKind) ?? optStr(meta?.toolKind)
+        const toolKind = classifyMetisToolKind({
+          name,
+          ...(rawToolKind ? { rawKind: rawToolKind } : {}),
+          ...(isSubagent !== undefined ? { isSubagent } : {}),
+          ...(mcpServer ? { mcpServer } : {}),
+        })
+        const locations = extractToolLocations(
+          meta?.locations ?? data.locations,
+          undefined,
+          undefined,
+          undefined,
+        )
+        const diff = extractToolDiffPreview({
+          explicitDiff: meta?.diff ?? data.diff,
+          name,
+          toolKind,
+          fallbackPath: locations[0]?.path,
+        })
+        if (
+          diff?.path &&
+          locations.length < MAX_TOOL_LOCATIONS &&
+          !locations.some((loc) => loc.path === diff.path)
+        ) {
+          locations.push({ path: diff.path })
+        }
+        const effectiveLocations = locations.length > 0 ? locations : (priorCtx?.locations ?? [])
+        const viewPayload =
+          parseMetisToolViewPayload(data.viewPayload ?? meta?.viewPayload) ??
+          buildMetisToolViewPayload({
+            name,
+            toolKind,
+            status: isError ? 'error' : 'done',
+            ...(priorCtx?.summary ? { summary: priorCtx.summary } : {}),
+            ...(priorCtx?.rawInput !== undefined ? { rawInput: priorCtx.rawInput } : {}),
+            ...(priorCtx?.structuredInput ? { structuredInput: priorCtx.structuredInput } : {}),
+            ...(rawOutput !== undefined ? { rawOutput } : {}),
+            ...(fullOutputText !== undefined ? { fullOutputText } : {}),
+            ...(meta?.diff !== undefined
+              ? { explicitDiff: meta.diff }
+              : data.diff !== undefined
+                ? { explicitDiff: data.diff }
+                : {}),
+            locations: effectiveLocations,
+            ...(priorCtx?.command ? { command: priorCtx.command } : {}),
+            ...(optStr(meta?.cwd) ?? optStr(data.cwd)
+              ? { cwd: optStr(meta?.cwd) ?? optStr(data.cwd) }
+              : {}),
+            ...(exitCode !== undefined ? { exitCode } : {}),
+            ...(mcpServer ? { mcpServer } : {}),
+            ...(mcpTool ? { mcpTool } : {}),
+          })
 
         out.push({
           ...base,
           kind: 'tool_call',
           callId,
           name,
+          toolKind,
           status: isError ? 'error' : 'done',
           ...(outputPreview ? { outputPreview } : {}),
+          ...(outputTail !== undefined ? { outputTail } : {}),
+          ...(viewPayload !== undefined ? { viewPayload } : {}),
           ...(rawOutput !== undefined ? { rawOutput } : {}),
           ...(durationMs !== undefined ? { durationMs } : {}),
           ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(locations.length > 0 ? { locations } : {}),
+          ...(diff ? { diff } : {}),
+          ...(mcpServer ? { mcpServer } : {}),
+          ...(mcpTool ? { mcpTool } : {}),
+          ...(parentToolCallId ? { parentToolCallId } : {}),
           ...(isSubagent !== undefined ? { isSubagent } : {}),
           ...(childSessionId ? { childSessionId } : {}),
+          ...(delegatedChildSessionId ? { delegatedChildSessionId } : {}),
+          ...(originChildSessionId ? { originChildSessionId } : {}),
         })
         break
       }
@@ -1830,12 +5009,16 @@ export function normalizeDshEventsToMetis(
         const name = stripLeadingSlash(rawName)
         if (commandId) commandNameById.set(commandId, name)
         const args = typeof data.args === 'string' && data.args.length > 0 ? data.args : undefined
+        if (commandId && args !== undefined) commandArgsById.set(commandId, args)
+        const commandCategory =
+          parseMetisCommandCategory(data.commandCategory) ?? classifyMetisCommandCategory(name)
         out.push({
           ...base,
           kind: 'command_receipt',
           ...(commandId ? { commandId } : {}),
           name,
-          ...(args !== undefined ? { args } : {}),
+          ...(args !== undefined ? { args, commandArgs: args } : {}),
+          commandCategory,
           status: 'running',
         })
         break
@@ -1846,6 +5029,11 @@ export function normalizeDshEventsToMetis(
         const rawName =
           optStr(data.name) ?? (commandId ? commandNameById.get(commandId) : undefined) ?? 'command'
         const name = stripLeadingSlash(rawName)
+        const args =
+          (typeof data.args === 'string' && data.args.length > 0 ? data.args : undefined) ??
+          (commandId ? commandArgsById.get(commandId) : undefined)
+        const commandCategory =
+          parseMetisCommandCategory(data.commandCategory) ?? classifyMetisCommandCategory(name)
         const isError = data.kind === 'error' || data.status === 'error'
         const text = typeof data.text === 'string' ? data.text : undefined
         out.push({
@@ -1853,6 +5041,8 @@ export function normalizeDshEventsToMetis(
           kind: 'command_receipt',
           ...(commandId ? { commandId } : {}),
           name,
+          ...(args !== undefined ? { args, commandArgs: args } : {}),
+          commandCategory,
           status: isError ? 'error' : 'success',
           ...(text !== undefined ? { text } : {}),
         })

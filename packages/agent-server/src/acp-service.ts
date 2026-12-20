@@ -17,6 +17,7 @@ import {
   parseMetisNoticeSeverity,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
+  parseMetisPromptContentParts,
   parseMetisSessionArtifactKind,
   parseMetisSessionArtifactSource,
   sanitizeExternalElicitationUrl,
@@ -38,6 +39,7 @@ import {
   type MetisNoticeSeverity,
   type MetisPlanEntry,
   type MetisPlanSnapshot,
+  type MetisPromptContentPart,
   type MetisSessionArtifact,
   type MetisSessionArtifactContent,
   type ProviderQuotaSnapshot,
@@ -127,6 +129,7 @@ import {
   type AcpSlashCommand,
   type AcpSpawnFn,
   type AcpSubagentState,
+  type AcpTerminalExitStatus,
   type AcpTierInfo,
   type AcpToolCallSnapshot,
   type AcpTurnTelemetry,
@@ -377,8 +380,31 @@ export interface AcpArtifactUpdateSessionEvent {
   readonly changedIds?: readonly string[]
 }
 
+export interface AcpEnrichedToolCallSnapshot extends AcpToolCallSnapshot {
+  readonly originChildSessionId?: string
+  readonly delegatedChildSessionId?: string
+}
+
+export interface AcpMessageChunkSessionEvent {
+  readonly kind: 'message_chunk'
+  readonly sessionId: string
+  readonly role: 'user' | 'assistant'
+  readonly messageId?: string
+  readonly text: string
+  readonly attachments?: readonly AcpMessageAttachment[]
+  readonly contentParts?: readonly MetisPromptContentPart[]
+}
+
+export interface AcpToolCallSessionEvent {
+  readonly kind: 'tool_call'
+  readonly sessionId: string
+  readonly tool: AcpEnrichedToolCallSnapshot
+}
+
 export type AcpSessionEvent =
-  | NormalizedSessionEvent
+  | Exclude<NormalizedSessionEvent, { readonly kind: 'tool_call' | 'message_chunk' | 'terminal_output' }>
+  | AcpMessageChunkSessionEvent
+  | AcpToolCallSessionEvent
   | AcpBroadcastQuotaUpdateEvent
   | AcpQuestionRequestSessionEvent
   | AcpQuestionResolvedSessionEvent
@@ -570,6 +596,12 @@ interface PendingElicitationEntry {
   resolved: boolean
 }
 
+interface TrackedTerminalOutputSnapshot {
+  readonly output: string
+  readonly truncated: boolean
+  readonly exitStatus?: AcpTerminalExitStatus
+}
+
 interface TrackedSession {
   readonly sessionId: string
   readonly driverId: string
@@ -622,6 +654,8 @@ interface TrackedSession {
   readonly pendingPermissions: Map<string, PendingPermissionEntry>
   readonly pendingElicitations: Map<string, PendingElicitationEntry>
   readonly compactionSummaryBuffers: Map<string, string>
+  readonly terminalToToolCallId: Map<string, string>
+  readonly latestTerminalOutputs: Map<string, TrackedTerminalOutputSnapshot>
 }
 
 interface AgyChildHydrationState {
@@ -656,6 +690,7 @@ const MAX_NOTICE_CODE_CHARS = 120
 const MAX_NOTICE_MESSAGE_CHARS = 2_000
 const MAX_COMPACTION_SUMMARY_BYTES = 16 * 1024
 const MAX_COMPACTION_BUFFER_ENTRIES = 16
+const MAX_TRACKED_TERMINALS_PER_SESSION = 32
 const ACTIVE_COMPACTION_BUFFER_KEY = '__active__'
 
 // eslint-disable-next-line no-control-regex -- intentionally stripping terminal escape sequences and control characters
@@ -724,17 +759,55 @@ function hasCrossedResetBoundary(snapshot: QuotaSnapshot | undefined, nowMs: num
   return false
 }
 
+const UUID_PREFIXED_TOOL_CALL_RE =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i
+
 function mergeToolCallSnapshots(
-  prev: AcpToolCallSnapshot,
-  next: AcpToolCallSnapshot,
-): AcpToolCallSnapshot {
+  prev: AcpEnrichedToolCallSnapshot,
+  next: AcpEnrichedToolCallSnapshot,
+): AcpEnrichedToolCallSnapshot {
   const mergedRefs =
     next.referencedSessionIds && next.referencedSessionIds.length > 0
       ? next.referencedSessionIds
       : prev.referencedSessionIds
-  return {
+  const mergedTerminalIds =
+    next.terminalIds && next.terminalIds.length > 0
+      ? next.terminalIds
+      : prev.terminalIds
+  const effectiveStatus = next.status ?? prev.status
+  const isTerminalStatus =
+    effectiveStatus === 'completed' ||
+    effectiveStatus === 'failed' ||
+    effectiveStatus === 'cancelled'
+  const mergedStreaming = isTerminalStatus
+    ? (next.streaming === false || prev.streaming !== undefined ? false : undefined)
+    : next.streaming !== undefined
+      ? next.streaming
+      : prev.streaming
+  const mergedTruncated =
+    next.truncated !== undefined ? next.truncated : prev.truncated
+  const mergedOriginDriverId =
+    next.originChildDriverSessionId ?? prev.originChildDriverSessionId
+  const mergedOriginSessionId =
+    next.originChildSessionId ?? prev.originChildSessionId
+  const isChildOriginated = Boolean(mergedOriginDriverId || mergedOriginSessionId)
+  const mergedDelegatedSessionId = isChildOriginated
+    ? undefined
+    : (next.delegatedChildSessionId ?? prev.delegatedChildSessionId)
+  const mergedIsSubagentTool = isChildOriginated
+    ? false
+    : next.isSubagentTool !== undefined
+      ? next.isSubagentTool
+      : prev.isSubagentTool
+  const base: Record<string, unknown> = {
     ...prev,
     ...next,
+  }
+  if (isChildOriginated) {
+    delete base.delegatedChildSessionId
+  }
+  return {
+    ...(base as unknown as AcpEnrichedToolCallSnapshot),
     toolCallId: next.toolCallId,
     ...(next.name ?? prev.name ? { name: next.name ?? prev.name } : {}),
     ...(next.title || prev.title ? { title: next.title || prev.title } : {}),
@@ -764,11 +837,14 @@ function mergeToolCallSnapshots(
       ? { parentToolCallId: next.parentToolCallId ?? prev.parentToolCallId }
       : {}),
     ...(mergedRefs ? { referencedSessionIds: mergedRefs } : {}),
+    ...(mergedTerminalIds ? { terminalIds: mergedTerminalIds } : {}),
     ...(next.textContent !== undefined
       ? { textContent: next.textContent }
       : prev.textContent !== undefined
         ? { textContent: prev.textContent }
         : {}),
+    ...(mergedStreaming !== undefined ? { streaming: mergedStreaming } : {}),
+    ...(mergedTruncated !== undefined ? { truncated: mergedTruncated } : {}),
     ...(next.durationMs !== undefined
       ? { durationMs: next.durationMs }
       : prev.durationMs !== undefined
@@ -779,17 +855,10 @@ function mergeToolCallSnapshots(
       : prev.exitCode !== undefined
         ? { exitCode: prev.exitCode }
         : {}),
-    ...(next.originChildDriverSessionId ?? prev.originChildDriverSessionId
-      ? {
-          originChildDriverSessionId:
-            next.originChildDriverSessionId ?? prev.originChildDriverSessionId,
-        }
-      : {}),
-    ...(next.isSubagentTool !== undefined
-      ? { isSubagentTool: next.isSubagentTool }
-      : prev.isSubagentTool !== undefined
-        ? { isSubagentTool: prev.isSubagentTool }
-        : {}),
+    ...(mergedOriginDriverId ? { originChildDriverSessionId: mergedOriginDriverId } : {}),
+    ...(mergedOriginSessionId ? { originChildSessionId: mergedOriginSessionId } : {}),
+    ...(mergedDelegatedSessionId ? { delegatedChildSessionId: mergedDelegatedSessionId } : {}),
+    ...(mergedIsSubagentTool !== undefined ? { isSubagentTool: mergedIsSubagentTool } : {}),
   }
 }
 
@@ -1392,10 +1461,18 @@ async function isExistingDir(dirPath: string): Promise<boolean> {
 function resolvePromptBlocks(params: {
   readonly text?: string
   readonly blocks?: readonly AcpPromptBlock[]
+  readonly contentParts?: readonly MetisPromptContentPart[]
 }): readonly AcpPromptBlock[] {
   if (params.blocks && params.blocks.length > 0) {
+    const hasOrderedContentParts =
+      params.contentParts !== undefined && params.contentParts.length > 0
     const hasTextBlock = params.blocks.some((block) => block.type === 'text')
-    if (!hasTextBlock && typeof params.text === 'string' && params.text.trim().length > 0) {
+    if (
+      !hasOrderedContentParts &&
+      !hasTextBlock &&
+      typeof params.text === 'string' &&
+      params.text.trim().length > 0
+    ) {
       return [{ type: 'text', text: params.text }, ...params.blocks]
     }
     return params.blocks
@@ -1582,21 +1659,82 @@ function validatePromptBlocks(raw: unknown): readonly AcpPromptBlock[] {
   return out
 }
 
-function extractUserPromptContent(
+function sanitizeContentPartsForReplay(
+  parts: readonly MetisPromptContentPart[],
+  persistedImages: ReadonlyArray<{ readonly attachmentId?: string; readonly bytes: number }>,
+): MetisPromptContentPart[] {
+  let imageCursor = 0
+  const out: MetisPromptContentPart[] = []
+  for (const part of parts) {
+    if (part.type === 'image') {
+      const persisted = persistedImages[imageCursor]
+      imageCursor += 1
+      const receiptId = persisted?.attachmentId ?? part.receiptId
+      const sizeBytes =
+        persisted && persisted.bytes > 0
+          ? persisted.bytes
+          : part.sizeBytes !== undefined
+            ? part.sizeBytes
+            : part.dataBase64
+              ? decodedBase64Bytes(part.dataBase64)
+              : undefined
+      const safePreviewUrl =
+        part.previewUrl && !part.previewUrl.trim().toLowerCase().startsWith('data:')
+          ? part.previewUrl
+          : undefined
+      out.push({
+        type: 'image',
+        name: part.name,
+        mimeType: part.mimeType,
+        ...(sizeBytes !== undefined && sizeBytes > 0 ? { sizeBytes } : {}),
+        ...(part.width !== undefined ? { width: part.width } : {}),
+        ...(part.height !== undefined ? { height: part.height } : {}),
+        ...(receiptId ? { receiptId } : {}),
+        ...(safePreviewUrl ? { previewUrl: safePreviewUrl } : {}),
+      })
+    } else if (part.type === 'file') {
+      const sizeBytes =
+        part.sizeBytes !== undefined
+          ? part.sizeBytes
+          : part.dataBase64
+            ? decodedBase64Bytes(part.dataBase64)
+            : undefined
+      out.push({
+        type: 'file',
+        name: part.name,
+        mimeType: part.mimeType,
+        ...(sizeBytes !== undefined && sizeBytes > 0 ? { sizeBytes } : {}),
+        ...(part.receiptId ? { receiptId: part.receiptId } : {}),
+      })
+    } else {
+      out.push(part)
+    }
+  }
+  return out
+}
+
+export function extractUserPromptContent(
   blocks: readonly AcpPromptBlock[],
   persistImage?: (block: Extract<AcpPromptBlock, { type: 'image' }>) => {
     readonly attachmentId: string
     readonly bytes: number
   },
+  originalContentParts?: readonly MetisPromptContentPart[],
 ): {
   readonly text: string
   readonly attachments: readonly AcpMessageAttachment[]
+  readonly contentParts: readonly MetisPromptContentPart[]
 } {
   const textParts: string[] = []
   const attachments: AcpMessageAttachment[] = []
+  const blockDerivedParts: MetisPromptContentPart[] = []
+  const persistedImages: Array<{ readonly attachmentId?: string; readonly bytes: number }> = []
   for (const block of blocks) {
     if (block.type === 'text') {
-      if (block.text.length > 0) textParts.push(block.text)
+      if (block.text.length > 0) {
+        textParts.push(block.text)
+        blockDerivedParts.push({ type: 'text', text: block.text })
+      }
     } else if (block.type === 'image') {
       const name = optStr(block.name)
       if (persistImage) {
@@ -1608,6 +1746,14 @@ function extractUserPromptContent(
           ...(name ? { name } : {}),
           ...(stored.bytes > 0 ? { bytes: stored.bytes } : {}),
         })
+        persistedImages.push({ attachmentId: stored.attachmentId, bytes: stored.bytes })
+        blockDerivedParts.push({
+          type: 'image',
+          name: name ?? 'image',
+          mimeType: block.mimeType,
+          ...(stored.bytes > 0 ? { sizeBytes: stored.bytes } : {}),
+          receiptId: stored.attachmentId,
+        })
       } else {
         const bytes = decodedBase64Bytes(block.data)
         attachments.push({
@@ -1615,6 +1761,13 @@ function extractUserPromptContent(
           mediaType: block.mimeType,
           ...(name ? { name } : {}),
           ...(bytes > 0 ? { bytes } : {}),
+        })
+        persistedImages.push({ bytes })
+        blockDerivedParts.push({
+          type: 'image',
+          name: name ?? 'image',
+          mimeType: block.mimeType,
+          ...(bytes > 0 ? { sizeBytes: bytes } : {}),
         })
       }
     } else if (block.type === 'resource') {
@@ -1633,8 +1786,18 @@ function extractUserPromptContent(
           bytes,
           uri: block.resource.uri,
         })
+        blockDerivedParts.push({
+          type: 'file',
+          name: uploadedName,
+          mimeType: block.resource.mimeType ?? 'text/plain',
+          ...(bytes > 0 ? { sizeBytes: bytes } : {}),
+        })
       } else {
-        textParts.push(block.resource.text || block.resource.uri)
+        const resourceText = block.resource.text || block.resource.uri
+        textParts.push(resourceText)
+        if (resourceText.length > 0) {
+          blockDerivedParts.push({ type: 'text', text: resourceText })
+        }
       }
     } else if (block.type === 'resource_link') {
       attachments.push({
@@ -1643,11 +1806,22 @@ function extractUserPromptContent(
         ...(block.mimeType ? { mediaType: block.mimeType } : {}),
         uri: block.uri,
       })
+      blockDerivedParts.push({
+        type: 'resource_link',
+        uri: block.uri,
+        name: block.name ?? block.uri,
+        ...(block.mimeType ? { mimeType: block.mimeType } : {}),
+      })
     }
   }
+  const contentParts =
+    originalContentParts && originalContentParts.length > 0
+      ? sanitizeContentPartsForReplay(originalContentParts, persistedImages)
+      : blockDerivedParts
   return {
     text: textParts.join('\n'),
     attachments,
+    contentParts,
   }
 }
 
@@ -2310,6 +2484,7 @@ function diffHydratedTranscriptEvents(
       lastEmittedToolStatus.set(toolCallId, ev.tool.status)
       continue
     }
+    if (ev.kind === 'terminal_output') continue
     const sig = eventSignature(ev)
     const occ = (seenInSnapshot.get(sig) ?? 0) + 1
     seenInSnapshot.set(sig, occ)
@@ -3920,6 +4095,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),
       compactionSummaryBuffers: new Map(),
+      terminalToToolCallId: new Map(),
+      latestTerminalOutputs: new Map(),
     }
     this.trackedSessions.set(sessionKey, tracked)
     await this.ensureEnginePermissionBaseline(tracked)
@@ -4171,6 +4348,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly sessionId: string
     readonly text?: string
     readonly blocks?: readonly AcpPromptBlock[]
+    readonly contentParts?: readonly MetisPromptContentPart[]
     readonly idempotencyKey?: string
   }): { readonly accepted: true } {
     const tracked = this.trackedSessions.get(params.sessionId)
@@ -4245,6 +4423,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly sessionId: string
     readonly text?: string
     readonly blocks?: readonly AcpPromptBlock[]
+    readonly contentParts?: readonly MetisPromptContentPart[]
     readonly idempotencyKey?: string
   }): Promise<{
     readonly turnId: string
@@ -4280,10 +4459,19 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       await this.ensureSessionLive(tracked)
     }
 
-    const { text: userText, attachments: userAttachments } = extractUserPromptContent(
+    const {
+      text: userText,
+      attachments: userAttachments,
+      contentParts: userContentParts,
+    } = extractUserPromptContent(
       blocks,
       (imgBlock) => this.persistImageAttachment(tracked.sessionId, imgBlock),
+      params.contentParts,
     )
+    const shouldEmitContentParts =
+      (params.contentParts !== undefined && params.contentParts.length > 0) ||
+      userContentParts.some((part) => part.type !== 'text') ||
+      userContentParts.length > 1
     const turnStartTs = this.now()
     this.appendTrackedEvent(
       tracked,
@@ -4294,6 +4482,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         messageId: params.idempotencyKey ?? `user-${randomUUID()}`,
         text: userText,
         ...(userAttachments.length > 0 ? { attachments: userAttachments } : {}),
+        ...(shouldEmitContentParts && userContentParts.length > 0
+          ? { contentParts: userContentParts }
+          : {}),
       },
       turnStartTs,
     )
@@ -4887,6 +5078,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       if (item) {
         this.cancelPendingInteractions(item, { emitEvents: false })
         item.compactionSummaryBuffers.clear()
+        item.terminalToToolCallId.clear()
+        item.latestTerminalOutputs.clear()
         item.state = 'idle'
         item.activePrompts = 0
       }
@@ -5118,6 +5311,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),
       compactionSummaryBuffers: new Map(),
+      terminalToToolCallId: new Map(),
+      latestTerminalOutputs: new Map(),
     }
 
     this.trackedSessions.set(newSessionId, forkedTracked)
@@ -5209,6 +5404,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.cancelPendingInteractions(tracked, { emitEvents: false })
     tracked.plan = null
     tracked.compactionSummaryBuffers.clear()
+    tracked.terminalToToolCallId.clear()
+    tracked.latestTerminalOutputs.clear()
     tracked.state = 'idle'
     tracked.lastActivityMs = this.now()
 
@@ -5279,6 +5476,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     for (const tracked of this.trackedSessions.values()) {
       this.cancelPendingInteractions(tracked, { emitEvents: false })
       tracked.compactionSummaryBuffers.clear()
+      tracked.terminalToToolCallId.clear()
+      tracked.latestTerminalOutputs.clear()
     }
     this.trackedSessions.clear()
     this.agyParentLastSyncAt.clear()
@@ -5614,6 +5813,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         pendingPermissions: new Map(),
         pendingElicitations: new Map(),
         compactionSummaryBuffers: new Map(),
+        terminalToToolCallId: new Map(),
+        latestTerminalOutputs: new Map(),
       }
       child.subagentTiming = updateSubagentTiming(undefined, nextState, ts, {
         stopReason: event.stopReason,
@@ -5839,6 +6040,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             pendingPermissions: new Map(),
             pendingElicitations: new Map(),
             compactionSummaryBuffers: new Map(),
+            terminalToToolCallId: new Map(),
+            latestTerminalOutputs: new Map(),
           }
           if (currentParent.archived && child.state === 'running') {
             child.state = 'idle'
@@ -6022,6 +6225,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       let maxAppendedTs: number | undefined
       for (const entry of toAppend) {
         const ev = entry.event
+        if (ev.kind === 'terminal_output') continue
         const eventTs =
           typeof entry.timestampMs === 'number' && Number.isFinite(entry.timestampMs)
             ? entry.timestampMs
@@ -6178,7 +6382,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           flushImmediately = true
         }
         break
-      case 'tool_call':
+      case 'tool_call': {
         if (tracked.origin === 'subagent' && tracked.subagentTiming?.active) {
           tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, tracked.state, ts)
         }
@@ -6188,7 +6392,20 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ) {
           void this.syncAgySubagentsForParent(tracked, { force: true }).catch(() => {})
         }
-        break
+        const attributedEvent = this.attributeToolCallEvent(tracked, event, ts)
+        const enrichedEvent = this.linkToolCallTerminals(tracked, attributedEvent)
+        this.appendTrackedEvent(tracked, enrichedEvent, ts)
+        if (flushImmediately) {
+          this.flushSessionNow(tracked)
+        } else {
+          this.scheduleSessionFlush(sessionKey)
+        }
+        return
+      }
+      case 'terminal_output': {
+        this.handleTerminalOutputEvent(tracked, event, ts)
+        return
+      }
       case 'message_chunk':
       case 'thought_chunk':
       case 'session_message':
@@ -6516,6 +6733,254 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     } else {
       this.scheduleSessionFlush(sessionKey)
     }
+  }
+
+  private resolveChildMetisSessionId(parent: TrackedSession, rawChildDriverId: string): string {
+    const trimmed = rawChildDriverId.trim()
+    if (this.trackedSessions.has(trimmed)) {
+      return trimmed
+    }
+    for (const candidate of this.trackedSessions.values()) {
+      if (candidate.parentSessionId === parent.sessionId && candidate.driverSessionId === trimmed) {
+        return candidate.sessionId
+      }
+    }
+    if (trimmed.startsWith('acp-')) {
+      return trimmed
+    }
+    const driverBased = makeAcpSubagentSessionId(parent.driverId, trimmed)
+    if (this.trackedSessions.has(driverBased)) {
+      return driverBased
+    }
+    if (this.usesAgyBrainSidecar(parent) && parent.driverId !== 'agy') {
+      const agyBased = makeAcpSubagentSessionId('agy', trimmed)
+      if (this.trackedSessions.has(agyBased)) {
+        return agyBased
+      }
+    }
+    return driverBased
+  }
+
+  private attributeToolCallEvent(
+    tracked: TrackedSession,
+    event: Extract<NormalizedSessionEvent, { readonly kind: 'tool_call' }>,
+    ts: number,
+  ): AcpToolCallSessionEvent {
+    const tool = event.tool
+    const uuidPrefixMatch = UUID_PREFIXED_TOOL_CALL_RE.exec(tool.toolCallId)
+    const rawOriginDriverId =
+      optStr(tool.originChildDriverSessionId) ?? (uuidPrefixMatch ? uuidPrefixMatch[1] : undefined)
+
+    // On a child session's own stream, a UUID prefix matching the session itself is
+    // not a leaked nested child tool.
+    if (
+      rawOriginDriverId &&
+      tracked.driverSessionId &&
+      rawOriginDriverId === tracked.driverSessionId
+    ) {
+      const { originChildDriverSessionId: _dropped, ...rest } = tool
+      return {
+        ...event,
+        tool: rest,
+      }
+    }
+
+    // Child-originated tool call leaked onto a parent stream: preserve explicit
+    // originChildDriverSessionId + resolved Metis originChildSessionId, force
+    // isSubagentTool: false, and never attach delegatedChildSessionId.
+    if (rawOriginDriverId) {
+      const originChildSessionId = this.resolveChildMetisSessionId(tracked, rawOriginDriverId)
+      const child = this.trackedSessions.get(originChildSessionId)
+      if (child && child.origin === 'subagent') {
+        child.lastActivityMs = Math.max(child.lastActivityMs, ts)
+        if (child.subagentTiming?.active) {
+          child.subagentTiming = updateSubagentTiming(child.subagentTiming, child.state, ts)
+        }
+      }
+      return {
+        ...event,
+        tool: {
+          ...tool,
+          originChildDriverSessionId: rawOriginDriverId,
+          originChildSessionId,
+          isSubagentTool: false,
+        },
+      }
+    }
+
+    // Genuine parent delegation tool with referencedSessionIds.
+    const firstRef = tool.referencedSessionIds?.find((id) => id.trim().length > 0)
+    if (firstRef && (tool.isSubagentTool === true || firstRef !== tracked.driverSessionId)) {
+      const delegatedChildSessionId = this.resolveChildMetisSessionId(tracked, firstRef)
+      return {
+        ...event,
+        tool: {
+          ...tool,
+          isSubagentTool: true,
+          delegatedChildSessionId,
+        },
+      }
+    }
+
+    return event
+  }
+
+  private linkToolCallTerminals(
+    tracked: TrackedSession,
+    event: AcpToolCallSessionEvent,
+  ): AcpToolCallSessionEvent {
+    const tool = event.tool
+    if (tool.terminalIds && tool.terminalIds.length > 0) {
+      for (const tid of tool.terminalIds) {
+        tracked.terminalToToolCallId.delete(tid)
+        tracked.terminalToToolCallId.set(tid, tool.toolCallId)
+      }
+      while (tracked.terminalToToolCallId.size > MAX_TRACKED_TERMINALS_PER_SESSION) {
+        const oldest = tracked.terminalToToolCallId.keys().next().value
+        if (oldest === undefined) break
+        tracked.terminalToToolCallId.delete(oldest)
+      }
+    }
+
+    const linkedTerminalIds: string[] = []
+    if (tool.terminalIds && tool.terminalIds.length > 0) {
+      linkedTerminalIds.push(...tool.terminalIds)
+    } else {
+      for (const [tid, mappedCallId] of tracked.terminalToToolCallId.entries()) {
+        if (mappedCallId === tool.toolCallId) {
+          linkedTerminalIds.push(tid)
+        }
+      }
+    }
+    if (linkedTerminalIds.length === 0) {
+      return event
+    }
+
+    let latestSnap: TrackedTerminalOutputSnapshot | undefined
+    for (let i = linkedTerminalIds.length - 1; i >= 0; i -= 1) {
+      const snap = tracked.latestTerminalOutputs.get(linkedTerminalIds[i]!)
+      if (snap) {
+        latestSnap = snap
+        break
+      }
+    }
+
+    const isTerminalStatus =
+      tool.status === 'completed' || tool.status === 'failed' || tool.status === 'cancelled'
+    const streaming = isTerminalStatus
+      ? false
+      : latestSnap?.exitStatus !== undefined
+        ? false
+        : true
+    const exitCode =
+      tool.exitCode !== undefined
+        ? tool.exitCode
+        : latestSnap?.exitStatus?.exitCode !== undefined &&
+            latestSnap.exitStatus.exitCode !== null
+          ? latestSnap.exitStatus.exitCode
+          : undefined
+    const textContent =
+      tool.textContent !== undefined
+        ? tool.textContent
+        : latestSnap && latestSnap.output.length > 0
+          ? latestSnap.output
+          : undefined
+    const truncated =
+      tool.truncated !== undefined ? tool.truncated : latestSnap?.truncated ? true : undefined
+
+    return {
+      ...event,
+      tool: {
+        ...tool,
+        terminalIds: linkedTerminalIds,
+        streaming,
+        ...(textContent !== undefined ? { textContent } : {}),
+        ...(truncated !== undefined ? { truncated } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+      },
+    }
+  }
+
+  private handleTerminalOutputEvent(
+    tracked: TrackedSession,
+    event: Extract<NormalizedSessionEvent, { readonly kind: 'terminal_output' }>,
+    ts: number,
+  ): void {
+    let target = tracked
+    if (!target.terminalToToolCallId.has(event.terminalId) && target.subagentChildren) {
+      for (const childRef of target.subagentChildren) {
+        const child = this.trackedSessions.get(childRef.id)
+        if (child?.terminalToToolCallId.has(event.terminalId)) {
+          target = child
+          break
+        }
+      }
+    }
+
+    target.latestTerminalOutputs.delete(event.terminalId)
+    target.latestTerminalOutputs.set(event.terminalId, {
+      output: event.output,
+      truncated: event.truncated,
+      ...(event.exitStatus !== undefined ? { exitStatus: event.exitStatus } : {}),
+    })
+    while (target.latestTerminalOutputs.size > MAX_TRACKED_TERMINALS_PER_SESSION) {
+      const oldest = target.latestTerminalOutputs.keys().next().value
+      if (oldest === undefined) break
+      target.latestTerminalOutputs.delete(oldest)
+    }
+
+    const toolCallId = target.terminalToToolCallId.get(event.terminalId)
+    if (!toolCallId) return
+
+    let existingEvent: AcpToolCallSessionEvent | undefined
+    for (let i = target.events.length - 1; i >= 0; i -= 1) {
+      const ev = target.events[i]?.event
+      if (ev?.kind === 'tool_call' && ev.tool.toolCallId === toolCallId) {
+        existingEvent = ev
+        break
+      }
+    }
+    if (!existingEvent) return
+
+    const prevTool = existingEvent.tool
+    const isTerminalStatus =
+      prevTool.status === 'completed' ||
+      prevTool.status === 'failed' ||
+      prevTool.status === 'cancelled'
+    const nextExitCode =
+      event.exitStatus?.exitCode !== undefined && event.exitStatus.exitCode !== null
+        ? event.exitStatus.exitCode
+        : prevTool.exitCode
+    const nextStreaming = isTerminalStatus ? false : event.exitStatus === undefined
+    const nextTruncated = event.truncated ? true : prevTool.truncated
+
+    if (
+      prevTool.textContent === event.output &&
+      prevTool.streaming === nextStreaming &&
+      prevTool.exitCode === nextExitCode &&
+      prevTool.truncated === nextTruncated
+    ) {
+      return
+    }
+
+    const updatedTool: AcpEnrichedToolCallSnapshot = {
+      ...prevTool,
+      textContent: event.output,
+      streaming: nextStreaming,
+      ...(nextTruncated !== undefined ? { truncated: nextTruncated } : {}),
+      ...(nextExitCode !== undefined ? { exitCode: nextExitCode } : {}),
+    }
+
+    this.appendTrackedEvent(
+      target,
+      {
+        kind: 'tool_call',
+        sessionId: existingEvent.sessionId,
+        tool: updatedTool,
+      },
+      ts,
+    )
+    this.scheduleSessionFlush(target.sessionId)
   }
 
   private handlePermissionRequest(
@@ -7403,7 +7868,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         events.push({
           seq: item.seq,
           timestamp: item.timestamp,
-          event: item.event as unknown as NormalizedSessionEvent,
+          event: item.event as unknown as AcpSessionEvent,
         })
         if (item.seq > maxSeq) maxSeq = item.seq
       }
@@ -7555,6 +8020,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),
       compactionSummaryBuffers: new Map(),
+      terminalToToolCallId: new Map(),
+      latestTerminalOutputs: new Map(),
     }
   }
 
@@ -7825,10 +8292,15 @@ export function createAcpFetchHandler(
         if (!sessionId) return jsonResponse({ error: 'missing_session_id' }, 400)
         const validatedBlocks =
           body.blocks !== undefined ? validatePromptBlocks(body.blocks) : undefined
+        const contentParts =
+          body.contentParts !== undefined
+            ? parseMetisPromptContentParts(body.contentParts)
+            : undefined
         const promptParams = {
           sessionId,
           text: typeof body.text === 'string' ? body.text : undefined,
           blocks: validatedBlocks,
+          ...(contentParts !== undefined ? { contentParts } : {}),
           idempotencyKey: optStr(body.idempotencyKey),
         }
         if (body.async === true) {

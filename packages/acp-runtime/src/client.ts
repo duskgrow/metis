@@ -17,6 +17,12 @@ import {
   normalizeSessionUpdate,
   normalizeSlashCommands,
 } from './normalizer.ts'
+import {
+  AcpTerminalManager,
+  type AcpTerminalOutputUpdate,
+  type AcpTerminalSpawnFn,
+} from './terminal-manager.ts'
+export * from './terminal-manager.ts'
 import type {
   AcpAgentCapabilities,
   AcpAuthMethod,
@@ -65,6 +71,10 @@ export interface AcpClientOptions {
   readonly onAuthStatusUpdate?: (status: AcpAuthStatusResult) => void
   readonly onPermissionRequest?: (req: AcpPermissionRequest) => Promise<AcpPermissionResponse> | AcpPermissionResponse
   readonly onElicitationRequest?: (req: AcpElicitationRequest) => Promise<AcpElicitationResponse> | AcpElicitationResponse
+  readonly onTerminalOutput?: (update: AcpTerminalOutputUpdate) => void
+  readonly terminalSpawn?: AcpTerminalSpawnFn
+  readonly terminalMaxConcurrent?: number
+  readonly terminalOutputThrottleMs?: number
   readonly onClose?: (error?: Error) => void
 }
 
@@ -245,6 +255,8 @@ export class AcpClient {
   private readonly onAuthStatusUpdate?: (status: AcpAuthStatusResult) => void
   private readonly onPermissionRequest?: AcpClientOptions['onPermissionRequest']
   private readonly onElicitationRequest?: AcpClientOptions['onElicitationRequest']
+  private readonly onTerminalOutput?: AcpClientOptions['onTerminalOutput']
+  private readonly terminalManager: AcpTerminalManager
 
   private capabilitiesValue?: AcpAgentCapabilities
   private authMethodsValue: readonly AcpAuthMethod[] = []
@@ -261,6 +273,32 @@ export class AcpClient {
     this.onAuthStatusUpdate = options.onAuthStatusUpdate
     this.onPermissionRequest = options.onPermissionRequest
     this.onElicitationRequest = options.onElicitationRequest
+    this.onTerminalOutput = options.onTerminalOutput
+    this.terminalManager = new AcpTerminalManager({
+      now: this.now,
+      ...(options.terminalSpawn ? { spawnProcess: options.terminalSpawn } : {}),
+      ...(options.terminalMaxConcurrent !== undefined
+        ? { maxConcurrentTerminals: options.terminalMaxConcurrent }
+        : {}),
+      ...(options.terminalOutputThrottleMs !== undefined
+        ? { outputThrottleMs: options.terminalOutputThrottleMs }
+        : {}),
+      onTerminalOutput: (update) => {
+        try {
+          this.onTerminalOutput?.(update)
+        } catch {
+          // Keep wire alive even if a subscriber throws.
+        }
+        this.emit({
+          kind: 'terminal_output',
+          ...(update.sessionId ? { sessionId: update.sessionId } : {}),
+          terminalId: update.terminalId,
+          output: update.output,
+          truncated: update.truncated,
+          ...(update.exitStatus !== undefined ? { exitStatus: update.exitStatus } : {}),
+        })
+      },
+    })
 
     this.rpc = new NdjsonJsonRpcConnection({
       input: options.transport.input,
@@ -269,6 +307,7 @@ export class AcpClient {
       onRequest: (method, params) => this.handleAgentRequest(method, params),
       onNotification: (method, params) => this.handleAgentNotification(method, params),
       onClose: (err) => {
+        this.terminalManager.dispose()
         const errorPayload = {
           code: err instanceof JsonRpcError ? err.code : -32099,
           message: err?.message || 'ACP process closed unexpectedly',
@@ -328,6 +367,7 @@ export class AcpClient {
             },
             capabilities: {
               ...(advertiseTerminalAuth ? { auth: { terminal: {} } } : {}),
+              terminal: true,
               elicitation: { form: {}, url: {} },
               plan: {},
               subagents: {},
@@ -342,6 +382,7 @@ export class AcpClient {
             },
             clientCapabilities: {
               ...(advertiseTerminalAuth ? { auth: { terminal: true } } : {}),
+              terminal: true,
               elicitation: { form: {}, url: {} },
               plan: {},
               subagents: {},
@@ -745,6 +786,7 @@ export class AcpClient {
   }
 
   close(): void {
+    this.terminalManager.dispose()
     this.rpc.close()
     this.transport.dispose()
   }
@@ -926,6 +968,26 @@ export class AcpClient {
         return { action: 'cancel' } satisfies AcpElicitationResponse
       }
       return this.onElicitationRequest(req)
+    }
+
+    if (method === 'terminal/create') {
+      return this.terminalManager.create(params)
+    }
+
+    if (method === 'terminal/output') {
+      return this.terminalManager.output(params)
+    }
+
+    if (method === 'terminal/wait_for_exit') {
+      return this.terminalManager.waitForExit(params)
+    }
+
+    if (method === 'terminal/kill') {
+      return this.terminalManager.kill(params)
+    }
+
+    if (method === 'terminal/release') {
+      return this.terminalManager.release(params)
     }
 
     throw new JsonRpcError(-32601, `Client method not supported: ${method}`)

@@ -1,6 +1,7 @@
 import {
   DEFAULT_HOST_RUNTIME_CAPABILITIES,
   METIS_RUNTIME_ROUTES,
+  formatMetisInlineContextPart,
   parseHostAuthTerminalState,
   parseHostEngineAuthState,
   parseHostEngineProtocol,
@@ -10,14 +11,18 @@ import {
   parseHostPromptDeliveryMode,
   parseHostSessionConfigOptionType,
   parseHostSessionState,
+  parseMetisCommandCategory,
   parseMetisCompactionStatus,
   parseMetisElicitationAction,
   parseMetisNoticeSeverity,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
+  parseMetisPromptContentParts,
   parseMetisQuestionMode,
   parseMetisSessionArtifactKind,
   parseMetisSessionArtifactSource,
+  parseMetisToolKind,
+  parseMetisToolViewPayload,
   parseQuotaErrorCode,
   parseQuotaMeterStatus,
   parseQuotaPoolState,
@@ -99,10 +104,14 @@ import {
   type MetisPermissionRequestOption,
   type MetisPlanEntry,
   type MetisPlanSnapshot,
+  type MetisPromptContentPart,
   type MetisSessionArtifact,
   type MetisSessionArtifactContent,
   type MetisSessionEvent,
   type MetisSessionEventBase,
+  type MetisToolDiffPreview,
+  type MetisToolLocation,
+  type MetisToolViewPayload,
   type MetisTurnTelemetry,
   type ProviderQuotaSnapshot,
   type QuotaCreditsSummary,
@@ -118,6 +127,14 @@ import {
   type SlashCommandSource,
   type SlashCommandStatePatch,
 } from '@metis/protocol'
+
+export {
+  formatMetisInlineContextPart,
+  parseMetisPromptContentParts,
+  parseMetisToolViewPayload,
+  type MetisPromptContentPart,
+  type MetisToolViewPayload,
+}
 
 export interface RuntimeJsonTransport {
   fetchJson(path: string, init?: RequestInit): Promise<unknown>
@@ -1658,6 +1675,60 @@ function normalizeMessageAttachments(raw: unknown): MetisMessageAttachment[] | u
   return attachments.length > 0 ? attachments : undefined
 }
 
+function normalizeToolLocations(raw: unknown): MetisToolLocation[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: MetisToolLocation[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (out.length >= 32) break
+    if (!isRecord(item)) continue
+    const path = nonEmptyString(item.path)
+    if (!path) continue
+    const line = nonNegativeInt(item.line)
+    const rawEndLine = nonNegativeInt(item.endLine)
+    const endLine =
+      rawEndLine !== undefined && (line === undefined || rawEndLine >= line)
+        ? rawEndLine
+        : undefined
+    const key = `${path}\0${line ?? ''}\0${endLine ?? ''}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      path,
+      ...(line !== undefined ? { line } : {}),
+      ...(endLine !== undefined ? { endLine } : {}),
+    })
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function normalizeToolDiffPreview(raw: unknown): MetisToolDiffPreview | undefined {
+  if (!isRecord(raw)) return undefined
+  const path = nonEmptyString(raw.path)
+  const unified = typeof raw.unified === 'string' && raw.unified.length > 0 ? raw.unified : undefined
+  const before = typeof raw.before === 'string' ? raw.before : undefined
+  const after = typeof raw.after === 'string' ? raw.after : undefined
+  const added = nonNegativeInt(raw.added)
+  const removed = nonNegativeInt(raw.removed)
+  if (
+    unified === undefined &&
+    before === undefined &&
+    after === undefined &&
+    added === undefined &&
+    removed === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(path !== undefined ? { path } : {}),
+    ...(unified !== undefined ? { unified } : {}),
+    ...(before !== undefined ? { before } : {}),
+    ...(after !== undefined ? { after } : {}),
+    ...(added !== undefined ? { added } : {}),
+    ...(removed !== undefined ? { removed } : {}),
+  }
+}
+
 function normalizeMetisSessionEvent(
   raw: unknown,
   fallbackSessionId: string,
@@ -1678,7 +1749,8 @@ function normalizeMetisSessionEvent(
 
   switch (kind) {
     case 'user_message': {
-      if (typeof raw.text !== 'string') return undefined
+      const contentParts = parseMetisPromptContentParts(raw.contentParts)
+      if (typeof raw.text !== 'string' && contentParts === undefined) return undefined
       const id = nonEmptyString(raw.id)
       const mode = parseHostPromptDeliveryMode(raw.mode)
       const attachments = normalizeMessageAttachments(raw.attachments)
@@ -1689,8 +1761,9 @@ function normalizeMetisSessionEvent(
         ...base,
         kind: 'user_message',
         ...(id !== undefined ? { id } : {}),
-        text: raw.text,
+        text: typeof raw.text === 'string' ? raw.text : '',
         ...(attachments !== undefined ? { attachments } : {}),
+        ...(contentParts !== undefined ? { contentParts } : {}),
         ...(mode !== undefined ? { mode } : {}),
         ...(subagentRole !== undefined ? { subagentRole } : {}),
         ...(isChunk !== undefined ? { isChunk } : {}),
@@ -1749,14 +1822,30 @@ function normalizeMetisSessionEvent(
         typeof raw.status === 'string' && TOOL_CALL_STATUSES.has(raw.status)
           ? (raw.status as 'running' | 'done' | 'error')
           : 'running'
-      const toolKind = nonEmptyString(raw.toolKind)
+      const toolKind = parseMetisToolKind(raw.toolKind) ?? nonEmptyString(raw.toolKind)
       const summary = typeof raw.summary === 'string' ? raw.summary : undefined
       const inputPreview = typeof raw.inputPreview === 'string' ? raw.inputPreview : undefined
       const outputPreview = typeof raw.outputPreview === 'string' ? raw.outputPreview : undefined
+      const outputTail =
+        typeof raw.outputTail === 'string' && raw.outputTail.length > 0
+          ? raw.outputTail.length > 16_384
+            ? raw.outputTail.slice(raw.outputTail.length - 16_384)
+            : raw.outputTail
+          : undefined
+      const streaming = typeof raw.streaming === 'boolean' ? raw.streaming : undefined
+      const viewPayload = parseMetisToolViewPayload(raw.viewPayload)
       const durationMs = finiteNumber(raw.durationMs)
       const exitCode = finiteNumber(raw.exitCode)
+      const locations = normalizeToolLocations(raw.locations)
+      const diff = normalizeToolDiffPreview(raw.diff)
+      const command = nonEmptyString(raw.command)
+      const mcpServer = nonEmptyString(raw.mcpServer)
+      const mcpTool = nonEmptyString(raw.mcpTool)
+      const parentToolCallId = nonEmptyString(raw.parentToolCallId)
       const isSubagent = typeof raw.isSubagent === 'boolean' ? raw.isSubagent : undefined
       const childSessionId = nonEmptyString(raw.childSessionId)
+      const delegatedChildSessionId = nonEmptyString(raw.delegatedChildSessionId)
+      const originChildSessionId = nonEmptyString(raw.originChildSessionId)
       return {
         ...base,
         kind: 'tool_call',
@@ -1767,12 +1856,23 @@ function normalizeMetisSessionEvent(
         status,
         ...(inputPreview !== undefined ? { inputPreview } : {}),
         ...(outputPreview !== undefined ? { outputPreview } : {}),
+        ...(outputTail !== undefined ? { outputTail } : {}),
+        ...(streaming !== undefined ? { streaming } : {}),
+        ...(viewPayload !== undefined ? { viewPayload } : {}),
         ...(raw.rawInput !== undefined ? { rawInput: raw.rawInput } : {}),
         ...(raw.rawOutput !== undefined ? { rawOutput: raw.rawOutput } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(locations !== undefined ? { locations } : {}),
+        ...(diff !== undefined ? { diff } : {}),
+        ...(command !== undefined ? { command } : {}),
+        ...(mcpServer !== undefined ? { mcpServer } : {}),
+        ...(mcpTool !== undefined ? { mcpTool } : {}),
+        ...(parentToolCallId !== undefined ? { parentToolCallId } : {}),
         ...(isSubagent !== undefined ? { isSubagent } : {}),
         ...(childSessionId !== undefined ? { childSessionId } : {}),
+        ...(delegatedChildSessionId !== undefined ? { delegatedChildSessionId } : {}),
+        ...(originChildSessionId !== undefined ? { originChildSessionId } : {}),
       }
     }
     case 'permission_request': {
@@ -1866,6 +1966,8 @@ function normalizeMetisSessionEvent(
       if (!name) return undefined
       const commandId = nonEmptyString(raw.commandId)
       const args = typeof raw.args === 'string' ? raw.args : undefined
+      const commandArgs = typeof raw.commandArgs === 'string' ? raw.commandArgs : undefined
+      const commandCategory = parseMetisCommandCategory(raw.commandCategory)
       const status =
         typeof raw.status === 'string' && COMMAND_RECEIPT_STATUSES.has(raw.status)
           ? (raw.status as 'running' | 'success' | 'error')
@@ -1877,6 +1979,8 @@ function normalizeMetisSessionEvent(
         ...(commandId !== undefined ? { commandId } : {}),
         name,
         ...(args !== undefined ? { args } : {}),
+        ...(commandArgs !== undefined ? { commandArgs } : {}),
+        ...(commandCategory !== undefined ? { commandCategory } : {}),
         status,
         ...(text !== undefined ? { text } : {}),
       }
@@ -2621,6 +2725,9 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       }
       if (req.resourceLinks !== undefined && req.resourceLinks.length > 0) {
         payload.resourceLinks = req.resourceLinks
+      }
+      if (req.contentParts !== undefined && req.contentParts.length > 0) {
+        payload.contentParts = req.contentParts
       }
       if (mode !== undefined) payload.mode = mode
       if (req.requestId !== undefined) payload.requestId = req.requestId

@@ -2,11 +2,14 @@ import { randomUUID } from 'node:crypto'
 import {
   HOST_PERMISSION_DECISIONS,
   HOST_PERMISSION_MODES,
+  MAX_METIS_PROMPT_CONTENT_PARTS,
   METIS_RUNTIME_ROUTES,
+  formatMetisInlineContextPart,
   parseHostPermissionDecision,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseMetisElicitationAction,
+  parseMetisPromptContentParts,
   parseSlashCommandLine,
   sanitizeExternalElicitationUrl,
   type HostAuthTerminalCancelRequest,
@@ -79,6 +82,7 @@ import {
   type MetisPermissionRequestOption,
   type MetisPlanSnapshot,
   type MetisPromptAttachment,
+  type MetisPromptContentPart,
   type MetisPromptResourceLink,
   type MetisSessionArtifact,
   type MetisSessionArtifactContent,
@@ -378,6 +382,12 @@ export type DshPromptContentPartLike =
       readonly type: 'image'
       readonly mediaType: string
       readonly data: string
+      readonly name?: string
+    }
+  | {
+      readonly type: 'image'
+      readonly receiptId: string
+      readonly mediaType?: string
       readonly name?: string
     }
   | { readonly type: 'file'; readonly receiptId: string }
@@ -923,6 +933,7 @@ export interface AcpEngineServiceLike {
     readonly sessionId: string
     readonly text: string
     readonly blocks?: readonly AcpPromptBlockLike[]
+    readonly contentParts?: readonly MetisPromptContentPart[]
     readonly idempotencyKey?: string
   }): { readonly accepted: true } | Promise<{ readonly accepted: true }>
   cancelSession?(sessionId: string): void | Promise<void>
@@ -1733,10 +1744,140 @@ function extractDshProjectionMetadata(
   }
 }
 
-function buildDshPromptContent(
+type InlineSegmentKind = 'raw_text' | 'inline_tag' | 'block_tag'
+
+interface PromptTextBufferState {
+  text: string
+  lastKind?: InlineSegmentKind
+}
+
+function appendPromptInlineSegment(
+  buf: PromptTextBufferState,
+  segment: string,
+  kind: InlineSegmentKind,
+): void {
+  if (segment.length === 0) return
+  if (buf.text.length === 0) {
+    buf.text = segment
+    buf.lastKind = kind
+    return
+  }
+  let sep = ''
+  if (buf.lastKind === 'raw_text' && kind === 'raw_text') {
+    sep = ''
+  } else if (buf.lastKind === 'block_tag' || kind === 'block_tag') {
+    sep = buf.text.endsWith('\n') || segment.startsWith('\n') ? '' : '\n'
+  } else {
+    sep = /\s$/.test(buf.text) || /^\s/.test(segment) ? '' : ' '
+  }
+  buf.text += sep + segment
+  buf.lastKind = kind
+}
+
+function flushPromptTextBuffer(buf: PromptTextBufferState): string | undefined {
+  const current = buf.text
+  buf.text = ''
+  buf.lastKind = undefined
+  return current.trim().length > 0 ? current : undefined
+}
+
+export function buildDshPromptContent(
   text: string,
   attachments?: readonly MetisPromptAttachment[],
+  contentParts?: readonly MetisPromptContentPart[],
 ): DshPromptContentPartLike[] {
+  if (Array.isArray(contentParts) && contentParts.length > 0) {
+    const out: DshPromptContentPartLike[] = []
+    const buf: PromptTextBufferState = { text: '' }
+    const flushText = (): void => {
+      const flushed = flushPromptTextBuffer(buf)
+      if (flushed !== undefined) {
+        out.push({ type: 'text', text: flushed })
+      }
+    }
+
+    for (const part of contentParts) {
+      if (part.type === 'text') {
+        appendPromptInlineSegment(buf, part.text, 'raw_text')
+      } else if (
+        part.type === 'file_ref' ||
+        part.type === 'pasted_text' ||
+        part.type === 'quote' ||
+        part.type === 'resource_link'
+      ) {
+        const formatted = formatMetisInlineContextPart(part)
+        const kind: InlineSegmentKind =
+          part.type === 'pasted_text' ||
+          part.type === 'quote' ||
+          (part.type === 'file_ref' && Boolean(part.snippet && part.snippet.length > 0)) ||
+          (part.type === 'resource_link' &&
+            Boolean(part.description && part.description.length > 0))
+            ? 'block_tag'
+            : 'inline_tag'
+        appendPromptInlineSegment(buf, formatted, kind)
+      } else if (part.type === 'image') {
+        flushText()
+        const receiptId = optStr(part.receiptId)
+        const mediaType = optStr(part.mimeType)?.toLowerCase()
+        const name = optStr(part.name)
+        if (receiptId) {
+          out.push({
+            type: 'image',
+            receiptId,
+            ...(mediaType ? { mediaType } : {}),
+            ...(name ? { name } : {}),
+          })
+        } else if (
+          mediaType &&
+          ALLOWED_PROMPT_IMAGE_MEDIA_TYPES.has(mediaType) &&
+          typeof part.dataBase64 === 'string' &&
+          part.dataBase64.length > 0 &&
+          isValidBase64Payload(part.dataBase64)
+        ) {
+          out.push({
+            type: 'image',
+            mediaType,
+            data: part.dataBase64,
+            ...(name ? { name } : {}),
+          })
+        }
+      } else if (part.type === 'file') {
+        const receiptId = optStr(part.receiptId)
+        if (receiptId) {
+          flushText()
+          out.push({ type: 'file', receiptId })
+        } else if (
+          typeof part.dataBase64 === 'string' &&
+          part.dataBase64.length > 0 &&
+          isValidBase64Payload(part.dataBase64) &&
+          isAcpTextCompatibleMime(part.mimeType)
+        ) {
+          try {
+            const decodedBytes = Buffer.from(part.dataBase64, 'base64')
+            if (decodedBytes.includes(0)) continue
+            const decodedText = new TextDecoder('utf-8', { fatal: true }).decode(decodedBytes)
+            appendPromptInlineSegment(
+              buf,
+              formatMetisInlineContextPart({
+                type: 'file_ref',
+                path: optStr(part.name) ?? 'file.txt',
+                snippet: decodedText,
+              }),
+              'block_tag',
+            )
+          } catch {
+            // Non-UTF-8 file without DSH receiptId cannot be embedded inline.
+          }
+        }
+      }
+    }
+    flushText()
+    if (out.length === 0) {
+      out.push({ type: 'text', text })
+    }
+    return out
+  }
+
   const attachmentParts: DshPromptContentPartLike[] = []
   if (Array.isArray(attachments)) {
     for (const att of attachments) {
@@ -1794,11 +1935,118 @@ function isAcpTextCompatibleMime(mediaType: string | undefined): boolean {
   return base.startsWith('text/') || base === 'application/json' || base === 'application/xml'
 }
 
-function buildAcpPromptBlocks(
+export function buildAcpPromptBlocks(
   text: string,
   attachments?: readonly MetisPromptAttachment[],
   resourceLinks?: readonly MetisPromptResourceLink[],
+  contentParts?: readonly MetisPromptContentPart[],
 ): AcpPromptBlockLike[] | undefined {
+  if (Array.isArray(contentParts) && contentParts.length > 0) {
+    const out: AcpPromptBlockLike[] = []
+    const buf: PromptTextBufferState = { text: '' }
+    const flushText = (): void => {
+      const flushed = flushPromptTextBuffer(buf)
+      if (flushed !== undefined) {
+        out.push({ type: 'text', text: flushed })
+      }
+    }
+
+    for (const part of contentParts) {
+      if (part.type === 'text') {
+        appendPromptInlineSegment(buf, part.text, 'raw_text')
+      } else if (
+        part.type === 'file_ref' ||
+        part.type === 'pasted_text' ||
+        part.type === 'quote'
+      ) {
+        const formatted = formatMetisInlineContextPart(part)
+        const kind: InlineSegmentKind =
+          part.type === 'pasted_text' ||
+          part.type === 'quote' ||
+          (part.type === 'file_ref' && Boolean(part.snippet && part.snippet.length > 0))
+            ? 'block_tag'
+            : 'inline_tag'
+        appendPromptInlineSegment(buf, formatted, kind)
+      } else if (part.type === 'image') {
+        flushText()
+        const mimeType = optStr(part.mimeType)?.toLowerCase()
+        if (
+          !mimeType ||
+          !ALLOWED_PROMPT_IMAGE_MEDIA_TYPES.has(mimeType) ||
+          typeof part.dataBase64 !== 'string' ||
+          part.dataBase64.length === 0 ||
+          !isValidBase64Payload(part.dataBase64)
+        ) {
+          throw new HostRuntimeError(
+            400,
+            'BAD_REQUEST',
+            'ACP image content part requires a supported mimeType and valid base64 data',
+          )
+        }
+        const name = optStr(part.name)
+        out.push({
+          type: 'image',
+          mimeType,
+          data: part.dataBase64,
+          ...(name ? { name } : {}),
+        })
+      } else if (part.type === 'resource_link') {
+        flushText()
+        const uri = optStr(part.uri)
+        if (!uri) continue
+        const name = optStr(part.name)
+        const mimeType = optStr(part.mimeType)
+        out.push({
+          type: 'resource_link',
+          uri,
+          ...(name ? { name } : {}),
+          ...(mimeType ? { mimeType } : {}),
+        })
+      } else if (part.type === 'file') {
+        flushText()
+        const mimeType = optStr(part.mimeType)
+        if (
+          typeof part.dataBase64 === 'string' &&
+          part.dataBase64.length > 0 &&
+          isValidBase64Payload(part.dataBase64) &&
+          isAcpTextCompatibleMime(mimeType)
+        ) {
+          let decodedText: string
+          try {
+            const decodedBytes = Buffer.from(part.dataBase64, 'base64')
+            if (decodedBytes.includes(0)) {
+              throw new Error('binary NUL byte')
+            }
+            decodedText = new TextDecoder('utf-8', { fatal: true }).decode(decodedBytes)
+          } catch {
+            throw new HostRuntimeError(
+              400,
+              'UNSUPPORTED_OPERATION',
+              'ACP engine does not support binary file attachments',
+            )
+          }
+          const fileName = optStr(part.name) ?? 'file.txt'
+          out.push({
+            type: 'resource',
+            resource: {
+              uri: `file:///uploaded/${encodeURIComponent(fileName)}`,
+              mimeType: mimeType ?? 'text/plain',
+              text: decodedText,
+            },
+          })
+        } else {
+          throw new HostRuntimeError(
+            400,
+            'UNSUPPORTED_OPERATION',
+            'ACP engine does not support binary file attachments',
+          )
+        }
+      }
+    }
+    flushText()
+    return out.length > 0 ? out : undefined
+  }
+
   const hasAttachments = Array.isArray(attachments) && attachments.length > 0
   const hasLinks = Array.isArray(resourceLinks) && resourceLinks.length > 0
   if (!hasAttachments && !hasLinks) return undefined
@@ -2729,7 +2977,7 @@ export function createDshEngineRuntime(
       const effectiveSignal = signal ?? new AbortController().signal
       const delivery: 'queue' | 'steer' = req.mode === 'steer' ? 'steer' : 'queue'
       const requestId = optStr(req.requestId) ?? nextId()
-      const content = buildDshPromptContent(req.text, req.attachments)
+      const content = buildDshPromptContent(req.text, req.attachments, req.contentParts)
 
       if (req.isSubagent) {
         if (req.subagentMode === 'one-shot') {
@@ -4158,11 +4406,19 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
         )
       }
 
-      const blocks = buildAcpPromptBlocks(req.text, req.attachments, req.resourceLinks)
+      const blocks = buildAcpPromptBlocks(
+        req.text,
+        req.attachments,
+        req.resourceLinks,
+        req.contentParts,
+      )
       await acpService.startPromptAsync({
         sessionId: req.sessionId,
         text: req.text,
         ...(blocks ? { blocks } : {}),
+        ...(req.contentParts && req.contentParts.length > 0
+          ? { contentParts: req.contentParts }
+          : {}),
         ...(req.requestId ? { idempotencyKey: req.requestId } : {}),
       })
       return {
@@ -5620,6 +5876,156 @@ function parsePromptAttachments(raw: unknown): MetisPromptAttachment[] | undefin
   return out.length > 0 ? out : undefined
 }
 
+function parsePromptContentPartsStrict(raw: unknown): MetisPromptContentPart[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw)) {
+    throw new HostRuntimeError(400, 'BAD_REQUEST', 'Invalid contentParts: must be an array')
+  }
+  if (raw.length > MAX_METIS_PROMPT_CONTENT_PARTS) {
+    throw new HostRuntimeError(
+      400,
+      'BAD_REQUEST',
+      `Too many contentParts (max ${MAX_METIS_PROMPT_CONTENT_PARTS})`,
+    )
+  }
+  let mediaCount = 0
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.type !== 'string') {
+      throw new HostRuntimeError(400, 'BAD_REQUEST', 'Invalid contentParts entry')
+    }
+    switch (item.type) {
+      case 'text': {
+        if (typeof item.text !== 'string') {
+          throw new HostRuntimeError(400, 'BAD_REQUEST', 'Text content part requires string text')
+        }
+        break
+      }
+      case 'image': {
+        mediaCount += 1
+        if (mediaCount > MAX_PROMPT_ATTACHMENTS) {
+          throw new HostRuntimeError(
+            400,
+            'BAD_REQUEST',
+            `Too many media content parts (max ${MAX_PROMPT_ATTACHMENTS})`,
+          )
+        }
+        const mimeType = (optStr(item.mimeType) ?? optStr(item.mediaType))?.toLowerCase()
+        if (!mimeType || !ALLOWED_PROMPT_IMAGE_MEDIA_TYPES.has(mimeType)) {
+          throw new HostRuntimeError(
+            400,
+            'BAD_REQUEST',
+            'Image content part requires a supported mimeType (image/png, image/jpeg, image/webp, image/gif)',
+          )
+        }
+        const receiptId = optStr(item.receiptId)
+        const dataBase64 =
+          typeof item.dataBase64 === 'string' && item.dataBase64.length > 0
+            ? item.dataBase64
+            : undefined
+        if (!receiptId && !dataBase64) {
+          throw new HostRuntimeError(
+            400,
+            'BAD_REQUEST',
+            'Image content part requires dataBase64 or receiptId',
+          )
+        }
+        if (
+          dataBase64 !== undefined &&
+          (dataBase64.length > MAX_HOST_RUNTIME_BODY_BYTES ||
+            !isValidBase64Payload(dataBase64) ||
+            decodedBase64ByteLength(dataBase64) === 0 ||
+            decodedBase64ByteLength(dataBase64) > MAX_PROMPT_ATTACHMENT_BYTES)
+        ) {
+          throw new HostRuntimeError(
+            400,
+            'BAD_REQUEST',
+            'Image content part requires valid base64 data within size limit',
+          )
+        }
+        break
+      }
+      case 'file': {
+        mediaCount += 1
+        if (mediaCount > MAX_PROMPT_ATTACHMENTS) {
+          throw new HostRuntimeError(
+            400,
+            'BAD_REQUEST',
+            `Too many media content parts (max ${MAX_PROMPT_ATTACHMENTS})`,
+          )
+        }
+        const receiptId = optStr(item.receiptId)
+        const dataBase64 =
+          typeof item.dataBase64 === 'string' && item.dataBase64.length > 0
+            ? item.dataBase64
+            : undefined
+        if (!receiptId && !dataBase64) {
+          throw new HostRuntimeError(
+            400,
+            'BAD_REQUEST',
+            'File content part requires receiptId or dataBase64',
+          )
+        }
+        if (
+          dataBase64 !== undefined &&
+          (dataBase64.length > MAX_HOST_RUNTIME_BODY_BYTES ||
+            !isValidBase64Payload(dataBase64) ||
+            decodedBase64ByteLength(dataBase64) > MAX_PROMPT_ATTACHMENT_BYTES)
+        ) {
+          throw new HostRuntimeError(
+            400,
+            'BAD_REQUEST',
+            'File content part dataBase64 must be valid base64 within size limit',
+          )
+        }
+        break
+      }
+      case 'resource_link': {
+        if (!optStr(item.uri)) {
+          throw new HostRuntimeError(
+            400,
+            'BAD_REQUEST',
+            'Resource link content part requires a non-empty uri',
+          )
+        }
+        break
+      }
+      case 'file_ref': {
+        if (!optStr(item.path)) {
+          throw new HostRuntimeError(
+            400,
+            'BAD_REQUEST',
+            'File reference content part requires a non-empty path',
+          )
+        }
+        break
+      }
+      case 'pasted_text': {
+        if (typeof item.text !== 'string' || item.text.length === 0) {
+          throw new HostRuntimeError(
+            400,
+            'BAD_REQUEST',
+            'Pasted text content part requires non-empty text',
+          )
+        }
+        break
+      }
+      case 'quote': {
+        if (typeof item.text !== 'string' || item.text.length === 0) {
+          throw new HostRuntimeError(
+            400,
+            'BAD_REQUEST',
+            'Quote content part requires non-empty text',
+          )
+        }
+        break
+      }
+      default:
+        throw new HostRuntimeError(400, 'BAD_REQUEST', 'Unsupported content part type')
+    }
+  }
+  return parseMetisPromptContentParts(raw)
+}
+
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
     status,
@@ -6087,12 +6493,17 @@ export function createHostRuntimeFetchHandler(
         const hasAttachments = attachments !== undefined && attachments.length > 0
         const resourceLinks = parsePromptResourceLinks(body.resourceLinks)
         const hasResourceLinks = resourceLinks !== undefined && resourceLinks.length > 0
-        if (!sessionId || (!hasText && !hasAttachments && !hasResourceLinks)) {
+        const contentParts = parsePromptContentPartsStrict(body.contentParts)
+        const hasContentParts =
+          contentParts !== undefined &&
+          contentParts.some((part) => part.type !== 'text' || part.text.trim().length > 0)
+        if (!sessionId || (!hasText && !hasAttachments && !hasResourceLinks && !hasContentParts)) {
           return jsonResponse(
             {
               ok: false,
               code: 'BAD_REQUEST',
-              error: 'Missing required fields: sessionId and text (or attachments/resourceLinks)',
+              error:
+                'Missing required fields: sessionId and text (or contentParts/attachments/resourceLinks)',
             },
             400,
           )
@@ -6121,6 +6532,7 @@ export function createHostRuntimeFetchHandler(
             text: rawText,
             ...(hasAttachments ? { attachments } : {}),
             ...(hasResourceLinks ? { resourceLinks } : {}),
+            ...(hasContentParts && contentParts ? { contentParts } : {}),
             ...(deliveryMode ? { mode: deliveryMode } : {}),
             ...(requestId ? { requestId } : {}),
             ...(typeof body.isSubagent === 'boolean' ? { isSubagent: body.isSubagent } : {}),

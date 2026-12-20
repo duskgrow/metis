@@ -5,6 +5,9 @@ import {
   type HostSessionEventsResponse,
 } from '@metis/protocol'
 import {
+  buildMetisToolViewPayload,
+  classifyMetisCommandCategory,
+  classifyMetisToolKind,
   normalizeAcpEventsToMetis,
   normalizeDshEventsToMetis,
   type AcpEventEnvelope,
@@ -61,7 +64,7 @@ test('normalizeAcpEventsToMetis maps all ACP event kinds with strictly increasin
           status: 'completed',
           textContent: 'All tests passed',
           isSubagentTool: true,
-          originChildDriverSessionId: 'child-99',
+          referencedSessionIds: ['child-99'],
         },
         durationMs: 420,
         exitCode: 0,
@@ -192,6 +195,8 @@ test('normalizeAcpEventsToMetis maps all ACP event kinds with strictly increasin
     assert.equal(events[4]!.exitCode, 0)
     assert.equal(events[4]!.isSubagent, true)
     assert.equal(events[4]!.childSessionId, 'child-99')
+    assert.equal(events[4]!.delegatedChildSessionId, 'child-99')
+    assert.equal(events[4]!.originChildSessionId, undefined)
   }
 
   assert.equal(events[5]!.kind, 'permission_request')
@@ -1554,4 +1559,800 @@ test('normalizeAcpEventsToMetis classifies unroled incremental subagent session_
   if (sameBatch[1]?.kind === 'assistant_message') {
     assert.equal(sameBatch[1].subagentRole, 'child_reply')
   }
+})
+
+test('classifyMetisToolKind maps DSH & ACP tool names and kinds into canonical MetisToolKind', () => {
+  const cases: ReadonlyArray<{
+    readonly input: Parameters<typeof classifyMetisToolKind>[0]
+    readonly expected: ReturnType<typeof classifyMetisToolKind>
+  }> = [
+    { input: { name: 'read' }, expected: 'read' },
+    { input: { name: 'read_file' }, expected: 'read' },
+    { input: { name: 'default_api:view_file' }, expected: 'read' },
+    { input: { name: 'write' }, expected: 'edit' },
+    { input: { name: 'edit' }, expected: 'edit' },
+    { input: { name: 'apply_patch' }, expected: 'edit' },
+    { input: { name: 'str_replace_editor' }, expected: 'edit' },
+    { input: { name: 'delete' }, expected: 'delete' },
+    { input: { name: 'rm' }, expected: 'delete' },
+    { input: { name: 'move' }, expected: 'move' },
+    { input: { name: 'mv' }, expected: 'move' },
+    { input: { name: 'fs_search' }, expected: 'search' },
+    { input: { name: 'grep' }, expected: 'search' },
+    { input: { name: 'glob' }, expected: 'search' },
+    { input: { name: 'find' }, expected: 'search' },
+    { input: { name: 'search' }, expected: 'search' },
+    { input: { name: 'bash' }, expected: 'execute' },
+    { input: { name: 'pwsh' }, expected: 'execute' },
+    { input: { name: 'zsh' }, expected: 'execute' },
+    { input: { name: 'fish' }, expected: 'execute' },
+    { input: { name: 'sh' }, expected: 'execute' },
+    { input: { name: 'run_code' }, expected: 'execute' },
+    { input: { name: 'execute' }, expected: 'execute' },
+    { input: { name: 'web' }, expected: 'fetch' },
+    { input: { name: 'fetch' }, expected: 'fetch' },
+    { input: { name: 'search_web' }, expected: 'fetch' },
+    { input: { name: 'read_url_content' }, expected: 'fetch' },
+    { input: { name: 'subagent' }, expected: 'subagent' },
+    { input: { name: 'invoke_subagent' }, expected: 'subagent' },
+    { input: { name: 'Agent' }, expected: 'subagent' },
+    { input: { name: 'ask_user' }, expected: 'ask_user' },
+    { input: { name: 'todo' }, expected: 'todo' },
+    { input: { name: 'TodoWrite' }, expected: 'todo' },
+    { input: { name: 'update_plan' }, expected: 'todo' },
+    { input: { name: 'mcp__github__search_issues' }, expected: 'mcp' },
+    { input: { name: 'mcp_fs_read_file' }, expected: 'mcp' },
+    { input: { name: 'custom_call', mcpServer: 'docs' }, expected: 'mcp' },
+    { input: { name: 'think' }, expected: 'think' },
+    // ACP rawKind respected when informative, bypassed when generic 'other'
+    { input: { name: 'custom_viewer', rawKind: 'read' }, expected: 'read' },
+    { input: { name: 'bash', rawKind: 'other' }, expected: 'execute' },
+    { input: { name: 'unknown_tool', rawKind: 'other' }, expected: 'other' },
+    // Explicit isSubagent overrides, while isSubagent: false classifies actual tool
+    { input: { name: 'custom_runner', isSubagent: true }, expected: 'subagent' },
+    { input: { name: 'bash', isSubagent: false }, expected: 'execute' },
+  ]
+
+  for (const { input, expected } of cases) {
+    assert.equal(
+      classifyMetisToolKind(input),
+      expected,
+      `Expected ${JSON.stringify(input)} -> ${expected}`,
+    )
+  }
+})
+
+test('normalizeAcpEventsToMetis preserves lossless tool locations, diffs with line counts & caps, commands, MCP metadata, parentToolCallId, and subagent separation', () => {
+  const bigAfter = 'x'.repeat(10_000)
+  const manyLocations = Array.from({ length: 12 }, (_, idx) => ({
+    path: `src/file-${idx}.ts`,
+    line: idx + 1,
+    endLine: idx + 5,
+  }))
+  const childUuid = '030f41e5-d975-45b6-b955-b3402bb76288'
+
+  const events = normalizeAcpEventsToMetis(
+    'acp-claude-parent',
+    [
+      // 1. ACP diff block + locations (capped to 8) + parentToolCallId
+      {
+        seq: 1,
+        timestamp: 1001,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-diff',
+            name: 'edit_file',
+            kind: 'edit',
+            status: 'completed',
+            parentToolCallId: 'toolu_parent_01',
+            locations: manyLocations,
+            content: [
+              {
+                type: 'diff',
+                path: 'src/app.ts',
+                oldText: 'const a = 1\nconst b = 2\n',
+                newText: 'const a = 1\nconst b = 20\nconst c = 30\n',
+              },
+            ],
+          },
+        },
+      },
+      // 2. Oversized diff preview bounded <= 8000 chars while preserving exact line counts
+      {
+        seq: 2,
+        timestamp: 1002,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-big-diff',
+            name: 'write_file',
+            kind: 'edit',
+            status: 'completed',
+            rawInput: {
+              path: 'src/large.txt',
+              content: `${bigAfter}\nline2\n`,
+            },
+          },
+        },
+      },
+      // 3. Execute tool extracts command; str_replace_editor does NOT treat command="str_replace" as shell command
+      {
+        seq: 3,
+        timestamp: 1003,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-exec',
+            name: 'run_command',
+            kind: 'execute',
+            status: 'in_progress',
+            rawInput: { CommandLine: 'corepack pnpm test' },
+          },
+        },
+      },
+      {
+        seq: 4,
+        timestamp: 1004,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-str-replace',
+            name: 'str_replace_editor',
+            status: 'completed',
+            rawInput: {
+              command: 'str_replace',
+              path: 'src/config.ts',
+              old_str: 'debug: false',
+              new_str: 'debug: true',
+            },
+          },
+        },
+      },
+      // 4. MCP tool parsing (mcp__<server>__<tool>)
+      {
+        seq: 5,
+        timestamp: 1005,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-mcp',
+            name: 'mcp__github__search_issues',
+            kind: 'other',
+            status: 'completed',
+          },
+        },
+      },
+      // 5. Child-originated leaked tool on parent stream -> originChildSessionId, isSubagent=false, NO delegatedChildSessionId
+      {
+        seq: 6,
+        timestamp: 1006,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: `${childUuid}:call_read_1`,
+            name: 'read_file',
+            kind: 'read',
+            status: 'in_progress',
+            originChildDriverSessionId: childUuid,
+            // Even if upstream erroneously marked isSubagentTool: true, originChildDriverSessionId wins!
+            isSubagentTool: true,
+            rawInput: { file_path: 'packages/protocol/src/runtime.ts', start_line: 10, end_line: 40 },
+          },
+        },
+      },
+      // 6. Genuine parent delegation tool -> delegatedChildSessionId, isSubagent=true, NO originChildSessionId
+      {
+        seq: 7,
+        timestamp: 1007,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-delegate',
+            name: 'Agent',
+            status: 'in_progress',
+            isSubagentTool: true,
+            referencedSessionIds: [childUuid],
+          },
+        },
+      },
+    ],
+    () => 9999,
+    { driverId: 'claude' },
+  )
+
+  assert.equal(events.length, 7)
+
+  const evDiff = events[0]
+  assert.equal(evDiff?.kind, 'tool_call')
+  if (evDiff?.kind === 'tool_call') {
+    assert.equal(evDiff.toolKind, 'edit')
+    assert.equal(evDiff.parentToolCallId, 'toolu_parent_01')
+    assert.equal(evDiff.locations?.length, 8)
+    assert.deepEqual(evDiff.locations?.[0], { path: 'src/file-0.ts', line: 1, endLine: 5 })
+    assert.deepEqual(evDiff.diff, {
+      path: 'src/app.ts',
+      before: 'const a = 1\nconst b = 2\n',
+      after: 'const a = 1\nconst b = 20\nconst c = 30\n',
+      added: 2,
+      removed: 1,
+    })
+  }
+
+  const evBig = events[1]
+  assert.equal(evBig?.kind, 'tool_call')
+  if (evBig?.kind === 'tool_call') {
+    assert.equal(evBig.diff?.path, 'src/large.txt')
+    assert.equal(evBig.diff?.added, 2)
+    assert.equal(evBig.diff?.removed, 0)
+    assert.ok((evBig.diff?.after?.length ?? 0) <= 8_000)
+  }
+
+  const evExec = events[2]
+  assert.equal(evExec?.kind, 'tool_call')
+  if (evExec?.kind === 'tool_call') {
+    assert.equal(evExec.toolKind, 'execute')
+    assert.equal(evExec.command, 'corepack pnpm test')
+  }
+
+  const evStrReplace = events[3]
+  assert.equal(evStrReplace?.kind, 'tool_call')
+  if (evStrReplace?.kind === 'tool_call') {
+    assert.equal(evStrReplace.toolKind, 'edit')
+    assert.equal(evStrReplace.command, undefined)
+    assert.deepEqual(evStrReplace.locations, [{ path: 'src/config.ts' }])
+    assert.deepEqual(evStrReplace.diff, {
+      path: 'src/config.ts',
+      before: 'debug: false',
+      after: 'debug: true',
+      added: 1,
+      removed: 1,
+    })
+  }
+
+  const evMcp = events[4]
+  assert.equal(evMcp?.kind, 'tool_call')
+  if (evMcp?.kind === 'tool_call') {
+    assert.equal(evMcp.toolKind, 'mcp')
+    assert.equal(evMcp.mcpServer, 'github')
+    assert.equal(evMcp.mcpTool, 'search_issues')
+  }
+
+  const evLeaked = events[5]
+  assert.equal(evLeaked?.kind, 'tool_call')
+  if (evLeaked?.kind === 'tool_call') {
+    assert.equal(evLeaked.toolKind, 'read')
+    assert.equal(evLeaked.isSubagent, false)
+    assert.equal(evLeaked.originChildSessionId, `acp-claude-sub-${childUuid}`)
+    assert.equal(evLeaked.delegatedChildSessionId, undefined)
+    assert.equal(evLeaked.childSessionId, `acp-claude-sub-${childUuid}`)
+    assert.deepEqual(evLeaked.locations, [
+      { path: 'packages/protocol/src/runtime.ts', line: 10, endLine: 40 },
+    ])
+  }
+
+  const evDelegate = events[6]
+  assert.equal(evDelegate?.kind, 'tool_call')
+  if (evDelegate?.kind === 'tool_call') {
+    assert.equal(evDelegate.toolKind, 'subagent')
+    assert.equal(evDelegate.isSubagent, true)
+    assert.equal(evDelegate.delegatedChildSessionId, `acp-claude-sub-${childUuid}`)
+    assert.equal(evDelegate.originChildSessionId, undefined)
+    assert.equal(evDelegate.childSessionId, `acp-claude-sub-${childUuid}`)
+  }
+
+  // Child session's own stream receiving a self-prefixed toolCallId must NOT mark originChildSessionId
+  const childOwnEvents = normalizeAcpEventsToMetis(
+    `acp-claude-sub-${childUuid}`,
+    [
+      {
+        seq: 1,
+        timestamp: 2001,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: `${childUuid}:call_self_1`,
+            name: 'bash',
+            status: 'completed',
+            originChildDriverSessionId: childUuid,
+            rawInput: { cmd: 'pwd' },
+          },
+        },
+      },
+    ],
+    () => 2001,
+    { driverId: 'claude', origin: 'subagent', parentSessionId: 'acp-claude-parent' },
+  )
+  assert.equal(childOwnEvents[0]?.kind, 'tool_call')
+  if (childOwnEvents[0]?.kind === 'tool_call') {
+    assert.equal(childOwnEvents[0].originChildSessionId, undefined)
+    assert.equal(childOwnEvents[0].delegatedChildSessionId, undefined)
+    assert.equal(childOwnEvents[0].isSubagent, undefined)
+    assert.equal(childOwnEvents[0].toolKind, 'execute')
+    assert.equal(childOwnEvents[0].command, 'pwd')
+  }
+})
+
+test('normalizeDshEventsToMetis extracts structured tool payloads, subagent separation, and slash command categories', () => {
+  const patchText = [
+    '*** Begin Patch',
+    '*** Update File: src/hello.ts',
+    '@@',
+    '-const greeting = "hi"',
+    '+const greeting = "hello"',
+    '+export { greeting }',
+    '*** End Patch',
+  ].join('\n')
+
+  const events = normalizeDshEventsToMetis('dsh-main-1', [
+    {
+      type: 'tool/call',
+      seq: 1,
+      time: 3001,
+      data: {
+        callId: 'c-patch',
+        name: 'apply_patch',
+        arguments: JSON.stringify({ patch: patchText }),
+      },
+    },
+    {
+      type: 'tool/call',
+      seq: 2,
+      time: 3002,
+      data: {
+        callId: 'c-mcp',
+        name: 'mcp__linear__list_issues',
+        arguments: { team: 'ENG' },
+      },
+    },
+    {
+      type: 'tool/result',
+      seq: 3,
+      time: 3003,
+      data: {
+        callId: 'c-mcp',
+        output: 'ok',
+        meta: { durationMs: 40 },
+      },
+    },
+    {
+      type: 'tool/call',
+      seq: 4,
+      time: 3004,
+      data: {
+        callId: 'c-sub',
+        name: 'subagent',
+        arguments: { prompt: 'Check logs' },
+        isSubagent: true,
+      },
+    },
+    {
+      type: 'tool/result',
+      seq: 5,
+      time: 3005,
+      data: {
+        callId: 'c-sub',
+        output: 'checked',
+        meta: { isSubagent: true, childSessionId: 'dsh-child-42', durationMs: 1200 },
+      },
+    },
+    {
+      type: 'tool/call',
+      seq: 6,
+      time: 3006,
+      data: {
+        callId: 'c-leaked',
+        name: 'bash',
+        arguments: '{"cmd":"git status"}',
+        originChildSessionId: 'dsh-child-42',
+      },
+    },
+    {
+      type: 'command/run',
+      seq: 7,
+      time: 3007,
+      data: { commandId: 'cmd-m', name: '/model', args: 'gpt-5 high' },
+    },
+    {
+      type: 'command/done',
+      seq: 8,
+      time: 3008,
+      data: { commandId: 'cmd-m', kind: 'success', text: 'Model switched' },
+    },
+    {
+      type: 'command/run',
+      seq: 9,
+      time: 3009,
+      data: { commandId: 'cmd-q', name: 'status' },
+    },
+    {
+      type: 'command/done',
+      seq: 10,
+      time: 3010,
+      data: { commandId: 'cmd-q', kind: 'success', text: 'Idle' },
+    },
+  ])
+
+  assert.equal(events.length, 10)
+
+  // apply_patch -> edit, locations, unified diff with added/removed counts
+  assert.equal(events[0]?.kind, 'tool_call')
+  if (events[0]?.kind === 'tool_call') {
+    assert.equal(events[0].toolKind, 'edit')
+    assert.deepEqual(events[0].locations, [{ path: 'src/hello.ts' }])
+    assert.equal(events[0].diff?.path, 'src/hello.ts')
+    assert.equal(events[0].diff?.added, 2)
+    assert.equal(events[0].diff?.removed, 1)
+    assert.ok(events[0].diff?.unified?.includes('*** Update File: src/hello.ts'))
+  }
+
+  // mcp__linear__list_issues preserved on both tool/call and tool/result (even when result omits name)
+  assert.equal(events[1]?.kind, 'tool_call')
+  assert.equal(events[2]?.kind, 'tool_call')
+  if (events[1]?.kind === 'tool_call' && events[2]?.kind === 'tool_call') {
+    assert.equal(events[1].toolKind, 'mcp')
+    assert.equal(events[1].mcpServer, 'linear')
+    assert.equal(events[1].mcpTool, 'list_issues')
+    assert.equal(events[2].toolKind, 'mcp')
+    assert.equal(events[2].mcpServer, 'linear')
+    assert.equal(events[2].mcpTool, 'list_issues')
+  }
+
+  // DSH delegated subagent tool -> delegatedChildSessionId + isSubagent: true + backward-compat childSessionId
+  assert.equal(events[4]?.kind, 'tool_call')
+  if (events[4]?.kind === 'tool_call') {
+    assert.equal(events[4].toolKind, 'subagent')
+    assert.equal(events[4].isSubagent, true)
+    assert.equal(events[4].delegatedChildSessionId, 'dsh-child-42')
+    assert.equal(events[4].originChildSessionId, undefined)
+    assert.equal(events[4].childSessionId, 'dsh-child-42')
+  }
+
+  // DSH child-originated tool -> originChildSessionId + isSubagent: false + command
+  assert.equal(events[5]?.kind, 'tool_call')
+  if (events[5]?.kind === 'tool_call') {
+    assert.equal(events[5].toolKind, 'execute')
+    assert.equal(events[5].command, 'git status')
+    assert.equal(events[5].isSubagent, false)
+    assert.equal(events[5].originChildSessionId, 'dsh-child-42')
+    assert.equal(events[5].delegatedChildSessionId, undefined)
+    assert.equal(events[5].childSessionId, 'dsh-child-42')
+  }
+
+  // Command categories & commandArgs propagation
+  assert.equal(events[6]?.kind, 'command_receipt')
+  assert.equal(events[7]?.kind, 'command_receipt')
+  if (events[6]?.kind === 'command_receipt' && events[7]?.kind === 'command_receipt') {
+    assert.equal(events[6].commandCategory, 'mutation')
+    assert.equal(events[6].commandArgs, 'gpt-5 high')
+    assert.equal(events[6].args, 'gpt-5 high')
+    assert.equal(events[7].commandCategory, 'mutation')
+    assert.equal(events[7].commandArgs, 'gpt-5 high')
+  }
+
+  assert.equal(events[8]?.kind, 'command_receipt')
+  assert.equal(events[9]?.kind, 'command_receipt')
+  if (events[8]?.kind === 'command_receipt' && events[9]?.kind === 'command_receipt') {
+    assert.equal(events[8].commandCategory, 'query')
+    assert.equal(events[8].commandArgs, undefined)
+    assert.equal(events[9].commandCategory, 'query')
+  }
+
+  // Exhaustive command category checks
+  for (const mut of ['compact', '/clear', 'model', 'permission', 'plan', 'rewind', 'mode']) {
+    assert.equal(classifyMetisCommandCategory(mut), 'mutation', `expected ${mut} -> mutation`)
+  }
+  for (const qry of ['status', '/help', 'usage', 'artifact']) {
+    assert.equal(classifyMetisCommandCategory(qry), 'query', `expected ${qry} -> query`)
+  }
+})
+
+test('classifyMetisToolKind recognizes skill tools as canonical skill kind', () => {
+  for (const name of [
+    'skill',
+    'load_skill',
+    'use_skill',
+    'read_skill',
+    'activate_skill',
+    'default_api:invoke_skill',
+  ]) {
+    assert.equal(classifyMetisToolKind({ name }), 'skill', `expected ${name} -> skill`)
+  }
+  assert.equal(classifyMetisToolKind({ name: 'custom', rawKind: 'skill' }), 'skill')
+})
+
+test('buildMetisToolViewPayload covers all 10 tool kinds with ANSI preservation and 16 KB tail vs 500-char lift', () => {
+  // 1. read: strips line-number prefixes into metadata, preserves clean code up to 12 KB
+  const bigReadLines = Array.from({ length: 400 }, (_, i) => `${i + 1}: const line${i + 1} = ${i + 1} // padding-value-for-length`).join('\n')
+  const readPayload = buildMetisToolViewPayload({
+    name: 'read_file',
+    toolKind: 'read',
+    status: 'done',
+    structuredInput: { path: 'src/demo.ts' },
+    textContent: `Showing lines 1-400 of 1200\n${bigReadLines}`,
+  })
+  assert.ok(readPayload && readPayload.kind === 'read')
+  assert.equal(readPayload.path, 'src/demo.ts')
+  assert.equal(readPayload.startLine, 1)
+  assert.equal(readPayload.endLine, 400)
+  assert.equal(readPayload.totalLines, 1200)
+  assert.equal(readPayload.language, 'typescript')
+  assert.equal(readPayload.content.startsWith('const line1 = 1'), true)
+  assert.equal(readPayload.content.length, 12 * 1024)
+  assert.equal(readPayload.truncated, true)
+
+  // 2. search: parses grep/ripgrep path:line:text into grouped matches with totals & caps
+  const grepLines = [
+    'src/a.ts:10:const alpha = 1',
+    'src/a.ts:24:return alpha + 1',
+    'src/b.ts:5:export { alpha }',
+  ].join('\n')
+  const searchPayload = buildMetisToolViewPayload({
+    name: 'grep_search',
+    toolKind: 'search',
+    status: 'done',
+    structuredInput: { query: 'alpha', path: 'src' },
+    textContent: grepLines,
+  })
+  assert.deepEqual(searchPayload, {
+    kind: 'search',
+    query: 'alpha',
+    scope: 'src',
+    totalMatches: 3,
+    totalFiles: 2,
+    groups: [
+      {
+        path: 'src/a.ts',
+        matches: [
+          { line: 10, text: 'const alpha = 1' },
+          { line: 24, text: 'return alpha + 1' },
+        ],
+      },
+      {
+        path: 'src/b.ts',
+        matches: [{ line: 5, text: 'export { alpha }' }],
+      },
+    ],
+  })
+
+  // 3. edit: preserves up to 16 KB + hunk start line numbers
+  const largeUnified = `@@ -12,2 +14,3 @@\n-old\n+${'z'.repeat(10_000)}\n+new2`
+  const editPayload = buildMetisToolViewPayload({
+    name: 'apply_patch',
+    toolKind: 'edit',
+    status: 'done',
+    structuredInput: { path: 'src/edit.ts', patch: largeUnified },
+  })
+  assert.ok(editPayload && editPayload.kind === 'edit')
+  assert.equal(editPayload.path, 'src/edit.ts')
+  assert.equal(editPayload.oldStartLine, 12)
+  assert.equal(editPayload.newStartLine, 14)
+  assert.equal(editPayload.added, 2)
+  assert.equal(editPayload.removed, 1)
+  assert.equal(editPayload.unified?.length, largeUnified.length)
+  assert.equal(editPayload.truncated, undefined)
+
+  // 4. delete_move
+  const movePayload = buildMetisToolViewPayload({
+    name: 'move_file',
+    toolKind: 'move',
+    status: 'done',
+    structuredInput: { from: 'src/old.ts', to: 'src/new.ts' },
+  })
+  assert.deepEqual(movePayload, {
+    kind: 'delete_move',
+    operation: 'move',
+    entries: [{ path: 'src/old.ts', targetPath: 'src/new.ts' }],
+  })
+
+  // 5. execute: preserves ANSI SGR color codes and keeps 16 KB TAIL on overflow
+  const ansiFooter = '\u001b[32m✓ 42 tests passed\u001b[0m\n'
+  const bigTerminalOut = `${'log line\n'.repeat(2_500)}${ansiFooter}`
+  const execPayload = buildMetisToolViewPayload({
+    name: 'bash',
+    toolKind: 'execute',
+    status: 'done',
+    command: 'corepack pnpm test',
+    structuredInput: { command: 'corepack pnpm test', cwd: '/workspace/metis' },
+    textContent: bigTerminalOut,
+    exitCode: 0,
+  })
+  assert.ok(execPayload && execPayload.kind === 'execute')
+  assert.equal(execPayload.command, 'corepack pnpm test')
+  assert.equal(execPayload.cwd, '/workspace/metis')
+  assert.equal(execPayload.exitCode, 0)
+  assert.equal(execPayload.truncated, true)
+  assert.equal(execPayload.combined?.length, 16 * 1024)
+  assert.equal(execPayload.combined?.endsWith(ansiFooter), true)
+
+  // 6. todo: parses update_steps / todos arrays
+  const todoPayload = buildMetisToolViewPayload({
+    name: 'update_steps',
+    toolKind: 'todo',
+    status: 'done',
+    structuredInput: {
+      steps: [
+        { title: 'Build protocol', status: 'done', priority: 'high' },
+        { title: 'Wire streaming', status: 'in_progress' },
+        { title: 'Run CI', status: 'pending' },
+      ],
+    },
+  })
+  assert.deepEqual(todoPayload, {
+    kind: 'todo',
+    items: [
+      { content: 'Build protocol', status: 'completed', priority: 'high' },
+      { content: 'Wire streaming', status: 'in_progress' },
+      { content: 'Run CI', status: 'pending' },
+    ],
+  })
+
+  // 7. ask_user: merges questions + options from input with user answers from output
+  const askPayload = buildMetisToolViewPayload({
+    name: 'ask_question',
+    toolKind: 'ask_user',
+    status: 'done',
+    structuredInput: {
+      questions: [
+        { question: 'Which environment?', options: ['dev', 'prod'] },
+        { question: 'Run migrations?', options: ['yes', 'no'] },
+      ],
+    },
+    rawOutput: { answers: { 'Which environment?': 'dev', '1': 'yes' } },
+  })
+  assert.deepEqual(askPayload, {
+    kind: 'ask_user',
+    questions: [
+      { question: 'Which environment?', options: ['dev', 'prod'], answer: 'dev' },
+      { question: 'Run migrations?', options: ['yes', 'no'], answer: 'yes' },
+    ],
+  })
+
+  // 8. web: search results + fetch markdown
+  const webSearchPayload = buildMetisToolViewPayload({
+    name: 'search_web',
+    toolKind: 'fetch',
+    status: 'done',
+    structuredInput: { query: 'ACP terminal protocol' },
+    rawOutput: {
+      results: [
+        {
+          title: 'ACP Spec',
+          url: 'https://agentclientprotocol.com/spec',
+          snippet: 'Terminal requests specification',
+        },
+      ],
+    },
+  })
+  assert.deepEqual(webSearchPayload, {
+    kind: 'web',
+    mode: 'search',
+    query: 'ACP terminal protocol',
+    results: [
+      {
+        title: 'ACP Spec',
+        url: 'https://agentclientprotocol.com/spec',
+        domain: 'agentclientprotocol.com',
+        snippet: 'Terminal requests specification',
+      },
+    ],
+  })
+
+  const webFetchPayload = buildMetisToolViewPayload({
+    name: 'web_fetch',
+    toolKind: 'fetch',
+    status: 'done',
+    structuredInput: { url: 'https://example.com/guide' },
+    textContent: `# Guide\n${'x'.repeat(9_000)}`,
+  })
+  assert.ok(webFetchPayload && webFetchPayload.kind === 'web')
+  assert.equal(webFetchPayload.mode, 'fetch')
+  assert.equal(webFetchPayload.url, 'https://example.com/guide')
+  assert.equal(webFetchPayload.markdown?.length, 8 * 1024)
+  assert.equal(webFetchPayload.truncated, true)
+
+  // 9. skill: metadata-only (strips 500 lines of raw SKILL.md body!)
+  const hugeSkillMd = [
+    '---',
+    'name: ui-design',
+    'description: Proportional UI/UX process for Metis surfaces',
+    '---',
+    ...Array.from({ length: 500 }, (_, i) => `Body instruction line ${i + 1}`),
+  ].join('\n')
+  const skillPayload = buildMetisToolViewPayload({
+    name: 'load_skill',
+    toolKind: 'skill',
+    status: 'done',
+    structuredInput: { path: '.agents/skills/ui-design/SKILL.md' },
+    textContent: hugeSkillMd,
+  })
+  assert.deepEqual(skillPayload, {
+    kind: 'skill',
+    name: 'ui-design',
+    path: '.agents/skills/ui-design/SKILL.md',
+    description: 'Proportional UI/UX process for Metis surfaces',
+  })
+
+  // 10. mcp: server, tool, bounded args (<= 20 keys), resultText (<= 8 KB)
+  const mcpArgs: Record<string, unknown> = {}
+  for (let i = 0; i < 25; i += 1) mcpArgs[`arg${i}`] = `v${i}`
+  const mcpPayload = buildMetisToolViewPayload({
+    name: 'mcp__github__search_issues',
+    toolKind: 'mcp',
+    status: 'done',
+    mcpServer: 'github',
+    mcpTool: 'search_issues',
+    structuredInput: mcpArgs,
+    textContent: 'm'.repeat(9_000),
+  })
+  assert.ok(mcpPayload && mcpPayload.kind === 'mcp')
+  assert.equal(mcpPayload.server, 'github')
+  assert.equal(mcpPayload.tool, 'search_issues')
+  assert.equal(Object.keys(mcpPayload.args ?? {}).length, 20)
+  assert.equal(mcpPayload.resultText?.length, 8 * 1024)
+  assert.equal(mcpPayload.truncated, true)
+})
+
+test('normalizeAcpEventsToMetis and normalizeDshEventsToMetis lift 500-char loss via outputTail + viewPayload', () => {
+  const longTerminal = `${'line\n'.repeat(300)}\u001b[32mDONE\u001b[0m`
+  assert.equal(longTerminal.length > 500, true)
+
+  const acpEvents = normalizeAcpEventsToMetis('acp-sess-1', [
+    {
+      seq: 1,
+      timestamp: 1000,
+      event: {
+        kind: 'tool_call',
+        tool: {
+          toolCallId: 'tc-run',
+          name: 'bash',
+          kind: 'execute',
+          status: 'in_progress',
+          streaming: true,
+          rawInput: { command: 'pnpm test', cwd: '/repo' },
+          textContent: longTerminal,
+        },
+      },
+    },
+  ])
+  assert.equal(acpEvents.length, 1)
+  const acpEv = acpEvents[0]
+  assert.ok(acpEv && acpEv.kind === 'tool_call')
+  assert.equal(acpEv.outputPreview?.length, 500)
+  assert.equal(acpEv.outputTail, longTerminal)
+  assert.equal(acpEv.streaming, true)
+  assert.ok(acpEv.viewPayload && acpEv.viewPayload.kind === 'execute')
+  assert.equal(acpEv.viewPayload.combined, longTerminal)
+
+  // DSH paired tool/call + tool/result preserves input path for read viewPayload & lifts 500-char loss
+  const bigCode = Array.from({ length: 80 }, (_, i) => `${i + 1}: export const n${i + 1} = ${i + 1}`).join('\n')
+  const dshEvents = normalizeDshEventsToMetis('dsh-sess-1', [
+    {
+      type: 'tool/call',
+      seq: 1,
+      time: 2000,
+      data: { callId: 'c-read', name: 'read_file', arguments: { path: 'src/big.ts' } },
+    },
+    {
+      type: 'tool/result',
+      seq: 2,
+      time: 2001,
+      data: {
+        callId: 'c-read',
+        content: [{ type: 'text', text: bigCode }],
+      },
+    },
+  ])
+  assert.equal(dshEvents.length, 2)
+  const dshRes = dshEvents[1]
+  assert.ok(dshRes && dshRes.kind === 'tool_call')
+  assert.equal(dshRes.outputPreview?.length, 500)
+  assert.equal(dshRes.outputTail, bigCode)
+  assert.ok(dshRes.viewPayload && dshRes.viewPayload.kind === 'read')
+  assert.equal(dshRes.viewPayload.path, 'src/big.ts')
+  assert.equal(dshRes.viewPayload.startLine, 1)
+  assert.equal(dshRes.viewPayload.endLine, 80)
+  assert.equal(dshRes.viewPayload.language, 'typescript')
+  assert.equal(dshRes.viewPayload.content.startsWith('export const n1 = 1'), true)
+  assert.equal(dshRes.viewPayload.content.includes('export const n80 = 80'), true)
 })

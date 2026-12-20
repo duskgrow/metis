@@ -17,15 +17,20 @@ import {
   buildSessionEventsPath,
   buildSlashCommandsListPath,
   createMetisRuntimeClient,
+  formatMetisInlineContextPart,
   parseHostAuthTerminalState,
   parseHostEngineAuthState,
   parseHostEngineProtocol,
   parseHostMcpTransport,
   parseHostPermissionDecision,
   parseHostPermissionMode,
+  parseMetisPromptContentParts,
   parseMetisSessionArtifactKind,
   parseMetisSessionArtifactSource,
+  parseMetisToolViewPayload,
   parseSlashCommandLine,
+  type MetisPromptContentPart,
+  type MetisToolViewPayload,
   type RuntimeJsonTransport,
 } from '../dist/index.js'
 
@@ -2680,5 +2685,350 @@ describe('M4 unified engine auth, controlled auth terminal, and capabilities nor
       () => client.readSessionArtifact({ sessionId: 'sess-art' }),
       /artifactId or relativePath/u,
     )
+  })
+
+  it('passes through Protocol v2 tool_call and command_receipt structured fields in getSessionEvents', async () => {
+    const client = createMetisRuntimeClient({
+      async fetchJson() {
+        return {
+          sessionId: 'acp-claude-v2',
+          protocol: 'acp',
+          lastSeq: 4,
+          hasMore: false,
+          events: [
+            {
+              seq: 1,
+              sessionId: 'acp-claude-v2',
+              protocol: 'acp',
+              timestampMs: 1700000100000,
+              kind: 'tool_call',
+              callId: 'tc-edit-1',
+              name: 'edit_file',
+              toolKind: 'EDIT',
+              summary: 'Update runtime-client.ts',
+              status: 'done',
+              durationMs: 185,
+              locations: [
+                { path: 'packages/client-core/src/runtime-client.ts', line: 1744, endLine: 1780 },
+                { path: 'packages/client-core/src/runtime-client.ts', line: 1744, endLine: 1780 },
+                { path: '   ' },
+              ],
+              diff: {
+                path: 'packages/client-core/src/runtime-client.ts',
+                before: 'const a = 1\n',
+                after: 'const a = 2\nconst b = 3\n',
+                added: 2,
+                removed: 1,
+              },
+              parentToolCallId: 'tc-parent-1',
+              originChildSessionId: 'acp-claude-sub-1',
+              isSubagent: false,
+              childSessionId: 'acp-claude-sub-1',
+            },
+            {
+              seq: 2,
+              sessionId: 'acp-claude-v2',
+              protocol: 'acp',
+              timestampMs: 1700000101000,
+              kind: 'tool_call',
+              callId: 'tc-mcp-1',
+              name: 'mcp__github__list_issues',
+              toolKind: 'mcp',
+              status: 'running',
+              command: 'gh issue list',
+              mcpServer: 'github',
+              mcpTool: 'list_issues',
+              isSubagent: true,
+              delegatedChildSessionId: 'acp-claude-sub-2',
+              childSessionId: 'acp-claude-sub-2',
+            },
+            {
+              seq: 3,
+              sessionId: 'acp-claude-v2',
+              protocol: 'acp',
+              timestampMs: 1700000102000,
+              kind: 'command_receipt',
+              commandId: 'cmd-1',
+              name: '/model',
+              args: 'gpt-5 high',
+              commandArgs: 'gpt-5 high',
+              commandCategory: 'MUTATION',
+              status: 'success',
+              text: 'Switched model',
+            },
+            {
+              seq: 4,
+              sessionId: 'acp-claude-v2',
+              protocol: 'acp',
+              timestampMs: 1700000103000,
+              kind: 'command_receipt',
+              name: 'status',
+              commandCategory: 'query',
+              status: 'success',
+              text: 'OK',
+            },
+          ],
+        }
+      },
+    })
+
+    const res = await client.getSessionEvents({ sessionId: 'acp-claude-v2', sinceSeq: 0 })
+    assert.equal(res.events.length, 4)
+
+    const ev1 = res.events[0]
+    assert.ok(ev1 && ev1.kind === 'tool_call')
+    assert.equal(ev1.toolKind, 'edit')
+    assert.deepEqual(ev1.locations, [
+      { path: 'packages/client-core/src/runtime-client.ts', line: 1744, endLine: 1780 },
+    ])
+    assert.deepEqual(ev1.diff, {
+      path: 'packages/client-core/src/runtime-client.ts',
+      before: 'const a = 1\n',
+      after: 'const a = 2\nconst b = 3\n',
+      added: 2,
+      removed: 1,
+    })
+    assert.equal(ev1.parentToolCallId, 'tc-parent-1')
+    assert.equal(ev1.originChildSessionId, 'acp-claude-sub-1')
+    assert.equal(ev1.delegatedChildSessionId, undefined)
+    assert.equal(ev1.isSubagent, false)
+
+    const ev2 = res.events[1]
+    assert.ok(ev2 && ev2.kind === 'tool_call')
+    assert.equal(ev2.toolKind, 'mcp')
+    assert.equal(ev2.command, 'gh issue list')
+    assert.equal(ev2.mcpServer, 'github')
+    assert.equal(ev2.mcpTool, 'list_issues')
+    assert.equal(ev2.delegatedChildSessionId, 'acp-claude-sub-2')
+    assert.equal(ev2.originChildSessionId, undefined)
+    assert.equal(ev2.isSubagent, true)
+
+    const ev3 = res.events[2]
+    assert.ok(ev3 && ev3.kind === 'command_receipt')
+    assert.equal(ev3.name, 'model')
+    assert.equal(ev3.args, 'gpt-5 high')
+    assert.equal(ev3.commandArgs, 'gpt-5 high')
+    assert.equal(ev3.commandCategory, 'mutation')
+
+    const ev4 = res.events[3]
+    assert.ok(ev4 && ev4.kind === 'command_receipt')
+    assert.equal(ev4.name, 'status')
+    assert.equal(ev4.commandCategory, 'query')
+  })
+
+  it('forwards ordered contentParts across send/queue/steer and normalizes contentParts on user_message events', async () => {
+    assert.equal(
+      formatMetisInlineContextPart({ type: 'file_ref', path: 'src/index.ts', startLine: 5 }),
+      '<file_ref path="src/index.ts" lines="5" />',
+    )
+    assert.equal(parseMetisPromptContentParts([{ type: 'text', text: 'ok' }])?.length, 1)
+
+    const orderedParts: readonly MetisPromptContentPart[] = [
+      { type: 'text', text: 'Compare ' },
+      {
+        type: 'image',
+        name: 'before.png',
+        mimeType: 'image/png',
+        dataBase64: 'iVBORw0KGgo=',
+        sizeBytes: 8,
+      },
+      { type: 'pasted_text', label: 'Error log', text: 'boom' },
+      { type: 'text', text: ' against ' },
+      { type: 'file_ref', path: 'src/app.ts', startLine: 10, endLine: 20 },
+      {
+        type: 'image',
+        name: 'after.png',
+        mimeType: 'image/png',
+        dataBase64: 'QUJD',
+        sizeBytes: 3,
+      },
+    ]
+
+    const { transport, calls } = makeMockTransport((path) => {
+      if (path === METIS_RUNTIME_ROUTES.sessionPrompt) {
+        return { ok: true, accepted: true, sessionId: 'sess-ordered' }
+      }
+      return {
+        sessionId: 'sess-ordered',
+        protocol: 'acp',
+        lastSeq: 2,
+        hasMore: false,
+        events: [
+          {
+            seq: 1,
+            sessionId: 'sess-ordered',
+            protocol: 'acp',
+            timestampMs: 1_700_000_200_000,
+            kind: 'user_message',
+            id: 'u-ord-1',
+            text: 'Compare',
+            contentParts: [
+              { type: 'text', text: 'Compare ' },
+              {
+                type: 'image',
+                name: 'before.png',
+                mimeType: 'image/png',
+                receiptId: 'att-1',
+                sizeBytes: 8,
+                previewUrl: 'javascript:alert(1)',
+              },
+              { type: 'pasted_text', label: 'Error log', text: 'boom' },
+              { type: 'file_ref', path: 'src/app.ts', startLine: 10, endLine: 20 },
+              { type: 'unknown_future_part', data: 123 },
+            ],
+          },
+          {
+            seq: 2,
+            sessionId: 'sess-ordered',
+            protocol: 'acp',
+            timestampMs: 1_700_000_200_100,
+            kind: 'user_message',
+            id: 'u-legacy',
+            text: 'plain legacy message',
+          },
+        ],
+      }
+    })
+
+    const client = createMetisRuntimeClient(transport)
+    for (const mode of ['send', 'queue', 'steer'] as const) {
+      await client.sendPrompt({
+        sessionId: 'sess-ordered',
+        text: '',
+        contentParts: orderedParts,
+        mode,
+      })
+    }
+
+    assert.equal(calls.length, 3)
+    for (let i = 0; i < 3; i += 1) {
+      const body = JSON.parse(String(calls[i]?.init?.body)) as Record<string, unknown>
+      assert.equal(body.sessionId, 'sess-ordered')
+      assert.equal(body.text, '')
+      assert.deepEqual(body.contentParts, orderedParts)
+    }
+    assert.equal(JSON.parse(String(calls[0]?.init?.body)).mode, 'send')
+    assert.equal(JSON.parse(String(calls[1]?.init?.body)).mode, 'queue')
+    assert.equal(JSON.parse(String(calls[2]?.init?.body)).mode, 'steer')
+
+    const evRes = await client.getSessionEvents({ sessionId: 'sess-ordered', sinceSeq: 0 })
+    assert.equal(evRes.events.length, 2)
+    const first = evRes.events[0]
+    assert.ok(first && first.kind === 'user_message')
+    assert.deepEqual(first.contentParts, [
+      { type: 'text', text: 'Compare ' },
+      {
+        type: 'image',
+        name: 'before.png',
+        mimeType: 'image/png',
+        sizeBytes: 8,
+        receiptId: 'att-1',
+      },
+      { type: 'pasted_text', label: 'Error log', text: 'boom' },
+      { type: 'file_ref', path: 'src/app.ts', startLine: 10, endLine: 20 },
+    ])
+
+    const second = evRes.events[1]
+    assert.ok(second && second.kind === 'user_message')
+    assert.equal(second.text, 'plain legacy message')
+    assert.equal(second.contentParts, undefined)
+  })
+
+  it('passes through viewPayload, outputTail, and streaming on MetisToolCallEvent and re-exports parseMetisToolViewPayload', async () => {
+    const validView: MetisToolViewPayload = {
+      kind: 'execute',
+      command: 'corepack pnpm test',
+      cwd: '/repo',
+      combined: '\u001b[32mPASS\u001b[0m all tests',
+      exitCode: 0,
+    }
+    assert.deepEqual(parseMetisToolViewPayload(validView), validView)
+
+    const longTail = `${'a'.repeat(20_000)}FINAL-LINE`
+    const { transport } = makeMockTransport((path) => {
+      if (path.startsWith(METIS_RUNTIME_ROUTES.sessionEvents)) {
+        return {
+          sessionId: 'sess-tools',
+          protocol: 'acp',
+          lastSeq: 3,
+          hasMore: false,
+          events: [
+            {
+              seq: 1,
+              sessionId: 'sess-tools',
+              protocol: 'acp',
+              timestampMs: 1_000,
+              kind: 'tool_call',
+              callId: 'tc-exec',
+              name: 'run_command',
+              toolKind: 'execute',
+              status: 'running',
+              outputTail: longTail,
+              streaming: true,
+              viewPayload: validView,
+            },
+            {
+              seq: 2,
+              sessionId: 'sess-tools',
+              protocol: 'acp',
+              timestampMs: 1_001,
+              kind: 'tool_call',
+              callId: 'tc-skill',
+              name: 'load_skill',
+              toolKind: 'skill',
+              status: 'done',
+              streaming: false,
+              viewPayload: {
+                kind: 'skill',
+                name: 'review',
+                path: '.agents/skills/review/SKILL.md',
+                description: 'Pre-PR review',
+              },
+            },
+            {
+              seq: 3,
+              sessionId: 'sess-tools',
+              protocol: 'acp',
+              timestampMs: 1_002,
+              kind: 'tool_call',
+              callId: 'tc-legacy',
+              name: 'read_file',
+              toolKind: 'read',
+              status: 'done',
+              viewPayload: { kind: 'bogus_future_kind' },
+            },
+          ],
+        }
+      }
+      return {}
+    })
+
+    const client = createMetisRuntimeClient(transport)
+    const res = await client.getSessionEvents({ sessionId: 'sess-tools', sinceSeq: 0 })
+    assert.equal(res.events.length, 3)
+
+    const ev1 = res.events[0]
+    assert.ok(ev1 && ev1.kind === 'tool_call')
+    assert.equal(ev1.streaming, true)
+    assert.equal(ev1.outputTail?.length, 16 * 1024)
+    assert.equal(ev1.outputTail?.endsWith('FINAL-LINE'), true)
+    assert.deepEqual(ev1.viewPayload, validView)
+
+    const ev2 = res.events[1]
+    assert.ok(ev2 && ev2.kind === 'tool_call')
+    assert.equal(ev2.toolKind, 'skill')
+    assert.equal(ev2.streaming, false)
+    assert.deepEqual(ev2.viewPayload, {
+      kind: 'skill',
+      name: 'review',
+      path: '.agents/skills/review/SKILL.md',
+      description: 'Pre-PR review',
+    })
+
+    const ev3 = res.events[2]
+    assert.ok(ev3 && ev3.kind === 'tool_call')
+    assert.equal(ev3.viewPayload, undefined)
+    assert.equal(ev3.outputTail, undefined)
+    assert.equal(ev3.streaming, undefined)
   })
 })

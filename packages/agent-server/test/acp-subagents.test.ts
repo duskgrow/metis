@@ -13,10 +13,12 @@ import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
   ACP_ROUTES,
   MetisAcpService,
+  coalesceSessionEvents,
   createAcpFetchHandler,
   type AcpSessionEventEnvelope,
   type AcpSessionSummary,
 } from '../src/acp-service.ts'
+import { normalizeAcpEventsToMetis } from '../src/host-runtime-events.ts'
 
 interface FakeSubagentController {
   readonly spawn: () => ManagedChildProcess
@@ -1066,6 +1068,221 @@ describe('ACP subagents materialization, agy discovery/hydration, persistence, a
       const deleted = await service.deleteSession(parent.sessionId, { force: true })
       assert.equal(deleted.ok, true)
       assert.equal(service.listSessions().length, 0)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('attributes child-originated leaked tool_calls unambiguously with originChildSessionId + isSubagentTool=false without duplicating child events', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-subagent-leak-'))
+    const workDir = join(dir, 'workspace')
+    mkdirSync(workDir, { recursive: true })
+    let clock = 1_700_500_000_000
+    const parentDriverId = 'parent-leak-1'
+    const childUuid = '030f41e5-d975-45b6-b955-b3402bb76288'
+    const ctrl = createFakeSubagentAcpController(parentDriverId)
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      now: () => clock,
+      spawnImpl: () => ctrl.spawn(),
+    })
+    service.saveCustomDriver({
+      id: 'std-acp',
+      displayName: 'Standard ACP',
+      command: 'std-acp',
+      args: ['--acp'],
+    })
+
+    try {
+      const parent = await service.createSession({ driverId: 'std-acp', cwd: workDir })
+      const expectedChildMetisId = makeAcpSubagentSessionId('std-acp', childUuid)
+
+      // 1. Register child via subagent_update
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverId,
+        update: {
+          sessionUpdate: 'subagent_update',
+          childSessionId: childUuid,
+          title: 'Leak Check Researcher',
+          description: 'research',
+          state: 'running',
+          canCancel: true,
+        },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+
+      // 2. Genuine parent delegation tool call referencing childUuid
+      clock += 500
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'toolu_delegate_01',
+          name: 'Agent',
+          title: 'Spawn researcher',
+          status: 'in_progress',
+          content: [{ type: 'session', sessionId: childUuid }],
+        },
+      })
+
+      // 3. Leaked child-originated tool calls on parent stream (including one whose toolName is Agent!)
+      clock += 500
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: `${childUuid}:call_read_1`,
+          name: 'read_file',
+          kind: 'read',
+          title: 'Read protocol',
+          status: 'in_progress',
+          rawInput: { path: 'packages/protocol/src/runtime.ts' },
+        },
+      })
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: `${childUuid}:call_read_1`,
+          name: 'read_file',
+          kind: 'read',
+          status: 'completed',
+          rawOutput: 'ok',
+        },
+      })
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: `${childUuid}:call_nested_agent`,
+          name: 'Agent',
+          title: 'Nested child call',
+          status: 'in_progress',
+          content: [{ type: 'session', sessionId: childUuid }],
+        },
+      })
+
+      // 4. Child's own stream receives a direct tool call (including one prefixed with its own UUID)
+      ctrl.emitNotification('session/update', {
+        sessionId: childUuid,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: `${childUuid}:call_self_1`,
+          name: 'grep',
+          kind: 'search',
+          status: 'completed',
+        },
+      })
+
+      await new Promise((r) => setTimeout(r, 30))
+
+      const parentRaw = service.getSessionEvents(parent.sessionId, 0)
+      const parentToolEnvelopes = parentRaw.events.filter((e) => e.event.kind === 'tool_call')
+      // getSessionEvents(..., 0) coalesces consecutive updates for the same toolCallId,
+      // yielding 3 tool_call envelopes: delegate, merged leaked read_file, and leaked nested Agent.
+      assert.equal(parentToolEnvelopes.length, 3)
+
+      // Parent delegation tool has delegatedChildSessionId + isSubagentTool: true
+      const delegateEv = parentToolEnvelopes[0]?.event
+      assert.equal(delegateEv?.kind, 'tool_call')
+      if (delegateEv?.kind === 'tool_call') {
+        assert.equal(delegateEv.tool.toolCallId, 'toolu_delegate_01')
+        assert.equal(delegateEv.tool.isSubagentTool, true)
+        assert.equal(delegateEv.tool.delegatedChildSessionId, expectedChildMetisId)
+        assert.equal(delegateEv.tool.originChildSessionId, undefined)
+      }
+
+      // Leaked read_file (coalesced to completed) & nested Agent on parent stream BOTH have
+      // originChildSessionId + isSubagentTool: false + NO delegatedChildSessionId
+      for (const env of parentToolEnvelopes.slice(1)) {
+        assert.equal(env.event.kind, 'tool_call')
+        if (env.event.kind === 'tool_call') {
+          assert.equal(env.event.tool.originChildDriverSessionId, childUuid)
+          assert.equal(env.event.tool.originChildSessionId, expectedChildMetisId)
+          assert.equal(env.event.tool.isSubagentTool, false)
+          assert.equal(env.event.tool.delegatedChildSessionId, undefined)
+        }
+      }
+      const mergedRead = parentToolEnvelopes.find(
+        (e) => e.event.kind === 'tool_call' && e.event.tool.toolCallId === `${childUuid}:call_read_1`,
+      )
+      assert.ok(mergedRead && mergedRead.event.kind === 'tool_call')
+      assert.equal(mergedRead.event.tool.status, 'completed')
+
+      // Direct coalesceSessionEvents regression guard: follow-up update cannot flip a
+      // child-originated tool into a delegated subagent call
+      const coalesced = coalesceSessionEvents([
+        {
+          seq: 1,
+          timestamp: clock,
+          event: {
+            kind: 'tool_call',
+            sessionId: parent.sessionId,
+            tool: {
+              toolCallId: `${childUuid}:call_merge`,
+              name: 'read_file',
+              status: 'in_progress',
+              originChildDriverSessionId: childUuid,
+              originChildSessionId: expectedChildMetisId,
+              isSubagentTool: false,
+            },
+          },
+        },
+        {
+          seq: 2,
+          timestamp: clock + 50,
+          event: {
+            kind: 'tool_call',
+            sessionId: parent.sessionId,
+            tool: {
+              toolCallId: `${childUuid}:call_merge`,
+              name: 'read_file',
+              status: 'completed',
+              isSubagentTool: true,
+              delegatedChildSessionId: expectedChildMetisId,
+            },
+          },
+        },
+      ])
+      assert.equal(coalesced.length, 1)
+      const mergedGuarded = coalesced[0]?.event
+      assert.ok(mergedGuarded && mergedGuarded.kind === 'tool_call')
+      assert.equal(mergedGuarded.tool.status, 'completed')
+      assert.equal(mergedGuarded.tool.originChildSessionId, expectedChildMetisId)
+      assert.equal(mergedGuarded.tool.isSubagentTool, false)
+      assert.equal(mergedGuarded.tool.delegatedChildSessionId, undefined)
+
+      // Child's own event stream has ONLY its own direct tool call (no duplicate from parent leak)
+      // and self-UUID prefix was stripped!
+      const childRaw = service.getSessionEvents(expectedChildMetisId, 0)
+      const childTools = childRaw.events.filter((e) => e.event.kind === 'tool_call')
+      assert.equal(childTools.length, 1)
+      if (childTools[0]?.event.kind === 'tool_call') {
+        assert.equal(childTools[0].event.tool.toolCallId, `${childUuid}:call_self_1`)
+        assert.equal(childTools[0].event.tool.originChildDriverSessionId, undefined)
+        assert.equal(childTools[0].event.tool.originChildSessionId, undefined)
+      }
+
+      // Child timing was kept fresh by parent-leaked activity
+      assert.equal(childRaw.session.lastActivityMs, clock)
+
+      // End-to-end normalization through normalizeAcpEventsToMetis
+      const normalizedParent = normalizeAcpEventsToMetis(parent.sessionId, parentRaw.events, undefined, {
+        driverId: 'std-acp',
+      })
+      const normTools = normalizedParent.filter((e) => e.kind === 'tool_call')
+      const normDelegate = normTools.find((t) => t.callId === 'toolu_delegate_01')
+      const normLeaked = normTools.find((t) => t.callId === `${childUuid}:call_read_1`)
+      assert.ok(normDelegate && normLeaked)
+      assert.equal(normDelegate.isSubagent, true)
+      assert.equal(normDelegate.delegatedChildSessionId, expectedChildMetisId)
+      assert.equal(normDelegate.originChildSessionId, undefined)
+      assert.equal(normLeaked.isSubagent, false)
+      assert.equal(normLeaked.originChildSessionId, expectedChildMetisId)
+      assert.equal(normLeaked.delegatedChildSessionId, undefined)
+      assert.equal(normLeaked.toolKind, 'read')
     } finally {
       await service.dispose()
       safeRemoveTree(dir)

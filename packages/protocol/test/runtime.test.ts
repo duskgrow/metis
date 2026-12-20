@@ -13,6 +13,7 @@ import {
   HOST_SESSION_STATES,
   METIS_ARTIFACT_KINDS,
   METIS_ARTIFACT_SOURCES,
+  METIS_COMMAND_CATEGORIES,
   METIS_COMPACTION_STATUSES,
   METIS_ELICITATION_ACTIONS,
   METIS_NOTICE_SEVERITIES,
@@ -20,11 +21,14 @@ import {
   METIS_PLAN_ENTRY_STATUSES,
   METIS_QUESTION_MODES,
   METIS_RUNTIME_ROUTES,
+  METIS_TOOL_KINDS,
+  MAX_METIS_PROMPT_CONTENT_PARTS,
   QUOTA_ERROR_CODES,
   QUOTA_METER_STATUSES,
   QUOTA_POOL_STATES,
   QUOTA_SNAPSHOT_STATUSES,
   QUOTA_SOURCE_KINDS,
+  formatMetisInlineContextPart,
   parseHostAuthTerminalState,
   parseHostEngineAuthState,
   parseHostEngineProtocol,
@@ -34,14 +38,18 @@ import {
   parseHostPromptDeliveryMode,
   parseHostSessionConfigOptionType,
   parseHostSessionState,
+  parseMetisCommandCategory,
   parseMetisCompactionStatus,
   parseMetisElicitationAction,
   parseMetisNoticeSeverity,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
+  parseMetisPromptContentParts,
   parseMetisQuestionMode,
   parseMetisSessionArtifactKind,
   parseMetisSessionArtifactSource,
+  parseMetisToolKind,
+  parseMetisToolViewPayload,
   parseQuotaErrorCode,
   parseQuotaMeterStatus,
   parseQuotaPoolState,
@@ -49,6 +57,13 @@ import {
   parseQuotaSourceKind,
   parseSlashCommandLine,
   sanitizeExternalElicitationUrl,
+  type MetisCommandCategory,
+  type MetisCommandReceiptEvent,
+  type MetisToolCallEvent,
+  type MetisToolDiffPreview,
+  type MetisToolKind,
+  type MetisToolLocation,
+  type MetisToolViewPayload,
   type HostAuthTerminalCancelRequest,
   type HostAuthTerminalPollQuery,
   type HostAuthTerminalResponse,
@@ -103,6 +118,7 @@ import {
   type MetisMessageAttachment,
   type MetisPlanSnapshot,
   type MetisPromptAttachment,
+  type MetisPromptContentPart,
   type MetisSessionArtifact,
   type MetisSessionArtifactContent,
   type MetisSessionArtifactKind,
@@ -113,6 +129,7 @@ import {
   type MetisSystemNoticeEvent,
   type MetisTurnTelemetry,
   type MetisUsageEvent,
+  type MetisUserMessageEvent,
   type ProviderQuotaSnapshot,
   type SlashCommandStatePatch,
 } from '../dist/index.js'
@@ -1367,5 +1384,557 @@ describe('sanitizeExternalElicitationUrl', () => {
       assert.ok(checked.reason)
       assert.equal(checked.url, undefined)
     }
+  })
+})
+
+describe('Protocol v2 tool call and command receipt contracts', () => {
+  it('exposes canonical METIS_TOOL_KINDS and METIS_COMMAND_CATEGORIES with parsers', () => {
+    assert.deepEqual(METIS_TOOL_KINDS, [
+      'read',
+      'edit',
+      'delete',
+      'move',
+      'search',
+      'execute',
+      'fetch',
+      'think',
+      'subagent',
+      'mcp',
+      'ask_user',
+      'todo',
+      'skill',
+      'other',
+    ])
+    for (const kind of METIS_TOOL_KINDS) {
+      assert.equal(parseMetisToolKind(kind), kind)
+      assert.equal(parseMetisToolKind(`  ${kind.toUpperCase()}  `), kind)
+    }
+    assert.equal(parseMetisToolKind('unknown_kind'), undefined)
+    assert.equal(parseMetisToolKind(42), undefined)
+
+    assert.deepEqual(METIS_COMMAND_CATEGORIES, ['mutation', 'query'])
+    assert.equal(parseMetisCommandCategory('mutation'), 'mutation')
+    assert.equal(parseMetisCommandCategory(' QUERY '), 'query')
+    assert.equal(parseMetisCommandCategory('invalid'), undefined)
+    assert.equal(parseMetisCommandCategory(null), undefined)
+  })
+
+  it('supports Protocol v2 MetisToolCallEvent and MetisCommandReceiptEvent fields cleanly', () => {
+    const toolKind: MetisToolKind = 'edit'
+    const locations: readonly MetisToolLocation[] = [
+      { path: 'src/app.ts', line: 12, endLine: 20 },
+    ]
+    const diff: MetisToolDiffPreview = {
+      path: 'src/app.ts',
+      before: 'const a = 1',
+      after: 'const a = 2\nconst b = 3',
+      added: 2,
+      removed: 1,
+    }
+    const toolEvent: MetisToolCallEvent = {
+      seq: 1,
+      sessionId: 'acp-claude-1',
+      protocol: 'acp',
+      timestampMs: 1_700_000_000_000,
+      kind: 'tool_call',
+      callId: 'tc-1',
+      name: 'edit_file',
+      toolKind,
+      status: 'done',
+      locations,
+      diff,
+      command: undefined,
+      mcpServer: undefined,
+      mcpTool: undefined,
+      parentToolCallId: 'toolu_parent_01',
+      isSubagent: false,
+      childSessionId: 'acp-claude-sub-1',
+      originChildSessionId: 'acp-claude-sub-1',
+    }
+    assert.equal(toolEvent.toolKind, 'edit')
+    assert.equal(toolEvent.locations?.[0]?.path, 'src/app.ts')
+    assert.equal(toolEvent.diff?.added, 2)
+    assert.equal(toolEvent.diff?.removed, 1)
+    assert.equal(toolEvent.parentToolCallId, 'toolu_parent_01')
+    assert.equal(toolEvent.originChildSessionId, 'acp-claude-sub-1')
+    assert.equal(toolEvent.delegatedChildSessionId, undefined)
+
+    const delegatedEvent: MetisToolCallEvent = {
+      seq: 2,
+      sessionId: 'acp-claude-1',
+      protocol: 'acp',
+      timestampMs: 1_700_000_000_100,
+      kind: 'tool_call',
+      callId: 'tc-sub',
+      name: 'Agent',
+      toolKind: 'subagent',
+      status: 'running',
+      isSubagent: true,
+      childSessionId: 'acp-claude-sub-2',
+      delegatedChildSessionId: 'acp-claude-sub-2',
+    }
+    assert.equal(delegatedEvent.delegatedChildSessionId, 'acp-claude-sub-2')
+    assert.equal(delegatedEvent.originChildSessionId, undefined)
+
+    const category: MetisCommandCategory = 'mutation'
+    const receipt: MetisCommandReceiptEvent = {
+      seq: 3,
+      sessionId: 'dsh-1',
+      protocol: 'dsh',
+      timestampMs: 1_700_000_000_200,
+      kind: 'command_receipt',
+      commandId: 'cmd-1',
+      name: 'compact',
+      args: 'keep recent',
+      commandArgs: 'keep recent',
+      commandCategory: category,
+      status: 'success',
+      text: 'Compacted',
+    }
+    assert.equal(receipt.commandCategory, 'mutation')
+    assert.equal(receipt.commandArgs, 'keep recent')
+    assert.equal(receipt.args, 'keep recent')
+  })
+})
+
+describe('Phase 3 ordered MetisPromptContentPart wire contract', () => {
+  it('formats inline context parts consistently with safe XML attribute escaping', () => {
+    assert.equal(
+      formatMetisInlineContextPart({ type: 'file_ref', path: 'src/app.ts' }),
+      '<file_ref path="src/app.ts" />',
+    )
+    assert.equal(
+      formatMetisInlineContextPart({
+        type: 'file_ref',
+        path: 'src/app.ts',
+        startLine: 10,
+        endLine: 25,
+      }),
+      '<file_ref path="src/app.ts" lines="10-25" />',
+    )
+    assert.equal(
+      formatMetisInlineContextPart({
+        type: 'file_ref',
+        path: 'src/app.ts',
+        startLine: 42,
+      }),
+      '<file_ref path="src/app.ts" lines="42" />',
+    )
+    assert.equal(
+      formatMetisInlineContextPart({
+        type: 'file_ref',
+        path: 'src/"quoted"&<file>.ts',
+        startLine: 1,
+        endLine: 3,
+        snippet: 'const a = 1\nconst b = 2',
+      }),
+      '<file_snippet path="src/&quot;quoted&quot;&amp;&lt;file&gt;.ts" lines="1-3">\nconst a = 1\nconst b = 2\n</file_snippet>',
+    )
+    assert.equal(
+      formatMetisInlineContextPart({
+        type: 'pasted_text',
+        label: 'Error "Log"\nLine2',
+        text: 'TypeError: boom',
+        lineCount: 1,
+      }),
+      '<pasted_text label="Error &quot;Log&quot;&#10;Line2">\nTypeError: boom\n</pasted_text>',
+    )
+    assert.equal(
+      formatMetisInlineContextPart({
+        type: 'quote',
+        source: 'assistant#3',
+        text: 'Use strict mode',
+      }),
+      '<quote source="assistant#3">\nUse strict mode\n</quote>',
+    )
+    assert.equal(
+      formatMetisInlineContextPart({
+        type: 'resource_link',
+        uri: 'file:///repo/README.md',
+        name: 'README.md',
+        mimeType: 'text/markdown',
+      }),
+      '<resource_link uri="file:///repo/README.md" name="README.md" mime_type="text/markdown" />',
+    )
+  })
+
+  it('parses, normalizes, and bounds MetisPromptContentPart arrays while preserving exact order', () => {
+    const raw: unknown[] = [
+      { type: 'text', text: 'Before ' },
+      {
+        type: 'image',
+        name: ' shot.png ',
+        mimeType: 'IMAGE/PNG',
+        dataBase64: 'iVBORw0KGgo=',
+        sizeBytes: 123,
+        width: 800,
+        height: 600,
+        receiptId: 'rcpt-img-1',
+        previewUrl: 'https://example.com/shot.png',
+      },
+      { type: 'text', text: ' ' },
+      {
+        type: 'pasted_text',
+        label: 'Trace (2 lines)',
+        text: 'line1\nline2',
+        lineCount: 2,
+      },
+      {
+        type: 'file_ref',
+        path: 'packages/protocol/src/runtime.ts',
+        startLine: 10,
+        endLine: 20,
+        label: 'runtime',
+        snippet: 'export type X = 1',
+      },
+      {
+        type: 'quote',
+        text: 'keep order',
+        source: 'turn-1',
+        label: 'Reply',
+      },
+      {
+        type: 'resource_link',
+        uri: 'file:///repo/doc.md',
+        name: 'doc.md',
+        mimeType: 'TEXT/MARKDOWN',
+        title: 'Design Doc',
+        description: 'Specs',
+        sizeBytes: 512,
+      },
+      {
+        type: 'file',
+        name: 'notes.txt',
+        mimeType: 'TEXT/PLAIN',
+        receiptId: 'rcpt-file-1',
+        sizeBytes: 42,
+      },
+      // Invalid entries that must be dropped safely
+      { type: 'text', text: '' },
+      { type: 'unknown_kind', foo: 'bar' },
+      { type: 'file_ref', path: '   ' },
+      { type: 'image', name: 'evil.png', mimeType: 'image/png', previewUrl: 'javascript:alert(1)' },
+      { type: 'file_ref', path: 'a.ts', startLine: 20, endLine: 5 },
+    ]
+
+    const parsed = parseMetisPromptContentParts(raw)
+    assert.ok(parsed)
+    assert.equal(parsed.length, 10)
+    assert.deepEqual(parsed.slice(0, 8), [
+      { type: 'text', text: 'Before ' },
+      {
+        type: 'image',
+        name: 'shot.png',
+        mimeType: 'image/png',
+        dataBase64: 'iVBORw0KGgo=',
+        sizeBytes: 123,
+        width: 800,
+        height: 600,
+        receiptId: 'rcpt-img-1',
+        previewUrl: 'https://example.com/shot.png',
+      },
+      { type: 'text', text: ' ' },
+      {
+        type: 'pasted_text',
+        label: 'Trace (2 lines)',
+        text: 'line1\nline2',
+        lineCount: 2,
+      },
+      {
+        type: 'file_ref',
+        path: 'packages/protocol/src/runtime.ts',
+        startLine: 10,
+        endLine: 20,
+        label: 'runtime',
+        snippet: 'export type X = 1',
+      },
+      {
+        type: 'quote',
+        text: 'keep order',
+        source: 'turn-1',
+        label: 'Reply',
+      },
+      {
+        type: 'resource_link',
+        uri: 'file:///repo/doc.md',
+        name: 'doc.md',
+        mimeType: 'text/markdown',
+        title: 'Design Doc',
+        description: 'Specs',
+        sizeBytes: 512,
+      },
+      {
+        type: 'file',
+        name: 'notes.txt',
+        mimeType: 'text/plain',
+        sizeBytes: 42,
+        receiptId: 'rcpt-file-1',
+      },
+    ])
+    // Unsafe previewUrl stripped on evil.png; invalid endLine < startLine stripped on a.ts
+    assert.deepEqual(parsed[8], { type: 'image', name: 'evil.png', mimeType: 'image/png' })
+    assert.deepEqual(parsed[9], { type: 'file_ref', path: 'a.ts', startLine: 20 })
+
+    // Caps at MAX_METIS_PROMPT_CONTENT_PARTS
+    const oversized = Array.from({ length: MAX_METIS_PROMPT_CONTENT_PARTS + 20 }, (_, i) => ({
+      type: 'text',
+      text: `p${i}`,
+    }))
+    assert.equal(parseMetisPromptContentParts(oversized)?.length, MAX_METIS_PROMPT_CONTENT_PARTS)
+    assert.equal(parseMetisPromptContentParts([]), undefined)
+    assert.equal(parseMetisPromptContentParts('not-an-array'), undefined)
+
+    // Verify optional contentParts on HostSessionPromptRequest and MetisUserMessageEvent
+    const req: HostSessionPromptRequest = {
+      sessionId: 's-1',
+      text: '',
+      contentParts: parsed,
+    }
+    const ev: MetisUserMessageEvent = {
+      seq: 1,
+      sessionId: 's-1',
+      protocol: 'acp',
+      timestampMs: 1000,
+      kind: 'user_message',
+      text: 'Before',
+      contentParts: parsed,
+    }
+    assert.equal(req.contentParts?.length, 10)
+    assert.equal(ev.contentParts?.length, 10)
+  })
+
+  it('escapes closing XML tags in formatMetisInlineContextPart bodies and rejects SVG data URLs in previewUrl', () => {
+    const pasted = formatMetisInlineContextPart({
+      type: 'pasted_text',
+      label: 'code',
+      text: 'before </pasted_text> after',
+    })
+    assert.equal(
+      pasted,
+      '<pasted_text label="code">\nbefore <\\/pasted_text> after\n</pasted_text>',
+    )
+    assert.equal(pasted.split('</pasted_text>').length - 1, 1)
+
+    const quoted = formatMetisInlineContextPart({
+      type: 'quote',
+      text: 'nested </quote> and <\\/quote>',
+    })
+    assert.equal(quoted, '<quote>\nnested <\\/quote> and <\\\\/quote>\n</quote>')
+
+    const parsed = parseMetisPromptContentParts([
+      {
+        type: 'image',
+        name: 'svg-xss.svg',
+        mimeType: 'image/png',
+        previewUrl: 'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSkvPg==',
+      },
+      {
+        type: 'image',
+        name: 'ok.png',
+        mimeType: 'image/png',
+        previewUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      },
+    ])
+    assert.ok(parsed)
+    assert.equal(parsed.length, 2)
+    assert.equal(parsed[0]?.type === 'image' ? parsed[0].previewUrl : 'bad', undefined)
+    assert.equal(
+      parsed[1]?.type === 'image' ? parsed[1].previewUrl : undefined,
+      'data:image/png;base64,iVBORw0KGgo=',
+    )
+  })
+})
+
+describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayload bounds', () => {
+  it('validates and normalizes all 10 MetisToolViewPayload variants with bounds and sanitization', () => {
+    // 1. read (bounds at 12 KB head)
+    const bigRead = 'a'.repeat(13_000)
+    const readParsed = parseMetisToolViewPayload({
+      kind: 'read',
+      path: 'src/index.ts',
+      startLine: 10,
+      endLine: 50,
+      totalLines: 200,
+      language: 'typescript',
+      content: bigRead,
+    })
+    assert.ok(readParsed && readParsed.kind === 'read')
+    assert.equal(readParsed.path, 'src/index.ts')
+    assert.equal(readParsed.startLine, 10)
+    assert.equal(readParsed.endLine, 50)
+    assert.equal(readParsed.totalLines, 200)
+    assert.equal(readParsed.language, 'typescript')
+    assert.equal(readParsed.content.length, 12 * 1024)
+    assert.equal(readParsed.truncated, true)
+
+    // 2. search (caps groups at 40 and total matches at 120)
+    const manyGroups = Array.from({ length: 45 }, (_, gi) => ({
+      path: `src/f${gi}.ts`,
+      matches: Array.from({ length: 5 }, (_, mi) => ({ line: mi + 1, text: `hit ${gi}-${mi}` })),
+    }))
+    const searchParsed = parseMetisToolViewPayload({
+      kind: 'search',
+      query: 'hit',
+      scope: 'src',
+      totalMatches: 225,
+      totalFiles: 45,
+      groups: manyGroups,
+    })
+    assert.ok(searchParsed && searchParsed.kind === 'search')
+    assert.equal(searchParsed.groups.length, 40)
+    const totalKept = searchParsed.groups.reduce((sum, g) => sum + g.matches.length, 0)
+    assert.equal(totalKept, 120)
+    assert.equal(searchParsed.truncated, true)
+
+    // 3. edit (bounds at 16 KB)
+    const editParsed = parseMetisToolViewPayload({
+      kind: 'edit',
+      path: 'src/app.ts',
+      oldStartLine: 4,
+      newStartLine: 4,
+      added: 3,
+      removed: 1,
+      unified: '+'.repeat(17_000),
+    })
+    assert.ok(editParsed && editParsed.kind === 'edit')
+    assert.equal(editParsed.oldStartLine, 4)
+    assert.equal(editParsed.newStartLine, 4)
+    assert.equal(editParsed.unified?.length, 16 * 1024)
+    assert.equal(editParsed.truncated, true)
+
+    // 4. delete_move
+    const moveParsed = parseMetisToolViewPayload({
+      kind: 'delete_move',
+      operation: 'move',
+      entries: [{ path: 'old.ts', targetPath: 'new.ts' }],
+    })
+    assert.deepEqual(moveParsed, {
+      kind: 'delete_move',
+      operation: 'move',
+      entries: [{ path: 'old.ts', targetPath: 'new.ts' }],
+    })
+
+    // 5. execute (preserves ANSI SGR and keeps 16 KB TAIL on overflow)
+    const ansiTail = '\u001b[32mPASS final-line\u001b[0m'
+    const hugeExecOut = `${'x'.repeat(20_000)}${ansiTail}`
+    const execParsed = parseMetisToolViewPayload({
+      kind: 'execute',
+      command: 'corepack pnpm test',
+      cwd: '/repo',
+      combined: hugeExecOut,
+      exitCode: 0,
+    })
+    assert.ok(execParsed && execParsed.kind === 'execute')
+    assert.equal(execParsed.combined?.length, 16 * 1024)
+    assert.equal(execParsed.combined?.endsWith(ansiTail), true)
+    assert.equal(execParsed.exitCode, 0)
+    assert.equal(execParsed.truncated, true)
+
+    // 6. todo
+    const todoParsed = parseMetisToolViewPayload({
+      kind: 'todo',
+      items: [
+        { id: '1', content: 'Write tests', status: 'in-progress', priority: 'high' },
+        { content: 'Ship', status: 'done' },
+      ],
+    })
+    assert.deepEqual(todoParsed, {
+      kind: 'todo',
+      items: [
+        { id: '1', content: 'Write tests', status: 'in_progress', priority: 'high' },
+        { content: 'Ship', status: 'completed' },
+      ],
+    })
+
+    // 7. ask_user
+    const askParsed = parseMetisToolViewPayload({
+      kind: 'ask_user',
+      questions: [{ question: 'Deploy target?', options: ['staging', 'prod'], answer: 'staging' }],
+    })
+    assert.deepEqual(askParsed, {
+      kind: 'ask_user',
+      questions: [{ question: 'Deploy target?', options: ['staging', 'prod'], answer: 'staging' }],
+    })
+
+    // 8. web (rejects unsafe URLs, derives domain, bounds markdown at 8 KB)
+    const webParsed = parseMetisToolViewPayload({
+      kind: 'web',
+      mode: 'search',
+      query: 'metis',
+      results: [
+        { title: 'Safe', url: 'https://example.com/docs', snippet: 'Docs' },
+        { title: 'XSS', url: 'javascript:alert(1)' },
+      ],
+      markdown: 'm'.repeat(9_000),
+    })
+    assert.ok(webParsed && webParsed.kind === 'web')
+    assert.deepEqual(webParsed.results, [
+      { title: 'Safe', url: 'https://example.com/docs', domain: 'example.com', snippet: 'Docs' },
+    ])
+    assert.equal(webParsed.markdown?.length, 8 * 1024)
+    assert.equal(webParsed.truncated, true)
+
+    // 9. skill
+    const skillParsed = parseMetisToolViewPayload({
+      kind: 'skill',
+      name: 'ui-design',
+      path: '.agents/skills/ui-design/SKILL.md',
+      description: 'Metis UI design guide',
+    })
+    assert.deepEqual(skillParsed, {
+      kind: 'skill',
+      name: 'ui-design',
+      path: '.agents/skills/ui-design/SKILL.md',
+      description: 'Metis UI design guide',
+    })
+
+    // 10. mcp (bounds args to 20 keys, strips prototype keys, bounds resultText at 8 KB)
+    const manyArgs: Record<string, unknown> = { constructor: 'bad', prototype: 'bad' }
+    for (let i = 0; i < 25; i += 1) manyArgs[`k${i}`] = i
+    const mcpParsed = parseMetisToolViewPayload({
+      kind: 'mcp',
+      server: 'github',
+      tool: 'list_issues',
+      args: manyArgs,
+      resultText: 'r'.repeat(9_000),
+    })
+    assert.ok(mcpParsed && mcpParsed.kind === 'mcp')
+    assert.equal(mcpParsed.server, 'github')
+    assert.equal(mcpParsed.tool, 'list_issues')
+    assert.equal(Object.keys(mcpParsed.args ?? {}).length, 20)
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(mcpParsed.args ?? {}, 'constructor'),
+      false,
+    )
+    assert.equal(mcpParsed.resultText?.length, 8 * 1024)
+    assert.equal(mcpParsed.truncated, true)
+
+    // Rejects unknown / malformed payloads
+    assert.equal(parseMetisToolViewPayload(null), undefined)
+    assert.equal(parseMetisToolViewPayload({ kind: 'unknown' }), undefined)
+    assert.equal(parseMetisToolViewPayload({ kind: 'read', path: 'a.ts' }), undefined)
+    assert.equal(parseMetisToolViewPayload({ kind: 'skill', name: '   ' }), undefined)
+    assert.equal(parseMetisToolViewPayload({ kind: 'delete_move', operation: 'delete', entries: [] }), undefined)
+
+    // Type-check optional v3 fields on MetisToolCallEvent
+    const viewPayload: MetisToolViewPayload = skillParsed
+    const toolEv: MetisToolCallEvent = {
+      seq: 10,
+      sessionId: 's1',
+      protocol: 'acp',
+      timestampMs: 1_000,
+      kind: 'tool_call',
+      callId: 'tc-skill',
+      name: 'load_skill',
+      toolKind: 'skill',
+      status: 'done',
+      viewPayload,
+      outputTail: 'tail output',
+      streaming: false,
+    }
+    assert.equal(toolEv.toolKind, 'skill')
+    assert.equal(toolEv.viewPayload?.kind, 'skill')
+    assert.equal(toolEv.outputTail, 'tail output')
+    assert.equal(toolEv.streaming, false)
   })
 })

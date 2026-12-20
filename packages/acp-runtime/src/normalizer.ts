@@ -1225,19 +1225,37 @@ function extractReferencedSessionIds(content: unknown): string[] {
   return ids
 }
 
+function extractTerminalIds(content: unknown): string[] {
+  if (!Array.isArray(content)) return []
+  const ids: string[] = []
+  const seen = new Set<string>()
+  for (const item of content) {
+    if (!isRec(item)) continue
+    const inner = item.type === 'content' && isRec(item.content) ? item.content : item
+    if (inner.type === 'terminal') {
+      const tid = str(inner.terminalId) ?? str(inner.terminal_id) ?? str(inner.id)
+      if (tid && !seen.has(tid)) {
+        seen.add(tid)
+        ids.push(tid)
+      }
+    }
+  }
+  return ids
+}
+
 function extractToolTextContent(content: unknown): string | undefined {
   if (content === undefined || content === null) return undefined
   if (typeof content === 'string') return content.length > 0 ? content : undefined
   if (Array.isArray(content)) {
     const parts: string[] = []
     for (const item of content) {
-      if (isRec(item) && item.type === 'session') continue
+      if (isRec(item) && (item.type === 'session' || item.type === 'terminal')) continue
       const part = extractTextFromContent(item)
       if (part.length > 0) parts.push(part)
     }
     return parts.length > 0 ? parts.join('\n') : undefined
   }
-  if (isRec(content) && content.type !== 'session') {
+  if (isRec(content) && content.type !== 'session' && content.type !== 'terminal') {
     const text = extractTextFromContent(content)
     return text.length > 0 ? text : undefined
   }
@@ -1513,6 +1531,7 @@ export function normalizeSessionUpdate(
         str(rawUpdate.parentToolCallId) ??
         (claudeCodeMeta ? str(claudeCodeMeta.parentToolUseId) : undefined)
       const referencedSessionIds = extractReferencedSessionIds(rawUpdate.content)
+      const terminalIds = extractTerminalIds(rawUpdate.content)
       const textContent = extractToolTextContent(rawUpdate.content)
       const uuidPrefixMatch = UUID_PREFIXED_TOOL_CALL_RE.exec(toolCallId)
       const originChildDriverSessionId = uuidPrefixMatch ? uuidPrefixMatch[1] : undefined
@@ -1530,6 +1549,7 @@ export function normalizeSessionUpdate(
         ...(Array.isArray(rawUpdate.locations) ? { locations: rawUpdate.locations } : {}),
         ...(parentToolCallId ? { parentToolCallId } : {}),
         ...(referencedSessionIds.length > 0 ? { referencedSessionIds } : {}),
+        ...(terminalIds.length > 0 ? { terminalIds } : {}),
         ...(textContent !== undefined ? { textContent } : {}),
         ...(originChildDriverSessionId ? { originChildDriverSessionId } : {}),
         ...(isSubagentTool ? { isSubagentTool: true } : {}),
