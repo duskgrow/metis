@@ -36,6 +36,7 @@ import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
 import { validateWorktreeBranchName } from "../bridge/electron-actions";
 import {
   buildSafeImageDataUrl,
+  extractClipboardFiles,
   formatByteSize,
   prepareMediaAttachmentsFromFiles,
 } from "../bridge/media-attachments";
@@ -1055,28 +1056,7 @@ export function FloatingComposer({
     submit(isRunning ? (e.metaKey || e.ctrlKey ? "steer" : "queue") : "send");
   };
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const pastedFiles: File[] = [];
-    const seen = new Set<string>();
-    const pushFile = (file: File | null) => {
-      if (!file) return;
-      const key = `${file.name}:${file.size}:${file.type}:${file.lastModified}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      pastedFiles.push(file);
-    };
-    if (e.clipboardData.items) {
-      for (let i = 0; i < e.clipboardData.items.length; i += 1) {
-        const item = e.clipboardData.items[i];
-        if (item && item.kind === "file") {
-          pushFile(item.getAsFile());
-        }
-      }
-    }
-    if (e.clipboardData.files) {
-      for (let i = 0; i < e.clipboardData.files.length; i += 1) {
-        pushFile(e.clipboardData.files[i] ?? null);
-      }
-    }
+    const pastedFiles = extractClipboardFiles(e.clipboardData);
     const text = e.clipboardData.getData("text/plain");
     if (pastedFiles.length > 0) {
       const hasImage = pastedFiles.some((f) => f.type.startsWith("image/"));

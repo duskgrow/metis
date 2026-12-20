@@ -73,6 +73,7 @@ const { serializePromptWithAttachments } = await import(
 );
 const {
   buildSafeImageDataUrl,
+  extractClipboardFiles,
   prepareMediaAttachmentsFromFiles,
 } = await import("../renderer/bridge/media-attachments.ts");
 const { normalizeChatHistory, normalizeWireEventMessage } = await import(
@@ -1015,6 +1016,87 @@ test("FloatingComposer, MediaAttachments, and ConversationPane render multimodal
   assert.ok(composerSource.includes('data-testid="composer-upload-file-btn"'));
   assert.ok(composerSource.includes("上传图片"));
   assert.ok(composerSource.includes("上传文件"));
+  assert.ok(composerSource.includes("extractClipboardFiles(e.clipboardData)"));
+  assert.equal(
+    composerSource.includes('window.addEventListener("paste"'),
+    false,
+    "paste must stay scoped strictly to composer textarea",
+  );
+});
+
+test("extractClipboardFiles deduplicates screenshot paste across items/files with distinct lastModified and handles fallbacks", () => {
+  const bytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+
+  // 1. Screenshot paste where Chromium populates BOTH items and files with DIFFERENT lastModified timestamps
+  const fromItems = new File([bytes], "image.png", {
+    type: "image/png",
+    lastModified: 1_700_000_000_001,
+  });
+  const fromFiles = new File([bytes], "image.png", {
+    type: "image/png",
+    lastModified: 1_700_000_000_042,
+  });
+  const deduped = extractClipboardFiles({
+    items: [
+      { kind: "string", getAsFile: () => null },
+      { kind: "file", getAsFile: () => fromItems },
+    ],
+    files: [fromFiles],
+  });
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0], fromItems);
+
+  // 2. Duplicate entries inside items with different lastModified also collapse to 1
+  const dupItems = extractClipboardFiles({
+    items: [
+      { kind: "file", getAsFile: () => fromItems },
+      { kind: "file", getAsFile: () => fromFiles },
+    ],
+  });
+  assert.equal(dupItems.length, 1);
+
+  // 3. Multiple distinct files pasted at once are all preserved
+  const imgA = new File([bytes], "a.png", { type: "image/png", lastModified: 100 });
+  const imgB = new File([new Uint8Array([1, 2, 3])], "b.jpg", {
+    type: "image/jpeg",
+    lastModified: 200,
+  });
+  const docC = new File(["hello"], "notes.txt", {
+    type: "text/plain",
+    lastModified: 300,
+  });
+  const multi = extractClipboardFiles({
+    items: [
+      { kind: "file", getAsFile: () => imgA },
+      { kind: "file", getAsFile: () => imgB },
+      { kind: "file", getAsFile: () => docC },
+    ],
+    files: [imgA, imgB, docC],
+  });
+  assert.deepEqual(multi, [imgA, imgB, docC]);
+
+  // 4. Fallback to clipboardData.files when items is missing or yields 0 files
+  const onlyFiles = extractClipboardFiles({
+    files: [imgA, imgB],
+  });
+  assert.deepEqual(onlyFiles, [imgA, imgB]);
+
+  const stringOnlyItemsFallback = extractClipboardFiles({
+    items: [{ kind: "string", getAsFile: () => null }],
+    files: [docC],
+  });
+  assert.deepEqual(stringOnlyItemsFallback, [docC]);
+
+  // 5. Only items provided (no files list)
+  const onlyItems = extractClipboardFiles({
+    items: [{ kind: "file", getAsFile: () => imgA }],
+  });
+  assert.deepEqual(onlyItems, [imgA]);
+
+  // 6. Null/empty clipboardData returns empty array
+  assert.deepEqual(extractClipboardFiles(null), []);
+  assert.deepEqual(extractClipboardFiles(undefined), []);
+  assert.deepEqual(extractClipboardFiles({}), []);
 });
 
 test("dsh-event-normalizers unwraps nested block.attachment for image and file blocks (C1)", () => {

@@ -391,6 +391,55 @@ async function convertImageDataUrlToPng(
   });
 }
 
+export interface ClipboardFileItemLike {
+  readonly kind?: string;
+  getAsFile(): File | null;
+}
+
+export interface ClipboardDataLike {
+  readonly items?: ArrayLike<ClipboardFileItemLike | null | undefined> | null;
+  readonly files?: ArrayLike<File | null | undefined> | null;
+}
+
+/**
+ * Extract pasted files from a clipboard event using a single primary source
+ * (`items`) with fallback to `files` only when `items` yields no files.
+ * Deduplicates by `(name, size, type)` without `lastModified`, because Chromium
+ * frequently instantiates duplicate `File` wrappers with distinct timestamps
+ * for the same clipboard screenshot.
+ */
+export function extractClipboardFiles(
+  clipboardData: ClipboardDataLike | null | undefined,
+): File[] {
+  if (!clipboardData) return [];
+  const extracted: File[] = [];
+  const seen = new Set<string>();
+  const pushFile = (file: File | null | undefined) => {
+    if (!file) return;
+    const key = `${file.name}:${file.size}:${file.type}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    extracted.push(file);
+  };
+
+  if (clipboardData.items) {
+    for (let i = 0; i < clipboardData.items.length; i += 1) {
+      const item = clipboardData.items[i];
+      if (item && item.kind === "file") {
+        pushFile(item.getAsFile());
+      }
+    }
+  }
+
+  if (extracted.length === 0 && clipboardData.files) {
+    for (let i = 0; i < clipboardData.files.length; i += 1) {
+      pushFile(clipboardData.files[i]);
+    }
+  }
+
+  return extracted;
+}
+
 export interface PrepareMediaAttachmentsOptions {
   readonly existingAttachments?: readonly ComposerAttachment[];
   readonly imageLimits?: SessionImageLimits;
