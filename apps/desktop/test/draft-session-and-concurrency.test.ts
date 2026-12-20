@@ -35,7 +35,7 @@ const { createElectronExtraActions } =
   await import("../renderer/bridge/electron-actions.ts");
 const { createElectronSessionActions } =
   await import("../renderer/bridge/electron-session-actions.ts");
-const { findBorrowableSessionId } =
+const { findBorrowableSessionId, resolveHostTerminalSessionId } =
   await import("../renderer/bridge/snapshot-utils.ts");
 const { createMockBridge } = await import("../renderer/bridge/mock-bridge.ts");
 
@@ -390,11 +390,24 @@ test("mock bridge supports draft session creation and materialization on first s
   );
 });
 
-test("findBorrowableSessionId matches real non-archived non-ACP session by cwd then project", () => {
+test("findBorrowableSessionId matches real non-archived non-ACP non-subagent session by cwd then project", () => {
   const sessions = [
     makeSession("s-arch", { cwd: "/repo/metis", archived: true }),
-    makeSession("acp-1", { cwd: "/repo/metis" }),
+    makeSession("9c5b8f4c-76cd-4db6-b0ae-3065a563caf9", {
+      cwd: "/repo/metis",
+      project: "metis",
+      origin: "subagent",
+      parentSessionId: "s-real",
+    }),
+    makeSession("acp-1", { cwd: "/repo/metis", provider: "acp:codex" }),
+    makeSession("acp:2", { cwd: "/repo/metis", provider: "acp:claude-code" }),
     makeSession("s-real", { cwd: "/repo/metis", project: "metis" }),
+    makeSession("s-sub-other", {
+      cwd: "/repo/other",
+      project: "other",
+      origin: "subagent",
+      parentSessionId: "s-other",
+    }),
     makeSession("s-other", { cwd: "/repo/other", project: "other" }),
   ];
 
@@ -421,6 +434,120 @@ test("findBorrowableSessionId matches real non-archived non-ACP session by cwd t
       project: "brand-new",
     }),
     undefined,
+  );
+});
+
+test("resolveHostTerminalSessionId never returns a subagent session ID and resolves ancestor or workspace DSH owner", () => {
+  const rootParent = makeSession("dsh-root", {
+    cwd: "/repo/metis",
+    project: "metis",
+  });
+  const directChild = makeSession("9c5b8f4c-76cd-4db6-b0ae-3065a563caf9", {
+    cwd: "/repo/metis",
+    project: "metis",
+    origin: "subagent",
+    parentSessionId: "dsh-root",
+  });
+  const nestedGrandchild = makeSession("dsh-grandchild", {
+    cwd: "/repo/metis",
+    project: "metis",
+    origin: "subagent",
+    parentSessionId: directChild.id,
+  });
+  const orphanSubagent = makeSession("dsh-orphan-sub", {
+    cwd: "/repo/metis",
+    project: "metis",
+    origin: "subagent",
+    parentSessionId: "missing-parent",
+  });
+  const forkedOrdinary = makeSession("dsh-fork", {
+    cwd: "/repo/metis",
+    project: "metis",
+    parentSessionId: "dsh-root",
+  });
+  const acpSession = makeSession("acp-codex-1", {
+    cwd: "/repo/metis",
+    project: "metis",
+    provider: "acp:codex",
+  });
+  const acpSubagent = makeSession("acp-codex-sub-1", {
+    cwd: "/repo/metis",
+    project: "metis",
+    provider: "acp:codex",
+    origin: "subagent",
+    parentSessionId: "acp-codex-1",
+  });
+  const archivedParent = makeSession("dsh-archived-parent", {
+    cwd: "/repo/archived-only",
+    project: "archived-only",
+    archived: true,
+  });
+  const archivedParentChild = makeSession("dsh-archived-child", {
+    cwd: "/repo/archived-only",
+    project: "archived-only",
+    origin: "subagent",
+    parentSessionId: archivedParent.id,
+  });
+
+  // Put subagents FIRST (simulating higher recency sort order) to prove they are never borrowed.
+  const sessions = [
+    directChild,
+    nestedGrandchild,
+    orphanSubagent,
+    acpSubagent,
+    acpSession,
+    rootParent,
+    forkedOrdinary,
+    archivedParent,
+    archivedParentChild,
+  ];
+
+  // 1. Direct & nested DSH subagents walk up to their non-subagent DSH root parent.
+  assert.equal(
+    resolveHostTerminalSessionId(sessions, directChild, null),
+    "dsh-root",
+  );
+  assert.equal(
+    resolveHostTerminalSessionId(sessions, nestedGrandchild, null),
+    "dsh-root",
+  );
+
+  // 2. Orphan DSH subagent borrows an ordinary non-subagent DSH session in the same workspace.
+  assert.equal(
+    resolveHostTerminalSessionId(sessions, orphanSubagent, null),
+    "dsh-root",
+  );
+
+  // 3. ACP session and ACP subagent borrow the ordinary DSH session, never the DSH subagent.
+  assert.equal(
+    resolveHostTerminalSessionId(sessions, acpSession, null),
+    "dsh-root",
+  );
+  assert.equal(
+    resolveHostTerminalSessionId(sessions, acpSubagent, null),
+    "dsh-root",
+  );
+
+  // 4. Bare workspace context borrows the ordinary DSH session, never the DSH subagent.
+  assert.equal(
+    resolveHostTerminalSessionId(sessions, null, {
+      hostId: "local",
+      cwd: "/repo/metis",
+      project: "metis",
+    }),
+    "dsh-root",
+  );
+
+  // 5. Ordinary forked DSH session (parentSessionId set, origin !== 'subagent') keeps its own ID.
+  assert.equal(
+    resolveHostTerminalSessionId(sessions, forkedOrdinary, null),
+    "dsh-fork",
+  );
+
+  // 6. Subagent under an archived ordinary DSH parent falls back to the ordinary ancestor if no active sibling exists.
+  assert.equal(
+    resolveHostTerminalSessionId(sessions, archivedParentChild, null),
+    "dsh-archived-parent",
   );
 });
 

@@ -2904,3 +2904,66 @@ test('DSH createSession and setSessionConfig pin blank session model/effort so s
     reasoningEffort: 'high',
   })
 })
+
+test('DshEngineRuntime.listSessions marks sessions as origin=subagent from live header or subagent projection even if item.origin is omitted', async () => {
+  const liveSubagent = {
+    id: 'dsh-live-sub',
+    status: 'idle',
+    session: {
+      id: 'dsh-live-sub',
+      seq: 3,
+      header: {
+        id: 'dsh-live-sub',
+        cwd: '/repo/metis',
+        origin: 'subagent' as const,
+        parentSession: 'dsh-parent',
+      },
+    },
+  }
+  const dshCtx: DshHostContextLike = {
+    agents: {
+      get: (id) => (id === 'dsh-live-sub' ? liveSubagent : undefined),
+      list: () => [liveSubagent],
+    },
+    sessionController: {
+      list: async () => ({
+        items: [
+          {
+            sessionId: 'dsh-live-sub',
+            cwd: '/repo/metis',
+            updatedAt: 3000,
+          },
+          {
+            sessionId: 'dsh-cold-proj-sub',
+            cwd: '/repo/metis',
+            updatedAt: 2000,
+            projections: {
+              asOfSeq: 5,
+              values: {
+                subagent: {
+                  parentSessionId: 'dsh-parent',
+                  mode: 'one-shot',
+                  label: 'Explorer',
+                },
+              },
+            },
+          },
+          {
+            sessionId: 'dsh-parent',
+            cwd: '/repo/metis',
+            updatedAt: 1000,
+          },
+        ],
+      }),
+    },
+  }
+
+  const runtime = new MetisHostRuntime([createDshEngineRuntime(dshCtx)])
+  const listed = await runtime.listSessions()
+  const byId = new Map(listed.sessions.map((s) => [s.sessionId, s]))
+
+  assert.equal(byId.get('dsh-live-sub')?.origin, 'subagent')
+  assert.equal(byId.get('dsh-cold-proj-sub')?.origin, 'subagent')
+  assert.equal(byId.get('dsh-cold-proj-sub')?.parentSessionId, 'dsh-parent')
+  assert.equal(byId.get('dsh-parent')?.origin, 'user')
+})

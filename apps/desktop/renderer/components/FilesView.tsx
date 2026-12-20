@@ -46,6 +46,7 @@ import {
 import {
   findBorrowableSessionId,
   isDraftSessionId,
+  resolveHostTerminalSessionId,
   writeClipboardText,
 } from "../bridge/snapshot-utils";
 import type {
@@ -746,17 +747,26 @@ export function resolveFilesWorkspaceContext(params: {
   const matchedSession = rawSessionId
     ? snapshot?.sessions.find((s) => s.id === rawSessionId)
     : undefined;
-  const resolvedBorrowed = isDraft
-    ? (borrowedSessionId?.trim() ||
-      (snapshot
-        ? findBorrowableSessionId(snapshot.sessions, snapshot.draftSession)
-        : undefined))
-    : undefined;
-  const effectiveSessionId = isDraft
-    ? resolvedBorrowed
-    : isAcp
-      ? undefined
-      : rawSessionId;
+  const isSubagent = matchedSession?.origin === "subagent";
+  const resolvedBorrowed =
+    isDraft || isSubagent
+      ? (borrowedSessionId?.trim() ||
+        (snapshot
+          ? isSubagent
+            ? resolveHostTerminalSessionId(
+                snapshot.sessions,
+                matchedSession,
+                snapshot.activeWorkspace,
+              )
+            : findBorrowableSessionId(snapshot.sessions, snapshot.draftSession)
+          : undefined))
+      : undefined;
+  const effectiveSessionId =
+    isDraft || isSubagent
+      ? resolvedBorrowed
+      : isAcp
+        ? undefined
+        : rawSessionId;
   const explicitCwd = cwd?.trim() || undefined;
   const activeWs = snapshot?.activeWorkspace ?? null;
   const activeWsCwd =

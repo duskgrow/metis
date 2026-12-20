@@ -47,6 +47,14 @@ test('formatUserError preserves existing rules and cleans fallback errors', () =
     formatUserError('ACP subagent sessions are read-only'),
     '外部引擎子会话为只读视图，请在父会话中继续对话。',
   )
+  assert.equal(
+    formatUserError('session "9c5b8f4c-76cd-4db6-b0ae-3065a563caf9" is owned by subagent routing'),
+    '当前会话由子代理路由托管，无法直接绑定主机终端，请切换到父会话或普通会话后重试。',
+  )
+  assert.equal(
+    formatUserError('TERMINAL_SESSION_UNAVAILABLE'),
+    '当前工作区尚无可用的宿主会话，请先在该工作区发起一条对话后再打开终端。',
+  )
 })
 
 test('formatUserError maps Hub/Node session 401 errors to session-auth message and only provider errors to API key hint', () => {

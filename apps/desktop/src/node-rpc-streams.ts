@@ -716,6 +716,14 @@ export class NodeStreamManager {
     this.openTerminalAttach(handle, terminalId, spec)
   }
 
+  getTerminalSessionId(terminalId: string): string | undefined {
+    return (
+      this.terminals.get(terminalId)?.sessionId
+      ?? this.terminalSpecs.get(terminalId)?.sessionId
+      ?? this.retainedTerminalSpecs.get(terminalId)?.sessionId
+    )
+  }
+
   async openTerminal(handle: MetisNodeHandle, sessionId: string, id: string, cols: number, rows: number, shellPath?: string, title?: string): Promise<IpcResult<unknown>> {
     const created = await handle.invoke('terminal', 'create', [sessionId, { id, cols, rows, ...(shellPath ? { shellPath } : {}) }])
     const terminalId = isRecord(created) && typeof created.id === 'string' ? created.id : id
@@ -723,7 +731,12 @@ export class NodeStreamManager {
       try { await handle.invoke('terminal', 'rename', [sessionId, terminalId, title]) } catch { /* ignore */ }
     }
     this.attachTerminalStream(handle, sessionId, terminalId)
-    return { ok: true, data: isRecord(created) ? { ...created, terminalId, ...(title ? { title } : {}) } : { id: terminalId, terminalId, ...(title ? { title } : {}) } }
+    return {
+      ok: true,
+      data: isRecord(created)
+        ? { ...created, terminalId, sessionId, ...(title ? { title } : {}) }
+        : { id: terminalId, terminalId, sessionId, ...(title ? { title } : {}) },
+    }
   }
 
   attachTerminal(handle: MetisNodeHandle, sessionId: string, terminalId: string, cols?: number, rows?: number): IpcResult<{ readonly id: string; readonly terminalId: string; readonly attached: true }> {
@@ -783,7 +796,7 @@ export class NodeStreamManager {
   async closeTerminal(handle: MetisNodeHandle, sessionId: string | undefined, terminalId: string): Promise<IpcResult<unknown>> {
     const entry = this.terminals.get(terminalId)
     const spec = this.terminalSpecs.get(terminalId)
-    const targetSessionId = sessionId ?? entry?.sessionId ?? spec?.sessionId ?? ''
+    const targetSessionId = entry?.sessionId ?? spec?.sessionId ?? sessionId ?? ''
     if (entry) {
       this.terminals.delete(terminalId)
       try { entry.stream.dispose() } catch { /* ignore */ }

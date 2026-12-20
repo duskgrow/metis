@@ -23,7 +23,7 @@ import {
   sameWorkspacePath,
   type ParsedFileReference,
 } from "./bridge/path-utils";
-import { findBorrowableSessionId } from "./bridge/snapshot-utils";
+import { resolveHostTerminalSessionId } from "./bridge/snapshot-utils";
 import type {
   ActiveWorkspaceContext,
   ComposerAttachment,
@@ -300,22 +300,27 @@ function DesktopWorkspace({
     (activeWorkspace
       ? `${activeWorkspace.hostId}::${activeWorkspace.worktreePath ?? activeWorkspace.cwd}`
       : null);
+  const terminalSessionId = useMemo(
+    () =>
+      resolveHostTerminalSessionId(
+        snapshot.sessions,
+        activeSession,
+        activeWorkspace,
+      ),
+    [activeSession, activeWorkspace, snapshot.sessions],
+  );
   const borrowedSessionId = useMemo(() => {
     if (
-      activeSession?.isDraft ||
-      (activeSession && isAcpSessionId(activeSession.id))
+      !activeSession ||
+      activeSession.isDraft ||
+      activeSession.origin === "subagent" ||
+      isAcpSessionId(activeSession.id) ||
+      Boolean(activeSession.provider?.startsWith("acp:"))
     ) {
-      return findBorrowableSessionId(snapshot.sessions, activeSession);
-    }
-    if (!activeSession && activeWorkspace) {
-      return findBorrowableSessionId(snapshot.sessions, {
-        hostId: activeWorkspace.hostId,
-        cwd: activeWorkspace.worktreePath ?? activeWorkspace.cwd,
-        project: activeWorkspace.project,
-      });
+      return terminalSessionId;
     }
     return undefined;
-  }, [activeSession, activeWorkspace, snapshot.sessions]);
+  }, [activeSession, terminalSessionId]);
   const fallbackHost =
     visibleHosts.find((h) => h.status === "online") ??
     visibleHosts[0] ??
@@ -1750,15 +1755,9 @@ function DesktopWorkspace({
               key={activeNodeId || "local"}
               nodeId={activeNodeId}
               hostName={activeHostName}
-              sessionId={
-                !activeSession ||
-                activeSession.isDraft ||
-                isAcpSessionId(activeSession.id)
-                  ? borrowedSessionId
-                  : activeSession.id
-              }
+              sessionId={terminalSessionId}
               draftRequiresMessage={Boolean(
-                activeSession?.isDraft && !borrowedSessionId,
+                activeSession?.isDraft && !terminalSessionId,
               )}
               isLiveMode={snapshot.isLiveMode}
               cwd={activeCwd}

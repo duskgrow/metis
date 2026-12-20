@@ -30,12 +30,15 @@ import {
   fetchWorkspacePathsCheck,
   finiteNum,
   invalid,
+  isInvalidDshTerminalSessionId,
   isRecord,
+  isSubagentRoutingError,
   ok,
   parseHttpErrorPayload,
   parseIntOpt,
   readHostFileViaHttp,
   readWorkspaceFileViaHttp,
+  resolveTerminalOwnerSessionId,
   resolveWorkspaceCwd,
   strTrim,
   toAcpHttpError,
@@ -2593,55 +2596,174 @@ export async function dispatchNodeRpc(
       }
       case "terminal:open": {
         const id = strTrim(p, "terminalId") ?? strTrim(p, "id") ?? nextId();
-        return await streams.openTerminal(
-          handle,
-          sessionId ?? "",
-          id,
-          finiteNum(p, "cols") ?? 80,
-          finiteNum(p, "rows") ?? 24,
-          strTrim(p, "shellPath"),
-          strTrim(p, "title"),
-        );
+        const cols = finiteNum(p, "cols") ?? 80;
+        const rows = finiteNum(p, "rows") ?? 24;
+        const shellPath = strTrim(p, "shellPath");
+        const title = strTrim(p, "title");
+        const cwd = strTrim(p, "cwd");
+        let targetSessionId = sessionId;
+        if (isInvalidDshTerminalSessionId(targetSessionId)) {
+          targetSessionId = await resolveTerminalOwnerSessionId(
+            handle,
+            targetSessionId,
+            cwd,
+          );
+        }
+        if (!targetSessionId) {
+          return {
+            ok: false,
+            error:
+              "No host session available to open a terminal for this workspace",
+            code: "TERMINAL_SESSION_UNAVAILABLE",
+          };
+        }
+        try {
+          return await streams.openTerminal(
+            handle,
+            targetSessionId,
+            id,
+            cols,
+            rows,
+            shellPath,
+            title,
+          );
+        } catch (error) {
+          if (isSubagentRoutingError(error)) {
+            const fallbackSessionId = await resolveTerminalOwnerSessionId(
+              handle,
+              targetSessionId,
+              cwd,
+              { excludeSessionId: targetSessionId },
+            );
+            if (fallbackSessionId && fallbackSessionId !== targetSessionId) {
+              return await streams.openTerminal(
+                handle,
+                fallbackSessionId,
+                id,
+                cols,
+                rows,
+                shellPath,
+                title,
+              );
+            }
+          }
+          throw error;
+        }
       }
-      case "terminal:list":
-        return ok(await handle.invoke("terminal", "list", [sessionId ?? ""]));
+      case "terminal:list": {
+        let targetSessionId = sessionId;
+        if (isInvalidDshTerminalSessionId(targetSessionId)) {
+          targetSessionId = await resolveTerminalOwnerSessionId(
+            handle,
+            targetSessionId,
+            strTrim(p, "cwd"),
+          );
+        }
+        if (!targetSessionId) return ok([]);
+        return ok(await handle.invoke("terminal", "list", [targetSessionId]));
+      }
       case "terminal:attach": {
         const terminalId = strTrim(p, "terminalId");
-        return !terminalId
-          ? invalid("missing_terminal_id")
-          : streams.attachTerminal(
-              handle,
-              sessionId ?? "",
-              terminalId,
-              finiteNum(p, "cols"),
-              finiteNum(p, "rows"),
-            );
+        if (!terminalId) return invalid("missing_terminal_id");
+        let targetSessionId =
+          streams.getTerminalSessionId(terminalId) ?? sessionId;
+        if (isInvalidDshTerminalSessionId(targetSessionId)) {
+          targetSessionId = await resolveTerminalOwnerSessionId(
+            handle,
+            targetSessionId,
+            strTrim(p, "cwd"),
+          );
+        }
+        return streams.attachTerminal(
+          handle,
+          targetSessionId ?? "",
+          terminalId,
+          finiteNum(p, "cols"),
+          finiteNum(p, "rows"),
+        );
       }
       case "terminal:retain": {
         const terminalId = strTrim(p, "terminalId");
-        return !terminalId || typeof p.retained !== "boolean"
-          ? invalid("missing_terminal_retain_fields")
-          : streams.retainTerminal(
-              handle,
-              sessionId ?? "",
-              terminalId,
-              p.retained,
-            );
+        if (!terminalId || typeof p.retained !== "boolean") {
+          return invalid("missing_terminal_retain_fields");
+        }
+        const targetSessionId =
+          streams.getTerminalSessionId(terminalId) ?? sessionId ?? "";
+        return streams.retainTerminal(
+          handle,
+          targetSessionId,
+          terminalId,
+          p.retained,
+        );
       }
-      case "terminal:shells":
-        return ok(await handle.invoke("terminal", "shells", [sessionId ?? ""]));
+      case "terminal:shells": {
+        const cwd = strTrim(p, "cwd");
+        let targetSessionId = sessionId;
+        if (isInvalidDshTerminalSessionId(targetSessionId)) {
+          targetSessionId = await resolveTerminalOwnerSessionId(
+            handle,
+            targetSessionId,
+            cwd,
+          );
+        }
+        if (!targetSessionId) return ok([]);
+        try {
+          return ok(
+            await handle.invoke("terminal", "shells", [targetSessionId]),
+          );
+        } catch (error) {
+          if (isSubagentRoutingError(error)) {
+            const fallbackSessionId = await resolveTerminalOwnerSessionId(
+              handle,
+              targetSessionId,
+              cwd,
+              { excludeSessionId: targetSessionId },
+            );
+            if (fallbackSessionId && fallbackSessionId !== targetSessionId) {
+              return ok(
+                await handle.invoke("terminal", "shells", [fallbackSessionId]),
+              );
+            }
+          }
+          throw error;
+        }
+      }
       case "terminal:rename": {
         const terminalId = strTrim(p, "terminalId");
         const title = strTrim(p, "title");
-        return !terminalId || !title
-          ? invalid("missing_terminal_rename_fields")
-          : ok(
-              await handle.invoke("terminal", "rename", [
-                sessionId ?? "",
-                terminalId,
-                title,
-              ]),
+        if (!terminalId || !title) {
+          return invalid("missing_terminal_rename_fields");
+        }
+        const targetSessionId =
+          streams.getTerminalSessionId(terminalId) ?? sessionId ?? "";
+        try {
+          return ok(
+            await handle.invoke("terminal", "rename", [
+              targetSessionId,
+              terminalId,
+              title,
+            ]),
+          );
+        } catch (error) {
+          if (isSubagentRoutingError(error) && targetSessionId) {
+            const fallbackSessionId = await resolveTerminalOwnerSessionId(
+              handle,
+              targetSessionId,
+              strTrim(p, "cwd"),
+              { excludeSessionId: targetSessionId },
             );
+            if (fallbackSessionId && fallbackSessionId !== targetSessionId) {
+              return ok(
+                await handle.invoke("terminal", "rename", [
+                  fallbackSessionId,
+                  terminalId,
+                  title,
+                ]),
+              );
+            }
+          }
+          throw error;
+        }
       }
       case "terminal:write": {
         const terminalId = strTrim(p, "terminalId");
@@ -2659,9 +2781,33 @@ export async function dispatchNodeRpc(
       }
       case "terminal:close": {
         const terminalId = strTrim(p, "terminalId");
-        return !terminalId
-          ? invalid("missing_terminal_id")
-          : await streams.closeTerminal(handle, sessionId, terminalId);
+        if (!terminalId) return invalid("missing_terminal_id");
+        const targetSessionId =
+          streams.getTerminalSessionId(terminalId) ?? sessionId;
+        try {
+          return await streams.closeTerminal(
+            handle,
+            targetSessionId,
+            terminalId,
+          );
+        } catch (error) {
+          if (isSubagentRoutingError(error) && targetSessionId) {
+            const fallbackSessionId = await resolveTerminalOwnerSessionId(
+              handle,
+              targetSessionId,
+              strTrim(p, "cwd"),
+              { excludeSessionId: targetSessionId },
+            );
+            if (fallbackSessionId && fallbackSessionId !== targetSessionId) {
+              return await streams.closeTerminal(
+                handle,
+                fallbackSessionId,
+                terminalId,
+              );
+            }
+          }
+          throw error;
+        }
       }
       default:
         return {

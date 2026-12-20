@@ -47,6 +47,14 @@ const ERROR_RULES: ReadonlyArray<{
     message: '外部引擎子会话为只读视图，请在父会话中继续对话。',
   },
   {
+    match: /owned\s+by\s+subagent\s+routing|use\s+subagent\s+delivery/i,
+    message: '当前会话由子代理路由托管，无法直接绑定主机终端，请切换到父会话或普通会话后重试。',
+  },
+  {
+    match: /\bTERMINAL_SESSION_UNAVAILABLE\b|No host session available to open a terminal/i,
+    message: '当前工作区尚无可用的宿主会话，请先在该工作区发起一条对话后再打开终端。',
+  },
+  {
     match: /GIT_NOT_FOUND|could not find the `git` executable/i,
     message: '远程主机未在 PATH 中找到 git 可执行文件，请检查主机 Git 安装与环境配置。',
   },

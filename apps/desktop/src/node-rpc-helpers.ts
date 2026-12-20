@@ -464,6 +464,308 @@ export async function resolveWorkspaceCwd(
   return undefined;
 }
 
+export function isInvalidDshTerminalSessionId(
+  sessionId: string | undefined,
+): boolean {
+  const trimmed = sessionId?.trim();
+  if (!trimmed) return true;
+  return (
+    trimmed.startsWith("draft:") ||
+    trimmed.startsWith("acp-") ||
+    trimmed.startsWith("acp:")
+  );
+}
+
+export function isSubagentRoutingError(error: unknown): boolean {
+  const msg = errorMessage(error);
+  if (/owned\s+by\s+subagent\s+routing|use\s+subagent\s+delivery/iu.test(msg)) {
+    return true;
+  }
+  if (
+    error instanceof MetisRemoteInvokeError &&
+    error.code === "session/agent-busy" &&
+    /subagent/iu.test(msg)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+interface DshTerminalOwnerCandidate {
+  readonly sessionId: string;
+  readonly cwd?: string;
+  readonly archived: boolean;
+  readonly isSubagent: boolean;
+  readonly parentSessionId?: string;
+}
+
+function collectCatalogSubagentParents(
+  rawCatalog: unknown,
+  parentId: string,
+  out: Map<string, string>,
+): void {
+  const list = Array.isArray(rawCatalog)
+    ? rawCatalog
+    : isRecord(rawCatalog)
+      ? Array.isArray(rawCatalog.children)
+        ? rawCatalog.children
+        : Array.isArray(rawCatalog.items)
+          ? rawCatalog.items
+          : Array.isArray(rawCatalog.entries)
+            ? rawCatalog.entries
+            : Array.isArray(rawCatalog.subagents)
+              ? rawCatalog.subagents
+              : null
+      : null;
+
+  if (list) {
+    for (const entry of list) {
+      if (!isRecord(entry)) continue;
+      const childId =
+        strTrim(entry, "id") ??
+        strTrim(entry, "childSessionId") ??
+        strTrim(entry, "sessionId");
+      if (childId && !out.has(childId)) out.set(childId, parentId);
+    }
+  } else if (isRecord(rawCatalog)) {
+    for (const [key, val] of Object.entries(rawCatalog)) {
+      if (!isRecord(val)) continue;
+      const childId =
+        strTrim(val, "id") ??
+        strTrim(val, "childSessionId") ??
+        strTrim(val, "sessionId") ??
+        key.trim();
+      if (childId && !out.has(childId)) out.set(childId, parentId);
+    }
+  }
+}
+
+function pickTerminalOwnerFromCandidates(
+  candidates: readonly DshTerminalOwnerCandidate[],
+  requestedSessionId: string | undefined,
+  requestedCwd: string | undefined,
+  excludeSessionIds: ReadonlySet<string>,
+): string | undefined {
+  if (candidates.length === 0) return undefined;
+  const byId = new Map<string, DshTerminalOwnerCandidate>(
+    candidates.map((c) => [c.sessionId, c]),
+  );
+  const requested = requestedSessionId?.trim();
+  const requestedRow = requested ? byId.get(requested) : undefined;
+  const targetCwd =
+    normalizeCwdForCompare(requestedCwd) ??
+    normalizeCwdForCompare(requestedRow?.cwd);
+
+  let rootAncestor: DshTerminalOwnerCandidate | undefined;
+  if (requestedRow && (requestedRow.isSubagent || excludeSessionIds.has(requestedRow.sessionId))) {
+    const visited = new Set<string>([requestedRow.sessionId]);
+    let curParentId = requestedRow.parentSessionId?.trim();
+    while (curParentId && !visited.has(curParentId)) {
+      visited.add(curParentId);
+      const parent = byId.get(curParentId);
+      if (!parent) break;
+      if (!parent.isSubagent && !excludeSessionIds.has(parent.sessionId)) {
+        rootAncestor = parent;
+        break;
+      }
+      curParentId = parent.parentSessionId?.trim();
+    }
+  }
+
+  // 1. Prefer the unarchived ordinary DSH ancestor when its cwd matches.
+  if (rootAncestor && !rootAncestor.archived) {
+    const ancCwd = normalizeCwdForCompare(rootAncestor.cwd);
+    if (!targetCwd || !ancCwd || ancCwd === targetCwd) {
+      return rootAncestor.sessionId;
+    }
+  }
+
+  // 2. Otherwise prefer any unarchived ordinary DSH session in the same workspace cwd.
+  if (targetCwd) {
+    const byCwd = candidates.find(
+      (c) =>
+        !c.isSubagent &&
+        !c.archived &&
+        !excludeSessionIds.has(c.sessionId) &&
+        normalizeCwdForCompare(c.cwd) === targetCwd,
+    );
+    if (byCwd) return byCwd.sessionId;
+  }
+
+  // 3. Fall back to the ordinary DSH ancestor (even if archived or different cwd).
+  if (rootAncestor) {
+    return rootAncestor.sessionId;
+  }
+
+  // 4. Last resort: an archived ordinary DSH session matching the exact target cwd.
+  if (targetCwd) {
+    const archivedByCwd = candidates.find(
+      (c) =>
+        !c.isSubagent &&
+        !excludeSessionIds.has(c.sessionId) &&
+        normalizeCwdForCompare(c.cwd) === targetCwd,
+    );
+    if (archivedByCwd) return archivedByCwd.sessionId;
+  }
+
+  return undefined;
+}
+
+function extractDshTerminalCandidates(
+  rawRows: readonly unknown[],
+): DshTerminalOwnerCandidate[] {
+  const catalogParentByChildId = new Map<string, string>();
+  const parsedRows: Array<{
+    readonly sessionId: string;
+    readonly cwd?: string;
+    readonly archived: boolean;
+    readonly directSubagent: boolean;
+    readonly directParentId?: string;
+  }> = [];
+  const seen = new Set<string>();
+
+  for (const row of rawRows) {
+    if (!isRecord(row)) continue;
+    const protocol = strTrim(row, "protocol");
+    if (protocol && protocol !== "dsh") continue;
+    const sessionId = strTrim(row, "sessionId") ?? strTrim(row, "id");
+    if (!sessionId || seen.has(sessionId)) continue;
+    if (
+      sessionId.startsWith("draft:") ||
+      sessionId.startsWith("acp-") ||
+      sessionId.startsWith("acp:")
+    ) {
+      continue;
+    }
+    const provider = strTrim(row, "provider");
+    if (provider && provider.startsWith("acp:")) continue;
+    seen.add(sessionId);
+
+    const projections =
+      isRecord(row.projections) && isRecord(row.projections.values)
+        ? row.projections.values
+        : undefined;
+    const subagentRec =
+      projections && isRecord(projections.subagent)
+        ? projections.subagent
+        : undefined;
+    if (projections?.subagentCatalog !== undefined) {
+      collectCatalogSubagentParents(
+        projections.subagentCatalog,
+        sessionId,
+        catalogParentByChildId,
+      );
+    }
+    if (Array.isArray(row.subagentChildren)) {
+      collectCatalogSubagentParents(
+        row.subagentChildren,
+        sessionId,
+        catalogParentByChildId,
+      );
+    }
+
+    const directSubagent =
+      row.origin === "subagent" || subagentRec !== undefined;
+    const directParentId =
+      strTrim(row, "parentSessionId") ??
+      (subagentRec ? strTrim(subagentRec, "parentSessionId") : undefined);
+    const archived = row.archived === true || row.state === "archived";
+
+    parsedRows.push({
+      sessionId,
+      cwd: extractSessionCwd(row),
+      archived,
+      directSubagent,
+      ...(directParentId ? { directParentId } : {}),
+    });
+  }
+
+  return parsedRows.map((row) => {
+    const catalogParentId = catalogParentByChildId.get(row.sessionId);
+    return {
+      sessionId: row.sessionId,
+      ...(row.cwd ? { cwd: row.cwd } : {}),
+      archived: row.archived,
+      isSubagent: row.directSubagent || catalogParentId !== undefined,
+      ...(row.directParentId ?? catalogParentId
+        ? { parentSessionId: row.directParentId ?? catalogParentId }
+        : {}),
+    };
+  });
+}
+
+/**
+ * Resolve an ordinary (non-subagent) DSH session ID on `handle` suitable for
+ * DSH `TerminalController` RPCs when the caller supplied a subagent, draft,
+ * ACP, or empty session ID. Works passively against both unified and legacy
+ * servers without mutating or creating sessions.
+ */
+export async function resolveTerminalOwnerSessionId(
+  handle: MetisNodeHandle,
+  requestedSessionId?: string,
+  requestedCwd?: string,
+  opts?: { readonly excludeSessionId?: string },
+): Promise<string | undefined> {
+  const exclude = new Set<string>();
+  const excluded = opts?.excludeSessionId?.trim();
+  if (excluded) exclude.add(excluded);
+
+  // 1. Prefer unified `/api/metis/sessions` (single passive read with archived + origin + parentSessionId).
+  try {
+    const res = await handle.fetchJson("/api/metis/sessions");
+    const rows = Array.isArray(res)
+      ? res
+      : isRecord(res) && Array.isArray(res.sessions)
+        ? res.sessions
+        : isRecord(res) && Array.isArray(res.items)
+          ? res.items
+          : [];
+    const candidates = extractDshTerminalCandidates(rows);
+    const resolved = pickTerminalOwnerFromCandidates(
+      candidates,
+      requestedSessionId,
+      requestedCwd,
+      exclude,
+    );
+    if (resolved) return resolved;
+  } catch {
+    // Fall through to legacy DSH `session.list`.
+  }
+
+  // 2. Fallback to DSH `session.list` (bounded pagination).
+  try {
+    const allRows: unknown[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 5; page += 1) {
+      const res = await handle.invoke("session", "list", [
+        cursor ? { cursor } : {},
+      ]);
+      const rows = Array.isArray(res)
+        ? res
+        : isRecord(res) && Array.isArray(res.items)
+          ? res.items
+          : isRecord(res) && Array.isArray(res.sessions)
+            ? res.sessions
+            : [];
+      allRows.push(...rows);
+      const nextCursor = isRecord(res)
+        ? (strTrim(res, "nextCursor") ?? strTrim(res, "cursor"))
+        : undefined;
+      if (!nextCursor || nextCursor === cursor) break;
+      cursor = nextCursor;
+    }
+    const candidates = extractDshTerminalCandidates(allRows);
+    return pickTerminalOwnerFromCandidates(
+      candidates,
+      requestedSessionId,
+      requestedCwd,
+      exclude,
+    );
+  } catch {
+    return undefined;
+  }
+}
+
 const TURN_DIFF_CONCURRENCY = 6;
 
 function buildTurnQueryBase(sessionId: string, seq: number): string {

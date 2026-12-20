@@ -59,7 +59,7 @@ import { classifySlashCommandCategory } from "../bridge/tool-call-classifier";
 import { resolveSessionQuotaSnapshot } from "../bridge/quota-store";
 import {
   emitInfoToast,
-  findBorrowableSessionId,
+  resolveHostTerminalSessionId,
 } from "../bridge/snapshot-utils";
 import type {
   ActiveWorkspaceContext,
@@ -1288,9 +1288,7 @@ export function ConversationPane({
     ? (snapshot.pendingQuestionsBySession[session.id] ?? null)
     : null;
   const effectiveFilesSessionId = session
-    ? session.isDraft
-      ? findBorrowableSessionId(snapshot.sessions, session)
-      : session.id
+    ? resolveHostTerminalSessionId(snapshot.sessions, session, null)
     : undefined;
   const canQuoteToComposer = Boolean(
     session &&

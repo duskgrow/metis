@@ -360,6 +360,19 @@ export function purgeHostWorktreesFromCache(
   return changed;
 }
 
+function isOrdinaryDshSession(
+  s: Pick<SessionItem, "id" | "isDraft" | "origin" | "provider">,
+): boolean {
+  return (
+    !s.isDraft &&
+    s.origin !== "subagent" &&
+    !s.id.startsWith("draft:") &&
+    !s.id.startsWith("acp-") &&
+    !s.id.startsWith("acp:") &&
+    !(s.provider && s.provider.startsWith("acp:"))
+  );
+}
+
 export function findBorrowableSessionId(
   sessions: readonly SessionItem[],
   draft: Pick<SessionItem, "hostId" | "cwd" | "project"> | null | undefined,
@@ -369,8 +382,7 @@ export function findBorrowableSessionId(
   const candidates = sessions.filter(
     (s) =>
       !s.archived &&
-      !s.isDraft &&
-      !s.id.startsWith("acp-") &&
+      isOrdinaryDshSession(s) &&
       s.hostId === draft.hostId,
   );
   if (targetCwd) {
@@ -384,6 +396,95 @@ export function findBorrowableSessionId(
     if (byProject) return byProject.id;
   }
   return undefined;
+}
+
+/**
+ * Resolve an ordinary (non-subagent, non-draft, non-ACP) DSH host session ID
+ * suitable for DSH session-scoped host operations such as interactive
+ * `TerminalController` PTYs.
+ *
+ * DSH's `ApiSessionAgentController` intentionally rejects subagent-origin
+ * sessions with `session "<id>" is owned by subagent routing`, so when viewing
+ * a subagent, draft, ACP session, or bare workspace, this walks up to the
+ * owning non-subagent DSH ancestor or borrows an ordinary DSH session in the
+ * same workspace.
+ */
+export function resolveHostTerminalSessionId(
+  sessions: readonly SessionItem[],
+  activeSession: SessionItem | null | undefined,
+  activeWorkspace?: {
+    readonly hostId: string;
+    readonly cwd?: string;
+    readonly worktreePath?: string;
+    readonly project?: string;
+  } | null,
+): string | undefined {
+  if (!activeSession) {
+    if (!activeWorkspace) return undefined;
+    return findBorrowableSessionId(sessions, {
+      hostId: activeWorkspace.hostId,
+      cwd: activeWorkspace.worktreePath ?? activeWorkspace.cwd ?? "",
+      project: activeWorkspace.project ?? "",
+    });
+  }
+
+  if (activeSession.origin === "subagent") {
+    const byId = new Map<string, SessionItem>(sessions.map((s) => [s.id, s]));
+    const visited = new Set<string>([activeSession.id]);
+    let curParentId = activeSession.parentSessionId?.trim();
+    let rootAncestor: SessionItem | undefined;
+    while (curParentId && !visited.has(curParentId)) {
+      visited.add(curParentId);
+      const parent = byId.get(curParentId);
+      if (!parent) break;
+      if (parent.origin !== "subagent") {
+        rootAncestor = parent;
+        break;
+      }
+      curParentId = parent.parentSessionId?.trim();
+    }
+
+    const targetCwd = activeSession.cwd
+      ? normalizeWorkspacePath(activeSession.cwd)
+      : "";
+    const ancestorIsOrdinary = Boolean(
+      rootAncestor &&
+        rootAncestor.hostId === activeSession.hostId &&
+        isOrdinaryDshSession(rootAncestor),
+    );
+    if (ancestorIsOrdinary && rootAncestor && !rootAncestor.archived) {
+      const ancestorCwd = rootAncestor.cwd
+        ? normalizeWorkspacePath(rootAncestor.cwd)
+        : "";
+      if (!targetCwd || !ancestorCwd || ancestorCwd === targetCwd) {
+        return rootAncestor.id;
+      }
+    }
+
+    const borrowed = findBorrowableSessionId(sessions, activeSession);
+    if (borrowed) return borrowed;
+
+    if (ancestorIsOrdinary && rootAncestor) {
+      return rootAncestor.id;
+    }
+    return undefined;
+  }
+
+  if (activeSession.isDraft || !isOrdinaryDshSession(activeSession)) {
+    const effectiveCwd =
+      activeSession.isDraft &&
+      activeSession.draftGit?.mode === "existing-worktree" &&
+      activeSession.draftGit.worktreePath
+        ? activeSession.draftGit.worktreePath
+        : activeSession.cwd;
+    return findBorrowableSessionId(sessions, {
+      hostId: activeSession.hostId,
+      cwd: effectiveCwd,
+      project: activeSession.project,
+    });
+  }
+
+  return activeSession.id;
 }
 
 export function nextSeqFor(messages: readonly MessageItem[]): number {

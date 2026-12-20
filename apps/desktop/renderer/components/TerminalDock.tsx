@@ -76,7 +76,7 @@ interface TerminalInstance {
   webglAddon: WebglAddon | null;
   webglFailed: boolean;
   remoteId: string | null;
-  readonly sessionId?: string;
+  sessionId?: string;
   lineBuf: string;
   fitRaf: number | null;
   resizeTimer: number | null;
@@ -325,6 +325,14 @@ function extractTerminalId(data: unknown): string | null {
     if (typeof rec.id === "string" && rec.id) return rec.id;
   }
   return null;
+}
+
+function extractTerminalSessionId(data: unknown): string | undefined {
+  if (data && typeof data === "object") {
+    const sid = (data as { sessionId?: unknown }).sessionId;
+    if (typeof sid === "string" && sid.trim()) return sid.trim();
+  }
+  return undefined;
 }
 
 function extractStreamText(payload: unknown): string {
@@ -632,6 +640,10 @@ export function TerminalDock({
       term.loadAddon(webLinksAddon);
       term.open(el);
 
+      const targetSessionId = tab.attachExisting
+        ? (tab.sessionId ?? sessionIdRef.current)
+        : (sessionIdRef.current ?? tab.sessionId);
+
       const inst: TerminalInstance = {
         term,
         fitAddon,
@@ -639,7 +651,7 @@ export function TerminalDock({
         webglAddon: null,
         webglFailed: false,
         remoteId: tab.remoteId,
-        sessionId: tab.sessionId ?? sessionIdRef.current,
+        sessionId: targetSessionId,
         lineBuf: "",
         fitRaf: null,
         resizeTimer: null,
@@ -847,12 +859,12 @@ export function TerminalDock({
       scheduleFit(inst);
       syncWebglContext(activeTabIdRef.current, visibleRef.current);
 
-      const retainRemote = (terminalId: string) => {
+      const retainRemote = (terminalId: string, ownerSessionId?: string) => {
         if (api?.terminal?.retain) {
           void api.terminal
             .retain({
               nodeId: tab.nodeId,
-              sessionId: sessionIdRef.current,
+              sessionId: ownerSessionId ?? inst.sessionId ?? sessionIdRef.current,
               terminalId,
               retained: true,
             })
@@ -867,11 +879,11 @@ export function TerminalDock({
         if (tab.attachExisting && tab.remoteId && terminalApi.attach) {
           const existingId = tab.remoteId;
           inst.remoteId = existingId;
-          retainRemote(existingId);
+          retainRemote(existingId, targetSessionId);
           void terminalApi
             .attach({
               nodeId: tab.nodeId,
-              sessionId: sessionIdRef.current,
+              sessionId: targetSessionId,
               terminalId: existingId,
               cols: term.cols,
               rows: term.rows,
@@ -913,7 +925,7 @@ export function TerminalDock({
           void terminalApi
             .open({
               nodeId: tab.nodeId,
-              sessionId: sessionIdRef.current,
+              sessionId: targetSessionId,
               cwd: tab.cwd,
               cols: term.cols,
               rows: term.rows,
@@ -922,11 +934,14 @@ export function TerminalDock({
             })
             .then((res) => {
               const id = res.ok ? extractTerminalId(res.data) : null;
+              const resolvedSessionId =
+                (res.ok ? extractTerminalSessionId(res.data) : undefined) ??
+                targetSessionId;
               if (inst.disposed) {
                 if (id)
                   void terminalApi.close({
                     nodeId: tab.nodeId,
-                    sessionId: sessionIdRef.current,
+                    sessionId: resolvedSessionId,
                     terminalId: id,
                   });
                 return;
@@ -940,12 +955,14 @@ export function TerminalDock({
               });
               if (outcome.kind === "open") {
                 inst.remoteId = outcome.remoteId;
-                retainRemote(outcome.remoteId);
+                inst.sessionId = resolvedSessionId;
+                retainRemote(outcome.remoteId, resolvedSessionId);
                 setTabs((prev) =>
                   prev.map((t) =>
                     t.id === tab.id
                       ? {
                           ...t,
+                          sessionId: resolvedSessionId,
                           remoteId: outcome.remoteId,
                           status: "open",
                           errorMessage: undefined,
@@ -1248,7 +1265,10 @@ export function TerminalDock({
     const replacement: DockTab = {
       id: freshId,
       nodeId: tab.nodeId,
-      sessionId: tab.sessionId ?? sessionId,
+      sessionId:
+        tab.status === "error"
+          ? (sessionId ?? tab.sessionId)
+          : (tab.sessionId ?? sessionId),
       remoteId: null,
       title: tab.title,
       cwd: tab.cwd,

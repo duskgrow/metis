@@ -2409,7 +2409,12 @@ export function createDshEngineRuntime(
         const live = agents?.get?.(item.sessionId)
         const liveSession = readLiveAgentSession(live)
         const liveModel = live?.model?.current?.()
-        const origin = item.origin === 'subagent' ? 'subagent' : 'user'
+        const origin =
+          item.origin === 'subagent' ||
+          liveSession?.header?.origin === 'subagent' ||
+          isRecord(item.projections?.values?.subagent)
+            ? 'subagent'
+            : 'user'
         const rawSubMode = parseSubagentMode(item.subagentMode)
         const proj = extractDshProjectionMetadata(item.projections?.values, {
           preferLastUsed: origin === 'subagent' && rawSubMode !== 'continuable',

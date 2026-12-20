@@ -6113,3 +6113,203 @@ test("M7 runtime:sessionArtifactsList and runtime:sessionArtifactRead route to /
     await adapter.dispose();
   }
 });
+
+test("terminal RPCs recover transparently when given a subagent, ACP, or empty sessionId", async () => {
+  const SUBAGENT_ID = "9c5b8f4c-76cd-4db6-b0ae-3065a563caf9";
+  const PARENT_ID = "dsh-parent-metis";
+  const invoked: Array<{ service: string; method: string; args: readonly unknown[] }> = [];
+  const attachedArgs: Array<readonly unknown[]> = [];
+  const retainedArgs: Array<readonly unknown[]> = [];
+  let unifiedSessionsAvailable = true;
+
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path) => {
+        if (path === "/api/metis/sessions") {
+          if (!unifiedSessionsAvailable) {
+            throw new Error("HTTP 404 {\"code\":\"NOT_FOUND\"}");
+          }
+          return {
+            sessions: [
+              {
+                sessionId: SUBAGENT_ID,
+                protocol: "dsh",
+                origin: "subagent",
+                parentSessionId: PARENT_ID,
+                cwd: "/home/duskgrow/project/metis",
+                archived: false,
+              },
+              {
+                sessionId: "acp-codex-1",
+                protocol: "acp",
+                cwd: "/home/duskgrow/project/metis",
+                archived: false,
+              },
+              {
+                sessionId: PARENT_ID,
+                protocol: "dsh",
+                origin: "user",
+                cwd: "/home/duskgrow/project/metis",
+                archived: false,
+              },
+            ],
+          };
+        }
+        return {};
+      },
+      invoke: (service, method, args) => {
+        invoked.push({ service, method, args });
+        if (service === "session" && method === "list") {
+          return {
+            items: [
+              {
+                sessionId: SUBAGENT_ID,
+                origin: "subagent",
+                parentSessionId: PARENT_ID,
+                cwd: "/home/duskgrow/project/metis",
+              },
+              {
+                sessionId: PARENT_ID,
+                cwd: "/home/duskgrow/project/metis",
+              },
+            ],
+          };
+        }
+        if (service === "terminal" && args[0] === SUBAGENT_ID) {
+          throw new MetisRemoteInvokeError(
+            "session/agent-busy",
+            `session "${SUBAGENT_ID}" is owned by subagent routing`,
+          );
+        }
+        if (service === "terminal" && method === "create") {
+          return { id: "term-recovered", cwd: "/home/duskgrow/project/metis" };
+        }
+        if (service === "terminal" && method === "shells") {
+          return [{ path: "/bin/zsh", name: "zsh" }];
+        }
+        return { ok: true };
+      },
+      openStream: (service, method, args) => {
+        if (service === "terminal" && method === "attach") attachedArgs.push(args);
+        if (service === "terminal" && method === "retain") retainedArgs.push(args);
+        return createFakeStream().stream;
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    onStreamEvent: () => {},
+  });
+
+  try {
+    // 1. Opening a terminal with a DSH subagent ID recovers via its non-subagent parent.
+    const opened = await adapter.call<{ terminalId: string; sessionId: string }>(
+      "local-private",
+      "terminal:open",
+      {
+        nodeId: "local-private",
+        sessionId: SUBAGENT_ID,
+        cwd: "/home/duskgrow/project/metis",
+        terminalId: "term-recovered",
+        cols: 100,
+        rows: 30,
+        title: "shell 3",
+      },
+    );
+    assert.equal(opened.ok, true);
+    assert.equal(opened.data?.terminalId, "term-recovered");
+    assert.equal(opened.data?.sessionId, PARENT_ID);
+    assert.deepEqual(attachedArgs[0], [PARENT_ID, "term-recovered"]);
+
+    // 2. Subsequent retain, rename, and close passing the original subagent ID still route to PARENT_ID.
+    const retained = await adapter.call("local-private", "terminal:retain", {
+      nodeId: "local-private",
+      sessionId: SUBAGENT_ID,
+      terminalId: "term-recovered",
+      retained: true,
+    });
+    assert.equal(retained.ok, true);
+    assert.deepEqual(retainedArgs[0], [PARENT_ID, "term-recovered"]);
+
+    const renamed = await adapter.call("local-private", "terminal:rename", {
+      nodeId: "local-private",
+      sessionId: SUBAGENT_ID,
+      terminalId: "term-recovered",
+      title: "build-shell",
+    });
+    assert.equal(renamed.ok, true);
+    assert.ok(
+      invoked.some(
+        (c) =>
+          c.service === "terminal" &&
+          c.method === "rename" &&
+          c.args[0] === PARENT_ID &&
+          c.args[1] === "term-recovered" &&
+          c.args[2] === "build-shell",
+      ),
+    );
+
+    const closed = await adapter.call("local-private", "terminal:close", {
+      nodeId: "local-private",
+      sessionId: SUBAGENT_ID,
+      terminalId: "term-recovered",
+    });
+    assert.equal(closed.ok, true);
+    assert.ok(
+      invoked.some(
+        (c) =>
+          c.service === "terminal" &&
+          c.method === "close" &&
+          c.args[0] === PARENT_ID &&
+          c.args[1] === "term-recovered",
+      ),
+    );
+
+    // 3. Shells discovery recovers via legacy session.list fallback when /api/metis/sessions is 404.
+    unifiedSessionsAvailable = false;
+    const shellsRes = await adapter.call<Array<{ path: string; name: string }>>(
+      "local-private",
+      "terminal:shells",
+      {
+        nodeId: "local-private",
+        sessionId: SUBAGENT_ID,
+      },
+    );
+    assert.equal(shellsRes.ok, true);
+    assert.deepEqual(shellsRes.data, [{ path: "/bin/zsh", name: "zsh" }]);
+
+    // 4. Opening a terminal from an ACP or empty sessionId resolves the workspace DSH owner (skipping subagents).
+    const acpOpened = await adapter.call<{ terminalId: string; sessionId: string }>(
+      "local-private",
+      "terminal:open",
+      {
+        nodeId: "local-private",
+        sessionId: "acp-codex-1",
+        cwd: "/home/duskgrow/project/metis",
+        terminalId: "term-from-acp",
+        cols: 80,
+        rows: 24,
+      },
+    );
+    assert.equal(acpOpened.ok, true);
+    assert.equal(acpOpened.data?.sessionId, PARENT_ID);
+
+    // 5. Missing workspace DSH session returns structured TERMINAL_SESSION_UNAVAILABLE instead of calling DSH with "".
+    const unavailable = await adapter.call("local-private", "terminal:open", {
+      nodeId: "local-private",
+      sessionId: "acp-codex-1",
+      cwd: "/home/duskgrow/project/no-dsh-session-here",
+      terminalId: "term-none",
+      cols: 80,
+      rows: 24,
+    });
+    assert.equal(unavailable.ok, false);
+    assert.equal(unavailable.code, "TERMINAL_SESSION_UNAVAILABLE");
+  } finally {
+    await adapter.dispose();
+  }
+});

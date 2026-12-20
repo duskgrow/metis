@@ -339,7 +339,27 @@ test("FilesView allows browsing without a live DSH session (empty workspace, ACP
   assert.equal(dshCtx.missingWorkspaceContext, false);
   assert.equal(dshCtx.hasActiveComposer, true);
 
-  // 5. Missing both cwd and sessionId shows empty state
+  // 5. Subagent session never forwards its own subagent ID as effectiveSessionId
+  const subagentSession = makeSession({
+    id: "9c5b8f4c-76cd-4db6-b0ae-3065a563caf9",
+    cwd: "/home/dev/metis",
+    origin: "subagent",
+    parentSessionId: dshSession.id,
+  });
+  const subCtx = resolveFilesWorkspaceContext({
+    nodeId: "local",
+    sessionId: subagentSession.id,
+    cwd: subagentSession.cwd,
+    snapshot: makeSnapshotSlice({
+      activeSessionId: subagentSession.id,
+      sessions: [subagentSession, dshSession],
+    }),
+  });
+  assert.equal(subCtx.effectiveSessionId, "s-live-1");
+  assert.equal(subCtx.effectiveCwd, "/home/dev/metis");
+  assert.equal(subCtx.missingWorkspaceContext, false);
+
+  // 6. Missing both cwd and sessionId shows empty state
   const noneCtx = resolveFilesWorkspaceContext({
     nodeId: "local",
     sessionId: undefined,
