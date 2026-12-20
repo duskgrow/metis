@@ -22,7 +22,6 @@ export interface EffortPickerProps {
   models: readonly ModelCatalogEntry[]
   activeProvider?: string
   activeModel?: string
-  effortByModel: Readonly<Record<string, string>>
   activeEffort?: string
   disabled?: boolean
   open?: boolean
@@ -79,18 +78,40 @@ export function resolveActiveModelEntry(
   )
 }
 
+/**
+ * Resolve the displayed reasoning effort for an existing session strictly from
+ * that session's own `sessionEffort` (falling back to the model's own default,
+ * never to global `effortByModel` preferences).
+ */
+export function resolveSessionEffort(
+  m: ModelCatalogEntry,
+  sessionEffort?: string,
+): string | undefined {
+  const r = m.reasoning
+  if (r.kind === 'none') return undefined
+  if (r.kind === 'toggle') {
+    return !sessionEffort
+      ? (r.defaultEnabled ? 'on' : 'off')
+      : OFF_SET.has(sessionEffort.toLowerCase())
+        ? 'off'
+        : 'on'
+  }
+  return sessionEffort && r.levels.some((l) => l.id === sessionEffort)
+    ? sessionEffort
+    : r.defaultLevel
+}
+
+/**
+ * Resolve the initial effort preference when creating a new draft or explicitly
+ * switching a session to a different model. Never use this for displaying an
+ * existing session's current effort.
+ */
 export function resolveEffort(
   m: ModelCatalogEntry,
   map: Readonly<Record<string, string>>,
   fallback?: string,
 ): string | undefined {
-  const raw = map[`${m.provider}/${m.id}`] ?? fallback
-  const r = m.reasoning
-  if (r.kind === 'none') return undefined
-  if (r.kind === 'toggle') {
-    return !raw ? (r.defaultEnabled ? 'on' : 'off') : OFF_SET.has(raw.toLowerCase()) ? 'off' : 'on'
-  }
-  return raw && r.levels.some((l) => l.id === raw) ? raw : r.defaultLevel
+  return resolveSessionEffort(m, map[`${m.provider}/${m.id}`] ?? fallback)
 }
 
 function secondaryEffortDescription(label: string, fullLabel?: string): string | null {
@@ -106,6 +127,7 @@ export function ModelPicker({
   activeProvider,
   activeModel,
   effortByModel,
+  activeEffort,
   disabled,
   open: controlledOpen,
   onOpenChange,
@@ -215,7 +237,20 @@ export function ModelPicker({
   }
 
   const commit = (m: ModelCatalogEntry) => {
-    const nextEffort = resolveEffort(m, effortByModel)
+    const isSameModel = Boolean(
+      activeModel &&
+        activeEntry &&
+        activeEntry.provider === m.provider &&
+        activeEntry.id === m.id &&
+        (!activeProvider || activeProvider === m.provider),
+    )
+    if (isSameModel && activeProvider === m.provider) {
+      closeAndFocus()
+      return
+    }
+    const nextEffort = isSameModel
+      ? activeEffort
+      : resolveEffort(m, effortByModel)
     onSelectModel(m.provider, m.id, nextEffort)
     closeAndFocus()
   }
@@ -367,7 +402,6 @@ export function EffortPicker({
   models,
   activeProvider,
   activeModel,
-  effortByModel,
   activeEffort,
   disabled,
   open: controlledOpen,
@@ -390,7 +424,7 @@ export function EffortPicker({
     [models, activeModel, activeProvider],
   )
 
-  const activeEff = activeEntry ? resolveEffort(activeEntry, effortByModel, activeEffort) : undefined
+  const activeEff = activeEntry ? resolveSessionEffort(activeEntry, activeEffort) : undefined
   const levels = activeEntry?.reasoning.kind === 'levels' ? activeEntry.reasoning.levels : []
 
   useEffect(() => {

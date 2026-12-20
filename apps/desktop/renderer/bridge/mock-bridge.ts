@@ -885,9 +885,18 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
             emit();
             return { ok: false, error };
           }
+          const prevProvider = sessionBefore.provider;
+          const prevModel = sessionBefore.model;
           if (parsedModel.provider) sessionBefore.provider = parsedModel.provider;
           if (parsedModel.model) sessionBefore.model = parsedModel.model;
           if (parsedModel.effort) sessionBefore.effort = parsedModel.effort;
+          else if (
+            parsedModel.model &&
+            (sessionBefore.provider !== prevProvider ||
+              sessionBefore.model !== prevModel)
+          ) {
+            sessionBefore.effort = undefined;
+          }
           const effectiveProvider =
             sessionBefore.provider ?? state.activeProvider;
           const modelLabel = sessionBefore.model

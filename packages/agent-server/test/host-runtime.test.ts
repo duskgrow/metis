@@ -2783,3 +2783,124 @@ test('AcpEngineRuntime.getSessionEvents forwards hasPriorMessages on incremental
     assert.equal(incremental.events[0].text, 'Final reply')
   }
 })
+
+test('DSH createSession and setSessionConfig pin blank session model/effort so sibling selectModel never causes drift', async () => {
+  let defaultSelection: DshModelSelectionLike = {
+    provider: 'openai',
+    model: 'gpt-5',
+    reasoningEffort: 'high',
+  }
+  const recordedBySession = new Map<string, DshModelSelectionLike>()
+  const selectCallsBySession = new Map<string, DshModelSelectionLike[]>()
+  const liveAgents = new Map<string, DshAgentLike>()
+
+  const registerLiveAgent = (id: string, cwd: string, initialRecorded?: DshModelSelectionLike) => {
+    if (initialRecorded) {
+      recordedBySession.set(id, { ...initialRecorded })
+    }
+    liveAgents.set(id, {
+      id,
+      status: 'idle',
+      session: { id, header: { cwd, createdAt: 1000 } },
+      model: {
+        // Mirrors upstream AgentModel: falls back dynamically to agentDefaultModel until pinned
+        current: () => {
+          const rec = recordedBySession.get(id)
+          return rec ? { ...rec } : { ...defaultSelection }
+        },
+        select: (sel) => {
+          const next: DshModelSelectionLike = {
+            provider: sel.provider,
+            model: sel.model,
+            ...(sel.reasoningEffort ? { reasoningEffort: sel.reasoningEffort } : {}),
+          }
+          recordedBySession.set(id, next)
+          const list = selectCallsBySession.get(id) ?? []
+          list.push(next)
+          selectCallsBySession.set(id, list)
+        },
+      },
+    })
+  }
+
+  registerLiveAgent('dsh-a', '/repo/a', {
+    provider: 'openai',
+    model: 'gpt-5',
+    reasoningEffort: 'high',
+  })
+  // Simulate a pre-existing blank session that had no recorded model/selection yet
+  registerLiveAgent('dsh-preexisting-blank', '/repo/pre')
+
+  let nextSeq = 1
+  const dshCtx: DshHostContextLike = {
+    agents: {
+      get: (id) => liveAgents.get(id),
+      list: () => [...liveAgents.values()],
+    },
+    agentDefaultModel: {
+      currentSelection: () => ({ ...defaultSelection }),
+    },
+    sessionController: {
+      list: async () => ({
+        items: [...liveAgents.keys()].map((sessionId) => ({
+          sessionId,
+          cwd: '/repo',
+          updatedAt: 2000,
+          running: false,
+        })),
+      }),
+      create: async (req) => {
+        const sid = req.sessionId ?? `dsh-created-${nextSeq++}`
+        // Upstream creates blank sessions without a recorded model/selection
+        registerLiveAgent(sid, req.cwd ?? '/repo/new')
+        return { sessionId: sid }
+      },
+      selectModel: async (req) => {
+        const selected: DshModelSelectionLike = {
+          provider: req.provider,
+          model: req.model,
+          ...(req.reasoningEffort ? { reasoningEffort: req.reasoningEffort } : {}),
+        }
+        liveAgents.get(req.sessionId)?.model?.select?.(selected)
+        // Upstream SessionCommandController.selectModel mutates global agentDefaultModel
+        defaultSelection = { ...selected }
+        return { selected }
+      },
+    },
+  }
+
+  const runtime = new MetisHostRuntime([createDshEngineRuntime(dshCtx)])
+
+  // 1. Blank session created via createSession without explicit model/effort gets pinned immediately
+  const createdB = await runtime.createSession({ cwd: '/repo/b' })
+  assert.equal(createdB.ok, true)
+  assert.deepEqual(recordedBySession.get(createdB.sessionId), {
+    provider: 'openai',
+    model: 'gpt-5',
+    reasoningEffort: 'high',
+  })
+
+  // 2. Changing effort in dsh-a mutates global agentDefaultModel to 'low',
+  //    but neither createdB nor dsh-preexisting-blank drifts!
+  const updatedA = await runtime.setSessionConfig({
+    sessionId: 'dsh-a',
+    provider: 'openai',
+    model: 'gpt-5',
+    reasoningEffort: 'low',
+  })
+  assert.equal(updatedA.ok, true)
+  assert.equal(updatedA.reasoningEffort, 'low')
+  assert.equal(defaultSelection.reasoningEffort, 'low')
+
+  assert.equal(liveAgents.get('dsh-a')?.model?.current()?.reasoningEffort, 'low')
+  assert.equal(liveAgents.get(createdB.sessionId)?.model?.current()?.reasoningEffort, 'high')
+  assert.equal(
+    liveAgents.get('dsh-preexisting-blank')?.model?.current()?.reasoningEffort,
+    'high',
+  )
+  assert.deepEqual(recordedBySession.get('dsh-preexisting-blank'), {
+    provider: 'openai',
+    model: 'gpt-5',
+    reasoningEffort: 'high',
+  })
+})

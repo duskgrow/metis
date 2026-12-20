@@ -390,6 +390,8 @@ async function buildDshMultimodalAttachments(params: {
   return { ok: true, parts };
 }
 
+const OFF_EFFORT_SET = new Set(["off", "false", "none", "disabled"]);
+
 function resolveDefaultModelSelection(
   state: DesktopSnapshot,
   nodeId: string,
@@ -404,18 +406,25 @@ function resolveDefaultModelSelection(
     return state.activeProvider ? { provider: state.activeProvider } : {};
   }
   const savedEffort = state.effortByModel[`${pick.provider}/${pick.id}`];
-  const fallbackEffort =
-    pick.reasoning.kind === "levels"
-      ? pick.reasoning.defaultLevel
-      : pick.reasoning.kind === "toggle"
-        ? pick.reasoning.defaultEnabled
-          ? "on"
-          : "off"
-        : undefined;
+  let effort: string | undefined;
+  if (pick.reasoning.kind === "levels") {
+    effort =
+      savedEffort && pick.reasoning.levels.some((l) => l.id === savedEffort)
+        ? savedEffort
+        : pick.reasoning.defaultLevel;
+  } else if (pick.reasoning.kind === "toggle") {
+    effort = !savedEffort
+      ? pick.reasoning.defaultEnabled
+        ? "on"
+        : "off"
+      : OFF_EFFORT_SET.has(savedEffort.toLowerCase())
+        ? "off"
+        : "on";
+  }
   return {
     provider: pick.provider,
     model: pick.id,
-    effort: savedEffort ?? fallbackEffort,
+    effort,
   };
 }
 
@@ -554,6 +563,8 @@ export function createElectronSessionActions(
     const result = res.data;
     if (result.statePatch && session) {
       let patched = false;
+      const prevProvider = session.provider;
+      const prevModel = session.model;
       if (result.statePatch.permissionMode) {
         session.permissionPreset = result.statePatch.permissionMode;
         patched = true;
@@ -588,8 +599,17 @@ export function createElectronSessionActions(
         }
         patched = true;
       }
+      const modelChanged =
+        session.provider !== prevProvider || session.model !== prevModel;
       if (result.statePatch.reasoningEffort) {
         session.effort = result.statePatch.reasoningEffort;
+        patched = true;
+      } else if (
+        result.statePatch.model &&
+        modelChanged &&
+        session.effort !== undefined
+      ) {
+        session.effort = undefined;
         patched = true;
       }
       if (patched) emit();
@@ -1928,9 +1948,18 @@ export function createElectronSessionActions(
                 emit();
                 return { ok: false, error };
               }
+              const prevDraftProvider = draft.provider;
+              const prevDraftModel = draft.model;
               if (parsedModel.provider) draft.provider = parsedModel.provider;
               if (parsedModel.model) draft.model = parsedModel.model;
               if (parsedModel.effort) draft.effort = parsedModel.effort;
+              else if (
+                parsedModel.model &&
+                (draft.provider !== prevDraftProvider ||
+                  draft.model !== prevDraftModel)
+              ) {
+                draft.effort = undefined;
+              }
               const effectiveProvider = draft.provider ?? state.activeProvider;
               const modelLabel = draft.model
                 ? effectiveProvider && !isAcpProvider(effectiveProvider)

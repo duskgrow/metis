@@ -1730,12 +1730,23 @@ function applyStateChangeFields(
     session.permissionPreset = patch.permissionMode;
     changed = true;
   }
+  const modelChanged =
+    patch.model !== undefined &&
+    session.model !== undefined &&
+    session.model !== patch.model;
   if (patch.model !== undefined && session.model !== patch.model) {
     session.model = patch.model;
     changed = true;
   }
   if (patch.effort !== undefined && session.effort !== patch.effort) {
     session.effort = patch.effort;
+    changed = true;
+  } else if (
+    modelChanged &&
+    patch.effort === undefined &&
+    session.effort !== undefined
+  ) {
+    session.effort = undefined;
     changed = true;
   }
   if (patch.title !== undefined && session.title !== patch.title) {

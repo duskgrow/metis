@@ -2444,6 +2444,57 @@ export function createDshEngineRuntime(
     )
   }
 
+  function pinAgentModelSelection(
+    agent: DshAgentLike | undefined,
+    selection: Readonly<DshModelSelectionLike> | undefined,
+  ): void {
+    if (!agent || typeof agent.model?.select !== 'function' || !selection) return
+    const provider = optStr(selection.provider)
+    const model = optStr(selection.model)
+    if (!provider || !model) return
+    const reasoningEffort = optStr(selection.reasoningEffort)
+    try {
+      agent.model.select({
+        provider,
+        model,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+      })
+    } catch {
+      // Best-effort pinning: never fail session creation or sibling config updates.
+    }
+  }
+
+  function pinSiblingLiveDshAgents(targetSessionId: string): void {
+    const agents = readCtxService<DshAgentsLike>(ctx, 'agents')
+    if (typeof agents?.list !== 'function') return
+    const archivedSet = getArchivedSet()
+    const defaultSelection = readCtxService<DshAgentDefaultModelLike>(
+      ctx,
+      'agentDefaultModel',
+    )?.currentSelection?.()
+    let list: readonly DshAgentLike[]
+    try {
+      list = agents.list() ?? []
+    } catch {
+      return
+    }
+    for (const agent of list) {
+      const liveSession = readLiveAgentSession(agent)
+      const agentId = optStr(agent.id) ?? optStr(liveSession?.id)
+      if (!agentId || agentId === targetSessionId) continue
+      if (archivedSet.has(agentId)) continue
+      if (liveSession?.header?.origin === 'subagent') continue
+      const current = agent.model?.current?.()
+      const selection =
+        current?.provider && current?.model
+          ? current
+          : defaultSelection?.provider && defaultSelection?.model
+            ? defaultSelection
+            : undefined
+      pinAgentModelSelection(agent, selection)
+    }
+  }
+
   async function setDshConfig(req: HostSessionConfigRequest): Promise<HostSessionConfigResponse> {
     const summary = await getDshSessionSummaryPassive(req.sessionId)
     if (summary?.archived) {
@@ -2501,6 +2552,11 @@ export function createDshEngineRuntime(
     if (!resolvedProvider || !resolvedModel) {
       throw new HostRuntimeError(400, 'BAD_REQUEST', '切换模型需要有效的 provider 和 model')
     }
+
+    // Upstream `sessionController.selectModel` also persists the selection to
+    // `agentDefaultModel`. Pin any other unpinned live DSH user sessions first
+    // so blank sessions keep their own model/effort instead of silently drifting.
+    pinSiblingLiveDshAgents(req.sessionId)
 
     try {
       const result = await controller.selectModel({
@@ -2630,6 +2686,22 @@ export function createDshEngineRuntime(
           ...(req.model ? { model: req.model } : {}),
           ...(req.reasoningEffort ? { reasoningEffort: req.reasoningEffort } : {}),
         })
+      } else {
+        // Pin the newly created blank session's initial model/effort so it does
+        // not silently drift if another session later calls `selectModel`.
+        const liveAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(sessionId)
+        const liveSelection = liveAgent?.model?.current?.()
+        const defaultSelection = readCtxService<DshAgentDefaultModelLike>(
+          ctx,
+          'agentDefaultModel',
+        )?.currentSelection?.()
+        const initialSelection =
+          liveSelection?.provider && liveSelection?.model
+            ? liveSelection
+            : defaultSelection?.provider && defaultSelection?.model
+              ? defaultSelection
+              : undefined
+        pinAgentModelSelection(liveAgent, initialSelection)
       }
       if (req.permissionMode) {
         await setDshPermissionMode(sessionId, req.permissionMode)

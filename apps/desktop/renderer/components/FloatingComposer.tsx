@@ -522,9 +522,11 @@ export function FloatingComposer({
   useEffect(() => {
     if (session.provider) setProvider(session.provider);
     else if (activeProvider && !provider) setProvider(activeProvider);
+  }, [session.provider, activeProvider]);
+  useEffect(() => {
     if (session.model) setModelName(session.model);
-    if (session.effort) setEffort(session.effort);
-  }, [session.provider, session.model, session.effort, activeProvider]);
+    setEffort(session.effort);
+  }, [session.provider, session.model, session.effort]);
   useEffect(() => {
     if (!session.permissionPreset) return;
     permModeRef.current = session.permissionPreset;
@@ -2099,7 +2101,6 @@ export function FloatingComposer({
                   models={activeModels}
                   activeProvider={provider ?? activeProvider}
                   activeModel={modelName}
-                  effortByModel={effortByModel}
                   activeEffort={effort}
                   disabled={disabled}
                   open={openPop === "effort"}

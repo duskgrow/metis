@@ -86,7 +86,7 @@ export function pickNextAttentionSessionId(
   return ids[(curIdx + 1) % ids.length] ?? ids[0] ?? null;
 }
 
-function cycleActiveEffort(
+export function cycleActiveEffort(
   snapshot: DesktopSnapshot,
   session: SessionItem | null,
   bridge: RendererBridge,
@@ -103,8 +103,7 @@ function cycleActiveEffort(
     models.find((m) => m.configured) ??
     models[0];
   if (!entry || entry.reasoning.kind === "none") return;
-  const raw =
-    snapshot.effortByModel[`${entry.provider}/${entry.id}`] ?? session.effort;
+  const raw = session.effort;
   if (entry.reasoning.kind === "toggle") {
     const isOn = !raw
       ? entry.reasoning.defaultEnabled

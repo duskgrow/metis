@@ -1683,6 +1683,10 @@ export function applySessionEvent(
       str(payload.reasoningEffort) ??
       str(payload.effort);
     let updated = false;
+    const modelChanged = Boolean(
+      (nextProvider && session.provider !== nextProvider) ||
+        (nextModel && session.model !== nextModel),
+    );
     if (nextProvider && session.provider !== nextProvider) {
       session.provider = nextProvider;
       updated = true;
@@ -1693,6 +1697,13 @@ export function applySessionEvent(
     }
     if (nextEffort && session.effort !== nextEffort) {
       session.effort = nextEffort;
+      updated = true;
+    } else if (
+      !nextEffort &&
+      session.effort !== undefined &&
+      (kind === "model/selection" || modelChanged)
+    ) {
+      session.effort = undefined;
       updated = true;
     }
     if (

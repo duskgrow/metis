@@ -2337,4 +2337,404 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
       safeRemoveTree(dir)
     }
   })
+
+  it('ensureSessionLive restores persisted thoughtLevel across idle-reap and service restart, skips invalid values, and survives driver rejection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-effort-resume-'))
+    const workDir = join(dir, 'repo')
+    mkdirSync(workDir, { recursive: true })
+    const configFile = join(dir, 'acp-engines.json')
+    let clock = 10_000
+
+    const setConfigCalls: Array<{ sessionId: string; configId: string; value: unknown }> = []
+    let resumeEffortOptions: Array<{ value: string; name: string }> = [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+    ]
+    let rejectSetConfigOnResume = false
+    let resumeCount = 0
+
+    const createResumeEffortChild = (): ManagedChildProcess => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      let seq = 0
+      const send = (frame: Record<string, unknown>) => {
+        agentToClient.write(JSON.stringify(frame) + '\n')
+      }
+      let buf = ''
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (!line) {
+            idx = buf.indexOf('\n')
+            continue
+          }
+          const msg = JSON.parse(line) as Record<string, unknown>
+          if (msg.method === 'initialize') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Effort Resume ACP', version: '1.5.30' },
+                agentCapabilities: {
+                  sessionCapabilities: { close: {}, resume: {}, list: {} },
+                },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                sessionId: `driver-effort-${++seq}`,
+                configOptions: [
+                  {
+                    id: 'model',
+                    name: 'Model',
+                    type: 'select',
+                    currentValue: 'gemini-4-hydrogen',
+                    options: [{ value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }],
+                  },
+                  {
+                    id: 'thought_level',
+                    name: 'Thinking Level',
+                    category: 'thought_level',
+                    type: 'select',
+                    currentValue: 'high',
+                    options: [
+                      { value: 'low', name: 'Low' },
+                      { value: 'medium', name: 'Medium' },
+                      { value: 'high', name: 'High' },
+                    ],
+                  },
+                ],
+              },
+            })
+          } else if (msg.method === 'session/resume') {
+            resumeCount += 1
+            const p = msg.params as { sessionId: string }
+            // Simulate driver resetting thought_level back to its default 'high' on resume
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                sessionId: p.sessionId,
+                configOptions: [
+                  {
+                    id: 'model',
+                    name: 'Model',
+                    type: 'select',
+                    currentValue: 'gemini-4-hydrogen',
+                    options: [{ value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }],
+                  },
+                  {
+                    id: 'thought_level',
+                    name: 'Thinking Level',
+                    category: 'thought_level',
+                    type: 'select',
+                    currentValue: 'high',
+                    options: resumeEffortOptions,
+                  },
+                ],
+              },
+            })
+          } else if (msg.method === 'session/set_config_option') {
+            const p = msg.params as { sessionId: string; configId: string; value: unknown }
+            setConfigCalls.push({ sessionId: p.sessionId, configId: p.configId, value: p.value })
+            if (rejectSetConfigOnResume && resumeCount > 0) {
+              send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                error: { code: -32602, message: 'effort restore rejected' },
+              })
+            } else {
+              send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  configOptions: [
+                    {
+                      id: 'model',
+                      name: 'Model',
+                      type: 'select',
+                      currentValue: 'gemini-4-hydrogen',
+                      options: [{ value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }],
+                    },
+                    {
+                      id: p.configId,
+                      name: 'Thinking Level',
+                      category: 'thought_level',
+                      type: 'select',
+                      currentValue: p.value,
+                      options: resumeEffortOptions,
+                    },
+                  ],
+                },
+              })
+            }
+          } else if (msg.method === 'session/prompt') {
+            const p = msg.params as { sessionId: string }
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: p.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'm-ok',
+                  content: { type: 'text', text: 'OK' },
+                },
+              },
+            })
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { stopReason: 'end_turn' },
+            })
+          } else if (msg.method === 'session/close') {
+            send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      return {
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        kill: () => {
+          agentToClient.end()
+          clientToAgent.end()
+          return true
+        },
+      }
+    }
+
+    const service1 = new MetisAcpService({
+      configFile,
+      now: () => clock,
+      idleTimeoutMs: 5_000,
+      spawnImpl: createResumeEffortChild,
+    })
+
+    let sid = ''
+    try {
+      const created = await service1.createSession({ driverId: 'agy', cwd: workDir })
+      sid = created.sessionId
+      assert.equal(created.thoughtLevel, 'high')
+
+      // Set per-session effort to 'low'
+      await service1.setConfigOption({
+        sessionId: sid,
+        configId: 'thought_level',
+        value: 'low',
+      })
+      assert.equal(service1.getSessionEvents(sid).session.thoughtLevel, 'low')
+
+      // 1. Idle-reap the subprocess, then prompt again -> ensureSessionLive must restore 'low'
+      clock += 10_000
+      const reaped = await service1.reapIdleSessions()
+      assert.ok(reaped.includes(sid))
+
+      setConfigCalls.length = 0
+      await service1.sendPrompt({ sessionId: sid, text: 'After idle reap' })
+      assert.equal(resumeCount, 1)
+      assert.deepEqual(
+        setConfigCalls.map((c) => ({ configId: c.configId, value: c.value })),
+        [{ configId: 'thought_level', value: 'low' }],
+      )
+      const afterIdleResume = service1.getSessionEvents(sid).session
+      assert.equal(afterIdleResume.thoughtLevel, 'low')
+      assert.equal(
+        afterIdleResume.configOptions.find((o) => o.id === 'thought_level')?.currentValue,
+        'low',
+      )
+    } finally {
+      await service1.dispose()
+    }
+
+    // 2. Restart service from persisted disk state -> ensureSessionLive must restore 'low' again
+    const service2 = new MetisAcpService({
+      configFile,
+      now: () => (clock += 1_000),
+      idleTimeoutMs: 5_000,
+      spawnImpl: createResumeEffortChild,
+    })
+    try {
+      await service2.ensurePersistedSessionsLoaded()
+      assert.equal(service2.getSessionEvents(sid).session.thoughtLevel, 'low')
+
+      setConfigCalls.length = 0
+      await service2.sendPrompt({ sessionId: sid, text: 'After restart' })
+      assert.equal(resumeCount, 2)
+      assert.deepEqual(
+        setConfigCalls.map((c) => ({ configId: c.configId, value: c.value })),
+        [{ configId: 'thought_level', value: 'low' }],
+      )
+      assert.equal(service2.getSessionEvents(sid).session.thoughtLevel, 'low')
+
+      // 3. When driver rejects setConfigOption during resume, prompt still completes safely
+      clock += 10_000
+      await service2.reapIdleSessions()
+      rejectSetConfigOnResume = true
+      setConfigCalls.length = 0
+      await service2.sendPrompt({ sessionId: sid, text: 'Driver rejects effort restore' })
+      assert.equal(setConfigCalls.length, 1)
+      assert.equal(service2.getSessionEvents(sid).session.thoughtLevel, 'high')
+
+      // 4. When persisted effort is NOT valid for the resumed session's options, skip setConfigOption
+      rejectSetConfigOnResume = false
+      await service2.setConfigOption({
+        sessionId: sid,
+        configId: 'thought_level',
+        value: 'low',
+      })
+      assert.equal(service2.getSessionEvents(sid).session.thoughtLevel, 'low')
+      clock += 10_000
+      await service2.reapIdleSessions()
+      resumeEffortOptions = [
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ]
+      setConfigCalls.length = 0
+      await service2.sendPrompt({ sessionId: sid, text: 'Invalid persisted effort' })
+      assert.equal(setConfigCalls.length, 0)
+      assert.equal(service2.getSessionEvents(sid).session.thoughtLevel, 'high')
+    } finally {
+      await service2.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('persists and restores boolean thoughtLevel config options across ACP resume', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-resume-bool-effort-'))
+    const workDir = join(dir, 'work')
+    mkdirSync(workDir, { recursive: true })
+    const configFile = join(dir, 'acp-engines.json')
+    let clock = 1_750_000_000_000
+    const setConfigCalls: Array<{ configId: string; value: unknown }> = []
+
+    const createBoolEffortChild = () => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      let buf = ''
+      const send = (obj: unknown) => {
+        agentToClient.write(`${JSON.stringify(obj)}\n`)
+      }
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (!line) {
+            idx = buf.indexOf('\n')
+            continue
+          }
+          const msg = JSON.parse(line) as {
+            id?: number
+            method?: string
+            params?: Record<string, unknown>
+          }
+          if (msg.method === 'initialize') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'agy', version: '1.0.0' },
+                agentCapabilities: { loadSession: true },
+              },
+            })
+          } else if (msg.method === 'session/new' || msg.method === 'session/load') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                sessionId: 'drv-bool-effort',
+                configOptions: [
+                  {
+                    id: 'thought_level',
+                    name: 'Thinking',
+                    category: 'reasoning',
+                    type: 'boolean',
+                    currentValue: true,
+                  },
+                ],
+              },
+            })
+          } else if (msg.method === 'session/set_config_option') {
+            const p = msg.params as { configId: string; value: unknown }
+            setConfigCalls.push({ configId: p.configId, value: p.value })
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                configOptions: [
+                  {
+                    id: p.configId,
+                    name: 'Thinking',
+                    category: 'reasoning',
+                    type: 'boolean',
+                    currentValue: p.value,
+                  },
+                ],
+              },
+            })
+          } else if (msg.method === 'session/prompt') {
+            send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+          } else if (msg.method === 'session/close') {
+            send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      return {
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        kill: () => {
+          agentToClient.end()
+          clientToAgent.end()
+          return true
+        },
+      }
+    }
+
+    const service = new MetisAcpService({
+      configFile,
+      now: () => clock,
+      idleTimeoutMs: 5_000,
+      spawnImpl: createBoolEffortChild,
+    })
+    try {
+      const created = await service.createSession({ driverId: 'agy', cwd: workDir })
+      assert.equal(created.thoughtLevel, 'true')
+
+      await service.setConfigOption({
+        sessionId: created.sessionId,
+        configId: 'thought_level',
+        value: false,
+        type: 'boolean',
+      })
+      assert.equal(service.getSessionEvents(created.sessionId).session.thoughtLevel, 'false')
+
+      clock += 10_000
+      await service.reapIdleSessions()
+      setConfigCalls.length = 0
+
+      await service.sendPrompt({ sessionId: created.sessionId, text: 'After bool reap' })
+      assert.deepEqual(setConfigCalls, [{ configId: 'thought_level', value: false }])
+      const resumed = service.getSessionEvents(created.sessionId).session
+      assert.equal(resumed.thoughtLevel, 'false')
+      assert.equal(
+        resumed.configOptions.find((o) => o.id === 'thought_level')?.currentValue,
+        false,
+      )
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
 })

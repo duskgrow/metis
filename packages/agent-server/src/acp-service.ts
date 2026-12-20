@@ -1863,23 +1863,33 @@ function deriveConfigMetadata(options: readonly AcpConfigOption[]): {
   let mode: string | undefined
   let thoughtLevel: string | undefined
   for (const opt of options) {
-    const val = optStr(opt.currentValue)
-    if (!val) continue
+    const strVal = optStr(opt.currentValue)
+    const boolVal =
+      typeof opt.currentValue === 'boolean' ? String(opt.currentValue) : undefined
+    if (!strVal && !boolVal) continue
     const idLower = opt.id.toLowerCase()
     const catLower = opt.category?.toLowerCase()
-    if (!model && (idLower === 'model' || catLower === 'model')) {
-      model = val
-    } else if (!mode && (idLower === 'mode' || catLower === 'mode')) {
-      mode = val
+    if (strVal && !model && (idLower === 'model' || catLower === 'model')) {
+      model = strVal
+    } else if (strVal && !mode && (idLower === 'mode' || catLower === 'mode')) {
+      mode = strVal
     } else if (
       !thoughtLevel &&
       (idLower === 'thought_level' ||
         idLower === 'thoughtlevel' ||
         idLower === 'reasoning_effort' ||
+        idLower === 'thinking_level' ||
+        idLower === 'effort' ||
+        idLower === 'variant' ||
         catLower === 'thought_level' ||
-        catLower === 'reasoning')
+        catLower === 'reasoning' ||
+        (catLower !== undefined &&
+          (catLower.includes('thought') ||
+            catLower.includes('reason') ||
+            catLower.includes('think') ||
+            catLower.includes('effort'))))
     ) {
-      thoughtLevel = val
+      thoughtLevel = strVal ?? boolVal
     }
   }
   return {
@@ -1921,6 +1931,15 @@ function pickBaselineAskModeValue(option: AcpConfigOption | undefined): string |
     if (matched) return matched
   }
   return undefined
+}
+
+function findEffortConfigOption(
+  options: readonly AcpConfigOption[],
+  preferredIds?: readonly string[],
+): AcpConfigOption | undefined {
+  if (options.length === 0) return undefined
+  const resolvedId = resolveHostConfigOptionId(options, 'effort', preferredIds)
+  return options.find((opt) => opt.id === resolvedId)
 }
 
 function permissionGrantKeyForRequest(
@@ -4429,6 +4448,74 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
   }
 
+  /**
+   * Re-apply a session's persisted reasoning/thinking effort after an ACP
+   * resume if the engine reset the effort option back to its driver default.
+   */
+  private async restorePersistedThoughtLevel(
+    tracked: TrackedSession,
+    persistedThoughtLevel: string | undefined,
+    driver: AcpEngineDriver,
+  ): Promise<void> {
+    const desired = optStr(persistedThoughtLevel)
+    if (!desired) return
+    const effortOption = findEffortConfigOption(
+      tracked.configOptions,
+      driver.vendorPlugin?.effortConfigIds,
+    )
+    if (!effortOption) return
+
+    let valueToApply: string | boolean
+    if (effortOption.type === 'boolean') {
+      const lower = desired.toLowerCase()
+      if (lower === 'true' || lower === 'on') valueToApply = true
+      else if (lower === 'false' || lower === 'off') valueToApply = false
+      else return
+      if (effortOption.currentValue === valueToApply) return
+    } else {
+      const current = optStr(effortOption.currentValue)
+      if (current && current.toLowerCase() === desired.toLowerCase()) return
+      const choices = Array.isArray(effortOption.options) ? effortOption.options : []
+      if (choices.length > 0) {
+        const matched = choices.find(
+          (entry) =>
+            typeof entry.value === 'string' &&
+            entry.value.trim().toLowerCase() === desired.toLowerCase(),
+        )
+        if (!matched || typeof matched.value !== 'string') return
+        valueToApply = matched.value
+      } else {
+        valueToApply = desired
+      }
+    }
+
+    const managed = this.supervisor.getSession(tracked.sessionId)
+    if (!managed) return
+    try {
+      const updated = await managed.client.setConfigOption(
+        managed.sessionId,
+        effortOption.id,
+        valueToApply,
+        effortOption.type,
+      )
+      tracked.configOptions =
+        updated.length > 0
+          ? updated
+          : tracked.configOptions.map((option) =>
+              option.id === effortOption.id
+                ? { ...option, currentValue: valueToApply }
+                : option,
+            )
+      this.syncDerivedConfigMeta(tracked)
+      if (!tracked.thoughtLevel) {
+        tracked.thoughtLevel =
+          typeof valueToApply === 'boolean' ? String(valueToApply) : valueToApply
+      }
+    } catch {
+      // Best effort: keep resumed session functional if the driver rejects restoring effort.
+    }
+  }
+
   async setPermissionMode(
     sessionId: string,
     mode: HostPermissionMode,
@@ -5259,6 +5346,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       cache.status = 'ready'
       this.backfillEngineCatalogFromConfigOptions(driver, created.configOptions)
 
+      const persistedThoughtLevel = optStr(tracked.thoughtLevel)
       tracked.driverName = driver.displayName
       tracked.driverSessionId = created.sessionId
       tracked.protocolVersion = session.capabilities.protocolVersion
@@ -5268,6 +5356,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         this.syncDerivedConfigMeta(tracked)
       }
       await this.ensureEnginePermissionBaseline(tracked)
+      await this.restorePersistedThoughtLevel(tracked, persistedThoughtLevel, driver)
       if (created.availableCommands.length > 0) {
         tracked.availableCommands = created.availableCommands
       }

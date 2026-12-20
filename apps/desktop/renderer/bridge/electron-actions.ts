@@ -2120,9 +2120,12 @@ export function createElectronExtraActions(
       }
       state.activeProvider = provider;
       if (existingTarget && !engineMismatch) {
+        const modelChanged =
+          existingTarget.provider !== provider || existingTarget.model !== model;
         existingTarget.provider = provider;
         existingTarget.model = model;
         if (reasoningEffort) existingTarget.effort = reasoningEffort;
+        else if (modelChanged) existingTarget.effort = undefined;
       }
       if (reasoningEffort) {
         state.effortByModel[`${provider}/${model}`] = reasoningEffort;

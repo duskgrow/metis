@@ -514,6 +514,28 @@ export function mergeNodeSessions(
     const nextHasUnreadArtifacts = s.archived
       ? false
       : (s.hasUnreadArtifacts ?? prev.hasUnreadArtifacts);
+    const nextProvider = s.provider ?? prev.provider;
+    const nextModel = s.model ?? prev.model;
+    const modelChanged =
+      (s.provider !== undefined &&
+        prev.provider !== undefined &&
+        s.provider !== prev.provider) ||
+      (s.model !== undefined &&
+        prev.model !== undefined &&
+        s.model !== prev.model);
+    const nextModelEntry = nextModel
+      ? (state.modelCatalogByNode[nodeId] ?? []).find(
+          (m) =>
+            m.id === nextModel &&
+            (!nextProvider || m.provider === nextProvider),
+        )
+      : undefined;
+    const nextEffort =
+      s.effort !== undefined
+        ? s.effort
+        : modelChanged || nextModelEntry?.reasoning.kind === "none"
+          ? undefined
+          : prev.effort;
     return {
       ...s,
       project: wt.project,
@@ -609,9 +631,9 @@ export function mergeNodeSessions(
       ...(nextHasUnreadArtifacts !== undefined
         ? { hasUnreadArtifacts: nextHasUnreadArtifacts }
         : {}),
-      provider: s.provider ?? prev.provider,
-      model: s.model ?? prev.model,
-      effort: s.effort ?? prev.effort,
+      provider: nextProvider,
+      model: nextModel,
+      effort: nextEffort,
       permissionPreset: s.permissionPreset ?? prev.permissionPreset,
       telemetry: mergeSessionTelemetry(prev.telemetry, s.telemetry, {
         hostName: s.telemetry.hostName || prev.telemetry.hostName,
