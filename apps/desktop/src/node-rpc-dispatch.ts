@@ -4,12 +4,15 @@ import {
 } from "@metis/client-core";
 import type { MetisNodeHandle, MetisRemoteStream } from "@metis/dsh-adapter";
 import {
+  formatMetisInlineContextPart,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseMetisElicitationAction,
+  parseMetisPromptContentParts,
   type HostPermissionMode,
   type HostPromptDeliveryMode,
   type HostSessionSummary,
+  type MetisPromptContentPart,
 } from "@metis/protocol";
 import type {
   IpcResult,
@@ -92,6 +95,181 @@ function createHandleRuntimeClient(handle: MetisNodeHandle) {
     fetchJson: (path, init) => handle.fetchJson(path, init),
   };
   return createMetisRuntimeClient(transport);
+}
+
+function isAcpLegacyTextMime(mimeType: string | undefined): boolean {
+  if (!mimeType) return false;
+  const base = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return (
+    base.startsWith("text/") ||
+    base === "application/json" ||
+    base === "application/xml"
+  );
+}
+
+function appendOrderedFallbackSegment(
+  buf: { text: string; lastKind?: "raw_text" | "inline_tag" | "block_tag" },
+  segment: string,
+  kind: "raw_text" | "inline_tag" | "block_tag",
+): void {
+  if (segment.length === 0) return;
+  if (buf.text.length === 0) {
+    buf.text = segment;
+    buf.lastKind = kind;
+    return;
+  }
+  let sep = "";
+  if (buf.lastKind === "raw_text" && kind === "raw_text") {
+    sep = "";
+  } else if (buf.lastKind === "block_tag" || kind === "block_tag") {
+    sep = buf.text.endsWith("\n") || segment.startsWith("\n") ? "" : "\n";
+  } else {
+    sep = /\s$/.test(buf.text) || /^\s/.test(segment) ? "" : " ";
+  }
+  buf.text += sep + segment;
+  buf.lastKind = kind;
+}
+
+function buildLegacyAcpBlocksFromContentParts(
+  contentParts: readonly MetisPromptContentPart[],
+): unknown[] {
+  const out: unknown[] = [];
+  const buf: { text: string; lastKind?: "raw_text" | "inline_tag" | "block_tag" } =
+    { text: "" };
+  const flush = (): void => {
+    if (buf.text.trim().length > 0) {
+      out.push({ type: "text", text: buf.text });
+    }
+    buf.text = "";
+    buf.lastKind = undefined;
+  };
+  for (const part of contentParts) {
+    if (part.type === "text") {
+      appendOrderedFallbackSegment(buf, part.text, "raw_text");
+    } else if (
+      part.type === "file_ref" ||
+      part.type === "pasted_text" ||
+      part.type === "quote"
+    ) {
+      const kind =
+        part.type === "pasted_text" ||
+        part.type === "quote" ||
+        (part.type === "file_ref" && Boolean(part.snippet))
+          ? "block_tag"
+          : "inline_tag";
+      appendOrderedFallbackSegment(buf, formatMetisInlineContextPart(part), kind);
+    } else if (part.type === "image") {
+      flush();
+      const mimeType = part.mimeType.trim().toLowerCase();
+      if (
+        ALLOWED_RASTER_IMAGE_MEDIA_TYPES.has(mimeType) &&
+        part.dataBase64 &&
+        part.dataBase64.length > 0
+      ) {
+        out.push({
+          type: "image",
+          mimeType,
+          data: part.dataBase64,
+          ...(part.name ? { name: part.name } : {}),
+        });
+      }
+    } else if (part.type === "resource_link") {
+      flush();
+      out.push({
+        type: "resource_link",
+        uri: part.uri,
+        ...(part.name ? { name: part.name } : {}),
+        ...(part.mimeType ? { mimeType: part.mimeType } : {}),
+      });
+    } else if (part.type === "file") {
+      flush();
+      if (part.dataBase64 && isAcpLegacyTextMime(part.mimeType)) {
+        try {
+          const decodedBytes = Buffer.from(part.dataBase64, "base64");
+          if (decodedBytes.includes(0)) continue;
+          const decoded = new TextDecoder("utf-8", { fatal: true }).decode(
+            decodedBytes,
+          );
+          out.push({
+            type: "resource",
+            resource: {
+              uri: `file:///uploaded/${encodeURIComponent(part.name || "file.txt")}`,
+              mimeType: part.mimeType || "text/plain",
+              text: decoded,
+            },
+          });
+        } catch {
+          // ignore non-utf8 fallback
+        }
+      }
+    }
+  }
+  flush();
+  return out;
+}
+
+function buildLegacyDshContentFromContentParts(
+  contentParts: readonly MetisPromptContentPart[],
+  fallbackText: string,
+): unknown[] {
+  const out: unknown[] = [];
+  const buf: { text: string; lastKind?: "raw_text" | "inline_tag" | "block_tag" } =
+    { text: "" };
+  const flush = (): void => {
+    if (buf.text.trim().length > 0) {
+      out.push({ type: "text", text: buf.text });
+    }
+    buf.text = "";
+    buf.lastKind = undefined;
+  };
+  for (const part of contentParts) {
+    if (part.type === "text") {
+      appendOrderedFallbackSegment(buf, part.text, "raw_text");
+    } else if (
+      part.type === "file_ref" ||
+      part.type === "pasted_text" ||
+      part.type === "quote" ||
+      part.type === "resource_link"
+    ) {
+      const kind =
+        part.type === "pasted_text" ||
+        part.type === "quote" ||
+        (part.type === "file_ref" && Boolean(part.snippet)) ||
+        (part.type === "resource_link" && Boolean(part.description))
+          ? "block_tag"
+          : "inline_tag";
+      appendOrderedFallbackSegment(buf, formatMetisInlineContextPart(part), kind);
+    } else if (part.type === "image") {
+      flush();
+      const mimeType = part.mimeType.trim().toLowerCase();
+      if (part.receiptId) {
+        out.push({
+          type: "image",
+          receiptId: part.receiptId,
+          ...(mimeType ? { mediaType: mimeType } : {}),
+          ...(part.name ? { name: part.name } : {}),
+        });
+      } else if (
+        ALLOWED_RASTER_IMAGE_MEDIA_TYPES.has(mimeType) &&
+        part.dataBase64 &&
+        part.dataBase64.length > 0
+      ) {
+        out.push({
+          type: "image",
+          mediaType: mimeType,
+          data: part.dataBase64,
+          ...(part.name ? { name: part.name } : {}),
+        });
+      }
+    } else if (part.type === "file") {
+      if (part.receiptId) {
+        flush();
+        out.push({ type: "file", receiptId: part.receiptId });
+      }
+    }
+  }
+  flush();
+  return out.length > 0 ? out : [{ type: "text", text: fallbackText }];
 }
 
 function isRuntimeRouteNotFound(error: unknown): boolean {
@@ -2162,11 +2340,20 @@ export async function dispatchNodeRpc(
               : undefined;
         const attachments = sanitizeUnifiedPromptAttachments(p.attachments);
         const resourceLinks = sanitizePromptResourceLinks(p.resourceLinks);
+        const contentParts = parseMetisPromptContentParts(p.contentParts);
         const hasAttachments = attachments.length > 0;
         const hasResourceLinks = resourceLinks.length > 0;
+        const hasContentParts =
+          contentParts !== undefined &&
+          contentParts.some(
+            (part) => part.type !== "text" || part.text.trim().length > 0,
+          );
         if (
           !sessionId ||
-          (rawText === undefined && !hasAttachments && !hasResourceLinks)
+          (rawText === undefined &&
+            !hasAttachments &&
+            !hasResourceLinks &&
+            !hasContentParts)
         ) {
           return invalid("missing_session_or_text");
         }
@@ -2202,6 +2389,7 @@ export async function dispatchNodeRpc(
               text: rawText ?? "",
               ...(hasAttachments ? { attachments } : {}),
               ...(hasResourceLinks ? { resourceLinks } : {}),
+              ...(hasContentParts && contentParts ? { contentParts } : {}),
               mode: deliveryMode,
               requestId,
               ...(p.isSubagent === true ? { isSubagent: true } : {}),
@@ -2215,11 +2403,13 @@ export async function dispatchNodeRpc(
           }
           if (isAcpSessionIdHint(sessionId)) {
             const legacyBlocks =
-              buildLegacyAcpPromptBlocks(
-                rawText ?? "",
-                attachments,
-                resourceLinks,
-              ) ?? (Array.isArray(p.blocks) ? p.blocks : undefined);
+              hasContentParts && contentParts
+                ? buildLegacyAcpBlocksFromContentParts(contentParts)
+                : (buildLegacyAcpPromptBlocks(
+                    rawText ?? "",
+                    attachments,
+                    resourceLinks,
+                  ) ?? (Array.isArray(p.blocks) ? p.blocks : undefined));
             try {
               return ok(
                 await handle.fetchJson(
@@ -2229,6 +2419,10 @@ export async function dispatchNodeRpc(
                       sessionId,
                       text: rawText ?? "",
                       blocks: legacyBlocks,
+                      contentParts:
+                        hasContentParts && contentParts
+                          ? contentParts
+                          : undefined,
                       idempotencyKey: requestId,
                       async: p.async === false ? undefined : true,
                     }),
@@ -2239,7 +2433,13 @@ export async function dispatchNodeRpc(
               return toAcpHttpError(legacyError);
             }
           }
-          const content = buildPromptContent(rawText ?? "", p.attachments);
+          const content =
+            hasContentParts && contentParts
+              ? buildLegacyDshContentFromContentParts(
+                  contentParts,
+                  rawText ?? "",
+                )
+              : buildPromptContent(rawText ?? "", p.attachments);
           if (p.isSubagent === true) {
             const req = compactObj({
               requestId,

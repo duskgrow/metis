@@ -19,6 +19,7 @@ import type {
   HostSessionRewindResponse,
   HostSessionsListResponse,
   MetisElicitationAction,
+  MetisPromptContentPart,
   MetisPromptResourceLink,
   SlashCommandExecuteResult,
   SlashCommandListResponse,
@@ -522,6 +523,7 @@ export interface ElectronDesktopApi {
       text?: string;
       attachments?: readonly unknown[];
       resourceLinks?: readonly MetisPromptResourceLink[];
+      contentParts?: readonly MetisPromptContentPart[];
       mode?: HostPromptDeliveryMode;
       requestId?: string;
       idempotencyKey?: string;
@@ -536,6 +538,7 @@ export interface ElectronDesktopApi {
       text?: string;
       attachments?: readonly unknown[];
       resourceLinks?: readonly MetisPromptResourceLink[];
+      contentParts?: readonly MetisPromptContentPart[];
       requestId?: string;
       isSubagent?: boolean;
       subagentMode?: "one-shot" | "continuable" | "external" | "unknown";
@@ -547,6 +550,7 @@ export interface ElectronDesktopApi {
       text?: string;
       attachments?: readonly unknown[];
       resourceLinks?: readonly MetisPromptResourceLink[];
+      contentParts?: readonly MetisPromptContentPart[];
       requestId?: string;
       isSubagent?: boolean;
       subagentMode?: "one-shot" | "continuable" | "external" | "unknown";

@@ -1,9 +1,16 @@
 import type {
   HostElicitationFormSchema,
+  MetisCommandCategory,
   MetisElicitationAction,
   MetisNoticeSeverity,
+  MetisPromptContentPart,
+  MetisPromptResourceLink,
   MetisQuestionMode,
   MetisSessionArtifact,
+  MetisToolDiffPreview,
+  MetisToolKind,
+  MetisToolLocation,
+  MetisToolViewPayload,
 } from "@metis/protocol/runtime";
 
 export type ComposerAttachmentKind =
@@ -85,6 +92,26 @@ export interface SessionTelemetry {
   messageTokens?: number;
 }
 
+export interface SubagentStepPreview {
+  id: string;
+  name: string;
+  toolKind: MetisToolKind;
+  summary: string;
+  status: "running" | "done" | "error";
+  durationMs?: number;
+}
+
+export interface SubagentProgressSummary {
+  activeAction?: string;
+  completedSteps: number;
+  runningSteps: number;
+  failedSteps: number;
+  totalSteps: number;
+  latestSummary?: string;
+  lastUpdatedMs?: number;
+  recentSteps: readonly SubagentStepPreview[];
+}
+
 export interface ToolCallItem {
   id: string;
   name: string;
@@ -93,7 +120,22 @@ export interface ToolCallItem {
   durationMs: number;
   inputPreview?: string;
   outputPreview?: string;
+  outputTail?: string;
+  streaming?: boolean;
+  viewPayload?: MetisToolViewPayload;
   readonly exitCode?: number;
+  toolKind?: MetisToolKind;
+  locations?: readonly MetisToolLocation[];
+  diff?: MetisToolDiffPreview;
+  command?: string;
+  mcpServer?: string;
+  mcpTool?: string;
+  parentToolCallId?: string;
+  subagentSessionId?: string;
+  delegatedChildSessionId?: string;
+  originChildSessionId?: string;
+  subagentProgress?: SubagentProgressSummary;
+  nestedToolCalls?: readonly ToolCallItem[];
 }
 
 export type ToolTrace = ToolCallItem;
@@ -114,9 +156,13 @@ export interface AuditReceipt {
   cwd?: string;
   commandId?: string;
   commandName?: string;
+  commandArgs?: string;
+  commandCategory?: MetisCommandCategory;
   commandLine?: string;
   status?: "success" | "error";
 }
+
+export type MessageReceipt = AuditReceipt;
 
 export interface ComposerAttachment {
   id: string;
@@ -209,6 +255,7 @@ export interface MessageItem {
   receipt?: AuditReceipt;
   attachments?: ComposerAttachment[];
   mediaAttachments?: MessageMediaAttachment[];
+  contentParts?: readonly MetisPromptContentPart[];
   streaming?: boolean;
   mode?: "send" | "queue" | "steer";
   turnChangesSeq?: number;
@@ -298,6 +345,8 @@ export interface RewindSessionOptions {
 export interface SendMessageOptions {
   mode?: "send" | "queue" | "steer";
   attachments?: ComposerAttachment[];
+  contentParts?: readonly MetisPromptContentPart[];
+  resourceLinks?: readonly MetisPromptResourceLink[];
   permissionPreset?: string;
   model?: string;
   effort?: string;

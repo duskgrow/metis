@@ -886,7 +886,7 @@ test("FloatingComposer, MediaAttachments, and ConversationPane render multimodal
   );
   assert.ok(composerHtml.includes('data-testid="composer-image-input"'));
   assert.ok(composerHtml.includes('data-testid="composer-file-input"'));
-  assert.ok(composerHtml.includes('data-testid="composer-image-chip"'));
+  assert.ok(composerHtml.includes('data-testid="composer-inline-node-image"'));
   assert.ok(composerHtml.includes('data-testid="composer-file-chip"'));
   assert.ok(composerHtml.includes("data:image/png;base64,iVBORw0KGgo="));
   assert.ok(composerHtml.includes("spec.md"));
@@ -1012,15 +1012,20 @@ test("FloatingComposer, MediaAttachments, and ConversationPane render multimodal
     new URL("../renderer/components/FloatingComposer.tsx", import.meta.url),
     "utf8",
   );
+  const editorSource = readFileSync(
+    new URL("../renderer/components/MarkdownComposerEditor.tsx", import.meta.url),
+    "utf8",
+  );
   assert.ok(composerSource.includes('data-testid="composer-upload-image-btn"'));
   assert.ok(composerSource.includes('data-testid="composer-upload-file-btn"'));
   assert.ok(composerSource.includes("上传图片"));
   assert.ok(composerSource.includes("上传文件"));
-  assert.ok(composerSource.includes("extractClipboardFiles(e.clipboardData)"));
+  assert.ok(editorSource.includes("extractClipboardFiles(clipboardData)"));
   assert.equal(
-    composerSource.includes('window.addEventListener("paste"'),
+    composerSource.includes('window.addEventListener("paste"') ||
+      editorSource.includes('window.addEventListener("paste"'),
     false,
-    "paste must stay scoped strictly to composer textarea",
+    "paste must stay scoped strictly to composer editor",
   );
 });
 

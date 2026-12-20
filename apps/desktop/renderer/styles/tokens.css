@@ -1,30 +1,245 @@
-/* Metis OKLCH Semantic Tokens — Light & Dark Parity (Linear 2026 Surface Hierarchy) */
+/* Metis OKLCH Semantic Tokens — 3 Atmospheres × Light/Dark Parity + Compact OFL-1.1 Fonts */
+
+/* Compact Latin OFL-1.1 Variable Fonts (Vite-bundled Latin subset only) */
+@font-face {
+  font-family: "Inter Variable";
+  src: url("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2")
+    format("woff2-variations");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
+    U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Inter Variable";
+  src: url("@fontsource-variable/inter/files/inter-latin-wght-italic.woff2")
+    format("woff2-variations");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: swap;
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
+    U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "JetBrains Mono Variable";
+  src: url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2")
+    format("woff2-variations");
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
+    U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "JetBrains Mono Variable";
+  src: url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-italic.woff2")
+    format("woff2-variations");
+  font-weight: 100 800;
+  font-style: italic;
+  font-display: swap;
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
+    U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* Optical CJK + Latin Font Pairing (Electron 44 / Chromium unicode-range) */
+@font-face {
+  font-family: "Metis CJK";
+  src:
+    local("PingFang SC Regular"),
+    local("PingFang SC"),
+    local("HarmonyOS Sans SC Regular"),
+    local("HarmonyOS Sans SC"),
+    local("MiSans Regular"),
+    local("MiSans"),
+    local("Noto Sans CJK SC Regular"),
+    local("Noto Sans CJK SC"),
+    local("Source Han Sans SC Regular"),
+    local("Source Han Sans SC"),
+    local("Noto Sans SC Regular"),
+    local("Noto Sans SC"),
+    local("Microsoft YaHei");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  size-adjust: 98%;
+  unicode-range: U+4E00-9FFF, U+3400-4DBF, U+3000-303F, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: "Metis CJK";
+  src:
+    local("PingFang SC Medium"),
+    local("HarmonyOS Sans SC Medium"),
+    local("MiSans Medium"),
+    local("Noto Sans CJK SC Medium"),
+    local("Source Han Sans SC Medium"),
+    local("Noto Sans SC Medium"),
+    local("PingFang SC"),
+    local("HarmonyOS Sans SC"),
+    local("MiSans"),
+    local("Noto Sans CJK SC"),
+    local("Source Han Sans SC"),
+    local("Noto Sans SC"),
+    local("Microsoft YaHei");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+  size-adjust: 98%;
+  unicode-range: U+4E00-9FFF, U+3400-4DBF, U+3000-303F, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: "Metis CJK";
+  src:
+    local("PingFang SC Semibold"),
+    local("HarmonyOS Sans SC Medium"),
+    local("MiSans Demibold"),
+    local("MiSans Semibold"),
+    local("Noto Sans CJK SC Bold"),
+    local("Source Han Sans SC Bold"),
+    local("Noto Sans SC SemiBold"),
+    local("Microsoft YaHei Bold"),
+    local("PingFang SC"),
+    local("HarmonyOS Sans SC"),
+    local("MiSans"),
+    local("Noto Sans CJK SC"),
+    local("Source Han Sans SC"),
+    local("Noto Sans SC"),
+    local("Microsoft YaHei");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+  size-adjust: 98%;
+  unicode-range: U+4E00-9FFF, U+3400-4DBF, U+3000-303F, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: "Metis CJK";
+  src:
+    local("PingFang SC Semibold"),
+    local("HarmonyOS Sans SC Bold"),
+    local("MiSans Bold"),
+    local("Noto Sans CJK SC Bold"),
+    local("Source Han Sans SC Bold"),
+    local("Noto Sans SC Bold"),
+    local("Microsoft YaHei Bold"),
+    local("PingFang SC"),
+    local("HarmonyOS Sans SC"),
+    local("MiSans"),
+    local("Noto Sans CJK SC"),
+    local("Source Han Sans SC"),
+    local("Noto Sans SC"),
+    local("Microsoft YaHei");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  size-adjust: 98%;
+  unicode-range: U+4E00-9FFF, U+3400-4DBF, U+3000-303F, U+FF00-FFEF;
+}
+
+/* 3 Typography Presets (Precision / Reading / Craft) */
+:root,
+:root[data-font-preset="precision"] {
+  --metis-font-sans:
+    "Inter Variable", "Metis CJK", -apple-system, "PingFang SC",
+    "HarmonyOS Sans SC", "MiSans", "Noto Sans CJK SC", "Source Han Sans SC",
+    "Microsoft YaHei UI", system-ui, sans-serif;
+  --metis-font-prose:
+    "Inter Variable", "Metis CJK", -apple-system, "PingFang SC",
+    "HarmonyOS Sans SC", "MiSans", "Noto Sans CJK SC", "Source Han Sans SC",
+    "Microsoft YaHei UI", system-ui, sans-serif;
+  --metis-font-mono:
+    "JetBrains Mono Variable", "JetBrains Mono", "Maple Mono NF CN",
+    "Sarasa Mono SC", "Noto Sans Mono CJK SC", ui-monospace, monospace;
+  font-feature-settings: "cv05" 1, "ss01" 1;
+}
+
+:root[data-font-preset="reading"] {
+  --metis-font-sans:
+    "Inter Variable", "Metis CJK", -apple-system, "PingFang SC",
+    "HarmonyOS Sans SC", "MiSans", "Noto Sans CJK SC", "Source Han Sans SC",
+    "Microsoft YaHei UI", system-ui, sans-serif;
+  --metis-font-prose:
+    "Inter Variable", "LXGW WenKai Screen", "LXGW WenKai", "Klee One",
+    "Songti SC", "Noto Serif CJK SC", "Metis CJK", serif;
+  --metis-font-mono:
+    "JetBrains Mono Variable", "JetBrains Mono", "Maple Mono NF CN",
+    "Sarasa Mono SC", "Noto Sans Mono CJK SC", ui-monospace, monospace;
+  font-feature-settings: "cv05" 1, "ss01" 1;
+}
+
+:root[data-font-preset="craft"] {
+  --metis-font-sans:
+    "Inter Variable", "Metis CJK", -apple-system, "PingFang SC",
+    "HarmonyOS Sans SC", "MiSans", "Noto Sans CJK SC", "Source Han Sans SC",
+    "Microsoft YaHei UI", system-ui, sans-serif;
+  --metis-font-prose:
+    "Inter Variable", "Metis CJK", -apple-system, "PingFang SC",
+    "HarmonyOS Sans SC", "MiSans", "Noto Sans CJK SC", "Source Han Sans SC",
+    "Microsoft YaHei UI", system-ui, sans-serif;
+  --metis-font-mono:
+    "Maple Mono NF CN", "Sarasa Mono SC", "Sarasa Term SC",
+    "JetBrains Mono Variable", "Noto Sans Mono CJK SC", ui-monospace, monospace;
+  font-feature-settings: "cv05" 1, "ss01" 1;
+}
+
+/* Apply reading prose font exclusively to reading surfaces; keep controls & code crisp */
+.md-body {
+  font-family: var(--metis-font-prose);
+}
+.md-body .md-code-header,
+.md-body .md-mermaid-toolbar {
+  font-family: var(--metis-font-sans);
+}
+code,
+pre,
+kbd,
+samp,
+.mono {
+  font-feature-settings: normal;
+}
+
+/* Dark Theme + 3 Curated OKLCH Atmospheres (Default: stone — 暖纸墨韵) */
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
-  --metis-bg-chrome: oklch(0.188 0.007 260);
-  --metis-bg-canvas: oklch(0.218 0.008 258);
-  --metis-bg-surface: oklch(0.248 0.009 258);
-  --metis-bg-elevated: oklch(0.276 0.01 260);
-  --metis-bg-code: oklch(0.194 0.007 260);
-  --metis-bg-hover: oklch(1 0 0 / 0.065);
-  --metis-bg-active: oklch(1 0 0 / 0.11);
-  --metis-row-bg-hover: oklch(0.242 0.009 258);
-  --metis-row-bg-active: oklch(0.288 0.011 260);
 
-  --metis-border-hairline: oklch(1 0 0 / 0.075);
-  --metis-border-subtle: oklch(1 0 0 / 0.11);
-  --metis-border-strong: oklch(1 0 0 / 0.18);
-  --metis-surface-highlight: inset 0 1px 0 oklch(1 0 0 / 0.075);
+  /* Stone Dark (暖纸墨韵 — Claude × Flexoki) */
+  --metis-bg-chrome: oklch(0.162 0.005 75);
+  --metis-bg-canvas: oklch(0.188 0.006 75);
+  --metis-bg-surface: oklch(0.228 0.007 75);
+  --metis-bg-elevated: oklch(0.264 0.008 75);
+  --metis-bg-code: oklch(0.168 0.005 75);
+  --metis-bg-hover: oklch(0.95 0.008 85 / 0.06);
+  --metis-bg-active: oklch(0.95 0.008 85 / 0.105);
+  --metis-row-bg-hover: oklch(0.214 0.007 75);
+  --metis-row-bg-active: oklch(0.258 0.008 75);
 
-  --metis-text-primary: oklch(0.955 0.004 260);
-  --metis-text-secondary: oklch(0.78 0.009 260);
-  --metis-text-muted: oklch(0.635 0.009 260);
+  --metis-border-hairline: oklch(0.305 0.008 75 / 0.58);
+  --metis-border-subtle: oklch(0.305 0.008 75);
+  --metis-border-strong: oklch(0.395 0.009 75);
+  --metis-surface-highlight: inset 0 1px 0 oklch(0.96 0.008 85 / 0.065);
 
-  --metis-accent: oklch(0.635 0.148 272);
-  --metis-accent-subtle: oklch(0.635 0.148 272 / 0.18);
-  --metis-accent-fg: oklch(0.985 0.004 260);
-  --metis-focus-ring: oklch(0.62 0.155 272 / 0.5);
+  --metis-text-primary: oklch(0.925 0.008 90);
+  --metis-text-secondary: oklch(0.755 0.009 85);
+  --metis-text-muted: oklch(0.605 0.009 80);
+
+  --metis-accent: oklch(0.68 0.118 42);
+  --metis-accent-subtle: oklch(0.68 0.118 42 / 0.17);
+  --metis-accent-fg: oklch(0.985 0.006 85);
+  --metis-focus-ring: oklch(0.68 0.118 42 / 0.48);
 
   --metis-selection-bg: color-mix(
     in oklch,
@@ -42,56 +257,247 @@
     transparent
   );
 
-  --metis-status-online: oklch(0.68 0.145 152);
-  --metis-status-working: oklch(0.76 0.145 78);
-  --metis-status-approval: oklch(0.69 0.165 44);
-  --metis-status-unread: oklch(0.70 0.115 162);
-  --metis-status-degraded: oklch(0.72 0.145 64);
-  --metis-status-offline: oklch(0.62 0.009 260);
-  --metis-status-danger: oklch(0.64 0.19 25);
+  --metis-status-online: oklch(0.68 0.12 145);
+  --metis-status-working: oklch(0.76 0.13 82);
+  --metis-status-approval: oklch(0.70 0.14 48);
+  --metis-status-unread: oklch(0.70 0.105 168);
+  --metis-status-degraded: oklch(0.72 0.13 68);
+  --metis-status-offline: oklch(0.605 0.009 80);
+  --metis-status-danger: oklch(0.64 0.165 26);
 
   --metis-shadow-composer:
-    0 1px 2px oklch(0 0 0 / 0.28), 0 12px 32px -4px oklch(0 0 0 / 0.42),
-    var(--metis-surface-highlight);
+    0 1px 2px oklch(0.1 0.005 75 / 0.3),
+    0 12px 32px -4px oklch(0.1 0.005 75 / 0.44), var(--metis-surface-highlight);
   --metis-shadow-popover:
-    0 2px 6px oklch(0 0 0 / 0.32), 0 16px 40px -6px oklch(0 0 0 / 0.54),
+    0 2px 6px oklch(0.1 0.005 75 / 0.34),
+    0 16px 40px -6px oklch(0.1 0.005 75 / 0.56),
     0 0 0 1px var(--metis-border-subtle), var(--metis-surface-highlight);
+
+  /* Flexoki Earth & Botanical Syntax Tokens (Stone Dark) */
+  --metis-syn-keyword: oklch(0.73 0.115 36);
+  --metis-syn-string: oklch(0.74 0.11 132);
+  --metis-syn-function: oklch(0.76 0.105 228);
+  --metis-syn-type: oklch(0.78 0.115 80);
+  --metis-syn-comment: oklch(0.59 0.01 80);
+  --metis-syn-number: oklch(0.74 0.105 316);
+  --metis-syn-operator: oklch(0.74 0.012 85);
+  --metis-syn-property: oklch(0.74 0.095 186);
+  --metis-syn-variable: oklch(0.9 0.012 88);
+  --metis-syn-tag: oklch(0.72 0.12 26);
+  --metis-syn-meta: oklch(0.67 0.09 62);
+  --metis-syn-inserted: oklch(0.72 0.125 142);
+  --metis-syn-deleted: oklch(0.66 0.155 24);
+
+  /* Restrained 12px Tool-Category Micro-Hue Tokens (Stone Dark) */
+  --metis-tool-read: oklch(0.72 0.082 238);
+  --metis-tool-edit: oklch(0.72 0.102 146);
+  --metis-tool-exec: oklch(0.76 0.112 76);
+  --metis-tool-agent: oklch(0.72 0.098 308);
+  --metis-tool-web: oklch(0.72 0.092 192);
+  --metis-tool-error: oklch(0.66 0.152 25);
 
   --metis-radius-sm: 6px;
   --metis-radius-md: 10px;
   --metis-radius-lg: 16px;
-  --metis-font-sans:
-    "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
-    "Microsoft YaHei", system-ui, sans-serif;
-  --metis-font-mono:
-    "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  /* Pele Mermaid SVG Semantic Mapping (Dark — inherits active atmosphere) */
+  --pele-bg: var(--metis-bg-code);
+  --pele-fg: var(--metis-text-primary);
+  --pele-muted: var(--metis-text-muted);
+  --pele-line: var(--metis-text-secondary);
+  --pele-surface: var(--metis-bg-surface);
+  --pele-surface-alt: var(--metis-bg-elevated);
+  --pele-border: var(--metis-border-strong);
+  --pele-accent: var(--metis-accent);
+  --pele-critical: var(--metis-status-danger);
+  --pele-error: var(--metis-status-danger);
+  --pele-fg-on-dark: var(--metis-accent-fg);
+  --pele-fg-on-light: var(--metis-bg-chrome);
+  --pele-font: var(--metis-font-sans);
+  --pele-font-mono: var(--metis-font-mono);
+  --pele-radius: var(--metis-radius-sm);
+  --pele-title-weight: 600;
+  --pele-heading-weight: 600;
+  --pele-bold-weight: 600;
+  --pele-series-1: var(--metis-accent);
+  --pele-series-2: var(--metis-status-online);
+  --pele-series-3: var(--metis-status-working);
+  --pele-series-4: var(--metis-status-danger);
+  --pele-series-5: var(--metis-tool-web);
+  --pele-series-6: var(--metis-tool-agent);
+  --pele-series-7: var(--metis-tool-read);
+  --pele-series-8: var(--metis-status-approval);
+
+  &:not([data-theme='light'])[data-atmosphere="stone"] {
+    --metis-bg-chrome: oklch(0.162 0.005 75);
+    --metis-bg-canvas: oklch(0.188 0.006 75);
+    --metis-bg-surface: oklch(0.228 0.007 75);
+    --metis-text-primary: oklch(0.925 0.008 90);
+    --metis-border-subtle: oklch(0.305 0.008 75);
+    --metis-accent: oklch(0.68 0.118 42);
+  }
+
+  /* Slate Dark (极简微灰 — Linear OKLCH) */
+  &:not([data-theme='light'])[data-atmosphere="slate"] {
+    --metis-bg-chrome: oklch(0.132 0.005 260);
+    --metis-bg-canvas: oklch(0.155 0.006 260);
+    --metis-bg-surface: oklch(0.198 0.008 260);
+    --metis-bg-elevated: oklch(0.236 0.009 260);
+    --metis-bg-code: oklch(0.14 0.005 260);
+    --metis-bg-hover: oklch(1 0 0 / 0.058);
+    --metis-bg-active: oklch(1 0 0 / 0.105);
+    --metis-row-bg-hover: oklch(0.184 0.007 260);
+    --metis-row-bg-active: oklch(0.228 0.009 260);
+
+    --metis-border-hairline: oklch(1 0 0 / 0.07);
+    --metis-border-subtle: oklch(1 0 0 / 0.105);
+    --metis-border-strong: oklch(1 0 0 / 0.175);
+    --metis-surface-highlight: inset 0 1px 0 oklch(1 0 0 / 0.07);
+
+    --metis-text-primary: oklch(0.935 0.005 260);
+    --metis-text-secondary: oklch(0.765 0.008 260);
+    --metis-text-muted: oklch(0.615 0.008 260);
+
+    --metis-accent: oklch(0.68 0.135 268);
+    --metis-accent-subtle: oklch(0.68 0.135 268 / 0.18);
+    --metis-accent-fg: oklch(0.985 0.004 260);
+    --metis-focus-ring: oklch(0.68 0.135 268 / 0.5);
+
+    --metis-status-online: oklch(0.7 0.14 152);
+    --metis-status-working: oklch(0.78 0.138 78);
+    --metis-status-approval: oklch(0.71 0.155 44);
+    --metis-status-unread: oklch(0.71 0.115 166);
+    --metis-status-degraded: oklch(0.74 0.14 64);
+    --metis-status-offline: oklch(0.615 0.008 260);
+    --metis-status-danger: oklch(0.66 0.185 25);
+
+    --metis-shadow-composer:
+      0 1px 2px oklch(0 0 0 / 0.34), 0 12px 32px -4px oklch(0 0 0 / 0.5),
+      var(--metis-surface-highlight);
+    --metis-shadow-popover:
+      0 2px 6px oklch(0 0 0 / 0.38), 0 16px 40px -6px oklch(0 0 0 / 0.6),
+      0 0 0 1px var(--metis-border-subtle), var(--metis-surface-highlight);
+
+    /* Crisp Linear Syntax Tokens (Slate Dark) */
+    --metis-syn-keyword: oklch(0.73 0.135 276);
+    --metis-syn-string: oklch(0.75 0.125 154);
+    --metis-syn-function: oklch(0.76 0.125 236);
+    --metis-syn-type: oklch(0.78 0.12 76);
+    --metis-syn-comment: oklch(0.58 0.009 260);
+    --metis-syn-number: oklch(0.75 0.13 326);
+    --metis-syn-operator: oklch(0.74 0.01 260);
+    --metis-syn-property: oklch(0.75 0.105 198);
+    --metis-syn-variable: oklch(0.91 0.008 260);
+    --metis-syn-tag: oklch(0.71 0.145 22);
+    --metis-syn-meta: oklch(0.68 0.095 250);
+    --metis-syn-inserted: oklch(0.73 0.14 152);
+    --metis-syn-deleted: oklch(0.67 0.175 24);
+
+    /* Restrained 12px Tool-Category Micro-Hue Tokens (Slate Dark) */
+    --metis-tool-read: oklch(0.73 0.092 246);
+    --metis-tool-edit: oklch(0.73 0.112 154);
+    --metis-tool-exec: oklch(0.77 0.118 78);
+    --metis-tool-agent: oklch(0.73 0.112 292);
+    --metis-tool-web: oklch(0.73 0.1 198);
+    --metis-tool-error: oklch(0.67 0.168 24);
+  }
+
+  /* Dusk Dark (静谧微蓝 — Zed One Dark × Mist) */
+  &:not([data-theme='light'])[data-atmosphere="dusk"] {
+    --metis-bg-chrome: oklch(0.17 0.013 258);
+    --metis-bg-canvas: oklch(0.196 0.014 258);
+    --metis-bg-surface: oklch(0.24 0.016 258);
+    --metis-bg-elevated: oklch(0.276 0.017 258);
+    --metis-bg-code: oklch(0.176 0.013 258);
+    --metis-bg-hover: oklch(0.92 0.012 250 / 0.062);
+    --metis-bg-active: oklch(0.92 0.012 250 / 0.112);
+    --metis-row-bg-hover: oklch(0.224 0.015 258);
+    --metis-row-bg-active: oklch(0.268 0.017 258);
+
+    --metis-border-hairline: oklch(0.88 0.018 252 / 0.085);
+    --metis-border-subtle: oklch(0.88 0.018 252 / 0.125);
+    --metis-border-strong: oklch(0.88 0.018 252 / 0.2);
+    --metis-surface-highlight: inset 0 1px 0 oklch(0.94 0.015 250 / 0.075);
+
+    --metis-text-primary: oklch(0.91 0.01 250);
+    --metis-text-secondary: oklch(0.745 0.014 252);
+    --metis-text-muted: oklch(0.6 0.015 254);
+
+    --metis-accent: oklch(0.72 0.108 242);
+    --metis-accent-subtle: oklch(0.72 0.108 242 / 0.18);
+    --metis-accent-fg: oklch(0.985 0.005 250);
+    --metis-focus-ring: oklch(0.72 0.108 242 / 0.48);
+
+    --metis-status-online: oklch(0.73 0.115 142);
+    --metis-status-working: oklch(0.79 0.115 84);
+    --metis-status-approval: oklch(0.73 0.125 52);
+    --metis-status-unread: oklch(0.73 0.105 186);
+    --metis-status-degraded: oklch(0.75 0.12 68);
+    --metis-status-offline: oklch(0.6 0.015 254);
+    --metis-status-danger: oklch(0.68 0.155 18);
+
+    --metis-shadow-composer:
+      0 1px 2px oklch(0.08 0.012 258 / 0.34),
+      0 12px 32px -4px oklch(0.08 0.012 258 / 0.48),
+      var(--metis-surface-highlight);
+    --metis-shadow-popover:
+      0 2px 6px oklch(0.08 0.012 258 / 0.38),
+      0 16px 40px -6px oklch(0.08 0.012 258 / 0.58),
+      0 0 0 1px var(--metis-border-subtle), var(--metis-surface-highlight);
+
+    /* Zed One Dark Syntax Tokens (Dusk Dark) */
+    --metis-syn-keyword: oklch(0.73 0.13 308);
+    --metis-syn-string: oklch(0.76 0.11 138);
+    --metis-syn-function: oklch(0.74 0.115 240);
+    --metis-syn-type: oklch(0.8 0.115 82);
+    --metis-syn-comment: oklch(0.58 0.018 252);
+    --metis-syn-number: oklch(0.75 0.12 56);
+    --metis-syn-operator: oklch(0.75 0.095 200);
+    --metis-syn-property: oklch(0.71 0.135 18);
+    --metis-syn-variable: oklch(0.89 0.012 250);
+    --metis-syn-tag: oklch(0.7 0.145 18);
+    --metis-syn-meta: oklch(0.72 0.09 218);
+    --metis-syn-inserted: oklch(0.74 0.12 142);
+    --metis-syn-deleted: oklch(0.68 0.155 18);
+
+    /* Restrained 12px Tool-Category Micro-Hue Tokens (Dusk Dark) */
+    --metis-tool-read: oklch(0.73 0.096 240);
+    --metis-tool-edit: oklch(0.74 0.106 142);
+    --metis-tool-exec: oklch(0.78 0.108 78);
+    --metis-tool-agent: oklch(0.73 0.112 308);
+    --metis-tool-web: oklch(0.74 0.096 196);
+    --metis-tool-error: oklch(0.68 0.15 18);
+  }
 }
 
+/* Light Theme + 3 Curated OKLCH Atmospheres (Default: stone — 暖纸墨韵) */
 [data-theme="light"] {
   color-scheme: light;
-  --metis-bg-chrome: oklch(0.962 0.004 85);
-  --metis-bg-canvas: oklch(0.992 0.002 85);
-  --metis-bg-surface: oklch(0.974 0.003 85);
-  --metis-bg-elevated: oklch(1 0 0);
-  --metis-bg-code: oklch(0.968 0.003 85);
-  --metis-bg-hover: oklch(0.2 0.008 85 / 0.038);
-  --metis-bg-active: oklch(0.2 0.008 85 / 0.072);
-  --metis-row-bg-hover: oklch(0.946 0.004 85);
-  --metis-row-bg-active: oklch(0.922 0.006 85);
 
-  --metis-border-hairline: oklch(0.2 0.008 85 / 0.06);
-  --metis-border-subtle: oklch(0.2 0.008 85 / 0.085);
-  --metis-border-strong: oklch(0.2 0.008 85 / 0.145);
-  --metis-surface-highlight: inset 0 1px 0 oklch(1 0 0 / 0.85);
+  /* Stone Light (暖纸墨韵 — Claude × Flexoki) */
+  --metis-bg-chrome: oklch(0.964 0.008 92);
+  --metis-bg-canvas: oklch(0.982 0.007 95);
+  --metis-bg-surface: oklch(0.954 0.009 92);
+  --metis-bg-elevated: oklch(0.994 0.004 95);
+  --metis-bg-code: oklch(0.958 0.008 92);
+  --metis-bg-hover: oklch(0.2 0.006 85 / 0.042);
+  --metis-bg-active: oklch(0.2 0.006 85 / 0.078);
+  --metis-row-bg-hover: oklch(0.938 0.009 92);
+  --metis-row-bg-active: oklch(0.916 0.01 92);
+
+  --metis-border-hairline: oklch(0.885 0.01 90 / 0.65);
+  --metis-border-subtle: oklch(0.885 0.01 90);
+  --metis-border-strong: oklch(0.795 0.012 88);
+  --metis-surface-highlight: inset 0 1px 0 oklch(1 0.003 95 / 0.85);
 
   --metis-text-primary: oklch(0.2 0.006 85);
-  --metis-text-secondary: oklch(0.46 0.009 85);
-  --metis-text-muted: oklch(0.61 0.009 85);
+  --metis-text-secondary: oklch(0.45 0.008 85);
+  --metis-text-muted: oklch(0.585 0.009 85);
 
-  --metis-accent: oklch(0.515 0.165 272);
-  --metis-accent-subtle: oklch(0.515 0.165 272 / 0.12);
-  --metis-accent-fg: oklch(0.99 0.002 85);
-  --metis-focus-ring: oklch(0.515 0.165 272 / 0.38);
+  --metis-accent: oklch(0.58 0.125 38);
+  --metis-accent-subtle: oklch(0.58 0.125 38 / 0.12);
+  --metis-accent-fg: oklch(0.99 0.004 92);
+  --metis-focus-ring: oklch(0.58 0.125 38 / 0.4);
 
   --metis-selection-bg: color-mix(
     in oklch,
@@ -109,24 +515,260 @@
     transparent
   );
 
-  --metis-status-online: oklch(0.52 0.14 148);
-  --metis-status-working: oklch(0.59 0.145 72);
-  --metis-status-approval: oklch(0.56 0.165 42);
-  --metis-status-unread: oklch(0.53 0.115 160);
-  --metis-status-degraded: oklch(0.57 0.145 64);
-  --metis-status-offline: oklch(0.6 0.008 85);
-  --metis-status-danger: oklch(0.55 0.205 26);
+  --metis-status-online: oklch(0.5 0.125 144);
+  --metis-status-working: oklch(0.57 0.135 74);
+  --metis-status-approval: oklch(0.55 0.145 42);
+  --metis-status-unread: oklch(0.51 0.105 166);
+  --metis-status-degraded: oklch(0.56 0.135 64);
+  --metis-status-offline: oklch(0.585 0.009 85);
+  --metis-status-danger: oklch(0.53 0.18 25);
 
   --metis-shadow-composer:
-    0 1px 2px oklch(0.2 0.01 85 / 0.06),
-    0 10px 28px -4px oklch(0.2 0.01 85 / 0.09), var(--metis-surface-highlight);
+    0 1px 2px oklch(0.22 0.01 85 / 0.06),
+    0 10px 28px -4px oklch(0.22 0.01 85 / 0.09), var(--metis-surface-highlight);
   --metis-shadow-popover:
-    0 2px 6px oklch(0.2 0.01 85 / 0.07),
-    0 14px 34px -6px oklch(0.2 0.01 85 / 0.14),
+    0 2px 6px oklch(0.22 0.01 85 / 0.07),
+    0 14px 34px -6px oklch(0.22 0.01 85 / 0.14),
     0 0 0 1px var(--metis-border-subtle);
+
+  /* Flexoki Earth & Botanical Syntax Tokens (Stone Light) */
+  --metis-syn-keyword: oklch(0.52 0.135 34);
+  --metis-syn-string: oklch(0.48 0.12 132);
+  --metis-syn-function: oklch(0.47 0.115 236);
+  --metis-syn-type: oklch(0.52 0.125 74);
+  --metis-syn-comment: oklch(0.56 0.012 85);
+  --metis-syn-number: oklch(0.48 0.125 316);
+  --metis-syn-operator: oklch(0.42 0.01 85);
+  --metis-syn-property: oklch(0.46 0.105 186);
+  --metis-syn-variable: oklch(0.24 0.008 85);
+  --metis-syn-tag: oklch(0.51 0.15 25);
+  --metis-syn-meta: oklch(0.5 0.095 62);
+  --metis-syn-inserted: oklch(0.47 0.13 142);
+  --metis-syn-deleted: oklch(0.52 0.175 24);
+
+  /* Restrained 12px Tool-Category Micro-Hue Tokens (Stone Light) */
+  --metis-tool-read: oklch(0.5 0.092 238);
+  --metis-tool-edit: oklch(0.48 0.112 146);
+  --metis-tool-exec: oklch(0.55 0.12 74);
+  --metis-tool-agent: oklch(0.5 0.108 308);
+  --metis-tool-web: oklch(0.48 0.098 192);
+  --metis-tool-error: oklch(0.53 0.17 25);
+
+  /* Pele Mermaid SVG Semantic Mapping (Light — inherits active atmosphere) */
+  --pele-bg: var(--metis-bg-elevated);
+  --pele-fg: var(--metis-text-primary);
+  --pele-muted: var(--metis-text-muted);
+  --pele-line: var(--metis-text-secondary);
+  --pele-surface: var(--metis-bg-surface);
+  --pele-surface-alt: var(--metis-bg-chrome);
+  --pele-border: var(--metis-border-strong);
+  --pele-accent: var(--metis-accent);
+  --pele-critical: var(--metis-status-danger);
+  --pele-error: var(--metis-status-danger);
+  --pele-fg-on-dark: var(--metis-accent-fg);
+  --pele-fg-on-light: var(--metis-text-primary);
+  --pele-font: var(--metis-font-sans);
+  --pele-font-mono: var(--metis-font-mono);
+  --pele-radius: var(--metis-radius-sm);
+  --pele-title-weight: 600;
+  --pele-heading-weight: 600;
+  --pele-bold-weight: 600;
+  --pele-series-1: var(--metis-accent);
+  --pele-series-2: var(--metis-status-online);
+  --pele-series-3: var(--metis-status-working);
+  --pele-series-4: var(--metis-status-danger);
+  --pele-series-5: var(--metis-tool-web);
+  --pele-series-6: var(--metis-tool-agent);
+  --pele-series-7: var(--metis-tool-read);
+  --pele-series-8: var(--metis-status-approval);
+
+  &[data-atmosphere="stone"] {
+    --metis-bg-chrome: oklch(0.964 0.008 92);
+    --metis-bg-canvas: oklch(0.982 0.007 95);
+    --metis-bg-surface: oklch(0.954 0.009 92);
+    --metis-text-primary: oklch(0.2 0.006 85);
+    --metis-border-subtle: oklch(0.885 0.01 90);
+    --metis-accent: oklch(0.58 0.125 38);
+  }
+
+  /* Slate Light (极简微灰 — Linear OKLCH) */
+  &[data-atmosphere="slate"] {
+    --metis-bg-chrome: oklch(0.97 0.004 255);
+    --metis-bg-canvas: oklch(0.988 0.003 255);
+    --metis-bg-surface: oklch(0.96 0.005 255);
+    --metis-bg-elevated: oklch(1 0 0);
+    --metis-bg-code: oklch(0.964 0.004 255);
+    --metis-bg-hover: oklch(0.19 0.007 255 / 0.04);
+    --metis-bg-active: oklch(0.19 0.007 255 / 0.075);
+    --metis-row-bg-hover: oklch(0.946 0.005 255);
+    --metis-row-bg-active: oklch(0.924 0.007 255);
+
+    --metis-border-hairline: oklch(0.19 0.007 255 / 0.065);
+    --metis-border-subtle: oklch(0.19 0.007 255 / 0.1);
+    --metis-border-strong: oklch(0.19 0.007 255 / 0.165);
+    --metis-surface-highlight: inset 0 1px 0 oklch(1 0 0 / 0.9);
+
+    --metis-text-primary: oklch(0.19 0.007 255);
+    --metis-text-secondary: oklch(0.45 0.009 255);
+    --metis-text-muted: oklch(0.59 0.009 255);
+
+    --metis-accent: oklch(0.56 0.145 268);
+    --metis-accent-subtle: oklch(0.56 0.145 268 / 0.12);
+    --metis-accent-fg: oklch(0.99 0.003 255);
+    --metis-focus-ring: oklch(0.56 0.145 268 / 0.38);
+
+    --metis-status-online: oklch(0.52 0.14 150);
+    --metis-status-working: oklch(0.58 0.142 74);
+    --metis-status-approval: oklch(0.56 0.158 42);
+    --metis-status-unread: oklch(0.52 0.115 166);
+    --metis-status-degraded: oklch(0.57 0.142 64);
+    --metis-status-offline: oklch(0.59 0.009 255);
+    --metis-status-danger: oklch(0.54 0.195 25);
+
+    --metis-shadow-composer:
+      0 1px 2px oklch(0.19 0.008 255 / 0.05),
+      0 10px 28px -4px oklch(0.19 0.008 255 / 0.08),
+      var(--metis-surface-highlight);
+    --metis-shadow-popover:
+      0 2px 6px oklch(0.19 0.008 255 / 0.07),
+      0 14px 34px -6px oklch(0.19 0.008 255 / 0.13),
+      0 0 0 1px var(--metis-border-subtle);
+
+    /* Crisp Linear Syntax Tokens (Slate Light) */
+    --metis-syn-keyword: oklch(0.5 0.155 276);
+    --metis-syn-string: oklch(0.47 0.135 154);
+    --metis-syn-function: oklch(0.48 0.14 242);
+    --metis-syn-type: oklch(0.53 0.135 72);
+    --metis-syn-comment: oklch(0.56 0.01 255);
+    --metis-syn-number: oklch(0.5 0.145 326);
+    --metis-syn-operator: oklch(0.42 0.01 255);
+    --metis-syn-property: oklch(0.47 0.115 198);
+    --metis-syn-variable: oklch(0.22 0.009 255);
+    --metis-syn-tag: oklch(0.51 0.165 22);
+    --metis-syn-meta: oklch(0.49 0.105 252);
+    --metis-syn-inserted: oklch(0.48 0.14 152);
+    --metis-syn-deleted: oklch(0.53 0.185 24);
+
+    /* Restrained 12px Tool-Category Micro-Hue Tokens (Slate Light) */
+    --metis-tool-read: oklch(0.5 0.102 246);
+    --metis-tool-edit: oklch(0.49 0.12 154);
+    --metis-tool-exec: oklch(0.55 0.126 76);
+    --metis-tool-agent: oklch(0.5 0.12 292);
+    --metis-tool-web: oklch(0.48 0.106 198);
+    --metis-tool-error: oklch(0.54 0.18 24);
+  }
+
+  /* Dusk Light (静谧微蓝 — Zed One Light × Mist) */
+  &[data-atmosphere="dusk"] {
+    --metis-bg-chrome: oklch(0.958 0.008 245);
+    --metis-bg-canvas: oklch(0.978 0.006 245);
+    --metis-bg-surface: oklch(0.948 0.009 245);
+    --metis-bg-elevated: oklch(0.992 0.004 245);
+    --metis-bg-code: oklch(0.952 0.008 245);
+    --metis-bg-hover: oklch(0.21 0.014 255 / 0.042);
+    --metis-bg-active: oklch(0.21 0.014 255 / 0.08);
+    --metis-row-bg-hover: oklch(0.934 0.01 245);
+    --metis-row-bg-active: oklch(0.91 0.012 245);
+
+    --metis-border-hairline: oklch(0.21 0.014 255 / 0.072);
+    --metis-border-subtle: oklch(0.21 0.014 255 / 0.11);
+    --metis-border-strong: oklch(0.21 0.014 255 / 0.18);
+    --metis-surface-highlight: inset 0 1px 0 oklch(1 0.003 245 / 0.88);
+
+    --metis-text-primary: oklch(0.21 0.014 255);
+    --metis-text-secondary: oklch(0.45 0.016 252);
+    --metis-text-muted: oklch(0.58 0.016 250);
+
+    --metis-accent: oklch(0.55 0.12 242);
+    --metis-accent-subtle: oklch(0.55 0.12 242 / 0.13);
+    --metis-accent-fg: oklch(0.99 0.004 245);
+    --metis-focus-ring: oklch(0.55 0.12 242 / 0.38);
+
+    --metis-status-online: oklch(0.5 0.13 144);
+    --metis-status-working: oklch(0.56 0.135 76);
+    --metis-status-approval: oklch(0.54 0.145 48);
+    --metis-status-unread: oklch(0.5 0.11 190);
+    --metis-status-degraded: oklch(0.55 0.135 66);
+    --metis-status-offline: oklch(0.58 0.016 250);
+    --metis-status-danger: oklch(0.53 0.175 20);
+
+    --metis-shadow-composer:
+      0 1px 2px oklch(0.21 0.014 255 / 0.06),
+      0 10px 28px -4px oklch(0.21 0.014 255 / 0.09),
+      var(--metis-surface-highlight);
+    --metis-shadow-popover:
+      0 2px 6px oklch(0.21 0.014 255 / 0.08),
+      0 14px 34px -6px oklch(0.21 0.014 255 / 0.14),
+      0 0 0 1px var(--metis-border-subtle);
+
+    /* Zed One Light Syntax Tokens (Dusk Light) */
+    --metis-syn-keyword: oklch(0.49 0.155 308);
+    --metis-syn-string: oklch(0.48 0.125 140);
+    --metis-syn-function: oklch(0.49 0.135 242);
+    --metis-syn-type: oklch(0.53 0.13 76);
+    --metis-syn-comment: oklch(0.56 0.016 250);
+    --metis-syn-number: oklch(0.52 0.135 54);
+    --metis-syn-operator: oklch(0.47 0.105 200);
+    --metis-syn-property: oklch(0.51 0.155 20);
+    --metis-syn-variable: oklch(0.24 0.016 255);
+    --metis-syn-tag: oklch(0.52 0.165 20);
+    --metis-syn-meta: oklch(0.48 0.1 222);
+    --metis-syn-inserted: oklch(0.48 0.135 142);
+    --metis-syn-deleted: oklch(0.53 0.175 20);
+
+    /* Restrained 12px Tool-Category Micro-Hue Tokens (Dusk Light) */
+    --metis-tool-read: oklch(0.5 0.105 242);
+    --metis-tool-edit: oklch(0.48 0.118 142);
+    --metis-tool-exec: oklch(0.54 0.122 76);
+    --metis-tool-agent: oklch(0.49 0.125 308);
+    --metis-tool-web: oklch(0.47 0.105 196);
+    --metis-tool-error: oklch(0.53 0.17 20);
+  }
 }
 
-/* Synchronized 2-frame theme toggle lock (zero staggered repaint) */
+/* Unified Zero-Re-Tokenize Syntax Utility Classes */
+.metis-syn-keyword {
+  color: var(--metis-syn-keyword);
+}
+.metis-syn-string {
+  color: var(--metis-syn-string);
+}
+.metis-syn-function {
+  color: var(--metis-syn-function);
+}
+.metis-syn-type {
+  color: var(--metis-syn-type);
+}
+.metis-syn-comment {
+  color: var(--metis-syn-comment);
+  font-style: italic;
+}
+.metis-syn-number {
+  color: var(--metis-syn-number);
+}
+.metis-syn-operator {
+  color: var(--metis-syn-operator);
+}
+.metis-syn-property {
+  color: var(--metis-syn-property);
+}
+.metis-syn-variable {
+  color: var(--metis-syn-variable);
+}
+.metis-syn-tag {
+  color: var(--metis-syn-tag);
+}
+.metis-syn-meta {
+  color: var(--metis-syn-meta);
+}
+.metis-syn-inserted {
+  color: var(--metis-syn-inserted);
+}
+.metis-syn-deleted {
+  color: var(--metis-syn-deleted);
+}
+
+/* Synchronized 2-frame theme / atmosphere toggle lock (zero staggered repaint) */
 [data-theme-switching],
 [data-theme-switching] *,
 [data-theme-switching] *::before,

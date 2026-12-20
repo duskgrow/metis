@@ -1,0 +1,4684 @@
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowRightLeft,
+  ArrowUpRight,
+  BookOpen,
+  Bot,
+  Check,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  FileDiff,
+  FileText,
+  Globe,
+  HelpCircle,
+  ListTodo,
+  Plug,
+  Search,
+  Sparkles,
+  Terminal,
+  Trash2,
+  Wrench,
+} from "lucide-react";
+import type {
+  MetisToolDiffPreview,
+  MetisToolKind,
+  MetisToolViewPayload,
+} from "@metis/protocol/runtime";
+import {
+  parseInlineCodeFileRef,
+  parseUserPathInput,
+  pathBaseName,
+  type ParsedFileReference,
+} from "../bridge/path-utils";
+import { writeClipboardText } from "../bridge/snapshot-utils";
+import {
+  buildDesktopToolViewPayload,
+  classifyDesktopToolKind,
+} from "../bridge/tool-call-classifier";
+import type {
+  SessionItem,
+  SubagentStepPreview,
+  ToolCallItem,
+} from "../bridge/types";
+import { parseAnsiText, stripAnsiText, type AnsiLine } from "./ansi-parser";
+import { CodeSurface, renderHighlightedLineTokens } from "./code-surface/CodeSurface";
+import { useHighlightedCodeLines } from "./code-surface/lezer-highlighter";
+import { MarkdownBody } from "./MarkdownBody";
+
+export interface MatchedSubagentTarget {
+  readonly id: string;
+  readonly label?: string;
+  readonly mode?: "one-shot" | "continuable" | "external" | "unknown";
+  readonly status?: SessionItem["status"];
+}
+
+export interface ToolIoTextSegment {
+  readonly text: string;
+  readonly ref?: ParsedFileReference;
+}
+
+export interface FoldSignal {
+  readonly version: number;
+  readonly collapsed: boolean;
+}
+
+export type ToolRenderIntent =
+  | "exploration"
+  | "diff"
+  | "delete_move"
+  | "terminal"
+  | "todo"
+  | "ask_user"
+  | "skill"
+  | "mcp"
+  | "subagent"
+  | "generic";
+
+export interface ExplorationRollupCounts {
+  readonly read: number;
+  readonly search: number;
+  readonly fetch: number;
+}
+
+export type ToolTimelineGroupEntry =
+  | {
+      readonly kind: "single";
+      readonly tool: ToolCallItem;
+      readonly intent: ToolRenderIntent;
+      readonly resolvedKind: MetisToolKind;
+      readonly matchedSubagent: MatchedSubagentTarget | null;
+    }
+  | {
+      readonly kind: "exploration-rollup";
+      readonly id: string;
+      readonly tools: readonly ToolCallItem[];
+      readonly counts: ExplorationRollupCounts;
+      readonly totalDurationMs: number;
+      readonly status: "running" | "done";
+    };
+
+export interface InlineDiffLine {
+  readonly kind: "meta" | "hunk" | "add" | "del" | "ctx";
+  readonly text: string;
+}
+
+export interface StructuredDiffRow {
+  readonly kind: "meta" | "hunk" | "add" | "del" | "ctx";
+  readonly oldLine?: number;
+  readonly newLine?: number;
+  readonly sigil: "+" | "-" | " " | "";
+  readonly code: string;
+  readonly text: string;
+}
+
+type ToolCategoryTone =
+  | "read"
+  | "edit"
+  | "exec"
+  | "agent"
+  | "web"
+  | "error"
+  | "neutral";
+
+const SUBAGENT_TOOL_EXACT = new Set([
+  "subagent",
+  "subagents",
+  "sub_agent",
+  "spawn_subagent",
+  "invoke_subagent",
+  "run_subagent",
+  "call_subagent",
+  "delegate",
+  "delegate_task",
+  "task",
+  "agent",
+  "spawn_agent",
+  "spawnagent",
+]);
+
+const SUBAGENT_NON_DRILLDOWN_TOOLS = new Set([
+  "manage_subagents",
+  "manage_subagent",
+  "list_subagents",
+]);
+
+const WRITE_LIKE_TOOL_NAMES = new Set([
+  "write",
+  "write_file",
+  "writefile",
+  "write_to_file",
+  "fs_write",
+  "create_file",
+  "save_file",
+  "file_write",
+]);
+
+const TOOL_FILE_PATH_KEYS: readonly string[] = [
+  "file_path",
+  "filePath",
+  "Path",
+  "path",
+  "TargetFile",
+  "target_file",
+  "targetFile",
+  "AbsolutePath",
+  "absolutePath",
+  "file",
+  "filename",
+  "fileName",
+  "sourcePath",
+  "destPath",
+  "old_path",
+  "new_path",
+  "oldPath",
+  "newPath",
+];
+
+const TOOL_START_LINE_KEYS: readonly string[] = [
+  "StartLine",
+  "startLine",
+  "start_line",
+  "line",
+  "offset",
+];
+
+const TOOL_END_LINE_KEYS: readonly string[] = [
+  "EndLine",
+  "endLine",
+  "end_line",
+];
+
+const JSON_PATH_FIELD_RE =
+  /"(file_path|filePath|Path|path|TargetFile|target_file|targetFile|AbsolutePath|absolutePath|file|filename|fileName|sourcePath|destPath|old_path|new_path|oldPath|newPath)"\s*:\s*"([^"\r\n\\]*(?:\\.[^"\r\n\\]*)*)"/g;
+
+const IO_MAX_SCAN_CHARS = 32_768;
+const IO_MAX_LINK_MATCHES = 64;
+const MAX_INLINE_DIFF_LINES = 240;
+const MAX_LCS_CELLS = 16_000;
+const DIFF_CTX_FOLD_THRESHOLD = 6;
+const DIFF_CTX_KEEP_EDGE = 2;
+const TERMINAL_SETTLED_COLLAPSE_LINES = 30;
+const TAIL_DISENGAGE_THRESHOLD_PX = 24;
+
+export function isSubagentToolName(toolName: string): boolean {
+  const norm = toolName.trim().toLowerCase();
+  if (!norm) return false;
+  if (SUBAGENT_NON_DRILLDOWN_TOOLS.has(norm)) return false;
+  if (SUBAGENT_TOOL_EXACT.has(norm)) return true;
+  return norm.includes("subagent") || norm.includes("delegate");
+}
+
+function tryParseJsonRecord(raw?: string): Record<string, unknown> | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Preview text may be truncated; fall back to raw string matching
+  }
+  return null;
+}
+
+function tryPrettyJson(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (
+    !(
+      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    )
+  ) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed !== null && typeof parsed === "object") {
+      return JSON.stringify(parsed, null, 2);
+    }
+  } catch {
+    // Not complete valid JSON
+  }
+  return null;
+}
+
+function looksLikeMarkdown(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length < 6) return false;
+  if (/^#{1,3}\s+\S/m.test(trimmed)) return true;
+  if (/```[\w-]*/.test(trimmed)) return true;
+  if (/\[[^\]\n]+\]\(https?:\/\/[^)\s]+\)/.test(trimmed)) return true;
+  if (/\*\*[^*\n]{2,}\*\*/.test(trimmed)) return true;
+  const bulletLines = trimmed.match(/^(?:[-*]|\d+\.)\s+\S/gm);
+  if (bulletLines && bulletLines.length >= 2) return true;
+  return false;
+}
+
+function toSafeHttpUrl(raw?: string | null): string | null {
+  if (!raw) return null;
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    return parsed.hostname ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractDomainFromUrl(rawUrl?: string, fallback?: string): string {
+  if (fallback?.trim()) return fallback.trim();
+  if (!rawUrl) return "";
+  try {
+    return new URL(rawUrl).hostname;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function extractStringFields(
+  rec: Record<string, unknown> | null,
+  keys: readonly string[],
+): string[] {
+  if (!rec) return [];
+  const values: string[] = [];
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim()) {
+      values.push(val.trim());
+    }
+  }
+  return values;
+}
+
+export function matchSubagentChildForTool(
+  tool: ToolCallItem,
+  parentSession: SessionItem | null | undefined,
+  allSessions: readonly SessionItem[],
+): MatchedSubagentTarget | null {
+  if (!parentSession) return null;
+  if (SUBAGENT_NON_DRILLDOWN_TOOLS.has(tool.name.trim().toLowerCase())) {
+    return null;
+  }
+
+  const sessionById = new Map<string, SessionItem>();
+  for (const s of allSessions) sessionById.set(s.id, s);
+
+  const candidates = new Map<string, MatchedSubagentTarget>();
+  for (const s of allSessions) {
+    if (s.parentSessionId === parentSession.id && s.origin === "subagent") {
+      candidates.set(s.id, {
+        id: s.id,
+        label: s.subagentLabel || s.subagentName || s.title,
+        mode: s.subagentMode,
+        status: s.status,
+      });
+    }
+  }
+  if (parentSession.subagentChildren) {
+    for (const child of parentSession.subagentChildren) {
+      if (candidates.has(child.id)) continue;
+      const existing = sessionById.get(child.id);
+      if (child.mode === "external" && !existing) continue;
+      candidates.set(child.id, {
+        id: child.id,
+        label:
+          existing?.subagentLabel ||
+          existing?.subagentName ||
+          existing?.title ||
+          child.label ||
+          child.name,
+        mode: existing?.subagentMode ?? child.mode,
+        status: existing?.status,
+      });
+    }
+  }
+
+  // 0. Explicit tool.delegatedChildSessionId / subagentSessionId / originChildSessionId match
+  const explicitChildId =
+    tool.delegatedChildSessionId?.trim() ||
+    tool.subagentSessionId?.trim() ||
+    tool.originChildSessionId?.trim();
+  if (explicitChildId) {
+    const exactCand = candidates.get(explicitChildId);
+    if (exactCand) return exactCand;
+    const directSession = sessionById.get(explicitChildId);
+    if (directSession && directSession.id !== parentSession.id) {
+      return {
+        id: directSession.id,
+        label:
+          directSession.subagentLabel ||
+          directSession.subagentName ||
+          directSession.title,
+        mode: directSession.subagentMode,
+        status: directSession.status,
+      };
+    }
+  }
+
+  const candidateList = Array.from(candidates.values());
+  if (candidateList.length === 0) return null;
+
+  const inputRec = tryParseJsonRecord(tool.inputPreview);
+  const outputRec = tryParseJsonRecord(tool.outputPreview);
+
+  // 1. Direct child session ID match in parsed JSON fields or raw preview text
+  const idFields = [
+    ...extractStringFields(outputRec, [
+      "childSessionId",
+      "subagentSessionId",
+      "sessionId",
+      "subagentId",
+      "agentId",
+      "id",
+    ]),
+    ...extractStringFields(inputRec, [
+      "childSessionId",
+      "subagentSessionId",
+      "sessionId",
+      "subagentId",
+      "agentId",
+    ]),
+  ];
+  for (const rawId of idFields) {
+    const exact = candidates.get(rawId);
+    if (exact) return exact;
+  }
+
+  const haystack = [
+    tool.outputPreview ?? "",
+    tool.inputPreview ?? "",
+    tool.summary,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  for (const cand of candidateList) {
+    if (cand.id.length >= 4 && haystack.includes(cand.id)) {
+      return cand;
+    }
+  }
+
+  if (!isSubagentToolName(tool.name)) return null;
+
+  // 2. Match by label / name / title / Role (and TypeName as lower-priority fallback)
+  const primaryHints = [
+    ...extractStringFields(inputRec, [
+      "Role",
+      "Name",
+      "Label",
+      "Title",
+      "label",
+      "name",
+      "title",
+      "subagent",
+      "agent",
+      "task",
+      "description",
+    ]),
+    ...extractStringFields(outputRec, [
+      "Role",
+      "Name",
+      "Label",
+      "Title",
+      "label",
+      "name",
+      "title",
+    ]),
+    tool.summary,
+  ]
+    .map((v) => v.trim().toLowerCase())
+    .filter((v) => v.length >= 2);
+
+  const typeHints = [
+    ...extractStringFields(inputRec, ["TypeName", "typeName"]),
+    ...extractStringFields(outputRec, ["TypeName", "typeName"]),
+  ]
+    .map((v) => v.trim().toLowerCase())
+    .filter((v) => v.length >= 2);
+
+  const primaryNamesOf = (cand: MatchedSubagentTarget): string[] => {
+    const s = sessionById.get(cand.id);
+    return [cand.label, s?.subagentLabel, s?.title]
+      .filter((v): v is string => Boolean(v && v.trim()))
+      .map((v) => v.trim().toLowerCase());
+  };
+
+  const allNamesOf = (cand: MatchedSubagentTarget): string[] => {
+    const s = sessionById.get(cand.id);
+    return [cand.label, s?.subagentLabel, s?.subagentName, s?.title]
+      .filter((v): v is string => Boolean(v && v.trim()))
+      .map((v) => v.trim().toLowerCase());
+  };
+
+  if (primaryHints.length > 0) {
+    for (const cand of candidateList) {
+      const names = allNamesOf(cand);
+      for (const name of names) {
+        if (primaryHints.some((h) => h === name)) return cand;
+      }
+    }
+    for (const cand of candidateList) {
+      const names = primaryNamesOf(cand).filter((v) => v.length >= 3);
+      for (const name of names) {
+        if (
+          primaryHints.some(
+            (h) =>
+              h.includes(name) || (h.length >= 3 && name.includes(h)),
+          )
+        ) {
+          return cand;
+        }
+      }
+    }
+    const nameMatches: MatchedSubagentTarget[] = [];
+    for (const cand of candidateList) {
+      const subName = sessionById
+        .get(cand.id)
+        ?.subagentName?.trim()
+        .toLowerCase();
+      if (!subName || subName.length < 3) continue;
+      if (
+        primaryHints.some(
+          (h) =>
+            h.includes(subName) || (h.length >= 3 && subName.includes(h)),
+        )
+      ) {
+        nameMatches.push(cand);
+      }
+    }
+    if (nameMatches.length === 1) return nameMatches[0]!;
+  }
+
+  if (typeHints.length > 0) {
+    const exactTypeMatches = candidateList.filter((cand) => {
+      const names = allNamesOf(cand);
+      return names.some((name) => typeHints.some((h) => h === name));
+    });
+    if (exactTypeMatches.length === 1) return exactTypeMatches[0]!;
+
+    const partialTypeMatches = candidateList.filter((cand) => {
+      const names = allNamesOf(cand).filter((v) => v.length >= 3);
+      return names.some((name) =>
+        typeHints.some(
+          (h) => h.includes(name) || (h.length >= 3 && name.includes(h)),
+        ),
+      );
+    });
+    if (partialTypeMatches.length === 1) return partialTypeMatches[0]!;
+  }
+
+  // 3. Unambiguous single-child fallback for subagent tool cards
+  if (candidateList.length === 1) {
+    return candidateList[0] ?? null;
+  }
+
+  return null;
+}
+
+export function formatToolDuration(ms: number): string {
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.max(0, Math.round(ms))}ms`;
+}
+
+function isLongToolText(text: string): boolean {
+  if (text.length > 800) return true;
+  let lines = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      lines += 1;
+      if (lines > 12) return true;
+    }
+  }
+  return false;
+}
+
+function readPositiveIntField(
+  rec: Record<string, unknown>,
+  keys: readonly string[],
+): number | undefined {
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === "number" && Number.isInteger(val) && val >= 1) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function parseStructuredPathValue(raw: string): ParsedFileReference | null {
+  const inline = parseInlineCodeFileRef(raw);
+  if (inline) return inline;
+  const trimmed = raw.trim();
+  if (!trimmed || !/\s/.test(trimmed)) return null;
+  if (
+    !trimmed.startsWith("/") &&
+    !/^~[/\\]/.test(trimmed) &&
+    !/^[A-Za-z]:[/\\]/.test(trimmed) &&
+    !/^file:\/\//i.test(trimmed)
+  ) {
+    return null;
+  }
+  const parsed = parseUserPathInput(trimmed);
+  if (!parsed || parsed.isExplicitDir) return null;
+  const base = pathBaseName(parsed.rawPath);
+  if (!base || base === "/" || !/[A-Za-z0-9]/.test(base)) return null;
+  return {
+    rawPath: parsed.rawPath,
+    ...(parsed.startLine !== undefined ? { startLine: parsed.startLine } : {}),
+    ...(parsed.endLine !== undefined ? { endLine: parsed.endLine } : {}),
+  };
+}
+
+function cleanCandidateToken(rawToken: string): string {
+  let token = rawToken.trim();
+  while (
+    token.length > 0 &&
+    (token.startsWith("(") ||
+      token.startsWith("[") ||
+      token.startsWith("{") ||
+      token.startsWith('"') ||
+      token.startsWith("'") ||
+      token.startsWith("`"))
+  ) {
+    token = token.slice(1);
+  }
+  while (
+    token.length > 0 &&
+    (token.endsWith(")") ||
+      token.endsWith("]") ||
+      token.endsWith("}") ||
+      token.endsWith('"') ||
+      token.endsWith("'") ||
+      token.endsWith("`") ||
+      token.endsWith(",") ||
+      token.endsWith(";") ||
+      token.endsWith(":") ||
+      token.endsWith("."))
+  ) {
+    token = token.slice(0, -1);
+  }
+  return token;
+}
+
+export function extractFirstFileRefFromText(
+  text?: string | null,
+): ParsedFileReference | null {
+  if (!text) return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const whole = parseInlineCodeFileRef(trimmed);
+  if (whole) return whole;
+  for (const rawPart of trimmed.split(/\s+/)) {
+    if (!rawPart || rawPart.includes("=")) continue;
+    const cleaned = cleanCandidateToken(rawPart);
+    if (!cleaned) continue;
+    const ref = parseInlineCodeFileRef(cleaned);
+    if (ref) return ref;
+  }
+  return null;
+}
+
+export function extractPrimaryToolFileRef(
+  tool: Pick<ToolCallItem, "summary" | "inputPreview">,
+): ParsedFileReference | null {
+  const inputRec = tryParseJsonRecord(tool.inputPreview);
+  if (inputRec) {
+    for (const key of TOOL_FILE_PATH_KEYS) {
+      const val = inputRec[key];
+      if (typeof val !== "string" || !val.trim()) continue;
+      const parsed = parseStructuredPathValue(val);
+      if (!parsed) continue;
+      if (parsed.startLine !== undefined) return parsed;
+      const startLine = readPositiveIntField(inputRec, TOOL_START_LINE_KEYS);
+      const rawEnd = readPositiveIntField(inputRec, TOOL_END_LINE_KEYS);
+      const endLine =
+        startLine !== undefined && rawEnd !== undefined && rawEnd > startLine
+          ? rawEnd
+          : undefined;
+      return {
+        rawPath: parsed.rawPath,
+        ...(startLine !== undefined ? { startLine } : {}),
+        ...(endLine !== undefined ? { endLine } : {}),
+      };
+    }
+  }
+  return extractFirstFileRefFromText(tool.summary);
+}
+
+function resolveStructuredFileRef(
+  tool: ToolCallItem,
+): ParsedFileReference | null {
+  if (tool.viewPayload?.kind === "read" && tool.viewPayload.path.trim()) {
+    return {
+      rawPath: tool.viewPayload.path.trim(),
+      ...(tool.viewPayload.startLine !== undefined
+        ? { startLine: tool.viewPayload.startLine }
+        : {}),
+      ...(tool.viewPayload.endLine !== undefined &&
+      (tool.viewPayload.startLine === undefined ||
+        tool.viewPayload.endLine > tool.viewPayload.startLine)
+        ? { endLine: tool.viewPayload.endLine }
+        : {}),
+    };
+  }
+  if (tool.viewPayload?.kind === "edit" && tool.viewPayload.path?.trim()) {
+    return {
+      rawPath: tool.viewPayload.path.trim(),
+      ...(tool.viewPayload.newStartLine !== undefined
+        ? { startLine: tool.viewPayload.newStartLine }
+        : {}),
+    };
+  }
+  if (tool.viewPayload?.kind === "skill" && tool.viewPayload.path?.trim()) {
+    return { rawPath: tool.viewPayload.path.trim() };
+  }
+  const firstLoc = tool.locations?.[0];
+  if (firstLoc?.path?.trim()) {
+    const startLine =
+      firstLoc.line !== undefined && firstLoc.line >= 1
+        ? firstLoc.line
+        : undefined;
+    const endLine =
+      startLine !== undefined &&
+      firstLoc.endLine !== undefined &&
+      firstLoc.endLine > startLine
+        ? firstLoc.endLine
+        : undefined;
+    return {
+      rawPath: firstLoc.path.trim(),
+      ...(startLine !== undefined ? { startLine } : {}),
+      ...(endLine !== undefined ? { endLine } : {}),
+    };
+  }
+  if (tool.diff?.path?.trim()) {
+    return { rawPath: tool.diff.path.trim() };
+  }
+  return extractPrimaryToolFileRef(tool);
+}
+
+function unescapeJsonString(raw: string): string {
+  if (!raw.includes("\\")) return raw;
+  try {
+    return JSON.parse(`"${raw}"`) as string;
+  } catch {
+    return raw.replace(/\\\\/g, "\\");
+  }
+}
+
+export function tokenizeToolIoFileRefs(text: string): ToolIoTextSegment[] {
+  if (!text || text.length > IO_MAX_SCAN_CHARS) {
+    return [{ text }];
+  }
+
+  interface MatchSpan {
+    readonly start: number;
+    readonly end: number;
+    readonly ref: ParsedFileReference;
+  }
+  const spans: MatchSpan[] = [];
+
+  JSON_PATH_FIELD_RE.lastIndex = 0;
+  let jsonMatch: RegExpExecArray | null;
+  while (
+    spans.length < IO_MAX_LINK_MATCHES &&
+    (jsonMatch = JSON_PATH_FIELD_RE.exec(text)) !== null
+  ) {
+    const fullMatch = jsonMatch[0];
+    const rawValue = jsonMatch[2];
+    if (!rawValue) continue;
+    const decoded = unescapeJsonString(rawValue);
+    const parsed = parseStructuredPathValue(decoded);
+    if (!parsed) continue;
+    const valueOffsetInMatch = fullMatch.lastIndexOf(rawValue);
+    if (valueOffsetInMatch < 0) continue;
+    const start = jsonMatch.index + valueOffsetInMatch;
+    const end = start + rawValue.length;
+    spans.push({ start, end, ref: parsed });
+  }
+
+  const overlapsExisting = (start: number, end: number): boolean =>
+    spans.some((s) => start < s.end && end > s.start);
+
+  const tokenRe = /[^\s"'`<>|&;()[\]{},]+/g;
+  let tokMatch: RegExpExecArray | null;
+  while (
+    spans.length < IO_MAX_LINK_MATCHES &&
+    (tokMatch = tokenRe.exec(text)) !== null
+  ) {
+    const rawTok = tokMatch[0];
+    if (
+      !rawTok ||
+      rawTok.includes("=") ||
+      (!rawTok.includes("/") &&
+        !rawTok.includes("\\") &&
+        !/^file:/i.test(rawTok))
+    ) {
+      continue;
+    }
+    const cleaned = cleanCandidateToken(rawTok);
+    if (!cleaned) continue;
+    const parsed = parseInlineCodeFileRef(cleaned);
+    if (!parsed) continue;
+    const relIdx = rawTok.indexOf(cleaned);
+    if (relIdx < 0) continue;
+    const start = tokMatch.index + relIdx;
+    const end = start + cleaned.length;
+    if (overlapsExisting(start, end)) continue;
+    spans.push({ start, end, ref: parsed });
+  }
+
+  if (spans.length === 0) return [{ text }];
+
+  spans.sort((a, b) => a.start - b.start);
+  const out: ToolIoTextSegment[] = [];
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start < cursor) continue;
+    if (span.start > cursor) {
+      out.push({ text: text.slice(cursor, span.start) });
+    }
+    out.push({ text: text.slice(span.start, span.end), ref: span.ref });
+    cursor = span.end;
+  }
+  if (cursor < text.length) {
+    out.push({ text: text.slice(cursor) });
+  }
+  return out;
+}
+
+function formatToolFileRefPath(ref: ParsedFileReference): string {
+  const lineSuffix =
+    ref.startLine !== undefined
+      ? ref.endLine !== undefined && ref.endLine !== ref.startLine
+        ? `:${ref.startLine}-${ref.endLine}`
+        : `:${ref.startLine}`
+      : "";
+  return `${ref.rawPath}${lineSuffix}`;
+}
+
+function formatToolFileRefTitle(ref: ParsedFileReference): string {
+  return `打开文件 ${formatToolFileRefPath(ref)}`;
+}
+
+function formatReadLineRange(
+  startLine?: number,
+  endLine?: number,
+): string | null {
+  if (startLine === undefined || startLine < 1) return null;
+  if (endLine !== undefined && endLine > startLine) {
+    return `L${startLine}–L${endLine}`;
+  }
+  return `L${startLine}`;
+}
+
+function mapViewPayloadToKind(payload?: MetisToolViewPayload): MetisToolKind | null {
+  if (!payload) return null;
+  switch (payload.kind) {
+    case "read":
+      return "read";
+    case "search":
+      return "search";
+    case "edit":
+      return "edit";
+    case "delete_move":
+      return payload.operation === "move" ? "move" : "delete";
+    case "execute":
+      return "execute";
+    case "todo":
+      return "todo";
+    case "ask_user":
+      return "ask_user";
+    case "web":
+      return "fetch";
+    case "skill":
+      return "skill";
+    case "mcp":
+      return "mcp";
+  }
+}
+
+export function resolveToolEffectiveKind(tool: ToolCallItem): MetisToolKind {
+  if (tool.toolKind && tool.toolKind !== "other") {
+    return tool.toolKind;
+  }
+  const fromPayload = mapViewPayloadToKind(tool.viewPayload);
+  if (fromPayload) return fromPayload;
+  return classifyDesktopToolKind({
+    name: tool.name,
+    toolKind: tool.toolKind,
+    delegatedChildSessionId: tool.delegatedChildSessionId,
+    mcpServer: tool.mcpServer,
+  });
+}
+
+export function resolveToolRenderIntent(
+  tool: ToolCallItem,
+  matchedSubagent: MatchedSubagentTarget | null = null,
+): ToolRenderIntent {
+  const lowerName = tool.name.trim().toLowerCase();
+  const hasExplicitDelegation = Boolean(
+    tool.delegatedChildSessionId ||
+      tool.subagentSessionId ||
+      tool.subagentProgress ||
+      matchedSubagent,
+  );
+  if (hasExplicitDelegation) {
+    return "subagent";
+  }
+
+  const kind = resolveToolEffectiveKind(tool);
+  if (kind === "subagent") {
+    if (SUBAGENT_NON_DRILLDOWN_TOOLS.has(lowerName)) {
+      return "generic";
+    }
+    return "subagent";
+  }
+  if (kind === "edit") {
+    return "diff";
+  }
+  if (kind === "delete" || kind === "move") {
+    return "delete_move";
+  }
+  if (kind === "execute") {
+    return "terminal";
+  }
+  if (kind === "todo") {
+    return "todo";
+  }
+  if (kind === "ask_user") {
+    return "ask_user";
+  }
+  if (kind === "skill") {
+    return "skill";
+  }
+  if (kind === "mcp" || Boolean(tool.mcpServer)) {
+    return "mcp";
+  }
+  if (kind === "read" || kind === "search" || kind === "fetch") {
+    return "exploration";
+  }
+  return "generic";
+}
+
+export function shouldAutoExpandStreamingTool(
+  tool: ToolCallItem,
+  resolvedKind: MetisToolKind,
+): boolean {
+  if (tool.status !== "running") return false;
+  if (tool.streaming === true) return true;
+  if (
+    (resolvedKind === "edit" || resolvedKind === "execute") &&
+    Boolean(tool.viewPayload || tool.outputTail || tool.diff)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolveEffectiveViewPayload(
+  tool: ToolCallItem,
+  resolvedKind: MetisToolKind,
+): MetisToolViewPayload | undefined {
+  if (tool.viewPayload) return tool.viewPayload;
+  // On read_file error without an explicit viewPayload, keep raw error text in
+  // ToolIoBlock so error diagnostics and inline file references stay clickable.
+  if (resolvedKind === "read" && tool.status === "error") {
+    return undefined;
+  }
+  return buildDesktopToolViewPayload({
+    name: tool.name,
+    toolKind: resolvedKind,
+    status: tool.status,
+    summary: tool.summary,
+    inputPreview: tool.inputPreview,
+    outputPreview: tool.outputPreview,
+    outputTail: tool.outputTail,
+    locations: tool.locations,
+    diff: tool.diff,
+    command: tool.command,
+    exitCode: tool.exitCode,
+    mcpServer: tool.mcpServer,
+    mcpTool: tool.mcpTool,
+  });
+}
+
+function resolveCategoryTone(
+  kind: MetisToolKind,
+  status?: ToolCallItem["status"],
+): ToolCategoryTone {
+  if (status === "error") return "error";
+  switch (kind) {
+    case "read":
+    case "search":
+      return "read";
+    case "edit":
+    case "delete":
+    case "move":
+      return "edit";
+    case "execute":
+      return "exec";
+    case "subagent":
+    case "think":
+    case "ask_user":
+      return "agent";
+    case "fetch":
+    case "mcp":
+    case "skill":
+      return "web";
+    case "todo":
+      return "read";
+    default:
+      return "neutral";
+  }
+}
+
+export function formatExplorationRollupLabel(
+  counts: ExplorationRollupCounts,
+  running: boolean,
+): string {
+  const parts: string[] = [];
+  if (counts.read > 0) parts.push(`${counts.read} 个文件`);
+  if (counts.search > 0) parts.push(`${counts.search} 次搜索`);
+  if (counts.fetch > 0) parts.push(`${counts.fetch} 次抓取`);
+  const detail = parts.join("、") || "工作区";
+  return running ? `正在探索 ${detail}` : `已探索 ${detail}`;
+}
+
+export function groupToolTimelineEntries(
+  tools: readonly ToolCallItem[],
+  matchSubagent?: (tool: ToolCallItem) => MatchedSubagentTarget | null,
+): ToolTimelineGroupEntry[] {
+  const entries: ToolTimelineGroupEntry[] = [];
+  let idx = 0;
+
+  while (idx < tools.length) {
+    const tool = tools[idx]!;
+    const matched = matchSubagent ? matchSubagent(tool) : null;
+    const resolvedKind = resolveToolEffectiveKind(tool);
+    const intent = resolveToolRenderIntent(tool, matched);
+
+    const canRollup =
+      intent === "exploration" &&
+      tool.status !== "error" &&
+      !matched &&
+      !tool.delegatedChildSessionId &&
+      !tool.subagentSessionId;
+
+    if (!canRollup) {
+      entries.push({
+        kind: "single",
+        tool,
+        intent,
+        resolvedKind,
+        matchedSubagent: matched,
+      });
+      idx += 1;
+      continue;
+    }
+
+    const run: ToolCallItem[] = [tool];
+    let readCount = resolvedKind === "read" ? 1 : 0;
+    let searchCount = resolvedKind === "search" ? 1 : 0;
+    let fetchCount = resolvedKind === "fetch" ? 1 : 0;
+    let cursor = idx + 1;
+
+    while (cursor < tools.length) {
+      const nextTool = tools[cursor]!;
+      const nextMatched = matchSubagent ? matchSubagent(nextTool) : null;
+      const nextKind = resolveToolEffectiveKind(nextTool);
+      const nextIntent = resolveToolRenderIntent(nextTool, nextMatched);
+      const nextCanRollup =
+        nextIntent === "exploration" &&
+        nextTool.status !== "error" &&
+        !nextMatched &&
+        !nextTool.delegatedChildSessionId &&
+        !nextTool.subagentSessionId;
+      if (!nextCanRollup) break;
+      run.push(nextTool);
+      if (nextKind === "read") readCount += 1;
+      else if (nextKind === "search") searchCount += 1;
+      else if (nextKind === "fetch") fetchCount += 1;
+      cursor += 1;
+    }
+
+    if (run.length === 1) {
+      entries.push({
+        kind: "single",
+        tool,
+        intent,
+        resolvedKind,
+        matchedSubagent: null,
+      });
+    } else {
+      const totalDurationMs = run.reduce((sum, item) => sum + item.durationMs, 0);
+      const running = run.some((item) => item.status === "running");
+      entries.push({
+        kind: "exploration-rollup",
+        id: `rollup:${run[0]!.id}:${run[run.length - 1]!.id}`,
+        tools: run,
+        counts: { read: readCount, search: searchCount, fetch: fetchCount },
+        totalDurationMs,
+        status: running ? "running" : "done",
+      });
+    }
+    idx = cursor;
+  }
+
+  return entries;
+}
+
+export function extractDiffStatFallback(tool: ToolCallItem): {
+  readonly added?: number;
+  readonly removed?: number;
+  readonly cleanedSummary?: string;
+} {
+  const editPayload =
+    tool.viewPayload?.kind === "edit" ? tool.viewPayload : undefined;
+  const payloadAdded = editPayload?.added ?? tool.diff?.added;
+  const payloadRemoved = editPayload?.removed ?? tool.diff?.removed;
+  if (payloadAdded !== undefined || payloadRemoved !== undefined) {
+    return {
+      ...(payloadAdded !== undefined ? { added: payloadAdded } : {}),
+      ...(payloadRemoved !== undefined ? { removed: payloadRemoved } : {}),
+    };
+  }
+  const summary = tool.summary?.trim() ?? "";
+  const match = /\(\s*\+(\d+)\s+-(\d+)\s*\)\s*$/.exec(summary);
+  if (!match) return {};
+  const added = Number.parseInt(match[1] ?? "0", 10);
+  const removed = Number.parseInt(match[2] ?? "0", 10);
+  const cleanedSummary = summary.slice(0, match.index).trim();
+  return {
+    ...(Number.isFinite(added) ? { added } : {}),
+    ...(Number.isFinite(removed) ? { removed } : {}),
+    ...(cleanedSummary ? { cleanedSummary } : {}),
+  };
+}
+
+function splitLinesPreserve(text: string): string[] {
+  if (!text) return [];
+  const lines = text.split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  return lines;
+}
+
+export function buildStructuredDiffLines(
+  diff: MetisToolDiffPreview,
+): InlineDiffLine[] {
+  if (diff.unified && diff.unified.trim().length > 0) {
+    const rawLines = diff.unified.split(/\r?\n/);
+    const out: InlineDiffLine[] = [];
+    for (const line of rawLines) {
+      if (out.length >= MAX_INLINE_DIFF_LINES) break;
+      if (
+        line.startsWith("diff --git ") ||
+        line.startsWith("index ") ||
+        line.startsWith("--- ") ||
+        line.startsWith("+++ ") ||
+        line.startsWith("*** ")
+      ) {
+        out.push({ kind: "meta", text: line });
+      } else if (line.startsWith("@@")) {
+        out.push({ kind: "hunk", text: line });
+      } else if (line.startsWith("+")) {
+        out.push({ kind: "add", text: line });
+      } else if (line.startsWith("-")) {
+        out.push({ kind: "del", text: line });
+      } else {
+        out.push({ kind: "ctx", text: line });
+      }
+    }
+    return out;
+  }
+
+  if (diff.before === undefined && diff.after === undefined) {
+    return [];
+  }
+
+  const aLines = splitLinesPreserve(diff.before ?? "");
+  const bLines = splitLinesPreserve(diff.after ?? "");
+
+  if (aLines.length === 0) {
+    return bLines
+      .slice(0, MAX_INLINE_DIFF_LINES)
+      .map((line) => ({ kind: "add", text: `+${line}` }));
+  }
+  if (bLines.length === 0) {
+    return aLines
+      .slice(0, MAX_INLINE_DIFF_LINES)
+      .map((line) => ({ kind: "del", text: `-${line}` }));
+  }
+
+  let prefix = 0;
+  const minLen = Math.min(aLines.length, bLines.length);
+  while (prefix < minLen && aLines[prefix] === bLines[prefix]) {
+    prefix += 1;
+  }
+  let aEnd = aLines.length - 1;
+  let bEnd = bLines.length - 1;
+  while (aEnd >= prefix && bEnd >= prefix && aLines[aEnd] === bLines[bEnd]) {
+    aEnd -= 1;
+    bEnd -= 1;
+  }
+
+  const out: InlineDiffLine[] = [];
+  const leadStart = Math.max(0, prefix - 2);
+  for (let i = leadStart; i < prefix; i += 1) {
+    out.push({ kind: "ctx", text: ` ${aLines[i]!}` });
+  }
+
+  const aMid = aLines.slice(prefix, aEnd + 1);
+  const bMid = bLines.slice(prefix, bEnd + 1);
+  const m = aMid.length;
+  const n = bMid.length;
+
+  if (m > 0 && n > 0 && m * n <= MAX_LCS_CELLS) {
+    const dp: Uint16Array[] = Array.from(
+      { length: m + 1 },
+      () => new Uint16Array(n + 1),
+    );
+    for (let i = m - 1; i >= 0; i -= 1) {
+      for (let j = n - 1; j >= 0; j -= 1) {
+        if (aMid[i] === bMid[j]) {
+          dp[i]![j] = dp[i + 1]![j + 1]! + 1;
+        } else {
+          const down = dp[i + 1]![j]!;
+          const right = dp[i]![j + 1]!;
+          dp[i]![j] = down >= right ? down : right;
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while ((i < m || j < n) && out.length < MAX_INLINE_DIFF_LINES) {
+      if (i < m && j < n && aMid[i] === bMid[j]) {
+        out.push({ kind: "ctx", text: ` ${aMid[i]!}` });
+        i += 1;
+        j += 1;
+      } else if (
+        i < m &&
+        (j >= n || dp[i + 1]![j]! >= dp[i]![j + 1]!)
+      ) {
+        out.push({ kind: "del", text: `-${aMid[i]!}` });
+        i += 1;
+      } else {
+        out.push({ kind: "add", text: `+${bMid[j]!}` });
+        j += 1;
+      }
+    }
+  } else {
+    for (const line of aMid) {
+      if (out.length >= MAX_INLINE_DIFF_LINES) break;
+      out.push({ kind: "del", text: `-${line}` });
+    }
+    for (const line of bMid) {
+      if (out.length >= MAX_INLINE_DIFF_LINES) break;
+      out.push({ kind: "add", text: `+${line}` });
+    }
+  }
+
+  const trailEnd = Math.min(aLines.length, aEnd + 3);
+  for (let i = aEnd + 1; i < trailEnd && out.length < MAX_INLINE_DIFF_LINES; i += 1) {
+    out.push({ kind: "ctx", text: ` ${aLines[i]!}` });
+  }
+
+  return out;
+}
+
+const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/;
+
+export function buildDualGutterDiffRows(input: {
+  readonly unified?: string;
+  readonly before?: string;
+  readonly after?: string;
+  readonly oldStartLine?: number;
+  readonly newStartLine?: number;
+}): StructuredDiffRow[] {
+  const baseOld =
+    input.oldStartLine !== undefined && input.oldStartLine >= 1
+      ? Math.floor(input.oldStartLine)
+      : 1;
+  const baseNew =
+    input.newStartLine !== undefined && input.newStartLine >= 1
+      ? Math.floor(input.newStartLine)
+      : 1;
+
+  if (input.unified && input.unified.trim().length > 0) {
+    const rawLines = input.unified.split(/\r?\n/);
+    const out: StructuredDiffRow[] = [];
+    let oldNo = baseOld;
+    let newNo = baseNew;
+    let seenHunk = false;
+
+    for (const line of rawLines) {
+      if (out.length >= MAX_INLINE_DIFF_LINES) break;
+      if (
+        line.startsWith("diff --git ") ||
+        line.startsWith("index ") ||
+        line.startsWith("--- ") ||
+        line.startsWith("+++ ") ||
+        line.startsWith("*** ")
+      ) {
+        out.push({
+          kind: "meta",
+          sigil: "",
+          code: line,
+          text: line,
+        });
+        continue;
+      }
+      if (line.startsWith("@@")) {
+        const hunkMatch = HUNK_HEADER_RE.exec(line);
+        if (hunkMatch) {
+          oldNo = Number.parseInt(hunkMatch[1] ?? "1", 10);
+          newNo = Number.parseInt(hunkMatch[2] ?? "1", 10);
+          seenHunk = true;
+        }
+        out.push({
+          kind: "hunk",
+          sigil: "",
+          code: line,
+          text: line,
+        });
+        continue;
+      }
+      if (line.startsWith("+")) {
+        out.push({
+          kind: "add",
+          newLine: newNo,
+          sigil: "+",
+          code: line.slice(1),
+          text: line,
+        });
+        newNo += 1;
+      } else if (line.startsWith("-")) {
+        out.push({
+          kind: "del",
+          oldLine: oldNo,
+          sigil: "-",
+          code: line.slice(1),
+          text: line,
+        });
+        oldNo += 1;
+      } else if (line.length === 0 && !seenHunk && out.length === 0) {
+        continue;
+      } else {
+        const code = line.startsWith(" ") ? line.slice(1) : line;
+        out.push({
+          kind: "ctx",
+          oldLine: oldNo,
+          newLine: newNo,
+          sigil: " ",
+          code,
+          text: line,
+        });
+        oldNo += 1;
+        newNo += 1;
+      }
+    }
+    return out;
+  }
+
+  if (input.before === undefined && input.after === undefined) {
+    return [];
+  }
+
+  const aLines = splitLinesPreserve(input.before ?? "");
+  const bLines = splitLinesPreserve(input.after ?? "");
+
+  if (aLines.length === 0) {
+    return bLines.slice(0, MAX_INLINE_DIFF_LINES).map((line, idx) => ({
+      kind: "add",
+      newLine: baseNew + idx,
+      sigil: "+",
+      code: line,
+      text: `+${line}`,
+    }));
+  }
+  if (bLines.length === 0) {
+    return aLines.slice(0, MAX_INLINE_DIFF_LINES).map((line, idx) => ({
+      kind: "del",
+      oldLine: baseOld + idx,
+      sigil: "-",
+      code: line,
+      text: `-${line}`,
+    }));
+  }
+
+  let prefix = 0;
+  const minLen = Math.min(aLines.length, bLines.length);
+  while (prefix < minLen && aLines[prefix] === bLines[prefix]) {
+    prefix += 1;
+  }
+  let aEnd = aLines.length - 1;
+  let bEnd = bLines.length - 1;
+  while (aEnd >= prefix && bEnd >= prefix && aLines[aEnd] === bLines[bEnd]) {
+    aEnd -= 1;
+    bEnd -= 1;
+  }
+
+  const out: StructuredDiffRow[] = [];
+  const leadStart = Math.max(0, prefix - DIFF_CTX_KEEP_EDGE);
+  for (let i = leadStart; i < prefix; i += 1) {
+    out.push({
+      kind: "ctx",
+      oldLine: baseOld + i,
+      newLine: baseNew + i,
+      sigil: " ",
+      code: aLines[i]!,
+      text: ` ${aLines[i]!}`,
+    });
+  }
+
+  const aMid = aLines.slice(prefix, aEnd + 1);
+  const bMid = bLines.slice(prefix, bEnd + 1);
+  const m = aMid.length;
+  const n = bMid.length;
+  let oldCursor = baseOld + prefix;
+  let newCursor = baseNew + prefix;
+
+  if (m > 0 && n > 0 && m * n <= MAX_LCS_CELLS) {
+    const dp: Uint16Array[] = Array.from(
+      { length: m + 1 },
+      () => new Uint16Array(n + 1),
+    );
+    for (let i = m - 1; i >= 0; i -= 1) {
+      for (let j = n - 1; j >= 0; j -= 1) {
+        if (aMid[i] === bMid[j]) {
+          dp[i]![j] = dp[i + 1]![j + 1]! + 1;
+        } else {
+          const down = dp[i + 1]![j]!;
+          const right = dp[i]![j + 1]!;
+          dp[i]![j] = down >= right ? down : right;
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while ((i < m || j < n) && out.length < MAX_INLINE_DIFF_LINES) {
+      if (i < m && j < n && aMid[i] === bMid[j]) {
+        out.push({
+          kind: "ctx",
+          oldLine: oldCursor,
+          newLine: newCursor,
+          sigil: " ",
+          code: aMid[i]!,
+          text: ` ${aMid[i]!}`,
+        });
+        oldCursor += 1;
+        newCursor += 1;
+        i += 1;
+        j += 1;
+      } else if (i < m && (j >= n || dp[i + 1]![j]! >= dp[i]![j + 1]!)) {
+        out.push({
+          kind: "del",
+          oldLine: oldCursor,
+          sigil: "-",
+          code: aMid[i]!,
+          text: `-${aMid[i]!}`,
+        });
+        oldCursor += 1;
+        i += 1;
+      } else {
+        out.push({
+          kind: "add",
+          newLine: newCursor,
+          sigil: "+",
+          code: bMid[j]!,
+          text: `+${bMid[j]!}`,
+        });
+        newCursor += 1;
+        j += 1;
+      }
+    }
+  } else {
+    for (const line of aMid) {
+      if (out.length >= MAX_INLINE_DIFF_LINES) break;
+      out.push({
+        kind: "del",
+        oldLine: oldCursor,
+        sigil: "-",
+        code: line,
+        text: `-${line}`,
+      });
+      oldCursor += 1;
+    }
+    for (const line of bMid) {
+      if (out.length >= MAX_INLINE_DIFF_LINES) break;
+      out.push({
+        kind: "add",
+        newLine: newCursor,
+        sigil: "+",
+        code: line,
+        text: `+${line}`,
+      });
+      newCursor += 1;
+    }
+  }
+
+  const trailEnd = Math.min(aLines.length, aEnd + 1 + DIFF_CTX_KEEP_EDGE);
+  for (
+    let i = aEnd + 1;
+    i < trailEnd && out.length < MAX_INLINE_DIFF_LINES;
+    i += 1
+  ) {
+    const offset = i - (aEnd + 1);
+    out.push({
+      kind: "ctx",
+      oldLine: baseOld + i,
+      newLine: baseNew + bEnd + 1 + offset,
+      sigil: " ",
+      code: aLines[i]!,
+      text: ` ${aLines[i]!}`,
+    });
+  }
+
+  return out;
+}
+
+export function extractSubagentPresentation(
+  tool: ToolCallItem,
+  matchedSubagent: MatchedSubagentTarget | null,
+): {
+  readonly title: string;
+  readonly goal?: string;
+  readonly fullPrompt?: string;
+  readonly targetSessionId?: string;
+  readonly effectiveStatus: "running" | "done" | "error";
+} {
+  const inputRec = tryParseJsonRecord(tool.inputPreview);
+  const roleHint = extractStringFields(inputRec, [
+    "Role",
+    "role",
+    "Label",
+    "label",
+    "Name",
+    "name",
+    "Title",
+    "title",
+    "TypeName",
+    "typeName",
+  ])[0];
+  const goalHint = extractStringFields(inputRec, [
+    "Prompt",
+    "prompt",
+    "task",
+    "description",
+    "goal",
+  ])[0];
+
+  const summary = tool.summary?.trim() ?? "";
+  let summaryTitle: string | undefined;
+  const roleParenMatch = /^(.+?)\s*\([^)]+\)\s*$/.exec(summary);
+  if (roleParenMatch?.[1]?.trim()) {
+    summaryTitle = roleParenMatch[1].trim();
+  }
+
+  const title =
+    matchedSubagent?.label?.trim() ||
+    roleHint ||
+    summaryTitle ||
+    (summary &&
+    !/^run\s+/i.test(summary) &&
+    summary !== "子代理任务执行中"
+      ? summary
+      : "子代理");
+
+  const firstLineGoal = goalHint
+    ? goalHint.split(/\r?\n/)[0]?.trim()
+    : undefined;
+  const normalizedSummaryGoal =
+    summary &&
+    summary.toLowerCase() !== title.toLowerCase() &&
+    !/^run\s+/i.test(summary) &&
+    summary !== "子代理任务执行中"
+      ? summary
+      : undefined;
+
+  const rawGoal = firstLineGoal || normalizedSummaryGoal;
+  const goal =
+    rawGoal && rawGoal.length > 140 ? `${rawGoal.slice(0, 139)}…` : rawGoal;
+
+  const targetSessionId =
+    matchedSubagent?.id ||
+    tool.delegatedChildSessionId?.trim() ||
+    tool.subagentSessionId?.trim() ||
+    undefined;
+
+  const effectiveStatus: "running" | "done" | "error" =
+    tool.status === "error"
+      ? "error"
+      : tool.status === "running" ||
+          matchedSubagent?.status === "running" ||
+          (tool.subagentProgress?.runningSteps ?? 0) > 0
+        ? "running"
+        : "done";
+
+  return {
+    title,
+    ...(goal ? { goal } : {}),
+    ...(goalHint ? { fullPrompt: goalHint } : {}),
+    ...(targetSessionId ? { targetSessionId } : {}),
+    effectiveStatus,
+  };
+}
+
+export function formatSubagentProgressSubtitle(
+  tool: ToolCallItem,
+  effectiveStatus: "running" | "done" | "error",
+): string {
+  const prog = tool.subagentProgress;
+  const nestedCount = tool.nestedToolCalls?.length ?? 0;
+  const totalSteps = prog?.totalSteps ?? nestedCount;
+  const failedSteps =
+    prog?.failedSteps ??
+    tool.nestedToolCalls?.filter((c) => c.status === "error").length ??
+    0;
+
+  if (effectiveStatus === "running") {
+    const active = prog?.activeAction?.trim();
+    if (active) {
+      return totalSteps > 0
+        ? `正在执行: ${active} · ${totalSteps} 步`
+        : `正在执行: ${active}`;
+    }
+    const activeNested = tool.nestedToolCalls
+      ? [...tool.nestedToolCalls].reverse().find((c) => c.status === "running")
+      : undefined;
+    if (activeNested) {
+      const action = activeNested.summary || activeNested.name;
+      return `正在执行: ${action} · ${totalSteps} 步`;
+    }
+    return totalSteps > 0
+      ? `正在执行 · ${totalSteps} 步`
+      : "子代理正在执行…";
+  }
+
+  if (effectiveStatus === "error") {
+    return totalSteps > 0 ? `执行异常 · ${totalSteps} 步` : "执行异常";
+  }
+
+  if (totalSteps > 0) {
+    return failedSteps > 0
+      ? `已完成 · ${totalSteps} 步 · ${failedSteps} 异常`
+      : `已完成 · ${totalSteps} 步`;
+  }
+  return "已完成";
+}
+
+function useTransientCopied(): {
+  readonly copied: boolean;
+  readonly copy: (text: string) => void;
+} {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | undefined>(undefined);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== undefined) {
+        window.clearTimeout(timerRef.current);
+      }
+    },
+    [],
+  );
+
+  const copy = useCallback((text: string) => {
+    if (!text) return;
+    void writeClipboardText(text);
+    setCopied(true);
+    if (timerRef.current !== undefined) {
+      window.clearTimeout(timerRef.current);
+    }
+    timerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      timerRef.current = undefined;
+    }, 1600);
+  }, []);
+
+  return { copied, copy };
+}
+
+function ToolStatusDot({ status }: { status: "running" | "done" | "error" }) {
+  if (status === "running") {
+    return <span className="tool-micro-dot is-running" aria-hidden="true" />;
+  }
+  if (status === "error") {
+    return (
+      <AlertCircle
+        size={12}
+        className="tool-status-danger-icon"
+        aria-hidden="true"
+      />
+    );
+  }
+  return null;
+}
+
+function KindStrokeIcon({
+  kind,
+  size = 12,
+  status,
+}: {
+  kind: MetisToolKind;
+  size?: number;
+  status?: ToolCallItem["status"];
+}) {
+  const tone = resolveCategoryTone(kind, status);
+  const cls = `tool-kind-icon tone-${tone}`;
+  switch (kind) {
+    case "read":
+      return <FileText size={size} className={cls} aria-hidden="true" />;
+    case "search":
+      return <Search size={size} className={cls} aria-hidden="true" />;
+    case "fetch":
+      return <Globe size={size} className={cls} aria-hidden="true" />;
+    case "edit":
+      return <FileDiff size={size} className={cls} aria-hidden="true" />;
+    case "delete":
+      return <Trash2 size={size} className={cls} aria-hidden="true" />;
+    case "move":
+      return <ArrowRightLeft size={size} className={cls} aria-hidden="true" />;
+    case "execute":
+      return <Terminal size={size} className={cls} aria-hidden="true" />;
+    case "mcp":
+      return <Plug size={size} className={cls} aria-hidden="true" />;
+    case "todo":
+      return <ListTodo size={size} className={cls} aria-hidden="true" />;
+    case "ask_user":
+      return <HelpCircle size={size} className={cls} aria-hidden="true" />;
+    case "skill":
+      return <BookOpen size={size} className={cls} aria-hidden="true" />;
+    case "subagent":
+      return <Bot size={size} className={cls} aria-hidden="true" />;
+    case "think":
+      return <Sparkles size={size} className={cls} aria-hidden="true" />;
+    default:
+      return <Wrench size={size} className={cls} aria-hidden="true" />;
+  }
+}
+
+function LiveElapsedTimer({ initialMs = 0 }: { initialMs?: number }) {
+  const [elapsedMs, setElapsedMs] = useState(Math.max(0, initialMs));
+  const startedAtRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    startedAtRef.current = Date.now() - Math.max(0, initialMs);
+    const id = window.setInterval(() => {
+      if (startedAtRef.current === null) return;
+      setElapsedMs(Date.now() - startedAtRef.current);
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [initialMs]);
+
+  return (
+    <span
+      className="tool-duration tool-live-timer mono tnum"
+      data-testid="tool-live-timer"
+    >
+      {(Math.max(0, elapsedMs) / 1000).toFixed(1)}s
+    </span>
+  );
+}
+
+/**
+ * Shared capped-height tail-following viewport for live streaming Edit & Execute
+ * views. Follows arriving output automatically until the user scrolls up
+ * manually (>24px from bottom), surfacing a quiet re-engage button.
+ */
+export function LiveStreamingViewport({
+  active,
+  contentKey,
+  className,
+  children,
+}: {
+  active: boolean;
+  contentKey: string | number;
+  className?: string;
+  children: ReactNode;
+}) {
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const programmaticScrollRef = useRef(false);
+  const [tailFollow, setTailFollow] = useState(true);
+
+  useEffect(() => {
+    if (!active) {
+      setTailFollow(true);
+    }
+  }, [active]);
+
+  useEffect(() => {
+    if (!active || !tailFollow) return;
+    const el = viewportRef.current;
+    if (!el) return;
+    programmaticScrollRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    const raf =
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+        ? window.requestAnimationFrame(() => {
+            programmaticScrollRef.current = false;
+          })
+        : null;
+    return () => {
+      if (raf !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(raf);
+      }
+      programmaticScrollRef.current = false;
+    };
+  }, [active, contentKey, tailFollow]);
+
+  const handleScroll = useCallback(() => {
+    if (!active || programmaticScrollRef.current) return;
+    const el = viewportRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom > TAIL_DISENGAGE_THRESHOLD_PX) {
+      setTailFollow(false);
+    } else if (distanceFromBottom <= 8) {
+      setTailFollow(true);
+    }
+  }, [active]);
+
+  const handleFollowResume = useCallback(() => {
+    setTailFollow(true);
+    const el = viewportRef.current;
+    if (!el) return;
+    programmaticScrollRef.current = true;
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+    if (typeof window !== "undefined") {
+      window.setTimeout(() => {
+        programmaticScrollRef.current = false;
+      }, 220);
+    }
+  }, []);
+
+  return (
+    <div
+      className={`tool-live-viewport-wrap ${active ? "is-streaming" : ""}`.trim()}
+      data-live-streaming={active ? "true" : undefined}
+    >
+      <div
+        ref={viewportRef}
+        className={`tool-live-viewport ${className ?? ""}`.trim()}
+        onScroll={handleScroll}
+      >
+        {children}
+      </div>
+      {active && !tailFollow && (
+        <button
+          type="button"
+          className="tool-live-follow-btn"
+          data-testid="tool-live-follow-btn"
+          onClick={handleFollowResume}
+        >
+          <span>跟随输出</span>
+          <ArrowDown size={11} aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+function renderHighlightedSearchMatchText(
+  text: string,
+  query?: string,
+): ReactNode {
+  const needle = query?.trim() ?? "";
+  if (!needle) return text;
+  const lowerText = text.toLowerCase();
+  const lowerNeedle = needle.toLowerCase();
+  let matchIdx = lowerText.indexOf(lowerNeedle);
+  if (matchIdx === -1) return text;
+
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  let partIdx = 0;
+  while (matchIdx !== -1) {
+    if (matchIdx > cursor) {
+      nodes.push(
+        <Fragment key={`t-${partIdx}`}>{text.slice(cursor, matchIdx)}</Fragment>,
+      );
+      partIdx += 1;
+    }
+    nodes.push(
+      <mark key={`m-${partIdx}`} className="metis-code-match">
+        {text.slice(matchIdx, matchIdx + needle.length)}
+      </mark>,
+    );
+    partIdx += 1;
+    cursor = matchIdx + needle.length;
+    matchIdx = lowerText.indexOf(lowerNeedle, cursor);
+  }
+  if (cursor < text.length) {
+    nodes.push(<Fragment key={`t-${partIdx}`}>{text.slice(cursor)}</Fragment>);
+  }
+  return nodes;
+}
+
+export function ToolIoBlock({
+  label,
+  text,
+  onOpenFile,
+}: {
+  label: string;
+  text: string;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
+  const { copied, copy } = useTransientCopied();
+  const [expandedAll, setExpandedAll] = useState(false);
+  const long = isLongToolText(text);
+  const segments = useMemo(
+    () => (onOpenFile ? tokenizeToolIoFileRefs(text) : null),
+    [text, onOpenFile],
+  );
+
+  return (
+    <div className="tool-io-block">
+      <div className="tool-io-head">
+        <span className="tool-io-label">{label}</span>
+        <span className="tool-io-actions">
+          {long && (
+            <button
+              type="button"
+              className="tool-io-action-btn"
+              onClick={() => setExpandedAll((v) => !v)}
+            >
+              {expandedAll ? "收起限高" : "展开全部"}
+            </button>
+          )}
+          <button
+            type="button"
+            className={`tool-io-action-btn ${copied ? "copied" : ""}`.trim()}
+            onClick={() => copy(text)}
+            aria-label={`复制${label}`}
+            title={`复制${label}`}
+          >
+            {copied ? <Check size={11} /> : <Copy size={11} />}
+            <span>{copied ? "已复制" : "复制"}</span>
+          </button>
+        </span>
+      </div>
+      <pre className={`tool-io-pre ${expandedAll ? "expanded" : ""}`.trim()}>
+        {segments && onOpenFile
+          ? segments.map((seg, i) =>
+              seg.ref ? (
+                <button
+                  key={i}
+                  type="button"
+                  className="tool-io-file-link mono"
+                  title={formatToolFileRefTitle(seg.ref)}
+                  data-file-ref={seg.ref.rawPath}
+                  onClick={() => onOpenFile(seg.ref!)}
+                >
+                  {seg.text}
+                </button>
+              ) : (
+                seg.text
+              ),
+            )
+          : text}
+      </pre>
+    </div>
+  );
+}
+
+function StructuredKvTable({
+  label = "参数",
+  args,
+  onOpenFile,
+}: {
+  label?: string;
+  args: Readonly<Record<string, unknown>>;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
+  const { copied, copy } = useTransientCopied();
+  const entries = useMemo(() => Object.entries(args), [args]);
+
+  if (entries.length === 0) return null;
+
+  return (
+    <div className="tool-kv-section" data-testid="tool-kv-table">
+      <div className="tool-io-head">
+        <span className="tool-io-label">{label}</span>
+        <span className="tool-io-actions">
+          <button
+            type="button"
+            className={`tool-io-action-btn ${copied ? "copied" : ""}`.trim()}
+            onClick={() => copy(JSON.stringify(args, null, 2))}
+            aria-label={`复制${label}`}
+            title={`复制${label}`}
+          >
+            {copied ? <Check size={11} /> : <Copy size={11} />}
+            <span>{copied ? "已复制" : "复制"}</span>
+          </button>
+        </span>
+      </div>
+      <div className="tool-kv-table">
+        {entries.map(([key, val]) => {
+          const isNested = val !== null && typeof val === "object";
+          const strVal = typeof val === "string" ? val : null;
+          const fileRef =
+            strVal && onOpenFile ? parseStructuredPathValue(strVal) : null;
+
+          return (
+            <Fragment key={key}>
+              <span className="tool-kv-key mono">{key}</span>
+              <div className="tool-kv-val">
+                {isNested ? (
+                  <CodeSurface
+                    code={JSON.stringify(val, null, 2)}
+                    languageOrPath="json"
+                    maxCollapsedLines={10}
+                    testId="tool-kv-nested-json"
+                  />
+                ) : fileRef && onOpenFile ? (
+                  <button
+                    type="button"
+                    className="tool-io-file-link mono"
+                    title={formatToolFileRefTitle(fileRef)}
+                    data-file-ref={fileRef.rawPath}
+                    onClick={() => onOpenFile(fileRef)}
+                  >
+                    {strVal}
+                  </button>
+                ) : strVal !== null &&
+                  (strVal.includes("\n") || strVal.length > 160) ? (
+                  <pre className="tool-kv-pre mono">{strVal}</pre>
+                ) : (
+                  <span className="tool-kv-scalar mono">
+                    {strVal !== null ? strVal : String(val)}
+                  </span>
+                )}
+              </div>
+            </Fragment>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function SmartResultViewer({
+  label = "结果",
+  text,
+  onOpenFile,
+}: {
+  label?: string;
+  text: string;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
+  const { copied, copy } = useTransientCopied();
+  const prettyJson = useMemo(() => tryPrettyJson(text), [text]);
+  const isMarkdown = useMemo(
+    () => (prettyJson === null ? looksLikeMarkdown(text) : false),
+    [prettyJson, text],
+  );
+
+  if (prettyJson !== null) {
+    return (
+      <div className="tool-smart-result" data-testid="tool-smart-json">
+        <div className="tool-io-head">
+          <span className="tool-io-label">{label}</span>
+          <span className="tool-io-actions">
+            <button
+              type="button"
+              className={`tool-io-action-btn ${copied ? "copied" : ""}`.trim()}
+              onClick={() => copy(prettyJson)}
+              aria-label={`复制${label}`}
+              title={`复制${label}`}
+            >
+              {copied ? <Check size={11} /> : <Copy size={11} />}
+              <span>{copied ? "已复制" : "复制"}</span>
+            </button>
+          </span>
+        </div>
+        <CodeSurface
+          code={prettyJson}
+          languageOrPath="json"
+          maxCollapsedLines={24}
+          testId="tool-smart-json-code"
+        />
+      </div>
+    );
+  }
+
+  if (isMarkdown) {
+    return (
+      <div className="tool-smart-result" data-testid="tool-smart-markdown">
+        <div className="tool-io-head">
+          <span className="tool-io-label">{label}</span>
+          <span className="tool-io-actions">
+            <button
+              type="button"
+              className={`tool-io-action-btn ${copied ? "copied" : ""}`.trim()}
+              onClick={() => copy(text)}
+              aria-label={`复制${label}`}
+              title={`复制${label}`}
+            >
+              {copied ? <Check size={11} /> : <Copy size={11} />}
+              <span>{copied ? "已复制" : "复制"}</span>
+            </button>
+          </span>
+        </div>
+        <div className="tool-smart-markdown-body">
+          <MarkdownBody content={text} compact onOpenFile={onOpenFile} />
+        </div>
+      </div>
+    );
+  }
+
+  return <ToolIoBlock label={label} text={text} onOpenFile={onOpenFile} />;
+}
+
+function StructuredFallbackIo({
+  tool,
+  onOpenFile,
+}: {
+  tool: ToolCallItem;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
+  const inputRecord = useMemo(
+    () => tryParseJsonRecord(tool.inputPreview),
+    [tool.inputPreview],
+  );
+  const outputText = tool.outputTail || tool.outputPreview;
+
+  return (
+    <>
+      {inputRecord && Object.keys(inputRecord).length > 0 ? (
+        <StructuredKvTable
+          label="参数"
+          args={inputRecord}
+          onOpenFile={onOpenFile}
+        />
+      ) : tool.inputPreview ? (
+        <ToolIoBlock
+          label="参数"
+          text={tool.inputPreview}
+          onOpenFile={onOpenFile}
+        />
+      ) : null}
+      {outputText ? (
+        <SmartResultViewer
+          label={tool.status === "error" ? "错误" : "结果"}
+          text={outputText}
+          onOpenFile={onOpenFile}
+        />
+      ) : null}
+    </>
+  );
+}
+
+type DiffRenderSegment =
+  | { readonly type: "row"; readonly row: StructuredDiffRow; readonly index: number }
+  | {
+      readonly type: "fold";
+      readonly id: string;
+      readonly startIndex: number;
+      readonly count: number;
+      readonly rows: readonly StructuredDiffRow[];
+    };
+
+function buildDiffRenderSegments(
+  rows: readonly StructuredDiffRow[],
+  expandedFolds: Readonly<Record<string, boolean>>,
+  streaming: boolean,
+): DiffRenderSegment[] {
+  const segments: DiffRenderSegment[] = [];
+  let i = 0;
+  while (i < rows.length) {
+    const row = rows[i]!;
+    if (streaming || row.kind !== "ctx") {
+      segments.push({ type: "row", row, index: i });
+      i += 1;
+      continue;
+    }
+
+    let j = i;
+    while (j < rows.length && rows[j]!.kind === "ctx") {
+      j += 1;
+    }
+    const runLen = j - i;
+    if (runLen <= DIFF_CTX_FOLD_THRESHOLD) {
+      for (let k = i; k < j; k += 1) {
+        segments.push({ type: "row", row: rows[k]!, index: k });
+      }
+      i = j;
+      continue;
+    }
+
+    const foldId = `fold-${i}-${j}`;
+    if (expandedFolds[foldId]) {
+      for (let k = i; k < j; k += 1) {
+        segments.push({ type: "row", row: rows[k]!, index: k });
+      }
+    } else {
+      for (let k = i; k < i + DIFF_CTX_KEEP_EDGE; k += 1) {
+        segments.push({ type: "row", row: rows[k]!, index: k });
+      }
+      const hiddenStart = i + DIFF_CTX_KEEP_EDGE;
+      const hiddenEnd = j - DIFF_CTX_KEEP_EDGE;
+      segments.push({
+        type: "fold",
+        id: foldId,
+        startIndex: hiddenStart,
+        count: hiddenEnd - hiddenStart,
+        rows: rows.slice(hiddenStart, hiddenEnd),
+      });
+      for (let k = hiddenEnd; k < j; k += 1) {
+        segments.push({ type: "row", row: rows[k]!, index: k });
+      }
+    }
+    i = j;
+  }
+  return segments;
+}
+
+function HighlightedDiffView({
+  rows,
+  languageOrPath,
+  streaming = false,
+}: {
+  rows: readonly StructuredDiffRow[];
+  languageOrPath?: string;
+  streaming?: boolean;
+}) {
+  const [expandedFolds, setExpandedFolds] = useState<Record<string, boolean>>(
+    {},
+  );
+  const codeBlockForLezer = useMemo(
+    () =>
+      rows
+        .map((r) =>
+          r.kind === "add" || r.kind === "del" || r.kind === "ctx"
+            ? r.code
+            : "",
+        )
+        .join("\n"),
+    [rows],
+  );
+  const { lines: highlightedLines } = useHighlightedCodeLines(
+    codeBlockForLezer,
+    languageOrPath,
+    rows.length > 0,
+  );
+  const segments = useMemo(
+    () => buildDiffRenderSegments(rows, expandedFolds, streaming),
+    [rows, expandedFolds, streaming],
+  );
+
+  const lastRowIndex = rows.length - 1;
+
+  return (
+    <div
+      className="tool-diff-code mono"
+      data-testid="tool-diff-lines"
+      data-streaming={streaming ? "true" : undefined}
+    >
+      {segments.map((seg) => {
+        if (seg.type === "fold") {
+          return (
+            <button
+              key={seg.id}
+              type="button"
+              className="tool-diff-fold-btn"
+              data-testid="tool-diff-fold-btn"
+              onClick={() =>
+                setExpandedFolds((prev) => ({ ...prev, [seg.id]: true }))
+              }
+            >
+              展开 {seg.count} 行未变更上下文
+            </button>
+          );
+        }
+
+        const { row, index } = seg;
+        if (row.kind === "meta" || row.kind === "hunk") {
+          return (
+            <div key={index} className={`tool-diff-meta-row is-${row.kind}`}>
+              {row.text || " "}
+            </div>
+          );
+        }
+
+        const isStreamingTail = streaming && index === lastRowIndex;
+        return (
+          <div
+            key={index}
+            className={`tool-diff-row is-${row.kind}${isStreamingTail ? " streaming-active" : ""}`}
+          >
+            <span className="tool-diff-gutter is-old tnum" aria-hidden="true">
+              {row.oldLine ?? ""}
+            </span>
+            <span className="tool-diff-gutter is-new tnum" aria-hidden="true">
+              {row.newLine ?? ""}
+            </span>
+            <span className="tool-diff-sigil" aria-hidden="true">
+              {row.sigil}
+            </span>
+            <span className="tool-diff-text">
+              {renderHighlightedLineTokens(highlightedLines[index], row.code)}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function AnsiLinesBlock({
+  lines,
+  isStderr = false,
+  onOpenFile,
+}: {
+  lines: readonly AnsiLine[];
+  isStderr?: boolean;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
+  return (
+    <div
+      className={`tool-ansi-output mono ${isStderr ? "tool-ansi-stderr-rail" : ""}`.trim()}
+      data-testid={isStderr ? "tool-ansi-stderr" : "tool-ansi-stdout"}
+    >
+      {lines.map((line, lineIdx) => (
+        <div key={lineIdx} className="tool-ansi-line">
+          {line.length === 0
+            ? " "
+            : line.map((span, spanIdx) => {
+                const classes = ["tool-ansi-span"];
+                if (span.bold) classes.push("is-bold");
+                if (span.dim) classes.push("is-dim");
+                if (span.italic) classes.push("is-italic");
+                if (span.underline) classes.push("is-underline");
+
+                const style =
+                  span.fg || span.bg
+                    ? {
+                        ...(span.fg ? { color: span.fg } : {}),
+                        ...(span.bg ? { backgroundColor: span.bg } : {}),
+                      }
+                    : undefined;
+
+                const segments = onOpenFile
+                  ? tokenizeToolIoFileRefs(span.text)
+                  : null;
+                const hasFileRef = Boolean(segments?.some((s) => s.ref));
+
+                const content =
+                  hasFileRef && segments && onOpenFile
+                    ? segments.map((seg, segIdx) =>
+                        seg.ref ? (
+                          <button
+                            key={segIdx}
+                            type="button"
+                            className="tool-io-file-link mono"
+                            title={formatToolFileRefTitle(seg.ref)}
+                            data-file-ref={seg.ref.rawPath}
+                            onClick={() => onOpenFile(seg.ref!)}
+                          >
+                            {seg.text}
+                          </button>
+                        ) : (
+                          <Fragment key={segIdx}>{seg.text}</Fragment>
+                        ),
+                      )
+                    : span.text;
+
+                if (classes.length === 1 && !style) {
+                  return <Fragment key={spanIdx}>{content}</Fragment>;
+                }
+
+                return (
+                  <span
+                    key={spanIdx}
+                    className={classes.join(" ")}
+                    style={style}
+                  >
+                    {content}
+                  </span>
+                );
+              })}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function diffVerb(
+  tool: ToolCallItem,
+  isStreaming: boolean,
+  hasBeforeOrUnified: boolean,
+): string {
+  const lower = tool.name.trim().toLowerCase();
+  const isWriteLike = WRITE_LIKE_TOOL_NAMES.has(lower) || !hasBeforeOrUnified;
+  if (isStreaming) {
+    return isWriteLike ? "正在写入" : "正在修改";
+  }
+  return isWriteLike ? "写入" : "修改";
+}
+
+function extractTerminalCommand(tool: ToolCallItem): string {
+  if (tool.viewPayload?.kind === "execute" && tool.viewPayload.command.trim()) {
+    return tool.viewPayload.command.trim();
+  }
+  if (tool.command?.trim()) return tool.command.trim();
+  const rec = tryParseJsonRecord(tool.inputPreview);
+  if (rec) {
+    const cmd = extractStringFields(rec, [
+      "command",
+      "cmd",
+      "CommandLine",
+      "command_line",
+      "script",
+    ])[0];
+    if (cmd) return cmd;
+  }
+  return tool.summary?.trim() || tool.name;
+}
+
+function parseMcpDisplay(tool: ToolCallItem): {
+  readonly server?: string;
+  readonly toolName: string;
+} {
+  if (tool.viewPayload?.kind === "mcp") {
+    return {
+      ...(tool.viewPayload.server ? { server: tool.viewPayload.server } : {}),
+      toolName: tool.viewPayload.tool || tool.name,
+    };
+  }
+  if (tool.mcpServer || tool.mcpTool) {
+    return {
+      ...(tool.mcpServer ? { server: tool.mcpServer } : {}),
+      toolName: tool.mcpTool || tool.name,
+    };
+  }
+  const raw = tool.name.trim();
+  const lower = raw.toLowerCase();
+  if (lower.startsWith("mcp__")) {
+    const rest = raw.slice(5);
+    const sep = rest.indexOf("__");
+    if (sep > 0 && sep < rest.length - 2) {
+      return { server: rest.slice(0, sep), toolName: rest.slice(sep + 2) };
+    }
+  }
+  if (lower.startsWith("mcp:") || lower.startsWith("mcp/")) {
+    const sep = raw[3]!;
+    const rest = raw.slice(4);
+    const idx = rest.indexOf(sep);
+    if (idx > 0 && idx < rest.length - 1) {
+      return { server: rest.slice(0, idx), toolName: rest.slice(idx + 1) };
+    }
+  }
+  return { toolName: raw };
+}
+
+export interface ToolCardCommonProps {
+  tool: ToolCallItem;
+  resolvedKind: MetisToolKind;
+  isExpanded: boolean;
+  onToggle: () => void;
+  onOpenFile?: (target: ParsedFileReference) => void;
+  nested?: boolean;
+}
+
+/* ---------------------------------------------------------------------------
+ * 1. Read Semantic View
+ * ------------------------------------------------------------------------- */
+function ReadToolView({
+  tool,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+  nested = false,
+}: Omit<ToolCardCommonProps, "resolvedKind">) {
+  const { copied, copy } = useTransientCopied();
+  const payload = useMemo(() => {
+    const p = resolveEffectiveViewPayload(tool, "read");
+    return p?.kind === "read" ? p : undefined;
+  }, [tool]);
+
+  const fileRef = resolveStructuredFileRef(tool);
+  const displayPath =
+    payload?.path ||
+    (fileRef ? fileRef.rawPath : "") ||
+    tool.summary?.trim() ||
+    tool.name;
+  const lineRangeLabel = formatReadLineRange(
+    payload?.startLine ?? fileRef?.startLine,
+    payload?.endLine ?? fileRef?.endLine,
+  );
+  const hasCodeContent = Boolean(
+    payload && payload.content.length > 0 && tool.status !== "error",
+  );
+  const hasDetail = Boolean(
+    hasCodeContent || tool.inputPreview || tool.outputPreview || tool.outputTail,
+  );
+
+  return (
+    <div
+      className={`tool-spine-item tool-intent-exploration tool-kind-read ${isExpanded ? "open" : ""} ${nested ? "is-nested" : ""}`.trim()}
+      data-testid="tool-card-exploration"
+      data-tool-kind="read"
+      data-status={tool.status}
+    >
+      <div className={`tool-spine-head ${hasDetail ? "is-interactive" : ""}`}>
+        <button
+          type="button"
+          className="tool-spine-lead"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? isExpanded : undefined}
+          disabled={!hasDetail}
+          onClick={() => {
+            if (hasDetail) onToggle();
+          }}
+        >
+          {hasDetail ? (
+            <ChevronRight
+              size={12}
+              className={`tool-chevron ${isExpanded ? "open" : ""}`}
+              aria-hidden="true"
+            />
+          ) : (
+            <span className="tool-chevron-spacer" aria-hidden="true" />
+          )}
+          <ToolStatusDot status={tool.status} />
+          <KindStrokeIcon kind="read" size={12} status={tool.status} />
+          <span className="tool-verb">读取</span>
+        </button>
+
+        {fileRef && onOpenFile ? (
+          <button
+            type="button"
+            className="tool-inline-file-link mono"
+            data-testid="tool-file-link"
+            data-file-ref={fileRef.rawPath}
+            title={formatToolFileRefTitle(fileRef)}
+            aria-label={formatToolFileRefTitle(fileRef)}
+            onClick={() => onOpenFile(fileRef)}
+          >
+            {displayPath}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="tool-spine-subject mono"
+            tabIndex={-1}
+            disabled={!hasDetail}
+            onClick={() => {
+              if (hasDetail) onToggle();
+            }}
+          >
+            {displayPath}
+          </button>
+        )}
+
+        {lineRangeLabel && (
+          <span className="tool-inline-metric mono tnum">{lineRangeLabel}</span>
+        )}
+
+        <button
+          type="button"
+          className="tool-spine-tail"
+          tabIndex={-1}
+          disabled={!hasDetail}
+          onClick={() => {
+            if (hasDetail) onToggle();
+          }}
+        >
+          {tool.status === "error" && (
+            <span className="tool-exit-inline mono tnum">
+              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+            </span>
+          )}
+          {tool.status !== "running" && tool.durationMs > 0 && (
+            <span className="tool-duration mono tnum">
+              {formatToolDuration(tool.durationMs)}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {hasDetail && isExpanded && (
+        <div className="tool-spine-indent">
+          {hasCodeContent && payload ? (
+            <>
+              <div className="tool-inline-actions">
+                {payload.truncated && (
+                  <span className="tool-inline-hint">已截断预览</span>
+                )}
+                <button
+                  type="button"
+                  className={`tool-io-action-btn ${copied ? "copied" : ""}`.trim()}
+                  onClick={() => copy(payload.content)}
+                  aria-label="复制文件内容"
+                  title="复制文件内容"
+                >
+                  {copied ? <Check size={11} /> : <Copy size={11} />}
+                  <span>{copied ? "已复制" : "复制"}</span>
+                </button>
+                {onOpenFile && (
+                  <button
+                    type="button"
+                    className="tool-io-action-btn"
+                    onClick={() =>
+                      onOpenFile({
+                        rawPath: payload.path,
+                        ...(payload.startLine !== undefined
+                          ? { startLine: payload.startLine }
+                          : {}),
+                        ...(payload.endLine !== undefined
+                          ? { endLine: payload.endLine }
+                          : {}),
+                      })
+                    }
+                  >
+                    <span>在右侧打开</span>
+                    <ArrowUpRight size={11} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+              <CodeSurface
+                code={payload.content}
+                languageOrPath={payload.language || payload.path}
+                startLine={payload.startLine ?? 1}
+                showLineNumbers
+                maxCollapsedLines={40}
+                onOpenFile={
+                  onOpenFile
+                    ? (line) =>
+                        onOpenFile({
+                          rawPath: payload.path,
+                          ...(line !== undefined ? { startLine: line } : {}),
+                        })
+                    : undefined
+                }
+                testId="tool-read-code-surface"
+              />
+            </>
+          ) : (
+            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * 2. Search Semantic View
+ * ------------------------------------------------------------------------- */
+function SearchToolView({
+  tool,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+  nested = false,
+}: Omit<ToolCardCommonProps, "resolvedKind">) {
+  const payload = useMemo(() => {
+    const p = resolveEffectiveViewPayload(tool, "search");
+    return p?.kind === "search" ? p : undefined;
+  }, [tool]);
+
+  const query = payload?.query?.trim();
+  const totalFiles = payload?.totalFiles ?? payload?.groups.length ?? 0;
+  const totalMatches =
+    payload?.totalMatches ??
+    payload?.groups.reduce((acc, g) => acc + g.matches.length, 0) ??
+    0;
+  const countMetric =
+    totalMatches > 0 || totalFiles > 0
+      ? totalMatches > 0
+        ? `${totalMatches} 处 · ${Math.max(1, totalFiles)} 文件`
+        : `${totalFiles} 个文件`
+      : null;
+
+  const subjectText = query
+    ? `“${query}”`
+    : payload?.scope || tool.summary?.trim() || tool.name;
+  const hasGroups = Boolean(payload && payload.groups.length > 0);
+  const hasDetail = Boolean(
+    hasGroups ||
+      (payload && tool.status === "done") ||
+      tool.inputPreview ||
+      tool.outputPreview,
+  );
+
+  return (
+    <div
+      className={`tool-spine-item tool-intent-exploration tool-kind-search ${isExpanded ? "open" : ""} ${nested ? "is-nested" : ""}`.trim()}
+      data-testid="tool-card-exploration"
+      data-tool-kind="search"
+      data-status={tool.status}
+    >
+      <button
+        type="button"
+        className="tool-spine-row-btn"
+        data-stream-nav-item="true"
+        data-stream-disclosure={hasDetail ? "true" : undefined}
+        aria-expanded={hasDetail ? isExpanded : undefined}
+        disabled={!hasDetail}
+        onClick={() => {
+          if (hasDetail) onToggle();
+        }}
+      >
+        <span className="tool-spine-row-main">
+          {hasDetail ? (
+            <ChevronRight
+              size={12}
+              className={`tool-chevron ${isExpanded ? "open" : ""}`}
+              aria-hidden="true"
+            />
+          ) : (
+            <span className="tool-chevron-spacer" aria-hidden="true" />
+          )}
+          <ToolStatusDot status={tool.status} />
+          <KindStrokeIcon kind="search" size={12} status={tool.status} />
+          <span className="tool-verb">搜索</span>
+          <span className="tool-search-query mono">{subjectText}</span>
+          {payload?.scope && query && (
+            <span className="tool-inline-hint mono">{payload.scope}</span>
+          )}
+        </span>
+        <span className="tool-spine-row-meta mono tnum">
+          {countMetric && (
+            <span className="tool-inline-metric">{countMetric}</span>
+          )}
+          {tool.status === "error" && (
+            <span className="tool-exit-inline">
+              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+            </span>
+          )}
+          {tool.status !== "running" && tool.durationMs > 0 && (
+            <span className="tool-duration">
+              {formatToolDuration(tool.durationMs)}
+            </span>
+          )}
+        </span>
+      </button>
+
+      {hasDetail && isExpanded && (
+        <div className="tool-spine-indent">
+          {hasGroups && payload ? (
+            <div className="tool-search-groups" data-testid="tool-search-groups">
+              {payload.groups.map((group) => (
+                <div key={group.path} className="tool-search-group">
+                  <div className="tool-search-file-head">
+                    {onOpenFile ? (
+                      <button
+                        type="button"
+                        className="tool-search-file-link mono"
+                        data-testid="tool-file-link"
+                        data-file-ref={group.path}
+                        title={`打开文件 ${group.path}`}
+                        onClick={() => onOpenFile({ rawPath: group.path })}
+                      >
+                        {group.path}
+                      </button>
+                    ) : (
+                      <span className="tool-search-file-name mono">
+                        {group.path}
+                      </span>
+                    )}
+                    {group.matches.length > 0 && (
+                      <span className="tool-inline-hint mono tnum">
+                        {group.matches.length}
+                      </span>
+                    )}
+                  </div>
+                  {group.matches.length > 0 && (
+                    <div className="tool-search-matches">
+                      {group.matches.map((m, idx) => {
+                        const rowInner = (
+                          <>
+                            {m.line !== undefined && (
+                              <span className="tool-search-line-no mono tnum">
+                                L{m.line}
+                              </span>
+                            )}
+                            <span className="tool-search-match-text mono">
+                              {renderHighlightedSearchMatchText(m.text, query)}
+                            </span>
+                          </>
+                        );
+                        return onOpenFile ? (
+                          <button
+                            key={`${group.path}:${m.line ?? idx}:${idx}`}
+                            type="button"
+                            className="tool-search-match-row is-clickable"
+                            onClick={() =>
+                              onOpenFile({
+                                rawPath: group.path,
+                                ...(m.line !== undefined && m.line >= 1
+                                  ? { startLine: m.line }
+                                  : {}),
+                              })
+                            }
+                          >
+                            {rowInner}
+                          </button>
+                        ) : (
+                          <div
+                            key={`${group.path}:${m.line ?? idx}:${idx}`}
+                            className="tool-search-match-row"
+                          >
+                            {rowInner}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ))}
+              {payload.truncated && (
+                <div className="tool-inline-hint">仅展示部分匹配结果</div>
+              )}
+            </div>
+          ) : payload &&
+            payload.groups.length === 0 &&
+            tool.status === "done" &&
+            !tool.outputPreview ? (
+            <div className="tool-empty-note">未找到匹配结果</div>
+          ) : (
+            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * 9. Web / Fetch Semantic View
+ * ------------------------------------------------------------------------- */
+function WebToolView({
+  tool,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+  nested = false,
+}: Omit<ToolCardCommonProps, "resolvedKind">) {
+  const payload = useMemo(() => {
+    const p = resolveEffectiveViewPayload(tool, "fetch");
+    return p?.kind === "web" ? p : undefined;
+  }, [tool]);
+
+  const isSearchMode = payload?.mode === "search";
+  const verb = isSearchMode ? "检索" : "抓取";
+  const safeResults = useMemo(
+    () =>
+      (payload?.results ?? []).map((item) => {
+        const safeUrl = toSafeHttpUrl(item.url);
+        return {
+          ...item,
+          safeUrl,
+          displayDomain: extractDomainFromUrl(safeUrl ?? undefined, item.domain),
+        };
+      }),
+    [payload?.results],
+  );
+  const subjectText = isSearchMode
+    ? payload?.query
+      ? `“${payload.query}”`
+      : tool.summary?.trim() || tool.name
+    : payload?.url
+      ? extractDomainFromUrl(payload.url)
+      : tool.summary?.trim() || tool.name;
+  const countMetric =
+    isSearchMode && safeResults.length > 0
+      ? `${safeResults.length} 条结果`
+      : null;
+  const hasDetail = Boolean(
+    safeResults.length > 0 ||
+      payload?.markdown ||
+      tool.inputPreview ||
+      tool.outputPreview,
+  );
+
+  return (
+    <div
+      className={`tool-spine-item tool-intent-exploration tool-kind-web ${isExpanded ? "open" : ""} ${nested ? "is-nested" : ""}`.trim()}
+      data-testid="tool-card-exploration"
+      data-tool-kind="fetch"
+      data-status={tool.status}
+    >
+      <button
+        type="button"
+        className="tool-spine-row-btn"
+        data-stream-nav-item="true"
+        data-stream-disclosure={hasDetail ? "true" : undefined}
+        aria-expanded={hasDetail ? isExpanded : undefined}
+        disabled={!hasDetail}
+        onClick={() => {
+          if (hasDetail) onToggle();
+        }}
+      >
+        <span className="tool-spine-row-main">
+          {hasDetail ? (
+            <ChevronRight
+              size={12}
+              className={`tool-chevron ${isExpanded ? "open" : ""}`}
+              aria-hidden="true"
+            />
+          ) : (
+            <span className="tool-chevron-spacer" aria-hidden="true" />
+          )}
+          <ToolStatusDot status={tool.status} />
+          <KindStrokeIcon kind="fetch" size={12} status={tool.status} />
+          <span className="tool-verb">{verb}</span>
+          <span className="tool-web-subject mono" title={payload?.url}>
+            {subjectText}
+          </span>
+        </span>
+        <span className="tool-spine-row-meta mono tnum">
+          {countMetric && (
+            <span className="tool-inline-metric">{countMetric}</span>
+          )}
+          {tool.status === "error" && (
+            <span className="tool-exit-inline">
+              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+            </span>
+          )}
+          {tool.status !== "running" && tool.durationMs > 0 && (
+            <span className="tool-duration">
+              {formatToolDuration(tool.durationMs)}
+            </span>
+          )}
+        </span>
+      </button>
+
+      {hasDetail && isExpanded && (
+        <div className="tool-spine-indent">
+          {isSearchMode && safeResults.length > 0 ? (
+            <div className="tool-web-results" data-testid="tool-web-results">
+              {safeResults.map((item, idx) => (
+                <div key={`${item.url}-${idx}`} className="tool-web-result-item">
+                  {item.safeUrl ? (
+                    <a
+                      href={item.safeUrl}
+                      target="_blank"
+                      rel="noreferrer noopener"
+                      className="tool-web-result-link"
+                    >
+                      <span className="tool-web-result-title">{item.title}</span>
+                      <ExternalLink
+                        size={10}
+                        className="tool-web-result-ext"
+                        aria-hidden="true"
+                      />
+                    </a>
+                  ) : (
+                    <span className="tool-web-result-title">{item.title}</span>
+                  )}
+                  {item.displayDomain && (
+                    <span className="tool-web-result-domain mono">
+                      {item.displayDomain}
+                    </span>
+                  )}
+                  {item.snippet && (
+                    <p className="tool-web-result-snippet">{item.snippet}</p>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : payload?.markdown ? (
+            <div className="tool-web-markdown" data-testid="tool-web-markdown">
+              <MarkdownBody
+                content={payload.markdown}
+                compact
+                onOpenFile={onOpenFile}
+              />
+              {payload.truncated && (
+                <div className="tool-inline-hint">内容已截断</div>
+              )}
+            </div>
+          ) : (
+            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function SingleExplorationRow({
+  tool,
+  resolvedKind,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+  nested = false,
+}: ToolCardCommonProps) {
+  if (resolvedKind === "search" || tool.viewPayload?.kind === "search") {
+    return (
+      <SearchToolView
+        tool={tool}
+        isExpanded={isExpanded}
+        onToggle={onToggle}
+        onOpenFile={onOpenFile}
+        nested={nested}
+      />
+    );
+  }
+  if (resolvedKind === "fetch" || tool.viewPayload?.kind === "web") {
+    return (
+      <WebToolView
+        tool={tool}
+        isExpanded={isExpanded}
+        onToggle={onToggle}
+        onOpenFile={onOpenFile}
+        nested={nested}
+      />
+    );
+  }
+  return (
+    <ReadToolView
+      tool={tool}
+      isExpanded={isExpanded}
+      onToggle={onToggle}
+      onOpenFile={onOpenFile}
+      nested={nested}
+    />
+  );
+}
+
+export function ExplorationRollupRow({
+  entry,
+  isExpanded,
+  onToggle,
+  stepExpandedMap,
+  onToggleStep,
+  onOpenFile,
+}: {
+  entry: Extract<ToolTimelineGroupEntry, { kind: "exploration-rollup" }>;
+  isExpanded: boolean;
+  onToggle: () => void;
+  stepExpandedMap: Record<string, boolean>;
+  onToggleStep: (toolId: string, currentExpanded: boolean) => void;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
+  const isRunning = entry.status === "running";
+  const label = formatExplorationRollupLabel(entry.counts, isRunning);
+
+  return (
+    <div
+      className={`tool-spine-item tool-exploration-rollup ${isExpanded ? "open" : ""}`.trim()}
+      data-testid="tool-exploration-rollup"
+      data-status={entry.status}
+    >
+      <button
+        type="button"
+        className="tool-rollup-trigger"
+        data-stream-nav-item="true"
+        data-stream-disclosure="true"
+        aria-expanded={isExpanded}
+        onClick={onToggle}
+      >
+        <span className="tool-rollup-main">
+          <ChevronRight
+            size={12}
+            className={`tool-chevron ${isExpanded ? "open" : ""}`}
+            aria-hidden="true"
+          />
+          {isRunning ? (
+            <span className="tool-micro-dot is-running" aria-hidden="true" />
+          ) : (
+            <Search
+              size={12}
+              className="tool-kind-icon tone-read"
+              aria-hidden="true"
+            />
+          )}
+          <span className="tool-rollup-label">{label}</span>
+        </span>
+        <span className="tool-rollup-meta mono tnum">
+          {!isRunning && entry.totalDurationMs > 0
+            ? formatToolDuration(entry.totalDurationMs)
+            : null}
+        </span>
+      </button>
+
+      {isExpanded && (
+        <div className="tool-spine-indent tool-rollup-steps">
+          {entry.tools.map((step) => {
+            const stepKind = resolveToolEffectiveKind(step);
+            const stepExpanded =
+              stepExpandedMap[step.id] ??
+              shouldAutoExpandStreamingTool(step, stepKind);
+            return (
+              <SingleExplorationRow
+                key={step.id}
+                tool={step}
+                resolvedKind={stepKind}
+                isExpanded={stepExpanded}
+                onToggle={() => onToggleStep(step.id, stepExpanded)}
+                onOpenFile={onOpenFile}
+                nested
+              />
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * 3. Edit / Write / Patch Semantic View (Zero-Card + Live Tail-Follow + Lezer)
+ * ------------------------------------------------------------------------- */
+export function DiffToolCard({
+  tool,
+  resolvedKind,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+}: ToolCardCommonProps) {
+  const { copied, copy } = useTransientCopied();
+  const editPayload = useMemo(() => {
+    const p = resolveEffectiveViewPayload(tool, "edit");
+    return p?.kind === "edit" ? p : undefined;
+  }, [tool]);
+
+  const diffInput = useMemo(() => {
+    const unified = editPayload?.unified ?? tool.diff?.unified;
+    const before = editPayload?.before ?? tool.diff?.before;
+    const after = editPayload?.after ?? tool.diff?.after;
+    return {
+      unified,
+      before,
+      after,
+      oldStartLine: editPayload?.oldStartLine,
+      newStartLine: editPayload?.newStartLine,
+    };
+  }, [editPayload, tool.diff]);
+
+  const dualRows = useMemo(
+    () => buildDualGutterDiffRows(diffInput),
+    [diffInput],
+  );
+
+  const fileRef = resolveStructuredFileRef(tool);
+  const fallbackStat = extractDiffStatFallback(tool);
+  const added = fallbackStat.added;
+  const removed = fallbackStat.removed;
+  const hasDelta =
+    (added !== undefined && added > 0) ||
+    (removed !== undefined && removed > 0);
+  const displayPath =
+    editPayload?.path?.trim() ||
+    tool.diff?.path?.trim() ||
+    (fileRef ? formatToolFileRefPath(fileRef) : "") ||
+    fallbackStat.cleanedSummary ||
+    tool.summary?.trim() ||
+    tool.name;
+
+  const isStreamingEdit = Boolean(
+    tool.streaming ||
+      (tool.status === "running" &&
+        (diffInput.after !== undefined || diffInput.unified !== undefined)),
+  );
+  const isPureWriteStream = Boolean(
+    isStreamingEdit &&
+      diffInput.after !== undefined &&
+      !diffInput.before &&
+      !diffInput.unified,
+  );
+  const hasBeforeOrUnified = Boolean(diffInput.before || diffInput.unified);
+  const verb = diffVerb(tool, isStreamingEdit, hasBeforeOrUnified);
+  const hasDetail = Boolean(
+    dualRows.length > 0 ||
+      isPureWriteStream ||
+      tool.inputPreview ||
+      tool.outputPreview,
+  );
+
+  const copyPayload =
+    diffInput.unified ||
+    diffInput.after ||
+    (dualRows.length > 0
+      ? dualRows.map((r) => r.text).join("\n")
+      : tool.outputPreview || tool.inputPreview || "");
+
+  const streamContentKey = `${diffInput.after?.length ?? 0}:${diffInput.unified?.length ?? 0}:${dualRows.length}`;
+
+  return (
+    <div
+      className={`tool-spine-item tool-intent-diff ${isExpanded ? "open" : ""} ${isStreamingEdit ? "is-streaming" : ""}`.trim()}
+      data-testid="tool-card-diff"
+      data-tool-kind={resolvedKind}
+      data-status={tool.status}
+    >
+      <div className={`tool-spine-head ${hasDetail ? "is-interactive" : ""}`}>
+        <button
+          type="button"
+          className="tool-spine-lead"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? isExpanded : undefined}
+          disabled={!hasDetail}
+          onClick={() => {
+            if (hasDetail) onToggle();
+          }}
+        >
+          {hasDetail ? (
+            <ChevronRight
+              size={12}
+              className={`tool-chevron ${isExpanded ? "open" : ""}`}
+              aria-hidden="true"
+            />
+          ) : (
+            <span className="tool-chevron-spacer" aria-hidden="true" />
+          )}
+          <ToolStatusDot status={tool.status} />
+          <KindStrokeIcon kind={resolvedKind} size={12} status={tool.status} />
+          <span className="tool-verb">{verb}</span>
+        </button>
+
+        {fileRef && onOpenFile ? (
+          <button
+            type="button"
+            className="tool-inline-file-link mono"
+            data-testid="tool-file-link"
+            data-file-ref={fileRef.rawPath}
+            title={formatToolFileRefTitle(fileRef)}
+            aria-label={formatToolFileRefTitle(fileRef)}
+            onClick={() => onOpenFile(fileRef)}
+          >
+            {displayPath}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="tool-spine-subject mono"
+            tabIndex={-1}
+            disabled={!hasDetail}
+            onClick={() => {
+              if (hasDetail) onToggle();
+            }}
+          >
+            {displayPath}
+          </button>
+        )}
+
+        <button
+          type="button"
+          className="tool-spine-tail"
+          tabIndex={-1}
+          disabled={!hasDetail}
+          onClick={() => {
+            if (hasDetail) onToggle();
+          }}
+        >
+          {hasDelta && (
+            <span className="tool-diff-delta mono tnum">
+              {added !== undefined && added > 0 && (
+                <span className="tool-diff-add">+{added}</span>
+              )}
+              {removed !== undefined && removed > 0 && (
+                <span className="tool-diff-del">-{removed}</span>
+              )}
+            </span>
+          )}
+          {tool.status === "error" && (
+            <span className="tool-exit-inline mono tnum">
+              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+            </span>
+          )}
+          {tool.status === "running" ? (
+            <LiveElapsedTimer initialMs={tool.durationMs} />
+          ) : (
+            tool.durationMs > 0 && (
+              <span className="tool-duration mono tnum">
+                {formatToolDuration(tool.durationMs)}
+              </span>
+            )
+          )}
+        </button>
+      </div>
+
+      {hasDetail && isExpanded && (
+        <div className="tool-spine-indent tool-diff-surface">
+          <div className="tool-inline-actions">
+            {editPayload?.truncated && (
+              <span className="tool-inline-hint">差异内容已截断</span>
+            )}
+            {copyPayload && (
+              <button
+                type="button"
+                className={`tool-io-action-btn ${copied ? "copied" : ""}`.trim()}
+                onClick={() => copy(copyPayload)}
+                aria-label="复制变更内容"
+                title="复制变更内容"
+              >
+                {copied ? <Check size={11} /> : <Copy size={11} />}
+                <span>{copied ? "已复制" : "复制"}</span>
+              </button>
+            )}
+            {fileRef && onOpenFile && (
+              <button
+                type="button"
+                className="tool-io-action-btn"
+                onClick={() => onOpenFile(fileRef)}
+              >
+                <span>查看文件</span>
+                <ArrowUpRight size={11} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+
+          {isPureWriteStream ? (
+            <LiveStreamingViewport active={true} contentKey={streamContentKey}>
+              <CodeSurface
+                code={diffInput.after ?? ""}
+                languageOrPath={displayPath}
+                startLine={diffInput.newStartLine ?? 1}
+                showLineNumbers
+                streaming
+                onOpenFile={
+                  fileRef && onOpenFile
+                    ? (line) =>
+                        onOpenFile({
+                          rawPath: fileRef.rawPath,
+                          ...(line !== undefined ? { startLine: line } : {}),
+                        })
+                    : undefined
+                }
+                testId="tool-edit-streaming-code"
+              />
+            </LiveStreamingViewport>
+          ) : dualRows.length > 0 ? (
+            isStreamingEdit ? (
+              <LiveStreamingViewport active={true} contentKey={streamContentKey}>
+                <HighlightedDiffView
+                  rows={dualRows}
+                  languageOrPath={displayPath}
+                  streaming
+                />
+              </LiveStreamingViewport>
+            ) : (
+              <HighlightedDiffView
+                rows={dualRows}
+                languageOrPath={displayPath}
+              />
+            )
+          ) : (
+            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * 4. Delete / Move Semantic View
+ * ------------------------------------------------------------------------- */
+export function DeleteMoveToolCard({
+  tool,
+  resolvedKind,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+}: ToolCardCommonProps) {
+  const payload = useMemo(() => {
+    const p = resolveEffectiveViewPayload(tool, resolvedKind);
+    return p?.kind === "delete_move" ? p : undefined;
+  }, [tool, resolvedKind]);
+
+  const operation: "delete" | "move" =
+    payload?.operation ?? (resolvedKind === "move" ? "move" : "delete");
+  const verb = operation === "move" ? "移动" : "删除";
+  const entries = payload?.entries ?? [];
+  const firstEntry = entries[0];
+  const primarySubject = firstEntry
+    ? operation === "move" && firstEntry.targetPath
+      ? `${firstEntry.path} → ${firstEntry.targetPath}`
+      : firstEntry.path
+    : tool.summary?.trim() || tool.name;
+  const extraCount = entries.length > 1 ? entries.length - 1 : 0;
+  const hasDetail = Boolean(
+    entries.length > 0 || tool.inputPreview || tool.outputPreview,
+  );
+
+  return (
+    <div
+      className={`tool-spine-item tool-intent-delete-move ${isExpanded ? "open" : ""}`.trim()}
+      data-testid="tool-card-delete-move"
+      data-tool-kind={operation}
+      data-status={tool.status}
+    >
+      <button
+        type="button"
+        className="tool-spine-row-btn"
+        data-stream-nav-item="true"
+        data-stream-disclosure={hasDetail ? "true" : undefined}
+        aria-expanded={hasDetail ? isExpanded : undefined}
+        disabled={!hasDetail}
+        onClick={() => {
+          if (hasDetail) onToggle();
+        }}
+      >
+        <span className="tool-spine-row-main">
+          {hasDetail ? (
+            <ChevronRight
+              size={12}
+              className={`tool-chevron ${isExpanded ? "open" : ""}`}
+              aria-hidden="true"
+            />
+          ) : (
+            <span className="tool-chevron-spacer" aria-hidden="true" />
+          )}
+          <ToolStatusDot status={tool.status} />
+          <KindStrokeIcon kind={operation} size={12} status={tool.status} />
+          <span className="tool-verb">{verb}</span>
+          <span className="tool-delete-move-subject mono">{primarySubject}</span>
+          {extraCount > 0 && (
+            <span className="tool-inline-hint tnum">等 {entries.length} 项</span>
+          )}
+        </span>
+        <span className="tool-spine-row-meta mono tnum">
+          {tool.status === "error" && (
+            <span className="tool-exit-inline">
+              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+            </span>
+          )}
+          {tool.status !== "running" && tool.durationMs > 0 && (
+            <span className="tool-duration">
+              {formatToolDuration(tool.durationMs)}
+            </span>
+          )}
+        </span>
+      </button>
+
+      {hasDetail && isExpanded && (
+        <div className="tool-spine-indent">
+          {entries.length > 0 ? (
+            <div
+              className="tool-delete-move-list mono"
+              data-testid="tool-delete-move-list"
+            >
+              {entries.map((entry, idx) => (
+                <div key={`${entry.path}-${idx}`} className="tool-delete-move-row">
+                  <span
+                    className={`tool-delete-move-path ${operation === "delete" ? "is-deleted" : ""}`.trim()}
+                  >
+                    {entry.path}
+                  </span>
+                  {operation === "move" && entry.targetPath && (
+                    <>
+                      <span className="tool-delete-move-arrow" aria-hidden="true">
+                        →
+                      </span>
+                      {onOpenFile ? (
+                        <button
+                          type="button"
+                          className="tool-inline-file-link mono"
+                          data-testid="tool-file-link"
+                          data-file-ref={entry.targetPath}
+                          onClick={() =>
+                            onOpenFile({ rawPath: entry.targetPath! })
+                          }
+                        >
+                          {entry.targetPath}
+                        </button>
+                      ) : (
+                        <span className="tool-delete-move-path">
+                          {entry.targetPath}
+                        </span>
+                      )}
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * 5. Execute Semantic View (Zero-Card + ANSI SGR + Live Tail-Follow)
+ * ------------------------------------------------------------------------- */
+export function TerminalToolCard({
+  tool,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+}: Omit<ToolCardCommonProps, "resolvedKind">) {
+  const copyCmd = useTransientCopied();
+  const copyOut = useTransientCopied();
+  const [expandedAllOutput, setExpandedAllOutput] = useState(false);
+
+  const payload = useMemo(() => {
+    const p = resolveEffectiveViewPayload(tool, "execute");
+    return p?.kind === "execute" ? p : undefined;
+  }, [tool]);
+
+  const commandText = extractTerminalCommand(tool);
+  const isStreamingExec = Boolean(tool.streaming || tool.status === "running");
+
+  const hasSplitStreams = Boolean(
+    payload &&
+      payload.stdout !== undefined &&
+      payload.stdout.length > 0 &&
+      payload.stderr !== undefined &&
+      payload.stderr.length > 0,
+  );
+  const hasOnlyStderr = Boolean(
+    payload &&
+      (!payload.stdout || payload.stdout.length === 0) &&
+      payload.stderr !== undefined &&
+      payload.stderr.length > 0,
+  );
+
+  const primaryRawOutput = hasSplitStreams
+    ? (payload?.stdout ?? "")
+    : hasOnlyStderr
+      ? ""
+      : (payload?.stdout ??
+        payload?.combined ??
+        tool.outputTail ??
+        tool.outputPreview ??
+        "");
+  const stderrRawOutput =
+    hasSplitStreams || hasOnlyStderr ? (payload?.stderr ?? "") : "";
+
+  const stdoutLines = useMemo(
+    () => (primaryRawOutput ? parseAnsiText(primaryRawOutput) : []),
+    [primaryRawOutput],
+  );
+  const stderrLines = useMemo(
+    () => (stderrRawOutput ? parseAnsiText(stderrRawOutput) : []),
+    [stderrRawOutput],
+  );
+
+  const totalLineCount = stdoutLines.length + stderrLines.length;
+  const shouldCollapseSettled =
+    !isStreamingExec &&
+    !expandedAllOutput &&
+    totalLineCount > TERMINAL_SETTLED_COLLAPSE_LINES;
+
+  const visibleStdoutLines = shouldCollapseSettled
+    ? stdoutLines.slice(0, TERMINAL_SETTLED_COLLAPSE_LINES)
+    : stdoutLines;
+  const remainingBudget = shouldCollapseSettled
+    ? Math.max(0, TERMINAL_SETTLED_COLLAPSE_LINES - visibleStdoutLines.length)
+    : stderrLines.length;
+  const visibleStderrLines = shouldCollapseSettled
+    ? stderrLines.slice(0, remainingBudget)
+    : stderrLines;
+  const hiddenLineCount = shouldCollapseSettled
+    ? totalLineCount - visibleStdoutLines.length - visibleStderrLines.length
+    : 0;
+
+  const rawCombinedForCopy = useMemo(() => {
+    if (hasSplitStreams) {
+      return stripAnsiText(`${primaryRawOutput}\n${stderrRawOutput}`);
+    }
+    if (hasOnlyStderr) {
+      return stripAnsiText(stderrRawOutput);
+    }
+    return primaryRawOutput ? stripAnsiText(primaryRawOutput) : "";
+  }, [hasSplitStreams, hasOnlyStderr, primaryRawOutput, stderrRawOutput]);
+
+  const effectiveExitCode = tool.exitCode ?? payload?.exitCode;
+  const nonZeroExit =
+    effectiveExitCode !== undefined && effectiveExitCode !== 0
+      ? `exit ${effectiveExitCode}`
+      : tool.status === "error"
+        ? "ERR"
+        : null;
+  const hasOutput = stdoutLines.length > 0 || stderrLines.length > 0;
+  const hasDetail = Boolean(
+    hasOutput || tool.outputPreview || tool.inputPreview || tool.command || payload,
+  );
+  const streamContentKey = `${primaryRawOutput.length}:${stderrRawOutput.length}:${totalLineCount}`;
+
+  return (
+    <div
+      className={`tool-spine-item tool-intent-terminal ${isExpanded ? "open" : ""} ${isStreamingExec ? "is-streaming" : ""}`.trim()}
+      data-testid="tool-card-terminal"
+      data-tool-kind="execute"
+      data-status={tool.status}
+    >
+      <button
+        type="button"
+        className="tool-spine-row-btn"
+        data-stream-nav-item="true"
+        data-stream-disclosure={hasDetail ? "true" : undefined}
+        aria-expanded={hasDetail ? isExpanded : undefined}
+        disabled={!hasDetail}
+        onClick={() => {
+          if (hasDetail) onToggle();
+        }}
+      >
+        <span className="tool-spine-row-main">
+          {hasDetail ? (
+            <ChevronRight
+              size={12}
+              className={`tool-chevron ${isExpanded ? "open" : ""}`}
+              aria-hidden="true"
+            />
+          ) : (
+            <span className="tool-chevron-spacer" aria-hidden="true" />
+          )}
+          <ToolStatusDot status={tool.status} />
+          <KindStrokeIcon kind="execute" size={12} status={tool.status} />
+          <span className="tool-terminal-cmd mono">
+            <span className="tool-terminal-prompt">$</span> {commandText}
+          </span>
+        </span>
+        <span className="tool-spine-row-meta mono tnum">
+          {nonZeroExit ? (
+            <span className="tool-exit-inline">{nonZeroExit}</span>
+          ) : tool.status === "done" ? (
+            <Check
+              size={11}
+              className="tool-status-done-icon"
+              aria-hidden="true"
+            />
+          ) : null}
+          {tool.status === "running" ? (
+            <LiveElapsedTimer initialMs={tool.durationMs} />
+          ) : (
+            tool.durationMs > 0 && (
+              <span className="tool-duration">
+                {formatToolDuration(tool.durationMs)}
+              </span>
+            )
+          )}
+        </span>
+      </button>
+
+      {hasDetail && isExpanded && (
+        <div className="tool-spine-indent tool-terminal-surface">
+          <div className="tool-inline-actions">
+            {payload?.cwd && (
+              <span className="tool-inline-hint mono" title={payload.cwd}>
+                {payload.cwd}
+              </span>
+            )}
+            {payload?.truncated && (
+              <span className="tool-inline-hint">已保留尾部输出</span>
+            )}
+            <button
+              type="button"
+              className={`tool-io-action-btn ${copyCmd.copied ? "copied" : ""}`.trim()}
+              onClick={() => copyCmd.copy(commandText)}
+              aria-label="复制命令"
+              title="复制命令"
+            >
+              {copyCmd.copied ? <Check size={11} /> : <Copy size={11} />}
+              <span>{copyCmd.copied ? "已复制命令" : "复制命令"}</span>
+            </button>
+            {rawCombinedForCopy && (
+              <button
+                type="button"
+                className={`tool-io-action-btn ${copyOut.copied ? "copied" : ""}`.trim()}
+                onClick={() => copyOut.copy(rawCombinedForCopy)}
+                aria-label="复制输出"
+                title="复制输出"
+              >
+                {copyOut.copied ? <Check size={11} /> : <Copy size={11} />}
+                <span>{copyOut.copied ? "已复制输出" : "复制输出"}</span>
+              </button>
+            )}
+          </div>
+
+          {hasOutput ? (
+            <>
+              <LiveStreamingViewport
+                active={isStreamingExec}
+                contentKey={streamContentKey}
+                className="tool-terminal-viewport"
+              >
+                {visibleStdoutLines.length > 0 && (
+                  <AnsiLinesBlock
+                    lines={visibleStdoutLines}
+                    onOpenFile={onOpenFile}
+                  />
+                )}
+                {visibleStderrLines.length > 0 && (
+                  <AnsiLinesBlock
+                    lines={visibleStderrLines}
+                    isStderr
+                    onOpenFile={onOpenFile}
+                  />
+                )}
+              </LiveStreamingViewport>
+              {!isStreamingExec &&
+                totalLineCount > TERMINAL_SETTLED_COLLAPSE_LINES && (
+                  <button
+                    type="button"
+                    className="metis-code-surface-toggle"
+                    data-testid="tool-terminal-collapse-toggle"
+                    onClick={() => setExpandedAllOutput((v) => !v)}
+                    aria-expanded={expandedAllOutput}
+                  >
+                    {expandedAllOutput
+                      ? "收起多余行"
+                      : `展开其余 ${hiddenLineCount} 行`}
+                  </button>
+                )}
+            </>
+          ) : (
+            <div className="tool-terminal-empty mono">
+              {tool.status === "running" ? "正在执行命令…" : "（无输出）"}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * 6. Subagent Borderless Delegation Row + Expandable Child Steps
+ * ------------------------------------------------------------------------- */
+function SubagentStepItem({
+  step,
+  nestedTool,
+  onOpenFile,
+}: {
+  step: SubagentStepPreview;
+  nestedTool?: ToolCallItem;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const nestedPayload = useMemo(() => {
+    if (!nestedTool) return undefined;
+    return resolveEffectiveViewPayload(
+      nestedTool,
+      resolveToolEffectiveKind(nestedTool),
+    );
+  }, [nestedTool]);
+  const nestedExecLines = useMemo(() => {
+    if (nestedPayload?.kind !== "execute") return [];
+    const raw =
+      nestedPayload.combined ??
+      nestedPayload.stdout ??
+      nestedPayload.stderr ??
+      nestedTool?.outputTail ??
+      nestedTool?.outputPreview ??
+      "";
+    return raw ? parseAnsiText(raw) : [];
+  }, [nestedPayload, nestedTool?.outputPreview, nestedTool?.outputTail]);
+  const nestedDiffRows = useMemo(() => {
+    if (nestedPayload?.kind !== "edit") return [];
+    return buildDualGutterDiffRows(nestedPayload);
+  }, [nestedPayload]);
+
+  const canExpand = Boolean(
+    nestedTool &&
+      (nestedTool.viewPayload ||
+        nestedTool.diff ||
+        nestedTool.inputPreview ||
+        nestedTool.outputPreview ||
+        nestedTool.outputTail),
+  );
+
+  const rowContent = (
+    <>
+      {canExpand ? (
+        <ChevronRight
+          size={11}
+          className={`tool-chevron ${open ? "open" : ""}`}
+          aria-hidden="true"
+        />
+      ) : null}
+      {step.status === "running" ? (
+        <span className="tool-micro-dot is-running" aria-hidden="true" />
+      ) : step.status === "error" ? (
+        <AlertCircle
+          size={11}
+          className="tool-status-danger-icon"
+          aria-hidden="true"
+        />
+      ) : (
+        <span className="tool-micro-dot is-done" aria-hidden="true" />
+      )}
+      <KindStrokeIcon kind={step.toolKind} size={11} status={step.status} />
+      <span className="tool-subagent-step-name mono">{step.name}</span>
+      {step.summary && step.summary !== step.name && (
+        <span className="tool-subagent-step-summary">{step.summary}</span>
+      )}
+      {step.durationMs !== undefined &&
+        step.durationMs > 0 &&
+        step.status !== "running" && (
+          <span className="tool-duration mono tnum">
+            {formatToolDuration(step.durationMs)}
+          </span>
+        )}
+    </>
+  );
+
+  return (
+    <div className="tool-subagent-step-wrap" data-status={step.status}>
+      {canExpand ? (
+        <button
+          type="button"
+          className="tool-subagent-step-row tool-subagent-step-btn"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          {rowContent}
+        </button>
+      ) : (
+        <div className="tool-subagent-step-row">{rowContent}</div>
+      )}
+      {canExpand && open && nestedTool && (
+        <div className="tool-spine-indent tool-subagent-step-detail">
+          {nestedPayload?.kind === "read" && nestedPayload.content ? (
+            <CodeSurface
+              code={nestedPayload.content}
+              languageOrPath={nestedPayload.language || nestedPayload.path}
+              startLine={nestedPayload.startLine ?? 1}
+              showLineNumbers
+              maxCollapsedLines={16}
+              onOpenFile={
+                onOpenFile
+                  ? (line) =>
+                      onOpenFile({
+                        rawPath: nestedPayload.path,
+                        ...(line !== undefined ? { startLine: line } : {}),
+                      })
+                  : undefined
+              }
+            />
+          ) : nestedPayload?.kind === "edit" && nestedDiffRows.length > 0 ? (
+            <HighlightedDiffView
+              rows={nestedDiffRows}
+              languageOrPath={nestedPayload.path}
+            />
+          ) : nestedPayload?.kind === "execute" && nestedExecLines.length > 0 ? (
+            <AnsiLinesBlock
+              lines={nestedExecLines}
+              onOpenFile={onOpenFile}
+            />
+          ) : (
+            <StructuredFallbackIo tool={nestedTool} onOpenFile={onOpenFile} />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function SubagentDelegationBlock({
+  tool,
+  matchedSubagent,
+  isExpanded,
+  onToggle,
+  onOpenSubagentSession,
+  onOpenFile,
+}: {
+  tool: ToolCallItem;
+  matchedSubagent: MatchedSubagentTarget | null;
+  isExpanded: boolean;
+  onToggle: () => void;
+  onOpenSubagentSession?: (childSessionId: string) => void;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
+  const pres = extractSubagentPresentation(tool, matchedSubagent);
+  const progressSubtitle = formatSubagentProgressSubtitle(
+    tool,
+    pres.effectiveStatus,
+  );
+  const nestedById = useMemo(() => {
+    const map = new Map<string, ToolCallItem>();
+    for (const item of tool.nestedToolCalls ?? []) {
+      map.set(item.id, item);
+    }
+    return map;
+  }, [tool.nestedToolCalls]);
+
+  const peekSteps: readonly SubagentStepPreview[] = useMemo(() => {
+    if (tool.subagentProgress?.recentSteps.length) {
+      return tool.subagentProgress.recentSteps;
+    }
+    if (tool.nestedToolCalls?.length) {
+      return tool.nestedToolCalls.map((item) => ({
+        id: item.id,
+        name: item.name,
+        toolKind: resolveToolEffectiveKind(item),
+        summary: item.summary,
+        status: item.status,
+        durationMs: item.durationMs,
+      }));
+    }
+    return [];
+  }, [tool.subagentProgress?.recentSteps, tool.nestedToolCalls]);
+
+  const totalSteps =
+    tool.subagentProgress?.totalSteps ?? tool.nestedToolCalls?.length ?? 0;
+  const compactMetrics = [
+    totalSteps > 0 ? `${totalSteps} 步` : null,
+    tool.durationMs > 0 ? formatToolDuration(tool.durationMs) : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const outcomeExcerpt = useMemo(() => {
+    if (pres.effectiveStatus === "running" || !tool.outputPreview?.trim()) {
+      return null;
+    }
+    const trimmed = tool.outputPreview.trim();
+    return trimmed.length > 600 ? `${trimmed.slice(0, 599)}…` : trimmed;
+  }, [pres.effectiveStatus, tool.outputPreview]);
+
+  const hasDetail = Boolean(
+    peekSteps.length > 0 ||
+      pres.fullPrompt ||
+      outcomeExcerpt ||
+      tool.inputPreview ||
+      tool.outputPreview,
+  );
+
+  return (
+    <div
+      className={`tool-subagent-block ${isExpanded ? "open" : ""}`.trim()}
+      data-testid="tool-card-subagent"
+      data-tool-kind="subagent"
+      data-status={pres.effectiveStatus}
+    >
+      <div className="tool-subagent-head">
+        <button
+          type="button"
+          className="tool-subagent-trigger"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? isExpanded : undefined}
+          disabled={!hasDetail}
+          onClick={() => {
+            if (hasDetail) onToggle();
+          }}
+        >
+          <span className="tool-subagent-topline">
+            {hasDetail ? (
+              <ChevronRight
+                size={12}
+                className={`tool-chevron ${isExpanded ? "open" : ""}`}
+                aria-hidden="true"
+              />
+            ) : (
+              <span className="tool-chevron-spacer" aria-hidden="true" />
+            )}
+            <KindStrokeIcon
+              kind="subagent"
+              size={12}
+              status={pres.effectiveStatus}
+            />
+            {pres.effectiveStatus === "running" ? (
+              <span className="tool-micro-dot is-running" aria-hidden="true" />
+            ) : pres.effectiveStatus === "error" ? (
+              <AlertCircle
+                size={12}
+                className="tool-status-danger-icon"
+                aria-hidden="true"
+              />
+            ) : (
+              <span className="tool-micro-dot is-done" aria-hidden="true" />
+            )}
+            <span className="tool-subagent-title">{pres.title}</span>
+            {pres.goal && (
+              <span className="tool-subagent-goal">{pres.goal}</span>
+            )}
+          </span>
+          <span className="tool-subagent-subtitle tnum">
+            {progressSubtitle}
+          </span>
+        </button>
+
+        <span className="tool-subagent-right">
+          {compactMetrics && (
+            <span className="tool-duration mono tnum">{compactMetrics}</span>
+          )}
+          {pres.targetSessionId && onOpenSubagentSession && (
+            <button
+              type="button"
+              className="tool-subagent-link-btn"
+              data-testid="tool-subagent-drilldown"
+              title={`进入子会话「${pres.title}」`}
+              aria-label={`进入子会话「${pres.title}」`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenSubagentSession(pres.targetSessionId!);
+              }}
+            >
+              <span>进入</span>
+              <ArrowUpRight size={12} aria-hidden="true" />
+            </button>
+          )}
+        </span>
+      </div>
+
+      {hasDetail && isExpanded && (
+        <div
+          className="tool-spine-indent tool-subagent-peek"
+          data-testid="tool-subagent-peek"
+        >
+          {pres.fullPrompt && (
+            <div className="tool-subagent-prompt">
+              <span className="tool-io-label">委派任务</span>
+              <div className="tool-subagent-prompt-text">
+                {pres.fullPrompt.length > 320
+                  ? `${pres.fullPrompt.slice(0, 319)}…`
+                  : pres.fullPrompt}
+              </div>
+            </div>
+          )}
+
+          {peekSteps.length > 0 && (
+            <div className="tool-subagent-steps">
+              {peekSteps.map((step) => (
+                <SubagentStepItem
+                  key={step.id}
+                  step={step}
+                  nestedTool={nestedById.get(step.id)}
+                  onOpenFile={onOpenFile}
+                />
+              ))}
+            </div>
+          )}
+
+          {outcomeExcerpt && (
+            <div className="tool-subagent-outcome">
+              <SmartResultViewer
+                label="结果摘要"
+                text={outcomeExcerpt}
+                onOpenFile={onOpenFile}
+              />
+            </div>
+          )}
+
+          {peekSteps.length === 0 && !pres.fullPrompt && !outcomeExcerpt && (
+            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * 7. Todo / Plan Semantic View
+ * ------------------------------------------------------------------------- */
+export function TodoToolCard({
+  tool,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+}: Omit<ToolCardCommonProps, "resolvedKind">) {
+  const payload = useMemo(() => {
+    const p = resolveEffectiveViewPayload(tool, "todo");
+    return p?.kind === "todo" ? p : undefined;
+  }, [tool]);
+
+  const items = payload?.items ?? [];
+  const completedCount = items.filter((it) => it.status === "completed").length;
+  const totalCount = items.length;
+  const progressLabel =
+    totalCount > 0
+      ? `${completedCount}/${totalCount} 已完成`
+      : tool.summary?.trim() || "空清单";
+  const hasDetail = Boolean(
+    totalCount > 0 || tool.inputPreview || tool.outputPreview,
+  );
+
+  return (
+    <div
+      className={`tool-spine-item tool-intent-todo ${isExpanded ? "open" : ""}`.trim()}
+      data-testid="tool-card-todo"
+      data-tool-kind="todo"
+      data-status={tool.status}
+    >
+      <button
+        type="button"
+        className="tool-spine-row-btn"
+        data-stream-nav-item="true"
+        data-stream-disclosure={hasDetail ? "true" : undefined}
+        aria-expanded={hasDetail ? isExpanded : undefined}
+        disabled={!hasDetail}
+        onClick={() => {
+          if (hasDetail) onToggle();
+        }}
+      >
+        <span className="tool-spine-row-main">
+          {hasDetail ? (
+            <ChevronRight
+              size={12}
+              className={`tool-chevron ${isExpanded ? "open" : ""}`}
+              aria-hidden="true"
+            />
+          ) : (
+            <span className="tool-chevron-spacer" aria-hidden="true" />
+          )}
+          <ToolStatusDot status={tool.status} />
+          <KindStrokeIcon kind="todo" size={12} status={tool.status} />
+          <span className="tool-verb">更新计划</span>
+          <span className="tool-inline-metric mono tnum">{progressLabel}</span>
+        </span>
+        <span className="tool-spine-row-meta mono tnum">
+          {tool.status === "error" && (
+            <span className="tool-exit-inline">
+              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+            </span>
+          )}
+          {tool.status !== "running" && tool.durationMs > 0 && (
+            <span className="tool-duration">
+              {formatToolDuration(tool.durationMs)}
+            </span>
+          )}
+        </span>
+      </button>
+
+      {hasDetail && isExpanded && (
+        <div className="tool-spine-indent">
+          {items.length > 0 ? (
+            <ul className="tool-todo-list" data-testid="tool-todo-list">
+              {items.map((item, idx) => {
+                const glyph =
+                  item.status === "completed"
+                    ? "✓"
+                    : item.status === "in_progress"
+                      ? "◉"
+                      : item.status === "cancelled"
+                        ? "×"
+                        : "○";
+                return (
+                  <li
+                    key={item.id ?? idx}
+                    className={`tool-todo-item is-${item.status}`}
+                  >
+                    <span
+                      className={`tool-todo-glyph is-${item.status}`}
+                      aria-hidden="true"
+                    >
+                      {glyph}
+                    </span>
+                    <span className="tool-todo-text">{item.content}</span>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * 8. AskUser Semantic View
+ * ------------------------------------------------------------------------- */
+export function AskUserToolCard({
+  tool,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+}: Omit<ToolCardCommonProps, "resolvedKind">) {
+  const payload = useMemo(() => {
+    const p = resolveEffectiveViewPayload(tool, "ask_user");
+    return p?.kind === "ask_user" ? p : undefined;
+  }, [tool]);
+
+  const questions = payload?.questions ?? [];
+  const firstQuestion = questions[0]?.question ?? tool.summary?.trim() ?? "";
+  const answered =
+    questions.some((q) => Boolean(q.answer?.trim())) ||
+    tool.status === "done";
+  const statusLabel = answered ? "已回复" : "待回复";
+  const hasDetail = Boolean(
+    questions.length > 0 || tool.inputPreview || tool.outputPreview,
+  );
+
+  return (
+    <div
+      className={`tool-spine-item tool-intent-ask-user ${isExpanded ? "open" : ""}`.trim()}
+      data-testid="tool-card-ask-user"
+      data-tool-kind="ask_user"
+      data-status={tool.status}
+    >
+      <button
+        type="button"
+        className="tool-spine-row-btn"
+        data-stream-nav-item="true"
+        data-stream-disclosure={hasDetail ? "true" : undefined}
+        aria-expanded={hasDetail ? isExpanded : undefined}
+        disabled={!hasDetail}
+        onClick={() => {
+          if (hasDetail) onToggle();
+        }}
+      >
+        <span className="tool-spine-row-main">
+          {hasDetail ? (
+            <ChevronRight
+              size={12}
+              className={`tool-chevron ${isExpanded ? "open" : ""}`}
+              aria-hidden="true"
+            />
+          ) : (
+            <span className="tool-chevron-spacer" aria-hidden="true" />
+          )}
+          <ToolStatusDot status={tool.status} />
+          <KindStrokeIcon kind="ask_user" size={12} status={tool.status} />
+          <span className="tool-verb">询问用户</span>
+          {firstQuestion && (
+            <span className="tool-row-summary">{firstQuestion}</span>
+          )}
+        </span>
+        <span className="tool-spine-row-meta mono tnum">
+          <span className={`tool-qa-status ${answered ? "is-answered" : "is-pending"}`}>
+            {statusLabel}
+          </span>
+          {tool.status !== "running" && tool.durationMs > 0 && (
+            <span className="tool-duration">
+              {formatToolDuration(tool.durationMs)}
+            </span>
+          )}
+        </span>
+      </button>
+
+      {hasDetail && isExpanded && (
+        <div className="tool-spine-indent">
+          {questions.length > 0 ? (
+            <div className="tool-qa-list" data-testid="tool-ask-user-qa">
+              {questions.map((q, idx) => (
+                <div key={idx} className="tool-qa-item">
+                  <div className="tool-qa-question">
+                    <span className="tool-qa-tag">问题</span>
+                    <span className="tool-qa-text">{q.question}</span>
+                  </div>
+                  {q.options && q.options.length > 0 && !q.answer && (
+                    <div className="tool-qa-options">
+                      选项：{q.options.join(" · ")}
+                    </div>
+                  )}
+                  {q.answer ? (
+                    <div className="tool-qa-answer">
+                      <span className="tool-qa-tag is-answer">回复</span>
+                      <span className="tool-qa-answer-text">{q.answer}</span>
+                    </div>
+                  ) : (
+                    <div className="tool-qa-pending">等待用户回复…</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * 10. Skill Semantic View (Metadata Only — NEVER dumps raw 500-line SKILL.md)
+ * ------------------------------------------------------------------------- */
+export function SkillToolCard({
+  tool,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+}: Omit<ToolCardCommonProps, "resolvedKind">) {
+  const payload = useMemo(() => {
+    const p = resolveEffectiveViewPayload(tool, "skill");
+    return p?.kind === "skill" ? p : undefined;
+  }, [tool]);
+
+  const skillName = payload?.name || tool.summary?.trim() || tool.name;
+  const skillPath = payload?.path || tool.locations?.[0]?.path;
+  const skillDesc = payload?.description;
+  const hasDetail = Boolean(skillName || skillPath || skillDesc);
+
+  return (
+    <div
+      className={`tool-spine-item tool-intent-skill ${isExpanded ? "open" : ""}`.trim()}
+      data-testid="tool-card-skill"
+      data-tool-kind="skill"
+      data-status={tool.status}
+    >
+      <button
+        type="button"
+        className="tool-spine-row-btn"
+        data-stream-nav-item="true"
+        data-stream-disclosure={hasDetail ? "true" : undefined}
+        aria-expanded={hasDetail ? isExpanded : undefined}
+        disabled={!hasDetail}
+        onClick={() => {
+          if (hasDetail) onToggle();
+        }}
+      >
+        <span className="tool-spine-row-main">
+          {hasDetail ? (
+            <ChevronRight
+              size={12}
+              className={`tool-chevron ${isExpanded ? "open" : ""}`}
+              aria-hidden="true"
+            />
+          ) : (
+            <span className="tool-chevron-spacer" aria-hidden="true" />
+          )}
+          <ToolStatusDot status={tool.status} />
+          <KindStrokeIcon kind="skill" size={12} status={tool.status} />
+          <span className="tool-verb">加载技能</span>
+          <span className="tool-skill-name mono">{skillName}</span>
+        </span>
+        <span className="tool-spine-row-meta mono tnum">
+          {tool.status === "error" && (
+            <span className="tool-exit-inline">
+              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+            </span>
+          )}
+          {tool.status !== "running" && tool.durationMs > 0 && (
+            <span className="tool-duration">
+              {formatToolDuration(tool.durationMs)}
+            </span>
+          )}
+        </span>
+      </button>
+
+      {hasDetail && isExpanded && (
+        <div className="tool-spine-indent">
+          <div className="tool-skill-meta" data-testid="tool-skill-meta">
+            <div className="tool-skill-row">
+              <span className="tool-skill-key">技能名</span>
+              <span className="tool-skill-val mono">{skillName}</span>
+            </div>
+            {skillDesc && (
+              <div className="tool-skill-row">
+                <span className="tool-skill-key">说明</span>
+                <span className="tool-skill-val">{skillDesc}</span>
+              </div>
+            )}
+            {skillPath && (
+              <div className="tool-skill-row">
+                <span className="tool-skill-key">路径</span>
+                {onOpenFile ? (
+                  <button
+                    type="button"
+                    className="tool-inline-file-link mono"
+                    data-testid="tool-file-link"
+                    data-file-ref={skillPath}
+                    title={`打开文件 ${skillPath}`}
+                    onClick={() => onOpenFile({ rawPath: skillPath })}
+                  >
+                    {skillPath}
+                  </button>
+                ) : (
+                  <span className="tool-skill-val mono">{skillPath}</span>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * 11a. MCP Semantic View (Structured KV Table + Smart Result Viewer)
+ * ------------------------------------------------------------------------- */
+export function McpToolCard({
+  tool,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+}: Omit<ToolCardCommonProps, "resolvedKind">) {
+  const payload = useMemo(() => {
+    const p = resolveEffectiveViewPayload(tool, "mcp");
+    return p?.kind === "mcp" ? p : undefined;
+  }, [tool]);
+
+  const { server, toolName } = parseMcpDisplay(tool);
+  const summary = tool.summary?.trim() ?? "";
+  const showSummary =
+    summary.length > 0 &&
+    summary.toLowerCase() !== toolName.toLowerCase() &&
+    summary.toLowerCase() !== tool.name.toLowerCase();
+
+  const argsRecord = useMemo(
+    () => payload?.args ?? tryParseJsonRecord(tool.inputPreview) ?? undefined,
+    [payload?.args, tool.inputPreview],
+  );
+  const resultText =
+    payload?.resultText ?? tool.outputTail ?? tool.outputPreview;
+  const hasDetail = Boolean(
+    (argsRecord && Object.keys(argsRecord).length > 0) ||
+      tool.inputPreview ||
+      resultText,
+  );
+
+  return (
+    <div
+      className={`tool-spine-item tool-intent-mcp ${isExpanded ? "open" : ""}`.trim()}
+      data-testid="tool-card-mcp"
+      data-tool-kind="mcp"
+      data-status={tool.status}
+    >
+      <button
+        type="button"
+        className="tool-spine-row-btn"
+        data-stream-nav-item="true"
+        data-stream-disclosure={hasDetail ? "true" : undefined}
+        aria-expanded={hasDetail ? isExpanded : undefined}
+        disabled={!hasDetail}
+        onClick={() => {
+          if (hasDetail) onToggle();
+        }}
+      >
+        <span className="tool-spine-row-main">
+          {hasDetail ? (
+            <ChevronRight
+              size={12}
+              className={`tool-chevron ${isExpanded ? "open" : ""}`}
+              aria-hidden="true"
+            />
+          ) : (
+            <span className="tool-chevron-spacer" aria-hidden="true" />
+          )}
+          <ToolStatusDot status={tool.status} />
+          <KindStrokeIcon kind="mcp" size={12} status={tool.status} />
+          <span className="tool-mcp-ident mono">
+            {server && <span className="tool-mcp-server">{server} / </span>}
+            <span className="tool-mcp-tool">{toolName}</span>
+          </span>
+          {showSummary && <span className="tool-row-summary">{summary}</span>}
+        </span>
+        <span className="tool-spine-row-meta mono tnum">
+          {tool.status === "error" && (
+            <span className="tool-exit-inline">
+              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+            </span>
+          )}
+          {tool.status !== "running" && tool.durationMs > 0 && (
+            <span className="tool-duration">
+              {formatToolDuration(tool.durationMs)}
+            </span>
+          )}
+        </span>
+      </button>
+
+      {hasDetail && isExpanded && (
+        <div className="tool-spine-indent">
+          {argsRecord && Object.keys(argsRecord).length > 0 ? (
+            <StructuredKvTable
+              label="参数"
+              args={argsRecord}
+              onOpenFile={onOpenFile}
+            />
+          ) : tool.inputPreview ? (
+            <ToolIoBlock
+              label="参数"
+              text={tool.inputPreview}
+              onOpenFile={onOpenFile}
+            />
+          ) : null}
+          {resultText ? (
+            <SmartResultViewer
+              label={tool.status === "error" ? "错误" : "结果"}
+              text={resultText}
+              onOpenFile={onOpenFile}
+            />
+          ) : null}
+          {payload?.truncated && (
+            <div className="tool-inline-hint">结果已截断</div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * 11b. Generic / Other Semantic Fallback View
+ * ------------------------------------------------------------------------- */
+export function GenericToolCard({
+  tool,
+  resolvedKind,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+}: ToolCardCommonProps) {
+  const hasDetail = Boolean(
+    tool.inputPreview || tool.outputPreview || tool.outputTail,
+  );
+  const fileRef = onOpenFile ? resolveStructuredFileRef(tool) : null;
+
+  return (
+    <div
+      className={`tool-spine-item tool-intent-generic ${isExpanded ? "open" : ""}`.trim()}
+      data-testid="tool-card-generic"
+      data-tool-kind={resolvedKind}
+      data-status={tool.status}
+    >
+      <div className={`tool-spine-head ${hasDetail ? "is-interactive" : ""}`}>
+        <button
+          type="button"
+          className="tool-spine-lead"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? isExpanded : undefined}
+          disabled={!hasDetail}
+          onClick={() => {
+            if (hasDetail) onToggle();
+          }}
+        >
+          {hasDetail ? (
+            <ChevronRight
+              size={12}
+              className={`tool-chevron ${isExpanded ? "open" : ""}`}
+              aria-hidden="true"
+            />
+          ) : (
+            <span className="tool-chevron-spacer" aria-hidden="true" />
+          )}
+          <ToolStatusDot status={tool.status} />
+          <KindStrokeIcon kind={resolvedKind} size={12} status={tool.status} />
+          <span className="tool-generic-name mono">{tool.name}</span>
+        </button>
+
+        {tool.summary && (
+          <button
+            type="button"
+            className="tool-spine-subject"
+            tabIndex={-1}
+            disabled={!hasDetail}
+            onClick={() => {
+              if (hasDetail) onToggle();
+            }}
+          >
+            {tool.summary}
+          </button>
+        )}
+
+        {fileRef && onOpenFile && (
+          <button
+            type="button"
+            className="tool-inline-file-link mono"
+            data-testid="tool-file-link"
+            data-file-ref={fileRef.rawPath}
+            title={formatToolFileRefTitle(fileRef)}
+            aria-label={formatToolFileRefTitle(fileRef)}
+            onClick={() => onOpenFile(fileRef)}
+          >
+            {formatToolFileRefPath(fileRef)}
+          </button>
+        )}
+
+        <button
+          type="button"
+          className="tool-spine-tail"
+          tabIndex={-1}
+          disabled={!hasDetail}
+          onClick={() => {
+            if (hasDetail) onToggle();
+          }}
+        >
+          {tool.status === "error" && (
+            <span className="tool-exit-inline mono tnum">
+              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+            </span>
+          )}
+          {tool.status !== "running" && tool.durationMs > 0 && (
+            <span className="tool-duration mono tnum">
+              {formatToolDuration(tool.durationMs)}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {hasDetail && isExpanded && (
+        <div className="tool-spine-indent">
+          <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ToolCallCardDispatcher({
+  entry,
+  isExpanded,
+  onToggle,
+  onOpenSubagentSession,
+  onOpenFile,
+}: {
+  entry: Extract<ToolTimelineGroupEntry, { kind: "single" }>;
+  isExpanded: boolean;
+  onToggle: () => void;
+  onOpenSubagentSession?: (childSessionId: string) => void;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
+  const { tool, intent, resolvedKind, matchedSubagent } = entry;
+  switch (intent) {
+    case "exploration":
+      return (
+        <SingleExplorationRow
+          tool={tool}
+          resolvedKind={resolvedKind}
+          isExpanded={isExpanded}
+          onToggle={onToggle}
+          onOpenFile={onOpenFile}
+        />
+      );
+    case "diff":
+      return (
+        <DiffToolCard
+          tool={tool}
+          resolvedKind={resolvedKind}
+          isExpanded={isExpanded}
+          onToggle={onToggle}
+          onOpenFile={onOpenFile}
+        />
+      );
+    case "delete_move":
+      return (
+        <DeleteMoveToolCard
+          tool={tool}
+          resolvedKind={resolvedKind}
+          isExpanded={isExpanded}
+          onToggle={onToggle}
+          onOpenFile={onOpenFile}
+        />
+      );
+    case "terminal":
+      return (
+        <TerminalToolCard
+          tool={tool}
+          isExpanded={isExpanded}
+          onToggle={onToggle}
+          onOpenFile={onOpenFile}
+        />
+      );
+    case "todo":
+      return (
+        <TodoToolCard
+          tool={tool}
+          isExpanded={isExpanded}
+          onToggle={onToggle}
+          onOpenFile={onOpenFile}
+        />
+      );
+    case "ask_user":
+      return (
+        <AskUserToolCard
+          tool={tool}
+          isExpanded={isExpanded}
+          onToggle={onToggle}
+          onOpenFile={onOpenFile}
+        />
+      );
+    case "skill":
+      return (
+        <SkillToolCard
+          tool={tool}
+          isExpanded={isExpanded}
+          onToggle={onToggle}
+          onOpenFile={onOpenFile}
+        />
+      );
+    case "mcp":
+      return (
+        <McpToolCard
+          tool={tool}
+          isExpanded={isExpanded}
+          onToggle={onToggle}
+          onOpenFile={onOpenFile}
+        />
+      );
+    case "subagent":
+      return (
+        <SubagentDelegationBlock
+          tool={tool}
+          matchedSubagent={matchedSubagent}
+          isExpanded={isExpanded}
+          onToggle={onToggle}
+          onOpenSubagentSession={onOpenSubagentSession}
+          onOpenFile={onOpenFile}
+        />
+      );
+    default:
+      return (
+        <GenericToolCard
+          tool={tool}
+          resolvedKind={resolvedKind}
+          isExpanded={isExpanded}
+          onToggle={onToggle}
+          onOpenFile={onOpenFile}
+        />
+      );
+  }
+}

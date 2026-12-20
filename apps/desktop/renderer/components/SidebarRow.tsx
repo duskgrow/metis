@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Archive,
-  CornerDownRight,
+  ChevronDown,
+  ChevronRight,
   GitFork,
   MoreHorizontal,
   PenLine,
@@ -10,6 +11,7 @@ import {
 import type { SessionGroupBy, SessionItem } from "../bridge/types";
 import {
   formatSubagentDuration,
+  formatSubagentSummaryTooltip,
   getSubagentDisplayTitle,
   getSubagentModeHint,
   isSubagentSession,
@@ -36,6 +38,7 @@ interface SidebarRowProps {
   subagentExpanded?: boolean;
   onToggleSubagents?: (sessionId: string) => void;
   subagentDepth?: number;
+  isSubagentError?: boolean;
   isRenaming: boolean;
   draggable: boolean;
   isDragOver: boolean;
@@ -90,27 +93,42 @@ function renderRightMetric(session: SessionItem) {
   return <span className="session-metric mono">{session.updatedLabel}</span>;
 }
 
-function renderSubagentRightMetric(session: SessionItem, nowMs?: number) {
+function renderSubagentRightMetric(
+  session: SessionItem,
+  nowMs?: number,
+  isError = false,
+  hoverOnly = false,
+) {
+  const baseClass = hoverOnly
+    ? "session-metric subagent-hover-metric mono"
+    : "session-metric mono";
   if (session.status === "approval") {
-    return <span className="session-metric mono metric-approval">待审批</span>;
+    return <span className={`${baseClass} metric-approval`}>待审批</span>;
   }
   if (session.status === "question") {
-    return <span className="session-metric mono metric-approval">待回复</span>;
+    return <span className={`${baseClass} metric-approval`}>待回复</span>;
   }
   const duration = formatSubagentDuration(session, nowMs);
   if (session.status === "running") {
     const label = duration || "运行中";
     return (
       <span
-        className="session-metric mono metric-working"
+        className={`${baseClass} metric-working`}
         title={label === "运行中" ? "运行中" : `运行中 ${label}`}
       >
         {label}
       </span>
     );
   }
+  if (isError) {
+    return (
+      <span className={`${baseClass} metric-error`} title="子代理执行失败">
+        失败
+      </span>
+    );
+  }
   if (!duration) return null;
-  return <span className="session-metric mono">{duration}</span>;
+  return <span className={baseClass}>{duration}</span>;
 }
 
 function renderSubagentTogglePill(
@@ -120,15 +138,7 @@ function renderSubagentTogglePill(
   onToggle?: (id: string) => void,
   compact = false,
 ) {
-  const activeHint =
-    summary.attentionCount > 0
-      ? `${summary.attentionCount} 个待处理`
-      : summary.runningCount > 0
-        ? `${summary.runningCount} 个运行中`
-        : summary.unreadCount > 0
-          ? `${summary.unreadCount} 个待查看`
-          : "全部已结束";
-  const title = `${expanded ? "收起" : "展开"}子任务 · 共 ${summary.total} 个（${activeHint}）`;
+  const title = formatSubagentSummaryTooltip(summary);
   const toneClass =
     summary.attentionCount > 0
       ? " is-approval"
@@ -144,8 +154,8 @@ function renderSubagentTogglePill(
       aria-expanded={expanded}
       aria-label={
         expanded
-          ? `收起 ${summary.total} 个子任务`
-          : `展开 ${summary.total} 个子任务`
+          ? `收起 ${summary.total} 个子代理`
+          : `展开 ${summary.total} 个子代理`
       }
       title={title}
       data-testid="subagent-toggle-pill"
@@ -157,9 +167,7 @@ function renderSubagentTogglePill(
       {summary.attentionCount > 0 ? (
         <>
           <span className="subagent-pill-dot is-approval" aria-hidden="true" />
-          <span className="tnum">
-            {summary.busyCount}/{summary.total}
-          </span>
+          <span className="tnum">{summary.attentionCount}</span>
         </>
       ) : summary.runningCount > 0 ? (
         <>
@@ -167,17 +175,23 @@ function renderSubagentTogglePill(
             className="subagent-pill-dot is-working pulse-dot"
             aria-hidden="true"
           />
-          <span className="tnum">
-            {summary.runningCount}/{summary.total}
-          </span>
+          <span className="tnum">{summary.runningCount}</span>
         </>
       ) : (
         <>
-          <CornerDownRight
-            size={10}
-            className="subagent-pill-icon"
-            aria-hidden="true"
-          />
+          {expanded ? (
+            <ChevronDown
+              size={10}
+              className="subagent-pill-icon"
+              aria-hidden="true"
+            />
+          ) : (
+            <ChevronRight
+              size={10}
+              className="subagent-pill-icon"
+              aria-hidden="true"
+            />
+          )}
           <span className="tnum">{summary.total}</span>
         </>
       )}
@@ -197,6 +211,7 @@ export function SidebarRow({
   subagentExpanded = false,
   onToggleSubagents,
   subagentDepth = 0,
+  isSubagentError = false,
   isRenaming,
   draggable,
   isDragOver,
@@ -338,9 +353,13 @@ export function SidebarRow({
   };
 
   const subagentRowTooltip = isSubagentChildRow
-    ? subagentModeHint
-      ? `${subagentDisplayTitle} · ${subagentModeHint}`
-      : subagentDisplayTitle
+    ? [
+        subagentDisplayTitle,
+        isSubagentError ? "执行失败" : null,
+        subagentModeHint,
+      ]
+        .filter(Boolean)
+        .join(" · ")
     : undefined;
 
   return (
@@ -431,6 +450,14 @@ export function SidebarRow({
             className={`status-dot dot-working${isSubagentChildRow ? " pulse-dot" : ""}`}
             aria-hidden="true"
           />
+        ) : isSubagentError ? (
+          <span
+            className="status-dot dot-error"
+            role="img"
+            aria-label="执行失败"
+            title="执行失败"
+            data-testid="subagent-error-dot"
+          />
         ) : isUnreadCompleted ? (
           <span
             className="status-dot dot-unread"
@@ -482,25 +509,22 @@ export function SidebarRow({
               }}
             />
           ) : isSubagentChildRow ? (
-            <>
-              <div className="subagent-line-left">
-                {hasSubagents &&
-                  subagentSummary &&
-                  renderSubagentTogglePill(
-                    session.id,
-                    subagentSummary,
-                    subagentExpanded,
-                    handleToggleSubagents,
-                    true,
-                  )}
-                <span
-                  className={`session-title subagent-title ${isUnreadCompleted ? "unread" : ""}`}
-                >
-                  {subagentDisplayTitle}
-                </span>
-              </div>
-              {renderSubagentRightMetric(session, liveNowMs)}
-            </>
+            <div className="subagent-line-left">
+              {hasSubagents &&
+                subagentSummary &&
+                renderSubagentTogglePill(
+                  session.id,
+                  subagentSummary,
+                  subagentExpanded,
+                  handleToggleSubagents,
+                  true,
+                )}
+              <span
+                className={`session-title subagent-title ${isUnreadCompleted ? "unread" : ""}`}
+              >
+                {subagentDisplayTitle}
+              </span>
+            </div>
           ) : (
             <>
               <span
@@ -521,7 +545,7 @@ export function SidebarRow({
                   草稿
                 </span>
               ) : isSubagent ? (
-                renderSubagentRightMetric(session, liveNowMs)
+                renderSubagentRightMetric(session, liveNowMs, isSubagentError)
               ) : (
                 renderRightMetric(session)
               )}
@@ -588,15 +612,15 @@ export function SidebarRow({
       </div>
 
       {!isRenaming && !isDraft && (
-        <div
-          className="session-hover-actions"
-          onClick={(e) => e.stopPropagation()}
-        >
+        <div className="session-hover-actions">
+          {isSubagentChildRow &&
+            renderSubagentRightMetric(session, liveNowMs, isSubagentError, true)}
           {session.archived ? (
             <button
               type="button"
               className="icon-btn icon-btn-sm"
-              onClick={() => {
+              onClick={(e) => {
+                e.stopPropagation();
                 clearPeekTimer();
                 onHidePeek(session.id);
                 onRestore(session);
@@ -610,7 +634,8 @@ export function SidebarRow({
             <button
               type="button"
               className="icon-btn icon-btn-sm"
-              onClick={() => {
+              onClick={(e) => {
+                e.stopPropagation();
                 clearPeekTimer();
                 onHidePeek(session.id);
                 onRequestArchive(session);
@@ -627,6 +652,7 @@ export function SidebarRow({
             aria-label="更多操作"
             title="更多操作"
             onClick={(e) => {
+              e.stopPropagation();
               clearPeekTimer();
               onHidePeek(session.id);
               const r = e.currentTarget.getBoundingClientRect();

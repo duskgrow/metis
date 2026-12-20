@@ -9,6 +9,11 @@ import {
 import { createPortal } from "react-dom";
 import { AlertTriangle, Check, Folder, X } from "lucide-react";
 import { useMetisBridge } from "./bridge/context";
+import {
+  composerDrafts,
+  resolveComposerDraftHostId,
+  resolveComposerDraftKey,
+} from "./bridge/composer-drafts";
 import { diffRevisionKey } from "./bridge/dsh-normalizers";
 import { isAcpSessionId } from "./bridge/electron-acp";
 import { computeRootWorkspaceSessionStats } from "./bridge/session-tree";
@@ -61,7 +66,34 @@ import {
 } from "./components/InspectorPane";
 import { RemoteDirModal } from "./components/RemoteDirModal";
 import { installSelectionEnvironment } from "./components/selection-utils";
-import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
+import {
+  ATMOSPHERE_STORAGE_KEY,
+  DEFAULT_ATMOSPHERE,
+  DEFAULT_FONT_PRESET,
+  FONT_PRESET_STORAGE_KEY,
+  SettingsModal,
+  applyAtmosphereToDocument,
+  applyFontPresetToDocument,
+  hydrateAppearanceFromStorage,
+  readInitialAppearance,
+  sanitizeAtmosphere,
+  sanitizeFontPreset,
+  writeAppearanceStorageItem,
+  type DesktopAtmosphere,
+  type DesktopFontPreset,
+  type HydratedAppearance,
+  type SettingsTab,
+} from "./components/SettingsModal";
+
+export {
+  applyAtmosphereToDocument,
+  applyFontPresetToDocument,
+  hydrateAppearanceFromStorage,
+  readInitialAppearance,
+  type DesktopAtmosphere,
+  type DesktopFontPreset,
+  type HydratedAppearance,
+};
 import { ShortcutSheet } from "./components/ShortcutSheet";
 import {
   Sidebar,
@@ -93,6 +125,10 @@ interface SettingsTargetState {
 
 interface ShellProps {
   snapshot: DesktopSnapshot;
+  atmosphere: DesktopAtmosphere;
+  onChangeAtmosphere: (next: DesktopAtmosphere) => void;
+  fontPreset: DesktopFontPreset;
+  onChangeFontPreset: (next: DesktopFontPreset) => void;
   cmdOpen: boolean;
   setCmdOpen: (next: boolean | ((v: boolean) => boolean)) => void;
   settingsOpen: boolean;
@@ -103,7 +139,7 @@ interface ShellProps {
       | SettingsTargetState
       | ((prev: SettingsTargetState) => SettingsTargetState),
   ) => void;
-  composerRef: MutableRefObject<HTMLTextAreaElement | null>;
+  composerRef: MutableRefObject<HTMLElement | null>;
 }
 
 const GIT_FOCUS_REFRESH_THROTTLE_MS = 1500;
@@ -116,8 +152,49 @@ function extractDirBasename(dirPath?: string): string | undefined {
   return parts[parts.length - 1] || undefined;
 }
 
+function areInlineDiffCommentsEqual(
+  a: readonly InlineDiffComment[],
+  b: readonly InlineDiffComment[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ca = a[i]!;
+    const cb = b[i]!;
+    if (
+      ca.id !== cb.id ||
+      ca.filePath !== cb.filePath ||
+      ca.line !== cb.line ||
+      ca.endLine !== cb.endLine ||
+      ca.side !== cb.side ||
+      ca.body !== cb.body
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function syncCommentSeq(
+  seqRef: MutableRefObject<number>,
+  list: readonly InlineDiffComment[],
+): void {
+  for (const item of list) {
+    const match = /^cmt-(\d+)$/.exec(item.id);
+    if (match) {
+      const num = Number.parseInt(match[1]!, 10);
+      if (Number.isFinite(num) && num > seqRef.current) {
+        seqRef.current = num;
+      }
+    }
+  }
+}
+
 function DesktopWorkspace({
   snapshot,
+  atmosphere,
+  onChangeAtmosphere,
+  fontPreset,
+  onChangeFontPreset,
   cmdOpen,
   setCmdOpen,
   settingsOpen,
@@ -246,6 +323,22 @@ function DesktopWorkspace({
     null;
   const activeNodeId =
     activeSession?.hostId ?? activeWorkspace?.hostId ?? fallbackHost?.id ?? "";
+  const activeDraftHostId = resolveComposerDraftHostId(activeNodeId);
+  const activeDraftKey = resolveComposerDraftKey(activeSession?.id);
+  const commentsRef = useRef<InlineDiffComment[]>(comments);
+  commentsRef.current = comments;
+  const activeDraftTargetRef = useRef<{ hostId: string; draftKey: string }>({
+    hostId: activeDraftHostId,
+    draftKey: activeDraftKey,
+  });
+  activeDraftTargetRef.current = {
+    hostId: activeDraftHostId,
+    draftKey: activeDraftKey,
+  };
+  const prevDraftCommentsTargetRef = useRef<{
+    hostId: string;
+    draftKey: string;
+  } | null>(null);
   const activeHost =
     snapshot.hosts.find((h) => h.id === activeNodeId) ?? fallbackHost;
   const activeHostName = activeSession?.hostName ?? activeHost?.name ?? "本机";
@@ -363,10 +456,65 @@ function DesktopWorkspace({
     setFocusedDiffTarget(null);
     setFocusedArtifactTarget(null);
     setFocusedMessageTarget(null);
-    setComments([]);
     setIncomingAttachment(null);
     setAttentionBanner(null);
   }, [activeContextKey]);
+
+  useEffect(() => {
+    const prev = prevDraftCommentsTargetRef.current;
+    if (
+      prev &&
+      (prev.hostId !== activeDraftHostId || prev.draftKey !== activeDraftKey)
+    ) {
+      void composerDrafts.flush(prev.hostId, prev.draftKey);
+    }
+    prevDraftCommentsTargetRef.current = {
+      hostId: activeDraftHostId,
+      draftKey: activeDraftKey,
+    };
+
+    const cached = composerDrafts.getSync(activeDraftHostId, activeDraftKey);
+    const initialComments = cached ? [...cached.comments] : [];
+    syncCommentSeq(commentSeqRef, initialComments);
+    if (!areInlineDiffCommentsEqual(commentsRef.current, initialComments)) {
+      commentsRef.current = initialComments;
+      setComments(initialComments);
+    }
+
+    let alive = true;
+    const unsubscribe = composerDrafts.subscribe(
+      activeDraftHostId,
+      activeDraftKey,
+      (entry) => {
+        if (!alive) return;
+        const next = entry ? [...entry.comments] : [];
+        syncCommentSeq(commentSeqRef, next);
+        if (!areInlineDiffCommentsEqual(commentsRef.current, next)) {
+          commentsRef.current = next;
+          setComments(next);
+        }
+      },
+    );
+
+    if (!composerDrafts.hasLoaded(activeDraftHostId, activeDraftKey)) {
+      void composerDrafts
+        .load(activeDraftHostId, activeDraftKey)
+        .then((loaded) => {
+          if (!alive || !loaded) return;
+          const next = [...loaded.comments];
+          syncCommentSeq(commentSeqRef, next);
+          if (!areInlineDiffCommentsEqual(commentsRef.current, next)) {
+            commentsRef.current = next;
+            setComments(next);
+          }
+        });
+    }
+
+    return () => {
+      alive = false;
+      unsubscribe();
+    };
+  }, [activeDraftHostId, activeDraftKey]);
 
   const activeSessionArtifactCount =
     activeSession?.artifactCount ?? activeSession?.artifacts?.length ?? 0;
@@ -996,13 +1144,33 @@ function DesktopWorkspace({
     (ctx: ActiveWorkspaceContext) => handleOpenWorkspaceInspector(ctx, "diff"),
     [handleOpenWorkspaceInspector],
   );
-  const addComment = useCallback((c: Omit<InlineDiffComment, "id">) => {
-    commentSeqRef.current += 1;
-    setComments((p) => [...p, { ...c, id: `cmt-${commentSeqRef.current}` }]);
-  }, []);
-  const removeComment = useCallback((id: string) => {
-    setComments((p) => p.filter((c) => c.id !== id));
-  }, []);
+  const applyCommentsUpdate = useCallback(
+    (updater: (prev: InlineDiffComment[]) => InlineDiffComment[]) => {
+      const next = updater(commentsRef.current);
+      commentsRef.current = next;
+      setComments(next);
+      const target = activeDraftTargetRef.current;
+      composerDrafts.setCommentsPart(target.hostId, target.draftKey, next);
+    },
+    [],
+  );
+  const addComment = useCallback(
+    (c: Omit<InlineDiffComment, "id">) => {
+      commentSeqRef.current += 1;
+      const id = `cmt-${commentSeqRef.current}`;
+      applyCommentsUpdate((p) => [...p, { ...c, id }]);
+    },
+    [applyCommentsUpdate],
+  );
+  const removeComment = useCallback(
+    (id: string) => {
+      applyCommentsUpdate((p) => p.filter((c) => c.id !== id));
+    },
+    [applyCommentsUpdate],
+  );
+  const clearComments = useCallback(() => {
+    applyCommentsUpdate(() => []);
+  }, [applyCommentsUpdate]);
   const handleJumpToAttachment = useCallback(
     (att: ComposerAttachment, specificComment?: DiffCommentPayload) => {
       jumpSeqRef.current += 1;
@@ -1449,7 +1617,7 @@ function DesktopWorkspace({
                 workspaceHighlightNonce={workspaceHighlightNonce}
                 diffComments={comments}
                 diffCommentsCount={comments.length}
-                onClearDiffComments={() => setComments([])}
+                onClearDiffComments={clearComments}
                 onRemoveDiffComment={removeComment}
                 focusedMessageTarget={focusedMessageTarget}
                 onJumpToAttachment={handleJumpToAttachment}
@@ -1650,6 +1818,10 @@ function DesktopWorkspace({
           snapshot={snapshot}
           theme={theme}
           onChangeTheme={setTheme}
+          atmosphere={atmosphere}
+          onChangeAtmosphere={onChangeAtmosphere}
+          fontPreset={fontPreset}
+          onChangeFontPreset={onChangeFontPreset}
           onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
           onClose={() => {
             setSettingsOpen(false);
@@ -1802,12 +1974,110 @@ function DesktopWorkspace({
 
 export function App() {
   const { bridge, snapshot } = useMetisBridge();
+  const initialAppearance = useMemo(() => readInitialAppearance(), []);
+  const [atmosphere, setAtmosphereState] = useState<DesktopAtmosphere>(
+    initialAppearance.atmosphere,
+  );
+  const [fontPreset, setFontPresetState] = useState<DesktopFontPreset>(
+    initialAppearance.fontPreset,
+  );
+  const userEditedAtmosphereRef = useRef(false);
+  const userEditedFontPresetRef = useRef(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTarget, setSettingsTarget] = useState<SettingsTargetState>({
     tab: "models",
   });
-  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    applyAtmosphereToDocument(atmosphere, false);
+  }, [atmosphere]);
+
+  useEffect(() => {
+    applyFontPresetToDocument(fontPreset);
+  }, [fontPreset]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const configApi = window.metisDesktop?.config;
+    if (!configApi?.get) return;
+    let active = true;
+    void configApi
+      .get()
+      .then((res) => {
+        if (!active || !res?.ok || !res.data) return;
+        const data = res.data as Record<string, unknown>;
+        if (
+          !initialAppearance.hasExplicitAtmosphere &&
+          !userEditedAtmosphereRef.current
+        ) {
+          const nextAtmosphere =
+            sanitizeAtmosphere(data.atmosphere) ?? DEFAULT_ATMOSPHERE;
+          setAtmosphereState(nextAtmosphere);
+          applyAtmosphereToDocument(nextAtmosphere, false);
+          writeAppearanceStorageItem(
+            window.localStorage,
+            ATMOSPHERE_STORAGE_KEY,
+            nextAtmosphere,
+          );
+        }
+        if (
+          !initialAppearance.hasExplicitFontPreset &&
+          !userEditedFontPresetRef.current
+        ) {
+          const nextFontPreset =
+            sanitizeFontPreset(data.fontPreset) ?? DEFAULT_FONT_PRESET;
+          setFontPresetState(nextFontPreset);
+          applyFontPresetToDocument(nextFontPreset);
+          writeAppearanceStorageItem(
+            window.localStorage,
+            FONT_PRESET_STORAGE_KEY,
+            nextFontPreset,
+          );
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [
+    initialAppearance.hasExplicitAtmosphere,
+    initialAppearance.hasExplicitFontPreset,
+  ]);
+
+  const handleChangeAtmosphere = useCallback((next: DesktopAtmosphere) => {
+    userEditedAtmosphereRef.current = true;
+    setAtmosphereState(next);
+    applyAtmosphereToDocument(next, true);
+    if (typeof window !== "undefined") {
+      writeAppearanceStorageItem(
+        window.localStorage,
+        ATMOSPHERE_STORAGE_KEY,
+        next,
+      );
+      void window.metisDesktop?.config
+        ?.update({ atmosphere: next })
+        .catch(() => undefined);
+    }
+  }, []);
+
+  const handleChangeFontPreset = useCallback((next: DesktopFontPreset) => {
+    userEditedFontPresetRef.current = true;
+    setFontPresetState(next);
+    applyFontPresetToDocument(next);
+    if (typeof window !== "undefined") {
+      writeAppearanceStorageItem(
+        window.localStorage,
+        FONT_PRESET_STORAGE_KEY,
+        next,
+      );
+      void window.metisDesktop?.config
+        ?.update({ fontPreset: next })
+        .catch(() => undefined);
+    }
+  }, []);
+
   const activeSession = snapshot
     ? (snapshot.sessions.find((s) => s.id === snapshot.activeSessionId) ??
       snapshot.draftSession ??
@@ -1864,6 +2134,10 @@ export function App() {
     >
       <DesktopWorkspace
         snapshot={snapshot}
+        atmosphere={atmosphere}
+        onChangeAtmosphere={handleChangeAtmosphere}
+        fontPreset={fontPreset}
+        onChangeFontPreset={handleChangeFontPreset}
         cmdOpen={cmdOpen}
         setCmdOpen={setCmdOpen}
         settingsOpen={settingsOpen}

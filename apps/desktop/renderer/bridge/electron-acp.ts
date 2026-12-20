@@ -75,7 +75,7 @@ export const acpDriverIdFromProvider = (provider: string): string =>
 export const isAcpSessionId = (sessionId?: string | null): boolean =>
   Boolean(sessionId && sessionId.startsWith("acp-"));
 
-const DEFAULT_ACTIVE_POLL_INTERVAL_MS = 50;
+const DEFAULT_ACTIVE_POLL_INTERVAL_MS = 16;
 const DEFAULT_CHILD_WAIT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_LONG_POLL_WAIT_MS = 20_000;
 const DEFAULT_ERROR_BACKOFF_SCHEDULE_MS: readonly number[] = [

@@ -851,6 +851,9 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
 .dot-unread {
   background: var(--metis-status-unread);
 }
+.dot-error {
+  background: var(--metis-status-danger);
+}
 .session-content {
   flex: 1;
   min-width: 0;
@@ -900,6 +903,10 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
 }
 .metric-working {
   color: var(--metis-status-working);
+  font-weight: 500;
+}
+.metric-error {
+  color: var(--metis-status-danger);
   font-weight: 500;
 }
 .diff-add {
@@ -978,7 +985,7 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
   pointer-events: auto;
 }
 
-/* Linear-style collapsible subagent tree */
+/* Linear-style collapsible subagent tree (Active Peek + Bounded Expand) */
 .session-lineage-group {
   display: flex;
   flex-direction: column;
@@ -988,13 +995,39 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
 .subagent-tree-children {
   margin-left: 14px;
   padding-left: 8px;
-  border-left: 1px solid var(--metis-border-subtle);
+  border-left: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
   display: flex;
   flex-direction: column;
   gap: 1px;
   margin-top: 1px;
   margin-bottom: 3px;
   min-width: 0;
+}
+.subagent-tree-children:not(.is-peek) {
+  max-height: 184px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--metis-border-subtle) transparent;
+}
+.subagent-tree-children:not(.is-peek)::-webkit-scrollbar {
+  width: 4px;
+}
+.subagent-tree-children:not(.is-peek)::-webkit-scrollbar-track {
+  background: transparent;
+}
+.subagent-tree-children:not(.is-peek)::-webkit-scrollbar-thumb {
+  background: var(--metis-border-subtle);
+  border-radius: 999px;
+}
+.subagent-tree-children:not(.is-peek)::-webkit-scrollbar-thumb:hover {
+  background: var(--metis-border-strong);
+}
+.subagent-tree-children > .session-row,
+.subagent-tree-children > .session-lineage-group,
+.subagent-tree-children > .subagent-peek-more-btn {
+  flex-shrink: 0;
 }
 .subagent-tree-children.is-depth-capped {
   margin-left: 4px;
@@ -1003,55 +1036,50 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
 .subagent-toggle-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   height: 17px;
-  padding: 0 5px;
+  padding: 0 4px;
+  border: none;
   border-radius: 4px;
-  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
-  background: var(--metis-bg-hover);
+  background: transparent;
   color: var(--metis-text-muted);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   line-height: 1;
   flex-shrink: 0;
   cursor: pointer;
   transition:
     background-color 90ms ease,
-    border-color 90ms ease,
     color 90ms ease;
 }
-[data-theme="light"] .subagent-toggle-pill {
-  color: var(--metis-text-secondary);
-}
 .subagent-toggle-pill:hover {
-  background: var(--metis-bg-active);
-  border-color: var(--metis-border-subtle);
-  color: var(--metis-text-primary);
+  background: color-mix(in oklch, var(--metis-text-primary) 4%, transparent);
+  color: var(--metis-text-secondary);
 }
 .subagent-toggle-pill.is-expanded {
   color: var(--metis-text-secondary);
-  border-color: var(--metis-border-subtle);
 }
 .subagent-toggle-pill.is-working {
   color: var(--metis-status-working);
-  background: color-mix(in oklch, var(--metis-status-working) 12%, transparent);
-  border-color: color-mix(in oklch, var(--metis-status-working) 28%, transparent);
+  background: transparent;
 }
 .subagent-toggle-pill.is-working:hover {
-  background: color-mix(in oklch, var(--metis-status-working) 18%, transparent);
+  background: color-mix(in oklch, var(--metis-text-primary) 4%, transparent);
+  color: var(--metis-status-working);
 }
 .subagent-toggle-pill.is-approval {
   color: var(--metis-status-approval);
-  background: color-mix(in oklch, var(--metis-status-approval) 13%, transparent);
-  border-color: color-mix(in oklch, var(--metis-status-approval) 30%, transparent);
+  background: transparent;
 }
 .subagent-toggle-pill.is-approval:hover {
-  background: color-mix(in oklch, var(--metis-status-approval) 19%, transparent);
+  background: color-mix(in oklch, var(--metis-text-primary) 4%, transparent);
+  color: var(--metis-status-approval);
 }
 .subagent-toggle-pill.is-compact {
   height: 16px;
-  padding: 0 4px;
-  font-size: 10px;
+  padding: 0 3px;
+  font-size: 10.5px;
 }
 .subagent-pill-dot {
   width: 5px;
@@ -1067,21 +1095,35 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
 }
 .subagent-pill-icon {
   flex-shrink: 0;
-  opacity: 0.85;
+  opacity: 0.78;
 }
 .session-row.session-row-subagent {
   align-items: center;
   gap: 6px;
-  min-height: 28px;
-  padding: 4px 8px 4px 6px;
-  border-radius: 6px;
+  min-height: 24px;
+  padding: 2px 6px 2px 5px;
+  border-radius: 5px;
 }
 .session-row.session-row-subagent .session-slot {
-  width: 12px;
+  width: 10px;
   height: 14px;
+}
+.session-row.session-row-subagent .session-slot .status-dot {
+  width: 5px;
+  height: 5px;
 }
 .session-row.session-row-subagent .session-line1 {
   min-height: 16px;
+  gap: 4px;
+}
+.session-row.session-row-subagent .session-hover-actions {
+  gap: 4px;
+  padding: 0 4px 0 22px;
+  border-radius: 0 5px 5px 0;
+}
+.session-row.session-row-subagent .subagent-hover-metric {
+  font-size: 10.5px;
+  line-height: 1;
 }
 .subagent-line-left {
   display: inline-flex;
@@ -1092,6 +1134,7 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
 }
 .session-title.subagent-title {
   font-size: 12px;
+  line-height: 1.3;
   color: var(--metis-text-secondary);
 }
 .session-title.subagent-title.unread {
@@ -1110,6 +1153,34 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
 }
 .session-row.session-row-subagent.active .subagent-settled-dot {
   background: var(--metis-text-muted);
+}
+.subagent-peek-more-btn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-height: 22px;
+  padding: 2px 6px 2px 5px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--metis-text-muted);
+  font-size: 11px;
+  font-weight: 450;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 90ms ease,
+    color 90ms ease;
+}
+.subagent-peek-more-btn:hover {
+  background: color-mix(in oklch, var(--metis-text-primary) 4%, transparent);
+  color: var(--metis-text-secondary);
+}
+.subagent-peek-more-icon {
+  flex-shrink: 0;
+  opacity: 0.72;
 }
 
 .sidebar-archive-entry-wrap {
@@ -1636,7 +1707,9 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   .ws-tree-actions,
   .wt-tree-actions,
-  .session-hover-actions {
+  .session-hover-actions,
+  .subagent-toggle-pill,
+  .subagent-peek-more-btn {
     transition: none;
   }
 }

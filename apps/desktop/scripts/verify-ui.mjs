@@ -172,7 +172,7 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     // 5. TopBar Diff/Files inspector + full-width toggle + Terminal dock
     await page.click('button[aria-label="切换 Diff / 文件面板"]')
     const inspector = page.locator('[data-testid="inspector-pane"]'); await inspector.waitFor({ state: 'visible', timeout: 5000 })
-    await inspector.locator('button[role="tab"]', { hasText: 'Files' }).click(); await page.click('[data-testid="inspector-fullwidth-toggle"]')
+    await inspector.locator('button[role="tab"][data-testid="inspector-tab-files"]').click(); await page.click('[data-testid="inspector-fullwidth-toggle"]')
     await inspector.locator('button[aria-label="关闭审阅面板"]').click(); await inspector.waitFor({ state: 'hidden', timeout: 5000 })
     await page.click('button[aria-label="切换底部终端"]')
     const termDock = page.locator('.terminal-dock'); await termDock.waitFor({ state: 'visible', timeout: 5000 })

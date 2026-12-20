@@ -10,6 +10,7 @@ import {
   parseMetisNoticeSeverity,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
+  parseMetisPromptContentParts,
   parseMetisQuestionMode,
   parseMetisSessionArtifactKind,
   parseMetisSessionArtifactSource,
@@ -1822,7 +1823,8 @@ function convertLegacyAcpEventEnvelope(
 
   switch (kind) {
     case "user_message": {
-      if (typeof ev.text !== "string") return undefined;
+      const contentParts = parseMetisPromptContentParts(ev.contentParts);
+      if (typeof ev.text !== "string" && !contentParts?.length) return undefined;
       const id = strTrim(ev, "id") ?? strTrim(ev, "messageId");
       const mode = parseHostPromptDeliveryMode(ev.mode);
       const attachments = normalizeLegacyAcpAttachments(ev.attachments);
@@ -1831,8 +1833,9 @@ function convertLegacyAcpEventEnvelope(
         ...base,
         kind: "user_message",
         ...(id ? { id } : {}),
-        text: ev.text,
+        text: typeof ev.text === "string" ? ev.text : "",
         ...(attachments ? { attachments } : {}),
+        ...(contentParts ? { contentParts } : {}),
         ...(mode ? { mode } : {}),
       };
     }
@@ -1842,7 +1845,12 @@ function convertLegacyAcpEventEnvelope(
       if (ev.role === "user") {
         const text = typeof ev.text === "string" ? ev.text : "";
         const attachments = normalizeLegacyAcpAttachments(ev.attachments);
-        if (typeof ev.text !== "string" && !attachments?.length) {
+        const contentParts = parseMetisPromptContentParts(ev.contentParts);
+        if (
+          typeof ev.text !== "string" &&
+          !attachments?.length &&
+          !contentParts?.length
+        ) {
           return undefined;
         }
         eventCtx.seenMessage = true;
@@ -1852,6 +1860,7 @@ function convertLegacyAcpEventEnvelope(
           ...(messageId ? { id: messageId } : {}),
           text,
           ...(attachments ? { attachments } : {}),
+          ...(contentParts ? { contentParts } : {}),
         };
       }
       if (typeof ev.text !== "string") return undefined;

@@ -1,11 +1,12 @@
+import type { MetisPromptContentPart } from '@metis/protocol/runtime'
 import type { ComposerAttachment, DiffCommentPayload } from './types-session'
 import type { WorkspaceDiffScope } from './types-workspace'
 
 const CONTEXT_OPEN = '<metis_context>'
 const CONTEXT_CLOSE = '</metis_context>'
 
-const ESCAPABLE_CLOSE_TAG_RE = /<(\\*)\/(metis_context|quote|file_snippet|pasted_text|diff_snippet|diff_comments|comment)>/g
-const UNESCAPABLE_CLOSE_TAG_RE = /<(\\*)\/(metis_context|quote|file_snippet|pasted_text|diff_snippet|diff_comments|comment)>/g
+const ESCAPABLE_CLOSE_TAG_RE = /<(\\*)\/(metis_context|quote|file_snippet|pasted_text|diff_snippet|diff_comments|comment|resource_link)>/g
+const UNESCAPABLE_CLOSE_TAG_RE = /<(\\*)\/(metis_context|quote|file_snippet|pasted_text|diff_snippet|diff_comments|comment|resource_link)>/g
 
 const EXT_TO_LANG: Readonly<Record<string, string>> = {
   ts: 'ts',
@@ -638,4 +639,160 @@ export function parseSerializedPromptContext(
   else if (rest.startsWith('\n')) rest = rest.slice(1)
 
   return { text: rest, attachments }
+}
+
+const INLINE_CONTEXT_OPEN_TAG_RE =
+  /<(file_ref|file_snippet|pasted_text|quote|resource_link)((?:\s+[a-zA-Z_][a-zA-Z0-9_-]*="[^"]*")*)\s*(\/?)>/g
+
+function stripSingleEdgeNewline(raw: string): string {
+  let out = raw
+  if (out.startsWith('\r\n')) out = out.slice(2)
+  else if (out.startsWith('\n')) out = out.slice(1)
+  if (out.endsWith('\r\n')) out = out.slice(0, -2)
+  else if (out.endsWith('\n')) out = out.slice(0, -1)
+  return out
+}
+
+/**
+ * Parse inline context XML tags produced by `formatMetisInlineContextPart`
+ * (`<file_ref />`, `<file_snippet>`, `<pasted_text>`, `<quote>`, `<resource_link>`)
+ * inside a text fragment back into ordered `MetisPromptContentPart[]`.
+ *
+ * Returns `null` when no inline context tags are present or when the text is a
+ * legacy `<metis_context>` envelope (handled by `parseSerializedPromptContext`).
+ */
+export function parseInlineContextPartsFromText(
+  rawText: string,
+): MetisPromptContentPart[] | null {
+  if (!rawText || !rawText.includes('<')) return null
+  if (
+    rawText.startsWith(`${CONTEXT_OPEN}\n`) ||
+    rawText.startsWith(`${CONTEXT_OPEN}\r\n`)
+  ) {
+    return null
+  }
+
+  const out: MetisPromptContentPart[] = []
+  let cursor = 0
+  let foundStructured = false
+  const re = new RegExp(INLINE_CONTEXT_OPEN_TAG_RE.source, 'g')
+
+  const pushTextChunk = (chunk: string): void => {
+    if (!chunk || chunk.trim().length === 0) return
+    out.push({ type: 'text', text: chunk })
+  }
+
+  while (cursor < rawText.length) {
+    re.lastIndex = cursor
+    const match = re.exec(rawText)
+    if (!match) break
+
+    const tag = match[1]!
+    const attrStr = match[2] ?? ''
+    const selfClosing = match[3] === '/'
+    const tagStart = match.index
+    const tagEnd = tagStart + match[0].length
+    const attrs = parseAttributes(attrStr)
+
+    let blockEnd = tagEnd
+    let innerBody = ''
+    if (!selfClosing) {
+      const closeTag = `</${tag}>`
+      const closeIdx = rawText.indexOf(closeTag, tagEnd)
+      if (closeIdx < 0) {
+        cursor = tagEnd
+        continue
+      }
+      innerBody = unescapeBody(stripSingleEdgeNewline(rawText.slice(tagEnd, closeIdx)))
+      blockEnd = closeIdx + closeTag.length
+    }
+
+    let part: MetisPromptContentPart | null = null
+    if (tag === 'file_ref' && selfClosing && attrs.path) {
+      const { startLine, endLine } = parseLineRange(attrs.lines)
+      part = {
+        type: 'file_ref',
+        path: attrs.path,
+        ...(startLine !== undefined ? { startLine } : {}),
+        ...(endLine !== undefined ? { endLine } : {}),
+        ...(attrs.label ? { label: attrs.label } : {}),
+      }
+    } else if (tag === 'file_snippet' && !selfClosing && attrs.path) {
+      const { startLine, endLine } = parseLineRange(attrs.lines)
+      part = {
+        type: 'file_ref',
+        path: attrs.path,
+        ...(startLine !== undefined ? { startLine } : {}),
+        ...(endLine !== undefined ? { endLine } : {}),
+        ...(attrs.label ? { label: attrs.label } : {}),
+        snippet: innerBody,
+      }
+    } else if (tag === 'pasted_text' && !selfClosing) {
+      const lineCount =
+        innerBody.length === 0 ? 0 : innerBody.split(/\r?\n/).length
+      part = {
+        type: 'pasted_text',
+        label: attrs.label || `粘贴片段 (${lineCount} 行)`,
+        text: innerBody,
+        lineCount,
+      }
+    } else if (tag === 'quote' && !selfClosing) {
+      part = {
+        type: 'quote',
+        text: innerBody,
+        ...(attrs.source ? { source: attrs.source } : {}),
+        ...(attrs.label ? { label: attrs.label } : {}),
+      }
+    } else if (tag === 'resource_link' && attrs.uri) {
+      part = {
+        type: 'resource_link',
+        uri: attrs.uri,
+        name: attrs.name || attrs.uri,
+        ...(attrs.mime_type ? { mimeType: attrs.mime_type } : {}),
+        ...(attrs.title ? { title: attrs.title } : {}),
+        ...(!selfClosing && innerBody.length > 0
+          ? { description: innerBody }
+          : {}),
+      }
+    }
+
+    if (!part) {
+      cursor = tagEnd
+      continue
+    }
+
+    if (tagStart > cursor) {
+      pushTextChunk(rawText.slice(cursor, tagStart))
+    }
+    out.push(part)
+    foundStructured = true
+    cursor = blockEnd
+  }
+
+  if (!foundStructured) return null
+  if (cursor < rawText.length) {
+    pushTextChunk(rawText.slice(cursor))
+  }
+  return out.length > 0 ? out : null
+}
+
+/**
+ * Expand any DSH-serialized inline context XML tags inside `text` entries of a
+ * `MetisPromptContentPart[]` list while keeping all other parts intact in order.
+ */
+export function expandInlineContextTagsInContentParts(
+  parts: readonly MetisPromptContentPart[],
+): MetisPromptContentPart[] {
+  const out: MetisPromptContentPart[] = []
+  for (const part of parts) {
+    if (part.type === 'text') {
+      const parsed = parseInlineContextPartsFromText(part.text)
+      if (parsed && parsed.length > 0) {
+        out.push(...parsed)
+        continue
+      }
+    }
+    out.push({ ...part })
+  }
+  return out
 }

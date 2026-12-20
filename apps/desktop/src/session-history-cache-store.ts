@@ -3,7 +3,7 @@ import { promises as fsp } from "node:fs";
 import { join } from "node:path";
 import { resolveMetisHome } from "./config-store.js";
 
-export const SESSION_HISTORY_CACHE_SCHEMA_VERSION = 1 as const;
+export const SESSION_HISTORY_CACHE_SCHEMA_VERSION = 2 as const;
 export const DEFAULT_MAX_SESSIONS_PER_HOST = 50;
 export const DEFAULT_MAX_TOTAL_BYTES = 20 * 1024 * 1024; // 20 MiB
 

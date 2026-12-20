@@ -6,13 +6,16 @@ import {
   buildSubagentForest,
   computeSubtreeUrgentStatus,
   countSubtreeBusySessions,
+  DEFAULT_SUBAGENT_PEEK_LIMIT,
   filterForestByQuery,
   flattenVisibleSubagents,
   formatSubagentDuration,
+  formatSubagentSummaryTooltip,
   getSubagentDisplayTitle,
   getSubagentModeHint,
   isSubagentParentExpanded,
   isSubagentSession,
+  selectVisibleSubagentChildren,
 } from "../renderer/components/sidebar-subagent-utils.ts";
 
 function makeSession(
@@ -83,7 +86,7 @@ test("buildSubagentForest groups strictly via origin === 'subagent', preserves f
   );
   assert.deepEqual(
     (forest.childrenByParent.get("root") ?? []).map((s) => s.id),
-    ["sub-1", "sub-2"],
+    ["sub-2", "sub-1"],
   );
   assert.deepEqual(
     (forest.childrenByParent.get("sub-2") ?? []).map((s) => s.id),
@@ -484,4 +487,319 @@ test("session-tree helpers cascade descendants, detect subtree busy, self-heal a
     ["arch-root", "orphan-sub"],
   );
   assert.equal(topLevel.subagentCountByRootId.get("arch-root"), 1);
+});
+
+test("buildSubagentForest deterministically sorts children and nested grandchildren by attention > running > error > settled and recency desc", () => {
+  const root = makeSession("root", {
+    title: "Orchestrator",
+    subagentChildren: [
+      { id: "sub-settled-catalog-new", mode: "one-shot", createdAt: 9_500 },
+      { id: "sub-settled-catalog-old", mode: "one-shot", createdAt: 1_500 },
+    ],
+  });
+
+  // Intentionally scrambled input order across all 4 priority tiers
+  const settledOld = makeSession("sub-settled-old", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "idle",
+    updatedAtMs: 2_000,
+  });
+  const settledCatalogOld = makeSession("sub-settled-catalog-old", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "idle",
+  });
+  const settledCatalogNew = makeSession("sub-settled-catalog-new", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "idle",
+  });
+  const settledTieB = makeSession("sub-tie-b", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "idle",
+    updatedAtMs: 500,
+  });
+  const settledTieA = makeSession("sub-tie-a", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "idle",
+    updatedAtMs: 500,
+  });
+  const errViaTiming = makeSession("sub-err-timing", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "idle",
+    updatedAtMs: 4_000,
+    subagentTiming: { settledMs: 1_200, lastTurnCompleted: false },
+  });
+  const errViaMap = makeSession("sub-err-map", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "idle",
+    updatedAtMs: 6_000,
+  });
+  const runOld = makeSession("sub-run-old", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "running",
+    updatedAtMs: 3_000,
+  });
+  const runNew = makeSession("sub-run-new", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "running",
+    updatedAtMs: 8_000,
+  });
+  const attnOld = makeSession("sub-attn-old", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "approval",
+    updatedAtMs: 1_000,
+  });
+  const attnNew = makeSession("sub-attn-new", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "question",
+    updatedAtMs: 7_000,
+  });
+
+  // Nested grandchildren under sub-run-old (also scrambled)
+  const grandSettled = makeSession("g-settled", {
+    origin: "subagent",
+    parentSessionId: "sub-run-old",
+    status: "idle",
+    updatedAtMs: 9_000,
+  });
+  const grandErr = makeSession("g-err", {
+    origin: "subagent",
+    parentSessionId: "sub-run-old",
+    status: "idle",
+    updatedAtMs: 2_000,
+    subagentTiming: { settledMs: 500, lastTurnCompleted: false },
+  });
+  const grandRun = makeSession("g-run", {
+    origin: "subagent",
+    parentSessionId: "sub-run-old",
+    status: "running",
+    updatedAtMs: 1_000,
+  });
+  const grandAttn = makeSession("g-attn", {
+    origin: "subagent",
+    parentSessionId: "sub-run-old",
+    status: "approval",
+    updatedAtMs: 500,
+  });
+
+  const sessions = [
+    root,
+    settledTieB,
+    settledOld,
+    settledCatalogOld,
+    errViaTiming,
+    runOld,
+    settledCatalogNew,
+    errViaMap,
+    attnOld,
+    settledTieA,
+    runNew,
+    attnNew,
+    grandSettled,
+    grandErr,
+    grandRun,
+    grandAttn,
+  ];
+  const forest = buildSubagentForest(sessions, {
+    sessionErrorsBySession: { "sub-err-map": "tool timeout" },
+  });
+
+  // Note: sub-run-old owns grandAttn (approval) + grandSettled (updatedAtMs 9000),
+  // so sub-run-old is elevated to Tier 1 (attention) with effective recency 9000!
+  assert.deepEqual(
+    (forest.childrenByParent.get("root") ?? []).map((s) => s.id),
+    [
+      "sub-run-old",
+      "sub-attn-new",
+      "sub-attn-old",
+      "sub-run-new",
+      "sub-err-map",
+      "sub-err-timing",
+      "sub-settled-catalog-new",
+      "sub-settled-old",
+      "sub-settled-catalog-old",
+      "sub-tie-a",
+      "sub-tie-b",
+    ],
+  );
+
+  // Grandchildren under sub-run-old are recursively priority-sorted
+  assert.deepEqual(
+    (forest.childrenByParent.get("sub-run-old") ?? []).map((s) => s.id),
+    ["g-attn", "g-run", "g-err", "g-settled"],
+  );
+
+  // Reversed input order produces the exact same deterministic ordering
+  const reversedForest = buildSubagentForest([...sessions].reverse(), {
+    sessionErrorsBySession: { "sub-err-map": "tool timeout" },
+  });
+  assert.deepEqual(
+    (reversedForest.childrenByParent.get("root") ?? []).map((s) => s.id),
+    (forest.childrenByParent.get("root") ?? []).map((s) => s.id),
+  );
+
+  // Summary counts track attention, running, error, and settled breakdown accurately
+  const rootSummary = forest.summaryByParent.get("root");
+  assert.ok(rootSummary);
+  assert.equal(rootSummary.total, 15);
+  assert.equal(rootSummary.attentionCount, 3);
+  assert.equal(rootSummary.runningCount, 3);
+  assert.equal(rootSummary.errorCount, 3);
+  assert.equal(
+    formatSubagentSummaryTooltip(rootSummary),
+    "运行中 3 · 待处理 3 · 失败 3 · 已完成 6 · 点击展开/收起子代理",
+  );
+
+  // filterForestByQuery preserves error classification
+  const filtered = filterForestByQuery(forest, "sub-err-map");
+  assert.equal(filtered.forest.errorSessionIds.has("sub-err-map"), true);
+  assert.equal(filtered.forest.summaryByParent.get("root")?.errorCount, 1);
+});
+
+test("selectVisibleSubagentChildren implements Strategy A (Active Peek max 3 + selected settled context + Bounded Expand)", () => {
+  const root = makeSession("root");
+  const attn1 = makeSession("attn-1", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "approval",
+    updatedAtMs: 1_000,
+  });
+  const run1 = makeSession("run-1", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "running",
+    updatedAtMs: 5_000,
+  });
+  const run2 = makeSession("run-2", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "running",
+    updatedAtMs: 4_000,
+  });
+  const run3 = makeSession("run-3", {
+    origin: "subagent",
+    parentSessionId: "root",
+    status: "running",
+    updatedAtMs: 3_000,
+  });
+  const settled1 = makeSession("done-1", {
+    origin: "subagent",
+    parentSessionId: "root",
+    subagentMode: "one-shot",
+    status: "idle",
+    updatedAtMs: 9_000,
+  });
+  const settled2 = makeSession("done-2", {
+    origin: "subagent",
+    parentSessionId: "root",
+    subagentMode: "one-shot",
+    status: "idle",
+    updatedAtMs: 8_000,
+  });
+
+  assert.equal(DEFAULT_SUBAGENT_PEEK_LIMIT, 3);
+
+  // 1. Completed-only children stay tucked away (not auto-expanded)
+  const settledOnlyForest = buildSubagentForest([root, settled1, settled2]);
+  assert.deepEqual(
+    selectVisibleSubagentChildren("root", settledOnlyForest, {
+      activeSessionId: "root",
+    }),
+    { visibleChildren: [], hiddenCount: 2, isPeekMode: false },
+  );
+
+  // 2. Active selected settled child stays visible in peek mode while sibling stays tucked
+  const selectedSettledPeek = selectVisibleSubagentChildren(
+    "root",
+    settledOnlyForest,
+    { activeSessionId: "done-2" },
+  );
+  assert.deepEqual(
+    selectedSettledPeek.visibleChildren.map((s) => s.id),
+    ["done-2"],
+  );
+  assert.equal(selectedSettledPeek.hiddenCount, 1);
+  assert.equal(selectedSettledPeek.isPeekMode, true);
+
+  // 3. 4 active + 2 settled -> Active Peek caps at top 3 active (attn-1, run-1, run-2), hides 3
+  const mixedForest = buildSubagentForest([
+    root,
+    settled1,
+    settled2,
+    run3,
+    run2,
+    run1,
+    attn1,
+  ]);
+  const peeked = selectVisibleSubagentChildren("root", mixedForest, {
+    activeSessionId: "root",
+  });
+  assert.deepEqual(
+    peeked.visibleChildren.map((s) => s.id),
+    ["attn-1", "run-1", "run-2"],
+  );
+  assert.equal(peeked.hiddenCount, 3);
+  assert.equal(peeked.isPeekMode, true);
+
+  // 4. Active Peek + currently selected settled child keeps visual context
+  const peekWithSelectedSettled = selectVisibleSubagentChildren(
+    "root",
+    mixedForest,
+    { activeSessionId: "done-2" },
+  );
+  assert.deepEqual(
+    peekWithSelectedSettled.visibleChildren.map((s) => s.id),
+    ["attn-1", "run-1", "run-2", "done-2"],
+  );
+  assert.equal(peekWithSelectedSettled.hiddenCount, 2);
+  assert.equal(peekWithSelectedSettled.isPeekMode, true);
+
+  // 5. Manual expand shows all sorted children without peek mode
+  const expanded = selectVisibleSubagentChildren("root", mixedForest, {
+    manualOverrides: { root: true },
+  });
+  assert.deepEqual(
+    expanded.visibleChildren.map((s) => s.id),
+    ["attn-1", "run-1", "run-2", "run-3", "done-1", "done-2"],
+  );
+  assert.equal(expanded.hiddenCount, 0);
+  assert.equal(expanded.isPeekMode, false);
+
+  // 6. Search filter match expands all matching children without peek mode
+  const filterExpanded = selectVisibleSubagentChildren("root", mixedForest, {
+    filterMatchedParents: new Set(["root"]),
+  });
+  assert.equal(filterExpanded.visibleChildren.length, 6);
+  assert.equal(filterExpanded.hiddenCount, 0);
+  assert.equal(filterExpanded.isPeekMode, false);
+
+  // 7. Manual collapse hides all children even when active
+  const collapsed = selectVisibleSubagentChildren("root", mixedForest, {
+    activeSessionId: "attn-1",
+    manualOverrides: { root: false },
+  });
+  assert.deepEqual(collapsed, {
+    visibleChildren: [],
+    hiddenCount: 6,
+    isPeekMode: false,
+  });
+
+  // 8. flattenVisibleSubagents stays strictly synchronized with peek selection
+  const flatPeek = flattenVisibleSubagents("root", mixedForest, {
+    activeSessionId: "root",
+  });
+  assert.deepEqual(
+    flatPeek.map((r) => r.session.id),
+    ["attn-1", "run-1", "run-2"],
+  );
 });

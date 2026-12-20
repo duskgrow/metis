@@ -7,12 +7,19 @@ import {
   type SlashCommandSource,
 } from "@metis/protocol/runtime";
 import { serializePromptWithAttachments } from "./context-serialization";
+import {
+  classifySlashCommandCategory,
+  parseSlashCommandInvocation,
+} from "./tool-call-classifier";
 import type {
+  AuditReceipt,
   ComposerAttachment,
   MessageItem,
   PermissionMode,
   SessionItem,
 } from "./types";
+
+export { classifySlashCommandCategory, parseSlashCommandInvocation };
 
 export const SLASH_COMMAND_ATTACHMENTS_UNSUPPORTED_ERROR =
   "当前斜杠命令不支持附带上下文附件，请先移除附件后再试";
@@ -529,6 +536,32 @@ export function commandReceiptsMatch(
   return !authName && Boolean(optName);
 }
 
+function normalizeCommandReceipt(receipt: AuditReceipt): AuditReceipt {
+  if (receipt.kind !== "command") return receipt;
+  const parsedLine = receipt.commandLine
+    ? parseSlashCommandInvocation(receipt.commandLine, receipt.commandCategory)
+    : undefined;
+  const rawName =
+    receipt.commandName ??
+    parsedLine?.commandName ??
+    (receipt.title?.startsWith("/") ? receipt.title.slice(1) : undefined);
+  const cleanedName = rawName?.trim().replace(/^\/+/, "");
+  const commandName = cleanedName ? cleanedName : undefined;
+  const rawArgs = receipt.commandArgs ?? parsedLine?.commandArgs;
+  const commandArgs = rawArgs?.trim() ? rawArgs.trim() : undefined;
+  const commandCategory =
+    receipt.commandCategory ??
+    (commandName
+      ? classifySlashCommandCategory(commandName)
+      : parsedLine?.commandCategory ?? "query");
+  return {
+    ...receipt,
+    ...(commandName ? { commandName } : {}),
+    ...(commandArgs ? { commandArgs } : {}),
+    commandCategory,
+  };
+}
+
 /**
  * Insert or merge a command receipt message into a session message list while
  * deduplicating optimistic (`cmd-opt-*`) and authoritative (`cmd-*`) receipts.
@@ -542,41 +575,72 @@ export function upsertCommandReceiptMessage(
     return true;
   }
 
+  const normalizedIncoming: MessageItem = {
+    ...incoming,
+    receipt: normalizeCommandReceipt(incoming.receipt),
+  };
+
   const exactIdx = list.findIndex(
     (m) =>
-      m.id === incoming.id ||
-      (Boolean(incoming.receipt?.commandId) &&
-        m.receipt?.commandId === incoming.receipt?.commandId),
+      m.id === normalizedIncoming.id ||
+      (Boolean(normalizedIncoming.receipt?.commandId) &&
+        m.receipt?.commandId === normalizedIncoming.receipt?.commandId),
   );
   if (exactIdx >= 0) {
     const existing = list[exactIdx]!;
     list[exactIdx] = {
-      ...incoming,
+      ...normalizedIncoming,
       renderKey: existing.renderKey ?? existing.id,
+      receipt: normalizeCommandReceipt({
+        ...normalizedIncoming.receipt!,
+        ...(normalizedIncoming.receipt?.commandName
+          ? {}
+          : existing.receipt?.commandName
+            ? { commandName: existing.receipt.commandName }
+            : {}),
+        ...(normalizedIncoming.receipt?.commandArgs
+          ? {}
+          : existing.receipt?.commandArgs
+            ? { commandArgs: existing.receipt.commandArgs }
+            : {}),
+        ...(normalizedIncoming.receipt?.commandCategory
+          ? { commandCategory: normalizedIncoming.receipt.commandCategory }
+          : existing.receipt?.commandCategory
+            ? { commandCategory: existing.receipt.commandCategory }
+            : {}),
+      }),
     };
     return true;
   }
 
-  const incomingIsOpt = isOptimisticCommandReceipt(incoming);
+  const incomingIsOpt = isOptimisticCommandReceipt(normalizedIncoming);
   const lookbackStart = Math.max(0, list.length - 6);
   for (let i = list.length - 1; i >= lookbackStart; i -= 1) {
     const existing = list[i];
-    if (!existing || !commandReceiptsMatch(existing, incoming)) continue;
+    if (!existing || !commandReceiptsMatch(existing, normalizedIncoming)) continue;
     if (incomingIsOpt) {
       // Authoritative DSH command/done already arrived first; keep authoritative id
       // while preserving a clearer platform title/detail if `/plan` mapped to `/permission`.
-      const optName = normalizedCommandReceiptName(incoming);
+      const optName = normalizedCommandReceiptName(normalizedIncoming);
       const authName = normalizedCommandReceiptName(existing);
       if (optName === "plan" && authName === "permission" && existing.receipt) {
         list[i] = {
           ...existing,
-          content: incoming.content || existing.content,
-          receipt: {
+          content: normalizedIncoming.content || existing.content,
+          receipt: normalizeCommandReceipt({
             ...existing.receipt,
-            title: incoming.receipt.title ?? existing.receipt.title,
-            commandName: incoming.receipt.commandName ?? existing.receipt.commandName,
-            detail: incoming.receipt.detail ?? existing.receipt.detail,
-          },
+            title: normalizedIncoming.receipt?.title ?? existing.receipt.title,
+            commandName:
+              normalizedIncoming.receipt?.commandName ??
+              existing.receipt.commandName,
+            commandArgs:
+              normalizedIncoming.receipt?.commandArgs ??
+              existing.receipt.commandArgs,
+            commandCategory:
+              normalizedIncoming.receipt?.commandCategory ??
+              existing.receipt.commandCategory,
+            detail: normalizedIncoming.receipt?.detail ?? existing.receipt.detail,
+          }),
         };
         return true;
       }
@@ -584,28 +648,44 @@ export function upsertCommandReceiptMessage(
     }
     // Authoritative receipt arriving after local optimistic receipt: upgrade in place.
     const optName = normalizedCommandReceiptName(existing);
-    const authName = normalizedCommandReceiptName(incoming);
+    const authName = normalizedCommandReceiptName(normalizedIncoming);
     const keepPlanTitle = optName === "plan" && authName === "permission";
     list[i] = {
-      ...incoming,
+      ...normalizedIncoming,
       renderKey: existing.renderKey ?? existing.id,
-      content: keepPlanTitle ? existing.content : incoming.content,
-      receipt: {
-        ...incoming.receipt,
+      content: keepPlanTitle ? existing.content : normalizedIncoming.content,
+      receipt: normalizeCommandReceipt({
+        ...normalizedIncoming.receipt!,
         ...(keepPlanTitle && existing.receipt
           ? {
               title: existing.receipt.title,
               commandName: existing.receipt.commandName,
+              commandArgs: existing.receipt.commandArgs,
+              commandCategory: existing.receipt.commandCategory,
               detail: existing.receipt.detail,
             }
-          : {}),
-        hostLabel: incoming.receipt.hostLabel || existing.receipt?.hostLabel || "",
-        cwd: incoming.receipt.cwd ?? existing.receipt?.cwd,
-      },
+          : {
+              ...(normalizedIncoming.receipt?.commandName
+                ? {}
+                : existing.receipt?.commandName
+                  ? { commandName: existing.receipt.commandName }
+                  : {}),
+              ...(normalizedIncoming.receipt?.commandArgs
+                ? {}
+                : existing.receipt?.commandArgs
+                  ? { commandArgs: existing.receipt.commandArgs }
+                  : {}),
+            }),
+        hostLabel:
+          normalizedIncoming.receipt!.hostLabel ||
+          existing.receipt?.hostLabel ||
+          "",
+        cwd: normalizedIncoming.receipt!.cwd ?? existing.receipt?.cwd,
+      }),
     };
     return true;
   }
 
-  list.push(incoming);
+  list.push(normalizedIncoming);
   return true;
 }

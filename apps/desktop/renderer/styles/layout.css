@@ -47,6 +47,8 @@ button,
 .md-code-block pre ::selection,
 .files-code-scroll ::selection,
 .diff-hunks-scroll ::selection,
+.artifacts-text-pre::selection,
+.artifacts-text-pre ::selection,
 .tool-pre::selection,
 .tool-pre ::selection,
 .tool-io-pre::selection,
@@ -65,7 +67,9 @@ html[data-select-drag-scope="conversation"]
 html[data-select-drag-scope="files"]
   [data-select-scope]:not([data-select-scope="files"]),
 html[data-select-drag-scope="diff"]
-  [data-select-scope]:not([data-select-scope="diff"]) {
+  [data-select-scope]:not([data-select-scope="diff"]),
+html[data-select-drag-scope="artifact"]
+  [data-select-scope]:not([data-select-scope="artifact"]) {
   user-select: none !important;
   -webkit-user-select: none !important;
 }
@@ -77,6 +81,9 @@ html[data-select-drag-scope="files"]
   *,
 html[data-select-drag-scope="diff"]
   [data-select-scope]:not([data-select-scope="diff"])
+  *,
+html[data-select-drag-scope="artifact"]
+  [data-select-scope]:not([data-select-scope="artifact"])
   * {
   user-select: none !important;
   -webkit-user-select: none !important;

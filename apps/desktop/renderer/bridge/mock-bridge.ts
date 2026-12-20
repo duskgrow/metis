@@ -698,10 +698,20 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         }
       }
       const trimmed = content.trim();
-      if (!trimmed && (!opts?.attachments || opts.attachments.length === 0))
+      const incomingContentParts =
+        opts?.contentParts && opts.contentParts.length > 0
+          ? structuredClone(opts.contentParts)
+          : undefined;
+      if (
+        !trimmed &&
+        (!opts?.attachments || opts.attachments.length === 0) &&
+        !incomingContentParts
+      )
         return;
 
-      const parsedSlash = parseSlashCommandLine(content);
+      const parsedSlash = incomingContentParts
+        ? undefined
+        : parseSlashCommandLine(content);
       const sessionBefore =
         draft ?? state.sessions.find((s) => s.id === sessionId);
       const attachments =
@@ -1275,8 +1285,11 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         ...(contextAttachments.length > 0
           ? { attachments: contextAttachments }
           : {}),
-        ...(mockMediaAttachments.length > 0
+        ...(mockMediaAttachments.length > 0 && !incomingContentParts
           ? { mediaAttachments: mockMediaAttachments }
+          : {}),
+        ...(incomingContentParts && incomingContentParts.length > 0
+          ? { contentParts: incomingContentParts }
           : {}),
       });
       state.messagesBySession[targetSessionId] = list;

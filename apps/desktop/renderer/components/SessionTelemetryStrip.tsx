@@ -190,7 +190,7 @@ export function SessionTelemetryStrip({
           <div className="sts-left">
             {hasModelBadge && (
               <span
-                className="sts-model-badge"
+                className="sts-model-badge tnum"
                 data-testid="sts-model-badge"
                 title={modelBadgeTitle}
               >
@@ -198,13 +198,26 @@ export function SessionTelemetryStrip({
                   {session.model ?? "—"}
                 </span>
                 {session.effort && (
-                  <span className="sts-effort-chip mono">{session.effort}</span>
+                  <>
+                    <span className="sts-sep" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="sts-effort-chip mono">
+                      {session.effort}
+                    </span>
+                  </>
                 )}
+              </span>
+            )}
+            {hasModelBadge && queuedCount > 0 && (
+              <span className="sts-sep" aria-hidden="true">
+                ·
               </span>
             )}
             {queuedCount > 0 ? (
               <span className="sts-queued-pill tnum">
-                排队中 {queuedCount} 条
+                <span className="sts-queued-dot" aria-hidden="true" />
+                <span>排队 {queuedCount} 条</span>
               </span>
             ) : !hasModelBadge &&
               activeModelsCount === 0 &&
@@ -317,6 +330,12 @@ export function SessionTelemetryStrip({
               </div>
             )}
 
+            {showTps && showCache && (
+              <span className="sts-sep" aria-hidden="true">
+                ·
+              </span>
+            )}
+
             {showCache && (
               <div className="sb-anchor">
                 <button
@@ -367,6 +386,12 @@ export function SessionTelemetryStrip({
                   </div>
                 )}
               </div>
+            )}
+
+            {(showTps || showCache) && showContext && (
+              <span className="sts-sep" aria-hidden="true">
+                ·
+              </span>
             )}
 
             {showContext && (

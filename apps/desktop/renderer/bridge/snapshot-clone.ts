@@ -114,6 +114,9 @@ function cloneMessageItem(msg: MessageItem): MessageItem {
           })),
         }
       : {}),
+    ...(msg.contentParts
+      ? { contentParts: msg.contentParts.map((part) => ({ ...part })) }
+      : {}),
     ...(msg.deliverables
       ? { deliverables: msg.deliverables.map((d) => ({ ...d })) }
       : {}),

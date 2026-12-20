@@ -1806,3 +1806,349 @@ test("Sidebar renders 4-tier status groups with unread dot, project priority ord
     h.unmount();
   }
 });
+
+test("Sidebar renders borderless subagent state glyphs without active/total fractions, Active Peek cap + inline expand-more, and slim child rows with hover-only metrics", () => {
+  const parentAttn = makeSession("p-attn", {
+    title: "Parent Attention",
+    updatedAtMs: 50_000,
+  });
+  const attnChild = makeSession("c-attn", {
+    title: "Approve migration",
+    origin: "subagent",
+    parentSessionId: "p-attn",
+    status: "approval",
+    updatedAtMs: 10_000,
+  });
+  const runChild1 = makeSession("c-run-1", {
+    title: "Run tests",
+    origin: "subagent",
+    parentSessionId: "p-attn",
+    status: "running",
+    elapsed: "18s",
+    updatedAtMs: 30_000,
+  });
+  const runChild2 = makeSession("c-run-2", {
+    title: "Lint code",
+    origin: "subagent",
+    parentSessionId: "p-attn",
+    status: "running",
+    elapsed: "9s",
+    updatedAtMs: 25_000,
+  });
+  const runChild3 = makeSession("c-run-3", {
+    title: "Build bundle",
+    origin: "subagent",
+    parentSessionId: "p-attn",
+    status: "running",
+    elapsed: "4s",
+    updatedAtMs: 20_000,
+  });
+  const errChild = makeSession("c-err", {
+    title: "Failed checker",
+    origin: "subagent",
+    parentSessionId: "p-attn",
+    status: "idle",
+    updatedAtMs: 22_000,
+    subagentTiming: { settledMs: 3_000, lastTurnCompleted: false },
+  });
+  const doneChildren = [1, 2, 3, 4].map((n) =>
+    makeSession(`c-done-${n}`, {
+      title: `Completed one-shot ${n}`,
+      origin: "subagent",
+      parentSessionId: "p-attn",
+      subagentMode: "one-shot",
+      status: "idle",
+      updatedAtMs: 1_000 + n * 100,
+      subagentTiming: { settledMs: 2_000, lastTurnCompleted: true },
+    }),
+  );
+
+  // Second parent: running only (no attention)
+  const parentRun = makeSession("p-run", {
+    title: "Parent Running",
+    updatedAtMs: 40_000,
+  });
+  const runOnlyA = makeSession("r-a", {
+    title: "Worker A",
+    origin: "subagent",
+    parentSessionId: "p-run",
+    status: "running",
+    updatedAtMs: 5_000,
+  });
+  const runOnlyB = makeSession("r-b", {
+    title: "Worker B",
+    origin: "subagent",
+    parentSessionId: "p-run",
+    status: "running",
+    updatedAtMs: 4_000,
+  });
+  const runOnlyDone = makeSession("r-done", {
+    title: "Worker Done",
+    origin: "subagent",
+    parentSessionId: "p-run",
+    subagentMode: "one-shot",
+    status: "idle",
+    updatedAtMs: 3_000,
+  });
+
+  // Third parent: all settled (completed one-shot children stay tucked away!)
+  const parentSettled = makeSession("p-settled", {
+    title: "Parent Settled",
+    updatedAtMs: 30_000,
+  });
+  const settledOnlyChildren = [1, 2, 3, 4, 5].map((n) =>
+    makeSession(`s-done-${n}`, {
+      title: `Settled child ${n}`,
+      origin: "subagent",
+      parentSessionId: "p-settled",
+      subagentMode: "one-shot",
+      status: "idle",
+      updatedAtMs: 1_000 + n * 100,
+    }),
+  );
+
+  const h = mountSidebar({
+    initialSnapshot: makeSnapshot({
+      activeSessionId: "p-settled",
+      sessions: [
+        parentAttn,
+        ...doneChildren,
+        errChild,
+        runChild3,
+        runChild2,
+        runChild1,
+        attnChild,
+        parentRun,
+        runOnlyDone,
+        runOnlyB,
+        runOnlyA,
+        parentSettled,
+        ...settledOnlyChildren,
+      ],
+    }),
+  });
+
+  try {
+    // 1. Attention parent: borderless indicator shows ONLY attention count ("1", NO "/total")
+    const pAttnRow = h.container.querySelector('[data-session-id="p-attn"]');
+    assert.ok(pAttnRow);
+    const attnPill = pAttnRow.querySelector('[data-testid="subagent-toggle-pill"]');
+    assert.ok(attnPill);
+    assert.equal(attnPill.textContent.trim(), "1");
+    assert.equal(attnPill.textContent.includes("/"), false);
+    assert.ok(attnPill.querySelector(".subagent-pill-dot.is-approval"));
+    assert.equal(
+      attnPill.getAttribute("title"),
+      "运行中 3 · 待处理 1 · 失败 1 · 已完成 4 · 点击展开/收起子代理",
+    );
+
+    // 2. Running-only parent: indicator shows ONLY running count ("2", NO "/total")
+    const pRunRow = h.container.querySelector('[data-session-id="p-run"]');
+    assert.ok(pRunRow);
+    const runPill = pRunRow.querySelector('[data-testid="subagent-toggle-pill"]');
+    assert.ok(runPill);
+    assert.equal(runPill.textContent.trim(), "2");
+    assert.equal(runPill.textContent.includes("/"), false);
+    assert.ok(runPill.querySelector(".subagent-pill-dot.is-working.pulse-dot"));
+    assert.equal(
+      runPill.getAttribute("title"),
+      "运行中 2 · 已完成 1 · 点击展开/收起子代理",
+    );
+
+    // 3. Settled parent: muted chevron + total ("5"), children stay tucked away (not auto-expanded)
+    const pSettledRow = h.container.querySelector('[data-session-id="p-settled"]');
+    assert.ok(pSettledRow);
+    const settledPill = pSettledRow.querySelector(
+      '[data-testid="subagent-toggle-pill"]',
+    );
+    assert.ok(settledPill);
+    assert.equal(settledPill.textContent.trim(), "5");
+    assert.ok(settledPill.querySelector(".subagent-pill-icon"));
+    assert.equal(
+      settledPill.getAttribute("title"),
+      "已完成 5 · 点击展开/收起子代理",
+    );
+    assert.equal(
+      h.container.querySelector('[data-testid="subagent-children-p-settled"]'),
+      null,
+      "completed one-shot children must stay tucked away by default",
+    );
+
+    // 4. Active Peek on p-attn caps at top 3 active (c-attn, c-run-1, c-run-2) + quiet inline expand row
+    const peekGroup = h.container.querySelector(
+      '[data-testid="subagent-children-p-attn"]',
+    );
+    assert.ok(peekGroup);
+    assert.equal(peekGroup.getAttribute("data-subagent-peek"), "true");
+    assert.equal(peekGroup.className.includes("is-peek"), true);
+    const peekedIds = peekGroup
+      .querySelectorAll("[data-session-id]")
+      .map((el) => el.getAttribute("data-session-id"));
+    assert.deepEqual(peekedIds, ["c-attn", "c-run-1", "c-run-2"]);
+
+    const peekMoreBtn = peekGroup.querySelector(
+      '[data-testid="subagent-peek-more-p-attn"]',
+    );
+    assert.ok(peekMoreBtn, "quiet inline expand affordance should render in peek mode");
+    assert.equal(peekMoreBtn.textContent.trim(), "查看其余 6 个");
+
+    // 5. Slim child row keeps .session-line1 clean and moves metric into hover overlay
+    const runRow1 = peekGroup.querySelector('[data-session-id="c-run-1"]');
+    assert.ok(runRow1);
+    assert.equal(
+      runRow1.querySelector(".session-line1 .session-metric"),
+      null,
+      "nested subagent row must not crowd .session-line1 with resting metrics",
+    );
+    const hoverMetric = runRow1.querySelector(
+      ".session-hover-actions .subagent-hover-metric.metric-working",
+    );
+    assert.ok(hoverMetric, "hover-only metric should live inside .session-hover-actions");
+    assert.equal(hoverMetric.textContent.trim(), "18s");
+
+    // 6. Clicking inline "查看其余 6 个" toggles manual bounded expand showing all 9 priority-sorted children
+    h.clickElement(peekMoreBtn);
+    const expandedGroup = h.container.querySelector(
+      '[data-testid="subagent-children-p-attn"]',
+    );
+    assert.ok(expandedGroup);
+    assert.equal(expandedGroup.getAttribute("data-subagent-peek"), null);
+    assert.equal(expandedGroup.className.includes("is-peek"), false);
+    assert.equal(
+      expandedGroup.querySelector('[data-testid="subagent-peek-more-p-attn"]'),
+      null,
+      "inline expand affordance disappears once fully expanded",
+    );
+    const expandedIds = expandedGroup
+      .querySelectorAll("[data-session-id]")
+      .map((el) => el.getAttribute("data-session-id"));
+    assert.deepEqual(expandedIds, [
+      "c-attn",
+      "c-run-1",
+      "c-run-2",
+      "c-run-3",
+      "c-err",
+      "c-done-4",
+      "c-done-3",
+      "c-done-2",
+      "c-done-1",
+    ]);
+
+    // Failed subagent shows error dot + hover error label
+    const errRow = expandedGroup.querySelector('[data-session-id="c-err"]');
+    assert.ok(errRow);
+    assert.ok(errRow.querySelector('[data-testid="subagent-error-dot"]'));
+    assert.equal(
+      errRow.querySelector(".session-hover-actions .metric-error")?.textContent.trim(),
+      "失败",
+    );
+  } finally {
+    h.unmount();
+  }
+});
+
+test("Sidebar keyboard navigation stays strictly synchronized with visibleChildren and skips hidden/collapsed subagents", () => {
+  const selectedIds: string[] = [];
+  const p1 = makeSession("p1", { title: "First Parent", updatedAtMs: 50_000 });
+  const r1 = makeSession("p1-run-1", {
+    title: "Active 1",
+    origin: "subagent",
+    parentSessionId: "p1",
+    status: "running",
+    updatedAtMs: 40_000,
+  });
+  const r2 = makeSession("p1-run-2", {
+    title: "Active 2",
+    origin: "subagent",
+    parentSessionId: "p1",
+    status: "running",
+    updatedAtMs: 39_000,
+  });
+  const r3 = makeSession("p1-run-3", {
+    title: "Active 3",
+    origin: "subagent",
+    parentSessionId: "p1",
+    status: "running",
+    updatedAtMs: 38_000,
+  });
+  const r4Hidden = makeSession("p1-run-4-hidden", {
+    title: "Active 4 Capped",
+    origin: "subagent",
+    parentSessionId: "p1",
+    status: "running",
+    updatedAtMs: 37_000,
+  });
+  const doneHidden = makeSession("p1-done-hidden", {
+    title: "Settled Hidden",
+    origin: "subagent",
+    parentSessionId: "p1",
+    status: "idle",
+    updatedAtMs: 36_000,
+  });
+  const p2 = makeSession("p2", { title: "Second Parent", updatedAtMs: 20_000 });
+
+  const h = mountSidebar({
+    initialSnapshot: makeSnapshot({
+      activeSessionId: "p2",
+      sessions: [p1, r1, r2, r3, r4Hidden, doneHidden, p2],
+    }),
+    onSelectSession: (id) => selectedIds.push(id),
+  });
+
+  try {
+    const pressKey = (key: string) => {
+      const target =
+        (h.win.document.activeElement as MiniElement | null) ?? h.container;
+      act(() => {
+        target.dispatchEvent(
+          new MiniEvent("keydown", { bubbles: true, cancelable: true, key }),
+        );
+      });
+    };
+
+    // Focus p1 and step down with ArrowDown across visible rows (p1 -> r1 -> r2 -> r3 -> p2)
+    const p1Row = h.container.querySelector('[data-session-id="p1"]');
+    assert.ok(p1Row);
+    act(() => {
+      p1Row.focus();
+    });
+
+    const visited: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      pressKey("ArrowDown");
+      const activeEl = h.win.document.activeElement as MiniElement | null;
+      visited.push(activeEl?.getAttribute("data-session-id") ?? "");
+    }
+    assert.deepEqual(visited, ["p1-run-1", "p1-run-2", "p1-run-3", "p2"]);
+    // Focus-without-activate: moving cursor must NOT have called onSelectSession
+    assert.deepEqual(selectedIds, []);
+
+    // ArrowUp returns to p1-run-3, Enter activates it
+    pressKey("ArrowUp");
+    assert.equal(
+      (h.win.document.activeElement as MiniElement | null)?.getAttribute(
+        "data-session-id",
+      ),
+      "p1-run-3",
+    );
+    pressKey("Enter");
+    assert.deepEqual(selectedIds, ["p1-run-3"]);
+
+    // Collapse p1 via toggle -> ArrowDown from p1 jumps straight to p2
+    const toggle = p1Row.querySelector('[data-testid="subagent-toggle-pill"]');
+    assert.ok(toggle);
+    h.clickElement(toggle);
+    act(() => {
+      p1Row.focus();
+    });
+    pressKey("ArrowDown");
+    assert.equal(
+      (h.win.document.activeElement as MiniElement | null)?.getAttribute(
+        "data-session-id",
+      ),
+      "p2",
+    );
+  } finally {
+    h.unmount();
+  }
+});

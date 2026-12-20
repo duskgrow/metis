@@ -16,7 +16,6 @@ import {
   Bot,
   Check,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   Copy,
   CornerUpRight,
@@ -56,6 +55,7 @@ import {
   FALLBACK_METIS_PLATFORM_COMMANDS,
   slashCommandCacheKeyForSession,
 } from "../bridge/slash-commands";
+import { classifySlashCommandCategory } from "../bridge/tool-call-classifier";
 import { resolveSessionQuotaSnapshot } from "../bridge/quota-store";
 import {
   emitInfoToast,
@@ -86,6 +86,7 @@ import {
   isSessionCwdMissing,
 } from "./ArchiveView";
 import { AssistantBlocks, SystemContextRow } from "./AssistantBlocks";
+import type { FoldSignal } from "./ToolTimeline";
 import {
   dispatchOpenArtifact,
   findArtifactByQuery,
@@ -117,6 +118,14 @@ import {
   type LightboxImage,
 } from "./MediaAttachments";
 import {
+  contentPartsToComposerDraft,
+  prepareUserMessageParts,
+  summarizeUserMessagePreview,
+  UserMessageContentParts,
+  type PreparedUserMessageParts,
+} from "./UserMessageContentParts";
+import { detectPrimaryTextLang, MarkdownBody } from "./MarkdownBody";
+import {
   SelectionPopover,
   type SelectionPopoverAction,
 } from "./SelectionPopover";
@@ -124,6 +133,7 @@ import { SessionPlanStrip } from "./SessionPlanStrip";
 import { getSelectionRect } from "./selection-utils";
 import {
   createScrollFollowState,
+  distanceFromBottom,
   onContentGrowth,
   onDetachFromBottom,
   onForceStickToBottom,
@@ -157,6 +167,32 @@ import {
 import "../styles/stream.css";
 
 export { formatElapsed } from "./turn-timer-utils";
+export { detectPrimaryTextLang } from "./MarkdownBody";
+
+function extractAssistantProseText(msg: MessageItem): string {
+  if (msg.blocks && msg.blocks.length > 0) {
+    const parts: string[] = [];
+    for (const blk of msg.blocks) {
+      if (blk.kind === "text" && blk.text) parts.push(blk.text);
+    }
+    if (parts.length > 0) return parts.join("\n");
+  }
+  return msg.content;
+}
+
+function extractUserProseText(
+  msg: MessageItem,
+  preparedParts: PreparedUserMessageParts,
+): string {
+  if (preparedParts.hasStructuredParts) {
+    const parts: string[] = [];
+    for (const part of preparedParts.displayParts) {
+      if (part.type === "text" && part.text) parts.push(part.text);
+    }
+    if (parts.length > 0) return parts.join("\n");
+  }
+  return msg.content;
+}
 
 export interface FocusedMessageTarget {
   messageId: string;
@@ -715,7 +751,121 @@ function AssistantFooter({
   );
 }
 
-function ReceiptCard({
+export const STREAM_CHORD_WINDOW_MS = 400;
+
+export interface StreamFoldChordState {
+  readonly pending: "z" | null;
+  readonly startedAtMs: number;
+}
+
+export type StreamFoldChordAction =
+  | "none"
+  | "pending"
+  | "toggle-focused"
+  | "collapse-all"
+  | "expand-all";
+
+export function createStreamFoldChordState(): StreamFoldChordState {
+  return { pending: null, startedAtMs: 0 };
+}
+
+export function stepStreamFoldChord(
+  state: StreamFoldChordState,
+  key: string,
+  nowMs: number,
+  windowMs: number = STREAM_CHORD_WINDOW_MS,
+): { readonly action: StreamFoldChordAction; readonly state: StreamFoldChordState } {
+  const activePending =
+    state.pending === "z" &&
+    nowMs - state.startedAtMs >= 0 &&
+    nowMs - state.startedAtMs <= windowMs;
+
+  if (activePending) {
+    if (key === "a") {
+      return { action: "toggle-focused", state: createStreamFoldChordState() };
+    }
+    if (key === "M") {
+      return { action: "collapse-all", state: createStreamFoldChordState() };
+    }
+    if (key === "R") {
+      return { action: "expand-all", state: createStreamFoldChordState() };
+    }
+    return { action: "none", state: createStreamFoldChordState() };
+  }
+
+  if (key === "z") {
+    return {
+      action: "pending",
+      state: { pending: "z", startedAtMs: nowMs },
+    };
+  }
+  return { action: "none", state: createStreamFoldChordState() };
+}
+
+const MAX_SESSION_JUMPLIST_ENTRIES = 50;
+
+export interface SessionJumplistState {
+  readonly entries: readonly string[];
+  readonly cursor: number;
+}
+
+export function createSessionJumplistState(): SessionJumplistState {
+  return { entries: [], cursor: -1 };
+}
+
+export function pushSessionJump(
+  state: SessionJumplistState,
+  hop: { readonly fromSessionId: string; readonly toSessionId: string },
+): SessionJumplistState {
+  const from = hop.fromSessionId.trim();
+  const to = hop.toSessionId.trim();
+  if (!from || !to || from === to) return state;
+
+  const base =
+    state.cursor >= 0 ? state.entries.slice(0, state.cursor + 1) : [];
+  if (base.length === 0 || base[base.length - 1] !== from) {
+    base.push(from);
+  }
+  base.push(to);
+  const trimmed =
+    base.length > MAX_SESSION_JUMPLIST_ENTRIES
+      ? base.slice(base.length - MAX_SESSION_JUMPLIST_ENTRIES)
+      : base;
+  return {
+    entries: trimmed,
+    cursor: trimmed.length - 1,
+  };
+}
+
+export function jumpSessionBack(state: SessionJumplistState): {
+  readonly targetSessionId: string | null;
+  readonly state: SessionJumplistState;
+} {
+  if (state.cursor <= 0) {
+    return { targetSessionId: null, state };
+  }
+  const nextCursor = state.cursor - 1;
+  return {
+    targetSessionId: state.entries[nextCursor] ?? null,
+    state: { entries: state.entries, cursor: nextCursor },
+  };
+}
+
+export function jumpSessionForward(state: SessionJumplistState): {
+  readonly targetSessionId: string | null;
+  readonly state: SessionJumplistState;
+} {
+  if (state.cursor < 0 || state.cursor >= state.entries.length - 1) {
+    return { targetSessionId: null, state };
+  }
+  const nextCursor = state.cursor + 1;
+  return {
+    targetSessionId: state.entries[nextCursor] ?? null,
+    state: { entries: state.entries, cursor: nextCursor },
+  };
+}
+
+export function ReceiptCard({
   receipt,
   timestamp,
   density = "standard",
@@ -736,13 +886,108 @@ function ReceiptCard({
       (receipt.decision.includes("deny") || receipt.decision.includes("拒绝")));
   const isQ = receipt.kind === "question";
   const isCompact = density === "compact";
-  const [expanded, setExpanded] = useState(!isCompact || denied);
+
+  const commandDisplay = isCmd
+    ? receipt.commandLine?.trim() ||
+      (receipt.commandName?.trim()
+        ? `/${receipt.commandName.trim()}${receipt.commandArgs?.trim() ? ` ${receipt.commandArgs.trim()}` : ""}`
+        : receipt.title?.trim() || "命令回执")
+    : "";
+  const commandCategory = isCmd
+    ? (receipt.commandCategory ??
+      classifySlashCommandCategory(receipt.commandName || commandDisplay))
+    : undefined;
+  const isMutationRule = isCmd && commandCategory === "mutation";
+
+  const [expanded, setExpanded] = useState(
+    isMutationRule ? isCmdErr : !isCompact || denied,
+  );
   useEffect(() => {
-    setExpanded(density !== "compact" || denied);
-  }, [density, denied]);
+    setExpanded(isMutationRule ? isCmdErr : density !== "compact" || denied);
+  }, [density, denied, isCmdErr, isMutationRule]);
+
+  const stampTitle = [receipt.hostLabel, receipt.cwd, timestamp]
+    .filter((part): part is string => Boolean(part && part.trim()))
+    .join(" · ");
+
+  if (isMutationRule) {
+    const rawTitle = receipt.title?.trim() ?? "";
+    const cleanedTitle =
+      rawTitle &&
+      rawTitle !== commandDisplay &&
+      rawTitle !== `已执行 ${commandDisplay}`
+        ? rawTitle
+        : "";
+    const rawDetail = receipt.detail?.trim() ?? "";
+    const singleLineShortDetail =
+      rawDetail && !rawDetail.includes("\n") && rawDetail.length <= 72
+        ? rawDetail
+        : "";
+    const decisionFallback =
+      isCmdErr
+        ? "执行失败"
+        : receipt.decision?.trim() &&
+            receipt.decision.trim().toLowerCase() !== "success" &&
+            receipt.decision.trim().toLowerCase() !== "ok"
+          ? receipt.decision.trim()
+          : "已应用";
+    const inlineSummary =
+      cleanedTitle || singleLineShortDetail || decisionFallback;
+    const hasExpandableDetail = Boolean(
+      rawDetail && rawDetail !== inlineSummary,
+    );
+
+    return (
+      <div
+        className={`receipt-editorial-rule ${isCmdErr ? "is-error" : ""} ${isCompact ? "compact" : ""}`.trim()}
+        data-testid="command-receipt"
+        data-command-category="mutation"
+        title={stampTitle || undefined}
+      >
+        <div className="receipt-rule-row">
+          <span className="receipt-rule-line" aria-hidden="true" />
+          {hasExpandableDetail ? (
+            <button
+              type="button"
+              className="receipt-rule-center is-interactive"
+              data-stream-nav-item="true"
+              data-stream-disclosure="true"
+              aria-expanded={expanded}
+              onClick={() => setExpanded((v) => !v)}
+            >
+              <span className="receipt-rule-cmd mono">{commandDisplay}</span>
+              <span className="receipt-rule-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="receipt-rule-summary">{inlineSummary}</span>
+              <ChevronRight
+                size={11}
+                className={`tool-chevron ${expanded ? "open" : ""}`}
+                aria-hidden="true"
+              />
+            </button>
+          ) : (
+            <span className="receipt-rule-center">
+              <span className="receipt-rule-cmd mono">{commandDisplay}</span>
+              <span className="receipt-rule-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="receipt-rule-summary">{inlineSummary}</span>
+            </span>
+          )}
+          <span className="receipt-rule-line" aria-hidden="true" />
+        </div>
+        {hasExpandableDetail && expanded && (
+          <div className="tool-spine-indent receipt-rule-detail-indent">
+            <div className="receipt-detail mono">{rawDetail}</div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   const label = isCmd
-    ? receipt.title ||
-      (receipt.commandName ? `/${receipt.commandName}` : "命令回执")
+    ? commandDisplay
     : isQ
       ? `回复：${receipt.decision}`
       : denied
@@ -751,40 +996,8 @@ function ReceiptCard({
             receipt.decision.includes("本会话")
           ? "本会话允许"
           : "单次允许";
-  const badge = (
-    <span className="receipt-badge">
-      {isCmd ? (
-        isCmdErr ? (
-          <AlertCircle
-            size={13}
-            style={{ color: "var(--metis-status-danger)" }}
-          />
-        ) : (
-          <Terminal size={13} style={{ color: "var(--metis-accent)" }} />
-        )
-      ) : isQ ? (
-        <HelpCircle size={13} style={{ color: "var(--metis-accent)" }} />
-      ) : denied ? (
-        <ShieldAlert
-          size={13}
-          style={{ color: "var(--metis-status-danger)" }}
-        />
-      ) : (
-        <CheckCircle2
-          size={13}
-          style={{ color: "var(--metis-status-online)" }}
-        />
-      )}
-      <span className={isCmd ? "mono" : undefined}>{label}</span>
-    </span>
-  );
-  const stampText = [receipt.hostLabel, receipt.cwd, timestamp]
-    .filter((part): part is string => Boolean(part && part.trim()))
-    .join(" · ");
-  const stamp = stampText ? (
-    <span className="dock-stamp mono">{stampText}</span>
-  ) : null;
-  const canToggle = isCompact && Boolean(receipt.detail) && !denied;
+  const rawDetail = receipt.detail?.trim() ?? "";
+  const canToggle = isCompact && Boolean(rawDetail) && !denied;
   const toneClass = isCmd
     ? isCmdErr
       ? "deny"
@@ -794,32 +1007,76 @@ function ReceiptCard({
       : denied
         ? "deny"
         : "allow";
+
+  const headMain = (
+    <span className="receipt-log-head-main">
+      {isCmd ? (
+        isCmdErr ? (
+          <AlertCircle
+            size={12}
+            className="receipt-log-icon is-danger"
+            aria-hidden="true"
+          />
+        ) : null
+      ) : isQ ? (
+        <HelpCircle
+          size={12}
+          className="receipt-log-icon is-accent"
+          aria-hidden="true"
+        />
+      ) : denied ? (
+        <ShieldAlert
+          size={12}
+          className="receipt-log-icon is-danger"
+          aria-hidden="true"
+        />
+      ) : (
+        <CheckCircle2
+          size={12}
+          className="receipt-log-icon is-online"
+          aria-hidden="true"
+        />
+      )}
+      <span className={isCmd ? "receipt-log-cmd mono" : "receipt-log-label"}>
+        {label}
+      </span>
+      {isCmd &&
+        receipt.title?.trim() &&
+        receipt.title.trim() !== commandDisplay &&
+        receipt.title.trim() !== `已执行 ${commandDisplay}` && (
+          <span className="receipt-log-subtitle">{receipt.title.trim()}</span>
+        )}
+    </span>
+  );
+
   return (
     <div
-      className={`receipt-card ${toneClass} ${isCompact ? "compact" : ""}`}
+      className={`receipt-editorial-log tone-${toneClass} ${isCompact ? "compact" : ""}`.trim()}
       data-testid={isCmd ? "command-receipt" : "audit-receipt"}
+      data-command-category={commandCategory}
+      title={stampTitle || undefined}
     >
       {canToggle ? (
         <button
           type="button"
-          className="receipt-top receipt-top-btn"
+          className="receipt-log-top receipt-log-btn"
+          data-stream-nav-item="true"
+          data-stream-disclosure="true"
           aria-expanded={expanded}
           onClick={() => setExpanded((v) => !v)}
         >
-          {badge}
-          <span className="receipt-compact-right">
-            {stamp}
-            {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-          </span>
+          {headMain}
+          <ChevronRight
+            size={11}
+            className={`tool-chevron ${expanded ? "open" : ""}`}
+            aria-hidden="true"
+          />
         </button>
       ) : (
-        <div className="receipt-top">
-          {badge}
-          {stamp}
-        </div>
+        <div className="receipt-log-top">{headMain}</div>
       )}
-      {receipt.detail && (!canToggle || expanded) && (
-        <div className="receipt-detail mono">{receipt.detail}</div>
+      {rawDetail && (!canToggle || expanded) && (
+        <div className="receipt-detail mono">{rawDetail}</div>
       )}
     </div>
   );
@@ -882,6 +1139,7 @@ export function ConversationPane({
   const density: ReadingDensity =
     densityOverride ?? snapshot.defaultDensity ?? "standard";
   const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const [hasScrollBelow, setHasScrollBelow] = useState(false);
   const [localDraft, setLocalDraft] = useState<ComposerDraftOverride | null>(
       null,
     ),
@@ -911,6 +1169,10 @@ export function ConversationPane({
     readonly nodeId: string;
     readonly hostName: string;
   } | null>(null);
+  const [foldSignal, setFoldSignal] = useState<FoldSignal>({
+    version: 0,
+    collapsed: false,
+  });
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const columnRef = useRef<HTMLDivElement | null>(null);
   const scrollFollowRef = useRef(createScrollFollowState());
@@ -919,8 +1181,18 @@ export function ConversationPane({
   const rafSelectionRef = useRef<number | null>(null);
   const flashTimerRef = useRef<number | undefined>(undefined);
   const flashRafRef = useRef<number | null>(null);
+  const foldChordRef = useRef<StreamFoldChordState>(
+    createStreamFoldChordState(),
+  );
+  const jumplistRef = useRef<SessionJumplistState>(
+    createSessionJumplistState(),
+  );
 
   const sessionId = session?.id ?? null;
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const sessionsRef = useRef(snapshot.sessions);
+  sessionsRef.current = snapshot.sessions;
   const sessionHostId = session?.hostId ?? "";
   const sessionCwd = session?.cwd ?? "";
   const sessionGitStatus = useMemo(() => {
@@ -1322,17 +1594,17 @@ export function ConversationPane({
     el.scrollTop = el.scrollHeight;
     onProgrammaticSnap(scrollFollowRef.current, getScrollMetrics(el));
     setShowJumpBottom(false);
+    setHasScrollBelow(false);
   }, []);
 
   const handleScroll = useCallback(() => {
     setQuoteSel((prev) => (prev ? null : prev));
     const el = scrollRef.current;
     if (!el) return;
-    const next = onScrollFollowScroll(
-      scrollFollowRef.current,
-      getScrollMetrics(el),
-    );
+    const metrics = getScrollMetrics(el);
+    const next = onScrollFollowScroll(scrollFollowRef.current, metrics);
     setShowJumpBottom(next.showJumpBottom);
+    setHasScrollBelow(distanceFromBottom(metrics) > 2);
   }, []);
 
   const handleJumpToBottom = useCallback(() => {
@@ -1340,6 +1612,7 @@ export function ConversationPane({
     if (!el) return;
     onJumpToBottom(scrollFollowRef.current);
     setShowJumpBottom(false);
+    setHasScrollBelow(false);
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   }, []);
 
@@ -1362,20 +1635,20 @@ export function ConversationPane({
   useLayoutEffect(() => {
     onForceStickToBottom(scrollFollowRef.current);
     setShowJumpBottom(false);
+    setHasScrollBelow(false);
     snapToBottom();
   }, [sessionId, snapToBottom]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const decision = onContentGrowth(
-      scrollFollowRef.current,
-      getScrollMetrics(el),
-    );
+    const metrics = getScrollMetrics(el);
+    const decision = onContentGrowth(scrollFollowRef.current, metrics);
     if (decision.shouldSnap) {
       snapToBottom();
     } else {
       setShowJumpBottom(decision.showJumpBottom);
+      setHasScrollBelow(distanceFromBottom(metrics) > 2);
     }
   }, [sessionId, scrollSignal, snapToBottom]);
 
@@ -1383,14 +1656,13 @@ export function ConversationPane({
     const scrollEl = scrollRef.current;
     if (!scrollEl || typeof ResizeObserver === "undefined") return;
     const onResize = () => {
-      const decision = onContentGrowth(
-        scrollFollowRef.current,
-        getScrollMetrics(scrollEl),
-      );
+      const metrics = getScrollMetrics(scrollEl);
+      const decision = onContentGrowth(scrollFollowRef.current, metrics);
       if (decision.shouldSnap) {
         snapToBottom();
       } else {
         setShowJumpBottom(decision.showJumpBottom);
+        setHasScrollBelow(distanceFromBottom(metrics) > 2);
       }
     };
     const observer = new ResizeObserver(onResize);
@@ -1441,6 +1713,254 @@ export function ConversationPane({
     },
     [bridge, sessionId],
   );
+
+  const navigateToSession = useCallback(
+    (targetSessionId: string) => {
+      if (onSelectSession) onSelectSession(targetSessionId);
+      else void bridge.selectSession(targetSessionId);
+    },
+    [bridge, onSelectSession],
+  );
+
+  const handleOpenSubagentSession = useCallback(
+    (childSessionId: string) => {
+      const currentId = sessionIdRef.current;
+      if (currentId && childSessionId && currentId !== childSessionId) {
+        jumplistRef.current = pushSessionJump(jumplistRef.current, {
+          fromSessionId: currentId,
+          toSessionId: childSessionId,
+        });
+      }
+      navigateToSession(childSessionId);
+    },
+    [navigateToSession],
+  );
+
+  const focusComposerFromStream = useCallback(() => {
+    onFocusComposer?.();
+    kb.focusRegion("composer");
+    composerTextareaRef?.current?.focus();
+  }, [composerTextareaRef, kb, onFocusComposer]);
+
+  useEffect(() => {
+    foldChordRef.current = createStreamFoldChordState();
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (kb.activeRegion !== "stream") {
+      foldChordRef.current = createStreamFoldChordState();
+      return;
+    }
+
+    const onStreamKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      if (kb.hasOverlay || kb.shortcutSheetOpen || kb.pendingChord) return;
+      if (
+        document.querySelector(
+          ".modal-backdrop, .popover-menu, .session-context-menu",
+        )
+      ) {
+        return;
+      }
+
+      const activeEl = document.activeElement;
+      if (isEditableDescendant(activeEl)) return;
+      const focusedRegion = activeEl
+        ?.closest?.("[data-focus-region]")
+        ?.getAttribute("data-focus-region");
+      if (focusedRegion && focusedRegion !== "stream") return;
+
+      // Ctrl-o / Ctrl-i session jumplist (subagent drilldown back/forward)
+      if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === "o" || lower === "i") {
+          const hop =
+            lower === "o"
+              ? jumpSessionBack(jumplistRef.current)
+              : jumpSessionForward(jumplistRef.current);
+          if (
+            hop.targetSessionId &&
+            (sessionsRef.current.length === 0 ||
+              sessionsRef.current.some((s) => s.id === hop.targetSessionId))
+          ) {
+            e.preventDefault();
+            jumplistRef.current = hop.state;
+            foldChordRef.current = createStreamFoldChordState();
+            navigateToSession(hop.targetSessionId);
+          }
+          return;
+        }
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      // z-chords: za (toggle focused), zM (collapse all non-error), zR (expand all)
+      const chordResult = stepStreamFoldChord(
+        foldChordRef.current,
+        e.key,
+        Date.now(),
+      );
+      foldChordRef.current = chordResult.state;
+      if (chordResult.action === "pending") {
+        e.preventDefault();
+        return;
+      }
+      if (chordResult.action === "collapse-all") {
+        e.preventDefault();
+        setFoldSignal((prev) => ({
+          version: prev.version + 1,
+          collapsed: true,
+        }));
+        return;
+      }
+      if (chordResult.action === "expand-all") {
+        e.preventDefault();
+        setFoldSignal((prev) => ({
+          version: prev.version + 1,
+          collapsed: false,
+        }));
+        return;
+      }
+      if (chordResult.action === "toggle-focused") {
+        const scrollEl = scrollRef.current;
+        if (
+          scrollEl &&
+          activeEl instanceof HTMLElement &&
+          scrollEl.contains(activeEl)
+        ) {
+          const disclosure = activeEl.matches('[data-stream-disclosure="true"]')
+            ? activeEl
+            : activeEl.querySelector<HTMLElement>(
+                '[data-stream-disclosure="true"]',
+              );
+          if (disclosure && !disclosure.hasAttribute("disabled")) {
+            e.preventDefault();
+            disclosure.click();
+          }
+        }
+        return;
+      }
+
+      // i or / returns focus straight to composer
+      if (!e.shiftKey && (e.key === "/" || e.key === "i")) {
+        if (
+          !isArchived &&
+          !isSubagentReadOnly &&
+          !approval &&
+          !question &&
+          !hostOffline &&
+          composerTextareaRef?.current
+        ) {
+          e.preventDefault();
+          focusComposerFromStream();
+        }
+        return;
+      }
+
+      const scrollEl = scrollRef.current;
+      if (!scrollEl) return;
+
+      // j / k step through focusable turns / trace groups / tool disclosures
+      if (!e.shiftKey && (e.key === "j" || e.key === "k")) {
+        const candidates = Array.from(
+          scrollEl.querySelectorAll<HTMLElement>(
+            '[data-stream-nav-item="true"]',
+          ),
+        ).filter((el) => !el.hasAttribute("disabled"));
+        if (candidates.length === 0) return;
+
+        const currentNav =
+          activeEl instanceof HTMLElement && scrollEl.contains(activeEl)
+            ? activeEl.closest<HTMLElement>('[data-stream-nav-item="true"]')
+            : null;
+        const currentIdx = currentNav ? candidates.indexOf(currentNav) : -1;
+
+        let nextIdx: number;
+        if (currentIdx === -1) {
+          const viewportRect = scrollEl.getBoundingClientRect();
+          if (e.key === "k") {
+            let pick = candidates.length - 1;
+            for (let i = candidates.length - 1; i >= 0; i -= 1) {
+              const r = candidates[i]!.getBoundingClientRect();
+              if (r.top <= viewportRect.bottom - 8) {
+                pick = i;
+                break;
+              }
+            }
+            nextIdx = pick;
+          } else {
+            let pick = 0;
+            for (let i = 0; i < candidates.length; i += 1) {
+              const r = candidates[i]!.getBoundingClientRect();
+              if (r.bottom >= viewportRect.top + 8) {
+                pick = i;
+                break;
+              }
+            }
+            nextIdx = pick;
+          }
+        } else {
+          nextIdx =
+            e.key === "j"
+              ? Math.min(candidates.length - 1, currentIdx + 1)
+              : Math.max(0, currentIdx - 1);
+        }
+
+        const nextTarget = candidates[nextIdx];
+        if (!nextTarget) return;
+        e.preventDefault();
+        onDetachFromBottom(scrollFollowRef.current);
+        document.documentElement.dataset.kbNav = "true";
+        nextTarget.focus({ preventScroll: true });
+        nextTarget.scrollIntoView({ block: "nearest" });
+        return;
+      }
+
+      // Enter toggles the currently focused disclosure item
+      if (
+        !e.shiftKey &&
+        e.key === "Enter" &&
+        activeEl instanceof HTMLElement &&
+        scrollEl.contains(activeEl) &&
+        activeEl.matches('[data-stream-nav-item="true"]')
+      ) {
+        if (
+          activeEl.matches('[data-stream-disclosure="true"]') &&
+          !activeEl.hasAttribute("disabled")
+        ) {
+          e.preventDefault();
+          activeEl.click();
+          return;
+        }
+        if (activeEl.tagName !== "BUTTON" && activeEl.tagName !== "A") {
+          const disclosure = activeEl.querySelector<HTMLElement>(
+            '[data-stream-disclosure="true"]:not([disabled])',
+          );
+          if (disclosure) {
+            e.preventDefault();
+            disclosure.click();
+          }
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onStreamKeyDown);
+    return () => window.removeEventListener("keydown", onStreamKeyDown);
+  }, [
+    approval,
+    composerTextareaRef,
+    focusComposerFromStream,
+    hostOffline,
+    isArchived,
+    isSubagentReadOnly,
+    kb.activeRegion,
+    kb.hasOverlay,
+    kb.pendingChord,
+    kb.shortcutSheetOpen,
+    navigateToSession,
+    question,
+  ]);
 
   const handleExecuteArtifactCommand = useCallback(
     async (query: string) => {
@@ -1957,7 +2477,7 @@ export function ConversationPane({
     ? true
     : sessionHost?.status === "online";
   const streamGap =
-      density === "compact" ? 8 : density === "detailed" ? 16 : 12,
+      density === "compact" ? 12 : density === "detailed" ? 24 : 20,
     nodeModels = snapshot.modelCatalogByNode[session.hostId] ?? [],
     nodeProviders = snapshot.providersByNode[session.hostId] ?? [];
   const availableCommands =
@@ -2088,10 +2608,13 @@ export function ConversationPane({
     }
     onForceStickToBottom(scrollFollowRef.current);
     setShowJumpBottom(false);
+    setHasScrollBelow(false);
     snapToBottom();
     if (
       opts &&
-      (opts.attachments?.length ||
+      (opts.contentParts?.length ||
+        opts.resourceLinks?.length ||
+        opts.attachments?.length ||
         opts.model ||
         opts.permissionPreset ||
         opts.effort)
@@ -2105,6 +2628,7 @@ export function ConversationPane({
     target: { readonly atSeq?: number; readonly cursorId?: string },
     content: string,
     attachments?: ComposerAttachment[],
+    contentParts?: MessageItem["contentParts"],
   ) => {
     const forked = await bridge.forkSession(session.id, {
       ...(target.atSeq !== undefined ? { atSeq: target.atSeq } : {}),
@@ -2112,7 +2636,22 @@ export function ConversationPane({
       prefillDraft: content,
     });
     if (forked?.id) {
-      setLocalDraft({ text: content, attachments, nonce: Date.now() });
+      if (contentParts && contentParts.some((p) => p.type !== "text")) {
+        const reconstructed = contentPartsToComposerDraft(
+          contentParts,
+          attachments,
+        );
+        setLocalDraft({
+          text: reconstructed.doc.rawBuffer,
+          inlineNodes: reconstructed.doc.inlineNodes,
+          ...(reconstructed.trayAttachments.length > 0
+            ? { attachments: reconstructed.trayAttachments }
+            : {}),
+          nonce: Date.now(),
+        });
+      } else {
+        setLocalDraft({ text: content, attachments, nonce: Date.now() });
+      }
     }
   };
   const openRewindModalForMessage = (msg: MessageItem) => {
@@ -2343,6 +2882,8 @@ export function ConversationPane({
         <div
           className="thread-scroll"
           data-select-scope="conversation"
+          data-focus-primary="true"
+          tabIndex={-1}
           ref={scrollRef}
           onScroll={handleScroll}
           onMouseUp={scheduleInspectSelection}
@@ -2363,12 +2904,18 @@ export function ConversationPane({
           }}
           onWheel={(e) => {
             const el = scrollRef.current;
+            const metrics = el ? getScrollMetrics(el) : undefined;
             const next = onScrollFollowWheel(
               scrollFollowRef.current,
               e.deltaY,
-              el ? getScrollMetrics(el) : undefined,
+              metrics,
             );
             if (next.showJumpBottom) setShowJumpBottom(true);
+            if (metrics) {
+              setHasScrollBelow(
+                distanceFromBottom(metrics) > 2 || next.showJumpBottom,
+              );
+            }
           }}
           onTouchStart={(e) => {
             const y = e.touches[0]?.clientY;
@@ -2380,12 +2927,18 @@ export function ConversationPane({
             const y = e.touches[0]?.clientY;
             if (typeof y === "number") {
               const el = scrollRef.current;
+              const metrics = el ? getScrollMetrics(el) : undefined;
               const next = onScrollFollowTouchMove(
                 scrollFollowRef.current,
                 y,
-                el ? getScrollMetrics(el) : undefined,
+                metrics,
               );
               if (next.showJumpBottom) setShowJumpBottom(true);
+              if (metrics) {
+                setHasScrollBelow(
+                  distanceFromBottom(metrics) > 2 || next.showJumpBottom,
+                );
+              }
             }
           }}
           onTouchEnd={() => {
@@ -2623,6 +3176,7 @@ export function ConversationPane({
                         <SystemContextRow
                           note={msg.systemContext}
                           density={density}
+                          foldSignal={foldSignal}
                         />
                       )}
                     </div>
@@ -2641,6 +3195,10 @@ export function ConversationPane({
                     sessionCaps,
                     canMutateSession,
                   );
+                  const preparedParts = prepareUserMessageParts(msg);
+                  const userLang = detectPrimaryTextLang(
+                    extractUserProseText(msg, preparedParts),
+                  );
                   return (
                     <div
                       key={msg.renderKey ?? msg.id}
@@ -2652,29 +3210,82 @@ export function ConversationPane({
                       <div className="msg-user-box">
                         <div
                           className={`msg-user-card${flashingMessageId === msg.id ? " msg-jump-flash" : ""}`}
+                          lang={userLang}
                           data-message-id={msg.id}
                           data-message-role="user"
                           data-turn-index={turnIdx}
+                          data-stream-nav-item="true"
+                          tabIndex={-1}
                         >
-                          {msg.attachments && msg.attachments.length > 0 && (
-                            <UserMessageAttachments
-                              attachments={msg.attachments}
-                              onJumpToAttachment={onJumpToAttachment}
-                              onOpenFile={onOpenFile}
-                            />
-                          )}
-                          {msg.mediaAttachments &&
-                            msg.mediaAttachments.length > 0 && (
-                              <SessionMediaAttachmentGrid
-                                attachments={msg.mediaAttachments}
+                          {preparedParts.hasStructuredParts ? (
+                            <>
+                              {preparedParts.nonInterleavedAttachments.length >
+                                0 && (
+                                <UserMessageAttachments
+                                  attachments={
+                                    preparedParts.nonInterleavedAttachments
+                                  }
+                                  onJumpToAttachment={onJumpToAttachment}
+                                  onOpenFile={onOpenFile}
+                                />
+                              )}
+                              <UserMessageContentParts
+                                parts={preparedParts.displayParts}
+                                mediaByReceiptId={
+                                  preparedParts.mediaByReceiptId
+                                }
                                 hostId={session.hostId}
                                 sessionId={session.id}
+                                lang={userLang}
                                 loadAttachment={bridge.getSessionAttachment}
                                 onOpenLightbox={setLightboxImage}
-                                onOpenFile={handleOpenMediaFile}
+                                onOpenFile={onOpenFile}
+                                onOpenMediaFile={handleOpenMediaFile}
                               />
-                            )}
-                          {msg.content.length > 0 && <div>{msg.content}</div>}
+                              {preparedParts.remainingMediaAttachments.length >
+                                0 && (
+                                <SessionMediaAttachmentGrid
+                                  attachments={
+                                    preparedParts.remainingMediaAttachments
+                                  }
+                                  hostId={session.hostId}
+                                  sessionId={session.id}
+                                  loadAttachment={bridge.getSessionAttachment}
+                                  onOpenLightbox={setLightboxImage}
+                                  onOpenFile={handleOpenMediaFile}
+                                />
+                              )}
+                            </>
+                          ) : (
+                            <>
+                              {msg.attachments && msg.attachments.length > 0 && (
+                                <UserMessageAttachments
+                                  attachments={msg.attachments}
+                                  onJumpToAttachment={onJumpToAttachment}
+                                  onOpenFile={onOpenFile}
+                                />
+                              )}
+                              {msg.mediaAttachments &&
+                                msg.mediaAttachments.length > 0 && (
+                                  <SessionMediaAttachmentGrid
+                                    attachments={msg.mediaAttachments}
+                                    hostId={session.hostId}
+                                    sessionId={session.id}
+                                    loadAttachment={bridge.getSessionAttachment}
+                                    onOpenLightbox={setLightboxImage}
+                                    onOpenFile={handleOpenMediaFile}
+                                  />
+                                )}
+                              {msg.content.length > 0 && (
+                                <MarkdownBody
+                                  content={msg.content}
+                                  compact
+                                  lang={userLang}
+                                  onOpenFile={onOpenFile}
+                                />
+                              )}
+                            </>
+                          )}
                         </div>
                         {(canEditAndFork || canRewindHere) && (
                           <div className="msg-hover-bar">
@@ -2690,6 +3301,7 @@ export function ConversationPane({
                                       : { atSeq: prevSeq },
                                     msg.content,
                                     msg.attachments,
+                                    msg.contentParts,
                                   )
                                 }
                               >
@@ -2723,13 +3335,19 @@ export function ConversationPane({
                 const isActiveTurn = Boolean(
                   msg.streaming || idx === activeAssistantIdx,
                 );
+                const assistantLang = detectPrimaryTextLang(
+                  extractAssistantProseText(msg),
+                );
                 return (
                   <article
                     key={msg.renderKey ?? msg.id}
                     className={`msg-assistant${flashingMessageId === msg.id ? " msg-jump-flash" : ""}`}
+                    lang={assistantLang}
                     data-message-id={msg.id}
                     data-message-role="assistant"
                     data-turn-index={turnIdx}
+                    data-stream-nav-item="true"
+                    tabIndex={-1}
                     ref={(el) => {
                       msgRefs.current[msg.id] = el;
                     }}
@@ -2737,6 +3355,8 @@ export function ConversationPane({
                     <AssistantBlocks
                       msg={msg}
                       density={density}
+                      foldSignal={foldSignal}
+                      onSelectSession={handleOpenSubagentSession}
                       onOpenFile={onOpenFile}
                     />
                     {msg.mediaAttachments && msg.mediaAttachments.length > 0 && (
@@ -2821,13 +3441,7 @@ export function ConversationPane({
         {userTurns.length > 1 && (
           <nav className="turn-rail" aria-label="轮次定位轨">
             {userTurns.map((msg, idx) => {
-              const preview =
-                msg.content.trim().slice(0, 28) ||
-                (msg.mediaAttachments?.length
-                  ? "图片/文件消息"
-                  : msg.attachments?.length
-                    ? "附件消息"
-                    : "消息");
+              const preview = summarizeUserMessagePreview(msg, 28);
               return (
                 <button
                   key={msg.id}
@@ -2862,7 +3476,41 @@ export function ConversationPane({
           </button>
         )}
       </div>
-      <div className="composer-dock-wrap">
+      <div
+        className={`composer-dock-wrap${hasScrollBelow || showJumpBottom ? " has-scroll-below" : ""}`}
+        onKeyDown={(e) => {
+          if (e.defaultPrevented) return;
+          if (e.key !== "Escape") return;
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (
+            kb.hasOverlay ||
+            kb.shortcutSheetOpen ||
+            kb.pendingChord ||
+            kb.escStopHint
+          ) {
+            return;
+          }
+          const target = e.target;
+          if (
+            !(target instanceof HTMLElement) ||
+            (!target.classList.contains("composer-textarea") &&
+              !target.closest(".composer-textarea"))
+          ) {
+            return;
+          }
+          if (
+            document.querySelector(
+              ".modal-backdrop, .popover-menu, .session-context-menu, .composer-popover, .composer-suggest-menu, .composer-inline-popover, .composer-preview-popover, .composer-att-popover",
+            )
+          ) {
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          scrollRef.current?.focus({ preventScroll: true });
+          kb.focusRegion("stream");
+        }}
+      >
         {sessionError && messages.length > 0 && (
           <div className="composer-inner" style={{ marginBottom: 7 }}>
             <div

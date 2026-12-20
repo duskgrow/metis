@@ -1,14 +1,11 @@
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ChangeEvent,
-  type ClipboardEvent,
   type DragEvent,
-  type KeyboardEvent,
   type MutableRefObject,
   type RefObject,
 } from "react";
@@ -19,6 +16,7 @@ import {
   Code2,
   CornerDownRight,
   CornerUpRight,
+  Eye,
   FileDiff,
   FileText,
   FolderPlus,
@@ -33,10 +31,14 @@ import {
 } from "lucide-react";
 import { parseSlashCommandLine } from "@metis/protocol/runtime";
 import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
+import {
+  composerDrafts,
+  resolveComposerDraftHostId,
+  resolveComposerDraftKey,
+} from "../bridge/composer-drafts";
 import { validateWorktreeBranchName } from "../bridge/electron-actions";
 import {
   buildSafeImageDataUrl,
-  extractClipboardFiles,
   formatByteSize,
   prepareMediaAttachmentsFromFiles,
 } from "../bridge/media-attachments";
@@ -45,7 +47,6 @@ import {
   type ParsedFileReference,
 } from "../bridge/path-utils";
 import {
-  detectComposerTriggerToken,
   FALLBACK_METIS_PLATFORM_COMMANDS,
   filterSlashCommands,
   formatSlashCommandSourceLabel,
@@ -57,6 +58,7 @@ import type {
   ComposerAttachment,
   ConfigurableProviderInfo,
   InlineDiffComment,
+  MetisPromptContentPart,
   ModelCatalogEntry,
   PermissionMode,
   QueuedMessageItem,
@@ -74,6 +76,29 @@ import {
   dispatchOpenArtifact,
   findArtifactByQuery,
 } from "./artifacts-utils";
+import {
+  composerAttachmentToInlineNode,
+  createEmptyComposerDocument,
+  createSentinelToken,
+  detectEditorTrigger,
+  findEquivalentInlineNodeId,
+  hydrateComposerDocumentFromDraft,
+  inlineImagesToLimitAttachments,
+  insertInlineNodeInDocument,
+  isInlineEmbeddableAttachment,
+  pruneOrphanInlineNodes,
+  serializeComposerDocument,
+  type ComposerDocument,
+  type ComposerEditorTrigger,
+  type ComposerInlineNode,
+  type ComposerPreviewBlock,
+} from "./composer-document";
+import {
+  MarkdownComposerEditor,
+  type MarkdownComposerHandle,
+  type MarkdownComposerSelectionInfo,
+  type MarkdownComposerSubmitMeta,
+} from "./MarkdownComposerEditor";
 import { ImageLightbox, type LightboxImage } from "./MediaAttachments";
 import {
   canAttachAdditionalDirectories,
@@ -86,6 +111,7 @@ import { SessionTelemetryStrip } from "./SessionTelemetryStrip";
 export interface ComposerDraftOverride {
   text: string;
   attachments?: ComposerAttachment[];
+  inlineNodes?: Readonly<Record<string, ComposerInlineNode>>;
   nonce: number;
 }
 export interface IncomingComposerAttachment {
@@ -93,7 +119,7 @@ export interface IncomingComposerAttachment {
   nonce: number;
 }
 export type ComposerTextareaRef =
-  MutableRefObject<HTMLTextAreaElement | null> | RefObject<HTMLTextAreaElement>;
+  MutableRefObject<HTMLElement | null> | RefObject<HTMLElement>;
 interface FloatingComposerProps {
   session: SessionItem;
   disabled: boolean;
@@ -310,6 +336,80 @@ function buildDiffCommentsAttachment(
 }
 
 const VIRTUAL_DIFF_CHIP_ID = "__diff_comments__";
+const PASTE_COLLAPSE_UNDO_TIMEOUT_MS = 4000;
+
+interface RecentAutoCollapseState {
+  readonly nodeId: string;
+  readonly lineCount: number;
+  readonly label: string;
+}
+
+function formatInlineNodeLineRange(startLine?: number, endLine?: number): string {
+  if (startLine === undefined || !Number.isFinite(startLine)) return "";
+  const s = Math.trunc(startLine);
+  if (endLine !== undefined && Number.isFinite(endLine) && Math.trunc(endLine) !== s) {
+    return `L${s}-${Math.trunc(endLine)}`;
+  }
+  return `L${s}`;
+}
+
+function InlineNodeKindIcon({
+  kind,
+  hasSnippet,
+  size = 12,
+}: {
+  kind: ComposerInlineNode["kind"];
+  hasSnippet?: boolean;
+  size?: number;
+}) {
+  if (kind === "image")
+    return <ImageIcon size={size} className="composer-att-icon" />;
+  if (kind === "pasted_text")
+    return <ClipboardList size={size} className="composer-att-icon" />;
+  if (kind === "quote")
+    return <Quote size={size} className="composer-att-icon" />;
+  if (kind === "diff_snippet")
+    return <FileDiff size={size} className="composer-att-icon" />;
+  if (kind === "directory")
+    return <FolderPlus size={size} className="composer-att-icon" />;
+  if (kind === "file_ref" && hasSnippet)
+    return <Code2 size={size} className="composer-att-icon" />;
+  return <FileText size={size} className="composer-att-icon" />;
+}
+
+function resolveInitialComposerState(
+  draftOverride: ComposerDraftOverride | null | undefined,
+  draftHostId: string,
+  draftKey: string,
+  draftPrefill: string | undefined,
+): {
+  readonly doc: ComposerDocument;
+  readonly trayAttachments: ComposerAttachment[];
+} {
+  if (draftOverride) {
+    return hydrateComposerDocumentFromDraft({
+      text: draftOverride.text,
+      inlineNodes: draftOverride.inlineNodes,
+      attachments: draftOverride.attachments,
+    });
+  }
+  const cached = composerDrafts.getSync(draftHostId, draftKey);
+  if (
+    cached &&
+    (cached.text.length > 0 ||
+      cached.attachments.length > 0 ||
+      (cached.inlineNodes && Object.keys(cached.inlineNodes).length > 0))
+  ) {
+    return hydrateComposerDocumentFromDraft(cached);
+  }
+  return {
+    doc: {
+      rawBuffer: draftPrefill ?? "",
+      inlineNodes: {},
+    },
+    trayAttachments: [],
+  };
+}
 
 const SAFE_PERM_CYCLE: readonly PermissionMode[] = [
   "plan",
@@ -389,20 +489,37 @@ export function FloatingComposer({
   onPickAdditionalDirectory,
 }: FloatingComposerProps) {
   const kb = useKeyboard();
-  const [draft, setDraft] = useState(
-    draftOverride?.text ?? session.draftPrefill ?? "",
+  const draftHostId = resolveComposerDraftHostId(session.hostId);
+  const draftKey = resolveComposerDraftKey(session.id);
+  const initialComposerStateRef = useRef<{
+    readonly doc: ComposerDocument;
+    readonly trayAttachments: ComposerAttachment[];
+  } | null>(null);
+  if (initialComposerStateRef.current === null) {
+    initialComposerStateRef.current = resolveInitialComposerState(
+      draftOverride,
+      draftHostId,
+      draftKey,
+      session.draftPrefill,
+    );
+  }
+  const [doc, setDoc] = useState<ComposerDocument>(
+    () => initialComposerStateRef.current!.doc,
   );
-  const [attachments, setAttachments] = useState<ComposerAttachment[]>(() =>
-    draftOverride?.attachments ? [...draftOverride.attachments] : [],
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>(
+    () => initialComposerStateRef.current!.trayAttachments,
   );
   const [openPop, setOpenPop] = useState<
-    "attach" | "perm" | "options" | "model" | "effort" | null
+    "attach" | "perm" | "options" | "model" | "effort" | "preview" | null
   >(null);
   const [confirmFull, setConfirmFull] = useState(false);
   const [remoteDirInputOpen, setRemoteDirInputOpen] = useState(false);
   const [remoteDirDraft, setRemoteDirDraft] = useState("");
   const [permPulse, setPermPulse] = useState(false);
   const [previewChipId, setPreviewChipId] = useState<string | null>(null);
+  const [inspectedNodeId, setInspectedNodeId] = useState<string | null>(null);
+  const [recentAutoCollapse, setRecentAutoCollapse] =
+    useState<RecentAutoCollapseState | null>(null);
   const [pulsingChipId, setPulsingChipId] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
@@ -427,28 +544,73 @@ export function FloatingComposer({
   const [suggestIdx, setSuggestIdx] = useState(0);
   const [needModelWarn, setNeedModelWarn] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
-  const [cursorPos, setCursorPos] = useState<number | null>(null);
+  const [activeTrigger, setActiveTrigger] =
+    useState<ComposerEditorTrigger | null>(null);
   const [dismissedTokenKey, setDismissedTokenKey] = useState<string | null>(
     null,
   );
   const cardRef = useRef<HTMLDivElement | null>(null);
-  const taRef = useRef<HTMLTextAreaElement | null>(null);
+  const editorRef = useRef<MarkdownComposerHandle | null>(null);
+  const contentDomRef = useRef<HTMLElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
+  const nodeIdSeqRef = useRef(0);
   const currentSessionIdRef = useRef<string>(session.id);
   currentSessionIdRef.current = session.id;
+  const docRef = useRef<ComposerDocument>(doc);
+  docRef.current = doc;
   const attachmentsRef = useRef<ComposerAttachment[]>(attachments);
   attachmentsRef.current = attachments;
+  const draftTargetRef = useRef<{ hostId: string; draftKey: string }>({
+    hostId: draftHostId,
+    draftKey,
+  });
+  draftTargetRef.current = { hostId: draftHostId, draftKey };
+  const isComposingRef = useRef(false);
+  const userEditedTargetRef = useRef(false);
+  const prevSessionSyncRef = useRef<{
+    hostId: string;
+    draftKey: string;
+    draftPrefill: string | undefined;
+  } | null>(null);
   const pulseTimerRef = useRef<number | undefined>(undefined);
   const permPulseTimerRef = useRef<number | undefined>(undefined);
+  const autoCollapseTimerRef = useRef<number | undefined>(undefined);
   const cycleGuardRef = useRef({ disabled, hasSuggestions: false });
-  const bindTextarea = (el: HTMLTextAreaElement | null) => {
-    taRef.current = el;
-    if (externalTaRef)
-      (externalTaRef as MutableRefObject<HTMLTextAreaElement | null>).current =
-        el;
-  };
+
+  const createInlineNodeId = useCallback((prefix: string): string => {
+    nodeIdSeqRef.current += 1;
+    const safePrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, "") || "node";
+    const rand = Math.random().toString(36).slice(2, 6);
+    return `${safePrefix}-${Date.now().toString(36)}-${nodeIdSeqRef.current}-${rand}`;
+  }, []);
+
+  const focusEditor = useCallback(() => {
+    if (editorRef.current) {
+      editorRef.current.focus();
+    } else {
+      contentDomRef.current?.focus();
+    }
+  }, []);
+
+  const handleContentDOMChange = useCallback(
+    (el: HTMLElement | null) => {
+      contentDomRef.current = el;
+      if (externalTaRef) {
+        (externalTaRef as MutableRefObject<HTMLElement | null>).current = el;
+      }
+    },
+    [externalTaRef],
+  );
+
+  const clearAutoCollapseBar = useCallback(() => {
+    if (autoCollapseTimerRef.current !== undefined) {
+      window.clearTimeout(autoCollapseTimerRef.current);
+      autoCollapseTimerRef.current = undefined;
+    }
+    setRecentAutoCollapse(null);
+  }, []);
 
   const triggerChipPulse = useCallback((id: string) => {
     setPulsingChipId(id);
@@ -484,41 +646,217 @@ export function FloatingComposer({
     }, 240);
   }, [selectPermissionMode]);
 
+  const persistComposer = useCallback(
+    (
+      nextDoc: ComposerDocument,
+      nextAttachments: readonly ComposerAttachment[],
+      opts?: { readonly immediate?: boolean; readonly isComposing?: boolean },
+    ) => {
+      userEditedTargetRef.current = true;
+      const target = draftTargetRef.current;
+      const pruned = pruneOrphanInlineNodes(nextDoc);
+      composerDrafts.setComposerPart(
+        target.hostId,
+        target.draftKey,
+        {
+          text: pruned.rawBuffer,
+          inlineNodes: pruned.inlineNodes,
+          attachments: nextAttachments,
+        },
+        opts,
+      );
+    },
+    [],
+  );
+
   useEffect(
     () => () => {
       if (pulseTimerRef.current !== undefined)
         window.clearTimeout(pulseTimerRef.current);
       if (permPulseTimerRef.current !== undefined)
         window.clearTimeout(permPulseTimerRef.current);
+      if (autoCollapseTimerRef.current !== undefined)
+        window.clearTimeout(autoCollapseTimerRef.current);
+      const target = draftTargetRef.current;
+      if (
+        userEditedTargetRef.current ||
+        composerDrafts.hasDirty(target.hostId, target.draftKey)
+      ) {
+        const pruned = pruneOrphanInlineNodes(docRef.current);
+        composerDrafts.setComposerPart(
+          target.hostId,
+          target.draftKey,
+          {
+            text: pruned.rawBuffer,
+            inlineNodes: pruned.inlineNodes,
+            attachments: attachmentsRef.current,
+          },
+          { immediate: true },
+        );
+        void composerDrafts.flush(target.hostId, target.draftKey);
+      }
     },
     [],
   );
 
   useEffect(() => {
-    const nextMode = session.permissionPreset ?? "default";
-    permModeRef.current = nextMode;
-    setPermMode(nextMode);
-    setProvider(session.provider ?? activeProvider);
-    setModelName(session.model);
-    setEffort(session.effort);
-    setDraft(session.draftPrefill ?? "");
-    setAttachments([]);
-    setNeedModelWarn(false);
-    setSendError(null);
-    setAttachmentError(null);
-    setIsDragOver(false);
-    dragDepthRef.current = 0;
-    setLightboxImage(null);
-    setPreviewChipId(null);
-    setPulsingChipId(null);
-    setPermPulse(false);
-    setCursorPos(null);
-    setDismissedTokenKey(null);
-    setRemoteDirInputOpen(false);
-    setRemoteDirDraft("");
-    if (session.draftPrefill)
-      window.setTimeout(() => taRef.current?.focus(), 0);
-  }, [session.id, session.draftPrefill]);
+    const prev = prevSessionSyncRef.current;
+    const isFirstMount = prev === null;
+    const targetChanged =
+      !isFirstMount &&
+      (prev.hostId !== draftHostId || prev.draftKey !== draftKey);
+    const prefillChangedOnSameTarget =
+      !isFirstMount &&
+      !targetChanged &&
+      session.draftPrefill !== prev.draftPrefill;
+
+    prevSessionSyncRef.current = {
+      hostId: draftHostId,
+      draftKey,
+      draftPrefill: session.draftPrefill,
+    };
+
+    if (prefillChangedOnSameTarget) {
+      if (session.draftPrefill) {
+        const curDoc = docRef.current;
+        if (!curDoc.rawBuffer && Object.keys(curDoc.inlineNodes).length === 0) {
+          const nextDoc: ComposerDocument = {
+            rawBuffer: session.draftPrefill,
+            inlineNodes: {},
+          };
+          userEditedTargetRef.current = true;
+          docRef.current = nextDoc;
+          setDoc(nextDoc);
+          editorRef.current?.setDocument(nextDoc);
+          composerDrafts.setComposerPart(
+            draftHostId,
+            draftKey,
+            {
+              text: nextDoc.rawBuffer,
+              inlineNodes: nextDoc.inlineNodes,
+              attachments: attachmentsRef.current,
+            },
+            { immediate: true },
+          );
+        }
+        window.setTimeout(() => focusEditor(), 0);
+      }
+      return;
+    }
+
+    if (targetChanged) {
+      isComposingRef.current = false;
+      if (
+        userEditedTargetRef.current ||
+        composerDrafts.hasDirty(prev.hostId, prev.draftKey)
+      ) {
+        const prunedPrev = pruneOrphanInlineNodes(docRef.current);
+        composerDrafts.setComposerPart(
+          prev.hostId,
+          prev.draftKey,
+          {
+            text: prunedPrev.rawBuffer,
+            inlineNodes: prunedPrev.inlineNodes,
+            attachments: attachmentsRef.current,
+          },
+          { immediate: true },
+        );
+        void composerDrafts.flush(prev.hostId, prev.draftKey);
+      }
+
+      userEditedTargetRef.current = false;
+      const nextMode = session.permissionPreset ?? "default";
+      permModeRef.current = nextMode;
+      setPermMode(nextMode);
+      setProvider(session.provider ?? activeProvider);
+      setModelName(session.model);
+      setEffort(session.effort);
+      setNeedModelWarn(false);
+      setSendError(null);
+      setAttachmentError(null);
+      setIsDragOver(false);
+      dragDepthRef.current = 0;
+      setLightboxImage(null);
+      setPreviewChipId(null);
+      setInspectedNodeId(null);
+      clearAutoCollapseBar();
+      setPulsingChipId(null);
+      setPermPulse(false);
+      setActiveTrigger(null);
+      setDismissedTokenKey(null);
+      setRemoteDirInputOpen(false);
+      setRemoteDirDraft("");
+
+      const cached = composerDrafts.getSync(draftHostId, draftKey);
+      if (
+        cached &&
+        (cached.text.length > 0 ||
+          cached.attachments.length > 0 ||
+          (cached.inlineNodes && Object.keys(cached.inlineNodes).length > 0))
+      ) {
+        const hydrated = hydrateComposerDocumentFromDraft(cached);
+        docRef.current = hydrated.doc;
+        attachmentsRef.current = hydrated.trayAttachments;
+        setDoc(hydrated.doc);
+        setAttachments(hydrated.trayAttachments);
+        editorRef.current?.setDocument(hydrated.doc);
+      } else {
+        const fallbackDoc: ComposerDocument = {
+          rawBuffer: session.draftPrefill ?? "",
+          inlineNodes: {},
+        };
+        docRef.current = fallbackDoc;
+        attachmentsRef.current = [];
+        setDoc(fallbackDoc);
+        setAttachments([]);
+        editorRef.current?.setDocument(fallbackDoc);
+        if (fallbackDoc.rawBuffer)
+          window.setTimeout(() => focusEditor(), 0);
+      }
+    } else if (isFirstMount) {
+      if (
+        session.draftPrefill &&
+        !draftOverride &&
+        !composerDrafts.getSync(draftHostId, draftKey)
+      ) {
+        window.setTimeout(() => focusEditor(), 0);
+      }
+    }
+
+    if (
+      (isFirstMount && draftOverride) ||
+      composerDrafts.hasLoaded(draftHostId, draftKey)
+    ) {
+      return;
+    }
+
+    let alive = true;
+    void composerDrafts.load(draftHostId, draftKey).then((loaded) => {
+      if (!alive || userEditedTargetRef.current) return;
+      if (
+        draftTargetRef.current.hostId !== draftHostId ||
+        draftTargetRef.current.draftKey !== draftKey
+      ) {
+        return;
+      }
+      if (
+        loaded &&
+        (loaded.text.length > 0 ||
+          loaded.attachments.length > 0 ||
+          (loaded.inlineNodes && Object.keys(loaded.inlineNodes).length > 0))
+      ) {
+        const hydrated = hydrateComposerDocumentFromDraft(loaded);
+        docRef.current = hydrated.doc;
+        attachmentsRef.current = hydrated.trayAttachments;
+        setDoc(hydrated.doc);
+        setAttachments(hydrated.trayAttachments);
+        editorRef.current?.setDocument(hydrated.doc);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [draftHostId, draftKey, session.draftPrefill, focusEditor, clearAutoCollapseBar]);
   useEffect(() => {
     if (session.provider) setProvider(session.provider);
     else if (activeProvider && !provider) setProvider(activeProvider);
@@ -534,34 +872,66 @@ export function FloatingComposer({
   }, [session.permissionPreset]);
   useEffect(() => {
     if (!draftOverride) return;
-    setDraft(draftOverride.text);
-    if (draftOverride.attachments) setAttachments(draftOverride.attachments);
+    const hydrated = hydrateComposerDocumentFromDraft({
+      text: draftOverride.text,
+      inlineNodes: draftOverride.inlineNodes,
+      attachments: draftOverride.attachments ?? attachmentsRef.current,
+    });
+    docRef.current = hydrated.doc;
+    attachmentsRef.current = hydrated.trayAttachments;
+    setDoc(hydrated.doc);
+    setAttachments(hydrated.trayAttachments);
+    editorRef.current?.setDocument(hydrated.doc);
+    persistComposer(hydrated.doc, hydrated.trayAttachments);
     onDraftConsumed?.();
-    window.setTimeout(() => taRef.current?.focus(), 0);
-  }, [draftOverride?.nonce]);
+    window.setTimeout(() => focusEditor(), 0);
+  }, [draftOverride?.nonce, persistComposer, focusEditor]);
   useEffect(() => {
     if (!incomingAttachment) return;
-    const existing = findMatchingAttachment(
-      attachmentsRef.current,
-      incomingAttachment.item,
-    );
-    if (existing) {
-      triggerChipPulse(existing.id);
+    if (isInlineEmbeddableAttachment(incomingAttachment.item)) {
+      const node = composerAttachmentToInlineNode(
+        incomingAttachment.item,
+        createInlineNodeId(incomingAttachment.item.kind),
+      );
+      if (node) {
+        const dupId = findEquivalentInlineNodeId(docRef.current, node);
+        if (!dupId) {
+          if (editorRef.current) {
+            editorRef.current.insertInlineNode(node);
+          } else {
+            const inserted = insertInlineNodeInDocument(docRef.current, node);
+            docRef.current = inserted.doc;
+            setDoc(inserted.doc);
+            persistComposer(inserted.doc, attachmentsRef.current);
+          }
+        }
+      }
     } else {
-      setAttachments((prev) => {
-        if (findMatchingAttachment(prev, incomingAttachment.item)) return prev;
-        return [...prev, incomingAttachment.item];
-      });
+      const existing = findMatchingAttachment(
+        attachmentsRef.current,
+        incomingAttachment.item,
+      );
+      if (existing) {
+        triggerChipPulse(existing.id);
+      } else {
+        const nextAttachments = [
+          ...attachmentsRef.current,
+          incomingAttachment.item,
+        ];
+        attachmentsRef.current = nextAttachments;
+        setAttachments(nextAttachments);
+        persistComposer(docRef.current, nextAttachments);
+      }
     }
     onIncomingAttachmentConsumed?.();
-    window.setTimeout(() => taRef.current?.focus(), 0);
-  }, [incomingAttachment?.nonce, triggerChipPulse]);
-  useLayoutEffect(() => {
-    const el = taRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(160, Math.max(44, el.scrollHeight))}px`;
-  }, [draft, session.id]);
+    window.setTimeout(() => focusEditor(), 0);
+  }, [
+    incomingAttachment?.nonce,
+    triggerChipPulse,
+    persistComposer,
+    createInlineNodeId,
+    focusEditor,
+  ]);
 
   useEffect(() => {
     const kd = (e: globalThis.KeyboardEvent) => {
@@ -583,6 +953,7 @@ export function FloatingComposer({
         setOpenPop(null);
         setConfirmFull(false);
         setPreviewChipId(null);
+        setInspectedNodeId(null);
         setRemoteDirInputOpen(false);
       }
     };
@@ -603,7 +974,7 @@ export function FloatingComposer({
   }, []);
 
   useEffect(() => {
-    if (!openPop && !previewChipId) return;
+    if (!openPop && !previewChipId && !inspectedNodeId) return;
     const onEscapePopover = (e: globalThis.KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key !== "Escape") return;
@@ -617,12 +988,13 @@ export function FloatingComposer({
       setOpenPop(null);
       setConfirmFull(false);
       setPreviewChipId(null);
+      setInspectedNodeId(null);
       setRemoteDirInputOpen(false);
-      window.setTimeout(() => taRef.current?.focus(), 0);
+      window.setTimeout(() => focusEditor(), 0);
     };
     window.addEventListener("keydown", onEscapePopover, true);
     return () => window.removeEventListener("keydown", onEscapePopover, true);
-  }, [openPop, previewChipId]);
+  }, [openPop, previewChipId, inspectedNodeId, focusEditor]);
 
   const isSubagent = session.origin === "subagent";
   const isContinuableSubagent =
@@ -652,17 +1024,9 @@ export function FloatingComposer({
     if (!noModelConfigured) setNeedModelWarn(false);
   }, [noModelConfigured]);
 
-  const effectiveCursor =
-    cursorPos !== null && cursorPos <= draft.length ? cursorPos : draft.length;
-  const textBeforeCursor = draft.slice(0, effectiveCursor);
-  const detectedToken = useMemo(
-    () => detectComposerTriggerToken(textBeforeCursor),
-    [textBeforeCursor],
-  );
-  const activeToken = detectedToken?.token ?? null;
-  const activeTokenStart = detectedToken?.start ?? -1;
-  const activeTokenKey = detectedToken
-    ? `${detectedToken.start}:${detectedToken.token}`
+  const serialized = useMemo(() => serializeComposerDocument(doc), [doc]);
+  const activeTokenKey = activeTrigger
+    ? `${activeTrigger.from}:${activeTrigger.token}`
     : null;
   useEffect(() => {
     if (dismissedTokenKey && dismissedTokenKey !== activeTokenKey) {
@@ -671,13 +1035,13 @@ export function FloatingComposer({
   }, [activeTokenKey, dismissedTokenKey]);
   const suggestions = useMemo(() => {
     if (
-      !detectedToken ||
+      !activeTrigger ||
       (dismissedTokenKey && dismissedTokenKey === activeTokenKey)
     )
       return [];
-    if (detectedToken.kind === "slash") {
+    if (activeTrigger.kind === "slash") {
       if (isSubagent) return [];
-      return filterSlashCommands(availableCommands, detectedToken.query).map(
+      return filterSlashCommands(availableCommands, activeTrigger.query).map(
         (cmd) => ({
           id: `/${cmd.name}`,
           label: `/${cmd.name}`,
@@ -689,7 +1053,7 @@ export function FloatingComposer({
         }),
       );
     }
-    const q = detectedToken.query.toLowerCase();
+    const q = activeTrigger.query.toLowerCase();
     return workspaceFiles
       .filter((f) => f.toLowerCase().includes(q))
       .slice(0, 6)
@@ -704,7 +1068,7 @@ export function FloatingComposer({
       }));
   }, [
     availableCommands,
-    detectedToken,
+    activeTrigger,
     activeTokenKey,
     dismissedTokenKey,
     isSubagent,
@@ -775,16 +1139,47 @@ export function FloatingComposer({
     ? diffComments.length
     : diffCommentsCount;
   const isRunning = session.status === "running";
-  const hasSubmittableAttachment =
+  const hasTraySubmittableAttachment =
     effectiveDiffCommentsCount > 0 ||
     attachments.some(
-      (a) =>
-        a.kind === "paste" ||
-        a.kind === "diff_comments" ||
-        a.kind === "image" ||
-        a.kind === "uploaded_file",
+      (a) => a.kind === "diff_comments" || a.kind === "uploaded_file",
     );
-  const hasContent = draft.trim().length > 0 || hasSubmittableAttachment;
+  const hasContent = !serialized.isEmpty || hasTraySubmittableAttachment;
+  const orderedPreviewBlocks = useMemo<readonly ComposerPreviewBlock[]>(() => {
+    const blocks: ComposerPreviewBlock[] = [...serialized.previewBlocks];
+    for (const att of attachments) {
+      if (att.kind === "uploaded_file") {
+        blocks.push({
+          index: blocks.length,
+          kind: "file_ref",
+          kindLabel: "上传文件",
+          title: att.fileName ?? att.label,
+          preview: formatByteSize(att.bytes) || att.mediaType || "文件附件",
+        });
+      } else if (att.kind === "diff_comments") {
+        blocks.push({
+          index: blocks.length,
+          kind: "diff_snippet",
+          kindLabel: "Diff 批注",
+          title: att.label,
+          preview: att.detail ?? `共 ${att.count ?? att.comments?.length ?? 0} 条批注`,
+        });
+      }
+    }
+    if (effectiveDiffCommentsCount > 0) {
+      blocks.push({
+        index: blocks.length,
+        kind: "diff_snippet",
+        kindLabel: "Diff 批注",
+        title: `Diff 批注 (${effectiveDiffCommentsCount})`,
+        preview: `随消息附带 ${effectiveDiffCommentsCount} 条行内审阅批注`,
+      });
+    }
+    return blocks;
+  }, [serialized.previewBlocks, attachments, effectiveDiffCommentsCount]);
+  const inspectedNode = inspectedNodeId
+    ? (doc.inlineNodes[inspectedNodeId] ?? null)
+    : null;
   const permLabel =
     PERM_OPTIONS.find((p) => p.mode === permMode)?.label ?? "默认审批";
   const activeMode: "send" | "queue" | "steer" = isRunning
@@ -795,16 +1190,23 @@ export function FloatingComposer({
   const mod = isMacPlatform() ? "⌘" : "Ctrl+";
 
   const removeAttachment = (id: string) => {
-    setAttachments((p) => p.filter((x) => x.id !== id));
+    const nextAttachments = attachmentsRef.current.filter((x) => x.id !== id);
+    attachmentsRef.current = nextAttachments;
+    setAttachments(nextAttachments);
+    persistComposer(docRef.current, nextAttachments);
     setPreviewChipId((cur) => (cur === id ? null : cur));
     setAttachmentError(null);
   };
   const handleIncomingFiles = useCallback(
-    async (files: readonly File[]) => {
+    async (files: readonly File[], insertAtOffset?: number) => {
       if (files.length === 0 || disabled || session.archived) return;
       const targetSessionId = session.id;
+      const existingForLimits = [
+        ...inlineImagesToLimitAttachments(docRef.current),
+        ...attachmentsRef.current,
+      ];
       const result = await prepareMediaAttachmentsFromFiles(files, {
-        existingAttachments: attachmentsRef.current,
+        existingAttachments: existingForLimits,
         imageLimits: session.imageLimits,
         allowNonImageFiles: canUploadNonImageFile,
         disallowNonImageReason:
@@ -821,14 +1223,58 @@ export function FloatingComposer({
             localPathsByName.set(f.name, list);
           }
         }
-        const enriched = result.added.map((att) => {
-          if (att.kind !== "uploaded_file" || att.filePath) return att;
-          const nameKey = att.fileName ?? att.label;
-          const candidates = localPathsByName.get(nameKey);
-          const localPath = candidates?.shift();
-          return localPath ? { ...att, filePath: localPath } : att;
-        });
-        setAttachments((prev) => [...prev, ...enriched]);
+
+        const trayToAdd: ComposerAttachment[] = [];
+        const inlineImagesToAdd: ComposerInlineNode[] = [];
+
+        for (const att of result.added) {
+          if (att.kind === "image") {
+            const node = composerAttachmentToInlineNode(
+              att,
+              createInlineNodeId("img"),
+            );
+            if (node) inlineImagesToAdd.push(node);
+          } else {
+            const nameKey = att.fileName ?? att.label;
+            const candidates = localPathsByName.get(nameKey);
+            const localPath = candidates?.shift();
+            trayToAdd.push(localPath ? { ...att, filePath: localPath } : att);
+          }
+        }
+
+        if (inlineImagesToAdd.length > 0) {
+          if (editorRef.current) {
+            for (let idx = 0; idx < inlineImagesToAdd.length; idx += 1) {
+              const node = inlineImagesToAdd[idx]!;
+              const range =
+                idx === 0 && insertAtOffset !== undefined
+                  ? { from: insertAtOffset, to: insertAtOffset }
+                  : undefined;
+              editorRef.current.insertInlineNode(node, range);
+            }
+          } else {
+            let nextDoc = docRef.current;
+            for (let idx = 0; idx < inlineImagesToAdd.length; idx += 1) {
+              const node = inlineImagesToAdd[idx]!;
+              const range =
+                idx === 0 && insertAtOffset !== undefined
+                  ? { from: insertAtOffset, to: insertAtOffset }
+                  : undefined;
+              nextDoc = insertInlineNodeInDocument(nextDoc, node, range).doc;
+            }
+            docRef.current = nextDoc;
+            setDoc(nextDoc);
+            persistComposer(nextDoc, attachmentsRef.current);
+          }
+        }
+
+        if (trayToAdd.length > 0) {
+          const nextAttachments = [...attachmentsRef.current, ...trayToAdd];
+          attachmentsRef.current = nextAttachments;
+          setAttachments(nextAttachments);
+          persistComposer(docRef.current, nextAttachments);
+        }
+
         setSendError(null);
       }
       if (result.errors.length > 0) {
@@ -836,7 +1282,7 @@ export function FloatingComposer({
       } else {
         setAttachmentError(null);
       }
-      window.setTimeout(() => taRef.current?.focus(), 0);
+      window.setTimeout(() => focusEditor(), 0);
     },
     [
       disabled,
@@ -844,6 +1290,9 @@ export function FloatingComposer({
       session.archived,
       session.imageLimits,
       canUploadNonImageFile,
+      persistComposer,
+      createInlineNodeId,
+      focusEditor,
     ],
   );
   const onFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -890,40 +1339,57 @@ export function FloatingComposer({
     label: string;
     kind: "cmd" | "file";
   }) => {
-    if (!activeToken || activeTokenStart < 0) return;
-    const before = draft.slice(0, activeTokenStart);
-    const after = draft.slice(effectiveCursor);
+    if (!activeTrigger) return;
+    const range = { from: activeTrigger.from, to: activeTrigger.to };
     if (item.kind === "file") {
-      const trimmedBefore = before.trimEnd();
-      const nextDraft = `${trimmedBefore}${after ? (trimmedBefore ? " " : "") + after.trimStart() : ""}`;
-      setDraft(nextDraft);
-      setCursorPos(trimmedBefore.length);
-      setAttachments((p) =>
-        p.some((a) => a.kind === "file" && (a.filePath ?? a.label) === item.id)
-          ? p
-          : [
-              ...p,
-              {
-                id: `att-${Date.now()}`,
-                kind: "file",
-                label: item.id,
-                filePath: item.id,
-              },
-            ],
-      );
+      const node: ComposerInlineNode = {
+        id: createInlineNodeId("file"),
+        kind: "file_ref",
+        path: item.id,
+        label: item.id,
+      };
+      if (editorRef.current) {
+        editorRef.current.insertInlineNode(node, range);
+        editorRef.current.insertText(" ");
+      } else {
+        const inserted = insertInlineNodeInDocument(docRef.current, node, range);
+        const nextDoc: ComposerDocument = {
+          rawBuffer:
+            inserted.doc.rawBuffer.slice(0, inserted.tokenEnd) +
+            " " +
+            inserted.doc.rawBuffer.slice(inserted.tokenEnd),
+          inlineNodes: inserted.doc.inlineNodes,
+        };
+        docRef.current = nextDoc;
+        setDoc(nextDoc);
+        persistComposer(nextDoc, attachmentsRef.current);
+      }
     } else {
-      const inserted = `${before}${item.label} `;
-      setDraft(`${inserted}${after}`);
-      setCursorPos(inserted.length);
+      const cmdInsert = `${item.label} `;
+      if (editorRef.current) {
+        editorRef.current.insertText(cmdInsert, range);
+      } else {
+        const cur = docRef.current;
+        const nextDoc: ComposerDocument = {
+          rawBuffer:
+            cur.rawBuffer.slice(0, range.from) +
+            cmdInsert +
+            cur.rawBuffer.slice(range.to),
+          inlineNodes: cur.inlineNodes,
+        };
+        docRef.current = nextDoc;
+        setDoc(nextDoc);
+        persistComposer(nextDoc, attachmentsRef.current);
+      }
     }
+    setActiveTrigger(null);
     setDismissedTokenKey(null);
     setSuggestIdx(0);
-    taRef.current?.focus();
+    focusEditor();
   };
   const submit = (mode: "send" | "queue" | "steer") => {
-    const clean = draft.trim();
-    if ((!clean && !hasSubmittableAttachment) || disabled || session.archived)
-      return;
+    const prunedDoc = pruneOrphanInlineNodes(docRef.current);
+    const ser = serializeComposerDocument(prunedDoc);
     const diffAttachment: ComposerAttachment[] =
       effectiveDiffCommentsCount > 0
         ? [
@@ -934,23 +1400,36 @@ export function FloatingComposer({
             ),
           ]
         : [];
-    const merged: ComposerAttachment[] = [...attachments, ...diffAttachment];
-    const parsedSlash = clean ? parseSlashCommandLine(clean) : undefined;
+    const trayMerged: ComposerAttachment[] = [...attachmentsRef.current, ...diffAttachment];
+    if ((ser.isEmpty && trayMerged.length === 0) || disabled || session.archived)
+      return;
+
+    const cleanDisplay = ser.plainDisplayText;
+    const rawTrimmed = prunedDoc.rawBuffer.trim();
+    const parsedSlash = rawTrimmed.startsWith("/")
+      ? parseSlashCommandLine(cleanDisplay)
+      : undefined;
     if (
       parsedSlash &&
       !isSubagent &&
       resolvePlatformCommandName(parsedSlash.name) === "artifact"
     ) {
-      if (merged.length > 0) {
+      if (ser.hasStructuredContent || trayMerged.length > 0) {
         setSendError(SLASH_COMMAND_ATTACHMENTS_UNSUPPORTED_ERROR);
         return;
       }
       setSendError(null);
       setAttachmentError(null);
-      setDraft("");
-      setCursorPos(null);
+      const emptyDoc = createEmptyComposerDocument();
+      docRef.current = emptyDoc;
+      setDoc(emptyDoc);
+      editorRef.current?.setDocument(emptyDoc, 0);
+      setActiveTrigger(null);
       setDismissedTokenKey(null);
       setPreviewChipId(null);
+      setInspectedNodeId(null);
+      clearAutoCollapseBar();
+      void composerDrafts.delete(draftHostId, draftKey);
       if (onExecuteArtifactCommand) {
         void onExecuteArtifactCommand(parsedSlash.args);
       } else {
@@ -976,58 +1455,135 @@ export function FloatingComposer({
     if (draftBranchError) return;
     setSendError(null);
     setAttachmentError(null);
-    const prevDraft = draft;
-    const prevAttachments = attachments;
+
+    const prevDoc = prunedDoc;
+    const prevAttachments = [...attachmentsRef.current];
+    const prevComments = diffComments ? [...diffComments] : [];
     const submitSessionId = session.id;
-    const result = onSend(clean, mode, {
+    const submitHostId = draftHostId;
+    const submitDraftKey = draftKey;
+
+    let outboundContentParts: MetisPromptContentPart[] | undefined;
+    let outboundAttachments: ComposerAttachment[] | undefined;
+
+    if (ser.hasStructuredContent) {
+      const parts: MetisPromptContentPart[] = [...ser.contentParts];
+      const remainingTray: ComposerAttachment[] = [];
+      for (const att of trayMerged) {
+        if (att.kind === "uploaded_file") {
+          parts.push({
+            type: "file",
+            name: att.fileName ?? att.label ?? "file",
+            mimeType: att.mediaType || "application/octet-stream",
+            ...(att.dataBase64 ? { dataBase64: att.dataBase64 } : {}),
+            ...(att.bytes !== undefined ? { sizeBytes: att.bytes } : {}),
+          });
+        } else {
+          remainingTray.push(att);
+        }
+      }
+      outboundContentParts = parts;
+      outboundAttachments = remainingTray.length > 0 ? remainingTray : undefined;
+    } else {
+      outboundAttachments = trayMerged.length > 0 ? trayMerged : undefined;
+    }
+
+    const result = onSend(cleanDisplay, mode, {
       mode,
-      attachments: merged.length ? merged : undefined,
+      ...(outboundAttachments ? { attachments: outboundAttachments } : {}),
+      ...(outboundContentParts ? { contentParts: outboundContentParts } : {}),
       permissionPreset: permMode,
       model: modelName,
       effort,
     });
-    setDraft("");
-    setCursorPos(null);
+
+    isComposingRef.current = false;
+    userEditedTargetRef.current = false;
+    const emptyDoc = createEmptyComposerDocument();
+    docRef.current = emptyDoc;
+    attachmentsRef.current = [];
+    setDoc(emptyDoc);
+    editorRef.current?.setDocument(emptyDoc, 0);
+    setActiveTrigger(null);
     setDismissedTokenKey(null);
     setAttachments([]);
     setPreviewChipId(null);
+    setInspectedNodeId(null);
+    setOpenPop(null);
+    clearAutoCollapseBar();
     if (effectiveDiffCommentsCount > 0) onClearDiffComments?.();
+    void composerDrafts.delete(submitHostId, submitDraftKey);
+
     if (result && typeof (result as Promise<unknown>).then === "function") {
+      const restoreFailedSend = (errMsg?: string) => {
+        const existing = composerDrafts.getSync(submitHostId, submitDraftKey);
+        if (
+          !existing ||
+          (!existing.text &&
+            existing.attachments.length === 0 &&
+            existing.comments.length === 0 &&
+            (!existing.inlineNodes ||
+              Object.keys(existing.inlineNodes).length === 0))
+        ) {
+          composerDrafts.setDraft(
+            submitHostId,
+            submitDraftKey,
+            {
+              text: prevDoc.rawBuffer,
+              inlineNodes: prevDoc.inlineNodes,
+              attachments: prevAttachments,
+              comments: prevComments,
+            },
+            { immediate: true },
+          );
+        }
+        if (currentSessionIdRef.current !== submitSessionId) return;
+        const curEmpty =
+          docRef.current.rawBuffer.length === 0 &&
+          Object.keys(docRef.current.inlineNodes).length === 0;
+        const nextDoc = curEmpty ? prevDoc : docRef.current;
+        const nextAttachments =
+          attachmentsRef.current.length > 0
+            ? attachmentsRef.current
+            : prevAttachments;
+        docRef.current = nextDoc;
+        attachmentsRef.current = nextAttachments;
+        setDoc(nextDoc);
+        editorRef.current?.setDocument(nextDoc);
+        setAttachments(nextAttachments);
+        if (errMsg) setSendError(errMsg);
+      };
       void (result as Promise<SendMessageResult | void>)
         .then((res) => {
-          if (currentSessionIdRef.current !== submitSessionId) return;
           if (res && res.ok === false) {
-            setDraft((cur) => (cur ? cur : prevDraft));
-            setAttachments((cur) => (cur.length > 0 ? cur : prevAttachments));
-            if (res.error) setSendError(res.error);
+            restoreFailedSend(res.error);
           }
         })
         .catch((err) => {
-          if (currentSessionIdRef.current !== submitSessionId) return;
-          setDraft((cur) => (cur ? cur : prevDraft));
-          setAttachments((cur) => (cur.length > 0 ? cur : prevAttachments));
-          setSendError(err instanceof Error ? err.message : "发送消息失败");
+          restoreFailedSend(
+            err instanceof Error ? err.message : "发送消息失败",
+          );
         });
     }
   };
-  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+  const handleEditorKeyDown = (e: globalThis.KeyboardEvent): boolean => {
+    if (e.isComposing || e.keyCode === 229) return false;
     if (suggestions.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
         setSuggestIdx((i) => (i + 1) % suggestions.length);
-        return;
+        return true;
       }
       if (e.key === "ArrowUp") {
         e.preventDefault();
         setSuggestIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
-        return;
+        return true;
       }
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
         if (activeTokenKey) setDismissedTokenKey(activeTokenKey);
-        return;
+        return true;
       }
       if (
         (e.key === "Enter" && !e.shiftKey) ||
@@ -1041,71 +1597,132 @@ export function FloatingComposer({
         if (hit) {
           e.preventDefault();
           applySuggestion(hit);
-          return;
+          return true;
         }
       }
     }
-    if (e.key === "Escape" && (openPop || previewChipId)) {
+    if (e.key === "Escape" && (openPop || previewChipId || inspectedNodeId)) {
       e.preventDefault();
       e.stopPropagation();
       setOpenPop(null);
       setConfirmFull(false);
       setPreviewChipId(null);
-      return;
+      setInspectedNodeId(null);
+      return true;
     }
-    if (e.key !== "Enter" || e.shiftKey) return;
-    e.preventDefault();
-    submit(isRunning ? (e.metaKey || e.ctrlKey ? "steer" : "queue") : "send");
+    return false;
   };
-  const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const pastedFiles = extractClipboardFiles(e.clipboardData);
-    const text = e.clipboardData.getData("text/plain");
-    if (pastedFiles.length > 0) {
-      const hasImage = pastedFiles.some((f) => f.type.startsWith("image/"));
-      if (hasImage || !text.trim()) {
-        e.preventDefault();
+  const handleEditorChange = (nextDoc: ComposerDocument) => {
+    docRef.current = nextDoc;
+    setDoc(nextDoc);
+    setDismissedTokenKey(null);
+    if (sendError) setSendError(null);
+    if (
+      inspectedNodeId &&
+      (!nextDoc.inlineNodes[inspectedNodeId] ||
+        !nextDoc.rawBuffer.includes(createSentinelToken(inspectedNodeId)))
+    ) {
+      setInspectedNodeId(null);
+    }
+    if (
+      recentAutoCollapse &&
+      (!nextDoc.inlineNodes[recentAutoCollapse.nodeId] ||
+        !nextDoc.rawBuffer.includes(
+          createSentinelToken(recentAutoCollapse.nodeId),
+        ))
+    ) {
+      clearAutoCollapseBar();
+    }
+    persistComposer(nextDoc, attachmentsRef.current, {
+      isComposing: isComposingRef.current,
+    });
+  };
+  const handleEditorSelectionChange = (sel: MarkdownComposerSelectionInfo) => {
+    setActiveTrigger(sel.trigger);
+  };
+  const handleEditorSubmit = (meta: MarkdownComposerSubmitMeta) => {
+    submit(isRunning ? (meta.modKey ? "steer" : "queue") : "send");
+  };
+  const handleAutoCollapsedPaste = (
+    node: Extract<ComposerInlineNode, { kind: "pasted_text" }>,
+  ) => {
+    if (autoCollapseTimerRef.current !== undefined) {
+      window.clearTimeout(autoCollapseTimerRef.current);
+    }
+    setRecentAutoCollapse({
+      nodeId: node.id,
+      lineCount: node.lineCount,
+      label: node.label,
+    });
+    autoCollapseTimerRef.current = window.setTimeout(() => {
+      autoCollapseTimerRef.current = undefined;
+      setRecentAutoCollapse(null);
+    }, PASTE_COLLAPSE_UNDO_TIMEOUT_MS);
+  };
+  const handleInspectInlineNode = (node: ComposerInlineNode) => {
+    setOpenPop(null);
+    setPreviewChipId(null);
+    if (node.kind === "image") {
+      const imgSrc =
+        buildSafeImageDataUrl(node.previewUrl, node.mimeType) ??
+        buildSafeImageDataUrl(node.dataBase64, node.mimeType);
+      if (imgSrc) {
+        setLightboxImage({
+          src: imgSrc,
+          name: node.name,
+          width: node.width,
+          height: node.height,
+          bytes: node.sizeBytes,
+          mediaType: node.mimeType,
+        });
       }
-      void handleIncomingFiles(pastedFiles);
       return;
     }
-    if (text.length < 260 && text.split("\n").length < 6) return;
-    e.preventDefault();
-    const lineCount = text.split("\n").length;
-    setAttachments((p) => [
-      ...p,
-      {
-        id: `paste-${Date.now()}`,
-        kind: "paste",
-        label: `粘贴片段 (${lineCount} 行)`,
-        detail: text.slice(0, 120),
-        content: text,
-      },
-    ]);
+    setInspectedNodeId((cur) => (cur === node.id ? null : node.id));
   };
-  const togglePop = (pop: "attach" | "perm") => {
+  const togglePop = (pop: "attach" | "perm" | "preview") => {
     setOpenPop(openPop === pop ? null : pop);
     setConfirmFull(false);
     setPreviewChipId(null);
+    setInspectedNodeId(null);
   };
   const appendTrigger = (sym: string) => {
-    setDraft((d) => {
-      if (sym === "/") {
-        const trimmedStart = d.trimStart();
-        const next = trimmedStart.startsWith("/")
-          ? trimmedStart
-          : trimmedStart.length > 0
-            ? `/${trimmedStart}`
-            : "/";
-        setCursorPos(1);
-        return next;
+    const cur = docRef.current;
+    if (sym === "/") {
+      if (!cur.rawBuffer.trimStart().startsWith("/")) {
+        if (editorRef.current) {
+          editorRef.current.insertText("/", { from: 0, to: 0 });
+        } else {
+          const nextDoc: ComposerDocument = {
+            rawBuffer: `/${cur.rawBuffer}`,
+            inlineNodes: cur.inlineNodes,
+          };
+          docRef.current = nextDoc;
+          setDoc(nextDoc);
+          persistComposer(nextDoc, attachmentsRef.current);
+        }
       }
-      const next = `${d}${d && !d.endsWith(" ") ? " " : ""}${sym}`;
-      setCursorPos(next.length);
-      return next;
-    });
+      setActiveTrigger(detectEditorTrigger(docRef.current.rawBuffer, 1));
+    } else {
+      const needsSpace =
+        cur.rawBuffer.length > 0 && !/\s$/.test(cur.rawBuffer);
+      const inserted = `${needsSpace ? " " : ""}${sym}`;
+      if (editorRef.current) {
+        const end = cur.rawBuffer.length;
+        editorRef.current.insertText(inserted, { from: end, to: end });
+      } else {
+        const nextDoc: ComposerDocument = {
+          rawBuffer: `${cur.rawBuffer}${inserted}`,
+          inlineNodes: cur.inlineNodes,
+        };
+        docRef.current = nextDoc;
+        setDoc(nextDoc);
+        persistComposer(nextDoc, attachmentsRef.current);
+      }
+    }
     setDismissedTokenKey(null);
     setOpenPop(null);
-    taRef.current?.focus();
+    focusEditor();
   };
   const placeholder = disabled
     ? "节点已离线，重连后可继续"
@@ -1302,67 +1919,6 @@ export function FloatingComposer({
               );
             })}
             {attachments.map((att) => {
-              if (att.kind === "image") {
-                const imgSrc =
-                  buildSafeImageDataUrl(att.previewUrl, att.mediaType) ??
-                  buildSafeImageDataUrl(att.dataBase64, att.mediaType ?? "image/png") ??
-                  "";
-                const tooltip =
-                  att.detail ??
-                  [
-                    att.fileName ?? att.label,
-                    att.width && att.height ? `${att.width}×${att.height}` : "",
-                    formatByteSize(att.bytes),
-                  ]
-                    .filter(Boolean)
-                    .join(" · ");
-                return (
-                  <div
-                    key={att.id}
-                    className="composer-img-chip"
-                    data-testid="composer-image-chip"
-                  >
-                    <button
-                      type="button"
-                      className="composer-img-trigger"
-                      title={tooltip}
-                      aria-label={`预览 ${att.fileName ?? att.label}`}
-                      onClick={() => {
-                        if (!imgSrc) return;
-                        setLightboxImage({
-                          src: imgSrc,
-                          name: att.fileName ?? att.label,
-                          width: att.width,
-                          height: att.height,
-                          bytes: att.bytes,
-                          mediaType: att.mediaType,
-                        });
-                      }}
-                    >
-                      {imgSrc ? (
-                        <img
-                          src={imgSrc}
-                          alt={att.fileName ?? att.label}
-                          className="composer-img-thumb"
-                        />
-                      ) : (
-                        <ImageIcon size={18} className="composer-att-icon" />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      className="composer-img-remove"
-                      aria-label={`移除 ${att.fileName ?? att.label}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        removeAttachment(att.id);
-                      }}
-                    >
-                      <X size={10} />
-                    </button>
-                  </div>
-                );
-              }
               if (att.kind === "uploaded_file") {
                 const sizeText = formatByteSize(att.bytes);
                 const label = att.fileName ?? att.label;
@@ -1737,7 +2293,7 @@ export function FloatingComposer({
               data-testid="composer-suggest-menu"
             >
               <div className="popover-label">
-                {detectedToken?.kind === "slash" ? "斜杠命令" : "引用工作区文件"}
+                {activeTrigger?.kind === "slash" ? "斜杠命令" : "引用工作区文件"}
               </div>
               {suggestions.map((item, idx) => (
                 <button
@@ -1786,29 +2342,192 @@ export function FloatingComposer({
               ))}
             </div>
           )}
-          <textarea
-            ref={bindTextarea}
-            className="composer-textarea"
-            data-focus-primary="true"
-            spellCheck={false}
-            value={draft}
-            disabled={disabled}
-            rows={1}
-            onFocus={onFocusComposer}
-            onChange={(e) => {
-              setDraft(e.target.value);
-              setCursorPos(e.target.selectionStart);
-              setDismissedTokenKey(null);
-              if (sendError) setSendError(null);
+          {inspectedNode && inspectedNode.kind !== "image" && (
+            <div
+              className="composer-inline-popover"
+              role="dialog"
+              aria-label={inspectedNode.label}
+              data-testid="composer-inline-node-popover"
+            >
+              <div className="composer-att-pop-head">
+                <span className="composer-att-pop-title">
+                  <InlineNodeKindIcon
+                    kind={inspectedNode.kind}
+                    hasSnippet={
+                      inspectedNode.kind === "file_ref" &&
+                      Boolean(inspectedNode.snippet)
+                    }
+                    size={12}
+                  />
+                  <span className="composer-att-pop-title-text mono">
+                    {inspectedNode.label}
+                  </span>
+                  {inspectedNode.kind === "pasted_text" && (
+                    <span className="composer-att-pop-meta mono">
+                      {inspectedNode.lineCount} 行
+                    </span>
+                  )}
+                  {(inspectedNode.kind === "file_ref" ||
+                    inspectedNode.kind === "diff_snippet") &&
+                    inspectedNode.startLine !== undefined && (
+                      <span className="composer-att-pop-meta mono">
+                        {formatInlineNodeLineRange(
+                          inspectedNode.startLine,
+                          inspectedNode.endLine,
+                        )}
+                      </span>
+                    )}
+                </span>
+                <span className="composer-att-pop-actions">
+                  {inspectedNode.kind === "pasted_text" && (
+                    <button
+                      type="button"
+                      className="composer-inline-pop-expand"
+                      data-testid="composer-popover-expand-paste"
+                      onClick={() => {
+                        editorRef.current?.expandPastedNode(inspectedNode.id);
+                        setInspectedNodeId(null);
+                        clearAutoCollapseBar();
+                      }}
+                    >
+                      展开为正文
+                    </button>
+                  )}
+                  {(inspectedNode.kind === "file_ref" ||
+                    inspectedNode.kind === "diff_snippet") &&
+                    onOpenFile && (
+                      <button
+                        type="button"
+                        className="composer-att-pop-jump"
+                        data-testid="composer-att-jump"
+                        onClick={() => {
+                          onOpenFile({
+                            rawPath: inspectedNode.path,
+                            ...(inspectedNode.startLine !== undefined
+                              ? { startLine: inspectedNode.startLine }
+                              : {}),
+                            ...(inspectedNode.endLine !== undefined
+                              ? { endLine: inspectedNode.endLine }
+                              : {}),
+                          });
+                          setInspectedNodeId(null);
+                        }}
+                      >
+                        <CornerUpRight size={11} />
+                        <span>跳转</span>
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    className="composer-att-pop-remove"
+                    onClick={() => {
+                      editorRef.current?.removeInlineNode(inspectedNode.id);
+                      setInspectedNodeId(null);
+                    }}
+                  >
+                    移除
+                  </button>
+                </span>
+              </div>
+              <div className="composer-att-pop-body">
+                {inspectedNode.kind === "pasted_text" ? (
+                  <pre className="composer-att-pop-code">{inspectedNode.text}</pre>
+                ) : inspectedNode.kind === "diff_snippet" ? (
+                  <pre className="composer-att-pop-code">{inspectedNode.text}</pre>
+                ) : inspectedNode.kind === "file_ref" && inspectedNode.snippet ? (
+                  <pre className="composer-att-pop-code">{inspectedNode.snippet}</pre>
+                ) : inspectedNode.kind === "quote" ? (
+                  <div className="composer-att-pop-text">{inspectedNode.text}</div>
+                ) : (
+                  <div className="composer-att-pop-text mono">
+                    {inspectedNode.path}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+          <MarkdownComposerEditor
+            ref={editorRef}
+            value={doc}
+            onChange={handleEditorChange}
+            onSubmit={handleEditorSubmit}
+            onKeyDown={handleEditorKeyDown}
+            onSelectionChange={handleEditorSelectionChange}
+            onCompositionChange={(composing) => {
+              isComposingRef.current = composing;
+              if (composing) {
+                userEditedTargetRef.current = true;
+              } else {
+                persistComposer(docRef.current, attachmentsRef.current, {
+                  isComposing: false,
+                });
+              }
             }}
-            onSelect={(e) => setCursorPos(e.currentTarget.selectionStart)}
-            onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart)}
-            onClick={(e) => setCursorPos(e.currentTarget.selectionStart)}
-            onKeyDown={onKeyDown}
-            onPaste={onPaste}
+            onPasteFiles={(files, cursorOffset) => {
+              void handleIncomingFiles(files, cursorOffset);
+            }}
+            onAutoCollapsedPaste={handleAutoCollapsedPaste}
+            onInspectNode={handleInspectInlineNode}
+            onExpandPastedNode={(nodeId) => {
+              if (recentAutoCollapse?.nodeId === nodeId) {
+                clearAutoCollapseBar();
+              }
+              if (inspectedNodeId === nodeId) {
+                setInspectedNodeId(null);
+              }
+            }}
+            onRemoveNode={(nodeId) => {
+              if (recentAutoCollapse?.nodeId === nodeId) {
+                clearAutoCollapseBar();
+              }
+              if (inspectedNodeId === nodeId) {
+                setInspectedNodeId(null);
+              }
+            }}
+            onFocus={onFocusComposer}
+            onContentDOMChange={handleContentDOMChange}
+            createNodeId={createInlineNodeId}
+            disabled={disabled}
+            spellCheck={false}
+            dataTestId="composer-input"
+            ariaLabel="消息输入框"
             placeholder={placeholder}
           />
         </div>
+        {recentAutoCollapse && (
+          <div
+            className="composer-paste-collapse-bar"
+            role="status"
+            data-testid="composer-paste-collapse-bar"
+          >
+            <span className="composer-paste-collapse-main">
+              <span>已折叠为 {recentAutoCollapse.lineCount} 行片段</span>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                className="composer-paste-collapse-btn"
+                data-testid="composer-paste-undo-expand"
+                onClick={() => {
+                  editorRef.current?.expandPastedNode(recentAutoCollapse.nodeId);
+                  clearAutoCollapseBar();
+                }}
+              >
+                展开为正文
+              </button>
+              <span className="composer-paste-collapse-hint">
+                ({mod}⇧V 下次直接粘贴)
+              </span>
+            </span>
+            <button
+              type="button"
+              className="composer-att-remove"
+              aria-label="关闭折叠提示"
+              onClick={clearAutoCollapseBar}
+            >
+              <X size={11} />
+            </button>
+          </div>
+        )}
         <div className="composer-toolbar">
           <div className="composer-left">
             <div className="pop-anchor">
@@ -1917,7 +2636,7 @@ export function FloatingComposer({
                                   setRemoteDirDraft("");
                                   setRemoteDirInputOpen(false);
                                   setOpenPop(null);
-                                  taRef.current?.focus();
+                                  focusEditor();
                                 }
                               }
                             }}
@@ -1933,7 +2652,7 @@ export function FloatingComposer({
                               setRemoteDirDraft("");
                               setRemoteDirInputOpen(false);
                               setOpenPop(null);
-                              taRef.current?.focus();
+                              focusEditor();
                             }}
                           >
                             附加
@@ -1947,21 +2666,32 @@ export function FloatingComposer({
                     className="popover-item"
                     onClick={() => {
                       const branchNote = `当前分支: ${session.branch}`;
-                      const nextAtt: ComposerAttachment = {
-                        id: `q-${Date.now()}`,
+                      const node: ComposerInlineNode = {
+                        id: createInlineNodeId("quote"),
                         kind: "quote",
                         label: `上下文引用 · ${session.branch}`,
-                        detail: branchNote,
-                        content: branchNote,
+                        text: branchNote,
+                        source: session.branch,
                       };
-                      const existing = findMatchingAttachment(
-                        attachmentsRef.current,
-                        nextAtt,
+                      const dup = findEquivalentInlineNodeId(
+                        docRef.current,
+                        node,
                       );
-                      if (existing) triggerChipPulse(existing.id);
-                      else setAttachments((p) => [...p, nextAtt]);
+                      if (!dup) {
+                        if (editorRef.current) {
+                          editorRef.current.insertInlineNode(node);
+                        } else {
+                          const inserted = insertInlineNodeInDocument(
+                            docRef.current,
+                            node,
+                          );
+                          docRef.current = inserted.doc;
+                          setDoc(inserted.doc);
+                          persistComposer(inserted.doc, attachmentsRef.current);
+                        }
+                      }
                       setOpenPop(null);
-                      taRef.current?.focus();
+                      focusEditor();
                     }}
                   >
                     <span className="composer-inline">
@@ -2059,6 +2789,71 @@ export function FloatingComposer({
                 )}
               </div>
             )}
+            {serialized.hasStructuredContent && (
+              <div className="pop-anchor">
+                <button
+                  type="button"
+                  className="composer-preview-btn"
+                  disabled={disabled}
+                  onClick={() => togglePop("preview")}
+                  aria-label="预览发给模型的实际顺序"
+                  aria-expanded={openPop === "preview"}
+                  title="预览发给模型的实际顺序"
+                  data-testid="composer-payload-preview-btn"
+                >
+                  <Eye size={13} aria-hidden="true" />
+                  <span className="composer-preview-count tnum">
+                    {orderedPreviewBlocks.length}
+                  </span>
+                </button>
+                {openPop === "preview" && (
+                  <div
+                    className="popover-menu composer-preview-popover"
+                    role="dialog"
+                    aria-label="发给模型的实际顺序预览"
+                    data-testid="composer-payload-preview-popover"
+                  >
+                    <div className="composer-preview-head">
+                      <span className="composer-preview-title">
+                        发送顺序预览 · 共 {orderedPreviewBlocks.length} 块
+                      </span>
+                      <span className="composer-preview-sub">
+                        严格按当前排布发送
+                      </span>
+                    </div>
+                    <div className="composer-preview-list">
+                      {orderedPreviewBlocks.map((blk, i) => (
+                        <div
+                          key={`${blk.kind}:${blk.nodeId ?? i}`}
+                          className="composer-preview-row"
+                          data-testid="composer-payload-preview-row"
+                        >
+                          <span className="composer-preview-idx mono">
+                            [{i + 1}]
+                          </span>
+                          <span className="composer-preview-kind">
+                            {blk.kindLabel}
+                          </span>
+                          <div className="composer-preview-body">
+                            <span className="composer-preview-row-title">
+                              {blk.title}
+                              {blk.lineCount !== undefined && blk.kind !== "text"
+                                ? ` · ${blk.lineCount} 行`
+                                : ""}
+                            </span>
+                            {blk.preview && (
+                              <span className="composer-preview-row-snippet">
+                                {blk.preview}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
           <div className="composer-right">
             {!isSubagent && (
@@ -2073,7 +2868,7 @@ export function FloatingComposer({
                     setConfirmFull(false);
                   }}
                   onUpdateOption={onSetConfigOption}
-                  onReturnFocus={() => taRef.current?.focus()}
+                  onReturnFocus={focusEditor}
                 />
                 <ModelPicker
                   models={activeModels}
@@ -2095,7 +2890,7 @@ export function FloatingComposer({
                     onSelectModel?.(p, m, eff);
                   }}
                   onOpenModelSettings={onOpenModelSettings}
-                  onReturnFocus={() => taRef.current?.focus()}
+                  onReturnFocus={focusEditor}
                 />
                 <EffortPicker
                   models={activeModels}
@@ -2114,7 +2909,7 @@ export function FloatingComposer({
                     setEffort(eff);
                     onSelectModel?.(p, m, eff);
                   }}
-                  onReturnFocus={() => taRef.current?.focus()}
+                  onReturnFocus={focusEditor}
                 />
               </>
             )}

@@ -16,7 +16,10 @@ import {
   type SshConnectionOptions,
 } from './ssh-node.js'
 import type { DesktopConfigPatch } from './ipc-contract.js'
-import type { NativeIpcMain } from './native-ipc.js'
+import {
+  setDefaultComposerDraftStore,
+  type NativeIpcMain,
+} from './native-ipc.js'
 import {
   launchNativeDesktopWindow,
   type NativeBrowserWindowLike,
@@ -26,6 +29,7 @@ import {
 } from './native-window.js'
 import { resolveDesktopUiMode } from './ui-mode.js'
 import { SessionHistoryCacheStore } from './session-history-cache-store.js'
+import { ComposerDraftStore } from './composer-draft-store.js'
 
 // Minimal Electron type facade so @metis/desktop compiles cleanly without requiring
 // the full Electron binary package during pure workspace builds/tests.
@@ -237,27 +241,33 @@ export async function runDesktopApp(): Promise<void> {
   })
 
   const sessionHistoryCacheStore = new SessionHistoryCacheStore({ metisHome })
+  const composerDraftStore = new ComposerDraftStore({ metisHome })
 
-  nativeSession = await launchNativeDesktopWindow({
-    BrowserWindow,
-    ipcMain,
-    shell,
-    dialog,
-    nativeTheme,
-    currentDir,
-    configStore,
-    sessionHistoryCacheStore,
-    getSnapshot: () => controller.getSnapshot(),
-    getHubClient: () => controller.getHubClient(),
-    onHubClientRefreshed: (client) => {
-      controller.setHubClient(client)
-    },
-    refreshNodes: () => controller.refreshHubNodes(),
-    prepareNodeReconnect: (nodeId) => controller.prepareNodeReconnect(nodeId),
-    connectSshNode: (req) => controller.connectSsh(req),
-    onConfigUpdated: (patch: DesktopConfigPatch) => controller.updateConfig(patch),
-    env: process.env,
-  })
+  setDefaultComposerDraftStore(composerDraftStore)
+  try {
+    nativeSession = await launchNativeDesktopWindow({
+      BrowserWindow,
+      ipcMain,
+      shell,
+      dialog,
+      nativeTheme,
+      currentDir,
+      configStore,
+      sessionHistoryCacheStore,
+      getSnapshot: () => controller.getSnapshot(),
+      getHubClient: () => controller.getHubClient(),
+      onHubClientRefreshed: (client) => {
+        controller.setHubClient(client)
+      },
+      refreshNodes: () => controller.refreshHubNodes(),
+      prepareNodeReconnect: (nodeId) => controller.prepareNodeReconnect(nodeId),
+      connectSshNode: (req) => controller.connectSsh(req),
+      onConfigUpdated: (patch: DesktopConfigPatch) => controller.updateConfig(patch),
+      env: process.env,
+    })
+  } finally {
+    setDefaultComposerDraftStore(undefined)
+  }
 
   // Push latest host snapshot in case local server / Hub / SSH progressed while renderer loaded.
   nativeSession.pushSnapshot()

@@ -492,30 +492,32 @@ test("createAcpSessionPoller handles live subagent upserts, session_message stre
       "AGY Integration Researcher",
     );
 
-    // 2. upsertToolCall preserved name/summary, formatted Role (TypeName), kept >200-char input, extracted textContent & content blocks, tracked durationMs, and linked subagentSessionId
+    // 2. upsertToolCall preserved name/summary, formatted Role (TypeName), kept >200-char input, tracked durationMs, linked delegatedChildSessionId/subagentSessionId, and routed bubbled child tool into subagentProgress without flat leakage
     const parentMsgs = state.messagesBySession[parentId] ?? [];
     assert.equal(parentMsgs.length, 1);
     const toolBlock = parentMsgs[0]?.blocks?.find((b) => b.kind === "tools");
     assert.ok(toolBlock && toolBlock.kind === "tools");
-    assert.equal(toolBlock.tools.length, 2);
+    assert.equal(toolBlock.tools.length, 1);
 
     const invokeTool = toolBlock.tools[0]!;
     assert.equal(invokeTool.id, "tc-sub-1");
     assert.equal(invokeTool.name, "invoke_subagent");
+    assert.equal(invokeTool.toolKind, "subagent");
     assert.equal(invokeTool.summary, "AGY Integration Researcher (research)");
     assert.equal(invokeTool.status, "done");
     assert.equal(invokeTool.durationMs, 1750);
     assert.ok(invokeTool.inputPreview && invokeTool.inputPreview.length > 350);
     assert.ok(invokeTool.inputPreview.includes('"Role":"AGY Integration Researcher"'));
     assert.equal(invokeTool.outputPreview, "Research findings ready.");
+    assert.equal(invokeTool.delegatedChildSessionId, childId);
     assert.equal(invokeTool.subagentSessionId, childId);
-
-    const bubbledTool = toolBlock.tools[1]!;
-    assert.equal(bubbledTool.name, "run_command");
-    assert.equal(bubbledTool.summary, "git status");
-    assert.equal(bubbledTool.outputPreview, "On branch main");
-    assert.equal(bubbledTool.subagentSessionId, childId);
-    assert.equal(bubbledTool.originChildSessionId, childId);
+    assert.equal(invokeTool.subagentProgress?.totalSteps, 1);
+    assert.equal(invokeTool.subagentProgress?.completedSteps, 1);
+    assert.equal(invokeTool.subagentProgress?.runningSteps, 0);
+    assert.equal(invokeTool.subagentProgress?.recentSteps[0]?.name, "run_command");
+    assert.equal(invokeTool.subagentProgress?.recentSteps[0]?.toolKind, "execute");
+    assert.equal(invokeTool.subagentProgress?.recentSteps[0]?.summary, "git status");
+    assert.equal(invokeTool.subagentProgress?.recentSteps[0]?.status, "done");
 
     // 3. Clicking the settled child subagent fetches from sinceSeq = 0 and materializes delegated_task + chunked child_reply
     await poller.pollOnce("local", childId);

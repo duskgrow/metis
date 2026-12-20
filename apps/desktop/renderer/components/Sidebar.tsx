@@ -87,9 +87,9 @@ import {
   countSubtreeBusySessions,
   filterForestByQuery,
   flattenVisibleSubagents,
-  isSubagentParentExpanded,
   isSubagentSession,
   matchesSessionQuery,
+  selectVisibleSubagentChildren,
   sortSessionsByPriority,
   type SubagentExpandOptions,
   type SubagentForest,
@@ -1694,8 +1694,11 @@ export function Sidebar({
   );
 
   const fullActiveForest = useMemo(
-    () => buildSubagentForest(scopedActiveSessions),
-    [scopedActiveSessions],
+    () =>
+      buildSubagentForest(scopedActiveSessions, {
+        sessionErrorsBySession: snapshot.sessionErrorsBySession,
+      }),
+    [scopedActiveSessions, snapshot.sessionErrorsBySession],
   );
 
   const filteredActive = useMemo(
@@ -1736,11 +1739,11 @@ export function Sidebar({
       dismissPeek();
       const { activeForest: forest, subagentExpandOpts: opts } =
         subagentStateRef.current;
-      const summary = forest.summaryByParent.get(sessionId);
-      const expanded = isSubagentParentExpanded(sessionId, summary, opts);
+      const selection = selectVisibleSubagentChildren(sessionId, forest, opts);
+      const hasVisible = selection.visibleChildren.length > 0;
       setSubagentExpandOverrides((prev) => ({
         ...prev,
-        [sessionId]: !expanded,
+        [sessionId]: !hasVisible,
       }));
     },
     [dismissPeek],
@@ -1805,19 +1808,19 @@ export function Sidebar({
       for (const s of group.items) {
         const summary = activeForest.summaryByParent.get(s.id);
         const hasSubagents = Boolean(summary && summary.total > 0);
-        const expanded =
-          hasSubagents &&
-          isSubagentParentExpanded(s.id, summary, subagentExpandOpts);
-        const directChildren = expanded
-          ? (activeForest.childrenByParent.get(s.id) ?? [])
-          : [];
+        const selection = hasSubagents
+          ? selectVisibleSubagentChildren(s.id, activeForest, subagentExpandOpts)
+          : null;
+        const expanded = Boolean(
+          selection && selection.visibleChildren.length > 0,
+        );
         list.push({
           id: s.id,
           session: s,
           parentId: null,
           hasSubagents,
           isSubagentExpanded: expanded,
-          firstSubagentId: directChildren[0]?.id ?? null,
+          firstSubagentId: selection?.visibleChildren[0]?.id ?? null,
         });
         if (expanded) {
           for (const sub of flattenVisibleSubagents(
@@ -1825,16 +1828,20 @@ export function Sidebar({
             activeForest,
             subagentExpandOpts,
           )) {
-            const subChildren = sub.isExpanded
-              ? (activeForest.childrenByParent.get(sub.session.id) ?? [])
-              : [];
+            const subSelection = sub.hasChildren
+              ? selectVisibleSubagentChildren(
+                  sub.session.id,
+                  activeForest,
+                  subagentExpandOpts,
+                )
+              : null;
             list.push({
               id: sub.session.id,
               session: sub.session,
               parentId: sub.parentId,
               hasSubagents: sub.hasChildren,
               isSubagentExpanded: sub.isExpanded,
-              firstSubagentId: subChildren[0]?.id ?? null,
+              firstSubagentId: subSelection?.visibleChildren[0]?.id ?? null,
             });
           }
         }
@@ -1937,12 +1944,12 @@ export function Sidebar({
         ? undefined
         : activeForest.summaryByParent.get(s.id);
       const hasSubagents = Boolean(summary && summary.total > 0);
-      const isExpanded =
-        hasSubagents &&
-        isSubagentParentExpanded(s.id, summary, subagentExpandOpts);
-      const directChildren = isExpanded
-        ? (activeForest.childrenByParent.get(s.id) ?? [])
-        : [];
+      const selection = hasSubagents
+        ? selectVisibleSubagentChildren(s.id, activeForest, subagentExpandOpts)
+        : null;
+      const isExpanded = Boolean(
+        selection && selection.visibleChildren.length > 0,
+      );
       nodes.push({
         kind: "session",
         id: s.id,
@@ -1953,7 +1960,7 @@ export function Sidebar({
         session: s,
         hasSubagents,
         isSubagentExpanded: isExpanded,
-        firstSubagentId: directChildren[0]?.id ?? null,
+        firstSubagentId: selection?.visibleChildren[0]?.id ?? null,
         hostId: ws.hostId,
         hostName: ws.hostName,
         isLocalHost: ws.isLocalHost,
@@ -1970,9 +1977,13 @@ export function Sidebar({
           activeForest,
           subagentExpandOpts,
         )) {
-          const subChildren = sub.isExpanded
-            ? (activeForest.childrenByParent.get(sub.session.id) ?? [])
-            : [];
+          const subSelection = sub.hasChildren
+            ? selectVisibleSubagentChildren(
+                sub.session.id,
+                activeForest,
+                subagentExpandOpts,
+              )
+            : null;
           nodes.push({
             kind: "session",
             id: sub.session.id,
@@ -1983,7 +1994,7 @@ export function Sidebar({
             session: sub.session,
             hasSubagents: sub.hasChildren,
             isSubagentExpanded: sub.isExpanded,
-            firstSubagentId: subChildren[0]?.id ?? null,
+            firstSubagentId: subSelection?.visibleChildren[0]?.id ?? null,
             hostId: ws.hostId,
             hostName: ws.hostName,
             isLocalHost: ws.isLocalHost,
@@ -2276,7 +2287,9 @@ export function Sidebar({
       (effectiveCursorId && orderedIds.includes(effectiveCursorId)
         ? effectiveCursorId
         : null) ??
-      snapshot.activeSessionId ??
+      (snapshot.activeSessionId && orderedIds.includes(snapshot.activeSessionId)
+        ? snapshot.activeSessionId
+        : null) ??
       visibleDraftSession?.id ??
       orderedIds[0] ??
       null
@@ -3486,6 +3499,7 @@ export function Sidebar({
         subagentExpanded={subagentExpanded}
         onToggleSubagents={toggleSubagentExpanded}
         subagentDepth={subagentDepth}
+        isSubagentError={activeForest.errorSessionIds.has(s.id)}
         isRenaming={renamingId === s.id}
         draggable={canDrag}
         isDragOver={canDrag && dragOverId === s.id}
@@ -3572,33 +3586,59 @@ export function Sidebar({
     const isDraft = Boolean(s.isDraft);
     const summary = isDraft ? undefined : activeForest.summaryByParent.get(s.id);
     const hasSubagents = Boolean(summary && summary.total > 0);
-    const expanded = hasSubagents
-      ? isSubagentParentExpanded(s.id, summary, subagentExpandOpts)
-      : false;
-    const directChildren = expanded
-      ? (activeForest.childrenByParent.get(s.id) ?? [])
-      : [];
+    const selection = hasSubagents
+      ? selectVisibleSubagentChildren(s.id, activeForest, subagentExpandOpts)
+      : null;
+    const visibleChildren = selection?.visibleChildren ?? [];
+    const expanded = visibleChildren.length > 0;
+    const isPeekMode = Boolean(selection?.isPeekMode);
+    const hiddenCount = selection?.hiddenCount ?? 0;
 
     if (!hasSubagents) {
       return renderRow(s, allowDrag, inWorktreeSubnode, depth);
     }
 
+    const allDirectCount = activeForest.childrenByParent.get(s.id)?.length ?? 0;
+
     return (
       <div key={s.id} className="session-lineage-group">
         {renderRow(s, allowDrag, inWorktreeSubnode, depth, summary, expanded)}
-        {expanded && directChildren.length > 0 && (
+        {expanded && (
           <div
-            className={`subagent-tree-children${depth >= 2 ? " is-depth-capped" : ""}`}
+            className={`subagent-tree-children${isPeekMode ? " is-peek" : ""}${depth >= 2 ? " is-depth-capped" : ""}`}
             role="group"
             data-testid={`subagent-children-${s.id}`}
+            data-subagent-peek={isPeekMode ? "true" : undefined}
           >
-            {directChildren.map((child) =>
+            {visibleChildren.map((child) =>
               renderSessionWithSubagents(
                 child,
                 false,
                 inWorktreeSubnode,
                 depth + 1,
               ),
+            )}
+            {isPeekMode && hiddenCount > 0 && (
+              <button
+                type="button"
+                tabIndex={-1}
+                className="subagent-peek-more-btn"
+                data-testid={`subagent-peek-more-${s.id}`}
+                title={`展开全部 ${allDirectCount} 个子代理`}
+                aria-label={`查看其余 ${hiddenCount} 个子代理，展开全部`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  dismissPeek();
+                  setSubagentExpanded(s.id, true);
+                }}
+              >
+                <ChevronDown
+                  size={10}
+                  className="subagent-peek-more-icon"
+                  aria-hidden="true"
+                />
+                <span className="tnum">查看其余 {hiddenCount} 个</span>
+              </button>
             )}
           </div>
         )}

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { Check, ChevronDown, ChevronRight, Eye, Search, SlidersHorizontal, Sparkles } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Cpu, Eye, Search, SlidersHorizontal, Sparkles } from 'lucide-react'
 import type { ConfigurableProviderInfo, ModelCatalogEntry } from '../bridge/types'
 import { isMacPlatform } from '../keyboard/registry'
+import { ProviderGlyph, resolveProviderGlyphKind } from './ProviderGlyph'
 
 export interface ModelPickerProps {
   models: readonly ModelCatalogEntry[]
@@ -31,17 +32,37 @@ export interface EffortPickerProps {
 }
 
 const OFF_SET = new Set(['off', 'false', 'none', 'disabled'])
-const GLYPHS: Readonly<Record<string, string>> = {
-  anthropic: 'A',
-  openai: 'O',
-  google: 'G',
-  kimi: 'K',
-  deepseek: 'D',
-  ollama: 'L',
-}
 
-const glyphOf = (p: string, name: string): string =>
-  GLYPHS[p.toLowerCase()] ?? (name.trim()[0] ?? p.trim()[0] ?? 'M').toUpperCase()
+function ModelProviderGlyph({
+  provider,
+  providerName,
+}: {
+  provider: string
+  providerName: string
+}) {
+  const kind = resolveProviderGlyphKind({
+    providerId: provider,
+    sourceKey: providerName,
+  })
+  if (kind !== 'fallback') {
+    return (
+      <ProviderGlyph
+        providerId={provider}
+        sourceKey={providerName}
+        size={12}
+        className="mep-glyph-icon"
+      />
+    )
+  }
+  return (
+    <Cpu
+      size={12}
+      strokeWidth={1.7}
+      className="mep-glyph-icon"
+      aria-hidden="true"
+    />
+  )
+}
 
 const fmtCtx = (n?: number): string | null =>
   !n || !Number.isFinite(n) || n <= 0
@@ -225,7 +246,7 @@ export function ModelPicker({
         onClick={() => onOpenModelSettings?.()}
         title="前往设置配置模型与 API 密钥"
       >
-        <SlidersHorizontal size={12} />
+        <SlidersHorizontal size={12} className="mep-glyph-icon" aria-hidden="true" />
         <span>配置模型</span>
       </button>
     )
@@ -294,7 +315,12 @@ export function ModelPicker({
         aria-expanded={isOpen}
         aria-haspopup="listbox"
       >
-        {activeEntry && <span className="mep-glyph mono">{glyphOf(activeEntry.provider, activeEntry.providerName)}</span>}
+        {activeEntry && (
+          <ModelProviderGlyph
+            provider={activeEntry.provider}
+            providerName={activeEntry.providerName}
+          />
+        )}
         <span className="mep-name">{activeEntry?.displayName ?? activeModel ?? '选择模型'}</span>
         <ChevronDown size={11} className="mep-chevron" aria-hidden="true" />
       </button>
@@ -337,7 +363,10 @@ export function ModelPicker({
                       onClick={() => commit(m)}
                     >
                       <span className="mep-row-main">
-                        <span className="mep-glyph mono">{glyphOf(m.provider, m.providerName)}</span>
+                        <ModelProviderGlyph
+                          provider={m.provider}
+                          providerName={m.providerName}
+                        />
                         <span className="mep-row-name">{m.displayName}</span>
                       </span>
                       <span className="mep-row-meta mono">
@@ -374,7 +403,10 @@ export function ModelPicker({
                   unconfigured.map((p) => (
                     <div key={p.provider} className="mep-unconf-row">
                       <span className="mep-row-main">
-                        <span className="mep-glyph mono">{glyphOf(p.provider, p.displayName)}</span>
+                        <ModelProviderGlyph
+                          provider={p.provider}
+                          providerName={p.displayName}
+                        />
                         <span>{p.displayName}</span>
                       </span>
                       <button

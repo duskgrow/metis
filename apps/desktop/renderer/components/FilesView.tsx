@@ -13,10 +13,13 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Code2,
   Copy,
   ExternalLink,
+  Eye,
   FileText,
   Folder,
+  FolderMinus,
   FolderOpen,
   FolderSearch,
   Link2,
@@ -55,6 +58,7 @@ import type {
   WorkspaceFileNode,
 } from "../bridge/types";
 import { formatBinding } from "../keyboard/registry";
+import { MarkdownBody } from "./MarkdownBody";
 import {
   SelectionPopover,
   type SelectionPopoverAction,
@@ -62,8 +66,11 @@ import {
 import {
   buildSnippetContent,
   getSelectionRect,
+  MAX_SNIPPET_CHARS,
   normalizeCodeLineRange,
 } from "./selection-utils";
+import { renderHighlightedLineTokens } from "./code-surface/CodeSurface";
+import { useHighlightedCodeLines } from "./code-surface/lezer-highlighter";
 
 export interface FocusedFileTarget {
   path: string;
@@ -112,6 +119,7 @@ interface FilesViewProps {
   borrowedSessionId?: string;
   wide?: boolean;
   active?: boolean;
+  drawerToggleNonce?: number;
   diffRevision?: number;
   gitStatusFingerprint?: string;
   turnSignal?: string;
@@ -141,11 +149,38 @@ interface ExternalBrowseRoot {
 }
 
 interface SelectionPopoverState {
-  mode: "text" | "gutter";
+  mode: "text" | "gutter" | "markdown";
   startLine: number;
   endLine: number;
   rect: DOMRect;
   selectedText?: string;
+}
+
+export function isMarkdownFilePath(
+  filePath: string | null | undefined,
+): boolean {
+  if (!filePath) return false;
+  return /\.(?:md|markdown)$/i.test(filePath.trim());
+}
+
+function createMarkdownPassageAttachment(
+  filePath: string,
+  selectedText: string,
+): ComposerAttachment {
+  const basename = getBasename(filePath);
+  const trimmed = selectedText.trim();
+  const truncated = trimmed.length > MAX_SNIPPET_CHARS;
+  const content = truncated ? trimmed.slice(0, MAX_SNIPPET_CHARS) : trimmed;
+  const preview = trimmed.replace(/\s+/g, " ").slice(0, 48);
+  return {
+    id: `fs-md-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    kind: "file_snippet",
+    label: `${basename} (节选)`,
+    detail: preview ? `${filePath} · ${preview}` : filePath,
+    filePath,
+    content,
+    ...(truncated ? { truncated: true } : {}),
+  };
 }
 
 function getBasename(filePath: string): string {
@@ -493,6 +528,56 @@ const MIN_TREE_W = 150;
 const MAX_TREE_W = 480;
 const MIN_VIEWER_W = 200;
 const KEYBOARD_NUDGE = 20;
+const FILES_TREE_COLLAPSED_STORAGE_KEY = "metis:inspector:files-tree-collapsed";
+const FILES_TREE_WIDTH_STORAGE_KEY = "metis:inspector:files-tree-width";
+
+function loadFilesTreeCollapsed(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return (
+      window.localStorage.getItem(FILES_TREE_COLLAPSED_STORAGE_KEY) === "true"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function saveFilesTreeCollapsed(collapsed: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      FILES_TREE_COLLAPSED_STORAGE_KEY,
+      collapsed ? "true" : "false",
+    );
+  } catch {
+    // Ignore storage write failures in restricted environments
+  }
+}
+
+function loadFilesTreeWidth(): number {
+  if (typeof window === "undefined") return DEFAULT_TREE_W;
+  try {
+    const raw = window.localStorage.getItem(FILES_TREE_WIDTH_STORAGE_KEY);
+    if (!raw) return DEFAULT_TREE_W;
+    const parsed = Number.parseFloat(raw);
+    if (!Number.isFinite(parsed)) return DEFAULT_TREE_W;
+    return Math.min(MAX_TREE_W, Math.max(MIN_TREE_W, Math.round(parsed)));
+  } catch {
+    return DEFAULT_TREE_W;
+  }
+}
+
+function saveFilesTreeWidth(width: number): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      FILES_TREE_WIDTH_STORAGE_KEY,
+      String(Math.round(width)),
+    );
+  } catch {
+    // Ignore storage write failures in restricted environments
+  }
+}
 
 function clampTreeSize(
   next: number,
@@ -1092,6 +1177,7 @@ export function FilesView({
   borrowedSessionId,
   wide = false,
   active = true,
+  drawerToggleNonce = 0,
   diffRevision,
   gitStatusFingerprint,
   turnSignal,
@@ -1184,9 +1270,20 @@ export function FilesView({
   const [reloadTick, setReloadTick] = useState(0);
   const [fileReloadTick, setFileReloadTick] = useState(0);
   const [treeHeight, setTreeHeight] = useState(DEFAULT_TREE_H);
-  const [treeWidth, setTreeWidth] = useState(DEFAULT_TREE_W);
-  const [treeCollapsed, setTreeCollapsed] = useState(false);
+  const [treeWidth, setTreeWidth] = useState<number>(() =>
+    loadFilesTreeWidth(),
+  );
+  const [treeCollapsed, setTreeCollapsed] = useState<boolean>(() =>
+    loadFilesTreeCollapsed(),
+  );
+  const [markdownViewMode, setMarkdownViewMode] = useState<
+    "preview" | "source"
+  >("preview");
   const [dragging, setDragging] = useState(false);
+
+  const treeWidthRef = useRef(treeWidth);
+  treeWidthRef.current = treeWidth;
+  const lastDrawerToggleNonceRef = useRef(drawerToggleNonce);
   const [lineRange, setLineRange] = useState<{
     anchor: number;
     focus: number;
@@ -1316,6 +1413,26 @@ export function FilesView({
     () => (content !== null ? content.split("\n") : []),
     [content],
   );
+  const isMarkdownFile = isMarkdownFilePath(activeViewerPath);
+  const canRenderMarkdownPreview =
+    isMarkdownFile &&
+    !loadingFile &&
+    !fileError &&
+    !(isViewingExternalFile && activeExternalFile.binary) &&
+    content !== null;
+  const isMarkdownPreview =
+    canRenderMarkdownPreview && markdownViewMode === "preview";
+  const shouldHighlightSource =
+    content !== null &&
+    !loadingFile &&
+    !fileError &&
+    !(isViewingExternalFile && activeExternalFile.binary) &&
+    !isMarkdownPreview;
+  const { lines: highlightedLines } = useHighlightedCodeLines(
+    shouldHighlightSource ? (content ?? "") : "",
+    activeViewerPath,
+    shouldHighlightSource,
+  );
   const visibleRows = useMemo(
     () => flattenVisibleFileTree(activeTreeNodes, activeExpanded),
     [activeTreeNodes, activeExpanded],
@@ -1375,6 +1492,7 @@ export function FilesView({
       const reqSeq = ++externalDirReqSeqRef.current;
       const targetScope = scopeKeyRef.current;
       setTreeCollapsed(false);
+      saveFilesTreeCollapsed(false);
       setLoadingExternalTree(true);
       setExternalTreeError(null);
       try {
@@ -2033,8 +2151,49 @@ export function FilesView({
   const handleToggleTree = useCallback(() => {
     setDragging(false);
     dragStartRef.current = null;
-    setTreeCollapsed((prev) => !prev);
+    setTreeCollapsed((prev) => {
+      const next = !prev;
+      saveFilesTreeCollapsed(next);
+      return next;
+    });
   }, []);
+
+  const handleCollapseAllDirs = useCallback(() => {
+    if (browseRoot !== null) {
+      setExternalExpanded({});
+      return;
+    }
+    setExpanded({});
+    setBoundedCache(expandedCache, scopeKey, {}, MAX_TREE_CACHE_ENTRIES);
+  }, [browseRoot, scopeKey]);
+
+  const handleMarkdownOpenFile = useCallback(
+    (ref: ParsedFileReference) => {
+      const nextNonce = ++localJumpNonceRef.current;
+      const target = buildFocusedFileTarget(ref, effectiveCwd, nextNonce);
+      if (target.external) {
+        void openExternalFile(target.path, {
+          ...(target.startLine !== undefined
+            ? { startLine: target.startLine }
+            : {}),
+          ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+          jumpNonce: target.nonce,
+        });
+        return;
+      }
+      handleSelectFile(target.path);
+      setLocalWorkspaceJump({
+        scope: scopeKey,
+        path: target.path,
+        ...(target.startLine !== undefined
+          ? { startLine: target.startLine }
+          : {}),
+        ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+        nonce: target.nonce,
+      });
+    },
+    [effectiveCwd, openExternalFile, handleSelectFile, scopeKey],
+  );
 
   const closePreview = useCallback(() => {
     const prevPath = activeViewerPath;
@@ -2042,7 +2201,6 @@ export function FilesView({
     clearSelectionState();
     setDragging(false);
     dragStartRef.current = null;
-    setTreeCollapsed(false);
     setSelectedState(null);
     setExternalFile(null);
     setLocalWorkspaceJump(null);
@@ -2083,10 +2241,15 @@ export function FilesView({
   }, [activeViewerPath, clearSelectionState]);
 
   useEffect(() => {
-    clearSelectionState();
-    if (activeViewerPath === null) {
-      setTreeCollapsed(false);
+    if (drawerToggleNonce === lastDrawerToggleNonceRef.current) return;
+    lastDrawerToggleNonceRef.current = drawerToggleNonce;
+    if (drawerToggleNonce > 0 && active && activeViewerPath !== null) {
+      handleToggleTree();
     }
+  }, [drawerToggleNonce, active, activeViewerPath, handleToggleTree]);
+
+  useEffect(() => {
+    clearSelectionState();
   }, [activeViewerPath, scopeKey, clearSelectionState]);
 
   useEffect(() => {
@@ -2117,6 +2280,7 @@ export function FilesView({
     if (typeof window === "undefined") return;
     const onOpenPathEvent = () => {
       setTreeCollapsed(false);
+      saveFilesTreeCollapsed(false);
       setPathBarOpen(true);
       setPathInputError(null);
       window.requestAnimationFrame(() => {
@@ -2159,7 +2323,6 @@ export function FilesView({
     setLoadingExternalTree(false);
     setExternalTreeError(null);
     setFocusedPath(null);
-    setTreeCollapsed(false);
     setContent(null);
     setLoadedFilePath(null);
     setFileError(null);
@@ -2856,6 +3019,16 @@ export function FilesView({
     ) {
       return;
     }
+    if (
+      typeof jumpStartLine === "number" &&
+      jumpStartLine >= 1 &&
+      isMarkdownFilePath(loadedFilePath) &&
+      markdownViewMode === "preview"
+    ) {
+      setMarkdownViewMode("source");
+      return;
+    }
+
     handledJumpNonceRef.current = jumpNonce;
 
     if (typeof jumpStartLine !== "number" || jumpStartLine < 1) {
@@ -2893,6 +3066,7 @@ export function FilesView({
     loadedFilePath,
     lines.length,
     pendingJumpRevalidationNonce,
+    markdownViewMode,
     clearFlashState,
   ]);
 
@@ -2907,10 +3081,17 @@ export function FilesView({
         start.wide,
         start.containerSize,
       );
-      if (start.wide) setTreeWidth(next);
-      else setTreeHeight(next);
+      if (start.wide) {
+        treeWidthRef.current = next;
+        setTreeWidth(next);
+      } else {
+        setTreeHeight(next);
+      }
     };
     const onUp = () => {
+      if (dragStartRef.current?.wide) {
+        saveFilesTreeWidth(treeWidthRef.current);
+      }
       setDragging(false);
       dragStartRef.current = null;
     };
@@ -2953,8 +3134,13 @@ export function FilesView({
   };
 
   const handleResizerDoubleClick = () => {
-    if (wide) setTreeWidth(DEFAULT_TREE_W);
-    else setTreeHeight(DEFAULT_TREE_H);
+    if (wide) {
+      treeWidthRef.current = DEFAULT_TREE_W;
+      setTreeWidth(DEFAULT_TREE_W);
+      saveFilesTreeWidth(DEFAULT_TREE_W);
+    } else {
+      setTreeHeight(DEFAULT_TREE_H);
+    }
   };
 
   const handleResizerKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -2982,8 +3168,13 @@ export function FilesView({
       ? (shellRect?.width ?? 0)
       : (shellRect?.height ?? 0);
     const next = clampTreeSize(current + delta, wide, containerSize);
-    if (wide) setTreeWidth(next);
-    else setTreeHeight(next);
+    if (wide) {
+      treeWidthRef.current = next;
+      setTreeWidth(next);
+      saveFilesTreeWidth(next);
+    } else {
+      setTreeHeight(next);
+    }
   };
 
   const syncTextSelection = useCallback(() => {
@@ -3008,12 +3199,38 @@ export function FilesView({
     }
     const normalized = normalizeCodeLineRange(range, "data-line-number");
     if (!normalized) {
-      setPopover((prev) => (prev?.mode === "text" ? null : prev));
+      if (isMarkdownFilePath(activeViewerPath) && markdownViewMode === "preview") {
+        const selectedText = sel.toString();
+        if (!selectedText.trim()) {
+          setPopover((prev) => (prev?.mode === "markdown" ? null : prev));
+          return;
+        }
+        const rect = getSelectionRect(range);
+        if (!rect) {
+          setPopover((prev) => (prev?.mode === "markdown" ? null : prev));
+          return;
+        }
+        lineRangeRef.current = null;
+        setLineRange(null);
+        setPopover({
+          mode: "markdown",
+          startLine: 1,
+          endLine: 1,
+          rect,
+          selectedText,
+        });
+        return;
+      }
+      setPopover((prev) =>
+        prev?.mode === "text" || prev?.mode === "markdown" ? null : prev,
+      );
       return;
     }
     const rect = getSelectionRect(range);
     if (!rect) {
-      setPopover((prev) => (prev?.mode === "text" ? null : prev));
+      setPopover((prev) =>
+        prev?.mode === "text" || prev?.mode === "markdown" ? null : prev,
+      );
       return;
     }
     lineRangeRef.current = null;
@@ -3025,7 +3242,7 @@ export function FilesView({
       rect,
       selectedText: sel.toString(),
     });
-  }, [activeViewerPath, content]);
+  }, [activeViewerPath, content, markdownViewMode]);
 
   useEffect(() => {
     if (!active || !activeViewerPath) return;
@@ -3131,7 +3348,22 @@ export function FilesView({
       )
         return;
       const normalized = normalizeCodeLineRange(range, "data-line-number");
-      if (!normalized) return;
+      if (!normalized) {
+        if (
+          isMarkdownFilePath(activeViewerPath) &&
+          markdownViewMode === "preview"
+        ) {
+          const text = sel.toString();
+          if (!text.trim()) return;
+          e.preventDefault();
+          onAddAttachment(
+            createMarkdownPassageAttachment(activeViewerPath, text),
+          );
+          sel.removeAllRanges();
+          clearSelectionState();
+        }
+        return;
+      }
       e.preventDefault();
       onAddAttachment(
         createFileSnippetAttachment(
@@ -3153,6 +3385,7 @@ export function FilesView({
     activeViewerPath,
     content,
     lines,
+    markdownViewMode,
     canQuoteToChat,
     onAddAttachment,
     clearSelectionState,
@@ -3437,6 +3670,12 @@ export function FilesView({
     if (e.shiftKey) return;
     if (isEditableKeyboardTarget(e.target)) return;
     if (e.target instanceof Element && e.target.closest(".files-resizer")) return;
+    if (e.key === "[" && activeViewerPath !== null) {
+      e.preventDefault();
+      e.stopPropagation();
+      handleToggleTree();
+      return;
+    }
     if (activeViewerPath !== null && treeCollapsed) return;
 
     const targetEl = e.target instanceof HTMLElement ? e.target : null;
@@ -3553,8 +3792,38 @@ export function FilesView({
 
   const popoverActions: SelectionPopoverAction[] = [];
   if (popover && activeViewerPath && content !== null) {
-    const lineTag = formatLineTag(popover.startLine, popover.endLine);
-    if (popover.mode === "text") {
+    if (popover.mode === "markdown") {
+      const selectedPassage = popover.selectedText ?? "";
+      if (canQuoteToChat && onAddAttachment && selectedPassage.trim()) {
+        popoverActions.push({
+          id: "quote",
+          label: "引用选中片段",
+          shortcut: quoteShortcut,
+          icon: <Quote size={12} />,
+          primary: true,
+          onSelect: () => {
+            onAddAttachment(
+              createMarkdownPassageAttachment(activeViewerPath, selectedPassage),
+            );
+            window.getSelection()?.removeAllRanges();
+            clearSelectionState();
+          },
+        });
+      }
+      popoverActions.push({
+        id: "copy",
+        label: "复制",
+        icon: <Copy size={12} />,
+        primary: !canQuoteToChat,
+        onSelect: () => {
+          const text =
+            popover.selectedText ?? window.getSelection()?.toString() ?? "";
+          if (text) void writeClipboardText(text);
+          dismissPopover();
+        },
+      });
+    } else if (popover.mode === "text") {
+      const lineTag = formatLineTag(popover.startLine, popover.endLine);
       if (canQuoteToChat && onAddAttachment) {
         popoverActions.push({
           id: "quote",
@@ -3589,6 +3858,7 @@ export function FilesView({
         },
       });
     } else {
+      const lineTag = formatLineTag(popover.startLine, popover.endLine);
       if (canQuoteToChat && onAddAttachment) {
         popoverActions.push({
           id: "quote",
@@ -3629,6 +3899,7 @@ export function FilesView({
   const isTreeLoadingNow = isBrowsingExternalDir
     ? loadingExternalTree
     : loadingTree;
+  const hasAnyExpandedDir = Object.values(activeExpanded).some(Boolean);
 
   return (
     <div
@@ -3688,6 +3959,17 @@ export function FilesView({
                 <span>打开路径</span>
               </button>
             )}
+            <button
+              type="button"
+              className="icon-btn icon-btn-sm files-viewer-close"
+              onClick={handleCollapseAllDirs}
+              disabled={!hasAnyExpandedDir}
+              aria-label="全部收起目录"
+              title="全部收起目录"
+              data-testid="files-collapse-all-dirs"
+            >
+              <FolderMinus size={12} aria-hidden="true" />
+            </button>
             <button
               type="button"
               className="icon-btn icon-btn-sm files-viewer-close"
@@ -3963,7 +4245,7 @@ export function FilesView({
                   className={`icon-btn icon-btn-sm files-tree-toggle${treeCollapsed ? " active" : ""}`}
                   onClick={handleToggleTree}
                   aria-label={treeCollapsed ? "展开文件树" : "收起文件树"}
-                  title={treeCollapsed ? "展开文件树" : "收起文件树"}
+                  title={treeCollapsed ? "展开文件树 ([)" : "收起文件树 ([)"}
                   aria-pressed={treeCollapsed}
                   data-testid="files-tree-toggle"
                 >
@@ -3986,7 +4268,42 @@ export function FilesView({
                 </span>
               </div>
               <div className="files-viewer-head-actions">
-                {!loadingFile && content !== null && (
+                {canRenderMarkdownPreview && (
+                  <button
+                    type="button"
+                    className={`inspector-quiet-btn${isMarkdownPreview ? " active" : ""}`}
+                    onClick={() => {
+                      clearSelectionState();
+                      setMarkdownViewMode((prev) =>
+                        prev === "preview" ? "source" : "preview",
+                      );
+                    }}
+                    aria-label={
+                      isMarkdownPreview
+                        ? "切换为 Markdown 源码"
+                        : "切换为 Markdown 预览"
+                    }
+                    title={
+                      isMarkdownPreview
+                        ? "查看源码与行号"
+                        : "切换为 Markdown 阅读预览"
+                    }
+                    data-testid="files-markdown-mode-toggle"
+                  >
+                    {isMarkdownPreview ? (
+                      <>
+                        <Code2 size={12} aria-hidden="true" />
+                        <span>源码</span>
+                      </>
+                    ) : (
+                      <>
+                        <Eye size={12} aria-hidden="true" />
+                        <span>预览</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                {!loadingFile && content !== null && !isMarkdownPreview && (
                   <span
                     className="tnum"
                     style={{ color: "var(--metis-text-muted)", flexShrink: 0 }}
@@ -4123,7 +4440,7 @@ export function FilesView({
 
             <div
               ref={codeScrollRef}
-              className="files-code-scroll"
+              className={`files-code-scroll${isMarkdownPreview ? " markdown-preview" : ""}`}
               data-select-scope="files"
               data-select-all-root="true"
               onMouseDown={handleCodeMouseDown}
@@ -4208,6 +4525,17 @@ export function FilesView({
                 >
                   无法读取该文件内容
                 </div>
+              ) : isMarkdownPreview ? (
+                <div
+                  className="files-markdown-body"
+                  data-testid="files-markdown-preview"
+                  data-selectable="true"
+                >
+                  <MarkdownBody
+                    content={content}
+                    onOpenFile={handleMarkdownOpenFile}
+                  />
+                </div>
               ) : (
                 lines.map((line, idx) => {
                   const lineNo = idx + 1;
@@ -4234,7 +4562,9 @@ export function FilesView({
                       >
                         {lineNo}
                       </span>
-                      <span className="files-line-text">{line || " "}</span>
+                      <span className="files-line-text">
+                        {renderHighlightedLineTokens(highlightedLines[idx], line)}
+                      </span>
                     </div>
                   );
                 })

@@ -5,6 +5,7 @@ import type { IpcResult, StreamEvent, SubagentSessionRef } from './ipc-contract.
 export const DEFAULT_FOLLOW_MAX_MESSAGES = 2000
 export const DEFAULT_FIRST_STREAM_FRAME_TIMEOUT_MS = 15_000
 export const DEFAULT_RESTORE_FOLLOW_RETRY_DELAYS_MS: readonly number[] = [500, 1_500, 3_000, 5_000]
+export const MAX_ACTIVE_JOB_FOLLOWS_PER_SESSION = 12
 
 export interface ReadFirstStreamFrameOptions {
   readonly timeoutMs?: number
@@ -170,6 +171,24 @@ interface FollowedSessionState {
   readonly address: SessionAddressPayload
 }
 
+interface ActiveJobFollow {
+  readonly sessionId: string
+  readonly jobId: string
+  readonly callId: string
+  readonly stream: MetisRemoteStream<unknown, unknown>
+}
+
+function nonEmptyStr(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function normalizeJobOutputChannel(value: unknown): 'stdout' | 'stderr' | 'log' {
+  if (value === 'stderr' || value === 'log' || value === 'stdout') return value
+  return 'stdout'
+}
+
 export class NodeStreamManager {
   private readonly nodeId: string
   private readonly emit: (event: StreamEvent) => void
@@ -181,6 +200,7 @@ export class NodeStreamManager {
   private readonly random: () => number
   private readonly sessionFollows = new Map<string, MetisRemoteStream<unknown, unknown>>()
   private readonly projectionFollows = new Map<string, MetisRemoteStream<unknown, unknown>>()
+  private readonly jobFollows = new Map<string, ActiveJobFollow>()
   private readonly terminals = new Map<string, AttachedTerminal>()
   private readonly retainedTerminals = new Map<string, MetisRemoteStream<unknown, unknown>>()
   private readonly terminalSpecs = new Map<string, TerminalSpec>()
@@ -247,6 +267,7 @@ export class NodeStreamManager {
       if (handle.getState() === 'disconnected') return
       this.disposeMapEntry(this.sessionFollows)
       this.disposeMapEntry(this.projectionFollows)
+      this.disposeJobFollows()
       try {
         this.openSessionFollowStreams(handle, target, expectedGeneration)
       } catch {
@@ -318,6 +339,30 @@ export class NodeStreamManager {
     for (const s of active) { try { s.dispose() } catch { /* ignore */ } }
   }
 
+  private disposeJobFollow(sessionId: string, jobId: string): void {
+    const key = `${sessionId}\0${jobId}`
+    const entry = this.jobFollows.get(key)
+    if (!entry) return
+    this.jobFollows.delete(key)
+    try { entry.stream.dispose() } catch { /* ignore */ }
+  }
+
+  private disposeJobFollows(sessionId?: string): void {
+    if (sessionId === undefined) {
+      const active = [...this.jobFollows.values()]
+      this.jobFollows.clear()
+      for (const entry of active) {
+        try { entry.stream.dispose() } catch { /* ignore */ }
+      }
+      return
+    }
+    for (const [key, entry] of [...this.jobFollows.entries()]) {
+      if (entry.sessionId !== sessionId) continue
+      this.jobFollows.delete(key)
+      try { entry.stream.dispose() } catch { /* ignore */ }
+    }
+  }
+
   unfollowSession(sessionId?: string): IpcResult<{ readonly unfollowed: true }> {
     if (sessionId === undefined) {
       this.followGeneration += 1
@@ -326,6 +371,7 @@ export class NodeStreamManager {
       this.followedSession = undefined
       this.disposeMapEntry(this.sessionFollows)
       this.disposeMapEntry(this.projectionFollows)
+      this.disposeJobFollows()
       return { ok: true, data: { unfollowed: true } }
     }
     if (this.followedSession?.sessionId === sessionId) {
@@ -336,6 +382,7 @@ export class NodeStreamManager {
     }
     this.disposeMapEntry(this.sessionFollows, sessionId)
     this.disposeMapEntry(this.projectionFollows, sessionId)
+    this.disposeJobFollows(sessionId)
     return { ok: true, data: { unfollowed: true } }
   }
 
@@ -346,6 +393,7 @@ export class NodeStreamManager {
     this.restoreRetryAttempt = 0
     this.disposeMapEntry(this.sessionFollows)
     this.disposeMapEntry(this.projectionFollows)
+    this.disposeJobFollows()
     if (this.followedSession !== undefined) {
       const target = this.followedSession
       const generation = this.followGeneration
@@ -396,7 +444,7 @@ export class NodeStreamManager {
       for await (const frame of stream) {
         if (this.disposed || this.sessionFollows.get(sessionId) !== stream) break
         this.restoreRetryAttempt = 0
-        this.forwardSessionFrame(sessionId, frame)
+        this.forwardSessionFrame(handle, sessionId, generation, frame)
       }
     } catch (error) {
       if (this.disposed || this.sessionFollows.get(sessionId) !== stream) return
@@ -426,17 +474,203 @@ export class NodeStreamManager {
         },
       })
     } finally {
-      if (this.sessionFollows.get(sessionId) === stream) this.sessionFollows.delete(sessionId)
+      if (this.sessionFollows.get(sessionId) === stream) {
+        this.sessionFollows.delete(sessionId)
+        this.disposeJobFollows(sessionId)
+      }
     }
   }
 
-  private forwardSessionFrame(sessionId: string, frame: unknown): void {
+  private maybeHandleJobLifecycleEvent(
+    handle: MetisNodeHandle,
+    sessionId: string,
+    generation: number,
+    frame: Record<string, unknown>,
+  ): void {
+    const ev = isRecord(frame.event)
+      ? frame.event
+      : isRecord(frame.payload)
+        ? frame.payload
+        : frame
+    const evType = typeof ev.type === 'string' ? ev.type : ''
+    if (evType !== 'job/registered' && evType !== 'job/settled') return
+    const data = isRecord(ev.data) ? ev.data : ev
+    const jobId = nonEmptyStr(data.jobId) ?? nonEmptyStr(data.id)
+    if (!jobId) return
+
+    if (evType === 'job/settled') {
+      this.disposeJobFollow(sessionId, jobId)
+      return
+    }
+
+    const toolCall = isRecord(data.toolCall) ? data.toolCall : undefined
+    const callId =
+      (toolCall ? (nonEmptyStr(toolCall.callId) ?? nonEmptyStr(toolCall.rootCallId)) : undefined)
+      ?? nonEmptyStr(data.callId)
+      ?? nonEmptyStr(data.toolCallId)
+    if (!callId) return
+
+    this.startJobFollow(handle, sessionId, generation, jobId, callId)
+  }
+
+  private startJobFollow(
+    handle: MetisNodeHandle,
+    sessionId: string,
+    generation: number,
+    jobId: string,
+    callId: string,
+  ): void {
+    if (this.disposed || this.followGeneration !== generation) return
+    const key = `${sessionId}\0${jobId}`
+    if (this.jobFollows.has(key)) return
+
+    let activeForSession = 0
+    for (const entry of this.jobFollows.values()) {
+      if (entry.sessionId === sessionId) activeForSession += 1
+    }
+    if (activeForSession >= MAX_ACTIVE_JOB_FOLLOWS_PER_SESSION) return
+
+    let stream: MetisRemoteStream<unknown, unknown>
+    try {
+      stream = handle.openStream('job', 'follow', [{ sessionId, jobId, from: 0 }])
+    } catch {
+      // Older DSH servers without `job.follow` simply skip live terminal output.
+      return
+    }
+
+    if (this.disposed || this.followGeneration !== generation || this.jobFollows.has(key)) {
+      try { stream.dispose() } catch { /* ignore */ }
+      return
+    }
+
+    const entry: ActiveJobFollow = { sessionId, jobId, callId, stream }
+    this.jobFollows.set(key, entry)
+    void this.pumpJobFollow(key, generation, entry)
+  }
+
+  private emitJobOutputChunk(
+    sessionId: string,
+    callId: string,
+    jobId: string,
+    channel: 'stdout' | 'stderr' | 'log',
+    text: string,
+  ): void {
+    if (!text) return
+    this.emit({
+      nodeId: this.nodeId,
+      sessionId,
+      timestamp: this.now(),
+      type: 'conversation.delta',
+      payload: {
+        deltaKind: 'tool-output',
+        callId,
+        jobId,
+        channel,
+        text,
+      },
+    })
+  }
+
+  private async pumpJobFollow(
+    key: string,
+    generation: number,
+    entry: ActiveJobFollow,
+  ): Promise<void> {
+    const { sessionId, jobId, callId, stream } = entry
+    try {
+      for await (const frame of stream) {
+        if (
+          this.disposed
+          || this.followGeneration !== generation
+          || this.jobFollows.get(key) !== entry
+        ) {
+          break
+        }
+        if (!isRecord(frame)) continue
+        const frameType = typeof frame.type === 'string' ? frame.type : ''
+        if (frameType === 'output') {
+          if (Array.isArray(frame.chunks)) {
+            let pendingChannel: 'stdout' | 'stderr' | 'log' | undefined
+            let pendingText = ''
+            for (const chunk of frame.chunks) {
+              if (!isRecord(chunk)) continue
+              const chunkText =
+                typeof chunk.text === 'string'
+                  ? chunk.text
+                  : typeof chunk.data === 'string'
+                    ? chunk.data
+                    : ''
+              if (!chunkText) continue
+              const channel = normalizeJobOutputChannel(chunk.channel)
+              if (pendingChannel === undefined) {
+                pendingChannel = channel
+                pendingText = chunkText
+              } else if (pendingChannel === channel) {
+                pendingText += chunkText
+              } else {
+                this.emitJobOutputChunk(sessionId, callId, jobId, pendingChannel, pendingText)
+                pendingChannel = channel
+                pendingText = chunkText
+              }
+            }
+            if (pendingChannel !== undefined && pendingText) {
+              this.emitJobOutputChunk(sessionId, callId, jobId, pendingChannel, pendingText)
+            }
+          } else {
+            const flatText =
+              typeof frame.text === 'string'
+                ? frame.text
+                : typeof frame.data === 'string'
+                  ? frame.data
+                  : ''
+            if (flatText) {
+              this.emitJobOutputChunk(
+                sessionId,
+                callId,
+                jobId,
+                normalizeJobOutputChannel(frame.channel),
+                flatText,
+              )
+            }
+          }
+        } else if (frameType === 'status' && isRecord(frame.job)) {
+          const st = typeof frame.job.status === 'string' ? frame.job.status : ''
+          if (st === 'completed' || st === 'killed' || st === 'failed') {
+            break
+          }
+        } else if (
+          frameType === 'end'
+          || frameType === 'completed'
+          || frameType === 'settled'
+          || frameType === 'done'
+          || frameType === 'closed'
+        ) {
+          break
+        }
+      }
+    } catch {
+      /* job follow closed, unsupported, or disposed */
+    } finally {
+      if (this.jobFollows.get(key) === entry) {
+        this.jobFollows.delete(key)
+      }
+      try { stream.dispose() } catch { /* ignore */ }
+    }
+  }
+
+  private forwardSessionFrame(
+    handle: MetisNodeHandle,
+    sessionId: string,
+    generation: number,
+    frame: unknown,
+  ): void {
     if (!isRecord(frame)) return
     const base = { nodeId: this.nodeId, sessionId, timestamp: this.now() }
     if (frame.type === 'snapshot') {
       this.emit({ ...base, type: 'session.snapshot', payload: frame })
     } else if (frame.type === 'event') {
       this.emit({ ...base, type: 'session.event', payload: frame })
+      this.maybeHandleJobLifecycleEvent(handle, sessionId, generation, frame)
     } else if (frame.type === 'assistant-stream' && isRecord(frame.frame)) {
       const sub = frame.frame
       if (sub.type === 'chunk') {
@@ -598,6 +832,7 @@ export class NodeStreamManager {
     this.followedSession = undefined
     this.disposeMapEntry(this.sessionFollows)
     this.disposeMapEntry(this.projectionFollows)
+    this.disposeJobFollows()
     for (const [, entry] of this.terminals) { try { entry.stream.dispose() } catch { /* ignore */ } }
     this.terminals.clear()
     this.terminalSpecs.clear()

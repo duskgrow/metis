@@ -40,10 +40,150 @@ import {
 export type SettingsTab =
   "models" | "appearance" | "hosts" | "workspaces" | "identity" | "runtime";
 
+export type DesktopAtmosphere = "stone" | "slate" | "dusk";
+export type DesktopFontPreset = "precision" | "reading" | "craft";
+
+export const DEFAULT_ATMOSPHERE: DesktopAtmosphere = "stone";
+export const DEFAULT_FONT_PRESET: DesktopFontPreset = "precision";
+export const ATMOSPHERE_STORAGE_KEY = "metis:atmosphere";
+export const FONT_PRESET_STORAGE_KEY = "metis:font-preset";
+
+export function sanitizeAtmosphere(
+  value: unknown,
+): DesktopAtmosphere | undefined {
+  return value === "stone" || value === "slate" || value === "dusk"
+    ? value
+    : undefined;
+}
+
+export function sanitizeFontPreset(
+  value: unknown,
+): DesktopFontPreset | undefined {
+  return value === "precision" || value === "reading" || value === "craft"
+    ? value
+    : undefined;
+}
+
+export interface HydratedAppearance {
+  readonly atmosphere: DesktopAtmosphere;
+  readonly fontPreset: DesktopFontPreset;
+  readonly hasExplicitAtmosphere: boolean;
+  readonly hasExplicitFontPreset: boolean;
+}
+
+export function applyAtmosphereToDocument(
+  next: DesktopAtmosphere,
+  withTransitionLock: boolean,
+  root: HTMLElement | null = typeof document !== "undefined"
+    ? document.documentElement
+    : null,
+): void {
+  if (!root) return;
+  if (root.dataset.atmosphere === next) return;
+  if (!withTransitionLock || typeof requestAnimationFrame !== "function") {
+    root.dataset.atmosphere = next;
+    return;
+  }
+  root.dataset.themeSwitching = "true";
+  root.dataset.atmosphere = next;
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      delete root.dataset.themeSwitching;
+    });
+  });
+}
+
+export function applyFontPresetToDocument(
+  next: DesktopFontPreset,
+  root: HTMLElement | null = typeof document !== "undefined"
+    ? document.documentElement
+    : null,
+): void {
+  if (!root) return;
+  if (root.dataset.fontPreset === next) return;
+  root.dataset.fontPreset = next;
+}
+
+export function readAppearanceStorageItem(
+  storage: Pick<Storage, "getItem"> | null | undefined,
+  key: string,
+): string | null {
+  if (!storage) return null;
+  try {
+    return storage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function writeAppearanceStorageItem(
+  storage: Pick<Storage, "setItem"> | null | undefined,
+  key: string,
+  value: string,
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(key, value);
+  } catch {
+    // Ignore storage quota / sandbox write errors.
+  }
+}
+
+export function readInitialAppearance(opts?: {
+  readonly storage?: Pick<Storage, "getItem"> | null;
+  readonly search?: string;
+}): HydratedAppearance {
+  const search =
+    opts?.search ??
+    (typeof window !== "undefined" ? window.location.search : "");
+  const storage =
+    opts && "storage" in opts
+      ? opts.storage
+      : typeof window !== "undefined"
+        ? window.localStorage
+        : null;
+  const params = new URLSearchParams(search);
+  const queryAtmosphere = sanitizeAtmosphere(params.get("atmosphere"));
+  const queryFontPreset = sanitizeFontPreset(params.get("fontPreset"));
+  const storedAtmosphere = sanitizeAtmosphere(
+    readAppearanceStorageItem(storage, ATMOSPHERE_STORAGE_KEY),
+  );
+  const storedFontPreset = sanitizeFontPreset(
+    readAppearanceStorageItem(storage, FONT_PRESET_STORAGE_KEY),
+  );
+  return {
+    atmosphere: queryAtmosphere ?? storedAtmosphere ?? DEFAULT_ATMOSPHERE,
+    fontPreset: queryFontPreset ?? storedFontPreset ?? DEFAULT_FONT_PRESET,
+    hasExplicitAtmosphere: queryAtmosphere !== undefined,
+    hasExplicitFontPreset: queryFontPreset !== undefined,
+  };
+}
+
+export function hydrateAppearanceFromStorage(opts?: {
+  readonly storage?: Pick<Storage, "getItem"> | null;
+  readonly root?: HTMLElement | null;
+  readonly search?: string;
+}): HydratedAppearance {
+  const resolved = readInitialAppearance(opts);
+  const root =
+    opts && "root" in opts
+      ? opts.root
+      : typeof document !== "undefined"
+        ? document.documentElement
+        : null;
+  applyAtmosphereToDocument(resolved.atmosphere, false, root);
+  applyFontPresetToDocument(resolved.fontPreset, root);
+  return resolved;
+}
+
 export interface SettingsModalProps {
   snapshot: DesktopSnapshot;
   theme: ThemeMode;
   onChangeTheme: (next: ThemeMode) => void;
+  atmosphere?: DesktopAtmosphere;
+  onChangeAtmosphere?: (next: DesktopAtmosphere) => void;
+  fontPreset?: DesktopFontPreset;
+  onChangeFontPreset?: (next: DesktopFontPreset) => void;
   onReconnectHost: (hostId: string) => void;
   onClose: () => void;
   initialTab?: SettingsTab;
@@ -65,6 +205,56 @@ const THEME_OPTIONS: Array<{ id: ThemePreference; label: string }> = [
   { id: "system", label: "跟随系统" },
   { id: "light", label: "浅色" },
   { id: "dark", label: "深色" },
+];
+const ATMOSPHERE_OPTIONS: ReadonlyArray<{
+  readonly id: DesktopAtmosphere;
+  readonly label: string;
+  readonly description: string;
+}> = [
+  {
+    id: "stone",
+    label: "暖纸墨韵",
+    description: "温润纸墨底色与赤陶强调",
+  },
+  {
+    id: "slate",
+    label: "极简微灰",
+    description: "中性冷灰层级与靛蓝强调",
+  },
+  {
+    id: "dusk",
+    label: "静谧微蓝",
+    description: "微蓝夜雾底色与柔和天青",
+  },
+];
+const FONT_PRESET_OPTIONS: ReadonlyArray<{
+  readonly id: DesktopFontPreset;
+  readonly label: string;
+  readonly description: string;
+  readonly specimenProse: string;
+  readonly specimenMono: string;
+}> = [
+  {
+    id: "precision",
+    label: "精简现代",
+    description: "Inter 与清晰无衬线混排",
+    specimenProse: "中英混排",
+    specimenMono: "0123 fn()",
+  },
+  {
+    id: "reading",
+    label: "温润长文",
+    description: "正文手书衬线，控件保持锐利",
+    specimenProse: "中英混排",
+    specimenMono: "0123 fn()",
+  },
+  {
+    id: "craft",
+    label: "终端匠艺",
+    description: "2:1 中英等宽与技术排印",
+    specimenProse: "中英混排",
+    specimenMono: "0123 fn()",
+  },
 ];
 const ZOOM_PRESETS: readonly number[] = [0.9, 1, 1.1, 1.25, 1.5];
 const DENSITY_OPTIONS: Array<{ id: ReadingDensity; label: string }> = [
@@ -106,6 +296,10 @@ const resolveThemeMode = (pref: ThemePreference): ThemeMode =>
 export function SettingsModal({
   snapshot,
   onChangeTheme,
+  atmosphere = DEFAULT_ATMOSPHERE,
+  onChangeAtmosphere,
+  fontPreset = DEFAULT_FONT_PRESET,
+  onChangeFontPreset,
   onReconnectHost,
   onClose,
   initialTab,
@@ -260,6 +454,40 @@ export function SettingsModal({
   const handleSelectTheme = (pref: ThemePreference) => {
     onChangeTheme(resolveThemeMode(pref));
     void bridge.setThemePreference(pref);
+  };
+  const handleSelectAtmosphere = (next: DesktopAtmosphere) => {
+    if (onChangeAtmosphere) {
+      onChangeAtmosphere(next);
+      return;
+    }
+    applyAtmosphereToDocument(next, true);
+    if (typeof window !== "undefined") {
+      writeAppearanceStorageItem(
+        window.localStorage,
+        ATMOSPHERE_STORAGE_KEY,
+        next,
+      );
+      void window.metisDesktop?.config
+        ?.update({ atmosphere: next })
+        .catch(() => undefined);
+    }
+  };
+  const handleSelectFontPreset = (next: DesktopFontPreset) => {
+    if (onChangeFontPreset) {
+      onChangeFontPreset(next);
+      return;
+    }
+    applyFontPresetToDocument(next);
+    if (typeof window !== "undefined") {
+      writeAppearanceStorageItem(
+        window.localStorage,
+        FONT_PRESET_STORAGE_KEY,
+        next,
+      );
+      void window.metisDesktop?.config
+        ?.update({ fontPreset: next })
+        .catch(() => undefined);
+    }
   };
   const handleGeneratePair = async () => {
     const label = deviceLabelDraft.trim();
@@ -417,6 +645,95 @@ export function SettingsModal({
                         <span className="st-row-label">{opt.label}</span>
                       </button>
                     ))}
+                  </div>
+                </section>
+                <section className="st-section">
+                  <div className="st-section-title">氛围主题</div>
+                  <div
+                    className="st-atmosphere-grid"
+                    role="radiogroup"
+                    aria-label="氛围主题"
+                    data-testid="appearance-atmosphere-group"
+                  >
+                    {ATMOSPHERE_OPTIONS.map((opt) => {
+                      const active = atmosphere === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          data-testid={`atmosphere-option-${opt.id}`}
+                          data-atmosphere-option={opt.id}
+                          className={`st-appearance-card st-atmo-card ${active ? "active" : ""}`}
+                          onClick={() => handleSelectAtmosphere(opt.id)}
+                        >
+                          <span className="st-atmo-head">
+                            <span className="st-row-label">{opt.label}</span>
+                            <span
+                              className={`st-atmo-dots st-atmo-swatch-${opt.id}`}
+                              aria-hidden="true"
+                            >
+                              <span className="st-atmo-dot dot-bg" />
+                              <span className="st-atmo-dot dot-surface" />
+                              <span className="st-atmo-dot dot-accent" />
+                            </span>
+                          </span>
+                          <span className="st-appearance-desc">
+                            {opt.description}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+                <section className="st-section">
+                  <div className="st-section-title">字体预设</div>
+                  <div
+                    className="st-font-grid"
+                    role="radiogroup"
+                    aria-label="字体预设"
+                    data-testid="appearance-font-preset-group"
+                  >
+                    {FONT_PRESET_OPTIONS.map((opt) => {
+                      const active = fontPreset === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          data-testid={`font-preset-option-${opt.id}`}
+                          data-font-preset-option={opt.id}
+                          className={`st-appearance-card st-font-card ${active ? "active" : ""}`}
+                          onClick={() => handleSelectFontPreset(opt.id)}
+                        >
+                          <span className="st-font-head">
+                            <span className="st-row-label">{opt.label}</span>
+                            {active ? (
+                              <Check
+                                size={12}
+                                className="st-appearance-check"
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                          </span>
+                          <span className="st-appearance-desc">
+                            {opt.description}
+                          </span>
+                          <span
+                            className={`st-font-specimen st-font-specimen-${opt.id}`}
+                          >
+                            <span className="st-font-specimen-prose">
+                              {opt.specimenProse}
+                            </span>{" "}
+                            <span className="st-font-specimen-mono">
+                              {opt.specimenMono}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </section>
                 <section className="st-section">

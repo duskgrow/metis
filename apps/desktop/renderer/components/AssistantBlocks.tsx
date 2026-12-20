@@ -1,11 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
-  ChevronDown,
   ChevronRight,
-  ChevronUp,
   Layers,
-  Loader2,
   Sparkles,
   Wrench,
 } from "lucide-react";
@@ -19,7 +16,7 @@ import type {
   ToolCallItem,
 } from "../bridge/types";
 import { MarkdownBody } from "./MarkdownBody";
-import { ToolTimeline } from "./ToolTimeline";
+import { ToolTimeline, type FoldSignal } from "./ToolTimeline";
 
 function formatTraceDuration(ms: number): string {
   if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
@@ -66,9 +63,9 @@ function formatCompactContextLabel(note: SystemContextNote): string {
   const sepIdx = note.label.indexOf("·");
   if (sepIdx >= 0) {
     const tail = note.label.slice(sepIdx + 1).trim();
-    if (tail) return `上下文 · ${tail}`;
+    if (tail) return `系统上下文 · ${tail}`;
   }
-  return note.label;
+  return note.label.trim() || "系统上下文";
 }
 
 export function SystemContextRow({
@@ -76,154 +73,68 @@ export function SystemContextRow({
   density,
   compactInline = false,
   defaultOpen,
+  foldSignal,
 }: {
   note: SystemContextNote;
   density: ReadingDensity;
   compactInline?: boolean;
   defaultOpen?: boolean;
+  foldSignal?: FoldSignal;
 }) {
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const rowRef = useRef<HTMLDivElement | null>(null);
+  const lastFoldVersionRef = useRef(0);
+
   useEffect(() => {
     setUserOpen(null);
   }, [density]);
+
+  useEffect(() => {
+    if (!foldSignal || foldSignal.version <= 0) return;
+    if (lastFoldVersionRef.current === foldSignal.version) return;
+    lastFoldVersionRef.current = foldSignal.version;
+    setUserOpen(!foldSignal.collapsed);
+  }, [foldSignal]);
+
   const open = userOpen ?? defaultOpen ?? density === "detailed";
-  const long = isLongText(note.detail);
   const handleToggle = () => {
     if (open) anchorElementAfterCollapse(rowRef.current);
     setUserOpen(!open);
   };
 
-  if (compactInline) {
-    return (
-      <div
-        ref={rowRef}
-        className={`trace-outline-item sys-ctx-inline ${open ? "open" : ""}`}
-        data-testid="system-context-row"
-      >
-        <button
-          type="button"
-          className="trace-outline-btn"
-          aria-expanded={open}
-          onClick={handleToggle}
-        >
-          <span className="trace-outline-main">
-            <Layers size={11} className="sys-ctx-icon" />
-            <span className="sys-ctx-label">
-              {formatCompactContextLabel(note)}
-            </span>
-          </span>
-          {open ? (
-            <ChevronDown size={11} className="trace-outline-chev" />
-          ) : (
-            <ChevronRight size={11} className="trace-outline-chev" />
-          )}
-        </button>
-        {open && (
-          <div className="trace-outline-body">
-            <pre className="sys-ctx-detail mono">{note.detail}</pre>
-            {long && (
-              <button
-                type="button"
-                className="trace-item-footer"
-                onClick={handleToggle}
-              >
-                <ChevronUp size={12} />
-                <span>收起</span>
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  if (density === "compact") {
-    return (
-      <div
-        ref={rowRef}
-        className={`sys-ctx-row sys-ctx-card compact ${open ? "open" : ""}`}
-        data-testid="system-context-row"
-      >
-        <button
-          type="button"
-          className={open ? "sys-ctx-head" : "sys-ctx-pill"}
-          aria-expanded={open}
-          onClick={handleToggle}
-        >
-          <span className="sys-ctx-head-left">
-            <Layers size={11} className="sys-ctx-icon" />
-            <span className="sys-ctx-label">
-              {formatCompactContextLabel(note)}
-            </span>
-          </span>
-          {open ? (
-            <span className="trace-collapse-affordance">
-              <ChevronUp size={11} />
-              <span>收起</span>
-            </span>
-          ) : (
-            <ChevronRight size={11} />
-          )}
-        </button>
-        {open && (
-          <>
-            <pre className="sys-ctx-detail mono">{note.detail}</pre>
-            {long && (
-              <button
-                type="button"
-                className="trace-item-footer"
-                onClick={handleToggle}
-              >
-                <ChevronUp size={12} />
-                <span>收起</span>
-              </button>
-            )}
-          </>
-        )}
-      </div>
-    );
-  }
+  const displayLabel =
+    compactInline || density === "compact"
+      ? formatCompactContextLabel(note)
+      : note.label.trim() || "系统上下文";
 
   return (
     <div
       ref={rowRef}
-      className={`sys-ctx-row sys-ctx-card ${open ? "open" : ""}`}
+      className={`sys-ctx-row ${compactInline ? "sys-ctx-inline" : ""} ${open ? "open" : ""}`.trim()}
       data-testid="system-context-row"
     >
       <button
         type="button"
-        className="sys-ctx-btn sys-ctx-head"
+        className={`sys-ctx-btn ${open ? "sys-ctx-head" : "sys-ctx-pill"}`.trim()}
+        data-stream-nav-item="true"
+        data-stream-disclosure="true"
         aria-expanded={open}
         onClick={handleToggle}
       >
         <span className="sys-ctx-head-left">
-          <Layers size={12} className="sys-ctx-icon" />
-          <span className="sys-ctx-label">{note.label}</span>
+          <ChevronRight
+            size={12}
+            className={`tool-chevron ${open ? "open" : ""}`}
+            aria-hidden="true"
+          />
+          <Layers size={12} className="sys-ctx-icon" aria-hidden="true" />
+          <span className="sys-ctx-label">{displayLabel}</span>
         </span>
-        {open ? (
-          <span className="trace-collapse-affordance">
-            <ChevronUp size={12} />
-            <span>收起</span>
-          </span>
-        ) : (
-          <ChevronRight size={12} />
-        )}
       </button>
       {open && (
-        <>
+        <div className="tool-spine-indent sys-ctx-body-indent">
           <pre className="sys-ctx-detail mono">{note.detail}</pre>
-          {long && (
-            <button
-              type="button"
-              className="trace-item-footer"
-              onClick={handleToggle}
-            >
-              <ChevronUp size={12} />
-              <span>收起</span>
-            </button>
-          )}
-        </>
+        </div>
       )}
     </div>
   );
@@ -236,6 +147,8 @@ function ReasoningBlockView({
   density,
   compactInline = false,
   defaultOpen,
+  foldSignal,
+  onOpenFile,
 }: {
   text: string;
   reasoningTokens?: number;
@@ -243,12 +156,24 @@ function ReasoningBlockView({
   density: ReadingDensity;
   compactInline?: boolean;
   defaultOpen?: boolean;
+  foldSignal?: FoldSignal;
+  onOpenFile?: (target: ParsedFileReference) => void;
 }) {
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const lastFoldVersionRef = useRef(0);
+
   useEffect(() => {
     setUserOpen(null);
   }, [density]);
+
+  useEffect(() => {
+    if (!foldSignal || foldSignal.version <= 0) return;
+    if (lastFoldVersionRef.current === foldSignal.version) return;
+    lastFoldVersionRef.current = foldSignal.version;
+    setUserOpen(!foldSignal.collapsed);
+  }, [foldSignal]);
+
   const open = userOpen ?? defaultOpen ?? density === "detailed";
   const preview = text.replace(/\s+/g, " ").trim();
   const tokenLabel =
@@ -261,178 +186,66 @@ function ReasoningBlockView({
     setUserOpen(!open);
   };
 
-  if (compactInline) {
-    return (
-      <div
-        ref={cardRef}
-        className={`trace-outline-item reasoning-inline ${open ? "open" : ""}`}
-      >
-        <button
-          type="button"
-          className="trace-outline-btn"
-          aria-expanded={open}
-          onClick={handleToggle}
-        >
-          <span className="trace-outline-main">
-            {streaming ? (
-              <Loader2
-                size={11}
-                className="spin-icon"
-                style={{ color: "var(--metis-status-working)", flexShrink: 0 }}
-              />
-            ) : (
-              <Sparkles size={11} className="reasoning-icon" />
-            )}
-            <span>{streaming ? "思考中…" : "思考"}</span>
-            {tokenLabel && (
-              <span className="trace-outline-meta mono tnum">
-                · {tokenLabel}
-              </span>
-            )}
-          </span>
-          {open ? (
-            <ChevronDown size={11} className="trace-outline-chev" />
-          ) : (
-            <ChevronRight size={11} className="trace-outline-chev" />
-          )}
-        </button>
-        {open && (
-          <div className="trace-outline-body">
-            <div className="reasoning-body">{text}</div>
-            {long && (
-              <button
-                type="button"
-                className="trace-item-footer"
-                onClick={handleToggle}
-              >
-                <ChevronUp size={12} />
-                <span>收起</span>
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  if (density === "compact") {
-    return (
-      <div
-        ref={cardRef}
-        className={`reasoning-card compact ${open ? "open" : ""} ${streaming ? "streaming" : ""}`.trim()}
-      >
-        <button
-          type="button"
-          className={
-            open ? "reasoning-btn reasoning-head-sticky" : "reasoning-pill"
-          }
-          aria-expanded={open}
-          onClick={handleToggle}
-        >
-          <span className="reasoning-head">
-            {streaming ? (
-              <Loader2
-                size={11}
-                className="spin-icon"
-                style={{ color: "var(--metis-status-working)", flexShrink: 0 }}
-              />
-            ) : (
-              <Sparkles size={11} className="reasoning-icon" />
-            )}
-            <span>{streaming ? "思考中…" : "思考"}</span>
-            {tokenLabel && <span className="mono tnum">· {tokenLabel}</span>}
-          </span>
-          {open ? (
-            <span className="trace-collapse-affordance">
-              <ChevronUp size={11} />
-              <span>收起</span>
-            </span>
-          ) : (
-            <ChevronRight size={11} />
-          )}
-        </button>
-        {open && (
-          <>
-            <div
-              className={`reasoning-body-wrap ${long ? "overflow-hint" : ""}`.trim()}
-            >
-              <div className="reasoning-body">{text}</div>
-            </div>
-            {long && (
-              <button
-                type="button"
-                className="trace-item-footer"
-                onClick={handleToggle}
-              >
-                <ChevronUp size={12} />
-                <span>收起</span>
-              </button>
-            )}
-          </>
-        )}
-      </div>
-    );
-  }
-
   return (
     <div
       ref={cardRef}
-      className={`reasoning-card ${open ? "open" : ""} ${streaming ? "streaming" : ""}`.trim()}
+      className={`reasoning-card ${compactInline ? "reasoning-inline" : ""} ${density === "compact" ? "compact" : ""} ${open ? "open" : ""} ${streaming ? "streaming" : ""}`.trim()}
+      data-testid="reasoning-block"
     >
       <button
         type="button"
-        className="reasoning-btn reasoning-head-sticky"
+        className={
+          open
+            ? "reasoning-btn reasoning-head-sticky"
+            : density === "compact" && !compactInline
+              ? "reasoning-pill"
+              : "reasoning-btn"
+        }
+        data-stream-nav-item="true"
+        data-stream-disclosure="true"
         aria-expanded={open}
         onClick={handleToggle}
       >
         <span className="reasoning-head">
+          <ChevronRight
+            size={12}
+            className={`tool-chevron ${open ? "open" : ""}`}
+            aria-hidden="true"
+          />
           {streaming ? (
-            <Loader2
-              size={12}
-              className="spin-icon"
-              style={{ color: "var(--metis-status-working)", flexShrink: 0 }}
-            />
+            <span className="tool-micro-dot is-running" aria-hidden="true" />
           ) : (
-            <Sparkles size={12} className="reasoning-icon" />
+            <Sparkles size={12} className="reasoning-icon" aria-hidden="true" />
           )}
-          <span>{streaming ? "思考中…" : "思考"}</span>
-          {!open && preview && (
+          <span className="reasoning-label">
+            {streaming ? "思考中…" : "思考过程"}
+          </span>
+          {tokenLabel && (
+            <span className="reasoning-meta-inline mono tnum">
+              · {tokenLabel}
+            </span>
+          )}
+          {!open && !compactInline && density !== "compact" && preview && (
             <span className="reasoning-preview">
               {preview.slice(0, 72)}
               {preview.length > 72 ? "…" : ""}
             </span>
           )}
         </span>
-        <span className="reasoning-meta tnum">
-          {tokenLabel && <span className="mono">{tokenLabel}</span>}
-          {open ? (
-            <span className="trace-collapse-affordance">
-              <ChevronUp size={12} />
-              <span>收起</span>
-            </span>
-          ) : (
-            <ChevronRight size={12} />
-          )}
-        </span>
       </button>
       {open && (
-        <>
-          <div
-            className={`reasoning-body-wrap ${long ? "overflow-hint" : ""}`.trim()}
-          >
-            <div className="reasoning-body">{text}</div>
+        <div
+          className={`reasoning-body-wrap ${long ? "overflow-hint" : ""} ${streaming ? "streaming" : ""}`.trim()}
+        >
+          <div className="reasoning-body">
+            <MarkdownBody
+              content={text}
+              compact
+              streaming={Boolean(streaming)}
+              onOpenFile={onOpenFile}
+            />
           </div>
-          {long && (
-            <button
-              type="button"
-              className="trace-item-footer"
-              onClick={handleToggle}
-            >
-              <ChevronUp size={12} />
-              <span>收起</span>
-            </button>
-          )}
-        </>
+        </div>
       )}
     </div>
   );
@@ -443,19 +256,35 @@ type TraceBlock = Extract<
   { kind: "reasoning" | "tools" | "system_context" }
 >;
 
+function traceRunHasError(blocks: readonly TraceBlock[]): boolean {
+  for (const blk of blocks) {
+    if (
+      blk.kind === "tools" &&
+      blk.tools.some((item) => item.status === "error")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function CompactTraceGroup({
   blocks,
   streaming,
   density,
   open,
+  foldSignal,
   onToggle,
+  onSelectSession,
   onOpenFile,
 }: {
   blocks: TraceBlock[];
   streaming?: boolean;
   density: ReadingDensity;
   open: boolean;
+  foldSignal?: FoldSignal;
   onToggle: () => void;
+  onSelectSession?: (sessionId: string) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
 }) {
   const groupRef = useRef<HTMLDivElement | null>(null);
@@ -485,13 +314,13 @@ function CompactTraceGroup({
   const summaryParts: string[] = [];
   if (isRunning) {
     if (runningTool) {
-      summaryParts.push(runningTool.name);
+      summaryParts.push(`正在执行 ${runningTool.name}`);
       if (allTools.length > 1) summaryParts.push(`${allTools.length} 次调用`);
     } else if (hasReasoning) {
       summaryParts.push("思考中…");
       if (allTools.length > 0) summaryParts.push(`${allTools.length} 次调用`);
     } else if (allTools.length > 0) {
-      summaryParts.push(`${allTools.length} 次调用`);
+      summaryParts.push(`正在执行 ${allTools.length} 次调用`);
     } else {
       summaryParts.push("思考中…");
     }
@@ -505,17 +334,23 @@ function CompactTraceGroup({
     summaryParts.push(
       contextNotes.length === 1
         ? formatCompactContextLabel(contextNotes[0]!)
-        : `${contextNotes.length} 项上下文`,
+        : `系统上下文 · ${contextNotes.length} 项`,
     );
   } else {
     if (hasReasoning) {
       summaryParts.push(
         totalReasoningTokens > 0
-          ? `思考 · ${formatTokenCount(totalReasoningTokens)} tok`
-          : "思考",
+          ? `思考过程 · ${formatTokenCount(totalReasoningTokens)} tok`
+          : "思考过程",
       );
     }
-    if (allTools.length > 0) summaryParts.push(`${allTools.length} 次调用`);
+    if (allTools.length > 0) {
+      summaryParts.push(
+        hasReasoning
+          ? `${allTools.length} 次调用`
+          : `已执行 ${allTools.length} 次调用`,
+      );
+    }
     if (contextNotes.length > 0)
       summaryParts.push(`${contextNotes.length} 项上下文`);
     if (totalMs > 0) summaryParts.push(formatTraceDuration(totalMs));
@@ -523,25 +358,19 @@ function CompactTraceGroup({
 
   const summaryText = summaryParts.join(" · ");
   const leadingIcon = isRunning ? (
-    <Loader2
-      size={11}
-      className="spin-icon"
-      style={{ color: "var(--metis-status-working)", flexShrink: 0 }}
-    />
+    <span className="tool-micro-dot is-running" aria-hidden="true" />
   ) : hasError ? (
     <AlertCircle
-      size={11}
-      style={{ color: "var(--metis-status-danger)", flexShrink: 0 }}
+      size={12}
+      className="tool-status-danger-icon"
+      aria-hidden="true"
     />
   ) : !hasReasoning && allTools.length === 0 && contextNotes.length > 0 ? (
-    <Layers size={11} className="sys-ctx-icon" />
+    <Layers size={12} className="sys-ctx-icon" aria-hidden="true" />
   ) : !hasReasoning && allTools.length > 0 ? (
-    <Wrench
-      size={11}
-      style={{ color: "var(--metis-text-muted)", flexShrink: 0 }}
-    />
+    <Wrench size={12} className="tool-kind-icon" aria-hidden="true" />
   ) : (
-    <Sparkles size={11} className="reasoning-icon" />
+    <Sparkles size={12} className="reasoning-icon" aria-hidden="true" />
   );
 
   const handleToggle = () => {
@@ -555,104 +384,92 @@ function CompactTraceGroup({
       className={`trace-compact-group ${open ? "open" : ""}`}
       data-testid="compact-trace-group"
     >
-      {open ? (
-        <button
-          type="button"
-          className="trace-compact-sticky-head"
-          aria-expanded={true}
-          onClick={handleToggle}
-        >
-          <span className="trace-compact-head-left">
-            {leadingIcon}
-            <span className="trace-compact-summary mono tnum">
-              {summaryText}
-            </span>
-          </span>
-          <span className="trace-collapse-affordance">
-            <ChevronUp size={11} />
-            <span>收起</span>
-          </span>
-        </button>
-      ) : (
-        <button
-          type="button"
-          className="trace-compact-bar"
-          aria-expanded={false}
-          onClick={handleToggle}
-        >
+      <button
+        type="button"
+        className={open ? "trace-compact-sticky-head" : "trace-compact-bar"}
+        data-stream-nav-item="true"
+        data-stream-disclosure="true"
+        aria-expanded={open}
+        onClick={handleToggle}
+      >
+        <span className="trace-compact-head-left">
+          <ChevronRight
+            size={12}
+            className={`tool-chevron ${open ? "open" : ""}`}
+            aria-hidden="true"
+          />
           {leadingIcon}
-          <span className="trace-compact-summary mono tnum">{summaryText}</span>
-          <ChevronRight size={11} />
-        </button>
-      )}
+          <span className="trace-compact-summary tnum">{summaryText}</span>
+        </span>
+      </button>
       {open && (
-        <>
-          <div className="trace-compact-body">
-            {blocks.map((blk, i) => {
-              if (blk.kind === "reasoning") {
-                if (blocks.length === 1) {
-                  return (
-                    <div
-                      key={`cr-${i}`}
-                      className="reasoning-body trace-single-body"
-                    >
-                      {blk.text}
-                    </div>
-                  );
-                }
+        <div className="trace-compact-body">
+          {blocks.map((blk, i) => {
+            if (blk.kind === "reasoning") {
+              if (blocks.length === 1) {
                 return (
-                  <ReasoningBlockView
+                  <div
                     key={`cr-${i}`}
-                    text={blk.text}
-                    reasoningTokens={blk.reasoningTokens}
-                    streaming={Boolean(streaming && i === blocks.length - 1)}
-                    density={density}
-                    compactInline
-                    defaultOpen={false}
-                  />
-                );
-              }
-              if (blk.kind === "system_context") {
-                if (blocks.length === 1) {
-                  return (
-                    <pre
-                      key={`cs-${i}`}
-                      className="sys-ctx-detail mono trace-single-detail"
-                    >
-                      {blk.note.detail}
-                    </pre>
-                  );
-                }
-                return (
-                  <SystemContextRow
-                    key={`cs-${i}`}
-                    note={blk.note}
-                    density={density}
-                    compactInline
-                    defaultOpen={false}
-                  />
+                    className="reasoning-body trace-single-body"
+                  >
+                    <MarkdownBody
+                      content={blk.text}
+                      compact
+                      streaming={Boolean(streaming)}
+                      onOpenFile={onOpenFile}
+                    />
+                  </div>
                 );
               }
               return (
-                <ToolTimeline
-                  key={`ct-${i}`}
-                  tools={blk.tools}
+                <ReasoningBlockView
+                  key={`cr-${i}`}
+                  text={blk.text}
+                  reasoningTokens={blk.reasoningTokens}
+                  streaming={Boolean(streaming && i === blocks.length - 1)}
                   density={density}
-                  inlineExpanded
+                  compactInline
+                  defaultOpen={false}
+                  foldSignal={foldSignal}
                   onOpenFile={onOpenFile}
                 />
               );
-            })}
-          </div>
-          <button
-            type="button"
-            className="trace-collapse-footer"
-            onClick={handleToggle}
-          >
-            <ChevronUp size={12} />
-            <span>收起</span>
-          </button>
-        </>
+            }
+            if (blk.kind === "system_context") {
+              if (blocks.length === 1) {
+                return (
+                  <pre
+                    key={`cs-${i}`}
+                    className="sys-ctx-detail mono trace-single-detail"
+                  >
+                    {blk.note.detail}
+                  </pre>
+                );
+              }
+              return (
+                <SystemContextRow
+                  key={`cs-${i}`}
+                  note={blk.note}
+                  density={density}
+                  compactInline
+                  defaultOpen={false}
+                  foldSignal={foldSignal}
+                />
+              );
+            }
+            return (
+              <ToolTimeline
+                key={`ct-${i}`}
+                tools={blk.tools}
+                density={density}
+                inlineExpanded
+                foldSignal={foldSignal}
+                onSelectSession={onSelectSession}
+                onOpenFile={onOpenFile}
+              />
+            );
+          })}
+        </div>
       )}
     </div>
   );
@@ -671,20 +488,57 @@ function deriveBlocks(msg: MessageItem): AssistantBlock[] {
 export function AssistantBlocks({
   msg,
   density,
+  foldSignal,
+  onSelectSession,
   onOpenFile,
 }: {
   msg: MessageItem;
   density: ReadingDensity;
+  foldSignal?: FoldSignal;
+  onSelectSession?: (sessionId: string) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
 }) {
   const [openTraceRuns, setOpenTraceRuns] = useState<Record<number, boolean>>(
     {},
   );
+  const lastFoldVersionRef = useRef(0);
+  const blocks = deriveBlocks(msg);
+  const blocksRef = useRef(blocks);
+  blocksRef.current = blocks;
+
   useEffect(() => {
     setOpenTraceRuns({});
   }, [density]);
 
-  const blocks = deriveBlocks(msg);
+  useEffect(() => {
+    if (!foldSignal || foldSignal.version <= 0) return;
+    if (lastFoldVersionRef.current === foldSignal.version) return;
+    lastFoldVersionRef.current = foldSignal.version;
+    const currentBlocks = blocksRef.current;
+    const nextRuns: Record<number, boolean> = {};
+    let i = 0;
+    while (i < currentBlocks.length) {
+      if (currentBlocks[i]!.kind === "text") {
+        i += 1;
+        continue;
+      }
+      const start = i;
+      const run: TraceBlock[] = [];
+      while (i < currentBlocks.length && currentBlocks[i]!.kind !== "text") {
+        run.push(currentBlocks[i]! as TraceBlock);
+        i += 1;
+      }
+      if (foldSignal.collapsed) {
+        if (!traceRunHasError(run)) {
+          nextRuns[start] = false;
+        }
+      } else {
+        nextRuns[start] = true;
+      }
+    }
+    setOpenTraceRuns(nextRuns);
+  }, [foldSignal]);
+
   const lastIdx = blocks.length - 1;
 
   if (density === "compact") {
@@ -697,6 +551,7 @@ export function AssistantBlocks({
           <MarkdownBody
             key={`m-${i}`}
             content={block.text}
+            streaming={Boolean(msg.streaming)}
             onOpenFile={onOpenFile}
           />,
         );
@@ -717,9 +572,11 @@ export function AssistantBlocks({
           streaming={Boolean(msg.streaming && endsAtLast)}
           density={density}
           open={Boolean(openTraceRuns[start])}
+          foldSignal={foldSignal}
           onToggle={() =>
             setOpenTraceRuns((prev) => ({ ...prev, [start]: !prev[start] }))
           }
+          onSelectSession={onSelectSession}
           onOpenFile={onOpenFile}
         />,
       );
@@ -738,6 +595,8 @@ export function AssistantBlocks({
               reasoningTokens={block.reasoningTokens}
               streaming={Boolean(msg.streaming && idx === lastIdx)}
               density={density}
+              foldSignal={foldSignal}
+              onOpenFile={onOpenFile}
             />
           );
         }
@@ -747,6 +606,8 @@ export function AssistantBlocks({
               key={`t-${idx}`}
               tools={block.tools}
               density={density}
+              foldSignal={foldSignal}
+              onSelectSession={onSelectSession}
               onOpenFile={onOpenFile}
             />
           );
@@ -757,6 +618,7 @@ export function AssistantBlocks({
               key={`s-${idx}`}
               note={block.note}
               density={density}
+              foldSignal={foldSignal}
             />
           );
         }
@@ -764,6 +626,7 @@ export function AssistantBlocks({
           <MarkdownBody
             key={`m-${idx}`}
             content={block.text}
+            streaming={Boolean(msg.streaming)}
             onOpenFile={onOpenFile}
           />
         );

@@ -493,8 +493,11 @@ test("FloatingComposer disables spellcheck, removes effortByModel from EffortPic
     ),
   );
 
-  // Composer textarea has explicit spellcheck="false"
-  assert.match(html, /<textarea[^>]*class="composer-textarea"[^>]*spellcheck="false"/);
+  // Composer editor surface has explicit spellcheck="false"
+  assert.match(
+    html,
+    /class="[^"]*composer-textarea[^"]*"[^>]*spellcheck="false"/,
+  );
   // EffortPicker displays session's own "high", NOT effortByModel's "low"
   assert.match(html, /data-testid="effort-picker-trigger"[\s\S]*?>high</);
 

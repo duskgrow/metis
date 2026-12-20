@@ -8,7 +8,7 @@ import { isOptimisticUserMessage } from "./optimistic-matching";
 import { isOptimisticCommandReceipt } from "./slash-commands";
 import type { MessageItem, SessionItem } from "./types";
 
-export const SESSION_HISTORY_CACHE_SCHEMA_VERSION = 1 as const;
+export const SESSION_HISTORY_CACHE_SCHEMA_VERSION = 2 as const;
 const DEFAULT_MAX_MEMORY_ENTRIES = 100;
 
 export type SessionHistoryCacheWatermark = ElectronSessionCacheWatermark;
@@ -167,7 +167,7 @@ export function extractCommittedMessagesForCache(
 }
 
 /**
- * Builds a schema-v1 `SessionHistoryCacheEntry` whose `watermark` and
+ * Builds a schema-v2 `SessionHistoryCacheEntry` whose `watermark` and
  * `tailMsgId` are derived strictly from the immutable committed prefix.
  */
 export function buildSessionHistoryCacheEntry(

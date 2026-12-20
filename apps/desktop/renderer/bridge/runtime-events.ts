@@ -53,6 +53,7 @@ import { formatUserError } from "./error-messages";
 import { buildSafeImageDataUrl } from "./media-attachments";
 import {
   isOptimisticUserMessage,
+  mergeOptimisticContentParts,
   mergeOptimisticMediaAttachments,
   optimisticMatchesAuthoritative,
 } from "./optimistic-matching";
@@ -67,6 +68,10 @@ import {
   upsertCommandReceiptMessage,
 } from "./slash-commands";
 import { nextSeqFor } from "./snapshot-utils";
+import {
+  classifySlashCommandCategory,
+  enrichToolCallFields,
+} from "./tool-call-classifier";
 import type {
   AssistantBlock,
   DesktopSnapshot,
@@ -77,6 +82,8 @@ import type {
   SessionItem,
   SessionStatus,
   SessionTelemetry,
+  SubagentProgressSummary,
+  SubagentStepPreview,
   ToolCallItem,
 } from "./types";
 
@@ -89,6 +96,12 @@ const num = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) ? v : undefined;
 
 const TOOL_PREVIEW_MAX_CHARS = 1200;
+const MAX_SUBAGENT_RECENT_STEPS = 12;
+const MAX_NESTED_TOOL_CALLS = 24;
+const SYNTHETIC_SUBAGENT_PREFIX = "subagent:";
+const SYNTHETIC_SUBAGENT_SUMMARY = "子代理执行中";
+const UUID_PREFIXED_CALL_ID_RE =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i;
 const FILE_MODIFYING_KINDS = new Set(["edit", "delete", "move", "execute"]);
 const FILE_MODIFYING_TOOL_NAME_RE =
   /(?:^|[_:/.-])(?:edit|write|patch|apply[_-]?patch|delete|remove|rm|unlink|move|mv|rename|create[_-]?file|replace|insert|multi[_-]?edit|str[_-]?replace|notebook[_-]?edit|bash|shell|sh|zsh|cmd|pwsh|powershell|terminal|exec|run[_-]?command|execute[_-]?command|command)(?:$|[_:/.-])/i;
@@ -141,6 +154,11 @@ interface SessionEventRuntimeTrack {
   lastReasoningBlockMessageId?: string;
   toolStartedAt: Map<string, number>;
   pendingCursorByMessageId: Map<string, string>;
+  subagentStepStatusesByParent: Map<
+    string,
+    Map<string, "running" | "done" | "error">
+  >;
+  nestedParentByCallId: Map<string, string>;
 }
 
 const trackBySnapshot = new WeakMap<
@@ -163,6 +181,8 @@ function getSessionTrack(
       appliedSeq: 0,
       toolStartedAt: new Map<string, number>(),
       pendingCursorByMessageId: new Map<string, string>(),
+      subagentStepStatusesByParent: new Map(),
+      nestedParentByCallId: new Map(),
     };
     bySession.set(sessionId, track);
   }
@@ -242,6 +262,35 @@ function toChildSessionId(
   if (trimmed.startsWith("acp-")) return trimmed;
   const driverId = extractAcpDriverId(parentSessionId, parentProvider);
   return `acp-${driverId}-sub-${trimmed}`;
+}
+
+function extractFallbackOriginChildIdFromCallId(
+  callId: string,
+  sessionId: string,
+  driverSessionId: string | undefined,
+  parentProvider: string | undefined,
+  protocol: HostEngineProtocol,
+): string | undefined {
+  const match = UUID_PREFIXED_CALL_ID_RE.exec(callId.trim());
+  if (!match?.[1]) return undefined;
+  const prefixedUuid = match[1];
+  const lowerUuid = prefixedUuid.toLowerCase();
+  const lowerSessionId = sessionId.toLowerCase();
+  if (
+    lowerSessionId === lowerUuid ||
+    lowerSessionId.endsWith(`-${lowerUuid}`) ||
+    (driverSessionId !== undefined && driverSessionId.toLowerCase() === lowerUuid)
+  ) {
+    return undefined;
+  }
+  const normalized = toChildSessionId(
+    prefixedUuid,
+    sessionId,
+    parentProvider,
+    protocol,
+  );
+  if (normalized.toLowerCase() === lowerSessionId) return undefined;
+  return normalized;
 }
 
 export function extractConfigModelAndEffort(
@@ -989,15 +1038,65 @@ function syncToolArrays(msg: MessageItem, nextTool: ToolCallItem): void {
   msg.tools = calls.map((item) => ({ ...item }));
 }
 
+function replaceToolInArrays(
+  msg: MessageItem,
+  prevId: string,
+  nextTool: ToolCallItem,
+): void {
+  const calls = [...(msg.toolCalls ?? msg.tools ?? [])];
+  const nextIdx = calls.findIndex((item) => item.id === nextTool.id);
+  const prevIdx =
+    prevId !== nextTool.id
+      ? calls.findIndex((item) => item.id === prevId)
+      : -1;
+  if (prevIdx >= 0) {
+    calls[prevIdx] = { ...nextTool };
+    if (nextIdx >= 0 && nextIdx !== prevIdx) {
+      calls.splice(nextIdx, 1);
+    }
+  } else if (nextIdx >= 0) {
+    calls[nextIdx] = { ...nextTool };
+  } else {
+    calls.push({ ...nextTool });
+  }
+  msg.toolCalls = calls;
+  msg.tools = calls.map((item) => ({ ...item }));
+}
+
+function removeToolFromMessage(msg: MessageItem, toolId: string): void {
+  if (msg.blocks) {
+    const nextBlocks: AssistantBlock[] = [];
+    for (const blk of msg.blocks) {
+      if (blk.kind !== "tools") {
+        nextBlocks.push(blk);
+        continue;
+      }
+      const filtered = blk.tools.filter((t) => t.id !== toolId);
+      if (filtered.length > 0) {
+        nextBlocks.push({ kind: "tools", tools: filtered });
+      }
+    }
+    msg.blocks = nextBlocks;
+  }
+  if (msg.toolCalls) {
+    msg.toolCalls = msg.toolCalls.filter((t) => t.id !== toolId);
+  }
+  if (msg.tools) {
+    msg.tools = msg.tools.filter((t) => t.id !== toolId);
+  }
+}
+
+interface LocatedToolCall {
+  readonly message: MessageItem;
+  readonly existingTool: ToolCallItem;
+  readonly blockIdx: number;
+  readonly toolIdx: number;
+}
+
 function findMessageWithToolCall(
   list: readonly MessageItem[],
   callId: string,
-): {
-  readonly message: MessageItem;
-  readonly existingTool?: ToolCallItem;
-  readonly blockIdx: number;
-  readonly toolIdx: number;
-} | null {
+): LocatedToolCall | null {
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const msg = list[i];
     if (!msg) continue;
@@ -1014,7 +1113,7 @@ function findMessageWithToolCall(
         if (ti >= 0) {
           return {
             message: msg,
-            existingTool: block.tools[ti],
+            existingTool: block.tools[ti]!,
             blockIdx: bi,
             toolIdx: ti,
           };
@@ -1034,6 +1133,340 @@ function findMessageWithToolCall(
     }
   }
   return null;
+}
+
+function findToolCallInCurrentTurn(
+  list: readonly MessageItem[],
+  predicate: (tool: ToolCallItem) => boolean,
+): LocatedToolCall | null {
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const msg = list[i];
+    if (!msg) continue;
+    if (msg.role === "user") break;
+    if (!isAssistantTurnMessage(msg)) continue;
+    const blocks = msg.blocks;
+    if (blocks) {
+      for (let bi = blocks.length - 1; bi >= 0; bi -= 1) {
+        const block = blocks[bi];
+        if (block?.kind !== "tools") continue;
+        for (let ti = block.tools.length - 1; ti >= 0; ti -= 1) {
+          const tool = block.tools[ti]!;
+          if (predicate(tool)) {
+            return {
+              message: msg,
+              existingTool: tool,
+              blockIdx: bi,
+              toolIdx: ti,
+            };
+          }
+        }
+      }
+    }
+    const arrayList = msg.toolCalls ?? msg.tools;
+    if (arrayList) {
+      for (let ti = arrayList.length - 1; ti >= 0; ti -= 1) {
+        const tool = arrayList[ti]!;
+        if (predicate(tool)) {
+          return {
+            message: msg,
+            existingTool: tool,
+            blockIdx: -1,
+            toolIdx: -1,
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function findParentDelegationToolCall(
+  list: readonly MessageItem[],
+  opts: {
+    readonly originChildId?: string;
+    readonly parentToolCallId?: string;
+  },
+): {
+  readonly located: LocatedToolCall;
+  readonly matchedBy: "parentToolCallId" | "originChildId";
+} | null {
+  if (opts.parentToolCallId) {
+    const byParentId = findMessageWithToolCall(list, opts.parentToolCallId);
+    if (byParentId) {
+      return { located: byParentId, matchedBy: "parentToolCallId" };
+    }
+  }
+  if (opts.originChildId) {
+    const childId = opts.originChildId;
+    const syntheticId = `${SYNTHETIC_SUBAGENT_PREFIX}${childId}`;
+    const byChild = findToolCallInCurrentTurn(
+      list,
+      (t) =>
+        t.delegatedChildSessionId === childId ||
+        (t.subagentSessionId === childId && !t.originChildSessionId) ||
+        t.id === syntheticId,
+    );
+    if (byChild) {
+      return { located: byChild, matchedBy: "originChildId" };
+    }
+  }
+  return null;
+}
+
+function writeToolToMessage(
+  target: MessageItem,
+  nextTool: ToolCallItem,
+  track: SessionEventRuntimeTrack,
+  located?: {
+    readonly blockIdx: number;
+    readonly toolIdx: number;
+    readonly previousId?: string;
+  },
+): void {
+  const blocks: AssistantBlock[] = target.blocks ? [...target.blocks] : [];
+  if (located && located.blockIdx >= 0 && located.toolIdx >= 0) {
+    const block = blocks[located.blockIdx];
+    if (block?.kind === "tools") {
+      const nextTools = [...block.tools];
+      nextTools[located.toolIdx] = nextTool;
+      blocks[located.blockIdx] = { kind: "tools", tools: nextTools };
+    }
+  } else {
+    const tail = blocks[blocks.length - 1];
+    if (tail?.kind === "tools") {
+      blocks[blocks.length - 1] = {
+        kind: "tools",
+        tools: [...tail.tools, nextTool],
+      };
+    } else {
+      blocks.push({ kind: "tools", tools: [nextTool] });
+      track.lastTextBlockMessageId = undefined;
+      track.lastReasoningBlockMessageId = undefined;
+    }
+  }
+  target.blocks = blocks;
+  if (located?.previousId && located.previousId !== nextTool.id) {
+    replaceToolInArrays(target, located.previousId, nextTool);
+  } else {
+    syncToolArrays(target, nextTool);
+  }
+}
+
+function progressKeyForParent(tool: Pick<ToolCallItem, "id" | "delegatedChildSessionId">): string {
+  return tool.delegatedChildSessionId
+    ? `child:${tool.delegatedChildSessionId}`
+    : `call:${tool.id}`;
+}
+
+function migrateProgressStepMap(
+  track: SessionEventRuntimeTrack,
+  fromKey: string,
+  toKey: string,
+): void {
+  if (fromKey === toKey) return;
+  const fromMap = track.subagentStepStatusesByParent.get(fromKey);
+  if (!fromMap) return;
+  let toMap = track.subagentStepStatusesByParent.get(toKey);
+  if (!toMap) {
+    toMap = new Map(fromMap);
+    track.subagentStepStatusesByParent.set(toKey, toMap);
+  } else {
+    for (const [k, v] of fromMap) {
+      if (!toMap.has(k)) toMap.set(k, v);
+    }
+  }
+  track.subagentStepStatusesByParent.delete(fromKey);
+}
+
+function mergeStepIntoSubagentProgress(
+  track: SessionEventRuntimeTrack,
+  parentKey: string,
+  existingProgress: SubagentProgressSummary | undefined,
+  step: SubagentStepPreview,
+  eventTs: number,
+): SubagentProgressSummary {
+  let stepMap = track.subagentStepStatusesByParent.get(parentKey);
+  if (!stepMap) {
+    stepMap = new Map<string, "running" | "done" | "error">();
+    if (existingProgress) {
+      for (const s of existingProgress.recentSteps) {
+        stepMap.set(s.id, s.status);
+      }
+    }
+    track.subagentStepStatusesByParent.set(parentKey, stepMap);
+  }
+
+  let completedSteps = existingProgress?.completedSteps ?? 0;
+  let runningSteps = existingProgress?.runningSteps ?? 0;
+  let failedSteps = existingProgress?.failedSteps ?? 0;
+  let totalSteps = existingProgress?.totalSteps ?? 0;
+
+  const prevStatus = stepMap.get(step.id);
+  if (prevStatus !== undefined) {
+    if (prevStatus === "running") runningSteps = Math.max(0, runningSteps - 1);
+    else if (prevStatus === "done")
+      completedSteps = Math.max(0, completedSteps - 1);
+    else if (prevStatus === "error") failedSteps = Math.max(0, failedSteps - 1);
+  } else {
+    totalSteps += 1;
+  }
+
+  if (step.status === "running") runningSteps += 1;
+  else if (step.status === "done") completedSteps += 1;
+  else if (step.status === "error") failedSteps += 1;
+
+  stepMap.set(step.id, step.status);
+
+  const prevRecent = existingProgress?.recentSteps
+    ? existingProgress.recentSteps.map((s) => ({ ...s }))
+    : [];
+  const existingIdx = prevRecent.findIndex((s) => s.id === step.id);
+  let nextStep = step;
+  if (existingIdx >= 0) {
+    const prev = prevRecent[existingIdx]!;
+    nextStep = {
+      ...prev,
+      ...step,
+      name: step.name && step.name !== "tool" ? step.name : prev.name,
+      toolKind: step.toolKind !== "other" ? step.toolKind : prev.toolKind,
+      summary:
+        step.summary &&
+        (isGenericToolSummary(prev.summary, prev.name) ||
+          !isGenericToolSummary(step.summary, step.name))
+          ? step.summary
+          : prev.summary || step.summary,
+      ...(step.durationMs !== undefined
+        ? { durationMs: step.durationMs }
+        : prev.durationMs !== undefined
+          ? { durationMs: prev.durationMs }
+          : {}),
+    };
+    prevRecent[existingIdx] = nextStep;
+  } else {
+    prevRecent.push(nextStep);
+  }
+
+  const recentSteps =
+    prevRecent.length > MAX_SUBAGENT_RECENT_STEPS
+      ? prevRecent.slice(-MAX_SUBAGENT_RECENT_STEPS)
+      : prevRecent;
+
+  const latestSummary = nextStep.summary || nextStep.name;
+  let activeAction: string | undefined;
+  if (nextStep.status === "running") {
+    activeAction = latestSummary;
+  } else {
+    for (let i = recentSteps.length - 1; i >= 0; i -= 1) {
+      const candidate = recentSteps[i]!;
+      if (candidate.status === "running") {
+        activeAction = candidate.summary || candidate.name;
+        break;
+      }
+    }
+  }
+
+  return {
+    ...(activeAction ? { activeAction } : {}),
+    completedSteps,
+    runningSteps,
+    failedSteps,
+    totalSteps,
+    ...(latestSummary ? { latestSummary } : {}),
+    lastUpdatedMs: eventTs,
+    recentSteps,
+  };
+}
+
+function mergeNestedToolCall(
+  existingNested: readonly ToolCallItem[] | undefined,
+  incoming: ToolCallItem,
+): readonly ToolCallItem[] {
+  const list = existingNested ? existingNested.map((t) => ({ ...t })) : [];
+  const idx = list.findIndex((t) => t.id === incoming.id);
+  if (idx >= 0) {
+    const prev = list[idx]!;
+    const mergedKind =
+      incoming.toolKind && incoming.toolKind !== "other"
+        ? incoming.toolKind
+        : (prev.toolKind ?? incoming.toolKind);
+    const mergedOutputTail = incoming.outputTail ?? prev.outputTail;
+    const mergedViewPayload = incoming.viewPayload ?? prev.viewPayload;
+    const mergedStreaming =
+      incoming.status === "running"
+        ? incoming.streaming !== undefined
+          ? incoming.streaming
+          : prev.streaming
+        : undefined;
+    const nextItem: ToolCallItem = {
+      ...prev,
+      ...incoming,
+      name:
+        incoming.name && incoming.name !== "tool" ? incoming.name : prev.name,
+      ...(mergedKind ? { toolKind: mergedKind } : {}),
+      summary:
+        incoming.summary &&
+        (isGenericToolSummary(prev.summary, prev.name) ||
+          !isGenericToolSummary(incoming.summary, incoming.name))
+          ? incoming.summary
+          : prev.summary || incoming.summary,
+      ...(incoming.inputPreview !== undefined
+        ? { inputPreview: incoming.inputPreview }
+        : prev.inputPreview !== undefined
+          ? { inputPreview: prev.inputPreview }
+          : {}),
+      ...(incoming.outputPreview !== undefined
+        ? { outputPreview: incoming.outputPreview }
+        : prev.outputPreview !== undefined
+          ? { outputPreview: prev.outputPreview }
+          : {}),
+      ...(mergedOutputTail !== undefined ? { outputTail: mergedOutputTail } : {}),
+      ...(mergedViewPayload ? { viewPayload: mergedViewPayload } : {}),
+      ...(incoming.locations ?? prev.locations
+        ? { locations: incoming.locations ?? prev.locations }
+        : {}),
+      ...(incoming.diff ?? prev.diff
+        ? { diff: incoming.diff ?? prev.diff }
+        : {}),
+      ...(incoming.command ?? prev.command
+        ? { command: incoming.command ?? prev.command }
+        : {}),
+      ...(incoming.mcpServer ?? prev.mcpServer
+        ? { mcpServer: incoming.mcpServer ?? prev.mcpServer }
+        : {}),
+      ...(incoming.mcpTool ?? prev.mcpTool
+        ? { mcpTool: incoming.mcpTool ?? prev.mcpTool }
+        : {}),
+    };
+    if (mergedStreaming === true) nextItem.streaming = true;
+    else delete nextItem.streaming;
+    list[idx] = nextItem;
+  } else {
+    list.push(incoming);
+  }
+  return list.length > MAX_NESTED_TOOL_CALLS
+    ? list.slice(-MAX_NESTED_TOOL_CALLS)
+    : list;
+}
+
+function mergeProgressSummaries(
+  track: SessionEventRuntimeTrack,
+  targetKey: string,
+  primary: SubagentProgressSummary | undefined,
+  secondary: SubagentProgressSummary | undefined,
+): SubagentProgressSummary | undefined {
+  if (!primary) return secondary;
+  if (!secondary) return primary;
+  let merged = primary;
+  for (const step of secondary.recentSteps) {
+    merged = mergeStepIntoSubagentProgress(
+      track,
+      targetKey,
+      merged,
+      step,
+      secondary.lastUpdatedMs ?? primary.lastUpdatedMs ?? 0,
+    );
+  }
+  return merged;
 }
 
 function extractTrailingOptimisticUsers(
@@ -1100,6 +1533,27 @@ function restoreUnmatchedOptimisticUsers(
           restored = true;
         }
       }
+      const mergedParts = mergeOptimisticContentParts(
+        opt.contentParts,
+        matchedMsg.contentParts,
+      );
+      if (mergedParts && mergedParts.length > 0) {
+        const changedParts =
+          !matchedMsg.contentParts ||
+          mergedParts.length !== matchedMsg.contentParts.length ||
+          mergedParts.some((p, idx) => {
+            const existing = matchedMsg.contentParts?.[idx];
+            if (!existing || existing.type !== p.type) return true;
+            if (p.type === "image" && existing.type === "image") {
+              return p.previewUrl !== existing.previewUrl;
+            }
+            return false;
+          });
+        if (changedParts) {
+          matchedMsg.contentParts = mergedParts;
+          restored = true;
+        }
+      }
     } else {
       list.push({
         ...opt,
@@ -1115,6 +1569,7 @@ interface BatchApplyContext {
   readonly state: DesktopSnapshot;
   readonly nodeId: string;
   readonly sessionId: string;
+  readonly driverSessionId?: string;
   readonly session: SessionItem | undefined;
   readonly track: SessionEventRuntimeTrack;
   readonly nowMs: number;
@@ -1168,7 +1623,12 @@ function applyUserMessageEvent(
     event.attachments,
     stableId,
   );
-  if (!event.text && mediaAttachments.length === 0) return false;
+  const contentParts =
+    event.contentParts && event.contentParts.length > 0
+      ? event.contentParts.map((part) => ({ ...part }))
+      : undefined;
+  if (!event.text && mediaAttachments.length === 0 && !contentParts?.length)
+    return false;
   const eventTs = event.timestampMs > 0 ? event.timestampMs : undefined;
   const ts = eventTs ?? nowMs;
 
@@ -1216,6 +1676,7 @@ function applyUserMessageEvent(
       role: "user",
       content: event.text,
       ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
+      ...(contentParts ? { contentParts } : {}),
       timestamp: formatClockTime(ts),
       createdAt: ts,
       ...(event.mode !== undefined ? { mode: event.mode } : {}),
@@ -1244,6 +1705,7 @@ function applyUserMessageEvent(
       optimisticMatchesAuthoritative(candidate, {
         content: event.text,
         ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
+        ...(contentParts ? { contentParts } : {}),
       })
     ) {
       settleStreamingAssistants(list.slice(0, i), eventTs, track);
@@ -1261,6 +1723,13 @@ function applyUserMessageEvent(
       );
       if (mergedMedia && mergedMedia.length > 0) {
         candidate.mediaAttachments = mergedMedia;
+      }
+      const mergedParts = mergeOptimisticContentParts(
+        candidate.contentParts,
+        contentParts,
+      );
+      if (mergedParts && mergedParts.length > 0) {
+        candidate.contentParts = mergedParts;
       }
       const pendingCursor =
         (event.id ? track.pendingCursorByMessageId.get(event.id) : undefined) ??
@@ -1294,6 +1763,7 @@ function applyUserMessageEvent(
     role: "user",
     content: event.text,
     ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
+    ...(contentParts ? { contentParts } : {}),
     timestamp: formatClockTime(ts),
     createdAt: ts,
     ...(event.mode !== undefined ? { mode: event.mode } : {}),
@@ -1602,37 +2072,380 @@ function applyToolCallEvent(
     ctx;
   const list = getOrCreateMessageList(state, sessionId);
   const found = findMessageWithToolCall(list, event.callId);
+
+  const normalizedOriginChildId = event.originChildSessionId
+    ? toChildSessionId(
+        event.originChildSessionId,
+        sessionId,
+        session?.provider,
+        event.protocol,
+      )
+    : undefined;
+  const explicitOriginChildId =
+    normalizedOriginChildId && normalizedOriginChildId !== sessionId
+      ? normalizedOriginChildId
+      : undefined;
+
+  const normalizedDelegatedChildId = event.delegatedChildSessionId
+    ? toChildSessionId(
+        event.delegatedChildSessionId,
+        sessionId,
+        session?.provider,
+        event.protocol,
+      )
+    : undefined;
+  const normalizedLegacyChildId = event.childSessionId
+    ? toChildSessionId(
+        event.childSessionId,
+        sessionId,
+        session?.provider,
+        event.protocol,
+      )
+    : undefined;
+
+  const isUpdatingExistingDelegation = Boolean(
+    found?.existingTool &&
+      !explicitOriginChildId &&
+      (found.existingTool.toolKind === "subagent" ||
+        Boolean(found.existingTool.delegatedChildSessionId) ||
+        Boolean(
+          found.existingTool.subagentSessionId &&
+            !found.existingTool.originChildSessionId,
+        )),
+  );
+
+  const fallbackOriginChildId =
+    !event.originChildSessionId &&
+    !event.delegatedChildSessionId &&
+    !event.isSubagent &&
+    !isUpdatingExistingDelegation
+      ? extractFallbackOriginChildIdFromCallId(
+          event.callId,
+          sessionId,
+          ctx.driverSessionId,
+          session?.provider,
+          event.protocol,
+        )
+      : undefined;
+
+  const effectiveOriginChildId: string | undefined =
+    explicitOriginChildId ??
+    (!normalizedDelegatedChildId &&
+    !event.isSubagent &&
+    !isUpdatingExistingDelegation &&
+    normalizedLegacyChildId &&
+    normalizedLegacyChildId !== sessionId
+      ? normalizedLegacyChildId
+      : undefined) ??
+    fallbackOriginChildId;
+
+  const effectiveParentToolCallId =
+    str(event.parentToolCallId) ?? track.nestedParentByCallId.get(event.callId);
+
+  const eventTs = event.timestampMs > 0 ? event.timestampMs : nowMs;
+
+  // Check whether this tool call belongs inside a parent delegation / nested parent tool call
+  // rather than being appended as a flat row in parent `{ kind: "tools" }`.
+  const parentMatch =
+    !found && (effectiveOriginChildId || effectiveParentToolCallId)
+      ? findParentDelegationToolCall(list, {
+          ...(effectiveOriginChildId
+            ? { originChildId: effectiveOriginChildId }
+            : {}),
+          ...(effectiveParentToolCallId
+            ? { parentToolCallId: effectiveParentToolCallId }
+            : {}),
+        })
+      : null;
+
+  const shouldRouteIntoParent = Boolean(
+    !found && (effectiveOriginChildId || parentMatch),
+  );
+
+  if (shouldRouteIntoParent) {
+    const incomingName = str(event.name);
+    const incomingSummary = str(event.summary);
+    const childName = incomingName ?? incomingSummary ?? "tool";
+    const childSummary = incomingSummary ?? childName;
+
+    let childDurationMs = event.durationMs;
+    if (event.status === "running") {
+      if (!track.toolStartedAt.has(event.callId)) {
+        track.toolStartedAt.set(event.callId, eventTs);
+      }
+    } else if (childDurationMs === undefined) {
+      const started = track.toolStartedAt.get(event.callId);
+      if (started !== undefined) {
+        childDurationMs = Math.max(0, eventTs - started);
+        track.toolStartedAt.delete(event.callId);
+      }
+    } else {
+      track.toolStartedAt.delete(event.callId);
+    }
+
+    const childInputPreview =
+      event.inputPreview ?? formatToolPreview(event.rawInput);
+    const childOutputPreview =
+      event.outputPreview ?? formatToolPreview(event.rawOutput);
+    const childOutputTail =
+      typeof event.outputTail === "string" && event.outputTail.length > 0
+        ? event.outputTail
+        : undefined;
+
+    const childEnriched = enrichToolCallFields({
+      name: childName,
+      toolKind: str(event.toolKind),
+      status: event.status,
+      summary: childSummary,
+      isSubagent: false,
+      ...(effectiveOriginChildId
+        ? { originChildSessionId: effectiveOriginChildId }
+        : {}),
+      ...(effectiveParentToolCallId
+        ? { parentToolCallId: effectiveParentToolCallId }
+        : {}),
+      rawInput: event.rawInput,
+      rawOutput: event.rawOutput,
+      inputPreview: childInputPreview,
+      outputPreview: childOutputPreview,
+      ...(childOutputTail !== undefined ? { outputTail: childOutputTail } : {}),
+      ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
+      locations: event.locations,
+      diff: event.diff,
+      viewPayload: event.viewPayload,
+      command: event.command,
+      mcpServer: event.mcpServer,
+      mcpTool: event.mcpTool,
+    });
+
+    let parentLocated = parentMatch?.located ?? null;
+    let parentMsg: MessageItem;
+    let parentTool: ToolCallItem;
+
+    if (parentLocated) {
+      parentMsg = parentLocated.message;
+      parentTool = parentLocated.existingTool;
+    } else {
+      const originId = effectiveOriginChildId!;
+      const syntheticId = `${SYNTHETIC_SUBAGENT_PREFIX}${originId}`;
+      parentMsg = ensureStreamingAssistantMessage(state, sessionId, track, {
+        seq: event.seq,
+        timestampMs: event.timestampMs,
+        nowMs,
+      });
+      parentTool = {
+        id: syntheticId,
+        name: "subagent",
+        toolKind: "subagent",
+        delegatedChildSessionId: originId,
+        subagentSessionId: originId,
+        status: "running",
+        durationMs: 0,
+        summary: SYNTHETIC_SUBAGENT_SUMMARY,
+      };
+    }
+
+    const prevParentKey = progressKeyForParent(parentTool);
+    const boundDelegatedChildId =
+      parentTool.delegatedChildSessionId ??
+      (parentMatch?.matchedBy === "parentToolCallId"
+        ? effectiveOriginChildId
+        : undefined);
+    const nextParentKey = boundDelegatedChildId
+      ? `child:${boundDelegatedChildId}`
+      : prevParentKey;
+    migrateProgressStepMap(track, prevParentKey, nextParentKey);
+
+    const prevChildStatus =
+      track.subagentStepStatusesByParent.get(nextParentKey)?.get(event.callId) ??
+      parentTool.subagentProgress?.recentSteps.find((s) => s.id === event.callId)
+        ?.status;
+    const prevNestedTool = parentTool.nestedToolCalls?.find(
+      (t) => t.id === event.callId,
+    );
+
+    const stepPreview: SubagentStepPreview = {
+      id: event.callId,
+      name: childName,
+      toolKind: childEnriched.toolKind,
+      summary: childSummary,
+      status: event.status,
+      ...(childDurationMs !== undefined ? { durationMs: childDurationMs } : {}),
+    };
+    const nextProgress = mergeStepIntoSubagentProgress(
+      track,
+      nextParentKey,
+      parentTool.subagentProgress,
+      stepPreview,
+      eventTs,
+    );
+    const mergedStep = nextProgress.recentSteps.find(
+      (s) => s.id === event.callId,
+    );
+
+    const useNestedToolCalls = Boolean(
+      effectiveParentToolCallId &&
+        (parentMatch?.matchedBy === "parentToolCallId" ||
+          parentTool.id === effectiveParentToolCallId),
+    );
+    let nextNested = parentTool.nestedToolCalls;
+    if (useNestedToolCalls) {
+      track.nestedParentByCallId.set(event.callId, parentTool.id);
+      const childToolItem: ToolCallItem = {
+        id: event.callId,
+        name: childName,
+        summary: childSummary,
+        status: event.status,
+        durationMs: childDurationMs ?? 0,
+        ...(childInputPreview !== undefined
+          ? { inputPreview: childInputPreview }
+          : {}),
+        ...(childOutputPreview !== undefined
+          ? { outputPreview: childOutputPreview }
+          : {}),
+        ...(childOutputTail !== undefined
+          ? { outputTail: childOutputTail }
+          : prevNestedTool?.outputTail !== undefined
+            ? { outputTail: prevNestedTool.outputTail }
+            : {}),
+        ...(event.status === "running" && event.streaming === true
+          ? { streaming: true }
+          : {}),
+        ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
+        toolKind: childEnriched.toolKind,
+        ...(childEnriched.locations
+          ? { locations: childEnriched.locations }
+          : {}),
+        ...(childEnriched.diff ? { diff: childEnriched.diff } : {}),
+        ...(childEnriched.viewPayload
+          ? { viewPayload: childEnriched.viewPayload }
+          : {}),
+        ...(childEnriched.command ? { command: childEnriched.command } : {}),
+        ...(childEnriched.mcpServer
+          ? { mcpServer: childEnriched.mcpServer }
+          : {}),
+        ...(childEnriched.mcpTool ? { mcpTool: childEnriched.mcpTool } : {}),
+        ...(childEnriched.parentToolCallId
+          ? { parentToolCallId: childEnriched.parentToolCallId }
+          : {}),
+        ...(childEnriched.originChildSessionId
+          ? { originChildSessionId: childEnriched.originChildSessionId }
+          : {}),
+      };
+      nextNested = mergeNestedToolCall(parentTool.nestedToolCalls, childToolItem);
+    }
+
+    const updatedParent: ToolCallItem = {
+      ...parentTool,
+      ...(boundDelegatedChildId
+        ? {
+            delegatedChildSessionId: boundDelegatedChildId,
+            subagentSessionId: boundDelegatedChildId,
+          }
+        : {}),
+      subagentProgress: nextProgress,
+      ...(nextNested ? { nestedToolCalls: nextNested } : {}),
+    };
+
+    writeToolToMessage(
+      parentMsg,
+      updatedParent,
+      track,
+      parentLocated
+        ? {
+            blockIdx: parentLocated.blockIdx,
+            toolIdx: parentLocated.toolIdx,
+          }
+        : undefined,
+    );
+
+    const newlyCompleted = event.status === "done" && prevChildStatus !== "done";
+    const resolvedChildKind =
+      mergedStep?.toolKind ?? prevNestedTool?.toolKind ?? childEnriched.toolKind;
+    const resolvedChildName =
+      mergedStep?.name ?? prevNestedTool?.name ?? childName;
+    if (
+      !isHistoricalReplay &&
+      newlyCompleted &&
+      (FILE_MODIFYING_KINDS.has(resolvedChildKind) ||
+        FILE_MODIFYING_TOOL_NAME_RE.test(resolvedChildName))
+    ) {
+      bumpDiffRevision(state, session?.hostId || nodeId, session?.cwd);
+    }
+
+    if (
+      event.status === "running" &&
+      session &&
+      !session.archived &&
+      !ctx.opts?.suppressRunningState
+    ) {
+      session.status = "running";
+    }
+    return true;
+  }
+
+  const effectiveDelegatedChildId =
+    normalizedDelegatedChildId ??
+    (event.isSubagent || isUpdatingExistingDelegation
+      ? normalizedLegacyChildId
+      : undefined) ??
+    found?.existingTool?.delegatedChildSessionId;
+
+  const isGenuineDelegation = Boolean(
+    effectiveDelegatedChildId || event.isSubagent === true,
+  );
+
+  // If a synthetic `subagent:<childId>` placeholder was created earlier before the
+  // real delegation call arrived (or bound its childSessionId), upgrade/merge in-place
+  // so there are never duplicate delegation cards for the same child.
+  const syntheticId = effectiveDelegatedChildId
+    ? `${SYNTHETIC_SUBAGENT_PREFIX}${effectiveDelegatedChildId}`
+    : undefined;
+  const syntheticLocated =
+    isGenuineDelegation && syntheticId && syntheticId !== event.callId
+      ? findMessageWithToolCall(list, syntheticId)
+      : null;
+
+  const upgradingSyntheticInPlace = Boolean(!found && syntheticLocated);
+  const primaryLocated = found ?? syntheticLocated;
   const target =
-    found?.message ??
+    primaryLocated?.message ??
     ensureStreamingAssistantMessage(state, sessionId, track, {
       seq: event.seq,
       timestampMs: event.timestampMs,
       nowMs,
     });
-  const existing = found?.existingTool;
+  const existing = primaryLocated?.existingTool;
 
   const incomingName = str(event.name);
   const incomingSummary = str(event.summary);
-  const name = existing
-    ? incomingName && incomingName !== "tool"
-      ? incomingName
-      : existing.name && existing.name !== "tool"
-        ? existing.name
-        : (incomingSummary ?? existing.name ?? "tool")
-    : (incomingName ?? incomingSummary ?? "tool");
+  const name = upgradingSyntheticInPlace
+    ? (incomingName && incomingName !== "tool"
+        ? incomingName
+        : incomingSummary ?? existing?.name ?? "subagent")
+    : existing
+      ? incomingName && incomingName !== "tool"
+        ? incomingName
+        : existing.name && existing.name !== "tool"
+          ? existing.name
+          : (incomingSummary ?? existing.name ?? "tool")
+      : (incomingName ?? incomingSummary ?? "tool");
 
   const subagentSummary = formatSubagentToolSummary(
     name,
     event.rawInput,
-    event.isSubagent === true,
+    isGenuineDelegation,
   );
   let summary: string;
   if (subagentSummary) {
     summary = subagentSummary;
+  } else if (upgradingSyntheticInPlace) {
+    summary = incomingSummary ?? name;
   } else if (existing) {
     if (
       incomingSummary &&
-      (isGenericToolSummary(existing.summary, existing.name) ||
+      (existing.summary === SYNTHETIC_SUBAGENT_SUMMARY ||
+        isGenericToolSummary(existing.summary, existing.name) ||
         !isGenericToolSummary(incomingSummary, name))
     ) {
       summary = incomingSummary;
@@ -1643,7 +2456,6 @@ function applyToolCallEvent(
     summary = incomingSummary ?? name;
   }
 
-  const eventTs = event.timestampMs > 0 ? event.timestampMs : nowMs;
   let durationMs = event.durationMs ?? existing?.durationMs ?? 0;
   if (event.status === "running") {
     if (!track.toolStartedAt.has(event.callId)) {
@@ -1667,70 +2479,142 @@ function applyToolCallEvent(
     event.outputPreview ??
     formatToolPreview(event.rawOutput) ??
     existing?.outputPreview;
+  const outputTail =
+    typeof event.outputTail === "string" && event.outputTail.length > 0
+      ? event.outputTail
+      : existing?.outputTail;
+  const effectiveExitCode =
+    event.exitCode !== undefined ? event.exitCode : existing?.exitCode;
 
-  const normalizedChildId = event.childSessionId
-    ? toChildSessionId(
-        event.childSessionId,
-        sessionId,
-        session?.provider,
-        event.protocol,
-      )
-    : undefined;
-  const subagentSessionId = normalizedChildId ?? existing?.subagentSessionId;
-  const originChildSessionId =
-    !event.isSubagent && normalizedChildId
-      ? normalizedChildId
-      : existing?.originChildSessionId;
+  const enriched = enrichToolCallFields({
+    name,
+    toolKind: str(event.toolKind),
+    status: event.status,
+    summary,
+    isSubagent: isGenuineDelegation ? true : event.isSubagent,
+    ...(effectiveDelegatedChildId
+      ? { delegatedChildSessionId: effectiveDelegatedChildId }
+      : {}),
+    ...(effectiveParentToolCallId
+      ? { parentToolCallId: effectiveParentToolCallId }
+      : {}),
+    rawInput: event.rawInput,
+    rawOutput: event.rawOutput,
+    inputPreview,
+    outputPreview,
+    ...(outputTail !== undefined ? { outputTail } : {}),
+    ...(effectiveExitCode !== undefined ? { exitCode: effectiveExitCode } : {}),
+    locations: event.locations,
+    diff: event.diff,
+    viewPayload: event.viewPayload,
+    command: event.command,
+    mcpServer: event.mcpServer,
+    mcpTool: event.mcpTool,
+    existing,
+  });
+
+  const delegatedChildSessionId =
+    enriched.delegatedChildSessionId ?? effectiveDelegatedChildId;
+  const subagentSessionId =
+    delegatedChildSessionId ?? existing?.subagentSessionId;
+
+  const nextProgressKey = delegatedChildSessionId
+    ? `child:${delegatedChildSessionId}`
+    : `call:${event.callId}`;
+  if (existing) {
+    migrateProgressStepMap(track, progressKeyForParent(existing), nextProgressKey);
+  }
+  if (syntheticLocated && found) {
+    migrateProgressStepMap(
+      track,
+      progressKeyForParent(syntheticLocated.existingTool),
+      nextProgressKey,
+    );
+  }
+
+  const absorbedProgress =
+    found && syntheticLocated
+      ? mergeProgressSummaries(
+          track,
+          nextProgressKey,
+          existing?.subagentProgress,
+          syntheticLocated.existingTool.subagentProgress,
+        )
+      : existing?.subagentProgress;
+
+  let absorbedNested = existing?.nestedToolCalls;
+  if (found && syntheticLocated?.existingTool.nestedToolCalls) {
+    for (const nestedItem of syntheticLocated.existingTool.nestedToolCalls) {
+      absorbedNested = mergeNestedToolCall(absorbedNested, nestedItem);
+    }
+  }
+
+  const isToolStreaming =
+    event.status === "running"
+      ? event.streaming !== undefined
+        ? event.streaming === true
+        : existing?.streaming === true
+      : false;
+  const baseExisting: Partial<ToolCallItem> = existing ? { ...existing } : {};
+  delete baseExisting.streaming;
 
   const nextTool: ToolCallItem = {
-    ...(existing ?? {}),
+    ...baseExisting,
     id: event.callId,
     name,
     summary,
     status: event.status,
     durationMs,
+    toolKind: enriched.toolKind,
     ...(inputPreview !== undefined ? { inputPreview } : {}),
     ...(outputPreview !== undefined ? { outputPreview } : {}),
-    ...(event.exitCode !== undefined
-      ? { exitCode: event.exitCode }
-      : existing?.exitCode !== undefined
-        ? { exitCode: existing.exitCode }
-        : {}),
+    ...(outputTail !== undefined ? { outputTail } : {}),
+    ...(isToolStreaming ? { streaming: true } : {}),
+    ...(effectiveExitCode !== undefined ? { exitCode: effectiveExitCode } : {}),
+    ...(enriched.locations ? { locations: enriched.locations } : {}),
+    ...(enriched.diff ? { diff: enriched.diff } : {}),
+    ...(enriched.viewPayload ? { viewPayload: enriched.viewPayload } : {}),
+    ...(enriched.command ? { command: enriched.command } : {}),
+    ...(enriched.mcpServer ? { mcpServer: enriched.mcpServer } : {}),
+    ...(enriched.mcpTool ? { mcpTool: enriched.mcpTool } : {}),
+    ...(enriched.parentToolCallId
+      ? { parentToolCallId: enriched.parentToolCallId }
+      : {}),
+    ...(delegatedChildSessionId !== undefined
+      ? { delegatedChildSessionId }
+      : {}),
     ...(subagentSessionId !== undefined ? { subagentSessionId } : {}),
-    ...(originChildSessionId !== undefined ? { originChildSessionId } : {}),
+    ...(absorbedProgress ? { subagentProgress: absorbedProgress } : {}),
+    ...(absorbedNested ? { nestedToolCalls: absorbedNested } : {}),
   };
 
-  const blocks: AssistantBlock[] = target.blocks ? [...target.blocks] : [];
-  if (found && found.blockIdx >= 0 && found.toolIdx >= 0) {
-    const block = blocks[found.blockIdx];
-    if (block?.kind === "tools") {
-      const nextTools = [...block.tools];
-      nextTools[found.toolIdx] = nextTool;
-      blocks[found.blockIdx] = { kind: "tools", tools: nextTools };
-    }
-  } else {
-    const tail = blocks[blocks.length - 1];
-    if (tail?.kind === "tools") {
-      blocks[blocks.length - 1] = {
-        kind: "tools",
-        tools: [...tail.tools, nextTool],
-      };
-    } else {
-      blocks.push({ kind: "tools", tools: [nextTool] });
-      track.lastTextBlockMessageId = undefined;
-      track.lastReasoningBlockMessageId = undefined;
-    }
+  writeToolToMessage(
+    target,
+    nextTool,
+    track,
+    primaryLocated
+      ? {
+          blockIdx: primaryLocated.blockIdx,
+          toolIdx: primaryLocated.toolIdx,
+          ...(upgradingSyntheticInPlace && syntheticId
+            ? { previousId: syntheticId }
+            : {}),
+        }
+      : undefined,
+  );
+
+  // Scenario 2b: real delegation existed earlier without childId, then a synthetic
+  // placeholder was created, and now the real delegation bound childId — remove synthetic duplicate.
+  if (found && syntheticLocated && syntheticId) {
+    removeToolFromMessage(syntheticLocated.message, syntheticId);
   }
-  target.blocks = blocks;
-  syncToolArrays(target, nextTool);
 
   const newlyCompleted =
     event.status === "done" && existing?.status !== "done";
-  const toolKind = str(event.toolKind)?.toLowerCase();
   if (
     !isHistoricalReplay &&
     newlyCompleted &&
-    ((toolKind && FILE_MODIFYING_KINDS.has(toolKind)) ||
+    (FILE_MODIFYING_KINDS.has(enriched.toolKind) ||
       FILE_MODIFYING_TOOL_NAME_RE.test(nextTool.name))
   ) {
     bumpDiffRevision(state, session?.hostId || nodeId, session?.cwd);
@@ -1813,14 +2697,19 @@ function applyCommandReceiptEvent(
   const list = getOrCreateMessageList(state, sessionId);
   const host = state.hosts.find((h) => h.id === nodeId);
   const ts = event.timestampMs > 0 ? event.timestampMs : nowMs;
-  const commandLine = event.args
-    ? `/${event.name} ${event.args}`
-    : `/${event.name}`;
+  const commandName = event.name.trim().replace(/^\/+/, "");
+  const rawArgs = (event.commandArgs ?? event.args)?.trim();
+  const commandArgs = rawArgs ? rawArgs : undefined;
+  const commandCategory =
+    event.commandCategory ?? classifySlashCommandCategory(commandName);
+  const commandLine = commandArgs
+    ? `/${commandName} ${commandArgs}`
+    : `/${commandName}`;
   const detail =
     event.text?.trim() ||
     (event.status === "running"
-      ? `正在执行 /${event.name}...`
-      : `已执行 /${event.name}`);
+      ? `正在执行 /${commandName}...`
+      : `已执行 /${commandName}`);
   const id = event.commandId
     ? `cmd-${event.commandId}`
     : `cmd-${sessionId}-${event.seq}`;
@@ -1836,12 +2725,14 @@ function applyCommandReceiptEvent(
       kind: "command",
       decision: event.status,
       status: event.status === "error" ? "error" : "success",
-      title: `/${event.name}`,
+      title: `/${commandName}`,
       detail,
       hostLabel: session?.hostName ?? host?.name ?? "",
       ...(session?.cwd ? { cwd: session.cwd } : {}),
       ...(event.commandId ? { commandId: event.commandId } : {}),
-      commandName: event.name,
+      commandName,
+      ...(commandArgs ? { commandArgs } : {}),
+      commandCategory,
       commandLine,
     },
   };
@@ -2143,6 +3034,14 @@ function applyTurnCompleteEvent(
         hadStreaming),
   );
   const settledStatus: ToolCallItem["status"] = event.error ? "error" : "done";
+  const settleToolOnTurnComplete = (t: ToolCallItem): ToolCallItem => {
+    if (t.status !== "running" && t.streaming !== true) return t;
+    const { streaming: _drop, ...rest } = t;
+    return {
+      ...rest,
+      status: t.status === "running" ? settledStatus : t.status,
+    };
+  };
   for (const msg of list) {
     if (msg.streaming) {
       msg.streaming = false;
@@ -2152,27 +3051,21 @@ function applyTurnCompleteEvent(
       for (let bi = 0; bi < msg.blocks.length; bi += 1) {
         const block = msg.blocks[bi];
         if (block?.kind !== "tools") continue;
-        if (block.tools.some((t) => t.status === "running")) {
+        if (block.tools.some((t) => t.status === "running" || t.streaming === true)) {
           msg.blocks[bi] = {
             kind: "tools",
-            tools: block.tools.map((t) =>
-              t.status === "running" ? { ...t, status: settledStatus } : t,
-            ),
+            tools: block.tools.map(settleToolOnTurnComplete),
           };
           changed = true;
         }
       }
     }
-    if (msg.toolCalls?.some((t) => t.status === "running")) {
-      msg.toolCalls = msg.toolCalls.map((t) =>
-        t.status === "running" ? { ...t, status: settledStatus } : t,
-      );
+    if (msg.toolCalls?.some((t) => t.status === "running" || t.streaming === true)) {
+      msg.toolCalls = msg.toolCalls.map(settleToolOnTurnComplete);
       changed = true;
     }
-    if (msg.tools?.some((t) => t.status === "running")) {
-      msg.tools = msg.tools.map((t) =>
-        t.status === "running" ? { ...t, status: settledStatus } : t,
-      );
+    if (msg.tools?.some((t) => t.status === "running" || t.streaming === true)) {
+      msg.tools = msg.tools.map(settleToolOnTurnComplete);
       changed = true;
     }
   }
@@ -3264,6 +4157,8 @@ export function applyMetisSessionEventsToDesktopState(
     track.lastReasoningBlockMessageId = undefined;
     track.toolStartedAt.clear();
     track.pendingCursorByMessageId.clear();
+    track.subagentStepStatusesByParent.clear();
+    track.nestedParentByCallId.clear();
     state.messagesBySession[sessionId] = [];
     if (session && session.activeCompaction != null) {
       session.activeCompaction = null;
@@ -3282,10 +4177,19 @@ export function applyMetisSessionEventsToDesktopState(
     changed = true;
   }
 
+  const rawRespRec = isRec(response) ? response : undefined;
+  const rawRespSessionRec = isRec(response.session)
+    ? (response.session as unknown as Rec)
+    : undefined;
+  const driverSessionId =
+    (rawRespSessionRec ? str(rawRespSessionRec.driverSessionId) : undefined) ??
+    (rawRespRec ? str(rawRespRec.driverSessionId) : undefined);
+
   const ctx: BatchApplyContext = {
     state,
     nodeId,
     sessionId,
+    ...(driverSessionId ? { driverSessionId } : {}),
     session,
     track,
     nowMs,

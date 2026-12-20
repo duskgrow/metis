@@ -228,7 +228,49 @@ interface InspectorPaneProps {
 }
 
 const MIN_WIDTH = 320;
-const MAX_WIDTH = 680;
+const DEFAULT_WIDTH = 440;
+const INSPECTOR_WIDTH_STORAGE_KEY = "metis:inspector:width";
+const KEYBOARD_RESIZE_STEP = 24;
+
+export function computeInspectorMaxWidth(windowWidth?: number): number {
+  const viewport =
+    typeof windowWidth === "number" && Number.isFinite(windowWidth)
+      ? windowWidth
+      : typeof window !== "undefined" && Number.isFinite(window.innerWidth)
+        ? window.innerWidth
+        : 1280;
+  return Math.max(680, Math.min(1120, Math.round(viewport - 400)));
+}
+
+function clampInspectorWidth(width: number, windowWidth?: number): number {
+  const maxWidth = computeInspectorMaxWidth(windowWidth);
+  return Math.min(maxWidth, Math.max(MIN_WIDTH, Math.round(width)));
+}
+
+function loadInspectorWidth(): number {
+  if (typeof window === "undefined") return DEFAULT_WIDTH;
+  try {
+    const raw = window.localStorage.getItem(INSPECTOR_WIDTH_STORAGE_KEY);
+    if (!raw) return DEFAULT_WIDTH;
+    const parsed = Number.parseFloat(raw);
+    if (!Number.isFinite(parsed)) return DEFAULT_WIDTH;
+    return clampInspectorWidth(parsed);
+  } catch {
+    return DEFAULT_WIDTH;
+  }
+}
+
+function saveInspectorWidth(width: number): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      INSPECTOR_WIDTH_STORAGE_KEY,
+      String(Math.round(width)),
+    );
+  } catch {
+    // Ignore storage write failures in restricted environments
+  }
+}
 
 export function InspectorPane({
   visible = true,
@@ -332,13 +374,22 @@ export function InspectorPane({
   );
   const showArtifactsTab = visibleTabs.includes("artifacts");
 
-  const [width, setWidth] = useState(440);
+  const [width, setWidth] = useState<number>(() => loadInspectorWidth());
+  const [maxWidth, setMaxWidth] = useState<number>(() =>
+    computeInspectorMaxWidth(),
+  );
   const [dragging, setDragging] = useState(false);
+  const [drawerToggleTick, setDrawerToggleTick] = useState<{
+    tab: InspectorTab;
+    nonce: number;
+  }>({ tab: activeTab, nonce: 0 });
   const [diffMounted, setDiffMounted] = useState(activeTab === "diff");
   const [filesMounted, setFilesMounted] = useState(activeTab === "files");
   const [artifactsMounted, setArtifactsMounted] = useState(
     activeTab === "artifacts",
   );
+  const widthRef = useRef(width);
+  widthRef.current = width;
   const dragStartRef = useRef<{ x: number; width: number } | null>(null);
   const diffTabRef = useRef<HTMLButtonElement | null>(null);
   const filesTabRef = useRef<HTMLButtonElement | null>(null);
@@ -363,13 +414,13 @@ export function InspectorPane({
   const handleTabListKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (e.key === "ArrowLeft" || e.key === "[") {
+    if (e.key === "ArrowLeft") {
       e.preventDefault();
       e.stopPropagation();
       selectAndFocusTab(stepInspectorTab(activeTab, "prev", visibleTabs));
       return;
     }
-    if (e.key === "ArrowRight" || e.key === "]") {
+    if (e.key === "ArrowRight") {
       e.preventDefault();
       e.stopPropagation();
       selectAndFocusTab(stepInspectorTab(activeTab, "next", visibleTabs));
@@ -405,16 +456,13 @@ export function InspectorPane({
       onChangeTab(stepInspectorTab(activeTab, "next", visibleTabs));
       return;
     }
-    if (!e.altKey && !e.shiftKey && (e.key === "[" || e.key === "]")) {
+    if (!e.altKey && !e.shiftKey && e.key === "[") {
       e.preventDefault();
       e.stopPropagation();
-      onChangeTab(
-        stepInspectorTab(
-          activeTab,
-          e.key === "[" ? "prev" : "next",
-          visibleTabs,
-        ),
-      );
+      setDrawerToggleTick((prev) => ({
+        tab: activeTab,
+        nonce: prev.nonce + 1,
+      }));
     }
   };
 
@@ -442,6 +490,17 @@ export function InspectorPane({
   ]);
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => {
+      setMaxWidth(computeInspectorMaxWidth());
+    };
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!visible) {
       setDragging(false);
       dragStartRef.current = null;
@@ -452,15 +511,14 @@ export function InspectorPane({
     if (!dragging || !visible) return;
     const onMove = (e: MouseEvent) => {
       const start = dragStartRef.current;
-      if (start)
-        setWidth(
-          Math.min(
-            MAX_WIDTH,
-            Math.max(MIN_WIDTH, start.width + (start.x - e.clientX)),
-          ),
-        );
+      if (start) {
+        const next = clampInspectorWidth(start.width + (start.x - e.clientX));
+        widthRef.current = next;
+        setWidth(next);
+      }
     };
     const onUp = () => {
+      saveInspectorWidth(widthRef.current);
       setDragging(false);
       dragStartRef.current = null;
     };
@@ -468,28 +526,52 @@ export function InspectorPane({
     document.body.style.userSelect = "none";
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onUp);
     return () => {
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
     };
   }, [dragging, visible]);
+
+  const effectiveWidth = Math.min(maxWidth, Math.max(MIN_WIDTH, width));
 
   const startResize = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (!visible) return;
     e.preventDefault();
-    dragStartRef.current = { x: e.clientX, width };
+    dragStartRef.current = { x: e.clientX, width: effectiveWidth };
     setDragging(true);
   };
 
+  const handleResizerDoubleClick = () => {
+    const next = clampInspectorWidth(DEFAULT_WIDTH);
+    widthRef.current = next;
+    setWidth(next);
+    saveInspectorWidth(next);
+  };
+
+  const handleResizerKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    let delta = 0;
+    if (e.key === "ArrowLeft") delta = KEYBOARD_RESIZE_STEP;
+    else if (e.key === "ArrowRight") delta = -KEYBOARD_RESIZE_STEP;
+    if (delta === 0) return;
+    e.preventDefault();
+    const next = clampInspectorWidth(effectiveWidth + delta);
+    widthRef.current = next;
+    setWidth(next);
+    saveInspectorWidth(next);
+  };
+
   const effectiveFullWidth = fullWidth && visible;
-  const isWide = fullWidth || width >= 540;
+  const isWide = effectiveFullWidth || effectiveWidth >= 540;
   const asideStyle = !visible
     ? { display: "none" }
     : effectiveFullWidth
       ? undefined
-      : { width };
+      : { width: effectiveWidth };
 
   return (
     <>
@@ -497,9 +579,16 @@ export function InspectorPane({
         <div
           className={`inspector-resizer ${dragging ? "dragging" : ""}`}
           role="separator"
+          tabIndex={0}
           aria-orientation="vertical"
           aria-label="调整右侧审阅面板宽度"
+          aria-valuemin={MIN_WIDTH}
+          aria-valuemax={maxWidth}
+          aria-valuenow={effectiveWidth}
+          title="拖拽调整面板宽度，双击恢复默认"
           onMouseDown={startResize}
+          onDoubleClick={handleResizerDoubleClick}
+          onKeyDown={handleResizerKeyDown}
         />
       )}
 
@@ -511,7 +600,7 @@ export function InspectorPane({
         data-focus-region="inspector"
         tabIndex={-1}
         onKeyDown={handleAsideKeyDown}
-        aria-label="右侧 Diff 与文件审阅面板"
+        aria-label="右侧审阅面板"
       >
         <header className="inspector-header">
           <div className="inspector-header-left">
@@ -529,9 +618,11 @@ export function InspectorPane({
                 aria-selected={activeTab === "diff"}
                 className={`inspector-tab ${activeTab === "diff" ? "active" : ""}`}
                 onClick={() => onChangeTab("diff")}
+                title="变更 (Diff)"
+                data-testid="inspector-tab-diff"
               >
                 <FileDiff size={13} />
-                <span>Diff</span>
+                <span>变更</span>
                 {inlineComments.length > 0 && (
                   <span className="inspector-badge tnum">
                     {inlineComments.length}
@@ -546,9 +637,11 @@ export function InspectorPane({
                 aria-selected={activeTab === "files"}
                 className={`inspector-tab ${activeTab === "files" ? "active" : ""}`}
                 onClick={() => onChangeTab("files")}
+                title="文件 (Files)"
+                data-testid="inspector-tab-files"
               >
                 <FolderTree size={13} />
-                <span>Files</span>
+                <span>文件</span>
               </button>
               {showArtifactsTab && (
                 <button
@@ -562,6 +655,7 @@ export function InspectorPane({
                     onChangeTab("artifacts");
                     if (sessionId) onMarkArtifactsRead?.(sessionId);
                   }}
+                  title="文档 (产物)"
                   data-testid="inspector-tab-artifacts"
                 >
                   <FileText size={13} />
@@ -598,11 +692,11 @@ export function InspectorPane({
               className={`inspector-fullwidth-btn ${fullWidth ? "active" : ""}`}
               onClick={onToggleFullWidth}
               aria-label={fullWidth ? "退出全宽审阅" : "进入全宽审阅"}
-              title={fullWidth ? "恢复分栏视图" : "展开为全宽代码审阅视图"}
+              title={fullWidth ? "恢复分栏视图" : "展开为全宽审阅视图"}
               data-testid="inspector-fullwidth-toggle"
             >
               {fullWidth ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
-              <span>{fullWidth ? "退出全宽" : "全宽审阅"}</span>
+              <span>{fullWidth ? "退出全宽" : "全宽"}</span>
             </button>
             <button
               type="button"
@@ -634,6 +728,9 @@ export function InspectorPane({
                 isDraftSession={isDraftSession}
                 wide={isWide}
                 active={visible && activeTab === "diff"}
+                drawerToggleNonce={
+                  drawerToggleTick.tab === "diff" ? drawerToggleTick.nonce : 0
+                }
                 diffRevision={effectiveDiffRevision}
                 gitStatusFingerprint={effectiveGitStatusFingerprint}
                 focusedFilePath={
@@ -672,6 +769,9 @@ export function InspectorPane({
                 borrowedSessionId={borrowedSessionId}
                 wide={isWide}
                 active={visible && activeTab === "files"}
+                drawerToggleNonce={
+                  drawerToggleTick.tab === "files" ? drawerToggleTick.nonce : 0
+                }
                 diffRevision={effectiveDiffRevision}
                 gitStatusFingerprint={effectiveGitStatusFingerprint}
                 turnSignal={effectiveTurnSignal}
@@ -692,8 +792,14 @@ export function InspectorPane({
               <ArtifactsPane
                 sessionId={sessionId}
                 artifacts={effectiveArtifacts}
-                wide={isWide}
+                paneWidth={effectiveWidth}
+                fullWidth={effectiveFullWidth}
                 active={visible && activeTab === "artifacts"}
+                drawerToggleNonce={
+                  drawerToggleTick.tab === "artifacts"
+                    ? drawerToggleTick.nonce
+                    : 0
+                }
                 hostOffline={effectiveHostOffline}
                 focusedArtifactTarget={focusedArtifactTarget}
                 onAddAttachment={onAddAttachment}

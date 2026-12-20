@@ -1,0 +1,1015 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ts from "typescript";
+import type {
+  DesktopSnapshot,
+  SessionItem,
+  ToolCallItem,
+} from "../renderer/bridge/types.ts";
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      specifier.endsWith(".css") &&
+      context.parentURL?.includes("/renderer/")
+    ) {
+      return {
+        url: "data:text/javascript,export default {};",
+        shortCircuit: true,
+      };
+    }
+    if (
+      (specifier.startsWith("./") || specifier.startsWith("../")) &&
+      !/\.[cm]?[jt]sx?$/i.test(specifier) &&
+      context.parentURL?.includes("/renderer/")
+    ) {
+      for (const ext of [".ts", ".tsx"]) {
+        try {
+          const candidate = new URL(`${specifier}${ext}`, context.parentURL);
+          if (existsSync(fileURLToPath(candidate))) {
+            return {
+              url: pathToFileURL(fileURLToPath(candidate)).href,
+              shortCircuit: true,
+            };
+          }
+        } catch {
+          // Fall through.
+        }
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url.startsWith("file:") && url.endsWith(".tsx")) {
+      const filePath = fileURLToPath(url);
+      const source = readFileSync(filePath, "utf8");
+      const compiled = ts.transpileModule(source, {
+        fileName: filePath,
+        compilerOptions: {
+          module: ts.ModuleKind.ESNext,
+          target: ts.ScriptTarget.ES2022,
+          jsx: ts.JsxEmit.ReactJSX,
+          esModuleInterop: true,
+        },
+      });
+      return {
+        format: "module",
+        source: compiled.outputText,
+        shortCircuit: true,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const { parseAnsiText, stripAnsiText } = await import(
+  "../renderer/components/ansi-parser.ts"
+);
+const { preloadLanguage } = await import(
+  "../renderer/components/code-surface/lezer-highlighter.ts"
+);
+const { MetisBridgeContext } = await import("../renderer/bridge/context.tsx");
+const {
+  ExplorationRollupRow,
+  buildDualGutterDiffRows,
+  groupToolTimelineEntries,
+  resolveToolEffectiveKind,
+  resolveToolRenderIntent,
+  shouldAutoExpandStreamingTool,
+} = await import("../renderer/components/ToolCallCards.tsx");
+const { ToolTimeline } = await import(
+  "../renderer/components/ToolTimeline.tsx"
+);
+const { AssistantBlocks } = await import(
+  "../renderer/components/AssistantBlocks.tsx"
+);
+
+function wrapBridge(
+  snapshot: DesktopSnapshot | null,
+  child: React.ReactElement,
+): React.ReactElement {
+  return React.createElement(
+    MetisBridgeContext.Provider,
+    {
+      value: {
+        bridge: {} as never,
+        snapshot,
+        theme: "dark",
+        setTheme: () => {},
+      },
+    },
+    child,
+  );
+}
+
+function makeSession(
+  id: string,
+  overrides: Partial<SessionItem> = {},
+): SessionItem {
+  return {
+    id,
+    title: `Session ${id}`,
+    hostId: "local",
+    hostName: "local",
+    isRemote: false,
+    project: "metis",
+    cwd: "/work/metis",
+    branch: "main",
+    status: "idle",
+    unread: false,
+    pinned: false,
+    archived: false,
+    updatedLabel: "刚刚",
+    telemetry: {
+      hostName: "local",
+      branch: "main",
+      mcpConnected: 0,
+      backgroundJobs: 0,
+      tokPerSec: 0,
+      cacheHitPct: 0,
+      contextPct: 0,
+      contextTokens: "0",
+    },
+    ...overrides,
+  };
+}
+
+function makeSnapshot(
+  sessions: SessionItem[],
+  activeSessionId: string | null = sessions[0]?.id ?? null,
+): DesktopSnapshot {
+  return {
+    fixture: "normal",
+    isLiveMode: false,
+    zoomFactor: 1,
+    themePreference: "dark",
+    defaultDensity: "standard",
+    hiddenHostIds: [],
+    effortByModel: {},
+    modelCatalogByNode: {},
+    providersByNode: {},
+    mcpServersByNode: {},
+    mcpCatalogByNode: {},
+    externalEnginesByNode: {},
+    quotaByNodeSource: {},
+    hosts: [],
+    sessions,
+    draftSession: null,
+    activeSessionId,
+    activeWorkspace: null,
+    messagesBySession: {},
+    pendingApprovalsBySession: {},
+    pendingQuestionsBySession: {},
+    queuedMessagesBySession: {},
+    workItems: [],
+    identityFingerprint: "test",
+    hubUrl: "",
+    hubConnected: false,
+    directNodes: [],
+    settingsByNode: {},
+    terminals: [],
+    gitStatusByCwd: {},
+    worktreesByRepo: {},
+  };
+}
+
+test("parseAnsiText parses 16-color, 256-color, 24-bit TrueColor, attributes, resets, CR overwrites, and strips unsafe OSC/CSI", () => {
+  // 1. Standard 16 colors + bold/dim/italic/underline + reset
+  const styled = parseAnsiText(
+    "\u001b[1;32mPASS\u001b[0m \u001b[2;3;4;91mwarn\u001b[22;23;24;39m plain \u001b[44;97mbadge\u001b[m",
+  );
+  assert.equal(styled.length, 1);
+  assert.deepEqual(styled[0], [
+    { text: "PASS", fg: "var(--metis-ansi-green)", bold: true },
+    { text: " " },
+    {
+      text: "warn",
+      fg: "var(--metis-ansi-bright-red)",
+      dim: true,
+      italic: true,
+      underline: true,
+    },
+    { text: " plain " },
+    {
+      text: "badge",
+      fg: "var(--metis-ansi-bright-white)",
+      bg: "var(--metis-ansi-blue)",
+    },
+  ]);
+
+  // 2. 256-color (standard index, 6x6x6 cube, grayscale) & 24-bit TrueColor (semicolon + colon)
+  const ext = parseAnsiText(
+    "\u001b[38;5;196mred256\u001b[48;5;240mgrayBg\u001b[0m\u001b[38;2;12;34;300mtrue\u001b[38:2::10:20:30mcolon\u001b[0m",
+  );
+  assert.equal(ext.length, 1);
+  assert.deepEqual(ext[0], [
+    { text: "red256", fg: "rgb(255, 0, 0)" },
+    { text: "grayBg", fg: "rgb(255, 0, 0)", bg: "rgb(88, 88, 88)" },
+    { text: "true", fg: "rgb(12, 34, 255)" },
+    { text: "colon", fg: "rgb(10, 20, 30)" },
+  ]);
+
+  // 3. \r carriage-return progress overwrite & CRLF preservation
+  const progress = parseAnsiText(
+    "Downloading 40%\rDownloading 80%\r\u001b[32mDownloading 100%\u001b[0m\r\nNext step\r\n",
+  );
+  assert.equal(progress.length, 2);
+  assert.deepEqual(progress[0], [
+    { text: "Downloading 100%", fg: "var(--metis-ansi-green)" },
+  ]);
+  assert.deepEqual(progress[1], [{ text: "Next step" }]);
+
+  // Shorter overwrite clears old line completely instead of leaving garbled tail
+  assert.equal(stripAnsiText("Progress 100% [#####]\rDone"), "Done");
+  // Trailing standalone \r at EOF does not wipe the line
+  assert.equal(stripAnsiText("Keep me\r"), "Keep me");
+
+  // 4. Non-SGR CSI (cursor move / hide cursor), OSC (hyperlink / window title), 2-byte ESC, C0 stripped safely
+  const noisy =
+    "\u001b]0;Terminal Title\u0007\u001b[?25l\u001b[2A\u001b]8;;https://example.com\u0007Clean\u001b]8;;\u001b\\\u001b(B\u0000 text\u001b[?25h";
+  assert.equal(stripAnsiText(noisy), "Clean text");
+});
+
+test("All 11 semantic tool views render bespoke zero-card markup with zero hardcoded Input/Output labels", async () => {
+  await Promise.all([preloadLanguage("ts"), preloadLanguage("json")]);
+
+  const parent = makeSession("parent-1", {
+    subagentChildren: [
+      {
+        id: "sub-1",
+        mode: "one-shot",
+        label: "Code Auditor",
+        name: "research",
+      },
+    ],
+  });
+  const child = makeSession("sub-1", {
+    parentSessionId: "parent-1",
+    origin: "subagent",
+    subagentMode: "one-shot",
+    subagentLabel: "Code Auditor",
+    status: "done",
+  });
+  const snap = makeSnapshot([parent, child], "parent-1");
+
+  const readTool: ToolCallItem = {
+    id: "t-read",
+    name: "read_file",
+    toolKind: "read",
+    summary: "src/auth.ts",
+    status: "done",
+    durationMs: 42,
+    viewPayload: {
+      kind: "read",
+      path: "src/auth.ts",
+      startLine: 10,
+      endLine: 12,
+      language: "ts",
+      content: "export function verifyToken(raw: string): boolean {\n  return raw.length > 0;\n}",
+    },
+  };
+
+  const searchTool: ToolCallItem = {
+    id: "t-search",
+    name: "grep_search",
+    toolKind: "search",
+    summary: "verifyToken",
+    status: "done",
+    durationMs: 65,
+    viewPayload: {
+      kind: "search",
+      query: "verifyToken",
+      scope: "src",
+      totalMatches: 2,
+      totalFiles: 1,
+      groups: [
+        {
+          path: "src/auth.ts",
+          matches: [
+            { line: 10, text: "export function verifyToken(raw: string) {" },
+            { line: 42, text: "if (!verifyToken(header)) return false;" },
+          ],
+        },
+      ],
+    },
+  };
+
+  const editSettledTool: ToolCallItem = {
+    id: "t-edit",
+    name: "edit_file",
+    toolKind: "edit",
+    summary: "src/auth.ts",
+    status: "done",
+    durationMs: 95,
+    viewPayload: {
+      kind: "edit",
+      path: "src/auth.ts",
+      added: 1,
+      removed: 1,
+      unified: [
+        "@@ -1,10 +1,10 @@",
+        " const line1 = 1;",
+        " const line2 = 2;",
+        " const line3 = 3;",
+        " const line4 = 4;",
+        " const line5 = 5;",
+        " const line6 = 6;",
+        " const line7 = 7;",
+        "-export const ok = false;",
+        "+export const ok = true;",
+      ].join("\n"),
+    },
+  };
+
+  const editStreamingTool: ToolCallItem = {
+    id: "t-edit-stream",
+    name: "write_file",
+    toolKind: "edit",
+    summary: "src/new-feature.ts",
+    status: "running",
+    streaming: true,
+    durationMs: 0,
+    viewPayload: {
+      kind: "edit",
+      path: "src/new-feature.ts",
+      added: 2,
+      removed: 0,
+      after: "export const greeting = 'hello';\nexport const count = 2;",
+    },
+  };
+
+  const moveTool: ToolCallItem = {
+    id: "t-move",
+    name: "move_file",
+    toolKind: "move",
+    summary: "src/old.ts -> src/new.ts",
+    status: "done",
+    durationMs: 18,
+    viewPayload: {
+      kind: "delete_move",
+      operation: "move",
+      entries: [{ path: "src/old.ts", targetPath: "src/new.ts" }],
+    },
+  };
+
+  const deleteTool: ToolCallItem = {
+    id: "t-delete",
+    name: "delete_file",
+    toolKind: "delete",
+    summary: "src/obsolete.ts",
+    status: "done",
+    durationMs: 12,
+    viewPayload: {
+      kind: "delete_move",
+      operation: "delete",
+      entries: [{ path: "src/obsolete.ts" }],
+    },
+  };
+
+  const execStreamingTool: ToolCallItem = {
+    id: "t-exec",
+    name: "bash",
+    toolKind: "execute",
+    command: "corepack pnpm test",
+    summary: "corepack pnpm test",
+    status: "running",
+    streaming: true,
+    durationMs: 800,
+    viewPayload: {
+      kind: "execute",
+      command: "corepack pnpm test",
+      cwd: "/work/metis",
+      stdout: "Downloading 40%\r\u001b[1;32mPASS\u001b[0m all checks\n",
+      stderr: "\u001b[31mWARN\u001b[0m deprecation notice\n",
+    },
+  };
+
+  const longExecLines = Array.from({ length: 35 }, (_, i) => `log line ${i + 1}`).join("\n");
+  const execSettledLongTool: ToolCallItem = {
+    id: "t-exec-long",
+    name: "bash",
+    toolKind: "execute",
+    command: "seq 1 35",
+    summary: "seq 1 35",
+    status: "done",
+    exitCode: 0,
+    durationMs: 120,
+    viewPayload: {
+      kind: "execute",
+      command: "seq 1 35",
+      combined: longExecLines,
+      exitCode: 0,
+    },
+  };
+
+  const subagentTool: ToolCallItem = {
+    id: "t-sub",
+    name: "invoke_subagent",
+    toolKind: "subagent",
+    summary: "Audit auth module",
+    status: "done",
+    durationMs: 14_000,
+    delegatedChildSessionId: "sub-1",
+    inputPreview: JSON.stringify({
+      Role: "Code Auditor",
+      Prompt: "Audit src/auth.ts for token edge cases.",
+    }),
+    outputPreview: "**结论**：校验逻辑安全，无空串绕过。",
+    subagentProgress: {
+      completedSteps: 2,
+      runningSteps: 0,
+      failedSteps: 0,
+      totalSteps: 2,
+      recentSteps: [
+        {
+          id: "st-1",
+          name: "read_file",
+          toolKind: "read",
+          summary: "src/auth.ts",
+          status: "done",
+          durationMs: 30,
+        },
+      ],
+    },
+    nestedToolCalls: [
+      {
+        id: "st-1",
+        name: "read_file",
+        toolKind: "read",
+        summary: "src/auth.ts",
+        status: "done",
+        durationMs: 30,
+        inputPreview: '{"path":"src/auth.ts"}',
+      },
+    ],
+  };
+
+  const todoTool: ToolCallItem = {
+    id: "t-todo",
+    name: "update_plan",
+    toolKind: "todo",
+    summary: "Update plan",
+    status: "done",
+    durationMs: 15,
+    viewPayload: {
+      kind: "todo",
+      items: [
+        { id: "1", content: "实现 ANSI 解析器", status: "completed" },
+        { id: "2", content: "升级语义视图", status: "completed" },
+        { id: "3", content: "补充回归测试", status: "in_progress" },
+        { id: "4", content: "更新文档说明", status: "pending" },
+        { id: "5", content: "旧方案清理", status: "cancelled" },
+      ],
+    },
+  };
+
+  const askUserTool: ToolCallItem = {
+    id: "t-ask",
+    name: "ask_user",
+    toolKind: "ask_user",
+    summary: "选择主题",
+    status: "done",
+    durationMs: 3200,
+    viewPayload: {
+      kind: "ask_user",
+      questions: [
+        {
+          question: "默认使用哪种 OKLCH 氛围主题？",
+          answer: "Stone（暖纸墨韵）",
+        },
+      ],
+    },
+  };
+
+  const askUserPendingTool: ToolCallItem = {
+    id: "t-ask-pending",
+    name: "ask_user",
+    toolKind: "ask_user",
+    summary: "确认部署环境",
+    status: "running",
+    durationMs: 0,
+    viewPayload: {
+      kind: "ask_user",
+      questions: [
+        {
+          question: "是否同步发布到测试节点？",
+          options: ["是", "否"],
+        },
+      ],
+    },
+  };
+
+  const webSearchTool: ToolCallItem = {
+    id: "t-web-search",
+    name: "web_search",
+    toolKind: "fetch",
+    summary: "OKLCH color space",
+    status: "done",
+    durationMs: 310,
+    viewPayload: {
+      kind: "web",
+      mode: "search",
+      query: "OKLCH color space",
+      results: [
+        {
+          title: "OKLCH in CSS",
+          url: "https://evilmartians.com/chronicles/oklch-in-css",
+          domain: "evilmartians.com",
+          snippet: "Perceptually uniform color spaces for modern UI tokens.",
+        },
+        {
+          title: "Blocked Unsafe Link",
+          url: "javascript:alert(1)",
+          domain: "evil.test",
+          snippet: "Must never render as href.",
+        },
+      ],
+    },
+  };
+
+  const webFetchTool: ToolCallItem = {
+    id: "t-web-fetch",
+    name: "web_fetch",
+    toolKind: "fetch",
+    summary: "https://example.com/guide",
+    status: "done",
+    durationMs: 280,
+    viewPayload: {
+      kind: "web",
+      mode: "fetch",
+      url: "https://example.com/guide",
+      markdown: "## 安装指南\n\n运行 `corepack pnpm install` 即可完成依赖准备。",
+    },
+  };
+
+  const skillTool: ToolCallItem = {
+    id: "t-skill",
+    name: "load_skill",
+    toolKind: "skill",
+    summary: "ui-design",
+    status: "done",
+    durationMs: 22,
+    outputPreview: "RAW_SKILL_BODY_SHOULD_NEVER_DUMP\n".repeat(50),
+    viewPayload: {
+      kind: "skill",
+      name: "ui-design",
+      description: "Metis Desktop / TUI / Mobile UI/UX 规范",
+      path: ".agents/skills/ui-design/SKILL.md",
+    },
+  };
+
+  const mcpTool: ToolCallItem = {
+    id: "t-mcp",
+    name: "mcp__github__list_issues",
+    toolKind: "mcp",
+    mcpServer: "github",
+    mcpTool: "list_issues",
+    summary: "open bugs",
+    status: "done",
+    durationMs: 210,
+    viewPayload: {
+      kind: "mcp",
+      server: "github",
+      tool: "list_issues",
+      args: {
+        state: "open",
+        filters: { label: "bug", limit: 5 },
+      },
+      resultText: '{"count":2,"items":[{"id":101,"title":"Fix streaming"}]}',
+    },
+  };
+
+  const genericMarkdownTool: ToolCallItem = {
+    id: "t-other",
+    name: "custom_audit",
+    summary: "audit report",
+    status: "done",
+    durationMs: 40,
+    inputPreview: '{"target":"apps/desktop"}',
+    outputPreview: "## 检查结果\n\n- **零违规**\n- 全部通过",
+  };
+
+  // Intent classification covers all canonical kinds
+  assert.equal(resolveToolEffectiveKind(skillTool), "skill");
+  assert.equal(resolveToolRenderIntent(skillTool), "skill");
+  assert.equal(resolveToolRenderIntent(todoTool), "todo");
+  assert.equal(resolveToolRenderIntent(askUserTool), "ask_user");
+  assert.equal(resolveToolRenderIntent(moveTool), "delete_move");
+  assert.equal(resolveToolRenderIntent(deleteTool), "delete_move");
+  assert.equal(resolveToolRenderIntent(webSearchTool), "exploration");
+
+  // Dual-gutter diff rows track exact old/new line numbers
+  const dualRows = buildDualGutterDiffRows({
+    unified: editSettledTool.viewPayload?.kind === "edit" ? editSettledTool.viewPayload.unified : "",
+  });
+  assert.ok(dualRows.some((r) => r.kind === "del" && r.oldLine === 8 && r.code === "export const ok = false;"));
+  assert.ok(dualRows.some((r) => r.kind === "add" && r.newLine === 8 && r.code === "export const ok = true;"));
+
+  // Render each single view in detailed mode (avoiding rollup by interleaving with non-exploration tools)
+  const html = renderToStaticMarkup(
+    wrapBridge(
+      snap,
+      React.createElement(ToolTimeline, {
+        tools: [
+          readTool,
+          editSettledTool,
+          searchTool,
+          editStreamingTool,
+          moveTool,
+          deleteTool,
+          execStreamingTool,
+          execSettledLongTool,
+          subagentTool,
+          todoTool,
+          askUserTool,
+          askUserPendingTool,
+          webSearchTool,
+          mcpTool,
+          webFetchTool,
+          skillTool,
+          genericMarkdownTool,
+        ],
+        density: "detailed",
+        onOpenFile: () => {},
+        onSelectSession: () => {},
+      }),
+    ),
+  );
+
+  // 1. Read view
+  assert.ok(html.includes("读取"));
+  assert.ok(html.includes("L10–L12"));
+  assert.ok(html.includes('data-testid="tool-read-code-surface"'));
+  assert.ok(html.includes("在右侧打开"));
+  assert.ok(html.includes("metis-syn-keyword"));
+
+  // 2. Search view
+  assert.ok(html.includes("搜索"));
+  assert.ok(html.includes("2 处 · 1 文件"));
+  assert.ok(html.includes('data-testid="tool-search-groups"'));
+  assert.ok(html.includes("L10"));
+  assert.ok(html.includes('<mark class="metis-code-match">verifyToken</mark>'));
+
+  // 3. Edit settled + streaming views (with Lezer highlighting & context folding > 6 ctx lines)
+  assert.ok(html.includes("修改"));
+  assert.ok(html.includes("正在写入"));
+  assert.ok(html.includes('data-testid="tool-edit-streaming-code"'));
+  assert.ok(html.includes('data-testid="tool-diff-lines"'));
+  assert.ok(html.includes('data-testid="tool-diff-fold-btn"'));
+  assert.ok(html.includes("展开 3 行未变更上下文"));
+  assert.ok(!html.includes("tool-surface-head"));
+
+  // 4. Delete / Move views
+  assert.ok(html.includes('data-testid="tool-card-delete-move"'));
+  assert.ok(html.includes('data-testid="tool-delete-move-list"'));
+  assert.ok(html.includes("移动"));
+  assert.ok(html.includes("src/old.ts → src/new.ts"));
+  assert.ok(html.includes("删除"));
+  assert.ok(html.includes("src/obsolete.ts"));
+
+  // 5. Execute view (ANSI colors + CR overwrite + stderr rail + settled >30 line collapse)
+  assert.ok(html.includes('data-testid="tool-card-terminal"'));
+  assert.ok(html.includes('data-testid="tool-live-timer"'));
+  assert.ok(html.includes('data-testid="tool-ansi-stdout"'));
+  assert.ok(html.includes('data-testid="tool-ansi-stderr"'));
+  assert.ok(html.includes("var(--metis-ansi-green)"));
+  assert.ok(!html.includes("Downloading 40%"));
+  assert.ok(html.includes("复制命令"));
+  assert.ok(html.includes("复制输出"));
+  assert.ok(html.includes('data-testid="tool-terminal-collapse-toggle"'));
+  assert.ok(html.includes("展开其余 5 行"));
+
+  // 6. Subagent view
+  assert.ok(html.includes('data-testid="tool-card-subagent"'));
+  assert.ok(html.includes('data-testid="tool-subagent-drilldown"'));
+  assert.ok(html.includes("委派任务"));
+  assert.ok(html.includes("tool-subagent-step-btn"));
+  assert.ok(html.includes("结果摘要"));
+  assert.ok(html.includes("<strong>结论</strong>"));
+
+  // 7. Todo view
+  assert.ok(html.includes('data-testid="tool-card-todo"'));
+  assert.ok(html.includes("更新计划"));
+  assert.ok(html.includes("2/5 已完成"));
+  assert.ok(html.includes('data-testid="tool-todo-list"'));
+  assert.ok(html.includes("✓"));
+  assert.ok(html.includes("◉"));
+  assert.ok(html.includes("○"));
+  assert.ok(html.includes("×"));
+
+  // 8. AskUser view (answered + pending with options)
+  assert.ok(html.includes('data-testid="tool-card-ask-user"'));
+  assert.ok(html.includes("询问用户"));
+  assert.ok(html.includes("已回复"));
+  assert.ok(html.includes("待回复"));
+  assert.ok(html.includes("等待用户回复…"));
+  assert.ok(html.includes("选项：是 · 否"));
+  assert.ok(html.includes('data-testid="tool-ask-user-qa"'));
+  assert.ok(html.includes("Stone（暖纸墨韵）"));
+
+  // 9. Web search + fetch views (safe http(s) links only)
+  assert.ok(html.includes("检索"));
+  assert.ok(html.includes("2 条结果"));
+  assert.ok(html.includes('data-testid="tool-web-results"'));
+  assert.ok(html.includes('href="https://evilmartians.com/chronicles/oklch-in-css"'));
+  assert.equal(html.includes('href="javascript:'), false);
+  assert.ok(html.includes("抓取"));
+  assert.ok(html.includes('data-testid="tool-web-markdown"'));
+  assert.ok(html.includes("安装指南"));
+
+  // 10. Skill metadata view (NEVER dumps raw SKILL.md body)
+  assert.ok(html.includes('data-testid="tool-card-skill"'));
+  assert.ok(html.includes("加载技能"));
+  assert.ok(html.includes('data-testid="tool-skill-meta"'));
+  assert.ok(html.includes(".agents/skills/ui-design/SKILL.md"));
+  assert.equal(html.includes("RAW_SKILL_BODY_SHOULD_NEVER_DUMP"), false);
+
+  // 11. MCP KV table + JSON result & Generic Markdown result
+  assert.ok(html.includes('data-testid="tool-kv-table"'));
+  assert.ok(html.includes('data-testid="tool-kv-nested-json"'));
+  assert.ok(html.includes('data-testid="tool-smart-json"'));
+  assert.ok(html.includes('data-testid="tool-smart-markdown"'));
+
+  // Zero hardcoded English "Input" / "Output" labels anywhere in rendered tool views
+  assert.equal(html.includes(">Input<"), false);
+  assert.equal(html.includes(">Output<"), false);
+
+  // Expanded ExplorationRollupRow renders bespoke Read / Search / Web views for each child step
+  const rollupEntries = groupToolTimelineEntries([
+    readTool,
+    searchTool,
+    webSearchTool,
+  ]);
+  assert.equal(rollupEntries.length, 1);
+  assert.equal(rollupEntries[0]?.kind, "exploration-rollup");
+  if (rollupEntries[0]?.kind === "exploration-rollup") {
+    const rollupHtml = renderToStaticMarkup(
+      React.createElement(ExplorationRollupRow, {
+        entry: rollupEntries[0],
+        isExpanded: true,
+        onToggle: () => {},
+        stepExpandedMap: {
+          [readTool.id]: true,
+          [searchTool.id]: true,
+          [webSearchTool.id]: true,
+        },
+        onToggleStep: () => {},
+        onOpenFile: () => {},
+      }),
+    );
+    assert.ok(rollupHtml.includes('data-testid="tool-read-code-surface"'));
+    assert.ok(rollupHtml.includes('data-testid="tool-search-groups"'));
+    assert.ok(rollupHtml.includes('data-testid="tool-web-results"'));
+    assert.equal(rollupHtml.includes(">Input<"), false);
+    assert.equal(rollupHtml.includes(">Output<"), false);
+  }
+});
+
+test("ToolTimeline auto-expands streaming edit/execute in standard density and settles cleanly when done", () => {
+  const streamingEdit: ToolCallItem = {
+    id: "stream-edit",
+    name: "write_file",
+    toolKind: "edit",
+    summary: "src/live.ts",
+    status: "running",
+    streaming: true,
+    durationMs: 0,
+    viewPayload: {
+      kind: "edit",
+      path: "src/live.ts",
+      after: "export const live = true;",
+      added: 1,
+      removed: 0,
+    },
+  };
+  const settledEdit: ToolCallItem = {
+    ...streamingEdit,
+    id: "settled-edit",
+    status: "done",
+    streaming: undefined,
+    durationMs: 88,
+  };
+  const streamingExec: ToolCallItem = {
+    id: "stream-exec",
+    name: "bash",
+    toolKind: "execute",
+    command: "pnpm build",
+    summary: "pnpm build",
+    status: "running",
+    durationMs: 0,
+    outputTail: "Building...",
+  };
+
+  assert.equal(shouldAutoExpandStreamingTool(streamingEdit, "edit"), true);
+  assert.equal(shouldAutoExpandStreamingTool(settledEdit, "edit"), false);
+  assert.equal(shouldAutoExpandStreamingTool(streamingExec, "execute"), true);
+
+  const standardHtml = renderToStaticMarkup(
+    wrapBridge(
+      null,
+      React.createElement(ToolTimeline, {
+        tools: [streamingEdit, settledEdit, streamingExec],
+        density: "standard",
+        onOpenFile: () => {},
+      }),
+    ),
+  );
+
+  // Streaming edit and running execute auto-expand in standard density
+  assert.ok(standardHtml.includes('data-testid="tool-edit-streaming-code"'));
+  assert.ok(standardHtml.includes('data-testid="tool-ansi-stdout"'));
+  assert.ok(standardHtml.includes("Building..."));
+  // Settled edit remains collapsed cleanly (no dual-gutter diff expanded in standard mode)
+  assert.equal(standardHtml.includes('data-testid="tool-diff-lines"'), false);
+});
+
+test("AssistantBlocks threads streaming to MarkdownBody (Mermaid safe) and renders reasoning traces as Markdown", () => {
+  const streamingMsg = {
+    id: "m-stream-1",
+    seq: 1,
+    role: "assistant" as const,
+    content: "",
+    timestamp: "12:00",
+    streaming: true,
+    blocks: [
+      {
+        kind: "reasoning" as const,
+        text: "检查 **关键路径**：\n\n- `apps/desktop/renderer/App.tsx`\n- 验证流式 Mermaid",
+        reasoningTokens: 256,
+      },
+      {
+        kind: "text" as const,
+        text: "```mermaid\nflowchart LR\n  A -->\n```",
+      },
+    ],
+  };
+
+  const detailedHtml = renderToStaticMarkup(
+    wrapBridge(
+      null,
+      React.createElement(AssistantBlocks, {
+        msg: streamingMsg,
+        density: "detailed",
+        onOpenFile: () => {},
+      }),
+    ),
+  );
+
+  // Reasoning block uses MarkdownBody compact + exposes data-testid="reasoning-block"
+  assert.ok(detailedHtml.includes('data-testid="reasoning-block"'));
+  assert.ok(detailedHtml.includes('class="md-body md-body-compact"'));
+  assert.ok(detailedHtml.includes("<strong>关键路径</strong>"));
+  assert.ok(detailedHtml.includes('data-file-ref="apps/desktop/renderer/App.tsx"'));
+  // Streaming Mermaid stays in pending state (no settled error flash while streaming)
+  assert.ok(detailedHtml.includes('data-testid="mermaid-diagram"'));
+  assert.ok(detailedHtml.includes('data-state="pending"'));
+  assert.equal(detailedHtml.includes('data-testid="mermaid-error-notice"'), false);
+
+  // Source-level contract: BOTH <MarkdownBody> call sites in AssistantBlocks thread streaming
+  const assistantSrc = readFileSync(
+    fileURLToPath(
+      new URL("../renderer/components/AssistantBlocks.tsx", import.meta.url),
+    ),
+    "utf8",
+  );
+  const streamingProps = assistantSrc.match(/streaming=\{Boolean\(msg\.streaming\)\}/g);
+  assert.equal(
+    streamingProps?.length,
+    2,
+    "AssistantBlocks must pass streaming={Boolean(msg.streaming)} at both MarkdownBody text render sites",
+  );
+});
+
+test("stream.css enforces zero-card borderless surfaces on subagent/diff/terminal and preserves Track 1A/2D/3.2B styles", () => {
+  const css = readFileSync(
+    fileURLToPath(new URL("../renderer/styles/stream.css", import.meta.url)),
+    "utf8",
+  );
+
+  const getRuleBodies = (selectorNeedle: string): string[] => {
+    const blocks: string[] = [];
+    const re = /([^{}]+)\{([^{}]*)\}/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(css)) !== null) {
+      const sel = m[1] ?? "";
+      if (sel.includes(selectorNeedle)) {
+        blocks.push(m[2] ?? "");
+      }
+    }
+    return blocks;
+  };
+
+  // Zero outer border card boxes on .tool-subagent-block, .tool-diff-surface, .tool-terminal-surface
+  const subagentCss = getRuleBodies(".tool-subagent-block").join("\n");
+  assert.ok(subagentCss.includes("border: none;"));
+  assert.ok(subagentCss.includes("background: transparent;"));
+  assert.equal(subagentCss.includes("border: 1px solid"), false);
+
+  const diffSurfaceCss = getRuleBodies(".tool-diff-surface").join("\n");
+  assert.ok(diffSurfaceCss.includes("border: none;"));
+  assert.ok(diffSurfaceCss.includes("background: transparent;"));
+  assert.equal(diffSurfaceCss.includes("border: 1px solid"), false);
+
+  const termSurfaceCss = getRuleBodies(".tool-terminal-surface").join("\n");
+  assert.ok(termSurfaceCss.includes("border: none;"));
+  assert.ok(termSurfaceCss.includes("background: transparent;"));
+  assert.equal(termSurfaceCss.includes("border: 1px solid"), false);
+
+  // Redundant 26px .tool-surface-head bar is completely removed
+  assert.equal(getRuleBodies(".tool-surface-head").length, 0);
+
+  // Restrained 12px tool micro-hues wired to --metis-tool-* tokens
+  assert.ok(css.includes("var(--metis-tool-read)"));
+  assert.ok(css.includes("var(--metis-tool-edit)"));
+  assert.ok(css.includes("var(--metis-tool-exec)"));
+  assert.ok(css.includes("var(--metis-tool-agent)"));
+  assert.ok(css.includes("var(--metis-tool-web)"));
+  assert.ok(css.includes("var(--metis-tool-error"));
+
+  // Theme-aware 16-color ANSI palette defined for both dark and light themes
+  assert.ok(css.includes("--metis-ansi-green:"));
+  assert.ok(css.includes('[data-theme="light"]'));
+
+  // Track 1A, Track 2D, Track 3.2B styles preserved intact
+  assert.ok(css.includes(".md-body"));
+  assert.ok(css.includes(".md-callout"));
+  assert.ok(css.includes(".md-mermaid-block"));
+  assert.ok(css.includes(".receipt-editorial-rule"));
+  assert.ok(css.includes('.thread-stage[data-density="compact"]'));
+});
+
+test("parseAnsiText bounds pathological SGR/huge inputs, strips 8-bit C1 controls, and ignores truncated extended colors safely", () => {
+  // 1. 8-bit C1 DCS/APC/OSC & raw C1 control bytes stripped completely
+  const c1Noisy = "A\u0090ignored-dcs\u009cB\u009fignored-apc\u001b\\C\u0085\u008fD";
+  assert.equal(stripAnsiText(c1Noisy), "ABCD");
+
+  // 2. Truncated 38;2;255;0m does NOT leak '2' as dim attribute
+  const truncatedTrueColor = parseAnsiText("\u001b[38;2;255;0mtext");
+  assert.deepEqual(truncatedTrueColor, [[{ text: "text" }]]);
+
+  // 3. Pathological 20,000-param SGR sequence stays fast and bounded
+  const hugeSgr = `\u001b[${"1;".repeat(20_000)}32mclean`;
+  const t0 = performance.now();
+  const parsedSgr = parseAnsiText(hugeSgr);
+  assert.equal(performance.now() - t0 < 100, true);
+  assert.equal(
+    parsedSgr.map((l) => l.map((s) => s.text).join("")).join("\n"),
+    "clean",
+  );
+
+  // 4. Huge >256KB input retains safe tail without splitting surrogate pairs
+  const hugeInput = `${"A".repeat(300_000)}🚀TAIL`;
+  const tailText = stripAnsiText(hugeInput);
+  assert.equal(tailText.endsWith("🚀TAIL"), true);
+  assert.equal(tailText.length <= 256 * 1024, true);
+  assert.equal(tailText.includes("\uFFFD"), false);
+});
+
+test("WebToolView blocks control-character obfuscated URLs alongside non-http(s) schemes", () => {
+  const html = renderToStaticMarkup(
+    wrapBridge(
+      makeSnapshot([makeSession("s-web-sec")]),
+      React.createElement(ToolTimeline, {
+        density: "detailed",
+        tools: [
+          {
+            id: "web-sec-1",
+            name: "web_search",
+            toolKind: "fetch",
+            summary: "security test",
+            status: "done",
+            durationMs: 12,
+            viewPayload: {
+              kind: "web",
+              mode: "search",
+              query: "sec",
+              results: [
+                {
+                  title: "Safe HTTPS",
+                  url: "https://example.com/docs",
+                },
+                {
+                  title: "Control Char URL",
+                  url: "https://evil.test/\tbad",
+                },
+                {
+                  title: "JS Scheme",
+                  url: "javascript:alert(1)",
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    ),
+  );
+
+  assert.ok(html.includes('href="https://example.com/docs"'));
+  assert.equal(html.includes("javascript:alert"), false);
+  assert.equal(html.includes("evil.test"), false);
+});

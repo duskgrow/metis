@@ -1,5 +1,6 @@
 import {
   absorbLeadingSystemContext,
+  appendBoundedUtf8Tail,
   applyToolResultToMessages,
   cloneBlocks,
   ensureBlocks,
@@ -15,6 +16,7 @@ import {
   normalizeWireEventMessage,
   settleRunningTools,
   stampTurnChangesOnAssistant,
+  TOOL_OUTPUT_TAIL_MAX_BYTES,
   type CommandRunInfo,
   type ToolResultApplyOptions,
 } from "./dsh-event-normalizers";
@@ -63,6 +65,7 @@ import {
 } from "./session-tree";
 import {
   isOptimisticUserMessage,
+  mergeOptimisticContentParts,
   mergeOptimisticMediaAttachments,
   optimisticMatchesAuthoritative,
 } from "./optimistic-matching";
@@ -71,14 +74,22 @@ import {
   isOptimisticCommandReceipt,
   upsertCommandReceiptMessage,
 } from "./slash-commands";
+import {
+  buildStreamingToolViewPayload,
+  extractPartialJsonStrings,
+} from "./partial-json-tool-extractor";
+import { enrichToolCallFields } from "./tool-call-classifier";
 import type {
   DesktopSnapshot,
   HostStatus,
   MessageItem,
+  MetisToolViewPayload,
   PermissionMode,
   QueuedMessageItem,
   SessionImageLimits,
   SessionItem,
+  SubagentProgressSummary,
+  SubagentStepPreview,
   ToolCallItem,
   TurnChangeAnnouncement,
   TurnSubagentChangeRef,
@@ -126,6 +137,82 @@ interface ToolCallStartRecord {
   localTime: number;
 }
 const MAX_TOOL_START_ENTRIES = 500;
+const MAX_STREAMING_TOOL_ARGS_CHARS = 128 * 1024;
+const MAX_STREAMING_TOOL_ENTRIES = 128;
+const MAX_STREAMING_SUBAGENT_STEPS = 12;
+const MAX_STREAMING_NESTED_TOOLS = 24;
+const SYNTHETIC_DSH_SUBAGENT_PREFIX = "subagent:";
+const SYNTHETIC_DSH_SUBAGENT_SUMMARY = "子代理执行中";
+
+interface ActiveStreamingToolCall {
+  id: string;
+  name: string;
+  index?: number;
+  argsBuf: string;
+  truncated?: boolean;
+  toolKind?: string;
+  meta?: Rec;
+  originChildSessionId?: string;
+  delegatedChildSessionId?: string;
+  parentToolCallId?: string;
+  isSubagent?: boolean;
+  mcpServer?: string;
+  mcpTool?: string;
+}
+
+interface SessionStreamingToolState {
+  byId: Map<string, ActiveStreamingToolCall>;
+  idByIndex: Map<number, string>;
+}
+
+const streamingToolsByState = new WeakMap<
+  DesktopSnapshot,
+  Map<string, SessionStreamingToolState>
+>();
+
+function getStreamingToolState(
+  state: DesktopSnapshot,
+  sessionId: string,
+): SessionStreamingToolState {
+  let bySession = streamingToolsByState.get(state);
+  if (!bySession) {
+    bySession = new Map();
+    streamingToolsByState.set(state, bySession);
+  }
+  let entry = bySession.get(sessionId);
+  if (!entry) {
+    entry = { byId: new Map(), idByIndex: new Map() };
+    bySession.set(sessionId, entry);
+  }
+  return entry;
+}
+
+function clearStreamingToolCallBuffer(
+  state: DesktopSnapshot,
+  sessionId: string,
+  callId: string | undefined,
+): void {
+  if (!callId) return;
+  const entry = streamingToolsByState.get(state)?.get(sessionId);
+  if (!entry) return;
+  const existing = entry.byId.get(callId);
+  if (existing) {
+    if (
+      existing.index !== undefined &&
+      entry.idByIndex.get(existing.index) === callId
+    ) {
+      entry.idByIndex.delete(existing.index);
+    }
+    entry.byId.delete(callId);
+  }
+}
+
+function clearSessionStreamingToolBuffers(
+  state: DesktopSnapshot,
+  sessionId: string,
+): void {
+  streamingToolsByState.get(state)?.delete(sessionId);
+}
 const commandRunsByState = new WeakMap<
   DesktopSnapshot,
   Map<string, CommandRunInfo>
@@ -630,6 +717,309 @@ function appendStreamingBlock(
   target.blocks = blocks;
 }
 
+function mergeStreamingViewPayload(
+  existing: MetisToolViewPayload | undefined,
+  incoming: MetisToolViewPayload | undefined,
+): MetisToolViewPayload | undefined {
+  if (!incoming) return existing;
+  if (!existing || existing.kind !== incoming.kind) return incoming;
+  if (incoming.kind === "execute" && existing.kind === "execute") {
+    const incomingHasOutput =
+      incoming.stdout !== undefined ||
+      incoming.stderr !== undefined ||
+      incoming.combined !== undefined;
+    const existingHasOutput =
+      existing.stdout !== undefined ||
+      existing.stderr !== undefined ||
+      existing.combined !== undefined;
+    if (!incomingHasOutput && existingHasOutput) {
+      return {
+        ...existing,
+        command: incoming.command || existing.command,
+        ...(incoming.cwd !== undefined ? { cwd: incoming.cwd } : {}),
+        ...(incoming.exitCode !== undefined
+          ? { exitCode: incoming.exitCode }
+          : {}),
+      };
+    }
+  }
+  return incoming;
+}
+
+function isGenericStreamingSummary(summary: string, toolName: string): boolean {
+  const normSummary = summary.trim().toLowerCase();
+  const normTool = toolName.trim().toLowerCase();
+  return !normSummary || normSummary === "tool" || normSummary === normTool;
+}
+
+function mergeStreamingToolItem(
+  existing: ToolCallItem,
+  incoming: ToolCallItem,
+): ToolCallItem {
+  const toolKind =
+    incoming.toolKind && incoming.toolKind !== "other"
+      ? incoming.toolKind
+      : (existing.toolKind ?? incoming.toolKind);
+  const delegatedChildSessionId =
+    incoming.delegatedChildSessionId ?? existing.delegatedChildSessionId;
+  const subagentSessionId =
+    delegatedChildSessionId ??
+    incoming.subagentSessionId ??
+    existing.subagentSessionId;
+  const originChildSessionId =
+    incoming.originChildSessionId ?? existing.originChildSessionId;
+  const summary =
+    incoming.summary &&
+    (!isGenericStreamingSummary(incoming.summary, incoming.name) ||
+      isGenericStreamingSummary(existing.summary, existing.name))
+      ? incoming.summary
+      : existing.summary || incoming.summary;
+  const outputTail = incoming.outputTail ?? existing.outputTail;
+  const viewPayload = mergeStreamingViewPayload(
+    existing.viewPayload,
+    incoming.viewPayload,
+  );
+  const isStreaming =
+    incoming.streaming === true ||
+    (incoming.streaming !== false &&
+      (existing.streaming === true || Boolean(outputTail)));
+  const merged: ToolCallItem = {
+    ...existing,
+    ...incoming,
+    summary,
+    status: "running",
+    ...(toolKind ? { toolKind } : {}),
+    ...(incoming.inputPreview ?? existing.inputPreview
+      ? { inputPreview: incoming.inputPreview ?? existing.inputPreview }
+      : {}),
+    ...(incoming.outputPreview ?? existing.outputPreview
+      ? { outputPreview: incoming.outputPreview ?? existing.outputPreview }
+      : {}),
+    ...(outputTail !== undefined ? { outputTail } : {}),
+    ...(viewPayload ? { viewPayload } : {}),
+    ...(incoming.locations ?? existing.locations
+      ? { locations: incoming.locations ?? existing.locations }
+      : {}),
+    ...(incoming.diff ?? existing.diff
+      ? { diff: incoming.diff ?? existing.diff }
+      : {}),
+    ...(incoming.command ?? existing.command
+      ? { command: incoming.command ?? existing.command }
+      : {}),
+    ...(incoming.mcpServer ?? existing.mcpServer
+      ? { mcpServer: incoming.mcpServer ?? existing.mcpServer }
+      : {}),
+    ...(incoming.mcpTool ?? existing.mcpTool
+      ? { mcpTool: incoming.mcpTool ?? existing.mcpTool }
+      : {}),
+    ...(incoming.parentToolCallId ?? existing.parentToolCallId
+      ? {
+          parentToolCallId:
+            incoming.parentToolCallId ?? existing.parentToolCallId,
+        }
+      : {}),
+    ...(delegatedChildSessionId ? { delegatedChildSessionId } : {}),
+    ...(subagentSessionId ? { subagentSessionId } : {}),
+    ...(originChildSessionId ? { originChildSessionId } : {}),
+    ...(incoming.subagentProgress ?? existing.subagentProgress
+      ? {
+          subagentProgress:
+            incoming.subagentProgress ?? existing.subagentProgress,
+        }
+      : {}),
+    ...(incoming.nestedToolCalls ?? existing.nestedToolCalls
+      ? {
+          nestedToolCalls: incoming.nestedToolCalls ?? existing.nestedToolCalls,
+        }
+      : {}),
+  };
+  if (isStreaming) merged.streaming = true;
+  else delete merged.streaming;
+  return merged;
+}
+
+function mergeDshStepIntoSubagentProgress(
+  existingProgress: SubagentProgressSummary | undefined,
+  step: SubagentStepPreview,
+  eventTs: number,
+): SubagentProgressSummary {
+  const prevRecent = existingProgress?.recentSteps
+    ? existingProgress.recentSteps.map((s) => ({ ...s }))
+    : [];
+  const existingIdx = prevRecent.findIndex((s) => s.id === step.id);
+  let completedSteps = existingProgress?.completedSteps ?? 0;
+  let runningSteps = existingProgress?.runningSteps ?? 0;
+  let failedSteps = existingProgress?.failedSteps ?? 0;
+  let totalSteps = existingProgress?.totalSteps ?? 0;
+
+  let nextStep = step;
+  if (existingIdx >= 0) {
+    const prev = prevRecent[existingIdx]!;
+    if (prev.status !== step.status) {
+      if (prev.status === "running") runningSteps = Math.max(0, runningSteps - 1);
+      else if (prev.status === "done")
+        completedSteps = Math.max(0, completedSteps - 1);
+      else if (prev.status === "error")
+        failedSteps = Math.max(0, failedSteps - 1);
+      if (step.status === "running") runningSteps += 1;
+      else if (step.status === "done") completedSteps += 1;
+      else if (step.status === "error") failedSteps += 1;
+    }
+    nextStep = {
+      ...prev,
+      ...step,
+      name: step.name && step.name !== "tool" ? step.name : prev.name,
+      toolKind: step.toolKind !== "other" ? step.toolKind : prev.toolKind,
+      summary:
+        step.summary &&
+        (isGenericStreamingSummary(prev.summary, prev.name) ||
+          !isGenericStreamingSummary(step.summary, step.name))
+          ? step.summary
+          : prev.summary || step.summary,
+    };
+    prevRecent[existingIdx] = nextStep;
+  } else {
+    totalSteps += 1;
+    if (step.status === "running") runningSteps += 1;
+    else if (step.status === "done") completedSteps += 1;
+    else if (step.status === "error") failedSteps += 1;
+    prevRecent.push(nextStep);
+  }
+
+  const recentSteps =
+    prevRecent.length > MAX_STREAMING_SUBAGENT_STEPS
+      ? prevRecent.slice(-MAX_STREAMING_SUBAGENT_STEPS)
+      : prevRecent;
+  const latestSummary = nextStep.summary || nextStep.name;
+  let activeAction: string | undefined;
+  if (nextStep.status === "running") {
+    activeAction = latestSummary;
+  } else {
+    for (let i = recentSteps.length - 1; i >= 0; i -= 1) {
+      const candidate = recentSteps[i]!;
+      if (candidate.status === "running") {
+        activeAction = candidate.summary || candidate.name;
+        break;
+      }
+    }
+  }
+  return {
+    ...(activeAction ? { activeAction } : {}),
+    completedSteps,
+    runningSteps,
+    failedSteps,
+    totalSteps,
+    ...(latestSummary ? { latestSummary } : {}),
+    lastUpdatedMs: eventTs,
+    recentSteps,
+  };
+}
+
+function mergeDshNestedToolCall(
+  existingNested: readonly ToolCallItem[] | undefined,
+  incoming: ToolCallItem,
+): readonly ToolCallItem[] {
+  const list = existingNested ? existingNested.map((t) => ({ ...t })) : [];
+  const idx = list.findIndex((t) => t.id === incoming.id);
+  if (idx >= 0) {
+    list[idx] = mergeStreamingToolItem(list[idx]!, incoming);
+  } else {
+    list.push({ ...incoming, status: "running" });
+  }
+  return list.length > MAX_STREAMING_NESTED_TOOLS
+    ? list.slice(-MAX_STREAMING_NESTED_TOOLS)
+    : list;
+}
+
+function findCurrentTurnToolCall(
+  list: readonly MessageItem[],
+  predicate: (tool: ToolCallItem) => boolean,
+): { readonly msg: MessageItem; readonly tool: ToolCallItem } | null {
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const msg = list[i];
+    if (!msg) continue;
+    if (msg.role === "user") break;
+    if (msg.role !== "assistant" || msg.receipt || msg.systemContext) continue;
+    if (msg.blocks) {
+      for (let bi = msg.blocks.length - 1; bi >= 0; bi -= 1) {
+        const blk = msg.blocks[bi];
+        if (blk?.kind !== "tools") continue;
+        for (let ti = blk.tools.length - 1; ti >= 0; ti -= 1) {
+          const t = blk.tools[ti]!;
+          if (predicate(t)) return { msg, tool: t };
+        }
+      }
+    }
+    const calls = msg.toolCalls ?? msg.tools;
+    if (calls) {
+      for (let ti = calls.length - 1; ti >= 0; ti -= 1) {
+        const t = calls[ti]!;
+        if (predicate(t)) return { msg, tool: t };
+      }
+    }
+  }
+  return null;
+}
+
+function writeUpdatedToolOnMessage(
+  msg: MessageItem,
+  updated: ToolCallItem,
+  previousId?: string,
+): void {
+  const matchId = (id: string): boolean =>
+    id === updated.id || (previousId !== undefined && id === previousId);
+
+  const calls = [...(msg.toolCalls ?? msg.tools ?? [])];
+  const idx = calls.findIndex((t) => matchId(t.id));
+  if (idx >= 0) {
+    calls[idx] = { ...updated };
+    if (previousId && previousId !== updated.id) {
+      const dupIdx = calls.findIndex((t, i) => i !== idx && t.id === updated.id);
+      if (dupIdx >= 0) calls.splice(dupIdx, 1);
+    }
+  } else {
+    calls.push({ ...updated });
+  }
+  msg.toolCalls = calls;
+  msg.tools = calls.map((t) => ({ ...t }));
+
+  const patchBlockList = (
+    blocks: MessageItem["blocks"],
+    appendIfMissing: boolean,
+  ): MessageItem["blocks"] => {
+    if (!blocks) {
+      return appendIfMissing
+        ? [{ kind: "tools", tools: [{ ...updated }] }]
+        : undefined;
+    }
+    let replaced = false;
+    for (let bi = blocks.length - 1; bi >= 0; bi -= 1) {
+      const blk = blocks[bi];
+      if (!blk || blk.kind !== "tools") continue;
+      const ti = blk.tools.findIndex((t) => matchId(t.id));
+      if (ti >= 0) {
+        blk.tools[ti] = { ...updated };
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced && appendIfMissing) {
+      const last = blocks[blocks.length - 1];
+      if (last?.kind === "tools") {
+        last.tools.push({ ...updated });
+      } else {
+        blocks.push({ kind: "tools", tools: [{ ...updated }] });
+      }
+    }
+    return blocks;
+  };
+
+  msg.blocks = patchBlockList(msg.blocks, true);
+  if (msg.committedBlocks) {
+    msg.committedBlocks = patchBlockList(msg.committedBlocks, false);
+  }
+}
+
 function appendStreamingToolCall(
   state: DesktopSnapshot,
   sessionId: string,
@@ -638,23 +1028,272 @@ function appendStreamingToolCall(
   eventTime?: number,
 ): void {
   recordToolCallStart(state, sessionId, tool.id, undefined, eventTime);
-  const target = ensureStreamingAssistant(state, sessionId, batchSeq);
-  const calls = [...(target.toolCalls ?? target.tools ?? [])],
-    idx = calls.findIndex((t) => t.id === tool.id);
-  if (idx >= 0) calls[idx] = { ...calls[idx]!, ...tool, status: "running" };
-  else calls.push({ ...tool, status: "running" });
-  target.toolCalls = calls;
-  target.tools = calls.map((t) => ({ ...t }));
-  const blocks = target.blocks ?? [],
-    last = blocks[blocks.length - 1];
-  if (last?.kind === "tools") {
-    const bi = last.tools.findIndex((t) => t.id === tool.id);
-    if (bi >= 0)
-      last.tools[bi] = { ...last.tools[bi]!, ...tool, status: "running" };
-    else last.tools.push({ ...tool, status: "running" });
-  } else
-    blocks.push({ kind: "tools", tools: [{ ...tool, status: "running" }] });
-  target.blocks = blocks;
+  const existingList = state.messagesBySession[sessionId] ?? [];
+  const effectiveOriginChildId =
+    tool.originChildSessionId && tool.originChildSessionId !== sessionId
+      ? tool.originChildSessionId
+      : undefined;
+  const effectiveParentCallId = tool.parentToolCallId;
+
+  const existingTopLevel = findCurrentTurnToolCall(
+    existingList,
+    (t) => t.id === tool.id,
+  );
+
+  // Route DSH live subagent-originated tool calls (`originChildSessionId` /
+  // `parentToolCallId`) cleanly into the parent delegation's `subagentProgress`
+  // (and `nestedToolCalls` when matched by `parentToolCallId`) instead of
+  // leaking flat rows into parent `{ kind: "tools" }`.
+  if (!existingTopLevel && (effectiveOriginChildId || effectiveParentCallId)) {
+    let matchedBy: "parentToolCallId" | "originChildId" | undefined;
+    let parentHit = effectiveParentCallId
+      ? findCurrentTurnToolCall(
+          existingList,
+          (t) => t.id === effectiveParentCallId,
+        )
+      : null;
+    if (parentHit) {
+      matchedBy = "parentToolCallId";
+    } else if (effectiveOriginChildId) {
+      const syntheticId = `${SYNTHETIC_DSH_SUBAGENT_PREFIX}${effectiveOriginChildId}`;
+      parentHit = findCurrentTurnToolCall(
+        existingList,
+        (t) =>
+          t.delegatedChildSessionId === effectiveOriginChildId ||
+          (t.subagentSessionId === effectiveOriginChildId &&
+            !t.originChildSessionId) ||
+          t.id === syntheticId,
+      );
+      if (parentHit) matchedBy = "originChildId";
+    }
+
+    if (parentHit || effectiveOriginChildId) {
+      const parentMsg =
+        parentHit?.msg ?? ensureStreamingAssistant(state, sessionId, batchSeq);
+      const parentTool: ToolCallItem = parentHit?.tool ?? {
+        id: `${SYNTHETIC_DSH_SUBAGENT_PREFIX}${effectiveOriginChildId!}`,
+        name: "subagent",
+        toolKind: "subagent",
+        delegatedChildSessionId: effectiveOriginChildId!,
+        subagentSessionId: effectiveOriginChildId!,
+        status: "running",
+        durationMs: 0,
+        summary: SYNTHETIC_DSH_SUBAGENT_SUMMARY,
+      };
+      const step: SubagentStepPreview = {
+        id: tool.id,
+        name: tool.name,
+        toolKind: tool.toolKind ?? "other",
+        summary: tool.summary || tool.name,
+        status: tool.status,
+      };
+      const nextProgress = mergeDshStepIntoSubagentProgress(
+        parentTool.subagentProgress,
+        step,
+        eventTime ?? Date.now(),
+      );
+      const useNested = Boolean(
+        effectiveParentCallId &&
+          (matchedBy === "parentToolCallId" ||
+            parentTool.id === effectiveParentCallId),
+      );
+      const nextNested = useNested
+        ? mergeDshNestedToolCall(parentTool.nestedToolCalls, tool)
+        : parentTool.nestedToolCalls;
+      const boundChildId =
+        parentTool.delegatedChildSessionId ??
+        (matchedBy === "parentToolCallId" ? effectiveOriginChildId : undefined);
+      const updatedParent: ToolCallItem = {
+        ...parentTool,
+        ...(boundChildId
+          ? {
+              delegatedChildSessionId: boundChildId,
+              subagentSessionId: boundChildId,
+            }
+          : {}),
+        subagentProgress: nextProgress,
+        ...(nextNested ? { nestedToolCalls: nextNested } : {}),
+      };
+      writeUpdatedToolOnMessage(parentMsg, updatedParent);
+      return;
+    }
+  }
+
+  // Upgrade synthetic `subagent:<childId>` placeholder in-place when the real
+  // delegation tool call arrives for that child session.
+  const delegatedId = tool.delegatedChildSessionId;
+  if (!existingTopLevel && delegatedId) {
+    const syntheticId = `${SYNTHETIC_DSH_SUBAGENT_PREFIX}${delegatedId}`;
+    const syntheticHit =
+      syntheticId !== tool.id
+        ? findCurrentTurnToolCall(existingList, (t) => t.id === syntheticId)
+        : null;
+    if (syntheticHit) {
+      const upgraded = mergeStreamingToolItem(
+        {
+          ...syntheticHit.tool,
+          id: tool.id,
+          name: tool.name,
+          summary: tool.summary,
+        },
+        tool,
+      );
+      writeUpdatedToolOnMessage(syntheticHit.msg, upgraded, syntheticId);
+      return;
+    }
+  }
+
+  const target =
+    existingTopLevel?.msg ?? ensureStreamingAssistant(state, sessionId, batchSeq);
+  const nextTool = existingTopLevel
+    ? mergeStreamingToolItem(existingTopLevel.tool, tool)
+    : { ...tool, status: "running" as const };
+  writeUpdatedToolOnMessage(target, nextTool);
+}
+
+function applyToolOutputDeltaToItem(
+  item: ToolCallItem,
+  channel: "stdout" | "stderr" | "log",
+  chunk: string,
+): ToolCallItem {
+  const nextTail = appendBoundedUtf8Tail(
+    item.outputTail,
+    chunk,
+    TOOL_OUTPUT_TAIL_MAX_BYTES,
+  );
+  const prevView =
+    item.viewPayload?.kind === "execute" ? item.viewPayload : undefined;
+  const command =
+    prevView?.command || item.command || item.summary || item.name;
+  const nextStdout =
+    channel === "stderr"
+      ? prevView?.stdout
+      : appendBoundedUtf8Tail(
+          prevView?.stdout,
+          chunk,
+          TOOL_OUTPUT_TAIL_MAX_BYTES,
+        );
+  const nextStderr =
+    channel === "stderr"
+      ? appendBoundedUtf8Tail(
+          prevView?.stderr,
+          chunk,
+          TOOL_OUTPUT_TAIL_MAX_BYTES,
+        )
+      : prevView?.stderr;
+  const nextCombined = appendBoundedUtf8Tail(
+    prevView?.combined ?? item.outputTail,
+    chunk,
+    TOOL_OUTPUT_TAIL_MAX_BYTES,
+  );
+  const truncated =
+    prevView?.truncated === true ||
+    nextTail.truncated ||
+    nextCombined.truncated ||
+    (typeof nextStdout === "object" && nextStdout !== null && nextStdout.truncated) ||
+    (typeof nextStderr === "object" && nextStderr !== null && nextStderr.truncated);
+
+  const stdoutText =
+    typeof nextStdout === "object" && nextStdout !== null
+      ? nextStdout.text
+      : nextStdout;
+  const stderrText =
+    typeof nextStderr === "object" && nextStderr !== null
+      ? nextStderr.text
+      : nextStderr;
+
+  const nextViewPayload: MetisToolViewPayload = {
+    kind: "execute",
+    command,
+    ...(prevView?.cwd ? { cwd: prevView.cwd } : {}),
+    ...(stdoutText !== undefined ? { stdout: stdoutText } : {}),
+    ...(stderrText !== undefined ? { stderr: stderrText } : {}),
+    combined: nextCombined.text,
+    ...(prevView?.exitCode !== undefined
+      ? { exitCode: prevView.exitCode }
+      : item.exitCode !== undefined
+        ? { exitCode: item.exitCode }
+        : {}),
+    ...(truncated ? { truncated: true } : {}),
+  };
+
+  return {
+    ...item,
+    outputTail: nextTail.text,
+    streaming: true,
+    viewPayload: nextViewPayload,
+  };
+}
+
+function appendStreamingToolOutput(
+  state: DesktopSnapshot,
+  sessionId: string,
+  callId: string,
+  channel: "stdout" | "stderr" | "log",
+  text: string,
+): boolean {
+  const list = state.messagesBySession[sessionId];
+  if (!list || list.length === 0) return false;
+
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const msg = list[i];
+    if (!msg) continue;
+    if (msg.role === "user") break;
+    if (msg.role !== "assistant" || msg.receipt || msg.systemContext) continue;
+
+    let updated = false;
+    const patchList = (items: ToolCallItem[] | undefined): boolean => {
+      if (!items) return false;
+      for (let ti = items.length - 1; ti >= 0; ti -= 1) {
+        const tc = items[ti]!;
+        if (tc.id === callId) {
+          items[ti] = applyToolOutputDeltaToItem(tc, channel, text);
+          return true;
+        }
+        if (tc.nestedToolCalls && tc.nestedToolCalls.length > 0) {
+          const ni = tc.nestedToolCalls.findIndex((n) => n.id === callId);
+          if (ni >= 0) {
+            const nextNested = tc.nestedToolCalls.map((n) => ({ ...n }));
+            nextNested[ni] = applyToolOutputDeltaToItem(
+              nextNested[ni]!,
+              channel,
+              text,
+            );
+            items[ti] = { ...tc, nestedToolCalls: nextNested };
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    if (msg.toolCalls && patchList(msg.toolCalls)) {
+      updated = true;
+      if (msg.tools) msg.tools = msg.toolCalls.map((t) => ({ ...t }));
+    } else if (msg.tools && patchList(msg.tools)) {
+      updated = true;
+    }
+
+    const patchBlocks = (blocks: MessageItem["blocks"]): boolean => {
+      if (!blocks) return false;
+      let hit = false;
+      for (let bi = blocks.length - 1; bi >= 0; bi -= 1) {
+        const blk = blocks[bi];
+        if (blk?.kind !== "tools") continue;
+        if (patchList(blk.tools)) {
+          hit = true;
+          break;
+        }
+      }
+      return hit;
+    };
+
+    if (patchBlocks(msg.blocks)) updated = true;
+    if (patchBlocks(msg.committedBlocks)) updated = true;
+
+    if (updated) return true;
+  }
+  return false;
 }
 
 function appendErrorNotice(
@@ -682,6 +1321,7 @@ export const markStepEnded = (
   state: DesktopSnapshot,
   sessionId: string,
 ): void => {
+  clearSessionStreamingToolBuffers(state, sessionId);
   for (const m of state.messagesBySession[sessionId] ?? []) m.streaming = false;
 };
 
@@ -714,7 +1354,41 @@ function recordTurnElapsed(
   starts.delete(sessionId);
 }
 
-function extractToolCallFromStream(payload: unknown): ToolCallItem | null {
+function formatStreamingToolSummary(
+  name: string,
+  partialFields: Readonly<Record<string, string>>,
+  viewPayload: MetisToolViewPayload | undefined,
+): string {
+  const desc = str(partialFields.description);
+  const cmd =
+    str(partialFields.command) ??
+    str(partialFields.cmd) ??
+    str(partialFields.CommandLine) ??
+    (viewPayload?.kind === "execute" ? str(viewPayload.command) : undefined);
+  const target =
+    str(partialFields.file_path) ??
+    str(partialFields.path) ??
+    str(partialFields.target_file) ??
+    str(partialFields.TargetFile) ??
+    str(partialFields.pattern) ??
+    str(partialFields.query) ??
+    str(partialFields.url) ??
+    str(partialFields.skill) ??
+    (viewPayload?.kind === "edit" ? str(viewPayload.path) : undefined) ??
+    (viewPayload?.kind === "read" ? str(viewPayload.path) : undefined) ??
+    (viewPayload?.kind === "skill" ? str(viewPayload.name) : undefined);
+  if (desc && cmd) return `${desc} · ${cmd.slice(0, 72)}`;
+  if (cmd) return cmd.slice(0, 110);
+  if (target) return target.slice(0, 110);
+  if (desc) return desc.slice(0, 110);
+  return name;
+}
+
+function extractToolCallFromStream(
+  state: DesktopSnapshot,
+  sessionId: string,
+  payload: unknown,
+): ToolCallItem | null {
   if (!isRec(payload)) return null;
   const inner = isRec(payload.frame) ? payload.frame : payload;
   const candidate = isRec(inner.tool)
@@ -730,14 +1404,282 @@ function extractToolCallFromStream(payload: unknown): ToolCallItem | null {
     t !== "tool-call-delta"
   )
     return null;
+
   if (t === "tool-call-delta") {
-    const id = str(candidate.id),
-      name = str(candidate.name);
-    return id && name
-      ? { id, name, summary: name, status: "running", durationMs: 0 }
-      : null;
+    const streamState = getStreamingToolState(state, sessionId);
+    const rawIndex = num(candidate.index) ?? num(inner.index);
+    const rawId =
+      str(candidate.id) ?? str(candidate.callId) ?? str(candidate.toolCallId);
+    const resolvedId =
+      rawId ??
+      (rawIndex !== undefined ? streamState.idByIndex.get(rawIndex) : undefined);
+    if (!resolvedId) return null;
+
+    const existing = streamState.byId.get(resolvedId);
+    const rawName = str(candidate.name) ?? str(candidate.toolName);
+    const resolvedName = rawName ?? existing?.name;
+    if (!resolvedName) return null;
+
+    if (rawIndex !== undefined) {
+      streamState.idByIndex.set(rawIndex, resolvedId);
+    }
+
+    let entry = existing;
+    if (!entry) {
+      if (streamState.byId.size >= MAX_STREAMING_TOOL_ENTRIES) {
+        const oldestKey = streamState.byId.keys().next().value;
+        if (oldestKey !== undefined) {
+          const oldest = streamState.byId.get(oldestKey);
+          if (
+            oldest?.index !== undefined &&
+            streamState.idByIndex.get(oldest.index) === oldestKey
+          ) {
+            streamState.idByIndex.delete(oldest.index);
+          }
+          streamState.byId.delete(oldestKey);
+        }
+      }
+      entry = {
+        id: resolvedId,
+        name: resolvedName,
+        ...(rawIndex !== undefined ? { index: rawIndex } : {}),
+        argsBuf: "",
+      };
+      streamState.byId.set(resolvedId, entry);
+    } else {
+      entry.name = resolvedName;
+      if (rawIndex !== undefined) entry.index = rawIndex;
+    }
+
+    const meta = isRec(candidate.meta)
+      ? candidate.meta
+      : isRec(candidate._meta)
+        ? candidate._meta
+        : entry.meta;
+    if (meta) entry.meta = meta;
+
+    const rawToolKind = str(candidate.toolKind) ?? str(candidate.kind);
+    if (rawToolKind) entry.toolKind = rawToolKind;
+
+    const rawOriginChildId =
+      str(candidate.originChildSessionId) ??
+      str(meta?.originChildSessionId) ??
+      entry.originChildSessionId;
+    if (rawOriginChildId) entry.originChildSessionId = rawOriginChildId;
+
+    const rawDelegatedChildId = rawOriginChildId
+      ? undefined
+      : (str(candidate.delegatedChildSessionId) ??
+        str(meta?.delegatedChildSessionId) ??
+        str(meta?.childSessionId) ??
+        str(candidate.childSessionId) ??
+        entry.delegatedChildSessionId);
+    if (rawDelegatedChildId) entry.delegatedChildSessionId = rawDelegatedChildId;
+
+    const parentToolCallId =
+      str(candidate.parentToolCallId) ?? entry.parentToolCallId;
+    if (parentToolCallId) entry.parentToolCallId = parentToolCallId;
+
+    const mcpServer = str(candidate.mcpServer) ?? entry.mcpServer;
+    if (mcpServer) entry.mcpServer = mcpServer;
+    const mcpTool = str(candidate.mcpTool) ?? entry.mcpTool;
+    if (mcpTool) entry.mcpTool = mcpTool;
+
+    const isSubagent = rawOriginChildId
+      ? false
+      : candidate.isSubagent === true ||
+        meta?.isSubagent === true ||
+        Boolean(rawDelegatedChildId) ||
+        entry.isSubagent === true;
+    entry.isSubagent = isSubagent;
+
+    // Accumulate raw arguments delta incrementally (capped safely at 128 KB).
+    const rawDelta =
+      typeof candidate.argumentsDelta === "string"
+        ? candidate.argumentsDelta
+        : typeof candidate.inputDelta === "string"
+          ? candidate.inputDelta
+          : typeof candidate.partialJson === "string"
+            ? candidate.partialJson
+            : undefined;
+    let structuredInputObj: Rec | undefined;
+
+    if (rawDelta !== undefined) {
+      if (rawDelta.length > 0 && !entry.truncated) {
+        const remaining = MAX_STREAMING_TOOL_ARGS_CHARS - entry.argsBuf.length;
+        if (remaining > 0) {
+          if (rawDelta.length <= remaining) {
+            entry.argsBuf += rawDelta;
+          } else {
+            entry.argsBuf += rawDelta.slice(0, remaining);
+            entry.truncated = true;
+          }
+        } else {
+          entry.truncated = true;
+        }
+      }
+    } else {
+      const rawIn =
+        candidate.input !== undefined ? candidate.input : candidate.arguments;
+      if (typeof rawIn === "string" && rawIn.length > 0) {
+        if (!entry.truncated) {
+          if (entry.argsBuf.length > 0 && rawIn.startsWith(entry.argsBuf)) {
+            entry.argsBuf = rawIn.slice(0, MAX_STREAMING_TOOL_ARGS_CHARS);
+            if (rawIn.length > MAX_STREAMING_TOOL_ARGS_CHARS) {
+              entry.truncated = true;
+            }
+          } else {
+            const remaining =
+              MAX_STREAMING_TOOL_ARGS_CHARS - entry.argsBuf.length;
+            if (remaining > 0) {
+              if (rawIn.length <= remaining) {
+                entry.argsBuf += rawIn;
+              } else {
+                entry.argsBuf += rawIn.slice(0, remaining);
+                entry.truncated = true;
+              }
+            } else {
+              entry.truncated = true;
+            }
+          }
+        }
+      } else if (isRec(rawIn)) {
+        structuredInputObj = rawIn;
+        if (entry.argsBuf.length === 0) {
+          try {
+            const serialized = JSON.stringify(rawIn);
+            entry.argsBuf = serialized.slice(0, MAX_STREAMING_TOOL_ARGS_CHARS);
+            if (serialized.length > MAX_STREAMING_TOOL_ARGS_CHARS) {
+              entry.truncated = true;
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+
+    const effectiveRawIn =
+      structuredInputObj ?? (entry.argsBuf.length > 0 ? entry.argsBuf : undefined);
+    const partialFields =
+      entry.argsBuf.length > 0 ? extractPartialJsonStrings(entry.argsBuf) : {};
+
+    const enriched = enrichToolCallFields({
+      name: resolvedName,
+      toolKind: entry.toolKind,
+      status: "running",
+      isSubagent,
+      ...(rawDelegatedChildId
+        ? { delegatedChildSessionId: rawDelegatedChildId }
+        : {}),
+      ...(rawOriginChildId ? { originChildSessionId: rawOriginChildId } : {}),
+      ...(parentToolCallId ? { parentToolCallId } : {}),
+      rawInput: effectiveRawIn,
+      ...(entry.argsBuf.length > 0
+        ? { inputPreview: entry.argsBuf.slice(0, 4000) }
+        : {}),
+      locations: candidate.locations,
+      diff: candidate.diff,
+      viewPayload: candidate.viewPayload ?? meta?.viewPayload,
+      command: candidate.command,
+      ...(mcpServer ? { mcpServer } : {}),
+      ...(mcpTool ? { mcpTool } : {}),
+      ...(meta ? { meta } : {}),
+    });
+
+    const streamingViewPayload =
+      (entry.argsBuf.length > 0
+        ? buildStreamingToolViewPayload(
+            resolvedName,
+            entry.argsBuf,
+            enriched.toolKind,
+          )
+        : undefined) ?? enriched.viewPayload;
+
+    const streamingDiff =
+      enriched.diff ??
+      (streamingViewPayload?.kind === "edit"
+        ? {
+            ...(streamingViewPayload.path
+              ? { path: streamingViewPayload.path }
+              : {}),
+            ...(streamingViewPayload.unified !== undefined
+              ? { unified: streamingViewPayload.unified }
+              : {}),
+            ...(streamingViewPayload.before !== undefined
+              ? { before: streamingViewPayload.before }
+              : {}),
+            ...(streamingViewPayload.after !== undefined
+              ? { after: streamingViewPayload.after }
+              : {}),
+            ...(streamingViewPayload.added !== undefined
+              ? { added: streamingViewPayload.added }
+              : {}),
+            ...(streamingViewPayload.removed !== undefined
+              ? { removed: streamingViewPayload.removed }
+              : {}),
+          }
+        : undefined);
+
+    const streamingPath =
+      streamingViewPayload?.kind === "edit" ||
+      streamingViewPayload?.kind === "read" ||
+      streamingViewPayload?.kind === "skill"
+        ? streamingViewPayload.path
+        : undefined;
+    const streamingLocations =
+      enriched.locations ??
+      (streamingPath ? [{ path: streamingPath }] : undefined);
+
+    const streamingCommand =
+      enriched.command ??
+      (streamingViewPayload?.kind === "execute"
+        ? streamingViewPayload.command
+        : undefined);
+
+    const summary = formatStreamingToolSummary(
+      resolvedName,
+      partialFields,
+      streamingViewPayload,
+    );
+
+    return {
+      id: resolvedId,
+      name: resolvedName,
+      summary,
+      status: "running",
+      streaming: true,
+      durationMs: 0,
+      ...(entry.argsBuf.length > 0
+        ? { inputPreview: entry.argsBuf.slice(0, 4000) }
+        : {}),
+      toolKind: enriched.toolKind,
+      ...(streamingLocations ? { locations: streamingLocations } : {}),
+      ...(streamingDiff ? { diff: streamingDiff } : {}),
+      ...(streamingViewPayload ? { viewPayload: streamingViewPayload } : {}),
+      ...(streamingCommand ? { command: streamingCommand } : {}),
+      ...(enriched.mcpServer ? { mcpServer: enriched.mcpServer } : {}),
+      ...(enriched.mcpTool ? { mcpTool: enriched.mcpTool } : {}),
+      ...(enriched.parentToolCallId
+        ? { parentToolCallId: enriched.parentToolCallId }
+        : {}),
+      ...(enriched.delegatedChildSessionId
+        ? {
+            delegatedChildSessionId: enriched.delegatedChildSessionId,
+            subagentSessionId: enriched.delegatedChildSessionId,
+          }
+        : {}),
+      ...(enriched.originChildSessionId
+        ? { originChildSessionId: enriched.originChildSessionId }
+        : {}),
+    };
   }
-  return extractContentText([candidate]).tools[0] ?? null;
+
+  const fullTool = extractContentText([candidate]).tools[0] ?? null;
+  if (fullTool) {
+    clearStreamingToolCallBuffer(state, sessionId, fullTool.id);
+  }
+  return fullTool;
 }
 
 function isAssistantTurn(msg: MessageItem): boolean {
@@ -937,6 +1879,13 @@ export function mergeSnapshotMessages(
       );
       if (mergedMedia && mergedMedia.length > 0) {
         candidate.mediaAttachments = mergedMedia;
+      }
+      const mergedParts = mergeOptimisticContentParts(
+        opt.contentParts,
+        candidate.contentParts,
+      );
+      if (mergedParts && mergedParts.length > 0) {
+        candidate.contentParts = mergedParts;
       }
     } else {
       trailingOptimistic.push(opt);
@@ -1230,6 +2179,7 @@ function applySessionSnapshot(
     }
   } else {
     getTurnStarts(state).delete(sessionId);
+    clearSessionStreamingToolBuffers(state, sessionId);
   }
   const cacheInvalidated =
     hooks?.onBeforeSessionSnapshotApply?.(
@@ -1398,6 +2348,10 @@ function upsertWireMessage(
         last.mediaAttachments,
         msg.mediaAttachments,
       );
+      const mergedParts = mergeOptimisticContentParts(
+        last.contentParts,
+        msg.contentParts,
+      );
       list[list.length - 1] = {
         ...msg,
         renderKey: last.renderKey ?? last.id,
@@ -1406,6 +2360,9 @@ function upsertWireMessage(
           : {}),
         ...(mergedMedia && mergedMedia.length > 0
           ? { mediaAttachments: mergedMedia }
+          : {}),
+        ...(mergedParts && mergedParts.length > 0
+          ? { contentParts: mergedParts }
           : {}),
       };
     } else if (msg.role === "assistant") {
@@ -1449,6 +2406,24 @@ function applyStreamChunk(
   batchSeq: number,
   eventTime?: number,
 ): boolean {
+  if (isRec(payload)) {
+    const inner = isRec(payload.frame) ? payload.frame : payload;
+    if (str(inner.deltaKind) === "tool-output") {
+      const callId = str(inner.callId) ?? str(inner.toolCallId);
+      const text =
+        typeof inner.text === "string"
+          ? inner.text
+          : typeof inner.data === "string"
+            ? inner.data
+            : "";
+      const channel: "stdout" | "stderr" | "log" =
+        inner.channel === "stderr" || inner.channel === "log"
+          ? inner.channel
+          : "stdout";
+      if (!callId || text.length === 0) return false;
+      return appendStreamingToolOutput(state, sessionId, callId, channel, text);
+    }
+  }
   let hit = false;
   if (isRec(payload)) {
     const u = isRec(payload.usage)
@@ -1462,7 +2437,7 @@ function applyStreamChunk(
     if (u && session && applyUsageToTelemetry(session.telemetry, u)) hit = true;
     if (u && stampReasoningTokens(state, sessionId, u)) hit = true;
   }
-  const tool = extractToolCallFromStream(payload);
+  const tool = extractToolCallFromStream(state, sessionId, payload);
   if (tool) {
     appendStreamingToolCall(state, sessionId, tool, batchSeq, eventTime);
     hit = true;
@@ -1797,6 +2772,23 @@ export function applySessionEvent(
     hooks?.onSessionSettled?.(sessionId, session?.hostId, "turn_end");
     return true;
   }
+  if (kind === "tool/call") {
+    if (aborting) return false;
+    const data = isRec(payload.data) ? payload.data : payload;
+    const tool = extractContentText([{ ...data, type: "tool-call" }]).tools[0];
+    if (!tool) return false;
+    clearStreamingToolCallBuffer(state, sessionId, tool.id);
+    const serverTime = num(payload.time) ?? num(rawPayload.time) ?? num(data.time);
+    appendStreamingToolCall(
+      state,
+      sessionId,
+      tool,
+      batchSeq,
+      serverTime ?? eventTimestamp,
+    );
+    hooks?.onMessagesMutated?.(sessionId);
+    return true;
+  }
   if (kind === "tool/result" || kind === "tool_result") {
     const data = isRec(payload.data) ? payload.data : payload;
     const toolMsg = isRec(data.message) ? data.message : null;
@@ -1806,6 +2798,7 @@ export function applySessionEvent(
       str(data.toolCallId) ??
       str(data.callId) ??
       str(data.id);
+    clearStreamingToolCallBuffer(state, sessionId, callId);
     const serverResultTime =
       num(payload.time) ??
       num(rawPayload.time) ??
@@ -1852,6 +2845,7 @@ export function applySessionEvent(
       const serverTime =
         num(payload.time) ?? num(rawPayload.time) ?? msg.createdAt;
       for (const tc of msg.toolCalls ?? msg.tools ?? []) {
+        clearStreamingToolCallBuffer(state, sessionId, tc.id);
         recordToolCallStart(
           state,
           sessionId,
@@ -2011,6 +3005,7 @@ export function applyElectronStreamBatch(
             hooks.onMessagesMutated?.(removedSid);
             changed = true;
           }
+          clearSessionStreamingToolBuffers(state, removedSid);
           if (clearSessionErrorsOnState(state, removedSid, { includeAction: true })) {
             changed = true;
           }

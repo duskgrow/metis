@@ -1,7 +1,7 @@
 import { sanitizeExternalElicitationUrl } from '@metis/protocol'
 import {
-  DEFAULT_ZOOM_FACTOR, clampZoomFactor, sanitizeDensity, sanitizeDirectNodes,
-  sanitizeEffortByModel, sanitizeHiddenNodeIds, sanitizeTheme,
+  DEFAULT_ZOOM_FACTOR, clampZoomFactor, sanitizeAtmosphere, sanitizeDensity, sanitizeDirectNodes,
+  sanitizeEffortByModel, sanitizeFontPreset, sanitizeHiddenNodeIds, sanitizeTheme,
   type DesktopConfig, type DesktopConfigStore, type DesktopTheme,
 } from './config-store.js'
 import type { DesktopSnapshot } from './coordinator.js'
@@ -15,7 +15,17 @@ import {
   sanitizeSessionHistoryCacheEntry,
   type SessionHistoryCacheStore,
 } from './session-history-cache-store.js'
+import {
+  sanitizeComposerDraftWriteRequest,
+  type ComposerDraftStore,
+} from './composer-draft-store.js'
 import { StreamCoalescer } from './stream-coalescer.js'
+
+let defaultComposerDraftStore: ComposerDraftStore | undefined
+
+export function setDefaultComposerDraftStore(store: ComposerDraftStore | undefined): void {
+  defaultComposerDraftStore = store
+}
 
 export interface NativeIpcMain {
   handle(channel: string, listener: (_event: unknown, ...args: unknown[]) => unknown): void
@@ -40,6 +50,7 @@ export interface NativeIpcDeps {
   readonly onConfigUpdated?: (patch: DesktopConfigPatch) => Promise<DesktopConfig> | DesktopConfig
   readonly nodeRpc?: NativeNodeRpcAdapter
   readonly sessionHistoryCacheStore?: SessionHistoryCacheStore
+  readonly composerDraftStore?: ComposerDraftStore
   readonly pickLocalDirectory?: (opts: { readonly defaultPath?: string; readonly title?: string }) => Promise<string | null>
   readonly pickLocalFile?: (opts: { readonly defaultPath?: string; readonly title?: string }) => Promise<string | null>
   readonly openLocalPath?: (localPath: string) => Promise<string | void>
@@ -70,6 +81,8 @@ const NON_RPC_CHANNELS = new Set<string>([
   METIS_IPC_CHANNELS.hostsHide, METIS_IPC_CHANNELS.hostsUnhide, METIS_IPC_CHANNELS.hostsRemove,
   METIS_IPC_CHANNELS.cacheReadSession, METIS_IPC_CHANNELS.cacheWriteSession,
   METIS_IPC_CHANNELS.cacheDeleteSession, METIS_IPC_CHANNELS.cacheClearHost,
+  METIS_IPC_CHANNELS.draftsRead, METIS_IPC_CHANNELS.draftsWrite,
+  METIS_IPC_CHANNELS.draftsDelete, METIS_IPC_CHANNELS.draftsClearHost,
   METIS_IPC_CHANNELS.workspacesPickDir, METIS_IPC_CHANNELS.workspacesPickFile, METIS_IPC_CHANNELS.workspacesOpenPath, METIS_IPC_CHANNELS.streamBatch,
 ])
 
@@ -132,6 +145,8 @@ function sanitizeConfigPatch(raw: unknown): DesktopConfigPatch {
   if ('lastActiveNodeId' in raw) patch.lastActiveNodeId = typeof raw.lastActiveNodeId === 'string' ? raw.lastActiveNodeId.trim() || undefined : undefined
   if (typeof raw.zoomFactor === 'number' && Number.isFinite(raw.zoomFactor)) patch.zoomFactor = clampZoomFactor(raw.zoomFactor)
   if ('theme' in raw) { const t = sanitizeTheme(raw.theme); if (t) patch.theme = t }
+  if ('atmosphere' in raw) { const a = sanitizeAtmosphere(raw.atmosphere); if (a) patch.atmosphere = a }
+  if ('fontPreset' in raw) { const f = sanitizeFontPreset(raw.fontPreset); if (f) patch.fontPreset = f }
   if ('defaultDensity' in raw) { const d = sanitizeDensity(raw.defaultDensity); if (d) patch.defaultDensity = d }
   if ('hiddenNodeIds' in raw) { const h = sanitizeHiddenNodeIds(raw.hiddenNodeIds); if (h) patch.hiddenNodeIds = h }
   if ('effortByModel' in raw) { const e = sanitizeEffortByModel(raw.effortByModel); if (e) patch.effortByModel = e }
@@ -147,6 +162,8 @@ export function toConfigStorePatch(patch: DesktopConfigPatch): MutableConfigPatc
   if ('lastActiveNodeId' in patch) next.lastActiveNodeId = patch.lastActiveNodeId
   if (patch.zoomFactor !== undefined) next.zoomFactor = clampZoomFactor(patch.zoomFactor)
   if (patch.theme !== undefined) next.theme = patch.theme
+  if (patch.atmosphere !== undefined) next.atmosphere = patch.atmosphere
+  if (patch.fontPreset !== undefined) next.fontPreset = patch.fontPreset
   if (patch.defaultDensity !== undefined) next.defaultDensity = patch.defaultDensity
   if (patch.hiddenNodeIds !== undefined) next.hiddenNodeIds = [...patch.hiddenNodeIds]
   if (patch.effortByModel !== undefined) next.effortByModel = { ...patch.effortByModel }
@@ -156,6 +173,7 @@ export function toConfigStorePatch(patch: DesktopConfigPatch): MutableConfigPatc
 export function registerNativeIpc(deps: NativeIpcDeps): NativeIpcHandle {
   const registeredChannels: string[] = []
   const now = deps.now ?? (() => Date.now())
+  const composerDraftStore = deps.composerDraftStore ?? defaultComposerDraftStore
   let batchSeq = 0
   let disposed = false
 
@@ -308,6 +326,13 @@ export function registerNativeIpc(deps: NativeIpcDeps): NativeIpcHandle {
         await deps.sessionHistoryCacheStore.clearHost(`direct:${directId}`).catch(() => undefined)
       }
     }
+    if (composerDraftStore) {
+      await composerDraftStore.clearHost(nodeId).catch(() => undefined)
+      if (removedDirect && directId !== nodeId) {
+        await composerDraftStore.clearHost(directId).catch(() => undefined)
+        await composerDraftStore.clearHost(`direct:${directId}`).catch(() => undefined)
+      }
+    }
     return applyHostMutation(patch)
   })
 
@@ -342,6 +367,40 @@ export function registerNativeIpc(deps: NativeIpcDeps): NativeIpcHandle {
     if (!hostId) return INVALID_REQ
     if (!deps.sessionHistoryCacheStore) return { ok: true, data: { cleared: 0 } }
     const cleared = await deps.sessionHistoryCacheStore.clearHost(hostId)
+    return { ok: true, data: { cleared } }
+  })
+
+  bind(METIS_IPC_CHANNELS.draftsRead, async (payload) => {
+    if (!isRecord(payload)) return INVALID_REQ
+    const hostId = optStr(payload, 'hostId')
+    const draftKey = optStr(payload, 'draftKey')
+    if (!hostId || !draftKey) return INVALID_REQ
+    if (!composerDraftStore) return { ok: true, data: null }
+    const entry = await composerDraftStore.read(hostId, draftKey)
+    return { ok: true, data: entry }
+  })
+  bind(METIS_IPC_CHANNELS.draftsWrite, async (payload) => {
+    const req = sanitizeComposerDraftWriteRequest(payload)
+    if (!req) return INVALID_REQ
+    if (!composerDraftStore) return { ok: true, data: { written: false } }
+    const written = await composerDraftStore.write(req.hostId, req.draftKey, req)
+    return { ok: true, data: { written } }
+  })
+  bind(METIS_IPC_CHANNELS.draftsDelete, async (payload) => {
+    if (!isRecord(payload)) return INVALID_REQ
+    const hostId = optStr(payload, 'hostId')
+    const draftKey = optStr(payload, 'draftKey')
+    if (!hostId || !draftKey) return INVALID_REQ
+    if (!composerDraftStore) return { ok: true, data: { deleted: false } }
+    const deleted = await composerDraftStore.delete(hostId, draftKey)
+    return { ok: true, data: { deleted } }
+  })
+  bind(METIS_IPC_CHANNELS.draftsClearHost, async (payload) => {
+    if (!isRecord(payload)) return INVALID_REQ
+    const hostId = optStr(payload, 'hostId')
+    if (!hostId) return INVALID_REQ
+    if (!composerDraftStore) return { ok: true, data: { cleared: 0 } }
+    const cleared = await composerDraftStore.clearHost(hostId)
     return { ok: true, data: { cleared } }
   })
 

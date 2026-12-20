@@ -6,10 +6,14 @@ import { generateDeviceKeyPair } from '@metis/protocol'
 
 export type DesktopTheme = 'system' | 'light' | 'dark'
 export type DesktopDensity = 'compact' | 'standard' | 'detailed'
+export type DesktopAtmosphere = 'stone' | 'slate' | 'dusk'
+export type DesktopFontPreset = 'precision' | 'reading' | 'craft'
 
 export const MIN_ZOOM_FACTOR = 0.75
 export const MAX_ZOOM_FACTOR = 2.0
 export const DEFAULT_ZOOM_FACTOR = 1.0
+export const DEFAULT_ATMOSPHERE: DesktopAtmosphere = 'stone'
+export const DEFAULT_FONT_PRESET: DesktopFontPreset = 'precision'
 
 export interface DesktopSshNodeConfig {
   readonly host: string
@@ -44,6 +48,10 @@ export interface DesktopConfig {
   readonly zoomFactor?: number
   /** Persisted UI color theme preference. Default: 'system'. */
   readonly theme?: DesktopTheme
+  /** Persisted OKLCH atmosphere theme preference. Default: 'stone'. */
+  readonly atmosphere?: DesktopAtmosphere
+  /** Persisted typography preset preference. Default: 'precision'. */
+  readonly fontPreset?: DesktopFontPreset
   /** Default message/list density preference. Default: 'standard'. */
   readonly defaultDensity?: DesktopDensity
   /** Persisted hidden host node IDs excluded from healthy counts/alerts. */
@@ -64,6 +72,14 @@ export function sanitizeTheme(value: unknown): DesktopTheme | undefined {
 
 export function sanitizeDensity(value: unknown): DesktopDensity | undefined {
   return value === 'compact' || value === 'standard' || value === 'detailed' ? value : undefined
+}
+
+export function sanitizeAtmosphere(value: unknown): DesktopAtmosphere | undefined {
+  return value === 'stone' || value === 'slate' || value === 'dusk' ? value : undefined
+}
+
+export function sanitizeFontPreset(value: unknown): DesktopFontPreset | undefined {
+  return value === 'precision' || value === 'reading' || value === 'craft' ? value : undefined
 }
 
 function sanitizeSshNodeConfig(value: unknown): DesktopSshNodeConfig | undefined {
@@ -202,6 +218,8 @@ export class DesktopConfigStore {
           lastActiveNodeId: parsed.lastActiveNodeId,
           zoomFactor: typeof parsed.zoomFactor === 'number' ? clampZoomFactor(parsed.zoomFactor) : DEFAULT_ZOOM_FACTOR,
           theme: sanitizeTheme(parsed.theme) ?? 'system',
+          atmosphere: sanitizeAtmosphere(parsed.atmosphere) ?? DEFAULT_ATMOSPHERE,
+          fontPreset: sanitizeFontPreset(parsed.fontPreset) ?? DEFAULT_FONT_PRESET,
           defaultDensity: sanitizeDensity(parsed.defaultDensity) ?? 'standard',
           hiddenNodeIds: sanitizeHiddenNodeIds(parsed.hiddenNodeIds) ?? [],
           effortByModel: sanitizeEffortByModel(parsed.effortByModel) ?? {},
@@ -221,6 +239,8 @@ export class DesktopConfigStore {
       enableLocalPrivate: true,
       zoomFactor: DEFAULT_ZOOM_FACTOR,
       theme: 'system',
+      atmosphere: DEFAULT_ATMOSPHERE,
+      fontPreset: DEFAULT_FONT_PRESET,
       defaultDensity: 'standard',
       hiddenNodeIds: [],
       effortByModel: {},
@@ -252,6 +272,12 @@ export class DesktopConfigStore {
       theme: 'theme' in patch
         ? (sanitizeTheme(patch.theme) ?? 'system')
         : (current.theme ?? 'system'),
+      atmosphere: 'atmosphere' in patch
+        ? (sanitizeAtmosphere(patch.atmosphere) ?? DEFAULT_ATMOSPHERE)
+        : (current.atmosphere ?? DEFAULT_ATMOSPHERE),
+      fontPreset: 'fontPreset' in patch
+        ? (sanitizeFontPreset(patch.fontPreset) ?? DEFAULT_FONT_PRESET)
+        : (current.fontPreset ?? DEFAULT_FONT_PRESET),
       defaultDensity: 'defaultDensity' in patch
         ? (sanitizeDensity(patch.defaultDensity) ?? 'standard')
         : (current.defaultDensity ?? 'standard'),

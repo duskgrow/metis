@@ -1,4 +1,13 @@
-import { parseSerializedPromptContext } from "./context-serialization";
+import {
+  parseMetisCommandCategory,
+  parseMetisPromptContentParts,
+  type MetisPromptContentPart,
+} from "@metis/protocol/runtime";
+import {
+  expandInlineContextTagsInContentParts,
+  parseInlineContextPartsFromText,
+  parseSerializedPromptContext,
+} from "./context-serialization";
 import { formatClockTime } from "./dsh-normalizers";
 import {
   accumulateUsageToTelemetry,
@@ -18,6 +27,10 @@ import {
 } from "./electron-ipc-types";
 import { formatUserError } from "./error-messages";
 import { upsertCommandReceiptMessage } from "./slash-commands";
+import {
+  classifySlashCommandCategory,
+  enrichToolCallFields,
+} from "./tool-call-classifier";
 import type {
   AssistantBlock,
   HostLifecycleState,
@@ -106,6 +119,54 @@ export function normalizeHostNodes(
 
 const TOOL_INPUT_PREVIEW_LIMIT = 4000;
 const TOOL_OUTPUT_PREVIEW_LIMIT = 12000;
+export const TOOL_OUTPUT_TAIL_MAX_BYTES = 32 * 1024;
+
+/**
+ * Append a text chunk onto an existing UTF-8 tail buffer while strictly keeping
+ * total UTF-8 byte length <= `maxBytes` without splitting surrogate pairs.
+ * Preserves ANSI escape sequences verbatim.
+ */
+export function appendBoundedUtf8Tail(
+  previous: string | undefined,
+  chunk: string,
+  maxBytes = TOOL_OUTPUT_TAIL_MAX_BYTES,
+): { readonly text: string; readonly truncated: boolean } {
+  const combined = previous ? `${previous}${chunk}` : chunk;
+  if (maxBytes <= 0) return { text: "", truncated: combined.length > 0 };
+  // Fast path: worst-case UTF-8 expansion is 3 bytes per UTF-16 code unit.
+  if (combined.length * 3 <= maxBytes) {
+    return { text: combined, truncated: false };
+  }
+  let bytes = 0;
+  let startIdx = combined.length;
+  for (let i = combined.length - 1; i >= 0; i -= 1) {
+    const code = combined.charCodeAt(i);
+    let charBytes: number;
+    let step = 1;
+    if (code >= 0xdc00 && code <= 0xdfff && i > 0) {
+      const prevCode = combined.charCodeAt(i - 1);
+      if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+        charBytes = 4;
+        step = 2;
+      } else {
+        charBytes = 3;
+      }
+    } else if (code <= 0x7f) {
+      charBytes = 1;
+    } else if (code <= 0x7ff) {
+      charBytes = 2;
+    } else {
+      charBytes = 3;
+    }
+    if (bytes + charBytes > maxBytes) {
+      return { text: combined.slice(startIdx), truncated: true };
+    }
+    bytes += charBytes;
+    startIdx = i - (step - 1);
+    if (step === 2) i -= 1;
+  }
+  return { text: combined, truncated: false };
+}
 
 function previewJson(value: unknown, limit = 240): string | undefined {
   if (value === undefined || value === null) return undefined;
@@ -226,13 +287,83 @@ export function extractContentText(content: unknown): {
           `tc-${tools.length + 1}`,
         name = str(block.name) ?? str(block.toolName) ?? "tool";
       const rawIn = block.input !== undefined ? block.input : block.arguments;
+      const meta = isRec(block.meta)
+        ? block.meta
+        : isRec(block._meta)
+          ? block._meta
+          : undefined;
+      const rawOriginChildId =
+        str(block.originChildSessionId) ?? str(meta?.originChildSessionId);
+      const rawDelegatedChildId = rawOriginChildId
+        ? undefined
+        : (str(block.delegatedChildSessionId) ??
+          str(meta?.delegatedChildSessionId) ??
+          str(meta?.childSessionId) ??
+          str(block.childSessionId));
+      const isSubagent = rawOriginChildId
+        ? false
+        : block.isSubagent === true ||
+          meta?.isSubagent === true ||
+          Boolean(rawDelegatedChildId);
+      const summary = formatToolSummary(name, rawIn);
+      const inputPreview = previewJson(rawIn, TOOL_INPUT_PREVIEW_LIMIT);
+      const explicitOutputTail =
+        typeof block.outputTail === "string" && block.outputTail.length > 0
+          ? block.outputTail
+          : typeof meta?.outputTail === "string" && meta.outputTail.length > 0
+            ? meta.outputTail
+            : undefined;
+      const enriched = enrichToolCallFields({
+        name,
+        toolKind: str(block.toolKind) ?? str(block.kind),
+        status: "running",
+        summary,
+        isSubagent,
+        ...(rawDelegatedChildId
+          ? { delegatedChildSessionId: rawDelegatedChildId }
+          : {}),
+        ...(rawOriginChildId ? { originChildSessionId: rawOriginChildId } : {}),
+        ...(str(block.parentToolCallId)
+          ? { parentToolCallId: str(block.parentToolCallId) }
+          : {}),
+        rawInput: rawIn,
+        inputPreview,
+        ...(explicitOutputTail ? { outputTail: explicitOutputTail } : {}),
+        locations: block.locations,
+        diff: block.diff,
+        viewPayload: block.viewPayload ?? meta?.viewPayload,
+        command: block.command,
+        ...(str(block.mcpServer) ? { mcpServer: str(block.mcpServer) } : {}),
+        ...(str(block.mcpTool) ? { mcpTool: str(block.mcpTool) } : {}),
+        ...(meta ? { meta } : {}),
+      });
       const tc: ToolCallItem = {
         id,
         name,
-        summary: formatToolSummary(name, rawIn),
+        summary,
         status: "running",
         durationMs: 0,
-        inputPreview: previewJson(rawIn, TOOL_INPUT_PREVIEW_LIMIT),
+        inputPreview,
+        ...(explicitOutputTail ? { outputTail: explicitOutputTail } : {}),
+        toolKind: enriched.toolKind,
+        ...(enriched.locations ? { locations: enriched.locations } : {}),
+        ...(enriched.diff ? { diff: enriched.diff } : {}),
+        ...(enriched.viewPayload ? { viewPayload: enriched.viewPayload } : {}),
+        ...(enriched.command ? { command: enriched.command } : {}),
+        ...(enriched.mcpServer ? { mcpServer: enriched.mcpServer } : {}),
+        ...(enriched.mcpTool ? { mcpTool: enriched.mcpTool } : {}),
+        ...(enriched.parentToolCallId
+          ? { parentToolCallId: enriched.parentToolCallId }
+          : {}),
+        ...(enriched.delegatedChildSessionId
+          ? {
+              delegatedChildSessionId: enriched.delegatedChildSessionId,
+              subagentSessionId: enriched.delegatedChildSessionId,
+            }
+          : {}),
+        ...(enriched.originChildSessionId
+          ? { originChildSessionId: enriched.originChildSessionId }
+          : {}),
       };
       tools.push(tc);
       pushBlock({ kind: "tools", tools: [{ ...tc }] });
@@ -458,19 +589,173 @@ function extractExitCode(
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
+interface ToolResultEnrichment {
+  readonly isSubagent?: boolean;
+  readonly delegatedChildSessionId?: string;
+  readonly originChildSessionId?: string;
+  readonly parentToolCallId?: string;
+  readonly locations?: unknown;
+  readonly diff?: unknown;
+  readonly viewPayload?: unknown;
+  readonly outputTail?: string;
+  readonly rawOutput?: unknown;
+  readonly meta?: Rec;
+}
+
 function withToolResultPatch(
   item: ToolCallItem,
   status: ToolCallItem["status"],
   outputPreview: string | undefined,
   dur: number | undefined,
   exitCode: number | undefined,
+  resultEnrichment?: ToolResultEnrichment,
 ): ToolCallItem {
+  const effectiveOutputTail =
+    resultEnrichment?.outputTail !== undefined &&
+    resultEnrichment.outputTail.length > 0
+      ? resultEnrichment.outputTail
+      : item.outputTail;
+  const enriched = resultEnrichment
+    ? enrichToolCallFields({
+        name: item.name,
+        toolKind: item.toolKind,
+        status,
+        summary: item.summary,
+        isSubagent: resultEnrichment.isSubagent,
+        delegatedChildSessionId: resultEnrichment.delegatedChildSessionId,
+        originChildSessionId: resultEnrichment.originChildSessionId,
+        parentToolCallId: resultEnrichment.parentToolCallId,
+        inputPreview: item.inputPreview,
+        rawOutput: resultEnrichment.rawOutput,
+        outputPreview,
+        ...(effectiveOutputTail !== undefined
+          ? { outputTail: effectiveOutputTail }
+          : {}),
+        ...(exitCode !== undefined
+          ? { exitCode }
+          : item.exitCode !== undefined
+            ? { exitCode: item.exitCode }
+            : {}),
+        locations: resultEnrichment.locations,
+        diff: resultEnrichment.diff,
+        viewPayload: resultEnrichment.viewPayload,
+        meta: resultEnrichment.meta,
+        existing: item,
+      })
+    : undefined;
+  const delegatedChildSessionId =
+    enriched?.delegatedChildSessionId ?? item.delegatedChildSessionId;
+  const subagentSessionId =
+    delegatedChildSessionId ?? item.subagentSessionId;
+  const originChildSessionId =
+    enriched?.originChildSessionId ?? item.originChildSessionId;
+  const { streaming: _clearedStreaming, ...baseItem } = item;
+  const viewPayload = enriched?.viewPayload ?? item.viewPayload;
   return {
-    ...item,
+    ...baseItem,
     status,
+    ...(status === "running" && item.streaming ? { streaming: true } : {}),
     ...(outputPreview !== undefined ? { outputPreview } : {}),
+    ...(effectiveOutputTail !== undefined
+      ? { outputTail: effectiveOutputTail }
+      : {}),
     ...(dur !== undefined ? { durationMs: Math.max(0, Math.round(dur)) } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(enriched ? { toolKind: enriched.toolKind } : {}),
+    ...(enriched?.locations ? { locations: enriched.locations } : {}),
+    ...(enriched?.diff ? { diff: enriched.diff } : {}),
+    ...(viewPayload ? { viewPayload } : {}),
+    ...(enriched?.command ? { command: enriched.command } : {}),
+    ...(enriched?.mcpServer ? { mcpServer: enriched.mcpServer } : {}),
+    ...(enriched?.mcpTool ? { mcpTool: enriched.mcpTool } : {}),
+    ...(enriched?.parentToolCallId
+      ? { parentToolCallId: enriched.parentToolCallId }
+      : {}),
+    ...(delegatedChildSessionId ? { delegatedChildSessionId } : {}),
+    ...(subagentSessionId ? { subagentSessionId } : {}),
+    ...(originChildSessionId ? { originChildSessionId } : {}),
+  };
+}
+
+function patchChildToolResultOnParent(
+  parent: ToolCallItem,
+  callId: string,
+  status: ToolCallItem["status"],
+  outputPreview: string | undefined,
+  dur: number | undefined,
+  exitCode: number | undefined,
+  resultEnrichment?: ToolResultEnrichment,
+): ToolCallItem | null {
+  const stepIdx = parent.subagentProgress?.recentSteps.findIndex(
+    (s) => s.id === callId,
+  );
+  const nestedIdx = parent.nestedToolCalls?.findIndex((t) => t.id === callId);
+  const hasStep = stepIdx !== undefined && stepIdx >= 0;
+  const hasNested = nestedIdx !== undefined && nestedIdx >= 0;
+  if (!hasStep && !hasNested) return null;
+
+  let nextProgress = parent.subagentProgress;
+  if (hasStep && parent.subagentProgress) {
+    const prevSteps = parent.subagentProgress.recentSteps.map((s) => ({ ...s }));
+    const prevStep = prevSteps[stepIdx!]!;
+    const prevStatus = prevStep.status;
+    let completedSteps = parent.subagentProgress.completedSteps;
+    let runningSteps = parent.subagentProgress.runningSteps;
+    let failedSteps = parent.subagentProgress.failedSteps;
+    if (prevStatus !== status) {
+      if (prevStatus === "running") runningSteps = Math.max(0, runningSteps - 1);
+      else if (prevStatus === "done")
+        completedSteps = Math.max(0, completedSteps - 1);
+      else if (prevStatus === "error") failedSteps = Math.max(0, failedSteps - 1);
+      if (status === "running") runningSteps += 1;
+      else if (status === "done") completedSteps += 1;
+      else if (status === "error") failedSteps += 1;
+    }
+    prevSteps[stepIdx!] = {
+      ...prevStep,
+      status,
+      ...(dur !== undefined ? { durationMs: Math.max(0, Math.round(dur)) } : {}),
+    };
+    let activeAction: string | undefined;
+    for (let i = prevSteps.length - 1; i >= 0; i -= 1) {
+      const step = prevSteps[i]!;
+      if (step.status === "running") {
+        activeAction = step.summary || step.name;
+        break;
+      }
+    }
+    nextProgress = {
+      ...parent.subagentProgress,
+      ...(activeAction ? { activeAction } : { activeAction: undefined }),
+      completedSteps,
+      runningSteps,
+      failedSteps,
+      recentSteps: prevSteps,
+    };
+    if (!activeAction) {
+      const { activeAction: _drop, ...cleanProgress } = nextProgress;
+      nextProgress = cleanProgress;
+    }
+  }
+
+  let nextNested = parent.nestedToolCalls;
+  if (hasNested && parent.nestedToolCalls) {
+    const copy = parent.nestedToolCalls.map((t) => ({ ...t }));
+    copy[nestedIdx!] = withToolResultPatch(
+      copy[nestedIdx!]!,
+      status,
+      outputPreview,
+      dur,
+      exitCode,
+      resultEnrichment,
+    );
+    nextNested = copy;
+  }
+
+  return {
+    ...parent,
+    ...(nextProgress ? { subagentProgress: nextProgress } : {}),
+    ...(nextNested ? { nestedToolCalls: nextNested } : {}),
   };
 }
 
@@ -481,6 +766,7 @@ function patchToolBlocks(
   outputPreview: string | undefined,
   dur: number | undefined,
   exitCode: number | undefined,
+  resultEnrichment?: ToolResultEnrichment,
 ): void {
   if (!blocks) return;
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
@@ -497,8 +783,27 @@ function patchToolBlocks(
         outputPreview,
         dur,
         exitCode,
+        resultEnrichment,
       );
       if (!callId) break;
+      continue;
+    }
+    if (callId) {
+      for (let ti = blk.tools.length - 1; ti >= 0; ti -= 1) {
+        const patchedParent = patchChildToolResultOnParent(
+          blk.tools[ti]!,
+          callId,
+          status,
+          outputPreview,
+          dur,
+          exitCode,
+          resultEnrichment,
+        );
+        if (patchedParent) {
+          blk.tools[ti] = patchedParent;
+          break;
+        }
+      }
     }
   }
 }
@@ -510,12 +815,16 @@ export interface ToolResultApplyOptions {
 }
 
 export function settleRunningTools(messages: MessageItem[]): void {
+  const settleTool = (tc: ToolCallItem): void => {
+    if (tc.status === "running") tc.status = "done";
+    if (tc.streaming) delete tc.streaming;
+  };
   const settleBlocks = (blocks?: AssistantBlock[]): void => {
     if (!blocks) return;
     for (const blk of blocks) {
       if (blk.kind !== "tools") continue;
       for (const tc of blk.tools) {
-        if (tc.status === "running") tc.status = "done";
+        settleTool(tc);
       }
     }
   };
@@ -524,7 +833,7 @@ export function settleRunningTools(messages: MessageItem[]): void {
     const list = msg.toolCalls ?? msg.tools;
     if (list) {
       for (const tc of list) {
-        if (tc.status === "running") tc.status = "done";
+        settleTool(tc);
       }
       if (msg.tools && msg.toolCalls) {
         msg.tools = msg.toolCalls.map((t) => ({ ...t }));
@@ -567,7 +876,7 @@ export function applyToolResultToMessages(
         : data.result !== undefined
           ? data.result
           : data.output;
-  const extractedRaw = extractToolOutputText(rawOut, TOOL_OUTPUT_PREVIEW_LIMIT);
+  const extractedRaw = extractToolOutputText(rawOut, TOOL_OUTPUT_TAIL_MAX_BYTES * 2);
   const errorText =
     extractToolErrorText(data.error) ?? extractToolErrorText(toolMsg?.error);
   const extracted =
@@ -582,6 +891,17 @@ export function applyToolResultToMessages(
     Boolean(toolMsg?.error);
   const status: ToolCallItem["status"] = isErr ? "error" : "done";
   const dataMeta = isRec(data.meta) ? data.meta : null;
+  const explicitTail =
+    typeof data.outputTail === "string" && data.outputTail.length > 0
+      ? data.outputTail
+      : typeof dataMeta?.outputTail === "string" && dataMeta.outputTail.length > 0
+        ? dataMeta.outputTail
+        : undefined;
+  const outputTail = explicitTail
+    ? appendBoundedUtf8Tail(undefined, explicitTail, TOOL_OUTPUT_TAIL_MAX_BYTES).text
+    : extracted && extracted.length > 500
+      ? appendBoundedUtf8Tail(undefined, extracted, TOOL_OUTPUT_TAIL_MAX_BYTES).text
+      : undefined;
   let dur =
     num(data.durationMs) ??
     num(data.duration) ??
@@ -608,6 +928,38 @@ export function applyToolResultToMessages(
     status,
     extracted ?? errorText,
   );
+  const rawOriginChildId =
+    str(dataMeta?.originChildSessionId) ?? str(data.originChildSessionId);
+  const rawDelegatedChildId = rawOriginChildId
+    ? undefined
+    : (str(data.delegatedChildSessionId) ??
+      str(dataMeta?.delegatedChildSessionId) ??
+      str(dataMeta?.childSessionId) ??
+      str(data.childSessionId) ??
+      (dataMeta?.isSubagent === true ? str(dataMeta?.sessionId) : undefined));
+  const resultEnrichment: ToolResultEnrichment = {
+    isSubagent: rawOriginChildId
+      ? false
+      : data.isSubagent === true ||
+        dataMeta?.isSubagent === true ||
+        Boolean(rawDelegatedChildId),
+    ...(rawDelegatedChildId
+      ? { delegatedChildSessionId: rawDelegatedChildId }
+      : {}),
+    ...(rawOriginChildId ? { originChildSessionId: rawOriginChildId } : {}),
+    ...(str(data.parentToolCallId) ?? str(dataMeta?.parentToolCallId)
+      ? {
+          parentToolCallId:
+            str(data.parentToolCallId) ?? str(dataMeta?.parentToolCallId),
+        }
+      : {}),
+    locations: data.locations ?? dataMeta?.locations,
+    diff: data.diff ?? dataMeta?.diff,
+    viewPayload: data.viewPayload ?? dataMeta?.viewPayload,
+    ...(outputTail !== undefined ? { outputTail } : {}),
+    rawOutput: extractedRaw ?? rawOut,
+    ...(dataMeta ? { meta: dataMeta } : {}),
+  };
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
     if (!msg || msg.role !== "assistant") continue;
@@ -617,26 +969,79 @@ export function applyToolResultToMessages(
       ? list.findIndex((t) => t.id === callId)
       : list.length - 1;
     const hit = hitIdx >= 0 ? list[hitIdx] : undefined;
-    if (!hit) continue;
-    list[hitIdx] = withToolResultPatch(
-      hit,
-      status,
-      outputPreview,
-      dur,
-      exitCode,
-    );
-    if (msg.tools && msg.toolCalls)
-      msg.tools = msg.toolCalls.map((t) => ({ ...t }));
-    patchToolBlocks(msg.blocks, callId, status, outputPreview, dur, exitCode);
-    patchToolBlocks(
-      msg.committedBlocks,
-      callId,
-      status,
-      outputPreview,
-      dur,
-      exitCode,
-    );
-    return true;
+    if (hit) {
+      list[hitIdx] = withToolResultPatch(
+        hit,
+        status,
+        outputPreview,
+        dur,
+        exitCode,
+        resultEnrichment,
+      );
+      if (msg.tools && msg.toolCalls)
+        msg.tools = msg.toolCalls.map((t) => ({ ...t }));
+      patchToolBlocks(
+        msg.blocks,
+        callId,
+        status,
+        outputPreview,
+        dur,
+        exitCode,
+        resultEnrichment,
+      );
+      patchToolBlocks(
+        msg.committedBlocks,
+        callId,
+        status,
+        outputPreview,
+        dur,
+        exitCode,
+        resultEnrichment,
+      );
+      return true;
+    }
+    if (callId) {
+      let patchedNested = false;
+      for (let ti = list.length - 1; ti >= 0; ti -= 1) {
+        const patchedParent = patchChildToolResultOnParent(
+          list[ti]!,
+          callId,
+          status,
+          outputPreview,
+          dur,
+          exitCode,
+          resultEnrichment,
+        );
+        if (patchedParent) {
+          list[ti] = patchedParent;
+          patchedNested = true;
+          break;
+        }
+      }
+      if (patchedNested) {
+        if (msg.tools && msg.toolCalls)
+          msg.tools = msg.toolCalls.map((t) => ({ ...t }));
+        patchToolBlocks(
+          msg.blocks,
+          callId,
+          status,
+          outputPreview,
+          dur,
+          exitCode,
+          resultEnrichment,
+        );
+        patchToolBlocks(
+          msg.committedBlocks,
+          callId,
+          status,
+          outputPreview,
+          dur,
+          exitCode,
+          resultEnrichment,
+        );
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -833,19 +1238,116 @@ export function mergeAssistantMessageIntoList(
             const existingTool = prev.tools[i]!;
             const preserveSettled =
               existingTool.status !== "running" && tc.status === "running";
-            prev.tools[i] = preserveSettled
-              ? {
-                  ...tc,
-                  status: existingTool.status,
-                  durationMs: existingTool.durationMs,
-                  ...(existingTool.outputPreview !== undefined
-                    ? { outputPreview: existingTool.outputPreview }
+            const mergedKind =
+              tc.toolKind && tc.toolKind !== "other"
+                ? tc.toolKind
+                : (existingTool.toolKind ?? tc.toolKind);
+            const mergedDelegatedId =
+              tc.delegatedChildSessionId ?? existingTool.delegatedChildSessionId;
+            const mergedSubagentId =
+              mergedDelegatedId ??
+              tc.subagentSessionId ??
+              existingTool.subagentSessionId;
+            const mergedOriginId =
+              tc.originChildSessionId ?? existingTool.originChildSessionId;
+            const mergedOutputTail = tc.outputTail ?? existingTool.outputTail;
+            const mergedViewPayload = (() => {
+              const incomingVp = tc.viewPayload;
+              const existingVp = existingTool.viewPayload;
+              if (!incomingVp) return existingVp;
+              if (
+                incomingVp.kind === "execute" &&
+                existingVp?.kind === "execute" &&
+                incomingVp.stdout === undefined &&
+                incomingVp.stderr === undefined &&
+                incomingVp.combined === undefined &&
+                (existingVp.stdout !== undefined ||
+                  existingVp.stderr !== undefined ||
+                  existingVp.combined !== undefined)
+              ) {
+                return {
+                  ...existingVp,
+                  command: incomingVp.command || existingVp.command,
+                  ...(incomingVp.cwd !== undefined ? { cwd: incomingVp.cwd } : {}),
+                  ...(incomingVp.exitCode !== undefined
+                    ? { exitCode: incomingVp.exitCode }
                     : {}),
-                  ...(existingTool.exitCode !== undefined
-                    ? { exitCode: existingTool.exitCode }
-                    : {}),
-                }
-              : { ...existingTool, ...tc };
+                };
+              }
+              return incomingVp;
+            })();
+            const mergedBase: ToolCallItem = {
+              ...existingTool,
+              ...tc,
+              ...(mergedKind ? { toolKind: mergedKind } : {}),
+              ...(tc.locations ?? existingTool.locations
+                ? { locations: tc.locations ?? existingTool.locations }
+                : {}),
+              ...(tc.diff ?? existingTool.diff
+                ? { diff: tc.diff ?? existingTool.diff }
+                : {}),
+              ...(mergedViewPayload ? { viewPayload: mergedViewPayload } : {}),
+              ...(mergedOutputTail !== undefined
+                ? { outputTail: mergedOutputTail }
+                : {}),
+              ...(tc.command ?? existingTool.command
+                ? { command: tc.command ?? existingTool.command }
+                : {}),
+              ...(tc.mcpServer ?? existingTool.mcpServer
+                ? { mcpServer: tc.mcpServer ?? existingTool.mcpServer }
+                : {}),
+              ...(tc.mcpTool ?? existingTool.mcpTool
+                ? { mcpTool: tc.mcpTool ?? existingTool.mcpTool }
+                : {}),
+              ...(tc.parentToolCallId ?? existingTool.parentToolCallId
+                ? {
+                    parentToolCallId:
+                      tc.parentToolCallId ?? existingTool.parentToolCallId,
+                  }
+                : {}),
+              ...(mergedDelegatedId
+                ? { delegatedChildSessionId: mergedDelegatedId }
+                : {}),
+              ...(mergedSubagentId ? { subagentSessionId: mergedSubagentId } : {}),
+              ...(mergedOriginId ? { originChildSessionId: mergedOriginId } : {}),
+              ...(tc.subagentProgress ?? existingTool.subagentProgress
+                ? {
+                    subagentProgress:
+                      tc.subagentProgress ?? existingTool.subagentProgress,
+                  }
+                : {}),
+              ...(tc.nestedToolCalls ?? existingTool.nestedToolCalls
+                ? {
+                    nestedToolCalls:
+                      tc.nestedToolCalls ?? existingTool.nestedToolCalls,
+                  }
+                : {}),
+            };
+            if (!preserveSettled && tc.streaming === undefined && !existingTool.outputTail) {
+              delete mergedBase.streaming;
+            }
+            if (preserveSettled) {
+              const { streaming: _dropStreaming, ...settledBase } = mergedBase;
+              prev.tools[i] = {
+                ...settledBase,
+                status: existingTool.status,
+                durationMs: existingTool.durationMs,
+                ...(existingTool.outputPreview !== undefined
+                  ? { outputPreview: existingTool.outputPreview }
+                  : {}),
+                ...(existingTool.outputTail !== undefined
+                  ? { outputTail: existingTool.outputTail }
+                  : {}),
+                ...(existingTool.viewPayload !== undefined
+                  ? { viewPayload: existingTool.viewPayload }
+                  : {}),
+                ...(existingTool.exitCode !== undefined
+                  ? { exitCode: existingTool.exitCode }
+                  : {}),
+              };
+            } else {
+              prev.tools[i] = mergedBase;
+            }
           } else prev.tools.push({ ...tc });
         }
       } else if (blk.kind === "text" && prev?.kind === "text")
@@ -935,6 +1437,130 @@ export function mergeAssistantMessageIntoList(
   list.push(msg);
 }
 
+function extractOrderedUserContentParts(
+  rawContent: unknown,
+  explicitParts?: unknown,
+): MetisPromptContentPart[] | undefined {
+  const parsedExplicit = parseMetisPromptContentParts(explicitParts);
+  if (parsedExplicit && parsedExplicit.length > 0) {
+    return expandInlineContextTagsInContentParts(parsedExplicit);
+  }
+  if (typeof rawContent === "string") {
+    const inlineParsed = parseInlineContextPartsFromText(rawContent);
+    return inlineParsed && inlineParsed.length > 0 ? inlineParsed : undefined;
+  }
+  if (!Array.isArray(rawContent)) return undefined;
+
+  const parts: MetisPromptContentPart[] = [];
+  let hasStructuredOrMedia = false;
+  for (const block of rawContent) {
+    if (typeof block === "string") {
+      if (block.length > 0) parts.push({ type: "text", text: block });
+      continue;
+    }
+    if (!isRec(block)) continue;
+    const type = str(block.type);
+    if (type === "text" && typeof block.text === "string") {
+      if (block.text.length > 0) {
+        parts.push({ type: "text", text: block.text });
+      }
+    } else if (type === "image") {
+      hasStructuredOrMedia = true;
+      const att = isRec(block.attachment) ? block.attachment : undefined;
+      const receiptId =
+        str(att?.attachmentId) ??
+        str(block.attachmentId) ??
+        str(att?.receiptId) ??
+        str(block.receiptId);
+      const mimeType = (
+        str(att?.mediaType) ??
+        str(att?.mimeType) ??
+        str(att?.media_type) ??
+        str(block.mediaType) ??
+        str(block.mimeType) ??
+        str(block.media_type) ??
+        "image/png"
+      ).toLowerCase();
+      const name =
+        str(att?.name) ??
+        str(att?.filename) ??
+        str(block.name) ??
+        str(block.filename) ??
+        "image";
+      const sizeBytes = num(att?.bytes) ?? num(block.bytes) ?? num(block.sizeBytes);
+      const width = num(att?.width) ?? num(block.width);
+      const height = num(att?.height) ?? num(block.height);
+      const rawData =
+        typeof block.data === "string" && block.data.trim().length > 0
+          ? block.data.trim()
+          : typeof att?.data === "string" && att.data.trim().length > 0
+            ? att.data.trim()
+            : undefined;
+      const previewUrl = buildSafeImageDataUrl(rawData, mimeType);
+      parts.push({
+        type: "image",
+        name,
+        mimeType,
+        ...(rawData ? { dataBase64: rawData } : {}),
+        ...(sizeBytes !== undefined && sizeBytes >= 0
+          ? { sizeBytes: Math.floor(sizeBytes) }
+          : {}),
+        ...(width !== undefined && width > 0 ? { width: Math.floor(width) } : {}),
+        ...(height !== undefined && height > 0
+          ? { height: Math.floor(height) }
+          : {}),
+        ...(receiptId ? { receiptId } : {}),
+        ...(previewUrl ? { previewUrl } : {}),
+      });
+    } else if (type === "file") {
+      hasStructuredOrMedia = true;
+      const att = isRec(block.attachment) ? block.attachment : undefined;
+      const receiptId =
+        str(att?.attachmentId) ??
+        str(att?.receiptId) ??
+        str(block.attachmentId) ??
+        str(block.receiptId);
+      const name =
+        str(att?.name) ??
+        str(att?.filename) ??
+        str(block.name) ??
+        str(block.filename) ??
+        "文件";
+      const sizeBytes = num(att?.bytes) ?? num(block.bytes) ?? num(block.sizeBytes);
+      const mimeType = (
+        str(att?.mediaType) ??
+        str(att?.mimeType) ??
+        str(att?.media_type) ??
+        str(block.mediaType) ??
+        str(block.mimeType) ??
+        str(block.media_type) ??
+        "application/octet-stream"
+      ).toLowerCase();
+      parts.push({
+        type: "file",
+        name,
+        mimeType,
+        ...(sizeBytes !== undefined && sizeBytes >= 0
+          ? { sizeBytes: Math.floor(sizeBytes) }
+          : {}),
+        ...(receiptId ? { receiptId } : {}),
+      });
+    } else {
+      const parsed = parseMetisPromptContentParts([block]);
+      if (parsed && parsed.length > 0) {
+        hasStructuredOrMedia = true;
+        parts.push(...parsed);
+      }
+    }
+  }
+  if (parts.length === 0) return undefined;
+  const expanded = expandInlineContextTagsInContentParts(parts);
+  const hasNonText =
+    hasStructuredOrMedia || expanded.some((p) => p.type !== "text");
+  if (!hasNonText) return undefined;
+  return expanded;
+}
+
 export function normalizeWireEventMessage(
   entry: unknown,
   fallbackSeq: number,
@@ -960,10 +1586,25 @@ export function normalizeWireEventMessage(
             ? "assistant"
             : null;
   if (!role) return null;
+  const rawUserOrAssistantContent =
+    msgObj.content ?? data.content ?? ev.content ?? data.text ?? ev.text;
   const { text, thinking, tools, blocks, mediaAttachments } = extractContentText(
-    msgObj.content ?? data.content ?? ev.content ?? data.text ?? ev.text,
+    rawUserOrAssistantContent,
   );
-  if (!text && !thinking && tools.length === 0 && mediaAttachments.length === 0)
+  const userContentParts =
+    role === "user"
+      ? extractOrderedUserContentParts(
+          rawUserOrAssistantContent,
+          msgObj.contentParts ?? data.contentParts ?? ev.contentParts,
+        )
+      : undefined;
+  if (
+    !text &&
+    !thinking &&
+    tools.length === 0 &&
+    mediaAttachments.length === 0 &&
+    (!userContentParts || userContentParts.length === 0)
+  )
     return null;
   if (role === "assistant") {
     const usage = isRec(data.usage)
@@ -1014,6 +1655,35 @@ export function normalizeWireEventMessage(
         ...(createdAt ? { createdAt } : {}),
       };
     const parsed = parseSerializedPromptContext(text);
+    const effectiveContentParts =
+      userContentParts && userContentParts.length > 0
+        ? userContentParts
+        : undefined;
+    // Only emit contentParts for DSH user messages when they actually interleave
+    // structured inline parts (pasted_text/file_ref/quote/resource_link) or
+    // interleave media with text in multi-block order (keep legacy single-text +
+    // trailing-media or legacy <metis_context> messages backward-compatible).
+    const hasInlineStructured = Boolean(
+      effectiveContentParts?.some(
+        (p) =>
+          p.type === "pasted_text" ||
+          p.type === "file_ref" ||
+          p.type === "quote" ||
+          p.type === "resource_link",
+      ),
+    );
+    const hasInterleavedMedia = Boolean(
+      effectiveContentParts &&
+        effectiveContentParts.some(
+          (p) => p.type === "image" || p.type === "file",
+        ) &&
+        effectiveContentParts.some((p) => p.type === "text") &&
+        parsed.attachments.length === 0,
+    );
+    const preserveContentParts =
+      Boolean(msgObj.contentParts ?? data.contentParts ?? ev.contentParts) ||
+      hasInlineStructured ||
+      hasInterleavedMedia;
     return {
       id,
       seq,
@@ -1023,6 +1693,9 @@ export function normalizeWireEventMessage(
         ? { attachments: parsed.attachments }
         : {}),
       ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
+      ...(preserveContentParts && effectiveContentParts
+        ? { contentParts: effectiveContentParts }
+        : {}),
       timestamp,
       ...(createdAt ? { createdAt } : {}),
     };
@@ -1142,10 +1815,25 @@ export function normalizeCommandDoneEvent(
       : typeof ev.text === "string"
         ? ev.text.trim()
         : "";
-  const commandName = runInfo?.name?.replace(/^\/+/, "").trim() || undefined;
+  const commandName =
+    (runInfo?.name ?? str(data.name) ?? str(ev.name))
+      ?.replace(/^\/+/, "")
+      .trim() || undefined;
+  const rawArgs =
+    runInfo?.args ??
+    (typeof data.commandArgs === "string"
+      ? data.commandArgs.trim()
+      : undefined) ??
+    (typeof data.args === "string" ? data.args.trim() : undefined) ??
+    (typeof ev.commandArgs === "string" ? ev.commandArgs.trim() : undefined) ??
+    (typeof ev.args === "string" ? ev.args.trim() : undefined);
+  const commandArgs = rawArgs && rawArgs.length > 0 ? rawArgs : undefined;
+  const commandCategory =
+    parseMetisCommandCategory(data.commandCategory ?? ev.commandCategory) ??
+    (commandName ? classifySlashCommandCategory(commandName) : "query");
   const commandLine = commandName
-    ? runInfo?.args
-      ? `/${commandName} ${runInfo.args}`
+    ? commandArgs
+      ? `/${commandName} ${commandArgs}`
       : `/${commandName}`
     : undefined;
   const title = commandName ? `/${commandName}` : "命令执行";
@@ -1187,6 +1875,8 @@ export function normalizeCommandDoneEvent(
       ...(cwd ? { cwd } : {}),
       ...(commandId ? { commandId } : {}),
       ...(commandName ? { commandName } : {}),
+      ...(commandArgs ? { commandArgs } : {}),
+      commandCategory,
       ...(commandLine ? { commandLine } : {}),
     },
   };

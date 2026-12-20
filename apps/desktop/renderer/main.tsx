@@ -1,15 +1,18 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { App } from './App'
+import { App, hydrateAppearanceFromStorage } from './App'
 import { MetisBridgeProvider } from './bridge/context'
 import './styles/tokens.css'
 import './styles/layout.css'
 import './styles/sidebar.css'
 import './styles/controls.css'
 import './styles/composer.css'
+import './styles/composer-editor.css'
 import './styles/statusbar.css'
 import './styles/git-picker.css'
 import './styles/archive-view.css'
+
+hydrateAppearanceFromStorage()
 
 const rootEl = document.getElementById('root')
 if (!rootEl) {

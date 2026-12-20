@@ -9,7 +9,10 @@ import {
 } from "react";
 import {
   AlertCircle,
+  ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Copy,
   FileDiff,
   MessageSquarePlus,
@@ -30,6 +33,8 @@ import type {
   ComposerAttachment,
   DesktopSnapshot,
   DiffFileEntry,
+  DiffHunk,
+  DiffLine,
   InlineDiffComment,
   RendererBridge,
   TurnChangeAnnouncement,
@@ -53,6 +58,8 @@ import {
   type DiffSide,
   type WorkspaceDiffScope,
 } from "./diff-selection-utils";
+import { renderHighlightedLineTokens } from "./code-surface/CodeSurface";
+import { useHighlightedCodeLines } from "./code-surface/lezer-highlighter";
 
 type ExtendedDiffFileEntry = DiffFileEntry & {
   oldPath?: string;
@@ -118,6 +125,7 @@ export interface DiffViewProps {
   isDraftSession?: boolean;
   wide?: boolean;
   active?: boolean;
+  drawerToggleNonce?: number;
   diffRevision?: number;
   gitStatusFingerprint?: string;
   focusedFilePath?: string | null;
@@ -178,9 +186,57 @@ const MAX_LIST_W = 480;
 const MIN_VIEWER_W = 220;
 const KEYBOARD_NUDGE = 20;
 const FILTER_VISIBLE_THRESHOLD = 8;
+const DIFF_LIST_COLLAPSED_STORAGE_KEY = "metis:inspector:diff-list-collapsed";
+const DIFF_LIST_WIDTH_STORAGE_KEY = "metis:inspector:diff-list-width";
 export const DIFF_BRACKET_CHORD_TIMEOUT_MS = 600;
 export const DIFF_AUTO_REFRESH_DEBOUNCE_MS = 350;
 export const DIFF_FINGERPRINT_POLL_MS = 4000;
+
+function loadDiffListCollapsed(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(DIFF_LIST_COLLAPSED_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function saveDiffListCollapsed(collapsed: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      DIFF_LIST_COLLAPSED_STORAGE_KEY,
+      collapsed ? "true" : "false",
+    );
+  } catch {
+    // Ignore storage write failures in restricted environments
+  }
+}
+
+function loadDiffListWidth(): number {
+  if (typeof window === "undefined") return persistedListWidth;
+  try {
+    const raw = window.localStorage.getItem(DIFF_LIST_WIDTH_STORAGE_KEY);
+    if (!raw) return persistedListWidth;
+    const parsed = Number.parseFloat(raw);
+    if (!Number.isFinite(parsed)) return persistedListWidth;
+    return Math.min(MAX_LIST_W, Math.max(MIN_LIST_W, Math.round(parsed)));
+  } catch {
+    return persistedListWidth;
+  }
+}
+
+function saveDiffListWidth(width: number): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      DIFF_LIST_WIDTH_STORAGE_KEY,
+      String(Math.round(width)),
+    );
+  } catch {
+    // Ignore storage write failures in restricted environments
+  }
+}
 
 export function computeGitStatusFingerprint(
   status: WorkspaceGitStatus | null | undefined,
@@ -1222,6 +1278,310 @@ function hydrateDetailFromSummary(
   };
 }
 
+export interface DiffHunkCodeStreams {
+  readonly newCode: string;
+  readonly oldCode: string;
+  readonly hasNewLines: boolean;
+  readonly hasDelLines: boolean;
+  readonly newLineIndexByRow: readonly number[];
+  readonly oldLineIndexByRow: readonly number[];
+}
+
+/**
+ * Splits a diff hunk's stripped source lines into contiguous new-side
+ * (`context` + `add`) and old-side (`context` + `del`) code streams so Lezer
+ * keeps multi-line strings, template literals, and block comments coherent
+ * across both sides of a hunk.
+ */
+export function buildDiffHunkCodeStreams(
+  lines: readonly Pick<DiffLine, "type" | "content">[],
+): DiffHunkCodeStreams {
+  const newLines: string[] = [];
+  const oldLines: string[] = [];
+  const newLineIndexByRow: number[] = new Array(lines.length).fill(-1);
+  const oldLineIndexByRow: number[] = new Array(lines.length).fill(-1);
+  let hasDelLines = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line.type !== "del") {
+      newLineIndexByRow[i] = newLines.length;
+      newLines.push(line.content);
+    } else {
+      hasDelLines = true;
+    }
+    if (line.type !== "add") {
+      oldLineIndexByRow[i] = oldLines.length;
+      oldLines.push(line.content);
+    }
+  }
+
+  return {
+    newCode: newLines.join("\n"),
+    oldCode: oldLines.join("\n"),
+    hasNewLines: newLines.length > 0,
+    hasDelLines,
+    newLineIndexByRow,
+    oldLineIndexByRow,
+  };
+}
+
+interface DiffHunkSectionProps {
+  readonly file: ExtendedDiffFileEntry;
+  readonly hunk: DiffHunk;
+  readonly hIdx: number;
+  readonly isHunkCollapsed: boolean;
+  readonly activeComments: readonly ExtendedInlineDiffComment[];
+  readonly composer: CommentComposerState | null;
+  readonly draftBody: string;
+  readonly flashRowKey: string | null;
+  readonly isRowRangeSelected: (
+    filePath: string,
+    hunkIdx: number,
+    lineIdx: number,
+  ) => boolean;
+  readonly onToggleHunk: (hunkIdx: number, altKey: boolean) => void;
+  readonly onRowMouseEnter: (
+    filePath: string,
+    hunkIdx: number,
+    lineIdx: number,
+  ) => void;
+  readonly onStartGutterDrag: (
+    e: ReactMouseEvent<HTMLElement>,
+    filePath: string,
+    hunkIdx: number,
+    lineIdx: number,
+    startedOnAddBtn: boolean,
+  ) => void;
+  readonly onAddBtnKeyboardClick: (
+    e: ReactMouseEvent<HTMLButtonElement>,
+    file: ExtendedDiffFileEntry,
+    hunkIdx: number,
+    lineIdx: number,
+  ) => void;
+  readonly onRemoveComment: (id: string) => void;
+  readonly onDraftBodyChange: (next: string) => void;
+  readonly onInputKey: (e: ReactKeyboardEvent<HTMLTextAreaElement>) => void;
+  readonly onCancelComposer: () => void;
+  readonly onSubmitComment: () => void;
+}
+
+function DiffHunkSection({
+  file,
+  hunk,
+  hIdx,
+  isHunkCollapsed,
+  activeComments,
+  composer,
+  draftBody,
+  flashRowKey,
+  isRowRangeSelected,
+  onToggleHunk,
+  onRowMouseEnter,
+  onStartGutterDrag,
+  onAddBtnKeyboardClick,
+  onRemoveComment,
+  onDraftBodyChange,
+  onInputKey,
+  onCancelComposer,
+  onSubmitComment,
+}: DiffHunkSectionProps) {
+  const streams = useMemo(
+    () => buildDiffHunkCodeStreams(hunk.lines),
+    [hunk.lines],
+  );
+  const langTarget = file.path || file.oldPath;
+  const highlightNew = !isHunkCollapsed && streams.hasNewLines;
+  const highlightOld = !isHunkCollapsed && streams.hasDelLines;
+  const { lines: newHighlightedLines } = useHighlightedCodeLines(
+    highlightNew ? streams.newCode : "",
+    langTarget,
+    highlightNew,
+  );
+  const { lines: oldHighlightedLines } = useHighlightedCodeLines(
+    highlightOld ? streams.oldCode : "",
+    langTarget,
+    highlightOld,
+  );
+
+  return (
+    <div className={`diff-hunk${isHunkCollapsed ? " collapsed" : ""}`}>
+      <button
+        type="button"
+        className={`diff-hunk-head mono${isHunkCollapsed ? " collapsed" : ""}`}
+        onClick={(e) => onToggleHunk(hIdx, e.altKey)}
+        aria-expanded={!isHunkCollapsed}
+        title={
+          isHunkCollapsed
+            ? "展开变更块（Alt+点击全部切换）"
+            : "折叠变更块（Alt+点击全部切换）"
+        }
+        data-testid={`diff-hunk-toggle-${hIdx}`}
+      >
+        <span className="diff-hunk-chevron" aria-hidden="true">
+          {isHunkCollapsed ? (
+            <ChevronRight size={12} />
+          ) : (
+            <ChevronDown size={12} />
+          )}
+        </span>
+        <span className="diff-hunk-header-text">{hunk.header}</span>
+        {isHunkCollapsed && (
+          <span className="diff-hunk-collapsed-cue tnum">
+            … {hunk.lines.length} 行
+          </span>
+        )}
+      </button>
+      {!isHunkCollapsed &&
+        hunk.lines.map((line, lIdx) => {
+          const rowKey = `${file.path}:${hIdx}:${lIdx}`;
+          const anchorLine = line.newLine ?? line.oldLine ?? 1;
+          const lineComments = activeComments.filter(
+            (c) =>
+              c.filePath === file.path && lineMatchesCommentAnchor(line, c),
+          );
+          const sig =
+            line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
+          const rangeSelected = isRowRangeSelected(file.path, hIdx, lIdx);
+          const flashing = flashRowKey === rowKey;
+          const tokenLine =
+            line.type === "del"
+              ? oldHighlightedLines[streams.oldLineIndexByRow[lIdx] ?? -1]
+              : newHighlightedLines[streams.newLineIndexByRow[lIdx] ?? -1];
+
+          return (
+            <div key={rowKey} className="diff-line-group">
+              <div
+                className={`diff-line mono ${line.type}${rangeSelected ? " range-selected" : ""}${flashing ? " diff-line-flash" : ""}`}
+                data-diff-file={file.path}
+                data-hunk-idx={hIdx}
+                data-line-idx={lIdx}
+                onMouseEnter={() => onRowMouseEnter(file.path, hIdx, lIdx)}
+              >
+                <button
+                  type="button"
+                  className="diff-line-add-btn"
+                  aria-label={`在第 ${anchorLine} 行添加批注`}
+                  title="点击或拖拽添加行内批注"
+                  onMouseDown={(e) =>
+                    onStartGutterDrag(e, file.path, hIdx, lIdx, true)
+                  }
+                  onClick={(e) => onAddBtnKeyboardClick(e, file, hIdx, lIdx)}
+                >
+                  <Plus size={12} />
+                </button>
+                <span
+                  className="diff-ln tnum"
+                  title="拖拽行号范围添加批注"
+                  onMouseDown={(e) =>
+                    onStartGutterDrag(e, file.path, hIdx, lIdx, false)
+                  }
+                >
+                  {line.oldLine ?? ""}
+                </span>
+                <span
+                  className="diff-ln tnum"
+                  title="拖拽行号范围添加批注"
+                  onMouseDown={(e) =>
+                    onStartGutterDrag(e, file.path, hIdx, lIdx, false)
+                  }
+                >
+                  {line.newLine ?? ""}
+                </span>
+                <span className="diff-sig">{sig}</span>
+                <span className="diff-code">
+                  {renderHighlightedLineTokens(tokenLine, line.content)}
+                </span>
+              </div>
+
+              {lineComments.map((c) => (
+                <div
+                  key={c.id}
+                  className="diff-comment-chip"
+                  data-testid="diff-comment-chip"
+                >
+                  <div className="diff-comment-body">
+                    <span className="diff-comment-loc mono">
+                      <MessageSquarePlus
+                        size={11}
+                        style={{ verticalAlign: "-1px", marginRight: 4 }}
+                      />
+                      {formatLineRangeTag(c.line, c.endLine, c.side)}
+                    </span>
+                    <span>{c.body}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-btn icon-btn-sm"
+                    aria-label="删除行内批注"
+                    onClick={() => onRemoveComment(c.id)}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              ))}
+
+              {composer?.anchorRowKey === rowKey && (
+                <div
+                  className="diff-comment-box"
+                  data-testid="diff-comment-composer"
+                >
+                  <div className="diff-comment-box-head">
+                    <span className="diff-comment-loc mono">
+                      <MessageSquarePlus
+                        size={11}
+                        style={{ verticalAlign: "-1px", marginRight: 4 }}
+                      />
+                      {composer.lineLabel}
+                    </span>
+                    <span className="mono">
+                      {getBasename(composer.filePath)}
+                    </span>
+                  </div>
+                  <textarea
+                    className="diff-comment-input"
+                    autoFocus
+                    value={draftBody}
+                    onChange={(e) => onDraftBodyChange(e.target.value)}
+                    onKeyDown={onInputKey}
+                    placeholder={`添加行内批注 (${composer.filePath} ${composer.lineLabel})，Enter 保存…`}
+                  />
+                  <div className="diff-comment-actions">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{
+                        height: 24,
+                        padding: "0 8px",
+                        fontSize: 11.5,
+                      }}
+                      onClick={onCancelComposer}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      style={{
+                        height: 24,
+                        padding: "0 9px",
+                        fontSize: 11.5,
+                      }}
+                      disabled={!draftBody.trim()}
+                      onClick={onSubmitComment}
+                    >
+                      添加批注
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+    </div>
+  );
+}
+
 export function DiffView({
   nodeId,
   workspaceId,
@@ -1230,6 +1590,7 @@ export function DiffView({
   isDraftSession = false,
   wide = false,
   active = true,
+  drawerToggleNonce = 0,
   diffRevision,
   gitStatusFingerprint,
   focusedFilePath,
@@ -1301,9 +1662,18 @@ export function DiffView({
   const [fileDetailError, setFileDetailError] = useState<string | null>(null);
 
   const [listHeight, setListHeight] = useState(persistedListHeight);
-  const [listWidth, setListWidth] = useState(persistedListWidth);
-  const [listCollapsed, setListCollapsed] = useState(false);
+  const [listWidth, setListWidth] = useState<number>(() => loadDiffListWidth());
+  const [listCollapsed, setListCollapsed] = useState<boolean>(() =>
+    loadDiffListCollapsed(),
+  );
+  const [collapsedHunks, setCollapsedHunks] = useState<Set<number>>(
+    () => new Set(),
+  );
   const [dragging, setDragging] = useState(false);
+
+  const listWidthRef = useRef(listWidth);
+  listWidthRef.current = listWidth;
+  const lastDrawerToggleNonceRef = useRef(drawerToggleNonce);
 
   const [composer, setComposer] = useState<CommentComposerState | null>(null);
   const [draftBody, setDraftBody] = useState("");
@@ -1399,7 +1769,7 @@ export function DiffView({
     setFileFilter("");
     setDragging(false);
     dragStartRef.current = null;
-    setListCollapsed(false);
+    setCollapsedHunks(new Set());
     setSummaryState(null);
     setDetailState(null);
     setSummaryError(null);
@@ -2249,6 +2619,7 @@ export function DiffView({
     gutterDragRef.current = null;
     setGutterDrag(null);
     setFlashRowKey(null);
+    setCollapsedHunks(new Set());
     if (
       scrollRef.current &&
       focusedFilePath !== selectedPath &&
@@ -2324,6 +2695,19 @@ export function DiffView({
       return;
     }
 
+    if (focusedLine != null) {
+      const matchPos = findMatchingRowForLine(activeFileDetail, focusedLine);
+      if (matchPos && collapsedHunks.has(matchPos.hunkIdx)) {
+        setCollapsedHunks((prev) => {
+          if (!prev.has(matchPos.hunkIdx)) return prev;
+          const next = new Set(prev);
+          next.delete(matchPos.hunkIdx);
+          return next;
+        });
+        return;
+      }
+    }
+
     handledFocusKeyRef.current = focusKey;
 
     // Keep the focused file visible in the file list
@@ -2377,6 +2761,7 @@ export function DiffView({
     focusedLine,
     focusedNonce,
     activeFileDetail,
+    collapsedHunks,
   ]);
 
   useEffect(() => {
@@ -2403,6 +2788,7 @@ export function DiffView({
       );
       if (start.wide) {
         persistedListWidth = next;
+        listWidthRef.current = next;
         setListWidth(next);
       } else {
         persistedListHeight = next;
@@ -2410,6 +2796,9 @@ export function DiffView({
       }
     };
     const onUp = () => {
+      if (dragStartRef.current?.wide) {
+        saveDiffListWidth(listWidthRef.current);
+      }
       setDragging(false);
       dragStartRef.current = null;
     };
@@ -2454,7 +2843,9 @@ export function DiffView({
   const handleResizerDoubleClick = () => {
     if (wide) {
       persistedListWidth = DEFAULT_LIST_W;
+      listWidthRef.current = DEFAULT_LIST_W;
       setListWidth(DEFAULT_LIST_W);
+      saveDiffListWidth(DEFAULT_LIST_W);
     } else {
       persistedListHeight = DEFAULT_LIST_H;
       setListHeight(DEFAULT_LIST_H);
@@ -2488,24 +2879,61 @@ export function DiffView({
     const next = clampListSize(current + delta, wide, containerSize);
     if (wide) {
       persistedListWidth = next;
+      listWidthRef.current = next;
       setListWidth(next);
+      saveDiffListWidth(next);
     } else {
       persistedListHeight = next;
       setListHeight(next);
     }
   };
 
-  useEffect(() => {
-    if (selectedPath === null) {
-      setListCollapsed(false);
-    }
-  }, [selectedPath]);
-
   const handleToggleList = useCallback(() => {
     setDragging(false);
     dragStartRef.current = null;
-    setListCollapsed((prev) => !prev);
+    setListCollapsed((prev) => {
+      const next = !prev;
+      saveDiffListCollapsed(next);
+      return next;
+    });
   }, []);
+
+  useEffect(() => {
+    if (drawerToggleNonce === lastDrawerToggleNonceRef.current) return;
+    lastDrawerToggleNonceRef.current = drawerToggleNonce;
+    if (drawerToggleNonce > 0 && active && selectedPathRef.current !== null) {
+      handleToggleList();
+    }
+  }, [drawerToggleNonce, active, handleToggleList]);
+
+  const handleToggleAllHunks = useCallback(() => {
+    const file = activeFileRef.current;
+    if (!file || file.hunks.length === 0) return;
+    setCollapsedHunks((prev) => {
+      const allCollapsed = file.hunks.every((_, idx) => prev.has(idx));
+      if (allCollapsed) return new Set();
+      return new Set(file.hunks.map((_, idx) => idx));
+    });
+  }, []);
+
+  const handleToggleHunk = useCallback(
+    (hunkIdx: number, altKey: boolean) => {
+      if (altKey) {
+        handleToggleAllHunks();
+        return;
+      }
+      setCollapsedHunks((prev) => {
+        const next = new Set(prev);
+        if (next.has(hunkIdx)) {
+          next.delete(hunkIdx);
+        } else {
+          next.add(hunkIdx);
+        }
+        return next;
+      });
+    },
+    [handleToggleAllHunks],
+  );
 
   const closePreview = useCallback(() => {
     const prevPath = selectedPathRef.current;
@@ -2517,7 +2945,6 @@ export function DiffView({
     setFlashRowKey(null);
     setDragging(false);
     dragStartRef.current = null;
-    setListCollapsed(false);
     window.getSelection()?.removeAllRanges();
     setSelectedPath(null);
 
@@ -2845,6 +3272,14 @@ export function DiffView({
       }
     }
 
+    if (e.key === "[" && !e.shiftKey && selectedPath !== null) {
+      e.preventDefault();
+      e.stopPropagation();
+      clearPendingBracket();
+      handleToggleList();
+      return;
+    }
+
     if ((e.key === "[" || e.key === "]") && !e.shiftKey && navigableFiles.length > 0) {
       e.preventDefault();
       e.stopPropagation();
@@ -2971,7 +3406,6 @@ export function DiffView({
 
   const switchToWorkingTreeMode = () => {
     if (mode !== "working-tree") {
-      setListCollapsed(false);
       setSelectedPath(null);
       setFileFilter("");
       setMode("working-tree");
@@ -2987,7 +3421,6 @@ export function DiffView({
           ? latestTurnSeq
           : selectedTurnSeq;
     if (effectiveMode !== "turn" || targetSeq !== selectedTurnSeq) {
-      setListCollapsed(false);
       setSelectedPath(null);
       setFileFilter("");
     }
@@ -3168,156 +3601,31 @@ export function DiffView({
           <div className="diff-file-placeholder">无行内差异内容</div>
         ) : (
           file.hunks.map((hunk, hIdx) => (
-            <div key={`${file.path}-h${hIdx}`} className="diff-hunk">
-              <div className="diff-hunk-head mono">{hunk.header}</div>
-              {hunk.lines.map((line, lIdx) => {
-                const rowKey = `${file.path}:${hIdx}:${lIdx}`;
-                const anchorLine = line.newLine ?? line.oldLine ?? 1;
-                const lineComments = activeComments.filter(
-                  (c) =>
-                    c.filePath === file.path &&
-                    lineMatchesCommentAnchor(line, c),
-                );
-                const sig =
-                  line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
-                const rangeSelected = isRowRangeSelected(file.path, hIdx, lIdx);
-                const flashing = flashRowKey === rowKey;
-                return (
-                  <div key={rowKey} className="diff-line-group">
-                    <div
-                      className={`diff-line mono ${line.type}${rangeSelected ? " range-selected" : ""}${flashing ? " diff-line-flash" : ""}`}
-                      data-diff-file={file.path}
-                      data-hunk-idx={hIdx}
-                      data-line-idx={lIdx}
-                      onMouseEnter={() =>
-                        handleRowMouseEnter(file.path, hIdx, lIdx)
-                      }
-                    >
-                      <button
-                        type="button"
-                        className="diff-line-add-btn"
-                        aria-label={`在第 ${anchorLine} 行添加批注`}
-                        title="点击或拖拽添加行内批注"
-                        onMouseDown={(e) =>
-                          startGutterDrag(e, file.path, hIdx, lIdx, true)
-                        }
-                        onClick={(e) =>
-                          handleAddBtnKeyboardClick(e, file, hIdx, lIdx)
-                        }
-                      >
-                        <Plus size={12} />
-                      </button>
-                      <span
-                        className="diff-ln tnum"
-                        title="拖拽行号范围添加批注"
-                        onMouseDown={(e) =>
-                          startGutterDrag(e, file.path, hIdx, lIdx, false)
-                        }
-                      >
-                        {line.oldLine ?? ""}
-                      </span>
-                      <span
-                        className="diff-ln tnum"
-                        title="拖拽行号范围添加批注"
-                        onMouseDown={(e) =>
-                          startGutterDrag(e, file.path, hIdx, lIdx, false)
-                        }
-                      >
-                        {line.newLine ?? ""}
-                      </span>
-                      <span className="diff-sig">{sig}</span>
-                      <span className="diff-code">{line.content || " "}</span>
-                    </div>
-
-                    {lineComments.map((c) => (
-                      <div
-                        key={c.id}
-                        className="diff-comment-chip"
-                        data-testid="diff-comment-chip"
-                      >
-                        <div className="diff-comment-body">
-                          <span className="diff-comment-loc mono">
-                            <MessageSquarePlus
-                              size={11}
-                              style={{ verticalAlign: "-1px", marginRight: 4 }}
-                            />
-                            {formatLineRangeTag(c.line, c.endLine, c.side)}
-                          </span>
-                          <span>{c.body}</span>
-                        </div>
-                        <button
-                          type="button"
-                          className="icon-btn icon-btn-sm"
-                          aria-label="删除行内批注"
-                          onClick={() => onRemoveComment(c.id)}
-                        >
-                          <X size={12} />
-                        </button>
-                      </div>
-                    ))}
-
-                    {composer?.anchorRowKey === rowKey && (
-                      <div
-                        className="diff-comment-box"
-                        data-testid="diff-comment-composer"
-                      >
-                        <div className="diff-comment-box-head">
-                          <span className="diff-comment-loc mono">
-                            <MessageSquarePlus
-                              size={11}
-                              style={{ verticalAlign: "-1px", marginRight: 4 }}
-                            />
-                            {composer.lineLabel}
-                          </span>
-                          <span className="mono">
-                            {getBasename(composer.filePath)}
-                          </span>
-                        </div>
-                        <textarea
-                          className="diff-comment-input"
-                          autoFocus
-                          value={draftBody}
-                          onChange={(e) => setDraftBody(e.target.value)}
-                          onKeyDown={handleInputKey}
-                          placeholder={`添加行内批注 (${composer.filePath} ${composer.lineLabel})，Enter 保存…`}
-                        />
-                        <div className="diff-comment-actions">
-                          <button
-                            type="button"
-                            className="btn-secondary"
-                            style={{
-                              height: 24,
-                              padding: "0 8px",
-                              fontSize: 11.5,
-                            }}
-                            onClick={() => {
-                              setComposer(null);
-                              setDraftBody("");
-                              viewerRef.current?.focus({ preventScroll: true });
-                            }}
-                          >
-                            取消
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-primary"
-                            style={{
-                              height: 24,
-                              padding: "0 9px",
-                              fontSize: 11.5,
-                            }}
-                            disabled={!draftBody.trim()}
-                            onClick={submitComment}
-                          >
-                            添加批注
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+            <DiffHunkSection
+              key={`${file.path}-h${hIdx}`}
+              file={file}
+              hunk={hunk}
+              hIdx={hIdx}
+              isHunkCollapsed={collapsedHunks.has(hIdx)}
+              activeComments={activeComments}
+              composer={composer}
+              draftBody={draftBody}
+              flashRowKey={flashRowKey}
+              isRowRangeSelected={isRowRangeSelected}
+              onToggleHunk={handleToggleHunk}
+              onRowMouseEnter={handleRowMouseEnter}
+              onStartGutterDrag={startGutterDrag}
+              onAddBtnKeyboardClick={handleAddBtnKeyboardClick}
+              onRemoveComment={onRemoveComment}
+              onDraftBodyChange={setDraftBody}
+              onInputKey={handleInputKey}
+              onCancelComposer={() => {
+                setComposer(null);
+                setDraftBody("");
+                viewerRef.current?.focus({ preventScroll: true });
+              }}
+              onSubmitComment={submitComment}
+            />
           ))
         )}
       </article>
@@ -3643,7 +3951,7 @@ export function DiffView({
                     className={`icon-btn icon-btn-sm diff-list-toggle${listCollapsed ? " active" : ""}`}
                     onClick={handleToggleList}
                     aria-label={listCollapsed ? "展开文件列表" : "收起文件列表"}
-                    title={listCollapsed ? "展开文件列表" : "收起文件列表"}
+                    title={listCollapsed ? "展开文件列表 ([)" : "收起文件列表 ([)"}
                     aria-pressed={listCollapsed}
                     data-testid="diff-list-toggle"
                   >
@@ -3687,6 +3995,35 @@ export function DiffView({
                   )}
                 </div>
                 <div className="diff-viewer-head-actions">
+                  {activeFileDetail &&
+                    activeFileDetail.kind !== "binary" &&
+                    activeFileDetail.kind !== "oversized" &&
+                    activeFileDetail.hunks.length > 0 && (() => {
+                      const allHunksCollapsed = activeFileDetail.hunks.every(
+                        (_, idx) => collapsedHunks.has(idx),
+                      );
+                      return (
+                        <button
+                          type="button"
+                          className="inspector-quiet-btn"
+                          onClick={handleToggleAllHunks}
+                          title={
+                            allHunksCollapsed
+                              ? "展开全部变更块（Alt+点击任意块头也可切换）"
+                              : "折叠全部变更块（Alt+点击任意块头也可切换）"
+                          }
+                          aria-label={allHunksCollapsed ? "全部展开" : "全部折叠"}
+                          data-testid="diff-hunks-fold-all"
+                        >
+                          {allHunksCollapsed ? (
+                            <ChevronsUpDown size={12} aria-hidden="true" />
+                          ) : (
+                            <ChevronsDownUp size={12} aria-hidden="true" />
+                          )}
+                          <span>{allHunksCollapsed ? "全部展开" : "全部折叠"}</span>
+                        </button>
+                      );
+                    })()}
                   {selectedFileCommentCount > 0 && (
                     <span
                       className="inspector-badge tnum"

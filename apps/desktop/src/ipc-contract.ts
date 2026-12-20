@@ -18,13 +18,16 @@ import type {
   HostSessionRewindResponse,
   HostSessionsListResponse,
   MetisElicitationAction,
+  MetisPromptContentPart,
   MetisPromptResourceLink,
   SlashCommandExecuteResult,
   SlashCommandListResponse,
 } from "@metis/protocol";
 import type {
+  DesktopAtmosphere,
   DesktopDensity,
   DesktopDirectNodeConfig,
+  DesktopFontPreset,
   DesktopTheme,
 } from "./config-store.js";
 import type { DesktopNodeItem, DesktopSnapshot } from "./coordinator.js";
@@ -32,10 +35,39 @@ import type {
   SessionHistoryCacheEntry,
   SessionHistoryCacheWatermark,
 } from "./session-history-cache-store.js";
+import type {
+  ComposerDraftAttachment,
+  ComposerDraftAttachmentKind,
+  ComposerDraftEntry,
+  ComposerDraftInlineNode,
+  ComposerDraftInlineNodeKind,
+  ComposerDraftKeyInfo,
+  ComposerDraftPayload,
+  ComposerDraftWriteRequest,
+  DiffCommentDraft,
+  PersistedComposerAttachment,
+  PersistedComposerDraftEntry,
+  PersistedComposerInlineNode,
+} from "./composer-draft-store.js";
 
 export type {
+  DesktopAtmosphere,
+  DesktopFontPreset,
+  MetisPromptContentPart,
   SessionHistoryCacheEntry,
   SessionHistoryCacheWatermark,
+  ComposerDraftAttachment,
+  ComposerDraftAttachmentKind,
+  ComposerDraftEntry,
+  ComposerDraftInlineNode,
+  ComposerDraftInlineNodeKind,
+  ComposerDraftKeyInfo,
+  ComposerDraftPayload,
+  ComposerDraftWriteRequest,
+  DiffCommentDraft,
+  PersistedComposerAttachment,
+  PersistedComposerDraftEntry,
+  PersistedComposerInlineNode,
 };
 
 export const METIS_IPC_CHANNELS = {
@@ -156,6 +188,11 @@ export const METIS_IPC_CHANNELS = {
   cacheDeleteSession: "metis:cache:deleteSession",
   cacheClearHost: "metis:cache:clearHost",
 
+  draftsRead: "metis:drafts:read",
+  draftsWrite: "metis:drafts:write",
+  draftsDelete: "metis:drafts:delete",
+  draftsClearHost: "metis:drafts:clearHost",
+
   streamBatch: "metis:stream:batch",
 } as const;
 
@@ -193,6 +230,8 @@ export interface DesktopPublicConfig {
   readonly lastActiveNodeId?: string;
   readonly zoomFactor?: number;
   readonly theme?: DesktopTheme;
+  readonly atmosphere?: DesktopAtmosphere;
+  readonly fontPreset?: DesktopFontPreset;
   readonly defaultDensity?: DesktopDensity;
   readonly hiddenNodeIds?: readonly string[];
   readonly effortByModel?: Readonly<Record<string, string>>;
@@ -206,6 +245,8 @@ export interface DesktopConfigPatch {
   readonly lastActiveNodeId?: string;
   readonly zoomFactor?: number;
   readonly theme?: DesktopTheme;
+  readonly atmosphere?: DesktopAtmosphere;
+  readonly fontPreset?: DesktopFontPreset;
   readonly defaultDensity?: DesktopDensity;
   readonly hiddenNodeIds?: readonly string[];
   readonly effortByModel?: Readonly<Record<string, string>>;
@@ -623,6 +664,7 @@ export interface ChatMessageRequest extends SessionScopedRequest {
   readonly text?: string;
   readonly attachments?: readonly unknown[];
   readonly resourceLinks?: readonly MetisPromptResourceLink[];
+  readonly contentParts?: readonly MetisPromptContentPart[];
   readonly mode?: HostPromptDeliveryMode;
   readonly requestId?: string;
   readonly idempotencyKey?: string;
@@ -631,6 +673,9 @@ export interface ChatMessageRequest extends SessionScopedRequest {
   readonly clientTimeZone?: string;
   readonly async?: boolean;
 }
+export type ChatSendRequest = ChatMessageRequest;
+export type ChatQueueRequest = ChatMessageRequest;
+export type ChatSteerRequest = ChatMessageRequest;
 export interface ChatUploadFileRequest extends NodeScopedRequest {
   readonly sessionId?: string;
   readonly agentId?: string;
@@ -843,6 +888,13 @@ export interface CacheSessionKeyRequest {
   readonly sessionId: string;
 }
 export interface CacheClearHostRequest {
+  readonly hostId: string;
+}
+export interface DraftKeyRequest {
+  readonly hostId: string;
+  readonly draftKey: string;
+}
+export interface DraftClearHostRequest {
   readonly hostId: string;
 }
 
@@ -1064,6 +1116,20 @@ export interface MetisDesktopBridge {
     ): Promise<IpcResult<{ readonly deleted: boolean }>>;
     clearHost(
       req: CacheClearHostRequest,
+    ): Promise<IpcResult<{ readonly cleared: number }>>;
+  };
+  readonly drafts: {
+    read(
+      req: DraftKeyRequest,
+    ): Promise<IpcResult<ComposerDraftEntry | null>>;
+    write(
+      req: ComposerDraftWriteRequest,
+    ): Promise<IpcResult<{ readonly written: boolean }>>;
+    delete(
+      req: DraftKeyRequest,
+    ): Promise<IpcResult<{ readonly deleted: boolean }>>;
+    clearHost(
+      req: DraftClearHostRequest,
     ): Promise<IpcResult<{ readonly cleared: number }>>;
   };
   readonly stream: {

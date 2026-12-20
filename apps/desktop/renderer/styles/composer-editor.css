@@ -1,0 +1,591 @@
+/* CodeMirror 6 Live-Preview Composer — Zed × Linear Editorial Restraint */
+
+.metis-cm-root {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  color: var(--metis-text-primary);
+  font-family: var(--metis-font-sans);
+}
+
+.metis-cm-root.is-disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+
+.metis-cm-root .cm-editor {
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--metis-text-primary);
+  font-family: var(--metis-font-sans);
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+/* Focus ring belongs exclusively on outer .composer-card:focus-within (zero box-in-box). */
+.metis-cm-root .cm-editor.cm-focused,
+.metis-cm-root .cm-content:focus,
+.metis-cm-root .cm-content:focus-visible {
+  outline: none !important;
+  box-shadow: none;
+}
+
+.metis-cm-root .cm-scroller {
+  min-height: 44px;
+  max-height: 220px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  font-family: inherit;
+  line-height: 1.65;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--metis-border-strong) transparent;
+}
+
+.metis-cm-root .cm-scroller::-webkit-scrollbar {
+  width: 6px;
+}
+
+.metis-cm-root .cm-scroller::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.metis-cm-root .cm-scroller::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: color-mix(in oklch, var(--metis-text-muted) 32%, transparent);
+}
+
+.metis-cm-root .cm-scroller::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in oklch, var(--metis-text-muted) 52%, transparent);
+}
+
+.metis-cm-root .cm-content {
+  min-height: 44px;
+  max-height: none;
+  overflow-y: visible;
+  padding: 2px 0;
+  caret-color: var(--metis-accent);
+  font-family: var(--metis-font-sans);
+  font-size: 14px;
+  line-height: 1.65;
+  letter-spacing: 0;
+  text-autospace: normal;
+  text-spacing-trim: trim-start;
+  line-break: strict;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.metis-cm-root .metis-cm-ssr-fallback {
+  white-space: pre-wrap;
+}
+
+.metis-cm-root .cm-line {
+  padding: 0;
+}
+
+.metis-cm-root .cm-placeholder {
+  color: var(--metis-text-muted);
+  pointer-events: none;
+}
+
+.metis-cm-root .cm-cursor,
+.metis-cm-root .cm-dropCursor {
+  border-left-color: var(--metis-accent);
+  border-left-width: 1.5px;
+}
+
+.metis-cm-root .cm-selectionBackground,
+.metis-cm-root .cm-content ::selection {
+  background: var(--metis-selection-bg);
+}
+
+.metis-cm-root .cm-editor:not(.cm-focused) .cm-selectionBackground {
+  background: var(--metis-selection-bg-inactive);
+}
+
+/* Live-Preview Editorial Markdown Typography */
+.metis-cm-root .cm-line.cm-md-h1 {
+  font-size: 1.2em;
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: 0;
+  color: var(--metis-text-primary);
+}
+
+.metis-cm-root .cm-line.cm-md-h2 {
+  font-size: 1.12em;
+  font-weight: 600;
+  line-height: 1.48;
+  letter-spacing: 0;
+  color: var(--metis-text-primary);
+}
+
+.metis-cm-root .cm-line.cm-md-h3 {
+  font-size: 1.05em;
+  font-weight: 600;
+  line-height: 1.52;
+  letter-spacing: 0;
+  color: var(--metis-text-primary);
+}
+
+.metis-cm-root .cm-line.cm-md-h4 {
+  font-size: 1em;
+  font-weight: 600;
+  line-height: 1.58;
+  letter-spacing: 0;
+  color: var(--metis-text-primary);
+}
+
+.metis-cm-root .cm-md-strong {
+  font-weight: 600;
+  color: var(--metis-text-primary);
+}
+
+.metis-cm-root .cm-md-em {
+  font-style: italic;
+}
+
+.metis-cm-root .cm-md-strike {
+  text-decoration: line-through;
+  color: var(--metis-text-muted);
+}
+
+.metis-cm-root .cm-md-inline-code {
+  font-family: var(--metis-font-mono);
+  font-size: 0.88em;
+  padding: 0.08em 0.34em;
+  margin-inline: 0.08em;
+  border-radius: 4px;
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  background: color-mix(in oklch, var(--metis-text-primary) 5.5%, transparent);
+  color: var(--metis-text-primary);
+  letter-spacing: normal;
+  text-autospace: no-autospace;
+  text-spacing-trim: normal;
+  line-break: auto;
+}
+
+.metis-cm-root .cm-md-syntax-mark {
+  color: var(--metis-text-muted);
+  font-weight: 400;
+  opacity: 0.72;
+}
+
+.metis-cm-root .cm-line.cm-md-quote-line {
+  padding-left: 10px;
+  border-left: 2px solid
+    color-mix(in oklch, var(--metis-text-muted) 42%, var(--metis-border-subtle));
+  color: var(--metis-text-secondary);
+}
+
+.metis-cm-root .cm-line.cm-md-code-line {
+  font-family: var(--metis-font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  padding: 0 8px;
+  background: var(--metis-bg-code);
+  letter-spacing: normal;
+  text-autospace: no-autospace;
+  text-spacing-trim: normal;
+  line-break: auto;
+}
+
+.metis-cm-root .cm-line.cm-md-code-line-first {
+  padding-top: 4px;
+  border-top-left-radius: 4px;
+  border-top-right-radius: 4px;
+}
+
+.metis-cm-root .cm-line.cm-md-code-line-last {
+  padding-bottom: 4px;
+  border-bottom-left-radius: 4px;
+  border-bottom-right-radius: 4px;
+}
+
+/* Zed-style Inline Atomic Crease Widgets (4px micro-radius, 4.5% neutral tint, 1px hairline) */
+.metis-cm-root .cm-crease {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  vertical-align: -4px;
+  height: 22px;
+  max-width: min(320px, 100%);
+  margin: 0 2px;
+  padding: 0 2px 0 0;
+  border-radius: 4px;
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  background: color-mix(in oklch, var(--metis-text-primary) 4.5%, transparent);
+  color: var(--metis-text-secondary);
+  font-family: var(--metis-font-sans);
+  font-size: 12px;
+  font-weight: 450;
+  line-height: 1;
+  user-select: none;
+  transition:
+    border-color 110ms ease,
+    background-color 110ms ease,
+    color 110ms ease;
+}
+
+.metis-cm-root .cm-crease:hover {
+  border-color: var(--metis-border-subtle);
+  background: color-mix(in oklch, var(--metis-text-primary) 8%, transparent);
+  color: var(--metis-text-primary);
+}
+
+.metis-cm-root .cm-crease-image {
+  height: 24px;
+  vertical-align: -5px;
+}
+
+.metis-cm-root .cm-crease-diff_snippet {
+  border-color: color-mix(
+    in oklch,
+    var(--metis-accent) 26%,
+    var(--metis-border-hairline, var(--metis-border-subtle))
+  );
+  background: color-mix(in oklch, var(--metis-accent) 6.5%, transparent);
+}
+
+.metis-cm-root .cm-crease-diff_snippet .cm-crease-icon {
+  color: var(--metis-accent);
+}
+
+.metis-cm-root .cm-crease-quote {
+  border-color: color-mix(
+    in oklch,
+    var(--metis-accent) 20%,
+    var(--metis-border-hairline, var(--metis-border-subtle))
+  );
+}
+
+.metis-cm-root .cm-crease-body {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+  min-width: 0;
+  padding: 0 5px 0 6px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1;
+  text-align: left;
+  cursor: pointer;
+}
+
+.metis-cm-root .cm-crease-image .cm-crease-body {
+  padding-left: 2px;
+}
+
+.metis-cm-root .cm-crease-body:disabled {
+  cursor: default;
+}
+
+.metis-cm-root .cm-crease-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: 3px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  background: var(--metis-bg-chrome);
+}
+
+.metis-cm-root .cm-crease-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  color: var(--metis-text-muted);
+  transition: color 95ms ease;
+}
+
+.metis-cm-root .cm-crease:hover .cm-crease-icon {
+  color: var(--metis-text-secondary);
+}
+
+.metis-cm-root .cm-crease-diff_snippet:hover .cm-crease-icon {
+  color: var(--metis-accent);
+}
+
+.metis-cm-root .cm-crease-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 196px;
+}
+
+.metis-cm-root .cm-crease-label-mono {
+  font-family: var(--metis-font-mono);
+  font-size: 11.5px;
+  letter-spacing: normal;
+  text-autospace: no-autospace;
+}
+
+.metis-cm-root .cm-crease-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  padding: 0 5px;
+  border: none;
+  border-radius: 3px;
+  background: color-mix(in oklch, var(--metis-text-primary) 6%, transparent);
+  color: var(--metis-text-secondary);
+  font-family: var(--metis-font-sans);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 95ms ease,
+    color 95ms ease;
+}
+
+.metis-cm-root .cm-crease-expand-btn:hover {
+  background: var(--metis-accent-subtle);
+  color: var(--metis-accent);
+}
+
+.metis-cm-root .cm-crease-remove-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--metis-text-muted);
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 95ms ease,
+    color 95ms ease;
+}
+
+.metis-cm-root .cm-crease-remove-btn:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+
+.metis-cm-root .cm-crease-remove-icon {
+  width: 10px;
+  height: 10px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .metis-cm-root .cm-crease,
+  .metis-cm-root .cm-crease-icon,
+  .metis-cm-root .cm-crease-expand-btn,
+  .metis-cm-root .cm-crease-remove-btn,
+  .composer-paste-collapse-btn,
+  .composer-preview-btn {
+    transition: none;
+  }
+}
+
+/* Quiet 4-second inline undo bar after auto-collapsing long plain-text paste */
+.composer-paste-collapse-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  background: color-mix(in oklch, var(--metis-text-primary) 3.5%, transparent);
+  font-size: 11.5px;
+  color: var(--metis-text-secondary);
+}
+
+.composer-paste-collapse-main {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.composer-paste-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in oklch, var(--metis-accent) 28%, transparent);
+  background: color-mix(in oklch, var(--metis-accent) 9%, transparent);
+  color: var(--metis-accent);
+  font-size: 11px;
+  font-weight: 500;
+  transition:
+    background-color 95ms ease,
+    border-color 95ms ease;
+}
+
+.composer-paste-collapse-btn:hover {
+  background: color-mix(in oklch, var(--metis-accent) 16%, transparent);
+  border-color: color-mix(in oklch, var(--metis-accent) 46%, transparent);
+}
+
+.composer-paste-collapse-hint {
+  color: var(--metis-text-muted);
+  font-size: 11px;
+}
+
+/* Anchored inline crease inspection popover */
+.composer-inline-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 60;
+  width: min(440px, calc(100vw - 48px));
+  max-height: 280px;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--metis-radius-md);
+  border: 1px solid var(--metis-border-strong);
+  background: var(--metis-bg-elevated);
+  box-shadow: var(--metis-shadow-popover);
+  overflow: hidden;
+}
+
+.composer-inline-pop-expand {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--metis-accent);
+  border: 1px solid color-mix(in oklch, var(--metis-accent) 30%, transparent);
+  background: color-mix(in oklch, var(--metis-accent) 8%, transparent);
+}
+
+.composer-inline-pop-expand:hover {
+  background: color-mix(in oklch, var(--metis-accent) 15%, transparent);
+}
+
+/* Wire Fidelity Preview button & upward-anchored popover */
+.composer-preview-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  color: var(--metis-text-secondary);
+  transition:
+    background-color 95ms ease,
+    color 95ms ease;
+}
+
+.composer-preview-btn:hover:not(:disabled),
+.composer-preview-btn[aria-expanded="true"] {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+
+.composer-preview-count {
+  font-size: 10.5px;
+  color: var(--metis-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.popover-menu.composer-preview-popover {
+  width: min(380px, calc(100vw - 48px));
+  max-height: 300px;
+  padding: 8px;
+  gap: 6px;
+}
+
+.composer-preview-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px;
+}
+
+.composer-preview-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--metis-text-primary);
+}
+
+.composer-preview-sub {
+  font-size: 10.5px;
+  color: var(--metis-text-muted);
+}
+
+.composer-preview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  max-height: 240px;
+}
+
+.composer-preview-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  background: color-mix(in oklch, var(--metis-text-primary) 2.5%, transparent);
+  font-size: 11.5px;
+}
+
+.composer-preview-idx {
+  font-size: 10.5px;
+  color: var(--metis-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.composer-preview-kind {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--metis-text-secondary);
+  background: color-mix(in oklch, var(--metis-text-primary) 5.5%, transparent);
+  white-space: nowrap;
+}
+
+.composer-preview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.composer-preview-row-title {
+  font-weight: 500;
+  color: var(--metis-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-preview-row-snippet {
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

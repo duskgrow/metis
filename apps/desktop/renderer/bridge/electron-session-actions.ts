@@ -1,7 +1,10 @@
 import {
+  formatMetisInlineContextPart,
   parseSlashCommandLine,
   type HostSessionRewindResponse,
   type MetisPromptAttachment,
+  type MetisPromptContentPart,
+  type MetisPromptResourceLink,
   type ParsedSlashCommand,
 } from "@metis/protocol/runtime";
 import { serializePromptWithAttachments } from "./context-serialization";
@@ -30,6 +33,7 @@ import {
 import { markStepEnded } from "./electron-stream";
 import { formatUserError } from "./error-messages";
 import {
+  buildSafeImageDataUrl,
   decodeBase64ToUtf8,
   isAcpTextCompatibleFile,
   splitComposerAttachments,
@@ -82,11 +86,16 @@ import {
   isBusySessionStatus,
   isSubtreeBusy,
 } from "./session-tree";
+import {
+  classifySlashCommandCategory,
+  parseSlashCommandInvocation,
+} from "./tool-call-classifier";
 import type {
   ComposerAttachment,
   DesktopSnapshot,
   DraftGitConfig,
   MessageItem,
+  MetisCommandCategory,
   PermissionMode,
   QueuedMessageItem,
   RendererBridge,
@@ -390,6 +399,336 @@ async function buildDshMultimodalAttachments(params: {
   return { ok: true, parts };
 }
 
+function buildFallbackTextFromContentParts(
+  parts: readonly MetisPromptContentPart[],
+): string {
+  const chunks: string[] = [];
+  for (const part of parts) {
+    if (part.type === "image" || part.type === "file") continue;
+    const formatted = formatMetisInlineContextPart(part);
+    if (formatted.length > 0) chunks.push(formatted);
+  }
+  return chunks.join("\n").trim();
+}
+
+function buildOptimisticContentParts(
+  parts: readonly MetisPromptContentPart[],
+): MetisPromptContentPart[] {
+  return parts.map((part) => {
+    if (part.type !== "image") return { ...part };
+    const safePreviewUrl =
+      buildSafeImageDataUrl(part.previewUrl, part.mimeType) ??
+      buildSafeImageDataUrl(part.dataBase64, part.mimeType);
+    return {
+      ...part,
+      ...(safePreviewUrl ? { previewUrl: safePreviewUrl } : {}),
+    };
+  });
+}
+
+function appendMediaAttachmentsToContentParts(
+  baseParts: readonly MetisPromptContentPart[],
+  extraMedia: readonly ComposerAttachment[],
+): MetisPromptContentPart[] {
+  if (extraMedia.length === 0) return baseParts.map((p) => ({ ...p }));
+  const out = baseParts.map((p) => ({ ...p }));
+  for (const att of extraMedia) {
+    if (att.kind === "image") {
+      const mimeType = att.mediaType || "image/png";
+      const safePreviewUrl =
+        buildSafeImageDataUrl(att.previewUrl, mimeType) ??
+        buildSafeImageDataUrl(att.dataBase64, mimeType);
+      out.push({
+        type: "image",
+        name: att.fileName ?? att.label ?? "image.png",
+        mimeType,
+        ...(att.dataBase64 ? { dataBase64: att.dataBase64 } : {}),
+        ...(att.bytes !== undefined ? { sizeBytes: att.bytes } : {}),
+        ...(att.width !== undefined ? { width: att.width } : {}),
+        ...(att.height !== undefined ? { height: att.height } : {}),
+        ...(safePreviewUrl ? { previewUrl: safePreviewUrl } : {}),
+      });
+    } else if (att.kind === "uploaded_file") {
+      out.push({
+        type: "file",
+        name: att.fileName ?? att.label ?? "file",
+        mimeType: att.mediaType || "application/octet-stream",
+        ...(att.dataBase64 ? { dataBase64: att.dataBase64 } : {}),
+        ...(att.bytes !== undefined ? { sizeBytes: att.bytes } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+export function prepareAcpContentParts(
+  contentParts: readonly MetisPromptContentPart[],
+  extraResourceLinks?: readonly MetisPromptResourceLink[],
+):
+  | {
+      readonly ok: true;
+      readonly wireContentParts: readonly MetisPromptContentPart[];
+      readonly legacyAttachments: readonly MetisPromptAttachment[];
+      readonly resourceLinks: readonly MetisPromptResourceLink[];
+      readonly fallbackText: string;
+    }
+  | { readonly ok: false; readonly error: string } {
+  const wireContentParts: MetisPromptContentPart[] = [];
+  const legacyAttachments: MetisPromptAttachment[] = [];
+  const resourceLinks: MetisPromptResourceLink[] = extraResourceLinks
+    ? [...extraResourceLinks]
+    : [];
+
+  for (const part of contentParts) {
+    if (part.type === "image") {
+      if (!part.dataBase64 && !part.receiptId) {
+        return { ok: false, error: "图片数据无效，请重新选择图片" };
+      }
+      const mimeType = part.mimeType || "image/png";
+      wireContentParts.push({
+        type: "image",
+        name: part.name || "image.png",
+        mimeType,
+        ...(part.dataBase64 ? { dataBase64: part.dataBase64 } : {}),
+        ...(part.receiptId ? { receiptId: part.receiptId } : {}),
+        ...(part.sizeBytes !== undefined ? { sizeBytes: part.sizeBytes } : {}),
+        ...(part.width !== undefined ? { width: part.width } : {}),
+        ...(part.height !== undefined ? { height: part.height } : {}),
+      });
+      if (part.dataBase64) {
+        legacyAttachments.push({
+          type: "image",
+          mediaType: mimeType,
+          data: part.dataBase64,
+          ...(part.name ? { name: part.name } : {}),
+        });
+      }
+    } else if (part.type === "file") {
+      const name = part.name || "file.txt";
+      if (!part.dataBase64 || !isAcpTextCompatibleFile(part.mimeType, name)) {
+        return {
+          ok: false,
+          error: "当前 ACP 引擎仅支持上传图片或文本文件",
+        };
+      }
+      const decodedText = decodeBase64ToUtf8(part.dataBase64);
+      if (decodedText === null) {
+        return {
+          ok: false,
+          error: "当前 ACP 引擎仅支持上传图片或文本文件",
+        };
+      }
+      const rawMime = part.mimeType?.split(";")[0]?.trim().toLowerCase() ?? "";
+      const wireMime =
+        rawMime.startsWith("text/") ||
+        rawMime === "application/json" ||
+        rawMime === "application/xml"
+          ? part.mimeType
+          : "text/plain";
+      wireContentParts.push({
+        type: "file",
+        name,
+        mimeType: wireMime,
+        dataBase64: part.dataBase64,
+        ...(part.sizeBytes !== undefined ? { sizeBytes: part.sizeBytes } : {}),
+      });
+      legacyAttachments.push({
+        type: "file",
+        name,
+        mediaType: wireMime,
+        data: part.dataBase64,
+      });
+    } else if (part.type === "resource_link") {
+      wireContentParts.push({ ...part });
+      resourceLinks.push({
+        uri: part.uri,
+        ...(part.name ? { name: part.name } : {}),
+        ...(part.mimeType ? { mediaType: part.mimeType } : {}),
+      });
+    } else {
+      wireContentParts.push({ ...part });
+    }
+  }
+
+  return {
+    ok: true,
+    wireContentParts,
+    legacyAttachments,
+    resourceLinks,
+    fallbackText: buildFallbackTextFromContentParts(wireContentParts),
+  };
+}
+
+export async function prepareDshContentParts(params: {
+  readonly api: ElectronDesktopApi;
+  readonly nodeId: string;
+  readonly sessionId: string;
+  readonly isSubagent: boolean;
+  readonly contentParts: readonly MetisPromptContentPart[];
+}): Promise<
+  | {
+      readonly ok: true;
+      readonly wireContentParts: readonly MetisPromptContentPart[];
+      readonly legacyParts: readonly Record<string, unknown>[];
+      readonly fallbackText: string;
+      readonly receiptByPartIndex: ReadonlyMap<number, string>;
+    }
+  | { readonly ok: false; readonly error: string }
+> {
+  const wireContentParts: MetisPromptContentPart[] = [];
+  const legacyParts: Record<string, unknown>[] = [];
+  const receiptByPartIndex = new Map<number, string>();
+
+  for (let i = 0; i < params.contentParts.length; i += 1) {
+    const part = params.contentParts[i]!;
+    if (part.type === "image") {
+      const mimeType = part.mimeType || "image/png";
+      if (part.receiptId) {
+        wireContentParts.push({
+          type: "image",
+          name: part.name || "image.png",
+          mimeType,
+          receiptId: part.receiptId,
+          ...(part.sizeBytes !== undefined ? { sizeBytes: part.sizeBytes } : {}),
+          ...(part.width !== undefined ? { width: part.width } : {}),
+          ...(part.height !== undefined ? { height: part.height } : {}),
+        });
+        legacyParts.push({
+          type: "image",
+          receiptId: part.receiptId,
+          mediaType: mimeType,
+          ...(part.name ? { name: part.name } : {}),
+        });
+        receiptByPartIndex.set(i, part.receiptId);
+        continue;
+      }
+      if (!part.dataBase64) {
+        return { ok: false, error: "图片数据无效，请重新选择图片" };
+      }
+      if (!params.isSubagent && params.api.chat?.uploadFile) {
+        const uploadRes = await safeInvoke(() =>
+          params.api.chat?.uploadFile?.({
+            nodeId: params.nodeId,
+            sessionId: params.sessionId,
+            agentId: params.sessionId,
+            data: part.dataBase64!,
+            ...(part.name ? { name: part.name } : {}),
+          }),
+        );
+        if (!uploadRes?.ok || !uploadRes.data?.receiptId) {
+          return {
+            ok: false,
+            error: uploadRes?.error?.trim()
+              ? formatUserError(uploadRes.error)
+              : "上传图片失败",
+          };
+        }
+        const receiptId = uploadRes.data.receiptId;
+        wireContentParts.push({
+          type: "image",
+          name: part.name || "image.png",
+          mimeType,
+          receiptId,
+          ...(part.sizeBytes !== undefined ? { sizeBytes: part.sizeBytes } : {}),
+          ...(part.width !== undefined ? { width: part.width } : {}),
+          ...(part.height !== undefined ? { height: part.height } : {}),
+        });
+        legacyParts.push({
+          type: "image",
+          receiptId,
+          mediaType: mimeType,
+          ...(part.name ? { name: part.name } : {}),
+        });
+        receiptByPartIndex.set(i, receiptId);
+      } else {
+        wireContentParts.push({
+          type: "image",
+          name: part.name || "image.png",
+          mimeType,
+          dataBase64: part.dataBase64,
+          ...(part.sizeBytes !== undefined ? { sizeBytes: part.sizeBytes } : {}),
+          ...(part.width !== undefined ? { width: part.width } : {}),
+          ...(part.height !== undefined ? { height: part.height } : {}),
+        });
+        legacyParts.push({
+          type: "image",
+          mediaType: mimeType,
+          data: part.dataBase64,
+          ...(part.name ? { name: part.name } : {}),
+        });
+      }
+    } else if (part.type === "file") {
+      if (params.isSubagent) {
+        return {
+          ok: false,
+          error: "子代理暂不支持直接上传非图片文件，请改用图片或工作区文件引用",
+        };
+      }
+      if (part.receiptId) {
+        wireContentParts.push({
+          type: "file",
+          name: part.name || "file",
+          mimeType: part.mimeType || "application/octet-stream",
+          receiptId: part.receiptId,
+          ...(part.sizeBytes !== undefined ? { sizeBytes: part.sizeBytes } : {}),
+        });
+        legacyParts.push({
+          type: "file",
+          receiptId: part.receiptId,
+        });
+        receiptByPartIndex.set(i, part.receiptId);
+        continue;
+      }
+      if (!part.dataBase64) {
+        return { ok: false, error: "文件数据无效，请重新选择文件" };
+      }
+      if (!params.api.chat?.uploadFile) {
+        return { ok: false, error: "当前宿主暂不支持文件上传" };
+      }
+      const uploadRes = await safeInvoke(() =>
+        params.api.chat?.uploadFile?.({
+          nodeId: params.nodeId,
+          sessionId: params.sessionId,
+          agentId: params.sessionId,
+          data: part.dataBase64!,
+          ...(part.name ? { name: part.name } : {}),
+        }),
+      );
+      if (!uploadRes?.ok || !uploadRes.data?.receiptId) {
+        return {
+          ok: false,
+          error: uploadRes?.error?.trim()
+            ? formatUserError(uploadRes.error)
+            : "上传文件失败",
+        };
+      }
+      const receiptId = uploadRes.data.receiptId;
+      wireContentParts.push({
+        type: "file",
+        name: part.name || "file",
+        mimeType: part.mimeType || "application/octet-stream",
+        receiptId,
+        ...(part.sizeBytes !== undefined ? { sizeBytes: part.sizeBytes } : {}),
+      });
+      legacyParts.push({
+        type: "file",
+        receiptId,
+      });
+      receiptByPartIndex.set(i, receiptId);
+    } else {
+      wireContentParts.push({ ...part });
+    }
+  }
+
+  return {
+    ok: true,
+    wireContentParts,
+    legacyParts,
+    fallbackText: buildFallbackTextFromContentParts(wireContentParts),
+    receiptByPartIndex,
+  };
+}
+
 const OFF_EFFORT_SET = new Set(["off", "false", "none", "disabled"]);
 
 function resolveDefaultModelSelection(
@@ -489,6 +828,8 @@ export function createElectronSessionActions(
     targetSessionId: string,
     opts: {
       readonly commandName?: string;
+      readonly commandArgs?: string;
+      readonly commandCategory?: MetisCommandCategory;
       readonly commandLine?: string;
       readonly detail: string;
       readonly status: "success" | "error";
@@ -498,7 +839,21 @@ export function createElectronSessionActions(
   ): void => {
     const now = Date.now();
     const list = state.messagesBySession[targetSessionId] ?? [];
-    const title = opts.commandName ? `/${opts.commandName}` : "命令执行";
+    const parsedInv = opts.commandLine
+      ? parseSlashCommandInvocation(opts.commandLine, opts.commandCategory)
+      : undefined;
+    const commandName =
+      opts.commandName?.trim().replace(/^\/+/, "") ||
+      parsedInv?.commandName ||
+      undefined;
+    const commandArgs =
+      opts.commandArgs?.trim() || parsedInv?.commandArgs || undefined;
+    const commandCategory =
+      opts.commandCategory ??
+      (commandName
+        ? classifySlashCommandCategory(commandName)
+        : parsedInv?.commandCategory ?? "query");
+    const title = commandName ? `/${commandName}` : "命令执行";
     const msg: MessageItem = {
       id: `cmd-opt-${now}-${list.length}`,
       seq: nextSeqFor(list),
@@ -514,7 +869,9 @@ export function createElectronSessionActions(
         detail: opts.detail,
         hostLabel: opts.hostLabel,
         ...(opts.cwd ? { cwd: opts.cwd } : {}),
-        ...(opts.commandName ? { commandName: opts.commandName } : {}),
+        ...(commandName ? { commandName } : {}),
+        ...(commandArgs ? { commandArgs } : {}),
+        commandCategory,
         ...(opts.commandLine ? { commandLine: opts.commandLine } : {}),
       },
     };
@@ -620,6 +977,8 @@ export function createElectronSessionActions(
       const detail = result.message?.trim() || `已执行 /${commandName}`;
       appendOptimisticCommandReceipt(sessionId, {
         commandName,
+        ...(parsed.args ? { commandArgs: parsed.args } : {}),
+        commandCategory: classifySlashCommandCategory(commandName),
         commandLine: parsed.line,
         detail,
         status: "success",
@@ -1727,8 +2086,18 @@ export function createElectronSessionActions(
         opts?.attachments && opts.attachments.length > 0
           ? structuredClone(opts.attachments)
           : undefined;
+      const incomingContentParts =
+        opts?.contentParts && opts.contentParts.length > 0
+          ? structuredClone(opts.contentParts)
+          : undefined;
+      const incomingResourceLinks =
+        opts?.resourceLinks && opts.resourceLinks.length > 0
+          ? structuredClone(opts.resourceLinks)
+          : undefined;
       const mode = opts?.mode ?? "send";
-      const parsedSlash = parseSlashCommandLine(content);
+      const parsedSlash = incomingContentParts
+        ? undefined
+        : parseSlashCommandLine(content);
       if (!draft && isSubagentSession && parsedSlash) {
         const error = "子代理会话暂不支持斜杠命令";
         setSessionActionError(sessionId, nodeId, error);
@@ -1769,9 +2138,35 @@ export function createElectronSessionActions(
       );
       const { contextAttachments, mediaAttachments: mediaComposerAttachments } =
         splitComposerAttachments(attachments);
-      const optimisticMediaAttachments = toMessageMediaAttachments(
-        mediaComposerAttachments,
+      const hasOrderedContentParts = Boolean(
+        incomingContentParts && incomingContentParts.length > 0,
       );
+      const optimisticContentParts = hasOrderedContentParts
+        ? buildOptimisticContentParts(
+            appendMediaAttachmentsToContentParts(
+              incomingContentParts!,
+              mediaComposerAttachments,
+            ),
+          )
+        : undefined;
+      const wireSourceContentParts = hasOrderedContentParts
+        ? (() => {
+            const base = appendMediaAttachmentsToContentParts(
+              incomingContentParts!,
+              mediaComposerAttachments,
+            );
+            if (contextAttachments.length > 0) {
+              const ctxXml = serializePromptWithAttachments("", contextAttachments);
+              if (ctxXml) {
+                return [{ type: "text" as const, text: ctxXml }, ...base];
+              }
+            }
+            return base;
+          })()
+        : undefined;
+      const optimisticMediaAttachments = hasOrderedContentParts
+        ? []
+        : toMessageMediaAttachments(mediaComposerAttachments);
 
       if (draft) {
         materializingDrafts.add(draft);
@@ -1995,14 +2390,19 @@ export function createElectronSessionActions(
             (isAcpProvider(state.activeProvider)
               ? state.activeProvider
               : undefined);
-          const draftAcpAttachments =
+          const draftAcpPrepared =
             !preparedSlashLine && isAcpProvider(draftTargetProvider)
-              ? buildAcpPromptAttachments(mediaComposerAttachments)
+              ? wireSourceContentParts
+                ? prepareAcpContentParts(
+                    wireSourceContentParts,
+                    incomingResourceLinks,
+                  )
+                : buildAcpPromptAttachments(mediaComposerAttachments)
               : null;
-          if (draftAcpAttachments && !draftAcpAttachments.ok) {
-            setSessionActionError(draft.id, nodeId, draftAcpAttachments.error);
+          if (draftAcpPrepared && !draftAcpPrepared.ok) {
+            setSessionActionError(draft.id, nodeId, draftAcpPrepared.error);
             emit();
-            return { ok: false, error: draftAcpAttachments.error };
+            return { ok: false, error: draftAcpPrepared.error };
           }
 
           if (opts?.model && !draft.model) draft.model = opts.model;
@@ -2022,6 +2422,9 @@ export function createElectronSessionActions(
                   : {}),
                 ...(optimisticMediaAttachments.length > 0
                   ? { mediaAttachments: optimisticMediaAttachments }
+                  : {}),
+                ...(optimisticContentParts && optimisticContentParts.length > 0
+                  ? { contentParts: optimisticContentParts }
                   : {}),
                 timestamp: formatClockTime(Date.now()),
                 createdAt: Date.now(),
@@ -2408,16 +2811,43 @@ export function createElectronSessionActions(
             }
 
             const acpAttachments =
-              draftAcpAttachments && draftAcpAttachments.ok
-                ? draftAcpAttachments.attachments
+              draftAcpPrepared && draftAcpPrepared.ok
+                ? "legacyAttachments" in draftAcpPrepared
+                  ? draftAcpPrepared.legacyAttachments
+                  : draftAcpPrepared.attachments
                 : [];
+            const acpWireContentParts =
+              draftAcpPrepared &&
+              draftAcpPrepared.ok &&
+              "wireContentParts" in draftAcpPrepared
+                ? draftAcpPrepared.wireContentParts
+                : undefined;
+            const acpResourceLinks =
+              draftAcpPrepared &&
+              draftAcpPrepared.ok &&
+              "resourceLinks" in draftAcpPrepared &&
+              draftAcpPrepared.resourceLinks.length > 0
+                ? draftAcpPrepared.resourceLinks
+                : incomingResourceLinks;
+            const acpWireText =
+              draftAcpPrepared &&
+              draftAcpPrepared.ok &&
+              "fallbackText" in draftAcpPrepared
+                ? draftAcpPrepared.fallbackText
+                : serializedText;
             const promptRes = await safeInvoke(() =>
               api.chat?.send({
                 nodeId,
                 sessionId: newAcpId,
-                text: serializedText,
+                text: acpWireText,
                 ...(acpAttachments.length > 0
                   ? { attachments: acpAttachments }
+                  : {}),
+                ...(acpResourceLinks && acpResourceLinks.length > 0
+                  ? { resourceLinks: acpResourceLinks }
+                  : {}),
+                ...(acpWireContentParts && acpWireContentParts.length > 0
+                  ? { contentParts: acpWireContentParts }
                   : {}),
                 mode: "send",
                 async: true,
@@ -2518,32 +2948,68 @@ export function createElectronSessionActions(
 
           let sendRes: ElectronIpcResult | undefined;
           if (!preparedSlashLine) {
-            const dshPartsRes = await buildDshMultimodalAttachments({
-              api,
-              nodeId,
-              sessionId: realSessionId,
-              isSubagent: false,
-              mediaAttachments: mediaComposerAttachments,
-            });
-            if (!dshPartsRes.ok) {
-              sendRes = { ok: false, error: dshPartsRes.error };
-            } else {
-              sendRes = await safeInvoke(() => {
-                const req = {
-                  nodeId,
-                  sessionId: realSessionId,
-                  text: serializedText,
-                  attachments:
-                    dshPartsRes.parts.length > 0
-                      ? dshPartsRes.parts
-                      : undefined,
-                };
-                return mode === "steer"
-                  ? api.chat?.steer(req)
-                  : mode === "queue"
-                    ? api.chat?.queue(req)
-                    : api.chat?.send(req);
+            if (wireSourceContentParts) {
+              const dshOrderedRes = await prepareDshContentParts({
+                api,
+                nodeId,
+                sessionId: realSessionId,
+                isSubagent: false,
+                contentParts: wireSourceContentParts,
               });
+              if (!dshOrderedRes.ok) {
+                sendRes = { ok: false, error: dshOrderedRes.error };
+              } else {
+                sendRes = await safeInvoke(() => {
+                  const req = {
+                    nodeId,
+                    sessionId: realSessionId,
+                    text: dshOrderedRes.fallbackText,
+                    contentParts: dshOrderedRes.wireContentParts,
+                    ...(dshOrderedRes.legacyParts.length > 0
+                      ? { attachments: dshOrderedRes.legacyParts }
+                      : {}),
+                    ...(incomingResourceLinks && incomingResourceLinks.length > 0
+                      ? { resourceLinks: incomingResourceLinks }
+                      : {}),
+                  };
+                  return mode === "steer"
+                    ? api.chat?.steer(req)
+                    : mode === "queue"
+                      ? api.chat?.queue(req)
+                      : api.chat?.send(req);
+                });
+              }
+            } else {
+              const dshPartsRes = await buildDshMultimodalAttachments({
+                api,
+                nodeId,
+                sessionId: realSessionId,
+                isSubagent: false,
+                mediaAttachments: mediaComposerAttachments,
+              });
+              if (!dshPartsRes.ok) {
+                sendRes = { ok: false, error: dshPartsRes.error };
+              } else {
+                sendRes = await safeInvoke(() => {
+                  const req = {
+                    nodeId,
+                    sessionId: realSessionId,
+                    text: serializedText,
+                    attachments:
+                      dshPartsRes.parts.length > 0
+                        ? dshPartsRes.parts
+                        : undefined,
+                    ...(incomingResourceLinks && incomingResourceLinks.length > 0
+                      ? { resourceLinks: incomingResourceLinks }
+                      : {}),
+                  };
+                  return mode === "steer"
+                    ? api.chat?.steer(req)
+                    : mode === "queue"
+                      ? api.chat?.queue(req)
+                      : api.chat?.send(req);
+                });
+              }
             }
           }
 
@@ -2776,13 +3242,13 @@ export function createElectronSessionActions(
       );
       const targetProvider = session?.provider;
       if (sessionAdapter.id === "acp") {
-        const acpAttachmentsRes = buildAcpPromptAttachments(
-          mediaComposerAttachments,
-        );
-        if (!acpAttachmentsRes.ok) {
-          setSessionActionError(sessionId, nodeId, acpAttachmentsRes.error);
+        const acpPrepared = wireSourceContentParts
+          ? prepareAcpContentParts(wireSourceContentParts, incomingResourceLinks)
+          : buildAcpPromptAttachments(mediaComposerAttachments);
+        if (!acpPrepared.ok) {
+          setSessionActionError(sessionId, nodeId, acpPrepared.error);
           emit();
-          return { ok: false, error: acpAttachmentsRes.error };
+          return { ok: false, error: acpPrepared.error };
         }
         // Optimistically append user message & enter running state immediately so the
         // UI transitions into the conversation view with zero perceived freeze while
@@ -2799,6 +3265,9 @@ export function createElectronSessionActions(
             : {}),
           ...(optimisticMediaAttachments.length > 0
             ? { mediaAttachments: optimisticMediaAttachments }
+            : {}),
+          ...(optimisticContentParts && optimisticContentParts.length > 0
+            ? { contentParts: optimisticContentParts }
             : {}),
           timestamp: formatClockTime(Date.now()),
           createdAt: Date.now(),
@@ -2889,13 +3358,35 @@ export function createElectronSessionActions(
           }
         }
 
+        const acpLegacyAttachments =
+          "legacyAttachments" in acpPrepared
+            ? acpPrepared.legacyAttachments
+            : acpPrepared.attachments;
+        const acpWireContentParts =
+          "wireContentParts" in acpPrepared
+            ? acpPrepared.wireContentParts
+            : undefined;
+        const acpResourceLinks =
+          "resourceLinks" in acpPrepared && acpPrepared.resourceLinks.length > 0
+            ? acpPrepared.resourceLinks
+            : incomingResourceLinks;
+        const acpWireText =
+          "fallbackText" in acpPrepared
+            ? acpPrepared.fallbackText
+            : serializedText;
         const promptRes = await safeInvoke(() =>
           api.chat?.send({
             nodeId,
             sessionId: activeAcpId,
-            text: serializedText,
-            ...(acpAttachmentsRes.attachments.length > 0
-              ? { attachments: acpAttachmentsRes.attachments }
+            text: acpWireText,
+            ...(acpLegacyAttachments.length > 0
+              ? { attachments: acpLegacyAttachments }
+              : {}),
+            ...(acpResourceLinks && acpResourceLinks.length > 0
+              ? { resourceLinks: acpResourceLinks }
+              : {}),
+            ...(acpWireContentParts && acpWireContentParts.length > 0
+              ? { contentParts: acpWireContentParts }
               : {}),
             mode: "send",
             async: true,
@@ -2938,17 +3429,44 @@ export function createElectronSessionActions(
         : 0;
 
       const isSubagent = session?.origin === "subagent";
-      const dshPartsRes = await buildDshMultimodalAttachments({
-        api,
-        nodeId,
-        sessionId,
-        isSubagent,
-        mediaAttachments: mediaComposerAttachments,
-      });
-      if (!dshPartsRes.ok) {
-        setSessionActionError(sessionId, nodeId, dshPartsRes.error);
-        emit();
-        return { ok: false, error: dshPartsRes.error };
+      let dshWireText = serializedText;
+      let dshWireAttachments: readonly Record<string, unknown>[] | undefined;
+      let dshWireContentParts: readonly MetisPromptContentPart[] | undefined;
+
+      if (wireSourceContentParts) {
+        const dshOrderedRes = await prepareDshContentParts({
+          api,
+          nodeId,
+          sessionId,
+          isSubagent,
+          contentParts: wireSourceContentParts,
+        });
+        if (!dshOrderedRes.ok) {
+          setSessionActionError(sessionId, nodeId, dshOrderedRes.error);
+          emit();
+          return { ok: false, error: dshOrderedRes.error };
+        }
+        dshWireText = dshOrderedRes.fallbackText;
+        dshWireContentParts = dshOrderedRes.wireContentParts;
+        dshWireAttachments =
+          dshOrderedRes.legacyParts.length > 0
+            ? dshOrderedRes.legacyParts
+            : undefined;
+      } else {
+        const dshPartsRes = await buildDshMultimodalAttachments({
+          api,
+          nodeId,
+          sessionId,
+          isSubagent,
+          mediaAttachments: mediaComposerAttachments,
+        });
+        if (!dshPartsRes.ok) {
+          setSessionActionError(sessionId, nodeId, dshPartsRes.error);
+          emit();
+          return { ok: false, error: dshPartsRes.error };
+        }
+        dshWireAttachments =
+          dshPartsRes.parts.length > 0 ? dshPartsRes.parts : undefined;
       }
       const clientTimeZone = isSubagent
         ? (() => {
@@ -2962,9 +3480,14 @@ export function createElectronSessionActions(
       const req = {
         nodeId,
         sessionId,
-        text: serializedText,
-        attachments:
-          dshPartsRes.parts.length > 0 ? dshPartsRes.parts : undefined,
+        text: dshWireText,
+        attachments: dshWireAttachments,
+        ...(dshWireContentParts && dshWireContentParts.length > 0
+          ? { contentParts: dshWireContentParts }
+          : {}),
+        ...(incomingResourceLinks && incomingResourceLinks.length > 0
+          ? { resourceLinks: incomingResourceLinks }
+          : {}),
         ...(isSubagent
           ? {
               isSubagent: true,
@@ -3029,6 +3552,9 @@ export function createElectronSessionActions(
           : {}),
         ...(optimisticMediaAttachments.length > 0
           ? { mediaAttachments: optimisticMediaAttachments }
+          : {}),
+        ...(optimisticContentParts && optimisticContentParts.length > 0
+          ? { contentParts: optimisticContentParts }
           : {}),
         timestamp: formatClockTime(Date.now()),
         createdAt: Date.now(),

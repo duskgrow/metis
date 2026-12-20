@@ -38,7 +38,7 @@ export interface DesktopCommandBindings {
   diffPanelOpen: boolean;
   inspectorTab?: InspectorTab;
   terminalOpen: boolean;
-  composerTextareaRef: MutableRefObject<HTMLTextAreaElement | null>;
+  composerTextareaRef: MutableRefObject<HTMLElement | null>;
   setPrimaryTab: (tab: PrimaryTab) => void;
   toggleArchiveView?: () => void;
   setSidebarOpen: (next: boolean | ((v: boolean) => boolean)) => void;
@@ -137,7 +137,7 @@ export function cycleActiveEffort(
 export function useSyncFocusRegions(
   activeRegion: FocusRegionId,
   deps: readonly unknown[],
-  composerTextareaRef: MutableRefObject<HTMLTextAreaElement | null>,
+  composerTextareaRef: MutableRefObject<HTMLElement | null>,
 ): void {
   useEffect(() => {
     const syncEl = (

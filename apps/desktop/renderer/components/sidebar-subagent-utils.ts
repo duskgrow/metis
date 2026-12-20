@@ -4,6 +4,7 @@ export interface SubagentSummary {
   readonly total: number;
   readonly runningCount: number;
   readonly attentionCount: number;
+  readonly errorCount: number;
   readonly busyCount: number;
   readonly unreadCount: number;
   readonly latestUpdatedAtMs: number;
@@ -13,10 +14,29 @@ export interface SubagentSummary {
   ) => boolean;
 }
 
+export interface BuildSubagentForestOptions {
+  readonly sessionErrorsBySession?: Readonly<Record<string, string>>;
+  readonly errorSessionIds?: ReadonlySet<string>;
+}
+
+export type SubagentChildPriorityTier =
+  | "attention"
+  | "running"
+  | "error"
+  | "settled";
+
+export const DEFAULT_SUBAGENT_PEEK_LIMIT = 3;
+
+export interface VisibleSubagentChildrenSelection {
+  readonly visibleChildren: readonly SessionItem[];
+  readonly hiddenCount: number;
+  readonly isPeekMode: boolean;
+}
+
 export interface SubagentForest {
   /** Top-level sessions: non-subagents plus orphan/cycle-broken subagents */
   readonly rootSessions: readonly SessionItem[];
-  /** Direct attached subagent children indexed by parent session ID */
+  /** Direct attached subagent children indexed by parent session ID (priority-sorted) */
   readonly childrenByParent: ReadonlyMap<string, readonly SessionItem[]>;
   /** Resolved parent session ID for each attached subagent */
   readonly parentByChild: ReadonlyMap<string, string>;
@@ -24,6 +44,8 @@ export interface SubagentForest {
   readonly sessionById: ReadonlyMap<string, SessionItem>;
   /** Aggregated descendant summary for every session that has >= 1 attached child */
   readonly summaryByParent: ReadonlyMap<string, SubagentSummary>;
+  /** Session IDs currently classified in a failed / error state */
+  readonly errorSessionIds: ReadonlySet<string>;
 }
 
 export interface FilteredSubagentForest {
@@ -77,6 +99,93 @@ export function isBusySubagentStatus(status: SessionItem["status"]): boolean {
   );
 }
 
+/**
+ * Identify a subagent/session in a failed or error state without conflating
+ * active `running` or `attention` turns.
+ */
+export function isSubagentErrorStatus(
+  session: SessionItem,
+  opts?: BuildSubagentForestOptions,
+): boolean {
+  if (isAttentionStatus(session.status) || session.status === "running") {
+    return false;
+  }
+  const rawStatus = session.status as string;
+  if (rawStatus === "error" || rawStatus === "failed") {
+    return true;
+  }
+  if (opts?.errorSessionIds?.has(session.id)) {
+    return true;
+  }
+  if (opts?.sessionErrorsBySession?.[session.id]?.trim()) {
+    return true;
+  }
+  if (
+    session.status === "idle" &&
+    session.subagentTiming?.lastTurnCompleted === false &&
+    !session.subagentTiming.active
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const SUBAGENT_CHILD_TIER_RANK: Readonly<
+  Record<SubagentChildPriorityTier, number>
+> = {
+  attention: 0,
+  running: 1,
+  error: 2,
+  settled: 3,
+};
+
+export function getSubagentChildPriorityTier(
+  session: SessionItem,
+  summary: SubagentSummary | undefined,
+  errorSessionIds: ReadonlySet<string>,
+): SubagentChildPriorityTier {
+  if (isAttentionStatus(session.status) || (summary && summary.attentionCount > 0)) {
+    return "attention";
+  }
+  if (session.status === "running" || (summary && summary.runningCount > 0)) {
+    return "running";
+  }
+  if (errorSessionIds.has(session.id) || (summary && summary.errorCount > 0)) {
+    return "error";
+  }
+  return "settled";
+}
+
+function getSubagentRecencyMs(
+  session: SessionItem,
+  summary: SubagentSummary | undefined,
+  createdAtByChildId: ReadonlyMap<string, number>,
+): number {
+  let best = 0;
+  if (
+    typeof session.updatedAtMs === "number" &&
+    Number.isFinite(session.updatedAtMs)
+  ) {
+    best = Math.max(best, session.updatedAtMs);
+  }
+  const activeThrough = session.subagentTiming?.active?.through;
+  if (typeof activeThrough === "number" && Number.isFinite(activeThrough)) {
+    best = Math.max(best, activeThrough);
+  }
+  const activeSince = session.subagentTiming?.active?.since;
+  if (typeof activeSince === "number" && Number.isFinite(activeSince)) {
+    best = Math.max(best, activeSince);
+  }
+  const catalogCreatedAt = createdAtByChildId.get(session.id);
+  if (typeof catalogCreatedAt === "number" && Number.isFinite(catalogCreatedAt)) {
+    best = Math.max(best, catalogCreatedAt);
+  }
+  if (summary && Number.isFinite(summary.latestUpdatedAtMs)) {
+    best = Math.max(best, summary.latestUpdatedAtMs);
+  }
+  return best;
+}
+
 function wouldCreateCycle(
   candidateParentId: string,
   childId: string,
@@ -97,16 +206,39 @@ function wouldCreateCycle(
  * - Non-subagent sessions (including forks with `parentSessionId`) always stay at root level.
  * - Orphan subagents whose `parentSessionId` is missing from `sessions` degrade gracefully to root level.
  * - Cyclic parent references are broken cleanly without dropping any session.
+ * - Direct children of every parent (at every nesting depth) are deterministically sorted by:
+ *   Tier 1 `attention` > Tier 2 `running` > Tier 3 `error` > Tier 4 `settled`,
+ *   then most recently updated/created descending, then `id` ascending for deterministic ties.
  */
 export function buildSubagentForest(
   sessions: readonly SessionItem[],
+  opts?: BuildSubagentForestOptions,
 ): SubagentForest {
   const sessionById = new Map<string, SessionItem>();
   const uniqueSessions: SessionItem[] = [];
+  const errorSessionIds = new Set<string>();
+  const createdAtByChildId = new Map<string, number>();
+
   for (const s of sessions) {
     if (sessionById.has(s.id)) continue;
     sessionById.set(s.id, s);
     uniqueSessions.push(s);
+    if (isSubagentErrorStatus(s, opts)) {
+      errorSessionIds.add(s.id);
+    }
+    if (s.subagentChildren) {
+      for (const entry of s.subagentChildren) {
+        if (
+          typeof entry.createdAt === "number" &&
+          Number.isFinite(entry.createdAt)
+        ) {
+          const prev = createdAtByChildId.get(entry.id) ?? 0;
+          if (entry.createdAt > prev) {
+            createdAtByChildId.set(entry.id, entry.createdAt);
+          }
+        }
+      }
+    }
   }
 
   const parentByChild = new Map<string, string>();
@@ -142,6 +274,7 @@ export function buildSubagentForest(
     const children = mutableChildren.get(parentId) ?? [];
     let runningCount = 0;
     let attentionCount = 0;
+    let errorCount = 0;
     let unreadCount = 0;
     let latestUpdatedAtMs = 0;
     const descendantIds = new Set<string>();
@@ -152,6 +285,7 @@ export function buildSubagentForest(
       descendantIds.add(child.id);
       if (isAttentionStatus(child.status)) attentionCount += 1;
       else if (child.status === "running") runningCount += 1;
+      else if (errorSessionIds.has(child.id)) errorCount += 1;
       if (!child.archived && child.unread === true) unreadCount += 1;
       if (
         !child.archived &&
@@ -165,6 +299,7 @@ export function buildSubagentForest(
         const sub = computeSummary(child.id, visiting);
         runningCount += sub.runningCount;
         attentionCount += sub.attentionCount;
+        errorCount += sub.errorCount;
         unreadCount += sub.unreadCount;
         latestUpdatedAtMs = Math.max(latestUpdatedAtMs, sub.latestUpdatedAtMs);
         for (const id of sub.descendantIds) {
@@ -178,6 +313,7 @@ export function buildSubagentForest(
       total: descendantIds.size,
       runningCount,
       attentionCount,
+      errorCount,
       busyCount: runningCount + attentionCount,
       unreadCount,
       latestUpdatedAtMs,
@@ -193,12 +329,34 @@ export function buildSubagentForest(
     computeSummary(parentId, new Set<string>());
   }
 
+  for (const children of mutableChildren.values()) {
+    if (children.length <= 1) continue;
+    children.sort((a, b) => {
+      const subA = summaryByParent.get(a.id);
+      const subB = summaryByParent.get(b.id);
+      const rankA =
+        SUBAGENT_CHILD_TIER_RANK[
+          getSubagentChildPriorityTier(a, subA, errorSessionIds)
+        ];
+      const rankB =
+        SUBAGENT_CHILD_TIER_RANK[
+          getSubagentChildPriorityTier(b, subB, errorSessionIds)
+        ];
+      if (rankA !== rankB) return rankA - rankB;
+      const tsA = getSubagentRecencyMs(a, subA, createdAtByChildId);
+      const tsB = getSubagentRecencyMs(b, subB, createdAtByChildId);
+      if (tsA !== tsB) return tsB - tsA;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+  }
+
   return {
     rootSessions,
     childrenByParent: mutableChildren,
     parentByChild,
     sessionById,
     summaryByParent,
+    errorSessionIds,
   };
 }
 
@@ -274,7 +432,9 @@ export function filterForestByQuery(
   );
 
   return {
-    forest: buildSubagentForest(keptSessions),
+    forest: buildSubagentForest(keptSessions, {
+      errorSessionIds: forest.errorSessionIds,
+    }),
     filterMatchedParents,
     keptSessions,
   };
@@ -302,32 +462,116 @@ export function isSubagentParentExpanded(
 }
 
 /**
+ * Strategy A (Active Peek + Bounded Expand) child selector for a parent session:
+ * - Explicit manual collapse (`manualOverrides[parentId] === false`): hide all children.
+ * - Explicit manual expand (`manualOverrides[parentId] === true`) or search match
+ *   (`filterMatchedParents.has(parentId)`): show all priority-sorted children (`isPeekMode: false`).
+ * - Default (auto / Active Peek):
+ *   - Surface only active (`attention` / `running`, including nested active subtrees) children,
+ *     capped at `maxPeek` (default 3).
+ *   - Also retain the branch containing `activeSessionId` so the user never loses visual context
+ *     of their active selection even when it is settled.
+ *   - Completed one-shot children stay tucked away (not auto-expanded).
+ */
+export function selectVisibleSubagentChildren(
+  parentId: string,
+  forest: SubagentForest,
+  opts: SubagentExpandOptions & { readonly maxPeek?: number } = {},
+): VisibleSubagentChildrenSelection {
+  const allChildren = forest.childrenByParent.get(parentId) ?? [];
+  if (allChildren.length === 0) {
+    return { visibleChildren: [], hiddenCount: 0, isPeekMode: false };
+  }
+
+  const override = opts.manualOverrides?.[parentId];
+  if (override === false) {
+    return {
+      visibleChildren: [],
+      hiddenCount: allChildren.length,
+      isPeekMode: false,
+    };
+  }
+  if (override === true || opts.filterMatchedParents?.has(parentId)) {
+    return {
+      visibleChildren: allChildren,
+      hiddenCount: 0,
+      isPeekMode: false,
+    };
+  }
+
+  const limit = Math.max(0, opts.maxPeek ?? DEFAULT_SUBAGENT_PEEK_LIMIT);
+  const pickedIds = new Set<string>();
+  let activePicked = 0;
+
+  for (const child of allChildren) {
+    if (activePicked >= limit) break;
+    const sub = forest.summaryByParent.get(child.id);
+    const isActiveBranch =
+      isBusySubagentStatus(child.status) ||
+      Boolean(sub && (sub.attentionCount > 0 || sub.runningCount > 0));
+    if (isActiveBranch) {
+      pickedIds.add(child.id);
+      activePicked += 1;
+    }
+  }
+
+  const activeSessionId = opts.activeSessionId;
+  if (activeSessionId) {
+    for (const child of allChildren) {
+      if (pickedIds.has(child.id)) continue;
+      if (
+        child.id === activeSessionId ||
+        forest.summaryByParent
+          .get(child.id)
+          ?.hasActiveDescendant(activeSessionId)
+      ) {
+        pickedIds.add(child.id);
+      }
+    }
+  }
+
+  if (pickedIds.size === 0) {
+    return {
+      visibleChildren: [],
+      hiddenCount: allChildren.length,
+      isPeekMode: false,
+    };
+  }
+
+  const visibleChildren = allChildren.filter((c) => pickedIds.has(c.id));
+  return {
+    visibleChildren,
+    hiddenCount: allChildren.length - visibleChildren.length,
+    isPeekMode: true,
+  };
+}
+
+/**
  * Return the visible flattened descendant rows beneath `parentId` in display order,
- * respecting expand/collapse state at every nesting level.
+ * strictly synchronized with `selectVisibleSubagentChildren` at every nesting level.
  */
 export function flattenVisibleSubagents(
   parentId: string,
   forest: SubagentForest,
-  opts: SubagentExpandOptions = {},
+  opts: SubagentExpandOptions & { readonly maxPeek?: number } = {},
 ): FlattenedSubagentRow[] {
-  const rootSummary = forest.summaryByParent.get(parentId);
-  if (!isSubagentParentExpanded(parentId, rootSummary, opts)) {
-    return [];
-  }
-
   const result: FlattenedSubagentRow[] = [];
   const visited = new Set<string>([parentId]);
 
   const walk = (curParentId: string, depth: number) => {
-    const children = forest.childrenByParent.get(curParentId);
-    if (!children || children.length === 0) return;
-    for (const child of children) {
+    const selection = selectVisibleSubagentChildren(curParentId, forest, opts);
+    if (selection.visibleChildren.length === 0) return;
+    for (const child of selection.visibleChildren) {
       if (visited.has(child.id)) continue;
       visited.add(child.id);
       const summary = forest.summaryByParent.get(child.id);
       const hasChildren = Boolean(summary && summary.total > 0);
-      const isExpanded =
-        hasChildren && isSubagentParentExpanded(child.id, summary, opts);
+      const childSelection = hasChildren
+        ? selectVisibleSubagentChildren(child.id, forest, opts)
+        : null;
+      const isExpanded = Boolean(
+        childSelection && childSelection.visibleChildren.length > 0,
+      );
       result.push({
         session: child,
         parentId: curParentId,
@@ -538,6 +782,24 @@ export function buildStatusGroupsWithSubagents(
     { key: "recent", label: "近期活跃", items: recent },
   ];
   return groups.filter((g) => g.items.length > 0);
+}
+
+export function formatSubagentSummaryTooltip(summary: SubagentSummary): string {
+  const completedCount = Math.max(
+    0,
+    summary.total -
+      summary.attentionCount -
+      summary.runningCount -
+      summary.errorCount,
+  );
+  const parts: string[] = [];
+  if (summary.runningCount > 0) parts.push(`运行中 ${summary.runningCount}`);
+  if (summary.attentionCount > 0) parts.push(`待处理 ${summary.attentionCount}`);
+  if (summary.errorCount > 0) parts.push(`失败 ${summary.errorCount}`);
+  if (completedCount > 0) parts.push(`已完成 ${completedCount}`);
+  if (parts.length === 0) parts.push(`共 ${summary.total} 个`);
+  parts.push("点击展开/收起子代理");
+  return parts.join(" · ");
 }
 
 export function getSubagentDisplayTitle(session: SessionItem): string {

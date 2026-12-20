@@ -94,7 +94,7 @@ export function CompactionInProgressLine({
       : "";
   return (
     <div
-      className="compaction-in-progress"
+      className="compaction-in-progress tnum"
       role="status"
       aria-live="polite"
       data-testid="compaction-in-progress"
@@ -144,9 +144,9 @@ export function CompactionDivider({
             >
               <span>{summaryOpen ? "收起摘要" : "查看摘要"}</span>
               {summaryOpen ? (
-                <ChevronUp size={11} aria-hidden="true" />
+                <ChevronUp size={12} aria-hidden="true" />
               ) : (
-                <ChevronDown size={11} aria-hidden="true" />
+                <ChevronDown size={12} aria-hidden="true" />
               )}
             </button>
           )}
@@ -229,6 +229,13 @@ export function StreamNoticeCard({
       : !heading
         ? note.label.trim()
         : undefined;
+  const normalizedCode = note.code?.trim() || undefined;
+  const primaryTitle = heading ?? body ?? "系统提示";
+  const showCode = Boolean(
+    normalizedCode &&
+      normalizedCode.toLowerCase() !== primaryTitle.toLowerCase() &&
+      normalizedCode.toLowerCase() !== (body ?? "").toLowerCase(),
+  );
 
   const handleOpenQuota = () => {
     if (onOpenQuotaPopover) {
@@ -273,11 +280,9 @@ export function StreamNoticeCard({
           ) : (
             <Info size={13} className="stream-notice-icon" aria-hidden="true" />
           )}
-          <span className="stream-notice-title">
-            {heading ?? body ?? "系统提示"}
-          </span>
-          {note.code && (
-            <span className="stream-notice-code mono">{note.code}</span>
+          <span className="stream-notice-title">{primaryTitle}</span>
+          {showCode && (
+            <span className="stream-notice-code mono">{normalizedCode}</span>
           )}
         </span>
         {timestamp && (
@@ -294,7 +299,7 @@ export function StreamNoticeCard({
               data-testid="notice-login-btn"
               onClick={handleOpenEngineAuth}
             >
-              <KeyRound size={11} aria-hidden="true" />
+              <KeyRound size={12} aria-hidden="true" />
               <span>前往登录</span>
             </button>
           )}
@@ -306,7 +311,7 @@ export function StreamNoticeCard({
               disabled={!canRetryCommand || !onRetryCommand}
               onClick={() => onRetryCommand?.(retryCmd)}
             >
-              <RotateCcw size={11} aria-hidden="true" />
+              <RotateCcw size={12} aria-hidden="true" />
               <span>重试 ({retryCmd})</span>
             </button>
           )}
@@ -317,7 +322,7 @@ export function StreamNoticeCard({
               data-testid="notice-quota-btn"
               onClick={handleOpenQuota}
             >
-              <Gauge size={11} aria-hidden="true" />
+              <Gauge size={12} aria-hidden="true" />
               <span>查看配额</span>
             </button>
           )}
@@ -329,7 +334,7 @@ export function StreamNoticeCard({
               title={safeActionUrl}
               onClick={() => onOpenExternalUrl?.(safeActionUrl)}
             >
-              <ExternalLink size={11} aria-hidden="true" />
+              <ExternalLink size={12} aria-hidden="true" />
               <span>查看详情</span>
             </button>
           )}

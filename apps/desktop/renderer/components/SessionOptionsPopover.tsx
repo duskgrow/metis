@@ -175,7 +175,11 @@ export function SessionOptionsPopover({
         title={triggerLabel}
         data-testid="session-options-trigger"
       >
-        <SlidersHorizontal size={13} aria-hidden="true" />
+        <SlidersHorizontal
+          size={13}
+          className="session-options-icon"
+          aria-hidden="true"
+        />
         {nonDefaultCount > 0 && (
           <span
             className="session-options-badge tnum"

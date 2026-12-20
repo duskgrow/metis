@@ -225,7 +225,7 @@ test("1. SessionHistoryCacheStore: atomic write/read, traversal-proof hashed pat
 
     // Atomic write & read roundtrip with no leftover .tmp files
     const entry1: MainCacheEntry = {
-      schemaVersion: 1,
+      schemaVersion: SESSION_HISTORY_CACHE_SCHEMA_VERSION,
       hostId: maliciousHost,
       sessionId: maliciousSession,
       protocol: "acp",
@@ -276,7 +276,7 @@ test("1. SessionHistoryCacheStore: atomic write/read, traversal-proof hashed pat
     writeFileSync(
       mismatchPath,
       JSON.stringify({
-        schemaVersion: 1,
+        schemaVersion: SESSION_HISTORY_CACHE_SCHEMA_VERSION,
         hostId: "host-a",
         sessionId: "s-other",
         protocol: "dsh",
@@ -293,7 +293,7 @@ test("1. SessionHistoryCacheStore: atomic write/read, traversal-proof hashed pat
     for (let i = 1; i <= 5; i += 1) {
       assert.equal(
         await store.writeSession({
-          schemaVersion: 1,
+          schemaVersion: SESSION_HISTORY_CACHE_SCHEMA_VERSION,
           hostId: "host-a",
           sessionId: `s-${i}`,
           protocol: "dsh",
@@ -306,7 +306,7 @@ test("1. SessionHistoryCacheStore: atomic write/read, traversal-proof hashed pat
     }
     assert.equal(
       await store.writeSession({
-        schemaVersion: 1,
+        schemaVersion: SESSION_HISTORY_CACHE_SCHEMA_VERSION,
         hostId: "host-b",
         sessionId: "b-1",
         protocol: "acp",
@@ -333,7 +333,7 @@ test("1. SessionHistoryCacheStore: atomic write/read, traversal-proof hashed pat
     const bigText = "x".repeat(180);
     for (let i = 1; i <= 4; i += 1) {
       await byteStore.writeSession({
-        schemaVersion: 1,
+        schemaVersion: SESSION_HISTORY_CACHE_SCHEMA_VERSION,
         hostId: i <= 2 ? "h1" : "h2",
         sessionId: `big-${i}`,
         protocol: "dsh",
@@ -351,7 +351,7 @@ test("1. SessionHistoryCacheStore: atomic write/read, traversal-proof hashed pat
     // Oversized single entry refused cleanly
     assert.equal(
       await byteStore.writeSession({
-        schemaVersion: 1,
+        schemaVersion: SESSION_HISTORY_CACHE_SCHEMA_VERSION,
         hostId: "h2",
         sessionId: "huge",
         protocol: "dsh",
@@ -405,7 +405,7 @@ test("2. Native IPC cache channels route to SessionHistoryCacheStore and hostsRe
     });
     try {
       const entry: MainCacheEntry = {
-        schemaVersion: 1,
+        schemaVersion: SESSION_HISTORY_CACHE_SCHEMA_VERSION,
         hostId: "direct:lab",
         sessionId: "s-ipc-1",
         protocol: "dsh",
