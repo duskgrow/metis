@@ -103,6 +103,9 @@ import type {
 import type {
   DiffFileEntry as BaseDiffFileEntry,
   DirectNodeConfig,
+  HostFileListItem,
+  HostFileReadData,
+  HostFilesListing,
   HubConfigPatch,
   SettingsNamespaceSchema as BaseSettingsNamespaceSchema,
   TerminalTab,
@@ -223,6 +226,9 @@ export type {
   DiffHunk,
   DiffLine,
   DirectNodeConfig,
+  HostFileListItem,
+  HostFileReadData,
+  HostFilesListing,
   HubConfigPatch,
   InlineDiffComment,
   SchemaFieldDescriptor,
@@ -704,6 +710,15 @@ export interface RendererBridge {
     code?: string;
     error?: string;
   }>;
+  pickFile?(
+    nodeId: string,
+    opts?: { defaultPath?: string; title?: string },
+  ): Promise<{
+    ok: boolean;
+    path?: string | null;
+    code?: string;
+    error?: string;
+  }>;
   getMcpCatalog?(nodeId: string): Promise<{
     ok: boolean;
     catalog?: HostMcpCatalogResponse;
@@ -864,7 +879,11 @@ export interface RendererBridge {
     nodeId: string,
     dir?: string,
     sessionId?: string,
-    opts?: { hostId?: string; cwd?: string },
+    opts?: {
+      hostId?: string;
+      cwd?: string;
+      includeExternalSymlinks?: boolean;
+    },
   ): Promise<WorkspaceFileNode[]>;
   readWorkspaceFile(
     nodeId: string,
@@ -879,6 +898,29 @@ export interface RendererBridge {
       endLine?: number;
     },
   ): Promise<string | null>;
+  readHostFile?(
+    nodeId: string,
+    path: string,
+    opts?: {
+      cwd?: string;
+      startLine?: number;
+      endLine?: number;
+    },
+  ): Promise<{
+    ok: boolean;
+    file?: HostFileReadData;
+    code?: string;
+    error?: string;
+  }>;
+  listHostFiles?(
+    nodeId: string,
+    dir?: string,
+  ): Promise<{
+    ok: boolean;
+    listing?: HostFilesListing;
+    code?: string;
+    error?: string;
+  }>;
   reconnectHost(hostId: string): Promise<void>;
   resyncHost(hostId: string): Promise<void>;
   refreshWorkbench(): Promise<void>;

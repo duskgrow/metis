@@ -190,6 +190,11 @@ export interface ElectronDesktopApi {
       dir?: string;
       title?: string;
     }): RpcRes;
+    pickFile?(req: {
+      nodeId: string;
+      defaultPath?: string;
+      title?: string;
+    }): RpcRes<{ readonly path: string | null }>;
     browseDir?(req: { nodeId: string; path?: string }): RpcRes;
     openPath?(localPath: string): RpcRes<{ readonly path: string }>;
     delete?(req: {
@@ -661,6 +666,7 @@ export interface ElectronDesktopApi {
       sessionId?: string;
       cwd?: string;
       dir?: string;
+      includeExternalSymlinks?: boolean;
     }): RpcRes;
     readFile(req: {
       nodeId: string;
@@ -669,6 +675,14 @@ export interface ElectronDesktopApi {
       path: string;
       offset?: number;
       limit?: number;
+      startLine?: number;
+      endLine?: number;
+    }): RpcRes;
+    hostFiles?(req: { nodeId: string; dir?: string }): RpcRes;
+    readHostFile?(req: {
+      nodeId: string;
+      path: string;
+      cwd?: string;
       startLine?: number;
       endLine?: number;
     }): RpcRes;

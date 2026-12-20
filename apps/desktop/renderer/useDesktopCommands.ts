@@ -51,6 +51,7 @@ export interface DesktopCommandBindings {
   toggleSettings: () => void;
   toggleShortcutSheet: () => void;
   focusNextAttention: () => void;
+  openExternalFile?: () => void;
   onSelectSession?: (sessionId: string) => void;
   onToggleTheme?: () => void;
 }
@@ -811,6 +812,39 @@ export function createDesktopCommands(
           const s = ref.current;
           s.setInspectorTab?.("files");
           s.setDiffPanelOpen(true);
+          requestAnimationFrame(() => s.kb.focusRegion("inspector"));
+        },
+      },
+      {
+        id: "files.open-external-path",
+        title: "打开外部文件 / 路径…",
+        category: "审阅",
+        description: "输入绝对路径、~/ 路径或选择本机文件以只读预览",
+        keywords: [
+          "open",
+          "file",
+          "path",
+          "external",
+          "host",
+          "preview",
+          "打开",
+          "外部",
+          "文件",
+          "路径",
+          "预览",
+        ],
+        defaultBindings: [],
+        run: () => {
+          const s = ref.current;
+          if (s.openExternalFile) {
+            s.openExternalFile();
+            return;
+          }
+          s.setInspectorTab?.("files");
+          s.setDiffPanelOpen(true);
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("metis:files-open-path"));
+          }
           requestAnimationFrame(() => s.kb.focusRegion("inspector"));
         },
       },

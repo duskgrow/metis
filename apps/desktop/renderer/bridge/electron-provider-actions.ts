@@ -52,6 +52,7 @@ export type ElectronProviderActions = Pick<
   | "discoverProviderModels"
   | "browseRemoteDirectory"
   | "pickDirectory"
+  | "pickFile"
   | "getMcpCatalog"
   | "setEngineMcpDefaults"
   | "listExternalEngines"
@@ -416,6 +417,34 @@ export function createElectronProviderActions(
           : typeof rec?.path === "string"
             ? rec.path.trim() || null
             : null;
+      return { ok: true, path: selectedPath };
+    },
+    async pickFile(nodeId, opts) {
+      if (!api.workspaces?.pickFile) {
+        return {
+          ok: false,
+          code: "UNSUPPORTED",
+          error: "当前宿主暂不支持系统文件选择",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.workspaces?.pickFile?.({
+          nodeId,
+          ...(opts?.defaultPath ? { defaultPath: opts.defaultPath } : {}),
+          ...(opts?.title ? { title: opts.title } : {}),
+        }),
+      );
+      if (!res?.ok) {
+        return {
+          ok: false,
+          code: res?.code,
+          error: formatUserError(res?.code || res?.error),
+        };
+      }
+      const selectedPath =
+        typeof res.data?.path === "string"
+          ? res.data.path.trim() || null
+          : null;
       return { ok: true, path: selectedPath };
     },
     async getMcpCatalog(nodeId) {

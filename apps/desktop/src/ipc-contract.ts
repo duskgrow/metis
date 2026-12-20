@@ -51,6 +51,7 @@ export const METIS_IPC_CHANNELS = {
   workspacesDelete: "metis:workspaces:delete",
   workspacesCheckPaths: "metis:workspaces:checkPaths",
   workspacesPickDir: "metis:workspaces:pickDir",
+  workspacesPickFile: "metis:workspaces:pickFile",
   workspacesBrowseDir: "metis:workspaces:browseDir",
   workspacesOpenPath: "metis:workspaces:openPath",
 
@@ -125,6 +126,8 @@ export const METIS_IPC_CHANNELS = {
   workspaceDiff: "metis:workspace:diff",
   workspaceFiles: "metis:workspace:files",
   workspaceReadFile: "metis:workspace:readFile",
+  workspaceHostFiles: "metis:workspace:hostFiles",
+  workspaceReadHostFile: "metis:workspace:readHostFile",
   workspaceGit: "metis:workspace:git",
   workspaceGitCheckout: "metis:workspace:gitCheckout",
   workspaceGitWorktreeCreate: "metis:workspace:gitWorktreeCreate",
@@ -385,6 +388,10 @@ export interface WorkspaceGitWorktreeRemoveRequest {
 export interface WorkspacePickDirRequest extends NodeScopedRequest {
   readonly defaultPath?: string;
   readonly dir?: string;
+  readonly title?: string;
+}
+export interface WorkspacePickFileRequest extends NodeScopedRequest {
+  readonly defaultPath?: string;
   readonly title?: string;
 }
 export interface WorkspaceBrowseDirRequest extends NodeScopedRequest {
@@ -720,6 +727,7 @@ export interface WorkspaceFilesRequest extends NodeScopedRequest {
   readonly sessionId?: string;
   readonly cwd?: string;
   readonly dir?: string;
+  readonly includeExternalSymlinks?: boolean;
 }
 export interface WorkspaceReadFileRequest extends NodeScopedRequest {
   readonly sessionId?: string;
@@ -729,6 +737,44 @@ export interface WorkspaceReadFileRequest extends NodeScopedRequest {
   readonly limit?: number;
   readonly startLine?: number;
   readonly endLine?: number;
+}
+export interface WorkspaceHostFilesRequest extends NodeScopedRequest {
+  readonly dir?: string;
+}
+export interface WorkspaceReadHostFileRequest extends NodeScopedRequest {
+  readonly path: string;
+  readonly cwd?: string;
+  readonly startLine?: number;
+  readonly endLine?: number;
+}
+export interface HostFileListEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly type: "directory" | "file";
+  readonly size?: number;
+  readonly symlink?: boolean;
+  readonly resolvedPath?: string;
+}
+export interface HostFilesListResult {
+  readonly dir: string;
+  readonly parentDir: string | null;
+  readonly home: string;
+  readonly entries: readonly HostFileListEntry[];
+  readonly truncated: boolean;
+}
+export interface HostFileReadResult {
+  readonly path: string;
+  readonly parentDir: string;
+  readonly text: string | null;
+  readonly binary: boolean;
+  readonly truncated: boolean;
+  readonly totalLines: number;
+  readonly lines: number;
+  readonly startLine?: number;
+  readonly endLine?: number;
+  readonly eof: boolean;
+  readonly size: number;
+  readonly mtimeMs?: number;
 }
 export interface TerminalOpenRequest extends NodeScopedRequest {
   readonly sessionId?: string;
@@ -841,6 +887,9 @@ export interface MetisDesktopBridge {
       req: WorkspaceGitWorktreeRemoveRequest,
     ): Promise<IpcResult<WorkspaceGitWorktreeRemoveResult>>;
     pickDir(req: WorkspacePickDirRequest): RpcRes;
+    pickFile(
+      req: WorkspacePickFileRequest,
+    ): Promise<IpcResult<{ readonly path: string | null }>>;
     browseDir(req: WorkspaceBrowseDirRequest): RpcRes;
     openPath(localPath: string): Promise<IpcResult<WorkspaceOpenPathResult>>;
   };
@@ -973,6 +1022,12 @@ export interface MetisDesktopBridge {
     diff(req: WorkspaceDiffRequest): RpcRes;
     files(req: WorkspaceFilesRequest): RpcRes;
     readFile(req: WorkspaceReadFileRequest): RpcRes;
+    hostFiles(
+      req: WorkspaceHostFilesRequest,
+    ): Promise<IpcResult<HostFilesListResult>>;
+    readHostFile(
+      req: WorkspaceReadHostFileRequest,
+    ): Promise<IpcResult<HostFileReadResult>>;
   };
   readonly terminal: {
     open(req: TerminalOpenRequest): RpcRes;

@@ -840,6 +840,22 @@
   color: var(--metis-text-secondary);
 }
 
+.gp-extra-dir-row.clickable {
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 95ms ease,
+    color 95ms ease;
+}
+
+.gp-extra-dir-row.clickable:hover,
+.gp-extra-dir-row.clickable:focus-visible {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+  outline: none;
+}
+
 .gp-extra-dir-icon {
   flex-shrink: 0;
   color: var(--metis-text-muted);

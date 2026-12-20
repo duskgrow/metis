@@ -4604,6 +4604,20 @@ button.thread-extra-dirs-pill:hover {
   font-size: 11px;
   color: var(--metis-text-secondary);
 }
+.thread-ws-extra-dir-row.clickable {
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 95ms ease,
+    color 95ms ease;
+}
+.thread-ws-extra-dir-row.clickable:hover,
+.thread-ws-extra-dir-row.clickable:focus-visible {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+  outline: none;
+}
 .thread-ws-extra-dir-icon {
   flex-shrink: 0;
   color: var(--metis-text-muted);

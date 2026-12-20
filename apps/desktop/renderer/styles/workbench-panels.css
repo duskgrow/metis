@@ -1052,6 +1052,310 @@ html[data-kb-nav="true"] .diff-file-btn.active:focus-visible {
   background: var(--metis-row-bg-active);
   color: var(--metis-text-primary);
 }
+.files-symlink-glyph {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--metis-text-muted);
+  opacity: 0.72;
+}
+.files-node-btn.external-symlink .files-symlink-glyph {
+  color: var(--metis-accent);
+  opacity: 0.85;
+}
+.files-tree-header {
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 4px 4px 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--metis-border-subtle);
+  flex-shrink: 0;
+}
+.files-tree-header-title {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--metis-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.files-tree-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.files-open-path-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--metis-text-secondary);
+  background: transparent;
+  border: 1px solid var(--metis-border-subtle);
+  transition:
+    background-color 95ms ease,
+    border-color 95ms ease,
+    color 95ms ease;
+}
+.files-open-path-btn:hover {
+  background: var(--metis-bg-hover);
+  border-color: var(--metis-border-strong);
+  color: var(--metis-text-primary);
+}
+.files-open-path-btn.active {
+  background: var(--metis-accent-subtle);
+  border-color: color-mix(in oklch, var(--metis-accent) 40%, var(--metis-border-subtle));
+  color: var(--metis-accent);
+}
+.files-path-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  margin-bottom: 6px;
+  border-radius: 7px;
+  background: var(--metis-bg-surface);
+  border: 1px solid var(--metis-border-subtle);
+}
+.files-path-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.files-path-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  color: var(--metis-text-primary);
+  background: var(--metis-bg-canvas);
+  border: 1px solid var(--metis-border-subtle);
+  outline: none;
+}
+.files-path-input:focus {
+  border-color: var(--metis-accent);
+  box-shadow: 0 0 0 2px var(--metis-focus-ring);
+}
+.files-path-submit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+  color: var(--metis-accent-fg);
+  background: var(--metis-accent);
+  transition: opacity 95ms ease;
+}
+.files-path-submit-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.files-path-bar-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.files-pick-file-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--metis-text-secondary);
+  background: var(--metis-bg-canvas);
+  border: 1px solid var(--metis-border-subtle);
+  transition:
+    background-color 95ms ease,
+    color 95ms ease;
+}
+.files-pick-file-btn:hover:not(:disabled) {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+.files-path-hint {
+  font-size: 10.5px;
+  color: var(--metis-text-muted);
+}
+.files-path-cancel-btn {
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+.files-path-cancel-btn:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+.files-path-error {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--metis-status-danger);
+}
+.files-root-switcher {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  padding: 2px 4px 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--metis-border-hairline);
+}
+.files-root-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 140px;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  color: var(--metis-text-secondary);
+  background: var(--metis-bg-surface);
+  border: 1px solid var(--metis-border-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition:
+    background-color 95ms ease,
+    border-color 95ms ease,
+    color 95ms ease;
+}
+.files-root-chip:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+.files-root-chip.active {
+  background: var(--metis-accent-subtle);
+  border-color: color-mix(in oklch, var(--metis-accent) 42%, var(--metis-border-subtle));
+  color: var(--metis-accent);
+  font-weight: 500;
+}
+.files-browse-root-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  margin-bottom: 5px;
+  border-radius: 6px;
+  background: var(--metis-bg-surface);
+  border: 1px solid var(--metis-border-subtle);
+}
+.files-browse-root-path {
+  font-size: 11px;
+  color: var(--metis-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.files-browse-root-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.files-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--metis-text-secondary);
+  background: var(--metis-bg-canvas);
+  border: 1px solid var(--metis-border-subtle);
+  white-space: nowrap;
+  transition:
+    background-color 95ms ease,
+    border-color 95ms ease,
+    color 95ms ease;
+}
+.files-mini-btn:hover {
+  background: var(--metis-bg-hover);
+  border-color: var(--metis-border-strong);
+  color: var(--metis-text-primary);
+}
+.files-mini-btn.accent {
+  color: var(--metis-accent);
+  background: var(--metis-accent-subtle);
+  border-color: color-mix(in oklch, var(--metis-accent) 34%, var(--metis-border-subtle));
+}
+.files-mini-btn.accent:hover {
+  border-color: color-mix(in oklch, var(--metis-accent) 55%, var(--metis-border-strong));
+}
+.files-mini-btn.copied {
+  color: var(--metis-status-online);
+}
+.files-external-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 10px;
+  background: color-mix(in oklch, var(--metis-accent) 6%, var(--metis-bg-surface));
+  border-bottom: 1px solid var(--metis-border-hairline);
+  flex-shrink: 0;
+}
+.files-external-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.files-external-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
+  color: var(--metis-accent);
+  background: var(--metis-accent-subtle);
+  border: 1px solid color-mix(in oklch, var(--metis-accent) 32%, transparent);
+}
+.files-external-path {
+  font-size: 11px;
+  color: var(--metis-text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.files-external-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.files-external-action-error {
+  font-size: 11px;
+  color: var(--metis-status-danger);
+}
+.files-truncated-bar {
+  padding: 4px 10px;
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  background: var(--metis-bg-chrome);
+  border-bottom: 1px solid var(--metis-border-hairline);
+  flex-shrink: 0;
+}
 html[data-kb-nav="true"] .files-node-btn.cursor,
 html[data-kb-nav="true"] .files-node-btn:focus-visible {
   outline: none;

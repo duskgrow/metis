@@ -3,6 +3,9 @@ import {
   type MetisNodeHandle,
 } from "@metis/dsh-adapter";
 import type {
+  HostFileListEntry,
+  HostFileReadResult,
+  HostFilesListResult,
   IpcResult,
   WorkspaceDiffSubagentTurnRef,
   WorkspaceGitStatusResult,
@@ -1166,11 +1169,15 @@ export async function fetchWorkspaceFilesViaHttp(
   handle: MetisNodeHandle,
   cwd: string,
   dir?: string,
+  opts?: { readonly includeExternalSymlinks?: boolean },
 ): Promise<unknown> {
   const query = new URLSearchParams({ cwd });
   const trimmedDir = dir?.trim();
   if (trimmedDir && trimmedDir !== ".") {
     query.set("dir", trimmedDir);
+  }
+  if (opts?.includeExternalSymlinks === true) {
+    query.set("includeExternalSymlinks", "1");
   }
   return await handle.fetchJson(
     `/api/metis/workspace-files?${query.toString()}`,
@@ -1203,6 +1210,309 @@ export async function readWorkspaceFileViaHttp(
   return await handle.fetchJson(
     `/api/metis/workspace-file?${query.toString()}`,
   );
+}
+
+function createCodedError(code: string, message: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.code = code;
+  return err;
+}
+
+function isHostEndpointRouteNotFound(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const parsed = parseHttpErrorPayload(error.message);
+  if (parsed.status !== 404) return false;
+  if (
+    parsed.error === "host-file/not-found" ||
+    parsed.error === "host-files/not-found"
+  ) {
+    return false;
+  }
+  return parsed.code === undefined || parsed.code === "NOT_FOUND";
+}
+
+function collapseAbsoluteCrossPlatformPath(rawPath: string): string | null {
+  const slashed = rawPath.trim().replace(/\\/g, "/");
+  let root = "";
+  let rest = "";
+  const winDrive = /^([A-Za-z]:)(?:\/(.*))?$/u.exec(slashed);
+  if (winDrive) {
+    root = `${winDrive[1]!}/`;
+    rest = winDrive[2] ?? "";
+  } else if (/^\/\/[^/]+\/[^/]+/u.test(slashed)) {
+    const unc = /^(\/\/[^/]+\/[^/]+)(?:\/(.*))?$/u.exec(slashed);
+    root = `${unc![1]!}/`;
+    rest = unc![2] ?? "";
+  } else if (slashed.startsWith("/")) {
+    root = "/";
+    rest = slashed.slice(1);
+  } else {
+    return null;
+  }
+
+  const parts: string[] = [];
+  for (const seg of rest.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 0) parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return parts.length === 0 ? root : `${root}${parts.join("/")}`;
+}
+
+function splitHostParentAndBase(
+  absPath: string,
+): { readonly parentDir: string; readonly baseName: string; readonly normalizedPath: string } | null {
+  const collapsed = collapseAbsoluteCrossPlatformPath(absPath);
+  if (!collapsed) return null;
+  if (
+    collapsed === "/" ||
+    /^[A-Za-z]:\/$/u.test(collapsed) ||
+    /^\/\/[^/]+\/[^/]+\/$/u.test(collapsed)
+  ) {
+    return null;
+  }
+  const lastSlash = collapsed.lastIndexOf("/");
+  if (lastSlash < 0) return null;
+  const baseName = collapsed.slice(lastSlash + 1);
+  if (!baseName) return null;
+  let parentDir = collapsed.slice(0, lastSlash);
+  if (!parentDir) {
+    parentDir = "/";
+  } else if (/^[A-Za-z]:$/u.test(parentDir)) {
+    parentDir = `${parentDir}/`;
+  }
+  return { parentDir, baseName, normalizedPath: collapsed };
+}
+
+function deriveCrossPlatformParentDir(absDir: string): string | null {
+  const split = splitHostParentAndBase(absDir);
+  return split ? split.parentDir : null;
+}
+
+function resolveAbsoluteForLegacyFallback(
+  filePath: string,
+  cwd?: string,
+):
+  | { readonly kind: "abs"; readonly path: string }
+  | { readonly kind: "tilde" }
+  | { readonly kind: "unresolvable" } {
+  const trimmed = filePath.trim();
+  if (!trimmed) return { kind: "unresolvable" };
+  if (trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return { kind: "tilde" };
+  }
+  const direct = collapseAbsoluteCrossPlatformPath(trimmed);
+  if (direct) return { kind: "abs", path: direct };
+
+  const trimmedCwd = cwd?.trim();
+  if (
+    trimmedCwd &&
+    trimmedCwd !== "~" &&
+    !trimmedCwd.startsWith("~/") &&
+    !trimmedCwd.startsWith("~\\")
+  ) {
+    const baseCwd = collapseAbsoluteCrossPlatformPath(trimmedCwd);
+    if (baseCwd) {
+      const joined = baseCwd.endsWith("/")
+        ? `${baseCwd}${trimmed.replace(/\\/g, "/")}`
+        : `${baseCwd}/${trimmed.replace(/\\/g, "/")}`;
+      const collapsed = collapseAbsoluteCrossPlatformPath(joined);
+      if (collapsed) return { kind: "abs", path: collapsed };
+    }
+  }
+  return { kind: "unresolvable" };
+}
+
+export interface ReadHostFileViaHttpOptions {
+  readonly cwd?: string;
+  readonly startLine?: number;
+  readonly endLine?: number;
+}
+
+export async function readHostFileViaHttp(
+  handle: MetisNodeHandle,
+  filePath: string,
+  opts?: ReadHostFileViaHttpOptions,
+): Promise<HostFileReadResult> {
+  const query = new URLSearchParams({ path: filePath });
+  const trimmedCwd = opts?.cwd?.trim();
+  if (trimmedCwd) query.set("cwd", trimmedCwd);
+  if (opts?.startLine !== undefined && opts.startLine >= 1) {
+    query.set("startLine", String(Math.floor(opts.startLine)));
+  }
+  if (opts?.endLine !== undefined && opts.endLine >= 1) {
+    query.set("endLine", String(Math.floor(opts.endLine)));
+  }
+
+  try {
+    return await handle.fetchJson<HostFileReadResult>(
+      `/api/metis/host-file?${query.toString()}`,
+    );
+  } catch (error) {
+    if (!isHostEndpointRouteNotFound(error)) {
+      throw error;
+    }
+
+    // Graceful backward-compatible fallback for older remote nodes that do not
+    // yet serve `/api/metis/host-file`: call `/api/metis/workspace-file` with
+    // `cwd=<dirname>&path=<basename>` when the path resolves to an absolute path.
+    const resolved = resolveAbsoluteForLegacyFallback(filePath, trimmedCwd);
+    if (resolved.kind === "tilde") {
+      throw createCodedError(
+        "HOST_FILE_UNSUPPORTED",
+        "远端节点版本过旧，暂不支持展开 ~ 路径，请升级远端 Metis 节点或使用完整绝对路径。",
+      );
+    }
+    if (resolved.kind !== "abs") {
+      throw createCodedError(
+        "HOST_FILE_UNSUPPORTED",
+        "远端节点版本过旧，暂不支持该外部路径预览，请升级远端 Metis 节点或使用完整绝对路径。",
+      );
+    }
+
+    const split = splitHostParentAndBase(resolved.path);
+    if (!split) {
+      throw createCodedError("NOT_A_FILE", "not-a-file");
+    }
+
+    try {
+      const legacy = await readWorkspaceFileViaHttp(
+        handle,
+        split.parentDir,
+        split.baseName,
+        {
+          startLine: opts?.startLine,
+          endLine: opts?.endLine,
+        },
+      );
+      if (!isRecord(legacy)) {
+        throw createCodedError(
+          "HOST_FILE_UNSUPPORTED",
+          "远端节点版本过旧，暂不支持外部文件预览，请升级远端 Metis 节点。",
+        );
+      }
+      return {
+        path: split.normalizedPath,
+        parentDir: split.parentDir,
+        text: typeof legacy.text === "string" ? legacy.text : null,
+        binary: legacy.binary === true,
+        truncated: legacy.truncated === true,
+        totalLines: typeof legacy.totalLines === "number" ? legacy.totalLines : 0,
+        lines: typeof legacy.lines === "number" ? legacy.lines : 0,
+        ...(typeof legacy.startLine === "number"
+          ? { startLine: legacy.startLine }
+          : {}),
+        ...(typeof legacy.endLine === "number"
+          ? { endLine: legacy.endLine }
+          : {}),
+        eof: legacy.eof !== false,
+        size: typeof legacy.size === "number" ? legacy.size : 0,
+      };
+    } catch (fallbackError) {
+      if (fallbackError instanceof Error) {
+        const parsed = parseHttpErrorPayload(fallbackError.message);
+        if (parsed.status === 404 && !parsed.code) {
+          throw createCodedError(
+            "HOST_FILE_UNSUPPORTED",
+            "远端节点版本过旧，暂不支持外部文件预览，请升级远端 Metis 节点。",
+          );
+        }
+        if (
+          parsed.code === "CWD_NOT_FOUND" ||
+          parsed.code === "FILE_NOT_FOUND"
+        ) {
+          throw createCodedError("NOT_FOUND", "host-file/not-found");
+        }
+        if (parsed.code === "CWD_NOT_DIRECTORY") {
+          throw createCodedError("NOT_FOUND", "host-file/not-found");
+        }
+      }
+      throw fallbackError;
+    }
+  }
+}
+
+export async function fetchHostFilesViaHttp(
+  handle: MetisNodeHandle,
+  dir?: string,
+): Promise<HostFilesListResult> {
+  const query = new URLSearchParams();
+  const trimmedDir = dir?.trim();
+  if (trimmedDir) query.set("dir", trimmedDir);
+  const qs = query.toString();
+
+  try {
+    return await handle.fetchJson<HostFilesListResult>(
+      qs ? `/api/metis/host-files?${qs}` : "/api/metis/host-files",
+    );
+  } catch (error) {
+    if (!isHostEndpointRouteNotFound(error)) {
+      throw error;
+    }
+
+    const absDir = trimmedDir
+      ? collapseAbsoluteCrossPlatformPath(trimmedDir)
+      : null;
+    if (!absDir) {
+      throw createCodedError(
+        "HOST_FILES_UNSUPPORTED",
+        "远端节点版本过旧，暂不支持展开 ~ 或默认主目录，请升级远端 Metis 节点或输入完整绝对路径。",
+      );
+    }
+
+    try {
+      const legacy = await fetchWorkspaceFilesViaHttp(handle, absDir, "");
+      if (!isRecord(legacy) || !Array.isArray(legacy.entries)) {
+        throw createCodedError(
+          "HOST_FILES_UNSUPPORTED",
+          "远端节点版本过旧，暂不支持外部目录浏览，请升级远端 Metis 节点。",
+        );
+      }
+      const entries: HostFileListEntry[] = [];
+      for (const rawEntry of legacy.entries) {
+        if (!isRecord(rawEntry)) continue;
+        const name = strTrim(rawEntry, "name");
+        const type = rawEntry.type;
+        if (!name || (type !== "directory" && type !== "file")) continue;
+        const fullPath = absDir.endsWith("/")
+          ? `${absDir}${name}`
+          : `${absDir}/${name}`;
+        entries.push({
+          name,
+          path: fullPath,
+          type,
+          ...(typeof rawEntry.size === "number" ? { size: rawEntry.size } : {}),
+        });
+      }
+      return {
+        dir: absDir,
+        parentDir: deriveCrossPlatformParentDir(absDir),
+        home: "",
+        entries,
+        truncated: legacy.truncated === true,
+      };
+    } catch (fallbackError) {
+      if (fallbackError instanceof Error) {
+        const parsed = parseHttpErrorPayload(fallbackError.message);
+        if (parsed.status === 404 && !parsed.code) {
+          throw createCodedError(
+            "HOST_FILES_UNSUPPORTED",
+            "远端节点版本过旧，暂不支持外部目录浏览，请升级远端 Metis 节点。",
+          );
+        }
+        if (parsed.code === "CWD_NOT_FOUND") {
+          throw createCodedError("NOT_FOUND", "host-files/not-found");
+        }
+        if (parsed.code === "CWD_NOT_DIRECTORY") {
+          throw createCodedError("NOT_A_DIRECTORY", "not-a-directory");
+        }
+      }
+      throw fallbackError;
+    }
+  }
 }
 
 export async function fetchWorkspacePathsCheck(

@@ -41,6 +41,7 @@ export interface NativeIpcDeps {
   readonly nodeRpc?: NativeNodeRpcAdapter
   readonly sessionHistoryCacheStore?: SessionHistoryCacheStore
   readonly pickLocalDirectory?: (opts: { readonly defaultPath?: string; readonly title?: string }) => Promise<string | null>
+  readonly pickLocalFile?: (opts: { readonly defaultPath?: string; readonly title?: string }) => Promise<string | null>
   readonly openLocalPath?: (localPath: string) => Promise<string | void>
   readonly openExternalUrl?: (url: string) => Promise<void>
   readonly sendStreamBatch?: (batch: StreamEventBatch) => void
@@ -69,7 +70,7 @@ const NON_RPC_CHANNELS = new Set<string>([
   METIS_IPC_CHANNELS.hostsHide, METIS_IPC_CHANNELS.hostsUnhide, METIS_IPC_CHANNELS.hostsRemove,
   METIS_IPC_CHANNELS.cacheReadSession, METIS_IPC_CHANNELS.cacheWriteSession,
   METIS_IPC_CHANNELS.cacheDeleteSession, METIS_IPC_CHANNELS.cacheClearHost,
-  METIS_IPC_CHANNELS.workspacesPickDir, METIS_IPC_CHANNELS.workspacesOpenPath, METIS_IPC_CHANNELS.streamBatch,
+  METIS_IPC_CHANNELS.workspacesPickDir, METIS_IPC_CHANNELS.workspacesPickFile, METIS_IPC_CHANNELS.workspacesOpenPath, METIS_IPC_CHANNELS.streamBatch,
 ])
 
 const OPTIONAL_NODE_ID_RPC_CHANNELS = new Set<string>([
@@ -360,6 +361,25 @@ export function registerNativeIpc(deps: NativeIpcDeps): NativeIpcHandle {
       return { ok: false, code: 'BROWSE_REQUIRED', error: 'REMOTE_BROWSE_REQUIRED' }
     }
     return res
+  })
+
+  bind(METIS_IPC_CHANNELS.workspacesPickFile, async (payload) => {
+    const nodeId = extractNodeId(payload)
+    if (!nodeId) return INVALID_REQ
+    if (nodeId !== 'local-private') {
+      return { ok: false, error: 'local_file_picker_only', code: 'LOCAL_ONLY' }
+    }
+    if (!deps.pickLocalFile) {
+      return { ok: false, error: 'pick_file_unavailable', code: 'UNAVAILABLE' }
+    }
+    const rec = isRecord(payload) ? payload : {}
+    const defaultPath = optStr(rec, 'defaultPath')
+    const title = optStr(rec, 'title')
+    const selectedPath = await deps.pickLocalFile({
+      ...(defaultPath ? { defaultPath } : {}),
+      ...(title ? { title } : {}),
+    })
+    return { ok: true, data: { path: selectedPath } }
   })
 
   bind(METIS_IPC_CHANNELS.workspacesOpenPath, async (payload) => {

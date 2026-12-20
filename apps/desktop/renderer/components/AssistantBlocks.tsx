@@ -449,12 +449,14 @@ function CompactTraceGroup({
   density,
   open,
   onToggle,
+  onOpenFile,
 }: {
   blocks: TraceBlock[];
   streaming?: boolean;
   density: ReadingDensity;
   open: boolean;
   onToggle: () => void;
+  onOpenFile?: (target: ParsedFileReference) => void;
 }) {
   const groupRef = useRef<HTMLDivElement | null>(null);
   let hasReasoning = false;
@@ -637,6 +639,7 @@ function CompactTraceGroup({
                   tools={blk.tools}
                   density={density}
                   inlineExpanded
+                  onOpenFile={onOpenFile}
                 />
               );
             })}
@@ -717,6 +720,7 @@ export function AssistantBlocks({
           onToggle={() =>
             setOpenTraceRuns((prev) => ({ ...prev, [start]: !prev[start] }))
           }
+          onOpenFile={onOpenFile}
         />,
       );
     }
@@ -743,6 +747,7 @@ export function AssistantBlocks({
               key={`t-${idx}`}
               tools={block.tools}
               density={density}
+              onOpenFile={onOpenFile}
             />
           );
         }

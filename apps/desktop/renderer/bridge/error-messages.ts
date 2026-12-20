@@ -58,6 +58,50 @@ const ERROR_RULES: ReadonlyArray<{
     match: /ARTIFACT_TOO_LARGE|PAYLOAD_TOO_LARGE|\bHTTP\s+413\b/i,
     message: '产物文件体积超出预览上限，无法直接读取。',
   },
+  {
+    match: /\bPATH_OUTSIDE_WORKSPACE\b|path-outside-workspace/i,
+    message: '该路径位于当前工作区之外，请通过外部文件预览查看。',
+  },
+  {
+    match: /\bPERMISSION_DENIED\b|permission-denied|\bEACCES\b|\bEPERM\b/i,
+    message: '没有权限访问该文件或目录。',
+  },
+  {
+    match: /\bNOT_A_FILE\b|not-a-file|\bEISDIR\b/i,
+    message: '目标路径不是可预览的普通文件（可能是目录或设备文件）。',
+  },
+  {
+    match: /\bNOT_A_DIRECTORY\b|not-a-directory/i,
+    message: '目标路径不是目录。',
+  },
+  {
+    match: /\bSYMLINK_LOOP\b|symlink-loop/i,
+    message: '符号链接存在循环引用，无法打开。',
+  },
+  {
+    match: /\bFILE_NOT_FOUND\b|host-file\/not-found/i,
+    message: '文件不存在或无法找到，请检查路径是否正确。',
+  },
+  {
+    match: /\bDIR_NOT_FOUND\b|host-files\/not-found/i,
+    message: '目录不存在或无法找到，请检查路径是否正确。',
+  },
+  {
+    match: /\bMISSING_PATH\b|missing-path/i,
+    message: '请输入要打开的文件或目录路径。',
+  },
+  {
+    match: /\bINVALID_PATH\b|invalid-path/i,
+    message: '路径格式无效，请输入有效的绝对路径、~/ 路径或工作区相对路径。',
+  },
+  {
+    match: /\bFILE_TOO_LARGE\b/i,
+    message: '文件体积超出预览上限，无法完整读取。',
+  },
+  {
+    match: /\bLOCAL_ONLY\b|local_file_picker_only/i,
+    message: '系统文件选择器仅支持本机节点，远程节点请直接输入路径或浏览目录。',
+  },
 ]
 
 const PREFIX_PATTERNS: readonly RegExp[] = [

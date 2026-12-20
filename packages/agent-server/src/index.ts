@@ -217,13 +217,22 @@ import {
   type ResolveHostCommandEnvOptions,
 } from "./host-runtime-env.ts";
 import {
+  HOST_FILES_PATH,
+  HOST_FILE_PATH,
   WORKSPACE_FILES_PATH,
   WORKSPACE_FILE_PATH,
   WorkspaceFilesError,
   createWorkspaceFilesFetchHandler,
+  listHostFiles,
   listWorkspaceFiles,
+  readHostFile,
   readWorkspaceFile,
+  type HostFileListEntry,
+  type HostFileReadWireResponse,
+  type HostFilesListWireResponse,
+  type ListHostFilesOptions,
   type ListWorkspaceFilesOptions,
+  type ReadHostFileOptions,
   type ReadWorkspaceFileOptions,
   type WorkspaceFileEntryType,
   type WorkspaceFileListEntry,
@@ -488,13 +497,22 @@ export {
   type ResolveHostCommandEnvOptions,
 };
 export {
+  HOST_FILES_PATH,
+  HOST_FILE_PATH,
   WORKSPACE_FILES_PATH,
   WORKSPACE_FILE_PATH,
   WorkspaceFilesError,
   createWorkspaceFilesFetchHandler,
+  listHostFiles,
   listWorkspaceFiles,
+  readHostFile,
   readWorkspaceFile,
+  type HostFileListEntry,
+  type HostFileReadWireResponse,
+  type HostFilesListWireResponse,
+  type ListHostFilesOptions,
   type ListWorkspaceFilesOptions,
+  type ReadHostFileOptions,
   type ReadWorkspaceFileOptions,
   type WorkspaceFileEntryType,
   type WorkspaceFileListEntry,
@@ -911,6 +929,8 @@ export function apply(
   }> = [
     { path: WORKSPACE_FILES_PATH, methods: ["GET"] },
     { path: WORKSPACE_FILE_PATH, methods: ["GET"] },
+    { path: HOST_FILES_PATH, methods: ["GET"] },
+    { path: HOST_FILE_PATH, methods: ["GET"] },
   ];
 
   if (typeof ctx.connection?.fetch?.register === "function") {

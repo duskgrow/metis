@@ -1102,7 +1102,15 @@ export function normalizeWorkspaceFiles(raw: unknown): WorkspaceFileNode[] {
     const entryType = str(entry.type);
     if (entryType !== "directory" && entryType !== "file") continue;
     const path = basePath ? `${basePath}/${name}` : name;
-    out.push({ path, name, kind: entryType === "directory" ? "dir" : "file" });
+    const externalSymlink = entry.externalSymlink === true;
+    const resolvedPath = str(entry.resolvedPath);
+    out.push({
+      path,
+      name,
+      kind: entryType === "directory" ? "dir" : "file",
+      ...(externalSymlink ? { externalSymlink: true } : {}),
+      ...(resolvedPath ? { resolvedPath } : {}),
+    });
   }
   out.sort((a, b) => {
     if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1;

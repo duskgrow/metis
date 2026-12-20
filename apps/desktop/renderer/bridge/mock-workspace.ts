@@ -1,4 +1,9 @@
-import type { DiffFileEntry, WorkspaceFileNode } from './types'
+import type {
+  DiffFileEntry,
+  HostFileReadData,
+  HostFilesListing,
+  WorkspaceFileNode,
+} from './types'
 
 const METIS_DIFFS: DiffFileEntry[] = [
   {
@@ -221,4 +226,132 @@ function findFileContent(nodes: WorkspaceFileNode[], targetPath: string): string
 
 export function readMockWorkspaceFile(_nodeId: string, targetPath: string): string | null {
   return findFileContent(METIS_FILES, targetPath) ?? findFileContent(SECONDARY_FILES, targetPath)
+}
+
+const MOCK_HOST_HOME = '/home/dev'
+
+const MOCK_HOST_FILES: Readonly<Record<string, string>> = {
+  '/home/dev/.metis/config.json': '{\n  "version": 1,\n  "deviceLabel": "dev-workstation"\n}\n',
+  '/home/dev/notes/todo.md': '# 外部笔记\n\n- 检查 `apps/desktop/renderer/App.tsx:10`\n- 验证远程外部文件只读预览\n',
+  '/etc/hosts': '127.0.0.1 localhost\n::1 localhost\n',
+}
+
+function normalizeMockHostPath(rawPath: string): string {
+  const trimmed = rawPath.trim().replace(/\\/g, '/')
+  if (trimmed === '~') return MOCK_HOST_HOME
+  if (trimmed.startsWith('~/')) return `${MOCK_HOST_HOME}/${trimmed.slice(2)}`
+  return trimmed.replace(/\/+$/, '') || '/'
+}
+
+function mockParentDir(normPath: string): string | null {
+  if (normPath === '/') return null
+  const idx = normPath.lastIndexOf('/')
+  if (idx <= 0) return '/'
+  return normPath.slice(0, idx)
+}
+
+export function readMockHostFile(
+  _nodeId: string,
+  rawPath: string,
+): { ok: true; file: HostFileReadData } | { ok: false; code: string; error: string } {
+  const norm = normalizeMockHostPath(rawPath)
+  const content = MOCK_HOST_FILES[norm]
+  if (content !== undefined) {
+    const lines = content.endsWith('\n') ? content.slice(0, -1).split('\n') : content.split('\n')
+    return {
+      ok: true,
+      file: {
+        path: norm,
+        parentDir: mockParentDir(norm) ?? '/',
+        text: content,
+        binary: false,
+        truncated: false,
+        totalLines: lines.length,
+        lines: lines.length,
+        startLine: 1,
+        endLine: lines.length,
+        eof: true,
+        size: content.length,
+        mtimeMs: 1734600000000,
+      },
+    }
+  }
+  if (norm === MOCK_HOST_HOME || norm === '/home/dev/.metis' || norm === '/home/dev/notes' || norm === '/etc') {
+    return { ok: false, code: 'NOT_A_FILE', error: '目标路径不是可预览的普通文件（可能是目录或设备文件）。' }
+  }
+  return { ok: false, code: 'NOT_FOUND', error: '文件不存在或无法找到，请检查路径是否正确。' }
+}
+
+export function listMockHostFiles(
+  _nodeId: string,
+  rawDir?: string,
+): { ok: true; listing: HostFilesListing } | { ok: false; code: string; error: string } {
+  const dir = rawDir?.trim() ? normalizeMockHostPath(rawDir) : MOCK_HOST_HOME
+  if (dir === MOCK_HOST_HOME) {
+    return {
+      ok: true,
+      listing: {
+        dir,
+        parentDir: '/home',
+        home: MOCK_HOST_HOME,
+        entries: [
+          { name: '.metis', path: '/home/dev/.metis', kind: 'dir' },
+          { name: 'notes', path: '/home/dev/notes', kind: 'dir' },
+        ],
+        truncated: false,
+      },
+    }
+  }
+  if (dir === '/home/dev/.metis') {
+    return {
+      ok: true,
+      listing: {
+        dir,
+        parentDir: MOCK_HOST_HOME,
+        home: MOCK_HOST_HOME,
+        entries: [
+          { name: 'config.json', path: '/home/dev/.metis/config.json', kind: 'file', size: 64 },
+        ],
+        truncated: false,
+      },
+    }
+  }
+  if (dir === '/home/dev/notes') {
+    return {
+      ok: true,
+      listing: {
+        dir,
+        parentDir: MOCK_HOST_HOME,
+        home: MOCK_HOST_HOME,
+        entries: [
+          { name: 'todo.md', path: '/home/dev/notes/todo.md', kind: 'file', size: 96 },
+        ],
+        truncated: false,
+      },
+    }
+  }
+  if (dir === '/etc') {
+    return {
+      ok: true,
+      listing: {
+        dir,
+        parentDir: '/',
+        home: MOCK_HOST_HOME,
+        entries: [
+          { name: 'hosts', path: '/etc/hosts', kind: 'file', size: 32 },
+        ],
+        truncated: false,
+      },
+    }
+  }
+  return {
+    ok: true,
+    listing: {
+      dir,
+      parentDir: mockParentDir(dir),
+      home: MOCK_HOST_HOME,
+      entries: [],
+      truncated: false,
+    },
+  }
 }

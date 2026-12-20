@@ -121,6 +121,10 @@ export interface LaunchNativeWindowDeps {
     readonly defaultPath?: string;
     readonly title?: string;
   }) => Promise<string | null>;
+  readonly pickLocalFile?: (opts: {
+    readonly defaultPath?: string;
+    readonly title?: string;
+  }) => Promise<string | null>;
   readonly openLocalPath?: (localPath: string) => Promise<string | void>;
   readonly openExternalUrl?: (url: string) => Promise<void>;
   readonly currentDir: string;
@@ -367,6 +371,23 @@ export async function launchNativeDesktopWindow(
         }
       : undefined);
 
+  const pickLocalFile =
+    deps.pickLocalFile ??
+    (activeDialog
+      ? async (opts: {
+          readonly defaultPath?: string;
+          readonly title?: string;
+        }): Promise<string | null> => {
+          if (!mainWindow) return null;
+          const res = await activeDialog.showOpenDialog(mainWindow, {
+            properties: ["openFile"],
+            ...(opts.defaultPath ? { defaultPath: opts.defaultPath } : {}),
+            ...(opts.title ? { title: opts.title } : {}),
+          });
+          return res.canceled ? null : res.filePaths[0]?.trim() || null;
+        }
+      : undefined);
+
   const openLocalPath =
     deps.openLocalPath ??
     (deps.shell.openPath
@@ -388,6 +409,7 @@ export async function launchNativeDesktopWindow(
     nodeRpc: activeNodeRpc,
     sessionHistoryCacheStore: deps.sessionHistoryCacheStore,
     pickLocalDirectory,
+    pickLocalFile,
     openLocalPath,
     openExternalUrl,
     applyTheme,

@@ -12,6 +12,8 @@ import { buildNodeSettingsSchemas } from "./mock-settings";
 import {
   getMockWorkspaceDiff,
   getMockWorkspaceFiles,
+  listMockHostFiles,
+  readMockHostFile,
   readMockWorkspaceFile,
 } from "./mock-workspace";
 import {
@@ -180,6 +182,7 @@ export type MockExtraActions = Pick<
   | "discoverProviderModels"
   | "browseRemoteDirectory"
   | "pickDirectory"
+  | "pickFile"
   | "getMcpCatalog"
   | "setEngineMcpDefaults"
   | "refreshQuota"
@@ -196,6 +199,8 @@ export type MockExtraActions = Pick<
   | "getWorkspaceDiff"
   | "getWorkspaceFiles"
   | "readWorkspaceFile"
+  | "readHostFile"
+  | "listHostFiles"
   | "reconnectHost"
   | "resyncHost"
   | "refreshWorkbench"
@@ -1592,6 +1597,16 @@ export function createMockExtraActions(
       const effectiveNodeId =
         opts?.hostId || nodeId || state.activeWorkspace?.hostId || "local";
       return readMockWorkspaceFile(effectiveNodeId, path);
+    },
+    async readHostFile(nodeId, path) {
+      const effectiveNodeId =
+        nodeId || state.activeWorkspace?.hostId || "local";
+      return readMockHostFile(effectiveNodeId, path);
+    },
+    async listHostFiles(nodeId, dir) {
+      const effectiveNodeId =
+        nodeId || state.activeWorkspace?.hostId || "local";
+      return listMockHostFiles(effectiveNodeId, dir);
     },
     async reconnectHost(hostId) {
       const host = state.hosts.find((h) => h.id === hostId);

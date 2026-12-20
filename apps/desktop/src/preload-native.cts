@@ -37,6 +37,7 @@ const CHANNELS: MetisIpcChannels = {
     workspacesDelete: "metis:workspaces:delete",
     workspacesCheckPaths: "metis:workspaces:checkPaths",
     workspacesPickDir: "metis:workspaces:pickDir",
+    workspacesPickFile: "metis:workspaces:pickFile",
     workspacesBrowseDir: "metis:workspaces:browseDir",
     workspacesOpenPath: "metis:workspaces:openPath",
 
@@ -111,6 +112,8 @@ const CHANNELS: MetisIpcChannels = {
     workspaceDiff: "metis:workspace:diff",
     workspaceFiles: "metis:workspace:files",
     workspaceReadFile: "metis:workspace:readFile",
+    workspaceHostFiles: "metis:workspace:hostFiles",
+    workspaceReadHostFile: "metis:workspace:readHostFile",
     workspaceGit: "metis:workspace:git",
     workspaceGitCheckout: "metis:workspace:gitCheckout",
     workspaceGitWorktreeCreate: "metis:workspace:gitWorktreeCreate",
@@ -215,6 +218,7 @@ const api: MetisDesktopBridge = {
         gitWorktreeRemove: (req) =>
             call(CHANNELS.workspaceGitWorktreeRemove, req),
         pickDir: (req) => call(CHANNELS.workspacesPickDir, req),
+        pickFile: (req) => call(CHANNELS.workspacesPickFile, req),
         browseDir: (req) => call(CHANNELS.workspacesBrowseDir, req),
         openPath: (localPath) => call(CHANNELS.workspacesOpenPath, localPath),
     },
@@ -307,6 +311,8 @@ const api: MetisDesktopBridge = {
         diff: (req) => call(CHANNELS.workspaceDiff, req),
         files: (req) => call(CHANNELS.workspaceFiles, req),
         readFile: (req) => call(CHANNELS.workspaceReadFile, req),
+        hostFiles: (req) => call(CHANNELS.workspaceHostFiles, req),
+        readHostFile: (req) => call(CHANNELS.workspaceReadHostFile, req),
     },
     terminal: {
         open: (req) => call(CHANNELS.terminalOpen, req),

@@ -16,7 +16,10 @@ import {
 import type { MetisSessionArtifact } from "@metis/protocol/runtime";
 import { useMetisBridge } from "../bridge/context";
 import { diffRevisionKey } from "../bridge/dsh-normalizers";
-import { workspaceGitKey } from "../bridge/path-utils";
+import {
+  workspaceGitKey,
+  type ParsedFileReference,
+} from "../bridge/path-utils";
 import type {
   ComposerAttachment,
   DesktopSnapshot,
@@ -26,8 +29,13 @@ import type {
 import { ArtifactsPane } from "./ArtifactsPane";
 import type { FocusedArtifactTarget } from "./artifacts-utils";
 import { computeGitStatusFingerprint, DiffView } from "./DiffView";
-import { FilesView, type FocusedFileTarget } from "./FilesView";
+import {
+  buildFocusedFileTarget,
+  FilesView,
+  type FocusedFileTarget,
+} from "./FilesView";
 
+export { buildFocusedFileTarget };
 export type { FocusedArtifactTarget, FocusedFileTarget };
 export type InspectorTab = "diff" | "files" | "artifacts";
 
@@ -189,6 +197,8 @@ interface InspectorPaneProps {
   workspaceId: string;
   sessionId?: string;
   cwd?: string;
+  additionalDirectories?: readonly string[];
+  isLocalHost?: boolean;
   isDraftSession?: boolean;
   borrowedSessionId?: string;
   hostName: string;
@@ -213,6 +223,7 @@ interface InspectorPaneProps {
   fullWidth: boolean;
   onToggleFullWidth: () => void;
   onAddAttachment?: (item: ComposerAttachment) => void;
+  onOpenFile?: (target: ParsedFileReference) => void;
   onClose: () => void;
 }
 
@@ -225,6 +236,8 @@ export function InspectorPane({
   workspaceId,
   sessionId,
   cwd,
+  additionalDirectories,
+  isLocalHost,
   isDraftSession = false,
   borrowedSessionId,
   hostName,
@@ -249,6 +262,7 @@ export function InspectorPane({
   fullWidth,
   onToggleFullWidth,
   onAddAttachment,
+  onOpenFile,
   onClose,
 }: InspectorPaneProps) {
   const { snapshot } = useMetisBridge();
@@ -289,6 +303,14 @@ export function InspectorPane({
   const matchedSession = sessionId
     ? snapshot?.sessions.find((s) => s.id === sessionId)
     : undefined;
+  const effectiveAdditionalDirectories =
+    additionalDirectories ?? matchedSession?.additionalDirectories;
+  const effectiveHost = effectiveNodeId
+    ? snapshot?.hosts.find((h) => h.id === effectiveNodeId)
+    : undefined;
+  const effectiveIsLocalHost =
+    isLocalHost ??
+    (effectiveHost ? effectiveHost.isLocal : effectiveNodeId === "local-private");
   const effectiveArtifacts: readonly MetisSessionArtifact[] =
     artifacts ?? matchedSession?.artifacts ?? [];
   const effectiveArtifactCount =
@@ -644,6 +666,8 @@ export function InspectorPane({
                 sessionId={sessionId}
                 cwd={effectiveCwd}
                 workspaceLabel={workspaceLabel}
+                additionalDirectories={effectiveAdditionalDirectories}
+                isLocalHost={effectiveIsLocalHost}
                 isDraftSession={isDraftSession}
                 borrowedSessionId={borrowedSessionId}
                 wide={isWide}
@@ -673,6 +697,7 @@ export function InspectorPane({
                 hostOffline={effectiveHostOffline}
                 focusedArtifactTarget={focusedArtifactTarget}
                 onAddAttachment={onAddAttachment}
+                onOpenFile={onOpenFile}
                 onReturnFocusToCanvas={onReturnFocusToCanvas}
               />
             </div>

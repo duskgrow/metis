@@ -581,6 +581,7 @@ export type ElectronExtraActions = Pick<
   | "discoverProviderModels"
   | "browseRemoteDirectory"
   | "pickDirectory"
+  | "pickFile"
   | "getMcpCatalog"
   | "setEngineMcpDefaults"
   | "listExternalEngines"
@@ -609,6 +610,8 @@ export type ElectronExtraActions = Pick<
   | "getWorkspaceDiff"
   | "getWorkspaceFiles"
   | "readWorkspaceFile"
+  | "readHostFile"
+  | "listHostFiles"
   | "reconnectHost"
   | "resyncHost"
   | "refreshWorkbench"
@@ -2411,9 +2414,12 @@ export function createElectronExtraActions(
           ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
           ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
           dir: relDir,
+          ...(opts?.includeExternalSymlinks
+            ? { includeExternalSymlinks: true }
+            : {}),
         }),
       );
-      if (!res?.ok) throw new Error(formatUserError(res?.error));
+      if (!res?.ok) throw new Error(formatUserError(res?.code || res?.error));
       return normalizeWorkspaceFiles(res.data);
     },
     async readWorkspaceFile(nodeId, path, sessionId, opts) {
@@ -2462,8 +2468,152 @@ export function createElectronExtraActions(
           ...(opts?.endLine !== undefined ? { endLine: opts.endLine } : {}),
         }),
       );
-      if (!res?.ok) throw new Error(formatUserError(res?.error));
+      if (!res?.ok) throw new Error(formatUserError(res?.code || res?.error));
       return normalizeWorkspaceFileText(res.data);
+    },
+    async readHostFile(nodeId, path, opts) {
+      const effectiveNodeId =
+        nodeId?.trim() ||
+        state.activeWorkspace?.hostId ||
+        state.hosts[0]?.id ||
+        "";
+      if (!api.workspace?.readHostFile) {
+        return {
+          ok: false,
+          code: "UNSUPPORTED",
+          error: "当前宿主暂不支持外部文件预览",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.workspace?.readHostFile?.({
+          nodeId: effectiveNodeId,
+          path,
+          ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+          ...(opts?.startLine !== undefined
+            ? { startLine: opts.startLine }
+            : {}),
+          ...(opts?.endLine !== undefined ? { endLine: opts.endLine } : {}),
+        }),
+      );
+      if (!res?.ok || !isRec(res.data)) {
+        const rawErr = res?.error;
+        const formatted =
+          rawErr && /[\u4e00-\u9fff]/.test(rawErr)
+            ? rawErr
+            : formatUserError(res?.error || res?.code);
+        return {
+          ok: false,
+          code: res?.code,
+          error: formatted,
+        };
+      }
+      const data = res.data;
+      const resolvedPath =
+        typeof data.path === "string" && data.path.trim()
+          ? data.path.trim()
+          : path;
+      const parentDir =
+        typeof data.parentDir === "string" ? data.parentDir : "";
+      return {
+        ok: true,
+        file: {
+          path: resolvedPath,
+          parentDir,
+          text: typeof data.text === "string" ? data.text : null,
+          binary: data.binary === true,
+          truncated: data.truncated === true,
+          totalLines:
+            typeof data.totalLines === "number" ? data.totalLines : 0,
+          lines: typeof data.lines === "number" ? data.lines : 0,
+          ...(typeof data.startLine === "number"
+            ? { startLine: data.startLine }
+            : {}),
+          ...(typeof data.endLine === "number"
+            ? { endLine: data.endLine }
+            : {}),
+          eof: data.eof !== false,
+          size: typeof data.size === "number" ? data.size : 0,
+          ...(typeof data.mtimeMs === "number"
+            ? { mtimeMs: data.mtimeMs }
+            : {}),
+        },
+      };
+    },
+    async listHostFiles(nodeId, dir) {
+      const effectiveNodeId =
+        nodeId?.trim() ||
+        state.activeWorkspace?.hostId ||
+        state.hosts[0]?.id ||
+        "";
+      if (!api.workspace?.hostFiles) {
+        return {
+          ok: false,
+          code: "UNSUPPORTED",
+          error: "当前宿主暂不支持外部目录浏览",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.workspace?.hostFiles?.({
+          nodeId: effectiveNodeId,
+          ...(dir ? { dir } : {}),
+        }),
+      );
+      if (!res?.ok || !isRec(res.data)) {
+        const rawErr = res?.error;
+        const formatted =
+          rawErr && /[\u4e00-\u9fff]/.test(rawErr)
+            ? rawErr
+            : formatUserError(res?.error || res?.code);
+        return {
+          ok: false,
+          code: res?.code,
+          error: formatted,
+        };
+      }
+      const data = res.data;
+      const resolvedDir =
+        typeof data.dir === "string" ? data.dir : (dir ?? "");
+      const parentDir =
+        typeof data.parentDir === "string" ? data.parentDir : null;
+      const home = typeof data.home === "string" ? data.home : "";
+      const rawEntries = Array.isArray(data.entries) ? data.entries : [];
+      const entries = rawEntries.flatMap((entry) => {
+        if (!isRec(entry)) return [];
+        const name = typeof entry.name === "string" ? entry.name : "";
+        const entryPath = typeof entry.path === "string" ? entry.path : "";
+        const entryType = entry.type;
+        if (
+          !name ||
+          !entryPath ||
+          (entryType !== "directory" && entryType !== "file")
+        ) {
+          return [];
+        }
+        return [
+          {
+            name,
+            path: entryPath,
+            kind: (entryType === "directory" ? "dir" : "file") as
+              | "dir"
+              | "file",
+            ...(typeof entry.size === "number" ? { size: entry.size } : {}),
+            ...(entry.symlink === true ? { symlink: true as const } : {}),
+            ...(typeof entry.resolvedPath === "string" && entry.resolvedPath
+              ? { resolvedPath: entry.resolvedPath }
+              : {}),
+          },
+        ];
+      });
+      return {
+        ok: true,
+        listing: {
+          dir: resolvedDir,
+          parentDir,
+          home,
+          entries,
+          truncated: data.truncated === true,
+        },
+      };
     },
     async reconnectHost(hostId) {
       const store = getAttachedScopedErrorStore(state);

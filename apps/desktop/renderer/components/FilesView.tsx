@@ -8,11 +8,18 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import {
+  ArrowLeft,
+  ArrowUp,
+  Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  ExternalLink,
   FileText,
   Folder,
+  FolderOpen,
+  FolderSearch,
+  Link2,
   Loader2,
   PanelLeftClose,
   PanelLeftOpen,
@@ -24,12 +31,25 @@ import {
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
 import {
+  findContainingAdditionalDirectory,
+  normalizeAdditionalDirectories,
+  openLocalDirectory,
+  parseUserPathInput,
+  pathBaseName,
+  resolveFileRefForWorkspace,
+  sameWorkspacePath,
+  type ParsedFileReference,
+} from "../bridge/path-utils";
+import {
   findBorrowableSessionId,
   isDraftSessionId,
+  writeClipboardText,
 } from "../bridge/snapshot-utils";
 import type {
   ComposerAttachment,
   DesktopSnapshot,
+  HostFileListItem,
+  HostFileReadData,
   RendererBridge,
   WorkspaceDiffResult,
   WorkspaceFileNode,
@@ -49,7 +69,35 @@ export interface FocusedFileTarget {
   path: string;
   startLine?: number;
   endLine?: number;
+  external?: boolean;
+  browseDir?: string;
+  focusPathInput?: boolean;
   nonce: number;
+}
+
+export function buildFocusedFileTarget(
+  target: ParsedFileReference,
+  workspaceCwd: string | undefined,
+  nonce: number,
+): FocusedFileTarget {
+  const resolved = resolveFileRefForWorkspace(target.rawPath, workspaceCwd);
+  if (resolved.kind === "workspace") {
+    return {
+      path: resolved.relativePath,
+      ...(target.startLine !== undefined
+        ? { startLine: target.startLine }
+        : {}),
+      ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+      nonce,
+    };
+  }
+  return {
+    path: resolved.localPath,
+    external: true,
+    ...(target.startLine !== undefined ? { startLine: target.startLine } : {}),
+    ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+    nonce,
+  };
 }
 
 interface FilesViewProps {
@@ -58,6 +106,8 @@ interface FilesViewProps {
   sessionId?: string;
   cwd?: string;
   workspaceLabel?: string;
+  additionalDirectories?: readonly string[];
+  isLocalHost?: boolean;
   isDraftSession?: boolean;
   borrowedSessionId?: string;
   wide?: boolean;
@@ -67,6 +117,27 @@ interface FilesViewProps {
   turnSignal?: string;
   focusedFileTarget?: FocusedFileTarget | null;
   onAddAttachment?: (item: ComposerAttachment) => void;
+}
+
+interface ExternalFileViewState {
+  readonly scope: string;
+  readonly requestedPath: string;
+  readonly canonicalPath: string;
+  readonly parentDir: string;
+  readonly binary: boolean;
+  readonly truncated: boolean;
+  readonly size: number;
+  readonly startLine?: number;
+  readonly endLine?: number;
+  readonly jumpNonce?: number;
+}
+
+interface ExternalBrowseRoot {
+  readonly dir: string;
+  readonly parentDir: string | null;
+  readonly home: string;
+  readonly source: "external" | "additional" | "symlink";
+  readonly truncated: boolean;
 }
 
 interface SelectionPopoverState {
@@ -86,7 +157,26 @@ function formatLineTag(startLine: number, endLine: number): string {
   return startLine === endLine ? `L${startLine}` : `L${startLine}–L${endLine}`;
 }
 
-function createFileSnippetAttachment(
+export function formatFileBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function hostEntriesToFileNodes(
+  entries: readonly HostFileListItem[],
+): WorkspaceFileNode[] {
+  return entries.map((entry) => ({
+    path: entry.path,
+    name: entry.name,
+    kind: entry.kind,
+    ...(entry.symlink ? { symlink: true } : {}),
+    ...(entry.resolvedPath ? { resolvedPath: entry.resolvedPath } : {}),
+  }));
+}
+
+export function createFileSnippetAttachment(
   filePath: string,
   lines: readonly string[],
   startLine: number,
@@ -281,7 +371,9 @@ export function areFileTreesEqual(
       a.path !== b.path ||
       a.name !== b.name ||
       a.kind !== b.kind ||
-      a.hasChildren !== b.hasChildren
+      a.hasChildren !== b.hasChildren ||
+      a.externalSymlink !== b.externalSymlink ||
+      a.resolvedPath !== b.resolvedPath
     ) {
       return false;
     }
@@ -486,7 +578,11 @@ export function planFilesSilentRevalidation(params: {
   }
 
   const hasPendingJump = Boolean(
-    focusedFileTarget?.path && handledJumpNonce !== focusedFileTarget.nonce,
+    focusedFileTarget?.path &&
+      !focusedFileTarget.external &&
+      !focusedFileTarget.browseDir &&
+      !focusedFileTarget.focusPathInput &&
+      handledJumpNonce !== focusedFileTarget.nonce,
   );
   if (hasPendingJump && focusedFileTarget) {
     for (const ancestor of getAncestorDirPaths(focusedFileTarget.path)) {
@@ -613,10 +709,12 @@ export function resolveFilesWorkspaceContext(params: {
 export function buildFilesRequestOpts(
   hostId?: string,
   cwd?: string,
-): { hostId?: string; cwd?: string } {
+  includeExternalSymlinks?: boolean,
+): { hostId?: string; cwd?: string; includeExternalSymlinks?: boolean } {
   return {
     ...(hostId ? { hostId } : {}),
     ...(cwd ? { cwd } : {}),
+    ...(includeExternalSymlinks ? { includeExternalSymlinks: true } : {}),
   };
 }
 
@@ -644,7 +742,7 @@ export async function fetchTreeWithExpandedDirs(params: {
     isStale,
     concurrency = EXPANDED_DIR_FETCH_CONCURRENCY,
   } = params;
-  const opts = buildFilesRequestOpts(nodeId, cwd);
+  const opts = buildFilesRequestOpts(nodeId, cwd, true);
   let mergedTree = await bridge.getWorkspaceFiles(nodeId, "", sessionId, opts);
   if (isStale()) return null;
 
@@ -869,7 +967,7 @@ interface TreeRowsProps {
   focusedPath: string | null;
   onFocusNode: (path: string) => void;
   onToggleDir: (node: WorkspaceFileNode) => void;
-  onSelectFile: (path: string) => void;
+  onSelectFile: (node: WorkspaceFileNode) => void;
 }
 
 function TreeRows({
@@ -889,30 +987,46 @@ function TreeRows({
         const isDir = node.kind === "dir";
         const isOpen = Boolean(expanded[node.path]);
         const isLoading = Boolean(loadingDirs[node.path]);
-        const isSelected = !isDir && selectedPath === node.path;
+        const isExternalLink = Boolean(node.externalSymlink);
+        const isSymlink = isExternalLink || Boolean(node.symlink);
+        const isSelected =
+          !isDir &&
+          (selectedPath === node.path ||
+            (Boolean(node.resolvedPath) && selectedPath === node.resolvedPath));
         const isFocused = focusedPath === node.path;
+        const tooltip =
+          isSymlink && node.resolvedPath
+            ? `${node.path} → ${node.resolvedPath}`
+            : node.path;
         return (
           <div key={node.path}>
             <button
               type="button"
               role="treeitem"
-              aria-expanded={isDir ? isOpen : undefined}
+              aria-expanded={isDir && !isExternalLink ? isOpen : undefined}
               aria-selected={isSelected}
-              className={`files-node-btn ${isSelected ? "active" : ""} ${isFocused ? "cursor" : ""}`}
+              className={`files-node-btn ${isSelected ? "active" : ""} ${isFocused ? "cursor" : ""}${isExternalLink ? " external-symlink" : ""}`}
               style={{ paddingLeft: 8 + depth * 14 }}
               onFocus={() => onFocusNode(node.path)}
               onClick={() => {
                 onFocusNode(node.path);
                 if (isDir) onToggleDir(node);
-                else onSelectFile(node.path);
+                else onSelectFile(node);
               }}
-              title={node.path}
+              title={tooltip}
               data-tree-path={node.path}
               data-file-path={isDir ? undefined : node.path}
+              data-external-symlink={isExternalLink ? "true" : undefined}
             >
               {isDir ? (
                 <>
-                  {isLoading ? (
+                  {isExternalLink ? (
+                    <ExternalLink
+                      size={11}
+                      style={{ flexShrink: 0, color: "var(--metis-accent)" }}
+                      aria-hidden="true"
+                    />
+                  ) : isLoading ? (
                     <Loader2 size={12} style={{ flexShrink: 0 }} />
                   ) : isOpen ? (
                     <ChevronDown size={12} style={{ flexShrink: 0 }} />
@@ -934,20 +1048,31 @@ function TreeRows({
                 </>
               )}
               <span className="diff-file-path mono">{node.name}</span>
+              {isSymlink && (
+                <Link2
+                  size={11}
+                  className="files-symlink-glyph"
+                  aria-hidden="true"
+                />
+              )}
             </button>
-            {isDir && isOpen && node.children && node.children.length > 0 && (
-              <TreeRows
-                nodes={node.children}
-                depth={depth + 1}
-                expanded={expanded}
-                loadingDirs={loadingDirs}
-                selectedPath={selectedPath}
-                focusedPath={focusedPath}
-                onFocusNode={onFocusNode}
-                onToggleDir={onToggleDir}
-                onSelectFile={onSelectFile}
-              />
-            )}
+            {isDir &&
+              !isExternalLink &&
+              isOpen &&
+              node.children &&
+              node.children.length > 0 && (
+                <TreeRows
+                  nodes={node.children}
+                  depth={depth + 1}
+                  expanded={expanded}
+                  loadingDirs={loadingDirs}
+                  selectedPath={selectedPath}
+                  focusedPath={focusedPath}
+                  onFocusNode={onFocusNode}
+                  onToggleDir={onToggleDir}
+                  onSelectFile={onSelectFile}
+                />
+              )}
           </div>
         );
       })}
@@ -961,6 +1086,8 @@ export function FilesView({
   sessionId,
   cwd,
   workspaceLabel,
+  additionalDirectories,
+  isLocalHost,
   isDraftSession = false,
   borrowedSessionId,
   wide = false,
@@ -986,6 +1113,16 @@ export function FilesView({
     borrowedSessionId,
     snapshot,
   });
+  const matchedHost = effectiveNodeId
+    ? snapshot?.hosts.find((h) => h.id === effectiveNodeId)
+    : undefined;
+  const effectiveIsLocalHost =
+    isLocalHost ??
+    (matchedHost ? matchedHost.isLocal : effectiveNodeId === "local-private");
+  const normalizedAdditionalDirs = useMemo(
+    () => normalizeAdditionalDirectories(additionalDirectories, effectiveCwd),
+    [additionalDirectories, effectiveCwd],
+  );
   const canQuoteToChat = Boolean(onAddAttachment && hasActiveComposer);
   const scopeKey = `${effectiveNodeId}::${effectiveCwd ?? ""}::${effectiveSessionId ?? ""}`;
   const [tree, setTree] = useState<WorkspaceFileNode[]>(() =>
@@ -1004,6 +1141,35 @@ export function FilesView({
     scope: string;
     path: string;
   } | null>(null);
+  const [externalFile, setExternalFile] =
+    useState<ExternalFileViewState | null>(null);
+  const [localWorkspaceJump, setLocalWorkspaceJump] = useState<{
+    readonly scope: string;
+    readonly path: string;
+    readonly startLine?: number;
+    readonly endLine?: number;
+    readonly nonce: number;
+  } | null>(null);
+  const [browseRoot, setBrowseRoot] = useState<ExternalBrowseRoot | null>(null);
+  const [externalTree, setExternalTree] = useState<WorkspaceFileNode[]>([]);
+  const [externalExpanded, setExternalExpanded] = useState<
+    Record<string, boolean>
+  >({});
+  const [externalLoadingDirs, setExternalLoadingDirs] = useState<
+    Record<string, boolean>
+  >({});
+  const [loadingExternalTree, setLoadingExternalTree] = useState(false);
+  const [externalTreeError, setExternalTreeError] = useState<string | null>(
+    null,
+  );
+  const [pathBarOpen, setPathBarOpen] = useState(false);
+  const [pathInput, setPathInput] = useState("");
+  const [pathInputError, setPathInputError] = useState<string | null>(null);
+  const [pathInputBusy, setPathInputBusy] = useState(false);
+  const [copiedExternalPath, setCopiedExternalPath] = useState(false);
+  const [externalActionError, setExternalActionError] = useState<string | null>(
+    null,
+  );
   const [focusedPath, setFocusedPath] = useState<string | null>(null);
   const [content, setContent] = useState<string | null>(null);
   const [loadedFilePath, setLoadedFilePath] = useState<string | null>(null);
@@ -1035,6 +1201,11 @@ export function FilesView({
   const treeRef = useRef<HTMLDivElement | null>(null);
   const viewerRef = useRef<HTMLDivElement | null>(null);
   const codeScrollRef = useRef<HTMLDivElement | null>(null);
+  const pathInputRef = useRef<HTMLInputElement | null>(null);
+  const externalFileReqSeqRef = useRef(0);
+  const externalDirReqSeqRef = useRef(0);
+  const localJumpNonceRef = useRef(1_000_000);
+  const copyExtTimerRef = useRef<number | null>(null);
   const dragStartRef = useRef<{
     wide: boolean;
     startPos: number;
@@ -1069,6 +1240,7 @@ export function FilesView({
     hasContent: content !== null,
   };
   const handledJumpNonceRef = useRef<number | null>(null);
+  const handledTargetActionNonceRef = useRef<number | null>(null);
   const pendingJumpRevalidationNonceRef = useRef<number | null>(null);
   const [pendingJumpRevalidationNonce, setPendingJumpRevalidationNonce] =
     useState<number | null>(null);
@@ -1097,12 +1269,29 @@ export function FilesView({
       : true,
   );
 
+  const activeExternalFile =
+    externalFile && externalFile.scope === scopeKey ? externalFile : null;
+  const isViewingExternalFile = activeExternalFile !== null;
+  const isViewingExternalFileRef = useRef<boolean>(isViewingExternalFile);
+  isViewingExternalFileRef.current = isViewingExternalFile;
+
   const selectedPath =
     selectedState && selectedState.scope === scopeKey
       ? selectedState.path
       : null;
   const selectedPathRef = useRef<string | null>(selectedPath);
   selectedPathRef.current = selectedPath;
+
+  const activeViewerPath = isViewingExternalFile
+    ? activeExternalFile.canonicalPath || activeExternalFile.requestedPath
+    : selectedPath;
+  const isBrowsingExternalDir = browseRoot !== null;
+  const activeTreeNodes = isBrowsingExternalDir ? externalTree : tree;
+  const activeExpanded = isBrowsingExternalDir ? externalExpanded : expanded;
+  const activeLoadingDirs = isBrowsingExternalDir
+    ? externalLoadingDirs
+    : loadingDirs;
+
   const queryContextRef = useRef({
     bridge,
     active,
@@ -1128,8 +1317,8 @@ export function FilesView({
     [content],
   );
   const visibleRows = useMemo(
-    () => flattenVisibleFileTree(tree, expanded),
-    [tree, expanded],
+    () => flattenVisibleFileTree(activeTreeNodes, activeExpanded),
+    [activeTreeNodes, activeExpanded],
   );
 
   const focusTreeNodeByPath = useCallback((targetPath: string) => {
@@ -1173,14 +1362,238 @@ export function FilesView({
     setPopover(null);
   }, []);
 
+  const openExternalBrowseDir = useCallback(
+    async (
+      dirPath: string,
+      source: "external" | "additional" | "symlink" = "external",
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (!bridge.listHostFiles) {
+        const error = "当前宿主暂不支持外部目录浏览";
+        setExternalTreeError(error);
+        return { ok: false, error };
+      }
+      const reqSeq = ++externalDirReqSeqRef.current;
+      const targetScope = scopeKeyRef.current;
+      setTreeCollapsed(false);
+      setLoadingExternalTree(true);
+      setExternalTreeError(null);
+      try {
+        const res = await bridge.listHostFiles(effectiveNodeId, dirPath);
+        if (
+          !mountedRef.current ||
+          externalDirReqSeqRef.current !== reqSeq ||
+          scopeKeyRef.current !== targetScope
+        ) {
+          return { ok: false };
+        }
+        if (!res.ok || !res.listing) {
+          const error = res.error || "加载外部目录失败";
+          setExternalTreeError(error);
+          setLoadingExternalTree(false);
+          return { ok: false, error };
+        }
+        setBrowseRoot({
+          dir: res.listing.dir,
+          parentDir: res.listing.parentDir,
+          home: res.listing.home,
+          source,
+          truncated: res.listing.truncated,
+        });
+        setExternalTree(hostEntriesToFileNodes(res.listing.entries));
+        setExternalExpanded({});
+        setExternalLoadingDirs({});
+        setExternalTreeError(null);
+        setLoadingExternalTree(false);
+        return { ok: true };
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          externalDirReqSeqRef.current !== reqSeq ||
+          scopeKeyRef.current !== targetScope
+        ) {
+          return { ok: false };
+        }
+        const error =
+          err instanceof Error && err.message ? err.message : "加载外部目录失败";
+        setExternalTreeError(error);
+        setLoadingExternalTree(false);
+        return { ok: false, error };
+      }
+    },
+    [bridge, effectiveNodeId],
+  );
+
+  const returnToWorkspace = useCallback(() => {
+    externalDirReqSeqRef.current += 1;
+    setBrowseRoot(null);
+    setExternalTree([]);
+    setExternalExpanded({});
+    setExternalLoadingDirs({});
+    setLoadingExternalTree(false);
+    setExternalTreeError(null);
+  }, []);
+
+  const applyLoadedExternalFile = useCallback(
+    (
+      requestedPath: string,
+      file: HostFileReadData,
+      opts?: {
+        readonly startLine?: number;
+        readonly endLine?: number;
+        readonly jumpNonce?: number;
+      },
+    ) => {
+      const targetScope = scopeKeyRef.current;
+      fileRefreshGenRef.current += 1;
+      setSelectedState(null);
+      setExternalActionError(null);
+      setExternalFile({
+        scope: targetScope,
+        requestedPath,
+        canonicalPath: file.path,
+        parentDir: file.parentDir,
+        binary: file.binary,
+        truncated: file.truncated,
+        size: file.size,
+        ...(opts?.startLine !== undefined ? { startLine: opts.startLine } : {}),
+        ...(opts?.endLine !== undefined ? { endLine: opts.endLine } : {}),
+        ...(opts?.jumpNonce !== undefined ? { jumpNonce: opts.jumpNonce } : {}),
+      });
+      setContent(file.binary ? null : file.text);
+      setLoadedFilePath(file.path);
+      setFileError(null);
+      setLoadingFile(false);
+      setRefreshingFile(false);
+    },
+    [],
+  );
+
+  const openExternalFile = useCallback(
+    async (
+      targetPath: string,
+      opts?: {
+        readonly startLine?: number;
+        readonly endLine?: number;
+        readonly jumpNonce?: number;
+        readonly isRefresh?: boolean;
+      },
+    ): Promise<void> => {
+      const targetScope = scopeKeyRef.current;
+      const reqSeq = ++externalFileReqSeqRef.current;
+      fileRefreshGenRef.current += 1;
+      setSelectedState(null);
+      setExternalActionError(null);
+      setExternalFile((prev) => {
+        const keepMeta =
+          opts?.isRefresh &&
+          prev &&
+          prev.scope === targetScope &&
+          (prev.canonicalPath === targetPath ||
+            prev.requestedPath === targetPath);
+        return {
+          scope: targetScope,
+          requestedPath: targetPath,
+          canonicalPath: keepMeta ? prev.canonicalPath : targetPath,
+          parentDir: keepMeta ? prev.parentDir : "",
+          binary: keepMeta ? prev.binary : false,
+          truncated: keepMeta ? prev.truncated : false,
+          size: keepMeta ? prev.size : 0,
+          ...(opts?.startLine !== undefined
+            ? { startLine: opts.startLine }
+            : {}),
+          ...(opts?.endLine !== undefined ? { endLine: opts.endLine } : {}),
+          ...(opts?.jumpNonce !== undefined
+            ? { jumpNonce: opts.jumpNonce }
+            : {}),
+        };
+      });
+      if (opts?.isRefresh && contentRef.current !== null) {
+        setRefreshingFile(true);
+      } else {
+        setContent(null);
+        setLoadedFilePath(null);
+        setLoadingFile(true);
+      }
+      setFileError(null);
+
+      if (!bridge.readHostFile) {
+        setLoadingFile(false);
+        setRefreshingFile(false);
+        setFileError("当前宿主暂不支持外部文件预览");
+        return;
+      }
+
+      try {
+        const res = await bridge.readHostFile(effectiveNodeId, targetPath, {
+          ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+        });
+        if (
+          !mountedRef.current ||
+          externalFileReqSeqRef.current !== reqSeq ||
+          scopeKeyRef.current !== targetScope
+        ) {
+          return;
+        }
+        if (!res.ok || !res.file) {
+          setContent(null);
+          setLoadedFilePath(null);
+          setFileError(res.error || "读取外部文件失败");
+          setLoadingFile(false);
+          setRefreshingFile(false);
+          return;
+        }
+        applyLoadedExternalFile(targetPath, res.file, opts);
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          externalFileReqSeqRef.current !== reqSeq ||
+          scopeKeyRef.current !== targetScope
+        ) {
+          return;
+        }
+        setContent(null);
+        setLoadedFilePath(null);
+        setFileError(
+          err instanceof Error && err.message ? err.message : "读取外部文件失败",
+        );
+        setLoadingFile(false);
+        setRefreshingFile(false);
+      }
+    },
+    [bridge, effectiveNodeId, effectiveCwd, applyLoadedExternalFile],
+  );
+
   const handleSelectFile = useCallback(
     (path: string) => {
+      externalFileReqSeqRef.current += 1;
+      setExternalFile(null);
+      setLocalWorkspaceJump(null);
+      setExternalActionError(null);
       setSelectedState({ scope: scopeKey, path });
     },
     [scopeKey],
   );
 
+  const handleSelectTreeFileNode = useCallback(
+    (node: WorkspaceFileNode) => {
+      if (browseRoot !== null) {
+        void openExternalFile(node.resolvedPath ?? node.path);
+        return;
+      }
+      if (node.externalSymlink && node.resolvedPath) {
+        void openExternalFile(node.resolvedPath);
+        return;
+      }
+      handleSelectFile(node.path);
+    },
+    [browseRoot, openExternalFile, handleSelectFile],
+  );
+
   const handleRefreshTree = useCallback(() => {
+    if (browseRoot !== null) {
+      void openExternalBrowseDir(browseRoot.dir, browseRoot.source);
+      return;
+    }
     treeRefreshGenRef.current += 1;
     fileRefreshGenRef.current += 1;
     pendingSilentRevalidateScopeRef.current = null;
@@ -1193,17 +1606,212 @@ export function FilesView({
     staleScopes.delete(scopeKey);
     invalidateScopeFileContentCache(scopeKey);
     setReloadTick((n) => n + 1);
-    if (selectedPathRef.current) {
+    if (selectedPathRef.current && !isViewingExternalFileRef.current) {
       setFileReloadTick((n) => n + 1);
     }
-  }, [scopeKey]);
+  }, [browseRoot, openExternalBrowseDir, scopeKey]);
 
   const handleRefreshFile = useCallback(() => {
+    if (activeExternalFile) {
+      void openExternalFile(
+        activeExternalFile.canonicalPath || activeExternalFile.requestedPath,
+        { isRefresh: true },
+      );
+      return;
+    }
     if (!selectedPath) return;
     fileRefreshGenRef.current += 1;
     fileContentCache.delete(`${scopeKey}::${selectedPath}`);
     setFileReloadTick((n) => n + 1);
-  }, [scopeKey, selectedPath]);
+  }, [activeExternalFile, openExternalFile, scopeKey, selectedPath]);
+
+  const handleSubmitPathInput = useCallback(async () => {
+    const parsed = parseUserPathInput(pathInput);
+    if (!parsed) {
+      setPathInputError("请输入有效的文件或目录路径（支持绝对路径、~/ 或 file://）");
+      return;
+    }
+    const targetScope = scopeKeyRef.current;
+    setPathInputError(null);
+    setPathInputBusy(true);
+    try {
+      // If the path resolves cleanly inside the active workspace, open as a workspace file.
+      if (!parsed.isExplicitDir && effectiveCwd) {
+        const resolved = resolveFileRefForWorkspace(
+          parsed.rawPath,
+          effectiveCwd,
+        );
+        if (resolved.kind === "workspace") {
+          setPathBarOpen(false);
+          setPathInput("");
+          returnToWorkspace();
+          handleSelectFile(resolved.relativePath);
+          if (parsed.startLine !== undefined) {
+            localJumpNonceRef.current += 1;
+            setLocalWorkspaceJump({
+              scope: scopeKey,
+              path: resolved.relativePath,
+              startLine: parsed.startLine,
+              ...(parsed.endLine !== undefined
+                ? { endLine: parsed.endLine }
+                : {}),
+              nonce: localJumpNonceRef.current,
+            });
+          } else {
+            setLocalWorkspaceJump(null);
+          }
+          return;
+        }
+      }
+
+      if (parsed.isExplicitDir) {
+        const dirRes = await openExternalBrowseDir(parsed.rawPath, "external");
+        if (!mountedRef.current || scopeKeyRef.current !== targetScope) {
+          return;
+        }
+        if (dirRes.ok) {
+          setPathBarOpen(false);
+          setPathInput("");
+        } else if (dirRes.error) {
+          setPathInputError(dirRes.error);
+        }
+        return;
+      }
+
+      if (!bridge.readHostFile) {
+        setPathInputError("当前宿主暂不支持外部文件预览");
+        return;
+      }
+
+      const reqSeq = ++externalFileReqSeqRef.current;
+      const fileRes = await bridge.readHostFile(
+        effectiveNodeId,
+        parsed.rawPath,
+        {
+          ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+        },
+      );
+      if (
+        !mountedRef.current ||
+        scopeKeyRef.current !== targetScope ||
+        externalFileReqSeqRef.current !== reqSeq
+      ) {
+        return;
+      }
+      if (fileRes.ok && fileRes.file) {
+        localJumpNonceRef.current += 1;
+        applyLoadedExternalFile(parsed.rawPath, fileRes.file, {
+          ...(parsed.startLine !== undefined
+            ? { startLine: parsed.startLine }
+            : {}),
+          ...(parsed.endLine !== undefined ? { endLine: parsed.endLine } : {}),
+          jumpNonce: localJumpNonceRef.current,
+        });
+        setPathBarOpen(false);
+        setPathInput("");
+        return;
+      }
+
+      if (fileRes.code === "NOT_A_FILE") {
+        const dirRes = await openExternalBrowseDir(parsed.rawPath, "external");
+        if (
+          !mountedRef.current ||
+          scopeKeyRef.current !== targetScope ||
+          externalFileReqSeqRef.current !== reqSeq
+        ) {
+          return;
+        }
+        if (dirRes.ok) {
+          setPathBarOpen(false);
+          setPathInput("");
+          return;
+        }
+        if (dirRes.error) {
+          setPathInputError(dirRes.error);
+          return;
+        }
+        return;
+      }
+
+      setPathInputError(fileRes.error || "无法打开该路径");
+    } finally {
+      if (mountedRef.current) setPathInputBusy(false);
+    }
+  }, [
+    pathInput,
+    effectiveCwd,
+    effectiveNodeId,
+    scopeKey,
+    bridge,
+    returnToWorkspace,
+    handleSelectFile,
+    openExternalBrowseDir,
+    applyLoadedExternalFile,
+  ]);
+
+  const handlePickLocalFile = useCallback(async () => {
+    if (!effectiveIsLocalHost || !bridge.pickFile) return;
+    const targetScope = scopeKeyRef.current;
+    setPathInputError(null);
+    const res = await bridge.pickFile(effectiveNodeId, {
+      defaultPath: browseRoot?.dir ?? effectiveCwd,
+      title: "选择要预览的文件",
+    });
+    if (!mountedRef.current || scopeKeyRef.current !== targetScope) {
+      return;
+    }
+    if (!res.ok) {
+      if (res.error) setPathInputError(res.error);
+      return;
+    }
+    if (!res.path) return;
+    if (effectiveCwd) {
+      const resolved = resolveFileRefForWorkspace(res.path, effectiveCwd);
+      if (resolved.kind === "workspace") {
+        returnToWorkspace();
+        handleSelectFile(resolved.relativePath);
+        setPathBarOpen(false);
+        setPathInput("");
+        return;
+      }
+    }
+    setPathBarOpen(false);
+    setPathInput("");
+    void openExternalFile(res.path);
+  }, [
+    effectiveIsLocalHost,
+    bridge,
+    effectiveNodeId,
+    browseRoot?.dir,
+    effectiveCwd,
+    returnToWorkspace,
+    handleSelectFile,
+    openExternalFile,
+  ]);
+
+  const handleCopyExternalPath = useCallback((targetPath: string) => {
+    void writeClipboardText(targetPath);
+    setCopiedExternalPath(true);
+    if (copyExtTimerRef.current !== null) {
+      window.clearTimeout(copyExtTimerRef.current);
+    }
+    copyExtTimerRef.current = window.setTimeout(() => {
+      setCopiedExternalPath(false);
+      copyExtTimerRef.current = null;
+    }, 1500);
+  }, []);
+
+  const handleOpenExternalWithSystemApp = useCallback(
+    async (canonicalPath: string) => {
+      if (!effectiveIsLocalHost || !canonicalPath.trim()) return;
+      setExternalActionError(null);
+      const res = await openLocalDirectory(canonicalPath);
+      if (!res.ok && mountedRef.current) {
+        setExternalActionError(res.error || "无法用系统应用打开该文件");
+      }
+    },
+    [effectiveIsLocalHost],
+  );
 
   const runSilentRevalidation = useCallback((expectedScopeKey?: string) => {
     const ctx = queryContextRef.current;
@@ -1229,11 +1837,15 @@ export function FilesView({
     const capturedFileGen = fileRefreshGenRef.current;
     const plan = planFilesSilentRevalidation({
       expanded: expandedRef.current,
-      selectedPath: selectedPathRef.current,
+      selectedPath: isViewingExternalFileRef.current
+        ? null
+        : selectedPathRef.current,
       focusedFileTarget: focusedFileTargetRef.current,
       handledJumpNonce: handledJumpNonceRef.current,
     });
-    const capturedSelectedPath = plan.filePathToRead;
+    const capturedSelectedPath = isViewingExternalFileRef.current
+      ? null
+      : plan.filePathToRead;
     const initialExpandedPaths = plan.expandedPaths;
     const waitJumpNonce = plan.waitForJumpNonce;
     const fetchedDirs = new Set<string>(initialExpandedPaths);
@@ -1425,12 +2037,19 @@ export function FilesView({
   }, []);
 
   const closePreview = useCallback(() => {
-    const prevPath = selectedPath;
+    const prevPath = activeViewerPath;
+    externalFileReqSeqRef.current += 1;
     clearSelectionState();
     setDragging(false);
     dragStartRef.current = null;
     setTreeCollapsed(false);
     setSelectedState(null);
+    setExternalFile(null);
+    setLocalWorkspaceJump(null);
+    setExternalActionError(null);
+    setContent(null);
+    setLoadedFilePath(null);
+    setFileError(null);
     if (restoreFocusRafRef.current !== null) {
       window.cancelAnimationFrame(restoreFocusRafRef.current);
     }
@@ -1461,14 +2080,14 @@ export function FilesView({
         treeEl.focus({ preventScroll: true });
       }
     });
-  }, [selectedPath, clearSelectionState]);
+  }, [activeViewerPath, clearSelectionState]);
 
   useEffect(() => {
     clearSelectionState();
-    if (selectedPath === null) {
+    if (activeViewerPath === null) {
       setTreeCollapsed(false);
     }
-  }, [selectedPath, scopeKey, clearSelectionState]);
+  }, [activeViewerPath, scopeKey, clearSelectionState]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1487,6 +2106,27 @@ export function FilesView({
         window.clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
+      if (copyExtTimerRef.current !== null) {
+        window.clearTimeout(copyExtTimerRef.current);
+        copyExtTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onOpenPathEvent = () => {
+      setTreeCollapsed(false);
+      setPathBarOpen(true);
+      setPathInputError(null);
+      window.requestAnimationFrame(() => {
+        pathInputRef.current?.focus({ preventScroll: true });
+        pathInputRef.current?.select();
+      });
+    };
+    window.addEventListener("metis:files-open-path", onOpenPathEvent);
+    return () => {
+      window.removeEventListener("metis:files-open-path", onOpenPathEvent);
     };
   }, []);
 
@@ -1495,6 +2135,8 @@ export function FilesView({
     prevScopeKeyRef.current = scopeKey;
     treeRefreshGenRef.current += 1;
     fileRefreshGenRef.current += 1;
+    externalFileReqSeqRef.current += 1;
+    externalDirReqSeqRef.current += 1;
     pendingSilentRevalidateScopeRef.current = null;
     pendingJumpRevalidationNonceRef.current = null;
     setPendingJumpRevalidationNonce(null);
@@ -1503,9 +2145,19 @@ export function FilesView({
       debounceTimerRef.current = null;
     }
     handledJumpNonceRef.current = null;
+    handledTargetActionNonceRef.current = null;
     selectedPathRef.current = null;
     contentRef.current = null;
     setSelectedState(null);
+    setExternalFile(null);
+    setLocalWorkspaceJump(null);
+    setExternalActionError(null);
+    setBrowseRoot(null);
+    setExternalTree([]);
+    setExternalExpanded({});
+    setExternalLoadingDirs({});
+    setLoadingExternalTree(false);
+    setExternalTreeError(null);
     setFocusedPath(null);
     setTreeCollapsed(false);
     setContent(null);
@@ -1542,8 +2194,10 @@ export function FilesView({
       setLoadingDirs({});
       setSelectedState(null);
       setFocusedPath(null);
-      setContent(null);
-      setLoadedFilePath(null);
+      if (!isViewingExternalFileRef.current) {
+        setContent(null);
+        setLoadedFilePath(null);
+      }
       setTreeError(null);
       setLoadingTree(false);
       setRefreshingTree(false);
@@ -1564,7 +2218,11 @@ export function FilesView({
         const restoredExpanded = {
           ...(expandedCache.get(scopeKey) ?? collectInitialDirs(cachedNodes)),
         };
-        const jumpPath = focusedFileTargetRef.current?.path;
+        const ft = focusedFileTargetRef.current;
+        const jumpPath =
+          ft && !ft.external && !ft.browseDir && !ft.focusPathInput
+            ? ft.path
+            : undefined;
         if (jumpPath) {
           for (const dir of getAncestorDirPaths(jumpPath)) {
             restoredExpanded[dir] = true;
@@ -1625,7 +2283,7 @@ export function FilesView({
           effectiveNodeId,
           "",
           effectiveSessionId,
-          buildFilesRequestOpts(effectiveNodeId, effectiveCwd),
+          buildFilesRequestOpts(effectiveNodeId, effectiveCwd, true),
         );
 
     void loadPromise
@@ -1644,7 +2302,11 @@ export function FilesView({
           ? mergeExpandedDirectories(expandedRef.current, finalTree)
           : collectInitialDirs(finalTree);
         if (!keepVisibleWhileRefreshing) {
-          const jumpPath = focusedFileTargetRef.current?.path;
+          const ft = focusedFileTargetRef.current;
+          const jumpPath =
+            ft && !ft.external && !ft.browseDir && !ft.focusPathInput
+              ? ft.path
+              : undefined;
           if (jumpPath) {
             for (const dir of getAncestorDirPaths(jumpPath)) {
               nextExpanded[dir] = true;
@@ -1669,7 +2331,9 @@ export function FilesView({
           setTree([]);
           setExpanded({});
           setSelectedState(null);
-          setLoadedFilePath(null);
+          if (!isViewingExternalFileRef.current) {
+            setLoadedFilePath(null);
+          }
         }
         setTreeError(
           err instanceof Error && err.message
@@ -1712,6 +2376,7 @@ export function FilesView({
   ]);
 
   useEffect(() => {
+    if (isViewingExternalFile) return;
     if (!selectedPath || missingWorkspaceContext) {
       setContent(null);
       setLoadedFilePath(null);
@@ -1816,6 +2481,7 @@ export function FilesView({
     effectiveSessionId,
     scopeKey,
     missingWorkspaceContext,
+    isViewingExternalFile,
     fileReloadTick,
     scheduleSilentRevalidation,
   ]);
@@ -1986,8 +2652,62 @@ export function FilesView({
   ]);
 
   useEffect(() => {
-    if (!focusedFileTarget?.path || missingWorkspaceContext) return;
+    if (!focusedFileTarget) return;
+    if (focusedFileTarget.focusPathInput) {
+      if (handledTargetActionNonceRef.current === focusedFileTarget.nonce) {
+        return;
+      }
+      handledTargetActionNonceRef.current = focusedFileTarget.nonce;
+      setTreeCollapsed(false);
+      setPathBarOpen(true);
+      setPathInputError(null);
+      window.requestAnimationFrame(() => {
+        pathInputRef.current?.focus({ preventScroll: true });
+        pathInputRef.current?.select();
+      });
+      return;
+    }
+    if (focusedFileTarget.browseDir) {
+      if (handledTargetActionNonceRef.current === focusedFileTarget.nonce) {
+        return;
+      }
+      handledTargetActionNonceRef.current = focusedFileTarget.nonce;
+      const isAdditional = normalizedAdditionalDirs.some((d) =>
+        sameWorkspacePath(d, focusedFileTarget.browseDir),
+      );
+      void openExternalBrowseDir(
+        focusedFileTarget.browseDir,
+        isAdditional ? "additional" : "external",
+      );
+      return;
+    }
+    if (focusedFileTarget.external && focusedFileTarget.path) {
+      if (handledTargetActionNonceRef.current === focusedFileTarget.nonce) {
+        return;
+      }
+      handledTargetActionNonceRef.current = focusedFileTarget.nonce;
+      void openExternalFile(focusedFileTarget.path, {
+        ...(focusedFileTarget.startLine !== undefined
+          ? { startLine: focusedFileTarget.startLine }
+          : {}),
+        ...(focusedFileTarget.endLine !== undefined
+          ? { endLine: focusedFileTarget.endLine }
+          : {}),
+        jumpNonce: focusedFileTarget.nonce,
+      });
+      return;
+    }
+    if (!focusedFileTarget.path || missingWorkspaceContext) return;
+    if (handledTargetActionNonceRef.current === focusedFileTarget.nonce) {
+      return;
+    }
+    handledTargetActionNonceRef.current = focusedFileTarget.nonce;
     const targetPath = focusedFileTarget.path;
+    externalFileReqSeqRef.current += 1;
+    setExternalFile(null);
+    setLocalWorkspaceJump(null);
+    setExternalActionError(null);
+    returnToWorkspace();
     setSelectedState({ scope: scopeKey, path: targetPath });
     setFocusedPath(targetPath);
     const ancestors = getAncestorDirPaths(targetPath);
@@ -2017,15 +2737,25 @@ export function FilesView({
     }
   }, [
     active,
-    focusedFileTarget?.path,
-    focusedFileTarget?.nonce,
+    focusedFileTarget,
     scopeKey,
     missingWorkspaceContext,
+    normalizedAdditionalDirs,
+    openExternalBrowseDir,
+    openExternalFile,
+    returnToWorkspace,
     runSilentRevalidation,
   ]);
 
   useEffect(() => {
-    if (!focusedFileTarget?.path || loadingTree || missingWorkspaceContext)
+    if (
+      !focusedFileTarget?.path ||
+      focusedFileTarget.external ||
+      focusedFileTarget.browseDir ||
+      focusedFileTarget.focusPathInput ||
+      loadingTree ||
+      missingWorkspaceContext
+    )
       return;
     const ancestors = getAncestorDirPaths(focusedFileTarget.path);
     if (ancestors.length === 0) return;
@@ -2043,7 +2773,7 @@ export function FilesView({
             effectiveNodeId,
             dirPath,
             effectiveSessionId,
-            buildFilesRequestOpts(effectiveNodeId, effectiveCwd),
+            buildFilesRequestOpts(effectiveNodeId, effectiveCwd, true),
           );
           if (!alive) return;
           currentNodes = setDirChildren(currentNodes, dirPath, children);
@@ -2073,6 +2803,9 @@ export function FilesView({
     effectiveCwd,
     scopeKey,
     focusedFileTarget?.path,
+    focusedFileTarget?.external,
+    focusedFileTarget?.browseDir,
+    focusedFileTarget?.focusPathInput,
     focusedFileTarget?.nonce,
     loadingTree,
     missingWorkspaceContext,
@@ -2080,32 +2813,59 @@ export function FilesView({
   ]);
 
   useEffect(() => {
-    if (!active || !focusedFileTarget || loadingFile || content === null)
-      return;
-    if (loadedFilePath !== focusedFileTarget.path) return;
-    if (handledJumpNonceRef.current === focusedFileTarget.nonce) return;
+    if (!active || loadingFile || content === null || !loadedFilePath) return;
+
+    let jumpNonce: number | undefined;
+    let jumpStartLine: number | undefined;
+    let jumpEndLine: number | undefined;
+
     if (
-      pendingJumpRevalidationNonce === focusedFileTarget.nonce ||
-      pendingJumpRevalidationNonceRef.current === focusedFileTarget.nonce
+      activeExternalFile &&
+      activeExternalFile.jumpNonce !== undefined &&
+      loadedFilePath === activeExternalFile.canonicalPath
+    ) {
+      jumpNonce = activeExternalFile.jumpNonce;
+      jumpStartLine = activeExternalFile.startLine;
+      jumpEndLine = activeExternalFile.endLine;
+    } else if (
+      localWorkspaceJump &&
+      localWorkspaceJump.scope === scopeKey &&
+      loadedFilePath === localWorkspaceJump.path
+    ) {
+      jumpNonce = localWorkspaceJump.nonce;
+      jumpStartLine = localWorkspaceJump.startLine;
+      jumpEndLine = localWorkspaceJump.endLine;
+    } else if (
+      focusedFileTarget &&
+      !focusedFileTarget.external &&
+      !focusedFileTarget.browseDir &&
+      !focusedFileTarget.focusPathInput &&
+      loadedFilePath === focusedFileTarget.path
+    ) {
+      jumpNonce = focusedFileTarget.nonce;
+      jumpStartLine = focusedFileTarget.startLine;
+      jumpEndLine = focusedFileTarget.endLine;
+    } else {
+      return;
+    }
+
+    if (handledJumpNonceRef.current === jumpNonce) return;
+    if (
+      pendingJumpRevalidationNonce === jumpNonce ||
+      pendingJumpRevalidationNonceRef.current === jumpNonce
     ) {
       return;
     }
-    handledJumpNonceRef.current = focusedFileTarget.nonce;
+    handledJumpNonceRef.current = jumpNonce;
 
-    if (
-      typeof focusedFileTarget.startLine !== "number" ||
-      focusedFileTarget.startLine < 1
-    ) {
+    if (typeof jumpStartLine !== "number" || jumpStartLine < 1) {
       if (codeScrollRef.current) codeScrollRef.current.scrollTop = 0;
       return;
     }
 
     const maxLine = Math.max(1, lines.length);
-    const start = Math.max(1, Math.min(focusedFileTarget.startLine, maxLine));
-    const rawEnd =
-      typeof focusedFileTarget.endLine === "number"
-        ? focusedFileTarget.endLine
-        : start;
+    const start = Math.max(1, Math.min(jumpStartLine, maxLine));
+    const rawEnd = typeof jumpEndLine === "number" ? jumpEndLine : start;
     const end = Math.max(start, Math.min(rawEnd, maxLine));
 
     clearFlashState();
@@ -2124,6 +2884,9 @@ export function FilesView({
     });
   }, [
     active,
+    activeExternalFile,
+    localWorkspaceJump,
+    scopeKey,
     focusedFileTarget,
     loadingFile,
     content,
@@ -2134,7 +2897,7 @@ export function FilesView({
   ]);
 
   useEffect(() => {
-    if (!active || !dragging || !selectedPath) return;
+    if (!active || !dragging || !activeViewerPath) return;
     const onMove = (e: MouseEvent) => {
       const start = dragStartRef.current;
       if (!start) return;
@@ -2163,7 +2926,7 @@ export function FilesView({
       window.removeEventListener("mouseup", onUp);
       window.removeEventListener("blur", onUp);
     };
-  }, [active, dragging, wide, selectedPath]);
+  }, [active, dragging, wide, activeViewerPath]);
 
   const startResize = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -2226,7 +2989,7 @@ export function FilesView({
   const syncTextSelection = useCallback(() => {
     if (draggingGutterRef.current) return;
     const scrollEl = codeScrollRef.current;
-    if (!scrollEl || !selectedPath || content === null) {
+    if (!scrollEl || !activeViewerPath || content === null) {
       setPopover((prev) => (prev?.mode === "text" ? null : prev));
       return;
     }
@@ -2262,10 +3025,10 @@ export function FilesView({
       rect,
       selectedText: sel.toString(),
     });
-  }, [selectedPath, content]);
+  }, [activeViewerPath, content]);
 
   useEffect(() => {
-    if (!active || !selectedPath) return;
+    if (!active || !activeViewerPath) return;
     const onWindowMouseUp = () => {
       if (draggingGutterRef.current) {
         draggingGutterRef.current = false;
@@ -2317,7 +3080,7 @@ export function FilesView({
       window.removeEventListener("mouseup", onWindowMouseUp);
       window.removeEventListener("blur", onWindowBlur);
     };
-  }, [active, selectedPath, syncTextSelection]);
+  }, [active, activeViewerPath, syncTextSelection]);
 
   // First Esc clears active gutter lineRange before SelectionPopover or closePreview consumes it.
   useEffect(() => {
@@ -2337,7 +3100,7 @@ export function FilesView({
   }, [active, lineRange, clearSelectionState]);
 
   useEffect(() => {
-    if (!active || !selectedPath || content === null || !canQuoteToChat || !onAddAttachment)
+    if (!active || !activeViewerPath || content === null || !canQuoteToChat || !onAddAttachment)
       return;
     const onQuoteSelection = (e: Event) => {
       if (e.defaultPrevented) return;
@@ -2352,7 +3115,7 @@ export function FilesView({
         );
         e.preventDefault();
         onAddAttachment(
-          createFileSnippetAttachment(selectedPath, lines, startLine, endLine),
+          createFileSnippetAttachment(activeViewerPath, lines, startLine, endLine),
         );
         window.getSelection()?.removeAllRanges();
         clearSelectionState();
@@ -2372,7 +3135,7 @@ export function FilesView({
       e.preventDefault();
       onAddAttachment(
         createFileSnippetAttachment(
-          selectedPath,
+          activeViewerPath,
           lines,
           normalized.startLine,
           normalized.endLine,
@@ -2387,7 +3150,7 @@ export function FilesView({
     };
   }, [
     active,
-    selectedPath,
+    activeViewerPath,
     content,
     lines,
     canQuoteToChat,
@@ -2445,17 +3208,26 @@ export function FilesView({
   };
 
   const handleQuoteWholeFile = () => {
-    if (!selectedPath || !canQuoteToChat || !onAddAttachment) return;
+    if (!activeViewerPath || !canQuoteToChat || !onAddAttachment) return;
     onAddAttachment({
       id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       kind: "file",
-      label: selectedPath,
-      filePath: selectedPath,
+      label: isViewingExternalFile
+        ? getBasename(activeViewerPath)
+        : activeViewerPath,
+      detail: activeViewerPath,
+      filePath: activeViewerPath,
     });
   };
 
   const collapseDir = useCallback(
     (dirNode: WorkspaceFileNode) => {
+      if (browseRoot !== null) {
+        setExternalExpanded((prev) =>
+          prev[dirNode.path] ? { ...prev, [dirNode.path]: false } : prev,
+        );
+        return;
+      }
       const requestScopeKey = scopeKey;
       setExpanded((prev) => {
         if (!prev[dirNode.path]) return prev;
@@ -2469,11 +3241,78 @@ export function FilesView({
         return next;
       });
     },
-    [scopeKey],
+    [browseRoot, scopeKey],
   );
 
   const expandDir = useCallback(
     (dirNode: WorkspaceFileNode) => {
+      // External symlink directory inside workspace tree -> switch browse root safely (no cycle risk)
+      if (browseRoot === null && dirNode.externalSymlink && dirNode.resolvedPath) {
+        void openExternalBrowseDir(dirNode.resolvedPath, "symlink");
+        return;
+      }
+      if (browseRoot !== null) {
+        setExternalExpanded((prev) => ({ ...prev, [dirNode.path]: true }));
+        if (
+          dirNode.children !== undefined ||
+          externalLoadingDirs[dirNode.path] ||
+          !bridge.listHostFiles
+        ) {
+          return;
+        }
+        const requestDirSeq = externalDirReqSeqRef.current;
+        setExternalLoadingDirs((prev) => ({ ...prev, [dirNode.path]: true }));
+        void bridge
+          .listHostFiles(effectiveNodeId, dirNode.resolvedPath ?? dirNode.path)
+          .then((res) => {
+            if (
+              !mountedRef.current ||
+              externalDirReqSeqRef.current !== requestDirSeq
+            ) {
+              return;
+            }
+            if (!res.ok || !res.listing) {
+              setExternalExpanded((prev) => ({
+                ...prev,
+                [dirNode.path]: false,
+              }));
+              setExternalTreeError(res.error || `加载目录 ${dirNode.name} 失败`);
+              return;
+            }
+            const children = hostEntriesToFileNodes(res.listing.entries);
+            setExternalTree((prev) =>
+              setDirChildren(prev, dirNode.path, children),
+            );
+          })
+          .catch((err: unknown) => {
+            if (
+              !mountedRef.current ||
+              externalDirReqSeqRef.current !== requestDirSeq
+            ) {
+              return;
+            }
+            setExternalExpanded((prev) => ({ ...prev, [dirNode.path]: false }));
+            setExternalTreeError(
+              err instanceof Error && err.message
+                ? err.message
+                : `加载目录 ${dirNode.name} 失败`,
+            );
+          })
+          .finally(() => {
+            if (
+              !mountedRef.current ||
+              externalDirReqSeqRef.current !== requestDirSeq
+            ) {
+              return;
+            }
+            setExternalLoadingDirs((prev) => {
+              const next = { ...prev };
+              delete next[dirNode.path];
+              return next;
+            });
+          });
+        return;
+      }
       const requestScopeKey = scopeKey;
       setExpanded((prev) => {
         const next = { ...prev, [dirNode.path]: true };
@@ -2492,7 +3331,7 @@ export function FilesView({
           effectiveNodeId,
           dirNode.path,
           effectiveSessionId,
-          buildFilesRequestOpts(effectiveNodeId, effectiveCwd),
+          buildFilesRequestOpts(effectiveNodeId, effectiveCwd, true),
         )
         .then((children) => {
           const cachedBase = treeCache.get(requestScopeKey);
@@ -2543,25 +3382,48 @@ export function FilesView({
           });
         });
     },
-    [bridge, effectiveNodeId, effectiveSessionId, effectiveCwd, loadingDirs, scopeKey],
+    [
+      browseRoot,
+      openExternalBrowseDir,
+      externalLoadingDirs,
+      bridge,
+      effectiveNodeId,
+      effectiveSessionId,
+      effectiveCwd,
+      loadingDirs,
+      scopeKey,
+    ],
   );
 
   const handleToggleDir = useCallback(
     (dirNode: WorkspaceFileNode) => {
-      if (expanded[dirNode.path]) {
+      if (browseRoot === null && dirNode.externalSymlink && dirNode.resolvedPath) {
+        void openExternalBrowseDir(dirNode.resolvedPath, "symlink");
+        return;
+      }
+      if (activeExpanded[dirNode.path]) {
         collapseDir(dirNode);
       } else {
         expandDir(dirNode);
       }
     },
-    [expanded, collapseDir, expandDir],
+    [browseRoot, openExternalBrowseDir, activeExpanded, collapseDir, expandDir],
   );
 
   const handleShellKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-    if (e.key === "Escape" && selectedPath) {
+    if (e.key === "Escape" && pathBarOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      setPathBarOpen(false);
+      setPathInputError(null);
+      treeRef.current?.focus({ preventScroll: true });
+      return;
+    }
+
+    if (e.key === "Escape" && activeViewerPath) {
       e.preventDefault();
       e.stopPropagation();
       if (lineRangeRef.current !== null || popover !== null) {
@@ -2575,7 +3437,7 @@ export function FilesView({
     if (e.shiftKey) return;
     if (isEditableKeyboardTarget(e.target)) return;
     if (e.target instanceof Element && e.target.closest(".files-resizer")) return;
-    if (selectedPath !== null && treeCollapsed) return;
+    if (activeViewerPath !== null && treeCollapsed) return;
 
     const targetEl = e.target instanceof HTMLElement ? e.target : null;
     const isNonTreeButton = Boolean(
@@ -2586,7 +3448,7 @@ export function FilesView({
     const treeItemPath =
       targetEl?.closest<HTMLButtonElement>("button.files-node-btn")?.dataset
         .treePath ?? null;
-    const currentCursor = treeItemPath ?? focusedPath ?? selectedPath;
+    const currentCursor = treeItemPath ?? focusedPath ?? activeViewerPath;
     const action = resolveFileTreeKeyAction(visibleRows, currentCursor, e.key);
     if (!action) return;
 
@@ -2608,34 +3470,31 @@ export function FilesView({
         setFocusedPath(action.node.path);
         handleToggleDir(action.node);
         break;
-      case "open":
+      case "open": {
         setFocusedPath(action.path);
-        handleSelectFile(action.path);
+        const matchedRow = visibleRows.find((r) => r.path === action.path);
+        if (matchedRow) {
+          handleSelectTreeFileNode(matchedRow.node);
+        } else {
+          handleSelectFile(action.path);
+        }
         break;
+      }
     }
   };
 
-  if (missingWorkspaceContext) {
+  const canOpenExternalPath = Boolean(effectiveNodeId && bridge.readHostFile);
+
+  if (
+    missingWorkspaceContext &&
+    !isViewingExternalFile &&
+    !isBrowsingExternalDir &&
+    !pathBarOpen
+  ) {
     return (
       <div
         className="empty-state"
         data-testid="files-empty-workspace"
-        style={{ color: "var(--metis-text-muted)" }}
-      >
-        选择工作区或会话后可浏览文件
-      </div>
-    );
-  }
-  if (loadingTree)
-    return (
-      <div className="empty-state" style={{ color: "var(--metis-text-muted)" }}>
-        加载文件树…
-      </div>
-    );
-  if (treeError && tree.length === 0) {
-    return (
-      <div
-        className="empty-state"
         style={{
           color: "var(--metis-text-muted)",
           display: "flex",
@@ -2644,44 +3503,29 @@ export function FilesView({
           alignItems: "center",
         }}
       >
-        <span>{treeError}</span>
-        <button
-          type="button"
-          className="btn-secondary"
-          onClick={handleRefreshTree}
-        >
-          <RefreshCw size={12} />
-          <span>重试</span>
-        </button>
-      </div>
-    );
-  }
-  if (tree.length === 0) {
-    return (
-      <div
-        className="empty-state"
-        style={{
-          color: "var(--metis-text-muted)",
-          display: "flex",
-          flexDirection: "column",
-          gap: 10,
-          alignItems: "center",
-        }}
-      >
-        <span>工作区为空</span>
-        <button
-          type="button"
-          className="btn-secondary"
-          onClick={handleRefreshTree}
-        >
-          <RefreshCw size={12} />
-          <span>刷新</span>
-        </button>
+        <span>选择工作区或会话后可浏览文件</span>
+        {canOpenExternalPath && (
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              setPathBarOpen(true);
+              setPathInputError(null);
+              window.requestAnimationFrame(() =>
+                pathInputRef.current?.focus({ preventScroll: true }),
+              );
+            }}
+            data-testid="files-empty-open-path"
+          >
+            <FolderSearch size={12} aria-hidden="true" />
+            <span>打开外部路径…</span>
+          </button>
+        )}
       </div>
     );
   }
 
-  const isSolo = selectedPath === null;
+  const isSolo = activeViewerPath === null;
   const isTreeHidden = !isSolo && treeCollapsed;
   const shellClass = ["files-shell", wide ? "wide" : "", isSolo ? "solo" : ""]
     .filter(Boolean)
@@ -2700,9 +3544,15 @@ export function FilesView({
       }
     : null;
   const quoteShortcut = formatBinding("mod+.");
+  const containingAdditionalDir = isViewingExternalFile
+    ? findContainingAdditionalDirectory(
+        activeExternalFile.canonicalPath || activeExternalFile.requestedPath,
+        normalizedAdditionalDirs,
+      )
+    : null;
 
   const popoverActions: SelectionPopoverAction[] = [];
-  if (popover && selectedPath && content !== null) {
+  if (popover && activeViewerPath && content !== null) {
     const lineTag = formatLineTag(popover.startLine, popover.endLine);
     if (popover.mode === "text") {
       if (canQuoteToChat && onAddAttachment) {
@@ -2715,7 +3565,7 @@ export function FilesView({
           onSelect: () => {
             onAddAttachment(
               createFileSnippetAttachment(
-                selectedPath,
+                activeViewerPath,
                 lines,
                 popover.startLine,
                 popover.endLine,
@@ -2749,7 +3599,7 @@ export function FilesView({
           onSelect: () => {
             onAddAttachment(
               createFileSnippetAttachment(
-                selectedPath,
+                activeViewerPath,
                 lines,
                 popover.startLine,
                 popover.endLine,
@@ -2775,6 +3625,11 @@ export function FilesView({
     }
   }
 
+  const activeTreeError = isBrowsingExternalDir ? externalTreeError : treeError;
+  const isTreeLoadingNow = isBrowsingExternalDir
+    ? loadingExternalTree
+    : loadingTree;
+
   return (
     <div
       ref={shellRef}
@@ -2787,72 +3642,293 @@ export function FilesView({
         className="files-tree"
         style={treeStyle}
         role="tree"
-        aria-label="工作区文件树"
+        aria-label={isBrowsingExternalDir ? "外部目录文件树" : "工作区文件树"}
         data-focus-primary={active && !isTreeHidden ? "true" : undefined}
         tabIndex={-1}
       >
-        <div
-          style={{
-            height: 28,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 6,
-            padding: "0 4px 4px 8px",
-            marginBottom: 4,
-            borderBottom: "1px solid var(--metis-border-subtle)",
-            flexShrink: 0,
-          }}
-        >
+        <div className="files-tree-header">
           <span
-            style={{
-              fontSize: 11,
-              fontWeight: 500,
-              color: "var(--metis-text-muted)",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-            }}
-            title={effectiveCwd || workspaceLabel || "工作区文件"}
+            className="files-tree-header-title"
+            title={
+              isBrowsingExternalDir
+                ? browseRoot.dir
+                : effectiveCwd || workspaceLabel || "工作区文件"
+            }
           >
-            工作区文件
+            {isBrowsingExternalDir
+              ? browseRoot.source === "additional"
+                ? `附加目录 · ${pathBaseName(browseRoot.dir)}`
+                : "外部目录"
+              : "工作区文件"}
           </span>
-          <button
-            type="button"
-            className="icon-btn icon-btn-sm files-viewer-close"
-            onClick={handleRefreshTree}
-            disabled={loadingTree || refreshingTree}
-            aria-label="刷新文件树"
-            title="刷新文件树"
-            data-testid="files-tree-refresh"
-          >
-            <RefreshCw size={12} />
-          </button>
+          <div className="files-tree-header-actions">
+            {canOpenExternalPath && (
+              <button
+                type="button"
+                className={`files-open-path-btn${pathBarOpen ? " active" : ""}`}
+                onClick={() => {
+                  setPathBarOpen((open) => {
+                    const next = !open;
+                    setPathInputError(null);
+                    if (next) {
+                      window.requestAnimationFrame(() => {
+                        pathInputRef.current?.focus({ preventScroll: true });
+                        pathInputRef.current?.select();
+                      });
+                    }
+                    return next;
+                  });
+                }}
+                aria-expanded={pathBarOpen}
+                aria-label="打开外部文件或目录路径"
+                title="打开外部文件或目录路径"
+                data-testid="files-open-path-trigger"
+              >
+                <FolderSearch size={11} aria-hidden="true" />
+                <span>打开路径</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn icon-btn-sm files-viewer-close"
+              onClick={handleRefreshTree}
+              disabled={isTreeLoadingNow || refreshingTree}
+              aria-label="刷新文件树"
+              title="刷新文件树"
+              data-testid="files-tree-refresh"
+            >
+              <RefreshCw size={12} />
+            </button>
+          </div>
         </div>
-        {treeError && (
+
+        {pathBarOpen && (
+          <form
+            className="files-path-bar"
+            data-testid="files-path-bar"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSubmitPathInput();
+            }}
+          >
+            <div className="files-path-bar-row">
+              <input
+                ref={pathInputRef}
+                type="text"
+                className="files-path-input mono"
+                value={pathInput}
+                onChange={(e) => {
+                  setPathInput(e.target.value);
+                  if (pathInputError) setPathInputError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setPathBarOpen(false);
+                    setPathInputError(null);
+                  }
+                }}
+                placeholder="输入绝对路径、~/... 或 file:// (:行号)"
+                aria-label="外部文件或目录路径"
+                disabled={pathInputBusy}
+                data-testid="files-path-input"
+              />
+              <button
+                type="submit"
+                className="files-path-submit-btn"
+                disabled={pathInputBusy || !pathInput.trim()}
+                data-testid="files-path-submit"
+              >
+                {pathInputBusy ? (
+                  <Loader2 size={11} className="spin-icon" aria-hidden="true" />
+                ) : (
+                  <span>打开</span>
+                )}
+              </button>
+            </div>
+            <div className="files-path-bar-footer">
+              {effectiveIsLocalHost && bridge.pickFile ? (
+                <button
+                  type="button"
+                  className="files-pick-file-btn"
+                  onClick={() => void handlePickLocalFile()}
+                  disabled={pathInputBusy}
+                  data-testid="files-pick-file-btn"
+                >
+                  <FolderOpen size={11} aria-hidden="true" />
+                  <span>选择文件…</span>
+                </button>
+              ) : (
+                <span className="files-path-hint">支持 ~ 与 :行号</span>
+              )}
+              <button
+                type="button"
+                className="files-path-cancel-btn"
+                onClick={() => {
+                  setPathBarOpen(false);
+                  setPathInputError(null);
+                }}
+              >
+                取消
+              </button>
+            </div>
+            {pathInputError && (
+              <div
+                className="files-path-error"
+                role="alert"
+                data-testid="files-path-error"
+              >
+                {pathInputError}
+              </div>
+            )}
+          </form>
+        )}
+
+        {normalizedAdditionalDirs.length > 0 && (
+          <div
+            className="files-root-switcher"
+            role="group"
+            aria-label="目录根切换"
+            data-testid="files-root-switcher"
+          >
+            <button
+              type="button"
+              className={`files-root-chip${!isBrowsingExternalDir ? " active" : ""}`}
+              onClick={returnToWorkspace}
+              title={effectiveCwd || workspaceLabel || "当前工作区"}
+              data-testid="files-root-chip-workspace"
+            >
+              <span>工作区</span>
+            </button>
+            {normalizedAdditionalDirs.map((dir) => {
+              const isSelectedRoot = Boolean(
+                isBrowsingExternalDir && sameWorkspacePath(browseRoot.dir, dir),
+              );
+              return (
+                <button
+                  key={dir}
+                  type="button"
+                  className={`files-root-chip mono${isSelectedRoot ? " active" : ""}`}
+                  onClick={() => void openExternalBrowseDir(dir, "additional")}
+                  title={dir}
+                  data-testid="files-root-chip-additional"
+                  data-dir-path={dir}
+                >
+                  <span>{pathBaseName(dir) || dir}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {isBrowsingExternalDir && (
+          <div
+            className="files-browse-root-bar"
+            data-testid="files-external-dir-bar"
+          >
+            <div className="files-browse-root-path mono" title={browseRoot.dir}>
+              {browseRoot.dir}
+            </div>
+            <div className="files-browse-root-actions">
+              {browseRoot.parentDir && (
+                <button
+                  type="button"
+                  className="files-mini-btn"
+                  onClick={() =>
+                    void openExternalBrowseDir(
+                      browseRoot.parentDir!,
+                      "external",
+                    )
+                  }
+                  aria-label="前往上级目录"
+                  title={`上级目录：${browseRoot.parentDir}`}
+                  data-testid="files-external-dir-up"
+                >
+                  <ArrowUp size={11} aria-hidden="true" />
+                  <span>..</span>
+                </button>
+              )}
+              {!missingWorkspaceContext && (
+                <button
+                  type="button"
+                  className="files-mini-btn accent"
+                  onClick={returnToWorkspace}
+                  title="返回当前项目工作区文件树"
+                  data-testid="files-return-workspace"
+                >
+                  <ArrowLeft size={11} aria-hidden="true" />
+                  <span>返回工作区</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {activeTreeError && (
           <div
             style={{
               padding: "6px 8px",
               fontSize: 11.5,
-              color: "var(--metis-danger, var(--metis-text-muted))",
+              color: "var(--metis-status-danger, var(--metis-text-muted))",
             }}
           >
-            {treeError}
+            {activeTreeError}
           </div>
         )}
-        <TreeRows
-          nodes={tree}
-          depth={0}
-          expanded={expanded}
-          loadingDirs={loadingDirs}
-          selectedPath={selectedPath}
-          focusedPath={focusedPath}
-          onFocusNode={setFocusedPath}
-          onToggleDir={handleToggleDir}
-          onSelectFile={handleSelectFile}
-        />
+
+        {isTreeLoadingNow && activeTreeNodes.length === 0 ? (
+          <div
+            className="empty-state"
+            style={{ color: "var(--metis-text-muted)", padding: "18px 8px" }}
+          >
+            加载文件树…
+          </div>
+        ) : !isBrowsingExternalDir && missingWorkspaceContext ? (
+          <div
+            className="empty-state"
+            style={{ color: "var(--metis-text-muted)", padding: "18px 8px" }}
+          >
+            未绑定工作区，可在上方输入外部路径浏览
+          </div>
+        ) : activeTreeNodes.length === 0 ? (
+          <div
+            className="empty-state"
+            style={{
+              color: "var(--metis-text-muted)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+              alignItems: "center",
+              padding: "18px 8px",
+            }}
+          >
+            <span>{isBrowsingExternalDir ? "目录为空" : "工作区为空"}</span>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={handleRefreshTree}
+            >
+              <RefreshCw size={12} />
+              <span>刷新</span>
+            </button>
+          </div>
+        ) : (
+          <TreeRows
+            nodes={activeTreeNodes}
+            depth={0}
+            expanded={activeExpanded}
+            loadingDirs={activeLoadingDirs}
+            selectedPath={activeViewerPath}
+            focusedPath={focusedPath}
+            onFocusNode={setFocusedPath}
+            onToggleDir={handleToggleDir}
+            onSelectFile={handleSelectTreeFileNode}
+          />
+        )}
       </div>
-      {selectedPath !== null && (
+      {activeViewerPath !== null && (
         <>
           {!isTreeHidden && (
             <div
@@ -2903,8 +3979,10 @@ export function FilesView({
                     <PanelTopClose size={13} />
                   )}
                 </button>
-                <span className="diff-file-path" title={selectedPath}>
-                  {selectedPath}
+                <span className="diff-file-path" title={activeViewerPath}>
+                  {isViewingExternalFile
+                    ? getBasename(activeViewerPath)
+                    : activeViewerPath}
                 </span>
               </div>
               <div className="files-viewer-head-actions">
@@ -2956,6 +4034,93 @@ export function FilesView({
                 </button>
               </div>
             </div>
+
+            {isViewingExternalFile && (
+              <div
+                className="files-external-banner"
+                data-testid="files-external-banner"
+              >
+                <div className="files-external-banner-main">
+                  <span
+                    className="files-external-badge"
+                    data-testid="files-external-badge"
+                  >
+                    {containingAdditionalDir ? "附加目录" : "外部文件"}
+                  </span>
+                  <span
+                    className="files-external-path mono"
+                    title={activeViewerPath}
+                    data-testid="files-external-path"
+                  >
+                    {activeViewerPath}
+                  </span>
+                </div>
+                <div className="files-external-banner-actions">
+                  <button
+                    type="button"
+                    className={`files-mini-btn${copiedExternalPath ? " copied" : ""}`}
+                    onClick={() => handleCopyExternalPath(activeViewerPath)}
+                    aria-label="复制完整路径"
+                    title="复制完整路径"
+                    data-testid="files-external-copy-path"
+                  >
+                    {copiedExternalPath ? (
+                      <Check size={11} aria-hidden="true" />
+                    ) : (
+                      <Copy size={11} aria-hidden="true" />
+                    )}
+                    <span>{copiedExternalPath ? "已复制" : "复制路径"}</span>
+                  </button>
+                  {activeExternalFile.parentDir && bridge.listHostFiles && (
+                    <button
+                      type="button"
+                      className="files-mini-btn"
+                      onClick={() =>
+                        void openExternalBrowseDir(
+                          activeExternalFile.parentDir,
+                          containingAdditionalDir ? "additional" : "external",
+                        )
+                      }
+                      title={`浏览目录：${activeExternalFile.parentDir}`}
+                      data-testid="files-external-browse-dir"
+                    >
+                      <FolderOpen size={11} aria-hidden="true" />
+                      <span>查看所在目录</span>
+                    </button>
+                  )}
+                  {effectiveIsLocalHost && (
+                    <button
+                      type="button"
+                      className="files-mini-btn"
+                      onClick={() =>
+                        void handleOpenExternalWithSystemApp(activeViewerPath)
+                      }
+                      title="使用本机默认系统应用打开此文件"
+                      data-testid="files-external-open-os"
+                    >
+                      <ExternalLink size={11} aria-hidden="true" />
+                      <span>用系统应用打开</span>
+                    </button>
+                  )}
+                </div>
+                {externalActionError && (
+                  <div className="files-external-action-error" role="alert">
+                    {externalActionError}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isViewingExternalFile && activeExternalFile.truncated && (
+              <div
+                className="files-truncated-bar"
+                role="status"
+                data-testid="files-external-truncated"
+              >
+                文件体积较大（{formatFileBytes(activeExternalFile.size)}），已按 1 MiB 预览上限截断显示
+              </div>
+            )}
+
             <div
               ref={codeScrollRef}
               className="files-code-scroll"
@@ -2992,6 +4157,49 @@ export function FilesView({
                     <RefreshCw size={12} />
                     <span>重试</span>
                   </button>
+                </div>
+              ) : isViewingExternalFile && activeExternalFile.binary ? (
+                <div
+                  className="empty-state"
+                  data-testid="files-external-binary"
+                  style={{
+                    color: "var(--metis-text-muted)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    alignItems: "center",
+                  }}
+                >
+                  <span>二进制文件，无法以文本预览（{formatFileBytes(activeExternalFile.size)}）</span>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    {activeExternalFile.parentDir && bridge.listHostFiles && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() =>
+                          void openExternalBrowseDir(
+                            activeExternalFile.parentDir,
+                            containingAdditionalDir ? "additional" : "external",
+                          )
+                        }
+                      >
+                        <FolderOpen size={12} />
+                        <span>查看所在目录</span>
+                      </button>
+                    )}
+                    {effectiveIsLocalHost && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() =>
+                          void handleOpenExternalWithSystemApp(activeViewerPath)
+                        }
+                      >
+                        <ExternalLink size={12} />
+                        <span>用系统应用打开</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               ) : content === null ? (
                 <div

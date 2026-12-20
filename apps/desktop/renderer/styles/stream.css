@@ -336,6 +336,40 @@
   );
   color: var(--metis-text-primary);
 }
+.tool-file-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 190px;
+  height: 21px;
+  margin-right: 6px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--metis-text-secondary);
+  background: var(--metis-bg-surface);
+  border: 1px solid var(--metis-border-subtle);
+  transition:
+    background-color 95ms ease,
+    border-color 95ms ease,
+    color 95ms ease;
+}
+.tool-file-link-btn > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-file-link-btn:hover,
+.tool-file-link-btn:focus-visible {
+  background: var(--metis-accent-subtle);
+  border-color: color-mix(in oklch, var(--metis-accent) 42%, var(--metis-border-subtle));
+  color: var(--metis-accent);
+  outline: none;
+}
 .tool-row-card.open .tool-row-header {
   position: sticky;
   top: 0;
@@ -478,6 +512,25 @@
 .tool-io-pre.expanded {
   max-height: none;
   overflow-y: visible;
+}
+.tool-io-file-link {
+  display: inline;
+  padding: 0 2px;
+  margin: 0 -2px;
+  border-radius: 3px;
+  font: inherit;
+  color: var(--metis-accent);
+  background: transparent;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklch, var(--metis-accent) 42%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.tool-io-file-link:hover,
+.tool-io-file-link:focus-visible {
+  background: var(--metis-accent-subtle);
+  text-decoration-color: var(--metis-accent);
+  outline: none;
 }
 
 /* Deliverables Card */

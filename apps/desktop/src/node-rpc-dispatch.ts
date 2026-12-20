@@ -19,6 +19,7 @@ import {
   ALLOWED_RASTER_IMAGE_MEDIA_TYPES,
   buildPromptContent,
   compactObj,
+  fetchHostFilesViaHttp,
   fetchWorkspaceDiff,
   fetchWorkspaceFilesViaHttp,
   fetchWorkspaceGit,
@@ -30,6 +31,7 @@ import {
   ok,
   parseHttpErrorPayload,
   parseIntOpt,
+  readHostFileViaHttp,
   readWorkspaceFileViaHttp,
   resolveWorkspaceCwd,
   strTrim,
@@ -703,17 +705,30 @@ async function dispatchConfigAndWorkspace(
     case "workspace:files": {
       const dir = strTrim(p, "dir") ?? ".";
       const explicitCwd = strTrim(p, "cwd");
+      const includeExternalSymlinks = p.includeExternalSymlinks === true;
       const hasLiveDshSession = Boolean(
         sessionId &&
           !sessionId.startsWith("draft:") &&
           !sessionId.startsWith("acp-"),
       );
-      const useHttpDirectly = Boolean(explicitCwd) || !hasLiveDshSession;
+      const useHttpDirectly =
+        Boolean(explicitCwd) || !hasLiveDshSession || includeExternalSymlinks;
       if (useHttpDirectly) {
         const cwd = await resolveWorkspaceCwd(handle, sessionId, explicitCwd);
-        if (!cwd) return invalid("missing_workspace_cwd");
+        if (!cwd) {
+          if (hasLiveDshSession) {
+            return ok(
+              await handle.invoke("workspaceFiles", "list", [sessionId, dir]),
+            );
+          }
+          return invalid("missing_workspace_cwd");
+        }
         try {
-          return ok(await fetchWorkspaceFilesViaHttp(handle, cwd, dir));
+          return ok(
+            await fetchWorkspaceFilesViaHttp(handle, cwd, dir, {
+              includeExternalSymlinks,
+            }),
+          );
         } catch (error) {
           const httpErr = toWorkspaceHttpError(error);
           if (httpErr.code === "UNSUPPORTED" && hasLiveDshSession) {
@@ -732,10 +747,40 @@ async function dispatchConfigAndWorkspace(
         const cwd = await resolveWorkspaceCwd(handle, sessionId);
         if (!cwd) throw dshError;
         try {
-          return ok(await fetchWorkspaceFilesViaHttp(handle, cwd, dir));
+          return ok(
+            await fetchWorkspaceFilesViaHttp(handle, cwd, dir, {
+              includeExternalSymlinks,
+            }),
+          );
         } catch (httpError) {
           return toWorkspaceHttpError(httpError);
         }
+      }
+    }
+    case "workspace:hostFiles": {
+      const dir = strTrim(p, "dir");
+      try {
+        return ok(await fetchHostFilesViaHttp(handle, dir));
+      } catch (error) {
+        return toWorkspaceHttpError(error);
+      }
+    }
+    case "workspace:readHostFile": {
+      const filePath = strTrim(p, "path");
+      if (!filePath) return invalid("missing_path");
+      const cwd = strTrim(p, "cwd");
+      const startLine = finiteNum(p, "startLine");
+      const endLine = finiteNum(p, "endLine");
+      try {
+        return ok(
+          await readHostFileViaHttp(handle, filePath, {
+            ...(cwd ? { cwd } : {}),
+            ...(startLine !== undefined ? { startLine } : {}),
+            ...(endLine !== undefined ? { endLine } : {}),
+          }),
+        );
+      } catch (error) {
+        return toWorkspaceHttpError(error);
       }
     }
     case "workspace:readFile": {

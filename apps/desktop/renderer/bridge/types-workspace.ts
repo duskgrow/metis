@@ -92,6 +92,41 @@ export interface WorkspaceFileNode {
   kind: 'file' | 'dir'
   children?: WorkspaceFileNode[]
   content?: string
+  externalSymlink?: boolean
+  resolvedPath?: string
+  symlink?: boolean
+}
+
+export interface HostFileReadData {
+  readonly path: string
+  readonly parentDir: string
+  readonly text: string | null
+  readonly binary: boolean
+  readonly truncated: boolean
+  readonly totalLines: number
+  readonly lines: number
+  readonly startLine?: number
+  readonly endLine?: number
+  readonly eof: boolean
+  readonly size: number
+  readonly mtimeMs?: number
+}
+
+export interface HostFileListItem {
+  readonly name: string
+  readonly path: string
+  readonly kind: 'file' | 'dir'
+  readonly size?: number
+  readonly symlink?: boolean
+  readonly resolvedPath?: string
+}
+
+export interface HostFilesListing {
+  readonly dir: string
+  readonly parentDir: string | null
+  readonly home: string
+  readonly entries: readonly HostFileListItem[]
+  readonly truncated: boolean
 }
 
 export interface TerminalTab {

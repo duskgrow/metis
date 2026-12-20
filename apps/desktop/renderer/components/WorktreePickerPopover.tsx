@@ -79,6 +79,7 @@ export interface WorktreePickerPopoverProps {
   readonly onRequestRemoveWorktree?: (wt: WorkspaceGitWorktreeEntry) => void;
   readonly onCopyPath: (cwd: string) => void;
   readonly onOpenDir: (cwd: string) => void;
+  readonly onBrowseDirectory?: (dir: string) => void;
   readonly onOpenSettings?: () => void;
   readonly onRefreshWorktrees: () => void;
   readonly onRefreshBranches?: () => void;
@@ -324,6 +325,7 @@ export function WorktreePickerPopover({
   onRequestRemoveWorktree,
   onCopyPath,
   onOpenDir,
+  onBrowseDirectory,
   onOpenSettings,
   onRefreshWorktrees,
   onRefreshBranches,
@@ -1527,16 +1529,38 @@ export function WorktreePickerPopover({
                     </span>
                   </div>
                   <div className="gp-extra-dirs-list">
-                    {session.additionalDirectories.map((dir) => (
-                      <div key={dir} className="gp-extra-dir-row" title={dir}>
-                        <FolderPlus
-                          size={11}
-                          className="gp-extra-dir-icon"
-                          aria-hidden="true"
-                        />
-                        <span className="gp-extra-dir-path mono">{dir}</span>
-                      </div>
-                    ))}
+                    {session.additionalDirectories.map((dir) =>
+                      onBrowseDirectory ? (
+                        <button
+                          key={dir}
+                          type="button"
+                          className="gp-extra-dir-row clickable"
+                          title={`在文件面板中浏览 ${dir}`}
+                          onClick={() => {
+                            onBrowseDirectory(dir);
+                            onClose();
+                          }}
+                          data-testid="worktree-popover-extra-dir-btn"
+                          data-dir-path={dir}
+                        >
+                          <FolderPlus
+                            size={11}
+                            className="gp-extra-dir-icon"
+                            aria-hidden="true"
+                          />
+                          <span className="gp-extra-dir-path mono">{dir}</span>
+                        </button>
+                      ) : (
+                        <div key={dir} className="gp-extra-dir-row" title={dir}>
+                          <FolderPlus
+                            size={11}
+                            className="gp-extra-dir-icon"
+                            aria-hidden="true"
+                          />
+                          <span className="gp-extra-dir-path mono">{dir}</span>
+                        </div>
+                      ),
+                    )}
                   </div>
                 </div>
               </>

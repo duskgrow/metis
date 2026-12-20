@@ -14,9 +14,7 @@ import { isAcpSessionId } from "./bridge/electron-acp";
 import { computeRootWorkspaceSessionStats } from "./bridge/session-tree";
 import { workspaceGitKey } from "./bridge/electron-actions";
 import {
-  openLocalDirectory,
   pathBaseName,
-  resolveFileRefForWorkspace,
   sameWorkspacePath,
   type ParsedFileReference,
 } from "./bridge/path-utils";
@@ -54,6 +52,7 @@ import {
 import { computeGitStatusFingerprint } from "./components/DiffView";
 import { GlobalStatusBar } from "./components/GlobalStatusBar";
 import {
+  buildFocusedFileTarget,
   InspectorPane,
   type AvailableTurn,
   type FocusedDiffTarget,
@@ -863,6 +862,18 @@ function DesktopWorkspace({
     [bridge, selectPrimaryTab],
   );
 
+  const openExternalFileInput = useCallback(() => {
+    jumpSeqRef.current += 1;
+    setDiffOpen(true);
+    setInspectorTab("files");
+    setFocusedFileTarget({
+      path: "",
+      focusPathInput: true,
+      nonce: jumpSeqRef.current,
+    });
+    requestAnimationFrame(() => kb.focusRegion("inspector"));
+  }, [kb]);
+
   useSyncFocusRegions(
     kb.activeRegion,
     [sidebarOpen, diffOpen, terminalOpen, activeSection, activeSessionKey],
@@ -892,6 +903,7 @@ function DesktopWorkspace({
     toggleSettings,
     toggleShortcutSheet,
     focusNextAttention,
+    openExternalFile: openExternalFileInput,
     onSelectSession: selectSession,
     onToggleTheme: toggleTheme,
   });
@@ -937,47 +949,30 @@ function DesktopWorkspace({
   }, [kb]);
   const handleOpenReferencedFile = useCallback(
     (target: ParsedFileReference) => {
-      const resolved = resolveFileRefForWorkspace(
-        target.rawPath,
-        activeWorkspaceCwd,
+      jumpSeqRef.current += 1;
+      setDiffOpen(true);
+      setInspectorTab("files");
+      setFocusedFileTarget(
+        buildFocusedFileTarget(target, activeWorkspaceCwd, jumpSeqRef.current),
       );
-      if (resolved.kind === "workspace") {
-        jumpSeqRef.current += 1;
-        setDiffOpen(true);
-        setInspectorTab("files");
-        setFocusedFileTarget({
-          path: resolved.relativePath,
-          ...(target.startLine !== undefined
-            ? { startLine: target.startLine }
-            : {}),
-          ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
-          nonce: jumpSeqRef.current,
-        });
-        return;
-      }
-
-      if (!isActiveNodeLocal) {
-        setWorktreeNotice({
-          id: ++worktreeNoticeSeqRef.current,
-          tone: "warn",
-          message: "该路径位于当前工作区之外，无法在远程节点直接预览",
-        });
-        return;
-      }
-
-      void openLocalDirectory(resolved.localPath).then((res) => {
-        if (!res.ok) {
-          setWorktreeNotice({
-            id: ++worktreeNoticeSeqRef.current,
-            tone: "warn",
-            message: res.error
-              ? `无法打开文件：${res.error}`
-              : `无法打开外部路径：${resolved.localPath}`,
-          });
-        }
-      });
     },
-    [activeWorkspaceCwd, isActiveNodeLocal],
+    [activeWorkspaceCwd],
+  );
+  const handleBrowseDirectory = useCallback(
+    (dir: string) => {
+      const trimmed = dir.trim();
+      if (!trimmed) return;
+      jumpSeqRef.current += 1;
+      setDiffOpen(true);
+      setInspectorTab("files");
+      setFocusedFileTarget({
+        path: "",
+        browseDir: trimmed,
+        nonce: jumpSeqRef.current,
+      });
+      requestAnimationFrame(() => kb.focusRegion("inspector"));
+    },
+    [kb],
   );
   const openTerminal = useCallback(() => {
     setTerminalOpen(true);
@@ -1023,12 +1018,19 @@ function DesktopWorkspace({
       ) {
         setDiffOpen(true);
         setInspectorTab("files");
-        setFocusedFileTarget({
-          path: att.filePath,
-          startLine: att.startLine,
-          endLine: att.endLine,
-          nonce,
-        });
+        setFocusedFileTarget(
+          buildFocusedFileTarget(
+            {
+              rawPath: att.filePath,
+              ...(att.startLine !== undefined
+                ? { startLine: att.startLine }
+                : {}),
+              ...(att.endLine !== undefined ? { endLine: att.endLine } : {}),
+            },
+            activeWorkspaceCwd,
+            nonce,
+          ),
+        );
         return;
       }
       if (att.kind === "diff_snippet" && att.filePath) {
@@ -1056,7 +1058,7 @@ function DesktopWorkspace({
         }
       }
     },
-    [],
+    [activeWorkspaceCwd, selectPrimaryTab],
   );
   const addComposerAttachment = useCallback(
     (item: ComposerAttachment) => {
@@ -1439,6 +1441,7 @@ function DesktopWorkspace({
                 onOpenArtifacts={openSessionArtifacts}
                 onOpenFile={handleOpenReferencedFile}
                 onOpenFiles={openSessionFiles}
+                onBrowseDirectory={handleBrowseDirectory}
                 onOpenTerminal={openTerminal}
                 onOpenSettings={openSettings}
                 diffPanelOpen={diffOpen && inspectorTab === "diff"}
@@ -1467,6 +1470,8 @@ function DesktopWorkspace({
                 workspaceId={activeWorkspaceId}
                 sessionId={activeSession?.id}
                 cwd={activeWorkspaceCwd}
+                additionalDirectories={activeSession?.additionalDirectories}
+                isLocalHost={isActiveNodeLocal}
                 isDraftSession={Boolean(activeSession?.isDraft)}
                 borrowedSessionId={borrowedSessionId}
                 hostName={activeHostName}
@@ -1490,6 +1495,7 @@ function DesktopWorkspace({
                 fullWidth={inspectorFull}
                 onToggleFullWidth={() => setInspectorFull((v) => !v)}
                 onAddAttachment={addComposerAttachment}
+                onOpenFile={handleOpenReferencedFile}
                 onClose={() => {
                   setDiffOpen(false);
                   setInspectorFull(false);

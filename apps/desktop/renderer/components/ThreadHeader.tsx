@@ -82,6 +82,7 @@ interface ThreadHeaderProps {
   onExportMarkdown?: (id: string) => void;
   onOpenDiff?: () => void;
   onOpenArtifacts?: () => void;
+  onBrowseDirectory?: (dir: string) => void;
   onOpenSettings?: (tab?: SettingsTab) => void;
   onSwitchWorkspace?: (hostId: string, project: string) => void;
   onCreateSessionInWorktree?: (
@@ -127,6 +128,7 @@ export function ThreadHeader({
   onExportMarkdown,
   onOpenDiff,
   onOpenArtifacts,
+  onBrowseDirectory,
   onOpenSettings,
   onSwitchWorkspace,
   onCreateSessionInWorktree,
@@ -1269,6 +1271,7 @@ export function ThreadHeader({
                   onRequestRemoveWorktree={(wt) => setRemoveTargetWt(wt)}
                   onCopyPath={(p) => void handleCopyPath(p)}
                   onOpenDir={handleOpenDir}
+                  onBrowseDirectory={onBrowseDirectory}
                   onOpenSettings={
                     onOpenSettings
                       ? () => onOpenSettings("workspaces")
@@ -1518,22 +1521,46 @@ export function ThreadHeader({
                         附加参考目录（只读 · {attachedAdditionalDirs.length}）
                       </div>
                       <div className="thread-ws-extra-dirs-list">
-                        {attachedAdditionalDirs.map((dir) => (
-                          <div
-                            key={dir}
-                            className="thread-ws-extra-dir-row"
-                            title={dir}
-                          >
-                            <FolderPlus
-                              size={11}
-                              className="thread-ws-extra-dir-icon"
-                              aria-hidden="true"
-                            />
-                            <span className="thread-ws-extra-dir-path mono">
-                              {dir}
-                            </span>
-                          </div>
-                        ))}
+                        {attachedAdditionalDirs.map((dir) =>
+                          onBrowseDirectory ? (
+                            <button
+                              key={dir}
+                              type="button"
+                              className="thread-ws-extra-dir-row clickable"
+                              title={`在文件面板中浏览 ${dir}`}
+                              onClick={() => {
+                                setOpenPicker(null);
+                                onBrowseDirectory(dir);
+                              }}
+                              data-testid="plain-ws-popover-extra-dir-btn"
+                              data-dir-path={dir}
+                            >
+                              <FolderPlus
+                                size={11}
+                                className="thread-ws-extra-dir-icon"
+                                aria-hidden="true"
+                              />
+                              <span className="thread-ws-extra-dir-path mono">
+                                {dir}
+                              </span>
+                            </button>
+                          ) : (
+                            <div
+                              key={dir}
+                              className="thread-ws-extra-dir-row"
+                              title={dir}
+                            >
+                              <FolderPlus
+                                size={11}
+                                className="thread-ws-extra-dir-icon"
+                                aria-hidden="true"
+                              />
+                              <span className="thread-ws-extra-dir-path mono">
+                                {dir}
+                              </span>
+                            </div>
+                          ),
+                        )}
                       </div>
                     </div>
                   </>

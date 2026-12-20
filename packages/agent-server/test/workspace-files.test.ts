@@ -1,20 +1,27 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import {
+  HOST_FILES_PATH,
+  HOST_FILE_PATH,
   WORKSPACE_FILES_PATH,
   WORKSPACE_FILE_PATH,
   createWorkspaceFilesFetchHandler,
+  listHostFiles,
   listWorkspaceFiles,
+  readHostFile,
   readWorkspaceFile,
 } from "../src/workspace-files.ts";
 import { apply } from "../dist/index.js";
@@ -714,7 +721,377 @@ test("agent-server apply mounts workspace-files routes on connection.fetch.regis
     );
     assert.equal(ownerRes.status, 200);
     assert.equal((JSON.parse(ownerRes.body) as { text: string }).text, "hello metis\n");
+
+    // Verify /api/metis/host-file and /api/metis/host-files also mount on both paths with owner-only auth
+    const hostListRoute = registeredFetchRoutes.find((r) => r.path === HOST_FILES_PATH);
+    const hostReadRoute = registeredFetchRoutes.find((r) => r.path === HOST_FILE_PATH);
+    assert.ok(hostListRoute, "expected /api/metis/host-files to register");
+    assert.ok(hostReadRoute, "expected /api/metis/host-file to register");
+    assert.deepEqual(hostListRoute.methods, ["GET"]);
+    assert.deepEqual(hostReadRoute.methods, ["GET"]);
+
+    const hostReadFetchRes = await hostReadRoute.fetch(
+      new Request(`http://127.0.0.1${HOST_FILE_PATH}?path=${encodeURIComponent(join(dir, "readme.txt"))}`),
+    );
+    assert.equal(hostReadFetchRes.status, 200);
+    assert.equal(hostReadFetchRes.headers.get("cache-control"), "no-store");
+    const hostReadJson = (await hostReadFetchRes.json()) as { text: string; path: string };
+    assert.equal(hostReadJson.text, "hello metis\n");
+    assert.equal(hostReadJson.path, realpathSync(join(dir, "readme.txt")));
+
+    const webHostReadHandler = webRoutes.get(HOST_FILE_PATH);
+    const webHostListHandler = webRoutes.get(HOST_FILES_PATH);
+    assert.ok(webHostReadHandler, "expected webServer fallback route for host-file");
+    assert.ok(webHostListHandler, "expected webServer fallback route for host-files");
+
+    const invokeWebOn = async (
+      handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void,
+      url: string,
+    ): Promise<{ status: number; body: string }> => {
+      let status = 0;
+      let body = "";
+      const fakeRes = {
+        writeHead(code: number) {
+          status = code;
+        },
+        end(chunk?: string) {
+          body = chunk ?? "";
+        },
+      } as unknown as ServerResponse;
+      await handler({ url, method: "GET" } as unknown as IncomingMessage, fakeRes);
+      return { status, body };
+    };
+
+    admitMode = "reject401";
+    assert.equal(
+      (await invokeWebOn(webHostReadHandler, `${HOST_FILE_PATH}?path=${encodeURIComponent(join(dir, "readme.txt"))}`)).status,
+      401,
+    );
+    admitMode = "guest";
+    assert.equal(
+      (await invokeWebOn(webHostReadHandler, `${HOST_FILE_PATH}?path=${encodeURIComponent(join(dir, "readme.txt"))}`)).status,
+      403,
+    );
+    assert.equal(
+      (await invokeWebOn(webHostListHandler, `${HOST_FILES_PATH}?dir=${encodeURIComponent(dir)}`)).status,
+      403,
+    );
+    admitMode = "owner";
+    const ownerHostRead = await invokeWebOn(
+      webHostReadHandler,
+      `${HOST_FILE_PATH}?path=${encodeURIComponent(join(dir, "readme.txt"))}`,
+    );
+    assert.equal(ownerHostRead.status, 200);
+    assert.equal((JSON.parse(ownerHostRead.body) as { text: string }).text, "hello metis\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("readHostFile and GET /api/metis/host-file support absolute, tilde, cwd-relative, ranges, binary, truncation, and errors", async () => {
+  const root = makeTempDir("metis-host-file-");
+  const fakeHome = join(root, "home");
+  const workspace = join(root, "workspace");
+  const outside = join(root, "outside");
+  try {
+    mkdirSync(join(fakeHome, ".metis"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+
+    const cfgPath = join(fakeHome, ".metis", "config.json");
+    writeFileSync(cfgPath, '{"a":1}\n{"b":2}\n{"c":3}\n', "utf8");
+    const secretPath = join(outside, "notes.txt");
+    writeFileSync(secretPath, "alpha\nbeta\ngamma\ndelta\n", "utf8");
+    const binPath = join(outside, "blob.bin");
+    writeFileSync(binPath, Buffer.from([0x01, 0x02, 0x00, 0x03]));
+    const cjkPath = join(outside, "cjk.txt");
+    writeFileSync(cjkPath, "你好世界测试\n", "utf8");
+
+    const handler = createWorkspaceFilesFetchHandler({ homeDir: fakeHome });
+
+    // Tilde expansion via HTTP
+    const tildeRes = await handler(
+      new Request(`http://127.0.0.1${HOST_FILE_PATH}?path=${encodeURIComponent("~/.metis/config.json")}`),
+    );
+    assert.equal(tildeRes.status, 200);
+    assert.equal(tildeRes.headers.get("cache-control"), "no-store");
+    const tildeJson = (await tildeRes.json()) as {
+      path: string;
+      parentDir: string;
+      text: string;
+      binary: boolean;
+      totalLines: number;
+      mtimeMs: number;
+    };
+    const realCfg = realpathSync(cfgPath);
+    assert.equal(tildeJson.path, realCfg);
+    assert.equal(tildeJson.parentDir, dirname(realCfg));
+    assert.equal(tildeJson.text, '{"a":1}\n{"b":2}\n{"c":3}\n');
+    assert.equal(tildeJson.binary, false);
+    assert.equal(tildeJson.totalLines, 3);
+    assert.equal(typeof tildeJson.mtimeMs, "number");
+
+    // Relative path with cwd (../outside/notes.txt) + line range
+    const relRes = await handler(
+      new Request(
+        `http://127.0.0.1${HOST_FILE_PATH}?path=${encodeURIComponent("../outside/notes.txt")}&cwd=${encodeURIComponent(workspace)}&startLine=2&endLine=3`,
+      ),
+    );
+    assert.equal(relRes.status, 200);
+    const relJson = (await relRes.json()) as {
+      path: string;
+      text: string;
+      startLine: number;
+      endLine: number;
+      eof: boolean;
+    };
+    assert.equal(relJson.path, realpathSync(secretPath));
+    assert.equal(relJson.text, "beta\ngamma");
+    assert.equal(relJson.startLine, 2);
+    assert.equal(relJson.endLine, 3);
+    assert.equal(relJson.eof, false);
+
+    // Binary sniffing
+    const binRes = await readHostFile(binPath, { homeDir: fakeHome });
+    assert.equal(binRes.binary, true);
+    assert.equal(binRes.text, null);
+    assert.equal(binRes.size, 4);
+
+    // UTF-8 boundary truncation
+    const truncRes = await readHostFile(cjkPath, { maxBytes: 7, homeDir: fakeHome });
+    assert.equal(truncRes.truncated, true);
+    assert.equal(truncRes.text, "你好");
+    assert.ok(!truncRes.text?.includes("\uFFFD"));
+
+    // Structured error responses
+    const missing = await handler(new Request(`http://127.0.0.1${HOST_FILE_PATH}`));
+    assert.equal(missing.status, 400);
+    assert.equal(((await missing.json()) as { code: string }).code, "MISSING_PATH");
+
+    const relNoCwd = await handler(
+      new Request(`http://127.0.0.1${HOST_FILE_PATH}?path=${encodeURIComponent("../outside/notes.txt")}`),
+    );
+    assert.equal(relNoCwd.status, 400);
+    assert.equal(((await relNoCwd.json()) as { code: string }).code, "INVALID_PATH");
+
+    const notFound = await handler(
+      new Request(`http://127.0.0.1${HOST_FILE_PATH}?path=${encodeURIComponent(join(outside, "nope.txt"))}`),
+    );
+    assert.equal(notFound.status, 404);
+    assert.equal(((await notFound.json()) as { code: string }).code, "NOT_FOUND");
+
+    const dirAsFile = await handler(
+      new Request(`http://127.0.0.1${HOST_FILE_PATH}?path=${encodeURIComponent(outside)}`),
+    );
+    assert.equal(dirAsFile.status, 400);
+    assert.equal(((await dirAsFile.json()) as { code: string }).code, "NOT_A_FILE");
+
+    const badMethod = await handler(
+      new Request(`http://127.0.0.1${HOST_FILE_PATH}?path=${encodeURIComponent(secretPath)}`, {
+        method: "POST",
+      }),
+    );
+    assert.equal(badMethod.status, 405);
+    assert.equal(badMethod.headers.get("allow"), "GET");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("pre-stat regular-file safety rejects FIFOs and character devices before open() without blocking", async () => {
+  if (process.platform === "win32") return;
+
+  const dir = makeTempDir("metis-fifo-safety-");
+  try {
+    const fifoPath = join(dir, "blocking.fifo");
+    const mk = spawnSync("mkfifo", [fifoPath], { stdio: "ignore" });
+    if (mk.status === 0) {
+      // Opening a FIFO for reading without a writer would hang forever unless pre-stat rejects it.
+      await assert.rejects(
+        () => readWorkspaceFile(dir, "blocking.fifo"),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { code?: string }).code === "NOT_A_FILE",
+      );
+      await assert.rejects(
+        () => readHostFile(fifoPath),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { code?: string }).code === "NOT_A_FILE",
+      );
+    }
+
+    if (existsSync("/dev/zero")) {
+      await assert.rejects(
+        () => readHostFile("/dev/zero"),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { code?: string }).code === "NOT_A_FILE",
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("listHostFiles and GET /api/metis/host-files list arbitrary host dirs with tilde expansion, parentDir, and symlinks", async () => {
+  const root = makeTempDir("metis-host-files-");
+  const fakeHome = join(root, "home");
+  const extraDir = join(root, "extra");
+  try {
+    mkdirSync(join(fakeHome, "docs"), { recursive: true });
+    mkdirSync(join(fakeHome, ".git"), { recursive: true });
+    mkdirSync(extraDir, { recursive: true });
+    writeFileSync(join(fakeHome, "alpha.txt"), "hello\n", "utf8");
+    writeFileSync(join(fakeHome, ".env"), "SECRET=1\n", "utf8");
+    writeFileSync(join(extraDir, "linked.md"), "# Linked\n", "utf8");
+    const linked = trySymlink(
+      join(extraDir, "linked.md"),
+      join(fakeHome, "link.md"),
+      "file",
+    );
+
+    const handler = createWorkspaceFilesFetchHandler({ homeDir: fakeHome });
+
+    // Tilde listing
+    const res = await handler(
+      new Request(`http://127.0.0.1${HOST_FILES_PATH}?dir=${encodeURIComponent("~")}`),
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    const json = (await res.json()) as {
+      dir: string;
+      parentDir: string | null;
+      home: string;
+      truncated: boolean;
+      entries: Array<{
+        name: string;
+        path: string;
+        type: string;
+        symlink?: boolean;
+        resolvedPath?: string;
+      }>;
+    };
+    const realHome = realpathSync(fakeHome);
+    assert.equal(json.dir, realHome);
+    assert.equal(json.parentDir, dirname(realHome));
+    assert.equal(json.home, fakeHome);
+    assert.equal(json.truncated, false);
+    assert.ok(json.entries.some((e) => e.name === "docs" && e.type === "directory"));
+    assert.ok(json.entries.some((e) => e.name === ".env" && e.type === "file"));
+    assert.ok(!json.entries.some((e) => e.name === ".git"));
+    if (linked) {
+      const linkEntry = json.entries.find((e) => e.name === "link.md");
+      assert.ok(linkEntry);
+      assert.equal(linkEntry.symlink, true);
+      assert.equal(linkEntry.resolvedPath, realpathSync(join(extraDir, "linked.md")));
+    }
+
+    // Default omitted dir -> home
+    const defaultHome = await listHostFiles(undefined, { homeDir: fakeHome });
+    assert.equal(defaultHome.dir, realHome);
+
+    // Invalid relative dir -> 400
+    const relErr = await handler(
+      new Request(`http://127.0.0.1${HOST_FILES_PATH}?dir=relative/path`),
+    );
+    assert.equal(relErr.status, 400);
+    assert.equal(((await relErr.json()) as { code: string }).code, "INVALID_PATH");
+
+    // File passed as dir -> 400 NOT_A_DIRECTORY
+    const fileAsDir = await handler(
+      new Request(`http://127.0.0.1${HOST_FILES_PATH}?dir=${encodeURIComponent(join(fakeHome, "alpha.txt"))}`),
+    );
+    assert.equal(fileAsDir.status, 400);
+    assert.equal(((await fileAsDir.json()) as { code: string }).code, "NOT_A_DIRECTORY");
+
+    // Missing dir -> 404 NOT_FOUND
+    const missingDir = await handler(
+      new Request(`http://127.0.0.1${HOST_FILES_PATH}?dir=${encodeURIComponent(join(root, "does-not-exist"))}`),
+    );
+    assert.equal(missingDir.status, 404);
+    assert.equal(((await missingDir.json()) as { code: string }).code, "NOT_FOUND");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("workspace-files includeExternalSymlinks=1 opts into reporting external symlinks without weakening workspace-file confinement", async () => {
+  const root = makeTempDir("metis-ext-symlink-");
+  const workspace = join(root, "workspace");
+  const outside = join(root, "outside");
+  try {
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "ext.txt"), "external target\n", "utf8");
+    const createdFileLink = trySymlink(
+      join(outside, "ext.txt"),
+      join(workspace, "ext-link.txt"),
+      "file",
+    );
+    const createdDirLink = trySymlink(
+      outside,
+      join(workspace, "ext-dir"),
+      "dir",
+    );
+    if (!createdFileLink || !createdDirLink) return;
+
+    const handler = createWorkspaceFilesFetchHandler();
+
+    // Default listing hides external symlinks
+    const defaultRes = await handler(
+      new Request(`http://127.0.0.1${WORKSPACE_FILES_PATH}?cwd=${encodeURIComponent(workspace)}`),
+    );
+    const defaultJson = (await defaultRes.json()) as {
+      entries: Array<{ name: string }>;
+    };
+    assert.ok(!defaultJson.entries.some((e) => e.name === "ext-link.txt"));
+    assert.ok(!defaultJson.entries.some((e) => e.name === "ext-dir"));
+
+    // Opt-in includeExternalSymlinks=1 surfaces external symlinks with resolvedPath
+    const optInRes = await handler(
+      new Request(
+        `http://127.0.0.1${WORKSPACE_FILES_PATH}?cwd=${encodeURIComponent(workspace)}&includeExternalSymlinks=1`,
+      ),
+    );
+    assert.equal(optInRes.status, 200);
+    const optInJson = (await optInRes.json()) as {
+      entries: Array<{
+        name: string;
+        type: string;
+        externalSymlink?: boolean;
+        resolvedPath?: string;
+      }>;
+    };
+    const fileEntry = optInJson.entries.find((e) => e.name === "ext-link.txt");
+    const dirEntry = optInJson.entries.find((e) => e.name === "ext-dir");
+    assert.ok(fileEntry);
+    assert.equal(fileEntry.type, "file");
+    assert.equal(fileEntry.externalSymlink, true);
+    assert.equal(fileEntry.resolvedPath, realpathSync(join(outside, "ext.txt")));
+    assert.ok(dirEntry);
+    assert.equal(dirEntry.type, "directory");
+    assert.equal(dirEntry.externalSymlink, true);
+    assert.equal(dirEntry.resolvedPath, realpathSync(outside));
+
+    // Strict confinement on /api/metis/workspace-file remains enforced
+    const blockedWsRead = await handler(
+      new Request(
+        `http://127.0.0.1${WORKSPACE_FILE_PATH}?cwd=${encodeURIComponent(workspace)}&path=ext-link.txt`,
+      ),
+    );
+    assert.equal(blockedWsRead.status, 403);
+    assert.equal(((await blockedWsRead.json()) as { code: string }).code, "PATH_OUTSIDE_WORKSPACE");
+
+    // Reading the resolved target via /api/metis/host-file succeeds
+    const hostRead = await handler(
+      new Request(
+        `http://127.0.0.1${HOST_FILE_PATH}?path=${encodeURIComponent(fileEntry.resolvedPath!)}`,
+      ),
+    );
+    assert.equal(hostRead.status, 200);
+    assert.equal(((await hostRead.json()) as { text: string }).text, "external target\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

@@ -326,6 +326,7 @@ const KNOWN_DOTFILES = new Set([
   ".gitmodules",
   ".npmrc",
   ".nvmrc",
+  ".yarnrc",
   ".node-version",
   ".python-version",
   ".ruby-version",
@@ -342,6 +343,26 @@ const KNOWN_DOTFILES = new Set([
   ".env.development",
   ".env.production",
   ".env.test",
+  ".envrc",
+  ".bashrc",
+  ".bash_profile",
+  ".zshrc",
+  ".zprofile",
+  ".profile",
+  ".gitconfig",
+  ".vimrc",
+  ".tmux.conf",
+]);
+
+const KNOWN_EXTENSIONLESS_SYSTEM_FILES = new Set([
+  "hosts",
+  "config",
+  "authorized_keys",
+  "known_hosts",
+  "fstab",
+  "crontab",
+  "passwd",
+  "group",
 ]);
 
 const JS_BUILTIN_STEMS = new Set([
@@ -561,11 +582,16 @@ export function parseFileReferenceHref(
 function isValidInlineFileBasename(
   basename: string,
   hasDirSeparator: boolean,
+  isExplicitRootedPath = false,
 ): boolean {
   if (!basename || basename === "." || basename === "..") return false;
   const lower = basename.toLowerCase();
   if (KNOWN_EXTENSIONLESS_FILENAMES.has(lower)) return true;
   if (KNOWN_DOTFILES.has(lower)) return true;
+  if (isExplicitRootedPath && hasDirSeparator) {
+    if (KNOWN_EXTENSIONLESS_SYSTEM_FILES.has(lower)) return true;
+    if (/^\.[A-Za-z0-9][A-Za-z0-9._-]*$/.test(basename)) return true;
+  }
 
   const dotIdx = basename.lastIndexOf(".");
   if (dotIdx <= 0 || dotIdx === basename.length - 1) return false;
@@ -641,8 +667,12 @@ export function parseInlineCodeFileRef(
   const hasDirSeparator = normalized.includes("/");
   const lastSlash = normalized.lastIndexOf("/");
   const basename = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
+  const isExplicitRootedPath =
+    (normalized.startsWith("/") && !normalized.startsWith("//")) ||
+    normalized.startsWith("~/") ||
+    WINDOWS_DRIVE_RE.test(rawPath);
 
-  if (!isValidInlineFileBasename(basename, hasDirSeparator)) {
+  if (!isValidInlineFileBasename(basename, hasDirSeparator, isExplicitRootedPath)) {
     // Allow explicit `file://` URLs with a non-empty basename even without extension
     if (!/^file:/i.test(trimmed)) return null;
   }
@@ -658,7 +688,12 @@ export function parseInlineCodeFileRef(
 }
 
 function isAbsoluteFilePath(p: string): boolean {
-  return p.startsWith("/") || WINDOWS_DRIVE_RE.test(p);
+  return (
+    p.startsWith("/") ||
+    WINDOWS_DRIVE_RE.test(p) ||
+    /^\/\/[^/]+\/[^/]+/.test(p) ||
+    /^\\\\[^\\]+\\[^\\]+/.test(p)
+  );
 }
 
 function collapsePathSegments(rawPath: string): {
@@ -736,7 +771,7 @@ export function resolveFileRefForWorkspace(
 
   const trimmedCwd = workspaceCwd?.trim() ?? "";
 
-  if (/^~[/\\]/.test(working)) {
+  if (working === "~" || /^~[/\\]/.test(working)) {
     return { kind: "external", localPath: working };
   }
 
@@ -811,4 +846,115 @@ export function resolveUniqueWorkspaceFilePath(
     }
   }
   return match;
+}
+
+export interface ParsedUserPathInput extends ParsedFileReference {
+  readonly isExplicitDir: boolean;
+}
+
+/**
+ * Parse user-typed or pasted path input from the FilesView "打开路径" bar.
+ * Unlike `parseInlineCodeFileRef`, accepts paths with spaces, quoted paths,
+ * `~`, directories with trailing slashes, `file://` URLs, and `:line` / `#L10-L20`.
+ */
+export function parseUserPathInput(raw: string): ParsedUserPathInput | null {
+  if (typeof raw !== "string") return null;
+  let working = raw.trim();
+  if (!working || hasControlChars(working)) return null;
+
+  // Strip a single matching pair of outer quotes or backticks.
+  if (
+    working.length >= 2 &&
+    ((working.startsWith('"') && working.endsWith('"')) ||
+      (working.startsWith("'") && working.endsWith("'")) ||
+      (working.startsWith("`") && working.endsWith("`")))
+  ) {
+    working = working.slice(1, -1).trim();
+  }
+  if (!working || hasControlChars(working)) return null;
+
+  // Reject non-file URL schemes (http:, https:, javascript:, data:, etc.)
+  const schemeProbe = working.replace(/[\u0000-\u0020]+/g, "");
+  if (NON_FILE_SCHEME_RE.test(schemeProbe)) return null;
+  if (
+    GENERIC_PROTOCOL_SLASHES_RE.test(schemeProbe) &&
+    !/^file:\/\//i.test(schemeProbe)
+  ) {
+    return null;
+  }
+
+  if (working === "~" || working === "~/" || working === "~\\") {
+    return { rawPath: "~", isExplicitDir: true };
+  }
+
+  const { pathPart, startLine, endLine } = splitPathAndLineSuffix(
+    working,
+    false,
+  );
+  if (!pathPart) return null;
+
+  let rawPath: string;
+  let finalStart = startLine;
+  let finalEnd = endLine;
+
+  if (/^file:/i.test(pathPart)) {
+    const decoded = decodeFileUrlToPath(pathPart);
+    if (!decoded) return null;
+    const nested = splitPathAndLineSuffix(decoded, false);
+    rawPath = nested.pathPart;
+    if (finalStart === undefined && nested.startLine !== undefined) {
+      finalStart = nested.startLine;
+      finalEnd = nested.endLine;
+    }
+  } else {
+    const colonIdx = pathPart.indexOf(":");
+    if (colonIdx >= 0 && !WINDOWS_DRIVE_RE.test(pathPart)) {
+      return null;
+    }
+    rawPath = pathPart;
+  }
+
+  if (!rawPath || hasControlChars(rawPath)) return null;
+  const isRoot =
+    rawPath === "/" ||
+    /^[A-Za-z]:[/\\]$/.test(rawPath) ||
+    rawPath === "~";
+  const isExplicitDir =
+    isRoot || rawPath.endsWith("/") || rawPath.endsWith("\\");
+
+  return {
+    rawPath,
+    ...(finalStart !== undefined ? { startLine: finalStart } : {}),
+    ...(finalEnd !== undefined ? { endLine: finalEnd } : {}),
+    isExplicitDir,
+  };
+}
+
+/**
+ * If `targetPath` is equal to or inside one of `additionalDirectories`, return
+ * the longest matching directory entry (or `null` if none match).
+ */
+export function findContainingAdditionalDirectory(
+  targetPath: string,
+  additionalDirectories?: readonly string[] | null,
+): string | null {
+  if (!targetPath || !additionalDirectories || additionalDirectories.length === 0) {
+    return null;
+  }
+  const targetKey = workspacePathKey(targetPath);
+  if (!targetKey) return null;
+  let bestMatch: string | null = null;
+  let bestLen = -1;
+  for (const dir of additionalDirectories) {
+    const dirKey = workspacePathKey(dir);
+    if (!dirKey) continue;
+    const prefix = dirKey.endsWith("/") ? dirKey : `${dirKey}/`;
+    if (targetKey === dirKey || targetKey.startsWith(prefix)) {
+      if (dirKey.length > bestLen) {
+        bestLen = dirKey.length;
+        bestMatch = dir;
+      }
+    }
+  }
+  return bestMatch;
 }

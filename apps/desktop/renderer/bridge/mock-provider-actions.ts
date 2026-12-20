@@ -21,6 +21,7 @@ export type MockProviderActions = Pick<
   | 'discoverProviderModels'
   | 'browseRemoteDirectory'
   | 'pickDirectory'
+  | 'pickFile'
   | 'getMcpCatalog'
   | 'setEngineMcpDefaults'
   | 'getEngineAuthStatus'
@@ -121,6 +122,9 @@ export function createMockProviderActions(
     },
     async pickDirectory(_nodeId, opts) {
       return { ok: true, path: opts?.defaultPath ?? null }
+    },
+    async pickFile(_nodeId, _opts) {
+      return { ok: true, path: '/home/dev/notes/todo.md' }
     },
     async getMcpCatalog(nodeId) {
       const existing: HostMcpCatalogResponse = state.mcpCatalogByNode?.[nodeId] ?? {

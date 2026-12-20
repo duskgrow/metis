@@ -22,6 +22,7 @@ import type {
   MetisSessionArtifactContent,
 } from "@metis/protocol/runtime";
 import { useMetisBridge } from "../bridge/context";
+import type { ParsedFileReference } from "../bridge/path-utils";
 import { writeClipboardText } from "../bridge/snapshot-utils";
 import type { ComposerAttachment } from "../bridge/types";
 import {
@@ -50,6 +51,7 @@ export interface ArtifactsPaneProps {
   hostOffline?: boolean;
   focusedArtifactTarget?: FocusedArtifactTarget | null;
   onAddAttachment?: (item: ComposerAttachment) => void;
+  onOpenFile?: (target: ParsedFileReference) => void;
   onReturnFocusToCanvas?: () => void;
   /** Optional initial content for deterministic tests / pre-hydrated previews. */
   initialContent?: MetisSessionArtifactContent | null;
@@ -94,6 +96,7 @@ export function ArtifactsPane({
   hostOffline = false,
   focusedArtifactTarget,
   onAddAttachment,
+  onOpenFile,
   onReturnFocusToCanvas,
   initialContent,
   initialError,
@@ -606,7 +609,10 @@ export function ArtifactsPane({
           className="artifacts-markdown-view"
           data-testid="artifacts-markdown-view"
         >
-          <MarkdownBody content={effectiveContent.content} />
+          <MarkdownBody
+            content={effectiveContent.content}
+            onOpenFile={onOpenFile}
+          />
         </div>
       );
     }

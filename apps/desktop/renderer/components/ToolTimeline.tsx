@@ -8,10 +8,17 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FileText,
   Loader2,
   Wrench,
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
+import {
+  parseInlineCodeFileRef,
+  parseUserPathInput,
+  pathBaseName,
+  type ParsedFileReference,
+} from "../bridge/path-utils";
 import { writeClipboardText } from "../bridge/snapshot-utils";
 import type {
   ReadingDensity,
@@ -24,6 +31,7 @@ interface ToolTimelineProps {
   density: ReadingDensity;
   inlineExpanded?: boolean;
   onSelectSession?: (sessionId: string) => void;
+  onOpenFile?: (target: ParsedFileReference) => void;
 }
 
 export interface MatchedSubagentTarget {
@@ -356,11 +364,293 @@ function ToolStatusIcon({ status }: { status: ToolCallItem["status"] }) {
   );
 }
 
-function ToolIoBlock({ label, text }: { label: string; text: string }) {
+const TOOL_FILE_PATH_KEYS: readonly string[] = [
+  "file_path",
+  "filePath",
+  "Path",
+  "path",
+  "TargetFile",
+  "target_file",
+  "targetFile",
+  "AbsolutePath",
+  "absolutePath",
+  "file",
+  "filename",
+  "fileName",
+  "sourcePath",
+  "destPath",
+  "old_path",
+  "new_path",
+  "oldPath",
+  "newPath",
+];
+
+const TOOL_START_LINE_KEYS: readonly string[] = [
+  "StartLine",
+  "startLine",
+  "start_line",
+  "line",
+  "offset",
+];
+
+const TOOL_END_LINE_KEYS: readonly string[] = [
+  "EndLine",
+  "endLine",
+  "end_line",
+];
+
+const JSON_PATH_FIELD_RE =
+  /"(file_path|filePath|Path|path|TargetFile|target_file|targetFile|AbsolutePath|absolutePath|file|filename|fileName|sourcePath|destPath|old_path|new_path|oldPath|newPath)"\s*:\s*"([^"\r\n\\]*(?:\\.[^"\r\n\\]*)*)"/g;
+
+const IO_MAX_SCAN_CHARS = 32_768;
+const IO_MAX_LINK_MATCHES = 64;
+
+function readPositiveIntField(
+  rec: Record<string, unknown>,
+  keys: readonly string[],
+): number | undefined {
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === "number" && Number.isInteger(val) && val >= 1) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function parseStructuredPathValue(raw: string): ParsedFileReference | null {
+  const inline = parseInlineCodeFileRef(raw);
+  if (inline) return inline;
+  const trimmed = raw.trim();
+  if (!trimmed || !/\s/.test(trimmed)) return null;
+  // Allow quoted/structured absolute or ~/ paths containing spaces (e.g. "/Users/a/My Project/foo.ts")
+  if (
+    !trimmed.startsWith("/") &&
+    !/^~[/\\]/.test(trimmed) &&
+    !/^[A-Za-z]:[/\\]/.test(trimmed) &&
+    !/^file:\/\//i.test(trimmed)
+  ) {
+    return null;
+  }
+  const parsed = parseUserPathInput(trimmed);
+  if (!parsed || parsed.isExplicitDir) return null;
+  const base = pathBaseName(parsed.rawPath);
+  if (!base || base === "/" || !/[A-Za-z0-9]/.test(base)) return null;
+  return {
+    rawPath: parsed.rawPath,
+    ...(parsed.startLine !== undefined ? { startLine: parsed.startLine } : {}),
+    ...(parsed.endLine !== undefined ? { endLine: parsed.endLine } : {}),
+  };
+}
+
+function cleanCandidateToken(rawToken: string): string {
+  let token = rawToken.trim();
+  while (
+    token.length > 0 &&
+    (token.startsWith("(") ||
+      token.startsWith("[") ||
+      token.startsWith("{") ||
+      token.startsWith('"') ||
+      token.startsWith("'") ||
+      token.startsWith("`"))
+  ) {
+    token = token.slice(1);
+  }
+  while (
+    token.length > 0 &&
+    (token.endsWith(")") ||
+      token.endsWith("]") ||
+      token.endsWith("}") ||
+      token.endsWith('"') ||
+      token.endsWith("'") ||
+      token.endsWith("`") ||
+      token.endsWith(",") ||
+      token.endsWith(";") ||
+      token.endsWith(":") ||
+      token.endsWith("."))
+  ) {
+    token = token.slice(0, -1);
+  }
+  return token;
+}
+
+export function extractFirstFileRefFromText(
+  text?: string | null,
+): ParsedFileReference | null {
+  if (!text) return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const whole = parseInlineCodeFileRef(trimmed);
+  if (whole) return whole;
+  for (const rawPart of trimmed.split(/\s+/)) {
+    if (!rawPart || rawPart.includes("=")) continue;
+    const cleaned = cleanCandidateToken(rawPart);
+    if (!cleaned) continue;
+    const ref = parseInlineCodeFileRef(cleaned);
+    if (ref) return ref;
+  }
+  return null;
+}
+
+export function extractPrimaryToolFileRef(
+  tool: Pick<ToolCallItem, "summary" | "inputPreview">,
+): ParsedFileReference | null {
+  const inputRec = tryParseJsonRecord(tool.inputPreview);
+  if (inputRec) {
+    for (const key of TOOL_FILE_PATH_KEYS) {
+      const val = inputRec[key];
+      if (typeof val !== "string" || !val.trim()) continue;
+      const parsed = parseStructuredPathValue(val);
+      if (!parsed) continue;
+      if (parsed.startLine !== undefined) return parsed;
+      const startLine = readPositiveIntField(inputRec, TOOL_START_LINE_KEYS);
+      const rawEnd = readPositiveIntField(inputRec, TOOL_END_LINE_KEYS);
+      const endLine =
+        startLine !== undefined && rawEnd !== undefined && rawEnd > startLine
+          ? rawEnd
+          : undefined;
+      return {
+        rawPath: parsed.rawPath,
+        ...(startLine !== undefined ? { startLine } : {}),
+        ...(endLine !== undefined ? { endLine } : {}),
+      };
+    }
+  }
+  return extractFirstFileRefFromText(tool.summary);
+}
+
+export interface ToolIoTextSegment {
+  readonly text: string;
+  readonly ref?: ParsedFileReference;
+}
+
+function unescapeJsonString(raw: string): string {
+  if (!raw.includes("\\")) return raw;
+  try {
+    return JSON.parse(`"${raw}"`) as string;
+  } catch {
+    return raw.replace(/\\\\/g, "\\");
+  }
+}
+
+export function tokenizeToolIoFileRefs(text: string): ToolIoTextSegment[] {
+  if (!text || text.length > IO_MAX_SCAN_CHARS) {
+    return [{ text }];
+  }
+
+  interface MatchSpan {
+    readonly start: number;
+    readonly end: number;
+    readonly ref: ParsedFileReference;
+  }
+  const spans: MatchSpan[] = [];
+
+  // 1. Structured JSON string fields with known file-path keys
+  JSON_PATH_FIELD_RE.lastIndex = 0;
+  let jsonMatch: RegExpExecArray | null;
+  while (
+    spans.length < IO_MAX_LINK_MATCHES &&
+    (jsonMatch = JSON_PATH_FIELD_RE.exec(text)) !== null
+  ) {
+    const fullMatch = jsonMatch[0];
+    const rawValue = jsonMatch[2];
+    if (!rawValue) continue;
+    const decoded = unescapeJsonString(rawValue);
+    const parsed = parseStructuredPathValue(decoded);
+    if (!parsed) continue;
+    const valueOffsetInMatch = fullMatch.lastIndexOf(rawValue);
+    if (valueOffsetInMatch < 0) continue;
+    const start = jsonMatch.index + valueOffsetInMatch;
+    const end = start + rawValue.length;
+    spans.push({ start, end, ref: parsed });
+  }
+
+  // 2. Conservative path-with-separator tokens (e.g. compiler/grep lines, absolute & ~/ paths)
+  const overlapsExisting = (start: number, end: number): boolean =>
+    spans.some((s) => start < s.end && end > s.start);
+
+  const tokenRe = /[^\s"'`<>|&;()[\]{},]+/g;
+  let tokMatch: RegExpExecArray | null;
+  while (
+    spans.length < IO_MAX_LINK_MATCHES &&
+    (tokMatch = tokenRe.exec(text)) !== null
+  ) {
+    const rawTok = tokMatch[0];
+    if (
+      !rawTok ||
+      rawTok.includes("=") ||
+      (!rawTok.includes("/") &&
+        !rawTok.includes("\\") &&
+        !/^file:/i.test(rawTok))
+    ) {
+      continue;
+    }
+    const cleaned = cleanCandidateToken(rawTok);
+    if (!cleaned) continue;
+    const parsed = parseInlineCodeFileRef(cleaned);
+    if (!parsed) continue;
+    const relIdx = rawTok.indexOf(cleaned);
+    if (relIdx < 0) continue;
+    const start = tokMatch.index + relIdx;
+    const end = start + cleaned.length;
+    if (overlapsExisting(start, end)) continue;
+    spans.push({ start, end, ref: parsed });
+  }
+
+  if (spans.length === 0) return [{ text }];
+
+  spans.sort((a, b) => a.start - b.start);
+  const out: ToolIoTextSegment[] = [];
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start < cursor) continue;
+    if (span.start > cursor) {
+      out.push({ text: text.slice(cursor, span.start) });
+    }
+    out.push({ text: text.slice(span.start, span.end), ref: span.ref });
+    cursor = span.end;
+  }
+  if (cursor < text.length) {
+    out.push({ text: text.slice(cursor) });
+  }
+  return out;
+}
+
+function formatToolFileRefLabel(ref: ParsedFileReference): string {
+  const base = pathBaseName(ref.rawPath) || ref.rawPath;
+  if (ref.startLine === undefined) return base;
+  return ref.endLine !== undefined && ref.endLine !== ref.startLine
+    ? `${base}:${ref.startLine}-${ref.endLine}`
+    : `${base}:${ref.startLine}`;
+}
+
+function formatToolFileRefTitle(ref: ParsedFileReference): string {
+  const lineSuffix =
+    ref.startLine !== undefined
+      ? ref.endLine !== undefined && ref.endLine !== ref.startLine
+        ? `:${ref.startLine}-${ref.endLine}`
+        : `:${ref.startLine}`
+      : "";
+  return `打开文件 ${ref.rawPath}${lineSuffix}`;
+}
+
+function ToolIoBlock({
+  label,
+  text,
+  onOpenFile,
+}: {
+  label: string;
+  text: string;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
   const [copied, setCopied] = useState(false);
   const [expandedAll, setExpandedAll] = useState(false);
   const copyTimerRef = useRef<number | undefined>(undefined);
   const long = isLongToolText(text);
+  const segments = useMemo(
+    () => (onOpenFile ? tokenizeToolIoFileRefs(text) : null),
+    [text, onOpenFile],
+  );
 
   useEffect(
     () => () => {
@@ -408,7 +698,24 @@ function ToolIoBlock({ label, text }: { label: string; text: string }) {
         </span>
       </div>
       <pre className={`tool-io-pre ${expandedAll ? "expanded" : ""}`.trim()}>
-        {text}
+        {segments && onOpenFile
+          ? segments.map((seg, i) =>
+              seg.ref ? (
+                <button
+                  key={i}
+                  type="button"
+                  className="tool-io-file-link mono"
+                  title={formatToolFileRefTitle(seg.ref)}
+                  data-file-ref={seg.ref.rawPath}
+                  onClick={() => onOpenFile(seg.ref!)}
+                >
+                  {seg.text}
+                </button>
+              ) : (
+                seg.text
+              ),
+            )
+          : text}
       </pre>
     </div>
   );
@@ -419,6 +726,7 @@ export function ToolTimeline({
   density,
   inlineExpanded = false,
   onSelectSession,
+  onOpenFile,
 }: ToolTimelineProps) {
   const { bridge, snapshot } = useMetisBridge();
   const [compactOpen, setCompactOpen] = useState(false);
@@ -518,6 +826,9 @@ export function ToolTimeline({
               snapshot.sessions,
             )
           : null;
+        const primaryFileRef = onOpenFile
+          ? extractPrimaryToolFileRef(tool)
+          : null;
         return (
           <div
             key={tool.id}
@@ -563,6 +874,20 @@ export function ToolTimeline({
                     ))}
                 </span>
               </button>
+              {primaryFileRef && onOpenFile && (
+                <button
+                  type="button"
+                  className="tool-file-link-btn mono"
+                  onClick={() => onOpenFile(primaryFileRef)}
+                  title={formatToolFileRefTitle(primaryFileRef)}
+                  aria-label={formatToolFileRefTitle(primaryFileRef)}
+                  data-testid="tool-file-link"
+                  data-file-ref={primaryFileRef.rawPath}
+                >
+                  <FileText size={11} aria-hidden="true" />
+                  <span>{formatToolFileRefLabel(primaryFileRef)}</span>
+                </button>
+              )}
               {matchedSubagent && (
                 <button
                   type="button"
@@ -585,10 +910,18 @@ export function ToolTimeline({
             {hasDetail && isExpanded && (
               <div className="tool-row-detail mono">
                 {tool.inputPreview && (
-                  <ToolIoBlock label="Input" text={tool.inputPreview} />
+                  <ToolIoBlock
+                    label="Input"
+                    text={tool.inputPreview}
+                    onOpenFile={onOpenFile}
+                  />
                 )}
                 {tool.outputPreview && (
-                  <ToolIoBlock label="Output" text={tool.outputPreview} />
+                  <ToolIoBlock
+                    label="Output"
+                    text={tool.outputPreview}
+                    onOpenFile={onOpenFile}
+                  />
                 )}
               </div>
             )}

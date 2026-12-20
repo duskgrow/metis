@@ -209,6 +209,7 @@ export interface ConversationPaneProps {
   onOpenDiff?: () => void;
   onOpenArtifacts?: () => void;
   onOpenFiles?: () => void;
+  onBrowseDirectory?: (dir: string) => void;
   onOpenTerminal?: () => void;
   onOpenSettings?: (tab?: SettingsTab) => void;
   diffPanelOpen?: boolean;
@@ -851,6 +852,7 @@ export function ConversationPane({
   onOpenDiff,
   onOpenArtifacts,
   onOpenFiles,
+  onBrowseDirectory,
   onOpenTerminal,
   onOpenSettings,
   diffPanelOpen = false,
@@ -2187,6 +2189,7 @@ export function ConversationPane({
         onExportMarkdown={handleExportMarkdown}
         onOpenDiff={onOpenDiff}
         onOpenArtifacts={onOpenArtifacts}
+        onBrowseDirectory={onBrowseDirectory}
         onOpenSettings={onOpenSettings}
         onSwitchWorkspace={(hostId, project) => onCreateSession(hostId, project)}
         onCreateSessionInWorktree={(hostId, project, cfg) =>
