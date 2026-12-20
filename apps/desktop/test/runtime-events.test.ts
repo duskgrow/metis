@@ -1,26 +1,65 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ts from "typescript";
 import type { HostSessionEventsResponse } from "@metis/protocol/runtime";
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (
+      specifier.endsWith(".css") &&
+      context.parentURL?.includes("/renderer/")
+    ) {
+      return {
+        url: "data:text/javascript,export default {};",
+        shortCircuit: true,
+      };
+    }
+    if (
       specifier.startsWith(".") &&
       !/\.[cm]?[jt]sx?$/.test(specifier) &&
-      context.parentURL?.includes("/renderer/bridge/")
+      context.parentURL?.includes("/renderer/")
     ) {
-      const candidate = `${specifier}.ts`;
-      try {
-        return {
-          url: new URL(candidate, context.parentURL).href,
-          shortCircuit: true,
-        };
-      } catch {
-        // Fall through to default resolution.
+      for (const ext of [".ts", ".tsx"]) {
+        try {
+          const candidate = new URL(`${specifier}${ext}`, context.parentURL);
+          if (existsSync(fileURLToPath(candidate))) {
+            return {
+              url: pathToFileURL(fileURLToPath(candidate)).href,
+              shortCircuit: true,
+            };
+          }
+        } catch {
+          // Fall through to next extension.
+        }
       }
     }
     return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url.startsWith("file:") && url.endsWith(".tsx")) {
+      const filePath = fileURLToPath(url);
+      const source = readFileSync(filePath, "utf8");
+      const compiled = ts.transpileModule(source, {
+        fileName: filePath,
+        compilerOptions: {
+          module: ts.ModuleKind.ESNext,
+          target: ts.ScriptTarget.ES2022,
+          jsx: ts.JsxEmit.ReactJSX,
+          esModuleInterop: true,
+        },
+      });
+      return {
+        format: "module",
+        source: compiled.outputText,
+        shortCircuit: true,
+      };
+    }
+    return nextLoad(url, context);
   },
 });
 
@@ -29,6 +68,12 @@ const { buildInitialLiveSnapshot } = await import(
 );
 const { applyMetisSessionEventsToDesktopState } = await import(
   "../renderer/bridge/runtime-events.ts"
+);
+const { extractCommittedMessagesForCache } = await import(
+  "../renderer/bridge/session-history-cache.ts"
+);
+const { AssistantBlocks } = await import(
+  "../renderer/components/AssistantBlocks.tsx"
 );
 
 function makeHost(id = "local", name = "本机") {
@@ -2056,4 +2101,718 @@ test("M7 artifact_update updates session.artifacts, sets hasUnreadArtifacts, att
   assert.equal(rSync.changed, true);
   assert.equal(syncState.sessions[0]?.artifactCount, 1);
   assert.equal(syncState.sessions[0]?.artifacts?.[0]?.id, "art-plan");
+});
+
+test("Issue 5: multi-step trace-only ACP turn with rotating messageIds merges into 1 MessageItem, 1 CompactTraceGroup, single elapsedMs, and defers cache commit until turn_complete", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [
+    makeSession("acp-merge-trace", {
+      provider: "acp:agy",
+      status: "running",
+    }),
+  ];
+
+  const t0 = 1_700_000_500_000;
+  const midTurnBatch: HostSessionEventsResponse = {
+    sessionId: "acp-merge-trace",
+    protocol: "acp",
+    lastSeq: 10,
+    hasMore: false,
+    state: "running",
+    events: [
+      {
+        seq: 1,
+        sessionId: "acp-merge-trace",
+        protocol: "acp",
+        timestampMs: t0,
+        kind: "user_message",
+        id: "msg-u-1",
+        text: "Audit all build scripts",
+      },
+      {
+        seq: 2,
+        sessionId: "acp-merge-trace",
+        protocol: "acp",
+        timestampMs: t0 + 500,
+        kind: "thinking_delta",
+        messageId: "agy-step-1",
+        text: "Inspect root package.json",
+      },
+      {
+        seq: 3,
+        sessionId: "acp-merge-trace",
+        protocol: "acp",
+        timestampMs: t0 + 700,
+        kind: "tool_call",
+        callId: "tc-1",
+        name: "read_file",
+        summary: "package.json",
+        status: "running",
+      },
+      {
+        seq: 4,
+        sessionId: "acp-merge-trace",
+        protocol: "acp",
+        timestampMs: t0 + 1_100,
+        kind: "tool_call",
+        callId: "tc-1",
+        name: "read_file",
+        status: "done",
+        durationMs: 400,
+      },
+      {
+        seq: 5,
+        sessionId: "acp-merge-trace",
+        protocol: "acp",
+        timestampMs: t0 + 1_500,
+        kind: "thinking_delta",
+        messageId: "agy-step-2",
+        text: "Check workspace configs",
+      },
+      {
+        seq: 6,
+        sessionId: "acp-merge-trace",
+        protocol: "acp",
+        timestampMs: t0 + 1_700,
+        kind: "tool_call",
+        callId: "tc-2",
+        name: "read_file",
+        summary: "pnpm-workspace.yaml",
+        status: "running",
+      },
+      {
+        seq: 7,
+        sessionId: "acp-merge-trace",
+        protocol: "acp",
+        timestampMs: t0 + 2_000,
+        kind: "tool_call",
+        callId: "tc-2",
+        name: "read_file",
+        status: "done",
+        durationMs: 300,
+      },
+      {
+        seq: 8,
+        sessionId: "acp-merge-trace",
+        protocol: "acp",
+        timestampMs: t0 + 2_400,
+        kind: "thinking_delta",
+        messageId: "agy-step-3",
+        text: "Verify tsconfig base",
+      },
+      {
+        seq: 9,
+        sessionId: "acp-merge-trace",
+        protocol: "acp",
+        timestampMs: t0 + 2_600,
+        kind: "tool_call",
+        callId: "tc-3",
+        name: "read_file",
+        summary: "tsconfig.base.json",
+        status: "running",
+      },
+      {
+        seq: 10,
+        sessionId: "acp-merge-trace",
+        protocol: "acp",
+        timestampMs: t0 + 2_900,
+        kind: "tool_call",
+        callId: "tc-3",
+        name: "read_file",
+        status: "done",
+        durationMs: 300,
+      },
+    ],
+  };
+
+  applyMetisSessionEventsToDesktopState(state, "local", midTurnBatch);
+  const midMsgs = state.messagesBySession["acp-merge-trace"] ?? [];
+  assert.equal(midMsgs.length, 2);
+  const midAssistant = midMsgs[1]!;
+  assert.equal(midAssistant.id, "agy-step-1");
+  assert.equal(midAssistant.renderKey, "agy-step-1");
+  assert.deepEqual(midAssistant.mergedIds, [
+    "agy-step-1",
+    "agy-step-2",
+    "agy-step-3",
+  ]);
+  assert.equal(midAssistant.streaming, true);
+  assert.equal(midAssistant.startedAt, t0);
+  assert.equal(midAssistant.elapsedMs, undefined);
+
+  // Mid-turn cache extraction must NOT prematurely commit the open half-turn
+  const midCommitted = extractCommittedMessagesForCache(midMsgs);
+  assert.equal(midCommitted.length, 1);
+  assert.equal(midCommitted[0]?.id, "msg-u-1");
+
+  // Finish turn with turn_complete
+  const finishBatch: HostSessionEventsResponse = {
+    sessionId: "acp-merge-trace",
+    protocol: "acp",
+    lastSeq: 11,
+    hasMore: false,
+    state: "idle",
+    events: [
+      {
+        seq: 11,
+        sessionId: "acp-merge-trace",
+        protocol: "acp",
+        timestampMs: t0 + 4_500,
+        kind: "turn_complete",
+        stopReason: "end_turn",
+      },
+    ],
+  };
+  applyMetisSessionEventsToDesktopState(state, "local", finishBatch);
+
+  const finalMsgs = state.messagesBySession["acp-merge-trace"] ?? [];
+  assert.equal(finalMsgs.length, 2);
+  const assistant = finalMsgs[1]!;
+  assert.equal(assistant.streaming, false);
+  assert.equal(assistant.elapsedMs, 4_500);
+  assert.equal(assistant.blocks?.length, 6);
+  assert.deepEqual(
+    assistant.blocks?.map((b) => b.kind),
+    ["reasoning", "tools", "reasoning", "tools", "reasoning", "tools"],
+  );
+  assert.equal(assistant.toolCalls?.length, 3);
+
+  // Now cache extraction commits the full settled turn
+  const finalCommitted = extractCommittedMessagesForCache(finalMsgs);
+  assert.equal(finalCommitted.length, 2);
+  assert.equal(finalCommitted[1]?.id, "agy-step-1");
+
+  // Compact density folds all 6 contiguous trace blocks into exactly ONE CompactTraceGroup
+  const compactHtml = renderToStaticMarkup(
+    React.createElement(AssistantBlocks, {
+      msg: assistant,
+      density: "compact",
+    }),
+  );
+  const groupMatches = compactHtml.match(/data-testid="compact-trace-group"/g);
+  assert.equal(groupMatches?.length, 1);
+  assert.ok(compactHtml.includes("思考"));
+  assert.ok(compactHtml.includes("3 次调用"));
+});
+
+test("Issue 5: whitespace-only assistant_delta does not spawn rows or break trace runs, while distinct messageIds get clean paragraph separation and same messageId concatenates raw", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [
+    makeSession("acp-merge-prose", {
+      provider: "acp:claude-code",
+      status: "running",
+    }),
+  ];
+
+  const t0 = 1_700_000_600_000;
+  const events: HostSessionEventsResponse["events"] = [
+    {
+      seq: 1,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0,
+      kind: "user_message",
+      id: "msg-u-prose",
+      text: "Fix and verify tests",
+    },
+    // Leading whitespace-only delta before any assistant message must NOT spawn a row
+    {
+      seq: 2,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 100,
+      kind: "assistant_delta",
+      messageId: "m-lead-ws",
+      text: "\n\n",
+    },
+    {
+      seq: 3,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 200,
+      kind: "thinking_delta",
+      messageId: "m-1",
+      text: "Inspect failing test",
+    },
+    {
+      seq: 4,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 300,
+      kind: "tool_call",
+      callId: "tc-1",
+      name: "read_file",
+      status: "done",
+      durationMs: 120,
+    },
+    // Isolated whitespace delta with a new messageId between tool waves must NOT break trace group
+    {
+      seq: 5,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 400,
+      kind: "assistant_delta",
+      messageId: "m-ws-between-tools",
+      text: "\n",
+    },
+    {
+      seq: 6,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 500,
+      kind: "thinking_delta",
+      messageId: "m-2",
+      text: "Check implementation file",
+    },
+    {
+      seq: 7,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 600,
+      kind: "tool_call",
+      callId: "tc-2",
+      name: "read_file",
+      status: "done",
+      durationMs: 80,
+    },
+    // Streaming prose chunks with SAME messageId concatenate verbatim (including mid-stream spaces/newlines)
+    {
+      seq: 8,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 700,
+      kind: "assistant_delta",
+      messageId: "m-3",
+      text: "Found",
+    },
+    {
+      seq: 9,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 750,
+      kind: "assistant_delta",
+      messageId: "m-3",
+      text: " ",
+    },
+    {
+      seq: 10,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 800,
+      kind: "assistant_delta",
+      messageId: "m-3",
+      text: "root cause.",
+    },
+    // Isolated whitespace delta with a DIFFERENT messageId must NOT disrupt paragraph break
+    {
+      seq: 11,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 850,
+      kind: "assistant_delta",
+      messageId: "m-ws-mid-prose",
+      text: "\n",
+    },
+    // Distinct messageId appends onto tail text block with clean \n\n paragraph break
+    {
+      seq: 12,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 900,
+      kind: "assistant_delta",
+      messageId: "m-4",
+      text: "Applying patch.\n",
+    },
+    // Distinct messageId when prev already ends with \n (or next starts with \n\n) must NOT triple-newline
+    {
+      seq: 13,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 950,
+      kind: "assistant_delta",
+      messageId: "m-5",
+      text: "Running verification.",
+    },
+    {
+      seq: 14,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 980,
+      kind: "assistant_delta",
+      messageId: "m-6",
+      text: "\n\nAlmost done.",
+    },
+    // Second tool wave + final prose stays in the SAME MessageItem
+    {
+      seq: 15,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 1_100,
+      kind: "tool_call",
+      callId: "tc-3",
+      name: "bash",
+      status: "done",
+      durationMs: 300,
+    },
+    {
+      seq: 16,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 1_300,
+      kind: "assistant_delta",
+      messageId: "m-7",
+      text: "All tests pass.",
+    },
+    {
+      seq: 17,
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      timestampMs: t0 + 1_500,
+      kind: "turn_complete",
+      stopReason: "end_turn",
+    },
+  ];
+
+  applyMetisSessionEventsToDesktopState(state, "local", {
+    sessionId: "acp-merge-prose",
+    protocol: "acp",
+    lastSeq: 17,
+    hasMore: false,
+    state: "idle",
+    events,
+  });
+
+  const msgs = state.messagesBySession["acp-merge-prose"] ?? [];
+  assert.equal(msgs.length, 2);
+  const assistant = msgs[1]!;
+  assert.equal(assistant.id, "m-1");
+  assert.equal(assistant.renderKey, "m-1");
+  assert.equal(assistant.streaming, false);
+  assert.equal(assistant.elapsedMs, 1_500);
+  assert.deepEqual(assistant.mergedIds, [
+    "m-1",
+    "m-ws-between-tools",
+    "m-2",
+    "m-3",
+    "m-ws-mid-prose",
+    "m-4",
+    "m-5",
+    "m-6",
+    "m-7",
+  ]);
+  assert.deepEqual(
+    assistant.blocks?.map((b) => b.kind),
+    ["reasoning", "tools", "reasoning", "tools", "text", "tools", "text"],
+  );
+  assert.equal(
+    assistant.blocks?.[4]?.kind === "text" ? assistant.blocks[4].text : "",
+    "Found root cause.\n\nApplying patch.\n\nRunning verification.\n\nAlmost done.",
+  );
+  assert.equal(
+    assistant.blocks?.[6]?.kind === "text" ? assistant.blocks[6].text : "",
+    "All tests pass.",
+  );
+  assert.equal(
+    assistant.content,
+    "Found root cause.\n\nApplying patch.\n\nRunning verification.\n\nAlmost done.\n\nAll tests pass.",
+  );
+
+  // Compact density: 1st trace run (steps 1+2 unbroken by whitespace) -> prose -> 2nd trace run -> final prose
+  const compactHtml = renderToStaticMarkup(
+    React.createElement(AssistantBlocks, {
+      msg: assistant,
+      density: "compact",
+    }),
+  );
+  const groupMatches = compactHtml.match(/data-testid="compact-trace-group"/g);
+  assert.equal(groupMatches?.length, 2);
+
+  // Replay parity: incremental 1-event-at-a-time application produces identical merged MessageItem
+  const incState = buildInitialLiveSnapshot();
+  incState.hosts = [makeHost()] as never;
+  incState.sessions = [
+    makeSession("acp-merge-prose", {
+      provider: "acp:claude-code",
+      status: "running",
+    }),
+  ];
+  for (const ev of events) {
+    applyMetisSessionEventsToDesktopState(incState, "local", {
+      sessionId: "acp-merge-prose",
+      protocol: "acp",
+      lastSeq: ev.seq,
+      hasMore: false,
+      state: ev.kind === "turn_complete" ? "idle" : "running",
+      events: [ev],
+    });
+  }
+  assert.deepEqual(
+    incState.messagesBySession["acp-merge-prose"],
+    state.messagesBySession["acp-merge-prose"],
+  );
+});
+
+test("Issue 5: separate turns delimited by turn_complete, state_change(idle), user_message, or compaction_update produce distinct MessageItems with independent timing", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [
+    makeSession("acp-sep-turns", {
+      provider: "acp:agy",
+      status: "idle",
+    }),
+  ];
+
+  const t0 = 1_700_000_700_000;
+  applyMetisSessionEventsToDesktopState(state, "local", {
+    sessionId: "acp-sep-turns",
+    protocol: "acp",
+    lastSeq: 14,
+    hasMore: false,
+    state: "idle",
+    events: [
+      // Turn 1: delimited by turn_complete
+      {
+        seq: 1,
+        sessionId: "acp-sep-turns",
+        protocol: "acp",
+        timestampMs: t0,
+        kind: "user_message",
+        id: "msg-u-1",
+        text: "Turn 1",
+      },
+      {
+        seq: 2,
+        sessionId: "acp-sep-turns",
+        protocol: "acp",
+        timestampMs: t0 + 200,
+        kind: "assistant_delta",
+        messageId: "t1-m1",
+        text: "Step 1",
+      },
+      {
+        seq: 3,
+        sessionId: "acp-sep-turns",
+        protocol: "acp",
+        timestampMs: t0 + 500,
+        kind: "assistant_delta",
+        messageId: "t1-m2",
+        text: "Step 2",
+      },
+      {
+        seq: 4,
+        sessionId: "acp-sep-turns",
+        protocol: "acp",
+        timestampMs: t0 + 1_200,
+        kind: "turn_complete",
+        stopReason: "end_turn",
+      },
+      // Turn 2: delimited by state_change(idle)
+      {
+        seq: 5,
+        sessionId: "acp-sep-turns",
+        protocol: "acp",
+        timestampMs: t0 + 5_000,
+        kind: "user_message",
+        id: "msg-u-2",
+        text: "Turn 2",
+      },
+      {
+        seq: 6,
+        sessionId: "acp-sep-turns",
+        protocol: "acp",
+        timestampMs: t0 + 5_300,
+        kind: "assistant_delta",
+        messageId: "t2-m1",
+        text: "Second reply",
+      },
+      {
+        seq: 7,
+        sessionId: "acp-sep-turns",
+        protocol: "acp",
+        timestampMs: t0 + 7_500,
+        kind: "state_change",
+        state: "idle",
+      },
+      // Turn 3: settled implicitly when Turn 4 user_message arrives
+      {
+        seq: 8,
+        sessionId: "acp-sep-turns",
+        protocol: "acp",
+        timestampMs: t0 + 10_000,
+        kind: "user_message",
+        id: "msg-u-3",
+        text: "Turn 3",
+      },
+      {
+        seq: 9,
+        sessionId: "acp-sep-turns",
+        protocol: "acp",
+        timestampMs: t0 + 10_200,
+        kind: "assistant_delta",
+        messageId: "t3-m1",
+        text: "Third reply",
+      },
+      // Turn 4: user_message settles Turn 3, then compaction_update settles Turn 4
+      {
+        seq: 10,
+        sessionId: "acp-sep-turns",
+        protocol: "acp",
+        timestampMs: t0 + 12_000,
+        kind: "user_message",
+        id: "msg-u-4",
+        text: "Turn 4",
+      },
+      {
+        seq: 11,
+        sessionId: "acp-sep-turns",
+        protocol: "acp",
+        timestampMs: t0 + 12_500,
+        kind: "assistant_delta",
+        messageId: "t4-m1",
+        text: "Before compact",
+      },
+      {
+        seq: 12,
+        sessionId: "acp-sep-turns",
+        protocol: "acp",
+        timestampMs: t0 + 13_500,
+        kind: "compaction_update",
+        compactionId: "cmp-turn4",
+        status: "completed",
+        summary: "Compacted",
+      },
+      {
+        seq: 13,
+        sessionId: "acp-sep-turns",
+        protocol: "acp",
+        timestampMs: t0 + 14_000,
+        kind: "assistant_delta",
+        messageId: "t4-m2",
+        text: "After compact",
+      },
+      {
+        seq: 14,
+        sessionId: "acp-sep-turns",
+        protocol: "acp",
+        timestampMs: t0 + 15_000,
+        kind: "turn_complete",
+        stopReason: "end_turn",
+      },
+    ],
+  });
+
+  const msgs = state.messagesBySession["acp-sep-turns"] ?? [];
+  const assistants = msgs.filter(
+    (m) => m.role === "assistant" && !m.receipt && !m.systemContext && !m.compaction,
+  );
+  assert.equal(assistants.length, 5);
+  assert.equal(assistants[0]?.id, "t1-m1");
+  assert.equal(assistants[0]?.startedAt, t0);
+  assert.equal(assistants[0]?.elapsedMs, 1_200);
+  assert.equal(assistants[0]?.content, "Step 1\n\nStep 2");
+
+  assert.equal(assistants[1]?.id, "t2-m1");
+  assert.equal(assistants[1]?.startedAt, t0 + 5_000);
+  assert.equal(assistants[1]?.elapsedMs, 2_500);
+
+  assert.equal(assistants[2]?.id, "t3-m1");
+  assert.equal(assistants[2]?.startedAt, t0 + 10_000);
+  assert.equal(assistants[2]?.elapsedMs, 2_000);
+  assert.equal(assistants[2]?.streaming, false);
+
+  assert.equal(assistants[3]?.id, "t4-m1");
+  assert.equal(assistants[3]?.startedAt, t0 + 12_000);
+  assert.equal(assistants[3]?.elapsedMs, 1_500);
+  assert.equal(assistants[3]?.streaming, false);
+
+  assert.equal(assistants[4]?.id, "t4-m2");
+  assert.equal(assistants[4]?.content, "After compact");
+  assert.equal(assistants[4]?.streaming, false);
+});
+
+test("Issue 5: cursor_update resolves mergedIds across rotating messageIds and preserves pending cursor binding", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [
+    makeSession("acp-cur-merged", {
+      provider: "acp:claude-code",
+      status: "running",
+    }),
+  ];
+
+  const t0 = 1_700_000_800_000;
+  applyMetisSessionEventsToDesktopState(state, "local", {
+    sessionId: "acp-cur-merged",
+    protocol: "acp",
+    lastSeq: 6,
+    hasMore: false,
+    state: "running",
+    events: [
+      {
+        seq: 1,
+        sessionId: "acp-cur-merged",
+        protocol: "acp",
+        timestampMs: t0,
+        kind: "user_message",
+        id: "msg-u-cur",
+        text: "Multi-step cursor check",
+      },
+      {
+        seq: 2,
+        sessionId: "acp-cur-merged",
+        protocol: "acp",
+        timestampMs: t0 + 100,
+        kind: "thinking_delta",
+        messageId: "step-1",
+        text: "Phase 1",
+      },
+      {
+        seq: 3,
+        sessionId: "acp-cur-merged",
+        protocol: "acp",
+        timestampMs: t0 + 200,
+        kind: "assistant_delta",
+        messageId: "step-2",
+        text: "Intermediate update",
+      },
+      // Cursor update targeting the merged mid-turn messageId ("step-2")
+      {
+        seq: 4,
+        sessionId: "acp-cur-merged",
+        protocol: "acp",
+        timestampMs: t0 + 250,
+        kind: "cursor_update",
+        cursorId: "cur-step-2",
+        messageId: "step-2",
+      },
+      // Out-of-order cursor_update for upcoming step-3 before step-3 arrives
+      {
+        seq: 5,
+        sessionId: "acp-cur-merged",
+        protocol: "acp",
+        timestampMs: t0 + 300,
+        kind: "cursor_update",
+        cursorId: "cur-step-3",
+        messageId: "step-3",
+      },
+      {
+        seq: 6,
+        sessionId: "acp-cur-merged",
+        protocol: "acp",
+        timestampMs: t0 + 400,
+        kind: "assistant_delta",
+        messageId: "step-3",
+        text: "Final update",
+      },
+    ],
+  });
+
+  const msgs = state.messagesBySession["acp-cur-merged"] ?? [];
+  assert.equal(msgs.length, 2);
+  assert.equal(msgs[1]?.id, "step-1");
+  assert.deepEqual(msgs[1]?.mergedIds, ["step-1", "step-2", "step-3"]);
+  assert.equal(msgs[1]?.cursorId, "cur-step-3");
+  assert.equal(state.sessions[0]?.latestCursorId, "cur-step-3");
 });

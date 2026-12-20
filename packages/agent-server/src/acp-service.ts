@@ -769,6 +769,16 @@ function mergeToolCallSnapshots(
       : prev.textContent !== undefined
         ? { textContent: prev.textContent }
         : {}),
+    ...(next.durationMs !== undefined
+      ? { durationMs: next.durationMs }
+      : prev.durationMs !== undefined
+        ? { durationMs: prev.durationMs }
+        : {}),
+    ...(next.exitCode !== undefined
+      ? { exitCode: next.exitCode }
+      : prev.exitCode !== undefined
+        ? { exitCode: prev.exitCode }
+        : {}),
     ...(next.originChildDriverSessionId ?? prev.originChildDriverSessionId
       ? {
           originChildDriverSessionId:

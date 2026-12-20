@@ -281,4 +281,107 @@ describe('packages/acp-runtime agy subagent model & usage extraction', () => {
       await safeRemoveTree(brainDir)
     }
   })
+
+  it('uses consistent agy-step-<index> messageId across thought_chunk and message_chunk and preserves real tool durations/exitCodes without fabricating', async () => {
+    const brainDir = await mkdtemp(join(tmpdir(), 'metis-agy-hygiene-'))
+    const parentId = 'parent-hygiene-001'
+    const childId = 'child-hygiene-001'
+
+    try {
+      const logsDir = join(brainDir, childId, '.system_generated', 'logs')
+      await mkdir(logsDir, { recursive: true })
+
+      const tCompleted = Date.parse('2026-12-18T03:00:04.500Z')
+      const lines = [
+        JSON.stringify({
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-18T03:00:00.000Z',
+          content: 'Check hygiene.',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-18T03:00:01.000Z',
+          thinking: 'Inspecting files and running checks.',
+          content: 'Starting checks.',
+          tool_calls: [
+            { name: 'read_file', args: { Path: '/repo/a.ts' } },
+            { name: 'run_command', args: { CommandLine: 'pnpm test' } },
+            { name: 'list_dir', args: { Path: '/repo' } },
+          ],
+        }),
+        // Tool 1: explicit duration_ms and exit_code
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-12-18T03:00:02.000Z',
+          duration_ms: 240,
+          exit_code: 0,
+          content: 'file contents',
+        }),
+        // Tool 2: explicit started_at + completed_at (1500ms) -> uses completed_at as eventTs
+        JSON.stringify({
+          step_index: 3,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          started_at: '2026-12-18T03:00:03.000Z',
+          completed_at: '2026-12-18T03:00:04.500Z',
+          content: 'tests passed',
+        }),
+        // Tool 3: no duration_ms and no completed_at -> durationMs must stay undefined (never fabricated)
+        JSON.stringify({
+          step_index: 4,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-12-18T03:00:05.000Z',
+          content: 'a.ts\nb.ts',
+        }),
+      ]
+      await writeFile(join(logsDir, 'transcript_full.jsonl'), lines.join('\n'), 'utf8')
+
+      const entries = await readAgySubagentTranscriptEntries(childId, {
+        brainDir,
+        parentDriverSessionId: parentId,
+        sessionId: `acp-agy-sub-${childId}`,
+      })
+
+      const thought = entries.find((e) => e.event.kind === 'thought_chunk')
+      const msgChunk = entries.find((e) => e.event.kind === 'message_chunk')
+      assert.ok(thought && thought.event.kind === 'thought_chunk')
+      assert.ok(msgChunk && msgChunk.event.kind === 'message_chunk')
+      assert.equal(thought.event.messageId, 'agy-step-1')
+      assert.equal(msgChunk.event.messageId, 'agy-step-1')
+
+      const completedTools = entries.filter(
+        (e) => e.event.kind === 'tool_call' && e.event.tool.status === 'completed',
+      )
+      assert.equal(completedTools.length, 3)
+
+      const tool1 = completedTools[0]!
+      assert.ok(tool1.event.kind === 'tool_call')
+      assert.equal(tool1.event.tool.durationMs, 240)
+      assert.equal(tool1.event.tool.exitCode, 0)
+
+      const tool2 = completedTools[1]!
+      assert.ok(tool2.event.kind === 'tool_call')
+      assert.equal(tool2.event.tool.durationMs, 1500)
+      assert.equal(tool2.timestampMs, tCompleted)
+
+      const tool3 = completedTools[2]!
+      assert.ok(tool3.event.kind === 'tool_call')
+      assert.equal(tool3.event.tool.durationMs, undefined)
+      assert.equal(tool3.event.tool.exitCode, undefined)
+    } finally {
+      await safeRemoveTree(brainDir)
+    }
+  })
 })

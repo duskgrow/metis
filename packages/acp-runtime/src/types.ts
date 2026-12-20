@@ -271,6 +271,8 @@ export interface AcpToolCallSnapshot {
   readonly parentToolCallId?: string
   readonly referencedSessionIds?: readonly string[]
   readonly textContent?: string
+  readonly durationMs?: number
+  readonly exitCode?: number
   readonly originChildDriverSessionId?: string
   readonly isSubagentTool?: boolean
 }

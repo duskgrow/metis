@@ -582,6 +582,55 @@ function summarizeToolTitle(name: string, args: unknown): string {
   return name
 }
 
+function parseDurationMsFromEntry(entry: Rec): number | undefined {
+  const direct =
+    num(entry.duration_ms) ??
+    num(entry.durationMs) ??
+    num(entry.elapsed_ms) ??
+    num(entry.elapsedMs)
+  if (direct !== undefined && direct >= 0) {
+    return Math.round(direct)
+  }
+  const meta = isRec(entry.metadata)
+    ? entry.metadata
+    : isRec(entry.timing)
+      ? entry.timing
+      : undefined
+  if (meta) {
+    const nested =
+      num(meta.duration_ms) ??
+      num(meta.durationMs) ??
+      num(meta.elapsed_ms) ??
+      num(meta.elapsedMs)
+    if (nested !== undefined && nested >= 0) {
+      return Math.round(nested)
+    }
+  }
+  const startedAt = parseTimestampMs(entry.started_at) ?? parseTimestampMs(entry.created_at)
+  const completedAt = parseTimestampMs(entry.completed_at) ?? parseTimestampMs(entry.finished_at)
+  if (startedAt !== undefined && completedAt !== undefined && completedAt >= startedAt) {
+    return Math.round(completedAt - startedAt)
+  }
+  return undefined
+}
+
+function parseDurationLineMs(text: string): number | undefined {
+  const match = /(?:^|\n)Duration:\s*([^\n]+)/i.exec(text)
+  if (!match) return undefined
+  const raw = match[1]!.trim()
+  const msOnly = /^(\d+(?:\.\d+)?)\s*ms$/i.exec(raw)
+  if (msOnly) return Math.round(Number(msOnly[1]))
+  const secOnly = /^(\d+(?:\.\d+)?)\s*s$/i.exec(raw)
+  if (secOnly) return Math.round(Number(secOnly[1]) * 1000)
+  const minSec = /^(\d+)\s*m(?:\s*(\d+(?:\.\d+)?)\s*s)?$/i.exec(raw)
+  if (minSec) {
+    const mins = Number(minSec[1])
+    const secs = minSec[2] ? Number(minSec[2]) : 0
+    return Math.round((mins * 60 + secs) * 1000)
+  }
+  return undefined
+}
+
 function normalizeTranscriptStatus(status: unknown, hasError: boolean): AcpToolCallSnapshot['status'] {
   if (hasError) return 'failed'
   const s = str(status)?.toUpperCase()
@@ -655,11 +704,14 @@ export async function readAgySubagentTranscriptEntries(
       }
       if (!isRec(entry)) continue
 
-      const parsedTs = parseTimestampMs(entry.created_at) ?? parseTimestampMs(entry.timestamp)
+      const completedTs = parseTimestampMs(entry.completed_at) ?? parseTimestampMs(entry.finished_at)
+      const parsedTs =
+        completedTs ?? parseTimestampMs(entry.created_at) ?? parseTimestampMs(entry.timestamp)
       if (parsedTs !== undefined) {
         lastEntryTs = parsedTs
       }
       const eventTs = parsedTs ?? lastEntryTs
+      const entryDurationMs = parseDurationMsFromEntry(entry)
 
       const stepIndex = num(entry.step_index) ?? entries.length
       const type = str(entry.type)?.toUpperCase() ?? ''
@@ -680,11 +732,12 @@ export async function readAgySubagentTranscriptEntries(
               backgroundTools.delete(taskId)
               const resultText = content.slice(finishedMatch.index + finishedMatch[0].length).trim()
               const exitCodeMatch = resultText.match(/Command exited with code (-?\d+)/i)
-              const exitCode = exitCodeMatch ? Number(exitCodeMatch[1]) : undefined
+              const bgExitCode = exitCodeMatch ? Number(exitCodeMatch[1]) : undefined
+              const bgDurationMs = entryDurationMs ?? parseDurationLineMs(resultText)
               const cancelled = /was\s+cancel(?:l)?ed/i.test(finishedMatch[0])
               const failed =
                 !cancelled &&
-                ((exitCode !== undefined && exitCode !== 0) ||
+                ((bgExitCode !== undefined && bgExitCode !== 0) ||
                   /terminated by signal|command was terminated/i.test(resultText))
               const toolStatus = cancelled ? 'cancelled' : failed ? 'failed' : 'completed'
               pushEvent(
@@ -698,11 +751,13 @@ export async function readAgySubagentTranscriptEntries(
                     status: toolStatus,
                     ...(pending.args !== undefined ? { rawInput: pending.args } : {}),
                     ...(resultText ? { textContent: resultText } : {}),
-                    ...(exitCode !== undefined || resultText
+                    ...(bgDurationMs !== undefined ? { durationMs: bgDurationMs } : {}),
+                    ...(bgExitCode !== undefined ? { exitCode: bgExitCode } : {}),
+                    ...(bgExitCode !== undefined || resultText
                       ? {
                           rawOutput: {
                             ...(resultText ? { output: resultText } : {}),
-                            ...(exitCode !== undefined ? { exitCode } : {}),
+                            ...(bgExitCode !== undefined ? { exitCode: bgExitCode } : {}),
                           },
                         }
                       : {}),
@@ -783,7 +838,7 @@ export async function readAgySubagentTranscriptEntries(
             {
               kind: 'thought_chunk',
               sessionId: targetSessionId,
-              messageId: `agy-step-${stepIndex}-thought`,
+              messageId: `agy-step-${stepIndex}`,
               text: thinking,
             },
             eventTs,
@@ -899,6 +954,8 @@ export async function readAgySubagentTranscriptEntries(
                 ...(matched.args !== undefined ? { rawInput: matched.args } : {}),
                 ...(rawOutput !== undefined ? { rawOutput } : {}),
                 ...(textContent ? { textContent } : {}),
+                ...(entryDurationMs !== undefined ? { durationMs: entryDurationMs } : {}),
+                ...(exitCode !== undefined ? { exitCode } : {}),
               },
             },
             eventTs,
@@ -914,6 +971,8 @@ export async function readAgySubagentTranscriptEntries(
                 status: toolStatus,
                 ...(rawOutput !== undefined ? { rawOutput } : {}),
                 textContent,
+                ...(entryDurationMs !== undefined ? { durationMs: entryDurationMs } : {}),
+                ...(exitCode !== undefined ? { exitCode } : {}),
               },
             },
             eventTs,

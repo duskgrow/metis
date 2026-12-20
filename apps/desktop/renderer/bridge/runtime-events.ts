@@ -137,6 +137,8 @@ interface SessionEventRuntimeTrack {
   appliedSeq: number;
   turnStartTs?: number;
   lastEventTs?: number;
+  lastTextBlockMessageId?: string;
+  lastReasoningBlockMessageId?: string;
   toolStartedAt: Map<string, number>;
   pendingCursorByMessageId: Map<string, string>;
 }
@@ -729,6 +731,7 @@ function isAssistantTurnMessage(
 function settleStreamingAssistants(
   list: readonly MessageItem[],
   endTs?: number,
+  track?: SessionEventRuntimeTrack,
 ): boolean {
   let changed = false;
   for (const m of list) {
@@ -747,6 +750,10 @@ function settleStreamingAssistants(
       m.elapsedMs = Math.max(0, Math.round(endTs - m.startedAt));
     }
   }
+  if (changed && track) {
+    track.lastTextBlockMessageId = undefined;
+    track.lastReasoningBlockMessageId = undefined;
+  }
   return changed;
 }
 
@@ -761,6 +768,19 @@ function getOrCreateMessageList(
   return created;
 }
 
+function recordMergedMessageId(
+  target: MessageItem,
+  messageId: string | undefined,
+): boolean {
+  if (!messageId || target.id === messageId) return false;
+  if (target.mergedIds?.includes(messageId)) return false;
+  const mergedIds = new Set(target.mergedIds ?? []);
+  mergedIds.add(target.id);
+  mergedIds.add(messageId);
+  target.mergedIds = [...mergedIds];
+  return true;
+}
+
 function findAssistantTarget(
   list: readonly MessageItem[],
   messageId?: string,
@@ -768,6 +788,8 @@ function findAssistantTarget(
   if (messageId) {
     for (let i = list.length - 1; i >= 0; i -= 1) {
       const msg = list[i];
+      if (!msg) continue;
+      if (msg.role === "user") break;
       if (
         isAssistantTurnMessage(msg) &&
         (msg.id === messageId || msg.mergedIds?.includes(messageId))
@@ -776,15 +798,8 @@ function findAssistantTarget(
       }
     }
     const tail = list[list.length - 1];
-    if (
-      isAssistantTurnMessage(tail) &&
-      tail.streaming &&
-      tail.id.startsWith("metis-a-")
-    ) {
-      const mergedIds = new Set(tail.mergedIds ?? []);
-      mergedIds.add(tail.id);
-      mergedIds.add(messageId);
-      tail.mergedIds = [...mergedIds];
+    if (isAssistantTurnMessage(tail) && tail.streaming) {
+      recordMergedMessageId(tail, messageId);
       return tail;
     }
     return undefined;
@@ -828,7 +843,9 @@ function ensureStreamingAssistantMessage(
     if (!existing.blocks) existing.blocks = [];
     return existing;
   }
-  settleStreamingAssistants(list, eventTs);
+  settleStreamingAssistants(list, eventTs, track);
+  track.lastTextBlockMessageId = undefined;
+  track.lastReasoningBlockMessageId = undefined;
   const createdAt = eventTs ?? opts.nowMs;
   const startedAt = track.turnStartTs ?? eventTs ?? createdAt;
   const id = opts.messageId ?? `metis-a-${sessionId}-${opts.seq}`;
@@ -857,25 +874,106 @@ function ensureStreamingAssistantMessage(
   return created;
 }
 
+function countTrailingNewlines(text: string): number {
+  let count = 0;
+  for (let i = text.length - 1; i >= 0; i -= 1) {
+    const ch = text.charCodeAt(i);
+    if (ch === 10) {
+      count += 1;
+    } else if (ch === 13) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  return count;
+}
+
+function countLeadingNewlines(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (ch === 10) {
+      count += 1;
+    } else if (ch === 13) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  return count;
+}
+
+function joinDistinctMessageChunk(
+  prevText: string,
+  nextText: string,
+  minNewlines: number,
+): string {
+  if (!prevText) return nextText;
+  if (!nextText) return prevText;
+  const existing =
+    countTrailingNewlines(prevText) + countLeadingNewlines(nextText);
+  const needed = Math.max(0, minNewlines - existing);
+  return needed > 0
+    ? `${prevText}${"\n".repeat(needed)}${nextText}`
+    : `${prevText}${nextText}`;
+}
+
+function collectBlockText(blocks: readonly AssistantBlock[]): string {
+  let out = "";
+  for (const blk of blocks) {
+    if (blk.kind !== "text" || !blk.text) continue;
+    out = out ? joinDistinctMessageChunk(out, blk.text, 2) : blk.text;
+  }
+  return out;
+}
+
+function collectBlockReasoning(
+  blocks: readonly AssistantBlock[],
+): string | undefined {
+  let out = "";
+  for (const blk of blocks) {
+    if (blk.kind !== "reasoning" || !blk.text) continue;
+    out = out ? joinDistinctMessageChunk(out, blk.text, 1) : blk.text;
+  }
+  return out || undefined;
+}
+
 function appendDeltaBlock(
   target: MessageItem,
   kind: "text" | "reasoning",
   delta: string,
+  track: SessionEventRuntimeTrack,
+  messageId?: string,
 ): boolean {
   if (!delta) return false;
-  if (kind === "text") {
-    target.content += delta;
-  } else {
-    target.thinking = (target.thinking ?? "") + delta;
-  }
   const blocks: AssistantBlock[] = target.blocks ? [...target.blocks] : [];
   const tail = blocks[blocks.length - 1];
   if (tail && tail.kind === kind) {
-    blocks[blocks.length - 1] = { ...tail, text: tail.text + delta };
+    const prevMessageId =
+      kind === "text"
+        ? track.lastTextBlockMessageId
+        : track.lastReasoningBlockMessageId;
+    const isDistinctMessage = Boolean(
+      prevMessageId && messageId && prevMessageId !== messageId,
+    );
+    const nextText = isDistinctMessage
+      ? joinDistinctMessageChunk(tail.text, delta, kind === "text" ? 2 : 1)
+      : tail.text + delta;
+    blocks[blocks.length - 1] = { ...tail, text: nextText };
   } else {
     blocks.push({ kind, text: delta });
   }
   target.blocks = blocks;
+  if (kind === "text") {
+    target.content = collectBlockText(blocks);
+    track.lastTextBlockMessageId = messageId;
+    track.lastReasoningBlockMessageId = undefined;
+  } else {
+    target.thinking = collectBlockReasoning(blocks);
+    track.lastReasoningBlockMessageId = messageId;
+    track.lastTextBlockMessageId = undefined;
+  }
   return true;
 }
 
@@ -1108,8 +1206,10 @@ function applyUserMessageEvent(
         return true;
       }
     }
-    settleStreamingAssistants(list, eventTs);
+    settleStreamingAssistants(list, eventTs, track);
     track.turnStartTs = ts;
+    track.lastTextBlockMessageId = undefined;
+    track.lastReasoningBlockMessageId = undefined;
     list.push({
       id: stableId,
       seq: nextSeqFor(list),
@@ -1146,8 +1246,10 @@ function applyUserMessageEvent(
         ...(mediaAttachments.length > 0 ? { mediaAttachments } : {}),
       })
     ) {
-      settleStreamingAssistants(list.slice(0, i), eventTs);
+      settleStreamingAssistants(list.slice(0, i), eventTs, track);
       track.turnStartTs = eventTs ?? candidate.createdAt ?? nowMs;
+      track.lastTextBlockMessageId = undefined;
+      track.lastReasoningBlockMessageId = undefined;
       candidate.renderKey = candidate.renderKey ?? candidate.id;
       candidate.id = stableId;
       candidate.createdAt = ts;
@@ -1173,8 +1275,10 @@ function applyUserMessageEvent(
     break;
   }
 
-  settleStreamingAssistants(list, eventTs);
+  settleStreamingAssistants(list, eventTs, track);
   track.turnStartTs = ts;
+  track.lastTextBlockMessageId = undefined;
+  track.lastReasoningBlockMessageId = undefined;
 
   const pendingCursor =
     (event.id ? track.pendingCursorByMessageId.get(event.id) : undefined) ??
@@ -1203,6 +1307,42 @@ function applyAssistantDeltaEvent(
   event: MetisAssistantDeltaEvent,
 ): boolean {
   if (!event.text) return false;
+  if (event.text.trim().length === 0) {
+    const list = ctx.state.messagesBySession[ctx.sessionId];
+    const tail = list?.[list.length - 1];
+    if (!isAssistantTurnMessage(tail) || !tail.streaming) {
+      return false;
+    }
+    let changed = false;
+    if (event.messageId) {
+      if (recordMergedMessageId(tail, event.messageId)) {
+        changed = true;
+      }
+      const pendingCursor = ctx.track.pendingCursorByMessageId.get(
+        event.messageId,
+      );
+      if (pendingCursor) {
+        tail.cursorId = pendingCursor;
+        ctx.track.pendingCursorByMessageId.delete(event.messageId);
+        changed = true;
+      }
+    }
+    const tailBlock = tail.blocks?.[tail.blocks.length - 1];
+    const isDistinctMessage = Boolean(
+      ctx.track.lastTextBlockMessageId &&
+        event.messageId &&
+        ctx.track.lastTextBlockMessageId !== event.messageId,
+    );
+    if (
+      tailBlock?.kind === "text" &&
+      tailBlock.text.trim().length > 0 &&
+      !isDistinctMessage
+    ) {
+      appendDeltaBlock(tail, "text", event.text, ctx.track, event.messageId);
+      changed = true;
+    }
+    return changed;
+  }
   const target = ensureStreamingAssistantMessage(
     ctx.state,
     ctx.sessionId,
@@ -1214,7 +1354,7 @@ function applyAssistantDeltaEvent(
       nowMs: ctx.nowMs,
     },
   );
-  appendDeltaBlock(target, "text", event.text);
+  appendDeltaBlock(target, "text", event.text, ctx.track, event.messageId);
   if (
     ctx.session &&
     !ctx.session.archived &&
@@ -1230,6 +1370,48 @@ function applyThinkingDeltaEvent(
   event: MetisThinkingDeltaEvent,
 ): boolean {
   if (!event.text) return false;
+  if (event.text.trim().length === 0) {
+    const list = ctx.state.messagesBySession[ctx.sessionId];
+    const tail = list?.[list.length - 1];
+    if (!isAssistantTurnMessage(tail) || !tail.streaming) {
+      return false;
+    }
+    let changed = false;
+    if (event.messageId) {
+      if (recordMergedMessageId(tail, event.messageId)) {
+        changed = true;
+      }
+      const pendingCursor = ctx.track.pendingCursorByMessageId.get(
+        event.messageId,
+      );
+      if (pendingCursor) {
+        tail.cursorId = pendingCursor;
+        ctx.track.pendingCursorByMessageId.delete(event.messageId);
+        changed = true;
+      }
+    }
+    const tailBlock = tail.blocks?.[tail.blocks.length - 1];
+    const isDistinctMessage = Boolean(
+      ctx.track.lastReasoningBlockMessageId &&
+        event.messageId &&
+        ctx.track.lastReasoningBlockMessageId !== event.messageId,
+    );
+    if (
+      tailBlock?.kind === "reasoning" &&
+      tailBlock.text.trim().length > 0 &&
+      !isDistinctMessage
+    ) {
+      appendDeltaBlock(
+        tail,
+        "reasoning",
+        event.text,
+        ctx.track,
+        event.messageId,
+      );
+      changed = true;
+    }
+    return changed;
+  }
   const target = ensureStreamingAssistantMessage(
     ctx.state,
     ctx.sessionId,
@@ -1241,7 +1423,7 @@ function applyThinkingDeltaEvent(
       nowMs: ctx.nowMs,
     },
   );
-  appendDeltaBlock(target, "reasoning", event.text);
+  appendDeltaBlock(target, "reasoning", event.text, ctx.track, event.messageId);
   if (
     ctx.session &&
     !ctx.session.archived &&
@@ -1274,9 +1456,9 @@ function applyAssistantMessageEvent(
     if (replyKey && target.mergedIds?.includes(replyKey)) {
       return false;
     }
-    appendDeltaBlock(target, "text", event.text);
+    appendDeltaBlock(target, "text", event.text, track, replyKey);
     if (replyKey) {
-      target.mergedIds = [...(target.mergedIds ?? []), replyKey];
+      recordMergedMessageId(target, replyKey);
     }
     return true;
   }
@@ -1285,6 +1467,8 @@ function applyAssistantMessageEvent(
   let target: MessageItem | undefined;
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const msg = list[i];
+    if (!msg) continue;
+    if (msg.role === "user") break;
     if (
       isAssistantTurnMessage(msg) &&
       (msg.id === stableId || (event.id && msg.mergedIds?.includes(event.id)))
@@ -1303,15 +1487,11 @@ function applyAssistantMessageEvent(
   if (target) {
     target.renderKey = target.renderKey ?? target.id;
     if (event.id && target.id !== event.id) {
-      const mergedIds = new Set(target.mergedIds ?? []);
-      mergedIds.add(target.id);
-      mergedIds.add(event.id);
-      target.mergedIds = [...mergedIds];
+      recordMergedMessageId(target, event.id);
       target.id = event.id;
     }
     const blocks: AssistantBlock[] = target.blocks ? [...target.blocks] : [];
     if (event.thinking !== undefined) {
-      target.thinking = event.thinking;
       const lastReasoningIdx = blocks.findLastIndex(
         (b) => b.kind === "reasoning",
       );
@@ -1327,6 +1507,7 @@ function applyAssistantMessageEvent(
       } else if (event.thinking) {
         blocks.unshift(nextReasoning);
       }
+      target.thinking = collectBlockReasoning(blocks) ?? event.thinking;
     } else if (event.reasoningTokens !== undefined) {
       const lastReasoningIdx = blocks.findLastIndex(
         (b) => b.kind === "reasoning",
@@ -1343,13 +1524,13 @@ function applyAssistantMessageEvent(
     }
 
     if (event.text.length > 0) {
-      target.content = event.text;
       const tailBlock = blocks[blocks.length - 1];
       if (tailBlock?.kind === "text") {
         blocks[blocks.length - 1] = { kind: "text", text: event.text };
       } else {
         blocks.push({ kind: "text", text: event.text });
       }
+      target.content = collectBlockText(blocks);
     }
     target.blocks = blocks;
     if (event.turnNumber !== undefined) target.turnNumber = event.turnNumber;
@@ -1362,6 +1543,8 @@ function applyAssistantMessageEvent(
       track.pendingCursorByMessageId.delete(stableId);
     }
     target.streaming = false;
+    track.lastTextBlockMessageId = undefined;
+    track.lastReasoningBlockMessageId = undefined;
     if (
       eventTs !== undefined &&
       target.startedAt !== undefined &&
@@ -1392,6 +1575,8 @@ function applyAssistantMessageEvent(
     if (event.id) track.pendingCursorByMessageId.delete(event.id);
     track.pendingCursorByMessageId.delete(stableId);
   }
+  track.lastTextBlockMessageId = undefined;
+  track.lastReasoningBlockMessageId = undefined;
   list.push({
     id: stableId,
     renderKey: stableId,
@@ -1532,6 +1717,8 @@ function applyToolCallEvent(
       };
     } else {
       blocks.push({ kind: "tools", tools: [nextTool] });
+      track.lastTextBlockMessageId = undefined;
+      track.lastReasoningBlockMessageId = undefined;
     }
   }
   target.blocks = blocks;
@@ -1785,7 +1972,7 @@ function applyStateChangeEvent(
           session.status === "approval" ||
           hadStreaming),
     );
-    if (settleStreamingAssistants(list, eventTs)) changed = true;
+    if (settleStreamingAssistants(list, eventTs, track)) changed = true;
     if (eventTs !== undefined) {
       for (let i = list.length - 1; i >= 0; i -= 1) {
         const msg = list[i];
@@ -1803,6 +1990,8 @@ function applyStateChangeEvent(
       }
     }
     track.turnStartTs = undefined;
+    track.lastTextBlockMessageId = undefined;
+    track.lastReasoningBlockMessageId = undefined;
     if (applyStateChangeFields(session, event)) changed = true;
     if (!isHistoricalReplay && wasRunning) {
       recordLiveSettlement(ctx, eventTs, ctx.lastStopReason);
@@ -2001,6 +2190,8 @@ function applyTurnCompleteEvent(
   }
 
   track.turnStartTs = undefined;
+  track.lastTextBlockMessageId = undefined;
+  track.lastReasoningBlockMessageId = undefined;
 
   if (
     session &&
@@ -2099,8 +2290,10 @@ function applySystemNoticeEvent(
     return false;
   }
 
-  settleStreamingAssistants(list, eventTs);
+  settleStreamingAssistants(list, eventTs, track);
   track.turnStartTs = eventTs;
+  track.lastTextBlockMessageId = undefined;
+  track.lastReasoningBlockMessageId = undefined;
 
   const displayLabel =
     event.subagentRole === "system" && event.label === "system"
@@ -2176,6 +2369,7 @@ function applyCompactionUpdateEvent(
   }
 
   const list = getOrCreateMessageList(state, sessionId);
+  const eventTs = event.timestampMs > 0 ? event.timestampMs : undefined;
 
   if (event.status === "completed") {
     const stableId = event.compactionId
@@ -2190,6 +2384,9 @@ function applyCompactionUpdateEvent(
         ),
     );
     if (alreadyExists) return changed;
+    settleStreamingAssistants(list, eventTs, ctx.track);
+    ctx.track.lastTextBlockMessageId = undefined;
+    ctx.track.lastReasoningBlockMessageId = undefined;
     const summary = event.summary?.trim() || undefined;
     list.push({
       id: stableId,
@@ -2213,6 +2410,9 @@ function applyCompactionUpdateEvent(
     ? `compact-err-${sessionId}-${event.compactionId}`
     : `compact-err-${sessionId}-${event.seq}`;
   if (list.some((m) => m.id === stableId)) return changed;
+  settleStreamingAssistants(list, eventTs, ctx.track);
+  ctx.track.lastTextBlockMessageId = undefined;
+  ctx.track.lastReasoningBlockMessageId = undefined;
   const detail =
     event.errorMessage?.trim() || "上下文压缩未完成，可稍后重试 /compact。";
   list.push({
@@ -3060,6 +3260,8 @@ export function applyMetisSessionEventsToDesktopState(
     track.appliedSeq = 0;
     track.turnStartTs = undefined;
     track.lastEventTs = undefined;
+    track.lastTextBlockMessageId = undefined;
+    track.lastReasoningBlockMessageId = undefined;
     track.toolStartedAt.clear();
     track.pendingCursorByMessageId.clear();
     state.messagesBySession[sessionId] = [];
@@ -3426,6 +3628,8 @@ export function applyMetisSessionEventsToDesktopState(
 
   if (isSettledState) {
     track.turnStartTs = undefined;
+    track.lastTextBlockMessageId = undefined;
+    track.lastReasoningBlockMessageId = undefined;
     if (
       pendingPermissions === undefined &&
       !ctx.permissionRequestedThisBatch &&
@@ -3448,7 +3652,7 @@ export function applyMetisSessionEventsToDesktopState(
       changed = true;
     }
     const fallbackEndTs = track.lastEventTs ?? respSession?.lastActivityMs;
-    if (settleStreamingAssistants(list, fallbackEndTs)) {
+    if (settleStreamingAssistants(list, fallbackEndTs, track)) {
       changed = true;
     }
     let finalAssistant: MessageItem | undefined;
