@@ -538,6 +538,11 @@ test("launchNativeDesktopWindow hides OS menu bar on Linux/Windows, syncs theme 
     assert.equal(winOptions[0]?.backgroundColor, "#f4f2ef");
     assert.equal(winOptions[0]?.autoHideMenuBar, true);
     assert.equal("titleBarStyle" in (winOptions[0] ?? {}), false);
+    assert.equal(
+      (winOptions[0]?.webPreferences as { spellcheck?: unknown } | undefined)
+        ?.spellcheck,
+      false,
+    );
     assert.deepEqual(menuCalls, [null]);
     assert.deepEqual(menuVisCalls, [false]);
     assert.equal(zoomHistory[0], 1.2);
@@ -662,6 +667,11 @@ test("launchNativeDesktopWindow configures Windows titleBarOverlay, macOS hidden
     assert.equal(winOptions[0]?.backgroundColor, "#121317");
     assert.equal(winOptions[0]?.titleBarStyle, "hidden");
     assert.equal(winOptions[0]?.autoHideMenuBar, true);
+    assert.equal(
+      (winOptions[0]?.webPreferences as { spellcheck?: unknown } | undefined)
+        ?.spellcheck,
+      false,
+    );
     assert.deepEqual(winOptions[0]?.titleBarOverlay, {
       color: "#121317",
       symbolColor: "#b8bcc8",
@@ -741,6 +751,11 @@ test("launchNativeDesktopWindow configures Windows titleBarOverlay, macOS hidden
     assert.deepEqual(macMenuCalls, []);
     assert.equal(macOptions[0]?.titleBarStyle, "hiddenInset");
     assert.deepEqual(macOptions[0]?.trafficLightPosition, { x: 14, y: 12 });
+    assert.equal(
+      (macOptions[0]?.webPreferences as { spellcheck?: unknown } | undefined)
+        ?.spellcheck,
+      false,
+    );
     assert.equal("titleBarOverlay" in (macOptions[0] ?? {}), false);
     assert.equal("autoHideMenuBar" in (macOptions[0] ?? {}), false);
     await macIpc.invoke(METIS_IPC_CHANNELS.configUpdate, { theme: "light" });

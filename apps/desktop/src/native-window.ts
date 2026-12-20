@@ -458,6 +458,7 @@ export async function launchNativeDesktopWindow(
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
+        spellcheck: false,
       },
     });
 

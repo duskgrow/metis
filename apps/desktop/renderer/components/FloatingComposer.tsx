@@ -1808,6 +1808,7 @@ export function FloatingComposer({
             ref={bindTextarea}
             className="composer-textarea"
             data-focus-primary="true"
+            spellCheck={false}
             value={draft}
             disabled={disabled}
             rows={1}
@@ -1913,6 +1914,7 @@ export function FloatingComposer({
                           <input
                             type="text"
                             className="composer-remote-dir-input mono"
+                            spellCheck={false}
                             value={remoteDirDraft}
                             autoFocus
                             placeholder="输入绝对路径，按 Enter 附加…"
