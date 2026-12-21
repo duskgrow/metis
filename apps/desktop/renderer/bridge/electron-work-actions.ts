@@ -12,6 +12,7 @@ import type {
   WorkDigestQuery,
   WorkGlassBoxCardDto,
   WorkHostSnapshotState,
+  WorkLensQuery,
   WorkMemoryHitDto,
 } from "./types";
 
@@ -33,6 +34,9 @@ type WorkBridgeMethods = Pick<
   | "runWorkHygiene"
   | "mountWorkWorkspace"
   | "recallWorks"
+  | "getWorkLens"
+  | "recordWorkLifeCheckIn"
+  | "evolveWork"
 >;
 
 function isUnsupportedError(res: ElectronIpcResult | undefined): boolean {
@@ -468,6 +472,61 @@ export function createElectronWorkActions(
         return { ok: false, ...formatWorkFailure(res, "召回检索失败") };
       }
       return { ok: true, supported: true, data: res.data };
+    },
+
+    async getWorkLens(nodeId, query) {
+      const normalized: WorkLensQuery =
+        typeof query === "string" ? { kind: query } : query;
+      if (!api.work?.lens) {
+        return { ok: true, supported: false };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.lens!({ nodeId, ...normalized }),
+      );
+      if (isUnsupportedError(res)) {
+        return { ok: true, supported: false };
+      }
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "加载领域透镜失败") };
+      }
+      return { ok: true, supported: true, data: res.data };
+    },
+
+    async recordWorkLifeCheckIn(nodeId, req) {
+      if (!api.work?.checkin) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点不支持生活节律打卡",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.checkin!({ nodeId, ...req }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "记录节律打卡失败") };
+      }
+      return { ok: true, result: res.data };
+    },
+
+    async evolveWork(nodeId, req) {
+      if (!api.work?.evolve) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点不支持双环自演化分析",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.evolve!({ nodeId, ...(req ?? {}) }),
+      );
+      if (!res?.ok || !res.data) {
+        return {
+          ok: false,
+          ...formatWorkFailure(res, "执行双环自演化分析失败"),
+        };
+      }
+      return { ok: true, result: res.data };
     },
   };
 }

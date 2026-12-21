@@ -19,12 +19,27 @@ import type {
   WorkDigestResponse,
   WorkEdgeDto,
   WorkEventDto,
+  WorkEvolutionLensView,
+  WorkEvolveRequest,
+  WorkEvolveResponse,
+  WorkFrictionClusterDto,
+  WorkFrictionClusterKind,
   WorkGlassBoxCardDto,
   WorkGraphResponse,
   WorkHeritageBundleDto,
   WorkHostSnapshotState,
   WorkHygieneResponse,
   WorkId,
+  WorkLearningDecayBucket,
+  WorkLearningDeckItemDto,
+  WorkLearningLensView,
+  WorkLensQuery,
+  WorkLensResponse,
+  WorkLifeCheckInRequest,
+  WorkLifeCheckInResponse,
+  WorkLifeLensView,
+  WorkLifePillarSummaryDto,
+  WorkLifeRhythmItemDto,
   WorkListQuery,
   WorkMemoryHitDto,
   WorkMountDto,
@@ -342,17 +357,19 @@ function buildCardForWork(
     createdAt: work.updatedAt,
     l1: {
       badge:
-        work.cadence === "decaying"
-          ? "记忆复习"
-          : work.cadence === "recurring"
-            ? "周期节律"
-            : work.status === "composted"
-              ? "已堆肥 · 可继承遗产"
-              : work.status === "shaping"
-                ? "塑形中"
-                : work.status === "ready"
-                  ? "就绪前沿"
-                  : work.status,
+        work.traits.metaWork === true || work.traits.lens === "evolution"
+          ? "自演化改进项"
+          : work.cadence === "decaying"
+            ? "记忆复习"
+            : work.cadence === "recurring"
+              ? "周期节律"
+              : work.status === "composted"
+                ? "已堆肥 · 可继承遗产"
+                : work.status === "shaping"
+                  ? "塑形中"
+                  : work.status === "ready"
+                    ? "就绪前沿"
+                    : work.status,
       title: work.title,
       deltaLine: work.summary || "点击展开 L2 活体规格、验收标准与产物",
       risk: "low",
@@ -473,7 +490,593 @@ function buildGraphFromDataset(
   };
 }
 
+const MS_PER_DAY = 86_400_000;
+const MS_PER_HOUR = 3_600_000;
+
+function computeMockFsrsRetrievability(
+  elapsedDays: number,
+  stabilityDays: number,
+): number {
+  const safeS = Math.max(0.1, Number.isFinite(stabilityDays) ? stabilityDays : 1);
+  const safeT = Math.max(0, Number.isFinite(elapsedDays) ? elapsedDays : 0);
+  return Math.pow(1 + (19 / 81) * (safeT / safeS), -0.5);
+}
+
+function solveMockFsrsThresholdDays(
+  stabilityDays: number,
+  targetRetrievability: number,
+): number {
+  const safeS = Math.max(0.1, Number.isFinite(stabilityDays) ? stabilityDays : 1);
+  const safeTarget = Math.min(
+    0.99,
+    Math.max(0.1, Number.isFinite(targetRetrievability) ? targetRetrievability : 0.9),
+  );
+  const raw = safeS * (81 / 19) * (Math.pow(safeTarget, -2) - 1);
+  return Number.isFinite(raw) && raw > 0 ? Math.min(365_000, raw) : 0;
+}
+
+function round4(val: number): number {
+  return Number.isFinite(val) ? Number(val.toFixed(4)) : 0;
+}
+
+function buildMockLearningLens(
+  dataset: MockWorkDataset,
+  nowMs: number = Date.now(),
+): WorkLearningLensView {
+  const nowIso = new Date(nowMs).toISOString();
+  const decayingWorks = dataset.works.filter(
+    (w) =>
+      w.cadence === "decaying" &&
+      w.status !== "superseded" &&
+      w.status !== "composted",
+  );
+  const dueNow: WorkLearningDeckItemDto[] = [];
+  const within24h: WorkLearningDeckItemDto[] = [];
+  const within7d: WorkLearningDeckItemDto[] = [];
+  const within14d: WorkLearningDeckItemDto[] = [];
+  const stable: WorkLearningDeckItemDto[] = [];
+  const prerequisiteFrontier: WorkLearningDeckItemDto[] = [];
+
+  let mastered = 0;
+  let retentionSum = 0;
+
+  for (const work of decayingWorks) {
+    const cs = work.cadenceState;
+    const stabilityDays =
+      typeof cs.stabilityDays === "number" && Number.isFinite(cs.stabilityDays)
+        ? Math.max(0.1, cs.stabilityDays)
+        : 2;
+    const targetRetrievability =
+      typeof cs.targetRetrievability === "number" &&
+      Number.isFinite(cs.targetRetrievability)
+        ? Math.min(0.99, Math.max(0.1, cs.targetRetrievability))
+        : 0.9;
+    const rawAnchor =
+      typeof cs.lastReviewedAt === "string" && Number.isFinite(Date.parse(cs.lastReviewedAt))
+        ? Date.parse(cs.lastReviewedAt)
+        : Number.isFinite(Date.parse(work.updatedAt))
+          ? Date.parse(work.updatedAt)
+          : nowMs;
+    const elapsedDays = Math.max(0, (nowMs - rawAnchor) / MS_PER_DAY);
+    const rawR = computeMockFsrsRetrievability(elapsedDays, stabilityDays);
+    const retrievability = round4(Math.min(1, Math.max(0, rawR)));
+    const thresholdDays = solveMockFsrsThresholdDays(
+      stabilityDays,
+      targetRetrievability,
+    );
+    const rawDaysUntil = Math.max(0, thresholdDays - elapsedDays);
+    const daysUntilTarget = round4(rawDaysUntil);
+    const hoursUntilTarget = round4(rawDaysUntil * 24);
+    const dueAt = new Date(rawAnchor + thresholdDays * MS_PER_DAY).toISOString();
+    const rawReviewCount =
+      typeof cs.reviewCount === "number"
+        ? cs.reviewCount
+        : typeof cs.reps === "number"
+          ? cs.reps
+          : 0;
+    const reviewCount = Math.max(0, Math.trunc(rawReviewCount));
+    const isDueNow = work.status === "ready" || rawR < targetRetrievability;
+    const isMastered = work.status === "done" && !isDueNow;
+
+    let bucket: WorkLearningDecayBucket;
+    if (isDueNow) bucket = "due_now";
+    else if (rawDaysUntil <= 1) bucket = "within24h";
+    else if (rawDaysUntil <= 7) bucket = "within7d";
+    else if (rawDaysUntil <= 14) bucket = "within14d";
+    else bucket = "stable";
+
+    const unmetPrerequisiteIds = dataset.edges
+      .filter((e) => e.kind === "blocks" && e.toId === work.id)
+      .map((e) => e.fromId)
+      .filter((fromId) => {
+        const prereq = dataset.works.find((w) => w.id === fromId);
+        return !prereq || prereq.status !== "done";
+      })
+      .sort((a, b) => a.localeCompare(b));
+    const prerequisitesSatisfied = unmetPrerequisiteIds.length === 0;
+
+    const item: WorkLearningDeckItemDto = {
+      work,
+      stabilityDays,
+      targetRetrievability,
+      retrievability,
+      elapsedDays: round4(elapsedDays),
+      daysUntilTarget,
+      hoursUntilTarget,
+      dueAt,
+      reviewCount,
+      bucket,
+      isDueNow,
+      isMastered,
+      unmetPrerequisiteIds,
+      prerequisitesSatisfied,
+    };
+
+    retentionSum += rawR;
+    if (isMastered) mastered += 1;
+    if (bucket === "due_now") dueNow.push(item);
+    else if (bucket === "within24h") within24h.push(item);
+    else if (bucket === "within7d") within7d.push(item);
+    else if (bucket === "within14d") within14d.push(item);
+    else stable.push(item);
+
+    if (work.status !== "done" && prerequisitesSatisfied) {
+      prerequisiteFrontier.push(item);
+    }
+  }
+
+  dueNow.sort(
+    (a, b) =>
+      a.retrievability - b.retrievability ||
+      b.work.priorityScore - a.work.priorityScore ||
+      a.work.id.localeCompare(b.work.id),
+  );
+  const sortBySoonest = (a: WorkLearningDeckItemDto, b: WorkLearningDeckItemDto) =>
+    a.hoursUntilTarget - b.hoursUntilTarget || a.work.id.localeCompare(b.work.id);
+  within24h.sort(sortBySoonest);
+  within7d.sort(sortBySoonest);
+  within14d.sort(sortBySoonest);
+  stable.sort(sortBySoonest);
+  prerequisiteFrontier.sort(
+    (a, b) =>
+      (a.work.status === "ready" ? 0 : 1) - (b.work.status === "ready" ? 0 : 1) ||
+      b.work.priorityScore - a.work.priorityScore ||
+      a.work.id.localeCompare(b.work.id),
+  );
+
+  const total = decayingWorks.length;
+  return {
+    lens: "learning",
+    generatedAt: nowIso,
+    dueNow,
+    tide: { within24h, within7d, within14d, stable },
+    stats: {
+      total,
+      mastered,
+      dueNowCount: dueNow.length,
+      averageRetention:
+        total > 0 ? round4(Math.min(1, Math.max(0, retentionSum / total))) : 0,
+    },
+    prerequisiteFrontier,
+  };
+}
+
+function readMockCheckInTimestamps(
+  cs: Readonly<Record<string, unknown>>,
+): string[] {
+  if (!Array.isArray(cs.checkIns)) return [];
+  return cs.checkIns.filter(
+    (entry): entry is string =>
+      typeof entry === "string" && Number.isFinite(Date.parse(entry)),
+  );
+}
+
+function buildMockLifeLens(
+  dataset: MockWorkDataset,
+  nowMs: number = Date.now(),
+): WorkLifeLensView {
+  const nowIso = new Date(nowMs).toISOString();
+  const sevenDaysAgoMs = nowMs - 7 * MS_PER_DAY;
+  const recurringWorks = dataset.works.filter(
+    (w) =>
+      w.cadence === "recurring" &&
+      w.status !== "superseded" &&
+      w.status !== "composted",
+  );
+
+  const rhythms: WorkLifeRhythmItemDto[] = [];
+  const pillarMap = new Map<
+    string,
+    {
+      totalRhythms: number;
+      dueForGentleNudge: number;
+      recentCheckIns7d: number;
+      activeStreaks: number;
+      streakSum: number;
+    }
+  >();
+  let totalCheckIns7d = 0;
+
+  for (const work of recurringWorks) {
+    const cs = work.cadenceState;
+    const pillar =
+      typeof work.traits.pillar === "string" && work.traits.pillar.trim()
+        ? work.traits.pillar.trim()
+        : "general";
+    const intervalDays =
+      typeof cs.intervalDays === "number" && Number.isFinite(cs.intervalDays)
+        ? Math.max(1, Math.min(365, cs.intervalDays))
+        : 1;
+    const rawStreak =
+      typeof cs.currentStreak === "number"
+        ? cs.currentStreak
+        : typeof cs.streak === "number"
+          ? cs.streak
+          : 0;
+    const currentStreak = Math.max(0, Math.trunc(rawStreak));
+    const bestStreak = Math.max(
+      typeof cs.bestStreak === "number" ? Math.max(0, Math.trunc(cs.bestStreak)) : 0,
+      currentStreak,
+    );
+    const skipCount =
+      typeof cs.skipCount === "number" && cs.skipCount > 0
+        ? Math.trunc(cs.skipCount)
+        : 0;
+    const checkIns = readMockCheckInTimestamps(cs);
+    const lastCompletedAt =
+      typeof cs.lastCompletedAt === "string"
+        ? cs.lastCompletedAt
+        : (checkIns[checkIns.length - 1] ?? null);
+    const lastSkippedAt =
+      typeof cs.lastSkippedAt === "string" ? cs.lastSkippedAt : null;
+    const lastCheckInAt =
+      typeof cs.lastCheckInAt === "string"
+        ? cs.lastCheckInAt
+        : (lastCompletedAt ?? lastSkippedAt);
+
+    let recentCheckIns7d = 0;
+    for (const ts of checkIns) {
+      const tsMs = Date.parse(ts);
+      if (Number.isFinite(tsMs) && tsMs >= sevenDaysAgoMs && tsMs <= nowMs) {
+        recentCheckIns7d += 1;
+      }
+    }
+    totalCheckIns7d += recentCheckIns7d;
+
+    const nextGentleWindowAt =
+      typeof cs.nextDueAt === "string" && Number.isFinite(Date.parse(cs.nextDueAt))
+        ? cs.nextDueAt
+        : lastCheckInAt && Number.isFinite(Date.parse(lastCheckInAt))
+          ? new Date(Date.parse(lastCheckInAt) + intervalDays * MS_PER_DAY).toISOString()
+          : nowIso;
+    const dueForGentleNudge =
+      work.status === "ready" || nowMs >= Date.parse(nextGentleWindowAt);
+
+    rhythms.push({
+      work,
+      pillar,
+      intervalDays,
+      currentStreak,
+      bestStreak,
+      recentCheckIns7d,
+      lastCheckInAt,
+      lastCompletedAt,
+      lastSkippedAt,
+      nextGentleWindowAt,
+      dueForGentleNudge,
+      skipCount,
+    });
+
+    const agg = pillarMap.get(pillar) ?? {
+      totalRhythms: 0,
+      dueForGentleNudge: 0,
+      recentCheckIns7d: 0,
+      activeStreaks: 0,
+      streakSum: 0,
+    };
+    agg.totalRhythms += 1;
+    if (dueForGentleNudge) agg.dueForGentleNudge += 1;
+    agg.recentCheckIns7d += recentCheckIns7d;
+    if (currentStreak > 0) agg.activeStreaks += 1;
+    agg.streakSum += currentStreak;
+    pillarMap.set(pillar, agg);
+  }
+
+  rhythms.sort(
+    (a, b) =>
+      Number(b.dueForGentleNudge) - Number(a.dueForGentleNudge) ||
+      a.pillar.localeCompare(b.pillar) ||
+      a.nextGentleWindowAt.localeCompare(b.nextGentleWindowAt),
+  );
+  const gentleNudges = rhythms.filter((r) => r.dueForGentleNudge);
+  const pillarSummary: WorkLifePillarSummaryDto[] = [...pillarMap.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([pillar, agg]) => ({
+      pillar,
+      totalRhythms: agg.totalRhythms,
+      dueForGentleNudge: agg.dueForGentleNudge,
+      recentCheckIns7d: agg.recentCheckIns7d,
+      activeStreaks: agg.activeStreaks,
+      averageStreak:
+        agg.totalRhythms > 0
+          ? Number((agg.streakSum / agg.totalRhythms).toFixed(2))
+          : 0,
+    }));
+
+  return {
+    lens: "life",
+    generatedAt: nowIso,
+    rhythms,
+    gentleNudges,
+    pillarSummary,
+    stats: {
+      totalRhythms: rhythms.length,
+      dueForGentleNudgeCount: gentleNudges.length,
+      totalCheckIns7d,
+    },
+  };
+}
+
+function classifyMockFrictionEvent(
+  event: WorkEventDto,
+  works: readonly WorkRecordDto[],
+): {
+  readonly patternKey: string;
+  readonly kind: WorkFrictionClusterKind;
+  readonly projectKey: string | null;
+  readonly summary: string;
+} | null {
+  const work = event.workId ? works.find((w) => w.id === event.workId) : undefined;
+  const projectKey =
+    (typeof event.payload.projectKey === "string" && event.payload.projectKey.trim()) ||
+    work?.projectKey ||
+    null;
+  const summary =
+    (typeof event.payload.reason === "string" && event.payload.reason.trim()) ||
+    (typeof event.payload.summary === "string" && event.payload.summary.trim()) ||
+    `${event.type} by ${event.actor}`;
+
+  if (event.type === "guard.overridden") {
+    const rawGuard =
+      typeof event.payload.guard === "string" ? event.payload.guard.trim().toLowerCase() : "unknown";
+    return {
+      patternKey: `guard:${rawGuard.replace(/[^a-z0-9]+/g, "_")}`,
+      kind: "guard_override",
+      projectKey,
+      summary,
+    };
+  }
+  if (event.type === "run.handback") {
+    const rawBucket =
+      typeof event.payload.reasonBucket === "string"
+        ? event.payload.reasonBucket.trim().toLowerCase()
+        : /watermark/i.test(summary)
+          ? "watermark"
+          : "general";
+    return {
+      patternKey: `handback:${rawBucket.replace(/[^a-z0-9]+/g, "_")}`,
+      kind: "run_handback",
+      projectKey,
+      summary,
+    };
+  }
+  if (
+    event.type === "work.contradicted" ||
+    event.type === "intake.contradiction_detected"
+  ) {
+    const scope = (projectKey ?? "global").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+    return {
+      patternKey: `contradiction:${scope}`,
+      kind: "contradiction",
+      projectKey,
+      summary,
+    };
+  }
+  if (event.type === "work.superseded") {
+    const scope = (projectKey ?? "global").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+    return {
+      patternKey: `supersede_churn:${scope}`,
+      kind: "supersede_churn",
+      projectKey,
+      summary,
+    };
+  }
+  if (event.type === "friction.recorded") {
+    const rawKind =
+      typeof event.payload.kind === "string" ? event.payload.kind.trim().toLowerCase() : "general";
+    return {
+      patternKey: `friction:${rawKind.replace(/[^a-z0-9]+/g, "_")}`,
+      kind: "friction",
+      projectKey,
+      summary,
+    };
+  }
+  return null;
+}
+
+function buildMockProposal(
+  patternKey: string,
+  kind: WorkFrictionClusterKind,
+  count: number,
+  windowDays: number,
+  sampleSummary: string,
+  evidenceEventSeqs: readonly number[],
+): WorkFrictionClusterDto["suggestedProposal"] {
+  const detail = patternKey.includes(":")
+    ? patternKey.slice(patternKey.indexOf(":") + 1)
+    : patternKey;
+  const seqStr = evidenceEventSeqs.join(", ");
+  if (kind === "run_handback") {
+    return {
+      title: `优化 Worker 上下文分片与预检，降低退回摩擦（${detail}）`,
+      rationale: `近 ${windowDays} 天内检测到 ${count} 次 '${detail}' 类型执行退回（样本：${sampleSummary}）`,
+      livingSpec: `## 双环触发依据\n- 模式键：\`${patternKey}\`\n- 频次：${count} 次（近 ${windowDays} 天）\n- 证据事件：[${seqStr}]\n\n## 改进目标\n在派发前自动裁剪大 Diff 与无关上下文指针，避免执行器反复触碰水位线退回。`,
+      acceptance: [
+        `复盘证据事件 [${seqStr}] 的上下文膨胀原因`,
+        "为大文件变更补充预检摘要或自动拆分策略",
+      ],
+    };
+  }
+  if (kind === "guard_override") {
+    return {
+      title: `校准分叉护栏阈值与默认拆分模板（${detail}）`,
+      rationale: `近 ${windowDays} 天内发生 ${count} 次 '${detail}' 护栏覆写（样本：${sampleSummary}）`,
+      livingSpec: `## 双环触发依据\n- 模式键：\`${patternKey}\`\n- 频次：${count} 次（近 ${windowDays} 天）\n- 证据事件：[${seqStr}]\n\n## 改进目标\n评估 '${detail}' 护栏阈值与跨端任务模板，减少合理并发拆分时的重复人工覆写。`,
+      acceptance: [
+        `核查护栏覆写事件 [${seqStr}] 的真实必要性`,
+        "收敛跨端任务拆分规范并更新默认护栏建议",
+      ],
+    };
+  }
+  if (kind === "contradiction") {
+    return {
+      title: `收敛 ${detail} 领域的重复架构方案冲突`,
+      rationale: `近 ${windowDays} 天内在 '${detail}' 检测到 ${count} 次规格矛盾冻结（样本：${sampleSummary}）`,
+      livingSpec: `## 双环触发依据\n- 模式键：\`${patternKey}\`\n- 频次：${count} 次（近 ${windowDays} 天）\n- 证据事件：[${seqStr}]\n\n## 改进目标\n沉淀单一权威决策产物，清理过期假设，避免后续入库反复撞车。`,
+      acceptance: [
+        `裁决并统一 '${detail}' 领域互斥决策记录`,
+        "将已废弃策略归档或标记为 superseded",
+      ],
+    };
+  }
+  return {
+    title: `治理重复出现的流程摩擦（${detail}）`,
+    rationale: `近 ${windowDays} 天内检测到 ${count} 次 '${detail}' 摩擦信号（样本：${sampleSummary}）`,
+    livingSpec: `## 双环触发依据\n- 模式键：\`${patternKey}\`\n- 证据事件：[${seqStr}]\n- 样本：${sampleSummary}`,
+    acceptance: [`定位并消除 '${detail}' 重复摩擦根因`],
+  };
+}
+
+function buildMockEvolutionLens(
+  dataset: MockWorkDataset,
+  opts?: { windowDays?: number; minOccurrences?: number; nowMs?: number },
+): WorkEvolutionLensView {
+  const nowMs = opts?.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const windowDays =
+    typeof opts?.windowDays === "number" && opts.windowDays >= 1
+      ? Math.min(365, Math.trunc(opts.windowDays))
+      : 30;
+  const minOccurrences =
+    typeof opts?.minOccurrences === "number" && opts.minOccurrences >= 1
+      ? Math.min(100, Math.trunc(opts.minOccurrences))
+      : 2;
+  const cutoffMs = nowMs - windowDays * MS_PER_DAY;
+
+  const groups = new Map<
+    string,
+    {
+      kind: WorkFrictionClusterKind;
+      count: number;
+      projectKey: string | null;
+      seqs: number[];
+      firstSeenAt: string;
+      lastSeenAt: string;
+      sampleSummary: string;
+    }
+  >();
+
+  for (const ev of dataset.events) {
+    const tsMs = Date.parse(ev.ts);
+    if (!Number.isFinite(tsMs) || tsMs < cutoffMs || tsMs > nowMs) continue;
+    const classified = classifyMockFrictionEvent(ev, dataset.works);
+    if (!classified) continue;
+    const existing = groups.get(classified.patternKey);
+    if (existing) {
+      existing.count += 1;
+      existing.seqs.push(ev.seq);
+      existing.lastSeenAt = ev.ts;
+      existing.sampleSummary = classified.summary;
+      if (!existing.projectKey && classified.projectKey) {
+        existing.projectKey = classified.projectKey;
+      }
+    } else {
+      groups.set(classified.patternKey, {
+        kind: classified.kind,
+        count: 1,
+        projectKey: classified.projectKey,
+        seqs: [ev.seq],
+        firstSeenAt: ev.ts,
+        lastSeenAt: ev.ts,
+        sampleSummary: classified.summary,
+      });
+    }
+  }
+
+  const clusters: WorkFrictionClusterDto[] = [];
+  for (const [patternKey, agg] of groups) {
+    if (agg.count < minOccurrences) continue;
+    const evidenceEventSeqs = agg.seqs.slice(-20);
+    clusters.push({
+      patternKey,
+      kind: agg.kind,
+      count: agg.count,
+      projectKey: agg.projectKey,
+      evidenceEventSeqs,
+      firstSeenAt: agg.firstSeenAt,
+      lastSeenAt: agg.lastSeenAt,
+      sampleSummary: agg.sampleSummary,
+      suggestedProposal: buildMockProposal(
+        patternKey,
+        agg.kind,
+        agg.count,
+        windowDays,
+        agg.sampleSummary,
+        evidenceEventSeqs,
+      ),
+    });
+  }
+  clusters.sort(
+    (a, b) =>
+      b.count - a.count ||
+      b.lastSeenAt.localeCompare(a.lastSeenAt) ||
+      a.patternKey.localeCompare(b.patternKey),
+  );
+
+  const openWorks = dataset.works.filter(
+    (w) =>
+      w.status !== "done" && w.status !== "superseded" && w.status !== "composted",
+  );
+  const openMetaWorks = openWorks.filter(
+    (w) => w.traits.metaWork === true || w.traits.lens === "evolution",
+  );
+  const activePatterns = new Set<string>();
+  for (const w of openWorks) {
+    if (typeof w.traits.frictionPattern === "string" && w.traits.frictionPattern) {
+      activePatterns.add(w.traits.frictionPattern);
+    }
+  }
+  const unaddressedClusters = clusters.filter(
+    (c) => !activePatterns.has(c.patternKey),
+  );
+  const totalFrictionEvents = clusters.reduce((sum, c) => sum + c.count, 0);
+
+  return {
+    lens: "evolution",
+    generatedAt: nowIso,
+    windowDays,
+    minOccurrences,
+    clusters,
+    openMetaWorks,
+    unaddressedClusters,
+    stats: {
+      clusterCount: clusters.length,
+      openMetaWorkCount: openMetaWorks.length,
+      unaddressedClusterCount: unaddressedClusters.length,
+      totalFrictionEvents,
+    },
+  };
+}
+
 function createRichMockDataset(): MockWorkDataset {
+  const nowMs = Date.now();
+  const daysAgo = (days: number): string =>
+    new Date(nowMs - days * MS_PER_DAY).toISOString();
+  const hoursAgo = (hours: number): string =>
+    new Date(nowMs - hours * MS_PER_HOUR).toISOString();
+  const hoursFromNow = (hours: number): string =>
+    new Date(nowMs + hours * MS_PER_HOUR).toISOString();
+
   const mounts: Record<string, WorkMountDto> = {
     mnt_metis_repo: {
       id: "mnt_metis_repo",
@@ -567,10 +1170,13 @@ function createRichMockDataset(): MockWorkDataset {
       cadence: "decaying",
       cadenceState: {
         stabilityDays: 4.2,
+        targetRetrievability: 0.9,
         difficulty: 5.8,
+        reviewCount: 3,
         reps: 3,
         lapses: 1,
-        nextReviewAt: "2026-12-21T12:00:00.000Z",
+        lastReviewedAt: daysAgo(4.2),
+        nextReviewAt: hoursAgo(1),
       },
       autonomy: "off",
       prototypeMode: false,
@@ -582,8 +1188,124 @@ function createRichMockDataset(): MockWorkDataset {
       priorityScore: 78,
       ttlAt: null,
       revision: 3,
-      createdAt: "2026-12-10T14:00:00.000Z",
-      updatedAt: "2026-12-21T08:00:00.000Z",
+      createdAt: daysAgo(12),
+      updatedAt: hoursAgo(3),
+    },
+    {
+      id: "wrk_learn_tokio_select",
+      title: "Tokio select! 取消安全性（Cancel Safety）与状态机重入",
+      summary: "FSRS 24h 衰减潮汐 · 预计明日降至 90% 保持率阈值",
+      livingSpec:
+        "区分 `AsyncReadExt::read`（取消安全）与 `read_exact`（非取消安全），掌握将有状态 Future 移到循环外 `tokio::pin!` 的标准模式。",
+      status: "done",
+      cadence: "decaying",
+      cadenceState: {
+        stabilityDays: 2.5,
+        targetRetrievability: 0.9,
+        reviewCount: 4,
+        reps: 4,
+        lapses: 0,
+        lastReviewedAt: daysAgo(1.9),
+      },
+      autonomy: "off",
+      prototypeMode: false,
+      workspaceMountId: null,
+      projectKey: "learning",
+      acceptance: ["列举 3 个常见非取消安全异步方法及其改写方案"],
+      anchors: [],
+      traits: { domain: "learning", lens: "learning" },
+      priorityScore: 70,
+      ttlAt: null,
+      revision: 4,
+      createdAt: daysAgo(18),
+      updatedAt: daysAgo(1.9),
+    },
+    {
+      id: "wrk_learn_send_sync",
+      title: "Rust Send / Sync 自动 Trait 边界与跨线程所有权证明",
+      summary: "前置概念已掌握，当前处于前置已就绪前沿，随时可深入复习",
+      livingSpec:
+        "理解 `T: Sync ⇔ &T: Send` 的对称关系，以及 `Rc` / `RefCell` / `MutexGuard` 为何分别缺失 `Send` 或 `Sync`。",
+      status: "shaping",
+      cadence: "decaying",
+      cadenceState: {
+        stabilityDays: 6.0,
+        targetRetrievability: 0.9,
+        reviewCount: 2,
+        reps: 2,
+        lapses: 0,
+        lastReviewedAt: daysAgo(2.0),
+      },
+      autonomy: "off",
+      prototypeMode: false,
+      workspaceMountId: null,
+      projectKey: "learning",
+      acceptance: ["能用最小反例解释为何 MutexGuard 不是 Send"],
+      anchors: [],
+      traits: { domain: "learning", lens: "learning" },
+      priorityScore: 66,
+      ttlAt: null,
+      revision: 2,
+      createdAt: daysAgo(9),
+      updatedAt: daysAgo(2.0),
+    },
+    {
+      id: "wrk_learn_async_drop",
+      title: "SQLite WAL 写前日志与并发读写隔离机制",
+      summary: "FSRS 14d 潮汐 · 记忆保持率良好，将在 10 天后进入下轮巩固",
+      livingSpec:
+        "梳理 WAL Checkpoint（PASSIVE / FULL / RESTART / TRUNCATE）与单写多读快照隔离的边界条件。",
+      status: "done",
+      cadence: "decaying",
+      cadenceState: {
+        stabilityDays: 12.0,
+        targetRetrievability: 0.9,
+        reviewCount: 5,
+        reps: 5,
+        lapses: 0,
+        lastReviewedAt: daysAgo(2.0),
+      },
+      autonomy: "off",
+      prototypeMode: false,
+      workspaceMountId: null,
+      projectKey: "learning",
+      acceptance: ["准确解释 WAL 膨胀时的 checkpoint 触发条件"],
+      anchors: [],
+      traits: { domain: "learning", lens: "learning" },
+      priorityScore: 62,
+      ttlAt: null,
+      revision: 5,
+      createdAt: daysAgo(30),
+      updatedAt: daysAgo(2.0),
+    },
+    {
+      id: "wrk_learn_sqlite_wal",
+      title: "OKLCH 感知均匀色彩空间与明暗主题对比度设计",
+      summary: "FSRS 稳定记忆 · 稳定度 30 天，已牢固掌握",
+      livingSpec:
+        "利用 OKLCH 恒定感知亮度 L 构建暗/浅双主题语义令牌，配合 `color-mix(in oklch, ...)` 保持一致可读对比度。",
+      status: "done",
+      cadence: "decaying",
+      cadenceState: {
+        stabilityDays: 30.0,
+        targetRetrievability: 0.9,
+        reviewCount: 6,
+        reps: 6,
+        lapses: 0,
+        lastReviewedAt: daysAgo(2.0),
+      },
+      autonomy: "off",
+      prototypeMode: false,
+      workspaceMountId: null,
+      projectKey: "learning",
+      acceptance: ["零硬编码 hex/rgb，纯语义令牌完成暗/浅双主题对比校验"],
+      anchors: [],
+      traits: { domain: "learning", lens: "learning" },
+      priorityScore: 58,
+      ttlAt: null,
+      revision: 6,
+      createdAt: daysAgo(45),
+      updatedAt: daysAgo(2.0),
     },
     {
       id: "wrk_mobile_sync",
@@ -613,19 +1335,126 @@ function createRichMockDataset(): MockWorkDataset {
       livingSpec: "核对本周所有已堆肥原型的教训沉淀，确认关键文档与密钥备份均已完成。",
       status: "active",
       cadence: "recurring",
-      cadenceState: { cron: "0 20 * * 0", streak: 6, lastCompletedAt: "2026-12-14T12:00:00.000Z" },
+      cadenceState: {
+        cron: "0 20 * * 0",
+        gentle: true,
+        intervalDays: 7,
+        streak: 6,
+        currentStreak: 6,
+        bestStreak: 6,
+        skipCount: 0,
+        checkIns: [daysAgo(6.5)],
+        lastCompletedAt: daysAgo(6.5),
+        lastCheckInAt: daysAgo(6.5),
+        nextDueAt: hoursAgo(3),
+      },
       autonomy: "off",
       prototypeMode: false,
       workspaceMountId: null,
       projectKey: "life",
       acceptance: ["完成一次 sqlite integrity_check", "清理超过 30 天无活动草稿"],
       anchors: [],
-      traits: { domain: "life", lens: "life" },
+      traits: { domain: "life", lens: "life", pillar: "craft" },
       priorityScore: 55,
       ttlAt: null,
       revision: 6,
-      createdAt: "2026-11-01T12:00:00.000Z",
-      updatedAt: "2026-12-21T09:00:00.000Z",
+      createdAt: daysAgo(45),
+      updatedAt: hoursAgo(4),
+    },
+    {
+      id: "wrk_life_walk",
+      title: "每日傍晚 30 分钟户外快走与肩颈放松",
+      summary: "宽容生活节律 · 连续 4 天（最佳 9 天），状态欠佳可温和跳过零逾期债",
+      livingSpec: "单实体持久化节律：完成即累加连胜，温和跳过不产生逾期欠账且保留历史最佳连胜记录。",
+      status: "active",
+      cadence: "recurring",
+      cadenceState: {
+        gentle: true,
+        intervalDays: 1,
+        currentStreak: 4,
+        bestStreak: 9,
+        skipCount: 1,
+        checkIns: [daysAgo(4.1), daysAgo(3.1), daysAgo(2.1), daysAgo(1.1)],
+        lastCompletedAt: daysAgo(1.1),
+        lastCheckInAt: daysAgo(1.1),
+        nextDueAt: hoursAgo(2),
+      },
+      autonomy: "off",
+      prototypeMode: false,
+      workspaceMountId: null,
+      projectKey: "life",
+      acceptance: ["离开屏幕步行至少 25 分钟"],
+      anchors: [],
+      traits: { domain: "life", lens: "life", pillar: "health" },
+      priorityScore: 52,
+      ttlAt: null,
+      revision: 12,
+      createdAt: daysAgo(30),
+      updatedAt: hoursAgo(2),
+    },
+    {
+      id: "wrk_life_reading",
+      title: "睡前 20 分钟非技术纸质书阅读",
+      summary: "周期节律 · 今日已完成打卡，下一次温和窗口为明晚",
+      livingSpec: "睡前切换阅读节奏，远离工作流提示音，温和维系长期专注力。",
+      status: "done",
+      cadence: "recurring",
+      cadenceState: {
+        gentle: true,
+        intervalDays: 1,
+        currentStreak: 3,
+        bestStreak: 5,
+        skipCount: 0,
+        checkIns: [daysAgo(2.2), daysAgo(1.2), hoursAgo(2)],
+        lastCompletedAt: hoursAgo(2),
+        lastCheckInAt: hoursAgo(2),
+        nextDueAt: hoursFromNow(22),
+      },
+      autonomy: "off",
+      prototypeMode: false,
+      workspaceMountId: null,
+      projectKey: "life",
+      acceptance: ["安静阅读 20 分钟"],
+      anchors: [],
+      traits: { domain: "life", lens: "life", pillar: "mind" },
+      priorityScore: 48,
+      ttlAt: null,
+      revision: 8,
+      createdAt: daysAgo(20),
+      updatedAt: hoursAgo(2),
+    },
+    {
+      id: "wrk_meta_contradiction_metis",
+      title: "收敛 metis 领域的重复架构方案冲突",
+      summary: "双环自演化 MetaWork · 由重复方案矛盾事件聚簇自动沉淀，等待审视落地",
+      livingSpec:
+        "## 双环触发依据\n- 模式键：`contradiction:metis`\n- 证据事件：`#2, #10`\n\n## 改进目标\n统一鉴权与会话协议的单一权威决策记录，减少后续入库冲突冻结。",
+      status: "shaping",
+      cadence: "once",
+      cadenceState: {},
+      autonomy: "observe",
+      prototypeMode: false,
+      workspaceMountId: null,
+      projectKey: "metis",
+      acceptance: [
+        "核验鉴权协议 ADR 与旧客户端兼容边界",
+        "将已废弃 Cookie 策略标记 superseded",
+      ],
+      anchors: [],
+      traits: {
+        domain: "evolution",
+        lens: "evolution",
+        metaWork: true,
+        frictionPattern: "contradiction:metis",
+        frictionKind: "contradiction",
+        occurrenceCount: 2,
+        evidenceEventSeqs: [2, 10],
+      },
+      priorityScore: 64,
+      ttlAt: null,
+      revision: 1,
+      createdAt: daysAgo(1),
+      updatedAt: hoursAgo(5),
     },
     {
       id: "wrk_shape_zero",
@@ -700,6 +1529,13 @@ function createRichMockDataset(): MockWorkDataset {
       kind: "relates_to",
       reason: "移动端缓存模型将直接支撑单手收件箱手势交互",
       createdAt: "2026-12-21T07:45:00.000Z",
+    },
+    {
+      fromId: "wrk_learn_sqlite_wal",
+      toId: "wrk_learn_send_sync",
+      kind: "blocks",
+      reason: "前置基础概念已掌握，解锁下一前置前沿主题",
+      createdAt: daysAgo(8),
     },
   ];
 
@@ -825,17 +1661,22 @@ function createRichMockDataset(): MockWorkDataset {
     {
       seq: 2,
       id: "evt_002",
-      ts: "2026-12-21T10:30:00.000Z",
+      ts: daysAgo(3),
       workId: "wrk_conflict_auth",
       runId: null,
       actor: "intake-funnel",
-      type: "work.contradiction_frozen",
-      payload: { peerWorkId: "wrk_peer_cookie", confidence: 0.91 },
+      type: "intake.contradiction_detected",
+      payload: {
+        peerWorkId: "wrk_peer_cookie",
+        projectKey: "metis",
+        reason: "短期滚动 Token 与进程 LaunchToken 策略互斥",
+        confidence: 0.91,
+      },
     },
     {
       seq: 3,
       id: "evt_003",
-      ts: "2026-12-21T11:00:00.000Z",
+      ts: daysAgo(2),
       workId: "wrk_review_ipc",
       runId: "run_work_01",
       actor: "metis-host",
@@ -845,12 +1686,95 @@ function createRichMockDataset(): MockWorkDataset {
     {
       seq: 4,
       id: "evt_004",
-      ts: "2026-12-21T11:18:00.000Z",
+      ts: daysAgo(1),
       workId: "wrk_review_ipc",
       runId: "run_work_01",
       actor: "metis-host",
       type: "work.transitioned",
       payload: { fromStatus: "active", toStatus: "review" },
+    },
+    {
+      seq: 5,
+      id: "evt_005",
+      ts: daysAgo(6),
+      workId: "wrk_review_ipc",
+      runId: "run_work_01",
+      actor: "worker-1",
+      type: "run.handback",
+      payload: {
+        projectKey: "metis",
+        reasonBucket: "watermark",
+        reason: "大 Diff 审阅触及 0.72 上下文水位线自动交还",
+      },
+    },
+    {
+      seq: 6,
+      id: "evt_006",
+      ts: daysAgo(4),
+      workId: "wrk_conflict_auth",
+      runId: "run_work_01",
+      actor: "worker-2",
+      type: "run.handback",
+      payload: {
+        projectKey: "metis",
+        reasonBucket: "watermark",
+        reason: "多文件鉴权重构日志超出单轮上下文预算",
+      },
+    },
+    {
+      seq: 7,
+      id: "evt_007",
+      ts: daysAgo(1.5),
+      workId: "wrk_review_ipc",
+      runId: "run_work_01",
+      actor: "worker-1",
+      type: "run.handback",
+      payload: {
+        projectKey: "metis",
+        reasonBucket: "watermark",
+        reason: "全量测试日志回灌导致上下文水位线超限",
+      },
+    },
+    {
+      seq: 8,
+      id: "evt_008",
+      ts: daysAgo(5),
+      workId: "wrk_review_ipc",
+      runId: null,
+      actor: "human",
+      type: "guard.overridden",
+      payload: {
+        projectKey: "metis",
+        guard: "ERR_FORK_MAX_CHILDREN",
+        reason: "四端协议联调需并行拆分 5 项子任务",
+      },
+    },
+    {
+      seq: 9,
+      id: "evt_009",
+      ts: daysAgo(2.2),
+      workId: "wrk_mobile_sync",
+      runId: null,
+      actor: "human",
+      type: "guard.overridden",
+      payload: {
+        projectKey: "metis",
+        guard: "ERR_FORK_MAX_CHILDREN",
+        reason: "跨端发布核验清单超过默认子项上限",
+      },
+    },
+    {
+      seq: 10,
+      id: "evt_010",
+      ts: daysAgo(1.2),
+      workId: "wrk_conflict_auth",
+      runId: null,
+      actor: "intake-funnel",
+      type: "work.contradicted",
+      payload: {
+        projectKey: "metis",
+        reason: "旧版移动端静态 Cookie 假设与短 Token 轮换冲突",
+      },
     },
   ];
 
@@ -863,7 +1787,7 @@ function createRichMockDataset(): MockWorkDataset {
     events,
     mounts,
     qaAnswers: {},
-    nextSeq: 5,
+    nextSeq: 11,
     nextId: 100,
   };
 }
@@ -946,6 +1870,9 @@ type MockWorkMethods = Pick<
   | "runWorkHygiene"
   | "mountWorkWorkspace"
   | "recallWorks"
+  | "getWorkLens"
+  | "recordWorkLifeCheckIn"
+  | "evolveWork"
 >;
 
 export function createMockWorkActions(
@@ -1072,6 +1999,15 @@ export function createMockWorkActions(
       }
       if (filter?.cadence) {
         items = items.filter((w) => w.cadence === filter.cadence);
+      }
+      if (filter?.lens) {
+        const targetLens = filter.lens.trim().toLowerCase();
+        items = items.filter(
+          (w) =>
+            (typeof w.traits.lens === "string" &&
+              w.traits.lens.trim().toLowerCase() === targetLens) ||
+            (targetLens === "evolution" && w.traits.metaWork === true),
+        );
       }
       if (filter?.projectKey ?? filter?.project) {
         const pk = filter?.projectKey ?? filter?.project;
@@ -1357,7 +2293,8 @@ export function createMockWorkActions(
           updated = { ...updated, status: "ready" };
         }
       } else if (req.action === "review_rating") {
-        const reps = Number(cur.cadenceState.reps ?? 0) + 1;
+        const reps =
+          Number(cur.cadenceState.reviewCount ?? cur.cadenceState.reps ?? 0) + 1;
         const mult = req.rating === "again" ? 0.5 : req.rating === "hard" ? 1.2 : req.rating === "easy" ? 2.4 : 1.7;
         const stabilityDays = Number(
           Math.max(1, Number(cur.cadenceState.stabilityDays ?? 2) * mult).toFixed(1),
@@ -1367,6 +2304,7 @@ export function createMockWorkActions(
           status: req.rating === "again" ? "ready" : "done",
           cadenceState: {
             ...cur.cadenceState,
+            reviewCount: reps,
             reps,
             stabilityDays,
             lastRating: req.rating ?? "good",
@@ -1719,6 +2657,277 @@ export function createMockWorkActions(
           hits,
         },
       };
+    },
+
+    async getWorkLens(nodeId, query) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) return { ok: true, supported: false };
+      const normalized: WorkLensQuery =
+        typeof query === "string" ? { kind: query } : query;
+      let data: WorkLensResponse;
+      if (normalized.kind === "learning") {
+        data = { ok: true, kind: "learning", view: buildMockLearningLens(ds) };
+      } else if (normalized.kind === "life") {
+        data = { ok: true, kind: "life", view: buildMockLifeLens(ds) };
+      } else {
+        data = {
+          ok: true,
+          kind: "evolution",
+          view: buildMockEvolutionLens(ds, {
+            windowDays: normalized.windowDays,
+            minOccurrences: normalized.minOccurrences,
+          }),
+        };
+      }
+      return { ok: true, supported: true, data };
+    },
+
+    async recordWorkLifeCheckIn(nodeId, req: WorkLifeCheckInRequest) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持 Metis Work OS",
+        };
+      }
+      const workId = (req.workId ?? req.id) as WorkId | undefined;
+      const idx = ds.works.findIndex((w) => w.id === workId);
+      if (idx === -1) {
+        return {
+          ok: false,
+          code: "ERR_NOT_FOUND",
+          error: `Work not found: ${String(workId)}`,
+        };
+      }
+      const cur = ds.works[idx]!;
+      if (cur.cadence !== "recurring") {
+        return {
+          ok: false,
+          code: "ERR_INVALID_INPUT",
+          error: `recordLifeCheckIn requires cadence='recurring' (got '${cur.cadence}')`,
+        };
+      }
+      if (cur.status === "superseded" || cur.status === "composted") {
+        return {
+          ok: false,
+          code: "ERR_INVALID_INPUT",
+          error: `Cannot check in to archived work ${cur.id}`,
+        };
+      }
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const cs = cur.cadenceState;
+      const intervalDays =
+        typeof cs.intervalDays === "number" && Number.isFinite(cs.intervalDays)
+          ? Math.max(1, Math.min(365, cs.intervalDays))
+          : 1;
+      const nextDueAt = new Date(nowMs + intervalDays * MS_PER_DAY).toISOString();
+      const prevStreak =
+        typeof cs.currentStreak === "number"
+          ? Math.max(0, Math.trunc(cs.currentStreak))
+          : typeof cs.streak === "number"
+            ? Math.max(0, Math.trunc(cs.streak))
+            : 0;
+      const prevBest = Math.max(
+        typeof cs.bestStreak === "number" ? Math.max(0, Math.trunc(cs.bestStreak)) : 0,
+        prevStreak,
+      );
+      const prevSkipCount =
+        typeof cs.skipCount === "number" && cs.skipCount > 0
+          ? Math.trunc(cs.skipCount)
+          : 0;
+      const prevCheckIns = readMockCheckInTimestamps(cs);
+
+      const isCompleted = req.outcome === "completed";
+      const currentStreak = isCompleted ? prevStreak + 1 : 0;
+      const bestStreak = isCompleted ? Math.max(prevBest, currentStreak) : prevBest;
+      const skipCount = isCompleted ? prevSkipCount : prevSkipCount + 1;
+      const nextCheckIns = isCompleted
+        ? [...prevCheckIns, nowIso].slice(-30)
+        : prevCheckIns;
+
+      const updated: WorkRecordDto = {
+        ...cur,
+        status: "done",
+        cadenceState: {
+          ...cs,
+          gentle: true,
+          intervalDays,
+          currentStreak,
+          bestStreak,
+          skipCount,
+          checkIns: nextCheckIns,
+          lastCheckInAt: nowIso,
+          lastOutcome: req.outcome,
+          nextDueAt,
+          ...(isCompleted
+            ? { lastCompletedAt: nowIso }
+            : { lastSkippedAt: nowIso }),
+          ...(req.note?.trim() ? { lastNote: req.note.trim() } : {}),
+        },
+        revision: cur.revision + 1,
+        updatedAt: nowIso,
+      };
+      ds.works[idx] = updated;
+
+      const eventSeq = ds.nextSeq++;
+      const event: WorkEventDto = {
+        seq: eventSeq,
+        id: `evt_life_${eventSeq}`,
+        ts: nowIso,
+        workId: cur.id,
+        runId: null,
+        actor: req.actor?.trim() || "human",
+        type: "life.checkin",
+        payload: {
+          outcome: req.outcome,
+          currentStreak,
+          bestStreak,
+          skipCount,
+          nextDueAt,
+          note: req.note?.trim() ?? "",
+        },
+      };
+      ds.events.push(event);
+      syncNodeState(nodeId);
+
+      const result: WorkLifeCheckInResponse = {
+        ok: true,
+        work: updated,
+        card: buildCardForWork(updated, ds),
+        outcome: req.outcome,
+        currentStreak,
+        bestStreak,
+        nextGentleWindowAt: nextDueAt,
+        event,
+      };
+      return { ok: true, result };
+    },
+
+    async evolveWork(nodeId, req?: WorkEvolveRequest) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持 Metis Work OS",
+        };
+      }
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const beforeView = buildMockEvolutionLens(ds, {
+        windowDays: req?.windowDays,
+        minOccurrences: req?.minOccurrences,
+        nowMs,
+      });
+
+      if (req?.propose !== true) {
+        const result: WorkEvolveResponse = {
+          ok: true,
+          proposed: false,
+          generatedAt: beforeView.generatedAt,
+          windowDays: beforeView.windowDays,
+          minOccurrences: beforeView.minOccurrences,
+          clusters: beforeView.clusters,
+          createdWorks: [],
+          skippedPatterns: [],
+          view: beforeView,
+        };
+        return { ok: true, result };
+      }
+
+      const existingPatterns = new Set<string>();
+      for (const w of ds.works) {
+        if (w.status === "done" || w.status === "superseded" || w.status === "composted") {
+          continue;
+        }
+        if (typeof w.traits.frictionPattern === "string" && w.traits.frictionPattern) {
+          existingPatterns.add(w.traits.frictionPattern);
+        }
+      }
+
+      const createdWorks: WorkRecordDto[] = [];
+      const skippedPatterns: string[] = [];
+      const actor = req.actor?.trim() || "lens:evolution";
+
+      for (const cluster of beforeView.clusters) {
+        if (existingPatterns.has(cluster.patternKey)) {
+          skippedPatterns.push(cluster.patternKey);
+          continue;
+        }
+        const id = `wrk_meta_${++ds.nextId}` as WorkId;
+        const metaWork: WorkRecordDto = {
+          id,
+          title: cluster.suggestedProposal.title,
+          summary: cluster.suggestedProposal.rationale,
+          livingSpec: cluster.suggestedProposal.livingSpec,
+          status: "shaping",
+          cadence: "once",
+          cadenceState: {},
+          autonomy: "observe",
+          prototypeMode: false,
+          workspaceMountId: null,
+          projectKey: cluster.projectKey ?? "metis-system",
+          acceptance: [...cluster.suggestedProposal.acceptance],
+          anchors: [],
+          traits: {
+            domain: "evolution",
+            lens: "evolution",
+            metaWork: true,
+            frictionPattern: cluster.patternKey,
+            frictionKind: cluster.kind,
+            occurrenceCount: cluster.count,
+            evidenceEventSeqs: [...cluster.evidenceEventSeqs],
+          },
+          priorityScore: 68,
+          ttlAt: null,
+          revision: 1,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        ds.works.unshift(metaWork);
+        const seq = ds.nextSeq++;
+        ds.events.push({
+          seq,
+          id: `evt_evolve_${seq}`,
+          ts: nowIso,
+          workId: id,
+          runId: null,
+          actor,
+          type: "evolution.meta_work_proposed",
+          payload: {
+            patternKey: cluster.patternKey,
+            kind: cluster.kind,
+            count: cluster.count,
+            evidenceEventSeqs: cluster.evidenceEventSeqs,
+          },
+        });
+        existingPatterns.add(cluster.patternKey);
+        createdWorks.push(metaWork);
+      }
+
+      if (createdWorks.length > 0) {
+        syncNodeState(nodeId);
+      }
+      const afterView = buildMockEvolutionLens(ds, {
+        windowDays: beforeView.windowDays,
+        minOccurrences: beforeView.minOccurrences,
+        nowMs,
+      });
+
+      const result: WorkEvolveResponse = {
+        ok: true,
+        proposed: true,
+        generatedAt: nowIso,
+        windowDays: beforeView.windowDays,
+        minOccurrences: beforeView.minOccurrences,
+        clusters: beforeView.clusters,
+        createdWorks,
+        skippedPatterns,
+        view: afterView,
+      };
+      return { ok: true, result };
     },
   };
 }

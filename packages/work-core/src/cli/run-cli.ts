@@ -84,10 +84,15 @@ const VALUE_FLAGS = new Set([
   'rating',
   'role',
   'max-bytes',
+  'note',
+  'window-days',
+  'min',
 ])
 
 const DECAYING_REVIEW_RATINGS = ['again', 'hard', 'good', 'easy'] as const
 const INHERIT_EDGE_KINDS = ['discovered_from', 'supersedes'] as const
+const LENS_KINDS = ['learning', 'life', 'evolution'] as const
+type LensKind = (typeof LENS_KINDS)[number]
 
 function hasJsonFlagBeforeTerminator(argv: readonly string[]): boolean {
   for (const token of argv) {
@@ -250,6 +255,9 @@ function renderHelpText(): string {
     '  unmount <workId>                       Detach a workspace mount from a work item',
     '  hygiene                                Reconcile anchors, expire TTLs, re-awaken cadences',
     '  digest                                 Render L2 digest, review backpressure & action cards',
+    '  lens <learning|life|evolution>         Project a zero-table userland lens view',
+    '  checkin <workId> [--skip] [--note T]   Record a forgiving recurring habit check-in',
+    '  evolve [--propose] [--window-days N]   Cluster friction signals (and optionally propose MetaWorks)',
     '  recall <query> [--work ID]             Search works and artifacts via MemoryPort (FTS5/LIKE)',
     '  mcp [--role R] [--work ID]             Serve local 4-verb MCP server over stdio JSON-RPC 2.0',
     '',
@@ -759,6 +767,122 @@ export async function runWorkCli(
             `  Ready frontier: ${digest.topReady.length} | Conflicts: ${digest.conflictCards.length} | Stale works: ${digest.staleWorkIds.length}`,
           ].join('\n'),
         )
+      }
+
+      case 'lens': {
+        const lensKind = parseEnumValue<LensKind>(parsed.positional[1], LENS_KINDS, 'lens')
+        if (!lensKind) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            'Usage: metis work lens <learning|life|evolution> [--json]',
+          )
+        }
+        if (lensKind === 'learning') {
+          const view = kernel.getLearningLens()
+          const lines = [
+            `Learning Lens (${view.generatedAt})`,
+            `  Total: ${view.stats.total} | Mastered: ${view.stats.mastered} | Due now: ${view.stats.dueNowCount} | Avg retention: ${Math.round(view.stats.averageRetention * 100)}%`,
+            `  Tide: <=24h=${view.tide.within24h.length}, <=7d=${view.tide.within7d.length}, <=14d=${view.tide.within14d.length}, stable=${view.tide.stable.length}`,
+            `  Prerequisite frontier: ${view.prerequisiteFrontier.length}`,
+          ]
+          for (const item of view.dueNow.slice(0, 10)) {
+            lines.push(
+              `  [DUE] ${item.work.id}  R=${Math.round(item.retrievability * 100)}%  S=${item.stabilityDays}d  ${item.work.title}`,
+            )
+          }
+          return respond(view, lines.join('\n'))
+        }
+        if (lensKind === 'life') {
+          const view = kernel.getLifeLens()
+          const lines = [
+            `Life Rhythm Lens (${view.generatedAt})`,
+            `  Rhythms: ${view.stats.totalRhythms} | Gentle nudges: ${view.stats.dueForGentleNudgeCount} | Check-ins (7d): ${view.stats.totalCheckIns7d}`,
+          ]
+          for (const pillar of view.pillarSummary) {
+            lines.push(
+              `  [${pillar.pillar}] rhythms=${pillar.totalRhythms} nudges=${pillar.dueForGentleNudge} checkIns7d=${pillar.recentCheckIns7d}`,
+            )
+          }
+          for (const item of view.rhythms.slice(0, 10)) {
+            lines.push(
+              `  ${item.dueForGentleNudge ? '[NUDGE]' : '[OK]   '} ${item.work.id}  streak=${item.currentStreak} (best=${item.bestStreak})  ${item.work.title}`,
+            )
+          }
+          return respond(view, lines.join('\n'))
+        }
+        const windowDays = parsePositiveIntFlag(getFlag(parsed, 'window-days'), 'window-days')
+        const minOccurrences = parsePositiveIntFlag(getFlag(parsed, 'min'), 'min')
+        const view = kernel.getEvolutionLens({ windowDays, minOccurrences })
+        const lines = [
+          `Evolution Lens (${view.generatedAt}, window=${view.windowDays}d, min=${view.minOccurrences})`,
+          `  Friction clusters: ${view.stats.clusterCount} | Open MetaWorks: ${view.stats.openMetaWorkCount} | Unaddressed: ${view.stats.unaddressedClusterCount}`,
+        ]
+        for (const cluster of view.clusters.slice(0, 10)) {
+          lines.push(
+            `  [${cluster.patternKey}] x${cluster.count}  ${cluster.suggestedProposal.title}`,
+          )
+        }
+        return respond(view, lines.join('\n'))
+      }
+
+      case 'checkin': {
+        const workId = parsed.positional[1] as WorkId | undefined
+        if (!workId) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            'Usage: metis work checkin <workId> [--skip] [--note <text>] [--json]',
+          )
+        }
+        const outcome = hasBoolFlag(parsed, 'skip') ? 'skipped' : 'completed'
+        const res = kernel.recordLifeCheckIn(workId, {
+          outcome,
+          note: getFlag(parsed, 'note'),
+          actor: getFlag(parsed, 'actor') ?? 'human',
+        })
+        return respond(
+          res,
+          `Checked in ${res.work.id} (${res.outcome}): streak=${res.currentStreak} (best=${res.bestStreak}), next=${res.nextGentleWindowAt}`,
+        )
+      }
+
+      case 'evolve': {
+        const windowDays = parsePositiveIntFlag(getFlag(parsed, 'window-days'), 'window-days')
+        const minOccurrences = parsePositiveIntFlag(getFlag(parsed, 'min'), 'min')
+        const shouldPropose = hasBoolFlag(parsed, 'propose')
+
+        if (shouldPropose) {
+          const res = await kernel.proposeMetaWorks({
+            windowDays,
+            minOccurrences,
+            actor: getFlag(parsed, 'actor') ?? 'lens:evolution',
+          })
+          const lines = [
+            `Double-Loop Evolution (${res.generatedAt}, window=${res.windowDays}d, min=${res.minOccurrences})`,
+            `  Clusters: ${res.clusters.length} | Proposed MetaWorks: ${res.createdWorks.length} | Skipped existing: ${res.skippedPatterns.length}`,
+          ]
+          for (const created of res.createdWorks) {
+            lines.push(
+              `  [+] ${created.id}  [${String(created.traits.frictionPattern ?? '')}]  ${created.title}`,
+            )
+          }
+          return respond(res, lines.join('\n'))
+        }
+
+        const view = kernel.getEvolutionLens({ windowDays, minOccurrences })
+        const lines = [
+          `Double-Loop Evolution Preview (${view.generatedAt}, window=${view.windowDays}d, min=${view.minOccurrences})`,
+          `  Clusters: ${view.stats.clusterCount} | Open MetaWorks: ${view.stats.openMetaWorkCount} | Unaddressed: ${view.stats.unaddressedClusterCount}`,
+        ]
+        if (view.clusters.length === 0) {
+          lines.push('  No recurring friction clusters detected.')
+        } else {
+          for (const cluster of view.clusters.slice(0, 10)) {
+            lines.push(
+              `  [${cluster.patternKey}] x${cluster.count}  ${cluster.suggestedProposal.title}`,
+            )
+          }
+        }
+        return respond(view, lines.join('\n'))
       }
 
       case 'recall': {

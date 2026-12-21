@@ -24,6 +24,9 @@ import type {
   WorkConflictResolution,
   WorkGlassBoxCardDto,
   WorkId,
+  WorkLensKind,
+  WorkLensView,
+  WorkLifeCheckInOutcome,
   WorkMemoryHitDto,
   WorkRecordDto,
   WorkWorkspaceDriverKind,
@@ -36,12 +39,15 @@ import {
 import { WorkGlassCard } from "./WorkGlassCard";
 import { WorkGraphView } from "./WorkGraphView";
 import { WorkL3Drawer } from "./WorkL3Drawer";
+import { WorkLensPanel } from "./WorkLensPanel";
 import { WorkQaDrawer } from "./WorkQaDrawer";
 import type { SettingsTab } from "./SettingsModal";
 import {
   WORK_LENS_TABS,
   computeDigestCounters,
   filterWorksByLens,
+  formatEvolutionResultBanner,
+  resolveActiveLensKind,
   type WorkLensFilter,
 } from "./work-view-utils";
 
@@ -129,10 +135,24 @@ export function WorkView({
   const [frictionError, setFrictionError] = useState<string | null>(null);
   const [frictionBusy, setFrictionBusy] = useState(false);
 
+  // Context-triggered Lens strip state (fetched ONLY on Learning / Life / Evolution tabs)
+  const [lensView, setLensView] = useState<WorkLensView | null>(null);
+  const [lensLoading, setLensLoading] = useState(false);
+  const [lensUnsupported, setLensUnsupported] = useState(false);
+  const [lensError, setLensError] = useState<string | null>(null);
+  const [evolving, setEvolving] = useState(false);
+  const [focusedWork, setFocusedWork] = useState<{
+    readonly workId: WorkId;
+    readonly seq: number;
+  } | null>(null);
+
   const recallTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const digestReqSeqRef = useRef(0);
   const graphReqSeqRef = useRef(0);
+  const lensReqSeqRef = useRef(0);
+  const checkinReqSeqRef = useRef(0);
+  const evolveReqSeqRef = useRef(0);
   const offlineRecoveryKeyRef = useRef<string | null>(null);
 
   const effectiveHostId =
@@ -143,6 +163,12 @@ export function WorkView({
   const effectiveHostIdRef = useRef<string>(effectiveHostId);
   effectiveHostIdRef.current = effectiveHostId;
   const prevEffectiveHostIdRef = useRef<string>(effectiveHostId);
+
+  const activeLensKind = resolveActiveLensKind(lens);
+  const activeLensKindRef = useRef<WorkLensKind | null>(activeLensKind);
+  activeLensKindRef.current = activeLensKind;
+  const subViewRef = useRef<WorkSubView>(subView);
+  subViewRef.current = subView;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -227,6 +253,62 @@ export function WorkView({
     [bridge, graphDirection, graphIncludeTerminal, graphProject],
   );
 
+  const loadLensForHost = useCallback(
+    async (hostId: string, kind: WorkLensKind) => {
+      if (!hostId || !bridge.getWorkLens) {
+        if (
+          mountedRef.current &&
+          effectiveHostIdRef.current === hostId &&
+          activeLensKindRef.current === kind
+        ) {
+          setLensView(null);
+          setLensUnsupported(true);
+          setLensError(null);
+          setLensLoading(false);
+        }
+        return;
+      }
+      const seq = (lensReqSeqRef.current += 1);
+      setLensLoading(true);
+      setLensError(null);
+      try {
+        const res = await bridge.getWorkLens(hostId, { kind });
+        if (
+          !mountedRef.current ||
+          effectiveHostIdRef.current !== hostId ||
+          activeLensKindRef.current !== kind ||
+          lensReqSeqRef.current !== seq
+        ) {
+          return;
+        }
+        if (res.ok && res.supported === false) {
+          setLensView(null);
+          setLensUnsupported(true);
+          setLensError(null);
+          return;
+        }
+        if (!res.ok || !res.data) {
+          setLensUnsupported(false);
+          setLensError(res.error ?? "加载领域透镜失败");
+          return;
+        }
+        setLensUnsupported(false);
+        setLensError(null);
+        setLensView(res.data.view);
+      } finally {
+        if (
+          mountedRef.current &&
+          effectiveHostIdRef.current === hostId &&
+          activeLensKindRef.current === kind &&
+          lensReqSeqRef.current === seq
+        ) {
+          setLensLoading(false);
+        }
+      }
+    },
+    [bridge],
+  );
+
   // Sync default host when hosts hydrate from empty
   useEffect(() => {
     if (!selectedHostId && defaultHostId) {
@@ -239,6 +321,9 @@ export function WorkView({
     if (prevEffectiveHostIdRef.current === effectiveHostId) return;
     prevEffectiveHostIdRef.current = effectiveHostId;
     offlineRecoveryKeyRef.current = null;
+    lensReqSeqRef.current += 1;
+    checkinReqSeqRef.current += 1;
+    evolveReqSeqRef.current += 1;
     setBanner(null);
     setL3Target(null);
     setQaTarget(null);
@@ -251,6 +336,12 @@ export function WorkView({
     setHygieneBusy(false);
     setRefreshing(false);
     setGraphLoading(false);
+    setLensView(null);
+    setLensLoading(false);
+    setLensUnsupported(false);
+    setLensError(null);
+    setEvolving(false);
+    setFocusedWork(null);
   }, [effectiveHostId]);
 
   const activeHostStatus = activeHost?.status;
@@ -297,6 +388,37 @@ export function WorkView({
     effectiveHostId,
     hostWorkState?.status,
     loadGraphForHost,
+    subView,
+  ]);
+
+  // Context-triggered Lens fetch: ONLY when Learning / Life / Evolution tab is active
+  useEffect(() => {
+    lensReqSeqRef.current += 1;
+    setFocusedWork(null);
+    if (subView !== "cards" || !activeLensKind || !effectiveHostId) {
+      setLensView(null);
+      setLensLoading(false);
+      setLensUnsupported(false);
+      setLensError(null);
+      return;
+    }
+    if (activeHostStatus === "offline" || hostWorkStatus !== "ready") {
+      setLensView(null);
+      setLensLoading(false);
+      setLensUnsupported(false);
+      setLensError(null);
+      return;
+    }
+    setLensView(null);
+    setLensUnsupported(false);
+    setLensError(null);
+    void loadLensForHost(effectiveHostId, activeLensKind);
+  }, [
+    activeHostStatus,
+    activeLensKind,
+    effectiveHostId,
+    hostWorkStatus,
+    loadLensForHost,
     subView,
   ]);
 
@@ -377,6 +499,14 @@ export function WorkView({
       });
     }
     await loadDigestForHost(hostId);
+    if (
+      mountedRef.current &&
+      effectiveHostIdRef.current === hostId &&
+      subViewRef.current === "cards" &&
+      activeLensKindRef.current !== null
+    ) {
+      void loadLensForHost(hostId, activeLensKindRef.current);
+    }
   };
 
   const handleQuickAction = useCallback(
@@ -423,14 +553,144 @@ export function WorkView({
           return;
         }
         await loadDigestForHost(hostId);
+        if (
+          mountedRef.current &&
+          effectiveHostIdRef.current === hostId &&
+          activeLensKindRef.current
+        ) {
+          await loadLensForHost(hostId, activeLensKindRef.current);
+        }
       } finally {
         if (mountedRef.current && effectiveHostIdRef.current === hostId) {
           setBusyWorkId(null);
         }
       }
     },
-    [bridge, cardsByWorkId, effectiveHostId, loadDigestForHost, works],
+    [bridge, cardsByWorkId, effectiveHostId, loadDigestForHost, loadLensForHost, works],
   );
+
+  const handleLifeCheckIn = useCallback(
+    async (workId: WorkId, outcome: WorkLifeCheckInOutcome) => {
+      const hostId = effectiveHostId;
+      if (!hostId || !bridge.recordWorkLifeCheckIn) return;
+      const seq = (checkinReqSeqRef.current += 1);
+      setBusyWorkId(workId);
+      setBanner(null);
+      try {
+        const res = await bridge.recordWorkLifeCheckIn(hostId, {
+          workId,
+          outcome,
+        });
+        if (
+          !mountedRef.current ||
+          effectiveHostIdRef.current !== hostId ||
+          checkinReqSeqRef.current !== seq
+        ) {
+          return;
+        }
+        if (!res.ok || !res.result) {
+          setBanner({ tone: "error", text: res.error ?? "记录节律打卡失败" });
+          return;
+        }
+        const { currentStreak, bestStreak } = res.result;
+        setBanner({
+          tone: "info",
+          text:
+            outcome === "completed"
+              ? `打卡完成：连续 ${currentStreak} 次（历史最佳 ${bestStreak} 次）`
+              : `已温和跳过（零逾期债，历史最佳 ${bestStreak} 次已保留）`,
+        });
+        await loadDigestForHost(hostId);
+        if (
+          mountedRef.current &&
+          effectiveHostIdRef.current === hostId &&
+          activeLensKindRef.current === "life"
+        ) {
+          await loadLensForHost(hostId, "life");
+        }
+      } finally {
+        if (
+          mountedRef.current &&
+          effectiveHostIdRef.current === hostId &&
+          checkinReqSeqRef.current === seq
+        ) {
+          setBusyWorkId(null);
+        }
+      }
+    },
+    [bridge, effectiveHostId, loadDigestForHost, loadLensForHost],
+  );
+
+  const handleProposeEvolution = useCallback(async () => {
+    const hostId = effectiveHostId;
+    if (!hostId || !bridge.evolveWork || evolving) return;
+    const seq = (evolveReqSeqRef.current += 1);
+    setEvolving(true);
+    setBanner(null);
+    try {
+      const res = await bridge.evolveWork(hostId, { propose: true });
+      if (
+        !mountedRef.current ||
+        effectiveHostIdRef.current !== hostId ||
+        evolveReqSeqRef.current !== seq
+      ) {
+        return;
+      }
+      if (!res.ok || !res.result) {
+        setBanner({ tone: "error", text: res.error ?? "生成改进项失败" });
+        return;
+      }
+      setBanner({
+        tone: "info",
+        text: formatEvolutionResultBanner(
+          res.result.createdWorks.length,
+          res.result.skippedPatterns.length,
+        ),
+      });
+      if (activeLensKindRef.current === "evolution") {
+        lensReqSeqRef.current += 1;
+        setLensView(res.result.view);
+        setLensUnsupported(false);
+        setLensError(null);
+        setLensLoading(false);
+      }
+      await loadDigestForHost(hostId);
+    } finally {
+      if (
+        mountedRef.current &&
+        effectiveHostIdRef.current === hostId &&
+        evolveReqSeqRef.current === seq
+      ) {
+        setEvolving(false);
+      }
+    }
+  }, [bridge, effectiveHostId, evolving, loadDigestForHost]);
+
+  const handleFocusLensWork = useCallback(
+    (workId: WorkId) => {
+      if (
+        searchQuery.trim().length > 0 &&
+        !filteredWorks.some((w) => w.id === workId)
+      ) {
+        if (recallTimerRef.current !== null) {
+          window.clearTimeout(recallTimerRef.current);
+          recallTimerRef.current = null;
+        }
+        setSearchQuery("");
+        setRecallHits([]);
+        setRecallLoading(false);
+      }
+      setFocusedWork((prev) => ({ workId, seq: (prev?.seq ?? 0) + 1 }));
+    },
+    [filteredWorks, searchQuery],
+  );
+
+  const selectLensTab = useCallback((nextLens: WorkLensFilter) => {
+    const nextKind = resolveActiveLensKind(nextLens);
+    activeLensKindRef.current = nextKind;
+    lensReqSeqRef.current += 1;
+    setLens(nextLens);
+  }, []);
 
   const handleRequestFriction = useCallback(
     (
@@ -487,6 +747,14 @@ export function WorkView({
     await loadDigestForHost(hostId);
     if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
     if (currentSubView === "graph") await loadGraphForHost(hostId);
+    if (
+      mountedRef.current &&
+      effectiveHostIdRef.current === hostId &&
+      subViewRef.current === "cards" &&
+      activeLensKindRef.current !== null
+    ) {
+      void loadLensForHost(hostId, activeLensKindRef.current);
+    }
   };
 
   const handleMountWorkspace = useCallback(
@@ -592,6 +860,14 @@ export function WorkView({
       text: `保鲜巡检完成：核验 ${anchors.checkedAnchorCount} 项锚点，陈旧 ${anchors.staleWorkIds.length} 项，到期堆肥 ${composted.length} 项，唤醒节律 ${cadences.reawakenedWorks.length} 项`,
     });
     await loadDigestForHost(hostId);
+    if (
+      mountedRef.current &&
+      effectiveHostIdRef.current === hostId &&
+      subViewRef.current === "cards" &&
+      activeLensKindRef.current !== null
+    ) {
+      void loadLensForHost(hostId, activeLensKindRef.current);
+    }
   };
 
   // Resolve 6 honest UI states
@@ -710,6 +986,9 @@ export function WorkView({
               if (!effectiveHostId) return;
               void loadDigestForHost(effectiveHostId);
               if (subView === "graph") void loadGraphForHost(effectiveHostId);
+              if (subView === "cards" && activeLensKind) {
+                void loadLensForHost(effectiveHostId, activeLensKind);
+              }
             }}
             aria-label="刷新 Work 视图"
             title="刷新"
@@ -732,7 +1011,7 @@ export function WorkView({
                 }`}
                 onClick={() => {
                   setSubView("cards");
-                  setLens("attention");
+                  selectLensTab("attention");
                 }}
               >
                 <span className="work-stat-label">待审 Review</span>
@@ -749,7 +1028,7 @@ export function WorkView({
                 className={`work-stat-tile ${lens === "ready" ? "active" : ""}`}
                 onClick={() => {
                   setSubView("cards");
-                  setLens("ready");
+                  selectLensTab("ready");
                 }}
               >
                 <span className="work-stat-label">就绪前沿 Ready</span>
@@ -761,7 +1040,7 @@ export function WorkView({
                 className="work-stat-tile"
                 onClick={() => {
                   setSubView("cards");
-                  setLens("all");
+                  selectLensTab("all");
                 }}
               >
                 <span className="work-stat-label">进行中 / 塑形中</span>
@@ -777,7 +1056,7 @@ export function WorkView({
                 }`}
                 onClick={() => {
                   setSubView("cards");
-                  setLens("attention");
+                  selectLensTab("attention");
                 }}
               >
                 <span className="work-stat-label">冲突 / 过期</span>
@@ -972,7 +1251,7 @@ export function WorkView({
                       role="tab"
                       aria-selected={lens === t.id}
                       className={`work-lens-tab ${lens === t.id ? "active" : ""}`}
-                      onClick={() => setLens(t.id)}
+                      onClick={() => selectLensTab(t.id)}
                       data-testid={`work-lens-${t.id}`}
                     >
                       {t.label}
@@ -1045,6 +1324,29 @@ export function WorkView({
                   </div>
                 )}
 
+              {/* Context-Triggered Userland Lens Strip (ZERO clutter on default '全部' view) */}
+              {activeLensKind && (
+                <WorkLensPanel
+                  kind={activeLensKind}
+                  loading={lensLoading}
+                  unsupported={lensUnsupported}
+                  error={lensError}
+                  view={lensView}
+                  evolving={evolving}
+                  onRefresh={() => {
+                    if (effectiveHostId && activeLensKind) {
+                      void loadLensForHost(effectiveHostId, activeLensKind);
+                    }
+                  }}
+                  onSelectWork={handleFocusLensWork}
+                  onProposeEvolution={
+                    activeLensKind === "evolution"
+                      ? () => void handleProposeEvolution()
+                      : undefined
+                  }
+                />
+              )}
+
               {/* Empty or Filtered Cards */}
               {isEmpty ? (
                 <div className="work-state-panel" data-testid="work-empty-state">
@@ -1059,12 +1361,16 @@ export function WorkView({
                 </div>
               ) : filteredWorks.length === 0 ? (
                 <div className="work-state-panel compact">
-                  <div className="work-state-title">当前筛选条件下暂无匹配项</div>
+                  <div className="work-state-title">
+                    {lens === "evolution" && !searchQuery
+                      ? "当前暂无在研自演化改进项，可点击上方按钮从摩擦聚簇一键生成"
+                      : "当前筛选条件下暂无匹配项"}
+                  </div>
                   <button
                     type="button"
                     className="work-btn work-btn-xs work-btn-secondary"
                     onClick={() => {
-                      setLens("all");
+                      selectLensTab("all");
                       setSearchQuery("");
                     }}
                   >
@@ -1112,7 +1418,14 @@ export function WorkView({
                         allWorks={works}
                         hostWorkspaces={activeHost?.workspaceEntries ?? []}
                         busy={busyWorkId === work.id}
+                        focusExpandSeq={
+                          focusedWork?.workId === work.id
+                            ? focusedWork.seq
+                            : undefined
+                        }
+                        showLifeActions={lens === "recurring"}
                         onQuickAction={handleQuickAction}
+                        onLifeCheckIn={handleLifeCheckIn}
                         onRequestFriction={handleRequestFriction}
                         onMountWorkspace={handleMountWorkspace}
                         onInheritHeritage={handleInheritHeritage}

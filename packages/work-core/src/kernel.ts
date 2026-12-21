@@ -43,6 +43,22 @@ import {
   type UpsertSubscriptionInput,
   WorkRepo,
 } from './ledger/repo.ts'
+import {
+  buildEvolutionLensView,
+  type EvolutionLensView,
+  proposeMetaWorks,
+  type ProposeMetaWorksOptions,
+  type ProposeMetaWorksResult,
+  type SynthesizeFrictionOptions,
+} from './lenses/evolution.ts'
+import { buildLearningLensView, type LearningLensView } from './lenses/learning.ts'
+import {
+  buildLifeLensView,
+  type LifeLensView,
+  recordLifeCheckIn,
+  type RecordLifeCheckInOptions,
+  type RecordLifeCheckInResult,
+} from './lenses/life.ts'
 import { type CasReadResult, WorkStore } from './ledger/store.ts'
 import type {
   CompiledBootContext,
@@ -833,6 +849,36 @@ export class WorkKernel {
 
   async recall(query: string, scope?: MemoryScope): Promise<readonly MemoryHit[]> {
     return this.memory.recall(query, scope)
+  }
+
+  // --------------------------------------------------------------------------
+  // Zero-Table Userland Lenses (Learning, Life Rhythm, Double-Loop Evolution)
+  // --------------------------------------------------------------------------
+
+  getLearningLens(nowIso?: string): LearningLensView {
+    return buildLearningLensView(this.repo, nowIso ?? this.clock.nowIso())
+  }
+
+  getLifeLens(nowIso?: string): LifeLensView {
+    return buildLifeLensView(this.repo, nowIso ?? this.clock.nowIso())
+  }
+
+  recordLifeCheckIn(workId: WorkId, opts: RecordLifeCheckInOptions): RecordLifeCheckInResult {
+    return recordLifeCheckIn(this, workId, opts)
+  }
+
+  getEvolutionLens(opts: SynthesizeFrictionOptions = {}): EvolutionLensView {
+    return buildEvolutionLensView(this.repo, {
+      ...opts,
+      nowIso: opts.nowIso ?? this.clock.nowIso(),
+    })
+  }
+
+  async proposeMetaWorks(opts: ProposeMetaWorksOptions = {}): Promise<ProposeMetaWorksResult> {
+    return proposeMetaWorks(this, {
+      ...opts,
+      nowIso: opts.nowIso ?? this.clock.nowIso(),
+    })
   }
 
   close(): void {

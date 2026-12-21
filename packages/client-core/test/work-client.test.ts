@@ -6,6 +6,8 @@ import {
   WORK_ACTION_TYPES,
   WORK_CADENCES,
   WORK_EDGE_KINDS,
+  WORK_LENS_KINDS,
+  WORK_LIFE_CHECKIN_OUTCOMES,
   WORK_STATUSES,
   buildWorkArtifactPath,
   buildWorkAskStatusPath,
@@ -14,11 +16,14 @@ import {
   buildWorkGraphPath,
   buildWorkItemPath,
   buildWorkItemsPath,
+  buildWorkLensPath,
   buildWorkRecallPath,
   createMetisWorkClient,
   parseWorkActionType,
   parseWorkCadence,
   parseWorkEdgeKind,
+  parseWorkLensKind,
+  parseWorkLifeCheckInOutcome,
   parseWorkStatus,
   type RuntimeJsonTransport,
 } from '../dist/index.js'
@@ -42,9 +47,9 @@ function makeMockTransport(
 }
 
 describe('client-core work protocol re-exports & route invariants', () => {
-  it('exposes all 15 exact static work routes with zero dynamic :param segments', () => {
+  it('exposes all 18 exact static work routes with zero dynamic :param segments', () => {
     const entries = Object.entries(METIS_WORK_ROUTES)
-    assert.equal(entries.length, 15)
+    assert.equal(entries.length, 18)
     for (const [, path] of entries) {
       assert.ok(path.startsWith('/api/metis/work/'), `unexpected route prefix: ${path}`)
       assert.equal(path.includes(':'), false, `route must be static exact path: ${path}`)
@@ -53,10 +58,16 @@ describe('client-core work protocol re-exports & route invariants', () => {
     assert.equal(parseWorkCadence('DECAYING'), 'decaying')
     assert.equal(parseWorkEdgeKind('CONTRADICTS'), 'contradicts')
     assert.equal(parseWorkActionType('RESOLVE_CONFLICT'), 'resolve_conflict')
+    assert.equal(parseWorkLensKind('EVOLUTION'), 'evolution')
+    assert.equal(parseWorkLensKind('unknown'), undefined)
+    assert.equal(parseWorkLifeCheckInOutcome('SKIPPED'), 'skipped')
+    assert.equal(parseWorkLifeCheckInOutcome('missed'), undefined)
     assert.ok(WORK_STATUSES.includes('composted'))
     assert.ok(WORK_CADENCES.includes('decaying'))
     assert.ok(WORK_EDGE_KINDS.includes('discovered_from'))
     assert.ok(WORK_ACTION_TYPES.includes('review_rating'))
+    assert.deepEqual([...WORK_LENS_KINDS], ['learning', 'life', 'evolution'])
+    assert.deepEqual([...WORK_LIFE_CHECKIN_OUTCOMES], ['completed', 'skipped'])
   })
 })
 
@@ -153,9 +164,16 @@ describe('work client query path builders', () => {
     assert.equal(recallUrl.searchParams.get('onlyFresh'), '0')
     assert.equal(recallUrl.searchParams.get('includeWorks'), '1')
     assert.equal(recallUrl.searchParams.get('limit'), '12')
+
+    assert.equal(buildWorkLensPath('learning'), '/api/metis/work/lens?kind=learning')
+    assert.equal(buildWorkLensPath({ kind: 'life' }), '/api/metis/work/lens?kind=life')
+    assert.equal(
+      buildWorkLensPath({ kind: 'evolution', windowDays: 14, minOccurrences: 3 }),
+      '/api/metis/work/lens?kind=evolution&windowDays=14&minOccurrences=3',
+    )
   })
 
-  it('rejects empty required identifiers before touching transport', async () => {
+  it('rejects empty or invalid required identifiers before touching transport', async () => {
     const { transport, calls } = makeMockTransport(() => ({ ok: true }))
     const client = createMetisWorkClient(transport)
 
@@ -166,15 +184,46 @@ describe('work client query path builders', () => {
       /requires a non-empty question/,
     )
     await assert.rejects(() => client.recall({ q: '  ' }), /requires a non-empty q/)
+    await assert.rejects(() => client.getLens('  ' as never), /requires a non-empty kind/)
+    await assert.rejects(() => client.getLens('invalid' as never), /requires kind to be one of/)
+    await assert.rejects(
+      () => client.recordLifeCheckIn({ workId: '  ' as never, outcome: 'completed' }),
+      /requires a non-empty workId/,
+    )
+    await assert.rejects(
+      () => client.recordLifeCheckIn({ workId: 'wrk_1', outcome: 'invalid' as never }),
+      /requires outcome to be one of/,
+    )
     assert.equal(calls.length, 0)
   })
 })
 
 describe('createMetisWorkClient round-trips & error handling', () => {
-  it('dispatches typed requests across all 15 routes with exact paths and JSON payloads', async () => {
+  it('dispatches typed requests across all 18 routes with exact paths and JSON payloads', async () => {
     const { transport, calls } = makeMockTransport((path) => {
       if (path.startsWith(METIS_WORK_ROUTES.digest)) {
         return { ok: true, generatedAt: '2026-12-21T00:00:00.000Z', schemaVersion: 1 }
+      }
+      if (path.startsWith(METIS_WORK_ROUTES.lens)) {
+        return {
+          ok: true,
+          kind: 'evolution',
+          view: {
+            lens: 'evolution',
+            generatedAt: '2026-12-21T00:00:00.000Z',
+            windowDays: 14,
+            minOccurrences: 3,
+            clusters: [],
+            openMetaWorks: [],
+            unaddressedClusters: [],
+            stats: {
+              clusterCount: 0,
+              openMetaWorkCount: 0,
+              unaddressedClusterCount: 0,
+              totalFrictionEvents: 0,
+            },
+          },
+        }
       }
       return { ok: true, path }
     })
@@ -203,8 +252,14 @@ describe('createMetisWorkClient round-trips & error handling', () => {
     await client.runHygiene({ actor: 'human' })
     await client.mutateMount({ op: 'mount', workId: 'wrk_1', driver: 'folder', rootPath: '/tmp/ws' })
     await client.recall({ q: '学习' })
+    const evoLens = await client.getLens({ kind: 'evolution', windowDays: 14, minOccurrences: 3 })
+    assert.equal(evoLens.ok, true)
+    assert.equal(evoLens.kind, 'evolution')
+    assert.equal(evoLens.view.windowDays, 14)
+    await client.recordLifeCheckIn({ workId: 'wrk_habit', outcome: 'skipped', note: 'Rest day' })
+    await client.evolve({ propose: true, windowDays: 30, minOccurrences: 2 })
 
-    assert.equal(calls.length, 16)
+    assert.equal(calls.length, 19)
     assert.equal(calls[0]?.path, '/api/metis/work/digest?project=core&limit=3')
     assert.equal(calls[0]?.init, undefined)
 
@@ -226,6 +281,25 @@ describe('createMetisWorkClient round-trips & error handling', () => {
     assert.equal(calls[13]?.path, METIS_WORK_ROUTES.hygiene)
     assert.equal(calls[14]?.path, METIS_WORK_ROUTES.mount)
     assert.equal(calls[15]?.path, '/api/metis/work/recall?q=%E5%AD%A6%E4%B9%A0')
+    assert.equal(
+      calls[16]?.path,
+      '/api/metis/work/lens?kind=evolution&windowDays=14&minOccurrences=3',
+    )
+    assert.equal(calls[16]?.init, undefined)
+    assert.equal(calls[17]?.path, METIS_WORK_ROUTES.checkin)
+    assert.equal(calls[17]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[17]?.init?.body)), {
+      workId: 'wrk_habit',
+      outcome: 'skipped',
+      note: 'Rest day',
+    })
+    assert.equal(calls[18]?.path, METIS_WORK_ROUTES.evolve)
+    assert.equal(calls[18]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[18]?.init?.body)), {
+      propose: true,
+      windowDays: 30,
+      minOccurrences: 2,
+    })
   })
 
   it('throws MetisWorkClientError preserving code and extra payload on ok: false responses', async () => {

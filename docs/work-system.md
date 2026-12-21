@@ -90,7 +90,7 @@ $METIS_HOME/work/
 
 1. **`ExecutorPort`（`start / deliver / stop`）**：在 `@metis/agent-server` 中由 `MetisHostExecutorDriver` 适配统一的 `MetisHostRuntime`，无差别驱动内置 DSH 与外部 ACP 引擎（[ADR 0008](./decisions/0008-multi-engine-acp-runtime.md)、[ADR 0011](./decisions/0011-unified-host-runtime-and-event-contract.md)）。
 2. **`WorkspacePort`（延迟 `mount`：`acquire / snapshot / diff / publishReview / syncReview / apply / rollback`）**：创建 `Work` 时不绑定目录，执行前按需挂载。内核内置 `null`（零工作区）、`folder`（普通目录）与最小 `git`（只读元数据与 diff）驱动；服务端挂载入口复用内核路径边界校验，严格拒绝 `\0`、文件系统根目录 `/`、`$METIS_HOME` 与账本 `dataDir`（及其祖先/子目录）。
-3. **`ChannelPort` + 可选 `MemoryPort`**：`ChannelPort` 对接多端卡片渲染与事件输入；`MemoryPort` 默认由 `LedgerMemoryDriver` 直查账本 FTS5 与 1-hop 图邻域（按需过滤 `stale`/`superseded`）。
+3. **`ChannelPort` + 可选 `MemoryPort`**：`ChannelPort` 对接多端卡片渲染与事件输入，内核内置零依赖 `WebhookChannelDriver`（强制 HTTPS / 可选环回白名单与 SSRF IPv4/IPv6 校验、有界紧凑 JSON 载荷、HMAC-SHA256 双向签名校验，支持 `quick_capture` / `approval_reply` / `thread_reply` 入站信号）；`MemoryPort` 默认由 `LedgerMemoryDriver` 直查账本 FTS5 与 1-hop 图邻域（按需过滤 `stale`/`superseded`）。
 
 ### 极轻 4 动词本地 stdio MCP
 
@@ -110,7 +110,7 @@ $METIS_HOME/work/
 ### 5.1 同构协议与精确路径 HTTP API
 
 - **同构契约**：`@metis/protocol/work`（`packages/protocol/src/work.ts`）定义零 `node:*`、零 `@metis/work-core` 依赖的纯 TypeScript 契约，可直接被 Vite 浏览器端与 Node 服务端共享；`@metis/client-core` 导出 `createMetisWorkClient(transport)` 复用 `RuntimeJsonTransport`。
-- **宿主服务与鉴权**：`@metis/agent-server` 中的 `MetisWorkService` 以**懒打开**模式接入宿主（首次收到 `/api/metis/work/*` 请求时才打开 `$METIS_HOME/work/ledger.sqlite`，并在宿主退出时通过 `ctx.effect` 优雅停跑并关闭数据库），所有 15 条精确静态路由均走既有双注册通道并强制 `owner` 鉴权：
+- **宿主服务与鉴权**：`@metis/agent-server` 中的 `MetisWorkService` 以**懒打开**模式接入宿主（首次收到 `/api/metis/work/*` 请求时才打开 `$METIS_HOME/work/ledger.sqlite`，并在宿主退出时通过 `ctx.effect` 优雅停跑并关闭数据库），所有 18 条精确静态路由均走既有双注册通道并强制 `owner` 鉴权：
 
 | 方法与精确路径 | 职责 |
 | --- | --- |
@@ -130,6 +130,9 @@ $METIS_HOME/work/
 | `POST /api/metis/work/hygiene` | 触发锚点现实对账、节律衰减唤醒与 TTL 堆肥清理 |
 | `POST /api/metis/work/mount` | 执行延迟挂载/卸载工作区（复用严格路径边界防护） |
 | `GET /api/metis/work/recall` | 跨工作与制品的 FTS5 + 短词 `LIKE` 全量召回 |
+| `GET /api/metis/work/lens` | 投影零表用户态视角（`?kind=learning\|life\|evolution`，可选 `windowDays`、`minOccurrences`） |
+| `POST /api/metis/work/checkin` | 记录 `recurring` 生活节律宽容打卡（`completed` / 温和 `skipped`，零逾期积压） |
+| `POST /api/metis/work/evolve` | 聚类近期摩擦信号并可选幂等派生双环演化 `MetaWork`（`propose: true`） |
 
 - **明确的 404 语义隔离**：缺失的 Work / Artifact / Run / Edge 资源固定返回 HTTP `404` 且携带 `code: "ERR_NOT_FOUND"`，使 Desktop 端能够精准区分「老版本远端节点尚未支持 Work 路由（无业务错误码的 404 → 诚实降级提示）」与「目标条目不存在」。
 
@@ -138,6 +141,14 @@ $METIS_HOME/work/
 - **唯一命令行入口**：用户与脚本统一通过 `metis work ...` 访问 Work OS（`apps/server/src/cli.ts`），本地节点在线时可走鉴权 HTTP API，离线或运行 `metis work mcp` 时直接操作 `$METIS_HOME/work/ledger.sqlite`。
 - **Desktop 玻璃箱 `WorkView`**：遵循 [Metis 界面设计指南](./design/guide.md) 的 OKLCH 语义令牌与低噪约束，提供决策收件箱、审阅背压条、L1/L2 0ms 本地展开、L3 原始真相抽屉（CAS 制品 / Event 轨迹 / 挂载时复用现有 `DiffView`）、跨项目 Mermaid DAG 视图、破坏性操作确认摩擦弹层以及划词就地只读 Q&A 抽屉。
 
+### 5.3 三大零表用户态 Lens（Learning / Life / Evolution）
+
+基于 `works.cadence`、`works.traits`、`work_edges` 与只追加 `events` 账本，Metis Work OS 不新增任何领域专用表，直接提供三套正交用户态投影与双环演进能力（可通过 `metis work lens / checkin / evolve` 与 HTTP 接口统一调用）：
+
+- **Learning Lens（`learning`）**：面向 `cadence = 'decaying'` 工作项，基于 FSRS v4.5 遗忘曲线实时计算保持率与到期阈值，按 `dueNow` 与未来潮汐分桶（`within24h` / `within7d` / `within14d` / `stable`）排列复习队列，并结合 `blocks` 边生成前置条件已满足的学习前沿（`prerequisiteFrontier`）。
+- **Life Rhythm Lens（`life`）**：面向 `cadence = 'recurring'` 持久单实体习惯，按 `traits.pillar` 聚合支柱概况与温和提醒（`gentleNudges`）；`checkin` 支持完成打卡（`completed`）与零负罪感跳过（`skipped`，清零当前连胜但保留 `bestStreak` 并顺延下次温和窗口），绝不派生逾期积压副本。
+- **Double-Loop Evolution Lens（`evolution`）**：扫描时间窗（`windowDays`）内的摩擦因果事件（护栏覆写、运行回流、规格矛盾、取代震荡与显式摩擦信号，自动 1:1 去重伴随事件），按规范化 `patternKey` 聚类生成演进建议；调用 `evolve`（`propose: true`）时幂等派生处于 `shaping` 态的一等 `MetaWork`（`traits.metaWork = true`），对已存在未终结同模式 `MetaWork` 自动跳过。
+
 ---
 
 ## 6. 可插拔扩展边界
@@ -145,5 +156,5 @@ $METIS_HOME/work/
 微内核与窄驱动口设计允许在不修改核心表结构与状态机的前提下持续演进：
 
 - **重型外部 VCS 与富 Diff 驱动**：在 `WorkspacePort` 之后按需插拔基于 `$METIS_HOME/work/shadows/` 隔离影子快照的 SVN + `rbt` / Review Board 驱动或高级 Turn Diff 驱动；
-- **领域用户态 Lens**：基于 `cadence` 与 `traits` 在 UI 层叠加 Learning（FSRS 复习节奏）与 Life（弹性周期稳态）专属视图；
-- **多端渠道与独立记忆后端**：通过 `ChannelPort` 接入 TUI / Mobile / IM 轻审批流，并在需要跨设备语义检索时无痛替换 `MemoryPort`。
+- **自定义用户态 Lens**：遵循三大内置 Lens 的零表投影范式，直接基于 `cadence`、`traits` 与因果事件日志扩展新的领域视角；
+- **多端渠道与独立记忆后端**：在内置 `WebhookChannelDriver` 基础上通过 `ChannelPort` 接入更多 TUI / Mobile / IM 轻审批流，并在需要跨设备语义检索时无痛替换 `MemoryPort`。

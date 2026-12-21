@@ -56,6 +56,7 @@ import {
   type QuotaPool,
   type QuotaSnapshotStatus,
   type SlashCommandDescriptor,
+  type WorkLensKind,
   type WorkStatus,
 } from "@metis/protocol";
 import type {
@@ -63,6 +64,7 @@ import type {
   WorkDigestIpcResponse,
   WorkEventsIpcResponse,
   WorkGraphIpcResponse,
+  WorkLensIpcResponse,
   WorkListIpcResponse,
   WorkRecallIpcResponse,
 } from "./ipc-contract.js";
@@ -2803,6 +2805,64 @@ export function buildUnsupportedWorkRecall(query: string): WorkRecallIpcResponse
     query,
     onlyFresh: true,
     hits: [],
+  };
+}
+
+export function buildUnsupportedWorkLens(kind: WorkLensKind): WorkLensIpcResponse {
+  const generatedAt = new Date().toISOString();
+  if (kind === "learning") {
+    return {
+      supported: false,
+      reason: "NODE_WORK_UNSUPPORTED",
+      kind: "learning",
+      view: {
+        lens: "learning",
+        generatedAt,
+        dueNow: [],
+        tide: { within24h: [], within7d: [], within14d: [], stable: [] },
+        stats: { total: 0, mastered: 0, dueNowCount: 0, averageRetention: 0 },
+        prerequisiteFrontier: [],
+      },
+    };
+  }
+  if (kind === "life") {
+    return {
+      supported: false,
+      reason: "NODE_WORK_UNSUPPORTED",
+      kind: "life",
+      view: {
+        lens: "life",
+        generatedAt,
+        rhythms: [],
+        gentleNudges: [],
+        pillarSummary: [],
+        stats: {
+          totalRhythms: 0,
+          dueForGentleNudgeCount: 0,
+          totalCheckIns7d: 0,
+        },
+      },
+    };
+  }
+  return {
+    supported: false,
+    reason: "NODE_WORK_UNSUPPORTED",
+    kind: "evolution",
+    view: {
+      lens: "evolution",
+      generatedAt,
+      windowDays: 30,
+      minOccurrences: 2,
+      clusters: [],
+      openMetaWorks: [],
+      unaddressedClusters: [],
+      stats: {
+        clusterCount: 0,
+        openMetaWorkCount: 0,
+        unaddressedClusterCount: 0,
+        totalFrictionEvents: 0,
+      },
+    },
   };
 }
 

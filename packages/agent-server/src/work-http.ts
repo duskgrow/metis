@@ -11,6 +11,8 @@ import {
   WORK_CONFLICT_RESOLUTIONS,
   WORK_DECAYING_REVIEW_RATINGS,
   WORK_EDGE_KINDS,
+  WORK_LENS_KINDS,
+  WORK_LIFE_CHECKIN_OUTCOMES,
   WORK_MODEL_TIERS,
   WORK_STATUSES,
   WORK_WORKSPACE_DRIVER_KINDS,
@@ -23,6 +25,8 @@ import {
   parseWorkConflictResolution,
   parseWorkDecayingReviewRating,
   parseWorkEdgeKind,
+  parseWorkLensKind,
+  parseWorkLifeCheckInOutcome,
   parseWorkModelTier,
   parseWorkStatus,
   parseWorkWorkspaceDriverKind,
@@ -51,6 +55,8 @@ import {
   type WorkEdgeMutateResponse,
   type WorkErrorResponse,
   type WorkEventsResponse,
+  type WorkEvolveRequest,
+  type WorkEvolveResponse,
   type WorkForkGuardCode,
   type WorkFrictionAckDto,
   type WorkGlassBoxCardDto,
@@ -58,6 +64,10 @@ import {
   type WorkGuardOverrideDto,
   type WorkHygieneResponse,
   type WorkId,
+  type WorkLensQuery,
+  type WorkLensResponse,
+  type WorkLifeCheckInRequest,
+  type WorkLifeCheckInResponse,
   type WorkListResponse,
   type WorkMemoryHitDto,
   type WorkMountRequest,
@@ -129,6 +139,9 @@ export const METIS_WORK_ROUTE_DEFS: readonly WorkRouteDef[] = [
   { path: METIS_WORK_ROUTES.hygiene, methods: ['POST'] },
   { path: METIS_WORK_ROUTES.mount, methods: ['POST'] },
   { path: METIS_WORK_ROUTES.recall, methods: ['GET'] },
+  { path: METIS_WORK_ROUTES.lens, methods: ['GET'] },
+  { path: METIS_WORK_ROUTES.checkin, methods: ['POST'] },
+  { path: METIS_WORK_ROUTES.evolve, methods: ['POST'] },
 ]
 
 export interface MetisWorkHostRuntimeLike extends MetisHostRuntimeLike {
@@ -244,6 +257,43 @@ function parseOptionalNonNegIntParam(raw: string | null, label: string): number 
     throw new WorkKernelError('ERR_INVALID_INPUT', `Invalid non-negative integer for ${label}: '${raw}'`)
   }
   return parsed
+}
+
+function parseOptionalPositiveIntParam(
+  raw: string | null,
+  label: string,
+  min: number,
+  max: number,
+): number | undefined {
+  if (raw === null || raw.trim().length === 0) return undefined
+  const trimmed = raw.trim()
+  if (!/^-?\d+$/.test(trimmed)) {
+    throw new WorkKernelError('ERR_INVALID_INPUT', `Invalid positive integer for ${label}: '${raw}'`)
+  }
+  const parsed = Number.parseInt(trimmed, 10)
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new WorkKernelError(
+      'ERR_INVALID_INPUT',
+      `${label} must be a positive integer (>= 1): '${raw}'`,
+    )
+  }
+  return Math.min(max, Math.max(min, parsed))
+}
+
+function parseOptionalPositiveIntField(
+  raw: unknown,
+  label: string,
+  min: number,
+  max: number,
+): number | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isSafeInteger(raw) || raw < 1) {
+    throw new WorkKernelError(
+      'ERR_INVALID_INPUT',
+      `${label} must be a finite positive integer (>= 1)`,
+    )
+  }
+  return Math.min(max, Math.max(min, raw))
 }
 
 function isSameOrDescendantPath(ancestorPath: string, candidatePath: string): boolean {
@@ -2564,6 +2614,125 @@ export class MetisWorkService {
       hits,
     }
   }
+
+  getLens(opts: WorkLensQuery): WorkLensResponse {
+    const kind = parseWorkLensKind(opts.kind)
+    if (!kind) {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        `Invalid lens kind '${String(opts.kind)}'. Allowed: ${WORK_LENS_KINDS.join(', ')}`,
+      )
+    }
+    const windowDays = parseOptionalPositiveIntField(opts.windowDays, 'windowDays', 1, 365)
+    const minOccurrences = parseOptionalPositiveIntField(
+      opts.minOccurrences,
+      'minOccurrences',
+      1,
+      100,
+    )
+    const { kernel } = this.ensureOpen()
+    if (kind === 'learning') {
+      return {
+        ok: true,
+        kind: 'learning',
+        view: kernel.getLearningLens(),
+      }
+    }
+    if (kind === 'life') {
+      return {
+        ok: true,
+        kind: 'life',
+        view: kernel.getLifeLens(),
+      }
+    }
+    return {
+      ok: true,
+      kind: 'evolution',
+      view: kernel.getEvolutionLens({ windowDays, minOccurrences }),
+    }
+  }
+
+  recordLifeCheckIn(req: WorkLifeCheckInRequest): WorkLifeCheckInResponse {
+    const workId = (optStr(req.workId ?? req.id) ?? '') as WorkId
+    if (!workId) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: workId')
+    }
+    const outcome = parseWorkLifeCheckInOutcome(req.outcome)
+    if (!outcome) {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        `Invalid check-in outcome '${String(req.outcome)}'. Allowed: ${WORK_LIFE_CHECKIN_OUTCOMES.join(', ')}`,
+      )
+    }
+    if (req.note !== undefined && typeof req.note !== 'string') {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'note must be a string')
+    }
+    const { kernel } = this.ensureOpen()
+    const result = kernel.recordLifeCheckIn(workId, {
+      outcome,
+      note: req.note,
+      actor: optStr(req.actor) ?? 'human',
+    })
+    return {
+      ok: true,
+      work: result.work,
+      card: kernel.buildWorkCard(result.work.id),
+      outcome: result.outcome,
+      currentStreak: result.currentStreak,
+      bestStreak: result.bestStreak,
+      nextGentleWindowAt: result.nextGentleWindowAt,
+      event: result.event,
+    }
+  }
+
+  async evolve(req: WorkEvolveRequest = {}): Promise<WorkEvolveResponse> {
+    if (req.propose !== undefined && typeof req.propose !== 'boolean') {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'propose must be a boolean')
+    }
+    const windowDays = parseOptionalPositiveIntField(req.windowDays, 'windowDays', 1, 365)
+    const minOccurrences = parseOptionalPositiveIntField(
+      req.minOccurrences,
+      'minOccurrences',
+      1,
+      100,
+    )
+    const { kernel } = this.ensureOpen()
+    if (req.propose === true) {
+      const result = await kernel.proposeMetaWorks({
+        windowDays,
+        minOccurrences,
+        actor: optStr(req.actor) ?? 'lens:evolution',
+      })
+      const view = kernel.getEvolutionLens({
+        nowIso: result.generatedAt,
+        windowDays: result.windowDays,
+        minOccurrences: result.minOccurrences,
+      })
+      return {
+        ok: true,
+        proposed: true,
+        generatedAt: result.generatedAt,
+        windowDays: result.windowDays,
+        minOccurrences: result.minOccurrences,
+        clusters: result.clusters,
+        createdWorks: result.createdWorks,
+        skippedPatterns: result.skippedPatterns,
+        view,
+      }
+    }
+    const view = kernel.getEvolutionLens({ windowDays, minOccurrences })
+    return {
+      ok: true,
+      proposed: false,
+      generatedAt: view.generatedAt,
+      windowDays: view.windowDays,
+      minOccurrences: view.minOccurrences,
+      clusters: view.clusters,
+      createdWorks: [],
+      skippedPatterns: [],
+      view,
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2664,6 +2833,8 @@ function mapKernelErrorStatus(code: WorkKernelError['code']): number {
       return 409
     case 'ERR_WORKSPACE_OP_UNSUPPORTED':
       return 501
+    case 'ERR_CHANNEL_FAILED':
+      return 502
     case 'ERR_EXECUTOR_NOT_FOUND':
     case 'ERR_EXECUTOR_FAILED':
       return 503
@@ -2752,7 +2923,7 @@ function parseArtifactKindListParams(searchParams: URLSearchParams): WorkArtifac
 // ---------------------------------------------------------------------------
 
 /**
- * Creates a Fetch API handler serving all 15 exact-path `/api/metis/work/*` routes.
+ * Creates a Fetch API handler serving all 18 exact-path `/api/metis/work/*` routes.
  *
  * Critical 404 invariant: Missing Work / Artifact / Run / Edge resources ALWAYS return
  * HTTP `404` with `{ ok: false, code: "ERR_NOT_FOUND", error: "..." }` so Desktop's
@@ -3413,6 +3584,85 @@ export function createWorkFetchHandler(
             limit,
           }),
         )
+      }
+
+      // 17. GET /api/metis/work/lens
+      if (pathname === METIS_WORK_ROUTES.lens && method === 'GET') {
+        const rawKind = optStr(url.searchParams.get('kind'))
+        if (!rawKind) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            `Missing required query param: kind. Allowed: ${WORK_LENS_KINDS.join(', ')}`,
+          )
+        }
+        const kind = parseWorkLensKind(rawKind)
+        if (!kind) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            `Invalid lens kind '${rawKind}'. Allowed: ${WORK_LENS_KINDS.join(', ')}`,
+          )
+        }
+        const windowDays = parseOptionalPositiveIntParam(
+          url.searchParams.get('windowDays'),
+          'windowDays',
+          1,
+          365,
+        )
+        const minOccurrences = parseOptionalPositiveIntParam(
+          url.searchParams.get('minOccurrences'),
+          'minOccurrences',
+          1,
+          100,
+        )
+        return jsonResponse(service.getLens({ kind, windowDays, minOccurrences }))
+      }
+
+      // 18. POST /api/metis/work/checkin
+      if (pathname === METIS_WORK_ROUTES.checkin && method === 'POST') {
+        const body = await readJsonObject(request)
+        const workId = optStr(body.workId ?? body.id) as WorkId | undefined
+        if (!workId) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: workId')
+        }
+        const outcome = parseWorkLifeCheckInOutcome(body.outcome)
+        if (!outcome) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            `Invalid check-in outcome '${String(body.outcome)}'. Allowed: ${WORK_LIFE_CHECKIN_OUTCOMES.join(', ')}`,
+          )
+        }
+        if (body.note !== undefined && typeof body.note !== 'string') {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'note must be a string')
+        }
+        const checkInReq: WorkLifeCheckInRequest = {
+          workId,
+          outcome,
+          note: body.note,
+          actor: optStr(body.actor),
+        }
+        return jsonResponse(service.recordLifeCheckIn(checkInReq))
+      }
+
+      // 19. POST /api/metis/work/evolve
+      if (pathname === METIS_WORK_ROUTES.evolve && method === 'POST') {
+        const body = await readJsonObject(request, { allowEmpty: true })
+        if (body.propose !== undefined && typeof body.propose !== 'boolean') {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'propose must be a boolean')
+        }
+        const windowDays = parseOptionalPositiveIntField(body.windowDays, 'windowDays', 1, 365)
+        const minOccurrences = parseOptionalPositiveIntField(
+          body.minOccurrences,
+          'minOccurrences',
+          1,
+          100,
+        )
+        const evolveReq: WorkEvolveRequest = {
+          propose: body.propose,
+          windowDays,
+          minOccurrences,
+          actor: optStr(body.actor),
+        }
+        return jsonResponse(await service.evolve(evolveReq))
       }
 
       return jsonResponse({ ok: false, code: 'NOT_FOUND', error: `Unknown Work route: ${pathname}` }, 404)

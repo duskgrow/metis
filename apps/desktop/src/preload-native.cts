@@ -163,6 +163,9 @@ const CHANNELS: MetisIpcChannels = {
     workHygiene: "metis:work:hygiene",
     workMount: "metis:work:mount",
     workRecall: "metis:work:recall",
+    workLens: "metis:work:lens",
+    workCheckin: "metis:work:checkin",
+    workEvolve: "metis:work:evolve",
 
     streamBatch: "metis:stream:batch",
 };
@@ -386,6 +389,9 @@ const api: MetisDesktopBridge = {
         hygiene: (req) => call(CHANNELS.workHygiene, req),
         mount: (req) => call(CHANNELS.workMount, req),
         recall: (req) => call(CHANNELS.workRecall, req),
+        lens: (req) => call(CHANNELS.workLens, req),
+        checkin: (req) => call(CHANNELS.workCheckin, req),
+        evolve: (req) => call(CHANNELS.workEvolve, req),
     },
     stream: {
         onBatch: (listener) => {

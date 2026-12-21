@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -16,6 +16,7 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  SkipForward,
   Sparkles,
   Sprout,
 } from "lucide-react";
@@ -30,6 +31,7 @@ import type {
   WorkDecayingReviewRating,
   WorkGlassBoxCardDto,
   WorkId,
+  WorkLifeCheckInOutcome,
   WorkRecordDto,
   WorkStatus,
   WorkWorkspaceDriverKind,
@@ -46,7 +48,9 @@ import {
   WORK_STATUS_LABEL,
   buildDeliverablesFromSemanticDiff,
   formatFsrsSummary,
+  formatLifeRhythmSummary,
   formatRelativeIso,
+  isEvolutionMetaWork,
   isWorkTerminal,
 } from "./work-view-utils";
 
@@ -57,7 +61,13 @@ interface WorkGlassCardProps {
   hostWorkspaces: readonly WorkspaceEntry[];
   busy?: boolean;
   defaultExpanded?: boolean;
+  focusExpandSeq?: number;
+  showLifeActions?: boolean;
   onQuickAction: (req: WorkActionRequest) => Promise<void>;
+  onLifeCheckIn?: (
+    workId: WorkId,
+    outcome: WorkLifeCheckInOutcome,
+  ) => Promise<void>;
   onRequestFriction: (
     action: "approve" | "compost" | "supersede" | "resolve_conflict",
     work: WorkRecordDto,
@@ -101,7 +111,10 @@ export function WorkGlassCard({
   hostWorkspaces,
   busy = false,
   defaultExpanded = false,
+  focusExpandSeq,
+  showLifeActions = false,
   onQuickAction,
+  onLifeCheckIn,
   onRequestFriction,
   onMountWorkspace,
   onInheritHeritage,
@@ -125,15 +138,40 @@ export function WorkGlassCard({
     rect: DOMRect;
     text: string;
   } | null>(null);
+  const cardRef = useRef<HTMLElement | null>(null);
   const l2Ref = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (focusExpandSeq === undefined) return;
+    setExpanded(true);
+    cardRef.current?.scrollIntoView?.({
+      behavior: "smooth",
+      block: "nearest",
+    });
+  }, [focusExpandSeq]);
 
   const isConflict = card.kind === "conflict";
   const isReview = card.kind === "review" || work.status === "review";
   const isStale = work.traits.stale === true;
+  const isMetaWork = isEvolutionMetaWork(work);
   const terminal = isWorkTerminal(work.status);
+  const canLifeCheckIn = Boolean(
+    showLifeActions &&
+      onLifeCheckIn &&
+      work.cadence === "recurring" &&
+      work.status !== "composted" &&
+      work.status !== "superseded",
+  );
   const fsrsMeta = useMemo(
     () =>
       work.cadence === "decaying" ? formatFsrsSummary(work.cadenceState) : "",
+    [work.cadence, work.cadenceState],
+  );
+  const lifeMeta = useMemo(
+    () =>
+      work.cadence === "recurring"
+        ? formatLifeRhythmSummary(work.cadenceState)
+        : "",
     [work.cadence, work.cadenceState],
   );
   const deliverables = useMemo(
@@ -301,6 +339,7 @@ export function WorkGlassCard({
 
   return (
     <article
+      ref={cardRef}
       className={`work-glass-card ${cardToneClass} ${expanded ? "expanded" : ""}`.trim()}
       data-testid="work-glass-card"
       data-work-id={work.id}
@@ -331,6 +370,9 @@ export function WorkGlassCard({
                     {WORK_CADENCE_LABEL[work.cadence]}
                   </span>
                 )}
+                {isMetaWork && (
+                  <span className="work-micro-tag lens-evolution">自演化</span>
+                )}
                 {(card.l1.risk === "high" || card.l1.risk === "critical" || !card.l1.reversible) && (
                   <span className="work-micro-tag tone-danger">
                     {WORK_RISK_LABEL[card.l1.risk]}
@@ -355,6 +397,7 @@ export function WorkGlassCard({
                   <span>{Math.round(card.l1.confidence * 100)}% 置信</span>
                 )}
                 {fsrsMeta && <span>{fsrsMeta}</span>}
+                {lifeMeta && <span>{lifeMeta}</span>}
                 <span>
                   <Clock size={11} />
                   {formatRelativeIso(work.updatedAt)}
@@ -365,21 +408,48 @@ export function WorkGlassCard({
         </button>
 
         <div className="work-card-l1-actions">
-          <button
-            type="button"
-            className={`work-btn work-btn-sm ${
-              isConflict
-                ? "work-btn-danger-soft"
-                : isReview
-                  ? "work-btn-primary"
-                  : "work-btn-secondary"
-            }`}
-            disabled={busy}
-            onClick={handlePrimaryClick}
-            data-testid={`work-card-primary-${work.id}`}
-          >
-            {primaryLabel}
-          </button>
+          {canLifeCheckIn ? (
+            <>
+              <button
+                type="button"
+                className="work-btn work-btn-sm work-btn-primary"
+                disabled={busy}
+                onClick={() => void onLifeCheckIn!(work.id, "completed")}
+                data-testid={`work-life-complete-${work.id}`}
+                title="记录本次节律完成并累计连胜"
+              >
+                <CheckCircle2 size={12} />
+                <span>打卡完成</span>
+              </button>
+              <button
+                type="button"
+                className="work-btn work-btn-sm work-btn-secondary"
+                disabled={busy}
+                onClick={() => void onLifeCheckIn!(work.id, "skipped")}
+                data-testid={`work-life-skip-${work.id}`}
+                title="温和跳过当前窗口，不产生逾期债，保留历史最佳连胜"
+              >
+                <SkipForward size={12} />
+                <span>温和跳过</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className={`work-btn work-btn-sm ${
+                isConflict
+                  ? "work-btn-danger-soft"
+                  : isReview
+                    ? "work-btn-primary"
+                    : "work-btn-secondary"
+              }`}
+              disabled={busy}
+              onClick={handlePrimaryClick}
+              data-testid={`work-card-primary-${work.id}`}
+            >
+              {primaryLabel}
+            </button>
+          )}
           <button
             type="button"
             className="work-btn work-btn-sm work-btn-ghost"
@@ -544,7 +614,9 @@ export function WorkGlassCard({
           )}
 
           {/* Inline FSRS Memory Rating Strip for Decaying Works */}
-          {work.cadence === "decaying" && !terminal && (
+          {work.cadence === "decaying" &&
+            work.status !== "composted" &&
+            work.status !== "superseded" && (
             <div className="work-fsrs-strip" data-testid={`work-fsrs-strip-${work.id}`}>
               <div className="work-fsrs-label">
                 <Sparkles size={12} />

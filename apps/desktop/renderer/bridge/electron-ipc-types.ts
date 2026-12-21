@@ -44,11 +44,17 @@ import type {
   WorkEdgeMutateResponse,
   WorkEventsQuery,
   WorkEventsResponse,
+  WorkEvolveRequest,
+  WorkEvolveResponse,
   WorkGraphQuery,
   WorkGraphResponse,
   WorkHygieneRequest,
   WorkHygieneResponse,
   WorkItemQuery,
+  WorkLensQuery,
+  WorkLensResponse,
+  WorkLifeCheckInRequest,
+  WorkLifeCheckInResponse,
   WorkListQuery,
   WorkListResponse,
   WorkMountRequest,
@@ -805,6 +811,15 @@ export interface ElectronDesktopApi {
     recall(
       req: { readonly nodeId: string } & WorkRecallQuery,
     ): RpcRes<WorkRecallResponse & { readonly supported?: boolean; readonly reason?: string }>;
+    lens?(
+      req: { readonly nodeId: string } & WorkLensQuery,
+    ): RpcRes<WorkLensResponse & { readonly supported?: boolean; readonly reason?: string }>;
+    checkin?(
+      req: { readonly nodeId: string } & WorkLifeCheckInRequest,
+    ): RpcRes<WorkLifeCheckInResponse>;
+    evolve?(
+      req: { readonly nodeId: string } & WorkEvolveRequest,
+    ): RpcRes<WorkEvolveResponse>;
   };
   readonly stream?: {
     onBatch(listener: (batch: ElectronStreamBatch) => void): () => void;

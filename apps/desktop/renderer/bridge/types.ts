@@ -94,7 +94,14 @@ import type {
   WorkEventDto,
   WorkEventsQuery,
   WorkEventsResponse,
+  WorkEvolutionLensStatsDto,
+  WorkEvolutionLensView,
+  WorkEvolutionProposalDto,
+  WorkEvolveRequest,
+  WorkEvolveResponse,
   WorkFrictionAckDto,
+  WorkFrictionClusterDto,
+  WorkFrictionClusterKind,
   WorkGlassBoxCardActionDto,
   WorkGlassBoxCardDto,
   WorkGlassBoxCardKind,
@@ -106,6 +113,22 @@ import type {
   WorkHygieneResponse,
   WorkId,
   WorkIntakeOutcomeKind,
+  WorkLearningDecayBucket,
+  WorkLearningDeckItemDto,
+  WorkLearningLensStatsDto,
+  WorkLearningLensTideDto,
+  WorkLearningLensView,
+  WorkLensKind,
+  WorkLensQuery,
+  WorkLensResponse,
+  WorkLensView,
+  WorkLifeCheckInOutcome,
+  WorkLifeCheckInRequest,
+  WorkLifeCheckInResponse,
+  WorkLifeLensStatsDto,
+  WorkLifeLensView,
+  WorkLifePillarSummaryDto,
+  WorkLifeRhythmItemDto,
   WorkListQuery,
   WorkListResponse,
   WorkMemoryHitDto,
@@ -291,7 +314,14 @@ export type {
   WorkEventDto,
   WorkEventsQuery,
   WorkEventsResponse,
+  WorkEvolutionLensStatsDto,
+  WorkEvolutionLensView,
+  WorkEvolutionProposalDto,
+  WorkEvolveRequest,
+  WorkEvolveResponse,
   WorkFrictionAckDto,
+  WorkFrictionClusterDto,
+  WorkFrictionClusterKind,
   WorkGlassBoxCardActionDto,
   WorkGlassBoxCardDto,
   WorkGlassBoxCardKind,
@@ -303,6 +333,22 @@ export type {
   WorkHygieneResponse,
   WorkId,
   WorkIntakeOutcomeKind,
+  WorkLearningDecayBucket,
+  WorkLearningDeckItemDto,
+  WorkLearningLensStatsDto,
+  WorkLearningLensTideDto,
+  WorkLearningLensView,
+  WorkLensKind,
+  WorkLensQuery,
+  WorkLensResponse,
+  WorkLensView,
+  WorkLifeCheckInOutcome,
+  WorkLifeCheckInRequest,
+  WorkLifeCheckInResponse,
+  WorkLifeLensStatsDto,
+  WorkLifeLensView,
+  WorkLifePillarSummaryDto,
+  WorkLifeRhythmItemDto,
   WorkListQuery,
   WorkListResponse,
   WorkMemoryHitDto,
@@ -1251,6 +1297,34 @@ export interface RendererBridge {
     ok: boolean;
     supported?: boolean;
     data?: WorkRecallResponse;
+    error?: string;
+    code?: string;
+  }>;
+  getWorkLens?(
+    nodeId: string,
+    query: WorkLensQuery | WorkLensKind,
+  ): Promise<{
+    ok: boolean;
+    supported?: boolean;
+    data?: WorkLensResponse;
+    error?: string;
+    code?: string;
+  }>;
+  recordWorkLifeCheckIn?(
+    nodeId: string,
+    req: WorkLifeCheckInRequest,
+  ): Promise<{
+    ok: boolean;
+    result?: WorkLifeCheckInResponse;
+    error?: string;
+    code?: string;
+  }>;
+  evolveWork?(
+    nodeId: string,
+    req?: WorkEvolveRequest,
+  ): Promise<{
+    ok: boolean;
+    result?: WorkEvolveResponse;
     error?: string;
     code?: string;
   }>;

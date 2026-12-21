@@ -564,6 +564,17 @@
   border-color: color-mix(in oklch, var(--metis-accent) 35%, transparent);
 }
 
+.work-micro-tag.cadence-recurring {
+  color: var(--metis-status-online);
+  border-color: color-mix(in oklch, var(--metis-status-online) 38%, transparent);
+}
+
+.work-micro-tag.lens-evolution {
+  color: var(--metis-status-degraded);
+  border-color: color-mix(in oklch, var(--metis-status-degraded) 40%, transparent);
+  background: color-mix(in oklch, var(--metis-status-degraded) 10%, transparent);
+}
+
 .work-micro-tag.tone-muted {
   color: var(--metis-text-muted);
 }
@@ -1927,6 +1938,376 @@
   color: var(--metis-text-muted);
 }
 
+/* Context-Triggered Userland Lens Strips (100% OKLCH --metis-* tokens) */
+.work-lens-strip {
+  padding: 10px 12px;
+  border-radius: var(--metis-radius-md);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.work-lens-strip.lens-learning {
+  border-left: 2px solid var(--metis-accent);
+}
+
+.work-lens-strip.lens-life {
+  border-left: 2px solid var(--metis-status-online);
+}
+
+.work-lens-strip.lens-evolution {
+  border-left: 2px solid var(--metis-status-degraded);
+}
+
+.work-lens-strip-muted {
+  padding: 9px 12px;
+}
+
+.work-lens-strip-error {
+  border-left: 2px solid var(--metis-status-danger);
+}
+
+.work-lens-error-text {
+  font-size: 12px;
+  color: var(--metis-status-danger);
+}
+
+.work-lens-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.work-lens-title-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.work-lens-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.work-lens-icon {
+  color: var(--metis-text-muted);
+  flex-shrink: 0;
+}
+
+.work-lens-icon.tone-accent {
+  color: var(--metis-accent);
+}
+
+.work-lens-icon.tone-online {
+  color: var(--metis-status-online);
+}
+
+.work-lens-icon.tone-degraded {
+  color: var(--metis-status-degraded);
+}
+
+.work-lens-icon.tone-danger {
+  color: var(--metis-status-danger);
+}
+
+.work-lens-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--metis-text-primary);
+  white-space: nowrap;
+}
+
+.work-lens-metrics {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--metis-text-secondary);
+}
+
+.work-lens-metric strong {
+  font-weight: 600;
+  color: var(--metis-text-primary);
+}
+
+.work-lens-metric.tone-accent strong {
+  color: var(--metis-accent);
+}
+
+.work-lens-metric.tone-approval strong {
+  color: var(--metis-status-approval);
+}
+
+.work-lens-metric.tone-degraded strong {
+  color: var(--metis-status-degraded);
+}
+
+.work-lens-sep {
+  color: var(--metis-border-strong);
+}
+
+/* Learning FSRS 4-Bucket Decay Tide */
+.work-lens-tide-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.work-lens-tide-cell {
+  padding: 7px 9px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.work-lens-tide-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.work-lens-tide-label {
+  color: var(--metis-text-muted);
+  white-space: nowrap;
+}
+
+.work-lens-tide-count {
+  font-weight: 600;
+  color: var(--metis-text-primary);
+}
+
+.work-lens-tide-count.tone-approval {
+  color: var(--metis-status-approval);
+}
+
+.work-lens-tide-count.tone-working {
+  color: var(--metis-status-working);
+}
+
+.work-lens-tide-count.tone-accent {
+  color: var(--metis-accent);
+}
+
+.work-lens-tide-count.tone-online {
+  color: var(--metis-status-online);
+}
+
+.work-lens-tide-track {
+  height: 3px;
+  border-radius: var(--metis-radius-sm);
+  background: var(--metis-border-hairline);
+  overflow: hidden;
+}
+
+.work-lens-tide-fill {
+  height: 100%;
+  border-radius: var(--metis-radius-sm);
+  background: var(--metis-accent);
+}
+
+.work-lens-tide-fill.tone-approval {
+  background: var(--metis-status-approval);
+}
+
+.work-lens-tide-fill.tone-working {
+  background: var(--metis-status-working);
+}
+
+.work-lens-tide-fill.tone-accent {
+  background: var(--metis-accent);
+}
+
+.work-lens-tide-fill.tone-online {
+  background: var(--metis-status-online);
+}
+
+/* Frontier & Gentle Nudge Clickable Chips */
+.work-lens-subrow {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.work-lens-sub-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--metis-text-muted);
+}
+
+.work-lens-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.work-lens-frontier-chip {
+  max-width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-canvas);
+  color: var(--metis-text-primary);
+  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition:
+    background-color 90ms ease,
+    border-color 90ms ease;
+}
+
+.work-lens-frontier-chip:hover {
+  background: var(--metis-bg-hover);
+  border-color: var(--metis-border-strong);
+}
+
+.work-lens-frontier-chip.is-due {
+  border-color: color-mix(in oklch, var(--metis-accent) 44%, transparent);
+  background: color-mix(in oklch, var(--metis-accent) 9%, var(--metis-bg-canvas));
+}
+
+.work-lens-chip-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 260px;
+}
+
+.work-lens-chip-meta {
+  font-size: 10.5px;
+  color: var(--metis-text-muted);
+  flex-shrink: 0;
+}
+
+.work-lens-chip-arrow {
+  color: var(--metis-text-muted);
+  flex-shrink: 0;
+}
+
+/* Life Rhythm Pillar Balance Pills */
+.work-lens-pillars {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.work-lens-pillar-pill {
+  padding: 5px 8px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-canvas);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+}
+
+.work-lens-pillar-name {
+  font-weight: 600;
+  color: var(--metis-text-primary);
+}
+
+.work-lens-pillar-stat {
+  color: var(--metis-text-secondary);
+}
+
+/* Double-Loop Evolution Friction Clusters */
+.work-lens-clusters {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.work-lens-cluster-row {
+  padding: 8px 10px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.work-lens-cluster-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.work-lens-cluster-proposal {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--metis-text-primary);
+  line-height: 1.35;
+}
+
+.work-lens-cluster-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.work-lens-cluster-sample {
+  font-size: 11.5px;
+  color: var(--metis-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.work-lens-seq-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.work-lens-seq-chip {
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  color: var(--metis-text-muted);
+  font-size: 10.5px;
+  display: inline-flex;
+  align-items: center;
+}
+
 /* Sidebar Work subtle badge (silent when 0) */
 .sidebar-work-badge {
   margin-left: 4px;
@@ -1961,6 +2342,14 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .work-lens-tide-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .work-lens-chip-title {
+    max-width: 180px;
+  }
+
   .work-graph-layout {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1989,6 +2378,7 @@
   .work-stat-tile,
   .work-quick-capture,
   .work-lens-tab,
+  .work-lens-frontier-chip,
   .work-glass-card,
   .work-btn {
     transition: none;

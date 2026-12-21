@@ -44,6 +44,9 @@ import type {
   WorkEventDto,
   WorkEventsQuery,
   WorkEventsResponse,
+  WorkEvolutionLensView,
+  WorkEvolveRequest,
+  WorkEvolveResponse,
   WorkGlassBoxCardDto,
   WorkGraphQuery,
   WorkGraphResponse,
@@ -51,6 +54,12 @@ import type {
   WorkHygieneResponse,
   WorkId,
   WorkItemQuery,
+  WorkLearningLensView,
+  WorkLensQuery,
+  WorkLensResponse,
+  WorkLifeCheckInRequest,
+  WorkLifeCheckInResponse,
+  WorkLifeLensView,
   WorkListQuery,
   WorkListResponse,
   WorkMemoryHitDto,
@@ -252,6 +261,9 @@ export const METIS_IPC_CHANNELS = {
   workHygiene: "metis:work:hygiene",
   workMount: "metis:work:mount",
   workRecall: "metis:work:recall",
+  workLens: "metis:work:lens",
+  workCheckin: "metis:work:checkin",
+  workEvolve: "metis:work:evolve",
 
   streamBatch: "metis:stream:batch",
 } as const;
@@ -1010,6 +1022,21 @@ export type WorkRecallIpcResponse =
       readonly hits: readonly WorkMemoryHitDto[];
     });
 
+export type WorkLensIpcResponse =
+  | (WorkLensResponse & { readonly supported?: true })
+  | (WorkUnsupportedPayload & {
+      readonly kind: "learning";
+      readonly view: WorkLearningLensView;
+    })
+  | (WorkUnsupportedPayload & {
+      readonly kind: "life";
+      readonly view: WorkLifeLensView;
+    })
+  | (WorkUnsupportedPayload & {
+      readonly kind: "evolution";
+      readonly view: WorkEvolutionLensView;
+    });
+
 export interface WorkDigestIpcRequest extends NodeScopedRequest, WorkDigestQuery {}
 export interface WorkListIpcRequest extends NodeScopedRequest, WorkListQuery {}
 export interface WorkGetIpcRequest extends NodeScopedRequest, WorkItemQuery {}
@@ -1026,6 +1053,13 @@ export interface WorkAskPromoteIpcRequest extends NodeScopedRequest, WorkAskProm
 export interface WorkHygieneIpcRequest extends NodeScopedRequest, WorkHygieneRequest {}
 export interface WorkMountIpcRequest extends NodeScopedRequest, WorkMountRequest {}
 export interface WorkRecallIpcRequest extends NodeScopedRequest, WorkRecallQuery {}
+export interface WorkLensIpcRequest extends NodeScopedRequest, WorkLensQuery {}
+export interface WorkCheckinIpcRequest
+  extends NodeScopedRequest,
+    WorkLifeCheckInRequest {}
+export interface WorkEvolveIpcRequest
+  extends NodeScopedRequest,
+    WorkEvolveRequest {}
 
 export interface MetisDesktopBridge {
   readonly platform: string;
@@ -1284,6 +1318,11 @@ export interface MetisDesktopBridge {
     hygiene(req: WorkHygieneIpcRequest): Promise<IpcResult<WorkHygieneResponse>>;
     mount(req: WorkMountIpcRequest): Promise<IpcResult<WorkMountResponse>>;
     recall(req: WorkRecallIpcRequest): Promise<IpcResult<WorkRecallIpcResponse>>;
+    lens(req: WorkLensIpcRequest): Promise<IpcResult<WorkLensIpcResponse>>;
+    checkin(
+      req: WorkCheckinIpcRequest,
+    ): Promise<IpcResult<WorkLifeCheckInResponse>>;
+    evolve(req: WorkEvolveIpcRequest): Promise<IpcResult<WorkEvolveResponse>>;
   };
   readonly stream: {
     onBatch(listener: (batch: StreamEventBatch) => void): () => void;

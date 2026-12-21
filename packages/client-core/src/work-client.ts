@@ -1,5 +1,9 @@
 import {
   METIS_WORK_ROUTES,
+  WORK_LENS_KINDS,
+  WORK_LIFE_CHECKIN_OUTCOMES,
+  parseWorkLensKind,
+  parseWorkLifeCheckInOutcome,
   type WorkActionRequest,
   type WorkActionResponse,
   type WorkArtifactId,
@@ -21,12 +25,19 @@ import {
   type WorkErrorResponse,
   type WorkEventsQuery,
   type WorkEventsResponse,
+  type WorkEvolveRequest,
+  type WorkEvolveResponse,
   type WorkGraphQuery,
   type WorkGraphResponse,
   type WorkHygieneRequest,
   type WorkHygieneResponse,
   type WorkId,
   type WorkItemQuery,
+  type WorkLensKind,
+  type WorkLensQuery,
+  type WorkLensResponse,
+  type WorkLifeCheckInRequest,
+  type WorkLifeCheckInResponse,
   type WorkListQuery,
   type WorkListResponse,
   type WorkMountRequest,
@@ -74,6 +85,18 @@ export interface MetisWorkClient {
   runHygiene(req?: WorkHygieneRequest): Promise<WorkHygieneResponse>
   mutateMount(req: WorkMountRequest): Promise<WorkMountResponse>
   recall(query: WorkRecallQuery): Promise<WorkRecallResponse>
+  getLens(
+    query: 'learning' | (WorkLensQuery & { readonly kind: 'learning' }),
+  ): Promise<Extract<WorkLensResponse, { readonly kind: 'learning' }>>
+  getLens(
+    query: 'life' | (WorkLensQuery & { readonly kind: 'life' }),
+  ): Promise<Extract<WorkLensResponse, { readonly kind: 'life' }>>
+  getLens(
+    query: 'evolution' | (WorkLensQuery & { readonly kind: 'evolution' }),
+  ): Promise<Extract<WorkLensResponse, { readonly kind: 'evolution' }>>
+  getLens(query: WorkLensQuery | WorkLensKind): Promise<WorkLensResponse>
+  recordLifeCheckIn(req: WorkLifeCheckInRequest): Promise<WorkLifeCheckInResponse>
+  evolve(req?: WorkEvolveRequest): Promise<WorkEvolveResponse>
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -273,6 +296,26 @@ export function buildWorkRecallPath(query: WorkRecallQuery): string {
   return appendQuery(METIS_WORK_ROUTES.recall, params)
 }
 
+export function buildWorkLensPath(query: WorkLensQuery | WorkLensKind): string {
+  const rawKind = typeof query === 'string' ? query : query.kind
+  const nonEmptyKind = requireNonEmptyField(rawKind, 'kind', 'getLens')
+  const kind = parseWorkLensKind(nonEmptyKind)
+  if (!kind) {
+    throw new Error(
+      `metis-work-client: getLens requires kind to be one of ${WORK_LENS_KINDS.join(' | ')}`,
+    )
+  }
+  const params = new URLSearchParams()
+  params.set('kind', kind)
+  if (typeof query !== 'string') {
+    const windowDays = positiveInt(query.windowDays)
+    if (windowDays !== undefined) params.set('windowDays', String(windowDays))
+    const minOccurrences = positiveInt(query.minOccurrences)
+    if (minOccurrences !== undefined) params.set('minOccurrences', String(minOccurrences))
+  }
+  return appendQuery(METIS_WORK_ROUTES.lens, params)
+}
+
 // ---------------------------------------------------------------------------
 // Shared Typed Metis Work HTTP Client
 // ---------------------------------------------------------------------------
@@ -392,6 +435,39 @@ export function createMetisWorkClient(transport: RuntimeJsonTransport): MetisWor
     async recall(query: WorkRecallQuery): Promise<WorkRecallResponse> {
       const raw = await transport.fetchJson(buildWorkRecallPath(query))
       return assertWorkOkResponse<WorkRecallResponse>(raw, 'recall')
+    },
+
+    getLens: (async (query: WorkLensQuery | WorkLensKind): Promise<WorkLensResponse> => {
+      const raw = await transport.fetchJson(buildWorkLensPath(query))
+      return assertWorkOkResponse<WorkLensResponse>(raw, 'getLens')
+    }) as MetisWorkClient['getLens'],
+
+    async recordLifeCheckIn(req: WorkLifeCheckInRequest): Promise<WorkLifeCheckInResponse> {
+      const workId = requireNonEmptyField(
+        req.workId ?? req.id,
+        'workId',
+        'recordLifeCheckIn',
+      ) as WorkId
+      const rawOutcome = requireNonEmptyField(req.outcome, 'outcome', 'recordLifeCheckIn')
+      const outcome = parseWorkLifeCheckInOutcome(rawOutcome)
+      if (!outcome) {
+        throw new Error(
+          `metis-work-client: recordLifeCheckIn requires outcome to be one of ${WORK_LIFE_CHECKIN_OUTCOMES.join(' | ')}`,
+        )
+      }
+      const raw = await transport.fetchJson(
+        METIS_WORK_ROUTES.checkin,
+        jsonPostInit({ ...req, workId, outcome }),
+      )
+      return assertWorkOkResponse<WorkLifeCheckInResponse>(raw, 'recordLifeCheckIn')
+    },
+
+    async evolve(req?: WorkEvolveRequest): Promise<WorkEvolveResponse> {
+      const raw = await transport.fetchJson(
+        METIS_WORK_ROUTES.evolve,
+        jsonPostInit(req ?? {}),
+      )
+      return assertWorkOkResponse<WorkEvolveResponse>(raw, 'evolve')
     },
   }
 }

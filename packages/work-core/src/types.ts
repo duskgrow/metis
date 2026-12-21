@@ -147,6 +147,7 @@ export type WorkErrorCode =
   | 'ERR_SLOT_EXHAUSTED'
   | 'ERR_REVIEW_BACKPRESSURE'
   | 'ERR_MCP_INVALID_REQUEST'
+  | 'ERR_CHANNEL_FAILED'
 
 export class WorkKernelError extends Error {
   readonly code: WorkErrorCode

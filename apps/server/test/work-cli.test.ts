@@ -445,6 +445,30 @@ test("extractWorkHomeOption rejects missing/flag-like values and respects -- and
       forwardArgs: ["add", "Title", "--summary", "--home"],
     },
   );
+  // Phase 4B-1 value flags (--note, --window-days, --min) also protect following tokens
+  assert.deepEqual(
+    extractWorkHomeOption(["checkin", "wrk_1", "--note", "--home", "--home", "/tmp/h3"]),
+    {
+      home: "/tmp/h3",
+      forwardArgs: ["checkin", "wrk_1", "--note", "--home"],
+    },
+  );
+  assert.deepEqual(
+    extractWorkHomeOption([
+      "evolve",
+      "--propose",
+      "--window-days",
+      "14",
+      "--min",
+      "2",
+      "--home",
+      "/tmp/h4",
+    ]),
+    {
+      home: "/tmp/h4",
+      forwardArgs: ["evolve", "--propose", "--window-days", "14", "--min", "2"],
+    },
+  );
 });
 
 test("metis work CLI rejects malformed --home without creating cwd files and preserves -- and flag values", async () => {
@@ -689,6 +713,165 @@ test("apps/server dist/bin.js work mcp serves 4-verb stdio MCP under 2.5 KiB and
       works: Array<{ id: string }>;
     };
     assert.ok(parsedList.works.some((w) => w.id === workId));
+  } finally {
+    safeRemoveTree(tempDir);
+  }
+});
+
+test("metis work CLI supports lens, checkin, and evolve --propose end-to-end", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "metis-work-phase4b-cli-"));
+  try {
+    const metisHome = join(tempDir, "metis-home");
+    const cap = createCapturedCli({ METIS_HOME: metisHome }, tempDir);
+
+    const runJson = async <T = unknown>(
+      args: readonly string[],
+    ): Promise<{ code: number; payload: { ok: boolean; data: T } }> => {
+      cap.reset();
+      const code = await runMetisCli(["work", ...args, "--json"], cap.io);
+      assert.equal(
+        cap.errors.length,
+        0,
+        `unexpected stderr for ${args.join(" ")}: ${cap.errors.join("\n")}`,
+      );
+      const raw = cap.logs.at(-1) ?? "";
+      return { code, payload: JSON.parse(raw) as { ok: boolean; data: T } };
+    };
+
+    // 1. Learning lens
+    const studyAdd = await runJson<{ work: { id: string } }>([
+      "add",
+      "Spaced repetition calculus card",
+      "--cadence",
+      "decaying",
+      "--status",
+      "ready",
+      "--project",
+      "math",
+    ]);
+    assert.equal(studyAdd.code, 0);
+    const studyId = studyAdd.payload.data.work.id;
+
+    const learningLens = await runJson<{
+      lens: string;
+      dueNow: Array<{ work: { id: string } }>;
+      stats: { total: number; dueNowCount: number };
+    }>(["lens", "learning"]);
+    assert.equal(learningLens.code, 0);
+    assert.equal(learningLens.payload.ok, true);
+    assert.equal(learningLens.payload.data.lens, "learning");
+    assert.equal(learningLens.payload.data.stats.total, 1);
+    assert.equal(learningLens.payload.data.stats.dueNowCount, 1);
+    assert.equal(learningLens.payload.data.dueNow[0]?.work.id, studyId);
+
+    // 2. Life check-in (completed + forgiving --skip with --note) & life lens
+    const habitAdd = await runJson<{ work: { id: string } }>([
+      "add",
+      "Morning stretch routine",
+      "--cadence",
+      "recurring",
+      "--status",
+      "ready",
+      "--project",
+      "health",
+    ]);
+    assert.equal(habitAdd.code, 0);
+    const habitId = habitAdd.payload.data.work.id;
+
+    const checkInDone = await runJson<{
+      outcome: string;
+      currentStreak: number;
+      bestStreak: number;
+    }>(["checkin", habitId, "--note", "15m mobility flow"]);
+    assert.equal(checkInDone.code, 0);
+    assert.equal(checkInDone.payload.data.outcome, "completed");
+    assert.equal(checkInDone.payload.data.currentStreak, 1);
+    assert.equal(checkInDone.payload.data.bestStreak, 1);
+
+    const checkInSkip = await runJson<{
+      outcome: string;
+      currentStreak: number;
+      bestStreak: number;
+    }>(["checkin", habitId, "--skip", "--note", "Travel morning"]);
+    assert.equal(checkInSkip.code, 0);
+    assert.equal(checkInSkip.payload.data.outcome, "skipped");
+    assert.equal(checkInSkip.payload.data.currentStreak, 0);
+    assert.equal(checkInSkip.payload.data.bestStreak, 1);
+
+    const lifeLens = await runJson<{
+      lens: string;
+      stats: { totalRhythms: number };
+      rhythms: Array<{ work: { id: string }; skipCount: number; bestStreak: number }>;
+    }>(["lens", "life"]);
+    assert.equal(lifeLens.code, 0);
+    assert.equal(lifeLens.payload.data.lens, "life");
+    assert.equal(lifeLens.payload.data.stats.totalRhythms, 1);
+    assert.equal(lifeLens.payload.data.rhythms[0]?.skipCount, 1);
+    assert.equal(lifeLens.payload.data.rhythms[0]?.bestStreak, 1);
+
+    // 3. Double-loop evolve --propose --window-days 30 --min 2 (plus idempotent second run)
+    const v1 = await runJson<{ work: { id: string } }>([
+      "add",
+      "Deploy script v1",
+      "--project",
+      "ops",
+      "--status",
+      "ready",
+      "--no-dedup",
+    ]);
+    const v2 = await runJson<{ work: { id: string } }>([
+      "add",
+      "Deploy script v2",
+      "--project",
+      "ops",
+      "--status",
+      "ready",
+      "--no-dedup",
+    ]);
+    const v3 = await runJson<{ work: { id: string } }>([
+      "add",
+      "Deploy script v3",
+      "--project",
+      "ops",
+      "--status",
+      "ready",
+      "--no-dedup",
+    ]);
+    assert.equal(
+      (await runJson(["supersede", v1.payload.data.work.id, v2.payload.data.work.id])).code,
+      0,
+    );
+    assert.equal(
+      (await runJson(["supersede", v2.payload.data.work.id, v3.payload.data.work.id])).code,
+      0,
+    );
+
+    const evolveFirst = await runJson<{
+      windowDays: number;
+      minOccurrences: number;
+      clusters: Array<{ patternKey: string; count: number }>;
+      createdWorks: Array<{ id: string; status: string; traits: Record<string, unknown> }>;
+      skippedPatterns: string[];
+    }>(["evolve", "--propose", "--window-days", "30", "--min", "2"]);
+    assert.equal(evolveFirst.code, 0);
+    assert.equal(evolveFirst.payload.ok, true);
+    assert.equal(evolveFirst.payload.data.windowDays, 30);
+    assert.equal(evolveFirst.payload.data.minOccurrences, 2);
+    assert.ok(
+      evolveFirst.payload.data.clusters.some((c) => c.patternKey === "supersede_churn:ops"),
+    );
+    assert.equal(evolveFirst.payload.data.createdWorks.length, 1);
+    assert.equal(evolveFirst.payload.data.createdWorks[0]?.status, "shaping");
+    assert.equal(evolveFirst.payload.data.createdWorks[0]?.traits.metaWork, true);
+    assert.deepEqual(evolveFirst.payload.data.skippedPatterns, []);
+
+    const evolveSecond = await runJson<{
+      createdWorks: unknown[];
+      skippedPatterns: string[];
+    }>(["evolve", "--propose", "--window-days", "30", "--min", "2"]);
+    assert.equal(evolveSecond.code, 0);
+    assert.equal(evolveSecond.payload.data.createdWorks.length, 0);
+    assert.deepEqual(evolveSecond.payload.data.skippedPatterns, ["supersede_churn:ops"]);
   } finally {
     safeRemoveTree(tempDir);
   }

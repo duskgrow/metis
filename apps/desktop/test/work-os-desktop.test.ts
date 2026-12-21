@@ -965,6 +965,9 @@ const { buildFixtureSnapshot } = await import(
 );
 const { createMockBridge } = await import("../renderer/bridge/mock-bridge.ts");
 const { WorkView } = await import("../renderer/components/WorkView.tsx");
+const { WorkGlassCard } = await import(
+  "../renderer/components/WorkGlassCard.tsx"
+);
 const { WorkQaDrawer, WORK_QA_MAX_POLL_ATTEMPTS } = await import(
   "../renderer/components/WorkQaDrawer.tsx"
 );
@@ -978,7 +981,10 @@ const {
   computeDigestCounters,
   computeWorkAttentionBadge,
   filterWorksByLens,
+  formatEvolutionResultBanner,
   formatFsrsSummary,
+  formatLifeRhythmSummary,
+  resolveActiveLensKind,
 } = await import("../renderer/components/work-view-utils.ts");
 bootWorkDom.restore();
 
@@ -1232,11 +1238,14 @@ test("node-rpc dispatchWork preserves structured details for INTENTIONAL_FRICTIO
   }
 });
 
-test("METIS_IPC_CHANNELS includes all 16 metis:work:* channels", () => {
+test("METIS_IPC_CHANNELS includes all 19 metis:work:* channels", () => {
   const workChannels = Object.values(METIS_IPC_CHANNELS).filter((v) =>
     v.startsWith("metis:work:"),
   );
-  assert.equal(workChannels.length, 16);
+  assert.equal(workChannels.length, 19);
+  assert.ok(workChannels.includes("metis:work:lens"));
+  assert.ok(workChannels.includes("metis:work:checkin"));
+  assert.ok(workChannels.includes("metis:work:evolve"));
   for (const ch of workChannels) {
     assert.ok(ch.startsWith("metis:work:"), `unexpected channel: ${ch}`);
   }
@@ -1406,6 +1415,24 @@ test("createElectronWorkActions degrades unsupported host cleanly and preserves 
   });
   assert.equal(actRes.ok, false);
   assert.deepEqual(actRes.requiredChecklist, ["confirm-1"]);
+
+  // Phase 4B-2: missing optional lens/checkin/evolve on older preload degrades cleanly without clobbering node status
+  state.workByNode!.local = { status: "ready", error: null };
+  const lensMissing = await actions.getWorkLens!("local", "learning");
+  assert.equal(lensMissing.ok, true);
+  assert.equal(lensMissing.supported, false);
+  assert.equal(state.workByNode?.local?.status, "ready");
+
+  const checkinMissing = await actions.recordWorkLifeCheckIn!("local", {
+    workId: "wrk_life_1",
+    outcome: "completed",
+  });
+  assert.equal(checkinMissing.ok, false);
+  assert.equal(checkinMissing.code, "WORK_UNSUPPORTED");
+
+  const evolveMissing = await actions.evolveWork!("local", { propose: true });
+  assert.equal(evolveMissing.ok, false);
+  assert.equal(evolveMissing.code, "WORK_UNSUPPORTED");
 });
 
 test("work-view-utils pure helpers filter lenses, compute counters/badges, and build checklists deterministically", () => {
@@ -1424,12 +1451,30 @@ test("work-view-utils pure helpers filter lenses, compute counters/badges, and b
   assert.equal(computeWorkAttentionBadge(undefined), 0);
 
   const decaying = filterWorksByLens(works, cards, "decaying");
-  assert.equal(decaying.length, 1);
+  assert.ok(decaying.length >= 4);
   assert.equal(decaying[0]?.id, "wrk_learn_fsrs");
 
+  const evolution = filterWorksByLens(works, cards, "evolution");
+  assert.ok(evolution.length >= 1);
+  assert.ok(evolution.every((w) => w.traits.metaWork === true || w.traits.lens === "evolution"));
+  assert.equal(resolveActiveLensKind("all"), null);
+  assert.equal(resolveActiveLensKind("decaying"), "learning");
+  assert.equal(resolveActiveLensKind("recurring"), "life");
+  assert.equal(resolveActiveLensKind("evolution"), "evolution");
+  assert.match(formatLifeRhythmSummary({ currentStreak: 4, bestStreak: 9, skipCount: 1 }), /连续 4 次.*最佳 9.*温和跳过 1 次/);
+  assert.equal(formatEvolutionResultBanner(2, 1), "自演化完成：新增 2 条改进项 / 跳过 1 条已有项");
+
   const composted = filterWorksByLens(works, cards, "composted");
-  assert.equal(composted.length, 1);
-  assert.equal(composted[0]?.id, "wrk_gpui_composted");
+  assert.ok(composted.length >= 1);
+  assert.ok(composted.some((w) => w.id === "wrk_gpui_composted"));
+  assert.ok(
+    composted.every(
+      (w) =>
+        w.status === "done" ||
+        w.status === "composted" ||
+        w.status === "superseded",
+    ),
+  );
 
   // 2-char Chinese query match
   const cnMatch = filterWorksByLens(works, cards, "all", "鉴权");
@@ -2923,6 +2968,934 @@ test("P1-NEW-1: Conflict cards hide L2 direct status-jump buttons, and INTENTION
     assert.equal(lastReq.action, "resolve_conflict");
     assert.equal(lastReq.resolution, "supersede_peer");
     assert.equal(lastReq.frictionAck?.confirmed, true);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Phase 4B-2 Tests: Work Lens / Life Check-In / Double-Loop Evolution
+// ---------------------------------------------------------------------------
+
+test("Phase 4B-2 IPC: dispatchWork handles work:lens, work:checkin, work:evolve with exact legacy 404 vs ERR_NOT_FOUND semantics", async () => {
+  const seen: Array<{ path: string; method: string; body?: unknown }> = [];
+  const liveRpc = createTestRpc("phase4-node", (path, init) => {
+    const body =
+      typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    seen.push({ path, method: init?.method ?? "GET", body });
+    if (path.startsWith("/api/metis/work/lens?kind=learning")) {
+      return {
+        ok: true,
+        kind: "learning",
+        view: {
+          lens: "learning",
+          generatedAt: "2026-12-21T12:00:00.000Z",
+          dueNow: [],
+          tide: { within24h: [], within7d: [], within14d: [], stable: [] },
+          stats: { total: 2, mastered: 1, dueNowCount: 1, averageRetention: 0.88 },
+          prerequisiteFrontier: [],
+        },
+      };
+    }
+    if (path === "/api/metis/work/checkin" && init?.method === "POST") {
+      if ((body as { workId?: string })?.workId === "wrk_missing_life") {
+        throw new Error(
+          'HTTP 404: {"ok":false,"code":"ERR_NOT_FOUND","error":"Work not found: wrk_missing_life"}',
+        );
+      }
+      return {
+        ok: true,
+        work: { id: "wrk_life_1", status: "done" },
+        card: { cardId: "crd_1", workId: "wrk_life_1" },
+        outcome: (body as { outcome?: string })?.outcome ?? "completed",
+        currentStreak: 5,
+        bestStreak: 9,
+        nextGentleWindowAt: "2026-12-22T12:00:00.000Z",
+        event: { seq: 12, id: "evt_12", ts: "2026-12-21T12:00:00.000Z", workId: "wrk_life_1", runId: null, actor: "human", type: "life.checkin", payload: {} },
+      };
+    }
+    if (path === "/api/metis/work/evolve" && init?.method === "POST") {
+      return {
+        ok: true,
+        proposed: true,
+        generatedAt: "2026-12-21T12:00:00.000Z",
+        windowDays: 30,
+        minOccurrences: 2,
+        clusters: [],
+        createdWorks: [{ id: "wrk_meta_1", title: "Meta fix" }],
+        skippedPatterns: ["contradiction:metis"],
+        view: {
+          lens: "evolution",
+          generatedAt: "2026-12-21T12:00:00.000Z",
+          windowDays: 30,
+          minOccurrences: 2,
+          clusters: [],
+          openMetaWorks: [],
+          unaddressedClusters: [],
+          stats: {
+            clusterCount: 1,
+            openMetaWorkCount: 1,
+            unaddressedClusterCount: 0,
+            totalFrictionEvents: 2,
+          },
+        },
+      };
+    }
+    throw new Error(`unexpected path: ${path}`);
+  });
+
+  // 1. Live happy paths
+  const lensRes = await liveRpc.call<{ supported?: boolean; kind: string }>(
+    "phase4-node",
+    "work:lens",
+    { kind: "learning" },
+  );
+  assert.equal(lensRes.ok, true);
+  if (lensRes.ok) {
+    assert.equal(lensRes.data.supported, true);
+    assert.equal(lensRes.data.kind, "learning");
+  }
+
+  const checkinRes = await liveRpc.call<{ currentStreak: number; bestStreak: number }>(
+    "phase4-node",
+    "work:checkin",
+    { workId: "wrk_life_1", outcome: "completed" },
+  );
+  assert.equal(checkinRes.ok, true);
+  if (checkinRes.ok) {
+    assert.equal(checkinRes.data.currentStreak, 5);
+    assert.equal(checkinRes.data.bestStreak, 9);
+  }
+
+  const evolveRes = await liveRpc.call<{ proposed: boolean; createdWorks: unknown[]; skippedPatterns: string[] }>(
+    "phase4-node",
+    "work:evolve",
+    { propose: true, windowDays: 30, minOccurrences: 2 },
+  );
+  assert.equal(evolveRes.ok, true);
+  if (evolveRes.ok) {
+    assert.equal(evolveRes.data.proposed, true);
+    assert.equal(evolveRes.data.createdWorks.length, 1);
+    assert.deepEqual(evolveRes.data.skippedPatterns, ["contradiction:metis"]);
+  }
+
+  // 2. Genuine ERR_NOT_FOUND on work:checkin MUST NOT be downgraded to WORK_UNSUPPORTED
+  const missingCheckin = await liveRpc.call("phase4-node", "work:checkin", {
+    workId: "wrk_missing_life",
+    outcome: "skipped",
+  });
+  assert.equal(missingCheckin.ok, false);
+  if (!missingCheckin.ok) {
+    assert.equal(missingCheckin.code, "ERR_NOT_FOUND");
+    assert.match(missingCheckin.error, /wrk_missing_life/);
+  }
+
+  // 3. Invalid params rejected cleanly
+  const badLens = await liveRpc.call("phase4-node", "work:lens", { kind: "bogus" });
+  assert.equal(badLens.ok, false);
+  if (!badLens.ok) assert.equal(badLens.code, "INVALID_REQUEST");
+
+  const badCheckin = await liveRpc.call("phase4-node", "work:checkin", {
+    workId: "wrk_life_1",
+    outcome: "maybe",
+  });
+  assert.equal(badCheckin.ok, false);
+  if (!badCheckin.ok) assert.equal(badCheckin.code, "INVALID_REQUEST");
+
+  // 4. Legacy server HTTP 404 (no code or code: NOT_FOUND) degrades cleanly
+  const legacyRpc = createTestRpc("legacy-node", (path) => {
+    if (path.startsWith("/api/metis/work/lens")) {
+      throw new Error("HTTP 404: Not Found");
+    }
+    throw new Error('HTTP 404: {"code":"NOT_FOUND","error":"route missing"}');
+  });
+
+  const legacyLens = await legacyRpc.call<{ supported?: boolean; reason?: string; kind: string }>(
+    "legacy-node",
+    "work:lens",
+    { kind: "evolution" },
+  );
+  assert.equal(legacyLens.ok, true);
+  if (legacyLens.ok) {
+    assert.equal(legacyLens.data.supported, false);
+    assert.equal(legacyLens.data.reason, "NODE_WORK_UNSUPPORTED");
+    assert.equal(legacyLens.data.kind, "evolution");
+  }
+
+  const legacyCheckin = await legacyRpc.call("legacy-node", "work:checkin", {
+    workId: "wrk_life_1",
+    outcome: "completed",
+  });
+  assert.equal(legacyCheckin.ok, false);
+  if (!legacyCheckin.ok) assert.equal(legacyCheckin.code, "WORK_UNSUPPORTED");
+
+  const legacyEvolve = await legacyRpc.call("legacy-node", "work:evolve", {
+    propose: true,
+  });
+  assert.equal(legacyEvolve.ok, false);
+  if (!legacyEvolve.ok) assert.equal(legacyEvolve.code, "WORK_UNSUPPORTED");
+  assert.ok(seen.length >= 4);
+});
+
+test("Phase 4B-2 UI: Context-triggered Lens strips (zero clutter on '全部', Learning FSRS frontier jump, forgiving Life checkin/skip, idempotent Evolution MetaWork)", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const mockBridge = createMockBridge("normal");
+  let currentSnap = await mockBridge.getSnapshot();
+  const lensCalls: string[] = [];
+
+  const trackedBridge: RendererBridge = {
+    ...mockBridge,
+    getWorkLens: async (hostId, query) => {
+      const kind = typeof query === "string" ? query : query.kind;
+      lensCalls.push(`${hostId}:${kind}`);
+      return mockBridge.getWorkLens!(hostId, query);
+    },
+  };
+
+  const renderWithSnap = (snap: DesktopSnapshot) =>
+    React.createElement(
+      KeyboardProvider,
+      null,
+      React.createElement(
+        MetisBridgeContext.Provider,
+        {
+          value: {
+            bridge: trackedBridge,
+            snapshot: snap,
+            theme: "dark",
+            setTheme: () => {},
+          },
+        },
+        React.createElement(WorkView, { snapshot: snap }),
+      ),
+    );
+
+  const unsubscribe = mockBridge.subscribe((next) => {
+    currentSnap = next;
+  });
+
+  try {
+    // 1. Default '全部' view: ZERO lens panels & ZERO getWorkLens calls & ZERO life checkin buttons
+    await act(async () => {
+      root.render(renderWithSnap(currentSnap));
+    });
+    assert.equal(container.querySelector('[data-testid="work-lens-panel-learning"]'), null);
+    assert.equal(container.querySelector('[data-testid="work-lens-panel-life"]'), null);
+    assert.equal(container.querySelector('[data-testid="work-lens-panel-evolution"]'), null);
+    assert.equal(container.querySelector('[data-testid="work-life-complete-wrk_life_walk"]'), null);
+    assert.deepEqual(lensCalls, []);
+
+    // 2. Learning ('学习' / decaying) tab: Learning FSRS strip + 4 tide buckets + clickable prerequisiteFrontier chip expands card
+    await act(async () => {
+      container.querySelector('[data-testid="work-lens-decaying"]')!.click();
+    });
+    const learningPanel = container.querySelector('[data-testid="work-lens-panel-learning"]');
+    assert.ok(learningPanel, "expected Learning FSRS strip on '学习' tab");
+    assert.ok(learningPanel!.textContent.includes("待复习"));
+    assert.ok(learningPanel!.textContent.includes("平均保持率"));
+    for (const bucket of ["within24h", "within7d", "within14d", "stable"]) {
+      assert.ok(
+        learningPanel!.querySelector(`[data-testid="work-learning-bucket-${bucket}"]`),
+        `expected FSRS tide bucket ${bucket}`,
+      );
+    }
+    const frontierChip = learningPanel!.querySelector(
+      '[data-testid="work-frontier-chip-wrk_learn_fsrs"]',
+    );
+    assert.ok(frontierChip, "expected clickable prerequisiteFrontier chip for wrk_learn_fsrs");
+    const learnCardBefore = container.querySelector('[data-work-id="wrk_learn_fsrs"]')!;
+    assert.equal(learnCardBefore.querySelector('[data-testid="work-card-l2"]'), null);
+
+    await act(async () => {
+      frontierChip!.click();
+    });
+    const learnCardAfter = container.querySelector('[data-work-id="wrk_learn_fsrs"]')!;
+    assert.ok(
+      learnCardAfter.querySelector('[data-testid="work-card-l2"]'),
+      "clicking prerequisiteFrontier chip must expand target concept card",
+    );
+
+    // 3. Life Rhythm ('生活/节律' / recurring) tab: pillar pills + 1-click 打卡完成 & 温和跳过 (zero overdue debt!)
+    await act(async () => {
+      container.querySelector('[data-testid="work-lens-recurring"]')!.click();
+    });
+    const lifePanel = container.querySelector('[data-testid="work-lens-panel-life"]');
+    assert.ok(lifePanel, "expected Forgiving Life Rhythm strip on '生活/节律' tab");
+    assert.ok(lifePanel!.querySelector('[data-testid="work-life-pillar-health"]'));
+    assert.ok(lifePanel!.querySelector('[data-testid="work-life-pillar-craft"]'));
+
+    // 1-click 打卡完成 on wrk_life_walk (streak 4 -> 5, best 9)
+    const completeBtn = container.querySelector(
+      '[data-testid="work-life-complete-wrk_life_walk"]',
+    );
+    assert.ok(completeBtn, "expected 1-click 打卡完成 button on recurring card");
+    await act(async () => {
+      completeBtn!.click();
+    });
+    await act(async () => {
+      root.render(renderWithSnap(currentSnap));
+    });
+    assert.ok(
+      container.textContent.includes("打卡完成：连续 5 次（历史最佳 9 次）"),
+      `expected streak increment banner, got: ${container.textContent}`,
+    );
+
+    // 1-click 温和跳过 on wrk_life_weekly (streak 6 -> 0, best 6 preserved, zero overdue debt)
+    const skipBtn = container.querySelector(
+      '[data-testid="work-life-skip-wrk_life_weekly"]',
+    );
+    assert.ok(skipBtn, "expected 1-click 温和跳过 button on recurring card");
+    await act(async () => {
+      skipBtn!.click();
+    });
+    await act(async () => {
+      root.render(renderWithSnap(currentSnap));
+    });
+    assert.ok(
+      container.textContent.includes("已温和跳过（零逾期债，历史最佳 6 次已保留）"),
+      `expected compassionate skip banner, got: ${container.textContent}`,
+    );
+
+    // 4. Evolution ('自演化') tab: MetaWork filter + FrictionEvent clusters + idempotent 生成改进项 (MetaWork)
+    await act(async () => {
+      container.querySelector('[data-testid="work-lens-evolution"]')!.click();
+    });
+    const evolutionPanel = container.querySelector(
+      '[data-testid="work-lens-panel-evolution"]',
+    );
+    assert.ok(evolutionPanel, "expected Double-Loop Evolution strip on '自演化' tab");
+    assert.ok(
+      evolutionPanel!.querySelector(
+        '[data-testid="work-friction-cluster-handback:watermark"]',
+      ),
+    );
+    assert.ok(
+      evolutionPanel!.querySelector(
+        '[data-testid="work-friction-cluster-guard:err_fork_max_children"]',
+      ),
+    );
+    assert.ok(evolutionPanel!.textContent.includes("#5"));
+    assert.equal(container.querySelectorAll('[data-testid="work-glass-card"]').length, 1);
+
+    // First click -> creates 2 new MetaWorks and skips 1 existing pattern
+    const proposeBtn = evolutionPanel!.querySelector(
+      '[data-testid="work-evolve-propose-btn"]',
+    )!;
+    await act(async () => {
+      proposeBtn.click();
+    });
+    await act(async () => {
+      root.render(renderWithSnap(currentSnap));
+    });
+    assert.ok(
+      container.textContent.includes("新增 2 条改进项 / 跳过 1 条已有项"),
+      `expected first evolve banner, got: ${container.textContent}`,
+    );
+    assert.equal(container.querySelectorAll('[data-testid="work-glass-card"]').length, 3);
+
+    // Second click -> 100% idempotent (0 created, 3 skipped)
+    await act(async () => {
+      container.querySelector('[data-testid="work-evolve-propose-btn"]')!.click();
+    });
+    await act(async () => {
+      root.render(renderWithSnap(currentSnap));
+    });
+    assert.ok(
+      container.textContent.includes("新增 0 条改进项 / 跳过 3 条已有项"),
+      `expected idempotent second evolve banner, got: ${container.textContent}`,
+    );
+    assert.equal(container.querySelectorAll('[data-testid="work-glass-card"]').length, 3);
+  } finally {
+    unsubscribe();
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("Phase 4B-2 Race Guard: rapid tab/host switching ignores stale getWorkLens and evolveWork responses", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const snap = buildFixtureSnapshot("normal");
+  const baseBridge = createMockBridge("normal");
+  const slowLearningDeferred = createDeferred<
+    Awaited<ReturnType<NonNullable<RendererBridge["getWorkLens"]>>>
+  >();
+  const slowEvolveDeferred = createDeferred<
+    Awaited<ReturnType<NonNullable<RendererBridge["evolveWork"]>>>
+  >();
+
+  const twoHostSnap: DesktopSnapshot = {
+    ...snap,
+    hosts: [
+      snap.hosts[0]!,
+      {
+        ...snap.hosts[0]!,
+        id: "remote-b",
+        name: "Remote B",
+        isLocal: false,
+        status: "online",
+      },
+    ],
+    workByNode: {
+      local: snap.workByNode!.local!,
+      "remote-b": {
+        ...snap.workByNode!.local!,
+        works: [],
+        cardsByWorkId: {},
+      },
+    },
+  };
+
+  const raceBridge: RendererBridge = {
+    ...baseBridge,
+    getWorkLens: async (hostId, query) => {
+      const kind = typeof query === "string" ? query : query.kind;
+      if (hostId === "local" && kind === "learning") {
+        return slowLearningDeferred.promise;
+      }
+      return baseBridge.getWorkLens!(hostId, query);
+    },
+    evolveWork: async () => slowEvolveDeferred.promise,
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: raceBridge,
+                snapshot: twoHostSnap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(WorkView, { snapshot: twoHostSnap }),
+          ),
+        ),
+      );
+    });
+
+    // Click Learning (slow), then immediately switch to Life (fast)
+    await act(async () => {
+      container.querySelector('[data-testid="work-lens-decaying"]')!.click();
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="work-lens-recurring"]')!.click();
+    });
+    assert.ok(container.querySelector('[data-testid="work-lens-panel-life"]'));
+
+    // Resolve stale Learning lens with error -> MUST NOT clobber active Life strip!
+    await act(async () => {
+      slowLearningDeferred.resolve({
+        ok: false,
+        error: "STALE_LEARNING_LENS_ERROR",
+      });
+      await Promise.resolve();
+    });
+    assert.ok(container.querySelector('[data-testid="work-lens-panel-life"]'));
+    assert.ok(!container.textContent.includes("STALE_LEARNING_LENS_ERROR"));
+
+    // Switch to Evolution, click propose (slow), then switch host to remote-b before it resolves
+    await act(async () => {
+      container.querySelector('[data-testid="work-lens-evolution"]')!.click();
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="work-evolve-propose-btn"]')!.click();
+    });
+    await act(async () => {
+      setControlValue(
+        container.querySelector('[data-testid="work-host-selector"]')!,
+        "remote-b",
+      );
+    });
+    await act(async () => {
+      slowEvolveDeferred.resolve({
+        ok: false,
+        error: "STALE_HOST_A_EVOLVE_ERROR",
+      });
+      await Promise.resolve();
+    });
+    assert.ok(!container.textContent.includes("STALE_HOST_A_EVOLVE_ERROR"));
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// S3* Audit Regression Tests: P1-6a / P1-6b / P1-6c / P2-3
+// ---------------------------------------------------------------------------
+
+test("P1-6a & P1-6c: formatFsrsSummary reads real server reviewCount (without reps) and WorkGlassCard renders FSRS rating buttons on done decaying works only (never composted/superseded)", async () => {
+  // 1. P1-6a: formatFsrsSummary unit checks
+  assert.equal(
+    formatFsrsSummary({ stabilityDays: 6.5, reviewCount: 4 }),
+    "稳定度 6.5 天 · 已复习 4 次",
+  );
+  assert.equal(
+    formatFsrsSummary({ stabilityDays: 3, reviewCount: 5, reps: 2 }),
+    "稳定度 3.0 天 · 已复习 5 次",
+  );
+  assert.equal(
+    formatFsrsSummary({
+      stabilityDays: 3,
+      reviewCount: Number.NaN,
+      reps: 2,
+      lapses: 1,
+    }),
+    "稳定度 3.0 天 · 已复习 2 次 · 遗忘 1 次",
+  );
+  assert.equal(
+    formatFsrsSummary({
+      stabilityDays: Number.POSITIVE_INFINITY,
+      reviewCount: Number.NEGATIVE_INFINITY,
+      lapses: Number.NaN,
+    }),
+    "",
+  );
+
+  // 2. P1-6c + P1-6a rendered card checks: done decaying renders reviewCount + FSRS buttons; composted/superseded hide FSRS buttons
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const snap = buildFixtureSnapshot("normal");
+  const baseDoneWork = snap.workByNode!.local!.works!.find(
+    (w) => w.id === "wrk_learn_tokio_select",
+  )!;
+  const baseDoneCard = snap.workByNode!.local!.cardsByWorkId![baseDoneWork.id]!;
+  assert.equal(baseDoneWork.status, "done");
+  assert.equal(baseDoneWork.cadence, "decaying");
+
+  // Strip `reps` to prove card header & FSRS strip read real @metis/work-core `reviewCount`
+  const doneDecayingWork: WorkRecordDto = {
+    ...baseDoneWork,
+    cadenceState: {
+      stabilityDays: 7.5,
+      reviewCount: 6,
+      lapses: 0,
+    },
+  };
+  const compostedDecayingWork: WorkRecordDto = {
+    ...doneDecayingWork,
+    id: "wrk_learn_composted" as WorkId,
+    status: "composted",
+  };
+  const supersededDecayingWork: WorkRecordDto = {
+    ...doneDecayingWork,
+    id: "wrk_learn_superseded" as WorkId,
+    status: "superseded",
+  };
+
+  const quickActions: WorkActionRequest[] = [];
+  const makeCardEl = (work: WorkRecordDto) =>
+    React.createElement(WorkGlassCard, {
+      key: work.id,
+      work,
+      card: { ...baseDoneCard, workId: work.id },
+      allWorks: [doneDecayingWork, compostedDecayingWork, supersededDecayingWork],
+      hostWorkspaces: [],
+      defaultExpanded: true,
+      onQuickAction: async (req: WorkActionRequest) => {
+        quickActions.push(req);
+      },
+      onRequestFriction: () => {},
+      onMountWorkspace: async () => {},
+      onInheritHeritage: async () => {},
+      onOpenL3: () => {},
+      onOpenAsk: () => {},
+    });
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          "div",
+          null,
+          makeCardEl(doneDecayingWork),
+          makeCardEl(compostedDecayingWork),
+          makeCardEl(supersededDecayingWork),
+        ),
+      );
+    });
+
+    // Done decaying card renders reviewCount summary & all 4 FSRS rating buttons
+    const doneEl = container.querySelector(
+      `[data-work-id="${doneDecayingWork.id}"]`,
+    )!;
+    assert.ok(
+      doneEl.textContent.includes("稳定度 7.5 天 · 已复习 6 次"),
+      `expected server reviewCount summary on done decaying card, got: ${doneEl.textContent}`,
+    );
+    const doneStrip = doneEl.querySelector(
+      `[data-testid="work-fsrs-strip-${doneDecayingWork.id}"]`,
+    );
+    assert.ok(doneStrip, "expected FSRS rating strip on status='done' decaying work");
+    for (const rating of ["again", "hard", "good", "easy"] as const) {
+      assert.ok(
+        doneStrip!.querySelector(
+          `[data-testid="work-fsrs-${rating}-${doneDecayingWork.id}"]`,
+        ),
+        `expected FSRS '${rating}' button on done decaying work`,
+      );
+    }
+
+    // Clicking '记住了' (good) on done decaying work emits review_rating action
+    await act(async () => {
+      doneStrip!
+        .querySelector(`[data-testid="work-fsrs-good-${doneDecayingWork.id}"]`)!
+        .click();
+    });
+    assert.equal(quickActions.length, 1);
+    assert.deepEqual(quickActions[0], {
+      workId: doneDecayingWork.id,
+      action: "review_rating",
+      rating: "good",
+    });
+
+    // Composted and superseded decaying works MUST NOT render FSRS rating strip
+    assert.equal(
+      container.querySelector(
+        `[data-testid="work-fsrs-strip-${compostedDecayingWork.id}"]`,
+      ),
+      null,
+      "composted decaying work must not show FSRS rating buttons",
+    );
+    assert.equal(
+      container.querySelector(
+        `[data-testid="work-fsrs-strip-${supersededDecayingWork.id}"]`,
+      ),
+      null,
+      "superseded decaying work must not show FSRS rating buttons",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P1-6b: active WorkLensPanel refreshes after handleQuickCreate, handleRunHygiene, and handleConfirmFriction (and never fetches on 'all' tab)", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const mockBridge = createMockBridge("normal");
+  let currentSnap = await mockBridge.getSnapshot();
+  const lensCalls: string[] = [];
+
+  const trackedBridge: RendererBridge = {
+    ...mockBridge,
+    getWorkLens: async (hostId, query) => {
+      const kind = typeof query === "string" ? query : query.kind;
+      lensCalls.push(`${hostId}:${kind}`);
+      return mockBridge.getWorkLens!(hostId, query);
+    },
+  };
+
+  const renderWithSnap = (snap: DesktopSnapshot) =>
+    React.createElement(
+      KeyboardProvider,
+      null,
+      React.createElement(
+        MetisBridgeContext.Provider,
+        {
+          value: {
+            bridge: trackedBridge,
+            snapshot: snap,
+            theme: "dark",
+            setTheme: () => {},
+          },
+        },
+        React.createElement(WorkView, { snapshot: snap }),
+      ),
+    );
+
+  const unsubscribe = mockBridge.subscribe((next) => {
+    currentSnap = next;
+  });
+
+  try {
+    // 1. Default 'all' tab: quick create & hygiene MUST NOT trigger getWorkLens
+    await act(async () => {
+      root.render(renderWithSnap(currentSnap));
+    });
+    assert.deepEqual(lensCalls, []);
+
+    const quickInputAll = container.querySelector(
+      '[data-testid="work-quick-capture-input"]',
+    )!;
+    await act(async () => {
+      setControlValue(quickInputAll, "全部页新建不触发透镜请求");
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="work-quick-capture-submit"]')!.click();
+    });
+    await act(async () => {
+      root.render(renderWithSnap(currentSnap));
+    });
+    assert.deepEqual(lensCalls, []);
+
+    // 2. Switch to Learning ('decaying') tab -> initial lens load (#1)
+    await act(async () => {
+      container.querySelector('[data-testid="work-lens-decaying"]')!.click();
+    });
+    assert.deepEqual(lensCalls, ["local:learning"]);
+
+    // 3. handleQuickCreate while Learning lens is active -> refreshes learning lens (#2)
+    const quickInput = container.querySelector(
+      '[data-testid="work-quick-capture-input"]',
+    )!;
+    await act(async () => {
+      setControlValue(quickInput, "FSRS 新概念记忆节点");
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="work-quick-capture-submit"]')!.click();
+    });
+    await act(async () => {
+      root.render(renderWithSnap(currentSnap));
+    });
+    assert.equal(
+      lensCalls.length,
+      2,
+      `expected handleQuickCreate to refresh active learning lens, got: ${JSON.stringify(lensCalls)}`,
+    );
+    assert.equal(lensCalls[1], "local:learning");
+
+    // 4. handleRunHygiene while Learning lens is active -> refreshes learning lens (#3)
+    await act(async () => {
+      container.querySelector('[data-testid="work-hygiene-btn"]')!.click();
+    });
+    await act(async () => {
+      root.render(renderWithSnap(currentSnap));
+    });
+    assert.equal(
+      lensCalls.length,
+      3,
+      `expected handleRunHygiene to refresh active learning lens, got: ${JSON.stringify(lensCalls)}`,
+    );
+    assert.equal(lensCalls[2], "local:learning");
+
+    // 5. handleConfirmFriction (compost wrk_learn_fsrs) while Learning lens is active -> refreshes learning lens (#4)
+    await act(async () => {
+      container
+        .querySelector('[data-testid="work-card-toggle-wrk_learn_fsrs"]')!
+        .click();
+    });
+    const learnCard = container.querySelector('[data-work-id="wrk_learn_fsrs"]')!;
+    const compostBtn = learnCard
+      .querySelectorAll(".work-l2-action-bar button")
+      .find((btn) => btn.textContent.includes("堆肥终止"))!;
+    assert.ok(compostBtn, "expected '堆肥终止' button on wrk_learn_fsrs");
+    await act(async () => {
+      compostBtn.click();
+    });
+    const modal = container.querySelector('[data-testid="work-friction-confirm"]')!;
+    assert.ok(modal, "expected WorkFrictionConfirm modal for compost");
+    for (const box of modal.querySelectorAll('input[type="checkbox"]')) {
+      await act(async () => {
+        box.click();
+      });
+    }
+    await act(async () => {
+      modal.querySelector('[data-testid="work-friction-submit"]')!.click();
+    });
+    await act(async () => {
+      root.render(renderWithSnap(currentSnap));
+    });
+    assert.equal(
+      lensCalls.length,
+      4,
+      `expected handleConfirmFriction to refresh active learning lens, got: ${JSON.stringify(lensCalls)}`,
+    );
+    assert.equal(lensCalls[3], "local:learning");
+  } finally {
+    unsubscribe();
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P2-3: handleFocusLensWork clears searchQuery & recall state when target chip is filtered out, and preserves searchQuery when target is already visible", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const mockBridge = createMockBridge("normal");
+  const snap = await mockBridge.getSnapshot();
+  const bridgeWithRecall: RendererBridge = {
+    ...mockBridge,
+    recallWorks: async () => ({
+      ok: true,
+      data: {
+        ok: true,
+        supported: true,
+        query: "不存在的过滤词",
+        hits: [
+          {
+            source: "artifact",
+            id: "art_mock_recall_1",
+            workId: "wrk_review_ipc" as WorkId,
+            title: "无关回忆命中",
+            snippet: "用于验证点击芯片后会清理召回条",
+            score: 0.9,
+            freshness: "fresh",
+            provenanceRef: "artifact:art_mock_recall_1",
+          },
+        ],
+      },
+    }),
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: bridgeWithRecall,
+                snapshot: snap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(WorkView, { snapshot: snap }),
+          ),
+        ),
+      );
+    });
+
+    // 1. Switch to Learning ('decaying') tab
+    await act(async () => {
+      container.querySelector('[data-testid="work-lens-decaying"]')!.click();
+    });
+    assert.ok(
+      container.querySelector('[data-testid="work-frontier-chip-wrk_learn_fsrs"]'),
+    );
+
+    // 2. Type a search query that filters out wrk_learn_fsrs and triggers recall strip
+    const searchInput = container.querySelector('[data-testid="work-search-input"]')!;
+    await act(async () => {
+      setControlValue(searchInput, "不存在的过滤词");
+    });
+    await act(async () => {
+      win.advanceTimersByTime(200);
+      await Promise.resolve();
+    });
+    assert.equal(
+      container.querySelector('[data-work-id="wrk_learn_fsrs"]'),
+      null,
+      "expected searchQuery to filter out wrk_learn_fsrs card",
+    );
+    assert.ok(
+      container.querySelector(".work-recall-strip"),
+      "expected recall strip to be visible before chip click",
+    );
+
+    // 3. Click frontier chip -> clears searchQuery + recall strip, reveals & expands wrk_learn_fsrs!
+    await act(async () => {
+      container
+        .querySelector('[data-testid="work-frontier-chip-wrk_learn_fsrs"]')!
+        .click();
+    });
+    assert.equal(
+      container.querySelector('[data-testid="work-search-input"]')!.value,
+      "",
+      "expected searchQuery cleared when target card was filtered out",
+    );
+    assert.equal(
+      container.querySelector(".work-recall-strip"),
+      null,
+      "expected recall strip cleared alongside searchQuery",
+    );
+    const revealedCard = container.querySelector('[data-work-id="wrk_learn_fsrs"]');
+    assert.ok(revealedCard, "expected wrk_learn_fsrs card revealed after chip click");
+    assert.ok(
+      revealedCard!.querySelector('[data-testid="work-card-l2"]'),
+      "expected revealed wrk_learn_fsrs card to be expanded",
+    );
+
+    // 4. When searchQuery matches the target card, clicking the chip MUST preserve searchQuery
+    await act(async () => {
+      setControlValue(
+        container.querySelector('[data-testid="work-search-input"]')!,
+        "Pin",
+      );
+    });
+    assert.ok(
+      container.querySelector('[data-work-id="wrk_learn_fsrs"]'),
+      "expected wrk_learn_fsrs visible under matching search query",
+    );
+    await act(async () => {
+      container
+        .querySelector('[data-testid="work-frontier-chip-wrk_learn_fsrs"]')!
+        .click();
+    });
+    assert.equal(
+      container.querySelector('[data-testid="work-search-input"]')!.value,
+      "Pin",
+      "expected matching searchQuery to be preserved when target card is already visible",
+    );
+
+    // 5. Same search-clear guarantee on Life ('recurring') tab gentle nudge chip
+    await act(async () => {
+      container.querySelector('[data-testid="work-lens-recurring"]')!.click();
+    });
+    await act(async () => {
+      setControlValue(
+        container.querySelector('[data-testid="work-search-input"]')!,
+        "不会命中任何生活节律",
+      );
+    });
+    assert.equal(
+      container.querySelector('[data-work-id="wrk_life_walk"]'),
+      null,
+      "expected searchQuery to hide wrk_life_walk",
+    );
+    await act(async () => {
+      container
+        .querySelector('[data-testid="work-life-nudge-wrk_life_walk"]')!
+        .click();
+    });
+    assert.equal(
+      container.querySelector('[data-testid="work-search-input"]')!.value,
+      "",
+    );
+    const revealedLifeCard = container.querySelector('[data-work-id="wrk_life_walk"]');
+    assert.ok(revealedLifeCard, "expected wrk_life_walk revealed after nudge chip click");
+    assert.ok(
+      revealedLifeCard!.querySelector('[data-testid="work-card-l2"]'),
+      "expected wrk_life_walk expanded after nudge chip click",
+    );
   } finally {
     await act(async () => {
       root.unmount();

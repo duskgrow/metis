@@ -15,10 +15,13 @@ import {
   type WorkDigestResponse,
   type WorkErrorResponse,
   type WorkEventsResponse,
+  type WorkEvolveResponse,
   type WorkGlassBoxCardDto,
   type WorkGraphResponse,
   type WorkHygieneResponse,
   type WorkId,
+  type WorkLensResponse,
+  type WorkLifeCheckInResponse,
   type WorkListResponse,
   type WorkMountResponse,
   type WorkRecallResponse,
@@ -1612,6 +1615,397 @@ describe('Phase 3A: Metis Work OS HTTP Service & Fetch Handler', () => {
       assert.ok(reservedGraph.includes('  n_end["Reserved end node · ready"]'))
       assert.ok(reservedGraph.includes('  n_subgraph["Reserved subgraph node · ready"]'))
       assert.ok(reservedGraph.includes('  n_end -->|"blocks"| n_subgraph'))
+    } finally {
+      await service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('Phase 4B-1: serves Learning/Life/Evolution lenses, forgiving Life check-in, idempotent Double-Loop evolve, and strict 400/404 validation', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-http-lenses-'))
+    const metisHome = join(tempDir, 'metis-home')
+    const { clock, advanceMs } = createManualClock('2026-12-01T08:00:00.000Z')
+    const service = new MetisWorkService({ metisHome, clock })
+    const handler = createWorkFetchHandler(service)
+
+    try {
+      // 1. Seed Learning works (decaying + blocks prerequisite)
+      const prereq = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Linear algebra eigenvectors',
+          cadence: 'decaying',
+          status: 'ready',
+          projectKey: 'study',
+          cadenceState: {
+            model: 'fsrs',
+            stabilityDays: 5,
+            targetRetrievability: 0.9,
+            lastReviewedAt: '2026-11-20T08:00:00.000Z',
+          },
+          skipDedup: true,
+        }),
+      )
+      assert.equal(prereq.status, 201)
+      const prereqId = prereq.body.work.id
+
+      const advanced = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Spectral theorem proof',
+          cadence: 'decaying',
+          status: 'shaping',
+          projectKey: 'study',
+          cadenceState: {
+            model: 'fsrs',
+            stabilityDays: 10,
+            targetRetrievability: 0.9,
+            lastReviewedAt: '2026-12-01T08:00:00.000Z',
+          },
+          skipDedup: true,
+        }),
+      )
+      assert.equal(advanced.status, 201)
+      const advancedId = advanced.body.work.id
+
+      const edgeRes = await fetchJson(
+        handler,
+        METIS_WORK_ROUTES.edges,
+        postJson({ op: 'add', fromId: prereqId, toId: advancedId, kind: 'blocks' }),
+      )
+      assert.equal(edgeRes.status, 200)
+
+      const learningRes = await fetchJson<WorkLensResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.lens}?kind=learning`,
+      )
+      assert.equal(learningRes.status, 200)
+      assert.equal(learningRes.body.ok, true)
+      assert.equal(learningRes.body.kind, 'learning')
+      if (learningRes.body.kind === 'learning') {
+        assert.equal(learningRes.body.view.lens, 'learning')
+        assert.equal(learningRes.body.view.stats.total, 2)
+        assert.equal(learningRes.body.view.stats.dueNowCount, 1)
+        assert.equal(learningRes.body.view.dueNow[0]?.work.id, prereqId)
+        assert.deepEqual(
+          learningRes.body.view.prerequisiteFrontier.map((item) => item.work.id),
+          [prereqId],
+        )
+      }
+
+      // 2. Seed recurring Life habit + non-recurring Work for validation
+      const habitCreated = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Evening walk 30m',
+          cadence: 'recurring',
+          status: 'ready',
+          projectKey: 'life',
+          cadenceState: { intervalDays: 1, gentle: true },
+          traits: { pillar: 'health', lens: 'life' },
+          skipDedup: true,
+        }),
+      )
+      assert.equal(habitCreated.status, 201)
+      const habitId = habitCreated.body.work.id
+
+      const onceCreated = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'One-off chore',
+          cadence: 'once',
+          status: 'ready',
+          skipDedup: true,
+        }),
+      )
+      assert.equal(onceCreated.status, 201)
+      const onceId = onceCreated.body.work.id
+
+      const lifeBefore = await fetchJson<WorkLensResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.lens}?kind=life`,
+      )
+      assert.equal(lifeBefore.status, 200)
+      assert.equal(lifeBefore.body.kind, 'life')
+      if (lifeBefore.body.kind === 'life') {
+        assert.equal(lifeBefore.body.view.stats.totalRhythms, 1)
+        assert.equal(lifeBefore.body.view.stats.dueForGentleNudgeCount, 1)
+        assert.equal(lifeBefore.body.view.pillarSummary[0]?.pillar, 'health')
+      }
+
+      // Completed check-in #1 & #2 builds streak=2, best=2
+      const checkIn1 = await fetchJson<WorkLifeCheckInResponse>(
+        handler,
+        METIS_WORK_ROUTES.checkin,
+        postJson({ workId: habitId, outcome: 'completed', note: 'Sunny park loop' }),
+      )
+      assert.equal(checkIn1.status, 200)
+      assert.equal(checkIn1.body.ok, true)
+      assert.equal(checkIn1.body.outcome, 'completed')
+      assert.equal(checkIn1.body.currentStreak, 1)
+      assert.equal(checkIn1.body.bestStreak, 1)
+      assert.equal(checkIn1.body.work.status, 'done')
+      assert.equal(checkIn1.body.card.workId, habitId)
+      assert.equal(checkIn1.body.event.type, 'life.checkin')
+
+      advanceMs(25 * 60 * 60 * 1000)
+      const checkIn2 = await fetchJson<WorkLifeCheckInResponse>(
+        handler,
+        METIS_WORK_ROUTES.checkin,
+        postJson({ workId: habitId, outcome: 'completed' }),
+      )
+      assert.equal(checkIn2.status, 200)
+      assert.equal(checkIn2.body.currentStreak, 2)
+      assert.equal(checkIn2.body.bestStreak, 2)
+
+      // Forgiving skip: resets currentStreak to 0, preserves bestStreak=2, increments skipCount, no extra Work created
+      advanceMs(25 * 60 * 60 * 1000)
+      const skipRes = await fetchJson<WorkLifeCheckInResponse>(
+        handler,
+        METIS_WORK_ROUTES.checkin,
+        postJson({ workId: habitId, outcome: 'skipped', note: 'Recovering from cold' }),
+      )
+      assert.equal(skipRes.status, 200)
+      assert.equal(skipRes.body.outcome, 'skipped')
+      assert.equal(skipRes.body.currentStreak, 0)
+      assert.equal(skipRes.body.bestStreak, 2)
+      assert.equal(skipRes.body.work.status, 'done')
+
+      const lifeAfterSkip = await fetchJson<WorkLensResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.lens}?kind=life`,
+      )
+      assert.equal(lifeAfterSkip.status, 200)
+      if (lifeAfterSkip.body.kind === 'life') {
+        assert.equal(lifeAfterSkip.body.view.stats.totalRhythms, 1)
+        assert.equal(lifeAfterSkip.body.view.stats.dueForGentleNudgeCount, 0)
+        assert.equal(lifeAfterSkip.body.view.rhythms[0]?.skipCount, 1)
+        assert.equal(lifeAfterSkip.body.view.rhythms[0]?.bestStreak, 2)
+        assert.equal(lifeAfterSkip.body.view.rhythms[0]?.currentStreak, 0)
+      }
+
+      // Check-in 404 ERR_NOT_FOUND for unknown workId
+      const missingCheckIn = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.checkin,
+        postJson({ workId: 'wrk_missing_habit', outcome: 'completed' }),
+      )
+      assert.equal(missingCheckIn.status, 404)
+      assert.equal(missingCheckIn.body.ok, false)
+      assert.equal(missingCheckIn.body.code, 'ERR_NOT_FOUND')
+
+      // Check-in 400 ERR_INVALID_INPUT for non-recurring workId, bad outcome, missing workId, non-string note
+      const nonRecurringCheckIn = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.checkin,
+        postJson({ workId: onceId, outcome: 'completed' }),
+      )
+      assert.equal(nonRecurringCheckIn.status, 400)
+      assert.equal(nonRecurringCheckIn.body.code, 'ERR_INVALID_INPUT')
+
+      for (const badBody of [
+        { outcome: 'completed' },
+        { workId: habitId, outcome: 'failed' },
+        { workId: habitId, outcome: 'completed', note: 123 },
+      ]) {
+        const res = await fetchJson<WorkErrorResponse>(
+          handler,
+          METIS_WORK_ROUTES.checkin,
+          postJson(badBody),
+        )
+        assert.equal(res.status, 400, `expected 400 for checkin body ${JSON.stringify(badBody)}`)
+        assert.equal(res.body.code, 'ERR_INVALID_INPUT')
+      }
+
+      // 3. Seed friction signals (2x supersede in project 'platform') for Evolution Lens & Double-Loop evolve
+      const mkWork = async (title: string): Promise<WorkId> => {
+        const res = await fetchJson<WorkCreateResponse>(
+          handler,
+          METIS_WORK_ROUTES.items,
+          postJson({ title, projectKey: 'platform', status: 'ready', skipDedup: true }),
+        )
+        assert.equal(res.status, 201)
+        return res.body.work.id
+      }
+      const w1 = await mkWork('API draft v1')
+      const w2 = await mkWork('API draft v2')
+      const w3 = await mkWork('API draft v3')
+
+      const sup1 = await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: w1,
+          action: 'supersede',
+          newWorkId: w2,
+          reason: 'Spec churn round 1',
+          frictionAck: { confirmed: true },
+        }),
+      )
+      assert.equal(sup1.status, 200)
+
+      const sup2 = await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: w2,
+          action: 'supersede',
+          newWorkId: w3,
+          reason: 'Spec churn round 2',
+          frictionAck: { confirmed: true },
+        }),
+      )
+      assert.equal(sup2.status, 200)
+
+      // GET /lens?kind=evolution detects supersede_churn:platform
+      const evoLens = await fetchJson<WorkLensResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.lens}?kind=evolution&windowDays=30&minOccurrences=2`,
+      )
+      assert.equal(evoLens.status, 200)
+      assert.equal(evoLens.body.kind, 'evolution')
+      if (evoLens.body.kind === 'evolution') {
+        assert.equal(evoLens.body.view.windowDays, 30)
+        assert.equal(evoLens.body.view.minOccurrences, 2)
+        assert.ok(
+          evoLens.body.view.clusters.some((c) => c.patternKey === 'supersede_churn:platform'),
+        )
+        assert.equal(evoLens.body.view.openMetaWorks.length, 0)
+        assert.equal(evoLens.body.view.stats.unaddressedClusterCount, 1)
+      }
+
+      // POST /evolve dry-run (propose omitted / false) creates ZERO MetaWorks
+      const evolvePreview = await fetchJson<WorkEvolveResponse>(
+        handler,
+        METIS_WORK_ROUTES.evolve,
+        postJson({ propose: false, windowDays: 30, minOccurrences: 2 }),
+      )
+      assert.equal(evolvePreview.status, 200)
+      assert.equal(evolvePreview.body.ok, true)
+      assert.equal(evolvePreview.body.proposed, false)
+      assert.equal(evolvePreview.body.createdWorks.length, 0)
+      assert.ok(
+        evolvePreview.body.clusters.some((c) => c.patternKey === 'supersede_churn:platform'),
+      )
+
+      // POST /evolve with empty body also succeeds as dry-run preview
+      const evolveEmpty = await fetchJson<WorkEvolveResponse>(handler, METIS_WORK_ROUTES.evolve, {
+        method: 'POST',
+      })
+      assert.equal(evolveEmpty.status, 200)
+      assert.equal(evolveEmpty.body.proposed, false)
+
+      // POST /evolve with propose: true creates 1 MetaWork in shaping status
+      const evolvePropose1 = await fetchJson<WorkEvolveResponse>(
+        handler,
+        METIS_WORK_ROUTES.evolve,
+        postJson({ propose: true, windowDays: 30, minOccurrences: 2 }),
+      )
+      assert.equal(evolvePropose1.status, 200)
+      assert.equal(evolvePropose1.body.proposed, true)
+      assert.equal(evolvePropose1.body.createdWorks.length, 1)
+      assert.equal(evolvePropose1.body.createdWorks[0]?.status, 'shaping')
+      assert.equal(evolvePropose1.body.createdWorks[0]?.traits.metaWork, true)
+      assert.equal(
+        evolvePropose1.body.createdWorks[0]?.traits.frictionPattern,
+        'supersede_churn:platform',
+      )
+      assert.deepEqual(evolvePropose1.body.skippedPatterns, [])
+      assert.equal(evolvePropose1.body.view.openMetaWorks.length, 1)
+      assert.equal(evolvePropose1.body.view.unaddressedClusters.length, 0)
+
+      // Second POST /evolve with propose: true is strictly idempotent
+      const evolvePropose2 = await fetchJson<WorkEvolveResponse>(
+        handler,
+        METIS_WORK_ROUTES.evolve,
+        postJson({ propose: true, windowDays: 30, minOccurrences: 2 }),
+      )
+      assert.equal(evolvePropose2.status, 200)
+      assert.equal(evolvePropose2.body.proposed, true)
+      assert.equal(evolvePropose2.body.createdWorks.length, 0)
+      assert.deepEqual(evolvePropose2.body.skippedPatterns, ['supersede_churn:platform'])
+      assert.equal(evolvePropose2.body.view.openMetaWorks.length, 1)
+
+      // 4. Strict 400 ERR_INVALID_INPUT validation on /lens and /evolve + 405 method guards
+      for (const badLensPath of [
+        METIS_WORK_ROUTES.lens,
+        `${METIS_WORK_ROUTES.lens}?kind=invalid`,
+        `${METIS_WORK_ROUTES.lens}?kind=evolution&windowDays=0`,
+        `${METIS_WORK_ROUTES.lens}?kind=evolution&windowDays=-7`,
+        `${METIS_WORK_ROUTES.lens}?kind=evolution&windowDays=NaN`,
+        `${METIS_WORK_ROUTES.lens}?kind=evolution&windowDays=Infinity`,
+        `${METIS_WORK_ROUTES.lens}?kind=evolution&windowDays=1.5`,
+        `${METIS_WORK_ROUTES.lens}?kind=evolution&minOccurrences=0`,
+        `${METIS_WORK_ROUTES.lens}?kind=evolution&minOccurrences=-2`,
+        `${METIS_WORK_ROUTES.lens}?kind=evolution&minOccurrences=NaN`,
+      ]) {
+        const res = await fetchJson<WorkErrorResponse>(handler, badLensPath)
+        assert.equal(res.status, 400, `expected 400 for ${badLensPath}`)
+        assert.equal(res.body.ok, false)
+        assert.equal(res.body.code, 'ERR_INVALID_INPUT')
+      }
+
+      for (const badEvolveBody of [
+        { propose: 'yes' },
+        { windowDays: 0 },
+        { windowDays: -5 },
+        { windowDays: 2.5 },
+        { windowDays: '30' },
+        { minOccurrences: 0 },
+        { minOccurrences: -1 },
+        { minOccurrences: 1.5 },
+        { minOccurrences: null },
+      ]) {
+        const res = await fetchJson<WorkErrorResponse>(
+          handler,
+          METIS_WORK_ROUTES.evolve,
+          postJson(badEvolveBody),
+        )
+        assert.equal(
+          res.status,
+          400,
+          `expected 400 for evolve body ${JSON.stringify(badEvolveBody)}`,
+        )
+        assert.equal(res.body.ok, false)
+        assert.equal(res.body.code, 'ERR_INVALID_INPUT')
+      }
+
+      // Programmatic non-finite numbers also rejected directly on MetisWorkService
+      assert.throws(
+        () => service.getLens({ kind: 'evolution', windowDays: Number.NaN }),
+        (err: unknown) => err instanceof WorkKernelError && err.code === 'ERR_INVALID_INPUT',
+      )
+      await assert.rejects(
+        () => service.evolve({ minOccurrences: Number.POSITIVE_INFINITY }),
+        (err: unknown) => err instanceof WorkKernelError && err.code === 'ERR_INVALID_INPUT',
+      )
+
+      // Method mismatch returns 405
+      const badLensMethod = await fetchJson<WorkErrorResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.lens}?kind=learning`,
+        postJson({}),
+      )
+      assert.equal(badLensMethod.status, 405)
+      assert.equal(badLensMethod.body.code, 'METHOD_NOT_ALLOWED')
+
+      const badCheckInMethod = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.checkin,
+      )
+      assert.equal(badCheckInMethod.status, 405)
+      assert.equal(badCheckInMethod.body.code, 'METHOD_NOT_ALLOWED')
+
+      const badEvolveMethod = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.evolve,
+      )
+      assert.equal(badEvolveMethod.status, 405)
+      assert.equal(badEvolveMethod.body.code, 'METHOD_NOT_ALLOWED')
     } finally {
       await service.dispose()
       safeRemoveTree(tempDir)

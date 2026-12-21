@@ -30,6 +30,9 @@ export const METIS_WORK_ROUTES = {
   hygiene: '/api/metis/work/hygiene',
   mount: '/api/metis/work/mount',
   recall: '/api/metis/work/recall',
+  lens: '/api/metis/work/lens',
+  checkin: '/api/metis/work/checkin',
+  evolve: '/api/metis/work/evolve',
 } as const
 
 export type MetisWorkRouteKey = keyof typeof METIS_WORK_ROUTES
@@ -262,6 +265,44 @@ export function parseWorkDecayingReviewRating(
   return WORK_DECAYING_REVIEW_RATINGS.find((rating) => rating === normalized)
 }
 
+export const WORK_LENS_KINDS = ['learning', 'life', 'evolution'] as const
+export type WorkLensKind = (typeof WORK_LENS_KINDS)[number]
+
+export function parseWorkLensKind(value: unknown): WorkLensKind | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_LENS_KINDS.find((kind) => kind === normalized)
+}
+
+export const WORK_LEARNING_DECAY_BUCKETS = [
+  'due_now',
+  'within24h',
+  'within7d',
+  'within14d',
+  'stable',
+] as const
+export type WorkLearningDecayBucket = (typeof WORK_LEARNING_DECAY_BUCKETS)[number]
+
+export const WORK_LIFE_CHECKIN_OUTCOMES = ['completed', 'skipped'] as const
+export type WorkLifeCheckInOutcome = (typeof WORK_LIFE_CHECKIN_OUTCOMES)[number]
+
+export function parseWorkLifeCheckInOutcome(
+  value: unknown,
+): WorkLifeCheckInOutcome | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_LIFE_CHECKIN_OUTCOMES.find((outcome) => outcome === normalized)
+}
+
+export const WORK_FRICTION_CLUSTER_KINDS = [
+  'guard_override',
+  'run_handback',
+  'contradiction',
+  'supersede_churn',
+  'friction',
+] as const
+export type WorkFrictionClusterKind = (typeof WORK_FRICTION_CLUSTER_KINDS)[number]
+
 export const WORK_FORK_GUARD_CODES = [
   'ERR_FORK_MAX_DEPTH',
   'ERR_FORK_MAX_CHILDREN',
@@ -289,6 +330,7 @@ export const WORK_ERROR_CODES = [
   'ERR_SLOT_EXHAUSTED',
   'ERR_REVIEW_BACKPRESSURE',
   'ERR_MCP_INVALID_REQUEST',
+  'ERR_CHANNEL_FAILED',
   'INTENTIONAL_FRICTION_REQUIRED',
   'EXECUTOR_UNAVAILABLE',
   'PAYLOAD_TOO_LARGE',
@@ -1052,4 +1094,193 @@ export interface WorkRecallResponse {
   readonly query: string
   readonly onlyFresh: boolean
   readonly hits: readonly WorkMemoryHitDto[]
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Table Userland Lens Views (Learning, Life Rhythm, Double-Loop Evolution)
+// ---------------------------------------------------------------------------
+
+export interface WorkLearningDeckItemDto {
+  readonly work: WorkRecordDto
+  readonly stabilityDays: number
+  readonly targetRetrievability: number
+  readonly retrievability: number
+  readonly elapsedDays: number
+  readonly daysUntilTarget: number
+  readonly hoursUntilTarget: number
+  readonly dueAt: string
+  readonly reviewCount: number
+  readonly bucket: WorkLearningDecayBucket
+  readonly isDueNow: boolean
+  readonly isMastered: boolean
+  readonly unmetPrerequisiteIds: readonly WorkId[]
+  readonly prerequisitesSatisfied: boolean
+}
+
+export interface WorkLearningLensTideDto {
+  readonly within24h: readonly WorkLearningDeckItemDto[]
+  readonly within7d: readonly WorkLearningDeckItemDto[]
+  readonly within14d: readonly WorkLearningDeckItemDto[]
+  readonly stable: readonly WorkLearningDeckItemDto[]
+}
+
+export interface WorkLearningLensStatsDto {
+  readonly total: number
+  readonly mastered: number
+  readonly dueNowCount: number
+  readonly averageRetention: number
+}
+
+export interface WorkLearningLensView {
+  readonly lens: 'learning'
+  readonly generatedAt: string
+  readonly dueNow: readonly WorkLearningDeckItemDto[]
+  readonly tide: WorkLearningLensTideDto
+  readonly stats: WorkLearningLensStatsDto
+  readonly prerequisiteFrontier: readonly WorkLearningDeckItemDto[]
+}
+
+export interface WorkLifeRhythmItemDto {
+  readonly work: WorkRecordDto
+  readonly pillar: string
+  readonly intervalDays: number
+  readonly currentStreak: number
+  readonly bestStreak: number
+  readonly recentCheckIns7d: number
+  readonly lastCheckInAt: string | null
+  readonly lastCompletedAt: string | null
+  readonly lastSkippedAt: string | null
+  readonly nextGentleWindowAt: string
+  readonly dueForGentleNudge: boolean
+  readonly skipCount: number
+}
+
+export interface WorkLifePillarSummaryDto {
+  readonly pillar: string
+  readonly totalRhythms: number
+  readonly dueForGentleNudge: number
+  readonly recentCheckIns7d: number
+  readonly activeStreaks: number
+  readonly averageStreak: number
+}
+
+export interface WorkLifeLensStatsDto {
+  readonly totalRhythms: number
+  readonly dueForGentleNudgeCount: number
+  readonly totalCheckIns7d: number
+}
+
+export interface WorkLifeLensView {
+  readonly lens: 'life'
+  readonly generatedAt: string
+  readonly rhythms: readonly WorkLifeRhythmItemDto[]
+  readonly gentleNudges: readonly WorkLifeRhythmItemDto[]
+  readonly pillarSummary: readonly WorkLifePillarSummaryDto[]
+  readonly stats: WorkLifeLensStatsDto
+}
+
+export interface WorkEvolutionProposalDto {
+  readonly title: string
+  readonly rationale: string
+  readonly livingSpec: string
+  readonly acceptance: readonly string[]
+}
+
+export interface WorkFrictionClusterDto {
+  readonly patternKey: string
+  readonly kind: WorkFrictionClusterKind
+  readonly count: number
+  readonly projectKey: string | null
+  readonly evidenceEventSeqs: readonly number[]
+  readonly firstSeenAt: string
+  readonly lastSeenAt: string
+  readonly sampleSummary: string
+  readonly suggestedProposal: WorkEvolutionProposalDto
+}
+
+export interface WorkEvolutionLensStatsDto {
+  readonly clusterCount: number
+  readonly openMetaWorkCount: number
+  readonly unaddressedClusterCount: number
+  readonly totalFrictionEvents: number
+}
+
+export interface WorkEvolutionLensView {
+  readonly lens: 'evolution'
+  readonly generatedAt: string
+  readonly windowDays: number
+  readonly minOccurrences: number
+  readonly clusters: readonly WorkFrictionClusterDto[]
+  readonly openMetaWorks: readonly WorkRecordDto[]
+  readonly unaddressedClusters: readonly WorkFrictionClusterDto[]
+  readonly stats: WorkEvolutionLensStatsDto
+}
+
+export type WorkLensView =
+  | WorkLearningLensView
+  | WorkLifeLensView
+  | WorkEvolutionLensView
+
+// 17. GET /api/metis/work/lens
+export interface WorkLensQuery {
+  readonly kind: WorkLensKind
+  readonly windowDays?: number
+  readonly minOccurrences?: number
+}
+
+export type WorkLensResponse =
+  | {
+      readonly ok: true
+      readonly kind: 'learning'
+      readonly view: WorkLearningLensView
+    }
+  | {
+      readonly ok: true
+      readonly kind: 'life'
+      readonly view: WorkLifeLensView
+    }
+  | {
+      readonly ok: true
+      readonly kind: 'evolution'
+      readonly view: WorkEvolutionLensView
+    }
+
+// 18. POST /api/metis/work/checkin
+export interface WorkLifeCheckInRequest {
+  readonly workId?: WorkId
+  readonly id?: WorkId
+  readonly outcome: WorkLifeCheckInOutcome
+  readonly note?: string
+  readonly actor?: string
+}
+
+export interface WorkLifeCheckInResponse {
+  readonly ok: true
+  readonly work: WorkRecordDto
+  readonly card: WorkGlassBoxCardDto
+  readonly outcome: WorkLifeCheckInOutcome
+  readonly currentStreak: number
+  readonly bestStreak: number
+  readonly nextGentleWindowAt: string
+  readonly event: WorkEventDto
+}
+
+// 19. POST /api/metis/work/evolve
+export interface WorkEvolveRequest {
+  readonly propose?: boolean
+  readonly windowDays?: number
+  readonly minOccurrences?: number
+  readonly actor?: string
+}
+
+export interface WorkEvolveResponse {
+  readonly ok: true
+  readonly proposed: boolean
+  readonly generatedAt: string
+  readonly windowDays: number
+  readonly minOccurrences: number
+  readonly clusters: readonly WorkFrictionClusterDto[]
+  readonly createdWorks: readonly WorkRecordDto[]
+  readonly skippedPatterns: readonly string[]
+  readonly view: WorkEvolutionLensView
 }

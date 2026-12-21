@@ -4,8 +4,10 @@ import type {
   WorkArtifactKind,
   WorkCadence,
   WorkDigestResponse,
+  WorkFrictionClusterKind,
   WorkGlassBoxCardDto,
   WorkHostSnapshotState,
+  WorkLensKind,
   WorkRecordDto,
   WorkRiskLevel,
   WorkStatus,
@@ -18,6 +20,7 @@ export type WorkLensFilter =
   | "once"
   | "decaying"
   | "recurring"
+  | "evolution"
   | "composted";
 
 export interface WorkLensTabDef {
@@ -32,8 +35,83 @@ export const WORK_LENS_TABS: readonly WorkLensTabDef[] = [
   { id: "once", label: "工程/项目" },
   { id: "decaying", label: "学习" },
   { id: "recurring", label: "生活/节律" },
+  { id: "evolution", label: "自演化" },
   { id: "composted", label: "堆肥/归档" },
 ];
+
+export function resolveActiveLensKind(
+  lens: WorkLensFilter,
+): WorkLensKind | null {
+  if (lens === "decaying") return "learning";
+  if (lens === "recurring") return "life";
+  if (lens === "evolution") return "evolution";
+  return null;
+}
+
+export function isEvolutionMetaWork(work: WorkRecordDto): boolean {
+  return work.traits.metaWork === true || work.traits.lens === "evolution";
+}
+
+export const FRICTION_KIND_LABEL: Readonly<
+  Record<WorkFrictionClusterKind, string>
+> = {
+  guard_override: "护栏覆写",
+  run_handback: "任务退回",
+  contradiction: "方案矛盾",
+  supersede_churn: "频繁替代",
+  friction: "流程摩擦",
+};
+
+export const LIFE_PILLAR_LABEL: Readonly<Record<string, string>> = {
+  health: "健康",
+  craft: "精进",
+  mind: "心智",
+  relationships: "关系",
+  finance: "财务",
+  general: "通用",
+};
+
+export function formatLifePillarLabel(pillar: string): string {
+  const key = pillar.trim().toLowerCase();
+  return LIFE_PILLAR_LABEL[key] ?? pillar;
+}
+
+export function formatLifeRhythmSummary(
+  cadenceState: Readonly<Record<string, unknown>>,
+): string {
+  const parts: string[] = [];
+  const rawStreak =
+    typeof cadenceState.currentStreak === "number"
+      ? cadenceState.currentStreak
+      : typeof cadenceState.streak === "number"
+        ? cadenceState.streak
+        : undefined;
+  if (rawStreak !== undefined && Number.isFinite(rawStreak)) {
+    parts.push(`连续 ${Math.max(0, Math.trunc(rawStreak))} 次`);
+  }
+  if (
+    typeof cadenceState.bestStreak === "number" &&
+    Number.isFinite(cadenceState.bestStreak) &&
+    cadenceState.bestStreak > 0
+  ) {
+    parts.push(`最佳 ${Math.trunc(cadenceState.bestStreak)}`);
+  }
+  if (
+    typeof cadenceState.skipCount === "number" &&
+    Number.isFinite(cadenceState.skipCount) &&
+    cadenceState.skipCount > 0
+  ) {
+    parts.push(`温和跳过 ${Math.trunc(cadenceState.skipCount)} 次`);
+  }
+  return parts.join(" · ");
+}
+
+export function formatEvolutionResultBanner(
+  createdCount: number,
+  skippedCount: number,
+): string {
+  return `自演化完成：新增 ${createdCount} 条改进项 / 跳过 ${skippedCount} 条已有项`;
+}
 
 export const WORK_STATUS_LABEL: Readonly<Record<WorkStatus, string>> = {
   shaping: "塑形中",
@@ -176,6 +254,12 @@ export function filterWorksByLens(
       case "recurring":
         matchLens = w.cadence === "recurring" && w.status !== "composted" && w.status !== "superseded";
         break;
+      case "evolution":
+        matchLens =
+          isEvolutionMetaWork(w) &&
+          w.status !== "composted" &&
+          w.status !== "superseded";
+        break;
       case "composted":
         matchLens = isWorkTerminal(w.status);
         break;
@@ -244,14 +328,29 @@ export function formatFsrsSummary(
   cadenceState: Readonly<Record<string, unknown>>,
 ): string {
   const parts: string[] = [];
-  if (typeof cadenceState.stabilityDays === "number") {
+  if (
+    typeof cadenceState.stabilityDays === "number" &&
+    Number.isFinite(cadenceState.stabilityDays)
+  ) {
     parts.push(`稳定度 ${cadenceState.stabilityDays.toFixed(1)} 天`);
   }
-  if (typeof cadenceState.reps === "number") {
-    parts.push(`已复习 ${cadenceState.reps} 次`);
+  const rawReviews =
+    typeof cadenceState.reviewCount === "number" &&
+    Number.isFinite(cadenceState.reviewCount)
+      ? cadenceState.reviewCount
+      : typeof cadenceState.reps === "number" &&
+          Number.isFinite(cadenceState.reps)
+        ? cadenceState.reps
+        : undefined;
+  if (rawReviews !== undefined) {
+    parts.push(`已复习 ${Math.max(0, Math.trunc(rawReviews))} 次`);
   }
-  if (typeof cadenceState.lapses === "number" && cadenceState.lapses > 0) {
-    parts.push(`遗忘 ${cadenceState.lapses} 次`);
+  if (
+    typeof cadenceState.lapses === "number" &&
+    Number.isFinite(cadenceState.lapses) &&
+    cadenceState.lapses > 0
+  ) {
+    parts.push(`遗忘 ${Math.trunc(cadenceState.lapses)} 次`);
   }
   return parts.join(" · ");
 }

@@ -19,6 +19,8 @@ import {
   parseWorkConflictResolution,
   parseWorkDecayingReviewRating,
   parseWorkEdgeKind,
+  parseWorkLensKind,
+  parseWorkLifeCheckInOutcome,
   parseWorkModelTier,
   parseWorkStatus,
   parseWorkWorkspaceDriverKind,
@@ -35,9 +37,11 @@ import {
   type WorkAskRequest,
   type WorkCreateRequest,
   type WorkEdgeMutateRequest,
+  type WorkEvolveRequest,
   type WorkFrictionAckDto,
   type WorkGuardOverrideDto,
   type WorkId,
+  type WorkLifeCheckInRequest,
   type WorkMountId,
   type WorkMountRequest,
   type WorkRealityAnchorDto,
@@ -82,6 +86,7 @@ import {
   buildUnsupportedWorkDigest,
   buildUnsupportedWorkEvents,
   buildUnsupportedWorkGraph,
+  buildUnsupportedWorkLens,
   buildUnsupportedWorkList,
   buildUnsupportedWorkRecall,
   buildUnsupportedWorkWriteError,
@@ -1365,6 +1370,66 @@ async function dispatchWork(
       } catch (error) {
         if (isRuntimeRouteNotFound(error)) {
           return ok(buildUnsupportedWorkRecall(q));
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:lens": {
+      const kind = parseWorkLensKind(p.kind);
+      if (!kind) return invalid("invalid_work_lens_kind");
+      const windowDays = parseIntOpt(p.windowDays);
+      const minOccurrences = parseIntOpt(p.minOccurrences);
+      try {
+        const res = await workClient.getLens({
+          kind,
+          ...(windowDays !== undefined ? { windowDays } : {}),
+          ...(minOccurrences !== undefined ? { minOccurrences } : {}),
+        });
+        return ok({ ...res, supported: true as const });
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return ok(buildUnsupportedWorkLens(kind));
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:checkin": {
+      const workId = (strTrim(p, "workId") ?? strTrim(p, "id")) as
+        | WorkId
+        | undefined;
+      const outcome = parseWorkLifeCheckInOutcome(p.outcome);
+      if (!workId || !outcome) return invalid("missing_work_checkin_fields");
+      const req: WorkLifeCheckInRequest = {
+        workId,
+        outcome,
+        ...(typeof p.note === "string" ? { note: p.note } : {}),
+        ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
+      };
+      try {
+        return ok(await workClient.recordLifeCheckIn(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:evolve": {
+      const propose = typeof p.propose === "boolean" ? p.propose : undefined;
+      const windowDays = parseIntOpt(p.windowDays);
+      const minOccurrences = parseIntOpt(p.minOccurrences);
+      const actor = strTrim(p, "actor");
+      const req: WorkEvolveRequest = {
+        ...(propose !== undefined ? { propose } : {}),
+        ...(windowDays !== undefined ? { windowDays } : {}),
+        ...(minOccurrences !== undefined ? { minOccurrences } : {}),
+        ...(actor ? { actor } : {}),
+      };
+      try {
+        return ok(await workClient.evolve(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
         }
         return toWorkHttpError(error);
       }

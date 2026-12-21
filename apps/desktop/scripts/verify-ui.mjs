@@ -290,6 +290,40 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     await page.keyboard.press('Escape')
     await qaDrawer.waitFor({ state: 'hidden', timeout: 5000 })
 
+    // 7b. Context-triggered Phase 4 Userland Lenses (Learning FSRS, Forgiving Life Rhythm, Double-Loop Evolution)
+    const defaultLensPanels = await page.locator('[data-testid^="work-lens-panel-"]').count()
+    if (defaultLensPanels !== 0) assertions.push(`default '全部' tab should render 0 lens panels, got ${defaultLensPanels}`)
+
+    // Learning tab -> FSRS strip + frontier chip click expands concept card
+    await page.locator('[data-testid="work-lens-decaying"]').click()
+    const learnPanel = page.locator('[data-testid="work-lens-panel-learning"]')
+    await learnPanel.waitFor({ state: 'visible', timeout: 5000 })
+    await learnPanel.locator('[data-testid="work-frontier-chip-wrk_learn_fsrs"]').click()
+    await page.locator('[data-work-id="wrk_learn_fsrs"] [data-testid="work-card-l2"]').waitFor({ state: 'visible', timeout: 5000 })
+    const learnOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
+    if (learnOverflow) assertions.push('work-view horizontal overflow on learning lens tab')
+
+    // Life Rhythm tab -> pillar pills + 1-click 打卡完成
+    await page.locator('[data-testid="work-lens-recurring"]').click()
+    const lifePanel = page.locator('[data-testid="work-lens-panel-life"]')
+    await lifePanel.waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="work-life-complete-wrk_life_walk"]').click()
+    await page.locator('.work-notice-banner', { hasText: '打卡完成' }).waitFor({ state: 'visible', timeout: 5000 })
+    const lifeOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
+    if (lifeOverflow) assertions.push('work-view horizontal overflow on life lens tab')
+
+    // Self-Evolution tab -> friction clusters + idempotent 生成改进项 (MetaWork)
+    await page.locator('[data-testid="work-lens-evolution"]').click()
+    const evoPanel = page.locator('[data-testid="work-lens-panel-evolution"]')
+    await evoPanel.waitFor({ state: 'visible', timeout: 5000 })
+    await evoPanel.locator('[data-testid="work-evolve-propose-btn"]').click()
+    await page.locator('.work-notice-banner', { hasText: '新增 2 条改进项 / 跳过 1 条已有项' }).waitFor({ state: 'visible', timeout: 5000 })
+    await evoPanel.locator('[data-testid="work-evolve-propose-btn"]').click()
+    await page.locator('.work-notice-banner', { hasText: '新增 0 条改进项 / 跳过 3 条已有项' }).waitFor({ state: 'visible', timeout: 5000 })
+    const evoOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
+    if (evoOverflow) assertions.push('work-view horizontal overflow on evolution lens tab')
+    await page.locator('[data-testid="work-lens-all"]').click()
+
     // 8. Legacy remote node 404 degradation (nix-home)
     await page.locator('[data-testid="work-host-selector"]').selectOption('nix-home')
     await page.locator('[data-testid="work-unsupported-state"]').waitFor({ state: 'visible', timeout: 5000 })
