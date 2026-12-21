@@ -102,6 +102,8 @@ const WORK_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--to',
   '--run',
   '--target',
+  '--role',
+  '--max-bytes',
 ])
 
 export function extractWorkHomeOption(args: readonly string[]): ExtractedWorkHomeOption {

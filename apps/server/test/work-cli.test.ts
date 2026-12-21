@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -569,6 +569,126 @@ test("metis work CLI rejects malformed --home without creating cwd files and pre
     assert.equal(quotedPayload.ok, true);
     assert.equal(quotedPayload.data.work.summary, "Handle --home safely");
     assert.deepEqual(readdirSync(cwdDir), []);
+  } finally {
+    safeRemoveTree(tempDir);
+  }
+});
+
+test("apps/server dist/bin.js work mcp serves 4-verb stdio MCP under 2.5 KiB and exits cleanly on EOF", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "metis-work-bin-mcp-"));
+  try {
+    const metisHome = join(tempDir, "metis-home");
+    const binPath = resolve(import.meta.dirname, "../dist/bin.js");
+
+    // Seed a work item via compiled CLI first
+    const addRes = spawnSync(
+      process.execPath,
+      [binPath, "work", "add", "MCP bin smoke task", "--status", "ready", "--json"],
+      {
+        env: { ...process.env, METIS_HOME: metisHome },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(addRes.status, 0, addRes.stderr);
+    const created = JSON.parse(addRes.stdout) as {
+      ok: boolean;
+      data: { work: { id: string } };
+    };
+    assert.equal(created.ok, true);
+    const workId = created.data.work.id;
+
+    // Spawn `metis work mcp` over real stdio pipes
+    const child = spawn(process.execPath, [binPath, "work", "mcp"], {
+      env: { ...process.env, METIS_HOME: metisHome },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let stdoutBuf = "";
+    let stderrBuf = "";
+    const responses: Array<Record<string, unknown>> = [];
+    let wake: (() => void) | null = null;
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdoutBuf += chunk;
+      let nl = stdoutBuf.indexOf("\n");
+      while (nl !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (line.length > 0) {
+          responses.push(JSON.parse(line) as Record<string, unknown>);
+          wake?.();
+        }
+        nl = stdoutBuf.indexOf("\n");
+      }
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      stderrBuf += chunk;
+    });
+
+    const sendAndWait = async (
+      req: Record<string, unknown>,
+      expectedCount: number,
+    ): Promise<void> => {
+      child.stdin.write(`${JSON.stringify(req)}\n`);
+      const deadline = Date.now() + 5_000;
+      while (responses.length < expectedCount) {
+        if (Date.now() > deadline) {
+          throw new Error(
+            `Timed out waiting for MCP response #${expectedCount} (stderr=${stderrBuf})`,
+          );
+        }
+        await new Promise<void>((r) => {
+          const t = setTimeout(r, 20);
+          wake = () => {
+            clearTimeout(t);
+            wake = null;
+            r();
+          };
+        });
+      }
+    };
+
+    await sendAndWait({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }, 1);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+    await sendAndWait({ jsonrpc: "2.0", id: 2, method: "tools/list" }, 2);
+    await sendAndWait(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "work_query", arguments: { op: "list" } },
+      },
+      3,
+    );
+
+    child.stdin.end();
+    const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+      child.once("error", rejectExit);
+      child.once("close", (code) => resolveExit(code));
+    });
+
+    assert.equal(exitCode, 0, `unexpected stderr: ${stderrBuf}`);
+    assert.equal(stderrBuf, "");
+    assert.equal(responses.length, 3);
+
+    const toolsResult = responses[1]?.result as {
+      tools: Array<{ name: string }>;
+    };
+    const toolsBytes = Buffer.byteLength(JSON.stringify(toolsResult), "utf8");
+    assert.equal(toolsResult.tools.length, 4);
+    assert.ok(toolsBytes <= 2560, `expected tools/list <= 2560 B, got ${toolsBytes}`);
+
+    const queryResult = responses[2]?.result as {
+      isError: boolean;
+      content: Array<{ text: string }>;
+    };
+    assert.equal(queryResult.isError, false);
+    const parsedList = JSON.parse(queryResult.content[0]!.text) as {
+      works: Array<{ id: string }>;
+    };
+    assert.ok(parsedList.works.some((w) => w.id === workId));
   } finally {
     safeRemoveTree(tempDir);
   }

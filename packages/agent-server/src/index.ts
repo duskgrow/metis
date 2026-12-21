@@ -164,10 +164,16 @@ import {
 } from "./quota-mapper.ts";
 import {
   EMPTY_HOST_MCP_CATALOG_PROVIDER,
+  METIS_WORK_MCP_SERVER_NAME,
+  buildWorkMcpBuiltinServer,
+  buildWorkMcpServerSpec,
   createHostMcpCatalogProvider,
   estimateMcpToolSchemasBytes,
   normalizeHostMcpTransport,
+  resolveWorkMcpStdioEntryPath,
   sanitizeHostMcpServerSummary,
+  type BuildWorkMcpServerSpecOptions,
+  type CreateHostMcpCatalogProviderOptions,
   type DshMcpKeyValueMapOrPairsLike,
   type DshMcpManagerLike,
   type DshMcpManagerServerEntryLike,
@@ -178,9 +184,19 @@ import {
   type DshSettingsNamespaceLike,
   type DshToolSchemaLike,
   type DshToolsRegistryLike,
+  type HostBuiltinMcpServerSpec,
   type HostMcpCatalogProvider,
   type HostMcpContextLike,
 } from "./mcp-catalog.ts";
+import {
+  MetisHostExecutorDriver,
+  createMetisHostExecutorDriver,
+  resolveWorkMcpRoleForStart,
+  type MetisHostDshSessionPolicy,
+  type MetisHostExecutorDriverOptions,
+  type MetisHostExecutorTarget,
+  type MetisHostRuntimeLike,
+} from "./work-executor-driver.ts";
 import {
   createAgyBrainArtifactReader,
   diffSessionArtifacts,
@@ -438,10 +454,16 @@ export {
 };
 export {
   EMPTY_HOST_MCP_CATALOG_PROVIDER,
+  METIS_WORK_MCP_SERVER_NAME,
+  buildWorkMcpBuiltinServer,
+  buildWorkMcpServerSpec,
   createHostMcpCatalogProvider,
   estimateMcpToolSchemasBytes,
   normalizeHostMcpTransport,
+  resolveWorkMcpStdioEntryPath,
   sanitizeHostMcpServerSummary,
+  type BuildWorkMcpServerSpecOptions,
+  type CreateHostMcpCatalogProviderOptions,
   type DshMcpKeyValueMapOrPairsLike,
   type DshMcpManagerLike,
   type DshMcpManagerServerEntryLike,
@@ -452,8 +474,18 @@ export {
   type DshSettingsNamespaceLike,
   type DshToolSchemaLike,
   type DshToolsRegistryLike,
+  type HostBuiltinMcpServerSpec,
   type HostMcpCatalogProvider,
   type HostMcpContextLike,
+};
+export {
+  MetisHostExecutorDriver,
+  createMetisHostExecutorDriver,
+  resolveWorkMcpRoleForStart,
+  type MetisHostDshSessionPolicy,
+  type MetisHostExecutorDriverOptions,
+  type MetisHostExecutorTarget,
+  type MetisHostRuntimeLike,
 };
 export {
   createAgyBrainArtifactReader,
@@ -648,6 +680,46 @@ async function bridgeNodeRequestToFetch(
   }
 }
 
+function isAlreadyRegisteredMcpError(error: unknown): boolean {
+  if (error && typeof error === "object") {
+    const code = (error as { readonly code?: unknown }).code;
+    if (typeof code === "string") {
+      const normCode = code.toLowerCase();
+      if (
+        normCode.includes("already") ||
+        normCode.includes("duplicate") ||
+        normCode.includes("exists") ||
+        normCode === "eexist"
+      ) {
+        return true;
+      }
+    }
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("already registered") ||
+    lower.includes("already exists") ||
+    lower.includes("duplicate")
+  );
+}
+
+function hasMcpServerInViews(views: unknown, serverName: string): boolean {
+  if (!Array.isArray(views)) return false;
+  return views.some(
+    (view) =>
+      view !== null &&
+      typeof view === "object" &&
+      typeof (view as { readonly name?: unknown }).name === "string" &&
+      (view as { readonly name: string }).name.trim() === serverName,
+  );
+}
+
 export function apply(
   ctx: Record<string, any>,
   config: MetisServerConfig = {},
@@ -705,7 +777,105 @@ export function apply(
   );
 
   const sessionEventBus = new SessionEventBus();
-  const mcpCatalogProvider = createHostMcpCatalogProvider(ctx);
+  const workMcpBuiltin = buildWorkMcpBuiltinServer({ metisHome });
+  if (typeof ctx.inject === "function") {
+    ctx.inject(["mcpManager"], (mcpCtx: Record<string, any>) => {
+      const mcpManager = mcpCtx.mcpManager as DshMcpManagerLike | undefined;
+      if (typeof mcpManager?.register !== "function") return;
+      const spec = workMcpBuiltin.spec;
+      if (spec.transport === "http") return;
+
+      const serversSource = mcpManager.config?.servers;
+      let configuredServers: Readonly<Record<string, unknown>> | undefined;
+      if (
+        serversSource &&
+        typeof serversSource === "object" &&
+        "get" in serversSource &&
+        typeof serversSource.get === "function"
+      ) {
+        try {
+          configuredServers = serversSource.get() as
+            | Readonly<Record<string, unknown>>
+            | undefined;
+        } catch {
+          configuredServers = undefined;
+        }
+      } else {
+        configuredServers = serversSource as
+          | Readonly<Record<string, unknown>>
+          | undefined;
+      }
+      if (
+        configuredServers &&
+        typeof configuredServers === "object" &&
+        Object.prototype.hasOwnProperty.call(configuredServers, spec.name)
+      ) {
+        return;
+      }
+
+      const registerWorkMcp = (): void => {
+        const envRecord: Record<string, string> = {};
+        for (const pair of spec.env ?? []) {
+          envRecord[pair.name] = pair.value;
+        }
+        let dispose: (() => void) | void;
+        try {
+          dispose = mcpManager.register!(spec.name, {
+            transport: "stdio",
+            command: spec.command,
+            args: spec.args ? [...spec.args] : [],
+            env: envRecord,
+          });
+        } catch (error) {
+          if (isAlreadyRegisteredMcpError(error)) {
+            return;
+          }
+          throw error;
+        }
+        if (typeof dispose === "function") {
+          if (typeof mcpCtx.effect === "function") {
+            mcpCtx.effect(() => dispose);
+          } else if (typeof ctx.effect === "function") {
+            ctx.effect(() => dispose);
+          }
+        }
+      };
+
+      if (typeof mcpManager.list === "function") {
+        let listResult: unknown;
+        try {
+          listResult = mcpManager.list();
+        } catch {
+          listResult = undefined;
+        }
+        if (
+          listResult !== null &&
+          typeof listResult === "object" &&
+          "then" in listResult &&
+          typeof (listResult as PromiseLike<unknown>).then === "function"
+        ) {
+          void Promise.resolve(listResult)
+            .then((views) => {
+              if (!hasMcpServerInViews(views, spec.name)) {
+                registerWorkMcp();
+              }
+            })
+            .catch(() => {
+              // Ignore async list/register errors during lazy startup hook.
+            });
+          return;
+        }
+        if (hasMcpServerInViews(listResult, spec.name)) {
+          return;
+        }
+      }
+
+      registerWorkMcp();
+    });
+  }
+  const mcpCatalogProvider = createHostMcpCatalogProvider(ctx, {
+    builtinServers: [workMcpBuiltin],
+  });
   const acpService = new MetisAcpService({
     configFile: join(metisHome, "acp-engines.json"),
     eventBus: sessionEventBus,

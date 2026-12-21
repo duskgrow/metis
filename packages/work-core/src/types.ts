@@ -141,6 +141,12 @@ export type WorkErrorCode =
   | 'ERR_WORKSPACE_INVALID'
   | 'ERR_WORKSPACE_PATH_ESCAPE'
   | 'ERR_WORKSPACE_OP_UNSUPPORTED'
+  | 'ERR_FORBIDDEN_IN_ASK_MODE'
+  | 'ERR_EXECUTOR_NOT_FOUND'
+  | 'ERR_EXECUTOR_FAILED'
+  | 'ERR_SLOT_EXHAUSTED'
+  | 'ERR_REVIEW_BACKPRESSURE'
+  | 'ERR_MCP_INVALID_REQUEST'
 
 export class WorkKernelError extends Error {
   readonly code: WorkErrorCode

@@ -45,12 +45,22 @@ import {
 } from './ledger/repo.ts'
 import { type CasReadResult, WorkStore } from './ledger/store.ts'
 import type {
+  CompiledBootContext,
   MemoryHit,
   MemoryPort,
   MemoryScope,
   WorkspaceHandle,
   WorkspacePort,
 } from './ports/index.ts'
+import {
+  compileBootContext,
+  type CompileBootContextRequest,
+  type PendingRunInputRecord,
+  readPendingRunInputsFromRepo,
+  rotateRunIfNeeded,
+  type RotateRunOptions,
+  type RotateRunResult,
+} from './scheduler/context.ts'
 import {
   type CadenceEvaluationResult,
   computeParentProgress,
@@ -597,11 +607,33 @@ export class WorkKernel {
 
   listEvents(filter?: {
     readonly workId?: WorkId
+    readonly runId?: RunId
     readonly type?: string
+    readonly types?: readonly string[]
     readonly afterSeq?: number
+    readonly order?: 'asc' | 'desc'
     readonly limit?: number
   }): WorkEvent[] {
     return this.repo.listEvents(filter)
+  }
+
+  compileBootContext(req: CompileBootContextRequest): CompiledBootContext {
+    return compileBootContext(this.repo, {
+      ...req,
+      attentionPolicy: req.attentionPolicy ?? this.attentionPolicy,
+    })
+  }
+
+  rotateRunIfNeeded(runId: RunId, opts?: RotateRunOptions): RotateRunResult {
+    return rotateRunIfNeeded(this, runId, opts)
+  }
+
+  ackRunInputsRead(runId: RunId, count: number): Run {
+    return this.repo.ackRunInputsRead(runId, count)
+  }
+
+  getPendingRunInputs(runId: RunId): PendingRunInputRecord[] {
+    return readPendingRunInputsFromRepo(this.repo, runId)
   }
 
   listOutbox(filter?: {

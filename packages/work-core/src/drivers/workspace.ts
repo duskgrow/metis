@@ -32,7 +32,7 @@ import {
 const MAX_SYMLINK_HOPS = 40
 const GIT_REVSPEC_FORBIDDEN_RE = /[\s\x00-\x1f\x7f]/
 
-function canonicalizePathWithAncestors(targetPath: string, hops = 0): string {
+export function canonicalizePathWithAncestors(targetPath: string, hops = 0): string {
   if (hops > MAX_SYMLINK_HOPS) {
     throw new WorkKernelError(
       'ERR_WORKSPACE_PATH_ESCAPE',

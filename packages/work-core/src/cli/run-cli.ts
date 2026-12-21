@@ -1,5 +1,11 @@
 import { resolve } from 'node:path'
 import { createWorkKernel, type WorkKernel } from '../kernel.ts'
+import {
+  createWorkMcpServer,
+  serveWorkMcpStdio,
+  WORK_MCP_ROLES,
+  type WorkMcpRole,
+} from '../mcp/server.ts'
 import type { DecayingReviewRating } from '../scheduler/frontier.ts'
 import {
   type AnchorVerifier,
@@ -35,6 +41,9 @@ export interface WorkCliDeps {
   readonly kernel?: WorkKernel
   readonly stdout?: (text: string) => void
   readonly stderr?: (text: string) => void
+  readonly stdin?: NodeJS.ReadableStream
+  readonly stdoutStream?: NodeJS.WritableStream
+  readonly signal?: AbortSignal
 }
 
 export interface WorkCliResult {
@@ -73,6 +82,8 @@ const VALUE_FLAGS = new Set([
   'kind',
   'body',
   'rating',
+  'role',
+  'max-bytes',
 ])
 
 const DECAYING_REVIEW_RATINGS = ['again', 'hard', 'good', 'easy'] as const
@@ -240,6 +251,7 @@ function renderHelpText(): string {
     '  hygiene                                Reconcile anchors, expire TTLs, re-awaken cadences',
     '  digest                                 Render L2 digest, review backpressure & action cards',
     '  recall <query> [--work ID]             Search works and artifacts via MemoryPort (FTS5/LIKE)',
+    '  mcp [--role R] [--work ID]             Serve local 4-verb MCP server over stdio JSON-RPC 2.0',
     '',
     'Global flags:',
     '  --json                                 Output machine-readable JSON',
@@ -771,6 +783,39 @@ export async function runWorkCli(
                 )
                 .join('\n')
         return respond({ query, hits }, lines)
+      }
+
+      case 'mcp': {
+        for (const flag of ['role', 'work', 'actor', 'max-bytes']) {
+          if (getFlagAll(parsed, flag).length > 1) {
+            throw new WorkKernelError(
+              'ERR_INVALID_INPUT',
+              `Duplicate option --${flag} is not allowed`,
+            )
+          }
+        }
+        const role =
+          parseEnumValue<WorkMcpRole>(getFlag(parsed, 'role'), WORK_MCP_ROLES, 'mcp role') ??
+          'execute'
+        const boundWorkId = getFlag(parsed, 'work') as WorkId | undefined
+        if (boundWorkId) {
+          kernel.requireWork(boundWorkId)
+        }
+        const maxMessageBytes = parsePositiveIntFlag(getFlag(parsed, 'max-bytes'), 'max-bytes')
+        const server = createWorkMcpServer(kernel, {
+          role,
+          boundWorkId,
+          actor: getFlag(parsed, 'actor'),
+          cwd: deps.cwd,
+        })
+        await serveWorkMcpStdio({
+          server,
+          input: deps.stdin ?? process.stdin,
+          output: deps.stdoutStream ?? process.stdout,
+          maxMessageBytes,
+          signal: deps.signal,
+        })
+        return finish(0, '', '', { role, boundWorkId: boundWorkId ?? null })
       }
 
       default:

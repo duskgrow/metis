@@ -418,6 +418,9 @@ importers:
       '@metis/protocol':
         specifier: workspace:*
         version: link:../protocol
+      '@metis/work-core':
+        specifier: workspace:*
+        version: link:../work-core
       it-ws:
         specifier: 'catalog:'
         version: 6.1.5

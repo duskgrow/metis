@@ -1,9 +1,18 @@
+import { existsSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
 import {
   parseHostMcpTransport,
   type HostMcpServerSummary,
   type HostMcpTransport,
 } from '@metis/protocol'
 import type { AcpMcpServerSpec } from '@metis/acp-runtime'
+import {
+  getWorkMcpToolDefinitions,
+  getWorkMcpToolsByteSize,
+  type WorkId,
+  type WorkMcpRole,
+} from '@metis/work-core'
 
 // ---------------------------------------------------------------------------
 // Structural DSH host context contracts (ADR 0002: zero @deepseek-ai/dsh* imports)
@@ -82,6 +91,16 @@ export interface DshMcpManagerLike {
   getServerConfigs?():
     | Readonly<Record<string, DshMcpManagerServerEntryLike>>
     | Promise<Readonly<Record<string, DshMcpManagerServerEntryLike>>>
+  register?(
+    name: string,
+    entry: {
+      readonly transport: 'stdio'
+      readonly command: string
+      readonly args?: readonly string[]
+      readonly env?: Readonly<Record<string, string>>
+      readonly cwd?: string
+    },
+  ): (() => void) | void
 }
 
 export interface DshSettingsNamespaceLike {
@@ -137,6 +156,135 @@ export const EMPTY_HOST_MCP_CATALOG_PROVIDER: HostMcpCatalogProvider = {
   async resolveServerSpecs(): Promise<readonly AcpMcpServerSpec[]> {
     return []
   },
+}
+
+export const METIS_WORK_MCP_SERVER_NAME = 'metis-work'
+
+export interface HostBuiltinMcpServerSpec {
+  readonly spec: AcpMcpServerSpec
+  readonly toolsCount?: number
+  readonly status?: string
+  readonly enabled?: boolean
+}
+
+export interface CreateHostMcpCatalogProviderOptions {
+  readonly builtinServers?: readonly HostBuiltinMcpServerSpec[]
+}
+
+export interface BuildWorkMcpServerSpecOptions {
+  readonly metisHome: string
+  readonly role?: WorkMcpRole
+  readonly workId?: WorkId | string
+  readonly maxBytes?: number
+  readonly nodeExecPath?: string
+  readonly entryScriptPath?: string
+  readonly extraArgs?: readonly string[]
+}
+
+/**
+ * Resolve the portable `@metis/work-core` stdio MCP entrypoint path.
+ * Prefers the compiled `./mcp-stdio` export (`dist/mcp/stdio.js`), with a
+ * source-tree fallback (`src/mcp/stdio.ts`) for unbuilt dev environments.
+ */
+export function resolveWorkMcpStdioEntryPath(): string {
+  const req = createRequire(import.meta.url)
+  try {
+    return req.resolve('@metis/work-core/mcp-stdio')
+  } catch {
+    const pkgPath = req.resolve('@metis/work-core/package.json')
+    const distPath = join(dirname(pkgPath), 'dist', 'mcp', 'stdio.js')
+    if (existsSync(distPath)) return distPath
+    return join(dirname(pkgPath), 'src', 'mcp', 'stdio.ts')
+  }
+}
+
+const RESERVED_WORK_MCP_EXTRA_FLAGS: ReadonlySet<string> = new Set([
+  '--role',
+  '--data-dir',
+  '--home',
+  '--work',
+  '--actor',
+  '--max-bytes',
+  '--',
+])
+
+function validateWorkMcpExtraArgs(extraArgs: readonly string[] | undefined): readonly string[] {
+  if (!extraArgs || extraArgs.length === 0) return []
+  const validated: string[] = []
+  for (const rawArg of extraArgs) {
+    if (typeof rawArg !== 'string' || rawArg.includes('\0')) {
+      throw new Error('Invalid MCP extraArg: expected a non-NUL string')
+    }
+    const trimmed = rawArg.trim()
+    if (trimmed === '--') {
+      throw new Error(`Forbidden reserved MCP flag '${rawArg}' in extraArgs`)
+    }
+    const eqIdx = trimmed.indexOf('=')
+    const flagName = (eqIdx === -1 ? trimmed : trimmed.slice(0, eqIdx)).toLowerCase()
+    if (RESERVED_WORK_MCP_EXTRA_FLAGS.has(flagName)) {
+      throw new Error(`Forbidden reserved MCP flag '${rawArg}' in extraArgs`)
+    }
+    validated.push(rawArg)
+  }
+  return validated
+}
+
+/**
+ * Build a portable stdio `AcpMcpServerSpec` for the built-in `'metis-work'`
+ * 4-verb Work OS MCP server with exact deterministic `estimatedSchemaBytes`.
+ */
+export function buildWorkMcpServerSpec(
+  options: BuildWorkMcpServerSpecOptions,
+): Extract<AcpMcpServerSpec, { readonly command: string }> {
+  const validatedExtraArgs = validateWorkMcpExtraArgs(options.extraArgs)
+  const entryPath = options.entryScriptPath ?? resolveWorkMcpStdioEntryPath()
+  const isTypeScriptEntry = /\.(?:ts|mts|cts)$/i.test(entryPath)
+  const dataDir = join(options.metisHome, 'work')
+  // Place validated non-reserved extraArgs BEFORE canonical security flags for defense in depth.
+  const args: string[] = [
+    ...(isTypeScriptEntry ? ['--experimental-strip-types'] : []),
+    entryPath,
+    ...validatedExtraArgs,
+    '--data-dir',
+    dataDir,
+  ]
+
+  if (options.role) {
+    args.push('--role', options.role)
+  }
+  if (options.workId && options.workId.trim().length > 0) {
+    args.push('--work', options.workId.trim())
+  }
+  if (
+    typeof options.maxBytes === 'number' &&
+    Number.isSafeInteger(options.maxBytes) &&
+    options.maxBytes > 0
+  ) {
+    args.push('--max-bytes', String(options.maxBytes))
+  }
+
+  const estimatedSchemaBytes = getWorkMcpToolsByteSize(options.role)
+
+  return {
+    transport: 'stdio',
+    name: METIS_WORK_MCP_SERVER_NAME,
+    command: options.nodeExecPath ?? process.execPath,
+    args,
+    env: [{ name: 'METIS_HOME', value: options.metisHome }],
+    estimatedSchemaBytes,
+  }
+}
+
+export function buildWorkMcpBuiltinServer(
+  options: BuildWorkMcpServerSpecOptions,
+): HostBuiltinMcpServerSpec {
+  const spec = buildWorkMcpServerSpec(options)
+  return {
+    spec,
+    toolsCount: getWorkMcpToolDefinitions(options.role).length,
+    status: 'ready',
+    enabled: true,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -481,14 +629,50 @@ async function resolveToolsForServer(
   return undefined
 }
 
+function cloneAcpMcpServerSpec(
+  spec: AcpMcpServerSpec,
+  estimatedSchemaBytes?: number,
+): AcpMcpServerSpec {
+  if (spec.transport === 'http') {
+    return {
+      transport: 'http',
+      name: spec.name,
+      url: spec.url,
+      ...(spec.headers && spec.headers.length > 0
+        ? { headers: spec.headers.map((h) => ({ name: h.name, value: h.value })) }
+        : {}),
+      ...(estimatedSchemaBytes !== undefined ? { estimatedSchemaBytes } : {}),
+    }
+  }
+  return {
+    transport: 'stdio',
+    name: spec.name,
+    command: spec.command,
+    ...(spec.args && spec.args.length > 0 ? { args: [...spec.args] } : {}),
+    ...(spec.env && spec.env.length > 0
+      ? { env: spec.env.map((e) => ({ name: e.name, value: e.value })) }
+      : {}),
+    ...(estimatedSchemaBytes !== undefined ? { estimatedSchemaBytes } : {}),
+  }
+}
+
 /**
  * Create the default host-local `HostMcpCatalogProvider` backed by optional
- * structural DSH services (`ctx.mcpManager`, `ctx.settings`, `ctx.tools`).
+ * structural DSH services (`ctx.mcpManager`, `ctx.settings`, `ctx.tools`) and
+ * optional built-in host MCP server specs (e.g. `'metis-work'`).
  */
 export function createHostMcpCatalogProvider(
   ctx?: HostMcpContextLike,
+  options?: CreateHostMcpCatalogProviderOptions,
 ): HostMcpCatalogProvider {
-  if (!ctx) return EMPTY_HOST_MCP_CATALOG_PROVIDER
+  const builtinByName = new Map<string, HostBuiltinMcpServerSpec>()
+  for (const builtin of options?.builtinServers ?? []) {
+    const name = optStr(builtin?.spec?.name)
+    if (!name) continue
+    builtinByName.set(name, builtin)
+  }
+
+  if (!ctx && builtinByName.size === 0) return EMPTY_HOST_MCP_CATALOG_PROVIDER
 
   const computeEstimatedBytesForServer = async (
     name: string,
@@ -538,19 +722,40 @@ export function createHostMcpCatalogProvider(
       ])
       const registeredToolsMap = collectRegisteredToolsByServer(toolsRegistry)
 
-      const names = new Set<string>([...Object.keys(configured), ...views.keys()])
+      const names = new Set<string>([
+        ...builtinByName.keys(),
+        ...Object.keys(configured),
+        ...views.keys(),
+      ])
       const summaries: HostMcpServerSummary[] = []
 
       for (const name of names) {
         const entry = configured[name]
         const view = views.get(name)
-        // Skip retained cleanup-only records that are no longer configured unless entry exists
-        if (view && view.configured === false && !entry) continue
+        const builtin = builtinByName.get(name)
+        // Skip retained cleanup-only records that are no longer configured unless entry or builtin exists
+        if (view && view.configured === false && !entry && !builtin) continue
 
+        const useBuiltinFallback = !entry && builtin !== undefined
         const statusFields = extractStatusFields(view?.status)
         const transport = normalizeHostMcpTransport(
-          entry?.transport ?? entry?.type ?? view?.transport ?? view?.type,
-          { command: entry?.command, url: entry?.url },
+          entry?.transport ??
+            entry?.type ??
+            (useBuiltinFallback ? builtin.spec.transport : undefined) ??
+            view?.transport ??
+            view?.type,
+          {
+            command:
+              entry?.command ??
+              (useBuiltinFallback && builtin.spec.transport !== 'http'
+                ? builtin.spec.command
+                : undefined),
+            url:
+              entry?.url ??
+              (useBuiltinFallback && builtin.spec.transport === 'http'
+                ? builtin.spec.url
+                : undefined),
+          },
         )
         const enabled =
           typeof entry?.enabled === 'boolean'
@@ -559,7 +764,9 @@ export function createHostMcpCatalogProvider(
               ? view.enabled
               : statusFields.status === 'disabled'
                 ? false
-                : undefined
+                : useBuiltinFallback
+                  ? (builtin.enabled ?? true)
+                  : undefined
         const errorMessage = sanitizeErrorText(view?.errorMessage) ?? statusFields.errorMessage
         const metrics = await computeEstimatedBytesForServer(
           name,
@@ -568,17 +775,20 @@ export function createHostMcpCatalogProvider(
           entry,
           registeredToolsMap,
         )
+        const estimatedSchemaBytes =
+          metrics.estimatedSchemaBytes ?? nonNegInt(builtin?.spec.estimatedSchemaBytes)
+        const toolsCount = metrics.toolsCount ?? nonNegInt(builtin?.toolsCount)
+        const status =
+          statusFields.status ?? (useBuiltinFallback ? optStr(builtin.status) : undefined)
 
         summaries.push(
           sanitizeHostMcpServerSummary({
             name,
             transport,
             ...(enabled !== undefined ? { enabled } : {}),
-            ...(statusFields.status ? { status: statusFields.status } : {}),
-            ...(metrics.toolsCount !== undefined ? { toolsCount: metrics.toolsCount } : {}),
-            ...(metrics.estimatedSchemaBytes !== undefined
-              ? { estimatedSchemaBytes: metrics.estimatedSchemaBytes }
-              : {}),
+            ...(status ? { status } : {}),
+            ...(toolsCount !== undefined ? { toolsCount } : {}),
+            ...(estimatedSchemaBytes !== undefined ? { estimatedSchemaBytes } : {}),
             ...(errorMessage ? { errorMessage } : {}),
           }),
         )
@@ -615,10 +825,30 @@ export function createHostMcpCatalogProvider(
             entry = undefined
           }
         }
-        if (!entry) continue
-
         const view = views.get(name)
         const statusFields = extractStatusFields(view?.status)
+
+        const builtin = builtinByName.get(name)
+        if (!entry) {
+          if (!builtin) continue
+          const isBuiltinDisabled =
+            builtin.enabled === false ||
+            view?.enabled === false ||
+            (view?.enabled === undefined && statusFields.status === 'disabled')
+          if (isBuiltinDisabled) continue
+          const metrics = await computeEstimatedBytesForServer(
+            name,
+            mcpManager,
+            view,
+            undefined,
+            registeredToolsMap,
+          )
+          const estimatedSchemaBytes =
+            metrics.estimatedSchemaBytes ?? nonNegInt(builtin.spec.estimatedSchemaBytes)
+          resolved.push(cloneAcpMcpServerSpec(builtin.spec, estimatedSchemaBytes))
+          continue
+        }
+
         const isDisabled =
           entry.enabled === false ||
           (entry.enabled === undefined && view?.enabled === false) ||
@@ -638,6 +868,8 @@ export function createHostMcpCatalogProvider(
           entry,
           registeredToolsMap,
         )
+        const estimatedSchemaBytes =
+          metrics.estimatedSchemaBytes ?? nonNegInt(builtin?.spec.estimatedSchemaBytes)
 
         if (transport === 'http' || transport === 'sse') {
           const url = optStr(entry.url)
@@ -648,9 +880,7 @@ export function createHostMcpCatalogProvider(
             name,
             url,
             ...(headers.length > 0 ? { headers } : {}),
-            ...(metrics.estimatedSchemaBytes !== undefined
-              ? { estimatedSchemaBytes: metrics.estimatedSchemaBytes }
-              : {}),
+            ...(estimatedSchemaBytes !== undefined ? { estimatedSchemaBytes } : {}),
           })
           continue
         }
@@ -667,9 +897,7 @@ export function createHostMcpCatalogProvider(
           command,
           ...(args.length > 0 ? { args } : {}),
           ...(env.length > 0 ? { env } : {}),
-          ...(metrics.estimatedSchemaBytes !== undefined
-            ? { estimatedSchemaBytes: metrics.estimatedSchemaBytes }
-            : {}),
+          ...(estimatedSchemaBytes !== undefined ? { estimatedSchemaBytes } : {}),
         })
       }
 

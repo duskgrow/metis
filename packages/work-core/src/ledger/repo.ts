@@ -1062,6 +1062,36 @@ export class WorkRepo {
     })
   }
 
+  incrementRunInputsDelivered(runId: RunId, delta = 1): Run {
+    if (!Number.isSafeInteger(delta) || delta < 1) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', `delta must be a positive integer, got ${delta}`)
+    }
+    return this.store.transaction(() => {
+      this.requireRun(runId)
+      this.store.run('UPDATE runs SET inputs_delivered = inputs_delivered + ? WHERE id = ?', [
+        delta,
+        runId,
+      ])
+      return this.requireRun(runId)
+    })
+  }
+
+  ackRunInputsRead(runId: RunId, count: number): Run {
+    if (!Number.isSafeInteger(count) || count < 0) {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        `ackRunInputsRead count must be a non-negative integer, got ${count}`,
+      )
+    }
+    return this.store.transaction(() => {
+      const current = this.requireRun(runId)
+      const clamped = Math.min(current.inputsDelivered, Math.max(current.inputsRead, count))
+      if (clamped === current.inputsRead) return current
+      this.store.run('UPDATE runs SET inputs_read = ? WHERE id = ?', [clamped, runId])
+      return this.requireRun(runId)
+    })
+  }
+
   // --------------------------------------------------------------------------
   // Artifacts (Inline L1/L2 + CAS L3)
   // --------------------------------------------------------------------------
@@ -1307,8 +1337,11 @@ export class WorkRepo {
   listEvents(
     filter: {
       readonly workId?: WorkId
+      readonly runId?: RunId
       readonly type?: string
+      readonly types?: readonly string[]
       readonly afterSeq?: number
+      readonly order?: 'asc' | 'desc'
       readonly limit?: number
     } = {},
   ): WorkEvent[] {
@@ -1318,19 +1351,28 @@ export class WorkRepo {
       clauses.push('work_id = ?')
       params.push(filter.workId)
     }
+    if (filter.runId !== undefined) {
+      clauses.push('run_id = ?')
+      params.push(filter.runId)
+    }
     if (filter.type !== undefined) {
       clauses.push('type = ?')
       params.push(filter.type)
+    }
+    if (filter.types && filter.types.length > 0) {
+      clauses.push(`type IN (${filter.types.map(() => '?').join(', ')})`)
+      params.push(...filter.types)
     }
     if (filter.afterSeq !== undefined) {
       clauses.push('seq > ?')
       params.push(filter.afterSeq)
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+    const direction = filter.order === 'desc' ? 'DESC' : 'ASC'
     const limitSql = filter.limit !== undefined ? 'LIMIT ?' : ''
     if (filter.limit !== undefined) params.push(filter.limit)
     return this.store
-      .all(`SELECT * FROM events ${where} ORDER BY seq ASC ${limitSql}`, params)
+      .all(`SELECT * FROM events ${where} ORDER BY seq ${direction} ${limitSql}`, params)
       .map(mapEventRow)
   }
 
@@ -1391,14 +1433,69 @@ export class WorkRepo {
       .map(mapOutboxRow)
   }
 
-  markOutboxStatus(id: OutboxId, status: OutboxStatus, nextRetryAt?: string): OutboxItem {
+  listDueOutbox(
+    nowIso: string,
+    filter:
+      | {
+          readonly target?: string
+          readonly limit?: number
+        }
+      | number = {},
+  ): OutboxItem[] {
+    const normalizedFilter = typeof filter === 'number' ? { limit: filter } : filter
+    const clauses = ["(status = 'pending' OR status = 'processing')", 'next_retry_at <= ?']
+    const params: SQLInputValue[] = [nowIso]
+    if (normalizedFilter.target !== undefined) {
+      clauses.push('target = ?')
+      params.push(normalizedFilter.target)
+    }
+    const limitSql = normalizedFilter.limit !== undefined ? 'LIMIT ?' : ''
+    if (normalizedFilter.limit !== undefined) params.push(normalizedFilter.limit)
+    return this.store
+      .all(
+        `SELECT * FROM outbox WHERE ${clauses.join(' AND ')} ORDER BY event_seq ASC, id ASC ${limitSql}`,
+        params,
+      )
+      .map(mapOutboxRow)
+  }
+
+  claimOutboxItem(
+    id: OutboxId,
+    nowIso: string = this.store.clock.nowIso(),
+    leaseUntilIso?: string,
+  ): OutboxItem | null {
+    const parsedNowMs = Date.parse(nowIso)
+    const baseMs = Number.isFinite(parsedNowMs) ? parsedNowMs : this.store.clock.nowMs()
+    const effectiveLeaseUntil = leaseUntilIso ?? new Date(baseMs + 60_000).toISOString()
+
+    return this.store.transaction(() => {
+      const res = this.store.run(
+        `UPDATE outbox
+         SET status = 'processing', next_retry_at = ?
+         WHERE id = ?
+           AND (status = 'pending' OR (status = 'processing' AND next_retry_at <= ?))`,
+        [effectiveLeaseUntil, id, nowIso],
+      )
+      if (res.changes === 0) return null
+      const row = this.store.get('SELECT * FROM outbox WHERE id = ?', [id])
+      return row ? mapOutboxRow(row) : null
+    })
+  }
+
+  markOutboxStatus(
+    id: OutboxId,
+    status: OutboxStatus,
+    nextRetryAt?: string,
+    opts?: { readonly incrementAttempts?: boolean },
+  ): OutboxItem {
     const current = this.store.get('SELECT * FROM outbox WHERE id = ?', [id])
     if (!current) {
       throw new WorkKernelError('ERR_NOT_FOUND', `Outbox item not found: ${id}`)
     }
+    const inc = opts?.incrementAttempts !== false ? 1 : 0
     this.store.run(
-      `UPDATE outbox SET status = ?, attempts = attempts + 1, next_retry_at = ? WHERE id = ?`,
-      [status, nextRetryAt ?? String(current.next_retry_at), id],
+      `UPDATE outbox SET status = ?, attempts = attempts + ?, next_retry_at = ? WHERE id = ?`,
+      [status, inc, nextRetryAt ?? String(current.next_retry_at), id],
     )
     return mapOutboxRow(this.store.get('SELECT * FROM outbox WHERE id = ?', [id])!)
   }
@@ -1486,6 +1583,33 @@ export class WorkRepo {
     const res = this.store.run(
       'UPDATE subscriptions SET active = 0, updated_at = ? WHERE work_id = ? AND active = 1',
       [now, workId],
+    )
+    return res.changes
+  }
+
+  deactivateSubscription(channelId: string, threadKey: string): boolean {
+    const now = this.store.clock.nowIso()
+    const res = this.store.run(
+      'UPDATE subscriptions SET active = 0, updated_at = ? WHERE channel_id = ? AND thread_key = ? AND active = 1',
+      [now, channelId, threadKey],
+    )
+    return res.changes > 0
+  }
+
+  deactivateSubscriptionsByRun(runId: RunId): number {
+    const now = this.store.clock.nowIso()
+    const res = this.store.run(
+      'UPDATE subscriptions SET active = 0, updated_at = ? WHERE run_id = ? AND active = 1',
+      [now, runId],
+    )
+    return res.changes
+  }
+
+  rebindSubscriptionsRun(oldRunId: RunId, newRunId: RunId): number {
+    const now = this.store.clock.nowIso()
+    const res = this.store.run(
+      'UPDATE subscriptions SET run_id = ?, updated_at = ? WHERE run_id = ? AND active = 1',
+      [newRunId, now, oldRunId],
     )
     return res.changes
   }

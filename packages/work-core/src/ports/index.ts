@@ -9,6 +9,7 @@ import type {
   ModelTier,
   MountId,
   RunId,
+  RunKind,
   WorkId,
   WorkspaceDriverKind,
 } from '../types.ts'
@@ -20,11 +21,32 @@ import type {
 export type ExecutorRole = 'router' | 'worker' | 'qa' | 'auditor' | 'classifier'
 export type McpVerb = 'work_query' | 'work_mutate' | 'work_recall' | 'work_signal'
 
+export const ALL_MCP_VERBS: readonly McpVerb[] = [
+  'work_query',
+  'work_mutate',
+  'work_recall',
+  'work_signal',
+]
+
+export const READ_ONLY_MCP_VERBS: readonly McpVerb[] = [
+  'work_query',
+  'work_recall',
+  'work_signal',
+]
+
 export interface CompiledBootContext {
   readonly role: ExecutorRole
+  readonly runKind: RunKind
+  readonly maxBytes: number
   readonly byteLength: number
+  readonly rotateAtWatermark: number
+  readonly allowWorkspaceWrite: boolean
+  readonly allowedMcpVerbs: readonly McpVerb[]
   readonly systemBrief: string
   readonly workId: WorkId | null
+  readonly rotatedFromRunId: RunId | null
+  readonly failedAttempts: readonly string[]
+  readonly recallPointers: readonly string[]
   readonly artifactPointers: ReadonlyArray<{
     readonly id: ArtifactId
     readonly kind: ArtifactKind
@@ -88,6 +110,7 @@ export interface ExecutorStartRequest {
   readonly allowWorkspaceWrite: boolean
   readonly workspacePath: string | null
   readonly mcpStdioArgs?: readonly string[]
+  readonly initialInput?: string
   readonly maxContextWatermark: number
   readonly onEvent: ExecutorEventSink
 }
