@@ -356,6 +356,9 @@ importers:
       '@metis/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
+      '@metis/work-core':
+        specifier: workspace:*
+        version: link:../../packages/work-core
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -484,6 +487,15 @@ importers:
       '@libp2p/yamux':
         specifier: 'catalog:'
         version: 8.0.13
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 24.19.4
+      typescript:
+        specifier: 'catalog:'
+        version: 5.9.3
+
+  packages/work-core:
     devDependencies:
       '@types/node':
         specifier: 'catalog:'

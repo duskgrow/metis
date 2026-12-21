@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { DSH_TARGET_VERSION, applyIsolatedRuntimeEnv, resolveMetisHome } from '@metis/dsh-adapter'
 import { AuthorizedDeviceStore, generateDeviceKeyPair } from '@metis/protocol'
 import { createHubServer } from '@metis/hub'
+import { runWorkCli } from '@metis/work-core/cli'
 import { METIS_VERSION } from './version.generated.js'
 import { resolveNodeKind } from './presence.js'
 import { resolveServerProfileBundles, startMetisServer } from './launcher.js'
@@ -12,6 +13,7 @@ export interface CliIo {
   readonly error: (line: string) => void
   readonly env: NodeJS.ProcessEnv
   readonly readStdin?: () => string
+  readonly cwd?: string
 }
 
 export function getFlag(args: readonly string[], name: string): string | undefined {
@@ -49,6 +51,7 @@ export function formatHelpText(): string {
 Usage:
   metis server [--host 127.0.0.1] [--port 4790] [--node-kind <persistent|private|ephemeral>] [--owner-device-id <id>] [--legacy-web-ui] [--hub-url <url>] [--hub-token <token>] [--trusted-host <host>]
   metis hub    [--host 127.0.0.1] [--port 4780] [--public-url <url>] [--node-secret <token>] [--disable-auth]
+  metis work   <command> [options] [--home <dir>] [--json]
   metis pair   --device-id <id> [--label <name>] [--pubkey <path-to-pem|->]
   metis revoke --device-id <id>
   metis devices
@@ -56,12 +59,98 @@ Usage:
 
 Notes:
   - \`metis start\` is accepted as an alias for \`metis server\`.
+  - \`metis work --help\` lists Work OS commands (stored under \`<METIS_HOME>/work/\`).
   - \`metis pair --pubkey -\` reads the PEM public key from stdin instead of a file.
   - \`metis server\` runs in API-only headless mode by default (pass \`--legacy-web-ui\` to opt in to legacy DSH Web UI).
   - All persistent state is strictly isolated under METIS_HOME (default ~/.metis).
   - \`metis server\` writes a presence file at \`<METIS_HOME>/host/server.json\` after listen (ADR 0010);
     \`--node-kind\` defaults to \`persistent\`, and \`--owner-device-id\` is only recorded for private/ephemeral nodes.
 `
+}
+
+export interface ExtractedWorkHomeOption {
+  readonly home?: string
+  readonly forwardArgs: readonly string[]
+  readonly error?: string
+}
+
+const WORK_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '--summary',
+  '--spec',
+  '--project',
+  '--status',
+  '--cadence',
+  '--autonomy',
+  '--parent',
+  '--ttl',
+  '--priority',
+  '--title',
+  '--reason',
+  '--actor',
+  '--limit',
+  '--edge',
+  '--work',
+  '--override-reason',
+  '--allow-guard',
+  '--acceptance',
+  '--kind',
+  '--body',
+  '--rating',
+  '--blocks',
+  '--workspace',
+  '--from',
+  '--to',
+  '--run',
+  '--target',
+])
+
+export function extractWorkHomeOption(args: readonly string[]): ExtractedWorkHomeOption {
+  const forwardArgs: string[] = []
+  let home: string | undefined
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!
+    if (token === '--') {
+      forwardArgs.push(...args.slice(i))
+      break
+    }
+    if (WORK_VALUE_FLAGS.has(token)) {
+      forwardArgs.push(token)
+      if (i + 1 < args.length) {
+        forwardArgs.push(args[i + 1]!)
+        i += 1
+      }
+      continue
+    }
+    if (token === '--home') {
+      const value = args[i + 1]?.trim() ?? ''
+      if (value.length === 0 || value.startsWith('-')) {
+        const detail = value.length > 0 ? ` (got "${value}")` : ''
+        return {
+          forwardArgs,
+          error: `error: Missing directory path for --home${detail}`,
+        }
+      }
+      home = value
+      i += 1
+      continue
+    }
+    if (token.startsWith('--home=')) {
+      const value = token.slice('--home='.length).trim()
+      if (value.length === 0 || value.startsWith('-')) {
+        const detail = value.length > 0 ? ` (invalid path "${value}")` : ''
+        return {
+          forwardArgs,
+          error: `error: Missing directory path for --home${detail}`,
+        }
+      }
+      home = value
+      continue
+    }
+    forwardArgs.push(token)
+  }
+
+  return { home, forwardArgs }
 }
 
 export async function runMetisCli(
@@ -221,6 +310,26 @@ export async function runMetisCli(
         authorizedDevicesFile: devicesFile,
       })
       return 0
+    }
+
+    case 'work': {
+      const extracted = extractWorkHomeOption(argv.slice(1))
+      if (extracted.error) {
+        io.error(extracted.error)
+        return 1
+      }
+      const cwd = io.cwd ?? process.cwd()
+      const metisHome = extracted.home
+        ? resolve(cwd, extracted.home)
+        : resolveMetisHome(io.env)
+      const dataDir = join(metisHome, 'work')
+      const result = await runWorkCli(extracted.forwardArgs, {
+        dataDir,
+        cwd,
+        stdout: (text) => io.log(text),
+        stderr: (text) => io.error(text),
+      })
+      return result.exitCode
     }
 
     case 'help':

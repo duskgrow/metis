@@ -11,6 +11,7 @@ import { parseAddedLinesFromDiff, scanLinesForSecrets } from './pr-guard.mjs'
 import { extractListedSkills, extractRelativeMarkdownLinks, parseSkillFrontmatter } from './check-docs.mjs'
 import { formatSummary, runSteps } from './run-steps.mjs'
 import {
+  HEADLESS_WORKSPACE_PACKAGES,
   mergeRuntimeDependencies,
   readBuiltServerVersion,
   readDshBaselineVersion,
@@ -166,6 +167,16 @@ describe('engineering scripts', () => {
     assert.ok(actual.ws)
     assert.ok(actual['it-ws'])
     assert.ok(Object.values(actual).every((range) => !String(range).startsWith('workspace:') && range !== 'catalog:'))
+    assert.ok(
+      HEADLESS_WORKSPACE_PACKAGES.some(
+        (pkg) =>
+          pkg.name === '@metis/work-core' &&
+          pkg.relDir === 'packages/work-core' &&
+          pkg.assets.includes('package.json') &&
+          pkg.assets.includes('dist'),
+      ),
+      'HEADLESS_WORKSPACE_PACKAGES must bundle @metis/work-core',
+    )
   })
 
   it('reads the built server version from the generated version module (manifest SSOT)', () => {

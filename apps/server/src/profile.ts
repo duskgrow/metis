@@ -20,6 +20,12 @@ export interface EnsureMetisServerProfileOptions {
 
 const DEFAULT_PATCH = '# User overrides for this Metis server profile (survives Metis/DSH upgrades).\n[]\n'
 export const API_ONLY_PATCH_FILENAME = 'metis.api-only.patch.yml'
+export const EXTRA_PROFILE_PACKAGES = [
+  '@metis/protocol',
+  '@metis/dsh-adapter',
+  '@metis/acp-runtime',
+  '@metis/work-core',
+] as const
 
 /** Build YAML patch entries disabling all browser DSH Web UI rows for API-only headless mode. */
 export function buildApiOnlyPatchContent(): string {
@@ -175,7 +181,7 @@ export function ensureMetisServerProfile(
     ensureScopedSymlink(nodeModulesDir, pkgName, targetDir)
   }
   const req = createRequire(import.meta.url)
-  for (const extra of ['@metis/protocol', '@metis/dsh-adapter', '@metis/acp-runtime']) {
+  for (const extra of EXTRA_PROFILE_PACKAGES) {
     try {
       const target = dirname(req.resolve(`${extra}/package.json`))
       ensureScopedSymlink(nodeModulesDir, extra, target)
@@ -196,9 +202,7 @@ export function unlinkMetisProfileLinks(profileDir: string): void {
   const knownPackages = new Set<string>([
     ...METIS_PROFILE_BUNDLES.server,
     ...METIS_PROFILE_BUNDLES.headless,
-    '@metis/protocol',
-    '@metis/dsh-adapter',
-    '@metis/acp-runtime',
+    ...EXTRA_PROFILE_PACKAGES,
   ])
   for (const name of knownPackages) {
     if (!name.startsWith('@metis/')) continue

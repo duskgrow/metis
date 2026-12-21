@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
-  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { safeRemoveTree } from "../../../scripts/safe-rm.mjs";
 import {
   DSH_WEB_UI_DISABLED_ROW_IDS,
   METIS_PROFILE_BUNDLES,
@@ -82,7 +83,7 @@ test("metis CLI supports pair --pubkey, devices, and revoke under isolated METIS
     assert.equal(dryRunCode, 0);
     assert.ok(logs.some((line) => line.includes("@metis/agent-server")));
   } finally {
-    rmSync(tempDir, { recursive: true, force: true });
+    safeRemoveTree(tempDir);
   }
 });
 
@@ -123,7 +124,7 @@ test("metis CLI pair --pubkey - reads a PEM public key from stdin", async () => 
     };
     assert.equal(listed.devices[0]?.deviceId, "stdin-desktop");
   } finally {
-    rmSync(tempDir, { recursive: true, force: true });
+    safeRemoveTree(tempDir);
   }
 });
 
@@ -153,17 +154,29 @@ test("ensureMetisServerProfile refreshes stale and dangling symlinks without clo
     const expectedServer = realpathSync(
       resolve(import.meta.dirname, "../../../packages/agent-server"),
     );
+    const expectedWorkCore = realpathSync(
+      resolve(import.meta.dirname, "../../../packages/work-core"),
+    );
 
     assert.equal(realpathSync(join(metisScopeDir, "agent-base")), expectedBase);
     assert.equal(
       realpathSync(join(metisScopeDir, "agent-server")),
       expectedServer,
     );
+    assert.equal(
+      realpathSync(join(metisScopeDir, "work-core")),
+      expectedWorkCore,
+    );
     assert.equal(lstatSync(realDir).isSymbolicLink(), false);
     assert.equal(lstatSync(realDir).isDirectory(), true);
+
+    unlinkMetisProfileLinks(profileDir);
+    assert.equal(existsSync(join(metisScopeDir, "work-core")), false);
+    assert.equal(existsSync(join(metisScopeDir, "agent-server")), false);
+    assert.equal(existsSync(join(realDir, "keep.txt")), true);
   } finally {
     unlinkMetisProfileLinks(profileDir);
-    rmSync(tempDir, { recursive: true, force: true });
+    safeRemoveTree(tempDir);
   }
 });
 
@@ -285,7 +298,7 @@ test("API-only headless mode keeps HTTP/WS bundles, disables browser UI rows via
     );
   } finally {
     unlinkMetisProfileLinks(profileDir);
-    rmSync(tempDir, { recursive: true, force: true });
+    safeRemoveTree(tempDir);
   }
 });
 

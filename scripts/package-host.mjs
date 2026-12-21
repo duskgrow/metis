@@ -20,6 +20,7 @@ export const HEADLESS_WORKSPACE_PACKAGES = [
   { name: '@metis/protocol', relDir: 'packages/protocol', assets: ['package.json', 'dist'] },
   { name: '@metis/acp-runtime', relDir: 'packages/acp-runtime', assets: ['package.json', 'dist'] },
   { name: '@metis/dsh-adapter', relDir: 'packages/dsh-adapter', assets: ['package.json', 'dist'] },
+  { name: '@metis/work-core', relDir: 'packages/work-core', assets: ['package.json', 'dist'] },
   {
     name: '@metis/agent-base',
     relDir: 'packages/agent-base',
