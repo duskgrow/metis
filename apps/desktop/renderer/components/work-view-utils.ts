@@ -1,0 +1,317 @@
+import type {
+  TurnDeliverable,
+  WorkActionType,
+  WorkArtifactKind,
+  WorkCadence,
+  WorkDigestResponse,
+  WorkGlassBoxCardDto,
+  WorkHostSnapshotState,
+  WorkRecordDto,
+  WorkRiskLevel,
+  WorkStatus,
+} from "../bridge/types";
+
+export type WorkLensFilter =
+  | "all"
+  | "attention"
+  | "ready"
+  | "once"
+  | "decaying"
+  | "recurring"
+  | "composted";
+
+export interface WorkLensTabDef {
+  readonly id: WorkLensFilter;
+  readonly label: string;
+}
+
+export const WORK_LENS_TABS: readonly WorkLensTabDef[] = [
+  { id: "all", label: "全部" },
+  { id: "attention", label: "待审/冲突" },
+  { id: "ready", label: "就绪前沿" },
+  { id: "once", label: "工程/项目" },
+  { id: "decaying", label: "学习" },
+  { id: "recurring", label: "生活/节律" },
+  { id: "composted", label: "堆肥/归档" },
+];
+
+export const WORK_STATUS_LABEL: Readonly<Record<WorkStatus, string>> = {
+  shaping: "塑形中",
+  ready: "就绪",
+  active: "进行中",
+  blocked: "阻塞/冲突",
+  review: "待审阅",
+  done: "已完成",
+  superseded: "已替代",
+  composted: "已堆肥",
+};
+
+export const WORK_CADENCE_LABEL: Readonly<Record<WorkCadence, string>> = {
+  once: "一次交付",
+  decaying: "学习衰减",
+  recurring: "周期节律",
+};
+
+export const WORK_RISK_LABEL: Readonly<Record<WorkRiskLevel, string>> = {
+  low: "低风险",
+  medium: "中风险",
+  high: "高风险",
+  critical: "极高风险",
+};
+
+export const WORK_ARTIFACT_KIND_LABEL: Readonly<Record<WorkArtifactKind, string>> = {
+  diff: "变更",
+  decision: "决策",
+  lesson: "教训",
+  spec: "规格",
+  proof: "证明",
+  digest: "摘要",
+  note: "笔记",
+};
+
+export interface WorkGlanceCounters {
+  readonly review: number;
+  readonly ready: number;
+  readonly activeOrShaping: number;
+  readonly conflictOrStale: number;
+  readonly backpressured: boolean;
+  readonly pendingReviews: number;
+  readonly maxPendingReviews: number;
+}
+
+export function computeDigestCounters(
+  digest: WorkDigestResponse | undefined,
+  works: readonly WorkRecordDto[],
+  cardsByWorkId: Readonly<Record<string, WorkGlassBoxCardDto>>,
+): WorkGlanceCounters {
+  if (digest) {
+    const conflictIds = new Set(digest.conflictCards.map((c) => c.workId));
+    for (const staleId of digest.staleWorkIds) conflictIds.add(staleId);
+    return {
+      review: digest.counts.review,
+      ready: digest.counts.ready,
+      activeOrShaping: digest.counts.active + digest.counts.shaping,
+      conflictOrStale: Math.max(conflictIds.size, digest.counts.blocked),
+      backpressured: digest.backpressure.backpressured,
+      pendingReviews: digest.backpressure.pendingReviews,
+      maxPendingReviews: digest.backpressure.maxPendingReviews,
+    };
+  }
+  let review = 0;
+  let ready = 0;
+  let activeOrShaping = 0;
+  let conflictOrStale = 0;
+  for (const w of works) {
+    if (w.status === "review") review += 1;
+    else if (w.status === "ready") ready += 1;
+    else if (w.status === "active" || w.status === "shaping") activeOrShaping += 1;
+    const isConflict = cardsByWorkId[w.id]?.kind === "conflict";
+    if (w.status === "blocked" || w.traits.stale === true || isConflict) {
+      conflictOrStale += 1;
+    }
+  }
+  return {
+    review,
+    ready,
+    activeOrShaping,
+    conflictOrStale,
+    backpressured: review >= 6,
+    pendingReviews: review,
+    maxPendingReviews: 6,
+  };
+}
+
+export function isWorkTerminal(status: WorkStatus): boolean {
+  return status === "done" || status === "superseded" || status === "composted";
+}
+
+function workAttentionRank(
+  work: WorkRecordDto,
+  card: WorkGlassBoxCardDto | undefined,
+): number {
+  if (card?.kind === "conflict" || card?.attentionLevel === "L3") return 0;
+  if (work.status === "review" || card?.kind === "review") return 1;
+  if (work.status === "blocked") return 2;
+  if (work.status === "active") return 3;
+  if (work.status === "ready") return 4;
+  if (work.status === "shaping") return 5;
+  if (work.status === "done") return 6;
+  if (work.status === "composted") return 7;
+  return 8;
+}
+
+export function filterWorksByLens(
+  works: readonly WorkRecordDto[],
+  cardsByWorkId: Readonly<Record<string, WorkGlassBoxCardDto>>,
+  lens: WorkLensFilter,
+  query = "",
+): WorkRecordDto[] {
+  const needle = query.trim().toLowerCase();
+  const filtered = works.filter((w) => {
+    const card = cardsByWorkId[w.id];
+    const isConflict = card?.kind === "conflict";
+    const isStale = w.traits.stale === true;
+
+    let matchLens = true;
+    switch (lens) {
+      case "all":
+        matchLens = !isWorkTerminal(w.status);
+        break;
+      case "attention":
+        matchLens =
+          w.status === "review" ||
+          w.status === "blocked" ||
+          isConflict ||
+          isStale;
+        break;
+      case "ready":
+        matchLens = w.status === "ready";
+        break;
+      case "once":
+        matchLens = w.cadence === "once" && !isWorkTerminal(w.status);
+        break;
+      case "decaying":
+        matchLens = w.cadence === "decaying" && w.status !== "composted" && w.status !== "superseded";
+        break;
+      case "recurring":
+        matchLens = w.cadence === "recurring" && w.status !== "composted" && w.status !== "superseded";
+        break;
+      case "composted":
+        matchLens = isWorkTerminal(w.status);
+        break;
+    }
+
+    if (!matchLens) return false;
+    if (!needle) return true;
+
+    const hay = [
+      w.id,
+      w.title,
+      w.summary,
+      w.livingSpec,
+      w.projectKey ?? "",
+      card?.l1.deltaLine ?? "",
+      card?.l2.rationale ?? "",
+    ]
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(needle);
+  });
+
+  return filtered.sort((a, b) => {
+    const rankDiff =
+      workAttentionRank(a, cardsByWorkId[a.id]) -
+      workAttentionRank(b, cardsByWorkId[b.id]);
+    if (rankDiff !== 0) return rankDiff;
+    if (lens === "ready") {
+      const scoreDiff = b.priorityScore - a.priorityScore;
+      if (scoreDiff !== 0) return scoreDiff;
+    }
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+}
+
+export function computeWorkAttentionBadge(
+  workByNode: Readonly<Record<string, WorkHostSnapshotState>> | undefined,
+): number {
+  if (!workByNode) return 0;
+  let total = 0;
+  for (const hostState of Object.values(workByNode)) {
+    if (hostState.status !== "ready" || !hostState.digest) continue;
+    total +=
+      hostState.digest.conflictCards.length +
+      hostState.digest.pendingReviewCards.length;
+  }
+  return total;
+}
+
+export function formatRelativeIso(iso: string | undefined, nowMs = Date.now()): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return "刚刚";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} 小时前`;
+  const diffDay = Math.floor(diffHour / 24);
+  if (diffDay < 14) return `${diffDay} 天前`;
+  return iso.slice(5, 10);
+}
+
+export function formatFsrsSummary(
+  cadenceState: Readonly<Record<string, unknown>>,
+): string {
+  const parts: string[] = [];
+  if (typeof cadenceState.stabilityDays === "number") {
+    parts.push(`稳定度 ${cadenceState.stabilityDays.toFixed(1)} 天`);
+  }
+  if (typeof cadenceState.reps === "number") {
+    parts.push(`已复习 ${cadenceState.reps} 次`);
+  }
+  if (typeof cadenceState.lapses === "number" && cadenceState.lapses > 0) {
+    parts.push(`遗忘 ${cadenceState.lapses} 次`);
+  }
+  return parts.join(" · ");
+}
+
+export function buildFrictionChecklist(
+  action: WorkActionType,
+  card: WorkGlassBoxCardDto | undefined,
+  explicitChecklist?: readonly string[],
+): readonly string[] {
+  if (explicitChecklist && explicitChecklist.length > 0) {
+    return explicitChecklist;
+  }
+  const cardChecklist = card?.l1.actions.find(
+    (a) =>
+      (action === "approve" && a.id === "approve") ||
+      (action === "compost" && a.id === "compost") ||
+      (action === "supersede" && a.id === "supersede") ||
+      (action === "resolve_conflict" && a.primary === true),
+  )?.requiresChecklist;
+  if (cardChecklist && cardChecklist.length > 0) {
+    return cardChecklist;
+  }
+  if (action === "compost") {
+    return [
+      "已确认该工作不再推进，将其归入堆肥并保留核心教训供后续继承",
+      "已知晓关联中的运行将被终止（不可自动撤销）",
+    ];
+  }
+  if (action === "supersede") {
+    return [
+      "已确认选定的替代 Work 覆盖本项的核心目标或已明确变更边界",
+      "已知晓本项将标记为已替代，下游引用会收到陈旧提醒",
+    ];
+  }
+  if (action === "resolve_conflict") {
+    return [
+      "已对比冲突双方的 L2 决策依据与权衡影响",
+      "确认按所选决议解除冻结并同步更新账本状态",
+    ];
+  }
+  return ["已复核该高危/不可逆操作的影响范围与验证依据"];
+}
+
+export function buildDeliverablesFromSemanticDiff(
+  chunks: WorkGlassBoxCardDto["l2"]["semanticDiffChunks"],
+): TurnDeliverable[] {
+  const seen = new Set<string>();
+  const out: TurnDeliverable[] = [];
+  for (const chunk of chunks) {
+    for (const file of chunk.files ?? []) {
+      const trimmed = file.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push({
+        path: trimmed,
+        status: "modified",
+        added: 0,
+        removed: 0,
+      });
+    }
+  }
+  return out;
+}

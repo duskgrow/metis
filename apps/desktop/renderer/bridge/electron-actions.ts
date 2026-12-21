@@ -2638,6 +2638,14 @@ export function createElectronExtraActions(
         recordError(undefined, "重连节点失败", { scope: "host", hostId });
         return;
       }
+      if (state.workByNode?.[hostId]?.status === "offline") {
+        state.workByNode[hostId] = {
+          ...state.workByNode[hostId],
+          status: "idle",
+          error: null,
+        };
+        emit();
+      }
       await hydrateAndSync(hostId);
       const active = state.activeSessionId
         ? state.sessions.find((s) => s.id === state.activeSessionId)

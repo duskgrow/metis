@@ -56,7 +56,16 @@ import {
   type QuotaPool,
   type QuotaSnapshotStatus,
   type SlashCommandDescriptor,
+  type WorkStatus,
 } from "@metis/protocol";
+import type {
+  IpcResult,
+  WorkDigestIpcResponse,
+  WorkEventsIpcResponse,
+  WorkGraphIpcResponse,
+  WorkListIpcResponse,
+  WorkRecallIpcResponse,
+} from "./ipc-contract.js";
 import {
   ALLOWED_RASTER_IMAGE_MEDIA_TYPES,
   MAX_PROMPT_ATTACHMENTS,
@@ -2713,5 +2722,94 @@ export function convertLegacyAcpSessionEventsResponse(
     ...(strTrim(raw, "metaVersion")
       ? { metaVersion: strTrim(raw, "metaVersion") }
       : {}),
+  };
+}
+
+export const EMPTY_WORK_STATUS_COUNTS: Readonly<Record<WorkStatus, number>> = {
+  shaping: 0,
+  ready: 0,
+  active: 0,
+  blocked: 0,
+  review: 0,
+  done: 0,
+  superseded: 0,
+  composted: 0,
+};
+
+export function buildUnsupportedWorkDigest(): WorkDigestIpcResponse {
+  return {
+    supported: false,
+    reason: "NODE_WORK_UNSUPPORTED",
+    generatedAt: new Date().toISOString(),
+    attentionLevel: "L2",
+    backpressure: {
+      backpressured: false,
+      pendingReviews: 0,
+      maxPendingReviews: 0,
+      recommendedAction: "dispatch_execute",
+    },
+    counts: { ...EMPTY_WORK_STATUS_COUNTS },
+    topReady: [],
+    pendingReviewCards: [],
+    conflictCards: [],
+    staleWorkIds: [],
+    activeRuns: [],
+    pool: {
+      maxWorkers: 0,
+      humanPrioritySlots: 0,
+      activeBackground: 0,
+      activeHuman: 0,
+      availableBackground: 0,
+      availableHuman: 0,
+    },
+    schemaVersion: 0,
+  };
+}
+
+export function buildUnsupportedWorkList(): WorkListIpcResponse {
+  return {
+    supported: false,
+    reason: "NODE_WORK_UNSUPPORTED",
+    works: [],
+    cardsByWorkId: {},
+    total: 0,
+  };
+}
+
+export function buildUnsupportedWorkGraph(): WorkGraphIpcResponse {
+  return {
+    supported: false,
+    reason: "NODE_WORK_UNSUPPORTED",
+    works: [],
+    edges: [],
+    readyFrontier: [],
+    mermaid: "",
+    counts: { ...EMPTY_WORK_STATUS_COUNTS },
+  };
+}
+
+export function buildUnsupportedWorkEvents(): WorkEventsIpcResponse {
+  return {
+    supported: false,
+    reason: "NODE_WORK_UNSUPPORTED",
+    events: [],
+  };
+}
+
+export function buildUnsupportedWorkRecall(query: string): WorkRecallIpcResponse {
+  return {
+    supported: false,
+    reason: "NODE_WORK_UNSUPPORTED",
+    query,
+    onlyFresh: true,
+    hits: [],
+  };
+}
+
+export function buildUnsupportedWorkWriteError(): IpcResult<never> {
+  return {
+    ok: false,
+    code: "WORK_UNSUPPORTED",
+    error: "当前节点版本暂不支持 Metis Work OS，请升级节点服务端",
   };
 }

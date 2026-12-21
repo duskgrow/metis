@@ -25,6 +25,40 @@ import type {
   SlashCommandListResponse,
 } from "@metis/protocol/runtime";
 import type {
+  WorkActionRequest,
+  WorkActionResponse,
+  WorkArtifactReadQuery,
+  WorkArtifactReadResponse,
+  WorkAskPromoteRequest,
+  WorkAskPromoteResponse,
+  WorkAskRequest,
+  WorkAskResponse,
+  WorkAskStatusQuery,
+  WorkAskStatusResponse,
+  WorkCreateRequest,
+  WorkCreateResponse,
+  WorkDetailResponse,
+  WorkDigestQuery,
+  WorkDigestResponse,
+  WorkEdgeMutateRequest,
+  WorkEdgeMutateResponse,
+  WorkEventsQuery,
+  WorkEventsResponse,
+  WorkGraphQuery,
+  WorkGraphResponse,
+  WorkHygieneRequest,
+  WorkHygieneResponse,
+  WorkItemQuery,
+  WorkListQuery,
+  WorkListResponse,
+  WorkMountRequest,
+  WorkMountResponse,
+  WorkRecallQuery,
+  WorkRecallResponse,
+  WorkUpdateRequest,
+  WorkUpdateResponse,
+} from "@metis/protocol/work";
+import type {
   ApprovalDecision,
   HostStatus,
   ReadingDensity,
@@ -39,6 +73,7 @@ export interface ElectronIpcResult<T = unknown> {
   readonly data?: T;
   readonly error?: string;
   readonly code?: string;
+  readonly details?: Readonly<Record<string, unknown>>;
 }
 
 export interface ElectronStreamEvent {
@@ -721,6 +756,56 @@ export interface ElectronDesktopApi {
     remove(req: { nodeId: string }): RpcRes<ElectronHostMutationResult>;
   };
   readonly cache?: ElectronSessionCacheApi;
+  readonly work?: {
+    digest(
+      req: { readonly nodeId: string } & WorkDigestQuery,
+    ): RpcRes<WorkDigestResponse & { readonly supported?: boolean; readonly reason?: string }>;
+    list(
+      req: { readonly nodeId: string } & WorkListQuery,
+    ): RpcRes<WorkListResponse & { readonly supported?: boolean; readonly reason?: string }>;
+    get(
+      req: { readonly nodeId: string } & WorkItemQuery,
+    ): RpcRes<WorkDetailResponse>;
+    create(
+      req: { readonly nodeId: string } & WorkCreateRequest,
+    ): RpcRes<WorkCreateResponse>;
+    update(
+      req: { readonly nodeId: string } & WorkUpdateRequest,
+    ): RpcRes<WorkUpdateResponse>;
+    action(
+      req: { readonly nodeId: string } & WorkActionRequest,
+    ): RpcRes<WorkActionResponse>;
+    graph(
+      req: { readonly nodeId: string } & WorkGraphQuery,
+    ): RpcRes<WorkGraphResponse & { readonly supported?: boolean; readonly reason?: string }>;
+    edge(
+      req: { readonly nodeId: string } & WorkEdgeMutateRequest,
+    ): RpcRes<WorkEdgeMutateResponse>;
+    artifactRead(
+      req: { readonly nodeId: string } & WorkArtifactReadQuery,
+    ): RpcRes<WorkArtifactReadResponse>;
+    events(
+      req: { readonly nodeId: string } & WorkEventsQuery,
+    ): RpcRes<WorkEventsResponse & { readonly supported?: boolean; readonly reason?: string }>;
+    ask(
+      req: { readonly nodeId: string } & WorkAskRequest,
+    ): RpcRes<WorkAskResponse>;
+    askStatus(
+      req: { readonly nodeId: string } & WorkAskStatusQuery,
+    ): RpcRes<WorkAskStatusResponse>;
+    askPromote(
+      req: { readonly nodeId: string } & WorkAskPromoteRequest,
+    ): RpcRes<WorkAskPromoteResponse>;
+    hygiene(
+      req: { readonly nodeId: string } & WorkHygieneRequest,
+    ): RpcRes<WorkHygieneResponse>;
+    mount(
+      req: { readonly nodeId: string } & WorkMountRequest,
+    ): RpcRes<WorkMountResponse>;
+    recall(
+      req: { readonly nodeId: string } & WorkRecallQuery,
+    ): RpcRes<WorkRecallResponse & { readonly supported?: boolean; readonly reason?: string }>;
+  };
   readonly stream?: {
     onBatch(listener: (batch: ElectronStreamBatch) => void): () => void;
   };

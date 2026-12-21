@@ -202,6 +202,108 @@ async function verifyInteractiveSmoke(page, baseUrl) {
   return { pageErrors, consoleErrors, assertions }
 }
 
+async function verifyWorkViewSmoke(page, baseUrl) {
+  const pageErrors = [], consoleErrors = [], assertions = [], captured = []
+  const onErr = (err) => pageErrors.push(err.message), onCon = (msg) => { if (msg.type() === 'error') consoleErrors.push(msg.text()) }
+  page.on('pageerror', onErr); page.on('console', onCon)
+  try {
+    // 1. WorkView renders across dark/light + 1440x900/960x720 with zero overflow
+    for (const [theme, vp] of [
+      ['dark', { name: '1440x900', width: 1440, height: 900 }],
+      ['light', { name: '1440x900', width: 1440, height: 900 }],
+      ['dark', { name: '960x720', width: 960, height: 720 }],
+    ]) {
+      await page.setViewportSize({ width: vp.width, height: vp.height })
+      await page.goto(`${baseUrl}/?fixture=normal&theme=${theme}`, { waitUntil: 'networkidle' })
+      await page.locator('[data-testid="sidebar-tab-work"]').click()
+      await page.locator('[data-testid="work-digest-bar"]').waitFor({ state: 'visible', timeout: 10000 })
+      await page.locator('[data-testid="work-glass-card"]').first().waitFor({ state: 'visible', timeout: 10000 })
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
+      if (overflow) assertions.push(`work-view horizontal overflow at ${theme}/${vp.name}`)
+      const file = join(SNAPSHOT_DIR, `work-${theme}-${vp.name}.png`)
+      await page.screenshot({ path: file }); captured.push(file)
+    }
+
+    // Reset to dark 1440x900 for interactive Glass-Box walkthrough
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(`${baseUrl}/?fixture=normal&theme=dark`, { waitUntil: 'networkidle' })
+    await page.locator('[data-testid="sidebar-tab-work"]').click()
+    await page.locator('[data-testid="work-digest-bar"]').waitFor({ state: 'visible', timeout: 10000 })
+
+    // 2. L2 0ms inline expansion
+    await page.locator('[data-testid="work-card-toggle-wrk_review_ipc"]').click()
+    const l2 = page.locator('[data-testid="work-card-l2"]').first()
+    await l2.waitFor({ state: 'visible', timeout: 5000 })
+    const l2Text = (await l2.textContent()) ?? ''
+    if (!l2Text.includes('已评估并拒绝的备选方案') || !l2Text.includes('显式盲区')) {
+      assertions.push(`L2 missing expected glass-box sections: ${l2Text.slice(0, 120)}`)
+    }
+
+    // 3. L3 raw truth drawer + Event Log tab + Esc close
+    await page.locator('[data-testid="work-card-l3-wrk_review_ipc"]').click()
+    const l3Drawer = page.locator('[data-testid="work-l3-drawer"]')
+    await l3Drawer.waitFor({ state: 'visible', timeout: 5000 })
+    await l3Drawer.locator('[data-testid="work-l3-tab-events"]').click()
+    await l3Drawer.locator('[data-testid="work-l3-events-list"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.keyboard.press('Escape')
+    await l3Drawer.waitFor({ state: 'hidden', timeout: 5000 })
+
+    // 4. Intentional Friction gate on L3 conflict card
+    await page.locator('[data-testid="work-card-primary-wrk_conflict_auth"]').click()
+    const friction = page.locator('[data-testid="work-friction-confirm"]')
+    await friction.waitFor({ state: 'visible', timeout: 5000 })
+    const submitBtn = friction.locator('[data-testid="work-friction-submit"]')
+    if (!(await submitBtn.isDisabled())) {
+      assertions.push('intentional friction submit button should start disabled')
+    }
+    const boxes = friction.locator('input[type="checkbox"]')
+    const boxCount = await boxes.count()
+    for (let i = 0; i < boxCount; i += 1) {
+      await boxes.nth(i).check()
+    }
+    if (await submitBtn.isDisabled()) {
+      assertions.push('intentional friction submit button stayed disabled after checking all items')
+    }
+    await page.keyboard.press('Escape')
+    await friction.waitFor({ state: 'hidden', timeout: 5000 })
+
+    // 5. Zero-workspace quick capture
+    const quickInput = page.locator('[data-testid="work-quick-capture-input"]')
+    await quickInput.fill('随口记一个无工作区的新想法')
+    await quickInput.press('Enter')
+    await page.locator('[data-testid="work-glass-card"]', { hasText: '随口记一个无工作区的新想法' }).waitFor({ state: 'visible', timeout: 5000 })
+
+    // 6. Cross-project Mermaid DAG tab
+    await page.locator('[data-testid="work-tab-graph"]').click()
+    await page.locator('[data-testid="work-graph-view"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="work-graph-view"] svg').first().waitFor({ state: 'visible', timeout: 10000 })
+    await page.locator('[data-testid="work-tab-cards"]').click()
+
+    // 7. In-Situ Read-Only Q&A drawer + Esc close
+    await page.locator('[data-testid="work-card-ask-wrk_review_ipc"]').click()
+    const qaDrawer = page.locator('[data-testid="work-qa-drawer"]')
+    await qaDrawer.waitFor({ state: 'visible', timeout: 5000 })
+    await qaDrawer.locator('[data-testid="work-qa-readonly-badge"]').waitFor({ state: 'visible', timeout: 5000 })
+    await qaDrawer.locator('[data-testid="work-qa-input"]').fill('为什么选择 404 无 code 降级？')
+    await qaDrawer.locator('[data-testid="work-qa-submit"]').click()
+    await qaDrawer.locator('[data-testid="work-qa-answer"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.keyboard.press('Escape')
+    await qaDrawer.waitFor({ state: 'hidden', timeout: 5000 })
+
+    // 8. Legacy remote node 404 degradation (nix-home)
+    await page.locator('[data-testid="work-host-selector"]').selectOption('nix-home')
+    await page.locator('[data-testid="work-unsupported-state"]').waitFor({ state: 'visible', timeout: 5000 })
+    const cardCountUnsupported = await page.locator('[data-testid="work-glass-card"]').count()
+    if (cardCountUnsupported !== 0) assertions.push(`unsupported host should render 0 cards, got ${cardCountUnsupported}`)
+
+    // 9. Hydrating transition into WorkView (zero React #310)
+    await page.goto(`${baseUrl}/?fixture=hydrating&theme=dark`, { waitUntil: 'networkidle' })
+    await page.locator('[data-testid="sidebar-tab-work"]').click()
+    await page.locator('[data-testid="work-glass-card"]').first().waitFor({ state: 'visible', timeout: 10000 })
+  } finally { page.off('pageerror', onErr); page.off('console', onCon) }
+  return { pageErrors, consoleErrors, assertions, captured }
+}
+
 async function main() {
   if (!existsSync(join(DIST_DIR, 'index.html'))) throw new Error(`Missing built renderer at ${DIST_DIR}. Run vite build first.`)
   mkdirSync(SNAPSHOT_DIR, { recursive: true })
@@ -220,6 +322,9 @@ async function main() {
     const { captured, failures } = await verifyMatrix(page, baseUrl)
     const smoke = await verifyInteractiveSmoke(page, baseUrl)
     if (smoke.pageErrors.length || smoke.consoleErrors.length || smoke.assertions.length) failures.push({ case: 'interactive-smoke/normal/dark/1440x900', ...smoke })
+    const workSmoke = await verifyWorkViewSmoke(page, baseUrl)
+    captured.push(...workSmoke.captured)
+    if (workSmoke.pageErrors.length || workSmoke.consoleErrors.length || workSmoke.assertions.length) failures.push({ case: 'work-view-smoke', pageErrors: workSmoke.pageErrors, consoleErrors: workSmoke.consoleErrors, assertions: workSmoke.assertions })
     console.log(`verify:ui captured ${captured.length} snapshots into ${SNAPSHOT_DIR}`)
     if (failures.length > 0) { console.error('verify:ui failures:', JSON.stringify(failures, null, 2)); process.exitCode = 1; return }
     console.log('verify:ui PASS: 0 pageerror, 0 console errors, 0 horizontal overflow, all landmarks & interactive smoke passed.')

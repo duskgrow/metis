@@ -69,7 +69,9 @@ html[data-select-drag-scope="files"]
 html[data-select-drag-scope="diff"]
   [data-select-scope]:not([data-select-scope="diff"]),
 html[data-select-drag-scope="artifact"]
-  [data-select-scope]:not([data-select-scope="artifact"]) {
+  [data-select-scope]:not([data-select-scope="artifact"]),
+html[data-select-drag-scope="work-detail"]
+  [data-select-scope]:not([data-select-scope="work-detail"]) {
   user-select: none !important;
   -webkit-user-select: none !important;
 }
@@ -84,6 +86,9 @@ html[data-select-drag-scope="diff"]
   *,
 html[data-select-drag-scope="artifact"]
   [data-select-scope]:not([data-select-scope="artifact"])
+  *,
+html[data-select-drag-scope="work-detail"]
+  [data-select-scope]:not([data-select-scope="work-detail"])
   * {
   user-select: none !important;
   -webkit-user-select: none !important;

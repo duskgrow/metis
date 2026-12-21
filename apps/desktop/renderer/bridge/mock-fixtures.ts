@@ -4,6 +4,7 @@ import {
   buildMockProviders,
 } from "./mock-models";
 import { buildAllNodeSettings } from "./mock-settings";
+import { buildMockWorkByNode } from "./mock-work";
 import {
   FALLBACK_METIS_PLATFORM_COMMANDS,
   slashCommandCacheKeyForSession,
@@ -1007,6 +1008,7 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
   snap.historyStatusBySession = Object.fromEntries(
     snap.sessions.map((s) => [s.id, "ready" as const]),
   );
+  snap.workByNode = buildMockWorkByNode(fixture);
 
   if (fixture === "empty" || fixture === "hydrating") {
     snap.sessions = [];

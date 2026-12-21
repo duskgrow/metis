@@ -756,10 +756,16 @@ function DesktopWorkspace({
     return Array.from(byTurn.values()).sort((a, b) => a.turn - b.turn);
   }, [activeSession, snapshot.messagesBySession]);
 
-  const selectPrimaryTab = useCallback((tab: PrimaryTab) => {
-    setActiveSection(tab);
-    setOpenedArchivedFromView(false);
-  }, []);
+  const selectPrimaryTab = useCallback(
+    (tab: PrimaryTab) => {
+      setActiveSection(tab);
+      setOpenedArchivedFromView(false);
+      if (tab === "work" && activeNodeId && bridge.loadWorkDigest) {
+        void bridge.loadWorkDigest(activeNodeId);
+      }
+    },
+    [activeNodeId, bridge],
+  );
   const toggleArchiveView = useCallback(() => {
     setActiveSection((cur) => (cur === "archive" ? "sessions" : "archive"));
     setOpenedArchivedFromView(false);
@@ -1565,7 +1571,12 @@ function DesktopWorkspace({
         <div className="workbench-stage">
           <div className="workbench-upper">
             {activeSection === "work" ? (
-              <WorkView snapshot={snapshot} />
+              <WorkView
+                snapshot={snapshot}
+                onOpenFile={handleOpenReferencedFile}
+                onOpenSettings={openSettings}
+                onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
+              />
             ) : activeSection === "archive" ? (
               <ArchiveView
                 snapshot={snapshot}

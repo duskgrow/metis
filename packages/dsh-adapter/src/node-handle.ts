@@ -246,7 +246,9 @@ export class ManagedNodeHandle implements MetisNodeHandle {
       defaultAccept,
     )
     if (!response.ok) {
-      const bodySnippet = await response.text().then((t) => t.slice(0, 2048), () => '')
+      const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
+      const maxErrorBodyChars = contentType.includes('application/json') ? 32 * 1024 : 2048
+      const bodySnippet = await response.text().then((t) => t.slice(0, maxErrorBodyChars), () => '')
       const suffix = bodySnippet.length > 0 ? `: ${bodySnippet}` : ''
       const err = new Error(
         `dsh-adapter: ${methodName}(${url.pathname}) failed on node "${this.nodeId}" with HTTP ${String(response.status)}${suffix}`,

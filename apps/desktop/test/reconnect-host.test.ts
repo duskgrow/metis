@@ -177,3 +177,62 @@ test("reconnectHost surfaces reconnect failures instead of silently doing nothin
   assert.equal(errors.length, 1);
   assert.match(JSON.stringify(errors[0]), /Node local-private is offline/);
 });
+
+test("reconnectHost resets offline workByNode entry to idle once the host comes back online (P0-5)", async () => {
+  const state = makeState("offline");
+  state.workByNode = {
+    "local-private": {
+      status: "offline",
+      error: null,
+      updatedAtMs: 1234,
+    },
+  };
+  let emitCount = 0;
+  const api = {
+    nodes: {
+      refresh: async () => ({ ok: true, data: null }),
+      reconnect: async () => ({
+        ok: true,
+        data: {
+          deviceId: "dev-1",
+          publicKeyPem: "pk",
+          hubConnected: false,
+          nodes: [
+            {
+              id: "local-private",
+              name: "Local",
+              kind: "local-private",
+              status: "online",
+            },
+          ],
+        },
+      }),
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const actions = createElectronExtraActions({
+    api,
+    state,
+    emit: () => {
+      emitCount += 1;
+    },
+    recordError: () => {
+      assert.fail("reconnectHost should not record an error on success");
+    },
+    applyCoordinator: () => {
+      state.hosts = state.hosts.map((host) =>
+        host.id === "local-private" ? { ...host, status: "online" } : host,
+      );
+    },
+    hydrateAndSync: async () => {},
+    refreshLiveState: async () => {},
+    followActive: async () => {},
+  });
+
+  await actions.reconnectHost("local-private");
+
+  assert.equal(state.hosts[0]?.status, "online");
+  assert.equal(state.workByNode["local-private"]?.status, "idle");
+  assert.equal(state.workByNode["local-private"]?.error, null);
+  assert.ok(emitCount >= 2);
+});

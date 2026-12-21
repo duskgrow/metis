@@ -695,6 +695,7 @@ export function cloneDesktopSnapshotShallow(
     pendingQuestionsBySession,
     queuedMessagesBySession: { ...state.queuedMessagesBySession },
     workItems: state.workItems.map((w) => ({ ...w })),
+    ...(state.workByNode ? { workByNode: { ...state.workByNode } } : {}),
     directNodes: state.directNodes.map((n) => ({ ...n })),
     settingsByNode: { ...state.settingsByNode },
     terminals: state.terminals.map((t) => ({ ...t })),

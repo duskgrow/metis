@@ -1,0 +1,473 @@
+import {
+  isNotConnected,
+  safeInvoke,
+  type ElectronDesktopApi,
+  type ElectronIpcResult,
+} from "./electron-ipc-types";
+import { formatUserError } from "./error-messages";
+import type {
+  DesktopSnapshot,
+  RendererBridge,
+  WorkCompiledBootContextDto,
+  WorkDigestQuery,
+  WorkGlassBoxCardDto,
+  WorkHostSnapshotState,
+  WorkMemoryHitDto,
+} from "./types";
+
+type WorkBridgeMethods = Pick<
+  RendererBridge,
+  | "loadWorkDigest"
+  | "listWorks"
+  | "getWorkDetail"
+  | "createWork"
+  | "updateWork"
+  | "performWorkAction"
+  | "getWorkGraph"
+  | "mutateWorkEdge"
+  | "readWorkArtifact"
+  | "listWorkEvents"
+  | "askWork"
+  | "pollWorkAsk"
+  | "promoteWorkAsk"
+  | "runWorkHygiene"
+  | "mountWorkWorkspace"
+  | "recallWorks"
+>;
+
+function isUnsupportedError(res: ElectronIpcResult | undefined): boolean {
+  if (!res) return false;
+  if (
+    !res.ok &&
+    (res.code === "WORK_UNSUPPORTED" ||
+      res.code === "UNSUPPORTED" ||
+      res.code === "UNSUPPORTED_METHOD")
+  ) {
+    return true;
+  }
+  const data = res.data as { readonly supported?: boolean } | undefined;
+  return Boolean(res.ok && data && data.supported === false);
+}
+
+function formatWorkFailure(
+  res: ElectronIpcResult | undefined,
+  fallback: string,
+): { readonly error: string; readonly code?: string } {
+  if (!res) return { error: fallback, code: "UNAVAILABLE" };
+  return {
+    error: res.error ? formatUserError(res.error) : fallback,
+    ...(res.code ? { code: res.code } : {}),
+  };
+}
+
+function readStringArray(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.filter((item): item is string => typeof item === "string");
+  return items.length > 0 ? items : undefined;
+}
+
+export function createElectronWorkActions(
+  api: ElectronDesktopApi,
+  state: DesktopSnapshot,
+  emit: () => void,
+  now: () => number = () => Date.now(),
+): WorkBridgeMethods {
+  const digestSeqByNode = new Map<string, number>();
+  const graphSeqByNode = new Map<string, number>();
+
+  const nextDigestSeq = (nodeId: string): number => {
+    const next = (digestSeqByNode.get(nodeId) ?? 0) + 1;
+    digestSeqByNode.set(nodeId, next);
+    return next;
+  };
+  const isLatestDigestSeq = (nodeId: string, seq: number): boolean =>
+    digestSeqByNode.get(nodeId) === seq;
+
+  const nextGraphSeq = (nodeId: string): number => {
+    const next = (graphSeqByNode.get(nodeId) ?? 0) + 1;
+    graphSeqByNode.set(nodeId, next);
+    return next;
+  };
+  const isLatestGraphSeq = (nodeId: string, seq: number): boolean =>
+    graphSeqByNode.get(nodeId) === seq;
+
+  const setNodeWorkState = (
+    nodeId: string,
+    patch: WorkHostSnapshotState,
+  ): WorkHostSnapshotState => {
+    if (!state.workByNode) state.workByNode = {};
+    state.workByNode[nodeId] = patch;
+    emit();
+    return patch;
+  };
+
+  const getNodeWorkState = (nodeId: string): WorkHostSnapshotState | undefined =>
+    state.workByNode?.[nodeId];
+
+  const isHostOffline = (nodeId: string): boolean => {
+    const host = state.hosts.find((h) => h.id === nodeId);
+    return Boolean(host && host.status === "offline");
+  };
+
+  return {
+    async loadWorkDigest(
+      nodeId: string,
+      opts?: WorkDigestQuery,
+    ): Promise<WorkHostSnapshotState> {
+      const seq = nextDigestSeq(nodeId);
+      if (isHostOffline(nodeId)) {
+        return setNodeWorkState(nodeId, {
+          ...(getNodeWorkState(nodeId) ?? {}),
+          status: "offline",
+          error: null,
+          updatedAtMs: now(),
+        });
+      }
+      if (!api.work?.digest || !api.work?.list) {
+        return setNodeWorkState(nodeId, {
+          status: "unsupported",
+          error: null,
+          updatedAtMs: now(),
+        });
+      }
+
+      const initial = getNodeWorkState(nodeId);
+      if (!initial || initial.status === "idle" || initial.status === "offline") {
+        setNodeWorkState(nodeId, {
+          ...(initial ?? {}),
+          status: "loading",
+          error: null,
+        });
+      }
+
+      const [digestRes, listRes] = await Promise.all([
+        safeInvoke(() => api.work!.digest({ nodeId, ...(opts ?? {}) })),
+        safeInvoke(() =>
+          api.work!.list({
+            nodeId,
+            ...(opts?.project ? { project: opts.project } : {}),
+            ...(opts?.projectKey ? { projectKey: opts.projectKey } : {}),
+            includeCards: true,
+            limit: 120,
+          }),
+        ),
+      ]);
+
+      if (!isLatestDigestSeq(nodeId, seq)) {
+        return (
+          getNodeWorkState(nodeId) ?? {
+            status: "idle",
+            error: null,
+          }
+        );
+      }
+
+      const latest = getNodeWorkState(nodeId);
+
+      if (isNotConnected(digestRes) || isNotConnected(listRes)) {
+        return setNodeWorkState(nodeId, {
+          ...(latest ?? {}),
+          status: "offline",
+          error: null,
+          updatedAtMs: now(),
+        });
+      }
+
+      if (isUnsupportedError(digestRes) || isUnsupportedError(listRes)) {
+        return setNodeWorkState(nodeId, {
+          status: "unsupported",
+          error: null,
+          updatedAtMs: now(),
+        });
+      }
+
+      if (!digestRes?.ok || !digestRes.data) {
+        const fail = formatWorkFailure(digestRes, "加载 Work Digest 失败");
+        return setNodeWorkState(nodeId, {
+          ...(latest ?? {}),
+          status: "error",
+          error: fail.error,
+          updatedAtMs: now(),
+        });
+      }
+
+      const works =
+        listRes?.ok && listRes.data ? listRes.data.works : (latest?.works ?? []);
+      const cardsByWorkId: Record<string, WorkGlassBoxCardDto> = {
+        ...(listRes?.ok && listRes.data
+          ? listRes.data.cardsByWorkId
+          : (latest?.cardsByWorkId ?? {})),
+      };
+      for (const card of [
+        ...digestRes.data.conflictCards,
+        ...digestRes.data.pendingReviewCards,
+      ]) {
+        cardsByWorkId[card.workId] = card;
+      }
+
+      return setNodeWorkState(nodeId, {
+        ...(latest ?? {}),
+        status: "ready",
+        digest: digestRes.data,
+        works,
+        cardsByWorkId,
+        error: null,
+        updatedAtMs: now(),
+      });
+    },
+
+    async listWorks(nodeId, filter) {
+      if (!api.work?.list) {
+        return { ok: true, supported: false, works: [], cardsByWorkId: {}, total: 0 };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.list({ nodeId, ...(filter ?? {}) }),
+      );
+      if (isUnsupportedError(res)) {
+        setNodeWorkState(nodeId, {
+          status: "unsupported",
+          error: null,
+          updatedAtMs: now(),
+        });
+        return { ok: true, supported: false, works: [], cardsByWorkId: {}, total: 0 };
+      }
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "获取 Work 列表失败") };
+      }
+      return {
+        ok: true,
+        supported: true,
+        works: res.data.works,
+        cardsByWorkId: res.data.cardsByWorkId,
+        total: res.data.total,
+      };
+    },
+
+    async getWorkDetail(nodeId, workId) {
+      if (!api.work?.get) {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点不支持 Work 详情" };
+      }
+      const res = await safeInvoke(() => api.work!.get({ nodeId, workId }));
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "加载 Work 详情失败") };
+      }
+      return { ok: true, detail: res.data };
+    },
+
+    async createWork(nodeId, req) {
+      if (!api.work?.create) {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点不支持创建 Work" };
+      }
+      const res = await safeInvoke(() => api.work!.create({ nodeId, ...req }));
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "创建 Work 失败") };
+      }
+      return { ok: true, result: res.data };
+    },
+
+    async updateWork(nodeId, req) {
+      if (!api.work?.update) {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点不支持更新 Work" };
+      }
+      const res = await safeInvoke(() => api.work!.update({ nodeId, ...req }));
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "更新 Work 失败") };
+      }
+      return { ok: true, work: res.data.work, card: res.data.card };
+    },
+
+    async performWorkAction(nodeId, req) {
+      if (!api.work?.action) {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点不支持该 Work 操作" };
+      }
+      const res = await safeInvoke(() => api.work!.action({ nodeId, ...req }));
+      if (!res?.ok || !res.data) {
+        const fail = formatWorkFailure(res, "执行 Work 操作失败");
+        const details = res?.details;
+        const requiredChecklist = readStringArray(details?.requiredChecklist);
+        const missingChecklistItems = readStringArray(
+          details?.missingChecklistItems,
+        );
+        const requiresConfirmation =
+          typeof details?.requiresConfirmation === "boolean"
+            ? details.requiresConfirmation
+            : undefined;
+        return {
+          ok: false,
+          ...fail,
+          ...(requiredChecklist ? { requiredChecklist } : {}),
+          ...(missingChecklistItems ? { missingChecklistItems } : {}),
+          ...(requiresConfirmation !== undefined ? { requiresConfirmation } : {}),
+        };
+      }
+      return { ok: true, result: res.data };
+    },
+
+    async getWorkGraph(nodeId, opts) {
+      const seq = nextGraphSeq(nodeId);
+      if (!api.work?.graph) {
+        return { ok: true, supported: false };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.graph({ nodeId, ...(opts ?? {}) }),
+      );
+      if (!isLatestGraphSeq(nodeId, seq)) {
+        const latest = getNodeWorkState(nodeId);
+        return {
+          ok: true,
+          supported: latest?.status !== "unsupported",
+          ...(latest?.graph ? { graph: latest.graph } : {}),
+        };
+      }
+      if (isUnsupportedError(res)) {
+        setNodeWorkState(nodeId, {
+          status: "unsupported",
+          error: null,
+          updatedAtMs: now(),
+        });
+        return { ok: true, supported: false };
+      }
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "加载跨项目图谱失败") };
+      }
+      const latest = getNodeWorkState(nodeId);
+      setNodeWorkState(nodeId, {
+        ...(latest ?? { status: "ready" }),
+        status:
+          latest?.status === "unsupported"
+            ? "ready"
+            : (latest?.status ?? "ready"),
+        graph: res.data,
+        updatedAtMs: now(),
+      });
+      return { ok: true, supported: true, graph: res.data };
+    },
+
+    async mutateWorkEdge(nodeId, req) {
+      if (!api.work?.edge) {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点不支持关系边变更" };
+      }
+      const res = await safeInvoke(() => api.work!.edge({ nodeId, ...req }));
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "更新关系边失败") };
+      }
+      return { ok: true, result: res.data };
+    },
+
+    async readWorkArtifact(nodeId, query) {
+      if (!api.work?.artifactRead) {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点不支持读取产物" };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.artifactRead({ nodeId, ...query }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "读取产物内容失败") };
+      }
+      return { ok: true, data: res.data };
+    },
+
+    async listWorkEvents(nodeId, query) {
+      if (!api.work?.events) {
+        return { ok: true, supported: false, events: [] };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.events({ nodeId, ...(query ?? {}) }),
+      );
+      if (isUnsupportedError(res)) {
+        return { ok: true, supported: false, events: [] };
+      }
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "加载事件日志失败") };
+      }
+      return { ok: true, supported: true, events: res.data.events };
+    },
+
+    async askWork(nodeId, req) {
+      if (!api.work?.ask) {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点不支持就地追问" };
+      }
+      const res = await safeInvoke(() => api.work!.ask({ nodeId, ...req }));
+      if (!res?.ok || !res.data) {
+        const fail = formatWorkFailure(res, "发起只读追问失败");
+        const details = res?.details;
+        const recallHits = Array.isArray(details?.recallHits)
+          ? (details.recallHits as readonly WorkMemoryHitDto[])
+          : undefined;
+        const bootContext =
+          details?.bootContext && typeof details.bootContext === "object"
+            ? (details.bootContext as WorkCompiledBootContextDto)
+            : undefined;
+        return {
+          ok: false,
+          ...fail,
+          ...(recallHits ? { recallHits } : {}),
+          ...(bootContext ? { bootContext } : {}),
+        };
+      }
+      return { ok: true, data: res.data };
+    },
+
+    async pollWorkAsk(nodeId, runId) {
+      if (!api.work?.askStatus) {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点不支持追问轮询" };
+      }
+      const res = await safeInvoke(() => api.work!.askStatus({ nodeId, runId }));
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "获取追问状态失败") };
+      }
+      return { ok: true, data: res.data };
+    },
+
+    async promoteWorkAsk(nodeId, req) {
+      if (!api.work?.askPromote) {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点不支持沉淀追问结果" };
+      }
+      const res = await safeInvoke(() => api.work!.askPromote({ nodeId, ...req }));
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "沉淀追问结果失败") };
+      }
+      return { ok: true, data: res.data };
+    },
+
+    async runWorkHygiene(nodeId, req) {
+      if (!api.work?.hygiene) {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点不支持保鲜巡检" };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.hygiene({ nodeId, ...(req ?? {}) }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "保鲜巡检失败") };
+      }
+      return { ok: true, report: res.data };
+    },
+
+    async mountWorkWorkspace(nodeId, req) {
+      if (!api.work?.mount) {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点不支持目录挂载" };
+      }
+      const res = await safeInvoke(() => api.work!.mount({ nodeId, ...req }));
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "目录挂载操作失败") };
+      }
+      return { ok: true, result: res.data };
+    },
+
+    async recallWorks(nodeId, query) {
+      if (!api.work?.recall) {
+        return { ok: true, supported: false };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.recall({ nodeId, ...query }),
+      );
+      if (isUnsupportedError(res)) {
+        return { ok: true, supported: false };
+      }
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "召回检索失败") };
+      }
+      return { ok: true, supported: true, data: res.data };
+    },
+  };
+}

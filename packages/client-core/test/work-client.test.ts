@@ -1,0 +1,252 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import {
+  METIS_WORK_ROUTES,
+  MetisWorkClientError,
+  WORK_ACTION_TYPES,
+  WORK_CADENCES,
+  WORK_EDGE_KINDS,
+  WORK_STATUSES,
+  buildWorkArtifactPath,
+  buildWorkAskStatusPath,
+  buildWorkDigestPath,
+  buildWorkEventsPath,
+  buildWorkGraphPath,
+  buildWorkItemPath,
+  buildWorkItemsPath,
+  buildWorkRecallPath,
+  createMetisWorkClient,
+  parseWorkActionType,
+  parseWorkCadence,
+  parseWorkEdgeKind,
+  parseWorkStatus,
+  type RuntimeJsonTransport,
+} from '../dist/index.js'
+
+interface RecordedCall {
+  readonly path: string
+  readonly init?: RequestInit
+}
+
+function makeMockTransport(
+  handler: (path: string, init?: RequestInit) => unknown | Promise<unknown>,
+): { transport: RuntimeJsonTransport; calls: RecordedCall[] } {
+  const calls: RecordedCall[] = []
+  const transport: RuntimeJsonTransport = {
+    async fetchJson(path: string, init?: RequestInit): Promise<unknown> {
+      calls.push({ path, init })
+      return await handler(path, init)
+    },
+  }
+  return { transport, calls }
+}
+
+describe('client-core work protocol re-exports & route invariants', () => {
+  it('exposes all 15 exact static work routes with zero dynamic :param segments', () => {
+    const entries = Object.entries(METIS_WORK_ROUTES)
+    assert.equal(entries.length, 15)
+    for (const [, path] of entries) {
+      assert.ok(path.startsWith('/api/metis/work/'), `unexpected route prefix: ${path}`)
+      assert.equal(path.includes(':'), false, `route must be static exact path: ${path}`)
+    }
+    assert.equal(parseWorkStatus('READY'), 'ready')
+    assert.equal(parseWorkCadence('DECAYING'), 'decaying')
+    assert.equal(parseWorkEdgeKind('CONTRADICTS'), 'contradicts')
+    assert.equal(parseWorkActionType('RESOLVE_CONFLICT'), 'resolve_conflict')
+    assert.ok(WORK_STATUSES.includes('composted'))
+    assert.ok(WORK_CADENCES.includes('decaying'))
+    assert.ok(WORK_EDGE_KINDS.includes('discovered_from'))
+    assert.ok(WORK_ACTION_TYPES.includes('review_rating'))
+  })
+})
+
+describe('work client query path builders', () => {
+  it('serializes digest, items, item, graph, artifact, events, askStatus, and recall queries cleanly', () => {
+    assert.equal(buildWorkDigestPath(), '/api/metis/work/digest')
+    assert.equal(
+      buildWorkDigestPath({ projectKey: 'alpha', limit: 5 }),
+      '/api/metis/work/digest?project=alpha&limit=5',
+    )
+
+    const itemsUrl = new URL(
+      `http://metis.local${buildWorkItemsPath({
+        status: ['ready', 'review'],
+        projectKey: 'proj-a',
+        cadence: 'decaying',
+        lens: 'learning',
+        stale: true,
+        q: '学习',
+        limit: 25,
+        includeCards: false,
+      })}`,
+    )
+    assert.equal(itemsUrl.pathname, '/api/metis/work/items')
+    assert.equal(itemsUrl.searchParams.get('status'), 'ready,review')
+    assert.equal(itemsUrl.searchParams.get('projectKey'), 'proj-a')
+    assert.equal(itemsUrl.searchParams.get('cadence'), 'decaying')
+    assert.equal(itemsUrl.searchParams.get('lens'), 'learning')
+    assert.equal(itemsUrl.searchParams.get('stale'), '1')
+    assert.equal(itemsUrl.searchParams.get('q'), '学习')
+    assert.equal(itemsUrl.searchParams.get('limit'), '25')
+    assert.equal(itemsUrl.searchParams.get('includeCards'), '0')
+
+    assert.equal(buildWorkItemPath('wrk_abc'), '/api/metis/work/item?id=wrk_abc')
+    assert.equal(buildWorkItemPath({ workId: 'wrk_xyz' }), '/api/metis/work/item?id=wrk_xyz')
+
+    const graphUrl = new URL(
+      `http://metis.local${buildWorkGraphPath({
+        workId: 'wrk_1',
+        projectKey: 'core',
+        includeTerminal: true,
+        direction: 'TD',
+        limit: 50,
+      })}`,
+    )
+    assert.equal(graphUrl.pathname, '/api/metis/work/graph')
+    assert.equal(graphUrl.searchParams.get('workId'), 'wrk_1')
+    assert.equal(graphUrl.searchParams.get('project'), 'core')
+    assert.equal(graphUrl.searchParams.get('includeTerminal'), '1')
+    assert.equal(graphUrl.searchParams.get('direction'), 'TD')
+    assert.equal(graphUrl.searchParams.get('limit'), '50')
+
+    assert.equal(
+      buildWorkArtifactPath({ id: 'art_1', layer: 'l3', maxBytes: 4096 }),
+      '/api/metis/work/artifact?id=art_1&layer=l3&maxBytes=4096',
+    )
+
+    const eventsUrl = new URL(
+      `http://metis.local${buildWorkEventsPath({
+        workId: 'wrk_1',
+        runId: 'run_2',
+        type: 'work.created',
+        afterSeq: 12,
+        order: 'desc',
+        limit: 40,
+      })}`,
+    )
+    assert.equal(eventsUrl.pathname, '/api/metis/work/events')
+    assert.equal(eventsUrl.searchParams.get('workId'), 'wrk_1')
+    assert.equal(eventsUrl.searchParams.get('runId'), 'run_2')
+    assert.equal(eventsUrl.searchParams.get('type'), 'work.created')
+    assert.equal(eventsUrl.searchParams.get('afterSeq'), '12')
+    assert.equal(eventsUrl.searchParams.get('order'), 'desc')
+    assert.equal(eventsUrl.searchParams.get('limit'), '40')
+
+    assert.equal(buildWorkAskStatusPath('run_qa1'), '/api/metis/work/ask/status?runId=run_qa1')
+
+    const recallUrl = new URL(
+      `http://metis.local${buildWorkRecallPath({
+        q: '学习',
+        workId: 'wrk_1',
+        projectKey: 'edu',
+        kinds: ['decision', 'lesson'],
+        onlyFresh: false,
+        includeWorks: true,
+        limit: 12,
+      })}`,
+    )
+    assert.equal(recallUrl.pathname, '/api/metis/work/recall')
+    assert.equal(recallUrl.searchParams.get('q'), '学习')
+    assert.equal(recallUrl.searchParams.get('workId'), 'wrk_1')
+    assert.equal(recallUrl.searchParams.get('project'), 'edu')
+    assert.equal(recallUrl.searchParams.get('kinds'), 'decision,lesson')
+    assert.equal(recallUrl.searchParams.get('onlyFresh'), '0')
+    assert.equal(recallUrl.searchParams.get('includeWorks'), '1')
+    assert.equal(recallUrl.searchParams.get('limit'), '12')
+  })
+
+  it('rejects empty required identifiers before touching transport', async () => {
+    const { transport, calls } = makeMockTransport(() => ({ ok: true }))
+    const client = createMetisWorkClient(transport)
+
+    await assert.rejects(() => client.getItem('   ' as never), /requires a non-empty id/)
+    await assert.rejects(() => client.createItem({ title: '  ' }), /requires a non-empty title/)
+    await assert.rejects(
+      () => client.askWork({ workId: 'wrk_1', question: '' }),
+      /requires a non-empty question/,
+    )
+    await assert.rejects(() => client.recall({ q: '  ' }), /requires a non-empty q/)
+    assert.equal(calls.length, 0)
+  })
+})
+
+describe('createMetisWorkClient round-trips & error handling', () => {
+  it('dispatches typed requests across all 15 routes with exact paths and JSON payloads', async () => {
+    const { transport, calls } = makeMockTransport((path) => {
+      if (path.startsWith(METIS_WORK_ROUTES.digest)) {
+        return { ok: true, generatedAt: '2026-12-21T00:00:00.000Z', schemaVersion: 1 }
+      }
+      return { ok: true, path }
+    })
+    const client = createMetisWorkClient(transport)
+
+    const digest = await client.getDigest({ projectKey: 'core', limit: 3 })
+    assert.equal(digest.ok, true)
+    assert.equal(digest.schemaVersion, 1)
+
+    await client.listItems({ status: 'ready', limit: 10 })
+    await client.getItem('wrk_1')
+    await client.createItem({ title: 'New Work', projectKey: 'core' })
+    await client.updateItem({ workId: 'wrk_1', livingSpec: 'Updated spec' })
+    await client.performAction({
+      workId: 'wrk_1',
+      action: 'compost',
+      frictionAck: { confirmed: true, reason: 'obsolete' },
+    })
+    await client.getGraph({ projectKey: 'core' })
+    await client.mutateEdge({ op: 'add', fromId: 'wrk_1', toId: 'wrk_2', kind: 'blocks' })
+    await client.readArtifact({ id: 'art_1', layer: 'l3' })
+    await client.listEvents({ workId: 'wrk_1' })
+    await client.askWork({ workId: 'wrk_1', question: 'Why is this blocked?' })
+    await client.getAskStatus('run_1')
+    await client.promoteAsk({ workId: 'wrk_1', runId: 'run_1', mode: 'spawn_work', title: 'Follow-up' })
+    await client.runHygiene({ actor: 'human' })
+    await client.mutateMount({ op: 'mount', workId: 'wrk_1', driver: 'folder', rootPath: '/tmp/ws' })
+    await client.recall({ q: '学习' })
+
+    assert.equal(calls.length, 16)
+    assert.equal(calls[0]?.path, '/api/metis/work/digest?project=core&limit=3')
+    assert.equal(calls[0]?.init, undefined)
+
+    assert.equal(calls[3]?.path, METIS_WORK_ROUTES.items)
+    assert.equal(calls[3]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[3]?.init?.body)), {
+      title: 'New Work',
+      projectKey: 'core',
+    })
+
+    assert.equal(calls[5]?.path, METIS_WORK_ROUTES.action)
+    assert.deepEqual(JSON.parse(String(calls[5]?.init?.body)), {
+      workId: 'wrk_1',
+      action: 'compost',
+      frictionAck: { confirmed: true, reason: 'obsolete' },
+    })
+
+    assert.equal(calls[12]?.path, METIS_WORK_ROUTES.askPromote)
+    assert.equal(calls[13]?.path, METIS_WORK_ROUTES.hygiene)
+    assert.equal(calls[14]?.path, METIS_WORK_ROUTES.mount)
+    assert.equal(calls[15]?.path, '/api/metis/work/recall?q=%E5%AD%A6%E4%B9%A0')
+  })
+
+  it('throws MetisWorkClientError preserving code and extra payload on ok: false responses', async () => {
+    const { transport } = makeMockTransport(() => ({
+      ok: false,
+      code: 'INTENTIONAL_FRICTION_REQUIRED',
+      error: 'Destructive action requires confirmation',
+      requiresConfirmation: true,
+      requiredChecklist: ['Confirm irreversible compost'],
+    }))
+    const client = createMetisWorkClient(transport)
+
+    await assert.rejects(
+      () => client.performAction({ workId: 'wrk_1', action: 'compost' }),
+      (err: unknown) => {
+        assert.ok(err instanceof MetisWorkClientError)
+        assert.equal(err.code, 'INTENTIONAL_FRICTION_REQUIRED')
+        assert.equal(err.payload.requiresConfirmation, true)
+        assert.deepEqual(err.payload.requiredChecklist, ['Confirm irreversible compost'])
+        return true
+      },
+    )
+  })
+})

@@ -1,0 +1,1620 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import {
+  METIS_WORK_ROUTES,
+  type WorkActionResponse,
+  type WorkArtifactReadResponse,
+  type WorkAskPromoteResponse,
+  type WorkAskResponse,
+  type WorkAskStatusResponse,
+  type WorkCreateResponse,
+  type WorkDetailResponse,
+  type WorkDigestResponse,
+  type WorkErrorResponse,
+  type WorkEventsResponse,
+  type WorkGlassBoxCardDto,
+  type WorkGraphResponse,
+  type WorkHygieneResponse,
+  type WorkId,
+  type WorkListResponse,
+  type WorkMountResponse,
+  type WorkRecallResponse,
+  type WorkRecordDto,
+} from '@metis/protocol'
+import {
+  READ_ONLY_MCP_VERBS,
+  WorkKernelError,
+  canonicalizePathWithAncestors,
+  type Clock,
+  type ExecutorPort,
+  type ExecutorRunHandle,
+  type ExecutorStartRequest,
+  type IntakeClassifier,
+} from '@metis/work-core'
+import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
+import {
+  MAX_WORK_HTTP_BODY_BYTES,
+  MetisWorkService,
+  WorkHttpError,
+  buildWorkMermaidGraph,
+  createWorkFetchHandler,
+  enforceWorkIntentionalFriction,
+} from '../dist/index.js'
+
+function createManualClock(startIso: string): {
+  readonly clock: Clock
+  advanceMs(deltaMs: number): void
+} {
+  let currentMs = Date.parse(startIso)
+  return {
+    clock: {
+      nowMs: () => currentMs,
+      nowIso: () => new Date(currentMs).toISOString(),
+    },
+    advanceMs(deltaMs: number): void {
+      currentMs += deltaMs
+    },
+  }
+}
+
+async function fetchJson<T>(
+  handler: (request: Request) => Promise<Response>,
+  path: string,
+  init?: RequestInit,
+): Promise<{ readonly status: number; readonly headers: Headers; readonly body: T }> {
+  const res = await handler(new Request(`http://127.0.0.1${path}`, init))
+  const text = await res.text()
+  return {
+    status: res.status,
+    headers: res.headers,
+    body: JSON.parse(text) as T,
+  }
+}
+
+function postJson(body: unknown): RequestInit {
+  return {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }
+}
+
+describe('Phase 3A: Metis Work OS HTTP Service & Fetch Handler', () => {
+  it('opens SQLite lazily on first request, supports full L1/L2/L3 CRUD, 404 ERR_NOT_FOUND, and clean dispose', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-http-crud-'))
+    const metisHome = join(tempDir, 'metis-home')
+    const ledgerPath = join(metisHome, 'work', 'ledger.sqlite')
+
+    const service = new MetisWorkService({ metisHome })
+    const handler = createWorkFetchHandler(service)
+
+    try {
+      // 1. Lazy open invariant: ZERO SQLite DB created until first /api/metis/work/* request
+      assert.equal(service.isOpen(), false)
+      assert.equal(existsSync(ledgerPath), false)
+
+      // 2. GET /digest triggers lazy open and returns valid L2 digest
+      const digestRes = await fetchJson<WorkDigestResponse>(handler, METIS_WORK_ROUTES.digest)
+      assert.equal(digestRes.status, 200)
+      assert.equal(digestRes.headers.get('cache-control'), 'no-store')
+      assert.ok(digestRes.headers.get('content-type')?.includes('application/json'))
+      assert.equal(service.isOpen(), true)
+      assert.equal(existsSync(ledgerPath), true)
+      assert.equal(digestRes.body.ok, true)
+      assert.equal(digestRes.body.attentionLevel, 'L2')
+      assert.equal(digestRes.body.counts.shaping, 0)
+      assert.ok(digestRes.body.schemaVersion >= 1)
+      assert.equal(digestRes.body.pool.humanPrioritySlots, 1)
+
+      // 3. POST /items creates zero-workspace shaping Work
+      const created = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Design personal study syllabus',
+          summary: 'Zero-workspace learning plan',
+          livingSpec: 'Cover spaced repetition and active recall',
+          projectKey: 'study',
+          cadence: 'decaying',
+          acceptance: ['Syllabus covers 4 core chapters'],
+          traits: { lens: 'learning' },
+        }),
+      )
+      assert.equal(created.status, 201)
+      assert.equal(created.body.outcome, 'created')
+      assert.equal(created.body.work.status, 'shaping')
+      assert.equal(created.body.work.workspaceMountId, null)
+      assert.equal(created.body.card.workId, created.body.work.id)
+
+      const parentId = created.body.work.id
+
+      // Create child work
+      const childCreated = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Chapter 1 flashcards',
+          summary: 'FSRS flashcards for chapter 1',
+          projectKey: 'study',
+          parentId,
+          status: 'ready',
+          acceptance: ['30 flashcards drafted'],
+        }),
+      )
+      assert.equal(childCreated.status, 201)
+      const childId = childCreated.body.work.id
+
+      // 4. GET /items with lens/cadence/projectKey filters
+      const filtered = await fetchJson<WorkListResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.items}?projectKey=study&lens=learning&cadence=decaying`,
+      )
+      assert.equal(filtered.status, 200)
+      assert.equal(filtered.body.total, 1)
+      assert.equal(filtered.body.works[0]?.id, parentId)
+      assert.ok(filtered.body.cardsByWorkId[parentId])
+
+      // 5. GET /item returns full L1/L2/L3 detail
+      const detail = await fetchJson<WorkDetailResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.item}?id=${parentId}`,
+      )
+      assert.equal(detail.status, 200)
+      assert.equal(detail.body.work.id, parentId)
+      assert.equal(detail.body.card.workId, parentId)
+      assert.equal(detail.body.children.length, 1)
+      assert.equal(detail.body.children[0]?.id, childId)
+      assert.equal(detail.body.parents.length, 0)
+      assert.equal(detail.body.parentProgress.total, 1)
+      assert.equal(detail.body.mount, null)
+      assert.equal(detail.body.linkedCwd, null)
+      assert.ok(detail.body.events.length >= 1)
+
+      // 6. CRITICAL 404 disambiguation: missing Work/Artifact/Run IDs MUST return 404 + code: 'ERR_NOT_FOUND'
+      const missingItem = await fetchJson<WorkErrorResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.item}?id=wrk_does_not_exist`,
+      )
+      assert.equal(missingItem.status, 404)
+      assert.equal(missingItem.body.ok, false)
+      assert.equal(missingItem.body.code, 'ERR_NOT_FOUND')
+
+      const missingArtifact = await fetchJson<WorkErrorResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.artifact}?id=art_does_not_exist&layer=l3`,
+      )
+      assert.equal(missingArtifact.status, 404)
+      assert.equal(missingArtifact.body.code, 'ERR_NOT_FOUND')
+
+      const missingRun = await fetchJson<WorkErrorResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.askStatus}?runId=run_does_not_exist`,
+      )
+      assert.equal(missingRun.status, 404)
+      assert.equal(missingRun.body.code, 'ERR_NOT_FOUND')
+
+      const missingEventsWork = await fetchJson<WorkErrorResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.events}?workId=wrk_does_not_exist`,
+      )
+      assert.equal(missingEventsWork.status, 404)
+      assert.equal(missingEventsWork.body.code, 'ERR_NOT_FOUND')
+
+      // 7. POST /item/update + optimistic lock conflict (409 ERR_CONFLICT)
+      const updated = await fetchJson<WorkDetailResponse>(
+        handler,
+        METIS_WORK_ROUTES.itemUpdate,
+        postJson({
+          workId: parentId,
+          livingSpec: 'Updated spec with memory curves',
+          expectedRevision: 1,
+        }),
+      )
+      assert.equal(updated.status, 200)
+      assert.equal(updated.body.work.revision, 2)
+
+      const staleRev = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.itemUpdate,
+        postJson({
+          workId: parentId,
+          livingSpec: 'Stale write',
+          expectedRevision: 1,
+        }),
+      )
+      assert.equal(staleRev.status, 409)
+      assert.equal(staleRev.body.code, 'ERR_CONFLICT')
+
+      // 8. Method mismatch returns 405
+      const badMethod = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.digest,
+        postJson({}),
+      )
+      assert.equal(badMethod.status, 405)
+      assert.equal(badMethod.body.code, 'METHOD_NOT_ALLOWED')
+    } finally {
+      await service.dispose()
+      await service.dispose() // idempotent
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('enforces server-side intentionalFriction on destructive & conflict actions and supports supersede, compost, inherit, review_rating & add_artifact', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-http-actions-'))
+    const metisHome = join(tempDir, 'metis-home')
+
+    // Deterministic intake classifier that flags titles containing "CONFLICT" against first match
+    const intakeClassifier: IntakeClassifier = (candidate, matches) => {
+      if (candidate.title.includes('CONFLICT') && matches[0]) {
+        return {
+          decision: 'contradicts',
+          targetWorkId: matches[0].id,
+          confidence: 0.92,
+          conflictSummary: 'Direct architectural contradiction detected',
+          proposedOptions: ['Supersede older work', 'Compost new work', 'Keep both'],
+        }
+      }
+      return { decision: 'distinct', reason: 'distinct' }
+    }
+
+    const service = new MetisWorkService({ metisHome, intakeClassifier })
+    const handler = createWorkFetchHandler(service)
+
+    try {
+      // Create base work + attach heritage decision & proof artifacts
+      const base = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Storage engine SQLite WAL architecture',
+          summary: 'Use SQLite WAL for local ledger storage',
+          projectKey: 'kernel',
+          status: 'ready',
+        }),
+      )
+      assert.equal(base.status, 201)
+      const baseId = base.body.work.id
+
+      const artRes = await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: baseId,
+          action: 'add_artifact',
+          artifact: {
+            kind: 'decision',
+            title: 'ADR WAL Decision',
+            content: 'Full CAS decision markdown body: WAL mode + busy_timeout=5000.',
+            l1Summary: 'SQLite WAL chosen for local concurrency',
+            l2Detail: { tradeoffs: { durability: 'NORMAL' } },
+          },
+        }),
+      )
+      assert.equal(artRes.status, 200)
+      const artId = artRes.body.artifact!.id
+
+      // Verify GET /artifact L1 / L2 / L3 progressive reads + maxBytes truncation
+      const artL1 = await fetchJson<WorkArtifactReadResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.artifact}?id=${artId}&layer=l1`,
+      )
+      assert.equal(artL1.status, 200)
+      assert.equal(artL1.body.cas, null)
+      assert.deepEqual(artL1.body.artifact.l2Detail, {})
+
+      const artL2 = await fetchJson<WorkArtifactReadResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.artifact}?id=${artId}&layer=l2`,
+      )
+      assert.equal(artL2.status, 200)
+      assert.equal(artL2.body.cas, null)
+      assert.deepEqual(artL2.body.artifact.l2Detail, { tradeoffs: { durability: 'NORMAL' } })
+
+      const artL3 = await fetchJson<WorkArtifactReadResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.artifact}?id=${artId}&layer=l3`,
+      )
+      assert.equal(artL3.status, 200)
+      assert.ok(artL3.body.cas)
+      assert.equal(
+        artL3.body.cas.content,
+        'Full CAS decision markdown body: WAL mode + busy_timeout=5000.',
+      )
+      assert.equal(artL3.body.cas.truncated, false)
+
+      // Trigger real IntakeFunnel contradiction
+      const conflict = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'CONFLICT Storage engine SQLite WAL replacement with JSON files',
+          summary: 'Replace SQLite WAL with flat JSON files',
+          projectKey: 'kernel',
+        }),
+      )
+      assert.equal(conflict.status, 201)
+      assert.equal(conflict.body.outcome, 'contradiction_frozen')
+      assert.equal(conflict.body.work.status, 'blocked')
+      assert.equal(conflict.body.conflictWith?.id, baseId)
+      assert.equal(conflict.body.card.l1.intentionalFriction, true)
+      const conflictId = conflict.body.work.id
+
+      // Intentional friction: `approve` on L3 conflict card without checkedItems -> 400
+      const unconfirmedApprove = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: conflictId,
+          action: 'approve',
+        }),
+      )
+      assert.equal(unconfirmedApprove.status, 400)
+      assert.equal(unconfirmedApprove.body.code, 'INTENTIONAL_FRICTION_REQUIRED')
+      assert.ok((unconfirmedApprove.body.requiredChecklist?.length ?? 0) > 0)
+
+      // Intentional friction: `resolve_conflict` without frictionAck -> 400
+      const unconfirmedResolve = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: conflictId,
+          action: 'resolve_conflict',
+          resolution: 'supersede_peer',
+        }),
+      )
+      assert.equal(unconfirmedResolve.status, 400)
+      assert.equal(unconfirmedResolve.body.code, 'INTENTIONAL_FRICTION_REQUIRED')
+
+      // `resolve_conflict` with frictionAck.confirmed = true -> 200, supersedes peer & unblocks self!
+      const resolved = await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: conflictId,
+          action: 'resolve_conflict',
+          resolution: 'supersede_peer',
+          frictionAck: { confirmed: true, reason: 'Confirmed new approach' },
+        }),
+      )
+      assert.equal(resolved.status, 200)
+      assert.equal(resolved.body.peerWork?.status, 'superseded')
+      assert.equal(resolved.body.work.status, 'ready')
+
+      // `inherit`: inherit heritage artifacts from superseded baseId into a fresh work
+      const successor = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Next generation storage module',
+          projectKey: 'kernel',
+          skipDedup: true,
+        }),
+      )
+      const successorId = successor.body.work.id
+
+      const inherited = await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: successorId,
+          action: 'inherit',
+          sourceWorkId: baseId,
+        }),
+      )
+      assert.equal(inherited.status, 200)
+      assert.equal(inherited.body.inheritResult?.inheritedArtifacts.length, 1)
+
+      // `supersede` requires intentionalFriction
+      const unconfirmedSupersede = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: conflictId,
+          action: 'supersede',
+          newWorkId: successorId,
+        }),
+      )
+      assert.equal(unconfirmedSupersede.status, 400)
+      assert.equal(unconfirmedSupersede.body.code, 'INTENTIONAL_FRICTION_REQUIRED')
+
+      const superseded = await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: conflictId,
+          action: 'supersede',
+          newWorkId: successorId,
+          frictionAck: { confirmed: true, reason: 'Consolidated into successor' },
+        }),
+      )
+      assert.equal(superseded.status, 200)
+      assert.equal(superseded.body.work.status, 'superseded')
+
+      // `compost` requires intentionalFriction (both missing and confirmed: false rejected!)
+      const compostTarget = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({ title: 'Discardable spike', skipDedup: true }),
+      )
+      const compostId = compostTarget.body.work.id
+
+      const badCompost1 = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({ workId: compostId, action: 'compost' }),
+      )
+      assert.equal(badCompost1.status, 400)
+      assert.equal(badCompost1.body.code, 'INTENTIONAL_FRICTION_REQUIRED')
+
+      const badCompost2 = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({ workId: compostId, action: 'compost', frictionAck: { confirmed: false } }),
+      )
+      assert.equal(badCompost2.status, 400)
+      assert.equal(badCompost2.body.code, 'INTENTIONAL_FRICTION_REQUIRED')
+
+      const goodCompost = await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: compostId,
+          action: 'compost',
+          frictionAck: { confirmed: true, reason: 'Spike concluded' },
+        }),
+      )
+      assert.equal(goodCompost.status, 200)
+      assert.equal(goodCompost.body.work.status, 'composted')
+
+      // `review_rating` on a decaying work
+      const decaying = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Memorize FSRS algorithm',
+          cadence: 'decaying',
+          status: 'ready',
+          skipDedup: true,
+        }),
+      )
+      const rated = await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: decaying.body.work.id,
+          action: 'review_rating',
+          rating: 'good',
+        }),
+      )
+      assert.equal(rated.status, 200)
+      assert.equal(rated.body.work.status, 'done')
+      assert.equal(rated.body.work.cadenceState.reviewCount, 1)
+
+      // GET /events exposes immutable event trail
+      const events = await fetchJson<WorkEventsResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.events}?workId=${compostId}`,
+      )
+      assert.equal(events.status, 200)
+      assert.ok(events.body.events.some((e) => e.type === 'work.composted'))
+      assert.ok(events.body.events.some((e) => e.type === 'signal.human_action'))
+    } finally {
+      await service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('generates XSS-safe double-quoted Mermaid DAG without HTML tags and enforces edge cycle/404 checks', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-http-graph-'))
+    const metisHome = join(tempDir, 'metis-home')
+    const service = new MetisWorkService({ metisHome })
+    const handler = createWorkFetchHandler(service)
+
+    try {
+      const a = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: '<script>alert("xss")</script><b>Core</b> [API] & (Auth)',
+          projectKey: 'alpha',
+          status: 'ready',
+        }),
+      )
+      const b = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Downstream UI Integration',
+          projectKey: 'beta',
+          status: 'ready',
+        }),
+      )
+      const aId = a.body.work.id
+      const bId = b.body.work.id
+
+      const addEdge = await fetchJson(
+        handler,
+        METIS_WORK_ROUTES.edges,
+        postJson({ op: 'add', fromId: aId, toId: bId, kind: 'blocks', reason: 'API first' }),
+      )
+      assert.equal(addEdge.status, 200)
+
+      // Cycle detection -> 400 ERR_CYCLE_DETECTED
+      const cycleEdge = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.edges,
+        postJson({ op: 'add', fromId: bId, toId: aId, kind: 'blocks' }),
+      )
+      assert.equal(cycleEdge.status, 400)
+      assert.equal(cycleEdge.body.code, 'ERR_CYCLE_DETECTED')
+
+      // GET /graph returns safe Mermaid without any HTML tags (`<` or `>`)
+      const graph = await fetchJson<WorkGraphResponse>(handler, METIS_WORK_ROUTES.graph)
+      assert.equal(graph.status, 200)
+      assert.equal(graph.body.works.length, 2)
+      assert.equal(graph.body.edges.length, 1)
+      assert.ok(graph.body.mermaid.startsWith('flowchart LR\n'))
+      assert.equal(graph.body.mermaid.includes('<'), false, 'Mermaid must contain zero HTML tags')
+      assert.equal(graph.body.mermaid.includes('script'), false)
+      assert.ok(graph.body.mermaid.includes(`n_${aId}["`))
+      assert.ok(graph.body.mermaid.includes(`-->|"blocks"| n_${bId}`))
+
+      // Remove nonexistent edge -> 404 ERR_NOT_FOUND
+      const missingEdge = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.edges,
+        postJson({ op: 'remove', fromId: aId, toId: bId, kind: 'contradicts' }),
+      )
+      assert.equal(missingEdge.status, 404)
+      assert.equal(missingEdge.body.code, 'ERR_NOT_FOUND')
+    } finally {
+      await service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('handles in-situ read-only Q&A both without executor (503 EXECUTOR_UNAVAILABLE + recallHits) and with mock executor + promote', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-http-qa-'))
+    const metisHome1 = join(tempDir, 'metis-home-no-exec')
+    const metisHome2 = join(tempDir, 'metis-home-with-exec')
+
+    // Part A: Without any live executor -> honest 503 EXECUTOR_UNAVAILABLE with recallHits & read-only bootContext
+    const noExecService = new MetisWorkService({ metisHome: metisHome1 })
+    const noExecHandler = createWorkFetchHandler(noExecService)
+
+    // Part B: With mock ExecutorPort verifying read-only mechanical stripping + streaming status + promote
+    const capturedRequests: ExecutorStartRequest[] = []
+    const mockExecutor: ExecutorPort = {
+      id: 'mock-qa-exec',
+      capabilities: {
+        isHuman: false,
+        supportsStreaming: true,
+        supportsMcp: true,
+        supportedTiers: ['cheap_fast', 'standard', 'strong_reasoning'],
+      },
+      async start(req: ExecutorStartRequest): Promise<ExecutorRunHandle> {
+        capturedRequests.push(req)
+        const handle: ExecutorRunHandle = {
+          runId: req.runId,
+          executorId: 'mock-qa-exec',
+          nativeHandle: `native_${req.runId}`,
+        }
+        queueMicrotask(() => {
+          void (async () => {
+            await req.onEvent({
+              type: 'output',
+              runId: req.runId,
+              text: 'Answer part 1: ',
+              ts: new Date().toISOString(),
+            })
+            await req.onEvent({
+              type: 'completed',
+              runId: req.runId,
+              summary: 'Answer part 1: WAL checkpoint prevents lock contention.',
+              ts: new Date().toISOString(),
+            })
+          })()
+        })
+        return handle
+      },
+      async deliver(): Promise<void> {},
+      async stop(): Promise<void> {},
+    }
+
+    const withExecService = new MetisWorkService({
+      metisHome: metisHome2,
+      executor: mockExecutor,
+    })
+    const withExecHandler = createWorkFetchHandler(withExecService)
+
+    try {
+      // Part A
+      const w1 = await fetchJson<WorkCreateResponse>(
+        noExecHandler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'WAL checkpoint tuning',
+          summary: 'Investigate SQLite WAL checkpoint contention under load',
+        }),
+      )
+      const w1Id = w1.body.work.id
+
+      const unavailable = await fetchJson<WorkErrorResponse>(
+        noExecHandler,
+        METIS_WORK_ROUTES.ask,
+        postJson({
+          workId: w1Id,
+          question: 'WAL checkpoint',
+        }),
+      )
+      assert.equal(unavailable.status, 503)
+      assert.equal(unavailable.body.ok, false)
+      assert.equal(unavailable.body.code, 'EXECUTOR_UNAVAILABLE')
+      assert.equal(unavailable.body.dispatched, false)
+      assert.ok((unavailable.body.recallHits?.length ?? 0) >= 1)
+      assert.equal(unavailable.body.bootContext?.allowWorkspaceWrite, false)
+      assert.deepEqual(unavailable.body.bootContext?.allowedMcpVerbs, READ_ONLY_MCP_VERBS)
+
+      // Part B
+      const w2 = await fetchJson<WorkCreateResponse>(
+        withExecHandler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'WAL checkpoint tuning',
+          summary: 'Investigate SQLite WAL checkpoint contention under load',
+          projectKey: 'db',
+        }),
+      )
+      const w2Id = w2.body.work.id
+
+      const askRes = await fetchJson<WorkAskResponse>(
+        withExecHandler,
+        METIS_WORK_ROUTES.ask,
+        postJson({
+          workId: w2Id,
+          question: 'Why does checkpoint stall writers?',
+          quoteContext: {
+            sourceKind: 'card',
+            label: 'L2 Rationale',
+            excerpt: 'WAL checkpoint contention under load',
+          },
+        }),
+      )
+      assert.equal(askRes.status, 200)
+      assert.equal(askRes.body.dispatched, true)
+      assert.ok(askRes.body.run)
+      assert.equal(askRes.body.run.kind, 'ask')
+      assert.equal(askRes.body.bootContext.allowWorkspaceWrite, false)
+      assert.deepEqual(askRes.body.bootContext.allowedMcpVerbs, READ_ONLY_MCP_VERBS)
+
+      // Verify executor received strictly read-only permissions & quoted context
+      assert.equal(capturedRequests.length, 1)
+      assert.equal(capturedRequests[0]?.allowWorkspaceWrite, false)
+      assert.deepEqual(capturedRequests[0]?.allowedMcpVerbs, READ_ONLY_MCP_VERBS)
+      assert.ok(capturedRequests[0]?.initialInput?.includes('[Quote: card (L2 Rationale)]'))
+
+      // Wait briefly for microtask completion & poll GET /ask/status
+      const runId = askRes.body.run.id
+      let statusRes = await fetchJson<WorkAskStatusResponse>(
+        withExecHandler,
+        `${METIS_WORK_ROUTES.askStatus}?runId=${runId}`,
+      )
+      for (let i = 0; i < 20 && !statusRes.body.done; i += 1) {
+        await new Promise((r) => setTimeout(r, 10))
+        statusRes = await fetchJson<WorkAskStatusResponse>(
+          withExecHandler,
+          `${METIS_WORK_ROUTES.askStatus}?runId=${runId}`,
+        )
+      }
+      assert.equal(statusRes.status, 200)
+      assert.equal(statusRes.body.done, true)
+      assert.equal(statusRes.body.run.status, 'completed')
+      assert.equal(
+        statusRes.body.answer,
+        'Answer part 1: WAL checkpoint prevents lock contention.',
+      )
+
+      // Promote Q&A as note artifact
+      const promotedNote = await fetchJson<WorkAskPromoteResponse>(
+        withExecHandler,
+        METIS_WORK_ROUTES.askPromote,
+        postJson({
+          workId: w2Id,
+          runId,
+          mode: 'note',
+          title: 'WAL checkpoint Q&A note',
+          content: statusRes.body.answer,
+        }),
+      )
+      assert.equal(promotedNote.status, 200)
+      assert.equal(promotedNote.body.mode, 'note')
+      assert.equal(promotedNote.body.artifact?.kind, 'note')
+
+      // Promote Q&A into new `discovered_from` Work via handback/intake
+      const promotedWork = await fetchJson<WorkAskPromoteResponse>(
+        withExecHandler,
+        METIS_WORK_ROUTES.askPromote,
+        postJson({
+          workId: w2Id,
+          runId,
+          mode: 'spawn_work',
+          title: 'Add passive WAL checkpoint telemetry',
+          content: 'Emit metrics when WAL frame count exceeds 1000.',
+        }),
+      )
+      assert.equal(promotedWork.status, 200)
+      assert.equal(promotedWork.body.mode, 'spawn_work')
+      assert.ok(promotedWork.body.work)
+      assert.equal(promotedWork.body.work.projectKey, 'db')
+      assert.equal(promotedWork.body.edge?.kind, 'discovered_from')
+      assert.equal(promotedWork.body.edge?.fromId, promotedWork.body.work.id)
+      assert.equal(promotedWork.body.edge?.toId, w2Id)
+      assert.ok((promotedWork.body.handbackEventSeq ?? 0) > 0)
+    } finally {
+      await noExecService.dispose()
+      await withExecService.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('runs hygiene (anchor drift, TTL compost, decaying reawaken), enforces mount path safety, and supports 2-char Chinese recall', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-http-hygiene-'))
+    const metisHome = join(tempDir, 'metis-home')
+    const projectDir = join(tempDir, 'safe-workspace')
+    mkdirSync(projectDir, { recursive: true })
+    const anchorFile = join(projectDir, 'spec.md')
+    writeFileSync(anchorFile, 'version-1', 'utf8')
+
+    const { clock, advanceMs } = createManualClock('2026-12-21T00:00:00.000Z')
+    const service = new MetisWorkService({ metisHome, clock })
+    const handler = createWorkFetchHandler(service)
+
+    try {
+      // 1. Create Chinese learning work for 2-char LIKE recall + FSRS decaying reawaken
+      const zhWork = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: '深入学习操作系统原理',
+          summary: '围绕虚拟内存与调度器做复习',
+          projectKey: 'learn',
+          cadence: 'decaying',
+          status: 'ready',
+        }),
+      )
+      const zhId = zhWork.body.work.id
+
+      // 2-char Chinese recall ("学习") uses escaped LIKE fallback and finds the work!
+      const recallRes = await fetchJson<WorkRecallResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.recall}?q=${encodeURIComponent('学习')}&onlyFresh=1`,
+      )
+      assert.equal(recallRes.status, 200)
+      assert.ok(recallRes.body.hits.some((h) => h.workId === zhId))
+
+      // Mark decaying work done so hygiene can reawaken it after elapsed days
+      await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({ workId: zhId, action: 'transition', toStatus: 'done' }),
+      )
+
+      // 2. Create work with file_exists anchor + expired TTL work
+      const anchored = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Anchored work',
+          status: 'ready',
+          anchors: [{ kind: 'file_exists', target: join(projectDir, 'missing-file.txt') }],
+        }),
+      )
+      const expired = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Expired TTL work',
+          status: 'shaping',
+          ttlAt: '2026-12-21T01:00:00.000Z',
+        }),
+      )
+
+      // Advance clock by 5 days so TTL expires AND FSRS retrievability drops below 0.9
+      advanceMs(5 * 24 * 60 * 60 * 1000)
+
+      const hygiene = await fetchJson<WorkHygieneResponse>(
+        handler,
+        METIS_WORK_ROUTES.hygiene,
+        postJson({}),
+      )
+      assert.equal(hygiene.status, 200)
+      assert.ok(hygiene.body.anchors.staleWorkIds.includes(anchored.body.work.id))
+      assert.ok(hygiene.body.composted.some((c) => c.work.id === expired.body.work.id))
+      assert.ok(hygiene.body.cadences.reawakenedWorks.some((w) => w.id === zhId))
+
+      // 3. Delayed mount safety: reject '/', '\0', METIS_HOME, and dataDir; allow safe projectDir
+      const rootReject = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.mount,
+        postJson({ op: 'mount', workId: zhId, driver: 'folder', rootPath: '/' }),
+      )
+      assert.equal(rootReject.status, 403)
+      assert.equal(rootReject.body.code, 'ERR_WORKSPACE_PATH_ESCAPE')
+
+      const nulReject = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.mount,
+        postJson({ op: 'mount', workId: zhId, driver: 'folder', rootPath: `${projectDir}\0evil` }),
+      )
+      assert.equal(nulReject.status, 403)
+      assert.equal(nulReject.body.code, 'ERR_WORKSPACE_PATH_ESCAPE')
+
+      const homeReject = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.mount,
+        postJson({ op: 'mount', workId: zhId, driver: 'folder', rootPath: metisHome }),
+      )
+      assert.equal(homeReject.status, 403)
+      assert.equal(homeReject.body.code, 'ERR_WORKSPACE_PATH_ESCAPE')
+
+      const dataDirReject = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.mount,
+        postJson({
+          op: 'mount',
+          workId: zhId,
+          driver: 'folder',
+          rootPath: join(metisHome, 'work'),
+        }),
+      )
+      assert.equal(dataDirReject.status, 403)
+      assert.equal(dataDirReject.body.code, 'ERR_WORKSPACE_PATH_ESCAPE')
+
+      const ancestorOfHomeReject = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.mount,
+        postJson({
+          op: 'mount',
+          workId: zhId,
+          driver: 'folder',
+          rootPath: tempDir,
+        }),
+      )
+      assert.equal(ancestorOfHomeReject.status, 403)
+      assert.equal(ancestorOfHomeReject.body.code, 'ERR_WORKSPACE_PATH_ESCAPE')
+
+      const safeMount = await fetchJson<WorkMountResponse>(
+        handler,
+        METIS_WORK_ROUTES.mount,
+        postJson({ op: 'mount', workId: zhId, driver: 'folder', rootPath: projectDir }),
+      )
+      assert.equal(safeMount.status, 200)
+      assert.equal(safeMount.body.op, 'mount')
+      assert.equal(safeMount.body.mount?.driver, 'folder')
+      assert.ok(safeMount.body.work.workspaceMountId)
+
+      const unmounted = await fetchJson<WorkMountResponse>(
+        handler,
+        METIS_WORK_ROUTES.mount,
+        postJson({ op: 'unmount', workId: zhId }),
+      )
+      assert.equal(unmounted.status, 200)
+      assert.equal(unmounted.body.op, 'unmount')
+      assert.equal(unmounted.body.work.workspaceMountId, null)
+      assert.equal(unmounted.body.previousMountId, safeMount.body.mount?.id)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('P0-1: blocks ALL intentional friction bypasses (updateItem destructive/conflict, non-destructive toStatus, conflict unblock, and omitted/partial checklist)', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-http-p0-1-'))
+    const metisHome = join(tempDir, 'metis-home')
+
+    const intakeClassifier: IntakeClassifier = (candidate, matches) => {
+      if (candidate.title.includes('CONFLICT') && matches[0]) {
+        return {
+          decision: 'contradicts',
+          targetWorkId: matches[0].id,
+          confidence: 0.95,
+          conflictSummary: 'Direct architectural conflict',
+          proposedOptions: ['Supersede peer', 'Compost self', 'Keep both'],
+        }
+      }
+      return { decision: 'distinct', reason: 'distinct' }
+    }
+
+    const service = new MetisWorkService({ metisHome, intakeClassifier })
+    const handler = createWorkFetchHandler(service)
+
+    try {
+      const base = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Primary auth architecture',
+          summary: 'Cookie based auth',
+          projectKey: 'auth',
+          status: 'ready',
+        }),
+      )
+      assert.equal(base.status, 201)
+      const baseId = base.body.work.id
+
+      // 1. updateItem MUST reject status: 'composted' and status: 'superseded'
+      for (const forbiddenStatus of ['composted', 'superseded'] as const) {
+        const res = await fetchJson<WorkErrorResponse>(
+          handler,
+          METIS_WORK_ROUTES.itemUpdate,
+          postJson({ workId: baseId, status: forbiddenStatus }),
+        )
+        assert.equal(res.status, 400)
+        assert.equal(res.body.code, 'INTENTIONAL_FRICTION_REQUIRED')
+        assert.equal(res.body.requiresConfirmation, true)
+      }
+
+      // 2. performAction MUST reject toStatus: 'composted' | 'superseded' on ALL non-destructive actions
+      const nonDestructiveActions = [
+        'approve',
+        'redirect',
+        'defer',
+        'takeover',
+        'reopen',
+        'transition',
+      ] as const
+      for (const action of nonDestructiveActions) {
+        for (const forbiddenToStatus of ['composted', 'superseded'] as const) {
+          const res = await fetchJson<WorkErrorResponse>(
+            handler,
+            METIS_WORK_ROUTES.action,
+            postJson({
+              workId: baseId,
+              action,
+              toStatus: forbiddenToStatus,
+              frictionAck: { confirmed: true },
+            }),
+          )
+          assert.equal(res.status, 400, `${action} -> ${forbiddenToStatus} must be rejected`)
+          assert.equal(res.body.code, 'INTENTIONAL_FRICTION_REQUIRED')
+        }
+      }
+
+      // Verify base work is still 'ready'
+      const baseAfter = await fetchJson<WorkDetailResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.item}?id=${baseId}`,
+      )
+      assert.equal(baseAfter.body.work.status, 'ready')
+
+      // 3. Create conflict-frozen ('blocked') work with active contradicts edge & intentionalFriction === true
+      const conflict = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'CONFLICT Primary auth architecture using bearer tokens',
+          summary: 'Replace cookie auth with bearer tokens',
+          projectKey: 'auth',
+        }),
+      )
+      assert.equal(conflict.status, 201)
+      assert.equal(conflict.body.outcome, 'contradiction_frozen')
+      assert.equal(conflict.body.work.status, 'blocked')
+      const conflictId = conflict.body.work.id
+      const primaryChecklist =
+        conflict.body.card.l1.actions.find((a) => a.primary)?.requiresChecklist ?? []
+      assert.ok(primaryChecklist.length > 0)
+
+      // 3a. updateItem cannot unblock conflict-frozen work
+      const updateUnblock = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.itemUpdate,
+        postJson({ workId: conflictId, status: 'ready' }),
+      )
+      assert.equal(updateUnblock.status, 400)
+      assert.equal(updateUnblock.body.code, 'INTENTIONAL_FRICTION_REQUIRED')
+
+      // 3b. NONE of approve/redirect/defer/takeover/reopen/transition can unblock conflict-frozen work
+      //     (even when frictionAck.confirmed === true and checkedItems are supplied!)
+      for (const action of nonDestructiveActions) {
+        const res = await fetchJson<WorkErrorResponse>(
+          handler,
+          METIS_WORK_ROUTES.action,
+          postJson({
+            workId: conflictId,
+            action,
+            ...(action === 'transition' ? { toStatus: 'ready' } : {}),
+            frictionAck: { confirmed: true, checkedItems: primaryChecklist },
+            checkedItems: primaryChecklist,
+          }),
+        )
+        assert.equal(res.status, 400, `${action} must not unblock conflict-frozen work`)
+        assert.equal(res.body.code, 'INTENTIONAL_FRICTION_REQUIRED')
+        assert.ok((res.body.requiredChecklist?.length ?? 0) > 0)
+      }
+
+      // Conflict work must STILL be blocked
+      const stillBlocked = await fetchJson<WorkDetailResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.item}?id=${conflictId}`,
+      )
+      assert.equal(stillBlocked.body.work.status, 'blocked')
+
+      // 4. Direct enforceWorkIntentionalFriction check: removing `providedChecklist !== undefined` loophole!
+      const highRiskCard: WorkGlassBoxCardDto = {
+        ...conflict.body.card,
+        l1: {
+          ...conflict.body.card.l1,
+          intentionalFriction: true,
+          actions: [
+            {
+              id: 'approve',
+              label: 'Approve',
+              primary: true,
+              requiresChecklist: ['Check impact', 'Check proofs'],
+            },
+            {
+              id: 'compost',
+              label: 'Compost',
+              requiresChecklist: ['Check archive lessons', 'Check cancel live runs'],
+            },
+          ],
+        },
+      }
+
+      // 4a. Destructive action with confirmed: true AND omitted checkedItems MUST FAIL!
+      assert.throws(
+        () =>
+          enforceWorkIntentionalFriction(conflictId, 'compost', highRiskCard, {
+            workId: conflictId,
+            action: 'compost',
+            frictionAck: { confirmed: true },
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof WorkHttpError)
+          assert.equal(err.status, 400)
+          assert.equal(err.code, 'INTENTIONAL_FRICTION_REQUIRED')
+          assert.deepEqual(err.extra?.requiredChecklist, [
+            'Check archive lessons',
+            'Check cancel live runs',
+          ])
+          assert.deepEqual(err.extra?.missingChecklistItems, [
+            'Check archive lessons',
+            'Check cancel live runs',
+          ])
+          return true
+        },
+      )
+
+      // 4b. Destructive action with confirmed: true AND partial checkedItems MUST FAIL!
+      assert.throws(
+        () =>
+          enforceWorkIntentionalFriction(conflictId, 'compost', highRiskCard, {
+            workId: conflictId,
+            action: 'compost',
+            frictionAck: { confirmed: true, checkedItems: ['Check archive lessons'] },
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof WorkHttpError)
+          assert.equal(err.status, 400)
+          assert.equal(err.code, 'INTENTIONAL_FRICTION_REQUIRED')
+          assert.deepEqual(err.extra?.missingChecklistItems, ['Check cancel live runs'])
+          return true
+        },
+      )
+
+      // 4c. Destructive action with confirmed: true AND complete checkedItems succeeds!
+      const okCompostAudit = enforceWorkIntentionalFriction(conflictId, 'compost', highRiskCard, {
+        workId: conflictId,
+        action: 'compost',
+        frictionAck: {
+          confirmed: true,
+          checkedItems: ['Check archive lessons', 'Check cancel live runs'],
+        },
+      })
+      assert.equal(okCompostAudit.enforced, true)
+      assert.equal(okCompostAudit.checkedItems.length, 2)
+
+      // 4d. Non-destructive blocked-unblock on intentionalFriction card (forceFriction: true) requires confirmed + checklist!
+      assert.throws(
+        () =>
+          enforceWorkIntentionalFriction(
+            conflictId,
+            'redirect',
+            highRiskCard,
+            {
+              workId: conflictId,
+              action: 'redirect',
+              frictionAck: { confirmed: true },
+            },
+            { forceFriction: true },
+          ),
+        (err: unknown) =>
+          err instanceof WorkHttpError &&
+          err.status === 400 &&
+          err.code === 'INTENTIONAL_FRICTION_REQUIRED' &&
+          Array.isArray(err.extra?.missingChecklistItems) &&
+          err.extra.missingChecklistItems.length === 2,
+      )
+    } finally {
+      await service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('P0-2: stops hanging live executor runs and releases humanPrioritySlots immediately on compost (incl. cascade) and resolve_conflict(compost_self)', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-http-p0-2-'))
+    const metisHome = join(tempDir, 'metis-home')
+
+    const stoppedHandles: Array<{ readonly runId: string; readonly reason: string }> = []
+    const hangingExecutor: ExecutorPort = {
+      id: 'hanging-qa-exec',
+      capabilities: {
+        isHuman: false,
+        supportsStreaming: true,
+        supportsMcp: true,
+        supportedTiers: ['cheap_fast', 'standard', 'strong_reasoning'],
+      },
+      async start(req: ExecutorStartRequest): Promise<ExecutorRunHandle> {
+        return {
+          runId: req.runId,
+          executorId: 'hanging-qa-exec',
+          nativeHandle: `native_${req.runId}`,
+        }
+      },
+      async deliver(): Promise<void> {},
+      async stop(
+        handle: ExecutorRunHandle,
+        reason: 'completed' | 'rotate' | 'park' | 'abort',
+      ): Promise<void> {
+        stoppedHandles.push({ runId: handle.runId, reason })
+      },
+    }
+
+    const intakeClassifier: IntakeClassifier = (candidate, matches) => {
+      if (candidate.title.includes('CONFLICT') && matches[0]) {
+        return {
+          decision: 'contradicts',
+          targetWorkId: matches[0].id,
+          confidence: 0.94,
+          conflictSummary: 'Contradicts live work',
+          proposedOptions: ['Supersede peer', 'Compost self', 'Keep both'],
+        }
+      }
+      return { decision: 'distinct', reason: 'distinct' }
+    }
+
+    const service = new MetisWorkService({
+      metisHome,
+      executor: hangingExecutor,
+      intakeClassifier,
+    })
+    const handler = createWorkFetchHandler(service)
+
+    try {
+      // Part 1: Direct compost stops hanging live ask run and immediately frees humanPrioritySlots
+      const w1 = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({ title: 'Hanging Q&A target', status: 'ready', projectKey: 'ops' }),
+      )
+      const w1Id = w1.body.work.id
+
+      const ask1 = await fetchJson<WorkAskResponse>(
+        handler,
+        METIS_WORK_ROUTES.ask,
+        postJson({ workId: w1Id, question: 'Will this run hang?' }),
+      )
+      assert.equal(ask1.status, 200)
+      assert.equal(ask1.body.dispatched, true)
+      const run1Id = ask1.body.run!.id
+
+      const digestBusy1 = await fetchJson<WorkDigestResponse>(handler, METIS_WORK_ROUTES.digest)
+      assert.equal(digestBusy1.body.pool.activeHuman, 1)
+      assert.equal(digestBusy1.body.pool.availableHuman, 0)
+
+      const compost1 = await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: w1Id,
+          action: 'compost',
+          frictionAck: { confirmed: true, reason: 'No longer needed' },
+        }),
+      )
+      assert.equal(compost1.status, 200)
+      assert.equal(compost1.body.work.status, 'composted')
+      assert.ok(compost1.body.compostResult?.cancelledRunIds.includes(run1Id))
+      assert.ok(
+        stoppedHandles.some((s) => s.runId === run1Id && s.reason === 'abort'),
+        'executor.stop(abort) must be invoked on compost',
+      )
+
+      const digestFree1 = await fetchJson<WorkDigestResponse>(handler, METIS_WORK_ROUTES.digest)
+      assert.equal(digestFree1.body.pool.activeHuman, 0)
+      assert.equal(digestFree1.body.pool.availableHuman, 1)
+
+      // Part 2: Cascading compost stops hanging live run on descendant work!
+      const parent = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({ title: 'Parent work for cascade', status: 'ready', skipDedup: true }),
+      )
+      const child = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Child active work',
+          parentId: parent.body.work.id,
+          status: 'active',
+          skipDedup: true,
+        }),
+      )
+      const askChild = await fetchJson<WorkAskResponse>(
+        handler,
+        METIS_WORK_ROUTES.ask,
+        postJson({ workId: child.body.work.id, question: 'Child hanging run?' }),
+      )
+      assert.equal(askChild.status, 200)
+      const childRunId = askChild.body.run!.id
+
+      const compostCascade = await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: parent.body.work.id,
+          action: 'compost',
+          cascade: true,
+          frictionAck: { confirmed: true, reason: 'Cascade compost' },
+        }),
+      )
+      assert.equal(compostCascade.status, 200)
+      assert.ok(compostCascade.body.compostResult?.cancelledRunIds.includes(childRunId))
+      assert.ok(
+        stoppedHandles.some((s) => s.runId === childRunId && s.reason === 'abort'),
+        'executor.stop(abort) must be invoked for cascaded child runs',
+      )
+      const digestFree2 = await fetchJson<WorkDigestResponse>(handler, METIS_WORK_ROUTES.digest)
+      assert.equal(digestFree2.body.pool.activeHuman, 0)
+      assert.equal(digestFree2.body.pool.availableHuman, 1)
+
+      // Part 3: resolve_conflict(compost_self) stops hanging live run and frees human slot!
+      const peer = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'Cache invalidation strategy Redis pubsub',
+          summary: 'Use Redis pubsub for cache invalidation',
+          projectKey: 'cache',
+          status: 'ready',
+        }),
+      )
+      const conflicting = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'CONFLICT Cache invalidation strategy polling loop',
+          summary: 'Use polling loop instead of Redis pubsub',
+          projectKey: 'cache',
+        }),
+      )
+      assert.equal(conflicting.body.outcome, 'contradiction_frozen')
+      const conflictId = conflicting.body.work.id
+
+      const askConflict = await fetchJson<WorkAskResponse>(
+        handler,
+        METIS_WORK_ROUTES.ask,
+        postJson({ workId: conflictId, question: 'Explain conflict tradeoffs' }),
+      )
+      assert.equal(askConflict.status, 200)
+      const conflictRunId = askConflict.body.run!.id
+
+      const digestBusy3 = await fetchJson<WorkDigestResponse>(handler, METIS_WORK_ROUTES.digest)
+      assert.equal(digestBusy3.body.pool.activeHuman, 1)
+      assert.equal(digestBusy3.body.pool.availableHuman, 0)
+
+      const resolved = await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: conflictId,
+          action: 'resolve_conflict',
+          resolution: 'compost_self',
+          frictionAck: { confirmed: true, reason: 'Keep peer Redis pubsub approach' },
+        }),
+      )
+      assert.equal(resolved.status, 200)
+      assert.equal(resolved.body.work.status, 'composted')
+      assert.equal(resolved.body.peerWork?.id, peer.body.work.id)
+      assert.ok(resolved.body.compostResult?.cancelledRunIds.includes(conflictRunId))
+      assert.ok(
+        stoppedHandles.some((s) => s.runId === conflictRunId && s.reason === 'abort'),
+        'executor.stop(abort) must be invoked on resolve_conflict(compost_self)',
+      )
+
+      const digestFree3 = await fetchJson<WorkDigestResponse>(handler, METIS_WORK_ROUTES.digest)
+      assert.equal(digestFree3.body.pool.activeHuman, 0)
+      assert.equal(digestFree3.body.pool.availableHuman, 1)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('P0-3: bounds 503 EXECUTOR_UNAVAILABLE recallHits snippet size so payload stays compact (< 16 KiB)', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-http-p0-3-'))
+    const metisHome = join(tempDir, 'metis-home')
+    const service = new MetisWorkService({ metisHome })
+    const handler = createWorkFetchHandler(service)
+
+    try {
+      const giantSummary = `WAL checkpoint deep dive ${'A'.repeat(25_000)}`
+      const created = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: `WAL checkpoint ${'T'.repeat(500)}`,
+          summary: giantSummary,
+          livingSpec: giantSummary,
+        }),
+      )
+      assert.equal(created.status, 201)
+
+      const rawRes = await handler(
+        new Request(`http://127.0.0.1${METIS_WORK_ROUTES.ask}`, {
+          ...postJson({ workId: created.body.work.id, question: 'WAL checkpoint' }),
+        }),
+      )
+      assert.equal(rawRes.status, 503)
+      const rawText = await rawRes.text()
+      assert.ok(
+        Buffer.byteLength(rawText, 'utf8') < 16 * 1024,
+        `expected 503 payload < 16 KiB, got ${String(Buffer.byteLength(rawText, 'utf8'))} bytes`,
+      )
+      const parsed = JSON.parse(rawText) as WorkErrorResponse
+      assert.equal(parsed.code, 'EXECUTOR_UNAVAILABLE')
+      assert.ok((parsed.recallHits?.length ?? 0) >= 1)
+      for (const hit of parsed.recallHits ?? []) {
+        assert.ok(Buffer.byteLength(hit.snippet, 'utf8') <= 320)
+        assert.ok(Buffer.byteLength(hit.title, 'utf8') <= 200)
+      }
+      assert.equal(parsed.bootContext?.allowWorkspaceWrite, false)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('P1-2: expands leading tilde (~) and returns canonical realpath in mount while blocking ~ pointing into METIS_HOME', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-http-p1-2-'))
+    const fakeHome = join(tempDir, 'home')
+    const metisHome = join(fakeHome, '.metis')
+    const safeProject = join(fakeHome, 'projects', 'alpha')
+    const symlinkProject = join(fakeHome, 'projects', 'alpha-link')
+    const symlinkIntoMetisHome = join(fakeHome, 'projects', 'escape-link')
+    mkdirSync(safeProject, { recursive: true })
+    mkdirSync(metisHome, { recursive: true })
+    symlinkSync(safeProject, symlinkProject)
+    symlinkSync(metisHome, symlinkIntoMetisHome)
+
+    const service = new MetisWorkService({ metisHome, homeDir: fakeHome })
+    const handler = createWorkFetchHandler(service)
+
+    try {
+      const created = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({ title: 'Tilde mount test work', status: 'ready' }),
+      )
+      const workId = created.body.work.id
+
+      // ~/projects/alpha expands cleanly and stores canonical path
+      const canonicalSafe = canonicalizePathWithAncestors(safeProject)
+      const mountTilde = await fetchJson<WorkMountResponse>(
+        handler,
+        METIS_WORK_ROUTES.mount,
+        postJson({ op: 'mount', workId, driver: 'folder', rootPath: '~/projects/alpha' }),
+      )
+      assert.equal(mountTilde.status, 200)
+      assert.equal(mountTilde.body.mount?.rootPath, canonicalSafe)
+
+      // Symlink ~/projects/alpha-link resolves and stores canonical target (not symlink path!)
+      const mountSymlink = await fetchJson<WorkMountResponse>(
+        handler,
+        METIS_WORK_ROUTES.mount,
+        postJson({ op: 'mount', workId, driver: 'folder', rootPath: '~/projects/alpha-link' }),
+      )
+      assert.equal(mountSymlink.status, 200)
+      assert.equal(mountSymlink.body.mount?.rootPath, canonicalSafe)
+
+      // ~ (ancestor of ~/.metis), ~/.metis, ~/.metis/work, and symlink into ~/.metis MUST be blocked with 403!
+      for (const blockedPath of ['~', '~/.metis', '~/.metis/work', '~/projects/escape-link']) {
+        const res = await fetchJson<WorkErrorResponse>(
+          handler,
+          METIS_WORK_ROUTES.mount,
+          postJson({ op: 'mount', workId, driver: 'folder', rootPath: blockedPath }),
+        )
+        assert.equal(res.status, 403, `expected 403 for blocked mount path '${blockedPath}'`)
+        assert.equal(res.body.code, 'ERR_WORKSPACE_PATH_ESCAPE')
+      }
+    } finally {
+      await service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('P1-3 & P2: rejects non-positive int params, invalid action priorityScore, preserves non-executor askWork kernel errors, enforces 2 MiB body cap, and prefixes Mermaid reserved node IDs', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-http-p1-3-'))
+    const metisHome = join(tempDir, 'metis-home')
+
+    let nextAskError: Error | null = null
+    const flakyExecutor: ExecutorPort = {
+      id: 'flaky-exec',
+      capabilities: {
+        isHuman: false,
+        supportsStreaming: true,
+        supportsMcp: true,
+        supportedTiers: ['cheap_fast', 'standard', 'strong_reasoning'],
+      },
+      async start(req: ExecutorStartRequest): Promise<ExecutorRunHandle> {
+        if (nextAskError) {
+          const err = nextAskError
+          nextAskError = null
+          throw err
+        }
+        return { runId: req.runId, executorId: 'flaky-exec', nativeHandle: req.runId }
+      },
+      async deliver(): Promise<void> {},
+      async stop(): Promise<void> {},
+    }
+
+    const service = new MetisWorkService({ metisHome, executor: flakyExecutor })
+    const handler = createWorkFetchHandler(service)
+
+    try {
+      const created = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({ title: 'Validation target', status: 'ready' }),
+      )
+      const workId = created.body.work.id
+
+      const artRes = await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId,
+          action: 'add_artifact',
+          artifact: { kind: 'note', title: 'Sample note', content: 'hello' },
+        }),
+      )
+      const artifactId = artRes.body.artifact!.id
+
+      // 1. parseClampedInt rejects <= 0 with 400 ERR_INVALID_INPUT
+      for (const badPath of [
+        `${METIS_WORK_ROUTES.digest}?limit=-5`,
+        `${METIS_WORK_ROUTES.digest}?limit=0`,
+        `${METIS_WORK_ROUTES.items}?limit=-1`,
+        `${METIS_WORK_ROUTES.items}?limit=0`,
+        `${METIS_WORK_ROUTES.graph}?limit=-3`,
+        `${METIS_WORK_ROUTES.events}?limit=0`,
+        `${METIS_WORK_ROUTES.recall}?q=validation&limit=-2`,
+        `${METIS_WORK_ROUTES.artifact}?id=${artifactId}&layer=l3&maxBytes=-10`,
+        `${METIS_WORK_ROUTES.artifact}?id=${artifactId}&layer=l3&maxBytes=0`,
+      ]) {
+        const res = await fetchJson<WorkErrorResponse>(handler, badPath)
+        assert.equal(res.status, 400, `expected 400 for ${badPath}`)
+        assert.equal(res.body.code, 'ERR_INVALID_INPUT')
+      }
+
+      // 2. POST /action rejects non-number / non-finite priorityScore with 400 ERR_INVALID_INPUT
+      for (const badScore of ['high', null, true, {}]) {
+        const res = await fetchJson<WorkErrorResponse>(
+          handler,
+          METIS_WORK_ROUTES.action,
+          postJson({ workId, action: 'defer', priorityScore: badScore }),
+        )
+        assert.equal(res.status, 400, `expected 400 for priorityScore=${JSON.stringify(badScore)}`)
+        assert.equal(res.body.code, 'ERR_INVALID_INPUT')
+      }
+
+      // 3. askWork preserves non-executor WorkKernelErrors instead of masking as 503 EXECUTOR_UNAVAILABLE!
+      nextAskError = new WorkKernelError('ERR_SLOT_EXHAUSTED', 'All slots busy')
+      const slotErr = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.ask,
+        postJson({ workId, question: 'slot test' }),
+      )
+      assert.equal(slotErr.status, 409)
+      assert.equal(slotErr.body.code, 'ERR_SLOT_EXHAUSTED')
+
+      nextAskError = new WorkKernelError('ERR_INVALID_INPUT', 'Bad ask input')
+      const inputErr = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.ask,
+        postJson({ workId, question: 'input test' }),
+      )
+      assert.equal(inputErr.status, 400)
+      assert.equal(inputErr.body.code, 'ERR_INVALID_INPUT')
+
+      nextAskError = new WorkKernelError('ERR_NOT_FOUND', 'Target missing')
+      const notFoundErr = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.ask,
+        postJson({ workId, question: 'not found test' }),
+      )
+      assert.equal(notFoundErr.status, 404)
+      assert.equal(notFoundErr.body.code, 'ERR_NOT_FOUND')
+
+      // Genuine ERR_EXECUTOR_NOT_FOUND STILL maps cleanly to 503 EXECUTOR_UNAVAILABLE!
+      const missingExecErr = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.ask,
+        postJson({ workId, question: 'unknown exec', executorId: 'no-such-executor' }),
+      )
+      assert.equal(missingExecErr.status, 503)
+      assert.equal(missingExecErr.body.code, 'EXECUTOR_UNAVAILABLE')
+      assert.equal(missingExecErr.body.dispatched, false)
+
+      // 4. Dedicated 2 MiB JSON body cap on Work routes -> 413 PAYLOAD_TOO_LARGE
+      assert.equal(MAX_WORK_HTTP_BODY_BYTES, 2 * 1024 * 1024)
+      const hugeBody = JSON.stringify({
+        title: 'Oversized work',
+        livingSpec: 'X'.repeat(MAX_WORK_HTTP_BODY_BYTES + 1024),
+      })
+      const tooLargeRes = await fetchJson<WorkErrorResponse>(handler, METIS_WORK_ROUTES.items, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: hugeBody,
+      })
+      assert.equal(tooLargeRes.status, 413)
+      assert.equal(tooLargeRes.body.code, 'PAYLOAD_TOO_LARGE')
+
+      // 5. P2: buildWorkMermaidGraph always prefixes node IDs with `n_` to avoid Mermaid reserved words
+      const nowIso = '2026-12-21T00:00:00.000Z'
+      const stubWork = (id: string, title: string): WorkRecordDto => ({
+        id: id as WorkId,
+        title,
+        summary: '',
+        livingSpec: '',
+        status: 'ready',
+        cadence: 'one_shot',
+        cadenceState: {},
+        autonomy: 'observe',
+        prototypeMode: false,
+        workspaceMountId: null,
+        projectKey: null,
+        acceptance: [],
+        anchors: [],
+        traits: {},
+        priorityScore: 0,
+        ttlAt: null,
+        revision: 1,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      const reservedGraph = buildWorkMermaidGraph(
+        [stubWork('end', 'Reserved end node'), stubWork('subgraph', 'Reserved subgraph node')],
+        [
+          {
+            fromId: 'end' as WorkId,
+            toId: 'subgraph' as WorkId,
+            kind: 'blocks',
+            reason: '',
+            createdAt: nowIso,
+          },
+        ],
+      )
+      assert.ok(reservedGraph.includes('  n_end["Reserved end node · ready"]'))
+      assert.ok(reservedGraph.includes('  n_subgraph["Reserved subgraph node · ready"]'))
+      assert.ok(reservedGraph.includes('  n_end -->|"blocks"| n_subgraph'))
+    } finally {
+      await service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+})

@@ -40,6 +40,7 @@ import {
 } from "../bridge/path-utils";
 import { writeClipboardText } from "../bridge/snapshot-utils";
 import { isHostConnecting } from "./host-status-utils";
+import { computeWorkAttentionBadge } from "./work-view-utils";
 import type {
   ActiveWorkspaceContext,
   DesktopSnapshot,
@@ -3682,6 +3683,11 @@ export function Sidebar({
     hostScope,
   ]);
 
+  const workAttentionBadge = useMemo(
+    () => computeWorkAttentionBadge(snapshot.workByNode),
+    [snapshot.workByNode],
+  );
+
   return (
     <aside
       className="sidebar"
@@ -3705,9 +3711,15 @@ export function Sidebar({
           aria-selected={!archiveViewOpen && primaryTab === "work"}
           className={`sidebar-tab ${!archiveViewOpen && primaryTab === "work" ? "active" : ""}`}
           onClick={() => onSelectTab("work")}
+          data-testid="sidebar-tab-work"
         >
           <Briefcase size={13} />
           <span>Work</span>
+          {workAttentionBadge > 0 && (
+            <span className="sidebar-work-badge tnum">
+              {workAttentionBadge}
+            </span>
+          )}
         </button>
       </div>
       <HostScopeHeader

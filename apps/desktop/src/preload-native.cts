@@ -147,6 +147,23 @@ const CHANNELS: MetisIpcChannels = {
     draftsDelete: "metis:drafts:delete",
     draftsClearHost: "metis:drafts:clearHost",
 
+    workDigest: "metis:work:digest",
+    workList: "metis:work:list",
+    workGet: "metis:work:get",
+    workCreate: "metis:work:create",
+    workUpdate: "metis:work:update",
+    workAction: "metis:work:action",
+    workGraph: "metis:work:graph",
+    workEdge: "metis:work:edge",
+    workArtifactRead: "metis:work:artifactRead",
+    workEvents: "metis:work:events",
+    workAsk: "metis:work:ask",
+    workAskStatus: "metis:work:askStatus",
+    workAskPromote: "metis:work:askPromote",
+    workHygiene: "metis:work:hygiene",
+    workMount: "metis:work:mount",
+    workRecall: "metis:work:recall",
+
     streamBatch: "metis:stream:batch",
 };
 
@@ -351,6 +368,24 @@ const api: MetisDesktopBridge = {
         write: (req) => call(CHANNELS.draftsWrite, req),
         delete: (req) => call(CHANNELS.draftsDelete, req),
         clearHost: (req) => call(CHANNELS.draftsClearHost, req),
+    },
+    work: {
+        digest: (req) => call(CHANNELS.workDigest, req),
+        list: (req) => call(CHANNELS.workList, req),
+        get: (req) => call(CHANNELS.workGet, req),
+        create: (req) => call(CHANNELS.workCreate, req),
+        update: (req) => call(CHANNELS.workUpdate, req),
+        action: (req) => call(CHANNELS.workAction, req),
+        graph: (req) => call(CHANNELS.workGraph, req),
+        edge: (req) => call(CHANNELS.workEdge, req),
+        artifactRead: (req) => call(CHANNELS.workArtifactRead, req),
+        events: (req) => call(CHANNELS.workEvents, req),
+        ask: (req) => call(CHANNELS.workAsk, req),
+        askStatus: (req) => call(CHANNELS.workAskStatus, req),
+        askPromote: (req) => call(CHANNELS.workAskPromote, req),
+        hygiene: (req) => call(CHANNELS.workHygiene, req),
+        mount: (req) => call(CHANNELS.workMount, req),
+        recall: (req) => call(CHANNELS.workRecall, req),
     },
     stream: {
         onBatch: (listener) => {

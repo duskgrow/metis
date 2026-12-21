@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import { existsSync, mkdtempSync } from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import test from 'node:test'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
-import { ACP_ROUTES, METIS_RUNTIME_ROUTES, apply } from '../dist/index.js'
+import {
+  ACP_ROUTES,
+  MAX_WORK_HTTP_BODY_BYTES,
+  METIS_RUNTIME_ROUTES,
+  METIS_WORK_ROUTES,
+  apply,
+} from '../dist/index.js'
 
-test('apply registers every ACP and Metis host runtime route with the fetch router', () => {
+test('apply registers every ACP, Metis host runtime, and Metis Work route lazily without opening SQLite', () => {
   const dir = mkdtempSync(join(tmpdir(), 'metis-acp-route-reg-'))
   const previousHome = process.env.METIS_HOME
   process.env.METIS_HOME = dir
@@ -78,6 +87,161 @@ test('apply registers every ACP and Metis host runtime route with the fetch rout
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionEvents), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionAttachment), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionArtifacts), ['GET'])
+
+    // Verify all 15 exact static Metis Work OS routes are registered
+    for (const path of Object.values(METIS_WORK_ROUTES)) {
+      assert.ok(
+        registered.has(path),
+        `missing fetch route registration for ${path}`,
+      )
+    }
+    assert.equal(Object.keys(METIS_WORK_ROUTES).length, 15)
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.digest), ['GET'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.items), ['GET', 'POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.item), ['GET'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.itemUpdate), ['POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.action), ['POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.graph), ['GET'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.edges), ['POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.artifact), ['GET'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.events), ['GET'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.ask), ['POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.askStatus), ['GET'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.askPromote), ['POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.hygiene), ['POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.mount), ['POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.recall), ['GET'])
+
+    // Critical lazy-open invariant: apply() must NOT eagerly create ledger.sqlite
+    assert.equal(existsSync(join(dir, 'work', 'ledger.sqlite')), false)
+  } finally {
+    for (const dispose of disposers) dispose()
+    if (previousHome === undefined) delete process.env.METIS_HOME
+    else process.env.METIS_HOME = previousHome
+    safeRemoveTree(dir)
+  }
+})
+
+test('fallback ctx.webServer.register enforces 401/403 owner auth and 2 MiB body cap on /api/metis/work/*', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'metis-work-fallback-auth-'))
+  const previousHome = process.env.METIS_HOME
+  process.env.METIS_HOME = dir
+  const handlers = new Map<
+    string,
+    (req: IncomingMessage, res: ServerResponse) => Promise<void> | void
+  >()
+  const disposers: Array<() => void> = []
+
+  type AdmissionResult =
+    | { readonly rejection: 401 | 403 }
+    | { readonly peer: { readonly principal: { readonly kind: string } } }
+
+  let nextAdmission: AdmissionResult = { rejection: 401 }
+
+  const ctx = {
+    webServer: {
+      register: (route: {
+        path: string
+        handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void
+      }) => {
+        handlers.set(route.path, route.handler)
+      },
+    },
+    connection: {
+      admit: () => nextAdmission,
+    },
+    effect: (fn: () => unknown) => {
+      const dispose = fn()
+      if (typeof dispose === 'function') disposers.push(dispose as () => void)
+    },
+  }
+
+  const invokeRoute = async (
+    path: string,
+    method: string,
+    bodyChunks?: readonly Buffer[],
+    headers?: Record<string, string>,
+  ): Promise<{ readonly status: number; readonly headers: Record<string, string>; readonly body: string }> => {
+    const handler = handlers.get(path)
+    assert.ok(handler, `missing fallback handler for ${path}`)
+    const req = Readable.from(bodyChunks ?? []) as unknown as IncomingMessage
+    req.method = method
+    req.url = path
+    req.headers = headers ?? {}
+
+    const resEmitter = new EventEmitter()
+    let status = 200
+    let responseHeaders: Record<string, string> = {}
+    let body = ''
+    let writableEnded = false
+    const res = Object.assign(resEmitter, {
+      destroyed: false,
+      get writableEnded() {
+        return writableEnded
+      },
+      writeHead(code: number, hdrs?: Record<string, string>) {
+        status = code
+        responseHeaders = hdrs ?? {}
+        return res
+      },
+      end(chunk?: string | Buffer) {
+        if (chunk !== undefined) {
+          body += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+        }
+        writableEnded = true
+        resEmitter.emit('close')
+        return res
+      },
+    }) as unknown as ServerResponse
+
+    await handler(req, res)
+    return { status, headers: responseHeaders, body }
+  }
+
+  try {
+    apply(ctx, {})
+
+    for (const path of Object.values(METIS_WORK_ROUTES)) {
+      assert.ok(handlers.has(path), `missing fallback webServer registration for ${path}`)
+    }
+
+    // 1. Unauthenticated (401) rejected on /api/metis/work/* without touching SQLite
+    nextAdmission = { rejection: 401 }
+    const unauth = await invokeRoute(METIS_WORK_ROUTES.digest, 'GET')
+    assert.equal(unauth.status, 401)
+    assert.equal(unauth.body, 'unauthorized')
+    assert.equal(unauth.headers['cache-control'], 'no-store')
+    assert.equal(existsSync(join(dir, 'work', 'ledger.sqlite')), false)
+
+    // 2. Admission 403 rejected
+    nextAdmission = { rejection: 403 }
+    const forbidden = await invokeRoute(METIS_WORK_ROUTES.items, 'GET')
+    assert.equal(forbidden.status, 403)
+    assert.equal(forbidden.body, 'forbidden')
+
+    // 3. Authenticated non-owner principal rejected with 403
+    nextAdmission = { peer: { principal: { kind: 'guest' } } }
+    const nonOwner = await invokeRoute(METIS_WORK_ROUTES.action, 'POST', [
+      Buffer.from(JSON.stringify({ workId: 'wrk_1', action: 'approve' })),
+    ])
+    assert.equal(nonOwner.status, 403)
+    assert.equal(nonOwner.body, 'forbidden')
+    assert.equal(existsSync(join(dir, 'work', 'ledger.sqlite')), false)
+
+    // 4. Owner principal passes through to Work handler (200)
+    nextAdmission = { peer: { principal: { kind: 'owner' } } }
+    const okDigest = await invokeRoute(METIS_WORK_ROUTES.digest, 'GET')
+    assert.equal(okDigest.status, 200)
+    const digestPayload = JSON.parse(okDigest.body) as { ok: boolean }
+    assert.equal(digestPayload.ok, true)
+
+    // 5. Fallback bridge enforces dedicated 2 MiB body cap on /api/metis/work/* -> 413 PAYLOAD_TOO_LARGE
+    const oversizedBuf = Buffer.alloc(MAX_WORK_HTTP_BODY_BYTES + 2048, 'a')
+    const tooLarge = await invokeRoute(METIS_WORK_ROUTES.items, 'POST', [oversizedBuf])
+    assert.equal(tooLarge.status, 413)
+    const tooLargePayload = JSON.parse(tooLarge.body) as { ok: boolean; code: string }
+    assert.equal(tooLargePayload.ok, false)
+    assert.equal(tooLargePayload.code, 'PAYLOAD_TOO_LARGE')
   } finally {
     for (const dispose of disposers) dispose()
     if (previousHome === undefined) delete process.env.METIS_HOME

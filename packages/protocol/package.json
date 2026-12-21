@@ -17,6 +17,10 @@
     "./runtime": {
       "types": "./dist/runtime.d.ts",
       "default": "./dist/runtime.js"
+    },
+    "./work": {
+      "types": "./dist/work.d.ts",
+      "default": "./dist/work.js"
     }
   },
   "scripts": {

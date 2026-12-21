@@ -1,5 +1,7 @@
 import {
+  MetisWorkClientError,
   createMetisRuntimeClient,
+  createMetisWorkClient,
   type RuntimeJsonTransport,
 } from "@metis/client-core";
 import type { MetisNodeHandle, MetisRemoteStream } from "@metis/dsh-adapter";
@@ -9,10 +11,39 @@ import {
   parseHostPromptDeliveryMode,
   parseMetisElicitationAction,
   parseMetisPromptContentParts,
+  parseWorkActionType,
+  parseWorkArtifactKind,
+  parseWorkArtifactLayer,
+  parseWorkAutonomyLevel,
+  parseWorkCadence,
+  parseWorkConflictResolution,
+  parseWorkDecayingReviewRating,
+  parseWorkEdgeKind,
+  parseWorkModelTier,
+  parseWorkStatus,
+  parseWorkWorkspaceDriverKind,
   type HostPermissionMode,
   type HostPromptDeliveryMode,
   type HostSessionSummary,
   type MetisPromptContentPart,
+  type WorkActionArtifactInputDto,
+  type WorkActionRequest,
+  type WorkArtifactId,
+  type WorkArtifactKind,
+  type WorkAskPromoteRequest,
+  type WorkAskQuoteContextDto,
+  type WorkAskRequest,
+  type WorkCreateRequest,
+  type WorkEdgeMutateRequest,
+  type WorkFrictionAckDto,
+  type WorkGuardOverrideDto,
+  type WorkId,
+  type WorkMountId,
+  type WorkMountRequest,
+  type WorkRealityAnchorDto,
+  type WorkRunId,
+  type WorkStatus,
+  type WorkUpdateRequest,
 } from "@metis/protocol";
 import type {
   IpcResult,
@@ -48,6 +79,12 @@ import {
 } from "./node-rpc-helpers.js";
 import {
   buildLegacyAcpPromptBlocks,
+  buildUnsupportedWorkDigest,
+  buildUnsupportedWorkEvents,
+  buildUnsupportedWorkGraph,
+  buildUnsupportedWorkList,
+  buildUnsupportedWorkRecall,
+  buildUnsupportedWorkWriteError,
   convertLegacyAcpSessionEventsResponse,
   convertLegacyAcpSessionSummary,
   convertLegacyDshSessionSummary,
@@ -98,6 +135,79 @@ function createHandleRuntimeClient(handle: MetisNodeHandle) {
     fetchJson: (path, init) => handle.fetchJson(path, init),
   };
   return createMetisRuntimeClient(transport);
+}
+
+function createHandleWorkClient(handle: MetisNodeHandle) {
+  const transport: RuntimeJsonTransport = {
+    fetchJson: (path, init) => handle.fetchJson(path, init),
+  };
+  return createMetisWorkClient(transport);
+}
+
+function parseRawHttpJsonBody(
+  message: string,
+): Record<string, unknown> | undefined {
+  const statusMatch = /\bHTTP (\d{3})\b/u.exec(message);
+  if (!statusMatch) return undefined;
+  const afterStatus = message.slice(statusMatch.index + statusMatch[0].length);
+  const jsonStart = afterStatus.indexOf("{");
+  if (jsonStart === -1) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(afterStatus.slice(jsonStart).trim());
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function extractWorkErrorDetails(
+  raw: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const details: Record<string, unknown> = {};
+  if (isRecord(raw.details)) Object.assign(details, raw.details);
+  for (const key of [
+    "requiredChecklist",
+    "missingChecklistItems",
+    "requiresConfirmation",
+    "dispatched",
+    "recallHits",
+    "bootContext",
+  ]) {
+    if (raw[key] !== undefined) details[key] = raw[key];
+  }
+  return Object.keys(details).length > 0 ? details : undefined;
+}
+
+function toWorkHttpError(error: unknown): IpcResult<never> {
+  if (error instanceof MetisWorkClientError) {
+    const details = extractWorkErrorDetails(
+      error.payload as unknown as Record<string, unknown>,
+    );
+    return {
+      ok: false,
+      code: error.code,
+      error: error.payload.error,
+      ...(details ? { details } : {}),
+    };
+  }
+  if (error instanceof Error) {
+    const rawBody = parseRawHttpJsonBody(error.message);
+    if (rawBody) {
+      const code = strTrim(rawBody, "code");
+      const errMsg =
+        strTrim(rawBody, "error") ?? strTrim(rawBody, "message") ?? error.message;
+      const details = extractWorkErrorDetails(rawBody);
+      if (code) {
+        return {
+          ok: false,
+          code,
+          error: errMsg,
+          ...(details ? { details } : {}),
+        };
+      }
+    }
+  }
+  return toAcpHttpError(error);
 }
 
 function isAcpLegacyTextMime(mimeType: string | undefined): boolean {
@@ -702,6 +812,568 @@ async function dispatchAcp(
   }
 }
 
+function parseOptionalStringList(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+function parseOptionalWorkStatusList(
+  raw: unknown,
+): WorkStatus | readonly WorkStatus[] | undefined {
+  if (typeof raw === "string") {
+    const parts = raw
+      .split(",")
+      .map((s) => parseWorkStatus(s))
+      .filter((s): s is WorkStatus => s !== undefined);
+    if (parts.length === 0) return undefined;
+    return parts.length === 1 ? parts[0] : parts;
+  }
+  if (Array.isArray(raw)) {
+    const parts = raw
+      .map((s) => parseWorkStatus(s))
+      .filter((s): s is WorkStatus => s !== undefined);
+    return parts.length > 0 ? parts : undefined;
+  }
+  return undefined;
+}
+
+function parseOptionalArtifactKindList(
+  raw: unknown,
+): readonly WorkArtifactKind[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const parsed = raw
+    .map((k) => parseWorkArtifactKind(k))
+    .filter((k): k is WorkArtifactKind => k !== undefined);
+  return parsed.length > 0 ? parsed : undefined;
+}
+
+async function dispatchWork(
+  handle: MetisNodeHandle,
+  method: string,
+  p: Record<string, unknown>,
+): Promise<IpcResult<unknown> | undefined> {
+  if (!method.startsWith("work:")) return undefined;
+  const workClient = createHandleWorkClient(handle);
+
+  switch (method) {
+    case "work:digest": {
+      const project = strTrim(p, "project") ?? strTrim(p, "projectKey");
+      const limit = parseIntOpt(p.limit);
+      try {
+        const res = await workClient.getDigest({
+          ...(project ? { project } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+        return ok({ ...res, supported: true as const });
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return ok(buildUnsupportedWorkDigest());
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:list": {
+      const status = parseOptionalWorkStatusList(p.status);
+      const projectKey = strTrim(p, "projectKey") ?? strTrim(p, "project");
+      const cadence = parseWorkCadence(p.cadence);
+      const lens = strTrim(p, "lens");
+      const stale = typeof p.stale === "boolean" ? p.stale : undefined;
+      const q = strTrim(p, "q");
+      const limit = parseIntOpt(p.limit);
+      const includeCards =
+        typeof p.includeCards === "boolean" ? p.includeCards : undefined;
+      try {
+        const res = await workClient.listItems({
+          ...(status !== undefined ? { status } : {}),
+          ...(projectKey ? { projectKey } : {}),
+          ...(cadence ? { cadence } : {}),
+          ...(lens ? { lens } : {}),
+          ...(stale !== undefined ? { stale } : {}),
+          ...(q ? { q } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+          ...(includeCards !== undefined ? { includeCards } : {}),
+        });
+        return ok({ ...res, supported: true as const });
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return ok(buildUnsupportedWorkList());
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:get": {
+      const id = (strTrim(p, "workId") ?? strTrim(p, "id")) as
+        | WorkId
+        | undefined;
+      if (!id) return invalid("missing_work_id");
+      try {
+        return ok(await workClient.getItem({ id }));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:create": {
+      const title = strTrim(p, "title");
+      if (!title) return invalid("missing_work_title");
+      const status = parseWorkStatus(p.status);
+      const cadence = parseWorkCadence(p.cadence);
+      const autonomy = parseWorkAutonomyLevel(p.autonomy);
+      const acceptance = parseOptionalStringList(p.acceptance);
+      const req: WorkCreateRequest = {
+        title,
+        ...(typeof p.summary === "string" ? { summary: p.summary } : {}),
+        ...(typeof p.livingSpec === "string"
+          ? { livingSpec: p.livingSpec }
+          : {}),
+        ...(status ? { status } : {}),
+        ...(cadence ? { cadence } : {}),
+        ...(isRecord(p.cadenceState) ? { cadenceState: p.cadenceState } : {}),
+        ...(autonomy ? { autonomy } : {}),
+        ...(typeof p.prototypeMode === "boolean"
+          ? { prototypeMode: p.prototypeMode }
+          : {}),
+        ...(p.workspaceMountId === null || typeof p.workspaceMountId === "string"
+          ? { workspaceMountId: p.workspaceMountId as WorkMountId | null }
+          : {}),
+        ...(p.projectKey === null || typeof p.projectKey === "string"
+          ? {
+              projectKey:
+                typeof p.projectKey === "string"
+                  ? p.projectKey.trim() || null
+                  : null,
+            }
+          : {}),
+        ...(acceptance ? { acceptance } : {}),
+        ...(Array.isArray(p.anchors)
+          ? { anchors: p.anchors as readonly WorkRealityAnchorDto[] }
+          : {}),
+        ...(isRecord(p.traits) ? { traits: p.traits } : {}),
+        ...(finiteNum(p, "priorityScore") !== undefined
+          ? { priorityScore: finiteNum(p, "priorityScore") }
+          : {}),
+        ...(p.ttlAt === null || typeof p.ttlAt === "string"
+          ? { ttlAt: p.ttlAt }
+          : {}),
+        ...(strTrim(p, "parentId")
+          ? { parentId: strTrim(p, "parentId") as WorkId }
+          : {}),
+        ...(strTrim(p, "runId")
+          ? { runId: strTrim(p, "runId") as WorkRunId }
+          : {}),
+        ...(typeof p.crossesBoundary === "boolean"
+          ? { crossesBoundary: p.crossesBoundary }
+          : {}),
+        ...(finiteNum(p, "estimatedRuns") !== undefined
+          ? { estimatedRuns: finiteNum(p, "estimatedRuns") }
+          : {}),
+        ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
+        ...(isRecord(p.override)
+          ? { override: p.override as unknown as WorkGuardOverrideDto }
+          : {}),
+        ...(typeof p.skipDedup === "boolean" ? { skipDedup: p.skipDedup } : {}),
+      };
+      try {
+        return ok(await workClient.createItem(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:update": {
+      const workId = (strTrim(p, "workId") ?? strTrim(p, "id")) as
+        | WorkId
+        | undefined;
+      if (!workId) return invalid("missing_work_id");
+      const status = parseWorkStatus(p.status);
+      const cadence = parseWorkCadence(p.cadence);
+      const autonomy = parseWorkAutonomyLevel(p.autonomy);
+      const acceptance = parseOptionalStringList(p.acceptance);
+      const req: WorkUpdateRequest = {
+        workId,
+        ...(typeof p.title === "string" ? { title: p.title } : {}),
+        ...(typeof p.summary === "string" ? { summary: p.summary } : {}),
+        ...(typeof p.livingSpec === "string"
+          ? { livingSpec: p.livingSpec }
+          : {}),
+        ...(status ? { status } : {}),
+        ...(cadence ? { cadence } : {}),
+        ...(isRecord(p.cadenceState) ? { cadenceState: p.cadenceState } : {}),
+        ...(autonomy ? { autonomy } : {}),
+        ...(typeof p.prototypeMode === "boolean"
+          ? { prototypeMode: p.prototypeMode }
+          : {}),
+        ...(p.projectKey === null || typeof p.projectKey === "string"
+          ? {
+              projectKey:
+                typeof p.projectKey === "string"
+                  ? p.projectKey.trim() || null
+                  : null,
+            }
+          : {}),
+        ...(acceptance ? { acceptance } : {}),
+        ...(Array.isArray(p.anchors)
+          ? { anchors: p.anchors as readonly WorkRealityAnchorDto[] }
+          : {}),
+        ...(isRecord(p.traits) ? { traits: p.traits } : {}),
+        ...(finiteNum(p, "priorityScore") !== undefined
+          ? { priorityScore: finiteNum(p, "priorityScore") }
+          : {}),
+        ...(p.ttlAt === null || typeof p.ttlAt === "string"
+          ? { ttlAt: p.ttlAt }
+          : {}),
+        ...(parseIntOpt(p.expectedRevision) !== undefined
+          ? { expectedRevision: parseIntOpt(p.expectedRevision) }
+          : {}),
+        ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
+        ...(isRecord(p.override)
+          ? { override: p.override as unknown as WorkGuardOverrideDto }
+          : {}),
+      };
+      try {
+        return ok(await workClient.updateItem(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:action": {
+      const workId = (strTrim(p, "workId") ?? strTrim(p, "id")) as
+        | WorkId
+        | undefined;
+      const action = parseWorkActionType(p.action);
+      if (!workId || !action) return invalid("missing_work_action_fields");
+      const toStatus = parseWorkStatus(p.toStatus);
+      const rating = parseWorkDecayingReviewRating(p.rating);
+      const resolution = parseWorkConflictResolution(p.resolution);
+      const checkedItems = parseOptionalStringList(p.checkedItems);
+      const req: WorkActionRequest = {
+        workId,
+        action,
+        ...(typeof p.reason === "string" ? { reason: p.reason } : {}),
+        ...(typeof p.note === "string" ? { note: p.note } : {}),
+        ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
+        ...(parseIntOpt(p.expectedRevision) !== undefined
+          ? { expectedRevision: parseIntOpt(p.expectedRevision) }
+          : {}),
+        ...(isRecord(p.override)
+          ? { override: p.override as unknown as WorkGuardOverrideDto }
+          : {}),
+        ...(isRecord(p.frictionAck)
+          ? { frictionAck: p.frictionAck as unknown as WorkFrictionAckDto }
+          : {}),
+        ...(checkedItems ? { checkedItems } : {}),
+        ...(toStatus ? { toStatus } : {}),
+        ...(strTrim(p, "targetWorkId")
+          ? { targetWorkId: strTrim(p, "targetWorkId") as WorkId }
+          : {}),
+        ...(strTrim(p, "sourceWorkId")
+          ? { sourceWorkId: strTrim(p, "sourceWorkId") as WorkId }
+          : {}),
+        ...(strTrim(p, "newWorkId")
+          ? { newWorkId: strTrim(p, "newWorkId") as WorkId }
+          : {}),
+        ...(p.supersedeMode === "replace_self" ||
+        p.supersedeMode === "replace_target"
+          ? { supersedeMode: p.supersedeMode }
+          : {}),
+        ...(typeof p.cascade === "boolean" ? { cascade: p.cascade } : {}),
+        ...(p.edgeKind === "discovered_from" || p.edgeKind === "supersedes"
+          ? { edgeKind: p.edgeKind }
+          : {}),
+        ...(typeof p.includeDescendants === "boolean"
+          ? { includeDescendants: p.includeDescendants }
+          : {}),
+        ...(rating ? { rating } : {}),
+        ...(resolution ? { resolution } : {}),
+        ...(isRecord(p.artifact)
+          ? { artifact: p.artifact as unknown as WorkActionArtifactInputDto }
+          : {}),
+        ...(p.ttlAt === null || typeof p.ttlAt === "string"
+          ? { ttlAt: p.ttlAt }
+          : {}),
+        ...(finiteNum(p, "priorityScore") !== undefined
+          ? { priorityScore: finiteNum(p, "priorityScore") }
+          : {}),
+      };
+      try {
+        return ok(await workClient.performAction(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:graph": {
+      const workId = strTrim(p, "workId") as WorkId | undefined;
+      const project = strTrim(p, "project") ?? strTrim(p, "projectKey");
+      const includeTerminal = p.includeTerminal === true;
+      const direction =
+        p.direction === "LR" || p.direction === "TD" ? p.direction : undefined;
+      const limit = parseIntOpt(p.limit);
+      try {
+        const res = await workClient.getGraph({
+          ...(workId ? { workId } : {}),
+          ...(project ? { project } : {}),
+          ...(includeTerminal ? { includeTerminal: true } : {}),
+          ...(direction ? { direction } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+        return ok({ ...res, supported: true as const });
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return ok(buildUnsupportedWorkGraph());
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:edge": {
+      const op = p.op === "add" || p.op === "remove" ? p.op : undefined;
+      const fromId = strTrim(p, "fromId") as WorkId | undefined;
+      const toId = strTrim(p, "toId") as WorkId | undefined;
+      const kind = parseWorkEdgeKind(p.kind);
+      if (!op || !fromId || !toId || !kind) {
+        return invalid("missing_work_edge_fields");
+      }
+      const req: WorkEdgeMutateRequest = {
+        op,
+        fromId,
+        toId,
+        kind,
+        ...(typeof p.reason === "string" ? { reason: p.reason } : {}),
+        ...(strTrim(p, "runId")
+          ? { runId: strTrim(p, "runId") as WorkRunId }
+          : {}),
+        ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
+        ...(isRecord(p.override)
+          ? { override: p.override as unknown as WorkGuardOverrideDto }
+          : {}),
+      };
+      try {
+        return ok(await workClient.mutateEdge(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:artifactRead": {
+      const artifactId = (strTrim(p, "artifactId") ?? strTrim(p, "id")) as
+        | WorkArtifactId
+        | undefined;
+      if (!artifactId) return invalid("missing_artifact_id");
+      const layer = parseWorkArtifactLayer(p.layer);
+      const maxBytes = parseIntOpt(p.maxBytes);
+      try {
+        return ok(
+          await workClient.readArtifact({
+            artifactId,
+            ...(layer ? { layer } : {}),
+            ...(maxBytes !== undefined ? { maxBytes } : {}),
+          }),
+        );
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:events": {
+      const workId = strTrim(p, "workId") as WorkId | undefined;
+      const runId = strTrim(p, "runId") as WorkRunId | undefined;
+      const type = strTrim(p, "type");
+      const afterSeq = parseIntOpt(p.afterSeq);
+      const order =
+        p.order === "asc" || p.order === "desc" ? p.order : undefined;
+      const limit = parseIntOpt(p.limit);
+      try {
+        const res = await workClient.listEvents({
+          ...(workId ? { workId } : {}),
+          ...(runId ? { runId } : {}),
+          ...(type ? { type } : {}),
+          ...(afterSeq !== undefined ? { afterSeq } : {}),
+          ...(order ? { order } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+        return ok({ ...res, supported: true as const });
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return ok(buildUnsupportedWorkEvents());
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:ask": {
+      const workId = (strTrim(p, "workId") ?? strTrim(p, "id")) as
+        | WorkId
+        | undefined;
+      const question = strTrim(p, "question");
+      if (!workId || !question) return invalid("missing_work_ask_fields");
+      const modelTier = parseWorkModelTier(p.modelTier);
+      const req: WorkAskRequest = {
+        workId,
+        question,
+        ...(isRecord(p.quoteContext)
+          ? { quoteContext: p.quoteContext as unknown as WorkAskQuoteContextDto }
+          : {}),
+        ...(strTrim(p, "threadKey")
+          ? { threadKey: strTrim(p, "threadKey") }
+          : {}),
+        ...(modelTier ? { modelTier } : {}),
+        ...(strTrim(p, "executorId")
+          ? { executorId: strTrim(p, "executorId") }
+          : {}),
+        ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
+      };
+      try {
+        return ok(await workClient.askWork(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:askStatus": {
+      const runId = strTrim(p, "runId") as WorkRunId | undefined;
+      if (!runId) return invalid("missing_run_id");
+      try {
+        return ok(await workClient.getAskStatus({ runId }));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:askPromote": {
+      const workId = (strTrim(p, "workId") ?? strTrim(p, "id")) as
+        | WorkId
+        | undefined;
+      const title = strTrim(p, "title");
+      if (!workId || !title) return invalid("missing_work_ask_promote_fields");
+      const mode =
+        p.mode === "note" || p.mode === "spawn_work" ? p.mode : undefined;
+      const cadence = parseWorkCadence(p.cadence);
+      const acceptance = parseOptionalStringList(p.acceptance);
+      const req: WorkAskPromoteRequest = {
+        workId,
+        title,
+        ...(strTrim(p, "runId")
+          ? { runId: strTrim(p, "runId") as WorkRunId }
+          : {}),
+        ...(mode ? { mode } : {}),
+        ...(typeof p.content === "string" ? { content: p.content } : {}),
+        ...(typeof p.summary === "string" ? { summary: p.summary } : {}),
+        ...(typeof p.livingSpec === "string"
+          ? { livingSpec: p.livingSpec }
+          : {}),
+        ...(p.projectKey === null || typeof p.projectKey === "string"
+          ? {
+              projectKey:
+                typeof p.projectKey === "string"
+                  ? p.projectKey.trim() || null
+                  : null,
+            }
+          : {}),
+        ...(typeof p.asChild === "boolean" ? { asChild: p.asChild } : {}),
+        ...(cadence ? { cadence } : {}),
+        ...(acceptance ? { acceptance } : {}),
+        ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
+        ...(typeof p.skipDedup === "boolean" ? { skipDedup: p.skipDedup } : {}),
+      };
+      try {
+        return ok(await workClient.promoteAsk(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:hygiene": {
+      const actor = strTrim(p, "actor");
+      try {
+        return ok(await workClient.runHygiene(actor ? { actor } : {}));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:mount": {
+      const op = p.op === "mount" || p.op === "unmount" ? p.op : undefined;
+      const workId = (strTrim(p, "workId") ?? strTrim(p, "id")) as
+        | WorkId
+        | undefined;
+      if (!op || !workId) return invalid("missing_work_mount_fields");
+      const driver = parseWorkWorkspaceDriverKind(p.driver);
+      const req: WorkMountRequest = {
+        op,
+        workId,
+        ...(driver ? { driver } : {}),
+        ...(strTrim(p, "rootPath") ? { rootPath: strTrim(p, "rootPath") } : {}),
+        ...(typeof p.isolated === "boolean" ? { isolated: p.isolated } : {}),
+        ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
+      };
+      try {
+        return ok(await workClient.mutateMount(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:recall": {
+      const q = strTrim(p, "q");
+      if (!q) return invalid("missing_recall_query");
+      const workId = strTrim(p, "workId") as WorkId | undefined;
+      const project = strTrim(p, "project") ?? strTrim(p, "projectKey");
+      const kinds = parseOptionalArtifactKindList(p.kinds);
+      const onlyFresh =
+        typeof p.onlyFresh === "boolean" ? p.onlyFresh : undefined;
+      const all = typeof p.all === "boolean" ? p.all : undefined;
+      const includeWorks =
+        typeof p.includeWorks === "boolean" ? p.includeWorks : undefined;
+      const limit = parseIntOpt(p.limit);
+      try {
+        const res = await workClient.recall({
+          q,
+          ...(workId ? { workId } : {}),
+          ...(project ? { project } : {}),
+          ...(kinds ? { kinds } : {}),
+          ...(onlyFresh !== undefined ? { onlyFresh } : {}),
+          ...(all !== undefined ? { all } : {}),
+          ...(includeWorks !== undefined ? { includeWorks } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+        return ok({ ...res, supported: true as const });
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return ok(buildUnsupportedWorkRecall(q));
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    default:
+      return undefined;
+  }
+}
+
 async function dispatchConfigAndWorkspace(
   handle: MetisNodeHandle,
   method: string,
@@ -1157,6 +1829,9 @@ export async function dispatchNodeRpc(
   try {
     const acpRes = await dispatchAcp(handle, method, p);
     if (acpRes !== undefined) return acpRes;
+
+    const workRes = await dispatchWork(handle, method, p);
+    if (workRes !== undefined) return workRes;
 
     const secondary = await dispatchConfigAndWorkspace(
       handle,

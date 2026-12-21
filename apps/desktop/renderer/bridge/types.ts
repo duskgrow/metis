@@ -55,6 +55,79 @@ import type {
   SlashCommandSource,
 } from "@metis/protocol/runtime";
 import type {
+  WorkActionArtifactInputDto,
+  WorkActionRequest,
+  WorkActionResponse,
+  WorkActionType,
+  WorkArtifactCasContentDto,
+  WorkArtifactDto,
+  WorkArtifactFreshness,
+  WorkArtifactId,
+  WorkArtifactKind,
+  WorkArtifactLayer,
+  WorkArtifactReadQuery,
+  WorkArtifactReadResponse,
+  WorkAskPromoteRequest,
+  WorkAskPromoteResponse,
+  WorkAskQuoteContextDto,
+  WorkAskRequest,
+  WorkAskResponse,
+  WorkAskStatusQuery,
+  WorkAskStatusResponse,
+  WorkAttentionLevel,
+  WorkAutonomyLevel,
+  WorkCadence,
+  WorkCardActionId,
+  WorkCompiledBootContextDto,
+  WorkConcurrencyPoolDto,
+  WorkConflictResolution,
+  WorkCreateRequest,
+  WorkCreateResponse,
+  WorkDecayingReviewRating,
+  WorkDetailResponse,
+  WorkDigestQuery,
+  WorkDigestResponse,
+  WorkEdgeDto,
+  WorkEdgeKind,
+  WorkEdgeMutateRequest,
+  WorkEdgeMutateResponse,
+  WorkEventDto,
+  WorkEventsQuery,
+  WorkEventsResponse,
+  WorkFrictionAckDto,
+  WorkGlassBoxCardActionDto,
+  WorkGlassBoxCardDto,
+  WorkGlassBoxCardKind,
+  WorkGraphQuery,
+  WorkGraphResponse,
+  WorkHeritageBundleDto,
+  WorkHeritageItemDto,
+  WorkHygieneRequest,
+  WorkHygieneResponse,
+  WorkId,
+  WorkIntakeOutcomeKind,
+  WorkListQuery,
+  WorkListResponse,
+  WorkMemoryHitDto,
+  WorkMountDto,
+  WorkMountId,
+  WorkMountRequest,
+  WorkMountResponse,
+  WorkParentProgressDto,
+  WorkReadyFrontierEntryDto,
+  WorkRecallQuery,
+  WorkRecallResponse,
+  WorkRecordDto,
+  WorkReviewBackpressureDto,
+  WorkRiskLevel,
+  WorkRunDto,
+  WorkRunId,
+  WorkStatus,
+  WorkUpdateRequest,
+  WorkUpdateResponse,
+  WorkWorkspaceDriverKind,
+} from "@metis/protocol/work";
+import type {
   ConfigurableProviderInfo,
   CustomProviderInput,
   ExternalEngineInfo,
@@ -177,6 +250,96 @@ export type {
   SlashCommandListResponse,
   SlashCommandSource,
 };
+
+export type {
+  WorkActionArtifactInputDto,
+  WorkActionRequest,
+  WorkActionResponse,
+  WorkActionType,
+  WorkArtifactCasContentDto,
+  WorkArtifactDto,
+  WorkArtifactFreshness,
+  WorkArtifactId,
+  WorkArtifactKind,
+  WorkArtifactLayer,
+  WorkArtifactReadQuery,
+  WorkArtifactReadResponse,
+  WorkAskPromoteRequest,
+  WorkAskPromoteResponse,
+  WorkAskQuoteContextDto,
+  WorkAskRequest,
+  WorkAskResponse,
+  WorkAskStatusQuery,
+  WorkAskStatusResponse,
+  WorkAttentionLevel,
+  WorkAutonomyLevel,
+  WorkCadence,
+  WorkCardActionId,
+  WorkCompiledBootContextDto,
+  WorkConcurrencyPoolDto,
+  WorkConflictResolution,
+  WorkCreateRequest,
+  WorkCreateResponse,
+  WorkDecayingReviewRating,
+  WorkDetailResponse,
+  WorkDigestQuery,
+  WorkDigestResponse,
+  WorkEdgeDto,
+  WorkEdgeKind,
+  WorkEdgeMutateRequest,
+  WorkEdgeMutateResponse,
+  WorkEventDto,
+  WorkEventsQuery,
+  WorkEventsResponse,
+  WorkFrictionAckDto,
+  WorkGlassBoxCardActionDto,
+  WorkGlassBoxCardDto,
+  WorkGlassBoxCardKind,
+  WorkGraphQuery,
+  WorkGraphResponse,
+  WorkHeritageBundleDto,
+  WorkHeritageItemDto,
+  WorkHygieneRequest,
+  WorkHygieneResponse,
+  WorkId,
+  WorkIntakeOutcomeKind,
+  WorkListQuery,
+  WorkListResponse,
+  WorkMemoryHitDto,
+  WorkMountDto,
+  WorkMountId,
+  WorkMountRequest,
+  WorkMountResponse,
+  WorkParentProgressDto,
+  WorkReadyFrontierEntryDto,
+  WorkRecallQuery,
+  WorkRecallResponse,
+  WorkRecordDto,
+  WorkReviewBackpressureDto,
+  WorkRiskLevel,
+  WorkRunDto,
+  WorkRunId,
+  WorkStatus,
+  WorkUpdateRequest,
+  WorkUpdateResponse,
+  WorkWorkspaceDriverKind,
+};
+
+export interface WorkHostSnapshotState {
+  readonly status:
+    | "idle"
+    | "loading"
+    | "ready"
+    | "unsupported"
+    | "offline"
+    | "error";
+  readonly digest?: WorkDigestResponse;
+  readonly works?: readonly WorkRecordDto[];
+  readonly cardsByWorkId?: Readonly<Record<string, WorkGlassBoxCardDto>>;
+  readonly graph?: WorkGraphResponse;
+  readonly error?: string | null;
+  readonly updatedAtMs?: number;
+}
 
 export type {
   ConfigurableProviderInfo,
@@ -500,6 +663,7 @@ export interface DesktopSnapshot {
     readonly QueuedMessageItem[]
   >;
   workItems: WorkItemPreview[];
+  workByNode?: Record<string, WorkHostSnapshotState>;
   identityFingerprint: string;
   deviceId?: string;
   deviceLabel?: string;
@@ -938,6 +1102,157 @@ export interface RendererBridge {
     listing?: HostFilesListing;
     code?: string;
     error?: string;
+  }>;
+  loadWorkDigest?(
+    nodeId: string,
+    opts?: WorkDigestQuery,
+  ): Promise<WorkHostSnapshotState>;
+  listWorks?(
+    nodeId: string,
+    filter?: WorkListQuery,
+  ): Promise<{
+    ok: boolean;
+    supported?: boolean;
+    works?: readonly WorkRecordDto[];
+    cardsByWorkId?: Readonly<Record<string, WorkGlassBoxCardDto>>;
+    total?: number;
+    error?: string;
+    code?: string;
+  }>;
+  getWorkDetail?(
+    nodeId: string,
+    workId: WorkId,
+  ): Promise<{
+    ok: boolean;
+    detail?: WorkDetailResponse;
+    error?: string;
+    code?: string;
+  }>;
+  createWork?(
+    nodeId: string,
+    req: WorkCreateRequest,
+  ): Promise<{
+    ok: boolean;
+    result?: WorkCreateResponse;
+    error?: string;
+    code?: string;
+  }>;
+  updateWork?(
+    nodeId: string,
+    req: WorkUpdateRequest,
+  ): Promise<{
+    ok: boolean;
+    work?: WorkRecordDto;
+    card?: WorkGlassBoxCardDto;
+    error?: string;
+    code?: string;
+  }>;
+  performWorkAction?(
+    nodeId: string,
+    req: WorkActionRequest,
+  ): Promise<{
+    ok: boolean;
+    result?: WorkActionResponse;
+    error?: string;
+    code?: string;
+    requiredChecklist?: readonly string[];
+    missingChecklistItems?: readonly string[];
+    requiresConfirmation?: boolean;
+  }>;
+  getWorkGraph?(
+    nodeId: string,
+    opts?: WorkGraphQuery,
+  ): Promise<{
+    ok: boolean;
+    supported?: boolean;
+    graph?: WorkGraphResponse;
+    error?: string;
+    code?: string;
+  }>;
+  mutateWorkEdge?(
+    nodeId: string,
+    req: WorkEdgeMutateRequest,
+  ): Promise<{
+    ok: boolean;
+    result?: WorkEdgeMutateResponse;
+    error?: string;
+    code?: string;
+  }>;
+  readWorkArtifact?(
+    nodeId: string,
+    query: WorkArtifactReadQuery,
+  ): Promise<{
+    ok: boolean;
+    data?: WorkArtifactReadResponse;
+    error?: string;
+    code?: string;
+  }>;
+  listWorkEvents?(
+    nodeId: string,
+    query?: WorkEventsQuery,
+  ): Promise<{
+    ok: boolean;
+    supported?: boolean;
+    events?: readonly WorkEventDto[];
+    error?: string;
+    code?: string;
+  }>;
+  askWork?(
+    nodeId: string,
+    req: WorkAskRequest,
+  ): Promise<{
+    ok: boolean;
+    data?: WorkAskResponse;
+    error?: string;
+    code?: string;
+    recallHits?: readonly WorkMemoryHitDto[];
+    bootContext?: WorkCompiledBootContextDto;
+  }>;
+  pollWorkAsk?(
+    nodeId: string,
+    runId: WorkRunId,
+  ): Promise<{
+    ok: boolean;
+    data?: WorkAskStatusResponse;
+    error?: string;
+    code?: string;
+  }>;
+  promoteWorkAsk?(
+    nodeId: string,
+    req: WorkAskPromoteRequest,
+  ): Promise<{
+    ok: boolean;
+    data?: WorkAskPromoteResponse;
+    error?: string;
+    code?: string;
+  }>;
+  runWorkHygiene?(
+    nodeId: string,
+    req?: WorkHygieneRequest,
+  ): Promise<{
+    ok: boolean;
+    report?: WorkHygieneResponse;
+    error?: string;
+    code?: string;
+  }>;
+  mountWorkWorkspace?(
+    nodeId: string,
+    req: WorkMountRequest,
+  ): Promise<{
+    ok: boolean;
+    result?: WorkMountResponse;
+    error?: string;
+    code?: string;
+  }>;
+  recallWorks?(
+    nodeId: string,
+    query: WorkRecallQuery,
+  ): Promise<{
+    ok: boolean;
+    supported?: boolean;
+    data?: WorkRecallResponse;
+    error?: string;
+    code?: string;
   }>;
   reconnectHost(hostId: string): Promise<void>;
   resyncHost(hostId: string): Promise<void>;

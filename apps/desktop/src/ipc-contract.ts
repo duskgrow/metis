@@ -22,6 +22,49 @@ import type {
   MetisPromptResourceLink,
   SlashCommandExecuteResult,
   SlashCommandListResponse,
+  WorkActionRequest,
+  WorkActionResponse,
+  WorkArtifactReadQuery,
+  WorkArtifactReadResponse,
+  WorkAskPromoteRequest,
+  WorkAskPromoteResponse,
+  WorkAskRequest,
+  WorkAskResponse,
+  WorkAskStatusQuery,
+  WorkAskStatusResponse,
+  WorkConcurrencyPoolDto,
+  WorkCreateRequest,
+  WorkCreateResponse,
+  WorkDetailResponse,
+  WorkDigestQuery,
+  WorkDigestResponse,
+  WorkEdgeDto,
+  WorkEdgeMutateRequest,
+  WorkEdgeMutateResponse,
+  WorkEventDto,
+  WorkEventsQuery,
+  WorkEventsResponse,
+  WorkGlassBoxCardDto,
+  WorkGraphQuery,
+  WorkGraphResponse,
+  WorkHygieneRequest,
+  WorkHygieneResponse,
+  WorkId,
+  WorkItemQuery,
+  WorkListQuery,
+  WorkListResponse,
+  WorkMemoryHitDto,
+  WorkMountRequest,
+  WorkMountResponse,
+  WorkReadyFrontierEntryDto,
+  WorkRecallQuery,
+  WorkRecallResponse,
+  WorkRecordDto,
+  WorkReviewBackpressureDto,
+  WorkRunDto,
+  WorkStatus,
+  WorkUpdateRequest,
+  WorkUpdateResponse,
 } from "@metis/protocol";
 import type {
   DesktopAtmosphere,
@@ -193,6 +236,23 @@ export const METIS_IPC_CHANNELS = {
   draftsDelete: "metis:drafts:delete",
   draftsClearHost: "metis:drafts:clearHost",
 
+  workDigest: "metis:work:digest",
+  workList: "metis:work:list",
+  workGet: "metis:work:get",
+  workCreate: "metis:work:create",
+  workUpdate: "metis:work:update",
+  workAction: "metis:work:action",
+  workGraph: "metis:work:graph",
+  workEdge: "metis:work:edge",
+  workArtifactRead: "metis:work:artifactRead",
+  workEvents: "metis:work:events",
+  workAsk: "metis:work:ask",
+  workAskStatus: "metis:work:askStatus",
+  workAskPromote: "metis:work:askPromote",
+  workHygiene: "metis:work:hygiene",
+  workMount: "metis:work:mount",
+  workRecall: "metis:work:recall",
+
   streamBatch: "metis:stream:batch",
 } as const;
 
@@ -206,6 +266,7 @@ export type IpcResult<T> =
       readonly error: string;
       readonly code?: string;
       readonly dirtyCount?: number;
+      readonly details?: Readonly<Record<string, unknown>>;
     };
 
 type RpcRes = Promise<IpcResult<unknown>>;
@@ -898,6 +959,74 @@ export interface DraftClearHostRequest {
   readonly hostId: string;
 }
 
+export interface WorkUnsupportedPayload {
+  readonly supported: false;
+  readonly reason: "NODE_WORK_UNSUPPORTED";
+}
+
+export type WorkDigestIpcResponse =
+  | WorkDigestResponse
+  | (WorkUnsupportedPayload & {
+      readonly generatedAt: string;
+      readonly attentionLevel: "L2";
+      readonly backpressure: WorkReviewBackpressureDto;
+      readonly counts: Readonly<Record<WorkStatus, number>>;
+      readonly topReady: readonly WorkReadyFrontierEntryDto[];
+      readonly pendingReviewCards: readonly WorkGlassBoxCardDto[];
+      readonly conflictCards: readonly WorkGlassBoxCardDto[];
+      readonly staleWorkIds: readonly WorkId[];
+      readonly activeRuns: readonly WorkRunDto[];
+      readonly pool: WorkConcurrencyPoolDto;
+      readonly schemaVersion: number;
+    });
+
+export type WorkListIpcResponse =
+  | (WorkListResponse & { readonly supported?: true })
+  | (WorkUnsupportedPayload & {
+      readonly works: readonly WorkRecordDto[];
+      readonly cardsByWorkId: Readonly<Record<string, WorkGlassBoxCardDto>>;
+      readonly total: number;
+    });
+
+export type WorkGraphIpcResponse =
+  | (WorkGraphResponse & { readonly supported?: true })
+  | (WorkUnsupportedPayload & {
+      readonly works: readonly WorkRecordDto[];
+      readonly edges: readonly WorkEdgeDto[];
+      readonly readyFrontier: readonly WorkReadyFrontierEntryDto[];
+      readonly mermaid: string;
+      readonly counts: Readonly<Record<WorkStatus, number>>;
+    });
+
+export type WorkEventsIpcResponse =
+  | (WorkEventsResponse & { readonly supported?: true })
+  | (WorkUnsupportedPayload & { readonly events: readonly WorkEventDto[] });
+
+export type WorkRecallIpcResponse =
+  | (WorkRecallResponse & { readonly supported?: true })
+  | (WorkUnsupportedPayload & {
+      readonly query: string;
+      readonly onlyFresh: boolean;
+      readonly hits: readonly WorkMemoryHitDto[];
+    });
+
+export interface WorkDigestIpcRequest extends NodeScopedRequest, WorkDigestQuery {}
+export interface WorkListIpcRequest extends NodeScopedRequest, WorkListQuery {}
+export interface WorkGetIpcRequest extends NodeScopedRequest, WorkItemQuery {}
+export interface WorkCreateIpcRequest extends NodeScopedRequest, WorkCreateRequest {}
+export interface WorkUpdateIpcRequest extends NodeScopedRequest, WorkUpdateRequest {}
+export interface WorkActionIpcRequest extends NodeScopedRequest, WorkActionRequest {}
+export interface WorkGraphIpcRequest extends NodeScopedRequest, WorkGraphQuery {}
+export interface WorkEdgeIpcRequest extends NodeScopedRequest, WorkEdgeMutateRequest {}
+export interface WorkArtifactReadIpcRequest extends NodeScopedRequest, WorkArtifactReadQuery {}
+export interface WorkEventsIpcRequest extends NodeScopedRequest, WorkEventsQuery {}
+export interface WorkAskIpcRequest extends NodeScopedRequest, WorkAskRequest {}
+export interface WorkAskStatusIpcRequest extends NodeScopedRequest, WorkAskStatusQuery {}
+export interface WorkAskPromoteIpcRequest extends NodeScopedRequest, WorkAskPromoteRequest {}
+export interface WorkHygieneIpcRequest extends NodeScopedRequest, WorkHygieneRequest {}
+export interface WorkMountIpcRequest extends NodeScopedRequest, WorkMountRequest {}
+export interface WorkRecallIpcRequest extends NodeScopedRequest, WorkRecallQuery {}
+
 export interface MetisDesktopBridge {
   readonly platform: string;
   readonly workbench: { snapshot(): Promise<IpcResult<DesktopPublicSnapshot>> };
@@ -1131,6 +1260,30 @@ export interface MetisDesktopBridge {
     clearHost(
       req: DraftClearHostRequest,
     ): Promise<IpcResult<{ readonly cleared: number }>>;
+  };
+  readonly work: {
+    digest(req: WorkDigestIpcRequest): Promise<IpcResult<WorkDigestIpcResponse>>;
+    list(req: WorkListIpcRequest): Promise<IpcResult<WorkListIpcResponse>>;
+    get(req: WorkGetIpcRequest): Promise<IpcResult<WorkDetailResponse>>;
+    create(req: WorkCreateIpcRequest): Promise<IpcResult<WorkCreateResponse>>;
+    update(req: WorkUpdateIpcRequest): Promise<IpcResult<WorkUpdateResponse>>;
+    action(req: WorkActionIpcRequest): Promise<IpcResult<WorkActionResponse>>;
+    graph(req: WorkGraphIpcRequest): Promise<IpcResult<WorkGraphIpcResponse>>;
+    edge(req: WorkEdgeIpcRequest): Promise<IpcResult<WorkEdgeMutateResponse>>;
+    artifactRead(
+      req: WorkArtifactReadIpcRequest,
+    ): Promise<IpcResult<WorkArtifactReadResponse>>;
+    events(req: WorkEventsIpcRequest): Promise<IpcResult<WorkEventsIpcResponse>>;
+    ask(req: WorkAskIpcRequest): Promise<IpcResult<WorkAskResponse>>;
+    askStatus(
+      req: WorkAskStatusIpcRequest,
+    ): Promise<IpcResult<WorkAskStatusResponse>>;
+    askPromote(
+      req: WorkAskPromoteIpcRequest,
+    ): Promise<IpcResult<WorkAskPromoteResponse>>;
+    hygiene(req: WorkHygieneIpcRequest): Promise<IpcResult<WorkHygieneResponse>>;
+    mount(req: WorkMountIpcRequest): Promise<IpcResult<WorkMountResponse>>;
+    recall(req: WorkRecallIpcRequest): Promise<IpcResult<WorkRecallIpcResponse>>;
   };
   readonly stream: {
     onBatch(listener: (batch: StreamEventBatch) => void): () => void;

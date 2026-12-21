@@ -1,58 +1,149 @@
-# Work 任务能力设计（跨项目、跨会话）
+# Metis Work OS（跨会话、跨项目、跨引擎工作操作系统）
 
-本文档定义内建在 Metis 中的 **Work 任务能力**——它是 Metis 主机与各终端共享的系统级能力，而非一款独立产品。面向代码开发、科研调研、文档写作与个人长期事务，解决“多会话推进长周期工作时上下文断裂、反复提醒、交付难以回溯”的痛点。
+**Metis Work OS** 是内建在 Metis 多主机套件（Desktop、TUI、Mobile、Server、Hub）中的旗舰级共享能力，统一承接软件工程（Code）、项目规划（Project）、人生管理（Life）与持续学习（Learning）四类长期工作推进。它并非独立分发的产品或外部二进制，而是通过唯一 CLI 入口 `metis work`、极轻本地 MCP 服务与 `/api/metis/work/*` 服务端接口无缝融入 Metis 全端体验。
 
-> 边界区分：Work 是 Metis 为所有用户项目提供的**内置产品能力**（数据存放在宿主 `$METIS_HOME/work/`，对目标项目目录零侵入，就像会话历史与权限审批一样融入 Desktop / TUI / Mobile 与 CLI），而不是独立分发的应用，也不等同于 Metis 仓库自身的开发流程。
+相关核心架构决策详见 [ADR 0006（单一状态根）](./decisions/0006-single-state-root-metis-home.md)、[ADR 0008（多引擎 ACP 运行时）](./decisions/0008-multi-engine-acp-runtime.md)、[ADR 0011（统一宿主运行时契约）](./decisions/0011-unified-host-runtime-and-event-contract.md) 与 [ADR 0012（Metis Work OS 微内核架构）](./decisions/0012-metis-work-os-kernel.md)。
 
-## 1. 与底层运行时现有能力的盘点与互补边界
+---
 
-底层 DeepSeek Harness（`0.2.2-rc.5`）已经内置若干任务与会话相关插件，设计 Work 能力时应**直接复用已有能力，只补齐真正缺失的跨会话空白**，避免重复造轮子：
+## 1. 能力边界与单会话原语的互补关系
 
-| 已有底层能力 | 能力范围 | 与 Work 能力的关系 |
+Metis 底层组合的 DeepSeek Harness 运行时与各外部智能体引擎已具备单会话内的执行原语。Metis Work OS 与这些原语严格正交互补，只承接**跨会话、跨项目、跨引擎的长期意图追踪、现实对账与人类注意力保护**：
+
+| 原语层次 | 典型能力 | 职责边界 |
 | --- | --- | --- |
-| `dsh-tool-todo`（`todo_write`） | **单会话内**的轻量步骤清单 | 保留用于单次会话内的小步骤拆解；不替代跨会话持久任务 |
-| `dsh-goal` / `dsh-goal-round-driver` | **单会话内**的多轮自动续跑目标驱动 | 保留作为“单个任务执行期”的自动推进引擎；不是跨会话任务库 |
-| `dsh-agent-team` | 单个主从 **Subagent 树内**的临时任务 DAG | 保留用于单次复杂任务的并行子代理协同；随会话结束而停驻 |
-| `dsh-schedule` | 宿主级定时触发与提醒（RFC 5545） | 保留用于周期提醒与定时触发；可作为未来 Work 的定时跟进触发器 |
-| `dsh-session-query-sqlite` | 工作区内的历史会话全文检索 | 可在“先调查再定性”阶段配合检索历史对话，但缺少结构化意图与交付简报 |
-| `dsh-workspace` | 宿主级工作区实体注册表 | 可作为代码空间（Git / 目录 Space）的直接标识来源 |
+| **单会话内步骤与续航** | `todo_write`、`dsh-goal`（`/goal`）、`dsh-agent-team`、`dsh-schedule` | 服务单次会话内的细粒度步骤拆解、单树子代理协同与周期提醒；随单次执行上下文演进 |
+| **宿主会话与工作区基础** | `dsh-workspace`、统一会话历史与检索 | 管理目录注册、会话流与工作树 diff，作为 Work 延迟挂载与证据回查的基础设施 |
+| **跨会话 Work OS（本文）** | **`Work`（`wrk_`）**、`Run`（`run_`）、`Artifact`（`art_`）、`Event`（`evt_`） | 持久化工作意图、跨项目依赖/冲突图谱、多引擎短窗接力、现实锚点保鲜、玻璃箱决策卡与人机权责边界 |
 
-**明确结论**：底层运行时目前**没有**跨会话、跨项目、带立项动机（Why）、结构化交接（Handoff）、交付体验指南（How to try）与人机权限分离的持久化任务能力。因此：
+顶层持久本体统一命名为 **`Work`**（前缀 `wrk_`），彻底避开多引擎生态中 `task`（子代理委派 / 单会话 Todo / 团队 DAG）与 `goal`（单会话续航驱动）的命名碰撞。
 
-- **先用起来**：单会话内步骤和长任务续跑直接用底层既有的 `todo_write`、`goal` 和 `schedule`，不急于在 M2/M3 早期就重造复杂系统；
-- **内置 Work 能力时**，聚焦它独有的跨会话、跨端（Desktop / TUI / Mobile）持久价值，并做大幅精简。
+---
 
-## 2. 核心设计原则（批判性精简版）
+## 2. 单一状态根与零依赖微内核分层
 
-1. **宿主侧零侵入存储**：数据统一落在 `$METIS_HOME/work/`（SQLite WAL + FTS5 + 托管产物目录），绝不在用户的代码仓库或文档目录写入任何配置文件、`work:<id>` 注释或任务数据库。
-2. **解除对 Git 的硬绑定（`Space` 模型）**：任务归属到三类平等空间——**Git 仓库空间**（多 worktree 自动归一化）、**普通目录空间**（研究/写作目录）、**个人全局空间**（不绑目录的跨项目事务）。
-3. **注意力杠杆（减少人的机械仪式）**：
-   - 默认 `review_policy = auto`：客观验证通过即自动进入 `done`，不逼迫用户逐条手工点击关闭；仅高风险或主观审美类任务标为 `human` 停留在 `review`；
-   - 交付必须给“**如何感受（How to try）**”：人只需要打开“近期完成”按简报抽检体验，而非翻日志猜改了什么；
-   - 发现问题先查历史再定性：区分“原任务未完备（`reopen`）”、“衍生新需求（新建关联卡）”或“既定权衡（WAI）”。
-4. **人机权限硬边界**：Agent 只能查询、提案、拆解、认领、交接与交付；**批准（approve）、推迟、放弃、删除、人工签收与重开仅属 Owner（人）**，绝不向模型暴露。
+### 2.1 零侵入单一状态根
 
-## 3. 数据模型与刻意砍掉的复杂度
+所有 Work OS 持久化状态严格收敛于 `$METIS_HOME/work/`（测试与开发支持参数注入独立状态根，遵守 [ADR 0006](./decisions/0006-single-state-root-metis-home.md)），绝不向用户的代码仓库或文档目录写入配置或隐藏文件：
 
-### 保留的最小核心模型
+```text
+$METIS_HOME/work/
+├── ledger.sqlite               # 单一薄真相账本（SQLite WAL + FTS5 trigram）
+├── artifacts/<sha256[0..2]>/<sha256>  # 不可变内容寻址制品仓（CAS）
+└── scratch/                    # 零工作区（shaping / learning / life）执行隔离目录
+```
 
-- **两级封顶层级**：`Goal`（顶层目标）→ `Task`（可执行子任务）或独立 `Task`，禁止三层及以上嵌套。已批准 `Goal` 下拆出的子 `Task` 默认继承 `todo` 状态，避免重复审批仪式；越界新需求进入 `inbox`。
-- **精简五态**：`inbox`（待人拍板）→ `todo`（已批准待办，自动标出 `depends_on` 阻塞）→ `in_progress`（执行中）→ `review`（仅 `human` 策略或验证失败时停留）→ `done`（默认隐藏在待办外，进“近期完成”抽检）；外加归档态 `deferred` / `dropped`。
-- **四段式卡片结构**（不提前写死易漂移字段）：
-  - `Intent`：稳态标题、立项背景（`why`）、自然语言目标（`goal`）、审阅策略（`auto` / `human`）；
-  - `Plan`：开工时基于真实环境动态生成的执行计划；
-  - `Handoff`：程序在 `turn/end` 零成本自动记录的轨迹 + 模型在交棒/遇阻时写入的决策与避坑笔记；
-  - `Delivery`：变更摘要、`howToExperience` 体验步骤与可选托管产物。
+- **写事务与跨版本保护**：外层写操作采用 `BEGIN IMMEDIATE`，嵌套调用自动升级为 `SAVEPOINT`；打开既有数据库前先执行只读 `schema_migrations` 预检（`?immutable=1` + 必要时 WAL 感知检查），防止低版本进程误打开并破坏高版本 WAL。
+- **中英文全量召回**：全文检索对 `>= 3` 字符词元走 FTS5 `trigram` + BM25 排序，对 `< 3` 字符短词（例如中文二字词 `"学习"`、`"内存"`）自动回退参数化转义 `LIKE` 检索，避免 trigram 短词静默漏召。
 
-### 刻意砍掉/延后的过度设计（反糟粕清单）
+### 2.2 `@metis/work-core` 零依赖隔离边界
 
-- **砍掉前期静态预算门禁**：不在立项阶段写死 `writes` 白名单或固定行数预算（代码演进后极易误杀或被绕过）。
-- **延后 `Batch` 横向分组**：MVP 阶段不做复杂的 `Batch` 实体与 `work_batch_suggest` 审批流；先用简单的轻量 `tag` 满足临时归类，确认真实高频需求后再决定是否升级。
-- **缩减 Agent 工具面**：首版收敛为 7 个核心工具（`work_list`、`work_get`、`work_search`、`work_propose`、`work_split`、`work_handoff`、`work_deliver`；认领可合并在 `work_handoff` 或独立 `work_start`），降低模型工具选择噪音。
-- **直接内聚在 TypeScript 生态**：核心模块 `@metis/work-core` 使用 Node 24 内置 `node:sqlite`（零外部原生编译依赖），同时服务 `Metis Server` 插件、`Metis CLI/TUI` 与 `Metis Desktop/Mobile` 视图，不再维护跨语言桥接。
+微内核实现在 `packages/work-core`（`@metis/work-core`），运行依赖严格为空（仅依赖 `.node-version` 锁定的 Node.js 内置模块与 `node:sqlite`），禁止反向依赖 `@deepseek-ai/*`、`@agentclientprotocol/*` 或任何第三方库，也不声明独立 `bin` 字段；该隔离边界由 `pnpm run verify:contract` 中的 `scanWorkCoreIsolation()` 持续强制门禁（[ADR 0002](./decisions/0002-compose-upstream-runtime-without-forking.md)、[ADR 0012](./decisions/0012-metis-work-os-kernel.md)）。
 
-## 4. 分阶段接入路线
+---
 
-1. **阶段 0（当前）**：先直接复用底层运行时的 `todo_write`、`goal` 与 `schedule` 处理单会话与定时场景，把主精力放在 Metis 多端核心链路（Desktop 打磨、TUI、Mobile）。
-2. **阶段 1（单机可用）**：新增 `packages/work-core`（Node 24 `node:sqlite` WAL + FTS5），接入 `@metis/agent-server`（插件工具 + `turn/end` 自动交接轨迹 + `agent/pre-step` 轻量快照）与 `metis work` CLI。
-3. **阶段 2（多端同步视图）**：在 Metis Desktop、TUI 与 Mobile 接入统一的 Work 收件箱（Owner 快速审批 `inbox`、抽检 `done` 的体验简报、处理 `review` 升级项），通过 Metis Hub 聚合展示多台主机上的待办与交付。
+## 3. 微内核四大核心机制
+
+### 3.1 Ledger（单一薄真相账本）
+
+- **4 个正交核心对象**：
+  - `Work`（`wrk_`）：持久工作意图、验收准则（`acceptance`）、现实锚点（`anchors`）、活规范（`livingSpec`）、可选延迟挂载工作区（`workspaceMountId`）与扩展属性（`traits`）。
+  - `Run`（`run_`）：易逝执行尝试（`execute` / `ask` / `audit` / `router` / `hygiene`），记录执行器标识、上下文水位与未读输入偏移。
+  - `Artifact`（`art_`）：指向 CAS 不可变载荷的结构化制品（`diff` / `decision` / `lesson` / `spec` / `proof` / `digest` / `note`），自带 `l1Summary`、`l2Detail`、依赖锚点（`depAnchors`）与新鲜度（`fresh` / `stale` / `superseded`）。
+  - `Event`（`evt_`）：数据库触发器硬保障只追加、不可改删的全局因果事件日志。
+- **4 条骨干边 + 2 条弱溯源边**：`parent_of`、`blocks`（强防环 DAG）、`supersedes`、`contradicts`，以及弱关联边 `discovered_from`、`relates_to`。
+- **一等节律字段 `cadence`**：`once`（一次性交付）、`recurring`（生活与运维周期稳态）、`decaying`（学习与知识保鲜 FSRS v4.5 遗忘曲线），四域业务属性全部放在 `traits` 与用户态 Lens 中，不污染内核表结构。
+- **8 态状态机**：`shaping → ready → active / blocked → review → done / superseded / composted`。上游终结后自动解锁满足全部前置条件的下游 `blocked` 工作。
+
+### 3.2 Router & Scheduler（确定性调度与全员短窗接力）
+
+- **三级算力配比**：0-Token 确定性程序处理前沿打分、依赖解锁与护栏检查；廉价快模型执行入库分拣与路由批处理；强模型专注攻坚执行与只读审计。
+- **全员状态重建短窗接力**：`router`、`worker`（`execute`）与只读 `qa`（`ask`）均不在长会话中无限压缩历史，而是在上下文触及低水位时落盘结构化产物与状态，开启全新空窗并由确定性编译器从 SQLite 拼装约 `2.8–4.0 KiB` 启动快照（含失败尝试、制品 L1 指针与按需召回指针）。
+- **机械去权与隔离槽**：
+  - `ask` / `audit` / `hygiene` 强制关闭工作区写权并从 MCP 工具面机械裁除 `work_mutate`；
+  - 内置 `N+1` 并发槽位（保留独立人类优先槽），确保人类就地追问永不被后台任务饿死；
+  - 线程订阅直通（`subscriptions`）、越界回流（`handback`）与事务型幂等 `Outbox` 保障消息零丢失。
+
+### 3.3 Guards & Hygiene（图谱卫生与双环演化）
+
+- **防无限拆分 4 硬限**：最大父子深度 `3`、单父节点活跃子节点扇出 `8`、单 `Run` 派生配额 `3`、全局就绪前沿上限 `12`，辅以「动作 ≠ Work」原子粒度门；人类显式 `override` 在同一写事务中记录审计与 `FrictionEvent`。
+- **入库查重与矛盾漏斗**：新建 `Work` 先经 0-Token 跨项目 FTS5 Top-5 粗筛，再经可注入语义分类器给出三元裁决（`distinct` / `duplicate` / `contradicts`）。高置信重复自动合并为 `note` 制品；语义矛盾立即双边冻结为 `blocked`，写入 `contradicts` 边并推送 L3 冲突决策卡。
+- **现实对账、堆肥与遗产继承**：
+  - `reconcileAnchors` 定期校验文件哈希、文件存在性、关联 `Work`/`Artifact` 与外部锚点，将漂移条目与依赖制品传递标为 `stale`，或对已满足锚点自动标记 `auto_resolved`；
+  - `TTL` 到期闲置条目自动进入 `composted` 并取消其活跃运行与订阅；
+  - `supersede` / `compost` 后仍可通过 `extractHeritage` / `inheritHeritage` 跨项目继承技术栈无关的 `decision`、`spec`、`lesson` 制品，排除过时代码 diff。
+
+### 3.4 Attention Firewall（节律防护与玻璃箱 L1/L2/L3 披露）
+
+- **四级节律与审阅背压**：支持 `L0` 静默、`L1` 主动拉取、`L2` 定时 Digest、`L3` 限量安灯；当待人工审阅数量达到阈值（默认 `8`）时，审阅背压阀自动暂停上游 `execute` 派发，空闲算力转入只读审计或图谱保鲜。
+- **玻璃箱三层渐进披露**：
+  - **L1 速览**：徽标、标题、单行增量摘要、风险与可逆性、置信度与一键动作；
+  - **L2 0ms 本地展开**：依据说明、被否决备选与权衡、语义变更块、验证回执与显缝盲区（`seamfulBlindspots`）；
+  - **L3 原始真相穿透**：按需拉取有界 CAS 制品原文、不可变 `Event` 轨迹与工作区真实 Diff；
+  - **防误触确认摩擦（`intentionalFriction`）**：高危不可逆决策以及 `compost`、`supersede`、`resolve_conflict` 等破坏性动作均由服务端强制校验显式确认（`frictionAck` / 完整检查清单），未确认直接返回 HTTP `400`（`INTENTIONAL_FRICTION_REQUIRED`）。
+
+---
+
+## 4. 三条极窄驱动口与 `1.61 KiB` 4 动词本地 MCP
+
+微内核通过三条窄契约接口与宿主基础设施解耦：
+
+1. **`ExecutorPort`（`start / deliver / stop`）**：在 `@metis/agent-server` 中由 `MetisHostExecutorDriver` 适配统一的 `MetisHostRuntime`，无差别驱动内置 DSH 与外部 ACP 引擎（[ADR 0008](./decisions/0008-multi-engine-acp-runtime.md)、[ADR 0011](./decisions/0011-unified-host-runtime-and-event-contract.md)）。
+2. **`WorkspacePort`（延迟 `mount`：`acquire / snapshot / diff / publishReview / syncReview / apply / rollback`）**：创建 `Work` 时不绑定目录，执行前按需挂载。内核内置 `null`（零工作区）、`folder`（普通目录）与最小 `git`（只读元数据与 diff）驱动；服务端挂载入口复用内核路径边界校验，严格拒绝 `\0`、文件系统根目录 `/`、`$METIS_HOME` 与账本 `dataDir`（及其祖先/子目录）。
+3. **`ChannelPort` + 可选 `MemoryPort`**：`ChannelPort` 对接多端卡片渲染与事件输入；`MemoryPort` 默认由 `LedgerMemoryDriver` 直查账本 FTS5 与 1-hop 图邻域（按需过滤 `stale`/`superseded`）。
+
+### 极轻 4 动词本地 stdio MCP
+
+`@metis/work-core` 内置纯 Node.js stdio 本地 MCP 服务（宿主目录服务名 `metis-work`），仅暴露 4 个正交动词：
+
+- `work_query`：读取单个工作、列表、就绪前沿、图谱、Digest、运行状态与订阅；
+- `work_mutate`：创建/更新/状态流转、连边、取代、堆肥、继承、记录制品、挂载工作区与回流交接；
+- `work_recall`：按需链式召回（记忆检索、制品 L1/L2/L3 分层读取、`Event` 与 `Run` 回查）；
+- `work_signal`：记录人类动作、摩擦信号、安灯升级与遗忘曲线复习评分。
+
+完整 4 动词 `{"tools":[...]}` schema 仅 **`1,644 B`（`1.61 KiB`）**，只读角色（`ask`/`qa`/`audit`）机械裁除 `work_mutate` 后仅 **`1,210 B`（`1.18 KiB`）**（单测硬锁 `<= 2.5 KiB`）。在宿主 `12 KiB`（`12,288 B`）跨引擎 MCP 总预算下，为用户的业务 MCP 服务保留超过 86% 的配额空间。
+
+---
+
+## 5. 服务端 HTTP 契约、统一 CLI 与 Desktop 玻璃箱界面
+
+### 5.1 同构协议与精确路径 HTTP API
+
+- **同构契约**：`@metis/protocol/work`（`packages/protocol/src/work.ts`）定义零 `node:*`、零 `@metis/work-core` 依赖的纯 TypeScript 契约，可直接被 Vite 浏览器端与 Node 服务端共享；`@metis/client-core` 导出 `createMetisWorkClient(transport)` 复用 `RuntimeJsonTransport`。
+- **宿主服务与鉴权**：`@metis/agent-server` 中的 `MetisWorkService` 以**懒打开**模式接入宿主（首次收到 `/api/metis/work/*` 请求时才打开 `$METIS_HOME/work/ledger.sqlite`，并在宿主退出时通过 `ctx.effect` 优雅停跑并关闭数据库），所有 15 条精确静态路由均走既有双注册通道并强制 `owner` 鉴权：
+
+| 方法与精确路径 | 职责 |
+| --- | --- |
+| `GET /api/metis/work/digest` | 获取 L2 摘要、状态计数、审阅背压、就绪前沿、冲突/待审卡片、活跃 `Run` 与并发槽状态 |
+| `GET /api/metis/work/items` | 按状态、项目、节律、Lens、陈旧标记或关键词筛选工作项，默认附带预编译决策卡 |
+| `POST /api/metis/work/items` | 经真实入库查重与矛盾漏斗创建工作项（支持零工作区立项） |
+| `GET /api/metis/work/item` | 按 `?id=wrk_...` 返回完整 L1/L2/L3 详情（含父子进度、边、制品、运行、事件、遗产预览与挂载信息） |
+| `POST /api/metis/work/item/update` | 更新字段、活规范、验收条件或执行状态变更（支持乐观锁 `expectedRevision`） |
+| `POST /api/metis/work/action` | 执行一键决策与内核动作（`approve`/`redirect`/`defer`/`takeover`/`reopen`/`transition`/`supersede`/`compost`/`inherit`/`review_rating`/`resolve_conflict`/`add_artifact`），服务端强制 `intentionalFriction` 校验 |
+| `GET /api/metis/work/graph` | 返回跨项目节点、有向边、就绪前沿与已转义无 HTML 标签的 Mermaid DAG |
+| `POST /api/metis/work/edges` | 增删工作边（执行 DAG 环路检查与防拆分护栏） |
+| `GET /api/metis/work/artifact` | 按 `?id=art_...&layer=l1\|l2\|l3` 分层读取制品元数据及有界 CAS 正文 |
+| `GET /api/metis/work/events` | 读取不可变原始因果事件日志 |
+| `POST /api/metis/work/ask` | 发起就地只读 Q&A `Run`（立即返回同步 `recallHits` 与只读 `bootContext`；无可用执行器时诚实返回 HTTP `503 EXECUTOR_UNAVAILABLE`） |
+| `GET /api/metis/work/ask/status` | 轮询 Q&A `Run` 状态、渐进/最终回答与关联事件 |
+| `POST /api/metis/work/ask/promote` | 将 Q&A 发现沉淀为 `note` 制品，或经 `handback`/入库派生带 `discovered_from` 边的新 `Work` |
+| `POST /api/metis/work/hygiene` | 触发锚点现实对账、节律衰减唤醒与 TTL 堆肥清理 |
+| `POST /api/metis/work/mount` | 执行延迟挂载/卸载工作区（复用严格路径边界防护） |
+| `GET /api/metis/work/recall` | 跨工作与制品的 FTS5 + 短词 `LIKE` 全量召回 |
+
+- **明确的 404 语义隔离**：缺失的 Work / Artifact / Run / Edge 资源固定返回 HTTP `404` 且携带 `code: "ERR_NOT_FOUND"`，使 Desktop 端能够精准区分「老版本远端节点尚未支持 Work 路由（无业务错误码的 404 → 诚实降级提示）」与「目标条目不存在」。
+
+### 5.2 统一 `metis work` CLI 与 Desktop 玻璃箱界面
+
+- **唯一命令行入口**：用户与脚本统一通过 `metis work ...` 访问 Work OS（`apps/server/src/cli.ts`），本地节点在线时可走鉴权 HTTP API，离线或运行 `metis work mcp` 时直接操作 `$METIS_HOME/work/ledger.sqlite`。
+- **Desktop 玻璃箱 `WorkView`**：遵循 [Metis 界面设计指南](./design/guide.md) 的 OKLCH 语义令牌与低噪约束，提供决策收件箱、审阅背压条、L1/L2 0ms 本地展开、L3 原始真相抽屉（CAS 制品 / Event 轨迹 / 挂载时复用现有 `DiffView`）、跨项目 Mermaid DAG 视图、破坏性操作确认摩擦弹层以及划词就地只读 Q&A 抽屉。
+
+---
+
+## 6. 可插拔扩展边界
+
+微内核与窄驱动口设计允许在不修改核心表结构与状态机的前提下持续演进：
+
+- **重型外部 VCS 与富 Diff 驱动**：在 `WorkspacePort` 之后按需插拔基于 `$METIS_HOME/work/shadows/` 隔离影子快照的 SVN + `rbt` / Review Board 驱动或高级 Turn Diff 驱动；
+- **领域用户态 Lens**：基于 `cadence` 与 `traits` 在 UI 层叠加 Learning（FSRS 复习节奏）与 Life（弹性周期稳态）专属视图；
+- **多端渠道与独立记忆后端**：通过 `ChannelPort` 接入 TUI / Mobile / IM 轻审批流，并在需要跨设备语义检索时无痛替换 `MemoryPort`。

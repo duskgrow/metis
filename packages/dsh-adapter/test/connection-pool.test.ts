@@ -283,6 +283,122 @@ test('MetisNodeHandle preserves structured HTTP error payloads up to 2048 chars 
   }
 })
 
+test('MetisNodeHandle preserves 3.5 KiB JSON 503 EXECUTOR_UNAVAILABLE payload intact while truncating 5 KiB text/html errors at 2048 chars', async () => {
+  const pool = new MetisNodeConnectionPool()
+  const json503Payload = JSON.stringify({
+    ok: false,
+    code: 'EXECUTOR_UNAVAILABLE',
+    error: 'No read-only Q&A executor is currently configured on this host',
+    dispatched: false,
+    recallHits: Array.from({ length: 6 }, (_, i) => ({
+      source: 'work',
+      id: `wrk_hit_${String(i)}`,
+      workId: `wrk_hit_${String(i)}`,
+      title: `Work item ${String(i)}`,
+      snippet: `Detailed recall context snippet #${String(i)} `.repeat(10),
+      score: 0.9,
+      freshness: 'fresh',
+      provenanceRef: `work://wrk_hit_${String(i)}`,
+    })),
+    bootContext: {
+      role: 'qa',
+      runKind: 'ask',
+      maxBytes: 3277,
+      byteLength: 1400,
+      rotateAtWatermark: 0.45,
+      allowWorkspaceWrite: false,
+      allowedMcpVerbs: ['work_query', 'work_recall', 'work_signal'],
+      systemBrief: 'Read-only ask context brief. '.repeat(35),
+      workId: 'wrk_target_503',
+      rotatedFromRunId: null,
+      failedAttempts: [],
+      recallPointers: [],
+      artifactPointers: [],
+    },
+  })
+  assert.ok(
+    json503Payload.length >= 3400 && json503Payload.length < 32 * 1024,
+    `expected ~3.5 KiB JSON 503 payload, got ${String(json503Payload.length)} chars`,
+  )
+
+  const oversizedHtml = `<html><body>${'E'.repeat(5120)}</body></html>`
+  assert.ok(oversizedHtml.length > 5000)
+
+  const oversizedJson = JSON.stringify({ ok: false, code: 'HUGE', detail: 'J'.repeat(40_000) })
+  assert.ok(oversizedJson.length > 32 * 1024)
+
+  const mockFetch: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    if (url.includes('/work/ask')) {
+      return new Response(json503Payload, {
+        status: 503,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+      })
+    }
+    if (url.includes('/html-502')) {
+      return new Response(oversizedHtml, {
+        status: 502,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      })
+    }
+    return new Response(oversizedJson, {
+      status: 500,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+
+  const handle = await pool.connectNode({
+    nodeId: 'node-json-503',
+    baseUrl: 'http://127.0.0.1:4310',
+    getCookieHeader: () => '',
+    fetchImpl: mockFetch,
+    webSocketImpl: MockWebSocket,
+    maxGetRetries: 0,
+  })
+  try {
+    await assert.rejects(
+      () => handle.fetchJson('/api/metis/work/ask', { method: 'POST' }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error)
+        const jsonPart = err.message.split('HTTP 503: ')[1] ?? ''
+        assert.equal(jsonPart, json503Payload)
+        const parsed = JSON.parse(jsonPart) as {
+          code: string
+          recallHits: unknown[]
+          bootContext: { allowWorkspaceWrite: boolean; workId: string }
+        }
+        assert.equal(parsed.code, 'EXECUTOR_UNAVAILABLE')
+        assert.equal(parsed.recallHits.length, 6)
+        assert.equal(parsed.bootContext.allowWorkspaceWrite, false)
+        assert.equal(parsed.bootContext.workId, 'wrk_target_503')
+        return true
+      },
+    )
+
+    await assert.rejects(
+      () => handle.fetchJson('/api/html-502', { method: 'POST' }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error)
+        const htmlPart = err.message.split('HTTP 502: ')[1] ?? ''
+        assert.equal(htmlPart.length, 2048)
+        return true
+      },
+    )
+
+    await assert.rejects(
+      () => handle.fetchJson('/api/huge-json', { method: 'POST' }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error)
+        const jsonPart = err.message.split('HTTP 500: ')[1] ?? ''
+        assert.equal(jsonPart.length, 32 * 1024)
+        return true
+      },
+    )
+  } finally {
+    await pool.dispose()
+  }
+})
+
 test('MetisNodeHandle and rpcFetch coalesce single-flight 401/403 auth refresh and retry once', async () => {
   const pool = new MetisNodeConnectionPool()
   let currentCookie = 'dsh_sid=expired-cookie'

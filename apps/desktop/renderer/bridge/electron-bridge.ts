@@ -33,6 +33,7 @@ import {
   type SubagentSessionRef,
 } from "./electron-ipc-types";
 import { createElectronSessionActions } from "./electron-session-actions";
+import { createElectronWorkActions } from "./electron-work-actions";
 import {
   buildSessionHistoryCacheEntry,
   createElectronSessionHistoryCache,
@@ -1251,11 +1252,14 @@ export function createElectronBridge(
     if (changed) emit();
   });
 
+  const workActions = createElectronWorkActions(api, state, emit, now);
+
   void refreshLiveState();
 
   const bridge: RendererBridge = {
     ...extra,
     ...sessionActions,
+    ...workActions,
     async getSnapshot() {
       recomputeHostCounts(state);
       projectScopedErrorsToSnapshot(errorStore, state);

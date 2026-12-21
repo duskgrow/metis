@@ -14,6 +14,7 @@ import {
   buildFixtureSnapshot,
   mockCommandsForSession,
 } from "./mock-fixtures";
+import { createMockWorkActions } from "./mock-work";
 import {
   APPROVAL_LABEL,
   appendReceiptMessage,
@@ -134,9 +135,11 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
 
   const worktreesByRepo = buildBaseWorktreesByRepo();
   const extra = createMockExtraActions(state, emit, worktreesByRepo);
+  const mockWork = createMockWorkActions(fixture, state, emit);
 
   const bridge: RendererBridge = {
     ...extra,
+    ...mockWork,
     async getWorkspaceDiff(nodeId, workspaceId, opts) {
       if (opts?.fingerprintOnly) {
         const scope =

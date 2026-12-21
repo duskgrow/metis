@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   AuthorizedDeviceStore,
   METIS_RUNTIME_ROUTES,
+  METIS_WORK_ROUTES,
   type NodeHealthSnapshot,
   type NodePlatform,
   type NodeRegisterPayload,
@@ -198,6 +199,18 @@ import {
   type MetisHostRuntimeLike,
 } from "./work-executor-driver.ts";
 import {
+  MAX_WORK_HTTP_BODY_BYTES,
+  METIS_WORK_ROUTE_DEFS,
+  MetisWorkService,
+  WorkHttpError,
+  buildWorkMermaidGraph,
+  createWorkFetchHandler,
+  enforceWorkIntentionalFriction,
+  type MetisWorkHostRuntimeLike,
+  type MetisWorkServiceOptions,
+  type WorkRouteDef,
+} from "./work-http.ts";
+import {
   createAgyBrainArtifactReader,
   diffSessionArtifacts,
   toMetisSessionArtifact,
@@ -291,7 +304,23 @@ import {
   type WorkspacePathsCheckWireResponse,
 } from "./workspace-git.js";
 
-export { AuthorizedDeviceStore, METIS_RUNTIME_ROUTES } from "@metis/protocol";
+export {
+  AuthorizedDeviceStore,
+  METIS_RUNTIME_ROUTES,
+  METIS_WORK_ROUTES,
+} from "@metis/protocol";
+export {
+  MAX_WORK_HTTP_BODY_BYTES,
+  METIS_WORK_ROUTE_DEFS,
+  MetisWorkService,
+  WorkHttpError,
+  buildWorkMermaidGraph,
+  createWorkFetchHandler,
+  enforceWorkIntentionalFriction,
+  type MetisWorkHostRuntimeLike,
+  type MetisWorkServiceOptions,
+  type WorkRouteDef,
+};
 export {
   ACP_RUNTIME_CAPABILITIES,
   DSH_RUNTIME_CAPABILITIES,
@@ -611,6 +640,7 @@ async function bridgeNodeRequestToFetch(
   res: ServerResponse,
   fallbackPath: string,
   fetchHandler: (request: Request) => Promise<Response>,
+  maxBodyBytes: number = MAX_HOST_RUNTIME_BODY_BYTES,
 ): Promise<void> {
   const ac = new AbortController();
   const onDisconnect = (): void => {
@@ -625,12 +655,36 @@ async function bridgeNodeRequestToFetch(
   res.on("close", onDisconnect);
 
   try {
+    const rawContentLength = req.headers?.["content-length"];
+    const declaredLength =
+      typeof rawContentLength === "string"
+        ? Number.parseInt(rawContentLength, 10)
+        : Array.isArray(rawContentLength) && typeof rawContentLength[0] === "string"
+          ? Number.parseInt(rawContentLength[0], 10)
+          : Number.NaN;
+    if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(413, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+        });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            code: "PAYLOAD_TOO_LARGE",
+            error: "Request body too large",
+          }),
+        );
+      }
+      return;
+    }
+
     const chunks: Buffer[] = [];
     let totalBytes = 0;
     for await (const chunk of req) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       totalBytes += buf.byteLength;
-      if (totalBytes > MAX_HOST_RUNTIME_BODY_BYTES) {
+      if (totalBytes > maxBodyBytes) {
         if (!res.writableEnded && !res.destroyed) {
           res.writeHead(413, {
             "content-type": "application/json; charset=utf-8",
@@ -1036,6 +1090,65 @@ export function apply(
               res,
               def.path,
               hostRuntimeFetchHandler,
+            );
+          },
+        }),
+      );
+    }
+  }
+
+  const workService = new MetisWorkService({
+    metisHome,
+    hostRuntime,
+  });
+  const workFetchHandler = createWorkFetchHandler(workService);
+  ctx.effect?.(() => () => {
+    void workService.dispose();
+  });
+
+  if (typeof ctx.connection?.fetch?.register === "function") {
+    for (const def of METIS_WORK_ROUTE_DEFS) {
+      ctx.connection.fetch.register({
+        path: def.path,
+        methods: [...def.methods],
+        requestBody: "buffered",
+        fetch: workFetchHandler,
+      });
+    }
+  } else if (
+    typeof ctx.connection?.admit === "function" &&
+    typeof ctx.webServer?.register === "function"
+  ) {
+    for (const def of METIS_WORK_ROUTE_DEFS) {
+      ctx.effect?.(() =>
+        ctx.webServer.register({
+          kind: "exact",
+          path: def.path,
+          handler: async (
+            req: IncomingMessage,
+            res: ServerResponse,
+          ): Promise<void> => {
+            const admission = ctx.connection.admit(req);
+            if ("rejection" in admission) {
+              res.writeHead(admission.rejection, {
+                "cache-control": "no-store",
+              });
+              res.end(
+                admission.rejection === 401 ? "unauthorized" : "forbidden",
+              );
+              return;
+            }
+            if (admission.peer?.principal?.kind !== "owner") {
+              res.writeHead(403, { "cache-control": "no-store" });
+              res.end("forbidden");
+              return;
+            }
+            await bridgeNodeRequestToFetch(
+              req,
+              res,
+              def.path,
+              workFetchHandler,
+              MAX_WORK_HTTP_BODY_BYTES,
             );
           },
         }),
