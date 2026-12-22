@@ -9,9 +9,9 @@ import {
 } from "react";
 import {
   Archive,
-  Briefcase,
   ChevronDown,
   ChevronRight,
+  Compass,
   Copy,
   FileDiff,
   Filter,
@@ -23,6 +23,7 @@ import {
   GitFork,
   MessageSquare,
   MoreHorizontal,
+  Package,
   Plus,
   RotateCcw,
   Settings,
@@ -40,7 +41,11 @@ import {
 } from "../bridge/path-utils";
 import { writeClipboardText } from "../bridge/snapshot-utils";
 import { isHostConnecting } from "./host-status-utils";
-import { computeWorkAttentionBadge } from "./work-view-utils";
+import {
+  collectHostWorkMap,
+  computeUnifiedPendingCount,
+  extractWorkWorkspaces,
+} from "./bridge-view-utils";
 import type {
   ActiveWorkspaceContext,
   DesktopSnapshot,
@@ -50,6 +55,8 @@ import type {
   PrimaryTab,
   SessionGroupBy,
   SessionItem,
+  WorkId,
+  WorkRecordDto,
   WorkspaceEntry,
   WorkspaceGitStatus,
   WorkspaceGitWorktreeEntry,
@@ -126,7 +133,17 @@ export interface SidebarProps {
   snapshot: DesktopSnapshot;
   primaryTab: PrimaryTab;
   archiveViewOpen?: boolean;
+  selectedWorkId?: WorkId | null;
   onSelectTab: (tab: PrimaryTab) => void;
+  onSelectWorkId?: (workId: WorkId) => void;
+  onCreateWorkSession?: (
+    work: WorkRecordDto,
+    cwd?: string | null,
+    hostId?: string,
+  ) => void;
+  onOpenWorkspaceCopilot?: (project: string, hostId?: string) => void;
+  onOpenPacks?: () => void;
+  installedPacksCount?: number;
   onOpenArchiveView?: () => void;
   onSelectSession: (id: string) => void;
   onArchiveToggle: (id: string) => void;
@@ -1363,7 +1380,13 @@ export function Sidebar({
   snapshot,
   primaryTab,
   archiveViewOpen = false,
+  selectedWorkId = null,
   onSelectTab,
+  onSelectWorkId,
+  onCreateWorkSession,
+  onOpenWorkspaceCopilot,
+  onOpenPacks,
+  installedPacksCount,
   onOpenArchiveView,
   onSelectSession,
   onDismissUndoArchive,
@@ -2594,6 +2617,7 @@ export function Sidebar({
     onSelectSession,
     handleSelectWorkspace,
     handleOpenWorkspaceFiles,
+    hasOpenWorkspaceFiles: Boolean(onOpenWorkspaceFiles),
     onCreateSession,
     createSessionInWorktree,
     onOpenCreateWorktree,
@@ -2629,6 +2653,7 @@ export function Sidebar({
     onSelectSession,
     handleSelectWorkspace,
     handleOpenWorkspaceFiles,
+    hasOpenWorkspaceFiles: Boolean(onOpenWorkspaceFiles),
     onCreateSession,
     createSessionInWorktree,
     onOpenCreateWorktree,
@@ -3127,7 +3152,12 @@ export function Sidebar({
         paletteHidden: true,
         allowRepeat: false,
         when: (ctx) => {
-          if (!canRunRowAction(ctx) || !isTreeHeaderFocused()) return false;
+          if (
+            !sidebarCmdRef.current.hasOpenWorkspaceFiles ||
+            !canRunRowAction(ctx) ||
+            !isTreeHeaderFocused()
+          )
+            return false;
           const node = resolveFocusedTreeNode();
           return Boolean(
             node &&
@@ -3653,8 +3683,130 @@ export function Sidebar({
       !snapshot.draftSession,
   );
 
+  const workTreeIndex = useMemo(() => {
+    const hasBridgeByHost = new Map<string, boolean>();
+    const bindingsByHost = new Map<string, Readonly<Record<string, WorkId>>>();
+    const worksByHostAndWs = new Map<
+      string,
+      Array<{
+        readonly work: WorkRecordDto;
+        readonly workspaces: readonly string[];
+        readonly mountCwd: string | null;
+      }>
+    >();
+    const unmountedWorks: Array<{
+      readonly hostId: string;
+      readonly hostName: string;
+      readonly hostOffline: boolean;
+      readonly work: WorkRecordDto;
+      readonly boundSessions: SessionItem[];
+    }> = [];
+
+    const needle = filterText.trim().toLowerCase();
+    const statusOrder: Readonly<Record<string, number>> = {
+      blocked: 0,
+      review: 1,
+      active: 2,
+      ready: 3,
+      shaping: 4,
+      done: 5,
+    };
+
+    const sortWorks = <T extends { readonly work: WorkRecordDto }>(list: T[]) =>
+      list.sort((a, b) => {
+        const ra = statusOrder[a.work.status] ?? 9;
+        const rb = statusOrder[b.work.status] ?? 9;
+        if (ra !== rb) return ra - rb;
+        return b.work.updatedAt.localeCompare(a.work.updatedAt);
+      });
+
+    for (const host of scopedHosts) {
+      const hostState = snapshot.workByNode?.[host.id];
+      if (!hostState || hostState.status !== "ready") continue;
+      const workMap = collectHostWorkMap(hostState);
+      const hasBridge = Boolean(hostState.bridge) || workMap.size > 0;
+      if (!hasBridge) continue;
+      hasBridgeByHost.set(host.id, true);
+      const bindings = hostState.bridge?.sessionBindings ?? {};
+      bindingsByHost.set(host.id, bindings);
+
+      const mountByWorkId = new Map<WorkId, string | null>();
+      if (hostState.bridge) {
+        for (const c of hostState.bridge.connectedClusters) {
+          for (const n of c.nodes) {
+            mountByWorkId.set(n.work.id, n.mount?.rootPath ?? null);
+          }
+        }
+        for (const n of hostState.bridge.standaloneWorks) {
+          mountByWorkId.set(n.work.id, n.mount?.rootPath ?? null);
+        }
+      }
+
+      const hostSessions = activeForest.rootSessions.filter(
+        (s) => !s.archived && s.hostId === host.id,
+      );
+
+      for (const work of workMap.values()) {
+        if (work.status === "composted" || work.status === "superseded") {
+          continue;
+        }
+        const workspaces = extractWorkWorkspaces(work);
+        if (needle) {
+          const boundMatch = hostSessions.some(
+            (s) =>
+              bindings[s.id] === work.id &&
+              matchesSessionQuery(s, needle),
+          );
+          const workHay = `${work.title} ${work.summary} ${workspaces.join(" ")}`.toLowerCase();
+          if (!workHay.includes(needle) && !boundMatch) continue;
+        }
+        if (workspaces.length === 0) {
+          const boundSessions = hostSessions.filter(
+            (s) => bindings[s.id] === work.id,
+          );
+          unmountedWorks.push({
+            hostId: host.id,
+            hostName: host.name,
+            hostOffline: offlineHosts.has(host.id),
+            work,
+            boundSessions,
+          });
+          continue;
+        }
+        const primaryWsKey = `${host.id}::${workspaces[0]!.toLowerCase()}`;
+        const bucket = worksByHostAndWs.get(primaryWsKey) ?? [];
+        bucket.push({
+          work,
+          workspaces,
+          mountCwd: mountByWorkId.get(work.id) ?? null,
+        });
+        worksByHostAndWs.set(primaryWsKey, bucket);
+      }
+    }
+
+    for (const bucket of worksByHostAndWs.values()) {
+      sortWorks(bucket);
+    }
+    sortWorks(unmountedWorks);
+
+    return {
+      hasBridgeByHost,
+      bindingsByHost,
+      worksByHostAndWs,
+      unmountedWorks,
+    };
+  }, [
+    activeForest.rootSessions,
+    filterText,
+    offlineHosts,
+    scopedHosts,
+    snapshot.workByNode,
+  ]);
+
   const isMainListEmpty =
-    groupBy === "status" ? statusGroups.length === 0 : projectTree.length === 0;
+    groupBy === "status"
+      ? statusGroups.length === 0
+      : projectTree.length === 0 && workTreeIndex.unmountedWorks.length === 0;
   const allWorkspaceNodeIds = useMemo(
     () => projectTree.map((ws) => ws.nodeId),
     [projectTree],
@@ -3684,8 +3836,8 @@ export function Sidebar({
   ]);
 
   const workAttentionBadge = useMemo(
-    () => computeWorkAttentionBadge(snapshot.workByNode),
-    [snapshot.workByNode],
+    () => computeUnifiedPendingCount(snapshot),
+    [snapshot],
   );
 
   return (
@@ -3713,10 +3865,13 @@ export function Sidebar({
           onClick={() => onSelectTab("work")}
           data-testid="sidebar-tab-work"
         >
-          <Briefcase size={13} />
-          <span>Work</span>
+          <Compass size={13} />
+          <span>控制室</span>
           {workAttentionBadge > 0 && (
-            <span className="sidebar-work-badge tnum">
+            <span
+              className="sidebar-work-badge tnum"
+              data-testid="sidebar-work-badge"
+            >
               {workAttentionBadge}
             </span>
           )}
@@ -3923,539 +4078,872 @@ export function Sidebar({
             </div>
           ))
         ) : (
-          projectTree.map((ws) => {
-            const isCollapsed = collapsedNodes.has(ws.nodeId);
-            const isMenuOpen = groupMenu?.groupKey === ws.key;
-            const isWsCursor = activeTreeFocusId === ws.nodeId;
-            const wsCtx = buildWorkspaceContext(ws);
-            const matchesActiveWs = doesActiveWorkspaceMatchNode(
-              snapshot.activeWorkspace,
-              ws,
-            );
-            const matchesSpecificWt = Boolean(
-              ws.isThreeLevel &&
-                snapshot.activeWorkspace?.worktreePath &&
-                ws.worktrees.some((wt) =>
-                  doesActiveWorkspaceMatchWorktree(
-                    snapshot.activeWorkspace,
-                    ws,
-                    wt,
+          <>
+            {projectTree.map((ws) => {
+              const isCollapsed = collapsedNodes.has(ws.nodeId);
+              const isMenuOpen = groupMenu?.groupKey === ws.key;
+              const isWsCursor = activeTreeFocusId === ws.nodeId;
+              const wsCtx = buildWorkspaceContext(ws);
+              const matchesActiveWs = doesActiveWorkspaceMatchNode(
+                snapshot.activeWorkspace,
+                ws,
+              );
+              const matchesSpecificWt = Boolean(
+                ws.isThreeLevel &&
+                  snapshot.activeWorkspace?.worktreePath &&
+                  ws.worktrees.some((wt) =>
+                    doesActiveWorkspaceMatchWorktree(
+                      snapshot.activeWorkspace,
+                      ws,
+                      wt,
+                    ),
                   ),
-                ),
-            );
-            const isWsActive =
-              isWorkspaceOnlyActive &&
-              matchesActiveWs &&
-              (!matchesSpecificWt || isCollapsed);
-            const isWsCollapsedContext =
-              !isWsActive && isCollapsed && matchesActiveWs;
-            const isEmptyFlat =
-              !ws.isThreeLevel &&
-              ws.flatSessions.length === 0 &&
-              !ws.flatDraft &&
-              !ws.pendingWorktreeDraft;
-            const siblingWtIds = ws.worktrees
-              .filter((w) => w.sessions.length > 0 || Boolean(w.draft))
-              .map((w) => w.nodeId);
-            const pendingBranchLabel =
-              ws.pendingWorktreeDraft?.draftGit?.branchName?.trim() ||
-              "新 Worktree";
+              );
+              const isWsActive =
+                isWorkspaceOnlyActive &&
+                matchesActiveWs &&
+                (!matchesSpecificWt || isCollapsed);
+              const isWsCollapsedContext =
+                !isWsActive && isCollapsed && matchesActiveWs;
+              const hasWorkBridge =
+                workTreeIndex.hasBridgeByHost.get(ws.hostId) === true;
+              const hostBindings =
+                workTreeIndex.bindingsByHost.get(ws.hostId) ?? {};
+              const wsWorkEntries =
+                workTreeIndex.worksByHostAndWs.get(
+                  `${ws.hostId}::${ws.project.toLowerCase()}`,
+                ) ?? [];
+              const allWsRootSessions = ws.isThreeLevel
+                ? ws.worktrees.flatMap((wt) => wt.sessions)
+                : ws.flatSessions;
+              const hostRootSessions = activeForest.rootSessions.filter(
+                (s) => !s.archived && s.hostId === ws.hostId,
+              );
+              const claimedBoundSessionIds = new Set<string>();
+              const wsWorkRows = wsWorkEntries.map((entry) => {
+                const bound = hostRootSessions.filter(
+                  (s) => hostBindings[s.id] === entry.work.id,
+                );
+                for (const s of bound) claimedBoundSessionIds.add(s.id);
+                return { ...entry, boundSessions: bound };
+              });
+              const unboundFlatSessions = ws.flatSessions.filter(
+                (s) => !claimedBoundSessionIds.has(s.id),
+              );
+              const unboundWorktreeSessionsCount = ws.isThreeLevel
+                ? ws.worktrees.reduce(
+                    (acc, wt) =>
+                      acc +
+                      wt.sessions.filter(
+                        (s) => !claimedBoundSessionIds.has(s.id),
+                      ).length +
+                      (wt.draft ? 1 : 0),
+                    0,
+                  )
+                : unboundFlatSessions.length +
+                  (ws.flatDraft ? 1 : 0) +
+                  (ws.pendingWorktreeDraft ? 1 : 0);
+              const unboundNodeKey = `unbound::${ws.key}`;
+              const isUnboundCollapsed = collapsedNodes.has(unboundNodeKey);
+              const isEmptyFlat =
+                !ws.isThreeLevel &&
+                wsWorkRows.length === 0 &&
+                allWsRootSessions.length === 0 &&
+                !ws.flatDraft &&
+                !ws.pendingWorktreeDraft;
+              const siblingWtIds = ws.worktrees
+                .filter((w) => w.sessions.length > 0 || Boolean(w.draft))
+                .map((w) => w.nodeId);
+              const pendingBranchLabel =
+                ws.pendingWorktreeDraft?.draftGit?.branchName?.trim() ||
+                "新 Worktree";
 
-            return (
-              <div
-                key={ws.key}
-                className={`session-group ws-tree-group${isEmptyFlat ? " is-empty" : ""}${ws.hostOffline ? " is-offline" : ""}`}
-                data-empty-workspace={
-                  ws.totalSessionCount === 0 ? "true" : undefined
-                }
-                data-workspace-id={ws.workspaceId}
-              >
+              return (
                 <div
-                  className={`ws-tree-header${isWsActive ? " active" : ""}${isWsCollapsedContext ? " has-active-context" : ""}${isMenuOpen ? " menu-open" : ""}${isWsCursor ? " cursor" : ""}`}
-                  role="button"
-                  tabIndex={0}
-                  aria-expanded={!isCollapsed}
-                  data-tree-node-id={ws.nodeId}
-                  data-tree-node-kind="workspace"
-                  data-active-workspace={matchesActiveWs ? "true" : undefined}
-                  data-focus-primary={
-                    primaryFocusId === ws.nodeId ? "true" : undefined
+                  key={ws.key}
+                  className={`session-group ws-tree-group${isEmptyFlat ? " is-empty" : ""}${ws.hostOffline ? " is-offline" : ""}`}
+                  data-empty-workspace={
+                    ws.totalSessionCount === 0 && wsWorkRows.length === 0
+                      ? "true"
+                      : undefined
                   }
-                  title={ws.cwd || ws.project}
-                  onFocus={() => setFocusedTreeNodeId(ws.nodeId)}
-                  onClick={() => {
-                    setFocusedTreeNodeId(ws.nodeId);
-                    if (wsCtx) handleSelectWorkspace(wsCtx);
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    openWorkspaceGroupMenu(ws, e.clientX, e.clientY);
-                  }}
+                  data-workspace-id={ws.workspaceId}
                 >
-                  <button
-                    type="button"
-                    tabIndex={-1}
-                    className="ws-tree-chevron"
-                    aria-label={
-                      isCollapsed ? `展开 ${ws.project}` : `折叠 ${ws.project}`
+                  <div
+                    className={`ws-tree-header${isWsActive ? " active" : ""}${isWsCollapsedContext ? " has-active-context" : ""}${isMenuOpen ? " menu-open" : ""}${isWsCursor ? " cursor" : ""}`}
+                    role="button"
+                    tabIndex={0}
+                    aria-expanded={!isCollapsed}
+                    data-tree-node-id={ws.nodeId}
+                    data-tree-node-kind="workspace"
+                    data-active-workspace={matchesActiveWs ? "true" : undefined}
+                    data-focus-primary={
+                      primaryFocusId === ws.nodeId ? "true" : undefined
                     }
-                    title={
-                      isCollapsed
-                        ? "展开 (Alt+点击 批量展开)"
-                        : "折叠 (Alt+点击 批量折叠)"
-                    }
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      dismissPeek();
+                    title={ws.cwd || ws.project}
+                    onFocus={() => setFocusedTreeNodeId(ws.nodeId)}
+                    onClick={() => {
                       setFocusedTreeNodeId(ws.nodeId);
-                      toggleNodeCollapsed(
-                        ws.nodeId,
-                        e.altKey ? allWorkspaceNodeIds : undefined,
-                      );
+                      if (wsCtx) handleSelectWorkspace(wsCtx);
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      openWorkspaceGroupMenu(ws, e.clientX, e.clientY);
                     }}
                   >
-                    {isCollapsed ? (
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      className="ws-tree-chevron"
+                      aria-label={
+                        isCollapsed
+                          ? `展开 ${ws.project}`
+                          : `折叠 ${ws.project}`
+                      }
+                      title={
+                        isCollapsed
+                          ? "展开 (Alt+点击 批量展开)"
+                          : "折叠 (Alt+点击 批量折叠)"
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        dismissPeek();
+                        setFocusedTreeNodeId(ws.nodeId);
+                        toggleNodeCollapsed(
+                          ws.nodeId,
+                          e.altKey ? allWorkspaceNodeIds : undefined,
+                        );
+                      }}
+                    >
+                      {isCollapsed ? (
+                        <ChevronRight size={12} />
+                      ) : (
+                        <ChevronDown size={12} />
+                      )}
+                    </button>
+                    <span className="ws-tree-icon" aria-hidden="true">
+                      {ws.isGitRepo ? (
+                        <GitBranch size={13} />
+                      ) : (
+                        <Folder size={13} />
+                      )}
+                    </span>
+                    <span className="ws-tree-name">{ws.project}</span>
+                    {!ws.isLocalHost && (
+                      <span className="ws-host-pill" title={ws.hostName}>
+                        {ws.hostName}
+                      </span>
+                    )}
+                    {hasWorkBridge && onOpenWorkspaceCopilot && !ws.hostOffline && (
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        className="ws-plan-pill"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenWorkspaceCopilot(ws.project, ws.hostId);
+                        }}
+                        data-testid={`sidebar-ws-plan-${ws.project}`}
+                        title={`在控制室中打开 ${ws.project} 规划助手`}
+                      >
+                        规划
+                      </button>
+                    )}
+                    <span className="ws-tree-meta">
+                      {isCollapsed && ws.urgentStatus && (
+                        <span
+                          className={`status-dot ${
+                            ws.urgentStatus === "approval"
+                              ? "dot-approval"
+                              : ws.urgentStatus === "running"
+                                ? "dot-working"
+                                : "dot-unread"
+                          } tree-collapsed-dot`}
+                          title={
+                            ws.urgentStatus === "approval"
+                              ? "有待处理会话"
+                              : ws.urgentStatus === "running"
+                                ? "有运行中会话"
+                                : "有已完成待查看会话"
+                          }
+                          aria-hidden="true"
+                        />
+                      )}
+                      {ws.totalSessionCount > 0 && (
+                        <span className="ws-tree-count tnum">
+                          {ws.totalSessionCount}
+                        </span>
+                      )}
+                    </span>
+                    <div
+                      className="ws-tree-actions"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {wsCtx && onOpenWorkspaceFiles && (
+                        <button
+                          type="button"
+                          className="icon-btn group-files-btn"
+                          disabled={ws.hostOffline}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenWorkspaceFiles(wsCtx);
+                          }}
+                          aria-label={`浏览 ${ws.project} 工作区文件`}
+                          title={
+                            ws.hostOffline ? "节点离线" : "浏览工作区文件 (O)"
+                          }
+                        >
+                          <FolderTree size={12} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="icon-btn group-more-btn"
+                        aria-expanded={isMenuOpen}
+                        aria-haspopup="menu"
+                        aria-label={`项目 ${ws.project} 更多操作`}
+                        title="项目操作"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isMenuOpen) {
+                            setGroupMenu(null);
+                            return;
+                          }
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          openWorkspaceGroupMenu(
+                            ws,
+                            rect.left,
+                            rect.bottom + 4,
+                          );
+                        }}
+                      >
+                        <MoreHorizontal size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn group-add-btn"
+                        disabled={ws.hostOffline}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          expandNodeIds(getWorkspaceSessionExpandIds(ws));
+                          onCreateSession(ws.hostId, ws.project);
+                        }}
+                        aria-label={`在 ${ws.project} 新建会话`}
+                        title={ws.hostOffline ? "节点离线" : "新建会话"}
+                      >
+                        <Plus size={12} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {!isCollapsed && (
+                    <>
+                      {wsWorkRows.length > 0 && (
+                        <div
+                          className="sidebar-ws-works"
+                          role="group"
+                          data-testid={`sidebar-ws-works-${ws.project}`}
+                        >
+                          {wsWorkRows.map((entry) => {
+                            const isActiveWork =
+                              !archiveViewOpen &&
+                              primaryTab === "work" &&
+                              selectedWorkId === entry.work.id;
+                            return (
+                              <div
+                                key={entry.work.id}
+                                className="sidebar-work-node"
+                              >
+                                <div
+                                  className={`sidebar-work-row${isActiveWork ? " active" : ""}`}
+                                  data-testid={`sidebar-work-row-${entry.work.id}`}
+                                  data-work-id={entry.work.id}
+                                >
+                                  <button
+                                    type="button"
+                                    className="sidebar-work-main"
+                                    onClick={() =>
+                                      onSelectWorkId?.(entry.work.id)
+                                    }
+                                    title={entry.work.title}
+                                  >
+                                    <span
+                                      className={`work-status-dot status-${entry.work.status}`}
+                                      aria-hidden="true"
+                                    />
+                                    <span className="sidebar-work-title">
+                                      {entry.work.title}
+                                    </span>
+                                    {entry.workspaces.length > 1 && (
+                                      <span
+                                        className="sidebar-work-xws tnum"
+                                        title={`关联空间：${entry.workspaces.join("、")}`}
+                                      >
+                                        +{entry.workspaces.length - 1}
+                                      </span>
+                                    )}
+                                  </button>
+                                  {onCreateWorkSession && (
+                                    <button
+                                      type="button"
+                                      className="icon-btn sidebar-work-add-btn"
+                                      disabled={ws.hostOffline}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onCreateWorkSession(
+                                          entry.work,
+                                          entry.mountCwd ?? ws.cwd ?? null,
+                                          ws.hostId,
+                                        );
+                                      }}
+                                      aria-label={`在「${entry.work.title}」下新建对话`}
+                                      title={
+                                        ws.hostOffline
+                                          ? "节点离线"
+                                          : "在此事项下新建对话"
+                                      }
+                                      data-testid={`sidebar-work-add-session-${entry.work.id}`}
+                                    >
+                                      <Plus size={11} />
+                                    </button>
+                                  )}
+                                </div>
+                                {entry.boundSessions.length > 0 && (
+                                  <div
+                                    className="sidebar-work-sessions"
+                                    role="group"
+                                    data-testid={`sidebar-work-sessions-${entry.work.id}`}
+                                  >
+                                    {entry.boundSessions.map((s) =>
+                                      renderSessionWithSubagents(s, true, false),
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {wsWorkRows.length > 0 ? (
+                        unboundWorktreeSessionsCount > 0 && (
+                          <div
+                            className="sidebar-unbound-section"
+                            data-testid={`sidebar-unbound-sessions-${ws.project}`}
+                          >
+                            <button
+                              type="button"
+                              className="sidebar-unbound-head"
+                              aria-expanded={!isUnboundCollapsed}
+                              onClick={() =>
+                                toggleNodeCollapsed(unboundNodeKey)
+                              }
+                            >
+                              {isUnboundCollapsed ? (
+                                <ChevronRight size={11} aria-hidden="true" />
+                              ) : (
+                                <ChevronDown size={11} aria-hidden="true" />
+                              )}
+                              <span>独立对话</span>
+                              <span className="sidebar-unbound-count tnum">
+                                {unboundWorktreeSessionsCount}
+                              </span>
+                            </button>
+                            {!isUnboundCollapsed &&
+                              (ws.isThreeLevel ? (
+                                <div className="tree-children" role="group">
+                                  {ws.worktrees.map((wt) => {
+                                    const wtUnbound = wt.sessions.filter(
+                                      (s) => !claimedBoundSessionIds.has(s.id),
+                                    );
+                                    if (wtUnbound.length === 0 && !wt.draft) {
+                                      return null;
+                                    }
+                                    return (
+                                      <div
+                                        key={wt.nodeId}
+                                        className="tree-wt-sessions"
+                                      >
+                                        {wt.draft &&
+                                          renderRow(wt.draft, false, true)}
+                                        {wtUnbound.map((s) =>
+                                          renderSessionWithSubagents(
+                                            s,
+                                            true,
+                                            true,
+                                          ),
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                  {ws.pendingWorktreeDraft &&
+                                    renderRow(
+                                      ws.pendingWorktreeDraft,
+                                      false,
+                                      true,
+                                    )}
+                                </div>
+                              ) : (
+                                <div className="ws-flat-sessions">
+                                  {ws.pendingWorktreeDraft &&
+                                    renderRow(
+                                      ws.pendingWorktreeDraft,
+                                      false,
+                                      true,
+                                    )}
+                                  {ws.flatDraft &&
+                                    renderRow(ws.flatDraft, false, false)}
+                                  {unboundFlatSessions.map((s) =>
+                                    renderSessionWithSubagents(s, true, false),
+                                  )}
+                                </div>
+                              ))}
+                          </div>
+                        )
+                      ) : ws.isThreeLevel ? (
+                        <div className="tree-children" role="group">
+                          {ws.worktrees.map((wt) => {
+                            const wtHasChildren =
+                              wt.sessions.length > 0 || Boolean(wt.draft);
+                            const wtCollapsed =
+                              wtHasChildren && collapsedNodes.has(wt.nodeId);
+                            const isWtMenuOpen =
+                              worktreeMenu?.nodeId === wt.nodeId;
+                            const isWtCursor = activeTreeFocusId === wt.nodeId;
+                            const wtCtx = buildWorktreeContext(ws, wt);
+                            const isWtActive =
+                              isWorkspaceOnlyActive &&
+                              doesActiveWorkspaceMatchWorktree(
+                                snapshot.activeWorkspace,
+                                ws,
+                                wt,
+                              );
+                            const isExternal =
+                              !wt.worktree.isMain && !wt.worktree.isManaged;
+
+                            return (
+                              <div
+                                key={wt.nodeId}
+                                className="wt-tree-branch"
+                                data-worktree-main={
+                                  wt.worktree.isMain ? "true" : undefined
+                                }
+                                data-worktree-managed={
+                                  wt.worktree.isManaged ? "true" : undefined
+                                }
+                              >
+                                <div
+                                  className={`wt-tree-row${isWtActive ? " active" : ""}${isWtMenuOpen ? " menu-open" : ""}${isWtCursor ? " cursor" : ""}`}
+                                  role="button"
+                                  tabIndex={0}
+                                  aria-expanded={
+                                    wtHasChildren ? !wtCollapsed : undefined
+                                  }
+                                  data-tree-node-id={wt.nodeId}
+                                  data-tree-node-kind="worktree"
+                                  data-focus-primary={
+                                    primaryFocusId === wt.nodeId
+                                      ? "true"
+                                      : undefined
+                                  }
+                                  title={wt.worktree.path || wt.label}
+                                  onFocus={() => setFocusedTreeNodeId(wt.nodeId)}
+                                  onClick={() => {
+                                    setFocusedTreeNodeId(wt.nodeId);
+                                    if (wtCtx) handleSelectWorkspace(wtCtx);
+                                  }}
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    openWorktreeRowMenu(
+                                      ws,
+                                      wt,
+                                      e.clientX,
+                                      e.clientY,
+                                    );
+                                  }}
+                                >
+                                  {wtHasChildren ? (
+                                    <button
+                                      type="button"
+                                      tabIndex={-1}
+                                      className="wt-tree-chevron"
+                                      aria-label={
+                                        wtCollapsed
+                                          ? `展开 ${wt.label}`
+                                          : `折叠 ${wt.label}`
+                                      }
+                                      title={wtCollapsed ? "展开" : "折叠"}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        dismissPeek();
+                                        setFocusedTreeNodeId(wt.nodeId);
+                                        toggleNodeCollapsed(
+                                          wt.nodeId,
+                                          e.altKey ? siblingWtIds : undefined,
+                                        );
+                                      }}
+                                    >
+                                      {wtCollapsed ? (
+                                        <ChevronRight size={11} />
+                                      ) : (
+                                        <ChevronDown size={11} />
+                                      )}
+                                    </button>
+                                  ) : (
+                                    <span
+                                      className="wt-tree-chevron is-empty"
+                                      aria-hidden="true"
+                                    />
+                                  )}
+                                  <span
+                                    className={`wt-tree-icon${wt.worktree.isMain ? " is-main" : wt.worktree.isManaged ? " is-managed" : " is-external"}`}
+                                    aria-hidden="true"
+                                  >
+                                    {wt.worktree.isMain ? (
+                                      <Folder size={12} />
+                                    ) : (
+                                      <GitFork size={12} />
+                                    )}
+                                  </span>
+                                  <span
+                                    className={`wt-tree-label${!wt.worktree.isMain ? " mono" : ""}`}
+                                  >
+                                    {wt.label}
+                                  </span>
+                                  {wt.worktree.isMain && wt.branchLabel && (
+                                    <span
+                                      className="wt-main-branch mono"
+                                      title={wt.branchLabel}
+                                    >
+                                      {wt.branchLabel}
+                                    </span>
+                                  )}
+                                  {isExternal && (
+                                    <span
+                                      className="wt-external-tag"
+                                      title={`外部 Worktree · ${wt.worktree.path}`}
+                                    >
+                                      外部
+                                    </span>
+                                  )}
+                                  <span className="wt-tree-meta">
+                                    {wtCollapsed && wt.urgentStatus && (
+                                      <span
+                                        className={`status-dot ${
+                                          wt.urgentStatus === "approval"
+                                            ? "dot-approval"
+                                            : wt.urgentStatus === "running"
+                                              ? "dot-working"
+                                              : "dot-unread"
+                                        } tree-collapsed-dot`}
+                                        title={
+                                          wt.urgentStatus === "approval"
+                                            ? "有待处理会话"
+                                            : wt.urgentStatus === "running"
+                                              ? "有运行中会话"
+                                              : "有已完成待查看会话"
+                                        }
+                                        aria-hidden="true"
+                                      />
+                                    )}
+                                    {wt.sessions.length > 0 && (
+                                      <span className="wt-tree-count tnum">
+                                        {wt.sessions.length}
+                                      </span>
+                                    )}
+                                  </span>
+                                  <div
+                                    className="wt-tree-actions"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    {wtCtx && onOpenWorkspaceFiles && (
+                                      <button
+                                        type="button"
+                                        className="icon-btn group-files-btn"
+                                        disabled={ws.hostOffline}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleOpenWorkspaceFiles(wtCtx);
+                                        }}
+                                        aria-label={`浏览 ${wt.label} 工作区文件`}
+                                        title={
+                                          ws.hostOffline
+                                            ? "节点离线"
+                                            : "浏览工作区文件 (O)"
+                                        }
+                                      >
+                                        <FolderTree size={12} />
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="icon-btn group-more-btn"
+                                      aria-expanded={isWtMenuOpen}
+                                      aria-haspopup="menu"
+                                      aria-label={`Worktree ${wt.label} 更多操作`}
+                                      title="Worktree 操作"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (isWtMenuOpen) {
+                                          setWorktreeMenu(null);
+                                          return;
+                                        }
+                                        const rect =
+                                          e.currentTarget.getBoundingClientRect();
+                                        openWorktreeRowMenu(
+                                          ws,
+                                          wt,
+                                          rect.left,
+                                          rect.bottom + 4,
+                                        );
+                                      }}
+                                    >
+                                      <MoreHorizontal size={12} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="icon-btn group-add-btn"
+                                      disabled={ws.hostOffline}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        expandNodeIds([ws.nodeId, wt.nodeId]);
+                                        createSessionInWorktree(
+                                          ws.hostId,
+                                          ws.project,
+                                          wt.worktree.isMain
+                                            ? { mode: "local" }
+                                            : {
+                                                mode: "existing-worktree",
+                                                worktreePath: wt.worktree.path,
+                                                worktreeBranch:
+                                                  wt.worktree.branch ||
+                                                  undefined,
+                                                isManagedWorktree:
+                                                  wt.worktree.isManaged,
+                                              },
+                                        );
+                                      }}
+                                      aria-label={`在 ${wt.label} 新建会话`}
+                                      title={
+                                        ws.hostOffline
+                                          ? "节点离线"
+                                          : wt.worktree.isMain
+                                            ? "在主仓新建会话"
+                                            : "在此 Worktree 新建会话"
+                                      }
+                                    >
+                                      <Plus size={12} />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {wtHasChildren && !wtCollapsed && (
+                                  <div className="tree-wt-sessions">
+                                    {wt.draft && renderRow(wt.draft, false, true)}
+                                    {wt.sessions.map((s) =>
+                                      renderSessionWithSubagents(s, true, true),
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                          {ws.pendingWorktreeDraft && (
+                            <div className="wt-pending-slot">
+                              <div className="wt-pending-header">
+                                <GitFork
+                                  size={11}
+                                  className="wt-pending-icon"
+                                  aria-hidden="true"
+                                />
+                                <span className="wt-pending-label mono">
+                                  + {pendingBranchLabel}
+                                </span>
+                              </div>
+                              <div className="tree-wt-sessions">
+                                {renderRow(ws.pendingWorktreeDraft, false, true)}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      ) : isEmptyFlat ? (
+                        <div className="session-group-empty-hint">
+                          <span>暂无会话</span>
+                          {wsCtx && onOpenWorkspaceFiles && !ws.hostOffline && (
+                            <>
+                              <span
+                                className="session-group-empty-sep"
+                                aria-hidden="true"
+                              >
+                                ·
+                              </span>
+                              <button
+                                type="button"
+                                className="session-group-empty-link"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenWorkspaceFiles(wsCtx);
+                                }}
+                              >
+                                浏览文件
+                              </button>
+                            </>
+                          )}
+                          {!ws.hostOffline && (
+                            <>
+                              <span
+                                className="session-group-empty-sep"
+                                aria-hidden="true"
+                              >
+                                ·
+                              </span>
+                              <button
+                                type="button"
+                                className="session-group-empty-link"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  expandNodeIds(
+                                    getWorkspaceSessionExpandIds(ws),
+                                  );
+                                  onCreateSession(ws.hostId, ws.project);
+                                }}
+                              >
+                                新建会话
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="ws-flat-sessions">
+                          {ws.pendingWorktreeDraft && (
+                            <div className="wt-pending-slot">
+                              <div className="wt-pending-header">
+                                <GitFork
+                                  size={11}
+                                  className="wt-pending-icon"
+                                  aria-hidden="true"
+                                />
+                                <span className="wt-pending-label mono">
+                                  + {pendingBranchLabel}
+                                </span>
+                              </div>
+                              {renderRow(ws.pendingWorktreeDraft, false, true)}
+                            </div>
+                          )}
+                          {ws.flatDraft && renderRow(ws.flatDraft, false, false)}
+                          {ws.flatSessions.map((s) =>
+                            renderSessionWithSubagents(s, true, false),
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              );
+            })}
+
+            {workTreeIndex.unmountedWorks.length > 0 && (
+              <div
+                className="session-group ws-tree-group sidebar-unmounted-group"
+                data-testid="sidebar-unmounted-works-group"
+              >
+                <button
+                  type="button"
+                  className="ws-tree-header sidebar-unmounted-header"
+                  aria-expanded={!collapsedNodes.has("unmounted::works")}
+                  onClick={() => toggleNodeCollapsed("unmounted::works")}
+                >
+                  <span className="ws-tree-chevron" aria-hidden="true">
+                    {collapsedNodes.has("unmounted::works") ? (
                       <ChevronRight size={12} />
                     ) : (
                       <ChevronDown size={12} />
                     )}
-                  </button>
+                  </span>
                   <span className="ws-tree-icon" aria-hidden="true">
-                    {ws.isGitRepo ? (
-                      <GitBranch size={13} />
-                    ) : (
-                      <Folder size={13} />
-                    )}
+                    <Compass size={13} />
                   </span>
-                  <span className="ws-tree-name">{ws.project}</span>
-                  {!ws.isLocalHost && (
-                    <span className="ws-host-pill" title={ws.hostName}>
-                      {ws.hostName}
-                    </span>
-                  )}
+                  <span className="ws-tree-name">未绑定目录</span>
                   <span className="ws-tree-meta">
-                    {isCollapsed && ws.urgentStatus && (
-                      <span
-                        className={`status-dot ${
-                          ws.urgentStatus === "approval"
-                            ? "dot-approval"
-                            : ws.urgentStatus === "running"
-                              ? "dot-working"
-                              : "dot-unread"
-                        } tree-collapsed-dot`}
-                        title={
-                          ws.urgentStatus === "approval"
-                            ? "有待处理会话"
-                            : ws.urgentStatus === "running"
-                              ? "有运行中会话"
-                              : "有已完成待查看会话"
-                        }
-                        aria-hidden="true"
-                      />
-                    )}
-                    {ws.totalSessionCount > 0 && (
-                      <span className="ws-tree-count tnum">
-                        {ws.totalSessionCount}
-                      </span>
-                    )}
+                    <span className="ws-tree-count tnum">
+                      {workTreeIndex.unmountedWorks.length}
+                    </span>
                   </span>
-                  <div
-                    className="ws-tree-actions"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    {wsCtx && (
-                      <button
-                        type="button"
-                        className="icon-btn group-files-btn"
-                        disabled={ws.hostOffline}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleOpenWorkspaceFiles(wsCtx);
-                        }}
-                        aria-label={`浏览 ${ws.project} 工作区文件`}
-                        title={ws.hostOffline ? "节点离线" : "浏览工作区文件 (O)"}
-                      >
-                        <FolderTree size={12} />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="icon-btn group-more-btn"
-                      aria-expanded={isMenuOpen}
-                      aria-haspopup="menu"
-                      aria-label={`项目 ${ws.project} 更多操作`}
-                      title="项目操作"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (isMenuOpen) {
-                          setGroupMenu(null);
-                          return;
-                        }
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        openWorkspaceGroupMenu(
-                          ws,
-                          rect.left,
-                          rect.bottom + 4,
-                        );
-                      }}
-                    >
-                      <MoreHorizontal size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-btn group-add-btn"
-                      disabled={ws.hostOffline}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        expandNodeIds(getWorkspaceSessionExpandIds(ws));
-                        onCreateSession(ws.hostId, ws.project);
-                      }}
-                      aria-label={`在 ${ws.project} 新建会话`}
-                      title={ws.hostOffline ? "节点离线" : "新建会话"}
-                    >
-                      <Plus size={12} />
-                    </button>
-                  </div>
-                </div>
-
-                {!isCollapsed &&
-                  (ws.isThreeLevel ? (
-                    <div className="tree-children" role="group">
-                      {ws.worktrees.map((wt) => {
-                        const wtHasChildren =
-                          wt.sessions.length > 0 || Boolean(wt.draft);
-                        const wtCollapsed =
-                          wtHasChildren && collapsedNodes.has(wt.nodeId);
-                        const isWtMenuOpen = worktreeMenu?.nodeId === wt.nodeId;
-                        const isWtCursor = activeTreeFocusId === wt.nodeId;
-                        const wtCtx = buildWorktreeContext(ws, wt);
-                        const isWtActive =
-                          isWorkspaceOnlyActive &&
-                          doesActiveWorkspaceMatchWorktree(
-                            snapshot.activeWorkspace,
-                            ws,
-                            wt,
-                          );
-                        const isExternal =
-                          !wt.worktree.isMain && !wt.worktree.isManaged;
-
-                        return (
+                </button>
+                {!collapsedNodes.has("unmounted::works") && (
+                  <div className="sidebar-ws-works" role="group">
+                    {workTreeIndex.unmountedWorks.map((entry) => {
+                      const isActiveWork =
+                        !archiveViewOpen &&
+                        primaryTab === "work" &&
+                        selectedWorkId === entry.work.id;
+                      return (
+                        <div key={entry.work.id} className="sidebar-work-node">
                           <div
-                            key={wt.nodeId}
-                            className="wt-tree-branch"
-                            data-worktree-main={
-                              wt.worktree.isMain ? "true" : undefined
-                            }
-                            data-worktree-managed={
-                              wt.worktree.isManaged ? "true" : undefined
-                            }
+                            className={`sidebar-work-row${isActiveWork ? " active" : ""}`}
+                            data-testid={`sidebar-work-row-${entry.work.id}`}
+                            data-work-id={entry.work.id}
                           >
-                            <div
-                              className={`wt-tree-row${isWtActive ? " active" : ""}${isWtMenuOpen ? " menu-open" : ""}${isWtCursor ? " cursor" : ""}`}
-                              role="button"
-                              tabIndex={0}
-                              aria-expanded={
-                                wtHasChildren ? !wtCollapsed : undefined
-                              }
-                              data-tree-node-id={wt.nodeId}
-                              data-tree-node-kind="worktree"
-                              data-focus-primary={
-                                primaryFocusId === wt.nodeId
-                                  ? "true"
-                                  : undefined
-                              }
-                              title={wt.worktree.path || wt.label}
-                              onFocus={() => setFocusedTreeNodeId(wt.nodeId)}
-                              onClick={() => {
-                                setFocusedTreeNodeId(wt.nodeId);
-                                if (wtCtx) handleSelectWorkspace(wtCtx);
-                              }}
-                              onContextMenu={(e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                openWorktreeRowMenu(
-                                  ws,
-                                  wt,
-                                  e.clientX,
-                                  e.clientY,
-                                );
-                              }}
+                            <button
+                              type="button"
+                              className="sidebar-work-main"
+                              onClick={() => onSelectWorkId?.(entry.work.id)}
+                              title={entry.work.title}
                             >
-                              {wtHasChildren ? (
-                                <button
-                                  type="button"
-                                  tabIndex={-1}
-                                  className="wt-tree-chevron"
-                                  aria-label={
-                                    wtCollapsed
-                                      ? `展开 ${wt.label}`
-                                      : `折叠 ${wt.label}`
-                                  }
-                                  title={wtCollapsed ? "展开" : "折叠"}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    dismissPeek();
-                                    setFocusedTreeNodeId(wt.nodeId);
-                                    toggleNodeCollapsed(
-                                      wt.nodeId,
-                                      e.altKey ? siblingWtIds : undefined,
-                                    );
-                                  }}
-                                >
-                                  {wtCollapsed ? (
-                                    <ChevronRight size={11} />
-                                  ) : (
-                                    <ChevronDown size={11} />
-                                  )}
-                                </button>
-                              ) : (
-                                <span
-                                  className="wt-tree-chevron is-empty"
-                                  aria-hidden="true"
-                                />
-                              )}
                               <span
-                                className={`wt-tree-icon${wt.worktree.isMain ? " is-main" : wt.worktree.isManaged ? " is-managed" : " is-external"}`}
+                                className={`work-status-dot status-${entry.work.status}`}
                                 aria-hidden="true"
-                              >
-                                {wt.worktree.isMain ? (
-                                  <Folder size={12} />
-                                ) : (
-                                  <GitFork size={12} />
-                                )}
+                              />
+                              <span className="sidebar-work-title">
+                                {entry.work.title}
                               </span>
-                              <span
-                                className={`wt-tree-label${!wt.worktree.isMain ? " mono" : ""}`}
+                            </button>
+                            {onCreateWorkSession && (
+                              <button
+                                type="button"
+                                className="icon-btn sidebar-work-add-btn"
+                                disabled={entry.hostOffline}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onCreateWorkSession(
+                                    entry.work,
+                                    null,
+                                    entry.hostId,
+                                  );
+                                }}
+                                aria-label={`在「${entry.work.title}」下新建对话`}
+                                title={
+                                  entry.hostOffline
+                                    ? "节点离线"
+                                    : "在此事项下新建对话"
+                                }
+                                data-testid={`sidebar-work-add-session-${entry.work.id}`}
                               >
-                                {wt.label}
-                              </span>
-                              {wt.worktree.isMain && wt.branchLabel && (
-                                <span
-                                  className="wt-main-branch mono"
-                                  title={wt.branchLabel}
-                                >
-                                  {wt.branchLabel}
-                                </span>
-                              )}
-                              {isExternal && (
-                                <span
-                                  className="wt-external-tag"
-                                  title={`外部 Worktree · ${wt.worktree.path}`}
-                                >
-                                  外部
-                                </span>
-                              )}
-                              <span className="wt-tree-meta">
-                                {wtCollapsed && wt.urgentStatus && (
-                                  <span
-                                    className={`status-dot ${
-                                      wt.urgentStatus === "approval"
-                                        ? "dot-approval"
-                                        : wt.urgentStatus === "running"
-                                          ? "dot-working"
-                                          : "dot-unread"
-                                    } tree-collapsed-dot`}
-                                    title={
-                                      wt.urgentStatus === "approval"
-                                        ? "有待处理会话"
-                                        : wt.urgentStatus === "running"
-                                          ? "有运行中会话"
-                                          : "有已完成待查看会话"
-                                    }
-                                    aria-hidden="true"
-                                  />
-                                )}
-                                {wt.sessions.length > 0 && (
-                                  <span className="wt-tree-count tnum">
-                                    {wt.sessions.length}
-                                  </span>
-                                )}
-                              </span>
-                              <div
-                                className="wt-tree-actions"
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                {wtCtx && (
-                                  <button
-                                    type="button"
-                                    className="icon-btn group-files-btn"
-                                    disabled={ws.hostOffline}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      handleOpenWorkspaceFiles(wtCtx);
-                                    }}
-                                    aria-label={`浏览 ${wt.label} 工作区文件`}
-                                    title={
-                                      ws.hostOffline
-                                        ? "节点离线"
-                                        : "浏览工作区文件 (O)"
-                                    }
-                                  >
-                                    <FolderTree size={12} />
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  className="icon-btn group-more-btn"
-                                  aria-expanded={isWtMenuOpen}
-                                  aria-haspopup="menu"
-                                  aria-label={`Worktree ${wt.label} 更多操作`}
-                                  title="Worktree 操作"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    if (isWtMenuOpen) {
-                                      setWorktreeMenu(null);
-                                      return;
-                                    }
-                                    const rect =
-                                      e.currentTarget.getBoundingClientRect();
-                                    openWorktreeRowMenu(
-                                      ws,
-                                      wt,
-                                      rect.left,
-                                      rect.bottom + 4,
-                                    );
-                                  }}
-                                >
-                                  <MoreHorizontal size={12} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="icon-btn group-add-btn"
-                                  disabled={ws.hostOffline}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    expandNodeIds([ws.nodeId, wt.nodeId]);
-                                    createSessionInWorktree(
-                                      ws.hostId,
-                                      ws.project,
-                                      wt.worktree.isMain
-                                        ? { mode: "local" }
-                                        : {
-                                            mode: "existing-worktree",
-                                            worktreePath: wt.worktree.path,
-                                            worktreeBranch:
-                                              wt.worktree.branch || undefined,
-                                            isManagedWorktree:
-                                              wt.worktree.isManaged,
-                                          },
-                                    );
-                                  }}
-                                  aria-label={`在 ${wt.label} 新建会话`}
-                                  title={
-                                    ws.hostOffline
-                                      ? "节点离线"
-                                      : wt.worktree.isMain
-                                        ? "在主仓新建会话"
-                                        : "在此 Worktree 新建会话"
-                                  }
-                                >
-                                  <Plus size={12} />
-                                </button>
-                              </div>
-                            </div>
-
-                            {wtHasChildren && !wtCollapsed && (
-                              <div className="tree-wt-sessions">
-                                {wt.draft && renderRow(wt.draft, false, true)}
-                                {wt.sessions.map((s) =>
-                                  renderSessionWithSubagents(s, true, true),
-                                )}
-                              </div>
+                                <Plus size={11} />
+                              </button>
                             )}
                           </div>
-                        );
-                      })}
-                      {ws.pendingWorktreeDraft && (
-                        <div className="wt-pending-slot">
-                          <div className="wt-pending-header">
-                            <GitFork
-                              size={11}
-                              className="wt-pending-icon"
-                              aria-hidden="true"
-                            />
-                            <span className="wt-pending-label mono">
-                              + {pendingBranchLabel}
-                            </span>
-                          </div>
-                          <div className="tree-wt-sessions">
-                            {renderRow(ws.pendingWorktreeDraft, false, true)}
-                          </div>
+                          {entry.boundSessions.length > 0 && (
+                            <div
+                              className="sidebar-work-sessions"
+                              role="group"
+                              data-testid={`sidebar-work-sessions-${entry.work.id}`}
+                            >
+                              {entry.boundSessions.map((s) =>
+                                renderSessionWithSubagents(s, true, false),
+                              )}
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
-                  ) : isEmptyFlat ? (
-                    <div className="session-group-empty-hint">
-                      <span>暂无会话</span>
-                      {wsCtx && !ws.hostOffline && (
-                        <>
-                          <span
-                            className="session-group-empty-sep"
-                            aria-hidden="true"
-                          >
-                            ·
-                          </span>
-                          <button
-                            type="button"
-                            className="session-group-empty-link"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleOpenWorkspaceFiles(wsCtx);
-                            }}
-                          >
-                            浏览文件
-                          </button>
-                        </>
-                      )}
-                      {!ws.hostOffline && (
-                        <>
-                          <span
-                            className="session-group-empty-sep"
-                            aria-hidden="true"
-                          >
-                            ·
-                          </span>
-                          <button
-                            type="button"
-                            className="session-group-empty-link"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              expandNodeIds(getWorkspaceSessionExpandIds(ws));
-                              onCreateSession(ws.hostId, ws.project);
-                            }}
-                          >
-                            新建会话
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="ws-flat-sessions">
-                      {ws.pendingWorktreeDraft && (
-                        <div className="wt-pending-slot">
-                          <div className="wt-pending-header">
-                            <GitFork
-                              size={11}
-                              className="wt-pending-icon"
-                              aria-hidden="true"
-                            />
-                            <span className="wt-pending-label mono">
-                              + {pendingBranchLabel}
-                            </span>
-                          </div>
-                          {renderRow(ws.pendingWorktreeDraft, false, true)}
-                        </div>
-                      )}
-                      {ws.flatDraft && renderRow(ws.flatDraft, false, false)}
-                      {ws.flatSessions.map((s) =>
-                        renderSessionWithSubagents(s, true, false),
-                      )}
-                    </div>
-                  ))}
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            );
-          })
+            )}
+          </>
         )}
       </div>
       {(totalArchivedCount > 0 || archiveViewOpen) && (
@@ -4490,6 +4978,24 @@ export function Sidebar({
           <Settings size={13} />
           <span>设置</span>
         </button>
+        {onOpenPacks && (
+          <button
+            type="button"
+            className="settings-trigger sidebar-packs-trigger"
+            onClick={() => onOpenPacks()}
+            data-testid="sidebar-packs-trigger"
+            aria-label="打开能力包"
+            title="管理内置能力包"
+          >
+            <Package size={13} />
+            <span>能力包</span>
+            {installedPacksCount !== undefined && installedPacksCount > 0 && (
+              <span className="sidebar-packs-count tnum">
+                {installedPacksCount}
+              </span>
+            )}
+          </button>
+        )}
       </div>
       {contextMenu && (
         <SessionContextMenu
@@ -4533,7 +5039,7 @@ export function Sidebar({
             onCreateSession(groupMenu.hostId, groupMenu.project);
           }}
           onOpenFiles={
-            groupMenu.cwd
+            onOpenWorkspaceFiles && groupMenu.cwd
               ? () =>
                   handleOpenWorkspaceFiles({
                     hostId: groupMenu.hostId,
@@ -4543,7 +5049,7 @@ export function Sidebar({
               : undefined
           }
           onOpenDiff={
-            groupMenu.isGitRepo && groupMenu.cwd
+            onOpenWorkspaceDiff && groupMenu.isGitRepo && groupMenu.cwd
               ? () =>
                   handleOpenWorkspaceDiff({
                     hostId: groupMenu.hostId,
@@ -4595,7 +5101,7 @@ export function Sidebar({
             );
           }}
           onOpenFiles={
-            worktreeMenu.worktree.path
+            onOpenWorkspaceFiles && worktreeMenu.worktree.path
               ? () =>
                   handleOpenWorkspaceFiles({
                     hostId: worktreeMenu.hostId,
@@ -4606,7 +5112,7 @@ export function Sidebar({
               : undefined
           }
           onOpenDiff={
-            worktreeMenu.worktree.path
+            onOpenWorkspaceDiff && worktreeMenu.worktree.path
               ? () =>
                   handleOpenWorkspaceDiff({
                     hostId: worktreeMenu.hostId,

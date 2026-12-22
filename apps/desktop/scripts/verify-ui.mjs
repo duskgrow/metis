@@ -205,9 +205,14 @@ async function verifyInteractiveSmoke(page, baseUrl) {
 async function verifyWorkViewSmoke(page, baseUrl) {
   const pageErrors = [], consoleErrors = [], assertions = [], captured = []
   const onErr = (err) => pageErrors.push(err.message), onCon = (msg) => { if (msg.type() === 'error') consoleErrors.push(msg.text()) }
+  const BANNED_JARGON = [
+    '塑形', '就绪前沿', '堆肥', '背压', '穿透', 'L1', 'L2', 'L3', 'CAS', 'FSRS',
+    'MetaWork', '聚簇', '双环', '自演化', '玻璃箱', '只读问答', 'work_mutate',
+    '意图性摩擦', '宽容', '衰减潮汐', '今日焦点', '随手聊', '账本', '制品', '锚点', '遗产',
+  ]
   page.on('pageerror', onErr); page.on('console', onCon)
   try {
-    // 1. WorkView renders across dark/light + 1440x900/960x720 with zero overflow
+    // 1. Bridge Control Room renders across dark/light + 1440x900/960x720 with zero overflow and zero banned jargon
     for (const [theme, vp] of [
       ['dark', { name: '1440x900', width: 1440, height: 900 }],
       ['light', { name: '1440x900', width: 1440, height: 900 }],
@@ -215,125 +220,121 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     ]) {
       await page.setViewportSize({ width: vp.width, height: vp.height })
       await page.goto(`${baseUrl}/?fixture=normal&theme=${theme}`, { waitUntil: 'networkidle' })
-      await page.locator('[data-testid="sidebar-tab-work"]').click()
-      await page.locator('[data-testid="work-digest-bar"]').waitFor({ state: 'visible', timeout: 10000 })
-      await page.locator('[data-testid="work-glass-card"]').first().waitFor({ state: 'visible', timeout: 10000 })
-      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
-      if (overflow) assertions.push(`work-view horizontal overflow at ${theme}/${vp.name}`)
+      const workTab = page.locator('[data-testid="sidebar-tab-work"]')
+      const tabText = (await workTab.textContent()) ?? ''
+      if (!tabText.includes('控制室')) assertions.push(`sidebar-tab-work expected 控制室 label, got: ${tabText}`)
+      await workTab.click()
+      await page.locator('[data-testid="bridge-control-room"]').waitFor({ state: 'visible', timeout: 10000 })
+      await page.locator('[data-testid="bridge-telemetry-strip"]').waitFor({ state: 'visible', timeout: 10000 })
+      await page.locator('[data-testid="bridge-pending-card"]').first().waitFor({ state: 'visible', timeout: 10000 })
+      const check = await page.evaluate((banned) => {
+        const text = document.querySelector('[data-testid="main-pane"]')?.textContent ?? ''
+        return {
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          jargon: banned.filter((term) => text.includes(term)),
+        }
+      }, BANNED_JARGON)
+      if (check.overflow) assertions.push(`bridge-control-room horizontal overflow at ${theme}/${vp.name}`)
+      if (check.jargon.length > 0) assertions.push(`bridge-control-room leaked banned jargon at ${theme}/${vp.name}: ${check.jargon.join(', ')}`)
       const file = join(SNAPSHOT_DIR, `work-${theme}-${vp.name}.png`)
       await page.screenshot({ path: file }); captured.push(file)
     }
 
-    // Reset to dark 1440x900 for interactive Glass-Box walkthrough
+    // Reset to dark 1440x900 for full Bridge v4 interactive walkthrough
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto(`${baseUrl}/?fixture=normal&theme=dark`, { waitUntil: 'networkidle' })
     await page.locator('[data-testid="sidebar-tab-work"]').click()
-    await page.locator('[data-testid="work-digest-bar"]').waitFor({ state: 'visible', timeout: 10000 })
+    await page.locator('[data-testid="bridge-control-room"]').waitFor({ state: 'visible', timeout: 10000 })
 
-    // 2. L2 0ms inline expansion
-    await page.locator('[data-testid="work-card-toggle-wrk_review_ipc"]').click()
-    const l2 = page.locator('[data-testid="work-card-l2"]').first()
-    await l2.waitFor({ state: 'visible', timeout: 5000 })
-    const l2Text = (await l2.textContent()) ?? ''
-    if (!l2Text.includes('已评估并拒绝的备选方案') || !l2Text.includes('显式盲区')) {
-      assertions.push(`L2 missing expected glass-box sections: ${l2Text.slice(0, 120)}`)
-    }
+    // 2. 6-slot PendingEnvelopeCard: expand rationale + resolve work_review + conflict confirmation guard
+    const reviewCard = page.locator('[data-pending-id="pending_review_wrk_review_ipc"]')
+    await reviewCard.waitFor({ state: 'visible', timeout: 5000 })
+    await reviewCard.locator('[data-testid="bridge-rationale-toggle"]').click()
+    await reviewCard.locator('[data-testid="bridge-rationale-body"]').waitFor({ state: 'visible', timeout: 5000 })
+    await reviewCard.locator('[data-testid="bridge-action-approve"]').click()
+    await reviewCard.waitFor({ state: 'hidden', timeout: 5000 })
 
-    // 3. L3 raw truth drawer + Event Log tab + Esc close
-    await page.locator('[data-testid="work-card-l3-wrk_review_ipc"]').click()
-    const l3Drawer = page.locator('[data-testid="work-l3-drawer"]')
-    await l3Drawer.waitFor({ state: 'visible', timeout: 5000 })
-    await l3Drawer.locator('[data-testid="work-l3-tab-events"]').click()
-    await l3Drawer.locator('[data-testid="work-l3-events-list"]').waitFor({ state: 'visible', timeout: 5000 })
-    await page.keyboard.press('Escape')
-    await l3Drawer.waitFor({ state: 'hidden', timeout: 5000 })
-
-    // 4. Intentional Friction gate on L3 conflict card
-    await page.locator('[data-testid="work-card-primary-wrk_conflict_auth"]').click()
+    const conflictCard = page.locator('[data-pending-id="pending_conflict_wrk_conflict_auth"]')
+    await conflictCard.waitFor({ state: 'visible', timeout: 5000 })
+    await conflictCard.locator('[data-testid="bridge-action-resolve_keep_new"]').click()
     const friction = page.locator('[data-testid="work-friction-confirm"]')
     await friction.waitFor({ state: 'visible', timeout: 5000 })
     const submitBtn = friction.locator('[data-testid="work-friction-submit"]')
-    if (!(await submitBtn.isDisabled())) {
-      assertions.push('intentional friction submit button should start disabled')
-    }
+    if (!(await submitBtn.isDisabled())) assertions.push('confirmation modal submit button should start disabled')
     const boxes = friction.locator('input[type="checkbox"]')
     const boxCount = await boxes.count()
-    for (let i = 0; i < boxCount; i += 1) {
-      await boxes.nth(i).check()
-    }
-    if (await submitBtn.isDisabled()) {
-      assertions.push('intentional friction submit button stayed disabled after checking all items')
-    }
+    for (let i = 0; i < boxCount; i += 1) { await boxes.nth(i).check() }
+    if (await submitBtn.isDisabled()) assertions.push('confirmation modal submit button stayed disabled after checking all items')
     await page.keyboard.press('Escape')
     await friction.waitFor({ state: 'hidden', timeout: 5000 })
 
-    // 5. Zero-workspace quick capture
+    // 3. Zero-workspace quick capture
     const quickInput = page.locator('[data-testid="work-quick-capture-input"]')
-    await quickInput.fill('随口记一个无工作区的新想法')
+    await quickInput.fill('记一个无需代码目录的新想法')
     await quickInput.press('Enter')
-    await page.locator('[data-testid="work-glass-card"]', { hasText: '随口记一个无工作区的新想法' }).waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="bridge-standalone-section"]', { hasText: '记一个无需代码目录的新想法' }).waitFor({ state: 'visible', timeout: 5000 })
 
-    // 6. Cross-project Mermaid DAG tab
-    await page.locator('[data-testid="work-tab-graph"]').click()
-    await page.locator('[data-testid="work-graph-view"]').waitFor({ state: 'visible', timeout: 5000 })
-    await page.locator('[data-testid="work-graph-view"] svg').first().waitFor({ state: 'visible', timeout: 10000 })
-    await page.locator('[data-testid="work-tab-cards"]').click()
+    // 4. 因果关系 sparse SVG tab + archived toggle
+    await page.locator('[data-testid="bridge-tab-causal"]').click()
+    const causalGraph = page.locator('[data-testid="bridge-causal-graph"]')
+    await causalGraph.waitFor({ state: 'visible', timeout: 5000 })
+    await causalGraph.locator('svg.bridge-causal-svg').waitFor({ state: 'visible', timeout: 5000 })
+    await causalGraph.locator('[data-testid="bridge-causal-archived-toggle"]').check()
+    const causalOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
+    if (causalOverflow) assertions.push('bridge causal graph horizontal overflow')
+    await page.locator('[data-testid="bridge-tab-overview"]').click()
 
-    // 7. In-Situ Read-Only Q&A drawer + Esc close
-    await page.locator('[data-testid="work-card-ask-wrk_review_ipc"]').click()
-    const qaDrawer = page.locator('[data-testid="work-qa-drawer"]')
-    await qaDrawer.waitFor({ state: 'visible', timeout: 5000 })
-    await qaDrawer.locator('[data-testid="work-qa-readonly-badge"]').waitFor({ state: 'visible', timeout: 5000 })
-    await qaDrawer.locator('[data-testid="work-qa-input"]').fill('为什么选择 404 无 code 降级？')
-    await qaDrawer.locator('[data-testid="work-qa-submit"]').click()
-    await qaDrawer.locator('[data-testid="work-qa-answer"]').waitFor({ state: 'visible', timeout: 5000 })
+    // 5. CoPilotDock scope switch + context popover
+    const copilot = page.locator('[data-testid="bridge-copilot-dock"]')
+    await copilot.waitFor({ state: 'visible', timeout: 5000 })
+    await copilot.locator('[data-testid="copilot-scope-select"]').selectOption('workspace:metis')
+    const selectedScope = await copilot.locator('[data-testid="copilot-scope-select"]').inputValue()
+    if (selectedScope !== 'workspace:metis') assertions.push(`copilot scope switch failed, got: ${selectedScope}`)
+    await copilot.locator('[data-testid="copilot-context-trigger"]').click()
+    await copilot.locator('[data-testid="copilot-context-popover"]').waitFor({ state: 'visible', timeout: 5000 })
     await page.keyboard.press('Escape')
-    await qaDrawer.waitFor({ state: 'hidden', timeout: 5000 })
+    await copilot.locator('[data-testid="copilot-context-popover"]').waitFor({ state: 'hidden', timeout: 5000 })
 
-    // 7b. Context-triggered Phase 4 Userland Lenses (Learning FSRS, Forgiving Life Rhythm, Double-Loop Evolution)
-    const defaultLensPanels = await page.locator('[data-testid^="work-lens-panel-"]').count()
-    if (defaultLensPanels !== 0) assertions.push(`default '全部' tab should render 0 lens panels, got ${defaultLensPanels}`)
+    // 6. Click WorkItem -> WorkItemHomeView -> inline spec edit & lock
+    await page.locator('[data-testid="bridge-work-node-wrk_bridge_desktop"]').click()
+    const home = page.locator('[data-testid="work-item-home-view"]')
+    await home.waitFor({ state: 'visible', timeout: 5000 })
+    await home.locator('[data-testid="work-home-edit-spec"]').click()
+    await home.locator('[data-testid="work-home-spec-textarea"]').fill('手写锁定说明：保持四层零黑箱下钻一致体验')
+    await home.locator('[data-testid="work-home-save-spec"]').click()
+    await home.locator('[data-testid="work-home-spec-locked"]').waitFor({ state: 'visible', timeout: 5000 })
+    const homeOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
+    if (homeOverflow) assertions.push('work-item-home-view horizontal overflow')
 
-    // Learning tab -> FSRS strip + frontier chip click expands concept card
-    await page.locator('[data-testid="work-lens-decaying"]').click()
-    const learnPanel = page.locator('[data-testid="work-lens-panel-learning"]')
-    await learnPanel.waitFor({ state: 'visible', timeout: 5000 })
-    await learnPanel.locator('[data-testid="work-frontier-chip-wrk_learn_fsrs"]').click()
-    await page.locator('[data-work-id="wrk_learn_fsrs"] [data-testid="work-card-l2"]').waitFor({ state: 'visible', timeout: 5000 })
-    const learnOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
-    if (learnOverflow) assertions.push('work-view horizontal overflow on learning lens tab')
+    // 7. Click bound Session -> real ConversationPane with Work breadcrumb
+    await home.locator('.bridge-session-link').first().click()
+    await page.locator('[data-testid="thread-work-breadcrumb"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="session-telemetry-strip"]').waitFor({ state: 'visible', timeout: 5000 })
 
-    // Life Rhythm tab -> pillar pills + 1-click 打卡完成
-    await page.locator('[data-testid="work-lens-recurring"]').click()
-    const lifePanel = page.locator('[data-testid="work-lens-panel-life"]')
-    await lifePanel.waitFor({ state: 'visible', timeout: 5000 })
-    await page.locator('[data-testid="work-life-complete-wrk_life_walk"]').click()
-    await page.locator('.work-notice-banner', { hasText: '打卡完成' }).waitFor({ state: 'visible', timeout: 5000 })
-    const lifeOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
-    if (lifeOverflow) assertions.push('work-view horizontal overflow on life lens tab')
+    // 8. CapabilityPacksModal from Sidebar -> remove & re-add 代码工作区 (verifies live Terminal toggle gating)
+    await page.locator('[data-testid="sidebar-packs-trigger"]').click()
+    const packsModal = page.locator('[data-testid="capability-packs-modal"]')
+    await packsModal.waitFor({ state: 'visible', timeout: 5000 })
+    const termToggle = page.locator('button[aria-label="切换底部终端"]')
+    await termToggle.waitFor({ state: 'visible', timeout: 5000 })
+    await packsModal.locator('[data-testid="pack-toggle-code_workspace"]').click()
+    await termToggle.waitFor({ state: 'hidden', timeout: 5000 })
+    await packsModal.locator('[data-testid="pack-toggle-code_workspace"]').click()
+    await termToggle.waitFor({ state: 'visible', timeout: 5000 })
+    await page.keyboard.press('Escape')
+    await packsModal.waitFor({ state: 'hidden', timeout: 5000 })
 
-    // Self-Evolution tab -> friction clusters + idempotent 生成改进项 (MetaWork)
-    await page.locator('[data-testid="work-lens-evolution"]').click()
-    const evoPanel = page.locator('[data-testid="work-lens-panel-evolution"]')
-    await evoPanel.waitFor({ state: 'visible', timeout: 5000 })
-    await evoPanel.locator('[data-testid="work-evolve-propose-btn"]').click()
-    await page.locator('.work-notice-banner', { hasText: '新增 2 条改进项 / 跳过 1 条已有项' }).waitFor({ state: 'visible', timeout: 5000 })
-    await evoPanel.locator('[data-testid="work-evolve-propose-btn"]').click()
-    await page.locator('.work-notice-banner', { hasText: '新增 0 条改进项 / 跳过 3 条已有项' }).waitFor({ state: 'visible', timeout: 5000 })
-    const evoOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
-    if (evoOverflow) assertions.push('work-view horizontal overflow on evolution lens tab')
-    await page.locator('[data-testid="work-lens-all"]').click()
-
-    // 8. Legacy remote node 404 degradation (nix-home)
+    // 9. Legacy remote node 404 degradation (nix-home)
+    await page.locator('[data-testid="sidebar-tab-work"]').click()
     await page.locator('[data-testid="work-host-selector"]').selectOption('nix-home')
     await page.locator('[data-testid="work-unsupported-state"]').waitFor({ state: 'visible', timeout: 5000 })
-    const cardCountUnsupported = await page.locator('[data-testid="work-glass-card"]').count()
-    if (cardCountUnsupported !== 0) assertions.push(`unsupported host should render 0 cards, got ${cardCountUnsupported}`)
+    const pendingUnsupported = await page.locator('[data-testid="bridge-pending-card"]').count()
+    if (pendingUnsupported !== 0) assertions.push(`unsupported host should render 0 pending cards, got ${pendingUnsupported}`)
 
-    // 9. Hydrating transition into WorkView (zero React #310)
+    // 10. Hydrating transition into Bridge Control Room (zero React #310)
     await page.goto(`${baseUrl}/?fixture=hydrating&theme=dark`, { waitUntil: 'networkidle' })
     await page.locator('[data-testid="sidebar-tab-work"]').click()
-    await page.locator('[data-testid="work-glass-card"]').first().waitFor({ state: 'visible', timeout: 10000 })
+    await page.locator('[data-testid="bridge-control-room"]').waitFor({ state: 'visible', timeout: 10000 })
   } finally { page.off('pageerror', onErr); page.off('console', onCon) }
   return { pageErrors, consoleErrors, assertions, captured }
 }

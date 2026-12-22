@@ -1361,8 +1361,24 @@ export function FilesView({
     readonly currentSha256?: string;
     readonly message: string;
   } | null>(null);
+  const [pendingDirtyNav, setPendingDirtyNav] = useState<
+    | { readonly kind: "select-file"; readonly path: string }
+    | {
+        readonly kind: "open-external";
+        readonly path: string;
+        readonly opts?: {
+          readonly startLine?: number;
+          readonly endLine?: number;
+          readonly jumpNonce?: number;
+          readonly isRefresh?: boolean;
+        };
+      }
+    | { readonly kind: "close-preview" }
+    | null
+  >(null);
   const isEditingRef = useRef(false);
   isEditingRef.current = isEditingFile;
+  const isEditDirtyRef = useRef(false);
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const treeWidthRef = useRef(treeWidth);
@@ -1671,7 +1687,7 @@ export function FilesView({
     [],
   );
 
-  const openExternalFile = useCallback(
+  const executeOpenExternalFile = useCallback(
     async (
       targetPath: string,
       opts?: {
@@ -1766,7 +1782,31 @@ export function FilesView({
     [bridge, effectiveNodeId, effectiveCwd, applyLoadedExternalFile],
   );
 
-  const handleSelectFile = useCallback(
+  const openExternalFile = useCallback(
+    async (
+      targetPath: string,
+      opts?: {
+        readonly startLine?: number;
+        readonly endLine?: number;
+        readonly jumpNonce?: number;
+        readonly isRefresh?: boolean;
+        readonly force?: boolean;
+      },
+    ): Promise<void> => {
+      if (!opts?.isRefresh && !opts?.force && isEditDirtyRef.current) {
+        setPendingDirtyNav({
+          kind: "open-external",
+          path: targetPath,
+          opts,
+        });
+        return;
+      }
+      await executeOpenExternalFile(targetPath, opts);
+    },
+    [executeOpenExternalFile],
+  );
+
+  const executeSelectFile = useCallback(
     (path: string) => {
       externalFileReqSeqRef.current += 1;
       setExternalFile(null);
@@ -1775,6 +1815,21 @@ export function FilesView({
       setSelectedState({ scope: scopeKey, path });
     },
     [scopeKey],
+  );
+
+  const handleSelectFile = useCallback(
+    (path: string, opts?: { readonly force?: boolean }) => {
+      if (
+        !opts?.force &&
+        isEditDirtyRef.current &&
+        (isViewingExternalFileRef.current || path !== selectedPathRef.current)
+      ) {
+        setPendingDirtyNav({ kind: "select-file", path });
+        return;
+      }
+      executeSelectFile(path);
+    },
+    [executeSelectFile],
   );
 
   const handleSelectTreeFileNode = useCallback(
@@ -1809,7 +1864,11 @@ export function FilesView({
     staleScopes.delete(scopeKey);
     invalidateScopeFileContentCache(scopeKey);
     setReloadTick((n) => n + 1);
-    if (selectedPathRef.current && !isViewingExternalFileRef.current) {
+    if (
+      !isEditDirtyRef.current &&
+      selectedPathRef.current &&
+      !isViewingExternalFileRef.current
+    ) {
       setFileReloadTick((n) => n + 1);
     }
   }, [browseRoot, openExternalBrowseDir, scopeKey]);
@@ -1829,11 +1888,20 @@ export function FilesView({
     content,
   });
   const isEditDirty = isEditingFile && editDraft !== editBaseline;
+  isEditDirtyRef.current = isEditDirty;
+
+  useEffect(() => {
+    if (!isEditDirty && pendingDirtyNav !== null) {
+      setPendingDirtyNav(null);
+    }
+  }, [isEditDirty, pendingDirtyNav]);
 
   const exitEditMode = useCallback(() => {
+    isEditDirtyRef.current = false;
     setIsEditingFile(false);
     setEditError(null);
     setEditConflict(null);
+    setPendingDirtyNav(null);
   }, []);
 
   const enterEditMode = useCallback(() => {
@@ -1844,12 +1912,18 @@ export function FilesView({
     setEditDraft(initialText);
     setEditError(null);
     setEditConflict(null);
+    setPendingDirtyNav(null);
     setIsEditingFile(true);
     const capturedPath = selectedPath;
+    const capturedScope = scopeKeyRef.current;
     if (editVersion?.path !== capturedPath) {
       setEditVersion(null);
       void computeUtf8Sha256Hex(initialText).then((sha256) => {
-        if (!mountedRef.current || selectedPathRef.current !== capturedPath) {
+        if (
+          !mountedRef.current ||
+          scopeKeyRef.current !== capturedScope ||
+          selectedPathRef.current !== capturedPath
+        ) {
           return;
         }
         if (sha256) {
@@ -1868,6 +1942,7 @@ export function FilesView({
     setEditDraft(editBaseline);
     setEditError(null);
     setEditConflict(null);
+    setPendingDirtyNav(null);
   }, [editBaseline]);
 
   const handleSaveEdit = useCallback(
@@ -1882,7 +1957,7 @@ export function FilesView({
       }
       setSavingEdit(true);
       setEditError(null);
-      const capturedScope = scopeKey;
+      const capturedScope = scopeKeyRef.current;
       const capturedPath = selectedPath;
       const nextContent = editDraft;
       let expectedMtimeMs: number | undefined;
@@ -1895,6 +1970,14 @@ export function FilesView({
         expectedSha256 = editVersion.sha256;
       } else {
         expectedSha256 = await computeUtf8Sha256Hex(editBaseline);
+        if (
+          !mountedRef.current ||
+          scopeKeyRef.current !== capturedScope ||
+          selectedPathRef.current !== capturedPath
+        ) {
+          if (mountedRef.current) setSavingEdit(false);
+          return;
+        }
       }
 
       try {
@@ -1957,6 +2040,7 @@ export function FilesView({
         });
         setEditConflict(null);
         setEditError(null);
+        setPendingDirtyNav(null);
         emitInfoToast(`已保存 ${getBasename(capturedPath)}，改动已同步`);
         onFileSelfEdited?.({
           path: capturedPath,
@@ -1967,7 +2051,13 @@ export function FilesView({
           sha256: res.result.sha256,
         });
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (
+          !mountedRef.current ||
+          scopeKeyRef.current !== capturedScope ||
+          selectedPathRef.current !== capturedPath
+        ) {
+          return;
+        }
         setEditError(
           err instanceof Error && err.message ? err.message : "保存文件失败",
         );
@@ -1984,7 +2074,6 @@ export function FilesView({
       effectiveNodeId,
       effectiveSessionId,
       savingEdit,
-      scopeKey,
       editDraft,
       editBaseline,
       editVersion,
@@ -1993,19 +2082,23 @@ export function FilesView({
     ],
   );
 
-  const handleRefreshFile = useCallback(() => {
-    if (activeExternalFile) {
-      void openExternalFile(
-        activeExternalFile.canonicalPath || activeExternalFile.requestedPath,
-        { isRefresh: true },
-      );
-      return;
-    }
-    if (!selectedPath) return;
-    fileRefreshGenRef.current += 1;
-    fileContentCache.delete(`${scopeKey}::${selectedPath}`);
-    setFileReloadTick((n) => n + 1);
-  }, [activeExternalFile, openExternalFile, scopeKey, selectedPath]);
+  const handleRefreshFile = useCallback(
+    (opts?: { readonly force?: boolean }) => {
+      if (!opts?.force && isEditDirtyRef.current) return;
+      if (activeExternalFile) {
+        void openExternalFile(
+          activeExternalFile.canonicalPath || activeExternalFile.requestedPath,
+          { isRefresh: true, force: true },
+        );
+        return;
+      }
+      if (!selectedPath) return;
+      fileRefreshGenRef.current += 1;
+      fileContentCache.delete(`${scopeKey}::${selectedPath}`);
+      setFileReloadTick((n) => n + 1);
+    },
+    [activeExternalFile, openExternalFile, scopeKey, selectedPath],
+  );
 
   const handleSubmitPathInput = useCallback(async () => {
     const parsed = parseUserPathInput(pathInput);
@@ -2462,7 +2555,7 @@ export function FilesView({
     [effectiveCwd, openExternalFile, handleSelectFile, scopeKey],
   );
 
-  const closePreview = useCallback(() => {
+  const executeClosePreview = useCallback(() => {
     const prevPath = activeViewerPath;
     externalFileReqSeqRef.current += 1;
     clearSelectionState();
@@ -2507,6 +2600,39 @@ export function FilesView({
     });
   }, [activeViewerPath, clearSelectionState]);
 
+  const closePreview = useCallback(
+    (opts?: { readonly force?: boolean }) => {
+      if (!opts?.force && isEditDirtyRef.current) {
+        setPendingDirtyNav({ kind: "close-preview" });
+        return;
+      }
+      executeClosePreview();
+    },
+    [executeClosePreview],
+  );
+
+  const confirmPendingDirtyNavigation = useCallback(() => {
+    const nav = pendingDirtyNav;
+    if (!nav) return;
+    setPendingDirtyNav(null);
+    isEditDirtyRef.current = false;
+    setIsEditingFile(false);
+    setEditError(null);
+    setEditConflict(null);
+    if (nav.kind === "select-file") {
+      executeSelectFile(nav.path);
+    } else if (nav.kind === "open-external") {
+      void executeOpenExternalFile(nav.path, nav.opts);
+    } else if (nav.kind === "close-preview") {
+      executeClosePreview();
+    }
+  }, [
+    executeClosePreview,
+    executeOpenExternalFile,
+    executeSelectFile,
+    pendingDirtyNav,
+  ]);
+
   useEffect(() => {
     if (drawerToggleNonce === lastDrawerToggleNonceRef.current) return;
     lastDrawerToggleNonceRef.current = drawerToggleNonce;
@@ -2517,10 +2643,13 @@ export function FilesView({
 
   useEffect(() => {
     clearSelectionState();
+    isEditDirtyRef.current = false;
     setIsEditingFile(false);
     setEditError(null);
     setEditConflict(null);
     setEditVersion(null);
+    setPendingDirtyNav(null);
+    setSavingEdit(false);
   }, [activeViewerPath, scopeKey, isViewingExternalFile, clearSelectionState]);
 
   useEffect(() => {
@@ -3137,6 +3266,13 @@ export function FilesView({
     }
     handledTargetActionNonceRef.current = focusedFileTarget.nonce;
     const targetPath = focusedFileTarget.path;
+    if (
+      isEditDirtyRef.current &&
+      (isViewingExternalFileRef.current || targetPath !== selectedPathRef.current)
+    ) {
+      setPendingDirtyNav({ kind: "select-file", path: targetPath });
+      return;
+    }
     externalFileReqSeqRef.current += 1;
     setExternalFile(null);
     setLocalWorkspaceJump(null);
@@ -4604,10 +4740,14 @@ export function FilesView({
                 <button
                   type="button"
                   className="icon-btn icon-btn-sm files-viewer-close"
-                  onClick={handleRefreshFile}
-                  disabled={loadingFile || refreshingFile}
-                  aria-label="重新读取文件"
-                  title="重新读取文件"
+                  onClick={() => handleRefreshFile()}
+                  disabled={loadingFile || refreshingFile || isEditDirty}
+                  aria-label={
+                    isEditDirty ? "请先保存或还原当前修改" : "重新读取文件"
+                  }
+                  title={
+                    isEditDirty ? "请先保存或还原当前修改" : "重新读取文件"
+                  }
                   data-testid="files-viewer-refresh"
                 >
                   <RefreshCw size={12} />
@@ -4632,7 +4772,7 @@ export function FilesView({
                 <button
                   type="button"
                   className="icon-btn icon-btn-sm files-viewer-close"
-                  onClick={closePreview}
+                  onClick={() => closePreview()}
                   aria-label="关闭文件预览"
                   title="关闭文件预览 (Esc)"
                   data-testid="files-preview-close"
@@ -4700,6 +4840,38 @@ export function FilesView({
               </div>
             )}
 
+            {isEditingFile && isEditDirty && pendingDirtyNav && (
+              <div
+                className="files-edit-dirty-guard-banner"
+                role="alert"
+                data-testid="files-edit-dirty-guard-banner"
+              >
+                <span className="files-edit-dirty-guard-text">
+                  当前文件有未保存修改，确定放弃并切换吗？
+                </span>
+                <div className="files-edit-dirty-guard-actions">
+                  <button
+                    type="button"
+                    className="files-mini-btn"
+                    onClick={() => setPendingDirtyNav(null)}
+                    disabled={savingEdit}
+                    data-testid="files-edit-dirty-keep-btn"
+                  >
+                    <span>继续编辑</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="files-edit-overwrite-btn"
+                    onClick={confirmPendingDirtyNavigation}
+                    disabled={savingEdit}
+                    data-testid="files-edit-dirty-discard-btn"
+                  >
+                    <span>放弃修改并切换</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {isEditingFile && editConflict && (
               <div
                 className="files-edit-conflict-banner"
@@ -4715,7 +4887,7 @@ export function FilesView({
                     className="files-mini-btn"
                     onClick={() => {
                       exitEditMode();
-                      handleRefreshFile();
+                      handleRefreshFile({ force: true });
                     }}
                     disabled={savingEdit}
                     data-testid="files-edit-conflict-refresh-btn"
@@ -4863,7 +5035,7 @@ export function FilesView({
                   <button
                     type="button"
                     className="btn-secondary"
-                    onClick={handleRefreshFile}
+                    onClick={() => handleRefreshFile()}
                   >
                     <RefreshCw size={12} />
                     <span>重试</span>

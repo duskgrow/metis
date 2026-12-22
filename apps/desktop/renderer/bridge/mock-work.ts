@@ -94,7 +94,12 @@ function buildDefaultMockPacks(updatedAt: string): CapabilityPackDto[] {
       description: "在事项主页中查看关联代码目录、文件与改动对比，并支持直接编辑保存",
       defaultInstalled: true,
       installed: true,
-      slots: ["work_home_files", "work_home_diff", "work_home_worktrees"],
+      slots: [
+        "inspector.files",
+        "inspector.diff",
+        "dock.terminal",
+        "work.workspace_mount",
+      ],
       updatedAt,
     },
     {
@@ -103,7 +108,7 @@ function buildDefaultMockPacks(updatedAt: string): CapabilityPackDto[] {
       description: "为学习类事项提供记忆保持曲线与到期复习队列",
       defaultInstalled: false,
       installed: false,
-      slots: ["work_cadence_review", "bridge_review_reminder"],
+      slots: ["work.review_rating", "overview.review_filter"],
       updatedAt,
     },
     {
@@ -112,7 +117,7 @@ function buildDefaultMockPacks(updatedAt: string): CapabilityPackDto[] {
       description: "为日常习惯与周期性事项提供温和提醒与连续记录",
       defaultInstalled: false,
       installed: false,
-      slots: ["work_cadence_recurring", "bridge_checkin_reminder"],
+      slots: ["work.habit_checkin", "overview.habit_filter"],
       updatedAt,
     },
   ];
@@ -218,7 +223,7 @@ function buildCardForWork(
     const peerTitle = peerWork?.title ?? "既有策略";
     const checklist = [
       "已核验不可逆影响范围（旧版桌面端需重新完成鉴权握手）",
-      "已复核 L2 依据与冲突对端方案的兼容性权衡",
+      "已复核决策依据与对照方案的兼容性权衡",
     ];
     return {
       cardId: `crd_${work.id}`,
@@ -227,7 +232,7 @@ function buildCardForWork(
       attentionLevel: "L3",
       createdAt: work.updatedAt,
       l1: {
-        badge: "L3 矛盾冻结",
+        badge: "方案分歧",
         title: work.title,
         deltaLine: `与「${peerTitle}」存在互斥决策，需明确取舍后解冻`,
         risk: "high",
@@ -330,7 +335,7 @@ function buildCardForWork(
       l2: {
         rationale:
           work.livingSpec ||
-          "本次改动严格遵守 **单层原生工作台** 约束：\n\n1. `node-rpc-dispatch.ts` 严格区分 HTTP 404 路由缺失（降级为 `{ supported: false }`）与业务 `ERR_NOT_FOUND`；\n2. 渲染端消费 OKLCH `--metis-*` 令牌，0 硬编码色值；\n3. L1 → L2 本地 0ms 展开，零额外等待。",
+          "本次改动严格遵守 **单层原生工作台** 约束：\n\n1. `node-rpc-dispatch.ts` 严格区分 HTTP 404 路由缺失（降级为 `{ supported: false }`）与业务 `ERR_NOT_FOUND`；\n2. 渲染端消费 OKLCH `--metis-*` 令牌，0 硬编码色值；\n3. 原因与影响详情本地即时展开，零额外等待。",
         rejectedOptions: [
           {
             option: "为老节点返回假演示 Work 数据",
@@ -354,7 +359,7 @@ function buildCardForWork(
           {
             scope: "apps/desktop/renderer/components/WorkView.tsx",
             changeKind: "logic",
-            summary: "落地玻璃箱三层渐进披露、Mermaid 跨项目图谱与只读追问抽屉",
+            summary: "落地控制室态势总览、因果关系图谱与规划助手停靠栏",
             files: [
               "apps/desktop/renderer/components/WorkView.tsx",
               "apps/desktop/renderer/styles/work-view.css",
@@ -410,20 +415,20 @@ function buildCardForWork(
     l1: {
       badge:
         work.traits.metaWork === true || work.traits.lens === "evolution"
-          ? "自演化改进项"
+          ? "流程改进项"
           : work.cadence === "decaying"
-            ? "记忆复习"
+            ? "间隔复习"
             : work.cadence === "recurring"
-              ? "周期节律"
+              ? "周期习惯"
               : work.status === "composted"
-                ? "已堆肥 · 可继承遗产"
+                ? "已放弃 · 保留经验"
                 : work.status === "shaping"
-                  ? "塑形中"
+                  ? "想法"
                   : work.status === "ready"
-                    ? "就绪前沿"
+                    ? "待开始"
                     : work.status,
       title: work.title,
-      deltaLine: work.summary || "点击展开 L2 活体规格、验收标准与产物",
+      deltaLine: work.summary || "点击查看详细说明、验收标准与文档",
       risk: "low",
       reversible: true,
       intentionalFriction: false,
@@ -434,13 +439,13 @@ function buildCardForWork(
       ],
     },
     l2: {
-      rationale: work.livingSpec || work.summary || "尚无详细规格说明。",
+      rationale: work.livingSpec || work.summary || "尚无详细说明。",
       rejectedOptions: [],
       semanticDiffChunks: [],
       testProofs: [],
       seamfulBlindspots:
         work.traits.stale === true
-          ? ["检测到上游现实锚点发生变更，建议先执行保鲜巡检或复核规格"]
+          ? ["检测到上游依赖或文件发生变更，建议重新核对方案说明"]
           : [],
     },
     l3: {
@@ -962,7 +967,7 @@ function buildMockProposal(
     return {
       title: `优化 Worker 上下文分片与预检，降低退回摩擦（${detail}）`,
       rationale: `近 ${windowDays} 天内检测到 ${count} 次 '${detail}' 类型执行退回（样本：${sampleSummary}）`,
-      livingSpec: `## 双环触发依据\n- 模式键：\`${patternKey}\`\n- 频次：${count} 次（近 ${windowDays} 天）\n- 证据事件：[${seqStr}]\n\n## 改进目标\n在派发前自动裁剪大 Diff 与无关上下文指针，避免执行器反复触碰水位线退回。`,
+      livingSpec: `## 复盘触发依据\n- 模式键：\`${patternKey}\`\n- 频次：${count} 次（近 ${windowDays} 天）\n- 证据事件：[${seqStr}]\n\n## 改进目标\n在派发前自动裁剪大 Diff 与无关上下文指针，避免执行器反复触碰水位线退回。`,
       acceptance: [
         `复盘证据事件 [${seqStr}] 的上下文膨胀原因`,
         "为大文件变更补充预检摘要或自动拆分策略",
@@ -973,7 +978,7 @@ function buildMockProposal(
     return {
       title: `校准分叉护栏阈值与默认拆分模板（${detail}）`,
       rationale: `近 ${windowDays} 天内发生 ${count} 次 '${detail}' 护栏覆写（样本：${sampleSummary}）`,
-      livingSpec: `## 双环触发依据\n- 模式键：\`${patternKey}\`\n- 频次：${count} 次（近 ${windowDays} 天）\n- 证据事件：[${seqStr}]\n\n## 改进目标\n评估 '${detail}' 护栏阈值与跨端任务模板，减少合理并发拆分时的重复人工覆写。`,
+      livingSpec: `## 复盘触发依据\n- 模式键：\`${patternKey}\`\n- 频次：${count} 次（近 ${windowDays} 天）\n- 证据事件：[${seqStr}]\n\n## 改进目标\n评估 '${detail}' 护栏阈值与跨端任务模板，减少合理并发拆分时的重复人工覆写。`,
       acceptance: [
         `核查护栏覆写事件 [${seqStr}] 的真实必要性`,
         "收敛跨端任务拆分规范并更新默认护栏建议",
@@ -984,7 +989,7 @@ function buildMockProposal(
     return {
       title: `收敛 ${detail} 领域的重复架构方案冲突`,
       rationale: `近 ${windowDays} 天内在 '${detail}' 检测到 ${count} 次规格矛盾冻结（样本：${sampleSummary}）`,
-      livingSpec: `## 双环触发依据\n- 模式键：\`${patternKey}\`\n- 频次：${count} 次（近 ${windowDays} 天）\n- 证据事件：[${seqStr}]\n\n## 改进目标\n沉淀单一权威决策产物，清理过期假设，避免后续入库反复撞车。`,
+      livingSpec: `## 复盘触发依据\n- 模式键：\`${patternKey}\`\n- 频次：${count} 次（近 ${windowDays} 天）\n- 证据事件：[${seqStr}]\n\n## 改进目标\n沉淀单一权威决策产物，清理过期假设，避免后续入库反复撞车。`,
       acceptance: [
         `裁决并统一 '${detail}' 领域互斥决策记录`,
         "将已废弃策略归档或标记为 superseded",
@@ -994,7 +999,7 @@ function buildMockProposal(
   return {
     title: `治理重复出现的流程摩擦（${detail}）`,
     rationale: `近 ${windowDays} 天内检测到 ${count} 次 '${detail}' 摩擦信号（样本：${sampleSummary}）`,
-    livingSpec: `## 双环触发依据\n- 模式键：\`${patternKey}\`\n- 证据事件：[${seqStr}]\n- 样本：${sampleSummary}`,
+    livingSpec: `## 复盘触发依据\n- 模式键：\`${patternKey}\`\n- 证据事件：[${seqStr}]\n- 样本：${sampleSummary}`,
     acceptance: [`定位并消除 '${detail}' 重复摩擦根因`],
   };
 }
@@ -1202,10 +1207,10 @@ function createRichMockDataset(): MockWorkDataset {
     },
     {
       id: "wrk_review_ipc",
-      title: "Work OS Desktop 玻璃箱视图与老节点 404 降级契约",
-      summary: "L1/L2/L3 渐进披露、Mermaid 跨项目 DAG、就地只读 Q&A 与老节点无声降级",
+      title: "桌面端控制室视图与老节点 404 兼容契约",
+      summary: "控制室态势总览、因果关系图谱、规划助手停靠栏与老节点无声降级",
       livingSpec:
-        "### 核心验收\n\n- **L1 扫视（<2s）**：四项状态计数、审阅背压指示器与一行极速随口记入。\n- **L2 0ms 本地展开**：点击卡片直接展示活体规格、已拒绝方案、测试回执与盲区提示，无需等待模型响应。\n- **L3 原始真相穿透**：抽屉内直读 CAS 制品、不可变 Event Log，并在已挂载仓库时条件复用 `DiffView`。",
+        "### 核心验收\n\n- **控制室总览**：正在推进统计、需要你处理待办清单与一行快速记入。\n- **原因与影响本地展开**：点击卡片直接展示详细方案、已排除选项、验证记录与边界提示，无需等待模型响应。\n- **事项主页下钻**：集中查看产出文档、历史记录与关联对话，挂载目录后支持查看工作区改动。",
       status: "review",
       cadence: "once",
       cadenceState: {},
@@ -1229,7 +1234,7 @@ function createRichMockDataset(): MockWorkDataset {
     {
       id: "wrk_learn_fsrs",
       title: "Rust 异步 Pin / Unpin 内存固定与自引用结构体",
-      summary: "FSRS 间隔复习队列 · 距离上次复习 4.2 天，掌握度衰减至临界阈值",
+      summary: "间隔复习队列 · 距离上次复习 4.2 天，掌握度接近复习阈值",
       livingSpec:
         "#### 复习要点\n\n1. 为什么跨 `.await` 持有的局部引用会让编译器生成的 `Future` 状态机成为自引用结构？\n2. `PhantomPinned` 如何取消自动实现的 `Unpin`？\n3. `Box::pin` 与栈上 `pin!` 宏在零堆分配上的权衡。",
       status: "ready",
@@ -1260,7 +1265,7 @@ function createRichMockDataset(): MockWorkDataset {
     {
       id: "wrk_learn_tokio_select",
       title: "Tokio select! 取消安全性（Cancel Safety）与状态机重入",
-      summary: "FSRS 24h 衰减潮汐 · 预计明日降至 90% 保持率阈值",
+      summary: "24h 内到期复习 · 预计明日降至 90% 保持率阈值",
       livingSpec:
         "区分 `AsyncReadExt::read`（取消安全）与 `read_exact`（非取消安全），掌握将有状态 Future 移到循环外 `tokio::pin!` 的标准模式。",
       status: "done",
@@ -1289,7 +1294,7 @@ function createRichMockDataset(): MockWorkDataset {
     {
       id: "wrk_learn_send_sync",
       title: "Rust Send / Sync 自动 Trait 边界与跨线程所有权证明",
-      summary: "前置概念已掌握，当前处于前置已就绪前沿，随时可深入复习",
+      summary: "前置概念已掌握，当前已可深入复习",
       livingSpec:
         "理解 `T: Sync ⇔ &T: Send` 的对称关系，以及 `Rc` / `RefCell` / `MutexGuard` 为何分别缺失 `Send` 或 `Sync`。",
       status: "shaping",
@@ -1318,7 +1323,7 @@ function createRichMockDataset(): MockWorkDataset {
     {
       id: "wrk_learn_async_drop",
       title: "SQLite WAL 写前日志与并发读写隔离机制",
-      summary: "FSRS 14d 潮汐 · 记忆保持率良好，将在 10 天后进入下轮巩固",
+      summary: "14 天内巩固复习 · 记忆保持率良好，将在 10 天后进入下轮巩固",
       livingSpec:
         "梳理 WAL Checkpoint（PASSIVE / FULL / RESTART / TRUNCATE）与单写多读快照隔离的边界条件。",
       status: "done",
@@ -1347,7 +1352,7 @@ function createRichMockDataset(): MockWorkDataset {
     {
       id: "wrk_learn_sqlite_wal",
       title: "OKLCH 感知均匀色彩空间与明暗主题对比度设计",
-      summary: "FSRS 稳定记忆 · 稳定度 30 天，已牢固掌握",
+      summary: "稳定记忆 · 稳定度 30 天，已牢固掌握",
       livingSpec:
         "利用 OKLCH 恒定感知亮度 L 构建暗/浅双主题语义令牌，配合 `color-mix(in oklch, ...)` 保持一致可读对比度。",
       status: "done",
@@ -1398,7 +1403,7 @@ function createRichMockDataset(): MockWorkDataset {
       id: "wrk_life_weekly",
       title: "每周日 20:00 跨项目技术债盘点与备份校验",
       summary: "周期节律 · 已连续完成 6 周，检查 ~/.metis SQLite WAL 与异地加密备份",
-      livingSpec: "核对本周所有已堆肥原型的教训沉淀，确认关键文档与密钥备份均已完成。",
+      livingSpec: "核对本周所有已放弃原型的经验总结，确认关键文档与密钥备份均已完成。",
       status: "active",
       cadence: "recurring",
       cadenceState: {
@@ -1430,7 +1435,7 @@ function createRichMockDataset(): MockWorkDataset {
     {
       id: "wrk_life_walk",
       title: "每日傍晚 30 分钟户外快走与肩颈放松",
-      summary: "宽容生活节律 · 连续 4 天（最佳 9 天），状态欠佳可温和跳过零逾期债",
+      summary: "周期习惯 · 连续 4 天（最佳 9 天），状态欠佳可温和跳过，不产生逾期压力",
       livingSpec: "单实体持久化节律：完成即累加连胜，温和跳过不产生逾期欠账且保留历史最佳连胜记录。",
       status: "active",
       cadence: "recurring",
@@ -1492,9 +1497,9 @@ function createRichMockDataset(): MockWorkDataset {
     {
       id: "wrk_meta_contradiction_metis",
       title: "收敛 metis 领域的重复架构方案冲突",
-      summary: "双环自演化 MetaWork · 由重复方案矛盾事件聚簇自动沉淀，等待审视落地",
+      summary: "流程改进项 · 由重复方案分歧记录汇总生成，等待确认落地",
       livingSpec:
-        "## 双环触发依据\n- 模式键：`contradiction:metis`\n- 证据事件：`#2, #10`\n\n## 改进目标\n统一鉴权与会话协议的单一权威决策记录，减少后续入库冲突冻结。",
+        "## 复盘触发依据\n- 模式键：`contradiction:metis`\n- 证据事件：`#2, #10`\n\n## 改进目标\n统一鉴权与会话协议的单一权威决策记录，减少后续入库冲突冻结。",
       status: "shaping",
       cadence: "once",
       cadenceState: {},
@@ -1525,8 +1530,8 @@ function createRichMockDataset(): MockWorkDataset {
     {
       id: "wrk_shape_zero",
       title: "探索移动端单手 Work 决策收件箱手势交互",
-      summary: "零工作区早期构想：右滑批准低风险任务、长按穿透 L2 盲区说明",
-      livingSpec: "纯想法塑形阶段，暂不绑定任何 Git 仓库。先梳理高危不可逆卡片如何防止误滑批准。",
+      summary: "未绑定目录的早期构想：右滑确认低风险事项、长按展开详细边界说明",
+      livingSpec: "纯想法阶段，暂不绑定任何代码目录。先梳理高风险不可逆事项如何防止误滑确认。",
       status: "shaping",
       cadence: "once",
       cadenceState: {},
@@ -1546,7 +1551,7 @@ function createRichMockDataset(): MockWorkDataset {
     {
       id: "wrk_gpui_composted",
       title: "GPUI 原生桌面壳原型验证",
-      summary: "原型已堆肥终止，核心键位模型与单层 DOM 教训已沉淀为可继承遗产",
+      summary: "原型已放弃归档，核心键位模型与单层 DOM 经验已保留可供复用",
       livingSpec:
         "验证了 6 焦点区与 Helix 和弦键位，但中文 IME 组合框与中英混排排印成本过高，决定转向 Electron 单层原生壳。",
       status: "composted",
@@ -1558,7 +1563,7 @@ function createRichMockDataset(): MockWorkDataset {
       projectKey: "metis",
       acceptance: [],
       anchors: [],
-      traits: { domain: "engineering", compostReason: "中文 IME 与排版维护成本超出预期，保留键盘架构遗产" },
+      traits: { domain: "engineering", compostReason: "中文 IME 与排版维护成本超出预期，保留键盘架构经验" },
       priorityScore: 20,
       ttlAt: null,
       revision: 4,
@@ -1755,7 +1760,7 @@ function createRichMockDataset(): MockWorkDataset {
       workId: "wrk_review_ipc",
       runId: "run_work_01",
       kind: "proof",
-      title: "verify:ui 玻璃箱实测回执",
+      title: "verify:ui 界面矩阵实测回执",
       contentHash: "c2091b7f8e34d55612a9840f3b11ee02",
       depAnchors: [],
       freshness: "fresh",
@@ -1781,7 +1786,7 @@ function createRichMockDataset(): MockWorkDataset {
       workId: "wrk_gpui_composted",
       runId: null,
       kind: "lesson",
-      title: "GPUI 堆肥遗产：Electron 单层原生壳取舍复盘",
+      title: "GPUI 归档复盘：Electron 单层原生壳取舍记录",
       contentHash: "e9913f6c0a124489bc1022aa5588dd01",
       depAnchors: [],
       freshness: "fresh",
@@ -1800,14 +1805,14 @@ function createRichMockDataset(): MockWorkDataset {
       "- 当服务端返回 `HTTP 404` 且 `code === 'ERR_NOT_FOUND'` 时，代表该节点支持 Work OS 但目标 Work / Artifact 不存在，**严禁**误判为节点不支持。",
     ].join("\n"),
     art_ui_proof: [
-      "# verify:ui 玻璃箱矩阵实测报告",
+      "# verify:ui 界面矩阵实测报告",
       "",
       "| 检查项 | 1440×900 (Dark/Light) | 960×720 (Dark/Light) |",
       "| --- | --- | --- |",
       "| 横向溢出 | 0 | 0 |",
-      "| L1→L2 本地展开 | <16ms | <16ms |",
-      "| 跨项目 Mermaid 图谱 | SVG 渲染通过 | SVG 渲染通过 |",
-      "| L3 抽屉 / Q&A Esc 退出 | 通过 | 通过 |",
+      "| 详情本地展开 | <16ms | <16ms |",
+      "| 跨项目关系图谱 | SVG 渲染通过 | SVG 渲染通过 |",
+      "| 弹窗 Esc 退出 | 通过 | 通过 |",
     ].join("\n"),
     art_auth_decision: [
       "# 鉴权方案冲突决策记录",
@@ -1817,10 +1822,10 @@ function createRichMockDataset(): MockWorkDataset {
       "- **旧方案**：沿用进程级 `LaunchToken` Cookie，兼容既有局域网客户端。",
       "",
       "## 建议",
-      "若确认升级，请通过确认摩擦勾选清单后选择「留新（替代旧方案）」，并同步通知移动端客户端。",
+      "若确认升级，请完成确认清单后选择「采用短期 Token」，并同步通知移动端客户端。",
     ].join("\n"),
     art_gpui_lesson: [
-      "# GPUI 原型堆肥遗产",
+      "# GPUI 原型归档复盘",
       "",
       "1. **放弃原因**：Linux/macOS/Windows 三端中文 IME 候选框定位与 `text-autospace` 中英混排自研成本远超预期。",
       "2. **保留资产**：6 大焦点区、侧栏聚焦不激活、输入法安全分层 `Esc` 与单一 `CommandRegistry` 全部无缝迁移至 Electron 单层壳。",
@@ -1838,7 +1843,7 @@ function createRichMockDataset(): MockWorkDataset {
       inputsRead: 2,
       spawnsUsed: 0,
       contextWatermark: 0.42,
-      summary: "完成 Desktop Work IPC 桥接与玻璃箱 UI 初版自检",
+      summary: "完成 Desktop Work IPC 桥接与控制室 UI 初版自检",
       startedAt: "2026-12-21T10:50:00.000Z",
       endedAt: "2026-12-21T11:18:00.000Z",
     },
@@ -2569,7 +2574,7 @@ export function createMockWorkActions(
     rotateAtWatermark: 0.72,
     allowWorkspaceWrite: false,
     allowedMcpVerbs: ["work_query", "work_recall", "work_signal"],
-    systemBrief: "只读问答 Run：已机械裁除写工具与 work_mutate，仅可读取与召回上下文。",
+    systemBrief: "只读查询模式：已禁用写入工具，仅可读取与检索上下文。",
     workId,
     rotatedFromRunId: null,
     failedAttempts: [],
@@ -2796,8 +2801,12 @@ export function createMockWorkActions(
       const idx = ds.works.findIndex((w) => w.id === workId);
       if (idx === -1) return { ok: false, code: "ERR_NOT_FOUND", error: `Work not found: ${workId}` };
       const cur = ds.works[idx]!;
-      const isSpecLocked = cur.traits.specLocked === true;
+      const nowIso = new Date().toISOString();
+      const isSpecLocked =
+        cur.traits.specLockedByUser === true || cur.traits.specLocked === true;
+      const isHuman = !req.actor || req.actor === "human";
       if (
+        !isHuman &&
         isSpecLocked &&
         req.livingSpec !== undefined &&
         req.livingSpec !== cur.livingSpec &&
@@ -2806,15 +2815,22 @@ export function createMockWorkActions(
         return {
           ok: false,
           code: "ERR_CONFLICT",
-          error: "该事项的方案说明已锁定，请先解锁后再修改",
+          error: "该事项的方案说明已由用户锁定，助手无法覆盖",
         };
       }
       const nextTraits: Record<string, unknown> = {
         ...cur.traits,
         ...(req.traits ?? {}),
-        ...(req.lockSpec !== undefined ? { specLocked: req.lockSpec } : {}),
         ...(req.workspaces !== undefined ? { workspaces: [...req.workspaces] } : {}),
       };
+      if (req.lockSpec === true) {
+        nextTraits.specLockedByUser = true;
+        nextTraits.specLockedAt = nowIso;
+      } else if (req.lockSpec === false) {
+        nextTraits.specLockedByUser = false;
+        delete nextTraits.specLockedAt;
+        delete nextTraits.specLocked;
+      }
       const updated: WorkRecordDto = {
         ...cur,
         ...(req.title !== undefined ? { title: req.title } : {}),
@@ -2826,7 +2842,7 @@ export function createMockWorkActions(
         ...(req.acceptance !== undefined ? { acceptance: [...req.acceptance] } : {}),
         traits: nextTraits,
         revision: cur.revision + 1,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       };
       ds.works[idx] = updated;
       syncNodeState(nodeId);
@@ -3115,8 +3131,8 @@ export function createMockWorkActions(
       const answer = [
         `针对 **${work.title}** 的只读核查结论：${quoteNote}`,
         "",
-        `1. 当前状态为 \`${work.status}\`（节奏 \`${work.cadence}\`），共命中 **${recallHits.length}** 条本地记忆/制品。`,
-        `2. 问题「${req.question}」不会修改任何工作区文件或状态账本（已机械裁除写工具与 \`work_mutate\`）。`,
+        `1. 当前状态为 \`${work.status}\`（周期 \`${work.cadence}\`），共命中 **${recallHits.length}** 条本地记录与文档。`,
+        `2. 问题「${req.question}」仅做查询，不会修改任何工作区文件或事项状态。`,
         "3. 如需沉淀结论，可一键点击下方 **记入笔记** 或 **派生为新 Work**。",
       ].join("\n");
       const run: WorkRunDto = {

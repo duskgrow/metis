@@ -1241,15 +1241,19 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
   border-top: 1px solid var(--metis-border-subtle);
   padding: 6px 2px 4px;
   flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 .settings-trigger {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   height: 28px;
   padding: 0 8px;
   border-radius: 6px;
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   font-size: 12px;
   color: var(--metis-text-muted);
   transition:
@@ -1259,6 +1263,155 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
 .settings-trigger:hover {
   background: var(--metis-bg-hover);
   color: var(--metis-text-primary);
+}
+.sidebar-packs-trigger {
+  flex: 0 0 auto;
+  padding: 0 8px;
+}
+.sidebar-packs-count {
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--metis-bg-surface);
+  border: 1px solid var(--metis-border-hairline);
+  font-size: 10px;
+  color: var(--metis-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Bridge v4 Workspace-grouped 4-level Sidebar Tree (pure OKLCH tokens) */
+.ws-plan-pill {
+  flex-shrink: 0;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--metis-border-hairline);
+  background: color-mix(in oklch, var(--metis-accent) 10%, transparent);
+  color: var(--metis-accent);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  transition:
+    background-color 95ms ease,
+    border-color 95ms ease;
+}
+.ws-plan-pill:hover {
+  background: color-mix(in oklch, var(--metis-accent) 18%, transparent);
+  border-color: color-mix(in oklch, var(--metis-accent) 42%, transparent);
+}
+.sidebar-ws-works {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 0 2px 10px;
+}
+.sidebar-work-node {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.sidebar-work-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 26px;
+  padding: 0 4px 0 6px;
+  border-radius: 6px;
+  color: var(--metis-text-secondary);
+  transition:
+    background-color 95ms ease,
+    color 95ms ease;
+}
+.sidebar-work-row:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+.sidebar-work-row.active {
+  background: var(--metis-bg-active);
+  color: var(--metis-text-primary);
+}
+.sidebar-work-main {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 500;
+  color: inherit;
+}
+.sidebar-work-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-work-xws {
+  flex-shrink: 0;
+  padding: 0 4px;
+  height: 15px;
+  border-radius: 4px;
+  background: var(--metis-bg-surface);
+  border: 1px solid var(--metis-border-hairline);
+  font-size: 10px;
+  color: var(--metis-text-muted);
+  display: inline-flex;
+  align-items: center;
+}
+.sidebar-work-add-btn {
+  opacity: 0;
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+}
+.sidebar-work-row:hover .sidebar-work-add-btn,
+.sidebar-work-row:focus-within .sidebar-work-add-btn {
+  opacity: 1;
+}
+.sidebar-work-sessions {
+  padding-left: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  border-left: 1px solid var(--metis-border-hairline);
+  margin-left: 9px;
+}
+.sidebar-unbound-section {
+  padding: 2px 0 0 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sidebar-unbound-head {
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 5px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  transition:
+    background-color 95ms ease,
+    color 95ms ease;
+}
+.sidebar-unbound-head:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-secondary);
+}
+.sidebar-unbound-count {
+  margin-left: auto;
+  font-size: 10.5px;
+}
+.sidebar-unmounted-header {
+  width: 100%;
+  text-align: left;
 }
 
 /* Shared Right-Click & ··· Context Menu */

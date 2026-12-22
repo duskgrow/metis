@@ -639,6 +639,7 @@ export type HostInfo = HostNode;
 export interface SessionItem {
   id: string;
   readonly isDraft?: boolean;
+  readonly pendingWorkId?: WorkId;
   title: string;
   hostId: string;
   hostName: string;
@@ -788,6 +789,15 @@ export interface CreateWorkspaceResult {
   readonly created?: boolean;
 }
 
+export interface CreateSessionOptions {
+  readonly pendingWorkId?: WorkId;
+}
+
+export interface PendingInteractionTarget {
+  readonly sessionId?: string;
+  readonly nodeId?: string;
+}
+
 export interface RendererBridge {
   getSnapshot(): Promise<DesktopSnapshot>;
   refreshLiveState(): Promise<void>;
@@ -800,7 +810,12 @@ export interface RendererBridge {
     nodeId: string,
     workspaceId?: string,
     initialDraftGit?: DraftGitConfig,
+    opts?: CreateSessionOptions,
   ): Promise<SessionItem | null>;
+  createMaterializedSession?(
+    nodeId: string,
+    workspaceId?: string,
+  ): Promise<string | null>;
   createWorkspace(
     hostId: string,
     dirPath?: string,
@@ -920,12 +935,18 @@ export interface RendererBridge {
     itemId: string,
     decision: ApprovalDecision,
     redirectNote?: string,
+    target?: PendingInteractionTarget,
   ): Promise<boolean>;
   answerQuestion(questionId: string, answer: string): Promise<boolean>;
-  respondQuestion(itemId: string, answer: string): Promise<boolean>;
+  respondQuestion(
+    itemId: string,
+    answer: string,
+    target?: PendingInteractionTarget,
+  ): Promise<boolean>;
   respondElicitation?(
     itemId: string,
     reply: ElicitationReplyPayload,
+    target?: PendingInteractionTarget,
   ): Promise<boolean>;
   setSessionConfigOption?(
     sessionId: string,

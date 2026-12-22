@@ -29,6 +29,7 @@ Metis 底层组合的 DeepSeek Harness 运行时与各外部智能体引擎已�
 ```text
 $METIS_HOME/work/
 ├── ledger.sqlite               # 单一薄真相账本（SQLite WAL + FTS5 trigram）
+├── packs.json                  # 内置能力包安装状态（默认仅启用 code_workspace）
 ├── artifacts/<sha256[0..2]>/<sha256>  # 不可变内容寻址制品仓（CAS）
 └── scratch/                    # 零工作区（shaping / learning / life）执行隔离目录
 ```
@@ -105,41 +106,54 @@ $METIS_HOME/work/
 
 ---
 
-## 5. 服务端 HTTP 契约、统一 CLI 与 Desktop 玻璃箱界面
+## 5. 服务端 HTTP 契约、统一 CLI 与 Desktop 控制室
 
 ### 5.1 同构协议与精确路径 HTTP API
 
 - **同构契约**：`@metis/protocol/work`（`packages/protocol/src/work.ts`）定义零 `node:*`、零 `@metis/work-core` 依赖的纯 TypeScript 契约，可直接被 Vite 浏览器端与 Node 服务端共享；`@metis/client-core` 导出 `createMetisWorkClient(transport)` 复用 `RuntimeJsonTransport`。
-- **宿主服务与鉴权**：`@metis/agent-server` 中的 `MetisWorkService` 以**懒打开**模式接入宿主（首次收到 `/api/metis/work/*` 请求时才打开 `$METIS_HOME/work/ledger.sqlite`，并在宿主退出时通过 `ctx.effect` 优雅停跑并关闭数据库），所有 18 条精确静态路由均走既有双注册通道并强制 `owner` 鉴权：
+- **宿主服务与鉴权**：`@metis/agent-server` 中的 `MetisWorkService` 以**懒打开**模式接入宿主（首次收到 `/api/metis/work/*` 请求时才打开 `$METIS_HOME/work/ledger.sqlite`，并在宿主退出时通过 `ctx.effect` 优雅停跑并关闭数据库），全部 22 条精确静态路由均走既有双注册通道并强制 `owner` 鉴权：
 
 | 方法与精确路径 | 职责 |
 | --- | --- |
-| `GET /api/metis/work/digest` | 获取 L2 摘要、状态计数、审阅背压、就绪前沿、冲突/待审卡片、活跃 `Run` 与并发槽状态 |
+| `GET /api/metis/work/bridge` | 返回控制室聚合快照：运行态统计、6 槽统一待处理交互（事项分歧/待确认 + 实时会话权限/提问/表单）、依赖事项簇、独立事项、对话关联映射、规划助手会话与已启用能力包 |
+| `POST /api/metis/work/bind` | 绑定或解绑真实 Metis 对话与目标事项（零迁移复用 `subscriptions` 表） |
+| `GET / POST /api/metis/work/coordinator` | 查询或切换全局 / 空间级规划助手绑定的真实宿主会话（支持一键轮换干净窗口） |
+| `GET / POST /api/metis/work/packs` | 查询或按需启停内置能力包（`code_workspace` / `spaced_review` / `recurring_habits`），原子落盘至 `$METIS_HOME/work/packs.json` |
+| `GET /api/metis/work/digest` | 获取摘要、状态计数、审阅背压、就绪队列、冲突/待确认卡片、活跃 `Run` 与并发槽状态 |
 | `GET /api/metis/work/items` | 按状态、项目、节律、Lens、陈旧标记或关键词筛选工作项，默认附带预编译决策卡 |
 | `POST /api/metis/work/items` | 经真实入库查重与矛盾漏斗创建工作项（支持零工作区立项） |
-| `GET /api/metis/work/item` | 按 `?id=wrk_...` 返回完整 L1/L2/L3 详情（含父子进度、边、制品、运行、事件、遗产预览与挂载信息） |
-| `POST /api/metis/work/item/update` | 更新字段、活规范、验收条件或执行状态变更（支持乐观锁 `expectedRevision`） |
-| `POST /api/metis/work/action` | 执行一键决策与内核动作（`approve`/`redirect`/`defer`/`takeover`/`reopen`/`transition`/`supersede`/`compost`/`inherit`/`review_rating`/`resolve_conflict`/`add_artifact`），服务端强制 `intentionalFriction` 校验 |
-| `GET /api/metis/work/graph` | 返回跨项目节点、有向边、就绪前沿与已转义无 HTML 标签的 Mermaid DAG |
+| `GET /api/metis/work/item` | 按 `?id=wrk_...` 返回完整详情（含父子进度、边、产出文档、运行、事件、可复用经验预览与挂载信息） |
+| `POST /api/metis/work/item/update` | 更新字段、活规范（支持 `lockSpec` 用户锁定保护，防止助手覆盖用户编辑）、关联空间、验收条件或状态变更（支持乐观锁 `expectedRevision`） |
+| `POST /api/metis/work/action` | 执行一键决策与内核动作（`approve`/`redirect`/`defer`/`takeover`/`reopen`/`transition`/`supersede`/`compost`/`inherit`/`review_rating`/`resolve_conflict`/`add_artifact`），服务端强制高危操作清单确认校验 |
+| `GET /api/metis/work/graph` | 返回跨项目节点、有向边、待开始队列与已转义无 HTML 标签的 Mermaid 图谱 |
 | `POST /api/metis/work/edges` | 增删工作边（执行 DAG 环路检查与防拆分护栏） |
-| `GET /api/metis/work/artifact` | 按 `?id=art_...&layer=l1\|l2\|l3` 分层读取制品元数据及有界 CAS 正文 |
+| `GET /api/metis/work/artifact` | 按 `?id=art_...&layer=l1\|l2\|l3` 分层读取文档元数据及有界原文 |
 | `GET /api/metis/work/events` | 读取不可变原始因果事件日志 |
-| `POST /api/metis/work/ask` | 发起就地只读 Q&A `Run`（立即返回同步 `recallHits` 与只读 `bootContext`；无可用执行器时诚实返回 HTTP `503 EXECUTOR_UNAVAILABLE`） |
-| `GET /api/metis/work/ask/status` | 轮询 Q&A `Run` 状态、渐进/最终回答与关联事件 |
-| `POST /api/metis/work/ask/promote` | 将 Q&A 发现沉淀为 `note` 制品，或经 `handback`/入库派生带 `discovered_from` 边的新 `Work` |
-| `POST /api/metis/work/hygiene` | 触发锚点现实对账、节律衰减唤醒与 TTL 堆肥清理 |
+| `POST /api/metis/work/ask` | 发起就地只读追问 `Run`（立即返回同步 `recallHits` 与只读 `bootContext`；无可用执行器时诚实返回 HTTP `503 EXECUTOR_UNAVAILABLE`） |
+| `GET /api/metis/work/ask/status` | 轮询只读追问 `Run` 状态、渐进/最终回答与关联事件 |
+| `POST /api/metis/work/ask/promote` | 将追问发现沉淀为笔记文档，或经入库派生带 `discovered_from` 边的新事项 |
+| `POST /api/metis/work/hygiene` | 触发锚点现实对账、节律衰减唤醒与到期归档清理 |
 | `POST /api/metis/work/mount` | 执行延迟挂载/卸载工作区（复用严格路径边界防护） |
-| `GET /api/metis/work/recall` | 跨工作与制品的 FTS5 + 短词 `LIKE` 全量召回 |
+| `GET /api/metis/work/recall` | 跨工作与文档的 FTS5 + 短词 `LIKE` 全量召回 |
 | `GET /api/metis/work/lens` | 投影零表用户态视角（`?kind=learning\|life\|evolution`，可选 `windowDays`、`minOccurrences`） |
-| `POST /api/metis/work/checkin` | 记录 `recurring` 生活节律宽容打卡（`completed` / 温和 `skipped`，零逾期积压） |
-| `POST /api/metis/work/evolve` | 聚类近期摩擦信号并可选幂等派生双环演化 `MetaWork`（`propose: true`） |
+| `POST /api/metis/work/checkin` | 记录 `recurring` 周期习惯打卡（`completed` / 温和 `skipped`，零逾期积压） |
+| `POST /api/metis/work/evolve` | 汇总近期流程摩擦模式并可选幂等派生改进事项（`propose: true`） |
 
-- **明确的 404 语义隔离**：缺失的 Work / Artifact / Run / Edge 资源固定返回 HTTP `404` 且携带 `code: "ERR_NOT_FOUND"`，使 Desktop 端能够精准区分「老版本远端节点尚未支持 Work 路由（无业务错误码的 404 → 诚实降级提示）」与「目标条目不存在」。
+- **工作区文件原地自修改（`PUT /api/metis/workspace-file`）**：桌面端文件面板支持直接编辑并保存工作区文本文件；服务端复用路径逃逸、符号链接 containment 与 `.git/` 禁写校验，强制 `2 MiB` UTF-8 硬上限与二进制拒写（Desktop 原地编辑器另设 `1 MiB` 软上限以保持流畅编辑体验），支持 `expectedMtimeMs` / `expectedSha256` 并发冲突保护（外部磁盘变更时返回 HTTP `409 FILE_CONFLICT`），保存后原子替换并立即刷新改动对比视图。
+- **明确的 404 语义隔离**：缺失的 Work / Artifact / Run / Edge 资源固定返回 HTTP `404` 且携带 `code: "ERR_NOT_FOUND"`，使 Desktop 端能够精准区分「老版本远端节点尚未支持控制室路由（无业务错误码的 404 → 诚实降级提示）」与「目标条目不存在」。
 
-### 5.2 统一 `metis work` CLI 与 Desktop 玻璃箱界面
+### 5.2 统一 `metis work` CLI 与 Desktop 控制室界面
 
-- **唯一命令行入口**：用户与脚本统一通过 `metis work ...` 访问 Work OS（`apps/server/src/cli.ts`），本地节点在线时可走鉴权 HTTP API，离线或运行 `metis work mcp` 时直接操作 `$METIS_HOME/work/ledger.sqlite`。
-- **Desktop 玻璃箱 `WorkView`**：遵循 [Metis 界面设计指南](./design/guide.md) 的 OKLCH 语义令牌与低噪约束，提供决策收件箱、审阅背压条、L1/L2 0ms 本地展开、L3 原始真相抽屉（CAS 制品 / Event 轨迹 / 挂载时复用现有 `DiffView`）、跨项目 Mermaid DAG 视图、破坏性操作确认摩擦弹层以及划词就地只读 Q&A 抽屉。
+- **唯一命令行入口**：用户与脚本统一通过 `metis work ...` 访问 Work 能力（`apps/server/src/cli.ts`），本地节点在线时可走鉴权 HTTP API，离线或运行 `metis work mcp` 时直接操作 `$METIS_HOME/work/ledger.sqlite`。
+- **控制室 + 规划助手（全局 / 空间级）**：遵循 [Metis 界面设计指南](./design/guide.md) 的 OKLCH 语义令牌与低噪约束，左侧态势甲板展示实时运行统计、6 槽统一「需要你处理」卡片（事项分歧/确认与实时对话审批/提问/表单统一收口，支持展开原因与影响及高危清单确认）、跨空间依赖事项簇、独立推进事项与稀疏 SVG 因果关系图；右侧可停靠可折叠的**规划助手**绑定真实宿主会话（自动挂载 `metis-work` 本地 MCP），支持在「全局规划助手」与各工作区「专属规划」间切换，并可一键刷新干净上下文窗口或放大至完整对话页。
+- **四层零黑箱下钻（空间 → 事项主页 → 真实对话 → 透明子代理）**：
+  1. **空间层**：侧栏「按项目」视图按空间聚合事项与未绑定目录事项，空间标题栏提供快捷「规划」入口直达该空间专属规划助手，未关联事项的普通会话收纳在可折叠「独立对话」分组中；
+  2. **事项主页（`WorkItemHomeView`）**：点击任意事项固定进入事项主页（绝不跳过主页直跳首条对话），集中呈现可原地编辑并支持「保存并锁定」的方案说明（锁定后助手无法覆盖，随时可解除）、延迟关联本地目录、子项清单、关联对话与产出文档；
+  3. **真实对话（`ConversationPane`）**：在事项主页或侧栏发起绑定对话（草稿对话在首次发送物化后自动完成 `sessionId ↔ workId` 绑定），顶部线程栏展示可点击事项面包屑或一键「关联到事项」；
+  4. **透明子代理（`SubagentInstrumentBar`）**：从侧栏 Active Peek、控制室卡片或工具调用时间线点击任意子代理，均直接复用完整对话流呈现思考与工具轨迹，顶部仪表条实时展示子代理角色、模型、运行计时、Token/费用与中断/返回主对话操作。
+- **内置能力包（按需启停，未来插件化）**：支持从控制室顶栏或侧栏底部「能力包」随时开关内置能力，默认仅启用**代码工作区（`code_workspace`）**，其余两项（**间隔复习 `spaced_review`**、**周期习惯 `recurring_habits`**）按需添加：
+  - 关闭**代码工作区**后，侧栏与对话区自动隐藏「文件」「变更」面板标签与底部「终端」入口（保留「文档/产物」视图），适配纯知识整理或非编程工作流；
+  - 开启**间隔复习**或**周期习惯**后，对应事项主页即时呈现复习评分条（忘了 / 有点难 / 记住了 / 很熟）或每日打卡条（今天完成 / 今天跳过），保持主界面零冗余噪音。
 
 ### 5.3 三大零表用户态 Lens（Learning / Life / Evolution）
 

@@ -1799,11 +1799,11 @@ export function ThreadHeader({
           </span>
         )}
 
-        {diffStatText && (
+        {diffStatText && onOpenDiff && (
           <button
             type="button"
             className={`thread-diff-pill mono ${diffPanelOpen ? "active" : ""}`}
-            onClick={() => onOpenDiff?.()}
+            onClick={() => onOpenDiff()}
             aria-label={`查看变更 ${diffStatText}`}
             aria-pressed={diffPanelOpen}
             title="打开 Diff 面板"

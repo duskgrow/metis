@@ -123,12 +123,12 @@ export function WorkGraphView({
           )}
         </div>
 
-        <aside className="work-graph-sidebar" aria-label="图谱节点与就绪前沿">
+        <aside className="work-graph-sidebar" aria-label="图谱节点与待开始事项">
           {graph && graph.readyFrontier.length > 0 && (
             <div className="work-graph-section">
               <div className="work-graph-section-head">
                 <Sparkles size={12} />
-                <span>就绪前沿 (Ready Frontier)</span>
+                <span>待开始事项</span>
                 <span className="work-count-chip tnum">
                   {graph.readyFrontier.length}
                 </span>

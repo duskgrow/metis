@@ -116,7 +116,7 @@ export function WorkL3Drawer({
     setArtifactRead(null);
     if (!bridge.getWorkDetail) {
       setLoading(false);
-      setError("当前桥接不支持加载 L3 详情");
+      setError("当前桥接不支持加载事项详情");
       return;
     }
     void bridge.getWorkDetail(nodeId, workId).then((res) => {
@@ -157,7 +157,7 @@ export function WorkL3Drawer({
     if (!bridge.readWorkArtifact) {
       setArtifactRead(null);
       setArtifactLoading(false);
-      setArtifactError("当前桥接不支持读取 L3 CAS 原始产物内容");
+      setArtifactError("当前桥接不支持读取文档原始内容");
       return;
     }
     let active = true;
@@ -178,10 +178,10 @@ export function WorkL3Drawer({
           setArtifactError(null);
         } else if (res.ok && res.data) {
           setArtifactRead(res.data);
-          setArtifactError("未能读取到该制品的 L3 CAS 原始内容");
+          setArtifactError("未能读取到该文档的原始内容");
         } else {
           setArtifactRead(null);
-          setArtifactError(res.error ?? "读取 L3 CAS 原始内容失败");
+          setArtifactError(res.error ?? "读取文档原始内容失败");
         }
       })
       .catch((err: unknown) => {
@@ -189,7 +189,7 @@ export function WorkL3Drawer({
         setArtifactLoading(false);
         setArtifactRead(null);
         setArtifactError(
-          err instanceof Error ? err.message : "读取 L3 CAS 原始内容失败",
+          err instanceof Error ? err.message : "读取文档原始内容失败",
         );
       });
     return () => {
@@ -264,7 +264,7 @@ export function WorkL3Drawer({
         className="work-drawer work-l3-drawer"
         role="dialog"
         aria-modal="true"
-        aria-label="L3 原始真相抽屉"
+        aria-label="事项详细记录抽屉"
         data-testid="work-l3-drawer"
       >
         <div className="work-drawer-header">
@@ -297,7 +297,7 @@ export function WorkL3Drawer({
               type="button"
               className="work-icon-btn"
               onClick={onClose}
-              aria-label="关闭 L3 抽屉"
+              aria-label="关闭详情抽屉"
               title="关闭 (Esc)"
             >
               <X size={15} />
@@ -305,7 +305,7 @@ export function WorkL3Drawer({
           </div>
         </div>
 
-        <div className="work-drawer-tabs" role="tablist" aria-label="L3 透明层标签">
+        <div className="work-drawer-tabs" role="tablist" aria-label="详情标签">
           <button
             type="button"
             role="tab"
@@ -315,7 +315,7 @@ export function WorkL3Drawer({
             data-testid="work-l3-tab-artifacts"
           >
             <FileText size={12} />
-            <span>CAS 制品</span>
+            <span>产出文档</span>
             <span className="work-count-chip tnum">
               {detail?.artifacts.length ?? 0}
             </span>
@@ -329,7 +329,7 @@ export function WorkL3Drawer({
             data-testid="work-l3-tab-events"
           >
             <History size={12} />
-            <span>Event 轨迹</span>
+            <span>历史记录</span>
             <span className="work-count-chip tnum">
               {detail?.events.length ?? 0}
             </span>
@@ -343,7 +343,7 @@ export function WorkL3Drawer({
             data-testid="work-l3-tab-heritage"
           >
             <GitBranch size={12} />
-            <span>遗产与关系</span>
+            <span>经验与关系</span>
             <span className="work-count-chip tnum">
               {detail?.edges.length ?? 0}
             </span>
@@ -358,23 +358,23 @@ export function WorkL3Drawer({
               data-testid="work-l3-tab-diff"
             >
               <FileDiff size={12} />
-              <span>工作区 Diff</span>
+              <span>工作区改动</span>
             </button>
           )}
         </div>
 
         <div className="work-drawer-body">
           {loading ? (
-            <div className="work-drawer-empty">正在读取 L3 原始账本数据…</div>
+            <div className="work-drawer-empty">正在读取详细记录…</div>
           ) : error ? (
             <div className="work-inline-error">{error}</div>
           ) : !detail ? (
-            <div className="work-drawer-empty">未找到对应 Work 详情</div>
+            <div className="work-drawer-empty">未找到对应事项详情</div>
           ) : tab === "artifacts" ? (
             <div className="work-l3-artifacts">
               <div className="work-l3-artifact-list">
                 {detail.artifacts.length === 0 ? (
-                  <div className="work-muted-hint">暂无关联 CAS 制品</div>
+                  <div className="work-muted-hint">暂无关联产出文档</div>
                 ) : (
                   detail.artifacts.map((art) => (
                     <button
@@ -414,16 +414,22 @@ export function WorkL3Drawer({
                 {selectedArtifact ? (
                   <>
                     <div className="work-l3-reader-toolbar">
-                      <div className="segmented-mini" role="group" aria-label="制品披露层级">
-                        {(["l1", "l2", "l3"] as const).map((layer) => (
+                      <div className="segmented-mini" role="group" aria-label="文档查看方式">
+                        {(
+                          [
+                            { id: "l1", label: "摘要" },
+                            { id: "l2", label: "详情" },
+                            { id: "l3", label: "全文" },
+                          ] as const
+                        ).map((layer) => (
                           <button
-                            key={layer}
+                            key={layer.id}
                             type="button"
-                            className={artifactLayer === layer ? "active" : ""}
-                            onClick={() => setArtifactLayer(layer)}
-                            data-testid={`work-l3-layer-${layer}`}
+                            className={artifactLayer === layer.id ? "active" : ""}
+                            onClick={() => setArtifactLayer(layer.id)}
+                            data-testid={`work-l3-layer-${layer.id}`}
                           >
-                            {layer.toUpperCase()}
+                            {layer.label}
                           </button>
                         ))}
                       </div>
@@ -438,8 +444,8 @@ export function WorkL3Drawer({
                           type="button"
                           className="work-icon-btn"
                           onClick={handleCopyArtifact}
-                          aria-label="复制制品内容"
-                          title="复制制品内容"
+                          aria-label="复制文档内容"
+                          title="复制文档内容"
                         >
                           {copiedHash ? <Check size={12} /> : <Copy size={12} />}
                         </button>
@@ -448,18 +454,18 @@ export function WorkL3Drawer({
 
                     {artifactLayer === "l1" ? (
                       <div className="work-l3-layer-box">
-                        <div className="work-l2-section-label">L1 一行摘要</div>
+                        <div className="work-l2-section-label">一行摘要</div>
                         <p>{selectedArtifact.l1Summary}</p>
                       </div>
                     ) : artifactLayer === "l2" ? (
                       <div className="work-l3-layer-box">
-                        <div className="work-l2-section-label">L2 结构化详情</div>
+                        <div className="work-l2-section-label">结构化详情</div>
                         <pre className="work-json-pre mono">
                           {JSON.stringify(selectedArtifact.l2Detail, null, 2)}
                         </pre>
                       </div>
                     ) : artifactLoading ? (
-                      <div className="work-muted-hint">正在读取 CAS 内容…</div>
+                      <div className="work-muted-hint">正在读取文档内容…</div>
                     ) : artifactError ? (
                       <div
                         className="work-inline-error"
@@ -491,7 +497,7 @@ export function WorkL3Drawer({
                         data-testid="work-l3-artifact-error"
                       >
                         <div className="work-l3-artifact-error-row">
-                          <span>未能读取到该制品的 L3 CAS 原始内容</span>
+                          <span>未能读取到该文档的原始内容</span>
                           <button
                             type="button"
                             className="work-btn work-btn-xs work-btn-secondary"
@@ -505,7 +511,7 @@ export function WorkL3Drawer({
                     )}
                   </>
                 ) : (
-                  <div className="work-drawer-empty">选择左侧制品以查看 L1 / L2 / L3 内容</div>
+                  <div className="work-drawer-empty">选择左侧文档以查看摘要与全文内容</div>
                 )}
               </div>
             </div>
@@ -579,7 +585,7 @@ export function WorkL3Drawer({
               <div className="work-l2-section">
                 <div className="work-heritage-header">
                   <div className="work-l2-section-label">
-                    可继承遗产预览 ({detail.heritagePreview.items.length} 项决策/规格/教训)
+                    可复用经验预览 ({detail.heritagePreview.items.length} 项决策/方案/经验)
                   </div>
                   {detail.work.status === "composted" && onInheritHeritage && (
                     <button
@@ -590,13 +596,13 @@ export function WorkL3Drawer({
                       }
                     >
                       <Sprout size={11} />
-                      <span>继承遗产新建项目</span>
+                      <span>复用经验新建事项</span>
                     </button>
                   )}
                 </div>
                 {detail.heritagePreview.items.length === 0 ? (
                   <div className="work-muted-hint">
-                    暂无结构化决策/教训制品（可在卡片 L2 点击「添加产物/教训」沉淀）
+                    暂无结构化决策或经验文档（可在事项页中随时补充沉淀）
                   </div>
                 ) : (
                   <div className="work-rejected-list">

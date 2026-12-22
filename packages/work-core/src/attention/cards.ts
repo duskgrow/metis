@@ -225,9 +225,20 @@ export function buildCardForWork(
         ? 'review'
         : 'decision')
 
+  const traitRisk: RiskLevel | undefined =
+    work.traits.risk === 'low' ||
+    work.traits.risk === 'medium' ||
+    work.traits.risk === 'high' ||
+    work.traits.risk === 'critical'
+      ? work.traits.risk
+      : undefined
+  const traitReversible: boolean | undefined =
+    typeof work.traits.reversible === 'boolean' ? work.traits.reversible : undefined
+
   const risk: RiskLevel =
-    opts.risk ?? (kind === 'conflict' ? 'high' : work.prototypeMode ? 'low' : 'medium')
-  const reversible = opts.reversible ?? kind !== 'conflict'
+    opts.risk ??
+    (kind === 'conflict' ? 'high' : (traitRisk ?? (work.prototypeMode ? 'low' : 'medium')))
+  const reversible = opts.reversible ?? (kind === 'conflict' ? false : (traitReversible ?? true))
 
   const decisionArt = artifacts.find((a) => a.kind === 'decision')
   const proofArts = artifacts.filter((a) => a.kind === 'proof')

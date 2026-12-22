@@ -283,8 +283,8 @@ export function WorkQaDrawer({
     }
     const msg =
       mode === "note"
-        ? `已保存为 Note 制品「${baseTitle}」`
-        : `已派生新 Work「${res.data?.work?.title ?? baseTitle}」`;
+        ? `已保存为笔记文档「${baseTitle}」`
+        : `已新建关联事项「${res.data?.work?.title ?? baseTitle}」`;
     setPromoteNotice(msg);
     onPromoted?.(msg);
   };
@@ -313,7 +313,7 @@ export function WorkQaDrawer({
               <h3 className="work-drawer-title">就地追问 · {work.title}</h3>
               <span className="work-qa-readonly-badge" data-testid="work-qa-readonly-badge">
                 <Lock size={11} />
-                <span>只读问答 Run · 禁止改写</span>
+                <span>只读模式 · 仅查询不改写</span>
               </span>
             </div>
           </div>
@@ -355,7 +355,7 @@ export function WorkQaDrawer({
               ref={inputRef}
               className="work-qa-textarea"
               rows={3}
-              placeholder="针对当前 Work、制品或盲区提问…（Enter 提交，Shift+Enter 换行）"
+              placeholder="针对当前事项、文档或疑问提问…（Enter 提交，Shift+Enter 换行）"
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
               onKeyDown={(e) => {
@@ -370,8 +370,8 @@ export function WorkQaDrawer({
             <div className="work-qa-composer-foot">
               <span className="work-muted-hint mono">
                 {bootContext
-                  ? `允许动词：${bootContext.allowedMcpVerbs.join(", ")}`
-                  : "已机械裁除写工具与 work_mutate"}
+                  ? `只读上下文 (${bootContext.allowedMcpVerbs.length} 项查询能力)`
+                  : "已禁用写入操作，仅支持查询与检索"}
               </span>
               <button
                 type="button"
@@ -411,12 +411,12 @@ export function WorkQaDrawer({
             <div className="work-qa-answer-box" data-testid="work-qa-answer">
               <div className="work-l2-section-label">
                 <Sparkles size={11} />
-                <span>{polling ? "只读 Run 思考中…" : "只读问答结论"}</span>
+                <span>{polling ? "正在整理回复…" : "追问结论"}</span>
               </div>
               {answer ? (
                 <MarkdownBody content={answer} compact onOpenFile={onOpenFile} />
               ) : (
-                <div className="work-muted-hint">正在等待只读 Run 返回回答…</div>
+                <div className="work-muted-hint">正在等待助手返回回答…</div>
               )}
             </div>
           )}

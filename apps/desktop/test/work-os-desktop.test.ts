@@ -43,6 +43,15 @@ registerHooks({
       };
     }
     if (
+      specifier.startsWith("@xterm/") &&
+      context.parentURL?.includes("/renderer/")
+    ) {
+      return {
+        url: "data:text/javascript,export class Terminal {}; export class FitAddon {}; export class SearchAddon {}; export class Unicode11Addon {}; export class WebLinksAddon {}; export class WebglAddon {};",
+        shortCircuit: true,
+      };
+    }
+    if (
       (specifier.startsWith("./") || specifier.startsWith("../")) &&
       !/\.[a-z]+$/i.test(specifier) &&
       context.parentURL?.includes("/renderer/")
@@ -551,6 +560,36 @@ class WorkMiniElement extends WorkMiniNode {
     this.attrs.set("class", String(v));
   }
 
+  get classList() {
+    const getList = () =>
+      (this.attrs.get("class") ?? "").split(/\s+/).filter(Boolean);
+    return {
+      contains: (cls: string) => getList().includes(cls),
+      add: (...names: string[]) => {
+        const set = new Set(getList());
+        for (const n of names) if (n) set.add(n);
+        this.attrs.set("class", Array.from(set).join(" "));
+      },
+      remove: (...names: string[]) => {
+        const drop = new Set(names);
+        this.attrs.set(
+          "class",
+          getList()
+            .filter((n) => !drop.has(n))
+            .join(" "),
+        );
+      },
+      toggle: (cls: string, force?: boolean) => {
+        const set = new Set(getList());
+        const next = force !== undefined ? force : !set.has(cls);
+        if (next) set.add(cls);
+        else set.delete(cls);
+        this.attrs.set("class", Array.from(set).join(" "));
+        return next;
+      },
+    };
+  }
+
   get disabled(): boolean {
     return this.attrs.has("disabled");
   }
@@ -587,7 +626,16 @@ class WorkMiniElement extends WorkMiniNode {
     return this._selected;
   }
   set selected(v: boolean) {
-    this._selected = Boolean(v);
+    const next = Boolean(v);
+    this._selected = next;
+    if (next && this.tagName === "OPTION") {
+      const select = this.closest("select");
+      if (select && !select.hasAttribute("multiple")) {
+        for (const opt of select.options) {
+          if (opt !== this) opt._selected = false;
+        }
+      }
+    }
   }
 
   get defaultSelected(): boolean {
@@ -734,8 +782,13 @@ class WorkMiniDocument extends WorkMiniNode {
   readonly head: WorkMiniElement;
   readonly body: WorkMiniElement;
   activeElement: WorkMiniElement | null = null;
+  visibilityState: "visible" | "hidden" = "visible";
   oninput: unknown = null;
   onchange: unknown = null;
+
+  hasFocus(): boolean {
+    return true;
+  }
 
   constructor(win: WorkMiniWindow) {
     super(9, "#document", null);
@@ -807,6 +860,7 @@ class WorkMiniWindow extends WorkMiniEventTarget {
   nowMs = 1_000;
   private nextTimerId = 1;
   private readonly timers = new Map<number, WorkFakeTimer>();
+  private readonly activeIntervals = new Set<number>();
   readonly Node = WorkMiniNode;
   readonly Element = WorkMiniElement;
   readonly HTMLElement = WorkMiniElement;
@@ -829,6 +883,25 @@ class WorkMiniWindow extends WorkMiniEventTarget {
   };
 
   clearTimeout = (id: number): void => {
+    this.timers.delete(id);
+  };
+
+  setInterval = (fn: () => void, delay = 0): number => {
+    const step = Math.max(1, Number(delay) || 1);
+    const id = this.nextTimerId++;
+    this.activeIntervals.add(id);
+    const tick = () => {
+      if (!this.activeIntervals.has(id)) return;
+      fn();
+      if (!this.activeIntervals.has(id)) return;
+      this.timers.set(id, { id, runAt: this.nowMs + step, fn: tick });
+    };
+    this.timers.set(id, { id, runAt: this.nowMs + step, fn: tick });
+    return id;
+  };
+
+  clearInterval = (id: number): void => {
+    this.activeIntervals.delete(id);
     this.timers.delete(id);
   };
 
@@ -957,6 +1030,9 @@ const bootWorkDom = installWorkMiniDom();
 const { createRoot } = await import("react-dom/client");
 const { MetisBridgeContext } = await import("../renderer/bridge/context.tsx");
 const { KeyboardProvider } = await import("../renderer/keyboard/context.tsx");
+const { createElectronBridge } = await import(
+  "../renderer/bridge/electron-bridge.ts"
+);
 const { createElectronWorkActions } = await import(
   "../renderer/bridge/electron-work-actions.ts"
 );
@@ -964,6 +1040,10 @@ const { buildFixtureSnapshot } = await import(
   "../renderer/bridge/mock-fixtures.ts"
 );
 const { createMockBridge } = await import("../renderer/bridge/mock-bridge.ts");
+const { App } = await import("../renderer/App.tsx");
+const { CoPilotDock } = await import(
+  "../renderer/components/CoPilotDock.tsx"
+);
 const { WorkView } = await import("../renderer/components/WorkView.tsx");
 const { WorkGlassCard } = await import(
   "../renderer/components/WorkGlassCard.tsx"
@@ -984,6 +1064,20 @@ const { ThreadHeader } = await import(
 const { FilesView, isWorkspaceFileEditable } = await import(
   "../renderer/components/FilesView.tsx"
 );
+const { Sidebar } = await import("../renderer/components/Sidebar.tsx");
+const { InspectorPane, resolveVisibleInspectorTabs } = await import(
+  "../renderer/components/InspectorPane.tsx"
+);
+const { CapabilityPacksModal } = await import(
+  "../renderer/components/CapabilityPacksModal.tsx"
+);
+const {
+  DEFAULT_CAPABILITY_PACKS,
+  PACK_SLOT_LABELS,
+  computeUnifiedPendingCount,
+  formatPackSlotLabel,
+  formatWorkEventHuman,
+} = await import("../renderer/components/bridge-view-utils.ts");
 const {
   buildDeliverablesFromSemanticDiff,
   buildFrictionChecklist,
@@ -1484,7 +1578,10 @@ test("work-view-utils pure helpers filter lenses, compute counters/badges, and b
   assert.equal(resolveActiveLensKind("recurring"), "life");
   assert.equal(resolveActiveLensKind("evolution"), "evolution");
   assert.match(formatLifeRhythmSummary({ currentStreak: 4, bestStreak: 9, skipCount: 1 }), /连续 4 次.*最佳 9.*温和跳过 1 次/);
-  assert.equal(formatEvolutionResultBanner(2, 1), "自演化完成：新增 2 条改进项 / 跳过 1 条已有项");
+  assert.equal(
+    formatEvolutionResultBanner(2, 1),
+    "流程复盘完成：新增 2 条改进项 / 跳过 1 条已有项",
+  );
 
   const composted = filterWorksByLens(works, cards, "composted");
   assert.ok(composted.length >= 1);
@@ -1519,30 +1616,78 @@ test("work-view-utils pure helpers filter lenses, compute counters/badges, and b
   assert.ok(deliverables.length >= 2);
 });
 
-test("WorkView SSR renders cleanly across normal, empty, offline, and hydrating states", () => {
+const BANNED_JARGON_TERMS = [
+  "塑形",
+  "就绪前沿",
+  "堆肥",
+  "背压",
+  "穿透",
+  "L1",
+  "L2",
+  "L3",
+  "CAS",
+  "FSRS",
+  "MetaWork",
+  "聚簇",
+  "双环",
+  "自演化",
+  "玻璃箱",
+  "只读问答",
+  "work_mutate",
+  "意图性摩擦",
+  "宽容",
+  "衰减潮汐",
+  "今日焦点",
+  "随手聊",
+  "账本",
+  "制品",
+  "锚点",
+  "遗产",
+] as const;
+
+function assertZeroBannedJargon(text: string, label: string): void {
+  const hits = BANNED_JARGON_TERMS.filter((term) => text.includes(term));
+  assert.deepEqual(
+    hits,
+    [],
+    `${label} must contain 0 banned jargon terms, found: ${hits.join(", ")}`,
+  );
+}
+
+test("WorkView SSR renders Bridge v4 Control Room cleanly across normal, empty, offline, and hydrating states with 0 banned jargon", () => {
   for (const fixture of ["normal", "empty", "offline", "hydrating"] as const) {
     const snap = buildFixtureSnapshot(fixture);
     const bridge = createMockBridge(fixture);
     const html = renderToStaticMarkup(
       React.createElement(
-        MetisBridgeContext.Provider,
-        {
-          value: {
-            bridge,
-            snapshot: snap,
-            theme: "dark",
-            setTheme: () => {},
+        KeyboardProvider,
+        null,
+        React.createElement(
+          MetisBridgeContext.Provider,
+          {
+            value: {
+              bridge,
+              snapshot: snap,
+              theme: "dark",
+              setTheme: () => {},
+            },
           },
-        },
-        React.createElement(WorkView, { snapshot: snap }),
+          React.createElement(WorkView, { snapshot: snap }),
+        ),
       ),
     );
     assert.ok(html.includes('data-testid="main-pane"'));
     if (fixture === "normal") {
-      assert.ok(html.includes('data-testid="work-digest-bar"'));
-      assert.ok(html.includes('data-testid="work-glass-card"'));
+      assert.ok(html.includes('data-testid="bridge-control-room"'));
+      assert.ok(html.includes('data-testid="bridge-telemetry-strip"'));
+      assert.ok(html.includes('data-testid="bridge-pending-card"'));
+      assert.ok(html.includes('data-testid="bridge-copilot-dock"'));
+      const plainText = html.replace(/<[^>]+>/g, " ");
+      assertZeroBannedJargon(plainText, "BridgeControlRoom SSR");
     } else if (fixture === "empty") {
       assert.ok(html.includes('data-testid="work-empty-state"'));
+    } else if (fixture === "offline") {
+      assert.ok(html.includes('data-testid="work-offline-state"'));
     } else if (fixture === "hydrating") {
       assert.ok(html.includes('data-testid="work-loading-state"'));
     }
@@ -2184,7 +2329,7 @@ test("P0-5: WorkView clears offline deadlock and auto-reloads Work digest when h
     });
     assert.ok(container.querySelector('[data-testid="work-offline-state"]'));
     const refreshBtnOffline = container.querySelector(
-      'button[aria-label="刷新 Work 视图"]',
+      'button[aria-label="刷新控制室"]',
     )!;
     assert.equal(refreshBtnOffline.disabled, true);
     assert.deepEqual(loadedHosts, []);
@@ -2199,14 +2344,15 @@ test("P0-5: WorkView clears offline deadlock and auto-reloads Work digest when h
     );
     assert.deepEqual(loadedHosts, ["local"]);
 
-    // 3. Digest resolves -> renders ready cards and enabled Refresh button
+    // 3. Bridge & digest resolve -> renders Control Room and enabled Refresh button
     await act(async () => {
       loadDeferred.resolve(readySnap.workByNode!.local!);
       root.render(renderView(readySnap));
     });
-    assert.ok(container.querySelector('[data-testid="work-glass-card"]'));
+    assert.ok(container.querySelector('[data-testid="bridge-control-room"]'));
+    assert.ok(container.querySelector('[data-testid="bridge-pending-card"]'));
     const refreshBtnOnline = container.querySelector(
-      'button[aria-label="刷新 Work 视图"]',
+      'button[aria-label="刷新控制室"]',
     )!;
     assert.equal(refreshBtnOnline.disabled, false);
   } finally {
@@ -2303,9 +2449,8 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
     });
     assert.equal(cancelCount, 1);
 
-    // Part B: WorkView INTENTIONAL_FRICTION_REQUIRED fallback + terminal target exclusion + host-switch reset (frictionRequest & graphProject)
+    // Part B: Bridge v4 WorkView INTENTIONAL_FRICTION_REQUIRED fallback + terminal target exclusion + host-switch reset
     const baseBridge = createMockBridge("normal");
-    const graphCalls: Array<{ hostId: string; project?: string }> = [];
     const frictionBridge: RendererBridge = {
       ...baseBridge,
       performWorkAction: async () => ({
@@ -2314,10 +2459,6 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
         error: "需要核验清单",
         requiredChecklist: ["服务器强制核验项"],
       }),
-      getWorkGraph: async (hostId, opts) => {
-        graphCalls.push({ hostId, project: opts?.project });
-        return baseBridge.getWorkGraph!(hostId, opts);
-      },
     };
 
     const supersededWork: WorkRecordDto = {
@@ -2347,6 +2488,12 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
           ...snap.workByNode!.local!,
           works: [],
           cardsByWorkId: {},
+          bridge: {
+            ...snap.workByNode!.local!.bridge!,
+            pendingInteractions: [],
+            connectedClusters: [],
+            standaloneWorks: [],
+          },
         },
       },
     };
@@ -2372,12 +2519,16 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
       );
     });
 
-    // 1) Quick action INTENTIONAL_FRICTION_REQUIRED fallback opens modal with server-required checklist
-    const reviewPrimaryBtn = container.querySelector(
-      '[data-testid="work-card-primary-wrk_review_ipc"]',
+    // 1) Review action INTENTIONAL_FRICTION_REQUIRED fallback opens modal with server-required checklist
+    const reviewCardEl = container.querySelector(
+      '[data-pending-id="pending_review_wrk_review_ipc"]',
+    )!;
+    assert.ok(reviewCardEl, "expected pending review card in BridgeControlRoom");
+    const reviewApproveBtn = reviewCardEl.querySelector(
+      '[data-testid="bridge-action-approve"]',
     )!;
     await act(async () => {
-      reviewPrimaryBtn.click();
+      reviewApproveBtn.click();
     });
     const fallbackModal = container.querySelector(
       '[data-testid="work-friction-confirm"]',
@@ -2388,14 +2539,19 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
       fallbackModal!.querySelector('[data-testid="work-friction-cancel"]')!.click();
     });
 
-    // 2) Expand L2 and open Supersede modal -> composted & superseded terminal works MUST be excluded
+    // 2) Enter WorkItemHomeView and click '替换为新方案' -> composted & superseded terminal works MUST be excluded
+    const desktopNode = container.querySelector(
+      '[data-testid="bridge-work-node-wrk_bridge_desktop"]',
+    )!;
+    assert.ok(desktopNode, "expected clickable cluster node for wrk_bridge_desktop");
     await act(async () => {
-      container.querySelector('[data-testid="work-card-toggle-wrk_review_ipc"]')!.click();
+      desktopNode.click();
     });
+    assert.ok(container.querySelector('[data-testid="work-item-home-view"]'));
     const supersedeBtn = container
       .querySelectorAll("button")
-      .find((b) => b.textContent.trim() === "替代")!;
-    assert.ok(supersedeBtn, "expected supersede button inside expanded L2");
+      .find((b) => b.textContent.includes("替换为新方案"))!;
+    assert.ok(supersedeBtn, "expected '替换为新方案' button in WorkItemHomeView");
     await act(async () => {
       supersedeBtn.click();
     });
@@ -2413,23 +2569,11 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
       "superseded terminal work must be excluded from candidateTargets",
     );
 
-    // 3) Switch to graph view, pick a project filter, switch host -> graphProject resets to ""
+    // 3) Back to Control Room with modal open -> switch host resets frictionRequest!
     await act(async () => {
-      container.querySelector('[data-testid="work-tab-graph"]')!.click();
+      container.querySelector('[data-testid="work-home-back"]')!.click();
     });
-    // Modal is STILL open from step 2 -> switching host must reset BOTH frictionRequest and graphProject!
     assert.ok(container.querySelector('[data-testid="work-friction-confirm"]'));
-    const graphProjSelect = container.querySelector(
-      '[data-testid="work-graph-view"] select',
-    );
-    if (graphProjSelect && graphProjSelect.options.length > 1) {
-      const firstProj = graphProjSelect.options[1]!.getAttribute("value")!;
-      await act(async () => {
-        setControlValue(graphProjSelect, firstProj);
-      });
-      assert.equal(graphCalls[graphCalls.length - 1]?.project, firstProj);
-    }
-    // Switch host -> both friction modal and graphProject reset!
     const hostSelect = container.querySelector('[data-testid="work-host-selector"]')!;
     await act(async () => {
       setControlValue(hostSelect, "remote-b");
@@ -2438,9 +2582,6 @@ test("P1-4: WorkFrictionConfirm enforces Tab/Shift+Tab focus trap and guards Esc
       container.querySelector('[data-testid="work-friction-confirm"]'),
       null,
     );
-    const remoteGraphCall = graphCalls.find((c) => c.hostId === "remote-b");
-    assert.ok(remoteGraphCall, "expected getWorkGraph call for remote-b");
-    assert.equal(remoteGraphCall?.project, undefined);
   } finally {
     await act(async () => {
       root.unmount();
@@ -2459,12 +2600,9 @@ test("P1-5: WorkView ignores stale host results after switching hosts, and WorkL
   const baseBridge = createMockBridge("normal");
 
   try {
-    // Part A: WorkView stale host transition guard on handleQuickCreate & handleRunHygiene
+    // Part A: WorkView stale host transition guard on handleQuickCreate
     const createDeferredRes = createDeferred<
       Awaited<ReturnType<NonNullable<RendererBridge["createWork"]>>>
-    >();
-    const hygieneDeferredRes = createDeferred<
-      Awaited<ReturnType<NonNullable<RendererBridge["runWorkHygiene"]>>>
     >();
     const twoHostSnap: DesktopSnapshot = {
       ...snap,
@@ -2484,13 +2622,18 @@ test("P1-5: WorkView ignores stale host results after switching hosts, and WorkL
           ...snap.workByNode!.local!,
           works: [],
           cardsByWorkId: {},
+          bridge: {
+            ...snap.workByNode!.local!.bridge!,
+            pendingInteractions: [],
+            connectedClusters: [],
+            standaloneWorks: [],
+          },
         },
       },
     };
     const raceBridge: RendererBridge = {
       ...baseBridge,
       createWork: async () => createDeferredRes.promise,
-      runWorkHygiene: async () => hygieneDeferredRes.promise,
     };
 
     await act(async () => {
@@ -2522,7 +2665,6 @@ test("P1-5: WorkView ignores stale host results after switching hosts, and WorkL
     });
     await act(async () => {
       container.querySelector('[data-testid="work-quick-capture-submit"]')!.click();
-      container.querySelector('[data-testid="work-hygiene-btn"]')!.click();
     });
 
     // Switch to Host B BEFORE Host A's promises resolve
@@ -2533,21 +2675,16 @@ test("P1-5: WorkView ignores stale host results after switching hosts, and WorkL
       );
     });
 
-    // Resolve Host A's stale responses with distinct error messages
+    // Resolve Host A's stale response with distinct error message
     await act(async () => {
       createDeferredRes.resolve({
         ok: false,
         error: "STALE_HOST_A_CREATE_ERROR",
       });
-      hygieneDeferredRes.resolve({
-        ok: false,
-        error: "STALE_HOST_A_HYGIENE_ERROR",
-      });
       await Promise.resolve();
     });
 
     assert.ok(!container.textContent.includes("STALE_HOST_A_CREATE_ERROR"));
-    assert.ok(!container.textContent.includes("STALE_HOST_A_HYGIENE_ERROR"));
 
     // Part B: WorkL3Drawer lazy L3-only fetch, non-silent error banner + retry, stale tab closure fix, copy timer cleanup
     const workWithCwd = snap.workByNode!.local!.works![0]!;
@@ -2691,7 +2828,7 @@ test("P1-5: WorkView ignores stale host results after switching hosts, and WorkL
 
     // Clicking copy starts 1600ms timer; unmounting drawer clears it cleanly
     await act(async () => {
-      container.querySelector('button[aria-label="复制制品内容"]')!.click();
+      container.querySelector('button[aria-label="复制文档内容"]')!.click();
     });
     assert.ok(win.activeTimerCount >= 1);
     await act(async () => {
@@ -2727,7 +2864,7 @@ test("P0-NEW-1: Conflict card primary CTA routes to resolve_conflict (supersede_
   );
   const fallbackChecklist = buildFrictionChecklist("resolve_conflict", undefined);
   assert.equal(fallbackChecklist.length, 2);
-  assert.ok(fallbackChecklist[0]!.includes("冲突"));
+  assert.ok(fallbackChecklist[0]!.includes("分歧"));
 
   // 2. Hardened mock rejects non-resolve_conflict transitions out of blocked while active contradicts edge exists
   const directMockBridge = createMockBridge("normal");
@@ -2781,17 +2918,21 @@ test("P0-NEW-1: Conflict card primary CTA routes to resolve_conflict (supersede_
       );
     });
 
-    const primaryBtn = container.querySelector(
-      '[data-testid="work-card-primary-wrk_conflict_auth"]',
+    const conflictCardPending = container.querySelector(
+      '[data-pending-id="pending_conflict_wrk_conflict_auth"]',
     )!;
-    assert.ok(primaryBtn, "expected primary CTA on wrk_conflict_auth");
+    assert.ok(conflictCardPending, "expected conflict pending envelope card");
+    const primaryBtn = conflictCardPending.querySelector(
+      '[data-testid="bridge-action-resolve_keep_new"]',
+    )!;
+    assert.ok(primaryBtn, "expected primary CTA on conflict pending envelope");
     await act(async () => {
       primaryBtn.click();
     });
 
     const modal = container.querySelector('[data-testid="work-friction-confirm"]');
     assert.ok(modal, "expected WorkFrictionConfirm modal on conflict primary click");
-    assert.ok(modal!.textContent.includes("裁决冲突并解除冻结"));
+    assert.ok(modal!.textContent.includes("解决分歧"));
     for (const item of expectedPrimaryChecklist) {
       assert.ok(
         modal!.textContent.includes(item),
@@ -2803,7 +2944,7 @@ test("P0-NEW-1: Conflict card primary CTA routes to resolve_conflict (supersede_
       .querySelectorAll('[role="radio"]')
       .find((btn) => btn.getAttribute("aria-checked") === "true");
     assert.ok(
-      activeResolutionRadio?.textContent.includes("留新"),
+      activeResolutionRadio?.textContent.includes("采用当前方案"),
       "expected supersede_peer selected by default",
     );
 
@@ -2842,13 +2983,17 @@ test("P0-NEW-1: Conflict card primary CTA routes to resolve_conflict (supersede_
   }
 });
 
-test("P1-NEW-1: Conflict cards hide L2 direct status-jump buttons, and INTENTIONAL_FRICTION_REQUIRED preserves toStatus and escalates conflict cards to resolve_conflict", async () => {
+test("P1-NEW-1: WorkGlassCard conflict card hides direct status-jump buttons, and Bridge pending card escalates INTENTIONAL_FRICTION_REQUIRED to resolve_conflict", async () => {
   const { win, restore } = installWorkMiniDom();
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
   const root = createRoot(container as unknown as HTMLElement);
 
   const snap = buildFixtureSnapshot("normal");
+  const conflictWork = snap.workByNode!.local!.works!.find(
+    (w) => w.id === "wrk_conflict_auth",
+  )!;
+  const conflictCard = snap.workByNode!.local!.cardsByWorkId!.wrk_conflict_auth!;
   const baseBridge = createMockBridge("normal");
   const actionRequests: WorkActionRequest[] = [];
 
@@ -2861,7 +3006,7 @@ test("P1-NEW-1: Conflict cards hide L2 direct status-jump buttons, and INTENTION
           ok: false,
           code: "INTENTIONAL_FRICTION_REQUIRED",
           error: "需要核验清单",
-          requiredChecklist: ["已核验状态变更影响范围"],
+          requiredChecklist: ["已核验冲突处理影响范围"],
           requiresConfirmation: true,
         };
       }
@@ -2883,6 +3028,42 @@ test("P1-NEW-1: Conflict cards hide L2 direct status-jump buttons, and INTENTION
   };
 
   try {
+    // 1. Standalone WorkGlassCard conflict card hides direct status-jump buttons
+    await act(async () => {
+      root.render(
+        React.createElement(WorkGlassCard, {
+          work: conflictWork,
+          card: conflictCard,
+          allWorks: snap.workByNode!.local!.works!,
+          hostWorkspaces: [],
+          defaultExpanded: true,
+          onQuickAction: async () => {},
+          onRequestFriction: () => {},
+          onMountWorkspace: async () => {},
+          onInheritHeritage: async () => {},
+          onOpenL3: () => {},
+          onOpenAsk: () => {},
+        }),
+      );
+    });
+    assert.ok(
+      container.querySelector('[data-testid="work-conflict-strip-wrk_conflict_auth"]'),
+      "expected 3-way conflict resolution strip on conflict card",
+    );
+    const conflictActionBar = container.querySelector(".work-l2-action-bar")!;
+    const conflictBarLabels = conflictActionBar
+      .querySelectorAll("button")
+      .map((btn) => btn.textContent.trim());
+    for (const forbidden of ["就绪", "进行中", "待审", "完成", "改向"]) {
+      assert.ok(
+        !conflictBarLabels.includes(forbidden),
+        `conflict card must not expose direct status-jump button '${forbidden}'`,
+      );
+    }
+    assert.ok(conflictBarLabels.includes("替换"));
+    assert.ok(conflictBarLabels.includes("放弃并归档"));
+
+    // 2. Bridge WorkView: secondary conflict action returning INTENTIONAL_FRICTION_REQUIRED escalates to resolve_conflict
     await act(async () => {
       root.render(
         React.createElement(
@@ -2896,88 +3077,16 @@ test("P1-NEW-1: Conflict cards hide L2 direct status-jump buttons, and INTENTION
         ),
       );
     });
-
-    // 1. Expand conflict card L2 -> 3-way conflict strip present; direct status-jump & redirect buttons hidden
+    const keepOldBtn = container.querySelector(
+      '[data-pending-id="pending_conflict_wrk_conflict_auth"] [data-testid="bridge-action-resolve_keep_old"]',
+    )!;
     await act(async () => {
-      container.querySelector('[data-testid="work-card-toggle-wrk_conflict_auth"]')!.click();
+      keepOldBtn.click();
     });
-    const conflictCardEl = container.querySelector('[data-work-id="wrk_conflict_auth"]')!;
-    assert.ok(
-      conflictCardEl.querySelector('[data-testid="work-conflict-strip-wrk_conflict_auth"]'),
-      "expected 3-way conflict resolution strip on conflict card L2",
-    );
-    const conflictActionBar = conflictCardEl.querySelector(".work-l2-action-bar")!;
-    const conflictBarLabels = conflictActionBar
-      .querySelectorAll("button")
-      .map((btn) => btn.textContent.trim());
-    for (const forbidden of ["就绪", "进行中", "待审", "完成", "改向"]) {
-      assert.ok(
-        !conflictBarLabels.includes(forbidden),
-        `conflict card L2 must not expose direct status-jump button '${forbidden}', got: ${conflictBarLabels.join(", ")}`,
-      );
-    }
-    assert.ok(conflictBarLabels.includes("替代"));
-    assert.ok(conflictBarLabels.includes("堆肥终止"));
-
-    // 2. Non-conflict non-terminal card L2 exposes direct status-jump buttons, and INTENTIONAL_FRICTION_REQUIRED preserves toStatus
-    await act(async () => {
-      container.querySelector('[data-testid="work-card-toggle-wrk_review_ipc"]')!.click();
-    });
-    const reviewCardEl = container.querySelector('[data-work-id="wrk_review_ipc"]')!;
-    const reviewActionBar = reviewCardEl.querySelector(".work-l2-action-bar")!;
-    const doneJumpBtn = reviewActionBar
-      .querySelectorAll("button")
-      .find((btn) => btn.textContent.trim() === "完成");
-    assert.ok(doneJumpBtn, "expected direct '完成' status-jump button on non-conflict card L2");
-
-    await act(async () => {
-      doneJumpBtn!.click();
-    });
-    assert.equal(actionRequests.length, 1);
-    assert.equal(actionRequests[0]?.action, "transition");
-    assert.equal(actionRequests[0]?.toStatus, "done");
-
-    const modal = container.querySelector('[data-testid="work-friction-confirm"]');
-    assert.ok(modal, "expected WorkFrictionConfirm modal on INTENTIONAL_FRICTION_REQUIRED");
-    assert.ok(modal!.textContent.includes("已核验状态变更影响范围"));
-
-    const checkbox = modal!.querySelector('input[type="checkbox"]')!;
-    await act(async () => {
-      checkbox.click();
-    });
-    await act(async () => {
-      modal!.querySelector('[data-testid="work-friction-submit"]')!.click();
-    });
-
-    assert.equal(actionRequests.length, 2);
-    assert.equal(actionRequests[1]?.workId, "wrk_review_ipc");
-    assert.equal(actionRequests[1]?.action, "transition");
-    assert.equal(actionRequests[1]?.toStatus, "done");
-    assert.equal(actionRequests[1]?.frictionAck?.confirmed, true);
-    assert.deepEqual(actionRequests[1]?.checkedItems, ["已核验状态变更影响范围"]);
-    assert.equal(container.querySelector('[data-testid="work-friction-confirm"]'), null);
-
-    // 3. Conflict card quick action returning INTENTIONAL_FRICTION_REQUIRED escalates to resolve_conflict (supersede_peer)
-    const addArtBtn = conflictActionBar
-      .querySelectorAll("button")
-      .find((btn) => btn.textContent.trim() === "添加产物/教训")!;
-    await act(async () => {
-      addArtBtn.click();
-    });
-    const artTitleInput = conflictCardEl.querySelector(".work-inline-panel .work-text-input")!;
-    await act(async () => {
-      setControlValue(artTitleInput, "冲突补充记录");
-    });
-    const artSubmitBtn = conflictCardEl
-      .querySelectorAll(".work-inline-panel button")
-      .find((btn) => btn.textContent.trim() === "保存产物")!;
-    await act(async () => {
-      artSubmitBtn.click();
-    });
-
     const escalatedModal = container.querySelector('[data-testid="work-friction-confirm"]');
     assert.ok(escalatedModal, "expected escalated resolve_conflict modal");
-    assert.ok(escalatedModal!.textContent.includes("裁决冲突并解除冻结"));
+    assert.ok(escalatedModal!.textContent.includes("解决分歧"));
+    assert.ok(escalatedModal!.textContent.includes("已核验冲突处理影响范围"));
     await act(async () => {
       escalatedModal!.querySelector('input[type="checkbox"]')!.click();
     });
@@ -2988,7 +3097,7 @@ test("P1-NEW-1: Conflict cards hide L2 direct status-jump buttons, and INTENTION
     const lastReq = actionRequests[actionRequests.length - 1]!;
     assert.equal(lastReq.workId, "wrk_conflict_auth");
     assert.equal(lastReq.action, "resolve_conflict");
-    assert.equal(lastReq.resolution, "supersede_peer");
+    assert.equal(lastReq.resolution, "compost_self");
     assert.equal(lastReq.frictionAck?.confirmed, true);
   } finally {
     await act(async () => {
@@ -3162,7 +3271,7 @@ test("Phase 4B-2 IPC: dispatchWork handles work:lens, work:checkin, work:evolve 
   assert.ok(seen.length >= 4);
 });
 
-test("Phase 4B-2 UI: Context-triggered Lens strips (zero clutter on '全部', Learning FSRS frontier jump, forgiving Life checkin/skip, idempotent Evolution MetaWork)", async () => {
+test("Stage 5B-2B Bridge Control Room: 6-slot PendingEnvelopeCard, sparse SVG causal graph, CoPilotDock scope switching & zero jargon", async () => {
   const { win, restore } = installWorkMiniDom();
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
@@ -3170,18 +3279,14 @@ test("Phase 4B-2 UI: Context-triggered Lens strips (zero clutter on '全部', Le
 
   const mockBridge = createMockBridge("normal");
   let currentSnap = await mockBridge.getSnapshot();
-  const lensCalls: string[] = [];
+  const unsubscribe = mockBridge.subscribe((next) => {
+    currentSnap = next;
+  });
 
-  const trackedBridge: RendererBridge = {
-    ...mockBridge,
-    getWorkLens: async (hostId, query) => {
-      const kind = typeof query === "string" ? query : query.kind;
-      lensCalls.push(`${hostId}:${kind}`);
-      return mockBridge.getWorkLens!(hostId, query);
-    },
-  };
-
-  const renderWithSnap = (snap: DesktopSnapshot) =>
+  const renderWithSnap = (
+    snap: DesktopSnapshot,
+    coPilotScopeRequest?: { scopeKey: string; hostId?: string; nonce: number } | null,
+  ) =>
     React.createElement(
       KeyboardProvider,
       null,
@@ -3189,151 +3294,87 @@ test("Phase 4B-2 UI: Context-triggered Lens strips (zero clutter on '全部', Le
         MetisBridgeContext.Provider,
         {
           value: {
-            bridge: trackedBridge,
+            bridge: mockBridge,
             snapshot: snap,
             theme: "dark",
             setTheme: () => {},
           },
         },
-        React.createElement(WorkView, { snapshot: snap }),
+        React.createElement(WorkView, {
+          snapshot: snap,
+          coPilotScopeRequest,
+        }),
       ),
     );
-
-  const unsubscribe = mockBridge.subscribe((next) => {
-    currentSnap = next;
-  });
 
   try {
-    // 1. Default '全部' view: ZERO lens panels & ZERO getWorkLens calls & ZERO life checkin buttons
     await act(async () => {
       root.render(renderWithSnap(currentSnap));
     });
-    assert.equal(container.querySelector('[data-testid="work-lens-panel-learning"]'), null);
-    assert.equal(container.querySelector('[data-testid="work-lens-panel-life"]'), null);
-    assert.equal(container.querySelector('[data-testid="work-lens-panel-evolution"]'), null);
-    assert.equal(container.querySelector('[data-testid="work-life-complete-wrk_life_walk"]'), null);
-    assert.deepEqual(lensCalls, []);
 
-    // 2. Learning ('学习' / decaying) tab: Learning FSRS strip + 4 tide buckets + clickable prerequisiteFrontier chip expands card
-    await act(async () => {
-      container.querySelector('[data-testid="work-lens-decaying"]')!.click();
-    });
-    const learningPanel = container.querySelector('[data-testid="work-lens-panel-learning"]');
-    assert.ok(learningPanel, "expected Learning FSRS strip on '学习' tab");
-    assert.ok(learningPanel!.textContent.includes("待复习"));
-    assert.ok(learningPanel!.textContent.includes("平均保持率"));
-    for (const bucket of ["within24h", "within7d", "within14d", "stable"]) {
-      assert.ok(
-        learningPanel!.querySelector(`[data-testid="work-learning-bucket-${bucket}"]`),
-        `expected FSRS tide bucket ${bucket}`,
-      );
-    }
-    const frontierChip = learningPanel!.querySelector(
-      '[data-testid="work-frontier-chip-wrk_learn_fsrs"]',
-    );
-    assert.ok(frontierChip, "expected clickable prerequisiteFrontier chip for wrk_learn_fsrs");
-    const learnCardBefore = container.querySelector('[data-work-id="wrk_learn_fsrs"]')!;
-    assert.equal(learnCardBefore.querySelector('[data-testid="work-card-l2"]'), null);
+    // 1. Telemetry strip + 6-slot PendingEnvelopeCard + Zero Banned Jargon
+    assert.ok(container.querySelector('[data-testid="bridge-control-room"]'));
+    assert.ok(container.querySelector('[data-testid="bridge-telemetry-strip"]'));
+    assertZeroBannedJargon(container.textContent, "BridgeControlRoom DOM");
 
-    await act(async () => {
-      frontierChip!.click();
-    });
-    const learnCardAfter = container.querySelector('[data-work-id="wrk_learn_fsrs"]')!;
-    assert.ok(
-      learnCardAfter.querySelector('[data-testid="work-card-l2"]'),
-      "clicking prerequisiteFrontier chip must expand target concept card",
-    );
-
-    // 3. Life Rhythm ('生活/节律' / recurring) tab: pillar pills + 1-click 打卡完成 & 温和跳过 (zero overdue debt!)
-    await act(async () => {
-      container.querySelector('[data-testid="work-lens-recurring"]')!.click();
-    });
-    const lifePanel = container.querySelector('[data-testid="work-lens-panel-life"]');
-    assert.ok(lifePanel, "expected Forgiving Life Rhythm strip on '生活/节律' tab");
-    assert.ok(lifePanel!.querySelector('[data-testid="work-life-pillar-health"]'));
-    assert.ok(lifePanel!.querySelector('[data-testid="work-life-pillar-craft"]'));
-
-    // 1-click 打卡完成 on wrk_life_walk (streak 4 -> 5, best 9)
-    const completeBtn = container.querySelector(
-      '[data-testid="work-life-complete-wrk_life_walk"]',
-    );
-    assert.ok(completeBtn, "expected 1-click 打卡完成 button on recurring card");
-    await act(async () => {
-      completeBtn!.click();
-    });
-    await act(async () => {
-      root.render(renderWithSnap(currentSnap));
-    });
-    assert.ok(
-      container.textContent.includes("打卡完成：连续 5 次（历史最佳 9 次）"),
-      `expected streak increment banner, got: ${container.textContent}`,
-    );
-
-    // 1-click 温和跳过 on wrk_life_weekly (streak 6 -> 0, best 6 preserved, zero overdue debt)
-    const skipBtn = container.querySelector(
-      '[data-testid="work-life-skip-wrk_life_weekly"]',
-    );
-    assert.ok(skipBtn, "expected 1-click 温和跳过 button on recurring card");
-    await act(async () => {
-      skipBtn!.click();
-    });
-    await act(async () => {
-      root.render(renderWithSnap(currentSnap));
-    });
-    assert.ok(
-      container.textContent.includes("已温和跳过（零逾期债，历史最佳 6 次已保留）"),
-      `expected compassionate skip banner, got: ${container.textContent}`,
-    );
-
-    // 4. Evolution ('自演化') tab: MetaWork filter + FrictionEvent clusters + idempotent 生成改进项 (MetaWork)
-    await act(async () => {
-      container.querySelector('[data-testid="work-lens-evolution"]')!.click();
-    });
-    const evolutionPanel = container.querySelector(
-      '[data-testid="work-lens-panel-evolution"]',
-    );
-    assert.ok(evolutionPanel, "expected Double-Loop Evolution strip on '自演化' tab");
-    assert.ok(
-      evolutionPanel!.querySelector(
-        '[data-testid="work-friction-cluster-handback:watermark"]',
-      ),
-    );
-    assert.ok(
-      evolutionPanel!.querySelector(
-        '[data-testid="work-friction-cluster-guard:err_fork_max_children"]',
-      ),
-    );
-    assert.ok(evolutionPanel!.textContent.includes("#5"));
-    assert.equal(container.querySelectorAll('[data-testid="work-glass-card"]').length, 1);
-
-    // First click -> creates 2 new MetaWorks and skips 1 existing pattern
-    const proposeBtn = evolutionPanel!.querySelector(
-      '[data-testid="work-evolve-propose-btn"]',
+    // 2. Expand rationale in PendingEnvelopeCard & approve review item
+    const reviewCard = container.querySelector(
+      '[data-pending-id="pending_review_wrk_review_ipc"]',
     )!;
+    assert.ok(reviewCard, "expected pending review card");
+    const toggleBtn = reviewCard.querySelector('[data-testid="bridge-rationale-toggle"]')!;
     await act(async () => {
-      proposeBtn.click();
+      toggleBtn.click();
     });
-    await act(async () => {
-      root.render(renderWithSnap(currentSnap));
-    });
-    assert.ok(
-      container.textContent.includes("新增 2 条改进项 / 跳过 1 条已有项"),
-      `expected first evolve banner, got: ${container.textContent}`,
+    assert.ok(reviewCard.querySelector('[data-testid="bridge-rationale-body"]'));
+    assertZeroBannedJargon(
+      reviewCard.querySelector('[data-testid="bridge-rationale-body"]')!.textContent,
+      "PendingEnvelopeCard rationale",
     );
-    assert.equal(container.querySelectorAll('[data-testid="work-glass-card"]').length, 3);
 
-    // Second click -> 100% idempotent (0 created, 3 skipped)
     await act(async () => {
-      container.querySelector('[data-testid="work-evolve-propose-btn"]')!.click();
+      reviewCard.querySelector('[data-testid="bridge-action-approve"]')!.click();
     });
     await act(async () => {
       root.render(renderWithSnap(currentSnap));
     });
-    assert.ok(
-      container.textContent.includes("新增 0 条改进项 / 跳过 3 条已有项"),
-      `expected idempotent second evolve banner, got: ${container.textContent}`,
+    assert.equal(
+      container.querySelector('[data-pending-id="pending_review_wrk_review_ipc"]'),
+      null,
+      "approved work_review pending item must disappear from Control Room",
     );
-    assert.equal(container.querySelectorAll('[data-testid="work-glass-card"]').length, 3);
+
+    // 3. Sparse SVG 因果关系 tab
+    await act(async () => {
+      container.querySelector('[data-testid="bridge-tab-causal"]')!.click();
+    });
+    const causalGraph = container.querySelector('[data-testid="bridge-causal-graph"]');
+    assert.ok(causalGraph, "expected sparse causal SVG graph tab");
+    assert.ok(causalGraph!.querySelector("svg.bridge-causal-svg"));
+    assert.ok(causalGraph!.textContent.includes("先后依赖"));
+    assert.ok(causalGraph!.textContent.includes("替代 / 冲突"));
+    assertZeroBannedJargon(causalGraph!.textContent, "BridgeCausalGraph DOM");
+
+    // 4. CoPilotDock scope switching (manual select + external coPilotScopeRequest)
+    const scopeSelect = container.querySelector('[data-testid="copilot-scope-select"]')!;
+    assert.equal(scopeSelect.value, "global");
+    await act(async () => {
+      root.render(
+        renderWithSnap(currentSnap, {
+          scopeKey: "workspace:metis",
+          hostId: "local",
+          nonce: 1,
+        }),
+      );
+    });
+    assert.equal(
+      container.querySelector('[data-testid="copilot-scope-select"]')!.value,
+      "workspace:metis",
+    );
+    await act(async () => {
+      container.querySelector('[data-testid="copilot-context-trigger"]')!.click();
+    });
+    assert.ok(container.querySelector('[data-testid="copilot-context-popover"]'));
   } finally {
     unsubscribe();
     await act(async () => {
@@ -3343,56 +3384,86 @@ test("Phase 4B-2 UI: Context-triggered Lens strips (zero clutter on '全部', Le
   }
 });
 
-test("Phase 4B-2 Race Guard: rapid tab/host switching ignores stale getWorkLens and evolveWork responses", async () => {
+test("Stage 5B-2B WorkItemHomeView & CapabilityPacksModal: inline spec lock/unlock and pack-gated spaced_review & recurring_habits slots", async () => {
   const { win, restore } = installWorkMiniDom();
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
   const root = createRoot(container as unknown as HTMLElement);
 
-  const snap = buildFixtureSnapshot("normal");
-  const baseBridge = createMockBridge("normal");
-  const slowLearningDeferred = createDeferred<
-    Awaited<ReturnType<NonNullable<RendererBridge["getWorkLens"]>>>
-  >();
-  const slowEvolveDeferred = createDeferred<
-    Awaited<ReturnType<NonNullable<RendererBridge["evolveWork"]>>>
-  >();
+  const mockBridge = createMockBridge("normal");
+  let currentSnap = await mockBridge.getSnapshot();
+  const unsubscribe = mockBridge.subscribe((next) => {
+    currentSnap = next;
+  });
+  let selectedWorkId: WorkId | null = "wrk_learn_fsrs" as WorkId;
 
-  const twoHostSnap: DesktopSnapshot = {
-    ...snap,
-    hosts: [
-      snap.hosts[0]!,
-      {
-        ...snap.hosts[0]!,
-        id: "remote-b",
-        name: "Remote B",
-        isLocal: false,
-        status: "online",
-      },
-    ],
-    workByNode: {
-      local: snap.workByNode!.local!,
-      "remote-b": {
-        ...snap.workByNode!.local!,
-        works: [],
-        cardsByWorkId: {},
-      },
-    },
-  };
-
-  const raceBridge: RendererBridge = {
-    ...baseBridge,
-    getWorkLens: async (hostId, query) => {
-      const kind = typeof query === "string" ? query : query.kind;
-      if (hostId === "local" && kind === "learning") {
-        return slowLearningDeferred.promise;
-      }
-      return baseBridge.getWorkLens!(hostId, query);
-    },
-    evolveWork: async () => slowEvolveDeferred.promise,
-  };
+  const renderHome = (snap: DesktopSnapshot, workId: WorkId | null) =>
+    React.createElement(
+      KeyboardProvider,
+      null,
+      React.createElement(
+        MetisBridgeContext.Provider,
+        {
+          value: {
+            bridge: mockBridge,
+            snapshot: snap,
+            theme: "dark",
+            setTheme: () => {},
+          },
+        },
+        React.createElement(WorkView, {
+          snapshot: snap,
+          selectedWorkId: workId,
+          onSelectWorkId: (next) => {
+            selectedWorkId = next;
+          },
+        }),
+      ),
+    );
 
   try {
+    // 1. Default packs: spaced_review is OFF -> slot hidden cleanly on wrk_learn_fsrs
+    await act(async () => {
+      root.render(renderHome(currentSnap, selectedWorkId));
+    });
+    assert.ok(container.querySelector('[data-testid="work-item-home-view"]'));
+    assert.equal(
+      container.querySelector('[data-testid="pack-slot-spaced-review"]'),
+      null,
+      "spaced_review slot must stay hidden until pack is installed",
+    );
+    assertZeroBannedJargon(container.textContent, "WorkItemHomeView DOM");
+
+    // 2. Inline livingSpec edit -> Save & Lock -> specLockedByUser badge appears -> Unlock works
+    await act(async () => {
+      container.querySelector('[data-testid="work-home-edit-spec"]')!.click();
+    });
+    const ta = container.querySelector('[data-testid="work-home-spec-textarea"]')!;
+    await act(async () => {
+      setControlValue(ta, "用户手写锁定说明：保留核心验收条目");
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="work-home-save-spec"]')!.click();
+    });
+    await act(async () => {
+      root.render(renderHome(currentSnap, selectedWorkId));
+    });
+    assert.ok(
+      container.querySelector('[data-testid="work-home-spec-locked"]'),
+      "expected locked spec badge after saving user edits",
+    );
+    await act(async () => {
+      container.querySelector('[data-testid="work-home-unlock-spec"]')!.click();
+    });
+    await act(async () => {
+      root.render(renderHome(currentSnap, selectedWorkId));
+    });
+    assert.equal(
+      container.querySelector('[data-testid="work-home-spec-locked"]'),
+      null,
+    );
+
+    // 3. Install spaced_review & recurring_habits via CapabilityPacksModal -> slots render immediately
     await act(async () => {
       root.render(
         React.createElement(
@@ -3402,59 +3473,216 @@ test("Phase 4B-2 Race Guard: rapid tab/host switching ignores stale getWorkLens 
             MetisBridgeContext.Provider,
             {
               value: {
-                bridge: raceBridge,
-                snapshot: twoHostSnap,
+                bridge: mockBridge,
+                snapshot: currentSnap,
                 theme: "dark",
                 setTheme: () => {},
               },
             },
-            React.createElement(WorkView, { snapshot: twoHostSnap }),
+            React.createElement(CapabilityPacksModal, {
+              open: true,
+              nodeId: "local",
+              packs: currentSnap.workByNode!.local!.bridge!.installedPacks,
+              onClose: () => {},
+            }),
+          ),
+        ),
+      );
+    });
+    assert.ok(container.querySelector('[data-testid="capability-packs-modal"]'));
+    assertZeroBannedJargon(container.textContent, "CapabilityPacksModal DOM");
+    await act(async () => {
+      container.querySelector('[data-testid="pack-toggle-spaced_review"]')!.click();
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="pack-toggle-recurring_habits"]')!.click();
+    });
+
+    // Re-render wrk_learn_fsrs -> spaced_review rating buttons appear and record review!
+    await act(async () => {
+      root.render(renderHome(currentSnap, "wrk_learn_fsrs" as WorkId));
+    });
+    const reviewSlot = container.querySelector('[data-testid="pack-slot-spaced-review"]');
+    assert.ok(reviewSlot, "spaced_review slot must appear after installing pack");
+    await act(async () => {
+      reviewSlot!.querySelector('[data-testid="work-review-rate-good"]')!.click();
+    });
+
+    // Switch to wrk_life_walk -> recurring_habits slot appears and completes check-in!
+    await act(async () => {
+      root.render(renderHome(currentSnap, "wrk_life_walk" as WorkId));
+    });
+    const habitSlot = container.querySelector('[data-testid="pack-slot-recurring-habits"]');
+    assert.ok(habitSlot, "recurring_habits slot must appear after installing pack");
+    await act(async () => {
+      habitSlot!.querySelector('[data-testid="work-habit-completed"]')!.click();
+    });
+    assert.ok(container.textContent.includes("今天已完成：连续 5 次（历史最佳 9 次）"));
+  } finally {
+    unsubscribe();
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("Stage 5B-2B Sidebar 4-level tree + unified pending badge + InspectorPane code_workspace pack gating", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  const mockBridge = createMockBridge("normal");
+  const snap = await mockBridge.getSnapshot();
+  const selectedWorks: WorkId[] = [];
+  const selectedSessions: string[] = [];
+  const copilotRequests: Array<{ project: string; hostId?: string }> = [];
+  const createdWorkSessions: WorkId[] = [];
+  let packsOpened = 0;
+
+  try {
+    // 1. Unified pending count includes Work + live Session pending and is 0 on empty snapshot
+    assert.ok(computeUnifiedPendingCount(snap) > 0);
+    assert.equal(computeUnifiedPendingCount(buildFixtureSnapshot("empty")), 0);
+
+    // 2. Mount Sidebar and switch to Workspace-grouped ('按项目') view
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: mockBridge,
+                snapshot: snap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(Sidebar, {
+              snapshot: snap,
+              primaryTab: "sessions",
+              onSelectTab: () => {},
+              onSelectSession: (sid) => selectedSessions.push(sid),
+              onArchiveToggle: () => {},
+              onCreateSession: () => {},
+              onOpenSettings: () => {},
+              onSelectWorkId: (wid) => selectedWorks.push(wid),
+              onCreateWorkSession: (w) => createdWorkSessions.push(w.id),
+              onOpenWorkspaceCopilot: (project, hostId) =>
+                copilotRequests.push({ project, hostId }),
+              onOpenPacks: () => {
+                packsOpened += 1;
+              },
+              installedPacksCount: 1,
+            }),
           ),
         ),
       );
     });
 
-    // Click Learning (slow), then immediately switch to Life (fast)
-    await act(async () => {
-      container.querySelector('[data-testid="work-lens-decaying"]')!.click();
-    });
-    await act(async () => {
-      container.querySelector('[data-testid="work-lens-recurring"]')!.click();
-    });
-    assert.ok(container.querySelector('[data-testid="work-lens-panel-life"]'));
+    // Tab renamed to 控制室 with unified pending badge
+    const workTab = container.querySelector('[data-testid="sidebar-tab-work"]')!;
+    assert.ok(workTab.textContent.includes("控制室"));
+    assert.ok(container.querySelector('[data-testid="sidebar-work-badge"]'));
 
-    // Resolve stale Learning lens with error -> MUST NOT clobber active Life strip!
+    // Footer 能力包 trigger works
+    const packsBtn = container.querySelector('[data-testid="sidebar-packs-trigger"]')!;
+    assert.ok(packsBtn.textContent.includes("能力包"));
     await act(async () => {
-      slowLearningDeferred.resolve({
-        ok: false,
-        error: "STALE_LEARNING_LENS_ERROR",
-      });
-      await Promise.resolve();
+      packsBtn.click();
     });
-    assert.ok(container.querySelector('[data-testid="work-lens-panel-life"]'));
-    assert.ok(!container.textContent.includes("STALE_LEARNING_LENS_ERROR"));
+    assert.equal(packsOpened, 1);
 
-    // Switch to Evolution, click propose (slow), then switch host to remote-b before it resolves
+    // Switch to '按项目' view -> Workspace '规划' pill + WorkItem rows + Unmounted group + 独立对话
+    const projectBtn = container
+      .querySelectorAll(".segmented-mini button")
+      .find((b) => b.textContent.includes("按项目"))!;
     await act(async () => {
-      container.querySelector('[data-testid="work-lens-evolution"]')!.click();
+      projectBtn.click();
     });
+
+    const planPill = container.querySelector('[data-testid="sidebar-ws-plan-metis"]');
+    assert.ok(planPill, "expected 规划 pill on metis workspace header");
     await act(async () => {
-      container.querySelector('[data-testid="work-evolve-propose-btn"]')!.click();
+      planPill!.click();
     });
+    assert.deepEqual(copilotRequests, [{ project: "metis", hostId: "local" }]);
+
+    // Clicking WorkItem opens WorkItemHomeView (onSelectWorkId), NEVER jumping directly to a session
+    const workRow = container.querySelector('[data-testid="sidebar-work-row-wrk_review_ipc"]')!;
+    assert.ok(workRow, "expected WorkItem row under metis workspace");
     await act(async () => {
-      setControlValue(
-        container.querySelector('[data-testid="work-host-selector"]')!,
-        "remote-b",
-      );
+      workRow.querySelector(".sidebar-work-main")!.click();
     });
+    assert.deepEqual(selectedWorks, ["wrk_review_ipc"]);
+    assert.deepEqual(selectedSessions, []);
+
+    // Hover '+' creates a bound session for that WorkItem
     await act(async () => {
-      slowEvolveDeferred.resolve({
-        ok: false,
-        error: "STALE_HOST_A_EVOLVE_ERROR",
-      });
-      await Promise.resolve();
+      container
+        .querySelector('[data-testid="sidebar-work-add-session-wrk_review_ipc"]')!
+        .click();
     });
-    assert.ok(!container.textContent.includes("STALE_HOST_A_EVOLVE_ERROR"));
+    assert.deepEqual(createdWorkSessions, ["wrk_review_ipc"]);
+
+    // Unmounted zero-workspace works group & 独立对话 section exist
+    assert.ok(
+      container.querySelector('[data-testid="sidebar-unmounted-works-group"]'),
+      "expected 未绑定目录 group for zero-workspace works",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="sidebar-unbound-sessions-metis"]'),
+      "expected collapsible 独立对话 section for unbound sessions",
+    );
+    assertZeroBannedJargon(container.textContent, "Sidebar 4-level tree DOM");
+
+    // 3. InspectorPane code_workspace pack gating hides diff/files tabs and leaves artifacts
+    assert.deepEqual(resolveVisibleInspectorTabs(0, "diff", false), ["artifacts"]);
+    assert.deepEqual(resolveVisibleInspectorTabs(0, "diff", true), ["diff", "files"]);
+
+    const gatedHtml = renderToStaticMarkup(
+      React.createElement(
+        KeyboardProvider,
+        null,
+        React.createElement(
+          MetisBridgeContext.Provider,
+          {
+            value: {
+              bridge: mockBridge,
+              snapshot: snap,
+              theme: "dark",
+              setTheme: () => {},
+            },
+          },
+          React.createElement(InspectorPane, {
+            visible: true,
+            nodeId: "local",
+            workspaceId: "metis",
+            sessionId: "s-1",
+            cwd: "/work/metis",
+            hostName: "local-mac",
+            activeTab: "diff",
+            codeWorkspaceEnabled: false,
+            onChangeTab: () => {},
+            artifacts: [],
+            inlineComments: [],
+            onAddComment: () => {},
+            onRemoveComment: () => {},
+            onSendComments: () => {},
+            fullWidth: false,
+            onToggleFullWidth: () => {},
+            onClose: () => {},
+          }),
+        ),
+      ),
+    );
+    assert.ok(!gatedHtml.includes('data-testid="inspector-tab-diff"'));
+    assert.ok(!gatedHtml.includes('data-testid="inspector-tab-files"'));
+    assert.ok(gatedHtml.includes('data-testid="inspector-tab-artifacts"'));
   } finally {
     await act(async () => {
       root.unmount();
@@ -3618,313 +3846,7 @@ test("P1-6a & P1-6c: formatFsrsSummary reads real server reviewCount (without re
   }
 });
 
-test("P1-6b: active WorkLensPanel refreshes after handleQuickCreate, handleRunHygiene, and handleConfirmFriction (and never fetches on 'all' tab)", async () => {
-  const { win, restore } = installWorkMiniDom();
-  const container = win.document.createElement("div");
-  win.document.body.appendChild(container);
-  const root = createRoot(container as unknown as HTMLElement);
-
-  const mockBridge = createMockBridge("normal");
-  let currentSnap = await mockBridge.getSnapshot();
-  const lensCalls: string[] = [];
-
-  const trackedBridge: RendererBridge = {
-    ...mockBridge,
-    getWorkLens: async (hostId, query) => {
-      const kind = typeof query === "string" ? query : query.kind;
-      lensCalls.push(`${hostId}:${kind}`);
-      return mockBridge.getWorkLens!(hostId, query);
-    },
-  };
-
-  const renderWithSnap = (snap: DesktopSnapshot) =>
-    React.createElement(
-      KeyboardProvider,
-      null,
-      React.createElement(
-        MetisBridgeContext.Provider,
-        {
-          value: {
-            bridge: trackedBridge,
-            snapshot: snap,
-            theme: "dark",
-            setTheme: () => {},
-          },
-        },
-        React.createElement(WorkView, { snapshot: snap }),
-      ),
-    );
-
-  const unsubscribe = mockBridge.subscribe((next) => {
-    currentSnap = next;
-  });
-
-  try {
-    // 1. Default 'all' tab: quick create & hygiene MUST NOT trigger getWorkLens
-    await act(async () => {
-      root.render(renderWithSnap(currentSnap));
-    });
-    assert.deepEqual(lensCalls, []);
-
-    const quickInputAll = container.querySelector(
-      '[data-testid="work-quick-capture-input"]',
-    )!;
-    await act(async () => {
-      setControlValue(quickInputAll, "全部页新建不触发透镜请求");
-    });
-    await act(async () => {
-      container.querySelector('[data-testid="work-quick-capture-submit"]')!.click();
-    });
-    await act(async () => {
-      root.render(renderWithSnap(currentSnap));
-    });
-    assert.deepEqual(lensCalls, []);
-
-    // 2. Switch to Learning ('decaying') tab -> initial lens load (#1)
-    await act(async () => {
-      container.querySelector('[data-testid="work-lens-decaying"]')!.click();
-    });
-    assert.deepEqual(lensCalls, ["local:learning"]);
-
-    // 3. handleQuickCreate while Learning lens is active -> refreshes learning lens (#2)
-    const quickInput = container.querySelector(
-      '[data-testid="work-quick-capture-input"]',
-    )!;
-    await act(async () => {
-      setControlValue(quickInput, "FSRS 新概念记忆节点");
-    });
-    await act(async () => {
-      container.querySelector('[data-testid="work-quick-capture-submit"]')!.click();
-    });
-    await act(async () => {
-      root.render(renderWithSnap(currentSnap));
-    });
-    assert.equal(
-      lensCalls.length,
-      2,
-      `expected handleQuickCreate to refresh active learning lens, got: ${JSON.stringify(lensCalls)}`,
-    );
-    assert.equal(lensCalls[1], "local:learning");
-
-    // 4. handleRunHygiene while Learning lens is active -> refreshes learning lens (#3)
-    await act(async () => {
-      container.querySelector('[data-testid="work-hygiene-btn"]')!.click();
-    });
-    await act(async () => {
-      root.render(renderWithSnap(currentSnap));
-    });
-    assert.equal(
-      lensCalls.length,
-      3,
-      `expected handleRunHygiene to refresh active learning lens, got: ${JSON.stringify(lensCalls)}`,
-    );
-    assert.equal(lensCalls[2], "local:learning");
-
-    // 5. handleConfirmFriction (compost wrk_learn_fsrs) while Learning lens is active -> refreshes learning lens (#4)
-    await act(async () => {
-      container
-        .querySelector('[data-testid="work-card-toggle-wrk_learn_fsrs"]')!
-        .click();
-    });
-    const learnCard = container.querySelector('[data-work-id="wrk_learn_fsrs"]')!;
-    const compostBtn = learnCard
-      .querySelectorAll(".work-l2-action-bar button")
-      .find((btn) => btn.textContent.includes("堆肥终止"))!;
-    assert.ok(compostBtn, "expected '堆肥终止' button on wrk_learn_fsrs");
-    await act(async () => {
-      compostBtn.click();
-    });
-    const modal = container.querySelector('[data-testid="work-friction-confirm"]')!;
-    assert.ok(modal, "expected WorkFrictionConfirm modal for compost");
-    for (const box of modal.querySelectorAll('input[type="checkbox"]')) {
-      await act(async () => {
-        box.click();
-      });
-    }
-    await act(async () => {
-      modal.querySelector('[data-testid="work-friction-submit"]')!.click();
-    });
-    await act(async () => {
-      root.render(renderWithSnap(currentSnap));
-    });
-    assert.equal(
-      lensCalls.length,
-      4,
-      `expected handleConfirmFriction to refresh active learning lens, got: ${JSON.stringify(lensCalls)}`,
-    );
-    assert.equal(lensCalls[3], "local:learning");
-  } finally {
-    unsubscribe();
-    await act(async () => {
-      root.unmount();
-    });
-    restore();
-  }
-});
-
-test("P2-3: handleFocusLensWork clears searchQuery & recall state when target chip is filtered out, and preserves searchQuery when target is already visible", async () => {
-  const { win, restore } = installWorkMiniDom();
-  const container = win.document.createElement("div");
-  win.document.body.appendChild(container);
-  const root = createRoot(container as unknown as HTMLElement);
-
-  const mockBridge = createMockBridge("normal");
-  const snap = await mockBridge.getSnapshot();
-  const bridgeWithRecall: RendererBridge = {
-    ...mockBridge,
-    recallWorks: async () => ({
-      ok: true,
-      data: {
-        ok: true,
-        supported: true,
-        query: "不存在的过滤词",
-        hits: [
-          {
-            source: "artifact",
-            id: "art_mock_recall_1",
-            workId: "wrk_review_ipc" as WorkId,
-            title: "无关回忆命中",
-            snippet: "用于验证点击芯片后会清理召回条",
-            score: 0.9,
-            freshness: "fresh",
-            provenanceRef: "artifact:art_mock_recall_1",
-          },
-        ],
-      },
-    }),
-  };
-
-  try {
-    await act(async () => {
-      root.render(
-        React.createElement(
-          KeyboardProvider,
-          null,
-          React.createElement(
-            MetisBridgeContext.Provider,
-            {
-              value: {
-                bridge: bridgeWithRecall,
-                snapshot: snap,
-                theme: "dark",
-                setTheme: () => {},
-              },
-            },
-            React.createElement(WorkView, { snapshot: snap }),
-          ),
-        ),
-      );
-    });
-
-    // 1. Switch to Learning ('decaying') tab
-    await act(async () => {
-      container.querySelector('[data-testid="work-lens-decaying"]')!.click();
-    });
-    assert.ok(
-      container.querySelector('[data-testid="work-frontier-chip-wrk_learn_fsrs"]'),
-    );
-
-    // 2. Type a search query that filters out wrk_learn_fsrs and triggers recall strip
-    const searchInput = container.querySelector('[data-testid="work-search-input"]')!;
-    await act(async () => {
-      setControlValue(searchInput, "不存在的过滤词");
-    });
-    await act(async () => {
-      win.advanceTimersByTime(200);
-      await Promise.resolve();
-    });
-    assert.equal(
-      container.querySelector('[data-work-id="wrk_learn_fsrs"]'),
-      null,
-      "expected searchQuery to filter out wrk_learn_fsrs card",
-    );
-    assert.ok(
-      container.querySelector(".work-recall-strip"),
-      "expected recall strip to be visible before chip click",
-    );
-
-    // 3. Click frontier chip -> clears searchQuery + recall strip, reveals & expands wrk_learn_fsrs!
-    await act(async () => {
-      container
-        .querySelector('[data-testid="work-frontier-chip-wrk_learn_fsrs"]')!
-        .click();
-    });
-    assert.equal(
-      container.querySelector('[data-testid="work-search-input"]')!.value,
-      "",
-      "expected searchQuery cleared when target card was filtered out",
-    );
-    assert.equal(
-      container.querySelector(".work-recall-strip"),
-      null,
-      "expected recall strip cleared alongside searchQuery",
-    );
-    const revealedCard = container.querySelector('[data-work-id="wrk_learn_fsrs"]');
-    assert.ok(revealedCard, "expected wrk_learn_fsrs card revealed after chip click");
-    assert.ok(
-      revealedCard!.querySelector('[data-testid="work-card-l2"]'),
-      "expected revealed wrk_learn_fsrs card to be expanded",
-    );
-
-    // 4. When searchQuery matches the target card, clicking the chip MUST preserve searchQuery
-    await act(async () => {
-      setControlValue(
-        container.querySelector('[data-testid="work-search-input"]')!,
-        "Pin",
-      );
-    });
-    assert.ok(
-      container.querySelector('[data-work-id="wrk_learn_fsrs"]'),
-      "expected wrk_learn_fsrs visible under matching search query",
-    );
-    await act(async () => {
-      container
-        .querySelector('[data-testid="work-frontier-chip-wrk_learn_fsrs"]')!
-        .click();
-    });
-    assert.equal(
-      container.querySelector('[data-testid="work-search-input"]')!.value,
-      "Pin",
-      "expected matching searchQuery to be preserved when target card is already visible",
-    );
-
-    // 5. Same search-clear guarantee on Life ('recurring') tab gentle nudge chip
-    await act(async () => {
-      container.querySelector('[data-testid="work-lens-recurring"]')!.click();
-    });
-    await act(async () => {
-      setControlValue(
-        container.querySelector('[data-testid="work-search-input"]')!,
-        "不会命中任何生活节律",
-      );
-    });
-    assert.equal(
-      container.querySelector('[data-work-id="wrk_life_walk"]'),
-      null,
-      "expected searchQuery to hide wrk_life_walk",
-    );
-    await act(async () => {
-      container
-        .querySelector('[data-testid="work-life-nudge-wrk_life_walk"]')!
-        .click();
-    });
-    assert.equal(
-      container.querySelector('[data-testid="work-search-input"]')!.value,
-      "",
-    );
-    const revealedLifeCard = container.querySelector('[data-work-id="wrk_life_walk"]');
-    assert.ok(revealedLifeCard, "expected wrk_life_walk revealed after nudge chip click");
-    assert.ok(
-      revealedLifeCard!.querySelector('[data-testid="work-card-l2"]'),
-      "expected wrk_life_walk expanded after nudge chip click",
-    );
-  } finally {
-    await act(async () => {
-      root.unmount();
-    });
-    restore();
-  }
-});
+// (Legacy WorkLensPanel-in-WorkView tests superseded by Stage 5B-2B Bridge Control Room & CapabilityPacks tests above.)
 
 // ---------------------------------------------------------------------------
 // Stage 5B-1: Bridge IPC Channels, File Self-Editing, SubagentInstrumentBar,
@@ -4802,4 +4724,1271 @@ test("FilesView in-place self-editing saves cleanly and surfaces honest 409 FILE
     });
     restore();
   }
+});
+
+// ---------------------------------------------------------------------------
+// Stage 5 Hardening Regression Suite (P0-2, P0-3, P0-4, P1-2, P1-3, P1-4, P1-6, P2-1)
+// ---------------------------------------------------------------------------
+
+test("P0-2: electron-bridge createMaterializedSession returns real ses_* without hijacking draft/activeSession, and CoPilotDock rejects draft:* & guards scope-switch races", async () => {
+  // Part A: Live Electron bridge createMaterializedSession creates real ses_* without touching activeSessionId/draftSession
+  const createdRequests: Array<Record<string, unknown>> = [];
+  const fakeApi: ElectronDesktopApi = {
+    workbench: {
+      async snapshot() {
+        return {
+          ok: true,
+          data: {
+            deviceId: "dev_p02",
+            publicKeyPem: "PUB",
+            hubConnected: false,
+            nodes: [
+              {
+                id: "local",
+                name: "本机",
+                kind: "local-private",
+                status: "online",
+              },
+            ],
+          },
+        };
+      },
+    },
+    workspaces: {
+      async list() {
+        return {
+          ok: true,
+          data: [{ id: "ws-metis", title: "metis", path: "/repo/metis" }],
+        };
+      },
+      async create() {
+        return { ok: false };
+      },
+      async pickDir() {
+        return { ok: false };
+      },
+    },
+    sessions: {
+      async list() {
+        return { ok: true, data: [] };
+      },
+      async create(req) {
+        createdRequests.push(req as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          data: { sessionId: "ses_coord_live_1" },
+        };
+      },
+      async rename() {
+        return { ok: true };
+      },
+      async archive() {
+        return { ok: true };
+      },
+      async restore() {
+        return { ok: true };
+      },
+      async pin() {
+        return { ok: true };
+      },
+      async fork() {
+        return { ok: false };
+      },
+      async stop() {
+        return { ok: true };
+      },
+      async follow() {
+        return { ok: true };
+      },
+      async unfollow() {
+        return { ok: true };
+      },
+      async reorder() {
+        return { ok: true };
+      },
+    },
+  };
+  const liveBridge = createElectronBridge(fakeApi);
+  await liveBridge.refreshLiveState();
+
+  const draft = await liveBridge.createSession("local", "metis");
+  assert.ok(draft?.id.startsWith("draft:"));
+  const snapBefore = await liveBridge.getSnapshot();
+  assert.equal(snapBefore.draftSession?.id, draft!.id);
+  assert.equal(snapBefore.activeSessionId, null);
+
+  const realId = await liveBridge.createMaterializedSession!("local", "metis");
+  assert.equal(realId, "ses_coord_live_1");
+  assert.equal(createdRequests.length, 1);
+  const snapAfter = await liveBridge.getSnapshot();
+  assert.equal(snapAfter.draftSession?.id, draft!.id);
+  assert.equal(snapAfter.activeSessionId, null);
+  assert.ok(snapAfter.sessions.some((s) => s.id === "ses_coord_live_1"));
+
+  // Part B: CoPilotDock NEVER calls setWorkCoordinator with draft:* and guards scope switches across awaits
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseBridge = createMockBridge("normal");
+  const baseSnap = await baseBridge.getSnapshot();
+
+  const coordCalls: Array<{ scopeKey: string; sessionId: string }> = [];
+  const promptCalls: Array<{ sessionId: string; text: string }> = [];
+
+  try {
+    // B1: Legacy bridge without createMaterializedSession returning a draft:* session MUST NOT bind coordinator
+    const legacyDraftBridge: RendererBridge = {
+      ...baseBridge,
+      createMaterializedSession: undefined,
+      async setWorkCoordinator(_nodeId, req) {
+        coordCalls.push({ scopeKey: req.scopeKey, sessionId: req.sessionId });
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            scopeKey: req.scopeKey,
+            sessionId: req.sessionId,
+            coordinatorSessions: { [req.scopeKey]: req.sessionId },
+          },
+        };
+      },
+      async sendPrompt(sessionId, text) {
+        promptCalls.push({ sessionId, text });
+      },
+    };
+
+    const renderDock = (
+      bridgeInstance: RendererBridge,
+      scopeKey: string,
+      onChangeScopeKey: (next: string) => void = () => {},
+    ) =>
+      React.createElement(
+        KeyboardProvider,
+        null,
+        React.createElement(
+          MetisBridgeContext.Provider,
+          {
+            value: {
+              bridge: bridgeInstance,
+              snapshot: baseSnap,
+              theme: "dark",
+              setTheme: () => {},
+            },
+          },
+          React.createElement(CoPilotDock, {
+            nodeId: "local",
+            hostOffline: false,
+            workspaces: ["metis", "docs"],
+            hostWorkspaces: baseSnap.hosts[0]?.workspaceEntries ?? [],
+            coordinatorSessions: {},
+            sessions: baseSnap.sessions,
+            messagesBySession: baseSnap.messagesBySession,
+            models: baseSnap.modelCatalogByNode.local ?? [],
+            providers: baseSnap.providersByNode.local ?? [],
+            effortByModel: baseSnap.effortByModel,
+            pendingCount: 0,
+            clusterCount: 0,
+            standaloneCount: 0,
+            scopeKey,
+            onChangeScopeKey,
+            onClose: () => {},
+          }),
+        ),
+      );
+
+    await act(async () => {
+      root.render(renderDock(legacyDraftBridge, "global"));
+    });
+
+    const input1 = container.querySelector(
+      '[data-testid="copilot-composer-input"]',
+    )!;
+    await act(async () => {
+      setControlValue(input1, "测试绝不绑定草稿ID");
+    });
+    await act(async () => {
+      container
+        .querySelector('[data-testid="copilot-composer-send"]')!
+        .click();
+    });
+    assert.equal(
+      coordCalls.length,
+      0,
+      "CoPilotDock must NEVER call setWorkCoordinator with a draft:* ID",
+    );
+    assert.equal(promptCalls.length, 0);
+
+    // B2: Mid-flight scope switch cancels stale scope A binding and preserves scope B's draft
+    const deferredCreateA = createDeferred<string | null>();
+    const deferredCreateB = createDeferred<string | null>();
+    let matCallCount = 0;
+    const raceBridge: RendererBridge = {
+      ...baseBridge,
+      async createMaterializedSession() {
+        matCallCount += 1;
+        return matCallCount === 1
+          ? deferredCreateA.promise
+          : deferredCreateB.promise;
+      },
+      async setWorkCoordinator(_nodeId, req) {
+        coordCalls.push({ scopeKey: req.scopeKey, sessionId: req.sessionId });
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            scopeKey: req.scopeKey,
+            sessionId: req.sessionId,
+            coordinatorSessions: { [req.scopeKey]: req.sessionId },
+          },
+        };
+      },
+      async sendPrompt(sessionId, text) {
+        promptCalls.push({ sessionId, text });
+      },
+    };
+
+    await act(async () => {
+      root.render(renderDock(raceBridge, "global"));
+    });
+    const input2 = container.querySelector(
+      '[data-testid="copilot-composer-input"]',
+    )!;
+    await act(async () => {
+      setControlValue(input2, "Scope A prompt");
+    });
+    await act(async () => {
+      container
+        .querySelector('[data-testid="copilot-composer-send"]')!
+        .click();
+    });
+    assert.equal(matCallCount, 1);
+
+    // Switch scope mid-flight BEFORE Scope A's createMaterializedSession resolves
+    await act(async () => {
+      root.render(renderDock(raceBridge, "workspace:metis"));
+    });
+    const inputAfterSwitch = container.querySelector(
+      '[data-testid="copilot-composer-input"]',
+    )!;
+    await act(async () => {
+      setControlValue(inputAfterSwitch, "Scope B draft");
+    });
+
+    // Now resolve stale Scope A session creation
+    await act(async () => {
+      deferredCreateA.resolve("ses_stale_scope_a");
+      await Promise.resolve();
+    });
+
+    assert.equal(
+      coordCalls.length,
+      0,
+      "Stale Scope A completion must NOT bind to Scope B or Scope A after switch",
+    );
+    assert.equal(promptCalls.length, 0);
+    assert.equal(
+      container.querySelector('[data-testid="copilot-composer-input"]')!.value,
+      "Scope B draft",
+      "Stale Scope A completion must NOT clear Scope B's composer draft",
+    );
+
+    // Now send in Scope B and verify real ses_* binding works cleanly
+    await act(async () => {
+      container
+        .querySelector('[data-testid="copilot-composer-send"]')!
+        .click();
+    });
+    await act(async () => {
+      deferredCreateB.resolve("ses_real_scope_b");
+      await Promise.resolve();
+    });
+    assert.deepEqual(coordCalls, [
+      { scopeKey: "workspace:metis", sessionId: "ses_real_scope_b" },
+    ]);
+    assert.deepEqual(promptCalls, [
+      { sessionId: "ses_real_scope_b", text: "Scope B draft" },
+    ]);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P0-3: WorkView threads explicit { sessionId, nodeId } for server-originated approvals/questions/elicitations and electron-bridge honors it without activeSessionId fallback", async () => {
+  // Part A: electron-bridge routes directly to explicit target { sessionId, nodeId } even when activeSessionId points elsewhere
+  const approvalCalls: Array<Record<string, unknown>> = [];
+  const questionCalls: Array<Record<string, unknown>> = [];
+  const elicitationCalls: Array<Record<string, unknown>> = [];
+  const fakeApi: ElectronDesktopApi = {
+    workbench: {
+      async snapshot() {
+        return {
+          ok: true,
+          data: {
+            deviceId: "dev_p03",
+            publicKeyPem: "PUB",
+            hubConnected: false,
+            nodes: [
+              { id: "local", name: "本机", kind: "local-private", status: "online" },
+              { id: "remote-gpu", name: "远端 GPU", kind: "direct", status: "online" },
+            ],
+          },
+        };
+      },
+    },
+    attention: {
+      async respondApproval(req) {
+        approvalCalls.push(req as unknown as Record<string, unknown>);
+        return { ok: true };
+      },
+      async respondQuestion(req) {
+        questionCalls.push(req as unknown as Record<string, unknown>);
+        return { ok: true };
+      },
+    },
+    runtime: {
+      async engines() {
+        return { ok: true, data: { engines: [] } };
+      },
+      async sessionEvents() {
+        return { ok: true, data: { events: [], nextSeq: 0 } };
+      },
+      async sessionQuestion(req) {
+        elicitationCalls.push(req as unknown as Record<string, unknown>);
+        return { ok: true, data: { ok: true, requestId: req.requestId } };
+      },
+    },
+  };
+  const liveBridge = createElectronBridge(fakeApi);
+  await liveBridge.refreshLiveState();
+  // Select an unrelated session so activeSessionId !== server-originated target
+  await liveBridge.selectSession("s-unrelated-local");
+
+  const okAp = await liveBridge.respondApproval(
+    "ap-srv-1",
+    "allow_once",
+    "checked",
+    { sessionId: "s-remote-77", nodeId: "remote-gpu" },
+  );
+  assert.equal(okAp, true);
+  assert.equal(approvalCalls.length, 1);
+  assert.equal(approvalCalls[0]?.nodeId, "remote-gpu");
+  assert.equal(approvalCalls[0]?.sessionId, "s-remote-77");
+  assert.equal(approvalCalls[0]?.approvalId, "ap-srv-1");
+
+  const okQ = await liveBridge.respondQuestion("q-srv-2", "采用方案 B", {
+    sessionId: "s-remote-77",
+    nodeId: "remote-gpu",
+  });
+  assert.equal(okQ, true);
+  assert.equal(questionCalls.length, 1);
+  assert.equal(questionCalls[0]?.nodeId, "remote-gpu");
+  assert.equal(questionCalls[0]?.sessionId, "s-remote-77");
+  assert.equal(questionCalls[0]?.questionId, "q-srv-2");
+
+  const okEl = await liveBridge.respondElicitation!(
+    "el-srv-3",
+    { action: "accept", content: { apiKey: "val" } },
+    { sessionId: "s-remote-77", nodeId: "remote-gpu" },
+  );
+  assert.equal(okEl, true);
+  assert.equal(elicitationCalls.length, 1);
+  assert.equal(elicitationCalls[0]?.nodeId, "remote-gpu");
+  assert.equal(elicitationCalls[0]?.sessionId, "s-remote-77");
+  assert.equal(elicitationCalls[0]?.requestId, "el-srv-3");
+
+  // Part B: WorkView threads target { sessionId, nodeId } from PendingEnvelopeCard to bridge
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseBridge = createMockBridge("empty");
+  const snap = await baseBridge.getSnapshot();
+  snap.activeSessionId = null;
+  snap.hosts = [
+    {
+      id: "remote-gpu",
+      name: "远端 GPU",
+      isLocal: false,
+      status: "online",
+      endpoint: "https://gpu.local",
+      projects: ["metis"],
+      pendingCount: 0,
+      runningCount: 0,
+    },
+  ];
+  const baseBridgeData = snap.workByNode!.local!.bridge!;
+  snap.workByNode = {
+    "remote-gpu": {
+      status: "ready",
+      works: [],
+      cardsByWorkId: {},
+      bridge: {
+        ...baseBridgeData,
+        connectedClusters: [],
+        standaloneWorks: [],
+        pendingInteractions: [
+          {
+            id: "srv-ap-1",
+            kind: "session_approval",
+            source: { sessionId: "s-remote-77", sessionTitle: "远端任务" },
+            blocking: true,
+            prompt: "允许运行部署脚本吗？",
+            impact: "等待审批后继续",
+            payload: {
+              kind: "approval",
+              requestId: "ap-srv-1",
+              toolName: "shell",
+              command: "deploy.sh",
+              riskLevel: "write",
+            },
+            actions: [{ id: "allow_once", label: "允许本次", style: "primary" }],
+            createdAt: "2026-12-22T01:00:00.000Z",
+          },
+          {
+            id: "srv-q-2",
+            kind: "session_question",
+            source: { sessionId: "s-remote-77", sessionTitle: "远端任务" },
+            blocking: true,
+            prompt: "请选择发布环境",
+            impact: "等待选择",
+            payload: {
+              kind: "choice",
+              requestId: "q-srv-2",
+              prompt: "请选择发布环境",
+              options: [{ key: "staging", label: "预发环境" }],
+            },
+            actions: [{ id: "reply", label: "发送回复", style: "primary" }],
+            createdAt: "2026-12-22T01:01:00.000Z",
+          },
+          {
+            id: "srv-el-3",
+            kind: "session_elicitation",
+            source: { sessionId: "s-remote-77", sessionTitle: "远端任务" },
+            blocking: true,
+            prompt: "补充部署备注",
+            impact: "等待表单提交",
+            payload: {
+              kind: "form",
+              requestId: "el-srv-3",
+              title: "部署参数",
+              schema: {
+                type: "object",
+                properties: {
+                  note: { type: "string", title: "备注", default: "ok" },
+                },
+              },
+            },
+            actions: [{ id: "accept", label: "提交信息", style: "primary" }],
+            createdAt: "2026-12-22T01:02:00.000Z",
+          },
+        ],
+      },
+    },
+  };
+
+  const forwardedAp: Array<{ id: string; target?: { sessionId?: string; nodeId?: string } }> = [];
+  const forwardedQ: Array<{ id: string; target?: { sessionId?: string; nodeId?: string } }> = [];
+  const forwardedEl: Array<{ id: string; target?: { sessionId?: string; nodeId?: string } }> = [];
+  const spyBridge: RendererBridge = {
+    ...baseBridge,
+    async loadWorkBridge() {
+      return { ok: true, supported: true, bridge: snap.workByNode!["remote-gpu"]!.bridge! };
+    },
+    async loadWorkDigest() {
+      return snap.workByNode!["remote-gpu"]!;
+    },
+    async respondApproval(id, _decision, _note, target) {
+      forwardedAp.push({ id, target });
+      return true;
+    },
+    async respondQuestion(id, _answer, target) {
+      forwardedQ.push({ id, target });
+      return true;
+    },
+    async respondElicitation(id, _reply, target) {
+      forwardedEl.push({ id, target });
+      return true;
+    },
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: spyBridge,
+                snapshot: snap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(WorkView, { snapshot: snap }),
+          ),
+        ),
+      );
+    });
+
+    await act(async () => {
+      container.querySelector('[data-testid="bridge-action-allow-once"]')!.click();
+      container.querySelector('[data-testid="bridge-action-choice-submit"]')!.click();
+      container.querySelector('[data-testid="bridge-action-form-submit"]')!.click();
+    });
+
+    assert.deepEqual(forwardedAp, [
+      { id: "ap-srv-1", target: { sessionId: "s-remote-77", nodeId: "remote-gpu" } },
+    ]);
+    assert.deepEqual(forwardedQ, [
+      { id: "q-srv-2", target: { sessionId: "s-remote-77", nodeId: "remote-gpu" } },
+    ]);
+    assert.deepEqual(forwardedEl, [
+      { id: "el-srv-3", target: { sessionId: "s-remote-77", nodeId: "remote-gpu" } },
+    ]);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P0-4: draft pendingWorkId prevents same-workspace normal draft & external session hijack, and App guards rapid Work A -> Work B clicks", async () => {
+  // Part A: Live Electron bridge draft metadata lifecycle
+  const bindCalls: Array<{ nodeId: string; sessionId: string; workId?: string }> = [];
+  let createdSeq = 0;
+  const fakeApi: ElectronDesktopApi = {
+    workbench: {
+      async snapshot() {
+        return {
+          ok: true,
+          data: {
+            deviceId: "dev_p04",
+            publicKeyPem: "PUB",
+            hubConnected: false,
+            nodes: [
+              { id: "local", name: "本机", kind: "local-private", status: "online" },
+            ],
+          },
+        };
+      },
+    },
+    workspaces: {
+      async list() {
+        return {
+          ok: true,
+          data: [{ id: "ws-1", title: "metis", path: "/repo/metis" }],
+        };
+      },
+      async create() {
+        return { ok: false };
+      },
+      async pickDir() {
+        return { ok: false };
+      },
+    },
+    models: {
+      async list() {
+        return {
+          ok: true,
+          data: {
+            routableProviders: ["openai"],
+            groups: [
+              {
+                id: "openai",
+                models: [{ id: "gpt-5", name: "GPT-5" }],
+              },
+            ],
+          },
+        };
+      },
+      async select() {
+        return { ok: true };
+      },
+      async listConfigurable() {
+        return { ok: true, data: [] };
+      },
+      async saveProvider() {
+        return { ok: true };
+      },
+    },
+    sessions: {
+      async list() {
+        return {
+          ok: true,
+          data: [{ sessionId: "s-ext-new", title: "外部新建", cwd: "/repo/metis" }],
+        };
+      },
+      async create() {
+        createdSeq += 1;
+        return { ok: true, data: { sessionId: `ses_mat_${createdSeq}` } };
+      },
+      async rename() {
+        return { ok: true };
+      },
+      async archive() {
+        return { ok: true };
+      },
+      async restore() {
+        return { ok: true };
+      },
+      async pin() {
+        return { ok: true };
+      },
+      async fork() {
+        return { ok: false };
+      },
+      async stop() {
+        return { ok: true };
+      },
+      async follow() {
+        return { ok: true };
+      },
+      async unfollow() {
+        return { ok: true };
+      },
+      async reorder() {
+        return { ok: true };
+      },
+    },
+    chat: {
+      async history() {
+        return { ok: true, data: [] };
+      },
+      async send() {
+        return { ok: true };
+      },
+      async steer() {
+        return { ok: true };
+      },
+      async queue() {
+        return { ok: true };
+      },
+    },
+    work: {
+      async digest() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async list() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async get() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async create() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async update() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async action() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async graph() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async edge() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async artifactRead() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async events() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async ask() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async askStatus() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async askPromote() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async hygiene() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async mount() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async recall() {
+        return { ok: false, code: "WORK_UNSUPPORTED" };
+      },
+      async bind(req) {
+        bindCalls.push({
+          nodeId: req.nodeId,
+          sessionId: req.sessionId,
+          workId: req.workId,
+        });
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            action: req.action,
+            sessionId: req.sessionId,
+            workId: req.workId ?? null,
+            bound: req.action === "bind",
+            sessionBindings: req.workId ? { [req.sessionId]: req.workId } : {},
+          },
+        };
+      },
+    },
+  };
+
+  const liveBridge = createElectronBridge(fakeApi);
+  await liveBridge.refreshLiveState();
+  // Allow background Tier-2 model hydration to settle
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 1. Work A draft -> overwritten by SAME-WORKSPACE normal draft (no pendingWorkId) -> must NOT bind Work A
+  const workADraft = await liveBridge.createSession("local", "metis", undefined, {
+    pendingWorkId: "wrk_alpha",
+  });
+  assert.equal(workADraft?.pendingWorkId, "wrk_alpha");
+  const normalDraft = await liveBridge.createSession("local", "metis");
+  assert.equal(normalDraft?.id, workADraft?.id);
+  assert.equal(normalDraft?.pendingWorkId, undefined);
+  const normalSend = await liveBridge.sendMessage(normalDraft!.id, "普通草稿消息");
+  assert.equal(normalSend?.ok, true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(
+    bindCalls.length,
+    0,
+    "Same-workspace normal draft must NEVER hijack Work A binding",
+  );
+
+  // 2. Work A draft -> user clicks external session -> clears draft & pendingWorkId -> must NOT bind
+  await liveBridge.createSession("local", "metis", undefined, {
+    pendingWorkId: "wrk_alpha",
+  });
+  await liveBridge.selectSession("s-ext-new");
+  const afterSelectSnap = await liveBridge.getSnapshot();
+  assert.equal(afterSelectSnap.draftSession, null);
+  assert.equal(bindCalls.length, 0);
+
+  // 3. Work A draft -> send message on THAT exact draft -> deterministically binds real ses_* to wrk_alpha
+  const realWorkDraft = await liveBridge.createSession("local", "metis", undefined, {
+    pendingWorkId: "wrk_alpha",
+  });
+  const workSend = await liveBridge.sendMessage(realWorkDraft!.id, "推进事项 Alpha");
+  assert.equal(workSend?.ok, true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(bindCalls, [
+    { nodeId: "local", sessionId: "ses_mat_2", workId: "wrk_alpha" },
+  ]);
+
+  // Part B: App rapid Work A -> Work B sequence guard prevents out-of-order settle from binding stale Work A
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const mockBridge = createMockBridge("normal");
+  const snap = await mockBridge.getSnapshot();
+
+  const dWorkA = createDeferred<NonNullable<DesktopSnapshot["sessions"][number]> | null>();
+  const dWorkB = createDeferred<NonNullable<DesktopSnapshot["sessions"][number]> | null>();
+  const appBindCalls: Array<{ sessionId: string; workId?: string }> = [];
+  const baseSession = snap.sessions[0]!;
+  let workCreateCount = 0;
+
+  const seqBridge: RendererBridge = {
+    ...mockBridge,
+    async createSession(_nodeId, _ws, _git, opts) {
+      if (opts?.pendingWorkId) {
+        workCreateCount += 1;
+        return workCreateCount === 1 ? dWorkA.promise : dWorkB.promise;
+      }
+      return await mockBridge.createSession(_nodeId, _ws, _git, opts);
+    },
+    async bindSessionToWork(_nodeId, req) {
+      appBindCalls.push({ sessionId: req.sessionId, workId: req.workId });
+      return {
+        ok: true,
+        result: {
+          ok: true,
+          action: req.action,
+          sessionId: req.sessionId,
+          workId: req.workId ?? null,
+          bound: true,
+          sessionBindings: {},
+        },
+      };
+    },
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          {
+            value: {
+              bridge: seqBridge,
+              snapshot: snap,
+              theme: "dark",
+              setTheme: () => {},
+            },
+          },
+          React.createElement(App),
+        ),
+      );
+    });
+
+    // Switch Sidebar to project mode where work rows expose .sidebar-work-add-btn buttons
+    const projectTabBtn = container
+      .querySelectorAll(".segmented-mini button")
+      .find((b) => b.textContent.includes("按项目"));
+    assert.ok(projectTabBtn, "expected 按项目 toggle button in Sidebar");
+    await act(async () => {
+      projectTabBtn!.click();
+    });
+    const startBtns = container.querySelectorAll(".sidebar-work-add-btn");
+    assert.ok(
+      startBtns.length >= 2,
+      `expected at least 2 .sidebar-work-add-btn buttons, got ${startBtns.length}`,
+    );
+    await act(async () => {
+      startBtns[0]!.click();
+      startBtns[1]!.click();
+    });
+    assert.equal(workCreateCount, 2);
+
+    // Resolve Work B FIRST, then stale Work A SECOND
+    await act(async () => {
+      dWorkB.resolve({ ...baseSession, id: "ses_work_b", isDraft: false });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      dWorkA.resolve({ ...baseSession, id: "ses_work_a", isDraft: false });
+      await Promise.resolve();
+    });
+
+    assert.equal(appBindCalls.length, 1, "Only latest Work B should bind");
+    assert.equal(appBindCalls[0]?.sessionId, "ses_work_b");
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P1-2: FilesView guards dirty unsaved edits on refresh, file switch, and close preview with inline confirm banner", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseBridge = createMockBridge("normal");
+  const snap = await baseBridge.getSnapshot();
+
+  const fileContents: Record<string, string> = {
+    "README.md": "# Original README\n",
+    "package.json": '{\n  "name": "metis"\n}\n',
+  };
+  let readCount = 0;
+  const testBridge: RendererBridge = {
+    ...baseBridge,
+    async getWorkspaceFiles() {
+      return [
+        { name: "README.md", path: "README.md", kind: "file" },
+        { name: "package.json", path: "package.json", kind: "file" },
+      ];
+    },
+    async readWorkspaceFile(_nodeId, path) {
+      readCount += 1;
+      return fileContents[path] ?? null;
+    },
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: testBridge,
+                snapshot: snap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(FilesView, {
+              nodeId: "local",
+              workspaceId: "p12-dirty-guard",
+              sessionId: "s-p12-dirty-guard",
+              cwd: "~/project/p12-dirty-guard",
+              active: true,
+            }),
+          ),
+        ),
+      );
+    });
+
+    await act(async () => {
+      container.querySelector('[data-file-path="README.md"]')!.click();
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="files-edit-btn"]')!.click();
+    });
+    const textarea = container.querySelector(
+      '[data-testid="files-edit-textarea"]',
+    )!;
+    await act(async () => {
+      setControlValue(textarea, "# Unsaved local edit\n");
+    });
+
+    // 1. Refresh button MUST be disabled with clear tooltip when dirty
+    const refreshBtn = container.querySelector(
+      '[data-testid="files-viewer-refresh"]',
+    )!;
+    assert.equal(refreshBtn.disabled, true);
+    assert.equal(refreshBtn.getAttribute("title"), "请先保存或还原当前修改");
+    const readsBeforeRefreshClick = readCount;
+    await act(async () => {
+      refreshBtn.click();
+    });
+    assert.equal(readCount, readsBeforeRefreshClick);
+
+    // 2. Switching to another file shows inline guard and keeps dirty file open
+    await act(async () => {
+      container.querySelector('[data-file-path="package.json"]')!.click();
+    });
+    const guardBanner = container.querySelector(
+      '[data-testid="files-edit-dirty-guard-banner"]',
+    );
+    assert.ok(guardBanner, "expected inline dirty-edit guard banner");
+    assert.ok(
+      guardBanner!.textContent.includes("当前文件有未保存修改，确定放弃并切换吗？"),
+    );
+    assert.equal(
+      container.querySelector('[data-testid="files-edit-textarea"]')!.value,
+      "# Unsaved local edit\n",
+    );
+
+    // 3. Clicking '继续编辑' dismisses guard and preserves edits
+    await act(async () => {
+      container.querySelector('[data-testid="files-edit-dirty-keep-btn"]')!.click();
+    });
+    assert.equal(
+      container.querySelector('[data-testid="files-edit-dirty-guard-banner"]'),
+      null,
+    );
+    assert.equal(
+      container.querySelector('[data-testid="files-edit-textarea"]')!.value,
+      "# Unsaved local edit\n",
+    );
+
+    // 4. Closing preview while dirty also shows inline guard; confirming discards & closes
+    await act(async () => {
+      container.querySelector('[data-testid="files-preview-close"]')!.click();
+    });
+    assert.ok(
+      container.querySelector('[data-testid="files-edit-dirty-guard-banner"]'),
+    );
+    await act(async () => {
+      container
+        .querySelector('[data-testid="files-edit-dirty-discard-btn"]')!
+        .click();
+    });
+    assert.equal(
+      container.querySelector('[data-testid="files-edit-textarea"]'),
+      null,
+    );
+
+    // 5. Re-open README.md, dirty it, switch to package.json, and confirm discard -> loads package.json
+    await act(async () => {
+      container.querySelector('[data-file-path="README.md"]')!.click();
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="files-edit-btn"]')!.click();
+    });
+    await act(async () => {
+      setControlValue(
+        container.querySelector('[data-testid="files-edit-textarea"]')!,
+        "# Another unsaved edit\n",
+      );
+    });
+    await act(async () => {
+      container.querySelector('[data-file-path="package.json"]')!.click();
+    });
+    await act(async () => {
+      container
+        .querySelector('[data-testid="files-edit-dirty-discard-btn"]')!
+        .click();
+    });
+    assert.ok(container.textContent.includes('"name": "metis"'));
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P1-3 & P1-4: all 8 canonical server pack slots map to clean Chinese labels, and formatWorkEventHuman handles both work.status_changed and work.transitioned", async () => {
+  const canonicalSlots = [
+    "inspector.files",
+    "inspector.diff",
+    "dock.terminal",
+    "work.workspace_mount",
+    "work.review_rating",
+    "overview.review_filter",
+    "work.habit_checkin",
+    "overview.habit_filter",
+  ] as const;
+
+  for (const slot of canonicalSlots) {
+    const label = formatPackSlotLabel(slot);
+    assert.ok(
+      PACK_SLOT_LABELS[slot],
+      `PACK_SLOT_LABELS must explicitly map canonical slot ${slot}`,
+    );
+    assert.notEqual(label, slot, `slot ${slot} must map to Chinese label`);
+    assert.match(label, /[\u4e00-\u9fff]/);
+    assertZeroBannedJargon(label, `PACK_SLOT_LABELS[${slot}]`);
+  }
+
+  const defaultSlots = DEFAULT_CAPABILITY_PACKS.flatMap((p) => p.slots);
+  assert.deepEqual([...defaultSlots].sort(), [...canonicalSlots].sort());
+
+  const mockBridge = createMockBridge("normal");
+  const bridgeRes = await mockBridge.loadWorkBridge!("local");
+  const mockSlots = bridgeRes.bridge!.installedPacks.flatMap((p) => p.slots);
+  assert.deepEqual([...mockSlots].sort(), [...canonicalSlots].sort());
+
+  // P1-4: work.status_changed and work.transitioned both honor payload.to ?? payload.toStatus
+  const baseEvt = {
+    seq: 1,
+    workId: "wrk_1",
+    actor: "agent",
+    createdAt: "2026-12-22T00:00:00.000Z",
+  };
+  assert.equal(
+    formatWorkEventHuman({
+      ...baseEvt,
+      type: "work.status_changed",
+      payload: { to: "review", reason: "单测全绿" },
+    }),
+    "状态调整为「待确认」（单测全绿）",
+  );
+  assert.equal(
+    formatWorkEventHuman({
+      ...baseEvt,
+      type: "work.status_changed",
+      payload: { toStatus: "done" },
+    }),
+    "状态调整为「已完成」",
+  );
+  assert.equal(
+    formatWorkEventHuman({
+      ...baseEvt,
+      type: "work.transitioned",
+      payload: { to: "active" },
+    }),
+    "状态调整为「进行中」",
+  );
+  assert.equal(
+    formatWorkEventHuman({
+      ...baseEvt,
+      type: "work.transitioned",
+      payload: { toStatus: "blocked", reason: "等待接口" },
+    }),
+    "状态调整为「待处理」（等待接口）",
+  );
+});
+
+test("P1-6: App hides File/Diff/Terminal triggers across Sidebar, ThreadHeader, ConversationPane, and TopBar when code_workspace pack is uninstalled", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const bridge = createMockBridge("normal");
+  const snap = await bridge.getSnapshot();
+
+  // Uninstall code_workspace pack
+  const localWork = snap.workByNode!.local!;
+  snap.workByNode!.local = {
+    ...localWork,
+    bridge: {
+      ...localWork.bridge!,
+      installedPacks: localWork.bridge!.installedPacks.map((p) =>
+        p.id === "code_workspace" ? { ...p, installed: false } : p,
+      ),
+    },
+  };
+  // Ensure active session has diffStat so ThreadHeader would render diff pill if ungated
+  if (snap.sessions[0]) {
+    snap.sessions[0] = { ...snap.sessions[0], diffStat: "+18 -4" };
+    snap.activeSessionId = snap.sessions[0].id;
+  }
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          {
+            value: {
+              bridge,
+              snapshot: snap,
+              theme: "dark",
+              setTheme: () => {},
+            },
+          },
+          React.createElement(App),
+        ),
+      );
+    });
+
+    // Switch sidebar to project view to check workspace file triggers
+    const projectTab = container
+      .querySelectorAll("button")
+      .find((b) => b.textContent.includes("按项目"));
+    if (projectTab) {
+      await act(async () => {
+        projectTab.click();
+      });
+    }
+    assert.equal(
+      container.querySelectorAll(".group-files-btn").length,
+      0,
+      "Sidebar must hide workspace file buttons when code_workspace is uninstalled",
+    );
+    assert.equal(
+      container.querySelector('[data-testid="thread-diff-pill"]'),
+      null,
+      "ThreadHeader must hide diff pill when code_workspace is uninstalled",
+    );
+
+    // Also verify workspace-landing state (no active session) hides Files/Diff/Terminal action buttons
+    const wsLandingSnap: DesktopSnapshot = {
+      ...snap,
+      activeSessionId: "",
+      draftSession: null,
+      activeWorkspace: {
+        hostId: "local",
+        project: "metis",
+        cwd: "~/project/metis",
+      },
+    };
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          {
+            value: {
+              bridge,
+              snapshot: wsLandingSnap,
+              theme: "dark",
+              setTheme: () => {},
+            },
+          },
+          React.createElement(App),
+        ),
+      );
+    });
+
+    assert.equal(
+      container.querySelector('[data-testid="workspace-landing-files-btn"]'),
+      null,
+    );
+    assert.equal(
+      container.querySelector('[data-testid="workspace-landing-diff-btn"]'),
+      null,
+    );
+    assert.equal(
+      container.querySelector('[data-testid="workspace-landing-terminal-btn"]'),
+      null,
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P2-1: WorkView renders BridgeControlRoom instead of empty onboarding when host has 0 works but active live client approval", () => {
+  const snap = buildFixtureSnapshot("empty");
+  const bridge = createMockBridge("empty");
+  const liveSession = {
+    id: "s-live-approval",
+    title: "部署验证",
+    hostId: "local",
+    hostName: "local-mac",
+    isRemote: false,
+    project: "metis",
+    cwd: "~/project/metis",
+    branch: "main",
+    status: "approval" as const,
+    unread: true,
+    pinned: false,
+    archived: false,
+    updatedLabel: "刚刚",
+    telemetry: {
+      hostName: "local-mac",
+      branch: "main",
+      mcpConnected: 0,
+      backgroundJobs: 0,
+      tokPerSec: 0,
+      cacheHitPct: 0,
+      contextPct: 12,
+      contextTokens: "12k",
+    },
+  };
+  snap.sessions = [liveSession];
+  snap.pendingApprovalsBySession = {
+    "s-live-approval": {
+      id: "ap-live-zero-works",
+      sessionId: "s-live-approval",
+      hostName: "local-mac",
+      cwd: "~/project/metis",
+      toolName: "shell",
+      command: "pnpm test",
+      reason: "运行验证脚本",
+      riskLevel: "write",
+      receivedAtMs: Date.now(),
+    },
+  };
+
+  const html = renderToStaticMarkup(
+    React.createElement(
+      KeyboardProvider,
+      null,
+      React.createElement(
+        MetisBridgeContext.Provider,
+        {
+          value: {
+            bridge,
+            snapshot: snap,
+            theme: "dark",
+            setTheme: () => {},
+          },
+        },
+        React.createElement(WorkView, { snapshot: snap }),
+      ),
+    ),
+  );
+
+  assert.ok(
+    html.includes('data-testid="bridge-control-room"'),
+    "Expected BridgeControlRoom when 0 works exist but a live client approval is active",
+  );
+  assert.equal(
+    html.includes('data-testid="work-empty-state"'),
+    false,
+    "Must NOT fall into empty onboarding when live client approval is waiting",
+  );
+  assert.ok(html.includes('data-testid="bridge-pending-card"'));
 });

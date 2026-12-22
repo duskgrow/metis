@@ -1106,6 +1106,8 @@ export function createElectronBridge(
     await Promise.all(onlineVisible.map((h) => hydrateAndSync(h.id)));
   };
 
+  const workActions = createElectronWorkActions(api, state, emit, now);
+
   const extra = createElectronExtraActions({
     api,
     state,
@@ -1117,8 +1119,8 @@ export function createElectronBridge(
     followActive,
     acpPoller,
     runtimeRegistry,
-    createSession: (nodeId, workspaceId, initialDraftGit) =>
-      sessionActions.createSession(nodeId, workspaceId, initialDraftGit),
+    createSession: (nodeId, workspaceId, initialDraftGit, opts) =>
+      sessionActions.createSession(nodeId, workspaceId, initialDraftGit, opts),
     onRefreshCommands: (target) => {
       void refreshCommandsForSession(target);
     },
@@ -1169,6 +1171,16 @@ export function createElectronBridge(
       prefetchScheduler.preempt(reason);
     },
     onMessagesMutated: markMessagesDirty,
+    onDraftMaterializedForWork: (nodeId, sessionId, workId) => {
+      if (!workActions.bindSessionToWork) return;
+      void workActions
+        .bindSessionToWork(nodeId, {
+          action: "bind",
+          sessionId,
+          workId,
+        })
+        .then(() => workActions.loadWorkBridge?.(nodeId));
+    },
   });
 
   (api.stream?.onBatch ?? api.onStreamBatch)?.((batch) => {
@@ -1251,8 +1263,6 @@ export function createElectronBridge(
     });
     if (changed) emit();
   });
-
-  const workActions = createElectronWorkActions(api, state, emit, now);
 
   void refreshLiveState();
 
@@ -1402,28 +1412,36 @@ export function createElectronBridge(
         note,
       );
     },
-    async respondApproval(itemId, decision, redirectNote) {
-      const matched = Object.values(state.pendingApprovalsBySession).find(
-        (ap) => ap.id === itemId,
-      );
-      const sid = matched?.sessionId ?? state.activeSessionId;
-      const nodeId = sid ? nodeIdFor(sid) : undefined;
+    async respondApproval(itemId, decision, redirectNote, target) {
+      const explicitSid = target?.sessionId?.trim() || undefined;
+      const explicitNodeId = target?.nodeId?.trim() || undefined;
+      const matched = explicitSid
+        ? state.pendingApprovalsBySession[explicitSid]?.id === itemId
+          ? state.pendingApprovalsBySession[explicitSid]
+          : Object.values(state.pendingApprovalsBySession).find(
+              (ap) => ap.id === itemId && ap.sessionId === explicitSid,
+            )
+        : Object.values(state.pendingApprovalsBySession).find(
+            (ap) => ap.id === itemId,
+          );
+      const sid = explicitSid ?? matched?.sessionId ?? state.activeSessionId;
+      const nodeId = explicitNodeId ?? (sid ? nodeIdFor(sid) : undefined);
       if (!sid || !nodeId) return false;
 
       const prevApproval = state.pendingApprovalsBySession[sid];
-      const target = state.sessions.find((s) => s.id === sid);
-      const prevStatus = target?.status;
+      const targetSession = state.sessions.find((s) => s.id === sid);
+      const prevStatus = targetSession?.status;
 
       // Optimistically dismiss approval card and return to running (or remaining question) immediately
       if (prevApproval?.id === itemId) {
         delete state.pendingApprovalsBySession[sid];
       }
       abortingSessions.delete(sid);
-      if (target && target.status === "approval") {
+      if (targetSession && targetSession.status === "approval") {
         const nextStatus = state.pendingQuestionsBySession[sid]
           ? "question"
           : "running";
-        target.status = nextStatus;
+        targetSession.status = nextStatus;
         if (nextStatus === "running") {
           optimisticRunningUntil.set(sid, Date.now() + 8_000);
         }
@@ -1438,11 +1456,11 @@ export function createElectronBridge(
           state.pendingApprovalsBySession[sid] = prevApproval;
         }
         if (
-          target &&
+          targetSession &&
           prevStatus !== undefined &&
-          target.status !== "archived"
+          targetSession.status !== "archived"
         ) {
-          target.status = prevStatus;
+          targetSession.status = prevStatus;
         }
         optimisticRunningUntil.delete(sid);
         recordError(res, fallback, {
@@ -1470,7 +1488,7 @@ export function createElectronBridge(
         return rollback(res, "提交审批决定失败");
       }
       acpPoller.clearPermissionOptions?.(itemId);
-      if (runtimeRegistry.adapterForSession(sid, target).id !== "dsh") {
+      if (runtimeRegistry.adapterForSession(sid, targetSession).id !== "dsh") {
         acpPoller.startPolling(nodeId, sid);
       }
       return true;
@@ -1478,27 +1496,35 @@ export function createElectronBridge(
     async answerQuestion(id, answer) {
       return await bridge.respondQuestion(id, answer);
     },
-    async respondElicitation(itemId, reply) {
-      const matched = Object.values(state.pendingQuestionsBySession).find(
-        (q) => q.id === itemId,
-      );
-      const sid = matched?.sessionId ?? state.activeSessionId;
-      const nodeId = sid ? nodeIdFor(sid) : undefined;
+    async respondElicitation(itemId, reply, target) {
+      const explicitSid = target?.sessionId?.trim() || undefined;
+      const explicitNodeId = target?.nodeId?.trim() || undefined;
+      const matched = explicitSid
+        ? state.pendingQuestionsBySession[explicitSid]?.id === itemId
+          ? state.pendingQuestionsBySession[explicitSid]
+          : Object.values(state.pendingQuestionsBySession).find(
+              (q) => q.id === itemId && q.sessionId === explicitSid,
+            )
+        : Object.values(state.pendingQuestionsBySession).find(
+            (q) => q.id === itemId,
+          );
+      const sid = explicitSid ?? matched?.sessionId ?? state.activeSessionId;
+      const nodeId = explicitNodeId ?? (sid ? nodeIdFor(sid) : undefined);
       if (!sid || !nodeId) return false;
 
       const prevQuestion = state.pendingQuestionsBySession[sid];
-      const target = state.sessions.find((s) => s.id === sid);
-      const prevStatus = target?.status;
+      const targetSession = state.sessions.find((s) => s.id === sid);
+      const prevStatus = targetSession?.status;
 
       if (prevQuestion?.id === itemId) {
         delete state.pendingQuestionsBySession[sid];
       }
       abortingSessions.delete(sid);
-      if (target && target.status === "question") {
+      if (targetSession && targetSession.status === "question") {
         const nextStatus = state.pendingApprovalsBySession[sid]
           ? "approval"
           : "running";
-        target.status = nextStatus;
+        targetSession.status = nextStatus;
         if (nextStatus === "running") {
           optimisticRunningUntil.set(sid, Date.now() + 8_000);
         }
@@ -1523,11 +1549,11 @@ export function createElectronBridge(
           state.pendingQuestionsBySession[sid] = prevQuestion;
         }
         if (
-          target &&
+          targetSession &&
           prevStatus !== undefined &&
-          target.status !== "archived"
+          targetSession.status !== "archived"
         ) {
-          target.status = prevStatus;
+          targetSession.status = prevStatus;
         }
         optimisticRunningUntil.delete(sid);
         recordError(res, "提交交互回复失败", {
@@ -1537,44 +1563,60 @@ export function createElectronBridge(
         });
         return false;
       }
-      if (runtimeRegistry.adapterForSession(sid, target).id !== "dsh") {
+      if (runtimeRegistry.adapterForSession(sid, targetSession).id !== "dsh") {
         acpPoller.startPolling(nodeId, sid);
       }
       return true;
     },
-    async respondQuestion(itemId, answer) {
-      const matched = Object.values(state.pendingQuestionsBySession).find(
-        (q) => q.id === itemId,
-      );
+    async respondQuestion(itemId, answer, target) {
+      const explicitSid = target?.sessionId?.trim() || undefined;
+      const explicitNodeId = target?.nodeId?.trim() || undefined;
+      const matched = explicitSid
+        ? state.pendingQuestionsBySession[explicitSid]?.id === itemId
+          ? state.pendingQuestionsBySession[explicitSid]
+          : Object.values(state.pendingQuestionsBySession).find(
+              (q) => q.id === itemId && q.sessionId === explicitSid,
+            )
+        : Object.values(state.pendingQuestionsBySession).find(
+            (q) => q.id === itemId,
+          );
+      const sid = explicitSid ?? matched?.sessionId ?? state.activeSessionId;
+      const nodeId = explicitNodeId ?? (sid ? nodeIdFor(sid) : undefined);
       if (
-        matched &&
-        (matched.source === "acp" ||
-          matched.mode === "form" ||
-          matched.mode === "url")
+        (matched &&
+          (matched.source === "acp" ||
+            matched.mode === "form" ||
+            matched.mode === "url")) ||
+        (!matched && sid && isAcpSessionId(sid) && api.runtime?.sessionQuestion)
       ) {
-        return await bridge.respondElicitation!(itemId, {
-          action: "accept",
-          content: { answer },
-        });
+        return await bridge.respondElicitation!(
+          itemId,
+          {
+            action: "accept",
+            content: { answer },
+          },
+          {
+            ...(sid ? { sessionId: sid } : {}),
+            ...(nodeId ? { nodeId } : {}),
+          },
+        );
       }
-      const sid = matched?.sessionId ?? state.activeSessionId;
-      const nodeId = sid ? nodeIdFor(sid) : undefined;
       if (!sid || !nodeId) return false;
 
       const prevQuestion = state.pendingQuestionsBySession[sid];
-      const target = state.sessions.find((s) => s.id === sid);
-      const prevStatus = target?.status;
+      const targetSession = state.sessions.find((s) => s.id === sid);
+      const prevStatus = targetSession?.status;
 
       // Optimistically dismiss question card and resume running (or remaining approval) immediately
       if (prevQuestion?.id === itemId) {
         delete state.pendingQuestionsBySession[sid];
       }
       abortingSessions.delete(sid);
-      if (target && target.status === "question") {
+      if (targetSession && targetSession.status === "question") {
         const nextStatus = state.pendingApprovalsBySession[sid]
           ? "approval"
           : "running";
-        target.status = nextStatus;
+        targetSession.status = nextStatus;
         if (nextStatus === "running") {
           optimisticRunningUntil.set(sid, Date.now() + 8_000);
         }
@@ -1594,11 +1636,11 @@ export function createElectronBridge(
           state.pendingQuestionsBySession[sid] = prevQuestion;
         }
         if (
-          target &&
+          targetSession &&
           prevStatus !== undefined &&
-          target.status !== "archived"
+          targetSession.status !== "archived"
         ) {
-          target.status = prevStatus;
+          targetSession.status = prevStatus;
         }
         optimisticRunningUntil.delete(sid);
         recordError(res, "提交问题回答失败", {

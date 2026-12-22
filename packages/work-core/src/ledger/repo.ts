@@ -117,6 +117,15 @@ export interface SearchArtifactsOptions {
   readonly limit?: number
 }
 
+export interface ListRunsFilter {
+  readonly workId?: WorkId | null
+  readonly kind?: RunKind
+  readonly executorId?: string
+  readonly statuses?: readonly RunStatus[]
+  readonly limit?: number
+  readonly includeCoordinatorRuns?: boolean
+}
+
 export interface CreateRunRecordInput {
   readonly workId?: WorkId | null
   readonly kind: RunKind
@@ -983,15 +992,7 @@ export class WorkRepo {
     return run
   }
 
-  listRuns(
-    filter: {
-      readonly workId?: WorkId | null
-      readonly kind?: RunKind
-      readonly executorId?: string
-      readonly statuses?: readonly RunStatus[]
-      readonly limit?: number
-    } = {},
-  ): Run[] {
+  listRuns(filter: ListRunsFilter = {}): Run[] {
     const clauses: string[] = []
     const params: SQLInputValue[] = []
     if (filter.workId !== undefined) {
@@ -1013,6 +1014,9 @@ export class WorkRepo {
     if (filter.statuses && filter.statuses.length > 0) {
       clauses.push(`status IN (${filter.statuses.map(() => '?').join(', ')})`)
       params.push(...filter.statuses)
+    }
+    if (!filter.includeCoordinatorRuns) {
+      clauses.push("NOT (kind = 'router' AND work_id IS NULL)")
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
     const limitSql = filter.limit !== undefined ? 'LIMIT ?' : ''

@@ -41,11 +41,16 @@ export type { FileSelfEditedEvent, FocusedArtifactTarget, FocusedFileTarget };
 export type InspectorTab = "diff" | "files" | "artifacts";
 
 const BASE_INSPECTOR_TABS: readonly InspectorTab[] = ["diff", "files"];
+const ARTIFACTS_ONLY_TABS: readonly InspectorTab[] = ["artifacts"];
 
 export function resolveVisibleInspectorTabs(
   artifactCount: number,
   activeTab: InspectorTab,
+  codeWorkspaceEnabled = true,
 ): readonly InspectorTab[] {
+  if (!codeWorkspaceEnabled) {
+    return ARTIFACTS_ONLY_TABS;
+  }
   return artifactCount > 0 || activeTab === "artifacts"
     ? (["diff", "files", "artifacts"] as const)
     : BASE_INSPECTOR_TABS;
@@ -226,6 +231,7 @@ interface InspectorPaneProps {
   onAddAttachment?: (item: ComposerAttachment) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
   onFileSelfEdited?: (event: FileSelfEditedEvent) => void;
+  codeWorkspaceEnabled?: boolean;
   onClose: () => void;
 }
 
@@ -308,6 +314,7 @@ export function InspectorPane({
   onAddAttachment,
   onOpenFile,
   onFileSelfEdited,
+  codeWorkspaceEnabled = true,
   onClose,
 }: InspectorPaneProps) {
   const { snapshot } = useMetisBridge();
@@ -379,7 +386,13 @@ export function InspectorPane({
   const visibleTabs = resolveVisibleInspectorTabs(
     effectiveArtifactCount,
     activeTab,
+    codeWorkspaceEnabled,
   );
+  const effectiveActiveTab: InspectorTab = visibleTabs.includes(activeTab)
+    ? activeTab
+    : (visibleTabs[0] ?? "artifacts");
+  const showDiffTab = visibleTabs.includes("diff");
+  const showFilesTab = visibleTabs.includes("files");
   const showArtifactsTab = visibleTabs.includes("artifacts");
 
   const [width, setWidth] = useState<number>(() => loadInspectorWidth());
@@ -391,10 +404,14 @@ export function InspectorPane({
     tab: InspectorTab;
     nonce: number;
   }>({ tab: activeTab, nonce: 0 });
-  const [diffMounted, setDiffMounted] = useState(activeTab === "diff");
-  const [filesMounted, setFilesMounted] = useState(activeTab === "files");
+  const [diffMounted, setDiffMounted] = useState(
+    codeWorkspaceEnabled && effectiveActiveTab === "diff",
+  );
+  const [filesMounted, setFilesMounted] = useState(
+    codeWorkspaceEnabled && effectiveActiveTab === "files",
+  );
   const [artifactsMounted, setArtifactsMounted] = useState(
-    activeTab === "artifacts",
+    effectiveActiveTab === "artifacts",
   );
   const widthRef = useRef(width);
   widthRef.current = width;
@@ -475,10 +492,20 @@ export function InspectorPane({
   };
 
   useEffect(() => {
-    if (activeTab === "diff") setDiffMounted(true);
-    else if (activeTab === "files") setFilesMounted(true);
-    else if (activeTab === "artifacts") setArtifactsMounted(true);
-  }, [activeTab]);
+    if (!codeWorkspaceEnabled && activeTab !== "artifacts") {
+      onChangeTab("artifacts");
+    }
+  }, [activeTab, codeWorkspaceEnabled, onChangeTab]);
+
+  useEffect(() => {
+    if (codeWorkspaceEnabled && effectiveActiveTab === "diff") {
+      setDiffMounted(true);
+    } else if (codeWorkspaceEnabled && effectiveActiveTab === "files") {
+      setFilesMounted(true);
+    } else if (effectiveActiveTab === "artifacts") {
+      setArtifactsMounted(true);
+    }
+  }, [codeWorkspaceEnabled, effectiveActiveTab]);
 
   useEffect(() => {
     if (
@@ -618,47 +645,51 @@ export function InspectorPane({
               aria-label="审阅面板视图"
               onKeyDown={handleTabListKeyDown}
             >
-              <button
-                ref={diffTabRef}
-                type="button"
-                role="tab"
-                tabIndex={activeTab === "diff" ? 0 : -1}
-                aria-selected={activeTab === "diff"}
-                className={`inspector-tab ${activeTab === "diff" ? "active" : ""}`}
-                onClick={() => onChangeTab("diff")}
-                title="变更 (Diff)"
-                data-testid="inspector-tab-diff"
-              >
-                <FileDiff size={13} />
-                <span>变更</span>
-                {inlineComments.length > 0 && (
-                  <span className="inspector-badge tnum">
-                    {inlineComments.length}
-                  </span>
-                )}
-              </button>
-              <button
-                ref={filesTabRef}
-                type="button"
-                role="tab"
-                tabIndex={activeTab === "files" ? 0 : -1}
-                aria-selected={activeTab === "files"}
-                className={`inspector-tab ${activeTab === "files" ? "active" : ""}`}
-                onClick={() => onChangeTab("files")}
-                title="文件 (Files)"
-                data-testid="inspector-tab-files"
-              >
-                <FolderTree size={13} />
-                <span>文件</span>
-              </button>
+              {showDiffTab && (
+                <button
+                  ref={diffTabRef}
+                  type="button"
+                  role="tab"
+                  tabIndex={effectiveActiveTab === "diff" ? 0 : -1}
+                  aria-selected={effectiveActiveTab === "diff"}
+                  className={`inspector-tab ${effectiveActiveTab === "diff" ? "active" : ""}`}
+                  onClick={() => onChangeTab("diff")}
+                  title="变更 (Diff)"
+                  data-testid="inspector-tab-diff"
+                >
+                  <FileDiff size={13} />
+                  <span>变更</span>
+                  {inlineComments.length > 0 && (
+                    <span className="inspector-badge tnum">
+                      {inlineComments.length}
+                    </span>
+                  )}
+                </button>
+              )}
+              {showFilesTab && (
+                <button
+                  ref={filesTabRef}
+                  type="button"
+                  role="tab"
+                  tabIndex={effectiveActiveTab === "files" ? 0 : -1}
+                  aria-selected={effectiveActiveTab === "files"}
+                  className={`inspector-tab ${effectiveActiveTab === "files" ? "active" : ""}`}
+                  onClick={() => onChangeTab("files")}
+                  title="文件 (Files)"
+                  data-testid="inspector-tab-files"
+                >
+                  <FolderTree size={13} />
+                  <span>文件</span>
+                </button>
+              )}
               {showArtifactsTab && (
                 <button
                   ref={artifactsTabRef}
                   type="button"
                   role="tab"
-                  tabIndex={activeTab === "artifacts" ? 0 : -1}
-                  aria-selected={activeTab === "artifacts"}
-                  className={`inspector-tab ${activeTab === "artifacts" ? "active" : ""}`}
+                  tabIndex={effectiveActiveTab === "artifacts" ? 0 : -1}
+                  aria-selected={effectiveActiveTab === "artifacts"}
+                  className={`inspector-tab ${effectiveActiveTab === "artifacts" ? "active" : ""}`}
                   onClick={() => {
                     onChangeTab("artifacts");
                     if (sessionId) onMarkArtifactsRead?.(sessionId);
@@ -673,13 +704,14 @@ export function InspectorPane({
                       {effectiveArtifactCount}
                     </span>
                   )}
-                  {effectiveHasUnreadArtifacts && activeTab !== "artifacts" && (
-                    <span
-                      className="inspector-tab-unread-dot"
-                      aria-hidden="true"
-                      data-testid="inspector-tab-artifacts-unread"
-                    />
-                  )}
+                  {effectiveHasUnreadArtifacts &&
+                    effectiveActiveTab !== "artifacts" && (
+                      <span
+                        className="inspector-tab-unread-dot"
+                        aria-hidden="true"
+                        data-testid="inspector-tab-artifacts-unread"
+                      />
+                    )}
                 </button>
               )}
             </div>
@@ -719,10 +751,10 @@ export function InspectorPane({
         </header>
 
         <div className="inspector-body">
-          {(diffMounted || activeTab === "diff") && (
+          {codeWorkspaceEnabled && (diffMounted || effectiveActiveTab === "diff") && (
             <div
               style={{
-                display: activeTab === "diff" ? "flex" : "none",
+                display: effectiveActiveTab === "diff" ? "flex" : "none",
                 flex: 1,
                 minHeight: 0,
                 flexDirection: "column",
@@ -735,7 +767,7 @@ export function InspectorPane({
                 cwd={effectiveCwd}
                 isDraftSession={isDraftSession}
                 wide={isWide}
-                active={visible && activeTab === "diff"}
+                active={visible && effectiveActiveTab === "diff"}
                 drawerToggleNonce={
                   drawerToggleTick.tab === "diff" ? drawerToggleTick.nonce : 0
                 }
@@ -756,46 +788,49 @@ export function InspectorPane({
               />
             </div>
           )}
-          {(filesMounted || activeTab === "files") && (
-            <div
-              style={{
-                display: activeTab === "files" ? "flex" : "none",
-                flex: 1,
-                minHeight: 0,
-                flexDirection: "column",
-              }}
-            >
-              <FilesView
-                nodeId={effectiveNodeId}
-                workspaceId={effectiveWorkspaceId}
-                sessionId={sessionId}
-                cwd={effectiveCwd}
-                workspaceLabel={workspaceLabel}
-                additionalDirectories={effectiveAdditionalDirectories}
-                isLocalHost={effectiveIsLocalHost}
-                isDraftSession={isDraftSession}
-                borrowedSessionId={borrowedSessionId}
-                wide={isWide}
-                active={visible && activeTab === "files"}
-                drawerToggleNonce={
-                  drawerToggleTick.tab === "files" ? drawerToggleTick.nonce : 0
-                }
-                diffRevision={effectiveDiffRevision}
-                gitStatusFingerprint={effectiveGitStatusFingerprint}
-                turnSignal={effectiveTurnSignal}
-                focusedFileTarget={focusedFileTarget}
-                onAddAttachment={onAddAttachment}
-                onFileSelfEdited={(event) => {
-                  setSelfEditRevision((n) => n + 1);
-                  onFileSelfEdited?.(event);
+          {codeWorkspaceEnabled &&
+            (filesMounted || effectiveActiveTab === "files") && (
+              <div
+                style={{
+                  display: effectiveActiveTab === "files" ? "flex" : "none",
+                  flex: 1,
+                  minHeight: 0,
+                  flexDirection: "column",
                 }}
-              />
-            </div>
-          )}
-          {(artifactsMounted || activeTab === "artifacts") && (
+              >
+                <FilesView
+                  nodeId={effectiveNodeId}
+                  workspaceId={effectiveWorkspaceId}
+                  sessionId={sessionId}
+                  cwd={effectiveCwd}
+                  workspaceLabel={workspaceLabel}
+                  additionalDirectories={effectiveAdditionalDirectories}
+                  isLocalHost={effectiveIsLocalHost}
+                  isDraftSession={isDraftSession}
+                  borrowedSessionId={borrowedSessionId}
+                  wide={isWide}
+                  active={visible && effectiveActiveTab === "files"}
+                  drawerToggleNonce={
+                    drawerToggleTick.tab === "files"
+                      ? drawerToggleTick.nonce
+                      : 0
+                  }
+                  diffRevision={effectiveDiffRevision}
+                  gitStatusFingerprint={effectiveGitStatusFingerprint}
+                  turnSignal={effectiveTurnSignal}
+                  focusedFileTarget={focusedFileTarget}
+                  onAddAttachment={onAddAttachment}
+                  onFileSelfEdited={(event) => {
+                    setSelfEditRevision((n) => n + 1);
+                    onFileSelfEdited?.(event);
+                  }}
+                />
+              </div>
+            )}
+          {(artifactsMounted || effectiveActiveTab === "artifacts") && (
             <div
               style={{
-                display: activeTab === "artifacts" ? "flex" : "none",
+                display: effectiveActiveTab === "artifacts" ? "flex" : "none",
                 flex: 1,
                 minHeight: 0,
                 flexDirection: "column",
@@ -806,7 +841,7 @@ export function InspectorPane({
                 artifacts={effectiveArtifacts}
                 paneWidth={effectiveWidth}
                 fullWidth={effectiveFullWidth}
-                active={visible && activeTab === "artifacts"}
+                active={visible && effectiveActiveTab === "artifacts"}
                 drawerToggleNonce={
                   drawerToggleTick.tab === "artifacts"
                     ? drawerToggleTick.nonce

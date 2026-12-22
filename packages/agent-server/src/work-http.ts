@@ -608,6 +608,70 @@ function resolveNonDestructiveTargetStatus(
   }
 }
 
+export function localizeWorkChecklistItem(rawItem: string): string {
+  const trimmed = rawItem.trim()
+  switch (trimmed) {
+    case 'Verified impact and irreversible blast radius':
+      return '已确认本次操作不可逆，并了解可能造成的影响范围'
+    case 'Reviewed L2 rationale and proofs':
+      return '已查看变更依据与核验结果'
+    case 'Confirm irreversible high-risk action':
+      return '已确认执行不可逆的高风险操作'
+    case 'Downstream works and dependent docs will be marked stale':
+      return '已了解下游关联事项与依赖文档将被标记为待更新'
+    default: {
+      const replaceMatch = /^Confirm\s+(wrk_[A-Za-z0-9_-]+)\s+replaces\s+(wrk_[A-Za-z0-9_-]+)$/u.exec(
+        trimmed,
+      )
+      if (replaceMatch) {
+        return `确认由 ${replaceMatch[1]} 替代 ${replaceMatch[2]}`
+      }
+      const actionMatch = /^Confirm irreversible action '([^']+)' on (wrk_[A-Za-z0-9_-]+)$/u.exec(
+        trimmed,
+      )
+      if (actionMatch) {
+        const actionLabel = localizeCardActionLabel(actionMatch[1]!, actionMatch[1]!)
+        return `已确认对事项 ${actionMatch[2]} 执行不可逆操作（${actionLabel}）`
+      }
+      return rawItem
+    }
+  }
+}
+
+function localizeCardChecklists(card: WorkGlassBoxCardDto): WorkGlassBoxCardDto {
+  let changed = false
+  const actions = card.l1.actions.map((action) => {
+    if (!action.requiresChecklist || action.requiresChecklist.length === 0) {
+      return action
+    }
+    const localized = action.requiresChecklist.map(localizeWorkChecklistItem)
+    if (localized.some((item, idx) => item !== action.requiresChecklist![idx])) {
+      changed = true
+      return {
+        ...action,
+        requiresChecklist: localized,
+      }
+    }
+    return action
+  })
+  if (!changed) return card
+  return {
+    ...card,
+    l1: {
+      ...card.l1,
+      actions,
+    },
+  }
+}
+
+function buildIrreversibleActionFallbackChecklist(
+  action: string,
+  workId: WorkId,
+): readonly string[] {
+  const actionLabel = localizeCardActionLabel(action, action)
+  return [`已确认对事项 ${workId} 执行不可逆操作（${actionLabel}）`]
+}
+
 export function enforceWorkIntentionalFriction(
   workId: WorkId,
   action: WorkActionType,
@@ -617,17 +681,18 @@ export function enforceWorkIntentionalFriction(
 ): { readonly enforced: boolean; readonly checkedItems: readonly string[] } {
   const isDestructive = DESTRUCTIVE_ACTIONS.has(action)
   const forceFriction = opts?.forceFriction === true
-  const matchedCardAction = card.l1.actions.find(
+  const localizedCard = localizeCardChecklists(card)
+  const matchedCardAction = localizedCard.l1.actions.find(
     (a) => a.id === action || (action === 'approve' && a.primary === true),
   )
-  const primaryChecklist = card.l1.actions.find((a) => a.primary === true)?.requiresChecklist
+  const primaryChecklist = localizedCard.l1.actions.find((a) => a.primary === true)?.requiresChecklist
   const cardChecklist =
-    card.l1.intentionalFriction && matchedCardAction?.requiresChecklist
+    localizedCard.l1.intentionalFriction && matchedCardAction?.requiresChecklist
       ? matchedCardAction.requiresChecklist
-      : forceFriction && card.l1.intentionalFriction && primaryChecklist
+      : forceFriction && localizedCard.l1.intentionalFriction && primaryChecklist
         ? primaryChecklist
         : []
-  const requiresCardChecklist = card.l1.intentionalFriction && cardChecklist.length > 0
+  const requiresCardChecklist = localizedCard.l1.intentionalFriction && cardChecklist.length > 0
 
   if (!isDestructive && !requiresCardChecklist && !forceFriction) {
     return { enforced: false, checkedItems: [] }
@@ -658,7 +723,7 @@ export function enforceWorkIntentionalFriction(
         requiredChecklist:
           cardChecklist.length > 0
             ? cardChecklist
-            : [`Confirm irreversible action '${action}' on ${workId}`],
+            : buildIrreversibleActionFallbackChecklist(action, workId),
         ...(missingChecklistItems.length > 0 ? { missingChecklistItems } : {}),
       },
     )
@@ -676,7 +741,7 @@ export function enforceWorkIntentionalFriction(
           requiredChecklist:
             cardChecklist.length > 0
               ? cardChecklist
-              : [`Confirm irreversible action '${action}' on ${workId}`],
+              : buildIrreversibleActionFallbackChecklist(action, workId),
           ...(missingChecklistItems.length > 0 ? { missingChecklistItems } : {}),
         },
       )
@@ -968,10 +1033,9 @@ export class MetisWorkService {
     const activeRuns = kernel
       .listRuns({
         statuses: ['queued', 'running', 'paused', 'parked'],
-        limit: 60,
+        limit: 30,
       })
       .filter((run) => !isCoordinatorRun(run))
-      .slice(0, 30)
     return {
       ok: true,
       supported: true,
@@ -980,8 +1044,8 @@ export class MetisWorkService {
       backpressure: digest.backpressure,
       counts: digest.counts,
       topReady: digest.topReady,
-      pendingReviewCards: digest.pendingReviewCards,
-      conflictCards: digest.conflictCards,
+      pendingReviewCards: digest.pendingReviewCards.map(localizeCardChecklists),
+      conflictCards: digest.conflictCards.map(localizeCardChecklists),
       staleWorkIds: digest.staleWorkIds,
       activeRuns,
       pool: dispatcher.getPoolStatus(),
@@ -1050,7 +1114,7 @@ export class MetisWorkService {
     const cardsByWorkId: Record<string, WorkGlassBoxCardDto> = {}
     if (includeCards) {
       for (const work of sliced) {
-        cardsByWorkId[work.id] = kernel.buildWorkCard(work.id)
+        cardsByWorkId[work.id] = localizeCardChecklists(kernel.buildWorkCard(work.id))
       }
     }
 
@@ -1065,7 +1129,7 @@ export class MetisWorkService {
   getItem(workId: WorkId): WorkDetailResponse {
     const { kernel } = this.ensureOpen()
     const work = kernel.requireWork(workId)
-    const card = kernel.buildWorkCard(work.id)
+    const card = localizeCardChecklists(kernel.buildWorkCard(work.id))
     const children = kernel.repo.getDirectChildren(work.id)
     const parents = kernel.repo.getDirectParents(work.id)
     const parentProgress = kernel.getParentProgress(work.id)
@@ -1153,7 +1217,7 @@ export class MetisWorkService {
           ok: true,
           outcome: outcome.outcome,
           work: outcome.work,
-          card: outcome.card,
+          card: localizeCardChecklists(outcome.card),
           verdict: outcome.verdict,
           stage1Matches: outcome.stage1Matches,
           conflictWith: outcome.targetWork,
@@ -1168,7 +1232,7 @@ export class MetisWorkService {
           ok: true,
           outcome: outcome.outcome,
           work: outcome.work,
-          card: kernel.buildWorkCard(outcome.work.id),
+          card: localizeCardChecklists(kernel.buildWorkCard(outcome.work.id)),
           verdict: outcome.verdict,
           stage1Matches: outcome.stage1Matches,
           artifact: outcome.artifact,
@@ -1184,7 +1248,7 @@ export class MetisWorkService {
           ok: true,
           outcome: outcome.outcome,
           work: outcome.work,
-          card: kernel.buildWorkCard(outcome.work.id),
+          card: localizeCardChecklists(kernel.buildWorkCard(outcome.work.id)),
           verdict: outcome.verdict,
           stage1Matches: outcome.stage1Matches,
           duplicateOf: outcome.targetWorkId,
@@ -1198,7 +1262,7 @@ export class MetisWorkService {
         ok: true,
         outcome: outcome.outcome,
         work: outcome.work,
-        card: kernel.buildWorkCard(outcome.work.id),
+        card: localizeCardChecklists(kernel.buildWorkCard(outcome.work.id)),
         verdict: outcome.verdict,
         stage1Matches: outcome.stage1Matches,
         classifierFallback: outcome.classifierFallback,
@@ -1243,22 +1307,22 @@ export class MetisWorkService {
         `Cannot set status to '${req.status}' via updateItem; use POST ${METIS_WORK_ROUTES.action} with action '${requiredAction}' and confirmed frictionAck`,
         {
           requiresConfirmation: true,
-          requiredChecklist: [`Confirm irreversible action '${requiredAction}' on ${workId}`],
+          requiredChecklist: buildIrreversibleActionFallbackChecklist(requiredAction, workId),
         },
       )
     }
 
     if (current.status === 'blocked' && req.status !== undefined && req.status !== 'blocked') {
       const hasConflict = this.hasActiveContradictions(kernel, workId)
-      const card = kernel.buildWorkCard(workId)
+      const card = localizeCardChecklists(kernel.buildWorkCard(workId))
       if (hasConflict || card.l1.intentionalFriction) {
         const primaryChecklist = card.l1.actions.find((a) => a.primary === true)?.requiresChecklist
         const requiredChecklist =
           primaryChecklist && primaryChecklist.length > 0
             ? primaryChecklist
             : hasConflict
-              ? [`Resolve active conflict on ${workId} via action 'resolve_conflict'`]
-              : [`Confirm unblocking ${workId} via POST ${METIS_WORK_ROUTES.action}`]
+              ? [`请先确认并解决事项 ${workId} 的方案冲突后再继续推进`]
+              : [`已确认解除事项 ${workId} 的阻塞状态并了解可能造成的影响`]
         throw new WorkHttpError(
           400,
           'INTENTIONAL_FRICTION_REQUIRED',
@@ -1304,7 +1368,7 @@ export class MetisWorkService {
     return {
       ok: true,
       work,
-      card: kernel.buildWorkCard(work.id),
+      card: localizeCardChecklists(kernel.buildWorkCard(work.id)),
     }
   }
 
@@ -1332,7 +1396,7 @@ export class MetisWorkService {
     }
     const actor = optStr(req.actor) ?? 'human'
     const current = kernel.requireWork(workId)
-    const cardBefore = kernel.buildWorkCard(workId)
+    const cardBefore = localizeCardChecklists(kernel.buildWorkCard(workId))
 
     if (
       !DESTRUCTIVE_ACTIONS.has(req.action) &&
@@ -1345,7 +1409,7 @@ export class MetisWorkService {
         `Cannot transition ${workId} to '${req.toStatus}' via action '${req.action}'; use action '${requiredAction}' with confirmed frictionAck`,
         {
           requiresConfirmation: true,
-          requiredChecklist: [`Confirm irreversible action '${requiredAction}' on ${workId}`],
+          requiredChecklist: buildIrreversibleActionFallbackChecklist(requiredAction, workId),
         },
       )
     }
@@ -1367,7 +1431,7 @@ export class MetisWorkService {
       const requiredChecklist =
         primaryChecklist && primaryChecklist.length > 0
           ? primaryChecklist
-          : [`Resolve active conflict on ${workId} via action 'resolve_conflict'`]
+          : [`请先确认并解决事项 ${workId} 的方案冲突后再继续推进`]
       throw new WorkHttpError(
         400,
         'INTENTIONAL_FRICTION_REQUIRED',
@@ -1431,7 +1495,7 @@ export class MetisWorkService {
           ok: true,
           action: 'approve',
           work,
-          card: kernel.buildWorkCard(work.id),
+          card: localizeCardChecklists(kernel.buildWorkCard(work.id)),
           unlockedWorks,
           eventSeq,
         }
@@ -1491,7 +1555,7 @@ export class MetisWorkService {
           ok: true,
           action: 'redirect',
           work,
-          card: kernel.buildWorkCard(work.id),
+          card: localizeCardChecklists(kernel.buildWorkCard(work.id)),
           unlockedWorks,
           eventSeq,
         }
@@ -1542,7 +1606,7 @@ export class MetisWorkService {
           ok: true,
           action: 'defer',
           work,
-          card: kernel.buildWorkCard(work.id),
+          card: localizeCardChecklists(kernel.buildWorkCard(work.id)),
           unlockedWorks: [],
           eventSeq,
         }
@@ -1585,7 +1649,7 @@ export class MetisWorkService {
           ok: true,
           action: 'takeover',
           work,
-          card: kernel.buildWorkCard(work.id),
+          card: localizeCardChecklists(kernel.buildWorkCard(work.id)),
           unlockedWorks: [],
           eventSeq,
         }
@@ -1622,7 +1686,7 @@ export class MetisWorkService {
           ok: true,
           action: 'reopen',
           work,
-          card: kernel.buildWorkCard(work.id),
+          card: localizeCardChecklists(kernel.buildWorkCard(work.id)),
           unlockedWorks,
           eventSeq,
         }
@@ -1661,7 +1725,7 @@ export class MetisWorkService {
           ok: true,
           action: 'transition',
           work,
-          card: kernel.buildWorkCard(work.id),
+          card: localizeCardChecklists(kernel.buildWorkCard(work.id)),
           unlockedWorks,
           eventSeq,
         }
@@ -1715,7 +1779,7 @@ export class MetisWorkService {
           ok: true,
           action: 'supersede',
           work: primaryWork,
-          card: kernel.buildWorkCard(primaryWork.id),
+          card: localizeCardChecklists(kernel.buildWorkCard(primaryWork.id)),
           unlockedWorks: [],
           eventSeq,
           supersedeResult,
@@ -1750,7 +1814,7 @@ export class MetisWorkService {
           ok: true,
           action: 'compost',
           work: compostResult.work,
-          card: kernel.buildWorkCard(compostResult.work.id),
+          card: localizeCardChecklists(kernel.buildWorkCard(compostResult.work.id)),
           unlockedWorks: [],
           eventSeq,
           compostResult,
@@ -1797,7 +1861,7 @@ export class MetisWorkService {
           ok: true,
           action: 'inherit',
           work: updatedWork,
-          card: kernel.buildWorkCard(updatedWork.id),
+          card: localizeCardChecklists(kernel.buildWorkCard(updatedWork.id)),
           unlockedWorks: [],
           eventSeq,
           inheritResult,
@@ -1832,7 +1896,7 @@ export class MetisWorkService {
           ok: true,
           action: 'review_rating',
           work,
-          card: kernel.buildWorkCard(work.id),
+          card: localizeCardChecklists(kernel.buildWorkCard(work.id)),
           unlockedWorks: [],
           eventSeq,
         }
@@ -1970,7 +2034,7 @@ export class MetisWorkService {
           ok: true,
           action: 'resolve_conflict',
           work: outcome.work,
-          card: kernel.buildWorkCard(outcome.work.id),
+          card: localizeCardChecklists(kernel.buildWorkCard(outcome.work.id)),
           unlockedWorks: outcome.unlockedWorks,
           eventSeq: outcome.eventSeq,
           peerWork: outcome.peerWork,
@@ -2021,7 +2085,7 @@ export class MetisWorkService {
           ok: true,
           action: 'add_artifact',
           work: latest,
-          card: kernel.buildWorkCard(latest.id),
+          card: localizeCardChecklists(kernel.buildWorkCard(latest.id)),
           unlockedWorks: [],
           eventSeq,
           artifact,
@@ -2460,7 +2524,7 @@ export class MetisWorkService {
       ok: true,
       mode: 'spawn_work',
       work: intake.work,
-      card: kernel.buildWorkCard(intake.work.id),
+      card: localizeCardChecklists(kernel.buildWorkCard(intake.work.id)),
       ...(edge ? { edge } : {}),
       intakeOutcome: intake.outcome,
       ...(handbackEventSeq !== undefined ? { handbackEventSeq } : {}),
@@ -2715,7 +2779,7 @@ export class MetisWorkService {
     return {
       ok: true,
       work: result.work,
-      card: kernel.buildWorkCard(result.work.id),
+      card: localizeCardChecklists(kernel.buildWorkCard(result.work.id)),
       outcome: result.outcome,
       currentStreak: result.currentStreak,
       bestStreak: result.bestStreak,
@@ -2862,7 +2926,8 @@ export class MetisWorkService {
     // 1. Unified 6-slot pendingInteractions (Work conflicts/reviews + Live HostRuntime permissions/questions)
     const pendingInteractions: BridgePendingInteractionDto[] = []
 
-    for (const card of digest.conflictCards) {
+    for (const rawCard of digest.conflictCards) {
+      const card = localizeCardChecklists(rawCard)
       const work = worksById.get(card.workId)
       if (!work) continue
       if (filterProjectKey && !workMatchesWorkspaceFilter(work, mountsById, filterProjectKey)) {
@@ -2943,7 +3008,8 @@ export class MetisWorkService {
       })
     }
 
-    for (const card of digest.pendingReviewCards) {
+    for (const rawCard of digest.pendingReviewCards) {
+      const card = localizeCardChecklists(rawCard)
       const work = worksById.get(card.workId)
       if (!work) continue
       if (filterProjectKey && !workMatchesWorkspaceFilter(work, mountsById, filterProjectKey)) {
@@ -3247,7 +3313,7 @@ export class MetisWorkService {
 
       nodeByWorkId.set(work.id, {
         work,
-        card: kernel.buildWorkCard(work.id),
+        card: localizeCardChecklists(kernel.buildWorkCard(work.id)),
         mount,
         workspaceLabel,
         workspaces,
@@ -3692,10 +3758,16 @@ function localizeCardActionLabel(actionId: string, fallback: string): string {
       return '暂缓处理'
     case 'takeover':
       return '接管处理'
+    case 'reopen':
+      return '重新打开'
+    case 'transition':
+      return '状态变更'
     case 'supersede':
       return '替换为新方案'
     case 'compost':
       return '归档清理'
+    case 'resolve_conflict':
+      return '解决分歧'
     case 'ask_followup':
       return '追问细节'
     default:

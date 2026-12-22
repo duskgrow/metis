@@ -9,7 +9,6 @@ import type {
   WorkStatus,
 } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
-import { buildFrictionChecklist } from "./work-view-utils";
 
 export interface WorkFrictionPayload {
   readonly action: WorkActionType;
@@ -40,17 +39,56 @@ interface WorkFrictionConfirmProps {
 }
 
 const ACTION_TITLE: Readonly<Partial<Record<WorkActionType, string>>> = {
-  approve: "高危/不可逆决策确认",
-  compost: "堆肥终止工作项",
-  supersede: "标记为已替代 (Supersede)",
-  resolve_conflict: "裁决冲突并解除冻结",
+  approve: "确认重要决策",
+  compost: "放弃并归档工作项",
+  supersede: "替换为新方案",
+  resolve_conflict: "解决分歧",
 };
 
 const RESOLUTION_LABEL: Readonly<Record<WorkConflictResolution, string>> = {
-  compost_self: "留旧（将当前项堆肥）",
-  supersede_peer: "留新（以当前项替代对端）",
-  keep_both: "折中合并（移除互斥边、保留双方）",
+  compost_self: "保留原方案（放弃并归档当前项）",
+  supersede_peer: "采用当前方案（替换对方方案）",
+  keep_both: "保留双方（解除分歧标记）",
 };
+
+function buildConfirmChecklist(
+  action: WorkActionType,
+  card: WorkGlassBoxCardDto | undefined,
+  explicitChecklist?: readonly string[],
+): readonly string[] {
+  if (explicitChecklist && explicitChecklist.length > 0) {
+    return explicitChecklist;
+  }
+  const cardChecklist = card?.l1.actions.find(
+    (a) =>
+      (action === "approve" && a.id === "approve") ||
+      (action === "compost" && a.id === "compost") ||
+      (action === "supersede" && a.id === "supersede") ||
+      (action === "resolve_conflict" && a.primary === true),
+  )?.requiresChecklist;
+  if (cardChecklist && cardChecklist.length > 0) {
+    return cardChecklist;
+  }
+  if (action === "compost") {
+    return [
+      "已确认该工作项不再推进，归档后仍可查看历史记录",
+      "已知晓关联中的后台任务将被停止（无法自动恢复）",
+    ];
+  }
+  if (action === "supersede") {
+    return [
+      "已确认新方案覆盖当前目标或已明确变更边界",
+      "已知晓当前项将标记为已替换，关联下游会收到更新提醒",
+    ];
+  }
+  if (action === "resolve_conflict") {
+    return [
+      "已对比双方方案的依据与影响范围",
+      "确认按所选方式解决分歧并继续推进",
+    ];
+  }
+  return ["已复核该重要操作的影响范围与相关依据"];
+}
 
 const FOCUSABLE_SELECTOR = [
   "a[href]",
@@ -74,7 +112,10 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
       typeof window.getComputedStyle === "function"
     ) {
       const style = window.getComputedStyle(el);
-      if (style && (style.display === "none" || style.visibility === "hidden")) {
+      if (
+        style &&
+        (style.display === "none" || style.visibility === "hidden")
+      ) {
         return false;
       }
     }
@@ -94,7 +135,7 @@ export function WorkFrictionConfirm({
   const titleId = useId();
   const modalRef = useRef<HTMLDivElement | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
-  const checklist = buildFrictionChecklist(
+  const checklist = buildConfirmChecklist(
     request.action,
     request.card,
     request.explicitChecklist,
@@ -200,7 +241,7 @@ export function WorkFrictionConfirm({
           <div className="work-modal-title-row">
             <ShieldAlert size={16} className="work-friction-icon" />
             <h3 id={titleId} className="work-modal-title">
-              {ACTION_TITLE[request.action] ?? "确认高风险操作"}
+              {ACTION_TITLE[request.action] ?? "确认重要操作"}
             </h3>
           </div>
           <button
@@ -219,27 +260,31 @@ export function WorkFrictionConfirm({
 
         <div className="work-modal-body">
           <div className="work-friction-target">
-            <span className="work-friction-target-title">{request.work.title}</span>
-            <span className="work-friction-target-id mono">{request.work.id}</span>
+            <span className="work-friction-target-title">
+              {request.work.title}
+            </span>
+            <span className="work-friction-target-id mono">
+              {request.work.id}
+            </span>
           </div>
 
           {request.card && !request.card.l1.reversible && (
             <div className="work-friction-warning">
               <AlertTriangle size={13} />
-              <span>该操作标记为不可逆或会影响外部契约，请逐条核验以下清单。</span>
+              <span>该操作影响范围较大且无法自动撤销，请逐条核对以下确认项。</span>
             </div>
           )}
 
           {request.action === "resolve_conflict" && (
             <div className="work-form-field">
               <label className="work-form-label" htmlFor="work-conflict-res">
-                冲突裁决方式
+                分歧处理方式
               </label>
               <div
                 id="work-conflict-res"
                 className="work-radio-group"
                 role="radiogroup"
-                aria-label="冲突裁决方式"
+                aria-label="分歧处理方式"
               >
                 {(
                   ["supersede_peer", "compost_self", "keep_both"] as const
@@ -261,8 +306,11 @@ export function WorkFrictionConfirm({
 
           {needsTarget && (
             <div className="work-form-field">
-              <label className="work-form-label" htmlFor="work-supersede-target">
-                选择替代后的新 Work
+              <label
+                className="work-form-label"
+                htmlFor="work-supersede-target"
+              >
+                选择替代后的新事项
               </label>
               <select
                 id="work-supersede-target"
@@ -271,7 +319,7 @@ export function WorkFrictionConfirm({
                 onChange={(e) => setTargetWorkId(e.target.value)}
               >
                 {(request.candidateTargets ?? []).length === 0 ? (
-                  <option value="">暂无可选替代项（请先创建新 Work）</option>
+                  <option value="">暂无可选替代项（请先创建新事项）</option>
                 ) : (
                   (request.candidateTargets ?? []).map((cand) => (
                     <option key={cand.id} value={cand.id}>
@@ -285,7 +333,7 @@ export function WorkFrictionConfirm({
 
           <div className="work-friction-checklist">
             <div className="work-form-label">
-              必选核验清单 ({checkedItems.length}/{checklist.length})
+              必选确认清单 ({checkedItems.length}/{checklist.length})
             </div>
             {checklist.map((item, idx) => {
               const checked = checkedMap[item] === true;
@@ -313,19 +361,19 @@ export function WorkFrictionConfirm({
                 checked={cascade}
                 onChange={(e) => setCascade(e.target.checked)}
               />
-              <span>同时级联堆肥所有未完成的子工作项</span>
+              <span>同时放弃并归档所有未完成的子事项</span>
             </label>
           )}
 
           <div className="work-form-field">
             <label className="work-form-label" htmlFor="work-friction-reason">
-              决策理由 / 教训备注（可选，写入不可变事件账本）
+              决策说明（可选，记录至历史记录）
             </label>
             <input
               id="work-friction-reason"
               type="text"
               className="work-text-input"
-              placeholder="例如：旧方案已由新架构替代，核心教训已归档"
+              placeholder="例如：旧方案已由新方案替代，相关说明已整理归档"
               value={reason}
               onChange={(e) => setReason(e.target.value)}
             />

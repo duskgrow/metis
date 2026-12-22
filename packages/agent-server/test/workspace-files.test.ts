@@ -1260,6 +1260,72 @@ test("PUT /api/metis/workspace-file performs atomic in-place write with concurre
       );
     }
 
+    // 5b. P0-1 regression: cwd inside .git/ or .git/hooks MUST still reject with 403 GIT_PATH_FORBIDDEN
+    mkdirSync(join(workspace, ".git", "hooks"), { recursive: true });
+    const preCommitPath = join(workspace, ".git", "hooks", "pre-commit");
+    writeFileSync(preCommitPath, "#!/bin/sh\nexit 0\n", "utf8");
+
+    const cwdGitConfigRes = await putJson({
+      cwd: join(workspace, ".git"),
+      path: "config",
+      content: "[core]\npwned = true\n",
+    });
+    assert.equal(cwdGitConfigRes.status, 403);
+    assert.equal(
+      ((await cwdGitConfigRes.json()) as { code: string }).code,
+      "GIT_PATH_FORBIDDEN",
+    );
+    assert.equal(readFileSync(join(workspace, ".git", "config"), "utf8"), "[core]\n");
+
+    const cwdGitHooksRes = await putJson({
+      cwd: join(workspace, ".git", "hooks"),
+      path: "pre-commit",
+      content: "#!/bin/sh\necho pwned\n",
+    });
+    assert.equal(cwdGitHooksRes.status, 403);
+    assert.equal(
+      ((await cwdGitHooksRes.json()) as { code: string }).code,
+      "GIT_PATH_FORBIDDEN",
+    );
+    assert.equal(readFileSync(preCommitPath, "utf8"), "#!/bin/sh\nexit 0\n");
+
+    // Non-existent file under cwd=<repo>/.git/hooks also fails closed with 403 (no 404 existence oracle)
+    const cwdGitHooksMissingRes = await putJson({
+      cwd: join(workspace, ".git", "hooks"),
+      path: "post-checkout",
+      content: "#!/bin/sh\necho pwned\n",
+    });
+    assert.equal(cwdGitHooksMissingRes.status, 403);
+    assert.equal(
+      ((await cwdGitHooksMissingRes.json()) as { code: string }).code,
+      "GIT_PATH_FORBIDDEN",
+    );
+
+    // Direct programmatic call with cwd inside .git/hooks rejects with 403 GIT_PATH_FORBIDDEN
+    await assert.rejects(
+      () => writeWorkspaceFile(join(workspace, ".git", "hooks"), "pre-commit", "pwned"),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { status?: number; code?: string }).status === 403 &&
+        (err as { code?: string }).code === "GIT_PATH_FORBIDDEN",
+    );
+
+    // Symlinked cwd resolving into .git/hooks also rejects with 403 GIT_PATH_FORBIDDEN
+    const hooksAliasDir = join(root, "hooks-alias");
+    if (trySymlink(join(workspace, ".git", "hooks"), hooksAliasDir, "dir")) {
+      const symlinkedCwdRes = await putJson({
+        cwd: hooksAliasDir,
+        path: "pre-commit",
+        content: "#!/bin/sh\necho pwned\n",
+      });
+      assert.equal(symlinkedCwdRes.status, 403);
+      assert.equal(
+        ((await symlinkedCwdRes.json()) as { code: string }).code,
+        "GIT_PATH_FORBIDDEN",
+      );
+      assert.equal(readFileSync(preCommitPath, "utf8"), "#!/bin/sh\nexit 0\n");
+    }
+
     // 6. NUL bytes in content & binary existing file rejected with 400
     const nulRes = await putJson({
       cwd: workspace,

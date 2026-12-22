@@ -38,6 +38,9 @@ import {
   READ_ONLY_MCP_VERBS,
   WorkKernelError,
   canonicalizePathWithAncestors,
+  createWorkKernel,
+  createWorkMcpServer,
+  isCoordinatorRun,
   type Clock,
   type ExecutorPort,
   type ExecutorRunHandle,
@@ -2463,6 +2466,266 @@ describe('Phase 3A: Metis Work OS HTTP Service & Fetch Handler', () => {
         assert.ok(item.summary.length > 0)
         assert.equal(/compost|andon|outbox|watermark|fsrs/i.test(item.summary), false)
       }
+    } finally {
+      await service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('P1-5 regression: 65 newer coordinator scopes never evict real active execute runs from getDigest().activeRuns or MCP work_query(status)', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-p1-5-'))
+    const metisHome = join(tempDir, 'metis-home')
+    const dataDir = join(metisHome, 'work')
+    const { clock, advanceMs } = createManualClock('2026-12-21T16:00:00.000Z')
+
+    // Seed 1 active execute run BEFORE 65 newer coordinator scopes
+    const seedKernel = createWorkKernel({ dataDir, clock })
+    let realRunId = ''
+    try {
+      const work = (
+        await seedKernel.createWork({
+          title: 'Active migration worker',
+          projectKey: 'metis',
+          status: 'active',
+          skipDedup: true,
+        })
+      ).work
+      const realRun = seedKernel.startRun({
+        workId: work.id,
+        kind: 'execute',
+        executorId: 'dsh',
+        status: 'running',
+        summary: 'Running schema verification',
+      })
+      realRunId = realRun.id
+
+      for (let i = 1; i <= 65; i += 1) {
+        advanceMs(1_000)
+        seedKernel.setCoordinatorSession(
+          `workspace:repo-${String(i).padStart(2, '0')}`,
+          `sess_coord_${i}`,
+        )
+      }
+
+      // Assert MCP work_query(status) includes realRun and 0 coordinator runs
+      const mcp = createWorkMcpServer(seedKernel, { role: 'worker' })
+      const mcpStatus = (await mcp.callTool('work_query', { op: 'status' })) as {
+        readonly activeRuns: readonly {
+          readonly id: string
+          readonly kind: string
+          readonly workId: string | null
+          readonly executorId: string
+        }[]
+      }
+      assert.equal(mcpStatus.activeRuns.length, 1)
+      assert.equal(mcpStatus.activeRuns[0]?.id, realRunId)
+      assert.equal(
+        mcpStatus.activeRuns.some((r) => r.kind === 'router' && r.workId === null),
+        false,
+      )
+    } finally {
+      seedKernel.close()
+    }
+
+    const service = new MetisWorkService({ metisHome, clock })
+    const handler = createWorkFetchHandler(service)
+    try {
+      const digestRes = await fetchJson<WorkDigestResponse>(handler, METIS_WORK_ROUTES.digest)
+      assert.equal(digestRes.status, 200)
+      assert.equal(digestRes.body.activeRuns.length, 1)
+      assert.equal(digestRes.body.activeRuns[0]?.id, realRunId)
+      assert.equal(
+        digestRes.body.activeRuns.some((r) => isCoordinatorRun(r)),
+        false,
+      )
+
+      const coordRes = await fetchJson<WorkCoordinatorResponse>(
+        handler,
+        METIS_WORK_ROUTES.coordinator,
+      )
+      assert.equal(coordRes.status, 200)
+      assert.equal(Object.keys(coordRes.body.coordinatorSessions).length, 65)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('P1-7 regression: high-risk irreversible review & conflict checklists are crisp Chinese with zero L2/English jargon and pass POST /api/metis/work/action cleanly', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-p1-7-'))
+    const metisHome = join(tempDir, 'metis-home')
+    const { clock } = createManualClock('2026-12-21T17:00:00.000Z')
+
+    const intakeClassifier: IntakeClassifier = (candidate, matches) => {
+      if (candidate.title.includes('CONFLICT') && matches[0]) {
+        return {
+          decision: 'contradicts',
+          targetWorkId: matches[0].id,
+          confidence: 0.95,
+          conflictSummary: '方案存在互斥冲突',
+          proposedOptions: ['采用新方案', '放弃新方案'],
+        }
+      }
+      return { decision: 'distinct', reason: 'distinct' }
+    }
+
+    const service = new MetisWorkService({ metisHome, clock, intakeClassifier })
+    const handler = createWorkFetchHandler(service)
+
+    const assertCleanChineseChecklist = (items: readonly string[] | undefined, label: string) => {
+      assert.ok(items && items.length > 0, `${label}: expected non-empty checklist`)
+      for (const item of items) {
+        assert.equal(
+          /\bL2\b/i.test(item),
+          false,
+          `${label}: banned jargon "L2" leaked in "${item}"`,
+        )
+        const withoutIds = item.replace(/\bwrk_[A-Za-z0-9_-]+\b/gu, '')
+        assert.equal(
+          /[A-Za-z]{3,}/.test(withoutIds),
+          false,
+          `${label}: untranslated English leaked in "${item}"`,
+        )
+      }
+    }
+
+    try {
+      // 1. High-risk irreversible review work
+      const highRiskReview = (
+        await fetchJson<WorkCreateResponse>(
+          handler,
+          METIS_WORK_ROUTES.items,
+          postJson({
+            title: '生产库分片迁移切换',
+            summary: '执行不可逆的主库切换',
+            projectKey: 'infra',
+            status: 'review',
+            traits: { risk: 'high', reversible: false },
+            skipDedup: true,
+          }),
+        )
+      ).body.work
+
+      // 2. Contradiction-frozen conflict pair (tests BOTH intake Confirm wrk_... replaces wrk_... AND bridge conflict card)
+      await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: '保留旧版存储引擎协议',
+          projectKey: 'infra',
+          status: 'active',
+        }),
+      )
+      const conflictCreated = await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: 'CONFLICT 保留旧版存储引擎协议 直接下线',
+          summary: '保留旧版存储引擎协议 方案替换为直接下线',
+          projectKey: 'infra',
+        }),
+      )
+      assert.equal(conflictCreated.status, 201)
+      assert.equal(conflictCreated.body.outcome, 'contradiction_frozen')
+      const intakeChecklist = conflictCreated.body.card.l1.actions.find(
+        (a) => a.primary,
+      )?.requiresChecklist
+      assertCleanChineseChecklist(intakeChecklist, 'intake contradiction_frozen card')
+
+      // 3. Fetch GET /api/metis/work/bridge and inspect BOTH high-risk work_review and work_conflict pending items
+      const bridgeRes = await fetchJson<WorkBridgeResponse>(handler, METIS_WORK_ROUTES.bridge)
+      assert.equal(bridgeRes.status, 200)
+
+      const reviewPending = bridgeRes.body.pendingInteractions.find(
+        (p) => p.kind === 'work_review' && p.source.workId === highRiskReview.id,
+      )
+      assert.ok(reviewPending, 'expected high-risk work_review pending interaction')
+      const approveAction = reviewPending.actions.find((a) => a.id === 'approve')
+      assert.ok(approveAction, 'expected approve action on work_review')
+      assert.equal(approveAction.requiresConfirmation, true)
+      assertCleanChineseChecklist(approveAction.requiredChecklist, 'bridge work_review action')
+      if (reviewPending.payload.kind === 'review') {
+        assertCleanChineseChecklist(
+          reviewPending.payload.card.l1.actions.find((a) => a.primary)?.requiresChecklist,
+          'bridge work_review card',
+        )
+      }
+
+      const conflictPending = bridgeRes.body.pendingInteractions.find(
+        (p) => p.kind === 'work_conflict' && p.source.workId === conflictCreated.body.work.id,
+      )
+      assert.ok(conflictPending, 'expected work_conflict pending interaction')
+      for (const act of conflictPending.actions) {
+        assert.equal(act.requiresConfirmation, true)
+        assertCleanChineseChecklist(act.requiredChecklist, `bridge work_conflict action ${act.id}`)
+      }
+
+      // 4. Unconfirmed approve on high-risk review MUST fail with 400 and return the exact same localized checklist
+      const unconfirmedReview = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: highRiskReview.id,
+          action: 'approve',
+        }),
+      )
+      assert.equal(unconfirmedReview.status, 400)
+      assert.equal(unconfirmedReview.body.code, 'INTENTIONAL_FRICTION_REQUIRED')
+      assert.deepEqual(unconfirmedReview.body.requiredChecklist, approveAction.requiredChecklist)
+
+      // Old untranslated English/L2 checklist items MUST NOT satisfy the localized checklist
+      const staleEnglishReview = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: highRiskReview.id,
+          action: 'approve',
+          frictionAck: {
+            confirmed: true,
+            checkedItems: [
+              'Verified impact and irreversible blast radius',
+              'Reviewed L2 rationale and proofs',
+            ],
+          },
+        }),
+      )
+      assert.equal(staleEnglishReview.status, 400)
+      assert.equal(staleEnglishReview.body.code, 'INTENTIONAL_FRICTION_REQUIRED')
+
+      // 5. Confirming with the localized Chinese checklist passes POST /api/metis/work/action cleanly -> 200 done!
+      const confirmedReview = await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: highRiskReview.id,
+          action: 'approve',
+          frictionAck: {
+            confirmed: true,
+            checkedItems: approveAction.requiredChecklist,
+            reason: '已完成切换前演练与备份校验',
+          },
+        }),
+      )
+      assert.equal(confirmedReview.status, 200)
+      assert.equal(confirmedReview.body.work.status, 'done')
+
+      // 6. Confirming the conflict item with its localized checklist passes cleanly -> 200!
+      const confirmedConflict = await fetchJson<WorkActionResponse>(
+        handler,
+        METIS_WORK_ROUTES.action,
+        postJson({
+          workId: conflictCreated.body.work.id,
+          action: 'resolve_conflict',
+          resolution: 'supersede_peer',
+          frictionAck: {
+            confirmed: true,
+            checkedItems: conflictPending.actions[0]?.requiredChecklist,
+            reason: '确认采用新方案替代旧方案',
+          },
+        }),
+      )
+      assert.equal(confirmedConflict.status, 200)
+      assert.equal(confirmedConflict.body.work.status, 'ready')
     } finally {
       await service.dispose()
       safeRemoveTree(tempDir)

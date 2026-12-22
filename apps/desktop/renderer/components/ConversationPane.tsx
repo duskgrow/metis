@@ -2167,48 +2167,54 @@ export function ConversationPane({
               )}
             </div>
 
-            <div className="workspace-landing-actions">
-              <button
-                type="button"
-                className="workspace-landing-action-btn"
-                onClick={() => onOpenFiles?.()}
-                disabled={!onOpenFiles}
-                title={`浏览工作区文件 (${filesShortcut})`}
-                data-testid="workspace-landing-files-btn"
-              >
-                <FolderTree size={14} aria-hidden="true" />
-                <span>浏览文件</span>
-                <kbd className="kbd mono">{filesShortcut}</kbd>
-              </button>
-              <button
-                type="button"
-                className="workspace-landing-action-btn"
-                onClick={() => onOpenDiff?.()}
-                disabled={!onOpenDiff}
-                title={`查看工作区 Diff (${diffShortcut})`}
-                data-testid="workspace-landing-diff-btn"
-              >
-                <FileDiff size={14} aria-hidden="true" />
-                <span>查看 Diff</span>
-                <kbd className="kbd mono">{diffShortcut}</kbd>
-              </button>
-              <button
-                type="button"
-                className="workspace-landing-action-btn"
-                onClick={() => onOpenTerminal?.()}
-                disabled={wsHostOffline || !onOpenTerminal}
-                title={
-                  wsHostOffline
-                    ? "节点已离线，无法打开终端"
-                    : `打开工作区终端 (${termShortcut})`
-                }
-                data-testid="workspace-landing-terminal-btn"
-              >
-                <Terminal size={14} aria-hidden="true" />
-                <span>打开终端</span>
-                <kbd className="kbd mono">{termShortcut}</kbd>
-              </button>
-            </div>
+            {(onOpenFiles || onOpenDiff || onOpenTerminal) && (
+              <div className="workspace-landing-actions">
+                {onOpenFiles && (
+                  <button
+                    type="button"
+                    className="workspace-landing-action-btn"
+                    onClick={() => onOpenFiles()}
+                    title={`浏览工作区文件 (${filesShortcut})`}
+                    data-testid="workspace-landing-files-btn"
+                  >
+                    <FolderTree size={14} aria-hidden="true" />
+                    <span>浏览文件</span>
+                    <kbd className="kbd mono">{filesShortcut}</kbd>
+                  </button>
+                )}
+                {onOpenDiff && (
+                  <button
+                    type="button"
+                    className="workspace-landing-action-btn"
+                    onClick={() => onOpenDiff()}
+                    title={`查看工作区 Diff (${diffShortcut})`}
+                    data-testid="workspace-landing-diff-btn"
+                  >
+                    <FileDiff size={14} aria-hidden="true" />
+                    <span>查看 Diff</span>
+                    <kbd className="kbd mono">{diffShortcut}</kbd>
+                  </button>
+                )}
+                {onOpenTerminal && (
+                  <button
+                    type="button"
+                    className="workspace-landing-action-btn"
+                    onClick={() => onOpenTerminal()}
+                    disabled={wsHostOffline}
+                    title={
+                      wsHostOffline
+                        ? "节点已离线，无法打开终端"
+                        : `打开工作区终端 (${termShortcut})`
+                    }
+                    data-testid="workspace-landing-terminal-btn"
+                  >
+                    <Terminal size={14} aria-hidden="true" />
+                    <span>打开终端</span>
+                    <kbd className="kbd mono">{termShortcut}</kbd>
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="workspace-landing-start">
               {wsHostOffline ? (

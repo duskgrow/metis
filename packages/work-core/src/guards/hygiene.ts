@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import type { WorkRepo } from '../ledger/repo.ts'
+import { isHumanActor } from './fork-bomb.ts'
 import {
   type AnchorCheckResult,
   type AnchorVerifier,
@@ -783,7 +784,10 @@ export function inheritHeritage(
     const hadSourceMarker = prevInherited.includes(fromWorkId)
     const nextInherited = hadSourceMarker ? prevInherited : [...prevInherited, fromWorkId]
 
-    const shouldCopySpec = target.livingSpec.length === 0 && bundle.livingSpec.length > 0
+    const shouldCopySpec =
+      target.livingSpec.length === 0 &&
+      bundle.livingSpec.length > 0 &&
+      !(target.traits.specLockedByUser === true && !isHumanActor(actor))
     const shouldCopyAcceptance = target.acceptance.length === 0 && bundle.acceptance.length > 0
     const workChanged = shouldCopySpec || shouldCopyAcceptance || !hadSourceMarker
 

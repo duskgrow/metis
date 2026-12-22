@@ -92,6 +92,7 @@ import {
 } from "./tool-call-classifier";
 import type {
   ComposerAttachment,
+  CreateSessionOptions,
   DesktopSnapshot,
   DraftGitConfig,
   MessageItem,
@@ -101,6 +102,7 @@ import type {
   RendererBridge,
   SendMessageResult,
   SessionItem,
+  WorkId,
 } from "./types";
 
 export interface WorkspaceInfo {
@@ -159,6 +161,11 @@ export interface ElectronSessionActionDeps {
   ) => Promise<void> | void;
   readonly onUserActivityPreempt?: (reason: string) => void;
   readonly onMessagesMutated?: (sessionId: string) => void;
+  readonly onDraftMaterializedForWork?: (
+    nodeId: string,
+    sessionId: string,
+    workId: WorkId,
+  ) => Promise<void> | void;
 }
 
 export type ElectronSessionActions = Pick<
@@ -182,7 +189,8 @@ export type ElectronSessionActions = Pick<
   | "sendPrompt"
   | "sendMessage"
   | "setPermissionMode"
->;
+> &
+  Required<Pick<RendererBridge, "createMaterializedSession">>;
 
 type MutableSessionArchiveFields = {
   archived: boolean;
@@ -788,6 +796,7 @@ export function createElectronSessionActions(
     onRefreshCommands,
     onActiveSessionTransition,
     onMessagesMutated,
+    onDraftMaterializedForWork,
   } = deps;
   const materializingDrafts = new WeakSet<SessionItem>();
   const runtimeRegistry =
@@ -1053,7 +1062,12 @@ export function createElectronSessionActions(
   };
 
   const actions: ElectronSessionActions = {
-    async createSession(nodeId, workspaceId = "", initialDraftGit) {
+    async createSession(
+      nodeId,
+      workspaceId = "",
+      initialDraftGit,
+      opts?: CreateSessionOptions,
+    ) {
       const host = state.hosts.find((h) => h.id === nodeId) ?? state.hosts[0];
       if (!host) return null;
       if (state.activeSessionId) {
@@ -1127,10 +1141,15 @@ export function createElectronSessionActions(
         wsEntry?.mainRepoRoot ??
         (!cachedGit?.isWorktree ? cachedGit?.repoRoot : undefined);
       const draftGit = normalizeDraftGitConfig(initialDraftGit);
+      const pendingWorkId: WorkId | undefined =
+        opts?.pendingWorkId && opts.pendingWorkId.trim().length > 0
+          ? opts.pendingWorkId
+          : undefined;
 
       const draft: SessionItem = {
         id: draftId,
         isDraft: true,
+        ...(pendingWorkId ? { pendingWorkId } : {}),
         title: "新会话",
         hostId: host.id,
         hostName: host.name,
@@ -1211,6 +1230,188 @@ export function createElectronSessionActions(
         onGitRefresh?.(host.id, draftGit.worktreePath);
       }
       return structuredClone(draft);
+    },
+    async createMaterializedSession(nodeId, workspaceId = "") {
+      const host = state.hosts.find((h) => h.id === nodeId) ?? state.hosts[0];
+      if (!host) return null;
+      const trimmed = (workspaceId ?? "").trim();
+      const wsInfo = resolveWorkspaceInfo?.(host.id, trimmed);
+      const resolvedWsId =
+        wsInfo?.id ??
+        (trimmed ? resolveWorkspaceId(host.id, trimmed) : undefined);
+      const peerSession = state.sessions.find(
+        (s) =>
+          s.hostId === host.id &&
+          !s.archived &&
+          !s.isWorktree &&
+          ((resolvedWsId && s.workspaceId === resolvedWsId) ||
+            (trimmed && (s.project === trimmed || s.cwd === trimmed))),
+      );
+      const wsEntry = host.workspaceEntries?.find(
+        (e) =>
+          (resolvedWsId && e.id === resolvedWsId) ||
+          (trimmed &&
+            (e.id === trimmed || e.project === trimmed || e.cwd === trimmed)),
+      );
+      const cwd =
+        wsInfo?.path ||
+        wsEntry?.cwd ||
+        (trimmed && isFilesystemPath(trimmed) ? trimmed : "") ||
+        peerSession?.cwd ||
+        "";
+      const project =
+        wsInfo?.title ||
+        wsEntry?.project ||
+        (trimmed
+          ? isFilesystemPath(trimmed)
+            ? pathBasename(trimmed)
+            : trimmed
+          : "") ||
+        peerSession?.project ||
+        host.projects[0] ||
+        host.name;
+      const cachedGit = cwd
+        ? state.gitStatusByCwd[workspaceGitKey(host.id, cwd)]
+        : undefined;
+      const branch =
+        (cachedGit ? formatDisplayBranch(cachedGit) : undefined) ||
+        wsEntry?.branch ||
+        peerSession?.branch ||
+        "";
+      const activeMcp = (state.mcpServersByNode[host.id] ?? []).filter(
+        (m) => m.status === "connected",
+      ).length;
+      const defaults = resolveDefaultModelSelection(state, host.id);
+      const targetProvider =
+        defaults.provider ??
+        (isAcpProvider(state.activeProvider) ? state.activeProvider : undefined);
+
+      let createdRes: ElectronIpcResult | undefined;
+      if (isAcpProvider(targetProvider)) {
+        const acpCwd =
+          cwd.trim() || host.workspaceEntries?.[0]?.cwd?.trim() || "/";
+        createdRes = await safeInvoke(() =>
+          api.sessions?.create({
+            nodeId: host.id,
+            provider: targetProvider!,
+            cwd: acpCwd,
+          }),
+        );
+      } else {
+        const createReq = resolvedWsId
+          ? { nodeId: host.id, workspaceId: resolvedWsId }
+          : cwd && isFilesystemPath(cwd)
+            ? { nodeId: host.id, cwd }
+            : { nodeId: host.id };
+        createdRes = await safeInvoke(() => api.sessions?.create(createReq));
+      }
+
+      const realSessionId = createdRes?.ok
+        ? extractCreatedSessionId(createdRes.data)
+        : undefined;
+      if (!createdRes?.ok || !realSessionId || realSessionId.startsWith("draft:")) {
+        recordError(createdRes, "创建规划助手对话失败", {
+          scope: "action",
+          hostId: host.id,
+        });
+        return null;
+      }
+
+      if (isAcpProvider(targetProvider)) {
+        const effectiveModel =
+          defaults.model && defaults.model !== "default"
+            ? defaults.model
+            : undefined;
+        if (effectiveModel || defaults.effort) {
+          await safeInvoke(() =>
+            api.models?.select({
+              nodeId: host.id,
+              sessionId: realSessionId,
+              provider: targetProvider!,
+              ...(effectiveModel ? { model: effectiveModel } : {}),
+              ...(defaults.effort ? { reasoningEffort: defaults.effort } : {}),
+            }),
+          );
+        }
+      } else if (defaults.provider && defaults.model) {
+        await safeInvoke(() =>
+          api.models?.select({
+            nodeId: host.id,
+            sessionId: realSessionId,
+            provider: defaults.provider!,
+            model: defaults.model!,
+            ...(defaults.effort ? { reasoningEffort: defaults.effort } : {}),
+          }),
+        );
+      }
+
+      const createdMeta = extractCreatedSessionSummary(createdRes.data);
+      const realSession: SessionItem = {
+        id: realSessionId,
+        title: "规划助手",
+        hostId: host.id,
+        hostName: host.name,
+        isRemote: !host.isLocal,
+        project,
+        ...(resolvedWsId || wsEntry?.id
+          ? { workspaceId: resolvedWsId ?? wsEntry?.id }
+          : {}),
+        cwd,
+        branch,
+        ...(cachedGit?.isWorktree !== undefined
+          ? { isWorktree: cachedGit.isWorktree }
+          : wsEntry?.isWorktree !== undefined
+            ? { isWorktree: wsEntry.isWorktree }
+            : {}),
+        ...(cachedGit?.repoRoot ? { repoRoot: cachedGit.repoRoot } : {}),
+        ...(createdMeta.additionalDirectories
+          ? { additionalDirectories: createdMeta.additionalDirectories }
+          : {}),
+        ...(createdMeta.mcpServerNames
+          ? { mcpServerNames: createdMeta.mcpServerNames }
+          : {}),
+        status: "idle",
+        unread: false,
+        pinned: false,
+        archived: false,
+        cwdExists: true,
+        updatedLabel: "刚刚",
+        updatedAtMs: Date.now(),
+        ...(targetProvider ? { provider: targetProvider } : {}),
+        ...(defaults.model ? { model: defaults.model } : {}),
+        ...(defaults.effort ? { effort: defaults.effort } : {}),
+        ...(isAcpProvider(targetProvider)
+          ? { engineLabel: acpDriverIdFromProvider(targetProvider!) }
+          : {}),
+        permissionPreset: "default",
+        telemetry: {
+          hostName: host.name,
+          branch,
+          mcpConnected: activeMcp,
+          backgroundJobs: 0,
+          tokPerSec: 0,
+          cacheHitPct: 0,
+          contextPct: 0,
+          contextTokens: "",
+        },
+      };
+      const existingIdx = state.sessions.findIndex(
+        (s) => s.id === realSessionId,
+      );
+      if (existingIdx >= 0) {
+        state.sessions[existingIdx] = {
+          ...state.sessions[existingIdx]!,
+          ...realSession,
+        };
+      } else {
+        state.sessions.unshift(realSession);
+      }
+      if (!state.messagesBySession[realSessionId]) {
+        state.messagesBySession[realSessionId] = [];
+      }
+      emit();
+      onRefreshCommands?.(realSession);
+      return realSessionId;
     },
     setDraftGitConfig(config) {
       if (!state.draftSession) return;
@@ -2681,6 +2882,7 @@ export function createElectronSessionActions(
                 : undefined);
             const {
               isDraft: _dropDraft,
+              pendingWorkId: draftPendingWorkId,
               draftPrefill: _dropPrefill,
               draftGit: _dropDraftGit,
               draftAdditionalDirectories: _dropDraftAdditionalDirs,
@@ -2790,6 +2992,13 @@ export function createElectronSessionActions(
               };
             }
             emit();
+            if (draftPendingWorkId) {
+              void onDraftMaterializedForWork?.(
+                nodeId,
+                newAcpId,
+                draftPendingWorkId,
+              );
+            }
             onRefreshCommands?.(realSession);
             if (worktreeResult && !worktreeResult.createdNew) {
               onGitRefresh?.(nodeId, worktreeResult.worktreePath, newAcpId);
@@ -3019,6 +3228,7 @@ export function createElectronSessionActions(
             (dshAdditionalDirs.length > 0 ? dshAdditionalDirs : undefined);
           const {
             isDraft: _dropDraft,
+            pendingWorkId: draftPendingWorkId,
             draftPrefill: _dropPrefill,
             draftGit: _dropDraftGit,
             draftAdditionalDirectories: _dropDraftAdditionalDirs,
@@ -3142,6 +3352,13 @@ export function createElectronSessionActions(
             };
           }
           emit();
+          if (draftPendingWorkId) {
+            void onDraftMaterializedForWork?.(
+              nodeId,
+              realSessionId,
+              draftPendingWorkId,
+            );
+          }
           onRefreshCommands?.(realSession);
           if (worktreeResult && !worktreeResult.createdNew) {
             onGitRefresh?.(nodeId, worktreeResult.worktreePath, realSessionId);

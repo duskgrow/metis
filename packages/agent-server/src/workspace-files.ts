@@ -256,7 +256,17 @@ async function resolveContainedTarget(
   realCwd: string,
   normalizedRel: string,
   notFoundCode: "DIR_NOT_FOUND" | "FILE_NOT_FOUND",
+  options: { readonly forbidGitSegment?: boolean } = {},
 ): Promise<{ readonly candidatePath: string; readonly realTarget: string }> {
+  const forbidGit = options.forbidGitSegment === true;
+  if (forbidGit && containsGitSegment(realCwd.replace(/\\/g, "/"))) {
+    throw new WorkspaceFilesError(
+      403,
+      "GIT_PATH_FORBIDDEN",
+      "git-path-forbidden",
+    );
+  }
+
   const candidatePath = normalizedRel
     ? resolve(realCwd, normalizedRel)
     : realCwd;
@@ -269,6 +279,14 @@ async function resolveContainedTarget(
     );
   }
 
+  if (forbidGit && containsGitSegment(candidatePath.replace(/\\/g, "/"))) {
+    throw new WorkspaceFilesError(
+      403,
+      "GIT_PATH_FORBIDDEN",
+      "git-path-forbidden",
+    );
+  }
+
   try {
     const realTarget = await realpath(candidatePath);
     if (!isPathEqualOrInside(realCwd, realTarget)) {
@@ -276,6 +294,13 @@ async function resolveContainedTarget(
         403,
         "PATH_OUTSIDE_WORKSPACE",
         "path-outside-workspace",
+      );
+    }
+    if (forbidGit && containsGitSegment(realTarget.replace(/\\/g, "/"))) {
+      throw new WorkspaceFilesError(
+        403,
+        "GIT_PATH_FORBIDDEN",
+        "git-path-forbidden",
       );
     }
     return { candidatePath, realTarget };
@@ -290,6 +315,13 @@ async function resolveContainedTarget(
         403,
         "PATH_OUTSIDE_WORKSPACE",
         "path-outside-workspace",
+      );
+    }
+    if (forbidGit && containsGitSegment(canonicalFallback.replace(/\\/g, "/"))) {
+      throw new WorkspaceFilesError(
+        403,
+        "GIT_PATH_FORBIDDEN",
+        "git-path-forbidden",
       );
     }
 
@@ -919,7 +951,10 @@ export async function writeWorkspaceFile(
   }
 
   const normalizedRel = filePath.replace(/\\/g, "/");
-  if (containsGitSegment(normalizedRel)) {
+  if (
+    containsGitSegment(normalizedRel) ||
+    containsGitSegment(realCwd.replace(/\\/g, "/"))
+  ) {
     throw new WorkspaceFilesError(
       403,
       "GIT_PATH_FORBIDDEN",
@@ -931,6 +966,7 @@ export async function writeWorkspaceFile(
     realCwd,
     normalizedRel,
     "FILE_NOT_FOUND",
+    { forbidGitSegment: true },
   );
 
   if (isSameCanonicalPath(realCwd, realTarget)) {
@@ -939,7 +975,12 @@ export async function writeWorkspaceFile(
 
   const relPosix = toPosixRelativePath(realCwd, candidatePath);
   const realRelPosix = toPosixRelativePath(realCwd, realTarget);
-  if (containsGitSegment(relPosix) || containsGitSegment(realRelPosix)) {
+  if (
+    containsGitSegment(relPosix) ||
+    containsGitSegment(realRelPosix) ||
+    containsGitSegment(realCwd.replace(/\\/g, "/")) ||
+    containsGitSegment(realTarget.replace(/\\/g, "/"))
+  ) {
     throw new WorkspaceFilesError(
       403,
       "GIT_PATH_FORBIDDEN",

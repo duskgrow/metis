@@ -133,6 +133,194 @@ test('user-locked livingSpec rejects non-human and MCP overwrites with ERR_CONFL
   assert.equal(agentUpdated.livingSpec, 'Agent updated after human unlock')
 })
 
+test('P1-1 & P2-4: MCP work_mutate(inherit) cannot overwrite human-locked empty livingSpec and non-humans cannot spoof specLockedByUser', async (t) => {
+  const cleanup = createLifoCleanup(t)
+  const clock = createTestClock('2026-12-21T09:30:00.000Z')
+  const kernel = createWorkKernel({
+    dataDir: ':memory:',
+    clock,
+    idGen: createSequentialIdGen(),
+  })
+  cleanup.add(() => kernel.close())
+
+  // 1. Source work with non-empty livingSpec + heritage decision artifact
+  const source = (
+    await kernel.createWork({
+      title: 'Legacy auth protocol',
+      livingSpec: 'Legacy spec that must NOT overwrite locked empty target',
+      acceptance: ['Verify legacy acceptance'],
+      projectKey: 'metis',
+      status: 'done',
+      skipDedup: true,
+    })
+  ).work
+  kernel.recordArtifact({
+    workId: source.id,
+    kind: 'decision',
+    title: 'Keep stateless tokens',
+    l1Summary: 'Prefer stateless tokens across hosts',
+    content: 'Full ADR rationale',
+  })
+
+  // Target work with EMPTY livingSpec locked by human
+  const target = (
+    await kernel.createWork({
+      title: 'Clean-slate auth redesign',
+      livingSpec: '',
+      projectKey: 'metis',
+      status: 'active',
+      skipDedup: true,
+    })
+  ).work
+  const lockedEmpty = kernel.updateWork(target.id, {
+    livingSpec: '',
+    lockSpec: true,
+    actor: 'human',
+  })
+  assert.equal(lockedEmpty.livingSpec, '')
+  assert.equal(lockedEmpty.traits.specLockedByUser, true)
+
+  // MCP worker calls work_mutate(inherit) -> heritage artifact inherits, but locked empty livingSpec stays ''!
+  const mcp = createWorkMcpServer(kernel, { role: 'worker', boundWorkId: source.id })
+  const inheritRes = (await mcp.callTool('work_mutate', {
+    op: 'inherit',
+    id: source.id,
+    data: { toWorkId: target.id },
+  })) as { inheritedArtifacts: readonly unknown[] }
+  assert.equal(inheritRes.inheritedArtifacts.length, 1)
+
+  const targetAfterMcpInherit = kernel.requireWork(target.id)
+  assert.equal(
+    targetAfterMcpInherit.livingSpec,
+    '',
+    'MCP work_mutate(inherit) must NOT overwrite a human-locked empty livingSpec',
+  )
+  assert.equal(targetAfterMcpInherit.traits.specLockedByUser, true)
+  assert.deepEqual(targetAfterMcpInherit.traits.inheritedFrom, [source.id])
+
+  // Direct human inheritHeritage IS still allowed to populate an empty locked spec
+  const targetForHuman = (
+    await kernel.createWork({
+      title: 'Human-inherited redesign',
+      livingSpec: '',
+      projectKey: 'metis',
+      status: 'active',
+      skipDedup: true,
+    })
+  ).work
+  kernel.updateWork(targetForHuman.id, { livingSpec: '', lockSpec: true, actor: 'human' })
+  kernel.inheritHeritage(source.id, targetForHuman.id, { actor: 'human' })
+  assert.equal(
+    kernel.requireWork(targetForHuman.id).livingSpec,
+    'Legacy spec that must NOT overwrite locked empty target',
+  )
+
+  // 2. P2-4: Non-human callers CANNOT spoof specLockedByUser = true or pass lockSpec
+  const unlockedWork = (
+    await kernel.createWork({
+      title: 'Unlocked agent draft work',
+      livingSpec: 'Agent draft v1',
+      projectKey: 'metis',
+      status: 'active',
+      skipDedup: true,
+    })
+  ).work
+
+  assert.throws(
+    () =>
+      kernel.updateWork(unlockedWork.id, {
+        traits: { specLockedByUser: true },
+        actor: 'mcp:worker',
+      }),
+    (err: unknown) => err instanceof WorkKernelError && err.code === 'ERR_CONFLICT',
+  )
+  assert.throws(
+    () =>
+      kernel.updateWork(unlockedWork.id, {
+        mergeTraits: { specLockedByUser: true },
+        actor: 'executor:dsh',
+      }),
+    (err: unknown) => err instanceof WorkKernelError && err.code === 'ERR_CONFLICT',
+  )
+  assert.throws(
+    () =>
+      kernel.updateWork(unlockedWork.id, {
+        lockSpec: true,
+        actor: 'mcp:worker',
+      }),
+    (err: unknown) => err instanceof WorkKernelError && err.code === 'ERR_CONFLICT',
+  )
+  assert.throws(
+    () =>
+      kernel.updateWork(unlockedWork.id, {
+        lockSpec: false,
+        actor: 'mcp:worker',
+      }),
+    (err: unknown) => err instanceof WorkKernelError && err.code === 'ERR_CONFLICT',
+  )
+
+  const stillUnlocked = kernel.requireWork(unlockedWork.id)
+  assert.notEqual(stillUnlocked.traits.specLockedByUser, true)
+})
+
+test('P1-5: SQL-level coordinator run exclusion keeps real active runs visible in listRuns and MCP work_query(status) even with 65 newer coordinator scopes', async (t) => {
+  const cleanup = createLifoCleanup(t)
+  const clock = createTestClock('2026-12-21T11:30:00.000Z')
+  const kernel = createWorkKernel({
+    dataDir: ':memory:',
+    clock,
+    idGen: createSequentialIdGen(),
+  })
+  cleanup.add(() => kernel.close())
+
+  const activeWork = (
+    await kernel.createWork({
+      title: 'Long-running worker task',
+      projectKey: 'metis',
+      status: 'active',
+      skipDedup: true,
+    })
+  ).work
+
+  // Create real active execute run FIRST (older started_at than the 65 coordinator scopes)
+  const realRun = kernel.startRun({
+    workId: activeWork.id,
+    kind: 'execute',
+    executorId: 'dsh',
+    status: 'running',
+    summary: 'Executing core task',
+  })
+
+  // Create 65 newer coordinator sessions (> old LIMIT 60 and > MCP LIMIT 20)
+  for (let i = 1; i <= 65; i += 1) {
+    clock.advanceMs(1_000)
+    kernel.setCoordinatorSession(`workspace:scope-${String(i).padStart(2, '0')}`, `sess_coord_${i}`)
+  }
+
+  assert.equal(kernel.listCoordinatorSessions().length, 65)
+
+  // Default listRuns excludes coordinator router runs inside SQL BEFORE LIMIT
+  const listedActive = kernel.listRuns({
+    statuses: ['queued', 'running', 'paused', 'parked'],
+    limit: 30,
+  })
+  assert.equal(listedActive.length, 1)
+  assert.equal(listedActive[0]?.id, realRun.id)
+  assert.equal(listedActive.some((r) => isCoordinatorRun(r)), false)
+
+  // MCP work_query(status) returns the real execute run and 0 coordinator runs
+  const mcp = createWorkMcpServer(kernel, { role: 'worker' })
+  const statusRes = (await mcp.callTool('work_query', { op: 'status' })) as {
+    readonly activeRuns: readonly { readonly id: string; readonly kind: string; readonly workId: string | null }[]
+  }
+  assert.equal(statusRes.activeRuns.length, 1)
+  assert.equal(statusRes.activeRuns[0]?.id, realRun.id)
+  assert.equal(
+    statusRes.activeRuns.some((r) => r.kind === 'router' && r.workId === null),
+    false,
+  )
+})
+
 test('session binding helpers bind, re-bind, unbind, and auto-clean on compost using subscriptions table', async (t) => {
   const cleanup = createLifoCleanup(t)
   const clock = createTestClock('2026-12-21T10:00:00.000Z')

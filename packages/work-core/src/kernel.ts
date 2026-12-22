@@ -36,6 +36,7 @@ import {
   type AppendEventInput,
   type CreateArtifactRecordInput,
   type CreateRunRecordInput,
+  type ListRunsFilter,
   type ListWorksFilter,
   type ScoredWorkHit,
   type SearchWorksOptions,
@@ -379,24 +380,30 @@ export class WorkKernel {
       const prev = this.repo.requireWork(id)
       const human = isHumanActor(actor)
       const specChanged = patch.livingSpec !== undefined && patch.livingSpec !== prev.livingSpec
+      const wasLocked = prev.traits.specLockedByUser === true
 
-      if (prev.traits.specLockedByUser === true && !human) {
-        if (specChanged) {
+      if (!human) {
+        if (wasLocked && specChanged) {
           throw new WorkKernelError(
             'ERR_CONFLICT',
             'Living spec is locked by human edits; agent cannot overwrite it',
             { workId: id, actor, specLockedByUser: true },
           )
         }
+        const attemptedLock =
+          patch.lockSpec === true ||
+          (!wasLocked && patch.traits !== undefined && patch.traits.specLockedByUser === true) ||
+          (patch.mergeTraits !== undefined && patch.mergeTraits.specLockedByUser === true)
         const attemptedUnlock =
           patch.lockSpec === false ||
-          (patch.traits !== undefined && patch.traits.specLockedByUser === false) ||
-          (patch.mergeTraits !== undefined && patch.mergeTraits.specLockedByUser === false)
-        if (attemptedUnlock) {
+          (wasLocked &&
+            ((patch.traits !== undefined && patch.traits.specLockedByUser === false) ||
+              (patch.mergeTraits !== undefined && patch.mergeTraits.specLockedByUser === false)))
+        if (attemptedLock || attemptedUnlock) {
           throw new WorkKernelError(
             'ERR_CONFLICT',
             'Living spec lock can only be modified by human actors',
-            { workId: id, actor, specLockedByUser: true },
+            { workId: id, actor, specLockedByUser: wasLocked },
           )
         }
       }
@@ -720,13 +727,7 @@ export class WorkKernel {
     return this.repo.getRun(runId)
   }
 
-  listRuns(filter?: {
-    readonly workId?: WorkId | null
-    readonly kind?: RunKind
-    readonly executorId?: string
-    readonly statuses?: readonly RunStatus[]
-    readonly limit?: number
-  }): Run[] {
+  listRuns(filter?: ListRunsFilter): Run[] {
     return this.repo.listRuns(filter)
   }
 
@@ -939,6 +940,7 @@ export class WorkKernel {
       executorId: normalizedScope,
       statuses: ['parked'],
       limit: 1,
+      includeCoordinatorRuns: true,
     })
     const active = runs[0]
     if (!active || active.summary.trim().length === 0) return null
@@ -967,6 +969,7 @@ export class WorkKernel {
         kind: 'router',
         executorId: normalizedScope,
         statuses: ['parked'],
+        includeCoordinatorRuns: true,
       })
       const current = existingParked[0]
       if (
@@ -1026,6 +1029,7 @@ export class WorkKernel {
       workId: null,
       kind: 'router',
       statuses: ['parked'],
+      includeCoordinatorRuns: true,
     })
     const seen = new Set<string>()
     const out: CoordinatorSessionRecord[] = []

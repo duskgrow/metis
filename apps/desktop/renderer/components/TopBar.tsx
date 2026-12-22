@@ -19,10 +19,12 @@ interface TopBarProps {
   snapshot: DesktopSnapshot;
   activeSession: SessionItem | null;
   primaryTab: PrimaryTab | "archive";
+  activeWorkTitle?: string | null;
   sidebarOpen: boolean;
   inspectorFull?: boolean;
   diffPanelOpen: boolean;
   terminalOpen: boolean;
+  codeWorkspaceEnabled?: boolean;
   onToggleSidebar: () => void;
   onToggleDiffPanel: () => void;
   onToggleTerminal: () => void;
@@ -34,10 +36,12 @@ export function TopBar({
   snapshot,
   activeSession,
   primaryTab,
+  activeWorkTitle = null,
   sidebarOpen,
   inspectorFull = false,
   diffPanelOpen,
   terminalOpen,
+  codeWorkspaceEnabled = true,
   onToggleSidebar,
   onToggleDiffPanel,
   onToggleTerminal,
@@ -140,7 +144,19 @@ export function TopBar({
         {showCompactBreadcrumb && (
           <nav className="breadcrumb" aria-label="当前位置">
             {primaryTab === "work" ? (
-              <span className="breadcrumb-current">Work</span>
+              activeWorkTitle ? (
+                <>
+                  <span className="breadcrumb-project">控制室</span>
+                  <span className="breadcrumb-sep" aria-hidden="true">
+                    /
+                  </span>
+                  <span className="breadcrumb-current" title={activeWorkTitle}>
+                    {activeWorkTitle}
+                  </span>
+                </>
+              ) : (
+                <span className="breadcrumb-current">控制室</span>
+              )
             ) : primaryTab === "archive" ? (
               <span className="breadcrumb-current">已归档</span>
             ) : activeSession ? (
@@ -378,20 +394,32 @@ export function TopBar({
             type="button"
             className={`icon-btn ${diffPanelOpen ? "active" : ""}`}
             onClick={onToggleDiffPanel}
-            aria-label="切换 Diff / 文件面板"
-            title={diffKey ? `Diff / 文件面板 (${diffKey})` : "Diff / 文件面板"}
+            aria-label={
+              codeWorkspaceEnabled ? "切换 Diff / 文件面板" : "切换产物面板"
+            }
+            title={
+              codeWorkspaceEnabled
+                ? diffKey
+                  ? `Diff / 文件面板 (${diffKey})`
+                  : "Diff / 文件面板"
+                : diffKey
+                  ? `产物面板 (${diffKey})`
+                  : "产物面板"
+            }
           >
             <Columns2 size={14} />
           </button>
-          <button
-            type="button"
-            className={`icon-btn ${terminalOpen ? "active" : ""}`}
-            onClick={onToggleTerminal}
-            aria-label="切换底部终端"
-            title={`终端 (${termKey})`}
-          >
-            <Terminal size={14} />
-          </button>
+          {codeWorkspaceEnabled && (
+            <button
+              type="button"
+              className={`icon-btn ${terminalOpen ? "active" : ""}`}
+              onClick={onToggleTerminal}
+              aria-label="切换底部终端"
+              title={`终端 (${termKey})`}
+            >
+              <Terminal size={14} />
+            </button>
+          )}
         </div>
       </div>
     </header>

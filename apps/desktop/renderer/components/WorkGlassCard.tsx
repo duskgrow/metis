@@ -335,7 +335,7 @@ export function WorkGlassCard({
     card.l2.rationale?.trim() ||
     work.livingSpec?.trim() ||
     work.summary?.trim() ||
-    "暂无 L2 活体规格说明。";
+    "暂无详细方案说明。";
 
   return (
     <article
@@ -371,7 +371,7 @@ export function WorkGlassCard({
                   </span>
                 )}
                 {isMetaWork && (
-                  <span className="work-micro-tag lens-evolution">自演化</span>
+                  <span className="work-micro-tag lens-evolution">流程改进</span>
                 )}
                 {(card.l1.risk === "high" || card.l1.risk === "critical" || !card.l1.reversible) && (
                   <span className="work-micro-tag tone-danger">
@@ -380,7 +380,7 @@ export function WorkGlassCard({
                   </span>
                 )}
                 {isStale && (
-                  <span className="work-micro-tag tone-degraded">锚点陈旧</span>
+                  <span className="work-micro-tag tone-degraded">依据待核对</span>
                 )}
                 <span className="work-micro-tag tone-muted mono">
                   {work.projectKey ? work.projectKey : "无工作区"}
@@ -390,7 +390,7 @@ export function WorkGlassCard({
 
             <div className="work-card-l1-sub">
               <span className="work-card-delta">
-                {card.l1.deltaLine || work.summary || "点击展开 L2 规格、决策依据与验证回执"}
+                {card.l1.deltaLine || work.summary || "点击展开方案说明、决策依据与验证记录"}
               </span>
               <span className="work-card-meta-right mono tnum">
                 {(isReview || isConflict) && (
@@ -454,7 +454,7 @@ export function WorkGlassCard({
             type="button"
             className="work-btn work-btn-sm work-btn-ghost"
             onClick={() => onOpenAsk(work)}
-            title="就地只读追问（不改写文件与账本）"
+            title="就地追问（仅查询，不改写文件与事项）"
             data-testid={`work-card-ask-${work.id}`}
           >
             <MessageSquareText size={12} />
@@ -464,16 +464,16 @@ export function WorkGlassCard({
             type="button"
             className="work-btn work-btn-sm work-btn-ghost"
             onClick={() => onOpenL3(work.id)}
-            title="穿透 L3 原始制品、事件日志与工作区 Diff"
+            title="查看详细文档、历史记录与工作区改动"
             data-testid={`work-card-l3-${work.id}`}
           >
             <Layers size={12} />
-            <span>穿透 L3</span>
+            <span>查看详情</span>
           </button>
         </div>
       </div>
 
-      {/* L2 Local 0ms Inline Expansion */}
+      {/* Inline Detail Expansion */}
       {expanded && (
         <div
           ref={l2Ref}
@@ -485,7 +485,7 @@ export function WorkGlassCard({
         >
           {/* Living Spec & Rationale */}
           <div className="work-l2-section">
-            <div className="work-l2-section-label">L2 活体规格与决策依据（划词可就地追问）</div>
+            <div className="work-l2-section-label">方案说明与决策依据（划词可就地追问）</div>
             <div className="work-l2-prose">
               <MarkdownBody content={l2Prose} compact onOpenFile={onOpenFile} />
             </div>
@@ -568,7 +568,7 @@ export function WorkGlassCard({
                         className="work-link-btn"
                         onClick={() => onOpenL3(work.id, proof.artifactId)}
                       >
-                        查看制品
+                        查看文档
                       </button>
                     )}
                   </div>
@@ -595,7 +595,7 @@ export function WorkGlassCard({
           {/* Attached Artifacts Quick Chips */}
           {card.l3.artifactRefs.length > 0 && (
             <div className="work-l2-section">
-              <div className="work-l2-section-label">关联 CAS 制品 ({card.l3.artifactRefs.length})</div>
+              <div className="work-l2-section-label">关联文档 ({card.l3.artifactRefs.length})</div>
               <div className="work-artifact-chips">
                 {card.l3.artifactRefs.map((ref) => (
                   <button
@@ -620,7 +620,7 @@ export function WorkGlassCard({
             <div className="work-fsrs-strip" data-testid={`work-fsrs-strip-${work.id}`}>
               <div className="work-fsrs-label">
                 <Sparkles size={12} />
-                <span>FSRS 记忆复习评分</span>
+                <span>间隔复习评分</span>
                 {fsrsMeta && <span className="mono tnum">({fsrsMeta})</span>}
               </div>
               <div className="work-fsrs-buttons">
@@ -664,7 +664,7 @@ export function WorkGlassCard({
                     })
                   }
                 >
-                  留旧（堆肥本项）
+                  留旧（放弃当前项）
                 </button>
                 <button
                   type="button"
@@ -798,7 +798,7 @@ export function WorkGlassCard({
                 data-testid={`work-inherit-trigger-${work.id}`}
               >
                 <Sprout size={11} />
-                <span>继承遗产到新项目</span>
+                <span>复用经验到新事项</span>
               </button>
             )}
 
@@ -810,7 +810,7 @@ export function WorkGlassCard({
                   disabled={busy}
                   onClick={() => onRequestFriction("supersede", work, card)}
                 >
-                  <span>替代</span>
+                  <span>替换</span>
                 </button>
                 <button
                   type="button"
@@ -819,7 +819,7 @@ export function WorkGlassCard({
                   onClick={() => onRequestFriction("compost", work, card)}
                 >
                   <Archive size={11} />
-                  <span>堆肥终止</span>
+                  <span>放弃并归档</span>
                 </button>
               </>
             )}
@@ -877,7 +877,7 @@ export function WorkGlassCard({
               <textarea
                 className="work-textarea"
                 rows={2}
-                placeholder="详细内容（支持 Markdown，将存入 CAS 供 L3 穿透与后续继承）"
+                placeholder="详细内容（支持 Markdown，保存后可随时查阅与复用）"
                 value={artifactContent}
                 onChange={(e) => setArtifactContent(e.target.value)}
               />
@@ -957,11 +957,11 @@ export function WorkGlassCard({
             <div className="work-inline-panel">
               <select
                 className="work-select-input"
-                aria-label="选择继承遗产的目标项目"
+                aria-label="选择复用历史经验的目标事项"
                 value={inheritTargetId}
                 onChange={(e) => setInheritTargetId(e.target.value)}
               >
-                <option value="__new__">基于本项遗产创建全新 Work…</option>
+                <option value="__new__">基于本项经验创建新事项…</option>
                 {activeInheritTargets.map((t) => (
                   <option key={t.id} value={t.id}>
                     注入到：{t.title} ({t.id})

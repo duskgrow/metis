@@ -252,7 +252,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         void extra.refreshWorkspaceGit(ctx.hostId, targetCwd, { mode: "head" });
       }
     },
-    async createSession(nodeId, workspaceId = "", initialDraftGit) {
+    async createSession(nodeId, workspaceId = "", initialDraftGit, opts) {
       const host = state.hosts.find((h) => h.id === nodeId) ?? state.hosts[0];
       if (!host) return null;
       const ref =
@@ -274,10 +274,15 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         baseGit?.mainRepoRoot ??
         (!baseGit?.isWorktree ? baseGit?.repoRoot : undefined);
       const draftGit = normalizeDraftGitConfig(initialDraftGit);
+      const pendingWorkId =
+        opts?.pendingWorkId && opts.pendingWorkId.trim().length > 0
+          ? opts.pendingWorkId
+          : undefined;
       const draft: SessionItem = {
         ...base,
         ...(mainRepoRoot ? { mainRepoRoot } : {}),
         isDraft: true,
+        ...(pendingWorkId ? { pendingWorkId } : {}),
         title: "新会话",
         updatedLabel: "草稿",
         draftGit,
@@ -308,6 +313,29 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       ensureCommandsForSession(draft);
       emit();
       return structuredClone(draft);
+    },
+    async createMaterializedSession(nodeId, workspaceId = "") {
+      const host = state.hosts.find((h) => h.id === nodeId) ?? state.hosts[0];
+      if (!host) return null;
+      const ref =
+        (workspaceId ?? "").trim() ||
+        host.workspaceEntries?.[0]?.id ||
+        host.projects[0] ||
+        "metis";
+      const realId = `ses_${++seqCounter}`;
+      const base = buildNewSession(realId, host, ref);
+      const materialized: SessionItem = {
+        ...base,
+        id: realId,
+        title: "规划助手",
+        updatedLabel: "刚刚",
+        updatedAtMs: Date.now(),
+      };
+      state.sessions.unshift(materialized);
+      state.messagesBySession[realId] = [];
+      ensureCommandsForSession(materialized);
+      emit();
+      return realId;
     },
     setDraftGitConfig(config) {
       if (!state.draftSession) return;
@@ -945,6 +973,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         const realId = nextId("s");
         const {
           isDraft: _dropDraft,
+          pendingWorkId: draftPendingWorkId,
           draftPrefill: _dropPrefill,
           draftGit,
           draftAdditionalDirectories,
@@ -1182,6 +1211,15 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
           cwd: materialized.cwd,
           ...(materialized.isWorktree ? { worktreePath: materialized.cwd } : {}),
         };
+        if (draftPendingWorkId && bridge.bindSessionToWork) {
+          void bridge
+            .bindSessionToWork(materialized.hostId, {
+              action: "bind",
+              sessionId: realId,
+              workId: draftPendingWorkId,
+            })
+            .then(() => bridge.loadWorkBridge?.(materialized.hostId));
+        }
         targetSessionId = realId;
       }
       const mode = opts?.mode ?? "send";
@@ -1320,29 +1358,41 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         note,
       );
     },
-    async respondApproval(itemId, decision, redirectNote) {
-      const ap = Object.values(state.pendingApprovalsBySession).find(
-        (item) => item.id === itemId,
-      );
-      if (!ap) return false;
-      delete state.pendingApprovalsBySession[ap.sessionId];
-      const target = state.sessions.find((s) => s.id === ap.sessionId);
-      if (target)
-        target.status = state.pendingQuestionsBySession[ap.sessionId]
+    async respondApproval(itemId, decision, redirectNote, target) {
+      const explicitSid = target?.sessionId?.trim() || undefined;
+      const ap = explicitSid
+        ? state.pendingApprovalsBySession[explicitSid]?.id === itemId
+          ? state.pendingApprovalsBySession[explicitSid]
+          : Object.values(state.pendingApprovalsBySession).find(
+              (item) => item.id === itemId && item.sessionId === explicitSid,
+            )
+        : Object.values(state.pendingApprovalsBySession).find(
+            (item) => item.id === itemId,
+          );
+      const targetSid = ap?.sessionId ?? explicitSid;
+      if (!targetSid) return false;
+      const targetSession = state.sessions.find((s) => s.id === targetSid);
+      if (!ap && !targetSession) return false;
+      if (ap) {
+        delete state.pendingApprovalsBySession[ap.sessionId];
+      }
+      if (targetSession) {
+        targetSession.status = state.pendingQuestionsBySession[targetSid]
           ? "question"
           : "idle";
+      }
       const note = redirectNote?.trim();
       appendReceiptMessage(
         state,
-        ap.sessionId,
+        targetSid,
         nextId("m-ap"),
         `审计回执：${APPROVAL_LABEL[decision]}${note ? `（补充指引：${note}）` : ""}。`,
         {
           kind: "approval",
           decision: APPROVAL_LABEL[decision],
-          detail: note || ap.command,
-          hostLabel: ap.hostName,
-          cwd: ap.cwd,
+          detail: note || ap?.command,
+          hostLabel: ap?.hostName ?? targetSession?.hostName ?? "local-mac",
+          cwd: ap?.cwd ?? targetSession?.cwd,
         },
       );
       emit();
@@ -1351,17 +1401,29 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
     async answerQuestion(id, answer) {
       return await bridge.respondQuestion(id, answer);
     },
-    async respondElicitation(itemId, reply) {
-      const q = Object.values(state.pendingQuestionsBySession).find(
-        (item) => item.id === itemId,
-      );
-      if (!q) return false;
-      delete state.pendingQuestionsBySession[q.sessionId];
-      const target = state.sessions.find((s) => s.id === q.sessionId);
-      if (target)
-        target.status = state.pendingApprovalsBySession[q.sessionId]
+    async respondElicitation(itemId, reply, target) {
+      const explicitSid = target?.sessionId?.trim() || undefined;
+      const q = explicitSid
+        ? state.pendingQuestionsBySession[explicitSid]?.id === itemId
+          ? state.pendingQuestionsBySession[explicitSid]
+          : Object.values(state.pendingQuestionsBySession).find(
+              (item) => item.id === itemId && item.sessionId === explicitSid,
+            )
+        : Object.values(state.pendingQuestionsBySession).find(
+            (item) => item.id === itemId,
+          );
+      const targetSid = q?.sessionId ?? explicitSid;
+      if (!targetSid) return false;
+      const targetSession = state.sessions.find((s) => s.id === targetSid);
+      if (!q && !targetSession) return false;
+      if (q) {
+        delete state.pendingQuestionsBySession[q.sessionId];
+      }
+      if (targetSession) {
+        targetSession.status = state.pendingApprovalsBySession[targetSid]
           ? "approval"
           : "idle";
+      }
       const label =
         reply.action === "accept"
           ? "已提交"
@@ -1370,42 +1432,54 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
             : "已取消";
       appendReceiptMessage(
         state,
-        q.sessionId,
+        targetSid,
         nextId("m-q"),
-        `审计回执：${label}交互请求「${q.title ?? q.prompt}」。`,
+        `审计回执：${label}交互请求${q ? `「${q.title ?? q.prompt}」` : ""}。`,
         {
           kind: "question",
           decision: reply.action,
-          detail: q.prompt,
-          hostLabel: target?.hostName ?? "local-mac",
-          cwd: target?.cwd,
+          detail: q?.prompt,
+          hostLabel: targetSession?.hostName ?? "local-mac",
+          cwd: targetSession?.cwd,
         },
       );
       emit();
       return true;
     },
-    async respondQuestion(itemId, answer) {
-      const q = Object.values(state.pendingQuestionsBySession).find(
-        (item) => item.id === itemId,
-      );
-      if (!q) return false;
-      delete state.pendingQuestionsBySession[q.sessionId];
-      const target = state.sessions.find((s) => s.id === q.sessionId);
-      if (target)
-        target.status = state.pendingApprovalsBySession[q.sessionId]
+    async respondQuestion(itemId, answer, target) {
+      const explicitSid = target?.sessionId?.trim() || undefined;
+      const q = explicitSid
+        ? state.pendingQuestionsBySession[explicitSid]?.id === itemId
+          ? state.pendingQuestionsBySession[explicitSid]
+          : Object.values(state.pendingQuestionsBySession).find(
+              (item) => item.id === itemId && item.sessionId === explicitSid,
+            )
+        : Object.values(state.pendingQuestionsBySession).find(
+            (item) => item.id === itemId,
+          );
+      const targetSid = q?.sessionId ?? explicitSid;
+      if (!targetSid) return false;
+      const targetSession = state.sessions.find((s) => s.id === targetSid);
+      if (!q && !targetSession) return false;
+      if (q) {
+        delete state.pendingQuestionsBySession[q.sessionId];
+      }
+      if (targetSession) {
+        targetSession.status = state.pendingApprovalsBySession[targetSid]
           ? "approval"
           : "idle";
+      }
       appendReceiptMessage(
         state,
-        q.sessionId,
+        targetSid,
         nextId("m-q"),
         `审计回执：已确认问题答复「${answer}」，将继续按该策略推进。`,
         {
           kind: "question",
           decision: answer,
-          detail: q.prompt,
-          hostLabel: target?.hostName ?? "local-mac",
-          cwd: target?.cwd,
+          detail: q?.prompt,
+          hostLabel: targetSession?.hostName ?? "local-mac",
+          cwd: targetSession?.cwd,
         },
       );
       emit();

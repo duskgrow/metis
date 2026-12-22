@@ -546,7 +546,7 @@ export function createElectronWorkActions(
         return {
           ok: false,
           code: "WORK_UNSUPPORTED",
-          error: "当前节点不支持双环自演化分析",
+          error: "当前节点不支持流程复盘分析",
         };
       }
       const res = await safeInvoke(() =>
@@ -555,7 +555,7 @@ export function createElectronWorkActions(
       if (!res?.ok || !res.data) {
         return {
           ok: false,
-          ...formatWorkFailure(res, "执行双环自演化分析失败"),
+          ...formatWorkFailure(res, "执行流程复盘分析失败"),
         };
       }
       return { ok: true, result: res.data };

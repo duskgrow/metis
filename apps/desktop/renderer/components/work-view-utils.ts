@@ -30,13 +30,13 @@ export interface WorkLensTabDef {
 
 export const WORK_LENS_TABS: readonly WorkLensTabDef[] = [
   { id: "all", label: "全部" },
-  { id: "attention", label: "待审/冲突" },
-  { id: "ready", label: "就绪前沿" },
+  { id: "attention", label: "待确认/分歧" },
+  { id: "ready", label: "待开始" },
   { id: "once", label: "工程/项目" },
   { id: "decaying", label: "学习" },
-  { id: "recurring", label: "生活/节律" },
-  { id: "evolution", label: "自演化" },
-  { id: "composted", label: "堆肥/归档" },
+  { id: "recurring", label: "周期习惯" },
+  { id: "evolution", label: "流程改进" },
+  { id: "composted", label: "已归档" },
 ];
 
 export function resolveActiveLensKind(
@@ -110,18 +110,18 @@ export function formatEvolutionResultBanner(
   createdCount: number,
   skippedCount: number,
 ): string {
-  return `自演化完成：新增 ${createdCount} 条改进项 / 跳过 ${skippedCount} 条已有项`;
+  return `流程复盘完成：新增 ${createdCount} 条改进项 / 跳过 ${skippedCount} 条已有项`;
 }
 
 export const WORK_STATUS_LABEL: Readonly<Record<WorkStatus, string>> = {
-  shaping: "塑形中",
-  ready: "就绪",
+  shaping: "想法",
+  ready: "待开始",
   active: "进行中",
-  blocked: "阻塞/冲突",
-  review: "待审阅",
+  blocked: "阻塞/分歧",
+  review: "待确认",
   done: "已完成",
-  superseded: "已替代",
-  composted: "已堆肥",
+  superseded: "已替换",
+  composted: "已放弃",
 };
 
 export const WORK_CADENCE_LABEL: Readonly<Record<WorkCadence, string>> = {
@@ -375,20 +375,20 @@ export function buildFrictionChecklist(
   }
   if (action === "compost") {
     return [
-      "已确认该工作不再推进，将其归入堆肥并保留核心教训供后续继承",
-      "已知晓关联中的运行将被终止（不可自动撤销）",
+      "已确认该事项不再推进，归档后仍保留关键经验可供后续参考",
+      "已知晓关联中的后台任务将被停止（无法自动恢复）",
     ];
   }
   if (action === "supersede") {
     return [
-      "已确认选定的替代 Work 覆盖本项的核心目标或已明确变更边界",
-      "已知晓本项将标记为已替代，下游引用会收到陈旧提醒",
+      "已确认选定的新事项覆盖本项的核心目标或已明确变更边界",
+      "已知晓本项将标记为已替换，关联下游会收到更新提醒",
     ];
   }
   if (action === "resolve_conflict") {
     return [
-      "已对比冲突双方的 L2 决策依据与权衡影响",
-      "确认按所选决议解除冻结并同步更新账本状态",
+      "已对比分歧双方的决策依据与影响范围",
+      "确认按所选方式解除暂停并同步更新事项状态",
     ];
   }
   return ["已复核该高危/不可逆操作的影响范围与验证依据"];

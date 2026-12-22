@@ -1542,6 +1542,30 @@ html[data-kb-nav="true"] .files-node-btn.active:focus-visible {
   opacity: 0.5;
   cursor: default;
 }
+.files-edit-dirty-guard-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: color-mix(in oklch, var(--metis-status-degraded) 10%, var(--metis-bg-surface));
+  border-bottom: 1px solid
+    color-mix(in oklch, var(--metis-status-degraded) 32%, var(--metis-border-hairline));
+  font-size: 11.5px;
+  color: var(--metis-text-primary);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.files-edit-dirty-guard-text {
+  color: var(--metis-status-degraded);
+  font-weight: 500;
+}
+.files-edit-dirty-guard-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
 .files-edit-conflict-banner {
   display: flex;
   align-items: center;

@@ -59,6 +59,7 @@ import {
 import type {
   ArchiveSessionResult,
   BranchDriftInfo,
+  CreateSessionOptions,
   CreateWorkspaceWorktreeResult,
   DesktopSnapshot,
   DraftGitConfig,
@@ -556,6 +557,7 @@ export interface ElectronActionDeps {
     nodeId: string,
     workspaceId?: string,
     initialDraftGit?: DraftGitConfig,
+    opts?: CreateSessionOptions,
   ) => Promise<SessionItem | null>;
   readonly onRefreshCommands?: (session: SessionItem) => void;
   readonly onActiveSessionTransition?: (
@@ -691,6 +693,7 @@ export function createElectronExtraActions(
       const {
         isWorktree: _dropIsWorktree,
         repoRoot: _dropRepoRoot,
+        pendingWorkId: _dropPendingWorkId,
         ...draftRest
       } = prevDraft;
       const nextIsWorktree = cachedGit?.isWorktree ?? nextEntry?.isWorktree;

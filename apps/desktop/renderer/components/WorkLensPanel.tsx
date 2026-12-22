@@ -76,13 +76,13 @@ function LearningLensStrip({
   return (
     <section
       className="work-lens-strip lens-learning"
-      aria-label="学习 FSRS 透镜"
+      aria-label="间隔复习视图"
       data-testid="work-lens-panel-learning"
     >
       <div className="work-lens-header">
         <div className="work-lens-title-group">
           <Sparkles size={13} className="work-lens-icon tone-accent" />
-          <span className="work-lens-title">学习记忆透镜 · FSRS</span>
+          <span className="work-lens-title">间隔复习</span>
           <span className="work-lens-metrics tnum">
             <span
               className={`work-lens-metric ${
@@ -151,7 +151,7 @@ function LearningLensStrip({
       <div className="work-lens-subrow" data-testid="work-learning-frontier">
         <span className="work-lens-sub-label">
           <Compass size={11} />
-          <span>前置已就绪前沿 ({view.prerequisiteFrontier.length})</span>
+          <span>当前可学主题 ({view.prerequisiteFrontier.length})</span>
         </span>
         {view.prerequisiteFrontier.length === 0 ? (
           <span className="work-muted-hint">
@@ -198,13 +198,13 @@ function LifeLensStrip({
   return (
     <section
       className="work-lens-strip lens-life"
-      aria-label="宽容生活节律透镜"
+      aria-label="周期习惯视图"
       data-testid="work-lens-panel-life"
     >
       <div className="work-lens-header">
         <div className="work-lens-title-group">
           <Heart size={13} className="work-lens-icon tone-online" />
-          <span className="work-lens-title">宽容生活节律</span>
+          <span className="work-lens-title">周期习惯</span>
           <span className="work-lens-metrics tnum">
             <span
               className={`work-lens-metric ${
@@ -314,16 +314,16 @@ function EvolutionLensStrip({
   return (
     <section
       className="work-lens-strip lens-evolution"
-      aria-label="双环自演化透镜"
+      aria-label="流程复盘视图"
       data-testid="work-lens-panel-evolution"
     >
       <div className="work-lens-header">
         <div className="work-lens-title-group">
           <Sprout size={13} className="work-lens-icon tone-degraded" />
-          <span className="work-lens-title">双环自演化透镜</span>
+          <span className="work-lens-title">流程复盘</span>
           <span className="work-lens-metrics tnum">
             <span className="work-lens-metric">
-              聚簇 <strong>{view.stats.clusterCount}</strong>
+              重复问题 <strong>{view.stats.clusterCount}</strong>
             </span>
             <span className="work-lens-sep">·</span>
             <span
@@ -335,7 +335,7 @@ function EvolutionLensStrip({
             </span>
             <span className="work-lens-sep">·</span>
             <span className="work-lens-metric">
-              在研改进项 <strong>{view.stats.openMetaWorkCount}</strong>
+              进行中改进项 <strong>{view.stats.openMetaWorkCount}</strong>
             </span>
             <span className="work-lens-sep">·</span>
             <span className="work-muted-hint">
@@ -352,11 +352,11 @@ function EvolutionLensStrip({
               disabled={evolving || loading || view.clusters.length === 0}
               onClick={onProposeEvolution}
               data-testid="work-evolve-propose-btn"
-              title="幂等扫描摩擦聚簇，为尚未追踪的模式生成 MetaWork 改进项"
+              title="汇总重复出现的问题，为尚未跟进的模式生成改进事项"
             >
               <Sprout size={12} />
               <span>
-                {evolving ? "生成中…" : "生成改进项 (MetaWork)"}
+                {evolving ? "生成中…" : "生成改进项"}
               </span>
             </button>
           )}
@@ -365,8 +365,8 @@ function EvolutionLensStrip({
             className="work-icon-btn"
             disabled={loading || evolving}
             onClick={onRefresh}
-            aria-label="刷新自演化透镜"
-            title="刷新自演化透镜"
+            aria-label="刷新流程复盘"
+            title="刷新流程复盘"
           >
             <RefreshCw size={12} className={loading ? "spin" : ""} />
           </button>
@@ -376,7 +376,7 @@ function EvolutionLensStrip({
       {/* Detected FrictionEvent Clusters */}
       {view.clusters.length === 0 ? (
         <div className="work-muted-hint" data-testid="work-evolution-empty">
-          近 {view.windowDays} 天内未检测到重复摩擦聚簇，系统运行平稳。
+          近 {view.windowDays} 天内未检测到重复问题，系统运行平稳。
         </div>
       ) : (
         <div className="work-lens-clusters" data-testid="work-evolution-clusters">
