@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/brand/social-banner.jpg" alt="Metis — Multi-Host Agent Workbench" width="100%" />
+</p>
+
 # Metis
 
 **属于你自己的跨平台、多主机智能体工作台。**

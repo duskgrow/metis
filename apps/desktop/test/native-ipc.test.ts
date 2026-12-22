@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,6 +15,7 @@ import {
   buildDesktopNodeList,
   launchNativeDesktopWindow,
   registerNativeIpc,
+  resolveDesktopAppIconPath,
   resolveDesktopUiMode,
   resolveWindowBackgroundColor,
   resolveWindowChromeColors,
@@ -1117,5 +1118,70 @@ test("registerNativeIpc view:openExternal strictly enforces sanitizeExternalElic
     handle.dispose();
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveDesktopAppIconPath selects platform icon when present and launchNativeDesktopWindow passes it to BrowserWindow", async () => {
+  const root = mkdtempSync(join(tmpdir(), "metis-desktop-icon-"));
+  try {
+    const distDir = join(root, "dist");
+    const buildDir = join(root, "build");
+    mkdirSync(distDir, { recursive: true });
+    writeFileSync(join(distDir, "preload-native.cjs"), "");
+
+    // Missing build dir returns undefined cleanly
+    assert.equal(resolveDesktopAppIconPath(distDir, "linux"), undefined);
+    assert.equal(resolveDesktopAppIconPath(distDir, "win32"), undefined);
+
+    mkdirSync(buildDir, { recursive: true });
+    const pngPath = join(buildDir, "icon.png");
+    const icoPath = join(buildDir, "icon.ico");
+    writeFileSync(pngPath, "png-bytes");
+
+    // Falls back to icon.png on win32 when icon.ico is absent
+    assert.equal(resolveDesktopAppIconPath(distDir, "linux"), pngPath);
+    assert.equal(resolveDesktopAppIconPath(distDir, "darwin"), pngPath);
+    assert.equal(resolveDesktopAppIconPath(distDir, "win32"), pngPath);
+
+    // Prefers icon.ico on win32 when present
+    writeFileSync(icoPath, "ico-bytes");
+    assert.equal(resolveDesktopAppIconPath(distDir, "win32"), icoPath);
+    assert.equal(resolveDesktopAppIconPath(distDir, "linux"), pngPath);
+
+    const capturedOptions: Record<string, unknown>[] = [];
+    class IconCapturingWindow implements NativeBrowserWindowLike {
+      readonly webContents = {
+        loadURL: async () => {},
+        send: () => {},
+        setWindowOpenHandler: () => {},
+      };
+      constructor(options: Record<string, unknown>) {
+        capturedOptions.push(options);
+      }
+      loadURL = async () => {};
+      loadFile = async () => {};
+      on = () => {};
+    }
+
+    const configStore = new DesktopConfigStore(join(root, "desktop-config.json"));
+    const fakeIpc = createFakeIpcMain();
+    const session = await launchNativeDesktopWindow({
+      BrowserWindow: IconCapturingWindow,
+      ipcMain: fakeIpc.ipcMain,
+      shell: { openExternal: async () => {} },
+      currentDir: distDir,
+      configStore,
+      getSnapshot: () => makeSnapshot(configStore),
+      refreshNodes: async () => {},
+      onConfigUpdated: async (p) => configStore.updateConfig(p as never),
+      nodeRpc: { call: async () => ({ ok: true, data: {} as never }) },
+      env: { METIS_RENDERER_DEV_URL: "http://127.0.0.1:5173" },
+      platform: "win32",
+    });
+
+    assert.equal(capturedOptions[0]?.icon, icoPath);
+    session.dispose();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

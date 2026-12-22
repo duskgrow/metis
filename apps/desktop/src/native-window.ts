@@ -146,6 +146,7 @@ export interface LaunchNativeWindowDeps {
   readonly platform?: NodeJS.Platform;
   readonly setApplicationMenu?: (menu: null) => void;
   readonly nativeTheme?: NativeThemeLike;
+  readonly appIconPath?: string;
   readonly onClosed?: () => void;
 }
 
@@ -182,6 +183,21 @@ export function resolveWindowBackgroundColor(
   shouldUseDarkColors: boolean,
 ): string {
   return resolveWindowChromeColors(theme, shouldUseDarkColors).backgroundColor;
+}
+
+export function resolveDesktopAppIconPath(
+  currentDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  const buildDir = join(currentDir, "..", "build");
+  const candidates =
+    platform === "win32"
+      ? [join(buildDir, "icon.ico"), join(buildDir, "icon.png")]
+      : [join(buildDir, "icon.png")];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
 }
 
 export function resolveZoomShortcutDelta(
@@ -466,6 +482,8 @@ export async function launchNativeDesktopWindow(
           : {
               autoHideMenuBar: true,
             };
+    const appIconPath =
+      deps.appIconPath ?? resolveDesktopAppIconPath(deps.currentDir, platform);
     mainWindow = new deps.BrowserWindow({
       width: 1440,
       height: 920,
@@ -474,6 +492,7 @@ export async function launchNativeDesktopWindow(
       show: true,
       title: "Metis",
       backgroundColor: initialChrome.backgroundColor,
+      ...(appIconPath ? { icon: appIconPath } : {}),
       ...platformWindowOptions,
       webPreferences: {
         preload: preloadPath,

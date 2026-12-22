@@ -22,6 +22,7 @@ import {
 } from './native-ipc.js'
 import {
   launchNativeDesktopWindow,
+  resolveDesktopAppIconPath,
   type NativeBrowserWindowLike,
   type NativeDialogLike,
   type NativeThemeLike,
@@ -40,6 +41,9 @@ interface ElectronAppLike {
   setName(name: string): void
   setPath(name: string, path: string): void
   requestSingleInstanceLock?(): boolean
+  readonly dock?: {
+    setIcon?(icon: string): void
+  }
 }
 
 export interface ElectronPowerMonitorLike {
@@ -230,6 +234,16 @@ export async function runDesktopApp(): Promise<void> {
   console.log('[metis-desktop] ui mode:', uiMode)
 
   await app.whenReady()
+  if (process.platform === 'darwin' && typeof app.dock?.setIcon === 'function') {
+    const dockIconPath = resolveDesktopAppIconPath(currentDir, 'darwin')
+    if (dockIconPath) {
+      try {
+        app.dock.setIcon(dockIconPath)
+      } catch {
+        // Ignore headless/dev dock icon errors.
+      }
+    }
+  }
   console.log('[metis-desktop] app.whenReady() settled, starting hosts & launching native BrowserWindow...')
 
   // Kick off local server boot, initial Hub poll, and SSH bookmark connects
