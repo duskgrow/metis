@@ -1001,10 +1001,14 @@ describe('packages/acp-runtime agy subagent bridge', () => {
         parentDriverSessionId: parentId,
       })
 
-      assert.equal(events.length, 2)
+      assert.equal(events.length, 3)
       assert.equal(events[0]?.kind === 'session_message' && events[0].role, 'delegated_task')
       assert.equal(events[1]?.kind === 'session_message' && events[1].role, 'child_reply')
       assert.equal(events[1]?.kind === 'session_message' && events[1].text, 'Working tree is clean.')
+      assert.equal(
+        events[2]?.kind === 'state_update' && events[2].state === 'idle' && events[2].stopReason === 'end_turn',
+        true,
+      )
     } finally {
       await safeRemoveTree(brainDir)
     }

@@ -1,5 +1,8 @@
 import {
+  classifyMetisToolKind,
+  extractToolBrief,
   parseMetisToolViewPayload,
+  stripToolNamespace,
   type MetisToolKind,
   type MetisToolViewPayload,
 } from "@metis/protocol/runtime";
@@ -342,28 +345,6 @@ export function extractPartialJsonStrings(
   return { ...out };
 }
 
-function stripNamespace(name: string): string {
-  const trimmed = name.trim();
-  const lower = trimmed.toLowerCase();
-  if (
-    lower.startsWith("mcp__") ||
-    lower.startsWith("mcp_") ||
-    lower.startsWith("mcp:") ||
-    lower.startsWith("mcp/")
-  ) {
-    return trimmed;
-  }
-  const colonIdx = trimmed.lastIndexOf(":");
-  if (colonIdx >= 0 && colonIdx < trimmed.length - 1) {
-    return trimmed.slice(colonIdx + 1);
-  }
-  const slashIdx = trimmed.lastIndexOf("/");
-  if (slashIdx >= 0 && slashIdx < trimmed.length - 1) {
-    return trimmed.slice(slashIdx + 1);
-  }
-  return trimmed;
-}
-
 function firstNonEmpty(
   fields: Readonly<Record<string, string>>,
   keys: readonly string[],
@@ -533,72 +514,6 @@ function deriveSkillNameFromPath(path: string | undefined): string | undefined {
   return undefined;
 }
 
-function inferKindFromName(lowerName: string): MetisToolKind {
-  if (
-    lowerName === "write" ||
-    lowerName === "write_file" ||
-    lowerName === "write_to_file" ||
-    lowerName === "edit" ||
-    lowerName === "edit_file" ||
-    lowerName === "apply_patch" ||
-    lowerName === "patch" ||
-    lowerName === "str_replace_editor" ||
-    lowerName === "str_replace" ||
-    lowerName === "replace_file_content" ||
-    lowerName === "create_file"
-  ) {
-    return "edit";
-  }
-  if (
-    lowerName === "bash" ||
-    lowerName === "sh" ||
-    lowerName === "shell" ||
-    lowerName === "run_command" ||
-    lowerName === "execute" ||
-    lowerName === "execute_command" ||
-    lowerName === "exec_command"
-  ) {
-    return "execute";
-  }
-  if (
-    lowerName === "read" ||
-    lowerName === "read_file" ||
-    lowerName === "view_file"
-  ) {
-    return "read";
-  }
-  if (
-    lowerName === "search" ||
-    lowerName === "grep" ||
-    lowerName === "grep_search" ||
-    lowerName === "glob" ||
-    lowerName === "find_by_name" ||
-    lowerName === "fs_search"
-  ) {
-    return "search";
-  }
-  if (
-    lowerName === "web_search" ||
-    lowerName === "search_web" ||
-    lowerName === "web_fetch" ||
-    lowerName === "fetch" ||
-    lowerName === "read_url_content"
-  ) {
-    return "fetch";
-  }
-  if (
-    lowerName === "skill" ||
-    lowerName === "load_skill" ||
-    lowerName === "use_skill" ||
-    lowerName === "read_skill" ||
-    lowerName === "invoke_skill" ||
-    lowerName === "activate_skill"
-  ) {
-    return "skill";
-  }
-  return "other";
-}
-
 /**
  * Synthesize a progressive `MetisToolViewPayload` directly from an incomplete
  * streaming JSON argument buffer (or truncated old-server preview).
@@ -612,10 +527,12 @@ export function buildStreamingToolViewPayload(
     return undefined;
   }
 
-  const strippedName = stripNamespace(name);
+  const strippedName = stripToolNamespace(name);
   const lowerName = strippedName.toLowerCase();
   const effectiveKind: MetisToolKind =
-    toolKind && toolKind !== "other" ? toolKind : inferKindFromName(lowerName);
+    toolKind && toolKind !== "other"
+      ? toolKind
+      : classifyMetisToolKind({ name });
 
   const fields = extractPartialJsonStrings(partialJson);
   const path = firstNonEmpty(fields, [
@@ -741,6 +658,11 @@ export function buildStreamingToolViewPayload(
         "code",
       ]);
       if (!command) return undefined;
+      const brief = extractToolBrief({
+        structuredInput: fields,
+        command,
+        name,
+      });
       const cwd = firstNonEmpty(fields, [
         "cwd",
         "Cwd",
@@ -752,6 +674,7 @@ export function buildStreamingToolViewPayload(
       return parseMetisToolViewPayload({
         kind: "execute",
         command,
+        ...(brief ? { brief } : {}),
         ...(cwd ? { cwd } : {}),
       });
     }

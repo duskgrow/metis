@@ -11,6 +11,7 @@ import {
   Loader2,
   RotateCcw,
 } from "lucide-react";
+import { formatCompactTokenCount } from "@metis/client-core/presentation";
 import { sanitizeExternalElicitationUrl } from "@metis/protocol/runtime";
 import type {
   ActiveCompactionState,
@@ -27,23 +28,7 @@ const AUTH_CODE_RE = /^AUTH_REQUIRED$|unauthenticated|unauthorized|login.?requir
 const AUTH_TEXT_RE =
   /auth.?required|not.?authenticated|unauthorized|login.?required|未登录|请先登录|待登录|登录已过期|登录失效/i;
 
-function trimTrailingZero(formatted: string): string {
-  return formatted.endsWith(".0") ? formatted.slice(0, -2) : formatted;
-}
-
-export function formatCompactTokenCount(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return "0";
-  if (n >= 1_000_000) {
-    return `${trimTrailingZero((n / 1_000_000).toFixed(1))}M`;
-  }
-  if (n >= 1_000) {
-    if (n >= 100_000) {
-      return `${Math.round(n / 1_000)}k`;
-    }
-    return `${trimTrailingZero((n / 1_000).toFixed(1))}k`;
-  }
-  return String(Math.round(n));
-}
+export { formatCompactTokenCount };
 
 export function formatCompactionHeadline(record: CompactionRecord): string {
   const before = record.beforeTokens;

@@ -1,5 +1,8 @@
 import {
+  extractConfigModelAndEffort,
+  normalizeSubagentMode as normalizeProtocolSubagentMode,
   parseHostSessionConfigOptionType,
+  parseHostSessionState,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
   parseMetisQuestionMode,
@@ -9,6 +12,7 @@ import {
   type HostRuntimeCapabilities,
   type HostSessionConfigChoice,
   type HostSessionConfigOption,
+  type HostSessionState,
   type MetisPlanEntry,
   type MetisPlanSnapshot,
 } from "@metis/protocol/runtime";
@@ -85,24 +89,24 @@ const DEFAULT_ERROR_BACKOFF_SCHEDULE_MS: readonly number[] = [
 function normalizeAcpSubagentMode(
   raw: unknown,
 ): "one-shot" | "continuable" | "unknown" | undefined {
-  if (raw === "one-shot" || raw === "continuable" || raw === "unknown") {
-    return raw;
-  }
-  return undefined;
+  const mode = normalizeProtocolSubagentMode(raw);
+  return mode && mode !== "external" ? mode : undefined;
 }
 
-function mapAcpStateToSessionStatus(
+function mapAcpStateToHostState(
   rawState?: string,
   hasPendingPerms?: boolean,
   archived?: boolean,
   hasPendingElicitations?: boolean,
-): SessionItem["status"] {
+): HostSessionState {
   if (archived) return "archived";
   if (hasPendingPerms) return "approval";
   if (hasPendingElicitations) return "question";
   const lower = rawState?.trim().toLowerCase();
+  if (lower === "error" || lower === "failed") return "error";
+  const parsed = parseHostSessionState(rawState);
+  if (parsed) return parsed;
   if (
-    lower === "running" ||
     lower === "active" ||
     lower === "in_progress" ||
     lower === "busy" ||
@@ -114,47 +118,29 @@ function mapAcpStateToSessionStatus(
     lower === "requires_action" ||
     lower === "waiting_permission" ||
     lower === "waiting_for_permission" ||
-    lower === "approval" ||
     lower === "paused"
   ) {
     return "approval";
   }
-  if (lower === "waiting_elicitation" || lower === "question") {
+  if (lower === "waiting_elicitation") {
     return "question";
   }
   return "idle";
 }
 
-function extractAcpConfigModelAndEffort(configOptions: unknown): {
-  readonly model?: string;
-  readonly effort?: string;
-} {
-  if (!Array.isArray(configOptions)) return {};
-  let model: string | undefined;
-  let effort: string | undefined;
-  for (const item of configOptions) {
-    if (!isRec(item)) continue;
-    const val = str(item.currentValue);
-    if (!val) continue;
-    const idLower = str(item.id)?.toLowerCase();
-    const catLower = str(item.category)?.toLowerCase();
-    if (!model && (idLower === "model" || catLower === "model")) {
-      model = val;
-    } else if (
-      !effort &&
-      (idLower === "thought_level" ||
-        idLower === "thoughtlevel" ||
-        idLower === "reasoning_effort" ||
-        catLower === "thought_level" ||
-        catLower === "reasoning")
-    ) {
-      effort = val;
-    }
-  }
-  return {
-    ...(model ? { model } : {}),
-    ...(effort ? { effort } : {}),
-  };
+function mapAcpStateToSessionStatus(
+  rawState?: string,
+  hasPendingPerms?: boolean,
+  archived?: boolean,
+  hasPendingElicitations?: boolean,
+): SessionItem["status"] {
+  const hostState = mapAcpStateToHostState(
+    rawState,
+    hasPendingPerms,
+    archived,
+    hasPendingElicitations,
+  );
+  return hostState === "error" ? "idle" : hostState;
 }
 
 function applyRawLegacyUsage(
@@ -659,12 +645,19 @@ export function normalizeAcpSessionSummary(
     : Array.isArray(raw.pendingQuestions)
       ? raw.pendingQuestions
       : [];
+  const hostState = mapAcpStateToHostState(
+    rawState,
+    pendingPerms.length > 0,
+    archived,
+    pendingElicitations.length > 0,
+  );
   const status = mapAcpStateToSessionStatus(
     rawState,
     pendingPerms.length > 0,
     archived,
     pendingElicitations.length > 0,
   );
+  const lastTurnError = str(raw.errorMessage) ?? str(raw.lastError);
 
   const origin: SessionItem["origin"] =
     raw.origin === "subagent" ? "subagent" : undefined;
@@ -698,7 +691,10 @@ export function normalizeAcpSessionSummary(
   const capabilities = isRec(raw.capabilities)
     ? ({ ...(raw.capabilities as unknown as HostRuntimeCapabilities) })
     : undefined;
-  const configMeta = extractAcpConfigModelAndEffort(configOptions);
+  const configMeta = extractConfigModelAndEffort(
+    normalizedConfigOptions ??
+      (configOptions as readonly HostSessionConfigOption[]),
+  );
   const modeOpt = findAcpModeConfigOption(configOptions);
   const permissionPreset =
     normalizePermissionMode(raw.permissionMode) ??
@@ -746,6 +742,8 @@ export function normalizeAcpSessionSummary(
     ...(subagentTiming ? { subagentTiming } : {}),
     ...(subagentChildren ? { subagentChildren } : {}),
     status,
+    hostState,
+    ...(lastTurnError ? { lastTurnError } : {}),
     unread: false,
     pinned: false,
     archived,

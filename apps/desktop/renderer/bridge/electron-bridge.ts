@@ -168,6 +168,7 @@ export function createElectronBridge(
     string,
     Promise<{ dataUrl: string } | null>
   >();
+  const backgroundHydrationInFlight = new Map<string, Promise<void>>();
   const MAX_ATTACHMENT_CACHE_ENTRIES = 64;
   const followSnapshotGraceMs =
     opts?.followSnapshotGraceMs ?? DEFAULT_FOLLOW_SNAPSHOT_GRACE_MS;
@@ -1800,6 +1801,104 @@ export function createElectronBridge(
     },
     exportMarkdown(sessionId) {
       return formatSessionMarkdown(state, sessionId);
+    },
+    async ensureSessionMessagesLoaded(sessionId) {
+      if (!sessionId || sessionId.startsWith("draft:")) return;
+      if (hasRealSessionMessages(sessionId)) return;
+      const existingFlight = backgroundHydrationInFlight.get(sessionId);
+      if (existingFlight) {
+        await existingFlight;
+        return;
+      }
+
+      const task = (async (): Promise<void> => {
+        const target = state.sessions.find((s) => s.id === sessionId);
+        const nodeId = target?.hostId || nodeIdFor(sessionId);
+        if (!nodeId) return;
+        const host = state.hosts.find((h) => h.id === nodeId);
+        if (host && (host.status === "offline" || host.lifecycle === "hidden")) {
+          return;
+        }
+
+        const cached =
+          sessionHistoryCache.getSync(nodeId, sessionId) ??
+          (await sessionHistoryCache.get(nodeId, sessionId));
+        if (cached && hydrateSessionFromCache(sessionId, cached)) {
+          emit();
+          if (isCacheWatermarkFresh(cached, target)) {
+            return;
+          }
+        }
+
+        const isAcp =
+          isAcpSessionId(sessionId) ||
+          sessionId.startsWith("acp:") ||
+          isAcpProvider(target?.provider);
+        if (isAcp) {
+          if (cached) {
+            acpPoller.seedFromCache?.(sessionId, cached);
+          }
+          await acpPoller.pollOnce(nodeId, sessionId);
+          return;
+        }
+
+        if (!api.chat?.history) return;
+        const subagent: SubagentSessionRef | undefined =
+          target?.origin === "subagent" && target.parentSessionId
+            ? {
+                parentSessionId: target.parentSessionId,
+                mode: target.subagentMode ?? ("unknown" as const),
+              }
+            : undefined;
+        const histRes = await safeInvoke(() =>
+          api.chat?.history({
+            nodeId,
+            sessionId,
+            limit: 2000,
+            ...(subagent ? { subagent } : {}),
+          }),
+        );
+        if (!histRes?.ok || histRes.data === undefined) return;
+
+        const msgs = normalizeChatHistory(histRes.data);
+        const rawAsOfSeq =
+          typeof histRes.data === "object" &&
+          histRes.data !== null &&
+          !Array.isArray(histRes.data)
+            ? typeof (histRes.data as Record<string, unknown>).asOfSeq === "number"
+              ? ((histRes.data as Record<string, unknown>).asOfSeq as number)
+              : typeof (histRes.data as Record<string, unknown>).lastSeq ===
+                  "number"
+                ? ((histRes.data as Record<string, unknown>).lastSeq as number)
+                : undefined
+            : undefined;
+        const existing = state.messagesBySession[sessionId];
+        if (!existing || existing.length === 0) {
+          if (msgs.length > 0 || !existing) {
+            state.messagesBySession[sessionId] = msgs;
+            markMessagesDirty(sessionId);
+          }
+        } else if (msgs.length > 0) {
+          state.messagesBySession[sessionId] = mergeSnapshotMessages(
+            existing,
+            msgs,
+          );
+          markMessagesDirty(sessionId);
+        }
+        if (!state.historyStatusBySession) state.historyStatusBySession = {};
+        state.historyStatusBySession[sessionId] = "ready";
+        persistDshSessionToCache(nodeId, sessionId, rawAsOfSeq);
+        emit();
+      })();
+
+      backgroundHydrationInFlight.set(sessionId, task);
+      try {
+        await task;
+      } finally {
+        if (backgroundHydrationInFlight.get(sessionId) === task) {
+          backgroundHydrationInFlight.delete(sessionId);
+        }
+      }
     },
     async getSessionAttachment(hostId, sessionId, attachment) {
       const cacheKey = `${hostId}:${sessionId}:${attachment.attachmentId}`;

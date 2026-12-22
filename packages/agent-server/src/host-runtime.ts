@@ -5,6 +5,7 @@ import {
   MAX_METIS_PROMPT_CONTENT_PARTS,
   METIS_RUNTIME_ROUTES,
   formatMetisInlineContextPart,
+  mapDshPermissionPreset,
   parseHostPermissionDecision,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
@@ -745,6 +746,7 @@ export interface AcpSessionViewLike {
   readonly sessionId: string
   readonly driverId: string
   readonly driverName?: string
+  readonly driverSessionId?: string
   readonly cwd?: string
   readonly title?: string
   readonly state?: string
@@ -797,6 +799,7 @@ export interface AcpSessionViewLike {
 
 export interface AcpSessionEventsResultLike {
   readonly session: AcpSessionViewLike
+  readonly driverSessionId?: string
   readonly events: readonly AcpEventEnvelope[]
   readonly resetRequired?: boolean
   readonly hasPriorMessages?: boolean
@@ -1103,21 +1106,7 @@ const PLATFORM_COMMAND_LOOKUP: ReadonlyMap<string, PlatformCommandName> = (() =>
 export function mapDshPresetToHostPermissionMode(
   preset: string | undefined,
 ): HostPermissionMode | undefined {
-  switch (preset?.trim().toLowerCase()) {
-    case 'plan':
-    case 'read-only':
-      return 'plan'
-    case 'default':
-    case 'workspace-write':
-      return 'default'
-    case 'auto-edit':
-      return 'auto-edit'
-    case 'full-access':
-    case 'danger-full-access':
-      return 'full-access'
-    default:
-      return undefined
-  }
+  return mapDshPermissionPreset(preset)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -4651,9 +4640,11 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
         raw.hasPriorMessages !== undefined
           ? raw.hasPriorMessages
           : sinceSeq > 0 && !raw.resetRequired
+      const driverSessionId = optStr(raw.driverSessionId) ?? optStr(raw.session.driverSessionId)
       const normalized = normalizeAcpEventsToMetis(query.sessionId, raw.events, undefined, {
         driverId: raw.session.driverId,
         displayName: raw.engine?.displayName ?? raw.session.driverName,
+        ...(driverSessionId ? { driverSessionId } : {}),
         ...(raw.session.origin ? { origin: raw.session.origin } : {}),
         ...(raw.session.parentSessionId ? { parentSessionId: raw.session.parentSessionId } : {}),
         ...(hasPriorMessages ? { hasPriorMessages: true } : {}),

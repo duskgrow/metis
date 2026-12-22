@@ -88,6 +88,7 @@ import {
   isSessionCwdMissing,
 } from "./ArchiveView";
 import { AssistantBlocks, SystemContextRow } from "./AssistantBlocks";
+import { StreamScrollAnchorContext } from "./CollapsibleSpineBlock";
 import type { FoldSignal } from "./ToolTimeline";
 import {
   dispatchOpenArtifact,
@@ -164,9 +165,9 @@ import { SubagentInstrumentBar } from "./SubagentInstrumentBar";
 import { ThreadHeader } from "./ThreadHeader";
 import {
   formatElapsed,
-  nextElapsedTickDelayMs,
   resolveActiveAssistantIndex,
 } from "./turn-timer-utils";
+import { useLiveElapsedMs } from "./useLiveElapsedMs";
 import "../styles/stream.css";
 
 export { formatElapsed } from "./turn-timer-utils";
@@ -558,36 +559,15 @@ function ElapsedTimer({
   startedAt?: number;
   initialElapsedMs?: number;
 }) {
-  const originRef = useRef<number>(
-    typeof startedAt === "number" && Number.isFinite(startedAt)
-      ? startedAt
-      : Date.now() - (initialElapsedMs ?? 0),
-  );
-  if (typeof startedAt === "number" && Number.isFinite(startedAt)) {
-    originRef.current = startedAt;
-  }
-  const origin = originRef.current;
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    let timer: number | undefined;
-    const syncNow = Date.now();
-    setNow(syncNow);
-    const schedule = (cur: number) => {
-      const delay = nextElapsedTickDelayMs(cur, origin);
-      timer = window.setTimeout(() => {
-        const next = Date.now();
-        setNow(next);
-        schedule(next);
-      }, delay);
-    };
-    schedule(syncNow);
-    return () => {
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
-  }, [origin]);
+  const elapsedMs = useLiveElapsedMs({
+    active: true,
+    startedAtMs: startedAt,
+    settledMs: initialElapsedMs,
+    cadence: "second",
+  });
   return (
     <span className="tnum">
-      {formatElapsed(now - origin, { live: true })}
+      {formatElapsed(elapsedMs, { live: true })}
     </span>
   );
 }
@@ -1682,6 +1662,15 @@ export function ConversationPane({
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   }, []);
 
+  const streamScrollAnchorValue = useMemo(
+    () => ({
+      onDetachFromBottom: () => {
+        onDetachFromBottom(scrollFollowRef.current);
+      },
+    }),
+    [],
+  );
+
   useEffect(() => {
     const releasePointer = () => {
       onScrollFollowPointerUp(scrollFollowRef.current);
@@ -1800,6 +1789,13 @@ export function ConversationPane({
       navigateToSession(childSessionId);
     },
     [navigateToSession],
+  );
+
+  const handleEnsureSubagentLoaded = useCallback(
+    (childSessionId: string) => {
+      void bridge.ensureSessionMessagesLoaded?.(childSessionId);
+    },
+    [bridge],
   );
 
   const focusComposerFromStream = useCallback(() => {
@@ -3196,12 +3192,13 @@ export function ConversationPane({
               </div>
             )
           ) : (
-            <div
-              className="thread-column"
-              data-select-all-root="true"
-              ref={columnRef}
-              style={density === "detailed" ? { gap: streamGap } : undefined}
-            >
+            <StreamScrollAnchorContext.Provider value={streamScrollAnchorValue}>
+              <div
+                className="thread-column"
+                data-select-all-root="true"
+                ref={columnRef}
+                style={density === "detailed" ? { gap: streamGap } : undefined}
+              >
               {messages.map((msg, idx) => {
                 const prevSeq = idx > 0 ? (messages[idx - 1]?.seq ?? 0) : 0;
                 const turnIdx = turnIndexById.get(msg.id);
@@ -3453,7 +3450,9 @@ export function ConversationPane({
                       msg={msg}
                       density={density}
                       foldSignal={foldSignal}
+                      messagesBySession={snapshot.messagesBySession}
                       onSelectSession={handleOpenSubagentSession}
+                      onEnsureSubagentLoaded={handleEnsureSubagentLoaded}
                       onOpenFile={onOpenFile}
                     />
                     {msg.mediaAttachments && msg.mediaAttachments.length > 0 && (
@@ -3522,10 +3521,11 @@ export function ConversationPane({
                   </article>
                 );
               })}
-              {session.activeCompaction && (
-                <CompactionInProgressLine active={session.activeCompaction} />
-              )}
-            </div>
+                {session.activeCompaction && (
+                  <CompactionInProgressLine active={session.activeCompaction} />
+                )}
+              </div>
+            </StreamScrollAnchorContext.Provider>
           )}
         </div>
         <SelectionPopover

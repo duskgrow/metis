@@ -116,6 +116,8 @@ export interface ToolCallItem {
   id: string;
   name: string;
   summary: string;
+  brief?: string;
+  startedAtMs?: number;
   status: "done" | "running" | "error";
   durationMs: number;
   inputPreview?: string;

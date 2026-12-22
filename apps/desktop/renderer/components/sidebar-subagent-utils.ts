@@ -1,3 +1,5 @@
+import { formatDurationMs } from "@metis/client-core/presentation";
+import { deriveDesktopSubagentPresentation } from "../bridge/subagent-presentation";
 import type { SessionItem } from "../bridge/types";
 
 export interface SubagentSummary {
@@ -107,20 +109,21 @@ export function isSubagentErrorStatus(
   session: SessionItem,
   opts?: BuildSubagentForestOptions,
 ): boolean {
-  if (isAttentionStatus(session.status) || session.status === "running") {
+  const pres = deriveDesktopSubagentPresentation({
+    session,
+    errorMessage: opts?.sessionErrorsBySession?.[session.id],
+  });
+  if (pres.isActive) {
     return false;
   }
-  const rawStatus = session.status as string;
-  if (rawStatus === "error" || rawStatus === "failed") {
+  if (pres.tone === "error") {
     return true;
   }
   if (opts?.errorSessionIds?.has(session.id)) {
     return true;
   }
-  if (opts?.sessionErrorsBySession?.[session.id]?.trim()) {
-    return true;
-  }
   if (
+    !session.archived &&
     session.status === "idle" &&
     session.subagentTiming?.lastTurnCompleted === false &&
     !session.subagentTiming.active
@@ -817,47 +820,32 @@ export function getSubagentModeHint(session: SessionItem): string | null {
   return null;
 }
 
-export function formatCompactDurationMs(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return "";
-  if (ms < 1000) return "<1s";
-  const totalSec = Math.floor(ms / 1000);
-  if (totalSec < 60) return `${totalSec}s`;
-  const totalMin = Math.floor(totalSec / 60);
-  const remSec = totalSec % 60;
-  if (totalMin < 60) {
-    return remSec > 0 ? `${totalMin}m ${remSec}s` : `${totalMin}m`;
-  }
-  const hours = Math.floor(totalMin / 60);
-  const remMin = totalMin % 60;
-  return remMin > 0 ? `${hours}h ${remMin}m` : `${hours}h`;
-}
-
 export function formatSubagentDuration(
   session: SessionItem,
   nowMs?: number,
 ): string | null {
-  if (session.status === "running") {
-    if (session.elapsed?.trim()) return session.elapsed.trim();
-    const timing = session.subagentTiming;
-    if (timing) {
-      const activeMs = timing.active
-        ? Math.max(
-            0,
-            Math.max(timing.active.through, nowMs ?? timing.active.through) -
-              timing.active.since,
-          )
-        : 0;
-      const total = Math.max(0, timing.settledMs) + activeMs;
-      const formatted = formatCompactDurationMs(total);
-      if (formatted) return formatted;
+  const effectiveNowMs =
+    nowMs ?? session.subagentTiming?.active?.through;
+  const pres = deriveDesktopSubagentPresentation({
+    session,
+    ...(effectiveNowMs !== undefined ? { nowMs: effectiveNowMs } : {}),
+  });
+
+  if (pres.isActive) {
+    if (pres.elapsedMs > 0) {
+      return formatDurationMs(pres.elapsedMs, { variant: "compact" });
+    }
+    if (pres.fallbackElapsedLabel) {
+      return pres.fallbackElapsedLabel;
+    }
+    if (pres.tone === "waiting") {
+      return pres.waitingKind === "question" ? "待回复" : "待审批";
     }
     return "运行中";
   }
 
-  const timing = session.subagentTiming;
-  if (timing && timing.settledMs > 0) {
-    const formatted = formatCompactDurationMs(timing.settledMs);
-    if (formatted) return formatted;
+  if (pres.elapsedMs > 0) {
+    return formatDurationMs(pres.elapsedMs, { variant: "compact" });
   }
   return session.updatedLabel?.trim() || null;
 }

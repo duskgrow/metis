@@ -12,6 +12,7 @@ import {
 import { readFile, readdir, rmdir, stat, unlink } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
 import {
+  isSubagentToolName,
   parseMetisCompactionStatus,
   parseMetisElicitationAction,
   parseMetisNoticeSeverity,
@@ -421,6 +422,7 @@ export interface AcpSessionSummary {
   readonly sessionId: string
   readonly driverId: string
   readonly driverName?: string
+  readonly driverSessionId?: string
   readonly cwd: string
   readonly title?: string
   readonly state: AcpTrackedSessionState
@@ -761,6 +763,88 @@ function hasCrossedResetBoundary(snapshot: QuotaSnapshot | undefined, nowMs: num
 
 const UUID_PREFIXED_TOOL_CALL_RE =
   /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i
+const DELEGATED_CHILD_ID_TEXT_RE =
+  /(?:conversation[_-]?id|child[_-]?session[_-]?id|subagent[_-]?session[_-]?id|session[_-]?id)["'\s:=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|acp-[^\s"'`},]+)/i
+
+function extractDelegatedChildIdFromValue(
+  value: unknown,
+  ownDriverSessionId: string | undefined,
+): string | undefined {
+  const isDistinct = (candidate: string | undefined): string | undefined => {
+    if (!candidate) return undefined
+    const trimmed = candidate.trim()
+    if (!trimmed) return undefined
+    if (ownDriverSessionId && trimmed.toLowerCase() === ownDriverSessionId.toLowerCase()) {
+      return undefined
+    }
+    return trimmed
+  }
+
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return undefined
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed)
+        const fromJson = extractDelegatedChildIdFromValue(parsed, ownDriverSessionId)
+        if (fromJson) return fromJson
+      } catch {
+        // Fall through to regex extraction.
+      }
+    }
+    const match = DELEGATED_CHILD_ID_TEXT_RE.exec(trimmed)
+    return isDistinct(match?.[1])
+  }
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = extractDelegatedChildIdFromValue(item, ownDriverSessionId)
+      if (found) return found
+    }
+    return undefined
+  }
+
+  if (isRec(value)) {
+    for (const key of [
+      'conversationId',
+      'conversation_id',
+      'childSessionId',
+      'child_session_id',
+      'subagentSessionId',
+      'subagent_session_id',
+      'sessionId',
+      'session_id',
+    ] as const) {
+      const candidate = isDistinct(optStr(value[key]))
+      if (candidate) return candidate
+    }
+    if (typeof value.text === 'string') {
+      const fromText = extractDelegatedChildIdFromValue(value.text, ownDriverSessionId)
+      if (fromText) return fromText
+    }
+    if (value.content !== undefined) {
+      const fromContent = extractDelegatedChildIdFromValue(value.content, ownDriverSessionId)
+      if (fromContent) return fromContent
+    }
+    if (value.output !== undefined) {
+      const fromOutput = extractDelegatedChildIdFromValue(value.output, ownDriverSessionId)
+      if (fromOutput) return fromOutput
+    }
+  }
+
+  return undefined
+}
+
+function extractDelegatedChildIdFromToolOutput(
+  tool: AcpEnrichedToolCallSnapshot,
+  ownDriverSessionId?: string,
+): string | undefined {
+  return (
+    extractDelegatedChildIdFromValue(tool.rawOutput, ownDriverSessionId) ??
+    extractDelegatedChildIdFromValue(tool.textContent, ownDriverSessionId) ??
+    extractDelegatedChildIdFromValue(tool.content, ownDriverSessionId)
+  )
+}
 
 function mergeToolCallSnapshots(
   prev: AcpEnrichedToolCallSnapshot,
@@ -1037,6 +1121,9 @@ export function coalesceSessionEvents(
   events: readonly AcpSessionEventEnvelope[],
 ): AcpSessionEventEnvelope[] {
   const out: AcpSessionEventEnvelope[] = []
+  const lastToolCallIndexByKey = new Map<string, number>()
+  const removedIndices = new Set<number>()
+
   for (const env of events) {
     const ev = env.event
     const prev = out[out.length - 1]
@@ -1113,42 +1200,44 @@ export function coalesceSessionEvents(
     }
 
     if (ev.kind === 'tool_call') {
-      // Collapse duplicate status updates for the same toolCallId within the
-      // current contiguous run of tool_call events, moving the merged snapshot
-      // to the tail so envelope `seq` remains strictly monotonic.
-      let matchIdx = -1
-      for (let i = out.length - 1; i >= 0; i -= 1) {
-        const candidate = out[i]!
-        if (candidate.event.kind !== 'tool_call') break
-        if (
-          candidate.event.sessionId === ev.sessionId &&
-          candidate.event.tool.toolCallId === ev.tool.toolCallId
-        ) {
-          matchIdx = i
-          break
-        }
-      }
-      if (matchIdx >= 0) {
-        const prior = out[matchIdx]!
-        if (prior.event.kind === 'tool_call') {
+      // Collapse duplicate/progress snapshots for the same toolCallId even when
+      // message_chunk / thought_chunk / usage events interleaved between them
+      // (or when synthetic events carry the Metis sessionId while raw driver
+      // events carry the driverSessionId), keeping the merged snapshot at the
+      // latest seq so seq remains strictly monotonic.
+      const toolKey = ev.tool.toolCallId
+      const matchIdx = lastToolCallIndexByKey.get(toolKey)
+      if (matchIdx !== undefined) {
+        const prior = out[matchIdx]
+        if (prior && prior.event.kind === 'tool_call') {
           const mergedTool = mergeToolCallSnapshots(prior.event.tool, ev.tool)
-          out.splice(matchIdx, 1)
-          out.push({
+          const mergedEnv: AcpSessionEventEnvelope = {
             seq: env.seq,
             timestamp: Math.min(prior.timestamp, env.timestamp),
             event: {
               ...ev,
               tool: mergedTool,
             },
-          })
+          }
+          if (matchIdx === out.length - 1) {
+            out[matchIdx] = mergedEnv
+          } else {
+            removedIndices.add(matchIdx)
+            out.push(mergedEnv)
+            lastToolCallIndexByKey.set(toolKey, out.length - 1)
+          }
           continue
         }
       }
+      out.push(env)
+      lastToolCallIndexByKey.set(toolKey, out.length - 1)
+      continue
     }
 
     out.push(env)
   }
-  return out
+
+  return removedIndices.size > 0 ? out.filter((_, idx) => !removedIndices.has(idx)) : out
 }
 
 function findLastCursorId(events: readonly AcpSessionEventEnvelope[]): string | undefined {
@@ -4223,6 +4312,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
   getSessionEvents(sessionId: string, sinceSeq = 0): {
     readonly session: AcpSessionSummary
+    readonly driverSessionId?: string
     readonly events: readonly AcpSessionEventEnvelope[]
     readonly resetRequired?: boolean
     readonly hasPriorMessages?: boolean
@@ -4243,6 +4333,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (cursorLaggingCompaction || cursorRegressed) {
       return {
         session: this.toSessionSummary(tracked),
+        ...(tracked.driverSessionId ? { driverSessionId: tracked.driverSessionId } : {}),
         events: coalesceSessionEvents(tracked.events),
         resetRequired: true,
         ...(engine ? { engine } : {}),
@@ -4265,6 +4356,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         : undefined
     return {
       session: this.toSessionSummary(tracked),
+      ...(tracked.driverSessionId ? { driverSessionId: tracked.driverSessionId } : {}),
       events,
       ...(hasPriorMessages !== undefined ? { hasPriorMessages } : {}),
       ...(engine ? { engine } : {}),
@@ -6124,6 +6216,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         }
       }
 
+      if (this.correlateAgyDelegationTools(currentParent, snapshots, this.now())) {
+        parentNeedsFlush = true
+      }
+
       if (parentNeedsFlush && this.trackedSessions.has(currentParent.sessionId)) {
         this.flushSessionNow(currentParent)
       }
@@ -6188,6 +6284,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           ...(this.agyBrainDir ? { brainDir: this.agyBrainDir } : {}),
           ...(parent?.driverSessionId ? { parentDriverSessionId: parent.driverSessionId } : {}),
           sessionId: current.sessionId,
+          settled: isSettled,
+          ...(current.state === 'idle' && current.subagentTiming?.lastTurnCompleted === false
+            ? { stopReason: 'cancelled' }
+            : {}),
         },
       )
 
@@ -6386,15 +6486,15 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         if (tracked.origin === 'subagent' && tracked.subagentTiming?.active) {
           tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, tracked.state, ts)
         }
-        if (
-          this.usesAgyBrainSidecar(tracked) &&
-          this.isSubagentTriggerToolForSession(tracked, event.tool)
-        ) {
-          void this.syncAgySubagentsForParent(tracked, { force: true }).catch(() => {})
-        }
         const attributedEvent = this.attributeToolCallEvent(tracked, event, ts)
         const enrichedEvent = this.linkToolCallTerminals(tracked, attributedEvent)
         this.appendTrackedEvent(tracked, enrichedEvent, ts)
+        if (
+          this.usesAgyBrainSidecar(tracked) &&
+          this.isSubagentTriggerToolForSession(tracked, enrichedEvent.tool)
+        ) {
+          void this.syncAgySubagentsForParent(tracked, { force: true }).catch(() => {})
+        }
         if (flushImmediately) {
           this.flushSessionNow(tracked)
         } else {
@@ -6761,6 +6861,134 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     return driverBased
   }
 
+  private correlateAgyDelegationTools(
+    parent: TrackedSession,
+    snapshots: readonly AgySubagentSnapshot[],
+    ts: number,
+  ): boolean {
+    if (snapshots.length === 0 || parent.events.length === 0) return false
+
+    const latestByToolCallId = new Map<string, AcpEnrichedToolCallSnapshot>()
+    for (const env of parent.events) {
+      if (env.event.kind !== 'tool_call') continue
+      const existing = latestByToolCallId.get(env.event.tool.toolCallId)
+      latestByToolCallId.set(
+        env.event.tool.toolCallId,
+        existing ? mergeToolCallSnapshots(existing, env.event.tool) : env.event.tool,
+      )
+    }
+
+    const alreadyLinkedChildren = new Set<string>()
+    const unlinkedDelegations: AcpEnrichedToolCallSnapshot[] = []
+    for (const tool of latestByToolCallId.values()) {
+      if (tool.originChildSessionId || tool.originChildDriverSessionId) continue
+      if (tool.delegatedChildSessionId) {
+        alreadyLinkedChildren.add(tool.delegatedChildSessionId)
+        continue
+      }
+      const isDelegation =
+        tool.isSubagentTool === true ||
+        isSubagentToolName(tool.name) ||
+        tool.kind?.toLowerCase() === 'subagent'
+      if (isDelegation) {
+        unlinkedDelegations.push(tool)
+      }
+    }
+    if (unlinkedDelegations.length === 0) return false
+
+    const unmatchedChildren = snapshots
+      .map((snap) => ({
+        snap,
+        childSessionId: makeAcpSubagentSessionId('agy', snap.childDriverSessionId),
+      }))
+      .filter((entry) => !alreadyLinkedChildren.has(entry.childSessionId))
+    if (unmatchedChildren.length === 0) return false
+
+    let updated = false
+    const matchedToolIds = new Set<string>()
+    const matchedChildIds = new Set<string>()
+
+    // Pass 1: Direct UUID match in tool output / textContent.
+    for (const tool of unlinkedDelegations) {
+      const extracted = extractDelegatedChildIdFromToolOutput(tool, parent.driverSessionId)
+      if (!extracted) continue
+      const match = unmatchedChildren.find(
+        (c) =>
+          !matchedChildIds.has(c.childSessionId) &&
+          (c.snap.childDriverSessionId.toLowerCase() === extracted.toLowerCase() ||
+            c.childSessionId.toLowerCase() === extracted.toLowerCase()),
+      )
+      if (!match) continue
+      matchedToolIds.add(tool.toolCallId)
+      matchedChildIds.add(match.childSessionId)
+      this.appendTrackedEvent(
+        parent,
+        {
+          kind: 'tool_call',
+          sessionId: parent.sessionId,
+          tool: {
+            ...tool,
+            isSubagentTool: true,
+            delegatedChildSessionId: match.childSessionId,
+          },
+        },
+        ts,
+      )
+      updated = true
+    }
+
+    // Pass 2: Unambiguous 1-to-1 correlation by Role (+ optional TypeName) in rawInput.
+    const remainingTools = unlinkedDelegations.filter((t) => !matchedToolIds.has(t.toolCallId))
+    const remainingChildren = unmatchedChildren.filter((c) => !matchedChildIds.has(c.childSessionId))
+    for (const childEntry of remainingChildren) {
+      const snapRole = childEntry.snap.role?.trim().toLowerCase()
+      const snapType = childEntry.snap.typeName?.trim().toLowerCase()
+      if (!snapRole) continue
+      const sameRoleChildren = remainingChildren.filter(
+        (c) =>
+          !matchedChildIds.has(c.childSessionId) &&
+          c.snap.role?.trim().toLowerCase() === snapRole &&
+          (!snapType || !c.snap.typeName || c.snap.typeName.trim().toLowerCase() === snapType),
+      )
+      if (sameRoleChildren.length !== 1) continue
+
+      const matchingTools = remainingTools.filter((tool) => {
+        if (matchedToolIds.has(tool.toolCallId)) return false
+        if (!isRec(tool.rawInput)) return false
+        const inputRole = (optStr(tool.rawInput.Role) ?? optStr(tool.rawInput.role))?.toLowerCase()
+        if (!inputRole || inputRole !== snapRole) return false
+        const inputType = (
+          optStr(tool.rawInput.TypeName) ??
+          optStr(tool.rawInput.typeName) ??
+          optStr(tool.rawInput.subagent_type)
+        )?.toLowerCase()
+        if (inputType && snapType && inputType !== snapType) return false
+        return true
+      })
+      if (matchingTools.length !== 1) continue
+
+      const targetTool = matchingTools[0]!
+      matchedToolIds.add(targetTool.toolCallId)
+      matchedChildIds.add(childEntry.childSessionId)
+      this.appendTrackedEvent(
+        parent,
+        {
+          kind: 'tool_call',
+          sessionId: parent.sessionId,
+          tool: {
+            ...targetTool,
+            isSubagentTool: true,
+            delegatedChildSessionId: childEntry.childSessionId,
+          },
+        },
+        ts,
+      )
+      updated = true
+    }
+
+    return updated
+  }
+
   private attributeToolCallEvent(
     tracked: TrackedSession,
     event: Extract<NormalizedSessionEvent, { readonly kind: 'tool_call' }>,
@@ -6771,24 +6999,23 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const rawOriginDriverId =
       optStr(tool.originChildDriverSessionId) ?? (uuidPrefixMatch ? uuidPrefixMatch[1] : undefined)
 
-    // On a child session's own stream, a UUID prefix matching the session itself is
-    // not a leaked nested child tool.
-    if (
-      rawOriginDriverId &&
-      tracked.driverSessionId &&
-      rawOriginDriverId === tracked.driverSessionId
-    ) {
-      const { originChildDriverSessionId: _dropped, ...rest } = tool
-      return {
-        ...event,
-        tool: rest,
-      }
-    }
+    let effectiveTool: AcpEnrichedToolCallSnapshot = tool
 
-    // Child-originated tool call leaked onto a parent stream: preserve explicit
-    // originChildDriverSessionId + resolved Metis originChildSessionId, force
-    // isSubagentTool: false, and never attach delegatedChildSessionId.
-    if (rawOriginDriverId) {
+    // On a session's own stream (parent or child), a UUID prefix matching the session's
+    // own driverSessionId is NOT a leaked child tool — strip it and continue to normal
+    // delegation attribution below.
+    const isOwnDriverPrefix = Boolean(
+      rawOriginDriverId &&
+        tracked.driverSessionId &&
+        rawOriginDriverId.toLowerCase() === tracked.driverSessionId.toLowerCase(),
+    )
+    if (isOwnDriverPrefix) {
+      const { originChildDriverSessionId: _dropped, ...rest } = tool
+      effectiveTool = rest
+    } else if (rawOriginDriverId) {
+      // Child-originated tool call leaked onto a parent stream: preserve explicit
+      // originChildDriverSessionId + resolved Metis originChildSessionId, force
+      // isSubagentTool: false, and never attach delegatedChildSessionId.
       const originChildSessionId = this.resolveChildMetisSessionId(tracked, rawOriginDriverId)
       const child = this.trackedSessions.get(originChildSessionId)
       if (child && child.origin === 'subagent') {
@@ -6808,17 +7035,53 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
 
-    // Genuine parent delegation tool with referencedSessionIds.
-    const firstRef = tool.referencedSessionIds?.find((id) => id.trim().length > 0)
-    if (firstRef && (tool.isSubagentTool === true || firstRef !== tracked.driverSessionId)) {
-      const delegatedChildSessionId = this.resolveChildMetisSessionId(tracked, firstRef)
+    // Genuine parent delegation tool via referencedSessionIds or output conversationId.
+    const firstRef = effectiveTool.referencedSessionIds?.find(
+      (id) =>
+        id.trim().length > 0 &&
+        (!tracked.driverSessionId ||
+          id.trim().toLowerCase() !== tracked.driverSessionId.toLowerCase()),
+    )
+    let isDelegationTool =
+      effectiveTool.isSubagentTool === true ||
+      isSubagentToolName(effectiveTool.name) ||
+      effectiveTool.kind?.toLowerCase() === 'subagent'
+    if (!isDelegationTool && !effectiveTool.name) {
+      for (let i = tracked.events.length - 1; i >= 0; i -= 1) {
+        const prevEv = tracked.events[i]?.event
+        if (prevEv?.kind === 'tool_call' && prevEv.tool.toolCallId === effectiveTool.toolCallId) {
+          if (
+            prevEv.tool.isSubagentTool === true ||
+            isSubagentToolName(prevEv.tool.name) ||
+            prevEv.tool.kind?.toLowerCase() === 'subagent'
+          ) {
+            isDelegationTool = true
+          }
+          break
+        }
+      }
+    }
+    const outputChildId = isDelegationTool
+      ? extractDelegatedChildIdFromToolOutput(effectiveTool, tracked.driverSessionId)
+      : undefined
+    const delegatedRawId = firstRef ?? outputChildId
+
+    if (delegatedRawId) {
+      const delegatedChildSessionId = this.resolveChildMetisSessionId(tracked, delegatedRawId)
       return {
         ...event,
         tool: {
-          ...tool,
+          ...effectiveTool,
           isSubagentTool: true,
           delegatedChildSessionId,
         },
+      }
+    }
+
+    if (effectiveTool !== tool) {
+      return {
+        ...event,
+        tool: effectiveTool,
       }
     }
 
@@ -7394,6 +7657,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       sessionId: tracked.sessionId,
       driverId: tracked.driverId,
       driverName: tracked.driverName,
+      ...(tracked.driverSessionId ? { driverSessionId: tracked.driverSessionId } : {}),
       cwd: tracked.cwd,
       ...(tracked.title ? { title: tracked.title } : {}),
       state: tracked.state,

@@ -8,6 +8,10 @@ import {
   PenLine,
   RotateCcw,
 } from "lucide-react";
+import {
+  deriveDesktopSubagentPresentation,
+  type DesktopSubagentPresentation,
+} from "../bridge/subagent-presentation";
 import type { SessionGroupBy, SessionItem } from "../bridge/types";
 import {
   formatSubagentDuration,
@@ -95,6 +99,7 @@ function renderRightMetric(session: SessionItem) {
 
 function renderSubagentRightMetric(
   session: SessionItem,
+  pres: DesktopSubagentPresentation,
   nowMs?: number,
   isError = false,
   hoverOnly = false,
@@ -102,14 +107,12 @@ function renderSubagentRightMetric(
   const baseClass = hoverOnly
     ? "session-metric subagent-hover-metric mono"
     : "session-metric mono";
-  if (session.status === "approval") {
-    return <span className={`${baseClass} metric-approval`}>待审批</span>;
-  }
-  if (session.status === "question") {
-    return <span className={`${baseClass} metric-approval`}>待回复</span>;
+  if (pres.tone === "waiting") {
+    const label = pres.waitingKind === "question" ? "待回复" : "待审批";
+    return <span className={`${baseClass} metric-approval`}>{label}</span>;
   }
   const duration = formatSubagentDuration(session, nowMs);
-  if (session.status === "running") {
+  if (pres.tone === "running") {
     const label = duration || "运行中";
     return (
       <span
@@ -120,7 +123,7 @@ function renderSubagentRightMetric(
       </span>
     );
   }
-  if (isError) {
+  if (pres.tone === "error" || isError) {
     return (
       <span className={`${baseClass} metric-error`} title="子代理执行失败">
         失败
@@ -244,6 +247,15 @@ export function SidebarRow({
   const isDraft = Boolean(session.isDraft);
   const isSubagent = isSubagentSession(session);
   const isSubagentChildRow = subagentDepth > 0;
+  const subagentPres = isSubagent
+    ? deriveDesktopSubagentPresentation({
+        session,
+        nowMs: liveNowMs ?? session.subagentTiming?.active?.through,
+      })
+    : null;
+  const effectiveSubagentError = Boolean(
+    isSubagentError || subagentPres?.tone === "error",
+  );
   const hasSubagents = Boolean(subagentSummary && subagentSummary.total > 0);
   const subagentDisplayTitle = isSubagent
     ? getSubagentDisplayTitle(session)
@@ -355,7 +367,7 @@ export function SidebarRow({
   const subagentRowTooltip = isSubagentChildRow
     ? [
         subagentDisplayTitle,
-        isSubagentError ? "执行失败" : null,
+        effectiveSubagentError ? "执行失败" : null,
         subagentModeHint,
       ]
         .filter(Boolean)
@@ -443,14 +455,14 @@ export function SidebarRow({
       <span className="session-slot">
         {isDraft ? (
           <PenLine size={11} className="draft-slot-icon" aria-hidden="true" />
-        ) : session.status === "approval" || session.status === "question" ? (
+        ) : (subagentPres ? subagentPres.tone === "waiting" : session.status === "approval" || session.status === "question") ? (
           <span className="status-dot dot-approval" aria-hidden="true" />
-        ) : session.status === "running" ? (
+        ) : (subagentPres ? subagentPres.tone === "running" : session.status === "running") ? (
           <span
             className={`status-dot dot-working${isSubagentChildRow ? " pulse-dot" : ""}`}
             aria-hidden="true"
           />
-        ) : isSubagentError ? (
+        ) : effectiveSubagentError ? (
           <span
             className="status-dot dot-error"
             role="img"
@@ -544,8 +556,13 @@ export function SidebarRow({
                 >
                   草稿
                 </span>
-              ) : isSubagent ? (
-                renderSubagentRightMetric(session, liveNowMs, isSubagentError)
+              ) : isSubagent && subagentPres ? (
+                renderSubagentRightMetric(
+                  session,
+                  subagentPres,
+                  liveNowMs,
+                  effectiveSubagentError,
+                )
               ) : (
                 renderRightMetric(session)
               )}
@@ -614,7 +631,14 @@ export function SidebarRow({
       {!isRenaming && !isDraft && (
         <div className="session-hover-actions">
           {isSubagentChildRow &&
-            renderSubagentRightMetric(session, liveNowMs, isSubagentError, true)}
+            subagentPres &&
+            renderSubagentRightMetric(
+              session,
+              subagentPres,
+              liveNowMs,
+              effectiveSubagentError,
+              true,
+            )}
           {session.archived ? (
             <button
               type="button"

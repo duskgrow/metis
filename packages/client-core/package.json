@@ -21,6 +21,10 @@
     "./mcp-budget": {
       "types": "./dist/mcp-budget.d.ts",
       "default": "./dist/mcp-budget.js"
+    },
+    "./presentation": {
+      "types": "./dist/presentation.d.ts",
+      "default": "./dist/presentation.js"
     }
   },
   "scripts": {

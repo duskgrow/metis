@@ -1,7 +1,12 @@
-import { useEffect, useState } from "react";
 import { ArrowLeft, Bot, Clock, Cpu, Square } from "lucide-react";
+import {
+  formatCompactTokenCount,
+  formatDurationMs,
+  type SubagentPresentationTone,
+} from "@metis/client-core/presentation";
+import { deriveDesktopSubagentPresentation } from "../bridge/subagent-presentation";
 import type { SessionItem } from "../bridge/types";
-import { formatElapsed, nextElapsedTickDelayMs } from "./turn-timer-utils";
+import { useLiveElapsedMs } from "./useLiveElapsedMs";
 
 export interface SubagentInstrumentBarProps {
   readonly session: SessionItem;
@@ -11,33 +16,12 @@ export interface SubagentInstrumentBarProps {
   readonly now?: () => number;
 }
 
-function formatCompactTokens(n?: number): string {
-  if (n == null || !Number.isFinite(n) || n <= 0) return "0";
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) {
-    return `${n >= 100_000 ? Math.round(n / 1_000) : (n / 1_000).toFixed(1)}k`;
-  }
-  return String(Math.round(n));
-}
-
 export function resolveSubagentStatusMeta(session: SessionItem): {
-  readonly tone: "running" | "done" | "stopped";
+  readonly tone: SubagentPresentationTone;
   readonly label: string;
 } {
-  if (
-    session.status === "running" ||
-    session.status === "approval" ||
-    session.status === "question"
-  ) {
-    return { tone: "running", label: "运行中" };
-  }
-  if (
-    session.archived ||
-    session.subagentTiming?.lastTurnCompleted === false
-  ) {
-    return { tone: "stopped", label: "已停止" };
-  }
-  return { tone: "done", label: "已完成" };
+  const pres = deriveDesktopSubagentPresentation({ session });
+  return { tone: pres.tone, label: pres.label };
 }
 
 export function computeSubagentElapsedMs(
@@ -45,29 +29,12 @@ export function computeSubagentElapsedMs(
   nowMs: number,
   fallbackStartedAtMs?: number,
 ): number {
-  const isRunning =
-    session.status === "running" ||
-    session.status === "approval" ||
-    session.status === "question";
-  const timing = session.subagentTiming;
-  if (timing) {
-    const settled = Number.isFinite(timing.settledMs)
-      ? Math.max(0, timing.settledMs)
-      : 0;
-    if (timing.active && Number.isFinite(timing.active.since)) {
-      const end = isRunning
-        ? Math.max(nowMs, timing.active.through || timing.active.since)
-        : Math.max(timing.active.through || timing.active.since, timing.active.since);
-      return settled + Math.max(0, end - timing.active.since);
-    }
-    return settled;
+  const pres = deriveDesktopSubagentPresentation({ session, nowMs });
+  if (pres.elapsedMs > 0) {
+    return pres.elapsedMs;
   }
-  const lastTurnMs = session.telemetry?.totalMs;
-  if (typeof lastTurnMs === "number" && Number.isFinite(lastTurnMs) && lastTurnMs > 0) {
-    return lastTurnMs;
-  }
-  if (isRunning && fallbackStartedAtMs !== undefined) {
-    return Math.max(0, nowMs - fallbackStartedAtMs);
+  if (pres.isActive && fallbackStartedAtMs !== undefined) {
+    return Math.max(0, Math.round(nowMs - fallbackStartedAtMs));
   }
   return 0;
 }
@@ -77,35 +44,17 @@ export function SubagentInstrumentBar({
   parentSessionTitle,
   onStopSubagent,
   onReturnToParent,
-  now = () => Date.now(),
+  now = Date.now,
 }: SubagentInstrumentBarProps) {
-  const statusMeta = resolveSubagentStatusMeta(session);
-  const isRunning = statusMeta.tone === "running";
-  const [mountStartedAtMs] = useState<number>(() => now());
-  const [tickNowMs, setTickNowMs] = useState<number>(() => now());
-
-  const originMs =
-    session.subagentTiming?.active?.since ?? mountStartedAtMs;
-
-  useEffect(() => {
-    if (!isRunning) return;
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const schedule = () => {
-      const current = now();
-      const delay = nextElapsedTickDelayMs(current, originMs);
-      timer = setTimeout(() => {
-        if (!alive) return;
-        setTickNowMs(now());
-        schedule();
-      }, delay);
-    };
-    schedule();
-    return () => {
-      alive = false;
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, [isRunning, originMs, now]);
+  const pres = deriveDesktopSubagentPresentation({ session, nowMs: now() });
+  const liveElapsedMs = useLiveElapsedMs({
+    active: pres.isActive,
+    startedAtMs: pres.startedAtMs,
+    settledMs: pres.isActive ? pres.settledBaseMs : pres.elapsedMs,
+    minElapsedMs: pres.minElapsedMs,
+    cadence: "second",
+    now,
+  });
 
   const roleLabel =
     session.subagentLabel?.trim() ||
@@ -113,15 +62,13 @@ export function SubagentInstrumentBar({
     session.title?.trim() ||
     "子代理";
 
-  const elapsedMs = computeSubagentElapsedMs(
-    session,
-    tickNowMs,
-    mountStartedAtMs,
-  );
   const elapsedDisplay =
-    elapsedMs > 0
-      ? formatElapsed(elapsedMs, { live: isRunning })
-      : session.elapsed?.trim() || (isRunning ? "0s" : "—");
+    liveElapsedMs > 0
+      ? formatDurationMs(liveElapsedMs, {
+          variant: "compact",
+          live: pres.isActive,
+        })
+      : pres.fallbackElapsedLabel || (pres.isActive ? "0s" : "—");
 
   const modelLabel =
     session.model?.trim() || session.provider?.trim() || "";
@@ -134,13 +81,13 @@ export function SubagentInstrumentBar({
   const outputTokens = t.outputTokens ?? 0;
   const hasDetailedTokens = inputTokens > 0 || outputTokens > 0;
   const tokenSummary = hasDetailedTokens
-    ? `输入 ${formatCompactTokens(inputTokens)} / 输出 ${formatCompactTokens(outputTokens)}`
+    ? `输入 ${formatCompactTokenCount(inputTokens)} / 输出 ${formatCompactTokenCount(outputTokens)}`
     : t.contextTokens?.trim()
       ? `上下文 ${t.contextTokens.trim()}`
       : "";
 
   const canStop =
-    isRunning &&
+    pres.isActive &&
     session.subagentCanCancel !== false &&
     typeof onStopSubagent === "function";
   const parentId = session.parentSessionId?.trim() || "";
@@ -148,10 +95,11 @@ export function SubagentInstrumentBar({
 
   return (
     <div
-      className={`subagent-instrument-bar is-${statusMeta.tone}`}
+      className={`subagent-instrument-bar is-${pres.tone}`}
       role="region"
       aria-label="子代理运行状态栏"
       data-testid="subagent-instrument-bar"
+      data-subagent-tone={pres.tone}
     >
       <div className="subagent-instrument-left">
         <span className="subagent-instrument-role" title={roleLabel}>
@@ -159,11 +107,11 @@ export function SubagentInstrumentBar({
           <span className="subagent-instrument-role-text">{roleLabel}</span>
         </span>
         <span
-          className={`subagent-instrument-status is-${statusMeta.tone}`}
+          className={`subagent-instrument-status is-${pres.tone}`}
           data-testid="subagent-instrument-status"
         >
           <span className="subagent-instrument-dot" aria-hidden="true" />
-          <span>{statusMeta.label}</span>
+          <span>{pres.label}</span>
         </span>
         <span
           className="subagent-instrument-metric mono tnum"

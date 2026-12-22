@@ -1,4 +1,9 @@
 import {
+  extractToolBrief,
+  isFileModifyingToolName,
+  mapDshPermissionPreset,
+} from "@metis/protocol/runtime";
+import {
   absorbLeadingSystemContext,
   appendBoundedUtf8Tail,
   applyToolResultToMessages,
@@ -14,7 +19,6 @@ import {
   normalizeCommandDoneEvent,
   normalizeQuestionPayload,
   normalizeWireEventMessage,
-  settleRunningTools,
   stampTurnChangesOnAssistant,
   TOOL_OUTPUT_TAIL_MAX_BYTES,
   type CommandRunInfo,
@@ -53,7 +57,6 @@ import {
   reconcileActiveSession,
   type ReconcileActiveSessionResult,
 } from "./snapshot-utils";
-import { mapDshPermissionPreset } from "./permission-modes";
 import {
   clearHostErrorsOnState,
   clearSessionErrorsOnState,
@@ -79,6 +82,13 @@ import {
   extractPartialJsonStrings,
 } from "./partial-json-tool-extractor";
 import { enrichToolCallFields } from "./tool-call-classifier";
+import {
+  earliestValidTimestamp,
+  mergeSyntheticSubagentCardIntoRealTool,
+  settlePriorNonSubagentTools,
+  settleRunningToolTree,
+  type SettleRunningToolTreeOptions,
+} from "./tool-settlement";
 import type {
   DesktopSnapshot,
   HostStatus,
@@ -452,8 +462,6 @@ function extractTitleFromProjections(payload: Rec): string | undefined {
 const SHELL_GIT_REFRESH_THROTTLE_MS = 1500;
 const SHELL_TOOL_NAME_RE =
   /(?:^|[_:/-])(?:bash|shell|sh|zsh|cmd|pwsh|powershell|terminal|exec|run_command|execute_command|command)(?:$|[_:/-])/i;
-const FILE_MODIFYING_TOOL_NAME_RE =
-  /(?:^|[_:/.-])(?:edit|write|patch|apply[_-]?patch|delete|remove|rm|unlink|move|mv|rename|create[_-]?file|replace|insert|multi[_-]?edit|str[_-]?replace|notebook[_-]?edit|bash|shell|sh|zsh|cmd|pwsh|powershell|terminal|exec|run[_-]?command|execute[_-]?command|command)(?:$|[_:/.-])/i;
 const shellGitRefreshAtByState = new WeakMap<
   DesktopSnapshot,
   Map<string, number>
@@ -715,6 +723,9 @@ function appendStreamingBlock(
   if (last?.kind === kind) last.text += delta;
   else blocks.push({ kind, text: delta });
   target.blocks = blocks;
+  if (kind === "text" && delta.trim().length > 0 && blocks.length > 1) {
+    settlePriorNonSubagentTools(target, blocks.length - 1, Date.now());
+  }
 }
 
 function mergeStreamingViewPayload(
@@ -724,6 +735,7 @@ function mergeStreamingViewPayload(
   if (!incoming) return existing;
   if (!existing || existing.kind !== incoming.kind) return incoming;
   if (incoming.kind === "execute" && existing.kind === "execute") {
+    const mergedBrief = incoming.brief ?? existing.brief;
     const incomingHasOutput =
       incoming.stdout !== undefined ||
       incoming.stderr !== undefined ||
@@ -736,11 +748,15 @@ function mergeStreamingViewPayload(
       return {
         ...existing,
         command: incoming.command || existing.command,
+        ...(mergedBrief !== undefined ? { brief: mergedBrief } : {}),
         ...(incoming.cwd !== undefined ? { cwd: incoming.cwd } : {}),
         ...(incoming.exitCode !== undefined
           ? { exitCode: incoming.exitCode }
           : {}),
       };
+    }
+    if (mergedBrief !== undefined && incoming.brief === undefined) {
+      return { ...incoming, brief: mergedBrief };
     }
   }
   return incoming;
@@ -783,10 +799,17 @@ function mergeStreamingToolItem(
     incoming.streaming === true ||
     (incoming.streaming !== false &&
       (existing.streaming === true || Boolean(outputTail)));
+  const brief = incoming.brief ?? existing.brief;
+  const startedAtMs = earliestValidTimestamp(
+    existing.startedAtMs,
+    incoming.startedAtMs,
+  );
   const merged: ToolCallItem = {
     ...existing,
     ...incoming,
     summary,
+    ...(brief !== undefined ? { brief } : {}),
+    ...(startedAtMs !== undefined ? { startedAtMs } : {}),
     status: "running",
     ...(toolKind ? { toolKind } : {}),
     ...(incoming.inputPreview ?? existing.inputPreview
@@ -1027,23 +1050,32 @@ function appendStreamingToolCall(
   batchSeq: number,
   eventTime?: number,
 ): void {
-  recordToolCallStart(state, sessionId, tool.id, undefined, eventTime);
+  const effectiveStartTs = earliestValidTimestamp(
+    tool.startedAtMs,
+    eventTime,
+    Date.now(),
+  );
+  const stampedTool: ToolCallItem =
+    effectiveStartTs !== undefined && tool.startedAtMs !== effectiveStartTs
+      ? { ...tool, startedAtMs: effectiveStartTs }
+      : tool;
+  recordToolCallStart(state, sessionId, stampedTool.id, undefined, effectiveStartTs);
   const existingList = state.messagesBySession[sessionId] ?? [];
   const effectiveOriginChildId =
-    tool.originChildSessionId && tool.originChildSessionId !== sessionId
-      ? tool.originChildSessionId
+    stampedTool.originChildSessionId &&
+    stampedTool.originChildSessionId !== sessionId
+      ? stampedTool.originChildSessionId
       : undefined;
-  const effectiveParentCallId = tool.parentToolCallId;
+  const effectiveParentCallId = stampedTool.parentToolCallId;
 
   const existingTopLevel = findCurrentTurnToolCall(
     existingList,
-    (t) => t.id === tool.id,
+    (t) => t.id === stampedTool.id,
   );
 
   // Route DSH live subagent-originated tool calls (`originChildSessionId` /
   // `parentToolCallId`) cleanly into the parent delegation's `subagentProgress`
-  // (and `nestedToolCalls` when matched by `parentToolCallId`) instead of
-  // leaking flat rows into parent `{ kind: "tools" }`.
+  // and `nestedToolCalls` instead of leaking flat rows into parent `{ kind: "tools" }`.
   if (!existingTopLevel && (effectiveOriginChildId || effectiveParentCallId)) {
     let matchedBy: "parentToolCallId" | "originChildId" | undefined;
     let parentHit = effectiveParentCallId
@@ -1078,28 +1110,27 @@ function appendStreamingToolCall(
         subagentSessionId: effectiveOriginChildId!,
         status: "running",
         durationMs: 0,
+        ...(effectiveStartTs !== undefined
+          ? { startedAtMs: effectiveStartTs }
+          : {}),
         summary: SYNTHETIC_DSH_SUBAGENT_SUMMARY,
       };
       const step: SubagentStepPreview = {
-        id: tool.id,
-        name: tool.name,
-        toolKind: tool.toolKind ?? "other",
-        summary: tool.summary || tool.name,
-        status: tool.status,
+        id: stampedTool.id,
+        name: stampedTool.name,
+        toolKind: stampedTool.toolKind ?? "other",
+        summary: stampedTool.summary || stampedTool.name,
+        status: stampedTool.status,
       };
       const nextProgress = mergeDshStepIntoSubagentProgress(
         parentTool.subagentProgress,
         step,
-        eventTime ?? Date.now(),
+        effectiveStartTs ?? Date.now(),
       );
-      const useNested = Boolean(
-        effectiveParentCallId &&
-          (matchedBy === "parentToolCallId" ||
-            parentTool.id === effectiveParentCallId),
+      const nextNested = mergeDshNestedToolCall(
+        parentTool.nestedToolCalls,
+        stampedTool,
       );
-      const nextNested = useNested
-        ? mergeDshNestedToolCall(parentTool.nestedToolCalls, tool)
-        : parentTool.nestedToolCalls;
       const boundChildId =
         parentTool.delegatedChildSessionId ??
         (matchedBy === "parentToolCallId" ? effectiveOriginChildId : undefined);
@@ -1119,24 +1150,24 @@ function appendStreamingToolCall(
     }
   }
 
-  // Upgrade synthetic `subagent:<childId>` placeholder in-place when the real
-  // delegation tool call arrives for that child session.
-  const delegatedId = tool.delegatedChildSessionId;
+  // Scenario 2a: upgrade synthetic `subagent:<childId>` placeholder in-place when
+  // the real delegation tool call arrives for that child session.
+  const delegatedId = stampedTool.delegatedChildSessionId;
   if (!existingTopLevel && delegatedId) {
     const syntheticId = `${SYNTHETIC_DSH_SUBAGENT_PREFIX}${delegatedId}`;
     const syntheticHit =
-      syntheticId !== tool.id
+      syntheticId !== stampedTool.id
         ? findCurrentTurnToolCall(existingList, (t) => t.id === syntheticId)
         : null;
     if (syntheticHit) {
       const upgraded = mergeStreamingToolItem(
         {
           ...syntheticHit.tool,
-          id: tool.id,
-          name: tool.name,
-          summary: tool.summary,
+          id: stampedTool.id,
+          name: stampedTool.name,
+          summary: stampedTool.summary,
         },
-        tool,
+        stampedTool,
       );
       writeUpdatedToolOnMessage(syntheticHit.msg, upgraded, syntheticId);
       return;
@@ -1146,9 +1177,20 @@ function appendStreamingToolCall(
   const target =
     existingTopLevel?.msg ?? ensureStreamingAssistant(state, sessionId, batchSeq);
   const nextTool = existingTopLevel
-    ? mergeStreamingToolItem(existingTopLevel.tool, tool)
-    : { ...tool, status: "running" as const };
+    ? mergeStreamingToolItem(existingTopLevel.tool, stampedTool)
+    : { ...stampedTool, status: "running" as const };
   writeUpdatedToolOnMessage(target, nextTool);
+
+  // Scenario 2b: real delegation already existed without delegatedChildSessionId,
+  // a synthetic `subagent:<childId>` placeholder was created, and now the real
+  // delegation bound its childId — merge synthetic progress/nested into real tool.
+  if (nextTool.delegatedChildSessionId) {
+    mergeSyntheticSubagentCardIntoRealTool(
+      state.messagesBySession[sessionId] ?? [],
+      nextTool.id,
+      nextTool.delegatedChildSessionId,
+    );
+  }
 }
 
 function applyToolOutputDeltaToItem(
@@ -1202,9 +1244,11 @@ function applyToolOutputDeltaToItem(
       ? nextStderr.text
       : nextStderr;
 
+  const preservedBrief = prevView?.brief ?? item.brief;
   const nextViewPayload: MetisToolViewPayload = {
     kind: "execute",
     command,
+    ...(preservedBrief ? { brief: preservedBrief } : {}),
     ...(prevView?.cwd ? { cwd: prevView.cwd } : {}),
     ...(stdoutText !== undefined ? { stdout: stdoutText } : {}),
     ...(stderrText !== undefined ? { stderr: stderrText } : {}),
@@ -1325,9 +1369,13 @@ export const markStepEnded = (
   for (const m of state.messagesBySession[sessionId] ?? []) m.streaming = false;
 };
 
-function finishStreaming(state: DesktopSnapshot, sessionId: string): void {
+function finishStreaming(
+  state: DesktopSnapshot,
+  sessionId: string,
+  opts?: SettleRunningToolTreeOptions,
+): void {
   markStepEnded(state, sessionId);
-  settleRunningTools(state.messagesBySession[sessionId] ?? []);
+  settleRunningToolTree(state.messagesBySession[sessionId] ?? [], opts);
   const session = state.sessions.find((s) => s.id === sessionId);
   if (session && session.status === "running") session.status = "idle";
 }
@@ -1564,10 +1612,12 @@ function extractToolCallFromStream(
     const partialFields =
       entry.argsBuf.length > 0 ? extractPartialJsonStrings(entry.argsBuf) : {};
 
+    const explicitBrief = str(candidate.brief) ?? str(meta?.brief);
     const enriched = enrichToolCallFields({
       name: resolvedName,
       toolKind: entry.toolKind,
       status: "running",
+      ...(explicitBrief ? { brief: explicitBrief } : {}),
       isSubagent,
       ...(rawDelegatedChildId
         ? { delegatedChildSessionId: rawDelegatedChildId }
@@ -1587,7 +1637,7 @@ function extractToolCallFromStream(
       ...(meta ? { meta } : {}),
     });
 
-    const streamingViewPayload =
+    const rawStreamingViewPayload =
       (entry.argsBuf.length > 0
         ? buildStreamingToolViewPayload(
             resolvedName,
@@ -1595,6 +1645,31 @@ function extractToolCallFromStream(
             enriched.toolKind,
           )
         : undefined) ?? enriched.viewPayload;
+
+    const streamingCommand =
+      enriched.command ??
+      (rawStreamingViewPayload?.kind === "execute"
+        ? rawStreamingViewPayload.command
+        : undefined);
+
+    const streamingBrief =
+      enriched.brief ??
+      (rawStreamingViewPayload?.kind === "execute"
+        ? rawStreamingViewPayload.brief
+        : undefined) ??
+      extractToolBrief({
+        explicitBrief,
+        structuredInput: partialFields,
+        command: streamingCommand,
+        name: resolvedName,
+      });
+
+    const streamingViewPayload: MetisToolViewPayload | undefined =
+      rawStreamingViewPayload?.kind === "execute" &&
+      !rawStreamingViewPayload.brief &&
+      streamingBrief
+        ? { ...rawStreamingViewPayload, brief: streamingBrief }
+        : rawStreamingViewPayload;
 
     const streamingDiff =
       enriched.diff ??
@@ -1631,22 +1706,26 @@ function extractToolCallFromStream(
       enriched.locations ??
       (streamingPath ? [{ path: streamingPath }] : undefined);
 
-    const streamingCommand =
-      enriched.command ??
-      (streamingViewPayload?.kind === "execute"
-        ? streamingViewPayload.command
-        : undefined);
-
     const summary = formatStreamingToolSummary(
       resolvedName,
       partialFields,
       streamingViewPayload,
     );
 
+    const explicitStartedAtMs = earliestValidTimestamp(
+      num(candidate.startedAtMs),
+      num(candidate.startedAt),
+      num(meta?.startedAtMs),
+    );
+
     return {
       id: resolvedId,
       name: resolvedName,
       summary,
+      ...(streamingBrief ? { brief: streamingBrief } : {}),
+      ...(explicitStartedAtMs !== undefined
+        ? { startedAtMs: explicitStartedAtMs }
+        : {}),
       status: "running",
       streaming: true,
       durationMs: 0,
@@ -2725,6 +2804,8 @@ export function applySessionEvent(
     getTurnStarts(state).set(sessionId, num(payload.time) ?? Date.now());
     if (session && !session.archived) {
       session.status = "running";
+      session.hostState = "running";
+      delete session.lastTurnError;
       hooks?.onSessionRunning?.(sessionId, session.hostId);
       return true;
     }
@@ -2739,8 +2820,16 @@ export function applySessionEvent(
     if (state.pendingQuestionsBySession) {
       delete state.pendingQuestionsBySession[sessionId];
     }
+    const err = extractTurnEndError(payload);
+    const doneTs =
+      num(payload.time) ??
+      eventTimestamp ??
+      (hooks?.now ? hooks.now() : Date.now());
     recordTurnElapsed(state, sessionId, payload.time);
-    finishStreaming(state, sessionId);
+    finishStreaming(state, sessionId, {
+      terminalStatus: err ? "error" : "done",
+      nowMs: doneTs,
+    });
     hooks?.onMessagesMutated?.(sessionId);
     if (
       session &&
@@ -2748,15 +2837,14 @@ export function applySessionEvent(
       !aborting &&
       !isCancelledTurnEndPayload(payload)
     ) {
-      const doneTs =
-        num(payload.time) ??
-        eventTimestamp ??
-        (hooks?.now ? hooks.now() : Date.now());
       markTurnCompletedUnread(state, session, doneTs);
     }
     bumpDiffRevision(state, session?.hostId, session?.cwd);
-    const err = extractTurnEndError(payload);
     if (err) {
+      if (session && !session.archived) {
+        session.hostState = "error";
+        session.lastTurnError = err;
+      }
       recordScopedErrorOnState(state, {
         scope: "session",
         hostId: session?.hostId,
@@ -2766,6 +2854,10 @@ export function applySessionEvent(
       });
       appendErrorNotice(state, sessionId, err, batchSeq);
     } else {
+      if (session && !session.archived) {
+        session.hostState = "idle";
+        delete session.lastTurnError;
+      }
       clearSessionErrorsOnState(state, sessionId, { includeAction: true });
     }
     triggerGitRefresh(state, session, "turn/end", hooks, sessionId);
@@ -2819,7 +2911,7 @@ export function applySessionEvent(
     if (applied) hooks?.onMessagesMutated?.(sessionId);
     const toolName = resolveToolResultName(state, sessionId, payload, callId);
     let diffBumped = false;
-    if (toolName && FILE_MODIFYING_TOOL_NAME_RE.test(toolName)) {
+    if (toolName && isFileModifyingToolName(toolName)) {
       diffBumped = bumpDiffRevision(state, session?.hostId, session?.cwd);
     }
     if (toolName && SHELL_TOOL_NAME_RE.test(toolName)) {

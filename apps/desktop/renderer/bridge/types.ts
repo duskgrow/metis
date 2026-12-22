@@ -30,6 +30,7 @@ import type {
   HostSessionForkResponse,
   HostSessionRewindRequest,
   HostSessionRewindResponse,
+  HostSessionState,
   MetisCommandCategory,
   MetisElicitationAction,
   MetisNoticeSeverity,
@@ -274,6 +275,7 @@ export type {
   HostSessionForkResponse,
   HostSessionRewindRequest,
   HostSessionRewindResponse,
+  HostSessionState,
   MetisCommandCategory,
   MetisElicitationAction,
   MetisNoticeSeverity,
@@ -659,6 +661,8 @@ export interface SessionItem {
   readonly mcpServerNames?: readonly string[];
   draftAdditionalDirectories?: readonly string[];
   status: SessionStatus;
+  hostState?: HostSessionState;
+  lastTurnError?: string;
   unread: boolean;
   pinned: boolean;
   archived: boolean;
@@ -808,6 +812,11 @@ export interface RendererBridge {
   getSnapshot(): Promise<DesktopSnapshot>;
   refreshLiveState(): Promise<void>;
   selectSession(sessionId: string): Promise<void>;
+  /**
+   * Hydrate messages for a non-active session (e.g. an expanded child subagent) in the
+   * background without changing `activeSessionId` or switching the user's current view.
+   */
+  ensureSessionMessagesLoaded?(sessionId: string): Promise<void>;
   selectWorkspace(
     ctx: ActiveWorkspaceContext,
     opts?: { selectRecentSession?: boolean },

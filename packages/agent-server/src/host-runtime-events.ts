@@ -1,4 +1,13 @@
 import {
+  MUTATION_SLASH_COMMANDS,
+  PATCH_LIKE_TOOL_NAMES,
+  WRITE_LIKE_TOOL_NAMES,
+  classifyMetisToolKind,
+  extractToolBrief,
+  extractToolCommand,
+  isSubagentToolName,
+  mapDshPermissionPreset,
+  normalizeSubagentMode,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseHostSessionConfigOptionType,
@@ -13,16 +22,16 @@ import {
   parseMetisQuestionMode,
   parseMetisSessionArtifactKind,
   parseMetisSessionArtifactSource,
-  parseMetisToolKind,
   parseMetisToolViewPayload,
   sanitizeExternalElicitationUrl,
+  stripToolNamespace,
+  type ClassifyMetisToolKindInput,
   type HostElicitationFieldSchema,
   type HostElicitationFormSchema,
   type HostPermissionMode,
   type HostSessionConfigChoice,
   type HostSessionConfigOption,
   type HostSessionState,
-  type HostSessionSubagentMode,
   type HostSessionUsageSummary,
   type MetisCommandCategory,
   type MetisMessageAttachment,
@@ -45,7 +54,10 @@ import {
   type NormalizeAcpQuotaEventContext,
 } from './quota-mapper.ts'
 
+export { classifyMetisToolKind, type ClassifyMetisToolKindInput }
+
 export interface NormalizeAcpEventsContext extends NormalizeAcpQuotaEventContext {
+  readonly driverSessionId?: string
   readonly origin?: 'user' | 'subagent'
   readonly parentSessionId?: string
   readonly hasPriorMessages?: boolean
@@ -75,300 +87,12 @@ const MAX_TOOL_VIEW_SKILL_DESC_CHARS = 500
 const MAX_TOOL_VIEW_MCP_ARGS_KEYS = 20
 const MAX_TOOL_LOCATIONS = 8
 const MAX_TOOL_DIFF_CHARS = 8_000
-const MAX_TOOL_COMMAND_CHARS = 2_000
 const MAX_LCS_MATRIX_CELLS = 40_000
 const SYSTEM_REMINDER_RE = /<system-reminder>([\s\S]*?)<\/system-reminder>/gi
 const UUID_PREFIXED_TOOL_CALL_RE =
   /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i
-
-const MUTATION_SLASH_COMMANDS: ReadonlySet<string> = new Set([
-  'compact',
-  '压缩',
-  'clear',
-  'reset',
-  'new',
-  'model',
-  '模型',
-  'permission',
-  '权限',
-  'mode',
-  'plan',
-  '计划',
-  'rewind',
-  'undo',
-  'fork',
-  'archive',
-  'restore',
-  'delete',
-  'effort',
-  'reasoning',
-  'think',
-  'thinking',
-  'config',
-  'set',
-  'init',
-  'login',
-  'logout',
-  'rename',
-  'title',
-  'resume',
-  'cancel',
-  'stop',
-  'add-dir',
-  'remove-dir',
-])
-
-const ASK_USER_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'ask_user',
-  'askuser',
-  'ask_question',
-  'askquestion',
-  'ask_user_question',
-  'askuserquestion',
-  'user_input',
-  'request_user_input',
-  'elicitation',
-])
-
-const TODO_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'todo',
-  'todos',
-  'todo_write',
-  'todowrite',
-  'todo_read',
-  'todoread',
-  'write_todos',
-  'update_todos',
-  'update_plan',
-  'update_steps',
-  'task_create',
-  'taskcreate',
-  'task_update',
-  'taskupdate',
-  'task_list',
-  'tasklist',
-])
-
-const SUBAGENT_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'subagent',
-  'sub_agent',
-  'invoke_subagent',
-  'manage_subagents',
-  'spawn_agent',
-  'spawnagent',
-  'spawn_subagent',
-  'create_subagent',
-  'call_subagent',
-  'run_subagent',
-  'delegate_subagent',
-  'delegate_task',
-  'agent',
-  'task',
-])
-
-const FETCH_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'web',
-  'fetch',
-  'web_fetch',
-  'webfetch',
-  'web_search',
-  'websearch',
-  'search_web',
-  'fetch_url',
-  'read_url',
-  'read_url_content',
-  'http_request',
-  'curl',
-  'browse',
-  'open_url',
-])
-
-const READ_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'read',
-  'read_file',
-  'readfile',
-  'view_file',
-  'view_file_outline',
-  'view_code_item',
-  'cat',
-  'head',
-  'tail',
-  'open_file',
-  'get_file',
-  'read_notebook',
-  'notebook_read',
-  'notebookread',
-  'read_resource',
-  'read_terminal',
-])
-
-const EDIT_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'write',
-  'write_file',
-  'writefile',
-  'write_to_file',
-  'edit',
-  'edit_file',
-  'editfile',
-  'apply_patch',
-  'patch',
-  'str_replace',
-  'str_replace_editor',
-  'str_replace_based_edit_tool',
-  'replace_file_content',
-  'multi_replace_file_content',
-  'create_file',
-  'update_file',
-  'insert_text',
-  'notebook_edit',
-  'notebookedit',
-  'save_file',
-  'file_edit',
-  'file_write',
-])
-
-const WRITE_LIKE_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'write',
-  'write_file',
-  'writefile',
-  'write_to_file',
-  'create_file',
-  'save_file',
-  'file_write',
-])
-
-const PATCH_LIKE_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'apply_patch',
-  'patch',
-])
-
-const DELETE_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'delete',
-  'delete_file',
-  'deletefile',
-  'remove_file',
-  'remove',
-  'rm',
-  'unlink',
-])
-
-const MOVE_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'move',
-  'move_file',
-  'movefile',
-  'rename',
-  'rename_file',
-  'mv',
-])
-
-const SEARCH_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'fs_search',
-  'search',
-  'grep',
-  'grep_search',
-  'ripgrep',
-  'ripgrep_search',
-  'rg',
-  'glob',
-  'find',
-  'find_by_name',
-  'find_files',
-  'find_in_files',
-  'list_dir',
-  'list_files',
-  'ls',
-  'codebase_search',
-  'file_search',
-  'search_files',
-  'search_code',
-])
-
-const EXECUTE_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'bash',
-  'pwsh',
-  'powershell',
-  'zsh',
-  'fish',
-  'sh',
-  'shell',
-  'cmd',
-  'terminal',
-  'exec',
-  'execute',
-  'run_code',
-  'run_command',
-  'run_shell',
-  'run_shell_command',
-  'execute_command',
-  'command_status',
-  'send_command_input',
-  'shell_command',
-  'local_shell',
-  'exec_command',
-  'write_stdin',
-])
-
-const SKILL_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'skill',
-  'skills',
-  'load_skill',
-  'loadskill',
-  'use_skill',
-  'useskill',
-  'read_skill',
-  'readskill',
-  'invoke_skill',
-  'invokeskill',
-  'activate_skill',
-  'activateskill',
-  'get_skill',
-  'getskill',
-  'run_skill',
-  'runskill',
-])
-
-const THINK_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'think',
-  'thinking',
-  'sequential_thinking',
-  'sequentialthinking',
-  'plan',
-  'scratchpad',
-  'reason',
-  'reflect',
-])
-
-const RAW_TOOL_KIND_ALIASES: Readonly<Record<string, MetisToolKind>> = {
-  write: 'edit',
-  patch: 'edit',
-  replace: 'edit',
-  create: 'edit',
-  remove: 'delete',
-  rm: 'delete',
-  rename: 'move',
-  mv: 'move',
-  find: 'search',
-  grep: 'search',
-  glob: 'search',
-  list: 'search',
-  bash: 'execute',
-  shell: 'execute',
-  terminal: 'execute',
-  command: 'execute',
-  run: 'execute',
-  web: 'fetch',
-  http: 'fetch',
-  browser: 'fetch',
-  url: 'fetch',
-  thought: 'think',
-  reasoning: 'think',
-  plan: 'think',
-  question: 'ask_user',
-  ask: 'ask_user',
-  elicitation: 'ask_user',
-  todos: 'todo',
-  checklist: 'todo',
-}
+const DELEGATED_CHILD_ID_TEXT_RE =
+  /(?:conversation[_-]?id|child[_-]?session[_-]?id|subagent[_-]?session[_-]?id|session[_-]?id)["'\s:=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|acp-[^\s"'`},]+)/i
 
 const EFFORT_OPTION_IDS: ReadonlySet<string> = new Set([
   'thought_level',
@@ -385,21 +109,6 @@ const MODE_OPTION_IDS: ReadonlySet<string> = new Set([
 ])
 
 const MODEL_OPTION_IDS: ReadonlySet<string> = new Set(['model'])
-
-const VALID_SUBAGENT_MODES: ReadonlySet<string> = new Set<HostSessionSubagentMode>([
-  'one-shot',
-  'continuable',
-  'external',
-  'unknown',
-])
-
-function parseSubagentMode(raw: unknown): HostSessionSubagentMode | undefined {
-  if (typeof raw !== 'string') return undefined
-  const normalized = raw.trim().toLowerCase()
-  return VALID_SUBAGENT_MODES.has(normalized)
-    ? (normalized as HostSessionSubagentMode)
-    : undefined
-}
 
 function normalizeUsageSummary(raw: unknown): HostSessionUsageSummary | undefined {
   if (!isRecord(raw)) return undefined
@@ -584,25 +293,6 @@ export function mapAcpTrackedStateToHostState(
   }
 }
 
-function mapDshPresetToPermissionMode(preset: unknown): HostPermissionMode | undefined {
-  if (typeof preset !== 'string') return undefined
-  switch (preset.trim().toLowerCase()) {
-    case 'plan':
-    case 'read-only':
-      return 'plan'
-    case 'default':
-    case 'workspace-write':
-      return 'default'
-    case 'auto-edit':
-      return 'auto-edit'
-    case 'full-access':
-    case 'danger-full-access':
-      return 'full-access'
-    default:
-      return parseHostPermissionMode(preset)
-  }
-}
-
 function stripLeadingSlash(name: string): string {
   return name.trim().replace(/^\/+/, '')
 }
@@ -620,36 +310,69 @@ function truncateBoundedText(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars - 1)}…`
 }
 
-function stripToolNamespace(rawName: string): string {
-  const trimmed = rawName.trim()
-  const lower = trimmed.toLowerCase()
-  if (
-    lower.startsWith('mcp__') ||
-    lower.startsWith('mcp_') ||
-    lower.startsWith('mcp:') ||
-    lower.startsWith('mcp/')
-  ) {
+function extractDelegatedChildIdFromOutput(
+  value: unknown,
+  ownDriverSessionId: string | undefined,
+): string | undefined {
+  const isDistinct = (candidate: string | undefined): string | undefined => {
+    if (!candidate) return undefined
+    const trimmed = candidate.trim()
+    if (!trimmed) return undefined
+    if (ownDriverSessionId && trimmed.toLowerCase() === ownDriverSessionId.toLowerCase()) {
+      return undefined
+    }
     return trimmed
   }
-  const colonIdx = trimmed.lastIndexOf(':')
-  if (colonIdx >= 0 && colonIdx < trimmed.length - 1) {
-    return trimmed.slice(colonIdx + 1)
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return undefined
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed)
+        const fromJson = extractDelegatedChildIdFromOutput(parsed, ownDriverSessionId)
+        if (fromJson) return fromJson
+      } catch {
+        // Fall through to regex extraction.
+      }
+    }
+    const match = DELEGATED_CHILD_ID_TEXT_RE.exec(trimmed)
+    return isDistinct(match?.[1])
   }
-  const slashIdx = trimmed.lastIndexOf('/')
-  if (slashIdx >= 0 && slashIdx < trimmed.length - 1) {
-    return trimmed.slice(slashIdx + 1)
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = extractDelegatedChildIdFromOutput(item, ownDriverSessionId)
+      if (found) return found
+    }
+    return undefined
   }
-  return trimmed
-}
-
-function isMcpPrefixedToolName(name: string): boolean {
-  const lower = name.trim().toLowerCase()
-  return (
-    lower.startsWith('mcp__') ||
-    lower.startsWith('mcp_') ||
-    lower.startsWith('mcp:') ||
-    lower.startsWith('mcp/')
-  )
+  if (isRecord(value)) {
+    for (const key of [
+      'conversationId',
+      'conversation_id',
+      'childSessionId',
+      'child_session_id',
+      'subagentSessionId',
+      'subagent_session_id',
+      'sessionId',
+      'session_id',
+    ] as const) {
+      const candidate = isDistinct(optStr(value[key]))
+      if (candidate) return candidate
+    }
+    if (typeof value.text === 'string') {
+      const fromText = extractDelegatedChildIdFromOutput(value.text, ownDriverSessionId)
+      if (fromText) return fromText
+    }
+    if (value.content !== undefined) {
+      const fromContent = extractDelegatedChildIdFromOutput(value.content, ownDriverSessionId)
+      if (fromContent) return fromContent
+    }
+    if (value.output !== undefined) {
+      const fromOutput = extractDelegatedChildIdFromOutput(value.output, ownDriverSessionId)
+      if (fromOutput) return fromOutput
+    }
+  }
+  return undefined
 }
 
 function parseMcpToolMetadata(
@@ -714,73 +437,6 @@ function parseMcpToolMetadata(
     ...(mcpServer ? { mcpServer } : {}),
     ...(mcpTool ? { mcpTool } : {}),
   }
-}
-
-export interface ClassifyMetisToolKindInput {
-  readonly name?: string
-  readonly rawKind?: string
-  readonly isSubagent?: boolean
-  readonly mcpServer?: string
-}
-
-/**
- * Classify an ACP or DSH tool call into a canonical `MetisToolKind`.
- */
-export function classifyMetisToolKind(input: ClassifyMetisToolKindInput): MetisToolKind {
-  if (input.isSubagent === true) return 'subagent'
-
-  const rawName = optStr(input.name)
-  const strippedName = rawName ? stripToolNamespace(rawName) : undefined
-  const lowerName = strippedName?.toLowerCase()
-  const rawKindNormalized = optStr(input.rawKind)?.toLowerCase()
-
-  if (
-    optStr(input.mcpServer) !== undefined ||
-    rawKindNormalized === 'mcp' ||
-    (rawName !== undefined && isMcpPrefixedToolName(rawName)) ||
-    (strippedName !== undefined && isMcpPrefixedToolName(strippedName))
-  ) {
-    return 'mcp'
-  }
-
-  if (lowerName) {
-    if (ASK_USER_TOOL_NAMES.has(lowerName)) return 'ask_user'
-    if (TODO_TOOL_NAMES.has(lowerName)) return 'todo'
-    if (
-      SKILL_TOOL_NAMES.has(lowerName) ||
-      /(?:^|[:/._-])(load_skill|use_skill|invoke_skill|activate_skill|read_skill|run_skill)$/.test(
-        lowerName,
-      )
-    ) {
-      return 'skill'
-    }
-    if (
-      SUBAGENT_TOOL_NAMES.has(lowerName) ||
-      /(?:^|[:/._-])(invoke_subagent|spawn_agent|spawnagent|subagent|sub_agent)$/.test(lowerName)
-    ) {
-      return 'subagent'
-    }
-  }
-
-  if (rawKindNormalized && rawKindNormalized !== 'other' && rawKindNormalized !== 'unknown' && rawKindNormalized !== 'tool') {
-    const direct = parseMetisToolKind(rawKindNormalized)
-    if (direct && direct !== 'other') return direct
-    const aliased = RAW_TOOL_KIND_ALIASES[rawKindNormalized]
-    if (aliased) return aliased
-  }
-
-  if (lowerName) {
-    if (FETCH_TOOL_NAMES.has(lowerName)) return 'fetch'
-    if (READ_TOOL_NAMES.has(lowerName)) return 'read'
-    if (EDIT_TOOL_NAMES.has(lowerName)) return 'edit'
-    if (DELETE_TOOL_NAMES.has(lowerName)) return 'delete'
-    if (MOVE_TOOL_NAMES.has(lowerName)) return 'move'
-    if (SEARCH_TOOL_NAMES.has(lowerName)) return 'search'
-    if (EXECUTE_TOOL_NAMES.has(lowerName)) return 'execute'
-    if (THINK_TOOL_NAMES.has(lowerName)) return 'think'
-  }
-
-  return 'other'
 }
 
 function parseStructuredToolInput(rawInput: unknown): Record<string, unknown> | undefined {
@@ -1441,38 +1097,6 @@ function extractToolDiffPreview(options: {
   readonly fallbackPath?: string
 }): MetisToolDiffPreview | undefined {
   return extractToolDiffResult(options)?.preview
-}
-
-function extractCommandString(value: unknown): string | undefined {
-  if (typeof value === 'string') {
-    const trimmed = value.trim()
-    return trimmed.length > 0 ? truncateBoundedText(trimmed, MAX_TOOL_COMMAND_CHARS) : undefined
-  }
-  if (Array.isArray(value)) {
-    const parts = value.filter((item): item is string => typeof item === 'string' && item.length > 0)
-    if (parts.length > 0) {
-      return truncateBoundedText(parts.join(' ').trim(), MAX_TOOL_COMMAND_CHARS)
-    }
-  }
-  return undefined
-}
-
-function extractToolCommand(options: {
-  readonly explicitCommand?: unknown
-  readonly structuredInput?: Record<string, unknown>
-  readonly toolKind: MetisToolKind
-}): string | undefined {
-  const direct = extractCommandString(options.explicitCommand)
-  if (direct) return direct
-  if (options.toolKind !== 'execute' || !options.structuredInput) return undefined
-  return (
-    extractCommandString(options.structuredInput.command) ??
-    extractCommandString(options.structuredInput.cmd) ??
-    extractCommandString(options.structuredInput.CommandLine) ??
-    extractCommandString(options.structuredInput.command_line) ??
-    extractCommandString(options.structuredInput.script) ??
-    extractCommandString(options.structuredInput.code)
-  )
 }
 
 // ---------------------------------------------------------------------------
@@ -2401,6 +2025,7 @@ export interface BuildMetisToolViewPayloadInput {
   readonly toolKind: MetisToolKind
   readonly status: 'running' | 'done' | 'error'
   readonly summary?: string
+  readonly brief?: string
   readonly rawInput?: unknown
   readonly structuredInput?: Record<string, unknown>
   readonly rawOutput?: unknown
@@ -2725,6 +2350,7 @@ export function buildMetisToolViewPayload(
       return parseMetisToolViewPayload({
         kind: 'execute',
         command: resolvedCommand,
+        ...(input.brief ? { brief: input.brief } : {}),
         ...(cwd ? { cwd } : {}),
         ...(stdout !== undefined ? { stdout } : {}),
         ...(stderr !== undefined ? { stderr } : {}),
@@ -3276,6 +2902,8 @@ export function normalizeAcpEventsToMetis(
       readonly structuredInput?: Record<string, unknown>
       readonly locations?: readonly MetisToolLocation[]
       readonly command?: string
+      readonly brief?: string
+      readonly startedAtMs?: number
       readonly mcpServer?: string
       readonly mcpTool?: string
     }
@@ -3433,19 +3061,36 @@ export function normalizeAcpEventsToMetis(
         })
         const durationMs = finiteNumber(tool.durationMs) ?? finiteNumber(ev.durationMs)
         const exitCode = finiteNumber(tool.exitCode) ?? finiteNumber(ev.exitCode)
+        const startedAtMs =
+          priorCtx?.startedAtMs ??
+          finiteNumber(tool.startedAtMs) ??
+          finiteNumber(ev.startedAtMs) ??
+          timestampMs
         const parentToolCallId = extractParentToolCallId(tool, ev)
 
-        const rawOriginChildId =
+        const ownDriverSessionId = optStr(context?.driverSessionId)
+        const matchesOwnDriverSession = (candidate: string | undefined): boolean =>
+          Boolean(
+            candidate &&
+              ownDriverSessionId &&
+              candidate.toLowerCase() === ownDriverSessionId.toLowerCase(),
+          )
+
+        const explicitOriginChildId =
           optStr(tool.originChildSessionId) ??
           optStr(ev.originChildSessionId) ??
           optStr(tool.originChildDriverSessionId) ??
-          optStr(ev.originChildDriverSessionId) ??
-          extractUuidPrefixFromCallId(callId)
-        const candidateOriginChildSessionId = rawOriginChildId
-          ? resolveAcpChildSessionId(rawOriginChildId, context?.driverId)
-          : undefined
-        // Guard: on a child session's own stream, a UUID prefix matching the session itself
-        // is NOT a leaked nested child tool.
+          optStr(ev.originChildDriverSessionId)
+        const uuidPrefixedOriginId = extractUuidPrefixFromCallId(callId)
+        const rawOriginChildId =
+          explicitOriginChildId ??
+          (matchesOwnDriverSession(uuidPrefixedOriginId) ? undefined : uuidPrefixedOriginId)
+        const candidateOriginChildSessionId =
+          rawOriginChildId && !matchesOwnDriverSession(rawOriginChildId)
+            ? resolveAcpChildSessionId(rawOriginChildId, context?.driverId)
+            : undefined
+        // Guard: on a session's own stream (parent or child), a UUID prefix matching the
+        // session itself or its driverSessionId is NOT a leaked nested child tool.
         const originChildSessionId =
           candidateOriginChildSessionId &&
           candidateOriginChildSessionId !== sessionId &&
@@ -3463,14 +3108,28 @@ export function normalizeAcpEventsToMetis(
         } else {
           const refs = Array.isArray(tool.referencedSessionIds)
             ? tool.referencedSessionIds.filter(
-                (item): item is string => typeof item === 'string' && item.trim().length > 0,
+                (item): item is string =>
+                  typeof item === 'string' &&
+                  item.trim().length > 0 &&
+                  !matchesOwnDriverSession(item),
               )
             : []
+          const isDelegationNamed =
+            tool.isSubagentTool === true ||
+            ev.isSubagent === true ||
+            isSubagentToolName(name) ||
+            rawToolKind?.toLowerCase() === 'subagent'
           const rawDelegatedId =
             optStr(tool.delegatedChildSessionId) ??
             optStr(ev.delegatedChildSessionId) ??
             refs[0] ??
-            optStr(ev.childSessionId)
+            optStr(ev.childSessionId) ??
+            (isDelegationNamed
+              ? extractDelegatedChildIdFromOutput(
+                  rawOutput ?? textContent ?? tool.content ?? ev.content,
+                  ownDriverSessionId,
+                )
+              : undefined)
           if (tool.isSubagentTool === true || ev.isSubagent === true || rawDelegatedId !== undefined) {
             isSubagent = true
             if (rawDelegatedId) {
@@ -3487,6 +3146,7 @@ export function normalizeAcpEventsToMetis(
           name,
           ...(rawToolKind ? { rawKind: rawToolKind } : {}),
           ...(isSubagent !== undefined ? { isSubagent } : {}),
+          ...(delegatedChildSessionId ? { delegatedChildSessionId } : {}),
           ...(mcpServer ? { mcpServer } : {}),
         })
 
@@ -3519,6 +3179,15 @@ export function normalizeAcpEventsToMetis(
         })
         const effectiveLocations = locations.length > 0 ? locations : (priorCtx?.locations ?? [])
         const effectiveCommand = command ?? priorCtx?.command
+        const brief =
+          extractToolBrief({
+            explicitBrief: tool.brief ?? ev.brief,
+            structuredInput: effectiveStructuredInput,
+            title: tool.title,
+            summary,
+            command: effectiveCommand,
+            name,
+          }) ?? priorCtx?.brief
         const explicitViewPayload = parseMetisToolViewPayload(tool.viewPayload ?? ev.viewPayload)
         const viewPayload =
           explicitViewPayload ??
@@ -3527,6 +3196,7 @@ export function normalizeAcpEventsToMetis(
             toolKind,
             status,
             ...(summary ? { summary } : {}),
+            ...(brief ? { brief } : {}),
             ...(effectiveRawInput !== undefined ? { rawInput: effectiveRawInput } : {}),
             ...(effectiveStructuredInput ? { structuredInput: effectiveStructuredInput } : {}),
             ...(rawOutput !== undefined ? { rawOutput } : {}),
@@ -3557,6 +3227,8 @@ export function normalizeAcpEventsToMetis(
           ...(effectiveStructuredInput ? { structuredInput: effectiveStructuredInput } : {}),
           ...(effectiveLocations.length > 0 ? { locations: effectiveLocations } : {}),
           ...(effectiveCommand ? { command: effectiveCommand } : {}),
+          ...(brief ? { brief } : {}),
+          startedAtMs,
           ...(mcpServer ? { mcpServer } : {}),
           ...(mcpTool ? { mcpTool } : {}),
         })
@@ -3568,6 +3240,8 @@ export function normalizeAcpEventsToMetis(
           name,
           toolKind,
           ...(summary ? { summary } : {}),
+          ...(brief ? { brief } : {}),
+          startedAtMs,
           status,
           ...(inputPreview ? { inputPreview } : {}),
           ...(outputPreview ? { outputPreview } : {}),
@@ -3947,7 +3621,7 @@ export function normalizeAcpEventsToMetis(
         const state = rawState
           ? (parseHostSessionState(rawState) ?? mapAcpTrackedStateToHostState(rawState))
           : undefined
-        const subagentMode = parseSubagentMode(
+        const subagentMode = normalizeSubagentMode(
           ev.subagentMode ?? payloadRec?.subagentMode ?? payloadRec?.mode,
         )
         const stopReason = optStr(ev.stopReason)
@@ -4563,6 +4237,8 @@ export function normalizeDshEventsToMetis(
       readonly locations?: readonly MetisToolLocation[]
       readonly command?: string
       readonly summary?: string
+      readonly brief?: string
+      readonly startedAtMs?: number
       readonly mcpServer?: string
       readonly mcpTool?: string
     }
@@ -4697,11 +4373,21 @@ export function normalizeDshEventsToMetis(
             structuredInput,
             toolKind,
           })
+          const priorCtx = toolContextByCallId.get(tc.callId)
+          const startedAtMs = priorCtx?.startedAtMs ?? ev.timestampMs
+          const brief =
+            extractToolBrief({
+              structuredInput,
+              command,
+              name: tc.name,
+            }) ?? priorCtx?.brief
           toolContextByCallId.set(tc.callId, {
             ...(tc.arguments !== undefined ? { rawInput: tc.arguments } : {}),
             ...(structuredInput ? { structuredInput } : {}),
             ...(locations.length > 0 ? { locations } : {}),
             ...(command ? { command } : {}),
+            ...(brief ? { brief } : {}),
+            startedAtMs,
             ...(mcpServer ? { mcpServer } : {}),
             ...(mcpTool ? { mcpTool } : {}),
           })
@@ -4711,6 +4397,7 @@ export function normalizeDshEventsToMetis(
               name: tc.name,
               toolKind,
               status: 'running',
+              ...(brief ? { brief } : {}),
               ...(tc.arguments !== undefined ? { rawInput: tc.arguments } : {}),
               ...(structuredInput ? { structuredInput } : {}),
               locations,
@@ -4724,6 +4411,8 @@ export function normalizeDshEventsToMetis(
               callId: tc.callId,
               name: tc.name,
               toolKind,
+              ...(brief ? { brief } : {}),
+              startedAtMs,
               status: 'running',
               ...(inputPreview ? { inputPreview } : {}),
               ...(viewPayload !== undefined ? { viewPayload } : {}),
@@ -4810,6 +4499,22 @@ export function normalizeDshEventsToMetis(
           structuredInput,
           toolKind,
         })
+        const priorCtx = toolContextByCallId.get(callId)
+        const startedAtMs =
+          priorCtx?.startedAtMs ??
+          finiteNumber(data.startedAtMs) ??
+          finiteNumber(meta?.startedAtMs) ??
+          ev.timestampMs
+        const brief =
+          extractToolBrief({
+            explicitBrief:
+              data.brief ?? meta?.brief ?? data.description ?? meta?.description,
+            structuredInput,
+            title: data.title,
+            summary,
+            command,
+            name,
+          }) ?? priorCtx?.brief
         const viewPayload =
           parseMetisToolViewPayload(data.viewPayload ?? meta?.viewPayload) ??
           buildMetisToolViewPayload({
@@ -4817,6 +4522,7 @@ export function normalizeDshEventsToMetis(
             toolKind,
             status: 'running',
             ...(summary ? { summary } : {}),
+            ...(brief ? { brief } : {}),
             ...(rawInput !== undefined ? { rawInput } : {}),
             ...(structuredInput ? { structuredInput } : {}),
             ...(data.diff !== undefined
@@ -4836,6 +4542,8 @@ export function normalizeDshEventsToMetis(
           ...(locations.length > 0 ? { locations } : {}),
           ...(command ? { command } : {}),
           ...(summary ? { summary } : {}),
+          ...(brief ? { brief } : {}),
+          startedAtMs,
           ...(mcpServer ? { mcpServer } : {}),
           ...(mcpTool ? { mcpTool } : {}),
         })
@@ -4847,6 +4555,8 @@ export function normalizeDshEventsToMetis(
           name,
           toolKind,
           ...(summary ? { summary } : {}),
+          ...(brief ? { brief } : {}),
+          startedAtMs,
           status: 'running',
           ...(inputPreview ? { inputPreview } : {}),
           ...(viewPayload !== undefined ? { viewPayload } : {}),
@@ -4951,6 +4661,20 @@ export function normalizeDshEventsToMetis(
           locations.push({ path: diff.path })
         }
         const effectiveLocations = locations.length > 0 ? locations : (priorCtx?.locations ?? [])
+        const startedAtMs =
+          priorCtx?.startedAtMs ??
+          finiteNumber(meta?.startedAtMs) ??
+          finiteNumber(data.startedAtMs) ??
+          ev.timestampMs
+        const brief =
+          extractToolBrief({
+            explicitBrief:
+              data.brief ?? meta?.brief ?? data.description ?? meta?.description,
+            structuredInput: priorCtx?.structuredInput,
+            summary: priorCtx?.summary,
+            command: priorCtx?.command,
+            name,
+          }) ?? priorCtx?.brief
         const viewPayload =
           parseMetisToolViewPayload(data.viewPayload ?? meta?.viewPayload) ??
           buildMetisToolViewPayload({
@@ -4958,6 +4682,7 @@ export function normalizeDshEventsToMetis(
             toolKind,
             status: isError ? 'error' : 'done',
             ...(priorCtx?.summary ? { summary: priorCtx.summary } : {}),
+            ...(brief ? { brief } : {}),
             ...(priorCtx?.rawInput !== undefined ? { rawInput: priorCtx.rawInput } : {}),
             ...(priorCtx?.structuredInput ? { structuredInput: priorCtx.structuredInput } : {}),
             ...(rawOutput !== undefined ? { rawOutput } : {}),
@@ -4983,6 +4708,8 @@ export function normalizeDshEventsToMetis(
           callId,
           name,
           toolKind,
+          ...(brief ? { brief } : {}),
+          startedAtMs,
           status: isError ? 'error' : 'done',
           ...(outputPreview ? { outputPreview } : {}),
           ...(outputTail !== undefined ? { outputTail } : {}),
@@ -5104,7 +4831,7 @@ export function normalizeDshEventsToMetis(
       }
 
       case 'permission/preset': {
-        const permissionMode = mapDshPresetToPermissionMode(data.preset)
+        const permissionMode = mapDshPermissionPreset(data.preset)
         if (permissionMode) {
           out.push({
             ...base,

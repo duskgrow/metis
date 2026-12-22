@@ -753,10 +753,12 @@ test("4. DSH live subagent-originated tool calls route into parent delegation su
   assert.equal(updatedParent.nestedToolCalls?.[0]?.status, "done");
 });
 
-test("5. Old-server agy <uuid>:<innerId> client-side subagent fallback routes into parent subagentProgress with zero flat leakage + preserves viewPayload/outputTail", () => {
+test("5. Server-attributed agy originChildSessionId routes into parent subagentProgress + nestedToolCalls while parent UUID-prefixed tool calls stay top-level + preserves viewPayload/outputTail", () => {
   const parentUuid = "11111111-1111-4111-8111-111111111111";
   const childUuid = "22222222-2222-4222-8222-222222222222";
-  const parentSessionId = `acp-agy-${parentUuid}`;
+  // Deliberately omit parentUuid from parentSessionId to ensure parent UUID-prefixed
+  // calls are never misrouted into fabricated synthetic subagent cards.
+  const parentSessionId = "acp-agy-parent-session";
   const childSessionId = `acp-agy-sub-${childUuid}`;
 
   const state = makeTestState(parentSessionId, "acp:agy");
@@ -768,7 +770,7 @@ test("5. Old-server agy <uuid>:<innerId> client-side subagent fallback routes in
     lastSeq: 5,
     hasMore: false,
     events: [
-      // 1. Parent invokes subagent (old server emits delegation tool call)
+      // 1. Parent invokes subagent
       {
         seq: 1,
         sessionId: parentSessionId,
@@ -783,7 +785,7 @@ test("5. Old-server agy <uuid>:<innerId> client-side subagent fallback routes in
         delegatedChildSessionId: childSessionId,
         summary: "Explore codebase",
       },
-      // 2. Old server leaks child tool call WITHOUT originChildSessionId / delegatedChildSessionId / isSubagent
+      // 2. Server-attributed child tool call routes into parent delegation
       {
         seq: 2,
         sessionId: parentSessionId,
@@ -791,12 +793,13 @@ test("5. Old-server agy <uuid>:<innerId> client-side subagent fallback routes in
         timestampMs: 1100,
         kind: "tool_call",
         callId: `${childUuid}:call_child_grep_1`,
+        originChildSessionId: childSessionId,
         name: "grep_search",
         status: "running",
         summary: "grep foo",
         inputPreview: '{"pattern":"foo","path":"src/…',
       },
-      // 3. Child tool finishes (still no originChildSessionId)
+      // 3. Child tool finishes
       {
         seq: 3,
         sessionId: parentSessionId,
@@ -804,12 +807,13 @@ test("5. Old-server agy <uuid>:<innerId> client-side subagent fallback routes in
         timestampMs: 1250,
         kind: "tool_call",
         callId: `${childUuid}:call_child_grep_1`,
+        originChildSessionId: childSessionId,
         name: "grep_search",
         status: "done",
         summary: "grep foo",
         durationMs: 150,
       },
-      // 4. Parent's OWN tool call with parent's own UUID prefix must NOT be misrouted!
+      // 4. Parent's OWN tool call with parent driver's UUID prefix must NOT be misrouted!
       {
         seq: 4,
         sessionId: parentSessionId,
@@ -865,7 +869,7 @@ test("5. Old-server agy <uuid>:<innerId> client-side subagent fallback routes in
     ) ?? [];
   assert.deepEqual(blockIds, topIds);
 
-  // Child tool call routed cleanly into parent delegation's subagentProgress
+  // Child tool call routed cleanly into parent delegation's subagentProgress and nestedToolCalls
   const delegation = msg.toolCalls?.[0]!;
   assert.equal(delegation.subagentProgress?.totalSteps, 1);
   assert.equal(delegation.subagentProgress?.completedSteps, 1);
@@ -874,6 +878,12 @@ test("5. Old-server agy <uuid>:<innerId> client-side subagent fallback routes in
     delegation.subagentProgress?.recentSteps[0]?.id,
     `${childUuid}:call_child_grep_1`,
   );
+  assert.equal(delegation.nestedToolCalls?.length, 1);
+  assert.equal(
+    delegation.nestedToolCalls?.[0]?.id,
+    `${childUuid}:call_child_grep_1`,
+  );
+  assert.equal(delegation.nestedToolCalls?.[0]?.status, "done");
 
   // Parent's own bash tool preserves outputTail > 500-char outputPreview & streaming: true
   const ownBash = msg.toolCalls?.[1]!;

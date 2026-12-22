@@ -18,6 +18,7 @@ import {
   type AcpSessionEventEnvelope,
   type AcpSessionSummary,
 } from '../src/acp-service.ts'
+import { createAcpEngineRuntime } from '../src/host-runtime.ts'
 import { normalizeAcpEventsToMetis } from '../src/host-runtime-events.ts'
 
 interface FakeSubagentController {
@@ -600,11 +601,11 @@ describe('ACP subagents materialization, agy discovery/hydration, persistence, a
       }
       assert.deepEqual(
         poll3.events.map((e) => e.seq),
-        [4, 5],
+        [4, 5, 6],
       )
       assert.deepEqual(
         poll3.events.map((e) => e.event.kind),
-        ['tool_call', 'message_chunk'],
+        ['tool_call', 'message_chunk', 'state_update'],
       )
       const completedTool = poll3.events[0]?.event
       assert.equal(completedTool?.kind, 'tool_call')
@@ -930,7 +931,7 @@ describe('ACP subagents materialization, agy discovery/hydration, persistence, a
       }
       assert.deepEqual(
         evAfterRestart.events.map((e) => e.event.kind),
-        ['session_message', 'message_chunk'],
+        ['session_message', 'message_chunk', 'state_update'],
       )
 
       // sendPrompt (sync and async) rejected with HTTP 400 SUBAGENT_READ_ONLY
@@ -1287,5 +1288,226 @@ describe('ACP subagents materialization, agy discovery/hydration, persistence, a
       await service.dispose()
       safeRemoveTree(dir)
     }
+  })
+
+  it('keeps agy parent UUID-prefixed tool calls as normal parent tools and correlates delegatedChildSessionId from conversationId output & Role sync', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-agy-parent-uuid-'))
+    const workDir = join(dir, 'workspace')
+    const brainDir = join(dir, 'brain')
+    mkdirSync(workDir, { recursive: true })
+    mkdirSync(brainDir, { recursive: true })
+
+    let clock = 1_700_600_000_000
+    const parentDriverUuid = 'aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb'
+    const childDriverUuid1 = 'cccccccc-4444-5555-6666-dddddddddddd'
+    const childDriverUuid2 = 'eeeeeeee-7777-8888-9999-ffffffffffff'
+    const ctrl = createFakeSubagentAcpController(parentDriverUuid)
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      agyBrainDir: brainDir,
+      now: () => clock,
+      spawnImpl: () => ctrl.spawn(),
+    })
+
+    try {
+      const parent = await service.createSession({ driverId: 'agy', cwd: workDir })
+      const runtime = createAcpEngineRuntime(service)
+
+      // 1. Normal parent tool call prefixed with parentDriverUuid (must NOT become originChildSessionId)
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverUuid,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: `${parentDriverUuid}:step-1-read`,
+          name: 'read_file',
+          kind: 'read',
+          title: 'Read README',
+          status: 'in_progress',
+          rawInput: { Path: 'README.md' },
+        },
+      })
+      clock += 100
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverUuid,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'm-1',
+          content: { type: 'text', text: 'Inspecting workspace...' },
+        },
+      })
+      clock += 100
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverUuid,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: `${parentDriverUuid}:step-1-read`,
+          status: 'completed',
+          rawOutput: '# Metis',
+        },
+      })
+
+      // 2. Parent delegation tool call with parentDriverUuid prefix whose output contains child conversationId
+      clock += 100
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverUuid,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: `${parentDriverUuid}:step-2-delegate`,
+          name: 'invoke_subagent',
+          title: 'Launch auditor',
+          status: 'in_progress',
+          rawInput: { Role: 'Code Auditor', TypeName: 'research', Prompt: 'Audit code' },
+        },
+      })
+      clock += 100
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverUuid,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: `${parentDriverUuid}:step-2-delegate`,
+          status: 'completed',
+          rawOutput: { conversationId: childDriverUuid1, status: 'started' },
+        },
+      })
+
+      // 3. Second parent delegation tool call without conversationId in output (correlated via syncAgySubagentsForParent Role match)
+      clock += 100
+      ctrl.emitNotification('session/update', {
+        sessionId: parentDriverUuid,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: `${parentDriverUuid}:step-3-delegate-role`,
+          name: 'invoke_subagent',
+          title: 'Launch verifier',
+          status: 'in_progress',
+          rawInput: { Role: 'Unique Verifier', TypeName: 'verify', Prompt: 'Verify build' },
+        },
+      })
+
+      writeAgyBrainSubagent(
+        brainDir,
+        parentDriverUuid,
+        childDriverUuid2,
+        {
+          conversationId: childDriverUuid2,
+          state: 'SUBAGENT_STATE_ALIVE',
+          spawnStepIndex: 3,
+          createdAt: new Date(clock).toISOString(),
+          subagentDescriptor: { role: 'Unique Verifier', typeName: 'verify' },
+        },
+        [
+          {
+            step_index: 1,
+            type: 'SYSTEM_MESSAGE',
+            content: 'Verify build',
+            created_at: new Date(clock).toISOString(),
+          },
+        ],
+      )
+
+      await new Promise((r) => setTimeout(r, 40))
+      clock += 3_000
+      await service.hydrateSessionEvents(parent.sessionId)
+
+      const res = await runtime.getSessionEvents({ sessionId: parent.sessionId, sinceSeq: 0 })
+      const tools = res.events.filter((e) => e.kind === 'tool_call')
+
+      const readTool = tools.find((t) => t.callId === `${parentDriverUuid}:step-1-read`)
+      assert.ok(readTool && readTool.kind === 'tool_call')
+      assert.equal(readTool.status, 'done')
+      assert.equal(readTool.originChildSessionId, undefined)
+      assert.equal(readTool.isSubagent, undefined)
+      assert.equal(readTool.toolKind, 'read')
+
+      // Only ONE coalesced snapshot for step-1-read despite interleaved message_chunk!
+      assert.equal(
+        tools.filter((t) => t.callId === `${parentDriverUuid}:step-1-read`).length,
+        1,
+      )
+
+      const del1 = tools.find((t) => t.callId === `${parentDriverUuid}:step-2-delegate`)
+      assert.ok(del1 && del1.kind === 'tool_call')
+      assert.equal(del1.originChildSessionId, undefined)
+      assert.equal(del1.isSubagent, true)
+      assert.equal(del1.delegatedChildSessionId, makeAcpSubagentSessionId('agy', childDriverUuid1))
+
+      const del2 = tools.find((t) => t.callId === `${parentDriverUuid}:step-3-delegate-role`)
+      assert.ok(del2 && del2.kind === 'tool_call')
+      assert.equal(del2.originChildSessionId, undefined)
+      assert.equal(del2.isSubagent, true)
+      assert.equal(del2.delegatedChildSessionId, makeAcpSubagentSessionId('agy', childDriverUuid2))
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('coalesceSessionEvents supersedes stale in_progress tool snapshots across interleaved chunks while keeping seq monotonic', () => {
+    const coalesced = coalesceSessionEvents([
+      {
+        seq: 1,
+        timestamp: 1_000,
+        event: {
+          kind: 'tool_call',
+          sessionId: 's1',
+          tool: {
+            toolCallId: 'tc-interleaved',
+            name: 'run_command',
+            title: 'Run tests',
+            status: 'in_progress',
+            rawInput: { CommandLine: 'pnpm test' },
+          },
+        },
+      },
+      {
+        seq: 2,
+        timestamp: 1_100,
+        event: { kind: 'thought_chunk', sessionId: 's1', messageId: 't1', text: 'Waiting...' },
+      },
+      {
+        seq: 3,
+        timestamp: 1_200,
+        event: { kind: 'message_chunk', sessionId: 's1', role: 'assistant', messageId: 'm1', text: 'Running' },
+      },
+      {
+        seq: 4,
+        timestamp: 1_300,
+        event: { kind: 'usage', sessionId: 's1', usage: { inputTokens: 200 } },
+      },
+      {
+        seq: 5,
+        timestamp: 1_800,
+        event: {
+          kind: 'tool_call',
+          sessionId: 's1',
+          tool: {
+            toolCallId: 'tc-interleaved',
+            status: 'completed',
+            rawOutput: { exitCode: 0, output: 'ok' },
+            exitCode: 0,
+          },
+        },
+      },
+    ])
+
+    assert.equal(coalesced.length, 4)
+    assert.deepEqual(
+      coalesced.map((e) => ({ seq: e.seq, kind: e.event.kind })),
+      [
+        { seq: 2, kind: 'thought_chunk' },
+        { seq: 3, kind: 'message_chunk' },
+        { seq: 4, kind: 'usage' },
+        { seq: 5, kind: 'tool_call' },
+      ],
+    )
+    const finalTool = coalesced[3]
+    assert.equal(finalTool?.timestamp, 1_000)
+    assert.ok(finalTool?.event.kind === 'tool_call')
+    assert.equal(finalTool.event.tool.status, 'completed')
+    assert.equal(finalTool.event.tool.name, 'run_command')
+    assert.equal(finalTool.event.tool.title, 'Run tests')
+    assert.deepEqual(finalTool.event.tool.rawInput, { CommandLine: 'pnpm test' })
+    assert.equal(finalTool.event.tool.exitCode, 0)
   })
 })

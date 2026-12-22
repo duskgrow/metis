@@ -1,4 +1,9 @@
 import {
+  mapDshPermissionPreset,
+  normalizeSubagentMode as normalizeProtocolSubagentMode,
+  type HostSessionState,
+} from "@metis/protocol/runtime";
+import {
   isLikelyManagedWorktreePath,
   normalizeWorkspacePath,
   pathBaseName,
@@ -11,7 +16,6 @@ import {
   collectSubagentDescendantIds,
   propagateArchivedToDescendants,
 } from "./session-tree";
-import { mapDshPermissionPreset } from "./permission-modes";
 import type {
   DesktopSnapshot,
   DiffFileEntry,
@@ -248,27 +252,17 @@ export function stripOfflineWorkspacePathStatus(
   });
 }
 
-function normalizeSubagentMode(
+function normalizeSessionSubagentMode(
   raw: unknown,
 ): "one-shot" | "continuable" | "unknown" | undefined {
-  if (raw === "one-shot" || raw === "continuable" || raw === "unknown") {
-    return raw;
-  }
-  return undefined;
+  const mode = normalizeProtocolSubagentMode(raw);
+  return mode && mode !== "external" ? mode : undefined;
 }
 
 function normalizeSubagentChildMode(
   raw: unknown,
 ): "one-shot" | "continuable" | "external" | "unknown" {
-  if (
-    raw === "one-shot" ||
-    raw === "continuable" ||
-    raw === "external" ||
-    raw === "unknown"
-  ) {
-    return raw;
-  }
-  return "unknown";
+  return normalizeProtocolSubagentMode(raw) ?? "unknown";
 }
 
 export function parseSubagentTiming(
@@ -427,7 +421,7 @@ export function applySubagentProjectionsToSession(
 ): boolean {
   let changed = false;
   if (isRec(proj.subagent)) {
-    const mode = normalizeSubagentMode(proj.subagent.mode);
+    const mode = normalizeSessionSubagentMode(proj.subagent.mode);
     if (mode && session.subagentMode !== mode) {
       session.subagentMode = mode;
       changed = true;
@@ -495,7 +489,7 @@ export function normalizeSessions(
         : {};
     const origin = row.origin === "subagent" ? ("subagent" as const) : undefined;
     const projSub = isRec(proj.subagent) ? proj.subagent : null;
-    const subagentMode = normalizeSubagentMode(
+    const subagentMode = normalizeSessionSubagentMode(
       projSub?.mode ?? row.subagentMode,
     );
     const subagentLabel = str(projSub?.label) ?? str(row.subagentLabel);
@@ -575,6 +569,15 @@ export function normalizeSessions(
     const archived = ws.archivedIds.has(id) || row.archived === true;
     const pinned = ws.pinnedIds.has(id) || row.pinned === true;
     const running = row.running === true || row.status === "running";
+    const hasErrorState = row.state === "error" || row.status === "error";
+    const hostState: HostSessionState = archived
+      ? "archived"
+      : running
+        ? "running"
+        : hasErrorState
+          ? "error"
+          : "idle";
+    const lastTurnError = str(row.errorMessage) ?? str(row.lastError);
     const branch =
       str(row.branch) ?? str(proj.gitBranch) ?? str(proj.branch) ?? "";
     const modelSel = extractDshModelSelection(proj, row, {
@@ -615,6 +618,8 @@ export function normalizeSessions(
       ...(mainRepoRoot ? { mainRepoRoot } : {}),
       ...(!isWorktree && branch ? { baselineBranch: branch } : {}),
       status: archived ? "archived" : running ? "running" : "idle",
+      hostState,
+      ...(lastTurnError ? { lastTurnError } : {}),
       unread: false,
       pinned,
       archived,

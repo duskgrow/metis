@@ -2356,3 +2356,96 @@ test('normalizeAcpEventsToMetis and normalizeDshEventsToMetis lift 500-char loss
   assert.equal(dshRes.viewPayload.content.startsWith('export const n1 = 1'), true)
   assert.equal(dshRes.viewPayload.content.includes('export const n80 = 80'), true)
 })
+
+test('normalizeAcpEventsToMetis and normalizeDshEventsToMetis propagate brief, viewPayload.brief, and persistent startedAtMs', () => {
+  const acpEvents = normalizeAcpEventsToMetis(
+    'acp-agy-brief-1',
+    [
+      {
+        seq: 1,
+        timestampMs: 10_000,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'aaaaaaaa-0000-0000-0000-000000000001:tc-exec-1',
+            name: 'run_command',
+            title: 'Run protocol unit tests',
+            status: 'in_progress',
+            rawInput: { CommandLine: 'pnpm --filter @metis/protocol test', toolSummary: 'Run protocol unit tests' },
+          },
+        },
+      },
+      {
+        seq: 2,
+        timestampMs: 12_400,
+        event: {
+          kind: 'tool_call_update',
+          tool: {
+            toolCallId: 'aaaaaaaa-0000-0000-0000-000000000001:tc-exec-1',
+            status: 'completed',
+            exitCode: 0,
+            textContent: 'all tests passed',
+          },
+        },
+      },
+    ],
+    undefined,
+    {
+      driverId: 'agy',
+      driverSessionId: 'aaaaaaaa-0000-0000-0000-000000000001',
+    },
+  )
+
+  assert.equal(acpEvents.length, 2)
+  const acpStart = acpEvents[0]
+  const acpDone = acpEvents[1]
+  assert.ok(acpStart && acpStart.kind === 'tool_call')
+  assert.ok(acpDone && acpDone.kind === 'tool_call')
+  assert.equal(acpStart.originChildSessionId, undefined)
+  assert.equal(acpDone.originChildSessionId, undefined)
+  assert.equal(acpStart.brief, 'Run protocol unit tests')
+  assert.equal(acpDone.brief, 'Run protocol unit tests')
+  assert.equal(acpStart.startedAtMs, 10_000)
+  assert.equal(acpDone.startedAtMs, 10_000)
+  assert.equal(acpDone.timestampMs, 12_400)
+  assert.ok(acpDone.viewPayload && acpDone.viewPayload.kind === 'execute')
+  assert.equal(acpDone.viewPayload.brief, 'Run protocol unit tests')
+  assert.equal(acpDone.viewPayload.command, 'pnpm --filter @metis/protocol test')
+
+  const dshEvents = normalizeDshEventsToMetis('dsh-brief-1', [
+    {
+      type: 'tool/call',
+      seq: 1,
+      time: 50_000,
+      data: {
+        callId: 'dsh-exec-1',
+        name: 'bash',
+        arguments: { command: 'git status -sb', description: 'Inspect git working tree' },
+      },
+    },
+    {
+      type: 'tool/result',
+      seq: 2,
+      time: 50_900,
+      data: {
+        callId: 'dsh-exec-1',
+        content: [{ type: 'text', text: '## main' }],
+        meta: { exitCode: 0, durationMs: 900 },
+      },
+    },
+  ])
+
+  assert.equal(dshEvents.length, 2)
+  const dshStart = dshEvents[0]
+  const dshDone = dshEvents[1]
+  assert.ok(dshStart && dshStart.kind === 'tool_call')
+  assert.ok(dshDone && dshDone.kind === 'tool_call')
+  assert.equal(dshStart.brief, 'Inspect git working tree')
+  assert.equal(dshDone.brief, 'Inspect git working tree')
+  assert.equal(dshStart.startedAtMs, 50_000)
+  assert.equal(dshDone.startedAtMs, 50_000)
+  assert.equal(dshDone.timestampMs, 50_900)
+  assert.ok(dshDone.viewPayload && dshDone.viewPayload.kind === 'execute')
+  assert.equal(dshDone.viewPayload.brief, 'Inspect git working tree')
+  assert.equal(dshDone.viewPayload.command, 'git status -sb')
+})

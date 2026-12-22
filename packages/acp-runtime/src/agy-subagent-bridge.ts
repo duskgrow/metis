@@ -45,6 +45,10 @@ export interface ReadAgySubagentTranscriptOptions {
   readonly brainDir?: string
   readonly parentDriverSessionId?: string
   readonly sessionId?: string
+  /** Hint from caller that this subagent is already settled (`idle` or `error`). */
+  readonly settled?: boolean
+  /** Optional stop reason when settled (e.g. `'cancelled'`, `'error'`, `'end_turn'`). */
+  readonly stopReason?: string
 }
 
 export interface AgySubagentTranscriptEntry {
@@ -59,7 +63,115 @@ const REPLY_PREVIEW_MAX_CHARS = 240
 const BACKGROUND_TASK_STARTED_RE =
   /Tool is running as a background task with task id:\s*([^\s\n]+)/i
 const BACKGROUND_TASK_FINISHED_RE =
-  /Task id "([^"]+)"\s+(?:finished|was\s+cancel(?:l)?ed)\s+with result:\s*/i
+  /Task id "([^"]+)"\s+(?:finished|completed|failed|exited|terminated|was\s+cancel(?:l)?ed|was\s+killed)\s+with result:\s*/i
+const BACKGROUND_TASK_MANAGE_SETTLED_RE =
+  /(?:Task(?:\s+id)?\s+["']?([^\s"':]+)["']?\s+(?:was\s+)?(?:killed|cancel(?:l)?ed|stopped|completed|finished|exited|failed|terminated|not\s+found)|(?:killed|cancel(?:l)?ed|stopped)\s+task(?:\s+id)?\s+["']?([^\s"':]+)["']?)/gi
+const GENERIC_TOOL_RESULT_TYPES = new Set([
+  'GENERIC',
+  'TOOL_RESULT',
+  'TOOL_RESPONSE',
+  'FUNCTION_RESPONSE',
+])
+const NON_TOOL_RESULT_TYPES = new Set([
+  'SYSTEM_MESSAGE',
+  'USER_MESSAGE',
+  'ERROR_MESSAGE',
+  'PLANNER_RESPONSE',
+  'DONE',
+  'COMPLETED',
+  'THOUGHT',
+])
+const HOUSEKEEPING_TOOL_NAMES = new Set(['manage_task', 'send_message'])
+
+function extractExplicitTaskStatus(text: string): string | undefined {
+  const match = /(?:^|\r?\n)\s*Status:\s*([A-Z_]+)\b/i.exec(text)
+  return match?.[1]?.toUpperCase()
+}
+
+function isManageTaskSettledOutput(text: string): boolean {
+  const explicit = extractExplicitTaskStatus(text)
+  if (explicit) {
+    if (
+      explicit === 'RUNNING' ||
+      explicit === 'PENDING' ||
+      explicit === 'IN_PROGRESS' ||
+      explicit === 'QUEUED'
+    ) {
+      return false
+    }
+    if (
+      explicit === 'DONE' ||
+      explicit === 'COMPLETED' ||
+      explicit === 'FINISHED' ||
+      explicit === 'FAILED' ||
+      explicit === 'ERROR' ||
+      explicit === 'KILLED' ||
+      explicit === 'CANCELLED' ||
+      explicit === 'CANCELED' ||
+      explicit === 'STOPPED' ||
+      explicit === 'EXITED' ||
+      explicit === 'TERMINATED'
+    ) {
+      return true
+    }
+  }
+  return /\b(?:killed|cancel(?:l)?ed|completed|finished|exited|failed|terminated|stopped|not\s+found|no\s+longer\s+running)\b|Command exited with code/i.test(
+    text,
+  )
+}
+
+function isManageTaskCancelOutput(text: string): boolean {
+  const explicit = extractExplicitTaskStatus(text)
+  if (explicit) {
+    return explicit === 'KILLED' || explicit === 'CANCELLED' || explicit === 'CANCELED' || explicit === 'STOPPED'
+  }
+  return /\b(?:killed|cancel(?:l)?ed|stopped)\b/i.test(text)
+}
+
+function extractManageTaskArgs(args: unknown): {
+  readonly action?: string
+  readonly taskId?: string
+} {
+  if (!isRec(args)) return {}
+  const action = (str(args.Action) ?? str(args.action))?.toLowerCase()
+  const taskId = str(args.TaskId) ?? str(args.taskId) ?? str(args.task_id)
+  return {
+    ...(action ? { action } : {}),
+    ...(taskId ? { taskId } : {}),
+  }
+}
+
+function collectSettledTaskIdsFromText(text: string): string[] {
+  const ids: string[] = []
+  const finished = BACKGROUND_TASK_FINISHED_RE.exec(text)
+  if (finished?.[1]) ids.push(finished[1])
+  BACKGROUND_TASK_MANAGE_SETTLED_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = BACKGROUND_TASK_MANAGE_SETTLED_RE.exec(text)) !== null) {
+    const id = match[1] ?? match[2]
+    if (id) ids.push(id)
+  }
+  return ids
+}
+
+function isToolResultEntry(entry: Rec, type: string, source: string): boolean {
+  if (GENERIC_TOOL_RESULT_TYPES.has(type)) return true
+  if (!type || NON_TOOL_RESULT_TYPES.has(type)) return false
+  if (source === 'USER') return false
+  return (
+    entry.tool_call_id !== undefined ||
+    entry.call_id !== undefined ||
+    entry.toolCallId !== undefined ||
+    entry.callId !== undefined ||
+    entry.tool_name !== undefined ||
+    entry.toolName !== undefined ||
+    entry.exit_code !== undefined ||
+    entry.duration_ms !== undefined ||
+    type === 'MANAGE_TASK' ||
+    type.endsWith('_RESULT') ||
+    type.endsWith('_RESPONSE')
+  )
+}
 
 const isRec = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v)
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
@@ -171,6 +283,7 @@ interface TranscriptSummary {
   readonly lastError?: string
   readonly completedTurn: boolean
   readonly terminalError?: string
+  readonly hasActiveTurnAfterReply?: boolean
 }
 
 async function resolveTranscriptPath(brainDir: string, childDriverSessionId: string): Promise<string | undefined> {
@@ -190,6 +303,7 @@ async function resolveTranscriptPath(brainDir: string, childDriverSessionId: str
 async function inspectTranscriptSummary(
   brainDir: string,
   childDriverSessionId: string,
+  latestReplyTimestampMs?: number,
 ): Promise<TranscriptSummary> {
   const transcriptPath = await resolveTranscriptPath(brainDir, childDriverSessionId)
   if (!transcriptPath) {
@@ -220,6 +334,9 @@ async function inspectTranscriptSummary(
   let lastCreatedAtMs: number | undefined
   let lastEntry: Rec | undefined
   let sentMessageToParent = false
+  let sentMessageInCurrentTurn = false
+  let lastSendMessageLine = -1
+  let lastBgTaskStartedLine = -1
   let lastModel: string | undefined
   let uncachedInputTokens = 0
   let sawInputTokens = false
@@ -232,6 +349,9 @@ async function inspectTranscriptSummary(
   let latestContextUsedTokens: number | undefined
   let turnCount = 0
   const pendingBackgroundTasks = new Set<string>()
+  let lastManageTaskCall: { readonly action?: string; readonly taskId?: string } | undefined
+  let sawNewTurnAfterReply = false
+  let lineIndex = 0
 
   for (const line of rawText.split(/\r?\n/)) {
     const trimmed = line.trim()
@@ -244,12 +364,30 @@ async function inspectTranscriptSummary(
       continue
     }
     if (!isRec(parsed)) continue
+    lineIndex += 1
     const ts = parseTimestampMs(parsed.created_at) ?? parseTimestampMs(parsed.timestamp)
     if (ts !== undefined) {
       if (firstCreatedAtMs === undefined) firstCreatedAtMs = ts
       lastCreatedAtMs = ts
     }
-    if (str(parsed.type)?.toUpperCase() === 'PLANNER_RESPONSE') {
+    const entryType = str(parsed.type)?.toUpperCase() ?? ''
+    const entrySource = str(parsed.source)?.toUpperCase() ?? ''
+    const entryStatus = str(parsed.status)?.toUpperCase()
+    const entryContent = typeof parsed.content === 'string' ? parsed.content : ''
+    const afterReply =
+      latestReplyTimestampMs !== undefined && ts !== undefined && ts > latestReplyTimestampMs
+
+    if (entryType === 'SYSTEM_MESSAGE' || entrySource === 'USER') {
+      const isBgNotice = BACKGROUND_TASK_FINISHED_RE.test(entryContent)
+      if (!isBgNotice && entryContent.trim().length > 0 && sentMessageInCurrentTurn) {
+        sentMessageInCurrentTurn = false
+      }
+      if (afterReply && !isBgNotice && entryContent.trim().length > 0) {
+        sawNewTurnAfterReply = true
+      }
+    }
+
+    if (entryType === 'PLANNER_RESPONSE') {
       turnCount += 1
       const entryModel = str(parsed.model)
       if (entryModel) lastModel = entryModel
@@ -283,22 +421,75 @@ async function inspectTranscriptSummary(
           latestContextUsedTokens = Math.round(stepContext)
         }
       }
-    }
-    if (Array.isArray(parsed.tool_calls)) {
-      for (const tc of parsed.tool_calls) {
-        if (isRec(tc) && str(tc.name) === 'send_message') {
-          sentMessageToParent = true
+      const plannerToolNames = Array.isArray(parsed.tool_calls)
+        ? parsed.tool_calls
+            .filter((tc): tc is Rec => isRec(tc))
+            .map((tc) => str(tc.name)?.toLowerCase())
+            .filter((n): n is string => Boolean(n))
+        : []
+      const hasSubstantiveToolCall = plannerToolNames.some((n) => !HOUSEKEEPING_TOOL_NAMES.has(n))
+      const isActivelyRunningPlanner =
+        entryStatus === 'RUNNING' || entryStatus === 'IN_PROGRESS'
+      if (sentMessageInCurrentTurn && (hasSubstantiveToolCall || isActivelyRunningPlanner)) {
+        sentMessageInCurrentTurn = false
+      }
+      if (afterReply) {
+        if (hasSubstantiveToolCall || isActivelyRunningPlanner) {
+          sawNewTurnAfterReply = true
         }
       }
     }
+
+    if (Array.isArray(parsed.tool_calls)) {
+      for (const tc of parsed.tool_calls) {
+        if (!isRec(tc)) continue
+        const tcName = str(tc.name)?.toLowerCase()
+        if (tcName === 'send_message') {
+          sentMessageToParent = true
+          sentMessageInCurrentTurn = true
+          lastSendMessageLine = lineIndex
+        } else if (tcName === 'manage_task') {
+          const mt = extractManageTaskArgs(tc.args)
+          lastManageTaskCall = mt
+          if (
+            mt.taskId &&
+            (mt.action === 'kill' || mt.action === 'cancel' || mt.action === 'stop')
+          ) {
+            pendingBackgroundTasks.delete(mt.taskId)
+          }
+        }
+      }
+    }
+
     // Long-running commands execute asynchronously in agy ("background tasks").
     // Track their lifetime by task id so a "Waiting for ..." planner response
-    // does not prematurely look like a completed turn while a task still runs.
-    const entryContent = typeof parsed.content === 'string' ? parsed.content : ''
+    // does not prematurely look like a completed turn while a task still runs,
+    // while clearing tasks settled by completion notices or manage_task calls.
     const startedTaskId = entryContent.match(BACKGROUND_TASK_STARTED_RE)?.[1]
-    if (startedTaskId) pendingBackgroundTasks.add(startedTaskId)
-    const finishedTaskId = entryContent.match(BACKGROUND_TASK_FINISHED_RE)?.[1]
-    if (finishedTaskId) pendingBackgroundTasks.delete(finishedTaskId)
+    if (startedTaskId) {
+      pendingBackgroundTasks.add(startedTaskId)
+      lastBgTaskStartedLine = lineIndex
+    }
+    for (const settledId of collectSettledTaskIdsFromText(entryContent)) {
+      pendingBackgroundTasks.delete(settledId)
+    }
+    if (lastManageTaskCall && isToolResultEntry(parsed, entryType, entrySource)) {
+      if (
+        lastManageTaskCall.taskId &&
+        (lastManageTaskCall.action === 'kill' ||
+          lastManageTaskCall.action === 'cancel' ||
+          lastManageTaskCall.action === 'stop' ||
+          isManageTaskSettledOutput(entryContent))
+      ) {
+        pendingBackgroundTasks.delete(lastManageTaskCall.taskId)
+      } else if (
+        lastManageTaskCall.action === 'list' &&
+        /no\s+(?:running|active)\s+tasks|0\s+running\s+tasks|\[\s*\]/i.test(entryContent)
+      ) {
+        pendingBackgroundTasks.clear()
+      }
+      lastManageTaskCall = undefined
+    }
     lastEntry = parsed
   }
 
@@ -337,6 +528,7 @@ async function inspectTranscriptSummary(
   }
 
   const lastType = str(lastEntry.type)?.toUpperCase()
+  const lastSource = str(lastEntry.source)?.toUpperCase() ?? ''
   const lastStatus = str(lastEntry.status)?.toUpperCase()
   const lastHasContent = typeof lastEntry.content === 'string' && lastEntry.content.trim().length > 0
   const lastHasToolCalls = Array.isArray(lastEntry.tool_calls) && lastEntry.tool_calls.length > 0
@@ -347,14 +539,24 @@ async function inspectTranscriptSummary(
     (lastType === 'PLANNER_RESPONSE' && (lastStatus === 'ERROR' || lastStatus === 'FAILED')) ||
     (lastStatus === 'FAILED' && Boolean(lastError))
 
+  const sentFinalReplyAfterBgTask =
+    sentMessageInCurrentTurn && lastSendMessageLine > lastBgTaskStartedLine
+  const hasUnresolvedBgTasks = pendingBackgroundTasks.size > 0 && !sentFinalReplyAfterBgTask
+
+  const lastIsSettledToolResult =
+    lastType !== undefined &&
+    isToolResultEntry(lastEntry, lastType, lastSource) &&
+    (lastStatus === 'DONE' || lastStatus === 'COMPLETED')
+
   const isTerminalDone =
     !isTerminalError &&
-    pendingBackgroundTasks.size === 0 &&
+    !hasUnresolvedBgTasks &&
     ((lastType === 'PLANNER_RESPONSE' &&
       (lastStatus === 'DONE' || lastStatus === 'COMPLETED') &&
       !lastHasToolCalls) ||
-      (sentMessageToParent && lastType === 'GENERIC' && (lastStatus === 'DONE' || lastStatus === 'COMPLETED')) ||
-      (lastType === 'DONE' || lastType === 'COMPLETED'))
+      (sentMessageInCurrentTurn && lastIsSettledToolResult) ||
+      lastType === 'DONE' ||
+      lastType === 'COMPLETED')
 
   return {
     exists: true,
@@ -370,6 +572,7 @@ async function inspectTranscriptSummary(
     ...(lastError ? { lastError } : {}),
     completedTurn: isTerminalDone,
     ...(isTerminalError ? { terminalError: lastError ?? 'Subagent execution failed' } : {}),
+    ...(sawNewTurnAfterReply ? { hasActiveTurnAfterReply: true } : {}),
   }
 }
 
@@ -455,7 +658,11 @@ export async function discoverAgySubagents(
     )
     const latestSystemNotice = systemNotices.length > 0 ? systemNotices[systemNotices.length - 1] : undefined
 
-    const transcript = await inspectTranscriptSummary(brainDir, childDriverSessionId)
+    const transcript = await inspectTranscriptSummary(
+      brainDir,
+      childDriverSessionId,
+      latestReply?.timestampMs,
+    )
 
     const createdAtMs =
       parseIsoMs(rawObj.createdAt) ??
@@ -479,9 +686,8 @@ export async function discoverAgySubagents(
 
     const upperRawState = rawState?.toUpperCase()
     const hasNewerActiveTranscriptAfterReply =
-      latestReply?.timestampMs !== undefined &&
-      transcript.lastCreatedAtMs !== undefined &&
-      transcript.lastCreatedAtMs > latestReply.timestampMs &&
+      latestReply !== undefined &&
+      transcript.hasActiveTurnAfterReply === true &&
       !transcript.completedTurn &&
       !transcript.terminalError
 
@@ -563,9 +769,60 @@ export async function discoverAgySubagents(
 
 interface PendingToolCall {
   readonly toolCallId: string
+  readonly rawCallId?: string
   readonly name: string
   readonly args: unknown
   readonly title?: string
+  readonly stepIndex: number
+}
+
+function normalizeToolNameKey(name: string): string {
+  return name.trim().toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+function matchAndRemovePendingTool(
+  entry: Rec,
+  type: string,
+  source: string,
+  pendingTools: PendingToolCall[],
+): PendingToolCall | undefined {
+  if (pendingTools.length === 0) return undefined
+
+  const entryCallId =
+    str(entry.tool_call_id) ??
+    str(entry.call_id) ??
+    str(entry.toolCallId) ??
+    str(entry.callId)
+  if (entryCallId) {
+    const idx = pendingTools.findIndex(
+      (t) => t.rawCallId === entryCallId || t.toolCallId === entryCallId,
+    )
+    if (idx >= 0) return pendingTools.splice(idx, 1)[0]
+  }
+
+  const explicitToolName =
+    str(entry.tool_name) ??
+    str(entry.toolName) ??
+    str(entry.name) ??
+    (type && !GENERIC_TOOL_RESULT_TYPES.has(type) && !NON_TOOL_RESULT_TYPES.has(type)
+      ? type
+      : undefined)
+  if (explicitToolName) {
+    const lowerTarget = explicitToolName.toLowerCase()
+    const normTarget = normalizeToolNameKey(explicitToolName)
+    const idx = pendingTools.findIndex(
+      (t) =>
+        t.name.toLowerCase() === lowerTarget ||
+        (normTarget.length > 0 && normalizeToolNameKey(t.name) === normTarget),
+    )
+    if (idx >= 0) return pendingTools.splice(idx, 1)[0]
+  }
+
+  if (isToolResultEntry(entry, type, source)) {
+    return pendingTools.shift()
+  }
+
+  return undefined
 }
 
 function summarizeToolTitle(name: string, args: unknown): string {
@@ -669,6 +926,13 @@ export async function readAgySubagentTranscriptEntries(
   }
   let hasFinalAssistantMessage = false
   let hasChildReplyMessage = false
+  let hasReplyInCurrentTurn = false
+  let inboxReplyAppended = false
+  let lastSendMessageLine = -1
+  let lastBgTaskStartedLine = -1
+  let isTerminalError = false
+  let terminalError: string | undefined
+  let lastEntryIsTerminalDone = false
   let uncachedInputTokens = 0
   let sawInputTokens = false
   let cacheReadTokens = 0
@@ -680,6 +944,95 @@ export async function readAgySubagentTranscriptEntries(
   let latestContextUsedTokens: number | undefined
   let lastEntryTs: number | undefined
 
+  const pendingTools: PendingToolCall[] = []
+  const backgroundTools = new Map<string, PendingToolCall>()
+
+  const emitSettledTool = (
+    pending: PendingToolCall,
+    toolStatus: AcpToolCallSnapshot['status'],
+    eventTs: number | undefined,
+    extra?: {
+      readonly textContent?: string
+      readonly durationMs?: number
+      readonly exitCode?: number
+      readonly rawOutput?: unknown
+    },
+  ): void => {
+    pushEvent(
+      {
+        kind: 'tool_call',
+        sessionId: targetSessionId,
+        tool: {
+          toolCallId: pending.toolCallId,
+          name: pending.name,
+          ...(pending.title ? { title: pending.title } : {}),
+          status: toolStatus,
+          ...(pending.args !== undefined ? { rawInput: pending.args } : {}),
+          ...(extra?.rawOutput !== undefined ? { rawOutput: extra.rawOutput } : {}),
+          ...(extra?.textContent ? { textContent: extra.textContent } : {}),
+          ...(extra?.durationMs !== undefined ? { durationMs: extra.durationMs } : {}),
+          ...(extra?.exitCode !== undefined ? { exitCode: extra.exitCode } : {}),
+        },
+      },
+      eventTs,
+    )
+  }
+
+  const settleBackgroundTaskById = (
+    taskId: string,
+    resultText: string | undefined,
+    eventTs: number | undefined,
+    optsBg?: {
+      readonly cancelled?: boolean
+      readonly entryDurationMs?: number
+    },
+  ): boolean => {
+    const pending = backgroundTools.get(taskId)
+    if (!pending) return false
+    backgroundTools.delete(taskId)
+    const trimmedResult = resultText?.trim()
+    const exitCodeMatch = trimmedResult?.match(/Command exited with code (-?\d+)/i)
+    const bgExitCode = exitCodeMatch ? Number(exitCodeMatch[1]) : undefined
+    const bgDurationMs =
+      optsBg?.entryDurationMs ?? (trimmedResult ? parseDurationLineMs(trimmedResult) : undefined)
+    const explicitTaskStatus = trimmedResult ? extractExplicitTaskStatus(trimmedResult) : undefined
+    const cancelled =
+      optsBg?.cancelled === true ||
+      (trimmedResult ? isManageTaskCancelOutput(trimmedResult) : false)
+    const explicitSuccess =
+      explicitTaskStatus === 'DONE' ||
+      explicitTaskStatus === 'COMPLETED' ||
+      explicitTaskStatus === 'FINISHED'
+    const explicitFailure =
+      explicitTaskStatus === 'FAILED' || explicitTaskStatus === 'ERROR'
+    const failed =
+      !cancelled &&
+      (explicitFailure ||
+        (bgExitCode !== undefined && bgExitCode !== 0) ||
+        (!explicitSuccess &&
+          trimmedResult !== undefined &&
+          /terminated by signal|command was terminated|\bfailed\b/i.test(trimmedResult)))
+    const toolStatus: AcpToolCallSnapshot['status'] = cancelled
+      ? 'cancelled'
+      : failed
+        ? 'failed'
+        : 'completed'
+    emitSettledTool(pending, toolStatus, eventTs, {
+      ...(trimmedResult ? { textContent: trimmedResult } : {}),
+      ...(bgDurationMs !== undefined ? { durationMs: bgDurationMs } : {}),
+      ...(bgExitCode !== undefined ? { exitCode: bgExitCode } : {}),
+      ...(bgExitCode !== undefined || trimmedResult
+        ? {
+            rawOutput: {
+              ...(trimmedResult ? { output: trimmedResult } : {}),
+              ...(bgExitCode !== undefined ? { exitCode: bgExitCode } : {}),
+            },
+          }
+        : {}),
+    })
+    return true
+  }
+
   if (transcriptPath) {
     let rawText = ''
     try {
@@ -688,9 +1041,14 @@ export async function readAgySubagentTranscriptEntries(
       rawText = ''
     }
 
-    const pendingTools: PendingToolCall[] = []
-    const backgroundTools = new Map<string, PendingToolCall>()
     let sawFirstSystemMessage = false
+    let lineIndex = 0
+    let lastParsedType = ''
+    let lastParsedSource = ''
+    let lastParsedStatus: string | undefined
+    let lastParsedHasToolCalls = false
+    let lastParsedError: string | undefined
+    let lastParsedEntry: Rec | undefined
 
     for (const line of rawText.split(/\r?\n/)) {
       const trimmed = line.trim()
@@ -703,6 +1061,7 @@ export async function readAgySubagentTranscriptEntries(
         continue
       }
       if (!isRec(entry)) continue
+      lineIndex += 1
 
       const completedTs = parseTimestampMs(entry.completed_at) ?? parseTimestampMs(entry.finished_at)
       const parsedTs =
@@ -722,49 +1081,34 @@ export async function readAgySubagentTranscriptEntries(
       const errorText = str(entry.error)
       const exitCode = num(entry.exit_code)
 
+      lastParsedEntry = entry
+      lastParsedType = type
+      lastParsedSource = source
+      lastParsedStatus = status
+      lastParsedHasToolCalls = Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0
+      lastParsedError = errorText
+
       if (type === 'SYSTEM_MESSAGE' || (source === 'USER' && content !== undefined)) {
+        const isBgNotice = Boolean(content && BACKGROUND_TASK_FINISHED_RE.test(content))
+        if (!isBgNotice && content && content.trim() && hasReplyInCurrentTurn) {
+          hasReplyInCurrentTurn = false
+        }
         if (type === 'SYSTEM_MESSAGE' && content) {
           const finishedMatch = BACKGROUND_TASK_FINISHED_RE.exec(content)
           if (finishedMatch) {
             const taskId = finishedMatch[1]!
-            const pending = backgroundTools.get(taskId)
-            if (pending) {
-              backgroundTools.delete(taskId)
-              const resultText = content.slice(finishedMatch.index + finishedMatch[0].length).trim()
-              const exitCodeMatch = resultText.match(/Command exited with code (-?\d+)/i)
-              const bgExitCode = exitCodeMatch ? Number(exitCodeMatch[1]) : undefined
-              const bgDurationMs = entryDurationMs ?? parseDurationLineMs(resultText)
-              const cancelled = /was\s+cancel(?:l)?ed/i.test(finishedMatch[0])
-              const failed =
-                !cancelled &&
-                ((bgExitCode !== undefined && bgExitCode !== 0) ||
-                  /terminated by signal|command was terminated/i.test(resultText))
-              const toolStatus = cancelled ? 'cancelled' : failed ? 'failed' : 'completed'
-              pushEvent(
-                {
-                  kind: 'tool_call',
-                  sessionId: targetSessionId,
-                  tool: {
-                    toolCallId: pending.toolCallId,
-                    name: pending.name,
-                    ...(pending.title ? { title: pending.title } : {}),
-                    status: toolStatus,
-                    ...(pending.args !== undefined ? { rawInput: pending.args } : {}),
-                    ...(resultText ? { textContent: resultText } : {}),
-                    ...(bgDurationMs !== undefined ? { durationMs: bgDurationMs } : {}),
-                    ...(bgExitCode !== undefined ? { exitCode: bgExitCode } : {}),
-                    ...(bgExitCode !== undefined || resultText
-                      ? {
-                          rawOutput: {
-                            ...(resultText ? { output: resultText } : {}),
-                            ...(bgExitCode !== undefined ? { exitCode: bgExitCode } : {}),
-                          },
-                        }
-                      : {}),
-                  },
-                },
-                eventTs,
-              )
+            const resultText = content.slice(finishedMatch.index + finishedMatch[0].length).trim()
+            const cancelled = /was\s+(?:cancel(?:l)?ed|killed)/i.test(finishedMatch[0])
+            settleBackgroundTaskById(taskId, resultText, eventTs, {
+              cancelled,
+              entryDurationMs,
+            })
+          } else {
+            for (const settledId of collectSettledTaskIdsFromText(content)) {
+              settleBackgroundTaskById(settledId, content, eventTs, {
+                cancelled: isManageTaskCancelOutput(content),
+                entryDurationMs,
+              })
             }
           }
         }
@@ -789,6 +1133,8 @@ export async function readAgySubagentTranscriptEntries(
 
       if (type === 'ERROR_MESSAGE') {
         const msg = errorText ?? content ?? 'Subagent error'
+        isTerminalError = true
+        terminalError = msg
         pushEvent(
           {
             kind: 'session_message',
@@ -803,6 +1149,13 @@ export async function readAgySubagentTranscriptEntries(
       }
 
       if (type === 'PLANNER_RESPONSE') {
+        // Any remaining synchronous tools from earlier steps have already finished
+        // by the time the planner produces its next response step.
+        while (pendingTools.length > 0) {
+          const unclosed = pendingTools.shift()!
+          emitSettledTool(unclosed, 'completed', eventTs)
+        }
+
         const inTok = num(entry.input_tokens)
         const outTok = num(entry.output_tokens)
         const cacheRead = num(entry.cache_read_tokens)
@@ -846,14 +1199,34 @@ export async function readAgySubagentTranscriptEntries(
         }
 
         if (Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0) {
+          const hasSubstantivePlannerTool = entry.tool_calls.some((rawTc) => {
+            if (!isRec(rawTc)) return false
+            const n = str(rawTc.name)?.toLowerCase()
+            return Boolean(n && !HOUSEKEEPING_TOOL_NAMES.has(n))
+          })
+          if (hasReplyInCurrentTurn && hasSubstantivePlannerTool) {
+            hasReplyInCurrentTurn = false
+          }
           for (let i = 0; i < entry.tool_calls.length; i += 1) {
             const rawTc = entry.tool_calls[i]
             if (!isRec(rawTc)) continue
             const name = str(rawTc.name) ?? `tool_${i}`
             const args = rawTc.args
+            const rawCallId =
+              str(rawTc.id) ??
+              str(rawTc.call_id) ??
+              str(rawTc.tool_call_id) ??
+              str(rawTc.toolCallId)
             const toolCallId = `agy-step-${stepIndex}-tc-${i}`
             const title = summarizeToolTitle(name, args)
-            pendingTools.push({ toolCallId, name, args, title })
+            pendingTools.push({
+              toolCallId,
+              ...(rawCallId ? { rawCallId } : {}),
+              name,
+              args,
+              title,
+              stepIndex,
+            })
             pushEvent(
               {
                 kind: 'tool_call',
@@ -873,6 +1246,8 @@ export async function readAgySubagentTranscriptEntries(
               const replyText = str(args.Message) ?? str(args.message) ?? str(args.content)
               if (replyText) {
                 hasChildReplyMessage = true
+                hasReplyInCurrentTurn = true
+                lastSendMessageLine = lineIndex
                 pushEvent(
                   {
                     kind: 'session_message',
@@ -885,6 +1260,14 @@ export async function readAgySubagentTranscriptEntries(
                   },
                   eventTs,
                 )
+              }
+            } else if (name.toLowerCase() === 'manage_task') {
+              const mt = extractManageTaskArgs(args)
+              if (
+                mt.taskId &&
+                (mt.action === 'kill' || mt.action === 'cancel' || mt.action === 'stop')
+              ) {
+                settleBackgroundTaskById(mt.taskId, undefined, eventTs, { cancelled: true })
               }
             }
           }
@@ -905,6 +1288,8 @@ export async function readAgySubagentTranscriptEntries(
         }
 
         if (errorText && (status === 'ERROR' || status === 'FAILED')) {
+          isTerminalError = true
+          terminalError = errorText
           pushEvent(
             {
               kind: 'session_message',
@@ -919,9 +1304,13 @@ export async function readAgySubagentTranscriptEntries(
         continue
       }
 
-      if (type === 'GENERIC') {
-        const matched = pendingTools.shift()
-        const isErr = status === 'ERROR' || status === 'FAILED' || Boolean(errorText) || (exitCode !== undefined && exitCode !== 0)
+      const matched = matchAndRemovePendingTool(entry, type, source, pendingTools)
+      if (matched || isToolResultEntry(entry, type, source)) {
+        const isErr =
+          status === 'ERROR' ||
+          status === 'FAILED' ||
+          Boolean(errorText) ||
+          (exitCode !== undefined && exitCode !== 0)
         const toolStatus = normalizeTranscriptStatus(status, isErr)
         const textContent = errorText
           ? content
@@ -941,25 +1330,41 @@ export async function readAgySubagentTranscriptEntries(
           const backgroundTaskId = textContent?.match(BACKGROUND_TASK_STARTED_RE)?.[1]
           if (backgroundTaskId) {
             backgroundTools.set(backgroundTaskId, matched)
+            lastBgTaskStartedLine = lineIndex
           }
-          pushEvent(
-            {
-              kind: 'tool_call',
-              sessionId: targetSessionId,
-              tool: {
-                toolCallId: matched.toolCallId,
-                name: matched.name,
-                ...(matched.title ? { title: matched.title } : {}),
-                status: toolStatus,
-                ...(matched.args !== undefined ? { rawInput: matched.args } : {}),
-                ...(rawOutput !== undefined ? { rawOutput } : {}),
-                ...(textContent ? { textContent } : {}),
-                ...(entryDurationMs !== undefined ? { durationMs: entryDurationMs } : {}),
-                ...(exitCode !== undefined ? { exitCode } : {}),
-              },
-            },
-            eventTs,
-          )
+          if (matched.name.toLowerCase() === 'manage_task') {
+            const mt = extractManageTaskArgs(matched.args)
+            if (mt.taskId && backgroundTools.has(mt.taskId)) {
+              if (mt.action === 'kill' || mt.action === 'cancel' || mt.action === 'stop') {
+                settleBackgroundTaskById(mt.taskId, textContent, eventTs, { cancelled: true })
+              } else if (textContent && isManageTaskSettledOutput(textContent)) {
+                settleBackgroundTaskById(mt.taskId, textContent, eventTs, {
+                  cancelled: isManageTaskCancelOutput(textContent),
+                })
+              }
+            }
+            if (textContent) {
+              for (const settledId of collectSettledTaskIdsFromText(textContent)) {
+                settleBackgroundTaskById(settledId, textContent, eventTs, {
+                  cancelled: isManageTaskCancelOutput(textContent),
+                })
+              }
+              if (
+                mt.action === 'list' &&
+                /no\s+(?:running|active)\s+tasks|0\s+running\s+tasks|\[\s*\]/i.test(textContent)
+              ) {
+                for (const bgId of [...backgroundTools.keys()]) {
+                  settleBackgroundTaskById(bgId, undefined, eventTs)
+                }
+              }
+            }
+          }
+          emitSettledTool(matched, backgroundTaskId ? 'in_progress' : toolStatus, eventTs, {
+            ...(rawOutput !== undefined ? { rawOutput } : {}),
+            ...(textContent ? { textContent } : {}),
+            ...(entryDurationMs !== undefined ? { durationMs: entryDurationMs } : {}),
+            ...(exitCode !== undefined ? { exitCode } : {}),
+          })
         } else if (textContent && textContent.trim()) {
           pushEvent(
             {
@@ -967,7 +1372,10 @@ export async function readAgySubagentTranscriptEntries(
               sessionId: targetSessionId,
               tool: {
                 toolCallId: `agy-step-${stepIndex}`,
-                name: 'tool_result',
+                name:
+                  str(entry.tool_name) ??
+                  str(entry.toolName) ??
+                  (type && !GENERIC_TOOL_RESULT_TYPES.has(type) ? type.toLowerCase() : 'tool_result'),
                 status: toolStatus,
                 ...(rawOutput !== undefined ? { rawOutput } : {}),
                 textContent,
@@ -996,6 +1404,29 @@ export async function readAgySubagentTranscriptEntries(
         )
       }
     }
+
+    if (lastParsedEntry) {
+      if (
+        lastParsedType === 'ERROR_MESSAGE' ||
+        (lastParsedType === 'PLANNER_RESPONSE' &&
+          (lastParsedStatus === 'ERROR' || lastParsedStatus === 'FAILED')) ||
+        (lastParsedStatus === 'FAILED' && Boolean(lastParsedError))
+      ) {
+        isTerminalError = true
+        terminalError = terminalError ?? lastParsedError ?? 'Subagent execution failed'
+      }
+      const lastIsSettledTool =
+        isToolResultEntry(lastParsedEntry, lastParsedType, lastParsedSource) &&
+        (lastParsedStatus === 'DONE' || lastParsedStatus === 'COMPLETED')
+      lastEntryIsTerminalDone =
+        !isTerminalError &&
+        ((lastParsedType === 'PLANNER_RESPONSE' &&
+          (lastParsedStatus === 'DONE' || lastParsedStatus === 'COMPLETED') &&
+          !lastParsedHasToolCalls) ||
+          (hasReplyInCurrentTurn && lastIsSettledTool) ||
+          lastParsedType === 'DONE' ||
+          lastParsedType === 'COMPLETED')
+    }
   }
 
   // Append final child reply from parent inbox if the transcript didn't include a final reply or assistant message.
@@ -1004,6 +1435,7 @@ export async function readAgySubagentTranscriptEntries(
     const childReplies = inbox.filter((m) => m.sender === childId && m.content.trim().length > 0)
     const latestReply = childReplies.length > 0 ? childReplies[childReplies.length - 1] : undefined
     if (latestReply) {
+      inboxReplyAppended = true
       const replyTs = latestReply.timestampMs ?? lastEntryTs
       pushEvent(
         {
@@ -1018,6 +1450,32 @@ export async function readAgySubagentTranscriptEntries(
         replyTs,
       )
     }
+  }
+
+  const sentFinalReplyAfterBgTask =
+    (hasReplyInCurrentTurn && lastSendMessageLine > lastBgTaskStartedLine) || inboxReplyAppended
+  const hasUnresolvedBgTasks = backgroundTools.size > 0 && !sentFinalReplyAfterBgTask
+  const isTranscriptSettled =
+    opts.settled === true ||
+    isTerminalError ||
+    (!hasUnresolvedBgTasks &&
+      (lastEntryIsTerminalDone ||
+        (opts.settled !== false && (hasReplyInCurrentTurn || inboxReplyAppended))))
+
+  if (isTranscriptSettled) {
+    const eofStatus: AcpToolCallSnapshot['status'] = isTerminalError
+      ? 'failed'
+      : opts.stopReason === 'cancelled'
+        ? 'cancelled'
+        : 'completed'
+    while (pendingTools.length > 0) {
+      const unclosed = pendingTools.shift()!
+      emitSettledTool(unclosed, eofStatus, lastEntryTs)
+    }
+    for (const bgTool of backgroundTools.values()) {
+      emitSettledTool(bgTool, eofStatus, lastEntryTs)
+    }
+    backgroundTools.clear()
   }
 
   // Emit aggregated usage snapshot if PLANNER_RESPONSE steps reported token usage.
@@ -1045,6 +1503,21 @@ export async function readAgySubagentTranscriptEntries(
           ...(sawCacheWriteTokens ? { cachedWriteTokens: Math.round(cacheWriteTokens) } : {}),
           ...(totalTokens > 0 ? { totalTokens } : {}),
         },
+      },
+      lastEntryTs,
+    )
+  }
+
+  if (isTranscriptSettled && entries.length > 0) {
+    pushEvent(
+      {
+        kind: 'state_update',
+        sessionId: targetSessionId,
+        state: 'idle',
+        stopReason: isTerminalError ? 'error' : (opts.stopReason ?? 'end_turn'),
+        ...(isTerminalError && terminalError
+          ? { error: { code: -1, message: terminalError } }
+          : {}),
       },
       lastEntryTs,
     )

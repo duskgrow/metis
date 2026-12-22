@@ -1,11 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  AlertCircle,
-  ChevronRight,
-  Layers,
-  Sparkles,
-  Wrench,
-} from "lucide-react";
+import { AlertCircle, Layers, Sparkles, Wrench } from "lucide-react";
+import { formatDurationMs } from "@metis/client-core/presentation";
 import { formatTokenCount } from "../bridge/dsh-telemetry";
 import type { ParsedFileReference } from "../bridge/path-utils";
 import type {
@@ -15,12 +10,12 @@ import type {
   SystemContextNote,
   ToolCallItem,
 } from "../bridge/types";
+import { CollapsibleSpineBlock } from "./CollapsibleSpineBlock";
 import { MarkdownBody } from "./MarkdownBody";
 import { ToolTimeline, type FoldSignal } from "./ToolTimeline";
 
 function formatTraceDuration(ms: number): string {
-  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
-  return `${Math.max(0, Math.round(ms))}ms`;
+  return formatDurationMs(ms, { variant: "detailed" });
 }
 
 function isLongText(text: string): boolean {
@@ -33,30 +28,6 @@ function isLongText(text: string): boolean {
     }
   }
   return false;
-}
-
-function anchorElementAfterCollapse(el: HTMLElement | null): void {
-  if (!el) return;
-  const scroller = el.closest(".thread-scroll");
-  if (!(scroller instanceof HTMLElement)) return;
-  const rect = el.getBoundingClientRect();
-  const scrollRect = scroller.getBoundingClientRect();
-  if (rect.top >= scrollRect.top + 8) return;
-  requestAnimationFrame(() => {
-    if (!el.isConnected) return;
-    const nextRect = el.getBoundingClientRect();
-    const nextScrollRect = scroller.getBoundingClientRect();
-    if (
-      nextRect.top < nextScrollRect.top + 8 ||
-      nextRect.top > nextScrollRect.bottom - 32
-    ) {
-      const targetTop = Math.max(
-        0,
-        scroller.scrollTop + (nextRect.top - nextScrollRect.top) - 12,
-      );
-      scroller.scrollTo({ top: targetTop, behavior: "smooth" });
-    }
-  });
 }
 
 function formatCompactContextLabel(note: SystemContextNote): string {
@@ -82,7 +53,6 @@ export function SystemContextRow({
   foldSignal?: FoldSignal;
 }) {
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const rowRef = useRef<HTMLDivElement | null>(null);
   const lastFoldVersionRef = useRef(0);
 
   useEffect(() => {
@@ -98,7 +68,6 @@ export function SystemContextRow({
 
   const open = userOpen ?? defaultOpen ?? density === "detailed";
   const handleToggle = () => {
-    if (open) anchorElementAfterCollapse(rowRef.current);
     setUserOpen(!open);
   };
 
@@ -108,39 +77,39 @@ export function SystemContextRow({
       : note.label.trim() || "系统上下文";
 
   return (
-    <div
-      ref={rowRef}
-      className={`sys-ctx-row ${compactInline ? "sys-ctx-inline" : ""} ${open ? "open" : ""}`.trim()}
-      data-testid="system-context-row"
-    >
-      <button
-        type="button"
-        className={`sys-ctx-btn ${open ? "sys-ctx-head" : "sys-ctx-pill"}`.trim()}
-        data-stream-nav-item="true"
-        data-stream-disclosure="true"
-        aria-expanded={open}
-        onClick={handleToggle}
-      >
-        <span className="sys-ctx-head-left">
-          <ChevronRight
-            size={12}
-            className={`tool-chevron ${open ? "open" : ""}`}
-            aria-hidden="true"
-          />
-          <Layers size={12} className="sys-ctx-icon" aria-hidden="true" />
-          <span className="sys-ctx-label">{displayLabel}</span>
-        </span>
-      </button>
-      {open && (
-        <div className="tool-spine-indent sys-ctx-body-indent">
-          <pre className="sys-ctx-detail mono">{note.detail}</pre>
-        </div>
+    <CollapsibleSpineBlock
+      open={open}
+      onToggle={handleToggle}
+      allowSticky={!compactInline}
+      compactFit
+      className={`sys-ctx-row ${compactInline ? "sys-ctx-inline" : ""}`.trim()}
+      headerClassName={open ? "sys-ctx-head-wrap" : "sys-ctx-pill-wrap"}
+      bodyClassName="tool-spine-indent sys-ctx-body-indent"
+      testId="system-context-row"
+      renderHeader={({ open: isOpen, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className={`sys-ctx-btn ${isOpen ? "sys-ctx-head" : "sys-ctx-pill"}`.trim()}
+          data-stream-nav-item="true"
+          data-stream-disclosure="true"
+          aria-expanded={isOpen}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="sys-ctx-head-left">
+            {inlineChevron}
+            <Layers size={12} className="sys-ctx-icon" aria-hidden="true" />
+            <span className="sys-ctx-label">{displayLabel}</span>
+          </span>
+        </button>
       )}
-    </div>
+    >
+      <pre className="sys-ctx-detail mono">{note.detail}</pre>
+    </CollapsibleSpineBlock>
   );
 }
 
-function ReasoningBlockView({
+export function ReasoningBlockView({
   text,
   reasoningTokens,
   streaming,
@@ -160,7 +129,6 @@ function ReasoningBlockView({
   onOpenFile?: (target: ParsedFileReference) => void;
 }) {
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const cardRef = useRef<HTMLDivElement | null>(null);
   const lastFoldVersionRef = useRef(0);
 
   useEffect(() => {
@@ -182,72 +150,69 @@ function ReasoningBlockView({
       : "";
   const long = isLongText(text);
   const handleToggle = () => {
-    if (open) anchorElementAfterCollapse(cardRef.current);
     setUserOpen(!open);
   };
 
   return (
-    <div
-      ref={cardRef}
-      className={`reasoning-card ${compactInline ? "reasoning-inline" : ""} ${density === "compact" ? "compact" : ""} ${open ? "open" : ""} ${streaming ? "streaming" : ""}`.trim()}
-      data-testid="reasoning-block"
-    >
-      <button
-        type="button"
-        className={
-          open
-            ? "reasoning-btn reasoning-head-sticky"
-            : density === "compact" && !compactInline
-              ? "reasoning-pill"
-              : "reasoning-btn"
-        }
-        data-stream-nav-item="true"
-        data-stream-disclosure="true"
-        aria-expanded={open}
-        onClick={handleToggle}
-      >
-        <span className="reasoning-head">
-          <ChevronRight
-            size={12}
-            className={`tool-chevron ${open ? "open" : ""}`}
-            aria-hidden="true"
-          />
-          {streaming ? (
-            <span className="tool-micro-dot is-running" aria-hidden="true" />
-          ) : (
-            <Sparkles size={12} className="reasoning-icon" aria-hidden="true" />
-          )}
-          <span className="reasoning-label">
-            {streaming ? "思考中…" : "思考过程"}
-          </span>
-          {tokenLabel && (
-            <span className="reasoning-meta-inline mono tnum">
-              · {tokenLabel}
-            </span>
-          )}
-          {!open && !compactInline && density !== "compact" && preview && (
-            <span className="reasoning-preview">
-              {preview.slice(0, 72)}
-              {preview.length > 72 ? "…" : ""}
-            </span>
-          )}
-        </span>
-      </button>
-      {open && (
-        <div
-          className={`reasoning-body-wrap ${long ? "overflow-hint" : ""} ${streaming ? "streaming" : ""}`.trim()}
+    <CollapsibleSpineBlock
+      open={open}
+      onToggle={handleToggle}
+      allowSticky={!compactInline}
+      compactFit
+      className={`reasoning-card ${compactInline ? "reasoning-inline" : ""} ${density === "compact" ? "compact" : ""} ${streaming ? "streaming" : ""}`.trim()}
+      headerClassName={open ? "reasoning-head-sticky-wrap" : undefined}
+      bodyClassName={`reasoning-body-wrap ${long ? "overflow-hint" : ""} ${streaming ? "streaming" : ""}`.trim()}
+      testId="reasoning-block"
+      renderHeader={({ open: isOpen, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className={
+            isOpen
+              ? "reasoning-btn reasoning-head-sticky"
+              : density === "compact" && !compactInline
+                ? "reasoning-pill"
+                : "reasoning-btn"
+          }
+          data-stream-nav-item="true"
+          data-stream-disclosure="true"
+          aria-expanded={isOpen}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
         >
-          <div className="reasoning-body">
-            <MarkdownBody
-              content={text}
-              compact
-              streaming={Boolean(streaming)}
-              onOpenFile={onOpenFile}
-            />
-          </div>
-        </div>
+          <span className="reasoning-head">
+            {inlineChevron}
+            {streaming ? (
+              <span className="tool-micro-dot is-running" aria-hidden="true" />
+            ) : (
+              <Sparkles size={12} className="reasoning-icon" aria-hidden="true" />
+            )}
+            <span className="reasoning-label">
+              {streaming ? "思考中…" : "思考过程"}
+            </span>
+            {tokenLabel && (
+              <span className="reasoning-meta-inline mono tnum">
+                · {tokenLabel}
+              </span>
+            )}
+            {!isOpen && !compactInline && density !== "compact" && preview && (
+              <span className="reasoning-preview">
+                {preview.slice(0, 72)}
+                {preview.length > 72 ? "…" : ""}
+              </span>
+            )}
+          </span>
+        </button>
       )}
-    </div>
+    >
+      <div className="reasoning-body">
+        <MarkdownBody
+          content={text}
+          compact
+          streaming={Boolean(streaming)}
+          onOpenFile={onOpenFile}
+        />
+      </div>
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -268,14 +233,16 @@ function traceRunHasError(blocks: readonly TraceBlock[]): boolean {
   return false;
 }
 
-function CompactTraceGroup({
+export function CompactTraceGroup({
   blocks,
   streaming,
   density,
   open,
   foldSignal,
+  messagesBySession,
   onToggle,
   onSelectSession,
+  onEnsureSubagentLoaded,
   onOpenFile,
 }: {
   blocks: TraceBlock[];
@@ -283,11 +250,12 @@ function CompactTraceGroup({
   density: ReadingDensity;
   open: boolean;
   foldSignal?: FoldSignal;
+  messagesBySession?: Readonly<Record<string, readonly MessageItem[]>>;
   onToggle: () => void;
   onSelectSession?: (sessionId: string) => void;
+  onEnsureSubagentLoaded?: (childSessionId: string) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
 }) {
-  const groupRef = useRef<HTMLDivElement | null>(null);
   let hasReasoning = false;
   let totalReasoningTokens = 0;
   const allTools: ToolCallItem[] = [];
@@ -314,7 +282,13 @@ function CompactTraceGroup({
   const summaryParts: string[] = [];
   if (isRunning) {
     if (runningTool) {
-      summaryParts.push(`正在执行 ${runningTool.name}`);
+      const runningLabel =
+        runningTool.brief?.trim() ||
+        (runningTool.viewPayload?.kind === "execute"
+          ? runningTool.viewPayload.brief?.trim()
+          : undefined) ||
+        runningTool.name;
+      summaryParts.push(`正在执行 ${runningLabel}`);
       if (allTools.length > 1) summaryParts.push(`${allTools.length} 次调用`);
     } else if (hasReasoning) {
       summaryParts.push("思考中…");
@@ -373,105 +347,102 @@ function CompactTraceGroup({
     <Sparkles size={12} className="reasoning-icon" aria-hidden="true" />
   );
 
-  const handleToggle = () => {
-    if (open) anchorElementAfterCollapse(groupRef.current);
-    onToggle();
-  };
-
   return (
-    <div
-      ref={groupRef}
-      className={`trace-compact-group ${open ? "open" : ""}`}
-      data-testid="compact-trace-group"
+    <CollapsibleSpineBlock
+      open={open}
+      onToggle={onToggle}
+      allowSticky
+      compactFit
+      className="trace-compact-group"
+      headerClassName={open ? "trace-compact-sticky-wrap" : undefined}
+      bodyClassName="trace-compact-body"
+      testId="compact-trace-group"
+      renderHeader={({ open: isOpen, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className={isOpen ? "trace-compact-sticky-head" : "trace-compact-bar"}
+          data-stream-nav-item="true"
+          data-stream-disclosure="true"
+          aria-expanded={isOpen}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="trace-compact-head-left">
+            {inlineChevron}
+            {leadingIcon}
+            <span className="trace-compact-summary tnum">{summaryText}</span>
+          </span>
+        </button>
+      )}
     >
-      <button
-        type="button"
-        className={open ? "trace-compact-sticky-head" : "trace-compact-bar"}
-        data-stream-nav-item="true"
-        data-stream-disclosure="true"
-        aria-expanded={open}
-        onClick={handleToggle}
-      >
-        <span className="trace-compact-head-left">
-          <ChevronRight
-            size={12}
-            className={`tool-chevron ${open ? "open" : ""}`}
-            aria-hidden="true"
-          />
-          {leadingIcon}
-          <span className="trace-compact-summary tnum">{summaryText}</span>
-        </span>
-      </button>
-      {open && (
-        <div className="trace-compact-body">
-          {blocks.map((blk, i) => {
-            if (blk.kind === "reasoning") {
-              if (blocks.length === 1) {
-                return (
-                  <div
-                    key={`cr-${i}`}
-                    className="reasoning-body trace-single-body"
-                  >
-                    <MarkdownBody
-                      content={blk.text}
-                      compact
-                      streaming={Boolean(streaming)}
-                      onOpenFile={onOpenFile}
-                    />
-                  </div>
-                );
-              }
-              return (
-                <ReasoningBlockView
-                  key={`cr-${i}`}
-                  text={blk.text}
-                  reasoningTokens={blk.reasoningTokens}
-                  streaming={Boolean(streaming && i === blocks.length - 1)}
-                  density={density}
-                  compactInline
-                  defaultOpen={false}
-                  foldSignal={foldSignal}
+      {blocks.map((blk, i) => {
+        if (blk.kind === "reasoning") {
+          if (blocks.length === 1) {
+            return (
+              <div
+                key={`cr-${i}`}
+                className="reasoning-body trace-single-body"
+              >
+                <MarkdownBody
+                  content={blk.text}
+                  compact
+                  streaming={Boolean(streaming)}
                   onOpenFile={onOpenFile}
                 />
-              );
-            }
-            if (blk.kind === "system_context") {
-              if (blocks.length === 1) {
-                return (
-                  <pre
-                    key={`cs-${i}`}
-                    className="sys-ctx-detail mono trace-single-detail"
-                  >
-                    {blk.note.detail}
-                  </pre>
-                );
-              }
-              return (
-                <SystemContextRow
-                  key={`cs-${i}`}
-                  note={blk.note}
-                  density={density}
-                  compactInline
-                  defaultOpen={false}
-                  foldSignal={foldSignal}
-                />
-              );
-            }
-            return (
-              <ToolTimeline
-                key={`ct-${i}`}
-                tools={blk.tools}
-                density={density}
-                inlineExpanded
-                foldSignal={foldSignal}
-                onSelectSession={onSelectSession}
-                onOpenFile={onOpenFile}
-              />
+              </div>
             );
-          })}
-        </div>
-      )}
-    </div>
+          }
+          return (
+            <ReasoningBlockView
+              key={`cr-${i}`}
+              text={blk.text}
+              reasoningTokens={blk.reasoningTokens}
+              streaming={Boolean(streaming && i === blocks.length - 1)}
+              density={density}
+              compactInline
+              defaultOpen={false}
+              foldSignal={foldSignal}
+              onOpenFile={onOpenFile}
+            />
+          );
+        }
+        if (blk.kind === "system_context") {
+          if (blocks.length === 1) {
+            return (
+              <pre
+                key={`cs-${i}`}
+                className="sys-ctx-detail mono trace-single-detail"
+              >
+                {blk.note.detail}
+              </pre>
+            );
+          }
+          return (
+            <SystemContextRow
+              key={`cs-${i}`}
+              note={blk.note}
+              density={density}
+              compactInline
+              defaultOpen={false}
+              foldSignal={foldSignal}
+            />
+          );
+        }
+        return (
+          <ToolTimeline
+            key={`ct-${i}`}
+            tools={blk.tools}
+            density={density}
+            inlineExpanded
+            foldSignal={foldSignal}
+            messagesBySession={messagesBySession}
+            onSelectSession={onSelectSession}
+            onEnsureSubagentLoaded={onEnsureSubagentLoaded}
+            onOpenFile={onOpenFile}
+          />
+        );
+      })}
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -489,13 +460,17 @@ export function AssistantBlocks({
   msg,
   density,
   foldSignal,
+  messagesBySession,
   onSelectSession,
+  onEnsureSubagentLoaded,
   onOpenFile,
 }: {
   msg: MessageItem;
   density: ReadingDensity;
   foldSignal?: FoldSignal;
+  messagesBySession?: Readonly<Record<string, readonly MessageItem[]>>;
   onSelectSession?: (sessionId: string) => void;
+  onEnsureSubagentLoaded?: (childSessionId: string) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
 }) {
   const [openTraceRuns, setOpenTraceRuns] = useState<Record<number, boolean>>(
@@ -573,10 +548,12 @@ export function AssistantBlocks({
           density={density}
           open={Boolean(openTraceRuns[start])}
           foldSignal={foldSignal}
+          messagesBySession={messagesBySession}
           onToggle={() =>
             setOpenTraceRuns((prev) => ({ ...prev, [start]: !prev[start] }))
           }
           onSelectSession={onSelectSession}
+          onEnsureSubagentLoaded={onEnsureSubagentLoaded}
           onOpenFile={onOpenFile}
         />,
       );
@@ -607,7 +584,9 @@ export function AssistantBlocks({
               tools={block.tools}
               density={density}
               foldSignal={foldSignal}
+              messagesBySession={messagesBySession}
               onSelectSession={onSelectSession}
+              onEnsureSubagentLoaded={onEnsureSubagentLoaded}
               onOpenFile={onOpenFile}
             />
           );

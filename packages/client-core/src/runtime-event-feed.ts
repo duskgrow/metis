@@ -858,6 +858,8 @@ export interface MetisSessionToolCall {
   readonly callId: string
   readonly name: string
   readonly summary?: string
+  readonly brief?: string
+  readonly startedAtMs?: number
   readonly status: 'running' | 'done' | 'error'
   readonly inputPreview?: string
   readonly outputPreview?: string
@@ -1035,6 +1037,18 @@ function findAssistantFinalizeIndex(
   return -1
 }
 
+function settleRunningToolCalls(
+  toolCalls: readonly MetisSessionToolCall[],
+  terminalStatus: 'done' | 'error',
+): readonly MetisSessionToolCall[] {
+  if (!toolCalls.some((tool) => tool.status === 'running')) {
+    return toolCalls
+  }
+  return toolCalls.map((tool) =>
+    tool.status === 'running' ? { ...tool, status: terminalStatus } : tool,
+  )
+}
+
 function applySingleSessionEvent(
   snapshot: MetisSessionSnapshot,
   event: MetisSessionEvent,
@@ -1180,6 +1194,8 @@ function applySingleSessionEvent(
       if (idx >= 0) {
         const existing = snapshot.toolCalls[idx]!
         const summary = event.summary ?? existing.summary
+        const brief = event.brief ?? existing.brief
+        const startedAtMs = existing.startedAtMs ?? event.startedAtMs
         const inputPreview = event.inputPreview ?? existing.inputPreview
         const outputPreview = event.outputPreview ?? existing.outputPreview
         const durationMs = event.durationMs ?? existing.durationMs
@@ -1190,6 +1206,8 @@ function applySingleSessionEvent(
           callId: existing.callId,
           name: event.name || existing.name,
           ...(summary !== undefined ? { summary } : {}),
+          ...(brief !== undefined ? { brief } : {}),
+          ...(startedAtMs !== undefined ? { startedAtMs } : {}),
           status: event.status,
           ...(inputPreview !== undefined ? { inputPreview } : {}),
           ...(outputPreview !== undefined ? { outputPreview } : {}),
@@ -1208,6 +1226,8 @@ function applySingleSessionEvent(
         callId: event.callId,
         name: event.name,
         ...(event.summary !== undefined ? { summary: event.summary } : {}),
+        ...(event.brief !== undefined ? { brief: event.brief } : {}),
+        ...(event.startedAtMs !== undefined ? { startedAtMs: event.startedAtMs } : {}),
         status: event.status,
         ...(event.inputPreview !== undefined ? { inputPreview: event.inputPreview } : {}),
         ...(event.outputPreview !== undefined ? { outputPreview: event.outputPreview } : {}),
@@ -1432,9 +1452,14 @@ function applySingleSessionEvent(
     case 'state_change': {
       const clearActiveCompaction =
         event.state === 'archived' || event.state === 'error'
+      const toolCalls =
+        event.state === 'idle' || event.state === 'error'
+          ? settleRunningToolCalls(snapshot.toolCalls, event.state === 'error' ? 'error' : 'done')
+          : snapshot.toolCalls
       return {
         ...snapshot,
         ...basePatch,
+        ...(toolCalls !== snapshot.toolCalls ? { toolCalls } : {}),
         ...(event.state !== undefined ? { state: event.state } : {}),
         ...(event.permissionMode !== undefined ? { permissionMode: event.permissionMode } : {}),
         ...(event.model !== undefined ? { model: event.model } : {}),
@@ -1507,6 +1532,10 @@ function applySingleSessionEvent(
       const messages = hasStreaming
         ? snapshot.messages.map((msg) => (msg.streaming ? { ...msg, streaming: false } : msg))
         : snapshot.messages
+      const toolCalls = settleRunningToolCalls(
+        snapshot.toolCalls,
+        event.error !== undefined ? 'error' : 'done',
+      )
       const nextState: HostSessionState =
         snapshot.state === 'running' ? (event.error !== undefined ? 'error' : 'idle') : snapshot.state
       const nextSnapshot: MetisSessionSnapshot = {
@@ -1514,6 +1543,7 @@ function applySingleSessionEvent(
         ...basePatch,
         state: nextState,
         messages,
+        ...(toolCalls !== snapshot.toolCalls ? { toolCalls } : {}),
         ...(snapshot.activeCompaction !== null ? { activeCompaction: null } : {}),
         ...(event.stopReason !== undefined ? { lastStopReason: event.stopReason } : {}),
         ...(event.error !== undefined ? { lastError: event.error } : { lastError: undefined }),

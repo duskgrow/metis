@@ -1713,6 +1713,7 @@ export type MetisToolViewPayload =
   | {
       readonly kind: 'execute'
       readonly command: string
+      readonly brief?: string
       readonly cwd?: string
       readonly stdout?: string
       readonly stderr?: string
@@ -2113,6 +2114,7 @@ export function parseMetisToolViewPayload(value: unknown): MetisToolViewPayload 
     case 'execute': {
       if (typeof value.command !== 'string') return undefined
       const command = parseViewTrimmedString(value.command) ?? ''
+      const brief = parseViewTrimmedString(value.brief, MAX_TOOL_VIEW_SHORT_CHARS)
       const cwd = parseViewTrimmedString(value.cwd)
       let wasTruncated = value.truncated === true
       let stdout: string | undefined
@@ -2145,6 +2147,7 @@ export function parseMetisToolViewPayload(value: unknown): MetisToolViewPayload 
       return {
         kind: 'execute',
         command,
+        ...(brief !== undefined ? { brief } : {}),
         ...(cwd !== undefined ? { cwd } : {}),
         ...(stdout !== undefined ? { stdout } : {}),
         ...(stderr !== undefined ? { stderr } : {}),
@@ -2350,6 +2353,8 @@ export interface MetisToolCallEvent extends MetisSessionEventBase {
   readonly name: string
   readonly toolKind?: MetisToolKind | (string & {})
   readonly summary?: string
+  readonly brief?: string
+  readonly startedAtMs?: number
   readonly status: 'running' | 'done' | 'error'
   readonly inputPreview?: string
   readonly outputPreview?: string
@@ -2724,3 +2729,4 @@ export function parseSlashCommandLine(input: string): ParsedSlashCommand | undef
 }
 
 export * from './transport-errors.js'
+export * from './tool-metadata.js'

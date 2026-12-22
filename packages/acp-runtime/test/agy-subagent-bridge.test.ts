@@ -6,6 +6,7 @@ import { describe, it } from 'node:test'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
   discoverAgySubagents,
+  normalizeSessionUpdate,
   readAgySubagentTranscript,
   readAgySubagentTranscriptEntries,
 } from '../src/index.ts'
@@ -264,6 +265,7 @@ describe('packages/acp-runtime agy subagent model & usage extraction', () => {
           { kind: 'thought_chunk', role: undefined, toolStatus: undefined, timestampMs: t4 },
           { kind: 'session_message', role: 'child_reply', toolStatus: undefined, timestampMs: tReply },
           { kind: 'usage', role: undefined, toolStatus: undefined, timestampMs: t4 },
+          { kind: 'state_update', role: undefined, toolStatus: undefined, timestampMs: t4 },
         ],
       )
 
@@ -380,6 +382,455 @@ describe('packages/acp-runtime agy subagent model & usage extraction', () => {
       assert.ok(tool3.event.kind === 'tool_call')
       assert.equal(tool3.event.tool.durationMs, undefined)
       assert.equal(tool3.event.tool.exitCode, undefined)
+    } finally {
+      await safeRemoveTree(brainDir)
+    }
+  })
+
+  it('clears pendingBackgroundTasks on manage_task kill/status and prevents trailing manage_task from pinning state running after latestReply', async () => {
+    const brainDir = await mkdtemp(join(tmpdir(), 'metis-agy-manage-task-'))
+    const parentId = 'parent-mt-001'
+    const childId = 'child-mt-001'
+
+    try {
+      const subDir = join(brainDir, parentId, '.system_generated', 'subagents')
+      const msgDir = join(brainDir, parentId, '.system_generated', 'messages')
+      const logsDir = join(brainDir, childId, '.system_generated', 'logs')
+      await mkdir(subDir, { recursive: true })
+      await mkdir(msgDir, { recursive: true })
+      await mkdir(logsDir, { recursive: true })
+
+      await writeFile(
+        join(subDir, `${childId}.json`),
+        JSON.stringify({
+          conversationId: childId,
+          subagentDescriptor: { typeName: 'builder', role: 'Task Manager Worker' },
+          state: 'SUBAGENT_STATE_ALIVE',
+          spawnStepIndex: 1,
+        }),
+        'utf8',
+      )
+
+      // Parent inbox received reply at 04:00:08Z, while transcript logs trailing manage_task at 04:00:09Z
+      await writeFile(
+        join(msgDir, 'reply.json'),
+        JSON.stringify({
+          id: 'inbox-mt-reply',
+          sender: childId,
+          recipient: parentId,
+          timestamp: '2026-12-18T04:00:08.000Z',
+          content: 'All checks done and background task stopped.',
+        }),
+        'utf8',
+      )
+
+      const lines = [
+        {
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-18T04:00:00.000Z',
+          content: 'Start dev check and report back.',
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-18T04:00:01.000Z',
+          tool_calls: [
+            { id: 'call-run-1', name: 'run_command', args: { CommandLine: 'pnpm dev' } },
+          ],
+        },
+        {
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'RUNNING',
+          tool_call_id: 'call-run-1',
+          created_at: '2026-12-18T04:00:02.000Z',
+          content: `Tool is running as a background task with task id: ${childId}/task-1`,
+        },
+        {
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-18T04:00:05.000Z',
+          tool_calls: [
+            {
+              id: 'call-mt-1',
+              name: 'manage_task',
+              args: { Action: 'kill', TaskId: `${childId}/task-1` },
+            },
+            {
+              id: 'call-send-1',
+              name: 'send_message',
+              args: {
+                Recipient: parentId,
+                Message: 'All checks done and background task stopped.',
+              },
+            },
+          ],
+        },
+        // Non-GENERIC MANAGE_TASK result followed by GENERIC send_message result AFTER reply timestamp
+        {
+          step_index: 4,
+          source: 'MODEL',
+          type: 'MANAGE_TASK',
+          status: 'DONE',
+          tool_call_id: 'call-mt-1',
+          created_at: '2026-12-18T04:00:09.000Z',
+          content: `Killed task ${childId}/task-1`,
+        },
+        {
+          step_index: 5,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          tool_call_id: 'call-send-1',
+          created_at: '2026-12-18T04:00:09.500Z',
+          content: 'Message delivered.',
+        },
+      ]
+      await writeFile(
+        join(logsDir, 'transcript_full.jsonl'),
+        lines.map((l) => JSON.stringify(l)).join('\n') + '\n',
+        'utf8',
+      )
+
+      const snapshots = await discoverAgySubagents(parentId, { brainDir })
+      assert.equal(snapshots.length, 1)
+      assert.equal(snapshots[0]?.state, 'idle')
+      assert.equal(snapshots[0]?.lastTurnCompleted, true)
+
+      const entries = await readAgySubagentTranscriptEntries(childId, {
+        brainDir,
+        parentDriverSessionId: parentId,
+        sessionId: `acp-agy-sub-${childId}`,
+      })
+      const toolEvents = entries
+        .map((e) => e.event)
+        .filter((e) => e.kind === 'tool_call')
+      const finalByCallId = new Map<string, string | undefined>()
+      for (const ev of toolEvents) {
+        if (ev.kind === 'tool_call') {
+          finalByCallId.set(ev.tool.toolCallId, ev.tool.status)
+        }
+      }
+      // Background run_command was cancelled via manage_task kill; manage_task & send_message completed
+      assert.equal(finalByCallId.get('agy-step-1-tc-0'), 'cancelled')
+      assert.equal(finalByCallId.get('agy-step-3-tc-0'), 'completed')
+      assert.equal(finalByCallId.get('agy-step-3-tc-1'), 'completed')
+
+      const tail = entries.at(-1)?.event
+      assert.equal(tail?.kind, 'state_update')
+      if (tail?.kind === 'state_update') {
+        assert.equal(tail.state, 'idle')
+        assert.equal(tail.stopReason, 'end_turn')
+      }
+    } finally {
+      await safeRemoveTree(brainDir)
+    }
+  })
+
+  it('matches tool results by call ID/name and settles earlier unclosed synchronous tools on next PLANNER_RESPONSE and at settled EOF', async () => {
+    const brainDir = await mkdtemp(join(tmpdir(), 'metis-agy-unclosed-'))
+    const parentId = 'parent-unclosed-001'
+    const childId = 'child-unclosed-001'
+
+    try {
+      const logsDir = join(brainDir, childId, '.system_generated', 'logs')
+      await mkdir(logsDir, { recursive: true })
+
+      const lines = [
+        {
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-18T05:00:00.000Z',
+          content: 'Inspect files.',
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-18T05:00:01.000Z',
+          tool_calls: [
+            { id: 'c1', name: 'read_file', args: { Path: '/a.ts' } },
+            { id: 'c2', name: 'grep_search', args: { Query: 'foo' } },
+          ],
+        },
+        // Only c2 returns out-of-order by tool_call_id; c1 has no explicit result row
+        {
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          tool_call_id: 'c2',
+          created_at: '2026-12-18T05:00:02.000Z',
+          content: 'match in /a.ts:1',
+        },
+        // Next PLANNER_RESPONSE settles unclosed c1 and calls send_message without a trailing result
+        {
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-18T05:00:03.000Z',
+          tool_calls: [
+            { id: 'c3', name: 'send_message', args: { Recipient: parentId, Message: 'Done.' } },
+          ],
+        },
+      ]
+      await writeFile(
+        join(logsDir, 'transcript_full.jsonl'),
+        lines.map((l) => JSON.stringify(l)).join('\n') + '\n',
+        'utf8',
+      )
+
+      const entries = await readAgySubagentTranscriptEntries(childId, {
+        brainDir,
+        parentDriverSessionId: parentId,
+        sessionId: `acp-agy-sub-${childId}`,
+      })
+      const finalByCallId = new Map<string, { name?: string; status?: string; textContent?: string }>()
+      for (const entry of entries) {
+        if (entry.event.kind === 'tool_call') {
+          finalByCallId.set(entry.event.tool.toolCallId, {
+            name: entry.event.tool.name,
+            status: entry.event.tool.status,
+            textContent: entry.event.tool.textContent,
+          })
+        }
+      }
+      assert.equal(finalByCallId.get('agy-step-1-tc-0')?.name, 'read_file')
+      assert.equal(finalByCallId.get('agy-step-1-tc-0')?.status, 'completed')
+      assert.equal(finalByCallId.get('agy-step-1-tc-1')?.name, 'grep_search')
+      assert.equal(finalByCallId.get('agy-step-1-tc-1')?.status, 'completed')
+      assert.equal(finalByCallId.get('agy-step-1-tc-1')?.textContent, 'match in /a.ts:1')
+      assert.equal(finalByCallId.get('agy-step-3-tc-0')?.name, 'send_message')
+      assert.equal(finalByCallId.get('agy-step-3-tc-0')?.status, 'completed')
+      assert.equal(entries.at(-1)?.event.kind, 'state_update')
+    } finally {
+      await safeRemoveTree(brainDir)
+    }
+  })
+
+  it('extracts tool name from _meta.antigravity in normalizeSessionUpdate', () => {
+    const events = normalizeSessionUpdate('sess-agy-1', {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-agy-meta',
+      title: 'Run tests',
+      status: 'in_progress',
+      _meta: {
+        antigravity: {
+          toolName: 'invoke_subagent',
+          parentToolCallId: 'parent-tc-1',
+        },
+      },
+    })
+    assert.equal(events.length, 1)
+    const ev = events[0]
+    assert.ok(ev && ev.kind === 'tool_call')
+    assert.equal(ev.tool.name, 'invoke_subagent')
+    assert.equal(ev.tool.isSubagentTool, true)
+    assert.equal(ev.tool.parentToolCallId, 'parent-tc-1')
+  })
+
+  it('respects explicit Status: RUNNING vs Status: DONE in manage_task output without false positives from log tail', async () => {
+    const brainDir = await mkdtemp(join(tmpdir(), 'metis-agy-bg-status-'))
+    const parentId = 'parent-bg-status-001'
+    const childId = 'child-bg-status-001'
+
+    try {
+      const logsDir = join(brainDir, childId, '.system_generated', 'logs')
+      await mkdir(logsDir, { recursive: true })
+
+      // Phase 1: Task is still running; manage_task(status) returns Status: RUNNING with log tail containing "completed" / "0 failed"
+      const runningLines = [
+        {
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-18T06:00:00.000Z',
+          content: 'Run full test suite.',
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-18T06:00:01.000Z',
+          tool_calls: [{ id: 'tc-cmd', name: 'run_command', args: { CommandLine: 'pnpm test' } }],
+        },
+        {
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          tool_call_id: 'tc-cmd',
+          created_at: '2026-12-18T06:00:02.000Z',
+          content: `Tool is running as a background task with task id: ${childId}/task-9`,
+        },
+        {
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-18T06:00:05.000Z',
+          tool_calls: [
+            { id: 'tc-poll-1', name: 'manage_task', args: { Action: 'status', TaskId: `${childId}/task-9` } },
+          ],
+        },
+        {
+          step_index: 4,
+          source: 'MODEL',
+          type: 'MANAGE_TASK',
+          status: 'DONE',
+          tool_call_id: 'tc-poll-1',
+          created_at: '2026-12-18T06:00:06.000Z',
+          content: `Task: ${childId}/task-9\nStatus: RUNNING\nLog output:\nstep 1 completed, 0 failed so far`,
+        },
+      ]
+      await writeFile(
+        join(logsDir, 'transcript_full.jsonl'),
+        runningLines.map((l) => JSON.stringify(l)).join('\n') + '\n',
+        'utf8',
+      )
+
+      const entriesWhileRunning = await readAgySubagentTranscriptEntries(childId, {
+        brainDir,
+        parentDriverSessionId: parentId,
+        sessionId: `acp-agy-sub-${childId}`,
+        settled: false,
+      })
+      const runningCmdEvents = entriesWhileRunning
+        .map((e) => e.event)
+        .filter((e) => e.kind === 'tool_call' && e.tool.name === 'run_command')
+      assert.equal(runningCmdEvents.at(-1)?.kind === 'tool_call' && runningCmdEvents.at(-1)?.tool.status, 'in_progress')
+
+      // Phase 2: Subsequent manage_task(status) returns Status: DONE with "0 failed" in log tail -> settles to completed (not failed!)
+      const doneLines = [
+        ...runningLines,
+        {
+          step_index: 5,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-18T06:00:10.000Z',
+          tool_calls: [
+            { id: 'tc-poll-2', name: 'manage_task', args: { Action: 'status', TaskId: `${childId}/task-9` } },
+          ],
+        },
+        {
+          step_index: 6,
+          source: 'MODEL',
+          type: 'MANAGE_TASK',
+          status: 'DONE',
+          tool_call_id: 'tc-poll-2',
+          created_at: '2026-12-18T06:00:11.000Z',
+          content: `Task: ${childId}/task-9\nStatus: DONE\nLog output:\n219 passed, 0 failed`,
+        },
+      ]
+      await writeFile(
+        join(logsDir, 'transcript_full.jsonl'),
+        doneLines.map((l) => JSON.stringify(l)).join('\n') + '\n',
+        'utf8',
+      )
+
+      const entriesAfterDone = await readAgySubagentTranscriptEntries(childId, {
+        brainDir,
+        parentDriverSessionId: parentId,
+        sessionId: `acp-agy-sub-${childId}`,
+        settled: false,
+      })
+      const doneCmdEvents = entriesAfterDone
+        .map((e) => e.event)
+        .filter((e) => e.kind === 'tool_call' && e.tool.name === 'run_command')
+      assert.equal(doneCmdEvents.at(-1)?.kind === 'tool_call' && doneCmdEvents.at(-1)?.tool.status, 'completed')
+    } finally {
+      await safeRemoveTree(brainDir)
+    }
+  })
+
+  it('does not prematurely settle a continuable subagent active Turn 2 after Turn 1 send_message', async () => {
+    const brainDir = await mkdtemp(join(tmpdir(), 'metis-agy-multiturn-'))
+    const parentId = 'parent-multiturn-001'
+    const childId = 'child-multiturn-001'
+
+    try {
+      const logsDir = join(brainDir, childId, '.system_generated', 'logs')
+      await mkdir(logsDir, { recursive: true })
+
+      const lines = [
+        {
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-18T07:00:00.000Z',
+          content: 'Turn 1 task.',
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-18T07:00:01.000Z',
+          tool_calls: [
+            { id: 'c-reply-1', name: 'send_message', args: { Recipient: parentId, Message: 'Turn 1 done.' } },
+          ],
+        },
+        {
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          tool_call_id: 'c-reply-1',
+          created_at: '2026-12-18T07:00:02.000Z',
+          content: 'Message delivered.',
+        },
+        // Turn 2 starts and is actively running a tool call
+        {
+          step_index: 3,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-18T07:00:10.000Z',
+          content: 'Turn 2 follow-up task.',
+        },
+        {
+          step_index: 4,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-18T07:00:11.000Z',
+          tool_calls: [{ id: 'c-t2-run', name: 'run_command', args: { CommandLine: 'pnpm build' } }],
+        },
+      ]
+      await writeFile(
+        join(logsDir, 'transcript_full.jsonl'),
+        lines.map((l) => JSON.stringify(l)).join('\n') + '\n',
+        'utf8',
+      )
+
+      const entries = await readAgySubagentTranscriptEntries(childId, {
+        brainDir,
+        parentDriverSessionId: parentId,
+        sessionId: `acp-agy-sub-${childId}`,
+        settled: false,
+      })
+      const turn2RunEvents = entries
+        .map((e) => e.event)
+        .filter((e) => e.kind === 'tool_call' && e.tool.name === 'run_command')
+      assert.equal(turn2RunEvents.length, 1)
+      assert.equal(turn2RunEvents[0]?.kind === 'tool_call' && turn2RunEvents[0].tool.status, 'in_progress')
+      assert.equal(entries.some((e) => e.event.kind === 'state_update' && e.event.state === 'idle'), false)
     } finally {
       await safeRemoveTree(brainDir)
     }

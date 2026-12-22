@@ -536,12 +536,38 @@ export function mergeNodeSessions(
         : modelChanged || nextModelEntry?.reasoning.kind === "none"
           ? undefined
           : prev.effort;
+    const nextHostState =
+      nextStatus === "archived"
+        ? ("archived" as const)
+        : nextStatus === "approval"
+          ? ("approval" as const)
+          : nextStatus === "question"
+            ? ("question" as const)
+            : nextStatus === "running"
+              ? ("running" as const)
+              : s.hostState === "error"
+                ? ("error" as const)
+                : s.hostState === "idle"
+                  ? ("idle" as const)
+                  : (prev.hostState ?? ("idle" as const));
+    const nextLastTurnError =
+      nextHostState === "running"
+        ? undefined
+        : s.lastTurnError !== undefined
+          ? s.lastTurnError
+          : nextHostState === "error"
+            ? prev.lastTurnError
+            : undefined;
     return {
       ...s,
       project: wt.project,
       title: nextTitle,
       unread: nextUnread,
       status: nextStatus,
+      hostState: nextHostState,
+      ...(nextLastTurnError !== undefined
+        ? { lastTurnError: nextLastTurnError }
+        : { lastTurnError: undefined }),
       updatedLabel: nextUpdatedLabel,
       branch: wt.effectiveBranch,
       ...(wt.isWorktree !== undefined ? { isWorktree: wt.isWorktree } : {}),
@@ -1013,6 +1039,13 @@ export function normalizeHostSessionSummaries(
     const hasPendingQuestions = Boolean(
       pendingQuestions && pendingQuestions.length > 0,
     );
+    const hostState = archived
+      ? ("archived" as const)
+      : pendingPerms.length > 0
+        ? ("approval" as const)
+        : hasPendingQuestions
+          ? ("question" as const)
+          : summary.state;
     const status = mapHostSummaryStateToDesktopStatus(
       summary.state,
       pendingPerms.length > 0,
@@ -1170,6 +1203,7 @@ export function normalizeHostSessionSummaries(
       ...(mainRepoRoot ? { mainRepoRoot } : {}),
       ...(!isWorktree && branch ? { baselineBranch: branch } : {}),
       status,
+      hostState,
       unread: false,
       pinned,
       archived,

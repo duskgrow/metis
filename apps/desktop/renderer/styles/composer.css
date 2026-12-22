@@ -1257,6 +1257,12 @@
 .subagent-instrument-bar.is-running {
   background: color-mix(in oklch, var(--metis-status-working) 7%, var(--metis-bg-surface));
 }
+.subagent-instrument-bar.is-waiting {
+  background: color-mix(in oklch, var(--metis-status-approval) 7%, var(--metis-bg-surface));
+}
+.subagent-instrument-bar.is-error {
+  background: color-mix(in oklch, var(--metis-status-danger) 7%, var(--metis-bg-surface));
+}
 .subagent-instrument-left {
   display: inline-flex;
   align-items: center;
@@ -1308,6 +1314,20 @@
 }
 .subagent-instrument-status.is-running .subagent-instrument-dot {
   background: var(--metis-status-working);
+}
+.subagent-instrument-status.is-waiting {
+  color: var(--metis-status-approval);
+  border-color: color-mix(in oklch, var(--metis-status-approval) 34%, transparent);
+}
+.subagent-instrument-status.is-waiting .subagent-instrument-dot {
+  background: var(--metis-status-approval);
+}
+.subagent-instrument-status.is-error {
+  color: var(--metis-status-danger);
+  border-color: color-mix(in oklch, var(--metis-status-danger) 34%, transparent);
+}
+.subagent-instrument-status.is-error .subagent-instrument-dot {
+  background: var(--metis-status-danger);
 }
 .subagent-instrument-status.is-done {
   color: var(--metis-status-online);

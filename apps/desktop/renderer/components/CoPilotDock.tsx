@@ -249,6 +249,12 @@ export function CoPilotDock({
   onCoordinatorUpdated,
 }: CoPilotDockProps) {
   const { bridge } = useMetisBridge();
+  const handleEnsureSubagentLoaded = useCallback(
+    (childSessionId: string) => {
+      void bridge.ensureSessionMessagesLoaded?.(childSessionId);
+    },
+    [bridge],
+  );
 
   const [dockWidth, setDockWidth] = useState(DEFAULT_DOCK_WIDTH);
   const [sending, setSending] = useState(false);
@@ -1397,7 +1403,9 @@ export function CoPilotDock({
                   <AssistantBlocks
                     msg={msg}
                     density={readingDensity}
+                    messagesBySession={messagesBySession}
                     onSelectSession={onOpenSession}
+                    onEnsureSubagentLoaded={handleEnsureSubagentLoaded}
                     onOpenFile={onOpenFile}
                   />
                   {showStreamingFallback && (

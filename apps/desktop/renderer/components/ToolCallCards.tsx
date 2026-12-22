@@ -30,10 +30,18 @@ import {
   Trash2,
   Wrench,
 } from "lucide-react";
-import type {
-  MetisToolDiffPreview,
-  MetisToolKind,
-  MetisToolViewPayload,
+import {
+  formatDurationMs,
+  type SubagentPresentationTone,
+} from "@metis/client-core/presentation";
+import {
+  extractToolBrief,
+  extractToolCommand,
+  isSubagentToolName as isProtocolSubagentToolName,
+  WRITE_LIKE_TOOL_NAMES,
+  type MetisToolDiffPreview,
+  type MetisToolKind,
+  type MetisToolViewPayload,
 } from "@metis/protocol/runtime";
 import {
   parseInlineCodeFileRef,
@@ -43,10 +51,17 @@ import {
 } from "../bridge/path-utils";
 import { writeClipboardText } from "../bridge/snapshot-utils";
 import {
+  deriveDesktopSubagentPresentation,
+  projectSubagentStepsFromChildMessages,
+  type DesktopSubagentPresentation,
+  type ProjectedSubagentProcess,
+} from "../bridge/subagent-presentation";
+import {
   buildDesktopToolViewPayload,
   classifyDesktopToolKind,
 } from "../bridge/tool-call-classifier";
 import type {
+  MessageItem,
   SessionItem,
   SubagentStepPreview,
   ToolCallItem,
@@ -54,13 +69,16 @@ import type {
 import { parseAnsiText, stripAnsiText, type AnsiLine } from "./ansi-parser";
 import { CodeSurface, renderHighlightedLineTokens } from "./code-surface/CodeSurface";
 import { useHighlightedCodeLines } from "./code-surface/lezer-highlighter";
+import { CollapsibleSpineBlock } from "./CollapsibleSpineBlock";
 import { MarkdownBody } from "./MarkdownBody";
+import { useLiveElapsedMs } from "./useLiveElapsedMs";
 
 export interface MatchedSubagentTarget {
   readonly id: string;
   readonly label?: string;
   readonly mode?: "one-shot" | "continuable" | "external" | "unknown";
   readonly status?: SessionItem["status"];
+  readonly session?: SessionItem;
 }
 
 export interface ToolIoTextSegment {
@@ -131,37 +149,10 @@ type ToolCategoryTone =
   | "error"
   | "neutral";
 
-const SUBAGENT_TOOL_EXACT = new Set([
-  "subagent",
-  "subagents",
-  "sub_agent",
-  "spawn_subagent",
-  "invoke_subagent",
-  "run_subagent",
-  "call_subagent",
-  "delegate",
-  "delegate_task",
-  "task",
-  "agent",
-  "spawn_agent",
-  "spawnagent",
-]);
-
 const SUBAGENT_NON_DRILLDOWN_TOOLS = new Set([
   "manage_subagents",
   "manage_subagent",
   "list_subagents",
-]);
-
-const WRITE_LIKE_TOOL_NAMES = new Set([
-  "write",
-  "write_file",
-  "writefile",
-  "write_to_file",
-  "fs_write",
-  "create_file",
-  "save_file",
-  "file_write",
 ]);
 
 const TOOL_FILE_PATH_KEYS: readonly string[] = [
@@ -215,8 +206,7 @@ export function isSubagentToolName(toolName: string): boolean {
   const norm = toolName.trim().toLowerCase();
   if (!norm) return false;
   if (SUBAGENT_NON_DRILLDOWN_TOOLS.has(norm)) return false;
-  if (SUBAGENT_TOOL_EXACT.has(norm)) return true;
-  return norm.includes("subagent") || norm.includes("delegate");
+  return isProtocolSubagentToolName(toolName);
 }
 
 function tryParseJsonRecord(raw?: string): Record<string, unknown> | null {
@@ -329,6 +319,7 @@ export function matchSubagentChildForTool(
         label: s.subagentLabel || s.subagentName || s.title,
         mode: s.subagentMode,
         status: s.status,
+        session: s,
       });
     }
   }
@@ -347,6 +338,7 @@ export function matchSubagentChildForTool(
           child.name,
         mode: existing?.subagentMode ?? child.mode,
         status: existing?.status,
+        ...(existing ? { session: existing } : {}),
       });
     }
   }
@@ -369,6 +361,7 @@ export function matchSubagentChildForTool(
           directSession.title,
         mode: directSession.subagentMode,
         status: directSession.status,
+        session: directSession,
       };
     }
   }
@@ -533,8 +526,7 @@ export function matchSubagentChildForTool(
 }
 
 export function formatToolDuration(ms: number): string {
-  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
-  return `${Math.max(0, Math.round(ms))}ms`;
+  return formatDurationMs(ms, { variant: "detailed" });
 }
 
 function isLongToolText(text: string): boolean {
@@ -947,6 +939,7 @@ function resolveEffectiveViewPayload(
     toolKind: resolvedKind,
     status: tool.status,
     summary: tool.summary,
+    brief: tool.brief,
     inputPreview: tool.inputPreview,
     outputPreview: tool.outputPreview,
     outputTail: tool.outputTail,
@@ -1498,12 +1491,17 @@ export function buildDualGutterDiffRows(input: {
 export function extractSubagentPresentation(
   tool: ToolCallItem,
   matchedSubagent: MatchedSubagentTarget | null,
+  options?: {
+    readonly session?: SessionItem | null;
+    readonly nowMs?: number;
+  },
 ): {
   readonly title: string;
   readonly goal?: string;
   readonly fullPrompt?: string;
   readonly targetSessionId?: string;
   readonly effectiveStatus: "running" | "done" | "error";
+  readonly presentation: DesktopSubagentPresentation;
 } {
   const inputRec = tryParseJsonRecord(tool.inputPreview);
   const roleHint = extractStringFields(inputRec, [
@@ -1533,7 +1531,11 @@ export function extractSubagentPresentation(
     summaryTitle = roleParenMatch[1].trim();
   }
 
+  const resolvedSession = options?.session ?? matchedSubagent?.session ?? null;
+
   const title =
+    resolvedSession?.subagentLabel?.trim() ||
+    resolvedSession?.subagentName?.trim() ||
     matchedSubagent?.label?.trim() ||
     roleHint ||
     summaryTitle ||
@@ -1559,18 +1561,24 @@ export function extractSubagentPresentation(
     rawGoal && rawGoal.length > 140 ? `${rawGoal.slice(0, 139)}…` : rawGoal;
 
   const targetSessionId =
+    resolvedSession?.id ||
     matchedSubagent?.id ||
     tool.delegatedChildSessionId?.trim() ||
     tool.subagentSessionId?.trim() ||
     undefined;
 
+  const presentation = deriveDesktopSubagentPresentation({
+    session: resolvedSession,
+    tool,
+    matchedStatus: matchedSubagent?.status,
+    ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+  });
+
   const effectiveStatus: "running" | "done" | "error" =
-    tool.status === "error"
-      ? "error"
-      : tool.status === "running" ||
-          matchedSubagent?.status === "running" ||
-          (tool.subagentProgress?.runningSteps ?? 0) > 0
-        ? "running"
+    presentation.isActive
+      ? "running"
+      : presentation.tone === "error"
+        ? "error"
         : "done";
 
   return {
@@ -1579,42 +1587,70 @@ export function extractSubagentPresentation(
     ...(goalHint ? { fullPrompt: goalHint } : {}),
     ...(targetSessionId ? { targetSessionId } : {}),
     effectiveStatus,
+    presentation,
   };
 }
 
 export function formatSubagentProgressSubtitle(
   tool: ToolCallItem,
-  effectiveStatus: "running" | "done" | "error",
+  toneOrStatus: SubagentPresentationTone | "running" | "done" | "error",
+  projectedChild?: ProjectedSubagentProcess | null,
 ): string {
+  const hasProjectedSteps = Boolean(projectedChild && projectedChild.totalSteps > 0);
   const prog = tool.subagentProgress;
   const nestedCount = tool.nestedToolCalls?.length ?? 0;
-  const totalSteps = prog?.totalSteps ?? nestedCount;
-  const failedSteps =
-    prog?.failedSteps ??
-    tool.nestedToolCalls?.filter((c) => c.status === "error").length ??
-    0;
+  const totalSteps = hasProjectedSteps
+    ? projectedChild!.totalSteps
+    : (prog?.totalSteps ?? nestedCount);
+  const failedSteps = hasProjectedSteps
+    ? projectedChild!.errorSteps
+    : (prog?.failedSteps ??
+      tool.nestedToolCalls?.filter((c) => c.status === "error").length ??
+      0);
 
-  if (effectiveStatus === "running") {
-    const active = prog?.activeAction?.trim();
-    if (active) {
-      return totalSteps > 0
-        ? `正在执行: ${active} · ${totalSteps} 步`
-        : `正在执行: ${active}`;
+  const resolveActiveAction = (): string | undefined => {
+    if (projectedChild?.activeAction?.trim()) {
+      return projectedChild.activeAction.trim();
     }
+    const progActive = prog?.activeAction?.trim();
+    if (progActive) return progActive;
     const activeNested = tool.nestedToolCalls
       ? [...tool.nestedToolCalls].reverse().find((c) => c.status === "running")
       : undefined;
     if (activeNested) {
-      const action = activeNested.summary || activeNested.name;
-      return `正在执行: ${action} · ${totalSteps} 步`;
+      return activeNested.brief?.trim() || activeNested.summary || activeNested.name;
+    }
+    return undefined;
+  };
+
+  if (toneOrStatus === "waiting") {
+    const active = resolveActiveAction();
+    if (active) {
+      return totalSteps > 0
+        ? `等待处理: ${active} · ${totalSteps} 步`
+        : `等待处理: ${active}`;
+    }
+    return totalSteps > 0 ? `等待处理 · ${totalSteps} 步` : "等待处理";
+  }
+
+  if (toneOrStatus === "running") {
+    const active = resolveActiveAction();
+    if (active) {
+      return totalSteps > 0
+        ? `正在执行: ${active} · ${totalSteps} 步`
+        : `正在执行: ${active}`;
     }
     return totalSteps > 0
       ? `正在执行 · ${totalSteps} 步`
       : "子代理正在执行…";
   }
 
-  if (effectiveStatus === "error") {
-    return totalSteps > 0 ? `执行异常 · ${totalSteps} 步` : "执行异常";
+  if (toneOrStatus === "error") {
+    return totalSteps > 0 ? `出错 · ${totalSteps} 步` : "出错";
+  }
+
+  if (toneOrStatus === "stopped") {
+    return totalSteps > 0 ? `已停止 · ${totalSteps} 步` : "已停止";
   }
 
   if (totalSteps > 0) {
@@ -1716,25 +1752,40 @@ function KindStrokeIcon({
   }
 }
 
-function LiveElapsedTimer({ initialMs = 0 }: { initialMs?: number }) {
-  const [elapsedMs, setElapsedMs] = useState(Math.max(0, initialMs));
-  const startedAtRef = useRef<number | null>(null);
+export function formatLiveToolDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0.0s";
+  if (ms < 60_000) {
+    return `${(ms / 1000).toFixed(1)}s`;
+  }
+  return formatDurationMs(ms, { variant: "compact", live: true });
+}
 
-  useEffect(() => {
-    startedAtRef.current = Date.now() - Math.max(0, initialMs);
-    const id = window.setInterval(() => {
-      if (startedAtRef.current === null) return;
-      setElapsedMs(Date.now() - startedAtRef.current);
-    }, 100);
-    return () => window.clearInterval(id);
-  }, [initialMs]);
+function LiveElapsedTimer({
+  startedAtMs,
+  initialMs = 0,
+  active = true,
+  now,
+}: {
+  startedAtMs?: number;
+  initialMs?: number;
+  active?: boolean;
+  now?: () => number;
+}) {
+  const elapsedMs = useLiveElapsedMs({
+    active,
+    startedAtMs,
+    settledMs: initialMs,
+    ...(active && initialMs > 0 ? { minElapsedMs: initialMs } : {}),
+    cadence: "tenth",
+    ...(now ? { now } : {}),
+  });
 
   return (
     <span
       className="tool-duration tool-live-timer mono tnum"
       data-testid="tool-live-timer"
     >
-      {(Math.max(0, elapsedMs) / 1000).toFixed(1)}s
+      {formatLiveToolDuration(elapsedMs)}
     </span>
   );
 }
@@ -2380,23 +2431,32 @@ function diffVerb(
   return isWriteLike ? "写入" : "修改";
 }
 
-function extractTerminalCommand(tool: ToolCallItem): string {
+function extractExplicitTerminalCommand(
+  tool: ToolCallItem,
+  payload: Extract<MetisToolViewPayload, { kind: "execute" }> | undefined,
+  parsedInput: Record<string, unknown> | null,
+): string | undefined {
   if (tool.viewPayload?.kind === "execute" && tool.viewPayload.command.trim()) {
     return tool.viewPayload.command.trim();
   }
   if (tool.command?.trim()) return tool.command.trim();
-  const rec = tryParseJsonRecord(tool.inputPreview);
-  if (rec) {
-    const cmd = extractStringFields(rec, [
-      "command",
-      "cmd",
-      "CommandLine",
-      "command_line",
-      "script",
-    ])[0];
-    if (cmd) return cmd;
+  const fromInput = extractToolCommand({
+    structuredInput: parsedInput ?? undefined,
+    toolKind: "execute",
+    maxChars: Number.MAX_SAFE_INTEGER,
+  });
+  if (fromInput) return fromInput;
+  if (payload?.command?.trim()) {
+    const candidate = payload.command.trim();
+    const explicitBrief = tool.brief?.trim() || payload.brief?.trim();
+    if (
+      candidate !== tool.name &&
+      (!explicitBrief || candidate !== explicitBrief)
+    ) {
+      return candidate;
+    }
   }
-  return tool.summary?.trim() || tool.name;
+  return undefined;
 }
 
 function parseMcpDisplay(tool: ToolCallItem): {
@@ -2447,7 +2507,7 @@ export interface ToolCardCommonProps {
 /* ---------------------------------------------------------------------------
  * 1. Read Semantic View
  * ------------------------------------------------------------------------- */
-function ReadToolView({
+export function ReadToolView({
   tool,
   isExpanded,
   onToggle,
@@ -2478,153 +2538,148 @@ function ReadToolView({
   );
 
   return (
-    <div
-      className={`tool-spine-item tool-intent-exploration tool-kind-read ${isExpanded ? "open" : ""} ${nested ? "is-nested" : ""}`.trim()}
-      data-testid="tool-card-exploration"
-      data-tool-kind="read"
-      data-status={tool.status}
-    >
-      <div className={`tool-spine-head ${hasDetail ? "is-interactive" : ""}`}>
-        <button
-          type="button"
-          className="tool-spine-lead"
-          data-stream-nav-item="true"
-          data-stream-disclosure={hasDetail ? "true" : undefined}
-          aria-expanded={hasDetail ? isExpanded : undefined}
-          disabled={!hasDetail}
-          onClick={() => {
-            if (hasDetail) onToggle();
-          }}
-        >
-          {hasDetail ? (
-            <ChevronRight
-              size={12}
-              className={`tool-chevron ${isExpanded ? "open" : ""}`}
-              aria-hidden="true"
-            />
-          ) : (
-            <span className="tool-chevron-spacer" aria-hidden="true" />
-          )}
-          <ToolStatusDot status={tool.status} />
-          <KindStrokeIcon kind="read" size={12} status={tool.status} />
-          <span className="tool-verb">读取</span>
-        </button>
-
-        {fileRef && onOpenFile ? (
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      allowSticky={!nested}
+      className={`tool-spine-item tool-intent-exploration tool-kind-read ${nested ? "is-nested" : ""}`.trim()}
+      headerClassName="tool-spine-head"
+      bodyClassName="tool-spine-indent"
+      testId="tool-card-exploration"
+      dataToolKind="read"
+      dataStatus={tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <>
           <button
             type="button"
-            className="tool-inline-file-link mono"
-            data-testid="tool-file-link"
-            data-file-ref={fileRef.rawPath}
-            title={formatToolFileRefTitle(fileRef)}
-            aria-label={formatToolFileRefTitle(fileRef)}
-            onClick={() => onOpenFile(fileRef)}
+            className="tool-spine-lead"
+            data-stream-nav-item="true"
+            data-stream-disclosure={hasDetail ? "true" : undefined}
+            aria-expanded={hasDetail ? open : undefined}
+            disabled={!hasDetail}
+            title={stuck ? "点击回到顶部" : undefined}
+            onClick={onHeaderClick}
           >
-            {displayPath}
+            {inlineChevron}
+            <ToolStatusDot status={tool.status} />
+            <KindStrokeIcon kind="read" size={12} status={tool.status} />
+            <span className="tool-verb">读取</span>
           </button>
-        ) : (
+
+          {fileRef && onOpenFile ? (
+            <button
+              type="button"
+              className="tool-inline-file-link mono"
+              data-testid="tool-file-link"
+              data-file-ref={fileRef.rawPath}
+              title={formatToolFileRefTitle(fileRef)}
+              aria-label={formatToolFileRefTitle(fileRef)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenFile(fileRef);
+              }}
+            >
+              {displayPath}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="tool-spine-subject mono"
+              tabIndex={-1}
+              disabled={!hasDetail}
+              title={stuck ? "点击回到顶部" : undefined}
+              onClick={onHeaderClick}
+            >
+              {displayPath}
+            </button>
+          )}
+
+          {lineRangeLabel && (
+            <span className="tool-inline-metric mono tnum">{lineRangeLabel}</span>
+          )}
+
           <button
             type="button"
-            className="tool-spine-subject mono"
+            className="tool-spine-tail"
             tabIndex={-1}
             disabled={!hasDetail}
-            onClick={() => {
-              if (hasDetail) onToggle();
-            }}
+            title={stuck ? "点击回到顶部" : undefined}
+            onClick={onHeaderClick}
           >
-            {displayPath}
+            {tool.status === "error" && (
+              <span className="tool-exit-inline mono tnum">
+                {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+              </span>
+            )}
+            {tool.status !== "running" && tool.durationMs > 0 && (
+              <span className="tool-duration mono tnum">
+                {formatToolDuration(tool.durationMs)}
+              </span>
+            )}
           </button>
-        )}
-
-        {lineRangeLabel && (
-          <span className="tool-inline-metric mono tnum">{lineRangeLabel}</span>
-        )}
-
-        <button
-          type="button"
-          className="tool-spine-tail"
-          tabIndex={-1}
-          disabled={!hasDetail}
-          onClick={() => {
-            if (hasDetail) onToggle();
-          }}
-        >
-          {tool.status === "error" && (
-            <span className="tool-exit-inline mono tnum">
-              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
-            </span>
-          )}
-          {tool.status !== "running" && tool.durationMs > 0 && (
-            <span className="tool-duration mono tnum">
-              {formatToolDuration(tool.durationMs)}
-            </span>
-          )}
-        </button>
-      </div>
-
-      {hasDetail && isExpanded && (
-        <div className="tool-spine-indent">
-          {hasCodeContent && payload ? (
-            <>
-              <div className="tool-inline-actions">
-                {payload.truncated && (
-                  <span className="tool-inline-hint">已截断预览</span>
-                )}
-                <button
-                  type="button"
-                  className={`tool-io-action-btn ${copied ? "copied" : ""}`.trim()}
-                  onClick={() => copy(payload.content)}
-                  aria-label="复制文件内容"
-                  title="复制文件内容"
-                >
-                  {copied ? <Check size={11} /> : <Copy size={11} />}
-                  <span>{copied ? "已复制" : "复制"}</span>
-                </button>
-                {onOpenFile && (
-                  <button
-                    type="button"
-                    className="tool-io-action-btn"
-                    onClick={() =>
-                      onOpenFile({
-                        rawPath: payload.path,
-                        ...(payload.startLine !== undefined
-                          ? { startLine: payload.startLine }
-                          : {}),
-                        ...(payload.endLine !== undefined
-                          ? { endLine: payload.endLine }
-                          : {}),
-                      })
-                    }
-                  >
-                    <span>在右侧打开</span>
-                    <ArrowUpRight size={11} aria-hidden="true" />
-                  </button>
-                )}
-              </div>
-              <CodeSurface
-                code={payload.content}
-                languageOrPath={payload.language || payload.path}
-                startLine={payload.startLine ?? 1}
-                showLineNumbers
-                maxCollapsedLines={40}
-                onOpenFile={
-                  onOpenFile
-                    ? (line) =>
-                        onOpenFile({
-                          rawPath: payload.path,
-                          ...(line !== undefined ? { startLine: line } : {}),
-                        })
-                    : undefined
-                }
-                testId="tool-read-code-surface"
-              />
-            </>
-          ) : (
-            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
-          )}
-        </div>
+        </>
       )}
-    </div>
+    >
+      {hasCodeContent && payload ? (
+        <>
+          <div className="tool-inline-actions">
+            {payload.truncated && (
+              <span className="tool-inline-hint">已截断预览</span>
+            )}
+            <button
+              type="button"
+              className={`tool-io-action-btn ${copied ? "copied" : ""}`.trim()}
+              onClick={() => copy(payload.content)}
+              aria-label="复制文件内容"
+              title="复制文件内容"
+            >
+              {copied ? <Check size={11} /> : <Copy size={11} />}
+              <span>{copied ? "已复制" : "复制"}</span>
+            </button>
+            {onOpenFile && (
+              <button
+                type="button"
+                className="tool-io-action-btn"
+                onClick={() =>
+                  onOpenFile({
+                    rawPath: payload.path,
+                    ...(payload.startLine !== undefined
+                      ? { startLine: payload.startLine }
+                      : {}),
+                    ...(payload.endLine !== undefined
+                      ? { endLine: payload.endLine }
+                      : {}),
+                  })
+                }
+              >
+                <span>在右侧打开</span>
+                <ArrowUpRight size={11} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          <CodeSurface
+            code={payload.content}
+            languageOrPath={payload.language || payload.path}
+            startLine={payload.startLine ?? 1}
+            showLineNumbers
+            maxCollapsedLines={40}
+            onOpenFile={
+              onOpenFile
+                ? (line) =>
+                    onOpenFile({
+                      rawPath: payload.path,
+                      ...(line !== undefined ? { startLine: line } : {}),
+                    })
+                : undefined
+            }
+            testId="tool-read-code-surface"
+          />
+        </>
+      ) : (
+        <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+      )}
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -2668,146 +2723,139 @@ function SearchToolView({
   );
 
   return (
-    <div
-      className={`tool-spine-item tool-intent-exploration tool-kind-search ${isExpanded ? "open" : ""} ${nested ? "is-nested" : ""}`.trim()}
-      data-testid="tool-card-exploration"
-      data-tool-kind="search"
-      data-status={tool.status}
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      allowSticky={!nested}
+      className={`tool-spine-item tool-intent-exploration tool-kind-search ${nested ? "is-nested" : ""}`.trim()}
+      bodyClassName="tool-spine-indent"
+      testId="tool-card-exploration"
+      dataToolKind="search"
+      dataStatus={tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className="tool-spine-row-btn"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? open : undefined}
+          disabled={!hasDetail}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="tool-spine-row-main">
+            {inlineChevron}
+            <ToolStatusDot status={tool.status} />
+            <KindStrokeIcon kind="search" size={12} status={tool.status} />
+            <span className="tool-verb">搜索</span>
+            <span className="tool-search-query mono">{subjectText}</span>
+            {payload?.scope && query && (
+              <span className="tool-inline-hint mono">{payload.scope}</span>
+            )}
+          </span>
+          <span className="tool-spine-row-meta mono tnum">
+            {countMetric && (
+              <span className="tool-inline-metric">{countMetric}</span>
+            )}
+            {tool.status === "error" && (
+              <span className="tool-exit-inline">
+                {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+              </span>
+            )}
+            {tool.status !== "running" && tool.durationMs > 0 && (
+              <span className="tool-duration">
+                {formatToolDuration(tool.durationMs)}
+              </span>
+            )}
+          </span>
+        </button>
+      )}
     >
-      <button
-        type="button"
-        className="tool-spine-row-btn"
-        data-stream-nav-item="true"
-        data-stream-disclosure={hasDetail ? "true" : undefined}
-        aria-expanded={hasDetail ? isExpanded : undefined}
-        disabled={!hasDetail}
-        onClick={() => {
-          if (hasDetail) onToggle();
-        }}
-      >
-        <span className="tool-spine-row-main">
-          {hasDetail ? (
-            <ChevronRight
-              size={12}
-              className={`tool-chevron ${isExpanded ? "open" : ""}`}
-              aria-hidden="true"
-            />
-          ) : (
-            <span className="tool-chevron-spacer" aria-hidden="true" />
-          )}
-          <ToolStatusDot status={tool.status} />
-          <KindStrokeIcon kind="search" size={12} status={tool.status} />
-          <span className="tool-verb">搜索</span>
-          <span className="tool-search-query mono">{subjectText}</span>
-          {payload?.scope && query && (
-            <span className="tool-inline-hint mono">{payload.scope}</span>
-          )}
-        </span>
-        <span className="tool-spine-row-meta mono tnum">
-          {countMetric && (
-            <span className="tool-inline-metric">{countMetric}</span>
-          )}
-          {tool.status === "error" && (
-            <span className="tool-exit-inline">
-              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
-            </span>
-          )}
-          {tool.status !== "running" && tool.durationMs > 0 && (
-            <span className="tool-duration">
-              {formatToolDuration(tool.durationMs)}
-            </span>
-          )}
-        </span>
-      </button>
-
-      {hasDetail && isExpanded && (
-        <div className="tool-spine-indent">
-          {hasGroups && payload ? (
-            <div className="tool-search-groups" data-testid="tool-search-groups">
-              {payload.groups.map((group) => (
-                <div key={group.path} className="tool-search-group">
-                  <div className="tool-search-file-head">
-                    {onOpenFile ? (
+      {hasGroups && payload ? (
+        <div className="tool-search-groups" data-testid="tool-search-groups">
+          {payload.groups.map((group) => (
+            <div key={group.path} className="tool-search-group">
+              <div className="tool-search-file-head">
+                {onOpenFile ? (
+                  <button
+                    type="button"
+                    className="tool-search-file-link mono"
+                    data-testid="tool-file-link"
+                    data-file-ref={group.path}
+                    title={`打开文件 ${group.path}`}
+                    onClick={() => onOpenFile({ rawPath: group.path })}
+                  >
+                    {group.path}
+                  </button>
+                ) : (
+                  <span className="tool-search-file-name mono">
+                    {group.path}
+                  </span>
+                )}
+                {group.matches.length > 0 && (
+                  <span className="tool-inline-hint mono tnum">
+                    {group.matches.length}
+                  </span>
+                )}
+              </div>
+              {group.matches.length > 0 && (
+                <div className="tool-search-matches">
+                  {group.matches.map((m, idx) => {
+                    const rowInner = (
+                      <>
+                        {m.line !== undefined && (
+                          <span className="tool-search-line-no mono tnum">
+                            L{m.line}
+                          </span>
+                        )}
+                        <span className="tool-search-match-text mono">
+                          {renderHighlightedSearchMatchText(m.text, query)}
+                        </span>
+                      </>
+                    );
+                    return onOpenFile ? (
                       <button
+                        key={`${group.path}:${m.line ?? idx}:${idx}`}
                         type="button"
-                        className="tool-search-file-link mono"
-                        data-testid="tool-file-link"
-                        data-file-ref={group.path}
-                        title={`打开文件 ${group.path}`}
-                        onClick={() => onOpenFile({ rawPath: group.path })}
+                        className="tool-search-match-row is-clickable"
+                        onClick={() =>
+                          onOpenFile({
+                            rawPath: group.path,
+                            ...(m.line !== undefined && m.line >= 1
+                              ? { startLine: m.line }
+                              : {}),
+                          })
+                        }
                       >
-                        {group.path}
+                        {rowInner}
                       </button>
                     ) : (
-                      <span className="tool-search-file-name mono">
-                        {group.path}
-                      </span>
-                    )}
-                    {group.matches.length > 0 && (
-                      <span className="tool-inline-hint mono tnum">
-                        {group.matches.length}
-                      </span>
-                    )}
-                  </div>
-                  {group.matches.length > 0 && (
-                    <div className="tool-search-matches">
-                      {group.matches.map((m, idx) => {
-                        const rowInner = (
-                          <>
-                            {m.line !== undefined && (
-                              <span className="tool-search-line-no mono tnum">
-                                L{m.line}
-                              </span>
-                            )}
-                            <span className="tool-search-match-text mono">
-                              {renderHighlightedSearchMatchText(m.text, query)}
-                            </span>
-                          </>
-                        );
-                        return onOpenFile ? (
-                          <button
-                            key={`${group.path}:${m.line ?? idx}:${idx}`}
-                            type="button"
-                            className="tool-search-match-row is-clickable"
-                            onClick={() =>
-                              onOpenFile({
-                                rawPath: group.path,
-                                ...(m.line !== undefined && m.line >= 1
-                                  ? { startLine: m.line }
-                                  : {}),
-                              })
-                            }
-                          >
-                            {rowInner}
-                          </button>
-                        ) : (
-                          <div
-                            key={`${group.path}:${m.line ?? idx}:${idx}`}
-                            className="tool-search-match-row"
-                          >
-                            {rowInner}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                      <div
+                        key={`${group.path}:${m.line ?? idx}:${idx}`}
+                        className="tool-search-match-row"
+                      >
+                        {rowInner}
+                      </div>
+                    );
+                  })}
                 </div>
-              ))}
-              {payload.truncated && (
-                <div className="tool-inline-hint">仅展示部分匹配结果</div>
               )}
             </div>
-          ) : payload &&
-            payload.groups.length === 0 &&
-            tool.status === "done" &&
-            !tool.outputPreview ? (
-            <div className="tool-empty-note">未找到匹配结果</div>
-          ) : (
-            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+          ))}
+          {payload.truncated && (
+            <div className="tool-inline-hint">仅展示部分匹配结果</div>
           )}
         </div>
+      ) : payload &&
+        payload.groups.length === 0 &&
+        tool.status === "done" &&
+        !tool.outputPreview ? (
+        <div className="tool-empty-note">未找到匹配结果</div>
+      ) : (
+        <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
       )}
-    </div>
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -2859,108 +2907,101 @@ function WebToolView({
   );
 
   return (
-    <div
-      className={`tool-spine-item tool-intent-exploration tool-kind-web ${isExpanded ? "open" : ""} ${nested ? "is-nested" : ""}`.trim()}
-      data-testid="tool-card-exploration"
-      data-tool-kind="fetch"
-      data-status={tool.status}
-    >
-      <button
-        type="button"
-        className="tool-spine-row-btn"
-        data-stream-nav-item="true"
-        data-stream-disclosure={hasDetail ? "true" : undefined}
-        aria-expanded={hasDetail ? isExpanded : undefined}
-        disabled={!hasDetail}
-        onClick={() => {
-          if (hasDetail) onToggle();
-        }}
-      >
-        <span className="tool-spine-row-main">
-          {hasDetail ? (
-            <ChevronRight
-              size={12}
-              className={`tool-chevron ${isExpanded ? "open" : ""}`}
-              aria-hidden="true"
-            />
-          ) : (
-            <span className="tool-chevron-spacer" aria-hidden="true" />
-          )}
-          <ToolStatusDot status={tool.status} />
-          <KindStrokeIcon kind="fetch" size={12} status={tool.status} />
-          <span className="tool-verb">{verb}</span>
-          <span className="tool-web-subject mono" title={payload?.url}>
-            {subjectText}
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      allowSticky={!nested}
+      className={`tool-spine-item tool-intent-exploration tool-kind-web ${nested ? "is-nested" : ""}`.trim()}
+      bodyClassName="tool-spine-indent"
+      testId="tool-card-exploration"
+      dataToolKind="fetch"
+      dataStatus={tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className="tool-spine-row-btn"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? open : undefined}
+          disabled={!hasDetail}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="tool-spine-row-main">
+            {inlineChevron}
+            <ToolStatusDot status={tool.status} />
+            <KindStrokeIcon kind="fetch" size={12} status={tool.status} />
+            <span className="tool-verb">{verb}</span>
+            <span className="tool-web-subject mono" title={payload?.url}>
+              {subjectText}
+            </span>
           </span>
-        </span>
-        <span className="tool-spine-row-meta mono tnum">
-          {countMetric && (
-            <span className="tool-inline-metric">{countMetric}</span>
-          )}
-          {tool.status === "error" && (
-            <span className="tool-exit-inline">
-              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
-            </span>
-          )}
-          {tool.status !== "running" && tool.durationMs > 0 && (
-            <span className="tool-duration">
-              {formatToolDuration(tool.durationMs)}
-            </span>
-          )}
-        </span>
-      </button>
-
-      {hasDetail && isExpanded && (
-        <div className="tool-spine-indent">
-          {isSearchMode && safeResults.length > 0 ? (
-            <div className="tool-web-results" data-testid="tool-web-results">
-              {safeResults.map((item, idx) => (
-                <div key={`${item.url}-${idx}`} className="tool-web-result-item">
-                  {item.safeUrl ? (
-                    <a
-                      href={item.safeUrl}
-                      target="_blank"
-                      rel="noreferrer noopener"
-                      className="tool-web-result-link"
-                    >
-                      <span className="tool-web-result-title">{item.title}</span>
-                      <ExternalLink
-                        size={10}
-                        className="tool-web-result-ext"
-                        aria-hidden="true"
-                      />
-                    </a>
-                  ) : (
-                    <span className="tool-web-result-title">{item.title}</span>
-                  )}
-                  {item.displayDomain && (
-                    <span className="tool-web-result-domain mono">
-                      {item.displayDomain}
-                    </span>
-                  )}
-                  {item.snippet && (
-                    <p className="tool-web-result-snippet">{item.snippet}</p>
-                  )}
-                </div>
-              ))}
-            </div>
-          ) : payload?.markdown ? (
-            <div className="tool-web-markdown" data-testid="tool-web-markdown">
-              <MarkdownBody
-                content={payload.markdown}
-                compact
-                onOpenFile={onOpenFile}
-              />
-              {payload.truncated && (
-                <div className="tool-inline-hint">内容已截断</div>
+          <span className="tool-spine-row-meta mono tnum">
+            {countMetric && (
+              <span className="tool-inline-metric">{countMetric}</span>
+            )}
+            {tool.status === "error" && (
+              <span className="tool-exit-inline">
+                {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+              </span>
+            )}
+            {tool.status !== "running" && tool.durationMs > 0 && (
+              <span className="tool-duration">
+                {formatToolDuration(tool.durationMs)}
+              </span>
+            )}
+          </span>
+        </button>
+      )}
+    >
+      {isSearchMode && safeResults.length > 0 ? (
+        <div className="tool-web-results" data-testid="tool-web-results">
+          {safeResults.map((item, idx) => (
+            <div key={`${item.url}-${idx}`} className="tool-web-result-item">
+              {item.safeUrl ? (
+                <a
+                  href={item.safeUrl}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className="tool-web-result-link"
+                >
+                  <span className="tool-web-result-title">{item.title}</span>
+                  <ExternalLink
+                    size={10}
+                    className="tool-web-result-ext"
+                    aria-hidden="true"
+                  />
+                </a>
+              ) : (
+                <span className="tool-web-result-title">{item.title}</span>
+              )}
+              {item.displayDomain && (
+                <span className="tool-web-result-domain mono">
+                  {item.displayDomain}
+                </span>
+              )}
+              {item.snippet && (
+                <p className="tool-web-result-snippet">{item.snippet}</p>
               )}
             </div>
-          ) : (
-            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+          ))}
+        </div>
+      ) : payload?.markdown ? (
+        <div className="tool-web-markdown" data-testid="tool-web-markdown">
+          <MarkdownBody
+            content={payload.markdown}
+            compact
+            onOpenFile={onOpenFile}
+          />
+          {payload.truncated && (
+            <div className="tool-inline-hint">内容已截断</div>
           )}
         </div>
+      ) : (
+        <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
       )}
-    </div>
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -3024,65 +3065,62 @@ export function ExplorationRollupRow({
   const label = formatExplorationRollupLabel(entry.counts, isRunning);
 
   return (
-    <div
-      className={`tool-spine-item tool-exploration-rollup ${isExpanded ? "open" : ""}`.trim()}
-      data-testid="tool-exploration-rollup"
-      data-status={entry.status}
-    >
-      <button
-        type="button"
-        className="tool-rollup-trigger"
-        data-stream-nav-item="true"
-        data-stream-disclosure="true"
-        aria-expanded={isExpanded}
-        onClick={onToggle}
-      >
-        <span className="tool-rollup-main">
-          <ChevronRight
-            size={12}
-            className={`tool-chevron ${isExpanded ? "open" : ""}`}
-            aria-hidden="true"
-          />
-          {isRunning ? (
-            <span className="tool-micro-dot is-running" aria-hidden="true" />
-          ) : (
-            <Search
-              size={12}
-              className="tool-kind-icon tone-read"
-              aria-hidden="true"
-            />
-          )}
-          <span className="tool-rollup-label">{label}</span>
-        </span>
-        <span className="tool-rollup-meta mono tnum">
-          {!isRunning && entry.totalDurationMs > 0
-            ? formatToolDuration(entry.totalDurationMs)
-            : null}
-        </span>
-      </button>
-
-      {isExpanded && (
-        <div className="tool-spine-indent tool-rollup-steps">
-          {entry.tools.map((step) => {
-            const stepKind = resolveToolEffectiveKind(step);
-            const stepExpanded =
-              stepExpandedMap[step.id] ??
-              shouldAutoExpandStreamingTool(step, stepKind);
-            return (
-              <SingleExplorationRow
-                key={step.id}
-                tool={step}
-                resolvedKind={stepKind}
-                isExpanded={stepExpanded}
-                onToggle={() => onToggleStep(step.id, stepExpanded)}
-                onOpenFile={onOpenFile}
-                nested
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      className="tool-spine-item tool-exploration-rollup"
+      bodyClassName="tool-spine-indent tool-rollup-steps"
+      testId="tool-exploration-rollup"
+      dataStatus={entry.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className="tool-rollup-trigger"
+          data-stream-nav-item="true"
+          data-stream-disclosure="true"
+          aria-expanded={open}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="tool-rollup-main">
+            {inlineChevron}
+            {isRunning ? (
+              <span className="tool-micro-dot is-running" aria-hidden="true" />
+            ) : (
+              <Search
+                size={12}
+                className="tool-kind-icon tone-read"
+                aria-hidden="true"
               />
-            );
-          })}
-        </div>
+            )}
+            <span className="tool-rollup-label">{label}</span>
+          </span>
+          <span className="tool-rollup-meta mono tnum">
+            {!isRunning && entry.totalDurationMs > 0
+              ? formatToolDuration(entry.totalDurationMs)
+              : null}
+          </span>
+        </button>
       )}
-    </div>
+    >
+      {entry.tools.map((step) => {
+        const stepKind = resolveToolEffectiveKind(step);
+        const stepExpanded =
+          stepExpandedMap[step.id] ??
+          shouldAutoExpandStreamingTool(step, stepKind);
+        return (
+          <SingleExplorationRow
+            key={step.id}
+            tool={step}
+            resolvedKind={stepKind}
+            isExpanded={stepExpanded}
+            onToggle={() => onToggleStep(step.id, stepExpanded)}
+            onOpenFile={onOpenFile}
+            nested
+          />
+        );
+      })}
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -3165,171 +3203,169 @@ export function DiffToolCard({
   const streamContentKey = `${diffInput.after?.length ?? 0}:${diffInput.unified?.length ?? 0}:${dualRows.length}`;
 
   return (
-    <div
-      className={`tool-spine-item tool-intent-diff ${isExpanded ? "open" : ""} ${isStreamingEdit ? "is-streaming" : ""}`.trim()}
-      data-testid="tool-card-diff"
-      data-tool-kind={resolvedKind}
-      data-status={tool.status}
-    >
-      <div className={`tool-spine-head ${hasDetail ? "is-interactive" : ""}`}>
-        <button
-          type="button"
-          className="tool-spine-lead"
-          data-stream-nav-item="true"
-          data-stream-disclosure={hasDetail ? "true" : undefined}
-          aria-expanded={hasDetail ? isExpanded : undefined}
-          disabled={!hasDetail}
-          onClick={() => {
-            if (hasDetail) onToggle();
-          }}
-        >
-          {hasDetail ? (
-            <ChevronRight
-              size={12}
-              className={`tool-chevron ${isExpanded ? "open" : ""}`}
-              aria-hidden="true"
-            />
-          ) : (
-            <span className="tool-chevron-spacer" aria-hidden="true" />
-          )}
-          <ToolStatusDot status={tool.status} />
-          <KindStrokeIcon kind={resolvedKind} size={12} status={tool.status} />
-          <span className="tool-verb">{verb}</span>
-        </button>
-
-        {fileRef && onOpenFile ? (
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      className={`tool-spine-item tool-intent-diff ${isStreamingEdit ? "is-streaming" : ""}`.trim()}
+      headerClassName="tool-spine-head"
+      bodyClassName="tool-spine-indent tool-diff-surface"
+      testId="tool-card-diff"
+      dataToolKind={resolvedKind}
+      dataStatus={tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <>
           <button
             type="button"
-            className="tool-inline-file-link mono"
-            data-testid="tool-file-link"
-            data-file-ref={fileRef.rawPath}
-            title={formatToolFileRefTitle(fileRef)}
-            aria-label={formatToolFileRefTitle(fileRef)}
-            onClick={() => onOpenFile(fileRef)}
+            className="tool-spine-lead"
+            data-stream-nav-item="true"
+            data-stream-disclosure={hasDetail ? "true" : undefined}
+            aria-expanded={hasDetail ? open : undefined}
+            disabled={!hasDetail}
+            title={stuck ? "点击回到顶部" : undefined}
+            onClick={onHeaderClick}
           >
-            {displayPath}
+            {inlineChevron}
+            <ToolStatusDot status={tool.status} />
+            <KindStrokeIcon kind={resolvedKind} size={12} status={tool.status} />
+            <span className="tool-verb">{verb}</span>
           </button>
-        ) : (
+
+          {fileRef && onOpenFile ? (
+            <button
+              type="button"
+              className="tool-inline-file-link mono"
+              data-testid="tool-file-link"
+              data-file-ref={fileRef.rawPath}
+              title={formatToolFileRefTitle(fileRef)}
+              aria-label={formatToolFileRefTitle(fileRef)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenFile(fileRef);
+              }}
+            >
+              {displayPath}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="tool-spine-subject mono"
+              tabIndex={-1}
+              disabled={!hasDetail}
+              title={stuck ? "点击回到顶部" : undefined}
+              onClick={onHeaderClick}
+            >
+              {displayPath}
+            </button>
+          )}
+
           <button
             type="button"
-            className="tool-spine-subject mono"
+            className="tool-spine-tail"
             tabIndex={-1}
             disabled={!hasDetail}
-            onClick={() => {
-              if (hasDetail) onToggle();
-            }}
+            title={stuck ? "点击回到顶部" : undefined}
+            onClick={onHeaderClick}
           >
-            {displayPath}
+            {hasDelta && (
+              <span className="tool-diff-delta mono tnum">
+                {added !== undefined && added > 0 && (
+                  <span className="tool-diff-add">+{added}</span>
+                )}
+                {removed !== undefined && removed > 0 && (
+                  <span className="tool-diff-del">-{removed}</span>
+                )}
+              </span>
+            )}
+            {tool.status === "error" && (
+              <span className="tool-exit-inline mono tnum">
+                {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+              </span>
+            )}
+            {tool.status === "running" ? (
+              <LiveElapsedTimer
+                active={true}
+                startedAtMs={tool.startedAtMs}
+                initialMs={tool.durationMs}
+              />
+            ) : (
+              tool.durationMs > 0 && (
+                <span className="tool-duration mono tnum">
+                  {formatToolDuration(tool.durationMs)}
+                </span>
+              )
+            )}
+          </button>
+        </>
+      )}
+    >
+      <div className="tool-inline-actions">
+        {editPayload?.truncated && (
+          <span className="tool-inline-hint">差异内容已截断</span>
+        )}
+        {copyPayload && (
+          <button
+            type="button"
+            className={`tool-io-action-btn ${copied ? "copied" : ""}`.trim()}
+            onClick={() => copy(copyPayload)}
+            aria-label="复制变更内容"
+            title="复制变更内容"
+          >
+            {copied ? <Check size={11} /> : <Copy size={11} />}
+            <span>{copied ? "已复制" : "复制"}</span>
           </button>
         )}
-
-        <button
-          type="button"
-          className="tool-spine-tail"
-          tabIndex={-1}
-          disabled={!hasDetail}
-          onClick={() => {
-            if (hasDetail) onToggle();
-          }}
-        >
-          {hasDelta && (
-            <span className="tool-diff-delta mono tnum">
-              {added !== undefined && added > 0 && (
-                <span className="tool-diff-add">+{added}</span>
-              )}
-              {removed !== undefined && removed > 0 && (
-                <span className="tool-diff-del">-{removed}</span>
-              )}
-            </span>
-          )}
-          {tool.status === "error" && (
-            <span className="tool-exit-inline mono tnum">
-              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
-            </span>
-          )}
-          {tool.status === "running" ? (
-            <LiveElapsedTimer initialMs={tool.durationMs} />
-          ) : (
-            tool.durationMs > 0 && (
-              <span className="tool-duration mono tnum">
-                {formatToolDuration(tool.durationMs)}
-              </span>
-            )
-          )}
-        </button>
+        {fileRef && onOpenFile && (
+          <button
+            type="button"
+            className="tool-io-action-btn"
+            onClick={() => onOpenFile(fileRef)}
+          >
+            <span>查看文件</span>
+            <ArrowUpRight size={11} aria-hidden="true" />
+          </button>
+        )}
       </div>
 
-      {hasDetail && isExpanded && (
-        <div className="tool-spine-indent tool-diff-surface">
-          <div className="tool-inline-actions">
-            {editPayload?.truncated && (
-              <span className="tool-inline-hint">差异内容已截断</span>
-            )}
-            {copyPayload && (
-              <button
-                type="button"
-                className={`tool-io-action-btn ${copied ? "copied" : ""}`.trim()}
-                onClick={() => copy(copyPayload)}
-                aria-label="复制变更内容"
-                title="复制变更内容"
-              >
-                {copied ? <Check size={11} /> : <Copy size={11} />}
-                <span>{copied ? "已复制" : "复制"}</span>
-              </button>
-            )}
-            {fileRef && onOpenFile && (
-              <button
-                type="button"
-                className="tool-io-action-btn"
-                onClick={() => onOpenFile(fileRef)}
-              >
-                <span>查看文件</span>
-                <ArrowUpRight size={11} aria-hidden="true" />
-              </button>
-            )}
-          </div>
-
-          {isPureWriteStream ? (
-            <LiveStreamingViewport active={true} contentKey={streamContentKey}>
-              <CodeSurface
-                code={diffInput.after ?? ""}
-                languageOrPath={displayPath}
-                startLine={diffInput.newStartLine ?? 1}
-                showLineNumbers
-                streaming
-                onOpenFile={
-                  fileRef && onOpenFile
-                    ? (line) =>
-                        onOpenFile({
-                          rawPath: fileRef.rawPath,
-                          ...(line !== undefined ? { startLine: line } : {}),
-                        })
-                    : undefined
-                }
-                testId="tool-edit-streaming-code"
-              />
-            </LiveStreamingViewport>
-          ) : dualRows.length > 0 ? (
-            isStreamingEdit ? (
-              <LiveStreamingViewport active={true} contentKey={streamContentKey}>
-                <HighlightedDiffView
-                  rows={dualRows}
-                  languageOrPath={displayPath}
-                  streaming
-                />
-              </LiveStreamingViewport>
-            ) : (
-              <HighlightedDiffView
-                rows={dualRows}
-                languageOrPath={displayPath}
-              />
-            )
-          ) : (
-            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
-          )}
-        </div>
+      {isPureWriteStream ? (
+        <LiveStreamingViewport active={true} contentKey={streamContentKey}>
+          <CodeSurface
+            code={diffInput.after ?? ""}
+            languageOrPath={displayPath}
+            startLine={diffInput.newStartLine ?? 1}
+            showLineNumbers
+            streaming
+            onOpenFile={
+              fileRef && onOpenFile
+                ? (line) =>
+                    onOpenFile({
+                      rawPath: fileRef.rawPath,
+                      ...(line !== undefined ? { startLine: line } : {}),
+                    })
+                : undefined
+            }
+            testId="tool-edit-streaming-code"
+          />
+        </LiveStreamingViewport>
+      ) : dualRows.length > 0 ? (
+        isStreamingEdit ? (
+          <LiveStreamingViewport active={true} contentKey={streamContentKey}>
+            <HighlightedDiffView
+              rows={dualRows}
+              languageOrPath={displayPath}
+              streaming
+            />
+          </LiveStreamingViewport>
+        ) : (
+          <HighlightedDiffView
+            rows={dualRows}
+            languageOrPath={displayPath}
+          />
+        )
+      ) : (
+        <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
       )}
-    </div>
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -3364,102 +3400,94 @@ export function DeleteMoveToolCard({
   );
 
   return (
-    <div
-      className={`tool-spine-item tool-intent-delete-move ${isExpanded ? "open" : ""}`.trim()}
-      data-testid="tool-card-delete-move"
-      data-tool-kind={operation}
-      data-status={tool.status}
-    >
-      <button
-        type="button"
-        className="tool-spine-row-btn"
-        data-stream-nav-item="true"
-        data-stream-disclosure={hasDetail ? "true" : undefined}
-        aria-expanded={hasDetail ? isExpanded : undefined}
-        disabled={!hasDetail}
-        onClick={() => {
-          if (hasDetail) onToggle();
-        }}
-      >
-        <span className="tool-spine-row-main">
-          {hasDetail ? (
-            <ChevronRight
-              size={12}
-              className={`tool-chevron ${isExpanded ? "open" : ""}`}
-              aria-hidden="true"
-            />
-          ) : (
-            <span className="tool-chevron-spacer" aria-hidden="true" />
-          )}
-          <ToolStatusDot status={tool.status} />
-          <KindStrokeIcon kind={operation} size={12} status={tool.status} />
-          <span className="tool-verb">{verb}</span>
-          <span className="tool-delete-move-subject mono">{primarySubject}</span>
-          {extraCount > 0 && (
-            <span className="tool-inline-hint tnum">等 {entries.length} 项</span>
-          )}
-        </span>
-        <span className="tool-spine-row-meta mono tnum">
-          {tool.status === "error" && (
-            <span className="tool-exit-inline">
-              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
-            </span>
-          )}
-          {tool.status !== "running" && tool.durationMs > 0 && (
-            <span className="tool-duration">
-              {formatToolDuration(tool.durationMs)}
-            </span>
-          )}
-        </span>
-      </button>
-
-      {hasDetail && isExpanded && (
-        <div className="tool-spine-indent">
-          {entries.length > 0 ? (
-            <div
-              className="tool-delete-move-list mono"
-              data-testid="tool-delete-move-list"
-            >
-              {entries.map((entry, idx) => (
-                <div key={`${entry.path}-${idx}`} className="tool-delete-move-row">
-                  <span
-                    className={`tool-delete-move-path ${operation === "delete" ? "is-deleted" : ""}`.trim()}
-                  >
-                    {entry.path}
-                  </span>
-                  {operation === "move" && entry.targetPath && (
-                    <>
-                      <span className="tool-delete-move-arrow" aria-hidden="true">
-                        →
-                      </span>
-                      {onOpenFile ? (
-                        <button
-                          type="button"
-                          className="tool-inline-file-link mono"
-                          data-testid="tool-file-link"
-                          data-file-ref={entry.targetPath}
-                          onClick={() =>
-                            onOpenFile({ rawPath: entry.targetPath! })
-                          }
-                        >
-                          {entry.targetPath}
-                        </button>
-                      ) : (
-                        <span className="tool-delete-move-path">
-                          {entry.targetPath}
-                        </span>
-                      )}
-                    </>
-                  )}
-                </div>
-              ))}
-            </div>
-          ) : (
-            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
-          )}
-        </div>
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      className="tool-spine-item tool-intent-delete-move"
+      bodyClassName="tool-spine-indent"
+      testId="tool-card-delete-move"
+      dataToolKind={operation}
+      dataStatus={tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className="tool-spine-row-btn"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? open : undefined}
+          disabled={!hasDetail}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="tool-spine-row-main">
+            {inlineChevron}
+            <ToolStatusDot status={tool.status} />
+            <KindStrokeIcon kind={operation} size={12} status={tool.status} />
+            <span className="tool-verb">{verb}</span>
+            <span className="tool-delete-move-subject mono">{primarySubject}</span>
+            {extraCount > 0 && (
+              <span className="tool-inline-hint tnum">等 {entries.length} 项</span>
+            )}
+          </span>
+          <span className="tool-spine-row-meta mono tnum">
+            {tool.status === "error" && (
+              <span className="tool-exit-inline">
+                {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+              </span>
+            )}
+            {tool.status !== "running" && tool.durationMs > 0 && (
+              <span className="tool-duration">
+                {formatToolDuration(tool.durationMs)}
+              </span>
+            )}
+          </span>
+        </button>
       )}
-    </div>
+    >
+      {entries.length > 0 ? (
+        <div
+          className="tool-delete-move-list mono"
+          data-testid="tool-delete-move-list"
+        >
+          {entries.map((entry, idx) => (
+            <div key={`${entry.path}-${idx}`} className="tool-delete-move-row">
+              <span
+                className={`tool-delete-move-path ${operation === "delete" ? "is-deleted" : ""}`.trim()}
+              >
+                {entry.path}
+              </span>
+              {operation === "move" && entry.targetPath && (
+                <>
+                  <span className="tool-delete-move-arrow" aria-hidden="true">
+                    →
+                  </span>
+                  {onOpenFile ? (
+                    <button
+                      type="button"
+                      className="tool-inline-file-link mono"
+                      data-testid="tool-file-link"
+                      data-file-ref={entry.targetPath}
+                      onClick={() =>
+                        onOpenFile({ rawPath: entry.targetPath! })
+                      }
+                    >
+                      {entry.targetPath}
+                    </button>
+                  ) : (
+                    <span className="tool-delete-move-path">
+                      {entry.targetPath}
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+      )}
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -3471,7 +3499,10 @@ export function TerminalToolCard({
   isExpanded,
   onToggle,
   onOpenFile,
-}: Omit<ToolCardCommonProps, "resolvedKind">) {
+  now,
+}: Omit<ToolCardCommonProps, "resolvedKind"> & {
+  now?: () => number;
+}) {
   const copyCmd = useTransientCopied();
   const copyOut = useTransientCopied();
   const [expandedAllOutput, setExpandedAllOutput] = useState(false);
@@ -3481,7 +3512,35 @@ export function TerminalToolCard({
     return p?.kind === "execute" ? p : undefined;
   }, [tool]);
 
-  const commandText = extractTerminalCommand(tool);
+  const parsedInput = useMemo(
+    () => tryParseJsonRecord(tool.inputPreview),
+    [tool.inputPreview],
+  );
+  const explicitCommandText = useMemo(
+    () => extractExplicitTerminalCommand(tool, payload, parsedInput),
+    [tool, payload, parsedInput],
+  );
+  const briefText = useMemo(() => {
+    const explicitBrief =
+      tool.brief?.trim() ||
+      (payload?.brief?.trim() || undefined);
+    return extractToolBrief({
+      explicitBrief,
+      structuredInput: parsedInput ?? undefined,
+      ...(explicitCommandText ? { summary: tool.summary } : {}),
+      command: explicitCommandText,
+      name: tool.name,
+    });
+  }, [
+    tool.brief,
+    payload?.brief,
+    parsedInput,
+    explicitCommandText,
+    tool.summary,
+    tool.name,
+  ]);
+  const commandText =
+    explicitCommandText ?? (briefText ? "" : tool.summary?.trim() || tool.name);
   const isStreamingExec = Boolean(tool.streaming || tool.status === "running");
 
   const hasSplitStreams = Boolean(
@@ -3557,145 +3616,178 @@ export function TerminalToolCard({
         : null;
   const hasOutput = stdoutLines.length > 0 || stderrLines.length > 0;
   const hasDetail = Boolean(
-    hasOutput || tool.outputPreview || tool.inputPreview || tool.command || payload,
+    hasOutput ||
+      commandText ||
+      tool.outputPreview ||
+      tool.inputPreview ||
+      tool.command ||
+      payload,
   );
   const streamContentKey = `${primaryRawOutput.length}:${stderrRawOutput.length}:${totalLineCount}`;
 
   return (
-    <div
-      className={`tool-spine-item tool-intent-terminal ${isExpanded ? "open" : ""} ${isStreamingExec ? "is-streaming" : ""}`.trim()}
-      data-testid="tool-card-terminal"
-      data-tool-kind="execute"
-      data-status={tool.status}
-    >
-      <button
-        type="button"
-        className="tool-spine-row-btn"
-        data-stream-nav-item="true"
-        data-stream-disclosure={hasDetail ? "true" : undefined}
-        aria-expanded={hasDetail ? isExpanded : undefined}
-        disabled={!hasDetail}
-        onClick={() => {
-          if (hasDetail) onToggle();
-        }}
-      >
-        <span className="tool-spine-row-main">
-          {hasDetail ? (
-            <ChevronRight
-              size={12}
-              className={`tool-chevron ${isExpanded ? "open" : ""}`}
-              aria-hidden="true"
-            />
-          ) : (
-            <span className="tool-chevron-spacer" aria-hidden="true" />
-          )}
-          <ToolStatusDot status={tool.status} />
-          <KindStrokeIcon kind="execute" size={12} status={tool.status} />
-          <span className="tool-terminal-cmd mono">
-            <span className="tool-terminal-prompt">$</span> {commandText}
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      className={`tool-spine-item tool-intent-terminal ${isStreamingExec ? "is-streaming" : ""}`.trim()}
+      bodyClassName="tool-spine-indent tool-terminal-surface"
+      testId="tool-card-terminal"
+      dataToolKind="execute"
+      dataStatus={tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className="tool-spine-row-btn"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? open : undefined}
+          disabled={!hasDetail}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="tool-spine-row-main">
+            {inlineChevron}
+            <ToolStatusDot status={tool.status} />
+            <KindStrokeIcon kind="execute" size={12} status={tool.status} />
+            {briefText ? (
+              <span
+                className="tool-terminal-brief"
+                data-testid="tool-terminal-brief"
+                title={commandText || briefText}
+              >
+                {briefText}
+              </span>
+            ) : (
+              <span
+                className="tool-terminal-cmd mono"
+                data-testid="tool-terminal-cmd"
+                title={commandText}
+              >
+                <span className="tool-terminal-prompt">$</span> {commandText}
+              </span>
+            )}
           </span>
-        </span>
-        <span className="tool-spine-row-meta mono tnum">
-          {nonZeroExit ? (
-            <span className="tool-exit-inline">{nonZeroExit}</span>
-          ) : tool.status === "done" ? (
-            <Check
-              size={11}
-              className="tool-status-done-icon"
-              aria-hidden="true"
-            />
-          ) : null}
-          {tool.status === "running" ? (
-            <LiveElapsedTimer initialMs={tool.durationMs} />
-          ) : (
-            tool.durationMs > 0 && (
-              <span className="tool-duration">
-                {formatToolDuration(tool.durationMs)}
-              </span>
-            )
-          )}
-        </span>
-      </button>
-
-      {hasDetail && isExpanded && (
-        <div className="tool-spine-indent tool-terminal-surface">
-          <div className="tool-inline-actions">
-            {payload?.cwd && (
-              <span className="tool-inline-hint mono" title={payload.cwd}>
-                {payload.cwd}
-              </span>
+          <span className="tool-spine-row-meta mono tnum">
+            {nonZeroExit ? (
+              <span className="tool-exit-inline">{nonZeroExit}</span>
+            ) : tool.status === "done" ? (
+              <Check
+                size={11}
+                className="tool-status-done-icon"
+                aria-hidden="true"
+              />
+            ) : null}
+            {tool.status === "running" ? (
+              <LiveElapsedTimer
+                active={true}
+                startedAtMs={tool.startedAtMs}
+                initialMs={tool.durationMs}
+                now={now}
+              />
+            ) : (
+              tool.durationMs > 0 && (
+                <span className="tool-duration">
+                  {formatToolDuration(tool.durationMs)}
+                </span>
+              )
             )}
-            {payload?.truncated && (
-              <span className="tool-inline-hint">已保留尾部输出</span>
-            )}
-            <button
-              type="button"
-              className={`tool-io-action-btn ${copyCmd.copied ? "copied" : ""}`.trim()}
-              onClick={() => copyCmd.copy(commandText)}
-              aria-label="复制命令"
-              title="复制命令"
-            >
-              {copyCmd.copied ? <Check size={11} /> : <Copy size={11} />}
-              <span>{copyCmd.copied ? "已复制命令" : "复制命令"}</span>
-            </button>
-            {rawCombinedForCopy && (
-              <button
-                type="button"
-                className={`tool-io-action-btn ${copyOut.copied ? "copied" : ""}`.trim()}
-                onClick={() => copyOut.copy(rawCombinedForCopy)}
-                aria-label="复制输出"
-                title="复制输出"
-              >
-                {copyOut.copied ? <Check size={11} /> : <Copy size={11} />}
-                <span>{copyOut.copied ? "已复制输出" : "复制输出"}</span>
-              </button>
-            )}
-          </div>
-
-          {hasOutput ? (
-            <>
-              <LiveStreamingViewport
-                active={isStreamingExec}
-                contentKey={streamContentKey}
-                className="tool-terminal-viewport"
-              >
-                {visibleStdoutLines.length > 0 && (
-                  <AnsiLinesBlock
-                    lines={visibleStdoutLines}
-                    onOpenFile={onOpenFile}
-                  />
-                )}
-                {visibleStderrLines.length > 0 && (
-                  <AnsiLinesBlock
-                    lines={visibleStderrLines}
-                    isStderr
-                    onOpenFile={onOpenFile}
-                  />
-                )}
-              </LiveStreamingViewport>
-              {!isStreamingExec &&
-                totalLineCount > TERMINAL_SETTLED_COLLAPSE_LINES && (
-                  <button
-                    type="button"
-                    className="metis-code-surface-toggle"
-                    data-testid="tool-terminal-collapse-toggle"
-                    onClick={() => setExpandedAllOutput((v) => !v)}
-                    aria-expanded={expandedAllOutput}
-                  >
-                    {expandedAllOutput
-                      ? "收起多余行"
-                      : `展开其余 ${hiddenLineCount} 行`}
-                  </button>
-                )}
-            </>
-          ) : (
-            <div className="tool-terminal-empty mono">
-              {tool.status === "running" ? "正在执行命令…" : "（无输出）"}
-            </div>
-          )}
+          </span>
+        </button>
+      )}
+    >
+      {commandText && (
+        <div
+          className="tool-terminal-command-block mono"
+          data-testid="tool-terminal-full-command"
+        >
+          <span
+            className="tool-terminal-prompt tool-terminal-command-prompt"
+            aria-hidden="true"
+          >
+            $
+          </span>
+          <pre className="tool-terminal-command-pre">{commandText}</pre>
         </div>
       )}
-    </div>
+
+      <div className="tool-inline-actions">
+        {payload?.cwd && (
+          <span className="tool-inline-hint mono" title={payload.cwd}>
+            {payload.cwd}
+          </span>
+        )}
+        {payload?.truncated && (
+          <span className="tool-inline-hint">已保留尾部输出</span>
+        )}
+        {commandText && (
+          <button
+            type="button"
+            className={`tool-io-action-btn ${copyCmd.copied ? "copied" : ""}`.trim()}
+            onClick={() => copyCmd.copy(commandText)}
+            aria-label="复制命令"
+            title="复制命令"
+          >
+            {copyCmd.copied ? <Check size={11} /> : <Copy size={11} />}
+            <span>{copyCmd.copied ? "已复制命令" : "复制命令"}</span>
+          </button>
+        )}
+        {rawCombinedForCopy && (
+          <button
+            type="button"
+            className={`tool-io-action-btn ${copyOut.copied ? "copied" : ""}`.trim()}
+            onClick={() => copyOut.copy(rawCombinedForCopy)}
+            aria-label="复制输出"
+            title="复制输出"
+          >
+            {copyOut.copied ? <Check size={11} /> : <Copy size={11} />}
+            <span>{copyOut.copied ? "已复制输出" : "复制输出"}</span>
+          </button>
+        )}
+      </div>
+
+      {hasOutput ? (
+        <>
+          <LiveStreamingViewport
+            active={isStreamingExec}
+            contentKey={streamContentKey}
+            className="tool-terminal-viewport"
+          >
+            {visibleStdoutLines.length > 0 && (
+              <AnsiLinesBlock
+                lines={visibleStdoutLines}
+                onOpenFile={onOpenFile}
+              />
+            )}
+            {visibleStderrLines.length > 0 && (
+              <AnsiLinesBlock
+                lines={visibleStderrLines}
+                isStderr
+                onOpenFile={onOpenFile}
+              />
+            )}
+          </LiveStreamingViewport>
+          {!isStreamingExec &&
+            totalLineCount > TERMINAL_SETTLED_COLLAPSE_LINES && (
+              <button
+                type="button"
+                className="metis-code-surface-toggle"
+                data-testid="tool-terminal-collapse-toggle"
+                onClick={() => setExpandedAllOutput((v) => !v)}
+                aria-expanded={expandedAllOutput}
+              >
+                {expandedAllOutput
+                  ? "收起多余行"
+                  : `展开其余 ${hiddenLineCount} 行`}
+              </button>
+            )}
+        </>
+      ) : (
+        <div className="tool-terminal-empty mono">
+          {tool.status === "running" ? "正在执行命令…" : "（无输出）"}
+        </div>
+      )}
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -3834,32 +3926,82 @@ function SubagentStepItem({
 export function SubagentDelegationBlock({
   tool,
   matchedSubagent,
+  matchedSubagentSession,
+  childMessages,
   isExpanded,
   onToggle,
   onOpenSubagentSession,
+  onEnsureSubagentLoaded,
   onOpenFile,
+  now = Date.now,
 }: {
   tool: ToolCallItem;
   matchedSubagent: MatchedSubagentTarget | null;
+  matchedSubagentSession?: SessionItem | null;
+  childMessages?: readonly MessageItem[];
   isExpanded: boolean;
   onToggle: () => void;
   onOpenSubagentSession?: (childSessionId: string) => void;
+  onEnsureSubagentLoaded?: (childSessionId: string) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
+  now?: () => number;
 }) {
-  const pres = extractSubagentPresentation(tool, matchedSubagent);
+  const resolvedSession =
+    matchedSubagentSession ?? matchedSubagent?.session ?? null;
+  const pres = extractSubagentPresentation(tool, matchedSubagent, {
+    session: resolvedSession,
+    nowMs: now(),
+  });
+  const canonical = pres.presentation;
+
+  const liveElapsedMs = useLiveElapsedMs({
+    active: canonical.isActive,
+    startedAtMs: canonical.startedAtMs,
+    settledMs: canonical.isActive
+      ? canonical.settledBaseMs
+      : canonical.elapsedMs,
+    minElapsedMs: canonical.minElapsedMs,
+    cadence: "second",
+    now,
+  });
+
+  const requestedLoadForRef = useRef<string | null>(null);
+  useEffect(() => {
+    const targetId = pres.targetSessionId;
+    if (!isExpanded || !targetId || !onEnsureSubagentLoaded) return;
+    if (childMessages && childMessages.length > 0) return;
+    if (requestedLoadForRef.current === targetId) return;
+    requestedLoadForRef.current = targetId;
+    onEnsureSubagentLoaded(targetId);
+  }, [isExpanded, pres.targetSessionId, childMessages, onEnsureSubagentLoaded]);
+
+  const projectedChild = useMemo(
+    () => projectSubagentStepsFromChildMessages(childMessages),
+    [childMessages],
+  );
+  const hasProjectedChildSteps = projectedChild.steps.length > 0;
+
   const progressSubtitle = formatSubagentProgressSubtitle(
     tool,
-    pres.effectiveStatus,
+    canonical.tone,
+    hasProjectedChildSteps ? projectedChild : null,
   );
+
   const nestedById = useMemo(() => {
     const map = new Map<string, ToolCallItem>();
-    for (const item of tool.nestedToolCalls ?? []) {
+    const source = hasProjectedChildSteps
+      ? projectedChild.steps
+      : (tool.nestedToolCalls ?? []);
+    for (const item of source) {
       map.set(item.id, item);
     }
     return map;
-  }, [tool.nestedToolCalls]);
+  }, [hasProjectedChildSteps, projectedChild.steps, tool.nestedToolCalls]);
 
   const peekSteps: readonly SubagentStepPreview[] = useMemo(() => {
+    if (hasProjectedChildSteps) {
+      return projectedChild.stepPreviews;
+    }
     if (tool.subagentProgress?.recentSteps.length) {
       return tool.subagentProgress.recentSteps;
     }
@@ -3868,162 +4010,220 @@ export function SubagentDelegationBlock({
         id: item.id,
         name: item.name,
         toolKind: resolveToolEffectiveKind(item),
-        summary: item.summary,
+        summary: item.brief?.trim() || item.summary,
         status: item.status,
         durationMs: item.durationMs,
       }));
     }
     return [];
-  }, [tool.subagentProgress?.recentSteps, tool.nestedToolCalls]);
+  }, [
+    hasProjectedChildSteps,
+    projectedChild.stepPreviews,
+    tool.subagentProgress?.recentSteps,
+    tool.nestedToolCalls,
+  ]);
 
-  const totalSteps =
-    tool.subagentProgress?.totalSteps ?? tool.nestedToolCalls?.length ?? 0;
+  const totalSteps = hasProjectedChildSteps
+    ? projectedChild.totalSteps
+    : (tool.subagentProgress?.totalSteps ?? tool.nestedToolCalls?.length ?? 0);
+
+  const elapsedDisplay =
+    liveElapsedMs > 0
+      ? formatDurationMs(liveElapsedMs, {
+          variant: "compact",
+          live: canonical.isActive,
+        })
+      : canonical.fallbackElapsedLabel || (canonical.isActive ? "0s" : null);
+
   const compactMetrics = [
     totalSteps > 0 ? `${totalSteps} 步` : null,
-    tool.durationMs > 0 ? formatToolDuration(tool.durationMs) : null,
+    elapsedDisplay,
   ]
     .filter(Boolean)
     .join(" · ");
 
   const outcomeExcerpt = useMemo(() => {
-    if (pres.effectiveStatus === "running" || !tool.outputPreview?.trim()) {
-      return null;
+    if (canonical.isActive) return null;
+    if (projectedChild.finalSummary) {
+      return projectedChild.finalSummary;
     }
+    if (!tool.outputPreview?.trim()) return null;
     const trimmed = tool.outputPreview.trim();
     return trimmed.length > 600 ? `${trimmed.slice(0, 599)}…` : trimmed;
-  }, [pres.effectiveStatus, tool.outputPreview]);
+  }, [canonical.isActive, projectedChild.finalSummary, tool.outputPreview]);
 
   const hasDetail = Boolean(
     peekSteps.length > 0 ||
       pres.fullPrompt ||
       outcomeExcerpt ||
       tool.inputPreview ||
-      tool.outputPreview,
+      tool.outputPreview ||
+      pres.targetSessionId,
+  );
+
+  const waitingChildHydration = Boolean(
+    isExpanded &&
+      pres.targetSessionId &&
+      (!childMessages || childMessages.length === 0) &&
+      peekSteps.length === 0 &&
+      !pres.fullPrompt &&
+      !outcomeExcerpt &&
+      !tool.inputPreview &&
+      !tool.outputPreview,
   );
 
   return (
-    <div
-      className={`tool-subagent-block ${isExpanded ? "open" : ""}`.trim()}
-      data-testid="tool-card-subagent"
-      data-tool-kind="subagent"
-      data-status={pres.effectiveStatus}
-    >
-      <div className="tool-subagent-head">
-        <button
-          type="button"
-          className="tool-subagent-trigger"
-          data-stream-nav-item="true"
-          data-stream-disclosure={hasDetail ? "true" : undefined}
-          aria-expanded={hasDetail ? isExpanded : undefined}
-          disabled={!hasDetail}
-          onClick={() => {
-            if (hasDetail) onToggle();
-          }}
-        >
-          <span className="tool-subagent-topline">
-            {hasDetail ? (
-              <ChevronRight
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      className="tool-subagent-block"
+      headerClassName="tool-subagent-head"
+      bodyClassName="tool-spine-indent tool-subagent-peek"
+      testId="tool-card-subagent"
+      bodyTestId="tool-subagent-peek"
+      dataToolKind="subagent"
+      dataStatus={pres.effectiveStatus}
+      dataSubagentTone={canonical.tone}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <>
+          <button
+            type="button"
+            className="tool-subagent-trigger"
+            data-stream-nav-item="true"
+            data-stream-disclosure={hasDetail ? "true" : undefined}
+            aria-expanded={hasDetail ? open : undefined}
+            disabled={!hasDetail}
+            title={stuck ? "点击回到顶部" : undefined}
+            onClick={onHeaderClick}
+          >
+            <span className="tool-subagent-topline">
+              {inlineChevron}
+              <KindStrokeIcon
+                kind="subagent"
                 size={12}
-                className={`tool-chevron ${isExpanded ? "open" : ""}`}
-                aria-hidden="true"
+                status={pres.effectiveStatus}
               />
-            ) : (
-              <span className="tool-chevron-spacer" aria-hidden="true" />
-            )}
-            <KindStrokeIcon
-              kind="subagent"
-              size={12}
-              status={pres.effectiveStatus}
-            />
-            {pres.effectiveStatus === "running" ? (
-              <span className="tool-micro-dot is-running" aria-hidden="true" />
-            ) : pres.effectiveStatus === "error" ? (
-              <AlertCircle
-                size={12}
-                className="tool-status-danger-icon"
-                aria-hidden="true"
-              />
-            ) : (
-              <span className="tool-micro-dot is-done" aria-hidden="true" />
-            )}
-            <span className="tool-subagent-title">{pres.title}</span>
-            {pres.goal && (
-              <span className="tool-subagent-goal">{pres.goal}</span>
-            )}
-          </span>
-          <span className="tool-subagent-subtitle tnum">
-            {progressSubtitle}
-          </span>
-        </button>
-
-        <span className="tool-subagent-right">
-          {compactMetrics && (
-            <span className="tool-duration mono tnum">{compactMetrics}</span>
-          )}
-          {pres.targetSessionId && onOpenSubagentSession && (
-            <button
-              type="button"
-              className="tool-subagent-link-btn"
-              data-testid="tool-subagent-drilldown"
-              title={`进入子会话「${pres.title}」`}
-              aria-label={`进入子会话「${pres.title}」`}
-              onClick={(e) => {
-                e.stopPropagation();
-                onOpenSubagentSession(pres.targetSessionId!);
-              }}
-            >
-              <span>进入</span>
-              <ArrowUpRight size={12} aria-hidden="true" />
-            </button>
-          )}
-        </span>
-      </div>
-
-      {hasDetail && isExpanded && (
-        <div
-          className="tool-spine-indent tool-subagent-peek"
-          data-testid="tool-subagent-peek"
-        >
-          {pres.fullPrompt && (
-            <div className="tool-subagent-prompt">
-              <span className="tool-io-label">委派任务</span>
-              <div className="tool-subagent-prompt-text">
-                {pres.fullPrompt.length > 320
-                  ? `${pres.fullPrompt.slice(0, 319)}…`
-                  : pres.fullPrompt}
-              </div>
-            </div>
-          )}
-
-          {peekSteps.length > 0 && (
-            <div className="tool-subagent-steps">
-              {peekSteps.map((step) => (
-                <SubagentStepItem
-                  key={step.id}
-                  step={step}
-                  nestedTool={nestedById.get(step.id)}
-                  onOpenFile={onOpenFile}
+              {canonical.tone === "running" ? (
+                <span className="tool-micro-dot is-running" aria-hidden="true" />
+              ) : canonical.tone === "waiting" ? (
+                <span className="tool-micro-dot is-waiting" aria-hidden="true" />
+              ) : canonical.tone === "error" ? (
+                <AlertCircle
+                  size={12}
+                  className="tool-status-danger-icon"
+                  aria-hidden="true"
                 />
-              ))}
-            </div>
-          )}
+              ) : canonical.tone === "stopped" ? (
+                <span className="tool-micro-dot is-stopped" aria-hidden="true" />
+              ) : (
+                <span className="tool-micro-dot is-done" aria-hidden="true" />
+              )}
+              <span className="tool-subagent-title">{pres.title}</span>
+              <span
+                className={`tool-subagent-status-text is-${canonical.tone}`}
+                data-testid="tool-subagent-status"
+              >
+                {canonical.label}
+              </span>
+              {pres.goal && (
+                <span className="tool-subagent-goal">{pres.goal}</span>
+              )}
+            </span>
+            <span className="tool-subagent-subtitle tnum">
+              {progressSubtitle}
+            </span>
+          </button>
 
-          {outcomeExcerpt && (
-            <div className="tool-subagent-outcome">
-              <SmartResultViewer
-                label="结果摘要"
-                text={outcomeExcerpt}
-                onOpenFile={onOpenFile}
-              />
-            </div>
-          )}
-
-          {peekSteps.length === 0 && !pres.fullPrompt && !outcomeExcerpt && (
-            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
-          )}
+          <span className="tool-subagent-right">
+            {compactMetrics && (
+              <span
+                className="tool-duration mono tnum"
+                data-testid="tool-subagent-metrics"
+              >
+                {compactMetrics}
+              </span>
+            )}
+            {pres.targetSessionId && onOpenSubagentSession && (
+              <button
+                type="button"
+                className="tool-subagent-link-btn"
+                data-testid="tool-subagent-drilldown"
+                title={`进入子会话「${pres.title}」`}
+                aria-label={`进入子会话「${pres.title}」`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenSubagentSession(pres.targetSessionId!);
+                }}
+              >
+                <span>进入</span>
+                <ArrowUpRight size={12} aria-hidden="true" />
+              </button>
+            )}
+          </span>
+        </>
+      )}
+    >
+      {pres.fullPrompt && (
+        <div className="tool-subagent-prompt">
+          <span className="tool-io-label">委派任务</span>
+          <div className="tool-subagent-prompt-text">
+            {pres.fullPrompt.length > 320
+              ? `${pres.fullPrompt.slice(0, 319)}…`
+              : pres.fullPrompt}
+          </div>
         </div>
       )}
-    </div>
+
+      {peekSteps.length > 0 && (
+        <div className="tool-subagent-steps">
+          {peekSteps.map((step) => (
+            <SubagentStepItem
+              key={step.id}
+              step={step}
+              nestedTool={nestedById.get(step.id)}
+              onOpenFile={onOpenFile}
+            />
+          ))}
+        </div>
+      )}
+
+      {outcomeExcerpt && (
+        <div className="tool-subagent-outcome">
+          <SmartResultViewer
+            label="结果摘要"
+            text={outcomeExcerpt}
+            onOpenFile={onOpenFile}
+          />
+        </div>
+      )}
+
+      {waitingChildHydration && (
+        <div className="tool-subagent-loading">正在加载子代理过程…</div>
+      )}
+
+      {!waitingChildHydration &&
+        peekSteps.length === 0 &&
+        !pres.fullPrompt &&
+        !outcomeExcerpt && (
+          <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+        )}
+
+      {pres.targetSessionId &&
+        onOpenSubagentSession &&
+        peekSteps.length > 0 && (
+          <div className="tool-subagent-footer">
+            <button
+              type="button"
+              className="tool-subagent-footer-link"
+              onClick={() => onOpenSubagentSession(pres.targetSessionId!)}
+            >
+              <span>查看完整子会话</span>
+              <ArrowUpRight size={11} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -4053,87 +4253,79 @@ export function TodoToolCard({
   );
 
   return (
-    <div
-      className={`tool-spine-item tool-intent-todo ${isExpanded ? "open" : ""}`.trim()}
-      data-testid="tool-card-todo"
-      data-tool-kind="todo"
-      data-status={tool.status}
-    >
-      <button
-        type="button"
-        className="tool-spine-row-btn"
-        data-stream-nav-item="true"
-        data-stream-disclosure={hasDetail ? "true" : undefined}
-        aria-expanded={hasDetail ? isExpanded : undefined}
-        disabled={!hasDetail}
-        onClick={() => {
-          if (hasDetail) onToggle();
-        }}
-      >
-        <span className="tool-spine-row-main">
-          {hasDetail ? (
-            <ChevronRight
-              size={12}
-              className={`tool-chevron ${isExpanded ? "open" : ""}`}
-              aria-hidden="true"
-            />
-          ) : (
-            <span className="tool-chevron-spacer" aria-hidden="true" />
-          )}
-          <ToolStatusDot status={tool.status} />
-          <KindStrokeIcon kind="todo" size={12} status={tool.status} />
-          <span className="tool-verb">更新计划</span>
-          <span className="tool-inline-metric mono tnum">{progressLabel}</span>
-        </span>
-        <span className="tool-spine-row-meta mono tnum">
-          {tool.status === "error" && (
-            <span className="tool-exit-inline">
-              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
-            </span>
-          )}
-          {tool.status !== "running" && tool.durationMs > 0 && (
-            <span className="tool-duration">
-              {formatToolDuration(tool.durationMs)}
-            </span>
-          )}
-        </span>
-      </button>
-
-      {hasDetail && isExpanded && (
-        <div className="tool-spine-indent">
-          {items.length > 0 ? (
-            <ul className="tool-todo-list" data-testid="tool-todo-list">
-              {items.map((item, idx) => {
-                const glyph =
-                  item.status === "completed"
-                    ? "✓"
-                    : item.status === "in_progress"
-                      ? "◉"
-                      : item.status === "cancelled"
-                        ? "×"
-                        : "○";
-                return (
-                  <li
-                    key={item.id ?? idx}
-                    className={`tool-todo-item is-${item.status}`}
-                  >
-                    <span
-                      className={`tool-todo-glyph is-${item.status}`}
-                      aria-hidden="true"
-                    >
-                      {glyph}
-                    </span>
-                    <span className="tool-todo-text">{item.content}</span>
-                  </li>
-                );
-              })}
-            </ul>
-          ) : (
-            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
-          )}
-        </div>
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      className="tool-spine-item tool-intent-todo"
+      bodyClassName="tool-spine-indent"
+      testId="tool-card-todo"
+      dataToolKind="todo"
+      dataStatus={tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className="tool-spine-row-btn"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? open : undefined}
+          disabled={!hasDetail}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="tool-spine-row-main">
+            {inlineChevron}
+            <ToolStatusDot status={tool.status} />
+            <KindStrokeIcon kind="todo" size={12} status={tool.status} />
+            <span className="tool-verb">更新计划</span>
+            <span className="tool-inline-metric mono tnum">{progressLabel}</span>
+          </span>
+          <span className="tool-spine-row-meta mono tnum">
+            {tool.status === "error" && (
+              <span className="tool-exit-inline">
+                {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+              </span>
+            )}
+            {tool.status !== "running" && tool.durationMs > 0 && (
+              <span className="tool-duration">
+                {formatToolDuration(tool.durationMs)}
+              </span>
+            )}
+          </span>
+        </button>
       )}
-    </div>
+    >
+      {items.length > 0 ? (
+        <ul className="tool-todo-list" data-testid="tool-todo-list">
+          {items.map((item, idx) => {
+            const glyph =
+              item.status === "completed"
+                ? "✓"
+                : item.status === "in_progress"
+                  ? "◉"
+                  : item.status === "cancelled"
+                    ? "×"
+                    : "○";
+            return (
+              <li
+                key={item.id ?? idx}
+                className={`tool-todo-item is-${item.status}`}
+              >
+                <span
+                  className={`tool-todo-glyph is-${item.status}`}
+                  aria-hidden="true"
+                >
+                  {glyph}
+                </span>
+                <span className="tool-todo-text">{item.content}</span>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+      )}
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -4162,84 +4354,76 @@ export function AskUserToolCard({
   );
 
   return (
-    <div
-      className={`tool-spine-item tool-intent-ask-user ${isExpanded ? "open" : ""}`.trim()}
-      data-testid="tool-card-ask-user"
-      data-tool-kind="ask_user"
-      data-status={tool.status}
-    >
-      <button
-        type="button"
-        className="tool-spine-row-btn"
-        data-stream-nav-item="true"
-        data-stream-disclosure={hasDetail ? "true" : undefined}
-        aria-expanded={hasDetail ? isExpanded : undefined}
-        disabled={!hasDetail}
-        onClick={() => {
-          if (hasDetail) onToggle();
-        }}
-      >
-        <span className="tool-spine-row-main">
-          {hasDetail ? (
-            <ChevronRight
-              size={12}
-              className={`tool-chevron ${isExpanded ? "open" : ""}`}
-              aria-hidden="true"
-            />
-          ) : (
-            <span className="tool-chevron-spacer" aria-hidden="true" />
-          )}
-          <ToolStatusDot status={tool.status} />
-          <KindStrokeIcon kind="ask_user" size={12} status={tool.status} />
-          <span className="tool-verb">询问用户</span>
-          {firstQuestion && (
-            <span className="tool-row-summary">{firstQuestion}</span>
-          )}
-        </span>
-        <span className="tool-spine-row-meta mono tnum">
-          <span className={`tool-qa-status ${answered ? "is-answered" : "is-pending"}`}>
-            {statusLabel}
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      className="tool-spine-item tool-intent-ask-user"
+      bodyClassName="tool-spine-indent"
+      testId="tool-card-ask-user"
+      dataToolKind="ask_user"
+      dataStatus={tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className="tool-spine-row-btn"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? open : undefined}
+          disabled={!hasDetail}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="tool-spine-row-main">
+            {inlineChevron}
+            <ToolStatusDot status={tool.status} />
+            <KindStrokeIcon kind="ask_user" size={12} status={tool.status} />
+            <span className="tool-verb">询问用户</span>
+            {firstQuestion && (
+              <span className="tool-row-summary">{firstQuestion}</span>
+            )}
           </span>
-          {tool.status !== "running" && tool.durationMs > 0 && (
-            <span className="tool-duration">
-              {formatToolDuration(tool.durationMs)}
+          <span className="tool-spine-row-meta mono tnum">
+            <span className={`tool-qa-status ${answered ? "is-answered" : "is-pending"}`}>
+              {statusLabel}
             </span>
-          )}
-        </span>
-      </button>
-
-      {hasDetail && isExpanded && (
-        <div className="tool-spine-indent">
-          {questions.length > 0 ? (
-            <div className="tool-qa-list" data-testid="tool-ask-user-qa">
-              {questions.map((q, idx) => (
-                <div key={idx} className="tool-qa-item">
-                  <div className="tool-qa-question">
-                    <span className="tool-qa-tag">问题</span>
-                    <span className="tool-qa-text">{q.question}</span>
-                  </div>
-                  {q.options && q.options.length > 0 && !q.answer && (
-                    <div className="tool-qa-options">
-                      选项：{q.options.join(" · ")}
-                    </div>
-                  )}
-                  {q.answer ? (
-                    <div className="tool-qa-answer">
-                      <span className="tool-qa-tag is-answer">回复</span>
-                      <span className="tool-qa-answer-text">{q.answer}</span>
-                    </div>
-                  ) : (
-                    <div className="tool-qa-pending">等待用户回复…</div>
-                  )}
-                </div>
-              ))}
-            </div>
-          ) : (
-            <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
-          )}
-        </div>
+            {tool.status !== "running" && tool.durationMs > 0 && (
+              <span className="tool-duration">
+                {formatToolDuration(tool.durationMs)}
+              </span>
+            )}
+          </span>
+        </button>
       )}
-    </div>
+    >
+      {questions.length > 0 ? (
+        <div className="tool-qa-list" data-testid="tool-ask-user-qa">
+          {questions.map((q, idx) => (
+            <div key={idx} className="tool-qa-item">
+              <div className="tool-qa-question">
+                <span className="tool-qa-tag">问题</span>
+                <span className="tool-qa-text">{q.question}</span>
+              </div>
+              {q.options && q.options.length > 0 && !q.answer && (
+                <div className="tool-qa-options">
+                  选项：{q.options.join(" · ")}
+                </div>
+              )}
+              {q.answer ? (
+                <div className="tool-qa-answer">
+                  <span className="tool-qa-tag is-answer">回复</span>
+                  <span className="tool-qa-answer-text">{q.answer}</span>
+                </div>
+              ) : (
+                <div className="tool-qa-pending">等待用户回复…</div>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+      )}
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -4263,88 +4447,80 @@ export function SkillToolCard({
   const hasDetail = Boolean(skillName || skillPath || skillDesc);
 
   return (
-    <div
-      className={`tool-spine-item tool-intent-skill ${isExpanded ? "open" : ""}`.trim()}
-      data-testid="tool-card-skill"
-      data-tool-kind="skill"
-      data-status={tool.status}
-    >
-      <button
-        type="button"
-        className="tool-spine-row-btn"
-        data-stream-nav-item="true"
-        data-stream-disclosure={hasDetail ? "true" : undefined}
-        aria-expanded={hasDetail ? isExpanded : undefined}
-        disabled={!hasDetail}
-        onClick={() => {
-          if (hasDetail) onToggle();
-        }}
-      >
-        <span className="tool-spine-row-main">
-          {hasDetail ? (
-            <ChevronRight
-              size={12}
-              className={`tool-chevron ${isExpanded ? "open" : ""}`}
-              aria-hidden="true"
-            />
-          ) : (
-            <span className="tool-chevron-spacer" aria-hidden="true" />
-          )}
-          <ToolStatusDot status={tool.status} />
-          <KindStrokeIcon kind="skill" size={12} status={tool.status} />
-          <span className="tool-verb">加载技能</span>
-          <span className="tool-skill-name mono">{skillName}</span>
-        </span>
-        <span className="tool-spine-row-meta mono tnum">
-          {tool.status === "error" && (
-            <span className="tool-exit-inline">
-              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
-            </span>
-          )}
-          {tool.status !== "running" && tool.durationMs > 0 && (
-            <span className="tool-duration">
-              {formatToolDuration(tool.durationMs)}
-            </span>
-          )}
-        </span>
-      </button>
-
-      {hasDetail && isExpanded && (
-        <div className="tool-spine-indent">
-          <div className="tool-skill-meta" data-testid="tool-skill-meta">
-            <div className="tool-skill-row">
-              <span className="tool-skill-key">技能名</span>
-              <span className="tool-skill-val mono">{skillName}</span>
-            </div>
-            {skillDesc && (
-              <div className="tool-skill-row">
-                <span className="tool-skill-key">说明</span>
-                <span className="tool-skill-val">{skillDesc}</span>
-              </div>
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      className="tool-spine-item tool-intent-skill"
+      bodyClassName="tool-spine-indent"
+      testId="tool-card-skill"
+      dataToolKind="skill"
+      dataStatus={tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className="tool-spine-row-btn"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? open : undefined}
+          disabled={!hasDetail}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="tool-spine-row-main">
+            {inlineChevron}
+            <ToolStatusDot status={tool.status} />
+            <KindStrokeIcon kind="skill" size={12} status={tool.status} />
+            <span className="tool-verb">加载技能</span>
+            <span className="tool-skill-name mono">{skillName}</span>
+          </span>
+          <span className="tool-spine-row-meta mono tnum">
+            {tool.status === "error" && (
+              <span className="tool-exit-inline">
+                {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+              </span>
             )}
-            {skillPath && (
-              <div className="tool-skill-row">
-                <span className="tool-skill-key">路径</span>
-                {onOpenFile ? (
-                  <button
-                    type="button"
-                    className="tool-inline-file-link mono"
-                    data-testid="tool-file-link"
-                    data-file-ref={skillPath}
-                    title={`打开文件 ${skillPath}`}
-                    onClick={() => onOpenFile({ rawPath: skillPath })}
-                  >
-                    {skillPath}
-                  </button>
-                ) : (
-                  <span className="tool-skill-val mono">{skillPath}</span>
-                )}
-              </div>
+            {tool.status !== "running" && tool.durationMs > 0 && (
+              <span className="tool-duration">
+                {formatToolDuration(tool.durationMs)}
+              </span>
+            )}
+          </span>
+        </button>
+      )}
+    >
+      <div className="tool-skill-meta" data-testid="tool-skill-meta">
+        <div className="tool-skill-row">
+          <span className="tool-skill-key">技能名</span>
+          <span className="tool-skill-val mono">{skillName}</span>
+        </div>
+        {skillDesc && (
+          <div className="tool-skill-row">
+            <span className="tool-skill-key">说明</span>
+            <span className="tool-skill-val">{skillDesc}</span>
+          </div>
+        )}
+        {skillPath && (
+          <div className="tool-skill-row">
+            <span className="tool-skill-key">路径</span>
+            {onOpenFile ? (
+              <button
+                type="button"
+                className="tool-inline-file-link mono"
+                data-testid="tool-file-link"
+                data-file-ref={skillPath}
+                title={`打开文件 ${skillPath}`}
+                onClick={() => onOpenFile({ rawPath: skillPath })}
+              >
+                {skillPath}
+              </button>
+            ) : (
+              <span className="tool-skill-val mono">{skillPath}</span>
             )}
           </div>
-        </div>
-      )}
-    </div>
+        )}
+      </div>
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -4382,83 +4558,75 @@ export function McpToolCard({
   );
 
   return (
-    <div
-      className={`tool-spine-item tool-intent-mcp ${isExpanded ? "open" : ""}`.trim()}
-      data-testid="tool-card-mcp"
-      data-tool-kind="mcp"
-      data-status={tool.status}
-    >
-      <button
-        type="button"
-        className="tool-spine-row-btn"
-        data-stream-nav-item="true"
-        data-stream-disclosure={hasDetail ? "true" : undefined}
-        aria-expanded={hasDetail ? isExpanded : undefined}
-        disabled={!hasDetail}
-        onClick={() => {
-          if (hasDetail) onToggle();
-        }}
-      >
-        <span className="tool-spine-row-main">
-          {hasDetail ? (
-            <ChevronRight
-              size={12}
-              className={`tool-chevron ${isExpanded ? "open" : ""}`}
-              aria-hidden="true"
-            />
-          ) : (
-            <span className="tool-chevron-spacer" aria-hidden="true" />
-          )}
-          <ToolStatusDot status={tool.status} />
-          <KindStrokeIcon kind="mcp" size={12} status={tool.status} />
-          <span className="tool-mcp-ident mono">
-            {server && <span className="tool-mcp-server">{server} / </span>}
-            <span className="tool-mcp-tool">{toolName}</span>
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      className="tool-spine-item tool-intent-mcp"
+      bodyClassName="tool-spine-indent"
+      testId="tool-card-mcp"
+      dataToolKind="mcp"
+      dataStatus={tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className="tool-spine-row-btn"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? open : undefined}
+          disabled={!hasDetail}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="tool-spine-row-main">
+            {inlineChevron}
+            <ToolStatusDot status={tool.status} />
+            <KindStrokeIcon kind="mcp" size={12} status={tool.status} />
+            <span className="tool-mcp-ident mono">
+              {server && <span className="tool-mcp-server">{server} / </span>}
+              <span className="tool-mcp-tool">{toolName}</span>
+            </span>
+            {showSummary && <span className="tool-row-summary">{summary}</span>}
           </span>
-          {showSummary && <span className="tool-row-summary">{summary}</span>}
-        </span>
-        <span className="tool-spine-row-meta mono tnum">
-          {tool.status === "error" && (
-            <span className="tool-exit-inline">
-              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
-            </span>
-          )}
-          {tool.status !== "running" && tool.durationMs > 0 && (
-            <span className="tool-duration">
-              {formatToolDuration(tool.durationMs)}
-            </span>
-          )}
-        </span>
-      </button>
-
-      {hasDetail && isExpanded && (
-        <div className="tool-spine-indent">
-          {argsRecord && Object.keys(argsRecord).length > 0 ? (
-            <StructuredKvTable
-              label="参数"
-              args={argsRecord}
-              onOpenFile={onOpenFile}
-            />
-          ) : tool.inputPreview ? (
-            <ToolIoBlock
-              label="参数"
-              text={tool.inputPreview}
-              onOpenFile={onOpenFile}
-            />
-          ) : null}
-          {resultText ? (
-            <SmartResultViewer
-              label={tool.status === "error" ? "错误" : "结果"}
-              text={resultText}
-              onOpenFile={onOpenFile}
-            />
-          ) : null}
-          {payload?.truncated && (
-            <div className="tool-inline-hint">结果已截断</div>
-          )}
-        </div>
+          <span className="tool-spine-row-meta mono tnum">
+            {tool.status === "error" && (
+              <span className="tool-exit-inline">
+                {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+              </span>
+            )}
+            {tool.status !== "running" && tool.durationMs > 0 && (
+              <span className="tool-duration">
+                {formatToolDuration(tool.durationMs)}
+              </span>
+            )}
+          </span>
+        </button>
       )}
-    </div>
+    >
+      {argsRecord && Object.keys(argsRecord).length > 0 ? (
+        <StructuredKvTable
+          label="参数"
+          args={argsRecord}
+          onOpenFile={onOpenFile}
+        />
+      ) : tool.inputPreview ? (
+        <ToolIoBlock
+          label="参数"
+          text={tool.inputPreview}
+          onOpenFile={onOpenFile}
+        />
+      ) : null}
+      {resultText ? (
+        <SmartResultViewer
+          label={tool.status === "error" ? "错误" : "结果"}
+          text={resultText}
+          onOpenFile={onOpenFile}
+        />
+      ) : null}
+      {payload?.truncated && (
+        <div className="tool-inline-hint">结果已截断</div>
+      )}
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -4478,94 +4646,88 @@ export function GenericToolCard({
   const fileRef = onOpenFile ? resolveStructuredFileRef(tool) : null;
 
   return (
-    <div
-      className={`tool-spine-item tool-intent-generic ${isExpanded ? "open" : ""}`.trim()}
-      data-testid="tool-card-generic"
-      data-tool-kind={resolvedKind}
-      data-status={tool.status}
-    >
-      <div className={`tool-spine-head ${hasDetail ? "is-interactive" : ""}`}>
-        <button
-          type="button"
-          className="tool-spine-lead"
-          data-stream-nav-item="true"
-          data-stream-disclosure={hasDetail ? "true" : undefined}
-          aria-expanded={hasDetail ? isExpanded : undefined}
-          disabled={!hasDetail}
-          onClick={() => {
-            if (hasDetail) onToggle();
-          }}
-        >
-          {hasDetail ? (
-            <ChevronRight
-              size={12}
-              className={`tool-chevron ${isExpanded ? "open" : ""}`}
-              aria-hidden="true"
-            />
-          ) : (
-            <span className="tool-chevron-spacer" aria-hidden="true" />
-          )}
-          <ToolStatusDot status={tool.status} />
-          <KindStrokeIcon kind={resolvedKind} size={12} status={tool.status} />
-          <span className="tool-generic-name mono">{tool.name}</span>
-        </button>
-
-        {tool.summary && (
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      className="tool-spine-item tool-intent-generic"
+      headerClassName="tool-spine-head"
+      bodyClassName="tool-spine-indent"
+      testId="tool-card-generic"
+      dataToolKind={resolvedKind}
+      dataStatus={tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <>
           <button
             type="button"
-            className="tool-spine-subject"
+            className="tool-spine-lead"
+            data-stream-nav-item="true"
+            data-stream-disclosure={hasDetail ? "true" : undefined}
+            aria-expanded={hasDetail ? open : undefined}
+            disabled={!hasDetail}
+            title={stuck ? "点击回到顶部" : undefined}
+            onClick={onHeaderClick}
+          >
+            {inlineChevron}
+            <ToolStatusDot status={tool.status} />
+            <KindStrokeIcon kind={resolvedKind} size={12} status={tool.status} />
+            <span className="tool-generic-name mono">{tool.name}</span>
+          </button>
+
+          {tool.summary && (
+            <button
+              type="button"
+              className="tool-spine-subject"
+              tabIndex={-1}
+              disabled={!hasDetail}
+              title={stuck ? "点击回到顶部" : undefined}
+              onClick={onHeaderClick}
+            >
+              {tool.summary}
+            </button>
+          )}
+
+          {fileRef && onOpenFile && (
+            <button
+              type="button"
+              className="tool-inline-file-link mono"
+              data-testid="tool-file-link"
+              data-file-ref={fileRef.rawPath}
+              title={formatToolFileRefTitle(fileRef)}
+              aria-label={formatToolFileRefTitle(fileRef)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenFile(fileRef);
+              }}
+            >
+              {formatToolFileRefPath(fileRef)}
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="tool-spine-tail"
             tabIndex={-1}
             disabled={!hasDetail}
-            onClick={() => {
-              if (hasDetail) onToggle();
-            }}
+            title={stuck ? "点击回到顶部" : undefined}
+            onClick={onHeaderClick}
           >
-            {tool.summary}
+            {tool.status === "error" && (
+              <span className="tool-exit-inline mono tnum">
+                {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
+              </span>
+            )}
+            {tool.status !== "running" && tool.durationMs > 0 && (
+              <span className="tool-duration mono tnum">
+                {formatToolDuration(tool.durationMs)}
+              </span>
+            )}
           </button>
-        )}
-
-        {fileRef && onOpenFile && (
-          <button
-            type="button"
-            className="tool-inline-file-link mono"
-            data-testid="tool-file-link"
-            data-file-ref={fileRef.rawPath}
-            title={formatToolFileRefTitle(fileRef)}
-            aria-label={formatToolFileRefTitle(fileRef)}
-            onClick={() => onOpenFile(fileRef)}
-          >
-            {formatToolFileRefPath(fileRef)}
-          </button>
-        )}
-
-        <button
-          type="button"
-          className="tool-spine-tail"
-          tabIndex={-1}
-          disabled={!hasDetail}
-          onClick={() => {
-            if (hasDetail) onToggle();
-          }}
-        >
-          {tool.status === "error" && (
-            <span className="tool-exit-inline mono tnum">
-              {tool.exitCode !== undefined ? `exit ${tool.exitCode}` : "ERR"}
-            </span>
-          )}
-          {tool.status !== "running" && tool.durationMs > 0 && (
-            <span className="tool-duration mono tnum">
-              {formatToolDuration(tool.durationMs)}
-            </span>
-          )}
-        </button>
-      </div>
-
-      {hasDetail && isExpanded && (
-        <div className="tool-spine-indent">
-          <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
-        </div>
+        </>
       )}
-    </div>
+    >
+      <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
+    </CollapsibleSpineBlock>
   );
 }
 
@@ -4573,13 +4735,19 @@ export function ToolCallCardDispatcher({
   entry,
   isExpanded,
   onToggle,
+  matchedSubagentSession,
+  childMessages,
   onOpenSubagentSession,
+  onEnsureSubagentLoaded,
   onOpenFile,
 }: {
   entry: Extract<ToolTimelineGroupEntry, { kind: "single" }>;
   isExpanded: boolean;
   onToggle: () => void;
+  matchedSubagentSession?: SessionItem | null;
+  childMessages?: readonly MessageItem[];
   onOpenSubagentSession?: (childSessionId: string) => void;
+  onEnsureSubagentLoaded?: (childSessionId: string) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
 }) {
   const { tool, intent, resolvedKind, matchedSubagent } = entry;
@@ -4664,9 +4832,12 @@ export function ToolCallCardDispatcher({
         <SubagentDelegationBlock
           tool={tool}
           matchedSubagent={matchedSubagent}
+          matchedSubagentSession={matchedSubagentSession}
+          childMessages={childMessages}
           isExpanded={isExpanded}
           onToggle={onToggle}
           onOpenSubagentSession={onOpenSubagentSession}
+          onEnsureSubagentLoaded={onEnsureSubagentLoaded}
           onOpenFile={onOpenFile}
         />
       );

@@ -1,7 +1,13 @@
 import {
+  MUTATION_SLASH_COMMANDS,
+  PATCH_LIKE_TOOL_NAMES,
+  WRITE_LIKE_TOOL_NAMES,
+  classifyMetisToolKind,
+  extractToolBrief,
+  extractToolCommand,
   parseMetisCommandCategory,
-  parseMetisToolKind,
   parseMetisToolViewPayload,
+  stripToolNamespace,
   type MetisCommandCategory,
   type MetisToolDiffPreview,
   type MetisToolKind,
@@ -19,316 +25,7 @@ type Rec = Record<string, unknown>;
 
 const MAX_TOOL_LOCATIONS = 8;
 const MAX_TOOL_DIFF_CHARS = 8_000;
-const MAX_TOOL_COMMAND_CHARS = 2_000;
 const MAX_LCS_MATRIX_CELLS = 40_000;
-
-const MUTATION_SLASH_COMMANDS: ReadonlySet<string> = new Set([
-  "compact",
-  "压缩",
-  "clear",
-  "reset",
-  "new",
-  "model",
-  "模型",
-  "permission",
-  "权限",
-  "mode",
-  "plan",
-  "计划",
-  "rewind",
-  "undo",
-  "fork",
-  "archive",
-  "restore",
-  "delete",
-  "effort",
-  "reasoning",
-  "think",
-  "thinking",
-  "config",
-  "set",
-  "init",
-  "login",
-  "logout",
-  "rename",
-  "title",
-  "resume",
-  "cancel",
-  "stop",
-  "add-dir",
-  "remove-dir",
-]);
-
-const ASK_USER_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "ask_user",
-  "askuser",
-  "ask_question",
-  "askquestion",
-  "ask_user_question",
-  "askuserquestion",
-  "user_input",
-  "request_user_input",
-  "elicitation",
-]);
-
-const TODO_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "todo",
-  "todos",
-  "todo_write",
-  "todowrite",
-  "todo_read",
-  "todoread",
-  "write_todos",
-  "update_todos",
-  "update_plan",
-  "update_steps",
-  "task_create",
-  "taskcreate",
-  "task_update",
-  "taskupdate",
-  "task_list",
-  "tasklist",
-]);
-
-const SUBAGENT_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "subagent",
-  "sub_agent",
-  "invoke_subagent",
-  "manage_subagents",
-  "spawn_agent",
-  "spawnagent",
-  "spawn_subagent",
-  "create_subagent",
-  "call_subagent",
-  "run_subagent",
-  "delegate",
-  "delegate_subagent",
-  "delegate_task",
-  "dispatch_agent",
-  "agent",
-  "task",
-]);
-
-const FETCH_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "web",
-  "fetch",
-  "web_fetch",
-  "webfetch",
-  "web_search",
-  "websearch",
-  "search_web",
-  "google_web_search",
-  "fetch_url",
-  "read_url",
-  "read_url_content",
-  "http_request",
-  "curl",
-  "browse",
-  "open_url",
-]);
-
-const READ_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "read",
-  "read_file",
-  "readfile",
-  "read_many_files",
-  "fs_read",
-  "view_file",
-  "view_file_outline",
-  "view_code_item",
-  "cat",
-  "head",
-  "tail",
-  "open_file",
-  "get_file",
-  "read_notebook",
-  "notebook_read",
-  "notebookread",
-  "read_resource",
-  "read_terminal",
-]);
-
-const EDIT_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "write",
-  "write_file",
-  "writefile",
-  "write_to_file",
-  "fs_write",
-  "fs_edit",
-  "edit",
-  "edit_file",
-  "editfile",
-  "multi_edit",
-  "multiedit",
-  "apply_patch",
-  "patch",
-  "str_replace",
-  "str_replace_editor",
-  "str_replace_based_edit_tool",
-  "replace",
-  "replace_file_content",
-  "multi_replace_file_content",
-  "create_file",
-  "update_file",
-  "insert_text",
-  "notebook_edit",
-  "notebookedit",
-  "save_file",
-  "file_edit",
-  "file_write",
-]);
-
-const WRITE_LIKE_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "write",
-  "write_file",
-  "writefile",
-  "write_to_file",
-  "fs_write",
-  "create_file",
-  "save_file",
-  "file_write",
-]);
-
-const PATCH_LIKE_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "apply_patch",
-  "patch",
-]);
-
-const DELETE_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "delete",
-  "delete_file",
-  "deletefile",
-  "fs_delete",
-  "remove_file",
-  "remove",
-  "rm",
-  "unlink",
-]);
-
-const MOVE_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "move",
-  "move_file",
-  "movefile",
-  "fs_move",
-  "rename",
-  "rename_file",
-  "mv",
-]);
-
-const SEARCH_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "fs_search",
-  "fs_list",
-  "fs_glob",
-  "search",
-  "grep",
-  "grep_search",
-  "ripgrep",
-  "ripgrep_search",
-  "rg",
-  "glob",
-  "find",
-  "find_by_name",
-  "find_files",
-  "find_in_files",
-  "list_dir",
-  "list_directory",
-  "list_files",
-  "ls",
-  "codebase_search",
-  "file_search",
-  "search_files",
-  "search_code",
-]);
-
-const EXECUTE_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "bash",
-  "pwsh",
-  "powershell",
-  "zsh",
-  "fish",
-  "sh",
-  "shell",
-  "shell_exec",
-  "cmd",
-  "terminal",
-  "exec",
-  "execute",
-  "run_code",
-  "run_command",
-  "run_shell",
-  "run_shell_command",
-  "run_terminal_cmd",
-  "execute_command",
-  "command_status",
-  "send_command_input",
-  "shell_command",
-  "local_shell",
-  "exec_command",
-  "write_stdin",
-]);
-
-const THINK_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "think",
-  "thinking",
-  "sequential_thinking",
-  "sequentialthinking",
-  "plan",
-  "scratchpad",
-  "reason",
-  "reflect",
-]);
-
-const SKILL_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "skill",
-  "skills",
-  "load_skill",
-  "loadskill",
-  "use_skill",
-  "useskill",
-  "read_skill",
-  "readskill",
-  "invoke_skill",
-  "invokeskill",
-  "activate_skill",
-  "activateskill",
-  "get_skill",
-  "getskill",
-  "run_skill",
-  "runskill",
-]);
-
-const RAW_TOOL_KIND_ALIASES: Readonly<Record<string, MetisToolKind>> = {
-  write: "edit",
-  patch: "edit",
-  replace: "edit",
-  create: "edit",
-  remove: "delete",
-  rm: "delete",
-  rename: "move",
-  mv: "move",
-  find: "search",
-  grep: "search",
-  glob: "search",
-  list: "search",
-  bash: "execute",
-  shell: "execute",
-  terminal: "execute",
-  command: "execute",
-  run: "execute",
-  web: "fetch",
-  http: "fetch",
-  browser: "fetch",
-  url: "fetch",
-  thought: "think",
-  reasoning: "think",
-  plan: "think",
-  question: "ask_user",
-  ask: "ask_user",
-  elicitation: "ask_user",
-  todos: "todo",
-  checklist: "todo",
-  skills: "skill",
-};
 
 function isRecord(value: unknown): value is Rec {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -357,38 +54,6 @@ function truncateBoundedText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   if (maxChars === 1) return "…";
   return `${text.slice(0, maxChars - 1)}…`;
-}
-
-function stripToolNamespace(rawName: string): string {
-  const trimmed = rawName.trim();
-  const lower = trimmed.toLowerCase();
-  if (
-    lower.startsWith("mcp__") ||
-    lower.startsWith("mcp_") ||
-    lower.startsWith("mcp:") ||
-    lower.startsWith("mcp/")
-  ) {
-    return trimmed;
-  }
-  const colonIdx = trimmed.lastIndexOf(":");
-  if (colonIdx >= 0 && colonIdx < trimmed.length - 1) {
-    return trimmed.slice(colonIdx + 1);
-  }
-  const slashIdx = trimmed.lastIndexOf("/");
-  if (slashIdx >= 0 && slashIdx < trimmed.length - 1) {
-    return trimmed.slice(slashIdx + 1);
-  }
-  return trimmed;
-}
-
-function isMcpPrefixedToolName(name: string): boolean {
-  const lower = name.trim().toLowerCase();
-  return (
-    lower.startsWith("mcp__") ||
-    lower.startsWith("mcp_") ||
-    lower.startsWith("mcp:") ||
-    lower.startsWith("mcp/")
-  );
 }
 
 function parseMcpToolMetadata(
@@ -469,69 +134,7 @@ export interface ClassifyDesktopToolKindInput {
 export function classifyDesktopToolKind(
   input: ClassifyDesktopToolKindInput,
 ): MetisToolKind {
-  if (input.isSubagent === true || optStr(input.delegatedChildSessionId)) {
-    return "subagent";
-  }
-
-  const rawName = optStr(input.name);
-  const strippedName = rawName ? stripToolNamespace(rawName) : undefined;
-  const lowerName = strippedName?.toLowerCase();
-  const rawKindNormalized = optStr(input.toolKind)?.toLowerCase();
-
-  if (
-    optStr(input.mcpServer) !== undefined ||
-    rawKindNormalized === "mcp" ||
-    (rawName !== undefined && isMcpPrefixedToolName(rawName)) ||
-    (strippedName !== undefined && isMcpPrefixedToolName(strippedName))
-  ) {
-    return "mcp";
-  }
-
-  if (lowerName) {
-    if (ASK_USER_TOOL_NAMES.has(lowerName)) return "ask_user";
-    if (TODO_TOOL_NAMES.has(lowerName)) return "todo";
-    if (
-      SKILL_TOOL_NAMES.has(lowerName) ||
-      /(?:^|[:/._-])(load_skill|use_skill|invoke_skill|activate_skill|read_skill|run_skill)$/.test(
-        lowerName,
-      )
-    ) {
-      return "skill";
-    }
-    if (
-      SUBAGENT_TOOL_NAMES.has(lowerName) ||
-      /(?:^|[:/._-])(invoke_subagent|spawn_agent|spawnagent|subagent|sub_agent)$/.test(
-        lowerName,
-      )
-    ) {
-      return "subagent";
-    }
-  }
-
-  if (
-    rawKindNormalized &&
-    rawKindNormalized !== "other" &&
-    rawKindNormalized !== "unknown" &&
-    rawKindNormalized !== "tool"
-  ) {
-    const direct = parseMetisToolKind(rawKindNormalized);
-    if (direct && direct !== "other") return direct;
-    const aliased = RAW_TOOL_KIND_ALIASES[rawKindNormalized];
-    if (aliased) return aliased;
-  }
-
-  if (lowerName) {
-    if (FETCH_TOOL_NAMES.has(lowerName)) return "fetch";
-    if (READ_TOOL_NAMES.has(lowerName)) return "read";
-    if (EDIT_TOOL_NAMES.has(lowerName)) return "edit";
-    if (DELETE_TOOL_NAMES.has(lowerName)) return "delete";
-    if (MOVE_TOOL_NAMES.has(lowerName)) return "move";
-    if (SEARCH_TOOL_NAMES.has(lowerName)) return "search";
-    if (EXECUTE_TOOL_NAMES.has(lowerName)) return "execute";
-    if (THINK_TOOL_NAMES.has(lowerName)) return "think";
-  }
-
-  return "other";
+  return classifyMetisToolKind(input);
 }
 
 function parseStructuredToolInput(rawInput: unknown): Rec | undefined {
@@ -1114,44 +717,6 @@ function extractDiffPreview(options: {
   }
 
   return undefined;
-}
-
-function extractCommandString(value: unknown): string | undefined {
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    return trimmed.length > 0
-      ? truncateBoundedText(trimmed, MAX_TOOL_COMMAND_CHARS)
-      : undefined;
-  }
-  if (Array.isArray(value)) {
-    const parts = value.filter(
-      (item): item is string => typeof item === "string" && item.length > 0,
-    );
-    if (parts.length > 0) {
-      return truncateBoundedText(parts.join(" ").trim(), MAX_TOOL_COMMAND_CHARS);
-    }
-  }
-  return undefined;
-}
-
-function extractToolCommand(options: {
-  readonly explicitCommand?: unknown;
-  readonly structuredInput?: Rec;
-  readonly toolKind: MetisToolKind;
-}): string | undefined {
-  const direct = extractCommandString(options.explicitCommand);
-  if (direct) return direct;
-  if (options.toolKind !== "execute" || !options.structuredInput) {
-    return undefined;
-  }
-  return (
-    extractCommandString(options.structuredInput.command) ??
-    extractCommandString(options.structuredInput.cmd) ??
-    extractCommandString(options.structuredInput.CommandLine) ??
-    extractCommandString(options.structuredInput.command_line) ??
-    extractCommandString(options.structuredInput.script) ??
-    extractCommandString(options.structuredInput.code)
-  );
 }
 
 const MAX_DESKTOP_VIEW_READ_CHARS = 12 * 1024;
@@ -2061,6 +1626,7 @@ export interface BuildDesktopToolViewPayloadInput {
   readonly toolKind: MetisToolKind;
   readonly status?: "running" | "done" | "error";
   readonly summary?: string;
+  readonly brief?: string;
   readonly rawInput?: unknown;
   readonly rawOutput?: unknown;
   readonly inputPreview?: string;
@@ -2095,6 +1661,7 @@ export function buildDesktopToolViewPayload(
     name,
     toolKind,
     summary,
+    brief,
     rawInput,
     rawOutput,
     inputPreview,
@@ -2469,9 +2036,18 @@ export function buildDesktopToolViewPayload(
         if (b.truncated) wasTruncated = true;
       }
 
+      const resolvedBrief = extractToolBrief({
+        explicitBrief: brief,
+        structuredInput,
+        summary,
+        command: resolvedCommand,
+        name,
+      });
+
       return parseMetisToolViewPayload({
         kind: "execute",
         command: resolvedCommand,
+        ...(resolvedBrief ? { brief: resolvedBrief } : {}),
         ...(cwd ? { cwd } : {}),
         ...(stdout !== undefined ? { stdout } : {}),
         ...(stderr !== undefined ? { stderr } : {}),
@@ -2656,6 +2232,7 @@ export interface EnrichToolCallFieldsInput {
   readonly toolKind?: string;
   readonly status?: "running" | "done" | "error";
   readonly summary?: string;
+  readonly brief?: string;
   readonly isSubagent?: boolean;
   readonly delegatedChildSessionId?: string;
   readonly originChildSessionId?: string;
@@ -2676,6 +2253,7 @@ export interface EnrichToolCallFieldsInput {
   readonly existing?: Pick<
     ToolCallItem,
     | "toolKind"
+    | "brief"
     | "locations"
     | "diff"
     | "viewPayload"
@@ -2691,6 +2269,7 @@ export interface EnrichToolCallFieldsInput {
 
 export interface EnrichedToolCallFields {
   readonly toolKind: MetisToolKind;
+  readonly brief?: string;
   readonly locations?: readonly MetisToolLocation[];
   readonly diff?: MetisToolDiffPreview;
   readonly viewPayload?: MetisToolViewPayload;
@@ -2707,11 +2286,22 @@ function mergeViewPayloadWithExisting(
   existing: MetisToolViewPayload | undefined,
   hasExplicitServerPayload: boolean,
 ): MetisToolViewPayload | undefined {
-  if (hasExplicitServerPayload && built) return built;
+  if (hasExplicitServerPayload && built) {
+    if (
+      built.kind === "execute" &&
+      existing?.kind === "execute" &&
+      built.brief === undefined &&
+      existing.brief !== undefined
+    ) {
+      return { ...built, brief: existing.brief };
+    }
+    return built;
+  }
   if (!built) return existing;
   if (!existing || existing.kind !== built.kind) return built;
 
   if (built.kind === "execute" && existing.kind === "execute") {
+    const mergedBrief = built.brief ?? existing.brief;
     const builtHasOutput =
       built.stdout !== undefined ||
       built.stderr !== undefined ||
@@ -2724,9 +2314,13 @@ function mergeViewPayloadWithExisting(
       return {
         ...existing,
         command: built.command || existing.command,
+        ...(mergedBrief !== undefined ? { brief: mergedBrief } : {}),
         ...(built.cwd !== undefined ? { cwd: built.cwd } : {}),
         ...(built.exitCode !== undefined ? { exitCode: built.exitCode } : {}),
       };
+    }
+    if (mergedBrief !== undefined && built.brief === undefined) {
+      return { ...built, brief: mergedBrief };
     }
   }
   if (
@@ -2849,6 +2443,21 @@ export function enrichToolCallFields(
     rawExplicitViewPayload !== undefined
       ? parseMetisToolViewPayload(rawExplicitViewPayload)
       : undefined;
+  const explicitBrief =
+    optStr(input.brief) ??
+    (meta ? optStr(meta.brief) : undefined) ??
+    (parsedExplicitViewPayload?.kind === "execute"
+      ? parsedExplicitViewPayload.brief
+      : undefined);
+  const brief =
+    extractToolBrief({
+      explicitBrief,
+      structuredInput,
+      summary: input.summary,
+      command,
+      name: input.name,
+    }) ?? existing?.brief;
+
   const builtViewPayload =
     parsedExplicitViewPayload ??
     buildDesktopToolViewPayload({
@@ -2856,6 +2465,7 @@ export function enrichToolCallFields(
       toolKind,
       status: input.status,
       summary: input.summary,
+      ...(brief ? { brief } : {}),
       rawInput: input.rawInput,
       rawOutput: input.rawOutput,
       inputPreview: input.inputPreview,
@@ -2869,14 +2479,18 @@ export function enrichToolCallFields(
       mcpServer,
       mcpTool,
     });
-  const viewPayload = mergeViewPayloadWithExisting(
+  let viewPayload = mergeViewPayloadWithExisting(
     builtViewPayload,
     existing?.viewPayload,
     parsedExplicitViewPayload !== undefined,
   );
+  if (viewPayload?.kind === "execute" && !viewPayload.brief && brief) {
+    viewPayload = { ...viewPayload, brief };
+  }
 
   return {
     toolKind,
+    ...(brief ? { brief } : {}),
     ...(finalLocations && finalLocations.length > 0
       ? { locations: finalLocations }
       : {}),

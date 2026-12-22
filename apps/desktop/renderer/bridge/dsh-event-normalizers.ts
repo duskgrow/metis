@@ -31,6 +31,13 @@ import {
   classifySlashCommandCategory,
   enrichToolCallFields,
 } from "./tool-call-classifier";
+import {
+  earliestValidTimestamp,
+  mergeSyntheticSubagentCardIntoRealTool,
+  settlePriorNonSubagentTools,
+  settleRunningToolTree,
+  type SettleRunningToolTreeOptions,
+} from "./tool-settlement";
 import type {
   AssistantBlock,
   HostLifecycleState,
@@ -313,11 +320,18 @@ export function extractContentText(content: unknown): {
           : typeof meta?.outputTail === "string" && meta.outputTail.length > 0
             ? meta.outputTail
             : undefined;
+      const explicitBrief = str(block.brief) ?? str(meta?.brief);
+      const explicitStartedAtMs = earliestValidTimestamp(
+        num(block.startedAtMs),
+        num(block.startedAt),
+        num(meta?.startedAtMs),
+      );
       const enriched = enrichToolCallFields({
         name,
         toolKind: str(block.toolKind) ?? str(block.kind),
         status: "running",
         summary,
+        ...(explicitBrief ? { brief: explicitBrief } : {}),
         isSubagent,
         ...(rawDelegatedChildId
           ? { delegatedChildSessionId: rawDelegatedChildId }
@@ -341,6 +355,10 @@ export function extractContentText(content: unknown): {
         id,
         name,
         summary,
+        ...(enriched.brief ? { brief: enriched.brief } : {}),
+        ...(explicitStartedAtMs !== undefined
+          ? { startedAtMs: explicitStartedAtMs }
+          : {}),
         status: "running",
         durationMs: 0,
         inputPreview,
@@ -621,6 +639,9 @@ function withToolResultPatch(
         toolKind: item.toolKind,
         status,
         summary: item.summary,
+        ...(str(resultEnrichment.meta?.brief) ?? item.brief
+          ? { brief: str(resultEnrichment.meta?.brief) ?? item.brief }
+          : {}),
         isSubagent: resultEnrichment.isSubagent,
         delegatedChildSessionId: resultEnrichment.delegatedChildSessionId,
         originChildSessionId: resultEnrichment.originChildSessionId,
@@ -651,8 +672,10 @@ function withToolResultPatch(
     enriched?.originChildSessionId ?? item.originChildSessionId;
   const { streaming: _clearedStreaming, ...baseItem } = item;
   const viewPayload = enriched?.viewPayload ?? item.viewPayload;
+  const brief = enriched?.brief ?? item.brief;
   return {
     ...baseItem,
+    ...(brief !== undefined ? { brief } : {}),
     status,
     ...(status === "running" && item.streaming ? { streaming: true } : {}),
     ...(outputPreview !== undefined ? { outputPreview } : {}),
@@ -814,34 +837,11 @@ export interface ToolResultApplyOptions {
   readonly resultTime?: number;
 }
 
-export function settleRunningTools(messages: MessageItem[]): void {
-  const settleTool = (tc: ToolCallItem): void => {
-    if (tc.status === "running") tc.status = "done";
-    if (tc.streaming) delete tc.streaming;
-  };
-  const settleBlocks = (blocks?: AssistantBlock[]): void => {
-    if (!blocks) return;
-    for (const blk of blocks) {
-      if (blk.kind !== "tools") continue;
-      for (const tc of blk.tools) {
-        settleTool(tc);
-      }
-    }
-  };
-  for (const msg of messages) {
-    if (msg.role !== "assistant") continue;
-    const list = msg.toolCalls ?? msg.tools;
-    if (list) {
-      for (const tc of list) {
-        settleTool(tc);
-      }
-      if (msg.tools && msg.toolCalls) {
-        msg.tools = msg.toolCalls.map((t) => ({ ...t }));
-      }
-    }
-    settleBlocks(msg.blocks);
-    settleBlocks(msg.committedBlocks);
-  }
+export function settleRunningTools(
+  messages: MessageItem[],
+  opts?: SettleRunningToolTreeOptions,
+): boolean {
+  return settleRunningToolTree(messages, opts);
 }
 
 function isNonAppendSurfaceEvent(ev: Rec): boolean {
@@ -970,7 +970,7 @@ export function applyToolResultToMessages(
       : list.length - 1;
     const hit = hitIdx >= 0 ? list[hitIdx] : undefined;
     if (hit) {
-      list[hitIdx] = withToolResultPatch(
+      const patched = withToolResultPatch(
         hit,
         status,
         outputPreview,
@@ -978,6 +978,7 @@ export function applyToolResultToMessages(
         exitCode,
         resultEnrichment,
       );
+      list[hitIdx] = patched;
       if (msg.tools && msg.toolCalls)
         msg.tools = msg.toolCalls.map((t) => ({ ...t }));
       patchToolBlocks(
@@ -998,6 +999,13 @@ export function applyToolResultToMessages(
         exitCode,
         resultEnrichment,
       );
+      if (patched.delegatedChildSessionId) {
+        mergeSyntheticSubagentCardIntoRealTool(
+          messages,
+          patched.id,
+          patched.delegatedChildSessionId,
+        );
+      }
       return true;
     }
     if (callId) {
@@ -1265,20 +1273,39 @@ export function mergeAssistantMessageIntoList(
                   existingVp.stderr !== undefined ||
                   existingVp.combined !== undefined)
               ) {
+                const mergedBrief = incomingVp.brief ?? existingVp.brief;
                 return {
                   ...existingVp,
                   command: incomingVp.command || existingVp.command,
+                  ...(mergedBrief !== undefined ? { brief: mergedBrief } : {}),
                   ...(incomingVp.cwd !== undefined ? { cwd: incomingVp.cwd } : {}),
                   ...(incomingVp.exitCode !== undefined
                     ? { exitCode: incomingVp.exitCode }
                     : {}),
                 };
               }
+              if (
+                incomingVp.kind === "execute" &&
+                existingVp?.kind === "execute" &&
+                incomingVp.brief === undefined &&
+                existingVp.brief !== undefined
+              ) {
+                return { ...incomingVp, brief: existingVp.brief };
+              }
               return incomingVp;
             })();
+            const mergedStartedAtMs = earliestValidTimestamp(
+              existingTool.startedAtMs,
+              tc.startedAtMs,
+            );
+            const mergedBrief = tc.brief ?? existingTool.brief;
             const mergedBase: ToolCallItem = {
               ...existingTool,
               ...tc,
+              ...(mergedBrief !== undefined ? { brief: mergedBrief } : {}),
+              ...(mergedStartedAtMs !== undefined
+                ? { startedAtMs: mergedStartedAtMs }
+                : {}),
               ...(mergedKind ? { toolKind: mergedKind } : {}),
               ...(tc.locations ?? existingTool.locations
                 ? { locations: tc.locations ?? existingTool.locations }
@@ -1981,9 +2008,13 @@ export function normalizeChatHistory(
       })
     )
       continue;
+    const turnErr = extractTurnEndError(item);
     if (kind === "turn/end") {
-      settleRunningTools(out);
       const endTime = num(ev?.time);
+      settleRunningTools(out, {
+        terminalStatus: turnErr ? "error" : "done",
+        ...(endTime !== undefined ? { nowMs: endTime } : {}),
+      });
       if (turnStart !== undefined && endTime !== undefined) {
         for (let i = out.length - 1; i >= 0; i -= 1) {
           const m = out[i];
@@ -1995,7 +2026,6 @@ export function normalizeChatHistory(
       }
       turnStart = undefined;
     }
-    const turnErr = extractTurnEndError(item);
     if (turnErr) {
       const errSeq =
         num(ev?.seq) ?? (isRec(item) ? num(item.seq) : undefined) ?? seq;
@@ -2022,10 +2052,23 @@ export function normalizeChatHistory(
           num(ev?.time) ??
           (isRec(item) ? num(item.time) : undefined) ??
           msg.createdAt;
-        if (msgTime !== undefined) {
+        if (msgTime !== undefined && msgTime > 0) {
           lastAssistantTime = msgTime;
-          for (const tc of msg.toolCalls ?? msg.tools ?? []) {
-            if (tc.id) toolCallTimes.set(tc.id, msgTime);
+          const stampStartedAt = (items?: ToolCallItem[]): void => {
+            if (!items) return;
+            for (const tc of items) {
+              if (tc.startedAtMs === undefined) tc.startedAtMs = msgTime;
+              if (tc.id && !toolCallTimes.has(tc.id)) {
+                toolCallTimes.set(tc.id, tc.startedAtMs);
+              }
+            }
+          };
+          stampStartedAt(msg.toolCalls);
+          stampStartedAt(msg.tools);
+          if (msg.blocks) {
+            for (const blk of msg.blocks) {
+              if (blk.kind === "tools") stampStartedAt(blk.tools);
+            }
           }
         }
         if (
@@ -2037,7 +2080,23 @@ export function normalizeChatHistory(
           msg.startedAt = turnStart;
         }
         mergeAssistantMessageIntoList(out, msg);
-      } else out.push(msg);
+        const tail = out[out.length - 1];
+        if (tail && tail.role === "assistant" && tail.blocks && tail.blocks.length > 1) {
+          for (let bi = 1; bi < tail.blocks.length; bi += 1) {
+            const blk = tail.blocks[bi];
+            if (blk?.kind === "text" && blk.text.trim().length > 0) {
+              settlePriorNonSubagentTools(tail, bi, msgTime);
+            }
+          }
+        }
+      } else {
+        for (const prev of out) {
+          if (prev.role === "assistant" && prev.blocks && prev.blocks.length > 0) {
+            settlePriorNonSubagentTools(prev, prev.blocks.length, msg.createdAt);
+          }
+        }
+        out.push(msg);
+      }
       seq = Math.max(seq + 1, msg.seq + 1);
     }
   }
@@ -2052,6 +2111,11 @@ export function normalizeChatHistory(
       }
     }
   }
-  if (!opts?.isRunning) settleRunningTools(out);
+  if (!opts?.isRunning) {
+    settleRunningTools(out, {
+      terminalStatus: "done",
+      ...(lastAssistantTime !== undefined ? { nowMs: lastAssistantTime } : {}),
+    });
+  }
   return out;
 }

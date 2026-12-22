@@ -1,11 +1,8 @@
+import {
+  mapDshPermissionPreset,
+  parseHostPermissionMode,
+} from "@metis/protocol/runtime";
 import type { PermissionMode } from "./types";
-
-const MODES: readonly PermissionMode[] = [
-  "plan",
-  "default",
-  "auto-edit",
-  "full-access",
-];
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -15,36 +12,10 @@ const str = (v: unknown): string | undefined =>
 export function normalizePermissionMode(
   value: unknown,
 ): PermissionMode | undefined {
-  const lower = str(value);
-  if (!lower) return undefined;
-  return MODES.find((mode) => mode === lower);
+  return parseHostPermissionMode(value);
 }
 
-/**
- * Map DSH permission preset names (including legacy upstream names that may
- * still be recorded in older Session logs) to Metis permission modes.
- */
-export function mapDshPermissionPreset(
-  value: unknown,
-): PermissionMode | undefined {
-  const lower = str(value);
-  if (!lower) return undefined;
-  switch (lower) {
-    case "plan":
-    case "read-only":
-      return "plan";
-    case "default":
-    case "workspace-write":
-      return "default";
-    case "auto-edit":
-      return "auto-edit";
-    case "full-access":
-    case "danger-full-access":
-      return "full-access";
-    default:
-      return undefined;
-  }
-}
+export { mapDshPermissionPreset };
 
 /** Map an ACP engine's `mode` config-option value to a Metis permission mode. */
 export function mapAcpModeValue(value: unknown): PermissionMode | undefined {

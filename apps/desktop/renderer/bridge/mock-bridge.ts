@@ -1575,6 +1575,9 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
     exportMarkdown(sessionId) {
       return formatSessionMarkdown(state, sessionId);
     },
+    async ensureSessionMessagesLoaded() {
+      // Mock fixtures already hold session messages in memory.
+    },
     subscribe(listener) {
       listeners.add(listener);
       scheduleHydration();

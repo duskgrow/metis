@@ -1,3 +1,4 @@
+import { isSubagentToolName } from '@metis/protocol/runtime'
 import type {
   AcpAgentCapabilities,
   AcpAuthAccount,
@@ -122,27 +123,7 @@ function normalizeCompactionStatus(
 const UUID_PREFIXED_TOOL_CALL_RE =
   /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i
 
-const SUBAGENT_TOOL_NAMES = new Set([
-  'invoke_subagent',
-  'subagent',
-  'sub_agent',
-  'agent',
-  'task',
-  'spawn_agent',
-  'spawnagent',
-  'create_subagent',
-  'call_subagent',
-  'run_subagent',
-  'delegate_subagent',
-])
-
-export function isSubagentToolName(name: string | undefined): boolean {
-  if (!name) return false
-  const lower = name.trim().toLowerCase()
-  if (!lower) return false
-  if (SUBAGENT_TOOL_NAMES.has(lower)) return true
-  return /(?:^|[:/._-])(invoke_subagent|spawn_agent|spawnagent|subagent|sub_agent)$/.test(lower)
-}
+export { isSubagentToolName }
 
 const INELIGIBLE_PATTERNS: readonly RegExp[] = [
   /verification\s+required/i,
@@ -1525,11 +1506,17 @@ export function normalizeSessionUpdate(
       const toolCallId = str(rawUpdate.toolCallId) ?? str(rawUpdate.id) ?? 'unknown-tool'
       const meta = isRec(rawUpdate._meta) ? rawUpdate._meta : undefined
       const claudeCodeMeta = meta && isRec(meta.claudeCode) ? meta.claudeCode : undefined
-      const name = str(rawUpdate.name) ?? (claudeCodeMeta ? str(claudeCodeMeta.toolName) : undefined)
+      const agyMeta = meta && isRec(meta.antigravity) ? meta.antigravity : undefined
+      const name =
+        str(rawUpdate.name) ??
+        (claudeCodeMeta ? str(claudeCodeMeta.toolName) : undefined) ??
+        (agyMeta ? str(agyMeta.toolName) ?? str(agyMeta.name) ?? str(agyMeta.tool) : undefined) ??
+        (meta ? str(meta.toolName) : undefined)
       const toolKind = str(rawUpdate.kind)
       const parentToolCallId =
         str(rawUpdate.parentToolCallId) ??
-        (claudeCodeMeta ? str(claudeCodeMeta.parentToolUseId) : undefined)
+        (claudeCodeMeta ? str(claudeCodeMeta.parentToolUseId) : undefined) ??
+        (agyMeta ? str(agyMeta.parentToolCallId) ?? str(agyMeta.parentToolUseId) : undefined)
       const referencedSessionIds = extractReferencedSessionIds(rawUpdate.content)
       const terminalIds = extractTerminalIds(rawUpdate.content)
       const textContent = extractToolTextContent(rawUpdate.content)

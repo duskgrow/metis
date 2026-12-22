@@ -18,7 +18,9 @@ import {
   Server,
   X,
 } from "lucide-react";
+import { formatDurationMs } from "@metis/client-core/presentation";
 import type { ParsedFileReference } from "../bridge/path-utils";
+import { deriveDesktopSubagentPresentation } from "../bridge/subagent-presentation";
 import type {
   ApprovalDecision,
   BridgePendingInteractionDto,
@@ -48,7 +50,7 @@ import {
   formatBridgeRelativeTime,
   mergeBridgePendingInteractions,
 } from "./bridge-view-utils";
-import { formatElapsed, nextElapsedTickDelayMs } from "./turn-timer-utils";
+import { useLiveElapsedMs } from "./useLiveElapsedMs";
 
 type BridgeViewMode = "overview" | "causal";
 
@@ -254,14 +256,18 @@ export function BridgeControlRoom({
   const runningLiveSessions = useMemo(
     () =>
       hostSessions.filter(
-        (s) => s.origin !== "subagent" && s.status === "running",
+        (s) =>
+          s.origin !== "subagent" &&
+          deriveDesktopSubagentPresentation({ session: s }).isActive,
       ),
     [hostSessions],
   );
   const runningLiveSubagents = useMemo(
     () =>
       hostSessions.filter(
-        (s) => s.origin === "subagent" && s.status === "running",
+        (s) =>
+          s.origin === "subagent" &&
+          deriveDesktopSubagentPresentation({ session: s }).isActive,
       ),
     [hostSessions],
   );
@@ -277,42 +283,33 @@ export function BridgeControlRoom({
   const hasRunningActivity =
     runningSessionsCount > 0 || runningSubagentsCount > 0;
 
-  const [mountOriginMs] = useState<number>(() => Date.now());
-  const [tickNowMs, setTickNowMs] = useState<number>(() => Date.now());
-
   const earliestRunningStartMs = useMemo(() => {
-    let earliest = mountOriginMs;
+    let earliest: number | undefined;
     for (const sub of runningLiveSubagents) {
-      const since = sub.subagentTiming?.active?.since;
-      if (typeof since === "number" && Number.isFinite(since) && since < earliest) {
-        earliest = since;
+      const startedAt = deriveDesktopSubagentPresentation({
+        session: sub,
+      }).startedAtMs;
+      if (
+        typeof startedAt === "number" &&
+        Number.isFinite(startedAt) &&
+        startedAt > 0 &&
+        (earliest === undefined || startedAt < earliest)
+      ) {
+        earliest = startedAt;
       }
     }
     return earliest;
-  }, [mountOriginMs, runningLiveSubagents]);
+  }, [runningLiveSubagents]);
 
-  useEffect(() => {
-    if (!hasRunningActivity) return;
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const schedule = () => {
-      const now = Date.now();
-      const delay = nextElapsedTickDelayMs(now, earliestRunningStartMs);
-      timer = setTimeout(() => {
-        if (!alive) return;
-        setTickNowMs(Date.now());
-        schedule();
-      }, delay);
-    };
-    schedule();
-    return () => {
-      alive = false;
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, [earliestRunningStartMs, hasRunningActivity]);
+  const runningElapsedMs = useLiveElapsedMs({
+    active: hasRunningActivity,
+    startedAtMs: earliestRunningStartMs,
+    cadence: "second",
+  });
 
   const runningElapsedLabel = hasRunningActivity
-    ? formatElapsed(Math.max(1000, tickNowMs - earliestRunningStartMs), {
+    ? formatDurationMs(Math.max(1000, runningElapsedMs), {
+        variant: "compact",
         live: true,
       })
     : "";
