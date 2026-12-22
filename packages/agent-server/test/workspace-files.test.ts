@@ -1,21 +1,27 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { Readable } from "node:stream";
 import test from "node:test";
 import {
   HOST_FILES_PATH,
   HOST_FILE_PATH,
+  MAX_WORKSPACE_FILE_WRITE_BYTES,
   WORKSPACE_FILES_PATH,
   WORKSPACE_FILE_PATH,
   createWorkspaceFilesFetchHandler,
@@ -23,6 +29,7 @@ import {
   listWorkspaceFiles,
   readHostFile,
   readWorkspaceFile,
+  writeWorkspaceFile,
 } from "../src/workspace-files.ts";
 import { apply } from "../dist/index.js";
 
@@ -628,7 +635,7 @@ test("agent-server apply mounts workspace-files routes on connection.fetch.regis
     assert.ok(listRoute, "expected /api/metis/workspace-files to register");
     assert.ok(readRoute, "expected /api/metis/workspace-file to register");
     assert.deepEqual(listRoute.methods, ["GET"]);
-    assert.deepEqual(readRoute.methods, ["GET"]);
+    assert.deepEqual(readRoute.methods, ["GET", "PUT"]);
 
     const listRes = await listRoute.fetch(
       new Request(`http://127.0.0.1${WORKSPACE_FILES_PATH}?cwd=${encodeURIComponent(dir)}`),
@@ -1091,6 +1098,309 @@ test("workspace-files includeExternalSymlinks=1 opts into reporting external sym
     );
     assert.equal(hostRead.status, 200);
     assert.equal(((await hostRead.json()) as { text: string }).text, "external target\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("PUT /api/metis/workspace-file performs atomic in-place write with concurrency guard and strict security enforcement", async () => {
+  const root = makeTempDir("metis-ws-files-write-");
+  const workspace = join(root, "workspace");
+  const outside = join(root, "outside");
+  try {
+    mkdirSync(join(workspace, "src"), { recursive: true });
+    mkdirSync(join(workspace, ".git"), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+
+    const notePath = join(workspace, "src", "note.md");
+    const initialContent = "# Initial\nline 2\n";
+    writeFileSync(notePath, initialContent, "utf8");
+    writeFileSync(join(workspace, ".git", "config"), "[core]\n", "utf8");
+    writeFileSync(join(workspace, "bin.dat"), Buffer.from([0x01, 0x00, 0x02]));
+    writeFileSync(join(outside, "secret.txt"), "outside secret\n", "utf8");
+
+    const escapedLinkOk = trySymlink(
+      join(outside, "secret.txt"),
+      join(workspace, "escape-link.txt"),
+      "file",
+    );
+    const gitLinkOk = trySymlink(
+      join(workspace, ".git", "config"),
+      join(workspace, "git-alias.txt"),
+      "file",
+    );
+
+    const handler = createWorkspaceFilesFetchHandler();
+    const putJson = (body: unknown) =>
+      handler(
+        new Request(`http://127.0.0.1${WORKSPACE_FILE_PATH}`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      );
+
+    // 1. Atomic write with matching expectedSha256 + expectedMtimeMs succeeds and reads back identically
+    const initialSha = createHash("sha256").update(initialContent, "utf8").digest("hex");
+    const initialMtime = statSync(notePath).mtimeMs;
+    const updatedContent = "# Updated\n中文内容正常保存\n";
+
+    const okRes = await putJson({
+      cwd: workspace,
+      path: "src/note.md",
+      content: updatedContent,
+      expectedSha256: initialSha,
+      expectedMtimeMs: initialMtime,
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get("cache-control"), "no-store");
+    const okJson = (await okRes.json()) as {
+      ok: boolean;
+      path: string;
+      sizeBytes: number;
+      mtimeMs: number;
+      sha256: string;
+    };
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.path, "src/note.md");
+    assert.equal(okJson.sizeBytes, Buffer.byteLength(updatedContent, "utf8"));
+    assert.equal(
+      okJson.sha256,
+      createHash("sha256").update(updatedContent, "utf8").digest("hex"),
+    );
+    assert.equal(typeof okJson.mtimeMs, "number");
+
+    // Read-back verification
+    const readBack = await readWorkspaceFile(workspace, "src/note.md");
+    assert.equal(readBack.text, updatedContent);
+
+    // 2. Optimistic concurrency conflict (409 FILE_CONFLICT) on stale sha256 or mtimeMs
+    const conflictShaRes = await putJson({
+      cwd: workspace,
+      path: "src/note.md",
+      content: "clobber attempt",
+      expectedSha256: initialSha,
+    });
+    assert.equal(conflictShaRes.status, 409);
+    const conflictShaJson = (await conflictShaRes.json()) as {
+      ok: boolean;
+      code: string;
+      currentMtimeMs: number;
+      currentSha256: string;
+    };
+    assert.equal(conflictShaJson.ok, false);
+    assert.equal(conflictShaJson.code, "FILE_CONFLICT");
+    assert.equal(conflictShaJson.currentSha256, okJson.sha256);
+    assert.equal(typeof conflictShaJson.currentMtimeMs, "number");
+    assert.equal(readFileSync(notePath, "utf8"), updatedContent);
+
+    const conflictMtimeRes = await putJson({
+      cwd: workspace,
+      path: "src/note.md",
+      content: "clobber attempt 2",
+      expectedMtimeMs: okJson.mtimeMs - 5_000,
+    });
+    assert.equal(conflictMtimeRes.status, 409);
+    assert.equal(
+      ((await conflictMtimeRes.json()) as { code: string }).code,
+      "FILE_CONFLICT",
+    );
+
+    // 3. Path traversal -> 403 PATH_OUTSIDE_WORKSPACE
+    const traversalRes = await putJson({
+      cwd: workspace,
+      path: "../outside/secret.txt",
+      content: "pwned",
+    });
+    assert.equal(traversalRes.status, 403);
+    assert.equal(
+      ((await traversalRes.json()) as { code: string }).code,
+      "PATH_OUTSIDE_WORKSPACE",
+    );
+    assert.equal(readFileSync(join(outside, "secret.txt"), "utf8"), "outside secret\n");
+
+    // 4. Symlink escape -> 403 PATH_OUTSIDE_WORKSPACE
+    if (escapedLinkOk) {
+      const symlinkEscapeRes = await putJson({
+        cwd: workspace,
+        path: "escape-link.txt",
+        content: "pwned via symlink",
+      });
+      assert.equal(symlinkEscapeRes.status, 403);
+      assert.equal(
+        ((await symlinkEscapeRes.json()) as { code: string }).code,
+        "PATH_OUTSIDE_WORKSPACE",
+      );
+      assert.equal(readFileSync(join(outside, "secret.txt"), "utf8"), "outside secret\n");
+    }
+
+    // 5. Direct .git/ write & symlink into .git/ -> 403 GIT_PATH_FORBIDDEN
+    const gitWriteRes = await putJson({
+      cwd: workspace,
+      path: ".git/config",
+      content: "[core]\nhacked = true\n",
+    });
+    assert.equal(gitWriteRes.status, 403);
+    assert.equal(
+      ((await gitWriteRes.json()) as { code: string }).code,
+      "GIT_PATH_FORBIDDEN",
+    );
+    assert.equal(readFileSync(join(workspace, ".git", "config"), "utf8"), "[core]\n");
+
+    if (gitLinkOk) {
+      const gitAliasRes = await putJson({
+        cwd: workspace,
+        path: "git-alias.txt",
+        content: "[core]\nhacked = true\n",
+      });
+      assert.equal(gitAliasRes.status, 403);
+      assert.equal(
+        ((await gitAliasRes.json()) as { code: string }).code,
+        "GIT_PATH_FORBIDDEN",
+      );
+    }
+
+    // 6. NUL bytes in content & binary existing file rejected with 400
+    const nulRes = await putJson({
+      cwd: workspace,
+      path: "src/note.md",
+      content: "hello\0world",
+    });
+    assert.equal(nulRes.status, 400);
+    assert.equal(
+      ((await nulRes.json()) as { code: string }).code,
+      "BINARY_CONTENT_NOT_ALLOWED",
+    );
+
+    const binEditRes = await putJson({
+      cwd: workspace,
+      path: "bin.dat",
+      content: "text overwrite",
+    });
+    assert.equal(binEditRes.status, 400);
+    assert.equal(
+      ((await binEditRes.json()) as { code: string }).code,
+      "BINARY_FILE_NOT_EDITABLE",
+    );
+
+    // 7. Invalid UTF-8 raw bytes rejected with 400 INVALID_UTF8
+    const invalidUtf8Res = await handler(
+      new Request(`http://127.0.0.1${WORKSPACE_FILE_PATH}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: new Uint8Array([0xff, 0xfe, 0xfd]),
+      }),
+    );
+    assert.equal(invalidUtf8Res.status, 400);
+    assert.equal(
+      ((await invalidUtf8Res.json()) as { code: string }).code,
+      "INVALID_UTF8",
+    );
+
+    // 8. Oversized body (> 2 MiB) rejected with 413 PAYLOAD_TOO_LARGE
+    const oversizedContent = "x".repeat(MAX_WORKSPACE_FILE_WRITE_BYTES + 1024);
+    const tooLargeRes = await putJson({
+      cwd: workspace,
+      path: "src/note.md",
+      content: oversizedContent,
+    });
+    assert.equal(tooLargeRes.status, 413);
+    assert.equal(
+      ((await tooLargeRes.json()) as { code: string }).code,
+      "PAYLOAD_TOO_LARGE",
+    );
+
+    // Direct programmatic oversized rejection
+    await assert.rejects(
+      () => writeWorkspaceFile(workspace, "src/note.md", oversizedContent),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { code?: string; status?: number }).code === "PAYLOAD_TOO_LARGE" &&
+        (err as { status?: number }).status === 413,
+    );
+
+    // 9. Fallback webServer branch supports PUT body forwarding and enforces 2 MiB cap
+    const webRoutes = new Map<
+      string,
+      (req: IncomingMessage, res: ServerResponse) => Promise<void> | void
+    >();
+    const fallbackCtx = {
+      webServer: {
+        register: (route: {
+          path: string;
+          handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
+        }) => {
+          webRoutes.set(route.path, route.handler);
+          return () => {};
+        },
+        getOrigin: () => "http://127.0.0.1:4790",
+      },
+      connection: {
+        admit: () => ({ peer: { principal: { kind: "owner" } } }),
+      },
+      effect: (fn: () => (() => void) | void) => {
+        fn();
+      },
+    };
+    apply(fallbackCtx, { authorizedDevicesFile: join(root, "devices-put.json") });
+    const webHandler = webRoutes.get(WORKSPACE_FILE_PATH);
+    assert.ok(webHandler);
+
+    const invokeFallbackPut = async (
+      payloadBuf: Buffer,
+    ): Promise<{ readonly status: number; readonly body: string }> => {
+      const req = Readable.from([payloadBuf]) as unknown as IncomingMessage;
+      req.method = "PUT";
+      req.url = WORKSPACE_FILE_PATH;
+      req.headers = { "content-type": "application/json" };
+      const emitter = new EventEmitter();
+      let status = 200;
+      let body = "";
+      let writableEnded = false;
+      const res = Object.assign(emitter, {
+        destroyed: false,
+        get writableEnded() {
+          return writableEnded;
+        },
+        writeHead(code: number) {
+          status = code;
+          return res;
+        },
+        end(chunk?: string | Buffer) {
+          if (chunk !== undefined) {
+            body += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+          }
+          writableEnded = true;
+          emitter.emit("close");
+          return res;
+        },
+      }) as unknown as ServerResponse;
+      await webHandler(req, res);
+      return { status, body };
+    };
+
+    const fallbackOk = await invokeFallbackPut(
+      Buffer.from(
+        JSON.stringify({
+          cwd: workspace,
+          path: "src/note.md",
+          content: "saved via fallback\n",
+          expectedSha256: okJson.sha256,
+        }),
+        "utf8",
+      ),
+    );
+    assert.equal(fallbackOk.status, 200);
+    assert.equal(readFileSync(notePath, "utf8"), "saved via fallback\n");
+
+    const fallbackTooLarge = await invokeFallbackPut(
+      Buffer.alloc(MAX_WORKSPACE_FILE_WRITE_BYTES + 1024, "a"),
+    );
+    assert.equal(fallbackTooLarge.status, 413);
+    assert.equal(
+      (JSON.parse(fallbackTooLarge.body) as { code: string }).code,
+      "PAYLOAD_TOO_LARGE",
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -112,6 +112,7 @@ const CHANNELS: MetisIpcChannels = {
     workspaceDiff: "metis:workspace:diff",
     workspaceFiles: "metis:workspace:files",
     workspaceReadFile: "metis:workspace:readFile",
+    workspaceWriteFile: "metis:workspace:writeFile",
     workspaceHostFiles: "metis:workspace:hostFiles",
     workspaceReadHostFile: "metis:workspace:readHostFile",
     workspaceGit: "metis:workspace:git",
@@ -166,6 +167,10 @@ const CHANNELS: MetisIpcChannels = {
     workLens: "metis:work:lens",
     workCheckin: "metis:work:checkin",
     workEvolve: "metis:work:evolve",
+    workBridge: "metis:work:bridge",
+    workBind: "metis:work:bind",
+    workCoordinator: "metis:work:coordinator",
+    workPacks: "metis:work:packs",
 
     streamBatch: "metis:stream:batch",
 };
@@ -336,6 +341,7 @@ const api: MetisDesktopBridge = {
         diff: (req) => call(CHANNELS.workspaceDiff, req),
         files: (req) => call(CHANNELS.workspaceFiles, req),
         readFile: (req) => call(CHANNELS.workspaceReadFile, req),
+        writeFile: (req) => call(CHANNELS.workspaceWriteFile, req),
         hostFiles: (req) => call(CHANNELS.workspaceHostFiles, req),
         readHostFile: (req) => call(CHANNELS.workspaceReadHostFile, req),
     },
@@ -392,6 +398,10 @@ const api: MetisDesktopBridge = {
         lens: (req) => call(CHANNELS.workLens, req),
         checkin: (req) => call(CHANNELS.workCheckin, req),
         evolve: (req) => call(CHANNELS.workEvolve, req),
+        bridge: (req) => call(CHANNELS.workBridge, req),
+        bind: (req) => call(CHANNELS.workBind, req),
+        coordinator: (req) => call(CHANNELS.workCoordinator, req),
+        packs: (req) => call(CHANNELS.workPacks, req),
     },
     stream: {
         onBatch: (listener) => {

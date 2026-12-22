@@ -37,6 +37,12 @@ type WorkBridgeMethods = Pick<
   | "getWorkLens"
   | "recordWorkLifeCheckIn"
   | "evolveWork"
+  | "loadWorkBridge"
+  | "bindSessionToWork"
+  | "getWorkCoordinator"
+  | "setWorkCoordinator"
+  | "listWorkPacks"
+  | "mutateWorkPack"
 >;
 
 function isUnsupportedError(res: ElectronIpcResult | undefined): boolean {
@@ -78,6 +84,7 @@ export function createElectronWorkActions(
 ): WorkBridgeMethods {
   const digestSeqByNode = new Map<string, number>();
   const graphSeqByNode = new Map<string, number>();
+  const bridgeSeqByNode = new Map<string, number>();
 
   const nextDigestSeq = (nodeId: string): number => {
     const next = (digestSeqByNode.get(nodeId) ?? 0) + 1;
@@ -94,6 +101,14 @@ export function createElectronWorkActions(
   };
   const isLatestGraphSeq = (nodeId: string, seq: number): boolean =>
     graphSeqByNode.get(nodeId) === seq;
+
+  const nextBridgeSeq = (nodeId: string): number => {
+    const next = (bridgeSeqByNode.get(nodeId) ?? 0) + 1;
+    bridgeSeqByNode.set(nodeId, next);
+    return next;
+  };
+  const isLatestBridgeSeq = (nodeId: string, seq: number): boolean =>
+    bridgeSeqByNode.get(nodeId) === seq;
 
   const setNodeWorkState = (
     nodeId: string,
@@ -271,11 +286,28 @@ export function createElectronWorkActions(
 
     async updateWork(nodeId, req) {
       if (!api.work?.update) {
-        return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点不支持更新 Work" };
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "当前节点不支持更新事项" };
       }
       const res = await safeInvoke(() => api.work!.update({ nodeId, ...req }));
       if (!res?.ok || !res.data) {
-        return { ok: false, ...formatWorkFailure(res, "更新 Work 失败") };
+        return { ok: false, ...formatWorkFailure(res, "更新事项失败") };
+      }
+      const latest = getNodeWorkState(nodeId);
+      if (latest) {
+        const updatedWork = res.data.work;
+        const updatedCard = res.data.card;
+        const nextWorks = latest.works
+          ? latest.works.map((w) => (w.id === updatedWork.id ? updatedWork : w))
+          : latest.works;
+        const nextCards = latest.cardsByWorkId
+          ? { ...latest.cardsByWorkId, [updatedWork.id]: updatedCard }
+          : latest.cardsByWorkId;
+        setNodeWorkState(nodeId, {
+          ...latest,
+          ...(nextWorks ? { works: nextWorks } : {}),
+          ...(nextCards ? { cardsByWorkId: nextCards } : {}),
+          updatedAtMs: now(),
+        });
       }
       return { ok: true, work: res.data.work, card: res.data.card };
     },
@@ -527,6 +559,216 @@ export function createElectronWorkActions(
         };
       }
       return { ok: true, result: res.data };
+    },
+
+    async loadWorkBridge(nodeId, opts) {
+      const seq = nextBridgeSeq(nodeId);
+      if (isHostOffline(nodeId)) {
+        const latest = getNodeWorkState(nodeId);
+        setNodeWorkState(nodeId, {
+          ...(latest ?? {}),
+          status: "offline",
+          error: null,
+          updatedAtMs: now(),
+        });
+        return { ok: false, code: "NOT_CONNECTED", error: "当前节点离线" };
+      }
+      if (!api.work?.bridge) {
+        return { ok: true, supported: false };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.bridge!({ nodeId, ...(opts ?? {}) }),
+      );
+      if (!isLatestBridgeSeq(nodeId, seq)) {
+        const latest = getNodeWorkState(nodeId);
+        return {
+          ok: true,
+          supported: latest?.status !== "unsupported",
+          ...(latest?.bridge ? { bridge: latest.bridge } : {}),
+        };
+      }
+      const latest = getNodeWorkState(nodeId);
+      if (isNotConnected(res)) {
+        setNodeWorkState(nodeId, {
+          ...(latest ?? {}),
+          status: "offline",
+          error: null,
+          updatedAtMs: now(),
+        });
+        return { ok: false, code: "NOT_CONNECTED", error: "当前节点未连接" };
+      }
+      if (isUnsupportedError(res)) {
+        if (latest?.digest) {
+          setNodeWorkState(nodeId, {
+            ...latest,
+            bridge: null,
+            updatedAtMs: now(),
+          });
+        } else {
+          setNodeWorkState(nodeId, {
+            status: "unsupported",
+            bridge: null,
+            error: null,
+            updatedAtMs: now(),
+          });
+        }
+        return { ok: true, supported: false };
+      }
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "加载控制室状态失败") };
+      }
+      setNodeWorkState(nodeId, {
+        ...(latest ?? { status: "ready" }),
+        status:
+          latest?.status === "unsupported" ||
+          latest?.status === "offline" ||
+          latest?.status === "idle" ||
+          latest?.status === "loading"
+            ? "ready"
+            : (latest?.status ?? "ready"),
+        bridge: res.data,
+        error: null,
+        updatedAtMs: now(),
+      });
+      return { ok: true, supported: true, bridge: res.data };
+    },
+
+    async bindSessionToWork(nodeId, req) {
+      if (!api.work?.bind) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持对话关联事项",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.bind!({ nodeId, ...req }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "更新事项关联失败") };
+      }
+      const latest = getNodeWorkState(nodeId);
+      if (latest?.bridge) {
+        setNodeWorkState(nodeId, {
+          ...latest,
+          bridge: {
+            ...latest.bridge,
+            sessionBindings: res.data.sessionBindings,
+          },
+          updatedAtMs: now(),
+        });
+      }
+      return { ok: true, result: res.data };
+    },
+
+    async getWorkCoordinator(nodeId, query) {
+      if (!api.work?.coordinator) {
+        return { ok: true, supported: false };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.coordinator!({ nodeId, op: "get", ...(query ?? {}) }),
+      );
+      if (isUnsupportedError(res)) {
+        return { ok: true, supported: false };
+      }
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "读取协调对话失败") };
+      }
+      const latest = getNodeWorkState(nodeId);
+      if (latest?.bridge) {
+        setNodeWorkState(nodeId, {
+          ...latest,
+          bridge: {
+            ...latest.bridge,
+            coordinatorSessions: res.data.coordinatorSessions,
+          },
+          updatedAtMs: now(),
+        });
+      }
+      return { ok: true, supported: true, data: res.data };
+    },
+
+    async setWorkCoordinator(nodeId, req) {
+      if (!api.work?.coordinator) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持设置协调对话",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.coordinator!({ nodeId, op: "set", ...req }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "设置协调对话失败") };
+      }
+      const latest = getNodeWorkState(nodeId);
+      if (latest?.bridge) {
+        setNodeWorkState(nodeId, {
+          ...latest,
+          bridge: {
+            ...latest.bridge,
+            coordinatorSessions: res.data.coordinatorSessions,
+          },
+          updatedAtMs: now(),
+        });
+      }
+      return { ok: true, data: res.data };
+    },
+
+    async listWorkPacks(nodeId) {
+      if (!api.work?.packs) {
+        return { ok: true, supported: false };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.packs!({ nodeId, op: "list" }),
+      );
+      if (isUnsupportedError(res)) {
+        return { ok: true, supported: false };
+      }
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "获取能力包列表失败") };
+      }
+      const latest = getNodeWorkState(nodeId);
+      if (latest?.bridge) {
+        setNodeWorkState(nodeId, {
+          ...latest,
+          bridge: {
+            ...latest.bridge,
+            installedPacks: res.data.installedPacks,
+          },
+          updatedAtMs: now(),
+        });
+      }
+      return { ok: true, supported: true, data: res.data };
+    },
+
+    async mutateWorkPack(nodeId, req) {
+      if (!api.work?.packs) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持能力包管理",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.work!.packs!({ nodeId, op: "mutate", ...req }),
+      );
+      if (!res?.ok || !res.data) {
+        return { ok: false, ...formatWorkFailure(res, "更新能力包状态失败") };
+      }
+      const latest = getNodeWorkState(nodeId);
+      if (latest?.bridge) {
+        setNodeWorkState(nodeId, {
+          ...latest,
+          bridge: {
+            ...latest.bridge,
+            installedPacks: res.data.installedPacks,
+          },
+          updatedAtMs: now(),
+        });
+      }
+      return { ok: true, data: res.data };
     },
   };
 }

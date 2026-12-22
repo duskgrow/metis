@@ -975,6 +975,15 @@ const { WorkFrictionConfirm } = await import(
   "../renderer/components/WorkFrictionConfirm.tsx"
 );
 const { WorkL3Drawer } = await import("../renderer/components/WorkL3Drawer.tsx");
+const { SubagentInstrumentBar } = await import(
+  "../renderer/components/SubagentInstrumentBar.tsx"
+);
+const { ThreadHeader } = await import(
+  "../renderer/components/ThreadHeader.tsx"
+);
+const { FilesView, isWorkspaceFileEditable } = await import(
+  "../renderer/components/FilesView.tsx"
+);
 const {
   buildDeliverablesFromSemanticDiff,
   buildFrictionChecklist,
@@ -1238,14 +1247,27 @@ test("node-rpc dispatchWork preserves structured details for INTENTIONAL_FRICTIO
   }
 });
 
-test("METIS_IPC_CHANNELS includes all 19 metis:work:* channels", () => {
+test("METIS_IPC_CHANNELS includes all 24 Work & Workspace-edit channels (23 metis:work:* + metis:workspace:writeFile)", () => {
   const workChannels = Object.values(METIS_IPC_CHANNELS).filter((v) =>
     v.startsWith("metis:work:"),
   );
-  assert.equal(workChannels.length, 19);
+  assert.equal(workChannels.length, 23);
   assert.ok(workChannels.includes("metis:work:lens"));
   assert.ok(workChannels.includes("metis:work:checkin"));
   assert.ok(workChannels.includes("metis:work:evolve"));
+  assert.ok(workChannels.includes("metis:work:bridge"));
+  assert.ok(workChannels.includes("metis:work:bind"));
+  assert.ok(workChannels.includes("metis:work:coordinator"));
+  assert.ok(workChannels.includes("metis:work:packs"));
+  assert.equal(
+    METIS_IPC_CHANNELS.workspaceWriteFile,
+    "metis:workspace:writeFile",
+  );
+  const workAndWorkspaceEditChannels = [
+    ...workChannels,
+    METIS_IPC_CHANNELS.workspaceWriteFile,
+  ];
+  assert.equal(workAndWorkspaceEditChannels.length, 24);
   for (const ch of workChannels) {
     assert.ok(ch.startsWith("metis:work:"), `unexpected channel: ${ch}`);
   }
@@ -3896,6 +3918,884 @@ test("P2-3: handleFocusLensWork clears searchQuery & recall state when target ch
       revealedLifeCard!.querySelector('[data-testid="work-card-l2"]'),
       "expected wrk_life_walk expanded after nudge chip click",
     );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Stage 5B-1: Bridge IPC Channels, File Self-Editing, SubagentInstrumentBar,
+// and ThreadHeader Work Breadcrumb / Binding
+// ---------------------------------------------------------------------------
+
+test("node-rpc-dispatch handles work:bridge, work:bind, work:coordinator, work:packs, and workspace:writeFile incl. 409 FILE_CONFLICT & legacy 404 separation", async () => {
+  const seenCalls: Array<{ method: string; path: string; body?: unknown }> = [];
+  const rpc = createTestRpc("node-v4", (path, init) => {
+    const method = init?.method ?? "GET";
+    let parsedBody: unknown;
+    if (typeof init?.body === "string" && init.body) {
+      try {
+        parsedBody = JSON.parse(init.body);
+      } catch {
+        parsedBody = init.body;
+      }
+    }
+    seenCalls.push({ method, path, body: parsedBody });
+
+    if (path.startsWith("/api/metis/work/bridge") && method === "GET") {
+      return {
+        ok: true,
+        supported: true,
+        schemaVersion: 4,
+        telemetry: {
+          runningSessions: 1,
+          runningSubagents: 1,
+          pendingBlockingCount: 1,
+          pendingAsyncCount: 0,
+          autoCompletedRecentCount: 2,
+          activeWorkspacesCount: 2,
+          generatedAt: "2026-12-21T12:00:00.000Z",
+        },
+        pendingInteractions: [],
+        connectedClusters: [],
+        standaloneWorks: [],
+        recentAutonomousFeed: [],
+        sessionBindings: { "s-1": "wrk_bridge_desktop" },
+        coordinatorSessions: { "bridge:local": "s-1" },
+        installedPacks: [],
+      };
+    }
+
+    if (path === "/api/metis/work/bind" && method === "POST") {
+      const payload = parsedBody as {
+        action?: string;
+        sessionId?: string;
+        workId?: string;
+      };
+      if (payload.workId === "wrk_missing") {
+        throw new Error(
+          'HTTP 404: {"ok":false,"code":"ERR_NOT_FOUND","error":"Work not found"}',
+        );
+      }
+      return {
+        ok: true,
+        action: payload.action ?? "bind",
+        sessionId: payload.sessionId ?? "s-2",
+        workId:
+          payload.action === "unbind" ? null : (payload.workId ?? "wrk_1"),
+        bound: payload.action !== "unbind",
+        sessionBindings:
+          payload.action === "unbind" ? {} : { "s-2": "wrk_1" },
+      };
+    }
+
+    if (path.startsWith("/api/metis/work/coordinator") && method === "GET") {
+      return {
+        ok: true,
+        scopeKey: "bridge:local",
+        sessionId: "s-1",
+        coordinatorSessions: { "bridge:local": "s-1" },
+      };
+    }
+
+    if (path === "/api/metis/work/coordinator" && method === "POST") {
+      return {
+        ok: true,
+        scopeKey: "bridge:local",
+        sessionId: "s-9",
+        previousSessionId: "s-1",
+        rotated: true,
+        coordinatorSessions: { "bridge:local": "s-9" },
+      };
+    }
+
+    if (path === "/api/metis/work/packs" && method === "GET") {
+      return {
+        ok: true,
+        installedPacks: [
+          {
+            id: "code_workspace",
+            name: "代码与工作区",
+            description: "工作区文件与改动视图",
+            defaultInstalled: true,
+            installed: true,
+            slots: ["work_home_files"],
+          },
+        ],
+      };
+    }
+
+    if (path === "/api/metis/work/packs" && method === "POST") {
+      const payload = parsedBody as { action?: string; packId?: string };
+      return {
+        ok: true,
+        action: payload.action ?? "install",
+        packId: payload.packId ?? "spaced_review",
+        installedPacks: [
+          {
+            id: "spaced_review",
+            name: "间隔复习",
+            description: "间隔复习队列",
+            defaultInstalled: false,
+            installed: payload.action === "install",
+            slots: ["work_cadence_review"],
+          },
+        ],
+      };
+    }
+
+    if (path === "/api/metis/workspace-file" && method === "PUT") {
+      const payload = parsedBody as {
+        path?: string;
+        content?: string;
+        expectedSha256?: string;
+      };
+      if (payload.expectedSha256 === "stale_sha") {
+        throw new Error(
+          'HTTP 409: {"ok":false,"code":"FILE_CONFLICT","error":"file-modified-on-disk","currentMtimeMs":1735000123456,"currentSha256":"fresh_disk_sha_999"}',
+        );
+      }
+      if (payload.path === "missing.txt") {
+        throw new Error(
+          'HTTP 404: {"ok":false,"code":"FILE_NOT_FOUND","error":"file-not-found"}',
+        );
+      }
+      return {
+        ok: true,
+        path: payload.path ?? "README.md",
+        sizeBytes: (payload.content ?? "").length,
+        mtimeMs: 1735000999000,
+        sha256: "new_sha_abc123",
+      };
+    }
+
+    throw new Error(`HTTP 404: Not Found (${method} ${path})`);
+  });
+
+  const bridgeRes = await rpc.call<{ schemaVersion?: number }>(
+    "node-v4",
+    "work:bridge",
+    {},
+  );
+  assert.equal(bridgeRes.ok, true);
+  if (bridgeRes.ok) assert.equal(bridgeRes.data.schemaVersion, 4);
+
+  const bindOk = await rpc.call<{ bound?: boolean }>("node-v4", "work:bind", {
+    action: "bind",
+    sessionId: "s-2",
+    workId: "wrk_1",
+  });
+  assert.equal(bindOk.ok, true);
+  if (bindOk.ok) assert.equal(bindOk.data.bound, true);
+
+  // Structured ERR_NOT_FOUND must NOT be misclassified as WORK_UNSUPPORTED
+  const bindMissing = await rpc.call("node-v4", "work:bind", {
+    action: "bind",
+    sessionId: "s-2",
+    workId: "wrk_missing",
+  });
+  assert.equal(bindMissing.ok, false);
+  if (!bindMissing.ok) assert.equal(bindMissing.code, "ERR_NOT_FOUND");
+
+  const coordGet = await rpc.call<{ sessionId?: string }>(
+    "node-v4",
+    "work:coordinator",
+    { op: "get", scopeKey: "bridge:local" },
+  );
+  assert.equal(coordGet.ok, true);
+  if (coordGet.ok) assert.equal(coordGet.data.sessionId, "s-1");
+
+  const coordSet = await rpc.call<{ rotated?: boolean }>(
+    "node-v4",
+    "work:coordinator",
+    {
+      op: "set",
+      scopeKey: "bridge:local",
+      sessionId: "s-9",
+      rotate: true,
+    },
+  );
+  assert.equal(coordSet.ok, true);
+  if (coordSet.ok) assert.equal(coordSet.data.rotated, true);
+
+  const packsList = await rpc.call<{ installedPacks?: unknown[] }>(
+    "node-v4",
+    "work:packs",
+    { op: "list" },
+  );
+  assert.equal(packsList.ok, true);
+  if (packsList.ok) assert.equal(packsList.data.installedPacks?.length, 1);
+
+  const packsInstall = await rpc.call<{ packId?: string }>(
+    "node-v4",
+    "work:packs",
+    { action: "install", packId: "spaced_review" },
+  );
+  assert.equal(packsInstall.ok, true);
+  if (packsInstall.ok) assert.equal(packsInstall.data.packId, "spaced_review");
+
+  const writeOk = await rpc.call<{ sha256?: string }>(
+    "node-v4",
+    "workspace:writeFile",
+    { cwd: "/repo", path: "README.md", content: "# Updated\n" },
+  );
+  assert.equal(writeOk.ok, true);
+  if (writeOk.ok) assert.equal(writeOk.data.sha256, "new_sha_abc123");
+
+  // 409 FILE_CONFLICT preserves currentMtimeMs & currentSha256 in details
+  const writeConflict = await rpc.call("node-v4", "workspace:writeFile", {
+    cwd: "/repo",
+    path: "README.md",
+    content: "# Conflicting\n",
+    expectedSha256: "stale_sha",
+  });
+  assert.equal(writeConflict.ok, false);
+  if (!writeConflict.ok) {
+    assert.equal(writeConflict.code, "FILE_CONFLICT");
+    assert.equal(writeConflict.details?.currentMtimeMs, 1735000123456);
+    assert.equal(writeConflict.details?.currentSha256, "fresh_disk_sha_999");
+  }
+
+  // Structured FILE_NOT_FOUND stays FILE_NOT_FOUND (not UNSUPPORTED_METHOD)
+  const writeNotFound = await rpc.call("node-v4", "workspace:writeFile", {
+    cwd: "/repo",
+    path: "missing.txt",
+    content: "x",
+  });
+  assert.equal(writeNotFound.ok, false);
+  if (!writeNotFound.ok) assert.equal(writeNotFound.code, "FILE_NOT_FOUND");
+
+  // Legacy host returning bare HTTP 404 degrades gracefully
+  const legacyRpc = createTestRpc("node-legacy", () => {
+    throw new Error("HTTP 404: Not Found");
+  });
+  const legacyBridge = await legacyRpc.call<{ supported?: boolean }>(
+    "node-legacy",
+    "work:bridge",
+    {},
+  );
+  assert.equal(legacyBridge.ok, true);
+  if (legacyBridge.ok) assert.equal(legacyBridge.data.supported, false);
+
+  const legacyCoord = await legacyRpc.call<{ supported?: boolean }>(
+    "node-legacy",
+    "work:coordinator",
+    { op: "get" },
+  );
+  assert.equal(legacyCoord.ok, true);
+  if (legacyCoord.ok) assert.equal(legacyCoord.data.supported, false);
+
+  const legacyPacks = await legacyRpc.call<{ supported?: boolean }>(
+    "node-legacy",
+    "work:packs",
+    { op: "list" },
+  );
+  assert.equal(legacyPacks.ok, true);
+  if (legacyPacks.ok) assert.equal(legacyPacks.data.supported, false);
+
+  const legacyWrite = await legacyRpc.call(
+    "node-legacy",
+    "workspace:writeFile",
+    { cwd: "/repo", path: "README.md", content: "hello" },
+  );
+  assert.equal(legacyWrite.ok, false);
+  if (!legacyWrite.ok) assert.equal(legacyWrite.code, "UNSUPPORTED");
+  assert.ok(
+    seenCalls.some(
+      (r) => r.method === "PUT" && r.path === "/api/metis/workspace-file",
+    ),
+  );
+});
+
+test("createElectronWorkActions guards loadWorkBridge races monotonically and patches bridge state on bind/coordinator/packs", async () => {
+  const state = buildFixtureSnapshot("normal");
+  const d1 = createDeferred<{
+    ok: true;
+    data: NonNullable<NonNullable<DesktopSnapshot["workByNode"]>[string]["bridge"]>;
+  }>();
+  const d2 = createDeferred<{
+    ok: true;
+    data: NonNullable<NonNullable<DesktopSnapshot["workByNode"]>[string]["bridge"]>;
+  }>();
+  let bridgeCalls = 0;
+
+  const baseBridge = state.workByNode!.local!.bridge!;
+  const fakeApi: ElectronDesktopApi = {
+    work: {
+      async digest() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async list() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async get() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async create() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async update() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async action() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async graph() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async edge() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async artifactRead() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async events() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async ask() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async askStatus() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async askPromote() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async hygiene() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async mount() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async recall() {
+        return { ok: false, code: "WORK_UNSUPPORTED", error: "unused" };
+      },
+      async bridge() {
+        bridgeCalls += 1;
+        return bridgeCalls === 1 ? d1.promise : d2.promise;
+      },
+      async bind(req) {
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            action: req.action,
+            sessionId: req.sessionId,
+            workId: req.action === "bind" ? (req.workId ?? null) : null,
+            bound: req.action === "bind",
+            sessionBindings:
+              req.action === "bind" && req.workId
+                ? { [req.sessionId]: req.workId }
+                : {},
+          },
+        };
+      },
+      async coordinator(req) {
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            scopeKey: req.scopeKey ?? "bridge:local",
+            sessionId: req.sessionId ?? "s-coord-2",
+            coordinatorSessions: {
+              [req.scopeKey ?? "bridge:local"]: req.sessionId ?? "s-coord-2",
+            },
+          },
+        };
+      },
+      async packs(req) {
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            action: req.action,
+            packId: req.packId,
+            installedPacks: baseBridge.installedPacks.map((p) =>
+              p.id === req.packId
+                ? { ...p, installed: req.action === "install" }
+                : p,
+            ),
+          },
+        };
+      },
+    },
+  };
+
+  let emits = 0;
+  const actions = createElectronWorkActions(fakeApi, state, () => {
+    emits += 1;
+  });
+
+  const p1 = actions.loadWorkBridge!("local");
+  const p2 = actions.loadWorkBridge!("local");
+
+  d2.resolve({
+    ok: true,
+    data: { ...baseBridge, sessionBindings: { "s-fresh": "wrk_bridge_desktop" } },
+  });
+  await p2;
+  assert.equal(
+    state.workByNode!.local!.bridge!.sessionBindings["s-fresh"],
+    "wrk_bridge_desktop",
+  );
+
+  d1.resolve({
+    ok: true,
+    data: { ...baseBridge, sessionBindings: { "s-stale": "wrk_bridge_core" } },
+  });
+  await p1;
+  assert.equal(
+    state.workByNode!.local!.bridge!.sessionBindings["s-fresh"],
+    "wrk_bridge_desktop",
+  );
+  assert.equal(
+    state.workByNode!.local!.bridge!.sessionBindings["s-stale"],
+    undefined,
+  );
+  assert.ok(state.workByNode!.local!.digest);
+
+  const bindRes = await actions.bindSessionToWork!("local", {
+    action: "bind",
+    sessionId: "s-2",
+    workId: "wrk_bridge_docs",
+  });
+  assert.equal(bindRes.ok, true);
+  assert.equal(
+    state.workByNode!.local!.bridge!.sessionBindings["s-2"],
+    "wrk_bridge_docs",
+  );
+
+  const coordRes = await actions.setWorkCoordinator!("local", {
+    scopeKey: "bridge:local",
+    sessionId: "s-coord-9",
+  });
+  assert.equal(coordRes.ok, true);
+  assert.equal(
+    state.workByNode!.local!.bridge!.coordinatorSessions["bridge:local"],
+    "s-coord-9",
+  );
+
+  const packRes = await actions.mutateWorkPack!("local", {
+    action: "install",
+    packId: "spaced_review",
+  });
+  assert.equal(packRes.ok, true);
+  assert.equal(
+    state.workByNode!.local!.bridge!.installedPacks.find(
+      (p) => p.id === "spaced_review",
+    )?.installed,
+    true,
+  );
+  assert.ok(emits >= 4);
+});
+
+test("createMockBridge exposes Bridge v4 dataset and supports mock writeWorkspaceFile with conflict detection", async () => {
+  const bridge = createMockBridge("normal");
+  const bridgeRes = await bridge.loadWorkBridge!("local");
+  assert.equal(bridgeRes.ok, true);
+  assert.equal(bridgeRes.supported, true);
+  const data = bridgeRes.bridge!;
+  assert.equal(data.schemaVersion, 4);
+  assert.ok(
+    data.connectedClusters.some(
+      (c) =>
+        c.nodes.some((n) => n.work.title === "梳理 Work 核心接口") &&
+        c.nodes.some((n) => n.work.title === "重写 Metis 桌面端") &&
+        c.nodes.some((n) => n.work.title === "更新跨端接入文档"),
+    ),
+    "expected connected flagship cross-workspace cluster in mock Bridge",
+  );
+  assert.ok(
+    data.standaloneWorks.some((n) => n.work.title === "系统梳理知识体系"),
+  );
+  assert.ok(
+    data.standaloneWorks.some((n) => n.work.title === "筹备个人计划"),
+  );
+  assert.equal(data.pendingInteractions.length, 6);
+  assert.ok(data.recentAutonomousFeed.length > 0);
+  assert.equal(data.sessionBindings["s-1"], "wrk_bridge_desktop");
+  assert.equal(
+    data.installedPacks.find((p) => p.id === "code_workspace")?.installed,
+    true,
+  );
+  assert.equal(
+    data.installedPacks.find((p) => p.id === "spaced_review")?.installed,
+    false,
+  );
+  assert.equal(
+    data.installedPacks.find((p) => p.id === "recurring_habits")?.installed,
+    false,
+  );
+
+  const packMut = await bridge.mutateWorkPack!("local", {
+    action: "install",
+    packId: "recurring_habits",
+  });
+  assert.equal(packMut.ok, true);
+  assert.equal(
+    packMut.data?.installedPacks.find((p) => p.id === "recurring_habits")
+      ?.installed,
+    true,
+  );
+
+  const save1 = await bridge.writeWorkspaceFile!("local", {
+    cwd: "~/project/metis",
+    path: "README.md",
+    content: "# Metis Updated\n",
+  });
+  assert.equal(save1.ok, true);
+  assert.ok(save1.result?.sha256);
+  const readBack = await bridge.readWorkspaceFile("local", "README.md");
+  assert.equal(readBack, "# Metis Updated\n");
+
+  const conflict = await bridge.writeWorkspaceFile!("local", {
+    cwd: "~/project/metis",
+    path: "README.md",
+    content: "# Should Conflict\n",
+    expectedSha256: "0000000000000000",
+  });
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.code, "FILE_CONFLICT");
+  assert.equal(conflict.currentSha256, save1.result!.sha256);
+  assert.equal(conflict.currentMtimeMs, save1.result!.mtimeMs);
+});
+
+test("SubagentInstrumentBar SSR renders transparent status, elapsed timer, model/tokens, stop and return controls", () => {
+  const snap = buildFixtureSnapshot("normal");
+  const baseSession = snap.sessions[0]!;
+  const runningSubagent = {
+    ...baseSession,
+    id: "sub-run-1",
+    parentSessionId: "s-1",
+    origin: "subagent" as const,
+    subagentMode: "one-shot" as const,
+    subagentLabel: "代码巡检子代理",
+    subagentCanCancel: true,
+    status: "running" as const,
+    model: "claude-sonnet-4-6",
+    subagentTiming: {
+      settledMs: 5_000,
+      active: { since: 1_000_000, through: 1_008_000 },
+    },
+    telemetry: {
+      ...baseSession.telemetry,
+      uncachedInputTokens: 12_500,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 3_200,
+    },
+  };
+
+  const runningHtml = renderToStaticMarkup(
+    React.createElement(SubagentInstrumentBar, {
+      session: runningSubagent,
+      parentSessionTitle: "主对话",
+      onStopSubagent: () => {},
+      onReturnToParent: () => {},
+      now: () => 1_012_000,
+    }),
+  );
+  assert.ok(runningHtml.includes('data-testid="subagent-instrument-bar"'));
+  assert.ok(runningHtml.includes("代码巡检子代理"));
+  assert.ok(runningHtml.includes("运行中"));
+  assert.ok(runningHtml.includes("17s"));
+  assert.ok(runningHtml.includes("claude-sonnet-4-6"));
+  assert.ok(runningHtml.includes("输入 12.5k / 输出 3.2k"));
+  assert.ok(runningHtml.includes('data-testid="subagent-instrument-stop-btn"'));
+  assert.ok(runningHtml.includes("停止子代理"));
+  assert.ok(runningHtml.includes('data-testid="subagent-instrument-back-btn"'));
+  assert.ok(runningHtml.includes("返回主对话"));
+  assert.ok(runningHtml.includes("g p"));
+
+  const doneHtml = renderToStaticMarkup(
+    React.createElement(SubagentInstrumentBar, {
+      session: {
+        ...runningSubagent,
+        status: "idle" as const,
+        subagentTiming: { settledMs: 24_000, lastTurnCompleted: true },
+      },
+      onStopSubagent: () => {},
+      onReturnToParent: () => {},
+      now: () => 1_024_000,
+    }),
+  );
+  assert.ok(doneHtml.includes("已完成"));
+  assert.ok(doneHtml.includes("24s"));
+  assert.equal(
+    doneHtml.includes('data-testid="subagent-instrument-stop-btn"'),
+    false,
+  );
+});
+
+test("ThreadHeader renders Work breadcrumb when bound and 1-click 关联到事项 dropdown when unbound", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const bridge = createMockBridge("normal");
+  const snap = await bridge.getSnapshot();
+  const session = snap.sessions[0]!;
+  const works = snap.workByNode!.local!.works!;
+  const targetWork = works.find((w) => w.id === "wrk_bridge_desktop")!;
+
+  const openedHome: string[] = [];
+  const openedBridge: number[] = [];
+  const boundIds: string[] = [];
+  let unboundCount = 0;
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+            React.createElement(ThreadHeader, {
+              session,
+              hosts: snap.hosts,
+              sidebarOpen: true,
+              density: "standard",
+              onChangeDensity: () => {},
+              onRenameSession: () => {},
+              onArchiveToggle: () => {},
+              linkedWork: targetWork,
+              onOpenWorkHome: (id: WorkId) => openedHome.push(id),
+              onOpenBridge: () => openedBridge.push(1),
+              onUnbindFromWork: () => {
+                unboundCount += 1;
+              },
+            }),
+          ),
+        ),
+      );
+    });
+
+    const crumb = container.querySelector('[data-testid="thread-work-breadcrumb"]');
+    assert.ok(crumb, "expected thread-work-breadcrumb when bound");
+    assert.ok(crumb!.textContent.includes("控制室"));
+    assert.ok(crumb!.textContent.includes(targetWork.title));
+
+    await act(async () => {
+      container.querySelector('[data-testid="thread-work-bridge-btn"]')!.click();
+      container.querySelector('[data-testid="thread-work-home-btn"]')!.click();
+      container.querySelector('[data-testid="thread-work-unbind-btn"]')!.click();
+    });
+    assert.equal(openedBridge.length, 1);
+    assert.deepEqual(openedHome, [targetWork.id]);
+    assert.equal(unboundCount, 1);
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+            React.createElement(ThreadHeader, {
+              session,
+              hosts: snap.hosts,
+              sidebarOpen: true,
+              density: "standard",
+              onChangeDensity: () => {},
+              onRenameSession: () => {},
+              onArchiveToggle: () => {},
+              linkedWork: null,
+              availableWorks: works,
+              onBindToWork: (id: WorkId) => {
+                boundIds.push(id);
+              },
+            }),
+          ),
+        ),
+      );
+    });
+
+    const bindTrigger = container.querySelector('[data-testid="thread-work-bind-trigger"]');
+    assert.ok(bindTrigger, "expected 关联到事项 trigger when unbound");
+    assert.ok(bindTrigger!.textContent.includes("关联到事项"));
+
+    await act(async () => {
+      bindTrigger!.click();
+    });
+    const popover = container.querySelector('[data-testid="thread-work-bind-popover"]');
+    assert.ok(popover, "expected bind popover to open");
+
+    await act(async () => {
+      container
+        .querySelector(`[data-testid="thread-work-bind-option-${targetWork.id}"]`)!
+        .click();
+    });
+    assert.deepEqual(boundIds, [targetWork.id]);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("FilesView in-place self-editing saves cleanly and surfaces honest 409 FILE_CONFLICT banner", async () => {
+  assert.equal(
+    isWorkspaceFileEditable({
+      hasWriteApi: true,
+      isViewingExternalFile: false,
+      selectedPath: "README.md",
+      effectiveCwd: "~/project/metis",
+      hostOffline: false,
+      loadingFile: false,
+      fileError: null,
+      content: "# Hello\n",
+    }),
+    true,
+  );
+  assert.equal(
+    isWorkspaceFileEditable({
+      hasWriteApi: true,
+      isViewingExternalFile: false,
+      selectedPath: "image.bin",
+      effectiveCwd: "~/project/metis",
+      hostOffline: false,
+      loadingFile: false,
+      fileError: null,
+      content: "abc\0def",
+    }),
+    false,
+  );
+
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseBridge = createMockBridge("normal");
+  const snap = await baseBridge.getSnapshot();
+
+  let writeAttempts = 0;
+  let onWriteSettled: (() => void) | null = null;
+  const selfEditedPaths: string[] = [];
+  const conflictBridge: RendererBridge = {
+    ...baseBridge,
+    async writeWorkspaceFile(nodeId, req, opts) {
+      writeAttempts += 1;
+      try {
+        if (writeAttempts === 1) {
+          return {
+            ok: false,
+            code: "FILE_CONFLICT",
+            error: "文件已被外部修改，请刷新后再保存或强制覆盖",
+            currentMtimeMs: 1735000555000,
+            currentSha256: "external_disk_sha",
+          };
+        }
+        return await baseBridge.writeWorkspaceFile!(
+          nodeId,
+          { cwd: req.cwd, path: req.path, content: req.content },
+          opts,
+        );
+      } finally {
+        const notify = onWriteSettled;
+        onWriteSettled = null;
+        notify?.();
+      }
+    },
+  };
+
+  const waitForNextWrite = (): Promise<void> =>
+    new Promise((resolve) => {
+      onWriteSettled = resolve;
+    });
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: conflictBridge,
+                snapshot: snap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(FilesView, {
+              nodeId: "local",
+              workspaceId: "metis",
+              sessionId: "s-1",
+              cwd: "~/project/metis",
+              active: true,
+              onFileSelfEdited: (evt: { readonly path: string }) => {
+                selfEditedPaths.push(evt.path);
+              },
+            }),
+          ),
+        ),
+      );
+    });
+
+    const readmeBtn = container.querySelector('[data-file-path="README.md"]');
+    assert.ok(readmeBtn, "expected README.md node in FilesView tree");
+    await act(async () => {
+      readmeBtn!.click();
+    });
+
+    const editBtn = container.querySelector('[data-testid="files-edit-btn"]');
+    assert.ok(editBtn, "expected 直接编辑 button on editable UTF-8 file");
+    assert.ok(editBtn!.textContent.includes("直接编辑"));
+
+    await act(async () => {
+      editBtn!.click();
+    });
+    const textarea = container.querySelector('[data-testid="files-edit-textarea"]');
+    assert.ok(textarea, "expected inline editor textarea");
+
+    await act(async () => {
+      setControlValue(textarea!, "# Metis\n\n用户就地修改内容\n");
+    });
+    const editBar = container.querySelector('[data-testid="files-edit-bar"]');
+    assert.ok(editBar?.textContent.includes("已修改"));
+    const saveBtn = container.querySelector('[data-testid="files-edit-save-btn"]');
+    assert.ok(saveBtn?.textContent.includes("保存并同步"));
+    assert.ok(container.querySelector('[data-testid="files-edit-revert-btn"]'));
+
+    await act(async () => {
+      const done = waitForNextWrite();
+      saveBtn!.click();
+      await done;
+    });
+    const conflictBanner = container.querySelector(
+      '[data-testid="files-edit-conflict-banner"]',
+    );
+    assert.ok(conflictBanner, "expected honest 409 FILE_CONFLICT banner");
+    assert.ok(
+      conflictBanner!.textContent.includes(
+        "文件已被外部修改，请刷新后再保存或强制覆盖",
+      ),
+    );
+
+    const overwriteBtn = container.querySelector(
+      '[data-testid="files-edit-conflict-overwrite-btn"]',
+    )!;
+    await act(async () => {
+      const done = waitForNextWrite();
+      overwriteBtn.click();
+      await done;
+    });
+    assert.equal(
+      Boolean(
+        container.querySelector('[data-testid="files-edit-conflict-banner"]'),
+      ),
+      false,
+    );
+    assert.deepEqual(selfEditedPaths, ["README.md"]);
   } finally {
     await act(async () => {
       root.unmount();

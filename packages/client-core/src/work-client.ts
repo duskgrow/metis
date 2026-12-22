@@ -1,7 +1,10 @@
 import {
   METIS_WORK_ROUTES,
+  METIS_WORKSPACE_FILE_ROUTE,
+  WORK_CAPABILITY_PACK_IDS,
   WORK_LENS_KINDS,
   WORK_LIFE_CHECKIN_OUTCOMES,
+  parseCapabilityPackId,
   parseWorkLensKind,
   parseWorkLifeCheckInOutcome,
   type WorkActionRequest,
@@ -15,6 +18,11 @@ import {
   type WorkAskResponse,
   type WorkAskStatusQuery,
   type WorkAskStatusResponse,
+  type WorkBridgeQuery,
+  type WorkBridgeResponse,
+  type WorkCoordinatorQuery,
+  type WorkCoordinatorRequest,
+  type WorkCoordinatorResponse,
   type WorkCreateRequest,
   type WorkCreateResponse,
   type WorkDetailResponse,
@@ -42,9 +50,15 @@ import {
   type WorkListResponse,
   type WorkMountRequest,
   type WorkMountResponse,
+  type WorkPacksMutateRequest,
+  type WorkPacksResponse,
   type WorkRecallQuery,
   type WorkRecallResponse,
   type WorkRunId,
+  type WorkSessionBindRequest,
+  type WorkSessionBindResponse,
+  type WorkspaceFileWriteRequest,
+  type WorkspaceFileWriteResponse,
   type WorkUpdateRequest,
   type WorkUpdateResponse,
 } from '@metis/protocol'
@@ -97,6 +111,13 @@ export interface MetisWorkClient {
   getLens(query: WorkLensQuery | WorkLensKind): Promise<WorkLensResponse>
   recordLifeCheckIn(req: WorkLifeCheckInRequest): Promise<WorkLifeCheckInResponse>
   evolve(req?: WorkEvolveRequest): Promise<WorkEvolveResponse>
+  getBridge(query?: WorkBridgeQuery): Promise<WorkBridgeResponse>
+  bindSession(req: WorkSessionBindRequest): Promise<WorkSessionBindResponse>
+  getCoordinator(query?: WorkCoordinatorQuery): Promise<WorkCoordinatorResponse>
+  setCoordinator(req: WorkCoordinatorRequest): Promise<WorkCoordinatorResponse>
+  listPacks(): Promise<WorkPacksResponse>
+  mutatePack(req: WorkPacksMutateRequest): Promise<WorkPacksResponse>
+  writeWorkspaceFile(req: WorkspaceFileWriteRequest): Promise<WorkspaceFileWriteResponse>
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -137,6 +158,14 @@ function appendQuery(basePath: string, params: URLSearchParams): string {
 function jsonPostInit(body: unknown): RequestInit {
   return {
     method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }
+}
+
+function jsonPutInit(body: unknown): RequestInit {
+  return {
+    method: 'PUT',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
   }
@@ -316,6 +345,45 @@ export function buildWorkLensPath(query: WorkLensQuery | WorkLensKind): string {
   return appendQuery(METIS_WORK_ROUTES.lens, params)
 }
 
+export function buildWorkBridgePath(query?: WorkBridgeQuery): string {
+  const params = new URLSearchParams()
+  const projectKey = nonEmptyString(query?.projectKey ?? query?.project)
+  if (projectKey) params.set('project', projectKey)
+  if (query?.includeTerminal === true) params.set('includeTerminal', '1')
+  return appendQuery(METIS_WORK_ROUTES.bridge, params)
+}
+
+export function buildWorkCoordinatorPath(query?: WorkCoordinatorQuery): string {
+  const params = new URLSearchParams()
+  const scopeKey = nonEmptyString(query?.scopeKey)
+  if (scopeKey) params.set('scopeKey', scopeKey)
+  return appendQuery(METIS_WORK_ROUTES.coordinator, params)
+}
+
+/**
+ * Safely write a workspace text file in-place via `PUT /api/metis/workspace-file`
+ * with optional optimistic concurrency checks (`expectedMtimeMs` / `expectedSha256`).
+ */
+export async function writeWorkspaceFile(
+  transport: RuntimeJsonTransport,
+  req: WorkspaceFileWriteRequest,
+): Promise<WorkspaceFileWriteResponse> {
+  const cwd = requireNonEmptyField(req.cwd, 'cwd', 'writeWorkspaceFile')
+  const path = requireNonEmptyField(req.path, 'path', 'writeWorkspaceFile')
+  if (typeof req.content !== 'string') {
+    throw new Error('metis-work-client: writeWorkspaceFile requires string content')
+  }
+  const payload: WorkspaceFileWriteRequest = {
+    cwd,
+    path,
+    content: req.content,
+    ...(req.expectedMtimeMs !== undefined ? { expectedMtimeMs: req.expectedMtimeMs } : {}),
+    ...(req.expectedSha256 !== undefined ? { expectedSha256: req.expectedSha256 } : {}),
+  }
+  const raw = await transport.fetchJson(METIS_WORKSPACE_FILE_ROUTE, jsonPutInit(payload))
+  return assertWorkOkResponse<WorkspaceFileWriteResponse>(raw, 'writeWorkspaceFile')
+}
+
 // ---------------------------------------------------------------------------
 // Shared Typed Metis Work HTTP Client
 // ---------------------------------------------------------------------------
@@ -468,6 +536,73 @@ export function createMetisWorkClient(transport: RuntimeJsonTransport): MetisWor
         jsonPostInit(req ?? {}),
       )
       return assertWorkOkResponse<WorkEvolveResponse>(raw, 'evolve')
+    },
+
+    async getBridge(query?: WorkBridgeQuery): Promise<WorkBridgeResponse> {
+      const raw = await transport.fetchJson(buildWorkBridgePath(query))
+      return assertWorkOkResponse<WorkBridgeResponse>(raw, 'getBridge')
+    },
+
+    async bindSession(req: WorkSessionBindRequest): Promise<WorkSessionBindResponse> {
+      if (req.action !== 'bind' && req.action !== 'unbind') {
+        throw new Error("metis-work-client: bindSession requires action 'bind' or 'unbind'")
+      }
+      const sessionId = requireNonEmptyField(req.sessionId, 'sessionId', 'bindSession')
+      if (req.action === 'bind') {
+        const workId = requireNonEmptyField(req.workId, 'workId', 'bindSession') as WorkId
+        const raw = await transport.fetchJson(
+          METIS_WORK_ROUTES.bind,
+          jsonPostInit({ ...req, action: 'bind', sessionId, workId }),
+        )
+        return assertWorkOkResponse<WorkSessionBindResponse>(raw, 'bindSession')
+      }
+      const raw = await transport.fetchJson(
+        METIS_WORK_ROUTES.bind,
+        jsonPostInit({ ...req, action: 'unbind', sessionId }),
+      )
+      return assertWorkOkResponse<WorkSessionBindResponse>(raw, 'bindSession')
+    },
+
+    async getCoordinator(query?: WorkCoordinatorQuery): Promise<WorkCoordinatorResponse> {
+      const raw = await transport.fetchJson(buildWorkCoordinatorPath(query))
+      return assertWorkOkResponse<WorkCoordinatorResponse>(raw, 'getCoordinator')
+    },
+
+    async setCoordinator(req: WorkCoordinatorRequest): Promise<WorkCoordinatorResponse> {
+      const scopeKey = requireNonEmptyField(req.scopeKey, 'scopeKey', 'setCoordinator')
+      const sessionId = requireNonEmptyField(req.sessionId, 'sessionId', 'setCoordinator')
+      const raw = await transport.fetchJson(
+        METIS_WORK_ROUTES.coordinator,
+        jsonPostInit({ ...req, scopeKey, sessionId }),
+      )
+      return assertWorkOkResponse<WorkCoordinatorResponse>(raw, 'setCoordinator')
+    },
+
+    async listPacks(): Promise<WorkPacksResponse> {
+      const raw = await transport.fetchJson(METIS_WORK_ROUTES.packs)
+      return assertWorkOkResponse<WorkPacksResponse>(raw, 'listPacks')
+    },
+
+    async mutatePack(req: WorkPacksMutateRequest): Promise<WorkPacksResponse> {
+      if (req.action !== 'install' && req.action !== 'uninstall') {
+        throw new Error("metis-work-client: mutatePack requires action 'install' or 'uninstall'")
+      }
+      const rawPackId = requireNonEmptyField(req.packId, 'packId', 'mutatePack')
+      const packId = parseCapabilityPackId(rawPackId)
+      if (!packId) {
+        throw new Error(
+          `metis-work-client: mutatePack requires packId to be one of ${WORK_CAPABILITY_PACK_IDS.join(' | ')}`,
+        )
+      }
+      const raw = await transport.fetchJson(
+        METIS_WORK_ROUTES.packs,
+        jsonPostInit({ action: req.action, packId }),
+      )
+      return assertWorkOkResponse<WorkPacksResponse>(raw, 'mutatePack')
+    },
+
+    async writeWorkspaceFile(req: WorkspaceFileWriteRequest): Promise<WorkspaceFileWriteResponse> {
+      return writeWorkspaceFile(transport, req)
     },
   }
 }

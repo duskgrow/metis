@@ -55,6 +55,13 @@ import type {
   SlashCommandSource,
 } from "@metis/protocol/runtime";
 import type {
+  BridgePendingActionDto,
+  BridgePendingInteractionDto,
+  BridgePendingKind,
+  BridgePendingPayloadDto,
+  BridgePendingSourceDto,
+  CapabilityPackDto,
+  CapabilityPackId,
   WorkActionArtifactInputDto,
   WorkActionRequest,
   WorkActionResponse,
@@ -76,11 +83,22 @@ import type {
   WorkAskStatusResponse,
   WorkAttentionLevel,
   WorkAutonomyLevel,
+  WorkBridgeClusterDto,
+  WorkBridgeFeedItemDto,
+  WorkBridgeNodeDto,
+  WorkBridgeQuery,
+  WorkBridgeResponse,
+  WorkBridgeSessionSummaryDto,
+  WorkBridgeSubagentSummaryDto,
+  WorkBridgeTelemetryDto,
   WorkCadence,
   WorkCardActionId,
   WorkCompiledBootContextDto,
   WorkConcurrencyPoolDto,
   WorkConflictResolution,
+  WorkCoordinatorQuery,
+  WorkCoordinatorRequest,
+  WorkCoordinatorResponse,
   WorkCreateRequest,
   WorkCreateResponse,
   WorkDecayingReviewRating,
@@ -136,6 +154,8 @@ import type {
   WorkMountId,
   WorkMountRequest,
   WorkMountResponse,
+  WorkPacksMutateRequest,
+  WorkPacksResponse,
   WorkParentProgressDto,
   WorkReadyFrontierEntryDto,
   WorkRecallQuery,
@@ -145,10 +165,15 @@ import type {
   WorkRiskLevel,
   WorkRunDto,
   WorkRunId,
+  WorkSessionBindRequest,
+  WorkSessionBindResponse,
   WorkStatus,
   WorkUpdateRequest,
   WorkUpdateResponse,
   WorkWorkspaceDriverKind,
+  WorkspaceFileConflictResponse,
+  WorkspaceFileWriteRequest,
+  WorkspaceFileWriteResponse,
 } from "@metis/protocol/work";
 import type {
   ConfigurableProviderInfo,
@@ -275,6 +300,13 @@ export type {
 };
 
 export type {
+  BridgePendingActionDto,
+  BridgePendingInteractionDto,
+  BridgePendingKind,
+  BridgePendingPayloadDto,
+  BridgePendingSourceDto,
+  CapabilityPackDto,
+  CapabilityPackId,
   WorkActionArtifactInputDto,
   WorkActionRequest,
   WorkActionResponse,
@@ -296,11 +328,22 @@ export type {
   WorkAskStatusResponse,
   WorkAttentionLevel,
   WorkAutonomyLevel,
+  WorkBridgeClusterDto,
+  WorkBridgeFeedItemDto,
+  WorkBridgeNodeDto,
+  WorkBridgeQuery,
+  WorkBridgeResponse,
+  WorkBridgeSessionSummaryDto,
+  WorkBridgeSubagentSummaryDto,
+  WorkBridgeTelemetryDto,
   WorkCadence,
   WorkCardActionId,
   WorkCompiledBootContextDto,
   WorkConcurrencyPoolDto,
   WorkConflictResolution,
+  WorkCoordinatorQuery,
+  WorkCoordinatorRequest,
+  WorkCoordinatorResponse,
   WorkCreateRequest,
   WorkCreateResponse,
   WorkDecayingReviewRating,
@@ -356,6 +399,8 @@ export type {
   WorkMountId,
   WorkMountRequest,
   WorkMountResponse,
+  WorkPacksMutateRequest,
+  WorkPacksResponse,
   WorkParentProgressDto,
   WorkReadyFrontierEntryDto,
   WorkRecallQuery,
@@ -365,10 +410,15 @@ export type {
   WorkRiskLevel,
   WorkRunDto,
   WorkRunId,
+  WorkSessionBindRequest,
+  WorkSessionBindResponse,
   WorkStatus,
   WorkUpdateRequest,
   WorkUpdateResponse,
   WorkWorkspaceDriverKind,
+  WorkspaceFileConflictResponse,
+  WorkspaceFileWriteRequest,
+  WorkspaceFileWriteResponse,
 };
 
 export interface WorkHostSnapshotState {
@@ -383,6 +433,7 @@ export interface WorkHostSnapshotState {
   readonly works?: readonly WorkRecordDto[];
   readonly cardsByWorkId?: Readonly<Record<string, WorkGlassBoxCardDto>>;
   readonly graph?: WorkGraphResponse;
+  readonly bridge?: WorkBridgeResponse | null;
   readonly error?: string | null;
   readonly updatedAtMs?: number;
 }
@@ -1126,6 +1177,21 @@ export interface RendererBridge {
       endLine?: number;
     },
   ): Promise<string | null>;
+  writeWorkspaceFile?(
+    nodeId: string,
+    req: WorkspaceFileWriteRequest,
+    opts?: {
+      hostId?: string;
+      sessionId?: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    result?: WorkspaceFileWriteResponse;
+    code?: string;
+    error?: string;
+    currentMtimeMs?: number;
+    currentSha256?: string;
+  }>;
   readHostFile?(
     nodeId: string,
     path: string,
@@ -1325,6 +1391,62 @@ export interface RendererBridge {
   ): Promise<{
     ok: boolean;
     result?: WorkEvolveResponse;
+    error?: string;
+    code?: string;
+  }>;
+  loadWorkBridge?(
+    nodeId: string,
+    opts?: WorkBridgeQuery,
+  ): Promise<{
+    ok: boolean;
+    supported?: boolean;
+    bridge?: WorkBridgeResponse;
+    error?: string;
+    code?: string;
+  }>;
+  bindSessionToWork?(
+    nodeId: string,
+    req: WorkSessionBindRequest,
+  ): Promise<{
+    ok: boolean;
+    result?: WorkSessionBindResponse;
+    error?: string;
+    code?: string;
+  }>;
+  getWorkCoordinator?(
+    nodeId: string,
+    query?: WorkCoordinatorQuery,
+  ): Promise<{
+    ok: boolean;
+    supported?: boolean;
+    data?: WorkCoordinatorResponse;
+    error?: string;
+    code?: string;
+  }>;
+  setWorkCoordinator?(
+    nodeId: string,
+    req: WorkCoordinatorRequest,
+  ): Promise<{
+    ok: boolean;
+    data?: WorkCoordinatorResponse;
+    error?: string;
+    code?: string;
+  }>;
+  listWorkPacks?(
+    nodeId: string,
+  ): Promise<{
+    ok: boolean;
+    supported?: boolean;
+    data?: WorkPacksResponse;
+    error?: string;
+    code?: string;
+  }>;
+  mutateWorkPack?(
+    nodeId: string,
+    req: WorkPacksMutateRequest,
+  ): Promise<{
+    ok: boolean;
+    data?: WorkPacksResponse;
     error?: string;
     code?: string;
   }>;

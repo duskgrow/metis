@@ -18,6 +18,8 @@ import {
   FolderPlus,
   GitBranch,
   GitFork,
+  Layers,
+  Link2,
   MoreHorizontal,
   RotateCcw,
   Server,
@@ -46,6 +48,9 @@ import type {
   HostNode,
   ReadingDensity,
   SessionItem,
+  WorkId,
+  WorkRecordDto,
+  WorkStatus,
   WorkspaceGitStatus,
   WorkspaceGitWorktreeEntry,
 } from "../bridge/types";
@@ -104,9 +109,26 @@ interface ThreadHeaderProps {
     cwd?: string;
   }) => Promise<{ ok: boolean; error?: string; code?: string }>;
   onAcknowledgeBranchDrift?: () => void;
+  linkedWork?: WorkRecordDto | null;
+  onOpenWorkHome?: (workId: WorkId) => void;
+  onOpenBridge?: () => void;
+  availableWorks?: readonly WorkRecordDto[];
+  onBindToWork?: (workId: WorkId) => void | Promise<void>;
+  onUnbindFromWork?: () => void | Promise<void>;
 }
 
-type HeaderPopover = "worktree" | "branch" | "plain-ws" | "menu" | null;
+type HeaderPopover = "worktree" | "branch" | "plain-ws" | "work-bind" | "menu" | null;
+
+const WORK_STATUS_PLAIN_LABEL: Readonly<Record<WorkStatus, string>> = {
+  shaping: "构想中",
+  ready: "就绪",
+  active: "进行中",
+  blocked: "已阻塞",
+  review: "待审阅",
+  done: "已完成",
+  superseded: "已替代",
+  composted: "已结束",
+};
 
 export function ThreadHeader({
   session,
@@ -137,11 +159,18 @@ export function ThreadHeader({
   onRefreshGit,
   onCheckoutBranch,
   onAcknowledgeBranchDrift,
+  linkedWork = null,
+  onOpenWorkHome,
+  onOpenBridge,
+  availableWorks,
+  onBindToWork,
+  onUnbindFromWork,
 }: ThreadHeaderProps) {
   const { bridge, snapshot } = useMetisBridge();
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [openPicker, setOpenPicker] = useState<HeaderPopover>(null);
+  const [workBindBusy, setWorkBindBusy] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [wsPulsing, setWsPulsing] = useState(false);
   const [loadingWorktrees, setLoadingWorktrees] = useState(false);
@@ -158,6 +187,7 @@ export function ThreadHeader({
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   const plainWsRef = useRef<HTMLDivElement | null>(null);
+  const workBindRef = useRef<HTMLDivElement | null>(null);
   const wtTriggerRef = useRef<HTMLButtonElement | null>(null);
   const branchTriggerRef = useRef<HTMLButtonElement | null>(null);
   const wtReqSeqRef = useRef(0);
@@ -218,7 +248,13 @@ export function ThreadHeader({
   }, [workspaceHighlightNonce]);
 
   useEffect(() => {
-    if (openPicker !== "menu" && openPicker !== "plain-ws") return;
+    if (
+      openPicker !== "menu" &&
+      openPicker !== "plain-ws" &&
+      openPicker !== "work-bind"
+    ) {
+      return;
+    }
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (
@@ -231,6 +267,12 @@ export function ThreadHeader({
         openPicker === "plain-ws" &&
         plainWsRef.current &&
         !plainWsRef.current.contains(target)
+      ) {
+        setOpenPicker(null);
+      } else if (
+        openPicker === "work-bind" &&
+        workBindRef.current &&
+        !workBindRef.current.contains(target)
       ) {
         setOpenPicker(null);
       }
@@ -254,6 +296,47 @@ export function ThreadHeader({
   const isDraft = Boolean(session.isDraft);
   const isArchived = Boolean(!isDraft && session.archived);
   const isSubagent = session.origin === "subagent";
+  const bindableWorks = useMemo(() => {
+    const rank: Readonly<Record<WorkStatus, number>> = {
+      active: 0,
+      review: 1,
+      ready: 2,
+      blocked: 3,
+      shaping: 4,
+      done: 5,
+      superseded: 6,
+      composted: 7,
+    };
+    return (availableWorks ?? [])
+      .filter((w) => w.status !== "superseded" && w.status !== "composted")
+      .sort(
+        (a, b) =>
+          (rank[a.status] ?? 9) - (rank[b.status] ?? 9) ||
+          b.priorityScore - a.priorityScore,
+      );
+  }, [availableWorks]);
+  const handleSelectBindWork = useCallback(
+    async (workId: WorkId) => {
+      if (!onBindToWork || workBindBusy) return;
+      setWorkBindBusy(true);
+      try {
+        await onBindToWork(workId);
+        setOpenPicker(null);
+      } finally {
+        setWorkBindBusy(false);
+      }
+    },
+    [onBindToWork, workBindBusy],
+  );
+  const handleUnbindWork = useCallback(async () => {
+    if (!onUnbindFromWork || workBindBusy) return;
+    setWorkBindBusy(true);
+    try {
+      await onUnbindFromWork();
+    } finally {
+      setWorkBindBusy(false);
+    }
+  }, [onUnbindFromWork, workBindBusy]);
   const isSubagentContinuable =
     isSubagent && session.subagentMode === "continuable";
   const parentSession = useMemo(
@@ -1162,6 +1245,109 @@ export function ThreadHeader({
               </span>
             </span>
           ))}
+
+        {!isDraft && !isSubagent && linkedWork ? (
+          <div
+            className="thread-work-crumb"
+            data-testid="thread-work-breadcrumb"
+          >
+            <button
+              type="button"
+              className="thread-work-crumb-root"
+              onClick={() => {
+                if (onOpenBridge) onOpenBridge();
+                else onOpenWorkHome?.(linkedWork.id);
+              }}
+              title="返回控制室"
+              data-testid="thread-work-bridge-btn"
+            >
+              <Layers size={11} aria-hidden="true" />
+              <span>控制室</span>
+            </button>
+            <ChevronRight
+              size={11}
+              className="thread-work-crumb-sep"
+              aria-hidden="true"
+            />
+            <button
+              type="button"
+              className="thread-work-crumb-title"
+              onClick={() => {
+                if (onOpenWorkHome) onOpenWorkHome(linkedWork.id);
+                else onOpenBridge?.();
+              }}
+              title={`打开事项：${linkedWork.title}`}
+              data-testid="thread-work-home-btn"
+            >
+              <span>{linkedWork.title}</span>
+            </button>
+            {onUnbindFromWork && (
+              <button
+                type="button"
+                className="thread-work-crumb-unbind"
+                disabled={workBindBusy}
+                onClick={() => void handleUnbindWork()}
+                aria-label="取消关联"
+                title="取消关联到事项"
+                data-testid="thread-work-unbind-btn"
+              >
+                <X size={10} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        ) : !isDraft &&
+          !isSubagent &&
+          !isArchived &&
+          bindableWorks.length > 0 &&
+          onBindToWork ? (
+          <div className="pop-anchor thread-work-bind-anchor" ref={workBindRef}>
+            <button
+              type="button"
+              className={`thread-work-bind-btn${openPicker === "work-bind" ? " open" : ""}`}
+              onClick={() =>
+                setOpenPicker((v) => (v === "work-bind" ? null : "work-bind"))
+              }
+              aria-expanded={openPicker === "work-bind"}
+              aria-haspopup="dialog"
+              aria-label="关联到事项"
+              title="将当前对话关联到已有事项"
+              data-testid="thread-work-bind-trigger"
+            >
+              <Link2 size={11} aria-hidden="true" />
+              <span>关联到事项</span>
+              <ChevronDown size={10} className="thread-ws-chevron" aria-hidden="true" />
+            </button>
+            {openPicker === "work-bind" && (
+              <div
+                className="popover-menu drop-down thread-work-popover"
+                role="dialog"
+                aria-label="关联到事项"
+                data-testid="thread-work-bind-popover"
+              >
+                <div className="popover-label">选择要关联的事项</div>
+                <div className="thread-work-bind-list">
+                  {bindableWorks.map((w) => (
+                    <button
+                      key={w.id}
+                      type="button"
+                      className="popover-item thread-work-bind-option"
+                      disabled={workBindBusy}
+                      onClick={() => void handleSelectBindWork(w.id)}
+                      data-testid={`thread-work-bind-option-${w.id}`}
+                    >
+                      <span className="thread-work-bind-option-title">
+                        {w.title}
+                      </span>
+                      <span className="thread-work-bind-option-status">
+                        {WORK_STATUS_PLAIN_LABEL[w.status] ?? w.status}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : null}
 
         <span className="thread-header-divider" aria-hidden="true" />
 

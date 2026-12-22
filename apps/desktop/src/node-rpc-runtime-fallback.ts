@@ -61,11 +61,14 @@ import {
 } from "@metis/protocol";
 import type {
   IpcResult,
+  WorkBridgeIpcResponse,
+  WorkCoordinatorIpcResponse,
   WorkDigestIpcResponse,
   WorkEventsIpcResponse,
   WorkGraphIpcResponse,
   WorkLensIpcResponse,
   WorkListIpcResponse,
+  WorkPacksIpcResponse,
   WorkRecallIpcResponse,
 } from "./ipc-contract.js";
 import {
@@ -2863,6 +2866,49 @@ export function buildUnsupportedWorkLens(kind: WorkLensKind): WorkLensIpcRespons
         totalFrictionEvents: 0,
       },
     },
+  };
+}
+
+export function buildUnsupportedWorkBridge(): WorkBridgeIpcResponse {
+  return {
+    supported: false,
+    reason: "NODE_WORK_UNSUPPORTED",
+    schemaVersion: 0,
+    telemetry: {
+      runningSessions: 0,
+      runningSubagents: 0,
+      pendingBlockingCount: 0,
+      pendingAsyncCount: 0,
+      autoCompletedRecentCount: 0,
+      activeWorkspacesCount: 0,
+      generatedAt: new Date().toISOString(),
+    },
+    pendingInteractions: [],
+    connectedClusters: [],
+    standaloneWorks: [],
+    recentAutonomousFeed: [],
+    sessionBindings: {},
+    coordinatorSessions: {},
+    installedPacks: [],
+  };
+}
+
+export function buildUnsupportedWorkCoordinator(
+  scopeKey?: string,
+): WorkCoordinatorIpcResponse {
+  return {
+    supported: false,
+    reason: "NODE_WORK_UNSUPPORTED",
+    ...(scopeKey ? { scopeKey, sessionId: null } : {}),
+    coordinatorSessions: {},
+  };
+}
+
+export function buildUnsupportedWorkPacks(): WorkPacksIpcResponse {
+  return {
+    supported: false,
+    reason: "NODE_WORK_UNSUPPORTED",
+    installedPacks: [],
   };
 }
 

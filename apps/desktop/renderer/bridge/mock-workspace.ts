@@ -3,6 +3,8 @@ import type {
   HostFileReadData,
   HostFilesListing,
   WorkspaceFileNode,
+  WorkspaceFileWriteRequest,
+  WorkspaceFileWriteResponse,
 } from './types'
 
 const METIS_DIFFS: DiffFileEntry[] = [
@@ -226,6 +228,137 @@ function findFileContent(nodes: WorkspaceFileNode[], targetPath: string): string
 
 export function readMockWorkspaceFile(_nodeId: string, targetPath: string): string | null {
   return findFileContent(METIS_FILES, targetPath) ?? findFileContent(SECONDARY_FILES, targetPath)
+}
+
+function fallbackHashHex(text: string): string {
+  let h1 = 0x811c9dc5
+  let h2 = 0x9e3779b9
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i)
+    h1 ^= ch
+    h1 = Math.imul(h1, 0x01000193)
+    h2 ^= ch + i
+    h2 = Math.imul(h2, 0x85ebca6b)
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`
+}
+
+export async function computeTextSha256Hex(text: string): Promise<string> {
+  const subtle = globalThis.crypto?.subtle
+  if (subtle && typeof TextEncoder !== 'undefined') {
+    try {
+      const bytes = new TextEncoder().encode(text)
+      const digest = await subtle.digest('SHA-256', bytes)
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('')
+    } catch {
+      // Fallback when subtle crypto is unavailable in restricted contexts
+    }
+  }
+  return fallbackHashHex(text)
+}
+
+export interface MockWorkspaceFileEntry {
+  content: string
+  mtimeMs: number
+  sha256: string
+}
+
+export interface MockWorkspaceFileStore {
+  readFile(nodeId: string, targetPath: string): string | null
+  writeFile(
+    nodeId: string,
+    req: WorkspaceFileWriteRequest,
+  ): Promise<{
+    ok: boolean
+    result?: WorkspaceFileWriteResponse
+    code?: string
+    error?: string
+    currentMtimeMs?: number
+    currentSha256?: string
+  }>
+}
+
+export function createMockWorkspaceFileStore(
+  now: () => number = () => Date.now(),
+): MockWorkspaceFileStore {
+  const overrides = new Map<string, MockWorkspaceFileEntry>()
+  const keyFor = (nodeId: string, targetPath: string): string =>
+    `${nodeId || 'local'}::${targetPath.replace(/\\/g, '/').replace(/^\/+/, '')}`
+
+  return {
+    readFile(nodeId, targetPath) {
+      const hit = overrides.get(keyFor(nodeId, targetPath))
+      if (hit) return hit.content
+      return readMockWorkspaceFile(nodeId, targetPath)
+    },
+    async writeFile(nodeId, req) {
+      const normPath = req.path.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+      if (!normPath || normPath.split('/').includes('..') || normPath.split('/').includes('.git')) {
+        return {
+          ok: false,
+          code: 'INVALID_PATH',
+          error: '不允许写入该路径',
+        }
+      }
+      const key = keyFor(nodeId, normPath)
+      const existing = overrides.get(key)
+      const baseContent = existing?.content ?? readMockWorkspaceFile(nodeId, normPath)
+      const currentMtimeMs = existing?.mtimeMs ?? 1734600000000
+      const currentSha256 =
+        existing?.sha256 ?? (baseContent !== null ? await computeTextSha256Hex(baseContent) : '')
+
+      if (
+        req.expectedSha256 !== undefined &&
+        currentSha256 &&
+        req.expectedSha256.trim().toLowerCase() !== currentSha256.toLowerCase()
+      ) {
+        return {
+          ok: false,
+          code: 'FILE_CONFLICT',
+          error: '文件已被外部修改，请刷新后再保存或强制覆盖',
+          currentMtimeMs,
+          currentSha256,
+        }
+      }
+      if (
+        req.expectedMtimeMs !== undefined &&
+        Number.isFinite(req.expectedMtimeMs) &&
+        Math.abs(req.expectedMtimeMs - currentMtimeMs) > 1
+      ) {
+        return {
+          ok: false,
+          code: 'FILE_CONFLICT',
+          error: '文件已被外部修改，请刷新后再保存或强制覆盖',
+          currentMtimeMs,
+          currentSha256,
+        }
+      }
+
+      const nextSha256 = await computeTextSha256Hex(req.content)
+      const nextMtimeMs = Math.max(now(), currentMtimeMs + 1)
+      overrides.set(key, {
+        content: req.content,
+        mtimeMs: nextMtimeMs,
+        sha256: nextSha256,
+      })
+      const sizeBytes =
+        typeof TextEncoder !== 'undefined'
+          ? new TextEncoder().encode(req.content).byteLength
+          : req.content.length
+      return {
+        ok: true,
+        result: {
+          ok: true,
+          path: normPath,
+          sizeBytes,
+          mtimeMs: nextMtimeMs,
+          sha256: nextSha256,
+        },
+      }
+    },
+  }
 }
 
 const MOCK_HOST_HOME = '/home/dev'

@@ -32,11 +32,12 @@ import { computeGitStatusFingerprint, DiffView } from "./DiffView";
 import {
   buildFocusedFileTarget,
   FilesView,
+  type FileSelfEditedEvent,
   type FocusedFileTarget,
 } from "./FilesView";
 
 export { buildFocusedFileTarget };
-export type { FocusedArtifactTarget, FocusedFileTarget };
+export type { FileSelfEditedEvent, FocusedArtifactTarget, FocusedFileTarget };
 export type InspectorTab = "diff" | "files" | "artifacts";
 
 const BASE_INSPECTOR_TABS: readonly InspectorTab[] = ["diff", "files"];
@@ -224,6 +225,7 @@ interface InspectorPaneProps {
   onToggleFullWidth: () => void;
   onAddAttachment?: (item: ComposerAttachment) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
+  onFileSelfEdited?: (event: FileSelfEditedEvent) => void;
   onClose: () => void;
 }
 
@@ -305,9 +307,11 @@ export function InspectorPane({
   onToggleFullWidth,
   onAddAttachment,
   onOpenFile,
+  onFileSelfEdited,
   onClose,
 }: InspectorPaneProps) {
   const { snapshot } = useMetisBridge();
+  const [selfEditRevision, setSelfEditRevision] = useState(0);
   const {
     effectiveNodeId,
     effectiveWorkspaceId,
@@ -324,13 +328,17 @@ export function InspectorPane({
     snapshot,
   });
 
-  const effectiveDiffRevision =
+  const baseDiffRevision =
     diffRevision ??
     (effectiveNodeId && effectiveCwd
       ? snapshot?.diffRevisionByCwd?.[
           diffRevisionKey(effectiveNodeId, effectiveCwd)
         ]
       : undefined);
+  const effectiveDiffRevision =
+    baseDiffRevision !== undefined || selfEditRevision > 0
+      ? (baseDiffRevision ?? 0) + selfEditRevision
+      : undefined;
   const effectiveGitStatusFingerprint =
     gitStatusFingerprint ??
     (effectiveNodeId && effectiveCwd
@@ -777,6 +785,10 @@ export function InspectorPane({
                 turnSignal={effectiveTurnSignal}
                 focusedFileTarget={focusedFileTarget}
                 onAddAttachment={onAddAttachment}
+                onFileSelfEdited={(event) => {
+                  setSelfEditRevision((n) => n + 1);
+                  onFileSelfEdited?.(event);
+                }}
               />
             </div>
           )}

@@ -1,4 +1,6 @@
 import type {
+  BridgePendingInteractionDto,
+  CapabilityPackDto,
   HostAuthTerminalResponse,
   HostCreateSessionResponse,
   HostEngineAuthStatusResponse,
@@ -32,7 +34,16 @@ import type {
   WorkAskResponse,
   WorkAskStatusQuery,
   WorkAskStatusResponse,
+  WorkBridgeClusterDto,
+  WorkBridgeFeedItemDto,
+  WorkBridgeNodeDto,
+  WorkBridgeQuery,
+  WorkBridgeResponse,
+  WorkBridgeTelemetryDto,
   WorkConcurrencyPoolDto,
+  WorkCoordinatorQuery,
+  WorkCoordinatorRequest,
+  WorkCoordinatorResponse,
   WorkCreateRequest,
   WorkCreateResponse,
   WorkDetailResponse,
@@ -65,15 +76,20 @@ import type {
   WorkMemoryHitDto,
   WorkMountRequest,
   WorkMountResponse,
+  WorkPacksMutateRequest,
+  WorkPacksResponse,
   WorkReadyFrontierEntryDto,
   WorkRecallQuery,
   WorkRecallResponse,
   WorkRecordDto,
   WorkReviewBackpressureDto,
   WorkRunDto,
+  WorkSessionBindRequest,
+  WorkSessionBindResponse,
   WorkStatus,
   WorkUpdateRequest,
   WorkUpdateResponse,
+  WorkspaceFileWriteResponse,
 } from "@metis/protocol";
 import type {
   DesktopAtmosphere,
@@ -210,6 +226,7 @@ export const METIS_IPC_CHANNELS = {
   workspaceDiff: "metis:workspace:diff",
   workspaceFiles: "metis:workspace:files",
   workspaceReadFile: "metis:workspace:readFile",
+  workspaceWriteFile: "metis:workspace:writeFile",
   workspaceHostFiles: "metis:workspace:hostFiles",
   workspaceReadHostFile: "metis:workspace:readHostFile",
   workspaceGit: "metis:workspace:git",
@@ -264,6 +281,10 @@ export const METIS_IPC_CHANNELS = {
   workLens: "metis:work:lens",
   workCheckin: "metis:work:checkin",
   workEvolve: "metis:work:evolve",
+  workBridge: "metis:work:bridge",
+  workBind: "metis:work:bind",
+  workCoordinator: "metis:work:coordinator",
+  workPacks: "metis:work:packs",
 
   streamBatch: "metis:stream:batch",
 } as const;
@@ -856,6 +877,14 @@ export interface WorkspaceReadFileRequest extends NodeScopedRequest {
   readonly startLine?: number;
   readonly endLine?: number;
 }
+export interface WorkspaceWriteFileRequest extends NodeScopedRequest {
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly path: string;
+  readonly content: string;
+  readonly expectedMtimeMs?: number;
+  readonly expectedSha256?: string;
+}
 export interface WorkspaceHostFilesRequest extends NodeScopedRequest {
   readonly dir?: string;
 }
@@ -1037,6 +1066,34 @@ export type WorkLensIpcResponse =
       readonly view: WorkEvolutionLensView;
     });
 
+export type WorkBridgeIpcResponse =
+  | (WorkBridgeResponse & { readonly supported?: true })
+  | (WorkUnsupportedPayload & {
+      readonly schemaVersion: number;
+      readonly telemetry: WorkBridgeTelemetryDto;
+      readonly pendingInteractions: readonly BridgePendingInteractionDto[];
+      readonly connectedClusters: readonly WorkBridgeClusterDto[];
+      readonly standaloneWorks: readonly WorkBridgeNodeDto[];
+      readonly recentAutonomousFeed: readonly WorkBridgeFeedItemDto[];
+      readonly sessionBindings: Readonly<Record<string, WorkId>>;
+      readonly coordinatorSessions: Readonly<Record<string, string>>;
+      readonly installedPacks: readonly CapabilityPackDto[];
+    });
+
+export type WorkCoordinatorIpcResponse =
+  | (WorkCoordinatorResponse & { readonly supported?: true })
+  | (WorkUnsupportedPayload & {
+      readonly scopeKey?: string;
+      readonly sessionId?: string | null;
+      readonly coordinatorSessions: Readonly<Record<string, string>>;
+    });
+
+export type WorkPacksIpcResponse =
+  | (WorkPacksResponse & { readonly supported?: true })
+  | (WorkUnsupportedPayload & {
+      readonly installedPacks: readonly CapabilityPackDto[];
+    });
+
 export interface WorkDigestIpcRequest extends NodeScopedRequest, WorkDigestQuery {}
 export interface WorkListIpcRequest extends NodeScopedRequest, WorkListQuery {}
 export interface WorkGetIpcRequest extends NodeScopedRequest, WorkItemQuery {}
@@ -1060,6 +1117,18 @@ export interface WorkCheckinIpcRequest
 export interface WorkEvolveIpcRequest
   extends NodeScopedRequest,
     WorkEvolveRequest {}
+export interface WorkBridgeIpcRequest
+  extends NodeScopedRequest,
+    WorkBridgeQuery {}
+export interface WorkBindIpcRequest
+  extends NodeScopedRequest,
+    WorkSessionBindRequest {}
+export type WorkCoordinatorIpcRequest =
+  | (NodeScopedRequest & { readonly op?: "get" } & WorkCoordinatorQuery)
+  | (NodeScopedRequest & { readonly op?: "set" } & WorkCoordinatorRequest);
+export type WorkPacksIpcRequest =
+  | (NodeScopedRequest & { readonly action?: "list" })
+  | (NodeScopedRequest & WorkPacksMutateRequest);
 
 export interface MetisDesktopBridge {
   readonly platform: string;
@@ -1237,6 +1306,9 @@ export interface MetisDesktopBridge {
     diff(req: WorkspaceDiffRequest): RpcRes;
     files(req: WorkspaceFilesRequest): RpcRes;
     readFile(req: WorkspaceReadFileRequest): RpcRes;
+    writeFile(
+      req: WorkspaceWriteFileRequest,
+    ): Promise<IpcResult<WorkspaceFileWriteResponse>>;
     hostFiles(
       req: WorkspaceHostFilesRequest,
     ): Promise<IpcResult<HostFilesListResult>>;
@@ -1323,6 +1395,14 @@ export interface MetisDesktopBridge {
       req: WorkCheckinIpcRequest,
     ): Promise<IpcResult<WorkLifeCheckInResponse>>;
     evolve(req: WorkEvolveIpcRequest): Promise<IpcResult<WorkEvolveResponse>>;
+    bridge(
+      req: WorkBridgeIpcRequest,
+    ): Promise<IpcResult<WorkBridgeIpcResponse>>;
+    bind(req: WorkBindIpcRequest): Promise<IpcResult<WorkSessionBindResponse>>;
+    coordinator(
+      req: WorkCoordinatorIpcRequest,
+    ): Promise<IpcResult<WorkCoordinatorIpcResponse>>;
+    packs(req: WorkPacksIpcRequest): Promise<IpcResult<WorkPacksIpcResponse>>;
   };
   readonly stream: {
     onBatch(listener: (batch: StreamEventBatch) => void): () => void;

@@ -1,3 +1,4 @@
+import { bumpDiffRevision } from "./dsh-normalizers";
 import {
   applyWorkspaceGitStatus,
   isSessionBusyStatus,
@@ -10,11 +11,11 @@ import {
 import { createMockProviderActions } from "./mock-provider-actions";
 import { buildNodeSettingsSchemas } from "./mock-settings";
 import {
+  createMockWorkspaceFileStore,
   getMockWorkspaceDiff,
   getMockWorkspaceFiles,
   listMockHostFiles,
   readMockHostFile,
-  readMockWorkspaceFile,
 } from "./mock-workspace";
 import {
   isLikelyManagedWorktreePath,
@@ -199,6 +200,7 @@ export type MockExtraActions = Pick<
   | "getWorkspaceDiff"
   | "getWorkspaceFiles"
   | "readWorkspaceFile"
+  | "writeWorkspaceFile"
   | "readHostFile"
   | "listHostFiles"
   | "reconnectHost"
@@ -219,6 +221,7 @@ export function createMockExtraActions(
   > = buildBaseWorktreesByRepo(),
 ): MockExtraActions {
   let mockWtSeq = 1;
+  const mockFiles = createMockWorkspaceFileStore();
   const inFlightDiscoverWorktrees = new Map<
     string,
     Promise<WorkspaceGitWorktreesResult | null>
@@ -1596,7 +1599,33 @@ export function createMockExtraActions(
     async readWorkspaceFile(nodeId, path, _sessionId, opts) {
       const effectiveNodeId =
         opts?.hostId || nodeId || state.activeWorkspace?.hostId || "local";
-      return readMockWorkspaceFile(effectiveNodeId, path);
+      return mockFiles.readFile(effectiveNodeId, path);
+    },
+    async writeWorkspaceFile(nodeId, req, opts) {
+      const effectiveNodeId =
+        opts?.hostId || nodeId || state.activeWorkspace?.hostId || "local";
+      const effectiveCwd =
+        req.cwd?.trim() ||
+        state.activeWorkspace?.worktreePath ||
+        state.activeWorkspace?.cwd ||
+        "~/project/metis";
+      const host = state.hosts.find((h) => h.id === effectiveNodeId);
+      if (host?.status === "offline") {
+        return {
+          ok: false,
+          code: "NOT_CONNECTED",
+          error: "当前主机离线，无法保存文件",
+        };
+      }
+      const res = await mockFiles.writeFile(effectiveNodeId, {
+        ...req,
+        cwd: effectiveCwd,
+      });
+      if (res.ok) {
+        bumpDiffRevision(state, effectiveNodeId, effectiveCwd);
+        emit();
+      }
+      return res;
     },
     async readHostFile(nodeId, path) {
       const effectiveNodeId =

@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  METIS_WORKSPACE_FILE_ROUTE,
   METIS_WORK_ROUTES,
   MetisWorkClientError,
   WORK_ACTION_TYPES,
   WORK_CADENCES,
+  WORK_CAPABILITY_PACK_IDS,
   WORK_EDGE_KINDS,
   WORK_LENS_KINDS,
   WORK_LIFE_CHECKIN_OUTCOMES,
   WORK_STATUSES,
   buildWorkArtifactPath,
   buildWorkAskStatusPath,
+  buildWorkBridgePath,
+  buildWorkCoordinatorPath,
   buildWorkDigestPath,
   buildWorkEventsPath,
   buildWorkGraphPath,
@@ -19,12 +23,14 @@ import {
   buildWorkLensPath,
   buildWorkRecallPath,
   createMetisWorkClient,
+  parseCapabilityPackId,
   parseWorkActionType,
   parseWorkCadence,
   parseWorkEdgeKind,
   parseWorkLensKind,
   parseWorkLifeCheckInOutcome,
   parseWorkStatus,
+  writeWorkspaceFile,
   type RuntimeJsonTransport,
 } from '../dist/index.js'
 
@@ -47,13 +53,14 @@ function makeMockTransport(
 }
 
 describe('client-core work protocol re-exports & route invariants', () => {
-  it('exposes all 18 exact static work routes with zero dynamic :param segments', () => {
+  it('exposes all 22 exact static work routes with zero dynamic :param segments', () => {
     const entries = Object.entries(METIS_WORK_ROUTES)
-    assert.equal(entries.length, 18)
+    assert.equal(entries.length, 22)
     for (const [, path] of entries) {
       assert.ok(path.startsWith('/api/metis/work/'), `unexpected route prefix: ${path}`)
       assert.equal(path.includes(':'), false, `route must be static exact path: ${path}`)
     }
+    assert.equal(METIS_WORKSPACE_FILE_ROUTE, '/api/metis/workspace-file')
     assert.equal(parseWorkStatus('READY'), 'ready')
     assert.equal(parseWorkCadence('DECAYING'), 'decaying')
     assert.equal(parseWorkEdgeKind('CONTRADICTS'), 'contradicts')
@@ -62,12 +69,19 @@ describe('client-core work protocol re-exports & route invariants', () => {
     assert.equal(parseWorkLensKind('unknown'), undefined)
     assert.equal(parseWorkLifeCheckInOutcome('SKIPPED'), 'skipped')
     assert.equal(parseWorkLifeCheckInOutcome('missed'), undefined)
+    assert.equal(parseCapabilityPackId('CODE_WORKSPACE'), 'code_workspace')
+    assert.equal(parseCapabilityPackId('unknown_pack'), undefined)
     assert.ok(WORK_STATUSES.includes('composted'))
     assert.ok(WORK_CADENCES.includes('decaying'))
     assert.ok(WORK_EDGE_KINDS.includes('discovered_from'))
     assert.ok(WORK_ACTION_TYPES.includes('review_rating'))
     assert.deepEqual([...WORK_LENS_KINDS], ['learning', 'life', 'evolution'])
     assert.deepEqual([...WORK_LIFE_CHECKIN_OUTCOMES], ['completed', 'skipped'])
+    assert.deepEqual([...WORK_CAPABILITY_PACK_IDS], [
+      'code_workspace',
+      'spaced_review',
+      'recurring_habits',
+    ])
   })
 })
 
@@ -171,6 +185,16 @@ describe('work client query path builders', () => {
       buildWorkLensPath({ kind: 'evolution', windowDays: 14, minOccurrences: 3 }),
       '/api/metis/work/lens?kind=evolution&windowDays=14&minOccurrences=3',
     )
+    assert.equal(buildWorkBridgePath(), '/api/metis/work/bridge')
+    assert.equal(
+      buildWorkBridgePath({ projectKey: 'metis', includeTerminal: true }),
+      '/api/metis/work/bridge?project=metis&includeTerminal=1',
+    )
+    assert.equal(buildWorkCoordinatorPath(), '/api/metis/work/coordinator')
+    assert.equal(
+      buildWorkCoordinatorPath({ scopeKey: 'workspace:metis' }),
+      '/api/metis/work/coordinator?scopeKey=workspace%3Ametis',
+    )
   })
 
   it('rejects empty or invalid required identifiers before touching transport', async () => {
@@ -194,12 +218,28 @@ describe('work client query path builders', () => {
       () => client.recordLifeCheckIn({ workId: 'wrk_1', outcome: 'invalid' as never }),
       /requires outcome to be one of/,
     )
+    await assert.rejects(
+      () => client.bindSession({ action: 'bind', sessionId: 'sess_1' }),
+      /requires a non-empty workId/,
+    )
+    await assert.rejects(
+      () => client.setCoordinator({ scopeKey: 'global', sessionId: '  ' }),
+      /requires a non-empty sessionId/,
+    )
+    await assert.rejects(
+      () => client.mutatePack({ action: 'install', packId: 'bogus' as never }),
+      /requires packId to be one of/,
+    )
+    await assert.rejects(
+      () => writeWorkspaceFile(transport, { cwd: '', path: 'a.txt', content: 'hi' }),
+      /requires a non-empty cwd/,
+    )
     assert.equal(calls.length, 0)
   })
 })
 
 describe('createMetisWorkClient round-trips & error handling', () => {
-  it('dispatches typed requests across all 18 routes with exact paths and JSON payloads', async () => {
+  it('dispatches typed requests across all 22 work routes and workspace file write with exact paths and JSON payloads', async () => {
     const { transport, calls } = makeMockTransport((path) => {
       if (path.startsWith(METIS_WORK_ROUTES.digest)) {
         return { ok: true, generatedAt: '2026-12-21T00:00:00.000Z', schemaVersion: 1 }
@@ -258,8 +298,20 @@ describe('createMetisWorkClient round-trips & error handling', () => {
     assert.equal(evoLens.view.windowDays, 14)
     await client.recordLifeCheckIn({ workId: 'wrk_habit', outcome: 'skipped', note: 'Rest day' })
     await client.evolve({ propose: true, windowDays: 30, minOccurrences: 2 })
+    await client.getBridge({ projectKey: 'core' })
+    await client.bindSession({ action: 'bind', sessionId: 'sess_1', workId: 'wrk_1' })
+    await client.getCoordinator({ scopeKey: 'global' })
+    await client.setCoordinator({ scopeKey: 'global', sessionId: 'sess_coord', rotate: true })
+    await client.listPacks()
+    await client.mutatePack({ action: 'install', packId: 'spaced_review' })
+    await client.writeWorkspaceFile({
+      cwd: '/tmp/ws',
+      path: 'README.md',
+      content: '# Hello\n',
+      expectedSha256: 'abc',
+    })
 
-    assert.equal(calls.length, 19)
+    assert.equal(calls.length, 26)
     assert.equal(calls[0]?.path, '/api/metis/work/digest?project=core&limit=3')
     assert.equal(calls[0]?.init, undefined)
 
@@ -300,6 +352,65 @@ describe('createMetisWorkClient round-trips & error handling', () => {
       windowDays: 30,
       minOccurrences: 2,
     })
+    assert.equal(calls[19]?.path, '/api/metis/work/bridge?project=core')
+    assert.equal(calls[19]?.init, undefined)
+    assert.equal(calls[20]?.path, METIS_WORK_ROUTES.bind)
+    assert.equal(calls[20]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[20]?.init?.body)), {
+      action: 'bind',
+      sessionId: 'sess_1',
+      workId: 'wrk_1',
+    })
+    assert.equal(calls[21]?.path, '/api/metis/work/coordinator?scopeKey=global')
+    assert.equal(calls[21]?.init, undefined)
+    assert.equal(calls[22]?.path, METIS_WORK_ROUTES.coordinator)
+    assert.equal(calls[22]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[22]?.init?.body)), {
+      scopeKey: 'global',
+      sessionId: 'sess_coord',
+      rotate: true,
+    })
+    assert.equal(calls[23]?.path, METIS_WORK_ROUTES.packs)
+    assert.equal(calls[23]?.init, undefined)
+    assert.equal(calls[24]?.path, METIS_WORK_ROUTES.packs)
+    assert.equal(calls[24]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[24]?.init?.body)), {
+      action: 'install',
+      packId: 'spaced_review',
+    })
+    assert.equal(calls[25]?.path, METIS_WORKSPACE_FILE_ROUTE)
+    assert.equal(calls[25]?.init?.method, 'PUT')
+    assert.deepEqual(JSON.parse(String(calls[25]?.init?.body)), {
+      cwd: '/tmp/ws',
+      path: 'README.md',
+      content: '# Hello\n',
+      expectedSha256: 'abc',
+    })
+  })
+
+  it('surfaces FILE_CONFLICT metadata through MetisWorkClientError on writeWorkspaceFile', async () => {
+    const { transport } = makeMockTransport(() => ({
+      ok: false,
+      code: 'FILE_CONFLICT',
+      currentMtimeMs: 1700000001234,
+      currentSha256: 'deadbeef',
+      error: 'file-modified-on-disk',
+    }))
+
+    await assert.rejects(
+      () =>
+        writeWorkspaceFile(transport, {
+          cwd: '/tmp/ws',
+          path: 'README.md',
+          content: 'updated',
+          expectedSha256: 'oldhash',
+        }),
+      (err: unknown) =>
+        err instanceof MetisWorkClientError &&
+        err.code === 'FILE_CONFLICT' &&
+        err.payload.currentMtimeMs === 1700000001234 &&
+        err.payload.currentSha256 === 'deadbeef',
+    )
   })
 
   it('throws MetisWorkClientError preserving code and extra payload on ok: false responses', async () => {

@@ -985,8 +985,9 @@ export class WorkRepo {
 
   listRuns(
     filter: {
-      readonly workId?: WorkId
+      readonly workId?: WorkId | null
       readonly kind?: RunKind
+      readonly executorId?: string
       readonly statuses?: readonly RunStatus[]
       readonly limit?: number
     } = {},
@@ -994,12 +995,20 @@ export class WorkRepo {
     const clauses: string[] = []
     const params: SQLInputValue[] = []
     if (filter.workId !== undefined) {
-      clauses.push('work_id = ?')
-      params.push(filter.workId)
+      if (filter.workId === null) {
+        clauses.push('work_id IS NULL')
+      } else {
+        clauses.push('work_id = ?')
+        params.push(filter.workId)
+      }
     }
     if (filter.kind !== undefined) {
       clauses.push('kind = ?')
       params.push(filter.kind)
+    }
+    if (filter.executorId !== undefined) {
+      clauses.push('executor_id = ?')
+      params.push(filter.executorId)
     }
     if (filter.statuses && filter.statuses.length > 0) {
       clauses.push(`status IN (${filter.statuses.map(() => '?').join(', ')})`)
@@ -1561,13 +1570,21 @@ export class WorkRepo {
   }
 
   listSubscriptions(
-    filter: { readonly workId?: WorkId; readonly activeOnly?: boolean } = {},
+    filter: {
+      readonly workId?: WorkId
+      readonly channelId?: string
+      readonly activeOnly?: boolean
+    } = {},
   ): Subscription[] {
     const clauses: string[] = []
     const params: SQLInputValue[] = []
     if (filter.workId !== undefined) {
       clauses.push('work_id = ?')
       params.push(filter.workId)
+    }
+    if (filter.channelId !== undefined) {
+      clauses.push('channel_id = ?')
+      params.push(filter.channelId)
     }
     if (filter.activeOnly) {
       clauses.push('active = 1')

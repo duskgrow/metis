@@ -1482,6 +1482,141 @@ html[data-kb-nav="true"] .files-node-btn.active:focus-visible {
   gap: 6px;
   flex-shrink: 0;
 }
+.files-edit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--metis-bg-surface);
+  border-bottom: 1px solid var(--metis-border-hairline);
+  font-size: 11.5px;
+  color: var(--metis-text-secondary);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.files-edit-bar.dirty {
+  background: color-mix(in oklch, var(--metis-accent) 7%, var(--metis-bg-surface));
+}
+.files-edit-bar-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+  color: var(--metis-text-primary);
+}
+.files-edit-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--metis-text-muted);
+  flex-shrink: 0;
+}
+.files-edit-dot.dirty {
+  background: var(--metis-accent);
+}
+.files-edit-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.files-edit-save-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--metis-accent-fg);
+  background: var(--metis-accent);
+  white-space: nowrap;
+  transition: opacity 95ms ease;
+}
+.files-edit-save-btn:hover:not(:disabled) {
+  opacity: 0.92;
+}
+.files-edit-save-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.files-edit-conflict-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: color-mix(in oklch, var(--metis-status-danger) 10%, var(--metis-bg-surface));
+  border-bottom: 1px solid
+    color-mix(in oklch, var(--metis-status-danger) 32%, var(--metis-border-hairline));
+  font-size: 11.5px;
+  color: var(--metis-text-primary);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.files-edit-conflict-text {
+  color: var(--metis-status-danger);
+  font-weight: 500;
+}
+.files-edit-conflict-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.files-edit-overwrite-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--metis-status-danger);
+  background: color-mix(in oklch, var(--metis-status-danger) 12%, var(--metis-bg-canvas));
+  border: 1px solid
+    color-mix(in oklch, var(--metis-status-danger) 38%, var(--metis-border-subtle));
+  white-space: nowrap;
+}
+.files-edit-overwrite-btn:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--metis-status-danger) 18%, var(--metis-bg-canvas));
+}
+.files-edit-error-banner {
+  padding: 5px 10px;
+  font-size: 11.5px;
+  color: var(--metis-status-danger);
+  background: color-mix(in oklch, var(--metis-status-danger) 8%, var(--metis-bg-surface));
+  border-bottom: 1px solid var(--metis-border-hairline);
+  flex-shrink: 0;
+}
+.files-editor-wrap {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 220px;
+  padding: 0;
+}
+.files-editor-textarea {
+  flex: 1;
+  width: 100%;
+  min-height: 220px;
+  padding: 10px 14px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: var(--metis-bg-canvas);
+  color: var(--metis-text-primary);
+  font-size: 12px;
+  line-height: 1.6;
+  tab-size: 2;
+  white-space: pre;
+  overflow: auto;
+}
+.files-editor-textarea:focus {
+  box-shadow: inset 0 0 0 1.5px var(--metis-focus-ring);
+}
 .files-viewer-close,
 .files-tree-toggle {
   width: 22px;

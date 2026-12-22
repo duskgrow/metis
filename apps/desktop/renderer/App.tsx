@@ -760,8 +760,9 @@ function DesktopWorkspace({
     (tab: PrimaryTab) => {
       setActiveSection(tab);
       setOpenedArchivedFromView(false);
-      if (tab === "work" && activeNodeId && bridge.loadWorkDigest) {
-        void bridge.loadWorkDigest(activeNodeId);
+      if (tab === "work" && activeNodeId) {
+        if (bridge.loadWorkDigest) void bridge.loadWorkDigest(activeNodeId);
+        if (bridge.loadWorkBridge) void bridge.loadWorkBridge(activeNodeId);
       }
     },
     [activeNodeId, bridge],
@@ -1645,6 +1646,8 @@ function DesktopWorkspace({
                   openSettings("models", provider)
                 }
                 isRegionActive={kb.activeRegion === "stream"}
+                onOpenBridge={() => selectPrimaryTab("work")}
+                onOpenWorkHome={() => selectPrimaryTab("work")}
               />
             )}
             {(inspectorMounted || diffOpen) && (
@@ -1680,6 +1683,16 @@ function DesktopWorkspace({
                 onToggleFullWidth={() => setInspectorFull((v) => !v)}
                 onAddAttachment={addComposerAttachment}
                 onOpenFile={handleOpenReferencedFile}
+                onFileSelfEdited={(event) => {
+                  if (event.nodeId && event.cwd) {
+                    void bridge.refreshWorkspaceGit(event.nodeId, event.cwd, {
+                      mode: "head",
+                      ...(activeSession && !activeSession.isDraft
+                        ? { sessionId: activeSession.id }
+                        : {}),
+                    });
+                  }
+                }}
                 onClose={() => {
                   setDiffOpen(false);
                   setInspectorFull(false);

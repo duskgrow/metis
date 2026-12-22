@@ -2,11 +2,13 @@ import {
   MetisWorkClientError,
   createMetisRuntimeClient,
   createMetisWorkClient,
+  writeWorkspaceFile,
   type RuntimeJsonTransport,
 } from "@metis/client-core";
 import type { MetisNodeHandle, MetisRemoteStream } from "@metis/dsh-adapter";
 import {
   formatMetisInlineContextPart,
+  parseCapabilityPackId,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseMetisElicitationAction,
@@ -46,6 +48,7 @@ import {
   type WorkMountRequest,
   type WorkRealityAnchorDto,
   type WorkRunId,
+  type WorkSessionBindRequest,
   type WorkStatus,
   type WorkUpdateRequest,
 } from "@metis/protocol";
@@ -83,11 +86,14 @@ import {
 } from "./node-rpc-helpers.js";
 import {
   buildLegacyAcpPromptBlocks,
+  buildUnsupportedWorkBridge,
+  buildUnsupportedWorkCoordinator,
   buildUnsupportedWorkDigest,
   buildUnsupportedWorkEvents,
   buildUnsupportedWorkGraph,
   buildUnsupportedWorkLens,
   buildUnsupportedWorkList,
+  buildUnsupportedWorkPacks,
   buildUnsupportedWorkRecall,
   buildUnsupportedWorkWriteError,
   convertLegacyAcpSessionEventsResponse,
@@ -177,6 +183,8 @@ function extractWorkErrorDetails(
     "dispatched",
     "recallHits",
     "bootContext",
+    "currentMtimeMs",
+    "currentSha256",
   ]) {
     if (raw[key] !== undefined) details[key] = raw[key];
   }
@@ -1037,6 +1045,10 @@ async function dispatchWork(
         ...(parseIntOpt(p.expectedRevision) !== undefined
           ? { expectedRevision: parseIntOpt(p.expectedRevision) }
           : {}),
+        ...(typeof p.lockSpec === "boolean" ? { lockSpec: p.lockSpec } : {}),
+        ...(parseOptionalStringList(p.workspaces)
+          ? { workspaces: parseOptionalStringList(p.workspaces) }
+          : {}),
         ...(strTrim(p, "actor") ? { actor: strTrim(p, "actor") } : {}),
         ...(isRecord(p.override)
           ? { override: p.override as unknown as WorkGuardOverrideDto }
@@ -1434,6 +1446,126 @@ async function dispatchWork(
         return toWorkHttpError(error);
       }
     }
+    case "work:bridge": {
+      const project = strTrim(p, "project") ?? strTrim(p, "projectKey");
+      const includeTerminal = p.includeTerminal === true;
+      try {
+        const res = await workClient.getBridge({
+          ...(project ? { project } : {}),
+          ...(includeTerminal ? { includeTerminal: true } : {}),
+        });
+        return ok({ ...res, supported: true as const });
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return ok(buildUnsupportedWorkBridge());
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:bind": {
+      const rawAction = p.action ?? p.op;
+      const action =
+        rawAction === "bind" || rawAction === "unbind" ? rawAction : undefined;
+      const sessionId = strTrim(p, "sessionId");
+      if (!action || !sessionId) return invalid("missing_work_bind_fields");
+      const workId = (strTrim(p, "workId") ?? strTrim(p, "id")) as
+        | WorkId
+        | undefined;
+      if (action === "bind" && !workId) {
+        return invalid("missing_work_id");
+      }
+      const rawMode = strTrim(p, "mode");
+      const mode =
+        rawMode === "direct" ||
+        rawMode === "ask_only" ||
+        rawMode === "review_sync"
+          ? rawMode
+          : undefined;
+      const actor = strTrim(p, "actor");
+      const req: WorkSessionBindRequest = {
+        action,
+        sessionId,
+        ...(workId ? { workId } : {}),
+        ...(mode ? { mode } : {}),
+        ...(actor ? { actor } : {}),
+      };
+      try {
+        return ok(await workClient.bindSession(req));
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return buildUnsupportedWorkWriteError();
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:coordinator": {
+      const scopeKey = strTrim(p, "scopeKey") ?? strTrim(p, "scope");
+      const coordSessionId = strTrim(p, "sessionId");
+      const isSet = p.op === "set" || coordSessionId !== undefined;
+      if (isSet) {
+        if (!scopeKey || !coordSessionId) {
+          return invalid("missing_work_coordinator_fields");
+        }
+        const rotate = typeof p.rotate === "boolean" ? p.rotate : undefined;
+        const actor = strTrim(p, "actor");
+        try {
+          const res = await workClient.setCoordinator({
+            scopeKey,
+            sessionId: coordSessionId,
+            ...(rotate !== undefined ? { rotate } : {}),
+            ...(actor ? { actor } : {}),
+          });
+          return ok({ ...res, supported: true as const });
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return buildUnsupportedWorkWriteError();
+          }
+          return toWorkHttpError(error);
+        }
+      }
+      try {
+        const res = await workClient.getCoordinator(
+          scopeKey ? { scopeKey } : {},
+        );
+        return ok({ ...res, supported: true as const });
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return ok(buildUnsupportedWorkCoordinator(scopeKey));
+        }
+        return toWorkHttpError(error);
+      }
+    }
+    case "work:packs": {
+      const rawAction = strTrim(p, "action");
+      if (rawAction === "install" || rawAction === "uninstall") {
+        const packId = parseCapabilityPackId(p.packId);
+        if (!packId) return invalid("invalid_capability_pack_id");
+        try {
+          const res = await workClient.mutatePack({
+            action: rawAction,
+            packId,
+          });
+          return ok({ ...res, supported: true as const });
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return buildUnsupportedWorkWriteError();
+          }
+          return toWorkHttpError(error);
+        }
+      }
+      if (rawAction && rawAction !== "list") {
+        return invalid("invalid_capability_pack_action");
+      }
+      try {
+        const res = await workClient.listPacks();
+        return ok({ ...res, supported: true as const });
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return ok(buildUnsupportedWorkPacks());
+        }
+        return toWorkHttpError(error);
+      }
+    }
     default:
       return undefined;
   }
@@ -1776,6 +1908,39 @@ async function dispatchConfigAndWorkspace(
         } catch (httpError) {
           return toWorkspaceHttpError(httpError);
         }
+      }
+    }
+    case "workspace:writeFile": {
+      const filePath = strTrim(p, "path");
+      if (!filePath) return invalid("missing_path");
+      if (typeof p.content !== "string") return invalid("missing_content");
+      const explicitCwd = strTrim(p, "cwd");
+      const cwd = await resolveWorkspaceCwd(handle, sessionId, explicitCwd);
+      if (!cwd) return invalid("missing_workspace_cwd");
+      const expectedMtimeMs = finiteNum(p, "expectedMtimeMs");
+      const expectedSha256 = strTrim(p, "expectedSha256");
+      const transport: RuntimeJsonTransport = {
+        fetchJson: (path, init) => handle.fetchJson(path, init),
+      };
+      try {
+        return ok(
+          await writeWorkspaceFile(transport, {
+            cwd,
+            path: filePath,
+            content: p.content,
+            ...(expectedMtimeMs !== undefined ? { expectedMtimeMs } : {}),
+            ...(expectedSha256 ? { expectedSha256 } : {}),
+          }),
+        );
+      } catch (error) {
+        if (isRuntimeRouteNotFound(error)) {
+          return {
+            ok: false,
+            code: "UNSUPPORTED",
+            error: "当前节点版本暂不支持在线编辑工作区文件，请升级节点服务端",
+          };
+        }
+        return toWorkHttpError(error);
       }
     }
     case "workspace:git": {

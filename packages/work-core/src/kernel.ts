@@ -11,6 +11,7 @@ import {
   DEFAULT_FORK_GUARD_POLICY,
   enforceForkGuards,
   type ForkGuardPolicy,
+  isHumanActor,
 } from './guards/fork-bomb.ts'
 import {
   type AnchorReconciliationReport,
@@ -59,6 +60,14 @@ import {
   type RecordLifeCheckInOptions,
   type RecordLifeCheckInResult,
 } from './lenses/life.ts'
+import {
+  type CapabilityPackState,
+  installCapabilityPack,
+  isMemoryPacksDataDir,
+  listCapabilityPacks,
+  resetInMemoryCapabilityPacks,
+  uninstallCapabilityPack,
+} from './packs.ts'
 import { type CasReadResult, WorkStore } from './ledger/store.ts'
 import type {
   CompiledBootContext,
@@ -121,6 +130,7 @@ import {
   type RunKind,
   type RunStatus,
   type Subscription,
+  type SubscriptionMode,
   type Work,
   type WorkEdge,
   type WorkEvent,
@@ -164,6 +174,59 @@ export interface UnmountWorkspaceResult {
   readonly previousMountId: MountId | null
 }
 
+export const METIS_SESSION_CHANNEL_ID = 'metis_session'
+
+export interface SessionWorkBinding {
+  readonly sessionId: string
+  readonly workId: WorkId
+  readonly mode: SubscriptionMode
+  readonly updatedAt: string
+}
+
+export interface CoordinatorSessionRecord {
+  readonly scopeKey: string
+  readonly sessionId: string
+  readonly runId: RunId
+  readonly updatedAt: string
+}
+
+export interface SetCoordinatorSessionResult extends CoordinatorSessionRecord {
+  readonly previousSessionId: string | null
+  readonly rotated: boolean
+}
+
+export function normalizeCoordinatorScopeKey(rawScopeKey: string): string {
+  if (typeof rawScopeKey !== 'string') {
+    throw new WorkKernelError('ERR_INVALID_INPUT', 'Coordinator scopeKey must be a string')
+  }
+  const trimmed = rawScopeKey.trim()
+  if (trimmed === 'global') return 'global'
+  if (trimmed.startsWith('workspace:')) {
+    const suffix = trimmed.slice('workspace:'.length).trim()
+    if (suffix.length > 0 && !/[\x00-\x1f\x7f]/.test(suffix)) {
+      return `workspace:${suffix}`
+    }
+  }
+  throw new WorkKernelError(
+    'ERR_INVALID_INPUT',
+    `Invalid coordinator scopeKey '${rawScopeKey}': expected 'global' or 'workspace:<key>'`,
+    { scopeKey: rawScopeKey },
+  )
+}
+
+export function isCoordinatorScopeKey(value: string): boolean {
+  return (
+    value === 'global' ||
+    (value.startsWith('workspace:') && value.slice('workspace:'.length).trim().length > 0)
+  )
+}
+
+export function isCoordinatorRun(run: Run): boolean {
+  return run.kind === 'router' && run.workId === null && isCoordinatorScopeKey(run.executorId)
+}
+
+let nextMemoryPacksInstanceId = 0
+
 export interface HygienePassReport {
   readonly anchors: AnchorReconciliationReport
   readonly composted: readonly CompostWorkResult[]
@@ -183,6 +246,8 @@ export class WorkKernel {
   private readonly intake: IntakeFunnel
   private readonly anchorVerifier: AnchorVerifier | undefined
   private readonly workspaceDrivers: Map<WorkspaceDriverKind, WorkspacePort>
+  private readonly packsDataDir: string
+  private readonly ownsMemoryPacksKey: boolean
 
   constructor(deps: KernelRuntimeDeps) {
     this.clock = deps.clock ?? createSystemClock()
@@ -224,6 +289,13 @@ export class WorkKernel {
     }
 
     this.memory = deps.memoryPort ?? new LedgerMemoryDriver(this.repo)
+    if (isMemoryPacksDataDir(this.store.dataDir)) {
+      this.packsDataDir = `:memory:kernel_${++nextMemoryPacksInstanceId}`
+      this.ownsMemoryPacksKey = true
+    } else {
+      this.packsDataDir = this.store.dataDir
+      this.ownsMemoryPacksKey = false
+    }
   }
 
   getSchemaVersion(): number {
@@ -293,12 +365,42 @@ export class WorkKernel {
 
   updateWork(
     id: WorkId,
-    patch: UpdateWorkRecordInput & { readonly actor?: string; readonly override?: GuardOverride },
+    patch: UpdateWorkRecordInput & {
+      readonly actor?: string
+      readonly override?: GuardOverride
+      readonly lockSpec?: boolean
+      readonly mergeTraits?: Readonly<Record<string, unknown>>
+    },
+    actorArg?: string,
   ): Work {
-    const actor = patch.actor ?? 'human'
+    const actor = actorArg ?? patch.actor ?? 'human'
     const nowIso = this.clock.nowIso()
     return this.store.transaction(() => {
       const prev = this.repo.requireWork(id)
+      const human = isHumanActor(actor)
+      const specChanged = patch.livingSpec !== undefined && patch.livingSpec !== prev.livingSpec
+
+      if (prev.traits.specLockedByUser === true && !human) {
+        if (specChanged) {
+          throw new WorkKernelError(
+            'ERR_CONFLICT',
+            'Living spec is locked by human edits; agent cannot overwrite it',
+            { workId: id, actor, specLockedByUser: true },
+          )
+        }
+        const attemptedUnlock =
+          patch.lockSpec === false ||
+          (patch.traits !== undefined && patch.traits.specLockedByUser === false) ||
+          (patch.mergeTraits !== undefined && patch.mergeTraits.specLockedByUser === false)
+        if (attemptedUnlock) {
+          throw new WorkKernelError(
+            'ERR_CONFLICT',
+            'Living spec lock can only be modified by human actors',
+            { workId: id, actor, specLockedByUser: true },
+          )
+        }
+      }
+
       const nextStatus = patch.status ?? prev.status
       this.enforceStatusTransitionGuards(prev, nextStatus, actor, patch.override)
 
@@ -316,9 +418,56 @@ export class WorkKernel {
         }
       }
 
+      let nextTraits: Record<string, unknown> | undefined
+      const needsTraitUpdate =
+        patch.traits !== undefined ||
+        patch.mergeTraits !== undefined ||
+        patch.lockSpec !== undefined ||
+        (human && prev.traits.specLockedByUser === true && specChanged)
+
+      if (needsTraitUpdate) {
+        nextTraits = patch.traits !== undefined ? { ...patch.traits } : { ...prev.traits }
+        if (patch.mergeTraits !== undefined) {
+          Object.assign(nextTraits, patch.mergeTraits)
+        }
+
+        if (!human && prev.traits.specLockedByUser === true) {
+          nextTraits.specLockedByUser = true
+          if (typeof prev.traits.specLockedAt === 'string') {
+            nextTraits.specLockedAt = prev.traits.specLockedAt
+          }
+          if (typeof prev.traits.specLockedBy === 'string') {
+            nextTraits.specLockedBy = prev.traits.specLockedBy
+          }
+        } else if (human) {
+          if (patch.lockSpec === true) {
+            nextTraits.specLockedByUser = true
+            nextTraits.specLockedAt = nowIso
+            nextTraits.specLockedBy = actor
+          } else if (patch.lockSpec === false) {
+            nextTraits.specLockedByUser = false
+            delete nextTraits.specLockedAt
+            delete nextTraits.specLockedBy
+          } else if (nextTraits.specLockedByUser === true) {
+            if (
+              prev.traits.specLockedByUser !== true ||
+              specChanged ||
+              typeof nextTraits.specLockedAt !== 'string'
+            ) {
+              nextTraits.specLockedAt = nowIso
+              nextTraits.specLockedBy = actor
+            }
+          } else if (nextTraits.specLockedByUser === false) {
+            delete nextTraits.specLockedAt
+            delete nextTraits.specLockedBy
+          }
+        }
+      }
+
       const updated = this.repo.updateWork(id, {
         ...patch,
         cadenceState: nextCadenceState,
+        ...(nextTraits !== undefined ? { traits: nextTraits } : {}),
       })
       if (patch.status !== undefined && patch.status !== prev.status) {
         this.repo.appendEvent({
@@ -572,8 +721,9 @@ export class WorkKernel {
   }
 
   listRuns(filter?: {
-    readonly workId?: WorkId
+    readonly workId?: WorkId | null
     readonly kind?: RunKind
+    readonly executorId?: string
     readonly statuses?: readonly RunStatus[]
     readonly limit?: number
   }): Run[] {
@@ -668,8 +818,242 @@ export class WorkKernel {
     return this.repo.getSubscriptionByThread(channelId, threadKey)
   }
 
-  listSubscriptions(filter?: { readonly workId?: WorkId; readonly activeOnly?: boolean }): Subscription[] {
+  listSubscriptions(filter?: {
+    readonly workId?: WorkId
+    readonly channelId?: string
+    readonly activeOnly?: boolean
+  }): Subscription[] {
     return this.repo.listSubscriptions(filter)
+  }
+
+  deactivateSubscription(channelId: string, threadKey: string): boolean {
+    return this.repo.deactivateSubscription(channelId, threadKey)
+  }
+
+  // --------------------------------------------------------------------------
+  // Bridge Session Bindings, Coordinator Sessions & Capability Packs
+  // --------------------------------------------------------------------------
+
+  bindSessionToWork(
+    sessionId: string,
+    workId: WorkId,
+    opts: {
+      readonly mode?: SubscriptionMode
+      readonly runId?: RunId | null
+      readonly actor?: string
+    } = {},
+  ): SessionWorkBinding {
+    const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : ''
+    if (cleanSessionId.length === 0) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'sessionId must not be empty')
+    }
+    const actor = opts.actor ?? 'human'
+    return this.store.transaction(() => {
+      this.repo.requireWork(workId)
+      const prev = this.repo.getSubscriptionByThread(METIS_SESSION_CHANNEL_ID, cleanSessionId)
+      const previousWorkId = prev && prev.active ? prev.workId : null
+      const sub = this.repo.upsertSubscription({
+        channelId: METIS_SESSION_CHANNEL_ID,
+        threadKey: cleanSessionId,
+        workId,
+        runId: opts.runId ?? null,
+        mode: opts.mode ?? 'direct',
+        active: true,
+      })
+      this.repo.appendEvent({
+        workId,
+        actor,
+        type: 'session.bound',
+        payload: {
+          sessionId: cleanSessionId,
+          workId,
+          previousWorkId,
+          mode: sub.mode,
+        },
+      })
+      return {
+        sessionId: sub.threadKey,
+        workId: sub.workId,
+        mode: sub.mode,
+        updatedAt: sub.updatedAt,
+      }
+    })
+  }
+
+  unbindSessionFromWork(
+    sessionId: string,
+    opts: { readonly actor?: string } = {},
+  ): boolean {
+    const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : ''
+    if (cleanSessionId.length === 0) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'sessionId must not be empty')
+    }
+    const actor = opts.actor ?? 'human'
+    return this.store.transaction(() => {
+      const prev = this.repo.getSubscriptionByThread(METIS_SESSION_CHANNEL_ID, cleanSessionId)
+      const deactivated = this.repo.deactivateSubscription(
+        METIS_SESSION_CHANNEL_ID,
+        cleanSessionId,
+      )
+      if (deactivated) {
+        this.repo.appendEvent({
+          workId: prev?.workId ?? null,
+          actor,
+          type: 'session.unbound',
+          payload: {
+            sessionId: cleanSessionId,
+            previousWorkId: prev?.workId ?? null,
+          },
+        })
+      }
+      return deactivated
+    })
+  }
+
+  listSessionBindings(): SessionWorkBinding[] {
+    return this.repo
+      .listSubscriptions({ channelId: METIS_SESSION_CHANNEL_ID, activeOnly: true })
+      .map((sub) => ({
+        sessionId: sub.threadKey,
+        workId: sub.workId,
+        mode: sub.mode,
+        updatedAt: sub.updatedAt,
+      }))
+  }
+
+  getWorkSessions(workId: WorkId): string[] {
+    return this.repo
+      .listSubscriptions({
+        workId,
+        channelId: METIS_SESSION_CHANNEL_ID,
+        activeOnly: true,
+      })
+      .map((sub) => sub.threadKey)
+  }
+
+  getCoordinatorSession(scopeKey: string): CoordinatorSessionRecord | null {
+    const normalizedScope = normalizeCoordinatorScopeKey(scopeKey)
+    const runs = this.repo.listRuns({
+      workId: null,
+      kind: 'router',
+      executorId: normalizedScope,
+      statuses: ['parked'],
+      limit: 1,
+    })
+    const active = runs[0]
+    if (!active || active.summary.trim().length === 0) return null
+    return {
+      scopeKey: normalizedScope,
+      sessionId: active.summary,
+      runId: active.id,
+      updatedAt: active.startedAt,
+    }
+  }
+
+  setCoordinatorSession(
+    scopeKey: string,
+    sessionId: string,
+    opts: { readonly rotate?: boolean; readonly actor?: string } = {},
+  ): SetCoordinatorSessionResult {
+    const normalizedScope = normalizeCoordinatorScopeKey(scopeKey)
+    const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : ''
+    if (cleanSessionId.length === 0) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'Coordinator sessionId must not be empty')
+    }
+    const actor = opts.actor ?? 'human'
+    return this.store.transaction(() => {
+      const existingParked = this.repo.listRuns({
+        workId: null,
+        kind: 'router',
+        executorId: normalizedScope,
+        statuses: ['parked'],
+      })
+      const current = existingParked[0]
+      if (
+        current &&
+        current.summary === cleanSessionId &&
+        opts.rotate !== true &&
+        existingParked.length === 1
+      ) {
+        return {
+          scopeKey: normalizedScope,
+          sessionId: current.summary,
+          runId: current.id,
+          updatedAt: current.startedAt,
+          previousSessionId: current.summary,
+          rotated: false,
+        }
+      }
+
+      const previousSessionId = current && current.summary.length > 0 ? current.summary : null
+      for (const prevRun of existingParked) {
+        this.repo.updateRun(prevRun.id, { status: 'rotated' })
+      }
+
+      const created = this.repo.createRun({
+        workId: null,
+        kind: 'router',
+        executorId: normalizedScope,
+        status: 'parked',
+        summary: cleanSessionId,
+      })
+      const rotated = previousSessionId !== null
+      this.repo.appendEvent({
+        workId: null,
+        runId: created.id,
+        actor,
+        type: rotated ? 'coordinator.rotated' : 'coordinator.updated',
+        payload: {
+          scopeKey: normalizedScope,
+          sessionId: cleanSessionId,
+          previousSessionId,
+          rotated,
+        },
+      })
+      return {
+        scopeKey: normalizedScope,
+        sessionId: created.summary,
+        runId: created.id,
+        updatedAt: created.startedAt,
+        previousSessionId,
+        rotated,
+      }
+    })
+  }
+
+  listCoordinatorSessions(): CoordinatorSessionRecord[] {
+    const parkedRouterRuns = this.repo.listRuns({
+      workId: null,
+      kind: 'router',
+      statuses: ['parked'],
+    })
+    const seen = new Set<string>()
+    const out: CoordinatorSessionRecord[] = []
+    for (const run of parkedRouterRuns) {
+      if (!isCoordinatorScopeKey(run.executorId)) continue
+      if (run.summary.trim().length === 0) continue
+      if (seen.has(run.executorId)) continue
+      seen.add(run.executorId)
+      out.push({
+        scopeKey: run.executorId,
+        sessionId: run.summary,
+        runId: run.id,
+        updatedAt: run.startedAt,
+      })
+    }
+    return out
+  }
+
+  listCapabilityPacks(): CapabilityPackState[] {
+    return listCapabilityPacks(this.packsDataDir)
+  }
+
+  installCapabilityPack(packId: string): CapabilityPackState[] {
+    return installCapabilityPack(this.packsDataDir, packId, { clock: this.clock })
+  }
+
+  uninstallCapabilityPack(packId: string): CapabilityPackState[] {
+    return uninstallCapabilityPack(this.packsDataDir, packId, { clock: this.clock })
   }
 
   // --------------------------------------------------------------------------
@@ -882,6 +1266,9 @@ export class WorkKernel {
   }
 
   close(): void {
+    if (this.ownsMemoryPacksKey) {
+      resetInMemoryCapabilityPacks(this.packsDataDir)
+    }
     this.store.close()
   }
 }

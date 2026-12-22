@@ -1,4 +1,5 @@
-import { constants as fsConstants } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { constants as fsConstants, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { open, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -11,6 +12,7 @@ export const HOST_FILE_PATH = "/api/metis/host-file";
 
 const DEFAULT_MAX_LIST_ENTRIES = 2_000;
 const DEFAULT_MAX_FILE_BYTES = 1024 * 1024; // 1 MiB
+export const MAX_WORKSPACE_FILE_WRITE_BYTES = 2 * 1024 * 1024; // 2 MiB
 const BINARY_SNIFF_BYTES = 8_192;
 const STAT_CONCURRENCY = 16;
 
@@ -87,6 +89,20 @@ export interface ReadWorkspaceFileOptions {
   readonly maxBytes?: number;
 }
 
+export interface WriteWorkspaceFileOptions {
+  readonly expectedMtimeMs?: number;
+  readonly expectedSha256?: string;
+  readonly maxBytes?: number;
+}
+
+export interface WorkspaceFileWriteWireResponse {
+  readonly ok: true;
+  readonly path: string;
+  readonly sizeBytes: number;
+  readonly mtimeMs: number;
+  readonly sha256: string;
+}
+
 export interface ListHostFilesOptions {
   readonly maxEntries?: number;
   readonly homeDir?: string;
@@ -103,18 +119,26 @@ export interface ReadHostFileOptions {
 export interface WorkspaceFilesFetchHandlerOptions {
   readonly maxEntries?: number;
   readonly maxBytes?: number;
+  readonly maxWriteBytes?: number;
   readonly homeDir?: string;
 }
 
 export class WorkspaceFilesError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly details?: Readonly<Record<string, unknown>>;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details?: Readonly<Record<string, unknown>>,
+  ) {
     super(message);
     this.name = "WorkspaceFilesError";
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -821,6 +845,310 @@ export async function readWorkspaceFile(
   );
 }
 
+function containsGitSegment(posixPath: string): boolean {
+  if (!posixPath) return false;
+  return posixPath
+    .split("/")
+    .some((segment) => segment.toLowerCase() === ".git");
+}
+
+function sha256Hex(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+export async function writeWorkspaceFile(
+  cwd: string,
+  filePath: string,
+  content: string,
+  options: WriteWorkspaceFileOptions = {},
+): Promise<WorkspaceFileWriteWireResponse> {
+  const maxBytes = Math.max(
+    1,
+    Math.floor(options.maxBytes ?? MAX_WORKSPACE_FILE_WRITE_BYTES),
+  );
+  const realCwd = await validateAndResolveCwd(cwd);
+
+  if (typeof filePath !== "string" || filePath.trim().length === 0) {
+    throw new WorkspaceFilesError(400, "MISSING_PATH", "missing-path");
+  }
+  if (filePath.includes("\0") || isAbsoluteOrDrivePath(filePath)) {
+    throw new WorkspaceFilesError(400, "INVALID_PATH", "invalid-path");
+  }
+  if (typeof content !== "string") {
+    throw new WorkspaceFilesError(400, "INVALID_CONTENT", "invalid-content");
+  }
+  if (content.includes("\0")) {
+    throw new WorkspaceFilesError(
+      400,
+      "BINARY_CONTENT_NOT_ALLOWED",
+      "nul-bytes-not-allowed",
+    );
+  }
+
+  const contentBuf = Buffer.from(content, "utf8");
+  if (contentBuf.byteLength > maxBytes) {
+    throw new WorkspaceFilesError(
+      413,
+      "PAYLOAD_TOO_LARGE",
+      "workspace-file-too-large",
+    );
+  }
+
+  if (
+    options.expectedMtimeMs !== undefined &&
+    (typeof options.expectedMtimeMs !== "number" ||
+      !Number.isFinite(options.expectedMtimeMs))
+  ) {
+    throw new WorkspaceFilesError(
+      400,
+      "INVALID_EXPECTED_MTIME",
+      "invalid-expected-mtime",
+    );
+  }
+
+  if (
+    options.expectedSha256 !== undefined &&
+    (typeof options.expectedSha256 !== "string" ||
+      options.expectedSha256.trim().length === 0)
+  ) {
+    throw new WorkspaceFilesError(
+      400,
+      "INVALID_EXPECTED_SHA256",
+      "invalid-expected-sha256",
+    );
+  }
+
+  const normalizedRel = filePath.replace(/\\/g, "/");
+  if (containsGitSegment(normalizedRel)) {
+    throw new WorkspaceFilesError(
+      403,
+      "GIT_PATH_FORBIDDEN",
+      "git-path-forbidden",
+    );
+  }
+
+  const { candidatePath, realTarget } = await resolveContainedTarget(
+    realCwd,
+    normalizedRel,
+    "FILE_NOT_FOUND",
+  );
+
+  if (isSameCanonicalPath(realCwd, realTarget)) {
+    throw new WorkspaceFilesError(400, "NOT_A_FILE", "not-a-file");
+  }
+
+  const relPosix = toPosixRelativePath(realCwd, candidatePath);
+  const realRelPosix = toPosixRelativePath(realCwd, realTarget);
+  if (containsGitSegment(relPosix) || containsGitSegment(realRelPosix)) {
+    throw new WorkspaceFilesError(
+      403,
+      "GIT_PATH_FORBIDDEN",
+      "git-path-forbidden",
+    );
+  }
+
+  const { buf: existingBuf, byteTruncated, mtimeMs: currentMtimeMs } =
+    await readRegularFileSafe(
+      realTarget,
+      maxBytes,
+      "FILE_NOT_FOUND",
+      "workspace-file/not-found",
+    );
+
+  const sniffLen = Math.min(existingBuf.length, BINARY_SNIFF_BYTES);
+  if (sniffLen > 0 && existingBuf.subarray(0, sniffLen).includes(0)) {
+    throw new WorkspaceFilesError(
+      400,
+      "BINARY_FILE_NOT_EDITABLE",
+      "binary-file-not-editable",
+    );
+  }
+  if (byteTruncated) {
+    throw new WorkspaceFilesError(
+      413,
+      "PAYLOAD_TOO_LARGE",
+      "existing-file-too-large",
+    );
+  }
+
+  const currentSha256 = sha256Hex(existingBuf);
+  if (
+    options.expectedSha256 !== undefined &&
+    options.expectedSha256.trim().toLowerCase() !== currentSha256
+  ) {
+    throw new WorkspaceFilesError(
+      409,
+      "FILE_CONFLICT",
+      "file-modified-on-disk",
+      {
+        currentMtimeMs,
+        currentSha256,
+      },
+    );
+  }
+  if (
+    options.expectedMtimeMs !== undefined &&
+    Math.abs(currentMtimeMs - options.expectedMtimeMs) > 0.001
+  ) {
+    throw new WorkspaceFilesError(
+      409,
+      "FILE_CONFLICT",
+      "file-modified-on-disk",
+      {
+        currentMtimeMs,
+        currentSha256,
+      },
+    );
+  }
+
+  let existingMode = 0o644;
+  try {
+    const info = await stat(realTarget);
+    existingMode = info.mode & 0o777;
+  } catch {
+    // Fallback to default file mode if stat races.
+  }
+
+  const targetDir = dirname(realTarget);
+  const tmpPath = join(
+    targetDir,
+    `.metis-edit-${process.pid}-${randomBytes(6).toString("hex")}.tmp`,
+  );
+  try {
+    writeFileSync(tmpPath, contentBuf, { mode: existingMode || 0o644 });
+    renameSync(tmpPath, realTarget);
+  } catch (error) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Best-effort temp cleanup.
+    }
+    const code = getErrnoCode(error);
+    if (code === "EACCES" || code === "EPERM" || code === "EROFS") {
+      throw new WorkspaceFilesError(
+        403,
+        "PERMISSION_DENIED",
+        "permission-denied",
+      );
+    }
+    throw error;
+  }
+
+  const finalStat = await stat(realTarget);
+  return {
+    ok: true,
+    path: relPosix,
+    sizeBytes: contentBuf.byteLength,
+    mtimeMs: finalStat.mtimeMs,
+    sha256: sha256Hex(contentBuf),
+  };
+}
+
+async function readBoundedUtf8Body(
+  request: Request,
+  maxBytes: number,
+): Promise<string> {
+  const declaredLen = request.headers.get("content-length");
+  if (declaredLen !== null) {
+    const parsedLen = Number.parseInt(declaredLen, 10);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      throw new WorkspaceFilesError(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        "request-body-too-large",
+      );
+    }
+  }
+
+  let rawBytes: Uint8Array;
+  if (!request.body) {
+    const buf = new Uint8Array(await request.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new WorkspaceFilesError(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        "request-body-too-large",
+      );
+    }
+    rawBytes = buf;
+  } else {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new WorkspaceFilesError(
+              413,
+              "PAYLOAD_TOO_LARGE",
+              "request-body-too-large",
+            );
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    rawBytes = Buffer.concat(chunks);
+  }
+
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
+  } catch {
+    throw new WorkspaceFilesError(400, "INVALID_UTF8", "invalid-utf8");
+  }
+}
+
+export async function handleWorkspaceFileWriteRequest(
+  request: Request,
+  options: { readonly maxBytes?: number } = {},
+): Promise<Response> {
+  const maxBytes = Math.max(
+    1,
+    Math.floor(options.maxBytes ?? MAX_WORKSPACE_FILE_WRITE_BYTES),
+  );
+  const rawText = await readBoundedUtf8Body(request, maxBytes);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new WorkspaceFilesError(400, "INVALID_JSON", "invalid-json");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new WorkspaceFilesError(
+      400,
+      "INVALID_JSON",
+      "json-body-must-be-object",
+    );
+  }
+
+  const body = parsed as Record<string, unknown>;
+  const cwd = typeof body.cwd === "string" ? body.cwd : "";
+  const filePath = typeof body.path === "string" ? body.path : "";
+  const content = body.content as string;
+  const expectedMtimeMs =
+    body.expectedMtimeMs === undefined
+      ? undefined
+      : (body.expectedMtimeMs as number);
+  const expectedSha256 =
+    body.expectedSha256 === undefined
+      ? undefined
+      : (body.expectedSha256 as string);
+
+  const result = await writeWorkspaceFile(cwd, filePath, content, {
+    ...(expectedMtimeMs !== undefined ? { expectedMtimeMs } : {}),
+    ...(expectedSha256 !== undefined ? { expectedSha256 } : {}),
+    maxBytes,
+  });
+  return jsonResponse(result, 200);
+}
+
 export async function readHostFile(
   filePath: string,
   options: ReadHostFileOptions = {},
@@ -1170,6 +1498,13 @@ export function createWorkspaceFilesFetchHandler(
       }
 
       if (pathname === WORKSPACE_FILE_PATH) {
+        if (method === "PUT") {
+          return await handleWorkspaceFileWriteRequest(request, {
+            ...(options.maxWriteBytes !== undefined
+              ? { maxBytes: options.maxWriteBytes }
+              : {}),
+          });
+        }
         if (method !== "GET") {
           return jsonResponse(
             {
@@ -1178,7 +1513,7 @@ export function createWorkspaceFilesFetchHandler(
               error: "method-not-allowed",
             },
             405,
-            { allow: "GET" },
+            { allow: "GET, PUT" },
           );
         }
         const rawCwd = url.searchParams.get("cwd")?.trim() ?? "";
@@ -1283,6 +1618,7 @@ export function createWorkspaceFilesFetchHandler(
           {
             ok: false,
             code: error.code,
+            ...(error.details ?? {}),
             error: error.message,
           },
           error.status,

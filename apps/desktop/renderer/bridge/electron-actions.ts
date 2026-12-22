@@ -1,4 +1,5 @@
 import {
+  bumpDiffRevision,
   clearSessionUnreadOnSelect,
   diffRevisionKey,
   normalizeWorkspaceDiff,
@@ -610,6 +611,7 @@ export type ElectronExtraActions = Pick<
   | "getWorkspaceDiff"
   | "getWorkspaceFiles"
   | "readWorkspaceFile"
+  | "writeWorkspaceFile"
   | "readHostFile"
   | "listHostFiles"
   | "reconnectHost"
@@ -2470,6 +2472,85 @@ export function createElectronExtraActions(
       );
       if (!res?.ok) throw new Error(formatUserError(res?.code || res?.error));
       return normalizeWorkspaceFileText(res.data);
+    },
+    async writeWorkspaceFile(nodeId, req, opts) {
+      const explicitSid = opts?.sessionId?.trim() || undefined;
+      const matchedSession = explicitSid
+        ? state.sessions.find((s) => s.id === explicitSid)
+        : undefined;
+      const effectiveNodeId =
+        opts?.hostId?.trim() ||
+        nodeId?.trim() ||
+        matchedSession?.hostId ||
+        state.activeWorkspace?.hostId ||
+        "";
+      const effectiveCwd =
+        req.cwd?.trim() ||
+        matchedSession?.cwd ||
+        state.activeWorkspace?.worktreePath ||
+        state.activeWorkspace?.cwd ||
+        "";
+      if (!api.workspace?.writeFile) {
+        return {
+          ok: false,
+          code: "UNSUPPORTED",
+          error: "当前宿主暂不支持直接编辑并保存工作区文件",
+        };
+      }
+      if (!effectiveCwd) {
+        return {
+          ok: false,
+          code: "INVALID_ARGUMENT",
+          error: "缺少工作区路径，无法保存文件",
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.workspace?.writeFile?.({
+          nodeId: effectiveNodeId,
+          cwd: effectiveCwd,
+          path: req.path,
+          content: req.content,
+          ...(req.expectedMtimeMs !== undefined
+            ? { expectedMtimeMs: req.expectedMtimeMs }
+            : {}),
+          ...(req.expectedSha256 !== undefined
+            ? { expectedSha256: req.expectedSha256 }
+            : {}),
+        }),
+      );
+      if (!res?.ok || !res.data) {
+        const details = res?.details;
+        const currentMtimeMs =
+          typeof details?.currentMtimeMs === "number" &&
+          Number.isFinite(details.currentMtimeMs)
+            ? details.currentMtimeMs
+            : undefined;
+        const currentSha256 =
+          typeof details?.currentSha256 === "string" && details.currentSha256
+            ? details.currentSha256
+            : undefined;
+        const code = res?.code;
+        const error =
+          code === "FILE_CONFLICT"
+            ? "文件已被外部修改，请刷新后再保存或强制覆盖"
+            : code === "WORK_UNSUPPORTED" ||
+                code === "UNSUPPORTED" ||
+                code === "UNSUPPORTED_METHOD"
+              ? "当前节点版本暂不支持直接保存文件，请升级宿主端"
+              : res?.error && /[\u4e00-\u9fff]/.test(res.error)
+                ? res.error
+                : formatUserError(res?.error || code || "保存文件失败");
+        return {
+          ok: false,
+          ...(code ? { code } : {}),
+          error,
+          ...(currentMtimeMs !== undefined ? { currentMtimeMs } : {}),
+          ...(currentSha256 ? { currentSha256 } : {}),
+        };
+      }
+      bumpDiffRevision(state, effectiveNodeId, effectiveCwd);
+      emit();
+      return { ok: true, result: res.data };
     },
     async readHostFile(nodeId, path, opts) {
       const effectiveNodeId =

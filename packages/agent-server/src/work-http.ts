@@ -1,4 +1,4 @@
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
   ACTIVE_WORK_STATUSES,
   METIS_WORK_ROUTES,
@@ -8,6 +8,7 @@ import {
   WORK_ARTIFACT_LAYERS,
   WORK_AUTONOMY_LEVELS,
   WORK_CADENCES,
+  WORK_CAPABILITY_PACK_IDS,
   WORK_CONFLICT_RESOLUTIONS,
   WORK_DECAYING_REVIEW_RATINGS,
   WORK_EDGE_KINDS,
@@ -17,6 +18,7 @@ import {
   WORK_STATUSES,
   WORK_WORKSPACE_DRIVER_KINDS,
   isTerminalWorkStatus,
+  parseCapabilityPackId,
   parseWorkActionType,
   parseWorkArtifactKind,
   parseWorkArtifactLayer,
@@ -30,7 +32,12 @@ import {
   parseWorkModelTier,
   parseWorkStatus,
   parseWorkWorkspaceDriverKind,
+  type BridgePendingActionDto,
+  type BridgePendingInteractionDto,
   type HostEnginesListResponse,
+  type HostPendingPermissionSummary,
+  type HostSessionSummary,
+  type HostSessionsListResponse,
   type WorkActionRequest,
   type WorkActionResponse,
   type WorkActionType,
@@ -45,6 +52,15 @@ import {
   type WorkAskRequest,
   type WorkAskResponse,
   type WorkAskStatusResponse,
+  type WorkBridgeClusterDto,
+  type WorkBridgeFeedItemDto,
+  type WorkBridgeNodeDto,
+  type WorkBridgeResponse,
+  type WorkBridgeSessionSummaryDto,
+  type WorkBridgeSubagentSummaryDto,
+  type WorkCoordinatorQuery,
+  type WorkCoordinatorRequest,
+  type WorkCoordinatorResponse,
   type WorkCreateRequest,
   type WorkCreateResponse,
   type WorkDetailResponse,
@@ -70,12 +86,17 @@ import {
   type WorkLifeCheckInResponse,
   type WorkListResponse,
   type WorkMemoryHitDto,
+  type WorkMountDto,
   type WorkMountRequest,
   type WorkMountResponse,
+  type WorkPacksMutateRequest,
+  type WorkPacksResponse,
   type WorkRealityAnchorDto,
   type WorkRecallResponse,
   type WorkRecordDto,
   type WorkRunId,
+  type WorkSessionBindRequest,
+  type WorkSessionBindResponse,
   type WorkStatus,
   type WorkUpdateRequest,
   type WorkUpdateResponse,
@@ -89,6 +110,7 @@ import {
   canonicalizePathWithAncestors,
   createWorkDispatcher,
   createWorkKernel,
+  isCoordinatorRun,
   type AnchorVerifier,
   type ArtifactId,
   type Clock,
@@ -101,8 +123,10 @@ import {
   type IdGen,
   type IntakeClassifier,
   type RunId,
+  type SubscriptionMode,
   type Work,
   type WorkEdge,
+  type WorkEvent,
   type WorkId as KernelWorkId,
 } from '@metis/work-core'
 import { HostRuntimeError } from './host-runtime.ts'
@@ -142,10 +166,15 @@ export const METIS_WORK_ROUTE_DEFS: readonly WorkRouteDef[] = [
   { path: METIS_WORK_ROUTES.lens, methods: ['GET'] },
   { path: METIS_WORK_ROUTES.checkin, methods: ['POST'] },
   { path: METIS_WORK_ROUTES.evolve, methods: ['POST'] },
+  { path: METIS_WORK_ROUTES.bridge, methods: ['GET'] },
+  { path: METIS_WORK_ROUTES.bind, methods: ['POST'] },
+  { path: METIS_WORK_ROUTES.coordinator, methods: ['GET', 'POST'] },
+  { path: METIS_WORK_ROUTES.packs, methods: ['GET', 'POST'] },
 ]
 
 export interface MetisWorkHostRuntimeLike extends MetisHostRuntimeLike {
   listEngines?(): Promise<HostEnginesListResponse>
+  listSessions?(): Promise<HostSessionsListResponse>
 }
 
 export interface MetisWorkServiceOptions {
@@ -936,10 +965,13 @@ export class MetisWorkService {
       focusProjectKey: opts.projectKey,
       topReadyLimit: opts.limit ?? 10,
     })
-    const activeRuns = kernel.listRuns({
-      statuses: ['queued', 'running', 'paused', 'parked'],
-      limit: 30,
-    })
+    const activeRuns = kernel
+      .listRuns({
+        statuses: ['queued', 'running', 'paused', 'parked'],
+        limit: 60,
+      })
+      .filter((run) => !isCoordinatorRun(run))
+      .slice(0, 30)
     return {
       ok: true,
       supported: true,
@@ -1242,6 +1274,11 @@ export class MetisWorkService {
       }
     }
 
+    const mergeTraits =
+      req.workspaces !== undefined
+        ? { workspaces: [...new Set(req.workspaces)] }
+        : undefined
+
     const work = kernel.updateWork(workId, {
       title: req.title,
       summary: req.summary,
@@ -1255,6 +1292,8 @@ export class MetisWorkService {
       acceptance: req.acceptance,
       anchors: req.anchors,
       traits: req.traits,
+      mergeTraits,
+      lockSpec: req.lockSpec,
       priorityScore: req.priorityScore,
       ttlAt: req.ttlAt,
       expectedRevision: req.expectedRevision,
@@ -2733,6 +2772,1073 @@ export class MetisWorkService {
       view,
     }
   }
+
+  // -------------------------------------------------------------------------
+  // Metis Bridge v4 Endpoints: Control Room, Session Bindings, Coordinators & Packs
+  // -------------------------------------------------------------------------
+
+  private readSessionBindingsMap(kernel: WorkKernel): Record<string, WorkId> {
+    const map: Record<string, WorkId> = {}
+    for (const binding of kernel.listSessionBindings()) {
+      map[binding.sessionId] = binding.workId
+    }
+    return map
+  }
+
+  private readCoordinatorSessionsMap(kernel: WorkKernel): Record<string, string> {
+    const map: Record<string, string> = {}
+    for (const coord of kernel.listCoordinatorSessions()) {
+      map[coord.scopeKey] = coord.sessionId
+    }
+    return map
+  }
+
+  async getBridge(
+    opts: { readonly projectKey?: string; readonly includeTerminal?: boolean } = {},
+  ): Promise<WorkBridgeResponse> {
+    const { kernel } = this.ensureOpen()
+    const nowIso = kernel.clock.nowIso()
+    const nowMs = kernel.clock.nowMs()
+
+    let liveSessions: readonly HostSessionSummary[] = []
+    if (typeof this.options.hostRuntime?.listSessions === 'function') {
+      try {
+        const listed = await this.options.hostRuntime.listSessions()
+        liveSessions = Array.isArray(listed?.sessions) ? listed.sessions : []
+      } catch {
+        liveSessions = []
+      }
+    }
+
+    const nonArchivedSessions = liveSessions.filter((s) => !s.archived)
+    const sessionById = new Map<string, HostSessionSummary>()
+    const subagentsByParent = new Map<string, HostSessionSummary[]>()
+    for (const s of nonArchivedSessions) {
+      sessionById.set(s.sessionId, s)
+      if (s.origin === 'subagent' && s.parentSessionId) {
+        const list = subagentsByParent.get(s.parentSessionId) ?? []
+        list.push(s)
+        subagentsByParent.set(s.parentSessionId, list)
+      }
+    }
+
+    const sessionBindings = this.readSessionBindingsMap(kernel)
+    const workSessionIdsMap = new Map<WorkId, string[]>()
+    for (const [sid, wid] of Object.entries(sessionBindings)) {
+      const list = workSessionIdsMap.get(wid) ?? []
+      list.push(sid)
+      workSessionIdsMap.set(wid, list)
+    }
+
+    const coordinatorSessions = this.readCoordinatorSessionsMap(kernel)
+    const installedPacks = kernel.listCapabilityPacks()
+
+    const mountsById = new Map<string, WorkMountDto>()
+    for (const mount of kernel.listWorkspaceMounts()) {
+      mountsById.set(mount.id, mount)
+    }
+
+    const allWorks = kernel.listWorks({ limit: 500 })
+    const worksById = new Map<WorkId, Work>()
+    for (const work of allWorks) {
+      worksById.set(work.id, work)
+    }
+
+    const filterProjectKey = optStr(opts.projectKey)
+    const scopedWorks = allWorks.filter((work) => {
+      if (!opts.includeTerminal && isTerminalWorkStatus(work.status)) return false
+      if (filterProjectKey && !workMatchesWorkspaceFilter(work, mountsById, filterProjectKey)) {
+        return false
+      }
+      return true
+    })
+    const scopedWorkIds = new Set<WorkId>(scopedWorks.map((w) => w.id))
+
+    const digest = kernel.buildDigest({
+      focusProjectKey: filterProjectKey,
+      topReadyLimit: 10,
+    })
+
+    // 1. Unified 6-slot pendingInteractions (Work conflicts/reviews + Live HostRuntime permissions/questions)
+    const pendingInteractions: BridgePendingInteractionDto[] = []
+
+    for (const card of digest.conflictCards) {
+      const work = worksById.get(card.workId)
+      if (!work) continue
+      if (filterProjectKey && !workMatchesWorkspaceFilter(work, mountsById, filterProjectKey)) {
+        continue
+      }
+      const mount = work.workspaceMountId ? (mountsById.get(work.workspaceMountId) ?? null) : null
+      const boundSids = workSessionIdsMap.get(work.id) ?? []
+      const primarySid = boundSids[0]
+      const primarySession = primarySid ? sessionById.get(primarySid) : undefined
+      const workspaceLabel = deriveWorkspaceLabelForWork(work, mount, primarySession)
+
+      const conflictEdge = kernel
+        .listEdges(work.id, { direction: 'both', kind: 'contradicts' })
+        .find((edge) => {
+          const peerId = edge.fromId === work.id ? edge.toId : edge.fromId
+          const peer = worksById.get(peerId)
+          return peer !== undefined && peer.status !== 'superseded' && peer.status !== 'composted'
+        })
+      const peerWorkId = conflictEdge
+        ? conflictEdge.fromId === work.id
+          ? conflictEdge.toId
+          : conflictEdge.fromId
+        : undefined
+      const peerWork = peerWorkId ? worksById.get(peerWorkId) : undefined
+
+      const downstreamTitles = getDownstreamBlockedTitles(kernel, worksById, work.id)
+      const primaryChecklist = card.l1.actions.find((a) => a.primary === true)?.requiresChecklist
+
+      pendingInteractions.push({
+        id: `work:conflict:${work.id}`,
+        kind: 'work_conflict',
+        source: {
+          ...(workspaceLabel ? { workspaceLabel } : {}),
+          workId: work.id,
+          workTitle: work.title,
+          ...(primarySid ? { sessionId: primarySid } : {}),
+          ...(primarySession?.title ? { sessionTitle: primarySession.title } : {}),
+        },
+        blocking: true,
+        prompt: peerWork
+          ? `「${work.title}」与「${peerWork.title}」存在方案冲突，请决定保留方向`
+          : `「${work.title}」存在未解决的方案冲突，请确认处理方式`,
+        impact:
+          downstreamTitles.length > 0
+            ? `影响 ${downstreamTitles.length} 个下游事项：${downstreamTitles.slice(0, 3).join('、')}`
+            : '当前事项已暂停推进，确认方向后恢复',
+        payload: {
+          kind: 'compare',
+          card,
+          ...(peerWorkId ? { peerWorkId } : {}),
+          ...(peerWork ? { peerWorkTitle: peerWork.title } : {}),
+          ...(conflictEdge?.reason ? { conflictReason: conflictEdge.reason } : {}),
+        },
+        actions: [
+          {
+            id: 'supersede_peer',
+            label: '采用当前方案并替代对方',
+            style: 'primary',
+            requiresConfirmation: true,
+            ...(primaryChecklist ? { requiredChecklist: primaryChecklist } : {}),
+          },
+          {
+            id: 'compost_self',
+            label: '放弃当前方案',
+            style: 'danger',
+            requiresConfirmation: true,
+            ...(primaryChecklist ? { requiredChecklist: primaryChecklist } : {}),
+          },
+          {
+            id: 'keep_both',
+            label: '保留双方并解除冲突',
+            style: 'secondary',
+            requiresConfirmation: true,
+            ...(primaryChecklist ? { requiredChecklist: primaryChecklist } : {}),
+          },
+        ],
+        createdAt: card.createdAt,
+      })
+    }
+
+    for (const card of digest.pendingReviewCards) {
+      const work = worksById.get(card.workId)
+      if (!work) continue
+      if (filterProjectKey && !workMatchesWorkspaceFilter(work, mountsById, filterProjectKey)) {
+        continue
+      }
+      const mount = work.workspaceMountId ? (mountsById.get(work.workspaceMountId) ?? null) : null
+      const boundSids = workSessionIdsMap.get(work.id) ?? []
+      const primarySid = boundSids[0]
+      const primarySession = primarySid ? sessionById.get(primarySid) : undefined
+      const workspaceLabel = deriveWorkspaceLabelForWork(work, mount, primarySession)
+      const downstreamTitles = getDownstreamBlockedTitles(kernel, worksById, work.id)
+
+      const reviewActions: BridgePendingActionDto[] = card.l1.actions.map((action) => ({
+        id: action.id,
+        label: localizeCardActionLabel(action.id, action.label),
+        style: action.primary ? 'primary' : 'secondary',
+        ...(card.l1.intentionalFriction && action.requiresChecklist
+          ? { requiresConfirmation: true, requiredChecklist: action.requiresChecklist }
+          : {}),
+      }))
+
+      pendingInteractions.push({
+        id: `work:review:${work.id}`,
+        kind: 'work_review',
+        source: {
+          ...(workspaceLabel ? { workspaceLabel } : {}),
+          workId: work.id,
+          workTitle: work.title,
+          ...(primarySid ? { sessionId: primarySid } : {}),
+          ...(primarySession?.title ? { sessionTitle: primarySession.title } : {}),
+        },
+        blocking: false,
+        prompt: `「${work.title}」已完成阶段成果，等待你验收确认`,
+        impact:
+          downstreamTitles.length > 0
+            ? `验收通过后将解锁 ${downstreamTitles.length} 个下游事项：${downstreamTitles.slice(0, 3).join('、')}`
+            : '可按你的节奏随时验收，不阻塞当前运行中的对话',
+        payload: {
+          kind: 'review',
+          card,
+        },
+        actions: reviewActions,
+        createdAt: card.createdAt,
+      })
+    }
+
+    for (const session of nonArchivedSessions) {
+      const isSubagent = session.origin === 'subagent'
+      const parentSession =
+        isSubagent && session.parentSessionId
+          ? sessionById.get(session.parentSessionId)
+          : undefined
+      const boundWorkId =
+        sessionBindings[session.sessionId] ??
+        (isSubagent && session.parentSessionId
+          ? sessionBindings[session.parentSessionId]
+          : undefined)
+      const boundWork = boundWorkId ? worksById.get(boundWorkId) : undefined
+      const boundMount =
+        boundWork?.workspaceMountId
+          ? (mountsById.get(boundWork.workspaceMountId) ?? null)
+          : null
+      const workspaceLabel =
+        (boundWork ? deriveWorkspaceLabelForWork(boundWork, boundMount, session) : null) ??
+        deriveWorkspaceLabelFromCwd(session.cwd)
+
+      if (filterProjectKey) {
+        const matchesWork =
+          boundWork !== undefined &&
+          workMatchesWorkspaceFilter(boundWork, mountsById, filterProjectKey)
+        const matchesWs = workspaceLabel?.toLowerCase() === filterProjectKey.toLowerCase()
+        if (!matchesWork && !matchesWs) continue
+      }
+
+      const source = {
+        ...(workspaceLabel ? { workspaceLabel } : {}),
+        ...(boundWork ? { workId: boundWork.id, workTitle: boundWork.title } : {}),
+        sessionId: isSubagent ? (session.parentSessionId ?? session.sessionId) : session.sessionId,
+        ...(isSubagent
+          ? {
+              sessionTitle: parentSession?.title ?? session.title ?? session.parentSessionId,
+              subagentId: session.sessionId,
+              subagentTitle: session.subagentLabel ?? session.subagentName ?? session.title,
+            }
+          : session.title
+            ? { sessionTitle: session.title }
+            : {}),
+      }
+
+      for (const perm of session.pendingPermissions ?? []) {
+        const riskLevel = inferPermissionRiskLevel(perm)
+        pendingInteractions.push({
+          id: `session:approval:${session.sessionId}:${perm.requestId}`,
+          kind: 'session_approval',
+          source,
+          blocking: true,
+          prompt:
+            optStr(perm.title) ??
+            optStr(perm.reason) ??
+            `助手请求授权执行 ${perm.toolName}`,
+          impact: perm.command
+            ? `准备执行命令：${perm.command}`
+            : boundWork
+              ? `对话已暂停，等待授权后继续推进「${boundWork.title}」`
+              : '当前对话已暂停，等待你的授权确认',
+          payload: {
+            kind: 'approval',
+            requestId: perm.requestId,
+            toolName: perm.toolName,
+            ...(perm.command ? { command: perm.command } : {}),
+            ...(perm.reason ? { reason: perm.reason } : {}),
+            riskLevel,
+            ...(perm.options && perm.options.length > 0
+              ? {
+                  options: perm.options.map((opt) => ({
+                    optionId: opt.optionId,
+                    label: opt.label,
+                    ...(opt.kind ? { kind: opt.kind } : {}),
+                  })),
+                }
+              : {}),
+          },
+          actions: [
+            { id: 'allow_once', label: '允许本次', style: 'primary' },
+            { id: 'allow_session', label: '本对话始终允许', style: 'secondary' },
+            { id: 'deny', label: '拒绝', style: 'danger' },
+          ],
+          createdAt: perm.createdAtMs ? new Date(perm.createdAtMs).toISOString() : nowIso,
+        })
+      }
+
+      const pendingQuestions = session.pendingQuestions ?? []
+      for (const question of pendingQuestions) {
+        const createdAt = question.createdAtMs
+          ? new Date(question.createdAtMs).toISOString()
+          : nowIso
+        if (question.mode === 'form' && question.schema) {
+          pendingInteractions.push({
+            id: `session:question:${session.sessionId}:${question.requestId}`,
+            kind: 'session_elicitation',
+            source,
+            blocking: true,
+            prompt:
+              optStr(question.title) ??
+              optStr(question.message) ??
+              optStr(question.prompt) ??
+              '助手需要你补充信息以继续执行',
+            impact: boundWork
+              ? `对话已暂停，等待提交信息后继续推进「${boundWork.title}」`
+              : '当前对话已暂停，等待你补充表单信息',
+            payload: {
+              kind: 'form',
+              requestId: question.requestId,
+              ...(question.title ? { title: question.title } : {}),
+              ...(question.message ? { message: question.message } : {}),
+              schema: question.schema as unknown as Readonly<Record<string, unknown>>,
+            },
+            actions: [
+              { id: 'accept', label: '提交信息', style: 'primary' },
+              { id: 'decline', label: '拒绝提供', style: 'secondary' },
+              { id: 'cancel', label: '取消', style: 'danger' },
+            ],
+            createdAt,
+          })
+        } else {
+          const isUrl = question.mode === 'url'
+          pendingInteractions.push({
+            id: `session:question:${session.sessionId}:${question.requestId}`,
+            kind: isUrl ? 'session_elicitation' : 'session_question',
+            source,
+            blocking: true,
+            prompt:
+              optStr(question.prompt) ??
+              optStr(question.message) ??
+              optStr(question.title) ??
+              (isUrl ? '助手需要你在外部页面完成确认' : '助手提出问题，等待你的回复'),
+            impact: boundWork
+              ? `对话已暂停，回复后继续推进「${boundWork.title}」`
+              : '当前对话已暂停，等待你的回复',
+            payload: {
+              kind: 'choice',
+              requestId: question.requestId,
+              prompt:
+                optStr(question.prompt) ??
+                optStr(question.message) ??
+                optStr(question.title) ??
+                '请确认下一步选择',
+              ...(question.url ? { url: question.url } : {}),
+              ...(question.awaitingExternal !== undefined
+                ? { awaitingExternal: question.awaitingExternal }
+                : {}),
+            },
+            actions: isUrl
+              ? [
+                  { id: 'open_url', label: '打开确认链接', style: 'primary' },
+                  { id: 'cancel', label: '取消', style: 'secondary' },
+                ]
+              : [{ id: 'reply', label: '回复助手', style: 'primary' }],
+            createdAt,
+          })
+        }
+      }
+
+      if (session.state === 'question' && pendingQuestions.length === 0) {
+        pendingInteractions.push({
+          id: `session:question:${session.sessionId}:live`,
+          kind: 'session_question',
+          source,
+          blocking: true,
+          prompt: '助手在对话中向你提问，等待回复后继续执行',
+          impact: boundWork
+            ? `对话已暂停，回复后继续推进「${boundWork.title}」`
+            : '当前对话已暂停，等待你的回复',
+          payload: {
+            kind: 'choice',
+            requestId: 'live',
+            prompt: '助手在对话中等待你的确认或补充信息',
+          },
+          actions: [{ id: 'open_session', label: '前往对话回复', style: 'primary' }],
+          createdAt: session.lastActivityMs
+            ? new Date(session.lastActivityMs).toISOString()
+            : nowIso,
+        })
+      }
+    }
+
+    pendingInteractions.sort((a, b) => {
+      if (a.blocking !== b.blocking) return a.blocking ? -1 : 1
+      const timeCmp = b.createdAt.localeCompare(a.createdAt)
+      if (timeCmp !== 0) return timeCmp
+      return a.id.localeCompare(b.id)
+    })
+
+    // 2. Build enriched nodes + cross-workspace connected causal clusters (blocks | supersedes | contradicts) & standaloneWorks
+    const nodeByWorkId = new Map<WorkId, WorkBridgeNodeDto>()
+    const causalEdges: WorkEdgeDto[] = []
+    const seenCausalEdgeKeys = new Set<string>()
+    const childIdsOfScopedParents = new Set<WorkId>()
+
+    for (const work of scopedWorks) {
+      const mount = work.workspaceMountId ? (mountsById.get(work.workspaceMountId) ?? null) : null
+      const boundSessionIds = workSessionIdsMap.get(work.id) ?? []
+      const boundSessions: WorkBridgeSessionSummaryDto[] = boundSessionIds.map((sid) => {
+        const live = sessionById.get(sid)
+        if (live) {
+          return {
+            sessionId: live.sessionId,
+            title: optStr(live.title) ?? live.sessionId,
+            state: live.state,
+            ...(live.cwd ? { cwd: live.cwd } : {}),
+            ...(live.engineId ? { engineId: live.engineId } : {}),
+            ...(live.provider ? { provider: live.provider } : {}),
+            ...(live.model ? { model: live.model } : {}),
+            ...(live.lastActivityMs !== undefined ? { lastActivityMs: live.lastActivityMs } : {}),
+          }
+        }
+        return {
+          sessionId: sid,
+          title: sid,
+          state: 'idle',
+        }
+      })
+
+      const activeSubagents: WorkBridgeSubagentSummaryDto[] = []
+      const seenSubIds = new Set<string>()
+      for (const sid of boundSessionIds) {
+        for (const sub of subagentsByParent.get(sid) ?? []) {
+          if (seenSubIds.has(sub.sessionId)) continue
+          seenSubIds.add(sub.sessionId)
+          activeSubagents.push({
+            sessionId: sub.sessionId,
+            parentSessionId: sid,
+            label: optStr(sub.subagentLabel) ?? optStr(sub.subagentName) ?? optStr(sub.title) ?? sub.sessionId,
+            state: sub.state,
+            ...(sub.subagentMode ? { mode: sub.subagentMode } : {}),
+            ...(sub.model ? { model: sub.model } : {}),
+          })
+        }
+      }
+
+      const directChildren = kernel.repo.getDirectChildren(work.id)
+      let subtaskDone = 0
+      let subtaskTotal = 0
+      if (directChildren.length > 0) {
+        subtaskTotal = directChildren.length
+        subtaskDone = directChildren.filter((c) => c.status === 'done').length
+        for (const child of directChildren) {
+          if (scopedWorkIds.has(child.id)) {
+            childIdsOfScopedParents.add(child.id)
+          }
+        }
+      } else if (work.acceptance.length > 0) {
+        subtaskTotal = work.acceptance.length
+        const doneMap = isRecord(work.traits.acceptanceDone) ? work.traits.acceptanceDone : {}
+        subtaskDone = work.acceptance.filter((item) => doneMap[item] === true).length
+      }
+
+      const primaryLive = boundSessionIds.length > 0 ? sessionById.get(boundSessionIds[0]!) : undefined
+      const workspaceLabel = deriveWorkspaceLabelForWork(work, mount, primaryLive)
+      const workspaces = deriveWorkspacesListForWork(work, mount, primaryLive)
+
+      nodeByWorkId.set(work.id, {
+        work,
+        card: kernel.buildWorkCard(work.id),
+        mount,
+        workspaceLabel,
+        workspaces,
+        subtaskProgress: { done: subtaskDone, total: subtaskTotal },
+        boundSessions,
+        activeSubagents,
+      })
+
+      for (const edge of kernel.listEdges(work.id, { direction: 'both' })) {
+        if (!CAUSAL_BRIDGE_EDGE_KINDS.has(edge.kind)) continue
+        if (!scopedWorkIds.has(edge.fromId) || !scopedWorkIds.has(edge.toId)) continue
+        const key = `${edge.fromId}|${edge.kind}|${edge.toId}`
+        if (seenCausalEdgeKeys.has(key)) continue
+        seenCausalEdgeKeys.add(key)
+        causalEdges.push(edge)
+      }
+    }
+
+    const adjacency = new Map<WorkId, Set<WorkId>>()
+    for (const edge of causalEdges) {
+      const fromSet = adjacency.get(edge.fromId) ?? new Set<WorkId>()
+      fromSet.add(edge.toId)
+      adjacency.set(edge.fromId, fromSet)
+      const toSet = adjacency.get(edge.toId) ?? new Set<WorkId>()
+      toSet.add(edge.fromId)
+      adjacency.set(edge.toId, toSet)
+    }
+
+    const visited = new Set<WorkId>()
+    const connectedClusters: WorkBridgeClusterDto[] = []
+    const standaloneWorks: WorkBridgeNodeDto[] = []
+
+    const sortedScopedWorks = [...scopedWorks].sort(
+      (a, b) =>
+        b.priorityScore - a.priorityScore ||
+        b.updatedAt.localeCompare(a.updatedAt) ||
+        a.id.localeCompare(b.id),
+    )
+
+    for (const work of sortedScopedWorks) {
+      if (visited.has(work.id)) continue
+      const neighbors = adjacency.get(work.id)
+      if (!neighbors || neighbors.size === 0) {
+        visited.add(work.id)
+        if (!childIdsOfScopedParents.has(work.id)) {
+          const node = nodeByWorkId.get(work.id)
+          if (node) standaloneWorks.push(node)
+        }
+        continue
+      }
+
+      const componentIds: WorkId[] = []
+      const queue: WorkId[] = [work.id]
+      visited.add(work.id)
+      while (queue.length > 0) {
+        const cur = queue.shift()!
+        componentIds.push(cur)
+        for (const nextId of adjacency.get(cur) ?? []) {
+          if (!visited.has(nextId)) {
+            visited.add(nextId)
+            queue.push(nextId)
+          }
+        }
+      }
+
+      const componentSet = new Set<WorkId>(componentIds)
+      const clusterNodes = componentIds
+        .map((id) => nodeByWorkId.get(id))
+        .filter((n): n is WorkBridgeNodeDto => n !== undefined)
+        .sort(
+          (a, b) =>
+            b.work.priorityScore - a.work.priorityScore ||
+            a.work.createdAt.localeCompare(b.work.createdAt) ||
+            a.work.id.localeCompare(b.work.id),
+        )
+      const clusterEdges = causalEdges
+        .filter((e) => componentSet.has(e.fromId) && componentSet.has(e.toId))
+        .sort(
+          (a, b) =>
+            a.fromId.localeCompare(b.fromId) ||
+            a.kind.localeCompare(b.kind) ||
+            a.toId.localeCompare(b.toId),
+        )
+
+      const workspaceSet = new Set<string>()
+      let doneSum = 0
+      let totalSum = 0
+      const clusterSessionsMap = new Map<string, WorkBridgeSessionSummaryDto>()
+      const clusterSubagentsMap = new Map<string, WorkBridgeSubagentSummaryDto>()
+
+      for (const node of clusterNodes) {
+        for (const ws of node.workspaces) workspaceSet.add(ws)
+        doneSum += node.subtaskProgress.done
+        totalSum += node.subtaskProgress.total
+        for (const s of node.boundSessions) {
+          if (!clusterSessionsMap.has(s.sessionId)) clusterSessionsMap.set(s.sessionId, s)
+        }
+        for (const sub of node.activeSubagents) {
+          if (!clusterSubagentsMap.has(sub.sessionId)) clusterSubagentsMap.set(sub.sessionId, sub)
+        }
+      }
+
+      const incomingBlockedIds = new Set<WorkId>(
+        clusterEdges.filter((e) => e.kind === 'blocks').map((e) => e.toId),
+      )
+      const rootCandidate =
+        clusterNodes.find((n) => !incomingBlockedIds.has(n.work.id)) ?? clusterNodes[0]
+      const sortedIds = [...componentIds].sort()
+
+      connectedClusters.push({
+        id: `cluster:${sortedIds[0] ?? work.id}`,
+        title: rootCandidate?.work.title ?? work.title,
+        nodes: clusterNodes,
+        edges: clusterEdges,
+        workspaces: [...workspaceSet].sort(),
+        subtaskProgress: { done: doneSum, total: totalSum },
+        boundSessions: [...clusterSessionsMap.values()],
+        activeSubagents: [...clusterSubagentsMap.values()],
+      })
+    }
+
+    // 3. Recent autonomous feed (last 20 meaningful events in crisp everyday Chinese)
+    const rawEvents = kernel.listEvents({ order: 'desc', limit: 80 })
+    const recentAutonomousFeed: WorkBridgeFeedItemDto[] = []
+    for (const ev of rawEvents) {
+      if (recentAutonomousFeed.length >= 20) break
+      const formatted = formatBridgeFeedEvent(ev, worksById, mountsById)
+      if (!formatted) continue
+      if (
+        filterProjectKey &&
+        formatted.workspaceLabel &&
+        formatted.workspaceLabel.toLowerCase() !== filterProjectKey.toLowerCase()
+      ) {
+        continue
+      }
+      recentAutonomousFeed.push(formatted)
+    }
+
+    // 4. Telemetry strip counts
+    const runningSessions = nonArchivedSessions.filter(
+      (s) => s.origin !== 'subagent' && s.state === 'running',
+    ).length
+    const runningSubagents = nonArchivedSessions.filter(
+      (s) => s.origin === 'subagent' && s.state === 'running',
+    ).length
+    const pendingBlockingCount = pendingInteractions.filter((p) => p.blocking).length
+    const pendingAsyncCount = pendingInteractions.filter((p) => !p.blocking).length
+
+    const cutoffMs = nowMs - 86_400_000
+    const autoCompletedRecentCount = allWorks.filter((w) => {
+      if (w.status !== 'done') return false
+      const ts = Date.parse(w.updatedAt)
+      return Number.isFinite(ts) && ts >= cutoffMs
+    }).length
+
+    const activeWorkspaceLabels = new Set<string>()
+    for (const node of nodeByWorkId.values()) {
+      for (const ws of node.workspaces) activeWorkspaceLabels.add(ws)
+    }
+    for (const session of nonArchivedSessions) {
+      const ws = deriveWorkspaceLabelFromCwd(session.cwd)
+      if (ws) activeWorkspaceLabels.add(ws)
+    }
+
+    return {
+      ok: true,
+      supported: true,
+      schemaVersion: kernel.getSchemaVersion(),
+      telemetry: {
+        runningSessions,
+        runningSubagents,
+        pendingBlockingCount,
+        pendingAsyncCount,
+        autoCompletedRecentCount,
+        activeWorkspacesCount: activeWorkspaceLabels.size,
+        generatedAt: nowIso,
+      },
+      pendingInteractions,
+      connectedClusters,
+      standaloneWorks,
+      recentAutonomousFeed,
+      sessionBindings,
+      coordinatorSessions,
+      installedPacks,
+    }
+  }
+
+  bindSession(req: WorkSessionBindRequest): WorkSessionBindResponse {
+    const { kernel } = this.ensureOpen()
+    if (req.action !== 'bind' && req.action !== 'unbind') {
+      throw new WorkKernelError('ERR_INVALID_INPUT', "action must be 'bind' or 'unbind'")
+    }
+    const sessionId = optStr(req.sessionId)
+    if (!sessionId) {
+      throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: sessionId')
+    }
+    const actor = optStr(req.actor) ?? 'human'
+
+    if (req.action === 'bind') {
+      const workId = optStr(req.workId) as WorkId | undefined
+      if (!workId) {
+        throw new WorkKernelError('ERR_INVALID_INPUT', "action 'bind' requires field: workId")
+      }
+      const mode: SubscriptionMode =
+        req.mode === 'ask_only' || req.mode === 'review_sync' ? req.mode : 'direct'
+      kernel.bindSessionToWork(sessionId, workId, { mode, actor })
+      return {
+        ok: true,
+        action: 'bind',
+        sessionId,
+        workId,
+        bound: true,
+        sessionBindings: this.readSessionBindingsMap(kernel),
+      }
+    }
+
+    kernel.unbindSessionFromWork(sessionId, { actor })
+    return {
+      ok: true,
+      action: 'unbind',
+      sessionId,
+      workId: null,
+      bound: false,
+      sessionBindings: this.readSessionBindingsMap(kernel),
+    }
+  }
+
+  getCoordinator(query: WorkCoordinatorQuery = {}): WorkCoordinatorResponse {
+    const { kernel } = this.ensureOpen()
+    const scopeKey = optStr(query.scopeKey)
+    const coordinatorSessions = this.readCoordinatorSessionsMap(kernel)
+    if (scopeKey) {
+      const found = kernel.getCoordinatorSession(scopeKey)
+      return {
+        ok: true,
+        scopeKey: found?.scopeKey ?? scopeKey,
+        sessionId: found?.sessionId ?? null,
+        coordinatorSessions,
+      }
+    }
+    return {
+      ok: true,
+      coordinatorSessions,
+    }
+  }
+
+  setCoordinator(req: WorkCoordinatorRequest): WorkCoordinatorResponse {
+    const { kernel } = this.ensureOpen()
+    const scopeKey = optStr(req.scopeKey)
+    const sessionId = optStr(req.sessionId)
+    if (!scopeKey || !sessionId) {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        'Missing required fields: scopeKey and sessionId',
+      )
+    }
+    const res = kernel.setCoordinatorSession(scopeKey, sessionId, {
+      rotate: req.rotate === true,
+      actor: optStr(req.actor) ?? 'human',
+    })
+    return {
+      ok: true,
+      scopeKey: res.scopeKey,
+      sessionId: res.sessionId,
+      previousSessionId: res.previousSessionId,
+      rotated: res.rotated,
+      coordinatorSessions: this.readCoordinatorSessionsMap(kernel),
+    }
+  }
+
+  listPacks(): WorkPacksResponse {
+    const { kernel } = this.ensureOpen()
+    return {
+      ok: true,
+      installedPacks: kernel.listCapabilityPacks(),
+    }
+  }
+
+  mutatePack(req: WorkPacksMutateRequest): WorkPacksResponse {
+    const { kernel } = this.ensureOpen()
+    if (req.action !== 'install' && req.action !== 'uninstall') {
+      throw new WorkKernelError('ERR_INVALID_INPUT', "action must be 'install' or 'uninstall'")
+    }
+    const packId = parseCapabilityPackId(req.packId)
+    if (!packId) {
+      throw new WorkKernelError(
+        'ERR_INVALID_INPUT',
+        `Invalid packId '${String(req.packId)}'. Allowed: ${WORK_CAPABILITY_PACK_IDS.join(', ')}`,
+      )
+    }
+    const installedPacks =
+      req.action === 'install'
+        ? kernel.installCapabilityPack(packId)
+        : kernel.uninstallCapabilityPack(packId)
+    return {
+      ok: true,
+      action: req.action,
+      packId,
+      installedPacks,
+    }
+  }
+}
+
+const CAUSAL_BRIDGE_EDGE_KINDS: ReadonlySet<EdgeKind> = new Set([
+  'blocks',
+  'supersedes',
+  'contradicts',
+])
+
+const DESTRUCTIVE_PERMISSION_RE =
+  /\b(rm|rmdir|del|drop|truncate|reset\s+--hard|push\s+--force|git\s+clean|kill|shutdown|reboot|format|chmod\s+777)\b/i
+const READ_PERMISSION_TOOL_RE = /^(read|list|search|grep|glob|find|inspect|view|get|stat)/i
+
+function inferPermissionRiskLevel(
+  perm: HostPendingPermissionSummary,
+): 'destructive' | 'write' | 'read' {
+  const combined = `${perm.toolName} ${perm.command ?? ''} ${perm.reason ?? ''}`
+  if (DESTRUCTIVE_PERMISSION_RE.test(combined)) return 'destructive'
+  if (READ_PERMISSION_TOOL_RE.test(perm.toolName) && !perm.command) return 'read'
+  return 'write'
+}
+
+function deriveWorkspaceLabelFromCwd(cwd: string | undefined): string | null {
+  if (!cwd) return null
+  const trimmed = cwd.trim().replace(/[\\/]+$/, '')
+  if (!trimmed) return null
+  const name = basename(trimmed)
+  return name.length > 0 ? name : trimmed
+}
+
+function deriveWorkspaceLabelForWork(
+  work: Work,
+  mount: WorkMountDto | null,
+  session?: HostSessionSummary,
+): string | null {
+  if (work.projectKey && work.projectKey.trim().length > 0) {
+    return work.projectKey.trim()
+  }
+  if (mount && mount.driver !== 'null' && mount.rootPath.trim().length > 0) {
+    return deriveWorkspaceLabelFromCwd(mount.rootPath)
+  }
+  if (Array.isArray(work.traits.workspaces)) {
+    const first = work.traits.workspaces.find(
+      (item): item is string => typeof item === 'string' && item.trim().length > 0,
+    )
+    if (first) return first.trim()
+  }
+  return deriveWorkspaceLabelFromCwd(session?.cwd)
+}
+
+function deriveWorkspacesListForWork(
+  work: Work,
+  mount: WorkMountDto | null,
+  session?: HostSessionSummary,
+): readonly string[] {
+  const set = new Set<string>()
+  if (work.projectKey && work.projectKey.trim().length > 0) {
+    set.add(work.projectKey.trim())
+  }
+  if (mount && mount.driver !== 'null' && mount.rootPath.trim().length > 0) {
+    const label = deriveWorkspaceLabelFromCwd(mount.rootPath)
+    if (label) set.add(label)
+  }
+  if (Array.isArray(work.traits.workspaces)) {
+    for (const item of work.traits.workspaces) {
+      if (typeof item === 'string' && item.trim().length > 0) {
+        set.add(item.trim())
+      }
+    }
+  }
+  if (set.size === 0 && session?.cwd) {
+    const label = deriveWorkspaceLabelFromCwd(session.cwd)
+    if (label) set.add(label)
+  }
+  return [...set]
+}
+
+function workMatchesWorkspaceFilter(
+  work: Work,
+  mountsById: ReadonlyMap<string, WorkMountDto>,
+  filterKey: string,
+): boolean {
+  const target = filterKey.trim().toLowerCase()
+  if (work.projectKey && work.projectKey.trim().toLowerCase() === target) return true
+  const mount = work.workspaceMountId ? (mountsById.get(work.workspaceMountId) ?? null) : null
+  const mountLabel = mount && mount.driver !== 'null' ? deriveWorkspaceLabelFromCwd(mount.rootPath) : null
+  if (mountLabel && mountLabel.toLowerCase() === target) return true
+  if (Array.isArray(work.traits.workspaces)) {
+    for (const item of work.traits.workspaces) {
+      if (typeof item === 'string' && item.trim().toLowerCase() === target) return true
+    }
+  }
+  return false
+}
+
+function getDownstreamBlockedTitles(
+  kernel: WorkKernel,
+  worksById: ReadonlyMap<WorkId, Work>,
+  workId: WorkId,
+): string[] {
+  const edges = kernel.listEdges(workId, { direction: 'out', kind: 'blocks' })
+  const titles: string[] = []
+  for (const edge of edges) {
+    const downstream = worksById.get(edge.toId)
+    if (downstream && !isTerminalWorkStatus(downstream.status)) {
+      titles.push(downstream.title)
+    }
+  }
+  return titles
+}
+
+function localizeWorkStatusZh(status: string): string {
+  switch (status) {
+    case 'shaping':
+      return '构思中'
+    case 'ready':
+      return '待开始'
+    case 'active':
+      return '进行中'
+    case 'blocked':
+      return '已阻塞'
+    case 'review':
+      return '待验收'
+    case 'done':
+      return '已完成'
+    case 'superseded':
+      return '已替换为新方案'
+    case 'composted':
+      return '已归档清理'
+    default:
+      return status
+  }
+}
+
+function localizeCardActionLabel(actionId: string, fallback: string): string {
+  switch (actionId) {
+    case 'approve':
+      return '确认通过'
+    case 'redirect':
+      return '退回调整'
+    case 'defer':
+      return '暂缓处理'
+    case 'takeover':
+      return '接管处理'
+    case 'supersede':
+      return '替换为新方案'
+    case 'compost':
+      return '归档清理'
+    case 'ask_followup':
+      return '追问细节'
+    default:
+      return fallback
+  }
+}
+
+function formatBridgeFeedEvent(
+  ev: WorkEvent,
+  worksById: ReadonlyMap<WorkId, Work>,
+  mountsById: ReadonlyMap<string, WorkMountDto>,
+): WorkBridgeFeedItemDto | null {
+  const work = ev.workId ? worksById.get(ev.workId) : undefined
+  const title = work?.title ?? (typeof ev.payload.title === 'string' ? ev.payload.title : undefined)
+  const mount =
+    work?.workspaceMountId ? (mountsById.get(work.workspaceMountId) ?? null) : null
+  const workspaceLabel = work ? deriveWorkspaceLabelForWork(work, mount) : null
+  const sessionId = typeof ev.payload.sessionId === 'string' ? ev.payload.sessionId : undefined
+
+  const base = {
+    id: ev.id,
+    ts: ev.ts,
+    ...(work ? { workId: work.id, workTitle: work.title } : ev.workId ? { workId: ev.workId } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(workspaceLabel ? { workspaceLabel } : {}),
+  }
+
+  switch (ev.type) {
+    case 'work.created':
+      return { ...base, kind: 'work', summary: title ? `新建事项「${title}」` : '新建了一项工作事项' }
+    case 'work.status_changed': {
+      const toStatus = typeof ev.payload.to === 'string' ? localizeWorkStatusZh(ev.payload.to) : ''
+      return {
+        ...base,
+        kind: 'work',
+        summary: title ? `事项「${title}」已变更为${toStatus}` : `事项状态已变更为${toStatus}`,
+      }
+    }
+    case 'work.updated':
+      return {
+        ...base,
+        kind: 'work',
+        summary: title ? `更新了事项「${title}」的内容说明` : '更新了事项说明',
+      }
+    case 'work.unblocked':
+      return {
+        ...base,
+        kind: 'work',
+        summary: title ? `上游已完成，事项「${title}」已解除阻塞` : '下游阻塞事项已自动解除',
+      }
+    case 'work.superseded':
+      return {
+        ...base,
+        kind: 'work',
+        summary: title ? `事项「${title}」已由新方案替代` : '旧方案已替换为新方案',
+      }
+    case 'work.composted':
+      return {
+        ...base,
+        kind: 'work',
+        summary: title ? `事项「${title}」已归档清理` : '已归档清理过期事项',
+      }
+    case 'artifact.recorded': {
+      const artTitle = typeof ev.payload.title === 'string' ? ev.payload.title : ''
+      return {
+        ...base,
+        kind: 'work',
+        summary: title
+          ? artTitle
+            ? `事项「${title}」记录了成果「${artTitle}」`
+            : `事项「${title}」记录了新成果`
+          : '记录了新的阶段成果',
+      }
+    }
+    case 'edge.added':
+      return {
+        ...base,
+        kind: 'work',
+        summary: title ? `已为事项「${title}」建立依赖关系` : '已建立事项间的关联依赖',
+      }
+    case 'edge.removed':
+      return {
+        ...base,
+        kind: 'work',
+        summary: title ? `已移除事项「${title}」的关联依赖` : '已移除事项间的关联依赖',
+      }
+    case 'workspace.mounted':
+      return {
+        ...base,
+        kind: 'system',
+        summary: title ? `事项「${title}」已关联工作目录` : '已为事项关联工作目录',
+      }
+    case 'workspace.unmounted':
+      return {
+        ...base,
+        kind: 'system',
+        summary: title ? `事项「${title}」已取消关联工作目录` : '已取消事项目录关联',
+      }
+    case 'session.bound':
+      return {
+        ...base,
+        kind: 'session',
+        summary: title ? `已将对话关联到事项「${title}」` : '已将对话关联到工作事项',
+      }
+    case 'session.unbound':
+      return {
+        ...base,
+        kind: 'session',
+        summary: title ? `已取消对话与事项「${title}」的关联` : '已取消对话的事项关联',
+      }
+    case 'coordinator.updated':
+      return {
+        ...base,
+        kind: 'session',
+        summary: '已启动规划助手会话窗口',
+      }
+    case 'coordinator.rotated':
+      return {
+        ...base,
+        kind: 'session',
+        summary: '已刷新规划助手为全新干净窗口',
+      }
+    case 'signal.human_action':
+      return {
+        ...base,
+        kind: 'work',
+        summary: title ? `已确认处理事项「${title}」` : '已完成人工确认操作',
+      }
+    case 'cadence.reawakened':
+      return {
+        ...base,
+        kind: 'system',
+        summary: title ? `事项「${title}」已到例行或复习时间，重新提醒` : '有到期事项已重新提醒',
+      }
+    case 'life.checkin':
+      return {
+        ...base,
+        kind: 'work',
+        summary: title ? `已完成事项「${title}」本次打卡` : '已完成习惯打卡记录',
+      }
+    default:
+      return null
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2923,7 +4029,7 @@ function parseArtifactKindListParams(searchParams: URLSearchParams): WorkArtifac
 // ---------------------------------------------------------------------------
 
 /**
- * Creates a Fetch API handler serving all 18 exact-path `/api/metis/work/*` routes.
+ * Creates a Fetch API handler serving all 22 exact-path `/api/metis/work/*` routes.
  *
  * Critical 404 invariant: Missing Work / Artifact / Run / Edge resources ALWAYS return
  * HTTP `404` with `{ ok: false, code: "ERR_NOT_FOUND", error: "..." }` so Desktop's
@@ -3149,6 +4255,11 @@ export function createWorkFetchHandler(
                 })()
             : undefined
 
+        if (body.lockSpec !== undefined && typeof body.lockSpec !== 'boolean') {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'lockSpec must be a boolean')
+        }
+        const workspaces = parseStringArrayField(body.workspaces, 'workspaces')
+
         const updateReq: WorkUpdateRequest = {
           workId,
           title: typeof body.title === 'string' ? body.title : undefined,
@@ -3166,6 +4277,8 @@ export function createWorkFetchHandler(
           priorityScore,
           ttlAt: body.ttlAt === null ? null : optStr(body.ttlAt),
           expectedRevision,
+          lockSpec: typeof body.lockSpec === 'boolean' ? body.lockSpec : undefined,
+          workspaces,
           actor: optStr(body.actor),
           override: parseGuardOverrideField(body.override),
         }
@@ -3663,6 +4776,100 @@ export function createWorkFetchHandler(
           actor: optStr(body.actor),
         }
         return jsonResponse(await service.evolve(evolveReq))
+      }
+
+      // 20. GET /api/metis/work/bridge
+      if (pathname === METIS_WORK_ROUTES.bridge && method === 'GET') {
+        const projectKey = optStr(
+          url.searchParams.get('projectKey') ?? url.searchParams.get('project'),
+        )
+        const includeTerminal = parseBoolFlag(url.searchParams.get('includeTerminal')) === true
+        return jsonResponse(await service.getBridge({ projectKey, includeTerminal }))
+      }
+
+      // 21. POST /api/metis/work/bind
+      if (pathname === METIS_WORK_ROUTES.bind && method === 'POST') {
+        const body = await readJsonObject(request)
+        const rawAction = body.action ?? body.op
+        const action = rawAction === 'bind' || rawAction === 'unbind' ? rawAction : undefined
+        if (!action) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', "action must be 'bind' or 'unbind'")
+        }
+        const sessionId = optStr(body.sessionId)
+        if (!sessionId) {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'Missing required field: sessionId')
+        }
+        const workId = optStr(body.workId ?? body.id) as WorkId | undefined
+        const rawMode = optStr(body.mode)
+        if (rawMode && rawMode !== 'direct' && rawMode !== 'ask_only' && rawMode !== 'review_sync') {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            `Invalid subscription mode '${rawMode}'`,
+          )
+        }
+        const bindReq: WorkSessionBindRequest = {
+          action,
+          sessionId,
+          ...(workId !== undefined ? { workId } : {}),
+          ...(rawMode !== undefined ? { mode: rawMode as WorkSessionBindRequest['mode'] } : {}),
+          actor: optStr(body.actor),
+        }
+        return jsonResponse(service.bindSession(bindReq))
+      }
+
+      // 22. GET / POST /api/metis/work/coordinator
+      if (pathname === METIS_WORK_ROUTES.coordinator && method === 'GET') {
+        const scopeKey = optStr(url.searchParams.get('scopeKey') ?? url.searchParams.get('scope'))
+        return jsonResponse(service.getCoordinator({ scopeKey }))
+      }
+      if (pathname === METIS_WORK_ROUTES.coordinator && method === 'POST') {
+        const body = await readJsonObject(request)
+        const scopeKey = optStr(body.scopeKey ?? body.scope)
+        const sessionId = optStr(body.sessionId)
+        if (!scopeKey || !sessionId) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            'Missing required fields: scopeKey and sessionId',
+          )
+        }
+        if (body.rotate !== undefined && typeof body.rotate !== 'boolean') {
+          throw new WorkKernelError('ERR_INVALID_INPUT', 'rotate must be a boolean')
+        }
+        const coordReq: WorkCoordinatorRequest = {
+          scopeKey,
+          sessionId,
+          rotate: body.rotate === true,
+          actor: optStr(body.actor),
+        }
+        return jsonResponse(service.setCoordinator(coordReq))
+      }
+
+      // 23. GET / POST /api/metis/work/packs
+      if (pathname === METIS_WORK_ROUTES.packs && method === 'GET') {
+        return jsonResponse(service.listPacks())
+      }
+      if (pathname === METIS_WORK_ROUTES.packs && method === 'POST') {
+        const body = await readJsonObject(request)
+        const action =
+          body.action === 'install' || body.action === 'uninstall' ? body.action : undefined
+        if (!action) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            "action must be 'install' or 'uninstall'",
+          )
+        }
+        const packId = parseCapabilityPackId(body.packId)
+        if (!packId) {
+          throw new WorkKernelError(
+            'ERR_INVALID_INPUT',
+            `Invalid packId '${String(body.packId)}'. Allowed: ${WORK_CAPABILITY_PACK_IDS.join(', ')}`,
+          )
+        }
+        const packReq: WorkPacksMutateRequest = {
+          action,
+          packId,
+        }
+        return jsonResponse(service.mutatePack(packReq))
       }
 
       return jsonResponse({ ok: false, code: 'NOT_FOUND', error: `Unknown Work route: ${pathname}` }, 404)

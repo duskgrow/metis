@@ -25,6 +25,7 @@ import type {
   SlashCommandListResponse,
 } from "@metis/protocol/runtime";
 import type {
+  CapabilityPackId,
   WorkActionRequest,
   WorkActionResponse,
   WorkArtifactReadQuery,
@@ -35,6 +36,11 @@ import type {
   WorkAskResponse,
   WorkAskStatusQuery,
   WorkAskStatusResponse,
+  WorkBridgeQuery,
+  WorkBridgeResponse,
+  WorkCoordinatorQuery,
+  WorkCoordinatorRequest,
+  WorkCoordinatorResponse,
   WorkCreateRequest,
   WorkCreateResponse,
   WorkDetailResponse,
@@ -59,10 +65,15 @@ import type {
   WorkListResponse,
   WorkMountRequest,
   WorkMountResponse,
+  WorkPacksResponse,
   WorkRecallQuery,
   WorkRecallResponse,
+  WorkSessionBindRequest,
+  WorkSessionBindResponse,
   WorkUpdateRequest,
   WorkUpdateResponse,
+  WorkspaceFileWriteRequest,
+  WorkspaceFileWriteResponse,
 } from "@metis/protocol/work";
 import type {
   ApprovalDecision,
@@ -731,6 +742,9 @@ export interface ElectronDesktopApi {
       startLine?: number;
       endLine?: number;
     }): RpcRes;
+    writeFile?(
+      req: { readonly nodeId: string } & WorkspaceFileWriteRequest,
+    ): RpcRes<WorkspaceFileWriteResponse>;
   };
   readonly terminal?: {
     open(req: {
@@ -820,6 +834,34 @@ export interface ElectronDesktopApi {
     evolve?(
       req: { readonly nodeId: string } & WorkEvolveRequest,
     ): RpcRes<WorkEvolveResponse>;
+    bridge?(
+      req: { readonly nodeId: string } & WorkBridgeQuery,
+    ): RpcRes<
+      WorkBridgeResponse & { readonly supported?: boolean; readonly reason?: string }
+    >;
+    bind?(
+      req: { readonly nodeId: string } & WorkSessionBindRequest,
+    ): RpcRes<WorkSessionBindResponse>;
+    coordinator?(
+      req: {
+        readonly nodeId: string;
+        readonly op?: "get" | "set";
+      } & WorkCoordinatorQuery &
+        Partial<WorkCoordinatorRequest>,
+    ): RpcRes<
+      WorkCoordinatorResponse & {
+        readonly supported?: boolean;
+        readonly reason?: string;
+      }
+    >;
+    packs?(req: {
+      readonly nodeId: string;
+      readonly op?: "list" | "mutate";
+      readonly action?: "install" | "uninstall";
+      readonly packId?: CapabilityPackId;
+    }): RpcRes<
+      WorkPacksResponse & { readonly supported?: boolean; readonly reason?: string }
+    >;
   };
   readonly stream?: {
     onBatch(listener: (batch: ElectronStreamBatch) => void): () => void;

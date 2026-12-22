@@ -1,4 +1,7 @@
 import type {
+  BridgePendingInteractionDto,
+  CapabilityPackDto,
+  CapabilityPackId,
   DesktopSnapshot,
   FixtureName,
   RendererBridge,
@@ -12,7 +15,17 @@ import type {
   WorkAskRequest,
   WorkAskResponse,
   WorkAskStatusResponse,
+  WorkBridgeClusterDto,
+  WorkBridgeFeedItemDto,
+  WorkBridgeNodeDto,
+  WorkBridgeQuery,
+  WorkBridgeResponse,
+  WorkBridgeSessionSummaryDto,
+  WorkBridgeSubagentSummaryDto,
   WorkCompiledBootContextDto,
+  WorkCoordinatorQuery,
+  WorkCoordinatorRequest,
+  WorkCoordinatorResponse,
   WorkCreateRequest,
   WorkCreateResponse,
   WorkDetailResponse,
@@ -46,10 +59,14 @@ import type {
   WorkMountId,
   WorkMountRequest,
   WorkMountResponse,
+  WorkPacksMutateRequest,
+  WorkPacksResponse,
   WorkReadyFrontierEntryDto,
   WorkRecordDto,
   WorkRunDto,
   WorkRunId,
+  WorkSessionBindRequest,
+  WorkSessionBindResponse,
   WorkStatus,
 } from "./types";
 
@@ -62,8 +79,43 @@ interface MockWorkDataset {
   events: WorkEventDto[];
   mounts: Record<string, WorkMountDto>;
   qaAnswers: Record<string, { answer: string; workId: WorkId }>;
+  sessionBindings: Record<string, WorkId>;
+  coordinatorSessions: Record<string, string>;
+  installedPacks: CapabilityPackDto[];
   nextSeq: number;
   nextId: number;
+}
+
+function buildDefaultMockPacks(updatedAt: string): CapabilityPackDto[] {
+  return [
+    {
+      id: "code_workspace",
+      name: "代码与工作区",
+      description: "在事项主页中查看关联代码目录、文件与改动对比，并支持直接编辑保存",
+      defaultInstalled: true,
+      installed: true,
+      slots: ["work_home_files", "work_home_diff", "work_home_worktrees"],
+      updatedAt,
+    },
+    {
+      id: "spaced_review",
+      name: "间隔复习",
+      description: "为学习类事项提供记忆保持曲线与到期复习队列",
+      defaultInstalled: false,
+      installed: false,
+      slots: ["work_cadence_review", "bridge_review_reminder"],
+      updatedAt,
+    },
+    {
+      id: "recurring_habits",
+      name: "周期打卡",
+      description: "为日常习惯与周期性事项提供温和提醒与连续记录",
+      defaultInstalled: false,
+      installed: false,
+      slots: ["work_cadence_recurring", "bridge_checkin_reminder"],
+      updatedAt,
+    },
+  ];
 }
 
 const EMPTY_COUNTS: Record<WorkStatus, number> = {
@@ -1085,6 +1137,20 @@ function createRichMockDataset(): MockWorkDataset {
       config: { branch: "feat/desktop-native-v2" },
       createdAt: "2026-12-18T09:00:00.000Z",
     },
+    mnt_metis_core: {
+      id: "mnt_metis_core",
+      driver: "git",
+      rootPath: "~/project/metis-core",
+      config: { branch: "main" },
+      createdAt: "2026-12-17T08:00:00.000Z",
+    },
+    mnt_metis_docs: {
+      id: "mnt_metis_docs",
+      driver: "folder",
+      rootPath: "~/project/metis-docs",
+      config: {},
+      createdAt: "2026-12-19T08:00:00.000Z",
+    },
   };
 
   const works: WorkRecordDto[] = [
@@ -1499,6 +1565,123 @@ function createRichMockDataset(): MockWorkDataset {
       createdAt: "2026-11-15T10:00:00.000Z",
       updatedAt: "2026-12-05T18:00:00.000Z",
     },
+    {
+      id: "wrk_bridge_core",
+      title: "梳理 Work 核心接口",
+      summary: "统一控制室汇总、事项关联与能力包开关协议，并保持老版本节点兼容",
+      livingSpec:
+        "整理控制室汇总接口、对话关联接口、协调对话接口与工作区文件安全保存接口，确保桌面端、终端端和移动端共用同一份类型定义。",
+      status: "done",
+      cadence: "once",
+      cadenceState: {},
+      autonomy: "auto",
+      prototypeMode: false,
+      workspaceMountId: "mnt_metis_core",
+      projectKey: "metis-core",
+      acceptance: [
+        "控制室汇总接口返回待处理事项、关联进展与最近动态",
+        "文件保存支持冲突检测，避免覆盖外部改动",
+      ],
+      anchors: [{ kind: "file_exists", target: "packages/protocol/src/work.ts" }],
+      traits: { domain: "bridge", workspaces: ["metis-core"] },
+      priorityScore: 88,
+      ttlAt: null,
+      revision: 3,
+      createdAt: daysAgo(4),
+      updatedAt: hoursAgo(6),
+    },
+    {
+      id: "wrk_bridge_desktop",
+      title: "重写 Metis 桌面端",
+      summary: "落地控制室总览、对话与事项联动、文件直接编辑与子代理实时状态栏",
+      livingSpec:
+        "将桌面端顶部事项入口升级为清晰易懂的控制室，在对话头部显示当前关联的事项，并支持在文件面板里直接编辑、保存并自动刷新改动视图。",
+      status: "active",
+      cadence: "once",
+      cadenceState: {},
+      autonomy: "observe",
+      prototypeMode: false,
+      workspaceMountId: "mnt_metis_repo",
+      projectKey: "metis-desktop",
+      acceptance: [
+        "控制室清晰展示待你确认项、跨目录事项组与近期动态",
+        "支持在文件面板中直接编辑并安全保存，冲突时不静默覆盖",
+        "子代理运行状态、耗时、模型和停止操作一目了然",
+      ],
+      anchors: [{ kind: "file_exists", target: "apps/desktop/renderer/App.tsx" }],
+      traits: { domain: "bridge", workspaces: ["metis-desktop", "metis-core"] },
+      priorityScore: 92,
+      ttlAt: null,
+      revision: 4,
+      createdAt: daysAgo(3),
+      updatedAt: hoursAgo(1),
+    },
+    {
+      id: "wrk_bridge_docs",
+      title: "更新跨端接入文档",
+      summary: "同步桌面端、终端端与移动端接入控制室与能力包的说明文档",
+      livingSpec:
+        "在桌面端核心交互定型后，补充跨端接入指南、常见问题与老版本宿主兼容说明。",
+      status: "shaping",
+      cadence: "once",
+      cadenceState: {},
+      autonomy: "observe",
+      prototypeMode: false,
+      workspaceMountId: "mnt_metis_docs",
+      projectKey: "metis-docs",
+      acceptance: ["完成桌面端与移动端接入示例", "通过文档链接与格式校验"],
+      anchors: [],
+      traits: { domain: "bridge", workspaces: ["metis-docs"] },
+      priorityScore: 76,
+      ttlAt: null,
+      revision: 1,
+      createdAt: daysAgo(2),
+      updatedAt: hoursAgo(5),
+    },
+    {
+      id: "wrk_bridge_knowledge",
+      title: "系统梳理知识体系",
+      summary: "整理日常技术笔记与阅读摘录，建立清晰的主题索引",
+      livingSpec:
+        "无需绑定代码目录，按主题归纳常用架构模式、性能排查清单与长期阅读收获。",
+      status: "active",
+      cadence: "once",
+      cadenceState: {},
+      autonomy: "off",
+      prototypeMode: false,
+      workspaceMountId: null,
+      projectKey: null,
+      acceptance: ["完成 3 个核心主题的目录整理"],
+      anchors: [],
+      traits: { domain: "bridge" },
+      priorityScore: 60,
+      ttlAt: null,
+      revision: 2,
+      createdAt: daysAgo(5),
+      updatedAt: hoursAgo(8),
+    },
+    {
+      id: "wrk_bridge_personal",
+      title: "筹备个人计划",
+      summary: "规划下一季度的学习安排、阅读书单与阶段目标",
+      livingSpec:
+        "把下一季度的重点目标拆成可执行的小步骤，按周回顾进展并随时调整节奏。",
+      status: "shaping",
+      cadence: "once",
+      cadenceState: {},
+      autonomy: "off",
+      prototypeMode: false,
+      workspaceMountId: null,
+      projectKey: null,
+      acceptance: ["确定季度重点清单与每周回顾时间"],
+      anchors: [],
+      traits: { domain: "bridge" },
+      priorityScore: 46,
+      ttlAt: null,
+      revision: 1,
+      createdAt: daysAgo(2),
+      updatedAt: hoursAgo(12),
+    },
   ];
 
   const edges: WorkEdgeDto[] = [
@@ -1536,6 +1719,20 @@ function createRichMockDataset(): MockWorkDataset {
       kind: "blocks",
       reason: "前置基础概念已掌握，解锁下一前置前沿主题",
       createdAt: daysAgo(8),
+    },
+    {
+      fromId: "wrk_bridge_core",
+      toId: "wrk_bridge_desktop",
+      kind: "blocks",
+      reason: "桌面端控制室直接复用已定型的核心协议与客户端接口",
+      createdAt: daysAgo(3),
+    },
+    {
+      fromId: "wrk_bridge_desktop",
+      toId: "wrk_bridge_docs",
+      kind: "blocks",
+      reason: "桌面端交互落稳后同步更新跨端接入文档",
+      createdAt: daysAgo(2),
     },
   ];
 
@@ -1778,6 +1975,8 @@ function createRichMockDataset(): MockWorkDataset {
     },
   ];
 
+  const nowIso = new Date(nowMs).toISOString();
+
   return {
     works,
     edges,
@@ -1787,6 +1986,14 @@ function createRichMockDataset(): MockWorkDataset {
     events,
     mounts,
     qaAnswers: {},
+    sessionBindings: {
+      "s-1": "wrk_bridge_desktop",
+    },
+    coordinatorSessions: {
+      "bridge:local": "s-1",
+      "work:wrk_bridge_desktop": "s-1",
+    },
+    installedPacks: buildDefaultMockPacks(nowIso),
     nextSeq: 11,
     nextId: 100,
   };
@@ -1802,8 +2009,432 @@ function createEmptyMockDataset(): MockWorkDataset {
     events: [],
     mounts: {},
     qaAnswers: {},
+    sessionBindings: {},
+    coordinatorSessions: {},
+    installedPacks: buildDefaultMockPacks(new Date().toISOString()),
     nextSeq: 1,
     nextId: 1,
+  };
+}
+
+function extractWorkWorkspaces(
+  work: WorkRecordDto,
+  mount: WorkMountDto | null,
+): string[] {
+  const out: string[] = [];
+  const raw = work.traits.workspaces;
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string" && item.trim() && !out.includes(item.trim())) {
+        out.push(item.trim());
+      }
+    }
+  }
+  if (work.projectKey && !out.includes(work.projectKey)) {
+    out.push(work.projectKey);
+  }
+  if (mount?.rootPath) {
+    const base = mount.rootPath.split(/[/\\]/).filter(Boolean).pop();
+    if (base && !out.includes(base)) out.push(base);
+  }
+  return out;
+}
+
+function buildBridgeFromDataset(
+  dataset: MockWorkDataset,
+  opts?: WorkBridgeQuery,
+): WorkBridgeResponse {
+  const nowIso = new Date().toISOString();
+  const projectFilter = opts?.projectKey ?? opts?.project;
+  const includeTerminal = opts?.includeTerminal === true;
+  const worksById = new Map<WorkId, WorkRecordDto>(
+    dataset.works.map((w) => [w.id, w]),
+  );
+
+  const visibleWorks = dataset.works.filter((w) => {
+    if (
+      !includeTerminal &&
+      (w.status === "superseded" || w.status === "composted")
+    ) {
+      return false;
+    }
+    if (projectFilter && w.projectKey !== projectFilter) return false;
+    return true;
+  });
+
+  const sessionsForWork = (workId: WorkId): WorkBridgeSessionSummaryDto[] => {
+    const out: WorkBridgeSessionSummaryDto[] = [];
+    for (const [sid, boundWorkId] of Object.entries(dataset.sessionBindings)) {
+      if (boundWorkId !== workId) continue;
+      out.push({
+        sessionId: sid,
+        title: sid === "s-1" ? "重构桌面端控制室与文件直编" : `关联对话 ${sid}`,
+        state: sid === "s-1" ? "running" : "idle",
+        cwd: "~/project/metis",
+        engineId: "dsh",
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        lastActivityMs: Date.now() - 45_000,
+      });
+    }
+    return out;
+  };
+
+  const subagentsForWork = (workId: WorkId): WorkBridgeSubagentSummaryDto[] => {
+    if (workId !== "wrk_bridge_desktop") return [];
+    return [
+      {
+        sessionId: "sub-bridge-ui-1",
+        parentSessionId: "s-1",
+        label: "样式与令牌巡检",
+        state: "running",
+        mode: "one-shot",
+        model: "claude-sonnet-4-6",
+      },
+    ];
+  };
+
+  const buildNode = (work: WorkRecordDto): WorkBridgeNodeDto => {
+    const mount = work.workspaceMountId
+      ? (dataset.mounts[work.workspaceMountId] ?? null)
+      : null;
+    const workspaces = extractWorkWorkspaces(work, mount);
+    const childEdges = dataset.edges.filter(
+      (e) => e.kind === "parent_of" && e.fromId === work.id,
+    );
+    const childDone = childEdges.filter(
+      (e) => worksById.get(e.toId)?.status === "done",
+    ).length;
+    return {
+      work,
+      card: buildCardForWork(work, dataset),
+      mount,
+      workspaceLabel: workspaces[0] ?? null,
+      workspaces,
+      subtaskProgress: { done: childDone, total: childEdges.length },
+      boundSessions: sessionsForWork(work.id),
+      activeSubagents: subagentsForWork(work.id),
+    };
+  };
+
+  // Connected cross-workspace clusters (connected components with >= 2 works via edges)
+  const visibleIds = new Set<WorkId>(visibleWorks.map((w) => w.id));
+  const adjacency = new Map<WorkId, Set<WorkId>>();
+  for (const w of visibleWorks) adjacency.set(w.id, new Set());
+  for (const e of dataset.edges) {
+    if (!visibleIds.has(e.fromId) || !visibleIds.has(e.toId)) continue;
+    adjacency.get(e.fromId)!.add(e.toId);
+    adjacency.get(e.toId)!.add(e.fromId);
+  }
+
+  const visited = new Set<WorkId>();
+  const connectedClusters: WorkBridgeClusterDto[] = [];
+  const standaloneWorks: WorkBridgeNodeDto[] = [];
+
+  // Prioritize the flagship Bridge chain first when present
+  const orderedWorks = [...visibleWorks].sort((a, b) => {
+    const aBridge = a.traits.domain === "bridge" ? 0 : 1;
+    const bBridge = b.traits.domain === "bridge" ? 0 : 1;
+    return aBridge - bBridge || b.priorityScore - a.priorityScore;
+  });
+
+  for (const w of orderedWorks) {
+    if (visited.has(w.id)) continue;
+    const component: WorkRecordDto[] = [];
+    const queue: WorkId[] = [w.id];
+    visited.add(w.id);
+    while (queue.length > 0) {
+      const curId = queue.shift()!;
+      const cur = worksById.get(curId);
+      if (cur) component.push(cur);
+      for (const nextId of adjacency.get(curId) ?? []) {
+        if (!visited.has(nextId)) {
+          visited.add(nextId);
+          queue.push(nextId);
+        }
+      }
+    }
+    if (component.length <= 1) {
+      if (component[0]) standaloneWorks.push(buildNode(component[0]));
+      continue;
+    }
+    const compIds = new Set<WorkId>(component.map((item) => item.id));
+    const compEdges = dataset.edges.filter(
+      (e) => compIds.has(e.fromId) && compIds.has(e.toId),
+    );
+    const nodes = component.map(buildNode);
+    const workspaces = Array.from(
+      new Set(nodes.flatMap((n) => n.workspaces)),
+    );
+    const boundSessions = nodes.flatMap((n) => n.boundSessions);
+    const activeSubagents = nodes.flatMap((n) => n.activeSubagents);
+    const doneCount = component.filter((item) => item.status === "done").length;
+    const isFlagshipChain = compIds.has("wrk_bridge_desktop");
+    connectedClusters.push({
+      id: isFlagshipChain ? "cluster_bridge_metis" : `cluster_${component[0]!.id}`,
+      title: isFlagshipChain
+        ? "梳理 Work 核心接口 → 重写 Metis 桌面端 → 更新跨端接入文档"
+        : component.map((item) => item.title).slice(0, 2).join(" · "),
+      nodes,
+      edges: compEdges,
+      workspaces,
+      subtaskProgress: { done: doneCount, total: component.length },
+      boundSessions,
+      activeSubagents,
+    });
+  }
+
+  // Build up to 6-slot pendingInteractions (blocking first, everyday Chinese)
+  const pendingInteractions: BridgePendingInteractionDto[] = [];
+  const conflictWork = worksById.get("wrk_conflict_auth");
+  if (conflictWork && conflictWork.status === "blocked") {
+    const conflictCard = buildCardForWork(conflictWork, dataset);
+    pendingInteractions.push({
+      id: `pending_conflict_${conflictWork.id}`,
+      kind: "work_conflict",
+      source: {
+        workspaceLabel: "metis",
+        workId: conflictWork.id,
+        workTitle: conflictWork.title,
+      },
+      blocking: true,
+      prompt: "两个鉴权方案存在互斥冲突，需要你决定保留哪一套",
+      impact: "确认后将解除阻塞，并同步通知关联客户端",
+      payload: {
+        kind: "compare",
+        card: conflictCard,
+        peerWorkId: "wrk_peer_cookie",
+        peerWorkTitle: "沿用长连接 LaunchToken Cookie 兼容旧客户端",
+        conflictReason: "短期滚动凭据与静态 Cookie 策略无法同时生效",
+      },
+      actions: [
+        {
+          id: "resolve_keep_new",
+          label: "采用短期 Token",
+          style: "primary",
+          requiresConfirmation: true,
+        },
+        { id: "resolve_keep_old", label: "保留兼容方案", style: "secondary" },
+      ],
+      createdAt: conflictWork.updatedAt,
+    });
+  }
+
+  if (dataset.works.length > 0) {
+    pendingInteractions.push(
+      {
+        id: "pending_approval_s1",
+        kind: "session_approval",
+        source: {
+          workspaceLabel: "metis-desktop",
+          workId: "wrk_bridge_desktop",
+          workTitle: "重写 Metis 桌面端",
+          sessionId: "s-1",
+          sessionTitle: "重构桌面端控制室与文件直编",
+        },
+        blocking: true,
+        prompt: "执行桌面端界面回归检查命令",
+        impact: "将在本地工作区运行只读界面校验，不改动远程仓库",
+        payload: {
+          kind: "approval",
+          requestId: "apr-bridge-1",
+          toolName: "run_command",
+          command: "pnpm --filter @metis/desktop run verify:ui",
+          reason: "确认深浅主题与窄窗口布局无溢出",
+          riskLevel: "read",
+          options: [
+            { optionId: "allow_once", label: "允许本次", kind: "allow_once" },
+            { optionId: "allow_session", label: "本对话允许", kind: "allow_session" },
+            { optionId: "deny", label: "拒绝", kind: "deny" },
+          ],
+        },
+        actions: [
+          { id: "allow_once", label: "允许本次", style: "primary" },
+          { id: "deny", label: "拒绝", style: "danger" },
+        ],
+        createdAt: nowIso,
+      },
+      {
+        id: "pending_question_s1",
+        kind: "session_question",
+        source: {
+          workspaceLabel: "metis-desktop",
+          workId: "wrk_bridge_desktop",
+          workTitle: "重写 Metis 桌面端",
+          sessionId: "s-1",
+          sessionTitle: "重构桌面端控制室与文件直编",
+          subagentId: "sub-bridge-ui-1",
+          subagentTitle: "样式与令牌巡检",
+        },
+        blocking: true,
+        prompt: "文件面板直接编辑后，是否默认自动切到改动视图？",
+        impact: "仅影响个人操作习惯，可随时在设置中调整",
+        payload: {
+          kind: "choice",
+          requestId: "q-bridge-1",
+          prompt: "保存文件后的默认反馈方式",
+          options: [
+            { key: "toast", label: "轻提示并后台刷新改动", detail: "留在当前文件继续编辑" },
+            { key: "switch", label: "自动切换到改动标签", detail: "立即核对差异内容" },
+          ],
+        },
+        actions: [
+          { id: "toast", label: "留在当前文件", style: "primary" },
+          { id: "switch", label: "切换到改动", style: "secondary" },
+        ],
+        createdAt: nowIso,
+      },
+    );
+  }
+
+  const reviewWork = worksById.get("wrk_review_ipc");
+  if (reviewWork && reviewWork.status === "review") {
+    const reviewCard = buildCardForWork(reviewWork, dataset);
+    pendingInteractions.push({
+      id: `pending_review_${reviewWork.id}`,
+      kind: "work_review",
+      source: {
+        workspaceLabel: "metis",
+        workId: reviewWork.id,
+        workTitle: reviewWork.title,
+      },
+      blocking: false,
+      prompt: "桌面端接口兼容与界面自检已完成，等待你确认收口",
+      impact: "批准后将标记为已完成，并解锁后续移动端同步事项",
+      payload: {
+        kind: "review",
+        card: reviewCard,
+      },
+      actions: [
+        { id: "approve", label: "批准完成", style: "primary" },
+        { id: "redirect", label: "提出修改意见", style: "secondary" },
+      ],
+      createdAt: reviewWork.updatedAt,
+    });
+  }
+
+  if (dataset.works.length > 0) {
+    const desktopWork = worksById.get("wrk_bridge_desktop");
+    if (desktopWork) {
+      pendingInteractions.push({
+        id: "pending_review_bridge_docs",
+        kind: "work_review",
+        source: {
+          workspaceLabel: "metis-docs",
+          workId: "wrk_bridge_docs",
+          workTitle: "更新跨端接入文档",
+        },
+        blocking: false,
+        prompt: "已起草跨端接入文档提纲，可确认是否按此结构展开",
+        impact: "确认后助手将在后台补全全部接入示例",
+        payload: {
+          kind: "review",
+          card: buildCardForWork(
+            worksById.get("wrk_bridge_docs") ?? desktopWork,
+            dataset,
+          ),
+        },
+        actions: [
+          { id: "approve", label: "按提纲继续", style: "primary" },
+          { id: "defer", label: "稍后处理", style: "secondary" },
+        ],
+        createdAt: nowIso,
+      });
+    }
+    pendingInteractions.push({
+      id: "pending_form_personal",
+      kind: "session_elicitation",
+      source: {
+        workId: "wrk_bridge_personal",
+        workTitle: "筹备个人计划",
+      },
+      blocking: false,
+      prompt: "补充下季度每周固定回顾的时间段",
+      impact: "用于安排温和的每周节奏提醒",
+      payload: {
+        kind: "form",
+        requestId: "elic-bridge-1",
+        title: "每周回顾时间",
+        message: "选择最方便回顾个人计划的时段",
+        schema: {
+          type: "object",
+          properties: {
+            dayOfWeek: { type: "string", title: "星期", default: "周日晚上" },
+          },
+        },
+      },
+      actions: [
+        { id: "submit", label: "保存偏好", style: "primary" },
+        { id: "dismiss", label: "暂不设置", style: "secondary" },
+      ],
+      createdAt: nowIso,
+    });
+  }
+
+  const cappedPending = pendingInteractions.slice(0, 6);
+  const recentAutonomousFeed: WorkBridgeFeedItemDto[] =
+    dataset.works.length === 0
+      ? []
+      : [
+          {
+            id: "feed_bridge_1",
+            ts: new Date(Date.now() - 4 * 60_000).toISOString(),
+            kind: "subagent",
+            summary: "子代理「样式与令牌巡检」正在检查深浅双主题色彩对比度",
+            workId: "wrk_bridge_desktop",
+            workTitle: "重写 Metis 桌面端",
+            sessionId: "sub-bridge-ui-1",
+            workspaceLabel: "metis-desktop",
+          },
+          {
+            id: "feed_bridge_2",
+            ts: new Date(Date.now() - 18 * 60_000).toISOString(),
+            kind: "work",
+            summary: "事项「梳理 Work 核心接口」已完成，自动解除桌面端依赖阻塞",
+            workId: "wrk_bridge_core",
+            workTitle: "梳理 Work 核心接口",
+            workspaceLabel: "metis-core",
+          },
+          {
+            id: "feed_bridge_3",
+            ts: new Date(Date.now() - 42 * 60_000).toISOString(),
+            kind: "session",
+            summary: "对话已关联到「重写 Metis 桌面端」，改动将实时同步到事项进展",
+            workId: "wrk_bridge_desktop",
+            workTitle: "重写 Metis 桌面端",
+            sessionId: "s-1",
+            workspaceLabel: "metis-desktop",
+          },
+        ];
+
+  const activeWorkspaces = new Set<string>();
+  for (const c of connectedClusters) {
+    for (const ws of c.workspaces) activeWorkspaces.add(ws);
+  }
+  for (const n of standaloneWorks) {
+    for (const ws of n.workspaces) activeWorkspaces.add(ws);
+  }
+
+  return {
+    ok: true,
+    supported: true,
+    schemaVersion: 4,
+    telemetry: {
+      runningSessions: Object.keys(dataset.sessionBindings).length,
+      runningSubagents: dataset.works.length > 0 ? 1 : 0,
+      pendingBlockingCount: cappedPending.filter((p) => p.blocking).length,
+      pendingAsyncCount: cappedPending.filter((p) => !p.blocking).length,
+      autoCompletedRecentCount: dataset.works.filter((w) => w.status === "done").length,
+      activeWorkspacesCount: activeWorkspaces.size,
+      generatedAt: nowIso,
+    },
+    pendingInteractions: cappedPending,
+    connectedClusters,
+    standaloneWorks,
+    recentAutonomousFeed,
+    sessionBindings: { ...dataset.sessionBindings },
+    coordinatorSessions: { ...dataset.coordinatorSessions },
+    installedPacks: dataset.installedPacks.map((p) => ({ ...p })),
   };
 }
 
@@ -1821,6 +2452,7 @@ function buildHostStateFromDataset(
     works: dataset.works.map((w) => ({ ...w })),
     cardsByWorkId,
     graph: buildGraphFromDataset(dataset),
+    bridge: buildBridgeFromDataset(dataset),
     error: null,
     updatedAtMs: Date.now(),
   };
@@ -1873,6 +2505,12 @@ type MockWorkMethods = Pick<
   | "getWorkLens"
   | "recordWorkLifeCheckIn"
   | "evolveWork"
+  | "loadWorkBridge"
+  | "bindSessionToWork"
+  | "getWorkCoordinator"
+  | "setWorkCoordinator"
+  | "listWorkPacks"
+  | "mutateWorkPack"
 >;
 
 export function createMockWorkActions(
@@ -2158,6 +2796,25 @@ export function createMockWorkActions(
       const idx = ds.works.findIndex((w) => w.id === workId);
       if (idx === -1) return { ok: false, code: "ERR_NOT_FOUND", error: `Work not found: ${workId}` };
       const cur = ds.works[idx]!;
+      const isSpecLocked = cur.traits.specLocked === true;
+      if (
+        isSpecLocked &&
+        req.livingSpec !== undefined &&
+        req.livingSpec !== cur.livingSpec &&
+        req.lockSpec !== false
+      ) {
+        return {
+          ok: false,
+          code: "ERR_CONFLICT",
+          error: "该事项的方案说明已锁定，请先解锁后再修改",
+        };
+      }
+      const nextTraits: Record<string, unknown> = {
+        ...cur.traits,
+        ...(req.traits ?? {}),
+        ...(req.lockSpec !== undefined ? { specLocked: req.lockSpec } : {}),
+        ...(req.workspaces !== undefined ? { workspaces: [...req.workspaces] } : {}),
+      };
       const updated: WorkRecordDto = {
         ...cur,
         ...(req.title !== undefined ? { title: req.title } : {}),
@@ -2167,6 +2824,7 @@ export function createMockWorkActions(
         ...(req.cadence !== undefined ? { cadence: req.cadence } : {}),
         ...(req.projectKey !== undefined ? { projectKey: req.projectKey } : {}),
         ...(req.acceptance !== undefined ? { acceptance: [...req.acceptance] } : {}),
+        traits: nextTraits,
         revision: cur.revision + 1,
         updatedAt: new Date().toISOString(),
       };
@@ -2928,6 +3586,171 @@ export function createMockWorkActions(
         view: afterView,
       };
       return { ok: true, result };
+    },
+
+    async loadWorkBridge(nodeId, opts) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) {
+        const host = state.hosts.find((h) => h.id === nodeId);
+        if (host?.status === "offline") {
+          return { ok: false, code: "NOT_CONNECTED", error: "当前节点离线" };
+        }
+        return { ok: true, supported: false };
+      }
+      const bridge = buildBridgeFromDataset(ds, opts);
+      if (!state.workByNode) state.workByNode = {};
+      state.workByNode[nodeId] = {
+        ...(state.workByNode[nodeId] ?? buildHostStateFromDataset(ds)),
+        status: "ready",
+        bridge,
+        updatedAtMs: Date.now(),
+      };
+      emit();
+      return { ok: true, supported: true, bridge };
+    },
+
+    async bindSessionToWork(nodeId, req: WorkSessionBindRequest) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持对话关联事项",
+        };
+      }
+      const sid = req.sessionId.trim();
+      if (!sid) {
+        return { ok: false, code: "ERR_INVALID_INPUT", error: "缺少对话 ID" };
+      }
+      if (req.action === "bind") {
+        const workId = req.workId;
+        if (!workId || !ds.works.some((w) => w.id === workId)) {
+          return {
+            ok: false,
+            code: "ERR_NOT_FOUND",
+            error: `未找到目标事项: ${String(workId ?? "")}`,
+          };
+        }
+        ds.sessionBindings[sid] = workId;
+        syncNodeState(nodeId);
+        const result: WorkSessionBindResponse = {
+          ok: true,
+          action: "bind",
+          sessionId: sid,
+          workId,
+          bound: true,
+          sessionBindings: { ...ds.sessionBindings },
+        };
+        return { ok: true, result };
+      }
+      delete ds.sessionBindings[sid];
+      syncNodeState(nodeId);
+      const result: WorkSessionBindResponse = {
+        ok: true,
+        action: "unbind",
+        sessionId: sid,
+        workId: null,
+        bound: false,
+        sessionBindings: { ...ds.sessionBindings },
+      };
+      return { ok: true, result };
+    },
+
+    async getWorkCoordinator(nodeId, query?: WorkCoordinatorQuery) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) return { ok: true, supported: false };
+      const scopeKey = query?.scopeKey?.trim();
+      const data: WorkCoordinatorResponse = {
+        ok: true,
+        ...(scopeKey
+          ? {
+              scopeKey,
+              sessionId: ds.coordinatorSessions[scopeKey] ?? null,
+            }
+          : {}),
+        coordinatorSessions: { ...ds.coordinatorSessions },
+      };
+      return { ok: true, supported: true, data };
+    },
+
+    async setWorkCoordinator(nodeId, req: WorkCoordinatorRequest) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持协调对话",
+        };
+      }
+      const scopeKey = req.scopeKey.trim();
+      const sessionId = req.sessionId.trim();
+      if (!scopeKey || !sessionId) {
+        return {
+          ok: false,
+          code: "ERR_INVALID_INPUT",
+          error: "缺少协调范围或对话 ID",
+        };
+      }
+      const previousSessionId = ds.coordinatorSessions[scopeKey] ?? null;
+      ds.coordinatorSessions[scopeKey] = sessionId;
+      syncNodeState(nodeId);
+      const data: WorkCoordinatorResponse = {
+        ok: true,
+        scopeKey,
+        sessionId,
+        previousSessionId,
+        rotated: req.rotate === true && previousSessionId !== null && previousSessionId !== sessionId,
+        coordinatorSessions: { ...ds.coordinatorSessions },
+      };
+      return { ok: true, data };
+    },
+
+    async listWorkPacks(nodeId) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) return { ok: true, supported: false };
+      const data: WorkPacksResponse = {
+        ok: true,
+        installedPacks: ds.installedPacks.map((p) => ({ ...p })),
+      };
+      return { ok: true, supported: true, data };
+    },
+
+    async mutateWorkPack(nodeId, req: WorkPacksMutateRequest) {
+      const ds = ensureDataset(nodeId);
+      if (!ds) {
+        return {
+          ok: false,
+          code: "WORK_UNSUPPORTED",
+          error: "当前节点暂不支持能力包管理",
+        };
+      }
+      const packId: CapabilityPackId = req.packId;
+      const nowIso = new Date().toISOString();
+      let found = false;
+      ds.installedPacks = ds.installedPacks.map((pack) => {
+        if (pack.id !== packId) return pack;
+        found = true;
+        return {
+          ...pack,
+          installed: req.action === "install",
+          updatedAt: nowIso,
+        };
+      });
+      if (!found) {
+        return {
+          ok: false,
+          code: "ERR_NOT_FOUND",
+          error: `未知能力包: ${packId}`,
+        };
+      }
+      syncNodeState(nodeId);
+      const data: WorkPacksResponse = {
+        ok: true,
+        action: req.action,
+        packId,
+        installedPacks: ds.installedPacks.map((p) => ({ ...p })),
+      };
+      return { ok: true, data };
     },
   };
 }

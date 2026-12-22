@@ -75,6 +75,8 @@ import type {
   SendMessageOptions,
   SendMessageResult,
   SessionItem,
+  WorkId,
+  WorkRecordDto,
   WorkspaceFileNode,
 } from "../bridge/types";
 import type { DiffCommentPayload } from "../bridge/types-session";
@@ -158,6 +160,7 @@ import {
   StreamNoticeCard,
 } from "./StreamStatusItems";
 import type { SettingsTab } from "./SettingsModal";
+import { SubagentInstrumentBar } from "./SubagentInstrumentBar";
 import { ThreadHeader } from "./ThreadHeader";
 import {
   formatElapsed,
@@ -269,6 +272,12 @@ export interface ConversationPaneProps {
   onFocusComposer?: () => void;
   onOpenModelSettings?: (provider?: string) => void;
   isRegionActive?: boolean;
+  linkedWork?: WorkRecordDto | null;
+  onOpenWorkHome?: (workId: WorkId) => void;
+  onOpenBridge?: () => void;
+  availableWorks?: readonly WorkRecordDto[];
+  onBindToWork?: (sessionId: string, workId: WorkId) => void | Promise<void>;
+  onUnbindFromWork?: (sessionId: string) => void | Promise<void>;
 }
 
 interface ActiveQuoteSelection {
@@ -1130,6 +1139,12 @@ export function ConversationPane({
   onFocusComposer,
   onOpenModelSettings,
   isRegionActive,
+  linkedWork,
+  onOpenWorkHome,
+  onOpenBridge,
+  availableWorks,
+  onBindToWork,
+  onUnbindFromWork,
 }: ConversationPaneProps) {
   const { bridge } = useMetisBridge();
   const kb = useKeyboard();
@@ -1195,6 +1210,59 @@ export function ConversationPane({
   sessionsRef.current = snapshot.sessions;
   const sessionHostId = session?.hostId ?? "";
   const sessionCwd = session?.cwd ?? "";
+  const nodeWorkState = sessionHostId
+    ? snapshot.workByNode?.[sessionHostId]
+    : undefined;
+  const effectiveAvailableWorks = useMemo(
+    () => availableWorks ?? nodeWorkState?.works ?? [],
+    [availableWorks, nodeWorkState?.works],
+  );
+  const boundWorkId =
+    sessionId && nodeWorkState?.bridge?.sessionBindings
+      ? nodeWorkState.bridge.sessionBindings[sessionId]
+      : undefined;
+  const effectiveLinkedWork = useMemo(() => {
+    if (linkedWork !== undefined) return linkedWork;
+    if (!boundWorkId) return null;
+    return effectiveAvailableWorks.find((w) => w.id === boundWorkId) ?? null;
+  }, [linkedWork, boundWorkId, effectiveAvailableWorks]);
+  const canMutateWorkBinding =
+    Boolean(onBindToWork || bridge.bindSessionToWork) &&
+    nodeWorkState?.status !== "unsupported";
+  const handleBindSessionWork = useCallback(
+    async (workId: WorkId) => {
+      if (!sessionId || !sessionHostId) return;
+      if (onBindToWork) {
+        await onBindToWork(sessionId, workId);
+        return;
+      }
+      if (!bridge.bindSessionToWork) return;
+      const res = await bridge.bindSessionToWork(sessionHostId, {
+        action: "bind",
+        sessionId,
+        workId,
+      });
+      if (res.ok) {
+        emitInfoToast("已关联到事项");
+      }
+    },
+    [sessionId, sessionHostId, onBindToWork, bridge],
+  );
+  const handleUnbindSessionWork = useCallback(async () => {
+    if (!sessionId || !sessionHostId) return;
+    if (onUnbindFromWork) {
+      await onUnbindFromWork(sessionId);
+      return;
+    }
+    if (!bridge.bindSessionToWork) return;
+    const res = await bridge.bindSessionToWork(sessionHostId, {
+      action: "unbind",
+      sessionId,
+    });
+    if (res.ok) {
+      emitInfoToast("已取消事项关联");
+    }
+  }, [sessionId, sessionHostId, onUnbindFromWork, bridge]);
   const sessionGitStatus = useMemo(() => {
     const trimmed = sessionCwd.trim();
     if (!sessionHostId || !trimmed) return undefined;
@@ -2737,7 +2805,32 @@ export function ConversationPane({
         onRefreshGit={handleRefreshGit}
         onCheckoutBranch={handleCheckoutBranch}
         onAcknowledgeBranchDrift={handleAcknowledgeBranchDrift}
+        linkedWork={effectiveLinkedWork}
+        onOpenWorkHome={onOpenWorkHome}
+        onOpenBridge={onOpenBridge}
+        availableWorks={
+          canMutateWorkBinding ? effectiveAvailableWorks : undefined
+        }
+        onBindToWork={canMutateWorkBinding ? handleBindSessionWork : undefined}
+        onUnbindFromWork={
+          canMutateWorkBinding || onUnbindFromWork
+            ? handleUnbindSessionWork
+            : undefined
+        }
       />
+      {isSubagent && (
+        <SubagentInstrumentBar
+          session={session}
+          parentSessionTitle={
+            session.parentSessionId
+              ? snapshot.sessions.find((s) => s.id === session.parentSessionId)
+                  ?.title
+              : undefined
+          }
+          onStopSubagent={(id) => onStopRun(id)}
+          onReturnToParent={(parentId) => navigateToSession(parentId)}
+        />
+      )}
       {hostOffline && (
         <div className="offline-banner" data-testid="offline-banner">
           <span className="composer-inline">

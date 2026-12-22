@@ -28,8 +28,11 @@ import {
   PanelLeftOpen,
   PanelTopClose,
   PanelTopOpen,
+  Pencil,
   Quote,
   RefreshCw,
+  RotateCcw,
+  Save,
   X,
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
@@ -44,6 +47,7 @@ import {
   type ParsedFileReference,
 } from "../bridge/path-utils";
 import {
+  emitInfoToast,
   findBorrowableSessionId,
   isDraftSessionId,
   resolveHostTerminalSessionId,
@@ -108,6 +112,15 @@ export function buildFocusedFileTarget(
   };
 }
 
+export interface FileSelfEditedEvent {
+  readonly path: string;
+  readonly cwd: string;
+  readonly nodeId: string;
+  readonly sizeBytes: number;
+  readonly mtimeMs: number;
+  readonly sha256: string;
+}
+
 interface FilesViewProps {
   nodeId: string;
   workspaceId: string;
@@ -126,6 +139,7 @@ interface FilesViewProps {
   turnSignal?: string;
   focusedFileTarget?: FocusedFileTarget | null;
   onAddAttachment?: (item: ComposerAttachment) => void;
+  onFileSelfEdited?: (event: FileSelfEditedEvent) => void;
 }
 
 interface ExternalFileViewState {
@@ -155,6 +169,47 @@ interface SelectionPopoverState {
   endLine: number;
   rect: DOMRect;
   selectedText?: string;
+}
+
+const MAX_EDITABLE_FILE_BYTES = 1024 * 1024 - 64;
+
+export function isWorkspaceFileEditable(params: {
+  readonly hasWriteApi: boolean;
+  readonly isViewingExternalFile: boolean;
+  readonly selectedPath: string | null;
+  readonly effectiveCwd: string | undefined;
+  readonly hostOffline: boolean;
+  readonly loadingFile: boolean;
+  readonly fileError: string | null;
+  readonly content: string | null;
+}): boolean {
+  if (!params.hasWriteApi || params.isViewingExternalFile) return false;
+  if (!params.selectedPath || !params.effectiveCwd || params.hostOffline) {
+    return false;
+  }
+  if (params.loadingFile || params.fileError !== null || params.content === null) {
+    return false;
+  }
+  if (params.content.includes("\0")) return false;
+  if (/(?:^|[/\\])\.git(?:[/\\]|$)/.test(params.selectedPath)) return false;
+  const byteLength =
+    typeof TextEncoder !== "undefined"
+      ? new TextEncoder().encode(params.content).byteLength
+      : params.content.length;
+  return byteLength < MAX_EDITABLE_FILE_BYTES;
+}
+
+async function computeUtf8Sha256Hex(text: string): Promise<string | undefined> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || typeof TextEncoder === "undefined") return undefined;
+  try {
+    const digest = await subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  } catch {
+    return undefined;
+  }
 }
 
 export function isMarkdownFilePath(
@@ -1193,6 +1248,7 @@ export function FilesView({
   turnSignal,
   focusedFileTarget,
   onAddAttachment,
+  onFileSelfEdited,
 }: FilesViewProps) {
   const { bridge, snapshot } = useMetisBridge();
   const {
@@ -1290,6 +1346,24 @@ export function FilesView({
     "preview" | "source"
   >("preview");
   const [dragging, setDragging] = useState(false);
+  const [isEditingFile, setIsEditingFile] = useState(false);
+  const [editDraft, setEditDraft] = useState("");
+  const [editBaseline, setEditBaseline] = useState("");
+  const [editVersion, setEditVersion] = useState<{
+    readonly path: string;
+    readonly mtimeMs?: number;
+    readonly sha256?: string;
+  } | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editConflict, setEditConflict] = useState<{
+    readonly currentMtimeMs?: number;
+    readonly currentSha256?: string;
+    readonly message: string;
+  } | null>(null);
+  const isEditingRef = useRef(false);
+  isEditingRef.current = isEditingFile;
+  const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const treeWidthRef = useRef(treeWidth);
   treeWidthRef.current = treeWidth;
@@ -1431,8 +1505,9 @@ export function FilesView({
     !(isViewingExternalFile && activeExternalFile.binary) &&
     content !== null;
   const isMarkdownPreview =
-    canRenderMarkdownPreview && markdownViewMode === "preview";
+    !isEditingFile && canRenderMarkdownPreview && markdownViewMode === "preview";
   const shouldHighlightSource =
+    !isEditingFile &&
     content !== null &&
     !loadingFile &&
     !fileError &&
@@ -1739,6 +1814,185 @@ export function FilesView({
     }
   }, [browseRoot, openExternalBrowseDir, scopeKey]);
 
+  const activeHostOffline = Boolean(
+    effectiveNodeId &&
+      snapshot?.hosts.find((h) => h.id === effectiveNodeId)?.status === "offline",
+  );
+  const canEditFile = isWorkspaceFileEditable({
+    hasWriteApi: typeof bridge.writeWorkspaceFile === "function",
+    isViewingExternalFile,
+    selectedPath,
+    effectiveCwd,
+    hostOffline: activeHostOffline,
+    loadingFile,
+    fileError,
+    content,
+  });
+  const isEditDirty = isEditingFile && editDraft !== editBaseline;
+
+  const exitEditMode = useCallback(() => {
+    setIsEditingFile(false);
+    setEditError(null);
+    setEditConflict(null);
+  }, []);
+
+  const enterEditMode = useCallback(() => {
+    if (!canEditFile || !selectedPath || content === null) return;
+    clearSelectionState();
+    const initialText = content;
+    setEditBaseline(initialText);
+    setEditDraft(initialText);
+    setEditError(null);
+    setEditConflict(null);
+    setIsEditingFile(true);
+    const capturedPath = selectedPath;
+    if (editVersion?.path !== capturedPath) {
+      setEditVersion(null);
+      void computeUtf8Sha256Hex(initialText).then((sha256) => {
+        if (!mountedRef.current || selectedPathRef.current !== capturedPath) {
+          return;
+        }
+        if (sha256) {
+          setEditVersion((cur) =>
+            cur && cur.path === capturedPath ? cur : { path: capturedPath, sha256 },
+          );
+        }
+      });
+    }
+    window.requestAnimationFrame(() => {
+      editorTextareaRef.current?.focus({ preventScroll: true });
+    });
+  }, [canEditFile, selectedPath, content, clearSelectionState, editVersion?.path]);
+
+  const handleRevertEdit = useCallback(() => {
+    setEditDraft(editBaseline);
+    setEditError(null);
+    setEditConflict(null);
+  }, [editBaseline]);
+
+  const handleSaveEdit = useCallback(
+    async (opts?: { readonly forceOverwrite?: boolean }) => {
+      if (
+        !bridge.writeWorkspaceFile ||
+        !selectedPath ||
+        !effectiveCwd ||
+        savingEdit
+      ) {
+        return;
+      }
+      setSavingEdit(true);
+      setEditError(null);
+      const capturedScope = scopeKey;
+      const capturedPath = selectedPath;
+      const nextContent = editDraft;
+      let expectedMtimeMs: number | undefined;
+      let expectedSha256: string | undefined;
+      if (opts?.forceOverwrite) {
+        expectedMtimeMs = editConflict?.currentMtimeMs;
+        expectedSha256 = editConflict?.currentSha256;
+      } else if (editVersion?.path === capturedPath) {
+        expectedMtimeMs = editVersion.mtimeMs;
+        expectedSha256 = editVersion.sha256;
+      } else {
+        expectedSha256 = await computeUtf8Sha256Hex(editBaseline);
+      }
+
+      try {
+        const res = await bridge.writeWorkspaceFile(
+          effectiveNodeId,
+          {
+            cwd: effectiveCwd,
+            path: capturedPath,
+            content: nextContent,
+            ...(expectedMtimeMs !== undefined ? { expectedMtimeMs } : {}),
+            ...(expectedSha256 !== undefined ? { expectedSha256 } : {}),
+          },
+          {
+            hostId: effectiveNodeId,
+            ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+          },
+        );
+        if (
+          !mountedRef.current ||
+          scopeKeyRef.current !== capturedScope ||
+          selectedPathRef.current !== capturedPath
+        ) {
+          return;
+        }
+        if (!res.ok || !res.result) {
+          if (res.code === "FILE_CONFLICT") {
+            setEditConflict({
+              ...(res.currentMtimeMs !== undefined
+                ? { currentMtimeMs: res.currentMtimeMs }
+                : {}),
+              ...(res.currentSha256 !== undefined
+                ? { currentSha256: res.currentSha256 }
+                : {}),
+              message:
+                res.error || "文件已被外部修改，请刷新后再保存或强制覆盖",
+            });
+            setEditError(null);
+          } else {
+            setEditConflict(null);
+            setEditError(res.error || "保存文件失败");
+          }
+          return;
+        }
+
+        const contentKey = `${capturedScope}::${capturedPath}`;
+        setBoundedCache(
+          fileContentCache,
+          contentKey,
+          nextContent,
+          MAX_FILE_CONTENT_CACHE_ENTRIES,
+        );
+        setContent(nextContent);
+        setLoadedFilePath(capturedPath);
+        setEditBaseline(nextContent);
+        setEditDraft(nextContent);
+        setEditVersion({
+          path: capturedPath,
+          mtimeMs: res.result.mtimeMs,
+          sha256: res.result.sha256,
+        });
+        setEditConflict(null);
+        setEditError(null);
+        emitInfoToast(`已保存 ${getBasename(capturedPath)}，改动已同步`);
+        onFileSelfEdited?.({
+          path: capturedPath,
+          cwd: effectiveCwd,
+          nodeId: effectiveNodeId,
+          sizeBytes: res.result.sizeBytes,
+          mtimeMs: res.result.mtimeMs,
+          sha256: res.result.sha256,
+        });
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setEditError(
+          err instanceof Error && err.message ? err.message : "保存文件失败",
+        );
+      } finally {
+        if (mountedRef.current) {
+          setSavingEdit(false);
+        }
+      }
+    },
+    [
+      bridge,
+      selectedPath,
+      effectiveCwd,
+      effectiveNodeId,
+      effectiveSessionId,
+      savingEdit,
+      scopeKey,
+      editDraft,
+      editBaseline,
+      editVersion,
+      editConflict,
+      onFileSelfEdited,
+    ],
+  );
+
   const handleRefreshFile = useCallback(() => {
     if (activeExternalFile) {
       void openExternalFile(
@@ -2042,8 +2296,9 @@ export function FilesView({
         // Keep existing visible tree intact on transient silent revalidation failure
       });
 
-    const fileTask = capturedSelectedPath
-      ? ctx.bridge
+    const fileTask =
+      capturedSelectedPath && !isEditingRef.current
+        ? ctx.bridge
           .readWorkspaceFile(
             ctx.effectiveNodeId,
             capturedSelectedPath,
@@ -2051,7 +2306,9 @@ export function FilesView({
             buildFilesRequestOpts(ctx.effectiveNodeId, ctx.effectiveCwd),
           )
           .then((nextText) => {
-            if (isFileStale() || nextText === null) return;
+            if (isFileStale() || isEditingRef.current || nextText === null) {
+              return;
+            }
             const contentKey = `${targetScopeKey}::${capturedSelectedPath}`;
             setBoundedCache(
               fileContentCache,
@@ -2260,7 +2517,11 @@ export function FilesView({
 
   useEffect(() => {
     clearSelectionState();
-  }, [activeViewerPath, scopeKey, clearSelectionState]);
+    setIsEditingFile(false);
+    setEditError(null);
+    setEditConflict(null);
+    setEditVersion(null);
+  }, [activeViewerPath, scopeKey, isViewingExternalFile, clearSelectionState]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -3669,6 +3930,12 @@ export function FilesView({
     if (e.key === "Escape" && activeViewerPath) {
       e.preventDefault();
       e.stopPropagation();
+      if (isEditingFile) {
+        if (!isEditDirty) {
+          exitEditMode();
+        }
+        return;
+      }
       if (lineRangeRef.current !== null || popover !== null) {
         clearSelectionState();
         return;
@@ -4278,7 +4545,20 @@ export function FilesView({
                 </span>
               </div>
               <div className="files-viewer-head-actions">
-                {canRenderMarkdownPreview && (
+                {canEditFile && !isEditingFile && (
+                  <button
+                    type="button"
+                    className="inspector-quiet-btn"
+                    onClick={enterEditMode}
+                    aria-label="直接编辑当前文件"
+                    title="直接编辑并在保存后同步到改动视图"
+                    data-testid="files-edit-btn"
+                  >
+                    <Pencil size={12} aria-hidden="true" />
+                    <span>直接编辑</span>
+                  </button>
+                )}
+                {canRenderMarkdownPreview && !isEditingFile && (
                   <button
                     type="button"
                     className={`inspector-quiet-btn${isMarkdownPreview ? " active" : ""}`}
@@ -4361,6 +4641,110 @@ export function FilesView({
                 </button>
               </div>
             </div>
+
+            {isEditingFile && (
+              <div
+                className={`files-edit-bar${isEditDirty ? " dirty" : ""}`}
+                data-testid="files-edit-bar"
+              >
+                <div className="files-edit-bar-status">
+                  <span
+                    className={`files-edit-dot${isEditDirty ? " dirty" : ""}`}
+                    aria-hidden="true"
+                  />
+                  <span>{isEditDirty ? "已修改" : "直接编辑中"}</span>
+                </div>
+                <div className="files-edit-bar-actions">
+                  {isEditDirty && (
+                    <>
+                      <button
+                        type="button"
+                        className="files-edit-save-btn"
+                        onClick={() => void handleSaveEdit()}
+                        disabled={savingEdit}
+                        data-testid="files-edit-save-btn"
+                      >
+                        {savingEdit ? (
+                          <Loader2
+                            size={11}
+                            className="spin-icon"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <Save size={11} aria-hidden="true" />
+                        )}
+                        <span>{savingEdit ? "保存中…" : "保存并同步"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="files-mini-btn"
+                        onClick={handleRevertEdit}
+                        disabled={savingEdit}
+                        data-testid="files-edit-revert-btn"
+                      >
+                        <RotateCcw size={11} aria-hidden="true" />
+                        <span>还原</span>
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="files-mini-btn"
+                    onClick={exitEditMode}
+                    disabled={savingEdit}
+                    data-testid="files-edit-exit-btn"
+                  >
+                    <span>{isEditDirty ? "放弃并退出" : "退出编辑"}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {isEditingFile && editConflict && (
+              <div
+                className="files-edit-conflict-banner"
+                role="alert"
+                data-testid="files-edit-conflict-banner"
+              >
+                <span className="files-edit-conflict-text">
+                  {editConflict.message}
+                </span>
+                <div className="files-edit-conflict-actions">
+                  <button
+                    type="button"
+                    className="files-mini-btn"
+                    onClick={() => {
+                      exitEditMode();
+                      handleRefreshFile();
+                    }}
+                    disabled={savingEdit}
+                    data-testid="files-edit-conflict-refresh-btn"
+                  >
+                    <RefreshCw size={11} aria-hidden="true" />
+                    <span>刷新文件</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="files-edit-overwrite-btn"
+                    onClick={() => void handleSaveEdit({ forceOverwrite: true })}
+                    disabled={savingEdit}
+                    data-testid="files-edit-conflict-overwrite-btn"
+                  >
+                    <span>强制覆盖</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {isEditingFile && editError && !editConflict && (
+              <div
+                className="files-edit-error-banner"
+                role="alert"
+                data-testid="files-edit-error-banner"
+              >
+                {editError}
+              </div>
+            )}
 
             {isViewingExternalFile && (
               <div
@@ -4534,6 +4918,39 @@ export function FilesView({
                   style={{ color: "var(--metis-text-muted)" }}
                 >
                   无法读取该文件内容
+                </div>
+              ) : isEditingFile ? (
+                <div className="files-editor-wrap" data-testid="files-editor-wrap">
+                  <textarea
+                    ref={editorTextareaRef}
+                    className="files-editor-textarea mono"
+                    value={editDraft}
+                    onChange={(e) => {
+                      setEditDraft(e.target.value);
+                      if (editError) setEditError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (isEditDirty && !savingEdit) {
+                          void handleSaveEdit();
+                        }
+                        return;
+                      }
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (!isEditDirty) {
+                          exitEditMode();
+                        }
+                      }
+                    }}
+                    spellCheck={false}
+                    aria-label="直接编辑文件内容"
+                    data-testid="files-edit-textarea"
+                  />
                 </div>
               ) : isMarkdownPreview ? (
                 <div

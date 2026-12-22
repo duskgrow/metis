@@ -4,12 +4,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import {
+  DEFAULT_HOST_RUNTIME_CAPABILITIES,
   METIS_WORK_ROUTES,
+  type HostSessionSummary,
   type WorkActionResponse,
   type WorkArtifactReadResponse,
   type WorkAskPromoteResponse,
   type WorkAskResponse,
   type WorkAskStatusResponse,
+  type WorkBridgeResponse,
+  type WorkCoordinatorResponse,
   type WorkCreateResponse,
   type WorkDetailResponse,
   type WorkDigestResponse,
@@ -24,8 +28,11 @@ import {
   type WorkLifeCheckInResponse,
   type WorkListResponse,
   type WorkMountResponse,
+  type WorkPacksResponse,
   type WorkRecallResponse,
   type WorkRecordDto,
+  type WorkSessionBindResponse,
+  type WorkUpdateResponse,
 } from '@metis/protocol'
 import {
   READ_ONLY_MCP_VERBS,
@@ -2006,6 +2013,456 @@ describe('Phase 3A: Metis Work OS HTTP Service & Fetch Handler', () => {
       )
       assert.equal(badEvolveMethod.status, 405)
       assert.equal(badEvolveMethod.body.code, 'METHOD_NOT_ALLOWED')
+    } finally {
+      await service.dispose()
+      safeRemoveTree(tempDir)
+    }
+  })
+
+  it('Stage 5A Bridge APIs: unified 6-slot pending merge, sparse causal clusters, bind/coordinator/packs, and 409 locked livingSpec guard', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'metis-work-bridge-5a-'))
+    const metisHome = join(tempDir, 'metis-home')
+    const { clock, advanceMs } = createManualClock('2026-12-21T15:00:00.000Z')
+
+    const mockSessions: HostSessionSummary[] = [
+      {
+        sessionId: 'sess_main_1',
+        engineId: 'dsh',
+        protocol: 'dsh',
+        cwd: '/workspaces/metis',
+        title: 'Metis Auth Refactor',
+        state: 'running',
+        archived: false,
+        provider: 'deepseek',
+        model: 'deepseek-reasoner',
+        lastActivityMs: Date.parse('2026-12-21T15:01:00.000Z'),
+        pendingPermissions: [
+          {
+            requestId: 'perm_1',
+            toolName: 'bash',
+            command: 'rm -rf ./tmp-cache',
+            title: '请求清理构建缓存',
+            reason: '需要清理临时目录',
+            createdAtMs: Date.parse('2026-12-21T15:02:00.000Z'),
+          },
+        ],
+        capabilities: { ...DEFAULT_HOST_RUNTIME_CAPABILITIES },
+      },
+      {
+        sessionId: 'sess_sub_1',
+        engineId: 'dsh',
+        protocol: 'dsh',
+        cwd: '/workspaces/metis',
+        title: 'Contract Audit',
+        state: 'running',
+        archived: false,
+        origin: 'subagent',
+        parentSessionId: 'sess_main_1',
+        subagentMode: 'continuable',
+        subagentLabel: '接口审计子代理',
+        model: 'deepseek-chat',
+        pendingQuestions: [
+          {
+            requestId: 'q_form_1',
+            sessionId: 'sess_sub_1',
+            mode: 'form',
+            title: '补充目标环境变量',
+            message: '请选择测试环境配置',
+            schema: {
+              type: 'object',
+              properties: {
+                env: { type: 'string', enum: ['staging', 'prod'] },
+              },
+              required: ['env'],
+            },
+            createdAtMs: Date.parse('2026-12-21T15:03:00.000Z'),
+          },
+        ],
+        capabilities: { ...DEFAULT_HOST_RUNTIME_CAPABILITIES },
+      },
+      {
+        sessionId: 'sess_standalone_q',
+        engineId: 'acp:codex',
+        protocol: 'acp',
+        cwd: '/workspaces/hub',
+        title: 'Hub Deploy Check',
+        state: 'question',
+        archived: false,
+        pendingQuestions: [
+          {
+            requestId: 'q_choice_1',
+            sessionId: 'sess_standalone_q',
+            mode: 'choice',
+            prompt: '是否跳过镜像重建直接发布？',
+            createdAtMs: Date.parse('2026-12-21T15:02:30.000Z'),
+          },
+        ],
+        capabilities: { ...DEFAULT_HOST_RUNTIME_CAPABILITIES },
+      },
+    ]
+
+    const service = new MetisWorkService({
+      metisHome,
+      clock,
+      hostRuntime: {
+        async createSession() {
+          throw new Error('unused')
+        },
+        async sendPrompt() {
+          throw new Error('unused')
+        },
+        async cancelSession() {
+          throw new Error('unused')
+        },
+        async archiveSession() {
+          throw new Error('unused')
+        },
+        async getSessionEvents() {
+          throw new Error('unused')
+        },
+        async listSessions() {
+          return { sessions: mockSessions }
+        },
+      },
+    })
+    const handler = createWorkFetchHandler(service)
+
+    try {
+      // 1. Create works across workspaces:
+      //    - wA (metis) blocks wB (hub) -> connected cross-workspace cluster
+      //    - wA has 2 parent_of subtasks (1 done, 1 ready) -> subtaskProgress { done: 1, total: 2 }
+      //    - wReview (metis, status='review') -> async work_review pending item + standalone
+      //    - wConflictA contradicts wConflictB -> blocking work_conflict pending item + cluster
+      //    - wDone (done within 24h) -> autoCompletedRecentCount === 1
+      const wA = (
+        await fetchJson<WorkCreateResponse>(
+          handler,
+          METIS_WORK_ROUTES.items,
+          postJson({
+            title: '升级身份认证协议',
+            livingSpec: 'Initial spec',
+            projectKey: 'metis',
+            status: 'active',
+            skipDedup: true,
+          }),
+        )
+      ).body.work
+
+      const wB = (
+        await fetchJson<WorkCreateResponse>(
+          handler,
+          METIS_WORK_ROUTES.items,
+          postJson({
+            title: '同步 Hub 鉴权校验',
+            projectKey: 'hub',
+            status: 'ready',
+            skipDedup: true,
+          }),
+        )
+      ).body.work
+
+      // Add blocks edge across metis -> hub
+      await fetchJson(
+        handler,
+        METIS_WORK_ROUTES.edges,
+        postJson({ op: 'add', fromId: wA.id, toId: wB.id, kind: 'blocks' }),
+      )
+
+      // Add two subtasks under wA (1 done, 1 ready)
+      await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: '完成签名单元测试',
+          projectKey: 'metis',
+          parentId: wA.id,
+          status: 'done',
+          skipDedup: true,
+        }),
+      )
+      await fetchJson<WorkCreateResponse>(
+        handler,
+        METIS_WORK_ROUTES.items,
+        postJson({
+          title: '更新服务端验签中间件',
+          projectKey: 'metis',
+          parentId: wA.id,
+          status: 'ready',
+          skipDedup: true,
+        }),
+      )
+
+      // Standalone review work (no causal edges)
+      const wReview = (
+        await fetchJson<WorkCreateResponse>(
+          handler,
+          METIS_WORK_ROUTES.items,
+          postJson({
+            title: '整理架构设计备忘录',
+            projectKey: 'docs',
+            status: 'review',
+            acceptance: ['完成核心章节'],
+            skipDedup: true,
+          }),
+        )
+      ).body.work
+
+      // Contradicting pair -> conflict pending interaction
+      const wConflictA = (
+        await fetchJson<WorkCreateResponse>(
+          handler,
+          METIS_WORK_ROUTES.items,
+          postJson({
+            title: '保留旧版轮询接口',
+            projectKey: 'metis',
+            status: 'blocked',
+            skipDedup: true,
+          }),
+        )
+      ).body.work
+      const wConflictB = (
+        await fetchJson<WorkCreateResponse>(
+          handler,
+          METIS_WORK_ROUTES.items,
+          postJson({
+            title: '立即下线旧版轮询接口',
+            projectKey: 'metis',
+            status: 'active',
+            skipDedup: true,
+          }),
+        )
+      ).body.work
+      await fetchJson(
+        handler,
+        METIS_WORK_ROUTES.edges,
+        postJson({
+          op: 'add',
+          fromId: wConflictA.id,
+          toId: wConflictB.id,
+          kind: 'contradicts',
+          reason: '轮询接口去留存在冲突',
+        }),
+      )
+
+      // 2. Test item/update lockSpec + workspaces + 409 ERR_CONFLICT on non-human overwrite
+      advanceMs(2_000)
+      const lockRes = await fetchJson<WorkUpdateResponse>(
+        handler,
+        METIS_WORK_ROUTES.itemUpdate,
+        postJson({
+          workId: wA.id,
+          livingSpec: '人工确认的最终认证规范',
+          lockSpec: true,
+          workspaces: ['metis', 'protocol'],
+        }),
+      )
+      assert.equal(lockRes.status, 200)
+      assert.equal(lockRes.body.work.traits.specLockedByUser, true)
+      assert.equal(typeof lockRes.body.work.traits.specLockedAt, 'string')
+      assert.deepEqual(lockRes.body.work.traits.workspaces, ['metis', 'protocol'])
+
+      const agentOverwrite = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.itemUpdate,
+        postJson({
+          workId: wA.id,
+          livingSpec: 'Agent trying to overwrite locked spec',
+          actor: 'mcp:worker',
+        }),
+      )
+      assert.equal(agentOverwrite.status, 409)
+      assert.equal(agentOverwrite.body.ok, false)
+      assert.equal(agentOverwrite.body.code, 'ERR_CONFLICT')
+
+      // 3. Test POST /api/metis/work/bind (404 on missing workId, bind, re-bind, unbind)
+      const missingBind = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.bind,
+        postJson({ action: 'bind', sessionId: 'sess_main_1', workId: 'wrk_does_not_exist' }),
+      )
+      assert.equal(missingBind.status, 404)
+      assert.equal(missingBind.body.code, 'ERR_NOT_FOUND')
+
+      const boundRes = await fetchJson<WorkSessionBindResponse>(
+        handler,
+        METIS_WORK_ROUTES.bind,
+        postJson({ action: 'bind', sessionId: 'sess_main_1', workId: wA.id }),
+      )
+      assert.equal(boundRes.status, 200)
+      assert.equal(boundRes.body.bound, true)
+      assert.equal(boundRes.body.sessionBindings.sess_main_1, wA.id)
+
+      // Bind & immediately unbind a temporary session
+      await fetchJson<WorkSessionBindResponse>(
+        handler,
+        METIS_WORK_ROUTES.bind,
+        postJson({ action: 'bind', sessionId: 'sess_temp', workId: wReview.id }),
+      )
+      const unbindRes = await fetchJson<WorkSessionBindResponse>(
+        handler,
+        METIS_WORK_ROUTES.bind,
+        postJson({ action: 'unbind', sessionId: 'sess_temp' }),
+      )
+      assert.equal(unbindRes.status, 200)
+      assert.equal(unbindRes.body.bound, false)
+      assert.equal(unbindRes.body.sessionBindings.sess_temp, undefined)
+
+      // 4. Test POST & GET /api/metis/work/coordinator (and confirm it NEVER pollutes digest.activeRuns!)
+      const coordGlobal = await fetchJson<WorkCoordinatorResponse>(
+        handler,
+        METIS_WORK_ROUTES.coordinator,
+        postJson({ scopeKey: 'global', sessionId: 'sess_copilot_global_1' }),
+      )
+      assert.equal(coordGlobal.status, 200)
+      assert.equal(coordGlobal.body.sessionId, 'sess_copilot_global_1')
+      assert.equal(coordGlobal.body.rotated, false)
+
+      advanceMs(1_000)
+      const coordGlobalRotated = await fetchJson<WorkCoordinatorResponse>(
+        handler,
+        METIS_WORK_ROUTES.coordinator,
+        postJson({ scopeKey: 'global', sessionId: 'sess_copilot_global_2', rotate: true }),
+      )
+      assert.equal(coordGlobalRotated.status, 200)
+      assert.equal(coordGlobalRotated.body.rotated, true)
+      assert.equal(coordGlobalRotated.body.previousSessionId, 'sess_copilot_global_1')
+
+      await fetchJson<WorkCoordinatorResponse>(
+        handler,
+        METIS_WORK_ROUTES.coordinator,
+        postJson({ scopeKey: 'workspace:metis', sessionId: 'sess_copilot_metis_1' }),
+      )
+
+      const coordGet = await fetchJson<WorkCoordinatorResponse>(
+        handler,
+        `${METIS_WORK_ROUTES.coordinator}?scopeKey=global`,
+      )
+      assert.equal(coordGet.status, 200)
+      assert.equal(coordGet.body.sessionId, 'sess_copilot_global_2')
+      assert.deepEqual(coordGet.body.coordinatorSessions, {
+        global: 'sess_copilot_global_2',
+        'workspace:metis': 'sess_copilot_metis_1',
+      })
+
+      const digestCheck = await fetchJson<WorkDigestResponse>(handler, METIS_WORK_ROUTES.digest)
+      assert.equal(digestCheck.status, 200)
+      assert.equal(
+        digestCheck.body.activeRuns.length,
+        0,
+        'coordinator router runs must never pollute worker activeRuns',
+      )
+
+      // 5. Test GET & POST /api/metis/work/packs (install, uninstall, 400 on unknown packId)
+      const packsInitial = await fetchJson<WorkPacksResponse>(handler, METIS_WORK_ROUTES.packs)
+      assert.equal(packsInitial.status, 200)
+      assert.equal(
+        packsInitial.body.installedPacks.find((p) => p.id === 'code_workspace')?.installed,
+        true,
+      )
+      assert.equal(
+        packsInitial.body.installedPacks.find((p) => p.id === 'spaced_review')?.installed,
+        false,
+      )
+
+      const packInstall = await fetchJson<WorkPacksResponse>(
+        handler,
+        METIS_WORK_ROUTES.packs,
+        postJson({ action: 'install', packId: 'spaced_review' }),
+      )
+      assert.equal(packInstall.status, 200)
+      assert.equal(
+        packInstall.body.installedPacks.find((p) => p.id === 'spaced_review')?.installed,
+        true,
+      )
+
+      const badPack = await fetchJson<WorkErrorResponse>(
+        handler,
+        METIS_WORK_ROUTES.packs,
+        postJson({ action: 'install', packId: 'nonexistent_pack' }),
+      )
+      assert.equal(badPack.status, 400)
+      assert.equal(badPack.body.code, 'ERR_INVALID_INPUT')
+
+      // 6. Test GET /api/metis/work/bridge unified snapshot
+      const bridgeRes = await fetchJson<WorkBridgeResponse>(handler, METIS_WORK_ROUTES.bridge)
+      assert.equal(bridgeRes.status, 200)
+      const bridge = bridgeRes.body
+      assert.equal(bridge.ok, true)
+      assert.equal(bridge.schemaVersion, 1)
+
+      // Telemetry counts
+      assert.equal(bridge.telemetry.runningSessions, 1)
+      assert.equal(bridge.telemetry.runningSubagents, 1)
+      assert.equal(bridge.telemetry.pendingBlockingCount, 4) // 1 work_conflict + 1 approval + 1 form + 1 choice
+      assert.equal(bridge.telemetry.pendingAsyncCount, 1) // 1 work_review
+      assert.equal(bridge.telemetry.autoCompletedRecentCount, 1) // 1 done subtask
+      assert.ok(bridge.telemetry.activeWorkspacesCount >= 3)
+
+      // 6-slot unified pendingInteractions (blocking first, async last)
+      assert.equal(bridge.pendingInteractions.length, 5)
+      assert.equal(bridge.pendingInteractions[0]?.blocking, true)
+      assert.equal(bridge.pendingInteractions[4]?.blocking, false)
+      assert.equal(bridge.pendingInteractions[4]?.kind, 'work_review')
+      assert.equal(bridge.pendingInteractions[4]?.payload.kind, 'review')
+
+      const approvalItem = bridge.pendingInteractions.find((p) => p.kind === 'session_approval')
+      assert.ok(approvalItem)
+      assert.equal(approvalItem.source.workId, wA.id)
+      assert.equal(approvalItem.source.sessionId, 'sess_main_1')
+      assert.equal(approvalItem.payload.kind, 'approval')
+      if (approvalItem.payload.kind === 'approval') {
+        assert.equal(approvalItem.payload.riskLevel, 'destructive')
+      }
+
+      const subFormItem = bridge.pendingInteractions.find((p) => p.kind === 'session_elicitation')
+      assert.ok(subFormItem)
+      assert.equal(subFormItem.source.workId, wA.id) // inherited from parent session binding!
+      assert.equal(subFormItem.source.subagentId, 'sess_sub_1')
+      assert.equal(subFormItem.source.subagentTitle, '接口审计子代理')
+      assert.equal(subFormItem.payload.kind, 'form')
+
+      const conflictItem = bridge.pendingInteractions.find((p) => p.kind === 'work_conflict')
+      assert.ok(conflictItem)
+      assert.equal(conflictItem.payload.kind, 'compare')
+      assert.equal(conflictItem.actions.every((a) => a.requiresConfirmation === true), true)
+
+      // Connected clusters (strictly blocks | supersedes | contradicts) vs standaloneWorks
+      assert.equal(bridge.connectedClusters.length, 2)
+      const authCluster = bridge.connectedClusters.find((c) =>
+        c.nodes.some((n) => n.work.id === wA.id),
+      )
+      assert.ok(authCluster)
+      assert.equal(authCluster.nodes.length, 2)
+      assert.equal(authCluster.edges.length, 1)
+      assert.equal(authCluster.edges[0]?.kind, 'blocks')
+      assert.ok(authCluster.workspaces.includes('metis'))
+      assert.ok(authCluster.workspaces.includes('hub'))
+      assert.deepEqual(authCluster.subtaskProgress, { done: 1, total: 2 })
+      assert.equal(authCluster.boundSessions.length, 1)
+      assert.equal(authCluster.boundSessions[0]?.sessionId, 'sess_main_1')
+      assert.equal(authCluster.activeSubagents.length, 1)
+      assert.equal(authCluster.activeSubagents[0]?.sessionId, 'sess_sub_1')
+
+      // Standalone works exclude subtasks already rolled into wA and include unconnected wReview
+      assert.equal(bridge.standaloneWorks.length, 1)
+      assert.equal(bridge.standaloneWorks[0]?.work.id, wReview.id)
+
+      // Bindings, coordinators, packs, and Chinese feed
+      assert.deepEqual(bridge.sessionBindings, { sess_main_1: wA.id })
+      assert.deepEqual(bridge.coordinatorSessions, {
+        global: 'sess_copilot_global_2',
+        'workspace:metis': 'sess_copilot_metis_1',
+      })
+      assert.equal(
+        bridge.installedPacks.find((p) => p.id === 'spaced_review')?.installed,
+        true,
+      )
+      assert.ok(bridge.recentAutonomousFeed.length > 0)
+      assert.ok(bridge.recentAutonomousFeed.length <= 20)
+      for (const item of bridge.recentAutonomousFeed) {
+        assert.ok(item.summary.length > 0)
+        assert.equal(/compost|andon|outbox|watermark|fsrs/i.test(item.summary), false)
+      }
     } finally {
       await service.dispose()
       safeRemoveTree(tempDir)

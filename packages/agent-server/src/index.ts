@@ -248,14 +248,17 @@ import {
 import {
   HOST_FILES_PATH,
   HOST_FILE_PATH,
+  MAX_WORKSPACE_FILE_WRITE_BYTES,
   WORKSPACE_FILES_PATH,
   WORKSPACE_FILE_PATH,
   WorkspaceFilesError,
   createWorkspaceFilesFetchHandler,
+  handleWorkspaceFileWriteRequest,
   listHostFiles,
   listWorkspaceFiles,
   readHostFile,
   readWorkspaceFile,
+  writeWorkspaceFile,
   type HostFileListEntry,
   type HostFileReadWireResponse,
   type HostFilesListWireResponse,
@@ -266,8 +269,10 @@ import {
   type WorkspaceFileEntryType,
   type WorkspaceFileListEntry,
   type WorkspaceFileReadWireResponse,
+  type WorkspaceFileWriteWireResponse,
   type WorkspaceFilesFetchHandlerOptions,
   type WorkspaceFilesListWireResponse,
+  type WriteWorkspaceFileOptions,
 } from "./workspace-files.js";
 import {
   WORKSPACE_GIT_CHECKOUT_PATH,
@@ -560,14 +565,17 @@ export {
 export {
   HOST_FILES_PATH,
   HOST_FILE_PATH,
+  MAX_WORKSPACE_FILE_WRITE_BYTES,
   WORKSPACE_FILES_PATH,
   WORKSPACE_FILE_PATH,
   WorkspaceFilesError,
   createWorkspaceFilesFetchHandler,
+  handleWorkspaceFileWriteRequest,
   listHostFiles,
   listWorkspaceFiles,
   readHostFile,
   readWorkspaceFile,
+  writeWorkspaceFile,
   type HostFileListEntry,
   type HostFileReadWireResponse,
   type HostFilesListWireResponse,
@@ -578,8 +586,10 @@ export {
   type WorkspaceFileEntryType,
   type WorkspaceFileListEntry,
   type WorkspaceFileReadWireResponse,
+  type WorkspaceFileWriteWireResponse,
   type WorkspaceFilesFetchHandlerOptions,
   type WorkspaceFilesListWireResponse,
+  type WriteWorkspaceFileOptions,
 };
 export {
   WORKSPACE_GIT_CHECKOUT_PATH,
@@ -651,10 +661,15 @@ async function bridgeNodeRequestToFetch(
   const onAborted = (): void => {
     ac.abort();
   };
-  req.on("aborted", onAborted);
-  res.on("close", onDisconnect);
+  if (typeof req.on === "function") {
+    req.on("aborted", onAborted);
+  }
+  if (typeof res.on === "function") {
+    res.on("close", onDisconnect);
+  }
 
   try {
+    const method = (req.method ?? "GET").toUpperCase();
     const rawContentLength = req.headers?.["content-length"];
     const declaredLength =
       typeof rawContentLength === "string"
@@ -681,31 +696,36 @@ async function bridgeNodeRequestToFetch(
 
     const chunks: Buffer[] = [];
     let totalBytes = 0;
-    for await (const chunk of req) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      totalBytes += buf.byteLength;
-      if (totalBytes > maxBodyBytes) {
-        if (!res.writableEnded && !res.destroyed) {
-          res.writeHead(413, {
-            "content-type": "application/json; charset=utf-8",
-            "cache-control": "no-store",
-          });
-          res.end(
-            JSON.stringify({
-              ok: false,
-              code: "PAYLOAD_TOO_LARGE",
-              error: "Request body too large",
-            }),
-          );
+    if (
+      method !== "GET" &&
+      method !== "HEAD" &&
+      typeof (req as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === "function"
+    ) {
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.byteLength;
+        if (totalBytes > maxBodyBytes) {
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(413, {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "no-store",
+            });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                code: "PAYLOAD_TOO_LARGE",
+                error: "Request body too large",
+              }),
+            );
+          }
+          return;
         }
-        return;
+        chunks.push(buf);
       }
-      chunks.push(buf);
     }
     if (ac.signal.aborted || res.destroyed || res.writableEnded) {
       return;
     }
-    const method = (req.method ?? "GET").toUpperCase();
     const body =
       method === "GET" || method === "HEAD" ? undefined : Buffer.concat(chunks);
     const request = new Request(
@@ -729,8 +749,12 @@ async function bridgeNodeRequestToFetch(
     res.writeHead(response.status, headers);
     res.end(await response.text());
   } finally {
-    req.off("aborted", onAborted);
-    res.off("close", onDisconnect);
+    if (typeof req.off === "function") {
+      req.off("aborted", onAborted);
+    }
+    if (typeof res.off === "function") {
+      res.off("close", onDisconnect);
+    }
   }
 }
 
@@ -1211,7 +1235,7 @@ export function apply(
     readonly methods: readonly string[];
   }> = [
     { path: WORKSPACE_FILES_PATH, methods: ["GET"] },
-    { path: WORKSPACE_FILE_PATH, methods: ["GET"] },
+    { path: WORKSPACE_FILE_PATH, methods: ["GET", "PUT"] },
     { path: HOST_FILES_PATH, methods: ["GET"] },
     { path: HOST_FILE_PATH, methods: ["GET"] },
   ];
@@ -1253,19 +1277,13 @@ export function apply(
               res.end("forbidden");
               return;
             }
-            const request = new Request(
-              new URL(req.url ?? def.path, "http://127.0.0.1"),
-              {
-                method: req.method ?? "GET",
-              },
+            await bridgeNodeRequestToFetch(
+              req,
+              res,
+              def.path,
+              workspaceFilesFetchHandler,
+              MAX_WORKSPACE_FILE_WRITE_BYTES,
             );
-            const response = await workspaceFilesFetchHandler(request);
-            const headers: Record<string, string> = {};
-            response.headers.forEach((value, key) => {
-              headers[key] = value;
-            });
-            res.writeHead(response.status, headers);
-            res.end(await response.text());
           },
         }),
       );

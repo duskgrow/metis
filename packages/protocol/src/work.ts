@@ -33,7 +33,13 @@ export const METIS_WORK_ROUTES = {
   lens: '/api/metis/work/lens',
   checkin: '/api/metis/work/checkin',
   evolve: '/api/metis/work/evolve',
+  bridge: '/api/metis/work/bridge',
+  bind: '/api/metis/work/bind',
+  coordinator: '/api/metis/work/coordinator',
+  packs: '/api/metis/work/packs',
 } as const
+
+export const METIS_WORKSPACE_FILE_ROUTE = '/api/metis/workspace-file' as const
 
 export type MetisWorkRouteKey = keyof typeof METIS_WORK_ROUTES
 export type MetisWorkRoutePath = (typeof METIS_WORK_ROUTES)[MetisWorkRouteKey]
@@ -698,6 +704,8 @@ export interface WorkErrorResponse {
   readonly dispatched?: false
   readonly recallHits?: readonly WorkMemoryHitDto[]
   readonly bootContext?: WorkCompiledBootContextDto
+  readonly currentMtimeMs?: number
+  readonly currentSha256?: string
 }
 
 // 1. GET /api/metis/work/digest
@@ -823,6 +831,8 @@ export interface WorkUpdateRequest {
   readonly priorityScore?: number
   readonly ttlAt?: string | null
   readonly expectedRevision?: number
+  readonly lockSpec?: boolean
+  readonly workspaces?: readonly string[]
   readonly actor?: string
   readonly override?: WorkGuardOverrideDto
 }
@@ -1283,4 +1293,284 @@ export interface WorkEvolveResponse {
   readonly createdWorks: readonly WorkRecordDto[]
   readonly skippedPatterns: readonly string[]
   readonly view: WorkEvolutionLensView
+}
+
+// ---------------------------------------------------------------------------
+// Metis Bridge v4: Control Room, Session Bindings, Coordinators & Packs
+// ---------------------------------------------------------------------------
+
+export const WORK_CAPABILITY_PACK_IDS = [
+  'code_workspace',
+  'spaced_review',
+  'recurring_habits',
+] as const
+
+export type CapabilityPackId = (typeof WORK_CAPABILITY_PACK_IDS)[number]
+
+export function parseCapabilityPackId(value: unknown): CapabilityPackId | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return WORK_CAPABILITY_PACK_IDS.find((id) => id === normalized)
+}
+
+export interface CapabilityPackDto {
+  readonly id: CapabilityPackId
+  readonly name: string
+  readonly description: string
+  readonly defaultInstalled: boolean
+  readonly installed: boolean
+  readonly slots: readonly string[]
+  readonly updatedAt?: string
+}
+
+export const BRIDGE_PENDING_KINDS = [
+  'work_conflict',
+  'work_review',
+  'session_approval',
+  'session_question',
+  'session_elicitation',
+] as const
+
+export type BridgePendingKind = (typeof BRIDGE_PENDING_KINDS)[number]
+
+export interface BridgePendingSourceDto {
+  readonly workspaceLabel?: string
+  readonly workId?: WorkId
+  readonly workTitle?: string
+  readonly sessionId?: string
+  readonly sessionTitle?: string
+  readonly subagentId?: string
+  readonly subagentTitle?: string
+}
+
+export interface BridgePendingActionDto {
+  readonly id: string
+  readonly label: string
+  readonly style?: 'primary' | 'secondary' | 'danger'
+  readonly requiresConfirmation?: boolean
+  readonly requiredChecklist?: readonly string[]
+}
+
+export type BridgePendingPayloadDto =
+  | {
+      readonly kind: 'compare'
+      readonly card: WorkGlassBoxCardDto
+      readonly peerWorkId?: WorkId
+      readonly peerWorkTitle?: string
+      readonly conflictReason?: string
+    }
+  | {
+      readonly kind: 'review'
+      readonly card: WorkGlassBoxCardDto
+    }
+  | {
+      readonly kind: 'approval'
+      readonly requestId: string
+      readonly toolName: string
+      readonly command?: string
+      readonly reason?: string
+      readonly riskLevel: 'destructive' | 'write' | 'read'
+      readonly options?: readonly {
+        readonly optionId: string
+        readonly label: string
+        readonly kind?: string
+      }[]
+    }
+  | {
+      readonly kind: 'choice'
+      readonly requestId: string
+      readonly prompt: string
+      readonly options?: readonly {
+        readonly key: string
+        readonly label: string
+        readonly detail?: string
+      }[]
+      readonly url?: string
+      readonly awaitingExternal?: boolean
+    }
+  | {
+      readonly kind: 'form'
+      readonly requestId: string
+      readonly title?: string
+      readonly message?: string
+      readonly schema: Readonly<Record<string, unknown>>
+    }
+
+export interface BridgePendingInteractionDto {
+  readonly id: string
+  readonly kind: BridgePendingKind
+  readonly source: BridgePendingSourceDto
+  readonly blocking: boolean
+  readonly prompt: string
+  readonly impact: string
+  readonly payload: BridgePendingPayloadDto
+  readonly actions: readonly BridgePendingActionDto[]
+  readonly createdAt: string
+}
+
+export interface WorkBridgeTelemetryDto {
+  readonly runningSessions: number
+  readonly runningSubagents: number
+  readonly pendingBlockingCount: number
+  readonly pendingAsyncCount: number
+  readonly autoCompletedRecentCount: number
+  readonly activeWorkspacesCount: number
+  readonly generatedAt: string
+}
+
+export interface WorkBridgeSessionSummaryDto {
+  readonly sessionId: string
+  readonly title: string
+  readonly state: string
+  readonly cwd?: string
+  readonly engineId?: string
+  readonly provider?: string
+  readonly model?: string
+  readonly lastActivityMs?: number
+}
+
+export interface WorkBridgeSubagentSummaryDto {
+  readonly sessionId: string
+  readonly parentSessionId: string
+  readonly label: string
+  readonly state: string
+  readonly mode?: string
+  readonly model?: string
+}
+
+export interface WorkBridgeNodeDto {
+  readonly work: WorkRecordDto
+  readonly card: WorkGlassBoxCardDto
+  readonly mount: WorkMountDto | null
+  readonly workspaceLabel: string | null
+  readonly workspaces: readonly string[]
+  readonly subtaskProgress: {
+    readonly done: number
+    readonly total: number
+  }
+  readonly boundSessions: readonly WorkBridgeSessionSummaryDto[]
+  readonly activeSubagents: readonly WorkBridgeSubagentSummaryDto[]
+}
+
+export interface WorkBridgeClusterDto {
+  readonly id: string
+  readonly title: string
+  readonly nodes: readonly WorkBridgeNodeDto[]
+  readonly edges: readonly WorkEdgeDto[]
+  readonly workspaces: readonly string[]
+  readonly subtaskProgress: {
+    readonly done: number
+    readonly total: number
+  }
+  readonly boundSessions: readonly WorkBridgeSessionSummaryDto[]
+  readonly activeSubagents: readonly WorkBridgeSubagentSummaryDto[]
+}
+
+export interface WorkBridgeFeedItemDto {
+  readonly id: string
+  readonly ts: string
+  readonly kind: 'work' | 'session' | 'subagent' | 'system'
+  readonly summary: string
+  readonly workId?: WorkId
+  readonly workTitle?: string
+  readonly sessionId?: string
+  readonly workspaceLabel?: string
+}
+
+// 19. GET /api/metis/work/bridge
+export interface WorkBridgeQuery {
+  readonly project?: string
+  readonly projectKey?: string
+  readonly includeTerminal?: boolean
+}
+
+export interface WorkBridgeResponse {
+  readonly ok: true
+  readonly supported?: true
+  readonly schemaVersion: number
+  readonly telemetry: WorkBridgeTelemetryDto
+  readonly pendingInteractions: readonly BridgePendingInteractionDto[]
+  readonly connectedClusters: readonly WorkBridgeClusterDto[]
+  readonly standaloneWorks: readonly WorkBridgeNodeDto[]
+  readonly recentAutonomousFeed: readonly WorkBridgeFeedItemDto[]
+  readonly sessionBindings: Readonly<Record<string, WorkId>>
+  readonly coordinatorSessions: Readonly<Record<string, string>>
+  readonly installedPacks: readonly CapabilityPackDto[]
+}
+
+// 20. POST /api/metis/work/bind
+export interface WorkSessionBindRequest {
+  readonly action: 'bind' | 'unbind'
+  readonly sessionId: string
+  readonly workId?: WorkId
+  readonly mode?: 'direct' | 'ask_only' | 'review_sync'
+  readonly actor?: string
+}
+
+export interface WorkSessionBindResponse {
+  readonly ok: true
+  readonly action: 'bind' | 'unbind'
+  readonly sessionId: string
+  readonly workId: WorkId | null
+  readonly bound: boolean
+  readonly sessionBindings: Readonly<Record<string, WorkId>>
+}
+
+// 21. GET / POST /api/metis/work/coordinator
+export interface WorkCoordinatorQuery {
+  readonly scopeKey?: string
+}
+
+export interface WorkCoordinatorRequest {
+  readonly scopeKey: string
+  readonly sessionId: string
+  readonly rotate?: boolean
+  readonly actor?: string
+}
+
+export interface WorkCoordinatorResponse {
+  readonly ok: true
+  readonly scopeKey?: string
+  readonly sessionId?: string | null
+  readonly previousSessionId?: string | null
+  readonly rotated?: boolean
+  readonly coordinatorSessions: Readonly<Record<string, string>>
+}
+
+// 22. GET / POST /api/metis/work/packs
+export interface WorkPacksMutateRequest {
+  readonly action: 'install' | 'uninstall'
+  readonly packId: CapabilityPackId
+}
+
+export interface WorkPacksResponse {
+  readonly ok: true
+  readonly action?: 'install' | 'uninstall'
+  readonly packId?: CapabilityPackId
+  readonly installedPacks: readonly CapabilityPackDto[]
+}
+
+// Safe In-Place Workspace File Write (PUT /api/metis/workspace-file)
+export interface WorkspaceFileWriteRequest {
+  readonly cwd: string
+  readonly path: string
+  readonly content: string
+  readonly expectedMtimeMs?: number
+  readonly expectedSha256?: string
+}
+
+export interface WorkspaceFileWriteResponse {
+  readonly ok: true
+  readonly path: string
+  readonly sizeBytes: number
+  readonly mtimeMs: number
+  readonly sha256: string
+}
+
+export interface WorkspaceFileConflictResponse {
+  readonly ok: false
+  readonly code: 'FILE_CONFLICT'
+  readonly currentMtimeMs: number
+  readonly currentSha256: string
+  readonly error: string
 }

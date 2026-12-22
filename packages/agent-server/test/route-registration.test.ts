@@ -12,6 +12,7 @@ import {
   MAX_WORK_HTTP_BODY_BYTES,
   METIS_RUNTIME_ROUTES,
   METIS_WORK_ROUTES,
+  WORKSPACE_FILE_PATH,
   apply,
 } from '../dist/index.js'
 
@@ -88,14 +89,14 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionAttachment), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionArtifacts), ['GET'])
 
-    // Verify all 18 exact static Metis Work OS routes are registered
+    // Verify all 22 exact static Metis Work OS routes are registered
     for (const path of Object.values(METIS_WORK_ROUTES)) {
       assert.ok(
         registered.has(path),
         `missing fetch route registration for ${path}`,
       )
     }
-    assert.equal(Object.keys(METIS_WORK_ROUTES).length, 18)
+    assert.equal(Object.keys(METIS_WORK_ROUTES).length, 22)
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.digest), ['GET'])
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.items), ['GET', 'POST'])
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.item), ['GET'])
@@ -114,6 +115,11 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.lens), ['GET'])
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.checkin), ['POST'])
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.evolve), ['POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.bridge), ['GET'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.bind), ['POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.coordinator), ['GET', 'POST'])
+    assert.deepEqual(registered.get(METIS_WORK_ROUTES.packs), ['GET', 'POST'])
+    assert.deepEqual(registered.get(WORKSPACE_FILE_PATH), ['GET', 'PUT'])
 
     // Critical lazy-open invariant: apply() must NOT eagerly create ledger.sqlite
     assert.equal(existsSync(join(dir, 'work', 'ledger.sqlite')), false)
