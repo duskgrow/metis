@@ -1231,7 +1231,7 @@ export function createElectronSessionActions(
       }
       return structuredClone(draft);
     },
-    async createMaterializedSession(nodeId, workspaceId = "") {
+    async createMaterializedSession(nodeId, workspaceId = "", modelSelection) {
       const host = state.hosts.find((h) => h.id === nodeId) ?? state.hosts[0];
       if (!host) return null;
       const trimmed = (workspaceId ?? "").trim();
@@ -1282,12 +1282,31 @@ export function createElectronSessionActions(
         (m) => m.status === "connected",
       ).length;
       const defaults = resolveDefaultModelSelection(state, host.id);
+      const selectedProvider = modelSelection?.provider?.trim() || undefined;
+      const selectedModel = modelSelection?.model?.trim() || undefined;
+      const selectedEffort = modelSelection?.effort?.trim() || undefined;
       const targetProvider =
+        selectedProvider ??
         defaults.provider ??
         (isAcpProvider(state.activeProvider) ? state.activeProvider : undefined);
+      const sameAsDefaultProvider =
+        !selectedProvider || selectedProvider === defaults.provider;
+      const targetModel =
+        selectedModel ?? (sameAsDefaultProvider ? defaults.model : undefined);
+      const sameAsDefaultModel =
+        sameAsDefaultProvider &&
+        (!selectedModel || selectedModel === defaults.model);
+      const targetEffort =
+        selectedEffort ?? (sameAsDefaultModel ? defaults.effort : undefined);
+      const effectiveAcpModel =
+        targetModel && targetModel !== "default" ? targetModel : undefined;
+
+      const isAcpTarget = isAcpProvider(targetProvider);
+      const hasFullDshModel =
+        !isAcpTarget && Boolean(targetProvider && targetModel);
 
       let createdRes: ElectronIpcResult | undefined;
-      if (isAcpProvider(targetProvider)) {
+      if (isAcpTarget) {
         const acpCwd =
           cwd.trim() || host.workspaceEntries?.[0]?.cwd?.trim() || "/";
         createdRes = await safeInvoke(() =>
@@ -1295,14 +1314,26 @@ export function createElectronSessionActions(
             nodeId: host.id,
             provider: targetProvider!,
             cwd: acpCwd,
+            ...(effectiveAcpModel ? { model: effectiveAcpModel } : {}),
+            ...(targetEffort ? { reasoningEffort: targetEffort } : {}),
           }),
         );
       } else {
-        const createReq = resolvedWsId
-          ? { nodeId: host.id, workspaceId: resolvedWsId }
-          : cwd && isFilesystemPath(cwd)
-            ? { nodeId: host.id, cwd }
-            : { nodeId: host.id };
+        const createReq = {
+          nodeId: host.id,
+          ...(resolvedWsId
+            ? { workspaceId: resolvedWsId }
+            : cwd && isFilesystemPath(cwd)
+              ? { cwd }
+              : {}),
+          ...(hasFullDshModel
+            ? {
+                provider: targetProvider!,
+                model: targetModel!,
+                ...(targetEffort ? { reasoningEffort: targetEffort } : {}),
+              }
+            : {}),
+        };
         createdRes = await safeInvoke(() => api.sessions?.create(createReq));
       }
 
@@ -1317,30 +1348,26 @@ export function createElectronSessionActions(
         return null;
       }
 
-      if (isAcpProvider(targetProvider)) {
-        const effectiveModel =
-          defaults.model && defaults.model !== "default"
-            ? defaults.model
-            : undefined;
-        if (effectiveModel || defaults.effort) {
+      if (isAcpTarget) {
+        if (effectiveAcpModel || targetEffort) {
           await safeInvoke(() =>
             api.models?.select({
               nodeId: host.id,
               sessionId: realSessionId,
               provider: targetProvider!,
-              ...(effectiveModel ? { model: effectiveModel } : {}),
-              ...(defaults.effort ? { reasoningEffort: defaults.effort } : {}),
+              ...(effectiveAcpModel ? { model: effectiveAcpModel } : {}),
+              ...(targetEffort ? { reasoningEffort: targetEffort } : {}),
             }),
           );
         }
-      } else if (defaults.provider && defaults.model) {
+      } else if (hasFullDshModel) {
         await safeInvoke(() =>
           api.models?.select({
             nodeId: host.id,
             sessionId: realSessionId,
-            provider: defaults.provider!,
-            model: defaults.model!,
-            ...(defaults.effort ? { reasoningEffort: defaults.effort } : {}),
+            provider: targetProvider!,
+            model: targetModel!,
+            ...(targetEffort ? { reasoningEffort: targetEffort } : {}),
           }),
         );
       }
@@ -1377,12 +1404,20 @@ export function createElectronSessionActions(
         cwdExists: true,
         updatedLabel: "刚刚",
         updatedAtMs: Date.now(),
-        ...(targetProvider ? { provider: targetProvider } : {}),
-        ...(defaults.model ? { model: defaults.model } : {}),
-        ...(defaults.effort ? { effort: defaults.effort } : {}),
-        ...(isAcpProvider(targetProvider)
-          ? { engineLabel: acpDriverIdFromProvider(targetProvider!) }
-          : {}),
+        ...(isAcpTarget
+          ? {
+              provider: targetProvider!,
+              ...(effectiveAcpModel ? { model: effectiveAcpModel } : {}),
+              ...(targetEffort ? { effort: targetEffort } : {}),
+              engineLabel: acpDriverIdFromProvider(targetProvider!),
+            }
+          : hasFullDshModel
+            ? {
+                provider: targetProvider!,
+                model: targetModel!,
+                ...(targetEffort ? { effort: targetEffort } : {}),
+              }
+            : {}),
         permissionPreset: "default",
         telemetry: {
           hostName: host.name,

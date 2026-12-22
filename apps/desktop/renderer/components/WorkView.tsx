@@ -12,12 +12,17 @@ import type { ParsedFileReference } from "../bridge/path-utils";
 import type {
   ApprovalDecision,
   BridgePendingInteractionDto,
+  ConfigurableProviderInfo,
   DesktopSnapshot,
   ElicitationReplyPayload,
+  HostHydrationState,
   MessageItem,
+  ModelCatalogEntry,
   PendingApproval,
   PendingInteractionTarget,
   PendingQuestion,
+  ReadingDensity,
+  ScopedErrorEntry,
   SessionItem,
   WorkActionRequest,
   WorkConflictResolution,
@@ -48,11 +53,24 @@ export interface WorkViewProps {
   snapshot: DesktopSnapshot;
   onOpenFile?: (target: ParsedFileReference) => void;
   onOpenSettings?: (tab?: SettingsTab, provider?: string) => void;
+  onOpenModelSettings?: (provider?: string) => void;
+  onAbortSession?: (sessionId: string) => void;
   onReconnectHost?: (hostId: string) => void;
   sessions?: readonly SessionItem[];
   messagesBySession?: Readonly<Record<string, MessageItem[]>>;
   pendingQuestionsBySession?: Readonly<Record<string, PendingQuestion>>;
   pendingApprovalsBySession?: Readonly<Record<string, PendingApproval>>;
+  modelCatalogByNode?: Readonly<Record<string, readonly ModelCatalogEntry[]>>;
+  providersByNode?: Readonly<
+    Record<string, readonly ConfigurableProviderInfo[]>
+  >;
+  hostHydrationByNode?: Readonly<Record<string, HostHydrationState>>;
+  effortByModel?: Readonly<Record<string, string>>;
+  activeProvider?: string;
+  scopedErrors?: readonly ScopedErrorEntry[];
+  isLiveMode?: boolean;
+  hasGlobalError?: boolean;
+  readingDensity?: ReadingDensity;
   selectedWorkId?: WorkId | null;
   onSelectWorkId?: (workId: WorkId | null) => void;
   onSelectSession?: (sessionId: string) => void;
@@ -104,11 +122,22 @@ export function WorkView({
   snapshot,
   onOpenFile,
   onOpenSettings,
+  onOpenModelSettings,
+  onAbortSession,
   onReconnectHost,
   sessions: sessionsProp,
   messagesBySession: messagesProp,
   pendingQuestionsBySession: questionsProp,
   pendingApprovalsBySession: approvalsProp,
+  modelCatalogByNode: modelCatalogProp,
+  providersByNode: providersProp,
+  hostHydrationByNode: hostHydrationProp,
+  effortByModel: effortByModelProp,
+  activeProvider: activeProviderProp,
+  scopedErrors: scopedErrorsProp,
+  isLiveMode: isLiveModeProp,
+  hasGlobalError: hasGlobalErrorProp,
+  readingDensity: readingDensityProp,
   selectedWorkId: controlledWorkId,
   onSelectWorkId,
   onSelectSession,
@@ -129,6 +158,38 @@ export function WorkView({
     questionsProp ?? snapshot.pendingQuestionsBySession;
   const effectivePendingApprovals =
     approvalsProp ?? snapshot.pendingApprovalsBySession;
+  const effectiveModelCatalogByNode =
+    modelCatalogProp ?? snapshot.modelCatalogByNode;
+  const effectiveProvidersByNode = providersProp ?? snapshot.providersByNode;
+  const effectiveHostHydrationByNode =
+    hostHydrationProp ?? snapshot.hostHydrationByNode;
+  const effectiveEffortByModel = effortByModelProp ?? snapshot.effortByModel;
+  const effectiveActiveProvider =
+    activeProviderProp ?? snapshot.activeProvider;
+  const effectiveScopedErrors = scopedErrorsProp ?? snapshot.scopedErrors;
+  const effectiveIsLiveMode = isLiveModeProp ?? snapshot.isLiveMode;
+  const effectiveHasGlobalError =
+    hasGlobalErrorProp ?? Boolean(snapshot.lastError);
+  const effectiveReadingDensity: ReadingDensity =
+    readingDensityProp ?? snapshot.defaultDensity ?? "standard";
+  const effectiveOnOpenModelSettings = useMemo(
+    () =>
+      onOpenModelSettings ??
+      (onOpenSettings
+        ? (provider?: string) => onOpenSettings("models", provider)
+        : undefined),
+    [onOpenModelSettings, onOpenSettings],
+  );
+  const effectiveOnAbortSession = useCallback(
+    (sessionId: string) => {
+      if (onAbortSession) {
+        onAbortSession(sessionId);
+      } else {
+        void bridge.stopSession(sessionId);
+      }
+    },
+    [bridge, onAbortSession],
+  );
 
   const defaultHostId = useMemo(() => {
     const activeSessionHost = snapshot.activeSessionId
@@ -928,6 +989,15 @@ export function WorkView({
           messagesBySession={effectiveMessages}
           pendingApprovalsBySession={effectivePendingApprovals}
           pendingQuestionsBySession={effectivePendingQuestions}
+          modelCatalogByNode={effectiveModelCatalogByNode}
+          providersByNode={effectiveProvidersByNode}
+          hostHydrationByNode={effectiveHostHydrationByNode}
+          effortByModel={effectiveEffortByModel}
+          activeProvider={effectiveActiveProvider}
+          scopedErrors={effectiveScopedErrors}
+          isLiveMode={effectiveIsLiveMode}
+          hasGlobalError={effectiveHasGlobalError}
+          readingDensity={effectiveReadingDensity}
           refreshing={refreshing}
           busyWorkId={busyWorkId}
           banner={banner}
@@ -947,6 +1017,8 @@ export function WorkView({
           onOpenExternalUrl={handleOpenExternalUrl}
           onOpenFile={onOpenFile}
           onOpenSettings={onOpenSettings}
+          onOpenModelSettings={effectiveOnOpenModelSettings}
+          onAbortSession={effectiveOnAbortSession}
           coPilotScopeRequest={coPilotScopeRequest}
           quickCaptureFocusNonce={quickCaptureFocusNonce}
         />

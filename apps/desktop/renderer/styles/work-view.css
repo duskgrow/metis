@@ -2,7 +2,8 @@
 
 .work-view {
   min-width: 0;
-  overflow: hidden;
+  overflow-x: clip;
+  overflow-y: visible;
   display: flex;
   flex-direction: column;
   background: var(--metis-bg-canvas);
@@ -2383,7 +2384,8 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow-x: clip;
+  overflow-y: visible;
   background: var(--metis-bg-canvas);
 }
 
@@ -2397,7 +2399,8 @@
   min-height: 0;
   min-width: 0;
   display: flex;
-  overflow: hidden;
+  overflow-x: clip;
+  overflow-y: visible;
 }
 
 .bridge-deck-scroll {
@@ -3763,6 +3766,8 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow: visible;
+  z-index: 10;
 }
 
 .bridge-copilot-resizer {
@@ -3781,48 +3786,68 @@
 
 .bridge-copilot-head {
   height: 40px;
-  padding: 0 12px;
+  padding: 0 8px 0 10px;
   border-bottom: 1px solid var(--metis-border-hairline);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px;
   flex-shrink: 0;
+  min-width: 0;
 }
 
 .bridge-copilot-title-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  min-width: 0;
+  flex-shrink: 0;
 }
 
 .bridge-copilot-icon {
   color: var(--metis-accent);
+  flex-shrink: 0;
 }
 
 .bridge-copilot-title {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--metis-text-primary);
+  white-space: nowrap;
 }
 
 .bridge-copilot-head-actions {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  justify-content: flex-end;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
+.bridge-copilot-header-btn,
 .bridge-copilot-expand-btn {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--metis-text-secondary);
-  padding: 3px 6px;
+  padding: 3px 5px;
   border-radius: var(--metis-radius-sm);
+  white-space: nowrap;
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.bridge-copilot-expand-btn:hover {
+.bridge-copilot-header-btn svg,
+.bridge-copilot-expand-btn svg {
+  flex-shrink: 0;
+}
+
+.bridge-copilot-header-btn:hover:not(:disabled),
+.bridge-copilot-expand-btn:hover:not(:disabled) {
   background: var(--metis-bg-hover);
   color: var(--metis-text-primary);
 }
@@ -3832,7 +3857,6 @@
   border-bottom: 1px solid var(--metis-border-hairline);
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
   flex-shrink: 0;
 }
@@ -3847,81 +3871,6 @@
   background: var(--metis-bg-surface);
   color: var(--metis-text-primary);
   font-size: 12px;
-}
-
-.bridge-copilot-ctx-anchor {
-  position: relative;
-  flex-shrink: 0;
-}
-
-.bridge-copilot-ctx-pill {
-  height: 24px;
-  padding: 0 7px;
-  border-radius: var(--metis-radius-sm);
-  border: 1px solid var(--metis-border-hairline);
-  background: var(--metis-bg-surface);
-  color: var(--metis-text-secondary);
-  font-size: 11px;
-  white-space: nowrap;
-}
-
-.bridge-copilot-ctx-pill.is-warn {
-  color: var(--metis-status-working);
-  border-color: color-mix(in oklch, var(--metis-status-working) 45%, transparent);
-}
-
-.bridge-copilot-ctx-pill.is-danger {
-  color: var(--metis-status-danger);
-  border-color: color-mix(in oklch, var(--metis-status-danger) 48%, transparent);
-}
-
-.bridge-copilot-ctx-popover {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 6px);
-  width: 260px;
-  padding: 11px 12px;
-  border-radius: var(--metis-radius-md);
-  border: 1px solid var(--metis-border-strong);
-  background: var(--metis-bg-elevated);
-  box-shadow: var(--metis-shadow-popover);
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  z-index: 40;
-}
-
-.bridge-copilot-ctx-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--metis-text-primary);
-}
-
-.bridge-copilot-ctx-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 11.5px;
-  color: var(--metis-text-secondary);
-}
-
-.bridge-copilot-ctx-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding-top: 6px;
-  border-top: 1px solid var(--metis-border-hairline);
-}
-
-.bridge-copilot-model-bar {
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--metis-border-hairline);
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
 }
 
 .bridge-copilot-stream {
@@ -3983,92 +3932,173 @@
 .bridge-copilot-messages {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-}
-
-.bridge-copilot-msg {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  gap: 14px;
   min-width: 0;
 }
 
-.bridge-copilot-msg.is-user {
-  padding: 8px 10px;
-  border-radius: var(--metis-radius-sm);
-  background: var(--metis-bg-surface);
-  border: 1px solid var(--metis-border-hairline);
+.bridge-copilot-stream .msg-user-wrap {
+  min-width: 0;
 }
 
-.bridge-copilot-msg-role {
+.bridge-copilot-stream .msg-user-box {
+  max-width: 100%;
+}
+
+.bridge-copilot-stream .msg-user-card {
+  max-width: 100%;
+  padding: 8px 10px;
+  font-size: 12.5px;
+}
+
+.bridge-copilot-stream .bridge-copilot-assistant-msg {
+  gap: 6px;
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+.bridge-copilot-stream .md-body {
+  font-size: 12.5px;
+}
+
+.bridge-copilot-engine-banner {
+  margin: 0 10px 8px;
+  padding: 8px 10px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid
+    color-mix(in oklch, var(--metis-status-approval) 38%, transparent);
+  border-left: 2px solid var(--metis-status-approval);
+  background: color-mix(in oklch, var(--metis-status-approval) 10%, transparent);
+  color: var(--metis-text-primary);
+  font-size: 11.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.bridge-copilot-engine-banner-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  line-height: 1.45;
+  color: var(--metis-text-primary);
+}
+
+.bridge-copilot-engine-banner-copy svg {
+  color: var(--metis-status-approval);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.bridge-copilot-engine-banner-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11px;
-  color: var(--metis-text-muted);
-}
-
-.bridge-copilot-msg-body {
-  font-size: 12.5px;
-  color: var(--metis-text-primary);
-  min-width: 0;
+  gap: 6px;
 }
 
 .bridge-copilot-error {
-  margin: 0 12px 8px;
+  margin: 0 10px 8px;
   padding: 7px 9px;
+  border-radius: var(--metis-radius-sm);
   border-left: 2px solid var(--metis-status-danger);
   background: color-mix(in oklch, var(--metis-status-danger) 10%, transparent);
   color: var(--metis-status-danger);
   font-size: 11.5px;
-}
-
-.bridge-copilot-composer-wrap {
-  padding: 10px 12px 12px;
-  border-top: 1px solid var(--metis-border-hairline);
-  flex-shrink: 0;
-}
-
-.bridge-copilot-composer {
-  padding: 8px 10px;
-  border-radius: var(--metis-radius-md);
-  border: 1px solid var(--metis-border-subtle);
-  background: var(--metis-bg-surface);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.bridge-copilot-composer:focus-within {
-  border-color: var(--metis-accent);
-  box-shadow: 0 0 0 2px var(--metis-focus-ring);
-}
-
-.bridge-copilot-input {
-  width: 100%;
-  border: none;
-  background: transparent;
-  color: var(--metis-text-primary);
-  font-size: 12.5px;
-  line-height: 1.45;
-  resize: none;
-  outline: none;
-}
-
-.bridge-copilot-input:focus-visible {
-  outline: none;
-}
-
-.bridge-copilot-composer-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-shrink: 0;
 }
 
-.bridge-copilot-hint {
+.bridge-copilot-composer-wrap {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--metis-border-hairline);
+  flex-shrink: 0;
+  overflow: visible;
+  position: relative;
+  z-index: 20;
+}
+
+/* Narrow-dock tuning strictly scoped to CoPilotDock FloatingComposer */
+.bridge-copilot-composer-wrap .composer-inner {
+  max-width: none;
+  width: 100%;
+  margin: 0;
+  gap: 5px;
+}
+
+.bridge-copilot-composer-wrap .composer-card {
+  padding: 8px 10px 7px;
+  gap: 6px;
+  border-radius: var(--metis-radius-md);
+}
+
+.bridge-copilot-composer-wrap .metis-cm-root .cm-editor,
+.bridge-copilot-composer-wrap .metis-cm-root .cm-content,
+.bridge-copilot-composer-wrap .composer-textarea {
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.bridge-copilot-composer-wrap .metis-cm-root .cm-scroller,
+.bridge-copilot-composer-wrap .metis-cm-root .cm-content {
+  min-height: 36px;
+}
+
+.bridge-copilot-composer-wrap .metis-cm-root .cm-scroller {
+  max-height: 140px;
+}
+
+.bridge-copilot-composer-wrap .composer-toolbar {
+  gap: 4px 6px;
+}
+
+.bridge-copilot-composer-wrap .composer-left,
+.bridge-copilot-composer-wrap .composer-right {
+  gap: 4px;
+}
+
+.bridge-copilot-composer-wrap .composer-right {
+  margin-left: auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.bridge-copilot-composer-wrap .composer-chip {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+.bridge-copilot-composer-wrap .mep-trigger {
+  max-width: 152px;
+}
+
+.bridge-copilot-composer-wrap .mep-name {
+  max-width: 104px;
+}
+
+.bridge-copilot-composer-wrap .composer-action-btn {
+  height: 25px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.bridge-copilot-composer-wrap .perm-popover {
+  min-width: 236px;
+  max-width: calc(100vw - 32px);
+}
+
+.bridge-copilot-composer-wrap .mep-popover,
+.bridge-copilot-composer-wrap .effort-popover {
+  z-index: 50;
+}
+
+.bridge-copilot-composer-wrap .session-telemetry-strip {
+  padding: 0 2px;
   font-size: 10.5px;
-  color: var(--metis-text-muted);
 }
 
 /* WorkItemHomeView */

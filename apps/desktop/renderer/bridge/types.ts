@@ -793,6 +793,12 @@ export interface CreateSessionOptions {
   readonly pendingWorkId?: WorkId;
 }
 
+export interface MaterializedSessionModelSelection {
+  readonly provider?: string;
+  readonly model?: string;
+  readonly effort?: string;
+}
+
 export interface PendingInteractionTarget {
   readonly sessionId?: string;
   readonly nodeId?: string;
@@ -815,6 +821,7 @@ export interface RendererBridge {
   createMaterializedSession?(
     nodeId: string,
     workspaceId?: string,
+    modelSelection?: MaterializedSessionModelSelection,
   ): Promise<string | null>;
   createWorkspace(
     hostId: string,

@@ -22,12 +22,17 @@ import type { ParsedFileReference } from "../bridge/path-utils";
 import type {
   ApprovalDecision,
   BridgePendingInteractionDto,
+  ConfigurableProviderInfo,
   DesktopSnapshot,
   ElicitationReplyPayload,
+  HostHydrationState,
   HostNode,
   MessageItem,
+  ModelCatalogEntry,
   PendingApproval,
   PendingQuestion,
+  ReadingDensity,
+  ScopedErrorEntry,
   SessionItem,
   WorkBridgeResponse,
   WorkId,
@@ -64,6 +69,19 @@ export interface BridgeControlRoomProps {
   readonly messagesBySession: Readonly<Record<string, MessageItem[]>>;
   readonly pendingApprovalsBySession: Readonly<Record<string, PendingApproval>>;
   readonly pendingQuestionsBySession: Readonly<Record<string, PendingQuestion>>;
+  readonly modelCatalogByNode?: Readonly<
+    Record<string, readonly ModelCatalogEntry[]>
+  >;
+  readonly providersByNode?: Readonly<
+    Record<string, readonly ConfigurableProviderInfo[]>
+  >;
+  readonly hostHydrationByNode?: Readonly<Record<string, HostHydrationState>>;
+  readonly effortByModel?: Readonly<Record<string, string>>;
+  readonly activeProvider?: string;
+  readonly scopedErrors?: readonly ScopedErrorEntry[];
+  readonly isLiveMode?: boolean;
+  readonly hasGlobalError?: boolean;
+  readonly readingDensity?: ReadingDensity;
   readonly refreshing: boolean;
   readonly busyWorkId: WorkId | null;
   readonly banner: {
@@ -106,6 +124,8 @@ export interface BridgeControlRoomProps {
   readonly onOpenExternalUrl?: (url: string) => Promise<void>;
   readonly onOpenFile?: (target: ParsedFileReference) => void;
   readonly onOpenSettings?: (tab?: SettingsTab, provider?: string) => void;
+  readonly onOpenModelSettings?: (provider?: string) => void;
+  readonly onAbortSession?: (sessionId: string) => void;
   readonly coPilotScopeRequest?: CoPilotScopeRequest | null;
   readonly quickCaptureFocusNonce?: number;
 }
@@ -121,6 +141,15 @@ export function BridgeControlRoom({
   messagesBySession,
   pendingApprovalsBySession,
   pendingQuestionsBySession,
+  modelCatalogByNode,
+  providersByNode,
+  hostHydrationByNode,
+  effortByModel,
+  activeProvider,
+  scopedErrors,
+  isLiveMode,
+  hasGlobalError,
+  readingDensity,
   refreshing,
   busyWorkId,
   banner,
@@ -140,6 +169,8 @@ export function BridgeControlRoom({
   onOpenExternalUrl,
   onOpenFile,
   onOpenSettings,
+  onOpenModelSettings,
+  onAbortSession,
   coPilotScopeRequest = null,
   quickCaptureFocusNonce = 0,
 }: BridgeControlRoomProps) {
@@ -423,8 +454,22 @@ export function BridgeControlRoom({
     setDeferredIds((prev) => (prev.includes(item.id) ? prev : [...prev, item.id]));
   };
 
-  const models = snapshot.modelCatalogByNode[nodeId] ?? [];
-  const providers = snapshot.providersByNode[nodeId] ?? [];
+  const effectiveModelCatalogByNode =
+    modelCatalogByNode ?? snapshot.modelCatalogByNode;
+  const effectiveProvidersByNode = providersByNode ?? snapshot.providersByNode;
+  const effectiveHostHydrationByNode =
+    hostHydrationByNode ?? snapshot.hostHydrationByNode;
+  const models = effectiveModelCatalogByNode[nodeId] ?? [];
+  const providers = effectiveProvidersByNode[nodeId] ?? [];
+  const hostHydration = effectiveHostHydrationByNode?.[nodeId];
+  const effectiveEffortByModel = effortByModel ?? snapshot.effortByModel;
+  const effectiveActiveProvider = activeProvider ?? snapshot.activeProvider;
+  const effectiveScopedErrors = scopedErrors ?? snapshot.scopedErrors;
+  const effectiveIsLiveMode = isLiveMode ?? snapshot.isLiveMode;
+  const effectiveHasGlobalError =
+    hasGlobalError ?? Boolean(snapshot.lastError);
+  const effectiveReadingDensity: ReadingDensity =
+    readingDensity ?? snapshot.defaultDensity ?? "standard";
 
   return (
     <div className="bridge-control-room" data-testid="bridge-control-room">
@@ -1335,15 +1380,26 @@ export function BridgeControlRoom({
         {copilotOpen && (
           <CoPilotDock
             nodeId={nodeId}
+            hostName={host?.name ?? nodeId}
+            isRemoteHost={Boolean(host && !host.isLocal)}
             hostOffline={host?.status === "offline"}
+            hostOnline={host?.status === "online"}
+            isLiveMode={effectiveIsLiveMode}
+            hostHydration={hostHydration}
+            hasGlobalError={effectiveHasGlobalError}
+            readingDensity={effectiveReadingDensity}
+            activeProvider={effectiveActiveProvider}
+            scopedErrors={effectiveScopedErrors}
             workspaces={allWorkspaces}
             hostWorkspaces={host?.workspaceEntries ?? []}
             coordinatorSessions={bridgeData.coordinatorSessions}
             sessions={hostSessions}
             messagesBySession={messagesBySession}
+            queuedMessagesBySession={snapshot.queuedMessagesBySession}
+            commandsBySessionKey={snapshot.commandsBySessionKey}
             models={models}
             providers={providers}
-            effortByModel={snapshot.effortByModel}
+            effortByModel={effectiveEffortByModel}
             pendingCount={visiblePending.length}
             clusterCount={bridgeData.connectedClusters.length}
             standaloneCount={bridgeData.standaloneWorks.length}
@@ -1354,6 +1410,8 @@ export function BridgeControlRoom({
             onOpenSession={onSelectSession}
             onOpenFile={onOpenFile}
             onOpenSettings={onOpenSettings}
+            onOpenModelSettings={onOpenModelSettings}
+            onAbortSession={onAbortSession}
             onCoordinatorUpdated={onRefresh}
           />
         )}

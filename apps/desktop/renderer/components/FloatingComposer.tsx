@@ -157,7 +157,12 @@ interface FloatingComposerProps {
   configurableProviders?: readonly ConfigurableProviderInfo[];
   effortByModel?: Readonly<Record<string, string>>;
   activeProvider?: string;
-  onSelectModel?: (provider: string, model: string, effort?: string) => void;
+  onSelectModel?: (
+    provider: string,
+    model: string,
+    effort?: string,
+  ) => void | boolean | Promise<boolean | void>;
+  placeholder?: string;
   onPermissionModeChange?: (mode: PermissionMode) => void;
   onSetConfigOption?: (
     configId: string,
@@ -478,6 +483,7 @@ export function FloatingComposer({
   effortByModel = {},
   activeProvider,
   onSelectModel,
+  placeholder: placeholderProp,
   onPermissionModeChange,
   onSetConfigOption,
   queuedMessages = [],
@@ -558,6 +564,16 @@ export function FloatingComposer({
   const nodeIdSeqRef = useRef(0);
   const currentSessionIdRef = useRef<string>(session.id);
   currentSessionIdRef.current = session.id;
+  const modelSelectSeqRef = useRef(0);
+  const committedModelRef = useRef<{
+    provider: string | undefined;
+    model: string | undefined;
+    effort: ReasoningEffort | undefined;
+  }>({
+    provider: session.provider ?? activeProvider,
+    model: session.model,
+    effort: session.effort,
+  });
   const docRef = useRef<ComposerDocument>(doc);
   docRef.current = doc;
   const attachmentsRef = useRef<ComposerAttachment[]>(attachments);
@@ -671,6 +687,7 @@ export function FloatingComposer({
 
   useEffect(
     () => () => {
+      modelSelectSeqRef.current += 1;
       if (pulseTimerRef.current !== undefined)
         window.clearTimeout(pulseTimerRef.current);
       if (permPulseTimerRef.current !== undefined)
@@ -765,10 +782,17 @@ export function FloatingComposer({
       }
 
       userEditedTargetRef.current = false;
+      modelSelectSeqRef.current += 1;
       const nextMode = session.permissionPreset ?? "default";
+      const nextProvider = session.provider ?? activeProvider;
       permModeRef.current = nextMode;
       setPermMode(nextMode);
-      setProvider(session.provider ?? activeProvider);
+      committedModelRef.current = {
+        provider: nextProvider,
+        model: session.model,
+        effort: session.effort,
+      };
+      setProvider(nextProvider);
       setModelName(session.model);
       setEffort(session.effort);
       setNeedModelWarn(false);
@@ -858,10 +882,27 @@ export function FloatingComposer({
     };
   }, [draftHostId, draftKey, session.draftPrefill, focusEditor, clearAutoCollapseBar]);
   useEffect(() => {
-    if (session.provider) setProvider(session.provider);
-    else if (activeProvider && !provider) setProvider(activeProvider);
+    if (session.provider) {
+      committedModelRef.current = {
+        ...committedModelRef.current,
+        provider: session.provider,
+      };
+      setProvider(session.provider);
+    } else if (activeProvider && !provider) {
+      committedModelRef.current = {
+        ...committedModelRef.current,
+        provider: activeProvider,
+      };
+      setProvider(activeProvider);
+    }
   }, [session.provider, activeProvider]);
   useEffect(() => {
+    committedModelRef.current = {
+      ...committedModelRef.current,
+      ...(session.provider ? { provider: session.provider } : {}),
+      ...(session.model ? { model: session.model } : {}),
+      effort: session.effort,
+    };
     if (session.model) setModelName(session.model);
     setEffort(session.effort);
   }, [session.provider, session.model, session.effort]);
@@ -1732,7 +1773,76 @@ export function FloatingComposer({
         ? `继续输入… Enter 排队 · ${mod}Enter Steer`
         : isContinuableSubagent
           ? "继续向此子代理发送指令…"
-          : "输入消息，/ 命令，@ 文件…";
+          : (placeholderProp ?? "输入消息，/ 命令，@ 文件…");
+
+  const handlePickerSelectModel = (p: string, m: string, eff?: string) => {
+    const seq = (modelSelectSeqRef.current += 1);
+    const targetSid = session.id;
+    const rollbackToCommitted = () => {
+      const committed = committedModelRef.current;
+      setProvider(committed.provider);
+      setModelName(committed.model);
+      setEffort(committed.effort);
+    };
+    setProvider(p);
+    setModelName(m);
+    setEffort(eff);
+    let res: boolean | void | Promise<boolean | void>;
+    try {
+      res = onSelectModel?.(p, m, eff);
+    } catch {
+      if (
+        seq === modelSelectSeqRef.current &&
+        currentSessionIdRef.current === targetSid
+      ) {
+        rollbackToCommitted();
+      }
+      return;
+    }
+    if (res === false) {
+      if (
+        seq === modelSelectSeqRef.current &&
+        currentSessionIdRef.current === targetSid
+      ) {
+        rollbackToCommitted();
+      }
+      return;
+    }
+    if (res && typeof (res as Promise<unknown>).then === "function") {
+      void (res as Promise<boolean | void>)
+        .then((ok) => {
+          if (
+            seq !== modelSelectSeqRef.current ||
+            currentSessionIdRef.current !== targetSid
+          ) {
+            return;
+          }
+          if (ok === false) {
+            rollbackToCommitted();
+          } else {
+            committedModelRef.current = {
+              provider: p,
+              model: m,
+              effort: eff,
+            };
+          }
+        })
+        .catch(() => {
+          if (
+            seq === modelSelectSeqRef.current &&
+            currentSessionIdRef.current === targetSid
+          ) {
+            rollbackToCommitted();
+          }
+        });
+      return;
+    }
+    committedModelRef.current = {
+      provider: p,
+      model: m,
+      effort: eff,
+    };
+  };
 
   return (
     <div className="composer-inner">
@@ -2883,12 +2993,7 @@ export function FloatingComposer({
                     setOpenPop(next ? "model" : null);
                     setConfirmFull(false);
                   }}
-                  onSelectModel={(p, m, eff) => {
-                    setProvider(p);
-                    setModelName(m);
-                    setEffort(eff);
-                    onSelectModel?.(p, m, eff);
-                  }}
+                  onSelectModel={handlePickerSelectModel}
                   onOpenModelSettings={onOpenModelSettings}
                   onReturnFocus={focusEditor}
                 />
@@ -2903,12 +3008,7 @@ export function FloatingComposer({
                     setOpenPop(next ? "effort" : null);
                     setConfirmFull(false);
                   }}
-                  onSelectModel={(p, m, eff) => {
-                    setProvider(p);
-                    setModelName(m);
-                    setEffort(eff);
-                    onSelectModel?.(p, m, eff);
-                  }}
+                  onSelectModel={handlePickerSelectModel}
                   onReturnFocus={focusEditor}
                 />
               </>

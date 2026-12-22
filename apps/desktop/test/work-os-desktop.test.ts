@@ -1036,6 +1036,9 @@ const { createElectronBridge } = await import(
 const { createElectronWorkActions } = await import(
   "../renderer/bridge/electron-work-actions.ts"
 );
+const { composerDrafts } = await import(
+  "../renderer/bridge/composer-drafts.ts"
+);
 const { buildFixtureSnapshot } = await import(
   "../renderer/bridge/mock-fixtures.ts"
 );
@@ -1043,6 +1046,9 @@ const { createMockBridge } = await import("../renderer/bridge/mock-bridge.ts");
 const { App } = await import("../renderer/App.tsx");
 const { CoPilotDock } = await import(
   "../renderer/components/CoPilotDock.tsx"
+);
+const { FloatingComposer } = await import(
+  "../renderer/components/FloatingComposer.tsx"
 );
 const { WorkView } = await import("../renderer/components/WorkView.tsx");
 const { WorkGlassCard } = await import(
@@ -1645,8 +1651,18 @@ const BANNED_JARGON_TERMS = [
   "遗产",
 ] as const;
 
+function matchesBannedJargon(text: string, term: string): boolean {
+  if (/^[A-Za-z0-9_]+$/.test(term)) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`).test(text);
+  }
+  return text.includes(term);
+}
+
 function assertZeroBannedJargon(text: string, label: string): void {
-  const hits = BANNED_JARGON_TERMS.filter((term) => text.includes(term));
+  const hits = BANNED_JARGON_TERMS.filter((term) =>
+    matchesBannedJargon(text, term),
+  );
   assert.deepEqual(
     hits,
     [],
@@ -3357,9 +3373,34 @@ test("Stage 5B-2B Bridge Control Room: 6-slot PendingEnvelopeCard, sparse SVG ca
     assert.ok(causalGraph!.textContent.includes("替代 / 冲突"));
     assertZeroBannedJargon(causalGraph!.textContent, "BridgeCausalGraph DOM");
 
-    // 4. CoPilotDock scope switching (manual select + external coPilotScopeRequest)
+    // 4. CoPilotDock scope switching (manual select + external coPilotScopeRequest) + real FloatingComposer & SessionTelemetryStrip
     const scopeSelect = container.querySelector('[data-testid="copilot-scope-select"]')!;
     assert.equal(scopeSelect.value, "global");
+    assert.ok(
+      container.querySelector('[data-testid="copilot-refresh-window-btn"]'),
+      "expected header clean-window refresh button in CoPilotDock",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="bridge-copilot-dock"] [data-testid="composer-input"]'),
+      "expected real FloatingComposer inside CoPilotDock",
+    );
+    assert.equal(
+      container.querySelector(".bridge-copilot-model-bar"),
+      null,
+      "duplicate top model bar must be removed",
+    );
+    assert.equal(
+      container.querySelector('[data-testid="copilot-context-popover"]'),
+      null,
+      "duplicate homemade context popover must be removed",
+    );
+    const telemetryStrip = container.querySelector(
+      '[data-testid="bridge-copilot-dock"] [data-testid="session-telemetry-strip"]',
+    );
+    assert.ok(
+      telemetryStrip,
+      "expected real SessionTelemetryStrip inside CoPilotDock for materialized global session",
+    );
     await act(async () => {
       root.render(
         renderWithSnap(currentSnap, {
@@ -3373,10 +3414,6 @@ test("Stage 5B-2B Bridge Control Room: 6-slot PendingEnvelopeCard, sparse SVG ca
       container.querySelector('[data-testid="copilot-scope-select"]')!.value,
       "workspace:metis",
     );
-    await act(async () => {
-      container.querySelector('[data-testid="copilot-context-trigger"]')!.click();
-    });
-    assert.ok(container.querySelector('[data-testid="copilot-context-popover"]'));
   } finally {
     unsubscribe();
     await act(async () => {
@@ -4837,6 +4874,7 @@ test("P0-2: electron-bridge createMaterializedSession returns real ses_* without
 
   const coordCalls: Array<{ scopeKey: string; sessionId: string }> = [];
   const promptCalls: Array<{ sessionId: string; text: string }> = [];
+  composerDrafts.reset();
 
   try {
     // B1: Legacy bridge without createMaterializedSession returning a draft:* session MUST NOT bind coordinator
@@ -4854,6 +4892,10 @@ test("P0-2: electron-bridge createMaterializedSession returns real ses_* without
             coordinatorSessions: { [req.scopeKey]: req.sessionId },
           },
         };
+      },
+      async sendMessage(sessionId, content) {
+        promptCalls.push({ sessionId, text: content });
+        return { ok: true };
       },
       async sendPrompt(sessionId, text) {
         promptCalls.push({ sessionId, text });
@@ -4899,20 +4941,18 @@ test("P0-2: electron-bridge createMaterializedSession returns real ses_* without
         ),
       );
 
+    composerDrafts.setComposerPart(
+      "local",
+      "draft:copilot:local:global",
+      { text: "测试绝不绑定草稿ID", attachments: [] },
+      { immediate: true },
+    );
     await act(async () => {
       root.render(renderDock(legacyDraftBridge, "global"));
     });
 
-    const input1 = container.querySelector(
-      '[data-testid="copilot-composer-input"]',
-    )!;
     await act(async () => {
-      setControlValue(input1, "测试绝不绑定草稿ID");
-    });
-    await act(async () => {
-      container
-        .querySelector('[data-testid="copilot-composer-send"]')!
-        .click();
+      container.querySelector(".composer-action-btn")!.click();
     });
     assert.equal(
       coordCalls.length,
@@ -4922,6 +4962,7 @@ test("P0-2: electron-bridge createMaterializedSession returns real ses_* without
     assert.equal(promptCalls.length, 0);
 
     // B2: Mid-flight scope switch cancels stale scope A binding and preserves scope B's draft
+    composerDrafts.reset();
     const deferredCreateA = createDeferred<string | null>();
     const deferredCreateB = createDeferred<string | null>();
     let matCallCount = 0;
@@ -4945,24 +4986,36 @@ test("P0-2: electron-bridge createMaterializedSession returns real ses_* without
           },
         };
       },
+      async sendMessage(sessionId, content) {
+        promptCalls.push({ sessionId, text: content });
+        return { ok: true };
+      },
       async sendPrompt(sessionId, text) {
         promptCalls.push({ sessionId, text });
       },
     };
 
+    // Unmount and remount clean for B2 so FloatingComposer hydrates fresh Scope A draft
+    await act(async () => {
+      root.render(null);
+    });
+    composerDrafts.setComposerPart(
+      "local",
+      "draft:copilot:local:global",
+      { text: "Scope A prompt", attachments: [] },
+      { immediate: true },
+    );
+    composerDrafts.setComposerPart(
+      "local",
+      "draft:copilot:local:workspace:metis",
+      { text: "Scope B draft", attachments: [] },
+      { immediate: true },
+    );
     await act(async () => {
       root.render(renderDock(raceBridge, "global"));
     });
-    const input2 = container.querySelector(
-      '[data-testid="copilot-composer-input"]',
-    )!;
     await act(async () => {
-      setControlValue(input2, "Scope A prompt");
-    });
-    await act(async () => {
-      container
-        .querySelector('[data-testid="copilot-composer-send"]')!
-        .click();
+      container.querySelector(".composer-action-btn")!.click();
     });
     assert.equal(matCallCount, 1);
 
@@ -4970,12 +5023,10 @@ test("P0-2: electron-bridge createMaterializedSession returns real ses_* without
     await act(async () => {
       root.render(renderDock(raceBridge, "workspace:metis"));
     });
-    const inputAfterSwitch = container.querySelector(
-      '[data-testid="copilot-composer-input"]',
-    )!;
-    await act(async () => {
-      setControlValue(inputAfterSwitch, "Scope B draft");
-    });
+    assert.equal(
+      container.querySelector('[data-testid="composer-input"]')!.textContent,
+      "Scope B draft",
+    );
 
     // Now resolve stale Scope A session creation
     await act(async () => {
@@ -4990,16 +5041,14 @@ test("P0-2: electron-bridge createMaterializedSession returns real ses_* without
     );
     assert.equal(promptCalls.length, 0);
     assert.equal(
-      container.querySelector('[data-testid="copilot-composer-input"]')!.value,
+      container.querySelector('[data-testid="composer-input"]')!.textContent,
       "Scope B draft",
       "Stale Scope A completion must NOT clear Scope B's composer draft",
     );
 
     // Now send in Scope B and verify real ses_* binding works cleanly
     await act(async () => {
-      container
-        .querySelector('[data-testid="copilot-composer-send"]')!
-        .click();
+      container.querySelector(".composer-action-btn")!.click();
     });
     await act(async () => {
       deferredCreateB.resolve("ses_real_scope_b");
@@ -5012,6 +5061,7 @@ test("P0-2: electron-bridge createMaterializedSession returns real ses_* without
       { sessionId: "ses_real_scope_b", text: "Scope B draft" },
     ]);
   } finally {
+    composerDrafts.reset();
     await act(async () => {
       root.unmount();
     });
@@ -6223,6 +6273,1740 @@ test("Live UX Fix 1-4: Sidebar plan action lives inside .ws-tree-actions, unifie
     assert.equal(boundCalls.length, 1);
     assert.equal(boundCalls[0]?.sessionId, "s-day1-design");
   } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("Option A CoPilotDock True Component Reuse: createMaterializedSession modelSelection, pre-materialization local selection, cross-engine rotate banner, and real AssistantBlocks rendering", async () => {
+  // 1. Live Electron bridge createMaterializedSession honors user-chosen (provider, model, effort) for both acp:* and DSH
+  const createdReqs: Array<Record<string, unknown>> = [];
+  const selectedModelReqs: Array<Record<string, unknown>> = [];
+  let seq = 0;
+  const fakeApi: ElectronDesktopApi = {
+    workbench: {
+      async snapshot() {
+        return {
+          ok: true,
+          data: {
+            deviceId: "dev_opt_a",
+            publicKeyPem: "PUB",
+            hubConnected: false,
+            nodes: [
+              { id: "local", name: "本机", kind: "local-private", status: "online" },
+            ],
+          },
+        };
+      },
+    },
+    workspaces: {
+      async list() {
+        return {
+          ok: true,
+          data: [{ id: "ws-metis", title: "metis", path: "/repo/metis" }],
+        };
+      },
+      async create() {
+        return { ok: false };
+      },
+      async pickDir() {
+        return { ok: false };
+      },
+    },
+    models: {
+      async list() {
+        return {
+          ok: true,
+          data: {
+            routableProviders: ["anthropic", "openai"],
+            groups: [
+              {
+                id: "anthropic",
+                models: [{ id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" }],
+              },
+              {
+                id: "openai",
+                models: [{ id: "gpt-5.4-codex", name: "GPT-5.4 Codex" }],
+              },
+            ],
+          },
+        };
+      },
+      async select(req) {
+        selectedModelReqs.push(req as unknown as Record<string, unknown>);
+        return { ok: true };
+      },
+      async listConfigurable() {
+        return { ok: true, data: [] };
+      },
+      async saveProvider() {
+        return { ok: true };
+      },
+    },
+    sessions: {
+      async list() {
+        return { ok: true, data: [] };
+      },
+      async create(req) {
+        seq += 1;
+        createdReqs.push(req as unknown as Record<string, unknown>);
+        const isAcp = typeof req.provider === "string" && req.provider.startsWith("acp:");
+        return {
+          ok: true,
+          data: { sessionId: isAcp ? `acp-claude-${seq}` : `ses_dsh_${seq}` },
+        };
+      },
+      async rename() {
+        return { ok: true };
+      },
+      async archive() {
+        return { ok: true };
+      },
+      async restore() {
+        return { ok: true };
+      },
+      async pin() {
+        return { ok: true };
+      },
+      async fork() {
+        return { ok: false };
+      },
+      async stop() {
+        return { ok: true };
+      },
+      async follow() {
+        return { ok: true };
+      },
+      async unfollow() {
+        return { ok: true };
+      },
+      async reorder() {
+        return { ok: true };
+      },
+    },
+  };
+
+  const liveBridge = createElectronBridge(fakeApi);
+  await liveBridge.refreshLiveState();
+  await new Promise((r) => setTimeout(r, 15));
+
+  const acpSid = await liveBridge.createMaterializedSession!("local", "metis", {
+    provider: "acp:claude",
+    model: "claude-opus-4-6",
+    effort: "high",
+  });
+  assert.equal(acpSid, "acp-claude-1");
+  assert.deepEqual(createdReqs[0], {
+    nodeId: "local",
+    provider: "acp:claude",
+    cwd: "/repo/metis",
+    model: "claude-opus-4-6",
+    reasoningEffort: "high",
+  });
+  assert.deepEqual(selectedModelReqs[0], {
+    nodeId: "local",
+    sessionId: "acp-claude-1",
+    provider: "acp:claude",
+    model: "claude-opus-4-6",
+    reasoningEffort: "high",
+  });
+  const snapAfterAcp = await liveBridge.getSnapshot();
+  const acpSession = snapAfterAcp.sessions.find((s) => s.id === "acp-claude-1");
+  assert.equal(acpSession?.provider, "acp:claude");
+  assert.equal(acpSession?.model, "claude-opus-4-6");
+  assert.equal(acpSession?.effort, "high");
+  assert.equal(acpSession?.engineLabel, "claude");
+
+  const dshSid = await liveBridge.createMaterializedSession!("local", "metis", {
+    provider: "openai",
+    model: "gpt-5.4-codex",
+    effort: "xhigh",
+  });
+  assert.equal(dshSid, "ses_dsh_2");
+  assert.deepEqual(createdReqs[1], {
+    nodeId: "local",
+    workspaceId: "ws-metis",
+    provider: "openai",
+    model: "gpt-5.4-codex",
+    reasoningEffort: "xhigh",
+  });
+  assert.deepEqual(selectedModelReqs[1], {
+    nodeId: "local",
+    sessionId: "ses_dsh_2",
+    provider: "openai",
+    model: "gpt-5.4-codex",
+    reasoningEffort: "xhigh",
+  });
+  const snapAfterDsh = await liveBridge.getSnapshot();
+  const dshSession = snapAfterDsh.sessions.find((s) => s.id === "ses_dsh_2");
+  assert.equal(dshSession?.provider, "openai");
+  assert.equal(dshSession?.model, "gpt-5.4-codex");
+  assert.equal(dshSession?.effort, "xhigh");
+
+  // 2. CoPilotDock pre-materialization model pick -> NEVER calls bridge.selectModel(..., undefined),
+  //    NEVER mutates activeSessionId, and passes exact { provider, model, effort } to createMaterializedSession on first send
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseBridge = createMockBridge("normal");
+  const baseSnap = await baseBridge.getSnapshot();
+  baseSnap.activeSessionId = "s-1";
+  const initialActiveSession = baseSnap.sessions.find((s) => s.id === "s-1")!;
+  const initialActiveProvider = initialActiveSession.provider;
+  const initialActiveModel = initialActiveSession.model;
+
+  const selectModelCalls: Array<{
+    nodeId: string;
+    provider: string;
+    model: string;
+    effort?: string;
+    sessionId?: string;
+  }> = [];
+  const materializedCalls: Array<{
+    nodeId: string;
+    workspaceId?: string;
+    modelSelection?: { provider?: string; model?: string; effort?: string };
+  }> = [];
+  const coordinatorSetCalls: Array<{
+    scopeKey: string;
+    sessionId: string;
+    rotate?: boolean;
+  }> = [];
+  const sentPrompts: Array<{ sessionId: string; text: string }> = [];
+
+  composerDrafts.reset();
+  try {
+    const preMatBridge: RendererBridge = {
+      ...baseBridge,
+      async selectModel(nodeId, provider, model, effort, sessionId) {
+        selectModelCalls.push({ nodeId, provider, model, effort, sessionId });
+        return true;
+      },
+      async createMaterializedSession(nodeId, workspaceId, modelSelection) {
+        materializedCalls.push({ nodeId, workspaceId, modelSelection });
+        return `ses_mat_${materializedCalls.length}`;
+      },
+      async setWorkCoordinator(_nodeId, req) {
+        coordinatorSetCalls.push({
+          scopeKey: req.scopeKey,
+          sessionId: req.sessionId,
+          rotate: req.rotate,
+        });
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            scopeKey: req.scopeKey,
+            sessionId: req.sessionId,
+            coordinatorSessions: { [req.scopeKey]: req.sessionId },
+          },
+        };
+      },
+      async sendMessage(sessionId, content) {
+        sentPrompts.push({ sessionId, text: content });
+        return { ok: true };
+      },
+      async sendPrompt(sessionId, text) {
+        sentPrompts.push({ sessionId, text });
+      },
+    };
+
+    composerDrafts.setComposerPart(
+      "local",
+      "draft:copilot:local:workspace:metis",
+      { text: "使用选定模型开始规划", attachments: [] },
+      { immediate: true },
+    );
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: preMatBridge,
+                snapshot: baseSnap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(CoPilotDock, {
+              nodeId: "local",
+              hostOffline: false,
+              hostOnline: true,
+              isLiveMode: false,
+              activeProvider: baseSnap.activeProvider,
+              workspaces: ["metis"],
+              hostWorkspaces: baseSnap.hosts[0]?.workspaceEntries ?? [],
+              coordinatorSessions: {},
+              sessions: baseSnap.sessions,
+              messagesBySession: baseSnap.messagesBySession,
+              models: baseSnap.modelCatalogByNode.local ?? [],
+              providers: baseSnap.providersByNode.local ?? [],
+              effortByModel: baseSnap.effortByModel,
+              pendingCount: 0,
+              clusterCount: 0,
+              standaloneCount: 0,
+              scopeKey: "workspace:metis",
+              onChangeScopeKey: () => {},
+              onClose: () => {},
+            }),
+          ),
+        ),
+      );
+    });
+
+    // Open ModelPicker inside FloatingComposer and choose GPT-5.4 Codex
+    await act(async () => {
+      container.querySelector('[data-testid="model-picker-trigger"]')!.click();
+    });
+    const codexOpt = container
+      .querySelectorAll('[data-testid="model-picker-popover"] [role="option"]')
+      .find((el) => el.textContent.includes("GPT-5.4 Codex"));
+    assert.ok(codexOpt, "expected GPT-5.4 Codex option in CoPilotDock ModelPicker");
+    await act(async () => {
+      codexOpt!.click();
+    });
+
+    assert.equal(
+      selectModelCalls.length,
+      0,
+      "Pre-materialization model pick must NEVER call bridge.selectModel(..., undefined)",
+    );
+    assert.equal(baseSnap.activeSessionId, "s-1");
+    assert.equal(initialActiveSession.provider, initialActiveProvider);
+    assert.equal(initialActiveSession.model, initialActiveModel);
+
+    // Send first prompt -> must pass exact { provider: "openai", model: "gpt-5.4-codex", effort }
+    await act(async () => {
+      container.querySelector(".composer-action-btn")!.click();
+    });
+    assert.equal(materializedCalls.length, 1);
+    assert.equal(materializedCalls[0]?.modelSelection?.provider, "openai");
+    assert.equal(materializedCalls[0]?.modelSelection?.model, "gpt-5.4-codex");
+    assert.ok(
+      materializedCalls[0]?.modelSelection?.effort,
+      "expected resolved effort to be forwarded to createMaterializedSession",
+    );
+    assert.deepEqual(sentPrompts, [
+      { sessionId: "ses_mat_1", text: "使用选定模型开始规划" },
+    ]);
+
+    // 3. Cross-engine model switch on existing coordSession -> inline banner + 1-click "用该模型新开干净窗口"
+    const engineMismatchMsg =
+      "已创建的会话无法切换底层引擎，请新建会话后再选择目标引擎";
+    const mismatchBridge: RendererBridge = {
+      ...preMatBridge,
+      async selectModel(nodeId, provider, model, effort, sessionId) {
+        selectModelCalls.push({ nodeId, provider, model, effort, sessionId });
+        return false;
+      },
+    };
+    const scopedErrors = [
+      {
+        id: "err-engine-1",
+        scope: "action" as const,
+        hostId: "local",
+        sessionId: "s-1",
+        message: engineMismatchMsg,
+        createdAtMs: Date.now(),
+      },
+    ];
+
+    // Add an assistant message with thinking + toolCalls + compaction + activeCompaction to verify real stream components
+    // Mark richSession as an external ACP engine session so switching to DSH openai/gpt-5.4-codex is a true cross-engine switch
+    const richSession = {
+      ...initialActiveSession,
+      provider: "acp:claude",
+      engineLabel: "claude",
+      activeCompaction: { startedAtMs: Date.now(), beforeTokens: 64000 },
+    };
+    const richMessages = [
+      ...(baseSnap.messagesBySession["s-1"] ?? []),
+      {
+        id: "m-comp-1",
+        seq: 90,
+        role: "assistant" as const,
+        timestamp: "10:05",
+        content: "",
+        compaction: {
+          beforeTokens: 64000,
+          afterTokens: 18000,
+          summary: "保留了跨目录事项依赖摘要",
+        },
+      },
+      {
+        id: "m-tools-1",
+        seq: 91,
+        role: "assistant" as const,
+        timestamp: "10:06",
+        content: "已检查控制室组件复用情况。",
+        thinking: "先排查模型选择器与流式工具卡片。",
+        toolCalls: [
+          {
+            id: "tc-copilot-1",
+            name: "read_file",
+            summary: "CoPilotDock.tsx",
+            status: "done" as const,
+            durationMs: 42,
+            input: '{"path":"apps/desktop/renderer/components/CoPilotDock.tsx"}',
+            output: "ok",
+          },
+        ],
+      },
+    ];
+
+    await act(async () => {
+      root.render(null);
+    });
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: mismatchBridge,
+                snapshot: baseSnap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(CoPilotDock, {
+              nodeId: "local",
+              hostOffline: false,
+              hostOnline: true,
+              isLiveMode: false,
+              readingDensity: "standard",
+              activeProvider: baseSnap.activeProvider,
+              scopedErrors,
+              workspaces: ["metis"],
+              hostWorkspaces: baseSnap.hosts[0]?.workspaceEntries ?? [],
+              coordinatorSessions: { global: "s-1" },
+              sessions: [richSession],
+              messagesBySession: { "s-1": richMessages },
+              models: baseSnap.modelCatalogByNode.local ?? [],
+              providers: baseSnap.providersByNode.local ?? [],
+              effortByModel: baseSnap.effortByModel,
+              pendingCount: 0,
+              clusterCount: 0,
+              standaloneCount: 0,
+              scopeKey: "global",
+              onChangeScopeKey: () => {},
+              onClose: () => {},
+            }),
+          ),
+        ),
+      );
+    });
+
+    // Verify real AssistantBlocks (reasoning + tool cards), CompactionDivider, and CompactionInProgressLine
+    assert.ok(
+      container.querySelector('[data-testid="reasoning-block"]'),
+      "CoPilotDock must render real ReasoningBlock via AssistantBlocks",
+    );
+    assert.ok(
+      container.textContent.includes("read_file") ||
+        container.textContent.includes("CoPilotDock.tsx"),
+      "CoPilotDock must render real ToolCallCards via AssistantBlocks",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="compaction-divider"]'),
+      "CoPilotDock must render real CompactionDivider",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="compaction-in-progress"]'),
+      "CoPilotDock must render real CompactionInProgressLine",
+    );
+    assertZeroBannedJargon(container.textContent, "CoPilotDock rich stream");
+
+    // Attempt cross-engine model switch on existing coordSession s-1
+    await act(async () => {
+      container.querySelector('[data-testid="model-picker-trigger"]')!.click();
+    });
+    const codexOpt2 = container
+      .querySelectorAll('[data-testid="model-picker-popover"] [role="option"]')
+      .find((el) => el.textContent.includes("GPT-5.4 Codex"));
+    assert.ok(codexOpt2, "expected GPT-5.4 Codex option for existing coordSession");
+    await act(async () => {
+      codexOpt2!.click();
+      await Promise.resolve();
+    });
+
+    assert.equal(selectModelCalls.length, 1);
+    assert.equal(selectModelCalls[0]?.sessionId, "s-1");
+
+    const switchBanner = container.querySelector(
+      '[data-testid="copilot-engine-switch-banner"]',
+    );
+    assert.ok(switchBanner, "expected inline engine-mismatch banner");
+    assert.ok(
+      switchBanner!.textContent.includes(engineMismatchMsg),
+      `expected scoped error message in banner, got: ${switchBanner!.textContent}`,
+    );
+    assertZeroBannedJargon(switchBanner!.textContent, "CoPilotDock engine switch banner");
+
+    // Click 1-click "用该模型新开干净窗口" -> rotates to fresh materialized session with chosen model!
+    const rotateBtn = container.querySelector(
+      '[data-testid="copilot-rotate-with-model-btn"]',
+    )!;
+    assert.ok(rotateBtn, "expected 用该模型新开干净窗口 button");
+    await act(async () => {
+      rotateBtn.click();
+      await Promise.resolve();
+    });
+
+    assert.equal(materializedCalls.length, 2);
+    assert.equal(materializedCalls[1]?.modelSelection?.provider, "openai");
+    assert.equal(materializedCalls[1]?.modelSelection?.model, "gpt-5.4-codex");
+    const lastCoordSet = coordinatorSetCalls[coordinatorSetCalls.length - 1];
+    assert.deepEqual(lastCoordSet, {
+      scopeKey: "global",
+      sessionId: "ses_mat_2",
+      rotate: true,
+    });
+  } finally {
+    composerDrafts.reset();
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A picks never leak to Host B on frame 1 and survive Host A -> Host B -> Host A", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseBridge = createMockBridge("normal");
+  const baseSnap = await baseBridge.getSnapshot();
+  const catalog = baseSnap.modelCatalogByNode.local ?? [];
+  const providers = baseSnap.providersByNode.local ?? [];
+
+  const materializedCalls: Array<{
+    nodeId: string;
+    modelSelection?: { provider?: string; model?: string; effort?: string };
+  }> = [];
+  const permCalls: Array<{ sessionId: string; mode: string }> = [];
+  const sentMessages: Array<{ sessionId: string; text: string }> = [];
+
+  const trackedBridge: RendererBridge = {
+    ...baseBridge,
+    async createMaterializedSession(nodeId, _workspaceId, modelSelection) {
+      materializedCalls.push({ nodeId, modelSelection });
+      return `ses_${nodeId}_${materializedCalls.length}`;
+    },
+    async setPermissionMode(sessionId, mode) {
+      permCalls.push({ sessionId, mode });
+      return { ok: true };
+    },
+    async setWorkCoordinator(_nodeId, req) {
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          scopeKey: req.scopeKey,
+          sessionId: req.sessionId,
+          coordinatorSessions: { [req.scopeKey]: req.sessionId },
+        },
+      };
+    },
+    async sendMessage(sessionId, content) {
+      sentMessages.push({ sessionId, text: content });
+      return { ok: true };
+    },
+  };
+
+  const renderForHost = (hostId: string) =>
+    React.createElement(
+      KeyboardProvider,
+      null,
+      React.createElement(
+        MetisBridgeContext.Provider,
+        {
+          value: {
+            bridge: trackedBridge,
+            snapshot: baseSnap,
+            theme: "dark",
+            setTheme: () => {},
+          },
+        },
+        React.createElement(CoPilotDock, {
+          nodeId: hostId,
+          hostName: hostId,
+          hostOffline: false,
+          hostOnline: true,
+          activeProvider: "anthropic",
+          workspaces: ["metis"],
+          hostWorkspaces: baseSnap.hosts[0]?.workspaceEntries ?? [],
+          coordinatorSessions: {},
+          sessions: [],
+          messagesBySession: {},
+          models: catalog,
+          providers,
+          effortByModel: baseSnap.effortByModel,
+          pendingCount: 0,
+          clusterCount: 0,
+          standaloneCount: 0,
+          scopeKey: "global",
+          onChangeScopeKey: () => {},
+          onClose: () => {},
+        }),
+      ),
+    );
+
+  composerDrafts.reset();
+  try {
+    composerDrafts.setComposerPart(
+      "host-a",
+      "draft:copilot:host-a:global",
+      { text: "Host A 规划指令", attachments: [] },
+      { immediate: true },
+    );
+    composerDrafts.setComposerPart(
+      "host-b",
+      "draft:copilot:host-b:global",
+      { text: "Host B 规划指令", attachments: [] },
+      { immediate: true },
+    );
+
+    // 1. On Host A, pick GPT-5.4 Codex + Plan permission mode (do not send yet)
+    await act(async () => {
+      root.render(renderForHost("host-a"));
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="model-picker-trigger"]')!.click();
+    });
+    const codexOpt = container
+      .querySelectorAll('[data-testid="model-picker-popover"] [role="option"]')
+      .find((el) => el.textContent.includes("GPT-5.4 Codex"));
+    assert.ok(codexOpt, "expected GPT-5.4 Codex option on Host A");
+    await act(async () => {
+      codexOpt!.click();
+    });
+    await act(async () => {
+      container.querySelector(".perm-chip")!.click();
+    });
+    const planItem = container
+      .querySelectorAll(".perm-popover .perm-item")
+      .find((el) => el.textContent.includes("Plan"));
+    assert.ok(planItem, "expected Plan permission option on Host A");
+    await act(async () => {
+      planItem!.click();
+    });
+    assert.ok(
+      container
+        .querySelector('[data-testid="model-picker-trigger"]')!
+        .textContent.includes("GPT-5.4 Codex"),
+    );
+    assert.equal(
+      container.querySelector(".perm-chip")!.getAttribute("data-perm-mode"),
+      "plan",
+    );
+
+    // 2. Switch to Host B -> ZERO leak of Host A's model or permission pick
+    await act(async () => {
+      root.render(renderForHost("host-b"));
+    });
+    const hostBModelLabel =
+      container.querySelector('[data-testid="model-picker-trigger"]')!
+        .textContent;
+    assert.equal(
+      hostBModelLabel.includes("GPT-5.4 Codex"),
+      false,
+      `Host A model leaked to Host B: ${hostBModelLabel}`,
+    );
+    assert.equal(
+      container.querySelector(".perm-chip")!.getAttribute("data-perm-mode"),
+      "default",
+      "Host A permission mode must NOT leak to Host B",
+    );
+
+    // Send on Host B -> uses Host B defaults, NOT Host A picks
+    await act(async () => {
+      container.querySelector(".composer-action-btn")!.click();
+    });
+    assert.equal(materializedCalls.length, 1);
+    assert.equal(materializedCalls[0]?.nodeId, "host-b");
+    assert.equal(materializedCalls[0]?.modelSelection?.provider, "anthropic");
+    assert.equal(permCalls.length, 0);
+
+    // 3. Switch back to Host A -> Host A's unsent model & permission picks are PRESERVED
+    await act(async () => {
+      root.render(renderForHost("host-a"));
+    });
+    assert.ok(
+      container
+        .querySelector('[data-testid="model-picker-trigger"]')!
+        .textContent.includes("GPT-5.4 Codex"),
+      "Host A unsent model pick must be preserved after Host A -> Host B -> Host A",
+    );
+    assert.equal(
+      container.querySelector(".perm-chip")!.getAttribute("data-perm-mode"),
+      "plan",
+      "Host A unsent permission pick must be preserved after Host A -> Host B -> Host A",
+    );
+
+    // Send on Host A -> materializes with Host A's preserved model & plan permission mode
+    await act(async () => {
+      container.querySelector(".composer-action-btn")!.click();
+    });
+    assert.equal(materializedCalls.length, 2);
+    assert.equal(materializedCalls[1]?.nodeId, "host-a");
+    assert.equal(materializedCalls[1]?.modelSelection?.provider, "openai");
+    assert.equal(materializedCalls[1]?.modelSelection?.model, "gpt-5.4-codex");
+    assert.deepEqual(permCalls, [
+      { sessionId: "ses_host-a_2", mode: "plan" },
+    ]);
+    assert.equal(sentMessages.length, 2);
+    assert.equal(sentMessages[1]?.sessionId, "ses_host-a_2");
+  } finally {
+    composerDrafts.reset();
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P1-2: FloatingComposer guards rapid model switches with monotonic modelSelectSeqRef and rolls back rejected promises to authoritative model without unhandled rejections", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseSnap = buildFixtureSnapshot("normal");
+  const baseSession = {
+    ...baseSnap.sessions.find((s) => s.id === "s-1")!,
+    provider: "anthropic",
+    model: "claude-sonnet-4-6",
+    effort: "high" as const,
+  };
+  const catalog = baseSnap.modelCatalogByNode.local ?? [];
+  const providers = baseSnap.providersByNode.local ?? [];
+
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+
+  const deferreds: Array<ReturnType<typeof createDeferred<boolean>>> = [];
+  const pickCalls: Array<{ provider: string; model: string }> = [];
+
+  composerDrafts.reset();
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(FloatingComposer, {
+            session: baseSession,
+            activeModels: catalog,
+            configurableProviders: providers,
+            effortByModel: baseSnap.effortByModel,
+            activeProvider: "anthropic",
+            onSend: () => ({ ok: true }),
+            onStop: () => {},
+            onSelectModel: (provider, model) => {
+              pickCalls.push({ provider, model });
+              const d = createDeferred<boolean>();
+              deferreds.push(d);
+              return d.promise;
+            },
+          }),
+        ),
+      );
+    });
+
+    const pickOption = async (labelSubstring: string) => {
+      await act(async () => {
+        container
+          .querySelector('[data-testid="model-picker-trigger"]')!
+          .click();
+      });
+      const opt = container
+        .querySelectorAll('[data-testid="model-picker-popover"] [role="option"]')
+        .find((el) => el.textContent.includes(labelSubstring));
+      assert.ok(opt, `expected model option containing "${labelSubstring}"`);
+      await act(async () => {
+        opt!.click();
+      });
+    };
+
+    // Rapid selection: Model A (GPT-5.4 Codex, slow fail) -> Model B (Gemini 2.5 Pro, fast pass)
+    await pickOption("GPT-5.4 Codex");
+    await pickOption("Gemini 2.5 Pro");
+    assert.equal(pickCalls.length, 2);
+
+    // Model B resolves true first -> committedModelRef updates to Gemini 2.5 Pro
+    await act(async () => {
+      deferreds[1]!.resolve(true);
+      await Promise.resolve();
+    });
+    assert.ok(
+      container
+        .querySelector('[data-testid="model-picker-trigger"]')!
+        .textContent.includes("Gemini 2.5 Pro"),
+    );
+
+    // Model A resolves false late -> stale seq MUST be ignored, Model B remains selected
+    await act(async () => {
+      deferreds[0]!.resolve(false);
+      await Promise.resolve();
+    });
+    assert.ok(
+      container
+        .querySelector('[data-testid="model-picker-trigger"]')!
+        .textContent.includes("Gemini 2.5 Pro"),
+      "Stale slow failure for Model A must NOT roll back fast-succeeded Model B",
+    );
+
+    // Model C rejects -> cleanly rolls back to authoritative committed Model B (Gemini 2.5 Pro), ZERO unhandled rejection
+    await pickOption("GPT-5.4 Codex");
+    assert.ok(
+      container
+        .querySelector('[data-testid="model-picker-trigger"]')!
+        .textContent.includes("GPT-5.4 Codex"),
+    );
+    await act(async () => {
+      deferreds[2]!.reject(new Error("RPC network error"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.ok(
+      container
+        .querySelector('[data-testid="model-picker-trigger"]')!
+        .textContent.includes("Gemini 2.5 Pro"),
+      "Rejected onSelectModel promise must roll back to last committed model (Gemini 2.5 Pro)",
+    );
+
+    // Two consecutive failing picks (D pending -> E fails): E must roll back to committed Gemini 2.5 Pro, NOT unconfirmed D!
+    await pickOption("GPT-5.4 Codex");
+    await pickOption("Claude Sonnet 4.6");
+    await act(async () => {
+      deferreds[4]!.resolve(false);
+      await Promise.resolve();
+    });
+    assert.ok(
+      container
+        .querySelector('[data-testid="model-picker-trigger"]')!
+        .textContent.includes("Gemini 2.5 Pro"),
+      "Rollback must restore authoritative committed model, never an unconfirmed optimistic pick",
+    );
+    await act(async () => {
+      deferreds[3]!.reject(new Error("late stale rejection"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(
+      unhandled.length,
+      0,
+      `Expected 0 unhandled rejections, got ${unhandled.length}`,
+    );
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    composerDrafts.reset();
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P1-3: CoPilotDock routes plain-text sends through bridge.sendMessage, aborts on setPermissionMode failure, surfaces first-send materialization failures, and compacts via sendMessage", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseBridge = createMockBridge("normal");
+  const baseSnap = await baseBridge.getSnapshot();
+  const existingSession = baseSnap.sessions.find((s) => s.id === "s-1")!;
+  const catalog = baseSnap.modelCatalogByNode.local ?? [];
+  const providers = baseSnap.providersByNode.local ?? [];
+
+  composerDrafts.reset();
+  try {
+    // 1. Plain-text send routes through bridge.sendMessage (NOT sendPrompt) and propagates { ok: false, error }
+    const sendMessageCalls: Array<{ sessionId: string; text: string; mode?: string }> = [];
+    let sendPromptCalled = false;
+    const failPlainBridge: RendererBridge = {
+      ...baseBridge,
+      async sendMessage(sessionId, content, opts) {
+        sendMessageCalls.push({ sessionId, text: content, mode: opts?.mode });
+        return { ok: false, error: "RPC 发送失败：节点忙" };
+      },
+      async sendPrompt() {
+        sendPromptCalled = true;
+      },
+    };
+    composerDrafts.setComposerPart(
+      "local",
+      "s-1",
+      { text: "纯文本测试消息", attachments: [] },
+      { immediate: true },
+    );
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: failPlainBridge,
+                snapshot: baseSnap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(CoPilotDock, {
+              nodeId: "local",
+              hostOffline: false,
+              hostOnline: true,
+              activeProvider: "anthropic",
+              workspaces: ["metis"],
+              hostWorkspaces: baseSnap.hosts[0]?.workspaceEntries ?? [],
+              coordinatorSessions: { global: "s-1" },
+              sessions: [existingSession],
+              messagesBySession: baseSnap.messagesBySession,
+              models: catalog,
+              providers,
+              effortByModel: baseSnap.effortByModel,
+              pendingCount: 0,
+              clusterCount: 0,
+              standaloneCount: 0,
+              scopeKey: "global",
+              onChangeScopeKey: () => {},
+              onClose: () => {},
+            }),
+          ),
+        ),
+      );
+    });
+
+    await act(async () => {
+      container.querySelector(".composer-action-btn")!.click();
+      await Promise.resolve();
+    });
+    assert.equal(sendPromptCalled, false, "Plain-text send must use bridge.sendMessage, not sendPrompt");
+    assert.deepEqual(sendMessageCalls, [
+      { sessionId: "s-1", text: "纯文本测试消息", mode: "send" },
+    ]);
+    assert.equal(
+      container.querySelector('[data-testid="composer-input"]')!.textContent,
+      "纯文本测试消息",
+      "Failed sendMessage must preserve/restore plain-text prompt in composer",
+    );
+    assert.ok(
+      container
+        .querySelector('[data-testid="composer-send-error-bar"]')!
+        .textContent.includes("RPC 发送失败：节点忙"),
+    );
+
+    // Compact context also routes via bridge.sendMessage("/compact", { mode: "send" }) and surfaces failure in copilot-error-banner
+    const ctxBtn = container.querySelector(
+      '[data-testid="session-telemetry-strip"] button',
+    );
+    const ctxButtons = container.querySelectorAll(
+      '[data-testid="session-telemetry-strip"] button',
+    );
+    const contextRingBtn = ctxButtons.find((b) =>
+      (b.getAttribute("aria-label") ?? "").startsWith("上下文占用"),
+    );
+    assert.ok(ctxBtn && contextRingBtn, "expected context ring button in SessionTelemetryStrip");
+    await act(async () => {
+      contextRingBtn!.click();
+    });
+    const compactBtn = container
+      .querySelectorAll(".sb-pop-row")
+      .find((b) => b.textContent.includes("压缩上下文 (/compact)"));
+    assert.ok(compactBtn, "expected compact button in context popover");
+    await act(async () => {
+      compactBtn!.click();
+      await Promise.resolve();
+    });
+    assert.equal(sendPromptCalled, false);
+    assert.equal(sendMessageCalls[1]?.text, "/compact");
+    assert.ok(
+      container
+        .querySelector('[data-testid="copilot-error-banner"]')!
+        .textContent.includes("RPC 发送失败：节点忙"),
+    );
+
+    // 2. setPermissionMode returning { ok: false } aborts materialization BEFORE setWorkCoordinator & sendMessage
+    composerDrafts.reset();
+    let coordSetCalls = 0;
+    let permFailSendCalls = 0;
+    const permFailBridge: RendererBridge = {
+      ...baseBridge,
+      async createMaterializedSession() {
+        return "ses_perm_fail_1";
+      },
+      async setPermissionMode() {
+        return { ok: false, error: "节点拒绝切换到 Plan 模式" };
+      },
+      async setWorkCoordinator() {
+        coordSetCalls += 1;
+        return { ok: true, data: { ok: true, scopeKey: "global", sessionId: "ses_perm_fail_1", coordinatorSessions: {} } };
+      },
+      async sendMessage() {
+        permFailSendCalls += 1;
+        return { ok: true };
+      },
+    };
+    composerDrafts.setComposerPart(
+      "local",
+      "draft:copilot:local:global",
+      { text: "只在 plan 模式下执行", attachments: [] },
+      { immediate: true },
+    );
+
+    await act(async () => {
+      root.render(null);
+    });
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: permFailBridge,
+                snapshot: baseSnap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(CoPilotDock, {
+              nodeId: "local",
+              hostOffline: false,
+              hostOnline: true,
+              activeProvider: "anthropic",
+              workspaces: ["metis"],
+              hostWorkspaces: baseSnap.hosts[0]?.workspaceEntries ?? [],
+              coordinatorSessions: {},
+              sessions: [],
+              messagesBySession: {},
+              models: catalog,
+              providers,
+              effortByModel: baseSnap.effortByModel,
+              pendingCount: 0,
+              clusterCount: 0,
+              standaloneCount: 0,
+              scopeKey: "global",
+              onChangeScopeKey: () => {},
+              onClose: () => {},
+            }),
+          ),
+        ),
+      );
+    });
+
+    await act(async () => {
+      container.querySelector(".perm-chip")!.click();
+    });
+    const planOpt = container
+      .querySelectorAll(".perm-popover .perm-item")
+      .find((el) => el.textContent.includes("Plan"));
+    await act(async () => {
+      planOpt!.click();
+    });
+    await act(async () => {
+      container.querySelector(".composer-action-btn")!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(coordSetCalls, 0, "setWorkCoordinator must NOT run if setPermissionMode fails");
+    assert.equal(permFailSendCalls, 0, "sendMessage must NOT run if setPermissionMode fails");
+    assert.ok(
+      container
+        .querySelector('[data-testid="composer-send-error-bar"]')!
+        .textContent.includes("节点拒绝切换到 Plan 模式"),
+    );
+
+    // 3. First-send error AFTER materialization switches effectiveSession.id from draft:copilot:... to ses_* is NEVER swallowed
+    composerDrafts.reset();
+    composerDrafts.setComposerPart(
+      "local",
+      "draft:copilot:local:workspace:metis",
+      { text: "首次物化后发送失败测试", attachments: [] },
+      { immediate: true },
+    );
+    const deferredFirstSend = createDeferred<{ ok: boolean; error?: string }>();
+    function MaterializingHarness() {
+      const [sessions, setSessions] = React.useState<typeof baseSnap.sessions>([]);
+      const matBridge = React.useMemo<RendererBridge>(
+        () => ({
+          ...baseBridge,
+          async createMaterializedSession() {
+            const created = {
+              ...existingSession,
+              id: "ses_first_send_fail",
+              isDraft: false,
+            };
+            setSessions([created]);
+            return created.id;
+          },
+          async setWorkCoordinator(_nodeId, req) {
+            return {
+              ok: true,
+              data: {
+                ok: true,
+                scopeKey: req.scopeKey,
+                sessionId: req.sessionId,
+                coordinatorSessions: { [req.scopeKey]: req.sessionId },
+              },
+            };
+          },
+          async sendMessage() {
+            return deferredFirstSend.promise;
+          },
+        }),
+        [],
+      );
+      return React.createElement(
+        KeyboardProvider,
+        null,
+        React.createElement(
+          MetisBridgeContext.Provider,
+          {
+            value: {
+              bridge: matBridge,
+              snapshot: baseSnap,
+              theme: "dark",
+              setTheme: () => {},
+            },
+          },
+          React.createElement(CoPilotDock, {
+            nodeId: "local",
+            hostOffline: false,
+            hostOnline: true,
+            activeProvider: "anthropic",
+            workspaces: ["metis"],
+            hostWorkspaces: baseSnap.hosts[0]?.workspaceEntries ?? [],
+            coordinatorSessions: {},
+            sessions,
+            messagesBySession: {},
+            models: catalog,
+            providers,
+            effortByModel: baseSnap.effortByModel,
+            pendingCount: 0,
+            clusterCount: 0,
+            standaloneCount: 0,
+            scopeKey: "workspace:metis",
+            onChangeScopeKey: () => {},
+            onClose: () => {},
+          }),
+        ),
+      );
+    }
+
+    await act(async () => {
+      root.render(null);
+    });
+    await act(async () => {
+      root.render(React.createElement(MaterializingHarness));
+    });
+    await act(async () => {
+      container.querySelector(".composer-action-btn")!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // At this point effectiveSession.id has already transitioned from draft:copilot:... to ses_first_send_fail
+    await act(async () => {
+      deferredFirstSend.resolve({ ok: false, error: "首条消息发送失败：后端 503" });
+      await Promise.resolve();
+    });
+    const firstSendBanner = container.querySelector(
+      '[data-testid="copilot-error-banner"]',
+    );
+    assert.ok(
+      firstSendBanner,
+      "First-send error after materialization MUST be surfaced in copilot-error-banner",
+    );
+    assert.ok(
+      firstSendBanner!.textContent.includes("首条消息发送失败：后端 503"),
+    );
+  } finally {
+    composerDrafts.reset();
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P1-4: CoPilotDock prevents sending/rotating deadlock, disables refresh while sending, preserves composer text on busy send, and clears flags reliably on superseded ops", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseBridge = createMockBridge("normal");
+  const baseSnap = await baseBridge.getSnapshot();
+  const existingSession = baseSnap.sessions.find((s) => s.id === "s-1")!;
+  const catalog = baseSnap.modelCatalogByNode.local ?? [];
+  const providers = baseSnap.providersByNode.local ?? [];
+
+  let sendCount = 0;
+  let sendDeferred = createDeferred<{ ok: boolean; error?: string }>();
+  let rotateDeferred = createDeferred<string | null>();
+  let rotateCount = 0;
+
+  const busyBridge: RendererBridge = {
+    ...baseBridge,
+    async createMaterializedSession() {
+      rotateCount += 1;
+      return rotateDeferred.promise;
+    },
+    async setWorkCoordinator(_nodeId, req) {
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          scopeKey: req.scopeKey,
+          sessionId: req.sessionId,
+          coordinatorSessions: { [req.scopeKey]: req.sessionId },
+        },
+      };
+    },
+    async sendMessage() {
+      sendCount += 1;
+      return sendDeferred.promise;
+    },
+  };
+
+  const rotatedSession = {
+    ...existingSession,
+    id: "ses_rotated_ok",
+  };
+
+  composerDrafts.reset();
+  try {
+    composerDrafts.setComposerPart(
+      "local",
+      "s-1",
+      { text: "发送中敲入的新内容", attachments: [] },
+      { immediate: true },
+    );
+    composerDrafts.setComposerPart(
+      "local",
+      "ses_rotated_ok",
+      { text: "新窗口就绪后发送", attachments: [] },
+      { immediate: true },
+    );
+
+    const renderBusyDock = (externalPrompt?: { text: string; seq: number }) =>
+      React.createElement(
+        KeyboardProvider,
+        null,
+        React.createElement(
+          MetisBridgeContext.Provider,
+          {
+            value: {
+              bridge: busyBridge,
+              snapshot: baseSnap,
+              theme: "dark",
+              setTheme: () => {},
+            },
+          },
+          React.createElement(CoPilotDock, {
+            nodeId: "local",
+            hostOffline: false,
+            hostOnline: true,
+            activeProvider: "anthropic",
+            workspaces: ["metis"],
+            hostWorkspaces: baseSnap.hosts[0]?.workspaceEntries ?? [],
+            coordinatorSessions: { global: "s-1" },
+            sessions: [existingSession, rotatedSession],
+            messagesBySession: baseSnap.messagesBySession,
+            models: catalog,
+            providers,
+            effortByModel: baseSnap.effortByModel,
+            pendingCount: 0,
+            clusterCount: 0,
+            standaloneCount: 0,
+            scopeKey: "global",
+            ...(externalPrompt ? { externalPrompt } : {}),
+            onChangeScopeKey: () => {},
+            onClose: () => {},
+          }),
+        ),
+      );
+
+    // 1. Mount with composer text present, then start an in-flight send via externalPrompt -> refresh button MUST become disabled
+    await act(async () => {
+      root.render(renderBusyDock({ text: "第一条发送中消息", seq: 1 }));
+    });
+    assert.equal(sendCount, 1);
+    const refreshBtn = container.querySelector(
+      '[data-testid="copilot-refresh-window-btn"]',
+    )!;
+    assert.equal(
+      refreshBtn.disabled,
+      true,
+      "Refresh clean-window button must be disabled while sending",
+    );
+
+    // Clicking refresh while sending is a clean no-op
+    await act(async () => {
+      refreshBtn.click();
+    });
+    assert.equal(rotateCount, 0);
+
+    // Trying to send composer text while busy returns { ok: false, error } and preserves editor text!
+    assert.equal(
+      container.querySelector('[data-testid="composer-input"]')!.textContent,
+      "发送中敲入的新内容",
+    );
+    await act(async () => {
+      container.querySelector(".composer-action-btn")!.click();
+      await Promise.resolve();
+    });
+    assert.equal(sendCount, 1, "Second send while busy must not dispatch");
+    assert.equal(
+      container.querySelector('[data-testid="composer-input"]')!.textContent,
+      "发送中敲入的新内容",
+      "Busy send guard must preserve editor text instead of clearing it",
+    );
+    assert.ok(
+      container
+        .querySelector('[data-testid="composer-send-error-bar"]')!
+        .textContent.includes("上一条消息正在发送，请稍候"),
+    );
+
+    // 2. Bump opSeqRef via <select> change with a no-op parent -> resolving in-flight send STILL clears sending in finally (NO deadlock!)
+    const scopeSelect = container.querySelector(
+      '[data-testid="copilot-scope-select"]',
+    )!;
+    await act(async () => {
+      setControlValue(scopeSelect, "workspace:metis");
+    });
+    await act(async () => {
+      sendDeferred.resolve({ ok: true });
+      await Promise.resolve();
+    });
+    assert.equal(
+      container.querySelector('[data-testid="copilot-refresh-window-btn"]')!
+        .disabled,
+      false,
+      "sending flag must NEVER get permanently stuck true after opSeqRef bump",
+    );
+
+    // 3. Start rotating -> trying to send preserves text with rotating error message
+    await act(async () => {
+      container
+        .querySelector('[data-testid="copilot-refresh-window-btn"]')!
+        .click();
+    });
+    assert.equal(rotateCount, 1);
+    await act(async () => {
+      container.querySelector(".composer-action-btn")!.click();
+      await Promise.resolve();
+    });
+    assert.equal(sendCount, 1, "Send while rotating must not dispatch");
+    assert.equal(
+      container.querySelector('[data-testid="composer-input"]')!.textContent,
+      "发送中敲入的新内容",
+      "Busy rotating guard must preserve editor text",
+    );
+    assert.ok(
+      container
+        .querySelector('[data-testid="composer-send-error-bar"]')!
+        .textContent.includes("正在切换新窗口，请稍候再发"),
+    );
+
+    // Resolve rotation -> rotating clears cleanly and next send succeeds
+    sendDeferred = createDeferred<{ ok: boolean; error?: string }>();
+    await act(async () => {
+      rotateDeferred.resolve("ses_rotated_ok");
+      await Promise.resolve();
+    });
+    assert.equal(
+      container.querySelector('[data-testid="copilot-refresh-window-btn"]')!
+        .disabled,
+      false,
+    );
+    await act(async () => {
+      container.querySelector(".composer-action-btn")!.click();
+      sendDeferred.resolve({ ok: true });
+      await Promise.resolve();
+    });
+    assert.equal(sendCount, 2, "Send after rotation completes must succeed");
+  } finally {
+    composerDrafts.reset();
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("P1-5: CoPilotDock avoids premature pendingModelByScope poisoning, gates stale selectModel failures & distinguishes cross-engine vs transient errors, and bridges isolate partial model selections", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+  const baseBridge = createMockBridge("normal");
+  const baseSnap = await baseBridge.getSnapshot();
+  const catalog = baseSnap.modelCatalogByNode.local ?? [];
+  const providers = baseSnap.providersByNode.local ?? [];
+  const baseDshSession = baseSnap.sessions.find((s) => s.id === "s-1")!;
+  const acpSession = {
+    ...baseDshSession,
+    id: "acp-claude-old",
+    provider: "acp:claude",
+    model: "claude-sonnet-4-6",
+    engineLabel: "claude",
+  };
+  const rotatedDshSession = {
+    ...baseDshSession,
+    id: "ses_rotated_new",
+    provider: "anthropic",
+    model: "claude-sonnet-4-6",
+  };
+
+  composerDrafts.reset();
+  try {
+    // 1. Same-engine transient RPC failure on DSH session -> plain error banner, NOT engine-switch banner
+    const transientBridge: RendererBridge = {
+      ...baseBridge,
+      async selectModel() {
+        return false;
+      },
+    };
+    const renderDock = (
+      bridgeInstance: RendererBridge,
+      session: typeof baseDshSession,
+    ) =>
+      React.createElement(
+        KeyboardProvider,
+        null,
+        React.createElement(
+          MetisBridgeContext.Provider,
+          {
+            value: {
+              bridge: bridgeInstance,
+              snapshot: baseSnap,
+              theme: "dark",
+              setTheme: () => {},
+            },
+          },
+          React.createElement(CoPilotDock, {
+            nodeId: "local",
+            hostOffline: false,
+            hostOnline: true,
+            activeProvider: "anthropic",
+            workspaces: ["metis"],
+            hostWorkspaces: baseSnap.hosts[0]?.workspaceEntries ?? [],
+            coordinatorSessions: { global: session.id },
+            sessions: [session],
+            messagesBySession: {},
+            models: catalog,
+            providers,
+            effortByModel: baseSnap.effortByModel,
+            pendingCount: 0,
+            clusterCount: 0,
+            standaloneCount: 0,
+            scopeKey: "global",
+            onChangeScopeKey: () => {},
+            onClose: () => {},
+          }),
+        ),
+      );
+
+    await act(async () => {
+      root.render(renderDock(transientBridge, baseDshSession));
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="model-picker-trigger"]')!.click();
+    });
+    const codexOpt1 = container
+      .querySelectorAll('[data-testid="model-picker-popover"] [role="option"]')
+      .find((el) => el.textContent.includes("GPT-5.4 Codex"));
+    await act(async () => {
+      codexOpt1!.click();
+      await Promise.resolve();
+    });
+    assert.equal(
+      container.querySelector('[data-testid="copilot-engine-switch-banner"]'),
+      null,
+      "Same-engine transient failure must NOT show cross-engine switch banner",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="copilot-error-banner"]'),
+      "Same-engine transient failure must show plain error banner",
+    );
+
+    // 2. Failed rotation with modelOverride MUST NOT poison pendingModelByScope
+    const matSelections: Array<
+      { provider?: string; model?: string; effort?: string } | undefined
+    > = [];
+    let shouldFailRotate = true;
+    const rotateFailBridge: RendererBridge = {
+      ...baseBridge,
+      async selectModel() {
+        return false;
+      },
+      async createMaterializedSession(_nodeId, _workspaceId, modelSelection) {
+        matSelections.push(modelSelection);
+        return shouldFailRotate ? null : "ses_clean_after_retry";
+      },
+      async setWorkCoordinator(_nodeId, req) {
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            scopeKey: req.scopeKey,
+            sessionId: req.sessionId,
+            coordinatorSessions: { [req.scopeKey]: req.sessionId },
+          },
+        };
+      },
+    };
+
+    await act(async () => {
+      root.render(null);
+    });
+    await act(async () => {
+      root.render(renderDock(rotateFailBridge, acpSession));
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="model-picker-trigger"]')!.click();
+    });
+    const codexOpt2 = container
+      .querySelectorAll('[data-testid="model-picker-popover"] [role="option"]')
+      .find((el) => el.textContent.includes("GPT-5.4 Codex"));
+    await act(async () => {
+      codexOpt2!.click();
+      await Promise.resolve();
+    });
+    assert.ok(
+      container.querySelector('[data-testid="copilot-engine-switch-banner"]'),
+      "Cross-engine mismatch (acp:claude -> openai/dsh) must show engine-switch banner",
+    );
+    // Click rotate-with-model while createMaterializedSession fails (returns null)
+    await act(async () => {
+      container
+        .querySelector('[data-testid="copilot-rotate-with-model-btn"]')!
+        .click();
+      await Promise.resolve();
+    });
+    assert.equal(matSelections.length, 1);
+    assert.equal(matSelections[0]?.provider, "openai");
+
+    // Subsequent plain refresh MUST NOT inherit the failed openai override; it must keep acpSession's provider
+    shouldFailRotate = false;
+    await act(async () => {
+      container
+        .querySelector('[data-testid="copilot-refresh-window-btn"]')!
+        .click();
+      await Promise.resolve();
+    });
+    assert.equal(matSelections.length, 2);
+    assert.equal(
+      matSelections[1]?.provider,
+      "acp:claude",
+      "Failed model-override rotation must NOT poison pendingModelByScope",
+    );
+
+    // 3. Stale selectModel failure for old session ID resolving AFTER rotation MUST NOT show banner on new session
+    const deferredSelect = createDeferred<boolean>();
+    const staleSelectBridge: RendererBridge = {
+      ...baseBridge,
+      async selectModel() {
+        return deferredSelect.promise;
+      },
+    };
+    await act(async () => {
+      root.render(null);
+    });
+    await act(async () => {
+      root.render(renderDock(staleSelectBridge, acpSession));
+    });
+    await act(async () => {
+      container.querySelector('[data-testid="model-picker-trigger"]')!.click();
+    });
+    const codexOpt3 = container
+      .querySelectorAll('[data-testid="model-picker-popover"] [role="option"]')
+      .find((el) => el.textContent.includes("GPT-5.4 Codex"));
+    await act(async () => {
+      codexOpt3!.click();
+    });
+
+    // Rotate coordSession BEFORE stale selectModel settles
+    await act(async () => {
+      root.render(renderDock(staleSelectBridge, rotatedDshSession));
+    });
+    await act(async () => {
+      deferredSelect.resolve(false);
+      await Promise.resolve();
+    });
+    assert.equal(
+      container.querySelector('[data-testid="copilot-engine-switch-banner"]'),
+      null,
+      "Stale selectModel failure for old session must NOT render engine-switch banner on rotated session",
+    );
+    assert.equal(
+      container.querySelector('[data-testid="copilot-error-banner"]'),
+      null,
+      "Stale selectModel failure for old session must NOT render error banner on rotated session",
+    );
+
+    // 4. mock-bridge createMaterializedSession does NOT leak base.model across providers when selectedModel is omitted
+    const mockId = await baseBridge.createMaterializedSession!(
+      "local",
+      "metis",
+      { provider: "openai" },
+    );
+    assert.ok(mockId);
+    const snapAfterMock = await baseBridge.getSnapshot();
+    const mockSession = snapAfterMock.sessions.find((s) => s.id === mockId);
+    assert.equal(mockSession?.provider, "openai");
+    assert.equal(
+      mockSession?.model,
+      undefined,
+      "mock-bridge must NOT leak anthropic base.model when switching provider without explicit model",
+    );
+
+    // 5. electron-session-actions DSH createMaterializedSession omits provider/model/reasoningEffort when model is missing
+    const dshCreateReqs: Array<Record<string, unknown>> = [];
+    const dshSelectReqs: Array<Record<string, unknown>> = [];
+    const partialApi: ElectronDesktopApi = {
+      workbench: {
+        async snapshot() {
+          return {
+            ok: true,
+            data: {
+              deviceId: "dev_p15",
+              publicKeyPem: "PUB",
+              hubConnected: false,
+              nodes: [
+                {
+                  id: "local",
+                  name: "本机",
+                  kind: "local-private",
+                  status: "online",
+                },
+              ],
+            },
+          };
+        },
+      },
+      workspaces: {
+        async list() {
+          return {
+            ok: true,
+            data: [{ id: "ws-metis", title: "metis", path: "/repo/metis" }],
+          };
+        },
+        async create() {
+          return { ok: false };
+        },
+        async pickDir() {
+          return { ok: false };
+        },
+      },
+      models: {
+        async list() {
+          return {
+            ok: true,
+            data: {
+              routableProviders: ["anthropic", "openai"],
+              groups: [
+                {
+                  id: "anthropic",
+                  models: [
+                    { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+                  ],
+                },
+              ],
+            },
+          };
+        },
+        async select(req) {
+          dshSelectReqs.push(req as unknown as Record<string, unknown>);
+          return { ok: true };
+        },
+        async listConfigurable() {
+          return { ok: true, data: [] };
+        },
+        async saveProvider() {
+          return { ok: true };
+        },
+      },
+      sessions: {
+        async list() {
+          return { ok: true, data: [] };
+        },
+        async create(req) {
+          dshCreateReqs.push(req as unknown as Record<string, unknown>);
+          return { ok: true, data: { sessionId: "ses_partial_1" } };
+        },
+        async rename() {
+          return { ok: true };
+        },
+        async archive() {
+          return { ok: true };
+        },
+        async restore() {
+          return { ok: true };
+        },
+        async pin() {
+          return { ok: true };
+        },
+        async fork() {
+          return { ok: false };
+        },
+        async stop() {
+          return { ok: true };
+        },
+        async follow() {
+          return { ok: true };
+        },
+        async unfollow() {
+          return { ok: true };
+        },
+        async reorder() {
+          return { ok: true };
+        },
+      },
+    };
+    const partialLiveBridge = createElectronBridge(partialApi);
+    await partialLiveBridge.refreshLiveState();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const partialSid = await partialLiveBridge.createMaterializedSession!(
+      "local",
+      "metis",
+      { provider: "openai", effort: "high" },
+    );
+    assert.equal(partialSid, "ses_partial_1");
+    assert.deepEqual(dshCreateReqs[0], {
+      nodeId: "local",
+      workspaceId: "ws-metis",
+    });
+    assert.equal(
+      dshSelectReqs.length,
+      0,
+      "Partial DSH modelSelection without model must NOT send provider/reasoningEffort or call models.select",
+    );
+  } finally {
+    composerDrafts.reset();
     await act(async () => {
       root.unmount();
     });

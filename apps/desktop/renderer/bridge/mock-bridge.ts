@@ -314,7 +314,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       emit();
       return structuredClone(draft);
     },
-    async createMaterializedSession(nodeId, workspaceId = "") {
+    async createMaterializedSession(nodeId, workspaceId = "", modelSelection) {
       const host = state.hosts.find((h) => h.id === nodeId) ?? state.hosts[0];
       if (!host) return null;
       const ref =
@@ -324,12 +324,37 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         "metis";
       const realId = `ses_${++seqCounter}`;
       const base = buildNewSession(realId, host, ref);
+      const selectedProvider = modelSelection?.provider?.trim() || undefined;
+      const selectedModel = modelSelection?.model?.trim() || undefined;
+      const selectedEffort = modelSelection?.effort?.trim() || undefined;
+      const providerChanged =
+        selectedProvider !== undefined && selectedProvider !== base.provider;
+      const nextProvider = selectedProvider ?? base.provider;
+      const nextModel =
+        selectedModel ?? (providerChanged ? undefined : base.model);
+      const providerOrModelChanged =
+        providerChanged ||
+        (selectedModel !== undefined && selectedModel !== base.model);
+      const nextEffort =
+        selectedEffort ?? (providerOrModelChanged ? undefined : base.effort);
+      const {
+        provider: _baseProvider,
+        model: _baseModel,
+        effort: _baseEffort,
+        ...baseRest
+      } = base;
       const materialized: SessionItem = {
-        ...base,
+        ...baseRest,
         id: realId,
         title: "规划助手",
         updatedLabel: "刚刚",
         updatedAtMs: Date.now(),
+        ...(nextProvider ? { provider: nextProvider } : {}),
+        ...(nextModel ? { model: nextModel } : {}),
+        ...(nextEffort ? { effort: nextEffort } : {}),
+        ...(nextProvider?.startsWith("acp:")
+          ? { engineLabel: nextProvider.slice("acp:".length) }
+          : {}),
       };
       state.sessions.unshift(materialized);
       state.messagesBySession[realId] = [];

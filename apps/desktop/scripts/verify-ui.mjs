@@ -243,9 +243,16 @@ async function verifyWorkViewSmoke(page, baseUrl) {
       await page.locator('[data-testid="bridge-pending-card"]').first().waitFor({ state: 'visible', timeout: 10000 })
       const check = await page.evaluate((banned) => {
         const text = document.querySelector('[data-testid="main-pane"]')?.textContent ?? ''
+        const matchesTerm = (term) => {
+          if (/^[A-Za-z0-9_]+$/.test(term)) {
+            const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+            return new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`).test(text)
+          }
+          return text.includes(term)
+        }
         return {
           overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-          jargon: banned.filter((term) => text.includes(term)),
+          jargon: banned.filter(matchesTerm),
         }
       }, BANNED_JARGON)
       if (check.overflow) assertions.push(`bridge-control-room horizontal overflow at ${theme}/${vp.name}`)
@@ -307,16 +314,100 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     if (causalOverflow) assertions.push('bridge causal graph horizontal overflow')
     await page.locator('[data-testid="bridge-tab-overview"]').click()
 
-    // 5. CoPilotDock scope switch + context popover
+    // 5. CoPilotDock scope switch, real FloatingComposer + SessionTelemetryStrip + unclipped ModelPicker
     const copilot = page.locator('[data-testid="bridge-copilot-dock"]')
     await copilot.waitFor({ state: 'visible', timeout: 5000 })
+    await copilot.locator('[data-testid="copilot-refresh-window-btn"]').waitFor({ state: 'visible', timeout: 5000 })
+    await copilot.locator('[data-testid="composer-input"]').waitFor({ state: 'visible', timeout: 5000 })
+
+    // On global scope (bound to s-1), SessionTelemetryStrip renders cleanly beneath FloatingComposer
+    const copilotStrip = copilot.locator('[data-testid="session-telemetry-strip"]')
+    await copilotStrip.waitFor({ state: 'visible', timeout: 5000 })
+    const copilotCtxBtn = copilotStrip.locator('button[aria-label^="上下文占用"]')
+    await copilotCtxBtn.click()
+    const copilotCtxPop = copilotStrip.locator('[role="dialog"][aria-label="上下文占用"]')
+    await copilotCtxPop.waitFor({ state: 'visible', timeout: 5000 })
+    await page.keyboard.press('Escape')
+    await copilotCtxPop.waitFor({ state: 'hidden', timeout: 5000 })
+
+    // Switch to workspace:metis (pre-materialization) and verify ModelPicker opens upwards with ZERO clipping
     await copilot.locator('[data-testid="copilot-scope-select"]').selectOption('workspace:metis')
     const selectedScope = await copilot.locator('[data-testid="copilot-scope-select"]').inputValue()
     if (selectedScope !== 'workspace:metis') assertions.push(`copilot scope switch failed, got: ${selectedScope}`)
-    await copilot.locator('[data-testid="copilot-context-trigger"]').click()
-    await copilot.locator('[data-testid="copilot-context-popover"]').waitFor({ state: 'visible', timeout: 5000 })
-    await page.keyboard.press('Escape')
-    await copilot.locator('[data-testid="copilot-context-popover"]').waitFor({ state: 'hidden', timeout: 5000 })
+
+    const copilotModelBtn = copilot.locator('[data-testid="model-picker-trigger"]')
+    const copilotModelPop = copilot.locator('[data-testid="model-picker-popover"]')
+    await copilotModelBtn.click()
+    await copilotModelPop.waitFor({ state: 'visible', timeout: 5000 })
+
+    const clipCheck = await page.evaluate(() => {
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const pop = document.querySelector('[data-testid="bridge-copilot-dock"] [data-testid="model-picker-popover"]')
+      if (!pop) return { ok: false, reason: 'missing popover' }
+      const search = pop.querySelector('.model-search-input')
+      const options = Array.from(pop.querySelectorAll('[role="option"]'))
+      const rectInfo = (el) => {
+        const r = el.getBoundingClientRect()
+        return { top: r.top, left: r.left, right: r.right, bottom: r.bottom, width: r.width, height: r.height }
+      }
+      const inViewport = (r) =>
+        r.width > 0 && r.height > 0 && r.top >= 0 && r.left >= 0 && r.right <= vw && r.bottom <= vh
+
+      // Also check that no ancestor with clipping overflow slices the popover
+      const popRect = rectInfo(pop)
+      const clippingAncestors = []
+      let cur = pop.parentElement
+      while (cur && cur !== document.documentElement) {
+        const cs = getComputedStyle(cur)
+        const ox = cs.overflowX
+        const oy = cs.overflowY
+        const clipsX = ox === 'hidden' || ox === 'clip' || ox === 'scroll' || ox === 'auto'
+        const clipsY = oy === 'hidden' || oy === 'clip' || oy === 'scroll' || oy === 'auto'
+        if (clipsX || clipsY) {
+          const ar = rectInfo(cur)
+          const slicedX = clipsX && (popRect.left < ar.left - 1 || popRect.right > ar.right + 1)
+          const slicedY = clipsY && (popRect.top < ar.top - 1 || popRect.bottom > ar.bottom + 1)
+          if (slicedX || slicedY) {
+            clippingAncestors.push({
+              tag: cur.tagName,
+              cls: cur.className,
+              overflowX: ox,
+              overflowY: oy,
+              ancestor: ar,
+              pop: popRect,
+            })
+          }
+        }
+        cur = cur.parentElement
+      }
+
+      const searchRect = search ? rectInfo(search) : null
+      const optionRects = options.map((opt) => ({
+        text: (opt.textContent ?? '').trim(),
+        rect: rectInfo(opt),
+      }))
+      const ok =
+        inViewport(popRect) &&
+        Boolean(searchRect && inViewport(searchRect)) &&
+        optionRects.length > 0 &&
+        optionRects.some((o) => inViewport(o.rect)) &&
+        clippingAncestors.length === 0
+      return { ok, vw, vh, popRect, searchRect, optionCount: optionRects.length, firstOption: optionRects[0] ?? null, clippingAncestors }
+    })
+    if (!clipCheck.ok) {
+      assertions.push(`copilot ModelPicker clipped or outside viewport: ${JSON.stringify(clipCheck)}`)
+    }
+
+    const copilotPickerFile = join(SNAPSHOT_DIR, 'work-copilot-model-picker.png')
+    await page.screenshot({ path: copilotPickerFile }); captured.push(copilotPickerFile)
+
+    await copilotModelPop.locator('[role="option"]', { hasText: 'GPT-5.4 Codex' }).click()
+    await copilotModelPop.waitFor({ state: 'hidden', timeout: 5000 })
+    const copilotModelLabelAfter = (await copilotModelBtn.textContent())?.trim() ?? ''
+    if (!copilotModelLabelAfter.includes('GPT-5.4 Codex')) {
+      assertions.push(`copilot model switch failed, expected GPT-5.4 Codex, got: ${copilotModelLabelAfter}`)
+    }
 
     // 6. Click WorkItem -> WorkItemHomeView -> inline spec edit & lock
     await page.locator('[data-testid="bridge-work-node-wrk_bridge_desktop"]').click()

@@ -1795,6 +1795,15 @@ function DesktopWorkspace({
                 messagesBySession={snapshot.messagesBySession}
                 pendingQuestionsBySession={snapshot.pendingQuestionsBySession}
                 pendingApprovalsBySession={snapshot.pendingApprovalsBySession}
+                modelCatalogByNode={snapshot.modelCatalogByNode}
+                providersByNode={snapshot.providersByNode}
+                hostHydrationByNode={snapshot.hostHydrationByNode}
+                effortByModel={snapshot.effortByModel}
+                activeProvider={snapshot.activeProvider}
+                scopedErrors={snapshot.scopedErrors}
+                isLiveMode={snapshot.isLiveMode}
+                hasGlobalError={Boolean(snapshot.lastError)}
+                readingDensity={snapshot.defaultDensity ?? "standard"}
                 selectedWorkId={selectedWorkId}
                 onSelectWorkId={setSelectedWorkId}
                 onSelectSession={selectSession}
@@ -1814,6 +1823,12 @@ function DesktopWorkspace({
                 quickCaptureFocusNonce={quickCaptureFocusNonce}
                 onOpenFile={handleOpenReferencedFile}
                 onOpenSettings={openSettings}
+                onOpenModelSettings={(provider) =>
+                  openSettings("models", provider)
+                }
+                onAbortSession={(sessionId) =>
+                  void bridge.stopSession(sessionId)
+                }
                 onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
               />
             ) : activeSection === "archive" ? (
