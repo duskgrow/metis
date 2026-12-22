@@ -27,6 +27,7 @@ import {
   Plus,
   RotateCcw,
   Settings,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -134,7 +135,9 @@ export interface SidebarProps {
   primaryTab: PrimaryTab;
   archiveViewOpen?: boolean;
   selectedWorkId?: WorkId | null;
+  defaultGroupBy?: SessionGroupBy;
   onSelectTab: (tab: PrimaryTab) => void;
+  onQuickNewWork?: () => void;
   onSelectWorkId?: (workId: WorkId) => void;
   onCreateWorkSession?: (
     work: WorkRecordDto,
@@ -1381,7 +1384,9 @@ export function Sidebar({
   primaryTab,
   archiveViewOpen = false,
   selectedWorkId = null,
+  defaultGroupBy = "project",
   onSelectTab,
+  onQuickNewWork,
   onSelectWorkId,
   onCreateWorkSession,
   onOpenWorkspaceCopilot,
@@ -1405,7 +1410,10 @@ export function Sidebar({
   const { bridge } = useMetisBridge();
   const kb = useKeyboard();
   const [hostScope, setHostScope] = useState("all");
-  const [groupBy, setGroupBy] = useState<SessionGroupBy>("status");
+  const [groupBy, setGroupBy] = useState<SessionGroupBy>(defaultGroupBy);
+  const [quickNewOpen, setQuickNewOpen] = useState(false);
+  useRegisterOverlay(quickNewOpen);
+  const quickNewRef = useRef<HTMLDivElement>(null);
   const [filterOpen, setFilterOpen] = useState(false);
   const [filterText, setFilterText] = useState("");
   const [localCursorId, setLocalCursorId] = useState<string | null>(null);
@@ -3390,9 +3398,41 @@ export function Sidebar({
     return kb.registerCommands(cmds);
   }, [kb.registerCommands, dismissPeek]);
 
+  useEffect(() => {
+    if (!quickNewOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        quickNewRef.current &&
+        !quickNewRef.current.contains(e.target as Node)
+      ) {
+        setQuickNewOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setQuickNewOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [quickNewOpen]);
+
   const filterKey =
     getCommandPrimaryBinding(kb.commands, "sidebar.filter", kb.isMac, "/") ??
     "/";
+  const workChordKey =
+    getCommandPrimaryBinding(kb.commands, "chord.work", kb.isMac, "g w") ??
+    "g w";
+  const newSessionKey =
+    getCommandPrimaryBinding(kb.commands, "session.new", kb.isMac, "mod+n") ??
+    (kb.isMac ? "⌘N" : "Ctrl+N");
   const settingsKey =
     getCommandPrimaryBinding(kb.commands, "app.settings", kb.isMac, "mod+,") ??
     "";
@@ -3421,6 +3461,43 @@ export function Sidebar({
     if (defaultProj) onCreateSession(target.id, defaultProj);
     else if (onPickProjectFolder) onPickProjectFolder(target.id);
     else void bridge.createWorkspace(target.id);
+  };
+
+  const handleQuickNewSession = () => {
+    const preferredHostId =
+      effectiveScope !== "all"
+        ? effectiveScope
+        : snapshot.activeWorkspace?.hostId;
+    const target =
+      (preferredHostId
+        ? visibleHosts.find(
+            (h) => h.id === preferredHostId && h.status !== "offline",
+          )
+        : undefined) ??
+      visibleHosts.find((h) => h.status === "online") ??
+      visibleHosts[0];
+    if (!target) return;
+    const preferredProj =
+      snapshot.activeWorkspace?.hostId === target.id
+        ? snapshot.activeWorkspace.project
+        : undefined;
+    const defaultProj =
+      preferredProj ||
+      (target.workspaceEntries
+        ? filterMainWorkspaceEntries(target, snapshot.worktreesByRepo)[0]
+            ?.project
+        : target.projects[0]);
+    if (defaultProj) onCreateSession(target.id, defaultProj);
+    else if (onPickProjectFolder) onPickProjectFolder(target.id);
+    else void bridge.createWorkspace(target.id);
+  };
+
+  const handleQuickNewWork = () => {
+    if (onQuickNewWork) {
+      onQuickNewWork();
+    } else {
+      onSelectTab("work");
+    }
   };
 
   const sameWs = (s: SessionItem) =>
@@ -3482,7 +3559,11 @@ export function Sidebar({
         <SidebarRow
           key={s.id}
           session={s}
-          active={snapshot.activeSessionId === null}
+          active={
+            !archiveViewOpen &&
+            primaryTab === "sessions" &&
+            snapshot.activeSessionId === null
+          }
           isCursor={isRowCursor}
           isPrimaryFocus={primaryFocusId === s.id}
           isPeeking={false}
@@ -3520,7 +3601,11 @@ export function Sidebar({
       <SidebarRow
         key={s.id}
         session={s}
-        active={s.id === snapshot.activeSessionId}
+        active={
+          !archiveViewOpen &&
+          primaryTab === "sessions" &&
+          s.id === snapshot.activeSessionId
+        }
         isCursor={isRowCursor}
         isPrimaryFocus={primaryFocusId === s.id}
         isPeeking={resolvedPeek?.session.id === s.id}
@@ -3678,7 +3763,9 @@ export function Sidebar({
   };
 
   const isWorkspaceOnlyActive = Boolean(
-    snapshot.activeWorkspace &&
+    !archiveViewOpen &&
+      primaryTab === "sessions" &&
+      snapshot.activeWorkspace &&
       !snapshot.activeSessionId &&
       !snapshot.draftSession,
   );
@@ -3840,33 +3927,37 @@ export function Sidebar({
     [snapshot],
   );
 
+  const isBridgeOverviewActive =
+    !archiveViewOpen && primaryTab === "work" && !selectedWorkId;
+
   return (
     <aside
       className="sidebar"
       data-testid="sidebar"
       data-focus-region="sidebar"
     >
-      <div className="sidebar-tabs" role="tablist" aria-label="一级视图">
+      <div
+        className="sidebar-bridge-nav"
+        role="navigation"
+        aria-label="主导航"
+        ref={quickNewRef}
+      >
         <button
           type="button"
-          role="tab"
-          aria-selected={!archiveViewOpen && primaryTab === "sessions"}
-          className={`sidebar-tab ${!archiveViewOpen && primaryTab === "sessions" ? "active" : ""}`}
-          onClick={() => onSelectTab("sessions")}
-        >
-          <MessageSquare size={13} />
-          <span>会话</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={!archiveViewOpen && primaryTab === "work"}
-          className={`sidebar-tab ${!archiveViewOpen && primaryTab === "work" ? "active" : ""}`}
+          className={`sidebar-bridge-entry ${isBridgeOverviewActive ? "active" : ""}`}
+          aria-current={isBridgeOverviewActive ? "page" : undefined}
           onClick={() => onSelectTab("work")}
           data-testid="sidebar-tab-work"
+          title={workChordKey ? `控制室 (${workChordKey})` : "控制室"}
         >
-          <Compass size={13} />
-          <span>控制室</span>
+          <span className="sidebar-bridge-entry-left">
+            <Compass
+              size={14}
+              className="sidebar-bridge-icon"
+              aria-hidden="true"
+            />
+            <span>控制室</span>
+          </span>
           {workAttentionBadge > 0 && (
             <span
               className="sidebar-work-badge tnum"
@@ -3876,6 +3967,62 @@ export function Sidebar({
             </span>
           )}
         </button>
+        <div className="pop-anchor">
+          <button
+            type="button"
+            className={`icon-btn sidebar-quick-new-btn ${quickNewOpen ? "active" : ""}`}
+            aria-expanded={quickNewOpen}
+            aria-haspopup="menu"
+            aria-label="快速新建"
+            title="新建独立对话或事项"
+            data-testid="sidebar-quick-new"
+            onClick={() => setQuickNewOpen((v) => !v)}
+          >
+            <Plus size={14} />
+          </button>
+          {quickNewOpen && (
+            <div
+              className="popover-menu drop-down align-right sidebar-quick-new-menu"
+              role="menu"
+              aria-label="快速新建菜单"
+              data-testid="sidebar-quick-new-menu"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="popover-item"
+                data-testid="sidebar-quick-new-session"
+                onClick={() => {
+                  setQuickNewOpen(false);
+                  handleQuickNewSession();
+                }}
+              >
+                <span className="menu-item-label">
+                  <MessageSquare size={13} aria-hidden="true" />
+                  <span>新建独立对话</span>
+                </span>
+                {newSessionKey && (
+                  <kbd className="kbd mono">{newSessionKey}</kbd>
+                )}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="popover-item"
+                data-testid="sidebar-quick-new-work"
+                onClick={() => {
+                  setQuickNewOpen(false);
+                  handleQuickNewWork();
+                }}
+              >
+                <span className="menu-item-label">
+                  <Compass size={13} aria-hidden="true" />
+                  <span>新建事项</span>
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
       </div>
       <HostScopeHeader
         hosts={snapshot.hosts}
@@ -3885,22 +4032,23 @@ export function Sidebar({
         hiddenHostIds={snapshot.hiddenHostIds}
         onUnhideHost={(id) => void bridge.unhideHost(id)}
         onManageWorkspaces={handleManageWorkspaces}
+        actionMode="workspace"
       />
       <div className="sidebar-controls">
         <div className="segmented-mini" role="group" aria-label="会话分组方式">
-          <button
-            type="button"
-            className={groupBy === "status" ? "active" : ""}
-            onClick={() => setGroupBy("status")}
-          >
-            按状态
-          </button>
           <button
             type="button"
             className={groupBy === "project" ? "active" : ""}
             onClick={() => setGroupBy("project")}
           >
             按项目
+          </button>
+          <button
+            type="button"
+            className={groupBy === "status" ? "active" : ""}
+            onClick={() => setGroupBy("status")}
+          >
+            按状态
           </button>
         </div>
         <button
@@ -4235,21 +4383,6 @@ export function Sidebar({
                         {ws.hostName}
                       </span>
                     )}
-                    {hasWorkBridge && onOpenWorkspaceCopilot && !ws.hostOffline && (
-                      <button
-                        type="button"
-                        tabIndex={-1}
-                        className="ws-plan-pill"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenWorkspaceCopilot(ws.project, ws.hostId);
-                        }}
-                        data-testid={`sidebar-ws-plan-${ws.project}`}
-                        title={`在控制室中打开 ${ws.project} 规划助手`}
-                      >
-                        规划
-                      </button>
-                    )}
                     <span className="ws-tree-meta">
                       {isCollapsed && ws.urgentStatus && (
                         <span
@@ -4280,10 +4413,27 @@ export function Sidebar({
                       className="ws-tree-actions"
                       onClick={(e) => e.stopPropagation()}
                     >
+                      {hasWorkBridge &&
+                        onOpenWorkspaceCopilot &&
+                        !ws.hostOffline && (
+                          <button
+                            type="button"
+                            className="icon-btn ws-tree-action group-plan-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenWorkspaceCopilot(ws.project, ws.hostId);
+                            }}
+                            data-testid={`sidebar-ws-plan-${ws.project}`}
+                            aria-label={`打开「${ws.project}」专属规划助手`}
+                            title={`打开「${ws.project}」专属规划助手`}
+                          >
+                            <Sparkles size={12} />
+                          </button>
+                        )}
                       {wsCtx && onOpenWorkspaceFiles && (
                         <button
                           type="button"
-                          className="icon-btn group-files-btn"
+                          className="icon-btn ws-tree-action group-files-btn"
                           disabled={ws.hostOffline}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -4299,7 +4449,7 @@ export function Sidebar({
                       )}
                       <button
                         type="button"
-                        className="icon-btn group-more-btn"
+                        className="icon-btn ws-tree-action group-more-btn"
                         aria-expanded={isMenuOpen}
                         aria-haspopup="menu"
                         aria-label={`项目 ${ws.project} 更多操作`}
@@ -4322,7 +4472,7 @@ export function Sidebar({
                       </button>
                       <button
                         type="button"
-                        className="icon-btn group-add-btn"
+                        className="icon-btn ws-tree-action group-add-btn"
                         disabled={ws.hostOffline}
                         onClick={(e) => {
                           e.stopPropagation();

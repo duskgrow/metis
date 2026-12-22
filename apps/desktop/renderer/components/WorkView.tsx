@@ -3,11 +3,9 @@ import {
   AlertTriangle,
   Compass,
   Package,
-  Plus,
   RefreshCw,
   Server,
   WifiOff,
-  X,
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
 import type { ParsedFileReference } from "../bridge/path-utils";
@@ -82,6 +80,7 @@ export interface WorkViewProps {
     target?: PendingInteractionTarget,
   ) => Promise<boolean | void> | void;
   coPilotScopeRequest?: CoPilotScopeRequest | null;
+  quickCaptureFocusNonce?: number;
 }
 
 interface WorkBannerNotice {
@@ -120,6 +119,7 @@ export function WorkView({
   onResolvePermission,
   onRespondElicitation,
   coPilotScopeRequest = null,
+  quickCaptureFocusNonce = 0,
 }: WorkViewProps) {
   const { bridge } = useMetisBridge();
 
@@ -161,8 +161,6 @@ export function WorkView({
   const [refreshing, setRefreshing] = useState(false);
   const [busyWorkId, setBusyWorkId] = useState<WorkId | null>(null);
   const [banner, setBanner] = useState<WorkBannerNotice | null>(null);
-  const [emptyQuickTitle, setEmptyQuickTitle] = useState("");
-  const [creatingEmpty, setCreatingEmpty] = useState(false);
 
   const [frictionRequest, setFrictionRequest] =
     useState<WorkFrictionPayload | null>(null);
@@ -421,6 +419,54 @@ export function WorkView({
     [bridge, loadHostWorkData],
   );
 
+  const handlePromoteSessionToWork = useCallback(
+    async (session: SessionItem) => {
+      const hostId = effectiveHostIdRef.current;
+      if (!hostId || !bridge.createWork) return;
+      const rawTitle = session.title.trim();
+      const title =
+        rawTitle && rawTitle !== "新会话"
+          ? rawTitle
+          : session.project?.trim()
+            ? `${session.project.trim()} 对话事项`
+            : "未命名事项";
+      const projectKey = session.project?.trim() || null;
+      setBanner(null);
+      const res = await bridge.createWork(hostId, {
+        title,
+        projectKey,
+      });
+      if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+      if (!res.ok || !res.result) {
+        setBanner({ tone: "error", text: res.error ?? "转为事项失败" });
+        return;
+      }
+      const createdWork = res.result.work;
+      if (bridge.bindSessionToWork) {
+        const bindRes = await bridge.bindSessionToWork(hostId, {
+          action: "bind",
+          sessionId: session.id,
+          workId: createdWork.id,
+        });
+        if (!mountedRef.current || effectiveHostIdRef.current !== hostId) return;
+        if (!bindRes.ok) {
+          setBanner({
+            tone: "warn",
+            text: `已创建事项「${createdWork.title}」，但关联对话失败：${bindRes.error ?? "请稍后重试"}`,
+          });
+          await loadHostWorkData(hostId);
+          return;
+        }
+      }
+      setBanner({
+        tone: "info",
+        text: `已将对话「${rawTitle || createdWork.title}」转为事项「${createdWork.title}」`,
+      });
+      await loadHostWorkData(hostId);
+    },
+    [bridge, loadHostWorkData],
+  );
+
   const handleRequestFriction = useCallback(
     (
       action: "approve" | "compost" | "supersede" | "resolve_conflict",
@@ -663,31 +709,12 @@ export function WorkView({
     [bridge],
   );
 
-  const hasLiveHostPending = useMemo(() => {
-    const hostActiveSessionIds = new Set<string>();
-    for (const s of effectiveSessions) {
-      if (!s.archived && (!effectiveHostId || s.hostId === effectiveHostId)) {
-        hostActiveSessionIds.add(s.id);
-      }
-    }
-    for (const sid of Object.keys(effectivePendingApprovals)) {
-      if (hostActiveSessionIds.has(sid)) return true;
-    }
-    for (const sid of Object.keys(effectivePendingQuestions)) {
-      if (hostActiveSessionIds.has(sid)) return true;
-    }
-    return false;
-  }, [
-    effectiveHostId,
-    effectivePendingApprovals,
-    effectivePendingQuestions,
-    effectiveSessions,
-  ]);
-
-  // Honest 6-state evaluation
+  // Honest state evaluation: NEVER hide BridgeControlRoom + CoPilotDock on 0 works
   const isHydrating =
     snapshot.bootStatus === "booting" ||
-    (snapshot.hosts.length > 0 && !hostWorkState) ||
+    (snapshot.hosts.length > 0 &&
+      !hostWorkState &&
+      activeHost?.status !== "offline") ||
     hostWorkState?.status === "loading" ||
     (activeHost?.status === "online" &&
       hostWorkState?.status === "offline" &&
@@ -697,14 +724,6 @@ export function WorkView({
     (activeHost?.status !== "online" && hostWorkState?.status === "offline");
   const isUnsupported = hostWorkState?.status === "unsupported";
   const isError = hostWorkState?.status === "error";
-  const isEmpty =
-    !isHydrating &&
-    !isOffline &&
-    !isUnsupported &&
-    !isError &&
-    allKnownWorks.length === 0 &&
-    bridgeData.pendingInteractions.length === 0 &&
-    !hasLiveHostPending;
 
   const alternateOnlineHost = snapshot.hosts.find(
     (h) => h.id !== effectiveHostId && h.status === "online",
@@ -873,87 +892,6 @@ export function WorkView({
             </div>
           </div>
         </>
-      ) : isEmpty ? (
-        <>
-          {renderStateShellHeader()}
-          <div className="work-scroll">
-            <div className="work-container">
-              {banner && (
-                <div
-                  className={`work-notice-banner tone-${banner.tone}`}
-                  role="status"
-                >
-                  <span>{banner.text}</span>
-                  <button
-                    type="button"
-                    className="work-icon-btn"
-                    onClick={() => setBanner(null)}
-                    aria-label="关闭提示"
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              )}
-
-              <div className="work-state-panel" data-testid="work-empty-state">
-                <Compass size={22} className="work-state-icon" />
-                <div className="work-state-title">
-                  还没有任何事项，先记下第一个想法吧
-                </div>
-                <div className="work-state-desc">
-                  不需要提前准备代码仓库或填写复杂表单，记下目标即可随时补充说明、关联目录或开启对话。
-                </div>
-              </div>
-
-              <div
-                className="bridge-quick-capture"
-                data-testid="work-quick-capture"
-              >
-                <Plus size={14} className="work-quick-icon" aria-hidden="true" />
-                <input
-                  type="text"
-                  className="work-quick-input"
-                  placeholder="记个新想法，回车立即开始…"
-                  value={emptyQuickTitle}
-                  disabled={creatingEmpty}
-                  onChange={(e) => setEmptyQuickTitle(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    if (e.key === "Enter" && emptyQuickTitle.trim()) {
-                      e.preventDefault();
-                      setCreatingEmpty(true);
-                      void handleQuickCreate(emptyQuickTitle, null).finally(() => {
-                        if (mountedRef.current) {
-                          setCreatingEmpty(false);
-                          setEmptyQuickTitle("");
-                        }
-                      });
-                    }
-                  }}
-                  data-testid="work-quick-capture-input"
-                />
-                <button
-                  type="button"
-                  className="work-btn work-btn-sm work-btn-primary"
-                  disabled={creatingEmpty || !emptyQuickTitle.trim()}
-                  onClick={() => {
-                    if (!emptyQuickTitle.trim()) return;
-                    setCreatingEmpty(true);
-                    void handleQuickCreate(emptyQuickTitle, null).finally(() => {
-                      if (mountedRef.current) {
-                        setCreatingEmpty(false);
-                        setEmptyQuickTitle("");
-                      }
-                    });
-                  }}
-                  data-testid="work-quick-capture-submit"
-                >
-                  {creatingEmpty ? "保存中…" : "记入事项"}
-                </button>
-              </div>
-            </div>
-          </div>
-        </>
       ) : activeWorkId ? (
         <WorkItemHomeView
           nodeId={effectiveHostId}
@@ -1001,6 +939,7 @@ export function WorkView({
           onOpenSubagent={onOpenSubagent ?? handleSelectSession}
           onOpenPacks={handleOpenPacks}
           onQuickCreate={handleQuickCreate}
+          onPromoteSessionToWork={handlePromoteSessionToWork}
           onResolveWorkPending={handleResolveWorkPending}
           onResolveApproval={handleResolveApproval}
           onAnswerQuestion={handleAnswerQuestion}
@@ -1009,6 +948,7 @@ export function WorkView({
           onOpenFile={onOpenFile}
           onOpenSettings={onOpenSettings}
           coPilotScopeRequest={coPilotScopeRequest}
+          quickCaptureFocusNonce={quickCaptureFocusNonce}
         />
       )}
 

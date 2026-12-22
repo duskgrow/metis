@@ -1685,6 +1685,8 @@ test("WorkView SSR renders Bridge v4 Control Room cleanly across normal, empty, 
       const plainText = html.replace(/<[^>]+>/g, " ");
       assertZeroBannedJargon(plainText, "BridgeControlRoom SSR");
     } else if (fixture === "empty") {
+      assert.ok(html.includes('data-testid="bridge-control-room"'));
+      assert.ok(html.includes('data-testid="bridge-copilot-dock"'));
       assert.ok(html.includes('data-testid="work-empty-state"'));
     } else if (fixture === "offline") {
       assert.ok(html.includes('data-testid="work-offline-state"'));
@@ -5860,6 +5862,13 @@ test("P1-6: App hides File/Diff/Terminal triggers across Sidebar, ThreadHeader, 
         projectTab.click();
       });
     }
+    // Enter the active session so ThreadHeader mounts (App lands on 控制室 by default)
+    const firstSessionBtn = container.querySelector('[data-session-id="s-1"]');
+    if (firstSessionBtn) {
+      await act(async () => {
+        firstSessionBtn.click();
+      });
+    }
     assert.equal(
       container.querySelectorAll(".group-files-btn").length,
       0,
@@ -5898,6 +5907,12 @@ test("P1-6: App hides File/Diff/Terminal triggers across Sidebar, ThreadHeader, 
         ),
       );
     });
+    const wsHeader = container.querySelector('[data-tree-node-kind="workspace"]');
+    if (wsHeader) {
+      await act(async () => {
+        wsHeader.click();
+      });
+    }
 
     assert.equal(
       container.querySelector('[data-testid="workspace-landing-files-btn"]'),
@@ -5991,4 +6006,226 @@ test("P2-1: WorkView renders BridgeControlRoom instead of empty onboarding when 
     "Must NOT fall into empty onboarding when live client approval is waiting",
   );
   assert.ok(html.includes('data-testid="bridge-pending-card"'));
+});
+
+test("Live UX Fix 1-4: Sidebar plan action lives inside .ws-tree-actions, unified top nav replaces tabs, App lands on Control Room + auto-loads WorkBridge, and Day-1 zero-works Bridge stays live with unbound sessions", async () => {
+  const { win, restore } = installWorkMiniDom();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as HTMLElement);
+
+  try {
+    // 1. App lands directly on 控制室 & auto-loads bridge.loadWorkBridge once per online host whose workByNode is undefined/idle
+    const baseBridge = createMockBridge("normal");
+    const snap = await baseBridge.getSnapshot();
+    snap.workByNode = {
+      "nix-home": { status: "idle", error: null },
+    };
+    const autoLoadCalls: string[] = [];
+    const trackedBridge: RendererBridge = {
+      ...baseBridge,
+      async loadWorkBridge(nodeId, opts) {
+        autoLoadCalls.push(nodeId);
+        return baseBridge.loadWorkBridge!(nodeId, opts);
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          {
+            value: {
+              bridge: trackedBridge,
+              snapshot: snap,
+              theme: "dark",
+              setTheme: () => {},
+            },
+          },
+          React.createElement(App),
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    assert.ok(
+      autoLoadCalls.includes("local"),
+      `Expected App auto-load effect to invoke loadWorkBridge("local"), got ${JSON.stringify(autoLoadCalls)}`,
+    );
+    assert.ok(
+      autoLoadCalls.includes("nix-home"),
+      `Expected App auto-load effect to invoke loadWorkBridge("nix-home") for idle host, got ${JSON.stringify(autoLoadCalls)}`,
+    );
+
+    // Re-render with populated workByNode to inspect unified Sidebar & Control Room landing
+    const readySnap = await baseBridge.getSnapshot();
+    await act(async () => {
+      root.render(
+        React.createElement(
+          MetisBridgeContext.Provider,
+          {
+            value: {
+              bridge: trackedBridge,
+              snapshot: readySnap,
+              theme: "dark",
+              setTheme: () => {},
+            },
+          },
+          React.createElement(App),
+        ),
+      );
+    });
+
+    assert.ok(
+      container.querySelector('[data-testid="bridge-control-room"]'),
+      "App must land directly on BridgeControlRoom on startup",
+    );
+    const workNavBtn = container.querySelector('[data-testid="sidebar-tab-work"]');
+    assert.ok(workNavBtn, "Expected pinned 控制室 nav button");
+    assert.ok(
+      workNavBtn!.className.includes("active"),
+      "Pinned 控制室 nav button must be active on Control Room overview",
+    );
+    assert.equal(
+      container.querySelector(".sidebar-tabs"),
+      null,
+      "Legacy competing [会话 | 控制室] tablist must be removed",
+    );
+
+    // Quick-new '+' menu opens with 新建独立对话 & 新建事项
+    const quickNewBtn = container.querySelector('[data-testid="sidebar-quick-new"]');
+    assert.ok(quickNewBtn, "Expected compact + quick-new button beside 控制室");
+    await act(async () => {
+      quickNewBtn!.click();
+    });
+    const quickMenu = container.querySelector('[data-testid="sidebar-quick-new-menu"]');
+    assert.ok(quickMenu, "Expected quick-new menu to open");
+    assert.ok(quickMenu!.textContent.includes("新建独立对话"));
+    assert.ok(quickMenu!.textContent.includes("新建事项"));
+
+    // Fix 1: sidebar-ws-plan-metis lives INSIDE .ws-tree-actions (never inline .ws-plan-pill)
+    const wsPlanInActions = container.querySelector(
+      '.ws-tree-actions [data-testid="sidebar-ws-plan-metis"]',
+    );
+    assert.ok(
+      wsPlanInActions,
+      "Expected workspace planning button inside .ws-tree-actions to eliminate hover occlusion",
+    );
+    assert.equal(
+      container.querySelector(".ws-plan-pill"),
+      null,
+      "Legacy inline .ws-plan-pill must be removed",
+    );
+
+    // Fix 4: Day-1 zero-works host with existing live unbound session renders BridgeControlRoom + CoPilotDock + unbound session promote flow
+    const day1Bridge = createMockBridge("empty");
+    const day1Snap = await day1Bridge.getSnapshot();
+    const existingSession = {
+      id: "s-day1-design",
+      title: "Work System Design And Re",
+      hostId: "local",
+      hostName: "local-mac",
+      isRemote: false,
+      project: "metis",
+      cwd: "~/project/metis",
+      branch: "main",
+      status: "idle" as const,
+      unread: false,
+      pinned: false,
+      archived: false,
+      updatedLabel: "刚刚",
+      updatedAtMs: Date.now(),
+      telemetry: {
+        hostName: "local-mac",
+        branch: "main",
+        mcpConnected: 0,
+        backgroundJobs: 0,
+        tokPerSec: 0,
+        cacheHitPct: 0,
+        contextPct: 10,
+        contextTokens: "10k",
+      },
+    };
+    day1Snap.sessions = [existingSession];
+    const promotedWorkCalls: Array<{ title: string; projectKey: string | null }> = [];
+    const boundCalls: Array<{ sessionId: string; workId: string }> = [];
+    const selectedSessions: string[] = [];
+    const day1TrackedBridge: RendererBridge = {
+      ...day1Bridge,
+      async createWork(nodeId, req) {
+        promotedWorkCalls.push({
+          title: req.title,
+          projectKey: req.projectKey ?? null,
+        });
+        return day1Bridge.createWork!(nodeId, req);
+      },
+      async bindSessionToWork(nodeId, req) {
+        if (req.action === "bind") {
+          boundCalls.push({ sessionId: req.sessionId, workId: req.workId });
+        }
+        return day1Bridge.bindSessionToWork!(nodeId, req);
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          KeyboardProvider,
+          null,
+          React.createElement(
+            MetisBridgeContext.Provider,
+            {
+              value: {
+                bridge: day1TrackedBridge,
+                snapshot: day1Snap,
+                theme: "dark",
+                setTheme: () => {},
+              },
+            },
+            React.createElement(WorkView, {
+              snapshot: day1Snap,
+              onSelectSession: (sid) => selectedSessions.push(sid),
+            }),
+          ),
+        ),
+      );
+    });
+
+    assert.ok(
+      container.querySelector('[data-testid="bridge-control-room"]'),
+      "Day-1 zero-works host must still render BridgeControlRoom",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="bridge-copilot-dock"]'),
+      "Day-1 zero-works host must keep CoPilotDock visible",
+    );
+    assert.ok(
+      container.querySelector('[data-testid="work-empty-state"]'),
+      "Day-1 zero-works host must expose work-empty-state inside BridgeControlRoom",
+    );
+    const unboundSection = container.querySelector('[data-testid="bridge-unbound-sessions"]');
+    assert.ok(unboundSection, "Expected 当前独立对话 section for existing unbound sessions");
+    assert.ok(unboundSection!.textContent.includes("Work System Design And Re"));
+
+    await act(async () => {
+      container.querySelector('[data-testid="bridge-unbound-open-s-day1-design"]')!.click();
+    });
+    assert.deepEqual(selectedSessions, ["s-day1-design"]);
+
+    await act(async () => {
+      container.querySelector('[data-testid="bridge-unbound-promote-s-day1-design"]')!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(promotedWorkCalls.length, 1);
+    assert.equal(promotedWorkCalls[0]?.title, "Work System Design And Re");
+    assert.equal(promotedWorkCalls[0]?.projectKey, "metis");
+    assert.equal(boundCalls.length, 1);
+    assert.equal(boundCalls[0]?.sessionId, "s-day1-design");
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
 });

@@ -977,6 +977,7 @@ function mountSidebar(opts: MountOptions) {
           React.createElement(Sidebar, {
             snapshot: snap,
             primaryTab: "sessions",
+            defaultGroupBy: "status",
             onSelectTab: () => {},
             onSelectSession: (id) => opts.onSelectSession?.(id),
             onArchiveToggle: () => {},

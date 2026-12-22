@@ -457,17 +457,31 @@ export function CoPilotDock({
   const ctxTone =
     ctxPct >= 90 ? "danger" : ctxPct >= 70 ? "warn" : "normal";
 
+  const isZeroWorks =
+    clusterCount === 0 && standaloneCount === 0 && pendingCount === 0;
   const starterPrompts = activeScopeWorkspaceName
-    ? [
-        `梳理 ${activeScopeWorkspaceName} 当前需要优先推进的事项`,
-        `检查 ${activeScopeWorkspaceName} 是否有未处理的阻塞项`,
-        `帮我拆解一个新目标并建立清晰的先后顺序`,
-      ]
-    : [
-        "梳理当前最需要我优先处理的阻塞项",
-        "总结跨目录关联事项的推进状态",
-        "把独立推进中的零散事项排个优先级",
-      ];
+    ? isZeroWorks
+      ? [
+          `帮我拆解 ${activeScopeWorkspaceName} 的第一个可执行事项`,
+          `基于 ${activeScopeWorkspaceName} 当前状态，规划下一步推进目标`,
+          `把 ${activeScopeWorkspaceName} 里的现有对话整理成结构化事项`,
+        ]
+      : [
+          `梳理 ${activeScopeWorkspaceName} 当前需要优先推进的事项`,
+          `检查 ${activeScopeWorkspaceName} 是否有未处理的阻塞项`,
+          `帮我拆解一个新目标并建立清晰的先后顺序`,
+        ]
+    : isZeroWorks
+      ? [
+          "帮我把当前想法拆解成清晰的可执行事项",
+          "结合我的工作区，规划接下来最值得推进的目标",
+          "把现有独立对话整理成可长期追踪的事项",
+        ]
+      : [
+          "梳理当前最需要我优先处理的阻塞项",
+          "总结跨目录关联事项的推进状态",
+          "把独立推进中的零散事项排个优先级",
+        ];
 
   return (
     <aside

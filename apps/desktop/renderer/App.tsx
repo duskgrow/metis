@@ -214,7 +214,7 @@ function DesktopWorkspace({
   const { bridge, theme, setTheme } = useMetisBridge();
   const kb = useKeyboard();
   const [activeSection, setActiveSection] = useState<PrimaryTab | "archive">(
-    "sessions",
+    "work",
   );
   const [openedArchivedFromView, setOpenedArchivedFromView] = useState(false);
   const primaryTab: PrimaryTab =
@@ -260,6 +260,7 @@ function DesktopWorkspace({
     testId?: string;
   } | null>(null);
   const [selectedWorkId, setSelectedWorkId] = useState<WorkId | null>(null);
+  const [quickCaptureFocusNonce, setQuickCaptureFocusNonce] = useState(0);
   const [packsModalOpen, setPacksModalOpen] = useState(false);
   const [packsNodeId, setPacksNodeId] = useState("");
   const [coPilotScopeRequest, setCoPilotScopeRequest] =
@@ -274,6 +275,7 @@ function DesktopWorkspace({
   const worktreeNoticeSeqRef = useRef(0);
   const coPilotScopeSeqRef = useRef(0);
   const workSessionCreateSeqRef = useRef(0);
+  const autoLoadedWorkBridgeHostsRef = useRef<Set<string>>(new Set());
   const recentResolutionRef = useRef<{ sessionId: string; at: number } | null>(
     null,
   );
@@ -305,6 +307,36 @@ function DesktopWorkspace({
       ),
     [snapshot.hosts, hiddenSet],
   );
+
+  // Auto-load Work bridge once per online host (even if user navigates to a Session first)
+  // so the unified Sidebar immediately receives Work items & session bindings.
+  useEffect(() => {
+    if (snapshot.bootStatus === "booting" || !bridge.loadWorkBridge) return;
+    const loaded = autoLoadedWorkBridgeHostsRef.current;
+    const activeOnlineIds = new Set<string>();
+    for (const host of visibleHosts) {
+      if (host.status !== "online") {
+        loaded.delete(host.id);
+        continue;
+      }
+      activeOnlineIds.add(host.id);
+      const workState = snapshot.workByNode?.[host.id];
+      const status = workState?.status;
+      const needsLoad = !workState || status === "idle";
+      if (!needsLoad) {
+        loaded.add(host.id);
+        continue;
+      }
+      if (loaded.has(host.id)) continue;
+      loaded.add(host.id);
+      void bridge.loadWorkBridge(host.id);
+    }
+    for (const hostId of [...loaded]) {
+      if (!activeOnlineIds.has(hostId)) {
+        loaded.delete(hostId);
+      }
+    }
+  }, [bridge, snapshot.bootStatus, snapshot.workByNode, visibleHosts]);
   const activeSession =
     snapshot.sessions.find((s) => s.id === snapshot.activeSessionId) ??
     snapshot.draftSession ??
@@ -832,6 +864,11 @@ function DesktopWorkspace({
     },
     [selectPrimaryTab],
   );
+  const handleQuickNewWork = useCallback(() => {
+    setSelectedWorkId(null);
+    selectPrimaryTab("work");
+    setQuickCaptureFocusNonce((n) => n + 1);
+  }, [selectPrimaryTab]);
   const handleSelectWorkId = useCallback(
     (workId: WorkId | null) => {
       setSelectedWorkId(workId);
@@ -1158,7 +1195,7 @@ function DesktopWorkspace({
     inspectorTab,
     terminalOpen,
     composerTextareaRef: composerRef,
-    setPrimaryTab: selectPrimaryTab,
+    setPrimaryTab: handleSelectSidebarTab,
     toggleArchiveView,
     setSidebarOpen,
     setDiffPanelOpen: setDiffOpen,
@@ -1720,6 +1757,7 @@ function DesktopWorkspace({
             archiveViewOpen={activeSection === "archive"}
             selectedWorkId={selectedWorkId}
             onSelectTab={handleSelectSidebarTab}
+            onQuickNewWork={handleQuickNewWork}
             onSelectWorkId={handleSelectWorkId}
             onCreateWorkSession={(work, cwd, hostId) =>
               void handleCreateWorkSession(work, cwd, hostId)
@@ -1773,6 +1811,7 @@ function DesktopWorkspace({
                   bridge.respondElicitation?.(id, reply, target)
                 }
                 coPilotScopeRequest={coPilotScopeRequest}
+                quickCaptureFocusNonce={quickCaptureFocusNonce}
                 onOpenFile={handleOpenReferencedFile}
                 onOpenSettings={openSettings}
                 onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}

@@ -28,6 +28,7 @@ interface HostScopeHeaderProps {
   hiddenHostIds?: readonly string[];
   onUnhideHost?: (hostId: string) => void;
   onManageWorkspaces?: () => void;
+  actionMode?: "new" | "workspace";
 }
 
 function getSelectableProjects(host: HostNode): string[] {
@@ -72,6 +73,7 @@ export function HostScopeHeader({
   hiddenHostIds = [],
   onUnhideHost,
   onManageWorkspaces,
+  actionMode = "new",
 }: HostScopeHeaderProps) {
   const { bridge } = useMetisBridge();
   const [hostMenuOpen, setHostMenuOpen] = useState(false);
@@ -293,14 +295,22 @@ export function HostScopeHeader({
           type="button"
           className="icon-btn new-session-btn host-scope-action"
           aria-expanded={newMenuOpen}
-          aria-label="新建会话"
-          title="新建会话"
+          aria-label={actionMode === "workspace" ? "工作区与新建" : "新建会话"}
+          title={
+            actionMode === "workspace"
+              ? "按项目新建会话或管理工作区"
+              : "新建会话"
+          }
           onClick={() => {
             setNewMenuOpen((v) => !v);
             setHostMenuOpen(false);
           }}
         >
-          <Plus size={14} />
+          {actionMode === "workspace" ? (
+            <FolderPlus size={13} />
+          ) : (
+            <Plus size={14} />
+          )}
         </button>
 
         {newMenuOpen && (

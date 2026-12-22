@@ -3336,6 +3336,133 @@
   color: var(--metis-text-muted);
 }
 
+/* Day-1 Zero-Works Live Panel & Unbound Sessions List */
+.bridge-zero-works-panel {
+  padding: 14px 16px;
+  border-radius: var(--metis-radius-md);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.bridge-zero-works-intro {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.bridge-zero-works-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: color-mix(in oklch, var(--metis-accent) 10%, var(--metis-bg-canvas));
+  color: var(--metis-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.bridge-zero-works-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.bridge-zero-works-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--metis-text-primary);
+  line-height: 1.35;
+}
+
+.bridge-zero-works-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--metis-text-secondary);
+}
+
+.bridge-unbound-sessions-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bridge-zero-works-panel .bridge-unbound-sessions-block {
+  padding-top: 10px;
+  border-top: 1px solid var(--metis-border-hairline);
+}
+
+.bridge-unbound-sessions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bridge-unbound-session-row {
+  padding: 8px 10px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-canvas);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  transition: border-color 90ms ease;
+}
+
+.bridge-unbound-session-row:hover {
+  border-color: var(--metis-border-strong);
+}
+
+.bridge-unbound-session-main {
+  flex: 1 1 240px;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  color: var(--metis-text-primary);
+}
+
+.bridge-unbound-session-main:hover .bridge-unbound-session-title {
+  color: var(--metis-accent);
+}
+
+.bridge-unbound-session-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.bridge-unbound-session-time {
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.bridge-unbound-session-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 /* Quick Capture Bar */
 .bridge-quick-capture {
   display: flex;
@@ -4671,6 +4798,7 @@
   .bridge-pending-card,
   .bridge-chain-node,
   .bridge-standalone-row,
+  .bridge-unbound-session-row,
   .bridge-choice-pill,
   .bridge-quick-capture {
     transition: none;

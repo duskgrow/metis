@@ -81,6 +81,7 @@ export interface BridgeControlRoomProps {
     title: string,
     projectKey: string | null,
   ) => Promise<void>;
+  readonly onPromoteSessionToWork?: (session: SessionItem) => Promise<void>;
   readonly onResolveWorkPending: (
     item: BridgePendingInteractionDto,
     actionId: string,
@@ -106,6 +107,7 @@ export interface BridgeControlRoomProps {
   readonly onOpenFile?: (target: ParsedFileReference) => void;
   readonly onOpenSettings?: (tab?: SettingsTab, provider?: string) => void;
   readonly coPilotScopeRequest?: CoPilotScopeRequest | null;
+  readonly quickCaptureFocusNonce?: number;
 }
 
 export function BridgeControlRoom({
@@ -130,6 +132,7 @@ export function BridgeControlRoom({
   onOpenSubagent,
   onOpenPacks,
   onQuickCreate,
+  onPromoteSessionToWork,
   onResolveWorkPending,
   onResolveApproval,
   onAnswerQuestion,
@@ -138,6 +141,7 @@ export function BridgeControlRoom({
   onOpenFile,
   onOpenSettings,
   coPilotScopeRequest = null,
+  quickCaptureFocusNonce = 0,
 }: BridgeControlRoomProps) {
   const [viewMode, setViewMode] = useState<BridgeViewMode>("overview");
   const [copilotOpen, setCopilotOpen] = useState<boolean>(() =>
@@ -152,7 +156,12 @@ export function BridgeControlRoom({
   const [quickInput, setQuickInput] = useState("");
   const [quickWorkspace, setQuickWorkspace] = useState("");
   const [creatingQuick, setCreatingQuick] = useState(false);
+  const [promotingSessionId, setPromotingSessionId] = useState<string | null>(
+    null,
+  );
+  const quickInputRef = useRef<HTMLInputElement | null>(null);
   const lastScopeReqNonceRef = useRef(0);
+  const lastQuickFocusNonceRef = useRef(0);
   const prevNodeIdRef = useRef(nodeId);
 
   // Reset host-scoped ephemeral states only when nodeId actually changes
@@ -165,7 +174,7 @@ export function BridgeControlRoom({
     }
   }, [coPilotScopeRequest, nodeId]);
 
-  // Honor external Co-Pilot scope requests (e.g. clicking Workspace "规划" pill in Sidebar)
+  // Honor external Co-Pilot scope requests (e.g. clicking Workspace "规划" button in Sidebar)
   useEffect(() => {
     if (!coPilotScopeRequest) return;
     if (coPilotScopeRequest.nonce <= lastScopeReqNonceRef.current) return;
@@ -175,6 +184,20 @@ export function BridgeControlRoom({
       setCopilotOpen(true);
     }
   }, [coPilotScopeRequest]);
+
+  // Honor external quick-new-work focus requests (e.g. Sidebar '+' -> '新建事项')
+  useEffect(() => {
+    if (!quickCaptureFocusNonce) return;
+    if (quickCaptureFocusNonce <= lastQuickFocusNonceRef.current) return;
+    lastQuickFocusNonceRef.current = quickCaptureFocusNonce;
+    setViewMode("overview");
+    requestAnimationFrame(() => {
+      quickInputRef.current?.focus();
+      if (typeof quickInputRef.current?.scrollIntoView === "function") {
+        quickInputRef.current.scrollIntoView({ block: "nearest" });
+      }
+    });
+  }, [quickCaptureFocusNonce]);
 
   const worksById = useMemo(() => {
     const map = new Map<WorkId, WorkRecordDto>();
@@ -342,6 +365,30 @@ export function BridgeControlRoom({
     ],
   );
 
+  const hasAnyWorks =
+    bridgeData.connectedClusters.length > 0 ||
+    bridgeData.standaloneWorks.length > 0;
+
+  const coordinatorSessionIdSet = useMemo(
+    () => new Set(Object.values(bridgeData.coordinatorSessions)),
+    [bridgeData.coordinatorSessions],
+  );
+
+  const unboundHostSessions = useMemo(
+    () =>
+      hostSessions
+        .filter(
+          (s) =>
+            s.origin !== "subagent" &&
+            !s.isDraft &&
+            !s.id.startsWith("draft:") &&
+            !bridgeData.sessionBindings[s.id] &&
+            !coordinatorSessionIdSet.has(s.id),
+        )
+        .sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0)),
+    [bridgeData.sessionBindings, coordinatorSessionIdSet, hostSessions],
+  );
+
   const handleQuickAddWork = async () => {
     const text = quickInput.trim();
     if (!text || creatingQuick) return;
@@ -351,6 +398,16 @@ export function BridgeControlRoom({
       setQuickInput("");
     } finally {
       setCreatingQuick(false);
+    }
+  };
+
+  const handlePromoteSession = async (session: SessionItem) => {
+    if (!onPromoteSessionToWork || promotingSessionId) return;
+    setPromotingSessionId(session.id);
+    try {
+      await onPromoteSessionToWork(session);
+    } finally {
+      setPromotingSessionId(null);
     }
   };
 
@@ -564,7 +621,11 @@ export function BridgeControlRoom({
                 >
                   <div className="bridge-all-clear-left">
                     <CheckCircle2 size={14} aria-hidden="true" />
-                    <span>当前没有需要你处理的事项，助手正在平稳推进</span>
+                    <span>
+                      {hasAnyWorks
+                        ? "当前没有需要你处理的事项，助手正在平稳推进"
+                        : "当前没有需要你处理的事项，随时可以开始新的规划或对话"}
+                    </span>
                   </div>
                   {deferredIds.length > 0 && (
                     <button
@@ -625,6 +686,131 @@ export function BridgeControlRoom({
             {/* Primary View: 态势总览 vs 因果关系 */}
             {viewMode === "overview" ? (
               <>
+                {/* Day-1 Zero-Works Live Onboarding + Existing Unbound Sessions */}
+                {!hasAnyWorks && (
+                  <section
+                    className={`bridge-section ${
+                      visiblePending.length === 0
+                        ? "bridge-zero-works-panel"
+                        : ""
+                    }`}
+                    data-testid={
+                      visiblePending.length === 0
+                        ? "work-empty-state"
+                        : "bridge-zero-works-live"
+                    }
+                  >
+                    {visiblePending.length === 0 && (
+                      <div className="bridge-zero-works-intro">
+                        <div
+                          className="bridge-zero-works-icon"
+                          aria-hidden="true"
+                        >
+                          <Compass size={16} />
+                        </div>
+                        <div className="bridge-zero-works-copy">
+                          <div className="bridge-zero-works-title">
+                            还没有正在追踪的事项
+                          </div>
+                          <div className="bridge-zero-works-desc">
+                            {unboundHostSessions.length > 0
+                              ? "可以直接继续下方独立对话，或一键转为事项持续追踪；也可以在右侧规划助手中拆解目标。"
+                              : "在右侧规划助手里说出想推进的目标，或在下方直接记下第一个想法——无需提前准备代码目录。"}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {unboundHostSessions.length > 0 && (
+                      <div
+                        className="bridge-unbound-sessions-block"
+                        data-testid="bridge-unbound-sessions"
+                      >
+                        <div className="bridge-section-head">
+                          <div className="bridge-section-title-group">
+                            <h3 className="bridge-section-title">
+                              当前独立对话（可直接继续或转为事项）
+                            </h3>
+                            <span className="work-count-chip tnum">
+                              {unboundHostSessions.length}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="bridge-unbound-sessions-list">
+                          {unboundHostSessions.slice(0, 8).map((s) => {
+                            const isPromoting = promotingSessionId === s.id;
+                            return (
+                              <div
+                                key={s.id}
+                                className="bridge-unbound-session-row"
+                                data-testid={`bridge-unbound-session-${s.id}`}
+                              >
+                                <button
+                                  type="button"
+                                  className="bridge-unbound-session-main"
+                                  onClick={() => onSelectSession?.(s.id)}
+                                  title={s.title}
+                                >
+                                  <span
+                                    className={`bridge-session-dot is-${s.status}`}
+                                    aria-hidden="true"
+                                  />
+                                  <span className="bridge-unbound-session-title">
+                                    {s.title}
+                                  </span>
+                                  {s.project && (
+                                    <span className="bridge-ws-chip is-compact">
+                                      {s.project}
+                                    </span>
+                                  )}
+                                  {s.updatedLabel && (
+                                    <span className="bridge-unbound-session-time tnum">
+                                      {s.updatedLabel}
+                                    </span>
+                                  )}
+                                </button>
+                                <div className="bridge-unbound-session-actions">
+                                  <button
+                                    type="button"
+                                    className="work-btn work-btn-xs work-btn-secondary"
+                                    onClick={() => onSelectSession?.(s.id)}
+                                    data-testid={`bridge-unbound-open-${s.id}`}
+                                  >
+                                    <MessageSquare
+                                      size={11}
+                                      aria-hidden="true"
+                                    />
+                                    <span>进入对话</span>
+                                  </button>
+                                  {onPromoteSessionToWork && (
+                                    <button
+                                      type="button"
+                                      className="work-btn work-btn-xs work-btn-primary"
+                                      disabled={
+                                        Boolean(promotingSessionId) ||
+                                        host?.status === "offline"
+                                      }
+                                      onClick={() =>
+                                        void handlePromoteSession(s)
+                                      }
+                                      data-testid={`bridge-unbound-promote-${s.id}`}
+                                    >
+                                      <Plus size={11} aria-hidden="true" />
+                                      <span>
+                                        {isPromoting ? "转换中…" : "转为事项"}
+                                      </span>
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                )}
+
                 {/* Connected Causal Clusters */}
                 {bridgeData.connectedClusters.length > 0 && (
                   <section
@@ -840,6 +1026,7 @@ export function BridgeControlRoom({
                     aria-hidden="true"
                   />
                   <input
+                    ref={quickInputRef}
                     type="text"
                     className="work-quick-input"
                     placeholder="记个新想法，或直接发给规划助手…"

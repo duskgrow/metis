@@ -16,8 +16,8 @@ const FIXTURES = [
   { name: 'approval' },
   { name: 'question' },
   { name: 'offline' },
-  // Simulates Electron's initial empty snapshot hydrating into an active session.
-  { name: 'hydrating', readySelector: '[data-testid="session-telemetry-strip"]' },
+  // Simulates Electron's initial empty snapshot hydrating into the live Control Room.
+  { name: 'hydrating', readySelector: '[data-testid="bridge-control-room"]' },
 ]
 const THEMES = ['light', 'dark']
 const VIEWPORTS = [{ name: '1440x900', width: 1440, height: 900 }, { name: '960x720', width: 960, height: 720 }]
@@ -111,6 +111,20 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto(`${baseUrl}/?fixture=normal&theme=dark`, { waitUntil: 'networkidle' })
     await page.waitForSelector('[data-testid="global-statusbar"]', { timeout: 10000 })
+
+    // 0. Startup lands directly on Bridge Control Room with unified Sidebar top row (+ quick-new menu)
+    await page.locator('[data-testid="bridge-control-room"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="bridge-telemetry-strip"]').waitFor({ state: 'visible', timeout: 5000 })
+    const quickNewBtn = page.locator('[data-testid="sidebar-quick-new"]')
+    await quickNewBtn.click()
+    const quickNewMenu = page.locator('[data-testid="sidebar-quick-new-menu"]')
+    await quickNewMenu.waitFor({ state: 'visible', timeout: 5000 })
+    await page.keyboard.press('Escape')
+    await quickNewMenu.waitFor({ state: 'hidden', timeout: 5000 })
+
+    // Enter an existing session from the unified Sidebar for ConversationPane interactive checks
+    await page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first().click()
+    await page.locator('.composer-textarea').waitFor({ state: 'visible', timeout: 5000 })
 
     // 1. Composer focus via keyboard ('i')
     await page.keyboard.press('i')
@@ -223,7 +237,7 @@ async function verifyWorkViewSmoke(page, baseUrl) {
       const workTab = page.locator('[data-testid="sidebar-tab-work"]')
       const tabText = (await workTab.textContent()) ?? ''
       if (!tabText.includes('控制室')) assertions.push(`sidebar-tab-work expected 控制室 label, got: ${tabText}`)
-      await workTab.click()
+      // Lands directly on Bridge Control Room on startup (no click needed)
       await page.locator('[data-testid="bridge-control-room"]').waitFor({ state: 'visible', timeout: 10000 })
       await page.locator('[data-testid="bridge-telemetry-strip"]').waitFor({ state: 'visible', timeout: 10000 })
       await page.locator('[data-testid="bridge-pending-card"]').first().waitFor({ state: 'visible', timeout: 10000 })
@@ -240,11 +254,20 @@ async function verifyWorkViewSmoke(page, baseUrl) {
       await page.screenshot({ path: file }); captured.push(file)
     }
 
-    // Reset to dark 1440x900 for full Bridge v4 interactive walkthrough
+    // Reset to dark 1440x900 for full Bridge v4 interactive walkthrough (lands directly on Control Room)
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto(`${baseUrl}/?fixture=normal&theme=dark`, { waitUntil: 'networkidle' })
-    await page.locator('[data-testid="sidebar-tab-work"]').click()
     await page.locator('[data-testid="bridge-control-room"]').waitFor({ state: 'visible', timeout: 10000 })
+
+    // 1b. Hover Workspace header -> unoccluded 规划 button inside .ws-tree-actions opens workspace Co-Pilot
+    const metisHeader = page.locator('[data-testid="sidebar"] .ws-tree-header', { hasText: 'metis' }).first()
+    await metisHeader.hover()
+    const planBtn = metisHeader.locator('[data-testid="sidebar-ws-plan-metis"]')
+    await planBtn.waitFor({ state: 'visible', timeout: 5000 })
+    await planBtn.click()
+    const scopeAfterPlanClick = await page.locator('[data-testid="copilot-scope-select"]').inputValue()
+    if (scopeAfterPlanClick !== 'workspace:metis') assertions.push(`workspace hover plan button did not switch copilot scope, got: ${scopeAfterPlanClick}`)
+    await page.locator('[data-testid="copilot-scope-select"]').selectOption('global')
 
     // 2. 6-slot PendingEnvelopeCard: expand rationale + resolve work_review + conflict confirmation guard
     const reviewCard = page.locator('[data-pending-id="pending_review_wrk_review_ipc"]')
@@ -331,9 +354,15 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     const pendingUnsupported = await page.locator('[data-testid="bridge-pending-card"]').count()
     if (pendingUnsupported !== 0) assertions.push(`unsupported host should render 0 pending cards, got ${pendingUnsupported}`)
 
-    // 10. Hydrating transition into Bridge Control Room (zero React #310)
+    // 10. Day-1 zero-works (empty fixture) keeps BridgeControlRoom + CoPilotDock 100% live
+    await page.goto(`${baseUrl}/?fixture=empty&theme=dark`, { waitUntil: 'networkidle' })
+    await page.locator('[data-testid="bridge-control-room"]').waitFor({ state: 'visible', timeout: 10000 })
+    await page.locator('[data-testid="bridge-telemetry-strip"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="bridge-copilot-dock"]').waitFor({ state: 'visible', timeout: 5000 })
+    await page.locator('[data-testid="work-empty-state"]').waitFor({ state: 'visible', timeout: 5000 })
+
+    // 11. Hydrating transition into Bridge Control Room (zero React #310)
     await page.goto(`${baseUrl}/?fixture=hydrating&theme=dark`, { waitUntil: 'networkidle' })
-    await page.locator('[data-testid="sidebar-tab-work"]').click()
     await page.locator('[data-testid="bridge-control-room"]').waitFor({ state: 'visible', timeout: 10000 })
   } finally { page.off('pageerror', onErr); page.off('console', onCon) }
   return { pageErrors, consoleErrors, assertions, captured }
