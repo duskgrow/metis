@@ -37,7 +37,10 @@ import {
 import {
   extractToolBrief,
   extractToolCommand,
+  isLazyMcpToolName,
   isSubagentToolName as isProtocolSubagentToolName,
+  parseMcpToolCall,
+  stripMcpSyntheticInputKeys,
   WRITE_LIKE_TOOL_NAMES,
   type MetisToolDiffPreview,
   type MetisToolKind,
@@ -860,6 +863,17 @@ export function resolveToolEffectiveKind(tool: ToolCallItem): MetisToolKind {
   });
 }
 
+export function resolveToolDisplayKind(tool: ToolCallItem): MetisToolKind {
+  if (tool.viewPayload && tool.viewPayload.kind !== "mcp") {
+    const fromPayload = mapViewPayloadToKind(tool.viewPayload);
+    if (fromPayload) return fromPayload;
+  }
+  if (tool.toolKind === "mcp" && tool.diff) {
+    return "edit";
+  }
+  return resolveToolEffectiveKind(tool);
+}
+
 export function resolveToolRenderIntent(
   tool: ToolCallItem,
   matchedSubagent: MatchedSubagentTarget | null = null,
@@ -882,29 +896,35 @@ export function resolveToolRenderIntent(
     }
     return "subagent";
   }
-  if (kind === "edit") {
+
+  const renderKind =
+    kind === "mcp" || Boolean(tool.mcpServer)
+      ? resolveToolDisplayKind(tool)
+      : kind;
+
+  if (renderKind === "edit") {
     return "diff";
   }
-  if (kind === "delete" || kind === "move") {
+  if (renderKind === "delete" || renderKind === "move") {
     return "delete_move";
   }
-  if (kind === "execute") {
+  if (renderKind === "execute") {
     return "terminal";
   }
-  if (kind === "todo") {
+  if (renderKind === "todo") {
     return "todo";
   }
-  if (kind === "ask_user") {
+  if (renderKind === "ask_user") {
     return "ask_user";
   }
-  if (kind === "skill") {
+  if (renderKind === "skill") {
     return "skill";
+  }
+  if (renderKind === "read" || renderKind === "search" || renderKind === "fetch") {
+    return "exploration";
   }
   if (kind === "mcp" || Boolean(tool.mcpServer)) {
     return "mcp";
-  }
-  if (kind === "read" || kind === "search" || kind === "fetch") {
-    return "exploration";
   }
   return "generic";
 }
@@ -949,6 +969,7 @@ function resolveEffectiveViewPayload(
     exitCode: tool.exitCode,
     mcpServer: tool.mcpServer,
     mcpTool: tool.mcpTool,
+    ...(tool.mcpSemanticKind ? { mcpSemanticKind: tool.mcpSemanticKind } : {}),
   });
 }
 
@@ -1004,7 +1025,7 @@ export function groupToolTimelineEntries(
   while (idx < tools.length) {
     const tool = tools[idx]!;
     const matched = matchSubagent ? matchSubagent(tool) : null;
-    const resolvedKind = resolveToolEffectiveKind(tool);
+    const resolvedKind = resolveToolDisplayKind(tool);
     const intent = resolveToolRenderIntent(tool, matched);
 
     const canRollup =
@@ -1035,7 +1056,7 @@ export function groupToolTimelineEntries(
     while (cursor < tools.length) {
       const nextTool = tools[cursor]!;
       const nextMatched = matchSubagent ? matchSubagent(nextTool) : null;
-      const nextKind = resolveToolEffectiveKind(nextTool);
+      const nextKind = resolveToolDisplayKind(nextTool);
       const nextIntent = resolveToolRenderIntent(nextTool, nextMatched);
       const nextCanRollup =
         nextIntent === "exploration" &&
@@ -2423,7 +2444,7 @@ function diffVerb(
   isStreaming: boolean,
   hasBeforeOrUnified: boolean,
 ): string {
-  const lower = tool.name.trim().toLowerCase();
+  const lower = (tool.mcpTool ?? tool.name).trim().toLowerCase();
   const isWriteLike = WRITE_LIKE_TOOL_NAMES.has(lower) || !hasBeforeOrUnified;
   if (isStreaming) {
     return isWriteLike ? "正在写入" : "正在修改";
@@ -2463,36 +2484,50 @@ function parseMcpDisplay(tool: ToolCallItem): {
   readonly server?: string;
   readonly toolName: string;
 } {
-  if (tool.viewPayload?.kind === "mcp") {
+  if (
+    tool.viewPayload?.kind === "mcp" &&
+    tool.viewPayload.tool &&
+    !isLazyMcpToolName(tool.viewPayload.tool)
+  ) {
+    const server = tool.viewPayload.server ?? tool.mcpServer;
     return {
-      ...(tool.viewPayload.server ? { server: tool.viewPayload.server } : {}),
-      toolName: tool.viewPayload.tool || tool.name,
+      ...(server ? { server } : {}),
+      toolName: tool.viewPayload.tool,
     };
   }
-  if (tool.mcpServer || tool.mcpTool) {
-    return {
-      ...(tool.mcpServer ? { server: tool.mcpServer } : {}),
-      toolName: tool.mcpTool || tool.name,
-    };
-  }
-  const raw = tool.name.trim();
-  const lower = raw.toLowerCase();
-  if (lower.startsWith("mcp__")) {
-    const rest = raw.slice(5);
-    const sep = rest.indexOf("__");
-    if (sep > 0 && sep < rest.length - 2) {
-      return { server: rest.slice(0, sep), toolName: rest.slice(sep + 2) };
-    }
-  }
-  if (lower.startsWith("mcp:") || lower.startsWith("mcp/")) {
-    const sep = raw[3]!;
-    const rest = raw.slice(4);
-    const idx = rest.indexOf(sep);
-    if (idx > 0 && idx < rest.length - 1) {
-      return { server: rest.slice(0, idx), toolName: rest.slice(idx + 1) };
-    }
-  }
-  return { toolName: raw };
+  const parsed = parseMcpToolCall({
+    name: tool.name,
+    rawInput: tool.inputPreview,
+    explicitServer: tool.mcpServer,
+    explicitTool: tool.mcpTool,
+  });
+  return {
+    ...(parsed.mcpServer ? { server: parsed.mcpServer } : {}),
+    toolName: parsed.mcpTool || tool.name,
+  };
+}
+
+function McpOriginBadge({
+  server,
+  toolName,
+}: {
+  server?: string;
+  toolName?: string;
+}) {
+  const trimmed = server?.trim();
+  if (!trimmed) return null;
+  const title = toolName?.trim()
+    ? `MCP · ${trimmed} / ${toolName.trim()}`
+    : `MCP · ${trimmed}`;
+  return (
+    <span
+      className="tool-mcp-origin-badge mono"
+      data-testid="tool-mcp-origin-badge"
+      title={title}
+    >
+      {trimmed}
+    </span>
+  );
 }
 
 export interface ToolCardCommonProps {
@@ -2598,6 +2633,7 @@ export function ReadToolView({
           {lineRangeLabel && (
             <span className="tool-inline-metric mono tnum">{lineRangeLabel}</span>
           )}
+          <McpOriginBadge server={tool.mcpServer} toolName={tool.mcpTool} />
 
           <button
             type="button"
@@ -2753,6 +2789,7 @@ function SearchToolView({
             {payload?.scope && query && (
               <span className="tool-inline-hint mono">{payload.scope}</span>
             )}
+            <McpOriginBadge server={tool.mcpServer} toolName={tool.mcpTool} />
           </span>
           <span className="tool-spine-row-meta mono tnum">
             {countMetric && (
@@ -2936,6 +2973,7 @@ function WebToolView({
             <span className="tool-web-subject mono" title={payload?.url}>
               {subjectText}
             </span>
+            <McpOriginBadge server={tool.mcpServer} toolName={tool.mcpTool} />
           </span>
           <span className="tool-spine-row-meta mono tnum">
             {countMetric && (
@@ -3104,7 +3142,7 @@ export function ExplorationRollupRow({
       )}
     >
       {entry.tools.map((step) => {
-        const stepKind = resolveToolEffectiveKind(step);
+        const stepKind = resolveToolDisplayKind(step);
         const stepExpanded =
           stepExpandedMap[step.id] ??
           shouldAutoExpandStreamingTool(step, stepKind);
@@ -3258,6 +3296,8 @@ export function DiffToolCard({
               {displayPath}
             </button>
           )}
+
+          <McpOriginBadge server={tool.mcpServer} toolName={tool.mcpTool} />
 
           <button
             type="button"
@@ -3429,6 +3469,7 @@ export function DeleteMoveToolCard({
             {extraCount > 0 && (
               <span className="tool-inline-hint tnum">等 {entries.length} 项</span>
             )}
+            <McpOriginBadge server={tool.mcpServer} toolName={tool.mcpTool} />
           </span>
           <span className="tool-spine-row-meta mono tnum">
             {tool.status === "error" && (
@@ -3667,6 +3708,7 @@ export function TerminalToolCard({
                 <span className="tool-terminal-prompt">$</span> {commandText}
               </span>
             )}
+            <McpOriginBadge server={tool.mcpServer} toolName={tool.mcpTool} />
           </span>
           <span className="tool-spine-row-meta mono tnum">
             {nonZeroExit ? (
@@ -3808,7 +3850,7 @@ function SubagentStepItem({
     if (!nestedTool) return undefined;
     return resolveEffectiveViewPayload(
       nestedTool,
-      resolveToolEffectiveKind(nestedTool),
+      resolveToolDisplayKind(nestedTool),
     );
   }, [nestedTool]);
   const nestedExecLines = useMemo(() => {
@@ -4009,7 +4051,7 @@ export function SubagentDelegationBlock({
       return tool.nestedToolCalls.map((item) => ({
         id: item.id,
         name: item.name,
-        toolKind: resolveToolEffectiveKind(item),
+        toolKind: resolveToolDisplayKind(item),
         summary: item.brief?.trim() || item.summary,
         status: item.status,
         durationMs: item.durationMs,
@@ -4279,6 +4321,7 @@ export function TodoToolCard({
             <KindStrokeIcon kind="todo" size={12} status={tool.status} />
             <span className="tool-verb">更新计划</span>
             <span className="tool-inline-metric mono tnum">{progressLabel}</span>
+            <McpOriginBadge server={tool.mcpServer} toolName={tool.mcpTool} />
           </span>
           <span className="tool-spine-row-meta mono tnum">
             {tool.status === "error" && (
@@ -4464,6 +4507,7 @@ export function AskUserToolCard({
             {firstQuestion && (
               <span className="tool-row-summary">{firstQuestion}</span>
             )}
+            <McpOriginBadge server={tool.mcpServer} toolName={tool.mcpTool} />
           </span>
           <span className="tool-spine-row-meta mono tnum">
             <span className={`tool-qa-status ${answered ? "is-answered" : "is-pending"}`}>
@@ -4607,6 +4651,7 @@ export function SkillToolCard({
             <KindStrokeIcon kind="skill" size={12} status={tool.status} />
             <span className="tool-verb">加载技能</span>
             <span className="tool-skill-name mono">{skillName}</span>
+            <McpOriginBadge server={tool.mcpServer} toolName={tool.mcpTool} />
           </span>
           <span className="tool-spine-row-meta mono tnum">
             {tool.status === "error" && (
@@ -4673,23 +4718,38 @@ export function McpToolCard({
   }, [tool]);
 
   const { server, toolName } = parseMcpDisplay(tool);
-  const summary = tool.summary?.trim() ?? "";
-  const showSummary =
-    summary.length > 0 &&
-    summary.toLowerCase() !== toolName.toLowerCase() &&
-    summary.toLowerCase() !== tool.name.toLowerCase();
+  const iconKind: MetisToolKind = tool.mcpSemanticKind ?? "mcp";
+  const subtitle = tool.brief?.trim() || tool.summary?.trim() || "";
+  const showSubtitle =
+    subtitle.length > 0 &&
+    subtitle.toLowerCase() !== toolName.toLowerCase() &&
+    subtitle.toLowerCase() !== tool.name.toLowerCase();
 
-  const argsRecord = useMemo(
-    () => payload?.args ?? tryParseJsonRecord(tool.inputPreview) ?? undefined,
-    [payload?.args, tool.inputPreview],
-  );
+  const argsRecord = useMemo(() => {
+    if (payload?.args) {
+      return stripMcpSyntheticInputKeys(payload.args);
+    }
+    const rawRec = tryParseJsonRecord(tool.inputPreview);
+    if (!rawRec) return undefined;
+    const parsed = parseMcpToolCall({
+      name: tool.name,
+      structuredInput: rawRec,
+      explicitServer: tool.mcpServer,
+      explicitTool: tool.mcpTool,
+    });
+    const candidate = parsed.isLazyCall ? parsed.unwrappedInput : rawRec;
+    return (
+      stripMcpSyntheticInputKeys(candidate) ??
+      (parsed.isLazyCall ? {} : undefined)
+    );
+  }, [payload?.args, tool.inputPreview, tool.name, tool.mcpServer, tool.mcpTool]);
   const resultText =
     payload?.resultText ?? tool.outputTail ?? tool.outputPreview;
-  const hasDetail = Boolean(
-    (argsRecord && Object.keys(argsRecord).length > 0) ||
-      tool.inputPreview ||
-      resultText,
+  const hasArgs = Boolean(argsRecord && Object.keys(argsRecord).length > 0);
+  const hasRawFallbackInput = Boolean(
+    tool.inputPreview && argsRecord === undefined,
   );
+  const hasDetail = Boolean(hasArgs || hasRawFallbackInput || resultText);
 
   return (
     <CollapsibleSpineBlock
@@ -4715,12 +4775,14 @@ export function McpToolCard({
           <span className="tool-spine-row-main">
             {inlineChevron}
             <ToolStatusDot status={tool.status} />
-            <KindStrokeIcon kind="mcp" size={12} status={tool.status} />
+            <KindStrokeIcon kind={iconKind} size={12} status={tool.status} />
             <span className="tool-mcp-ident mono">
               {server && <span className="tool-mcp-server">{server} / </span>}
               <span className="tool-mcp-tool">{toolName}</span>
             </span>
-            {showSummary && <span className="tool-row-summary">{summary}</span>}
+            {showSubtitle && (
+              <span className="tool-row-summary">{subtitle}</span>
+            )}
           </span>
           <span className="tool-spine-row-meta mono tnum">
             {tool.status === "error" && (
@@ -4737,13 +4799,13 @@ export function McpToolCard({
         </button>
       )}
     >
-      {argsRecord && Object.keys(argsRecord).length > 0 ? (
+      {hasArgs && argsRecord ? (
         <StructuredKvTable
           label="参数"
           args={argsRecord}
           onOpenFile={onOpenFile}
         />
-      ) : tool.inputPreview ? (
+      ) : hasRawFallbackInput && tool.inputPreview ? (
         <ToolIoBlock
           label="参数"
           text={tool.inputPreview}

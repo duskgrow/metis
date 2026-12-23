@@ -283,6 +283,7 @@ export interface AcpToolCallSnapshot {
   readonly exitCode?: number
   readonly originChildDriverSessionId?: string
   readonly isSubagentTool?: boolean
+  readonly _meta?: Readonly<Record<string, unknown>>
 }
 
 export interface AcpTierInfo {
@@ -554,6 +555,7 @@ export interface AcpEngineDriver {
   readonly args: readonly string[]
   readonly preferredProtocolVersion?: AcpProtocolVersion
   readonly minRecommendedVersion?: string
+  readonly lastVerifiedVersion?: string
   readonly installDocsUrl?: string
   readonly installCommandHint?: string
   readonly maxMcpSchemaBytes?: number

@@ -12,6 +12,9 @@ import {
 import { readFile, readdir, rmdir, stat, unlink } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
 import {
+  BUILTIN_KNOWN_MCP_SERVERS,
+  isLazyMcpToolName,
+  isMcpPrefixedToolName,
   isSubagentToolName,
   parseMetisCompactionStatus,
   parseMetisElicitationAction,
@@ -48,7 +51,7 @@ import {
   type QuotaSnapshotStatus,
   type QuotaSourceKind,
 } from '@metis/protocol'
-import { resolveMetisAcpSessionsDir } from '@metis/dsh-adapter'
+import { resolveMetisAcpCwdDir, resolveMetisAcpSessionsDir } from '@metis/dsh-adapter'
 import {
   AuthTerminalManager,
   type AuthTerminalSpawnFn,
@@ -75,6 +78,7 @@ import {
   classifyAcpPermissionRequest,
   decideAcpPermission,
   legacyHostPermissionModeFromAcpMode,
+  parseAcpPermissionMcpCall,
   parseHostPermissionMode,
   type HostPermissionMode,
 } from './permission-policy.ts'
@@ -254,6 +258,7 @@ export interface AcpEngineSummary {
   readonly version?: string
   readonly versionWarning?: string
   readonly minRecommendedVersion?: string
+  readonly lastVerifiedVersion?: string
   readonly installDocsUrl?: string
   readonly installCommandHint?: string
   readonly capabilities?: AcpAgentCapabilities
@@ -536,6 +541,7 @@ export type ExecCommandFn = (
 export interface MetisAcpServiceOptions {
   readonly configFile: string
   readonly sessionsDir?: string
+  readonly sharedSpawnCwd?: string
   readonly now?: () => number
   readonly maxConcurrentTurns?: number
   readonly idleTimeoutMs?: number
@@ -647,6 +653,8 @@ interface TrackedSession {
   latestCursorId?: string
   additionalDirectories?: readonly string[]
   mcpServerNames?: readonly string[]
+  /** In-memory only: inline MCP specs passed at session create/fork; NEVER persisted or exposed (ADR 0011). */
+  inlineMcpServers?: readonly AcpMcpServerSpec[]
   artifacts?: readonly MetisSessionArtifact[]
   readonly events: AcpSessionEventEnvelope[]
   nextSeq: number
@@ -1370,6 +1378,36 @@ function normalizeAdditionalDirectories(
   return out
 }
 
+function cloneAcpMcpServerSpecs(
+  specs: readonly AcpMcpServerSpec[],
+): readonly AcpMcpServerSpec[] {
+  return specs.map((spec): AcpMcpServerSpec => {
+    if (spec.transport === 'http') {
+      return {
+        transport: 'http',
+        name: spec.name,
+        url: spec.url,
+        ...(spec.headers
+          ? { headers: spec.headers.map((h) => ({ name: h.name, value: h.value })) }
+          : {}),
+        ...(spec.estimatedSchemaBytes !== undefined
+          ? { estimatedSchemaBytes: spec.estimatedSchemaBytes }
+          : {}),
+      }
+    }
+    return {
+      ...(spec.transport ? { transport: spec.transport } : {}),
+      name: spec.name,
+      command: spec.command,
+      ...(spec.args ? { args: [...spec.args] } : {}),
+      ...(spec.env ? { env: spec.env.map((e) => ({ name: e.name, value: e.value })) } : {}),
+      ...(spec.estimatedSchemaBytes !== undefined
+        ? { estimatedSchemaBytes: spec.estimatedSchemaBytes }
+        : {}),
+    }
+  })
+}
+
 function filterMcpSpecsByCapabilities(
   specs: readonly AcpMcpServerSpec[],
   capabilities?: AcpAgentCapabilities,
@@ -1430,14 +1468,17 @@ export function toHostEngineCapabilities(
 
 function createProbeClientWithSpawn(
   spawnImpl: AcpSpawnFn,
+  ensureSpawnCwd?: () => string,
 ): NonNullable<MetisAcpServiceOptions['probeClient']> {
   return async (driver, commandOverride, env) => {
     const command = commandOverride?.trim() || driver.command
     const connected = await AcpClient.connectWithNegotiation(
       () => {
+        const cwd = ensureSpawnCwd?.()
         const child = spawnImpl({
           command,
           args: [...driver.args],
+          ...(cwd ? { cwd } : {}),
           ...(env ? { env } : {}),
         })
         return {
@@ -1469,6 +1510,7 @@ async function defaultProbeClient(
   driver: AcpEngineDriver,
   commandOverride?: string,
   env?: NodeJS.ProcessEnv,
+  ensureSpawnCwd?: () => string,
 ): Promise<{
   readonly capabilities: AcpAgentCapabilities
   readonly authMethods: readonly AcpAuthMethod[]
@@ -1476,7 +1518,9 @@ async function defaultProbeClient(
   const command = commandOverride?.trim() || driver.command
   const connected = await AcpClient.connectWithNegotiation(
     () => {
+      const cwd = ensureSpawnCwd?.()
       const child = spawn(command, [...driver.args], {
+        ...(cwd ? { cwd } : {}),
         stdio: ['pipe', 'pipe', 'pipe'],
         ...(env ? { env } : {}),
       })
@@ -2215,17 +2259,32 @@ function findEffortConfigOption(
   return options.find((opt) => opt.id === resolvedId)
 }
 
-function permissionGrantKeyForRequest(
-  req: AcpPermissionRequest,
-  actionClass: ReturnType<typeof classifyAcpPermissionRequest>,
-): string {
+export function permissionGrantKeyForRequest(
+  req: Pick<AcpPermissionRequest, 'toolKind' | 'toolName' | 'title' | 'raw'>,
+  knownMcpServers?: readonly string[],
+  actionClass?: ReturnType<typeof classifyAcpPermissionRequest>,
+): string | null {
   const raw = isRec(req.raw) ? req.raw : {}
   const toolCall = isRec(raw.toolCall) ? raw.toolCall : {}
   const toolName = optStr(req.toolName) ?? optStr(toolCall.name)
+  const parsedMcp = parseAcpPermissionMcpCall(req, {
+    ...(knownMcpServers ? { knownMcpServers } : {}),
+  })
+  if (parsedMcp.isMcp) {
+    if (parsedMcp.mcpServer && parsedMcp.mcpTool) {
+      return `mcp:${parsedMcp.mcpServer.toLowerCase()}:${parsedMcp.mcpTool.toLowerCase()}`
+    }
+    if (!parsedMcp.isLazyCall && toolName && isMcpPrefixedToolName(toolName)) {
+      return `tool:${toolName.toLowerCase()}`
+    }
+    return null
+  }
   if (toolName) return `tool:${toolName.toLowerCase()}`
   const toolKind = optStr(req.toolKind) ?? optStr(toolCall.kind)
   if (toolKind) return `kind:${toolKind.toLowerCase()}`
-  return `class:${actionClass}`
+  const title = optStr(req.title) ?? optStr(toolCall.title)
+  if (title) return `title:${title.toLowerCase()}`
+  return actionClass ? `class:${actionClass}` : null
 }
 
 function permissionOptionLooksAllowed(
@@ -2590,6 +2649,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   readonly protocol = 'acp' as const
   private readonly configFile: string
   private readonly sessionsDir: string
+  private readonly sharedSpawnCwd: string
   private readonly now: () => number
   private readonly execCommand: ExecCommandFn
   private readonly probeClient: NonNullable<MetisAcpServiceOptions['probeClient']>
@@ -2627,11 +2687,19 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.sessionsDir = options.sessionsDir
       ? resolve(options.sessionsDir)
       : resolveMetisAcpSessionsDir(dirname(resolve(options.configFile)))
+    const trimmedSharedCwd = options.sharedSpawnCwd?.trim()
+    this.sharedSpawnCwd = trimmedSharedCwd
+      ? resolve(trimmedSharedCwd)
+      : resolveMetisAcpCwdDir(dirname(resolve(options.configFile)))
     this.now = options.now ?? (() => Date.now())
     this.execCommand = options.execCommand ?? defaultExecCommand
+    const ensureSpawnCwd = (): string => this.ensureSharedSpawnCwd()
     this.probeClient =
       options.probeClient ??
-      (options.spawnImpl ? createProbeClientWithSpawn(options.spawnImpl) : defaultProbeClient)
+      (options.spawnImpl
+        ? createProbeClientWithSpawn(options.spawnImpl, ensureSpawnCwd)
+        : (driver, commandOverride, env) =>
+            defaultProbeClient(driver, commandOverride, env, ensureSpawnCwd))
     this.userShellPathResolver = options.resolveUserShellPath ?? resolveUserShellPath
     this.agyBrainDir = options.agyBrainDir
     this.agyArtifactReader = createAgyBrainArtifactReader(options.agyBrainDir)
@@ -2662,6 +2730,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       new AcpSupervisor({
         maxConcurrentTurns: options.maxConcurrentTurns ?? 3,
         idleTimeoutMs: options.idleTimeoutMs ?? 15 * 60 * 1000,
+        sharedSpawnCwd: this.sharedSpawnCwd,
         now: this.now,
         spawnImpl: options.spawnImpl,
         onEvent: (sessionKey, event) => this.handleSessionEvent(sessionKey, event),
@@ -2681,6 +2750,11 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   /** Return the shared in-process wakeup bus for session event long-polling. */
   getEventBus(): SessionEventBus {
     return this.eventBus
+  }
+
+  private ensureSharedSpawnCwd(): string {
+    mkdirSync(this.sharedSpawnCwd, { recursive: true, mode: 0o700 })
+    return this.sharedSpawnCwd
   }
 
   /** Whether the async persisted session warm-up has finished. */
@@ -4082,6 +4156,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
     let resolvedMcpSpecs: readonly AcpMcpServerSpec[] | undefined
     let persistedMcpServerNames: readonly string[] | undefined
+    let retainedInlineMcpServers: readonly AcpMcpServerSpec[] | undefined
 
     if (params.mcpServerNames !== undefined) {
       const requestedNames = normalizeMcpServerNames(params.mcpServerNames)
@@ -4094,9 +4169,11 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         }
       }
     } else if (params.mcpServers !== undefined) {
-      const filtered = filterMcpSpecsByCapabilities(params.mcpServers, cachedCaps)
+      const cloned = cloneAcpMcpServerSpecs(params.mcpServers)
+      const filtered = filterMcpSpecsByCapabilities(cloned, cachedCaps)
       if (filtered.length > 0) {
         resolvedMcpSpecs = filtered
+        retainedInlineMcpServers = cloneAcpMcpServerSpecs(filtered)
       }
     } else {
       const defaultNames = normalizeMcpServerNames(
@@ -4171,6 +4248,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         : {}),
       ...(persistedMcpServerNames && persistedMcpServerNames.length > 0
         ? { mcpServerNames: persistedMcpServerNames }
+        : {}),
+      ...(retainedInlineMcpServers && retainedInlineMcpServers.length > 0
+        ? { inlineMcpServers: retainedInlineMcpServers }
         : {}),
       configOptions: created.configOptions,
       availableCommands: created.availableCommands,
@@ -5246,22 +5326,35 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       opts?.additionalDirectories ?? tracked.additionalDirectories,
       resolvedCwd,
     )
-    const requestedForkMcpServerNames =
-      opts?.mcpServers !== undefined ? undefined : tracked.mcpServerNames
-    let forkedMcpServers: readonly AcpMcpServerSpec[] | undefined = opts?.mcpServers
+    const forkCapabilities =
+      tracked.capabilities ?? this.engineCache.get(driver.id)?.capabilities
+    let forkedMcpServers: readonly AcpMcpServerSpec[] | undefined
     let persistedForkMcpServerNames: readonly string[] | undefined
-    if (
-      forkedMcpServers === undefined &&
-      requestedForkMcpServerNames &&
-      requestedForkMcpServerNames.length > 0
-    ) {
-      const resolvedSpecs = await this.mcpCatalogProvider.resolveServerSpecs(
-        requestedForkMcpServerNames,
-      )
+    let forkedInlineMcpServers: readonly AcpMcpServerSpec[] | undefined
+
+    if (opts?.mcpServers !== undefined) {
       const filtered = filterMcpSpecsByCapabilities(
-        resolvedSpecs,
-        tracked.capabilities ?? this.engineCache.get(driver.id)?.capabilities,
+        cloneAcpMcpServerSpecs(opts.mcpServers),
+        forkCapabilities,
       )
+      forkedMcpServers = filtered
+      if (filtered.length > 0) {
+        forkedInlineMcpServers = cloneAcpMcpServerSpecs(filtered)
+      }
+    } else if (tracked.inlineMcpServers && tracked.inlineMcpServers.length > 0) {
+      const filtered = filterMcpSpecsByCapabilities(
+        cloneAcpMcpServerSpecs(tracked.inlineMcpServers),
+        forkCapabilities,
+      )
+      if (filtered.length > 0) {
+        forkedMcpServers = filtered
+        forkedInlineMcpServers = cloneAcpMcpServerSpecs(filtered)
+      }
+    } else if (tracked.mcpServerNames && tracked.mcpServerNames.length > 0) {
+      const resolvedSpecs = await this.mcpCatalogProvider.resolveServerSpecs(
+        tracked.mcpServerNames,
+      )
+      const filtered = filterMcpSpecsByCapabilities(resolvedSpecs, forkCapabilities)
       if (filtered.length > 0) {
         forkedMcpServers = filtered
         persistedForkMcpServerNames = normalizeMcpServerNames(filtered.map((s) => s.name))
@@ -5386,6 +5479,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
       ...(persistedForkMcpServerNames && persistedForkMcpServerNames.length > 0
         ? { mcpServerNames: [...persistedForkMcpServerNames] }
+        : {}),
+      ...(forkedInlineMcpServers && forkedInlineMcpServers.length > 0
+        ? { inlineMcpServers: forkedInlineMcpServers }
         : {}),
       configOptions: effectiveConfigOptions,
       availableCommands: effectiveCommands,
@@ -5608,7 +5704,25 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         tracked.capabilities ?? this.engineCache.get(driver.id)?.capabilities
 
       let resolvedMcpSpecs: readonly AcpMcpServerSpec[] | undefined
-      if (tracked.mcpServerNames && tracked.mcpServerNames.length > 0) {
+      if (tracked.inlineMcpServers && tracked.inlineMcpServers.length > 0) {
+        const filtered = filterMcpSpecsByCapabilities(
+          cloneAcpMcpServerSpecs(tracked.inlineMcpServers),
+          knownCapabilities,
+        )
+        if (filtered.length > 0) {
+          if (driver.maxMcpSchemaBytes !== undefined) {
+            const budgetCheck = validateMcpBudget(filtered, driver.maxMcpSchemaBytes)
+            if (!budgetCheck.ok) {
+              throw new JsonRpcError(
+                -32602,
+                `MCP schema budget exceeded for ${driver.id}: ${budgetCheck.totalBytes}B > ${budgetCheck.maxBytes}B`,
+                budgetCheck,
+              )
+            }
+          }
+          resolvedMcpSpecs = filtered
+        }
+      } else if (tracked.mcpServerNames && tracked.mcpServerNames.length > 0) {
         const hostSpecs = await this.mcpCatalogProvider.resolveServerSpecs(tracked.mcpServerNames)
         const filtered = filterMcpSpecsByCapabilities(hostSpecs, knownCapabilities)
         if (filtered.length > 0) {
@@ -7246,6 +7360,65 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.scheduleSessionFlush(target.sessionId)
   }
 
+  private enrichPermissionRequestFromTrackedToolCall(
+    tracked: TrackedSession,
+    req: AcpPermissionRequest,
+  ): AcpPermissionRequest {
+    const toolCallId = optStr(req.toolCallId)
+    if (!toolCallId) return req
+    let priorTool: AcpEnrichedToolCallSnapshot | undefined
+    for (let i = tracked.events.length - 1; i >= 0; i -= 1) {
+      const ev = tracked.events[i]?.event
+      if (ev?.kind === 'tool_call' && ev.tool.toolCallId === toolCallId) {
+        priorTool = ev.tool
+        break
+      }
+    }
+    if (!priorTool) return req
+    const raw = isRec(req.raw) ? req.raw : {}
+    const rawToolCall = isRec(raw.toolCall) ? raw.toolCall : {}
+    const resolvedToolName =
+      optStr(req.toolName) ?? optStr(rawToolCall.name) ?? optStr(priorTool.name)
+    const resolvedTitle =
+      optStr(req.title) ?? optStr(rawToolCall.title) ?? optStr(priorTool.title)
+    const resolvedToolKind =
+      optStr(req.toolKind) ?? optStr(rawToolCall.kind) ?? optStr(priorTool.kind)
+    const priorMeta = isRec(priorTool._meta) ? priorTool._meta : undefined
+    const rawToolCallMeta = isRec(rawToolCall._meta) ? rawToolCall._meta : undefined
+    const mergedToolCall: Record<string, unknown> = {
+      ...rawToolCall,
+      ...(optStr(rawToolCall.name) === undefined && optStr(priorTool.name) !== undefined
+        ? { name: optStr(priorTool.name) }
+        : {}),
+      ...(optStr(rawToolCall.title) === undefined && optStr(priorTool.title) !== undefined
+        ? { title: optStr(priorTool.title) }
+        : {}),
+      ...(optStr(rawToolCall.kind) === undefined && optStr(priorTool.kind) !== undefined
+        ? { kind: optStr(priorTool.kind) }
+        : {}),
+      ...(rawToolCall.rawInput === undefined &&
+      raw.rawInput === undefined &&
+      priorTool.rawInput !== undefined
+        ? { rawInput: priorTool.rawInput }
+        : {}),
+      ...(priorMeta
+        ? {
+            _meta: rawToolCallMeta ? { ...priorMeta, ...rawToolCallMeta } : priorMeta,
+          }
+        : {}),
+    }
+    return {
+      ...req,
+      ...(resolvedToolName ? { toolName: resolvedToolName } : {}),
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
+      ...(resolvedToolKind ? { toolKind: resolvedToolKind } : {}),
+      raw: {
+        ...raw,
+        toolCall: mergedToolCall,
+      },
+    }
+  }
+
   private handlePermissionRequest(
     sessionKey: string,
     req: AcpPermissionRequest,
@@ -7254,13 +7427,19 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (!tracked) {
       return Promise.resolve({ outcome: { outcome: 'cancelled' } })
     }
-    const actionClass = classifyAcpPermissionRequest(req)
+    const effectiveReq = this.enrichPermissionRequestFromTrackedToolCall(tracked, req)
+    const knownMcpServers = normalizeMcpServerNames([
+      ...(tracked.mcpServerNames ?? []),
+      ...(tracked.inlineMcpServers?.map((s) => s.name) ?? []),
+      ...BUILTIN_KNOWN_MCP_SERVERS,
+    ])
+    const actionClass = classifyAcpPermissionRequest(effectiveReq, { knownMcpServers })
     let decision = decideAcpPermission(
       this.resolvePermissionMode(tracked),
       actionClass,
     )
-    const grantKey = permissionGrantKeyForRequest(req, actionClass)
-    if (decision === 'ask' && this.hasSessionPermissionGrant(tracked, grantKey)) {
+    const grantKey = permissionGrantKeyForRequest(effectiveReq, knownMcpServers, actionClass)
+    if (decision === 'ask' && grantKey && this.hasSessionPermissionGrant(tracked, grantKey)) {
       decision = 'allow'
     }
     if (decision === 'allow') {
@@ -7278,11 +7457,23 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
     const ts = this.now()
     const requestId = randomUUID()
+    const parsedMcp = parseAcpPermissionMcpCall(effectiveReq, { knownMcpServers })
+    let resolvedTitle = optStr(effectiveReq.title)
+    const isGenericMcpTitle =
+      !resolvedTitle ||
+      isLazyMcpToolName(resolvedTitle) ||
+      /^mcp\s+tool\b/i.test(resolvedTitle)
+    if (parsedMcp.isMcp && parsedMcp.mcpServer && parsedMcp.mcpTool && isGenericMcpTitle) {
+      const baseLabel = `${parsedMcp.mcpServer} / ${parsedMcp.mcpTool}`
+      resolvedTitle = parsedMcp.toolSummary
+        ? `${baseLabel} — ${parsedMcp.toolSummary}`
+        : baseLabel
+    }
     const view: AcpPendingPermissionView = {
       requestId,
       sessionId: sessionKey,
       ...(req.toolCallId ? { toolCallId: req.toolCallId } : {}),
-      ...(req.title ? { title: req.title } : {}),
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
       options: req.options,
       createdAtMs: ts,
     }
@@ -7293,7 +7484,11 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       tracked.state = 'requires_action'
     }
     return new Promise<AcpPermissionResponse>((resolve) => {
-      tracked.pendingPermissions.set(requestId, { view, grantKey, resolve })
+      tracked.pendingPermissions.set(requestId, {
+        view,
+        ...(grantKey ? { grantKey } : {}),
+        resolve,
+      })
       this.eventBus.notify(sessionKey)
     })
   }
@@ -7617,6 +7812,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(cache?.version ? { version: cache.version } : {}),
       ...(cache?.versionWarning ? { versionWarning: cache.versionWarning } : {}),
       ...(driver.minRecommendedVersion ? { minRecommendedVersion: driver.minRecommendedVersion } : {}),
+      ...(driver.lastVerifiedVersion ? { lastVerifiedVersion: driver.lastVerifiedVersion } : {}),
       ...(driver.installDocsUrl ? { installDocsUrl: driver.installDocsUrl } : {}),
       ...(driver.installCommandHint ? { installCommandHint: driver.installCommandHint } : {}),
       ...(cache?.capabilities

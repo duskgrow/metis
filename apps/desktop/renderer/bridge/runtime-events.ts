@@ -79,6 +79,7 @@ import {
 import { nextSeqFor } from "./snapshot-utils";
 import {
   classifySlashCommandCategory,
+  collectDesktopKnownMcpServers,
   enrichToolCallFields,
 } from "./tool-call-classifier";
 import {
@@ -1379,6 +1380,9 @@ function mergeNestedToolCall(
       ...(incoming.mcpTool ?? prev.mcpTool
         ? { mcpTool: incoming.mcpTool ?? prev.mcpTool }
         : {}),
+      ...(incoming.mcpSemanticKind ?? prev.mcpSemanticKind
+        ? { mcpSemanticKind: incoming.mcpSemanticKind ?? prev.mcpSemanticKind }
+        : {}),
     };
     if (mergedStreaming === true) nextItem.streaming = true;
     else delete nextItem.streaming;
@@ -2032,6 +2036,7 @@ function applyToolCallEvent(
 ): boolean {
   const { state, session, nodeId, sessionId, track, nowMs, isHistoricalReplay } =
     ctx;
+  const knownMcpServers = collectDesktopKnownMcpServers(state, nodeId, session);
   const list = getOrCreateMessageList(state, sessionId);
   const found = findMessageWithToolCall(list, event.callId);
 
@@ -2233,6 +2238,10 @@ function applyToolCallEvent(
       command: event.command,
       mcpServer: event.mcpServer,
       mcpTool: event.mcpTool,
+      ...(event.mcpSemanticKind
+        ? { mcpSemanticKind: event.mcpSemanticKind }
+        : {}),
+      knownMcpServers,
       existing: prevNestedTool,
     });
 
@@ -2310,6 +2319,9 @@ function applyToolCallEvent(
         ? { mcpServer: childEnriched.mcpServer }
         : {}),
       ...(childEnriched.mcpTool ? { mcpTool: childEnriched.mcpTool } : {}),
+      ...(childEnriched.mcpSemanticKind
+        ? { mcpSemanticKind: childEnriched.mcpSemanticKind }
+        : {}),
       ...(childEnriched.parentToolCallId
         ? { parentToolCallId: childEnriched.parentToolCallId }
         : {}),
@@ -2351,10 +2363,22 @@ function applyToolCallEvent(
       mergedStep?.toolKind ?? prevNestedTool?.toolKind ?? childEnriched.toolKind;
     const resolvedChildName =
       mergedStep?.name ?? prevNestedTool?.name ?? childName;
+    const resolvedChildMcpServer =
+      childEnriched.mcpServer ?? prevNestedTool?.mcpServer;
+    const resolvedChildMcpTool =
+      childEnriched.mcpTool ?? prevNestedTool?.mcpTool;
+    const resolvedChildMcpSemanticKind =
+      childEnriched.mcpSemanticKind ?? prevNestedTool?.mcpSemanticKind;
     if (
       !isHistoricalReplay &&
       newlyCompleted &&
-      isFileModifyingToolName(resolvedChildName, resolvedChildKind)
+      isFileModifyingToolName(resolvedChildName, resolvedChildKind, {
+        ...(resolvedChildMcpServer ? { mcpServer: resolvedChildMcpServer } : {}),
+        ...(resolvedChildMcpTool ? { mcpTool: resolvedChildMcpTool } : {}),
+        ...(resolvedChildMcpSemanticKind
+          ? { mcpSemanticKind: resolvedChildMcpSemanticKind }
+          : {}),
+      })
     ) {
       bumpDiffRevision(state, session?.hostId || nodeId, session?.cwd);
     }
@@ -2511,6 +2535,10 @@ function applyToolCallEvent(
     command: event.command,
     mcpServer: event.mcpServer,
     mcpTool: event.mcpTool,
+    ...(event.mcpSemanticKind
+      ? { mcpSemanticKind: event.mcpSemanticKind }
+      : {}),
+    knownMcpServers,
     existing,
   });
 
@@ -2594,6 +2622,9 @@ function applyToolCallEvent(
     ...(enriched.command ? { command: enriched.command } : {}),
     ...(enriched.mcpServer ? { mcpServer: enriched.mcpServer } : {}),
     ...(enriched.mcpTool ? { mcpTool: enriched.mcpTool } : {}),
+    ...(enriched.mcpSemanticKind
+      ? { mcpSemanticKind: enriched.mcpSemanticKind }
+      : {}),
     ...(enriched.parentToolCallId
       ? { parentToolCallId: enriched.parentToolCallId }
       : {}),
@@ -2631,7 +2662,13 @@ function applyToolCallEvent(
   if (
     !isHistoricalReplay &&
     newlyCompleted &&
-    isFileModifyingToolName(nextTool.name, enriched.toolKind)
+    isFileModifyingToolName(nextTool.name, enriched.toolKind, {
+      ...(enriched.mcpServer ? { mcpServer: enriched.mcpServer } : {}),
+      ...(enriched.mcpTool ? { mcpTool: enriched.mcpTool } : {}),
+      ...(enriched.mcpSemanticKind
+        ? { mcpSemanticKind: enriched.mcpSemanticKind }
+        : {}),
+    })
   ) {
     bumpDiffRevision(state, session?.hostId || nodeId, session?.cwd);
   }

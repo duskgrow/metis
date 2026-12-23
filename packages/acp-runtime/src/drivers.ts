@@ -16,6 +16,14 @@ import type {
   QuotaProbeResult,
 } from './types.ts'
 
+/**
+ * Guardrail schema byte budget for MCP servers attached to `agy` ACP sessions.
+ *
+ * Since `agy 1.5.26+`, `session/new` MCP servers default to lazy loading
+ * (`call_mcp_tool`), while eager MCP tools (`_meta.antigravity.eagerMcpServers` /
+ * `antigravity/alwaysLoad`) share a 20,000-token customization budget. Metis keeps
+ * this 12 KiB guardrail to prevent eager tool schemas from crowding that budget.
+ */
 export const DEFAULT_AGY_MCP_SCHEMA_BUDGET_BYTES = 12 * 1024
 
 export function compareSemver(a: string, b: string): number {
@@ -664,12 +672,25 @@ const DEFAULT_EFFORT_CONFIG_IDS: readonly string[] = [
   'variant',
 ]
 
+/**
+ * Built-in driver for Google Antigravity (`agy acp`).
+ *
+ * - `args: ['acp']` runs the default built-in agent (preserving manual `/compact`
+ *   and the full built-in + skill slash-command surface). Note: the historical
+ *   custom `--agent` 4x quota multiplier was reverted server-side on 2026-11-30
+ *   (verified 1.0x parity on 1.5.32 and 1.6.2), though `--agent` still omits
+ *   manual `/compact` (`#1472`) while retaining automatic compaction.
+ * - `supportsSharedProcess: true` relies on `AcpSupervisor`'s dedicated empty
+ *   `sharedSpawnCwd` (`$METIS_HOME/acp-cwd`) so `$HOME` or `/tmp` do not leak
+ *   into `agy`'s `workspacePaths`.
+ */
 export const AGY_DRIVER: AcpEngineDriver = {
   id: 'agy',
   displayName: 'Google Antigravity',
   command: 'agy',
   args: ['acp'],
-  minRecommendedVersion: '1.5.27',
+  minRecommendedVersion: '1.6.2',
+  lastVerifiedVersion: '1.6.2',
   installDocsUrl: 'https://antigravity.google/docs/getting-started?tab=cli',
   installCommandHint: 'agy --version',
   maxMcpSchemaBytes: DEFAULT_AGY_MCP_SCHEMA_BUDGET_BYTES,

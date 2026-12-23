@@ -1178,3 +1178,114 @@ test("9. extractPartialJsonStrings handles pathological nesting, huge inputs, an
   assert.equal(hugeRes.path, "src/big.ts");
   assert.equal((hugeRes.content?.length ?? 0) <= 256 * 1024, true);
 });
+
+test("10. Wave 2B: streaming call_mcp_tool extracts ServerName/ToolName/Arguments progressively, strips synthetic keys, and upgrades streaming edits", () => {
+  // 1. Generic streaming call_mcp_tool: extracts ServerName/ToolName & nested Arguments, strips toolSummary/wrapper keys
+  const genericStreaming = buildStreamingToolViewPayload(
+    "call_mcp_tool",
+    '{"toolSummary":"Echo greeting","ServerName":"probe_mcp","ToolName":"echo","Arguments":{"message":"hello wor',
+    "mcp",
+    { knownMcpServers: ["probe_mcp"] },
+  );
+  assert.ok(genericStreaming && genericStreaming.kind === "mcp");
+  assert.equal(genericStreaming.server, "probe_mcp");
+  assert.equal(genericStreaming.tool, "echo");
+  assert.deepEqual(genericStreaming.args, { message: "hello wor" });
+  assert.equal("toolSummary" in (genericStreaming.args ?? {}), false);
+  assert.equal("ServerName" in (genericStreaming.args ?? {}), false);
+
+  // 2. Underscore-named streaming MCP tool disambiguates via knownMcpServers and strips toolSummary
+  const prefixedStreaming = buildStreamingToolViewPayload(
+    "mcp_probe_mcp_echo",
+    '{"toolSummary":"Ping","input":"raw-payload',
+    "mcp",
+    { knownMcpServers: ["probe_mcp"] },
+  );
+  assert.ok(prefixedStreaming && prefixedStreaming.kind === "mcp");
+  assert.equal(prefixedStreaming.server, "probe_mcp");
+  assert.equal(prefixedStreaming.tool, "echo");
+  assert.deepEqual(prefixedStreaming.args, { input: "raw-payload" });
+
+  // 3. Streaming call_mcp_tool with mcpSemanticKind === "edit":
+  // Before content arrives -> falls back to unwrapped mcp payload
+  const editBeforeContent = buildStreamingToolViewPayload(
+    "call_mcp_tool",
+    '{"ServerName":"fs","ToolName":"write_file","Arguments":{"path":"src/live-mcp.ts"',
+    "mcp",
+    { mcpSemanticKind: "edit" },
+  );
+  assert.ok(editBeforeContent && editBeforeContent.kind === "mcp");
+  assert.equal(editBeforeContent.server, "fs");
+  assert.equal(editBeforeContent.tool, "write_file");
+  assert.deepEqual(editBeforeContent.args, { path: "src/live-mcp.ts" });
+
+  // Once path + content arrive -> synthesizes progressive edit payload
+  const editWithContent = buildStreamingToolViewPayload(
+    "call_mcp_tool",
+    '{"ServerName":"fs","ToolName":"write_file","toolSummary":"Write live-mcp.ts","Arguments":{"path":"src/live-mcp.ts","content":"export const a = 1;\\nexport const b = 2;',
+    "mcp",
+    { mcpSemanticKind: "edit" },
+  );
+  assert.ok(editWithContent && editWithContent.kind === "edit");
+  assert.equal(editWithContent.path, "src/live-mcp.ts");
+  assert.equal(editWithContent.after, "export const a = 1;\nexport const b = 2;");
+  assert.equal(editWithContent.added, 2);
+  assert.equal(editWithContent.removed, 0);
+
+  // 4. End-to-end tool-call-delta streaming of call_mcp_tool through applyElectronStreamBatch
+  const state = makeTestState("s-mcp-delta-1", "deepseek");
+  state.mcpCatalogByNode = {
+    local: {
+      servers: [{ name: "fs", transport: "stdio", enabled: true }],
+      engines: {},
+    },
+  };
+  const chunks = [
+    {
+      type: "tool-call-delta",
+      index: 0,
+      id: "call_mcp_edit_1",
+      name: "call_mcp_tool",
+      argumentsDelta:
+        '{"toolSummary":"Create hello.ts","ServerName":"fs","ToolName":"write_file","Arguments":{"path":"src/hello.ts",',
+    },
+    {
+      type: "tool-call-delta",
+      index: 0,
+      argumentsDelta: '"content":"export const hello = 1;\\nexport const world = 2;\\n"}}',
+    },
+  ];
+
+  for (let i = 0; i < chunks.length; i += 1) {
+    applyElectronStreamBatch(
+      {
+        seq: i + 1,
+        flushedAt: 2000 + i * 20,
+        events: [
+          {
+            type: "conversation.delta",
+            nodeId: "local",
+            sessionId: "s-mcp-delta-1",
+            timestamp: 2000 + i * 20,
+            payload: { deltaKind: "tool-call", tool: chunks[i] },
+          },
+        ],
+      },
+      state,
+      noopStreamHooks,
+    );
+  }
+
+  const tc = state.messagesBySession["s-mcp-delta-1"]?.[0]?.toolCalls?.[0];
+  assert.ok(tc);
+  assert.equal(tc.toolKind, "mcp");
+  assert.equal(tc.mcpServer, "fs");
+  assert.equal(tc.mcpTool, "write_file");
+  assert.equal(tc.mcpSemanticKind, "edit");
+  assert.equal(tc.brief, "Create hello.ts");
+  assert.equal(tc.viewPayload?.kind, "edit");
+  if (tc.viewPayload?.kind === "edit") {
+    assert.equal(tc.viewPayload.path, "src/hello.ts");
+    assert.equal(tc.viewPayload.added, 2);
+  }
+});

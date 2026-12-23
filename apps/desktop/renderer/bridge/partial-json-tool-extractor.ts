@@ -1,7 +1,12 @@
 import {
+  MCP_SYNTHETIC_INPUT_KEYS,
+  classifyMcpSemanticKind,
   classifyMetisToolKind,
   extractToolBrief,
+  isLazyMcpToolName,
+  parseMcpToolCall,
   parseMetisToolViewPayload,
+  stripMcpSyntheticInputKeys,
   stripToolNamespace,
   type MetisToolKind,
   type MetisToolViewPayload,
@@ -11,6 +16,24 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
   "__proto__",
   "constructor",
   "prototype",
+]);
+
+const LAZY_MCP_ARGS_KEYS: ReadonlySet<string> = new Set([
+  "Arguments",
+  "arguments",
+  "args",
+  "input",
+]);
+
+const LAZY_MCP_WRAPPER_KEYS: ReadonlySet<string> = new Set([
+  "ServerName",
+  "serverName",
+  "server_name",
+  "ToolName",
+  "toolName",
+  "tool_name",
+  "Arguments",
+  "arguments",
 ]);
 
 const HEX_4_RE = /^[0-9a-fA-F]{4}$/;
@@ -345,6 +368,105 @@ export function extractPartialJsonStrings(
   return { ...out };
 }
 
+/**
+ * Leniently scan an incomplete or truncated JSON object and extract top-level
+ * string fields from the first nested object (or stringified JSON object) whose
+ * property name is in `targetKeys` (e.g. `call_mcp_tool`'s `"Arguments": { ... }`).
+ */
+export function extractPartialNestedJsonStrings(
+  partialJson: string,
+  targetKeys: ReadonlySet<string> = LAZY_MCP_ARGS_KEYS,
+): Readonly<Record<string, string>> {
+  if (typeof partialJson !== "string" || partialJson.length === 0) {
+    return {};
+  }
+
+  let input =
+    partialJson.length > MAX_PARTIAL_JSON_SCAN_CHARS
+      ? partialJson.slice(0, MAX_PARTIAL_JSON_SCAN_CHARS)
+      : partialJson;
+  const trimmedEnd = input.trimEnd();
+  if (!trimmedEnd.endsWith("}") && trimmedEnd.endsWith("…")) {
+    input = trimmedEnd.slice(0, -1);
+  }
+
+  let i = skipWs(input, 0);
+  const len = input.length;
+  if (i >= len || input[i] !== "{") {
+    return {};
+  }
+  i += 1;
+
+  let fieldCount = 0;
+  while (i < len && fieldCount < MAX_EXTRACTED_FIELDS) {
+    i = skipWs(input, i);
+    while (i < len && input[i] === ",") {
+      i = skipWs(input, i + 1);
+    }
+    if (i >= len || input[i] === "}") {
+      break;
+    }
+    if (input[i] !== '"') {
+      break;
+    }
+
+    const keyRes = readLenientJsonString(input, i);
+    if (!keyRes.closed) {
+      break;
+    }
+    const key = keyRes.value;
+    fieldCount += 1;
+    i = skipWs(input, keyRes.nextIndex);
+    if (i >= len || input[i] !== ":") {
+      break;
+    }
+    i = skipWs(input, i + 1);
+    if (i >= len) {
+      break;
+    }
+
+    const ch = input[i]!;
+    if (targetKeys.has(key)) {
+      if (ch === "{") {
+        return extractPartialJsonStrings(input.slice(i));
+      }
+      if (ch === '"') {
+        const valRes = readLenientJsonString(input, i);
+        const decoded = valRes.value.trimStart();
+        if (decoded.startsWith("{")) {
+          return extractPartialJsonStrings(decoded);
+        }
+        if (!valRes.closed) break;
+        i = valRes.nextIndex;
+        continue;
+      }
+    }
+
+    if (ch === '"') {
+      const valRes = readLenientJsonString(input, i);
+      if (!valRes.closed) break;
+      i = valRes.nextIndex;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      const skipped = skipBalancedContainer(input, i);
+      if (!skipped.closed) break;
+      i = skipped.nextIndex;
+      continue;
+    }
+    while (
+      i < len &&
+      input[i] !== "," &&
+      input[i] !== "}" &&
+      !isWhitespace(input.charCodeAt(i))
+    ) {
+      i += 1;
+    }
+  }
+
+  return {};
+}
+
 function firstNonEmpty(
   fields: Readonly<Record<string, string>>,
   keys: readonly string[],
@@ -514,6 +636,125 @@ function deriveSkillNameFromPath(path: string | undefined): string | undefined {
   return undefined;
 }
 
+export interface BuildStreamingToolViewPayloadOptions {
+  readonly mcpServer?: string;
+  readonly mcpTool?: string;
+  readonly mcpSemanticKind?: MetisToolKind;
+  readonly knownMcpServers?: readonly string[];
+}
+
+function buildStreamingEditPayload(
+  lowerToolName: string,
+  fields: Readonly<Record<string, string>>,
+  path: string | undefined,
+  rawPartialJson: string | undefined,
+  requireContentOrDiff: boolean,
+): MetisToolViewPayload | undefined {
+  const isPatchTool = lowerToolName === "apply_patch" || lowerToolName === "patch";
+  let unified = firstDefined(fields, ["unified", "diff", "patch"]);
+  if (unified === undefined && isPatchTool) {
+    unified = firstDefined(fields, ["input"]);
+  }
+  if (
+    unified === undefined &&
+    rawPartialJson !== undefined &&
+    !rawPartialJson.trimStart().startsWith("{")
+  ) {
+    const trimmedStart = rawPartialJson.trimStart();
+    if (
+      isPatchTool ||
+      trimmedStart.startsWith("*** ") ||
+      trimmedStart.startsWith("diff --git ") ||
+      trimmedStart.startsWith("--- ") ||
+      trimmedStart.includes("@@ ")
+    ) {
+      const trimmedEnd = rawPartialJson.trimEnd();
+      unified =
+        !trimmedEnd.endsWith("*** End Patch") && trimmedEnd.endsWith("…")
+          ? trimmedEnd.slice(0, -1)
+          : rawPartialJson;
+    }
+  }
+
+  if (unified !== undefined && unified.trim().length > 0) {
+    const counts = countUnifiedLines(unified);
+    const resolvedPath = path ?? extractFirstPatchPath(unified);
+    if (requireContentOrDiff && !resolvedPath) return undefined;
+    return parseMetisToolViewPayload({
+      kind: "edit",
+      ...(resolvedPath ? { path: resolvedPath } : {}),
+      unified,
+      added: counts.added,
+      removed: counts.removed,
+    });
+  }
+
+  const before = firstDefined(fields, [
+    "before",
+    "old_str",
+    "old_string",
+    "oldString",
+    "oldText",
+    "old_text",
+    "TargetContent",
+    "Target",
+  ]);
+  const after = firstDefined(fields, [
+    "after",
+    "new_str",
+    "new_string",
+    "newString",
+    "newText",
+    "new_text",
+    "ReplacementContent",
+    "Replacement",
+  ]);
+  if (before !== undefined || after !== undefined) {
+    if (requireContentOrDiff && !path) return undefined;
+    const counts =
+      before !== undefined && after !== undefined
+        ? countBeforeAfterLines(before, after)
+        : after !== undefined
+          ? { added: splitLines(after).length, removed: 0 }
+          : { added: 0, removed: splitLines(before!).length };
+    return parseMetisToolViewPayload({
+      kind: "edit",
+      ...(path ? { path } : {}),
+      ...(before !== undefined ? { before } : {}),
+      ...(after !== undefined ? { after } : {}),
+      added: counts.added,
+      removed: counts.removed,
+    });
+  }
+
+  const content = firstDefined(fields, [
+    "content",
+    "Content",
+    "CodeContent",
+    "file_text",
+    "text",
+  ]);
+  if (content !== undefined) {
+    if (requireContentOrDiff && !path) return undefined;
+    const added = splitLines(content).length;
+    return parseMetisToolViewPayload({
+      kind: "edit",
+      ...(path ? { path } : {}),
+      after: content,
+      added,
+      removed: 0,
+    });
+  }
+
+  if (!requireContentOrDiff && path) {
+    return parseMetisToolViewPayload({
+      kind: "edit",
+      path,
+    });
+  }
+  return undefined;
+}
+
 /**
  * Synthesize a progressive `MetisToolViewPayload` directly from an incomplete
  * streaming JSON argument buffer (or truncated old-server preview).
@@ -522,6 +763,7 @@ export function buildStreamingToolViewPayload(
   name: string,
   partialJson: string,
   toolKind?: MetisToolKind,
+  opts?: BuildStreamingToolViewPayloadOptions,
 ): MetisToolViewPayload | undefined {
   if (typeof partialJson !== "string" || partialJson.trim().length === 0) {
     return undefined;
@@ -529,12 +771,20 @@ export function buildStreamingToolViewPayload(
 
   const strippedName = stripToolNamespace(name);
   const lowerName = strippedName.toLowerCase();
+  const isLazyMcp = isLazyMcpToolName(name);
   const effectiveKind: MetisToolKind =
     toolKind && toolKind !== "other"
       ? toolKind
-      : classifyMetisToolKind({ name });
+      : classifyMetisToolKind({
+          name,
+          ...(opts?.mcpServer ? { mcpServer: opts.mcpServer } : {}),
+        });
 
-  const fields = extractPartialJsonStrings(partialJson);
+  const topFields = extractPartialJsonStrings(partialJson);
+  const nestedArgFields = isLazyMcp
+    ? extractPartialNestedJsonStrings(partialJson, LAZY_MCP_ARGS_KEYS)
+    : undefined;
+  const fields = nestedArgFields ?? topFields;
   const path = firstNonEmpty(fields, [
     "path",
     "file_path",
@@ -549,104 +799,8 @@ export function buildStreamingToolViewPayload(
   ]);
 
   switch (effectiveKind) {
-    case "edit": {
-      const isPatchTool = lowerName === "apply_patch" || lowerName === "patch";
-      let unified = firstDefined(fields, ["unified", "diff", "patch"]);
-      if (unified === undefined && isPatchTool) {
-        unified = firstDefined(fields, ["input"]);
-      }
-      if (unified === undefined && !partialJson.trimStart().startsWith("{")) {
-        const trimmedStart = partialJson.trimStart();
-        if (
-          isPatchTool ||
-          trimmedStart.startsWith("*** ") ||
-          trimmedStart.startsWith("diff --git ") ||
-          trimmedStart.startsWith("--- ") ||
-          trimmedStart.includes("@@ ")
-        ) {
-          const trimmedEnd = partialJson.trimEnd();
-          unified =
-            !trimmedEnd.endsWith("*** End Patch") && trimmedEnd.endsWith("…")
-              ? trimmedEnd.slice(0, -1)
-              : partialJson;
-        }
-      }
-
-      if (unified !== undefined && unified.trim().length > 0) {
-        const counts = countUnifiedLines(unified);
-        const resolvedPath = path ?? extractFirstPatchPath(unified);
-        return parseMetisToolViewPayload({
-          kind: "edit",
-          ...(resolvedPath ? { path: resolvedPath } : {}),
-          unified,
-          added: counts.added,
-          removed: counts.removed,
-        });
-      }
-
-      const before = firstDefined(fields, [
-        "before",
-        "old_str",
-        "old_string",
-        "oldString",
-        "oldText",
-        "old_text",
-        "TargetContent",
-        "Target",
-      ]);
-      const after = firstDefined(fields, [
-        "after",
-        "new_str",
-        "new_string",
-        "newString",
-        "newText",
-        "new_text",
-        "ReplacementContent",
-        "Replacement",
-      ]);
-      if (before !== undefined || after !== undefined) {
-        const counts =
-          before !== undefined && after !== undefined
-            ? countBeforeAfterLines(before, after)
-            : after !== undefined
-              ? { added: splitLines(after).length, removed: 0 }
-              : { added: 0, removed: splitLines(before!).length };
-        return parseMetisToolViewPayload({
-          kind: "edit",
-          ...(path ? { path } : {}),
-          ...(before !== undefined ? { before } : {}),
-          ...(after !== undefined ? { after } : {}),
-          added: counts.added,
-          removed: counts.removed,
-        });
-      }
-
-      const content = firstDefined(fields, [
-        "content",
-        "Content",
-        "CodeContent",
-        "file_text",
-        "text",
-      ]);
-      if (content !== undefined) {
-        const added = splitLines(content).length;
-        return parseMetisToolViewPayload({
-          kind: "edit",
-          ...(path ? { path } : {}),
-          after: content,
-          added,
-          removed: 0,
-        });
-      }
-
-      if (path) {
-        return parseMetisToolViewPayload({
-          kind: "edit",
-          path,
-        });
-      }
-      return undefined;
-    }
+    case "edit":
+      return buildStreamingEditPayload(lowerName, fields, path, partialJson, false);
 
     case "execute": {
       const command = firstNonEmpty(fields, [
@@ -805,11 +959,58 @@ export function buildStreamingToolViewPayload(
     }
 
     case "mcp": {
-      const hasArgs = Object.keys(fields).length > 0;
+      const structuredOuter: Record<string, unknown> = { ...topFields };
+      if (nestedArgFields && Object.keys(nestedArgFields).length > 0) {
+        structuredOuter.Arguments = nestedArgFields;
+      }
+      const parsedMcp = parseMcpToolCall({
+        name,
+        structuredInput: structuredOuter,
+        explicitServer: opts?.mcpServer,
+        explicitTool: opts?.mcpTool,
+        knownMcpServers: opts?.knownMcpServers,
+      });
+      const resolvedServer = parsedMcp.mcpServer ?? opts?.mcpServer;
+      const resolvedTool = parsedMcp.mcpTool ?? opts?.mcpTool;
+      const effectiveSemanticKind: MetisToolKind | undefined =
+        opts?.mcpSemanticKind ??
+        classifyMcpSemanticKind({
+          mcpServer: resolvedServer,
+          mcpTool: resolvedTool,
+          isLazyCall: parsedMcp.isLazyCall,
+          annotations: parsedMcp.annotations,
+          explicitSemanticKind: parsedMcp.explicitSemanticKind,
+        });
+
+      if (effectiveSemanticKind === "edit") {
+        const editToolLower = (resolvedTool ?? strippedName).trim().toLowerCase();
+        const editPayload = buildStreamingEditPayload(
+          editToolLower,
+          fields,
+          path,
+          undefined,
+          true,
+        );
+        if (editPayload) return editPayload;
+      }
+
+      const rawDisplaySource = isLazyMcp ? (nestedArgFields ?? {}) : topFields;
+      const strippedArgs = stripMcpSyntheticInputKeys(rawDisplaySource) ?? {};
+      const cleanedArgs: Record<string, unknown> = {};
+      let argCount = 0;
+      for (const [k, v] of Object.entries(strippedArgs)) {
+        if (MCP_SYNTHETIC_INPUT_KEYS.has(k)) continue;
+        if (isLazyMcp && LAZY_MCP_WRAPPER_KEYS.has(k)) continue;
+        cleanedArgs[k] = v;
+        argCount += 1;
+      }
+      const displayTool =
+        resolvedTool || (isLazyMcp ? strippedName || name : strippedName || name);
       return parseMetisToolViewPayload({
         kind: "mcp",
-        tool: strippedName || name,
-        ...(hasArgs ? { args: fields } : {}),
+        ...(resolvedServer ? { server: resolvedServer } : {}),
+        tool: displayTool,
+        ...(argCount > 0 ? { args: cleanedArgs } : {}),
       });
     }
 

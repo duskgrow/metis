@@ -96,6 +96,7 @@ export {
   LEAKED_DSH_ENV_KEYS,
   applyIsolatedRuntimeEnv,
   buildIsolatedRuntimeEnv,
+  resolveMetisAcpCwdDir,
   resolveMetisAcpSessionsDir,
   resolveMetisAgentsHome,
   resolveMetisDefaultWorkspaceDir,

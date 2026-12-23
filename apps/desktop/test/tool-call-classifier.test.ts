@@ -45,6 +45,7 @@ const {
   enrichToolCallFields,
   parseSlashCommandInvocation,
 } = await import("../renderer/bridge/tool-call-classifier.ts");
+const { diffRevisionKey } = await import("../renderer/bridge/dsh-normalizers.ts");
 const { buildInitialLiveSnapshot } = await import(
   "../renderer/bridge/electron-hydrate.ts"
 );
@@ -1029,4 +1030,403 @@ test("slash command category classification and receipt unification across ACP, 
   assert.equal(list[0]?.receipt?.commandName, "plan");
   assert.equal(list[0]?.receipt?.commandArgs, "off");
   assert.equal(list[0]?.receipt?.commandCategory, "mutation");
+});
+
+test("Wave 2B: call_mcp_tool unwrapping, mcp_<server>_<tool> disambiguation, toolSummary stripping, and semantic gating", () => {
+  // 1. Lazy call_mcp_tool generic 3rd-party call: unwraps Arguments, strips toolSummary, extracts brief
+  const lazyGeneric = enrichToolCallFields({
+    name: "call_mcp_tool",
+    toolKind: "execute",
+    summary: "call_mcp_tool",
+    rawInput: {
+      ServerName: "probe_mcp",
+      ToolName: "echo",
+      Arguments: { message: "hello world", toolSummary: "Inner summary" },
+      toolSummary: "Echo greeting via probe_mcp",
+    },
+    outputPreview: '{"echoed":"hello world"}',
+    status: "done",
+    knownMcpServers: ["probe_mcp"],
+  });
+  assert.equal(lazyGeneric.toolKind, "mcp");
+  assert.equal(lazyGeneric.mcpServer, "probe_mcp");
+  assert.equal(lazyGeneric.mcpTool, "echo");
+  assert.equal(lazyGeneric.mcpSemanticKind, undefined);
+  assert.equal(lazyGeneric.brief, "Echo greeting via probe_mcp");
+  assert.equal(lazyGeneric.viewPayload?.kind, "mcp");
+  if (lazyGeneric.viewPayload?.kind === "mcp") {
+    assert.equal(lazyGeneric.viewPayload.server, "probe_mcp");
+    assert.equal(lazyGeneric.viewPayload.tool, "echo");
+    assert.deepEqual(lazyGeneric.viewPayload.args, { message: "hello world" });
+    assert.equal("toolSummary" in (lazyGeneric.viewPayload.args ?? {}), false);
+    assert.equal("ServerName" in (lazyGeneric.viewPayload.args ?? {}), false);
+  }
+
+  // 2. Underscore disambiguation for mcp_probe_mcp_echo with knownMcpServers
+  const disambiguated = enrichToolCallFields({
+    name: "mcp_probe_mcp_echo",
+    rawInput: { text: "ping", toolSummary: "Ping probe server" },
+    knownMcpServers: ["probe_mcp"],
+  });
+  assert.equal(disambiguated.toolKind, "mcp");
+  assert.equal(disambiguated.mcpServer, "probe_mcp");
+  assert.equal(disambiguated.mcpTool, "echo");
+  assert.equal(disambiguated.mcpSemanticKind, undefined);
+  assert.equal(disambiguated.brief, "Ping probe server");
+  assert.equal(disambiguated.viewPayload?.kind, "mcp");
+  if (disambiguated.viewPayload?.kind === "mcp") {
+    assert.equal(disambiguated.viewPayload.server, "probe_mcp");
+    assert.equal(disambiguated.viewPayload.tool, "echo");
+    assert.deepEqual(disambiguated.viewPayload.args, { text: "ping" });
+  }
+
+  // 3. Built-in metis-work canonicalization & richness-gated fallback to MCP payload
+  const workQuery = enrichToolCallFields({
+    name: "mcp_metis_work_work_query",
+    rawInput: { scope: "active", limit: 10, toolSummary: "List active work" },
+    outputPreview: '{"items":[{"id":"w1"}]}',
+    status: "done",
+  });
+  assert.equal(workQuery.toolKind, "mcp");
+  assert.equal(workQuery.mcpServer, "metis-work");
+  assert.equal(workQuery.mcpTool, "work_query");
+  assert.equal(workQuery.mcpSemanticKind, "read");
+  assert.equal(workQuery.brief, "List active work");
+  // No file path -> stays on rich-gated fallback kind: "mcp"
+  assert.equal(workQuery.viewPayload?.kind, "mcp");
+  if (workQuery.viewPayload?.kind === "mcp") {
+    assert.equal(workQuery.viewPayload.server, "metis-work");
+    assert.equal(workQuery.viewPayload.tool, "work_query");
+    assert.deepEqual(workQuery.viewPayload.args, { scope: "active", limit: 10 });
+  }
+
+  const workRecall = enrichToolCallFields({
+    name: "mcp_metis_work_work_recall",
+    rawInput: { query: "auth flow" },
+    outputPreview: '{"entries":[{"id":"e1","summary":"Auth summary"}]}',
+    status: "done",
+  });
+  assert.equal(workRecall.toolKind, "mcp");
+  assert.equal(workRecall.mcpServer, "metis-work");
+  assert.equal(workRecall.mcpTool, "work_recall");
+  assert.equal(workRecall.mcpSemanticKind, "search");
+  // Non-grep JSON output with 0 file groups -> stays on MCP viewPayload
+  assert.equal(workRecall.viewPayload?.kind, "mcp");
+
+  // 4. Semantically upgraded call_mcp_tool read_file, edit_file, write_file, run_command
+  const mcpRead = enrichToolCallFields({
+    name: "call_mcp_tool",
+    rawInput: JSON.stringify({
+      ServerName: "fs",
+      ToolName: "read_file",
+      Arguments: { path: "src/index.ts", start_line: 1, end_line: 2 },
+      toolSummary: "Read index.ts",
+    }),
+    outputPreview: "1→export const a = 1;\n2→export const b = 2;",
+    status: "done",
+  });
+  assert.equal(mcpRead.toolKind, "mcp");
+  assert.equal(mcpRead.mcpServer, "fs");
+  assert.equal(mcpRead.mcpTool, "read_file");
+  assert.equal(mcpRead.mcpSemanticKind, "read");
+  assert.equal(mcpRead.brief, "Read index.ts");
+  assert.deepEqual(mcpRead.locations, [{ path: "src/index.ts", line: 1, endLine: 2 }]);
+  assert.equal(mcpRead.viewPayload?.kind, "read");
+  if (mcpRead.viewPayload?.kind === "read") {
+    assert.equal(mcpRead.viewPayload.path, "src/index.ts");
+    assert.equal(mcpRead.viewPayload.content, "export const a = 1;\nexport const b = 2;");
+  }
+
+  const mcpEdit = enrichToolCallFields({
+    name: "call_mcp_tool",
+    rawInput: {
+      ServerName: "fs",
+      ToolName: "edit_file",
+      Arguments: {
+        path: "src/app.ts",
+        old_string: "const v = 1;\n",
+        new_string: "const v = 2;\nconst w = 3;\n",
+      },
+      toolSummary: "Update version in app.ts",
+    },
+    status: "done",
+  });
+  assert.equal(mcpEdit.toolKind, "mcp");
+  assert.equal(mcpEdit.mcpServer, "fs");
+  assert.equal(mcpEdit.mcpTool, "edit_file");
+  assert.equal(mcpEdit.mcpSemanticKind, "edit");
+  assert.equal(mcpEdit.diff?.path, "src/app.ts");
+  assert.equal(mcpEdit.diff?.added, 2);
+  assert.equal(mcpEdit.diff?.removed, 1);
+  assert.equal(mcpEdit.viewPayload?.kind, "edit");
+
+  const mcpExec = enrichToolCallFields({
+    name: "call_mcp_tool",
+    rawInput: {
+      ServerName: "sh",
+      ToolName: "run_command",
+      Arguments: { command: "pnpm --filter @metis/desktop test" },
+      toolSummary: "Run desktop tests",
+    },
+    outputPreview: "PASS 100%",
+    status: "done",
+  });
+  assert.equal(mcpExec.toolKind, "mcp");
+  assert.equal(mcpExec.mcpServer, "sh");
+  assert.equal(mcpExec.mcpTool, "run_command");
+  assert.equal(mcpExec.mcpSemanticKind, "execute");
+  assert.equal(mcpExec.command, "pnpm --filter @metis/desktop test");
+  assert.equal(mcpExec.viewPayload?.kind, "execute");
+  if (mcpExec.viewPayload?.kind === "execute") {
+    assert.equal(mcpExec.viewPayload.command, "pnpm --filter @metis/desktop test");
+    assert.equal(mcpExec.viewPayload.brief, "Run desktop tests");
+    assert.equal(mcpExec.viewPayload.combined, "PASS 100%");
+  }
+});
+
+test("Wave 2B: runtime-events and electron-stream derive knownMcpServers, preserve mcpSemanticKind, and avoid false diff refreshes on read-only MCP calls", () => {
+  const sessionId = "acp-mcp-sess-1";
+  const state = makeTestState(sessionId, "acp:agy");
+  state.mcpCatalogByNode = {
+    local: {
+      servers: [{ name: "probe_mcp", transport: "stdio", enabled: true }],
+      engines: {},
+    },
+  };
+  const diffKey = diffRevisionKey("local", "/work/metis");
+
+  // 1. Read-only call_mcp_tool (read_file) & underscore-named mcp_probe_mcp_echo do NOT bump diffRevision
+  applyMetisSessionEventsToDesktopState(state, "local", {
+    sessionId,
+    protocol: "acp",
+    lastSeq: 2,
+    hasMore: false,
+    events: [
+      {
+        seq: 1,
+        sessionId,
+        protocol: "acp",
+        timestampMs: 1_000,
+        kind: "tool_call",
+        callId: "mcp-ro-1",
+        name: "call_mcp_tool",
+        toolKind: "execute",
+        summary: "call_mcp_tool",
+        rawInput: {
+          ServerName: "fs",
+          ToolName: "read_file",
+          Arguments: { path: "src/readme.md" },
+          toolSummary: "Read readme",
+        },
+        outputPreview: "# Hello",
+        status: "done",
+      },
+      {
+        seq: 2,
+        sessionId,
+        protocol: "acp",
+        timestampMs: 1_100,
+        kind: "tool_call",
+        callId: "mcp-probe-1",
+        name: "mcp_probe_mcp_echo",
+        summary: "mcp_probe_mcp_echo",
+        rawInput: { message: "hi", toolSummary: "Echo hi" },
+        outputPreview: "hi",
+        status: "done",
+      },
+    ],
+  });
+
+  const acpTools = state.messagesBySession[sessionId]?.[0]?.toolCalls ?? [];
+  assert.equal(acpTools.length, 2);
+  assert.equal(acpTools[0]?.toolKind, "mcp");
+  assert.equal(acpTools[0]?.mcpServer, "fs");
+  assert.equal(acpTools[0]?.mcpTool, "read_file");
+  assert.equal(acpTools[0]?.mcpSemanticKind, "read");
+  assert.equal(acpTools[0]?.viewPayload?.kind, "read");
+  assert.equal(acpTools[1]?.toolKind, "mcp");
+  assert.equal(acpTools[1]?.mcpServer, "probe_mcp");
+  assert.equal(acpTools[1]?.mcpTool, "echo");
+  assert.equal(acpTools[1]?.brief, "Echo hi");
+  assert.equal(state.diffRevisionByCwd?.[diffKey] ?? 0, 0);
+
+  // 2. File-modifying call_mcp_tool (edit_file) DOES bump diffRevision
+  applyMetisSessionEventsToDesktopState(state, "local", {
+    sessionId,
+    protocol: "acp",
+    lastSeq: 3,
+    hasMore: false,
+    events: [
+      {
+        seq: 3,
+        sessionId,
+        protocol: "acp",
+        timestampMs: 1_200,
+        kind: "tool_call",
+        callId: "mcp-edit-1",
+        name: "call_mcp_tool",
+        summary: "call_mcp_tool",
+        rawInput: {
+          ServerName: "fs",
+          ToolName: "edit_file",
+          Arguments: {
+            path: "src/app.ts",
+            old_string: "a",
+            new_string: "b",
+          },
+        },
+        status: "done",
+      },
+    ],
+  });
+  const editTool = state.messagesBySession[sessionId]?.[0]?.toolCalls?.[2];
+  assert.equal(editTool?.mcpSemanticKind, "edit");
+  assert.equal(editTool?.viewPayload?.kind, "edit");
+  assert.equal(state.diffRevisionByCwd?.[diffKey], 1);
+
+  // 3. DSH electron-stream tool/call + tool/result uses mcpSemanticKind for diffRevision gating
+  const dshState = makeTestState("dsh-mcp-1", "deepseek");
+  dshState.mcpServersByNode = {
+    local: [{ name: "probe_mcp", transport: "stdio", status: "connected" }],
+  };
+  applySessionEvent(
+    dshState,
+    "dsh-mcp-1",
+    {
+      type: "tool/call",
+      data: {
+        callId: "dsh-mcp-ro",
+        name: "call_mcp_tool",
+        arguments: {
+          ServerName: "fs",
+          ToolName: "read_file",
+          Arguments: { path: "README.md" },
+        },
+      },
+    },
+    1,
+  );
+  applySessionEvent(
+    dshState,
+    "dsh-mcp-1",
+    {
+      type: "tool/result",
+      data: {
+        toolCallId: "dsh-mcp-ro",
+        content: "# Metis",
+      },
+    },
+    2,
+  );
+  assert.equal(dshState.diffRevisionByCwd?.[diffKey] ?? 0, 0);
+
+  applySessionEvent(
+    dshState,
+    "dsh-mcp-1",
+    {
+      type: "tool/call",
+      data: {
+        callId: "dsh-mcp-edit",
+        name: "call_mcp_tool",
+        arguments: {
+          ServerName: "fs",
+          ToolName: "write_file",
+          Arguments: { path: "src/new.ts", content: "export const ok = true;\n" },
+        },
+      },
+    },
+    3,
+  );
+  applySessionEvent(
+    dshState,
+    "dsh-mcp-1",
+    {
+      type: "tool/result",
+      data: {
+        toolCallId: "dsh-mcp-edit",
+        content: "Wrote file",
+      },
+    },
+    4,
+  );
+  const dshEdit = dshState.messagesBySession["dsh-mcp-1"]?.[0]?.toolCalls?.find(
+    (t) => t.id === "dsh-mcp-edit",
+  );
+  assert.equal(dshEdit?.mcpServer, "fs");
+  assert.equal(dshEdit?.mcpTool, "write_file");
+  assert.equal(dshEdit?.mcpSemanticKind, "edit");
+  assert.equal(dshEdit?.viewPayload?.kind, "edit");
+  assert.equal(dshState.diffRevisionByCwd?.[diffKey], 1);
+});
+
+test("MCP semantic skill richness gate aligns Desktop with server across id, rawOutput, frontmatter, path, and bare fallback", () => {
+  // 1. structuredInput.id promotes to semantic skill viewPayload
+  const byId = enrichToolCallFields({
+    name: "call_mcp_tool",
+    rawInput: {
+      ServerName: "skills",
+      ToolName: "load_skill",
+      Arguments: { id: "ui-design" },
+    },
+    status: "done",
+  });
+  assert.equal(byId.mcpSemanticKind, "skill");
+  assert.deepEqual(byId.viewPayload, {
+    kind: "skill",
+    name: "ui-design",
+  });
+
+  // 2. rawOutput.{name,skillName,skill} promotes to semantic skill viewPayload
+  const byRawOutput = enrichToolCallFields({
+    name: "mcp__skills__load_skill",
+    rawInput: {},
+    rawOutput: { skillName: "doc-maintenance" },
+    status: "done",
+  });
+  assert.equal(byRawOutput.mcpSemanticKind, "skill");
+  assert.deepEqual(byRawOutput.viewPayload, {
+    kind: "skill",
+    name: "doc-maintenance",
+  });
+
+  // 3. YAML frontmatter name (without description) promotes to semantic skill viewPayload
+  const byFrontmatter = enrichToolCallFields({
+    name: "mcp__skills__load_skill",
+    rawInput: {},
+    outputPreview: "---\nname: review\n---\n# Review checklist",
+    status: "done",
+  });
+  assert.equal(byFrontmatter.mcpSemanticKind, "skill");
+  assert.deepEqual(byFrontmatter.viewPayload, {
+    kind: "skill",
+    name: "review",
+  });
+
+  // 4. Path-derived name promotes to semantic skill viewPayload
+  const byPath = enrichToolCallFields({
+    name: "mcp__skills__load_skill",
+    rawInput: {},
+    locations: [{ path: "/repo/.agents/skills/disk-cleanup/SKILL.md" }],
+    status: "done",
+  });
+  assert.equal(byPath.mcpSemanticKind, "skill");
+  assert.deepEqual(byPath.viewPayload, {
+    kind: "skill",
+    name: "disk-cleanup",
+    path: "/repo/.agents/skills/disk-cleanup/SKILL.md",
+  });
+
+  // 5. Bare load_skill without explicit skill identity falls back cleanly to { kind: "mcp" }
+  const bareSkill = enrichToolCallFields({
+    name: "mcp__skills__load_skill",
+    summary: "load_skill",
+    rawInput: {},
+    status: "done",
+  });
+  assert.equal(bareSkill.mcpSemanticKind, "skill");
+  assert.deepEqual(bareSkill.viewPayload, {
+    kind: "mcp",
+    server: "skills",
+    tool: "load_skill",
+  });
 });

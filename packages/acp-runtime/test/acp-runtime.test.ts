@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
-import { readFileSync, statSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { describe, it } from 'node:test'
+import { after, describe, it } from 'node:test'
+import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
   AGY_DRIVER,
   AcpClient,
@@ -15,7 +18,9 @@ import {
   normalizeSessionUpdate,
   parseAgyModelsProbeOutput,
   parseAgyUsageProbeOutput,
+  toWireMcpServers,
   validateMcpBudget,
+  type AcpResumeSessionClientOptions,
   type AcpTransport,
   type ManagedChildProcess,
   type NormalizedSessionEvent,
@@ -24,6 +29,16 @@ import {
 const agyFixture = JSON.parse(
   readFileSync(new URL('./fixtures/agy-1.5.30.json', import.meta.url), 'utf8'),
 ) as Record<string, any>
+
+const agy162Fixture = JSON.parse(
+  readFileSync(new URL('./fixtures/agy-1.6.2.json', import.meta.url), 'utf8'),
+) as Record<string, any>
+
+const testSharedSpawnCwdRoot = mkdtempSync(join(tmpdir(), 'metis-acp-runtime-test-'))
+const testSharedSpawnCwd = join(testSharedSpawnCwdRoot, 'acp-cwd')
+after(() => {
+  safeRemoveTree(testSharedSpawnCwdRoot)
+})
 
 interface MockAgentPeer {
   readonly transport: AcpTransport
@@ -662,8 +677,11 @@ describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
       assert.equal(ok.snapshot.pools[0]?.meters[1]?.usedPercent, 20)
     }
 
+    assert.equal(AGY_DRIVER.minRecommendedVersion, '1.6.2')
+    assert.equal(AGY_DRIVER.lastVerifiedVersion, '1.6.2')
     assert.equal(checkRecommendedVersion('1.5.20', AGY_DRIVER.minRecommendedVersion) !== undefined, true)
-    assert.equal(checkRecommendedVersion('1.5.30', AGY_DRIVER.minRecommendedVersion), undefined)
+    assert.equal(checkRecommendedVersion('1.5.30', AGY_DRIVER.minRecommendedVersion) !== undefined, true)
+    assert.equal(checkRecommendedVersion('1.6.2', AGY_DRIVER.minRecommendedVersion), undefined)
   })
 
   it('enforces MCP schema budget, outer sandbox stripping, concurrency gate, and idle reaping', async () => {
@@ -703,6 +721,7 @@ describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
     const supervisor = new AcpSupervisor({
       maxConcurrentTurns: 1,
       idleTimeoutMs: 5_000,
+      sharedSpawnCwd: testSharedSpawnCwd,
       now: () => clock,
       spawnImpl: () => {
         const peer = createMockAgentPeer((msg, p) => {
@@ -782,6 +801,7 @@ describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
     let mode: 'resume-ok' | 'resume-fail' = 'resume-ok'
     const methodsCalled: string[] = []
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       spawnImpl: () => {
         const peer = createMockAgentPeer((msg, p) => {
           if (typeof msg.method === 'string') methodsCalled.push(msg.method)
@@ -858,6 +878,7 @@ describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
     let spawnCwd: string | undefined
 
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       spawnImpl: (spec) => {
         spawnCount += 1
         spawnCwd = spec.cwd
@@ -984,6 +1005,7 @@ describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
     let sessionCounter = 0
     const peers: MockAgentPeer[] = []
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       spawnImpl: () => {
         spawnCount += 1
         const peer = createMockAgentPeer((msg, p) => {
@@ -1033,6 +1055,7 @@ describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
     const events: Array<{ readonly key: string; readonly event: NormalizedSessionEvent }> = []
     let lastPeer: MockAgentPeer | undefined
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       spawnImpl: () => {
         const peer = createMockAgentPeer((msg, p) => {
           if (msg.method === 'initialize') {
@@ -1100,6 +1123,7 @@ describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
     })
     let lastPeer: MockAgentPeer | undefined
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       spawnImpl: () => {
         spawnCount += 1
         const peer = createMockAgentPeer((msg, p) => {
@@ -1170,6 +1194,7 @@ describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
       markSecondSeen = resolve
     })
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       spawnImpl: () => {
         spawnCount += 1
         const peer = createMockAgentPeer((msg, p) => {
@@ -1234,6 +1259,7 @@ describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
     const closeCalls: string[] = []
     const events: Array<{ readonly key: string; readonly event: NormalizedSessionEvent }> = []
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       spawnImpl: () => {
         spawnCount += 1
         const peer = createMockAgentPeer((msg, p) => {
@@ -1323,6 +1349,7 @@ describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
     let lastPeer: MockAgentPeer | undefined
     const supervisor = new AcpSupervisor({
       maxConcurrentTurns: 1,
+      sharedSpawnCwd: testSharedSpawnCwd,
       spawnImpl: () => {
         spawnCount += 1
         const peer = createMockAgentPeer((msg, p) => {
@@ -1394,6 +1421,7 @@ describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
     let spawnCount = 0
     let sessionCounter = 0
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       spawnImpl: () => {
         spawnCount += 1
         const peer = createMockAgentPeer((msg, p) => {
@@ -1650,6 +1678,7 @@ describe('packages/acp-runtime Milestone 2 Layer 1 capabilities', () => {
 
   it('supports AcpSupervisor.getSessionOptions pre-session preview and closes temporary connection afterward', async () => {
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       spawnImpl: () => {
         const peer = createMockAgentPeer((msg, p) => {
           if (msg.method === 'initialize') {
@@ -1838,6 +1867,7 @@ describe('packages/acp-runtime Milestone 2 Layer 1 capabilities', () => {
     let sessionSeq = 0
 
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       onEvent: (sessionKey, event) => {
         receivedEvents.push({ sessionKey, event })
       },
@@ -2239,5 +2269,469 @@ describe('packages/acp-runtime Milestone 2 Layer 1 capabilities', () => {
         },
       },
     ])
+  })
+})
+
+describe('packages/acp-runtime Wave 1C agy 1.6.2 alignment, _meta, stdio wire, resume & sharedSpawnCwd', () => {
+  it('renegotiates and normalizes agy 1.6.2 golden fixture cleanly with built-in commands only', async () => {
+    assert.equal(agy162Fixture.schemaVersion, 1)
+    assert.equal(agy162Fixture.cliVersion, '1.6.2')
+    assert.deepEqual(agy162Fixture.rpcSupport, {
+      'auth/status': false,
+      'session/options': false,
+      'session/new': true,
+      'session/list': true,
+      'session/resume': true,
+      'session/fork': true,
+      'session/rewind': false,
+      'session/close': true,
+      'quota/status': false,
+    })
+
+    const expectedBuiltins = [
+      'agy-customizations',
+      'antigravity-guide',
+      'boost',
+      'browser',
+      'compact',
+      'goal',
+      'grill-me',
+      'learn',
+      'plan',
+      'run-workflow',
+      'schedule',
+      'swarm',
+      'teamwork',
+      'usage',
+    ]
+    assert.deepEqual(agy162Fixture.availableCommandNames, expectedBuiltins)
+
+    const peers: MockAgentPeer[] = []
+    const negotiated = await AcpClient.connectWithNegotiation(() => {
+      const peer = createMockAgentPeer((msg, p) => {
+        if (msg.method === 'initialize') {
+          const params = msg.params as Record<string, unknown>
+          const resp =
+            params.protocolVersion === 2
+              ? agy162Fixture.initializeV2Response
+              : agy162Fixture.initializeV1Response
+          p.send({ jsonrpc: '2.0', id: msg.id, result: resp })
+        } else if (msg.method === 'session/new') {
+          p.send({ jsonrpc: '2.0', id: msg.id, result: agy162Fixture.sessionNewResponse })
+        }
+      })
+      peers.push(peer)
+      return peer.transport
+    })
+
+    try {
+      assert.equal(negotiated.renegotiatedAsV1, true)
+      assert.equal(peers.length, 2)
+      assert.equal(peers[0]?.killed.value, true)
+      assert.equal(negotiated.capabilities.protocolVersion, 1)
+      assert.equal(negotiated.capabilities.agentVersion, '1.6.2')
+      assert.equal(negotiated.capabilities.supportsList, true)
+      assert.equal(negotiated.capabilities.supportsResume, true)
+      assert.equal(negotiated.capabilities.supportsFork, true)
+      assert.equal(negotiated.capabilities.supportsClose, true)
+      assert.equal(negotiated.capabilities.supportsAdditionalDirectories, true)
+      assert.equal(negotiated.capabilities.supportsHttpMcp, true)
+      assert.equal(negotiated.capabilities.supportsSessionOptions, false)
+      assert.equal(negotiated.capabilities.supportsAuthStatus, false)
+      assert.equal(negotiated.capabilities.supportsQuotaStatus, false)
+      assert.equal(negotiated.capabilities.supportsRewind, false)
+      assert.equal(
+        negotiated.authMethods.some((m) => m.id === 'terminal-login' && m.type === 'terminal'),
+        true,
+      )
+
+      const created = await negotiated.client.createSession({ cwd: '/workspace/demo' })
+      assert.equal(created.sessionId, '00000000-0000-4000-8000-000000000002')
+      assert.equal(created.configOptions.length, 3)
+      assert.equal(created.configOptions[0]?.id, 'model')
+      assert.equal(created.configOptions[0]?.currentValue, 'gemini-4-neon')
+      assert.equal(created.configOptions[0]?.options.length, 8)
+      assert.equal(created.configOptions[1]?.id, 'thought_level')
+      assert.equal(created.configOptions[2]?.id, 'mode')
+      assert.deepEqual(created.tier, { id: 'g1-ultra-tier', name: 'Google AI Ultra' })
+    } finally {
+      negotiated.client.close()
+    }
+
+    const usageEvents = normalizeSessionUpdate('s-162', agy162Fixture.initialUsageUpdate)
+    assert.deepEqual(usageEvents, [
+      { kind: 'usage', sessionId: 's-162', usage: { contextUsedTokens: 0, contextWindowTokens: 1_048_576 } },
+    ])
+
+    const cmdEvents = normalizeSessionUpdate('s-162', agy162Fixture.availableCommandsUpdate)
+    assert.equal(cmdEvents.length, 1)
+    assert.equal(cmdEvents[0]?.kind, 'available_commands')
+    if (cmdEvents[0]?.kind === 'available_commands') {
+      assert.deepEqual(
+        cmdEvents[0].commands.map((c) => c.name),
+        expectedBuiltins,
+      )
+    }
+  })
+
+  it('preserves _meta on AcpToolCallSnapshot for tool_call and tool_call_update', () => {
+    const startEvents = normalizeSessionUpdate('s-meta', {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-meta-1',
+      status: 'in_progress',
+      _meta: {
+        antigravity: { toolName: 'call_mcp_tool', serverName: 'metis' },
+        traceId: 'trace-1',
+      },
+    })
+    assert.equal(startEvents.length, 1)
+    assert.equal(startEvents[0]?.kind, 'tool_call')
+    if (startEvents[0]?.kind === 'tool_call') {
+      assert.equal(startEvents[0].tool.name, 'call_mcp_tool')
+      assert.deepEqual(startEvents[0].tool._meta, {
+        antigravity: { toolName: 'call_mcp_tool', serverName: 'metis' },
+        traceId: 'trace-1',
+      })
+    }
+
+    const updateEvents = normalizeSessionUpdate('s-meta', {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-meta-1',
+      status: 'completed',
+      _meta: {
+        claudeCode: { toolName: 'Bash', parentToolUseId: 'parent-tc-0' },
+      },
+    })
+    assert.equal(updateEvents.length, 1)
+    assert.equal(updateEvents[0]?.kind, 'tool_call')
+    if (updateEvents[0]?.kind === 'tool_call') {
+      assert.equal(updateEvents[0].tool.name, 'Bash')
+      assert.equal(updateEvents[0].tool.parentToolCallId, 'parent-tc-0')
+      assert.deepEqual(updateEvents[0].tool._meta, {
+        claudeCode: { toolName: 'Bash', parentToolUseId: 'parent-tc-0' },
+      })
+    }
+
+    const noMetaEvents = normalizeSessionUpdate('s-meta', {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-plain',
+      name: 'read_file',
+    })
+    assert.equal(noMetaEvents.length, 1)
+    assert.equal(noMetaEvents[0]?.kind, 'tool_call')
+    if (noMetaEvents[0]?.kind === 'tool_call') {
+      assert.equal('_meta' in noMetaEvents[0].tool, false)
+    }
+  })
+
+  it('serializes toWireMcpServers with v1 omission vs v2 type: stdio across createSession, forkSession, and resumeSession', async () => {
+    const servers = [
+      { name: 'local-stdio', command: 'node', args: ['server.mjs'], env: [{ name: 'FOO', value: 'bar' }] },
+      { transport: 'http' as const, name: 'remote-http', url: 'https://mcp.example.com' },
+    ]
+
+    assert.deepEqual(toWireMcpServers(servers), [
+      { name: 'local-stdio', command: 'node', args: ['server.mjs'], env: [{ name: 'FOO', value: 'bar' }] },
+      { type: 'http', name: 'remote-http', url: 'https://mcp.example.com', headers: [] },
+    ])
+    assert.deepEqual(toWireMcpServers(servers, 1), [
+      { name: 'local-stdio', command: 'node', args: ['server.mjs'], env: [{ name: 'FOO', value: 'bar' }] },
+      { type: 'http', name: 'remote-http', url: 'https://mcp.example.com', headers: [] },
+    ])
+    assert.deepEqual(toWireMcpServers(servers, 2), [
+      {
+        type: 'stdio',
+        name: 'local-stdio',
+        command: 'node',
+        args: ['server.mjs'],
+        env: [{ name: 'FOO', value: 'bar' }],
+      },
+      { type: 'http', name: 'remote-http', url: 'https://mcp.example.com', headers: [] },
+    ])
+
+    // Verify AcpClient wire frames on ACP v1 vs ACP v2
+    for (const protocolVersion of [1, 2] as const) {
+      const peer = createMockAgentPeer((msg, p) => {
+        if (msg.method === 'initialize') {
+          p.send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result:
+              protocolVersion === 2
+                ? { protocolVersion: 2, info: { name: 'v2-mock', version: '2.0.0' }, capabilities: { session: { fork: {}, resume: {} } } }
+                : { protocolVersion: 1, agentInfo: { name: 'v1-mock', version: '1.6.2' }, agentCapabilities: { sessionCapabilities: { fork: {}, resume: {} } } },
+          })
+        } else if (msg.method === 'session/new') {
+          p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `sid-new-${protocolVersion}`, configOptions: [] } })
+        } else if (msg.method === 'session/fork') {
+          p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `sid-fork-${protocolVersion}` } })
+        } else if (msg.method === 'session/resume') {
+          p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: (msg.params as { sessionId: string }).sessionId } })
+        }
+      })
+
+      const client = new AcpClient({ transport: peer.transport })
+      try {
+        await client.initialize({ preferredVersion: protocolVersion })
+        const expectedWireServers = toWireMcpServers(servers, protocolVersion)
+
+        await client.createSession({ cwd: '/repo', mcpServers: servers })
+        await client.forkSession(`sid-new-${protocolVersion}`, { cwd: '/repo-fork', mcpServers: servers })
+
+        // Legacy boolean call
+        await client.resumeSession(`sid-new-${protocolVersion}`, true)
+
+        // Options object call
+        const resumeOptions: AcpResumeSessionClientOptions = {
+          cwd: '/repo-resume',
+          additionalDirectories: ['/extra-a', '/extra-b'],
+          mcpServers: servers,
+          replayFromStart: true,
+        }
+        await client.resumeSession(`sid-new-${protocolVersion}`, resumeOptions)
+
+        const newReq = peer.received.find((m) => m.method === 'session/new')
+        assert.deepEqual((newReq?.params as Record<string, unknown>)?.mcpServers, expectedWireServers)
+
+        const forkReq = peer.received.find((m) => m.method === 'session/fork')
+        assert.deepEqual((forkReq?.params as Record<string, unknown>)?.mcpServers, expectedWireServers)
+
+        const resumeReqs = peer.received.filter((m) => m.method === 'session/resume')
+        assert.equal(resumeReqs.length, 2)
+        assert.deepEqual(
+          resumeReqs[0]?.params,
+          protocolVersion === 2
+            ? { sessionId: `sid-new-${protocolVersion}`, replayFrom: { type: 'start' } }
+            : { sessionId: `sid-new-${protocolVersion}` },
+        )
+        assert.deepEqual(resumeReqs[1]?.params, {
+          sessionId: `sid-new-${protocolVersion}`,
+          cwd: '/repo-resume',
+          additionalDirectories: ['/extra-a', '/extra-b'],
+          mcpServers: expectedWireServers,
+          ...(protocolVersion === 2 ? { replayFrom: { type: 'start' } } : {}),
+        })
+      } finally {
+        client.close()
+      }
+    }
+  })
+
+  it('forwards cwd, additionalDirectories, mcpServers, and replayFromStart in AcpSupervisor.resumeSession', async () => {
+    const resumeParamsSeen: Record<string, unknown>[] = []
+    const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
+      spawnImpl: () => {
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: agy162Fixture.initializeV1Response,
+            })
+          } else if (msg.method === 'session/resume') {
+            resumeParamsSeen.push(msg.params as Record<string, unknown>)
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { sessionId: (msg.params as { sessionId: string }).sessionId, configOptions: [] },
+            })
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+        })
+        return peer.child
+      },
+    })
+
+    try {
+      const resumedWithMcp = await supervisor.resumeSession('res-1', AGY_DRIVER, {
+        cwd: '/repo/alpha',
+        additionalDirectories: ['/repo/shared'],
+        driverSessionId: 'drv-alpha',
+        mcpServers: [
+          { name: 'metis-tools', command: 'node', args: ['tools.mjs'] },
+          { transport: 'http', name: 'docs', url: 'https://docs.example.com/mcp' },
+        ],
+        replayFromStart: true,
+      })
+      assert.equal(resumedWithMcp.resumed, true)
+      assert.deepEqual(resumeParamsSeen[0], {
+        sessionId: 'drv-alpha',
+        cwd: '/repo/alpha',
+        additionalDirectories: ['/repo/shared'],
+        mcpServers: [
+          { name: 'metis-tools', command: 'node', args: ['tools.mjs'], env: [] },
+          { type: 'http', name: 'docs', url: 'https://docs.example.com/mcp', headers: [] },
+        ],
+      })
+
+      const resumedMinimal = await supervisor.resumeSession('res-2', AGY_DRIVER, {
+        cwd: '/repo/beta',
+        driverSessionId: 'drv-beta',
+      })
+      assert.equal(resumedMinimal.resumed, true)
+      assert.deepEqual(resumeParamsSeen[1], {
+        sessionId: 'drv-beta',
+        cwd: '/repo/beta',
+        mcpServers: [],
+      })
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('isolates sharedSpawnCwd across explicit option, METIS_HOME, and FS error fallback without ever using homedir/tmpdir/process.cwd', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'metis-acp-cwd-isolation-'))
+    const prevMetisHome = process.env.METIS_HOME
+
+    const makeMockSpawn = (recordedCwds: Array<string | undefined>) => (spec: { cwd?: string }) => {
+      recordedCwds.push(spec.cwd)
+      const peer = createMockAgentPeer((msg, p) => {
+        if (msg.method === 'initialize') {
+          p.send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: 2,
+              info: { name: 'cwd-mock', version: '2.0.0' },
+              capabilities: { session: { close: {}, options: {} }, auth: { status: {} } },
+            },
+          })
+        } else if (msg.method === 'session/new') {
+          p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `cwd-sid-${recordedCwds.length}` } })
+        } else if (msg.method === 'session/options') {
+          p.send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [] } })
+        } else if (msg.method === 'auth/status') {
+          p.send({ jsonrpc: '2.0', id: msg.id, result: { state: 'authenticated', accounts: [] } })
+        } else if (msg.method === 'session/close') {
+          p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+        }
+      })
+      return peer.child
+    }
+
+    try {
+      // 1. Priority 1: explicit sharedSpawnCwd option lazily creates a dedicated empty directory
+      const explicitDir = join(tempRoot, 'explicit-nested', 'acp-cwd')
+      const explicitCwds: Array<string | undefined> = []
+      const explicitSupervisor = new AcpSupervisor({
+        sharedSpawnCwd: explicitDir,
+        spawnImpl: makeMockSpawn(explicitCwds),
+      })
+      try {
+        await explicitSupervisor.openSession('s-explicit', AGY_DRIVER, {
+          cwd: '/repo/project-a',
+          env: { METIS_HOME: join(tempRoot, 'ignored-metis-home') },
+        })
+        assert.equal(explicitCwds[0], resolve(explicitDir))
+        assert.equal(statSync(explicitDir).isDirectory(), true)
+        assert.notEqual(explicitCwds[0], homedir())
+        assert.notEqual(explicitCwds[0], tmpdir())
+        assert.notEqual(explicitCwds[0], process.cwd())
+      } finally {
+        await explicitSupervisor.dispose()
+      }
+
+      // 2. Priority 2a: env.METIS_HOME resolves to <METIS_HOME>/acp-cwd
+      const envMetisHome = join(tempRoot, 'env-metis-home')
+      const envCwds: Array<string | undefined> = []
+      const envSupervisor = new AcpSupervisor({
+        spawnImpl: makeMockSpawn(envCwds),
+      })
+      try {
+        await envSupervisor.openSession('s-env', AGY_DRIVER, {
+          cwd: '/repo/project-b',
+          env: { METIS_HOME: envMetisHome },
+        })
+        const expectedEnvCwd = join(resolve(envMetisHome), 'acp-cwd')
+        assert.equal(envCwds[0], expectedEnvCwd)
+        assert.equal(statSync(expectedEnvCwd).isDirectory(), true)
+      } finally {
+        await envSupervisor.dispose()
+      }
+
+      // 2b. Priority 2b: process.env.METIS_HOME used by getSessionOptions & getAuthStatus when cwd omitted
+      const procMetisHome = join(tempRoot, 'proc-metis-home')
+      process.env.METIS_HOME = procMetisHome
+      const procCwds: Array<string | undefined> = []
+      const procSupervisor = new AcpSupervisor({
+        spawnImpl: makeMockSpawn(procCwds),
+      })
+      try {
+        await procSupervisor.getSessionOptions(AGY_DRIVER)
+        await procSupervisor.getAuthStatus(AGY_DRIVER)
+        const expectedProcCwd = join(resolve(procMetisHome), 'acp-cwd')
+        assert.deepEqual(procCwds, [expectedProcCwd, expectedProcCwd])
+        assert.equal(statSync(expectedProcCwd).isDirectory(), true)
+      } finally {
+        await procSupervisor.dispose()
+      }
+
+      // 3. FS error fallback: when primary path is blocked by a regular file, falls back to per-uid tmpdir directory
+      const blockingFile = join(tempRoot, 'not-a-directory')
+      writeFileSync(blockingFile, 'blocker', 'utf8')
+      const fallbackCwds: Array<string | undefined> = []
+      const fallbackSupervisor = new AcpSupervisor({
+        sharedSpawnCwd: blockingFile,
+        spawnImpl: makeMockSpawn(fallbackCwds),
+      })
+      try {
+        await fallbackSupervisor.openSession('s-fallback', AGY_DRIVER, { cwd: '/repo/project-c' })
+        const expectedFallbackName =
+          typeof process.getuid === 'function'
+            ? `metis-acp-cwd-${process.getuid()}`
+            : 'metis-acp-cwd'
+        const expectedFallback = join(tmpdir(), expectedFallbackName)
+        assert.equal(fallbackCwds[0], expectedFallback)
+        const fallbackStat = lstatSync(expectedFallback)
+        assert.equal(fallbackStat.isSymbolicLink(), false)
+        assert.equal(fallbackStat.isDirectory(), true)
+        assert.notEqual(fallbackCwds[0], homedir())
+        assert.notEqual(fallbackCwds[0], tmpdir())
+        assert.notEqual(fallbackCwds[0], process.cwd())
+      } finally {
+        await fallbackSupervisor.dispose()
+      }
+
+      // 4. Symlink safety: /tmp fallback refuses to follow a pre-existing symlink
+      if (process.platform !== 'win32') {
+        const prevTmpdir = process.env.TMPDIR
+        const isolatedTmp = join(tempRoot, 'isolated-tmp')
+        const symlinkTarget = join(tempRoot, 'symlink-target')
+        mkdirSync(isolatedTmp, { recursive: true })
+        mkdirSync(symlinkTarget, { recursive: true })
+        const fallbackName =
+          typeof process.getuid === 'function'
+            ? `metis-acp-cwd-${process.getuid()}`
+            : 'metis-acp-cwd'
+        symlinkSync(symlinkTarget, join(isolatedTmp, fallbackName))
+        process.env.TMPDIR = isolatedTmp
+        const symlinkSupervisor = new AcpSupervisor({
+          sharedSpawnCwd: blockingFile,
+          spawnImpl: makeMockSpawn([]),
+        })
+        try {
+          await assert.rejects(
+            () => symlinkSupervisor.openSession('s-symlink', AGY_DRIVER, { cwd: '/repo/project-d' }),
+            /not a real directory/,
+          )
+        } finally {
+          await symlinkSupervisor.dispose()
+          if (prevTmpdir === undefined) {
+            delete process.env.TMPDIR
+          } else {
+            process.env.TMPDIR = prevTmpdir
+          }
+        }
+      }
+    } finally {
+      if (prevMetisHome === undefined) {
+        delete process.env.METIS_HOME
+      } else {
+        process.env.METIS_HOME = prevMetisHome
+      }
+      safeRemoveTree(tempRoot)
+    }
   })
 })

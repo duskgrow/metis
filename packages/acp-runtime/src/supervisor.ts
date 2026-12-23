@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
-import { statSync } from 'node:fs'
+import { lstatSync, mkdirSync, statSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
 import { AcpClient, type AcpCreateSessionParams, type AcpCreateSessionResult, type AcpSendPromptResult, type AcpTransport } from './client.ts'
@@ -44,6 +45,7 @@ export type AcpSpawnFn = (spec: AcpSpawnCommand) => ManagedChildProcess
 export interface AcpSupervisorOptions {
   readonly maxConcurrentTurns?: number
   readonly idleTimeoutMs?: number
+  readonly sharedSpawnCwd?: string
   readonly now?: () => number
   readonly spawnImpl?: AcpSpawnFn
   readonly sandboxWrapper?: AcpSandboxWrapper
@@ -161,17 +163,6 @@ interface ManagedAcpConnection {
   clientDisposed: boolean
 }
 
-function resolveSharedSpawnCwd(): string {
-  for (const candidate of [homedir(), tmpdir(), process.cwd()]) {
-    try {
-      if (candidate && statSync(candidate).isDirectory()) return candidate
-    } catch {
-      // Try the next neutral directory candidate.
-    }
-  }
-  return process.cwd()
-}
-
 function isRec(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
@@ -244,6 +235,7 @@ export function buildSpawnSpec(
 export class AcpSupervisor {
   private readonly maxConcurrentTurns: number
   private readonly idleTimeoutMs: number
+  private readonly sharedSpawnCwd?: string
   private readonly now: () => number
   private readonly spawnImpl: AcpSpawnFn
   private readonly sandboxWrapper?: AcpSandboxWrapper
@@ -267,6 +259,7 @@ export class AcpSupervisor {
   constructor(options: AcpSupervisorOptions = {}) {
     this.maxConcurrentTurns = Math.max(1, options.maxConcurrentTurns ?? 3)
     this.idleTimeoutMs = options.idleTimeoutMs ?? 15 * 60 * 1000
+    this.sharedSpawnCwd = options.sharedSpawnCwd
     this.now = options.now ?? (() => Date.now())
     this.spawnImpl = options.spawnImpl ?? defaultSpawn
     this.sandboxWrapper = options.sandboxWrapper
@@ -275,6 +268,49 @@ export class AcpSupervisor {
     this.onAuthStatusUpdate = options.onAuthStatusUpdate
     this.onPermissionRequest = options.onPermissionRequest
     this.onElicitationRequest = options.onElicitationRequest
+  }
+
+  private resolveSharedSpawnCwd(env?: Readonly<Record<string, string | undefined>>): string {
+    const explicit = this.sharedSpawnCwd?.trim()
+    const metisHome = env?.METIS_HOME?.trim() || process.env.METIS_HOME?.trim()
+    const candidate = explicit
+      ? resolve(explicit)
+      : metisHome
+        ? join(resolve(metisHome), 'acp-cwd')
+        : join(homedir(), '.metis', 'acp-cwd')
+
+    try {
+      mkdirSync(candidate, { recursive: true, mode: 0o700 })
+      if (statSync(candidate).isDirectory()) {
+        return candidate
+      }
+    } catch {
+      // Fall through to dedicated temporary fallback directory.
+    }
+
+    const fallbackDirName =
+      typeof process.getuid === 'function'
+        ? `metis-acp-cwd-${process.getuid()}`
+        : 'metis-acp-cwd'
+    const fallback = join(tmpdir(), fallbackDirName)
+    let existingFallbackStat: ReturnType<typeof lstatSync> | undefined
+    try {
+      existingFallbackStat = lstatSync(fallback)
+    } catch {
+      // Does not exist yet; create below.
+    }
+    if (existingFallbackStat) {
+      if (existingFallbackStat.isSymbolicLink() || !existingFallbackStat.isDirectory()) {
+        throw new Error(`ACP shared spawn cwd fallback is not a real directory: ${fallback}`)
+      }
+    } else {
+      mkdirSync(fallback, { recursive: true, mode: 0o700 })
+    }
+    const fallbackStat = lstatSync(fallback)
+    if (fallbackStat.isSymbolicLink() || !fallbackStat.isDirectory()) {
+      throw new Error(`ACP shared spawn cwd fallback is not a real directory: ${fallback}`)
+    }
+    return fallback
   }
 
   get activeSessionCount(): number {
@@ -325,7 +361,7 @@ export class AcpSupervisor {
     }
 
     const openParams: AcpOpenSessionParams = {
-      cwd: params.cwd ?? resolveSharedSpawnCwd(),
+      cwd: params.cwd ?? this.resolveSharedSpawnCwd(params.env),
       ...(params.additionalDirectories ? { additionalDirectories: params.additionalDirectories } : {}),
       ...(params.commandOverride ? { commandOverride: params.commandOverride } : {}),
       ...(params.env ? { env: params.env } : {}),
@@ -401,7 +437,7 @@ export class AcpSupervisor {
     }
 
     const openParams: AcpOpenSessionParams = {
-      cwd: options.cwd ?? resolveSharedSpawnCwd(),
+      cwd: options.cwd ?? this.resolveSharedSpawnCwd(options.env),
       ...(options.commandOverride ? { commandOverride: options.commandOverride } : {}),
       ...(options.env ? { env: options.env } : {}),
       ...(options.sandbox ? { sandbox: options.sandbox } : {}),
@@ -620,7 +656,14 @@ export class AcpSupervisor {
       if (targetDriverSessionId && connection.capabilities.supportsResume) {
         let created: AcpCreateSessionResult | undefined
         try {
-          const raw = await connection.client.resumeSession(targetDriverSessionId, params.replayFromStart ?? false)
+          const raw = await connection.client.resumeSession(targetDriverSessionId, {
+            cwd: params.cwd,
+            ...(params.additionalDirectories && params.additionalDirectories.length > 0
+              ? { additionalDirectories: params.additionalDirectories }
+              : {}),
+            mcpServers: params.mcpServers ?? [],
+            replayFromStart: params.replayFromStart ?? false,
+          })
           const rec = isRec(raw) ? raw : {}
           const resumedSessionId =
             typeof rec.sessionId === 'string' && rec.sessionId.trim().length > 0
@@ -778,7 +821,9 @@ export class AcpSupervisor {
     const sandboxActive = params.sandbox !== undefined && params.sandbox.mode !== 'off'
     // Shared connections serve sessions across different workspaces, so avoid pinning
     // the long-lived process cwd to any one repository/worktree unless sandboxed.
-    const spawnCwd = shared ? (sandboxActive ? params.cwd : resolveSharedSpawnCwd()) : params.cwd
+    const spawnCwd = shared
+      ? (sandboxActive ? params.cwd : this.resolveSharedSpawnCwd(params.env))
+      : params.cwd
     const spawnSpec = buildSpawnSpec(driver, {
       commandOverride: params.commandOverride,
       cwd: spawnCwd,

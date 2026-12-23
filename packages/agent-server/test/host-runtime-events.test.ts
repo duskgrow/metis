@@ -2449,3 +2449,734 @@ test('normalizeAcpEventsToMetis and normalizeDshEventsToMetis propagate brief, v
   assert.equal(dshDone.viewPayload.brief, 'Inspect git working tree')
   assert.equal(dshDone.viewPayload.command, 'git status -sb')
 })
+
+test('normalizeAcpEventsToMetis normalizes call_mcp_tool, strips synthetic toolSummary from args, and preserves mcpSemanticKind across updates', () => {
+  const events = normalizeAcpEventsToMetis(
+    'acp-agy-mcp-1',
+    [
+      // 1. Lazy call_mcp_tool with ACP kind: 'execute' for metis-work/work_query (JSON output -> falls back to { kind: 'mcp' })
+      {
+        seq: 1,
+        timestampMs: 1_000,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-work-query',
+            name: 'call_mcp_tool',
+            kind: 'execute',
+            title: 'call_mcp_tool',
+            status: 'in_progress',
+            rawInput: {
+              ServerName: 'metis-work',
+              ToolName: 'work_query',
+              Arguments: { op: 'list', status: 'open', toolSummary: 'inner ignored' },
+              toolSummary: 'List open work items',
+            },
+          },
+        },
+      },
+      {
+        seq: 2,
+        timestampMs: 1_200,
+        event: {
+          kind: 'tool_call_update',
+          tool: {
+            toolCallId: 'tc-work-query',
+            kind: 'execute',
+            status: 'completed',
+            rawOutput: JSON.stringify({ items: [{ id: 'w-1', title: 'Ship Wave 2A' }] }),
+          },
+        },
+      },
+      // 2. Underscore-prefixed MCP tool with knownMcpServers disambiguation
+      {
+        seq: 3,
+        timestampMs: 1_300,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-probe-echo',
+            name: 'mcp_probe_mcp_echo',
+            kind: 'other',
+            status: 'completed',
+            rawInput: { message: 'hello', toolSummary: 'Ping probe server' },
+            textContent: 'hello',
+          },
+        },
+      },
+      // 3. MCP edit_file via call_mcp_tool -> rich edit viewPayload + diff preview + mcpSemanticKind: 'edit'
+      {
+        seq: 4,
+        timestampMs: 1_400,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-mcp-edit',
+            name: 'call_mcp_tool',
+            kind: 'execute',
+            status: 'completed',
+            rawInput: {
+              ServerName: 'fs',
+              ToolName: 'edit_file',
+              Arguments: {
+                path: 'src/app.ts',
+                old_string: 'const version = 1',
+                new_string: 'const version = 2',
+              },
+              toolSummary: 'Bump version constant',
+            },
+            textContent: 'updated src/app.ts',
+          },
+        },
+      },
+      // 4. MCP read_file via call_mcp_tool -> rich read viewPayload across tool_call_update omitting rawInput
+      {
+        seq: 5,
+        timestampMs: 1_500,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-mcp-read',
+            name: 'call_mcp_tool',
+            kind: 'execute',
+            status: 'in_progress',
+            rawInput: {
+              ServerName: 'fs',
+              ToolName: 'read_file',
+              Arguments: { path: 'src/lib.ts' },
+              toolSummary: 'Read src/lib.ts',
+            },
+          },
+        },
+      },
+      {
+        seq: 6,
+        timestampMs: 1_600,
+        event: {
+          kind: 'tool_call_update',
+          tool: {
+            toolCallId: 'tc-mcp-read',
+            status: 'completed',
+            textContent: '1: export const ok = true\n',
+          },
+        },
+      },
+      // 5. Generic 3rd-party MCP tool github/search_issues -> stays cleanly on { kind: 'mcp' }
+      {
+        seq: 7,
+        timestampMs: 1_700,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-gh-search',
+            name: 'mcp__github__search_issues',
+            kind: 'other',
+            status: 'completed',
+            rawInput: { q: 'is:open label:bug', toolSummary: 'Search bug issues' },
+            textContent: JSON.stringify([{ number: 42, title: 'Fix edge case' }]),
+          },
+        },
+      },
+    ],
+    () => 9999,
+    { driverId: 'agy', knownMcpServers: ['probe_mcp'] },
+  )
+
+  assert.equal(events.length, 7)
+
+  // 1a. work_query start
+  const wqStart = events[0]
+  assert.ok(wqStart && wqStart.kind === 'tool_call')
+  assert.equal(wqStart.toolKind, 'mcp')
+  assert.equal(wqStart.mcpServer, 'metis-work')
+  assert.equal(wqStart.mcpTool, 'work_query')
+  assert.equal(wqStart.mcpSemanticKind, 'read')
+  assert.equal(wqStart.brief, 'List open work items')
+  assert.ok(wqStart.viewPayload && wqStart.viewPayload.kind === 'mcp')
+  assert.equal(wqStart.viewPayload.server, 'metis-work')
+  assert.equal(wqStart.viewPayload.tool, 'work_query')
+  assert.deepEqual(wqStart.viewPayload.args, { op: 'list', status: 'open' })
+
+  // 1b. work_query update (omits rawInput & name, returns JSON -> stays on { kind: 'mcp' })
+  const wqDone = events[1]
+  assert.ok(wqDone && wqDone.kind === 'tool_call')
+  assert.equal(wqDone.toolKind, 'mcp')
+  assert.equal(wqDone.mcpServer, 'metis-work')
+  assert.equal(wqDone.mcpTool, 'work_query')
+  assert.equal(wqDone.mcpSemanticKind, 'read')
+  assert.equal(wqDone.brief, 'List open work items')
+  assert.ok(wqDone.viewPayload && wqDone.viewPayload.kind === 'mcp')
+  assert.equal(wqDone.viewPayload.server, 'metis-work')
+  assert.equal(wqDone.viewPayload.tool, 'work_query')
+  assert.deepEqual(wqDone.viewPayload.args, { op: 'list', status: 'open' })
+  assert.match(wqDone.viewPayload.resultText ?? '', /Ship Wave 2A/)
+
+  // 2. mcp_probe_mcp_echo disambiguated via knownMcpServers
+  const probeEv = events[2]
+  assert.ok(probeEv && probeEv.kind === 'tool_call')
+  assert.equal(probeEv.toolKind, 'mcp')
+  assert.equal(probeEv.mcpServer, 'probe_mcp')
+  assert.equal(probeEv.mcpTool, 'echo')
+  assert.equal(probeEv.mcpSemanticKind, undefined)
+  assert.equal(probeEv.brief, 'Ping probe server')
+  assert.ok(probeEv.viewPayload && probeEv.viewPayload.kind === 'mcp')
+  assert.equal(probeEv.viewPayload.server, 'probe_mcp')
+  assert.equal(probeEv.viewPayload.tool, 'echo')
+  assert.deepEqual(probeEv.viewPayload.args, { message: 'hello' })
+
+  // 3. call_mcp_tool -> fs/edit_file emits semantic edit viewPayload + diff + locations
+  const editEv = events[3]
+  assert.ok(editEv && editEv.kind === 'tool_call')
+  assert.equal(editEv.toolKind, 'mcp')
+  assert.equal(editEv.mcpServer, 'fs')
+  assert.equal(editEv.mcpTool, 'edit_file')
+  assert.equal(editEv.mcpSemanticKind, 'edit')
+  assert.equal(editEv.brief, 'Bump version constant')
+  assert.deepEqual(editEv.locations, [{ path: 'src/app.ts' }])
+  assert.deepEqual(editEv.diff, {
+    path: 'src/app.ts',
+    before: 'const version = 1',
+    after: 'const version = 2',
+    added: 1,
+    removed: 1,
+  })
+  assert.deepEqual(editEv.viewPayload, {
+    kind: 'edit',
+    path: 'src/app.ts',
+    before: 'const version = 1',
+    after: 'const version = 2',
+    added: 1,
+    removed: 1,
+  })
+
+  // 4. call_mcp_tool -> fs/read_file falls back to mcp while running, promotes to semantic read once content arrives
+  const readStart = events[4]
+  assert.ok(readStart && readStart.kind === 'tool_call')
+  assert.equal(readStart.toolKind, 'mcp')
+  assert.equal(readStart.mcpSemanticKind, 'read')
+  assert.ok(readStart.viewPayload && readStart.viewPayload.kind === 'mcp')
+
+  const readDone = events[5]
+  assert.ok(readDone && readDone.kind === 'tool_call')
+  assert.equal(readDone.toolKind, 'mcp')
+  assert.equal(readDone.mcpServer, 'fs')
+  assert.equal(readDone.mcpTool, 'read_file')
+  assert.equal(readDone.mcpSemanticKind, 'read')
+  assert.equal(readDone.brief, 'Read src/lib.ts')
+  assert.deepEqual(readDone.viewPayload, {
+    kind: 'read',
+    path: 'src/lib.ts',
+    startLine: 1,
+    endLine: 1,
+    language: 'typescript',
+    content: 'export const ok = true',
+  })
+
+  // 5. github/search_issues remains on clean { kind: 'mcp' } without toolSummary in args
+  const ghEv = events[6]
+  assert.ok(ghEv && ghEv.kind === 'tool_call')
+  assert.equal(ghEv.toolKind, 'mcp')
+  assert.equal(ghEv.mcpServer, 'github')
+  assert.equal(ghEv.mcpTool, 'search_issues')
+  assert.equal(ghEv.mcpSemanticKind, undefined)
+  assert.equal(ghEv.brief, 'Search bug issues')
+  assert.ok(ghEv.viewPayload && ghEv.viewPayload.kind === 'mcp')
+  assert.equal(ghEv.viewPayload.server, 'github')
+  assert.equal(ghEv.viewPayload.tool, 'search_issues')
+  assert.deepEqual(ghEv.viewPayload.args, { q: 'is:open label:bug' })
+})
+
+test('buildMetisToolViewPayload strips synthetic keys before 20-key cap and applies MCP semantic richness gate', () => {
+  const argsWithSynthetic: Record<string, unknown> = {
+    toolSummary: 'Summary should be stripped',
+    ToolSummary: 'Upper summary stripped',
+    tool_summary: 'Snake summary stripped',
+  }
+  for (let i = 0; i < 20; i += 1) {
+    argsWithSynthetic[`k${i}`] = `v${i}`
+  }
+  const mcpPayload = buildMetisToolViewPayload({
+    name: 'mcp__github__search_issues',
+    toolKind: 'mcp',
+    status: 'done',
+    mcpServer: 'github',
+    mcpTool: 'search_issues',
+    structuredInput: argsWithSynthetic,
+  })
+  assert.ok(mcpPayload && mcpPayload.kind === 'mcp')
+  assert.equal(Object.keys(mcpPayload.args ?? {}).length, 20)
+  assert.equal('toolSummary' in (mcpPayload.args ?? {}), false)
+  assert.equal('ToolSummary' in (mcpPayload.args ?? {}), false)
+  assert.equal('tool_summary' in (mcpPayload.args ?? {}), false)
+
+  // Rich MCP write_file promotes to edit viewPayload
+  const mcpWrite = buildMetisToolViewPayload({
+    name: 'mcp__fs__write_file',
+    toolKind: 'mcp',
+    status: 'done',
+    mcpServer: 'fs',
+    mcpTool: 'write_file',
+    mcpSemanticKind: 'edit',
+    structuredInput: { path: 'src/new.ts', content: 'export const a = 1\n' },
+  })
+  assert.deepEqual(mcpWrite, {
+    kind: 'edit',
+    path: 'src/new.ts',
+    oldStartLine: 1,
+    newStartLine: 1,
+    added: 1,
+    removed: 0,
+    after: 'export const a = 1\n',
+  })
+
+  // MCP work_query with JSON output (no file path/content) fails read gate -> clean { kind: 'mcp' }
+  const workQueryPayload = buildMetisToolViewPayload({
+    name: 'mcp__metis-work__work_query',
+    toolKind: 'mcp',
+    status: 'done',
+    mcpServer: 'metis-work',
+    mcpTool: 'work_query',
+    mcpSemanticKind: 'read',
+    structuredInput: { op: 'list' },
+    textContent: '{"works":[]}',
+  })
+  assert.deepEqual(workQueryPayload, {
+    kind: 'mcp',
+    server: 'metis-work',
+    tool: 'work_query',
+    args: { op: 'list' },
+    resultText: '{"works":[]}',
+  })
+
+  // MCP execute tool without actual command fails execute gate -> clean { kind: 'mcp' }
+  const emptyExecMcp = buildMetisToolViewPayload({
+    name: 'mcp__shell__run_command',
+    toolKind: 'mcp',
+    status: 'done',
+    mcpServer: 'shell',
+    mcpTool: 'run_command',
+    mcpSemanticKind: 'execute',
+    structuredInput: { profile: 'default' },
+  })
+  assert.deepEqual(emptyExecMcp, {
+    kind: 'mcp',
+    server: 'shell',
+    tool: 'run_command',
+    args: { profile: 'default' },
+  })
+})
+
+test('normalizeDshEventsToMetis and host-runtime pass knownMcpServers to disambiguate MCP tool calls', async () => {
+  // Direct normalizeDshEventsToMetis with call_mcp_tool + mcp_probe_mcp_echo
+  const dshDirect = normalizeDshEventsToMetis(
+    'dsh-mcp-1',
+    [
+      {
+        type: 'tool/call',
+        seq: 1,
+        time: 4_000,
+        data: {
+          callId: 'c-lazy-read',
+          name: 'call_mcp_tool',
+          arguments: {
+            ServerName: 'fs',
+            ToolName: 'read_file',
+            Arguments: { path: 'README.md' },
+            toolSummary: 'Read README',
+          },
+        },
+      },
+      {
+        type: 'tool/result',
+        seq: 2,
+        time: 4_100,
+        data: {
+          callId: 'c-lazy-read',
+          content: [{ type: 'text', text: '# Metis\n' }],
+        },
+      },
+      {
+        type: 'tool/call',
+        seq: 3,
+        time: 4_200,
+        data: {
+          callId: 'c-probe',
+          name: 'mcp_probe_mcp_echo',
+          arguments: { text: 'ping' },
+        },
+      },
+    ],
+    { knownMcpServers: ['probe_mcp'] },
+  )
+
+  assert.equal(dshDirect.length, 3)
+  const readRes = dshDirect[1]
+  assert.ok(readRes && readRes.kind === 'tool_call')
+  assert.equal(readRes.toolKind, 'mcp')
+  assert.equal(readRes.mcpServer, 'fs')
+  assert.equal(readRes.mcpTool, 'read_file')
+  assert.equal(readRes.mcpSemanticKind, 'read')
+  assert.equal(readRes.brief, 'Read README')
+  assert.deepEqual(readRes.viewPayload, {
+    kind: 'read',
+    path: 'README.md',
+    language: 'markdown',
+    content: '# Metis\n',
+  })
+
+  const dshProbe = dshDirect[2]
+  assert.ok(dshProbe && dshProbe.kind === 'tool_call')
+  assert.equal(dshProbe.toolKind, 'mcp')
+  assert.equal(dshProbe.mcpServer, 'probe_mcp')
+  assert.equal(dshProbe.mcpTool, 'echo')
+
+  // Host runtime plumbing: ACP session.mcpServerNames + DSH mcpCatalogProvider -> knownMcpServers
+  const acpSession: AcpSessionViewLike = {
+    sessionId: 'acp-agy-known-1',
+    driverId: 'agy',
+    lastActivityMs: 5_000,
+    permissionMode: 'default',
+    availableCommands: [],
+    mcpServerNames: ['probe_mcp'],
+    lastSeq: 1,
+  }
+  const acpService: AcpEngineServiceLike = {
+    hasSession: (id) => id === acpSession.sessionId,
+    getSessionSummary: (id) => (id === acpSession.sessionId ? acpSession : undefined),
+    listSessions: () => [acpSession],
+    setPermissionMode: async () => {},
+    startPromptAsync: () => ({ accepted: true }),
+    getSessionEvents: () => ({
+      session: acpSession,
+      events: [
+        {
+          seq: 1,
+          timestamp: 5_001,
+          event: {
+            kind: 'tool_call',
+            tool: {
+              toolCallId: 'tc-1',
+              name: 'mcp_probe_mcp_echo',
+              status: 'completed',
+              rawInput: { msg: 'ok' },
+            },
+          },
+        },
+      ],
+    }),
+  }
+  const dshCtx: DshHostContextLike = {
+    sessionController: {
+      events: async () => ({
+        records: [
+          {
+            type: 'tool/call',
+            seq: 1,
+            time: 6_000,
+            data: { callId: 'dc-1', name: 'mcp_probe_mcp_echo', arguments: { msg: 'ok' } },
+          },
+        ],
+        hasMore: false,
+        cursor: 1,
+      }),
+    },
+  }
+  const catalogProvider = {
+    async listSanitizedServers() {
+      return [{ name: 'probe_mcp', transport: 'stdio' as const, enabled: true }]
+    },
+    async resolveServerSpecs() {
+      return []
+    },
+  }
+  const hostRuntime = new MetisHostRuntime([
+    createAcpEngineRuntime(acpService),
+    createDshEngineRuntime(dshCtx, { mcpCatalogProvider: catalogProvider }),
+  ])
+
+  const acpEventsRes = await hostRuntime.getSessionEvents({ sessionId: acpSession.sessionId })
+  const acpTool = acpEventsRes.events[0]
+  assert.ok(acpTool && acpTool.kind === 'tool_call')
+  assert.equal(acpTool.mcpServer, 'probe_mcp')
+  assert.equal(acpTool.mcpTool, 'echo')
+
+  const dshEventsRes = await hostRuntime.getSessionEvents({ sessionId: 'dsh-known-1' })
+  const dshTool = dshEventsRes.events[0]
+  assert.ok(dshTool && dshTool.kind === 'tool_call')
+  assert.equal(dshTool.mcpServer, 'probe_mcp')
+  assert.equal(dshTool.mcpTool, 'echo')
+})
+
+test('zero-arg call_mcp_tool never leaks wrapper, ACP tool_call_update omitting Arguments preserves priorCtx, and eager MCP strips toolSummary from inputPreview', () => {
+  // 1. ACP: zero-arg call_mcp_tool, lazy update omitting Arguments, and eager MCP with toolSummary
+  const acpEvents = normalizeAcpEventsToMetis(
+    'acp-mcp-edge-1',
+    [
+      // Zero-arg call_mcp_tool without Arguments (only ServerName, ToolName, toolSummary)
+      {
+        seq: 1,
+        timestampMs: 1_000,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-zero-arg',
+            name: 'call_mcp_tool',
+            kind: 'execute',
+            status: 'completed',
+            rawInput: {
+              ServerName: 'metis-probe',
+              ToolName: 'probe_ping',
+              toolSummary: 'Ping probe service',
+            },
+            textContent: 'pong',
+          },
+        },
+      },
+      // Lazy call_mcp_tool start with Arguments, followed by tool_call_update repeating wrapper WITHOUT Arguments
+      {
+        seq: 2,
+        timestampMs: 1_100,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-update-omit-args',
+            name: 'call_mcp_tool',
+            kind: 'execute',
+            status: 'in_progress',
+            rawInput: {
+              ServerName: 'metis-work',
+              ToolName: 'work_query',
+              Arguments: { op: 'list', status: 'open' },
+              toolSummary: 'List open work',
+            },
+          },
+        },
+      },
+      {
+        seq: 3,
+        timestampMs: 1_200,
+        event: {
+          kind: 'tool_call_update',
+          tool: {
+            toolCallId: 'tc-update-omit-args',
+            name: 'call_mcp_tool',
+            status: 'completed',
+            rawInput: {
+              ServerName: 'metis-work',
+              ToolName: 'work_query',
+            },
+            textContent: '{"items":[]}',
+          },
+        },
+      },
+      // Eager MCP tool with toolSummary -> brief keeps toolSummary, inputPreview omits toolSummary
+      {
+        seq: 4,
+        timestampMs: 1_300,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-eager-summary',
+            name: 'mcp_probe_mcp_echo',
+            kind: 'execute',
+            status: 'completed',
+            rawInput: {
+              message: 'hello',
+              toolSummary: 'Echo greeting',
+            },
+            textContent: 'hello',
+          },
+        },
+      },
+      // Eager MCP tool whose ONLY input key is toolSummary -> brief preserved, inputPreview undefined
+      {
+        seq: 5,
+        timestampMs: 1_400,
+        event: {
+          kind: 'tool_call',
+          tool: {
+            toolCallId: 'tc-eager-only-summary',
+            name: 'mcp_probe_mcp_ping',
+            kind: 'execute',
+            status: 'completed',
+            rawInput: {
+              toolSummary: 'Ping only',
+            },
+            textContent: 'ok',
+          },
+        },
+      },
+    ],
+    () => 9999,
+    { driverId: 'agy', knownMcpServers: ['probe_mcp', 'metis-probe'] },
+  )
+
+  assert.equal(acpEvents.length, 5)
+
+  const zeroArg = acpEvents[0]
+  assert.ok(zeroArg && zeroArg.kind === 'tool_call')
+  assert.equal(zeroArg.toolKind, 'mcp')
+  assert.equal(zeroArg.mcpServer, 'metis-probe')
+  assert.equal(zeroArg.mcpTool, 'probe_ping')
+  assert.equal(zeroArg.brief, 'Ping probe service')
+  assert.equal(zeroArg.inputPreview, undefined)
+  assert.deepEqual(zeroArg.viewPayload, {
+    kind: 'mcp',
+    server: 'metis-probe',
+    tool: 'probe_ping',
+    resultText: 'pong',
+  })
+
+  const updateOmitArgs = acpEvents[2]
+  assert.ok(updateOmitArgs && updateOmitArgs.kind === 'tool_call')
+  assert.equal(updateOmitArgs.mcpServer, 'metis-work')
+  assert.equal(updateOmitArgs.mcpTool, 'work_query')
+  assert.equal(updateOmitArgs.inputPreview, undefined)
+  assert.deepEqual(updateOmitArgs.viewPayload, {
+    kind: 'mcp',
+    server: 'metis-work',
+    tool: 'work_query',
+    args: { op: 'list', status: 'open' },
+    resultText: '{"items":[]}',
+  })
+
+  const eagerSummary = acpEvents[3]
+  assert.ok(eagerSummary && eagerSummary.kind === 'tool_call')
+  assert.equal(eagerSummary.mcpServer, 'probe_mcp')
+  assert.equal(eagerSummary.mcpTool, 'echo')
+  assert.equal(eagerSummary.mcpSemanticKind, undefined)
+  assert.equal(eagerSummary.brief, 'Echo greeting')
+  assert.equal(eagerSummary.inputPreview, '{"message":"hello"}')
+  assert.deepEqual(eagerSummary.viewPayload, {
+    kind: 'mcp',
+    server: 'probe_mcp',
+    tool: 'echo',
+    args: { message: 'hello' },
+    resultText: 'hello',
+  })
+
+  const eagerOnlySummary = acpEvents[4]
+  assert.ok(eagerOnlySummary && eagerOnlySummary.kind === 'tool_call')
+  assert.equal(eagerOnlySummary.brief, 'Ping only')
+  assert.equal(eagerOnlySummary.inputPreview, undefined)
+  assert.deepEqual(eagerOnlySummary.viewPayload, {
+    kind: 'mcp',
+    server: 'probe_mcp',
+    tool: 'ping',
+    resultText: 'ok',
+  })
+
+  // 2. DSH: both assistant/message toolCalls and tool/call enforce the same guarantees
+  const dshEvents = normalizeDshEventsToMetis(
+    'dsh-mcp-edge-1',
+    [
+      {
+        type: 'assistant/message',
+        seq: 1,
+        time: 2_000,
+        data: {
+          message: {
+            id: 'a-1',
+            content: [
+              {
+                type: 'tool-call',
+                id: 'asst-zero-arg',
+                name: 'call_mcp_tool',
+                arguments: {
+                  ServerName: 'metis-probe',
+                  ToolName: 'probe_ping',
+                  toolSummary: 'Ping from assistant block',
+                },
+              },
+              {
+                type: 'tool-call',
+                id: 'asst-eager',
+                name: 'mcp_probe_mcp_echo',
+                arguments: {
+                  message: 'hi',
+                  toolSummary: 'Echo from assistant block',
+                },
+              },
+            ],
+          },
+        },
+      },
+      {
+        type: 'tool/call',
+        seq: 2,
+        time: 2_100,
+        data: {
+          callId: 'tc-dsh-zero-arg',
+          name: 'call_mcp_tool',
+          arguments: {
+            ServerName: 'metis-probe',
+            ToolName: 'probe_ping',
+            toolSummary: 'Ping from tool/call',
+          },
+        },
+      },
+      {
+        type: 'tool/call',
+        seq: 3,
+        time: 2_200,
+        data: {
+          callId: 'tc-dsh-eager',
+          name: 'mcp_probe_mcp_echo',
+          arguments: {
+            message: 'yo',
+            toolSummary: 'Echo from tool/call',
+          },
+        },
+      },
+    ],
+    { knownMcpServers: ['probe_mcp', 'metis-probe'] },
+  )
+
+  const byCallId = new Map(
+    dshEvents
+      .filter((e): e is Extract<typeof e, { kind: 'tool_call' }> => e.kind === 'tool_call')
+      .map((e) => [e.callId, e]),
+  )
+
+  const asstZero = byCallId.get('asst-zero-arg')
+  assert.ok(asstZero)
+  assert.equal(asstZero.brief, 'Ping from assistant block')
+  assert.equal(asstZero.inputPreview, undefined)
+  assert.deepEqual(asstZero.viewPayload, {
+    kind: 'mcp',
+    server: 'metis-probe',
+    tool: 'probe_ping',
+  })
+
+  const asstEager = byCallId.get('asst-eager')
+  assert.ok(asstEager)
+  assert.equal(asstEager.brief, 'Echo from assistant block')
+  assert.equal(asstEager.inputPreview, '{"message":"hi"}')
+  assert.deepEqual(asstEager.viewPayload, {
+    kind: 'mcp',
+    server: 'probe_mcp',
+    tool: 'echo',
+    args: { message: 'hi' },
+  })
+
+  const dshZero = byCallId.get('tc-dsh-zero-arg')
+  assert.ok(dshZero)
+  assert.equal(dshZero.brief, 'Ping from tool/call')
+  assert.equal(dshZero.inputPreview, undefined)
+  assert.deepEqual(dshZero.viewPayload, {
+    kind: 'mcp',
+    server: 'metis-probe',
+    tool: 'probe_ping',
+  })
+
+  const dshEager = byCallId.get('tc-dsh-eager')
+  assert.ok(dshEager)
+  assert.equal(dshEager.brief, 'Echo from tool/call')
+  assert.equal(dshEager.inputPreview, '{"message":"yo"}')
+  assert.deepEqual(dshEager.viewPayload, {
+    kind: 'mcp',
+    server: 'probe_mcp',
+    tool: 'echo',
+    args: { message: 'yo' },
+  })
+})

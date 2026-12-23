@@ -78,6 +78,7 @@ const {
   ExplorationRollupRow,
   buildDualGutterDiffRows,
   groupToolTimelineEntries,
+  resolveToolDisplayKind,
   resolveToolEffectiveKind,
   resolveToolRenderIntent,
   shouldAutoExpandStreamingTool,
@@ -1012,4 +1013,252 @@ test("WebToolView blocks control-character obfuscated URLs alongside non-http(s)
   assert.ok(html.includes('href="https://example.com/docs"'));
   assert.equal(html.includes("javascript:alert"), false);
   assert.equal(html.includes("evil.test"), false);
+});
+
+test("Wave 2B: semantically upgraded MCP tools route to rich cards with origin badges & exploration rollup while generic MCP stays on McpToolCard", async () => {
+  await preloadLanguage("ts");
+  const snap = makeSnapshot([makeSession("s-mcp-rich")]);
+
+  const mcpRead: ToolCallItem = {
+    id: "mcp-read-1",
+    name: "call_mcp_tool",
+    toolKind: "mcp",
+    mcpServer: "fs",
+    mcpTool: "read_file",
+    mcpSemanticKind: "read",
+    summary: "src/config.ts",
+    status: "done",
+    durationMs: 25,
+    viewPayload: {
+      kind: "read",
+      path: "src/config.ts",
+      startLine: 1,
+      endLine: 2,
+      language: "ts",
+      content: "export const port = 3000;\n",
+    },
+  };
+
+  const mcpSearch: ToolCallItem = {
+    id: "mcp-search-1",
+    name: "call_mcp_tool",
+    toolKind: "mcp",
+    mcpServer: "fs",
+    mcpTool: "grep_search",
+    mcpSemanticKind: "search",
+    summary: "port",
+    status: "done",
+    durationMs: 30,
+    viewPayload: {
+      kind: "search",
+      query: "port",
+      totalMatches: 1,
+      totalFiles: 1,
+      groups: [
+        {
+          path: "src/config.ts",
+          matches: [{ line: 1, text: "export const port = 3000;" }],
+        },
+      ],
+    },
+  };
+
+  const mcpFetch: ToolCallItem = {
+    id: "mcp-fetch-1",
+    name: "mcp__firecrawl__web_fetch",
+    toolKind: "mcp",
+    mcpServer: "firecrawl",
+    mcpTool: "web_fetch",
+    mcpSemanticKind: "fetch",
+    summary: "https://example.com/api",
+    status: "done",
+    durationMs: 120,
+    viewPayload: {
+      kind: "web",
+      mode: "fetch",
+      url: "https://example.com/api",
+      markdown: "# API Docs",
+    },
+  };
+
+  const mcpWrite: ToolCallItem = {
+    id: "mcp-write-1",
+    name: "call_mcp_tool",
+    toolKind: "mcp",
+    mcpServer: "fs",
+    mcpTool: "write_file",
+    mcpSemanticKind: "edit",
+    summary: "src/new.ts",
+    status: "done",
+    durationMs: 40,
+    viewPayload: {
+      kind: "edit",
+      path: "src/new.ts",
+      after: "export const created = true;\n",
+      added: 1,
+      removed: 0,
+    },
+  };
+
+  const mcpExec: ToolCallItem = {
+    id: "mcp-exec-1",
+    name: "call_mcp_tool",
+    toolKind: "mcp",
+    mcpServer: "sh",
+    mcpTool: "run_command",
+    mcpSemanticKind: "execute",
+    brief: "Run unit checks",
+    command: "pnpm test",
+    summary: "Run unit checks",
+    status: "done",
+    durationMs: 250,
+    viewPayload: {
+      kind: "execute",
+      command: "pnpm test",
+      brief: "Run unit checks",
+      combined: "ALL PASS",
+      exitCode: 0,
+    },
+  };
+
+  const mcpDelete: ToolCallItem = {
+    id: "mcp-del-1",
+    name: "call_mcp_tool",
+    toolKind: "mcp",
+    mcpServer: "fs",
+    mcpTool: "delete_file",
+    mcpSemanticKind: "delete",
+    summary: "src/old.ts",
+    status: "done",
+    durationMs: 15,
+    viewPayload: {
+      kind: "delete_move",
+      operation: "delete",
+      entries: [{ path: "src/old.ts" }],
+    },
+  };
+
+  const genericGithubMcp: ToolCallItem = {
+    id: "mcp-gh-1",
+    name: "mcp__github__list_issues",
+    toolKind: "mcp",
+    mcpServer: "github",
+    mcpTool: "list_issues",
+    summary: "mcp__github__list_issues",
+    brief: "List open GitHub issues",
+    status: "done",
+    durationMs: 140,
+    inputPreview: JSON.stringify({
+      repo: "metis",
+      state: "open",
+      toolSummary: "List open GitHub issues",
+    }),
+    outputPreview: '{"count":1}',
+  };
+
+  const metisWorkQueryMcp: ToolCallItem = {
+    id: "mcp-work-1",
+    name: "call_mcp_tool",
+    toolKind: "mcp",
+    mcpServer: "metis-work",
+    mcpTool: "work_query",
+    mcpSemanticKind: "read",
+    summary: "call_mcp_tool",
+    brief: "Query active work items",
+    status: "done",
+    durationMs: 55,
+    inputPreview: JSON.stringify({
+      ServerName: "metis-work",
+      ToolName: "work_query",
+      Arguments: { scope: "active", toolSummary: "Drop me" },
+      toolSummary: "Query active work items",
+    }),
+    outputPreview: '{"items":[]}',
+  };
+
+  // Display kind & render intent routing
+  assert.equal(resolveToolDisplayKind(mcpRead), "read");
+  assert.equal(resolveToolDisplayKind(mcpSearch), "search");
+  assert.equal(resolveToolDisplayKind(mcpFetch), "fetch");
+  assert.equal(resolveToolDisplayKind(mcpWrite), "edit");
+  assert.equal(resolveToolDisplayKind(mcpExec), "execute");
+  assert.equal(resolveToolDisplayKind(mcpDelete), "delete");
+  assert.equal(resolveToolDisplayKind(genericGithubMcp), "mcp");
+  assert.equal(resolveToolDisplayKind(metisWorkQueryMcp), "mcp");
+
+  assert.equal(resolveToolRenderIntent(mcpRead), "exploration");
+  assert.equal(resolveToolRenderIntent(mcpSearch), "exploration");
+  assert.equal(resolveToolRenderIntent(mcpFetch), "exploration");
+  assert.equal(resolveToolRenderIntent(mcpWrite), "diff");
+  assert.equal(resolveToolRenderIntent(mcpExec), "terminal");
+  assert.equal(resolveToolRenderIntent(mcpDelete), "delete_move");
+  assert.equal(resolveToolRenderIntent(genericGithubMcp), "mcp");
+  assert.equal(resolveToolRenderIntent(metisWorkQueryMcp), "mcp");
+
+  // Consecutive semantically upgraded MCP exploration calls roll up accurately
+  const grouped = groupToolTimelineEntries([mcpRead, mcpSearch, mcpFetch, mcpWrite]);
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0]?.kind, "exploration-rollup");
+  if (grouped[0]?.kind === "exploration-rollup") {
+    assert.deepEqual(grouped[0].counts, { read: 1, search: 1, fetch: 1 });
+  }
+  assert.equal(grouped[1]?.kind, "single");
+  if (grouped[1]?.kind === "single") {
+    assert.equal(grouped[1].intent, "diff");
+    assert.equal(grouped[1].resolvedKind, "edit");
+  }
+
+  // Render rich MCP cards + generic MCP cards in detailed mode
+  const html = renderToStaticMarkup(
+    wrapBridge(
+      snap,
+      React.createElement(ToolTimeline, {
+        density: "detailed",
+        tools: [
+          mcpRead,
+          mcpWrite,
+          mcpSearch,
+          mcpExec,
+          mcpFetch,
+          mcpDelete,
+          genericGithubMcp,
+          metisWorkQueryMcp,
+        ],
+        onOpenFile: () => {},
+      }),
+    ),
+  );
+
+  // Rich MCP cards render with semantic views + subtle .tool-mcp-origin-badge
+  assert.ok(html.includes('data-testid="tool-mcp-origin-badge"'));
+  assert.ok(html.includes('title="MCP · fs / read_file"'));
+  assert.ok(html.includes('title="MCP · fs / write_file"'));
+  assert.ok(html.includes('title="MCP · fs / grep_search"'));
+  assert.ok(html.includes('title="MCP · sh / run_command"'));
+  assert.ok(html.includes('title="MCP · firecrawl / web_fetch"'));
+  assert.ok(html.includes('title="MCP · fs / delete_file"'));
+  // diffVerb uses tool.mcpTool ("write_file") -> "写入"
+  assert.ok(html.includes(">写入<"));
+
+  // Generic MCP cards render on McpToolCard with brief subtitle, semantic tone icon, and stripped synthetic keys
+  assert.ok(html.includes('data-testid="tool-card-mcp"'));
+  assert.ok(html.includes("github / "));
+  assert.ok(html.includes("list_issues"));
+  assert.ok(html.includes("List open GitHub issues"));
+  assert.ok(html.includes("metis-work / "));
+  assert.ok(html.includes("work_query"));
+  assert.ok(html.includes("Query active work items"));
+  assert.ok(html.includes("tone-read"));
+  assert.equal(html.includes("toolSummary"), false);
+  assert.equal(html.includes("ServerName"), false);
+
+  // CSS contract: .tool-mcp-origin-badge uses semantic tokens and never 999px capsule radius
+  const css = readFileSync(
+    fileURLToPath(new URL("../renderer/styles/stream.css", import.meta.url)),
+    "utf8",
+  );
+  const badgeMatch = /\.tool-mcp-origin-badge\s*\{([^}]*)\}/.exec(css);
+  assert.ok(badgeMatch?.[1], ".tool-mcp-origin-badge CSS rule must exist");
+  assert.ok(badgeMatch[1].includes("var(--metis-"));
+  assert.equal(badgeMatch[1].includes("999px"), false);
 });

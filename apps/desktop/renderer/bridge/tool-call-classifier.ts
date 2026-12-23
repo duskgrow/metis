@@ -1,14 +1,22 @@
 import {
+  BUILTIN_KNOWN_MCP_SERVERS,
+  MCP_SYNTHETIC_INPUT_KEYS,
   MUTATION_SLASH_COMMANDS,
   PATCH_LIKE_TOOL_NAMES,
   WRITE_LIKE_TOOL_NAMES,
+  classifyMcpSemanticKind,
   classifyMetisToolKind,
   extractToolBrief,
   extractToolCommand,
+  isLazyMcpToolName,
+  parseMcpToolCall,
   parseMetisCommandCategory,
+  parseMetisMcpSemanticKind,
   parseMetisToolViewPayload,
+  stripMcpSyntheticInputKeys,
   stripToolNamespace,
   type MetisCommandCategory,
+  type MetisMcpSemanticKind,
   type MetisToolDiffPreview,
   type MetisToolKind,
   type MetisToolLocation,
@@ -17,9 +25,10 @@ import {
 import {
   buildStreamingToolViewPayload,
   extractPartialJsonStrings,
+  extractPartialNestedJsonStrings,
   inferLanguageFromFilePath,
 } from "./partial-json-tool-extractor";
-import type { ToolCallItem } from "./types";
+import type { DesktopSnapshot, SessionItem, ToolCallItem } from "./types";
 
 type Rec = Record<string, unknown>;
 
@@ -56,68 +65,42 @@ function truncateBoundedText(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars - 1)}…`;
 }
 
-function parseMcpToolMetadata(
-  name: string | undefined,
-  explicitServer?: string,
-  explicitTool?: string,
-  meta?: Rec,
-): { readonly mcpServer?: string; readonly mcpTool?: string } {
-  const nestedMcp = meta && isRecord(meta.mcp) ? meta.mcp : meta;
-  let mcpServer =
-    optStr(explicitServer) ??
-    (nestedMcp
-      ? (optStr(nestedMcp.mcpServer) ??
-        optStr(nestedMcp.serverName) ??
-        optStr(nestedMcp.server))
-      : undefined);
-  let mcpTool =
-    optStr(explicitTool) ??
-    (nestedMcp
-      ? (optStr(nestedMcp.mcpTool) ??
-        optStr(nestedMcp.toolName) ??
-        optStr(nestedMcp.tool))
-      : undefined);
-
-  if (name && (!mcpServer || !mcpTool)) {
-    const candidates = [name.trim(), stripToolNamespace(name)];
-    for (const candidate of candidates) {
-      const lower = candidate.toLowerCase();
-      if (lower.startsWith("mcp__")) {
-        const rest = candidate.slice(5);
-        const sepIdx = rest.indexOf("__");
-        if (sepIdx > 0 && sepIdx < rest.length - 2) {
-          mcpServer ??= rest.slice(0, sepIdx);
-          mcpTool ??= rest.slice(sepIdx + 2);
-          break;
-        }
-      } else if (lower.startsWith("mcp:") || lower.startsWith("mcp/")) {
-        const sep = candidate[3]!;
-        const rest = candidate.slice(4);
-        const sepIdx = rest.indexOf(sep);
-        if (sepIdx > 0 && sepIdx < rest.length - 1) {
-          mcpServer ??= rest.slice(0, sepIdx);
-          mcpTool ??= rest.slice(sepIdx + 1);
-          break;
-        }
-      } else if (lower.startsWith("mcp_")) {
-        const rest = candidate.slice(4);
-        const sepIdx = rest.indexOf("_");
-        if (sepIdx > 0 && sepIdx < rest.length - 1) {
-          mcpServer ??= rest.slice(0, sepIdx);
-          mcpTool ??= rest.slice(sepIdx + 1);
-          break;
-        } else if (rest.length > 0) {
-          mcpTool ??= rest;
-          break;
-        }
-      }
+/**
+ * Collect deduplicated known MCP server names from session bindings, host MCP
+ * catalog/connected servers, and built-in Metis MCP servers for prefix
+ * disambiguation (`mcp_<server>_<tool>`).
+ */
+export function collectDesktopKnownMcpServers(
+  state: Pick<DesktopSnapshot, "mcpCatalogByNode" | "mcpServersByNode">,
+  nodeId: string | undefined,
+  session: Pick<SessionItem, "hostId" | "mcpServerNames"> | undefined,
+): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (raw: string | undefined): void => {
+    const trimmed = optStr(raw);
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(trimmed);
+  };
+  if (session?.mcpServerNames) {
+    for (const s of session.mcpServerNames) push(s);
+  }
+  const effectiveNodeId = nodeId ?? session?.hostId;
+  if (effectiveNodeId) {
+    const catalogServers = state.mcpCatalogByNode?.[effectiveNodeId]?.servers;
+    if (catalogServers) {
+      for (const s of catalogServers) push(s.name);
+    }
+    const connectedServers = state.mcpServersByNode?.[effectiveNodeId];
+    if (connectedServers) {
+      for (const s of connectedServers) push(s.name);
     }
   }
-
-  return {
-    ...(mcpServer ? { mcpServer } : {}),
-    ...(mcpTool ? { mcpTool } : {}),
-  };
+  for (const s of BUILTIN_KNOWN_MCP_SERVERS) push(s);
+  return out;
 }
 
 export interface ClassifyDesktopToolKindInput {
@@ -544,6 +527,8 @@ function extractDiffPreview(options: {
   readonly structuredInput?: Rec;
   readonly name?: string;
   readonly toolKind: MetisToolKind;
+  readonly mcpTool?: string;
+  readonly mcpSemanticKind?: MetisMcpSemanticKind;
   readonly fallbackPath?: string;
 }): MetisToolDiffPreview | undefined {
   const {
@@ -553,6 +538,8 @@ function extractDiffPreview(options: {
     structuredInput,
     name,
     toolKind,
+    mcpTool,
+    mcpSemanticKind,
     fallbackPath,
   } = options;
 
@@ -571,12 +558,16 @@ function extractDiffPreview(options: {
     if (built) return built;
   }
 
-  const baseName = name ? stripToolNamespace(name).toLowerCase() : undefined;
+  const effectiveKind: MetisToolKind = mcpSemanticKind ?? toolKind;
+  const effectiveName = mcpTool ?? name;
+  const baseName = effectiveName
+    ? stripToolNamespace(effectiveName).toLowerCase()
+    : undefined;
   const isPatchTool =
     baseName !== undefined && PATCH_LIKE_TOOL_NAMES.has(baseName);
   const isWriteTool =
     baseName !== undefined && WRITE_LIKE_TOOL_NAMES.has(baseName);
-  const isEditLike = toolKind === "edit" || isPatchTool || isWriteTool;
+  const isEditLike = effectiveKind === "edit" || isPatchTool || isWriteTool;
 
   if (!isEditLike) return undefined;
 
@@ -734,14 +725,33 @@ const FILE_PATH_LIKE_RE =
   /^(?:[A-Za-z]:[\\/]|[./~]|[^\s:]+[\\/][^\s:]+|[^\s:]+\.[A-Za-z0-9]{1,12})$/;
 const MARKDOWN_LINK_RE = /\[([^\]\r\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
 
-function parseLenientToolInput(rawInput: unknown): Rec | undefined {
+function parseLenientSingleInput(rawInput: unknown): Rec | undefined {
   const strict = parseStructuredToolInput(rawInput);
   if (strict) return strict;
   if (typeof rawInput === "string") {
     const partial = extractPartialJsonStrings(rawInput);
-    if (Object.keys(partial).length > 0) {
-      return partial;
+    const nestedArgs = extractPartialNestedJsonStrings(rawInput);
+    const hasPartial = Object.keys(partial).length > 0;
+    const hasNested = Object.keys(nestedArgs).length > 0;
+    if (hasPartial || hasNested) {
+      const out: Rec = { ...partial };
+      if (hasNested && out.Arguments === undefined) {
+        out.Arguments = { ...nestedArgs };
+      }
+      return out;
     }
+  }
+  return undefined;
+}
+
+function parseLenientToolInput(
+  rawInput: unknown,
+  inputPreview?: string,
+): Rec | undefined {
+  const primary = parseLenientSingleInput(rawInput);
+  if (primary) return primary;
+  if (inputPreview !== undefined && inputPreview !== rawInput) {
+    return parseLenientSingleInput(inputPreview);
   }
   return undefined;
 }
@@ -1658,15 +1668,18 @@ function boundMcpArgs(
   structuredInput: Rec | undefined,
 ): Readonly<Record<string, unknown>> | undefined {
   if (!structuredInput) return undefined;
+  const cleaned = stripMcpSyntheticInputKeys(structuredInput);
+  if (!cleaned) return undefined;
   const out: Record<string, unknown> = {};
   let count = 0;
-  for (const [key, val] of Object.entries(structuredInput)) {
+  for (const [key, val] of Object.entries(cleaned)) {
     if (count >= MAX_DESKTOP_VIEW_MCP_ARGS_KEYS) break;
     if (
       !key ||
       key === "__proto__" ||
       key === "constructor" ||
-      key === "prototype"
+      key === "prototype" ||
+      MCP_SYNTHETIC_INPUT_KEYS.has(key)
     ) {
       continue;
     }
@@ -1697,53 +1710,116 @@ export interface BuildDesktopToolViewPayloadInput {
   readonly exitCode?: number;
   readonly mcpServer?: string;
   readonly mcpTool?: string;
+  readonly mcpSemanticKind?: MetisMcpSemanticKind;
+  readonly knownMcpServers?: readonly string[];
 }
 
-/**
- * Build a bounded canonical `MetisToolViewPayload` across all 10 view kinds
- * (`read`, `search`, `edit`, `delete_move`, `execute`, `todo`, `ask_user`,
- * `web`, `skill`, `mcp`) for both DSH live WS frames and legacy un-updated
- * servers whose `inputPreview` may be 500-char `"…"`-truncated JSON.
- */
-export function buildDesktopToolViewPayload(
-  input: BuildDesktopToolViewPayloadInput,
-): MetisToolViewPayload | undefined {
-  if (input.explicitViewPayload !== undefined) {
-    const parsed = parseMetisToolViewPayload(input.explicitViewPayload);
-    if (parsed) return parsed;
+function isRichMcpSemanticPayload(
+  payload: MetisToolViewPayload,
+  ctx: {
+    readonly hasExtractedCommand: boolean;
+    readonly structuredInput?: Rec;
+    readonly rawOutput?: unknown;
+    readonly fullOutputText?: string;
+    readonly toolName?: string;
+  },
+): boolean {
+  switch (payload.kind) {
+    case "read":
+      return payload.path.trim().length > 0 && payload.content.length > 0;
+    case "search":
+      return payload.groups.length > 0;
+    case "edit":
+      return (
+        (typeof payload.unified === "string" && payload.unified.length > 0) ||
+        payload.before !== undefined ||
+        payload.after !== undefined
+      );
+    case "delete_move":
+      return payload.entries.length > 0;
+    case "execute":
+      return ctx.hasExtractedCommand && payload.command.trim().length > 0;
+    case "todo":
+      return payload.items.length > 0;
+    case "ask_user":
+      return payload.questions.length > 0;
+    case "web":
+      return (
+        (typeof payload.url === "string" && payload.url.trim().length > 0) ||
+        Boolean(payload.results && payload.results.length > 0) ||
+        (typeof payload.markdown === "string" &&
+          payload.markdown.trim().length > 0)
+      );
+    case "skill": {
+      const trimmedName = payload.name.trim();
+      if (trimmedName.length === 0) return false;
+      const normalizedToolName = ctx.toolName
+        ? stripToolNamespace(ctx.toolName).toLowerCase()
+        : undefined;
+      return Boolean(
+        payload.path ||
+          payload.description ||
+          (ctx.structuredInput &&
+            (optStr(ctx.structuredInput.skill) ||
+              optStr(ctx.structuredInput.name) ||
+              optStr(ctx.structuredInput.skillName) ||
+              optStr(ctx.structuredInput.skill_name) ||
+              optStr(ctx.structuredInput.id))) ||
+          (isRecord(ctx.rawOutput) &&
+            (optStr(ctx.rawOutput.name) ||
+              optStr(ctx.rawOutput.skillName) ||
+              optStr(ctx.rawOutput.skill))) ||
+          (ctx.fullOutputText &&
+            parseSkillFrontmatter(ctx.fullOutputText).name) ||
+          (normalizedToolName !== undefined &&
+            trimmedName.toLowerCase() !== normalizedToolName),
+      );
+    }
+    case "mcp":
+      return false;
   }
+}
 
+function buildSemanticDesktopToolViewPayload(params: {
+  readonly targetKind: MetisToolKind;
+  readonly name: string;
+  readonly summary?: string;
+  readonly brief?: string;
+  readonly effectiveRawInput: unknown;
+  readonly structuredInput?: Rec;
+  readonly rawOutput?: unknown;
+  readonly outputTail?: string;
+  readonly fullOutputText?: string;
+  readonly explicitDiff?: unknown;
+  readonly locations: readonly MetisToolLocation[];
+  readonly diff?: MetisToolDiffPreview;
+  readonly isMcpSemanticProjection?: boolean;
+  readonly command?: string;
+  readonly cwd?: string;
+  readonly exitCode?: number;
+  readonly mcpTool?: string;
+  readonly mcpSemanticKind?: MetisMcpSemanticKind;
+}): MetisToolViewPayload | undefined {
   const {
+    targetKind,
     name,
-    toolKind,
     summary,
     brief,
-    rawInput,
+    effectiveRawInput,
+    structuredInput,
     rawOutput,
-    inputPreview,
-    outputPreview,
     outputTail,
+    fullOutputText,
     explicitDiff,
-    locations = [],
+    locations,
     diff,
     command,
     exitCode,
-    mcpServer,
     mcpTool,
-  } = input;
+    mcpSemanticKind,
+  } = params;
 
-  const effectiveRawInput = rawInput !== undefined ? rawInput : inputPreview;
-  const structuredInput = parseLenientToolInput(effectiveRawInput);
-  const fullOutputText =
-    (typeof outputTail === "string" && outputTail.length > 0
-      ? outputTail
-      : undefined) ??
-    extractTextFromRawOutput(rawOutput) ??
-    (typeof outputPreview === "string" && outputPreview.length > 0
-      ? outputPreview
-      : undefined);
-
-  switch (toolKind) {
+  switch (targetKind) {
     case "read": {
       const path =
         locations[0]?.path ??
@@ -1875,7 +1951,9 @@ export function buildDesktopToolViewPayload(
           rawOutput: rawOutput ?? fullOutputText,
           structuredInput,
           name,
-          toolKind,
+          toolKind: targetKind,
+          mcpTool,
+          mcpSemanticKind,
           fallbackPath: locations[0]?.path,
         });
       if (resolvedDiff) {
@@ -1905,7 +1983,7 @@ export function buildDesktopToolViewPayload(
       }
       if (typeof effectiveRawInput === "string") {
         const streamed = buildStreamingToolViewPayload(
-          name,
+          mcpTool ?? name,
           effectiveRawInput,
           "edit",
         );
@@ -1926,7 +2004,7 @@ export function buildDesktopToolViewPayload(
     case "delete":
     case "move": {
       const operation: "delete" | "move" =
-        toolKind === "move" ? "move" : "delete";
+        targetKind === "move" ? "move" : "delete";
       const entries: Array<{
         readonly path: string;
         readonly targetPath?: string;
@@ -2030,12 +2108,12 @@ export function buildDesktopToolViewPayload(
         command ??
         extractToolCommand({
           structuredInput,
-          toolKind,
+          toolKind: "execute",
         }) ??
         summary ??
         name;
       const cwd =
-        input.cwd ??
+        params.cwd ??
         (structuredInput
           ? (optStr(structuredInput.cwd) ??
             optStr(structuredInput.Cwd) ??
@@ -2141,7 +2219,7 @@ export function buildDesktopToolViewPayload(
     }
 
     case "fetch": {
-      const baseName = stripToolNamespace(name).toLowerCase();
+      const baseName = stripToolNamespace(mcpTool ?? name).toLowerCase();
       const query = structuredInput
         ? (optStr(structuredInput.query) ??
           optStr(structuredInput.Query) ??
@@ -2221,7 +2299,7 @@ export function buildDesktopToolViewPayload(
           pathDerivedName = last.replace(/\.md$/i, "");
         }
       }
-      const skillName =
+      const explicitSkillName =
         (structuredInput
           ? (optStr(structuredInput.skill) ??
             optStr(structuredInput.name) ??
@@ -2235,9 +2313,11 @@ export function buildDesktopToolViewPayload(
             optStr(rawOutput.skill))
           : undefined) ??
         frontmatter.name ??
-        pathDerivedName ??
-        summary ??
-        name;
+        pathDerivedName;
+      const skillName = params.isMcpSemanticProjection
+        ? explicitSkillName
+        : (explicitSkillName ?? summary ?? name);
+      if (!skillName) return undefined;
       const rawDesc =
         (structuredInput ? optStr(structuredInput.description) : undefined) ??
         (isRecord(rawOutput)
@@ -2255,32 +2335,177 @@ export function buildDesktopToolViewPayload(
       });
     }
 
-    case "mcp": {
-      const resolvedTool = mcpTool ?? (stripToolNamespace(name) || name);
-      const args = boundMcpArgs(structuredInput);
-      let resultText: string | undefined;
-      let wasTruncated = false;
-      if (fullOutputText !== undefined && fullOutputText.length > 0) {
-        const b = boundHeadWithFlag(
-          fullOutputText,
-          MAX_DESKTOP_VIEW_MCP_RESULT_CHARS,
-        );
-        resultText = b.text;
-        if (b.truncated) wasTruncated = true;
-      }
-      return parseMetisToolViewPayload({
-        kind: "mcp",
-        ...(mcpServer ? { server: mcpServer } : {}),
-        tool: resolvedTool,
-        ...(args ? { args } : {}),
-        ...(resultText !== undefined ? { resultText } : {}),
-        ...(wasTruncated ? { truncated: true } : {}),
-      });
-    }
-
     default:
       return undefined;
   }
+}
+
+/**
+ * Build a bounded canonical `MetisToolViewPayload` across all 10 view kinds
+ * (`read`, `search`, `edit`, `delete_move`, `execute`, `todo`, `ask_user`,
+ * `web`, `skill`, `mcp`) for both DSH live WS frames and legacy un-updated
+ * servers whose `inputPreview` may be 500-char `"…"`-truncated JSON.
+ */
+export function buildDesktopToolViewPayload(
+  input: BuildDesktopToolViewPayloadInput,
+): MetisToolViewPayload | undefined {
+  if (input.explicitViewPayload !== undefined) {
+    const parsed = parseMetisToolViewPayload(input.explicitViewPayload);
+    if (parsed) return parsed;
+  }
+
+  const {
+    name,
+    toolKind,
+    summary,
+    brief,
+    rawInput,
+    rawOutput,
+    inputPreview,
+    outputPreview,
+    outputTail,
+    explicitDiff,
+    locations = [],
+    diff,
+    command,
+    cwd,
+    exitCode,
+    mcpServer,
+    mcpTool,
+    mcpSemanticKind,
+    knownMcpServers,
+  } = input;
+
+  const effectiveRawInput = rawInput !== undefined ? rawInput : inputPreview;
+  const rawStructuredInput = parseLenientToolInput(rawInput, inputPreview);
+  const parsedMcp =
+    toolKind === "mcp" ||
+    mcpServer !== undefined ||
+    mcpTool !== undefined ||
+    isLazyMcpToolName(name)
+      ? parseMcpToolCall({
+          name,
+          rawInput: effectiveRawInput,
+          structuredInput: rawStructuredInput,
+          explicitServer: mcpServer,
+          explicitTool: mcpTool,
+          knownMcpServers,
+        })
+      : undefined;
+  const resolvedMcpServer = parsedMcp?.mcpServer ?? mcpServer;
+  const resolvedMcpTool = parsedMcp?.mcpTool ?? mcpTool;
+  const structuredInput = parsedMcp?.isLazyCall
+    ? parsedMcp.unwrappedInput
+    : (parsedMcp?.unwrappedInput ?? rawStructuredInput);
+  const effectiveExtractionRawInput = parsedMcp?.isLazyCall
+    ? parsedMcp.unwrappedInput
+    : (parsedMcp?.unwrappedInput ?? effectiveRawInput);
+  const effectiveBrief = brief ?? parsedMcp?.toolSummary;
+
+  const fullOutputText =
+    (typeof outputTail === "string" && outputTail.length > 0
+      ? outputTail
+      : undefined) ??
+    extractTextFromRawOutput(rawOutput) ??
+    (typeof outputPreview === "string" && outputPreview.length > 0
+      ? outputPreview
+      : undefined);
+
+  if (toolKind === "mcp") {
+    const resolvedSemanticKind: MetisMcpSemanticKind | undefined =
+      mcpSemanticKind ??
+      parsedMcp?.explicitSemanticKind ??
+      classifyMcpSemanticKind({
+        mcpServer: resolvedMcpServer,
+        mcpTool: resolvedMcpTool,
+        isLazyCall: parsedMcp?.isLazyCall,
+        annotations: parsedMcp?.annotations,
+      });
+
+    if (resolvedSemanticKind) {
+      const extractedCmd =
+        command ??
+        (resolvedSemanticKind === "execute"
+          ? extractToolCommand({
+              structuredInput,
+              toolKind: "execute",
+            })
+          : undefined);
+      const semanticPayload = buildSemanticDesktopToolViewPayload({
+        targetKind: resolvedSemanticKind,
+        name: resolvedMcpTool ?? name,
+        summary,
+        brief: effectiveBrief,
+        effectiveRawInput: effectiveExtractionRawInput,
+        structuredInput,
+        rawOutput,
+        outputTail,
+        fullOutputText,
+        explicitDiff,
+        locations,
+        diff,
+        command: extractedCmd,
+        cwd,
+        exitCode,
+        mcpTool: resolvedMcpTool,
+        mcpSemanticKind: resolvedSemanticKind,
+        isMcpSemanticProjection: true,
+      });
+      if (
+        semanticPayload &&
+        isRichMcpSemanticPayload(semanticPayload, {
+          hasExtractedCommand: Boolean(extractedCmd),
+          structuredInput,
+          rawOutput,
+          fullOutputText,
+          toolName: resolvedMcpTool ?? name,
+        })
+      ) {
+        return semanticPayload;
+      }
+    }
+
+    const resolvedTool = resolvedMcpTool ?? (stripToolNamespace(name) || name);
+    const args = boundMcpArgs(structuredInput);
+    let resultText: string | undefined;
+    let wasTruncated = false;
+    if (fullOutputText !== undefined && fullOutputText.length > 0) {
+      const b = boundHeadWithFlag(
+        fullOutputText,
+        MAX_DESKTOP_VIEW_MCP_RESULT_CHARS,
+      );
+      resultText = b.text;
+      if (b.truncated) wasTruncated = true;
+    }
+    return parseMetisToolViewPayload({
+      kind: "mcp",
+      ...(resolvedMcpServer ? { server: resolvedMcpServer } : {}),
+      tool: resolvedTool,
+      ...(args ? { args } : {}),
+      ...(resultText !== undefined ? { resultText } : {}),
+      ...(wasTruncated ? { truncated: true } : {}),
+    });
+  }
+
+  return buildSemanticDesktopToolViewPayload({
+    targetKind: toolKind,
+    name,
+    summary,
+    brief: effectiveBrief,
+    effectiveRawInput: effectiveExtractionRawInput,
+    structuredInput,
+    rawOutput,
+    outputTail,
+    fullOutputText,
+    explicitDiff,
+    locations,
+    diff,
+    command,
+    cwd,
+    exitCode,
+    mcpTool: resolvedMcpTool,
+    mcpSemanticKind,
+  });
 }
 
 export interface EnrichToolCallFieldsInput {
@@ -2305,6 +2530,8 @@ export interface EnrichToolCallFieldsInput {
   readonly command?: unknown;
   readonly mcpServer?: string;
   readonly mcpTool?: string;
+  readonly mcpSemanticKind?: MetisMcpSemanticKind | (string & {});
+  readonly knownMcpServers?: readonly string[];
   readonly meta?: Rec;
   readonly existing?: Pick<
     ToolCallItem,
@@ -2317,6 +2544,7 @@ export interface EnrichToolCallFieldsInput {
     | "command"
     | "mcpServer"
     | "mcpTool"
+    | "mcpSemanticKind"
     | "parentToolCallId"
     | "delegatedChildSessionId"
     | "originChildSessionId"
@@ -2332,6 +2560,7 @@ export interface EnrichedToolCallFields {
   readonly command?: string;
   readonly mcpServer?: string;
   readonly mcpTool?: string;
+  readonly mcpSemanticKind?: MetisMcpSemanticKind;
   readonly parentToolCallId?: string;
   readonly delegatedChildSessionId?: string;
   readonly originChildSessionId?: string;
@@ -2354,6 +2583,14 @@ function mergeViewPayloadWithExisting(
     return built;
   }
   if (!built) return existing;
+  if (
+    !hasExplicitServerPayload &&
+    built.kind === "mcp" &&
+    existing &&
+    existing.kind !== "mcp"
+  ) {
+    return existing;
+  }
   if (!existing || existing.kind !== built.kind) return built;
 
   if (built.kind === "execute" && existing.kind === "execute") {
@@ -2422,14 +2659,24 @@ export function enrichToolCallFields(
     (claudeCodeMeta ? optStr(claudeCodeMeta.parentToolUseId) : undefined) ??
     existing?.parentToolCallId;
 
-  const { mcpServer: parsedServer, mcpTool: parsedTool } = parseMcpToolMetadata(
-    input.name,
-    input.mcpServer,
-    input.mcpTool,
-    meta,
+  const effectiveRawInput =
+    input.rawInput !== undefined ? input.rawInput : input.inputPreview;
+  const structuredInput = parseLenientToolInput(
+    input.rawInput,
+    input.inputPreview,
   );
-  const mcpServer = parsedServer ?? existing?.mcpServer;
-  const mcpTool = parsedTool ?? existing?.mcpTool;
+
+  const parsedMcp = parseMcpToolCall({
+    name: input.name,
+    rawInput: effectiveRawInput,
+    structuredInput,
+    explicitServer: input.mcpServer,
+    explicitTool: input.mcpTool,
+    meta,
+    knownMcpServers: input.knownMcpServers,
+  });
+  const mcpServer = parsedMcp.mcpServer ?? existing?.mcpServer;
+  const mcpTool = parsedMcp.mcpTool ?? existing?.mcpTool;
 
   const classifiedKind = classifyDesktopToolKind({
     name: input.name,
@@ -2445,14 +2692,34 @@ export function enrichToolCallFields(
       ? classifiedKind
       : (existing?.toolKind ?? "other");
 
-  const effectiveRawInput =
-    input.rawInput !== undefined ? input.rawInput : input.inputPreview;
-  const structuredInput = parseLenientToolInput(effectiveRawInput);
+  const explicitSemanticKind =
+    parseMetisMcpSemanticKind(input.mcpSemanticKind) ??
+    parsedMcp.explicitSemanticKind;
+  const mcpSemanticKind: MetisMcpSemanticKind | undefined =
+    toolKind === "mcp"
+      ? (explicitSemanticKind ??
+        classifyMcpSemanticKind({
+          mcpServer,
+          mcpTool,
+          rawKind: input.toolKind,
+          isLazyCall: parsedMcp.isLazyCall,
+          annotations: parsedMcp.annotations,
+          explicitSemanticKind,
+        }) ??
+        existing?.mcpSemanticKind)
+      : undefined;
+
+  const effectiveInput = parsedMcp.isLazyCall
+    ? parsedMcp.unwrappedInput
+    : (parsedMcp.unwrappedInput ?? structuredInput);
+  const effectiveExtractionRawInput = parsedMcp.isLazyCall
+    ? parsedMcp.unwrappedInput
+    : (parsedMcp.unwrappedInput ?? effectiveRawInput);
 
   const extractedLocations = extractLocationsFromInputs(
     input.locations ?? meta?.locations,
-    effectiveRawInput,
-    structuredInput,
+    effectiveExtractionRawInput,
+    effectiveInput,
   );
   const locations: MetisToolLocation[] | undefined =
     extractedLocations.length > 0
@@ -2463,14 +2730,16 @@ export function enrichToolCallFields(
 
   const extractedDiff = extractDiffPreview({
     explicitDiff: input.diff ?? meta?.diff,
-    rawInput: effectiveRawInput,
+    rawInput: effectiveExtractionRawInput,
     rawOutput:
       input.rawOutput !== undefined
         ? input.rawOutput
         : (input.outputTail ?? input.outputPreview),
-    structuredInput,
+    structuredInput: effectiveInput,
     name: input.name,
     toolKind,
+    mcpTool,
+    mcpSemanticKind,
     fallbackPath: locations?.[0]?.path,
   });
   const diff = extractedDiff ?? existing?.diff;
@@ -2490,8 +2759,8 @@ export function enrichToolCallFields(
   const command =
     extractToolCommand({
       explicitCommand: input.command ?? meta?.command,
-      structuredInput,
-      toolKind,
+      structuredInput: effectiveInput,
+      toolKind: mcpSemanticKind ?? toolKind,
     }) ?? existing?.command;
 
   const rawExplicitViewPayload = input.viewPayload ?? meta?.viewPayload;
@@ -2502,14 +2771,25 @@ export function enrichToolCallFields(
   const explicitBrief =
     optStr(input.brief) ??
     (meta ? optStr(meta.brief) : undefined) ??
+    parsedMcp.toolSummary ??
     (parsedExplicitViewPayload?.kind === "execute"
       ? parsedExplicitViewPayload.brief
       : undefined);
+  const briefStructuredInput =
+    structuredInput && effectiveInput && structuredInput !== effectiveInput
+      ? { ...effectiveInput, ...structuredInput }
+      : (structuredInput ?? effectiveInput);
+  const briefSummary =
+    input.summary &&
+    mcpTool &&
+    input.summary.trim().toLowerCase() === mcpTool.trim().toLowerCase()
+      ? undefined
+      : input.summary;
   const brief =
     extractToolBrief({
       explicitBrief,
-      structuredInput,
-      summary: input.summary,
+      structuredInput: briefStructuredInput,
+      summary: briefSummary,
       command,
       name: input.name,
     }) ?? existing?.brief;
@@ -2534,6 +2814,8 @@ export function enrichToolCallFields(
       exitCode: input.exitCode,
       mcpServer,
       mcpTool,
+      ...(mcpSemanticKind ? { mcpSemanticKind } : {}),
+      ...(input.knownMcpServers ? { knownMcpServers: input.knownMcpServers } : {}),
     });
   let viewPayload = mergeViewPayloadWithExisting(
     builtViewPayload,
@@ -2555,6 +2837,7 @@ export function enrichToolCallFields(
     ...(command ? { command } : {}),
     ...(mcpServer ? { mcpServer } : {}),
     ...(mcpTool ? { mcpTool } : {}),
+    ...(mcpSemanticKind ? { mcpSemanticKind } : {}),
     ...(parentToolCallId ? { parentToolCallId } : {}),
     ...(delegatedChildSessionId ? { delegatedChildSessionId } : {}),
     ...(originChildSessionId ? { originChildSessionId } : {}),

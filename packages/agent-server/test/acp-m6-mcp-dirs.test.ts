@@ -35,6 +35,7 @@ interface MockAcpController {
 interface MockAcpOptions {
   readonly capabilities?: Record<string, unknown>
   readonly failResume?: boolean
+  readonly protocolVersion?: 1 | 2
   readonly supportsResume?: boolean
 }
 
@@ -83,12 +84,13 @@ function createMockAcpChild(options: MockAcpOptions = {}): MockAcpController {
 
       if (msg.method === 'initialize') {
         const supportsResume = options.supportsResume !== false
+        const protocolVersion = options.protocolVersion ?? 2
         send({
           jsonrpc: '2.0',
           id: msg.id,
           result: {
-            protocolVersion: 2,
-            agentInfo: { name: 'MockM6Agent', version: '2.0.0' },
+            protocolVersion,
+            agentInfo: { name: 'MockM6Agent', version: `${protocolVersion}.0.0` },
             agentCapabilities: {
               mcpCapabilities: {
                 stdio: true,
@@ -590,6 +592,7 @@ describe('Phase 2 — M6 Layer 2: Host MCP catalog, budgets, session dirs & resp
       assert.deepEqual(newReq1.params.additionalDirectories, [dirs.extraDirA, dirs.extraDirB])
       assert.deepEqual(newReq1.params.mcpServers, [
         {
+          type: 'stdio',
           name: 'fs',
           command: '/bin/mcp-fs',
           args: ['--stdio'],
@@ -652,6 +655,7 @@ describe('Phase 2 — M6 Layer 2: Host MCP catalog, budgets, session dirs & resp
           headers: [{ name: 'X-Api-Key', value: 'http-secret-value' }],
         },
         {
+          type: 'stdio',
           name: 'fs',
           command: '/bin/mcp-fs',
           args: ['--stdio'],
@@ -804,6 +808,7 @@ describe('Phase 2 — M6 Layer 2: Host MCP catalog, budgets, session dirs & resp
       assert.deepEqual(respawnedReq.params.additionalDirectories, [dirs.extraDirA, dirs.extraDirB])
       assert.deepEqual(respawnedReq.params.mcpServers, [
         {
+          type: 'stdio',
           name: 'fs',
           command: '/bin/mcp-fs',
           args: ['--safe'],
@@ -856,6 +861,7 @@ describe('Phase 2 — M6 Layer 2: Host MCP catalog, budgets, session dirs & resp
       ])
       assert.deepEqual(restartNewReqs[0]?.params.mcpServers, [
         {
+          type: 'stdio',
           name: 'fs',
           command: '/bin/mcp-fs',
           args: ['--safe'],
@@ -951,7 +957,85 @@ describe('Phase 2 — M6 Layer 2: Host MCP catalog, budgets, session dirs & resp
       const secondReq = newReqs[newReqs.length - 1]
       assert.ok(secondReq)
       assert.deepEqual(secondReq.params.mcpServers, [
-        { name: 'fs', command: '/bin/mcp-fs', args: [], env: [] },
+        { type: 'stdio', name: 'fs', command: '/bin/mcp-fs', args: [], env: [] },
+      ])
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dirs.root)
+    }
+  })
+
+  it('omits type on stdio MCP servers when the ACP session negotiates protocolVersion 1', async () => {
+    const dirs = createFixtureDirs()
+    const controllers: MockAcpController[] = []
+    const specsByName: Record<string, AcpMcpServerSpec> = {
+      fs: {
+        transport: 'stdio',
+        name: 'fs',
+        command: '/bin/mcp-fs',
+        args: ['--stdio'],
+        env: [{ name: 'FS_SECRET', value: 'v1-secret' }],
+        estimatedSchemaBytes: 1_000,
+      },
+      remote: {
+        transport: 'http',
+        name: 'remote',
+        url: 'https://mcp.example.internal',
+        headers: [{ name: 'X-Api-Key', value: 'v1-http-secret' }],
+        estimatedSchemaBytes: 1_000,
+      },
+    }
+
+    const provider: HostMcpCatalogProvider = {
+      async listSanitizedServers() {
+        return [
+          { name: 'fs', transport: 'stdio', enabled: true, estimatedSchemaBytes: 1_000 },
+          { name: 'remote', transport: 'http', enabled: true, estimatedSchemaBytes: 1_000 },
+        ]
+      },
+      async resolveServerSpecs(names) {
+        return names.map((n) => specsByName[n]).filter((s): s is AcpMcpServerSpec => Boolean(s))
+      },
+    }
+
+    const service = new MetisAcpService({
+      configFile: dirs.configFile,
+      sessionsDir: dirs.sessionsDir,
+      execCommand: NOOP_EXEC,
+      resolveUserShellPath: NOOP_SHELL_PATH,
+      mcpCatalogProvider: provider,
+      spawnImpl: () => {
+        const ctrl = createMockAcpChild({ protocolVersion: 1 })
+        controllers.push(ctrl)
+        return ctrl.child
+      },
+    })
+
+    try {
+      const created = await service.createSession({
+        driverId: 'agy',
+        cwd: dirs.cwd,
+        mcpServerNames: ['fs', 'remote'],
+      })
+      assert.deepEqual(created.mcpServerNames, ['fs', 'remote'])
+
+      const newReq = controllers
+        .flatMap((c) => c.requests)
+        .find((r) => r.method === 'session/new')
+      assert.ok(newReq)
+      assert.deepEqual(newReq.params.mcpServers, [
+        {
+          name: 'fs',
+          command: '/bin/mcp-fs',
+          args: ['--stdio'],
+          env: [{ name: 'FS_SECRET', value: 'v1-secret' }],
+        },
+        {
+          type: 'http',
+          name: 'remote',
+          url: 'https://mcp.example.internal',
+          headers: [{ name: 'X-Api-Key', value: 'v1-http-secret' }],
+        },
       ])
     } finally {
       await service.dispose()

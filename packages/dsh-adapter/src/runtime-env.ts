@@ -61,6 +61,14 @@ export function resolveMetisAcpSessionsDir(metisHome?: string): string {
   return join(root, "acp-sessions");
 }
 
+/** Resolve Metis isolated ACP working directories root under `METIS_HOME/acp-cwd`. */
+export function resolveMetisAcpCwdDir(metisHome?: string): string {
+  const root = metisHome?.trim()
+    ? resolve(metisHome.trim())
+    : resolveMetisHome();
+  return join(root, "acp-cwd");
+}
+
 export interface IsolatedRuntimeEnvOptions {
   readonly metisHome: string;
   readonly baseEnv?: NodeJS.ProcessEnv;

@@ -1,13 +1,24 @@
 import type { AcpPermissionRequest } from '@metis/acp-runtime'
 import {
   HOST_PERMISSION_MODES,
+  classifyMcpToolAccess,
+  isLazyMcpToolName,
+  isMcpPrefixedToolName,
   parseHostPermissionMode,
+  parseMcpToolCall,
   type HostPermissionMode,
+  type ParsedMcpToolCall,
 } from '@metis/protocol'
 
 export { HOST_PERMISSION_MODES, parseHostPermissionMode, type HostPermissionMode }
 
-export type AcpPermissionActionClass = 'edit' | 'command' | 'read' | 'other'
+export type AcpPermissionActionClass =
+  | 'edit'
+  | 'command'
+  | 'read'
+  | 'mcp_read'
+  | 'mcp_write'
+  | 'other'
 
 export type AcpPermissionPolicyDecision = 'allow' | 'ask' | 'deny'
 
@@ -26,23 +37,130 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const str = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
 
+function parseRawInputRecord(value: unknown): Record<string, unknown> | undefined {
+  if (isRecord(value)) return value
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed)
+        if (isRecord(parsed)) return parsed
+      } catch {
+        return undefined
+      }
+    }
+  }
+  return undefined
+}
+
+function hasLazyMcpWrapperFields(rawInput: unknown): boolean {
+  const rec = parseRawInputRecord(rawInput)
+  if (!rec) return false
+  return Boolean(
+    str(rec.ServerName) ||
+      str(rec.serverName) ||
+      str(rec.server_name) ||
+      str(rec.ToolName) ||
+      str(rec.toolName) ||
+      str(rec.tool_name),
+  )
+}
+
+function titleIndicatesLazyMcpCall(rawTitle: string | undefined): boolean {
+  if (!rawTitle) return false
+  return (
+    isLazyMcpToolName(rawTitle) ||
+    /^mcp\s+tool\b/i.test(rawTitle) ||
+    /call_mcp_tool|mcp_call_tool/i.test(rawTitle)
+  )
+}
+
 function requestToolFields(req: Pick<AcpPermissionRequest, 'toolKind' | 'toolName' | 'title' | 'raw'>): {
   readonly kind?: string
+  readonly rawName?: string
   readonly name?: string
+  readonly rawTitle?: string
   readonly title?: string
+  readonly rawInput?: unknown
+  readonly meta?: Readonly<Record<string, unknown>>
+  readonly explicitServer?: string
+  readonly explicitTool?: string
 } {
   const raw = isRecord(req.raw) ? req.raw : {}
   const toolCall = isRecord(raw.toolCall) ? raw.toolCall : {}
+  const rawName = str(req.toolName) ?? str(toolCall.name)
+  const rawTitle = str(req.title) ?? str(toolCall.title)
+  const rawInput =
+    toolCall.rawInput !== undefined
+      ? toolCall.rawInput
+      : raw.rawInput !== undefined
+        ? raw.rawInput
+        : undefined
+  const toolCallMeta = isRecord(toolCall._meta) ? toolCall._meta : undefined
+  const rawMeta = isRecord(raw._meta) ? raw._meta : undefined
+  const meta =
+    toolCallMeta && rawMeta
+      ? { ...rawMeta, ...toolCallMeta }
+      : (toolCallMeta ?? rawMeta)
+  const explicitServer =
+    str(toolCall.mcpServer) ??
+    str(toolCall.serverName) ??
+    str(raw.mcpServer) ??
+    str(raw.serverName)
+  const explicitTool = str(toolCall.mcpTool) ?? str(raw.mcpTool)
   return {
     kind: (req.toolKind ?? str(toolCall.kind))?.toLowerCase(),
-    name: (req.toolName ?? str(toolCall.name))?.toLowerCase(),
-    title: (req.title ?? str(toolCall.title))?.toLowerCase(),
+    rawName,
+    name: rawName?.toLowerCase(),
+    rawTitle,
+    title: rawTitle?.toLowerCase(),
+    rawInput,
+    meta,
+    explicitServer,
+    explicitTool,
   }
+}
+
+export function parseAcpPermissionMcpCall(
+  req: Pick<AcpPermissionRequest, 'toolKind' | 'toolName' | 'title' | 'raw'>,
+  opts?: { readonly knownMcpServers?: readonly string[] },
+): ParsedMcpToolCall {
+  const { rawName, rawTitle, rawInput, meta, explicitServer, explicitTool } =
+    requestToolFields(req)
+  const candidateName =
+    rawName ??
+    (rawTitle && isLazyMcpToolName(rawTitle)
+      ? rawTitle
+      : rawTitle && isMcpPrefixedToolName(rawTitle)
+        ? rawTitle
+        : hasLazyMcpWrapperFields(rawInput) || titleIndicatesLazyMcpCall(rawTitle)
+          ? 'call_mcp_tool'
+          : undefined)
+  return parseMcpToolCall({
+    ...(candidateName ? { name: candidateName } : {}),
+    ...(rawInput !== undefined ? { rawInput } : {}),
+    ...(explicitServer ? { explicitServer } : {}),
+    ...(explicitTool ? { explicitTool } : {}),
+    ...(meta ? { meta } : {}),
+    ...(opts?.knownMcpServers ? { knownMcpServers: opts.knownMcpServers } : {}),
+  })
 }
 
 export function classifyAcpPermissionRequest(
   req: Pick<AcpPermissionRequest, 'toolKind' | 'toolName' | 'title' | 'raw'>,
+  opts?: { readonly knownMcpServers?: readonly string[] },
 ): AcpPermissionActionClass {
+  const parsedMcp = parseAcpPermissionMcpCall(req, opts)
+  if (parsedMcp.isMcp) {
+    const access = classifyMcpToolAccess({
+      ...(parsedMcp.mcpServer ? { mcpServer: parsedMcp.mcpServer } : {}),
+      ...(parsedMcp.mcpTool ? { mcpTool: parsedMcp.mcpTool } : {}),
+      isLazyCall: parsedMcp.isLazyCall,
+      ...(parsedMcp.annotations ? { annotations: parsedMcp.annotations } : {}),
+    })
+    return access === 'read' ? 'mcp_read' : 'mcp_write'
+  }
+
   const { kind, name, title } = requestToolFields(req)
   if (kind) {
     if (EDIT_TOOL_KINDS.has(kind)) return 'edit'
@@ -70,7 +188,10 @@ export function decideAcpPermission(
   actionClass: AcpPermissionActionClass,
 ): AcpPermissionPolicyDecision {
   if (mode === 'full-access') return 'allow'
-  if (actionClass === 'read') return 'allow'
+  if (actionClass === 'read' || actionClass === 'mcp_read') return 'allow'
+  if (actionClass === 'mcp_write') {
+    return mode === 'plan' ? 'deny' : 'ask'
+  }
   if (mode === 'plan') {
     if (actionClass === 'edit') return 'deny'
     return 'ask'

@@ -20,6 +20,7 @@ Metis 产品矩阵在单台个人主机上同时包含配置、设备密钥、�
 - `worktrees/`：Metis 托管创建的 Git Worktree 根目录（按仓库与分支目录隔离存放，独立维护各 Worktree 的工作目录与 `HEAD`）；
 - `acp-engines.json`：按需启用的外部 ACP 智能体引擎配置（[ADR 0008](./0008-multi-engine-acp-runtime.md)，未启用时不存在）；
 - `acp-sessions/`：持久化的外部 ACP 智能体引擎会话元数据与对话记录（支持跨 Server 重启保留，以及归档、只读回看、恢复与永久删除）；
+- `acp-cwd/`：共享外部 ACP 引擎进程（如 `agy acp`）的专属空启动目录，避免将 `$HOME` 或系统临时目录泄漏进引擎的 `workspacePaths`；
 - `hub/`：Metis Hub 持久状态目录（含 `0600` 权限的 `session-secret` 会话签名密钥与节点公钥固定记录，避免 Hub 重启导致已有客户端会话失效）；
 - `cache/sessions/`：Desktop 会话历史只读本地缓存（按哈希键隔离存储已提交消息前缀，受单主机条数与总容量上限约束，损坏时 fail-closed 自动清理）；
 - `drafts/`：Desktop 按 `(hostId, draftKey)` 持久化的未发送输入草稿（含正文、行内原子节点、附件元数据与 Diff 批注，受总条数与总容量上限约束并 fail-closed 校验），其中图片与二进制附件按 SHA-256 内容寻址去重外置存放在 `drafts/blobs/` 下。

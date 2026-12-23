@@ -49,7 +49,17 @@ import {
   parseMetisSessionArtifactKind,
   parseMetisSessionArtifactSource,
   parseMetisToolKind,
+  parseMetisMcpSemanticKind,
   parseMetisToolViewPayload,
+  parseMcpToolCall,
+  classifyMcpSemanticKind,
+  classifyMcpToolAccess,
+  stripMcpSyntheticInputKeys,
+  isLazyMcpToolName,
+  BUILTIN_KNOWN_MCP_SERVERS,
+  LAZY_MCP_DISPATCHER_NAMES,
+  MCP_SYNTHETIC_INPUT_KEYS,
+  METIS_MCP_SEMANTIC_KINDS,
   parseQuotaErrorCode,
   parseQuotaMeterStatus,
   parseQuotaPoolState,
@@ -1888,8 +1898,14 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
       description: 'Metis UI design guide',
     })
 
-    // 10. mcp (bounds args to 20 keys, strips prototype keys, bounds resultText at 8 KB)
-    const manyArgs: Record<string, unknown> = { constructor: 'bad', prototype: 'bad' }
+    // 10. mcp (bounds args to 20 keys, strips prototype & synthetic summary keys, bounds resultText at 8 KB)
+    const manyArgs: Record<string, unknown> = {
+      constructor: 'bad',
+      prototype: 'bad',
+      toolSummary: 'Synthetic summary',
+      ToolSummary: 'Synthetic summary 2',
+      tool_summary: 'Synthetic summary 3',
+    }
     for (let i = 0; i < 25; i += 1) manyArgs[`k${i}`] = i
     const mcpParsed = parseMetisToolViewPayload({
       kind: 'mcp',
@@ -1904,6 +1920,18 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
     assert.equal(Object.keys(mcpParsed.args ?? {}).length, 20)
     assert.equal(
       Object.prototype.hasOwnProperty.call(mcpParsed.args ?? {}, 'constructor'),
+      false,
+    )
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(mcpParsed.args ?? {}, 'toolSummary'),
+      false,
+    )
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(mcpParsed.args ?? {}, 'ToolSummary'),
+      false,
+    )
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(mcpParsed.args ?? {}, 'tool_summary'),
       false,
     )
     assert.equal(mcpParsed.resultText?.length, 8 * 1024)
@@ -1936,5 +1964,37 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
     assert.equal(toolEv.viewPayload?.kind, 'skill')
     assert.equal(toolEv.outputTail, 'tail output')
     assert.equal(toolEv.streaming, false)
+
+    // Verify top-level @metis/protocol re-exports MCP SSOT helpers & MetisToolCallEvent.mcpSemanticKind
+    assert.equal(isLazyMcpToolName('call_mcp_tool'), true)
+    assert.equal(LAZY_MCP_DISPATCHER_NAMES.size, 2)
+    assert.deepEqual(BUILTIN_KNOWN_MCP_SERVERS, ['metis-work'])
+    assert.equal(MCP_SYNTHETIC_INPUT_KEYS.has('toolSummary'), true)
+    assert.equal(METIS_MCP_SEMANTIC_KINDS.length, 12)
+    assert.deepEqual(stripMcpSyntheticInputKeys({ a: 1, toolSummary: 'x' }), { a: 1 })
+    const parsedCall = parseMcpToolCall({
+      name: 'mcp_metis_work_work_query',
+      structuredInput: { action: 'list', toolSummary: 'List tasks' },
+    })
+    const semanticKind = classifyMcpSemanticKind(parsedCall)
+    const accessClass = classifyMcpToolAccess(parsedCall)
+    assert.equal(semanticKind, 'read')
+    assert.equal(accessClass, 'read')
+    assert.equal(parseMetisMcpSemanticKind(semanticKind), 'read')
+    const mcpEv: MetisToolCallEvent = {
+      seq: 11,
+      sessionId: 's1',
+      protocol: 'acp',
+      timestampMs: 1_100,
+      kind: 'tool_call',
+      callId: 'tc-mcp',
+      name: 'mcp_metis_work_work_query',
+      toolKind: 'mcp',
+      mcpServer: parsedCall.mcpServer,
+      mcpTool: parsedCall.mcpTool,
+      mcpSemanticKind: semanticKind,
+      status: 'done',
+    }
+    assert.equal(mcpEv.mcpSemanticKind, 'read')
   })
 })

@@ -1,3 +1,5 @@
+import { MCP_SYNTHETIC_INPUT_KEYS, type MetisMcpSemanticKind } from './tool-metadata.js'
+
 /** Canonical Metis host permission modes shared across Server, Desktop, TUI, and Mobile. */
 export const HOST_PERMISSION_MODES = ['plan', 'default', 'auto-edit', 'full-access'] as const
 
@@ -1948,7 +1950,9 @@ function sanitizeMcpArgs(value: unknown): Readonly<Record<string, unknown>> | un
   let count = 0
   for (const [k, v] of Object.entries(value)) {
     if (count >= MAX_TOOL_VIEW_MCP_ARGS_KEYS) break
-    if (!k || k.length > 128 || FORBIDDEN_RECORD_KEYS.has(k)) continue
+    if (!k || k.length > 128 || FORBIDDEN_RECORD_KEYS.has(k) || MCP_SYNTHETIC_INPUT_KEYS.has(k)) {
+      continue
+    }
     const sanitized = sanitizeMcpArgValue(v, 0)
     if (sanitized !== undefined) {
       out[k] = sanitized
@@ -2411,6 +2415,7 @@ export interface MetisToolCallEvent extends MetisSessionEventBase {
   readonly command?: string
   readonly mcpServer?: string
   readonly mcpTool?: string
+  readonly mcpSemanticKind?: MetisMcpSemanticKind
   readonly parentToolCallId?: string
   readonly isSubagent?: boolean
   readonly childSessionId?: string

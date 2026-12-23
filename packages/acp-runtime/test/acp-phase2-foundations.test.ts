@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { describe, it } from 'node:test'
+import { after, describe, it } from 'node:test'
+import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
   ACP_AUTH_STATES,
   AcpClient,
@@ -28,6 +32,12 @@ interface MockAgentPeer {
   readonly killed: { value: boolean }
   send(frame: Record<string, unknown>): void
 }
+
+const testSharedSpawnCwdRoot = mkdtempSync(join(tmpdir(), 'metis-acp-phase2-cwd-'))
+const testSharedSpawnCwd = join(testSharedSpawnCwdRoot, 'acp-cwd')
+after(() => {
+  safeRemoveTree(testSharedSpawnCwdRoot)
+})
 
 function createMockAgentPeer(
   onMessage: (msg: Record<string, unknown>, peer: MockAgentPeer) => void,
@@ -489,6 +499,7 @@ describe('packages/acp-runtime M4 Auth foundation', () => {
     })
 
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       now: () => 50_000,
       spawnImpl: () => {
         const peer = createMockAgentPeer((msg, p) => {
@@ -563,6 +574,7 @@ describe('packages/acp-runtime M4 Auth foundation', () => {
     })
 
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       now: () => 12_345,
       onAuthStatusUpdate: (update) => authUpdates.push(update),
       spawnImpl: () => {
@@ -815,7 +827,7 @@ describe('packages/acp-runtime M5 Fork / Rewind / Cursor foundation', () => {
         cwd: '/tmp/worktree',
         additionalDirectories: ['/tmp/shared'],
         mcpServers: [
-          { name: 'fs', command: 'npx', args: ['mcp-fs'], env: [{ name: 'DEBUG', value: '1' }] },
+          { type: 'stdio', name: 'fs', command: 'npx', args: ['mcp-fs'], env: [{ name: 'DEBUG', value: '1' }] },
           { type: 'http', name: 'docs', url: 'https://docs.example.com/mcp', headers: [] },
         ],
       })
@@ -869,6 +881,7 @@ describe('packages/acp-runtime M5 Fork / Rewind / Cursor foundation', () => {
     })
 
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       now: () => (now += 100),
       spawnImpl: () => {
         const peer = createMockAgentPeer((msg, p) => {

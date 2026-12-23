@@ -10,8 +10,10 @@ import {
   initializeMetisDefaultWorkspace,
   isTransientRemoteStreamError,
   METIS_PROFILE_BUNDLES,
+  resolveMetisAcpCwdDir,
   resolveMetisAgentsHome,
   resolveMetisDefaultWorkspaceDir,
+  resolveMetisHome,
   resolveMetisHostHome,
   resolveMetisTempDir,
 } from "../dist/index.js";
@@ -152,6 +154,28 @@ test("resolveMetisDefaultWorkspaceDir resolves <METIS_HOME>/workspace", () => {
     resolveMetisDefaultWorkspaceDir(join(metisHome, ".", "nested", "..")),
     join(metisHome, "workspace"),
   );
+});
+
+test("resolveMetisAcpCwdDir resolves <METIS_HOME>/acp-cwd with explicit or env home", (t) => {
+  const metisHome = resolve("/tmp/metis-acp-cwd-test");
+  assert.equal(resolveMetisAcpCwdDir(metisHome), join(metisHome, "acp-cwd"));
+  assert.equal(
+    resolveMetisAcpCwdDir(`  ${join(metisHome, ".", "nested", "..")}  `),
+    join(metisHome, "acp-cwd"),
+  );
+
+  const previous = process.env.METIS_HOME;
+  const envHome = resolve("/tmp/metis-acp-cwd-env-home");
+  process.env.METIS_HOME = envHome;
+  t.after(() => {
+    if (previous === undefined) {
+      delete process.env.METIS_HOME;
+    } else {
+      process.env.METIS_HOME = previous;
+    }
+  });
+  assert.equal(resolveMetisAcpCwdDir(), join(resolveMetisHome(), "acp-cwd"));
+  assert.equal(resolveMetisAcpCwdDir("   "), join(envHome, "acp-cwd"));
 });
 
 test("initializeMetisDefaultWorkspace initializes <METIS_HOME>/workspace when registry is empty", async () => {

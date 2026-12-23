@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
 import { mkdir, mkdtemp, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { describe, it } from 'node:test'
+import { after, describe, it } from 'node:test'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
   AcpClient,
@@ -26,6 +27,12 @@ interface MockAgentPeer {
   readonly killed: { value: boolean }
   send(frame: Record<string, unknown>): void
 }
+
+const testSharedSpawnCwdRoot = mkdtempSync(join(tmpdir(), 'metis-acp-subagents-cwd-'))
+const testSharedSpawnCwd = join(testSharedSpawnCwdRoot, 'acp-cwd')
+after(() => {
+  safeRemoveTree(testSharedSpawnCwdRoot)
+})
 
 function createMockAgentPeer(
   onMessage: (msg: Record<string, unknown>, peer: MockAgentPeer) => void,
@@ -270,6 +277,7 @@ describe('packages/acp-runtime subagent handshake & supervisor routing', () => {
     let activePeer: MockAgentPeer | undefined
 
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       spawnImpl: () => {
         const peer = createMockAgentPeer((msg, p) => {
           if (msg.method === 'initialize') {
@@ -422,6 +430,7 @@ describe('packages/acp-runtime subagent handshake & supervisor routing', () => {
     let activePeer: MockAgentPeer | undefined
 
     const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
       spawnImpl: () => {
         const peer = createMockAgentPeer((msg, p) => {
           if (msg.method === 'initialize') {

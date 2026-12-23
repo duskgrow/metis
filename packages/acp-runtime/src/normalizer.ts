@@ -1585,6 +1585,7 @@ export function normalizeSessionUpdate(
         ...(textContent !== undefined ? { textContent } : {}),
         ...(originChildDriverSessionId ? { originChildDriverSessionId } : {}),
         ...(isSubagentTool ? { isSubagentTool: true } : {}),
+        ...(meta ? { _meta: meta } : {}),
       }
       return [{ kind: 'tool_call', sessionId, tool }]
     }

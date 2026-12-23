@@ -327,6 +327,94 @@ export const FILE_MODIFYING_TOOL_KINDS: ReadonlySet<MetisToolKind> = new Set<Met
   'execute',
 ])
 
+/** Lazy MCP dispatcher tool names that wrap an arbitrary `(server, tool, arguments)` invocation. */
+export const LAZY_MCP_DISPATCHER_NAMES: ReadonlySet<string> = new Set([
+  'call_mcp_tool',
+  'mcp_call_tool',
+])
+
+/** Built-in Metis-owned MCP server names always known for prefix disambiguation & canonicalization. */
+export const BUILTIN_KNOWN_MCP_SERVERS: readonly string[] = ['metis-work']
+
+/** Model-injected synthetic summary keys that are not real MCP tool arguments. */
+export const MCP_SYNTHETIC_INPUT_KEYS: ReadonlySet<string> = new Set([
+  'toolSummary',
+  'ToolSummary',
+  'tool_summary',
+])
+
+/** Semantic tool kinds an MCP tool may project onto without losing its top-level `'mcp'` identity. */
+export type MetisMcpSemanticKind = Exclude<MetisToolKind, 'mcp' | 'other'>
+
+/** Canonical list of `MetisMcpSemanticKind` values. */
+export const METIS_MCP_SEMANTIC_KINDS = [
+  'read',
+  'edit',
+  'delete',
+  'move',
+  'search',
+  'execute',
+  'fetch',
+  'think',
+  'subagent',
+  'ask_user',
+  'todo',
+  'skill',
+] as const satisfies readonly MetisMcpSemanticKind[]
+
+/** Fail-closed access classification for MCP tools used by permission/risk policies. */
+export type MetisMcpAccessClass = 'read' | 'write' | 'unknown'
+
+/** Narrow an arbitrary value to a canonical `MetisMcpSemanticKind`. */
+export function parseMetisMcpSemanticKind(value: unknown): MetisMcpSemanticKind | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return METIS_MCP_SEMANTIC_KINDS.find((kind) => kind === normalized)
+}
+
+export interface McpToolAnnotations {
+  readonly readOnlyHint?: boolean
+  readonly destructiveHint?: boolean
+  readonly idempotentHint?: boolean
+  readonly openWorldHint?: boolean
+}
+
+export interface ParseMcpToolCallInput {
+  readonly name?: string
+  readonly rawInput?: unknown
+  readonly structuredInput?: Readonly<Record<string, unknown>>
+  readonly explicitServer?: string
+  readonly explicitTool?: string
+  readonly meta?: Readonly<Record<string, unknown>>
+  readonly knownMcpServers?: readonly string[]
+}
+
+export interface ParsedMcpToolCall {
+  readonly isMcp: boolean
+  readonly isLazyCall: boolean
+  readonly mcpServer?: string
+  readonly mcpTool?: string
+  readonly unwrappedInput?: Record<string, unknown>
+  readonly toolSummary?: string
+  readonly annotations?: McpToolAnnotations
+  readonly explicitSemanticKind?: MetisMcpSemanticKind
+}
+
+export interface ClassifyMcpSemanticsInput {
+  readonly mcpServer?: string
+  readonly mcpTool?: string
+  readonly rawKind?: string
+  readonly isLazyCall?: boolean
+  readonly annotations?: McpToolAnnotations
+  readonly explicitSemanticKind?: MetisMcpSemanticKind | (string & {})
+}
+
+export interface IsFileModifyingToolNameOptions {
+  readonly mcpServer?: string
+  readonly mcpTool?: string
+  readonly mcpSemanticKind?: MetisMcpSemanticKind
+}
+
 const SUBAGENT_TOOL_SUFFIX_RE =
   /(?:^|[:/._-])(invoke_subagent|manage_subagents|spawn_agent|spawnagent|spawn_subagent|dispatch_agent|subagent|sub_agent)$/
 const SKILL_TOOL_SUFFIX_RE =
@@ -354,6 +442,173 @@ function optStr(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   const trimmed = value.trim()
   return trimmed.length > 0 ? trimmed : undefined
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function parseRecordFromInput(value: unknown): Record<string, unknown> | undefined {
+  if (isPlainRecord(value)) return value
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed || !trimmed.startsWith('{')) return undefined
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (isPlainRecord(parsed)) return parsed
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+function extractMcpToolSummary(
+  record: Readonly<Record<string, unknown>> | undefined,
+): string | undefined {
+  if (!record) return undefined
+  return optStr(record.toolSummary) ?? optStr(record.ToolSummary) ?? optStr(record.tool_summary)
+}
+
+function parseMcpToolAnnotations(value: unknown): McpToolAnnotations | undefined {
+  if (!isPlainRecord(value)) return undefined
+  const readOnlyHint = typeof value.readOnlyHint === 'boolean' ? value.readOnlyHint : undefined
+  const destructiveHint =
+    typeof value.destructiveHint === 'boolean' ? value.destructiveHint : undefined
+  const idempotentHint =
+    typeof value.idempotentHint === 'boolean' ? value.idempotentHint : undefined
+  const openWorldHint = typeof value.openWorldHint === 'boolean' ? value.openWorldHint : undefined
+  if (
+    readOnlyHint === undefined &&
+    destructiveHint === undefined &&
+    idempotentHint === undefined &&
+    openWorldHint === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(readOnlyHint !== undefined ? { readOnlyHint } : {}),
+    ...(destructiveHint !== undefined ? { destructiveHint } : {}),
+    ...(idempotentHint !== undefined ? { idempotentHint } : {}),
+    ...(openWorldHint !== undefined ? { openWorldHint } : {}),
+  }
+}
+
+function mergeMcpToolAnnotations(
+  base: McpToolAnnotations | undefined,
+  override: McpToolAnnotations | undefined,
+): McpToolAnnotations | undefined {
+  if (!base) return override
+  if (!override) return base
+  const readOnlyHint = override.readOnlyHint ?? base.readOnlyHint
+  const destructiveHint = override.destructiveHint ?? base.destructiveHint
+  const idempotentHint = override.idempotentHint ?? base.idempotentHint
+  const openWorldHint = override.openWorldHint ?? base.openWorldHint
+  return {
+    ...(readOnlyHint !== undefined ? { readOnlyHint } : {}),
+    ...(destructiveHint !== undefined ? { destructiveHint } : {}),
+    ...(idempotentHint !== undefined ? { idempotentHint } : {}),
+    ...(openWorldHint !== undefined ? { openWorldHint } : {}),
+  }
+}
+
+function toUnderscoredServerPrefix(serverLower: string): string {
+  return serverLower.replace(/[-.:/\s]+/g, '_')
+}
+
+function isMetisWorkMcpServer(server: string | undefined): boolean {
+  const norm = optStr(server)?.toLowerCase()
+  if (!norm) return false
+  return norm === 'metis-work' || norm === 'metis_work'
+}
+
+function collectKnownMcpServers(
+  knownMcpServers?: readonly string[],
+  extraServers?: readonly (string | undefined)[],
+): readonly string[] {
+  const seen = new Set<string>()
+  const merged: string[] = []
+  for (const source of [knownMcpServers, BUILTIN_KNOWN_MCP_SERVERS]) {
+    if (!source) continue
+    for (const raw of source) {
+      const trimmed = optStr(raw)
+      if (!trimmed) continue
+      const key = trimmed.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      merged.push(trimmed)
+    }
+  }
+  if (extraServers) {
+    for (const raw of extraServers) {
+      const trimmed = optStr(raw)
+      if (!trimmed) continue
+      const canonical = canonicalizeMcpServer(trimmed, merged)
+      const key = canonical.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      merged.push(canonical)
+    }
+  }
+  return merged
+}
+
+function canonicalizeMcpServer(rawServer: string, knownServers: readonly string[]): string {
+  const rawLower = rawServer.toLowerCase()
+  for (const known of knownServers) {
+    if (known.toLowerCase() === rawLower) return known
+  }
+  const rawUnderscored = toUnderscoredServerPrefix(rawLower)
+  for (const known of knownServers) {
+    if (toUnderscoredServerPrefix(known.toLowerCase()) === rawUnderscored) return known
+  }
+  return rawServer
+}
+
+interface ServerPrefixCandidate {
+  readonly prefix: string
+  readonly canonicalServer: string
+  readonly isExact: boolean
+}
+
+function buildServerPrefixCandidates(
+  knownServers: readonly string[],
+): readonly ServerPrefixCandidate[] {
+  const seen = new Set<string>()
+  const entries: ServerPrefixCandidate[] = []
+  for (const known of knownServers) {
+    const rawLower = known.toLowerCase()
+    if (!seen.has(rawLower)) {
+      seen.add(rawLower)
+      entries.push({ prefix: rawLower, canonicalServer: known, isExact: true })
+    }
+  }
+  for (const known of knownServers) {
+    const underscored = toUnderscoredServerPrefix(known.toLowerCase())
+    if (!seen.has(underscored)) {
+      seen.add(underscored)
+      entries.push({ prefix: underscored, canonicalServer: known, isExact: false })
+    }
+  }
+  entries.sort((a, b) => {
+    if (b.prefix.length !== a.prefix.length) return b.prefix.length - a.prefix.length
+    if (a.isExact !== b.isExact) return a.isExact ? -1 : 1
+    return 0
+  })
+  return entries
+}
+
+function isModifyingBareToolName(rawName: string): boolean {
+  const strippedLower = stripToolNamespace(rawName).toLowerCase()
+  if (
+    EDIT_TOOL_NAMES.has(strippedLower) ||
+    DELETE_TOOL_NAMES.has(strippedLower) ||
+    MOVE_TOOL_NAMES.has(strippedLower) ||
+    EXECUTE_TOOL_NAMES.has(strippedLower)
+  ) {
+    return true
+  }
+  return FILE_MODIFYING_TOOL_NAME_RE.test(rawName) || FILE_MODIFYING_TOOL_NAME_RE.test(strippedLower)
 }
 
 function truncateBoundedText(text: string, maxChars: number): string {
@@ -400,6 +655,281 @@ export function isMcpPrefixedToolName(name: string): boolean {
   )
 }
 
+/** Return true when `name` refers to a lazy MCP dispatcher (`call_mcp_tool`, `mcp_call_tool`). */
+export function isLazyMcpToolName(name: string | undefined): boolean {
+  const raw = optStr(name)
+  if (!raw) return false
+  return LAZY_MCP_DISPATCHER_NAMES.has(stripToolNamespace(raw).toLowerCase())
+}
+
+const UNSAFE_MCP_INPUT_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+])
+
+/**
+ * Strip model-injected synthetic summary keys (`toolSummary`, `ToolSummary`, `tool_summary`)
+ * and prototype-pollution keys (`__proto__`, `constructor`, `prototype`)
+ * from an MCP argument object, returning a shallow copy (or `undefined` if `args` is `undefined`).
+ */
+export function stripMcpSyntheticInputKeys(
+  args: Readonly<Record<string, unknown>> | undefined,
+): Record<string, unknown> | undefined {
+  if (!args) return undefined
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(args)) {
+    if (MCP_SYNTHETIC_INPUT_KEYS.has(key) || UNSAFE_MCP_INPUT_KEYS.has(key)) continue
+    Object.defineProperty(out, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    })
+  }
+  return out
+}
+
+/**
+ * Parse and normalize any MCP tool invocation across direct prefixed tools
+ * (`mcp__server__tool`, `mcp_server_tool`, `mcp:server:tool`, `mcp/server/tool`),
+ * lazy dispatchers (`call_mcp_tool`, `mcp_call_tool`), and explicit/meta-annotated calls.
+ */
+export function parseMcpToolCall(input: ParseMcpToolCallInput): ParsedMcpToolCall {
+  const rootMeta = isPlainRecord(input.meta)
+    ? isPlainRecord(input.meta._meta)
+      ? input.meta._meta
+      : input.meta
+    : undefined
+  const mcpMeta = rootMeta && isPlainRecord(rootMeta.mcp) ? rootMeta.mcp : undefined
+  const metisMeta = rootMeta && isPlainRecord(rootMeta.metis) ? rootMeta.metis : undefined
+
+  const metaServer = mcpMeta
+    ? (optStr(mcpMeta.server) ?? optStr(mcpMeta.serverName) ?? optStr(mcpMeta.mcpServer))
+    : undefined
+  const metaTool = mcpMeta
+    ? (optStr(mcpMeta.tool) ?? optStr(mcpMeta.toolName) ?? optStr(mcpMeta.mcpTool))
+    : undefined
+  const annotations = mergeMcpToolAnnotations(
+    parseMcpToolAnnotations(rootMeta?.annotations),
+    parseMcpToolAnnotations(mcpMeta?.annotations),
+  )
+  const explicitSemanticKind =
+    parseMetisMcpSemanticKind(metisMeta?.semanticKind) ??
+    parseMetisMcpSemanticKind(mcpMeta?.semanticKind)
+
+  const explicitServer = optStr(input.explicitServer)
+  const explicitTool = optStr(input.explicitTool)
+  const trimmedName = optStr(input.name)
+  const knownServers = collectKnownMcpServers(input.knownMcpServers, [explicitServer, metaServer])
+  const outerRecord = isPlainRecord(input.structuredInput)
+    ? input.structuredInput
+    : parseRecordFromInput(input.rawInput)
+  const outerToolSummary = extractMcpToolSummary(outerRecord)
+
+  if (isLazyMcpToolName(trimmedName)) {
+    const rawServer =
+      (outerRecord
+        ? (optStr(outerRecord.ServerName) ??
+          optStr(outerRecord.serverName) ??
+          optStr(outerRecord.server_name) ??
+          optStr(outerRecord.server))
+        : undefined) ??
+      explicitServer ??
+      metaServer
+    const mcpServer = rawServer ? canonicalizeMcpServer(rawServer, knownServers) : undefined
+    const mcpTool =
+      (outerRecord
+        ? (optStr(outerRecord.ToolName) ??
+          optStr(outerRecord.toolName) ??
+          optStr(outerRecord.tool_name) ??
+          optStr(outerRecord.tool))
+        : undefined) ??
+      explicitTool ??
+      metaTool
+    const rawUnwrapped = outerRecord
+      ? (parseRecordFromInput(outerRecord.Arguments) ??
+        parseRecordFromInput(outerRecord.arguments) ??
+        parseRecordFromInput(outerRecord.args) ??
+        parseRecordFromInput(outerRecord.input))
+      : undefined
+    const toolSummary = outerToolSummary ?? extractMcpToolSummary(rawUnwrapped)
+    const unwrappedInput = stripMcpSyntheticInputKeys(rawUnwrapped)
+
+    return {
+      isMcp: true,
+      isLazyCall: true,
+      ...(mcpServer !== undefined ? { mcpServer } : {}),
+      ...(mcpTool !== undefined ? { mcpTool } : {}),
+      ...(unwrappedInput !== undefined ? { unwrappedInput } : {}),
+      ...(toolSummary !== undefined ? { toolSummary } : {}),
+      ...(annotations !== undefined ? { annotations } : {}),
+      ...(explicitSemanticKind !== undefined ? { explicitSemanticKind } : {}),
+    }
+  }
+
+  let isPrefixed = false
+  let parsedServer: string | undefined
+  let parsedTool: string | undefined
+
+  if (trimmedName) {
+    const stripped = stripToolNamespace(trimmedName)
+    const candidates = stripped === trimmedName ? [trimmedName] : [trimmedName, stripped]
+    for (const candidate of candidates) {
+      const lower = candidate.toLowerCase()
+      if (lower.startsWith('mcp__')) {
+        isPrefixed = true
+        const rest = candidate.slice(5)
+        const sepIdx = rest.indexOf('__')
+        if (sepIdx > 0 && sepIdx < rest.length - 2) {
+          parsedServer = canonicalizeMcpServer(rest.slice(0, sepIdx), knownServers)
+          parsedTool = rest.slice(sepIdx + 2)
+        } else if (rest.length > 0) {
+          parsedTool = rest
+        }
+        break
+      }
+      if (lower.startsWith('mcp:') || lower.startsWith('mcp/')) {
+        isPrefixed = true
+        const sep = candidate[3] ?? ':'
+        const rest = candidate.slice(4)
+        const sepIdx = rest.indexOf(sep)
+        if (sepIdx > 0 && sepIdx < rest.length - 1) {
+          parsedServer = canonicalizeMcpServer(rest.slice(0, sepIdx), knownServers)
+          parsedTool = rest.slice(sepIdx + 1)
+        } else if (rest.length > 0) {
+          parsedTool = rest
+        }
+        break
+      }
+      if (lower.startsWith('mcp_')) {
+        isPrefixed = true
+        const rest = candidate.slice(4)
+        const restLower = rest.toLowerCase()
+        const prefixCandidates = buildServerPrefixCandidates(knownServers)
+        let matchedKnown = false
+        for (const entry of prefixCandidates) {
+          if (restLower.startsWith(`${entry.prefix}_`) && rest.length > entry.prefix.length + 1) {
+            parsedServer = entry.canonicalServer
+            parsedTool = rest.slice(entry.prefix.length + 1)
+            matchedKnown = true
+            break
+          }
+        }
+        if (!matchedKnown) {
+          const sepIdx = rest.indexOf('_')
+          if (sepIdx > 0 && sepIdx < rest.length - 1) {
+            parsedServer = canonicalizeMcpServer(rest.slice(0, sepIdx), knownServers)
+            parsedTool = rest.slice(sepIdx + 1)
+          } else if (rest.length > 0) {
+            parsedTool = rest
+          }
+        }
+        break
+      }
+    }
+  }
+
+  const rawResolvedServer = explicitServer ?? metaServer ?? parsedServer
+  const mcpServer = rawResolvedServer
+    ? canonicalizeMcpServer(rawResolvedServer, knownServers)
+    : undefined
+  const isMcp = Boolean(isPrefixed || mcpServer !== undefined || explicitTool || metaTool)
+  const fallbackTool =
+    isMcp && !isPrefixed && trimmedName ? optStr(stripToolNamespace(trimmedName)) : undefined
+  const mcpTool = explicitTool ?? metaTool ?? parsedTool ?? fallbackTool
+
+  return {
+    isMcp,
+    isLazyCall: false,
+    ...(mcpServer !== undefined ? { mcpServer } : {}),
+    ...(mcpTool !== undefined ? { mcpTool } : {}),
+    ...(outerToolSummary !== undefined ? { toolSummary: outerToolSummary } : {}),
+    ...(annotations !== undefined ? { annotations } : {}),
+    ...(explicitSemanticKind !== undefined ? { explicitSemanticKind } : {}),
+  }
+}
+
+/**
+ * Classify an MCP tool call into an optional semantic kind (`read`, `search`, `edit`, etc.)
+ * while leaving arbitrary 3rd-party verbs unclassified (`undefined`).
+ */
+export function classifyMcpSemanticKind(
+  input: ClassifyMcpSemanticsInput,
+): MetisMcpSemanticKind | undefined {
+  const explicit = parseMetisMcpSemanticKind(input.explicitSemanticKind)
+  if (explicit) return explicit
+
+  const rawTool = optStr(input.mcpTool)
+  const toolLower = rawTool ? stripToolNamespace(rawTool).toLowerCase() : undefined
+  if (isMetisWorkMcpServer(input.mcpServer) && toolLower) {
+    switch (toolLower) {
+      case 'work_query':
+        return 'read'
+      case 'work_recall':
+        return 'search'
+      case 'work_mutate':
+        return 'edit'
+      case 'work_signal':
+        return undefined
+      default:
+        break
+    }
+  }
+
+  const normalizedRawKind = optStr(input.rawKind)?.toLowerCase()
+  if (
+    normalizedRawKind &&
+    normalizedRawKind !== 'other' &&
+    normalizedRawKind !== 'unknown' &&
+    normalizedRawKind !== 'tool' &&
+    normalizedRawKind !== 'mcp'
+  ) {
+    const resolved =
+      parseMetisToolKind(normalizedRawKind) ?? RAW_TOOL_KIND_ALIASES[normalizedRawKind]
+    if (resolved && resolved !== 'mcp' && resolved !== 'other') {
+      // Never blindly trust generic ACP transport rawKind 'execute' for eager or lazy MCP tools
+      // unless the unwrapped tool name itself is a canonical execute tool (or explicitSemanticKind
+      // was provided above).
+      if (resolved !== 'execute' || (toolLower !== undefined && EXECUTE_TOOL_NAMES.has(toolLower))) {
+        return resolved
+      }
+    }
+  }
+
+  if (toolLower) {
+    if (ASK_USER_TOOL_NAMES.has(toolLower)) return 'ask_user'
+    if (TODO_TOOL_NAMES.has(toolLower)) return 'todo'
+    if (SKILL_TOOL_NAMES.has(toolLower)) return 'skill'
+    if (FETCH_TOOL_NAMES.has(toolLower)) return 'fetch'
+    if (READ_TOOL_NAMES.has(toolLower)) return 'read'
+    if (EDIT_TOOL_NAMES.has(toolLower)) return 'edit'
+    if (DELETE_TOOL_NAMES.has(toolLower)) return 'delete'
+    if (MOVE_TOOL_NAMES.has(toolLower)) return 'move'
+    if (SEARCH_TOOL_NAMES.has(toolLower)) return 'search'
+    if (EXECUTE_TOOL_NAMES.has(toolLower)) return 'execute'
+  }
+
+  return undefined
+}
+
+/**
+ * Fail-closed access classification for MCP tools.
+ * Never guesses `'read'` from unannotated 3rd-party tool names.
+ */
+export function classifyMcpToolAccess(input: ClassifyMcpSemanticsInput): MetisMcpAccessClass {
+  if (input.annotations?.destructiveHint === true) return 'write'
+  if (input.annotations?.readOnlyHint === true) return 'read'
+
+  const toolLower = optStr(input.mcpTool)?.toLowerCase()
+  if (isMetisWorkMcpServer(input.mcpServer) && toolLower) {
+    if (toolLower === 'work_query' || toolLower === 'work_recall') return 'read'
+    if (toolLower === 'work_mutate' || toolLower === 'work_signal') return 'write'
+  }
+
+  return 'unknown'
+}
+
 /** Return true when `name` refers to a subagent delegation or management tool. */
 export function isSubagentToolName(name: string | undefined): boolean {
   if (!name) return false
@@ -420,26 +950,38 @@ export function isSubagentToolName(name: string | undefined): boolean {
 export function isFileModifyingToolName(
   name: string | undefined,
   toolKind?: string,
+  opts?: IsFileModifyingToolNameOptions,
 ): boolean {
+  if (isMetisWorkMcpServer(opts?.mcpServer)) {
+    return false
+  }
+  if (opts?.mcpSemanticKind) {
+    return FILE_MODIFYING_TOOL_KINDS.has(opts.mcpSemanticKind)
+  }
+
+  const rawName = optStr(name)
   const normalizedKind = optStr(toolKind)?.toLowerCase()
+  const isLazy = isLazyMcpToolName(rawName)
+  const mcpTool = optStr(opts?.mcpTool)
+
+  if (isLazy || normalizedKind === 'mcp' || mcpTool !== undefined) {
+    if (mcpTool) {
+      return isModifyingBareToolName(mcpTool)
+    }
+    if (isLazy) {
+      return false
+    }
+  }
+
   if (normalizedKind) {
     const parsedKind = parseMetisToolKind(normalizedKind) ?? RAW_TOOL_KIND_ALIASES[normalizedKind]
     if (parsedKind && FILE_MODIFYING_TOOL_KINDS.has(parsedKind)) {
       return true
     }
   }
-  const rawName = optStr(name)
+
   if (!rawName) return false
-  const strippedLower = stripToolNamespace(rawName).toLowerCase()
-  if (
-    EDIT_TOOL_NAMES.has(strippedLower) ||
-    DELETE_TOOL_NAMES.has(strippedLower) ||
-    MOVE_TOOL_NAMES.has(strippedLower) ||
-    EXECUTE_TOOL_NAMES.has(strippedLower)
-  ) {
-    return true
-  }
-  return FILE_MODIFYING_TOOL_NAME_RE.test(rawName) || FILE_MODIFYING_TOOL_NAME_RE.test(strippedLower)
+  return isModifyingBareToolName(rawName)
 }
 
 export interface ClassifyMetisToolKindInput {
@@ -468,7 +1010,8 @@ export function classifyMetisToolKind(input: ClassifyMetisToolKindInput): MetisT
     optStr(input.mcpServer) !== undefined ||
     rawKindNormalized === 'mcp' ||
     (rawName !== undefined && isMcpPrefixedToolName(rawName)) ||
-    (strippedName !== undefined && isMcpPrefixedToolName(strippedName))
+    (strippedName !== undefined && isMcpPrefixedToolName(strippedName)) ||
+    isLazyMcpToolName(rawName)
   ) {
     return 'mcp'
   }
@@ -636,7 +1179,8 @@ export function extractToolBrief(options: ExtractToolBriefInput): string | undef
       sanitizeBriefText(input.brief, maxChars) ??
       sanitizeBriefText(input.description, maxChars) ??
       sanitizeBriefText(input.toolSummary, maxChars) ??
-      sanitizeBriefText(input.ToolSummary, maxChars)
+      sanitizeBriefText(input.ToolSummary, maxChars) ??
+      sanitizeBriefText(input.tool_summary, maxChars)
     if (fromInput && !isRedundantWithCommandOrName(fromInput, options.command, options.name)) {
       return fromInput
     }

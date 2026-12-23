@@ -10,6 +10,7 @@
 - Local lint (included in `pnpm run ci`, excluded from GitHub CI): `pnpm run lint` (Desktop renderer `react-hooks/rules-of-hooks`)
 - Local UI smoke (included in `pnpm run ci`, excluded from GitHub CI): `pnpm run verify:ui` (multi-fixture matrix incl. `hydrating`)
 - Live smoke (opt-in): `pnpm run smoke:server` / `pnpm run smoke:desktop`
+- Agy ACP probe (opt-in, Tier 0 zero-quota by default; `--live` uses minimal quota): `pnpm run probe:agy`
 - Commit check: `printf '%s\n\n%s\n' "$TITLE" "$BODY" | pnpm run check:commit -- -`
 
 ## Hard Boundaries

@@ -2,6 +2,7 @@ import type {
   HostElicitationFormSchema,
   MetisCommandCategory,
   MetisElicitationAction,
+  MetisMcpSemanticKind,
   MetisNoticeSeverity,
   MetisPromptContentPart,
   MetisPromptResourceLink,
@@ -132,6 +133,7 @@ export interface ToolCallItem {
   command?: string;
   mcpServer?: string;
   mcpTool?: string;
+  mcpSemanticKind?: MetisMcpSemanticKind;
   parentToolCallId?: string;
   subagentSessionId?: string;
   delegatedChildSessionId?: string;

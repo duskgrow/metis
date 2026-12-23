@@ -24,6 +24,7 @@
     "smoke:server": "node scripts/smoke-real-dsh.mjs",
     "smoke:desktop": "node scripts/smoke-desktop-local.mjs",
     "smoke:packaged": "node scripts/smoke-packaged-host.mjs",
+    "probe:agy": "node scripts/probe-agy-acp.mjs",
     "package:host": "node scripts/package-host.mjs",
     "dev:stack": "node scripts/dev-stack.mjs",
     "dev:hub": "pnpm --filter @metis/hub dev",

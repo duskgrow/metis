@@ -64,6 +64,7 @@ Desktop 由主进程 `HostConnectionController` 统一编排本机、Hub 与 SSH
   authorized_devices.json   已配对客户端 Ed25519 公钥白名单（Server / Hub 共用）
   acp-engines.json          按需启用的外部 ACP 智能体引擎配置与自定义命令（未启用时不存在）
   acp-sessions/             持久化的外部 ACP 智能体引擎会话记录
+  acp-cwd/                  共享外部 ACP 引擎进程（如 agy acp）的专属空启动目录，避免宿主机目录泄漏进 workspacePaths
   desktop-config.json       Metis Desktop 本机设备密钥对、Hub 地址与直连书签（0600）
   electron-data/            Desktop 独立浏览器分区与本地视图缓存
   cache/sessions/           Desktop 会话历史只读本地缓存（仅已提交前缀，受容量上限约束）

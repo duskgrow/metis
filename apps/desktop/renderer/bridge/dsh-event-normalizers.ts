@@ -1,4 +1,5 @@
 import {
+  isLazyMcpToolName,
   parseMetisCommandCategory,
   parseMetisPromptContentParts,
   type MetisPromptContentPart,
@@ -196,23 +197,55 @@ function formatToolSummary(name: string, rawInput: unknown): string {
     }
   }
   if (obj) {
-    const desc = str(obj.description),
-      cmd = str(obj.command);
+    const isLazy = isLazyMcpToolName(name);
+    const targetObj = isLazy
+      ? ((isRec(obj.Arguments)
+          ? obj.Arguments
+          : isRec(obj.arguments)
+            ? obj.arguments
+            : isRec(obj.args)
+              ? obj.args
+              : null) ?? obj)
+      : obj;
+    const desc =
+      str(targetObj.description) ??
+      str(obj.toolSummary) ??
+      str(obj.ToolSummary) ??
+      str(obj.tool_summary);
+    const cmd =
+      str(targetObj.command) ??
+      str(targetObj.cmd) ??
+      str(targetObj.CommandLine);
     const filePath =
-      str(obj.file_path) ??
-      str(obj.path) ??
-      str(obj.pattern) ??
-      str(obj.query) ??
-      str(obj.url);
+      str(targetObj.file_path) ??
+      str(targetObj.path) ??
+      str(targetObj.pattern) ??
+      str(targetObj.query) ??
+      str(targetObj.url);
     if (desc && cmd) return `${desc} · ${cmd.slice(0, 72)}`;
     if (cmd) return cmd.slice(0, 110);
     if (filePath) return filePath.slice(0, 110);
     if (desc) return desc.slice(0, 110);
+    if (isLazy) {
+      const toolName =
+        str(obj.ToolName) ?? str(obj.toolName) ?? str(obj.tool_name);
+      const serverName =
+        str(obj.ServerName) ?? str(obj.serverName) ?? str(obj.server_name);
+      if (serverName && toolName) return `${serverName} / ${toolName}`;
+      if (toolName) return toolName;
+    }
   }
   return previewJson(rawInput, 100) ?? name;
 }
 
-export function extractContentText(content: unknown): {
+export interface ExtractContentTextOptions {
+  readonly knownMcpServers?: readonly string[];
+}
+
+export function extractContentText(
+  content: unknown,
+  opts?: ExtractContentTextOptions,
+): {
   text: string;
   thinking?: string;
   tools: ToolCallItem[];
@@ -349,6 +382,12 @@ export function extractContentText(content: unknown): {
         command: block.command,
         ...(str(block.mcpServer) ? { mcpServer: str(block.mcpServer) } : {}),
         ...(str(block.mcpTool) ? { mcpTool: str(block.mcpTool) } : {}),
+        ...(str(block.mcpSemanticKind)
+          ? { mcpSemanticKind: str(block.mcpSemanticKind) }
+          : {}),
+        ...(opts?.knownMcpServers
+          ? { knownMcpServers: opts.knownMcpServers }
+          : {}),
         ...(meta ? { meta } : {}),
       });
       const tc: ToolCallItem = {
@@ -370,6 +409,9 @@ export function extractContentText(content: unknown): {
         ...(enriched.command ? { command: enriched.command } : {}),
         ...(enriched.mcpServer ? { mcpServer: enriched.mcpServer } : {}),
         ...(enriched.mcpTool ? { mcpTool: enriched.mcpTool } : {}),
+        ...(enriched.mcpSemanticKind
+          ? { mcpSemanticKind: enriched.mcpSemanticKind }
+          : {}),
         ...(enriched.parentToolCallId
           ? { parentToolCallId: enriched.parentToolCallId }
           : {}),
@@ -617,6 +659,8 @@ interface ToolResultEnrichment {
   readonly viewPayload?: unknown;
   readonly outputTail?: string;
   readonly rawOutput?: unknown;
+  readonly mcpSemanticKind?: string;
+  readonly knownMcpServers?: readonly string[];
   readonly meta?: Rec;
 }
 
@@ -660,6 +704,12 @@ function withToolResultPatch(
         locations: resultEnrichment.locations,
         diff: resultEnrichment.diff,
         viewPayload: resultEnrichment.viewPayload,
+        ...(resultEnrichment.mcpSemanticKind
+          ? { mcpSemanticKind: resultEnrichment.mcpSemanticKind }
+          : {}),
+        ...(resultEnrichment.knownMcpServers
+          ? { knownMcpServers: resultEnrichment.knownMcpServers }
+          : {}),
         meta: resultEnrichment.meta,
         existing: item,
       })
@@ -673,6 +723,7 @@ function withToolResultPatch(
   const { streaming: _clearedStreaming, ...baseItem } = item;
   const viewPayload = enriched?.viewPayload ?? item.viewPayload;
   const brief = enriched?.brief ?? item.brief;
+  const mcpSemanticKind = enriched?.mcpSemanticKind ?? item.mcpSemanticKind;
   return {
     ...baseItem,
     ...(brief !== undefined ? { brief } : {}),
@@ -691,6 +742,7 @@ function withToolResultPatch(
     ...(enriched?.command ? { command: enriched.command } : {}),
     ...(enriched?.mcpServer ? { mcpServer: enriched.mcpServer } : {}),
     ...(enriched?.mcpTool ? { mcpTool: enriched.mcpTool } : {}),
+    ...(mcpSemanticKind ? { mcpSemanticKind } : {}),
     ...(enriched?.parentToolCallId
       ? { parentToolCallId: enriched.parentToolCallId }
       : {}),
@@ -835,6 +887,7 @@ export interface ToolResultApplyOptions {
   readonly callStartTimes?: ReadonlyMap<string, number>;
   readonly fallbackStartTime?: number;
   readonly resultTime?: number;
+  readonly knownMcpServers?: readonly string[];
 }
 
 export function settleRunningTools(
@@ -958,6 +1011,15 @@ export function applyToolResultToMessages(
     viewPayload: data.viewPayload ?? dataMeta?.viewPayload,
     ...(outputTail !== undefined ? { outputTail } : {}),
     rawOutput: extractedRaw ?? rawOut,
+    ...(str(data.mcpSemanticKind) ?? str(dataMeta?.mcpSemanticKind)
+      ? {
+          mcpSemanticKind:
+            str(data.mcpSemanticKind) ?? str(dataMeta?.mcpSemanticKind),
+        }
+      : {}),
+    ...(opts?.knownMcpServers
+      ? { knownMcpServers: opts.knownMcpServers }
+      : {}),
     ...(dataMeta ? { meta: dataMeta } : {}),
   };
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -1326,6 +1388,12 @@ export function mergeAssistantMessageIntoList(
               ...(tc.mcpTool ?? existingTool.mcpTool
                 ? { mcpTool: tc.mcpTool ?? existingTool.mcpTool }
                 : {}),
+              ...(tc.mcpSemanticKind ?? existingTool.mcpSemanticKind
+                ? {
+                    mcpSemanticKind:
+                      tc.mcpSemanticKind ?? existingTool.mcpSemanticKind,
+                  }
+                : {}),
               ...(tc.parentToolCallId ?? existingTool.parentToolCallId
                 ? {
                     parentToolCallId:
@@ -1591,6 +1659,7 @@ function extractOrderedUserContentParts(
 export function normalizeWireEventMessage(
   entry: unknown,
   fallbackSeq: number,
+  opts?: ExtractContentTextOptions,
 ): MessageItem | null {
   const ev = unwrapEvent(entry);
   if (!isRec(entry) || !ev) return null;
@@ -1617,6 +1686,7 @@ export function normalizeWireEventMessage(
     msgObj.content ?? data.content ?? ev.content ?? data.text ?? ev.text;
   const { text, thinking, tools, blocks, mediaAttachments } = extractContentText(
     rawUserOrAssistantContent,
+    opts,
   );
   const userContentParts =
     role === "user"
@@ -1937,7 +2007,10 @@ export function extractOpenTurnStart(raw: unknown): number | undefined {
 export function normalizeChatHistory(
   raw: unknown,
   telemetry?: SessionTelemetry,
-  opts?: { readonly isRunning?: boolean },
+  opts?: {
+    readonly isRunning?: boolean;
+    readonly knownMcpServers?: readonly string[];
+  },
 ): MessageItem[] {
   const rec = isRec(raw) ? raw : {};
   const list = Array.isArray(raw)
@@ -2005,6 +2078,9 @@ export function normalizeChatHistory(
       applyToolResultToMessages(out, item, {
         callStartTimes: toolCallTimes,
         fallbackStartTime: lastAssistantTime,
+        ...(opts?.knownMcpServers
+          ? { knownMcpServers: opts.knownMcpServers }
+          : {}),
       })
     )
       continue;
@@ -2045,7 +2121,13 @@ export function normalizeChatHistory(
       const d = isRec(ev.data) ? ev.data : ev;
       if (isRec(d.usage)) accumulateUsageToTelemetry(telemetry, d.usage);
     }
-    const msg = normalizeWireEventMessage(item, seq);
+    const msg = normalizeWireEventMessage(
+      item,
+      seq,
+      opts?.knownMcpServers
+        ? { knownMcpServers: opts.knownMcpServers }
+        : undefined,
+    );
     if (msg) {
       if (msg.role === "assistant") {
         const msgTime =

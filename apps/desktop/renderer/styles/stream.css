@@ -1133,6 +1133,23 @@
   color: var(--metis-text-primary);
   font-weight: 500;
 }
+.tool-mcp-origin-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 140px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  background: color-mix(in oklch, var(--metis-bg-hover) 55%, transparent);
+  color: var(--metis-text-muted);
+  font-size: 10.5px;
+  line-height: 1;
+  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .tool-row-summary {
   color: var(--metis-text-muted);
   overflow: hidden;

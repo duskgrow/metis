@@ -89,6 +89,13 @@ export interface AcpCreateSessionParams {
   readonly mcpServers?: readonly AcpMcpServerSpec[]
 }
 
+export interface AcpResumeSessionClientOptions {
+  readonly cwd?: string
+  readonly additionalDirectories?: readonly string[]
+  readonly mcpServers?: readonly AcpMcpServerSpec[]
+  readonly replayFromStart?: boolean
+}
+
 export interface AcpCreateSessionResult {
   readonly sessionId: string
   readonly configOptions: readonly AcpConfigOption[]
@@ -219,7 +226,11 @@ function str(v: unknown): string | undefined {
   return typeof v === 'string' && v.trim() ? v.trim() : undefined
 }
 
-function toWireMcpServers(servers: readonly AcpMcpServerSpec[]): Record<string, unknown>[] {
+export function toWireMcpServers(
+  servers: readonly AcpMcpServerSpec[],
+  protocolVersion?: AcpProtocolVersion,
+): Record<string, unknown>[] {
+  const isV2 = (protocolVersion ?? 1) >= 2
   return servers.map((server) => {
     if (server.transport === 'http') {
       return {
@@ -230,6 +241,7 @@ function toWireMcpServers(servers: readonly AcpMcpServerSpec[]): Record<string, 
       }
     }
     return {
+      ...(isV2 ? { type: 'stdio' } : {}),
       name: server.name,
       command: server.command,
       args: server.args ?? [],
@@ -456,7 +468,7 @@ export class AcpClient {
   async createSession(params: AcpCreateSessionParams): Promise<AcpCreateSessionResult> {
     const wireParams: Record<string, unknown> = {
       cwd: params.cwd,
-      mcpServers: toWireMcpServers(params.mcpServers ?? []),
+      mcpServers: toWireMcpServers(params.mcpServers ?? [], this.capabilitiesValue?.protocolVersion),
     }
     if (params.additionalDirectories && params.additionalDirectories.length > 0) {
       wireParams.additionalDirectories = [...params.additionalDirectories]
@@ -520,12 +532,31 @@ export class AcpClient {
     return this.rpc.request('session/list', {})
   }
 
-  async resumeSession(sessionId: string, replayFromStart = false): Promise<unknown> {
-    const isV2 = this.capabilitiesValue?.protocolVersion === 2
-    return this.rpc.request('session/resume', {
-      sessionId,
-      ...(isV2 && replayFromStart ? { replayFrom: { type: 'start' } } : {}),
-    })
+  async resumeSession(
+    sessionId: string,
+    optionsOrReplay: boolean | AcpResumeSessionClientOptions = false,
+  ): Promise<unknown> {
+    const protocolVersion = this.capabilitiesValue?.protocolVersion
+    const isV2 = protocolVersion === 2
+    const options: AcpResumeSessionClientOptions =
+      typeof optionsOrReplay === 'boolean'
+        ? { replayFromStart: optionsOrReplay }
+        : optionsOrReplay
+
+    const wireParams: Record<string, unknown> = { sessionId }
+    if (options.cwd) {
+      wireParams.cwd = options.cwd
+    }
+    if (options.additionalDirectories && options.additionalDirectories.length > 0) {
+      wireParams.additionalDirectories = [...options.additionalDirectories]
+    }
+    if (options.mcpServers !== undefined) {
+      wireParams.mcpServers = toWireMcpServers(options.mcpServers, protocolVersion)
+    }
+    if (isV2 && options.replayFromStart) {
+      wireParams.replayFrom = { type: 'start' }
+    }
+    return this.rpc.request('session/resume', wireParams)
   }
 
   async forkSession(
@@ -543,7 +574,10 @@ export class AcpClient {
       wireParams.additionalDirectories = [...params.additionalDirectories]
     }
     if (params?.mcpServers !== undefined) {
-      wireParams.mcpServers = toWireMcpServers(params.mcpServers)
+      wireParams.mcpServers = toWireMcpServers(
+        params.mcpServers,
+        this.capabilitiesValue?.protocolVersion,
+      )
     }
     try {
       const raw = await this.rpc.request('session/fork', wireParams)

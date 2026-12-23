@@ -1,16 +1,29 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  BUILTIN_KNOWN_MCP_SERVERS,
+  LAZY_MCP_DISPATCHER_NAMES,
+  MCP_SYNTHETIC_INPUT_KEYS,
+  METIS_MCP_SEMANTIC_KINDS,
+  METIS_TOOL_KINDS,
   RAW_TOOL_KIND_ALIASES,
+  classifyMcpSemanticKind,
+  classifyMcpToolAccess,
   classifyMetisToolKind,
   extractConfigModelAndEffort,
   extractToolBrief,
   extractToolCommand,
   isFileModifyingToolName,
+  isLazyMcpToolName,
   isSubagentToolName,
   mapDshPermissionPreset,
   normalizeSubagentMode,
+  parseMcpToolCall,
+  parseMetisMcpSemanticKind,
   parseMetisToolViewPayload,
+  stripMcpSyntheticInputKeys,
+  type MetisMcpAccessClass,
+  type MetisMcpSemanticKind,
   type MetisToolCallEvent,
 } from '../dist/runtime.js'
 
@@ -191,5 +204,565 @@ describe('@metis/protocol/runtime SSOT tool metadata & helpers', () => {
     }
     assert.equal(event.brief, 'Run unit tests')
     assert.equal(event.startedAtMs, 1_500)
+  })
+
+  it('classifies lazy MCP dispatchers and all MCP tool forms as mcp even with rawKind execute', () => {
+    assert.equal(LAZY_MCP_DISPATCHER_NAMES.has('call_mcp_tool'), true)
+    assert.equal(LAZY_MCP_DISPATCHER_NAMES.has('mcp_call_tool'), true)
+    assert.deepEqual(BUILTIN_KNOWN_MCP_SERVERS, ['metis-work'])
+    assert.deepEqual(
+      [...MCP_SYNTHETIC_INPUT_KEYS].sort(),
+      ['ToolSummary', 'toolSummary', 'tool_summary'],
+    )
+
+    assert.equal(isLazyMcpToolName('call_mcp_tool'), true)
+    assert.equal(isLazyMcpToolName('default_api:call_mcp_tool'), true)
+    assert.equal(isLazyMcpToolName('tools/CALL_MCP_TOOL'), true)
+    assert.equal(isLazyMcpToolName('mcp_call_tool'), true)
+    assert.equal(isLazyMcpToolName('default_api:mcp_call_tool'), true)
+    assert.equal(isLazyMcpToolName('mcp__github__call_mcp_tool'), false)
+    assert.equal(isLazyMcpToolName('read_file'), false)
+    assert.equal(isLazyMcpToolName(undefined), false)
+
+    // Invariants: all MCP tools classify as 'mcp'
+    assert.equal(classifyMetisToolKind({ name: 'mcp__github__list_issues' }), 'mcp')
+    assert.equal(classifyMetisToolKind({ name: 'mcp_fs_read_file' }), 'mcp')
+    assert.equal(classifyMetisToolKind({ name: 'custom_call', mcpServer: 'docs' }), 'mcp')
+    assert.equal(classifyMetisToolKind({ name: 'call_mcp_tool', rawKind: 'execute' }), 'mcp')
+    assert.equal(
+      classifyMetisToolKind({ name: 'default_api:call_mcp_tool', rawKind: 'execute' }),
+      'mcp',
+    )
+    assert.equal(classifyMetisToolKind({ name: 'mcp_call_tool', rawKind: 'execute' }), 'mcp')
+  })
+
+  it('parses lazy call_mcp_tool invocations from object and JSON-string inputs', () => {
+    // 1. Plain object rawInput with ServerName/ToolName/Arguments and outer toolSummary
+    const objParsed = parseMcpToolCall({
+      name: 'default_api:call_mcp_tool',
+      rawInput: {
+        ServerName: 'metis_work',
+        ToolName: 'work_query',
+        Arguments: { action: 'list_items', limit: 5 },
+        toolSummary: 'List active work items',
+      },
+    })
+    assert.deepEqual(objParsed, {
+      isMcp: true,
+      isLazyCall: true,
+      mcpServer: 'metis-work',
+      mcpTool: 'work_query',
+      unwrappedInput: { action: 'list_items', limit: 5 },
+      toolSummary: 'List active work items',
+    })
+
+    // 2. JSON-string rawInput + JSON-string arguments + inner tool_summary fallback
+    const jsonParsed = parseMcpToolCall({
+      name: 'call_mcp_tool',
+      rawInput: JSON.stringify({
+        server_name: 'github',
+        tool_name: 'list_issues',
+        arguments: JSON.stringify({
+          owner: 'metis',
+          repo: 'core',
+          tool_summary: 'List open GitHub issues',
+        }),
+      }),
+    })
+    assert.deepEqual(jsonParsed, {
+      isMcp: true,
+      isLazyCall: true,
+      mcpServer: 'github',
+      mcpTool: 'list_issues',
+      unwrappedInput: { owner: 'metis', repo: 'core' },
+      toolSummary: 'List open GitHub issues',
+    })
+
+    // 3. mcp_call_tool must be handled as lazy dispatcher (not server='call', tool='tool')
+    const altLazy = parseMcpToolCall({
+      name: 'mcp_call_tool',
+      structuredInput: {
+        server: 'docs',
+        tool: 'search_docs',
+        args: { query: 'protocol' },
+        ToolSummary: 'Search docs',
+      },
+      meta: {
+        mcp: {
+          annotations: { readOnlyHint: true, idempotentHint: true },
+          semanticKind: 'search',
+        },
+      },
+    })
+    assert.deepEqual(altLazy, {
+      isMcp: true,
+      isLazyCall: true,
+      mcpServer: 'docs',
+      mcpTool: 'search_docs',
+      unwrappedInput: { query: 'protocol' },
+      toolSummary: 'Search docs',
+      annotations: { readOnlyHint: true, idempotentHint: true },
+      explicitSemanticKind: 'search',
+    })
+
+    // 4. Fallback to explicit/meta when outer fields are absent; malformed JSON does not throw
+    const fallbackLazy = parseMcpToolCall({
+      name: 'call_mcp_tool',
+      rawInput: '{"ServerName":"incomplete',
+      explicitServer: 'probe_mcp',
+      meta: {
+        mcp: { toolName: 'echo' },
+        metis: { semanticKind: 'read' },
+        annotations: { openWorldHint: false },
+      },
+    })
+    assert.deepEqual(fallbackLazy, {
+      isMcp: true,
+      isLazyCall: true,
+      mcpServer: 'probe_mcp',
+      mcpTool: 'echo',
+      annotations: { openWorldHint: false },
+      explicitSemanticKind: 'read',
+    })
+  })
+
+  it('disambiguates mcp_<server>_<tool> prefixes using longest known-server match and canonicalizes servers', () => {
+    const known = ['probe_mcp', 'metis-work', 'metis']
+
+    // Longest match wins: probe_mcp beats first-'_' split, metis_work beats metis
+    assert.deepEqual(
+      parseMcpToolCall({ name: 'mcp_probe_mcp_echo', knownMcpServers: known }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'probe_mcp',
+        mcpTool: 'echo',
+      },
+    )
+    assert.deepEqual(
+      parseMcpToolCall({ name: 'mcp_metis_work_work_query', knownMcpServers: known }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'metis-work',
+        mcpTool: 'work_query',
+      },
+    )
+    assert.deepEqual(
+      parseMcpToolCall({ name: 'mcp_metis_status', knownMcpServers: known }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'metis',
+        mcpTool: 'status',
+      },
+    )
+
+    // Built-in metis-work canonicalization works even without explicit knownMcpServers
+    assert.deepEqual(parseMcpToolCall({ name: 'mcp_metis_work_work_mutate' }), {
+      isMcp: true,
+      isLazyCall: false,
+      mcpServer: 'metis-work',
+      mcpTool: 'work_mutate',
+    })
+    assert.deepEqual(parseMcpToolCall({ name: 'mcp__metis_work__work_recall' }), {
+      isMcp: true,
+      isLazyCall: false,
+      mcpServer: 'metis-work',
+      mcpTool: 'work_recall',
+    })
+    assert.deepEqual(parseMcpToolCall({ name: 'mcp:metis_work:work_query' }), {
+      isMcp: true,
+      isLazyCall: false,
+      mcpServer: 'metis-work',
+      mcpTool: 'work_query',
+    })
+    assert.deepEqual(parseMcpToolCall({ name: 'mcp/metis_work/work_signal' }), {
+      isMcp: true,
+      isLazyCall: false,
+      mcpServer: 'metis-work',
+      mcpTool: 'work_signal',
+    })
+
+    // Fallback when no known server matches: split at first '_'
+    assert.deepEqual(parseMcpToolCall({ name: 'mcp_fs_read_file' }), {
+      isMcp: true,
+      isLazyCall: false,
+      mcpServer: 'fs',
+      mcpTool: 'read_file',
+    })
+
+    // Vendor-namespaced prefixed tool & non-prefixed tool with explicitServer / meta
+    assert.deepEqual(parseMcpToolCall({ name: 'default_api:mcp__github__list_issues' }), {
+      isMcp: true,
+      isLazyCall: false,
+      mcpServer: 'github',
+      mcpTool: 'list_issues',
+    })
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'custom_call',
+        explicitServer: 'docs',
+        structuredInput: { query: 'mcp', toolSummary: 'Query docs' },
+      }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'docs',
+        mcpTool: 'custom_call',
+        toolSummary: 'Query docs',
+      },
+    )
+
+    // Non-MCP tool returns isMcp: false
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'read_file',
+        structuredInput: { path: 'README.md' },
+      }),
+      {
+        isMcp: false,
+        isLazyCall: false,
+      },
+    )
+  })
+
+  it('classifies MCP semantic kinds and fail-closed access classes accurately', () => {
+    // METIS_MCP_SEMANTIC_KINDS matches METIS_TOOL_KINDS minus mcp/other
+    assert.deepEqual(
+      [...METIS_MCP_SEMANTIC_KINDS],
+      METIS_TOOL_KINDS.filter((k) => k !== 'mcp' && k !== 'other'),
+    )
+    assert.equal(parseMetisMcpSemanticKind('READ'), 'read')
+    assert.equal(parseMetisMcpSemanticKind('mcp'), undefined)
+    assert.equal(parseMetisMcpSemanticKind('other'), undefined)
+    assert.equal(parseMetisMcpSemanticKind('unknown'), undefined)
+
+    // 1. Explicit semantic kind wins
+    assert.equal(
+      classifyMcpSemanticKind({
+        mcpServer: 'metis-work',
+        mcpTool: 'work_query',
+        explicitSemanticKind: 'search',
+      }),
+      'search',
+    )
+    // Invalid explicitSemanticKind ('mcp' / 'other' / garbage) falls through
+    assert.equal(
+      classifyMcpSemanticKind({
+        mcpServer: 'metis-work',
+        mcpTool: 'work_query',
+        explicitSemanticKind: 'mcp',
+      }),
+      'read',
+    )
+
+    // 2. Metis-owned metis-work mapping
+    assert.equal(
+      classifyMcpSemanticKind({ mcpServer: 'metis-work', mcpTool: 'work_query' }),
+      'read',
+    )
+    assert.equal(
+      classifyMcpSemanticKind({ mcpServer: 'metis_work', mcpTool: 'work_recall' }),
+      'search',
+    )
+    assert.equal(
+      classifyMcpSemanticKind({ mcpServer: 'metis-work', mcpTool: 'work_mutate' }),
+      'edit',
+    )
+    assert.equal(
+      classifyMcpSemanticKind({
+        mcpServer: 'metis-work',
+        mcpTool: 'work_signal',
+        rawKind: 'execute',
+      }),
+      undefined,
+    )
+
+    // 3. Informative non-execute rawKind is respected; generic transport rawKind: 'execute'
+    // is NEVER blindly trusted for either lazy or eager MCP tools unless mcpTool is a
+    // canonical execute tool (or explicitSemanticKind was supplied).
+    assert.equal(
+      classifyMcpSemanticKind({
+        mcpServer: 'github',
+        mcpTool: 'list_issues',
+        rawKind: 'execute',
+        isLazyCall: true,
+      }),
+      undefined,
+    )
+    assert.equal(
+      classifyMcpSemanticKind({
+        mcpServer: 'github',
+        mcpTool: 'list_issues',
+        rawKind: 'search',
+        isLazyCall: true,
+      }),
+      'search',
+    )
+    assert.equal(
+      classifyMcpSemanticKind({
+        mcpServer: 'probe_mcp',
+        mcpTool: 'echo',
+        rawKind: 'execute',
+        isLazyCall: false,
+      }),
+      undefined,
+    )
+    assert.equal(
+      classifyMcpSemanticKind({
+        mcpServer: 'github',
+        mcpTool: 'create_gist',
+        rawKind: 'execute',
+        isLazyCall: false,
+      }),
+      undefined,
+    )
+    assert.equal(
+      classifyMcpSemanticKind({
+        mcpServer: 'runner',
+        mcpTool: 'custom_exec',
+        rawKind: 'execute',
+        isLazyCall: false,
+      }),
+      undefined,
+    )
+    assert.equal(
+      classifyMcpSemanticKind({
+        mcpServer: 'metis-term',
+        mcpTool: 'run_command',
+        rawKind: 'execute',
+        isLazyCall: false,
+      }),
+      'execute',
+    )
+    assert.equal(
+      classifyMcpSemanticKind({
+        mcpServer: 'runner',
+        mcpTool: 'custom_exec',
+        rawKind: 'execute',
+        explicitSemanticKind: 'execute',
+        isLazyCall: false,
+      }),
+      'execute',
+    )
+    assert.equal(
+      classifyMcpSemanticKind({
+        mcpServer: 'fs',
+        mcpTool: 'read_file',
+        rawKind: 'execute',
+        isLazyCall: false,
+      }),
+      'read',
+    )
+
+    // 4. High-confidence canonical mcpTool matching; arbitrary 3rd-party verbs return undefined
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'fs', mcpTool: 'read_file' }), 'read')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'fs', mcpTool: 'edit_file' }), 'edit')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'fs', mcpTool: 'write_file' }), 'edit')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'fs', mcpTool: 'apply_patch' }), 'edit')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'fs', mcpTool: 'delete_file' }), 'delete')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'fs', mcpTool: 'move_file' }), 'move')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'fs', mcpTool: 'grep' }), 'search')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'fs', mcpTool: 'glob' }), 'search')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'fs', mcpTool: 'search_files' }), 'search')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'sh', mcpTool: 'run_command' }), 'execute')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'sh', mcpTool: 'bash' }), 'execute')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'sh', mcpTool: 'exec_command' }), 'execute')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'web', mcpTool: 'web_search' }), 'fetch')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'web', mcpTool: 'web_fetch' }), 'fetch')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 't', mcpTool: 'todo_write' }), 'todo')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 't', mcpTool: 'ask_user' }), 'ask_user')
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 't', mcpTool: 'load_skill' }), 'skill')
+
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'github', mcpTool: 'list_issues' }), undefined)
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'slack', mcpTool: 'post_message' }), undefined)
+    assert.equal(classifyMcpSemanticKind({ mcpServer: 'db', mcpTool: 'query_db' }), undefined)
+
+    // Fail-closed access classification
+    const checks: Array<[Parameters<typeof classifyMcpToolAccess>[0], MetisMcpAccessClass]> = [
+      [{ annotations: { destructiveHint: true, readOnlyHint: true } }, 'write'],
+      [{ annotations: { destructiveHint: true } }, 'write'],
+      [{ annotations: { readOnlyHint: true } }, 'read'],
+      [{ mcpServer: 'metis-work', mcpTool: 'work_query' }, 'read'],
+      [{ mcpServer: 'metis_work', mcpTool: 'work_recall' }, 'read'],
+      [{ mcpServer: 'metis-work', mcpTool: 'work_mutate' }, 'write'],
+      [{ mcpServer: 'metis_work', mcpTool: 'work_signal' }, 'write'],
+      // Unannotated 3rd-party tools ALWAYS return 'unknown' (fail-closed)
+      [{ mcpServer: 'fs', mcpTool: 'read_file' }, 'unknown'],
+      [{ mcpServer: 'github', mcpTool: 'list_issues' }, 'unknown'],
+      [{ mcpServer: 'github', mcpTool: 'delete_repo' }, 'unknown'],
+    ]
+    for (const [input, expected] of checks) {
+      assert.equal(classifyMcpToolAccess(input), expected)
+    }
+  })
+
+  it('strips MCP synthetic input keys and avoids false git refreshes for lazy and MCP tools', () => {
+    assert.equal(stripMcpSyntheticInputKeys(undefined), undefined)
+    const original = {
+      path: 'src/index.ts',
+      toolSummary: 'Read index',
+      ToolSummary: 'Dup',
+      tool_summary: 'Snake',
+      limit: 10,
+    }
+    const stripped = stripMcpSyntheticInputKeys(original)
+    assert.deepEqual(stripped, { path: 'src/index.ts', limit: 10 })
+    assert.equal('toolSummary' in original, true)
+
+    // Prototype-pollution keys parsed from untrusted JSON must be stripped safely
+    const untrusted = JSON.parse(
+      '{"safe":"ok","__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2},"toolSummary":"drop"}',
+    ) as Record<string, unknown>
+    const sanitized = stripMcpSyntheticInputKeys(untrusted)
+    assert.deepEqual(sanitized, { safe: 'ok' })
+    assert.equal(Object.getPrototypeOf(sanitized), Object.prototype)
+    assert.equal(Object.prototype.hasOwnProperty.call(sanitized, '__proto__'), false)
+    assert.equal(Object.prototype.hasOwnProperty.call(sanitized, 'constructor'), false)
+    assert.equal(Object.prototype.hasOwnProperty.call(sanitized, 'prototype'), false)
+    assert.equal((sanitized as Record<string, unknown>).polluted, undefined)
+    assert.equal(({} as Record<string, unknown>).polluted, undefined)
+
+    // Lazy call_mcp_tool JSON-string Arguments with prototype keys also strips safely
+    const parsedUntrustedLazy = parseMcpToolCall({
+      name: 'call_mcp_tool',
+      rawInput:
+        '{"ServerName":"github","ToolName":"list_issues","Arguments":{"repo":"metis","__proto__":{"polluted":true},"constructor":"x","prototype":"y"}}',
+    })
+    assert.deepEqual(parsedUntrustedLazy.unwrappedInput, { repo: 'metis' })
+    assert.equal(Object.getPrototypeOf(parsedUntrustedLazy.unwrappedInput), Object.prototype)
+    assert.equal(({} as Record<string, unknown>).polluted, undefined)
+
+    // Lazy call_mcp_tool without mcpTool/mcpSemanticKind never triggers file-modifying refresh
+    assert.equal(isFileModifyingToolName('call_mcp_tool'), false)
+    assert.equal(isFileModifyingToolName('call_mcp_tool', 'execute'), false)
+    assert.equal(isFileModifyingToolName('default_api:call_mcp_tool', 'mcp'), false)
+    assert.equal(isFileModifyingToolName('mcp_call_tool', 'mcp'), false)
+
+    // Lazy/MCP calls with explicit mcpTool or mcpSemanticKind
+    assert.equal(isFileModifyingToolName('call_mcp_tool', 'mcp', { mcpTool: 'write_file' }), true)
+    assert.equal(isFileModifyingToolName('call_mcp_tool', 'mcp', { mcpTool: 'list_issues' }), false)
+    assert.equal(isFileModifyingToolName('call_mcp_tool', 'mcp', { mcpSemanticKind: 'edit' }), true)
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', { mcpSemanticKind: 'delete' }),
+      true,
+    )
+    assert.equal(isFileModifyingToolName('call_mcp_tool', 'mcp', { mcpSemanticKind: 'move' }), true)
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', { mcpSemanticKind: 'execute' }),
+      true,
+    )
+    assert.equal(isFileModifyingToolName('call_mcp_tool', 'mcp', { mcpSemanticKind: 'read' }), false)
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', { mcpSemanticKind: 'search' }),
+      false,
+    )
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', { mcpSemanticKind: 'fetch' }),
+      false,
+    )
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', { mcpSemanticKind: 'think' }),
+      false,
+    )
+    assert.equal(isFileModifyingToolName('call_mcp_tool', 'mcp', { mcpSemanticKind: 'todo' }), false)
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', { mcpSemanticKind: 'ask_user' }),
+      false,
+    )
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', { mcpSemanticKind: 'skill' }),
+      false,
+    )
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', { mcpSemanticKind: 'subagent' }),
+      false,
+    )
+
+    // metis-work modifies Work SQLite ledger, NOT git workspace files
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis-work',
+        mcpTool: 'work_mutate',
+        mcpSemanticKind: 'edit',
+      }),
+      false,
+    )
+    assert.equal(
+      isFileModifyingToolName('mcp_metis_work_work_signal', 'mcp', {
+        mcpServer: 'metis_work',
+        mcpTool: 'work_signal',
+      }),
+      false,
+    )
+
+    // MCP server name containing 'exec' does not false-positive when mcpTool is provided
+    assert.equal(
+      isFileModifyingToolName('mcp__exec_server__list_jobs', 'mcp', { mcpTool: 'list_jobs' }),
+      false,
+    )
+    assert.equal(
+      isFileModifyingToolName('mcp__fs__edit_file', 'mcp', { mcpTool: 'edit_file' }),
+      true,
+    )
+  })
+
+  it('strips synthetic toolSummary keys in MCP view payloads and round-trips MetisToolCallEvent.mcpSemanticKind', () => {
+    const mcpPayload = parseMetisToolViewPayload({
+      kind: 'mcp',
+      server: 'metis-work',
+      tool: 'work_query',
+      args: {
+        action: 'list',
+        toolSummary: 'List work items',
+        ToolSummary: 'Dup summary',
+        tool_summary: 'Snake summary',
+        constructor: 'bad',
+      },
+      resultText: '[]',
+    })
+    assert.deepEqual(mcpPayload, {
+      kind: 'mcp',
+      server: 'metis-work',
+      tool: 'work_query',
+      args: { action: 'list' },
+      resultText: '[]',
+    })
+
+    // When only synthetic keys are present, args collapses to undefined
+    const onlySynthetic = parseMetisToolViewPayload({
+      kind: 'mcp',
+      server: 'docs',
+      tool: 'ping',
+      args: { toolSummary: 'Ping docs' },
+    })
+    assert.deepEqual(onlySynthetic, {
+      kind: 'mcp',
+      server: 'docs',
+      tool: 'ping',
+    })
+
+    const semanticKind: MetisMcpSemanticKind = 'read'
+    const event: MetisToolCallEvent = {
+      seq: 2,
+      sessionId: 'acp-agy-1',
+      protocol: 'acp',
+      timestampMs: 3_000,
+      kind: 'tool_call',
+      callId: 'tc-mcp-1',
+      name: 'call_mcp_tool',
+      toolKind: 'mcp',
+      mcpServer: 'metis-work',
+      mcpTool: 'work_query',
+      mcpSemanticKind: semanticKind,
+      status: 'done',
+      viewPayload: mcpPayload,
+    }
+    const roundTripped = JSON.parse(JSON.stringify(event)) as Record<string, unknown>
+    assert.equal(parseMetisMcpSemanticKind(roundTripped.mcpSemanticKind), 'read')
+    assert.equal(roundTripped.toolKind, 'mcp')
+    assert.equal(roundTripped.mcpServer, 'metis-work')
+    assert.equal(roundTripped.mcpTool, 'work_query')
   })
 })

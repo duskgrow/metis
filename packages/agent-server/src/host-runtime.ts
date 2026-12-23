@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import {
+  BUILTIN_KNOWN_MCP_SERVERS,
   HOST_PERMISSION_DECISIONS,
   HOST_PERMISSION_MODES,
   MAX_METIS_PROMPT_CONTENT_PARTS,
@@ -125,8 +126,10 @@ import {
 } from './session-event-bus.ts'
 import { MAX_AUTH_TERMINAL_INPUT_CHARS } from './auth-terminal-manager.ts'
 import {
+  createHostMcpCatalogProvider,
   sanitizeHostMcpServerSummary,
   type HostMcpCatalogProvider,
+  type HostMcpContextLike,
 } from './mcp-catalog.ts'
 
 export type HostRuntimeErrorCode =
@@ -582,6 +585,13 @@ export interface CreateDshEngineRuntimeOptions {
   readonly idGenerator?: () => string
   /** Optional shared wakeup bus subscribed passively to DSH `'session/event'` notifications. */
   readonly eventBus?: SessionEventBus
+  /** Optional host-local MCP catalog provider for MCP server prefix disambiguation. */
+  readonly mcpCatalogProvider?: HostMcpCatalogProvider
+}
+
+export interface CreateAcpEngineRuntimeOptions {
+  /** Optional host-local MCP catalog provider for MCP server prefix disambiguation. */
+  readonly mcpCatalogProvider?: HostMcpCatalogProvider
 }
 
 // ---------------------------------------------------------------------------
@@ -2350,12 +2360,46 @@ function computeHostResponseMetaVersion(
   })
 }
 
+function mergeKnownMcpServers(
+  ...sources: ReadonlyArray<readonly string[] | undefined>
+): readonly string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const source of sources) {
+    if (!source) continue
+    for (const raw of source) {
+      const trimmed = optStr(raw)
+      if (!trimmed) continue
+      const key = trimmed.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(trimmed)
+    }
+  }
+  return out
+}
+
 export function createDshEngineRuntime(
   ctx: DshHostContextLike,
   options: CreateDshEngineRuntimeOptions = {},
 ): HostEngineRuntime {
   const nextId = options.idGenerator ?? randomUUID
   const eventBus = options.eventBus
+  const dshMcpCatalogProvider =
+    options.mcpCatalogProvider ?? createHostMcpCatalogProvider(ctx as HostMcpContextLike)
+
+  async function resolveDshKnownMcpServers(
+    sessionServerNames?: readonly string[],
+  ): Promise<readonly string[]> {
+    let catalogNames: readonly string[] = []
+    try {
+      const servers = await dshMcpCatalogProvider.listSanitizedServers()
+      catalogNames = servers.map((server) => server.name)
+    } catch {
+      catalogNames = []
+    }
+    return mergeKnownMcpServers(sessionServerNames, catalogNames, BUILTIN_KNOWN_MCP_SERVERS)
+  }
 
   if (eventBus && typeof ctx.on === 'function') {
     const registerPassiveListener = (): (() => void) | void =>
@@ -3552,7 +3596,13 @@ export function createDshEngineRuntime(
         }
       }
 
-      const normalized = normalizeDshEventsToMetis(query.sessionId, rawRecords)
+      const knownMcpServers =
+        rawRecords.length > 0
+          ? await resolveDshKnownMcpServers(summary?.mcpServerNames)
+          : mergeKnownMcpServers(summary?.mcpServerNames, BUILTIN_KNOWN_MCP_SERVERS)
+      const normalized = normalizeDshEventsToMetis(query.sessionId, rawRecords, {
+        knownMcpServers,
+      })
       const sinceSeq =
         typeof query.sinceSeq === 'number' && Number.isFinite(query.sinceSeq) && query.sinceSeq > 0
           ? Math.floor(query.sinceSeq)
@@ -4309,11 +4359,46 @@ export function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessio
   }
 }
 
-export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEngineRuntime {
+export function createAcpEngineRuntime(
+  acpService: AcpEngineServiceLike,
+  options?: CreateAcpEngineRuntimeOptions,
+): HostEngineRuntime {
   async function ensureLoaded(): Promise<void> {
     if (typeof acpService.ensurePersistedSessionsLoaded === 'function') {
       await acpService.ensurePersistedSessionsLoaded()
     }
+  }
+
+  async function resolveAcpKnownMcpServers(
+    sessionServerNames?: readonly string[],
+  ): Promise<readonly string[]> {
+    const catalogNames: string[] = []
+    if (typeof acpService.getMcpCatalog === 'function') {
+      try {
+        const catalog = await acpService.getMcpCatalog()
+        for (const server of catalog.servers) {
+          if (server.name) catalogNames.push(server.name)
+        }
+        for (const engineState of Object.values(catalog.engines)) {
+          for (const name of engineState.defaultServerNames) {
+            if (name) catalogNames.push(name)
+          }
+        }
+      } catch {
+        // Ignore catalog probe errors when normalizing session events.
+      }
+    }
+    if (options?.mcpCatalogProvider) {
+      try {
+        const servers = await options.mcpCatalogProvider.listSanitizedServers()
+        for (const server of servers) {
+          if (server.name) catalogNames.push(server.name)
+        }
+      } catch {
+        // Ignore catalog probe errors when normalizing session events.
+      }
+    }
+    return mergeKnownMcpServers(sessionServerNames, catalogNames, BUILTIN_KNOWN_MCP_SERVERS)
   }
 
   async function applyAcpConfig(
@@ -4882,6 +4967,10 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
           ? raw.hasPriorMessages
           : sinceSeq > 0 && !raw.resetRequired
       const driverSessionId = optStr(raw.driverSessionId) ?? optStr(raw.session.driverSessionId)
+      const knownMcpServers =
+        raw.events.length > 0
+          ? await resolveAcpKnownMcpServers(raw.session.mcpServerNames)
+          : mergeKnownMcpServers(raw.session.mcpServerNames, BUILTIN_KNOWN_MCP_SERVERS)
       const normalized = normalizeAcpEventsToMetis(query.sessionId, raw.events, undefined, {
         driverId: raw.session.driverId,
         displayName: raw.engine?.displayName ?? raw.session.driverName,
@@ -4893,6 +4982,7 @@ export function createAcpEngineRuntime(acpService: AcpEngineServiceLike): HostEn
         ...(raw.engine?.quotaCooldownUntilMs !== undefined
           ? { cooldownUntilMs: raw.engine.quotaCooldownUntilMs }
           : {}),
+        knownMcpServers,
       })
       const filtered =
         sinceSeq > 0 && !raw.resetRequired

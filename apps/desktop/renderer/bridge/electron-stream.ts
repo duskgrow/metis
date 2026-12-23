@@ -2,6 +2,8 @@ import {
   extractToolBrief,
   isFileModifyingToolName,
   mapDshPermissionPreset,
+  type MetisMcpSemanticKind,
+  type MetisToolKind,
 } from "@metis/protocol/runtime";
 import {
   absorbLeadingSystemContext,
@@ -82,7 +84,10 @@ import {
   buildStreamingToolViewPayload,
   extractPartialJsonStrings,
 } from "./partial-json-tool-extractor";
-import { enrichToolCallFields } from "./tool-call-classifier";
+import {
+  collectDesktopKnownMcpServers,
+  enrichToolCallFields,
+} from "./tool-call-classifier";
 import {
   earliestValidTimestamp,
   mergeSyntheticSubagentCardIntoRealTool,
@@ -169,6 +174,7 @@ interface ActiveStreamingToolCall {
   isSubagent?: boolean;
   mcpServer?: string;
   mcpTool?: string;
+  mcpSemanticKind?: string;
 }
 
 interface SessionStreamingToolState {
@@ -836,6 +842,12 @@ function mergeStreamingToolItem(
     ...(incoming.mcpTool ?? existing.mcpTool
       ? { mcpTool: incoming.mcpTool ?? existing.mcpTool }
       : {}),
+    ...(incoming.mcpSemanticKind ?? existing.mcpSemanticKind
+      ? {
+          mcpSemanticKind:
+            incoming.mcpSemanticKind ?? existing.mcpSemanticKind,
+        }
+      : {}),
     ...(incoming.parentToolCallId ?? existing.parentToolCallId
       ? {
           parentToolCallId:
@@ -1408,7 +1420,11 @@ function formatStreamingToolSummary(
   partialFields: Readonly<Record<string, string>>,
   viewPayload: MetisToolViewPayload | undefined,
 ): string {
-  const desc = str(partialFields.description);
+  const desc =
+    str(partialFields.description) ??
+    str(partialFields.toolSummary) ??
+    str(partialFields.ToolSummary) ??
+    str(partialFields.tool_summary);
   const cmd =
     str(partialFields.command) ??
     str(partialFields.cmd) ??
@@ -1430,6 +1446,11 @@ function formatStreamingToolSummary(
   if (cmd) return cmd.slice(0, 110);
   if (target) return target.slice(0, 110);
   if (desc) return desc.slice(0, 110);
+  if (viewPayload?.kind === "mcp") {
+    return viewPayload.server
+      ? `${viewPayload.server} / ${viewPayload.tool}`
+      : viewPayload.tool;
+  }
   return name;
 }
 
@@ -1453,6 +1474,13 @@ function extractToolCallFromStream(
     t !== "tool-call-delta"
   )
     return null;
+
+  const session = state.sessions.find((s) => s.id === sessionId);
+  const knownMcpServers = collectDesktopKnownMcpServers(
+    state,
+    session?.hostId,
+    session,
+  );
 
   if (t === "tool-call-delta") {
     const streamState = getStreamingToolState(state, sessionId);
@@ -1533,6 +1561,9 @@ function extractToolCallFromStream(
     if (mcpServer) entry.mcpServer = mcpServer;
     const mcpTool = str(candidate.mcpTool) ?? entry.mcpTool;
     if (mcpTool) entry.mcpTool = mcpTool;
+    const mcpSemanticKind =
+      str(candidate.mcpSemanticKind) ?? entry.mcpSemanticKind;
+    if (mcpSemanticKind) entry.mcpSemanticKind = mcpSemanticKind;
 
     const isSubagent = rawOriginChildId
       ? false
@@ -1635,6 +1666,8 @@ function extractToolCallFromStream(
       command: candidate.command,
       ...(mcpServer ? { mcpServer } : {}),
       ...(mcpTool ? { mcpTool } : {}),
+      ...(mcpSemanticKind ? { mcpSemanticKind } : {}),
+      knownMcpServers,
       ...(meta ? { meta } : {}),
     });
 
@@ -1644,6 +1677,14 @@ function extractToolCallFromStream(
             resolvedName,
             entry.argsBuf,
             enriched.toolKind,
+            {
+              ...(enriched.mcpServer ? { mcpServer: enriched.mcpServer } : {}),
+              ...(enriched.mcpTool ? { mcpTool: enriched.mcpTool } : {}),
+              ...(enriched.mcpSemanticKind
+                ? { mcpSemanticKind: enriched.mcpSemanticKind }
+                : {}),
+              knownMcpServers,
+            },
           )
         : undefined) ?? enriched.viewPayload;
 
@@ -1740,6 +1781,9 @@ function extractToolCallFromStream(
       ...(streamingCommand ? { command: streamingCommand } : {}),
       ...(enriched.mcpServer ? { mcpServer: enriched.mcpServer } : {}),
       ...(enriched.mcpTool ? { mcpTool: enriched.mcpTool } : {}),
+      ...(enriched.mcpSemanticKind
+        ? { mcpSemanticKind: enriched.mcpSemanticKind }
+        : {}),
       ...(enriched.parentToolCallId
         ? { parentToolCallId: enriched.parentToolCallId }
         : {}),
@@ -1755,7 +1799,8 @@ function extractToolCallFromStream(
     };
   }
 
-  const fullTool = extractContentText([candidate]).tools[0] ?? null;
+  const fullTool =
+    extractContentText([candidate], { knownMcpServers }).tools[0] ?? null;
   if (fullTool) {
     clearStreamingToolCallBuffer(state, sessionId, fullTool.id);
   }
@@ -2229,8 +2274,14 @@ function applySessionSnapshot(
     typeof payload.running === "boolean"
       ? payload.running && !aborting
       : Boolean(session?.status === "running" && !aborting);
+  const knownMcpServers = collectDesktopKnownMcpServers(
+    state,
+    resolvedNodeId,
+    session,
+  );
   const msgs = normalizeChatHistory(rawHistory, session?.telemetry, {
     isRunning: snapshotRunning,
+    knownMcpServers,
   });
   if (snapshotRunning) {
     const openTurnStart =
@@ -2557,45 +2608,77 @@ function applyStreamChunk(
   return hit;
 }
 
-function resolveToolResultName(
+interface ResolvedToolResultInfo {
+  readonly name?: string;
+  readonly toolKind?: MetisToolKind;
+  readonly mcpServer?: string;
+  readonly mcpTool?: string;
+  readonly mcpSemanticKind?: MetisMcpSemanticKind;
+}
+
+function resolveToolResultInfo(
   state: DesktopSnapshot,
   sessionId: string,
   payload: Rec,
   callId: string | undefined,
-): string | undefined {
+): ResolvedToolResultInfo {
   const data = isRec(payload.data) ? payload.data : payload;
   const toolMsg = isRec(data.message) ? data.message : null;
-  let toolName =
+  let matchedTool: ToolCallItem | undefined;
+  if (callId) {
+    const msgs = state.messagesBySession[sessionId] ?? [];
+    for (let i = msgs.length - 1; i >= 0 && !matchedTool; i--) {
+      const m = msgs[i];
+      if (!m) continue;
+      for (const tc of m.toolCalls ?? m.tools ?? []) {
+        if (tc.id === callId) {
+          matchedTool = tc;
+          break;
+        }
+        const nestedHit = tc.nestedToolCalls?.find((nt) => nt.id === callId);
+        if (nestedHit) {
+          matchedTool = nestedHit;
+          break;
+        }
+      }
+      if (!matchedTool && m.blocks) {
+        for (const blk of m.blocks) {
+          if (blk.kind !== "tools") continue;
+          for (const tc of blk.tools) {
+            if (tc.id === callId) {
+              matchedTool = tc;
+              break;
+            }
+            const nestedHit = tc.nestedToolCalls?.find(
+              (nt) => nt.id === callId,
+            );
+            if (nestedHit) {
+              matchedTool = nestedHit;
+              break;
+            }
+          }
+          if (matchedTool) break;
+        }
+      }
+    }
+  }
+  const name =
+    matchedTool?.name ??
     str(toolMsg?.toolName) ??
     str(toolMsg?.name) ??
     str(data.toolName) ??
     str(data.name) ??
     str(payload.toolName) ??
     str(payload.name);
-  if (!toolName && callId) {
-    const msgs = state.messagesBySession[sessionId] ?? [];
-    for (let i = msgs.length - 1; i >= 0 && !toolName; i--) {
-      const m = msgs[i];
-      if (!m) continue;
-      for (const tc of m.toolCalls ?? m.tools ?? []) {
-        if (tc.id === callId) {
-          toolName = tc.name;
-          break;
-        }
-      }
-      if (!toolName && m.blocks) {
-        for (const blk of m.blocks) {
-          if (blk.kind !== "tools") continue;
-          const hit = blk.tools.find((tc) => tc.id === callId);
-          if (hit) {
-            toolName = hit.name;
-            break;
-          }
-        }
-      }
-    }
-  }
-  return toolName;
+  return {
+    ...(name ? { name } : {}),
+    ...(matchedTool?.toolKind ? { toolKind: matchedTool.toolKind } : {}),
+    ...(matchedTool?.mcpServer ? { mcpServer: matchedTool.mcpServer } : {}),
+    ...(matchedTool?.mcpTool ? { mcpTool: matchedTool.mcpTool } : {}),
+    ...(matchedTool?.mcpSemanticKind
+      ? { mcpSemanticKind: matchedTool.mcpSemanticKind }
+      : {}),
+  };
 }
 
 function triggerGitRefresh(
@@ -2890,7 +2973,14 @@ export function applySessionEvent(
   if (kind === "tool/call") {
     if (aborting) return false;
     const data = isRec(payload.data) ? payload.data : payload;
-    const tool = extractContentText([{ ...data, type: "tool-call" }]).tools[0];
+    const knownMcpServers = collectDesktopKnownMcpServers(
+      state,
+      session?.hostId,
+      session,
+    );
+    const tool = extractContentText([{ ...data, type: "tool-call" }], {
+      knownMcpServers,
+    }).tools[0];
     if (!tool) return false;
     clearStreamingToolCallBuffer(state, sessionId, tool.id);
     const serverTime = num(payload.time) ?? num(rawPayload.time) ?? num(data.time);
@@ -2926,18 +3016,41 @@ export function applySessionEvent(
       serverResultTime,
       eventTimestamp,
     );
+    const knownMcpServers = collectDesktopKnownMcpServers(
+      state,
+      session?.hostId,
+      session,
+    );
     const applied = applyToolResultToMessages(
       state.messagesBySession[sessionId] ?? [],
       payload,
-      timingOpts,
+      {
+        ...timingOpts,
+        knownMcpServers,
+      },
     );
     if (applied) hooks?.onMessagesMutated?.(sessionId);
-    const toolName = resolveToolResultName(state, sessionId, payload, callId);
+    const toolInfo = resolveToolResultInfo(state, sessionId, payload, callId);
     let diffBumped = false;
-    if (toolName && isFileModifyingToolName(toolName)) {
+    if (
+      toolInfo.name &&
+      isFileModifyingToolName(toolInfo.name, toolInfo.toolKind, {
+        ...(toolInfo.mcpServer ? { mcpServer: toolInfo.mcpServer } : {}),
+        ...(toolInfo.mcpTool ? { mcpTool: toolInfo.mcpTool } : {}),
+        ...(toolInfo.mcpSemanticKind
+          ? { mcpSemanticKind: toolInfo.mcpSemanticKind }
+          : {}),
+      })
+    ) {
       diffBumped = bumpDiffRevision(state, session?.hostId, session?.cwd);
     }
-    if (toolName && SHELL_TOOL_NAME_RE.test(toolName)) {
+    const shellTriggerName = toolInfo.mcpTool ?? toolInfo.name;
+    if (
+      toolInfo.mcpSemanticKind === "execute" ||
+      (shellTriggerName &&
+        !toolInfo.mcpServer &&
+        SHELL_TOOL_NAME_RE.test(shellTriggerName))
+    ) {
       triggerGitRefresh(state, session, "shell/tool_result", hooks, sessionId);
     }
     return applied || diffBumped;
@@ -2951,9 +3064,15 @@ export function applySessionEvent(
   const usageChanged = Boolean(
     usage && session && applyUsageToTelemetry(session.telemetry, usage),
   );
+  const knownMcpServersForWire = collectDesktopKnownMcpServers(
+    state,
+    session?.hostId,
+    session,
+  );
   const msg = normalizeWireEventMessage(
     rawPayload,
     nextSeqFor(state.messagesBySession[sessionId] ?? []),
+    { knownMcpServers: knownMcpServersForWire },
   );
   if (msg) {
     if (msg.role === "assistant") {

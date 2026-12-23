@@ -14,6 +14,7 @@ import {
   MetisAcpService,
   coalesceSessionEvents,
   createAcpFetchHandler,
+  permissionGrantKeyForRequest,
 } from '../src/acp-service.ts'
 import { resolveHostConfigOptionId } from '../src/engine-contract.ts'
 import { mergePathEntries } from '../src/host-runtime-env.ts'
@@ -2732,6 +2733,825 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
         resumed.configOptions.find((o) => o.id === 'thought_level')?.currentValue,
         false,
       )
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('hardens MCP permission grant keys (mcp:<server>:<tool>, null for unparsed lazy call) and enriches generic call_mcp_tool titles', async () => {
+    // 1. Unit checks for permissionGrantKeyForRequest
+    assert.equal(
+      permissionGrantKeyForRequest({
+        toolKind: 'execute',
+        toolName: 'call_mcp_tool',
+        title: 'call_mcp_tool',
+        raw: {
+          toolCall: {
+            name: 'call_mcp_tool',
+            kind: 'execute',
+            rawInput: { ServerName: 'metis-work', ToolName: 'work_mutate', Arguments: {} },
+          },
+        },
+      }),
+      'mcp:metis-work:work_mutate',
+    )
+    assert.equal(
+      permissionGrantKeyForRequest({
+        toolKind: 'execute',
+        toolName: 'call_mcp_tool',
+        title: 'call_mcp_tool',
+        raw: {
+          toolCall: {
+            name: 'call_mcp_tool',
+            kind: 'execute',
+            rawInput: {},
+          },
+        },
+      }),
+      null,
+    )
+    assert.equal(
+      permissionGrantKeyForRequest(
+        {
+          toolKind: 'execute',
+          toolName: 'mcp_probe_mcp_echo',
+          title: 'Echo',
+          raw: { toolCall: { name: 'mcp_probe_mcp_echo', kind: 'execute' } },
+        },
+        ['probe_mcp'],
+      ),
+      'mcp:probe_mcp:echo',
+    )
+    assert.equal(
+      permissionGrantKeyForRequest({
+        toolKind: 'execute',
+        toolName: 'run_command',
+        title: 'Run tests',
+        raw: { toolCall: { name: 'run_command', kind: 'execute' } },
+      }),
+      'tool:run_command',
+    )
+
+    // 2. End-to-end: call_mcp_tool permission flow in MetisAcpService
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-mcp-perm-'))
+    const workDir = join(dir, 'repo')
+    mkdirSync(workDir, { recursive: true })
+    let permReqCounter = 0
+
+    const createMcpPermChild = (): ManagedChildProcess => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      const pendingByReqId = new Map<string, { promptId: unknown; sid: string }>()
+      const send = (frame: Record<string, unknown>) => {
+        agentToClient.write(`${JSON.stringify(frame)}\n`)
+      }
+      let buf = ''
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (!line) {
+            idx = buf.indexOf('\n')
+            continue
+          }
+          const msg = JSON.parse(line) as Record<string, unknown>
+          if (msg.method === 'initialize') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Antigravity ACP Server', version: '1.6.2' },
+                agentCapabilities: { sessionCapabilities: { close: {} } },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { sessionId: 'drv-mcp-perm-1', configOptions: [] },
+            })
+          } else if (msg.method === 'session/prompt') {
+            const p = msg.params as { sessionId: string; prompt: Array<{ text?: string }> }
+            const text = p.prompt?.[0]?.text ?? ''
+            const reqId = `perm-mcp-${++permReqCounter}`
+            pendingByReqId.set(reqId, { promptId: msg.id, sid: p.sessionId })
+            const rawInput = text.includes('UNPARSED')
+              ? {}
+              : text.includes('READ_ONLY')
+                ? { ServerName: 'metis-work', ToolName: 'work_query', Arguments: { op: 'list' } }
+                : {
+                    ServerName: 'metis-work',
+                    ToolName: 'work_mutate',
+                    Arguments: { op: 'update' },
+                    toolSummary: 'Update task state',
+                  }
+            send({
+              jsonrpc: '2.0',
+              id: reqId,
+              method: 'session/request_permission',
+              params: {
+                sessionId: p.sessionId,
+                toolCall: {
+                  toolCallId: `tc-${permReqCounter}`,
+                  name: 'call_mcp_tool',
+                  kind: 'execute',
+                  title: 'call_mcp_tool',
+                  rawInput,
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+          } else if (typeof msg.id === 'string' && pendingByReqId.has(msg.id)) {
+            const holder = pendingByReqId.get(msg.id)!
+            pendingByReqId.delete(msg.id)
+            send({
+              jsonrpc: '2.0',
+              id: holder.promptId,
+              result: { stopReason: 'end_turn' },
+            })
+          } else if (msg.method === 'session/close') {
+            send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      return {
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        kill: () => {
+          agentToClient.end()
+          clientToAgent.end()
+          return true
+        },
+      }
+    }
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      spawnImpl: createMcpPermChild,
+    })
+
+    try {
+      const created = await service.createSession({ driverId: 'agy', cwd: workDir })
+
+      // A) work_query (mcp_read) auto-allowed even in default mode
+      const readRes = await service.sendPrompt({ sessionId: created.sessionId, text: 'READ_ONLY' })
+      assert.equal(readRes.stopReason, 'end_turn')
+      assert.equal(service.getSessionSummary(created.sessionId)?.pendingPermissions.length, 0)
+
+      // B) work_mutate (mcp_write) asks in default mode, enriches title, and records mcp:metis-work:work_mutate
+      const mutatePrompt = service.sendPrompt({ sessionId: created.sessionId, text: 'MUTATE' })
+      await new Promise((r) => setTimeout(r, 40))
+      const pendingMutate = service.getSessionSummary(created.sessionId)?.pendingPermissions ?? []
+      assert.equal(pendingMutate.length, 1)
+      assert.equal(pendingMutate[0]?.title, 'metis-work / work_mutate — Update task state')
+      service.respondPermission({
+        sessionId: created.sessionId,
+        requestId: pendingMutate[0]!.requestId,
+        optionId: 'allow_once',
+        rememberSession: true,
+      })
+      await mutatePrompt
+
+      const saved1 = JSON.parse(
+        readFileSync(join(dir, 'acp-sessions', `${created.sessionId}.json`), 'utf8'),
+      ) as { permissionGrants?: string[] }
+      assert.deepEqual(saved1.permissionGrants, ['mcp:metis-work:work_mutate'])
+
+      // Second work_mutate is auto-approved by session grant
+      const mutateAgain = await service.sendPrompt({ sessionId: created.sessionId, text: 'MUTATE' })
+      assert.equal(mutateAgain.stopReason, 'end_turn')
+
+      // C) Unparsed call_mcp_tool (missing server/tool) MUST still ask and NEVER record tool:call_mcp_tool
+      const unparsedPrompt = service.sendPrompt({ sessionId: created.sessionId, text: 'UNPARSED' })
+      await new Promise((r) => setTimeout(r, 40))
+      const pendingUnparsed = service.getSessionSummary(created.sessionId)?.pendingPermissions ?? []
+      assert.equal(pendingUnparsed.length, 1)
+      service.respondPermission({
+        sessionId: created.sessionId,
+        requestId: pendingUnparsed[0]!.requestId,
+        optionId: 'allow_once',
+        rememberSession: true,
+      })
+      await unparsedPrompt
+
+      const saved2 = JSON.parse(
+        readFileSync(join(dir, 'acp-sessions', `${created.sessionId}.json`), 'utf8'),
+      ) as { permissionGrants?: string[] }
+      assert.deepEqual(saved2.permissionGrants, ['mcp:metis-work:work_mutate'])
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('passes sharedSpawnCwd to supervisor & probeClient lazily without creating acp-cwd in constructor, and exposes lastVerifiedVersion on agy', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-cwd-isolation-'))
+    const workDir = join(dir, 'project')
+    mkdirSync(workDir, { recursive: true })
+    const expectedSharedCwd = join(dir, 'acp-cwd')
+    const spawnCwds: Array<string | undefined> = []
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      execCommand: async (cmd, args) => {
+        if ((cmd === 'which' || cmd === 'where') && args[0] === 'agy') {
+          return { ok: true, stdout: '/usr/bin/agy\n', stderr: '' }
+        }
+        if (cmd === 'agy' && args[0] === '--version') {
+          return { ok: true, stdout: '1.6.2\n', stderr: '' }
+        }
+        if (cmd === 'agy' && args[0] === 'usage') {
+          return { ok: true, stdout: '{"groups":[]}', stderr: '' }
+        }
+        if (cmd === 'agy' && args[0] === 'models') {
+          return { ok: true, stdout: '', stderr: '' }
+        }
+        return { ok: false, stdout: '', stderr: 'not found' }
+      },
+      spawnImpl: (spec) => {
+        spawnCwds.push(spec.cwd)
+        return createFakeAcpChild()
+      },
+    })
+
+    try {
+      // ADR 0008 §4: constructor & passive listEngines MUST NOT create acp-cwd on disk
+      assert.equal(existsSync(expectedSharedCwd), false)
+      const engines = await service.listEngines({ probe: false })
+      assert.equal(existsSync(expectedSharedCwd), false)
+
+      const agy = engines.find((e) => e.id === 'agy')
+      assert.ok(agy)
+      assert.equal(agy.lastVerifiedVersion, '1.6.2')
+
+      // connectEngine probes via createProbeClientWithSpawn -> lazily creates sharedSpawnCwd & passes cwd
+      await service.connectEngine('agy')
+      assert.equal(existsSync(expectedSharedCwd), true)
+      assert.equal(spawnCwds.length, 1)
+      assert.equal(spawnCwds[0], expectedSharedCwd)
+
+      // createSession spawns shared agy process via AcpSupervisor -> also uses sharedSpawnCwd
+      await service.createSession({ driverId: 'agy', cwd: workDir })
+      assert.equal(spawnCwds.length, 2)
+      assert.equal(spawnCwds[1], expectedSharedCwd)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('retains inline mcpServers and catalog mcpServerNames across idle-reap and forkSession without persisting secrets', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-inline-mcp-'))
+    const workDir = join(dir, 'repo')
+    mkdirSync(workDir, { recursive: true })
+    let clock = 100_000
+
+    const rpcLog: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = []
+    let forkCounter = 0
+
+    const createInlineMcpChild = (): ManagedChildProcess => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      let sessCounter = 0
+      const send = (frame: Record<string, unknown>) => {
+        agentToClient.write(`${JSON.stringify(frame)}\n`)
+      }
+      let buf = ''
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (!line) {
+            idx = buf.indexOf('\n')
+            continue
+          }
+          const msg = JSON.parse(line) as {
+            id?: unknown
+            method?: string
+            params?: Record<string, unknown>
+          }
+          if (msg.method) {
+            rpcLog.push({ method: msg.method, params: msg.params ?? {} })
+          }
+          if (msg.method === 'initialize') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Antigravity ACP Server', version: '1.6.2' },
+                agentCapabilities: {
+                  mcpCapabilities: { stdio: true, http: true },
+                  sessionCapabilities: { close: {}, fork: {}, resume: {} },
+                },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { sessionId: `drv-inline-${++sessCounter}`, configOptions: [] },
+            })
+          } else if (msg.method === 'session/resume') {
+            const p = msg.params as { sessionId: string }
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { sessionId: p.sessionId, configOptions: [] },
+            })
+          } else if (msg.method === 'session/fork') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { sessionId: `drv-forked-${++forkCounter}`, configOptions: [] },
+            })
+          } else if (msg.method === 'session/prompt') {
+            send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+          } else if (msg.method === 'session/close') {
+            send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      return {
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        kill: () => {
+          agentToClient.end()
+          clientToAgent.end()
+          return true
+        },
+      }
+    }
+
+    const catalogProvider = {
+      async listSanitizedServers() {
+        return [{ name: 'cat_fs', transport: 'stdio' as const, enabled: true, estimatedSchemaBytes: 1_000 }]
+      },
+      async resolveServerSpecs(names: readonly string[]) {
+        return names
+          .filter((n) => n === 'cat_fs')
+          .map(() => ({
+            transport: 'stdio' as const,
+            name: 'cat_fs',
+            command: '/bin/cat-fs',
+            args: ['--ro'],
+            env: [{ name: 'CATALOG_TOKEN', value: 'catalog-secret-never-on-disk' }],
+            estimatedSchemaBytes: 1_000,
+          }))
+      },
+    }
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      now: () => clock,
+      idleTimeoutMs: 5_000,
+      mcpCatalogProvider: catalogProvider,
+      spawnImpl: createInlineMcpChild,
+    })
+
+    try {
+      // 1. Inline mcpServers session
+      const inlineSpecs = [
+        {
+          transport: 'stdio' as const,
+          name: 'inline_work',
+          command: '/usr/local/bin/work-mcp',
+          args: ['--data-dir', '/tmp/work'],
+          env: [{ name: 'INLINE_API_KEY', value: 'inline-secret-never-on-disk' }],
+          estimatedSchemaBytes: 1_500,
+        },
+      ]
+      const inlineSession = await service.createSession({
+        driverId: 'agy',
+        cwd: workDir,
+        mcpServers: inlineSpecs,
+      })
+      // Mutate caller's input after createSession to prove deep-clone isolation
+      inlineSpecs[0]!.args[0] = '--mutated'
+      inlineSpecs[0]!.env[0]!.value = 'mutated'
+
+      // Summary & persisted JSON MUST NOT contain inline secrets, command, args, or env (ADR 0011)
+      const inlineSummaryJson = JSON.stringify(inlineSession)
+      assert.equal(inlineSummaryJson.includes('inline-secret-never-on-disk'), false)
+      assert.equal(inlineSummaryJson.includes('/usr/local/bin/work-mcp'), false)
+      const inlineDiskRaw = readFileSync(
+        join(dir, 'acp-sessions', `${inlineSession.sessionId}.json`),
+        'utf8',
+      )
+      assert.equal(inlineDiskRaw.includes('inline-secret-never-on-disk'), false)
+      assert.equal(inlineDiskRaw.includes('/usr/local/bin/work-mcp'), false)
+      assert.equal(inlineDiskRaw.includes('inlineMcpServers'), false)
+
+      // Idle reap -> sendPrompt -> ensureSessionLive MUST re-mount inline mcpServers on session/resume
+      clock += 10_000
+      const reaped1 = await service.reapIdleSessions()
+      assert.ok(reaped1.includes(inlineSession.sessionId))
+
+      rpcLog.length = 0
+      await service.sendPrompt({ sessionId: inlineSession.sessionId, text: 'after reap' })
+      const inlineResumeRpc = rpcLog.find((r) => r.method === 'session/resume')
+      assert.ok(inlineResumeRpc)
+      assert.deepEqual(inlineResumeRpc.params.mcpServers, [
+        {
+          name: 'inline_work',
+          command: '/usr/local/bin/work-mcp',
+          args: ['--data-dir', '/tmp/work'],
+          env: [{ name: 'INLINE_API_KEY', value: 'inline-secret-never-on-disk' }],
+        },
+      ])
+
+      // forkSession inherits inline mcpServers, passes to session/fork, never writes secrets, and re-mounts on idle reap
+      rpcLog.length = 0
+      const forkedInline = await service.forkSession(inlineSession.sessionId)
+      assert.equal(forkedInline.ok, true)
+      assert.ok(forkedInline.sessionId)
+      const forkInlineRpc = rpcLog.find((r) => r.method === 'session/fork')
+      assert.ok(forkInlineRpc)
+      assert.deepEqual(forkInlineRpc.params.mcpServers, [
+        {
+          name: 'inline_work',
+          command: '/usr/local/bin/work-mcp',
+          args: ['--data-dir', '/tmp/work'],
+          env: [{ name: 'INLINE_API_KEY', value: 'inline-secret-never-on-disk' }],
+        },
+      ])
+      const forkedInlineDiskRaw = readFileSync(
+        join(dir, 'acp-sessions', `${forkedInline.sessionId}.json`),
+        'utf8',
+      )
+      assert.equal(forkedInlineDiskRaw.includes('inline-secret-never-on-disk'), false)
+      assert.equal(forkedInlineDiskRaw.includes('/usr/local/bin/work-mcp'), false)
+
+      clock += 10_000
+      await service.reapIdleSessions()
+      rpcLog.length = 0
+      await service.sendPrompt({ sessionId: forkedInline.sessionId, text: 'forked after reap' })
+      const forkedInlineResumeRpc = rpcLog.find((r) => r.method === 'session/resume')
+      assert.ok(forkedInlineResumeRpc)
+      assert.deepEqual(forkedInlineResumeRpc.params.mcpServers, [
+        {
+          name: 'inline_work',
+          command: '/usr/local/bin/work-mcp',
+          args: ['--data-dir', '/tmp/work'],
+          env: [{ name: 'INLINE_API_KEY', value: 'inline-secret-never-on-disk' }],
+        },
+      ])
+
+      // 2. Catalog mcpServerNames session: idle-reap & forkSession both re-resolve without persisting secrets
+      const catalogSession = await service.createSession({
+        driverId: 'agy',
+        cwd: workDir,
+        mcpServerNames: ['cat_fs'],
+      })
+      const forkedCatalog = await service.forkSession(catalogSession.sessionId)
+      assert.equal(forkedCatalog.ok, true)
+      assert.ok(forkedCatalog.sessionId)
+      const forkedCatalogDiskRaw = readFileSync(
+        join(dir, 'acp-sessions', `${forkedCatalog.sessionId}.json`),
+        'utf8',
+      )
+      assert.equal(forkedCatalogDiskRaw.includes('catalog-secret-never-on-disk'), false)
+      assert.equal(forkedCatalogDiskRaw.includes('/bin/cat-fs'), false)
+      const forkedCatalogDisk = JSON.parse(forkedCatalogDiskRaw) as { mcpServerNames?: string[] }
+      assert.deepEqual(forkedCatalogDisk.mcpServerNames, ['cat_fs'])
+
+      clock += 10_000
+      await service.reapIdleSessions()
+      rpcLog.length = 0
+      await service.sendPrompt({ sessionId: forkedCatalog.sessionId, text: 'catalog after reap' })
+      const forkedCatalogResumeRpc = rpcLog.find((r) => r.method === 'session/resume')
+      assert.ok(forkedCatalogResumeRpc)
+      assert.deepEqual(forkedCatalogResumeRpc.params.mcpServers, [
+        {
+          name: 'cat_fs',
+          command: '/bin/cat-fs',
+          args: ['--ro'],
+          env: [{ name: 'CATALOG_TOKEN', value: 'catalog-secret-never-on-disk' }],
+        },
+      ])
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('scopes ACP v1 MCP permission grants without toolName and never falls through to kind:execute, plus enriches from prior tool_call', async () => {
+    // 1. Direct unit assertions on permissionGrantKeyForRequest
+    assert.equal(
+      permissionGrantKeyForRequest({
+        toolName: undefined,
+        title: 'MCP Tool: delete_repo',
+        toolKind: 'execute',
+        raw: {
+          toolCall: {
+            kind: 'execute',
+            title: 'MCP Tool: delete_repo',
+            rawInput: {
+              ServerName: 'github',
+              ToolName: 'delete_repo',
+              Arguments: {},
+            },
+          },
+        },
+      }),
+      'mcp:github:delete_repo',
+    )
+
+    assert.equal(
+      permissionGrantKeyForRequest({
+        toolName: undefined,
+        title: 'MCP Tool: work_query',
+        toolKind: 'execute',
+        raw: {
+          toolCall: {
+            kind: 'execute',
+            title: 'MCP Tool: work_query',
+            rawInput: {
+              ServerName: 'metis-work',
+              ToolName: 'work_query',
+              Arguments: {},
+            },
+          },
+        },
+      }),
+      'mcp:metis-work:work_query',
+    )
+
+    // Partial MCP request (_meta.mcp.server only, no toolName, no mcpTool, toolKind: 'execute') -> null (NEVER 'kind:execute')
+    assert.equal(
+      permissionGrantKeyForRequest({
+        toolName: undefined,
+        toolKind: 'execute',
+        raw: {
+          toolCall: {
+            kind: 'execute',
+            _meta: { mcp: { server: 'github' } },
+          },
+        },
+      }),
+      null,
+    )
+
+    // Eager MCP prefixed tool whose server cannot be parsed still uses tool:<name> rather than kind:execute
+    assert.equal(
+      permissionGrantKeyForRequest({
+        toolName: 'mcp_single',
+        toolKind: 'execute',
+        raw: { toolCall: { name: 'mcp_single', kind: 'execute' } },
+      }),
+      'tool:mcp_single',
+    )
+
+    // 2. End-to-end handlePermissionRequest with ACP v1 omitted toolName + prior tracked tool_call metadata
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-v1-mcp-perm-'))
+    const workDir = join(dir, 'project')
+    mkdirSync(workDir, { recursive: true })
+    let permReqCounter = 0
+
+    const createV1PermChild = (): ManagedChildProcess => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      const pendingByReqId = new Map<string, { promptId: unknown; sid: string }>()
+      const send = (frame: Record<string, unknown>) => {
+        agentToClient.write(`${JSON.stringify(frame)}\n`)
+      }
+      let buf = ''
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (!line) {
+            idx = buf.indexOf('\n')
+            continue
+          }
+          const msg = JSON.parse(line) as Record<string, unknown>
+          if (msg.method === 'initialize') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'Antigravity ACP Server', version: '1.6.2' },
+                agentCapabilities: { sessionCapabilities: { close: {} } },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { sessionId: 'drv-v1-perm-1', configOptions: [] },
+            })
+          } else if (msg.method === 'session/prompt') {
+            const p = msg.params as { sessionId: string; prompt: Array<{ text?: string }> }
+            const text = p.prompt?.[0]?.text ?? ''
+            const reqId = `perm-v1-${++permReqCounter}`
+            pendingByReqId.set(reqId, { promptId: msg.id, sid: p.sessionId })
+
+            if (text.includes('PRIOR_TOOL_CALL')) {
+              // Emit tool_call update first with full MCP metadata, then send sparse request_permission without name/rawInput
+              send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: p.sessionId,
+                  update: {
+                    sessionUpdate: 'tool_call',
+                    toolCallId: 'tc-prior-1',
+                    name: 'call_mcp_tool',
+                    kind: 'execute',
+                    title: 'MCP Tool: work_query',
+                    status: 'pending',
+                    rawInput: {
+                      ServerName: 'metis-work',
+                      ToolName: 'work_query',
+                      Arguments: { op: 'list' },
+                    },
+                  },
+                },
+              })
+              send({
+                jsonrpc: '2.0',
+                id: reqId,
+                method: 'session/request_permission',
+                params: {
+                  sessionId: p.sessionId,
+                  toolCall: {
+                    toolCallId: 'tc-prior-1',
+                    kind: 'execute',
+                    title: 'Execute',
+                  },
+                  options: [
+                    { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                    { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                  ],
+                },
+              })
+            } else if (text.includes('DELETE_REPO')) {
+              send({
+                jsonrpc: '2.0',
+                id: reqId,
+                method: 'session/request_permission',
+                params: {
+                  sessionId: p.sessionId,
+                  toolCall: {
+                    toolCallId: `tc-del-${permReqCounter}`,
+                    kind: 'execute',
+                    title: 'MCP Tool: delete_repo',
+                    rawInput: {
+                      ServerName: 'github',
+                      ToolName: 'delete_repo',
+                      Arguments: {},
+                    },
+                  },
+                  options: [
+                    { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                    { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                  ],
+                },
+              })
+            } else {
+              send({
+                jsonrpc: '2.0',
+                id: reqId,
+                method: 'session/request_permission',
+                params: {
+                  sessionId: p.sessionId,
+                  toolCall: {
+                    toolCallId: `tc-partial-${permReqCounter}`,
+                    kind: 'execute',
+                    _meta: { mcp: { server: 'github' } },
+                  },
+                  options: [
+                    { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                    { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                  ],
+                },
+              })
+            }
+          } else if (typeof msg.id === 'string' && pendingByReqId.has(msg.id)) {
+            const holder = pendingByReqId.get(msg.id)!
+            pendingByReqId.delete(msg.id)
+            send({
+              jsonrpc: '2.0',
+              id: holder.promptId,
+              result: { stopReason: 'end_turn' },
+            })
+          } else if (msg.method === 'session/close') {
+            send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      return {
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        kill: () => {
+          agentToClient.end()
+          clientToAgent.end()
+          return true
+        },
+      }
+    }
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      spawnImpl: createV1PermChild,
+    })
+
+    try {
+      const created = await service.createSession({ driverId: 'agy', cwd: workDir })
+
+      // A) Prior tracked tool_call metadata fills missing toolName/rawInput -> metis-work/work_query auto-allowed
+      const priorRes = await service.sendPrompt({
+        sessionId: created.sessionId,
+        text: 'PRIOR_TOOL_CALL',
+      })
+      assert.equal(priorRes.stopReason, 'end_turn')
+      assert.equal(service.getSessionSummary(created.sessionId)?.pendingPermissions.length, 0)
+
+      // B) ACP v1 delete_repo without toolName asks in default mode, enriches title, and records mcp:github:delete_repo
+      const deletePrompt = service.sendPrompt({
+        sessionId: created.sessionId,
+        text: 'DELETE_REPO',
+      })
+      await new Promise((r) => setTimeout(r, 40))
+      const pendingDel = service.getSessionSummary(created.sessionId)?.pendingPermissions ?? []
+      assert.equal(pendingDel.length, 1)
+      assert.equal(pendingDel[0]?.title, 'github / delete_repo')
+      service.respondPermission({
+        sessionId: created.sessionId,
+        requestId: pendingDel[0]!.requestId,
+        optionId: 'allow_once',
+        rememberSession: true,
+      })
+      await deletePrompt
+
+      const saved1 = JSON.parse(
+        readFileSync(join(dir, 'acp-sessions', `${created.sessionId}.json`), 'utf8'),
+      ) as { permissionGrants?: string[] }
+      assert.deepEqual(saved1.permissionGrants, ['mcp:github:delete_repo'])
+
+      // C) Partial MCP request (_meta.mcp.server only) asks and NEVER persists kind:execute
+      const partialPrompt = service.sendPrompt({
+        sessionId: created.sessionId,
+        text: 'PARTIAL',
+      })
+      await new Promise((r) => setTimeout(r, 40))
+      const pendingPartial = service.getSessionSummary(created.sessionId)?.pendingPermissions ?? []
+      assert.equal(pendingPartial.length, 1)
+      service.respondPermission({
+        sessionId: created.sessionId,
+        requestId: pendingPartial[0]!.requestId,
+        optionId: 'allow_once',
+        rememberSession: true,
+      })
+      await partialPrompt
+
+      const saved2 = JSON.parse(
+        readFileSync(join(dir, 'acp-sessions', `${created.sessionId}.json`), 'utf8'),
+      ) as { permissionGrants?: string[] }
+      assert.deepEqual(saved2.permissionGrants, ['mcp:github:delete_repo'])
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('falls back to default acp-cwd when sharedSpawnCwd is whitespace-only', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-ws-cwd-'))
+    const workDir = join(dir, 'project')
+    mkdirSync(workDir, { recursive: true })
+    const expectedSharedCwd = join(dir, 'acp-cwd')
+    const spawnCwds: Array<string | undefined> = []
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      sharedSpawnCwd: '   \t\n  ',
+      spawnImpl: (spec) => {
+        spawnCwds.push(spec.cwd)
+        return createFakeAcpChild()
+      },
+    })
+
+    try {
+      assert.equal(existsSync(expectedSharedCwd), false)
+      await service.createSession({ driverId: 'agy', cwd: workDir })
+      assert.equal(existsSync(expectedSharedCwd), true)
+      assert.equal(spawnCwds.length, 1)
+      assert.equal(spawnCwds[0], expectedSharedCwd)
     } finally {
       await service.dispose()
       safeRemoveTree(dir)
