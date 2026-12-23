@@ -11,10 +11,14 @@ import {
   isTransientRemoteStreamError,
   METIS_PROFILE_BUNDLES,
   resolveMetisAcpCwdDir,
+  resolveMetisAcpOverlayDir,
   resolveMetisAgentsHome,
+  resolveMetisAgyPoliciesDir,
   resolveMetisDefaultWorkspaceDir,
   resolveMetisHome,
+  resolveMetisHostConfigDir,
   resolveMetisHostHome,
+  resolveMetisRolesDir,
   resolveMetisTempDir,
 } from "../dist/index.js";
 
@@ -176,6 +180,64 @@ test("resolveMetisAcpCwdDir resolves <METIS_HOME>/acp-cwd with explicit or env h
   });
   assert.equal(resolveMetisAcpCwdDir(), join(resolveMetisHome(), "acp-cwd"));
   assert.equal(resolveMetisAcpCwdDir("   "), join(envHome, "acp-cwd"));
+});
+
+test("resolveMetisRolesDir, resolveMetisAcpOverlayDir, resolveMetisAgyPoliciesDir, and resolveMetisHostConfigDir resolve under METIS_HOME", (t) => {
+  const metisHome = resolve("/tmp/metis-wave2a-dirs-test");
+  const unnormalized = `  ${join(metisHome, ".", "nested", "..")}  `;
+
+  assert.equal(resolveMetisRolesDir(metisHome), join(metisHome, "roles"));
+  assert.equal(resolveMetisRolesDir(unnormalized), join(metisHome, "roles"));
+
+  assert.equal(
+    resolveMetisAcpOverlayDir(metisHome),
+    join(metisHome, "acp-overlay"),
+  );
+  assert.equal(
+    resolveMetisAcpOverlayDir(unnormalized),
+    join(metisHome, "acp-overlay"),
+  );
+
+  assert.equal(
+    resolveMetisAgyPoliciesDir(metisHome),
+    join(metisHome, "runtime", "agy-policies"),
+  );
+  assert.equal(
+    resolveMetisAgyPoliciesDir(unnormalized),
+    join(metisHome, "runtime", "agy-policies"),
+  );
+
+  assert.equal(resolveMetisHostConfigDir(metisHome), join(metisHome, "host"));
+  assert.equal(
+    resolveMetisHostConfigDir(unnormalized),
+    join(metisHome, "host"),
+  );
+
+  const previous = process.env.METIS_HOME;
+  const envHome = resolve("/tmp/metis-wave2a-dirs-env-home");
+  process.env.METIS_HOME = envHome;
+  t.after(() => {
+    if (previous === undefined) {
+      delete process.env.METIS_HOME;
+    } else {
+      process.env.METIS_HOME = previous;
+    }
+  });
+
+  assert.equal(resolveMetisRolesDir(), join(envHome, "roles"));
+  assert.equal(resolveMetisRolesDir("   "), join(envHome, "roles"));
+  assert.equal(resolveMetisAcpOverlayDir(), join(envHome, "acp-overlay"));
+  assert.equal(resolveMetisAcpOverlayDir("   "), join(envHome, "acp-overlay"));
+  assert.equal(
+    resolveMetisAgyPoliciesDir(),
+    join(envHome, "runtime", "agy-policies"),
+  );
+  assert.equal(
+    resolveMetisAgyPoliciesDir("   "),
+    join(envHome, "runtime", "agy-policies"),
+  );
+  assert.equal(resolveMetisHostConfigDir(), join(envHome, "host"));
+  assert.equal(resolveMetisHostConfigDir("   "), join(envHome, "host"));
 });
 
 test("initializeMetisDefaultWorkspace initializes <METIS_HOME>/workspace when registry is empty", async () => {

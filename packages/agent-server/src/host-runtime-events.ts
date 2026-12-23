@@ -11,6 +11,7 @@ import {
   isLazyMcpToolName,
   isMcpPrefixedToolName,
   isSubagentToolName,
+  isValidMetisCapabilityId,
   mapDshPermissionPreset,
   normalizeSubagentMode,
   parseHostPermissionMode,
@@ -3682,6 +3683,10 @@ export function normalizeAcpEventsToMetis(
         const rawRisk = optStr(ev.risk)
         const risk =
           rawRisk === 'low' || rawRisk === 'medium' || rawRisk === 'high' ? rawRisk : undefined
+        const strict = typeof ev.strict === 'boolean' ? ev.strict : undefined
+        const rawCapability = optStr(ev.capability)
+        const capability =
+          rawCapability && isValidMetisCapabilityId(rawCapability) ? rawCapability : undefined
         const options = normalizePermissionOptions(ev.options)
         pushEvent({
           ...base,
@@ -3691,6 +3696,8 @@ export function normalizeAcpEventsToMetis(
           ...(title ? { title } : {}),
           ...(command !== undefined ? { command } : {}),
           ...(risk ? { risk } : {}),
+          ...(strict !== undefined ? { strict } : {}),
+          ...(capability ? { capability } : {}),
           ...(options ? { options } : {}),
         })
         break
@@ -5420,13 +5427,25 @@ export function normalizeDshEventsToMetis(
       case 'approval/asked': {
         const requestId = optStr(data.id) ?? optStr(data.requestId) ?? `approval-${ev.seq}`
         const toolName = optStr(data.toolName)
-        const title = optStr(data.reason) ?? optStr(data.title)
+        const reason = optStr(data.reason)
+        const summary = optStr(data.summary)
+        const title = reason ?? optStr(data.title) ?? summary
+        const isStrict =
+          data.strict === true ||
+          (reason !== undefined && reason.includes('[ask_strict]')) ||
+          (summary !== undefined && summary.includes('[ask_strict]')) ||
+          (title !== undefined && title.includes('[ask_strict]'))
+        const rawCapability = optStr(data.capability)
+        const capability =
+          rawCapability && isValidMetisCapabilityId(rawCapability) ? rawCapability : undefined
         out.push({
           ...base,
           kind: 'permission_request',
           requestId,
           ...(toolName ? { toolName } : {}),
           ...(title ? { title } : {}),
+          ...(isStrict ? { strict: true } : {}),
+          ...(capability ? { capability } : {}),
         })
         break
       }

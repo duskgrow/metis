@@ -1,0 +1,1326 @@
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import {
+  BUILTIN_KNOWN_MCP_SERVERS,
+  evaluateMetisPermission,
+  isValidMetisCapabilityId,
+  parseMcpToolCall,
+  parseMetisOnAskPolicy,
+  parseMetisSessionGrant,
+  type McpToolAnnotations,
+  type MetisCapabilityId,
+  type MetisOnAskPolicy,
+  type MetisPermissionEvalRequest,
+  type MetisPermissionEvaluationResult,
+  type MetisRoleSpec,
+  type MetisSessionGrant,
+} from '@metis/protocol'
+import { composeMetisPromptStack } from './prompt-stack.ts'
+import type { MetisRoleRegistry } from './roles.ts'
+import type { MetisHostDshSessionPolicy } from './work-executor-driver.ts'
+
+export interface PersistedSessionMetaEntry {
+  readonly roleId?: string
+  readonly onAsk?: MetisOnAskPolicy
+  readonly cwd?: string
+  readonly workAllowedMcpVerbs?: readonly string[]
+  readonly allowWorkspaceWrite?: boolean
+  readonly updatedAtMs?: number
+}
+
+interface PersistedSessionsMetaFile {
+  readonly version: 1
+  readonly sessions: Record<string, PersistedSessionMetaEntry>
+}
+
+export interface SessionPolicyBinding {
+  readonly sessionId: string
+  readonly roleId?: string
+  readonly onAsk?: MetisOnAskPolicy
+  readonly cwd?: string
+  readonly workContext?: string
+  readonly dshWorkPolicy?: MetisHostDshSessionPolicy
+}
+
+export interface BindSessionRoleInput {
+  readonly roleId?: string
+  readonly onAsk?: MetisOnAskPolicy
+  readonly cwd?: string
+  readonly workContext?: string
+  readonly dshWorkPolicy?: MetisHostDshSessionPolicy | null
+}
+
+export type AddSessionGrantInput = Omit<MetisSessionGrant, 'id' | 'createdAt'> & {
+  readonly id?: string
+  readonly createdAt?: string
+}
+
+/** Structural mirror of `@metis/agent-base`'s `ToolExecutionLike` (zero cross-package import). */
+export interface AgentBaseToolExecutionLike {
+  readonly name: string
+  readonly arguments?: unknown
+  readonly input?: unknown
+  readonly rawInput?: unknown
+  readonly args?: unknown
+  readonly agent?: {
+    readonly id?: string
+    readonly session?: unknown
+  }
+  readonly annotations?: McpToolAnnotations
+  readonly tool?: { readonly annotations?: McpToolAnnotations }
+  readonly definition?: { readonly annotations?: McpToolAnnotations }
+  readonly schema?: { readonly annotations?: McpToolAnnotations }
+}
+
+/** Structural mirror of `@metis/agent-base`'s `MetisSessionPolicyProvider`. */
+export interface AgentBaseSessionPolicyProviderLike {
+  readonly evaluateTool: (
+    sessionId: string,
+    exec: AgentBaseToolExecutionLike,
+  ) =>
+    | {
+        readonly decision: 'allow' | 'ask' | 'ask_strict' | 'deny'
+        readonly reason?: string
+      }
+    | undefined
+  readonly getPromptSections: (
+    sessionId: string,
+    agent?: { readonly model?: string; readonly session?: unknown },
+  ) => readonly { readonly id: string; readonly content: string }[] | undefined
+  readonly getDeniedToolNames: (sessionId: string) => readonly string[] | undefined
+}
+
+export interface MetisSessionPolicyRegistryOptions {
+  readonly metisHome: string
+  readonly roleRegistry: MetisRoleRegistry
+  readonly brandName?: string
+  readonly now?: () => number
+  readonly idGen?: () => string
+  readonly homeDir?: string
+}
+
+const DSH_FS_READ_TOOLS = new Set([
+  'read',
+  'read_file',
+  'view_file',
+  'open_file',
+  'read_many_files',
+  'cat',
+  'head',
+  'tail',
+  'read_notebook',
+  'notebook_read',
+])
+
+const DSH_FS_MOVE_TOOLS = new Set([
+  'move',
+  'move_file',
+  'rename',
+  'rename_file',
+])
+
+const DSH_FS_WRITE_TOOLS = new Set([
+  'write',
+  'edit',
+  'apply_patch',
+  'write_file',
+  'edit_file',
+  'write_to_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'create_file',
+  'delete',
+  'delete_file',
+  'move',
+  'move_file',
+  'rename',
+  'rename_file',
+  'notebook_edit',
+])
+
+const DSH_MOVE_SOURCE_KEYS = [
+  'source',
+  'Source',
+  'source_path',
+  'sourcePath',
+  'SourcePath',
+  'from',
+  'From',
+  'old_path',
+  'oldPath',
+  'OldPath',
+  'path',
+  'Path',
+  'file_path',
+  'filePath',
+  'FilePath',
+  'AbsolutePath',
+] as const
+
+const DSH_MOVE_DEST_KEYS = [
+  'destination',
+  'Destination',
+  'dest',
+  'Dest',
+  'destination_path',
+  'destinationPath',
+  'DestinationPath',
+  'to',
+  'To',
+  'new_path',
+  'newPath',
+  'NewPath',
+  'target',
+  'Target',
+  'target_path',
+  'targetPath',
+  'TargetPath',
+  'TargetFile',
+] as const
+
+export const MAX_GRANT_SESSIONS = 256
+export const MAX_GRANTS_PER_SESSION = 64
+
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/
+const WINDOWS_DRIVE_RELATIVE_RE = /^([A-Za-z]):(?!\/)/
+
+const DSH_SHELL_TOOLS = new Set([
+  'bash',
+  'zsh',
+  'fish',
+  'sh',
+  'dash',
+  'ksh',
+  'pwsh',
+  'powershell',
+  'cmd',
+  'run_command',
+  'shell',
+  'exec',
+  'job_output',
+  'job_list',
+  'job_kill',
+])
+
+const DSH_SEARCH_TOOLS = new Set([
+  'glob',
+  'grep',
+  'search',
+  'find',
+  'list_dir',
+  'ls',
+  'codebase_search',
+  'find_by_name',
+])
+
+const DSH_WEB_TOOLS = new Set([
+  'web_search',
+  'web_fetch',
+  'search_web',
+  'fetch_url',
+  'read_url_content',
+])
+
+const DSH_DELEGATE_TOOLS = new Set([
+  'subagent',
+  'subagent_fork',
+  'invoke_subagent',
+  'workflow',
+  'run_workflow',
+  'swarm',
+  'team_task_create',
+  'team_task_update',
+])
+
+const DSH_MESSAGE_TOOLS = new Set([
+  'send_message',
+  'list_agents',
+  'wait_agent',
+  'list_subagent_models',
+  'team_task_list',
+  'team_task_get',
+])
+
+const DSH_UI_ASK_TOOLS = new Set(['ask_user', 'ask_question', 'request_user_input'])
+const DSH_UI_STEPS_TOOLS = new Set(['todo_write', 'todo_read', 'update_plan', 'update_steps'])
+
+const DSH_WRITE_DENY_LIST = ['write', 'edit', 'apply_patch'] as const
+const DSH_TERMINAL_DENY_LIST = ['bash', 'pwsh', 'job_output', 'job_list', 'job_kill'] as const
+const DSH_DELEGATION_DENY_LIST = [
+  'subagent',
+  'subagent_fork',
+  'list_subagent_models',
+  'send_message',
+  'list_agents',
+  'wait_agent',
+  'workflow',
+  'team_task_create',
+  'team_task_list',
+  'team_task_get',
+  'team_task_update',
+] as const
+const DSH_WEB_DENY_LIST = ['web_search', 'web_fetch'] as const
+
+const EFFECT_STRICTNESS = {
+  allow: 0,
+  ask: 1,
+  ask_strict: 2,
+  deny: 3,
+} as const
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function optStr(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function parseArgsRecord(raw: unknown): Record<string, unknown> {
+  if (isPlainRecord(raw)) return raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed)
+        if (isPlainRecord(parsed)) return parsed
+      } catch {
+        return {}
+      }
+    }
+  }
+  return {}
+}
+
+function pickStrField(
+  rec: Record<string, unknown>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const val = optStr(rec[key])
+    if (val !== undefined) return val
+  }
+  return undefined
+}
+
+function isMcpPrefixLower(lower: string): boolean {
+  return (
+    lower.startsWith('mcp__') ||
+    lower.startsWith('mcp_') ||
+    lower.startsWith('mcp:') ||
+    lower.startsWith('mcp/')
+  )
+}
+
+function stripNamespace(rawName: string): string {
+  let current = rawName.trim()
+  while (current.length > 0) {
+    if (isMcpPrefixLower(current.toLowerCase())) {
+      return current.toLowerCase()
+    }
+    let earliest = -1
+    for (const sep of [':', '/', '.'] as const) {
+      const idx = current.indexOf(sep)
+      if (idx >= 0 && idx < current.length - 1 && (earliest === -1 || idx < earliest)) {
+        earliest = idx
+      }
+    }
+    if (earliest === -1) break
+    current = current.slice(earliest + 1).trim()
+  }
+  return current.toLowerCase()
+}
+
+function writeJsonAtomicSync(filePath: string, payload: unknown): void {
+  const dir = dirname(filePath)
+  mkdirSync(dir, { recursive: true })
+  const serialized = `${JSON.stringify(payload, null, 2)}\n`
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 })
+    try {
+      renameSync(tmpPath, filePath)
+    } catch (renameErr) {
+      const code = (renameErr as NodeJS.ErrnoException).code
+      if (code === 'EPERM' || code === 'EBUSY' || code === 'EEXIST') {
+        writeFileSync(filePath, serialized, { encoding: 'utf8', mode: 0o600 })
+        try {
+          unlinkSync(tmpPath)
+        } catch {
+          // Best-effort cleanup.
+        }
+      } else {
+        throw renameErr
+      }
+    }
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath)
+    } catch {
+      // Best-effort cleanup.
+    }
+    throw err
+  }
+}
+
+export function normalizeEvalPathAgainstCwd(
+  rawPath: string,
+  cwd: string | undefined,
+  homeDir: string = homedir(),
+): { readonly path: string; readonly inWorkspace?: boolean } {
+  const trimmed = rawPath.trim()
+
+  let expanded = trimmed
+  if (trimmed === '~') {
+    expanded = homeDir
+  } else if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    const cleanHome = homeDir.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+    const rest = trimmed.slice(2).replace(/\\/g, '/')
+    expanded = cleanHome === '/' ? `/${rest}` : `${cleanHome}/${rest}`
+  }
+
+  if (WINDOWS_DRIVE_PREFIX_RE.test(expanded)) {
+    const normalizedDrive = expanded
+      .replace(/\\/g, '/')
+      .replace(/\/+/g, '/')
+      .replace(WINDOWS_DRIVE_RELATIVE_RE, '$1:/')
+    if (cwd && WINDOWS_DRIVE_PREFIX_RE.test(cwd.trim())) {
+      const normalizedCwd = cwd
+        .trim()
+        .replace(/\\/g, '/')
+        .replace(/\/+/g, '/')
+        .replace(WINDOWS_DRIVE_RELATIVE_RE, '$1:/')
+        .replace(/\/+$/, '')
+      const prefix = `${normalizedCwd.toLowerCase()}/`
+      if (normalizedDrive.toLowerCase() === normalizedCwd.toLowerCase()) {
+        return { path: '.', inWorkspace: true }
+      }
+      if (normalizedDrive.toLowerCase().startsWith(prefix)) {
+        return { path: normalizedDrive.slice(prefix.length), inWorkspace: true }
+      }
+    }
+    return {
+      path: normalizedDrive,
+      ...(cwd ? { inWorkspace: false } : {}),
+    }
+  }
+
+  if (!cwd) {
+    return { path: trimmed.replace(/\\/g, '/') }
+  }
+
+  const resolvedCwd = resolve(cwd)
+  const resolvedTarget = isAbsolute(expanded) ? resolve(expanded) : resolve(resolvedCwd, expanded)
+  const rel = relative(resolvedCwd, resolvedTarget)
+  const inWorkspace = rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+
+  if (inWorkspace) {
+    const posixRel = rel.replace(/\\/g, '/')
+    return {
+      path: posixRel.length > 0 ? posixRel : '.',
+      inWorkspace: true,
+    }
+  }
+
+  return {
+    path: resolvedTarget.replace(/\\/g, '/'),
+    inWorkspace: false,
+  }
+}
+
+function extractPatchTargetPaths(patchText: string): string[] {
+  const paths: string[] = []
+  const seen = new Set<string>()
+  const lines = patchText.split(/\r?\n/)
+  for (const line of lines) {
+    const fileMatch = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+?)\s*$/.exec(line)
+    if (fileMatch && fileMatch[1]) {
+      const p = fileMatch[1].trim()
+      if (p && !seen.has(p)) {
+        seen.add(p)
+        paths.push(p)
+      }
+      continue
+    }
+    const moveMatch = /^\*\*\*\s+Move\s+to:\s+(.+?)\s*$/.exec(line)
+    if (moveMatch && moveMatch[1]) {
+      const p = moveMatch[1].trim()
+      if (p && !seen.has(p)) {
+        seen.add(p)
+        paths.push(p)
+      }
+    }
+  }
+  return paths
+}
+
+function extractDomainFromUrl(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) return undefined
+  try {
+    const parsed = new URL(rawUrl)
+    return parsed.hostname.toLowerCase() || undefined
+  } catch {
+    return undefined
+  }
+}
+
+function buildMcpCapabilityId(server?: string, tool?: string): MetisCapabilityId {
+  if (server && tool) {
+    const candidate = `mcp:${server}/${tool}`
+    if (isValidMetisCapabilityId(candidate)) return candidate
+  }
+  if (server) {
+    const candidate = `mcp:${server}`
+    if (isValidMetisCapabilityId(candidate)) return candidate
+  }
+  return 'mcp:*'
+}
+
+function hasScopedWriteAllowRule(role: MetisRoleSpec): boolean {
+  return (role.permissions.rules ?? []).some(
+    (rule) =>
+      rule.capability === 'fs.write' &&
+      rule.effect === 'allow' &&
+      rule.match?.paths !== undefined &&
+      rule.match.paths.length > 0,
+  )
+}
+
+function resolveWorkVerbForEvalRequest(req: MetisPermissionEvalRequest): string | undefined {
+  if (req.mcpTool) {
+    const lower = req.mcpTool.trim().toLowerCase()
+    if (
+      lower === 'work_query' ||
+      lower === 'work_recall' ||
+      lower === 'work_signal' ||
+      lower === 'work_mutate'
+    ) {
+      return lower
+    }
+  }
+  if (req.capability === 'work.mutate') return 'work_mutate'
+  if (req.capability === 'work.signal') return 'work_signal'
+  if (req.capability === 'work.read') return 'work_query'
+  return undefined
+}
+
+function synthesizeWorkFallbackRole(
+  policy: MetisHostDshSessionPolicy,
+  roleRegistry: MetisRoleRegistry,
+): MetisRoleSpec {
+  const baseRole = policy.allowWorkspaceWrite
+    ? roleRegistry.resolveRoleForWorkKind('execute')
+    : roleRegistry.resolveRoleForWorkKind('ask')
+
+  const capabilities = new Set<MetisCapabilityId>(baseRole.capabilities)
+  const defaults: Record<string, 'allow' | 'ask' | 'ask_strict' | 'deny'> = {
+    ...(baseRole.permissions.defaults as Record<string, 'allow' | 'ask' | 'ask_strict' | 'deny'> | undefined),
+  }
+
+  for (const verb of policy.allowedMcpVerbs) {
+    if (verb === 'work_query' || verb === 'work_recall') {
+      capabilities.add('work.read')
+      defaults['work.read'] = 'allow'
+    } else if (verb === 'work_signal') {
+      capabilities.add('work.signal')
+      defaults['work.signal'] = 'allow'
+    } else if (verb === 'work_mutate') {
+      capabilities.add('work.mutate')
+      defaults['work.mutate'] = 'allow'
+    }
+  }
+
+  if (policy.allowWorkspaceWrite) {
+    capabilities.add('fs.write')
+    defaults['fs.write'] = 'allow'
+  } else {
+    capabilities.delete('fs.write')
+    capabilities.delete('terminal.exec')
+  }
+
+  return {
+    ...baseRole,
+    capabilities: [...capabilities],
+    permissions: {
+      ...baseRole.permissions,
+      sandbox: policy.allowWorkspaceWrite ? 'workspace-write' : 'read-only',
+      defaults,
+    },
+  }
+}
+
+/**
+ * Server-owned registry for per-session role bindings, passive metadata persistence
+ * (`<METIS_HOME>/sessions-meta.json`), in-memory Session Grants, Work OS DSH policies,
+ * and the structural `@metis/agent-base` policy provider bridge.
+ *
+ * Strictly lazy: construction performs zero filesystem writes (ADR 0006 / ADR 0008 §4).
+ * Zero secrets: never persists MCP credentials, `DIRENV_DIFF`, or ephemeral grants (ADR 0011).
+ */
+export class MetisSessionPolicyRegistry {
+  readonly metaFilePath: string
+  private readonly roleRegistry: MetisRoleRegistry
+  private readonly brandName?: string
+  private readonly now: () => number
+  private readonly idGen: () => string
+  private readonly homeDir: string
+
+  private loadedFromDisk = false
+  private readonly bindings = new Map<string, SessionPolicyBinding>()
+  private readonly grants = new Map<string, MetisSessionGrant[]>()
+
+  constructor(options: MetisSessionPolicyRegistryOptions) {
+    this.metaFilePath = join(resolve(options.metisHome), 'sessions-meta.json')
+    this.roleRegistry = options.roleRegistry
+    this.brandName = options.brandName
+    this.now = options.now ?? (() => Date.now())
+    this.idGen = options.idGen ?? (() => randomUUID())
+    this.homeDir = options.homeDir ?? homedir()
+  }
+
+  private ensureLoaded(): void {
+    if (this.loadedFromDisk) return
+    this.loadedFromDisk = true
+    let rawText: string
+    try {
+      rawText = readFileSync(this.metaFilePath, 'utf8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return
+      console.warn(`[metis-session-policy] failed to read ${this.metaFilePath}:`, err)
+      return
+    }
+    try {
+      const parsed: unknown = JSON.parse(rawText)
+      if (!isPlainRecord(parsed) || !isPlainRecord(parsed.sessions)) return
+      for (const [sessionId, rawEntry] of Object.entries(parsed.sessions)) {
+        if (!sessionId || !isPlainRecord(rawEntry)) continue
+        if (this.bindings.has(sessionId)) continue
+        const roleId = optStr(rawEntry.roleId)
+        const onAsk = parseMetisOnAskPolicy(rawEntry.onAsk)
+        const cwd = optStr(rawEntry.cwd)
+        const verbs = Array.isArray(rawEntry.workAllowedMcpVerbs)
+          ? rawEntry.workAllowedMcpVerbs.filter(
+              (v): v is 'work_query' | 'work_recall' | 'work_signal' | 'work_mutate' =>
+                v === 'work_query' ||
+                v === 'work_recall' ||
+                v === 'work_signal' ||
+                v === 'work_mutate',
+            )
+          : undefined
+        const allowWorkspaceWrite =
+          typeof rawEntry.allowWorkspaceWrite === 'boolean'
+            ? rawEntry.allowWorkspaceWrite
+            : undefined
+        const dshWorkPolicy: MetisHostDshSessionPolicy | undefined =
+          verbs !== undefined || allowWorkspaceWrite !== undefined
+            ? {
+                allowedMcpVerbs: verbs ?? [],
+                allowWorkspaceWrite: allowWorkspaceWrite === true,
+              }
+            : undefined
+        if (!roleId && !onAsk && !dshWorkPolicy) continue
+        this.bindings.set(sessionId, {
+          sessionId,
+          ...(roleId ? { roleId } : {}),
+          ...(onAsk ? { onAsk } : {}),
+          ...(cwd ? { cwd } : {}),
+          ...(dshWorkPolicy ? { dshWorkPolicy } : {}),
+        })
+      }
+    } catch (err) {
+      console.warn(`[metis-session-policy] ignoring corrupt ${this.metaFilePath}:`, err)
+    }
+  }
+
+  private persist(): void {
+    const sessions: Record<string, PersistedSessionMetaEntry> = {}
+    const ts = this.now()
+    for (const [sessionId, binding] of this.bindings.entries()) {
+      const entry: PersistedSessionMetaEntry = {
+        ...(binding.roleId ? { roleId: binding.roleId } : {}),
+        ...(binding.onAsk ? { onAsk: binding.onAsk } : {}),
+        ...(binding.cwd ? { cwd: binding.cwd } : {}),
+        ...(binding.dshWorkPolicy
+          ? {
+              workAllowedMcpVerbs: [...binding.dshWorkPolicy.allowedMcpVerbs],
+              allowWorkspaceWrite: binding.dshWorkPolicy.allowWorkspaceWrite,
+            }
+          : {}),
+        updatedAtMs: ts,
+      }
+      sessions[sessionId] = entry
+    }
+    const payload: PersistedSessionsMetaFile = {
+      version: 1,
+      sessions,
+    }
+    writeJsonAtomicSync(this.metaFilePath, payload)
+  }
+
+  bindSessionRole(sessionId: string, input: BindSessionRoleInput): SessionPolicyBinding {
+    this.ensureLoaded()
+    const existing = this.bindings.get(sessionId)
+    const roleId = input.roleId !== undefined ? optStr(input.roleId) : existing?.roleId
+    const onAsk = input.onAsk !== undefined ? input.onAsk : existing?.onAsk
+    const cwd = input.cwd !== undefined ? optStr(input.cwd) : existing?.cwd
+    const workContext =
+      input.workContext !== undefined ? input.workContext : existing?.workContext
+    const dshWorkPolicy =
+      input.dshWorkPolicy === null
+        ? undefined
+        : input.dshWorkPolicy !== undefined
+          ? {
+              allowedMcpVerbs: [...input.dshWorkPolicy.allowedMcpVerbs],
+              allowWorkspaceWrite: input.dshWorkPolicy.allowWorkspaceWrite,
+            }
+          : existing?.dshWorkPolicy
+
+    const next: SessionPolicyBinding = {
+      sessionId,
+      ...(roleId ? { roleId } : {}),
+      ...(onAsk ? { onAsk } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(workContext !== undefined ? { workContext } : {}),
+      ...(dshWorkPolicy ? { dshWorkPolicy } : {}),
+    }
+    this.bindings.set(sessionId, next)
+    this.persist()
+    return next
+  }
+
+  setDshWorkPolicy(sessionId: string, policy: MetisHostDshSessionPolicy | null): void {
+    this.ensureLoaded()
+    const existing = this.bindings.get(sessionId)
+    if (policy === null) {
+      if (!existing) return
+      if (!existing.roleId && !existing.onAsk && !existing.workContext) {
+        this.bindings.delete(sessionId)
+      } else {
+        this.bindings.set(sessionId, {
+          sessionId,
+          ...(existing.roleId ? { roleId: existing.roleId } : {}),
+          ...(existing.onAsk ? { onAsk: existing.onAsk } : {}),
+          ...(existing.cwd ? { cwd: existing.cwd } : {}),
+          ...(existing.workContext !== undefined ? { workContext: existing.workContext } : {}),
+        })
+      }
+      this.persist()
+      return
+    }
+
+    this.bindSessionRole(sessionId, { dshWorkPolicy: policy })
+  }
+
+  getSessionBinding(sessionId: string): SessionPolicyBinding | undefined {
+    this.ensureLoaded()
+    return this.bindings.get(sessionId)
+  }
+
+  getSessionRole(sessionId: string): MetisRoleSpec | undefined {
+    const binding = this.getSessionBinding(sessionId)
+    if (!binding?.roleId) return undefined
+    return this.roleRegistry.getRole(binding.roleId)
+  }
+
+  unbindSession(sessionId: string): void {
+    this.ensureLoaded()
+    const hadBinding = this.bindings.delete(sessionId)
+    this.grants.delete(sessionId)
+    if (hadBinding) {
+      this.persist()
+    }
+  }
+
+  listGrants(sessionId: string): readonly MetisSessionGrant[] {
+    const list = this.grants.get(sessionId)
+    if (!list) return []
+    // Refresh LRU position on active read.
+    this.grants.delete(sessionId)
+    this.grants.set(sessionId, list)
+    return [...list]
+  }
+
+  addGrant(
+    sessionId: string,
+    input: AddSessionGrantInput,
+  ): { readonly grant: MetisSessionGrant; readonly grants: readonly MetisSessionGrant[] } {
+    const candidate = {
+      ...input,
+      id: optStr(input.id) ?? this.idGen(),
+      createdAt: optStr(input.createdAt) ?? new Date(this.now()).toISOString(),
+    }
+    const grant = parseMetisSessionGrant(candidate)
+    const existing = this.grants.get(sessionId) ?? []
+    const next = existing.filter(
+      (item) => !(item.capability === grant.capability && item.scopeKey === grant.scopeKey),
+    )
+    next.push(grant)
+    if (next.length > MAX_GRANTS_PER_SESSION) {
+      next.splice(0, next.length - MAX_GRANTS_PER_SESSION)
+    }
+    // Refresh LRU order and enforce MAX_GRANT_SESSIONS bound.
+    this.grants.delete(sessionId)
+    this.grants.set(sessionId, next)
+    while (this.grants.size > MAX_GRANT_SESSIONS) {
+      const oldestSessionId = this.grants.keys().next().value
+      if (oldestSessionId === undefined) break
+      this.grants.delete(oldestSessionId)
+    }
+    return {
+      grant,
+      grants: [...next],
+    }
+  }
+
+  revokeGrant(
+    sessionId: string,
+    grantId?: string,
+  ): { readonly revoked: boolean; readonly grants: readonly MetisSessionGrant[] } {
+    const existing = this.grants.get(sessionId)
+    if (!existing || existing.length === 0) {
+      return { revoked: false, grants: [] }
+    }
+    const trimmedGrantId = optStr(grantId)
+    if (!trimmedGrantId) {
+      this.grants.delete(sessionId)
+      return { revoked: true, grants: [] }
+    }
+    const next = existing.filter((g) => g.id !== trimmedGrantId)
+    const revoked = next.length !== existing.length
+    if (next.length === 0) {
+      this.grants.delete(sessionId)
+    } else {
+      this.grants.set(sessionId, next)
+    }
+    return {
+      revoked,
+      grants: next,
+    }
+  }
+
+  clearGrants(sessionId: string): boolean {
+    return this.grants.delete(sessionId)
+  }
+
+  evaluateSessionTool(
+    sessionId: string,
+    evalReq: MetisPermissionEvalRequest,
+  ): MetisPermissionEvaluationResult | undefined {
+    const binding = this.getSessionBinding(sessionId)
+    if (!binding || (!binding.roleId && !binding.dshWorkPolicy)) {
+      return undefined
+    }
+
+    const workPolicy = binding.dshWorkPolicy
+    if (workPolicy) {
+      if (
+        !workPolicy.allowWorkspaceWrite &&
+        (evalReq.capability === 'fs.write' || evalReq.capability === 'terminal.exec')
+      ) {
+        return {
+          effect: 'deny',
+          effectiveDecision: 'deny',
+          source: 'role_capability',
+          reason: `Work OS session policy forbids ${evalReq.capability} when allowWorkspaceWrite is false`,
+        }
+      }
+
+      const normalizedMcpServer = evalReq.mcpServer?.trim().toLowerCase().replace(/_/g, '-')
+      const isWorkCap =
+        evalReq.capability === 'work.read' ||
+        evalReq.capability === 'work.signal' ||
+        evalReq.capability === 'work.mutate' ||
+        normalizedMcpServer === 'metis-work'
+      if (isWorkCap) {
+        const verb = resolveWorkVerbForEvalRequest(evalReq)
+        if (!verb || !workPolicy.allowedMcpVerbs.includes(verb as never)) {
+          return {
+            effect: 'deny',
+            effectiveDecision: 'deny',
+            source: 'role_capability',
+            reason: `Work OS session policy denies metis-work verb "${verb ?? evalReq.mcpTool ?? evalReq.capability}"`,
+          }
+        }
+      }
+    }
+
+    let role: MetisRoleSpec | undefined
+    if (binding.roleId) {
+      role = this.roleRegistry.getRole(binding.roleId)
+      if (!role) {
+        return {
+          effect: 'deny',
+          effectiveDecision: 'deny',
+          source: 'role_capability',
+          reason: `Bound role "${binding.roleId}" no longer exists (fail-closed)`,
+        }
+      }
+      if (workPolicy) {
+        // Ensure explicitly permitted Work OS verbs (e.g. work_signal) are evaluated
+        // cleanly under the role while still respecting Global Baseline redlines.
+        const caps = new Set<MetisCapabilityId>(role.capabilities)
+        const defaults = {
+          ...(role.permissions.defaults as Record<string, 'allow' | 'ask' | 'ask_strict' | 'deny'> | undefined),
+        }
+        for (const verb of workPolicy.allowedMcpVerbs) {
+          if (verb === 'work_query' || verb === 'work_recall') {
+            caps.add('work.read')
+            if (defaults['work.read'] === undefined) defaults['work.read'] = 'allow'
+          } else if (verb === 'work_signal') {
+            caps.add('work.signal')
+            if (defaults['work.signal'] === undefined) defaults['work.signal'] = 'allow'
+          } else if (verb === 'work_mutate') {
+            caps.add('work.mutate')
+            if (defaults['work.mutate'] === undefined) defaults['work.mutate'] = 'allow'
+          }
+        }
+        role = {
+          ...role,
+          capabilities: [...caps],
+          permissions: {
+            ...role.permissions,
+            defaults,
+          },
+        }
+      }
+    } else if (workPolicy) {
+      role = synthesizeWorkFallbackRole(workPolicy, this.roleRegistry)
+    }
+
+    if (!role) return undefined
+
+    const globalBaseline = this.roleRegistry.getGlobalBaseline()
+    const sessionGrants = this.listGrants(sessionId)
+
+    return evaluateMetisPermission({
+      role,
+      request: evalReq,
+      globalBaseline,
+      sessionGrants,
+      homeDir: this.homeDir,
+      ...(binding.onAsk ? { onAskOverride: binding.onAsk } : {}),
+    })
+  }
+
+  private mapDshToolExecutionToEval(
+    exec: AgentBaseToolExecutionLike,
+    cwd: string | undefined,
+  ):
+    | { readonly kind: 'requests'; readonly requests: readonly MetisPermissionEvalRequest[] }
+    | { readonly kind: 'decision'; readonly decision: 'allow' | 'ask' | 'ask_strict' | 'deny'; readonly reason: string }
+    | undefined {
+    const rawInput =
+      exec.arguments !== undefined
+        ? exec.arguments
+        : exec.input !== undefined
+          ? exec.input
+          : exec.rawInput !== undefined
+            ? exec.rawInput
+            : exec.args
+    const args = parseArgsRecord(rawInput)
+    const directAnnotations =
+      exec.annotations ??
+      exec.tool?.annotations ??
+      exec.definition?.annotations ??
+      exec.schema?.annotations
+
+    const parsedMcp = parseMcpToolCall({
+      name: exec.name,
+      ...(rawInput !== undefined ? { rawInput } : {}),
+      knownMcpServers: BUILTIN_KNOWN_MCP_SERVERS,
+    })
+
+    if (parsedMcp.isMcp) {
+      const serverLower = parsedMcp.mcpServer?.trim().toLowerCase()
+      const normalizedServer =
+        serverLower === 'metis_work' ? 'metis-work' : parsedMcp.mcpServer
+      const toolLower = parsedMcp.mcpTool?.trim().toLowerCase()
+      const annotations = directAnnotations ?? parsedMcp.annotations
+
+      if (serverLower === 'metis-work' || serverLower === 'metis_work') {
+        if (toolLower === 'work_query' || toolLower === 'work_recall') {
+          return {
+            kind: 'requests',
+            requests: [
+              {
+                capability: 'work.read',
+                mcpServer: 'metis-work',
+                mcpTool: toolLower,
+                ...(annotations ? { annotations } : {}),
+              },
+            ],
+          }
+        }
+        if (toolLower === 'work_signal') {
+          return {
+            kind: 'requests',
+            requests: [
+              {
+                capability: 'work.signal',
+                mcpServer: 'metis-work',
+                mcpTool: 'work_signal',
+                ...(annotations ? { annotations } : {}),
+              },
+            ],
+          }
+        }
+        if (toolLower === 'work_mutate') {
+          const workOp = pickStrField(args, ['op', 'action', 'operation'])?.toLowerCase()
+          return {
+            kind: 'requests',
+            requests: [
+              {
+                capability: 'work.mutate',
+                mcpServer: 'metis-work',
+                mcpTool: 'work_mutate',
+                ...(workOp ? { workOp } : {}),
+                ...(annotations ? { annotations } : {}),
+              },
+            ],
+          }
+        }
+      }
+
+      return {
+        kind: 'requests',
+        requests: [
+          {
+            capability: buildMcpCapabilityId(normalizedServer, parsedMcp.mcpTool),
+            ...(normalizedServer ? { mcpServer: normalizedServer } : {}),
+            ...(parsedMcp.mcpTool ? { mcpTool: parsedMcp.mcpTool } : {}),
+            ...(annotations ? { annotations } : {}),
+          },
+        ],
+      }
+    }
+
+    const toolName = stripNamespace(exec.name)
+
+    if (DSH_FS_READ_TOOLS.has(toolName)) {
+      const multiPaths: string[] = []
+      const singlePath = pickStrField(args, [
+        'path',
+        'file_path',
+        'filePath',
+        'Path',
+        'AbsolutePath',
+        'TargetFile',
+      ])
+      if (singlePath) multiPaths.push(singlePath)
+      for (const listKey of ['paths', 'Paths', 'files', 'Files'] as const) {
+        const arr = args[listKey]
+        if (!Array.isArray(arr)) continue
+        for (const item of arr) {
+          if (typeof item === 'string' && optStr(item)) {
+            multiPaths.push(item.trim())
+          } else if (isPlainRecord(item)) {
+            const p = pickStrField(item, ['path', 'Path', 'file_path', 'filePath', 'AbsolutePath'])
+            if (p) multiPaths.push(p)
+          }
+        }
+      }
+      if (multiPaths.length > 0) {
+        return {
+          kind: 'requests',
+          requests: [...new Set(multiPaths)].map((p) => {
+            const resolved = normalizeEvalPathAgainstCwd(p, cwd, this.homeDir)
+            return {
+              capability: 'fs.read' as const,
+              path: resolved.path,
+              ...(resolved.inWorkspace !== undefined ? { inWorkspace: resolved.inWorkspace } : {}),
+            }
+          }),
+        }
+      }
+      return {
+        kind: 'requests',
+        requests: [{ capability: 'fs.read' }],
+      }
+    }
+
+    if (DSH_FS_WRITE_TOOLS.has(toolName)) {
+      if (toolName === 'apply_patch') {
+        const patchText =
+          pickStrField(args, ['patch', 'Patch', 'input', 'Input', 'diff', 'Diff']) ??
+          (typeof rawInput === 'string' ? optStr(rawInput) : undefined)
+        const patchPaths = patchText ? extractPatchTargetPaths(patchText) : []
+        if (patchPaths.length === 0) {
+          return {
+            kind: 'decision',
+            decision: 'deny',
+            reason: 'Blocked: apply_patch contained no parseable target file paths (fail-closed)',
+          }
+        }
+        return {
+          kind: 'requests',
+          requests: patchPaths.map((p) => {
+            const resolved = normalizeEvalPathAgainstCwd(p, cwd, this.homeDir)
+            return {
+              capability: 'fs.write' as const,
+              path: resolved.path,
+              ...(resolved.inWorkspace !== undefined ? { inWorkspace: resolved.inWorkspace } : {}),
+            }
+          }),
+        }
+      }
+      if (DSH_FS_MOVE_TOOLS.has(toolName)) {
+        const src = pickStrField(args, DSH_MOVE_SOURCE_KEYS)
+        const dst = pickStrField(args, DSH_MOVE_DEST_KEYS)
+        if (!src || !dst) {
+          return {
+            kind: 'decision',
+            decision: 'deny',
+            reason: `Blocked: ${toolName} missing required source or destination path (fail-closed)`,
+          }
+        }
+        const resolvedSrc = normalizeEvalPathAgainstCwd(src, cwd, this.homeDir)
+        const resolvedDst = normalizeEvalPathAgainstCwd(dst, cwd, this.homeDir)
+        const requests: MetisPermissionEvalRequest[] = [
+          {
+            capability: 'fs.read',
+            path: resolvedSrc.path,
+            ...(resolvedSrc.inWorkspace !== undefined
+              ? { inWorkspace: resolvedSrc.inWorkspace }
+              : {}),
+          },
+          {
+            capability: 'fs.write',
+            path: resolvedSrc.path,
+            ...(resolvedSrc.inWorkspace !== undefined
+              ? { inWorkspace: resolvedSrc.inWorkspace }
+              : {}),
+          },
+          {
+            capability: 'fs.write',
+            path: resolvedDst.path,
+            ...(resolvedDst.inWorkspace !== undefined
+              ? { inWorkspace: resolvedDst.inWorkspace }
+              : {}),
+          },
+        ]
+        return { kind: 'requests', requests }
+      }
+      const rawPath = pickStrField(args, [
+        'path',
+        'file_path',
+        'filePath',
+        'Path',
+        'AbsolutePath',
+        'TargetFile',
+        'destination',
+      ])
+      const resolved = rawPath
+        ? normalizeEvalPathAgainstCwd(rawPath, cwd, this.homeDir)
+        : undefined
+      return {
+        kind: 'requests',
+        requests: [
+          {
+            capability: 'fs.write',
+            ...(resolved ? { path: resolved.path } : {}),
+            ...(resolved?.inWorkspace !== undefined ? { inWorkspace: resolved.inWorkspace } : {}),
+          },
+        ],
+      }
+    }
+
+    if (DSH_SHELL_TOOLS.has(toolName)) {
+      const command = pickStrField(args, ['command', 'CommandLine', 'cmd', 'script'])
+      const background =
+        typeof args.background === 'boolean'
+          ? args.background
+          : typeof args.run_in_background === 'boolean'
+            ? args.run_in_background
+            : undefined
+      const timeoutMs =
+        typeof args.timeoutMs === 'number'
+          ? args.timeoutMs
+          : typeof args.timeout_ms === 'number'
+            ? args.timeout_ms
+            : typeof args.timeout === 'number'
+              ? args.timeout
+              : undefined
+      return {
+        kind: 'requests',
+        requests: [
+          {
+            capability: 'terminal.exec',
+            ...(command ? { command } : {}),
+            ...(background !== undefined ? { background } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          },
+        ],
+      }
+    }
+
+    if (DSH_SEARCH_TOOLS.has(toolName)) {
+      const rawPath = pickStrField(args, ['path', 'directory', 'cwd', 'SearchPath'])
+      const resolved = rawPath
+        ? normalizeEvalPathAgainstCwd(rawPath, cwd, this.homeDir)
+        : undefined
+      return {
+        kind: 'requests',
+        requests: [
+          {
+            capability: 'search.code',
+            ...(resolved ? { path: resolved.path } : {}),
+            ...(resolved?.inWorkspace !== undefined ? { inWorkspace: resolved.inWorkspace } : {}),
+          },
+        ],
+      }
+    }
+
+    if (DSH_WEB_TOOLS.has(toolName)) {
+      const domain = extractDomainFromUrl(pickStrField(args, ['url', 'Url', 'uri']))
+      return {
+        kind: 'requests',
+        requests: [
+          {
+            capability: 'web.search',
+            ...(domain ? { domain } : {}),
+          },
+        ],
+      }
+    }
+
+    if (DSH_UI_ASK_TOOLS.has(toolName)) {
+      return { kind: 'requests', requests: [{ capability: 'ui.ask_user' }] }
+    }
+
+    if (DSH_UI_STEPS_TOOLS.has(toolName)) {
+      return { kind: 'requests', requests: [{ capability: 'ui.steps' }] }
+    }
+
+    if (toolName === 'generate_image') {
+      return { kind: 'requests', requests: [{ capability: 'media.generate_image' }] }
+    }
+
+    if (DSH_DELEGATE_TOOLS.has(toolName)) {
+      const targetRole = pickStrField(args, ['role', 'roleId', 'agent', 'type', 'TypeName'])
+      return {
+        kind: 'requests',
+        requests: [
+          {
+            capability: 'agents.delegate',
+            ...(targetRole ? { targetRole } : {}),
+          },
+        ],
+      }
+    }
+
+    if (DSH_MESSAGE_TOOLS.has(toolName)) {
+      return { kind: 'requests', requests: [{ capability: 'agents.message' }] }
+    }
+
+    return undefined
+  }
+
+  asAgentBaseProvider(): AgentBaseSessionPolicyProviderLike {
+    return {
+      evaluateTool: (sessionId, exec) => {
+        const binding = this.getSessionBinding(sessionId)
+        if (!binding || (!binding.roleId && !binding.dshWorkPolicy)) {
+          return undefined
+        }
+
+        const role = binding.roleId ? this.roleRegistry.getRole(binding.roleId) : undefined
+        if (binding.roleId && !role) {
+          return {
+            decision: 'deny',
+            reason: `Bound role "${binding.roleId}" no longer exists (fail-closed)`,
+          }
+        }
+
+        const mapped = this.mapDshToolExecutionToEval(exec, binding.cwd)
+        if (!mapped) {
+          const effectiveOnAsk = binding.onAsk ?? role?.permissions.onAsk ?? 'prompt'
+          return {
+            decision: effectiveOnAsk === 'deny' ? 'deny' : 'ask',
+            reason: `Unmapped DSH tool "${exec.name}" requires confirmation under role policy`,
+          }
+        }
+        if (mapped.kind === 'decision') {
+          return {
+            decision: mapped.decision,
+            reason: mapped.reason,
+          }
+        }
+        if (mapped.requests.length === 0) {
+          return undefined
+        }
+
+        let strictest: MetisPermissionEvaluationResult | undefined
+        for (const req of mapped.requests) {
+          const result = this.evaluateSessionTool(sessionId, req)
+          if (!result) continue
+          if (
+            !strictest ||
+            EFFECT_STRICTNESS[result.effectiveDecision] >
+              EFFECT_STRICTNESS[strictest.effectiveDecision]
+          ) {
+            strictest = result
+          }
+        }
+        if (!strictest) return undefined
+        return {
+          decision: strictest.effectiveDecision,
+          ...(strictest.reason ? { reason: strictest.reason } : {}),
+        }
+      },
+
+      getPromptSections: (sessionId, agent) => {
+        const binding = this.getSessionBinding(sessionId)
+        if (!binding?.roleId) return undefined
+        const role = this.roleRegistry.getRole(binding.roleId)
+        if (!role) return undefined
+
+        const stack = composeMetisPromptStack({
+          role,
+          ...(agent?.model ? { modelId: agent.model } : {}),
+          ...(this.brandName ? { brandName: this.brandName } : {}),
+          ...(binding.workContext ? { workContext: binding.workContext } : {}),
+          includeIdentity: false,
+        })
+        return stack.sections
+      },
+
+      getDeniedToolNames: (sessionId) => {
+        const binding = this.getSessionBinding(sessionId)
+        if (!binding || (!binding.roleId && !binding.dshWorkPolicy)) {
+          return undefined
+        }
+        const role = binding.roleId
+          ? this.roleRegistry.getRole(binding.roleId)
+          : binding.dshWorkPolicy
+            ? synthesizeWorkFallbackRole(binding.dshWorkPolicy, this.roleRegistry)
+            : undefined
+        if (!role) return undefined
+
+        const capSet = new Set<string>(role.capabilities)
+        const denied = new Set<string>()
+
+        const allowWrite =
+          (capSet.has('fs.write') || hasScopedWriteAllowRule(role)) &&
+          binding.dshWorkPolicy?.allowWorkspaceWrite !== false
+        if (!allowWrite) {
+          for (const t of DSH_WRITE_DENY_LIST) denied.add(t)
+        }
+        if (!capSet.has('terminal.exec') || binding.dshWorkPolicy?.allowWorkspaceWrite === false) {
+          for (const t of DSH_TERMINAL_DENY_LIST) denied.add(t)
+        }
+        if (!capSet.has('agents.delegate') || (role.delegation && role.delegation.allow.length === 0)) {
+          for (const t of DSH_DELEGATION_DENY_LIST) denied.add(t)
+        }
+        if (!capSet.has('web.search')) {
+          for (const t of DSH_WEB_DENY_LIST) denied.add(t)
+        }
+
+        return denied.size > 0 ? [...denied] : undefined
+      },
+    }
+  }
+}

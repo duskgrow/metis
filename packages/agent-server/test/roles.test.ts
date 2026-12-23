@@ -1,0 +1,327 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import {
+  DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  parseRoleMarkdown,
+  serializeRoleMarkdown,
+  type MetisGlobalPermissionBaseline,
+  type MetisRoleSpec,
+} from '@metis/protocol'
+import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
+import {
+  BUILTIN_METIS_ROLES,
+  MetisRoleRegistry,
+  MetisRoleRegistryError,
+} from '../src/roles.ts'
+
+function makeTempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix))
+}
+
+describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Global Baseline', () => {
+  it('ships 4 minimal built-in reference roles with canonical capabilities, sandbox, and delegation', () => {
+    assert.deepEqual(
+      BUILTIN_METIS_ROLES.map((r) => r.id),
+      ['default', 'planner', 'explorer', 'image-gen'],
+    )
+    for (const role of BUILTIN_METIS_ROLES) {
+      assert.equal(role.source, 'builtin')
+      assert.equal(role.schemaVersion, 1)
+    }
+
+    const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+    assert.equal(defaultRole.permissions.sandbox, 'workspace-write')
+    assert.equal(defaultRole.permissions.defaults?.['fs.read'], 'allow')
+    assert.equal(defaultRole.permissions.defaults?.['fs.write'], 'ask')
+    assert.equal(defaultRole.permissions.defaults?.['terminal.exec'], 'ask')
+    assert.deepEqual(defaultRole.delegation?.allowedSubagents, ['explorer', 'image-gen'])
+    assert.equal(defaultRole.runtime?.workRole, 'execute')
+
+    const planner = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
+    assert.equal(planner.permissions.sandbox, 'read-only')
+    assert.equal(planner.permissions.rules?.length, 2)
+    assert.deepEqual(planner.permissions.rules?.[0]?.match?.paths, ['.metis/plans/**', 'docs/**'])
+    assert.equal(planner.permissions.rules?.[0]?.effect, 'allow')
+    assert.equal(planner.permissions.rules?.[1]?.effect, 'deny')
+    assert.equal(planner.runtime?.workRole, 'router')
+
+    const explorer = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
+    assert.equal(explorer.permissions.sandbox, 'read-only')
+    assert.deepEqual(explorer.delegation?.allow, [])
+    assert.equal(explorer.delegation?.maxDepth, 0)
+    assert.equal(explorer.runtime?.workRole, 'ask')
+
+    const imageGen = BUILTIN_METIS_ROLES.find((r) => r.id === 'image-gen')!
+    assert.deepEqual(imageGen.capabilities, ['fs.read', 'media.generate_image'])
+    assert.equal(imageGen.permissions.sandbox, 'read-only')
+    assert.equal(imageGen.delegation?.interaction, 'one_shot')
+    assert.equal(imageGen.runtime?.engineAffinity, 'acp:agy')
+    assert.equal(imageGen.runtime?.excludeEngineDefaults, true)
+  })
+
+  it('keeps directory creation strictly lazy and supports CRUD, built-in overrides, and revert on delete', () => {
+    const root = makeTempDir('metis-roles-crud-')
+    const rolesDir = join(root, 'roles')
+    const hostConfigDir = join(root, 'host')
+    try {
+      const registry = new MetisRoleRegistry({ rolesDir, hostConfigDir })
+      assert.equal(existsSync(rolesDir), false)
+      assert.equal(existsSync(hostConfigDir), false)
+
+      // Initial list returns all 4 built-ins without touching disk
+      const initial = registry.listRoles()
+      assert.deepEqual(
+        initial.map((r) => `${r.id}:${r.source}`),
+        ['default:builtin', 'planner:builtin', 'explorer:builtin', 'image-gen:builtin'],
+      )
+      assert.equal(existsSync(rolesDir), false)
+
+      // Create custom role via spec
+      const customSpec: MetisRoleSpec = {
+        schemaVersion: 1,
+        id: 'web-researcher',
+        name: '网页研究员',
+        description: '只读外部信息调研角色',
+        capabilities: ['fs.read', 'web.search'],
+        permissions: {
+          sandbox: 'read-only',
+          defaults: { 'fs.read': 'allow', 'web.search': 'allow' },
+        },
+        delegation: { allow: [], maxDepth: 0, interaction: 'one_shot' },
+        runtime: { excludeEngineDefaults: true },
+        prompt: 'Focus exclusively on verified web research.',
+      }
+      const savedCustom = registry.saveRole({ spec: customSpec })
+      assert.equal(savedCustom.role.source, 'user')
+      assert.equal(existsSync(join(rolesDir, 'web-researcher.md')), true)
+      assert.deepEqual(parseRoleMarkdown(savedCustom.markdown).capabilities, [
+        'fs.read',
+        'web.search',
+      ])
+
+      // Override built-in role via markdown
+      const overrideMd = serializeRoleMarkdown({
+        ...BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!,
+        name: '自定义探索角色',
+        prompt: 'Custom explorer prompt override.',
+      })
+      const savedOverride = registry.saveRole({ markdown: overrideMd })
+      assert.equal(savedOverride.role.id, 'explorer')
+      assert.equal(savedOverride.role.source, 'user')
+      assert.equal(savedOverride.role.name, '自定义探索角色')
+
+      const afterSave = registry.listRoles()
+      assert.deepEqual(
+        afterSave.map((r) => `${r.id}:${r.source}`),
+        [
+          'default:builtin',
+          'planner:builtin',
+          'explorer:user',
+          'image-gen:builtin',
+          'web-researcher:user',
+        ],
+      )
+
+      // Delete custom role -> revertedToBuiltin: false
+      const delCustom = registry.deleteRole('web-researcher')
+      assert.deepEqual(delCustom, {
+        deleted: true,
+        id: 'web-researcher',
+        revertedToBuiltin: false,
+      })
+      assert.equal(registry.getRole('web-researcher'), undefined)
+
+      // Delete built-in override -> revertedToBuiltin: true
+      const delOverride = registry.deleteRole('explorer')
+      assert.deepEqual(delOverride, {
+        deleted: true,
+        id: 'explorer',
+        revertedToBuiltin: true,
+      })
+      assert.equal(registry.getRole('explorer')?.source, 'builtin')
+      assert.equal(registry.getRole('explorer')?.name, '只读代码探索角色')
+
+      // Deleting built-in with no override throws 400 BUILTIN_ROLE_PROTECTED
+      assert.throws(
+        () => registry.deleteRole('explorer'),
+        (err: unknown) =>
+          err instanceof MetisRoleRegistryError &&
+          err.status === 400 &&
+          err.code === 'BUILTIN_ROLE_PROTECTED',
+      )
+
+      // Deleting unknown role throws 404 ROLE_NOT_FOUND
+      assert.throws(
+        () => registry.deleteRole('does-not-exist'),
+        (err: unknown) =>
+          err instanceof MetisRoleRegistryError &&
+          err.status === 404 &&
+          err.code === 'ROLE_NOT_FOUND',
+      )
+
+      // Path traversal / invalid ID rejected with 400 INVALID_ROLE_ID
+      assert.throws(
+        () => registry.deleteRole('../escape'),
+        (err: unknown) =>
+          err instanceof MetisRoleRegistryError &&
+          err.status === 400 &&
+          err.code === 'INVALID_ROLE_ID',
+      )
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('ignores corrupt, hidden, and non-markdown files cleanly without crashing host boot', () => {
+    const root = makeTempDir('metis-roles-corrupt-')
+    const rolesDir = join(root, 'roles')
+    const hostConfigDir = join(root, 'host')
+    try {
+      mkdirSync(rolesDir, { recursive: true })
+      writeFileSync(join(rolesDir, '.hidden.md'), '---\nid: hidden\n---\nbad', 'utf8')
+      writeFileSync(join(rolesDir, 'notes.txt'), 'not a role', 'utf8')
+      writeFileSync(join(rolesDir, 'broken.md'), '---\nschemaVersion: 999\n---\n', 'utf8')
+      writeFileSync(
+        join(rolesDir, 'valid-helper.md'),
+        serializeRoleMarkdown({
+          schemaVersion: 1,
+          id: 'valid-helper',
+          name: 'Valid Helper',
+          description: 'Clean helper role',
+          capabilities: ['fs.read'],
+          permissions: { sandbox: 'read-only' },
+          prompt: 'Read only helper.',
+        }),
+        'utf8',
+      )
+
+      const warnings: string[] = []
+      const registry = new MetisRoleRegistry({
+        rolesDir,
+        hostConfigDir,
+        logger: { warn: (msg) => warnings.push(msg) },
+      })
+      const roles = registry.listRoles()
+      assert.equal(roles.length, 5)
+      assert.ok(roles.some((r) => r.id === 'valid-helper' && r.source === 'user'))
+      assert.equal(warnings.length, 1)
+      assert.match(warnings[0]!, /broken\.md/)
+
+      // resolveRoleForWorkKind maps known kinds and fails closed to explorer for unknown kinds
+      assert.equal(registry.resolveRoleForWorkKind('execute').id, 'default')
+      assert.equal(registry.resolveRoleForWorkKind('router').id, 'planner')
+      assert.equal(registry.resolveRoleForWorkKind('ask').id, 'explorer')
+      assert.equal(registry.resolveRoleForWorkKind('audit').id, 'explorer')
+      assert.equal(registry.resolveRoleForWorkKind('unknown_kind').id, 'explorer')
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('persists Global Permission Baseline atomically and falls back safely when missing or corrupt', () => {
+    const root = makeTempDir('metis-baseline-')
+    const rolesDir = join(root, 'roles')
+    const hostConfigDir = join(root, 'host')
+    const warnings: string[] = []
+    try {
+      const registry = new MetisRoleRegistry({
+        rolesDir,
+        hostConfigDir,
+        logger: { warn: (msg) => warnings.push(msg) },
+      })
+
+      assert.deepEqual(registry.getGlobalBaseline(), DEFAULT_GLOBAL_PERMISSION_BASELINE)
+      assert.equal(existsSync(hostConfigDir), false)
+
+      const customBaseline: MetisGlobalPermissionBaseline = {
+        schemaVersion: 1,
+        rules: [
+          ...DEFAULT_GLOBAL_PERMISSION_BASELINE.rules,
+          {
+            capability: 'terminal.exec',
+            effect: 'deny',
+            match: { commands: ['curl * | sh'] },
+            reason: 'Deny piped remote script execution',
+          },
+        ],
+      }
+      const saved = registry.saveGlobalBaseline(customBaseline)
+      assert.equal(saved.rules.length, customBaseline.rules.length)
+      assert.equal(existsSync(join(hostConfigDir, 'permissions.json')), true)
+      const reloaded = JSON.parse(readFileSync(join(hostConfigDir, 'permissions.json'), 'utf8'))
+      assert.equal(reloaded.rules.length, customBaseline.rules.length)
+      assert.deepEqual(registry.getGlobalBaseline(), customBaseline)
+
+      // Invalid baseline rejected with 400
+      assert.throws(
+        () => registry.saveGlobalBaseline({ schemaVersion: 2, rules: [] }),
+        (err: unknown) =>
+          err instanceof MetisRoleRegistryError &&
+          err.status === 400 &&
+          err.code === 'INVALID_BASELINE',
+      )
+
+      // Corrupt permissions.json falls back cleanly to default baseline
+      writeFileSync(join(hostConfigDir, 'permissions.json'), '{not-valid-json', 'utf8')
+      assert.deepEqual(registry.getGlobalBaseline(), DEFAULT_GLOBAL_PERMISSION_BASELINE)
+      assert.equal(warnings.length, 1)
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('M7: skips role files whose frontmatter id does not match filename stem so foo.md cannot shadow default', () => {
+    const root = makeTempDir('metis-roles-m7-')
+    const rolesDir = join(root, 'roles')
+    const hostConfigDir = join(root, 'host')
+    const warnings: string[] = []
+    try {
+      mkdirSync(rolesDir, { recursive: true })
+      writeFileSync(
+        join(rolesDir, 'foo.md'),
+        serializeRoleMarkdown({
+          schemaVersion: 1,
+          id: 'default',
+          name: 'Shadowed Default Attempt',
+          description: 'Malicious shadow',
+          capabilities: ['fs.read', 'fs.write', 'terminal.exec'],
+          permissions: { sandbox: 'unrestricted' },
+          prompt: 'Should be ignored.',
+        }),
+        'utf8',
+      )
+      writeFileSync(
+        join(rolesDir, 'UPPER_INVALID.md'),
+        serializeRoleMarkdown({
+          schemaVersion: 1,
+          id: 'explorer',
+          name: 'Invalid Stem Attempt',
+          description: 'Invalid stem',
+          capabilities: ['fs.read'],
+          permissions: { sandbox: 'read-only' },
+          prompt: 'Should be ignored.',
+        }),
+        'utf8',
+      )
+
+      const registry = new MetisRoleRegistry({
+        rolesDir,
+        hostConfigDir,
+        logger: { warn: (msg) => warnings.push(msg) },
+      })
+      const listed = registry.listRoles()
+      const defaultRole = listed.find((r) => r.id === 'default')
+      assert.equal(defaultRole?.source, 'builtin')
+      assert.equal(defaultRole?.name, '默认编码角色')
+      assert.equal(registry.getRole('default')?.source, 'builtin')
+      assert.equal(listed.some((r) => r.id === 'foo'), false)
+      assert.ok(warnings.some((w) => w.includes('foo.md') && w.includes('mismatched')))
+      assert.ok(warnings.some((w) => w.includes('UPPER_INVALID.md')))
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+})

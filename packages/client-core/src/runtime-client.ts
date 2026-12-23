@@ -1,7 +1,10 @@
 import {
   DEFAULT_HOST_RUNTIME_CAPABILITIES,
+  METIS_ON_ASK_POLICIES,
   METIS_RUNTIME_ROUTES,
   formatMetisInlineContextPart,
+  isValidMetisCapabilityId,
+  isValidRoleId,
   parseHostAuthTerminalState,
   parseHostEngineAuthState,
   parseHostEngineProtocol,
@@ -14,13 +17,17 @@ import {
   parseMetisCommandCategory,
   parseMetisCompactionStatus,
   parseMetisElicitationAction,
+  parseMetisGlobalPermissionBaseline,
   parseMetisNoticeSeverity,
+  parseMetisOnAskPolicy,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
   parseMetisPromptContentParts,
   parseMetisQuestionMode,
+  parseMetisRoleSpec,
   parseMetisSessionArtifactKind,
   parseMetisSessionArtifactSource,
+  parseMetisSessionGrant,
   parseMetisToolKind,
   parseMetisToolViewPayload,
   parseQuotaErrorCode,
@@ -100,15 +107,19 @@ import {
   type HostSetPermissionModeResponse,
   type HostSubagentChildSummary,
   type HostSubagentTimingSummary,
+  type MetisGlobalPermissionBaseline,
   type MetisMessageAttachment,
+  type MetisOnAskPolicy,
   type MetisPermissionRequestOption,
   type MetisPlanEntry,
   type MetisPlanSnapshot,
   type MetisPromptContentPart,
+  type MetisRoleSpec,
   type MetisSessionArtifact,
   type MetisSessionArtifactContent,
   type MetisSessionEvent,
   type MetisSessionEventBase,
+  type MetisSessionGrant,
   type MetisToolDiffPreview,
   type MetisToolLocation,
   type MetisToolViewPayload,
@@ -146,6 +157,31 @@ export interface MetisRuntimeClient {
   refreshQuotas(req?: HostQuotaRefreshRequest): Promise<HostQuotasResponse>
   getMcpCatalog(): Promise<HostMcpCatalogResponse>
   setEngineMcpDefaults(req: HostEngineMcpDefaultsRequest): Promise<HostEngineMcpDefaultsResponse>
+  listRoles(): Promise<{ roles: MetisRoleSpec[] }>
+  getRole(id: string): Promise<{ role: MetisRoleSpec; markdown: string }>
+  saveRole(input: {
+    readonly spec?: MetisRoleSpec
+    readonly markdown?: string
+  }): Promise<{ role: MetisRoleSpec; markdown: string }>
+  deleteRole(id: string): Promise<{ deleted: true; id: string; revertedToBuiltin: boolean }>
+  getPermissionsBaseline(): Promise<{ baseline: MetisGlobalPermissionBaseline }>
+  savePermissionsBaseline(
+    baseline: MetisGlobalPermissionBaseline,
+  ): Promise<{ baseline: MetisGlobalPermissionBaseline }>
+  listSessionGrants(
+    sessionId: string,
+  ): Promise<{ sessionId: string; grants: MetisSessionGrant[] }>
+  addSessionGrant(
+    sessionId: string,
+    grant: Omit<MetisSessionGrant, 'id' | 'createdAt'> & {
+      readonly id?: string
+      readonly createdAt?: string
+    },
+  ): Promise<{ sessionId: string; grant: MetisSessionGrant; grants: MetisSessionGrant[] }>
+  revokeSessionGrant(
+    sessionId: string,
+    grantId?: string,
+  ): Promise<{ sessionId: string; revoked: boolean; grants: MetisSessionGrant[] }>
   getEngineAuthStatus(query: HostEngineAuthStatusQuery): Promise<HostEngineAuthStatusResponse>
   authenticateEngine(req: HostEngineAuthenticateRequest): Promise<HostEngineAuthenticateResponse>
   logoutEngine(req: HostEngineLogoutRequest): Promise<HostEngineLogoutResponse>
@@ -336,6 +372,13 @@ function requireLoginSessionId(loginSessionId: unknown, operation: string): stri
   return normalized
 }
 
+function requireRoleId(id: unknown, operation: string): string {
+  if (typeof id !== 'string' || !isValidRoleId(id)) {
+    throw new Error(`metis-client: ${operation} requires a valid role id`)
+  }
+  return id
+}
+
 function assertNotErrorResponse(raw: unknown, operation: string): void {
   if (isRecord(raw) && raw.ok === false) {
     const detail = nonEmptyString(raw.error) ?? nonEmptyString(raw.message)
@@ -353,6 +396,106 @@ function jsonPostInit(body: unknown): RequestInit {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
   }
+}
+
+function jsonPutInit(body: unknown): RequestInit {
+  return {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }
+}
+
+function normalizeSessionGrantsList(raw: unknown): MetisSessionGrant[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: MetisSessionGrant[] = []
+  for (const item of raw) {
+    try {
+      out.push(parseMetisSessionGrant(item))
+    } catch {
+      // Ignore malformed grant entries embedded in session summaries
+    }
+  }
+  return out
+}
+
+function parseStrictRoleSpec(raw: unknown, operation: string): MetisRoleSpec {
+  try {
+    return parseMetisRoleSpec(raw)
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    throw new Error(`metis-client: ${operation} invalid role spec: ${detail}`)
+  }
+}
+
+function parseStrictRoleDetailResponse(
+  raw: unknown,
+  operation: string,
+): { role: MetisRoleSpec; markdown: string } {
+  assertNotErrorResponse(raw, operation)
+  if (!isRecord(raw)) {
+    throw new Error(`metis-client: ${operation} response must be an object`)
+  }
+  if (raw.role === undefined) {
+    throw new Error(`metis-client: ${operation} response missing role`)
+  }
+  if (typeof raw.markdown !== 'string') {
+    throw new Error(`metis-client: ${operation} response missing markdown string`)
+  }
+  const role = parseStrictRoleSpec(raw.role, operation)
+  return { role, markdown: raw.markdown }
+}
+
+function parseStrictPermissionsBaseline(
+  raw: unknown,
+  operation: string,
+): MetisGlobalPermissionBaseline {
+  try {
+    return parseMetisGlobalPermissionBaseline(raw)
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    throw new Error(`metis-client: ${operation} invalid permissions baseline: ${detail}`)
+  }
+}
+
+function parseStrictPermissionsBaselineResponse(
+  raw: unknown,
+  operation: string,
+): { baseline: MetisGlobalPermissionBaseline } {
+  assertNotErrorResponse(raw, operation)
+  if (!isRecord(raw) || raw.baseline === undefined) {
+    throw new Error(`metis-client: ${operation} response missing baseline`)
+  }
+  return { baseline: parseStrictPermissionsBaseline(raw.baseline, operation) }
+}
+
+function parseStrictSessionGrant(raw: unknown, operation: string): MetisSessionGrant {
+  try {
+    return parseMetisSessionGrant(raw)
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    throw new Error(`metis-client: ${operation} invalid session grant: ${detail}`)
+  }
+}
+
+function parseStrictSessionGrantsArray(raw: unknown, operation: string): MetisSessionGrant[] {
+  if (!Array.isArray(raw)) {
+    throw new Error(`metis-client: ${operation} response missing grants array`)
+  }
+  return raw.map((item, idx) => parseStrictSessionGrant(item, `${operation} grants[${idx}]`))
+}
+
+function resolveStrictResponseSessionId(
+  raw: Record<string, unknown>,
+  fallbackSessionId: string,
+  operation: string,
+): string {
+  if (raw.sessionId === undefined) return fallbackSessionId
+  const parsed = nonEmptyString(raw.sessionId)
+  if (!parsed) {
+    throw new Error(`metis-client: ${operation} response has invalid sessionId`)
+  }
+  return parsed
 }
 
 function normalizeCapabilities(raw: unknown): HostRuntimeCapabilities {
@@ -1070,6 +1213,11 @@ function normalizePendingPermissions(raw: unknown): HostPendingPermissionSummary
     const command = typeof item.command === 'string' ? item.command : undefined
     const options = normalizePermissionOptions(item.options)
     const createdAtMs = finiteNumber(item.createdAtMs)
+    const strict = typeof item.strict === 'boolean' ? item.strict : undefined
+    const capability =
+      typeof item.capability === 'string' && isValidMetisCapabilityId(item.capability)
+        ? item.capability
+        : undefined
     out.push({
       requestId,
       toolName,
@@ -1080,6 +1228,8 @@ function normalizePendingPermissions(raw: unknown): HostPendingPermissionSummary
       ...(item.rawInput !== undefined ? { rawInput: item.rawInput } : {}),
       ...(options !== undefined ? { options } : {}),
       ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+      ...(strict !== undefined ? { strict } : {}),
+      ...(capability !== undefined ? { capability } : {}),
     })
   }
   return out
@@ -1393,6 +1543,10 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
   const model = nonEmptyString(value.model)
   const effort = nonEmptyString(value.effort)
   const permissionMode = parseHostPermissionMode(value.permissionMode)
+  const roleId =
+    typeof value.roleId === 'string' && isValidRoleId(value.roleId) ? value.roleId : undefined
+  const roleName = nonEmptyString(value.roleName)
+  const sessionGrants = normalizeSessionGrantsList(value.sessionGrants)
   const lastSeq = nonNegativeInt(value.lastSeq)
   const asOfSeq = nonNegativeInt(value.asOfSeq)
   const queuedCount = nonNegativeInt(value.queuedCount)
@@ -1456,6 +1610,9 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
     ...(permissionMode !== undefined ? { permissionMode } : {}),
+    ...(roleId !== undefined ? { roleId } : {}),
+    ...(roleName !== undefined ? { roleName } : {}),
+    ...(sessionGrants !== undefined ? { sessionGrants } : {}),
     ...(lastSeq !== undefined ? { lastSeq } : {}),
     ...(asOfSeq !== undefined ? { asOfSeq } : {}),
     ...(queuedCount !== undefined ? { queuedCount } : {}),
@@ -1603,12 +1760,21 @@ function normalizeSlashCommandExecuteResult(raw: unknown): SlashCommandExecuteRe
         ? raw.error
         : undefined
   const statePatch = normalizeStatePatch(raw.statePatch)
+  const sessionId = nonEmptyString(raw.sessionId)
+  const previousSessionId = nonEmptyString(raw.previousSessionId)
+  const compactedSummary =
+    typeof raw.compactedSummary === 'string' && raw.compactedSummary.trim().length > 0
+      ? raw.compactedSummary
+      : undefined
 
   return {
     outcome,
     ...(commandName !== undefined ? { commandName } : {}),
     ...(message !== undefined ? { message } : {}),
     ...(statePatch !== undefined ? { statePatch } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(previousSessionId !== undefined ? { previousSessionId } : {}),
+    ...(compactedSummary !== undefined ? { compactedSummary } : {}),
   }
 }
 
@@ -1885,6 +2051,11 @@ function normalizeMetisSessionEvent(
         typeof raw.risk === 'string' && PERMISSION_RISKS.has(raw.risk)
           ? (raw.risk as 'low' | 'medium' | 'high')
           : undefined
+      const strict = typeof raw.strict === 'boolean' ? raw.strict : undefined
+      const capability =
+        typeof raw.capability === 'string' && isValidMetisCapabilityId(raw.capability)
+          ? raw.capability
+          : undefined
       const options = normalizePermissionOptions(raw.options)
       return {
         ...base,
@@ -1894,6 +2065,8 @@ function normalizeMetisSessionEvent(
         ...(title !== undefined ? { title } : {}),
         ...(command !== undefined ? { command } : {}),
         ...(risk !== undefined ? { risk } : {}),
+        ...(strict !== undefined ? { strict } : {}),
+        ...(capability !== undefined ? { capability } : {}),
         ...(options !== undefined ? { options } : {}),
       }
     }
@@ -2329,6 +2502,31 @@ function normalizeSessionEventsResponse(
   }
 }
 
+/** Build the GET/DELETE path + encoded query string for `METIS_RUNTIME_ROUTES.roles` by role ID. */
+export function buildRolePath(id: string): string {
+  const validId = requireRoleId(id, 'buildRolePath')
+  const params = new URLSearchParams()
+  params.set('id', validId)
+  return `${METIS_RUNTIME_ROUTES.roles}?${params.toString()}`
+}
+
+/** Build the GET/DELETE path + encoded query string for `METIS_RUNTIME_ROUTES.sessionGrants`. */
+export function buildSessionGrantsPath(sessionId: string, grantId?: string): string {
+  const validSessionId = requireSessionId(sessionId, 'buildSessionGrantsPath')
+  const params = new URLSearchParams()
+  params.set('sessionId', validSessionId)
+  if (grantId !== undefined) {
+    const validGrantId = nonEmptyString(grantId)
+    if (!validGrantId) {
+      throw new Error(
+        'metis-client: buildSessionGrantsPath grantId must be a non-empty string when provided',
+      )
+    }
+    params.set('grantId', validGrantId)
+  }
+  return `${METIS_RUNTIME_ROUTES.sessionGrants}?${params.toString()}`
+}
+
 /** Build the GET path + encoded query string for `METIS_RUNTIME_ROUTES.engineAuthStatus`. */
 export function buildEngineAuthStatusPath(query: HostEngineAuthStatusQuery): string {
   const engineId = requireEngineId(query.engineId, 'buildEngineAuthStatusPath')
@@ -2518,6 +2716,174 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       }
     },
 
+    async listRoles(): Promise<{ roles: MetisRoleSpec[] }> {
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.roles)
+      assertNotErrorResponse(raw, 'listRoles')
+      if (!isRecord(raw) || !Array.isArray(raw.roles)) {
+        throw new Error('metis-client: listRoles response missing roles array')
+      }
+      const roles = raw.roles.map((item, idx) =>
+        parseStrictRoleSpec(item, `listRoles roles[${idx}]`),
+      )
+      return { roles }
+    },
+
+    async getRole(id: string): Promise<{ role: MetisRoleSpec; markdown: string }> {
+      const validId = requireRoleId(id, 'getRole')
+      const raw = await transport.fetchJson(buildRolePath(validId))
+      return parseStrictRoleDetailResponse(raw, 'getRole')
+    },
+
+    async saveRole(input: {
+      readonly spec?: MetisRoleSpec
+      readonly markdown?: string
+    }): Promise<{ role: MetisRoleSpec; markdown: string }> {
+      if (!isRecord(input) || (input.spec === undefined && input.markdown === undefined)) {
+        throw new Error('metis-client: saveRole requires either spec or markdown')
+      }
+      const payload: Record<string, unknown> = {}
+      if (input.spec !== undefined) {
+        payload.spec = parseStrictRoleSpec(input.spec, 'saveRole')
+      }
+      if (input.markdown !== undefined) {
+        if (typeof input.markdown !== 'string' || input.markdown.trim().length === 0) {
+          throw new Error('metis-client: saveRole markdown must be a non-empty string')
+        }
+        payload.markdown = input.markdown
+      }
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.roles, jsonPutInit(payload))
+      return parseStrictRoleDetailResponse(raw, 'saveRole')
+    },
+
+    async deleteRole(
+      id: string,
+    ): Promise<{ deleted: true; id: string; revertedToBuiltin: boolean }> {
+      const validId = requireRoleId(id, 'deleteRole')
+      const raw = await transport.fetchJson(buildRolePath(validId), { method: 'DELETE' })
+      assertNotErrorResponse(raw, 'deleteRole')
+      if (!isRecord(raw) || raw.deleted !== true) {
+        throw new Error('metis-client: deleteRole response missing deleted: true')
+      }
+      const resolvedId =
+        raw.id === undefined ? validId : requireRoleId(raw.id, 'deleteRole response')
+      if (typeof raw.revertedToBuiltin !== 'boolean') {
+        throw new Error('metis-client: deleteRole response missing revertedToBuiltin boolean')
+      }
+      return {
+        deleted: true,
+        id: resolvedId,
+        revertedToBuiltin: raw.revertedToBuiltin,
+      }
+    },
+
+    async getPermissionsBaseline(): Promise<{ baseline: MetisGlobalPermissionBaseline }> {
+      const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.permissionsBaseline)
+      return parseStrictPermissionsBaselineResponse(raw, 'getPermissionsBaseline')
+    },
+
+    async savePermissionsBaseline(
+      baseline: MetisGlobalPermissionBaseline,
+    ): Promise<{ baseline: MetisGlobalPermissionBaseline }> {
+      const validBaseline = parseStrictPermissionsBaseline(baseline, 'savePermissionsBaseline')
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.permissionsBaseline,
+        jsonPutInit({ baseline: validBaseline }),
+      )
+      return parseStrictPermissionsBaselineResponse(raw, 'savePermissionsBaseline')
+    },
+
+    async listSessionGrants(
+      sessionId: string,
+    ): Promise<{ sessionId: string; grants: MetisSessionGrant[] }> {
+      const validSessionId = requireSessionId(sessionId, 'listSessionGrants')
+      const raw = await transport.fetchJson(buildSessionGrantsPath(validSessionId))
+      assertNotErrorResponse(raw, 'listSessionGrants')
+      if (!isRecord(raw)) {
+        throw new Error('metis-client: listSessionGrants response must be an object')
+      }
+      const resolvedSessionId = resolveStrictResponseSessionId(
+        raw,
+        validSessionId,
+        'listSessionGrants',
+      )
+      const grants = parseStrictSessionGrantsArray(raw.grants, 'listSessionGrants')
+      return { sessionId: resolvedSessionId, grants }
+    },
+
+    async addSessionGrant(
+      sessionId: string,
+      grant: Omit<MetisSessionGrant, 'id' | 'createdAt'> & {
+        readonly id?: string
+        readonly createdAt?: string
+      },
+    ): Promise<{ sessionId: string; grant: MetisSessionGrant; grants: MetisSessionGrant[] }> {
+      const validSessionId = requireSessionId(sessionId, 'addSessionGrant')
+      if (!isRecord(grant)) {
+        throw new Error('metis-client: addSessionGrant requires a grant object')
+      }
+      const validatedGrant = parseStrictSessionGrant(
+        {
+          ...grant,
+          id: grant.id !== undefined ? grant.id : '__pending__',
+          createdAt: grant.createdAt !== undefined ? grant.createdAt : '__pending__',
+        },
+        'addSessionGrant',
+      )
+      const grantPayload: Omit<MetisSessionGrant, 'id' | 'createdAt'> & {
+        readonly id?: string
+        readonly createdAt?: string
+      } = {
+        capability: validatedGrant.capability,
+        scopeKey: validatedGrant.scopeKey,
+        label: validatedGrant.label,
+        ...(validatedGrant.match !== undefined ? { match: validatedGrant.match } : {}),
+        ...(grant.id !== undefined ? { id: validatedGrant.id } : {}),
+        ...(grant.createdAt !== undefined ? { createdAt: validatedGrant.createdAt } : {}),
+      }
+      const raw = await transport.fetchJson(
+        METIS_RUNTIME_ROUTES.sessionGrants,
+        jsonPostInit({ sessionId: validSessionId, grant: grantPayload }),
+      )
+      assertNotErrorResponse(raw, 'addSessionGrant')
+      if (!isRecord(raw)) {
+        throw new Error('metis-client: addSessionGrant response must be an object')
+      }
+      if (raw.grant === undefined) {
+        throw new Error('metis-client: addSessionGrant response missing grant')
+      }
+      const resolvedSessionId = resolveStrictResponseSessionId(
+        raw,
+        validSessionId,
+        'addSessionGrant',
+      )
+      const createdGrant = parseStrictSessionGrant(raw.grant, 'addSessionGrant')
+      const grants = parseStrictSessionGrantsArray(raw.grants, 'addSessionGrant')
+      return { sessionId: resolvedSessionId, grant: createdGrant, grants }
+    },
+
+    async revokeSessionGrant(
+      sessionId: string,
+      grantId?: string,
+    ): Promise<{ sessionId: string; revoked: boolean; grants: MetisSessionGrant[] }> {
+      const validSessionId = requireSessionId(sessionId, 'revokeSessionGrant')
+      const path = buildSessionGrantsPath(validSessionId, grantId)
+      const raw = await transport.fetchJson(path, { method: 'DELETE' })
+      assertNotErrorResponse(raw, 'revokeSessionGrant')
+      if (!isRecord(raw)) {
+        throw new Error('metis-client: revokeSessionGrant response must be an object')
+      }
+      if (typeof raw.revoked !== 'boolean') {
+        throw new Error('metis-client: revokeSessionGrant response missing revoked boolean')
+      }
+      const resolvedSessionId = resolveStrictResponseSessionId(
+        raw,
+        validSessionId,
+        'revokeSessionGrant',
+      )
+      const grants = parseStrictSessionGrantsArray(raw.grants, 'revokeSessionGrant')
+      return { sessionId: resolvedSessionId, revoked: raw.revoked, grants }
+    },
+
     async getEngineAuthStatus(
       query: HostEngineAuthStatusQuery,
     ): Promise<HostEngineAuthStatusResponse> {
@@ -2663,6 +3029,25 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
         permissionMode = parsed
       }
 
+      let roleId: string | undefined
+      if (req.roleId !== undefined) {
+        if (typeof req.roleId !== 'string' || !isValidRoleId(req.roleId)) {
+          throw new Error(`metis-client: invalid roleId "${String(req.roleId)}"`)
+        }
+        roleId = req.roleId
+      }
+
+      let onAsk: MetisOnAskPolicy | undefined
+      if (req.onAsk !== undefined) {
+        const parsedOnAsk = parseMetisOnAskPolicy(req.onAsk)
+        if (!parsedOnAsk) {
+          throw new Error(
+            `metis-client: invalid onAsk policy "${String(req.onAsk)}" (expected one of ${METIS_ON_ASK_POLICIES.join(', ')})`,
+          )
+        }
+        onAsk = parsedOnAsk
+      }
+
       const payload: Record<string, unknown> = {}
       if (req.provider !== undefined) payload.provider = req.provider
       if (req.cwd !== undefined) payload.cwd = req.cwd
@@ -2671,6 +3056,8 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       if (req.agentPreset !== undefined) payload.agentPreset = req.agentPreset
       if (req.title !== undefined) payload.title = req.title
       if (permissionMode !== undefined) payload.permissionMode = permissionMode
+      if (roleId !== undefined) payload.roleId = roleId
+      if (onAsk !== undefined) payload.onAsk = onAsk
       if (req.model !== undefined) payload.model = req.model
       if (req.reasoningEffort !== undefined) payload.reasoningEffort = req.reasoningEffort
       if (req.additionalDirectories !== undefined && req.additionalDirectories.length > 0) {

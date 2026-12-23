@@ -5,12 +5,15 @@ import {
   HOST_PERMISSION_MODES,
   MAX_METIS_PROMPT_CONTENT_PARTS,
   METIS_RUNTIME_ROUTES,
+  deriveCompatPermissionModeFromRole,
   formatMetisInlineContextPart,
+  isValidRoleId,
   mapDshPermissionPreset,
   parseHostPermissionDecision,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseMetisElicitationAction,
+  parseMetisOnAskPolicy,
   parseMetisPromptContentParts,
   parseSlashCommandLine,
   sanitizeExternalElicitationUrl,
@@ -81,15 +84,20 @@ import {
   type HostSetPermissionModeResponse,
   type HostSubagentChildSummary,
   type HostSubagentTimingSummary,
+  type MetisCapabilityId,
   type MetisElicitationAction,
+  type MetisGlobalPermissionBaseline,
   type MetisMessageAttachment,
+  type MetisOnAskPolicy,
   type MetisPermissionRequestOption,
   type MetisPlanSnapshot,
   type MetisPromptAttachment,
   type MetisPromptContentPart,
   type MetisPromptResourceLink,
+  type MetisRoleSpec,
   type MetisSessionArtifact,
   type MetisSessionArtifactContent,
+  type MetisSessionGrant,
   type MetisTurnTelemetry,
   type ParsedSlashCommand,
   type ProviderQuotaSnapshot,
@@ -101,6 +109,11 @@ import {
   type SlashCommandSource,
   type SlashCommandStatePatch,
 } from '@metis/protocol'
+import type { MetisRoleRegistry } from './roles.ts'
+import type {
+  AddSessionGrantInput,
+  MetisSessionPolicyRegistry,
+} from './session-policy-registry.ts'
 import {
   resolveHostConfigOptionId,
   type EngineProtocolKind,
@@ -191,9 +204,15 @@ export const ACP_RUNTIME_CAPABILITIES: HostRuntimeCapabilities = {
   supportsPermissionModes: true,
   supportsTurnDiff: false,
   supportsSubagentCancel: true,
-  supportsCompact: false,
+  supportsCompact: true,
   imageInput: true,
   fileUpload: false,
+}
+
+export interface HostSlashCommandExecuteResult extends SlashCommandExecuteResult {
+  readonly sessionId?: string
+  readonly previousSessionId?: string
+  readonly compactedSummary?: string
 }
 
 /**
@@ -264,6 +283,11 @@ export interface HostEngineRuntime {
     req: SlashCommandExecuteRequest,
     signal?: AbortSignal,
   ): Promise<SlashCommandExecuteResult>
+  compactSessionRollover?(
+    sessionId: string,
+    focusArgs: string,
+    signal?: AbortSignal,
+  ): Promise<HostSlashCommandExecuteResult | undefined>
 }
 
 // ---------------------------------------------------------------------------
@@ -296,11 +320,31 @@ export interface DshAgentModelLike {
   select?(selection: Readonly<DshModelSelectionLike>): void
 }
 
+export interface DshAgentToolsLike {
+  restrict?(filter: { readonly deny?: readonly string[]; readonly allow?: readonly string[] }): unknown
+  view?(agent?: unknown):
+    | {
+        readonly restrictableNames?: Iterable<string>
+        readonly visible?: ReadonlyMap<string, unknown>
+      }
+    | undefined
+  definitions?(agent?: unknown): readonly unknown[]
+  schemas?(): readonly unknown[]
+  list?(): readonly unknown[]
+  get?(name: string): unknown
+}
+
 export interface DshAgentLike {
   readonly id?: string
   readonly status?: 'idle' | 'running'
   readonly session?: DshSessionLike | unknown
   readonly model?: DshAgentModelLike
+  readonly tools?: DshAgentToolsLike
+  readonly ctx?: {
+    readonly tools?: DshAgentToolsLike
+    get?(serviceName: string): unknown
+  }
+  get?(serviceName: string): unknown
 }
 
 export interface DshAgentsLike {
@@ -587,11 +631,17 @@ export interface CreateDshEngineRuntimeOptions {
   readonly eventBus?: SessionEventBus
   /** Optional host-local MCP catalog provider for MCP server prefix disambiguation. */
   readonly mcpCatalogProvider?: HostMcpCatalogProvider
+  /** Optional role registry for DSH role binding & sandbox mapping. */
+  readonly roleRegistry?: MetisRoleRegistry
+  /** Optional session policy registry for passive metadata overlay & DSH policy enforcement. */
+  readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
 }
 
 export interface CreateAcpEngineRuntimeOptions {
   /** Optional host-local MCP catalog provider for MCP server prefix disambiguation. */
   readonly mcpCatalogProvider?: HostMcpCatalogProvider
+  /** Optional session policy registry (used to preserve `onAsk` during `/compact` rollover). */
+  readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
 }
 
 // ---------------------------------------------------------------------------
@@ -696,6 +746,8 @@ export interface AcpPendingPermissionLike {
   readonly reason?: string
   readonly command?: string
   readonly rawInput?: unknown
+  readonly strict?: boolean
+  readonly capability?: MetisCapabilityId
   readonly options: readonly {
     readonly optionId: string
     readonly name?: string
@@ -797,6 +849,10 @@ export interface AcpSessionViewLike {
   readonly subagentTiming?: HostSubagentTimingSummary
   readonly subagentChildren?: readonly HostSubagentChildSummary[]
   readonly permissionMode: HostPermissionMode
+  readonly roleId?: string
+  readonly roleName?: string
+  readonly onAsk?: MetisOnAskPolicy
+  readonly sessionGrants?: readonly MetisSessionGrant[]
   readonly plan?: MetisPlanSnapshot | null
   readonly configOptions?: readonly (AcpConfigOptionLike & Partial<HostSessionConfigOption>)[]
   readonly pendingElicitations?: readonly AcpPendingElicitationViewLike[]
@@ -899,10 +955,26 @@ export interface AcpEngineServiceLike {
     readonly mcpServerNames?: readonly string[]
     readonly mcpServers?: readonly AcpMcpServerSpecLike[]
     readonly title?: string
+    readonly roleId?: string
+    readonly onAsk?: MetisOnAskPolicy
+    readonly isDelegatedTurn?: boolean
+    readonly systemPromptAppend?: string
     readonly isWorktree?: boolean
     readonly mainRepoRoot?: string
     readonly branch?: string
   }): Promise<AcpSessionViewLike>
+  sendPrompt?(params: {
+    readonly sessionId: string
+    readonly text?: string
+    readonly blocks?: readonly AcpPromptBlockLike[]
+    readonly contentParts?: readonly MetisPromptContentPart[]
+    readonly idempotencyKey?: string
+    readonly signal?: AbortSignal
+  }): Promise<{
+    readonly turnId: string
+    readonly stopReason?: string
+  }>
+  recordCompactionSummary?(sessionId: string, summary: string, compactionId?: string): void
   setPermissionMode(sessionId: string, mode: HostPermissionMode): Promise<unknown>
   respondPermission?(params: {
     readonly sessionId: string
@@ -2877,7 +2949,9 @@ export function createDshEngineRuntime(
       throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', 'DSH 命令服务不可用')
     }
 
-    const candidates = DSH_PRESET_CANDIDATES[mode]
+    const boundRole = options.sessionPolicyRegistry?.getSessionRole(sessionId)
+    const effectiveMode = clampPermissionModeForRole(mode, boundRole) ?? mode
+    const candidates = DSH_PRESET_CANDIDATES[effectiveMode]
     const effectiveSignal = signal ?? new AbortController().signal
     let lastError: string | undefined
 
@@ -3030,7 +3104,14 @@ export function createDshEngineRuntime(
       const finalProvider = selected?.provider ?? resolvedProvider
       const finalModel = selected?.model ?? resolvedModel
       const finalEffort = selected?.reasoningEffort ?? resolvedEffort
-      const updatedSummary = await getDshSessionSummaryPassive(req.sessionId)
+      const rawUpdatedSummary = await getDshSessionSummaryPassive(req.sessionId)
+      const updatedSummary = rawUpdatedSummary
+        ? overlaySessionPolicySummary(
+            rawUpdatedSummary,
+            options.sessionPolicyRegistry,
+            options.roleRegistry,
+          )
+        : undefined
       eventBus?.notify(req.sessionId)
       return {
         ok: true,
@@ -3109,11 +3190,17 @@ export function createDshEngineRuntime(
     },
 
     async listSessions(): Promise<readonly HostSessionSummary[]> {
-      return listDshSessionsPassive()
+      const summaries = await listDshSessionsPassive()
+      return summaries.map((summary) =>
+        overlaySessionPolicySummary(summary, options.sessionPolicyRegistry, options.roleRegistry),
+      )
     },
 
     async getSessionSummary(sessionId: string): Promise<HostSessionSummary | undefined> {
-      return getDshSessionSummaryPassive(sessionId)
+      const summary = await getDshSessionSummaryPassive(sessionId)
+      return summary
+        ? overlaySessionPolicySummary(summary, options.sessionPolicyRegistry, options.roleRegistry)
+        : undefined
     },
 
     async createSession(req: HostCreateSessionRequest): Promise<HostCreateSessionResponse> {
@@ -3126,6 +3213,19 @@ export function createDshEngineRuntime(
       const cwd = workspaceId ? undefined : optStr(req.cwd)
       const requestedSessionId = optStr(req.sessionId)
       const agentPreset = optStr(req.agentPreset)
+      const requestedRoleId = optStr(req.roleId)
+      let resolvedRole: MetisRoleSpec | undefined
+      if (requestedRoleId) {
+        if (!isValidRoleId(requestedRoleId)) {
+          throw new HostRuntimeError(400, 'BAD_REQUEST', `无效的角色标识：${requestedRoleId}`)
+        }
+        if (options.roleRegistry) {
+          resolvedRole = options.roleRegistry.getRole(requestedRoleId)
+          if (!resolvedRole) {
+            throw new HostRuntimeError(400, 'BAD_REQUEST', `未找到角色：${requestedRoleId}`)
+          }
+        }
+      }
 
       let created: DshSessionCreateValueLike
       try {
@@ -3140,6 +3240,20 @@ export function createDshEngineRuntime(
       }
 
       const sessionId = created.sessionId
+      const liveAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(sessionId)
+      const liveCwd = optStr(readLiveAgentSession(liveAgent)?.header?.cwd)
+      let boundCwd = liveCwd ?? cwd
+
+      if (requestedRoleId && options.sessionPolicyRegistry) {
+        options.sessionPolicyRegistry.bindSessionRole(sessionId, {
+          roleId: requestedRoleId,
+          ...(boundCwd ? { cwd: boundCwd } : {}),
+          ...(req.onAsk ? { onAsk: req.onAsk } : {}),
+        })
+        if (liveAgent) {
+          reconcileLiveDshAgentDeniedTools(liveAgent, sessionId, options.sessionPolicyRegistry)
+        }
+      }
       if (req.model || req.reasoningEffort) {
         await setDshConfig({
           sessionId,
@@ -3150,7 +3264,6 @@ export function createDshEngineRuntime(
       } else {
         // Pin the newly created blank session's initial model/effort so it does
         // not silently drift if another session later calls `selectModel`.
-        const liveAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(sessionId)
         const liveSelection = liveAgent?.model?.current?.()
         const defaultSelection = readCtxService<DshAgentDefaultModelLike>(
           ctx,
@@ -3164,11 +3277,27 @@ export function createDshEngineRuntime(
               : undefined
         pinAgentModelSelection(liveAgent, initialSelection)
       }
-      if (req.permissionMode) {
-        await setDshPermissionMode(sessionId, req.permissionMode)
+      const effectivePermissionMode = clampPermissionModeForRole(req.permissionMode, resolvedRole)
+      if (effectivePermissionMode) {
+        await setDshPermissionMode(sessionId, effectivePermissionMode)
       }
 
-      const session = await getDshSessionSummaryPassive(sessionId)
+      const rawSession = await getDshSessionSummaryPassive(sessionId)
+      const effectiveCwd = optStr(rawSession?.cwd) ?? boundCwd
+      if (
+        requestedRoleId &&
+        options.sessionPolicyRegistry &&
+        effectiveCwd &&
+        effectiveCwd !== boundCwd
+      ) {
+        options.sessionPolicyRegistry.bindSessionRole(sessionId, {
+          cwd: effectiveCwd,
+        })
+        boundCwd = effectiveCwd
+      }
+      const session = rawSession
+        ? overlaySessionPolicySummary(rawSession, options.sessionPolicyRegistry, options.roleRegistry)
+        : undefined
       return {
         ok: true,
         sessionId,
@@ -3297,11 +3426,24 @@ export function createDshEngineRuntime(
       )
       if (typeof workspaceController?.archiveSession === 'function') {
         try {
-          await workspaceController.archiveSession({
+          const archivedRes = await workspaceController.archiveSession({
             sessionId: req.sessionId,
             ...(req.stopActivity !== undefined ? { stopActivity: req.stopActivity } : {}),
           })
-          const summary = await getDshSessionSummaryPassive(req.sessionId)
+          options.sessionPolicyRegistry?.clearGrants(req.sessionId)
+          if (archivedRes && Array.isArray(archivedRes.archivedSessionIds)) {
+            for (const archivedId of archivedRes.archivedSessionIds) {
+              options.sessionPolicyRegistry?.clearGrants(archivedId)
+            }
+          }
+          const rawSummary = await getDshSessionSummaryPassive(req.sessionId)
+          const summary = rawSummary
+            ? overlaySessionPolicySummary(
+                rawSummary,
+                options.sessionPolicyRegistry,
+                options.roleRegistry,
+              )
+            : undefined
           eventBus?.notify(req.sessionId)
           return {
             ok: true,
@@ -3320,7 +3462,15 @@ export function createDshEngineRuntime(
             req.sessionId,
             req.stopActivity !== undefined ? { stopActivity: req.stopActivity } : undefined,
           )
-          const summary = await getDshSessionSummaryPassive(req.sessionId)
+          options.sessionPolicyRegistry?.clearGrants(req.sessionId)
+          const rawSummary = await getDshSessionSummaryPassive(req.sessionId)
+          const summary = rawSummary
+            ? overlaySessionPolicySummary(
+                rawSummary,
+                options.sessionPolicyRegistry,
+                options.roleRegistry,
+              )
+            : undefined
           eventBus?.notify(req.sessionId)
           return {
             ok: true,
@@ -3343,7 +3493,14 @@ export function createDshEngineRuntime(
       if (typeof workspaceController?.unarchiveSession === 'function') {
         try {
           await workspaceController.unarchiveSession({ sessionId: req.sessionId })
-          const summary = await getDshSessionSummaryPassive(req.sessionId)
+          const rawSummary = await getDshSessionSummaryPassive(req.sessionId)
+          const summary = rawSummary
+            ? overlaySessionPolicySummary(
+                rawSummary,
+                options.sessionPolicyRegistry,
+                options.roleRegistry,
+              )
+            : undefined
           eventBus?.notify(req.sessionId)
           return {
             ok: true,
@@ -3359,7 +3516,14 @@ export function createDshEngineRuntime(
       if (typeof workspaceRegistry?.unarchiveSession === 'function') {
         try {
           await workspaceRegistry.unarchiveSession(req.sessionId)
-          const summary = await getDshSessionSummaryPassive(req.sessionId)
+          const rawSummary = await getDshSessionSummaryPassive(req.sessionId)
+          const summary = rawSummary
+            ? overlaySessionPolicySummary(
+                rawSummary,
+                options.sessionPolicyRegistry,
+                options.roleRegistry,
+              )
+            : undefined
           eventBus?.notify(req.sessionId)
           return {
             ok: true,
@@ -3407,7 +3571,39 @@ export function createDshEngineRuntime(
       } catch (err) {
         rethrowDshError(err, `分叉 DSH 会话 ${req.sessionId} 失败`)
       }
-      const summary = await getDshSessionSummaryPassive(forked.sessionId)
+      const rawSummary = await getDshSessionSummaryPassive(forked.sessionId)
+      const parentBinding = options.sessionPolicyRegistry?.getSessionBinding(req.sessionId)
+      if (parentBinding && options.sessionPolicyRegistry) {
+        const effectiveForkCwd = optStr(rawSummary?.cwd) ?? parentBinding.cwd
+        options.sessionPolicyRegistry.bindSessionRole(forked.sessionId, {
+          ...(parentBinding.roleId ? { roleId: parentBinding.roleId } : {}),
+          ...(parentBinding.onAsk ? { onAsk: parentBinding.onAsk } : {}),
+          ...(effectiveForkCwd ? { cwd: effectiveForkCwd } : {}),
+          ...(parentBinding.workContext !== undefined
+            ? { workContext: parentBinding.workContext }
+            : {}),
+          ...(parentBinding.dshWorkPolicy
+            ? { dshWorkPolicy: parentBinding.dshWorkPolicy }
+            : {}),
+        })
+        const liveForkedAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(
+          forked.sessionId,
+        )
+        if (liveForkedAgent) {
+          reconcileLiveDshAgentDeniedTools(
+            liveForkedAgent,
+            forked.sessionId,
+            options.sessionPolicyRegistry,
+          )
+        }
+      }
+      const summary = rawSummary
+        ? overlaySessionPolicySummary(
+            rawSummary,
+            options.sessionPolicyRegistry,
+            options.roleRegistry,
+          )
+        : undefined
       const enrichedSummary: HostSessionSummary | undefined = summary
         ? {
             ...summary,
@@ -3554,7 +3750,14 @@ export function createDshEngineRuntime(
       const controller = readCtxService<DshSessionControllerLike>(ctx, 'sessionController')
       const liveAgent = readCtxService<DshAgentsLike>(ctx, 'agents')?.get?.(query.sessionId)
       const liveSession = readLiveAgentSession(liveAgent)
-      const summary = await getDshSessionSummaryPassive(query.sessionId)
+      const rawSummary = await getDshSessionSummaryPassive(query.sessionId)
+      const summary = rawSummary
+        ? overlaySessionPolicySummary(
+            rawSummary,
+            options.sessionPolicyRegistry,
+            options.roleRegistry,
+          )
+        : undefined
       const address = resolveDshEventsAddress(query.sessionId, summary, liveSession)
 
       let rawRecords: readonly unknown[]
@@ -4013,6 +4216,8 @@ function toHostPendingPermissions(
       ...(typeof perm.createdAtMs === 'number' && Number.isFinite(perm.createdAtMs)
         ? { createdAtMs: perm.createdAtMs }
         : {}),
+      ...(perm.strict === true ? { strict: true } : {}),
+      ...(perm.capability ? { capability: perm.capability } : {}),
     }
   })
 }
@@ -4316,6 +4521,11 @@ export function toAcpHostSessionSummary(session: AcpSessionViewLike): HostSessio
     ...(session.model ? { model: session.model } : {}),
     ...(session.thoughtLevel ? { effort: session.thoughtLevel } : {}),
     permissionMode: session.permissionMode,
+    ...(session.roleId ? { roleId: session.roleId } : {}),
+    ...(session.roleName ? { roleName: session.roleName } : {}),
+    ...(session.sessionGrants && session.sessionGrants.length > 0
+      ? { sessionGrants: session.sessionGrants }
+      : {}),
     ...(typeof session.lastSeq === 'number' && Number.isFinite(session.lastSeq)
       ? { lastSeq: session.lastSeq }
       : {}),
@@ -4667,6 +4877,7 @@ export function createAcpEngineRuntime(
         : undefined
       const mcpServers = parseAcpMcpServerSpecs(req.mcpServers)
       const title = optStr(req.title)
+      const roleId = optStr(req.roleId)
       const mainRepoRoot = optStr(req.mainRepoRoot)
       const branch = optStr(req.branch)
 
@@ -4679,6 +4890,8 @@ export function createAcpEngineRuntime(
         ...(mcpServerNames !== undefined ? { mcpServerNames } : {}),
         ...(mcpServers ? { mcpServers } : {}),
         ...(title ? { title } : {}),
+        ...(roleId ? { roleId } : {}),
+        ...(req.onAsk ? { onAsk: req.onAsk } : {}),
         ...(typeof req.isWorktree === 'boolean' ? { isWorktree: req.isWorktree } : {}),
         ...(mainRepoRoot ? { mainRepoRoot } : {}),
         ...(branch ? { branch } : {}),
@@ -5200,6 +5413,264 @@ export function createAcpEngineRuntime(
         message: `已派发命令 /${commandName}`,
       }
     },
+
+    async compactSessionRollover(
+      sessionId: string,
+      focusArgs: string,
+      signal?: AbortSignal,
+    ): Promise<HostSlashCommandExecuteResult | undefined> {
+      await ensureLoaded()
+      if (
+        typeof acpService.createSession !== 'function' ||
+        typeof acpService.sendPrompt !== 'function'
+      ) {
+        return undefined
+      }
+      const session = acpService.getSessionSummary(sessionId)
+      if (!session || !optStr(session.cwd)) {
+        return undefined
+      }
+      if (session.archived) {
+        throw new HostRuntimeError(409, 'SESSION_ARCHIVED', '该会话已归档，请先恢复后再压缩上下文')
+      }
+      if (session.origin === 'subagent') {
+        throw new HostRuntimeError(400, 'SUBAGENT_READ_ONLY', '子代理会话不支持上下文压缩交接')
+      }
+
+      const rawState = optStr(session.state)?.toLowerCase()
+      const isBusy =
+        rawState === 'running' ||
+        rawState === 'requires_action' ||
+        rawState === 'waiting_permission' ||
+        rawState === 'waiting_elicitation' ||
+        rawState === 'approval' ||
+        rawState === 'question' ||
+        (session.pendingPermissions !== undefined && session.pendingPermissions.length > 0) ||
+        (session.pendingElicitations !== undefined && session.pendingElicitations.length > 0) ||
+        (session.pendingQuestions !== undefined && session.pendingQuestions.length > 0)
+      if (isBusy) {
+        throw new HostRuntimeError(
+          409,
+          'SESSION_BUSY',
+          '会话正在运行或等待交互，请先等待完成或停止后再执行 /compact',
+        )
+      }
+
+      if (signal?.aborted) {
+        return {
+          outcome: 'error',
+          commandName: 'compact',
+          message: '上下文压缩已取消，保留原会话未变更。',
+        }
+      }
+
+      const isFailureStopReason = (reason: string | undefined): boolean => {
+        const normalized = optStr(reason)?.toLowerCase()
+        return (
+          normalized === 'cancelled' ||
+          normalized === 'canceled' ||
+          normalized === 'error' ||
+          normalized === 'refusal' ||
+          normalized === 'aborted' ||
+          normalized === 'failed'
+        )
+      }
+
+      const beforeSeq =
+        typeof session.lastSeq === 'number' && Number.isFinite(session.lastSeq)
+          ? session.lastSeq
+          : 0
+      const focusNote = focusArgs.trim()
+      const compactionPrompt = [
+        'Please produce a concise, structured context handoff summary so work can continue seamlessly in a fresh session.',
+        'Include: (1) Core goals & requirements, (2) Key technical decisions, (3) Modified files & current state, (4) Remaining tasks & blockers, (5) Key facts, paths, and verification status.',
+        'Do NOT call any tools or edit any files; output only the structured handoff summary.',
+        ...(focusNote ? [`Focus especially on: ${focusNote}`] : []),
+      ].join('\n')
+
+      const onSummaryAbort = (): void => {
+        try {
+          void acpService.cancelSession?.(sessionId)
+        } catch {
+          // Best-effort cancellation.
+        }
+      }
+      signal?.addEventListener('abort', onSummaryAbort, { once: true })
+      let summaryTurnResult: { readonly turnId: string; readonly stopReason?: string } | undefined
+      try {
+        summaryTurnResult = await acpService.sendPrompt({
+          sessionId,
+          text: compactionPrompt,
+          ...(signal ? { signal } : {}),
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return {
+          outcome: 'error',
+          commandName: 'compact',
+          message: `上下文摘要生成失败，已取消交接并保留原会话：${msg}`,
+        }
+      } finally {
+        signal?.removeEventListener('abort', onSummaryAbort)
+      }
+
+      if (signal?.aborted || isFailureStopReason(summaryTurnResult?.stopReason)) {
+        const reasonLabel = signal?.aborted
+          ? 'cancelled'
+          : (summaryTurnResult?.stopReason ?? 'error')
+        return {
+          outcome: 'error',
+          commandName: 'compact',
+          message: `上下文摘要生成未完成（${reasonLabel}），已取消交接并保留原会话。`,
+        }
+      }
+
+      let summaryText = ''
+      if (typeof acpService.getSessionEvents === 'function') {
+        const eventsRes = acpService.getSessionEvents(sessionId, beforeSeq)
+        const chunks: string[] = []
+        for (const env of eventsRes.events) {
+          if (env.seq <= beforeSeq) continue
+          const ev = env.event
+          if (
+            isRecord(ev) &&
+            (ev.kind === 'message_chunk' || ev.kind === 'session_message') &&
+            ev.role === 'assistant' &&
+            typeof ev.text === 'string'
+          ) {
+            chunks.push(ev.text)
+          }
+        }
+        summaryText = chunks.join('').trim()
+      }
+      if (!summaryText) {
+        return {
+          outcome: 'error',
+          commandName: 'compact',
+          message: '上下文摘要生成为空，已取消交接并保留原会话。',
+        }
+      }
+      if (summaryText.length > 16_000) {
+        summaryText = `${summaryText.slice(0, 16_000)}…`
+      }
+
+      const handoffBlock = [
+        `# Compacted Context Handoff (from session ${sessionId})`,
+        '',
+        summaryText,
+      ].join('\n')
+
+      const nextTitle = session.title
+        ? session.title.includes('（压缩续接）')
+          ? session.title
+          : `${session.title}（压缩续接）`
+        : undefined
+      const effectiveOnAsk =
+        session.onAsk ?? options?.sessionPolicyRegistry?.getSessionBinding(sessionId)?.onAsk
+      const created = await acpService.createSession({
+        driverId: session.driverId,
+        cwd: session.cwd!,
+        ...(session.additionalDirectories && session.additionalDirectories.length > 0
+          ? { additionalDirectories: [...session.additionalDirectories] }
+          : {}),
+        ...(session.mcpServerNames && session.mcpServerNames.length > 0
+          ? { mcpServerNames: [...session.mcpServerNames] }
+          : {}),
+        ...(nextTitle ? { title: nextTitle } : {}),
+        ...(session.roleId ? { roleId: session.roleId } : {}),
+        ...(effectiveOnAsk ? { onAsk: effectiveOnAsk } : {}),
+        ...(session.driverId === 'agy' ? { systemPromptAppend: handoffBlock } : {}),
+        ...(typeof session.isWorktree === 'boolean' ? { isWorktree: session.isWorktree } : {}),
+        ...(session.mainRepoRoot ? { mainRepoRoot: session.mainRepoRoot } : {}),
+        ...(session.branch ? { branch: session.branch } : {}),
+      })
+
+      const rollbackReplacementSession = async (): Promise<void> => {
+        if (typeof acpService.deleteSession === 'function') {
+          await acpService.deleteSession(created.sessionId, { force: true }).catch(() => {})
+        } else if (typeof acpService.archiveSession === 'function') {
+          await acpService.archiveSession(created.sessionId, { force: true }).catch(() => {})
+        }
+      }
+
+      if (session.permissionMode && !session.roleId) {
+        await acpService.setPermissionMode(created.sessionId, session.permissionMode).catch(() => {})
+      }
+      if (session.model || session.thoughtLevel) {
+        await applyAcpConfig({
+          sessionId: created.sessionId,
+          ...(session.model ? { model: session.model } : {}),
+          ...(session.thoughtLevel ? { reasoningEffort: session.thoughtLevel } : {}),
+        }).catch(() => {})
+      }
+
+      if (session.driverId !== 'agy') {
+        const onSeedAbort = (): void => {
+          try {
+            void acpService.cancelSession?.(created.sessionId)
+          } catch {
+            // Best-effort cancellation.
+          }
+        }
+        signal?.addEventListener('abort', onSeedAbort, { once: true })
+        let seedFailureReason: string | undefined
+        try {
+          const seedResult = await acpService.sendPrompt({
+            sessionId: created.sessionId,
+            text: `以下是上一会话压缩交接的上下文摘要，请记住这些背景信息，仅简要确认已接收并等待后续指令：\n\n${handoffBlock}`,
+            ...(signal ? { signal } : {}),
+          })
+          if (signal?.aborted || isFailureStopReason(seedResult?.stopReason)) {
+            seedFailureReason = signal?.aborted
+              ? 'cancelled'
+              : (seedResult?.stopReason ?? 'error')
+          }
+        } catch (err) {
+          seedFailureReason = err instanceof Error ? err.message : String(err)
+        } finally {
+          signal?.removeEventListener('abort', onSeedAbort)
+        }
+        if (seedFailureReason) {
+          await rollbackReplacementSession()
+          return {
+            outcome: 'error',
+            commandName: 'compact',
+            message: `新会话上下文交接注入失败，已回滚新会话并保留原会话：${seedFailureReason}`,
+          }
+        }
+      } else if (signal?.aborted) {
+        await rollbackReplacementSession()
+        return {
+          outcome: 'error',
+          commandName: 'compact',
+          message: '上下文压缩已取消，已回滚新会话并保留原会话。',
+        }
+      }
+
+      acpService.recordCompactionSummary?.(sessionId, summaryText)
+      acpService.recordCompactionSummary?.(created.sessionId, summaryText)
+
+      if (typeof acpService.archiveSession === 'function') {
+        await acpService.archiveSession(sessionId, { force: true }).catch(() => {})
+      }
+
+      const latestNew = acpService.getSessionSummary(created.sessionId) ?? created
+      const statePatch: SlashCommandStatePatch = {
+        ...(latestNew.permissionMode ? { permissionMode: latestNew.permissionMode } : {}),
+        ...(latestNew.model ? { model: latestNew.model } : {}),
+        ...(latestNew.thoughtLevel ? { reasoningEffort: latestNew.thoughtLevel } : {}),
+      }
+
+      return {
+        outcome: 'dispatched',
+        commandName: 'compact',
+        message: '已通过 Metis 摘要交接完成上下文压缩，并切换到新会话。',
+        ...(Object.keys(statePatch).length > 0 ? { statePatch } : {}),
+        sessionId: created.sessionId,
+        previousSessionId: sessionId,
+        compactedSummary: summaryText,
+      }
+    },
   }
 }
 
@@ -5214,6 +5685,189 @@ export interface MetisHostRuntimeOptions {
   readonly coalesceMs?: number
   /** Optional host-local MCP catalog provider for sanitized catalog listing. */
   readonly mcpCatalogProvider?: HostMcpCatalogProvider
+  /** Optional Phase 2A role & permission baseline registry. */
+  readonly roleRegistry?: MetisRoleRegistry
+  /** Optional server-owned per-session policy & grants registry. */
+  readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
+}
+
+function mapRoleSandboxToDshPermissionMode(role: MetisRoleSpec): HostPermissionMode {
+  return deriveCompatPermissionModeFromRole(role)
+}
+
+function clampPermissionModeForRole(
+  requested: HostPermissionMode | undefined,
+  role: MetisRoleSpec | undefined,
+): HostPermissionMode | undefined {
+  if (!role) return requested
+  const sandbox = role.permissions.sandbox
+  if (sandbox === 'read-only') {
+    return 'plan'
+  }
+  if (sandbox === 'workspace-write') {
+    if (!requested || requested === 'full-access') {
+      return mapRoleSandboxToDshPermissionMode(role)
+    }
+    return requested
+  }
+  return requested ?? mapRoleSandboxToDshPermissionMode(role)
+}
+
+function resolveDshAgentTools(agent: DshAgentLike): DshAgentToolsLike | undefined {
+  if (agent.tools && typeof agent.tools === 'object') return agent.tools
+  if (agent.ctx?.tools && typeof agent.ctx.tools === 'object') return agent.ctx.tools
+  if (typeof agent.ctx?.get === 'function') {
+    try {
+      const fromCtx = agent.ctx.get('tools')
+      if (fromCtx && typeof fromCtx === 'object') return fromCtx as DshAgentToolsLike
+    } catch {
+      // Ignore lookup failures.
+    }
+  }
+  if (typeof agent.get === 'function') {
+    try {
+      const fromAgent = agent.get('tools')
+      if (fromAgent && typeof fromAgent === 'object') return fromAgent as DshAgentToolsLike
+    } catch {
+      // Ignore lookup failures.
+    }
+  }
+  return undefined
+}
+
+function collectDshToolNames(items: readonly unknown[]): Set<string> {
+  const names = new Set<string>()
+  for (const item of items) {
+    if (typeof item === 'string') {
+      const t = item.trim()
+      if (t) names.add(t)
+    } else if (isRecord(item)) {
+      const name = optStr(item.name)
+      if (name) names.add(name)
+    }
+  }
+  return names
+}
+
+function reconcileLiveDshAgentDeniedTools(
+  agent: DshAgentLike,
+  sessionId: string,
+  sessionPolicyRegistry: MetisSessionPolicyRegistry,
+): void {
+  const provider = sessionPolicyRegistry.asAgentBaseProvider()
+  const deniedRaw = provider.getDeniedToolNames(sessionId)
+  if (!deniedRaw || deniedRaw.length === 0) return
+
+  const agentTools = resolveDshAgentTools(agent)
+  if (typeof agentTools?.restrict !== 'function') return
+
+  const candidates: string[] = []
+  const seen = new Set<string>()
+  for (const raw of deniedRaw) {
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed === 'run_code' || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    candidates.push(trimmed)
+  }
+  if (candidates.length === 0) return
+
+  let restrictable: ReadonlySet<string> | undefined
+  if (typeof agentTools.view === 'function') {
+    try {
+      const view = agentTools.view(agent)
+      if (view?.restrictableNames !== undefined && typeof view.restrictableNames !== 'string') {
+        const set = new Set<string>()
+        for (const entry of view.restrictableNames) {
+          const t = typeof entry === 'string' ? entry.trim() : ''
+          if (t) set.add(t)
+        }
+        restrictable = set
+      } else if (view?.visible && typeof view.visible.keys === 'function') {
+        restrictable = collectDshToolNames([...view.visible.keys()])
+      }
+    } catch {
+      // Fall through to public inspection methods.
+    }
+  }
+  if (!restrictable && typeof agentTools.definitions === 'function') {
+    try {
+      let defs = agentTools.definitions()
+      if (Array.isArray(defs) && defs.length === 0 && agentTools.definitions.length > 0) {
+        const scoped = agentTools.definitions(agent)
+        if (Array.isArray(scoped) && scoped.length > 0) defs = scoped
+      }
+      if (Array.isArray(defs)) restrictable = collectDshToolNames(defs)
+    } catch {
+      // Ignore.
+    }
+  }
+  if (!restrictable && typeof agentTools.schemas === 'function') {
+    try {
+      const schemas = agentTools.schemas()
+      if (Array.isArray(schemas)) restrictable = collectDshToolNames(schemas)
+    } catch {
+      // Ignore.
+    }
+  }
+  if (!restrictable && typeof agentTools.list === 'function') {
+    try {
+      const listed = agentTools.list()
+      if (Array.isArray(listed)) restrictable = collectDshToolNames(listed)
+    } catch {
+      // Ignore.
+    }
+  }
+
+  const validDenied = restrictable
+    ? candidates.filter((name) => restrictable.has(name))
+    : typeof agentTools.get === 'function'
+      ? candidates.filter((name) => {
+          try {
+            return agentTools.get!(name) !== undefined
+          } catch {
+            return false
+          }
+        })
+      : candidates
+
+  if (validDenied.length === 0) return
+  try {
+    agentTools.restrict({ deny: validDenied })
+  } catch {
+    // Best-effort live reconciliation; dynamic runtime permission guard still enforces policy.
+  }
+}
+
+function overlaySessionPolicySummary(
+  summary: HostSessionSummary,
+  sessionPolicyRegistry?: MetisSessionPolicyRegistry,
+  roleRegistry?: MetisRoleRegistry,
+): HostSessionSummary {
+  if (!sessionPolicyRegistry) return summary
+  const binding = sessionPolicyRegistry.getSessionBinding(summary.sessionId)
+  const grants = sessionPolicyRegistry.listGrants(summary.sessionId)
+  const roleId = summary.roleId ?? binding?.roleId
+  const roleName =
+    summary.roleName ?? (roleId && roleRegistry ? roleRegistry.getRole(roleId)?.name : undefined)
+  const effectiveGrants =
+    summary.sessionGrants && summary.sessionGrants.length > 0
+      ? summary.sessionGrants
+      : grants.length > 0
+        ? grants
+        : undefined
+  if (
+    roleId === summary.roleId &&
+    roleName === summary.roleName &&
+    effectiveGrants === summary.sessionGrants
+  ) {
+    return summary
+  }
+  return {
+    ...summary,
+    ...(roleId ? { roleId } : {}),
+    ...(roleName ? { roleName } : {}),
+    ...(effectiveGrants ? { sessionGrants: effectiveGrants } : {}),
+  }
 }
 
 export class MetisHostRuntime {
@@ -5221,6 +5875,8 @@ export class MetisHostRuntime {
   private readonly explicitEventBus?: SessionEventBus
   private readonly coalesceMs: number
   private readonly mcpCatalogProvider?: HostMcpCatalogProvider
+  private readonly roleRegistry?: MetisRoleRegistry
+  private readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
 
   constructor(
     runtimes: readonly HostEngineRuntime[] = [],
@@ -5235,6 +5891,119 @@ export class MetisHostRuntime {
         ? Math.floor(options.coalesceMs)
         : DEFAULT_SESSION_EVENT_COALESCE_MS
     this.mcpCatalogProvider = options.mcpCatalogProvider
+    this.roleRegistry = options.roleRegistry
+    this.sessionPolicyRegistry = options.sessionPolicyRegistry
+  }
+
+  private requireRoleRegistry(): MetisRoleRegistry {
+    if (!this.roleRegistry) {
+      throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', '角色注册服务不可用')
+    }
+    return this.roleRegistry
+  }
+
+  private requireSessionPolicyRegistry(): MetisSessionPolicyRegistry {
+    if (!this.sessionPolicyRegistry) {
+      throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', '会话策略与授权服务不可用')
+    }
+    return this.sessionPolicyRegistry
+  }
+
+  listRoles(): { readonly roles: readonly MetisRoleSpec[] } {
+    return { roles: this.requireRoleRegistry().listRoles() }
+  }
+
+  getRole(id: string): { readonly role: MetisRoleSpec; readonly markdown: string } {
+    const registry = this.requireRoleRegistry()
+    if (!isValidRoleId(id)) {
+      throw new HostRuntimeError(400, 'BAD_REQUEST', `Invalid role id: ${id}`)
+    }
+    const found = registry.getRoleMarkdown(id)
+    if (!found) {
+      throw new HostRuntimeError(404, 'NOT_FOUND', `Unknown role: ${id}`)
+    }
+    return found
+  }
+
+  saveRole(input: {
+    readonly spec?: unknown
+    readonly markdown?: unknown
+  }): { readonly role: MetisRoleSpec; readonly markdown: string } {
+    return this.requireRoleRegistry().saveRole(input)
+  }
+
+  deleteRole(id: string): {
+    readonly deleted: true
+    readonly id: string
+    readonly revertedToBuiltin: boolean
+  } {
+    return this.requireRoleRegistry().deleteRole(id)
+  }
+
+  getPermissionsBaseline(): { readonly baseline: MetisGlobalPermissionBaseline } {
+    return { baseline: this.requireRoleRegistry().getGlobalBaseline() }
+  }
+
+  savePermissionsBaseline(baseline: unknown): {
+    readonly baseline: MetisGlobalPermissionBaseline
+  } {
+    return { baseline: this.requireRoleRegistry().saveGlobalBaseline(baseline) }
+  }
+
+  listSessionGrants(sessionId: string): {
+    readonly sessionId: string
+    readonly grants: readonly MetisSessionGrant[]
+  } {
+    return {
+      sessionId,
+      grants: this.requireSessionPolicyRegistry().listGrants(sessionId),
+    }
+  }
+
+  addSessionGrant(
+    sessionId: string,
+    grant: AddSessionGrantInput,
+  ): {
+    readonly sessionId: string
+    readonly grant: MetisSessionGrant
+    readonly grants: readonly MetisSessionGrant[]
+  } {
+    const registry = this.requireSessionPolicyRegistry()
+    try {
+      const result = registry.addGrant(sessionId, grant)
+      this.getEventBus()?.notify(sessionId)
+      return {
+        sessionId,
+        grant: result.grant,
+        grants: result.grants,
+      }
+    } catch (err) {
+      throw new HostRuntimeError(
+        400,
+        'BAD_REQUEST',
+        err instanceof Error ? err.message : String(err),
+      )
+    }
+  }
+
+  revokeSessionGrant(
+    sessionId: string,
+    grantId?: string,
+  ): {
+    readonly sessionId: string
+    readonly revoked: boolean
+    readonly grants: readonly MetisSessionGrant[]
+  } {
+    const registry = this.requireSessionPolicyRegistry()
+    const result = registry.revokeGrant(sessionId, grantId)
+    if (result.revoked) {
+      this.getEventBus()?.notify(sessionId)
+    }
+    return {
+      sessionId,
+      revoked: result.revoked,
+      grants: result.grants,
+    }
   }
 
   getEventBus(): SessionEventBus | undefined {
@@ -5504,15 +6273,54 @@ export class MetisHostRuntime {
     const chunks = await Promise.all(this.runtimes.map((runtime) => runtime.listSessions()))
     const sessions: HostSessionSummary[] = []
     for (const chunk of chunks) {
-      sessions.push(...chunk)
+      for (const summary of chunk) {
+        sessions.push(
+          overlaySessionPolicySummary(summary, this.sessionPolicyRegistry, this.roleRegistry),
+        )
+      }
     }
     sessions.sort((a, b) => (b.lastActivityMs ?? 0) - (a.lastActivityMs ?? 0))
     return { sessions }
   }
 
   async createSession(req: HostCreateSessionRequest = {}): Promise<HostCreateSessionResponse> {
+    const roleId = optStr(req.roleId)
+    if (roleId) {
+      if (!isValidRoleId(roleId)) {
+        throw new HostRuntimeError(400, 'BAD_REQUEST', `Invalid roleId: ${roleId}`)
+      }
+      if (this.roleRegistry && !this.roleRegistry.getRole(roleId)) {
+        throw new HostRuntimeError(400, 'BAD_REQUEST', `Unknown role: ${roleId}`)
+      }
+    }
     const runtime = this.resolveRuntimeForProvider(req.provider)
-    return runtime.createSession(req)
+    const created = await runtime.createSession(req)
+    const effectiveCwd = optStr(created.session?.cwd) ?? optStr(req.cwd)
+    if (roleId && this.sessionPolicyRegistry) {
+      const existingBinding = this.sessionPolicyRegistry.getSessionBinding(created.sessionId)
+      if (!existingBinding) {
+        this.sessionPolicyRegistry.bindSessionRole(created.sessionId, {
+          roleId,
+          ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+          ...(req.onAsk ? { onAsk: req.onAsk } : {}),
+        })
+      } else if (effectiveCwd && !existingBinding.cwd) {
+        this.sessionPolicyRegistry.bindSessionRole(created.sessionId, {
+          cwd: effectiveCwd,
+        })
+      }
+    }
+    if (created.session && this.sessionPolicyRegistry) {
+      return {
+        ...created,
+        session: overlaySessionPolicySummary(
+          created.session,
+          this.sessionPolicyRegistry,
+          this.roleRegistry,
+        ),
+      }
+    }
+    return created
   }
 
   async sendPrompt(
@@ -5535,7 +6343,14 @@ export class MetisHostRuntime {
 
   async archiveSession(req: HostSessionArchiveRequest): Promise<HostSessionMutationResponse> {
     const runtime = this.resolveRuntimeForSession(req.sessionId)
-    return runtime.archiveSession(req)
+    const res = await runtime.archiveSession(req)
+    if (this.sessionPolicyRegistry) {
+      this.sessionPolicyRegistry.clearGrants(req.sessionId)
+      for (const affectedId of res.affectedSessionIds ?? []) {
+        this.sessionPolicyRegistry.clearGrants(affectedId)
+      }
+    }
+    return res
   }
 
   async restoreSession(req: HostSessionRestoreRequest): Promise<HostSessionMutationResponse> {
@@ -5545,7 +6360,14 @@ export class MetisHostRuntime {
 
   async deleteSession(req: HostSessionDeleteRequest): Promise<HostSessionMutationResponse> {
     const runtime = this.resolveRuntimeForSession(req.sessionId)
-    return runtime.deleteSession(req)
+    const res = await runtime.deleteSession(req)
+    if (this.sessionPolicyRegistry) {
+      this.sessionPolicyRegistry.clearGrants(req.sessionId)
+      for (const affectedId of res.affectedSessionIds ?? []) {
+        this.sessionPolicyRegistry.clearGrants(affectedId)
+      }
+    }
+    return res
   }
 
   async forkSession(req: HostSessionForkRequest): Promise<HostSessionForkResponse> {
@@ -5729,7 +6551,7 @@ export class MetisHostRuntime {
   async executeCommand(
     req: SlashCommandExecuteRequest,
     signal?: AbortSignal,
-  ): Promise<SlashCommandExecuteResult> {
+  ): Promise<HostSlashCommandExecuteResult> {
     const parsed = parseSlashCommandLine(req.line)
     if (!parsed) {
       return {
@@ -5884,9 +6706,9 @@ export class MetisHostRuntime {
     sessionId: string,
     args: string,
     signal?: AbortSignal,
-  ): Promise<SlashCommandExecuteResult> {
+  ): Promise<HostSlashCommandExecuteResult> {
     const compactLine = args ? `/compact ${args}` : '/compact'
-    const unsupportedResult: SlashCommandExecuteResult = {
+    const unsupportedResult: HostSlashCommandExecuteResult = {
       outcome: 'error',
       commandName: 'compact',
       message: '当前引擎会话暂不支持 /compact 上下文压缩',
@@ -5906,7 +6728,13 @@ export class MetisHostRuntime {
 
     const nativeCommands = await runtime.listNativeCommands({ sessionId })
     const supportsCompact = nativeCommands.some((cmd) => cmd.name.toLowerCase() === 'compact')
-    if (!supportsCompact) return unsupportedResult
+    if (!supportsCompact) {
+      if (typeof runtime.compactSessionRollover === 'function') {
+        const rollover = await runtime.compactSessionRollover(sessionId, args, signal)
+        if (rollover) return rollover
+      }
+      return unsupportedResult
+    }
 
     const nativeResult = await runtime.executeNativeCommand(
       { sessionId, line: compactLine },
@@ -6578,6 +7406,108 @@ export function createHostRuntimeFetchHandler(
         return jsonResponse(result)
       }
 
+      if (pathname === METIS_RUNTIME_ROUTES.roles && method === 'GET') {
+        if (url.searchParams.has('id')) {
+          const rawId = url.searchParams.get('id') ?? ''
+          if (!isValidRoleId(rawId)) {
+            return jsonResponse(
+              {
+                ok: false,
+                code: 'BAD_REQUEST',
+                error: `Invalid role id: ${rawId}`,
+              },
+              400,
+            )
+          }
+          const result = hostRuntime.getRole(rawId)
+          return jsonResponse(result)
+        }
+        const result = hostRuntime.listRoles()
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.roles && method === 'PUT') {
+        const body = await readJsonObject(request)
+        const result = hostRuntime.saveRole({
+          ...(body.spec !== undefined ? { spec: body.spec } : {}),
+          ...(body.markdown !== undefined ? { markdown: body.markdown } : {}),
+        })
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.roles && method === 'DELETE') {
+        const id = optStr(url.searchParams.get('id'))
+        if (!id) {
+          return jsonResponse(
+            { ok: false, code: 'BAD_REQUEST', error: 'Missing required query param: id' },
+            400,
+          )
+        }
+        const result = hostRuntime.deleteRole(id)
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.permissionsBaseline && method === 'GET') {
+        const result = hostRuntime.getPermissionsBaseline()
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.permissionsBaseline && method === 'PUT') {
+        const body = await readJsonObject(request)
+        if (body.baseline === undefined) {
+          return jsonResponse(
+            { ok: false, code: 'BAD_REQUEST', error: 'Missing required field: baseline' },
+            400,
+          )
+        }
+        const result = hostRuntime.savePermissionsBaseline(body.baseline)
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.sessionGrants && method === 'GET') {
+        const sessionId = optStr(url.searchParams.get('sessionId'))
+        if (!sessionId) {
+          return jsonResponse(
+            { ok: false, code: 'BAD_REQUEST', error: 'Missing required query param: sessionId' },
+            400,
+          )
+        }
+        const result = hostRuntime.listSessionGrants(sessionId)
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.sessionGrants && method === 'POST') {
+        const body = await readJsonObject(request)
+        const sessionId = optStr(body.sessionId)
+        if (!sessionId || !isRecord(body.grant)) {
+          return jsonResponse(
+            { ok: false, code: 'BAD_REQUEST', error: 'Missing required fields: sessionId and grant' },
+            400,
+          )
+        }
+        const result = hostRuntime.addSessionGrant(
+          sessionId,
+          body.grant as unknown as AddSessionGrantInput,
+        )
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.sessionGrants && method === 'DELETE') {
+        const querySessionId = optStr(url.searchParams.get('sessionId'))
+        const queryGrantId = optStr(url.searchParams.get('grantId'))
+        const body = querySessionId ? {} : await readJsonObject(request, { allowEmpty: true })
+        const sessionId = querySessionId ?? optStr(body.sessionId)
+        const grantId = queryGrantId ?? optStr(body.grantId)
+        if (!sessionId) {
+          return jsonResponse(
+            { ok: false, code: 'BAD_REQUEST', error: 'Missing required sessionId' },
+            400,
+          )
+        }
+        const result = hostRuntime.revokeSessionGrant(sessionId, grantId)
+        return jsonResponse(result)
+      }
+
       if (pathname === METIS_RUNTIME_ROUTES.engineAuthStatus && method === 'GET') {
         const engineId = optStr(url.searchParams.get('engineId'))
         if (!engineId) {
@@ -6754,6 +7684,35 @@ export function createHostRuntimeFetchHandler(
           }
           permissionMode = parsedMode
         }
+        let onAsk: MetisOnAskPolicy | undefined
+        if (body.onAsk !== undefined) {
+          const parsedOnAsk = parseMetisOnAskPolicy(body.onAsk)
+          if (!parsedOnAsk) {
+            return jsonResponse(
+              {
+                ok: false,
+                code: 'BAD_REQUEST',
+                error: 'Invalid onAsk (prompt | deny)',
+              },
+              400,
+            )
+          }
+          onAsk = parsedOnAsk
+        }
+        let roleId: string | undefined
+        if ('roleId' in body && body.roleId !== undefined) {
+          if (typeof body.roleId !== 'string' || !isValidRoleId(body.roleId)) {
+            return jsonResponse(
+              {
+                ok: false,
+                code: 'BAD_REQUEST',
+                error: 'Invalid roleId',
+              },
+              400,
+            )
+          }
+          roleId = body.roleId
+        }
         const provider = optStr(body.provider)
         const cwd = optStr(body.cwd)
         const workspaceId = optStr(body.workspaceId)
@@ -6797,6 +7756,8 @@ export function createHostRuntimeFetchHandler(
           ...(agentPreset ? { agentPreset } : {}),
           ...(title ? { title } : {}),
           ...(permissionMode ? { permissionMode } : {}),
+          ...(roleId ? { roleId } : {}),
+          ...(onAsk ? { onAsk } : {}),
           ...(model ? { model } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(additionalDirectories && additionalDirectories.length > 0

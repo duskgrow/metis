@@ -1,4 +1,9 @@
 import { MCP_SYNTHETIC_INPUT_KEYS, type MetisMcpSemanticKind } from './tool-metadata.js'
+import type {
+  MetisCapabilityId,
+  MetisOnAskPolicy,
+  MetisSessionGrant,
+} from './roles.js'
 
 /** Canonical Metis host permission modes shared across Server, Desktop, TUI, and Mobile. */
 export const HOST_PERMISSION_MODES = ['plan', 'default', 'auto-edit', 'full-access'] as const
@@ -17,6 +22,8 @@ export const METIS_RUNTIME_ROUTES = {
   engines: '/api/metis/runtime/engines',
   quotas: '/api/metis/runtime/quotas',
   mcpCatalog: '/api/metis/runtime/mcp',
+  roles: '/api/metis/runtime/roles',
+  permissionsBaseline: '/api/metis/runtime/permissions',
   engineAuthStatus: '/api/metis/runtime/auth/status',
   engineAuthenticate: '/api/metis/runtime/auth/login',
   engineLogout: '/api/metis/runtime/auth/logout',
@@ -29,6 +36,7 @@ export const METIS_RUNTIME_ROUTES = {
   sessionConfig: '/api/metis/sessions/config',
   sessionPermissionMode: '/api/metis/sessions/permission-mode',
   sessionPermission: '/api/metis/sessions/permission',
+  sessionGrants: '/api/metis/sessions/grants',
   sessionQuestion: '/api/metis/sessions/question',
   sessionAttachment: '/api/metis/sessions/attachment',
   sessionArchive: '/api/metis/sessions/archive',
@@ -327,6 +335,8 @@ export interface HostPendingPermissionSummary {
   readonly rawInput?: unknown
   readonly options?: readonly MetisPermissionRequestOption[]
   readonly createdAtMs?: number
+  readonly strict?: boolean
+  readonly capability?: MetisCapabilityId
 }
 
 export interface HostSessionUsageSummary {
@@ -405,6 +415,9 @@ export interface HostSessionSummary {
   readonly model?: string
   readonly effort?: string
   readonly permissionMode?: HostPermissionMode
+  readonly roleId?: string
+  readonly roleName?: string
+  readonly sessionGrants?: readonly MetisSessionGrant[]
   readonly lastSeq?: number
   readonly asOfSeq?: number
   readonly queuedCount?: number
@@ -447,6 +460,8 @@ export interface HostCreateSessionRequest {
   readonly agentPreset?: string
   readonly title?: string
   readonly permissionMode?: HostPermissionMode
+  readonly roleId?: string
+  readonly onAsk?: MetisOnAskPolicy
   readonly model?: string
   readonly reasoningEffort?: string
   readonly additionalDirectories?: readonly string[]
@@ -1107,6 +1122,9 @@ export interface SlashCommandExecuteResult {
   readonly commandName?: string
   readonly message?: string
   readonly statePatch?: SlashCommandStatePatch
+  readonly sessionId?: string
+  readonly previousSessionId?: string
+  readonly compactedSummary?: string
 }
 
 export interface HostSetPermissionModeRequest {
@@ -2430,6 +2448,8 @@ export interface MetisPermissionRequestEvent extends MetisSessionEventBase {
   readonly title?: string
   readonly command?: string
   readonly risk?: 'low' | 'medium' | 'high'
+  readonly strict?: boolean
+  readonly capability?: MetisCapabilityId
   readonly options?: readonly MetisPermissionRequestOption[]
 }
 
@@ -2781,3 +2801,5 @@ export function parseSlashCommandLine(input: string): ParsedSlashCommand | undef
 
 export * from './transport-errors.js'
 export * from './tool-metadata.js'
+export * from './roles.js'
+export * from './permissions.js'

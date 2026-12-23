@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  DEFAULT_GLOBAL_PERMISSION_BASELINE,
   HOST_AUTH_TERMINAL_STATES,
   HOST_ENGINE_AUTH_STATES,
   HOST_ENGINE_PROTOCOLS,
@@ -8,16 +9,23 @@ import {
   HOST_PERMISSION_MODES,
   METIS_ARTIFACT_KINDS,
   METIS_ARTIFACT_SOURCES,
+  METIS_ON_ASK_POLICIES,
+  METIS_PERMISSION_EFFECTS,
   METIS_RUNTIME_ROUTES,
+  METIS_SANDBOX_LEVELS,
   buildAuthTerminalCancelPath,
   buildAuthTerminalPollPath,
   buildEngineAuthStatusPath,
+  buildRolePath,
   buildSessionArtifactsPath,
   buildSessionAttachmentPath,
   buildSessionEventsPath,
+  buildSessionGrantsPath,
   buildSlashCommandsListPath,
   createMetisRuntimeClient,
+  deriveCompatPermissionModeFromRole,
   formatMetisInlineContextPart,
+  isValidRoleId,
   parseHostAuthTerminalState,
   parseHostEngineAuthState,
   parseHostEngineProtocol,
@@ -29,7 +37,10 @@ import {
   parseMetisSessionArtifactSource,
   parseMetisToolViewPayload,
   parseSlashCommandLine,
+  type MetisGlobalPermissionBaseline,
   type MetisPromptContentPart,
+  type MetisRoleSpec,
+  type MetisSessionGrant,
   type MetisToolViewPayload,
   type RuntimeJsonTransport,
 } from '../dist/index.js'
@@ -65,6 +76,15 @@ describe('client-core runtime re-exports', () => {
     assert.deepEqual(HOST_AUTH_TERMINAL_STATES, ['running', 'exited', 'cancelled', 'failed'])
     assert.equal(METIS_RUNTIME_ROUTES.commands, '/api/metis/commands')
     assert.equal(METIS_RUNTIME_ROUTES.mcpCatalog, '/api/metis/runtime/mcp')
+    assert.equal(METIS_RUNTIME_ROUTES.roles, '/api/metis/runtime/roles')
+    assert.equal(METIS_RUNTIME_ROUTES.permissionsBaseline, '/api/metis/runtime/permissions')
+    assert.equal(METIS_RUNTIME_ROUTES.sessionGrants, '/api/metis/sessions/grants')
+    assert.deepEqual(METIS_ON_ASK_POLICIES, ['prompt', 'deny'])
+    assert.deepEqual(METIS_PERMISSION_EFFECTS, ['allow', 'ask', 'ask_strict', 'deny'])
+    assert.deepEqual(METIS_SANDBOX_LEVELS, ['read-only', 'workspace-write', 'unrestricted'])
+    assert.equal(isValidRoleId('coder_1-a'), true)
+    assert.equal(isValidRoleId('../bad'), false)
+    assert.equal(DEFAULT_GLOBAL_PERMISSION_BASELINE.schemaVersion, 1)
     assert.equal(METIS_RUNTIME_ROUTES.sessionArtifacts, '/api/metis/sessions/artifacts')
     assert.deepEqual(METIS_ARTIFACT_KINDS, ['markdown', 'image', 'text'])
     assert.deepEqual(METIS_ARTIFACT_SOURCES, ['agy-brain', 'acp-resource', 'metis-file'])
@@ -272,6 +292,43 @@ describe('createMetisRuntimeClient', () => {
         model: 'claude-opus-4',
         reasoningEffort: 'high',
       },
+    })
+  })
+
+  it('preserves /compact rollover sessionId, previousSessionId, and compactedSummary on executeCommand', async () => {
+    const { transport } = makeMockTransport(() => ({
+      outcome: 'executed',
+      commandName: '/compact',
+      message: 'Compacted context into new session',
+      sessionId: '  s-rolled-2  ',
+      previousSessionId: ' s-prev-1 ',
+      compactedSummary: '## Summary\n- Kept protocol invariants\n- Ready for Phase 2B',
+    }))
+    const client = createMetisRuntimeClient(transport)
+    const result = await client.executeCommand({ sessionId: 's-prev-1', line: '/compact' })
+    assert.deepEqual(result, {
+      outcome: 'executed',
+      commandName: 'compact',
+      message: 'Compacted context into new session',
+      sessionId: 's-rolled-2',
+      previousSessionId: 's-prev-1',
+      compactedSummary: '## Summary\n- Kept protocol invariants\n- Ready for Phase 2B',
+    })
+
+    const { transport: emptyFieldsTransport } = makeMockTransport(() => ({
+      outcome: 'executed',
+      commandName: 'compact',
+      sessionId: '   ',
+      previousSessionId: 123,
+      compactedSummary: '  \n\t  ',
+    }))
+    const emptyRes = await createMetisRuntimeClient(emptyFieldsTransport).executeCommand({
+      sessionId: 's-prev-1',
+      line: '/compact',
+    })
+    assert.deepEqual(emptyRes, {
+      outcome: 'executed',
+      commandName: 'compact',
     })
   })
 
@@ -3030,5 +3087,555 @@ describe('M4 unified engine auth, controlled auth terminal, and capabilities nor
     assert.equal(ev3.viewPayload, undefined)
     assert.equal(ev3.outputTail, undefined)
     assert.equal(ev3.streaming, undefined)
+  })
+})
+
+describe('Roles, Permissions Baseline, Session Grants, and createSession roleId/onAsk', () => {
+  const sampleRole: MetisRoleSpec = {
+    schemaVersion: 1,
+    id: 'code-reviewer',
+    name: 'Code Reviewer',
+    description: 'Read-only code review role',
+    source: 'user',
+    capabilities: ['fs.read', 'search.code', 'work.read'],
+    permissions: {
+      sandbox: 'read-only',
+      onAsk: 'prompt',
+      defaults: {
+        'fs.read': 'allow',
+        'search.code': 'allow',
+      },
+      rules: [
+        {
+          capability: 'fs.read',
+          effect: 'deny',
+          match: { paths: ['**/.env'] },
+          reason: 'Do not read secrets',
+        },
+      ],
+    },
+    prompt: 'Review diffs carefully without editing files.',
+  }
+
+  const sampleRoleMarkdown = `---
+schemaVersion: 1
+id: code-reviewer
+name: Code Reviewer
+description: Read-only code review role
+capabilities:
+  - fs.read
+  - search.code
+  - work.read
+permissions:
+  sandbox: read-only
+  onAsk: prompt
+---
+
+Review diffs carefully without editing files.
+`
+
+  const sampleBaseline: MetisGlobalPermissionBaseline = {
+    schemaVersion: 1,
+    rules: [
+      {
+        capability: 'terminal.exec',
+        effect: 'ask_strict',
+        match: { commands: ['git push --force*'] },
+        reason: 'Require strict confirmation for force push',
+      },
+    ],
+  }
+
+  const sampleGrant: MetisSessionGrant = {
+    id: 'grant-1',
+    capability: 'terminal.exec',
+    scopeKey: 'cmd:pnpm test',
+    label: 'Allow running pnpm test',
+    match: { commands: ['pnpm test'] },
+    createdAt: '2026-12-23T10:00:00.000Z',
+  }
+
+  it('encodes query parameters for buildRolePath and buildSessionGrantsPath and validates inputs', () => {
+    assert.equal(buildRolePath('code-reviewer'), '/api/metis/runtime/roles?id=code-reviewer')
+    assert.equal(buildRolePath('role_01'), '/api/metis/runtime/roles?id=role_01')
+    assert.throws(() => buildRolePath(''), /valid role id/u)
+    assert.throws(() => buildRolePath('../secret'), /valid role id/u)
+    assert.throws(() => buildRolePath('Bad Role'), /valid role id/u)
+    assert.throws(() => buildRolePath(' coder '), /valid role id/u)
+
+    const grantsListPath = buildSessionGrantsPath('sess 1/a&b=2')
+    const listUrl = new URL(`http://metis.local${grantsListPath}`)
+    assert.equal(listUrl.pathname, METIS_RUNTIME_ROUTES.sessionGrants)
+    assert.equal(listUrl.searchParams.get('sessionId'), 'sess 1/a&b=2')
+    assert.equal(listUrl.searchParams.has('grantId'), false)
+
+    const grantDeletePath = buildSessionGrantsPath('sess 1/a', 'grant #2/foo&bar')
+    const deleteUrl = new URL(`http://metis.local${grantDeletePath}`)
+    assert.equal(deleteUrl.pathname, METIS_RUNTIME_ROUTES.sessionGrants)
+    assert.equal(deleteUrl.searchParams.get('sessionId'), 'sess 1/a')
+    assert.equal(deleteUrl.searchParams.get('grantId'), 'grant #2/foo&bar')
+
+    assert.throws(() => buildSessionGrantsPath('   '), /sessionId/u)
+    assert.throws(() => buildSessionGrantsPath('sess-1', ''), /grantId/u)
+    assert.throws(() => buildSessionGrantsPath('sess-1', '   '), /grantId/u)
+  })
+
+  it('forwards validated roleId and onAsk in createSession and normalizes role/grant/strict metadata', async () => {
+    assert.equal(deriveCompatPermissionModeFromRole(sampleRole), 'plan')
+
+    const { transport, calls } = makeMockTransport((path, init) => {
+      if (path === METIS_RUNTIME_ROUTES.sessions && init?.method === 'POST') {
+        return {
+          ok: true,
+          sessionId: 'sess-role-1',
+          session: {
+            sessionId: 'sess-role-1',
+            engineId: 'dsh',
+            protocol: 'dsh',
+            cwd: '/repo/metis',
+            state: 'approval',
+            archived: false,
+            roleId: 'code-reviewer',
+            roleName: 'Code Reviewer',
+            sessionGrants: [sampleGrant, { id: '', capability: 'invalid' }],
+            pendingPermissions: [
+              {
+                requestId: 'perm-1',
+                toolName: 'bash',
+                command: 'git push --force',
+                strict: true,
+                capability: 'terminal.exec',
+              },
+            ],
+            capabilities: {},
+          },
+        }
+      }
+      if (path.startsWith(METIS_RUNTIME_ROUTES.sessionEvents)) {
+        return {
+          sessionId: 'sess-role-1',
+          protocol: 'dsh',
+          lastSeq: 1,
+          hasMore: false,
+          events: [
+            {
+              seq: 1,
+              kind: 'permission_request',
+              requestId: 'perm-1',
+              toolName: 'bash',
+              command: 'git push --force',
+              risk: 'high',
+              strict: true,
+              capability: 'terminal.exec',
+              timestampMs: 1000,
+            },
+          ],
+        }
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+
+    const client = createMetisRuntimeClient(transport)
+    const created = await client.createSession({
+      provider: 'dsh',
+      cwd: '/repo/metis',
+      roleId: 'code-reviewer',
+      onAsk: 'deny',
+    })
+
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0]?.path, METIS_RUNTIME_ROUTES.sessions)
+    assert.equal(calls[0]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[0]?.init?.body)), {
+      provider: 'dsh',
+      cwd: '/repo/metis',
+      roleId: 'code-reviewer',
+      onAsk: 'deny',
+    })
+    assert.equal(created.sessionId, 'sess-role-1')
+    assert.equal(created.session?.roleId, 'code-reviewer')
+    assert.equal(created.session?.roleName, 'Code Reviewer')
+    assert.deepEqual(created.session?.sessionGrants, [sampleGrant])
+    assert.equal(created.session?.pendingPermissions?.[0]?.strict, true)
+    assert.equal(created.session?.pendingPermissions?.[0]?.capability, 'terminal.exec')
+
+    const evRes = await client.getSessionEvents({ sessionId: 'sess-role-1', sinceSeq: 0 })
+    assert.equal(evRes.events.length, 1)
+    const permEv = evRes.events[0]
+    assert.ok(permEv && permEv.kind === 'permission_request')
+    assert.equal(permEv.strict, true)
+    assert.equal(permEv.capability, 'terminal.exec')
+
+    // Validation rejects bad roleId / onAsk without calling transport
+    const callsBeforeValidation = calls.length
+    await assert.rejects(() => client.createSession({ roleId: 'INVALID_ROLE' }), /invalid roleId/u)
+    await assert.rejects(() => client.createSession({ roleId: '../escape' }), /invalid roleId/u)
+    await assert.rejects(
+      () => client.createSession({ onAsk: 'allow' as 'prompt' }),
+      /invalid onAsk policy/u,
+    )
+    assert.equal(calls.length, callsBeforeValidation)
+  })
+
+  it('supports listRoles, getRole, saveRole, and deleteRole with strict request and response validation', async () => {
+    const { transport, calls } = makeMockTransport((path, init) => {
+      if (path === METIS_RUNTIME_ROUTES.roles && !init) {
+        return { roles: [sampleRole] }
+      }
+      if (path === '/api/metis/runtime/roles?id=code-reviewer' && !init) {
+        return { role: sampleRole, markdown: sampleRoleMarkdown }
+      }
+      if (path === METIS_RUNTIME_ROUTES.roles && init?.method === 'PUT') {
+        return { role: sampleRole, markdown: sampleRoleMarkdown }
+      }
+      if (path === '/api/metis/runtime/roles?id=code-reviewer' && init?.method === 'DELETE') {
+        return { deleted: true, id: 'code-reviewer', revertedToBuiltin: true }
+      }
+      if (path === '/api/metis/runtime/roles?id=custom-role' && init?.method === 'DELETE') {
+        return { deleted: true, id: 'custom-role', revertedToBuiltin: false }
+      }
+      throw new Error(`Unexpected call: ${init?.method ?? 'GET'} ${path}`)
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    const listed = await client.listRoles()
+    assert.deepEqual(listed, { roles: [sampleRole] })
+    assert.equal(calls[0]?.path, '/api/metis/runtime/roles')
+    assert.equal(calls[0]?.init, undefined)
+
+    const fetched = await client.getRole('code-reviewer')
+    assert.deepEqual(fetched, { role: sampleRole, markdown: sampleRoleMarkdown })
+    assert.equal(calls[1]?.path, '/api/metis/runtime/roles?id=code-reviewer')
+    assert.equal(calls[1]?.init, undefined)
+
+    const savedBySpec = await client.saveRole({ spec: sampleRole })
+    assert.deepEqual(savedBySpec, { role: sampleRole, markdown: sampleRoleMarkdown })
+    assert.equal(calls[2]?.path, '/api/metis/runtime/roles')
+    assert.equal(calls[2]?.init?.method, 'PUT')
+    assert.deepEqual(calls[2]?.init?.headers, { 'content-type': 'application/json' })
+    assert.deepEqual(JSON.parse(String(calls[2]?.init?.body)), { spec: sampleRole })
+
+    const savedByMarkdown = await client.saveRole({ markdown: sampleRoleMarkdown })
+    assert.deepEqual(savedByMarkdown, { role: sampleRole, markdown: sampleRoleMarkdown })
+    assert.equal(calls[3]?.init?.method, 'PUT')
+    assert.deepEqual(JSON.parse(String(calls[3]?.init?.body)), { markdown: sampleRoleMarkdown })
+
+    const deletedBuiltinOverride = await client.deleteRole('code-reviewer')
+    assert.deepEqual(deletedBuiltinOverride, {
+      deleted: true,
+      id: 'code-reviewer',
+      revertedToBuiltin: true,
+    })
+    assert.equal(calls[4]?.path, '/api/metis/runtime/roles?id=code-reviewer')
+    assert.equal(calls[4]?.init?.method, 'DELETE')
+
+    const deletedCustom = await client.deleteRole('custom-role')
+    assert.deepEqual(deletedCustom, {
+      deleted: true,
+      id: 'custom-role',
+      revertedToBuiltin: false,
+    })
+
+    // Input validation failures do not hit transport
+    const callCount = calls.length
+    await assert.rejects(() => client.getRole('Bad Id!'), /valid role id/u)
+    await assert.rejects(() => client.deleteRole('../bad'), /valid role id/u)
+    await assert.rejects(() => client.saveRole({}), /spec or markdown/u)
+    await assert.rejects(() => client.saveRole({ markdown: '   ' }), /non-empty string/u)
+    await assert.rejects(
+      () => client.saveRole({ spec: { ...sampleRole, id: 'INVALID!' } }),
+      /invalid role spec/u,
+    )
+    assert.equal(calls.length, callCount)
+
+    // Response validation failures
+    await assert.rejects(
+      () => createMetisRuntimeClient(makeMockTransport(() => ({ roles: 'not-array' })).transport).listRoles(),
+      /missing roles array/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({ roles: [{ ...sampleRole, schemaVersion: 99 }] })).transport,
+        ).listRoles(),
+      /invalid role spec/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(makeMockTransport(() => ({ role: sampleRole })).transport).getRole(
+          'code-reviewer',
+        ),
+      /missing markdown string/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({ ok: false, error: 'Role not found' })).transport,
+        ).getRole('code-reviewer'),
+      /Role not found/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({ deleted: false, id: 'code-reviewer', revertedToBuiltin: false }))
+            .transport,
+        ).deleteRole('code-reviewer'),
+      /missing deleted: true/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({ deleted: true, id: 'code-reviewer' })).transport,
+        ).deleteRole('code-reviewer'),
+      /missing revertedToBuiltin boolean/u,
+    )
+  })
+
+  it('supports getPermissionsBaseline and savePermissionsBaseline with strict validation', async () => {
+    const { transport, calls } = makeMockTransport((path, init) => {
+      if (path === METIS_RUNTIME_ROUTES.permissionsBaseline && !init) {
+        return { baseline: sampleBaseline }
+      }
+      if (path === METIS_RUNTIME_ROUTES.permissionsBaseline && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as { baseline: MetisGlobalPermissionBaseline }
+        return { baseline: body.baseline }
+      }
+      throw new Error(`Unexpected call: ${init?.method ?? 'GET'} ${path}`)
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    const fetched = await client.getPermissionsBaseline()
+    assert.deepEqual(fetched, { baseline: sampleBaseline })
+    assert.equal(calls[0]?.path, '/api/metis/runtime/permissions')
+    assert.equal(calls[0]?.init, undefined)
+
+    const updated = await client.savePermissionsBaseline(DEFAULT_GLOBAL_PERMISSION_BASELINE)
+    assert.deepEqual(updated, { baseline: DEFAULT_GLOBAL_PERMISSION_BASELINE })
+    assert.equal(calls[1]?.path, '/api/metis/runtime/permissions')
+    assert.equal(calls[1]?.init?.method, 'PUT')
+    assert.deepEqual(calls[1]?.init?.headers, { 'content-type': 'application/json' })
+    assert.deepEqual(JSON.parse(String(calls[1]?.init?.body)), {
+      baseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    })
+
+    // Invalid input rejected before transport
+    const callCount = calls.length
+    await assert.rejects(
+      () =>
+        client.savePermissionsBaseline({
+          schemaVersion: 2 as 1,
+          rules: [],
+        }),
+      /invalid permissions baseline/u,
+    )
+    await assert.rejects(
+      () =>
+        client.savePermissionsBaseline({
+          schemaVersion: 1,
+          rules: [{ capability: 'terminal.exec', effect: 'bogus' as 'deny' }],
+        }),
+      /invalid permissions baseline/u,
+    )
+    assert.equal(calls.length, callCount)
+
+    // Invalid responses rejected
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(makeMockTransport(() => ({})).transport).getPermissionsBaseline(),
+      /missing baseline/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({
+            baseline: {
+              schemaVersion: 1,
+              rules: [{ capability: 'bad.cap', effect: 'deny' }],
+            },
+          })).transport,
+        ).getPermissionsBaseline(),
+      /invalid permissions baseline/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({ ok: false, error: 'Write denied' })).transport,
+        ).savePermissionsBaseline(sampleBaseline),
+      /Write denied/u,
+    )
+  })
+
+  it('supports listSessionGrants, addSessionGrant, and revokeSessionGrant with query encoding and strict validation', async () => {
+    const secondGrant: MetisSessionGrant = {
+      id: 'grant-2',
+      capability: 'mcp:github/list_issues',
+      scopeKey: 'mcp:github/list_issues',
+      label: 'Allow GitHub issue listing',
+      createdAt: '2026-12-23T10:05:00.000Z',
+    }
+
+    const { transport, calls } = makeMockTransport((path, init) => {
+      if (path.startsWith(`${METIS_RUNTIME_ROUTES.sessionGrants}?`) && !init) {
+        return { sessionId: 'sess/1 a', grants: [sampleGrant] }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessionGrants && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as {
+          sessionId: string
+          grant: Omit<MetisSessionGrant, 'id' | 'createdAt'> & { id?: string; createdAt?: string }
+        }
+        const created: MetisSessionGrant = {
+          id: body.grant.id ?? secondGrant.id,
+          capability: body.grant.capability,
+          scopeKey: body.grant.scopeKey,
+          label: body.grant.label,
+          ...(body.grant.match !== undefined ? { match: body.grant.match } : {}),
+          createdAt: body.grant.createdAt ?? secondGrant.createdAt,
+        }
+        return { sessionId: body.sessionId, grant: created, grants: [sampleGrant, created] }
+      }
+      if (path.startsWith(`${METIS_RUNTIME_ROUTES.sessionGrants}?`) && init?.method === 'DELETE') {
+        const url = new URL(`http://metis.local${path}`)
+        const gid = url.searchParams.get('grantId')
+        if (gid) {
+          return { sessionId: 'sess/1 a', revoked: true, grants: [sampleGrant] }
+        }
+        return { sessionId: 'sess/1 a', revoked: true, grants: [] }
+      }
+      throw new Error(`Unexpected call: ${init?.method ?? 'GET'} ${path}`)
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    const listed = await client.listSessionGrants('sess/1 a')
+    assert.deepEqual(listed, { sessionId: 'sess/1 a', grants: [sampleGrant] })
+    const listUrl = new URL(`http://metis.local${calls[0]?.path ?? ''}`)
+    assert.equal(listUrl.pathname, '/api/metis/sessions/grants')
+    assert.equal(listUrl.searchParams.get('sessionId'), 'sess/1 a')
+
+    // addSessionGrant without id/createdAt
+    const addedAuto = await client.addSessionGrant('sess/1 a', {
+      capability: 'mcp:github/list_issues',
+      scopeKey: 'mcp:github/list_issues',
+      label: 'Allow GitHub issue listing',
+    })
+    assert.deepEqual(addedAuto, {
+      sessionId: 'sess/1 a',
+      grant: secondGrant,
+      grants: [sampleGrant, secondGrant],
+    })
+    assert.equal(calls[1]?.path, '/api/metis/sessions/grants')
+    assert.equal(calls[1]?.init?.method, 'POST')
+    assert.deepEqual(JSON.parse(String(calls[1]?.init?.body)), {
+      sessionId: 'sess/1 a',
+      grant: {
+        capability: 'mcp:github/list_issues',
+        scopeKey: 'mcp:github/list_issues',
+        label: 'Allow GitHub issue listing',
+      },
+    })
+
+    // addSessionGrant with explicit id, createdAt, and match
+    const addedExplicit = await client.addSessionGrant('sess/1 a', sampleGrant)
+    assert.deepEqual(addedExplicit.grant, sampleGrant)
+    assert.deepEqual(JSON.parse(String(calls[2]?.init?.body)), {
+      sessionId: 'sess/1 a',
+      grant: sampleGrant,
+    })
+
+    // revokeSessionGrant for one grantId (with special chars)
+    const revokedOne = await client.revokeSessionGrant('sess/1 a', 'grant/2 & test')
+    assert.deepEqual(revokedOne, {
+      sessionId: 'sess/1 a',
+      revoked: true,
+      grants: [sampleGrant],
+    })
+    assert.equal(calls[3]?.init?.method, 'DELETE')
+    const revokeOneUrl = new URL(`http://metis.local${calls[3]?.path ?? ''}`)
+    assert.equal(revokeOneUrl.pathname, '/api/metis/sessions/grants')
+    assert.equal(revokeOneUrl.searchParams.get('sessionId'), 'sess/1 a')
+    assert.equal(revokeOneUrl.searchParams.get('grantId'), 'grant/2 & test')
+
+    // revokeSessionGrant without grantId clears all grants
+    const revokedAll = await client.revokeSessionGrant('sess/1 a')
+    assert.deepEqual(revokedAll, {
+      sessionId: 'sess/1 a',
+      revoked: true,
+      grants: [],
+    })
+    assert.equal(calls[4]?.init?.method, 'DELETE')
+    const revokeAllUrl = new URL(`http://metis.local${calls[4]?.path ?? ''}`)
+    assert.equal(revokeAllUrl.searchParams.get('sessionId'), 'sess/1 a')
+    assert.equal(revokeAllUrl.searchParams.has('grantId'), false)
+
+    // Input validation fails before transport
+    const callCount = calls.length
+    await assert.rejects(() => client.listSessionGrants('  '), /sessionId/u)
+    await assert.rejects(
+      () =>
+        client.addSessionGrant('sess-1', {
+          capability: 'not.a.capability' as 'fs.read',
+          scopeKey: 'k',
+          label: 'l',
+        }),
+      /invalid session grant/u,
+    )
+    await assert.rejects(
+      () =>
+        client.addSessionGrant('sess-1', {
+          capability: 'fs.read',
+          scopeKey: 'k',
+          label: 'l',
+          id: '   ',
+        }),
+      /invalid session grant/u,
+    )
+    await assert.rejects(() => client.revokeSessionGrant('sess-1', '   '), /grantId/u)
+    assert.equal(calls.length, callCount)
+
+    // Response validation fails on malformed payloads
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({ sessionId: 'sess-1', grants: 'bad' })).transport,
+        ).listSessionGrants('sess-1'),
+      /missing grants array/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({
+            sessionId: 'sess-1',
+            grants: [{ ...sampleGrant, capability: 'bogus' }],
+          })).transport,
+        ).listSessionGrants('sess-1'),
+      /invalid session grant/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({ sessionId: 'sess-1', grants: [] })).transport,
+        ).addSessionGrant('sess-1', {
+          capability: 'fs.read',
+          scopeKey: 'k',
+          label: 'l',
+        }),
+      /missing grant/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({ sessionId: 'sess-1', grants: [] })).transport,
+        ).revokeSessionGrant('sess-1', 'grant-1'),
+      /missing revoked boolean/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({ ok: false, error: 'Session archived' })).transport,
+        ).revokeSessionGrant('sess-1'),
+      /Session archived/u,
+    )
   })
 })

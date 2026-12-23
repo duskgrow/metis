@@ -150,6 +150,7 @@ export interface AcpForkSessionParams {
   readonly cwd?: string
   readonly additionalDirectories?: readonly string[]
   readonly mcpServers?: readonly AcpMcpServerSpec[]
+  readonly meta?: Readonly<Record<string, unknown>>
 }
 
 export interface AcpForkSessionResult {

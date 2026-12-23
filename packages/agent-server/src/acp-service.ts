@@ -13,12 +13,17 @@ import { readFile, readdir, rmdir, stat, unlink } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
+  deriveCompatPermissionModeFromRole,
+  escapeCommandPatternLiteral,
+  escapeGlobLiteral,
   isLazyMcpToolName,
   isMcpPrefixedToolName,
   isSubagentToolName,
+  isValidRoleId,
   parseMetisCompactionStatus,
   parseMetisElicitationAction,
   parseMetisNoticeSeverity,
+  parseMetisOnAskPolicy,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
   parseMetisPromptContentParts,
@@ -39,13 +44,18 @@ import {
   type HostQuotasResponse,
   type HostSessionForkResponse,
   type HostSessionRewindResponse,
+  type MetisCapabilityId,
   type MetisElicitationAction,
   type MetisNoticeSeverity,
+  type MetisOnAskPolicy,
+  type MetisPermissionRuleMatch,
   type MetisPlanEntry,
   type MetisPlanSnapshot,
   type MetisPromptContentPart,
+  type MetisRoleSpec,
   type MetisSessionArtifact,
   type MetisSessionArtifactContent,
+  type MetisSessionGrant,
   type ProviderQuotaSnapshot,
   type QuotaErrorCode,
   type QuotaSnapshotStatus,
@@ -75,13 +85,18 @@ import {
   type HostExternalEngineRuntime,
 } from './engine-contract.ts'
 import {
+  buildPermissionEvalRequestFromAcp,
   classifyAcpPermissionRequest,
   decideAcpPermission,
+  evaluateAcpRolePermission,
   legacyHostPermissionModeFromAcpMode,
   parseAcpPermissionMcpCall,
   parseHostPermissionMode,
   type HostPermissionMode,
 } from './permission-policy.ts'
+import type { AgyRoleCompiler, CompiledAgyRole } from './agy-role-compiler.ts'
+import type { MetisRoleRegistry } from './roles.ts'
+import type { MetisSessionPolicyRegistry } from './session-policy-registry.ts'
 import {
   SessionEventBus,
   clampSessionEventsWaitMs,
@@ -313,6 +328,9 @@ export interface AcpPendingPermissionView {
   readonly sessionId: string
   readonly toolCallId?: string
   readonly title?: string
+  readonly reason?: string
+  readonly strict?: boolean
+  readonly capability?: MetisCapabilityId
   readonly options: readonly { readonly optionId: string; readonly name: string; readonly kind?: string }[]
   readonly createdAtMs: number
 }
@@ -439,6 +457,10 @@ export interface AcpSessionSummary {
   readonly model?: string
   readonly mode?: string
   readonly permissionMode: HostPermissionMode
+  readonly roleId?: string
+  readonly roleName?: string
+  readonly onAsk?: MetisOnAskPolicy
+  readonly sessionGrants?: readonly MetisSessionGrant[]
   readonly thoughtLevel?: string
   readonly isWorktree?: boolean
   readonly mainRepoRoot?: string
@@ -488,6 +510,8 @@ export interface PersistedAcpSessionFile {
   readonly mode?: string
   readonly permissionMode?: HostPermissionMode
   readonly permissionGrants?: readonly string[]
+  readonly roleId?: string
+  readonly onAsk?: MetisOnAskPolicy
   readonly thoughtLevel?: string
   readonly protocolVersion?: AcpProtocolVersion
   readonly capabilities?: AcpAgentCapabilities
@@ -559,6 +583,12 @@ export interface MetisAcpServiceOptions {
   readonly eventBus?: SessionEventBus
   /** Optional host-local MCP catalog & secret resolver (defaults to empty provider). */
   readonly mcpCatalogProvider?: HostMcpCatalogProvider
+  /** Optional Phase 2A role & baseline registry. */
+  readonly roleRegistry?: MetisRoleRegistry
+  /** Optional server-owned per-session policy & grants registry. */
+  readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
+  /** Optional uniform AGY role compiler for `--agent` + PreToolUse hook policy generation. */
+  readonly agyRoleCompiler?: AgyRoleCompiler
   readonly probeClient?: (
     driver: AcpEngineDriver,
     commandOverride?: string,
@@ -594,6 +624,12 @@ interface EngineRuntimeCache {
 interface PendingPermissionEntry {
   readonly view: AcpPendingPermissionView
   readonly grantKey?: string
+  readonly strict?: boolean
+  readonly capability?: MetisCapabilityId
+  readonly scopeKey?: string
+  readonly grantLabel?: string
+  readonly grantMatch?: MetisPermissionRuleMatch
+  readonly roleManaged?: boolean
   readonly resolve: (response: AcpPermissionResponse) => void
 }
 
@@ -626,6 +662,11 @@ interface TrackedSession {
   mode?: string
   permissionMode?: HostPermissionMode
   permissionGrants?: Set<string>
+  roleId?: string
+  onAsk?: MetisOnAskPolicy
+  isDelegatedTurn?: boolean
+  /** In-memory only: optional handoff context appended via `_meta.antigravity.systemPrompt.append`. */
+  systemPromptAppend?: string
   thoughtLevel?: string
   protocolVersion?: AcpProtocolVersion
   capabilities?: AcpAgentCapabilities
@@ -2662,6 +2703,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   private readonly authTerminalManager: AuthTerminalManager
   private readonly eventBus: SessionEventBus
   private readonly mcpCatalogProvider: HostMcpCatalogProvider
+  private readonly roleRegistry?: MetisRoleRegistry
+  private readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
+  private readonly agyRoleCompiler?: AgyRoleCompiler
   private runtimeEnvPromise?: Promise<NodeJS.ProcessEnv>
   private readonly engineCache = new Map<string, EngineRuntimeCache>()
   private readonly quotaInFlight = new Map<string, Promise<DriverQuotaProbeOutcome>>()
@@ -2715,6 +2759,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         : readAgySubagentTranscriptEntries)
     this.eventBus = options.eventBus ?? new SessionEventBus()
     this.mcpCatalogProvider = options.mcpCatalogProvider ?? EMPTY_HOST_MCP_CATALOG_PROVIDER
+    this.roleRegistry = options.roleRegistry
+    this.sessionPolicyRegistry = options.sessionPolicyRegistry
+    this.agyRoleCompiler = options.agyRoleCompiler
     this.config = this.loadConfig()
     this.persistedLoadPromise = this.loadPersistedSessionsAsync()
 
@@ -2750,6 +2797,25 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   /** Return the shared in-process wakeup bus for session event long-polling. */
   getEventBus(): SessionEventBus {
     return this.eventBus
+  }
+
+  /** Record a platform-orchestrated compaction summary rollover event on a tracked session. */
+  recordCompactionSummary(sessionId: string, summary: string, compactionId?: string): void {
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) return
+    const ts = this.now()
+    this.appendTrackedEvent(
+      tracked,
+      {
+        kind: 'compaction_update',
+        sessionId,
+        ...(compactionId ? { compactionId } : {}),
+        status: 'completed',
+        summary,
+      },
+      ts,
+    )
+    this.flushSessionNow(tracked)
   }
 
   private ensureSharedSpawnCwd(): string {
@@ -4134,6 +4200,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly mcpServerNames?: readonly string[]
     readonly mcpServers?: readonly AcpMcpServerSpec[]
     readonly title?: string
+    readonly roleId?: string
+    readonly onAsk?: MetisOnAskPolicy
+    readonly isDelegatedTurn?: boolean
+    readonly systemPromptAppend?: string
     readonly isWorktree?: boolean
     readonly mainRepoRoot?: string
     readonly branch?: string
@@ -4141,6 +4211,19 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const driver = this.getDriver(params.driverId)
     if (!driver) {
       throw new JsonRpcError(-32602, `Unknown ACP engine driver: ${params.driverId}`)
+    }
+    const requestedRoleId = optStr(params.roleId)
+    let resolvedRole: MetisRoleSpec | undefined
+    if (requestedRoleId) {
+      if (!isValidRoleId(requestedRoleId)) {
+        throw new AcpServiceError(400, 'INVALID_REQUEST', `Invalid roleId: ${requestedRoleId}`)
+      }
+      if (this.roleRegistry) {
+        resolvedRole = this.roleRegistry.getRole(requestedRoleId)
+        if (!resolvedRole) {
+          throw new AcpServiceError(400, 'INVALID_REQUEST', `Unknown role: ${requestedRoleId}`)
+        }
+      }
     }
     const commandOverride = this.config.engines[driver.id]?.commandOverride
     const cachedCaps = this.engineCache.get(driver.id)?.capabilities
@@ -4204,74 +4287,136 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
 
+    let compiledAgyRole: CompiledAgyRole | undefined
+    let openExtraArgs: readonly string[] | undefined
+    let openAdditionalDirs: readonly string[] = normalizedAdditionalDirs
+    let openMeta: Readonly<Record<string, unknown>> | undefined
+    const attachedMcpNames = resolvedMcpSpecs?.map((s) => s.name)
+    const systemPromptAppend = optStr(params.systemPromptAppend)
+
+    if (driver.id === 'agy' && resolvedRole && this.agyRoleCompiler) {
+      compiledAgyRole = this.agyRoleCompiler.compileRole(resolvedRole, {
+        ...(this.roleRegistry ? { globalBaseline: this.roleRegistry.getGlobalBaseline() } : {}),
+        ...(attachedMcpNames && attachedMcpNames.length > 0
+          ? { attachedMcpServers: attachedMcpNames }
+          : {}),
+        ...(systemPromptAppend ? { extraSystemPromptAppend: systemPromptAppend } : {}),
+      })
+      openExtraArgs = compiledAgyRole.extraArgs
+      openAdditionalDirs = [
+        compiledAgyRole.overlayDir,
+        ...normalizedAdditionalDirs.filter((d) => d !== compiledAgyRole!.overlayDir),
+      ]
+      openMeta = compiledAgyRole.meta
+    } else if (driver.id === 'agy' && systemPromptAppend) {
+      openMeta = {
+        antigravity: {
+          systemPrompt: { append: systemPromptAppend },
+        },
+      }
+    }
+
     const { session, created } = await this.supervisor.openSession(sessionKey, driver, {
       cwd: resolvedCwd,
-      ...(normalizedAdditionalDirs.length > 0
-        ? { additionalDirectories: normalizedAdditionalDirs }
-        : {}),
+      ...(openAdditionalDirs.length > 0 ? { additionalDirectories: openAdditionalDirs } : {}),
       ...(resolvedMcpSpecs && resolvedMcpSpecs.length > 0 ? { mcpServers: resolvedMcpSpecs } : {}),
+      ...(openExtraArgs && openExtraArgs.length > 0 ? { extraArgs: openExtraArgs } : {}),
+      ...(openMeta ? { meta: openMeta } : {}),
       commandOverride,
       env,
       preferredProtocolVersion: cachedVersion,
     })
 
-    const cache = this.ensureCache(driver.id)
-    cache.capabilities = session.capabilities
-    cache.authMethods = session.authMethods
-    if (created.tier) cache.tier = created.tier
-    cache.status = 'ready'
-    this.backfillEngineCatalogFromConfigOptions(driver, created.configOptions)
-
-    const meta = deriveConfigMetadata(created.configOptions)
-    const tracked: TrackedSession = {
-      sessionId: sessionKey,
-      driverId: driver.id,
-      driverName: driver.displayName,
-      cwd: resolvedCwd,
-      ...(params.title ? { title: params.title } : {}),
-      state: 'idle',
-      createdAtMs: session.createdAtMs,
-      lastActivityMs: session.lastActivityMs,
-      archived: false,
-      driverSessionId: created.sessionId,
-      permissionMode: 'default',
-      ...(meta.model ? { model: meta.model } : {}),
-      ...(meta.mode ? { mode: meta.mode } : {}),
-      ...(meta.thoughtLevel ? { thoughtLevel: meta.thoughtLevel } : {}),
-      protocolVersion: session.capabilities.protocolVersion,
-      capabilities: session.capabilities,
-      ...(params.isWorktree !== undefined ? { isWorktree: params.isWorktree } : {}),
-      ...(params.mainRepoRoot ? { mainRepoRoot: params.mainRepoRoot } : {}),
-      ...(params.branch ? { branch: params.branch } : {}),
-      ...(normalizedAdditionalDirs.length > 0
-        ? { additionalDirectories: normalizedAdditionalDirs }
-        : {}),
-      ...(persistedMcpServerNames && persistedMcpServerNames.length > 0
-        ? { mcpServerNames: persistedMcpServerNames }
-        : {}),
-      ...(retainedInlineMcpServers && retainedInlineMcpServers.length > 0
-        ? { inlineMcpServers: retainedInlineMcpServers }
-        : {}),
-      configOptions: created.configOptions,
-      availableCommands: created.availableCommands,
-      plan: null,
-      ...(created.tier ? { tier: created.tier } : {}),
-      events: [],
-      nextSeq: 1,
-      compactedUpToSeq: 0,
-      historyRevision: 0,
-      activePrompts: 0,
-      pendingPermissions: new Map(),
-      pendingElicitations: new Map(),
-      compactionSummaryBuffers: new Map(),
-      terminalToToolCallId: new Map(),
-      latestTerminalOutputs: new Map(),
+    if (compiledAgyRole) {
+      compiledAgyRole.writeSessionPolicy(created.sessionId, resolvedCwd)
     }
-    this.trackedSessions.set(sessionKey, tracked)
-    await this.ensureEnginePermissionBaseline(tracked)
-    this.flushSessionNow(tracked)
-    this.eventBus.notify(sessionKey)
-    return this.toSessionSummary(tracked)
+
+    try {
+      const cache = this.ensureCache(driver.id)
+      cache.capabilities = session.capabilities
+      cache.authMethods = session.authMethods
+      if (created.tier) cache.tier = created.tier
+      cache.status = 'ready'
+      this.backfillEngineCatalogFromConfigOptions(driver, created.configOptions)
+
+      const meta = deriveConfigMetadata(created.configOptions)
+      const initialPermissionMode: HostPermissionMode = resolvedRole
+        ? deriveCompatPermissionModeFromRole(resolvedRole)
+        : 'default'
+
+      const tracked: TrackedSession = {
+        sessionId: sessionKey,
+        driverId: driver.id,
+        driverName: driver.displayName,
+        cwd: resolvedCwd,
+        ...(params.title ? { title: params.title } : {}),
+        state: 'idle',
+        createdAtMs: session.createdAtMs,
+        lastActivityMs: session.lastActivityMs,
+        archived: false,
+        driverSessionId: created.sessionId,
+        permissionMode: initialPermissionMode,
+        ...(requestedRoleId ? { roleId: requestedRoleId } : {}),
+        ...(params.onAsk ? { onAsk: params.onAsk } : {}),
+        ...(params.isDelegatedTurn ? { isDelegatedTurn: true } : {}),
+        ...(systemPromptAppend ? { systemPromptAppend } : {}),
+        ...(meta.model ? { model: meta.model } : {}),
+        ...(meta.mode ? { mode: meta.mode } : {}),
+        ...(meta.thoughtLevel ? { thoughtLevel: meta.thoughtLevel } : {}),
+        protocolVersion: session.capabilities.protocolVersion,
+        capabilities: session.capabilities,
+        ...(params.isWorktree !== undefined ? { isWorktree: params.isWorktree } : {}),
+        ...(params.mainRepoRoot ? { mainRepoRoot: params.mainRepoRoot } : {}),
+        ...(params.branch ? { branch: params.branch } : {}),
+        ...(normalizedAdditionalDirs.length > 0
+          ? { additionalDirectories: normalizedAdditionalDirs }
+          : {}),
+        ...(persistedMcpServerNames && persistedMcpServerNames.length > 0
+          ? { mcpServerNames: persistedMcpServerNames }
+          : {}),
+        ...(retainedInlineMcpServers && retainedInlineMcpServers.length > 0
+          ? { inlineMcpServers: retainedInlineMcpServers }
+          : {}),
+        configOptions: created.configOptions,
+        availableCommands: created.availableCommands,
+        plan: null,
+        ...(created.tier ? { tier: created.tier } : {}),
+        events: [],
+        nextSeq: 1,
+        compactedUpToSeq: 0,
+        historyRevision: 0,
+        activePrompts: 0,
+        pendingPermissions: new Map(),
+        pendingElicitations: new Map(),
+        compactionSummaryBuffers: new Map(),
+        terminalToToolCallId: new Map(),
+        latestTerminalOutputs: new Map(),
+      }
+      this.trackedSessions.set(sessionKey, tracked)
+      if (requestedRoleId && this.sessionPolicyRegistry) {
+        this.sessionPolicyRegistry.bindSessionRole(sessionKey, {
+          roleId: requestedRoleId,
+          cwd: resolvedCwd,
+          ...(params.onAsk ? { onAsk: params.onAsk } : {}),
+        })
+      }
+      await this.ensureEnginePermissionBaseline(tracked)
+      this.flushSessionNow(tracked)
+      this.eventBus.notify(sessionKey)
+      return this.toSessionSummary(tracked)
+    } catch (err) {
+      if (compiledAgyRole) {
+        compiledAgyRole.cleanupSessionPolicy(created.sessionId)
+      }
+      this.trackedSessions.delete(sessionKey)
+      this.sessionPolicyRegistry?.unbindSession(sessionKey)
+      try {
+        await this.supervisor.closeSession(sessionKey)
+      } catch {
+        // Best-effort cleanup of opened supervisor session on failure.
+      }
+      throw err
+    }
   }
 
   async refreshSessionArtifacts(sessionId: string): Promise<{
@@ -4597,12 +4742,16 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly blocks?: readonly AcpPromptBlock[]
     readonly contentParts?: readonly MetisPromptContentPart[]
     readonly idempotencyKey?: string
+    readonly signal?: AbortSignal
   }): Promise<{
     readonly turnId: string
     readonly stopReason?: string
     readonly telemetry: AcpTurnTelemetry
     readonly ineligible?: { readonly reason: string; readonly verificationUrl?: string }
   }> {
+    if (params.signal?.aborted) {
+      throw new JsonRpcError(-32800, 'Prompt aborted before send')
+    }
     await this.ensurePersistedSessionsLoaded()
     const tracked = this.trackedSessions.get(params.sessionId)
     if (!tracked) {
@@ -4676,9 +4825,18 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     tracked.activePrompts += 1
     let promptStopReason: string | undefined
     let promptError: { readonly code: number; readonly message: string } | undefined
+    const onAbort = (): void => {
+      try {
+        this.cancelSession(params.sessionId)
+      } catch {
+        // Best-effort cancellation when caller signal aborts.
+      }
+    }
+    params.signal?.addEventListener('abort', onAbort, { once: true })
     try {
       const res = await this.supervisor.sendPrompt(params.sessionId, toWirePromptBlocks(blocks), {
         idempotencyKey: params.idempotencyKey,
+        ...(tracked.isDelegatedTurn ? { isDelegatedTurn: true } : {}),
       })
       promptStopReason = res.stopReason
       tracked.lastTelemetry = res.telemetry
@@ -4717,6 +4875,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       throw err
     } finally {
+      params.signal?.removeEventListener('abort', onAbort)
       tracked.activePrompts = Math.max(0, tracked.activePrompts - 1)
       const isAlive = this.supervisor.getSession(params.sessionId) !== undefined
       if (tracked.activePrompts === 0 && !isAlive) {
@@ -5030,12 +5189,30 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const ts = this.now()
     this.restoreTrackedSessionStateAfterAction(tracked, ts)
     tracked.lastActivityMs = ts
-    if (params.rememberSession && !params.cancel && params.optionId && pending.grantKey) {
+    if (
+      params.rememberSession &&
+      !params.cancel &&
+      params.optionId &&
+      pending.strict !== true
+    ) {
       const selectedOption = pending.view.options.find(
         (option) => option.optionId === params.optionId,
       )
       if (permissionOptionLooksAllowed(selectedOption)) {
-        this.recordSessionPermissionGrant(tracked, pending.grantKey)
+        if (pending.roleManaged) {
+          // Only record specifically scoped grants for role-managed sessions;
+          // never fall back to an unscoped blanket capability grant.
+          if (this.sessionPolicyRegistry && pending.capability && pending.grantMatch) {
+            this.sessionPolicyRegistry.addGrant(tracked.sessionId, {
+              capability: pending.capability,
+              scopeKey: pending.scopeKey ?? pending.grantKey ?? pending.capability,
+              label: pending.grantLabel ?? pending.view.title ?? pending.capability,
+              match: pending.grantMatch,
+            })
+          }
+        } else if (pending.grantKey) {
+          this.recordSessionPermissionGrant(tracked, pending.grantKey)
+        }
         this.flushSessionNow(tracked)
       }
     }
@@ -5163,6 +5340,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       } catch {
         // Best-effort: release OS cwd handles even if subprocess already exited.
       }
+      if (entry.driverId === 'agy' && entry.driverSessionId) {
+        this.agyRoleCompiler?.cleanupSessionPolicy(entry.driverSessionId)
+      }
+      this.sessionPolicyRegistry?.clearGrants(id)
       entry.archived = true
       entry.archivedAtMs = archivedAtMs
       entry.state = entry.origin === 'subagent' && entry.state === 'error' ? 'error' : 'idle'
@@ -5222,6 +5403,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     await this.ensurePersistedSessionsLoaded()
     const tracked = this.trackedSessions.get(sessionId)
     if (!tracked) {
+      this.sessionPolicyRegistry?.clearGrants(sessionId)
       try {
         await this.supervisor.closeSession(sessionId)
       } catch {
@@ -5249,12 +5431,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       const item = this.trackedSessions.get(id)
       if (item) {
         this.cancelPendingInteractions(item, { emitEvents: false })
+        if (item.driverId === 'agy' && item.driverSessionId) {
+          this.agyRoleCompiler?.cleanupSessionPolicy(item.driverSessionId)
+        }
         item.compactionSummaryBuffers.clear()
         item.terminalToToolCallId.clear()
         item.latestTerminalOutputs.clear()
         item.state = 'idle'
         item.activePrompts = 0
       }
+      this.sessionPolicyRegistry?.clearGrants(id)
+      this.sessionPolicyRegistry?.unbindSession(id)
       this.clearPendingFlush(id)
       this.agyParentLastSyncAt.delete(id)
       this.agyParentSyncInFlight.delete(id)
@@ -5376,11 +5563,42 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
 
+    let compiledAgyRole: CompiledAgyRole | undefined
+    let forkAdditionalDirs: readonly string[] = additionalDirectories
+    let forkMeta: Readonly<Record<string, unknown>> | undefined
+    const effectiveRoleId =
+      tracked.roleId ?? this.sessionPolicyRegistry?.getSessionBinding(sessionId)?.roleId
+    const resolvedRole = effectiveRoleId ? this.roleRegistry?.getRole(effectiveRoleId) : undefined
+    if (driver.id === 'agy' && resolvedRole && this.agyRoleCompiler) {
+      compiledAgyRole = this.agyRoleCompiler.compileRole(resolvedRole, {
+        ...(this.roleRegistry ? { globalBaseline: this.roleRegistry.getGlobalBaseline() } : {}),
+        ...(tracked.model ? { modelId: tracked.model } : {}),
+        ...(forkedMcpServers && forkedMcpServers.length > 0
+          ? { attachedMcpServers: forkedMcpServers.map((s) => s.name) }
+          : {}),
+        ...(tracked.systemPromptAppend
+          ? { extraSystemPromptAppend: tracked.systemPromptAppend }
+          : {}),
+      })
+      forkAdditionalDirs = [
+        compiledAgyRole.overlayDir,
+        ...additionalDirectories.filter((d) => d !== compiledAgyRole!.overlayDir),
+      ]
+      forkMeta = compiledAgyRole.meta
+    } else if (driver.id === 'agy' && tracked.systemPromptAppend) {
+      forkMeta = {
+        antigravity: {
+          systemPrompt: { append: tracked.systemPromptAppend },
+        },
+      }
+    }
+
     const result = await this.supervisor.forkSession(sessionId, {
       ...(requestedCursorId ? { cursorId: requestedCursorId } : {}),
       cwd: resolvedCwd,
-      ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+      ...(forkAdditionalDirs.length > 0 ? { additionalDirectories: forkAdditionalDirs } : {}),
       ...(forkedMcpServers !== undefined ? { mcpServers: forkedMcpServers } : {}),
+      ...(forkMeta ? { meta: forkMeta } : {}),
       ...(driver.supportsSharedProcess === true ? { newSessionKey: newSessionId } : {}),
     })
 
@@ -5468,6 +5686,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       archived: false,
       driverSessionId: result.sessionId,
       permissionMode: this.resolvePermissionMode(tracked),
+      ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+      ...(tracked.onAsk ? { onAsk: tracked.onAsk } : {}),
+      ...(tracked.systemPromptAppend ? { systemPromptAppend: tracked.systemPromptAppend } : {}),
       ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(resolvedMode ? { mode: resolvedMode } : {}),
       ...(resolvedThoughtLevel ? { thoughtLevel: resolvedThoughtLevel } : {}),
@@ -5503,12 +5724,38 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       latestTerminalOutputs: new Map(),
     }
 
-    this.trackedSessions.set(newSessionId, forkedTracked)
-    if (driver.supportsSharedProcess === true) {
-      await this.ensureEnginePermissionBaseline(forkedTracked)
+    if (compiledAgyRole) {
+      compiledAgyRole.writeSessionPolicy(result.sessionId, resolvedCwd)
     }
-    this.flushSessionNow(forkedTracked)
-    this.eventBus.notify(newSessionId)
+    try {
+      this.trackedSessions.set(newSessionId, forkedTracked)
+      if (effectiveRoleId && this.sessionPolicyRegistry) {
+        this.sessionPolicyRegistry.bindSessionRole(newSessionId, {
+          roleId: effectiveRoleId,
+          cwd: resolvedCwd,
+          ...(tracked.onAsk ? { onAsk: tracked.onAsk } : {}),
+        })
+      }
+      if (driver.supportsSharedProcess === true) {
+        await this.ensureEnginePermissionBaseline(forkedTracked)
+      }
+      this.flushSessionNow(forkedTracked)
+      this.eventBus.notify(newSessionId)
+    } catch (err) {
+      if (compiledAgyRole) {
+        compiledAgyRole.cleanupSessionPolicy(result.sessionId)
+      }
+      this.trackedSessions.delete(newSessionId)
+      this.sessionPolicyRegistry?.unbindSession(newSessionId)
+      if (driver.supportsSharedProcess === true) {
+        try {
+          await this.supervisor.closeSession(newSessionId)
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      throw err
+    }
 
     const summary = toAcpHostSessionSummary(this.toSessionSummary(forkedTracked))
     return {
@@ -5740,45 +5987,113 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         }
       }
 
+      let compiledAgyRole: CompiledAgyRole | undefined
+      let resumeExtraArgs: readonly string[] | undefined
+      let resumeAdditionalDirs: readonly string[] = tracked.additionalDirectories ?? []
+      let resumeMeta: Readonly<Record<string, unknown>> | undefined
+      const effectiveRoleId =
+        tracked.roleId ?? this.sessionPolicyRegistry?.getSessionBinding(tracked.sessionId)?.roleId
+      const resolvedRole = effectiveRoleId
+        ? this.roleRegistry?.getRole(effectiveRoleId)
+        : undefined
+      if (driver.id === 'agy' && resolvedRole && this.agyRoleCompiler) {
+        compiledAgyRole = this.agyRoleCompiler.compileRole(resolvedRole, {
+          ...(this.roleRegistry ? { globalBaseline: this.roleRegistry.getGlobalBaseline() } : {}),
+          ...(tracked.model ? { modelId: tracked.model } : {}),
+          ...(resolvedMcpSpecs && resolvedMcpSpecs.length > 0
+            ? { attachedMcpServers: resolvedMcpSpecs.map((s) => s.name) }
+            : {}),
+          ...(tracked.systemPromptAppend
+            ? { extraSystemPromptAppend: tracked.systemPromptAppend }
+            : {}),
+        })
+        resumeExtraArgs = compiledAgyRole.extraArgs
+        resumeAdditionalDirs = [
+          compiledAgyRole.overlayDir,
+          ...resumeAdditionalDirs.filter((d) => d !== compiledAgyRole!.overlayDir),
+        ]
+        resumeMeta = compiledAgyRole.meta
+      } else if (driver.id === 'agy' && tracked.systemPromptAppend) {
+        resumeMeta = {
+          antigravity: {
+            systemPrompt: { append: tracked.systemPromptAppend },
+          },
+        }
+      }
+
+      const previousDriverSessionId = tracked.driverSessionId
       const { session, created } = await this.supervisor.resumeSession(tracked.sessionId, driver, {
         cwd: tracked.cwd,
         driverSessionId: tracked.driverSessionId,
-        ...(tracked.additionalDirectories && tracked.additionalDirectories.length > 0
-          ? { additionalDirectories: tracked.additionalDirectories }
+        ...(resumeAdditionalDirs.length > 0
+          ? { additionalDirectories: resumeAdditionalDirs }
           : {}),
         ...(resolvedMcpSpecs && resolvedMcpSpecs.length > 0
           ? { mcpServers: resolvedMcpSpecs }
           : {}),
+        ...(resumeExtraArgs && resumeExtraArgs.length > 0 ? { extraArgs: resumeExtraArgs } : {}),
+        ...(resumeMeta ? { meta: resumeMeta } : {}),
         commandOverride,
         env,
         preferredProtocolVersion,
       })
 
-      const cache = this.ensureCache(driver.id)
-      cache.capabilities = session.capabilities
-      cache.authMethods = session.authMethods
-      if (created.tier) cache.tier = created.tier
-      cache.status = 'ready'
-      this.backfillEngineCatalogFromConfigOptions(driver, created.configOptions)
+      let wroteNewPolicy = false
+      try {
+        if (compiledAgyRole) {
+          compiledAgyRole.writeSessionPolicy(created.sessionId, tracked.cwd)
+          wroteNewPolicy = true
+        }
+        if (
+          driver.id === 'agy' &&
+          previousDriverSessionId &&
+          previousDriverSessionId !== created.sessionId
+        ) {
+          this.agyRoleCompiler?.cleanupSessionPolicy(previousDriverSessionId)
+        }
+        if (
+          effectiveRoleId &&
+          this.sessionPolicyRegistry &&
+          !this.sessionPolicyRegistry.getSessionBinding(tracked.sessionId)
+        ) {
+          this.sessionPolicyRegistry.bindSessionRole(tracked.sessionId, {
+            roleId: effectiveRoleId,
+            cwd: tracked.cwd,
+            ...(tracked.onAsk ? { onAsk: tracked.onAsk } : {}),
+          })
+        }
 
-      const persistedThoughtLevel = optStr(tracked.thoughtLevel)
-      tracked.driverName = driver.displayName
-      tracked.driverSessionId = created.sessionId
-      tracked.protocolVersion = session.capabilities.protocolVersion
-      tracked.capabilities = session.capabilities
-      if (created.configOptions.length > 0) {
-        tracked.configOptions = created.configOptions
-        this.syncDerivedConfigMeta(tracked)
+        const cache = this.ensureCache(driver.id)
+        cache.capabilities = session.capabilities
+        cache.authMethods = session.authMethods
+        if (created.tier) cache.tier = created.tier
+        cache.status = 'ready'
+        this.backfillEngineCatalogFromConfigOptions(driver, created.configOptions)
+
+        const persistedThoughtLevel = optStr(tracked.thoughtLevel)
+        tracked.driverName = driver.displayName
+        tracked.driverSessionId = created.sessionId
+        tracked.protocolVersion = session.capabilities.protocolVersion
+        tracked.capabilities = session.capabilities
+        if (created.configOptions.length > 0) {
+          tracked.configOptions = created.configOptions
+          this.syncDerivedConfigMeta(tracked)
+        }
+        await this.ensureEnginePermissionBaseline(tracked)
+        await this.restorePersistedThoughtLevel(tracked, persistedThoughtLevel, driver)
+        if (created.availableCommands.length > 0) {
+          tracked.availableCommands = created.availableCommands
+        }
+        if (created.tier) {
+          tracked.tier = created.tier
+        }
+        this.flushSessionNow(tracked)
+      } catch (err) {
+        if (wroteNewPolicy && compiledAgyRole && created.sessionId !== previousDriverSessionId) {
+          compiledAgyRole.cleanupSessionPolicy(created.sessionId)
+        }
+        throw err
       }
-      await this.ensureEnginePermissionBaseline(tracked)
-      await this.restorePersistedThoughtLevel(tracked, persistedThoughtLevel, driver)
-      if (created.availableCommands.length > 0) {
-        tracked.availableCommands = created.availableCommands
-      }
-      if (created.tier) {
-        tracked.tier = created.tier
-      }
-      this.flushSessionNow(tracked)
     })()
 
     this.respawningSessions.set(tracked.sessionId, task)
@@ -7434,14 +7749,116 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...BUILTIN_KNOWN_MCP_SERVERS,
     ])
     const actionClass = classifyAcpPermissionRequest(effectiveReq, { knownMcpServers })
-    let decision = decideAcpPermission(
-      this.resolvePermissionMode(tracked),
-      actionClass,
-    )
     const grantKey = permissionGrantKeyForRequest(effectiveReq, knownMcpServers, actionClass)
-    if (decision === 'ask' && grantKey && this.hasSessionPermissionGrant(tracked, grantKey)) {
-      decision = 'allow'
+
+    const boundRoleId =
+      tracked.roleId ?? this.sessionPolicyRegistry?.getSessionBinding(sessionKey)?.roleId
+    const boundRole = boundRoleId ? this.roleRegistry?.getRole(boundRoleId) : undefined
+
+    let decision: 'allow' | 'ask' | 'ask_strict' | 'deny'
+    let evalCapability: MetisCapabilityId | undefined
+    let evalReason: string | undefined
+    let evalScopeKey: string | undefined
+    let evalGrantMatch: MetisPermissionRuleMatch | undefined
+    const roleManaged = boundRole !== undefined
+
+    if (boundRole) {
+      const evalReq = buildPermissionEvalRequestFromAcp(effectiveReq, {
+        cwd: tracked.cwd,
+        knownMcpServers,
+      })
+      evalCapability = evalReq.capability
+      const hasSimpleWildcard = (v: string): boolean => v.includes('*') || v.includes('?')
+      if (evalReq.capability === 'terminal.exec' && evalReq.command) {
+        evalScopeKey = `terminal.exec:${evalReq.command}`
+        evalGrantMatch = { commands: [escapeCommandPatternLiteral(evalReq.command)] }
+      } else if (evalReq.capability === 'fs.write') {
+        if (evalReq.inWorkspace === true) {
+          evalScopeKey = 'fs.write:workspace'
+          evalGrantMatch = { scope: 'workspace' }
+        } else if (evalReq.path) {
+          evalScopeKey = `fs.write:${evalReq.path}`
+          evalGrantMatch = { paths: [escapeGlobLiteral(evalReq.path)] }
+        }
+      } else if (evalReq.capability === 'fs.read' && evalReq.path) {
+        evalScopeKey = `fs.read:${evalReq.path}`
+        evalGrantMatch = { paths: [escapeGlobLiteral(evalReq.path)] }
+      } else if (evalReq.capability === 'search.code' && evalReq.path) {
+        evalScopeKey = `search.code:${evalReq.path}`
+        evalGrantMatch = { paths: [escapeGlobLiteral(evalReq.path)] }
+      } else if (
+        (evalReq.capability.startsWith('mcp:') ||
+          evalReq.capability === 'work.read' ||
+          evalReq.capability === 'work.signal') &&
+        evalReq.mcpServer &&
+        evalReq.mcpTool &&
+        !hasSimpleWildcard(evalReq.mcpServer) &&
+        !hasSimpleWildcard(evalReq.mcpTool)
+      ) {
+        evalScopeKey = `mcp:${evalReq.mcpServer}/${evalReq.mcpTool}`
+        evalGrantMatch = {
+          mcpServers: [evalReq.mcpServer],
+          mcpTools: [evalReq.mcpTool],
+        }
+      } else if (
+        evalReq.capability === 'agents.delegate' &&
+        evalReq.targetRole &&
+        !hasSimpleWildcard(evalReq.targetRole)
+      ) {
+        evalScopeKey = `agents.delegate:${evalReq.targetRole}`
+        evalGrantMatch = { roles: [evalReq.targetRole] }
+      } else if (
+        evalReq.capability === 'web.search' &&
+        evalReq.domain &&
+        !hasSimpleWildcard(evalReq.domain)
+      ) {
+        evalScopeKey = `web.search:${evalReq.domain}`
+        evalGrantMatch = { domains: [evalReq.domain] }
+      } else if (
+        evalReq.capability === 'work.mutate' &&
+        evalReq.workOp &&
+        !hasSimpleWildcard(evalReq.workOp)
+      ) {
+        evalScopeKey = `work.mutate:${evalReq.workOp}`
+        evalGrantMatch = { workOps: [evalReq.workOp] }
+      } else if (
+        evalReq.capability === 'metis.config' &&
+        evalReq.configOp &&
+        !hasSimpleWildcard(evalReq.configOp)
+      ) {
+        evalScopeKey = `metis.config:${evalReq.configOp}`
+        evalGrantMatch = { configOps: [evalReq.configOp] }
+      }
+      // If none of the specific scopes above matched, leave evalGrantMatch undefined
+      // so respondPermission({ rememberSession: true }) will NOT record an unscoped blanket grant.
+      const evalResult =
+        this.sessionPolicyRegistry?.evaluateSessionTool(sessionKey, evalReq) ??
+        evaluateAcpRolePermission({
+          role: boundRole,
+          req: effectiveReq,
+          cwd: tracked.cwd,
+          knownMcpServers,
+          ...(this.roleRegistry ? { globalBaseline: this.roleRegistry.getGlobalBaseline() } : {}),
+          ...(tracked.onAsk ? { onAskOverride: tracked.onAsk } : {}),
+        }).result
+      decision = evalResult.effectiveDecision
+      evalReason = evalResult.reason
+      // When sessionPolicyRegistry is absent, fall back to legacy in-memory grants for non-strict `ask`.
+      if (
+        !this.sessionPolicyRegistry &&
+        decision === 'ask' &&
+        grantKey &&
+        this.hasSessionPermissionGrant(tracked, grantKey)
+      ) {
+        decision = 'allow'
+      }
+    } else {
+      decision = decideAcpPermission(this.resolvePermissionMode(tracked), actionClass)
+      if (decision === 'ask' && grantKey && this.hasSessionPermissionGrant(tracked, grantKey)) {
+        decision = 'allow'
+      }
     }
+
     if (decision === 'allow') {
       const optionId = pickAllowPermissionOption(req.options)
       if (optionId) {
@@ -7455,6 +7872,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           : { outcome: { outcome: 'cancelled' } },
       )
     }
+
+    const isStrict = decision === 'ask_strict'
     const ts = this.now()
     const requestId = randomUUID()
     const parsedMcp = parseAcpPermissionMcpCall(effectiveReq, { knownMcpServers })
@@ -7474,6 +7893,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       sessionId: sessionKey,
       ...(req.toolCallId ? { toolCallId: req.toolCallId } : {}),
       ...(resolvedTitle ? { title: resolvedTitle } : {}),
+      ...(evalReason ? { reason: evalReason } : {}),
+      ...(isStrict ? { strict: true } : {}),
+      ...(evalCapability ? { capability: evalCapability } : {}),
       options: req.options,
       createdAtMs: ts,
     }
@@ -7487,6 +7909,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       tracked.pendingPermissions.set(requestId, {
         view,
         ...(grantKey ? { grantKey } : {}),
+        ...(isStrict ? { strict: true } : {}),
+        ...(evalCapability ? { capability: evalCapability } : {}),
+        ...(evalScopeKey ? { scopeKey: evalScopeKey } : {}),
+        ...(resolvedTitle ? { grantLabel: resolvedTitle } : {}),
+        ...(evalGrantMatch ? { grantMatch: evalGrantMatch } : {}),
+        ...(roleManaged ? { roleManaged: true } : {}),
         resolve,
       })
       this.eventBus.notify(sessionKey)
@@ -7849,6 +8277,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   private toSessionSummary(tracked: TrackedSession): AcpSessionSummary {
     const subagentChildren = this.buildSubagentChildrenSummary(tracked)
     const capabilities = tracked.capabilities ?? this.engineCache.get(tracked.driverId)?.capabilities
+    const roleId =
+      tracked.roleId ?? this.sessionPolicyRegistry?.getSessionBinding(tracked.sessionId)?.roleId
+    const roleName = roleId ? this.roleRegistry?.getRole(roleId)?.name : undefined
+    const sessionGrants = this.sessionPolicyRegistry?.listGrants(tracked.sessionId)
     return {
       sessionId: tracked.sessionId,
       driverId: tracked.driverId,
@@ -7865,6 +8297,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.model ? { model: tracked.model } : {}),
       ...(tracked.mode ? { mode: tracked.mode } : {}),
       permissionMode: this.resolvePermissionMode(tracked),
+      ...(roleId ? { roleId } : {}),
+      ...(roleName ? { roleName } : {}),
+      ...(tracked.onAsk ? { onAsk: tracked.onAsk } : {}),
+      ...(sessionGrants && sessionGrants.length > 0 ? { sessionGrants } : {}),
       ...(tracked.thoughtLevel ? { thoughtLevel: tracked.thoughtLevel } : {}),
       ...(tracked.isWorktree !== undefined ? { isWorktree: tracked.isWorktree } : {}),
       ...(tracked.mainRepoRoot ? { mainRepoRoot: tracked.mainRepoRoot } : {}),
@@ -8129,6 +8565,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.permissionGrants && tracked.permissionGrants.size > 0
         ? { permissionGrants: [...tracked.permissionGrants] }
         : {}),
+      ...(tracked.roleId ? { roleId: tracked.roleId } : {}),
+      ...(tracked.onAsk ? { onAsk: tracked.onAsk } : {}),
       ...(tracked.thoughtLevel ? { thoughtLevel: tracked.thoughtLevel } : {}),
       ...(tracked.protocolVersion ? { protocolVersion: tracked.protocolVersion } : {}),
       ...(tracked.capabilities ? { capabilities: tracked.capabilities } : {}),
@@ -8373,6 +8811,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           )
         : [],
     )
+    const rawRoleId = optStr(raw.roleId)
+    const roleId = rawRoleId && isValidRoleId(rawRoleId) ? rawRoleId : undefined
+    const onAsk = parseMetisOnAskPolicy(raw.onAsk)
     const thoughtLevel = optStr(raw.thoughtLevel) ?? derived.thoughtLevel
     const protocolVersion: AcpProtocolVersion | undefined =
       raw.protocolVersion === 1 || raw.protocolVersion === 2 ? raw.protocolVersion : undefined
@@ -8438,6 +8879,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(mode ? { mode } : {}),
       permissionMode,
       ...(permissionGrants.size > 0 ? { permissionGrants } : {}),
+      ...(roleId ? { roleId } : {}),
+      ...(onAsk ? { onAsk } : {}),
       ...(thoughtLevel ? { thoughtLevel } : {}),
       ...(protocolVersion ? { protocolVersion } : {}),
       ...(isRec(raw.capabilities)
@@ -8698,6 +9141,8 @@ export function createAcpFetchHandler(
               .map((n) => n.trim())
           : undefined
         const mcpServers = Array.isArray(body.mcpServers) ? (body.mcpServers as AcpMcpServerSpec[]) : undefined
+        const roleId = optStr(body.roleId)
+        const onAsk = parseMetisOnAskPolicy(body.onAsk)
         const session = await service.createSession({
           driverId,
           cwd,
@@ -8705,6 +9150,8 @@ export function createAcpFetchHandler(
           ...(mcpServerNames !== undefined ? { mcpServerNames } : {}),
           mcpServers,
           title: optStr(body.title),
+          ...(roleId ? { roleId } : {}),
+          ...(onAsk ? { onAsk } : {}),
           isWorktree: typeof body.isWorktree === 'boolean' ? body.isWorktree : undefined,
           mainRepoRoot: optStr(body.mainRepoRoot),
           branch: optStr(body.branch),

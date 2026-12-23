@@ -53,20 +53,38 @@ export function resolveMetisWorktreesDir(metisHome: string): string {
   return join(resolve(metisHome), "worktrees");
 }
 
+function resolveMetisRoot(metisHome?: string): string {
+  return metisHome?.trim() ? resolve(metisHome.trim()) : resolveMetisHome();
+}
+
 /** Resolve Metis persisted ACP sessions root under `METIS_HOME/acp-sessions`. */
 export function resolveMetisAcpSessionsDir(metisHome?: string): string {
-  const root = metisHome?.trim()
-    ? resolve(metisHome.trim())
-    : resolveMetisHome();
-  return join(root, "acp-sessions");
+  return join(resolveMetisRoot(metisHome), "acp-sessions");
 }
 
 /** Resolve Metis isolated ACP working directories root under `METIS_HOME/acp-cwd`. */
 export function resolveMetisAcpCwdDir(metisHome?: string): string {
-  const root = metisHome?.trim()
-    ? resolve(metisHome.trim())
-    : resolveMetisHome();
-  return join(root, "acp-cwd");
+  return join(resolveMetisRoot(metisHome), "acp-cwd");
+}
+
+/** Resolve Metis role definitions root under `METIS_HOME/roles`. */
+export function resolveMetisRolesDir(metisHome?: string): string {
+  return join(resolveMetisRoot(metisHome), "roles");
+}
+
+/** Resolve Metis ACP overlay configuration root under `METIS_HOME/acp-overlay`. */
+export function resolveMetisAcpOverlayDir(metisHome?: string): string {
+  return join(resolveMetisRoot(metisHome), "acp-overlay");
+}
+
+/** Resolve Metis Agy runtime policy directory under `METIS_HOME/runtime/agy-policies`. */
+export function resolveMetisAgyPoliciesDir(metisHome?: string): string {
+  return join(resolveMetisRoot(metisHome), "runtime", "agy-policies");
+}
+
+/** Resolve Metis host configuration directory under `METIS_HOME/host`. */
+export function resolveMetisHostConfigDir(metisHome?: string): string {
+  return join(resolveMetisRoot(metisHome), "host");
 }
 
 export interface IsolatedRuntimeEnvOptions {

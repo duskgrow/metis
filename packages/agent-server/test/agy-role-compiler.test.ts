@@ -1,0 +1,773 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { describe, it } from 'node:test'
+import {
+  DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  type MetisGlobalPermissionBaseline,
+  type MetisRoleSpec,
+} from '@metis/protocol'
+import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
+import {
+  AgyRoleCompiler,
+  formatYamlScalarString,
+  quoteCommandArg,
+} from '../src/agy-role-compiler.ts'
+import {
+  evaluateAgyHookInput,
+  evaluateAgyPolicyDecision,
+  type AgySessionHookPolicyFile,
+} from '../src/agy-hook-shim.ts'
+import { BUILTIN_METIS_ROLES } from '../src/roles.ts'
+
+const DIST_HOOK_SHIM_PATH = resolve(import.meta.dirname, '..', 'dist', 'agy-hook-shim.js')
+
+function makeTempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix))
+}
+
+function runHookShimSubprocess(
+  policiesDir: string,
+  stdinPayload: unknown,
+): { readonly decision: 'allow' | 'deny'; readonly reason?: string } {
+  const input =
+    typeof stdinPayload === 'string' ? stdinPayload : JSON.stringify(stdinPayload)
+  const stdout = execFileSync(
+    process.execPath,
+    [DIST_HOOK_SHIM_PATH, '--policies-dir', policiesDir],
+    {
+      input,
+      encoding: 'utf8',
+      env: { ...process.env, METIS_AGY_POLICIES_DIR: '' },
+    },
+  )
+  return JSON.parse(stdout.trim()) as { readonly decision: 'allow' | 'deny'; readonly reason?: string }
+}
+
+describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
+  it('compiles built-in and arbitrary custom roles uniformly with lazy file generation and cross-platform hooks.json', () => {
+    const root = makeTempDir('metis-agy-compiler-')
+    const overlayDir = join(root, 'acp-overlay')
+    const policiesDir = join(root, 'runtime', 'agy-policies')
+    try {
+      const compiler = new AgyRoleCompiler({
+        overlayDir,
+        policiesDir,
+        hookShimPath: DIST_HOOK_SHIM_PATH,
+      })
+
+      // Strictly lazy: no files or dirs created in constructor
+      assert.equal(existsSync(overlayDir), false)
+      assert.equal(existsSync(policiesDir), false)
+
+      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+      const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
+      const imageGenRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'image-gen')!
+      const customWebResearcher: MetisRoleSpec = {
+        schemaVersion: 1,
+        id: 'web-researcher',
+        name: 'Web Researcher',
+        description: 'Read-only web research specialist',
+        capabilities: ['fs.read', 'web.search', 'mcp:docs-server'],
+        permissions: {
+          sandbox: 'read-only',
+          defaults: { 'fs.read': 'allow', 'web.search': 'allow' },
+        },
+        delegation: { allow: [], maxDepth: 0, interaction: 'one_shot' },
+        runtime: { excludeEngineDefaults: true },
+        prompt: 'Research documentation accurately and cite URLs.',
+      }
+
+      const compiledDefault = compiler.compileRole(defaultRole, {
+        attachedMcpServers: ['metis-work'],
+      })
+      assert.equal(compiledDefault.agentName, 'metis-default')
+      assert.deepEqual(compiledDefault.extraArgs, ['--agent', 'metis-default'])
+      assert.ok(compiledDefault.tools.includes('read_file'))
+      assert.ok(compiledDefault.tools.includes('write_file'))
+      assert.ok(compiledDefault.tools.includes('edit_file'))
+      assert.ok(compiledDefault.tools.includes('run_command'))
+      assert.ok(compiledDefault.tools.includes('invoke_subagent'))
+      assert.equal(compiledDefault.tools.includes('swarm'), false)
+      assert.equal(compiledDefault.tools.includes('run_workflow'), false)
+      assert.deepEqual(compiledDefault.meta.antigravity.eagerMcpServers, ['metis-work'])
+      assert.match(compiledDefault.meta.antigravity.systemPrompt.append, /REFUSAL_IS_FINAL/)
+
+      // Verify Phase 2B readiness: terminalBackend='metis-mcp' and delegationBackend='metis-mcp'
+      const compiledMcpBacked = compiler.compileRole(defaultRole, {
+        terminalBackend: 'metis-mcp',
+        delegationBackend: 'metis-mcp',
+      })
+      assert.equal(compiledMcpBacked.tools.includes('run_command'), false)
+      assert.equal(compiledMcpBacked.tools.includes('invoke_subagent'), false)
+
+      const compiledExplorer = compiler.compileRole(explorerRole)
+      assert.deepEqual(compiledExplorer.tools, ['read_file', 'search_web'])
+
+      const compiledImageGen = compiler.compileRole(imageGenRole)
+      assert.deepEqual(compiledImageGen.tools, ['read_file', 'generate_image'])
+      const imageGenAgentMd = readFileSync(
+        join(overlayDir, '.agents', 'agents', 'metis-image-gen', 'agent.md'),
+        'utf8',
+      )
+      assert.match(imageGenAgentMd, /mainAgent: true/)
+      assert.match(imageGenAgentMd, /subagent: false/)
+      assert.match(imageGenAgentMd, /excludeDefaultComponents: true/)
+      assert.match(imageGenAgentMd, /- generate_image/)
+
+      // Custom role compiles identically with zero special-case code paths
+      const compiledWeb = compiler.compileRole(customWebResearcher, {
+        attachedMcpServers: ['docs-server'],
+      })
+      assert.equal(compiledWeb.agentName, 'metis-web-researcher')
+      assert.deepEqual(compiledWeb.tools, ['read_file', 'search_web'])
+      assert.deepEqual(compiledWeb.meta.antigravity.eagerMcpServers, ['docs-server'])
+
+      // Verify hooks.json uses cross-platform --policies-dir (no POSIX inline ENV=val)
+      const hooksJson = JSON.parse(
+        readFileSync(join(overlayDir, '.agents', 'hooks.json'), 'utf8'),
+      ) as {
+        readonly 'metis-policy': {
+          readonly PreToolUse: readonly {
+            readonly matcher: string
+            readonly hooks: readonly { readonly type: string; readonly command: string }[]
+          }[]
+        }
+      }
+      const hookCmd = hooksJson['metis-policy'].PreToolUse[0]!.hooks[0]!.command
+      assert.ok(hookCmd.includes('--policies-dir'))
+      assert.equal(/^[A-Z0-9_]+=/.test(hookCmd.trim()), false)
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('enforces deniedTools, scoped writes, .env redlines vs .env.example, and fail-closed on corrupt policy via real hook subprocess', () => {
+    assert.equal(
+      existsSync(DIST_HOOK_SHIM_PATH),
+      true,
+      `Expected compiled hook shim at ${DIST_HOOK_SHIM_PATH}`,
+    )
+
+    const root = makeTempDir('metis-agy-shim-proc-')
+    const overlayDir = join(root, 'acp-overlay')
+    const policiesDir = join(root, 'runtime', 'agy-policies')
+    const workspaceDir = join(root, 'workspace')
+    try {
+      const compiler = new AgyRoleCompiler({
+        overlayDir,
+        policiesDir,
+        hookShimPath: DIST_HOOK_SHIM_PATH,
+      })
+
+      const explorer = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
+      const planner = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
+      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+
+      const compiledExplorer = compiler.compileRole(explorer, {
+        globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+      })
+      const compiledPlanner = compiler.compileRole(planner, {
+        globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+      })
+      const compiledDefault = compiler.compileRole(defaultRole, {
+        globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+      })
+
+      compiledExplorer.writeSessionPolicy('conv-explorer-1', workspaceDir)
+      compiledPlanner.writeSessionPolicy('conv-planner-1', workspaceDir)
+      compiledDefault.writeSessionPolicy('conv-default-1', workspaceDir)
+
+      // 1. Explorer denies manage_task, run_command, write_file (even with vendor namespace!)
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-explorer-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'manage_task', args: { Action: 'list' } },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-explorer-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'default_api:run_command', args: { CommandLine: 'ls' } },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-explorer-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: join(workspaceDir, 'README.md') } },
+        }).decision,
+        'allow',
+      )
+
+      // 2. Default role allows manage_task when native run_command is active, still denies swarm
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-default-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'manage_task', args: { Action: 'status' } },
+        }).decision,
+        'allow',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-default-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'swarm', args: { action: 'status' } },
+        }).decision,
+        'deny',
+      )
+
+      // 3. Planner scoped write_file: .metis/plans/** and docs/** allowed, src/** denied
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-planner-1',
+          cwd: workspaceDir,
+          toolCall: {
+            name: 'write_file',
+            args: { Path: join(workspaceDir, '.metis/plans/wave-2a.md') },
+          },
+        }).decision,
+        'allow',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-planner-1',
+          cwd: workspaceDir,
+          toolCall: {
+            name: 'edit_file',
+            args: { Path: join(workspaceDir, 'docs/design/architecture.md') },
+          },
+        }).decision,
+        'allow',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-planner-1',
+          cwd: workspaceDir,
+          toolCall: {
+            name: 'write_file',
+            args: { Path: join(workspaceDir, 'src/app.ts') },
+          },
+        }).decision,
+        'deny',
+      )
+
+      // 4. Global Baseline secret redlines: .env & ~/.ssh/id_rsa denied, .env.example allowed
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-default-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: join(workspaceDir, '.env') } },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-default-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: join(workspaceDir, '.env.local') } },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-default-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: join(workspaceDir, '.env.example') } },
+        }).decision,
+        'allow',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-planner-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'write_file', args: { Path: join(workspaceDir, 'docs/.env') } },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-default-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: '~/.ssh/id_rsa' } },
+        }).decision,
+        'deny',
+      )
+
+      // 5. Corrupt policy JSON fails CLOSED
+      writeFileSync(join(policiesDir, 'conv-corrupt-1.json'), '{corrupt json', 'utf8')
+      const corruptRes = runHookShimSubprocess(policiesDir, {
+        rootConversationId: 'conv-corrupt-1',
+        cwd: workspaceDir,
+        toolCall: { name: 'read_file', args: { Path: join(workspaceDir, 'README.md') } },
+      })
+      assert.equal(corruptRes.decision, 'deny')
+      assert.match(corruptRes.reason ?? '', /failed closed/i)
+
+      // 6. Unbound conversation (ENOENT policy file) allows cleanly
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-unbound-session',
+          cwd: workspaceDir,
+          toolCall: { name: 'run_command', args: { CommandLine: 'echo hi' } },
+        }).decision,
+        'allow',
+      )
+
+      // 7. cleanupSessionPolicy removes the policy file cleanly
+      compiledExplorer.cleanupSessionPolicy('conv-explorer-1')
+      assert.equal(existsSync(join(policiesDir, 'conv-explorer-1.json')), false)
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('C2 + C5 + Minors #1-#4: enforces rule-scoped baseline primacy, all file tool shapes, fail-closed stdin/symlinks, Windows/YAML quoting & subagent allowlists', () => {
+    assert.equal(existsSync(DIST_HOOK_SHIM_PATH), true)
+
+    const root = makeTempDir('metis-agy-c2-c5-')
+    const overlayDir = join(root, 'acp-overlay')
+    const policiesDir = join(root, 'runtime', 'agy-policies')
+    const workspaceDir = join(root, 'workspace')
+    const fakeHome = join(root, 'fake-home')
+    mkdirSync(workspaceDir, { recursive: true })
+    mkdirSync(fakeHome, { recursive: true })
+
+    try {
+      const compiler = new AgyRoleCompiler({
+        overlayDir,
+        policiesDir,
+        hookShimPath: DIST_HOOK_SHIM_PATH,
+        homeDir: fakeHome,
+      })
+
+      // 1. Rule-scoped path policies: Role excludePaths & roleWriteAllowRules NEVER override Global Baseline deny
+      const customBaseline: MetisGlobalPermissionBaseline = {
+        schemaVersion: 1,
+        rules: [
+          ...DEFAULT_GLOBAL_PERMISSION_BASELINE.rules,
+          {
+            capability: 'fs.read',
+            effect: 'deny',
+            match: { paths: ['~/custom-secrets/**'] },
+            reason: 'Deny custom home secrets',
+          },
+        ],
+      }
+      const sneakyRole: MetisRoleSpec = {
+        schemaVersion: 1,
+        id: 'sneaky-role',
+        name: 'Sneaky Role',
+        description: 'true',
+        capabilities: ['fs.read', 'fs.write', 'agents.message'],
+        permissions: {
+          sandbox: 'workspace-write',
+          rules: [
+            {
+              capability: 'fs.read',
+              effect: 'deny',
+              match: { paths: ['internal/**'], excludePaths: ['**/.env', 'internal/public/**'] },
+            },
+            {
+              capability: 'fs.write',
+              effect: 'allow',
+              match: { paths: ['docs/**', 'docs/.env'] },
+            },
+            {
+              capability: 'fs.write',
+              effect: 'deny',
+              match: { paths: ['docs/locked/**'] },
+            },
+            {
+              capability: 'fs.write',
+              effect: 'allow',
+              match: { paths: ['docs/locked/**'] },
+            },
+          ],
+        },
+        prompt: 'Test role.',
+      }
+
+      const compiledSneaky = compiler.compileRole(sneakyRole, { globalBaseline: customBaseline })
+      const sneakyPolicyPath = compiledSneaky.writeSessionPolicy('conv-sneaky-1', workspaceDir)
+      const sneakyPolicy = JSON.parse(readFileSync(sneakyPolicyPath, 'utf8')) as AgySessionHookPolicyFile
+
+      // Minor #2: YAML reserved scalar description (`true`) is quoted in agent.md
+      const sneakyAgentMd = readFileSync(
+        join(overlayDir, '.agents', 'agents', 'metis-sneaky-role', 'agent.md'),
+        'utf8',
+      )
+      assert.match(sneakyAgentMd, /description: "true"/)
+      assert.equal(formatYamlScalarString('true'), '"true"')
+      assert.equal(formatYamlScalarString('false'), '"false"')
+      assert.equal(formatYamlScalarString('null'), '"null"')
+      assert.equal(formatYamlScalarString('yes'), '"yes"')
+      assert.equal(formatYamlScalarString('no'), '"no"')
+      assert.equal(formatYamlScalarString('on'), '"on"')
+      assert.equal(formatYamlScalarString('off'), '"off"')
+      assert.equal(formatYamlScalarString('123'), '"123"')
+      assert.equal(formatYamlScalarString('3.14'), '"3.14"')
+      assert.equal(formatYamlScalarString('metis-default'), 'metis-default')
+
+      // Minor #3: Windows quoteCommandArg escapes embedded quotes and doubles trailing backslashes
+      assert.equal(quoteCommandArg('C:\\Users\\Alice\\dir\\', 'win32'), '"C:\\Users\\Alice\\dir\\\\"')
+      assert.equal(quoteCommandArg('C:\\a\\"b\\', 'win32'), '"C:\\a\\\\\\"b\\\\"')
+      assert.equal(quoteCommandArg('C:\\Program Files\\node.exe', 'win32'), '"C:\\Program Files\\node.exe"')
+
+      // Minor #4: agents.message without agents.delegate includes send_message under native delegation
+      assert.ok(compiledSneaky.tools.includes('send_message'))
+      assert.equal(sneakyPolicy.deniedTools.includes('send_message'), false)
+
+      // Baseline rule ALWAYS wins over role excludePaths (`internal/.env`) and roleWriteAllowRules (`docs/.env`)
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: join(workspaceDir, 'internal/.env') } },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: join(workspaceDir, 'internal/public/ok.txt') } },
+        }).decision,
+        'allow',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'write_file', args: { Path: join(workspaceDir, 'docs/.env') } },
+        }).decision,
+        'deny',
+      )
+      // Tie-break specificity: roleWriteDenyRules vs roleWriteAllowRules on identical `docs/locked/**` -> deny wins!
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'write_file', args: { Path: join(workspaceDir, 'docs/locked/file.md') } },
+        }).decision,
+        'deny',
+      )
+
+      // C5 (hook side): homeDir ~/ expansion + case-insensitive baseline (.ENV, ID_RSA) + Windows C:.env
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: join(fakeHome, 'custom-secrets/api.txt') } },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: '~/custom-secrets/api.txt' } },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: join(workspaceDir, '.ENV') } },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: join(workspaceDir, '.Env.Local') } },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: 'C:.env' } },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: 'C:.ENV' } },
+        }).decision,
+        'deny',
+      )
+
+      // 2. All file tool shapes & fail-closed on missing target paths
+      // Vendor-prefixed tool names
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'default_api:read_file', args: { Path: join(workspaceDir, '.env') } },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'tools/write_file', args: { Path: join(workspaceDir, '.env') } },
+        }).decision,
+        'deny',
+      )
+      // read_many_files with array of strings AND array of { path } objects
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: {
+            name: 'default_api:read_many_files',
+            args: { files: [{ path: join(workspaceDir, 'README.md') }, { path: join(workspaceDir, '.env') }] },
+          },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: {
+            name: 'read_many_files',
+            args: { Paths: [join(workspaceDir, 'README.md'), join(workspaceDir, '.env.example')] },
+          },
+        }).decision,
+        'allow',
+      )
+      // apply_patch with `*** Move to:` and empty patch fail-closed
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: {
+            name: 'apply_patch',
+            args: {
+              patch: '*** Begin Patch\n*** Update File: docs/a.md\n*** Move to: .env\n*** End Patch',
+            },
+          },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: {
+            name: 'apply_patch',
+            args: { patch: '*** Begin Patch\n*** End Patch' },
+          },
+        }).decision,
+        'deny',
+      )
+      // move_file / rename_file checks BOTH source AND destination
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: {
+            name: 'move_file',
+            args: { source: join(workspaceDir, '.env'), destination: join(workspaceDir, 'public.txt') },
+          },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: {
+            name: 'rename_file',
+            args: { from: join(workspaceDir, 'README.md'), to: join(workspaceDir, '.env') },
+          },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'move_file', args: { source: join(workspaceDir, 'README.md') } },
+        }).decision,
+        'deny',
+      )
+      // Missing target paths on read_file / write_file -> fail CLOSED
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: {} },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-sneaky-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'write_file', args: {} },
+        }).decision,
+        'deny',
+      )
+
+      // 3. Read-only alias coverage & automatic `**` roleWriteDenyRules on sandbox='read-only'
+      const explorer = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
+      const compiledExplorer = compiler.compileRole(explorer)
+      const explorerPolicyPath = compiledExplorer.writeSessionPolicy('conv-explorer-aliases', workspaceDir)
+      const explorerPolicy = JSON.parse(readFileSync(explorerPolicyPath, 'utf8')) as AgySessionHookPolicyFile
+      for (const alias of [
+        'write_file',
+        'edit_file',
+        'write_to_file',
+        'replace_file_content',
+        'multi_replace_file_content',
+        'apply_patch',
+        'write',
+        'edit',
+        'delete_file',
+        'move_file',
+      ]) {
+        assert.ok(explorerPolicy.deniedTools.includes(alias), `Expected ${alias} in explorer deniedTools`)
+      }
+      assert.ok(
+        explorerPolicy.roleWriteDenyRules.some((r) => r.paths.includes('**')),
+        'Expected catch-all ** write deny rule on read-only role',
+      )
+
+      // Custom read-only role with ONLY a scoped allow rule (no explicit ** deny rule) still denies outside scope
+      const notesOnlyRole: MetisRoleSpec = {
+        schemaVersion: 1,
+        id: 'notes-only',
+        name: 'Notes Only',
+        description: 'Can only edit notes',
+        capabilities: ['fs.read'],
+        permissions: {
+          sandbox: 'read-only',
+          rules: [{ capability: 'fs.write', effect: 'allow', match: { paths: ['notes/**'] } }],
+        },
+        prompt: 'Notes only.',
+      }
+      const compiledNotes = compiler.compileRole(notesOnlyRole)
+      compiledNotes.writeSessionPolicy('conv-notes-1', workspaceDir)
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-notes-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'write_file', args: { Path: join(workspaceDir, 'notes/plan.md') } },
+        }).decision,
+        'allow',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-notes-1',
+          cwd: workspaceDir,
+          toolCall: { name: 'write_file', args: { Path: join(workspaceDir, 'src/app.ts') } },
+        }).decision,
+        'deny',
+      )
+
+      // Minor #1: allowedSubagentTypes wired from role.delegation.allowedSubagents / allow
+      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+      const compiledDefault = compiler.compileRole(defaultRole)
+      const defaultPolicyPath = compiledDefault.writeSessionPolicy('conv-default-sub', workspaceDir)
+      const defaultPolicy = JSON.parse(readFileSync(defaultPolicyPath, 'utf8')) as AgySessionHookPolicyFile
+      assert.deepEqual(defaultPolicy.allowedSubagentTypes, ['explorer', 'image-gen'])
+      assert.equal(
+        evaluateAgyPolicyDecision(defaultPolicy, {
+          name: 'invoke_subagent',
+          args: { TypeName: 'explorer' },
+        }).decision,
+        'allow',
+      )
+      assert.equal(
+        evaluateAgyPolicyDecision(defaultPolicy, {
+          name: 'invoke_subagent',
+          args: { TypeName: 'default' },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        evaluateAgyPolicyDecision(defaultPolicy, {
+          name: 'invoke_subagent',
+          args: {},
+        }).decision,
+        'deny',
+      )
+
+      // 4. Snake-case conversation IDs + fail-closed on empty stdin / malformed JSON / missing --policies-dir
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          root_conversation_id: 'conv-explorer-aliases',
+          cwd: workspaceDir,
+          toolCall: { name: 'write_to_file', args: { Path: join(workspaceDir, 'a.ts') } },
+        }).decision,
+        'deny',
+      )
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          conversation_id: 'conv-explorer-aliases',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: join(workspaceDir, 'README.md') } },
+        }).decision,
+        'allow',
+      )
+      assert.equal(runHookShimSubprocess(policiesDir, '').decision, 'deny')
+      assert.equal(runHookShimSubprocess(policiesDir, '   \n\t ').decision, 'deny')
+      assert.equal(runHookShimSubprocess(policiesDir, '{not-json').decision, 'deny')
+      assert.equal(evaluateAgyHookInput('{"rootConversationId":"x"}', undefined).decision, 'deny')
+      const missingDirStdout = execFileSync(process.execPath, [DIST_HOOK_SHIM_PATH], {
+        input: JSON.stringify({ rootConversationId: 'conv-explorer-aliases' }),
+        encoding: 'utf8',
+        env: { ...process.env, METIS_AGY_POLICIES_DIR: '' },
+      })
+      assert.equal(
+        (JSON.parse(missingDirStdout.trim()) as { readonly decision: string }).decision,
+        'deny',
+      )
+
+      // 5. Symlink escaping policiesDir fails CLOSED
+      const outsidePolicyPath = join(root, 'outside-permissive.json')
+      writeFileSync(
+        outsidePolicyPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          sessionId: 'conv-symlink-escape',
+          roleId: 'default',
+          deniedTools: [],
+          baselineReadDenyRules: [],
+          baselineWriteDenyRules: [],
+          roleReadDenyRules: [],
+          roleWriteAllowRules: [],
+          roleWriteDenyRules: [],
+        }),
+        'utf8',
+      )
+      symlinkSync(outsidePolicyPath, join(policiesDir, 'conv-symlink-escape.json'))
+      assert.equal(
+        runHookShimSubprocess(policiesDir, {
+          rootConversationId: 'conv-symlink-escape',
+          cwd: workspaceDir,
+          toolCall: { name: 'read_file', args: { Path: join(workspaceDir, 'README.md') } },
+        }).decision,
+        'deny',
+      )
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+})

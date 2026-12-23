@@ -59,10 +59,12 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
         `missing fetch route registration for ${path}`,
       )
     }
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 24)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 27)
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engines), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.quotas), ['GET', 'POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.mcpCatalog), ['GET', 'POST'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.roles), ['GET', 'PUT', 'DELETE'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.permissionsBaseline), ['GET', 'PUT'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engineAuthStatus), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engineAuthenticate), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engineLogout), ['POST'])
@@ -79,6 +81,7 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionConfig), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionPermission), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionPermissionMode), ['POST'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionGrants), ['GET', 'POST', 'DELETE'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionQuestion), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionArchive), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.sessionRestore), ['POST'])
@@ -121,8 +124,14 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.packs), ['GET', 'POST'])
     assert.deepEqual(registered.get(WORKSPACE_FILE_PATH), ['GET', 'PUT'])
 
-    // Critical lazy-open invariant: apply() must NOT eagerly create ledger.sqlite
+    // Critical lazy-open invariant: apply() must NOT eagerly create ledger.sqlite or Phase 2A dirs
     assert.equal(existsSync(join(dir, 'work', 'ledger.sqlite')), false)
+    assert.equal(existsSync(join(dir, 'roles')), false)
+    assert.equal(existsSync(join(dir, 'acp-overlay')), false)
+    assert.equal(existsSync(join(dir, 'runtime', 'agy-policies')), false)
+    assert.equal(existsSync(join(dir, 'sessions-meta.json')), false)
+    // Verify ctx.metisSessionPolicy is attached for @metis/agent-base
+    assert.equal(typeof (ctx as Record<string, unknown>).metisSessionPolicy, 'object')
   } finally {
     for (const dispose of disposers) dispose()
     if (previousHome === undefined) delete process.env.METIS_HOME

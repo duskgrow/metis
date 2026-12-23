@@ -87,6 +87,7 @@ export interface AcpCreateSessionParams {
   readonly cwd: string
   readonly additionalDirectories?: readonly string[]
   readonly mcpServers?: readonly AcpMcpServerSpec[]
+  readonly meta?: Readonly<Record<string, unknown>>
 }
 
 export interface AcpResumeSessionClientOptions {
@@ -94,6 +95,7 @@ export interface AcpResumeSessionClientOptions {
   readonly additionalDirectories?: readonly string[]
   readonly mcpServers?: readonly AcpMcpServerSpec[]
   readonly replayFromStart?: boolean
+  readonly meta?: Readonly<Record<string, unknown>>
 }
 
 export interface AcpCreateSessionResult {
@@ -220,6 +222,16 @@ function mergeAcpUsage(
 
 function isRec(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+function hasNonEmptyMeta(
+  meta: Readonly<Record<string, unknown>> | undefined,
+): meta is Readonly<Record<string, unknown>> {
+  if (!isRec(meta)) return false
+  for (const key of Object.keys(meta)) {
+    if (meta[key] !== undefined) return true
+  }
+  return false
 }
 
 function str(v: unknown): string | undefined {
@@ -473,6 +485,9 @@ export class AcpClient {
     if (params.additionalDirectories && params.additionalDirectories.length > 0) {
       wireParams.additionalDirectories = [...params.additionalDirectories]
     }
+    if (hasNonEmptyMeta(params.meta)) {
+      wireParams._meta = params.meta
+    }
     const raw = await this.rpc.request('session/new', wireParams)
     if (!isRec(raw) || typeof raw.sessionId !== 'string') {
       throw new JsonRpcError(-32603, 'ACP session/new returned no sessionId')
@@ -556,6 +571,9 @@ export class AcpClient {
     if (isV2 && options.replayFromStart) {
       wireParams.replayFrom = { type: 'start' }
     }
+    if (hasNonEmptyMeta(options.meta)) {
+      wireParams._meta = options.meta
+    }
     return this.rpc.request('session/resume', wireParams)
   }
 
@@ -578,6 +596,10 @@ export class AcpClient {
         params.mcpServers,
         this.capabilitiesValue?.protocolVersion,
       )
+    }
+    const meta = params?.meta
+    if (hasNonEmptyMeta(meta)) {
+      wireParams._meta = meta
     }
     try {
       const raw = await this.rpc.request('session/fork', wireParams)

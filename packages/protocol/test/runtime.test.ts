@@ -123,9 +123,12 @@ import {
   type HostSessionRewindResponse,
   type HostSessionSummary,
   type MetisArtifactUpdateEvent,
+  type MetisCapabilityId,
   type MetisCompactionEvent,
   type MetisCursorUpdateEvent,
   type MetisMessageAttachment,
+  type MetisOnAskPolicy,
+  type MetisPermissionRequestEvent,
   type MetisPlanSnapshot,
   type MetisPromptAttachment,
   type MetisPromptContentPart,
@@ -134,6 +137,7 @@ import {
   type MetisSessionArtifactKind,
   type MetisSessionArtifactSource,
   type MetisSessionEvent,
+  type MetisSessionGrant,
   type MetisSessionUsage,
   type MetisSubagentEvent,
   type MetisSystemNoticeEvent,
@@ -141,17 +145,20 @@ import {
   type MetisUsageEvent,
   type MetisUserMessageEvent,
   type ProviderQuotaSnapshot,
+  type SlashCommandExecuteResult,
   type SlashCommandStatePatch,
 } from '../dist/index.js'
 
 describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
   it('exposes the canonical permission mode list and route constants', () => {
     assert.deepEqual(HOST_PERMISSION_MODES, ['plan', 'default', 'auto-edit', 'full-access'])
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 24)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 27)
     assert.deepEqual(METIS_RUNTIME_ROUTES, {
       engines: '/api/metis/runtime/engines',
       quotas: '/api/metis/runtime/quotas',
       mcpCatalog: '/api/metis/runtime/mcp',
+      roles: '/api/metis/runtime/roles',
+      permissionsBaseline: '/api/metis/runtime/permissions',
       engineAuthStatus: '/api/metis/runtime/auth/status',
       engineAuthenticate: '/api/metis/runtime/auth/login',
       engineLogout: '/api/metis/runtime/auth/logout',
@@ -164,6 +171,7 @@ describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
       sessionConfig: '/api/metis/sessions/config',
       sessionPermissionMode: '/api/metis/sessions/permission-mode',
       sessionPermission: '/api/metis/sessions/permission',
+      sessionGrants: '/api/metis/sessions/grants',
       sessionQuestion: '/api/metis/sessions/question',
       sessionAttachment: '/api/metis/sessions/attachment',
       sessionArchive: '/api/metis/sessions/archive',
@@ -1996,5 +2004,92 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
       status: 'done',
     }
     assert.equal(mcpEv.mcpSemanticKind, 'read')
+  })
+
+  it('supports Wave 2A role, session grant, strict permission metadata, and /compact rollover fields', async () => {
+    const runtimeMod = await import('../dist/runtime.js')
+    assert.equal(typeof runtimeMod.parseRoleMarkdown, 'function')
+    assert.equal(typeof runtimeMod.evaluateMetisPermission, 'function')
+    assert.equal(typeof runtimeMod.splitShellSubcommandsDetailed, 'function')
+    assert.equal(typeof runtimeMod.escapeCommandPatternLiteral, 'function')
+    assert.equal(typeof runtimeMod.escapeGlobLiteral, 'function')
+    assert.equal(METIS_RUNTIME_ROUTES.roles, '/api/metis/runtime/roles')
+    assert.equal(METIS_RUNTIME_ROUTES.permissionsBaseline, '/api/metis/runtime/permissions')
+    assert.equal(METIS_RUNTIME_ROUTES.sessionGrants, '/api/metis/sessions/grants')
+
+    const compactResult: SlashCommandExecuteResult = {
+      outcome: 'executed',
+      commandName: 'compact',
+      message: 'Session compacted into a fresh rollover session.',
+      sessionId: 'sess-new-2',
+      previousSessionId: 'sess-old-1',
+      compactedSummary: 'Preserved architecture decisions and pending review fixes.',
+    }
+    assert.equal(compactResult.sessionId, 'sess-new-2')
+    assert.equal(compactResult.previousSessionId, 'sess-old-1')
+    assert.equal(
+      compactResult.compactedSummary,
+      'Preserved architecture decisions and pending review fixes.',
+    )
+
+    const onAsk: MetisOnAskPolicy = 'deny'
+    const createReq: HostCreateSessionRequest = {
+      cwd: '/workspace',
+      roleId: 'reviewer',
+      onAsk,
+    }
+    assert.equal(createReq.roleId, 'reviewer')
+    assert.equal(createReq.onAsk, 'deny')
+
+    const cap: MetisCapabilityId = 'terminal.exec'
+    const grant: MetisSessionGrant = {
+      id: 'g-1',
+      capability: cap,
+      scopeKey: 'cmd:pnpm test',
+      label: 'Allow pnpm test',
+      match: { commands: ['pnpm test'] },
+      createdAt: '2026-12-23T10:00:00Z',
+    }
+    const pendingPerm: HostPendingPermissionSummary = {
+      requestId: 'req-strict-1',
+      toolName: 'bash',
+      command: 'git push --force origin main',
+      strict: true,
+      capability: cap,
+    }
+    const summary: HostSessionSummary = {
+      sessionId: 's-role-1',
+      engineId: 'dsh',
+      protocol: 'dsh',
+      cwd: '/workspace',
+      state: 'approval',
+      archived: false,
+      roleId: 'coder',
+      roleName: 'Coder',
+      sessionGrants: [grant],
+      pendingPermissions: [pendingPerm],
+      capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES,
+    }
+    assert.equal(summary.roleId, 'coder')
+    assert.equal(summary.roleName, 'Coder')
+    assert.equal(summary.sessionGrants?.[0]?.id, 'g-1')
+    assert.equal(summary.pendingPermissions?.[0]?.strict, true)
+    assert.equal(summary.pendingPermissions?.[0]?.capability, 'terminal.exec')
+
+    const permEv: MetisPermissionRequestEvent = {
+      seq: 12,
+      sessionId: 's-role-1',
+      protocol: 'dsh',
+      timestampMs: 1_200,
+      kind: 'permission_request',
+      requestId: 'req-strict-1',
+      toolName: 'bash',
+      command: 'git push --force origin main',
+      risk: 'high',
+      strict: true,
+      capability: 'terminal.exec',
+    }
+    assert.equal(permEv.strict, true)
+    assert.equal(permEv.capability, 'terminal.exec')
   })
 })

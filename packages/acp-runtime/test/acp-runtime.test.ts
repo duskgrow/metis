@@ -21,6 +21,7 @@ import {
   toWireMcpServers,
   validateMcpBudget,
   type AcpResumeSessionClientOptions,
+  type AcpSpawnCommand,
   type AcpTransport,
   type ManagedChildProcess,
   type NormalizedSessionEvent,
@@ -2732,6 +2733,574 @@ describe('packages/acp-runtime Wave 1C agy 1.6.2 alignment, _meta, stdio wire, r
         process.env.METIS_HOME = prevMetisHome
       }
       safeRemoveTree(tempRoot)
+    }
+  })
+})
+
+describe('packages/acp-runtime Wave 2A-1B _meta, per-profile extraArgs pooling & delegated turn anti-deadlock', () => {
+  it('sends wire _meta in AcpClient createSession, resumeSession, and forkSession only when non-empty', async () => {
+    const capturedNew: Record<string, unknown>[] = []
+    const capturedResume: Record<string, unknown>[] = []
+    const capturedFork: Record<string, unknown>[] = []
+    let seq = 0
+
+    const peer = createMockAgentPeer((msg, p) => {
+      if (msg.method === 'initialize') {
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: agy162Fixture.initializeV1Response,
+        })
+      } else if (msg.method === 'session/new') {
+        capturedNew.push(msg.params as Record<string, unknown>)
+        p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `sid-new-${++seq}`, configOptions: [] } })
+      } else if (msg.method === 'session/resume') {
+        capturedResume.push(msg.params as Record<string, unknown>)
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { sessionId: (msg.params as { sessionId: string }).sessionId, configOptions: [] },
+        })
+      } else if (msg.method === 'session/fork') {
+        capturedFork.push(msg.params as Record<string, unknown>)
+        p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `sid-fork-${++seq}` } })
+      }
+    })
+
+    const meta = {
+      antigravity: {
+        eagerMcpServers: ['metis'],
+        systemPrompt: { append: 'Always verify tests before finishing.' },
+      },
+    }
+
+    const client = new AcpClient({ transport: peer.transport })
+    try {
+      await client.initialize({ preferredVersion: 1 })
+
+      // session/new: with meta, without meta, empty {}, all-undefined {}
+      await client.createSession({ cwd: '/repo/a', meta })
+      await client.createSession({ cwd: '/repo/b' })
+      await client.createSession({ cwd: '/repo/c', meta: {} })
+      await client.createSession({ cwd: '/repo/d', meta: { ignored: undefined } })
+
+      assert.deepEqual(capturedNew[0]?._meta, meta)
+      assert.equal('_meta' in (capturedNew[1] ?? {}), false)
+      assert.equal('_meta' in (capturedNew[2] ?? {}), false)
+      assert.equal('_meta' in (capturedNew[3] ?? {}), false)
+
+      // session/resume: with meta, without meta, empty {}, legacy boolean
+      await client.resumeSession('sid-new-1', { cwd: '/repo/a', meta })
+      await client.resumeSession('sid-new-1', { cwd: '/repo/b' })
+      await client.resumeSession('sid-new-1', { cwd: '/repo/c', meta: {} })
+      await client.resumeSession('sid-new-1', true)
+
+      assert.deepEqual(capturedResume[0]?._meta, meta)
+      assert.equal('_meta' in (capturedResume[1] ?? {}), false)
+      assert.equal('_meta' in (capturedResume[2] ?? {}), false)
+      assert.equal('_meta' in (capturedResume[3] ?? {}), false)
+
+      // session/fork: with meta, without meta, empty {}
+      await client.forkSession('sid-new-1', { cwd: '/repo/a', meta })
+      await client.forkSession('sid-new-1', { cwd: '/repo/b' })
+      await client.forkSession('sid-new-1', { cwd: '/repo/c', meta: {} })
+
+      assert.deepEqual(capturedFork[0]?._meta, meta)
+      assert.equal('_meta' in (capturedFork[1] ?? {}), false)
+      assert.equal('_meta' in (capturedFork[2] ?? {}), false)
+    } finally {
+      client.close()
+    }
+  })
+
+  it('forwards _meta through AcpSupervisor openSession, resumeSession (happy path & fallbacks), and forkSession', async () => {
+    const capturedNew: Array<{ readonly args: readonly string[]; readonly params: Record<string, unknown> }> = []
+    const capturedResume: Array<{ readonly args: readonly string[]; readonly params: Record<string, unknown> }> = []
+    const capturedFork: Record<string, unknown>[] = []
+    let resumeMode: 'ok' | 'rpc_error' | 'close_connection' = 'ok'
+    let seq = 0
+
+    const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
+      spawnImpl: (spec) => {
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: agy162Fixture.initializeV1Response,
+            })
+          } else if (msg.method === 'session/new') {
+            capturedNew.push({ args: spec.args, params: msg.params as Record<string, unknown> })
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `sup-new-${++seq}`, configOptions: [] } })
+          } else if (msg.method === 'session/resume') {
+            capturedResume.push({ args: spec.args, params: msg.params as Record<string, unknown> })
+            if (resumeMode === 'ok') {
+              p.send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { sessionId: (msg.params as { sessionId: string }).sessionId, configOptions: [] },
+              })
+            } else if (resumeMode === 'rpc_error') {
+              p.send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                error: { code: -32001, message: 'Session expired' },
+              })
+            } else {
+              // Simulate transport drop during session/resume
+              peer.transport.dispose()
+            }
+          } else if (msg.method === 'session/fork') {
+            capturedFork.push(msg.params as Record<string, unknown>)
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `sup-fork-${++seq}` } })
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+        })
+        return peer.child
+      },
+    })
+
+    const meta = {
+      antigravity: {
+        eagerMcpServers: ['metis'],
+        systemPrompt: { append: 'Metis delegated worker instructions.' },
+      },
+    }
+
+    try {
+      // 1. openSession with and without meta
+      await supervisor.openSession('open-with-meta', AGY_DRIVER, { cwd: '/repo/1', meta })
+      await supervisor.openSession('open-no-meta', AGY_DRIVER, { cwd: '/repo/2' })
+      assert.deepEqual(capturedNew[0]?.params._meta, meta)
+      assert.equal('_meta' in (capturedNew[1]?.params ?? {}), false)
+
+      // 2. forkSession with and without meta
+      await supervisor.forkSession('open-with-meta', {
+        cwd: '/repo/1',
+        newSessionKey: 'fork-with-meta',
+        meta,
+      })
+      await supervisor.forkSession('open-with-meta', {
+        cwd: '/repo/1',
+        newSessionKey: 'fork-no-meta',
+      })
+      assert.deepEqual(capturedFork[0]?._meta, meta)
+      assert.equal('_meta' in (capturedFork[1] ?? {}), false)
+
+      // 3. resumeSession happy path with meta
+      resumeMode = 'ok'
+      const resumedOk = await supervisor.resumeSession('res-ok', AGY_DRIVER, {
+        cwd: '/repo/3',
+        driverSessionId: 'drv-res-ok',
+        meta,
+      })
+      assert.equal(resumedOk.resumed, true)
+      assert.deepEqual(capturedResume[0]?.params._meta, meta)
+
+      // 4. resumeSession fallback to session/new on RPC error preserves meta
+      resumeMode = 'rpc_error'
+      const resumedFallback = await supervisor.resumeSession('res-fallback', AGY_DRIVER, {
+        cwd: '/repo/4',
+        driverSessionId: 'drv-res-expired',
+        meta,
+      })
+      assert.equal(resumedFallback.resumed, false)
+      assert.deepEqual(capturedResume[1]?.params._meta, meta)
+      assert.deepEqual(capturedNew[2]?.params._meta, meta)
+
+      // 5. resumeSession fallback when connection drops mid-resume preserves both meta & extraArgs
+      resumeMode = 'close_connection'
+      const resumedAfterCrash = await supervisor.resumeSession('res-crash-fallback', AGY_DRIVER, {
+        cwd: '/repo/5',
+        driverSessionId: 'drv-res-crash',
+        extraArgs: ['--agent', 'metis-coder'],
+        meta,
+      })
+      assert.equal(resumedAfterCrash.resumed, false)
+      assert.deepEqual(capturedResume[2]?.args, ['acp', '--agent', 'metis-coder'])
+      assert.deepEqual(capturedResume[2]?.params._meta, meta)
+      assert.deepEqual(capturedNew[3]?.args, ['acp', '--agent', 'metis-coder'])
+      assert.deepEqual(capturedNew[3]?.params._meta, meta)
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('appends extraArgs in buildSpawnSpec before outer sandbox wrapping while stripping --sandbox', () => {
+    const driver = createCustomAcpDriver({
+      id: 'sandboxed-agy',
+      displayName: 'Sandboxed AGY',
+      command: 'agy',
+      args: ['acp', '--sandbox'],
+    })
+
+    const plain = buildSpawnSpec(driver, { extraArgs: ['--agent', 'metis-coder'] })
+    assert.deepEqual(plain.args, ['acp', '--sandbox', '--agent', 'metis-coder'])
+
+    const wrapped = buildSpawnSpec(driver, {
+      extraArgs: ['--agent', 'metis-coder', '--sandbox'],
+      cwd: '/repo',
+      sandbox: { mode: 'workspace-write', cwd: '/repo' },
+      sandboxWrapper: (spec, sb) => ({
+        command: 'bwrap',
+        args: ['--bind', sb.cwd, sb.cwd, '--', spec.command, ...spec.args],
+        cwd: spec.cwd,
+      }),
+    })
+    assert.equal(wrapped.command, 'bwrap')
+    assert.deepEqual(wrapped.args, [
+      '--bind',
+      '/repo',
+      '/repo',
+      '--',
+      'agy',
+      'acp',
+      '--agent',
+      'metis-coder',
+    ])
+  })
+
+  it('pools shared connections per extraArgs profile, multiplexes within same profile, and isolates auth/options probes from custom profiles', async () => {
+    interface SpawnedRecord {
+      readonly spec: AcpSpawnCommand
+      readonly peer: MockAgentPeer
+      readonly methods: string[]
+    }
+    const spawned: SpawnedRecord[] = []
+    let sidSeq = 0
+
+    const supervisor = new AcpSupervisor({
+      sharedSpawnCwd: testSharedSpawnCwd,
+      spawnImpl: (spec) => {
+        const methods: string[] = []
+        const peer = createMockAgentPeer((msg, p) => {
+          if (typeof msg.method === 'string') {
+            methods.push(msg.method)
+          }
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 2,
+                info: { name: 'agy-mock', version: '1.6.2' },
+                capabilities: {
+                  session: { close: {}, resume: {}, options: {} },
+                  auth: { status: {}, logout: {} },
+                },
+                authMethods: [{ id: 'oauth', name: 'OAuth', type: 'agent' }],
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `pool-sid-${++sidSeq}`, configOptions: [] } })
+          } else if (msg.method === 'session/resume') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { sessionId: (msg.params as { sessionId: string }).sessionId, configOptions: [] },
+            })
+          } else if (msg.method === 'auth/status') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { state: 'authenticated', accounts: [] } })
+          } else if (msg.method === 'auth/login') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } })
+          } else if (msg.method === 'auth/logout') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } })
+          } else if (msg.method === 'session/options') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [] } })
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+        })
+        spawned.push({ spec, peer, methods })
+        return peer.child
+      },
+    })
+
+    try {
+      // 1. Custom profile 1: metis-image-gen
+      await supervisor.openSession('img-1', AGY_DRIVER, {
+        cwd: '/repo/img',
+        extraArgs: ['--agent', 'metis-image-gen'],
+      })
+      assert.equal(spawned.length, 1)
+      assert.deepEqual(spawned[0]?.spec.args, ['acp', '--agent', 'metis-image-gen'])
+
+      // 2. Custom profile 2: metis-coder (2 sessions + 1 resume multiplex on one separate process)
+      await supervisor.openSession('coder-1', AGY_DRIVER, {
+        cwd: '/repo/code-a',
+        extraArgs: ['--agent', 'metis-coder'],
+      })
+      await supervisor.openSession('coder-2', AGY_DRIVER, {
+        cwd: '/repo/code-b',
+        extraArgs: ['--agent', 'metis-coder'],
+      })
+      await supervisor.resumeSession('coder-3', AGY_DRIVER, {
+        cwd: '/repo/code-c',
+        driverSessionId: 'drv-coder-existing',
+        extraArgs: ['--agent', 'metis-coder'],
+      })
+      assert.equal(spawned.length, 2)
+      assert.deepEqual(spawned[1]?.spec.args, ['acp', '--agent', 'metis-coder'])
+      assert.equal(supervisor.activeConnectionCount, 2)
+      assert.equal(supervisor.activeSessionCount, 4)
+
+      // 3. Generic auth/* and session/options probes must NOT reuse custom-profile connections
+      const authStatus = await supervisor.getAuthStatus(AGY_DRIVER)
+      assert.equal(authStatus.state, 'authenticated')
+      assert.equal(spawned.length, 3)
+      assert.deepEqual(spawned[2]?.spec.args, ['acp'])
+      assert.equal(spawned[2]?.peer.killed.value, true)
+
+      const authLogin = await supervisor.authenticate(AGY_DRIVER, 'oauth')
+      assert.equal(authLogin.ok, true)
+      assert.equal(spawned.length, 4)
+      assert.deepEqual(spawned[3]?.spec.args, ['acp'])
+      assert.equal(spawned[3]?.peer.killed.value, true)
+
+      const sessionOpts = await supervisor.getSessionOptions(AGY_DRIVER, { cwd: '/repo/probe' })
+      assert.equal(sessionOpts.supported, true)
+      assert.equal(spawned.length, 5)
+      assert.deepEqual(spawned[4]?.spec.args, ['acp'])
+      assert.equal(spawned[4]?.peer.killed.value, true)
+
+      // Neither custom-profile connection ever received auth/* or session/options
+      assert.equal(spawned[0]?.methods.some((m) => m.startsWith('auth/') || m === 'session/options'), false)
+      assert.equal(spawned[1]?.methods.some((m) => m.startsWith('auth/') || m === 'session/options'), false)
+      assert.equal(spawned[0]?.peer.killed.value, false)
+      assert.equal(spawned[1]?.peer.killed.value, false)
+
+      // 4. Default profile (omitted extraArgs and explicit empty []) share a single third pooled process
+      await supervisor.openSession('default-1', AGY_DRIVER, { cwd: '/repo/def-1' })
+      await supervisor.openSession('default-2', AGY_DRIVER, { cwd: '/repo/def-2', extraArgs: [] })
+      assert.equal(spawned.length, 6)
+      assert.deepEqual(spawned[5]?.spec.args, ['acp'])
+      assert.equal(supervisor.activeConnectionCount, 3)
+      assert.equal(supervisor.activeSessionCount, 6)
+
+      // 5. Now that a default connection is live, generic auth/* & session/options reuse it without spawning
+      await supervisor.getAuthStatus(AGY_DRIVER)
+      await supervisor.getSessionOptions(AGY_DRIVER, { cwd: '/repo/def-1' })
+      assert.equal(spawned.length, 6)
+      assert.equal(spawned[5]?.methods.includes('auth/status'), true)
+      assert.equal(spawned[5]?.methods.includes('session/options'), true)
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('prevents parent-child turn deadlock via separate delegated turn concurrency pool', async () => {
+    const pendingBySession = new Map<string, () => void>()
+    const startedOrder: string[] = []
+    let parentTurnStartedResolve!: () => void
+    const parentTurnStarted = new Promise<void>((resolve) => {
+      parentTurnStartedResolve = resolve
+    })
+    let childTurnStartedResolve!: () => void
+    const childTurnStarted = new Promise<void>((resolve) => {
+      childTurnStartedResolve = resolve
+    })
+
+    const supervisor = new AcpSupervisor({
+      maxConcurrentTurns: 1,
+      sharedSpawnCwd: testSharedSpawnCwd,
+      spawnImpl: () => {
+        let nextSid = 0
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 2,
+                info: { name: 'delegation-mock', version: '2.0.0' },
+                capabilities: { session: { close: {} } },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `del-sid-${++nextSid}` } })
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          } else if (msg.method === 'session/prompt') {
+            const params = msg.params as { sessionId: string; prompt: Array<{ text?: string }> }
+            const label = params.prompt[0]?.text ?? params.sessionId
+            startedOrder.push(label)
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { messageId: `msg-${label}` } })
+
+            const finish = () => {
+              p.send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: params.sessionId,
+                  update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+                },
+              })
+            }
+            pendingBySession.set(label, finish)
+
+            if (label === 'parent-1') {
+              parentTurnStartedResolve()
+              // Synchronously delegate a child turn while holding the sole parent turn slot!
+              void supervisor
+                .sendPrompt('child-1', [{ type: 'text', text: 'child-1' }], { isDelegatedTurn: true })
+                .then(() => {
+                  // Only complete parent-1 AFTER child-1 has finished.
+                  pendingBySession.get('parent-1')?.()
+                })
+            } else if (label === 'child-1') {
+              childTurnStartedResolve()
+            }
+          }
+        })
+        return peer.child
+      },
+    })
+
+    try {
+      await supervisor.openSession('parent-1', AGY_DRIVER, { cwd: '/repo/p1' })
+      await supervisor.openSession('parent-2', AGY_DRIVER, { cwd: '/repo/p2' })
+      await supervisor.openSession('child-1', AGY_DRIVER, { cwd: '/repo/c1' })
+
+      const parent1Promise = supervisor.sendPrompt('parent-1', [{ type: 'text', text: 'parent-1' }])
+      await parentTurnStarted
+
+      // Queue a second top-level parent turn: it must wait on userTurnPool (maxConcurrentTurns: 1)
+      const parent2Promise = supervisor.sendPrompt('parent-2', [{ type: 'text', text: 'parent-2' }])
+
+      // Child turn initiated from inside parent-1 must acquire a delegated slot without deadlocking!
+      await Promise.race([
+        childTurnStarted,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Deadlock: delegated child turn never started')), 2_000),
+        ),
+      ])
+
+      assert.equal(supervisor.runningTurnCount, 1)
+      assert.equal(supervisor.queuedTurnCount, 1)
+      assert.equal(supervisor.runningDelegatedTurnCount, 1)
+      assert.equal(supervisor.queuedDelegatedTurnCount, 0)
+      assert.deepEqual(startedOrder, ['parent-1', 'child-1'])
+
+      // Finish child-1 -> unblocks parent-1 -> dequeues parent-2
+      pendingBySession.get('child-1')?.()
+      const parent1Res = await parent1Promise
+      assert.equal(parent1Res.stopReason, 'end_turn')
+
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(supervisor.runningTurnCount, 1)
+      assert.equal(supervisor.queuedTurnCount, 0)
+      assert.equal(supervisor.runningDelegatedTurnCount, 0)
+      assert.deepEqual(startedOrder, ['parent-1', 'child-1', 'parent-2'])
+
+      pendingBySession.get('parent-2')?.()
+      const parent2Res = await parent2Promise
+      assert.equal(parent2Res.stopReason, 'end_turn')
+      assert.equal(supervisor.runningTurnCount, 0)
+      assert.equal(supervisor.queuedTurnCount, 0)
+      assert.equal(supervisor.runningDelegatedTurnCount, 0)
+      assert.equal(supervisor.queuedDelegatedTurnCount, 0)
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('enforces maxConcurrentDelegatedTurns FIFO limit, abort while queued, and dispose rejection', async () => {
+    const pendingFinish = new Map<string, () => void>()
+    const started: string[] = []
+
+    const supervisor = new AcpSupervisor({
+      maxConcurrentTurns: 1,
+      maxConcurrentDelegatedTurns: 2,
+      sharedSpawnCwd: testSharedSpawnCwd,
+      spawnImpl: () => {
+        let nextSid = 0
+        const peer = createMockAgentPeer((msg, p) => {
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 2,
+                info: { name: 'delegated-pool-mock', version: '2.0.0' },
+                capabilities: { session: { close: {} } },
+              },
+            })
+          } else if (msg.method === 'session/new') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `dp-sid-${++nextSid}` } })
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          } else if (msg.method === 'session/prompt') {
+            const params = msg.params as { sessionId: string; prompt: Array<{ text?: string }> }
+            const label = params.prompt[0]?.text ?? params.sessionId
+            started.push(label)
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { messageId: `msg-${label}` } })
+            pendingFinish.set(label, () => {
+              p.send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: params.sessionId,
+                  update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+                },
+              })
+            })
+          }
+        })
+        return peer.child
+      },
+    })
+
+    try {
+      for (const key of ['d1', 'd2', 'd3', 'd4', 'd5']) {
+        await supervisor.openSession(key, AGY_DRIVER, { cwd: `/repo/${key}` })
+      }
+
+      const d1 = supervisor.sendPrompt('d1', [{ type: 'text', text: 'd1' }], { isDelegatedTurn: true })
+      const d2 = supervisor.sendPrompt('d2', [{ type: 'text', text: 'd2' }], { isDelegatedTurn: true })
+      const abortD3 = new AbortController()
+      const d3 = supervisor.sendPrompt('d3', [{ type: 'text', text: 'd3' }], {
+        isDelegatedTurn: true,
+        signal: abortD3.signal,
+      })
+      const d4 = supervisor.sendPrompt('d4', [{ type: 'text', text: 'd4' }], { isDelegatedTurn: true })
+
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(supervisor.runningDelegatedTurnCount, 2)
+      assert.equal(supervisor.queuedDelegatedTurnCount, 2)
+      assert.deepEqual(started, ['d1', 'd2'])
+
+      // Abort d3 while queued -> rejects cleanly with -32800 and leaves d4 next in FIFO order
+      abortD3.abort()
+      await assert.rejects(
+        () => d3,
+        (err: unknown) => err instanceof JsonRpcError && err.code === -32800,
+      )
+      assert.equal(supervisor.queuedDelegatedTurnCount, 1)
+
+      // Finish d1 -> d4 dequeues immediately
+      pendingFinish.get('d1')?.()
+      await d1
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(supervisor.runningDelegatedTurnCount, 2)
+      assert.equal(supervisor.queuedDelegatedTurnCount, 0)
+      assert.deepEqual(started, ['d1', 'd2', 'd4'])
+
+      // Queue d5 and dispose supervisor while d5 is queued -> rejects with -32099
+      const d5 = supervisor.sendPrompt('d5', [{ type: 'text', text: 'd5' }], { isDelegatedTurn: true })
+      await new Promise((r) => setTimeout(r, 10))
+      assert.equal(supervisor.queuedDelegatedTurnCount, 1)
+
+      const disposePromise = supervisor.dispose()
+      await assert.rejects(
+        () => d5,
+        (err: unknown) => err instanceof JsonRpcError && err.code === -32099,
+      )
+      await Promise.allSettled([d2, d4])
+      await disposePromise
+    } finally {
+      await supervisor.dispose()
     }
   })
 })

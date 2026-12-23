@@ -44,6 +44,7 @@ export type AcpSpawnFn = (spec: AcpSpawnCommand) => ManagedChildProcess
 
 export interface AcpSupervisorOptions {
   readonly maxConcurrentTurns?: number
+  readonly maxConcurrentDelegatedTurns?: number
   readonly idleTimeoutMs?: number
   readonly sharedSpawnCwd?: string
   readonly now?: () => number
@@ -82,6 +83,7 @@ export function getChildSessionKey(driverId: string, childDriverSessionId: strin
 
 export interface AcpOpenSessionParams extends AcpCreateSessionParams {
   readonly commandOverride?: string
+  readonly extraArgs?: readonly string[]
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly sandbox?: AcpSandboxSpec
   readonly preferredProtocolVersion?: 1 | 2
@@ -101,6 +103,7 @@ export interface AcpResumeSessionResult {
 export interface AcpGetSessionOptionsParams extends AcpSessionOptionsParams {
   readonly sessionKey?: string
   readonly commandOverride?: string
+  readonly extraArgs?: readonly string[]
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly sandbox?: AcpSandboxSpec
   readonly preferredProtocolVersion?: 1 | 2
@@ -110,9 +113,16 @@ export interface AcpAuthCommandOptions {
   readonly sessionKey?: string
   readonly cwd?: string
   readonly commandOverride?: string
+  readonly extraArgs?: readonly string[]
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly sandbox?: AcpSandboxSpec
   readonly preferredProtocolVersion?: 1 | 2
+}
+
+export interface AcpSupervisorSendPromptOptions {
+  readonly idempotencyKey?: string
+  readonly signal?: AbortSignal
+  readonly isDelegatedTurn?: boolean
 }
 
 export interface AcpSupervisorForkSessionParams extends AcpForkSessionParams {
@@ -174,6 +184,16 @@ interface QueuedTurn {
   readonly onAbort?: () => void
 }
 
+interface TurnConcurrencyPool {
+  readonly limit: number
+  active: number
+  readonly queue: QueuedTurn[]
+}
+
+function normalizeExtraArgs(extraArgs?: readonly string[]): readonly string[] {
+  return extraArgs && extraArgs.length > 0 ? [...extraArgs] : []
+}
+
 function defaultSpawn(spec: AcpSpawnCommand): ManagedChildProcess {
   const child = spawn(spec.command, [...spec.args], {
     cwd: spec.cwd,
@@ -200,6 +220,7 @@ export function buildSpawnSpec(
   driver: AcpEngineDriver,
   options: {
     readonly commandOverride?: string
+    readonly extraArgs?: readonly string[]
     readonly cwd?: string
     readonly env?: Readonly<Record<string, string | undefined>>
     readonly sandbox?: AcpSandboxSpec
@@ -208,9 +229,11 @@ export function buildSpawnSpec(
 ): AcpSpawnCommand {
   const command = options.commandOverride?.trim() || driver.command
   const useOuterSandbox = options.sandbox !== undefined && options.sandbox.mode !== 'off'
+  const extraArgs = normalizeExtraArgs(options.extraArgs)
+  const combinedArgs = extraArgs.length > 0 ? [...driver.args, ...extraArgs] : [...driver.args]
   const args = useOuterSandbox
-    ? driver.args.filter((arg) => arg !== '--sandbox')
-    : [...driver.args]
+    ? combinedArgs.filter((arg) => arg !== '--sandbox')
+    : combinedArgs
 
   const baseSpec: AcpSpawnCommand = {
     command,
@@ -234,6 +257,7 @@ export function buildSpawnSpec(
  */
 export class AcpSupervisor {
   private readonly maxConcurrentTurns: number
+  private readonly maxConcurrentDelegatedTurns: number
   private readonly idleTimeoutMs: number
   private readonly sharedSpawnCwd?: string
   private readonly now: () => number
@@ -253,11 +277,17 @@ export class AcpSupervisor {
   private readonly turnControllers = new Map<string, Set<AbortController>>()
   private connectionSeq = 0
   private disposed = false
-  private activeTurnCount = 0
-  private readonly turnQueue: QueuedTurn[] = []
+  private readonly userTurnPool: TurnConcurrencyPool
+  private readonly delegatedTurnPool: TurnConcurrencyPool
 
   constructor(options: AcpSupervisorOptions = {}) {
     this.maxConcurrentTurns = Math.max(1, options.maxConcurrentTurns ?? 3)
+    this.maxConcurrentDelegatedTurns = Math.max(
+      1,
+      options.maxConcurrentDelegatedTurns ?? Math.max(6, this.maxConcurrentTurns * 2),
+    )
+    this.userTurnPool = { limit: this.maxConcurrentTurns, active: 0, queue: [] }
+    this.delegatedTurnPool = { limit: this.maxConcurrentDelegatedTurns, active: 0, queue: [] }
     this.idleTimeoutMs = options.idleTimeoutMs ?? 15 * 60 * 1000
     this.sharedSpawnCwd = options.sharedSpawnCwd
     this.now = options.now ?? (() => Date.now())
@@ -322,11 +352,19 @@ export class AcpSupervisor {
   }
 
   get runningTurnCount(): number {
-    return this.activeTurnCount
+    return this.userTurnPool.active
   }
 
   get queuedTurnCount(): number {
-    return this.turnQueue.length
+    return this.userTurnPool.queue.length
+  }
+
+  get runningDelegatedTurnCount(): number {
+    return this.delegatedTurnPool.active
+  }
+
+  get queuedDelegatedTurnCount(): number {
+    return this.delegatedTurnPool.queue.length
   }
 
   getSession(sessionKey: string): ManagedAcpSession | undefined {
@@ -360,10 +398,12 @@ export class AcpSupervisor {
       }
     }
 
+    const extraArgs = normalizeExtraArgs(params.extraArgs)
     const openParams: AcpOpenSessionParams = {
       cwd: params.cwd ?? this.resolveSharedSpawnCwd(params.env),
       ...(params.additionalDirectories ? { additionalDirectories: params.additionalDirectories } : {}),
       ...(params.commandOverride ? { commandOverride: params.commandOverride } : {}),
+      ...(extraArgs.length > 0 ? { extraArgs } : {}),
       ...(params.env ? { env: params.env } : {}),
       ...(params.sandbox ? { sandbox: params.sandbox } : {}),
       ...(params.preferredProtocolVersion !== undefined
@@ -412,8 +452,10 @@ export class AcpSupervisor {
       }
     }
 
+    const extraArgs = normalizeExtraArgs(options.extraArgs)
     const hasCustomSpawnOverrides =
       options.commandOverride !== undefined ||
+      extraArgs.length > 0 ||
       options.env !== undefined ||
       (options.sandbox !== undefined && options.sandbox.mode !== 'off') ||
       options.preferredProtocolVersion !== undefined
@@ -439,6 +481,7 @@ export class AcpSupervisor {
     const openParams: AcpOpenSessionParams = {
       cwd: options.cwd ?? this.resolveSharedSpawnCwd(options.env),
       ...(options.commandOverride ? { commandOverride: options.commandOverride } : {}),
+      ...(extraArgs.length > 0 ? { extraArgs } : {}),
       ...(options.env ? { env: options.env } : {}),
       ...(options.sandbox ? { sandbox: options.sandbox } : {}),
       ...(options.preferredProtocolVersion !== undefined
@@ -541,6 +584,7 @@ export class AcpSupervisor {
               ? { additionalDirectories: params.additionalDirectories }
               : {}),
             ...(params.mcpServers !== undefined ? { mcpServers: params.mcpServers } : {}),
+            ...(params.meta !== undefined ? { meta: params.meta } : {}),
           }
         : undefined
       const result = await session.client.forkSession(session.sessionId, forkParams)
@@ -605,6 +649,7 @@ export class AcpSupervisor {
         cwd: params.cwd,
         additionalDirectories: params.additionalDirectories,
         mcpServers: params.mcpServers,
+        ...(params.meta !== undefined ? { meta: params.meta } : {}),
       })
       if (connection.closed || connection.client.isClosed) {
         throw new JsonRpcError(-32099, 'ACP connection closed before session registration')
@@ -663,6 +708,7 @@ export class AcpSupervisor {
               : {}),
             mcpServers: params.mcpServers ?? [],
             replayFromStart: params.replayFromStart ?? false,
+            ...(params.meta !== undefined ? { meta: params.meta } : {}),
           })
           const rec = isRec(raw) ? raw : {}
           const resumedSessionId =
@@ -708,6 +754,7 @@ export class AcpSupervisor {
         cwd: params.cwd,
         additionalDirectories: params.additionalDirectories,
         mcpServers: params.mcpServers,
+        ...(params.meta !== undefined ? { meta: params.meta } : {}),
       })
       if (connection.closed || connection.client.isClosed) {
         throw new JsonRpcError(-32099, 'ACP connection closed before session registration')
@@ -792,6 +839,12 @@ export class AcpSupervisor {
 
   private sharedConnectionKey(driver: AcpEngineDriver, params: AcpOpenSessionParams): string {
     const sandboxActive = params.sandbox !== undefined && params.sandbox.mode !== 'off'
+    const extraArgs = normalizeExtraArgs(params.extraArgs)
+    const effectiveArgs = buildSpawnSpec(driver, {
+      commandOverride: params.commandOverride,
+      ...(extraArgs.length > 0 ? { extraArgs } : {}),
+      sandbox: params.sandbox,
+    }).args
     const envEntries = params.env
       ? Object.entries(params.env)
           .filter((entry): entry is [string, string] => entry[1] !== undefined)
@@ -800,7 +853,7 @@ export class AcpSupervisor {
     const material = JSON.stringify({
       driverId: driver.id,
       command: driver.command,
-      args: driver.args,
+      args: effectiveArgs,
       commandOverride: params.commandOverride?.trim() || null,
       sandbox: sandboxActive ? params.sandbox : null,
       envHash:
@@ -819,6 +872,7 @@ export class AcpSupervisor {
     preferredVersion: 1 | 2,
   ): Promise<ManagedAcpConnection> {
     const sandboxActive = params.sandbox !== undefined && params.sandbox.mode !== 'off'
+    const extraArgs = normalizeExtraArgs(params.extraArgs)
     // Shared connections serve sessions across different workspaces, so avoid pinning
     // the long-lived process cwd to any one repository/worktree unless sandboxed.
     const spawnCwd = shared
@@ -826,6 +880,7 @@ export class AcpSupervisor {
       : params.cwd
     const spawnSpec = buildSpawnSpec(driver, {
       commandOverride: params.commandOverride,
+      ...(extraArgs.length > 0 ? { extraArgs } : {}),
       cwd: spawnCwd,
       env: params.env,
       sandbox: params.sandbox,
@@ -912,6 +967,7 @@ export class AcpSupervisor {
 
     const hasCustomSpawnOverrides =
       params.commandOverride !== undefined ||
+      extraArgs.length > 0 ||
       params.env !== undefined ||
       sandboxActive ||
       params.preferredProtocolVersion !== undefined
@@ -1211,13 +1267,14 @@ export class AcpSupervisor {
   async sendPrompt(
     sessionKey: string,
     prompt: readonly AcpPromptBlock[],
-    options: { readonly idempotencyKey?: string; readonly signal?: AbortSignal } = {},
+    options: AcpSupervisorSendPromptOptions = {},
   ): Promise<AcpSendPromptResult> {
     const session = this.sessions.get(sessionKey)
     if (!session) {
       throw new JsonRpcError(-32002, `Unknown ACP session key: ${sessionKey}`)
     }
 
+    const pool = options.isDelegatedTurn ? this.delegatedTurnPool : this.userTurnPool
     const controller = new AbortController()
     const externalSignal = options.signal
     const onExternalAbort = (): void => controller.abort()
@@ -1236,7 +1293,7 @@ export class AcpSupervisor {
       session.queuedTurns += 1
       session.lastActivityMs = this.now()
       try {
-        await this.acquireTurnSlot(controller.signal)
+        await this.acquireTurnSlot(pool, controller.signal)
       } finally {
         session.queuedTurns = Math.max(0, session.queuedTurns - 1)
       }
@@ -1245,7 +1302,7 @@ export class AcpSupervisor {
       session.lastActivityMs = this.now()
       try {
         const result = await session.client.sendPrompt(session.sessionId, prompt, {
-          ...options,
+          ...(options.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
           signal: controller.signal,
         })
         session.lastActivityMs = this.now()
@@ -1253,7 +1310,7 @@ export class AcpSupervisor {
       } finally {
         session.running = false
         session.lastActivityMs = this.now()
-        this.releaseTurnSlot()
+        this.releaseTurnSlot(pool)
       }
     } finally {
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
@@ -1346,10 +1403,12 @@ export class AcpSupervisor {
 
   async dispose(): Promise<void> {
     this.disposed = true
-    while (this.turnQueue.length > 0) {
-      const waiter = this.turnQueue.shift()!
-      if (waiter.onAbort) waiter.signal?.removeEventListener('abort', waiter.onAbort)
-      waiter.reject(new JsonRpcError(-32099, 'ACP supervisor disposed'))
+    for (const pool of [this.userTurnPool, this.delegatedTurnPool]) {
+      while (pool.queue.length > 0) {
+        const waiter = pool.queue.shift()!
+        if (waiter.onAbort) waiter.signal?.removeEventListener('abort', waiter.onAbort)
+        waiter.reject(new JsonRpcError(-32099, 'ACP supervisor disposed'))
+      }
     }
     const keys = [...this.sessions.keys()]
     await Promise.all(keys.map((key) => this.closeSession(key)))
@@ -1358,39 +1417,42 @@ export class AcpSupervisor {
     }
   }
 
-  private acquireTurnSlot(signal?: AbortSignal): Promise<void> {
+  private acquireTurnSlot(pool: TurnConcurrencyPool, signal?: AbortSignal): Promise<void> {
+    if (this.disposed) {
+      return Promise.reject(new JsonRpcError(-32099, 'ACP supervisor disposed'))
+    }
     if (signal?.aborted) {
       return Promise.reject(new JsonRpcError(-32800, 'Turn aborted before acquiring slot'))
     }
-    if (this.activeTurnCount < this.maxConcurrentTurns) {
-      this.activeTurnCount += 1
+    if (pool.active < pool.limit) {
+      pool.active += 1
       return Promise.resolve()
     }
     return new Promise<void>((resolve, reject) => {
       const entry: QueuedTurn = {
         run: () => {
           if (entry.onAbort) signal?.removeEventListener('abort', entry.onAbort)
-          this.activeTurnCount += 1
+          pool.active += 1
           resolve()
         },
         reject,
         signal,
         onAbort: signal
           ? () => {
-              const idx = this.turnQueue.indexOf(entry)
-              if (idx !== -1) this.turnQueue.splice(idx, 1)
+              const idx = pool.queue.indexOf(entry)
+              if (idx !== -1) pool.queue.splice(idx, 1)
               reject(new JsonRpcError(-32800, 'Turn aborted while queued'))
             }
           : undefined,
       }
       if (entry.onAbort) signal?.addEventListener('abort', entry.onAbort, { once: true })
-      this.turnQueue.push(entry)
+      pool.queue.push(entry)
     })
   }
 
-  private releaseTurnSlot(): void {
-    this.activeTurnCount = Math.max(0, this.activeTurnCount - 1)
-    const next = this.turnQueue.shift()
+  private releaseTurnSlot(pool: TurnConcurrencyPool): void {
+    pool.active = Math.max(0, pool.active - 1)
+    const next = pool.queue.shift()
     if (next) {
       next.run()
     }

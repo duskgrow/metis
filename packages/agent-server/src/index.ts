@@ -9,7 +9,68 @@ import {
   type NodePlatform,
   type NodeRegisterPayload,
 } from "@metis/protocol";
-import { DSH_TARGET_VERSION } from "@metis/dsh-adapter";
+import {
+  DSH_TARGET_VERSION,
+  resolveMetisAcpOverlayDir,
+  resolveMetisAgyPoliciesDir,
+  resolveMetisHostConfigDir,
+  resolveMetisRolesDir,
+} from "@metis/dsh-adapter";
+import {
+  AgyRoleCompiler,
+  type AgyBackendMode,
+  type AgyRoleCompilerOptions,
+  type CompileAgyRoleOptions,
+  type CompiledAgyRole,
+} from "./agy-role-compiler.ts";
+import {
+  evaluateAgyHookInput,
+  evaluateAgyPolicyDecision,
+  matchAgyHookGlobPath,
+  stripAgyToolNamespace,
+  type AgyPreToolUseHookDecision,
+  type AgySessionHookPolicyFile,
+} from "./agy-hook-shim.ts";
+import {
+  composeMetisPromptStack,
+  detectModelPromptTrait,
+  type ComposeMetisPromptStackInput,
+  type ComposedMetisPromptStack,
+  type MetisPromptSection,
+  type ModelPromptTrait,
+} from "./prompt-stack.ts";
+import {
+  BUILTIN_METIS_ROLES,
+  MetisRoleRegistry,
+  MetisRoleRegistryError,
+  type DeleteRoleResult,
+  type MetisRoleRegistryErrorCode,
+  type MetisRoleRegistryOptions,
+  type SaveRoleInput,
+  type SaveRoleResult,
+} from "./roles.ts";
+import {
+  MetisSessionPolicyRegistry,
+  normalizeEvalPathAgainstCwd,
+  type AddSessionGrantInput,
+  type AgentBaseSessionPolicyProviderLike,
+  type AgentBaseToolExecutionLike,
+  type BindSessionRoleInput,
+  type MetisSessionPolicyRegistryOptions,
+  type PersistedSessionMetaEntry,
+  type SessionPolicyBinding,
+} from "./session-policy-registry.ts";
+import {
+  buildPermissionEvalRequestFromAcp,
+  classifyAcpPermissionRequest,
+  decideAcpPermission,
+  evaluateAcpRolePermission,
+  legacyHostPermissionModeFromAcpMode,
+  parseAcpPermissionMcpCall,
+  type AcpPermissionActionClass,
+  type AcpPermissionPolicyDecision,
+  type EvaluateAcpRolePermissionInput,
+} from "./permission-policy.ts";
 import {
   ACP_ROUTES,
   MetisAcpService,
@@ -127,6 +188,7 @@ import {
   type DshWorkspaceRegistryLike,
   type HostEngineRuntime,
   type HostRuntimeErrorCode,
+  type HostSlashCommandExecuteResult,
   type MetisHostRuntimeOptions,
 } from "./host-runtime.ts";
 import {
@@ -400,7 +462,63 @@ export {
   type DshWorkspaceRegistryLike,
   type HostEngineRuntime,
   type HostRuntimeErrorCode,
+  type HostSlashCommandExecuteResult,
   type MetisHostRuntimeOptions,
+};
+export {
+  BUILTIN_METIS_ROLES,
+  MetisRoleRegistry,
+  MetisRoleRegistryError,
+  type DeleteRoleResult,
+  type MetisRoleRegistryErrorCode,
+  type MetisRoleRegistryOptions,
+  type SaveRoleInput,
+  type SaveRoleResult,
+};
+export {
+  composeMetisPromptStack,
+  detectModelPromptTrait,
+  type ComposeMetisPromptStackInput,
+  type ComposedMetisPromptStack,
+  type MetisPromptSection,
+  type ModelPromptTrait,
+};
+export {
+  MetisSessionPolicyRegistry,
+  normalizeEvalPathAgainstCwd,
+  type AddSessionGrantInput,
+  type AgentBaseSessionPolicyProviderLike,
+  type AgentBaseToolExecutionLike,
+  type BindSessionRoleInput,
+  type MetisSessionPolicyRegistryOptions,
+  type PersistedSessionMetaEntry,
+  type SessionPolicyBinding,
+};
+export {
+  AgyRoleCompiler,
+  type AgyBackendMode,
+  type AgyRoleCompilerOptions,
+  type CompileAgyRoleOptions,
+  type CompiledAgyRole,
+};
+export {
+  evaluateAgyHookInput,
+  evaluateAgyPolicyDecision,
+  matchAgyHookGlobPath,
+  stripAgyToolNamespace,
+  type AgyPreToolUseHookDecision,
+  type AgySessionHookPolicyFile,
+};
+export {
+  buildPermissionEvalRequestFromAcp,
+  classifyAcpPermissionRequest,
+  decideAcpPermission,
+  evaluateAcpRolePermission,
+  legacyHostPermissionModeFromAcpMode,
+  parseAcpPermissionMcpCall,
+  type AcpPermissionActionClass,
+  type AcpPermissionPolicyDecision,
+  type EvaluateAcpRolePermissionInput,
 };
 export {
   DEFAULT_SESSION_EVENT_COALESCE_MS,
@@ -990,10 +1108,27 @@ export function apply(
   const mcpCatalogProvider = createHostMcpCatalogProvider(ctx, {
     builtinServers: [workMcpBuiltin],
   });
+  const roleRegistry = new MetisRoleRegistry({
+    rolesDir: resolveMetisRolesDir(metisHome),
+    hostConfigDir: resolveMetisHostConfigDir(metisHome),
+  });
+  const sessionPolicyRegistry = new MetisSessionPolicyRegistry({
+    metisHome,
+    roleRegistry,
+  });
+  const agyRoleCompiler = new AgyRoleCompiler({
+    overlayDir: resolveMetisAcpOverlayDir(metisHome),
+    policiesDir: resolveMetisAgyPoliciesDir(metisHome),
+  });
+  ctx.metisSessionPolicy = sessionPolicyRegistry.asAgentBaseProvider();
+
   const acpService = new MetisAcpService({
     configFile: join(metisHome, "acp-engines.json"),
     eventBus: sessionEventBus,
     mcpCatalogProvider,
+    roleRegistry,
+    sessionPolicyRegistry,
+    agyRoleCompiler,
   });
   const acpFetchHandler = createAcpFetchHandler(acpService);
 
@@ -1073,9 +1208,18 @@ export function apply(
   const hostRuntime = new MetisHostRuntime(
     [
       createAcpEngineRuntime(acpService),
-      createDshEngineRuntime(ctx, { eventBus: sessionEventBus }),
+      createDshEngineRuntime(ctx, {
+        eventBus: sessionEventBus,
+        roleRegistry,
+        sessionPolicyRegistry,
+      }),
     ],
-    { eventBus: sessionEventBus, mcpCatalogProvider },
+    {
+      eventBus: sessionEventBus,
+      mcpCatalogProvider,
+      roleRegistry,
+      sessionPolicyRegistry,
+    },
   );
   const hostRuntimeFetchHandler = createHostRuntimeFetchHandler(hostRuntime);
   const hostRuntimeRouteDefs: ReadonlyArray<{
@@ -1085,6 +1229,8 @@ export function apply(
     { path: METIS_RUNTIME_ROUTES.engines, methods: ["GET"] },
     { path: METIS_RUNTIME_ROUTES.quotas, methods: ["GET", "POST"] },
     { path: METIS_RUNTIME_ROUTES.mcpCatalog, methods: ["GET", "POST"] },
+    { path: METIS_RUNTIME_ROUTES.roles, methods: ["GET", "PUT", "DELETE"] },
+    { path: METIS_RUNTIME_ROUTES.permissionsBaseline, methods: ["GET", "PUT"] },
     { path: METIS_RUNTIME_ROUTES.engineAuthStatus, methods: ["GET"] },
     { path: METIS_RUNTIME_ROUTES.engineAuthenticate, methods: ["POST"] },
     { path: METIS_RUNTIME_ROUTES.engineLogout, methods: ["POST"] },
@@ -1097,6 +1243,7 @@ export function apply(
     { path: METIS_RUNTIME_ROUTES.sessionConfig, methods: ["POST"] },
     { path: METIS_RUNTIME_ROUTES.sessionPermission, methods: ["POST"] },
     { path: METIS_RUNTIME_ROUTES.sessionPermissionMode, methods: ["POST"] },
+    { path: METIS_RUNTIME_ROUTES.sessionGrants, methods: ["GET", "POST", "DELETE"] },
     { path: METIS_RUNTIME_ROUTES.sessionQuestion, methods: ["POST"] },
     { path: METIS_RUNTIME_ROUTES.sessionArchive, methods: ["POST"] },
     { path: METIS_RUNTIME_ROUTES.sessionRestore, methods: ["POST"] },
@@ -1160,6 +1307,9 @@ export function apply(
   const workService = new MetisWorkService({
     metisHome,
     hostRuntime,
+    onDshSessionPolicy: (sessionId, policy) => {
+      sessionPolicyRegistry.setDshWorkPolicy(sessionId, policy);
+    },
   });
   const workFetchHandler = createWorkFetchHandler(workService);
   ctx.effect?.(() => () => {

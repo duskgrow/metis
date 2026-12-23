@@ -1,0 +1,563 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import {
+  METIS_BUILTIN_CAPABILITIES,
+  METIS_DELEGATION_INTERACTIONS,
+  METIS_ON_ASK_POLICIES,
+  METIS_PERMISSION_EFFECTS,
+  METIS_SANDBOX_LEVELS,
+  deriveCompatPermissionModeFromRole,
+  isValidMetisCapabilityId,
+  isValidRoleId,
+  parseMetisGlobalPermissionBaseline,
+  parseMetisRoleSpec,
+  parseMetisSessionGrant,
+  parseRoleMarkdown,
+  serializeRoleMarkdown,
+  type MetisGlobalPermissionBaseline,
+  type MetisRoleSpec,
+  type MetisSessionGrant,
+} from '../dist/index.js'
+
+describe('Metis Capabilities & Role ID validation', () => {
+  it('exposes canonical constants', () => {
+    assert.deepEqual(METIS_BUILTIN_CAPABILITIES, [
+      'fs.read',
+      'fs.write',
+      'terminal.exec',
+      'search.code',
+      'web.search',
+      'media.generate_image',
+      'ui.ask_user',
+      'ui.steps',
+      'agents.delegate',
+      'agents.message',
+      'work.read',
+      'work.signal',
+      'work.mutate',
+      'metis.config',
+    ])
+    assert.deepEqual(METIS_PERMISSION_EFFECTS, ['allow', 'ask', 'ask_strict', 'deny'])
+    assert.deepEqual(METIS_SANDBOX_LEVELS, ['read-only', 'workspace-write', 'unrestricted'])
+    assert.deepEqual(METIS_ON_ASK_POLICIES, ['prompt', 'deny'])
+    assert.deepEqual(METIS_DELEGATION_INTERACTIONS, ['continuable', 'one_shot'])
+  })
+
+  it('validates built-in and MCP capability IDs while rejecting traversal and whitespace', () => {
+    for (const cap of METIS_BUILTIN_CAPABILITIES) {
+      assert.equal(isValidMetisCapabilityId(cap), true, `Expected ${cap} to be valid`)
+    }
+
+    const validMcp = [
+      'mcp:*',
+      'mcp:github',
+      'mcp:metis-work',
+      'mcp:github/*',
+      'mcp:github/list_issues',
+      'mcp:corp.server:v1/read-doc.v2',
+    ]
+    for (const cap of validMcp) {
+      assert.equal(isValidMetisCapabilityId(cap), true, `Expected ${cap} to be valid`)
+    }
+
+    const invalid = [
+      '',
+      'unknown.capability',
+      'fs.read ',
+      ' fs.read',
+      'mcp:',
+      'mcp:../etc',
+      'mcp:github/../secret',
+      'mcp:github/a b',
+      'mcp:github\ntool',
+      'mcp:/tool',
+      'mcp:github/',
+      'mcp:github/a/b',
+      'mcp:github;rm',
+      'mcp:..',
+    ]
+    for (const cap of invalid) {
+      assert.equal(isValidMetisCapabilityId(cap), false, `Expected ${JSON.stringify(cap)} to be invalid`)
+    }
+  })
+
+  it('validates role IDs strictly', () => {
+    assert.equal(isValidRoleId('coder'), true)
+    assert.equal(isValidRoleId('pr_reviewer-2'), true)
+    assert.equal(isValidRoleId('a'.repeat(48)), true)
+
+    for (const bad of ['', 'Coder', '-coder', '_coder', 'a'.repeat(49), 'code reviewer', 'a/b', '../x']) {
+      assert.equal(isValidRoleId(bad), false, `Expected ${JSON.stringify(bad)} to be invalid`)
+    }
+  })
+})
+
+describe('parseMetisRoleSpec, parseMetisGlobalPermissionBaseline, parseMetisSessionGrant', () => {
+  const validRoleInput: MetisRoleSpec = {
+    schemaVersion: 1,
+    id: 'reviewer',
+    name: 'Code Reviewer',
+    description: 'Read-only PR reviewer with scoped review output',
+    source: 'builtin',
+    capabilities: ['fs.read', 'search.code', 'work.read', 'work.signal', 'mcp:github/list_issues'],
+    permissions: {
+      sandbox: 'read-only',
+      onAsk: 'prompt',
+      defaults: {
+        'fs.read': 'allow',
+        'mcp:github': 'ask',
+      },
+      rules: [
+        {
+          capability: 'fs.write',
+          effect: 'allow',
+          match: { paths: ['.metis/reviews/**'], excludePaths: ['.metis/reviews/.env'] },
+          reason: 'Allow writing review notes',
+        },
+      ],
+    },
+    delegation: {
+      allow: ['researcher', '*'],
+      maxDepth: 2,
+      allowedSubagents: ['researcher'],
+      maxChildren: 3,
+      interaction: 'continuable',
+    },
+    runtime: {
+      engineAffinity: 'acp:claude',
+      preferredModel: null,
+      effort: 'high',
+      excludeEngineDefaults: false,
+      workRole: 'reviewer',
+    },
+    promptOverlays: {
+      dsh: 'Keep responses concise.',
+      acp: 'Use structured checklists.',
+    },
+    prompt: '# Code Reviewer\n\nInspect diffs carefully.',
+  }
+
+  it('parses a complete valid role spec cleanly', () => {
+    const parsed = parseMetisRoleSpec(validRoleInput)
+    assert.deepEqual(parsed, validRoleInput)
+  })
+
+  it('rejects invalid schemaVersion, roleId, capability, effect, sandbox, and unknown match keys', () => {
+    assert.throws(() => parseMetisRoleSpec(null), /expected an object/i)
+    assert.throws(
+      () => parseMetisRoleSpec({ ...validRoleInput, schemaVersion: 2 }),
+      /schemaVersion/i,
+    )
+    assert.throws(() => parseMetisRoleSpec({ ...validRoleInput, id: 'Bad_ID' }), /role id/i)
+    assert.throws(() => parseMetisRoleSpec({ ...validRoleInput, name: '   ' }), /role name/i)
+    assert.throws(
+      () => parseMetisRoleSpec({ ...validRoleInput, capabilities: ['fs.read', 'bad.cap'] }),
+      /capability/i,
+    )
+    assert.throws(
+      () =>
+        parseMetisRoleSpec({
+          ...validRoleInput,
+          permissions: { sandbox: 'full' },
+        }),
+      /sandbox/i,
+    )
+    assert.throws(
+      () =>
+        parseMetisRoleSpec({
+          ...validRoleInput,
+          permissions: {
+            sandbox: 'workspace-write',
+            defaults: { 'fs.write': 'auto' },
+          },
+        }),
+      /defaults/i,
+    )
+    assert.throws(
+      () =>
+        parseMetisRoleSpec({
+          ...validRoleInput,
+          permissions: {
+            sandbox: 'workspace-write',
+            rules: [
+              {
+                capability: 'fs.write',
+                effect: 'allow',
+                match: { path: ['src/**'] }, // typo: `path` instead of `paths`
+              },
+            ],
+          },
+        }),
+      /unknown match key/i,
+    )
+  })
+
+  it('strips prototype-pollution keys safely without polluting Object.prototype', () => {
+    const poisoned = JSON.parse(
+      JSON.stringify({
+        schemaVersion: 1,
+        id: 'safe_role',
+        name: 'Safe Role',
+        description: 'Testing pollution defense',
+        capabilities: ['fs.read'],
+        permissions: {
+          sandbox: 'read-only',
+          defaults: { 'fs.read': 'allow' },
+        },
+        promptOverlays: { dsh: 'ok' },
+        prompt: 'Stay safe.',
+      }).replace(
+        '"defaults":{',
+        '"defaults":{"__proto__":{"polluted":true},"constructor":"bad","prototype":"bad",',
+      ).replace(
+        '"promptOverlays":{',
+        '"promptOverlays":{"__proto__":{"polluted2":true},"constructor":"bad",',
+      ),
+    ) as Record<string, unknown>
+
+    const parsed = parseMetisRoleSpec(poisoned)
+    assert.equal(({} as Record<string, unknown>).polluted, undefined)
+    assert.equal(({} as Record<string, unknown>).polluted2, undefined)
+    assert.equal(Object.prototype.hasOwnProperty.call(parsed.permissions.defaults ?? {}, '__proto__'), false)
+    assert.equal(Object.prototype.hasOwnProperty.call(parsed.permissions.defaults ?? {}, 'constructor'), false)
+    assert.equal(Object.prototype.hasOwnProperty.call(parsed.promptOverlays ?? {}, '__proto__'), false)
+    assert.deepEqual(parsed.permissions.defaults, { 'fs.read': 'allow' })
+    assert.deepEqual(parsed.promptOverlays, { dsh: 'ok' })
+  })
+
+  it('validates global permission baselines and session grants', () => {
+    const baseline: MetisGlobalPermissionBaseline = {
+      schemaVersion: 1,
+      rules: [
+        {
+          capability: 'terminal.exec',
+          effect: 'deny',
+          match: { commands: ['rm -rf /'] },
+          reason: 'No root deletion',
+        },
+      ],
+    }
+    assert.deepEqual(parseMetisGlobalPermissionBaseline(baseline), baseline)
+    assert.throws(
+      () => parseMetisGlobalPermissionBaseline({ schemaVersion: 2, rules: [] }),
+      /schemaVersion/i,
+    )
+
+    const grant: MetisSessionGrant = {
+      id: 'grant-1',
+      capability: 'terminal.exec',
+      scopeKey: 'cmd:pnpm test',
+      label: 'Allow pnpm test for this session',
+      match: { commands: ['pnpm test'] },
+      createdAt: '2026-12-23T10:00:00Z',
+    }
+    assert.deepEqual(parseMetisSessionGrant(grant), grant)
+    assert.throws(
+      () => parseMetisSessionGrant({ ...grant, capability: 'invalid.cap' }),
+      /capability/i,
+    )
+    assert.throws(
+      () => parseMetisSessionGrant({ ...grant, id: '' }),
+      /grant id/i,
+    )
+  })
+})
+
+describe('parseRoleMarkdown & serializeRoleMarkdown', () => {
+  it('round-trips a full role spec cleanly with all optional sections', () => {
+    const spec: MetisRoleSpec = {
+      schemaVersion: 1,
+      id: 'architect',
+      name: 'System Architect: Lead',
+      description: 'Designs systems & reviews plans # carefully',
+      source: 'user',
+      capabilities: ['fs.read', 'fs.write', 'search.code', 'mcp:*', 'mcp:github/list_issues'],
+      permissions: {
+        sandbox: 'workspace-write',
+        onAsk: 'prompt',
+        defaults: {
+          'fs.read': 'allow',
+          'fs.write': 'ask',
+          'mcp:github': 'ask_strict',
+        },
+        rules: [
+          {
+            capability: 'fs.write',
+            effect: 'allow',
+            match: {
+              scope: 'workspace',
+              paths: ['docs/**', '.metis/**'],
+              excludePaths: ['docs/secrets/**'],
+            },
+            reason: 'Allow editing docs & plans',
+          },
+          {
+            capability: 'terminal.exec',
+            effect: 'allow',
+            match: {
+              commands: ['git status', 'pnpm test'],
+              network: 'deny',
+              background: false,
+              maxTimeoutMs: 30000,
+            },
+          },
+          {
+            capability: 'mcp:github',
+            effect: 'allow',
+            match: {
+              mcpServers: ['github'],
+              mcpTools: ['list_issues', 'get_pr'],
+              readOnlyHint: true,
+              destructiveHint: false,
+            },
+          },
+          {
+            capability: 'web.search',
+            effect: 'allow',
+            match: { domains: ['docs.rs', '*.github.com'] },
+          },
+          {
+            capability: 'agents.delegate',
+            effect: 'allow',
+            match: { roles: ['researcher'] },
+          },
+          {
+            capability: 'work.mutate',
+            effect: 'ask_strict',
+            match: { workOps: ['compost', 'supersede'] },
+          },
+          {
+            capability: 'metis.config',
+            effect: 'ask_strict',
+            match: { configOps: ['write_role'] },
+          },
+        ],
+      },
+      delegation: {
+        allow: ['researcher', 'reviewer'],
+        maxDepth: 2,
+        allowedSubagents: ['researcher'],
+        maxChildren: 5,
+        interaction: 'one_shot',
+      },
+      runtime: {
+        engineAffinity: null,
+        preferredModel: 'claude-sonnet-4-6',
+        effort: 'high',
+        excludeEngineDefaults: true,
+        workRole: 'architect',
+      },
+      promptOverlays: {
+        dsh: 'Line one\nLine two with "quotes" and # hash',
+        'acp:claude': 'Prefer plan mode first.',
+      },
+      prompt: '# Architect Role\n\nProduce clear specs.\n\n- Verify boundaries\n- Check invariants',
+    }
+
+    const md = serializeRoleMarkdown(spec)
+    const reparsed = parseRoleMarkdown(md)
+    assert.deepEqual(reparsed, spec)
+    assert.equal(serializeRoleMarkdown(reparsed), md)
+  })
+
+  it('parses rich hand-authored YAML frontmatter (inline arrays/objects, comments, quotes, fallbackId, block scalars)', () => {
+    const markdown = [
+      '---',
+      '# Custom reviewer role',
+      'name: "PR Reviewer #1" # inline comment',
+      "description: 'Reviews ''all'' pull requests'",
+      'capabilities: [fs.read, search.code, work.read, work.signal, mcp:github]',
+      'permissions:',
+      '  sandbox: read-only # safe default',
+      '  onAsk: deny',
+      '  defaults:',
+      '    fs.read: allow',
+      '    mcp:github: ask',
+      '  rules:',
+      '    - { capability: fs.write, effect: allow, match: { paths: [".metis/reviews/**"] }, reason: "Scoped review output" }',
+      '    - capability: work.mutate',
+      '      effect: deny',
+      '      match:',
+      '        workOps: [compost, supersede]',
+      'delegation:',
+      '  allow: [researcher]',
+      '  maxDepth: 1',
+      '  interaction: one_shot',
+      'runtime:',
+      '  engineAffinity: null',
+      '  excludeEngineDefaults: true',
+      'promptOverlays:',
+      '  acp: |-',
+      '    Focus on correctness.',
+      '    Flag regressions.',
+      '__proto__:',
+      '  polluted: true',
+      '---',
+      '',
+      'You are a careful code reviewer.',
+      '',
+      'Never modify production files.',
+      '',
+    ].join('\n')
+
+    const parsed = parseRoleMarkdown(markdown, 'pr_reviewer')
+    assert.equal(({} as Record<string, unknown>).polluted, undefined)
+    assert.equal(parsed.schemaVersion, 1)
+    assert.equal(parsed.id, 'pr_reviewer')
+    assert.equal(parsed.name, 'PR Reviewer #1')
+    assert.equal(parsed.description, "Reviews 'all' pull requests")
+    assert.deepEqual(parsed.capabilities, [
+      'fs.read',
+      'search.code',
+      'work.read',
+      'work.signal',
+      'mcp:github',
+    ])
+    assert.equal(parsed.permissions.sandbox, 'read-only')
+    assert.equal(parsed.permissions.onAsk, 'deny')
+    assert.deepEqual(parsed.permissions.defaults, {
+      'fs.read': 'allow',
+      'mcp:github': 'ask',
+    })
+    assert.deepEqual(parsed.permissions.rules, [
+      {
+        capability: 'fs.write',
+        effect: 'allow',
+        match: { paths: ['.metis/reviews/**'] },
+        reason: 'Scoped review output',
+      },
+      {
+        capability: 'work.mutate',
+        effect: 'deny',
+        match: { workOps: ['compost', 'supersede'] },
+      },
+    ])
+    assert.deepEqual(parsed.delegation, {
+      allow: ['researcher'],
+      maxDepth: 1,
+      interaction: 'one_shot',
+    })
+    assert.deepEqual(parsed.runtime, {
+      engineAffinity: null,
+      excludeEngineDefaults: true,
+    })
+    assert.deepEqual(parsed.promptOverlays, {
+      acp: 'Focus on correctness.\nFlag regressions.',
+    })
+    assert.equal(parsed.prompt, 'You are a careful code reviewer.\n\nNever modify production files.')
+  })
+
+  it('rejects malformed frontmatter delimiters and invalid YAML', () => {
+    assert.throws(() => parseRoleMarkdown('no frontmatter'), /opening "---"/i)
+    assert.throws(() => parseRoleMarkdown('---\nid: coder\n'), /closing "---"/i)
+    assert.throws(
+      () =>
+        parseRoleMarkdown(
+          '---\nid: coder\nname: Coder\ndescription: x\ncapabilities:\n\t- fs.read\npermissions:\n  sandbox: read-only\n---\n',
+        ),
+      /tabs are not allowed/i,
+    )
+  })
+
+  it('handles UTF-8 BOM, CRLF line endings, empty prompt, and multiline inline collections', () => {
+    const md = [
+      '\uFEFF---',
+      'id: minimal',
+      'name: Minimal',
+      'description: ""',
+      'capabilities: [',
+      '  fs.read,',
+      '  search.code,',
+      ']',
+      'permissions:',
+      '  sandbox: read-only',
+      '  rules: []',
+      '---',
+    ].join('\r\n')
+
+    const parsed = parseRoleMarkdown(md)
+    assert.deepEqual(parsed, {
+      schemaVersion: 1,
+      id: 'minimal',
+      name: 'Minimal',
+      description: '',
+      capabilities: ['fs.read', 'search.code'],
+      permissions: {
+        sandbox: 'read-only',
+        rules: [],
+      },
+      prompt: '',
+    })
+    assert.deepEqual(parseRoleMarkdown(serializeRoleMarkdown(parsed)), parsed)
+  })
+})
+
+describe('deriveCompatPermissionModeFromRole', () => {
+  const baseRole: MetisRoleSpec = {
+    schemaVersion: 1,
+    id: 'test-role',
+    name: 'Test Role',
+    description: 'test',
+    capabilities: ['fs.read', 'fs.write', 'terminal.exec'],
+    permissions: { sandbox: 'workspace-write' },
+    prompt: '',
+  }
+
+  it('maps read-only sandbox or missing fs.write to plan', () => {
+    assert.equal(
+      deriveCompatPermissionModeFromRole({
+        ...baseRole,
+        permissions: { sandbox: 'read-only' },
+      }),
+      'plan',
+    )
+    assert.equal(
+      deriveCompatPermissionModeFromRole({
+        ...baseRole,
+        capabilities: ['fs.read', 'terminal.exec'],
+        permissions: { sandbox: 'unrestricted', defaults: { 'terminal.exec': 'allow' } },
+      }),
+      'plan',
+    )
+  })
+
+  it('maps unrestricted + terminal.exec allow to full-access', () => {
+    assert.equal(
+      deriveCompatPermissionModeFromRole({
+        ...baseRole,
+        permissions: {
+          sandbox: 'unrestricted',
+          defaults: { 'terminal.exec': 'allow', 'fs.write': 'allow' },
+        },
+      }),
+      'full-access',
+    )
+  })
+
+  it('maps fs.write default allow (non-full-access) to auto-edit', () => {
+    assert.equal(
+      deriveCompatPermissionModeFromRole({
+        ...baseRole,
+        permissions: {
+          sandbox: 'workspace-write',
+          defaults: { 'fs.write': 'allow' },
+        },
+      }),
+      'auto-edit',
+    )
+    assert.equal(
+      deriveCompatPermissionModeFromRole({
+        ...baseRole,
+        permissions: {
+          sandbox: 'unrestricted',
+          defaults: { 'fs.write': 'allow', 'terminal.exec': 'ask' },
+        },
+      }),
+      'auto-edit',
+    )
+  })
+
+  it('maps standard workspace-write role without fs.write allow to default', () => {
+    assert.equal(deriveCompatPermissionModeFromRole(baseRole), 'default')
+  })
+})

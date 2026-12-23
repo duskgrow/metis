@@ -4,10 +4,14 @@ import {
   apply,
   classifyDshMcpAccess,
   decideMetisDshToolPermission,
+  extractDshSessionId,
   parseDshMcpTool,
   permissionModeFromPreset,
   stripVendorNamespace,
   toolRequiresMetisApproval,
+  type AgentBaseContextLike,
+  type DshPromptSectionLike,
+  type MetisSessionPolicyProvider,
   type ToolExecutionLike,
 } from '../src/index.ts'
 
@@ -587,4 +591,432 @@ test('detects and gates vendor-prefixed and mixed-case MCP tools across all perm
   assert.equal(classifyDshMcpAccess({ mcpServer: 'Metis-Work', mcpTool: 'Work_Recall' }), 'read')
   assert.equal(classifyDshMcpAccess({ mcpServer: 'metis_work', mcpTool: 'WORK_MUTATE' }), 'write')
   assert.equal(classifyDshMcpAccess({ mcpServer: 'METIS-WORK', mcpTool: 'Work_Signal' }), 'write')
+})
+
+test('registers engine-neutral metis-identity section with REFUSAL_IS_FINAL using real DSH PromptSection contract', () => {
+  const registered: DshPromptSectionLike[] = []
+  const ctx: AgentBaseContextLike = {
+    inject(names, callback) {
+      if (names.includes('systemPrompt')) {
+        callback({
+          systemPrompt: {
+            section(section: DshPromptSectionLike) {
+              registered.push(section)
+              return () => {}
+            },
+          },
+        })
+      }
+    },
+  }
+
+  apply(ctx, {
+    brandName: 'Metis Studio',
+    personaNote: 'Prefer explicit diffs and cite file paths.',
+  })
+
+  const identity = registered.find((section) => section.name === 'metis-identity')
+  assert.ok(identity, 'expected metis-identity section to be registered')
+  assert.equal(typeof identity.order, 'number')
+  assert.ok(Number.isFinite(identity.order))
+  assert.equal(identity.interpolate, false)
+  assert.equal(typeof identity.text, 'string')
+
+  const text = identity.text as string
+  assert.doesNotMatch(text, /DeepSeek Harness/i)
+  assert.match(
+    text,
+    /You are an agent operating inside Metis Studio, a personal multi-machine workbench\./,
+  )
+  assert.match(text, /METIS_HOME state boundaries/)
+  assert.match(text, /Surface key tradeoffs, assumptions, and blindspots clearly\./)
+  assert.match(
+    text,
+    /A permission denial or refusal by the user is final for that intended action; never work around a refusal with another tool, command, or path—ask the user instead\./,
+  )
+  assert.match(text, /Prefer explicit diffs and cite file paths\./)
+
+  // Default brandName without personaNote omits trailing empty lines
+  const defaultRegistered: DshPromptSectionLike[] = []
+  apply({
+    inject(names, callback) {
+      if (names.includes('systemPrompt')) {
+        callback({
+          systemPrompt: {
+            section(section: DshPromptSectionLike) {
+              defaultRegistered.push(section)
+            },
+          },
+        })
+      }
+    },
+  })
+  const defaultIdentity = defaultRegistered.find((s) => s.name === 'metis-identity')
+  assert.ok(defaultIdentity)
+  assert.match(
+    defaultIdentity.text as string,
+    /You are an agent operating inside Metis, a personal multi-machine workbench\./,
+  )
+  assert.equal((defaultIdentity.text as string).split('\n').length, 3)
+})
+
+test('extractDshSessionId handles string, session, header, and agent shapes safely', () => {
+  assert.equal(extractDshSessionId('sess-str'), 'sess-str')
+  assert.equal(extractDshSessionId('  sess-trim  '), 'sess-trim')
+  assert.equal(extractDshSessionId({ id: 'sess-id' }), 'sess-id')
+  assert.equal(extractDshSessionId({ sessionId: 'sess-alt' }), 'sess-alt')
+  assert.equal(extractDshSessionId({ header: { id: 'sess-header' } }), 'sess-header')
+  assert.equal(extractDshSessionId({ session: { id: 'sess-agent' } }), 'sess-agent')
+  assert.equal(extractDshSessionId({ session: 'sess-agent-str' }), 'sess-agent-str')
+  assert.equal(extractDshSessionId({ id: 'sess-fallback', session: {} }), 'sess-fallback')
+  assert.equal(extractDshSessionId({}), undefined)
+  assert.equal(extractDshSessionId('   '), undefined)
+  assert.equal(extractDshSessionId(null), undefined)
+  assert.equal(extractDshSessionId(undefined), undefined)
+
+  // Self-referential object never recurses infinitely
+  const cyclic: Record<string, unknown> = {}
+  cyclic.session = cyclic
+  assert.equal(extractDshSessionId(cyclic), undefined)
+})
+
+test('tools/pre-execute enforces metisSessionPolicy 4-state decisions and falls back when undefined', async () => {
+  let currentPreset = 'plan'
+  let activeProvider: MetisSessionPolicyProvider | undefined
+  let listener:
+    | ((
+        exec: ToolExecutionLike,
+        next: () => Promise<{ readonly kind: string; readonly reason?: string }>,
+      ) => Promise<{
+        readonly kind: string
+        readonly reason?: string
+        readonly displayReason?: { readonly en: string; readonly [locale: string]: string }
+        readonly info?: { readonly name: string; readonly code: string }
+      }>)
+    | undefined
+
+  // Attach provider lazily via ctx.get('metisSessionPolicy') AFTER apply(ctx)
+  // to mirror @metis/agent-base loading before @metis/agent-server.
+  const ctx: AgentBaseContextLike = {
+    get(serviceName) {
+      if (serviceName === 'metisSessionPolicy') return activeProvider
+      return undefined
+    },
+    inject(names, callback) {
+      if (names.includes('tools')) {
+        callback({
+          permissionPresets: { current: () => currentPreset },
+          on: (_event: string, handler: typeof listener) => {
+            listener = handler
+            return () => {}
+          },
+        })
+      }
+    },
+  }
+
+  apply(ctx)
+  assert.ok(listener)
+
+  const seenCalls: Array<{ readonly sessionId: string; readonly toolName: string }> = []
+  activeProvider = {
+    evaluateTool(sessionId, exec) {
+      seenCalls.push({ sessionId, toolName: exec.name })
+      if (exec.name === 'bash') {
+        return { decision: 'deny', reason: 'Read-only role blocks shell execution.' }
+      }
+      if (exec.name === 'mcp__github__create_issue') {
+        return {
+          decision: 'ask',
+          reason: 'External GitHub write requires confirmation',
+          displayReason: {
+            en: 'Approve GitHub issue creation?',
+            zh: '确认创建 GitHub Issue？',
+          },
+        }
+      }
+      if (exec.name === 'git_force_push') {
+        return {
+          decision: 'ask_strict',
+          reason: 'Force push rewrites remote history',
+          displayReason: {
+            en: 'Strict confirmation required for force push.',
+            zh: '强制推送需严格人工确认。',
+          },
+        }
+      }
+      if (exec.name === 'mcp__metis-work__work_signal') {
+        // Explicit policy allow must NOT be re-blocked by legacy plan preset
+        return { decision: 'allow' }
+      }
+      return undefined
+    },
+  }
+
+  const makeExec = (
+    name: string,
+    parent?: unknown,
+    session: unknown = { id: 'sess-policy-1' },
+  ): ToolExecutionLike => ({
+    name,
+    agent: { session },
+    ...(parent === undefined ? {} : { parent }),
+  })
+  const allowNext = async () => ({ kind: 'allow' as const })
+
+  // 1. deny short-circuits immediately before next()
+  let nextCalled = false
+  const denied = await listener(makeExec('bash'), async () => {
+    nextCalled = true
+    return { kind: 'allow' as const }
+  })
+  assert.equal(nextCalled, false)
+  assert.equal(denied.kind, 'deny')
+  assert.equal(denied.reason, 'Read-only role blocks shell execution.')
+  assert.deepEqual(denied.info, {
+    name: 'PermissionDeniedError',
+    code: 'PERMISSION_DENIED',
+  })
+
+  // 2. ask preserves downstream non-allow and upgrades downstream allow
+  const askBlockedByDownstream = await listener(
+    makeExec('mcp__github__create_issue'),
+    async () => ({ kind: 'deny' as const, reason: 'sandbox denied' }),
+  )
+  assert.equal(askBlockedByDownstream.kind, 'deny')
+  assert.equal(askBlockedByDownstream.reason, 'sandbox denied')
+
+  const askResult = await listener(makeExec('mcp__github__create_issue'), allowNext)
+  assert.equal(askResult.kind, 'ask')
+  assert.equal(askResult.reason, 'External GitHub write requires confirmation')
+  assert.deepEqual(askResult.displayReason, {
+    en: 'Approve GitHub issue creation?',
+    zh: '确认创建 GitHub Issue？',
+  })
+
+  // 3. ask_strict preserves downstream non-allow and embeds [ask_strict] marker
+  const strictBlocked = await listener(makeExec('git_force_push'), async () => ({
+    kind: 'cancel' as const,
+  }))
+  assert.equal(strictBlocked.kind, 'cancel')
+
+  const strictResult = await listener(makeExec('git_force_push'), allowNext)
+  assert.equal(strictResult.kind, 'ask')
+  assert.equal(strictResult.reason, '[ask_strict] Force push rewrites remote history')
+  assert.deepEqual(strictResult.displayReason, {
+    en: 'Strict confirmation required for force push.',
+    zh: '强制推送需严格人工确认。',
+  })
+
+  // 4. allow passes through even when legacy preset ('plan') would deny work_signal
+  currentPreset = 'plan'
+  let allowNextCalled = false
+  const allowedByPolicy = await listener(
+    makeExec('mcp__metis-work__work_signal'),
+    async () => {
+      allowNextCalled = true
+      return { kind: 'allow' as const }
+    },
+  )
+  assert.equal(allowNextCalled, true)
+  assert.equal(allowedByPolicy.kind, 'allow')
+
+  // 5. undefined falls back to legacy decideMetisDshToolPermission
+  currentPreset = 'plan'
+  const legacyDenied = await listener(makeExec('mcp__metis-work__work_mutate'), allowNext)
+  assert.equal(legacyDenied.kind, 'deny')
+  assert.match(legacyDenied.reason ?? '', /plan/)
+
+  currentPreset = 'default'
+  const legacyAsked = await listener(makeExec('write'), allowNext)
+  assert.equal(legacyAsked.kind, 'ask')
+  assert.match(legacyAsked.reason ?? '', /default/)
+
+  // 6. Outer PTC run_code passes through without invoking evaluateTool; nested PTC calls ARE evaluated
+  const countBeforeRunCode = seenCalls.length
+  assert.equal((await listener(makeExec('run_code', undefined), allowNext)).kind, 'allow')
+  assert.equal(seenCalls.length, countBeforeRunCode)
+
+  const nestedDenied = await listener(makeExec('bash', Symbol('ptc-parent')), allowNext)
+  assert.equal(nestedDenied.kind, 'deny')
+  assert.equal(seenCalls.length, countBeforeRunCode + 1)
+})
+
+test('agent/created applies getDeniedToolNames safely and registers per-agent getPromptSections', () => {
+  const globalPromptSections: DshPromptSectionLike[] = []
+  let onAgentCreated: ((payload: unknown) => void) | undefined
+
+  const policyProvider: MetisSessionPolicyProvider = {
+    getDeniedToolNames(sessionId) {
+      if (sessionId === 'sess-readonly') {
+        return ['write', 'edit', 'zsh', 'run_code', 'nonexistent_tool', 'write', '  ']
+      }
+      if (sessionId === 'sess-empty-intersection') {
+        return ['run_code', 'nonexistent_tool']
+      }
+      return undefined
+    },
+    getPromptSections(sessionId, agent) {
+      if (sessionId === 'sess-readonly') {
+        return [
+          {
+            id: 'metis-role',
+            content: `Role: reviewer (model=${agent?.model ?? 'unknown'})`,
+          },
+          {
+            id: 'metis-work-context',
+            content: 'Work context with literal {{template_var}} syntax.',
+          },
+          // Duplicate id and empty content should be ignored cleanly
+          { id: 'metis-role', content: 'Duplicate ignored' },
+          { id: 'metis-blank', content: '   ' },
+        ]
+      }
+      if (sessionId === 'sess-late-policy') {
+        return [{ id: 'metis-role', content: 'Late-attached policy section.' }]
+      }
+      return undefined
+    },
+  }
+
+  const ctx: AgentBaseContextLike = {
+    metisSessionPolicy: policyProvider,
+    inject(names, callback) {
+      if (names.includes('systemPrompt')) {
+        callback({
+          systemPrompt: {
+            section(section: DshPromptSectionLike) {
+              globalPromptSections.push(section)
+            },
+          },
+        })
+      }
+    },
+    on(event, listener) {
+      if (event === 'agent/created') {
+        onAgentCreated = listener
+      }
+      return () => {}
+    },
+  }
+
+  apply(ctx)
+  assert.ok(onAgentCreated)
+
+  // 1. Agent with real DSH ToolsService.view(agent).restrictableNames shape
+  //    (note: 'zsh' is agent-own scoped and NOT in restrictableNames, so must be filtered out!)
+  const restrictedFilters: Array<{ readonly deny?: readonly string[] }> = []
+  const agentSections: DshPromptSectionLike[] = []
+  const readonlyAgent = {
+    id: 'sess-readonly',
+    session: { id: 'sess-readonly' },
+    model: {
+      current: () => ({ provider: 'deepseek', model: 'deepseek-reasoner' }),
+    },
+    ctx: {
+      tools: {
+        view: () => ({
+          restrictableNames: new Set(['read', 'write', 'edit', 'apply_patch', 'bash']),
+        }),
+        restrict(filter: { readonly deny?: readonly string[] }) {
+          restrictedFilters.push(filter)
+          return () => {}
+        },
+      },
+      systemPrompt: {
+        section(section: DshPromptSectionLike) {
+          agentSections.push(section)
+          return () => {}
+        },
+      },
+    },
+  }
+
+  onAgentCreated({ agent: readonlyAgent, source: 'startup' })
+
+  // Unknown names, run_code, duplicates, and own-scoped zsh are all filtered out
+  assert.deepEqual(restrictedFilters, [{ deny: ['write', 'edit'] }])
+
+  // Prompt sections registered individually on agent.ctx.systemPrompt with real DSH PromptSection contract
+  assert.equal(agentSections.length, 2)
+  assert.deepEqual(
+    agentSections.map((s) => ({
+      name: s.name,
+      text: s.text,
+      interpolate: s.interpolate,
+    })),
+    [
+      {
+        name: 'metis-role',
+        text: 'Role: reviewer (model=deepseek-reasoner)',
+        interpolate: false,
+      },
+      {
+        name: 'metis-work-context',
+        text: 'Work context with literal {{template_var}} syntax.',
+        interpolate: false,
+      },
+    ],
+  )
+  assert.ok(agentSections[0]!.order < agentSections[1]!.order)
+
+  // Global dynamic fallback section suppresses duplicate rendering for readonlyAgent
+  const dynamicFallback = globalPromptSections.find(
+    (s) => s.name === 'metis-session-policy',
+  )
+  assert.ok(dynamicFallback)
+  assert.equal(typeof dynamicFallback.text, 'function')
+  assert.equal(
+    (dynamicFallback.text as (ctx: { agent?: unknown }) => string)({
+      agent: readonlyAgent,
+    }),
+    '',
+  )
+
+  // 2. Empty intersection after filtering unknown/run_code must NOT call restrict()
+  let emptyRestrictCalled = false
+  onAgentCreated({
+    agent: {
+      session: { id: 'sess-empty-intersection' },
+      ctx: {
+        tools: {
+          definitions: () => [{ name: 'read' }, { name: 'write' }],
+          restrict() {
+            emptyRestrictCalled = true
+          },
+        },
+      },
+    },
+  })
+  assert.equal(emptyRestrictCalled, false)
+
+  // 3. Fallback tools.definitions() inspection works when tools.view is absent
+  const defRestricted: Array<{ readonly deny?: readonly string[] }> = []
+  onAgentCreated({
+    agent: {
+      session: { id: 'sess-readonly' },
+      ctx: {
+        tools: {
+          definitions: () => [{ name: 'read' }, { name: 'edit' }],
+          restrict(filter: { readonly deny?: readonly string[] }) {
+            defRestricted.push(filter)
+          },
+        },
+      },
+    },
+  })
+  assert.deepEqual(defRestricted, [{ deny: ['edit'] }])
+
+  // 4. Late-attached policy (agent created without agent.ctx.systemPrompt or before policy existed)
+  //    still renders via dynamic metis-session-policy section during assemble()
+  const lateAgent = {
+    session: { id: 'sess-late-policy' },
+    model: 'deepseek-chat',
+  }
+  assert.equal(
+    (dynamicFallback.text as (ctx: { agent?: unknown }) => string)({
+      agent: lateAgent,
+    }),
+    'Late-attached policy section.',
+  )
 })

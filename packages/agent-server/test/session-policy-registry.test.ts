@@ -1,0 +1,479 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
+import { MetisRoleRegistry } from '../src/roles.ts'
+import {
+  MAX_GRANT_SESSIONS,
+  MAX_GRANTS_PER_SESSION,
+  MetisSessionPolicyRegistry,
+} from '../src/session-policy-registry.ts'
+
+function makeTempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix))
+}
+
+describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and DSH agent-base bridge', () => {
+  it('stays lazy until mutated, persists passive metadata without secrets, and dedupes in-memory grants', () => {
+    const metisHome = makeTempDir('metis-session-policy-')
+    const cwd = join(metisHome, 'repo')
+    let nowMs = 1_700_000_000_000
+    let seq = 0
+    try {
+      const roleRegistry = new MetisRoleRegistry({
+        rolesDir: join(metisHome, 'roles'),
+        hostConfigDir: join(metisHome, 'host'),
+      })
+      const registry = new MetisSessionPolicyRegistry({
+        metisHome,
+        roleRegistry,
+        now: () => nowMs,
+        idGen: () => `grant-${++seq}`,
+      })
+
+      assert.equal(existsSync(join(metisHome, 'sessions-meta.json')), false)
+
+      registry.bindSessionRole('dsh-1', {
+        roleId: 'default',
+        cwd,
+        workContext: 'Secret runtime work context that stays in memory only',
+      })
+      assert.equal(existsSync(join(metisHome, 'sessions-meta.json')), true)
+      const persistedText = readFileSync(join(metisHome, 'sessions-meta.json'), 'utf8')
+      assert.equal(persistedText.includes('Secret runtime work context'), false)
+      assert.equal(persistedText.includes('DIRENV_DIFF'), false)
+
+      // Session grant deduplication by (capability, scopeKey)
+      const g1 = registry.addGrant('dsh-1', {
+        capability: 'terminal.exec',
+        scopeKey: 'npm test',
+        label: 'Run npm test',
+        match: { commands: ['npm test*'] },
+      })
+      assert.equal(g1.grants.length, 1)
+      const g2 = registry.addGrant('dsh-1', {
+        capability: 'terminal.exec',
+        scopeKey: 'npm test',
+        label: 'Run npm test (updated)',
+        match: { commands: ['npm test*'] },
+      })
+      assert.equal(g2.grants.length, 1)
+      assert.equal(g2.grant.label, 'Run npm test (updated)')
+
+      // Reload from disk preserves roleId/cwd without persisting ephemeral grants
+      const reloaded = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
+      assert.equal(reloaded.getSessionBinding('dsh-1')?.roleId, 'default')
+      assert.equal(reloaded.getSessionBinding('dsh-1')?.cwd, cwd)
+      assert.deepEqual(reloaded.listGrants('dsh-1'), [])
+    } finally {
+      safeRemoveTree(metisHome)
+    }
+  })
+
+  it('evaluates 4-state decisions where Session Grants upgrade ask only, never ask_strict or deny', () => {
+    const metisHome = makeTempDir('metis-4state-')
+    const cwd = join(metisHome, 'workspace')
+    try {
+      const roleRegistry = new MetisRoleRegistry({
+        rolesDir: join(metisHome, 'roles'),
+        hostConfigDir: join(metisHome, 'host'),
+      })
+      const registry = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
+      registry.bindSessionRole('sess-1', { roleId: 'default', cwd })
+
+      // Normal command -> ask
+      const normalBefore = registry.evaluateSessionTool('sess-1', {
+        capability: 'terminal.exec',
+        command: 'pnpm test',
+      })
+      assert.equal(normalBefore?.effectiveDecision, 'ask')
+
+      // High-risk force push -> ask_strict (Global Baseline floor)
+      const strictBefore = registry.evaluateSessionTool('sess-1', {
+        capability: 'terminal.exec',
+        command: 'git push --force origin main',
+      })
+      assert.equal(strictBefore?.effectiveDecision, 'ask_strict')
+
+      // Reading .env -> deny (Global Baseline redline)
+      const envDeny = registry.evaluateSessionTool('sess-1', {
+        capability: 'fs.read',
+        path: '.env',
+        inWorkspace: true,
+      })
+      assert.equal(envDeny?.effectiveDecision, 'deny')
+
+      // Add broad terminal.exec session grant
+      registry.addGrant('sess-1', {
+        capability: 'terminal.exec',
+        scopeKey: 'all-shell',
+        label: 'Allow shell in session',
+      })
+
+      // ask -> upgraded to allow
+      const normalAfter = registry.evaluateSessionTool('sess-1', {
+        capability: 'terminal.exec',
+        command: 'pnpm test',
+      })
+      assert.equal(normalAfter?.effectiveDecision, 'allow')
+      assert.equal(normalAfter?.source, 'session_grant')
+
+      // ask_strict -> STILL ask_strict (NEVER bypassed by Session Grants!)
+      const strictAfter = registry.evaluateSessionTool('sess-1', {
+        capability: 'terminal.exec',
+        command: 'git push --force origin main',
+      })
+      assert.equal(strictAfter?.effectiveDecision, 'ask_strict')
+
+      // onAsk: 'deny' converts ask & ask_strict into deny
+      registry.bindSessionRole('sess-headless', { roleId: 'default', cwd, onAsk: 'deny' })
+      assert.equal(
+        registry.evaluateSessionTool('sess-headless', {
+          capability: 'terminal.exec',
+          command: 'pnpm test',
+        })?.effectiveDecision,
+        'deny',
+      )
+    } finally {
+      safeRemoveTree(metisHome)
+    }
+  })
+
+  it('bridges DSH via asAgentBaseProvider() including Work OS onDshSessionPolicy work_signal under read-only role', () => {
+    const metisHome = makeTempDir('metis-dsh-bridge-')
+    const cwd = join(metisHome, 'repo')
+    try {
+      const roleRegistry = new MetisRoleRegistry({
+        rolesDir: join(metisHome, 'roles'),
+        hostConfigDir: join(metisHome, 'host'),
+      })
+      const registry = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
+      const provider = registry.asAgentBaseProvider()
+
+      // Legacy unbound DSH session returns undefined (falls through cleanly to legacy permissionPresets)
+      assert.equal(provider.evaluateTool('dsh-legacy', { name: 'bash', arguments: { command: 'ls' } }), undefined)
+      assert.equal(provider.getPromptSections('dsh-legacy', { model: 'deepseek-chat' }), undefined)
+      assert.equal(provider.getDeniedToolNames('dsh-legacy'), undefined)
+
+      // Work OS read-only DSH session bound to explorer + onDshSessionPolicy allowing work_signal
+      registry.bindSessionRole('dsh-work-ro', { roleId: 'explorer', cwd })
+      registry.setDshWorkPolicy('dsh-work-ro', {
+        allowedMcpVerbs: ['work_query', 'work_recall', 'work_signal'],
+        allowWorkspaceWrite: false,
+      })
+
+      assert.equal(
+        provider.evaluateTool('dsh-work-ro', {
+          name: 'mcp__metis-work__work_signal',
+          arguments: { kind: 'progress', summary: 'Found root cause' },
+        })?.decision,
+        'allow',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-work-ro', {
+          name: 'mcp__metis-work__work_query',
+          arguments: { workId: 'wrk_1' },
+        })?.decision,
+        'allow',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-work-ro', {
+          name: 'mcp__metis-work__work_mutate',
+          arguments: { op: 'advance', workId: 'wrk_1' },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-work-ro', {
+          name: 'write',
+          arguments: { path: join(cwd, 'src/a.ts') },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-work-ro', {
+          name: 'read',
+          arguments: { path: join(cwd, 'src/a.ts') },
+        })?.decision,
+        'allow',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-work-ro', {
+          name: 'read',
+          arguments: { path: join(cwd, '.env') },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-work-ro', {
+          name: 'read',
+          arguments: { path: join(cwd, '.env.example') },
+        })?.decision,
+        'allow',
+      )
+
+      const deniedTools = provider.getDeniedToolNames('dsh-work-ro') ?? []
+      assert.ok(deniedTools.includes('write'))
+      assert.ok(deniedTools.includes('edit'))
+      assert.ok(deniedTools.includes('apply_patch'))
+      assert.ok(deniedTools.includes('bash'))
+      assert.ok(deniedTools.includes('subagent'))
+
+      // Prompt sections omit Layer 1 (metis-identity) since agent-base already registers it
+      const sections = provider.getPromptSections('dsh-work-ro', { model: 'gemini-3-pro' }) ?? []
+      assert.deepEqual(
+        sections.map((s) => s.id),
+        ['metis-role'],
+      )
+      assert.match(sections[0]!.content, /<TOOL_CALL_MANDATE>/)
+
+      // Planner apply_patch touching both allowed docs/ and disallowed src/ fails closed (deny)
+      registry.bindSessionRole('dsh-planner', { roleId: 'planner', cwd })
+      assert.equal(
+        provider.evaluateTool('dsh-planner', {
+          name: 'apply_patch',
+          arguments: {
+            patch: [
+              '*** Begin Patch',
+              '*** Update File: docs/spec.md',
+              '*** Update File: src/secret.ts',
+              '*** End Patch',
+            ].join('\n'),
+          },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-planner', {
+          name: 'apply_patch',
+          arguments: {
+            patch: ['*** Begin Patch', '*** Update File: docs/spec.md', '*** End Patch'].join('\n'),
+          },
+        })?.decision,
+        'allow',
+      )
+      // Planner keeps write/edit/apply_patch visible so scoped writes to docs/** work, while bash is hidden
+      const plannerDenied = provider.getDeniedToolNames('dsh-planner') ?? []
+      assert.equal(plannerDenied.includes('write'), false)
+      assert.ok(plannerDenied.includes('bash'))
+
+      // Default role with destructive work_mutate op -> ask_strict
+      registry.bindSessionRole('dsh-default', { roleId: 'default', cwd })
+      assert.equal(
+        provider.evaluateTool('dsh-default', {
+          name: 'mcp__metis-work__work_mutate',
+          arguments: { op: 'compost', workId: 'wrk_9' },
+        })?.decision,
+        'ask_strict',
+      )
+    } finally {
+      safeRemoveTree(metisHome)
+    }
+  })
+
+  it('C3 + C5 + Minors #5 & #6 + M8: enforces apply_patch Move to & empty patch, move_file src+dst, homeDir ~/, metis_work & allowWorkspaceWrite, unknown DSH tools, and LRU-bounded grants', () => {
+    const metisHome = makeTempDir('metis-session-policy-fixes-')
+    const cwd = join(metisHome, 'repo')
+    const fakeHome = join(metisHome, 'fake-home')
+    try {
+      const roleRegistry = new MetisRoleRegistry({
+        rolesDir: join(metisHome, 'roles'),
+        hostConfigDir: join(metisHome, 'host'),
+      })
+      roleRegistry.saveGlobalBaseline({
+        schemaVersion: 1,
+        rules: [
+          ...roleRegistry.getGlobalBaseline().rules,
+          {
+            capability: 'fs.read',
+            effect: 'deny',
+            match: { paths: ['~/private-vault/**'] },
+            reason: 'Deny reading private home vault',
+          },
+        ],
+      })
+
+      const registry = new MetisSessionPolicyRegistry({
+        metisHome,
+        roleRegistry,
+        homeDir: fakeHome,
+      })
+      const provider = registry.asAgentBaseProvider()
+
+      // C3: apply_patch `*** Move to:` checked & zero-path apply_patch fails closed (deny)
+      registry.bindSessionRole('dsh-planner-c3', { roleId: 'planner', cwd })
+      assert.equal(
+        provider.evaluateTool('dsh-planner-c3', {
+          name: 'apply_patch',
+          arguments: {
+            patch: [
+              '*** Begin Patch',
+              '*** Update File: docs/spec.md',
+              '*** Move to: src/escaped.ts',
+              '*** End Patch',
+            ].join('\n'),
+          },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-planner-c3', {
+          name: 'apply_patch',
+          arguments: { patch: '*** Begin Patch\n*** End Patch' },
+        })?.decision,
+        'deny',
+      )
+
+      registry.bindSessionRole('dsh-default-c3', { roleId: 'default', cwd })
+      assert.equal(
+        provider.evaluateTool('dsh-default-c3', {
+          name: 'apply_patch',
+          arguments: {
+            patch: [
+              '*** Begin Patch',
+              '*** Update File: docs/a.md',
+              '*** Move to: .env',
+              '*** End Patch',
+            ].join('\n'),
+          },
+        })?.decision,
+        'deny',
+      )
+
+      // C3: move / move_file / rename_file checks BOTH source AND destination (and fails closed if missing one)
+      assert.equal(
+        provider.evaluateTool('dsh-default-c3', {
+          name: 'move_file',
+          arguments: { source: join(cwd, '.env'), destination: join(cwd, 'public.txt') },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-default-c3', {
+          name: 'rename_file',
+          arguments: { from: join(cwd, 'README.md'), to: join(cwd, '.env') },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-planner-c3', {
+          name: 'move_file',
+          arguments: { source: join(cwd, 'docs/a.md'), destination: join(cwd, 'docs/b.md') },
+        })?.decision,
+        'allow',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-planner-c3', {
+          name: 'move_file',
+          arguments: { source: join(cwd, 'docs/a.md'), destination: join(cwd, 'src/b.ts') },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-planner-c3', {
+          name: 'move',
+          arguments: { source: join(cwd, 'src/a.ts'), destination: join(cwd, 'docs/b.md') },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-default-c3', {
+          name: 'move_file',
+          arguments: { path: join(cwd, 'README.md') },
+        })?.decision,
+        'deny',
+      )
+
+      // C5: homeDir passed into evaluateMetisPermission expands ~/ custom rules + Windows C:.env
+      assert.equal(
+        provider.evaluateTool('dsh-default-c3', {
+          name: 'read',
+          arguments: { path: join(fakeHome, 'private-vault/key.txt') },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-default-c3', {
+          name: 'read',
+          arguments: { path: 'C:.env' },
+        })?.decision,
+        'deny',
+      )
+
+      // Minor #5: metis_work normalized to metis-work even for unknown verbs; allowWorkspaceWrite=false denies terminal.exec
+      registry.bindSessionRole('dsh-work-ro-default', { roleId: 'default', cwd })
+      registry.setDshWorkPolicy('dsh-work-ro-default', {
+        allowedMcpVerbs: ['work_query', 'work_signal'],
+        allowWorkspaceWrite: false,
+      })
+      assert.equal(
+        provider.evaluateTool('dsh-work-ro-default', {
+          name: 'mcp__metis_work__work_admin_danger',
+          arguments: {},
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-work-ro-default', {
+          name: 'bash',
+          arguments: { command: 'echo hello' },
+        })?.decision,
+        'deny',
+      )
+      assert.ok((provider.getDeniedToolNames('dsh-work-ro-default') ?? []).includes('bash'))
+
+      // Minor #6: unknown/unmapped DSH tool fails closed to ask (or deny when onAsk='deny')
+      assert.equal(
+        provider.evaluateTool('dsh-default-c3', {
+          name: 'mystery_unmapped_tool',
+          arguments: {},
+        })?.decision,
+        'ask',
+      )
+      registry.bindSessionRole('dsh-headless-c3', { roleId: 'default', cwd, onAsk: 'deny' })
+      assert.equal(
+        provider.evaluateTool('dsh-headless-c3', {
+          name: 'mystery_unmapped_tool',
+          arguments: {},
+        })?.decision,
+        'deny',
+      )
+
+      // M8: bounded grants map (MAX_GRANTS_PER_SESSION=64 and MAX_GRANT_SESSIONS=256 LRU)
+      for (let i = 0; i < MAX_GRANTS_PER_SESSION + 10; i += 1) {
+        registry.addGrant('sess-cap-per-session', {
+          capability: 'terminal.exec',
+          scopeKey: `cmd-${i}`,
+          label: `cmd-${i}`,
+        })
+      }
+      const cappedList = registry.listGrants('sess-cap-per-session')
+      assert.equal(cappedList.length, MAX_GRANTS_PER_SESSION)
+      assert.equal(cappedList[0]!.scopeKey, 'cmd-10')
+      assert.equal(cappedList[cappedList.length - 1]!.scopeKey, `cmd-${MAX_GRANTS_PER_SESSION + 9}`)
+
+      const lruRegistry = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
+      for (let s = 0; s < MAX_GRANT_SESSIONS; s += 1) {
+        lruRegistry.addGrant(`sess-lru-${s}`, {
+          capability: 'terminal.exec',
+          scopeKey: 'echo hi',
+          label: 'echo hi',
+        })
+      }
+      // Touch sess-lru-0 so sess-lru-1 becomes the oldest LRU entry
+      assert.equal(lruRegistry.listGrants('sess-lru-0').length, 1)
+      lruRegistry.addGrant('sess-lru-overflow', {
+        capability: 'terminal.exec',
+        scopeKey: 'echo hi',
+        label: 'echo hi',
+      })
+      assert.equal(lruRegistry.listGrants('sess-lru-0').length, 1)
+      assert.equal(lruRegistry.listGrants('sess-lru-1').length, 0)
+      assert.equal(lruRegistry.listGrants('sess-lru-overflow').length, 1)
+    } finally {
+      safeRemoveTree(metisHome)
+    }
+  })
+})
