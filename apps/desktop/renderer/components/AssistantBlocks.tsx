@@ -12,6 +12,7 @@ import type {
 } from "../bridge/types";
 import { CollapsibleSpineBlock } from "./CollapsibleSpineBlock";
 import { MarkdownBody } from "./MarkdownBody";
+import { stripInlineMarkdown } from "./markdown-preprocess";
 import { ToolTimeline, type FoldSignal } from "./ToolTimeline";
 
 function formatTraceDuration(ms: number): string {
@@ -143,7 +144,7 @@ export function ReasoningBlockView({
   }, [foldSignal]);
 
   const open = userOpen ?? defaultOpen ?? density === "detailed";
-  const preview = text.replace(/\s+/g, " ").trim();
+  const preview = stripInlineMarkdown(text);
   const tokenLabel =
     !streaming && reasoningTokens != null && reasoningTokens > 0
       ? `${formatTokenCount(reasoningTokens)} tok`

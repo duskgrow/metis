@@ -20,6 +20,7 @@ import type {
   SystemContextNote,
 } from "../bridge/types";
 import { dispatchOpenEngineAuth } from "./auth-display-utils";
+import { MarkdownBody } from "./MarkdownBody";
 
 const QUOTA_CODE_RE = /quota|rate.?limit|429|exhausted|credit|limit/i;
 const QUOTA_TEXT_RE =
@@ -143,7 +144,7 @@ export function CompactionDivider({
           className="compaction-summary-body"
           data-testid="compaction-summary-body"
         >
-          {summary}
+          <MarkdownBody content={summary} compact />
         </div>
       )}
     </div>

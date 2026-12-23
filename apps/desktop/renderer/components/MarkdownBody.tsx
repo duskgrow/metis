@@ -15,15 +15,21 @@ import {
 import Markdown, {
   defaultUrlTransform,
   type Components,
+  type Options as ReactMarkdownOptions,
   type UrlTransform,
 } from "react-markdown";
+import rehypeKatex from "rehype-katex";
+import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 import {
   AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  Image as ImageIcon,
+  ImageOff,
   Info,
   Lightbulb,
   MessageSquareWarning,
@@ -39,6 +45,10 @@ import { writeClipboardText } from "../bridge/snapshot-utils";
 import { slugifyHeading } from "./artifacts-outline";
 import { renderHighlightedLineTokens } from "./code-surface/CodeSurface";
 import { useHighlightedCodeLines } from "./code-surface/lezer-highlighter";
+import {
+  completeStreamingMarkdown,
+  normalizeLatexDelimiters,
+} from "./markdown-preprocess";
 import { MermaidDiagram } from "./MermaidDiagram";
 import "../styles/stream.css";
 
@@ -240,7 +250,9 @@ function transformSoftBreaksInNode(node: MdastNode): void {
   if (
     node.type === "code" ||
     node.type === "inlineCode" ||
-    node.type === "html"
+    node.type === "html" ||
+    node.type === "math" ||
+    node.type === "inlineMath"
   ) {
     return;
   }
@@ -279,9 +291,29 @@ function remarkSoftBreaks() {
   };
 }
 
-const REMARK_PLUGINS_DEFAULT = [remarkGfm];
-const REMARK_PLUGINS_COMPACT = [remarkGfm, remarkSoftBreaks];
-const REHYPE_PLUGINS = [rehypeHeadingIds];
+const REHYPE_KATEX_OPTIONS = {
+  strict: false,
+  trust: false,
+  maxExpand: 1000,
+  maxSize: 100,
+  errorColor: "var(--metis-status-danger)",
+} as const;
+
+const REMARK_PLUGINS_DEFAULT: NonNullable<ReactMarkdownOptions["remarkPlugins"]> = [
+  remarkGfm,
+  remarkCjkFriendly,
+  remarkMath,
+];
+const REMARK_PLUGINS_COMPACT: NonNullable<ReactMarkdownOptions["remarkPlugins"]> = [
+  remarkGfm,
+  remarkCjkFriendly,
+  remarkMath,
+  remarkSoftBreaks,
+];
+const REHYPE_PLUGINS: NonNullable<ReactMarkdownOptions["rehypePlugins"]> = [
+  rehypeHeadingIds,
+  [rehypeKatex, REHYPE_KATEX_OPTIONS],
+];
 
 type AlertKind = "note" | "tip" | "important" | "warning" | "caution";
 
@@ -565,7 +597,41 @@ function MarkdownMermaidBlock({ code }: { code: string }) {
   return <MermaidDiagram code={code} streaming={streaming} />;
 }
 
-const BLOCKED_URL_SCHEME_RE = /^(?:javascript|vbscript|data):/i;
+const BLOCKED_URL_SCHEME_RE = /^(?:javascript|vbscript):/i;
+const DATA_URL_SCHEME_RE = /^data:/i;
+const FILE_URL_SCHEME_RE = /^file:/i;
+const DIRECT_IMAGE_URL_RE = /^(?:https?:\/\/|blob:)/i;
+const SAFE_IMAGE_DATA_URL_RE =
+  /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|x-icon|avif|svg\+xml);base64,[A-Za-z0-9+/=]+$/i;
+const WINDOWS_DRIVE_PATH_RE = /^[a-zA-Z]:[\\/]/;
+const GENERIC_URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+function isDirectRenderableImageSrc(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const schemeProbe = trimmed.replace(/[\u0000-\u0020]+/g, "");
+  if (BLOCKED_URL_SCHEME_RE.test(schemeProbe)) return false;
+  if (DIRECT_IMAGE_URL_RE.test(trimmed)) return true;
+  return SAFE_IMAGE_DATA_URL_RE.test(trimmed);
+}
+
+function isLocalImageSrc(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const schemeProbe = trimmed.replace(/[\u0000-\u0020]+/g, "");
+  if (
+    BLOCKED_URL_SCHEME_RE.test(schemeProbe) ||
+    DATA_URL_SCHEME_RE.test(schemeProbe) ||
+    DIRECT_IMAGE_URL_RE.test(trimmed) ||
+    trimmed.startsWith("//")
+  ) {
+    return false;
+  }
+  if (FILE_URL_SCHEME_RE.test(schemeProbe) || WINDOWS_DRIVE_PATH_RE.test(trimmed)) {
+    return true;
+  }
+  return !GENERIC_URI_SCHEME_RE.test(schemeProbe);
+}
 
 function formatFileRefTooltip(parsed: ParsedFileReference): string {
   const lineSuffix =
@@ -577,18 +643,146 @@ function formatFileRefTooltip(parsed: ParsedFileReference): string {
   return `打开文件 ${parsed.rawPath}${lineSuffix}`;
 }
 
-export const markdownUrlTransform: UrlTransform = (url, key) => {
-  const trimmed = url.trim();
-  if (!trimmed) return "";
-  const schemeProbe = trimmed.replace(/[\u0000-\u0020]+/g, "");
-  if (BLOCKED_URL_SCHEME_RE.test(schemeProbe)) {
-    return "";
+export function createMarkdownUrlTransform(options: {
+  readonly allowFileHref: boolean;
+  readonly allowLocalImageSrc: boolean;
+}): UrlTransform {
+  return (url, key) => {
+    const trimmed = url.trim();
+    if (!trimmed) return "";
+    const schemeProbe = trimmed.replace(/[\u0000-\u0020]+/g, "");
+    if (BLOCKED_URL_SCHEME_RE.test(schemeProbe)) {
+      return "";
+    }
+    if (key === "src") {
+      if (isDirectRenderableImageSrc(trimmed)) {
+        return trimmed;
+      }
+      if (DATA_URL_SCHEME_RE.test(schemeProbe)) {
+        return "";
+      }
+      if (options.allowLocalImageSrc && isLocalImageSrc(trimmed)) {
+        return trimmed;
+      }
+      if (FILE_URL_SCHEME_RE.test(schemeProbe)) {
+        return "";
+      }
+      return defaultUrlTransform(url);
+    }
+    if (DATA_URL_SCHEME_RE.test(schemeProbe)) {
+      return "";
+    }
+    if (
+      key === "href" &&
+      options.allowFileHref &&
+      parseFileReferenceHref(trimmed)
+    ) {
+      return trimmed;
+    }
+    return defaultUrlTransform(url);
+  };
+}
+
+export const markdownUrlTransform: UrlTransform = createMarkdownUrlTransform({
+  allowFileHref: true,
+  allowLocalImageSrc: true,
+});
+
+type LocalImageState =
+  | { readonly status: "loading" }
+  | { readonly status: "ready"; readonly resolvedSrc: string }
+  | { readonly status: "error" };
+
+interface MarkdownLocalImageProps {
+  readonly rawSrc: string;
+  readonly alt: string;
+  readonly title?: string;
+  readonly resolveImageSrc: (rawSrc: string) => Promise<string | null>;
+}
+
+function MarkdownLocalImage({
+  rawSrc,
+  alt,
+  title,
+  resolveImageSrc,
+}: MarkdownLocalImageProps) {
+  const [state, setState] = useState<LocalImageState>({ status: "loading" });
+
+  useEffect(() => {
+    let cancelled = false;
+    setState({ status: "loading" });
+    Promise.resolve()
+      .then(() => resolveImageSrc(rawSrc))
+      .then((resolved) => {
+        if (cancelled) return;
+        const candidate = typeof resolved === "string" ? resolved.trim() : "";
+        if (candidate && isDirectRenderableImageSrc(candidate)) {
+          setState({ status: "ready", resolvedSrc: candidate });
+        } else {
+          setState({ status: "error" });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setState({ status: "error" });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [rawSrc, resolveImageSrc]);
+
+  if (state.status === "ready") {
+    return (
+      <img
+        className="md-image"
+        src={state.resolvedSrc}
+        alt={alt}
+        title={title || undefined}
+        loading="lazy"
+        onError={() => setState({ status: "error" })}
+      />
+    );
   }
-  if (key === "href" && parseFileReferenceHref(trimmed)) {
-    return trimmed;
+
+  const label = alt || rawSrc;
+  if (state.status === "loading") {
+    return (
+      <span
+        className="md-image-fallback md-image-loading"
+        data-testid="md-image-loading"
+        data-raw-src={rawSrc}
+        role="status"
+        aria-label={alt ? `正在加载图片：${alt}` : "正在加载图片"}
+      >
+        <ImageIcon
+          size={13}
+          className="md-image-fallback-icon"
+          aria-hidden="true"
+        />
+        <span className="md-image-fallback-label">{label}</span>
+      </span>
+    );
   }
-  return defaultUrlTransform(url);
-};
+
+  return (
+    <span
+      className="md-image-fallback"
+      data-testid="md-image-fallback"
+      data-raw-src={rawSrc}
+      role="img"
+      aria-label={label}
+      title={title ?? rawSrc}
+    >
+      <ImageOff
+        size={13}
+        className="md-image-fallback-icon"
+        aria-hidden="true"
+      />
+      <span className="md-image-fallback-label">{label}</span>
+    </span>
+  );
+}
 
 interface InlineCodeProps extends ComponentPropsWithoutRef<"code"> {
   onOpenFile?: (target: ParsedFileReference) => void;
@@ -645,6 +839,7 @@ function InlineCode({
 export interface MarkdownBodyProps {
   content: string;
   onOpenFile?: (target: ParsedFileReference) => void;
+  resolveImageSrc?: (rawSrc: string) => Promise<string | null>;
   streaming?: boolean;
   compact?: boolean;
   inline?: boolean;
@@ -664,6 +859,7 @@ function findScopedElementById(
 
 function createMarkdownComponents(
   onOpenFile?: (target: ParsedFileReference) => void,
+  resolveImageSrc?: (rawSrc: string) => Promise<string | null>,
   inline = false,
 ): Components {
   return {
@@ -798,21 +994,157 @@ function createMarkdownComponents(
         </a>
       );
     },
+    img({ src, alt, title }) {
+      const rawSrc = typeof src === "string" ? src.trim() : "";
+      const safeAlt = alt ?? "";
+      if (!rawSrc) {
+        if (!safeAlt) return null;
+        return (
+          <span
+            className="md-image-fallback"
+            data-testid="md-image-fallback"
+            role="img"
+            aria-label={safeAlt}
+            title={title || undefined}
+          >
+            <ImageOff
+              size={13}
+              className="md-image-fallback-icon"
+              aria-hidden="true"
+            />
+            <span className="md-image-fallback-label">{safeAlt}</span>
+          </span>
+        );
+      }
+      if (isDirectRenderableImageSrc(rawSrc)) {
+        return (
+          <img
+            className="md-image"
+            src={rawSrc}
+            alt={safeAlt}
+            title={title || undefined}
+            loading="lazy"
+          />
+        );
+      }
+      if (isLocalImageSrc(rawSrc) && resolveImageSrc) {
+        return (
+          <MarkdownLocalImage
+            rawSrc={rawSrc}
+            alt={safeAlt}
+            title={title}
+            resolveImageSrc={resolveImageSrc}
+          />
+        );
+      }
+      const fallbackLabel = safeAlt || rawSrc;
+      return (
+        <span
+          className="md-image-fallback"
+          data-testid="md-image-fallback"
+          data-raw-src={rawSrc}
+          role="img"
+          aria-label={fallbackLabel}
+          title={title ?? rawSrc}
+        >
+          <ImageOff
+            size={13}
+            className="md-image-fallback-icon"
+            aria-hidden="true"
+          />
+          <span className="md-image-fallback-label">{fallbackLabel}</span>
+        </span>
+      );
+    },
   };
+}
+
+/**
+ * Escape leading CommonMark block-trigger prefixes on each line so `inline={true}`
+ * Markdown (e.g. heading titles like `## 1. **核心** \`code\` $x^2$` or inline
+ * text fragments around composer pills) always renders phrasing content instead
+ * of `<ol>`, `<ul>`, `<blockquote>`, `<h1-h6>`, `<hr>`, or `<pre>`.
+ */
+function escapeInlineBlockPrefixes(markdown: string): string {
+  if (!markdown) return markdown;
+  return markdown
+    .split("\n")
+    .map((rawLine) => {
+      const hasCr = rawLine.endsWith("\r");
+      const cr = hasCr ? "\r" : "";
+      let line = hasCr ? rawLine.slice(0, -1) : rawLine;
+
+      // Collapse 4+ leading spaces or leading tabs so CommonMark cannot turn
+      // the line into an indented `<pre><code>` block.
+      if (/^(?: {4,}|\t)/.test(line)) {
+        line = ` ${line.replace(/^[ \t]+/, "")}`;
+      }
+
+      // Blockquote: `> ...`
+      if (/^ {0,3}>/.test(line)) {
+        return `${line.replace(/^( {0,3})>/, "$1\\>")}${cr}`;
+      }
+      // ATX heading: `# ...` .. `###### ...`
+      if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(line)) {
+        return `${line.replace(/^( {0,3})#/, "$1\\#")}${cr}`;
+      }
+      // Thematic break: `---`, `***`, `___`, `- - -`, etc. (does not match `**bold**` or `***bold***`)
+      if (/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(line)) {
+        return `${line.replace(/^( {0,3})([-*_])/, "$1\\$2")}${cr}`;
+      }
+      // Setext heading underline: `===`
+      if (/^ {0,3}=+[ \t]*$/.test(line)) {
+        return `${line.replace(/^( {0,3})=/, "$1\\=")}${cr}`;
+      }
+      // Ordered list marker: `1. ` / `2) ` (and bare `1.` / `2)`)
+      if (/^ {0,3}\d{1,9}[.)](?:[ \t]|$)/.test(line)) {
+        return `${line.replace(/^( {0,3}\d{1,9})([.)])/, "$1\\$2")}${cr}`;
+      }
+      // Unordered list marker: `- `, `+ `, `* ` (does not match `*em*` or `**strong**`)
+      if (/^ {0,3}[-+*](?:[ \t]|$)/.test(line)) {
+        return `${line.replace(/^( {0,3})([-+*])/, "$1\\$2")}${cr}`;
+      }
+      // Tilde code fence (`~~~`+, preserving `~~strike~~`)
+      if (/^ {0,3}~{3,}/.test(line)) {
+        return `${line.replace(/^( {0,3})~/, "$1\\~")}${cr}`;
+      }
+      // Unclosed backtick code fence (` ```lang `, preserving inline ```` ```code``` ````)
+      if (/^ {0,3}`{3,}[^`]*$/.test(line)) {
+        return `${line.replace(/^( {0,3})`/, "$1\\`")}${cr}`;
+      }
+      return rawLine;
+    })
+    .join("\n");
 }
 
 export function MarkdownBody({
   content,
   onOpenFile,
+  resolveImageSrc,
   streaming = false,
   compact = false,
   inline = false,
   lang,
 }: MarkdownBodyProps) {
   const components = useMemo(
-    () => createMarkdownComponents(onOpenFile, inline),
-    [onOpenFile, inline],
+    () => createMarkdownComponents(onOpenFile, resolveImageSrc, inline),
+    [onOpenFile, resolveImageSrc, inline],
   );
+  const urlTransform = useMemo(
+    () =>
+      createMarkdownUrlTransform({
+        allowFileHref: Boolean(onOpenFile),
+        allowLocalImageSrc: Boolean(resolveImageSrc),
+      }),
+    [onOpenFile, resolveImageSrc],
+  );
+  const processedContent = useMemo(() => {
+    const normalized = normalizeLatexDelimiters(content);
+    const completed = streaming
+      ? completeStreamingMarkdown(normalized)
+      : normalized;
+    return inline ? escapeInlineBlockPrefixes(completed) : completed;
+  }, [content, streaming, inline]);
   const resolvedLang = useMemo(
     () => (inline ? undefined : (lang ?? detectPrimaryTextLang(content))),
     [content, inline, lang],
@@ -826,10 +1158,10 @@ export function MarkdownBody({
       <Markdown
         remarkPlugins={remarkPlugins}
         rehypePlugins={REHYPE_PLUGINS}
-        urlTransform={onOpenFile ? markdownUrlTransform : defaultUrlTransform}
+        urlTransform={urlTransform}
         components={components}
       >
-        {content}
+        {processedContent}
       </Markdown>
     </MarkdownStreamingContext.Provider>
   );

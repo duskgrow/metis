@@ -74,6 +74,68 @@
   border-radius: 6px;
   margin: 4px 0;
 }
+.md-body .md-image {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--metis-radius-sm, 6px);
+  margin: 4px 0;
+}
+.md-body .md-image-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 9px;
+  margin: 4px 0;
+  border-radius: var(--metis-radius-sm, 6px);
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  background: var(--metis-bg-hover);
+  font-family: var(--metis-font-sans);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--metis-text-muted);
+  vertical-align: middle;
+}
+.md-body .md-image-fallback.md-image-loading {
+  animation: metis-skeleton-breathe 1.6s ease-in-out infinite;
+}
+.md-body .md-image-fallback-icon {
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+.md-body .md-image-fallback-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* KaTeX Math Rendering — Reset CJK Typography & Responsive Display Scroll */
+.md-body .katex,
+.md-body .katex-display {
+  text-autospace: no-autospace;
+  text-spacing-trim: normal;
+  line-break: auto;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+.md-body .katex {
+  font-size: 1.06em;
+}
+.md-body .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  margin: 0.75em 0;
+  padding: 0.25em 0;
+}
+.md-body .katex-display > .katex {
+  text-align: center;
+}
+.md-body .katex-error {
+  color: var(--metis-status-danger);
+  font-family: var(--metis-font-mono);
+  font-size: 0.9em;
+}
 .md-body h1,
 .md-body h2,
 .md-body h3,
@@ -746,6 +808,9 @@
   .md-mermaid-toolbar,
   .md-mermaid-tool-btn {
     transition: none;
+  }
+  .md-body .md-image-fallback.md-image-loading {
+    animation: none;
   }
 }
 
@@ -3867,7 +3932,7 @@
   font-size: 11.5px;
   line-height: 1.55;
   color: var(--metis-text-secondary);
-  white-space: pre-wrap;
+  white-space: normal;
   word-break: break-word;
   max-height: 220px;
   overflow-y: auto;

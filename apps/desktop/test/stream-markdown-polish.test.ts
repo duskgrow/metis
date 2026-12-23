@@ -292,7 +292,9 @@ test("MarkdownBody SSR renders GFM task lists, deterministic CJK & Latin heading
   // Strikethrough & image
   assert.ok(html.includes("<del>废弃</del>"));
   assert.ok(
-    html.includes('<img src="https://example.com/diagram.png" alt="示例图"/>'),
+    html.includes(
+      '<img class="md-image" src="https://example.com/diagram.png" alt="示例图" loading="lazy"/>',
+    ),
   );
 
   // Selectable clickable file-ref inline token

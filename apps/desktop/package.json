@@ -36,12 +36,16 @@
     "@xterm/addon-webgl": "catalog:",
     "@xterm/xterm": "catalog:",
     "highlight.js": "catalog:",
+    "katex": "catalog:",
     "lucide-react": "catalog:",
     "pele": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:",
     "react-markdown": "catalog:",
-    "remark-gfm": "catalog:"
+    "rehype-katex": "catalog:",
+    "remark-cjk-friendly": "catalog:",
+    "remark-gfm": "catalog:",
+    "remark-math": "catalog:"
   },
   "devDependencies": {
     "@metis/agent-server": "workspace:*",
