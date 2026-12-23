@@ -9,6 +9,8 @@ import {
   createCustomAcpDriver,
   normalizeAuthStatusResult,
   normalizeAuthenticateResult,
+  normalizeElicitationFormSchema,
+  normalizeElicitationRequest,
   normalizeInitializeResult,
   normalizeSessionUpdate,
   resolveTerminalAuthLaunchSpec,
@@ -956,5 +958,109 @@ describe('packages/acp-runtime M5 Fork / Rewind / Cursor foundation', () => {
     } finally {
       await supervisor.dispose()
     }
+  })
+
+  it('normalizes JSON Schema oneOf, anyOf, items.anyOf, and items.oneOf titled enums in elicitation forms', () => {
+    const req = normalizeElicitationRequest({
+      elicitationId: 'elicit-titled-1',
+      sessionId: 'sess-1',
+      mode: 'form',
+      title: 'Deployment Options',
+      message: 'Pick cluster and addons',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          region: {
+            title: 'Region',
+            oneOf: [
+              { const: 'us-east', title: 'US East', description: 'Virginia' },
+              { const: 'eu-west', title: 'EU West' },
+            ],
+          },
+          tier: {
+            type: 'string',
+            title: 'Tier',
+            anyOf: [
+              { const: 'std', title: 'Standard' },
+              { const: 'pro', description: 'Production SLA' },
+            ],
+          },
+          mixedUnion: {
+            type: 'string',
+            title: 'Fallback Text',
+            anyOf: [{ type: 'string' }, { type: 'null' }],
+          },
+          addons: {
+            type: 'array',
+            title: 'Addons',
+            items: {
+              anyOf: [
+                { const: 'metrics', title: 'Metrics' },
+                { const: 'tracing', title: 'Distributed Tracing' },
+              ],
+            },
+          },
+          plugins: {
+            title: 'Plugins',
+            items: {
+              oneOf: [
+                { const: 'auth', title: 'Auth Plugin' },
+                { const: 'cache', title: 'Cache Plugin' },
+              ],
+            },
+          },
+        },
+        required: ['region', 'addons'],
+      },
+    })
+
+    assert.equal(req.mode, 'form')
+    assert.deepEqual(req.schema?.properties.region, {
+      type: 'string',
+      title: 'Region',
+      enum: ['us-east', 'eu-west'],
+      enumNames: ['US East', 'EU West'],
+    })
+    assert.deepEqual(req.schema?.properties.tier, {
+      type: 'string',
+      title: 'Tier',
+      enum: ['std', 'pro'],
+      enumNames: ['Standard', 'Production SLA'],
+    })
+    assert.deepEqual(req.schema?.properties.mixedUnion, {
+      type: 'string',
+      title: 'Fallback Text',
+    })
+    assert.deepEqual(req.schema?.properties.addons, {
+      type: 'array',
+      title: 'Addons',
+      items: {
+        type: 'string',
+        enum: ['metrics', 'tracing'],
+        enumNames: ['Metrics', 'Distributed Tracing'],
+      },
+    })
+    assert.deepEqual(req.schema?.properties.plugins, {
+      type: 'array',
+      title: 'Plugins',
+      items: {
+        type: 'string',
+        enum: ['auth', 'cache'],
+        enumNames: ['Auth Plugin', 'Cache Plugin'],
+      },
+    })
+
+    const standalone = normalizeElicitationFormSchema({
+      type: 'object',
+      properties: {
+        plain: {
+          oneOf: [{ const: 'a' }, { const: 'b' }],
+        },
+      },
+    })
+    assert.deepEqual(standalone?.properties.plain, {
+      type: 'string',
+      enum: ['a', 'b'],
+    })
   })
 })

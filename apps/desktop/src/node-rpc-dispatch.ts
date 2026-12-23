@@ -3490,13 +3490,23 @@ export async function dispatchNodeRpc(
       }
       case "attention:respondQuestion": {
         const questionId = strTrim(p, "questionId") ?? strTrim(p, "callId");
+        const rawAnswer =
+          p.answer !== undefined
+            ? p.answer
+            : p.answers !== undefined
+              ? Array.isArray(p.answers)
+                ? { answers: p.answers }
+                : p.answers
+              : p.selected !== undefined || p.custom !== undefined
+                ? { selected: p.selected, custom: p.custom }
+                : undefined;
         return !sessionId || !questionId
           ? invalid("missing_question_fields")
           : await waterfalls.respondQuestion(
               handle,
               sessionId,
               questionId,
-              p.answer,
+              rawAnswer,
             );
       }
       case "terminal:open": {

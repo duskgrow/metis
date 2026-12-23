@@ -303,6 +303,23 @@ export function mergeBridgePendingInteractions({
             ],
           });
         } else {
+          const mergedOptions =
+            liveQ.options.length > 0 ? liveQ.options : item.payload.options;
+          const mergedQuestions =
+            liveQ.questions && liveQ.questions.length > 0
+              ? liveQ.questions
+              : item.payload.questions;
+          const mergedHeader = liveQ.header ?? item.payload.header;
+          const mergedDetail = liveQ.detail ?? item.payload.detail;
+          const mergedMultiSelect =
+            liveQ.multiSelect !== undefined
+              ? liveQ.multiSelect
+              : item.payload.multiSelect;
+          const mergedUrl = liveQ.url ?? item.payload.url;
+          const mergedAwaitingExternal =
+            liveQ.awaitingExternal !== undefined
+              ? liveQ.awaitingExternal
+              : item.payload.awaitingExternal;
           merged.push({
             ...item,
             kind: liveQ.mode === "url" ? "session_elicitation" : "session_question",
@@ -311,10 +328,20 @@ export function mergeBridgePendingInteractions({
               kind: "choice",
               requestId: liveQ.id,
               prompt: liveQ.prompt || liveQ.message || liveQ.title || item.prompt,
-              ...(liveQ.options.length > 0 ? { options: liveQ.options } : {}),
-              ...(liveQ.url ? { url: liveQ.url } : {}),
-              ...(liveQ.awaitingExternal !== undefined
-                ? { awaitingExternal: liveQ.awaitingExternal }
+              ...(mergedHeader ? { header: mergedHeader } : {}),
+              ...(mergedDetail ? { detail: mergedDetail } : {}),
+              ...(mergedMultiSelect !== undefined
+                ? { multiSelect: mergedMultiSelect }
+                : {}),
+              ...(mergedOptions && mergedOptions.length > 0
+                ? { options: mergedOptions }
+                : {}),
+              ...(mergedQuestions && mergedQuestions.length > 0
+                ? { questions: mergedQuestions }
+                : {}),
+              ...(mergedUrl ? { url: mergedUrl } : {}),
+              ...(mergedAwaitingExternal !== undefined
+                ? { awaitingExternal: mergedAwaitingExternal }
                 : {}),
             },
             actions:
@@ -452,7 +479,15 @@ export function mergeBridgePendingInteractions({
           kind: "choice",
           requestId: question.id,
           prompt: question.prompt || question.message || question.title || "请选择处理方式",
+          ...(question.header ? { header: question.header } : {}),
+          ...(question.detail ? { detail: question.detail } : {}),
+          ...(question.multiSelect !== undefined
+            ? { multiSelect: question.multiSelect }
+            : {}),
           ...(question.options.length > 0 ? { options: question.options } : {}),
+          ...(question.questions && question.questions.length > 0
+            ? { questions: question.questions }
+            : {}),
           ...(question.url ? { url: question.url } : {}),
           ...(question.awaitingExternal !== undefined
             ? { awaitingExternal: question.awaitingExternal }

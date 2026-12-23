@@ -38,6 +38,8 @@ import {
   type HostPendingQuestion,
   type HostPermissionDecision,
   type HostPermissionMode,
+  type HostQuestionItem,
+  type HostQuestionOption,
   type HostQuotaRefreshRequest,
   type HostQuotasResponse,
   type HostRespondPermissionRequest,
@@ -316,6 +318,10 @@ export type DshResolveAgentResultLike =
   | { readonly agent: DshAgentLike }
   | { readonly error: DshRemoteErrorLike }
 
+export interface DshUserQuestionsLike {
+  answer?(sessionId: string, callId: string, answer: unknown): Promise<unknown> | unknown
+}
+
 export interface DshSessionSummaryLike {
   readonly agentAvailable?: boolean
   readonly sessionId: string
@@ -566,6 +572,7 @@ export interface DshHostContextLike {
   readonly subagents?: DshSubagentsLike
   readonly commands?: DshCommandsLike
   readonly permissionPresets?: DshPermissionPresetsLike
+  readonly userQuestions?: DshUserQuestionsLike
   get?(serviceName: string): unknown
   on?(event: string, listener: (...args: unknown[]) => void): (() => void) | void
   effect?(setup: () => (() => void) | void): unknown
@@ -1435,10 +1442,136 @@ function parseDshPendingApprovalItem(raw: unknown): HostPendingPermissionSummary
   }
 }
 
-function extractDshApprovalProjection(values: Readonly<Record<string, unknown>>): {
+const SETTLED_DSH_QUESTION_STATES = new Set([
+  'answered',
+  'cancelled',
+  'canceled',
+  'closed',
+  'resolved',
+  'expired',
+  'done',
+  'completed',
+])
+
+function parseDshQuestionOptions(rawOptions: unknown): HostQuestionOption[] | undefined {
+  if (!Array.isArray(rawOptions)) return undefined
+  const out: HostQuestionOption[] = []
+  for (const opt of rawOptions) {
+    if (typeof opt === 'string') {
+      const label = opt.trim()
+      if (!label) continue
+      out.push({ key: String(out.length + 1), label })
+    } else if (isRecord(opt)) {
+      const label =
+        optStr(opt.label) ?? optStr(opt.title) ?? optStr(opt.name) ?? optStr(opt.value)
+      if (!label) continue
+      const key = optStr(opt.key) ?? String(out.length + 1)
+      const detail = optStr(opt.detail) ?? optStr(opt.description)
+      const description = optStr(opt.description)
+      out.push({
+        key,
+        label,
+        ...(detail ? { detail } : {}),
+        ...(description ? { description } : {}),
+      })
+    }
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function parseDshQuestionItems(
+  rawQuestions: unknown,
+  fallbackId: string,
+): HostQuestionItem[] | undefined {
+  if (!Array.isArray(rawQuestions)) return undefined
+  const out: HostQuestionItem[] = []
+  for (const item of rawQuestions) {
+    if (typeof item === 'string') {
+      const qText = item.trim()
+      if (!qText) continue
+      out.push({ id: `${fallbackId}-${out.length + 1}`, question: qText })
+      continue
+    }
+    if (!isRecord(item)) continue
+    const question =
+      optStr(item.question) ??
+      optStr(item.prompt) ??
+      optStr(item.title) ??
+      optStr(item.message) ??
+      optStr(item.header)
+    if (!question) continue
+    const id = optStr(item.id) ?? optStr(item.questionId) ?? `${fallbackId}-${out.length + 1}`
+    const header = optStr(item.header)
+    const detail = optStr(item.detail) ?? optStr(item.description)
+    const options = parseDshQuestionOptions(item.options ?? item.choices)
+    const multiSelect = Boolean(item.multiSelect ?? item.multi_select)
+    const intent = optStr(item.intent)
+    out.push({
+      id,
+      question,
+      ...(header ? { header } : {}),
+      ...(detail ? { detail } : {}),
+      ...(options ? { options } : {}),
+      ...(multiSelect ? { multiSelect: true } : {}),
+      ...(intent ? { intent } : {}),
+    })
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function parseDshPendingQuestionEntry(
+  raw: unknown,
+  sessionId: string,
+): HostPendingQuestion | undefined {
+  if (!isRecord(raw)) return undefined
+  const entryState = optStr(raw.state)?.toLowerCase() ?? optStr(raw.status)?.toLowerCase()
+  if (entryState && SETTLED_DSH_QUESTION_STATES.has(entryState)) return undefined
+  const wait = isRecord(raw.wait) ? raw.wait : undefined
+  const requestId =
+    optStr(raw.callId) ??
+    optStr(raw.questionId) ??
+    optStr(wait?.callId) ??
+    optStr(raw.requestId) ??
+    optStr(raw.id)
+  if (!requestId) return undefined
+  const questions = parseDshQuestionItems(raw.questions, requestId)
+  const first = questions?.[0]
+  const topOptions = parseDshQuestionOptions(raw.options ?? raw.choices)
+  const options = first?.options ?? topOptions
+  const prompt =
+    first?.question ??
+    optStr(raw.prompt) ??
+    optStr(raw.question) ??
+    optStr(raw.message) ??
+    optStr(raw.title)
+  if (!prompt && !questions) return undefined
+  const header = first?.header ?? optStr(raw.header)
+  const detail = first?.detail ?? optStr(raw.detail) ?? optStr(raw.description)
+  const multiSelect = Boolean(first?.multiSelect ?? raw.multiSelect ?? raw.multi_select)
+  const createdAtMs = finiteNum(raw.createdAtMs) ?? finiteNum(raw.createdAt)
+  return {
+    requestId,
+    sessionId: optStr(raw.sessionId) ?? sessionId,
+    mode: 'choice',
+    ...(prompt ? { prompt } : {}),
+    ...(header ? { header } : {}),
+    ...(detail ? { detail } : {}),
+    ...(multiSelect ? { multiSelect: true } : {}),
+    ...(options ? { options } : {}),
+    ...(questions ? { questions } : {}),
+    ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+    source: 'dsh',
+  }
+}
+
+function extractDshApprovalProjection(
+  values: Readonly<Record<string, unknown>>,
+  sessionId = '',
+): {
   readonly waitingApproval: boolean
   readonly waitingQuestion: boolean
   readonly pendingPermissions?: readonly HostPendingPermissionSummary[]
+  readonly pendingQuestions?: readonly HostPendingQuestion[]
 } {
   let waitingApproval = false
   const pending: HostPendingPermissionSummary[] = []
@@ -1477,8 +1610,40 @@ function extractDshApprovalProjection(values: Readonly<Record<string, unknown>>)
   }
 
   let waitingQuestion = false
+  const pendingQuestions: HostPendingQuestion[] = []
+  const seenQuestionIds = new Set<string>()
+  const pushQuestion = (entry: HostPendingQuestion | undefined): void => {
+    if (!entry || seenQuestionIds.has(entry.requestId)) return
+    seenQuestionIds.add(entry.requestId)
+    pendingQuestions.push(entry)
+    waitingQuestion = true
+  }
+
+  const userQuestionsRaw = values.userQuestions
+  if (isRecord(userQuestionsRaw)) {
+    const activeList = Array.isArray(userQuestionsRaw.active)
+      ? userQuestionsRaw.active
+      : Array.isArray(userQuestionsRaw.pending)
+        ? userQuestionsRaw.pending
+        : Array.isArray(userQuestionsRaw.items)
+          ? userQuestionsRaw.items
+          : null
+    if (activeList) {
+      for (const item of activeList) {
+        pushQuestion(parseDshPendingQuestionEntry(item, sessionId))
+      }
+    } else {
+      pushQuestion(parseDshPendingQuestionEntry(userQuestionsRaw, sessionId))
+    }
+  } else if (Array.isArray(userQuestionsRaw)) {
+    for (const item of userQuestionsRaw) {
+      pushQuestion(parseDshPendingQuestionEntry(item, sessionId))
+    }
+  }
+
   const questionRaw = values.questionState ?? values.pendingQuestion
   if (isRecord(questionRaw)) {
+    pushQuestion(parseDshPendingQuestionEntry(questionRaw, sessionId))
     const status = optStr(questionRaw.status)?.toLowerCase()
     if (
       questionRaw.pending === true ||
@@ -1492,6 +1657,9 @@ function extractDshApprovalProjection(values: Readonly<Record<string, unknown>>)
       waitingQuestion = true
     }
   } else if (Array.isArray(questionRaw) && questionRaw.length > 0) {
+    for (const item of questionRaw) {
+      pushQuestion(parseDshPendingQuestionEntry(item, sessionId))
+    }
     waitingQuestion = true
   }
 
@@ -1499,6 +1667,7 @@ function extractDshApprovalProjection(values: Readonly<Record<string, unknown>>)
     waitingApproval,
     waitingQuestion,
     ...(pending.length > 0 ? { pendingPermissions: pending } : {}),
+    ...(pendingQuestions.length > 0 ? { pendingQuestions } : {}),
   }
 }
 
@@ -1597,7 +1766,7 @@ function extractDshProjectionUsageAndTelemetry(values: Readonly<Record<string, u
 
 function extractDshProjectionMetadata(
   values: Readonly<Record<string, unknown>> | undefined,
-  opts?: { readonly preferLastUsed?: boolean },
+  opts?: { readonly preferLastUsed?: boolean; readonly sessionId?: string },
 ): {
   readonly title?: string
   readonly workspaceId?: string
@@ -1615,6 +1784,7 @@ function extractDshProjectionMetadata(
   readonly waitingApproval?: boolean
   readonly waitingQuestion?: boolean
   readonly pendingPermissions?: readonly HostPendingPermissionSummary[]
+  readonly pendingQuestions?: readonly HostPendingQuestion[]
   readonly usage?: HostSessionUsageSummary
   readonly lastTelemetry?: HostSessionTelemetrySummary
   readonly parentSessionId?: string
@@ -1700,7 +1870,7 @@ function extractDshProjectionMetadata(
     permissionMode = 'plan'
   }
 
-  const approvalInfo = extractDshApprovalProjection(values)
+  const approvalInfo = extractDshApprovalProjection(values, opts?.sessionId ?? '')
   const telemetryInfo = extractDshProjectionUsageAndTelemetry(values)
 
   return {
@@ -1721,6 +1891,9 @@ function extractDshProjectionMetadata(
     ...(approvalInfo.waitingQuestion ? { waitingQuestion: true } : {}),
     ...(approvalInfo.pendingPermissions
       ? { pendingPermissions: approvalInfo.pendingPermissions }
+      : {}),
+    ...(approvalInfo.pendingQuestions
+      ? { pendingQuestions: approvalInfo.pendingQuestions }
       : {}),
     ...(telemetryInfo.usage ? { usage: telemetryInfo.usage } : {}),
     ...(telemetryInfo.lastTelemetry ? { lastTelemetry: telemetryInfo.lastTelemetry } : {}),
@@ -2407,6 +2580,7 @@ export function createDshEngineRuntime(
         const rawSubMode = parseSubagentMode(item.subagentMode)
         const proj = extractDshProjectionMetadata(item.projections?.values, {
           preferLastUsed: origin === 'subagent' && rawSubMode !== 'continuable',
+          sessionId: item.sessionId,
         })
         const livePreset =
           live?.session !== undefined && typeof permissionPresets?.current === 'function'
@@ -2504,6 +2678,7 @@ export function createDshEngineRuntime(
           ...(asOfSeq !== undefined ? { asOfSeq } : {}),
           ...(queuedCount !== undefined ? { queuedCount } : {}),
           ...(proj.pendingPermissions ? { pendingPermissions: proj.pendingPermissions } : {}),
+          ...(proj.pendingQuestions ? { pendingQuestions: proj.pendingQuestions } : {}),
           ...(proj.usage ? { usage: proj.usage } : {}),
           ...(proj.lastTelemetry ? { lastTelemetry: proj.lastTelemetry } : {}),
           origin,
@@ -3422,6 +3597,7 @@ export function createDshEngineRuntime(
         ...(summary?.effort ? { effort: summary.effort } : {}),
         ...(summary?.title ? { title: summary.title } : {}),
         ...(summary?.pendingPermissions ? { pendingPermissions: summary.pendingPermissions } : {}),
+        ...(summary?.pendingQuestions ? { pendingQuestions: summary.pendingQuestions } : {}),
         ...(summary?.usage ? { usage: summary.usage } : {}),
         ...(summary?.lastTelemetry ? { lastTelemetry: summary.lastTelemetry } : {}),
         ...(summary?.subagentChildren ? { subagentChildren: summary.subagentChildren } : {}),
@@ -3472,12 +3648,77 @@ export function createDshEngineRuntime(
       return setDshPermissionMode(sessionId, mode, signal)
     },
 
-    async replyQuestion(): Promise<HostSessionQuestionReplyResponse> {
-      throw new HostRuntimeError(
-        501,
-        'UNSUPPORTED_OPERATION',
-        '内置运行时问答请使用 DSH 原生通道',
-      )
+    async replyQuestion(
+      req: HostSessionQuestionReplyRequest,
+    ): Promise<HostSessionQuestionReplyResponse> {
+      const userQuestions = readCtxService<DshUserQuestionsLike>(ctx, 'userQuestions')
+      if (typeof userQuestions?.answer !== 'function') {
+        throw new HostRuntimeError(
+          501,
+          'UNSUPPORTED_OPERATION',
+          '内置运行时问答请使用 DSH 原生通道',
+        )
+      }
+      const rawPayload: unknown = req.answers ?? req.content
+      let structured: unknown = rawPayload
+      if (isRecord(rawPayload)) {
+        if (Array.isArray(rawPayload.answers)) {
+          structured = { answers: rawPayload.answers }
+        } else if (Array.isArray(rawPayload.selected) || typeof rawPayload.custom === 'string') {
+          structured = {
+            answers: [
+              {
+                id: optStr(rawPayload.id) ?? req.requestId,
+                selected: Array.isArray(rawPayload.selected)
+                  ? rawPayload.selected.filter((s): s is string => typeof s === 'string')
+                  : [],
+                ...(typeof rawPayload.custom === 'string' && rawPayload.custom.length > 0
+                  ? { custom: rawPayload.custom }
+                  : {}),
+              },
+            ],
+          }
+        } else if (typeof rawPayload.answer === 'string') {
+          const trimmed = rawPayload.answer.trim()
+          let parsedStructured: unknown
+          if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+            try {
+              const parsed: unknown = JSON.parse(trimmed)
+              if (isRecord(parsed) && Array.isArray(parsed.answers)) {
+                parsedStructured = { answers: parsed.answers }
+              }
+            } catch {
+              // Fall through to plain answer text.
+            }
+          }
+          if (parsedStructured !== undefined) {
+            structured = parsedStructured
+          } else {
+            const summary = await getDshSessionSummaryPassive(req.sessionId)
+            const matchedQ = summary?.pendingQuestions?.find(
+              (q) => q.requestId === req.requestId,
+            )
+            const firstItem = matchedQ?.questions?.[0]
+            const targetId = firstItem?.id ?? req.requestId
+            const optionLabels = (firstItem?.options ?? matchedQ?.options ?? []).map((o) => o.label)
+            structured = {
+              answers: [
+                optionLabels.includes(rawPayload.answer)
+                  ? { id: targetId, selected: [rawPayload.answer] }
+                  : { id: targetId, selected: [], custom: rawPayload.answer },
+              ],
+            }
+          }
+        }
+      }
+      await userQuestions.answer(req.sessionId, req.requestId, structured)
+      eventBus?.notify(req.sessionId)
+      return {
+        ok: true,
+        sessionId: req.sessionId,
+        requestId: req.requestId,
+        ...(req.action ? { action: req.action } : {}),
+      }
     },
 
     async listNativeCommands(

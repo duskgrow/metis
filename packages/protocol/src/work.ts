@@ -9,6 +9,8 @@
  * - Every route in `METIS_WORK_ROUTES` is an exact static path (no `:id` params)
  */
 
+import type { HostQuestionItem } from './runtime.js'
+
 // ---------------------------------------------------------------------------
 // Canonical Exact-Path HTTP Routes
 // ---------------------------------------------------------------------------
@@ -1380,11 +1382,15 @@ export type BridgePendingPayloadDto =
       readonly kind: 'choice'
       readonly requestId: string
       readonly prompt: string
+      readonly header?: string
+      readonly detail?: string
+      readonly multiSelect?: boolean
       readonly options?: readonly {
         readonly key: string
         readonly label: string
         readonly detail?: string
       }[]
+      readonly questions?: readonly HostQuestionItem[]
       readonly url?: string
       readonly awaitingExternal?: boolean
     }

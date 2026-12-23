@@ -6313,3 +6313,153 @@ test("terminal RPCs recover transparently when given a subagent, ACP, or empty s
     await adapter.dispose();
   }
 });
+
+test("attention:respondQuestion handles multi-question batches, multi-select, JSON-encoded answers, missing q.id fill, and post-reconnect fallback", async () => {
+  const invoked: Array<{ service: string; method: string; args: unknown[] }> =
+    [];
+  const events: StreamEvent[] = [];
+  let fakeHandle!: ReturnType<typeof createFakeHandle>;
+  const fakePool = createFakePool((cfg) => {
+    fakeHandle = createFakeHandle(cfg.nodeId, {
+      invoke: (service, method, args) => {
+        invoked.push({ service, method, args });
+        return { ok: true };
+      },
+    });
+    return fakeHandle;
+  });
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    onStreamEvent: (e) => events.push(e),
+    nextId: () => "id-q-batch",
+  });
+
+  try {
+    // Warm up connection handle so waterfall listeners are registered
+    await adapter.call("local-private", "workspaces:browseDir", {
+      nodeId: "local-private",
+      path: "/srv/repo",
+    });
+
+    // 1. Multi-question batch with multiSelect submitted as JSON string (matching BottomDock bridge wire)
+    const batchPromise = fakeHandle.triggerWaterfall(
+      "user-questions/request",
+      {
+        wait: { callId: "call-batch-1" },
+        questions: [
+          {
+            id: "db",
+            header: "Database",
+            question: "Which database?",
+            options: [
+              { label: "PostgreSQL", description: "ACID relational" },
+              { label: "SQLite", description: "Embedded file" },
+            ],
+            multiSelect: false,
+          },
+          {
+            id: "features",
+            header: "Features",
+            question: "Which features?",
+            options: [
+              { label: "Auth", description: "OAuth2" },
+              { label: "Metrics", description: "Prometheus" },
+            ],
+            multiSelect: true,
+          },
+        ],
+      },
+      { agentId: "s-q1" },
+    );
+
+    const emittedReq = events.find(
+      (e) =>
+        e.type === "question.requested" &&
+        (e.payload as { callId?: string })?.callId === "call-batch-1",
+    );
+    assert.ok(emittedReq, "expected question.requested stream event");
+
+    // Submit out-of-order via JSON string with both selected and custom note
+    const batchRes = await adapter.call(
+      "local-private",
+      "attention:respondQuestion",
+      {
+        nodeId: "local-private",
+        sessionId: "s-q1",
+        questionId: "call-batch-1",
+        answer: JSON.stringify({
+          answers: [
+            {
+              id: "features",
+              selected: ["Auth", "Metrics"],
+              custom: "Enable PKCE",
+            },
+            { id: "db", selected: ["PostgreSQL"] },
+          ],
+        }),
+      },
+    );
+    assert.deepEqual(batchRes, { ok: true, data: { resolved: true } });
+    assert.deepEqual(await batchPromise, {
+      answers: [
+        { id: "db", selected: ["PostgreSQL"] },
+        { id: "features", selected: ["Auth", "Metrics"], custom: "Enable PKCE" },
+      ],
+    });
+
+    // 2. Partial answers object fills every missing q.id exactly once so DSH never rejects BAD_ANSWER
+    const partialPromise = fakeHandle.triggerWaterfall(
+      "user-questions/request",
+      {
+        wait: { callId: "call-batch-2" },
+        questions: [
+          { id: "qA", question: "First?", options: ["Alpha", "Beta"] },
+          { id: "qB", question: "Second?", options: ["One", "Two"] },
+        ],
+      },
+      { agentId: "s-q1" },
+    );
+    await adapter.call("local-private", "attention:respondQuestion", {
+      nodeId: "local-private",
+      sessionId: "s-q1",
+      questionId: "call-batch-2",
+      answer: { answers: [{ id: "qB", selected: ["Two"] }] },
+    });
+    assert.deepEqual(await partialPromise, {
+      answers: [
+        { id: "qA", selected: [] },
+        { id: "qB", selected: ["Two"] },
+      ],
+    });
+
+    // 3. Post-reconnect fallback (no local pendingQuestions entry) preserves structured q.id + selected
+    const reconnectRes = await adapter.call(
+      "local-private",
+      "attention:respondQuestion",
+      {
+        nodeId: "local-private",
+        sessionId: "s-q1",
+        questionId: "call-reconnected-9",
+        answer: JSON.stringify({
+          answers: [{ id: "q-orig", selected: ["PostgreSQL"] }],
+        }),
+      },
+    );
+    assert.equal(reconnectRes.ok, true);
+    const rpcCall = invoked.find(
+      (c) =>
+        c.service === "userQuestions" &&
+        c.method === "answer" &&
+        c.args[1] === "call-reconnected-9",
+    );
+    assert.ok(rpcCall, "expected userQuestions.answer RPC invoke on reconnect");
+    assert.deepEqual(rpcCall.args[2], {
+      answers: [{ id: "q-orig", selected: ["PostgreSQL"] }],
+    });
+  } finally {
+    await adapter.dispose();
+  }
+});

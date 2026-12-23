@@ -1267,12 +1267,17 @@ function formatAnswerValue(value: unknown): string | undefined {
     return parts.length > 0 ? parts.join(", ") : undefined;
   }
   if (isRecord(value)) {
-    return (
+    const direct =
       formatAnswerValue(value.answer) ??
       formatAnswerValue(value.value) ??
-      formatAnswerValue(value.label) ??
-      formatAnswerValue(value.selected)
-    );
+      formatAnswerValue(value.label);
+    if (direct) return direct;
+    const selectedText = formatAnswerValue(value.selected);
+    const customText = formatAnswerValue(value.custom);
+    if (selectedText && customText) {
+      return `${selectedText} · ${customText}`;
+    }
+    return selectedText ?? customText;
   }
   return undefined;
 }
@@ -1284,15 +1289,25 @@ function parseAskUserQuestions(
 ): Array<{
   readonly question: string;
   readonly options?: readonly string[];
+  readonly optionDescriptions?: Readonly<Record<string, string>>;
   readonly answer?: string;
 }> {
   const rawQuestions: Array<{
+    readonly id?: string;
     readonly question: string;
     readonly options?: readonly string[];
+    readonly optionDescriptions?: Readonly<Record<string, string>>;
   }> = [];
-  const extractOptions = (rawOpts: unknown): string[] | undefined => {
-    if (!Array.isArray(rawOpts)) return undefined;
+  const extractOptions = (
+    rawOpts: unknown,
+  ): {
+    readonly options?: string[];
+    readonly optionDescriptions?: Record<string, string>;
+  } => {
+    if (!Array.isArray(rawOpts)) return {};
     const opts: string[] = [];
+    const descriptions: Record<string, string> = {};
+    let descCount = 0;
     for (const opt of rawOpts) {
       if (typeof opt === "string") {
         const s = opt.trim();
@@ -1303,10 +1318,19 @@ function parseAskUserQuestions(
           optStr(opt.name) ??
           optStr(opt.value) ??
           optStr(opt.text);
-        if (label) opts.push(label);
+        if (!label) continue;
+        opts.push(label);
+        const desc = optStr(opt.description) ?? optStr(opt.detail);
+        if (desc && !(label in descriptions)) {
+          descriptions[label] = desc;
+          descCount += 1;
+        }
       }
     }
-    return opts.length > 0 ? opts : undefined;
+    return {
+      ...(opts.length > 0 ? { options: opts } : {}),
+      ...(descCount > 0 ? { optionDescriptions: descriptions } : {}),
+    };
   };
   if (structuredInput) {
     if (Array.isArray(structuredInput.questions)) {
@@ -1322,10 +1346,15 @@ function parseAskUserQuestions(
             optStr(item.message) ??
             optStr(item.header);
           if (!q) continue;
-          const options = extractOptions(item.options ?? item.choices);
+          const id = optStr(item.id) ?? optStr(item.questionId);
+          const { options, optionDescriptions } = extractOptions(
+            item.options ?? item.choices,
+          );
           rawQuestions.push({
+            ...(id ? { id } : {}),
             question: q,
             ...(options ? { options } : {}),
+            ...(optionDescriptions ? { optionDescriptions } : {}),
           });
         }
       }
@@ -1336,12 +1365,16 @@ function parseAskUserQuestions(
         optStr(structuredInput.message) ??
         optStr(structuredInput.text);
       if (singleQ) {
-        const options = extractOptions(
+        const id =
+          optStr(structuredInput.id) ?? optStr(structuredInput.questionId);
+        const { options, optionDescriptions } = extractOptions(
           structuredInput.options ?? structuredInput.choices,
         );
         rawQuestions.push({
+          ...(id ? { id } : {}),
           question: singleQ,
           ...(options ? { options } : {}),
+          ...(optionDescriptions ? { optionDescriptions } : {}),
         });
       }
     }
@@ -1377,6 +1410,7 @@ function parseAskUserQuestions(
     }
   }
 
+  const answerById = new Map<string, string>();
   const answerMap = new Map<string, string>();
   const indexedAnswers: Array<string | undefined> = [];
   let singleAnswer: string | undefined;
@@ -1384,11 +1418,18 @@ function parseAskUserQuestions(
   const ingestAnswerContainer = (container: unknown): void => {
     if (Array.isArray(container)) {
       container.forEach((item, idx) => {
-        if (isRecord(item) && typeof item.question === "string") {
+        if (isRecord(item)) {
+          const explicitVal =
+            item.answer ?? item.answers ?? item.value ?? item.response;
           const ans = formatAnswerValue(
-            item.answer ?? item.answers ?? item.value ?? item.response,
+            explicitVal !== undefined ? explicitVal : item,
           );
-          if (ans) answerMap.set(item.question.trim(), ans);
+          if (!ans) return;
+          const itemId = optStr(item.id) ?? optStr(item.questionId);
+          const itemQuestion = optStr(item.question);
+          if (itemId) answerById.set(itemId, ans);
+          if (itemQuestion) answerMap.set(itemQuestion, ans);
+          if (indexedAnswers[idx] === undefined) indexedAnswers[idx] = ans;
         } else {
           const ans = formatAnswerValue(item);
           if (ans) indexedAnswers[idx] = ans;
@@ -1407,12 +1448,23 @@ function parseAskUserQuestions(
         singleAnswer = formatAnswerValue(container.answer);
         return;
       }
+      if (container.selected !== undefined || container.custom !== undefined) {
+        const directAns = formatAnswerValue(container);
+        if (directAns) {
+          const itemId = optStr(container.id) ?? optStr(container.questionId);
+          if (itemId) answerById.set(itemId, directAns);
+          else singleAnswer = directAns;
+        }
+        return;
+      }
       for (const [key, val] of Object.entries(container)) {
         const ans = formatAnswerValue(val);
         if (!ans) continue;
-        answerMap.set(key.trim(), ans);
+        const trimmedKey = key.trim();
+        answerMap.set(trimmedKey, ans);
+        answerById.set(trimmedKey, ans);
         const idx = Number.parseInt(key, 10);
-        if (Number.isFinite(idx) && String(idx) === key.trim() && idx >= 0) {
+        if (Number.isFinite(idx) && String(idx) === trimmedKey && idx >= 0) {
           indexedAnswers[idx] = ans;
         }
       }
@@ -1425,12 +1477,16 @@ function parseAskUserQuestions(
 
   return rawQuestions.map((q, idx) => {
     const answer =
+      (q.id ? (answerById.get(q.id) ?? answerMap.get(q.id)) : undefined) ??
       answerMap.get(q.question) ??
       indexedAnswers[idx] ??
       (rawQuestions.length === 1 ? singleAnswer : undefined);
     return {
       question: q.question,
       ...(q.options ? { options: q.options } : {}),
+      ...(q.optionDescriptions
+        ? { optionDescriptions: q.optionDescriptions }
+        : {}),
       ...(answer ? { answer } : {}),
     };
   });

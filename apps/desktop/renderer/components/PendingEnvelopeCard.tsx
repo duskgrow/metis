@@ -1,7 +1,8 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
+  Check,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -12,7 +13,10 @@ import {
   ShieldAlert,
   Terminal,
 } from "lucide-react";
-import type { HostElicitationFormSchema } from "@metis/protocol/runtime";
+import type {
+  HostElicitationFormSchema,
+  HostQuestionOption,
+} from "@metis/protocol/runtime";
 import type { ParsedFileReference } from "../bridge/path-utils";
 import type {
   ApprovalDecision,
@@ -60,6 +64,94 @@ export interface PendingEnvelopeCardProps {
   readonly onOpenFile?: (target: ParsedFileReference) => void;
 }
 
+interface ChoiceQuestionNormalized {
+  readonly id: string;
+  readonly question: string;
+  readonly header?: string;
+  readonly detail?: string;
+  readonly multiSelect: boolean;
+  readonly options: readonly {
+    readonly key: string;
+    readonly label: string;
+    readonly detail?: string;
+  }[];
+}
+
+interface ChoiceDraftState {
+  readonly selected: readonly string[];
+  readonly custom: string;
+}
+
+function extractChoiceQuestionsFromPayload(
+  payload: BridgePendingInteractionDto["payload"],
+): {
+  readonly hasStructuredQuestions: boolean;
+  readonly items: readonly ChoiceQuestionNormalized[];
+} {
+  if (payload.kind !== "choice") {
+    return { hasStructuredQuestions: false, items: [] };
+  }
+  if (Array.isArray(payload.questions) && payload.questions.length > 0) {
+    const items: ChoiceQuestionNormalized[] = payload.questions.map(
+      (q, idx) => ({
+        id: q.id || `${payload.requestId}-${idx + 1}`,
+        question: q.question,
+        ...(q.header ? { header: q.header } : {}),
+        ...(q.detail ? { detail: q.detail } : {}),
+        multiSelect: Boolean(q.multiSelect),
+        options: (q.options ?? []).map(
+          (opt: HostQuestionOption, optIdx: number) => ({
+            key: opt.key ?? String(optIdx + 1),
+            label: opt.label,
+            ...(opt.detail ?? opt.description
+              ? { detail: opt.detail ?? opt.description }
+              : {}),
+          }),
+        ),
+      }),
+    );
+    return { hasStructuredQuestions: true, items };
+  }
+  return {
+    hasStructuredQuestions: false,
+    items: [
+      {
+        id: payload.requestId,
+        question: payload.prompt,
+        ...(payload.header ? { header: payload.header } : {}),
+        ...(payload.detail ? { detail: payload.detail } : {}),
+        multiSelect: Boolean(payload.multiSelect),
+        options: (payload.options ?? []).map((opt, optIdx) => ({
+          key: opt.key || String(optIdx + 1),
+          label: opt.label,
+          ...(opt.detail ? { detail: opt.detail } : {}),
+        })),
+      },
+    ],
+  };
+}
+
+function buildInitialChoiceDrafts(
+  payload: BridgePendingInteractionDto["payload"],
+): Record<string, ChoiceDraftState> {
+  const { items } = extractChoiceQuestionsFromPayload(payload);
+  if (items.length === 1 && !items[0]!.multiSelect && items[0]!.options[0]) {
+    return {
+      [items[0]!.id]: {
+        selected: [items[0]!.options[0]!.label],
+        custom: "",
+      },
+    };
+  }
+  return {};
+}
+
+function isChoiceDraftReady(draft: ChoiceDraftState | undefined): boolean {
+  return Boolean(
+    draft && (draft.selected.length > 0 || draft.custom.trim().length > 0),
+  );
+}
+
 export function PendingEnvelopeCard({
   item,
   busy = false,
@@ -74,15 +166,17 @@ export function PendingEnvelopeCard({
   onDefer,
   onOpenFile,
 }: PendingEnvelopeCardProps) {
+  const choiceMeta = useMemo(
+    () => extractChoiceQuestionsFromPayload(item.payload),
+    [item.payload],
+  );
   const [rationaleOpen, setRationaleOpen] = useState(false);
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState("");
-  const [selectedChoice, setSelectedChoice] = useState<string>(() =>
-    item.payload.kind === "choice" && item.payload.options?.[0]
-      ? item.payload.options[0].key
-      : "",
-  );
-  const [customReply, setCustomReply] = useState("");
+  const [choiceStepIdx, setChoiceStepIdx] = useState(0);
+  const [choiceDrafts, setChoiceDrafts] = useState<
+    Record<string, ChoiceDraftState>
+  >(() => buildInitialChoiceDrafts(item.payload));
   const [formValues, setFormValues] = useState<ElicitationFormValues>(() =>
     item.payload.kind === "form"
       ? buildInitialElicitationValues(
@@ -93,6 +187,24 @@ export function PendingEnvelopeCard({
   const [formErrors, setFormErrors] = useState<Readonly<Record<string, string>>>(
     {},
   );
+  const prevItemIdRef = useRef(item.id);
+  useEffect(() => {
+    if (prevItemIdRef.current === item.id) return;
+    prevItemIdRef.current = item.id;
+    setRationaleOpen(false);
+    setNoteOpen(false);
+    setNote("");
+    setChoiceStepIdx(0);
+    setChoiceDrafts(buildInitialChoiceDrafts(item.payload));
+    setFormValues(
+      item.payload.kind === "form"
+        ? buildInitialElicitationValues(
+            item.payload.schema as unknown as HostElicitationFormSchema,
+          )
+        : {},
+    );
+    setFormErrors({});
+  }, [item.id, item.payload]);
 
   const formSchema = useMemo(
     () =>
@@ -135,9 +247,23 @@ export function PendingEnvelopeCard({
     );
   };
 
+  const choiceItems = choiceMeta.items;
+  const isChoiceBatch = choiceItems.length > 1;
+  const safeChoiceStepIdx =
+    choiceItems.length > 0
+      ? Math.min(Math.max(0, choiceStepIdx), choiceItems.length - 1)
+      : 0;
+  const activeChoiceItem = choiceItems[safeChoiceStepIdx] ?? null;
+  const activeChoiceDraft: ChoiceDraftState = activeChoiceItem
+    ? (choiceDrafts[activeChoiceItem.id] ?? { selected: [], custom: "" })
+    : { selected: [], custom: "" };
+  const allChoicesReady =
+    choiceItems.length > 0 &&
+    choiceItems.every((q) => isChoiceDraftReady(choiceDrafts[q.id]));
+
   const handleChoiceSubmit = (explicitAnswer?: string) => {
     if (busy || item.payload.kind !== "choice") return;
-    if (item.payload.requestId === "live" && !explicitAnswer && !customReply.trim()) {
+    if (item.payload.requestId === "live" && !explicitAnswer && !allChoicesReady) {
       if (item.source.subagentId && onOpenSubagent) {
         onOpenSubagent(item.source.subagentId);
       } else if (item.source.sessionId && onOpenSession) {
@@ -145,12 +271,48 @@ export function PendingEnvelopeCard({
       }
       return;
     }
-    const answer =
-      explicitAnswer?.trim() ||
-      customReply.trim() ||
-      selectedChoice.trim();
-    if (!answer) return;
-    void onAnswerQuestion?.(item.payload.requestId, targetSessionId, answer);
+    if (explicitAnswer?.trim()) {
+      void onAnswerQuestion?.(
+        item.payload.requestId,
+        targetSessionId,
+        explicitAnswer.trim(),
+      );
+      return;
+    }
+    if (!allChoicesReady) return;
+
+    const structured = choiceItems.map((q) => {
+      const draft = choiceDrafts[q.id];
+      const selected = [...(draft?.selected ?? [])];
+      const custom = draft?.custom.trim() || undefined;
+      return {
+        id: q.id,
+        selected,
+        ...(custom !== undefined ? { custom } : {}),
+      };
+    });
+
+    if (choiceItems.length === 1) {
+      const onlyItem = choiceItems[0]!;
+      const onlyAns = structured[0]!;
+      const hasBoth = onlyAns.selected.length > 0 && Boolean(onlyAns.custom);
+      const needsStructured =
+        onlyItem.multiSelect ||
+        hasBoth ||
+        choiceMeta.hasStructuredQuestions;
+      if (!needsStructured) {
+        const plain = onlyAns.selected[0] ?? onlyAns.custom ?? "";
+        if (!plain) return;
+        void onAnswerQuestion?.(item.payload.requestId, targetSessionId, plain);
+        return;
+      }
+    }
+
+    void onAnswerQuestion?.(
+      item.payload.requestId,
+      targetSessionId,
+      JSON.stringify({ answers: structured }),
+    );
   };
 
   const handleFormSubmit = (action: "accept" | "decline") => {
@@ -364,7 +526,7 @@ export function PendingEnvelopeCard({
           </div>
         )}
 
-        {item.payload.kind === "choice" && (
+        {item.payload.kind === "choice" && activeChoiceItem && (
           <div className="bridge-choice-box" data-testid="bridge-payload-choice">
             {inspectedUrl && inspectedUrl.safe && inspectedUrl.url && (
               <div className="bridge-url-handoff">
@@ -384,24 +546,111 @@ export function PendingEnvelopeCard({
               </div>
             )}
 
-            {item.payload.options && item.payload.options.length > 0 && (
-              <div className="bridge-choice-pills" role="radiogroup" aria-label="可选项">
-                {item.payload.options.map((opt) => {
-                  const active = selectedChoice === opt.key;
+            {isChoiceBatch && (
+              <div
+                className="bridge-choice-tabs"
+                role="tablist"
+                aria-label="问题步骤"
+                data-testid="bridge-choice-tabs"
+              >
+                {choiceItems.map((q, idx) => {
+                  const isCurrent = idx === safeChoiceStepIdx;
+                  const isDone = isChoiceDraftReady(choiceDrafts[q.id]);
                   return (
                     <button
-                      key={opt.key}
+                      key={q.id}
                       type="button"
-                      role="radio"
+                      role="tab"
+                      aria-selected={isCurrent}
+                      className={`bridge-choice-tab${isCurrent ? " is-active" : ""}${isDone ? " is-answered" : ""}`}
+                      onClick={() => setChoiceStepIdx(idx)}
+                    >
+                      <span
+                        className={`bridge-choice-tab-dot${isDone ? " is-answered" : ""}`}
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {q.header || `问题 ${idx + 1}/${choiceItems.length}`}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {(isChoiceBatch || activeChoiceItem.detail) && (
+              <div className="bridge-choice-question-head">
+                {isChoiceBatch && (
+                  <div className="bridge-choice-question-text">
+                    {activeChoiceItem.question}
+                  </div>
+                )}
+                {activeChoiceItem.detail && (
+                  <div className="bridge-choice-question-detail">
+                    {activeChoiceItem.detail}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeChoiceItem.options.length > 0 && (
+              <div
+                className="bridge-choice-pills"
+                role={activeChoiceItem.multiSelect ? "group" : "radiogroup"}
+                aria-label="可选项"
+              >
+                {activeChoiceItem.options.map((opt) => {
+                  const active = activeChoiceDraft.selected.includes(opt.label);
+                  return (
+                    <button
+                      key={`${opt.key}-${opt.label}`}
+                      type="button"
+                      role={activeChoiceItem.multiSelect ? "checkbox" : "radio"}
                       aria-checked={active}
                       className={`bridge-choice-pill ${active ? "active" : ""}`}
                       disabled={busy}
                       onClick={() => {
-                        setSelectedChoice(opt.key);
-                        setCustomReply("");
+                        setChoiceDrafts((prev) => {
+                          const existing = prev[activeChoiceItem.id] ?? {
+                            selected: [],
+                            custom: "",
+                          };
+                          if (activeChoiceItem.multiSelect) {
+                            const has = existing.selected.includes(opt.label);
+                            const nextSelected = has
+                              ? existing.selected.filter((l) => l !== opt.label)
+                              : [...existing.selected, opt.label];
+                            return {
+                              ...prev,
+                              [activeChoiceItem.id]: {
+                                ...existing,
+                                selected: nextSelected,
+                              },
+                            };
+                          }
+                          return {
+                            ...prev,
+                            [activeChoiceItem.id]: {
+                              selected: [opt.label],
+                              custom: "",
+                            },
+                          };
+                        });
                       }}
                     >
-                      <span className="bridge-choice-pill-label">{opt.label}</span>
+                      <span className="bridge-choice-pill-label-row">
+                        {activeChoiceItem.multiSelect && (
+                          <span
+                            className={`bridge-choice-pill-check${active ? " checked" : ""}`}
+                            aria-hidden="true"
+                          >
+                            {active ? <Check size={10} /> : null}
+                          </span>
+                        )}
+                        <span className="bridge-choice-pill-label">
+                          {opt.label}
+                        </span>
+                      </span>
                       {opt.detail && (
                         <span className="bridge-choice-pill-detail">
                           {opt.detail}
@@ -420,17 +669,67 @@ export function PendingEnvelopeCard({
                   type="text"
                   className="bridge-inline-input"
                   placeholder={
-                    item.payload.options && item.payload.options.length > 0
-                      ? "或直接输入你的自定义回复…"
+                    activeChoiceItem.options.length > 0
+                      ? activeChoiceItem.multiSelect
+                        ? "补充自定义说明（可选）…"
+                        : "或直接输入你的自定义回复…"
                       : "输入回复内容后点击发送…"
                   }
-                  value={customReply}
+                  value={activeChoiceDraft.custom}
                   disabled={busy}
-                  onChange={(e) => setCustomReply(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setChoiceDrafts((prev) => {
+                      const existing = prev[activeChoiceItem.id] ?? {
+                        selected: [],
+                        custom: "",
+                      };
+                      if (activeChoiceItem.multiSelect) {
+                        return {
+                          ...prev,
+                          [activeChoiceItem.id]: {
+                            ...existing,
+                            custom: nextVal,
+                          },
+                        };
+                      }
+                      return {
+                        ...prev,
+                        [activeChoiceItem.id]: {
+                          selected: nextVal.trim() ? [] : existing.selected,
+                          custom: nextVal,
+                        },
+                      };
+                    });
+                  }}
                   onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === "Enter") {
                       e.preventDefault();
+                      if (allChoicesReady) {
+                        handleChoiceSubmit();
+                        return;
+                      }
+                      if (
+                        isChoiceBatch &&
+                        isChoiceDraftReady(activeChoiceDraft)
+                      ) {
+                        const nextUnanswered = choiceItems.findIndex(
+                          (q, idx) =>
+                            idx > safeChoiceStepIdx &&
+                            !isChoiceDraftReady(choiceDrafts[q.id]),
+                        );
+                        const targetIdx =
+                          nextUnanswered >= 0
+                            ? nextUnanswered
+                            : choiceItems.findIndex(
+                                (q) => !isChoiceDraftReady(choiceDrafts[q.id]),
+                              );
+                        if (targetIdx >= 0) {
+                          setChoiceStepIdx(targetIdx);
+                          return;
+                        }
+                      }
                       handleChoiceSubmit();
                     }
                   }}
@@ -450,6 +749,64 @@ export function PendingEnvelopeCard({
                 const required = (formSchema.required ?? []).includes(fieldKey);
                 const val = formValues[fieldKey];
                 const err = formErrors[fieldKey];
+                if (
+                  field.type === "array" &&
+                  field.items?.enum &&
+                  field.items.enum.length > 0
+                ) {
+                  const selectedArr = Array.isArray(val)
+                    ? val.filter((v): v is string => typeof v === "string")
+                    : [];
+                  const toggleChip = (optVal: string) => {
+                    setFormValues((prev) => {
+                      const cur = Array.isArray(prev[fieldKey])
+                        ? (prev[fieldKey] as unknown[]).filter(
+                            (v): v is string => typeof v === "string",
+                          )
+                        : [];
+                      const next = cur.includes(optVal)
+                        ? cur.filter((v) => v !== optVal)
+                        : [...cur, optVal];
+                      return { ...prev, [fieldKey]: next };
+                    });
+                  };
+                  return (
+                    <div
+                      key={fieldKey}
+                      className="bridge-form-field"
+                      data-field-key={fieldKey}
+                    >
+                      <span className="bridge-form-label">
+                        {field.title ?? fieldKey}
+                        {required && <span className="bridge-form-req">*</span>}
+                      </span>
+                      <div
+                        className="bridge-form-chips"
+                        role="group"
+                        aria-label={field.title ?? fieldKey}
+                      >
+                        {field.items.enum.map((optVal, optIdx) => {
+                          const optLabel =
+                            field.items?.enumNames?.[optIdx] ?? optVal;
+                          const active = selectedArr.includes(optVal);
+                          return (
+                            <button
+                              key={optVal}
+                              type="button"
+                              aria-pressed={active}
+                              disabled={busy}
+                              className={`bridge-form-chip${active ? " active" : ""}`}
+                              onClick={() => toggleChip(optVal)}
+                            >
+                              {optLabel}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {err && <span className="bridge-form-error">{err}</span>}
+                    </div>
+                  );
+                }
                 return (
                   <label key={fieldKey} className="bridge-form-field">
                     <span className="bridge-form-label">
@@ -484,9 +841,9 @@ export function PendingEnvelopeCard({
                         }
                       >
                         <option value="">请选择…</option>
-                        {field.enum.map((opt) => (
+                        {field.enum.map((opt, optIdx) => (
                           <option key={opt} value={opt}>
-                            {opt}
+                            {field.enumNames?.[optIdx] ?? opt}
                           </option>
                         ))}
                       </select>
@@ -651,18 +1008,18 @@ export function PendingEnvelopeCard({
                   className="work-btn work-btn-sm work-btn-primary"
                   disabled={
                     busy ||
-                    (item.payload.requestId !== "live" &&
-                      !customReply.trim() &&
-                      !selectedChoice.trim())
+                    (item.payload.requestId !== "live" && !allChoicesReady)
                   }
                   onClick={() => handleChoiceSubmit()}
                   data-testid="bridge-action-choice-submit"
                 >
-                  {item.payload.requestId === "live" &&
-                  !customReply.trim() &&
-                  !selectedChoice.trim()
+                  {item.payload.requestId === "live" && !allChoicesReady
                     ? "前往对话回复"
-                    : "发送回复"}
+                    : isChoiceBatch
+                      ? "提交全部"
+                      : activeChoiceItem?.multiSelect
+                        ? "提交选择"
+                        : "发送回复"}
                 </button>
               )}
             </>

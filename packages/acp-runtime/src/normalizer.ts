@@ -784,9 +784,41 @@ function normalizeStringArray(raw: unknown): string[] | undefined {
   return out.length > 0 ? out : undefined
 }
 
+function extractTitledEnumFromBranches(
+  rawBranches: unknown,
+): { readonly enum: string[]; readonly enumNames?: string[] } | undefined {
+  if (!Array.isArray(rawBranches) || rawBranches.length === 0) return undefined
+  const values: string[] = []
+  const names: string[] = []
+  let hasLabel = false
+  for (const branch of rawBranches) {
+    if (!isRec(branch)) return undefined
+    let val: string | undefined
+    if (typeof branch.const === 'string') {
+      val = branch.const
+    } else if (
+      Array.isArray(branch.enum) &&
+      branch.enum.length === 1 &&
+      typeof branch.enum[0] === 'string'
+    ) {
+      val = branch.enum[0]
+    }
+    if (val === undefined) return undefined
+    const label = str(branch.title) ?? str(branch.description)
+    if (label) hasLabel = true
+    values.push(val)
+    names.push(label ?? val)
+  }
+  return values.length > 0
+    ? { enum: values, ...(hasLabel ? { enumNames: names } : {}) }
+    : undefined
+}
+
 function normalizeElicitationFieldSchema(raw: unknown): AcpElicitationFieldSchema | undefined {
   if (!isRec(raw)) return undefined
   const rawType = str(raw.type)?.toLowerCase()
+  const titledEnum =
+    extractTitledEnumFromBranches(raw.oneOf) ?? extractTitledEnumFromBranches(raw.anyOf)
   let type: AcpElicitationFieldSchema['type'] | undefined
   if (
     rawType === 'string' ||
@@ -796,16 +828,21 @@ function normalizeElicitationFieldSchema(raw: unknown): AcpElicitationFieldSchem
     rawType === 'array'
   ) {
     type = rawType
-  } else if (Array.isArray(raw.enum)) {
+  } else if (Array.isArray(raw.enum) || titledEnum !== undefined) {
     type = 'string'
+  } else if (isRec(raw.items)) {
+    type = 'array'
   }
   if (!type) return undefined
 
   const title = str(raw.title)
   const description = str(raw.description)
   const format = str(raw.format)
-  const enumVals = normalizeStringArray(raw.enum)
-  const enumNames = normalizeStringArray(raw.enumNames)
+  const directEnum = normalizeStringArray(raw.enum)
+  const directEnumNames = normalizeStringArray(raw.enumNames)
+  const enumVals = directEnum ?? titledEnum?.enum
+  const enumNames =
+    directEnum !== undefined ? directEnumNames : (directEnumNames ?? titledEnum?.enumNames)
   const minLength = num(raw.minLength)
   const maxLength = num(raw.maxLength)
   const minimum = num(raw.minimum)
@@ -825,8 +862,16 @@ function normalizeElicitationFieldSchema(raw: unknown): AcpElicitationFieldSchem
 
   let items: AcpElicitationFieldSchema['items']
   if (type === 'array' && isRec(raw.items)) {
-    const itemEnum = normalizeStringArray(raw.items.enum)
-    const itemEnumNames = normalizeStringArray(raw.items.enumNames)
+    const directItemEnum = normalizeStringArray(raw.items.enum)
+    const directItemEnumNames = normalizeStringArray(raw.items.enumNames)
+    const titledItemEnum =
+      extractTitledEnumFromBranches(raw.items.anyOf) ??
+      extractTitledEnumFromBranches(raw.items.oneOf)
+    const itemEnum = directItemEnum ?? titledItemEnum?.enum
+    const itemEnumNames =
+      directItemEnum !== undefined
+        ? directItemEnumNames
+        : (directItemEnumNames ?? titledItemEnum?.enumNames)
     items = {
       type: 'string',
       ...(itemEnum ? { enum: itemEnum } : {}),

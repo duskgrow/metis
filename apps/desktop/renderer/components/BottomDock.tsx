@@ -24,6 +24,7 @@ import type {
   PendingApproval,
   PendingQuestion,
 } from "../bridge/types";
+import type { PendingQuestionItem } from "../bridge/types-session";
 import { useKeyboard } from "../keyboard/context";
 import {
   createApprovalCommands,
@@ -92,6 +93,96 @@ function resolveStringInputType(
   return "text";
 }
 
+interface DraftQuestionAnswer {
+  readonly selected: readonly string[];
+  readonly custom: string;
+}
+
+export function resolveQuestionItems(
+  question: PendingQuestion | null,
+): readonly PendingQuestionItem[] {
+  if (!question) return [];
+  if (question.questions && question.questions.length > 0) {
+    return question.questions.map((item, idx) => ({
+      ...item,
+      id: item.id || `${question.id}-${idx + 1}`,
+      options: item.options.map((opt, optIdx) => ({
+        key: opt.key || String(optIdx + 1),
+        label: opt.label,
+        detail: opt.detail ?? "",
+      })),
+    }));
+  }
+  return [
+    {
+      id: question.id,
+      question: question.prompt,
+      ...(question.header ? { header: question.header } : {}),
+      ...(question.detail ? { detail: question.detail } : {}),
+      options: question.options.map((opt, optIdx) => ({
+        key: opt.key || String(optIdx + 1),
+        label: opt.label,
+        detail: opt.detail ?? "",
+      })),
+      ...(question.multiSelect ? { multiSelect: true } : {}),
+    },
+  ];
+}
+
+function isQuestionDraftAnswered(
+  draft: DraftQuestionAnswer | undefined,
+): boolean {
+  return Boolean(
+    draft && (draft.selected.length > 0 || draft.custom.trim().length > 0),
+  );
+}
+
+export function findNextUnansweredQuestionIndex(
+  items: readonly PendingQuestionItem[],
+  answersById: Readonly<Record<string, DraftQuestionAnswer>>,
+  currentIdx: number,
+): number {
+  const afterCurrent = items.findIndex(
+    (item, idx) =>
+      idx > currentIdx && !isQuestionDraftAnswered(answersById[item.id]),
+  );
+  if (afterCurrent >= 0) return afterCurrent;
+  return items.findIndex(
+    (item) => !isQuestionDraftAnswered(answersById[item.id]),
+  );
+}
+
+export function buildQuestionSubmissionAnswer(
+  question: PendingQuestion,
+  items: readonly PendingQuestionItem[],
+  answersById: Readonly<Record<string, DraftQuestionAnswer>>,
+): string {
+  const structuredAnswers = items.map((item) => {
+    const draft = answersById[item.id];
+    const selected = [...(draft?.selected ?? [])];
+    const custom = draft?.custom.trim() || undefined;
+    return {
+      id: item.id,
+      selected,
+      ...(custom !== undefined ? { custom } : {}),
+    };
+  });
+
+  if (items.length === 1) {
+    const firstItem = items[0]!;
+    const firstAns = structuredAnswers[0]!;
+    const hasBoth = firstAns.selected.length > 0 && Boolean(firstAns.custom);
+    const needsStructuredDsh =
+      question.source === "dsh" ||
+      Boolean(question.questions && question.questions.length > 0);
+    if (!firstItem.multiSelect && !hasBoth && !needsStructuredDsh) {
+      return firstAns.selected[0] ?? firstAns.custom ?? "";
+    }
+  }
+
+  return JSON.stringify({ answers: structuredAnswers });
+}
+
 export function BottomDock({
   approval,
   question,
@@ -107,8 +198,10 @@ export function BottomDock({
   const { bridge, snapshot } = useMetisBridge();
   const kb = useKeyboard();
   const [redirectNote, setRedirectNote] = useState("");
-  const [customAnswer, setCustomAnswer] = useState("");
-  const [selectedOpt, setSelectedOpt] = useState<string | null>(null);
+  const [answersById, setAnswersById] = useState<
+    Record<string, DraftQuestionAnswer>
+  >({});
+  const [activeStepIdx, setActiveStepIdx] = useState(0);
   const [folded, setFolded] = useState(false);
   const [submittingId, setSubmittingId] = useState<string | null>(null);
   const [submittingDecision, setSubmittingDecision] = useState<string | null>(
@@ -136,12 +229,25 @@ export function BottomDock({
   const redirectInputRef = useRef<HTMLInputElement | null>(null);
   const customInputRef = useRef<HTMLInputElement | null>(null);
 
+  const questionItems = useMemo(
+    () => resolveQuestionItems(question),
+    [question],
+  );
+  const safeStepIdx =
+    questionItems.length > 0
+      ? Math.min(Math.max(0, activeStepIdx), questionItems.length - 1)
+      : 0;
+  const activeQuestionItem = questionItems[safeStepIdx] ?? null;
+  const activeQuestionOptions = activeQuestionItem?.options;
+
   const stateRef = useRef({
     approval,
     question,
+    questionItems,
+    answersById,
+    activeStepIdx: safeStepIdx,
     redirectNote,
     folded,
-    selectedOpt,
     onResolveApproval,
     onAnswerQuestion,
     onRespondApproval,
@@ -152,9 +258,11 @@ export function BottomDock({
   stateRef.current = {
     approval,
     question,
+    questionItems,
+    answersById,
+    activeStepIdx: safeStepIdx,
     redirectNote,
     folded,
-    selectedOpt,
     onResolveApproval,
     onAnswerQuestion,
     onRespondApproval,
@@ -176,8 +284,8 @@ export function BottomDock({
   );
 
   useEffect(() => {
-    setCustomAnswer("");
-    setSelectedOpt(null);
+    setAnswersById({});
+    setActiveStepIdx(0);
     setFolded(false);
     setFormValues(buildInitialElicitationValues(stateRef.current.question?.schema));
     setFormErrors({});
@@ -429,30 +537,84 @@ export function BottomDock({
 
   const questionId = question?.id ?? null;
   const questionMode = question?.mode ?? "choice";
-  const questionOptions = question?.options;
 
   useEffect(() => {
-    if (!questionId || questionMode !== "choice" || !questionOptions) return;
+    if (!questionId || questionMode !== "choice" || !activeQuestionOptions) return;
     const cmds = createQuestionCommands({
-      options: questionOptions,
+      options: activeQuestionOptions,
       isFolded: () => stateRef.current.folded,
-      hasSelectedOption: () => Boolean(stateRef.current.selectedOpt),
+      hasSelectedOption: () => {
+        const s = stateRef.current;
+        if (s.questionItems.length === 0) return false;
+        const allReady = s.questionItems.every((item) =>
+          isQuestionDraftAnswered(s.answersById[item.id]),
+        );
+        if (allReady) return true;
+        if (s.questionItems.length > 1) {
+          const cur = s.questionItems[s.activeStepIdx];
+          return cur ? isQuestionDraftAnswered(s.answersById[cur.id]) : false;
+        }
+        return false;
+      },
       onToggleFold: () => setFolded((v) => !v),
       onSelectOption: (opt) => {
-        setSelectedOpt(opt.label);
-        setCustomAnswer("");
+        const s = stateRef.current;
+        const cur = s.questionItems[s.activeStepIdx];
+        if (!cur) return;
+        setAnswersById((prev) => {
+          const existing = prev[cur.id] ?? { selected: [], custom: "" };
+          if (cur.multiSelect) {
+            const has = existing.selected.includes(opt.label);
+            const nextSelected = has
+              ? existing.selected.filter((l) => l !== opt.label)
+              : [...existing.selected, opt.label];
+            return {
+              ...prev,
+              [cur.id]: { ...existing, selected: nextSelected },
+            };
+          }
+          return {
+            ...prev,
+            [cur.id]: { selected: [opt.label], custom: "" },
+          };
+        });
       },
       onFocusCustom: () => {
         customInputRef.current?.focus();
       },
       onSubmit: () => {
         const s = stateRef.current;
-        if (s.question && s.selectedOpt)
-          submitQuestion(s.question.id, s.selectedOpt);
+        if (!s.question || s.questionItems.length === 0) return;
+        const allReady = s.questionItems.every((item) =>
+          isQuestionDraftAnswered(s.answersById[item.id]),
+        );
+        if (allReady) {
+          const payload = buildQuestionSubmissionAnswer(
+            s.question,
+            s.questionItems,
+            s.answersById,
+          );
+          void submitQuestion(s.question.id, payload);
+          return;
+        }
+        if (s.questionItems.length > 1) {
+          const nextIdx = findNextUnansweredQuestionIndex(
+            s.questionItems,
+            s.answersById,
+            s.activeStepIdx,
+          );
+          if (nextIdx >= 0) setActiveStepIdx(nextIdx);
+        }
       },
     });
     return kb.registerCommands(cmds);
-  }, [kb.registerCommands, questionId, questionMode, questionOptions]);
+  }, [
+    kb.registerCommands,
+    questionId,
+    questionMode,
+    activeQuestionOptions,
+    safeStepIdx,
+  ]);
 
   if (approval) {
     const isDestructive = approval.riskLevel === "destructive";
@@ -1332,16 +1494,95 @@ export function BottomDock({
     );
   }
 
-  if (question) {
-    const chosen = selectedOpt ?? customAnswer.trim();
+  if (question && activeQuestionItem) {
     const isSubmitting = submittingId === question.id;
-    const optionKeys = question.options
+    const isBatch = questionItems.length > 1;
+    const activeDraft: DraftQuestionAnswer = answersById[
+      activeQuestionItem.id
+    ] ?? { selected: [], custom: "" };
+    const activeOptions = activeQuestionItem.options;
+    const isMultiSelect = Boolean(activeQuestionItem.multiSelect);
+    const hasOptions = activeOptions.length > 0;
+    const optionKeys = activeOptions
       .map((o) => o.key)
       .filter((k) => /^[1-9]$/.test(k));
     const optionRangeHint =
       optionKeys.length > 1
         ? `${optionKeys[0]}–${optionKeys[optionKeys.length - 1]}`
-        : (optionKeys[0] ?? "1–4");
+        : optionKeys[0];
+    const subhintText = hasOptions
+      ? optionRangeHint
+        ? `${optionRangeHint} ${isMultiSelect ? "多选" : "选择"} · O 自定义`
+        : `${isMultiSelect ? "点选多项" : "点击选择"} · O 自定义`
+      : "输入回答 · ↵ 提交";
+    const answeredCount = questionItems.filter((item) =>
+      isQuestionDraftAnswered(answersById[item.id]),
+    ).length;
+    const allAnswered =
+      questionItems.length > 0 && answeredCount === questionItems.length;
+    const currentAnswered = isQuestionDraftAnswered(activeDraft);
+
+    const toggleOption = (label: string) => {
+      setAnswersById((prev) => {
+        const existing = prev[activeQuestionItem.id] ?? {
+          selected: [],
+          custom: "",
+        };
+        if (isMultiSelect) {
+          const has = existing.selected.includes(label);
+          const nextSelected = has
+            ? existing.selected.filter((item) => item !== label)
+            : [...existing.selected, label];
+          return {
+            ...prev,
+            [activeQuestionItem.id]: { ...existing, selected: nextSelected },
+          };
+        }
+        return {
+          ...prev,
+          [activeQuestionItem.id]: { selected: [label], custom: "" },
+        };
+      });
+    };
+
+    const updateCustomInput = (val: string) => {
+      setAnswersById((prev) => {
+        const existing = prev[activeQuestionItem.id] ?? {
+          selected: [],
+          custom: "",
+        };
+        if (isMultiSelect) {
+          return {
+            ...prev,
+            [activeQuestionItem.id]: { ...existing, custom: val },
+          };
+        }
+        return {
+          ...prev,
+          [activeQuestionItem.id]: {
+            selected: val.trim() ? [] : existing.selected,
+            custom: val,
+          },
+        };
+      });
+    };
+
+    const handleSubmitAll = () => {
+      if (!allAnswered || isSubmitting) return;
+      const payload = buildQuestionSubmissionAnswer(
+        question,
+        questionItems,
+        answersById,
+      );
+      void submitQuestion(question.id, payload);
+    };
+
+    const singleSubmitLabel = isMultiSelect
+      ? activeDraft.selected.length > 0
+        ? `提交选择 (${activeDraft.selected.length})`
+        : "提交选择"
+      : "提交回答";
+
     return (
       <div
         ref={dockRef}
@@ -1357,8 +1598,24 @@ export function BottomDock({
           <div className="dock-title question">
             <HelpCircle size={15} />
             <span>需要确认</span>
-            <span className="dock-subhint">
-              {optionRangeHint} 选择 · O 自定义
+            {!isBatch && activeQuestionItem.header && (
+              <span
+                className="dock-q-header-badge"
+                data-testid="question-header-badge"
+              >
+                {activeQuestionItem.header}
+              </span>
+            )}
+            {isMultiSelect && (
+              <span
+                className="dock-q-mode-badge"
+                data-testid="question-multiselect-badge"
+              >
+                可多选
+              </span>
+            )}
+            <span className="dock-subhint" data-testid="question-subhint">
+              {subhintText}
             </span>
           </div>
           <div className="dock-head-right">
@@ -1376,30 +1633,89 @@ export function BottomDock({
           </div>
         </div>
 
-        <div style={{ fontSize: 13, fontWeight: 500 }}>{question.prompt}</div>
+        {isBatch && (
+          <div
+            className="dock-q-tabs"
+            role="tablist"
+            aria-label="问题步骤"
+            data-testid="question-step-tabs"
+          >
+            {questionItems.map((item, idx) => {
+              const isCurrent = idx === safeStepIdx;
+              const isDone = isQuestionDraftAnswered(answersById[item.id]);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isCurrent}
+                  className={`dock-q-tab${isCurrent ? " is-active" : ""}${isDone ? " is-answered" : ""}`}
+                  data-testid={`question-step-tab-${idx}`}
+                  onClick={() => setActiveStepIdx(idx)}
+                >
+                  <span
+                    className={`dock-q-tab-dot${isDone ? " is-answered" : ""}`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {item.header || `问题 ${idx + 1}/${questionItems.length}`}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="dock-q-prompt-wrap">
+          <div className="dock-q-prompt">{activeQuestionItem.question}</div>
+          {activeQuestionItem.detail && (
+            <div className="dock-q-detail" data-testid="question-detail">
+              {activeQuestionItem.detail}
+            </div>
+          )}
+        </div>
 
         {!folded && (
           <>
-            <div className="dock-options">
-              {question.options.map((opt) => (
-                <button
-                  key={opt.key}
-                  type="button"
-                  className={`dock-option ${selectedOpt === opt.label ? "selected" : ""}`}
-                  disabled={isSubmitting}
-                  onClick={() => {
-                    setSelectedOpt(opt.label);
-                    setCustomAnswer("");
-                  }}
-                >
-                  <span className="kbd mono">{opt.key}</span>
-                  <span className="dock-opt-copy">
-                    <span style={{ fontWeight: 500 }}>{opt.label}</span>
-                    <span className="dock-opt-detail">{opt.detail}</span>
-                  </span>
-                </button>
-              ))}
-            </div>
+            {hasOptions && (
+              <div
+                className="dock-options"
+                role={isMultiSelect ? "group" : "radiogroup"}
+                aria-label={activeQuestionItem.question}
+              >
+                {activeOptions.map((opt) => {
+                  const isSelected = activeDraft.selected.includes(opt.label);
+                  return (
+                    <button
+                      key={`${opt.key}-${opt.label}`}
+                      type="button"
+                      role={isMultiSelect ? "checkbox" : "radio"}
+                      aria-checked={isSelected}
+                      className={`dock-option${isSelected ? " selected" : ""}${isMultiSelect ? " is-multi" : ""}`}
+                      disabled={isSubmitting}
+                      onClick={() => toggleOption(opt.label)}
+                    >
+                      {isMultiSelect ? (
+                        <span
+                          className={`dock-opt-check${isSelected ? " checked" : ""}`}
+                          aria-hidden="true"
+                        >
+                          {isSelected ? <Check size={11} /> : opt.key}
+                        </span>
+                      ) : (
+                        <span className="kbd mono">{opt.key}</span>
+                      )}
+                      <span className="dock-opt-copy">
+                        <span className="dock-opt-label">{opt.label}</span>
+                        {opt.detail && (
+                          <span className="dock-opt-detail">{opt.detail}</span>
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <div className="dock-actions">
               <div className="dock-input-wrap">
@@ -1407,12 +1723,9 @@ export function BottomDock({
                   ref={customInputRef}
                   type="text"
                   className="dock-input"
-                  value={customAnswer}
+                  value={activeDraft.custom}
                   disabled={isSubmitting}
-                  onChange={(e) => {
-                    setCustomAnswer(e.target.value);
-                    if (e.target.value.trim()) setSelectedOpt(null);
-                  }}
+                  onChange={(e) => updateCustomInput(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === "Escape") {
@@ -1422,27 +1735,79 @@ export function BottomDock({
                       dockRef.current?.focus({ preventScroll: true });
                       return;
                     }
-                    if (e.key === "Enter" && chosen && !isSubmitting) {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      void submitQuestion(question.id, chosen);
+                    if (e.key === "Enter" && !isSubmitting) {
+                      if (allAnswered) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleSubmitAll();
+                      } else if (isBatch && currentAnswered) {
+                        const nextIdx = findNextUnansweredQuestionIndex(
+                          questionItems,
+                          answersById,
+                          safeStepIdx,
+                        );
+                        if (nextIdx >= 0) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setActiveStepIdx(nextIdx);
+                        }
+                      }
                     }
                   }}
-                  placeholder="或输入自定义回答…"
+                  placeholder={
+                    hasOptions
+                      ? isMultiSelect
+                        ? "补充自定义说明（可选）…"
+                        : "或输入自定义回答…"
+                      : "输入回答…"
+                  }
                 />
                 <span className="kbd mono" title="按 O 聚焦自定义回答">
                   O
                 </span>
               </div>
+              {isBatch && safeStepIdx > 0 && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={isSubmitting}
+                  data-testid="question-prev-btn"
+                  onClick={() => setActiveStepIdx((idx) => Math.max(0, idx - 1))}
+                >
+                  <span>上一题</span>
+                </button>
+              )}
+              {isBatch && safeStepIdx < questionItems.length - 1 && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={isSubmitting}
+                  data-testid="question-next-btn"
+                  onClick={() =>
+                    setActiveStepIdx((idx) =>
+                      Math.min(questionItems.length - 1, idx + 1),
+                    )
+                  }
+                >
+                  <span>下一题</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="btn-primary"
-                disabled={!chosen || isSubmitting}
-                onClick={() => {
-                  if (chosen) void submitQuestion(question.id, chosen);
-                }}
+                disabled={!allAnswered || isSubmitting}
+                data-testid={
+                  isBatch ? "question-submit-all-btn" : "question-submit-btn"
+                }
+                onClick={handleSubmitAll}
               >
-                <span>{isSubmitting ? "提交中…" : "提交回答"}</span>
+                <span>
+                  {isSubmitting
+                    ? "提交中…"
+                    : isBatch
+                      ? `提交全部 (${answeredCount}/${questionItems.length})`
+                      : singleSubmitLabel}
+                </span>
                 <kbd className="dock-kbd">↵</kbd>
               </button>
             </div>

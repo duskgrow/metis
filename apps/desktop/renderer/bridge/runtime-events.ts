@@ -49,7 +49,11 @@ import {
   formatClockTime,
   formatRelativeTime,
 } from "./dsh-normalizers";
-import { formatTokenCount } from "./dsh-telemetry";
+import {
+  formatTokenCount,
+  normalizeQuestionItems,
+  normalizeQuestionOptions,
+} from "./dsh-telemetry";
 import {
   clearSessionErrorsOnState,
   recordScopedErrorOnState,
@@ -3749,19 +3753,36 @@ function toDesktopPendingQuestion(
     | "requestId"
     | "mode"
     | "title"
+    | "header"
+    | "detail"
     | "message"
     | "prompt"
+    | "multiSelect"
+    | "options"
+    | "questions"
     | "url"
     | "schema"
     | "awaitingExternal"
     | "source"
   >,
 ): PendingQuestion {
+  const questions = normalizeQuestionItems(raw.questions, raw.requestId);
+  const firstQuestion = questions[0];
+  const topOptions = normalizeQuestionOptions(raw.options);
+  const options =
+    topOptions.length > 0 ? topOptions : (firstQuestion?.options ?? []);
+  const header = raw.header ?? firstQuestion?.header;
+  const detail = raw.detail ?? firstQuestion?.detail;
+  const multiSelect = Boolean(raw.multiSelect ?? firstQuestion?.multiSelect);
   return {
     id: raw.requestId,
     sessionId,
-    prompt: raw.prompt ?? raw.message ?? raw.title ?? "",
-    options: [],
+    prompt: raw.prompt ?? firstQuestion?.question ?? raw.message ?? raw.title ?? "",
+    options,
+    ...(questions.length > 0 ? { questions } : {}),
+    ...(header ? { header } : {}),
+    ...(detail ? { detail } : {}),
+    ...(multiSelect ? { multiSelect: true } : {}),
     mode: raw.mode,
     ...(raw.title ? { title: raw.title } : {}),
     ...(raw.message !== undefined ? { message: raw.message } : {}),

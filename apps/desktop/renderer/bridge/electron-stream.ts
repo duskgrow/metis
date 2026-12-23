@@ -42,6 +42,7 @@ import {
   applyProjectionsToTelemetry,
   applyRequestContextToTelemetry,
   applyUsageToTelemetry,
+  extractActiveQuestionFromProjections,
   extractReasoningDelta,
   extractSessionError,
   extractStreamDelta,
@@ -2391,6 +2392,28 @@ function applySessionSnapshot(
     } else if (!payload.pendingQuestion) {
       delete state.pendingQuestionsBySession[sessionId];
     }
+  } else {
+    const projectedQ = extractActiveQuestionFromProjections(sessionId, payload);
+    if (projectedQ.present) {
+      if (projectedQ.question && !aborting && !session?.archived) {
+        const existing = state.pendingQuestionsBySession[projectedQ.question.sessionId];
+        const existingComparable = existing
+          ? { ...existing, receivedAtMs: undefined }
+          : null;
+        if (JSON.stringify(existingComparable) !== JSON.stringify(projectedQ.question)) {
+          projectedQ.question.receivedAtMs =
+            existing?.id === projectedQ.question.id && existing.receivedAtMs !== undefined
+              ? existing.receivedAtMs
+              : Date.now();
+          state.pendingQuestionsBySession[projectedQ.question.sessionId] = projectedQ.question;
+        }
+      } else if (!projectedQ.question) {
+        const existing = state.pendingQuestionsBySession[sessionId];
+        if (existing && existing.source !== "acp") {
+          delete state.pendingQuestionsBySession[sessionId];
+        }
+      }
+    }
   }
   if (session && !session.archived && !aborting) {
     if (state.pendingApprovalsBySession[sessionId]) session.status = "approval";
@@ -3282,6 +3305,49 @@ export function applyElectronStreamBatch(
       if (queued !== null && (!aborting || queued.length === 0)) {
         syncQueuedMessages(state, sid, queued);
         changed = true;
+      }
+      const projectedQ = extractActiveQuestionFromProjections(sid, p);
+      if (projectedQ.present) {
+        if (!state.pendingQuestionsBySession) state.pendingQuestionsBySession = {};
+        if (projectedQ.question && !aborting && !session?.archived) {
+          const existing = state.pendingQuestionsBySession[projectedQ.question.sessionId];
+          const existingComparable = existing
+            ? { ...existing, receivedAtMs: undefined }
+            : null;
+          if (JSON.stringify(existingComparable) !== JSON.stringify(projectedQ.question)) {
+            projectedQ.question.receivedAtMs =
+              existing?.id === projectedQ.question.id && existing.receivedAtMs !== undefined
+                ? existing.receivedAtMs
+                : hooks.now
+                  ? hooks.now()
+                  : Date.now();
+            state.pendingQuestionsBySession[projectedQ.question.sessionId] =
+              projectedQ.question;
+            changed = true;
+          }
+          if (
+            session &&
+            !session.archived &&
+            !state.pendingApprovalsBySession?.[sid] &&
+            session.status !== "question"
+          ) {
+            session.status = "question";
+            changed = true;
+          }
+        } else if (!projectedQ.question) {
+          const existing = state.pendingQuestionsBySession[sid];
+          if (existing && existing.source !== "acp") {
+            delete state.pendingQuestionsBySession[sid];
+            if (session && session.status === "question") {
+              session.status = state.pendingApprovalsBySession?.[sid]
+                ? "approval"
+                : aborting
+                  ? "idle"
+                  : "running";
+            }
+            changed = true;
+          }
+        }
       }
     } else if (
       ev.type === "session.status" &&

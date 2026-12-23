@@ -4332,6 +4332,83 @@ export function TodoToolCard({
 /* ---------------------------------------------------------------------------
  * 8. AskUser Semantic View
  * ------------------------------------------------------------------------- */
+function extractFallbackOptionDescriptions(
+  inputPreview: string | undefined,
+): Map<string, string> {
+  const map = new Map<string, string>();
+  const rec = tryParseJsonRecord(inputPreview);
+  if (!rec) return map;
+  const ingestOpts = (rawOpts: unknown): void => {
+    if (!Array.isArray(rawOpts)) return;
+    for (const opt of rawOpts) {
+      if (!opt || typeof opt !== "object" || Array.isArray(opt)) continue;
+      const o = opt as Record<string, unknown>;
+      const label =
+        typeof o.label === "string" && o.label.trim()
+          ? o.label.trim()
+          : typeof o.name === "string" && o.name.trim()
+            ? o.name.trim()
+            : undefined;
+      const desc =
+        typeof o.description === "string" && o.description.trim()
+          ? o.description.trim()
+          : typeof o.detail === "string" && o.detail.trim()
+            ? o.detail.trim()
+            : undefined;
+      if (label && desc && !map.has(label)) {
+        map.set(label, desc);
+      }
+    }
+  };
+  if (Array.isArray(rec.questions)) {
+    for (const q of rec.questions) {
+      if (q && typeof q === "object" && !Array.isArray(q)) {
+        const qRec = q as Record<string, unknown>;
+        ingestOpts(qRec.options ?? qRec.choices);
+      }
+    }
+  } else {
+    ingestOpts(rec.options ?? rec.choices);
+  }
+  return map;
+}
+
+function matchSelectedAskUserOptions(
+  options: readonly string[],
+  answer: string | undefined,
+): { readonly selectedSet: Set<string>; readonly customAnswer?: string } {
+  const selectedSet = new Set<string>();
+  const trimmed = answer?.trim();
+  if (!trimmed) return { selectedSet };
+  if (options.includes(trimmed)) {
+    selectedSet.add(trimmed);
+    return { selectedSet };
+  }
+  const majorSegments = trimmed
+    .split(" · ")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const unmatchedSegments: string[] = [];
+  for (const seg of majorSegments) {
+    if (options.includes(seg)) {
+      selectedSet.add(seg);
+      continue;
+    }
+    const commaParts = seg
+      .split(/,\s*/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (commaParts.length > 1 && commaParts.every((p) => options.includes(p))) {
+      for (const p of commaParts) selectedSet.add(p);
+      continue;
+    }
+    unmatchedSegments.push(seg);
+  }
+  const customAnswer =
+    unmatchedSegments.length > 0 ? unmatchedSegments.join(" · ") : undefined;
+  return { selectedSet, ...(customAnswer ? { customAnswer } : {}) };
+}
+
 export function AskUserToolCard({
   tool,
   isExpanded,
@@ -4342,6 +4419,11 @@ export function AskUserToolCard({
     const p = resolveEffectiveViewPayload(tool, "ask_user");
     return p?.kind === "ask_user" ? p : undefined;
   }, [tool]);
+
+  const fallbackDescriptions = useMemo(
+    () => extractFallbackOptionDescriptions(tool.inputPreview),
+    [tool.inputPreview],
+  );
 
   const questions = payload?.questions ?? [];
   const firstQuestion = questions[0]?.question ?? tool.summary?.trim() ?? "";
@@ -4398,27 +4480,79 @@ export function AskUserToolCard({
     >
       {questions.length > 0 ? (
         <div className="tool-qa-list" data-testid="tool-ask-user-qa">
-          {questions.map((q, idx) => (
-            <div key={idx} className="tool-qa-item">
-              <div className="tool-qa-question">
-                <span className="tool-qa-tag">问题</span>
-                <span className="tool-qa-text">{q.question}</span>
+          {questions.map((q, idx) => {
+            const opts = q.options ?? [];
+            const descLookup = (opt: string): string | undefined =>
+              q.optionDescriptions?.[opt] ?? fallbackDescriptions.get(opt);
+            const hasOptionDescriptions = opts.some((opt) =>
+              Boolean(descLookup(opt)),
+            );
+            const { selectedSet, customAnswer } = matchSelectedAskUserOptions(
+              opts,
+              q.answer,
+            );
+            const showRichOptions =
+              opts.length > 0 && (Boolean(q.answer) || hasOptionDescriptions);
+            return (
+              <div key={idx} className="tool-qa-item">
+                <div className="tool-qa-question">
+                  <span className="tool-qa-tag">问题</span>
+                  <span className="tool-qa-text">{q.question}</span>
+                </div>
+                {opts.length > 0 && !showRichOptions && (
+                  <div className="tool-qa-options" data-testid="tool-ask-user-options">
+                    选项：{opts.join(" · ")}
+                  </div>
+                )}
+                {showRichOptions && (
+                  <div
+                    className="tool-qa-option-list"
+                    data-testid="tool-ask-user-options"
+                  >
+                    {opts.map((opt) => {
+                      const isSelected = selectedSet.has(opt);
+                      const desc = descLookup(opt);
+                      return (
+                        <div
+                          key={opt}
+                          className={`tool-qa-option-row${isSelected ? " is-selected" : ""}`}
+                          data-selected={isSelected ? "true" : "false"}
+                        >
+                          <span className="tool-qa-option-mark" aria-hidden="true">
+                            {isSelected ? <Check size={11} /> : "○"}
+                          </span>
+                          <span className="tool-qa-option-copy">
+                            <span className="tool-qa-option-label">{opt}</span>
+                            {desc && (
+                              <span className="tool-qa-option-desc">{desc}</span>
+                            )}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {q.answer ? (
+                  <div className="tool-qa-answer">
+                    <span className="tool-qa-tag is-answer">
+                      {customAnswer && selectedSet.size > 0
+                        ? "补充"
+                        : customAnswer && opts.length > 0
+                          ? "自定义"
+                          : "回复"}
+                    </span>
+                    <span className="tool-qa-answer-text">
+                      {customAnswer && selectedSet.size > 0
+                        ? customAnswer
+                        : q.answer}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="tool-qa-pending">等待用户回复…</div>
+                )}
               </div>
-              {q.options && q.options.length > 0 && !q.answer && (
-                <div className="tool-qa-options">
-                  选项：{q.options.join(" · ")}
-                </div>
-              )}
-              {q.answer ? (
-                <div className="tool-qa-answer">
-                  <span className="tool-qa-tag is-answer">回复</span>
-                  <span className="tool-qa-answer-text">{q.answer}</span>
-                </div>
-              ) : (
-                <div className="tool-qa-pending">等待用户回复…</div>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       ) : (
         <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />

@@ -21,6 +21,10 @@ import {
   parseSubagentCatalog,
   parseSubagentTiming,
 } from "./dsh-normalizers";
+import {
+  normalizeQuestionItems,
+  normalizeQuestionOptions,
+} from "./dsh-telemetry";
 import { safeInvoke, type ElectronDesktopApi } from "./electron-ipc-types";
 import { formatUserError } from "./error-messages";
 import {
@@ -306,29 +310,76 @@ export function normalizeAcpConfigOptions(
   return out;
 }
 
+function extractAcpTitledEnumFromBranches(
+  rawBranches: unknown,
+): { readonly enum: string[]; readonly enumNames?: string[] } | undefined {
+  if (!Array.isArray(rawBranches) || rawBranches.length === 0) return undefined;
+  const values: string[] = [];
+  const names: string[] = [];
+  let hasLabel = false;
+  for (const branch of rawBranches) {
+    if (!isRec(branch)) return undefined;
+    let val: string | undefined;
+    if (typeof branch.const === "string") {
+      val = branch.const;
+    } else if (
+      Array.isArray(branch.enum) &&
+      branch.enum.length === 1 &&
+      typeof branch.enum[0] === "string"
+    ) {
+      val = branch.enum[0];
+    }
+    if (val === undefined) return undefined;
+    const label = str(branch.title) ?? str(branch.description);
+    if (label) hasLabel = true;
+    values.push(val);
+    names.push(label ?? val);
+  }
+  return values.length > 0
+    ? { enum: values, ...(hasLabel ? { enumNames: names } : {}) }
+    : undefined;
+}
+
 function normalizeAcpElicitationFieldSchema(
   raw: unknown,
 ): HostElicitationFieldSchema | undefined {
   if (!isRec(raw)) return undefined;
   const rawType = str(raw.type)?.toLowerCase();
+  const titledEnum =
+    extractAcpTitledEnumFromBranches(raw.oneOf) ??
+    extractAcpTitledEnumFromBranches(raw.anyOf);
+  let fieldType: HostElicitationFieldSchema["type"] | undefined;
   if (
-    rawType !== "string" &&
-    rawType !== "number" &&
-    rawType !== "integer" &&
-    rawType !== "boolean" &&
-    rawType !== "array"
+    rawType === "string" ||
+    rawType === "number" ||
+    rawType === "integer" ||
+    rawType === "boolean" ||
+    rawType === "array"
   ) {
+    fieldType = rawType;
+  } else if (Array.isArray(raw.enum) || titledEnum !== undefined) {
+    fieldType = "string";
+  } else if (isRec(raw.items)) {
+    fieldType = "array";
+  }
+  if (!fieldType) {
     return undefined;
   }
   const title = str(raw.title);
   const description = str(raw.description);
   const format = str(raw.format);
-  const enumVals = Array.isArray(raw.enum)
+  const directEnum = Array.isArray(raw.enum)
     ? raw.enum.filter((v): v is string => typeof v === "string")
     : undefined;
-  const enumNames = Array.isArray(raw.enumNames)
+  const directEnumNames = Array.isArray(raw.enumNames)
     ? raw.enumNames.filter((v): v is string => typeof v === "string")
     : undefined;
+  const enumVals =
+    directEnum && directEnum.length > 0 ? directEnum : titledEnum?.enum;
+  const enumNames =
+    directEnum && directEnum.length > 0
+      ? directEnumNames
+      : (directEnumNames ?? titledEnum?.enumNames);
   const minLength = num(raw.minLength);
   const maxLength = num(raw.maxLength);
   const minimum = num(raw.minimum);
@@ -343,25 +394,40 @@ function normalizeAcpElicitationFieldSchema(
         : undefined;
   let items: HostElicitationFieldSchema["items"];
   if (isRec(raw.items)) {
-    const itemEnum = Array.isArray(raw.items.enum)
+    const directItemEnum = Array.isArray(raw.items.enum)
       ? raw.items.enum.filter((v): v is string => typeof v === "string")
       : undefined;
-    const itemEnumNames = Array.isArray(raw.items.enumNames)
+    const directItemEnumNames = Array.isArray(raw.items.enumNames)
       ? raw.items.enumNames.filter((v): v is string => typeof v === "string")
       : undefined;
+    const titledItemEnum =
+      extractAcpTitledEnumFromBranches(raw.items.anyOf) ??
+      extractAcpTitledEnumFromBranches(raw.items.oneOf);
+    const itemEnum =
+      directItemEnum && directItemEnum.length > 0
+        ? directItemEnum
+        : titledItemEnum?.enum;
+    const itemEnumNames =
+      directItemEnum && directItemEnum.length > 0
+        ? directItemEnumNames
+        : (directItemEnumNames ?? titledItemEnum?.enumNames);
     items = {
-      ...(raw.items.type === "string" ? { type: "string" as const } : {}),
-      ...(itemEnum ? { enum: itemEnum } : {}),
-      ...(itemEnumNames ? { enumNames: itemEnumNames } : {}),
+      ...(raw.items.type === "string" || (itemEnum && itemEnum.length > 0)
+        ? { type: "string" as const }
+        : {}),
+      ...(itemEnum && itemEnum.length > 0 ? { enum: itemEnum } : {}),
+      ...(itemEnumNames && itemEnumNames.length > 0
+        ? { enumNames: itemEnumNames }
+        : {}),
     };
   }
   return {
-    type: rawType,
+    type: fieldType,
     ...(title ? { title } : {}),
     ...(description ? { description } : {}),
     ...(format ? { format } : {}),
-    ...(enumVals ? { enum: enumVals } : {}),
-    ...(enumNames ? { enumNames } : {}),
+    ...(enumVals && enumVals.length > 0 ? { enum: enumVals } : {}),
+    ...(enumNames && enumNames.length > 0 ? { enumNames } : {}),
     ...(minLength !== undefined ? { minLength } : {}),
     ...(maxLength !== undefined ? { maxLength } : {}),
     ...(minimum !== undefined ? { minimum } : {}),
@@ -401,12 +467,34 @@ export function normalizeAcpPendingElicitation(
   if (!isRec(raw)) return null;
   const requestId = str(raw.requestId) ?? str(raw.elicitationId) ?? str(raw.id);
   if (!requestId) return null;
+  const questions = normalizeQuestionItems(raw.questions, requestId);
+  const firstQuestion = questions[0];
+  const topOptions = normalizeQuestionOptions(raw.options ?? raw.choices);
+  const options =
+    topOptions.length > 0 ? topOptions : (firstQuestion?.options ?? []);
+  const schema = normalizeAcpElicitationFormSchema(raw.schema);
   const mode =
-    parseMetisQuestionMode(raw.mode) ?? (str(raw.url) ? "url" : "form");
+    parseMetisQuestionMode(raw.mode) ??
+    (str(raw.url)
+      ? "url"
+      : schema
+        ? "form"
+        : options.length > 0 || questions.length > 0
+          ? "choice"
+          : "form");
   const title = str(raw.title);
+  const header = str(raw.header) ?? firstQuestion?.header;
+  const detail = str(raw.detail) ?? firstQuestion?.detail;
+  const multiSelect = Boolean(
+    raw.multiSelect ?? raw.multi_select ?? firstQuestion?.multiSelect,
+  );
   const message = typeof raw.message === "string" ? raw.message : undefined;
   const prompt =
-    (typeof raw.prompt === "string" && raw.prompt) || message || title || "";
+    (typeof raw.prompt === "string" && raw.prompt) ||
+    firstQuestion?.question ||
+    message ||
+    title ||
+    "";
   const rawUrl = typeof raw.url === "string" ? raw.url.trim() : undefined;
   const safeUrl = rawUrl
     ? (() => {
@@ -414,7 +502,6 @@ export function normalizeAcpPendingElicitation(
         return check.safe && check.url ? check.url : rawUrl;
       })()
     : undefined;
-  const schema = normalizeAcpElicitationFormSchema(raw.schema);
   const awaitingExternal =
     typeof raw.awaitingExternal === "boolean"
       ? raw.awaitingExternal
@@ -427,7 +514,11 @@ export function normalizeAcpPendingElicitation(
     id: requestId,
     sessionId,
     prompt,
-    options: [],
+    options,
+    ...(questions.length > 0 ? { questions } : {}),
+    ...(header ? { header } : {}),
+    ...(detail ? { detail } : {}),
+    ...(multiSelect ? { multiSelect: true } : {}),
     mode,
     ...(title ? { title } : {}),
     ...(message !== undefined ? { message } : {}),

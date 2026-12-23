@@ -11,7 +11,10 @@ import {
   sameWorkspacePath,
   workspaceGitKey,
 } from "./path-utils";
-import { applyProjectionsToTelemetry } from "./dsh-telemetry";
+import {
+  applyProjectionsToTelemetry,
+  extractActiveQuestionFromProjections,
+} from "./dsh-telemetry";
 import {
   collectSubagentDescendantIds,
   propagateArchivedToDescendants,
@@ -570,13 +573,19 @@ export function normalizeSessions(
     const pinned = ws.pinnedIds.has(id) || row.pinned === true;
     const running = row.running === true || row.status === "running";
     const hasErrorState = row.state === "error" || row.status === "error";
+    const activeProjQuestion =
+      !archived && Object.keys(proj).length > 0
+        ? extractActiveQuestionFromProjections(id, { values: proj }).question
+        : null;
     const hostState: HostSessionState = archived
       ? "archived"
-      : running
-        ? "running"
-        : hasErrorState
-          ? "error"
-          : "idle";
+      : activeProjQuestion
+        ? "question"
+        : running
+          ? "running"
+          : hasErrorState
+            ? "error"
+            : "idle";
     const lastTurnError = str(row.errorMessage) ?? str(row.lastError);
     const branch =
       str(row.branch) ?? str(proj.gitBranch) ?? str(proj.branch) ?? "";
@@ -617,7 +626,13 @@ export function normalizeSessions(
       ...(repoRoot ? { repoRoot } : {}),
       ...(mainRepoRoot ? { mainRepoRoot } : {}),
       ...(!isWorktree && branch ? { baselineBranch: branch } : {}),
-      status: archived ? "archived" : running ? "running" : "idle",
+      status: archived
+        ? "archived"
+        : activeProjQuestion
+          ? "question"
+          : running
+            ? "running"
+            : "idle",
       hostState,
       ...(lastTurnError ? { lastTurnError } : {}),
       unread: false,

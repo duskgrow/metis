@@ -29,6 +29,8 @@ import {
   type HostElicitationFieldSchema,
   type HostElicitationFormSchema,
   type HostPermissionMode,
+  type HostQuestionItem,
+  type HostQuestionOption,
   type HostSessionConfigChoice,
   type HostSessionConfigOption,
   type HostSessionState,
@@ -1684,12 +1686,17 @@ function formatAnswerValue(value: unknown): string | undefined {
     return parts.length > 0 ? parts.join(', ') : undefined
   }
   if (isRecord(value)) {
-    return (
+    const direct =
       formatAnswerValue(value.answer) ??
       formatAnswerValue(value.value) ??
-      formatAnswerValue(value.label) ??
-      formatAnswerValue(value.selected)
-    )
+      formatAnswerValue(value.label)
+    if (direct) return direct
+    const selectedText = formatAnswerValue(value.selected)
+    const customText = formatAnswerValue(value.custom)
+    if (selectedText && customText) {
+      return `${selectedText} · ${customText}`
+    }
+    return selectedText ?? customText
   }
   return undefined
 }
@@ -1701,13 +1708,26 @@ function parseAskUserQuestions(
 ): Array<{
   readonly question: string
   readonly options?: readonly string[]
+  readonly optionDescriptions?: Readonly<Record<string, string>>
   readonly answer?: string
 }> {
-  const rawQuestions: Array<{ readonly question: string; readonly options?: readonly string[] }> = []
+  const rawQuestions: Array<{
+    readonly id?: string
+    readonly question: string
+    readonly options?: readonly string[]
+    readonly optionDescriptions?: Readonly<Record<string, string>>
+  }> = []
 
-  const extractOptions = (rawOpts: unknown): string[] | undefined => {
-    if (!Array.isArray(rawOpts)) return undefined
+  const extractOptions = (
+    rawOpts: unknown,
+  ): {
+    readonly options?: string[]
+    readonly optionDescriptions?: Record<string, string>
+  } => {
+    if (!Array.isArray(rawOpts)) return {}
     const opts: string[] = []
+    const descriptions: Record<string, string> = {}
+    let descCount = 0
     for (const opt of rawOpts) {
       if (typeof opt === 'string') {
         const s = opt.trim()
@@ -1715,10 +1735,19 @@ function parseAskUserQuestions(
       } else if (isRecord(opt)) {
         const label =
           optStr(opt.label) ?? optStr(opt.name) ?? optStr(opt.value) ?? optStr(opt.text)
-        if (label) opts.push(label)
+        if (!label) continue
+        opts.push(label)
+        const desc = optStr(opt.description) ?? optStr(opt.detail)
+        if (desc && !(label in descriptions)) {
+          descriptions[label] = desc
+          descCount += 1
+        }
       }
     }
-    return opts.length > 0 ? opts : undefined
+    return {
+      ...(opts.length > 0 ? { options: opts } : {}),
+      ...(descCount > 0 ? { optionDescriptions: descriptions } : {}),
+    }
   }
 
   if (structuredInput) {
@@ -1735,10 +1764,13 @@ function parseAskUserQuestions(
             optStr(item.message) ??
             optStr(item.header)
           if (!q) continue
-          const options = extractOptions(item.options ?? item.choices)
+          const id = optStr(item.id) ?? optStr(item.questionId)
+          const { options, optionDescriptions } = extractOptions(item.options ?? item.choices)
           rawQuestions.push({
+            ...(id ? { id } : {}),
             question: q,
             ...(options ? { options } : {}),
+            ...(optionDescriptions ? { optionDescriptions } : {}),
           })
         }
       }
@@ -1749,10 +1781,15 @@ function parseAskUserQuestions(
         optStr(structuredInput.message) ??
         optStr(structuredInput.text)
       if (singleQ) {
-        const options = extractOptions(structuredInput.options ?? structuredInput.choices)
+        const id = optStr(structuredInput.id) ?? optStr(structuredInput.questionId)
+        const { options, optionDescriptions } = extractOptions(
+          structuredInput.options ?? structuredInput.choices,
+        )
         rawQuestions.push({
+          ...(id ? { id } : {}),
           question: singleQ,
           ...(options ? { options } : {}),
+          ...(optionDescriptions ? { optionDescriptions } : {}),
         })
       }
     }
@@ -1790,6 +1827,7 @@ function parseAskUserQuestions(
     }
   }
 
+  const answerById = new Map<string, string>()
   const answerMap = new Map<string, string>()
   const indexedAnswers: Array<string | undefined> = []
   let singleAnswer: string | undefined
@@ -1797,9 +1835,16 @@ function parseAskUserQuestions(
   const ingestAnswerContainer = (container: unknown): void => {
     if (Array.isArray(container)) {
       container.forEach((item, idx) => {
-        if (isRecord(item) && typeof item.question === 'string') {
-          const ans = formatAnswerValue(item.answer ?? item.answers ?? item.value ?? item.response)
-          if (ans) answerMap.set(item.question.trim(), ans)
+        if (isRecord(item)) {
+          const explicitVal =
+            item.answer ?? item.answers ?? item.value ?? item.response
+          const ans = formatAnswerValue(explicitVal !== undefined ? explicitVal : item)
+          if (!ans) return
+          const itemId = optStr(item.id) ?? optStr(item.questionId)
+          const itemQuestion = optStr(item.question)
+          if (itemId) answerById.set(itemId, ans)
+          if (itemQuestion) answerMap.set(itemQuestion, ans)
+          if (indexedAnswers[idx] === undefined) indexedAnswers[idx] = ans
         } else {
           const ans = formatAnswerValue(item)
           if (ans) indexedAnswers[idx] = ans
@@ -1818,12 +1863,23 @@ function parseAskUserQuestions(
         singleAnswer = formatAnswerValue(container.answer)
         return
       }
+      if (container.selected !== undefined || container.custom !== undefined) {
+        const directAns = formatAnswerValue(container)
+        if (directAns) {
+          const itemId = optStr(container.id) ?? optStr(container.questionId)
+          if (itemId) answerById.set(itemId, directAns)
+          else singleAnswer = directAns
+        }
+        return
+      }
       for (const [key, val] of Object.entries(container)) {
         const ans = formatAnswerValue(val)
         if (!ans) continue
-        answerMap.set(key.trim(), ans)
+        const trimmedKey = key.trim()
+        answerMap.set(trimmedKey, ans)
+        answerById.set(trimmedKey, ans)
         const idx = Number.parseInt(key, 10)
-        if (Number.isFinite(idx) && String(idx) === key.trim() && idx >= 0) {
+        if (Number.isFinite(idx) && String(idx) === trimmedKey && idx >= 0) {
           indexedAnswers[idx] = ans
         }
       }
@@ -1838,12 +1894,14 @@ function parseAskUserQuestions(
 
   return rawQuestions.map((q, idx) => {
     const answer =
+      (q.id ? (answerById.get(q.id) ?? answerMap.get(q.id)) : undefined) ??
       answerMap.get(q.question) ??
       indexedAnswers[idx] ??
       (rawQuestions.length === 1 ? singleAnswer : undefined)
     return {
       question: q.question,
       ...(q.options ? { options: q.options } : {}),
+      ...(q.optionDescriptions ? { optionDescriptions: q.optionDescriptions } : {}),
       ...(answer ? { answer } : {}),
     }
   })
@@ -2754,9 +2812,107 @@ function normalizeSessionArtifactsFromRaw(
   return out
 }
 
+function extractTitledEnumFromBranches(
+  rawBranches: unknown,
+): { readonly enum: string[]; readonly enumNames?: string[] } | undefined {
+  if (!Array.isArray(rawBranches) || rawBranches.length === 0) return undefined
+  const values: string[] = []
+  const names: string[] = []
+  let hasLabel = false
+  for (const branch of rawBranches) {
+    if (!isRecord(branch)) return undefined
+    let val: string | undefined
+    if (typeof branch.const === 'string') {
+      val = branch.const
+    } else if (
+      Array.isArray(branch.enum) &&
+      branch.enum.length === 1 &&
+      typeof branch.enum[0] === 'string'
+    ) {
+      val = branch.enum[0]
+    }
+    if (val === undefined) return undefined
+    const label = optStr(branch.title) ?? optStr(branch.description)
+    if (label) hasLabel = true
+    values.push(val)
+    names.push(label ?? val)
+  }
+  return values.length > 0
+    ? { enum: values, ...(hasLabel ? { enumNames: names } : {}) }
+    : undefined
+}
+
+function normalizeHostQuestionOptions(rawOptions: unknown): HostQuestionOption[] | undefined {
+  if (!Array.isArray(rawOptions)) return undefined
+  const out: HostQuestionOption[] = []
+  for (const opt of rawOptions) {
+    if (typeof opt === 'string') {
+      const label = opt.trim()
+      if (!label) continue
+      out.push({ key: String(out.length + 1), label })
+    } else if (isRecord(opt)) {
+      const label =
+        optStr(opt.label) ?? optStr(opt.title) ?? optStr(opt.name) ?? optStr(opt.value)
+      if (!label) continue
+      const key = optStr(opt.key) ?? String(out.length + 1)
+      const detail = optStr(opt.detail) ?? optStr(opt.description)
+      const description = optStr(opt.description)
+      out.push({
+        key,
+        label,
+        ...(detail ? { detail } : {}),
+        ...(description ? { description } : {}),
+      })
+    }
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function normalizeHostQuestionItems(
+  rawQuestions: unknown,
+  fallbackId: string,
+): HostQuestionItem[] | undefined {
+  if (!Array.isArray(rawQuestions)) return undefined
+  const out: HostQuestionItem[] = []
+  for (const item of rawQuestions) {
+    if (typeof item === 'string') {
+      const q = item.trim()
+      if (!q) continue
+      out.push({ id: `${fallbackId}-${out.length + 1}`, question: q })
+      continue
+    }
+    if (!isRecord(item)) continue
+    const question =
+      optStr(item.question) ??
+      optStr(item.prompt) ??
+      optStr(item.title) ??
+      optStr(item.message) ??
+      optStr(item.header)
+    if (!question) continue
+    const id = optStr(item.id) ?? optStr(item.questionId) ?? `${fallbackId}-${out.length + 1}`
+    const header = optStr(item.header)
+    const detail = optStr(item.detail) ?? optStr(item.description)
+    const options = normalizeHostQuestionOptions(item.options ?? item.choices)
+    const multiSelect = Boolean(item.multiSelect ?? item.multi_select)
+    const intent = optStr(item.intent)
+    out.push({
+      id,
+      question,
+      ...(header ? { header } : {}),
+      ...(detail ? { detail } : {}),
+      ...(options ? { options } : {}),
+      ...(multiSelect ? { multiSelect: true } : {}),
+      ...(intent ? { intent } : {}),
+    })
+  }
+  return out.length > 0 ? out : undefined
+}
+
 function normalizeElicitationFieldSchema(raw: unknown): HostElicitationFieldSchema | undefined {
   if (!isRecord(raw)) return undefined
   const rawType = optStr(raw.type)?.toLowerCase()
+  const titledEnum =
+    extractTitledEnumFromBranches(raw.oneOf) ?? extractTitledEnumFromBranches(raw.anyOf)
   const type: HostElicitationFieldSchema['type'] =
     rawType === 'string' ||
     rawType === 'number' ||
@@ -2764,16 +2920,23 @@ function normalizeElicitationFieldSchema(raw: unknown): HostElicitationFieldSche
     rawType === 'boolean' ||
     rawType === 'array'
       ? rawType
-      : 'string'
+      : isRecord(raw.items)
+        ? 'array'
+        : 'string'
   const title = optStr(raw.title)
   const description = optStr(raw.description)
   const format = optStr(raw.format)
-  const enumVals = Array.isArray(raw.enum)
+  const directEnum = Array.isArray(raw.enum)
     ? raw.enum.filter((v): v is string => typeof v === 'string')
     : undefined
-  const enumNames = Array.isArray(raw.enumNames)
+  const directEnumNames = Array.isArray(raw.enumNames)
     ? raw.enumNames.filter((v): v is string => typeof v === 'string')
     : undefined
+  const enumVals = directEnum && directEnum.length > 0 ? directEnum : titledEnum?.enum
+  const enumNames =
+    directEnum && directEnum.length > 0
+      ? directEnumNames
+      : (directEnumNames ?? titledEnum?.enumNames)
   const minLength = finiteNumber(raw.minLength)
   const maxLength = finiteNumber(raw.maxLength)
   const minimum = finiteNumber(raw.minimum)
@@ -2791,14 +2954,25 @@ function normalizeElicitationFieldSchema(raw: unknown): HostElicitationFieldSche
   }
   let items: HostElicitationFieldSchema['items']
   if (isRecord(raw.items)) {
-    const itemEnum = Array.isArray(raw.items.enum)
+    const directItemEnum = Array.isArray(raw.items.enum)
       ? raw.items.enum.filter((v): v is string => typeof v === 'string')
       : undefined
-    const itemEnumNames = Array.isArray(raw.items.enumNames)
+    const directItemEnumNames = Array.isArray(raw.items.enumNames)
       ? raw.items.enumNames.filter((v): v is string => typeof v === 'string')
       : undefined
+    const titledItemEnum =
+      extractTitledEnumFromBranches(raw.items.anyOf) ??
+      extractTitledEnumFromBranches(raw.items.oneOf)
+    const itemEnum =
+      directItemEnum && directItemEnum.length > 0 ? directItemEnum : titledItemEnum?.enum
+    const itemEnumNames =
+      directItemEnum && directItemEnum.length > 0
+        ? directItemEnumNames
+        : (directItemEnumNames ?? titledItemEnum?.enumNames)
     items = {
-      ...(raw.items.type === 'string' ? { type: 'string' as const } : {}),
+      ...(raw.items.type === 'string' || (itemEnum && itemEnum.length > 0)
+        ? { type: 'string' as const }
+        : {}),
       ...(itemEnum && itemEnum.length > 0 ? { enum: itemEnum } : {}),
       ...(itemEnumNames && itemEnumNames.length > 0 ? { enumNames: itemEnumNames } : {}),
     }
@@ -3396,10 +3570,28 @@ export function normalizeAcpEventsToMetis(
 
       case 'question_request': {
         const requestId = optStr(ev.requestId) ?? optStr(ev.elicitationId) ?? `question-${seq}`
-        const mode = parseMetisQuestionMode(ev.mode) ?? 'form'
+        const questions = normalizeHostQuestionItems(ev.questions, requestId)
+        const firstQuestion = questions?.[0]
+        const options = normalizeHostQuestionOptions(ev.options ?? ev.choices) ?? firstQuestion?.options
+        const schema = normalizeElicitationFormSchema(ev.schema)
+        const mode =
+          parseMetisQuestionMode(ev.mode) ??
+          (typeof ev.url === 'string' && ev.url.trim().length > 0
+            ? 'url'
+            : schema
+              ? 'form'
+              : options || questions
+                ? 'choice'
+                : 'form')
         const title = optStr(ev.title)
+        const header = optStr(ev.header) ?? firstQuestion?.header
+        const detail = optStr(ev.detail) ?? firstQuestion?.detail
+        const multiSelect = Boolean(ev.multiSelect ?? ev.multi_select ?? firstQuestion?.multiSelect)
         const message = typeof ev.message === 'string' ? ev.message : undefined
-        const prompt = typeof ev.prompt === 'string' ? ev.prompt : message
+        const prompt =
+          typeof ev.prompt === 'string'
+            ? ev.prompt
+            : firstQuestion?.question ?? message
         let safeUrl: string | undefined
         if (typeof ev.url === 'string' && ev.url.trim().length > 0) {
           const check = sanitizeExternalElicitationUrl(ev.url)
@@ -3407,7 +3599,6 @@ export function normalizeAcpEventsToMetis(
             safeUrl = check.url
           }
         }
-        const schema = normalizeElicitationFormSchema(ev.schema)
         const awaitingExternal =
           typeof ev.awaitingExternal === 'boolean' ? ev.awaitingExternal : undefined
         const source = ev.source === 'dsh' || ev.source === 'acp' ? ev.source : 'acp'
@@ -3417,8 +3608,13 @@ export function normalizeAcpEventsToMetis(
           requestId,
           mode,
           ...(title ? { title } : {}),
+          ...(header ? { header } : {}),
+          ...(detail ? { detail } : {}),
           ...(message !== undefined ? { message } : {}),
           ...(prompt !== undefined ? { prompt } : {}),
+          ...(multiSelect ? { multiSelect: true } : {}),
+          ...(options ? { options } : {}),
+          ...(questions ? { questions } : {}),
           ...(safeUrl ? { url: safeUrl } : {}),
           ...(schema ? { schema } : {}),
           ...(awaitingExternal !== undefined ? { awaitingExternal } : {}),
@@ -4798,6 +4994,65 @@ export function normalizeDshEventsToMetis(
           kind: 'turn_complete',
           ...(stopReason ? { stopReason } : {}),
           ...(error !== undefined ? { error } : {}),
+        })
+        break
+      }
+
+      case 'user-questions/asked':
+      case 'question/asked':
+      case 'question/requested': {
+        const wait = isRecord(data.wait) ? data.wait : undefined
+        const requestId =
+          optStr(data.callId) ??
+          optStr(data.questionId) ??
+          optStr(wait?.callId) ??
+          optStr(data.id) ??
+          optStr(data.requestId) ??
+          `question-${ev.seq}`
+        const questions = normalizeHostQuestionItems(data.questions, requestId)
+        const firstQuestion = questions?.[0]
+        const options =
+          firstQuestion?.options ?? normalizeHostQuestionOptions(data.options ?? data.choices)
+        const prompt =
+          firstQuestion?.question ?? optStr(data.prompt) ?? optStr(data.question) ?? optStr(data.title)
+        const header = firstQuestion?.header ?? optStr(data.header)
+        const detail = firstQuestion?.detail ?? optStr(data.detail)
+        const multiSelect = Boolean(
+          firstQuestion?.multiSelect ?? data.multiSelect ?? data.multi_select,
+        )
+        out.push({
+          ...base,
+          kind: 'question_request',
+          requestId,
+          mode: 'choice',
+          ...(prompt ? { prompt } : {}),
+          ...(header ? { header } : {}),
+          ...(detail ? { detail } : {}),
+          ...(multiSelect ? { multiSelect: true } : {}),
+          ...(options ? { options } : {}),
+          ...(questions ? { questions } : {}),
+          source: 'dsh',
+        })
+        break
+      }
+
+      case 'user-questions/answered':
+      case 'user-questions/cancelled':
+      case 'question/resolved': {
+        const requestId =
+          optStr(data.callId) ??
+          optStr(data.questionId) ??
+          optStr(data.id) ??
+          optStr(data.requestId) ??
+          `question-${ev.seq}`
+        const isCancelled =
+          ev.type === 'user-questions/cancelled' ||
+          optStr(data.outcome)?.toLowerCase() === 'cancelled'
+        out.push({
+          ...base,
+          kind: 'question_resolved',
+          requestId,
+          status: isCancelled ? 'cancelled' : 'resolved',
         })
         break
       }

@@ -76,43 +76,198 @@ export function mapApprovalDecision(
   }
 }
 
+function isStructuredQuestionPayload(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false;
+  if (Array.isArray(value.answers)) {
+    return (
+      value.answers.length > 0 &&
+      value.answers.every(
+        (item) =>
+          isRecord(item) &&
+          (typeof item.id === "string" ||
+            Array.isArray(item.selected) ||
+            typeof item.custom === "string"),
+      )
+    );
+  }
+  if (Array.isArray(value.selected)) {
+    return value.selected.every((s) => typeof s === "string");
+  }
+  return false;
+}
+
+function mapSelectionsForQuestion(
+  rawSelected: readonly string[],
+  rawCustom: string | undefined,
+  optionLabels: readonly string[],
+): { readonly selected: string[]; readonly custom?: string } {
+  if (optionLabels.length === 0) {
+    const deduped: string[] = [];
+    for (const s of rawSelected) {
+      if (s.length > 0 && !deduped.includes(s)) deduped.push(s);
+    }
+    return {
+      selected: deduped,
+      ...(rawCustom !== undefined && rawCustom.length > 0 ? { custom: rawCustom } : {}),
+    };
+  }
+  const selected: string[] = [];
+  const unmatched: string[] = [];
+  for (const s of rawSelected) {
+    if (s.length === 0) continue;
+    if (optionLabels.includes(s)) {
+      if (!selected.includes(s)) selected.push(s);
+    } else if (!unmatched.includes(s)) {
+      unmatched.push(s);
+    }
+  }
+  const customParts: string[] = [];
+  if (rawCustom !== undefined && rawCustom.length > 0) customParts.push(rawCustom);
+  for (const extra of unmatched) {
+    if (!customParts.includes(extra)) customParts.push(extra);
+  }
+  const custom = customParts.length > 0 ? customParts.join("; ") : undefined;
+  return {
+    selected,
+    ...(custom !== undefined ? { custom } : {}),
+  };
+}
+
+function normalizeSingleAnswerItem(
+  r: Record<string, unknown>,
+  fallbackId: string,
+  optionLabels: readonly string[],
+  forceId?: string,
+): QuestionAnswerItem {
+  const id = forceId ?? nonEmptyStr(r.id) ?? fallbackId;
+  const rawSelected = Array.isArray(r.selected)
+    ? r.selected.filter((s): s is string => typeof s === "string")
+    : [];
+  const rawCustom =
+    typeof r.custom === "string" && r.custom.length > 0 ? r.custom : undefined;
+  if (rawSelected.length === 0 && rawCustom === undefined && typeof r.answer === "string") {
+    const answerText = r.answer;
+    if (optionLabels.includes(answerText)) {
+      return { id, selected: [answerText] };
+    }
+    return { id, selected: [], ...(answerText.length > 0 ? { custom: answerText } : {}) };
+  }
+  const mapped = mapSelectionsForQuestion(rawSelected, rawCustom, optionLabels);
+  return {
+    id,
+    selected: mapped.selected,
+    ...(mapped.custom !== undefined ? { custom: mapped.custom } : {}),
+  };
+}
+
 export function normalizeQuestionAnswer(
   questionId: string,
   rawAnswer: unknown,
   questions: readonly QuestionMeta[] = [],
 ): StructuredQuestionAnswer {
-  const defaultId = questions[0]?.id ?? questionId;
-  const optionLabels = questions[0]?.optionLabels ?? [];
-  const toItem = (r: Record<string, unknown>): QuestionAnswerItem => {
-    const id = nonEmptyStr(r.id) ?? defaultId;
-    const selected = Array.isArray(r.selected)
-      ? r.selected.filter((s): s is string => typeof s === "string")
-      : [];
-    const custom =
-      typeof r.custom === "string" && r.custom.length > 0
-        ? r.custom
-        : undefined;
-    return { id, selected, ...(custom !== undefined ? { custom } : {}) };
-  };
-  if (isRecord(rawAnswer) && Array.isArray(rawAnswer.answers)) {
-    return { answers: rawAnswer.answers.filter(isRecord).map(toItem) };
+  let input: unknown = rawAnswer;
+  if (typeof rawAnswer === "string") {
+    const trimmed = rawAnswer.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (isStructuredQuestionPayload(parsed)) {
+          input = parsed;
+        }
+      } catch {
+        // Keep raw string as plain custom answer text.
+      }
+    }
   }
-  if (isRecord(rawAnswer)) return { answers: [toItem(rawAnswer)] };
-  if (Array.isArray(rawAnswer)) {
+
+  const defaultId = questions[0]?.id ?? questionId;
+  const firstOptionLabels = questions[0]?.optionLabels ?? [];
+
+  if (isRecord(input) && Array.isArray(input.answers)) {
+    const rawItems = input.answers.filter(isRecord);
+    if (questions.length > 0) {
+      const byId = new Map<string, Record<string, unknown>>();
+      for (const item of rawItems) {
+        const itemId = nonEmptyStr(item.id);
+        if (itemId && !byId.has(itemId)) {
+          byId.set(itemId, item);
+        }
+      }
+      const answers = questions.map((meta, idx) => {
+        const matched =
+          byId.get(meta.id) ??
+          (rawItems[idx] && !nonEmptyStr(rawItems[idx]!.id) ? rawItems[idx] : undefined) ??
+          (questions.length === 1 && rawItems.length === 1 ? rawItems[0] : undefined);
+        if (!matched) {
+          return { id: meta.id, selected: [] };
+        }
+        return normalizeSingleAnswerItem(matched, meta.id, meta.optionLabels, meta.id);
+      });
+      return { answers };
+    }
+    const seenIds = new Set<string>();
+    const answers: QuestionAnswerItem[] = [];
+    for (let i = 0; i < rawItems.length; i += 1) {
+      const item = normalizeSingleAnswerItem(
+        rawItems[i]!,
+        i === 0 ? defaultId : `${defaultId}-${i + 1}`,
+        [],
+      );
+      if (seenIds.has(item.id)) continue;
+      seenIds.add(item.id);
+      answers.push(item);
+    }
+    return { answers };
+  }
+
+  if (isRecord(input)) {
+    if (questions.length > 1) {
+      const targetId = nonEmptyStr(input.id) ?? questions[0]!.id;
+      return {
+        answers: questions.map((meta) =>
+          meta.id === targetId
+            ? normalizeSingleAnswerItem(input, meta.id, meta.optionLabels, meta.id)
+            : { id: meta.id, selected: [] },
+        ),
+      };
+    }
+    return {
+      answers: [normalizeSingleAnswerItem(input, defaultId, firstOptionLabels, questions[0]?.id)],
+    };
+  }
+
+  if (Array.isArray(input)) {
+    const strs = input.filter((s): s is string => typeof s === "string");
+    const mapped = mapSelectionsForQuestion(strs, undefined, firstOptionLabels);
+    const firstItem: QuestionAnswerItem = {
+      id: defaultId,
+      selected: mapped.selected,
+      ...(mapped.custom !== undefined ? { custom: mapped.custom } : {}),
+    };
+    if (questions.length > 1) {
+      return {
+        answers: [
+          firstItem,
+          ...questions.slice(1).map((meta) => ({ id: meta.id, selected: [] })),
+        ],
+      };
+    }
+    return { answers: [firstItem] };
+  }
+
+  const text = typeof input === "string" ? input : String(input ?? "");
+  const firstItem: QuestionAnswerItem = firstOptionLabels.includes(text)
+    ? { id: defaultId, selected: [text] }
+    : { id: defaultId, selected: [], ...(text.length > 0 ? { custom: text } : {}) };
+  if (questions.length > 1) {
     return {
       answers: [
-        {
-          id: defaultId,
-          selected: rawAnswer.filter((s): s is string => typeof s === "string"),
-        },
+        firstItem,
+        ...questions.slice(1).map((meta) => ({ id: meta.id, selected: [] })),
       ],
     };
   }
-  const text =
-    typeof rawAnswer === "string" ? rawAnswer : String(rawAnswer ?? "");
-  return optionLabels.includes(text)
-    ? { answers: [{ id: defaultId, selected: [text] }] }
-    : { answers: [{ id: defaultId, selected: [], custom: text }] };
+  return { answers: [firstItem] };
 }
 
 function extractQuestionMeta(rawQuestions: unknown): {
@@ -130,8 +285,13 @@ function extractQuestionMeta(rawQuestions: unknown): {
     if (!id) continue;
     const optionLabels = Array.isArray(item.options)
       ? item.options
-          .filter(isRecord)
-          .map((opt) => nonEmptyStr(opt.label))
+          .map((opt) =>
+            typeof opt === "string"
+              ? nonEmptyStr(opt)
+              : isRecord(opt)
+                ? nonEmptyStr(opt.label) ?? nonEmptyStr(opt.title)
+                : undefined,
+          )
           .filter((l): l is string => l !== undefined)
       : [];
     meta.push({ id, optionLabels });

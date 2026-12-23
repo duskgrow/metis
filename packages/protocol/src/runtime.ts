@@ -1253,13 +1253,35 @@ export interface HostElicitationFormSchema {
   readonly required?: readonly string[]
 }
 
+export interface HostQuestionOption {
+  readonly key?: string
+  readonly label: string
+  readonly detail?: string
+  readonly description?: string
+}
+
+export interface HostQuestionItem {
+  readonly id: string
+  readonly question: string
+  readonly header?: string
+  readonly detail?: string
+  readonly options?: readonly HostQuestionOption[]
+  readonly multiSelect?: boolean
+  readonly intent?: string
+}
+
 export interface HostPendingQuestion {
   readonly requestId: string
   readonly sessionId: string
   readonly mode: MetisQuestionMode
   readonly title?: string
+  readonly header?: string
+  readonly detail?: string
   readonly message?: string
   readonly prompt?: string
+  readonly multiSelect?: boolean
+  readonly options?: readonly HostQuestionOption[]
+  readonly questions?: readonly HostQuestionItem[]
   readonly url?: string
   readonly schema?: HostElicitationFormSchema
   readonly awaitingExternal?: boolean
@@ -1735,6 +1757,7 @@ export type MetisToolViewPayload =
       readonly questions: readonly {
         readonly question: string
         readonly options?: readonly string[]
+        readonly optionDescriptions?: Readonly<Record<string, string>>
         readonly answer?: string
       }[]
     }
@@ -2191,6 +2214,7 @@ export function parseMetisToolViewPayload(value: unknown): MetisToolViewPayload 
       const questions: Array<{
         readonly question: string
         readonly options?: readonly string[]
+        readonly optionDescriptions?: Readonly<Record<string, string>>
         readonly answer?: string
       }> = []
       for (const rawQ of value.questions) {
@@ -2208,10 +2232,27 @@ export function parseMetisToolViewPayload(value: unknown): MetisToolViewPayload 
           }
           if (collected.length > 0) options = collected
         }
+        let optionDescriptions: Record<string, string> | undefined
+        if (isPlainObject(rawQ.optionDescriptions)) {
+          const collectedDesc: Record<string, string> = {}
+          let descCount = 0
+          for (const [optKey, optDesc] of Object.entries(rawQ.optionDescriptions)) {
+            if (descCount >= MAX_TOOL_VIEW_ASK_USER_OPTIONS) break
+            if (!optKey || FORBIDDEN_RECORD_KEYS.has(optKey)) continue
+            const cleanKey = parseViewTrimmedString(optKey, 512)
+            const cleanDesc = parseViewTrimmedString(optDesc, 1_024)
+            if (cleanKey && cleanDesc) {
+              collectedDesc[cleanKey] = cleanDesc
+              descCount += 1
+            }
+          }
+          if (descCount > 0) optionDescriptions = collectedDesc
+        }
         const answer = parseViewTrimmedString(rawQ.answer)
         questions.push({
           question,
           ...(options !== undefined ? { options } : {}),
+          ...(optionDescriptions !== undefined ? { optionDescriptions } : {}),
           ...(answer !== undefined ? { answer } : {}),
         })
       }
@@ -2548,8 +2589,13 @@ export interface MetisQuestionRequestEvent extends MetisSessionEventBase {
   readonly requestId: string
   readonly mode: MetisQuestionMode
   readonly title?: string
+  readonly header?: string
+  readonly detail?: string
   readonly message?: string
   readonly prompt?: string
+  readonly multiSelect?: boolean
+  readonly options?: readonly HostQuestionOption[]
+  readonly questions?: readonly HostQuestionItem[]
   readonly url?: string
   readonly schema?: HostElicitationFormSchema
   readonly awaitingExternal?: boolean

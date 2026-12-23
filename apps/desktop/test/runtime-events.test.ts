@@ -2816,3 +2816,111 @@ test("Issue 5: cursor_update resolves mergedIds across rotating messageIds and p
   assert.equal(msgs[1]?.cursorId, "cur-step-3");
   assert.equal(state.sessions[0]?.latestCursorId, "cur-step-3");
 });
+
+test("applyMetisSessionEventsToDesktopState preserves choice options, questions, header, detail, and multiSelect on question_request and pendingQuestions", () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts = [makeHost()] as never;
+  state.sessions = [makeSession("s-choice-1", { status: "running" })];
+
+  // 1. question_request event with mode: 'choice' preserves options & questions
+  applyMetisSessionEventsToDesktopState(state, "s-choice-1", {
+    sessionId: "s-choice-1",
+    protocol: "dsh",
+    lastSeq: 1,
+    hasMore: false,
+    events: [
+      {
+        seq: 1,
+        sessionId: "s-choice-1",
+        protocol: "dsh",
+        timestampMs: 1_700_000_000_000,
+        kind: "question_request",
+        requestId: "call-ev-1",
+        mode: "choice",
+        prompt: "Select framework",
+        header: "Stack",
+        detail: "Choose web runtime",
+        multiSelect: true,
+        options: [
+          { key: "1", label: "Vite", description: "Fast ESM bundler" },
+          { key: "2", label: "Next.js", description: "Fullstack React" },
+        ],
+        questions: [
+          {
+            id: "q-fw",
+            question: "Select framework",
+            header: "Stack",
+            detail: "Choose web runtime",
+            multiSelect: true,
+            options: [
+              { label: "Vite", description: "Fast ESM bundler" },
+              { label: "Next.js", description: "Fullstack React" },
+            ],
+          },
+        ],
+        source: "dsh",
+      },
+    ],
+  });
+
+  const q1 = state.pendingQuestionsBySession["s-choice-1"];
+  assert.ok(q1);
+  assert.equal(q1.id, "call-ev-1");
+  assert.equal(q1.mode, "choice");
+  assert.equal(q1.header, "Stack");
+  assert.equal(q1.detail, "Choose web runtime");
+  assert.equal(q1.multiSelect, true);
+  assert.deepEqual(q1.options, [
+    { key: "1", label: "Vite", detail: "Fast ESM bundler" },
+    { key: "2", label: "Next.js", detail: "Fullstack React" },
+  ]);
+  assert.equal(q1.questions?.length, 1);
+  assert.equal(q1.questions?.[0]?.id, "q-fw");
+  assert.equal(state.sessions[0]?.status, "question");
+
+  // 2. pendingQuestions snapshot array preserves multi-question batch with options
+  applyMetisSessionEventsToDesktopState(state, "s-choice-1", {
+    sessionId: "s-choice-1",
+    protocol: "dsh",
+    lastSeq: 2,
+    hasMore: false,
+    events: [],
+    pendingQuestions: [
+      {
+        requestId: "call-snap-2",
+        sessionId: "s-choice-1",
+        mode: "choice",
+        prompt: "Step 1 prompt",
+        questions: [
+          {
+            id: "s1",
+            header: "Env",
+            question: "Step 1 prompt",
+            options: [{ label: "Dev", description: "Local dev" }],
+          },
+          {
+            id: "s2",
+            header: "Flags",
+            question: "Step 2 prompt",
+            multiSelect: true,
+            options: [{ label: "Debug" }, { label: "Trace" }],
+          },
+        ],
+        source: "dsh",
+      },
+    ],
+  });
+
+  const q2 = state.pendingQuestionsBySession["s-choice-1"];
+  assert.ok(q2);
+  assert.equal(q2.id, "call-snap-2");
+  assert.deepEqual(q2.options, [
+    { key: "1", label: "Dev", detail: "Local dev" },
+  ]);
+  assert.equal(q2.questions?.length, 2);
+  assert.equal(q2.questions?.[1]?.multiSelect, true);
+  assert.deepEqual(q2.questions?.[1]?.options, [
+    { key: "1", label: "Debug", detail: "" },
+    { key: "2", label: "Trace", detail: "" },
+  ]);
+});

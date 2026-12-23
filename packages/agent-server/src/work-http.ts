@@ -34,8 +34,10 @@ import {
   parseWorkWorkspaceDriverKind,
   type BridgePendingActionDto,
   type BridgePendingInteractionDto,
+  type BridgePendingPayloadDto,
   type HostEnginesListResponse,
   type HostPendingPermissionSummary,
+  type HostQuestionItem,
   type HostSessionSummary,
   type HostSessionsListResponse,
   type WorkActionRequest,
@@ -3176,6 +3178,49 @@ export class MetisWorkService {
           })
         } else {
           const isUrl = question.mode === 'url'
+          const rawOpts = question.options ?? question.questions?.[0]?.options
+          const normalizedOptions =
+            Array.isArray(rawOpts) && rawOpts.length > 0
+              ? rawOpts.map((opt, idx) => {
+                  const detail = optStr(opt.detail) ?? optStr(opt.description)
+                  return {
+                    key: optStr(opt.key) ?? String(idx + 1),
+                    label: opt.label,
+                    ...(detail ? { detail } : {}),
+                  }
+                })
+              : undefined
+          const choicePrompt =
+            optStr(question.prompt) ??
+            optStr(question.questions?.[0]?.question) ??
+            optStr(question.message) ??
+            optStr(question.title) ??
+            '请确认下一步选择'
+          type ChoiceEnvelopePayload = Extract<
+            BridgePendingPayloadDto,
+            { readonly kind: 'choice' }
+          > & {
+            readonly header?: string
+            readonly detail?: string
+            readonly multiSelect?: boolean
+            readonly questions?: readonly HostQuestionItem[]
+          }
+          const choicePayload: ChoiceEnvelopePayload = {
+            kind: 'choice',
+            requestId: question.requestId,
+            prompt: choicePrompt,
+            ...(normalizedOptions ? { options: normalizedOptions } : {}),
+            ...(question.questions && question.questions.length > 0
+              ? { questions: question.questions }
+              : {}),
+            ...(question.header ? { header: question.header } : {}),
+            ...(question.detail ? { detail: question.detail } : {}),
+            ...(question.multiSelect ? { multiSelect: true } : {}),
+            ...(question.url ? { url: question.url } : {}),
+            ...(question.awaitingExternal !== undefined
+              ? { awaitingExternal: question.awaitingExternal }
+              : {}),
+          }
           pendingInteractions.push({
             id: `session:question:${session.sessionId}:${question.requestId}`,
             kind: isUrl ? 'session_elicitation' : 'session_question',
@@ -3183,25 +3228,14 @@ export class MetisWorkService {
             blocking: true,
             prompt:
               optStr(question.prompt) ??
+              optStr(question.questions?.[0]?.question) ??
               optStr(question.message) ??
               optStr(question.title) ??
               (isUrl ? '助手需要你在外部页面完成确认' : '助手提出问题，等待你的回复'),
             impact: boundWork
               ? `对话已暂停，回复后继续推进「${boundWork.title}」`
               : '当前对话已暂停，等待你的回复',
-            payload: {
-              kind: 'choice',
-              requestId: question.requestId,
-              prompt:
-                optStr(question.prompt) ??
-                optStr(question.message) ??
-                optStr(question.title) ??
-                '请确认下一步选择',
-              ...(question.url ? { url: question.url } : {}),
-              ...(question.awaitingExternal !== undefined
-                ? { awaitingExternal: question.awaitingExternal }
-                : {}),
-            },
+            payload: choicePayload,
             actions: isUrl
               ? [
                   { id: 'open_url', label: '打开确认链接', style: 'primary' },

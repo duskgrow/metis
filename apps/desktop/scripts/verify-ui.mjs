@@ -225,6 +225,50 @@ async function verifyInteractiveSmoke(page, baseUrl) {
   return { pageErrors, consoleErrors, assertions }
 }
 
+async function verifyQuestionDockSmoke(page, baseUrl) {
+  const pageErrors = [], consoleErrors = [], assertions = []
+  const onErr = (err) => pageErrors.push(err.message), onCon = (msg) => { if (msg.type() === 'error') consoleErrors.push(msg.text()) }
+  page.on('pageerror', onErr); page.on('console', onCon)
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(`${baseUrl}/?fixture=question&theme=dark`, { waitUntil: 'networkidle' })
+    await page.waitForSelector('[data-testid="sidebar"]', { timeout: 10000 })
+
+    // Open session s-1 which carries the pending choice question in ?fixture=question
+    await page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first().click()
+    const questionDock = page.locator('[data-testid="question-dock"]')
+    await questionDock.waitFor({ state: 'visible', timeout: 5000 })
+
+    const optionButtons = questionDock.locator('button.dock-option')
+    const optionCount = await optionButtons.count()
+    if (optionCount < 2) assertions.push(`question dock expected clickable option buttons, got ${optionCount}`)
+
+    const submitBtn = questionDock.locator('[data-testid="question-submit-btn"]')
+    await submitBtn.waitFor({ state: 'visible', timeout: 5000 })
+    if (!(await submitBtn.isDisabled())) assertions.push('question dock submit button should start disabled before selecting an option')
+
+    // Click an option button and verify selection enables submission
+    const targetOption = optionButtons.nth(1)
+    const expectedLabel = (await targetOption.locator('.dock-opt-label').textContent())?.trim() ?? ''
+    await targetOption.click()
+    const checkedAttr = await targetOption.getAttribute('aria-checked')
+    if (checkedAttr !== 'true') assertions.push(`clicked question option was not marked aria-checked="true" (got ${checkedAttr})`)
+    if (await submitBtn.isDisabled()) assertions.push('question dock submit button remained disabled after clicking an option')
+
+    // Submit the selected option and verify dock resolves into receipt + composer
+    await submitBtn.click()
+    await questionDock.waitFor({ state: 'hidden', timeout: 5000 })
+    await page.locator('.composer-textarea').waitFor({ state: 'visible', timeout: 5000 })
+    const mainText = (await page.locator('[data-testid="main-pane"]').textContent()) ?? ''
+    if (!expectedLabel || !mainText.includes(expectedLabel)) {
+      assertions.push(`question submission receipt missing selected label "${expectedLabel}"`)
+    }
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
+    if (overflow) assertions.push('horizontal overflow detected during question dock smoke')
+  } finally { page.off('pageerror', onErr); page.off('console', onCon) }
+  return { pageErrors, consoleErrors, assertions }
+}
+
 async function verifyWorkViewSmoke(page, baseUrl) {
   const pageErrors = [], consoleErrors = [], assertions = [], captured = []
   const onErr = (err) => pageErrors.push(err.message), onCon = (msg) => { if (msg.type() === 'error') consoleErrors.push(msg.text()) }
@@ -486,6 +530,8 @@ async function main() {
     const { captured, failures } = await verifyMatrix(page, baseUrl)
     const smoke = await verifyInteractiveSmoke(page, baseUrl)
     if (smoke.pageErrors.length || smoke.consoleErrors.length || smoke.assertions.length) failures.push({ case: 'interactive-smoke/normal/dark/1440x900', ...smoke })
+    const questionSmoke = await verifyQuestionDockSmoke(page, baseUrl)
+    if (questionSmoke.pageErrors.length || questionSmoke.consoleErrors.length || questionSmoke.assertions.length) failures.push({ case: 'question-dock-smoke/question/dark/1440x900', ...questionSmoke })
     const workSmoke = await verifyWorkViewSmoke(page, baseUrl)
     captured.push(...workSmoke.captured)
     if (workSmoke.pageErrors.length || workSmoke.consoleErrors.length || workSmoke.assertions.length) failures.push({ case: 'work-view-smoke', pageErrors: workSmoke.pageErrors, consoleErrors: workSmoke.consoleErrors, assertions: workSmoke.assertions })

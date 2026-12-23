@@ -1,5 +1,6 @@
 import { formatUserError } from './error-messages'
 import type { PendingApproval, PendingQuestion, SessionTelemetry } from './types'
+import type { PendingQuestionItem, PendingQuestionOption } from './types-session'
 
 type Rec = Record<string, unknown>
 const isRec = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -454,13 +455,208 @@ export function normalizeApprovalPayload(hostName: string, sessionId: string, pa
   return { id, sessionId: str(p.sessionId) ?? sessionId, hostName, cwd: str(p.cwd) ?? '', toolName, command, riskLevel: riskRaw === 'destructive' || riskRaw === 'high' ? 'destructive' : 'write', reason: displayReason ?? str(p.reason) ?? str(p.description) ?? '需要人工确认后继续执行。' }
 }
 
+const SETTLED_USER_QUESTION_STATES = new Set([
+  'answered',
+  'cancelled',
+  'canceled',
+  'closed',
+  'resolved',
+  'expired',
+  'done',
+  'completed',
+])
+
+export function normalizeQuestionOptions(rawOptions: unknown): PendingQuestionOption[] {
+  if (!Array.isArray(rawOptions)) return []
+  const out: PendingQuestionOption[] = []
+  for (let idx = 0; idx < rawOptions.length; idx += 1) {
+    const opt = rawOptions[idx]
+    if (typeof opt === 'string') {
+      const label = opt.trim()
+      if (!label) continue
+      out.push({ key: String(out.length + 1), label, detail: '' })
+    } else if (isRec(opt)) {
+      const label =
+        str(opt.label) ??
+        str(opt.title) ??
+        str(opt.name) ??
+        str(opt.value) ??
+        `选项 ${out.length + 1}`
+      const key = str(opt.key) ?? String(out.length + 1)
+      const detail = str(opt.detail) ?? str(opt.description) ?? ''
+      out.push({ key, label, detail })
+    } else if (opt !== null && opt !== undefined) {
+      const label = String(opt).trim()
+      if (!label) continue
+      out.push({ key: String(out.length + 1), label, detail: '' })
+    }
+  }
+  return out
+}
+
+export function normalizeQuestionItems(
+  rawQuestions: unknown,
+  fallbackId = 'q',
+): PendingQuestionItem[] {
+  if (!Array.isArray(rawQuestions)) return []
+  const out: PendingQuestionItem[] = []
+  for (let idx = 0; idx < rawQuestions.length; idx += 1) {
+    const rawQ = rawQuestions[idx]
+    if (typeof rawQ === 'string') {
+      const qText = rawQ.trim()
+      if (!qText) continue
+      out.push({
+        id: `${fallbackId}-${out.length + 1}`,
+        question: qText,
+        options: [],
+      })
+      continue
+    }
+    if (!isRec(rawQ)) continue
+    const question =
+      str(rawQ.question) ??
+      str(rawQ.prompt) ??
+      str(rawQ.title) ??
+      str(rawQ.message) ??
+      str(rawQ.header)
+    if (!question) continue
+    const qId = str(rawQ.id) ?? str(rawQ.questionId) ?? `${fallbackId}-${out.length + 1}`
+    const header = str(rawQ.header)
+    const detail = str(rawQ.detail) ?? str(rawQ.description)
+    const multiSelect = Boolean(rawQ.multiSelect ?? rawQ.multi_select)
+    const intent = str(rawQ.intent)
+    const options = normalizeQuestionOptions(rawQ.options ?? rawQ.choices)
+    out.push({
+      id: qId,
+      question,
+      ...(header ? { header } : {}),
+      ...(detail ? { detail } : {}),
+      options,
+      ...(multiSelect ? { multiSelect: true } : {}),
+      ...(intent ? { intent } : {}),
+    })
+  }
+  return out
+}
+
 export function normalizeQuestionPayload(sessionId: string, payload: unknown): PendingQuestion | null {
-  const p = isRec(payload) ? payload : {}, id = str(p.questionId) ?? str(p.id) ?? str(p.requestId), prompt = str(p.prompt) ?? str(p.question) ?? str(p.title)
-  if (!id || !prompt) return null
-  const options = (Array.isArray(p.options) ? p.options : []).map((opt, idx) =>
-    typeof opt === 'string' ? { key: String(idx + 1), label: opt, detail: '' }
-      : isRec(opt) ? { key: str(opt.key) ?? str(opt.value) ?? String(idx + 1), label: str(opt.label) ?? str(opt.title) ?? `选项 ${idx + 1}`, detail: str(opt.detail) ?? str(opt.description) ?? '' }
-        : { key: String(idx + 1), label: String(opt), detail: '' },
-  )
-  return { id, sessionId: str(p.sessionId) ?? sessionId, prompt, options }
+  const p = isRec(payload) ? payload : {}
+  const wait = isRec(p.wait) ? p.wait : undefined
+  const id =
+    str(p.questionId) ??
+    str(p.callId) ??
+    str(wait?.callId) ??
+    str(p.id) ??
+    str(p.requestId)
+  if (!id) return null
+  const resolvedSessionId = str(p.sessionId) ?? sessionId
+  const source: 'dsh' | 'acp' | undefined =
+    p.source === 'acp' ? 'acp' : p.source === 'dsh' ? 'dsh' : undefined
+
+  if (Array.isArray(p.questions) && p.questions.length > 0) {
+    const questions = normalizeQuestionItems(p.questions, id)
+    if (questions.length > 0) {
+      const first = questions[0]!
+      const topOptions = normalizeQuestionOptions(p.options ?? p.choices)
+      const options = first.options.length > 0 ? first.options : topOptions
+      const header = first.header ?? str(p.header)
+      const detail = first.detail ?? str(p.detail) ?? str(p.description)
+      const multiSelect = Boolean(first.multiSelect ?? p.multiSelect ?? p.multi_select)
+      return {
+        id,
+        sessionId: resolvedSessionId,
+        prompt: first.question,
+        options,
+        questions,
+        ...(header ? { header } : {}),
+        ...(detail ? { detail } : {}),
+        ...(multiSelect ? { multiSelect: true } : {}),
+        mode: 'choice',
+        source: source ?? 'dsh',
+      }
+    }
+  }
+
+  const prompt = str(p.prompt) ?? str(p.question) ?? str(p.title) ?? str(p.message)
+  if (!prompt) return null
+  const options = normalizeQuestionOptions(p.options ?? p.choices)
+  const header = str(p.header)
+  const detail = str(p.detail) ?? str(p.description)
+  const multiSelect = Boolean(p.multiSelect ?? p.multi_select)
+  return {
+    id,
+    sessionId: resolvedSessionId,
+    prompt,
+    options,
+    ...(header ? { header } : {}),
+    ...(detail ? { detail } : {}),
+    ...(multiSelect ? { multiSelect: true } : {}),
+    ...(source ? { source } : {}),
+  }
+}
+
+export function extractActiveQuestionFromProjections(
+  sessionId: string,
+  projections: unknown,
+): { readonly present: boolean; readonly question: PendingQuestion | null } {
+  if (!isRec(projections)) return { present: false, question: null }
+  let present = false
+  let rawUserQuestions: unknown
+
+  if (Array.isArray(projections.changes)) {
+    for (const item of projections.changes) {
+      if (!isRec(item)) continue
+      const key = str(item.key) ?? str(item.name)
+      if (key === 'userQuestions') {
+        present = true
+        rawUserQuestions = item.val !== undefined ? item.val : item.value
+      }
+    }
+  }
+  if (!present && isRec(projections.values) && 'userQuestions' in projections.values) {
+    present = true
+    rawUserQuestions = projections.values.userQuestions
+  }
+  if (
+    !present &&
+    isRec(projections.projections) &&
+    isRec(projections.projections.values) &&
+    'userQuestions' in projections.projections.values
+  ) {
+    present = true
+    rawUserQuestions = projections.projections.values.userQuestions
+  }
+  if (!present && 'userQuestions' in projections) {
+    present = true
+    rawUserQuestions = projections.userQuestions
+  }
+  if (!present) return { present: false, question: null }
+  if (!isRec(rawUserQuestions)) return { present: true, question: null }
+
+  const activeList = Array.isArray(rawUserQuestions.active)
+    ? rawUserQuestions.active
+    : Array.isArray(rawUserQuestions.pending)
+      ? rawUserQuestions.pending
+      : Array.isArray(rawUserQuestions.items)
+        ? rawUserQuestions.items
+        : null
+
+  if (activeList) {
+    for (const entry of activeList) {
+      if (!isRec(entry)) continue
+      const entryState = str(entry.state)?.toLowerCase() ?? str(entry.status)?.toLowerCase()
+      if (entryState && SETTLED_USER_QUESTION_STATES.has(entryState)) continue
+      const normalized = normalizeQuestionPayload(sessionId, { ...entry, source: 'dsh' })
+      if (normalized) return { present: true, question: normalized }
+    }
+    return { present: true, question: null }
+  }
+
+  const topState =
+    str(rawUserQuestions.state)?.toLowerCase() ?? str(rawUserQuestions.status)?.toLowerCase()
+  if (topState && SETTLED_USER_QUESTION_STATES.has(topState)) {
+    return { present: true, question: null }
+  }
+  const direct = normalizeQuestionPayload(sessionId, { ...rawUserQuestions, source: 'dsh' })
+  return { present: true, question: direct }
 }

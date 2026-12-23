@@ -277,11 +277,31 @@ export interface PendingApproval {
   receivedAtMs?: number;
 }
 
+export interface PendingQuestionOption {
+  key: string;
+  label: string;
+  detail: string;
+}
+
+export interface PendingQuestionItem {
+  id: string;
+  question: string;
+  header?: string;
+  detail?: string;
+  options: PendingQuestionOption[];
+  multiSelect?: boolean;
+  intent?: string;
+}
+
 export interface PendingQuestion {
   id: string;
   sessionId: string;
   prompt: string;
-  options: Array<{ key: string; label: string; detail: string }>;
+  options: PendingQuestionOption[];
+  questions?: PendingQuestionItem[];
+  header?: string;
+  detail?: string;
+  multiSelect?: boolean;
   mode?: MetisQuestionMode;
   title?: string;
   message?: string;

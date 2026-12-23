@@ -35,8 +35,12 @@ const {
   normalizeWorkspaceDiff,
   normalizeWorkspaces,
 } = await import("../renderer/bridge/dsh-normalizers.ts");
-const { applyProjectionsToTelemetry, formatTokenCount } =
-  await import("../renderer/bridge/dsh-telemetry.ts");
+const {
+  applyProjectionsToTelemetry,
+  extractActiveQuestionFromProjections,
+  formatTokenCount,
+  normalizeQuestionPayload,
+} = await import("../renderer/bridge/dsh-telemetry.ts");
 const { applyElectronStreamBatch } =
   await import("../renderer/bridge/electron-stream.ts");
 const { buildInitialLiveSnapshot } =
@@ -1581,4 +1585,227 @@ test("electron-stream marks non-active sessions unread on live completion and bu
     noopHooks,
   );
   assert.equal(state.sessions[2]?.unread, false);
+});
+
+test("normalizeQuestionPayload & applyElectronStreamBatch handle DSH nested questions[], multiSelect, string options, and userQuestions projection recovery", () => {
+  // 1. Nested DSH question.requested (multi-question + multiSelect + description -> detail)
+  const realDshPayload = {
+    id: "call-dsh-1",
+    questionId: "call-dsh-1",
+    callId: "call-dsh-1",
+    sessionId: "s-dsh",
+    questions: [
+      {
+        id: "db",
+        header: "Database",
+        question: "Which primary database?",
+        detail: "Choose your storage engine",
+        options: [
+          { label: "PostgreSQL", description: "ACID relational DB" },
+          { label: "SQLite", description: "Embedded local file" },
+        ],
+        multiSelect: false,
+      },
+      {
+        id: "addons",
+        header: "Addons",
+        question: "Which optional modules?",
+        options: ["Auth", "Metrics"],
+        multiSelect: true,
+      },
+    ],
+    wait: { callId: "call-dsh-1" },
+  };
+  const normalized = normalizeQuestionPayload("s-dsh", realDshPayload);
+  assert.ok(normalized);
+  assert.equal(normalized.id, "call-dsh-1");
+  assert.equal(normalized.prompt, "Which primary database?");
+  assert.equal(normalized.header, "Database");
+  assert.equal(normalized.detail, "Choose your storage engine");
+  assert.equal(normalized.multiSelect, undefined);
+  assert.deepEqual(normalized.options, [
+    { key: "1", label: "PostgreSQL", detail: "ACID relational DB" },
+    { key: "2", label: "SQLite", detail: "Embedded local file" },
+  ]);
+  assert.equal(normalized.questions?.length, 2);
+  assert.equal(normalized.questions?.[1]?.id, "addons");
+  assert.equal(normalized.questions?.[1]?.multiSelect, true);
+  assert.deepEqual(normalized.questions?.[1]?.options, [
+    { key: "1", label: "Auth", detail: "" },
+    { key: "2", label: "Metrics", detail: "" },
+  ]);
+
+  // 2. Live waterfall question.requested -> applyElectronStreamBatch populates pendingQuestionsBySession
+  const state = buildInitialLiveSnapshot();
+  state.sessions = [
+    {
+      id: "s-dsh",
+      title: "DSH Task",
+      hostId: "local",
+      hostName: "local",
+      isRemote: false,
+      project: "metis",
+      cwd: "/repo/metis",
+      branch: "main",
+      status: "running",
+      unread: false,
+      pinned: false,
+      archived: false,
+      updatedLabel: "刚刚",
+      telemetry: {
+        hostName: "local",
+        branch: "main",
+        mcpConnected: 0,
+        backgroundJobs: 1,
+        tokPerSec: 0,
+        cacheHitPct: 0,
+        contextPct: 0,
+        contextTokens: "",
+      },
+    },
+  ];
+  applyElectronStreamBatch(
+    {
+      seq: 1,
+      flushedAt: 1000,
+      events: [
+        {
+          type: "question.requested",
+          nodeId: "local",
+          sessionId: "s-dsh",
+          timestamp: 1000,
+          payload: realDshPayload,
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.pendingQuestionsBySession["s-dsh"]?.id, "call-dsh-1");
+  assert.equal(state.pendingQuestionsBySession["s-dsh"]?.options.length, 2);
+  assert.equal(state.pendingQuestionsBySession["s-dsh"]?.questions?.length, 2);
+  assert.equal(state.sessions[0]?.status, "question");
+
+  // 3. Reconnect recovery via session.snapshot projections.values.userQuestions.active
+  delete state.pendingQuestionsBySession["s-dsh"];
+  state.sessions[0]!.status = "running";
+  applyElectronStreamBatch(
+    {
+      seq: 2,
+      flushedAt: 2000,
+      events: [
+        {
+          type: "session.snapshot",
+          nodeId: "local",
+          sessionId: "s-dsh",
+          timestamp: 2000,
+          payload: {
+            running: true,
+            records: [],
+            projections: {
+              values: {
+                userQuestions: {
+                  active: [
+                    {
+                      callId: "call-rec-7",
+                      state: "open",
+                      questions: [
+                        {
+                          id: "q-rec",
+                          question: "Proceed with migration?",
+                          options: [
+                            { label: "Apply now", description: "Run DB migration" },
+                            { label: "Skip", description: "Keep schema" },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.pendingQuestionsBySession["s-dsh"]?.id, "call-rec-7");
+  assert.deepEqual(state.pendingQuestionsBySession["s-dsh"]?.options, [
+    { key: "1", label: "Apply now", detail: "Run DB migration" },
+    { key: "2", label: "Skip", detail: "Keep schema" },
+  ]);
+  assert.equal(state.sessions[0]?.status, "question");
+
+  // 4. Settling via session.projections (active: []) clears pendingQuestionsBySession
+  const extractedEmpty = extractActiveQuestionFromProjections("s-dsh", {
+    changes: [{ key: "userQuestions", val: { active: [] } }],
+  });
+  assert.equal(extractedEmpty.present, true);
+  assert.equal(extractedEmpty.question, null);
+
+  applyElectronStreamBatch(
+    {
+      seq: 3,
+      flushedAt: 3000,
+      events: [
+        {
+          type: "session.projections",
+          nodeId: "local",
+          sessionId: "s-dsh",
+          timestamp: 3000,
+          payload: {
+            changes: [{ key: "userQuestions", val: { active: [] } }],
+          },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.pendingQuestionsBySession["s-dsh"], undefined);
+  assert.equal(state.sessions[0]?.status, "running");
+
+  // 5. normalizeSessions detects active userQuestions projection and marks session status as question
+  const sessions = normalizeSessions(
+    {
+      sessions: [
+        {
+          sessionId: "s-proj-q",
+          cwd: "/repo/metis",
+          running: true,
+          projections: {
+            values: {
+              userQuestions: {
+                active: [
+                  {
+                    callId: "call-list-1",
+                    state: "open",
+                    questions: [
+                      { id: "q1", question: "Pick target?", options: ["A", "B"] },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        },
+      ],
+    },
+    {
+      id: "local",
+      name: "local",
+      isLocal: true,
+      status: "online",
+      lifecycle: "active",
+      endpoint: "local",
+      projects: ["metis"],
+      pendingCount: 0,
+      runningCount: 0,
+    },
+    normalizeWorkspaces([]),
+  );
+  assert.equal(sessions[0]?.status, "question");
+  assert.equal(sessions[0]?.hostState, "question");
 });
