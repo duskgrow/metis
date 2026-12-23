@@ -221,8 +221,41 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     await customBtn.click(); await customForm.waitFor({ state: 'visible', timeout: 5000 }); await customBtn.click(); await customForm.waitFor({ state: 'hidden', timeout: 5000 })
     await settings.locator('.settings-nav-item', { hasText: '角色与权限' }).click()
     await settings.locator('[data-testid="settings-roles-tab"]').waitFor({ state: 'visible', timeout: 5000 })
-    const rolesOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
+    const roleCardCount = await settings.locator('[data-testid^="settings-role-card-"]').count()
+    if (roleCardCount !== 6) assertions.push(`expected 6 built-in roles on 角色与权限 tab, got ${roleCardCount}`)
+    for (const rid of ['default', 'router', 'planner', 'worker', 'explorer', 'reviewer']) {
+      await settings.locator(`[data-testid="settings-role-card-${rid}"]`).waitFor({ state: 'visible', timeout: 5000 })
+    }
+    const rolesOverflow = await page.evaluate(() => {
+      const body = document.querySelector('.settings-body')
+      return document.documentElement.scrollWidth > document.documentElement.clientWidth || Boolean(body && body.scrollWidth > body.clientWidth + 1)
+    })
     if (rolesOverflow) assertions.push('horizontal overflow detected on Settings 角色与权限 tab')
+
+    // Expand built-in planner role -> Inspect view -> click 自定义覆盖 -> Inline edit view
+    await settings.locator('[data-testid="settings-role-row-planner"]').click()
+    const plannerInspect = settings.locator('[data-testid="role-inspect-planner"]')
+    await plannerInspect.waitFor({ state: 'visible', timeout: 5000 })
+    const overrideBtn = plannerInspect.locator('[data-testid="role-edit-btn"]')
+    await overrideBtn.waitFor({ state: 'visible', timeout: 5000 })
+    const overrideLabel = (await overrideBtn.textContent())?.trim() ?? ''
+    if (!overrideLabel.includes('自定义覆盖')) {
+      assertions.push(`expected 自定义覆盖 on built-in planner inspect view, got: ${overrideLabel}`)
+    }
+    const rolesInspectOverflow = await page.evaluate(() => {
+      const body = document.querySelector('.settings-body')
+      return document.documentElement.scrollWidth > document.documentElement.clientWidth || Boolean(body && body.scrollWidth > body.clientWidth + 1)
+    })
+    if (rolesInspectOverflow) assertions.push('horizontal overflow detected on Settings 角色与权限 inspect view')
+
+    await overrideBtn.click()
+    await settings.locator('[data-testid="role-editor-form"]').waitFor({ state: 'visible', timeout: 5000 })
+    await settings.locator('[data-testid="role-builtin-override-hint"]').waitFor({ state: 'visible', timeout: 5000 })
+    const rolesEditOverflow = await page.evaluate(() => {
+      const body = document.querySelector('.settings-body')
+      return document.documentElement.scrollWidth > document.documentElement.clientWidth || Boolean(body && body.scrollWidth > body.clientWidth + 1)
+    })
+    if (rolesEditOverflow) assertions.push('horizontal overflow detected on Settings 角色与权限 inline edit view')
     await settings.locator('.settings-nav-item', { hasText: /^环境$/ }).click()
     await settings.locator('[data-testid="settings-environment-tab"]').waitFor({ state: 'visible', timeout: 5000 })
     const envOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)

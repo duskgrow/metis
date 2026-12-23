@@ -20,6 +20,23 @@ import {
 } from '../src/permission-policy.ts'
 import { BUILTIN_METIS_ROLES } from '../src/roles.ts'
 
+const USER_IMAGE_GEN_ROLE: MetisRoleSpec = {
+  schemaVersion: 1,
+  id: 'image-gen',
+  name: '生图专员',
+  description: '用户自定义图像生成专员',
+  source: 'user',
+  capabilities: ['fs.read', 'media.generate_image'],
+  permissions: {
+    sandbox: 'read-only',
+    onAsk: 'deny',
+    defaults: { 'fs.read': 'allow', 'media.generate_image': 'allow' },
+  },
+  delegation: { allow: [], maxDepth: 0, interaction: 'one_shot' },
+  runtime: { engineAffinity: 'acp:agy', excludeEngineDefaults: true },
+  prompt: 'Generate images directly.',
+}
+
 test('parses canonical Metis permission modes and legacy engine mode values', () => {
   assert.equal(parseHostPermissionMode('plan'), 'plan')
   assert.equal(parseHostPermissionMode('auto-edit'), 'auto-edit')
@@ -591,8 +608,8 @@ test('Phase 2B: maps metis-terminal and metis-search across direct, slash, and w
   })
   assert.equal(searchEscape.result.effectiveDecision, 'deny')
 
-  // Role without search.code (image-gen) is denied
-  const imageGenRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'image-gen')!
+  // Role without search.code (user custom image-gen) is denied
+  const imageGenRole = USER_IMAGE_GEN_ROLE
   const imageGenSearch = evaluateAcpRolePermission({
     role: imageGenRole,
     req: {
@@ -716,9 +733,12 @@ test('C3: normalizeEvalPathAgainstCwd & permission-policy block symlink workspac
 
 test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict baseline and fail-closed unknown targets', () => {
   const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+  const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'router')!
   const plannerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
+  const workerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'worker')!
   const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
-  const imageGenRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'image-gen')!
+  const reviewerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'reviewer')!
+  const imageGenRole = USER_IMAGE_GEN_ROLE
   const permissiveConfigRole: MetisRoleSpec = {
     ...defaultRole,
     id: 'permissive-config',
@@ -817,7 +837,7 @@ test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict ba
   assert.equal(readDefault.request.configOp, 'read')
   assert.equal(readDefault.result.effectiveDecision, 'allow')
 
-  for (const nonConfigRole of [plannerRole, explorerRole, imageGenRole]) {
+  for (const nonConfigRole of [routerRole, plannerRole, workerRole, explorerRole, reviewerRole, imageGenRole]) {
     assert.equal(
       evaluateAcpRolePermission({
         role: nonConfigRole,
@@ -864,26 +884,142 @@ test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict ba
     assert.equal(badEval.result.effectiveDecision, 'deny')
   }
 
-  // C2: allowedSubagents intersection blocks targetRole not in BOTH allow and allowedSubagents
-  const spawnDefaultToDefault = evaluateAcpRolePermission({
-    role: defaultRole, // allow: ['*'], allowedSubagents: ['explorer', 'image-gen']
-    req: {
-      toolName: 'metis-agents/agent_spawn',
-      raw: { toolCall: { rawInput: { role: 'default', prompt: 'Escalate to default' } } },
-    },
-    globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
-  })
-  assert.equal(spawnDefaultToDefault.result.effectiveDecision, 'deny')
+  // C2: default allows all built-in & custom targets; planner/router/overlap enforce allowedSubagents intersection
+  for (const allowedTarget of ['worker', 'planner', 'explorer', 'reviewer', 'router', 'image-gen'] as const) {
+    const spawnFromDefault = evaluateAcpRolePermission({
+      role: defaultRole, // allow: ['*'], no allowedSubagents restriction
+      req: {
+        toolName: 'metis-agents/agent_spawn',
+        raw: { toolCall: { rawInput: { role: allowedTarget, prompt: 'Delegate work' } } },
+      },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    })
+    assert.equal(
+      spawnFromDefault.result.effectiveDecision,
+      'ask',
+      `expected default role to permit delegating to "${allowedTarget}"`,
+    )
+  }
 
-  const spawnPlannerToDefault = evaluateAcpRolePermission({
-    role: plannerRole, // allow: ['explorer', 'image-gen'], allowedSubagents: ['explorer', 'image-gen']
-    req: {
-      toolName: 'metis-agents/agent_spawn',
-      raw: { toolCall: { rawInput: { role: 'default', prompt: 'Escalate to default' } } },
-    },
-    globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
-  })
-  assert.equal(spawnPlannerToDefault.result.effectiveDecision, 'deny')
+  // Planner allows ['explorer', 'reviewer'] only
+  for (const allowedByPlanner of ['explorer', 'reviewer'] as const) {
+    assert.equal(
+      evaluateAcpRolePermission({
+        role: plannerRole,
+        req: {
+          toolName: 'metis-agents/agent_spawn',
+          raw: { toolCall: { rawInput: { role: allowedByPlanner, prompt: 'Inspect or review' } } },
+        },
+        globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+      }).result.effectiveDecision,
+      'ask',
+    )
+  }
+  for (const deniedByPlanner of ['default', 'worker', 'router', 'image-gen'] as const) {
+    assert.equal(
+      evaluateAcpRolePermission({
+        role: plannerRole,
+        req: {
+          toolName: 'metis-agents/agent_spawn',
+          raw: { toolCall: { rawInput: { role: deniedByPlanner, prompt: 'Blocked' } } },
+        },
+        globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+      }).result.effectiveDecision,
+      'deny',
+    )
+  }
+
+  // Router allows ['explorer'] only, denies fs.write and terminal.exec, allows normal work_mutate
+  assert.equal(
+    evaluateAcpRolePermission({
+      role: routerRole,
+      req: {
+        toolName: 'metis-agents/agent_spawn',
+        raw: { toolCall: { rawInput: { role: 'explorer', prompt: 'Inspect repo' } } },
+      },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    }).result.effectiveDecision,
+    'ask',
+  )
+  assert.equal(
+    evaluateAcpRolePermission({
+      role: routerRole,
+      req: {
+        toolName: 'metis-agents/agent_spawn',
+        raw: { toolCall: { rawInput: { role: 'worker', prompt: 'Blocked' } } },
+      },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    }).result.effectiveDecision,
+    'deny',
+  )
+  assert.equal(
+    evaluateRolePermissionWithBuiltinSemantics({
+      role: routerRole,
+      request: { capability: 'fs.write', path: 'docs/guide.md', inWorkspace: true },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    }).effectiveDecision,
+    'deny',
+  )
+  assert.equal(
+    evaluateRolePermissionWithBuiltinSemantics({
+      role: routerRole,
+      request: { capability: 'terminal.exec', command: 'ls' },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    }).effectiveDecision,
+    'deny',
+  )
+
+  // Planner scoped fs.write: .metis/plans/spec.md & docs/guide.md allowed, src/app.ts denied
+  assert.equal(
+    evaluateRolePermissionWithBuiltinSemantics({
+      role: plannerRole,
+      request: { capability: 'fs.write', path: '.metis/plans/spec.md', inWorkspace: true },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    }).effectiveDecision,
+    'allow',
+  )
+  assert.equal(
+    evaluateRolePermissionWithBuiltinSemantics({
+      role: plannerRole,
+      request: { capability: 'fs.write', path: 'docs/guide.md', inWorkspace: true },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    }).effectiveDecision,
+    'allow',
+  )
+  assert.equal(
+    evaluateRolePermissionWithBuiltinSemantics({
+      role: plannerRole,
+      request: { capability: 'fs.write', path: 'src/app.ts', inWorkspace: true },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    }).effectiveDecision,
+    'deny',
+  )
+
+  // Reviewer is strictly read-only with no delegation
+  assert.equal(
+    evaluateRolePermissionWithBuiltinSemantics({
+      role: reviewerRole,
+      request: { capability: 'fs.read', path: 'src/app.ts', inWorkspace: true },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    }).effectiveDecision,
+    'allow',
+  )
+  assert.equal(
+    evaluateRolePermissionWithBuiltinSemantics({
+      role: reviewerRole,
+      request: { capability: 'fs.write', path: 'src/app.ts', inWorkspace: true },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    }).effectiveDecision,
+    'deny',
+  )
+  assert.equal(
+    evaluateRolePermissionWithBuiltinSemantics({
+      role: reviewerRole,
+      request: { capability: 'agents.delegate', targetRole: 'explorer' },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    }).effectiveDecision,
+    'deny',
+  )
 
   const overlapRole: MetisRoleSpec = {
     ...defaultRole,

@@ -40,6 +40,14 @@ import {
   validateElicitationForm,
   type ElicitationFormValues,
 } from "./elicitation-utils";
+import { HighlightedDiffView, buildDualGutterDiffRows } from "./ToolCallCards";
+
+function inferDiffLanguagePath(unifiedDiff: string): string | undefined {
+  const match = /^\+\+\+\s+(?:b\/)?([^\t\r\n]+)/m.exec(unifiedDiff);
+  const raw = match?.[1]?.trim();
+  if (!raw || raw === "/dev/null") return undefined;
+  return raw;
+}
 
 interface BottomDockProps {
   approval: PendingApproval | null;
@@ -617,19 +625,43 @@ export function BottomDock({
     safeStepIdx,
   ]);
 
+  const approvalDiffPreviewText = useMemo(() => {
+    if (!approval) return null;
+    if (approval.diffPreview && approval.diffPreview.trim().length > 0) {
+      return approval.diffPreview;
+    }
+    if (
+      approval.command &&
+      /^--- /m.test(approval.command) &&
+      /^\+\+\+ /m.test(approval.command)
+    ) {
+      return approval.command;
+    }
+    return null;
+  }, [approval]);
+
+  const approvalDiffRows = useMemo(
+    () =>
+      approvalDiffPreviewText
+        ? buildDualGutterDiffRows({ unified: approvalDiffPreviewText })
+        : [],
+    [approvalDiffPreviewText],
+  );
+
+  const approvalDiffLanguagePath = useMemo(
+    () =>
+      approvalDiffPreviewText
+        ? inferDiffLanguagePath(approvalDiffPreviewText)
+        : undefined,
+    [approvalDiffPreviewText],
+  );
+
   if (approval) {
     const isStrict = approval.strict === true;
     const isDestructive = approval.riskLevel === "destructive" || isStrict;
     const isSubmitting = submittingId === approval.id;
-    const diffPreviewText =
-      approval.diffPreview && approval.diffPreview.trim().length > 0
-        ? approval.diffPreview
-        : /^--- /m.test(approval.command) && /^\+\+\+ /m.test(approval.command)
-          ? approval.command
-          : null;
     const showCommandCode =
-      Boolean(approval.command) && diffPreviewText !== approval.command;
-    const diffLines = diffPreviewText ? diffPreviewText.split("\n") : null;
+      Boolean(approval.command) && approvalDiffPreviewText !== approval.command;
     return (
       <div
         ref={dockRef}
@@ -648,15 +680,16 @@ export function BottomDock({
           >
             <ShieldAlert size={15} />
             <span>
-              {isDestructive ? "权限审批 · 高危" : "权限审批 · 写入"} (
-              {approval.toolName})
+              {isStrict
+                ? `权限审批 · 严格确认 (${approval.toolName})`
+                : `${isDestructive ? "权限审批 · 高危" : "权限审批 · 写入"} (${approval.toolName})`}
             </span>
             {isStrict && (
               <span
-                className="dock-strict-badge"
+                className="dock-strict-note"
                 data-testid="approval-strict-badge"
               >
-                严格确认
+                单次生效 · 不可缓存
               </span>
             )}
           </div>
@@ -671,34 +704,15 @@ export function BottomDock({
         {showCommandCode && (
           <pre className="msg-code mono">{approval.command}</pre>
         )}
-        {diffLines && (
-          <pre
-            className="dock-diff-preview mono"
-            data-testid="approval-diff-preview"
-          >
-            {diffLines.map((line, idx) => {
-              const kind =
-                line.startsWith("+++") || line.startsWith("---")
-                  ? "meta"
-                  : line.startsWith("@@")
-                    ? "hunk"
-                    : line.startsWith("+")
-                      ? "add"
-                      : line.startsWith("-")
-                        ? "del"
-                        : "ctx";
-              return (
-                <span key={idx} className={`dock-diff-line ${kind}`}>
-                  {line}
-                  {idx < diffLines.length - 1 ? "\n" : ""}
-                </span>
-              );
-            })}
-          </pre>
+        {approvalDiffRows.length > 0 && (
+          <div className="dock-diff-wrap" data-testid="approval-diff-preview">
+            <HighlightedDiffView
+              rows={approvalDiffRows}
+              languageOrPath={approvalDiffLanguagePath}
+            />
+          </div>
         )}
-        <div style={{ fontSize: 12, color: "var(--metis-text-secondary)" }}>
-          {approval.reason}
-        </div>
+        <div className="dock-reason">{approval.reason}</div>
 
         <div className="dock-actions">
           <div className="dock-input-wrap">

@@ -63,6 +63,7 @@ import type {
   DesktopSnapshot,
   DraftGitConfig,
   FixtureName,
+  MetisRoleSpec,
   PermissionMode,
   RendererBridge,
   SessionItem,
@@ -1582,11 +1583,17 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       if (!input.spec) {
         return { ok: false, error: "缺少角色配置" };
       }
-      const saved = { ...input.spec, source: "user" as const };
+      const { overridesBuiltin: _ignored, ...restSpec } = input.spec;
+      void _ignored;
+      const isBuiltin = DEFAULT_MOCK_ROLES.some((r) => r.id === restSpec.id);
+      const saved: MetisRoleSpec = {
+        ...restSpec,
+        source: "user",
+        ...(isBuiltin ? { overridesBuiltin: true } : {}),
+      };
       if (!state.rolesByNode) state.rolesByNode = {};
-      const existing = state.rolesByNode[nodeId] ?? [
-        ...DEFAULT_MOCK_ROLES.map((r) => ({ ...r })),
-      ];
+      const existing =
+        state.rolesByNode[nodeId] ?? DEFAULT_MOCK_ROLES.map((r) => ({ ...r }));
       const idx = existing.findIndex((r) => r.id === saved.id);
       state.rolesByNode[nodeId] =
         idx >= 0
@@ -1597,17 +1604,27 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
     },
     async deleteRole(nodeId, roleId) {
       if (!state.rolesByNode) state.rolesByNode = {};
+      const existing =
+        state.rolesByNode[nodeId] ?? DEFAULT_MOCK_ROLES.map((r) => ({ ...r }));
+      const target = existing.find((r) => r.id === roleId);
       const builtin = DEFAULT_MOCK_ROLES.find((r) => r.id === roleId);
+      if (!target) {
+        return { ok: false, error: `Role "${roleId}" not found` };
+      }
+      if (builtin && target.source === "builtin") {
+        return {
+          ok: false,
+          error: `Cannot delete unmodified built-in role "${roleId}"`,
+        };
+      }
       if (builtin) {
-        state.rolesByNode[nodeId] = (state.rolesByNode[nodeId] ?? []).map((r) =>
+        state.rolesByNode[nodeId] = existing.map((r) =>
           r.id === roleId ? { ...builtin } : r,
         );
         emit();
         return { ok: true, id: roleId, revertedToBuiltin: true };
       }
-      state.rolesByNode[nodeId] = (state.rolesByNode[nodeId] ?? []).filter(
-        (r) => r.id !== roleId,
-      );
+      state.rolesByNode[nodeId] = existing.filter((r) => r.id !== roleId);
       emit();
       return { ok: true, id: roleId, revertedToBuiltin: false };
     },

@@ -166,6 +166,8 @@ export interface MetisRoleSpec {
   readonly name: string
   readonly description: string
   readonly source?: 'builtin' | 'user'
+  /** Runtime metadata: `true` when this user role overrides a built-in role of the same ID. */
+  readonly overridesBuiltin?: boolean
   readonly capabilities: readonly MetisCapabilityId[]
   readonly permissions: MetisRolePermissions
   readonly delegation?: MetisRoleDelegation
@@ -660,6 +662,17 @@ export function parseMetisRoleSpec(raw: unknown): MetisRoleSpec {
     source = rawSource
   }
 
+  const rawOverridesBuiltin = getSafeProp(raw, 'overridesBuiltin')
+  let overridesBuiltin: true | undefined
+  if (rawOverridesBuiltin !== undefined) {
+    if (typeof rawOverridesBuiltin !== 'boolean') {
+      throw new Error('Invalid role overridesBuiltin: expected a boolean')
+    }
+    if (rawOverridesBuiltin) {
+      overridesBuiltin = true
+    }
+  }
+
   const rawCapabilities = getSafeProp(raw, 'capabilities')
   if (!Array.isArray(rawCapabilities)) {
     throw new Error('Invalid role capabilities: expected an array of capability IDs')
@@ -713,6 +726,7 @@ export function parseMetisRoleSpec(raw: unknown): MetisRoleSpec {
     name,
     description,
     ...(source !== undefined ? { source } : {}),
+    ...(overridesBuiltin ? { overridesBuiltin: true } : {}),
     capabilities,
     permissions,
     ...(delegation !== undefined ? { delegation } : {}),
@@ -1682,6 +1696,7 @@ export function serializeRoleMarkdown(spec: MetisRoleSpec): string {
   if (valid.source !== undefined) {
     lines.push(`source: ${formatYamlString(valid.source)}`)
   }
+  // `overridesBuiltin` is runtime registry metadata and is intentionally not persisted in Markdown frontmatter.
 
   pushStringArrayField(lines, '', 'capabilities', valid.capabilities)
 

@@ -539,7 +539,9 @@ function synthesizeWorkFallbackRole(
 ): MetisRoleSpec {
   const baseRole = policy.allowWorkspaceWrite
     ? roleRegistry.resolveRoleForWorkKind('execute')
-    : roleRegistry.resolveRoleForWorkKind('ask')
+    : policy.allowedMcpVerbs.includes('work_mutate')
+      ? roleRegistry.resolveRoleForWorkKind('router')
+      : roleRegistry.resolveRoleForWorkKind('ask')
 
   const capabilities = new Set<MetisCapabilityId>(baseRole.capabilities)
   const defaults: Record<string, 'allow' | 'ask' | 'ask_strict' | 'deny'> = {

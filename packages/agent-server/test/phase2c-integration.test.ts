@@ -52,6 +52,26 @@ const SAMPLE_JPEG_BYTES = Buffer.from([
   0x00, 0x01, 0x00, 0x00, 0xff, 0xd9,
 ])
 
+function registerUserImageGenRole(roleRegistry: MetisRoleRegistry): void {
+  roleRegistry.saveRole({
+    spec: {
+      schemaVersion: 1,
+      id: 'image-gen',
+      name: '生图专员',
+      description: '专责图像生成的单轮执行角色，调用具备生图能力的外部引擎产出图片产物并回传父会话。',
+      capabilities: ['fs.read', 'media.generate_image'],
+      permissions: {
+        sandbox: 'read-only',
+        onAsk: 'deny',
+        defaults: { 'fs.read': 'allow', 'media.generate_image': 'allow' },
+      },
+      delegation: { allow: [], maxDepth: 0, interaction: 'one_shot' },
+      runtime: { engineAffinity: 'acp:agy', excludeEngineDefaults: true },
+      prompt: 'Generate images directly in one shot and report output paths.',
+    },
+  })
+}
+
 interface RecordedAcpMcpSpec {
   readonly name: string
   readonly command?: string
@@ -411,8 +431,9 @@ describe('Phase 2C full integration wiring', () => {
     })
 
     try {
-      // 1. Register a workspace-writer role (explicit fs.write: 'allow' required for output_path copy)
-      //    and create DSH parent session bound to it
+      // 1. Register user custom image-gen role + a workspace-writer role (explicit fs.write: 'allow'
+      //    required for output_path copy) and create DSH parent session bound to it
+      registerUserImageGenRole(roleRegistry)
       roleRegistry.saveRole({
         spec: {
           schemaVersion: 1,
@@ -636,7 +657,8 @@ describe('Phase 2C full integration wiring', () => {
     const acpRuntime = createAcpEngineRuntime(acpService, { sessionPolicyRegistry })
 
     try {
-      // 1. DSH agent-base provider enforces metisDelegationEnabled + getSessionCapabilities
+      // 1. Register user custom image-gen role; DSH agent-base provider enforces metisDelegationEnabled + getSessionCapabilities
+      registerUserImageGenRole(roleRegistry)
       const provider = sessionPolicyRegistry.asAgentBaseProvider()
       sessionPolicyRegistry.bindSessionRole('dsh-default', { roleId: 'default', cwd: workspaceDir })
       sessionPolicyRegistry.bindSessionRole('dsh-img', { roleId: 'image-gen', cwd: workspaceDir })
@@ -910,10 +932,18 @@ describe('Phase 2C full integration wiring', () => {
     }
   })
 
-  it('keeps BUILTIN_METIS_ROLES strict separation: default has metis.config, subagent roles do not', () => {
+  it('keeps BUILTIN_METIS_ROLES strict separation: backend-agnostic, default has metis.config, other built-ins do not', () => {
+    assert.deepEqual(
+      BUILTIN_METIS_ROLES.map((r) => r.id),
+      ['default', 'router', 'planner', 'worker', 'explorer', 'reviewer'],
+    )
     const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
     assert.ok(defaultRole.capabilities.includes('metis.config'))
-    for (const roleId of ['planner', 'explorer', 'image-gen']) {
+    for (const role of BUILTIN_METIS_ROLES) {
+      assert.equal(role.runtime?.engineAffinity, undefined)
+      assert.equal(role.capabilities.includes('media.generate_image'), false)
+    }
+    for (const roleId of ['router', 'planner', 'worker', 'explorer', 'reviewer']) {
       const role = BUILTIN_METIS_ROLES.find((r) => r.id === roleId)!
       assert.equal(
         role.capabilities.includes('metis.config'),

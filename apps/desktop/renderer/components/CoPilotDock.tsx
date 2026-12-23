@@ -32,7 +32,6 @@ import type {
   MaterializedSessionModelSelection,
   MessageItem,
   ModelCatalogEntry,
-  PermissionMode,
   QueuedMessageItem,
   ReadingDensity,
   ScopedErrorEntry,
@@ -278,9 +277,6 @@ export function CoPilotDock({
   const [pendingModelByScope, setPendingModelByScope] = useState<
     Record<string, PendingCoPilotModelSelection>
   >({});
-  const [pendingPermissionByScope, setPendingPermissionByScope] = useState<
-    Record<string, PermissionMode>
-  >({});
   const [pendingRoleByScope, setPendingRoleByScope] = useState<
     Record<string, string>
   >({});
@@ -297,8 +293,6 @@ export function CoPilotDock({
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const pendingModelByScopeRef = useRef(pendingModelByScope);
   pendingModelByScopeRef.current = pendingModelByScope;
-  const pendingPermissionByScopeRef = useRef(pendingPermissionByScope);
-  pendingPermissionByScopeRef.current = pendingPermissionByScope;
   const pendingRoleByScopeRef = useRef(pendingRoleByScope);
   pendingRoleByScopeRef.current = pendingRoleByScope;
   const scopedErrorsRef = useRef(scopedErrors);
@@ -415,10 +409,15 @@ export function CoPilotDock({
 
   const pendingModelForScope =
     pendingModelByScope[activeScopeMapKey] ?? defaultHostModel;
-  const pendingPermissionForScope =
-    pendingPermissionByScope[activeScopeMapKey] ?? "default";
   const pendingRoleForScope = pendingRoleByScope[activeScopeMapKey];
   const nodeRoles = snapshot?.rolesByNode?.[nodeId];
+  const nodeRolesRef = useRef(nodeRoles);
+  nodeRolesRef.current = nodeRoles;
+  const defaultDraftRoleId = useMemo(
+    () => (nodeRoles?.some((r) => r.id === "router") ? "router" : undefined),
+    [nodeRoles],
+  );
+  const effectiveDraftRoleId = pendingRoleForScope ?? defaultDraftRoleId;
 
   const matchedScopeWorkspace = useMemo(() => {
     if (activeScopeWorkspaceName) {
@@ -468,11 +467,13 @@ export function CoPilotDock({
       ...(provider ? { provider } : {}),
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
-      permissionPreset: pendingPermissionForScope,
-      ...(pendingRoleForScope ? { roleId: pendingRoleForScope } : {}),
-      ...(pendingRoleForScope && nodeRoles
+      permissionPreset: "default",
+      ...(effectiveDraftRoleId ? { roleId: effectiveDraftRoleId } : {}),
+      ...(effectiveDraftRoleId && nodeRoles
         ? (() => {
-            const matched = nodeRoles.find((r) => r.id === pendingRoleForScope);
+            const matched = nodeRoles.find(
+              (r) => r.id === effectiveDraftRoleId,
+            );
             return matched ? { roleName: matched.name } : {};
           })()
         : {}),
@@ -501,8 +502,7 @@ export function CoPilotDock({
     pendingModelForScope?.effort,
     pendingModelForScope?.model,
     pendingModelForScope?.provider,
-    pendingPermissionForScope,
-    pendingRoleForScope,
+    effectiveDraftRoleId,
     nodeRoles,
     workspaces,
   ]);
@@ -655,9 +655,14 @@ export function CoPilotDock({
         targetScopeKey,
         opts?.modelSelection,
       );
-      const pendingRoleId = pendingRoleByScopeRef.current[targetMapKey];
-      const modelSelection = pendingRoleId
-        ? { ...(baseModelSelection ?? {}), roleId: pendingRoleId }
+      const explicitRoleId = pendingRoleByScopeRef.current[targetMapKey];
+      const effectiveRoleId =
+        explicitRoleId ??
+        (nodeRolesRef.current?.some((r) => r.id === "router")
+          ? "router"
+          : undefined);
+      const modelSelection = effectiveRoleId
+        ? { ...(baseModelSelection ?? {}), roleId: effectiveRoleId }
         : baseModelSelection;
       let createdSessionId: string | null = null;
       if (bridge.createMaterializedSession) {
@@ -678,32 +683,6 @@ export function CoPilotDock({
         const errMsg = "无法创建规划助手对话，请检查当前节点连接状态";
         if (!opts?.suppressErrorState) setError(errMsg);
         return { sessionId: null, error: errMsg };
-      }
-
-      const pendingPerm = pendingPermissionByScopeRef.current[targetMapKey];
-      if (pendingPerm && pendingPerm !== "default") {
-        let permRes: { ok: boolean; error?: string } | void;
-        try {
-          permRes = await bridge.setPermissionMode(
-            createdSessionId,
-            pendingPerm,
-          );
-        } catch (err) {
-          if (isStale()) return { sessionId: null };
-          const errMsg =
-            err instanceof Error && err.message.trim().length > 0
-              ? err.message
-              : `无法设置权限模式 (${pendingPerm})，已取消发送`;
-          if (!opts?.suppressErrorState) setError(errMsg);
-          return { sessionId: null, error: errMsg };
-        }
-        if (isStale()) return { sessionId: null };
-        if (permRes && permRes.ok === false) {
-          const errMsg =
-            permRes.error ?? `无法设置权限模式 (${pendingPerm})，已取消发送`;
-          if (!opts?.suppressErrorState) setError(errMsg);
-          return { sessionId: null, error: errMsg };
-        }
       }
 
       if (bridge.setWorkCoordinator) {
@@ -1076,26 +1055,6 @@ export function CoPilotDock({
         [targetMapKey]: nextSelection,
       }));
       return true;
-    },
-    [bridge, coordSession],
-  );
-
-  const handlePermissionModeChange = useCallback(
-    (mode: PermissionMode) => {
-      const targetNodeId = nodeIdRef.current;
-      const targetScopeKey = scopeKeyRef.current;
-      const targetMapKey = scopeMapKey(targetNodeId, targetScopeKey);
-      pendingPermissionByScopeRef.current = {
-        ...pendingPermissionByScopeRef.current,
-        [targetMapKey]: mode,
-      };
-      setPendingPermissionByScope((prev) => ({
-        ...prev,
-        [targetMapKey]: mode,
-      }));
-      if (coordSession && !coordSession.isDraft) {
-        void bridge.setPermissionMode(coordSession.id, mode);
-      }
     },
     [bridge, coordSession],
   );
@@ -1501,6 +1460,8 @@ export function CoPilotDock({
                       <AssistantArtifactsBar
                         sessionId={coordSession.id}
                         artifacts={msg.artifacts}
+                        hostOffline={hostOffline}
+                        onOpenLightbox={setLightboxImage}
                       />
                     )}
                 </article>
@@ -1611,7 +1572,6 @@ export function CoPilotDock({
           effortByModel={effortByModel}
           activeProvider={effectiveSession.provider ?? activeProvider}
           onSelectModel={handleSelectModel}
-          onPermissionModeChange={handlePermissionModeChange}
           roles={nodeRoles}
           onSelectRole={handleRoleChange}
           onOpenRoleSettings={

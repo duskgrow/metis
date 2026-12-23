@@ -110,25 +110,67 @@ describe('MetisConfigService', () => {
   it('supports config_read for roles, role, permissions, and env without secret/DIRENV_DIFF leakage', async () => {
     const root = makeTempDir('metis-config-read-')
     try {
-      const { service } = createHarness(root)
+      const { roleRegistry, service } = createHarness(root)
       const ctx = { sessionId: 'sess-1', cwd: root }
+
+      // Register user custom image-gen role & override explorer to verify overridesBuiltin
+      roleRegistry.saveRole({
+        spec: {
+          schemaVersion: 1,
+          id: 'image-gen',
+          name: '生图专员',
+          description: '用户自定义图像生成专员',
+          capabilities: ['fs.read', 'media.generate_image'],
+          permissions: {
+            sandbox: 'read-only',
+            onAsk: 'deny',
+            defaults: { 'fs.read': 'allow', 'media.generate_image': 'allow' },
+          },
+          delegation: { allow: [], maxDepth: 0, interaction: 'one_shot' },
+          runtime: { engineAffinity: 'acp:agy', excludeEngineDefaults: true },
+          prompt: 'Generate images directly.',
+        },
+      })
+      roleRegistry.saveRole({
+        spec: {
+          ...roleRegistry.getRole('explorer')!,
+          name: '自定义探索员',
+        },
+      })
 
       // 1. roles
       const rolesRes = await service.callTool(ctx, 'config_read', { target: 'roles' })
       assert.equal(rolesRes.isError, undefined)
       const rolesPayload = rolesRes.result as {
         target: string
-        roles: Array<{ id: string; builtin: boolean; engine: string | null; capabilities: string[] }>
+        roles: Array<{
+          id: string
+          builtin: boolean
+          source: string
+          overridesBuiltin: boolean
+          engine: string | null
+          capabilities: string[]
+        }>
       }
       assert.equal(rolesPayload.target, 'roles')
       const ids = rolesPayload.roles.map((r) => r.id)
-      assert.ok(ids.includes('default'))
-      assert.ok(ids.includes('image-gen'))
+      for (const builtinId of ['default', 'router', 'planner', 'worker', 'explorer', 'reviewer']) {
+        assert.ok(ids.includes(builtinId), `expected built-in role ${builtinId}`)
+        const entry = rolesPayload.roles.find((r) => r.id === builtinId)
+        assert.equal(entry?.builtin, true)
+        assert.equal(entry?.engine, null)
+      }
+      assert.equal(rolesPayload.roles.find((r) => r.id === 'default')?.overridesBuiltin, false)
+      assert.equal(rolesPayload.roles.find((r) => r.id === 'explorer')?.source, 'user')
+      assert.equal(rolesPayload.roles.find((r) => r.id === 'explorer')?.overridesBuiltin, true)
+
       const imgGen = rolesPayload.roles.find((r) => r.id === 'image-gen')
-      assert.equal(imgGen?.builtin, true)
+      assert.equal(imgGen?.builtin, false)
+      assert.equal(imgGen?.source, 'user')
+      assert.equal(imgGen?.overridesBuiltin, false)
       assert.equal(imgGen?.engine, 'acp:agy')
 
-      // 2. single role
+      // 2. single role (custom image-gen + overridden built-in explorer)
       const roleRes = await service.callTool(ctx, 'config_read', {
         target: 'role',
         role_id: 'image-gen',
@@ -136,12 +178,30 @@ describe('MetisConfigService', () => {
       assert.equal(roleRes.isError, undefined)
       const rolePayload = roleRes.result as {
         target: string
+        builtin: boolean
+        overridesBuiltin: boolean
         role: { id: string; runtime?: { engineAffinity?: string | null } }
         markdown: string
       }
+      assert.equal(rolePayload.builtin, false)
+      assert.equal(rolePayload.overridesBuiltin, false)
       assert.equal(rolePayload.role.id, 'image-gen')
       assert.equal(rolePayload.role.runtime?.engineAffinity, 'acp:agy')
       assert.ok(rolePayload.markdown.includes('engineAffinity: "acp:agy"'))
+
+      const explorerRoleRes = await service.callTool(ctx, 'config_read', {
+        target: 'role',
+        role_id: 'explorer',
+      })
+      assert.equal(explorerRoleRes.isError, undefined)
+      const explorerPayload = explorerRoleRes.result as {
+        builtin: boolean
+        overridesBuiltin: boolean
+        role: { id: string; overridesBuiltin?: boolean }
+      }
+      assert.equal(explorerPayload.builtin, true)
+      assert.equal(explorerPayload.overridesBuiltin, true)
+      assert.equal(explorerPayload.role.overridesBuiltin, true)
 
       // Missing role_id fails cleanly
       const missingRole = await service.callTool(ctx, 'config_read', { target: 'role' })
@@ -180,7 +240,7 @@ describe('MetisConfigService', () => {
       const { service } = createHarness(root)
 
       // Reject deleting unmodified built-in roles
-      for (const builtinId of ['default', 'planner', 'explorer', 'image-gen']) {
+      for (const builtinId of ['default', 'router', 'planner', 'worker', 'explorer', 'reviewer']) {
         const delBuiltin = service.previewPropose({
           target: 'role',
           action: 'delete',

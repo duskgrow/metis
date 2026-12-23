@@ -6937,18 +6937,18 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
       container
         .querySelector('[data-testid="role-picker-trigger"]')!
         .getAttribute("data-role-id"),
-      "default",
+      "router",
       "Host A role selection must NOT leak to Host B",
     );
 
-    // Send on Host B -> uses Host B defaults, NOT Host A picks
+    // Send on Host B -> uses Host B defaults (canonical router role), NOT Host A picks
     await act(async () => {
       container.querySelector(".composer-action-btn")!.click();
     });
     assert.equal(materializedCalls.length, 1);
     assert.equal(materializedCalls[0]?.nodeId, "host-b");
     assert.equal(materializedCalls[0]?.modelSelection?.provider, "anthropic");
-    assert.equal(materializedCalls[0]?.modelSelection?.roleId, undefined);
+    assert.equal(materializedCalls[0]?.modelSelection?.roleId, "router");
 
     // 3. Switch back to Host A -> Host A's unsent model & role picks are PRESERVED
     await act(async () => {

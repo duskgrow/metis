@@ -643,7 +643,6 @@ export function SettingsModal({
                 snapshot={snapshot}
                 nodeId={effectiveNodeId}
                 onChangeNodeId={setNodeId}
-                onSubModalOpenChange={setSubModalOpen}
               />
             )}
             {tab === "environment" && (

@@ -30,6 +30,23 @@ import { BUILTIN_METIS_ROLES } from '../src/roles.ts'
 const DIST_HOOK_SHIM_PATH = resolve(import.meta.dirname, '..', 'dist', 'agy-hook-shim.js')
 const SRC_HOOK_SHIM_PATH = resolve(import.meta.dirname, '..', 'src', 'agy-hook-shim.ts')
 
+const USER_IMAGE_GEN_ROLE: MetisRoleSpec = {
+  schemaVersion: 1,
+  id: 'image-gen',
+  name: '生图专员',
+  description: '专责图像生成的单轮执行角色，调用具备生图能力的外部引擎产出图片产物并回传父会话。',
+  source: 'user',
+  capabilities: ['fs.read', 'media.generate_image'],
+  permissions: {
+    sandbox: 'read-only',
+    onAsk: 'deny',
+    defaults: { 'fs.read': 'allow', 'media.generate_image': 'allow' },
+  },
+  delegation: { allow: [], maxDepth: 0, interaction: 'one_shot' },
+  runtime: { engineAffinity: 'acp:agy', excludeEngineDefaults: true },
+  prompt: 'Generate requested visual artifacts directly in one shot and report output paths.',
+}
+
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix))
 }
@@ -69,8 +86,11 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       assert.equal(existsSync(policiesDir), false)
 
       const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+      const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'router')!
+      const workerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'worker')!
       const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
-      const imageGenRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'image-gen')!
+      const reviewerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'reviewer')!
+      const imageGenRole = USER_IMAGE_GEN_ROLE
       const customWebResearcher: MetisRoleSpec = {
         schemaVersion: 1,
         id: 'web-researcher',
@@ -111,6 +131,30 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
 
       const compiledExplorer = compiler.compileRole(explorerRole)
       assert.deepEqual(compiledExplorer.tools, ['read_file', 'search_web'])
+
+      // Built-in router: ZERO write tools, ZERO shell tools, can delegate read-only explorer
+      const compiledRouter = compiler.compileRole(routerRole, {
+        attachedMcpServers: ['metis-work'],
+      })
+      assert.equal(compiledRouter.tools.includes('write_file'), false)
+      assert.equal(compiledRouter.tools.includes('edit_file'), false)
+      assert.equal(compiledRouter.tools.includes('run_command'), false)
+      assert.ok(compiledRouter.tools.includes('read_file'))
+      assert.ok(compiledRouter.tools.includes('ask_question'))
+      assert.ok(compiledRouter.tools.includes('update_steps'))
+      assert.ok(compiledRouter.tools.includes('invoke_subagent'))
+      assert.deepEqual(compiledRouter.meta.antigravity.eagerMcpServers, ['metis-work'])
+
+      // Built-in worker: workspace-write + run_command, ZERO delegation tools
+      const compiledWorker = compiler.compileRole(workerRole)
+      assert.ok(compiledWorker.tools.includes('write_file'))
+      assert.ok(compiledWorker.tools.includes('edit_file'))
+      assert.ok(compiledWorker.tools.includes('run_command'))
+      assert.equal(compiledWorker.tools.includes('invoke_subagent'), false)
+
+      // Built-in reviewer: strict read-only single-shot (read_file only in AGY native tools)
+      const compiledReviewer = compiler.compileRole(reviewerRole)
+      assert.deepEqual(compiledReviewer.tools, ['read_file'])
 
       const compiledImageGen = compiler.compileRole(imageGenRole)
       assert.deepEqual(compiledImageGen.tools, ['read_file', 'generate_image'])
@@ -169,10 +213,14 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       })
 
       const explorer = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
+      const router = BUILTIN_METIS_ROLES.find((r) => r.id === 'router')!
       const planner = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
       const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
 
       const compiledExplorer = compiler.compileRole(explorer, {
+        globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+      })
+      const compiledRouter = compiler.compileRole(router, {
         globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
       })
       const compiledPlanner = compiler.compileRole(planner, {
@@ -183,8 +231,28 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       })
 
       compiledExplorer.writeSessionPolicy('conv-explorer-1', workspaceDir)
+      compiledRouter.writeSessionPolicy('conv-router-1', workspaceDir)
       compiledPlanner.writeSessionPolicy('conv-planner-1', workspaceDir)
       compiledDefault.writeSessionPolicy('conv-default-1', workspaceDir)
+
+      // 0. Router denies ALL write tools and run_command via AGY hook shim (mechanically allowWorkspaceWrite=false)
+      for (const writeTool of ['write_file', 'edit_file', 'apply_patch', 'run_command']) {
+        assert.equal(
+          runHookShimSubprocess(policiesDir, {
+            rootConversationId: 'conv-router-1',
+            cwd: workspaceDir,
+            toolCall: {
+              name: writeTool,
+              args:
+                writeTool === 'run_command'
+                  ? { CommandLine: 'ls' }
+                  : { Path: join(workspaceDir, 'docs/guide.md') },
+            },
+          }).decision,
+          'deny',
+          `expected router to deny ${writeTool} on AGY`,
+        )
+      }
 
       // 1. Explorer denies manage_task, run_command, write_file (even with vendor namespace!)
       assert.equal(
@@ -688,27 +756,49 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       )
 
       // Minor #1: allowedSubagentTypes wired from role.delegation.allowedSubagents / allow
+      // Default has allow: ['*'] without allowedSubagents -> unrestricted (undefined) so custom roles work
       const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
       const compiledDefault = compiler.compileRole(defaultRole)
       const defaultPolicyPath = compiledDefault.writeSessionPolicy('conv-default-sub', workspaceDir)
       const defaultPolicy = JSON.parse(readFileSync(defaultPolicyPath, 'utf8')) as AgySessionHookPolicyFile
-      assert.deepEqual(defaultPolicy.allowedSubagentTypes, ['explorer', 'image-gen'])
+      assert.equal(defaultPolicy.allowedSubagentTypes, undefined)
       assert.equal(
         evaluateAgyPolicyDecision(defaultPolicy, {
+          name: 'invoke_subagent',
+          args: { TypeName: 'image-gen' },
+        }).decision,
+        'allow',
+      )
+
+      // Planner restricts allowedSubagentTypes strictly to ['explorer', 'reviewer']
+      const plannerRoleForSub = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
+      const compiledPlannerForSub = compiler.compileRole(plannerRoleForSub)
+      const plannerPolicyPath = compiledPlannerForSub.writeSessionPolicy('conv-planner-sub', workspaceDir)
+      const plannerPolicy = JSON.parse(readFileSync(plannerPolicyPath, 'utf8')) as AgySessionHookPolicyFile
+      assert.deepEqual(plannerPolicy.allowedSubagentTypes, ['explorer', 'reviewer'])
+      assert.equal(
+        evaluateAgyPolicyDecision(plannerPolicy, {
           name: 'invoke_subagent',
           args: { TypeName: 'explorer' },
         }).decision,
         'allow',
       )
       assert.equal(
-        evaluateAgyPolicyDecision(defaultPolicy, {
+        evaluateAgyPolicyDecision(plannerPolicy, {
+          name: 'invoke_subagent',
+          args: { TypeName: 'reviewer' },
+        }).decision,
+        'allow',
+      )
+      assert.equal(
+        evaluateAgyPolicyDecision(plannerPolicy, {
           name: 'invoke_subagent',
           args: { TypeName: 'default' },
         }).decision,
         'deny',
       )
       assert.equal(
-        evaluateAgyPolicyDecision(defaultPolicy, {
+        evaluateAgyPolicyDecision(plannerPolicy, {
           name: 'invoke_subagent',
           args: {},
         }).decision,
@@ -784,9 +874,12 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
     const workspaceDir = join(root, 'workspace')
     try {
       const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+      const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'router')!
+      const workerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'worker')!
       const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
       const plannerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
-      const imageGenRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'image-gen')!
+      const reviewerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'reviewer')!
+      const imageGenRole = USER_IMAGE_GEN_ROLE
       const deniedTerminalRole: MetisRoleSpec = {
         schemaVersion: 1,
         id: 'denied-terminal',
@@ -802,16 +895,22 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
 
       // SSOT predicates: shouldAttachMetisTerminal & shouldAttachMetisSearch
       assert.equal(shouldAttachMetisTerminal(defaultRole), true)
+      assert.equal(shouldAttachMetisTerminal(workerRole), true)
+      assert.equal(shouldAttachMetisTerminal(routerRole), false)
       assert.equal(shouldAttachMetisTerminal(explorerRole), false)
       assert.equal(shouldAttachMetisTerminal(plannerRole), false)
+      assert.equal(shouldAttachMetisTerminal(reviewerRole), false)
       assert.equal(shouldAttachMetisTerminal(imageGenRole), false)
       assert.equal(shouldAttachMetisTerminal(deniedTerminalRole), false)
 
-      // POSIX: terminal role skips metis-search; read-only search roles attach metis-search; image-gen skips both
+      // POSIX: terminal roles skip metis-search; read-only search roles attach metis-search; image-gen skips both
       assert.equal(shouldAttachMetisSearch(defaultRole, 'linux'), false)
       assert.equal(shouldAttachMetisSearch(defaultRole, 'darwin'), false)
+      assert.equal(shouldAttachMetisSearch(workerRole, 'linux'), false)
+      assert.equal(shouldAttachMetisSearch(routerRole, 'linux'), true)
       assert.equal(shouldAttachMetisSearch(explorerRole, 'linux'), true)
       assert.equal(shouldAttachMetisSearch(plannerRole, 'darwin'), true)
+      assert.equal(shouldAttachMetisSearch(reviewerRole, 'linux'), true)
       assert.equal(shouldAttachMetisSearch(deniedTerminalRole, 'linux'), true)
       assert.equal(shouldAttachMetisSearch(imageGenRole, 'linux'), false)
 
@@ -976,9 +1075,12 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
 
   it('Phase 2C: shouldAttachMetisAgents/shouldAttachMetisConfig, delegationBackend=metis-mcp eager attachment, and hook prefix preservation', () => {
     const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+    const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'router')!
     const plannerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
+    const workerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'worker')!
     const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
-    const imageGenRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'image-gen')!
+    const reviewerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'reviewer')!
+    const imageGenRole = USER_IMAGE_GEN_ROLE
     const emptyAllowRole: MetisRoleSpec = {
       ...defaultRole,
       id: 'empty-allow',
@@ -993,15 +1095,21 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
     }
 
     assert.equal(shouldAttachMetisAgents(defaultRole), true)
+    assert.equal(shouldAttachMetisAgents(routerRole), true)
     assert.equal(shouldAttachMetisAgents(plannerRole), true)
+    assert.equal(shouldAttachMetisAgents(workerRole), false)
     assert.equal(shouldAttachMetisAgents(explorerRole), false)
+    assert.equal(shouldAttachMetisAgents(reviewerRole), false)
     assert.equal(shouldAttachMetisAgents(imageGenRole), false)
     assert.equal(shouldAttachMetisAgents(emptyAllowRole), false)
     assert.equal(shouldAttachMetisAgents(messageOnlyRole), true)
 
     assert.equal(shouldAttachMetisConfig(defaultRole), true)
+    assert.equal(shouldAttachMetisConfig(routerRole), false)
     assert.equal(shouldAttachMetisConfig(plannerRole), false)
+    assert.equal(shouldAttachMetisConfig(workerRole), false)
     assert.equal(shouldAttachMetisConfig(explorerRole), false)
+    assert.equal(shouldAttachMetisConfig(reviewerRole), false)
     assert.equal(shouldAttachMetisConfig(imageGenRole), false)
 
     // Hook prefix preservation for metis-agents & metis-config

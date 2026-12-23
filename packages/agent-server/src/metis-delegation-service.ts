@@ -1181,6 +1181,9 @@ export class MetisDelegationService {
         }
       }
       resolvedTargetRoleId = targetRole.id
+      if (targetRole.delegation?.interaction === 'one_shot') {
+        mode = 'one_shot'
+      }
 
       // Enforce active children ceiling including synchronous in-flight reservations.
       const maxActiveChildren =

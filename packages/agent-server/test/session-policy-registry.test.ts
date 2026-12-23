@@ -268,6 +268,94 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
         })?.decision,
         'ask_strict',
       )
+
+      // Router role: ZERO write/shell/config tools on DSH, allows work_mutate (with compost ask_strict)
+      registry.bindSessionRole('dsh-router', { roleId: 'router', cwd })
+      const routerDenied = provider.getDeniedToolNames('dsh-router') ?? []
+      assert.ok(routerDenied.includes('write'))
+      assert.ok(routerDenied.includes('edit'))
+      assert.ok(routerDenied.includes('apply_patch'))
+      assert.ok(routerDenied.includes('bash'))
+      assert.ok(routerDenied.includes('config_read'))
+      assert.ok(routerDenied.includes('config_propose'))
+      assert.equal(
+        provider.evaluateTool('dsh-router', {
+          name: 'write',
+          arguments: { path: join(cwd, 'docs/guide.md') },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-router', {
+          name: 'bash',
+          arguments: { command: 'ls' },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-router', {
+          name: 'mcp__metis-work__work_mutate',
+          arguments: { op: 'advance', workId: 'wrk_1' },
+        })?.decision,
+        'allow',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-router', {
+          name: 'mcp__metis-work__work_mutate',
+          arguments: { op: 'compost', workId: 'wrk_1' },
+        })?.decision,
+        'ask_strict',
+      )
+
+      // Work OS fallback role synthesis: !allowWorkspaceWrite + work_mutate resolves router (zero write tools)
+      registry.setDshWorkPolicy('dsh-work-router-fallback', {
+        allowedMcpVerbs: ['work_query', 'work_recall', 'work_signal', 'work_mutate'],
+        allowWorkspaceWrite: false,
+      })
+      const routerFallbackCaps = provider.getSessionCapabilities('dsh-work-router-fallback') ?? []
+      assert.ok(routerFallbackCaps.includes('work.mutate'))
+      assert.ok(routerFallbackCaps.includes('ui.ask_user'))
+      assert.ok(routerFallbackCaps.includes('agents.delegate'))
+      assert.equal(routerFallbackCaps.includes('fs.write'), false)
+      assert.equal(routerFallbackCaps.includes('terminal.exec'), false)
+      assert.ok((provider.getDeniedToolNames('dsh-work-router-fallback') ?? []).includes('write'))
+      assert.equal(
+        provider.evaluateTool('dsh-work-router-fallback', {
+          name: 'write',
+          arguments: { path: join(cwd, 'src/a.ts') },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-work-router-fallback', {
+          name: 'mcp__metis-work__work_mutate',
+          arguments: { op: 'advance', workId: 'wrk_2' },
+        })?.decision,
+        'allow',
+      )
+
+      // Planner allows .metis/plans/spec.md and docs/guide.md, denies src/app.ts
+      assert.equal(
+        provider.evaluateTool('dsh-planner', {
+          name: 'write',
+          arguments: { path: join(cwd, '.metis/plans/spec.md') },
+        })?.decision,
+        'allow',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-planner', {
+          name: 'write',
+          arguments: { path: join(cwd, 'docs/guide.md') },
+        })?.decision,
+        'allow',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-planner', {
+          name: 'write',
+          arguments: { path: join(cwd, 'src/app.ts') },
+        })?.decision,
+        'deny',
+      )
     } finally {
       safeRemoveTree(metisHome)
     }

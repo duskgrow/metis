@@ -733,6 +733,7 @@
 }
 .st-field-grow {
   width: 100%;
+  min-width: 0;
 }
 .st-provider-actions {
   display: flex;
@@ -772,6 +773,11 @@
   background: var(--metis-bg-surface);
   font-size: 11px;
   color: var(--metis-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .st-pill.online {
   color: var(--metis-status-online);
@@ -799,6 +805,45 @@
 }
 .st-pill.offline {
   color: var(--metis-text-muted);
+}
+.st-pill.accent {
+  color: var(--metis-accent);
+  border-color: color-mix(in oklch, var(--metis-accent) 34%, transparent);
+  background: color-mix(in oklch, var(--metis-accent) 10%, transparent);
+}
+.st-pill.allow {
+  color: var(--metis-status-online);
+  border-color: color-mix(in oklch, var(--metis-status-online) 34%, transparent);
+  background: color-mix(in oklch, var(--metis-status-online) 10%, transparent);
+}
+.st-pill.ask {
+  color: var(--metis-status-working);
+  border-color: color-mix(
+    in oklch,
+    var(--metis-status-working) 34%,
+    transparent
+  );
+  background: color-mix(in oklch, var(--metis-status-working) 10%, transparent);
+}
+.st-pill.strict {
+  color: var(--metis-status-approval);
+  border-color: color-mix(
+    in oklch,
+    var(--metis-status-approval) 42%,
+    transparent
+  );
+  background: color-mix(
+    in oklch,
+    var(--metis-status-approval) 13%,
+    transparent
+  );
+  font-weight: 500;
+}
+.st-pill.danger {
+  color: var(--metis-status-danger);
+  border-color: color-mix(in oklch, var(--metis-status-danger) 40%, transparent);
+  background: color-mix(in oklch, var(--metis-status-danger) 12%, transparent);
+  font-weight: 500;
 }
 
 .st-pair-form {
@@ -2408,209 +2453,238 @@
   }
 }
 
-/* Roles & Permissions + Environment Settings Tabs */
-.st-roles-root,
-.st-env-root {
-  display: flex;
+/* Roles & Permissions Accordion & Shared PermissionRuleList */
+.st-role-head {
   flex-direction: column;
-  gap: 16px;
+  align-items: stretch;
+  gap: 3px;
+  text-align: left;
 }
-.st-role-title-row {
-  flex-wrap: wrap;
-}
-.st-role-id {
-  font-size: 11px;
-  color: var(--metis-text-muted);
-}
-.st-sandbox-pill.sandbox-read-only {
-  color: var(--metis-accent);
-  border-color: color-mix(in oklch, var(--metis-accent) 32%, transparent);
-  background: color-mix(in oklch, var(--metis-accent) 10%, transparent);
-}
-.st-sandbox-pill.sandbox-unrestricted {
-  color: var(--metis-status-danger);
-  border-color: color-mix(in oklch, var(--metis-status-danger) 35%, transparent);
-  background: color-mix(in oklch, var(--metis-status-danger) 10%, transparent);
-}
-.st-role-editor {
-  padding: 14px;
-  border-radius: 10px;
-  border: 1px solid var(--metis-border-subtle);
-  background: var(--metis-bg-surface);
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.st-role-editor-head {
+.st-role-head-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-.st-role-grid-2 {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px 12px;
-}
-.st-field {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
   min-width: 0;
 }
-.st-field-label {
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--metis-text-secondary);
-}
-.st-field-grow {
-  width: 100%;
-  min-width: 0;
-}
-.st-cap-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
-  gap: 6px;
-}
-.st-cap-check {
+.st-role-head-main {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 8px;
-  border-radius: 7px;
-  border: 1px solid var(--metis-border-hairline);
-  background: var(--metis-bg-canvas);
-  font-size: 12px;
-  color: var(--metis-text-secondary);
-  cursor: pointer;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.st-role-head-main .st-row-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   min-width: 0;
 }
-.st-cap-check.active {
-  border-color: color-mix(in oklch, var(--metis-accent) 44%, transparent);
-  background: color-mix(in oklch, var(--metis-accent) 9%, var(--metis-bg-canvas));
-  color: var(--metis-text-primary);
-}
-.st-cap-code {
-  margin-left: auto;
-  font-size: 10px;
+.st-role-chevron {
+  flex-shrink: 0;
   color: var(--metis-text-muted);
+}
+.st-role-slug {
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.st-role-head-desc {
+  padding-left: 19px;
+  font-size: 11.5px;
+  color: var(--metis-text-muted);
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.st-rules-editor-list {
+.st-role-inspect,
+.st-role-form {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
+  min-width: 0;
 }
-.st-rule-edit-card {
-  padding: 10px;
-  border-radius: 8px;
-  border: 1px solid var(--metis-border-hairline);
-  background: var(--metis-bg-canvas);
+.st-role-block,
+.st-role-disclosure {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
 }
-.st-rule-edit-card.redline {
-  border-color: color-mix(in oklch, var(--metis-status-danger) 28%, var(--metis-border-hairline));
+.st-role-disclosure {
+  padding-top: 6px;
+  border-top: 1px solid var(--metis-border-hairline);
 }
-.st-rule-edit-top,
-.st-rule-edit-bottom {
+.st-role-subhead {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--metis-text-secondary);
+}
+.st-role-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 14px;
+}
+.st-role-kv {
   display: flex;
-  align-items: center;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--metis-border-hairline);
+  min-width: 0;
+}
+.st-role-kv-k {
+  font-size: 11.5px;
+  color: var(--metis-text-muted);
+  flex-shrink: 0;
+}
+.st-role-kv-v {
+  font-size: 12px;
+  color: var(--metis-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.st-role-tag-wrap {
+  display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
 }
-.st-rule-cap-select {
-  min-width: 150px;
-}
-.st-rule-match-select {
-  min-width: 108px;
-}
-.st-effect-seg button.eff-allow.active {
-  color: var(--metis-status-online);
-}
-.st-effect-seg button.eff-ask.active {
-  color: var(--metis-status-approval);
-}
-.st-effect-seg button.eff-ask_strict.active,
-.st-effect-seg button.eff-deny.active {
-  color: var(--metis-status-danger);
-}
-.st-effect-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-.st-effect-badge.eff-allow {
-  color: var(--metis-status-online);
-  border-color: color-mix(in oklch, var(--metis-status-online) 34%, transparent);
-  background: color-mix(in oklch, var(--metis-status-online) 10%, transparent);
-}
-.st-effect-badge.eff-ask {
-  color: var(--metis-status-approval);
-  border-color: color-mix(in oklch, var(--metis-status-approval) 34%, transparent);
-  background: color-mix(in oklch, var(--metis-status-approval) 10%, transparent);
-}
-.st-effect-badge.eff-ask_strict {
-  color: var(--metis-status-approval);
-  border-color: color-mix(in oklch, var(--metis-status-danger) 36%, transparent);
-  background: color-mix(in oklch, var(--metis-status-danger) 10%, transparent);
-}
-.st-effect-badge.eff-deny {
-  color: var(--metis-status-danger);
-  border-color: color-mix(in oklch, var(--metis-status-danger) 40%, transparent);
-  background: color-mix(in oklch, var(--metis-status-danger) 13%, transparent);
-}
-.st-redline-lock-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  font-weight: 500;
-  color: var(--metis-status-danger);
-  border-color: color-mix(in oklch, var(--metis-status-danger) 42%, transparent);
-  background: color-mix(in oklch, var(--metis-status-danger) 12%, transparent);
-}
-.st-role-editor-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  padding-top: 4px;
-}
-.st-env-status-card {
-  padding: 10px 12px;
-  border-radius: 8px;
+.st-role-prompt-box {
+  padding: 8px 10px;
+  border-radius: 7px;
   border: 1px solid var(--metis-border-hairline);
-  background: var(--metis-bg-surface);
+  background: var(--metis-bg-code);
+  max-height: 240px;
+  overflow-y: auto;
+  min-width: 0;
+}
+.st-role-prompt-box .metis-code-surface-lines {
+  overflow-x: hidden;
+}
+.st-role-prompt-box .metis-code-surface-row {
+  min-width: 0;
+}
+.st-role-prompt-box .metis-code-surface-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.st-role-overlay-preview {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.st-role-overlay-edit {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--metis-border-hairline);
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
-.st-env-status-head {
+.st-defaults-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+}
+.st-default-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
-.st-env-path {
+.st-default-label {
+  font-size: 12px;
+  color: var(--metis-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.st-default-select {
+  min-width: 102px;
+  height: 26px;
+  font-size: 11.5px;
+  padding: 0 7px;
+}
+
+/* Shared PermissionRuleList (Resting 1-line summary + expandable edit drawer) */
+.st-rule-item {
+  border-bottom: 1px solid var(--metis-border-hairline);
+}
+.st-rule-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 0;
+  min-width: 0;
+}
+.st-rule-row-readonly {
+  border-bottom: 1px solid var(--metis-border-hairline);
+  justify-content: flex-start;
+}
+.st-rule-summary {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  text-align: left;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: 6px;
+}
+.st-rule-summary:hover {
+  background: var(--metis-bg-hover);
+}
+.st-rule-cap {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--metis-text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.st-rule-match {
   font-size: 11.5px;
   color: var(--metis-text-secondary);
-  word-break: break-all;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  max-width: 46%;
+  min-width: 0;
 }
-.st-env-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+.st-rule-reason {
+  font-size: 11.5px;
+  color: var(--metis-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 0;
 }
-.st-pill-warn {
-  color: var(--metis-status-approval);
-  border-color: color-mix(in oklch, var(--metis-status-approval) 36%, transparent);
-  background: color-mix(in oklch, var(--metis-status-approval) 11%, transparent);
+.st-rule-drawer {
+  padding: 10px 12px 12px;
+  margin-bottom: 8px;
+  border-radius: 7px;
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
 }
-@media (max-width: 720px) {
-  .st-role-grid-2 {
+.st-rule-match-select {
+  min-width: 104px;
+}
+@media (max-width: 680px) {
+  .st-role-kv-grid,
+  .st-defaults-grid {
     grid-template-columns: 1fr;
+  }
+  .st-role-head-top {
+    flex-wrap: wrap;
   }
 }

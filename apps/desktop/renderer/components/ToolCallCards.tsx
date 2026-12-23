@@ -2269,7 +2269,7 @@ function buildDiffRenderSegments(
   return segments;
 }
 
-function HighlightedDiffView({
+export function HighlightedDiffView({
   rows,
   languageOrPath,
   streaming = false,

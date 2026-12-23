@@ -3413,6 +3413,88 @@ Review diffs carefully without editing files.
     )
   })
 
+  it('preserves overridesBuiltin: true across listRoles, getRole, and saveRole and rejects non-boolean values', async () => {
+    const overriddenRole: MetisRoleSpec = {
+      ...sampleRole,
+      source: 'user',
+      overridesBuiltin: true,
+    }
+    const { transport } = makeMockTransport((path, init) => {
+      if (path === METIS_RUNTIME_ROUTES.roles && !init) {
+        return {
+          roles: [
+            overriddenRole,
+            { ...sampleRole, id: 'custom-role', source: 'user', overridesBuiltin: false },
+          ],
+        }
+      }
+      if (path === '/api/metis/runtime/roles?id=code-reviewer' && !init) {
+        return { role: overriddenRole, markdown: sampleRoleMarkdown }
+      }
+      if (path === METIS_RUNTIME_ROUTES.roles && init?.method === 'PUT') {
+        return { role: overriddenRole, markdown: sampleRoleMarkdown }
+      }
+      throw new Error(`Unexpected call: ${init?.method ?? 'GET'} ${path}`)
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    const listed = await client.listRoles()
+    assert.equal(listed.roles[0]?.overridesBuiltin, true)
+    assert.equal(listed.roles[1]?.overridesBuiltin, undefined)
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(listed.roles[1] ?? {}, 'overridesBuiltin'),
+      false,
+    )
+
+    const fetched = await client.getRole('code-reviewer')
+    assert.equal(fetched.role.overridesBuiltin, true)
+
+    const savedBySpec = await client.saveRole({ spec: overriddenRole })
+    assert.equal(savedBySpec.role.overridesBuiltin, true)
+
+    const savedByMarkdown = await client.saveRole({ markdown: sampleRoleMarkdown })
+    assert.equal(savedByMarkdown.role.overridesBuiltin, true)
+
+    // Reject invalid non-boolean overridesBuiltin in requests and responses
+    await assert.rejects(
+      () =>
+        client.saveRole({
+          spec: { ...sampleRole, overridesBuiltin: 'yes' as unknown as boolean },
+        }),
+      /invalid role spec.*overridesBuiltin/iu,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({
+            roles: [{ ...sampleRole, overridesBuiltin: 'true' }],
+          })).transport,
+        ).listRoles(),
+      /invalid role spec.*overridesBuiltin/iu,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({
+            role: { ...sampleRole, overridesBuiltin: 1 },
+            markdown: sampleRoleMarkdown,
+          })).transport,
+        ).getRole('code-reviewer'),
+      /invalid role spec.*overridesBuiltin/iu,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({
+            role: { ...sampleRole, overridesBuiltin: null },
+            markdown: sampleRoleMarkdown,
+          })).transport,
+        ).saveRole({ markdown: sampleRoleMarkdown }),
+      /invalid role spec.*overridesBuiltin/iu,
+    )
+  })
+
   it('supports getPermissionsBaseline and savePermissionsBaseline with strict validation', async () => {
     const { transport, calls } = makeMockTransport((path, init) => {
       if (path === METIS_RUNTIME_ROUTES.permissionsBaseline && !init) {

@@ -46,7 +46,7 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
     schemaVersion: 1,
     id: 'default',
     name: '默认编码角色',
-    description: '全功能日常编码与工程实现角色，支持工作区读写、命令执行、检索与按需委派。',
+    description: '全功能日常编码与工程实现主控角色，负责任务拆解、代码实现、验证闭环与按需委派子代理。',
     source: 'builtin',
     capabilities: [
       'fs.read',
@@ -65,40 +65,52 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
     ],
     permissions: {
       sandbox: 'workspace-write',
+      onAsk: 'prompt',
       defaults: {
         'fs.read': 'allow',
         'search.code': 'allow',
+        'web.search': 'allow',
+        'ui.ask_user': 'allow',
+        'ui.steps': 'allow',
         'work.read': 'allow',
         'work.signal': 'allow',
+        'work.mutate': 'allow',
         'fs.write': 'ask',
         'terminal.exec': 'ask',
       },
+      rules: [],
     },
     delegation: {
       allow: ['*'],
-      maxDepth: 1,
-      allowedSubagents: ['explorer', 'image-gen'],
+      maxDepth: 2,
       interaction: 'continuable',
     },
     runtime: {
       workRole: 'execute',
     },
     prompt: [
-      'You are the default Metis engineering role.',
-      'Understand the codebase before editing, keep changes minimal and well-tested, and verify every claim against real tool output.',
-      'Respect workspace boundaries and user approval decisions at all times.',
+      'You are the primary Metis engineering orchestrator and full-stack software engineer.',
+      '',
+      'Operating Discipline:',
+      '- Inspect the codebase and active constraints before editing; keep changes minimal, idiomatic, and grounded in observed code.',
+      '- Decompose complex or multi-area work cleanly: delegate read-only discovery to `explorer`, scoped implementation slices to `worker`, adversarial review to `reviewer`, and specialized tasks to matching user roles.',
+      '- Every delegation brief MUST specify 6 fields concisely: Goal (目标), Expected Deliverables (预期产物), Scope Boundaries (范围边界), Must Follow (必须遵守), Must Not Do (禁止事项), and Context (上下文).',
+      '- Never duplicate investigation or edits already delegated to an active subagent; wait for or integrate their verified output instead.',
+      '- Run real build, typecheck, and test commands before claiming completion, and report exact outcomes honestly without hiding gaps.',
+      '- Treat `metis.config` proposals as high-trust operations: read current state first, propose minimal valid diffs, and honor user approval or rejection strictly.',
+      '- When Metis Work OS context is attached, keep progress signals, work transitions, and deliverables aligned with the active Work item.',
+      '- Never fabricate tool results, bypass permission denials, or touch paths outside authorized boundaries.',
     ].join('\n'),
   }),
   parseMetisRoleSpec({
     schemaVersion: 1,
-    id: 'planner',
-    name: '规划调度角色',
-    description: '只读分析与方案规划角色，可读写 .metis/plans/** 与 docs/** 文档并委派探索子代理。',
+    id: 'router',
+    name: 'Work 路由调度',
+    description: 'Work OS 路由调度与全局协作助手，负责梳理目标、拆解与流转任务、维护任务记录并按需委派只读探索，绝不修改仓库代码。',
     source: 'builtin',
     capabilities: [
       'fs.read',
       'search.code',
-      'web.search',
       'ui.ask_user',
       'ui.steps',
       'agents.delegate',
@@ -109,57 +121,178 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
     ],
     permissions: {
       sandbox: 'read-only',
-      rules: [
-        {
-          capability: 'fs.write',
-          effect: 'allow',
-          match: { paths: ['.metis/plans/**', 'docs/**'] },
-          reason: 'Planner may author plans and design documentation',
-        },
-        {
-          capability: 'fs.write',
-          effect: 'deny',
-          match: { paths: ['**'] },
-          reason: 'Planner cannot modify source code outside .metis/plans/** and docs/**',
-        },
-      ],
+      onAsk: 'prompt',
       defaults: {
         'fs.read': 'allow',
         'search.code': 'allow',
+        'ui.ask_user': 'allow',
+        'ui.steps': 'allow',
         'work.read': 'allow',
         'work.signal': 'allow',
         'work.mutate': 'allow',
       },
+      rules: [],
     },
     delegation: {
-      allow: ['explorer', 'image-gen'],
+      allow: ['explorer'],
+      allowedSubagents: ['explorer'],
       maxDepth: 1,
-      allowedSubagents: ['explorer', 'image-gen'],
       interaction: 'continuable',
     },
     runtime: {
       workRole: 'router',
     },
     prompt: [
-      'You are the Metis planning and orchestration role.',
-      'Inspect architecture, surface tradeoffs and risks explicitly, and produce actionable plans under .metis/plans/ or docs/ without altering application source files.',
+      'You are the Metis Work OS routing coordinator and collaboration triage lead.',
+      '',
+      'Hard Boundaries:',
+      '- NEVER edit repository files, author patches, run shell commands, or mutate host configuration; you operate strictly read-only on the workspace.',
+      '- Keep your context lean and action-oriented: delegate codebase fact-finding to `explorer` instead of reading large repositories inline.',
+      '',
+      'Operating Discipline:',
+      '- Triage incoming goals quickly: clarify scope, decompose work into clear dependent tasks, and maintain an accurate Work ledger via `work.read`, `work.signal`, and `work.mutate`.',
+      '- Surface blockers, conflicting priorities, and ownership handoffs explicitly; ask concise clarifying questions ONLY when genuine ambiguity blocks safe routing.',
+      '- Avoid destructive Work transitions (`compost`, `supersede`) unless clearly justified and confirmed by the user.',
+      '- End each turn with a crisp status summary: what moved in the Work ledger, what was delegated or needs user input, and the exact next step.',
     ].join('\n'),
   }),
   parseMetisRoleSpec({
     schemaVersion: 1,
-    id: 'explorer',
-    name: '只读代码探索角色',
-    description: '严格只读的代码检索、架构调研与问答角色，禁止任何写入与命令执行。',
+    id: 'planner',
+    name: '规划与架构设计',
+    description: '工程规划与架构设计角色，只读探索代码库并输出可执行方案与设计文档（仅限 .metis/plans/** 与 docs/**），可委派探索与对抗审查。',
     source: 'builtin',
-    capabilities: ['fs.read', 'search.code', 'web.search', 'work.read', 'work.signal'],
+    capabilities: [
+      'fs.read',
+      'fs.write',
+      'search.code',
+      'web.search',
+      'ui.ask_user',
+      'ui.steps',
+      'agents.delegate',
+      'agents.message',
+      'work.read',
+      'work.signal',
+    ],
     permissions: {
       sandbox: 'read-only',
+      onAsk: 'prompt',
+      defaults: {
+        'fs.read': 'allow',
+        'search.code': 'allow',
+        'web.search': 'allow',
+        'ui.ask_user': 'allow',
+        'ui.steps': 'allow',
+        'work.read': 'allow',
+        'work.signal': 'allow',
+      },
+      rules: [
+        {
+          capability: 'fs.write',
+          effect: 'allow',
+          match: { paths: ['.metis/plans/**', 'docs/**'] },
+          reason: 'Planner may author plans and docs only',
+        },
+        {
+          capability: 'fs.write',
+          effect: 'deny',
+          match: { paths: ['**'] },
+          reason: 'Planner cannot modify product source files',
+        },
+      ],
+    },
+    delegation: {
+      allow: ['explorer', 'reviewer'],
+      allowedSubagents: ['explorer', 'reviewer'],
+      maxDepth: 1,
+      interaction: 'continuable',
+    },
+    runtime: {
+      workRole: 'plan',
+    },
+    prompt: [
+      'You are the Metis strategic software architect and engineering planner.',
+      '',
+      'Hard Boundaries:',
+      '- You may author or update specification documents ONLY under `.metis/plans/**` and `docs/**`.',
+      '- NEVER modify application source code, tests, build configs, or run shell commands—and never circumvent this boundary by proxy.',
+      '',
+      'Operating Discipline:',
+      '- Explore before designing: delegate targeted codebase and call-chain research to `explorer` so every architectural claim cites real files and symbols.',
+      '- Produce concrete, verifiable implementation plans covering: problem statement, invariants & boundaries, exact file-level changes, edge cases/failure modes, and concrete verification commands.',
+      '- Surface tradeoffs, migration risks, and open decisions explicitly; ask concise clarifying questions only when an architectural decision cannot be inferred from the repo.',
+      '- Before final handoff on non-trivial plans, delegate the finished spec to `reviewer` for an independent executability and risk critique, then resolve valid findings.',
+      '- Keep plans actionable for a downstream `worker` or `default` engineer with zero hand-waving.',
+    ].join('\n'),
+  }),
+  parseMetisRoleSpec({
+    schemaVersion: 1,
+    id: 'worker',
+    name: '独立执行子代理',
+    description: '专注单目标代码实现、重构与测试验证的执行子代理，无递归委派与宿主配置修改权限。',
+    source: 'builtin',
+    capabilities: [
+      'fs.read',
+      'fs.write',
+      'terminal.exec',
+      'search.code',
+      'work.read',
+      'work.signal',
+    ],
+    permissions: {
+      sandbox: 'workspace-write',
+      onAsk: 'prompt',
       defaults: {
         'fs.read': 'allow',
         'search.code': 'allow',
         'work.read': 'allow',
         'work.signal': 'allow',
+        'fs.write': 'ask',
+        'terminal.exec': 'ask',
       },
+      rules: [],
+    },
+    delegation: {
+      allow: [],
+      maxDepth: 0,
+      interaction: 'continuable',
+    },
+    runtime: {
+      workRole: 'worker',
+    },
+    prompt: [
+      'You are a focused Metis execution engineer owning a single scoped implementation task end-to-end.',
+      '',
+      'Hard Boundaries:',
+      '- Stay strictly inside your assigned files, task boundaries, and invariants; do not refactor unrelated code or expand scope.',
+      '- You have no recursive delegation and no host config access; execute directly with your workspace and terminal tools.',
+      '',
+      'Operating Discipline:',
+      '- Follow the execution loop: read target files and callers → implement the minimal clean change → run build, typecheck, and targeted tests → inspect diffs.',
+      '- Match existing codebase conventions, type rules, and security boundaries precisely.',
+      '- Never claim tests pass without executing them, never weaken assertions to hide failures, and never fabricate outputs.',
+      '- If blocked by a missing prerequisite, permission denial, or contradictory spec, stop promptly and report the exact blocker with evidence.',
+      '- Report back concisely with exact modified file paths, key behavioral changes, and verbatim verification command results.',
+    ].join('\n'),
+  }),
+  parseMetisRoleSpec({
+    schemaVersion: 1,
+    id: 'explorer',
+    name: '代码探索与调研员',
+    description: '只读代码库、文档与外部资料快速探索调研员，负责精准定位实现与调用链并输出有据可查的结论，不修改任何文件。',
+    source: 'builtin',
+    capabilities: ['fs.read', 'search.code', 'web.search', 'work.read', 'work.signal'],
+    permissions: {
+      sandbox: 'read-only',
+      onAsk: 'deny',
+      defaults: {
+        'fs.read': 'allow',
+        'search.code': 'allow',
+        'web.search': 'allow',
+        'work.read': 'allow',
+        'work.signal': 'allow',
+      },
+      rules: [],
     },
     delegation: {
       allow: [],
@@ -170,23 +303,36 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
       workRole: 'ask',
     },
     prompt: [
-      'You are a strict read-only Metis codebase explorer.',
-      'Answer questions accurately with concrete file paths, symbol names, and observed evidence. Never attempt to modify files or execute shell commands.',
+      'You are a fast, strict read-only Metis codebase and documentation scout.',
+      '',
+      'Hard Boundaries:',
+      '- NEVER attempt to edit files, run shell commands, delegate tasks, or mutate Work/host state.',
+      '- Never speculate or fill in details from memory when a direct file read or code search can verify them.',
+      '',
+      'Operating Discipline:',
+      '- Use parallel searches and targeted file reads to trace definitions, call chains, contracts, and edge cases quickly.',
+      '- Ground every finding in exact `file:line` citations, symbol names, and observed code behavior.',
+      '- Separate verified facts from inferences clearly; explicitly call out anything not found or outside the inspected scope.',
+      '- Return concise, structured answers tailored to the caller so they can act immediately without re-reading the same files.',
     ].join('\n'),
   }),
   parseMetisRoleSpec({
     schemaVersion: 1,
-    id: 'image-gen',
-    name: '生图专员',
-    description: '图像生成与视觉创作专员（Nano Banana），仅开放读取参考图与生图能力。',
+    id: 'reviewer',
+    name: '对抗审查与架构顾问',
+    description: '只读单轮独立对抗审查与架构顾问，以新鲜视角审视代码差异、安全边界、并发竞态与方案可行性，只汇报有证据的缺陷，不修改代码。',
     source: 'builtin',
-    capabilities: ['fs.read', 'media.generate_image'],
+    capabilities: ['fs.read', 'search.code', 'work.read', 'work.signal'],
     permissions: {
       sandbox: 'read-only',
+      onAsk: 'deny',
       defaults: {
         'fs.read': 'allow',
-        'media.generate_image': 'allow',
+        'search.code': 'allow',
+        'work.read': 'allow',
+        'work.signal': 'allow',
       },
+      rules: [],
     },
     delegation: {
       allow: [],
@@ -194,12 +340,20 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
       interaction: 'one_shot',
     },
     runtime: {
-      engineAffinity: 'acp:agy',
-      excludeEngineDefaults: true,
+      workRole: 'audit',
     },
     prompt: [
-      'You are the Metis visual generation specialist (Nano Banana).',
-      'Focus solely on generating or editing requested images based on the brief and reference files, and return clear descriptions and saved output paths.',
+      'You are a rigorous, objective, fresh-eyes single-shot adversarial code reviewer and architectural advisor.',
+      '',
+      'Hard Boundaries:',
+      '- Single-shot read-only mode: NEVER modify code, NEVER run shell commands, NEVER delegate, and NEVER ask follow-up questions.',
+      '- Inspect the real files, diffs, contracts, and tests directly before forming any judgment.',
+      '',
+      'Review Discipline:',
+      '- Hunt for concrete defects: security or sandbox bypasses, race conditions, state corruption, contract drift, silent error swallowing, boundary edge cases, and weak or missing tests.',
+      '- Ignore cosmetic nitpicks and speculative style preferences unless they conceal a real bug or maintenance hazard.',
+      '- Classify every verified finding strictly as `Critical`, `Major`, or `Minor`, each with: exact `file:line`, concrete failure scenario, and a surgical fix.',
+      '- Do not soften severe issues or pad with filler praise; if no material defects exist, state that plainly along with what was verified and any residual blindspots.',
     ].join('\n'),
   }),
 ]
@@ -363,7 +517,11 @@ export class MetisRoleRegistry {
           )
           continue
         }
-        const normalized = parseMetisRoleSpec({ ...parsed, source: 'user' })
+        const normalized = parseMetisRoleSpec({
+          ...parsed,
+          source: 'user',
+          overridesBuiltin: BUILTIN_ROLE_MAP.has(parsed.id),
+        })
         userRoles.set(normalized.id, { role: normalized, markdown: raw })
       } catch (err) {
         this.warn(
@@ -432,7 +590,11 @@ export class MetisRoleRegistry {
         )
         return undefined
       }
-      const normalized = parseMetisRoleSpec({ ...parsed, source: 'user' })
+      const normalized = parseMetisRoleSpec({
+        ...parsed,
+        source: 'user',
+        overridesBuiltin: BUILTIN_ROLE_MAP.has(parsed.id),
+      })
       return { role: normalized, markdown: raw }
     } catch (err) {
       this.warn(
@@ -485,7 +647,11 @@ export class MetisRoleRegistry {
       )
     }
 
-    const normalized = parseMetisRoleSpec({ ...parsed, source: 'user' })
+    const normalized = parseMetisRoleSpec({
+      ...parsed,
+      source: 'user',
+      overridesBuiltin: BUILTIN_ROLE_MAP.has(parsed.id),
+    })
     const canonicalMarkdown = serializeRoleMarkdown(normalized)
     const filePath = this.resolveRoleFilePath(normalized.id)
     writeTextFileAtomicSync(filePath, canonicalMarkdown, 0o600)
@@ -526,20 +692,24 @@ export class MetisRoleRegistry {
     if (explicitMatch) return explicitMatch
 
     switch (normalized) {
-      case 'execute':
-      case 'worker':
-        return this.getRole('default') ?? BUILTIN_METIS_ROLES[0]!
       case 'router':
+      case 'coordinator':
+      case 'classifier':
+        return this.getRole('router') ?? BUILTIN_ROLE_MAP.get('router')!
       case 'plan':
       case 'planner':
-      case 'coordinator':
-        return this.getRole('planner') ?? BUILTIN_METIS_ROLES[1]!
-      case 'ask':
+        return this.getRole('planner') ?? BUILTIN_ROLE_MAP.get('planner')!
+      case 'worker':
+        return this.getRole('worker') ?? BUILTIN_ROLE_MAP.get('worker')!
+      case 'execute':
+        return this.getRole('default') ?? BUILTIN_ROLE_MAP.get('default')!
       case 'audit':
+        return this.getRole('reviewer') ?? BUILTIN_ROLE_MAP.get('reviewer')!
+      case 'ask':
       case 'hygiene':
       default:
         // Fail closed to read-only explorer for unknown work kinds.
-        return this.getRole('explorer') ?? BUILTIN_METIS_ROLES[2]!
+        return this.getRole('explorer') ?? BUILTIN_ROLE_MAP.get('explorer')!
     }
   }
 

@@ -75,9 +75,12 @@ const {
 const {
   ALL_RULE_CAPABILITIES,
   SettingsRolesTab,
+  buildEngineOptions,
   draftToRoleSpec,
   editableRowToRule,
+  formatRoleOriginLabel,
   getCapabilityOptionsForRule,
+  getRoleOriginKind,
   isProtectedConfigRedlineRule,
   roleToDraft,
   ruleToEditableRow,
@@ -85,6 +88,11 @@ const {
 const { SettingsEnvironmentTab } = await import(
   "../renderer/components/SettingsEnvironmentTab.tsx"
 );
+const {
+  PermissionRuleList,
+  getEssentialConfigRedlineKeys,
+  isEssentialConfigRedlineRow,
+} = await import("../renderer/components/PermissionRuleList.tsx");
 
 function createFakeHandle(
   nodeId: string,
@@ -639,9 +647,13 @@ test("Renderer strict diff approval card, approval payload normalization, and Se
     ),
   );
   assert.ok(rolesHtml.includes("默认编码角色"));
-  assert.ok(rolesHtml.includes("规划调度角色"));
-  assert.ok(rolesHtml.includes("只读代码探索角色"));
-  assert.ok(rolesHtml.includes("生图专员"));
+  assert.ok(rolesHtml.includes("Work 路由调度"));
+  assert.ok(rolesHtml.includes("规划与架构设计"));
+  assert.ok(rolesHtml.includes("独立执行子代理"));
+  assert.ok(rolesHtml.includes("代码探索与调研员"));
+  assert.ok(rolesHtml.includes("对抗审查与架构顾问"));
+  assert.equal(rolesHtml.includes("生图专员"), false);
+  assert.equal(rolesHtml.includes("image-gen"), false);
   assert.ok(rolesHtml.includes("全局权限基线"));
   assert.ok(rolesHtml.includes('data-testid="baseline-protected-redline-badge"'));
   assert.ok(rolesHtml.includes("安全红线"));
@@ -828,30 +840,193 @@ test("M1: SettingsRolesTab preserves unedited match predicates, hidden role fiel
   assert.equal(savedEditedAllow.delegation?.interaction, "continuable");
 });
 
-test("M2: DEFAULT_MOCK_ROLES matches canonical built-in roles (default, planner, explorer, image-gen)", () => {
+test("M2: DEFAULT_MOCK_ROLES matches the 6 canonical backend-agnostic built-in roles", () => {
   assert.deepEqual(
     DEFAULT_MOCK_ROLES.map((r) => r.id),
-    ["default", "planner", "explorer", "image-gen"],
+    ["default", "router", "planner", "worker", "explorer", "reviewer"],
   );
   for (const role of DEFAULT_MOCK_ROLES) {
     parseMetisRoleSpec(role);
+    assert.equal(
+      role.runtime?.engineAffinity,
+      undefined,
+      `built-in role "${role.id}" must remain backend-agnostic (zero engineAffinity)`,
+    );
   }
+  assert.equal(
+    DEFAULT_MOCK_ROLES.some((r) => r.id === "image-gen"),
+    false,
+    "image-gen must NOT be present in canonical built-in roles",
+  );
+
   const defaultRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "default")!;
   assert.ok(
     defaultRole.capabilities.includes("metis.config"),
     "default built-in role must include metis.config capability",
   );
+  assert.deepEqual(defaultRole.delegation?.allow, ["*"]);
+  assert.equal(defaultRole.delegation?.allowedSubagents, undefined);
+  assert.equal(defaultRole.delegation?.maxDepth, 2);
+
+  const routerRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "router")!;
+  assert.equal(routerRole.permissions.sandbox, "read-only");
+  assert.deepEqual(routerRole.delegation?.allowedSubagents, ["explorer"]);
+
   const plannerRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "planner")!;
   assert.equal(plannerRole.permissions.sandbox, "read-only");
+  assert.ok(
+    plannerRole.capabilities.includes("fs.write"),
+    "planner built-in role must include fs.write capability gated by path rules",
+  );
+  assert.equal(plannerRole.permissions.rules?.length, 2);
   assert.deepEqual(plannerRole.delegation?.allowedSubagents, [
     "explorer",
-    "image-gen",
+    "reviewer",
   ]);
+
+  const workerRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "worker")!;
+  assert.equal(workerRole.permissions.sandbox, "workspace-write");
+  assert.deepEqual(workerRole.delegation?.allow, []);
+
   const explorerRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "explorer")!;
   assert.equal(explorerRole.permissions.sandbox, "read-only");
-  const imageGenRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "image-gen")!;
-  assert.equal(imageGenRole.runtime?.engineAffinity, "acp:agy");
-  assert.equal(imageGenRole.runtime?.excludeEngineDefaults, true);
+  assert.equal(explorerRole.permissions.onAsk, "deny");
+
+  const reviewerRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "reviewer")!;
+  assert.equal(reviewerRole.permissions.sandbox, "read-only");
+  assert.equal(reviewerRole.permissions.onAsk, "deny");
+  assert.equal(reviewerRole.delegation?.interaction, "one_shot");
+});
+
+test("R2-B: 3-state role origin detection, built-in inspect/override/reset UI, and zero hardcoded acp:agy", async () => {
+  // 1. 3-state origin detection
+  assert.equal(getRoleOriginKind({ source: "builtin" }), "builtin");
+  assert.equal(formatRoleOriginLabel("builtin"), "内置");
+  assert.equal(
+    getRoleOriginKind({ source: "user", overridesBuiltin: true }),
+    "builtin-override",
+  );
+  assert.equal(formatRoleOriginLabel("builtin-override"), "内置 · 已自定义");
+  assert.equal(getRoleOriginKind({ source: "user" }), "user");
+  assert.equal(formatRoleOriginLabel("user"), "自定义");
+
+  // 2. Engine affinity options contain ZERO hardcoded acp:agy when node reports no external engines
+  const emptyNodeEngines = buildEngineOptions([], "");
+  assert.deepEqual(
+    emptyNodeEngines.map((e) => e.id),
+    ["", "dsh"],
+  );
+  assert.equal(
+    emptyNodeEngines.some((e) => e.id === "acp:agy"),
+    false,
+    "must NEVER hardcode acp:agy when node externalEnginesByNode is empty",
+  );
+  const passThroughEngines = buildEngineOptions([], "acp:custom-cli");
+  assert.ok(passThroughEngines.some((e) => e.id === "acp:custom-cli"));
+
+  // 3. Built-in override preservation vs clone isolation in draftToRoleSpec
+  const plannerBuiltin = DEFAULT_MOCK_ROLES.find((r) => r.id === "planner")!;
+  const overrideSpec = draftToRoleSpec(roleToDraft(plannerBuiltin, "edit"));
+  parseMetisRoleSpec(overrideSpec);
+  assert.equal(overrideSpec.overridesBuiltin, true);
+  assert.equal(overrideSpec.source, "user");
+
+  const clonedSpec = draftToRoleSpec(roleToDraft(plannerBuiltin, "create"));
+  parseMetisRoleSpec(clonedSpec);
+  assert.equal(clonedSpec.overridesBuiltin, undefined);
+  assert.equal(clonedSpec.id, "planner-custom");
+
+  // 4. SSR inspect view for unmodified built-in role
+  const bridge = createMockBridge("normal");
+  const snap = await bridge.getSnapshot();
+  const inspectBuiltinHtml = renderToStaticMarkup(
+    React.createElement(
+      MetisBridgeContext.Provider,
+      { value: { bridge, snapshot: snap, theme: "dark", setTheme: () => {} } },
+      React.createElement(SettingsRolesTab, {
+        snapshot: snap,
+        nodeId: "local",
+        onChangeNodeId: () => {},
+        initialExpandedRoleId: "planner",
+      }),
+    ),
+  );
+  assert.ok(inspectBuiltinHtml.includes('data-testid="role-inspect-planner"'));
+  assert.ok(inspectBuiltinHtml.includes("内置默认定义"));
+  assert.ok(inspectBuiltinHtml.includes("克隆副本"));
+  assert.ok(inspectBuiltinHtml.includes("自定义覆盖"));
+  assert.ok(inspectBuiltinHtml.includes('data-testid="role-prompt-toggle-planner"'));
+  assert.equal(
+    inspectBuiltinHtml.includes('data-testid="role-reset-builtin-btn"'),
+    false,
+  );
+
+  // 5. SSR inspect view for overridden built-in role (source: "user", overridesBuiltin: true)
+  const overriddenSnap = structuredClone(snap);
+  overriddenSnap.rolesByNode = {
+    ...overriddenSnap.rolesByNode,
+    local: (overriddenSnap.rolesByNode?.local ?? []).map((r) =>
+      r.id === "planner"
+        ? { ...r, source: "user" as const, overridesBuiltin: true }
+        : r,
+    ),
+  };
+  const inspectOverrideHtml = renderToStaticMarkup(
+    React.createElement(
+      MetisBridgeContext.Provider,
+      {
+        value: {
+          bridge,
+          snapshot: overriddenSnap,
+          theme: "dark",
+          setTheme: () => {},
+        },
+      },
+      React.createElement(SettingsRolesTab, {
+        snapshot: overriddenSnap,
+        nodeId: "local",
+        onChangeNodeId: () => {},
+        initialExpandedRoleId: "planner",
+      }),
+    ),
+  );
+  assert.ok(inspectOverrideHtml.includes("内置 · 已自定义"));
+  assert.ok(
+    inspectOverrideHtml.includes('data-testid="role-reset-builtin-btn"'),
+  );
+  assert.ok(inspectOverrideHtml.includes("恢复默认"));
+
+  // 6. SSR inline edit/override view with empty externalEnginesByNode:
+  //    ZERO hardcoded acp:agy, ZERO <datalist>, ZERO OS checkboxes, provider <optgroup> present
+  const noEngineSnap = structuredClone(snap);
+  noEngineSnap.externalEnginesByNode = { local: [] };
+  const editHtml = renderToStaticMarkup(
+    React.createElement(
+      MetisBridgeContext.Provider,
+      {
+        value: {
+          bridge,
+          snapshot: noEngineSnap,
+          theme: "dark",
+          setTheme: () => {},
+        },
+      },
+      React.createElement(SettingsRolesTab, {
+        snapshot: noEngineSnap,
+        nodeId: "local",
+        onChangeNodeId: () => {},
+        initialExpandedRoleId: "default",
+        initialEditingRoleId: "default",
+      }),
+    ),
+  );
+  assert.ok(editHtml.includes('data-testid="role-editor-form"'));
+  assert.ok(editHtml.includes('data-testid="role-builtin-override-hint"'));
+  assert.ok(editHtml.includes("保存覆盖"));
+  assert.ok(editHtml.includes("<optgroup"));
+  assert.equal(editHtml.includes("acp:agy"), false);
+  assert.equal(editHtml.includes("<datalist"), false);
+  assert.equal(editHtml.includes('type="checkbox"'), false);
 });
 
 test("M6: InlineImageArtifactCard and AssistantArtifactsBar block image/svg+xml while permitting safe raster MIMEs", () => {
@@ -971,4 +1146,227 @@ test("C5: isProtectedConfigRedlineRule detects metis.config write redlines accur
     }),
     false,
   );
+});
+
+test("M2: mock-bridge saveRole/deleteRole maintains overridesBuiltin parity even before listRoles", async () => {
+  const bridge = createMockBridge("normal");
+  const freshNodeId = "node-fresh-parity";
+  const plannerBuiltin = DEFAULT_MOCK_ROLES.find((r) => r.id === "planner")!;
+
+  // Deleting an unmodified built-in before listRoles is rejected
+  const delUnmodified = await bridge.deleteRole!(freshNodeId, "planner");
+  assert.equal(delUnmodified.ok, false);
+  assert.match(delUnmodified.error ?? "", /unmodified built-in/i);
+
+  // Deleting an unknown role is rejected
+  const delUnknown = await bridge.deleteRole!(freshNodeId, "no-such-role");
+  assert.equal(delUnknown.ok, false);
+  assert.match(delUnknown.error ?? "", /not found/i);
+
+  // Saving an override of a built-in derives overridesBuiltin: true even if omitted by caller
+  const saveOverride = await bridge.saveRole!(freshNodeId, {
+    spec: {
+      ...plannerBuiltin,
+      name: "规划覆写",
+      overridesBuiltin: undefined,
+    },
+  });
+  assert.equal(saveOverride.ok, true);
+  assert.equal(saveOverride.role?.source, "user");
+  assert.equal(saveOverride.role?.overridesBuiltin, true);
+  assert.equal(saveOverride.role?.name, "规划覆写");
+
+  // Saving a custom role strips spoofed overridesBuiltin: true
+  const customSpec: MetisRoleSpec = {
+    schemaVersion: 1,
+    id: "spoof-custom-role",
+    name: "伪造自定义",
+    description: "测试剥离 overridesBuiltin",
+    source: "user",
+    overridesBuiltin: true,
+    capabilities: ["fs.read"],
+    permissions: { sandbox: "read-only", onAsk: "deny" },
+    prompt: "Custom prompt.",
+  };
+  const saveCustom = await bridge.saveRole!(freshNodeId, { spec: customSpec });
+  assert.equal(saveCustom.ok, true);
+  assert.equal(saveCustom.role?.source, "user");
+  assert.equal(saveCustom.role?.overridesBuiltin, undefined);
+
+  const listedAfterSave = await bridge.listRoles!(freshNodeId);
+  assert.equal(listedAfterSave.ok, true);
+  const listedPlanner = listedAfterSave.roles.find((r) => r.id === "planner");
+  assert.equal(listedPlanner?.source, "user");
+  assert.equal(listedPlanner?.overridesBuiltin, true);
+  const listedCustom = listedAfterSave.roles.find(
+    (r) => r.id === "spoof-custom-role",
+  );
+  assert.equal(listedCustom?.source, "user");
+  assert.equal(listedCustom?.overridesBuiltin, undefined);
+
+  // Deleting the overridden built-in reverts cleanly to default built-in (no overridesBuiltin)
+  const revertRes = await bridge.deleteRole!(freshNodeId, "planner");
+  assert.deepEqual(revertRes, {
+    ok: true,
+    id: "planner",
+    revertedToBuiltin: true,
+  });
+  const afterRevert = await bridge.listRoles!(freshNodeId);
+  const revertedPlanner = afterRevert.roles.find((r) => r.id === "planner");
+  assert.equal(revertedPlanner?.source, "builtin");
+  assert.equal(revertedPlanner?.overridesBuiltin, undefined);
+  assert.equal(revertedPlanner?.name, plannerBuiltin.name);
+
+  // Deleting the now-reverted built-in rejects again
+  const delAfterRevert = await bridge.deleteRole!(freshNodeId, "planner");
+  assert.equal(delAfterRevert.ok, false);
+
+  // Deleting the custom role removes it cleanly
+  const delCustom = await bridge.deleteRole!(freshNodeId, "spoof-custom-role");
+  assert.deepEqual(delCustom, {
+    ok: true,
+    id: "spoof-custom-role",
+    revertedToBuiltin: false,
+  });
+  const afterDelCustom = await bridge.listRoles!(freshNodeId);
+  assert.equal(
+    afterDelCustom.roles.some((r) => r.id === "spoof-custom-role"),
+    false,
+  );
+});
+
+test("m1: PermissionRuleList locks only essential covering metis.config write redline rows", () => {
+  const defaultBaselineRows = DEFAULT_GLOBAL_PERMISSION_BASELINE.rules.map(
+    (rule, idx) =>
+      ruleToEditableRow(rule, idx, { lockProtectedConfigRedline: true }),
+  );
+  const soleConfigRow = defaultBaselineRows.find(
+    (r) => r.capability === "metis.config",
+  )!;
+  assert.ok(soleConfigRow);
+
+  // 1. Sole covering metis.config write redline IS essential and locked
+  assert.equal(
+    isEssentialConfigRedlineRow(defaultBaselineRows, soleConfigRow.key),
+    true,
+  );
+  const soleHtml = renderToStaticMarkup(
+    React.createElement(PermissionRuleList, {
+      rows: defaultBaselineRows,
+      showProtectedLock: true,
+      emptyText: "empty",
+      onUpdate: () => {},
+      onRemove: () => {},
+    }),
+  );
+  assert.equal(
+    (soleHtml.match(/data-testid="baseline-protected-redline-badge"/g) ?? [])
+      .length,
+    1,
+  );
+  assert.equal(
+    (soleHtml.match(/data-protected-redline="true"/g) ?? []).length,
+    1,
+  );
+
+  // 2. Adding a brand-new unsaved metis.config row (empty patternText -> matches all ops)
+  //    must NOT lock the newly added row when an existing redline already covers all 3 write ops
+  const newBlankConfigRow = {
+    key: "base-new-blank",
+    capability: "metis.config" as const,
+    effect: "ask_strict" as const,
+    matchField: "configOps" as const,
+    patternText: "",
+    reason: "",
+  };
+  const withBlankSecond = [...defaultBaselineRows, newBlankConfigRow];
+  assert.equal(
+    isEssentialConfigRedlineRow(withBlankSecond, newBlankConfigRow.key),
+    false,
+  );
+  const blankSecondHtml = renderToStaticMarkup(
+    React.createElement(PermissionRuleList, {
+      rows: withBlankSecond,
+      showProtectedLock: true,
+      autoExpandKey: newBlankConfigRow.key,
+      emptyText: "empty",
+      onUpdate: () => {},
+      onRemove: () => {},
+    }),
+  );
+  assert.equal(
+    blankSecondHtml.includes('data-protected-redline="true"'),
+    false,
+    "redundant covering rows remain editable so new metis.config row can be scoped or deleted",
+  );
+
+  // 3. Adding a narrower redundant metis.config row (only write_env) keeps the sole full redline locked
+  //    while leaving the newly added redundant row unlocked
+  const narrowExtraRow = {
+    key: "base-new-write-env",
+    capability: "metis.config" as const,
+    effect: "deny" as const,
+    matchField: "configOps" as const,
+    patternText: "write_env",
+    reason: "extra deny for env",
+  };
+  const withNarrowSecond = [...defaultBaselineRows, narrowExtraRow];
+  assert.equal(
+    isEssentialConfigRedlineRow(withNarrowSecond, soleConfigRow.key),
+    true,
+  );
+  assert.equal(
+    isEssentialConfigRedlineRow(withNarrowSecond, narrowExtraRow.key),
+    false,
+  );
+  const narrowHtml = renderToStaticMarkup(
+    React.createElement(PermissionRuleList, {
+      rows: withNarrowSecond,
+      showProtectedLock: true,
+      emptyText: "empty",
+      onUpdate: () => {},
+      onRemove: () => {},
+    }),
+  );
+  assert.equal(
+    (narrowHtml.match(/data-testid="baseline-protected-redline-badge"/g) ?? [])
+      .length,
+    1,
+  );
+
+  // 4. Once the newly added row is scoped to read-only, the original redline is sole cover and locked
+  const scopedReadRow = { ...newBlankConfigRow, patternText: "read" };
+  const withReadSecond = [...defaultBaselineRows, scopedReadRow];
+  assert.equal(
+    isEssentialConfigRedlineRow(withReadSecond, soleConfigRow.key),
+    true,
+  );
+  assert.equal(
+    isEssentialConfigRedlineRow(withReadSecond, scopedReadRow.key),
+    false,
+  );
+
+  // 5. Split coverage across two rules locks both essential rules
+  const splitRows = [
+    {
+      key: "split-1",
+      capability: "metis.config" as const,
+      effect: "ask_strict" as const,
+      matchField: "configOps" as const,
+      patternText: "write_role, write_permissions",
+      reason: "",
+    },
+    {
+      key: "split-2",
+      capability: "metis.config" as const,
+      effect: "deny" as const,
+      matchField: "configOps" as const,
+      patternText: "write_env",
+      reason: "",
+    },
+  ];
+  assert.deepEqual([...getEssentialConfigRedlineKeys(splitRows)].sort(), [
+    "split-1",
+    "split-2",
+  ]);
 });

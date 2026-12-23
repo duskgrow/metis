@@ -2588,75 +2588,8 @@
   font-size: 11px;
   color: var(--metis-text-muted);
 }
-.msg-artifact-image-grid {
-  width: 100%;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 2px;
-}
-.msg-artifact-image-card {
-  max-width: min(320px, 100%);
-  border-radius: 9px;
-  border: 1px solid var(--metis-border-subtle);
-  background: var(--metis-bg-surface);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  box-shadow: var(--metis-surface-highlight);
-}
-.msg-artifact-image-thumb-btn {
-  padding: 6px;
-  background: var(--metis-bg-code);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: zoom-in;
-}
-.msg-artifact-image-thumb {
-  display: block;
-  max-width: 100%;
-  max-height: 200px;
-  width: auto;
-  height: auto;
-  border-radius: 5px;
-  object-fit: contain;
-}
-.msg-artifact-image-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 9px;
-  border-top: 1px solid var(--metis-border-hairline);
-}
-.msg-artifact-image-title {
-  min-width: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--metis-text-secondary);
-}
-.msg-artifact-image-inspect-btn {
-  flex-shrink: 0;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: 5px;
-  font-size: 11px;
-  color: var(--metis-text-secondary);
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  transition:
-    background-color 95ms ease,
-    color 95ms ease;
-}
-.msg-artifact-image-inspect-btn:hover,
-.msg-artifact-image-inspect-btn:focus-visible {
-  background: var(--metis-bg-hover);
-  color: var(--metis-text-primary);
+.msg-artifacts-bar > .msg-media-grid {
+  flex-basis: 100%;
 }
 @media (prefers-reduced-motion: reduce) {
   .msg-artifact-pill,

@@ -2607,6 +2607,9 @@
 .composer-suggest-desc {
   width: 100%;
   text-align: left;
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  line-height: 1.35;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2662,61 +2665,7 @@
   background: var(--metis-bg-hover);
   color: var(--metis-text-primary);
 }
-.composer-chip.perm-default > svg {
-  color: var(--metis-text-muted);
-  flex-shrink: 0;
-  transition: color 95ms ease;
-}
-.composer-chip.perm-default:hover:not(:disabled) > svg {
-  color: var(--metis-text-secondary);
-}
-.composer-chip.perm-plan,
-.composer-chip.perm-auto-edit,
-.composer-chip.danger,
-.composer-chip.perm-full-access {
-  gap: 6px;
-}
-.composer-chip.perm-plan > svg,
-.composer-chip.perm-auto-edit > svg,
-.composer-chip.danger > svg,
-.composer-chip.perm-full-access > svg {
-  display: none;
-}
-.composer-chip.perm-plan::before,
-.composer-chip.perm-auto-edit::before,
-.composer-chip.danger::before,
-.composer-chip.perm-full-access::before {
-  content: "";
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-.composer-chip.perm-plan::before {
-  background: var(--metis-accent);
-}
-.composer-chip.perm-auto-edit::before {
-  background: var(--metis-status-working);
-}
-.composer-chip.danger,
-.composer-chip.perm-full-access {
-  background: color-mix(in oklch, var(--metis-status-danger) 7%, transparent);
-  color: color-mix(
-    in oklch,
-    var(--metis-status-danger) 88%,
-    var(--metis-text-primary)
-  );
-}
-.composer-chip.danger::before,
-.composer-chip.perm-full-access::before {
-  background: var(--metis-status-danger);
-}
-.composer-chip.danger:hover:not(:disabled),
-.composer-chip.perm-full-access:hover:not(:disabled) {
-  background: color-mix(in oklch, var(--metis-status-danger) 12%, transparent);
-  color: var(--metis-status-danger);
-}
-@keyframes metis-perm-chip-pulse {
+@keyframes metis-role-chip-pulse {
   0% {
     box-shadow: 0 0 0 0
       color-mix(in oklch, var(--metis-accent) 42%, transparent);
@@ -2728,54 +2677,9 @@
   }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .composer-chip.perm-pulse {
-    animation: metis-perm-chip-pulse 240ms ease-out;
+  .composer-chip.role-pulse {
+    animation: metis-role-chip-pulse 240ms ease-out;
   }
-}
-.perm-popover {
-  min-width: 265px;
-}
-.perm-popover-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.perm-kbd-hint {
-  font-size: 10px;
-  font-weight: 500;
-  color: var(--metis-text-muted);
-  opacity: 0.85;
-}
-.perm-item {
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-}
-.perm-item-head {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-weight: 500;
-}
-.perm-item-desc {
-  font-size: 11px;
-  color: var(--metis-text-muted);
-  line-height: 1.35;
-}
-.perm-confirm-box {
-  margin-top: 4px;
-  padding: 8px;
-  border-radius: 7px;
-  border: 1px solid
-    color-mix(in oklch, var(--metis-status-danger) 40%, transparent);
-  background: color-mix(in oklch, var(--metis-status-danger) 10%, transparent);
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  font-size: 11.5px;
 }
 .composer-action-btn {
   height: 28px;
@@ -2785,19 +2689,6 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-.perm-risk-tag {
-  font-size: 10.5px;
-  color: var(--metis-status-danger);
-}
-.perm-confirm-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 6px;
-}
-.perm-confirm-actions button {
-  height: 24px;
-  font-size: 11.5px;
 }
 
 /* Decoupled Model Picker & Effort Picker */
@@ -4635,6 +4526,20 @@
   flex-shrink: 0;
 }
 
+.media-lightbox-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.media-lightbox-inspect-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+
 .media-lightbox-close {
   flex-shrink: 0;
 }
@@ -5509,20 +5414,47 @@ button.thread-extra-dirs-pill:hover {
   white-space: nowrap;
 }
 
-/* Composer Role Selector & Revocable Session Grants */
+/* Composer RolePicker & Frameless Session Grants */
 .composer-chip.role-chip {
-  max-width: 152px;
+  max-width: 156px;
   gap: 5px;
+  min-width: 0;
 }
-.composer-chip.role-chip.locked {
-  cursor: default;
-  color: var(--metis-text-secondary);
-  background: color-mix(in oklch, var(--metis-bg-surface) 75%, transparent);
-  border-color: var(--metis-border-hairline);
+.composer-chip.role-chip.is-unrestricted {
+  color: color-mix(
+    in oklch,
+    var(--metis-status-danger) 85%,
+    var(--metis-text-primary)
+  );
 }
-.composer-chip.role-chip.locked:hover {
-  background: color-mix(in oklch, var(--metis-bg-surface) 75%, transparent);
+.composer-chip.role-chip.is-unrestricted:hover:not(:disabled),
+.composer-chip.role-chip.is-unrestricted[aria-expanded="true"] {
+  background: color-mix(in oklch, var(--metis-status-danger) 10%, transparent);
+  color: var(--metis-status-danger);
+}
+.role-chip-icon,
+.role-chip-lock {
+  color: var(--metis-text-muted);
+  flex-shrink: 0;
+  transition: color 95ms ease;
+}
+.composer-chip.role-chip:hover:not(:disabled) .role-chip-icon,
+.composer-chip.role-chip[aria-expanded="true"] .role-chip-icon,
+.composer-chip.role-chip:hover:not(:disabled) .role-chip-lock,
+.composer-chip.role-chip[aria-expanded="true"] .role-chip-lock {
   color: var(--metis-text-secondary);
+}
+.role-chip-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.role-chip-dot.sandbox-read-only {
+  background: var(--metis-accent);
+}
+.role-chip-dot.sandbox-unrestricted {
+  background: var(--metis-status-danger);
 }
 .role-chip-label {
   min-width: 0;
@@ -5530,9 +5462,22 @@ button.thread-extra-dirs-pill:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.role-popover {
-  min-width: 272px;
-  max-width: min(336px, calc(100vw - 32px));
+.popover-menu.role-popover {
+  min-width: 268px;
+  max-width: min(332px, calc(100vw - 32px));
+  padding: 5px;
+  gap: 2px;
+  outline: none;
+}
+.popover-menu.role-popover-readonly {
+  padding: 10px;
+  gap: 6px;
+}
+.role-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 .role-popover-list {
   max-height: 248px;
@@ -5541,30 +5486,68 @@ button.thread-extra-dirs-pill:hover {
   flex-direction: column;
   gap: 2px;
 }
+.role-option {
+  align-items: center;
+  padding: 6px 8px;
+  gap: 10px;
+}
+.role-option-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.role-option-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.role-option-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--metis-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.role-option-desc {
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  line-height: 1.35;
+}
 .role-sandbox-badge {
   font-size: 10px;
   font-weight: 500;
-  padding: 1px 6px;
-  border-radius: 5px;
-  border: 1px solid var(--metis-border-hairline);
-  background: var(--metis-bg-surface);
-  color: var(--metis-text-secondary);
+  line-height: 1.2;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in oklch, var(--metis-text-primary) 4.5%, transparent);
+  color: var(--metis-text-muted);
   flex-shrink: 0;
 }
 .role-sandbox-badge.sandbox-read-only {
   color: var(--metis-accent);
-  border-color: color-mix(in oklch, var(--metis-accent) 32%, transparent);
   background: color-mix(in oklch, var(--metis-accent) 10%, transparent);
 }
 .role-sandbox-badge.sandbox-unrestricted {
   color: var(--metis-status-danger);
-  border-color: color-mix(in oklch, var(--metis-status-danger) 35%, transparent);
   background: color-mix(in oklch, var(--metis-status-danger) 10%, transparent);
 }
-.role-popover-footer {
-  margin-top: 4px;
-  padding-top: 4px;
-  border-top: 1px solid var(--metis-border-hairline);
+.role-readonly-desc {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--metis-text-secondary);
+}
+.role-readonly-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  padding: 2px 0;
 }
 .role-manage-link {
   width: 100%;
@@ -5573,47 +5556,68 @@ button.thread-extra-dirs-pill:hover {
   color: var(--metis-text-secondary);
   font-size: 11.5px;
 }
+
 .composer-chip.grants-chip {
+  height: 26px;
+  min-width: 26px;
+  padding: 0 6px;
   gap: 4px;
-  color: var(--metis-status-online);
-  border-color: color-mix(in oklch, var(--metis-status-online) 34%, transparent);
-  background: color-mix(in oklch, var(--metis-status-online) 9%, transparent);
   white-space: nowrap;
   flex-shrink: 0;
 }
-.composer-chip.grants-chip:hover:not(:disabled) {
-  background: color-mix(in oklch, var(--metis-status-online) 16%, transparent);
+.grants-chip-icon {
   color: var(--metis-status-online);
+  flex-shrink: 0;
+  transition: color 95ms ease;
 }
-.grants-popover {
-  min-width: 268px;
-  max-width: min(340px, calc(100vw - 32px));
+.grants-chip-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--metis-text-secondary);
+}
+.composer-chip.grants-chip:hover:not(:disabled) .grants-chip-count,
+.composer-chip.grants-chip.active .grants-chip-count {
+  color: var(--metis-text-primary);
+}
+.popover-menu.grants-popover {
+  width: 280px;
+  max-width: min(332px, calc(100vw - 32px));
+  padding: 10px;
+  gap: 8px;
+}
+.grants-head-count {
+  font-size: 11px;
+  color: var(--metis-text-muted);
 }
 .grants-popover-list {
   max-height: 220px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
 }
-.grants-popover-row {
+.grants-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 8px;
-  border-radius: 7px;
-  background: var(--metis-bg-surface);
-  border: 1px solid var(--metis-border-hairline);
+  padding: 5px 6px;
+  border-radius: 6px;
+  background: transparent;
+  transition: background-color 95ms ease;
 }
-.grants-popover-meta {
+.grants-item:hover {
+  background: var(--metis-bg-hover);
+}
+.grants-item-meta {
   min-width: 0;
   flex: 1;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
-.grants-popover-label {
+.grants-item-label {
   font-size: 12px;
   font-weight: 500;
   color: var(--metis-text-primary);
@@ -5621,7 +5625,7 @@ button.thread-extra-dirs-pill:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.grants-popover-cap {
+.grants-item-cap {
   font-size: 10.5px;
   color: var(--metis-text-muted);
 }
@@ -5634,62 +5638,32 @@ button.thread-extra-dirs-pill:hover {
   background: color-mix(in oklch, var(--metis-status-danger) 12%, transparent);
 }
 
-/* Strict Approval Badge & Unified Diff Preview */
-.dock-strict-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: 5px;
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  color: var(--metis-status-danger);
-  background: color-mix(in oklch, var(--metis-status-danger) 14%, transparent);
-  border: 1px solid color-mix(in oklch, var(--metis-status-danger) 36%, transparent);
-  margin-left: 4px;
+/* BottomDock Strict Approval Note, Diff Container & Reason Copy */
+.dock-strict-note {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--metis-text-muted);
 }
-.dock-diff-preview {
-  margin: 0;
-  padding: 8px 10px;
+.dock-diff-wrap {
   max-height: 220px;
   overflow: auto;
+  padding: 6px 8px;
   border-radius: 8px;
   border: 1px solid var(--metis-border-hairline);
   background: var(--metis-bg-code);
-  font-size: 11.5px;
-  line-height: 1.5;
-  white-space: pre;
-  tab-size: 2;
 }
-.dock-diff-line {
-  display: inline-block;
-  min-width: 100%;
-  padding: 0 4px;
-  border-radius: 3px;
-}
-.dock-diff-line.add {
-  color: var(--metis-syn-inserted, var(--metis-status-online));
-  background: color-mix(in oklch, var(--metis-status-online) 12%, transparent);
-}
-.dock-diff-line.del {
-  color: var(--metis-status-danger);
-  background: color-mix(in oklch, var(--metis-status-danger) 12%, transparent);
-}
-.dock-diff-line.hunk {
-  color: var(--metis-accent);
-  background: color-mix(in oklch, var(--metis-accent) 9%, transparent);
-}
-.dock-diff-line.meta {
-  color: var(--metis-text-muted);
-  font-weight: 600;
-}
-.dock-diff-line.ctx {
+.dock-reason {
+  font-size: 12px;
   color: var(--metis-text-secondary);
+  line-height: 1.45;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .composer-chip,
-  .composer-chip.perm-default > svg,
+  .role-chip-icon,
+  .role-chip-lock,
+  .grants-chip-icon,
+  .grants-item,
   .mep-glyph-icon,
   .mep-chevron,
   .effort-chip-icon,

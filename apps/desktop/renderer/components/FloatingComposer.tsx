@@ -21,12 +21,9 @@ import {
   FileText,
   FolderPlus,
   Image as ImageIcon,
-  Lock,
   Paperclip,
   Plus,
   Quote,
-  Settings2,
-  Shield,
   ShieldCheck,
   Square,
   Upload,
@@ -63,7 +60,6 @@ import type {
   InlineDiffComment,
   MetisPromptContentPart,
   MetisRoleSpec,
-  MetisSandboxLevel,
   ModelCatalogEntry,
   PermissionMode,
   QueuedMessageItem,
@@ -110,6 +106,7 @@ import {
   formatDirBasename,
 } from "./mcp-dirs-utils";
 import { EffortPicker, ModelPicker } from "./ModelEffortPicker";
+import { FALLBACK_DEFAULT_ROLE, RolePicker } from "./RolePicker";
 import { SessionOptionsPopover } from "./SessionOptionsPopover";
 import { SessionTelemetryStrip } from "./SessionTelemetryStrip";
 
@@ -509,26 +506,6 @@ function resolveInitialComposerState(
   };
 }
 
-const FALLBACK_DEFAULT_ROLE: MetisRoleSpec = {
-  schemaVersion: 1,
-  id: "default",
-  name: "默认角色",
-  description: "日常工程协作，支持读写工作区与按需审批",
-  source: "builtin",
-  capabilities: ["fs.read", "fs.write", "terminal.exec", "search.code"],
-  permissions: {
-    sandbox: "workspace-write",
-    onAsk: "prompt",
-  },
-  prompt: "",
-};
-
-function formatSandboxBadge(sandbox: MetisSandboxLevel): string {
-  if (sandbox === "read-only") return "只读";
-  if (sandbox === "unrestricted") return "无限制";
-  return "读写工作区";
-}
-
 export function FloatingComposer({
   session,
   disabled,
@@ -611,6 +588,7 @@ export function FloatingComposer({
   const [remoteDirDraft, setRemoteDirDraft] = useState("");
   const [rolePulse, setRolePulse] = useState(false);
   const [revokingGrantId, setRevokingGrantId] = useState<string | null>(null);
+  const [revokingAllGrants, setRevokingAllGrants] = useState(false);
   const [previewChipId, setPreviewChipId] = useState<string | null>(null);
   const [inspectedNodeId, setInspectedNodeId] = useState<string | null>(null);
   const [recentAutoCollapse, setRecentAutoCollapse] =
@@ -701,10 +679,7 @@ export function FloatingComposer({
   });
 
   useRegisterOverlay(
-    openPop === "role" ||
-      openPop === "grants" ||
-      openPop === "attach" ||
-      openPop === "preview",
+    openPop === "grants" || openPop === "attach" || openPop === "preview",
   );
 
   const createInlineNodeId = useCallback((prefix: string): string => {
@@ -918,6 +893,7 @@ export function FloatingComposer({
       setPulsingChipId(null);
       setRolePulse(false);
       setRevokingGrantId(null);
+      setRevokingAllGrants(false);
       setActiveTrigger(null);
       setDismissedTokenKey(null);
       setRemoteDirInputOpen(false);
@@ -1126,13 +1102,23 @@ export function FloatingComposer({
   }, []);
 
   useEffect(() => {
-    if (!openPop && !previewChipId && !inspectedNodeId) return;
+    const childOwnsEscape =
+      openPop === "role" ||
+      openPop === "model" ||
+      openPop === "effort" ||
+      openPop === "options";
+    const hasOwnPopover =
+      (openPop !== null && !childOwnsEscape) ||
+      Boolean(previewChipId) ||
+      Boolean(inspectedNodeId);
+    if (!hasOwnPopover) return;
     const onEscapePopover = (e: globalThis.KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key !== "Escape") return;
       if (
-        e.target instanceof Element &&
-        e.target.closest('[role="dialog"][aria-modal="true"]')
+        Boolean(document.querySelector(".modal-backdrop")) ||
+        (e.target instanceof Element &&
+          e.target.closest('[role="dialog"][aria-modal="true"]'))
       )
         return;
       e.preventDefault();
@@ -1141,7 +1127,7 @@ export function FloatingComposer({
       setPreviewChipId(null);
       setInspectedNodeId(null);
       setRemoteDirInputOpen(false);
-      window.setTimeout(() => focusEditor(), 0);
+      focusEditor();
     };
     window.addEventListener("keydown", onEscapePopover, true);
     return () => window.removeEventListener("keydown", onEscapePopover, true);
@@ -1384,13 +1370,34 @@ export function FloatingComposer({
   const matchedRole = availableRoles.find((r) => r.id === effectiveRoleId);
   const roleDisplayName = session.isDraft
     ? (matchedRole?.name ?? session.roleName ?? effectiveRoleId)
-    : (session.roleName ?? matchedRole?.name ?? session.roleId ?? "默认角色");
+    : (session.roleName ??
+      matchedRole?.name ??
+      session.roleId ??
+      FALLBACK_DEFAULT_ROLE.name);
   const activeSessionGrants = session.sessionGrants ?? [];
   useEffect(() => {
     if (openPop === "grants" && activeSessionGrants.length === 0) {
       setOpenPop(null);
     }
   }, [openPop, activeSessionGrants.length]);
+  const handleRevokeAllGrants = () => {
+    if (!onRevokeSessionGrant || revokingAllGrants) return;
+    const ids = activeSessionGrants.map((g) => g.id);
+    if (ids.length === 0) return;
+    const targetSessionId = session.id;
+    setRevokingAllGrants(true);
+    void (async () => {
+      try {
+        for (const grantId of ids) {
+          await onRevokeSessionGrant(grantId);
+        }
+      } finally {
+        if (currentSessionIdRef.current === targetSessionId) {
+          setRevokingAllGrants(false);
+        }
+      }
+    })();
+  };
   const activeMode: "send" | "queue" | "steer" = isRunning
     ? modHeld
       ? "steer"
@@ -2605,7 +2612,7 @@ export function FloatingComposer({
                         )}
                       </span>
                       {item.detail && (
-                        <span className="perm-item-desc composer-suggest-desc">
+                        <span className="composer-suggest-desc">
                           {item.detail}
                         </span>
                       )}
@@ -2615,7 +2622,7 @@ export function FloatingComposer({
                       <span className="mono composer-suggest-name">
                         {item.label}
                       </span>
-                      <span className="mono perm-item-desc composer-suggest-desc">
+                      <span className="mono composer-suggest-desc">
                         {item.detail}
                       </span>
                     </>
@@ -2992,148 +2999,94 @@ export function FloatingComposer({
               )}
             </div>
             {!isSubagent && (
-              <div className="pop-anchor">
-                {session.isDraft ? (
-                  <>
-                    <button
-                      type="button"
-                      className={`composer-chip role-chip${rolePulse ? " perm-pulse" : ""}`}
-                      disabled={disabled}
-                      onClick={() => togglePop("role")}
-                      title={`角色：${roleDisplayName}（⇧Tab 切换）`}
-                      aria-haspopup="dialog"
-                      aria-expanded={openPop === "role"}
-                      data-testid="role-picker-trigger"
-                      data-role-id={effectiveRoleId}
-                      data-role-locked="false"
-                    >
-                      <Shield size={12} aria-hidden="true" />
-                      <span className="role-chip-label">{roleDisplayName}</span>
-                    </button>
-                    {openPop === "role" && (
-                      <div
-                        className="popover-menu role-popover"
-                        role="dialog"
-                        aria-label="选择会话角色"
-                        data-testid="role-picker-popover"
-                      >
-                        <div className="popover-label perm-popover-head">
-                          <span>选择角色</span>
-                          {availableRoles.length > 1 && (
-                            <span className="perm-kbd-hint mono">
-                              ⇧Tab 切换
-                            </span>
-                          )}
-                        </div>
-                        <div className="role-popover-list">
-                          {availableRoles.map((role) => {
-                            const active = role.id === effectiveRoleId;
-                            return (
-                              <button
-                                key={role.id}
-                                type="button"
-                                className={`popover-item perm-item role-item ${active ? "active" : ""}`}
-                                data-testid={`role-option-${role.id}`}
-                                onClick={() => {
-                                  selectDraftRole(role.id);
-                                  setOpenPop(null);
-                                  focusEditor();
-                                }}
-                              >
-                                <span className="perm-item-head">
-                                  <span>{role.name}</span>
-                                  <span
-                                    className={`role-sandbox-badge sandbox-${role.permissions.sandbox}`}
-                                  >
-                                    {formatSandboxBadge(
-                                      role.permissions.sandbox,
-                                    )}
-                                  </span>
-                                </span>
-                                {role.description && (
-                                  <span className="perm-item-desc">
-                                    {role.description}
-                                  </span>
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        {onOpenRoleSettings && (
-                          <div className="role-popover-footer">
-                            <button
-                              type="button"
-                              className="popover-item role-manage-link"
-                              data-testid="role-picker-manage"
-                              onClick={() => {
-                                setOpenPop(null);
-                                onOpenRoleSettings();
-                              }}
-                            >
-                              <Settings2 size={12} aria-hidden="true" />
-                              <span>管理角色...</span>
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <span
-                    className="composer-chip role-chip locked"
-                    title="角色在会话创建时锁定，新建会话可切换"
-                    data-testid="role-picker-trigger"
-                    data-role-id={effectiveRoleId}
-                    data-role-locked="true"
-                  >
-                    <Lock size={11} aria-hidden="true" />
-                    <span className="role-chip-label">{roleDisplayName}</span>
-                  </span>
-                )}
-              </div>
+              <RolePicker
+                roles={availableRoles}
+                activeRoleId={effectiveRoleId}
+                displayName={roleDisplayName}
+                isLocked={!session.isDraft}
+                disabled={disabled}
+                pulse={rolePulse}
+                open={openPop === "role"}
+                onOpenChange={(next) => {
+                  setOpenPop(next ? "role" : null);
+                  if (next) {
+                    setPreviewChipId(null);
+                    setInspectedNodeId(null);
+                  }
+                }}
+                onSelectRole={selectDraftRole}
+                onOpenRoleSettings={onOpenRoleSettings}
+                onReturnFocus={focusEditor}
+              />
             )}
             {!isSubagent && activeSessionGrants.length > 0 && (
               <div className="pop-anchor">
                 <button
                   type="button"
-                  className="composer-chip grants-chip"
+                  className={`composer-chip grants-chip${openPop === "grants" ? " active" : ""}`}
                   disabled={disabled}
                   onClick={() => togglePop("grants")}
-                  title={`本会话已授予 ${activeSessionGrants.length} 项临时权限，点击查看或撤销`}
+                  title={`临时授权 (${activeSessionGrants.length})`}
+                  aria-label={`临时授权 (${activeSessionGrants.length})`}
                   aria-haspopup="dialog"
                   aria-expanded={openPop === "grants"}
                   data-testid="session-grants-trigger"
                 >
-                  <ShieldCheck size={12} aria-hidden="true" />
-                  <span className="tnum">
-                    临时授权 {activeSessionGrants.length}
+                  <ShieldCheck
+                    size={12}
+                    className="grants-chip-icon"
+                    aria-hidden="true"
+                  />
+                  <span className="grants-chip-count tnum">
+                    {activeSessionGrants.length}
                   </span>
                 </button>
                 {openPop === "grants" && (
                   <div
                     className="popover-menu grants-popover"
                     role="dialog"
-                    aria-label="本会话临时授权"
+                    aria-label="临时授权"
                     data-testid="session-grants-popover"
                   >
-                    <div className="popover-label perm-popover-head">
-                      <span>本会话临时授权</span>
-                      <span className="perm-kbd-hint tnum">
-                        {activeSessionGrants.length} 项
-                      </span>
+                    <div className="session-options-head">
+                      <span className="session-options-title">临时授权</span>
+                      <div className="session-options-head-right">
+                        {activeSessionGrants.length > 1 &&
+                        onRevokeSessionGrant ? (
+                          <button
+                            type="button"
+                            className="session-options-reset-btn"
+                            disabled={
+                              disabled ||
+                              revokingAllGrants ||
+                              revokingGrantId !== null
+                            }
+                            data-testid="revoke-all-grants-btn"
+                            onClick={handleRevokeAllGrants}
+                          >
+                            <span>
+                              {revokingAllGrants ? "撤销中…" : "全部撤销"}
+                            </span>
+                          </button>
+                        ) : (
+                          <span className="grants-head-count tnum">
+                            {activeSessionGrants.length} 项
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <div className="grants-popover-list">
                       {activeSessionGrants.map((grant) => (
                         <div
                           key={grant.id}
-                          className="grants-popover-row"
+                          className="grants-item"
                           data-testid={`session-grant-row-${grant.id}`}
                         >
-                          <div className="grants-popover-meta">
-                            <span className="grants-popover-label">
+                          <div className="grants-item-meta">
+                            <span className="grants-item-label">
                               {grant.label}
                             </span>
-                            <span className="grants-popover-cap mono">
+                            <span className="grants-item-cap mono">
                               {grant.capability}
                             </span>
                           </div>
@@ -3141,7 +3094,9 @@ export function FloatingComposer({
                             type="button"
                             className="icon-btn icon-btn-sm grants-revoke-btn"
                             disabled={
-                              disabled || revokingGrantId === grant.id
+                              disabled ||
+                              revokingAllGrants ||
+                              revokingGrantId === grant.id
                             }
                             aria-label={`撤销授权 ${grant.label}`}
                             title="撤销此临时授权"

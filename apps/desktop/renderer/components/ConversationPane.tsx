@@ -98,7 +98,10 @@ import {
   buildSafeImageDataUrl,
   dispatchOpenArtifact,
   findArtifactByQuery,
+  formatArtifactBytes,
   getArtifactDisplayTitle,
+  isSafeInlineRasterImageMime,
+  SAFE_INLINE_RASTER_IMAGE_MIMES,
 } from "./artifacts-utils";
 import { BottomDock } from "./BottomDock";
 import { DeliverablesCard } from "./DeliverablesCard";
@@ -581,23 +584,9 @@ function ElapsedTimer({
 }
 
 const MAX_INLINE_ARTIFACT_PILLS = 3;
+const MAX_INLINE_IMAGE_ARTIFACTS = 4;
 
-const SAFE_INLINE_RASTER_IMAGE_MIMES: ReadonlySet<string> = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/jpg",
-  "image/webp",
-  "image/gif",
-  "image/avif",
-]);
-
-export function isSafeInlineRasterImageMime(
-  mimeType: string | null | undefined,
-): boolean {
-  if (typeof mimeType !== "string") return false;
-  const normalized = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
-  return SAFE_INLINE_RASTER_IMAGE_MIMES.has(normalized);
-}
+export { isSafeInlineRasterImageMime, SAFE_INLINE_RASTER_IMAGE_MIMES };
 
 export function InlineImageArtifactCard({
   sessionId,
@@ -615,14 +604,19 @@ export function InlineImageArtifactCard({
   const label = getArtifactDisplayTitle(artifact);
   const allowInlineRaster = isSafeInlineRasterImageMime(artifact.mimeType);
   const [dataUrl, setDataUrl] = useState<string | null>(null);
-  const [status, setStatus] = useState<"loading" | "ready" | "fallback">(() =>
-    hostOffline || !bridge || !allowInlineRaster ? "fallback" : "loading",
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [status, setStatus] = useState<"loading" | "ready" | "error">(() =>
+    !allowInlineRaster
+      ? "error"
+      : hostOffline || !bridge
+        ? "error"
+        : "loading",
   );
 
   useEffect(() => {
-    if (hostOffline || !bridge || !allowInlineRaster) {
+    if (!allowInlineRaster || hostOffline || !bridge) {
       setDataUrl(null);
-      setStatus("fallback");
+      setStatus("error");
       return;
     }
     let cancelled = false;
@@ -643,13 +637,13 @@ export function InlineImageArtifactCard({
           setStatus("ready");
         } else {
           setDataUrl(null);
-          setStatus("fallback");
+          setStatus("error");
         }
       })
       .catch(() => {
         if (!cancelled) {
           setDataUrl(null);
-          setStatus("fallback");
+          setStatus("error");
         }
       });
     return () => {
@@ -663,6 +657,7 @@ export function InlineImageArtifactCard({
     artifact.revision,
     allowInlineRaster,
     hostOffline,
+    retryNonce,
   ]);
 
   const openInPane = () =>
@@ -672,89 +667,137 @@ export function InlineImageArtifactCard({
       relativePath: artifact.relativePath,
     });
 
+  if (!allowInlineRaster) {
+    return (
+      <button
+        type="button"
+        className="msg-artifact-pill"
+        title={`${label} · ${artifact.relativePath}`}
+        data-testid="assistant-artifact-pill"
+        data-artifact-id={artifact.id}
+        onClick={openInPane}
+      >
+        <ImageIcon
+          size={12}
+          className="msg-artifact-pill-icon"
+          aria-hidden="true"
+        />
+        <span className="msg-artifact-pill-name">{label}</span>
+        <span className="msg-artifact-pill-sep" aria-hidden="true">
+          ·
+        </span>
+        <span className="msg-artifact-pill-tag">产物</span>
+        <ArrowUpRight
+          size={11}
+          className="msg-artifact-pill-arrow"
+          aria-hidden="true"
+        />
+      </button>
+    );
+  }
+
+  const sizeStr = formatArtifactBytes(artifact.bytes);
+  const titleText = [label, sizeStr, artifact.relativePath]
+    .filter(Boolean)
+    .join(" · ");
+
   if (status === "ready" && dataUrl) {
     return (
-      <div
-        className="msg-artifact-image-card"
-        data-testid="assistant-artifact-image-card"
+      <button
+        type="button"
+        className="msg-media-thumb"
+        data-testid="assistant-artifact-image-thumb"
+        data-state="ready"
         data-artifact-id={artifact.id}
+        title={`点击放大预览 ${titleText}`}
+        aria-label={`放大预览图片产物 ${label}`}
+        onClick={() => {
+          if (onOpenLightbox) {
+            onOpenLightbox({
+              src: dataUrl,
+              name: label,
+              bytes: artifact.bytes,
+              mediaType: artifact.mimeType,
+              onInspect: openInPane,
+              inspectLabel: "在产物面板中查看",
+            });
+          } else {
+            openInPane();
+          }
+        }}
       >
-        <button
-          type="button"
-          className="msg-artifact-image-thumb-btn"
-          title={`点击放大预览 ${label}`}
-          aria-label={`放大预览图片产物 ${label}`}
-          onClick={() => {
-            if (onOpenLightbox) {
-              onOpenLightbox({
-                src: dataUrl,
-                name: label,
-                bytes: artifact.bytes,
-                mediaType: artifact.mimeType,
-              });
-            } else {
-              openInPane();
-            }
-          }}
-        >
-          <img
-            src={dataUrl}
-            alt={label}
-            className="msg-artifact-image-thumb"
-          />
-        </button>
-        <div className="msg-artifact-image-meta">
-          <span className="msg-artifact-image-title" title={artifact.relativePath}>
-            <ImageIcon size={12} aria-hidden="true" />
-            <span className="msg-artifact-pill-name">{label}</span>
-            <span className="msg-artifact-pill-sep" aria-hidden="true">
-              ·
-            </span>
-            <span className="msg-artifact-pill-tag">产物</span>
-          </span>
-          <button
-            type="button"
-            className="msg-artifact-image-inspect-btn"
-            title="在产物面板中查看"
-            aria-label={`在产物面板中查看 ${label}`}
-            data-testid="assistant-artifact-image-inspect"
-            onClick={openInPane}
-          >
-            <span>查看</span>
-            <ArrowUpRight size={11} aria-hidden="true" />
-          </button>
-        </div>
+        <img
+          src={dataUrl}
+          alt={label}
+          className="msg-media-thumb-img"
+        />
+      </button>
+    );
+  }
+
+  if (status === "loading") {
+    return (
+      <div
+        className="msg-media-thumb is-loading"
+        data-testid="assistant-artifact-image-thumb"
+        data-state="loading"
+        data-artifact-id={artifact.id}
+        title={titleText}
+        aria-label={`正在加载图片产物 ${label}`}
+      >
+        <ImageIcon
+          size={16}
+          className="msg-media-placeholder-icon"
+          aria-hidden="true"
+        />
+        <span className="msg-media-placeholder-label">{label}</span>
       </div>
     );
   }
 
+  const canRetry = Boolean(bridge && !hostOffline);
+  if (canRetry) {
+    return (
+      <button
+        type="button"
+        className="msg-media-thumb is-error"
+        data-testid="assistant-artifact-image-thumb"
+        data-state="error"
+        data-artifact-id={artifact.id}
+        title={`${titleText} · 点击重试`}
+        aria-label={`重试加载图片产物 ${label}`}
+        onClick={() => setRetryNonce((n) => n + 1)}
+      >
+        <AlertCircle
+          size={15}
+          className="msg-media-placeholder-icon"
+          aria-hidden="true"
+        />
+        <span className="msg-media-placeholder-label">
+          {label ? `${label}（加载失败 · 点击重试）` : "图片加载失败 · 点击重试"}
+        </span>
+      </button>
+    );
+  }
+
   return (
-    <button
-      type="button"
-      className={`msg-artifact-pill${status === "loading" ? " loading" : ""}`}
-      title={`${label} · ${artifact.relativePath}`}
-      data-testid="assistant-artifact-pill"
+    <div
+      className="msg-media-thumb is-error"
+      data-testid="assistant-artifact-image-thumb"
+      data-state="error"
       data-artifact-id={artifact.id}
-      onClick={openInPane}
+      title={titleText}
+      role="status"
     >
-      <ImageIcon
-        size={12}
-        className="msg-artifact-pill-icon"
+      <AlertCircle
+        size={15}
+        className="msg-media-placeholder-icon"
         aria-hidden="true"
       />
-      <span className="msg-artifact-pill-name">{label}</span>
-      <span className="msg-artifact-pill-sep" aria-hidden="true">
-        ·
+      <span className="msg-media-placeholder-label">
+        {hostOffline ? `${label}（节点离线）` : `${label}（加载失败）`}
       </span>
-      <span className="msg-artifact-pill-tag">
-        {status === "loading" ? "加载中…" : "产物"}
-      </span>
-      <ArrowUpRight
-        size={11}
-        className="msg-artifact-pill-arrow"
-        aria-hidden="true"
-      />
-    </button>
+    </div>
   );
 }
 
@@ -776,8 +819,12 @@ export function AssistantArtifactsBar({
   const docArtifacts = artifacts.filter(
     (a) => !(a.kind === "image" && isSafeInlineRasterImageMime(a.mimeType)),
   );
+  const visibleImages = imageArtifacts.slice(0, MAX_INLINE_IMAGE_ARTIFACTS);
   const visibleDocs = docArtifacts.slice(0, MAX_INLINE_ARTIFACT_PILLS);
-  const overflow = docArtifacts.length - visibleDocs.length;
+  const overflow =
+    imageArtifacts.length -
+    visibleImages.length +
+    (docArtifacts.length - visibleDocs.length);
   return (
     <div
       className="msg-artifacts-bar"
@@ -785,9 +832,11 @@ export function AssistantArtifactsBar({
       aria-label="本轮产物文档"
       data-testid="assistant-artifacts-bar"
     >
-      {imageArtifacts.length > 0 && (
-        <div className="msg-artifact-image-grid">
-          {imageArtifacts.map((artifact) => (
+      {visibleImages.length > 0 && (
+        <div
+          className={`msg-media-grid${visibleImages.length === 1 ? " is-single" : ""}`}
+        >
+          {visibleImages.map((artifact) => (
             <InlineImageArtifactCard
               key={artifact.id}
               sessionId={sessionId}

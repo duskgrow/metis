@@ -28,6 +28,23 @@ export const SAFE_ARTIFACT_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
   "image/svg+xml",
 ]);
 
+export const SAFE_INLINE_RASTER_IMAGE_MIMES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+]);
+
+export function isSafeInlineRasterImageMime(
+  mimeType: string | null | undefined,
+): boolean {
+  if (typeof mimeType !== "string") return false;
+  const normalized = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return SAFE_INLINE_RASTER_IMAGE_MIMES.has(normalized);
+}
+
 const BASE64_PAYLOAD_RE =
   /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const MAX_CITED_ARTIFACT_CHARS = 16_000;

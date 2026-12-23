@@ -273,11 +273,11 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
       const runtime = new MetisHostRuntime([], { roleRegistry, sessionPolicyRegistry })
       const handler = createHostRuntimeFetchHandler(runtime)
 
-      // 1. GET /api/metis/runtime/roles -> 4 built-ins
+      // 1. GET /api/metis/runtime/roles -> 6 built-ins
       const listRes = await handler(new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.roles}`))
       assert.equal(listRes.status, 200)
       const listJson = (await listRes.json()) as { readonly roles: readonly MetisRoleSpec[] }
-      assert.equal(listJson.roles.length, 4)
+      assert.equal(listJson.roles.length, 6)
 
       // GET /api/metis/runtime/roles?id=planner -> { role, markdown }
       const getPlannerRes = await handler(
@@ -558,7 +558,7 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
       const listSessionsJson = (await listSessionsRes.json()) as HostSessionsListResponse
       const coldDsh = listSessionsJson.sessions.find((s) => s.sessionId === 'dsh-cold-role-1')
       assert.equal(coldDsh?.roleId, 'explorer')
-      assert.equal(coldDsh?.roleName, '只读代码探索角色')
+      assert.equal(coldDsh?.roleName, '代码探索与调研员')
       assert.equal(resolveAgentCalls, 0)
 
       // 3. 4-state ACP permission enforcement + strict blocking rememberSession
@@ -825,7 +825,7 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
       assert.equal(evRes.status, 200)
       const evJson = (await evRes.json()) as HostSessionEventsResponse
       assert.equal(evJson.session?.roleId, 'planner')
-      assert.equal(evJson.session?.roleName, '规划调度角色')
+      assert.equal(evJson.session?.roleName, '规划与架构设计')
       assert.equal(evJson.session?.sessionGrants?.length, 1)
 
       // Minor #7: strict 400 BAD_REQUEST on invalid roleId in POST /api/metis/sessions & GET /api/metis/runtime/roles?id=

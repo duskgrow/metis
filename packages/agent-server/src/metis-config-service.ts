@@ -972,6 +972,7 @@ export class MetisConfigService {
         description: role.description,
         builtin: BUILTIN_ROLE_BY_ID.has(role.id),
         source: role.source ?? (BUILTIN_ROLE_BY_ID.has(role.id) ? 'builtin' : 'user'),
+        overridesBuiltin: Boolean(role.overridesBuiltin),
         engine: role.runtime?.engineAffinity ?? null,
         model: role.runtime?.preferredModel ?? null,
         capabilities: [...role.capabilities],
@@ -1047,9 +1048,11 @@ export class MetisConfigService {
       }
 
       const builtin = BUILTIN_ROLE_BY_ID.has(entry.role.id)
+      const overridesBuiltin = Boolean(entry.role.overridesBuiltin)
       const fullPayload = {
         target: 'role' as const,
         builtin,
+        overridesBuiltin,
         role: entry.role,
         markdown: entry.markdown,
         truncated: false,
@@ -1062,6 +1065,7 @@ export class MetisConfigService {
       const baseWithoutMarkdown = {
         target: 'role' as const,
         builtin,
+        overridesBuiltin,
         role: entry.role,
         markdown: '',
         truncated: true,
@@ -1073,6 +1077,7 @@ export class MetisConfigService {
         let candidate = {
           target: 'role' as const,
           builtin,
+          overridesBuiltin,
           role: entry.role,
           markdown: md,
           truncated: true,
@@ -1089,6 +1094,7 @@ export class MetisConfigService {
       const shellPayload = {
         target: 'role' as const,
         builtin,
+        overridesBuiltin,
         role: shellRole,
         truncated: true,
       }
@@ -1097,6 +1103,7 @@ export class MetisConfigService {
       let finalPayload = {
         target: 'role' as const,
         builtin,
+        overridesBuiltin,
         role: { ...entry.role, prompt },
         truncated: true,
       }
@@ -1105,6 +1112,7 @@ export class MetisConfigService {
         finalPayload = {
           target: 'role' as const,
           builtin,
+          overridesBuiltin,
           role: { ...entry.role, prompt },
           truncated: true,
         }

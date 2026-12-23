@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Terminal } from "lucide-react";
+import { Check, RotateCcw } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
 import type {
   DesktopSnapshot,
@@ -111,6 +111,21 @@ export function SettingsEnvironmentTab({
     setDirenvMode(envData.settings.direnv.enabled);
   }, [envData, dirty]);
 
+  const handleReset = () => {
+    clearSavedTimer();
+    if (!envData || envData.settings.shell === "auto") {
+      setShellMode("auto");
+      setCustomShellPath("");
+    } else {
+      setShellMode("custom");
+      setCustomShellPath(envData.settings.shell);
+    }
+    setDirenvMode(envData?.settings.direnv.enabled ?? "auto");
+    setDirty(false);
+    setError(null);
+    setSaved(false);
+  };
+
   const handleSave = async () => {
     if (!bridge.saveEnvSettings || saving || hostOffline || !supported) return;
     const shellValue =
@@ -146,10 +161,11 @@ export function SettingsEnvironmentTab({
 
   const direnv = envData?.direnv;
   const shell = envData?.shell;
+  const readOnly = hostOffline || !supported;
 
   return (
-    <div className="st-env-root" data-testid="settings-environment-tab">
-      <div className="st-hint-banner">
+    <>
+      <div className="st-hint-banner" data-testid="settings-environment-tab">
         配置节点上执行命令时使用的 Shell 解释器以及 direnv 动态环境集成。界面仅展示可用性状态，绝不暴露环境变量值。
       </div>
 
@@ -174,7 +190,7 @@ export function SettingsEnvironmentTab({
       )}
 
       {hostOffline && (
-        <div className="st-error" role="status">
+        <div className="st-hint-banner" role="status">
           当前节点处于离线状态，恢复连接后可调整环境设置。
         </div>
       )}
@@ -205,7 +221,7 @@ export function SettingsEnvironmentTab({
                 <div className="st-seg" role="group" aria-label="Shell 解析方式">
                   <button
                     type="button"
-                    disabled={hostOffline || !supported}
+                    disabled={readOnly}
                     className={shellMode === "auto" ? "active" : ""}
                     onClick={() => {
                       setShellMode("auto");
@@ -217,7 +233,7 @@ export function SettingsEnvironmentTab({
                   </button>
                   <button
                     type="button"
-                    disabled={hostOffline || !supported}
+                    disabled={readOnly}
                     className={shellMode === "custom" ? "active" : ""}
                     onClick={() => {
                       setShellMode("custom");
@@ -245,7 +261,7 @@ export function SettingsEnvironmentTab({
                     type="text"
                     className="st-input mono"
                     aria-label="自定义 Shell 路径"
-                    disabled={hostOffline || !supported}
+                    disabled={readOnly}
                     placeholder="/bin/zsh 或 /usr/bin/fish"
                     value={customShellPath}
                     onChange={(e) => {
@@ -256,27 +272,24 @@ export function SettingsEnvironmentTab({
                   />
                 </div>
               )}
-            </div>
 
-            {shell && (
-              <div className="st-env-status-card" data-testid="env-shell-status">
-                <div className="st-env-status-head">
-                  <span className="st-row-ctrl">
-                    <Terminal size={13} aria-hidden="true" />
+              {shell && (
+                <div className="st-row" data-testid="env-shell-status">
+                  <div className="st-row-meta">
                     <span className="st-row-label">当前生效 Shell</span>
-                  </span>
-                  <span className="st-row-ctrl">
+                    <span className="st-row-desc mono">
+                      {shell.resolved || "未解析"}
+                    </span>
+                  </div>
+                  <div className="st-row-ctrl">
                     <span className="st-pill mono">{shell.dialect}</span>
                     <span className="st-pill">
                       {formatShellSource(shell.source)}
                     </span>
-                  </span>
+                  </div>
                 </div>
-                <code className="st-env-path mono">
-                  {shell.resolved || "未解析"}
-                </code>
-              </div>
-            )}
+              )}
+            </div>
           </section>
 
           <section
@@ -301,7 +314,7 @@ export function SettingsEnvironmentTab({
                     <button
                       key={String(opt.value)}
                       type="button"
-                      disabled={hostOffline || !supported}
+                      disabled={readOnly}
                       className={direnvMode === opt.value ? "active" : ""}
                       onClick={() => {
                         setDirenvMode(opt.value);
@@ -314,44 +327,43 @@ export function SettingsEnvironmentTab({
                   ))}
                 </div>
               </div>
-            </div>
 
-            {direnv && (
-              <div
-                className="st-env-status-card"
-                data-testid="env-direnv-status"
-              >
-                <div className="st-env-status-head">
-                  <span className="st-row-ctrl">
-                    <span
-                      className={`status-dot ${direnv.available ? "dot-online" : "dot-offline"}`}
-                    />
-                    <span className="st-row-label">
-                      {direnv.available ? "direnv 可用" : "未检测到 direnv"}
-                    </span>
-                  </span>
-                  <span className="st-row-ctrl">
+              {direnv && (
+                <div className="st-row" data-testid="env-direnv-status">
+                  <div className="st-row-meta">
+                    <div className="st-row-ctrl">
+                      <span
+                        className={`status-dot ${direnv.available ? "dot-online" : "dot-offline"}`}
+                      />
+                      <span className="st-row-label">
+                        {direnv.available ? "direnv 可用" : "未检测到 direnv"}
+                      </span>
+                    </div>
+                    {direnv.binaryPath && (
+                      <span className="st-row-desc mono">
+                        {direnv.binaryPath}
+                      </span>
+                    )}
+                    {direnv.error && (
+                      <span className="st-row-desc">{direnv.error}</span>
+                    )}
+                  </div>
+                  <div className="st-row-ctrl">
                     {direnv.version && (
                       <span className="st-pill mono">v{direnv.version}</span>
                     )}
                     {direnv.blockedForCwd && (
-                      <span className="st-pill st-pill-warn">
+                      <span className="st-pill degraded">
                         当前目录 .envrc 未放行
                       </span>
                     )}
                     {direnv.activeForCwd && !direnv.blockedForCwd && (
                       <span className="st-pill online">当前目录已生效</span>
                     )}
-                  </span>
+                  </div>
                 </div>
-                {direnv.binaryPath && (
-                  <code className="st-env-path mono">{direnv.binaryPath}</code>
-                )}
-                {direnv.error && (
-                  <div className="st-row-desc">{direnv.error}</div>
-                )}
-              </div>
-            )}
+              )}
+            </div>
           </section>
 
           {error && (
@@ -360,27 +372,45 @@ export function SettingsEnvironmentTab({
             </div>
           )}
 
-          <div className="st-env-footer">
+          <div className="st-action-bar">
             <div>
-              {saved && (
+              {readOnly ? (
+                <span className="st-muted">只读</span>
+              ) : saved ? (
                 <span className="st-saved-badge" role="status">
-                  <Check size={12} />
-                  <span>环境设置已保存</span>
+                  <Check size={13} />
+                  <span>已保存</span>
                 </span>
+              ) : dirty ? (
+                <span className="st-muted">未保存</span>
+              ) : (
+                <span className="st-muted">已同步</span>
               )}
             </div>
-            <button
-              type="button"
-              className="btn-primary st-btn-sm"
-              disabled={hostOffline || !supported || !dirty || saving}
-              data-testid="env-settings-save-btn"
-              onClick={() => void handleSave()}
-            >
-              {saving ? "保存中…" : "保存环境设置"}
-            </button>
+            <div className="st-row-ctrl">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={readOnly || !dirty || saving}
+                onClick={handleReset}
+              >
+                <RotateCcw size={12} />
+                <span>重置</span>
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={readOnly || !dirty || saving}
+                data-testid="env-settings-save-btn"
+                onClick={() => void handleSave()}
+              >
+                <Check size={12} />
+                <span>{saving ? "保存中…" : "保存设置"}</span>
+              </button>
+            </div>
           </div>
         </>
       )}
-    </div>
+    </>
   );
 }

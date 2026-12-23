@@ -22,53 +22,124 @@ function makeTempDir(prefix: string): string {
 }
 
 describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Global Baseline', () => {
-  it('ships 4 minimal built-in reference roles with canonical capabilities, sandbox, and delegation', () => {
+  it('ships 6 backend-agnostic built-in roles with canonical capabilities, sandbox, delegation, and enriched prompts', () => {
     assert.deepEqual(
       BUILTIN_METIS_ROLES.map((r) => r.id),
-      ['default', 'planner', 'explorer', 'image-gen'],
+      ['default', 'router', 'planner', 'worker', 'explorer', 'reviewer'],
     )
     for (const role of BUILTIN_METIS_ROLES) {
       assert.equal(role.source, 'builtin')
+      assert.equal(role.overridesBuiltin, undefined)
       assert.equal(role.schemaVersion, 1)
+      // Hard invariant: ZERO built-in role may set engineAffinity or engine-exclusive capabilities
+      assert.equal(
+        role.runtime?.engineAffinity,
+        undefined,
+        `built-in role "${role.id}" must not set runtime.engineAffinity`,
+      )
+      assert.equal(
+        role.capabilities.includes('media.generate_image'),
+        false,
+        `built-in role "${role.id}" must not include media.generate_image`,
+      )
+      assert.ok(
+        role.prompt.split('\n').length >= 8,
+        `built-in role "${role.id}" should carry an operational discipline prompt`,
+      )
+      for (const banned of ['账本', '制品']) {
+        assert.equal(
+          role.name.includes(banned),
+          false,
+          `built-in role "${role.id}" name must not contain banned UI jargon "${banned}"`,
+        )
+        assert.equal(
+          role.description.includes(banned),
+          false,
+          `built-in role "${role.id}" description must not contain banned UI jargon "${banned}"`,
+        )
+        assert.equal(
+          role.prompt.includes(banned),
+          false,
+          `built-in role "${role.id}" prompt must not contain banned UI jargon "${banned}"`,
+        )
+      }
     }
 
     const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
     assert.equal(defaultRole.permissions.sandbox, 'workspace-write')
+    assert.equal(defaultRole.permissions.onAsk, 'prompt')
     assert.equal(defaultRole.permissions.defaults?.['fs.read'], 'allow')
+    assert.equal(defaultRole.permissions.defaults?.['work.mutate'], 'allow')
     assert.equal(defaultRole.permissions.defaults?.['fs.write'], 'ask')
     assert.equal(defaultRole.permissions.defaults?.['terminal.exec'], 'ask')
     assert.ok(defaultRole.capabilities.includes('metis.config'))
-    assert.deepEqual(defaultRole.delegation?.allowedSubagents, ['explorer', 'image-gen'])
+    assert.deepEqual(defaultRole.delegation?.allow, ['*'])
+    assert.equal(defaultRole.delegation?.maxDepth, 2)
+    assert.equal(defaultRole.delegation?.allowedSubagents, undefined)
     assert.equal(defaultRole.runtime?.workRole, 'execute')
+
+    const router = BUILTIN_METIS_ROLES.find((r) => r.id === 'router')!
+    assert.equal(router.permissions.sandbox, 'read-only')
+    assert.equal(router.permissions.onAsk, 'prompt')
+    assert.equal(router.capabilities.includes('fs.write'), false)
+    assert.equal(router.capabilities.includes('terminal.exec'), false)
+    assert.equal(router.capabilities.includes('metis.config'), false)
+    assert.ok(router.capabilities.includes('work.mutate'))
+    assert.deepEqual(router.permissions.rules, [])
+    assert.deepEqual(router.delegation?.allow, ['explorer'])
+    assert.deepEqual(router.delegation?.allowedSubagents, ['explorer'])
+    assert.equal(router.delegation?.maxDepth, 1)
+    assert.equal(router.runtime?.workRole, 'router')
 
     const planner = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
     assert.equal(planner.permissions.sandbox, 'read-only')
+    assert.ok(planner.capabilities.includes('fs.write'))
+    assert.equal(planner.capabilities.includes('terminal.exec'), false)
     assert.equal(planner.capabilities.includes('metis.config'), false)
+    assert.equal(planner.capabilities.includes('work.mutate'), false)
     assert.equal(planner.permissions.rules?.length, 2)
     assert.deepEqual(planner.permissions.rules?.[0]?.match?.paths, ['.metis/plans/**', 'docs/**'])
     assert.equal(planner.permissions.rules?.[0]?.effect, 'allow')
     assert.equal(planner.permissions.rules?.[1]?.effect, 'deny')
-    assert.deepEqual(planner.delegation?.allow, ['explorer', 'image-gen'])
-    assert.deepEqual(planner.delegation?.allowedSubagents, ['explorer', 'image-gen'])
-    assert.equal(planner.runtime?.workRole, 'router')
+    assert.deepEqual(planner.delegation?.allow, ['explorer', 'reviewer'])
+    assert.deepEqual(planner.delegation?.allowedSubagents, ['explorer', 'reviewer'])
+    assert.equal(planner.delegation?.maxDepth, 1)
+    assert.equal(planner.runtime?.workRole, 'plan')
+
+    const worker = BUILTIN_METIS_ROLES.find((r) => r.id === 'worker')!
+    assert.equal(worker.permissions.sandbox, 'workspace-write')
+    assert.equal(worker.permissions.defaults?.['fs.write'], 'ask')
+    assert.equal(worker.permissions.defaults?.['terminal.exec'], 'ask')
+    assert.equal(worker.capabilities.includes('agents.delegate'), false)
+    assert.equal(worker.capabilities.includes('metis.config'), false)
+    assert.deepEqual(worker.delegation?.allow, [])
+    assert.equal(worker.delegation?.maxDepth, 0)
+    assert.equal(worker.delegation?.interaction, 'continuable')
+    assert.equal(worker.runtime?.workRole, 'worker')
 
     const explorer = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
     assert.equal(explorer.permissions.sandbox, 'read-only')
+    assert.equal(explorer.permissions.onAsk, 'deny')
+    assert.equal(explorer.capabilities.includes('fs.write'), false)
     assert.equal(explorer.capabilities.includes('metis.config'), false)
     assert.deepEqual(explorer.delegation?.allow, [])
     assert.equal(explorer.delegation?.maxDepth, 0)
+    assert.equal(explorer.delegation?.interaction, 'continuable')
     assert.equal(explorer.runtime?.workRole, 'ask')
 
-    const imageGen = BUILTIN_METIS_ROLES.find((r) => r.id === 'image-gen')!
-    assert.deepEqual(imageGen.capabilities, ['fs.read', 'media.generate_image'])
-    assert.equal(imageGen.capabilities.includes('metis.config'), false)
-    assert.equal(imageGen.permissions.sandbox, 'read-only')
-    assert.equal(imageGen.delegation?.interaction, 'one_shot')
-    assert.equal(imageGen.runtime?.engineAffinity, 'acp:agy')
-    assert.equal(imageGen.runtime?.excludeEngineDefaults, true)
+    const reviewer = BUILTIN_METIS_ROLES.find((r) => r.id === 'reviewer')!
+    assert.equal(reviewer.permissions.sandbox, 'read-only')
+    assert.equal(reviewer.permissions.onAsk, 'deny')
+    assert.equal(reviewer.capabilities.includes('fs.write'), false)
+    assert.equal(reviewer.capabilities.includes('terminal.exec'), false)
+    assert.equal(reviewer.capabilities.includes('metis.config'), false)
+    assert.deepEqual(reviewer.delegation?.allow, [])
+    assert.equal(reviewer.delegation?.maxDepth, 0)
+    assert.equal(reviewer.delegation?.interaction, 'one_shot')
+    assert.equal(reviewer.runtime?.workRole, 'audit')
   })
 
-  it('keeps directory creation strictly lazy and supports CRUD, built-in overrides, and revert on delete', () => {
+  it('keeps directory creation strictly lazy and supports CRUD, built-in overrides with overridesBuiltin metadata, and revert on delete', () => {
     const root = makeTempDir('metis-roles-crud-')
     const rolesDir = join(root, 'roles')
     const hostConfigDir = join(root, 'host')
@@ -77,20 +148,29 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
       assert.equal(existsSync(rolesDir), false)
       assert.equal(existsSync(hostConfigDir), false)
 
-      // Initial list returns all 4 built-ins without touching disk
+      // Initial list returns all 6 built-ins without touching disk
       const initial = registry.listRoles()
       assert.deepEqual(
         initial.map((r) => `${r.id}:${r.source}`),
-        ['default:builtin', 'planner:builtin', 'explorer:builtin', 'image-gen:builtin'],
+        [
+          'default:builtin',
+          'router:builtin',
+          'planner:builtin',
+          'worker:builtin',
+          'explorer:builtin',
+          'reviewer:builtin',
+        ],
       )
+      assert.equal(initial.every((r) => r.overridesBuiltin === undefined), true)
       assert.equal(existsSync(rolesDir), false)
 
-      // Create custom role via spec
+      // Create custom role via spec (even if overridesBuiltin: true is passed, non-builtin stays undefined)
       const customSpec: MetisRoleSpec = {
         schemaVersion: 1,
         id: 'web-researcher',
         name: '网页研究员',
         description: '只读外部信息调研角色',
+        overridesBuiltin: true,
         capabilities: ['fs.read', 'web.search'],
         permissions: {
           sandbox: 'read-only',
@@ -102,13 +182,15 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
       }
       const savedCustom = registry.saveRole({ spec: customSpec })
       assert.equal(savedCustom.role.source, 'user')
+      assert.equal(savedCustom.role.overridesBuiltin, undefined)
+      assert.equal(registry.getRole('web-researcher')?.overridesBuiltin, undefined)
       assert.equal(existsSync(join(rolesDir, 'web-researcher.md')), true)
       assert.deepEqual(parseRoleMarkdown(savedCustom.markdown).capabilities, [
         'fs.read',
         'web.search',
       ])
 
-      // Override built-in role via markdown
+      // Override built-in role via markdown -> sets source: 'user' and overridesBuiltin: true
       const overrideMd = serializeRoleMarkdown({
         ...BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!,
         name: '自定义探索角色',
@@ -117,17 +199,22 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
       const savedOverride = registry.saveRole({ markdown: overrideMd })
       assert.equal(savedOverride.role.id, 'explorer')
       assert.equal(savedOverride.role.source, 'user')
+      assert.equal(savedOverride.role.overridesBuiltin, true)
       assert.equal(savedOverride.role.name, '自定义探索角色')
+      assert.equal(registry.getRole('explorer')?.overridesBuiltin, true)
+      assert.equal(registry.getRoleMarkdown('explorer')?.role.overridesBuiltin, true)
 
       const afterSave = registry.listRoles()
       assert.deepEqual(
-        afterSave.map((r) => `${r.id}:${r.source}`),
+        afterSave.map((r) => `${r.id}:${r.source}:${Boolean(r.overridesBuiltin)}`),
         [
-          'default:builtin',
-          'planner:builtin',
-          'explorer:user',
-          'image-gen:builtin',
-          'web-researcher:user',
+          'default:builtin:false',
+          'router:builtin:false',
+          'planner:builtin:false',
+          'worker:builtin:false',
+          'explorer:user:true',
+          'reviewer:builtin:false',
+          'web-researcher:user:false',
         ],
       )
 
@@ -140,7 +227,7 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
       })
       assert.equal(registry.getRole('web-researcher'), undefined)
 
-      // Delete built-in override -> revertedToBuiltin: true
+      // Delete built-in override -> revertedToBuiltin: true, restores source: 'builtin' and clears overridesBuiltin
       const delOverride = registry.deleteRole('explorer')
       assert.deepEqual(delOverride, {
         deleted: true,
@@ -148,7 +235,8 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
         revertedToBuiltin: true,
       })
       assert.equal(registry.getRole('explorer')?.source, 'builtin')
-      assert.equal(registry.getRole('explorer')?.name, '只读代码探索角色')
+      assert.equal(registry.getRole('explorer')?.overridesBuiltin, undefined)
+      assert.equal(registry.getRole('explorer')?.name, '代码探索与调研员')
 
       // Deleting built-in with no override throws 400 BUILTIN_ROLE_PROTECTED
       assert.throws(
@@ -211,16 +299,22 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
         logger: { warn: (msg) => warnings.push(msg) },
       })
       const roles = registry.listRoles()
-      assert.equal(roles.length, 5)
+      assert.equal(roles.length, 7)
       assert.ok(roles.some((r) => r.id === 'valid-helper' && r.source === 'user'))
       assert.equal(warnings.length, 1)
       assert.match(warnings[0]!, /broken\.md/)
 
-      // resolveRoleForWorkKind maps known kinds and fails closed to explorer for unknown kinds
+      // resolveRoleForWorkKind maps all 7 Work OS kinds and fails closed to explorer for unknown kinds
+      assert.equal(registry.resolveRoleForWorkKind('router').id, 'router')
+      assert.equal(registry.resolveRoleForWorkKind('coordinator').id, 'router')
+      assert.equal(registry.resolveRoleForWorkKind('classifier').id, 'router')
+      assert.equal(registry.resolveRoleForWorkKind('plan').id, 'planner')
+      assert.equal(registry.resolveRoleForWorkKind('planner').id, 'planner')
+      assert.equal(registry.resolveRoleForWorkKind('worker').id, 'worker')
       assert.equal(registry.resolveRoleForWorkKind('execute').id, 'default')
-      assert.equal(registry.resolveRoleForWorkKind('router').id, 'planner')
+      assert.equal(registry.resolveRoleForWorkKind('audit').id, 'reviewer')
       assert.equal(registry.resolveRoleForWorkKind('ask').id, 'explorer')
-      assert.equal(registry.resolveRoleForWorkKind('audit').id, 'explorer')
+      assert.equal(registry.resolveRoleForWorkKind('hygiene').id, 'explorer')
       assert.equal(registry.resolveRoleForWorkKind('unknown_kind').id, 'explorer')
     } finally {
       safeRemoveTree(root)

@@ -262,6 +262,26 @@ class InMemorySessionMetaStore implements DelegationSessionMetaStoreLike {
   }
 }
 
+function registerUserImageGenRole(roleRegistry: MetisRoleRegistry): void {
+  roleRegistry.saveRole({
+    spec: {
+      schemaVersion: 1,
+      id: 'image-gen',
+      name: '生图专员',
+      description: '专责图像生成的单轮执行角色，调用具备生图能力的外部引擎产出图片产物并回传父会话。',
+      capabilities: ['fs.read', 'media.generate_image'],
+      permissions: {
+        sandbox: 'read-only',
+        onAsk: 'deny',
+        defaults: { 'fs.read': 'allow', 'media.generate_image': 'allow' },
+      },
+      delegation: { allow: [], maxDepth: 0, interaction: 'one_shot' },
+      runtime: { engineAffinity: 'acp:agy', excludeEngineDefaults: true },
+      prompt: 'Generate images directly in one shot and report output paths.',
+    },
+  })
+}
+
 function setupDelegationEnv(
   root: string,
   options?: (() => number) | {
@@ -306,6 +326,7 @@ describe('MetisDelegationService', () => {
     try {
       const { workspace, roleRegistry, fileArtifactStore, hostRuntime, sessionMetaStore, service } =
         setupDelegationEnv(root)
+      registerUserImageGenRole(roleRegistry)
 
       roleRegistry.saveRole({
         spec: {
@@ -496,6 +517,7 @@ describe('MetisDelegationService', () => {
     try {
       const { workspace, roleRegistry, hostRuntime, sessionMetaStore, service } =
         setupDelegationEnv(root)
+      registerUserImageGenRole(roleRegistry)
 
       // Save orchestrator role with maxDepth: 2, maxChildren: 2, allow: ['orchestrator', 'explorer']
       roleRegistry.saveRole({
@@ -729,6 +751,7 @@ describe('MetisDelegationService', () => {
       mkdirSync(outside, { recursive: true })
       const { workspace, roleRegistry, hostRuntime, sessionMetaStore, service } =
         setupDelegationEnv(root)
+      registerUserImageGenRole(roleRegistry)
       roleRegistry.saveRole({
         spec: {
           schemaVersion: 1,
@@ -915,6 +938,7 @@ describe('MetisDelegationService', () => {
       mkdirSync(join(fakeHome, '.metis', 'host'), { recursive: true })
       const { metisHome, workspace, roleRegistry, hostRuntime, sessionMetaStore, service } =
         setupDelegationEnv(root, { homeDir: fakeHome })
+      registerUserImageGenRole(roleRegistry)
 
       roleRegistry.saveRole({
         spec: {
@@ -967,7 +991,7 @@ describe('MetisDelegationService', () => {
       const plannerDenied = await service.callTool(
         { sessionId: 'sess-planner', cwd: workspace },
         'agent_spawn',
-        { role: 'image-gen', prompt: 'draw', output_path: 'src/app.ts' },
+        { role: 'explorer', prompt: 'collect diagram', output_path: 'src/app.ts' },
       )
       assert.equal(plannerDenied.isError, true)
 
@@ -1010,24 +1034,39 @@ describe('MetisDelegationService', () => {
       assert.equal(writerOk.isError, undefined)
       assert.equal(hostRuntime.createdRequests.length, 1)
 
-      // 5. planner with explicit docs/** allow rule succeeds on docs/diagram.png
+      // 5. planner with explicit .metis/plans/** & docs/** allow rules succeeds on docs/diagram.png and .metis/plans/spec.md
       const plannerDocsOk = await service.callTool(
         { sessionId: 'sess-planner', cwd: workspace },
         'agent_spawn',
-        { role: 'image-gen', prompt: 'draw diagram', output_path: 'docs/diagram.png' },
+        { role: 'explorer', prompt: 'draft diagram', output_path: 'docs/diagram.png' },
       )
       assert.equal(plannerDocsOk.isError, undefined)
       assert.equal(hostRuntime.createdRequests.length, 2)
+
+      const plannerPlansOk = await service.callTool(
+        { sessionId: 'sess-planner', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'draft plan', output_path: '.metis/plans/spec.md' },
+      )
+      assert.equal(plannerPlansOk.isError, undefined)
+      assert.equal(hostRuntime.createdRequests.length, 3)
     } finally {
       safeRemoveTree(root)
     }
   })
 
-  it('C2: enforces intersection of delegation.allow and delegation.allowedSubagents', async () => {
+  it('C2: enforces delegation boundaries across planner, default (all built-ins + user image-gen), and one_shot reviewer', async () => {
     const root = makeTempDir('metis-deleg-c2-')
     try {
-      const { workspace, hostRuntime, sessionMetaStore, service } = setupDelegationEnv(root)
-      // Built-in planner has allow: ['*'], allowedSubagents: ['explorer', 'image-gen']
+      const { workspace, roleRegistry, hostRuntime, sessionMetaStore, service } =
+        setupDelegationEnv(root)
+      registerUserImageGenRole(roleRegistry)
+
+      hostRuntime.onPrompt = (childId, text) => {
+        hostRuntime.pushAssistantReply(childId, `Done: ${text}`)
+      }
+
+      // 1. Built-in planner has allow & allowedSubagents: ['explorer', 'reviewer']
       sessionMetaStore.set({
         sessionId: 'planner-root',
         roleId: 'planner',
@@ -1035,22 +1074,67 @@ describe('MetisDelegationService', () => {
         delegationDepth: 0,
       })
 
-      const blockedDefault = await service.callTool(
-        { sessionId: 'planner-root', cwd: workspace },
-        'agent_spawn',
-        { role: 'default', prompt: 'escalate to default role' },
-      )
-      assert.equal(blockedDefault.isError, true)
-      assert.match(JSON.stringify(blockedDefault.result), /not permitted/i)
+      for (const blocked of ['default', 'worker', 'router', 'image-gen'] as const) {
+        const res = await service.callTool(
+          { sessionId: 'planner-root', cwd: workspace },
+          'agent_spawn',
+          { role: blocked, prompt: `escalate to ${blocked}` },
+        )
+        assert.equal(res.isError, true, `expected planner to block delegation to ${blocked}`)
+        assert.match(JSON.stringify(res.result), /not permitted/i)
+      }
       assert.equal(hostRuntime.createdRequests.length, 0)
 
       const allowedExplorer = await service.callTool(
         { sessionId: 'planner-root', cwd: workspace },
         'agent_spawn',
-        { role: 'explorer', prompt: 'inspect docs' },
+        { role: 'explorer', prompt: 'inspect docs', wait: true },
       )
       assert.equal(allowedExplorer.isError, undefined)
-      assert.equal(hostRuntime.createdRequests.length, 1)
+
+      // 2. reviewer is strictly one_shot read-only: even when mode='continuable' is requested,
+      //    it clamps to one_shot and rejects agent_send!
+      const reviewerSpawn = await service.callTool(
+        { sessionId: 'planner-root', cwd: workspace },
+        'agent_spawn',
+        { role: 'reviewer', prompt: 'audit plan', mode: 'continuable', wait: true },
+      )
+      assert.equal(reviewerSpawn.isError, undefined)
+      const reviewerPayload = reviewerSpawn.result as {
+        child_session_id: string
+        mode: string
+        role: string
+      }
+      assert.equal(reviewerPayload.role, 'reviewer')
+      assert.equal(reviewerPayload.mode, 'one_shot')
+      const reviewerCreateReq = hostRuntime.createdRequests.at(-1)!
+      assert.equal(reviewerCreateReq.subagentMode, 'one-shot')
+      assert.equal(reviewerCreateReq.onAsk, 'deny')
+
+      const sendToReviewer = await service.callTool(
+        { sessionId: 'planner-root', cwd: workspace },
+        'agent_send',
+        { child_session_id: reviewerPayload.child_session_id, prompt: 'follow up' },
+      )
+      assert.equal(sendToReviewer.isError, true)
+      assert.match(JSON.stringify(sendToReviewer.result), /one-shot/i)
+
+      // 3. Built-in default (allow: ['*'], no allowedSubagents) can delegate to user image-gen AND all built-in roles
+      sessionMetaStore.set({
+        sessionId: 'default-root',
+        roleId: 'default',
+        cwd: workspace,
+        engine: 'dsh',
+        delegationDepth: 0,
+      })
+      for (const targetRole of ['image-gen', 'worker', 'reviewer', 'explorer', 'planner', 'router'] as const) {
+        const res = await service.callTool(
+          { sessionId: 'default-root', cwd: workspace },
+          'agent_spawn',
+          { role: targetRole, prompt: `run ${targetRole}`, wait: true },
+        )
+        assert.equal(res.isError, undefined, `expected default to delegate to ${targetRole}: ${JSON.stringify(res.result)}`)
+      }
     } finally {
       safeRemoveTree(root)
     }

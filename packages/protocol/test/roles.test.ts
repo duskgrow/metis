@@ -142,6 +142,48 @@ describe('parseMetisRoleSpec, parseMetisGlobalPermissionBaseline, parseMetisSess
     assert.deepEqual(parsed, validRoleInput)
   })
 
+  it('preserves overridesBuiltin: true, omits falsy/absent values, and rejects non-boolean values', () => {
+    const withOverride = parseMetisRoleSpec({
+      ...validRoleInput,
+      source: 'user',
+      overridesBuiltin: true,
+    })
+    assert.equal(withOverride.overridesBuiltin, true)
+
+    const withFalse = parseMetisRoleSpec({
+      ...validRoleInput,
+      source: 'user',
+      overridesBuiltin: false,
+    })
+    assert.equal(withFalse.overridesBuiltin, undefined)
+    assert.equal(Object.prototype.hasOwnProperty.call(withFalse, 'overridesBuiltin'), false)
+
+    const withoutField = parseMetisRoleSpec({ ...validRoleInput, source: 'user' })
+    assert.equal(Object.prototype.hasOwnProperty.call(withoutField, 'overridesBuiltin'), false)
+
+    for (const badValue of ['true', 'false', 1, 0, null, {}, []]) {
+      assert.throws(
+        () => parseMetisRoleSpec({ ...validRoleInput, overridesBuiltin: badValue }),
+        /overridesBuiltin/i,
+      )
+    }
+
+    // Markdown serialization intentionally omits runtime-only overridesBuiltin metadata
+    const md = serializeRoleMarkdown(withOverride)
+    assert.equal(md.includes('overridesBuiltin'), false)
+    assert.equal(parseRoleMarkdown(md).overridesBuiltin, undefined)
+  })
+
+  it('accepts all built-in and work runtime.workRole values', () => {
+    for (const workRole of ['execute', 'worker', 'router', 'plan', 'ask', 'audit', 'hygiene']) {
+      const parsed = parseMetisRoleSpec({
+        ...validRoleInput,
+        runtime: { ...validRoleInput.runtime, workRole },
+      })
+      assert.equal(parsed.runtime?.workRole, workRole)
+    }
+  })
+
   it('rejects invalid schemaVersion, roleId, capability, effect, sandbox, and unknown match keys', () => {
     assert.throws(() => parseMetisRoleSpec(null), /expected an object/i)
     assert.throws(

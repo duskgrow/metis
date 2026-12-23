@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, FileText, Image as ImageIcon, X } from "lucide-react";
+import {
+  AlertCircle,
+  ArrowUpRight,
+  FileText,
+  Image as ImageIcon,
+  X,
+} from "lucide-react";
 import { formatByteSize } from "../bridge/media-attachments";
 import type { ParsedFileReference } from "../bridge/path-utils";
 import type { MessageMediaAttachment, RendererBridge } from "../bridge/types";
@@ -12,14 +18,20 @@ export interface LightboxImage {
   readonly height?: number;
   readonly bytes?: number;
   readonly mediaType?: string;
+  readonly onInspect?: () => void;
+  readonly inspectLabel?: string;
 }
 
 export function ImageLightbox({
   item,
   onClose,
+  onInspect,
+  inspectLabel,
 }: {
   item: LightboxImage | null;
   onClose: () => void;
+  onInspect?: () => void;
+  inspectLabel?: string;
 }) {
   useRegisterOverlay(Boolean(item));
 
@@ -37,6 +49,10 @@ export function ImageLightbox({
   }, [item, onClose]);
 
   if (!item) return null;
+
+  const effectiveInspect = onInspect ?? item.onInspect;
+  const effectiveInspectLabel =
+    inspectLabel ?? item.inspectLabel ?? "在产物面板中查看";
 
   const metaParts: string[] = [];
   if (item.width && item.height) {
@@ -70,15 +86,31 @@ export function ImageLightbox({
               </span>
             )}
           </div>
-          <button
-            type="button"
-            className="icon-btn icon-btn-sm media-lightbox-close"
-            onClick={onClose}
-            aria-label="关闭图片预览"
-            title="关闭 (Esc)"
-          >
-            <X size={15} />
-          </button>
+          <div className="media-lightbox-actions">
+            {effectiveInspect && (
+              <button
+                type="button"
+                className="btn-secondary media-lightbox-inspect-btn"
+                data-testid="media-lightbox-inspect"
+                onClick={() => {
+                  onClose();
+                  effectiveInspect();
+                }}
+              >
+                <span>{effectiveInspectLabel}</span>
+                <ArrowUpRight size={13} aria-hidden="true" />
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn icon-btn-sm media-lightbox-close"
+              onClick={onClose}
+              aria-label="关闭图片预览"
+              title="关闭 (Esc)"
+            >
+              <X size={15} />
+            </button>
+          </div>
         </div>
         <div className="media-lightbox-stage">
           <img
