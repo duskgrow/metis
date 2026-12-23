@@ -370,6 +370,10 @@ test('createWorkspaceDiffFetchHandler validates query params and returns 200 wir
 
 test('agent-server apply mounts GET /api/metis/workspace-diff on connection.fetch.register', async () => {
   const dir = initTempRepo('metis-apply-mount-')
+  const metisHomeDir = mkdtempSync(join(tmpdir(), 'metis-apply-diff-home-'))
+  const previousHome = process.env.METIS_HOME
+  process.env.METIS_HOME = metisHomeDir
+  const disposers: Array<() => void> = []
   try {
     writeFileSync(join(dir, 'a.txt'), 'line1\n', 'utf8')
     git(dir, ['add', 'a.txt'])
@@ -405,7 +409,8 @@ test('agent-server apply mounts GET /api/metis/workspace-diff on connection.fetc
         },
       },
       effect: (fn: () => (() => void) | void) => {
-        fn()
+        const dispose = fn()
+        if (typeof dispose === 'function') disposers.push(dispose)
       },
     }
 
@@ -422,7 +427,11 @@ test('agent-server apply mounts GET /api/metis/workspace-diff on connection.fetc
     assert.equal(json.isGitRepo, true)
     assert.equal(json.added, 1)
   } finally {
+    for (const dispose of disposers) dispose()
+    if (previousHome === undefined) delete process.env.METIS_HOME
+    else process.env.METIS_HOME = previousHome
     rmSync(dir, { recursive: true, force: true })
+    rmSync(metisHomeDir, { recursive: true, force: true })
   }
 })
 

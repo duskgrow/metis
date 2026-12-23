@@ -116,6 +116,7 @@ test('prepareNodeNavigation prepares local-private URL and Hub-proxied remote co
     // Mock remote node with real @metis/agent-server exchange handler
     const exchangeHandler = createAuthExchangeHandler({
       store: devices,
+      env: {},
       connection: {
         authenticatedUrl: (base) => `${base}?token=remote-token`,
         authorizeIndex: (_req: any, res: any) => {

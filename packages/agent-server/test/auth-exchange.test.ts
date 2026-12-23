@@ -165,6 +165,10 @@ test('POST /metis/auth/exchange rejects mode=browser with 403 when METIS_API_ONL
 
 test('agent-server apply logs [metis-server] listening: <originUrl> without launchToken', () => {
   const dir = mkdtempSync(join(tmpdir(), 'metis-agent-server-log-'))
+  const previousHome = process.env.METIS_HOME
+  const previousDeferLog = process.env.METIS_DEFER_LISTENING_LOG
+  process.env.METIS_HOME = dir
+  delete process.env.METIS_DEFER_LISTENING_LOG
   const logged: string[] = []
   const origLog = console.log
   console.log = (...args: unknown[]) => {
@@ -193,6 +197,10 @@ test('agent-server apply logs [metis-server] listening: <originUrl> without laun
     assert.equal(logged.some((line) => line.includes('top-secret-launch-token')), false)
   } finally {
     console.log = origLog
+    if (previousHome === undefined) delete process.env.METIS_HOME
+    else process.env.METIS_HOME = previousHome
+    if (previousDeferLog === undefined) delete process.env.METIS_DEFER_LISTENING_LOG
+    else process.env.METIS_DEFER_LISTENING_LOG = previousDeferLog
     rmSync(dir, { recursive: true, force: true })
   }
 })

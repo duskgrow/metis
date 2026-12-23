@@ -1047,6 +1047,10 @@ test("POST /api/metis/workspace-git/worktree/remove removes clean worktree with 
 
 test("agent-server apply mounts all 6 workspace git/paths routes on connection.fetch.register", async () => {
   const dir = initTempRepo("metis-apply-git-");
+  const metisHomeDir = mkdtempSync(join(tmpdir(), "metis-apply-git-home-"));
+  const previousHome = process.env.METIS_HOME;
+  process.env.METIS_HOME = metisHomeDir;
+  const disposers: Array<() => void> = [];
   try {
     commitFile(dir, "index.txt", "hello\n", "init");
 
@@ -1079,7 +1083,8 @@ test("agent-server apply mounts all 6 workspace git/paths routes on connection.f
         },
       },
       effect: (fn: () => (() => void) | void) => {
-        fn();
+        const dispose = fn();
+        if (typeof dispose === "function") disposers.push(dispose);
       },
     };
 
@@ -1139,7 +1144,11 @@ test("agent-server apply mounts all 6 workspace git/paths routes on connection.f
     assert.equal(json.isGitRepo, true);
     assert.equal(json.branch, "main");
   } finally {
+    for (const dispose of disposers) dispose();
+    if (previousHome === undefined) delete process.env.METIS_HOME;
+    else process.env.METIS_HOME = previousHome;
     rmSync(dir, { recursive: true, force: true });
+    rmSync(metisHomeDir, { recursive: true, force: true });
   }
 });
 
