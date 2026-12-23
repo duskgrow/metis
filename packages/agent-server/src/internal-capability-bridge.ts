@@ -30,14 +30,25 @@ import {
   MetisSearchServiceError,
   type MetisSearchService,
 } from './metis-search-service.ts'
+import type { MetisConfigService } from './metis-config-service.ts'
+import type { MetisDelegationService } from './metis-delegation-service.ts'
 
 export const INTERNAL_CAPABILITIES_BASE_PATH = '/api/metis/internal/capabilities'
 export const DEFAULT_INTERNAL_CAPABILITY_MAX_BODY_BYTES = 256 * 1024
 export const DEFAULT_APPROVAL_TICKET_TTL_MS = 120_000
 export const MAX_APPROVAL_TICKETS_PER_SESSION = 64
 
-export type InternalCapabilityScope = 'terminal.exec' | 'search.code'
-export type InternalCapabilityServerName = 'metis-terminal' | 'metis-search'
+export type InternalCapabilityScope =
+  | 'terminal.exec'
+  | 'search.code'
+  | 'agents.delegate'
+  | 'agents.message'
+  | 'metis.config'
+export type InternalCapabilityServerName =
+  | 'metis-terminal'
+  | 'metis-search'
+  | 'metis-agents'
+  | 'metis-config'
 
 export interface CapabilityTokenBinding {
   readonly tokenId: string
@@ -97,6 +108,26 @@ export interface InternalSearchCapabilityHandler {
   }): Promise<{ readonly result: unknown; readonly isError?: boolean }>
 }
 
+export interface InternalAgentsCapabilityHandler {
+  callTool(input: {
+    readonly sessionId: string
+    readonly cwd: string
+    readonly tool: string
+    readonly arguments: Record<string, unknown>
+    readonly meta?: Record<string, unknown>
+  }): Promise<{ readonly result: unknown; readonly isError?: boolean }>
+}
+
+export interface InternalConfigCapabilityHandler {
+  callTool(input: {
+    readonly sessionId: string
+    readonly cwd: string
+    readonly tool: string
+    readonly arguments: Record<string, unknown>
+    readonly meta?: Record<string, unknown>
+  }): Promise<{ readonly result: unknown; readonly isError?: boolean }>
+}
+
 export type CapabilityAuthResult =
   | { readonly ok: true; readonly binding: CapabilityTokenBinding }
   | { readonly ok: false; readonly status: 401 | 403; readonly error: string }
@@ -104,6 +135,8 @@ export type CapabilityAuthResult =
 export interface InternalCapabilityBridgeOptions {
   readonly terminalHandler?: InternalTerminalCapabilityHandler
   readonly searchHandler?: InternalSearchCapabilityHandler
+  readonly agentsHandler?: InternalAgentsCapabilityHandler
+  readonly configHandler?: InternalConfigCapabilityHandler
   readonly authorizeToolCall?: CapabilityAuthorizer
   readonly maxBodyBytes?: number
   readonly now?: () => number
@@ -160,6 +193,9 @@ export interface CreateInternalCapabilityAuthorizerOptions {
 const VALID_SCOPES: ReadonlySet<string> = new Set<InternalCapabilityScope>([
   'terminal.exec',
   'search.code',
+  'agents.delegate',
+  'agents.message',
+  'metis.config',
 ])
 
 const UNSAFE_JSON_KEYS: ReadonlySet<string> = new Set([
@@ -178,7 +214,7 @@ interface StoredTokenEntry {
 }
 
 interface MatchedCapabilityRoute {
-  readonly scope: InternalCapabilityScope
+  readonly requiredAnyScopes: readonly InternalCapabilityScope[]
   readonly server: InternalCapabilityServerName
 }
 
@@ -348,30 +384,22 @@ function isRelativeInsideRoot(rel: string): boolean {
   return true
 }
 
-const NUL_CHECK_ARG_KEYS = [
-  'command',
-  'CommandLine',
-  'cmd',
-  'script',
-  'cwd',
-  'Cwd',
-  'workdir',
-  'workingDirectory',
-  'working_directory',
-  'path',
-  'Path',
-  'directory',
-  'SearchPath',
-] as const
-
-function hasNulByteInCapabilityArgs(args: Readonly<Record<string, unknown>>): boolean {
-  for (const key of NUL_CHECK_ARG_KEYS) {
-    const value = args[key]
-    if (typeof value === 'string' && value.includes('\0')) {
-      return true
+function hasNulByteInValue(value: unknown, depth = 0): boolean {
+  if (depth > MAX_JSON_SANITIZE_DEPTH) return false
+  if (typeof value === 'string') return value.includes('\0')
+  if (Array.isArray(value)) {
+    return value.some((item) => hasNulByteInValue(item, depth + 1))
+  }
+  if (isPlainObject(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      if (k.includes('\0') || hasNulByteInValue(v, depth + 1)) return true
     }
   }
   return false
+}
+
+function hasNulByteInCapabilityArgs(args: Readonly<Record<string, unknown>>): boolean {
+  return hasNulByteInValue(args, 0)
 }
 
 function matchCapabilityRoute(rawUrl: string | undefined): MatchedCapabilityRoute | undefined {
@@ -396,10 +424,16 @@ function matchCapabilityRoute(rawUrl: string | undefined): MatchedCapabilityRout
   }
 
   if (subpath === '/terminal/call') {
-    return { scope: 'terminal.exec', server: 'metis-terminal' }
+    return { requiredAnyScopes: ['terminal.exec'], server: 'metis-terminal' }
   }
   if (subpath === '/search/call') {
-    return { scope: 'search.code', server: 'metis-search' }
+    return { requiredAnyScopes: ['search.code'], server: 'metis-search' }
+  }
+  if (subpath === '/agents/call') {
+    return { requiredAnyScopes: ['agents.delegate', 'agents.message'], server: 'metis-agents' }
+  }
+  if (subpath === '/config/call') {
+    return { requiredAnyScopes: ['metis.config'], server: 'metis-config' }
   }
   return undefined
 }
@@ -528,6 +562,8 @@ export function buildCapabilityMcpServerConfig(
 export class InternalCapabilityBridge {
   private terminalHandler: InternalTerminalCapabilityHandler | undefined
   private searchHandler: InternalSearchCapabilityHandler | undefined
+  private agentsHandler: InternalAgentsCapabilityHandler | undefined
+  private configHandler: InternalConfigCapabilityHandler | undefined
   private authorizeToolCall: CapabilityAuthorizer | undefined
   private readonly maxBodyBytes: number
   private readonly now: () => number
@@ -545,6 +581,8 @@ export class InternalCapabilityBridge {
   constructor(options: InternalCapabilityBridgeOptions = {}) {
     this.terminalHandler = options.terminalHandler
     this.searchHandler = options.searchHandler
+    this.agentsHandler = options.agentsHandler
+    this.configHandler = options.configHandler
     this.authorizeToolCall = options.authorizeToolCall
     this.maxBodyBytes =
       typeof options.maxBodyBytes === 'number' &&
@@ -562,6 +600,14 @@ export class InternalCapabilityBridge {
 
   setSearchHandler(handler: InternalSearchCapabilityHandler | undefined): void {
     this.searchHandler = handler
+  }
+
+  setAgentsHandler(handler: InternalAgentsCapabilityHandler | undefined): void {
+    this.agentsHandler = handler
+  }
+
+  setConfigHandler(handler: InternalConfigCapabilityHandler | undefined): void {
+    this.configHandler = handler
   }
 
   setAuthorizeToolCall(authorizer: CapabilityAuthorizer | undefined): void {
@@ -769,7 +815,7 @@ export class InternalCapabilityBridge {
 
   authenticate(
     authHeader: string | undefined,
-    requiredScope: InternalCapabilityScope,
+    requiredScope: InternalCapabilityScope | readonly InternalCapabilityScope[],
   ): CapabilityAuthResult {
     if (typeof authHeader !== 'string') {
       return { ok: false, status: 401, error: 'Missing Authorization header' }
@@ -798,11 +844,17 @@ export class InternalCapabilityBridge {
     if (!matchedBinding) {
       return { ok: false, status: 401, error: 'Invalid or revoked capability token' }
     }
-    if (!matchedBinding.allowedCapabilities.has(requiredScope)) {
+    const requiredList = Array.isArray(requiredScope) ? requiredScope : [requiredScope]
+    const hasScope = requiredList.some((scope) => matchedBinding.allowedCapabilities.has(scope))
+    if (!hasScope) {
+      const desc =
+        requiredList.length === 1
+          ? `'${requiredList[0]}'`
+          : `(${requiredList.map((s) => `'${s}'`).join(' or ')})`
       return {
         ok: false,
         status: 403,
-        error: `Capability token lacks required scope '${requiredScope}'`,
+        error: `Capability token lacks required scope ${desc}`,
       }
     }
     return { ok: true, binding: matchedBinding }
@@ -843,7 +895,7 @@ export class InternalCapabilityBridge {
     }
 
     const authHeader = readHeaderString(req.headers?.authorization)
-    const auth = this.authenticate(authHeader, route.scope)
+    const auth = this.authenticate(authHeader, route.requiredAnyScopes)
     if (!auth.ok) {
       sendJsonResponse(res, auth.status, { ok: false, error: auth.error })
       return
@@ -934,7 +986,13 @@ export class InternalCapabilityBridge {
     }
 
     const handler =
-      route.server === 'metis-terminal' ? this.terminalHandler : this.searchHandler
+      route.server === 'metis-terminal'
+        ? this.terminalHandler
+        : route.server === 'metis-search'
+          ? this.searchHandler
+          : route.server === 'metis-agents'
+            ? this.agentsHandler
+            : this.configHandler
     if (!handler) {
       sendJsonResponse(res, 503, {
         ok: false,
@@ -1343,6 +1401,69 @@ export function createInternalSearchCapabilityHandler(
         }
         throw error
       }
+    },
+  }
+}
+
+/**
+ * Adapt `MetisDelegationService` to `InternalAgentsCapabilityHandler` for the
+ * loopback `metis-agents` MCP bridge.
+ */
+export function createInternalAgentsCapabilityHandler(
+  service: MetisDelegationService,
+): InternalAgentsCapabilityHandler {
+  return {
+    async callTool(input) {
+      const tool = input.tool.trim().toLowerCase()
+      const args = stripMcpSyntheticInputKeys(input.arguments) ?? {}
+      if (
+        tool !== 'agent_spawn' &&
+        tool !== 'agent_send' &&
+        tool !== 'agent_status' &&
+        tool !== 'agent_cancel'
+      ) {
+        return {
+          result: {
+            error: `Unknown metis-agents tool: ${input.tool}`,
+            code: 'INVALID_INPUT',
+          },
+          isError: true,
+        }
+      }
+      return service.callTool(
+        { sessionId: input.sessionId, cwd: input.cwd },
+        tool,
+        args,
+      )
+    },
+  }
+}
+
+/**
+ * Adapt `MetisConfigService` to `InternalConfigCapabilityHandler` for the
+ * loopback `metis-config` MCP bridge.
+ */
+export function createInternalConfigCapabilityHandler(
+  service: MetisConfigService,
+): InternalConfigCapabilityHandler {
+  return {
+    async callTool(input) {
+      const tool = input.tool.trim().toLowerCase()
+      const args = stripMcpSyntheticInputKeys(input.arguments) ?? {}
+      if (tool !== 'config_read' && tool !== 'config_propose') {
+        return {
+          result: {
+            error: `Unknown metis-config tool: ${input.tool}`,
+            code: 'INVALID_INPUT',
+          },
+          isError: true,
+        }
+      }
+      return service.callTool(
+        { sessionId: input.sessionId, cwd: input.cwd },
+        tool,
+        args,
+      )
     },
   }
 }

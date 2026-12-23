@@ -19,6 +19,8 @@ import {
   evaluateMetisPermission,
   isLazyMcpToolName,
   isMcpPrefixedToolName,
+  isMetisAgentsMcpServer,
+  isMetisConfigMcpServer,
   isMetisSearchMcpServer,
   isMetisTerminalMcpServer,
   isValidMetisCapabilityId,
@@ -58,7 +60,7 @@ const EDIT_TOOL_NAME_PATTERN =
 const COMMAND_TOOL_NAME_PATTERN =
   /(?:^|[^a-z0-9])(?:run_command|bash|shell|terminal|execute|command|exec|pwsh|powershell|zsh|fish|sh|cmd)(?:$|[^a-z0-9])/i
 const DIRECT_BUILTIN_MCP_SLASH_RE =
-  /^(metis[-_](?:terminal|search|work))\/([A-Za-z0-9_.-]+)$/i
+  /^(metis[-_](?:terminal|search|work|agents|config))\/([A-Za-z0-9_.-]+)$/i
 const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/
 const WINDOWS_DRIVE_RELATIVE_RE = /^([A-Za-z]):(?!\/)/
 
@@ -612,6 +614,81 @@ export function buildPermissionEvalRequestFromMcpCall(
     }
   }
 
+  if (isMetisAgentsMcpServer(input.mcpServer)) {
+    const targetRole =
+      typeof args?.role === 'string' && args.role.trim().length > 0
+        ? args.role.trim()
+        : undefined
+    if (toolLower === 'agent_spawn') {
+      return {
+        capability: 'agents.delegate',
+        mcpServer: 'metis-agents',
+        mcpTool: 'agent_spawn',
+        ...(targetRole ? { targetRole } : {}),
+        ...(input.annotations ? { annotations: input.annotations } : {}),
+      }
+    }
+    if (toolLower === 'agent_send') {
+      return {
+        capability: 'agents.message',
+        mcpServer: 'metis-agents',
+        mcpTool: 'agent_send',
+        ...(targetRole ? { targetRole } : {}),
+        ...(input.annotations ? { annotations: input.annotations } : {}),
+      }
+    }
+    if (toolLower === 'agent_status' || toolLower === 'agent_cancel') {
+      return {
+        capability: 'agents.message',
+        mcpServer: 'metis-agents',
+        mcpTool: toolLower,
+        ...(input.annotations ? { annotations: input.annotations } : {}),
+      }
+    }
+    return {
+      capability: buildAcpMcpCapabilityId('metis-agents', toolLower),
+      mcpServer: 'metis-agents',
+      ...(toolLower ? { mcpTool: toolLower } : {}),
+      ...(input.annotations ? { annotations: input.annotations } : {}),
+    }
+  }
+
+  if (isMetisConfigMcpServer(input.mcpServer)) {
+    if (toolLower === 'config_read') {
+      return {
+        capability: 'metis.config',
+        mcpServer: 'metis-config',
+        mcpTool: 'config_read',
+        configOp: 'read',
+        ...(input.annotations ? { annotations: input.annotations } : {}),
+      }
+    }
+    if (toolLower === 'config_propose') {
+      const target = pickInputStr(args, ['target'])?.toLowerCase()
+      const configOp =
+        target === 'role'
+          ? 'write_role'
+          : target === 'permissions'
+            ? 'write_permissions'
+            : target === 'env'
+              ? 'write_env'
+              : undefined
+      return {
+        capability: 'metis.config',
+        mcpServer: 'metis-config',
+        mcpTool: 'config_propose',
+        ...(configOp ? { configOp } : {}),
+        ...(input.annotations ? { annotations: input.annotations } : {}),
+      }
+    }
+    return {
+      capability: buildAcpMcpCapabilityId('metis-config', toolLower),
+      mcpServer: 'metis-config',
+      ...(toolLower ? { mcpTool: toolLower } : {}),
+      ...(input.annotations ? { annotations: input.annotations } : {}),
+    }
+  }
+
   const normalizedServer =
     input.mcpServer?.trim().toLowerCase() === 'metis_work' ? 'metis-work' : input.mcpServer
   return {
@@ -622,37 +699,44 @@ export function buildPermissionEvalRequestFromMcpCall(
   }
 }
 
-/**
- * Return true when `terminal.exec` is denied in `role` (capability omitted and no
- * non-deny scoped rule, OR default is `'deny'` with no non-deny scoped rule, OR
- * an unscoped `'deny'` rule exists with no non-deny scoped rule).
- */
-export function isTerminalExecDeniedInRole(role: MetisRoleSpec): boolean {
+function isCapabilityDeniedInRole(
+  role: MetisRoleSpec,
+  capability: MetisCapabilityId,
+): boolean {
   const rules = role.permissions.rules ?? []
   const hasScopedNonDenyRule = rules.some(
     (rule) =>
-      rule.capability === 'terminal.exec' &&
+      rule.capability === capability &&
       rule.effect !== 'deny' &&
       rule.match !== undefined &&
       Object.keys(rule.match).length > 0,
   )
-  const hasCapability = role.capabilities.includes('terminal.exec')
+  const hasCapability = role.capabilities.includes(capability)
   if (!hasCapability && !hasScopedNonDenyRule) {
     return true
   }
   const hasUnscopedDenyRule = rules.some(
     (rule) =>
-      rule.capability === 'terminal.exec' &&
+      rule.capability === capability &&
       rule.effect === 'deny' &&
       (!rule.match || Object.keys(rule.match).length === 0),
   )
   if (hasUnscopedDenyRule && !hasScopedNonDenyRule) {
     return true
   }
-  if (role.permissions.defaults?.['terminal.exec'] === 'deny' && !hasScopedNonDenyRule) {
+  if (role.permissions.defaults?.[capability] === 'deny' && !hasScopedNonDenyRule) {
     return true
   }
   return false
+}
+
+/**
+ * Return true when `terminal.exec` is denied in `role` (capability omitted and no
+ * non-deny scoped rule, OR default is `'deny'` with no non-deny scoped rule, OR
+ * an unscoped `'deny'` rule exists with no non-deny scoped rule).
+ */
+export function isTerminalExecDeniedInRole(role: MetisRoleSpec): boolean {
+  return isCapabilityDeniedInRole(role, 'terminal.exec')
 }
 
 const SYNTHETIC_FS_READ_BASELINE_CHECK_ROLE: MetisRoleSpec = {
@@ -732,6 +816,107 @@ export function evaluateRolePermissionWithBuiltinSemantics(
     }
   }
 
+  if (isMetisAgentsMcpServer(request.mcpServer)) {
+    const toolLower = request.mcpTool?.trim().toLowerCase()
+    if (toolLower === 'agent_status' || toolLower === 'agent_cancel') {
+      const delegateDenied =
+        isCapabilityDeniedInRole(role, 'agents.delegate') ||
+        (role.delegation !== undefined &&
+          (role.delegation.allow.length === 0 ||
+            (role.delegation.allowedSubagents !== undefined &&
+              role.delegation.allowedSubagents.length === 0)))
+      const messageDenied = isCapabilityDeniedInRole(role, 'agents.message')
+      if (delegateDenied && messageDenied) {
+        return {
+          effect: 'deny',
+          effectiveDecision: 'deny',
+          source: 'role_capability',
+          reason: `Role "${role.id}" denies agents.delegate and agents.message; metis-agents ${toolLower} is denied`,
+        }
+      }
+      return {
+        effect: 'allow',
+        effectiveDecision: 'allow',
+        source: 'role_default',
+        reason: `Ownership-scoped metis-agents ${toolLower} is allowed for role "${role.id}"`,
+      }
+    }
+    if (
+      toolLower !== 'agent_spawn' &&
+      toolLower !== 'agent_send'
+    ) {
+      return {
+        effect: 'deny',
+        effectiveDecision: 'deny',
+        source: 'role_capability',
+        reason: `Unknown metis-agents tool "${request.mcpTool ?? ''}" is denied (fail-closed)`,
+      }
+    }
+  }
+
+  if (request.capability === 'agents.delegate' && role.delegation !== undefined) {
+    const allowList = role.delegation.allow
+    const allowedSubagents = role.delegation.allowedSubagents
+    if (allowList.length === 0) {
+      return {
+        effect: 'deny',
+        effectiveDecision: 'deny',
+        source: 'role_capability',
+        reason: `Role "${role.id}" forbids delegation (delegation.allow is empty)`,
+      }
+    }
+    if (allowedSubagents !== undefined && allowedSubagents.length === 0) {
+      return {
+        effect: 'deny',
+        effectiveDecision: 'deny',
+        source: 'role_capability',
+        reason: `Role "${role.id}" forbids delegation (delegation.allowedSubagents is empty)`,
+      }
+    }
+    if (request.targetRole !== undefined) {
+      const allowedByAllow =
+        allowList.includes('*') || allowList.includes(request.targetRole)
+      const allowedBySubagents =
+        allowedSubagents === undefined ||
+        allowedSubagents.includes('*') ||
+        allowedSubagents.includes(request.targetRole)
+      if (!allowedByAllow || !allowedBySubagents) {
+        return {
+          effect: 'deny',
+          effectiveDecision: 'deny',
+          source: 'role_capability',
+          reason: `Role "${role.id}" is not permitted to delegate to role "${request.targetRole}"`,
+        }
+      }
+    }
+  }
+
+  if (isMetisConfigMcpServer(request.mcpServer)) {
+    const toolLower = request.mcpTool?.trim().toLowerCase()
+    if (toolLower === 'config_propose') {
+      if (
+        request.configOp !== 'write_role' &&
+        request.configOp !== 'write_permissions' &&
+        request.configOp !== 'write_env'
+      ) {
+        return {
+          effect: 'deny',
+          effectiveDecision: 'deny',
+          source: 'role_capability',
+          reason:
+            'config_propose requires valid target ("role" | "permissions" | "env") (fail-closed)',
+        }
+      }
+    } else if (toolLower !== 'config_read') {
+      return {
+        effect: 'deny',
+        effectiveDecision: 'deny',
+        source: 'role_capability',
+        reason: `Unknown metis-config tool "${request.mcpTool ?? ''}" is denied (fail-closed)`,
+      }
+    }
+  }
+
   if (request.capability === 'search.code') {
     if (request.path !== undefined) {
       const baselineCheck = evaluateMetisPermission({
@@ -758,7 +943,7 @@ export function evaluateRolePermissionWithBuiltinSemantics(
     }
   }
 
-  return evaluateMetisPermission({
+  const evaluated = evaluateMetisPermission({
     role,
     request,
     globalBaseline,
@@ -766,6 +951,35 @@ export function evaluateRolePermissionWithBuiltinSemantics(
     ...(sessionGrants ? { sessionGrants } : {}),
     ...(onAskOverride ? { onAskOverride } : {}),
   })
+
+  if (
+    request.capability === 'metis.config' &&
+    (request.configOp === 'write_role' ||
+      request.configOp === 'write_permissions' ||
+      request.configOp === 'write_env') &&
+    evaluated.effectiveDecision !== 'deny' &&
+    evaluated.effectiveDecision !== 'ask_strict'
+  ) {
+    const effectiveOnAsk: MetisOnAskPolicy =
+      onAskOverride ?? role.permissions.onAsk ?? 'prompt'
+    if (effectiveOnAsk === 'deny') {
+      return {
+        effect: 'ask_strict',
+        effectiveDecision: 'deny',
+        source: 'on_ask_deny',
+        reason:
+          'Immutable redline: metis.config write operations require strict confirmation (denied by onAsk=deny)',
+      }
+    }
+    return {
+      effect: 'ask_strict',
+      effectiveDecision: 'ask_strict',
+      source: 'global_baseline',
+      reason: 'Immutable redline: metis.config write operations always require strict confirmation',
+    }
+  }
+
+  return evaluated
 }
 
 /**

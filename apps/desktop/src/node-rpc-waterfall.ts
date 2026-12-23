@@ -17,6 +17,7 @@ interface QuestionMeta {
 interface PendingApproval {
   readonly sessionId?: string;
   readonly toolName?: string;
+  readonly strict: boolean;
   readonly resolve: (outcome: ApprovalOutcome) => void;
   readonly cleanup: () => void;
 }
@@ -435,8 +436,15 @@ export class NodeWaterfallRegistry {
       nonEmptyStr(rec.id) ??
       this.nextId();
     const toolName = nonEmptyStr(rec.toolName) ?? "tool";
+    const isStrict =
+      rec.strict === true ||
+      (typeof rec.reason === "string" && rec.reason.includes("[ask_strict]"));
     const grantKey = this.approvalGrantKey(sessionId, toolName);
-    if (grantKey !== undefined && this.sessionApprovalGrants.has(grantKey)) {
+    if (
+      !isStrict &&
+      grantKey !== undefined &&
+      this.sessionApprovalGrants.has(grantKey)
+    ) {
       return Promise.resolve("allowed-once");
     }
 
@@ -451,6 +459,7 @@ export class NodeWaterfallRegistry {
       this.pendingApprovals.set(callId, {
         sessionId,
         toolName,
+        strict: isStrict,
         resolve,
         cleanup: () => meta.signal?.removeEventListener("abort", onAbort),
       });
@@ -458,6 +467,13 @@ export class NodeWaterfallRegistry {
       const displayReason = isRecord(rec.displayReason)
         ? toCloneableJson(rec.displayReason)
         : undefined;
+      const diffPreview =
+        typeof rec.diffPreview === "string" && rec.diffPreview.length > 0
+          ? rec.diffPreview
+          : undefined;
+      const command = nonEmptyStr(rec.command);
+      const title = nonEmptyStr(rec.title);
+      const capability = nonEmptyStr(rec.capability);
       this.emit({
         type: "approval.requested",
         nodeId: this.nodeId,
@@ -469,8 +485,13 @@ export class NodeWaterfallRegistry {
           callId,
           ...(sessionId !== undefined ? { sessionId } : {}),
           toolName,
+          strict: isStrict,
           ...(typeof rec.reason === "string" ? { reason: rec.reason } : {}),
           ...(displayReason !== undefined ? { displayReason } : {}),
+          ...(diffPreview !== undefined ? { diffPreview } : {}),
+          ...(command !== undefined ? { command } : {}),
+          ...(title !== undefined ? { title } : {}),
+          ...(capability !== undefined ? { capability } : {}),
         },
       });
     });
@@ -530,6 +551,17 @@ export class NodeWaterfallRegistry {
     return this.pendingApprovals.has(approvalId);
   }
 
+  clearSessionApprovalGrants(sessionId: string): void {
+    const trimmed = sessionId.trim();
+    if (!trimmed) return;
+    const prefix = `${trimmed}\0`;
+    for (const key of this.sessionApprovalGrants) {
+      if (key.startsWith(prefix)) {
+        this.sessionApprovalGrants.delete(key);
+      }
+    }
+  }
+
   respondApproval(
     approvalId: string,
     decision: string,
@@ -546,6 +578,7 @@ export class NodeWaterfallRegistry {
     if (!entry) return { ok: true, data: { resolved: false } };
     const normalizedDecision = decision.trim().toLowerCase();
     if (
+      !entry.strict &&
       outcome === "allowed-once" &&
       (rememberSession === true ||
         normalizedDecision === "allow_session" ||

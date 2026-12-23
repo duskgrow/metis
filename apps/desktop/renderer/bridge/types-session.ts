@@ -13,6 +13,7 @@ import type {
   MetisToolLocation,
   MetisToolViewPayload,
 } from "@metis/protocol/runtime";
+import type { MetisOnAskPolicy } from "@metis/protocol";
 
 export type ComposerAttachmentKind =
   | "file"
@@ -276,6 +277,9 @@ export interface PendingApproval {
   command: string;
   riskLevel: "destructive" | "write";
   reason: string;
+  strict?: boolean;
+  capability?: string;
+  diffPreview?: string;
   receivedAtMs?: number;
 }
 
@@ -372,6 +376,8 @@ export interface SendMessageOptions {
   contentParts?: readonly MetisPromptContentPart[];
   resourceLinks?: readonly MetisPromptResourceLink[];
   permissionPreset?: string;
+  roleId?: string;
+  onAsk?: MetisOnAskPolicy;
   model?: string;
   effort?: string;
 }

@@ -1489,10 +1489,287 @@ export function createElectronBridge(
         return rollback(res, "提交审批决定失败");
       }
       acpPoller.clearPermissionOptions?.(itemId);
+      if (decision === "allow_session" && api.runtime?.sessionGrantsList) {
+        void bridge.listSessionGrants?.(sid);
+      }
       if (runtimeRegistry.adapterForSession(sid, targetSession).id !== "dsh") {
         acpPoller.startPolling(nodeId, sid);
       }
       return true;
+    },
+    async listRoles(nodeId) {
+      if (!api.runtime?.rolesList) {
+        return {
+          ok: true,
+          roles: state.rolesByNode?.[nodeId] ?? [],
+          supported: false,
+        };
+      }
+      const res = await safeInvoke(() => api.runtime?.rolesList?.({ nodeId }));
+      if (!res?.ok || !res.data || !Array.isArray(res.data.roles)) {
+        return {
+          ok: false,
+          roles: state.rolesByNode?.[nodeId] ?? [],
+          error: res?.error ? formatUserError(res.error) : "获取角色列表失败",
+        };
+      }
+      if (!state.rolesByNode) state.rolesByNode = {};
+      state.rolesByNode[nodeId] = [...res.data.roles];
+      emit();
+      return {
+        ok: true,
+        roles: [...res.data.roles],
+        supported: res.data.supported !== false,
+      };
+    },
+    async saveRole(nodeId, input) {
+      if (!api.runtime?.roleSave) {
+        return { ok: false, error: "当前宿主暂不支持保存角色配置" };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.roleSave?.({
+          nodeId,
+          ...(input.spec ? { spec: input.spec } : {}),
+          ...(input.markdown ? { markdown: input.markdown } : {}),
+        }),
+      );
+      if (!res?.ok || !res.data?.role) {
+        return {
+          ok: false,
+          error: res?.error ? formatUserError(res.error) : "保存角色配置失败",
+        };
+      }
+      const savedRole = res.data.role;
+      if (!state.rolesByNode) state.rolesByNode = {};
+      const existing = state.rolesByNode[nodeId] ?? [];
+      const idx = existing.findIndex((r) => r.id === savedRole.id);
+      state.rolesByNode[nodeId] =
+        idx >= 0
+          ? existing.map((r, i) => (i === idx ? savedRole : r))
+          : [...existing, savedRole];
+      emit();
+      return {
+        ok: true,
+        role: savedRole,
+        markdown: res.data.markdown,
+      };
+    },
+    async deleteRole(nodeId, roleId) {
+      if (!api.runtime?.roleDelete) {
+        return { ok: false, error: "当前宿主暂不支持删除角色配置" };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.roleDelete?.({ nodeId, id: roleId }),
+      );
+      if (!res?.ok || !res.data?.deleted) {
+        return {
+          ok: false,
+          error: res?.error ? formatUserError(res.error) : "删除角色失败",
+        };
+      }
+      if (res.data.revertedToBuiltin && api.runtime?.rolesList) {
+        await bridge.listRoles?.(nodeId);
+      } else {
+        if (!state.rolesByNode) state.rolesByNode = {};
+        state.rolesByNode[nodeId] = (state.rolesByNode[nodeId] ?? []).filter(
+          (r) => r.id !== roleId,
+        );
+        emit();
+      }
+      return {
+        ok: true,
+        id: res.data.id,
+        revertedToBuiltin: res.data.revertedToBuiltin,
+      };
+    },
+    async getPermissionsBaseline(nodeId) {
+      if (!api.runtime?.permissionsGet) {
+        return {
+          ok: true,
+          baseline: state.permissionsBaselineByNode?.[nodeId],
+          supported: false,
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.permissionsGet?.({ nodeId }),
+      );
+      if (!res?.ok || !res.data?.baseline) {
+        return {
+          ok: false,
+          baseline: state.permissionsBaselineByNode?.[nodeId],
+          error: res?.error
+            ? formatUserError(res.error)
+            : "获取全局权限基线失败",
+        };
+      }
+      if (!state.permissionsBaselineByNode) {
+        state.permissionsBaselineByNode = {};
+      }
+      state.permissionsBaselineByNode[nodeId] = res.data.baseline;
+      emit();
+      return {
+        ok: true,
+        baseline: res.data.baseline,
+        supported: res.data.supported !== false,
+      };
+    },
+    async savePermissionsBaseline(nodeId, baseline) {
+      if (!api.runtime?.permissionsSave) {
+        return { ok: false, error: "当前宿主暂不支持保存全局权限基线" };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.permissionsSave?.({ nodeId, baseline }),
+      );
+      if (!res?.ok || !res.data?.baseline) {
+        return {
+          ok: false,
+          error: res?.error
+            ? formatUserError(res.error)
+            : "保存全局权限基线失败",
+        };
+      }
+      if (!state.permissionsBaselineByNode) {
+        state.permissionsBaselineByNode = {};
+      }
+      state.permissionsBaselineByNode[nodeId] = res.data.baseline;
+      emit();
+      return { ok: true, baseline: res.data.baseline };
+    },
+    async getEnvSettings(nodeId, cwd) {
+      if (!api.runtime?.envSettingsGet) {
+        return {
+          ok: true,
+          data: state.envSettingsByNode?.[nodeId],
+          supported: false,
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.envSettingsGet?.({
+          nodeId,
+          ...(cwd ? { cwd } : {}),
+        }),
+      );
+      if (!res?.ok || !res.data) {
+        return {
+          ok: false,
+          data: state.envSettingsByNode?.[nodeId],
+          error: res?.error ? formatUserError(res.error) : "获取环境设置失败",
+        };
+      }
+      if (!state.envSettingsByNode) state.envSettingsByNode = {};
+      const { supported, ...envData } = res.data;
+      state.envSettingsByNode[nodeId] = envData;
+      emit();
+      return {
+        ok: true,
+        data: envData,
+        supported: supported !== false,
+      };
+    },
+    async saveEnvSettings(nodeId, patch, cwd) {
+      if (!api.runtime?.envSettingsSave) {
+        return { ok: false, error: "当前宿主暂不支持保存环境设置" };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.envSettingsSave?.({
+          nodeId,
+          patch,
+          ...(patch.shell !== undefined ? { shell: patch.shell } : {}),
+          ...(patch.direnv !== undefined ? { direnv: patch.direnv } : {}),
+          ...(cwd ? { cwd } : {}),
+        }),
+      );
+      if (!res?.ok || !res.data) {
+        return {
+          ok: false,
+          error: res?.error ? formatUserError(res.error) : "保存环境设置失败",
+        };
+      }
+      if (!state.envSettingsByNode) state.envSettingsByNode = {};
+      state.envSettingsByNode[nodeId] = res.data;
+      emit();
+      return { ok: true, data: res.data };
+    },
+    async listSessionGrants(sessionId) {
+      const target = state.sessions.find((s) => s.id === sessionId);
+      const nodeId = target?.hostId || nodeIdFor(sessionId);
+      if (!nodeId || !api.runtime?.sessionGrantsList) {
+        return {
+          ok: true,
+          grants: target?.sessionGrants ? [...target.sessionGrants] : [],
+          supported: false,
+        };
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.sessionGrantsList?.({ nodeId, sessionId }),
+      );
+      if (!res?.ok || !res.data || !Array.isArray(res.data.grants)) {
+        return {
+          ok: false,
+          grants: target?.sessionGrants ? [...target.sessionGrants] : [],
+          error: res?.error
+            ? formatUserError(res.error)
+            : "获取会话临时授权失败",
+        };
+      }
+      if (target) {
+        target.sessionGrants = res.data.grants.map((g) => ({ ...g }));
+        emit();
+      }
+      return {
+        ok: true,
+        grants: res.data.grants.map((g) => ({ ...g })),
+        supported: res.data.supported !== false,
+      };
+    },
+    async revokeSessionGrant(sessionId, grantId) {
+      const target = state.sessions.find((s) => s.id === sessionId);
+      const nodeId = target?.hostId || nodeIdFor(sessionId);
+      if (!nodeId || !api.runtime?.sessionGrantRevoke) {
+        return {
+          ok: false,
+          grants: target?.sessionGrants ? [...target.sessionGrants] : [],
+          error: "当前宿主暂不支持撤销临时授权",
+        };
+      }
+      const prevGrants = target?.sessionGrants
+        ? target.sessionGrants.map((g) => ({ ...g }))
+        : undefined;
+      if (target && prevGrants) {
+        target.sessionGrants = grantId
+          ? prevGrants.filter((g) => g.id !== grantId)
+          : [];
+        emit();
+      }
+      const res = await safeInvoke(() =>
+        api.runtime?.sessionGrantRevoke?.({
+          nodeId,
+          sessionId,
+          ...(grantId ? { grantId } : {}),
+        }),
+      );
+      if (!res?.ok || !res.data) {
+        if (target && prevGrants !== undefined) {
+          target.sessionGrants = prevGrants;
+          emit();
+        }
+        return {
+          ok: false,
+          grants: prevGrants ?? [],
+          error: res?.error
+            ? formatUserError(res.error)
+            : "撤销会话临时授权失败",
+        };
+      }
+      if (target) {
+        target.sessionGrants = res.data.grants.map((g) => ({ ...g }));
+        emit();
+      }
+      return {
+        ok: true,
+        revoked: res.data.revoked,
+        grants: res.data.grants.map((g) => ({ ...g })),
+      };
     },
     async answerQuestion(id, answer) {
       return await bridge.respondQuestion(id, answer);

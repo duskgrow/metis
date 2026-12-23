@@ -13,6 +13,7 @@ import {
   classifyAcpPermissionRequest,
   decideAcpPermission,
   evaluateAcpRolePermission,
+  evaluateRolePermissionWithBuiltinSemantics,
   legacyHostPermissionModeFromAcpMode,
   normalizeEvalPathAgainstCwd,
   parseHostPermissionMode,
@@ -710,5 +711,246 @@ test('C3: normalizeEvalPathAgainstCwd & permission-policy block symlink workspac
     assert.match(nulCwdEval.result.reason ?? '', /NUL/i)
   } finally {
     safeRemoveTree(rootDir)
+  }
+})
+
+test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict baseline and fail-closed unknown targets', () => {
+  const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+  const plannerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
+  const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
+  const imageGenRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'image-gen')!
+  const permissiveConfigRole: MetisRoleSpec = {
+    ...defaultRole,
+    id: 'permissive-config',
+    permissions: {
+      ...defaultRole.permissions,
+      defaults: {
+        ...defaultRole.permissions.defaults,
+        'metis.config': 'allow',
+      },
+    },
+  }
+  const restrictedDelegateRole: MetisRoleSpec = {
+    ...defaultRole,
+    id: 'restricted-delegate',
+    delegation: {
+      allow: ['explorer'],
+      maxDepth: 1,
+    },
+  }
+
+  // metis-agents/agent_spawn -> agents.delegate + targetRole
+  const spawnDefault = evaluateAcpRolePermission({
+    role: defaultRole,
+    req: {
+      toolName: 'metis-agents/agent_spawn',
+      raw: { toolCall: { rawInput: { role: 'image-gen', prompt: 'Draw a logo' } } },
+    },
+    globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  })
+  assert.equal(spawnDefault.request.capability, 'agents.delegate')
+  assert.equal(spawnDefault.request.targetRole, 'image-gen')
+  assert.equal(spawnDefault.result.effectiveDecision, 'ask')
+
+  // Restricted delegation.allow denies disallowed targetRole
+  const spawnRestrictedDenied = evaluateAcpRolePermission({
+    role: restrictedDelegateRole,
+    req: {
+      toolName: 'mcp_metis-agents_agent_spawn',
+      raw: { toolCall: { rawInput: { role: 'image-gen', prompt: 'Draw a logo' } } },
+    },
+    globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  })
+  assert.equal(spawnRestrictedDenied.result.effectiveDecision, 'deny')
+
+  // metis-agents/agent_send -> agents.message
+  const sendDefault = evaluateAcpRolePermission({
+    role: defaultRole,
+    req: {
+      toolName: 'metis-agents/agent_send',
+      raw: { toolCall: { rawInput: { child_session_id: 'c1', prompt: 'More', role: 'explorer' } } },
+    },
+    globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  })
+  assert.equal(sendDefault.request.capability, 'agents.message')
+  assert.equal(sendDefault.request.targetRole, 'explorer')
+  assert.equal(sendDefault.result.effectiveDecision, 'ask')
+
+  // metis-agents/agent_status & agent_cancel -> allow for default/planner, deny when both capabilities denied
+  for (const tool of ['agent_status', 'agent_cancel'] as const) {
+    assert.equal(
+      evaluateAcpRolePermission({
+        role: defaultRole,
+        req: { toolName: `metis-agents/${tool}`, raw: {} },
+        globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+      }).result.effectiveDecision,
+      'allow',
+    )
+    assert.equal(
+      evaluateAcpRolePermission({
+        role: explorerRole,
+        req: { toolName: `metis-agents/${tool}`, raw: {} },
+        globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+      }).result.effectiveDecision,
+      'deny',
+    )
+    assert.equal(
+      evaluateAcpRolePermission({
+        role: imageGenRole,
+        req: { toolName: `metis-agents/${tool}`, raw: {} },
+        globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+      }).result.effectiveDecision,
+      'deny',
+    )
+  }
+
+  // metis-config/config_read -> allow for default, deny for planner/explorer/image-gen
+  const readDefault = evaluateAcpRolePermission({
+    role: defaultRole,
+    req: {
+      toolName: 'metis-config/config_read',
+      raw: { toolCall: { rawInput: { target: 'roles' } } },
+    },
+    globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  })
+  assert.equal(readDefault.request.capability, 'metis.config')
+  assert.equal(readDefault.request.configOp, 'read')
+  assert.equal(readDefault.result.effectiveDecision, 'allow')
+
+  for (const nonConfigRole of [plannerRole, explorerRole, imageGenRole]) {
+    assert.equal(
+      evaluateAcpRolePermission({
+        role: nonConfigRole,
+        req: {
+          toolName: 'metis-config/config_read',
+          raw: { toolCall: { rawInput: { target: 'roles' } } },
+        },
+        globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+      }).result.effectiveDecision,
+      'deny',
+    )
+  }
+
+  // metis-config/config_propose -> Global Baseline enforces ask_strict even when role defaults allow
+  for (const [target, expectedOp] of [
+    ['role', 'write_role'],
+    ['permissions', 'write_permissions'],
+    ['env', 'write_env'],
+  ] as const) {
+    const evalRes = evaluateAcpRolePermission({
+      role: permissiveConfigRole,
+      req: {
+        toolName: 'mcp_metis-config_config_propose',
+        raw: { toolCall: { rawInput: { target, action: 'upsert', data: {} } } },
+      },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    })
+    assert.equal(evalRes.request.capability, 'metis.config')
+    assert.equal(evalRes.request.configOp, expectedOp)
+    assert.equal(evalRes.result.effectiveDecision, 'ask_strict')
+    assert.equal(evalRes.result.source, 'global_baseline')
+  }
+
+  // Unknown or missing config_propose target fails closed to deny
+  for (const badInput of [{ action: 'upsert' }, { target: 'secrets', action: 'upsert' }]) {
+    const badEval = evaluateAcpRolePermission({
+      role: permissiveConfigRole,
+      req: {
+        toolName: 'metis-config/config_propose',
+        raw: { toolCall: { rawInput: badInput } },
+      },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    })
+    assert.equal(badEval.result.effectiveDecision, 'deny')
+  }
+
+  // C2: allowedSubagents intersection blocks targetRole not in BOTH allow and allowedSubagents
+  const spawnDefaultToDefault = evaluateAcpRolePermission({
+    role: defaultRole, // allow: ['*'], allowedSubagents: ['explorer', 'image-gen']
+    req: {
+      toolName: 'metis-agents/agent_spawn',
+      raw: { toolCall: { rawInput: { role: 'default', prompt: 'Escalate to default' } } },
+    },
+    globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  })
+  assert.equal(spawnDefaultToDefault.result.effectiveDecision, 'deny')
+
+  const spawnPlannerToDefault = evaluateAcpRolePermission({
+    role: plannerRole, // allow: ['explorer', 'image-gen'], allowedSubagents: ['explorer', 'image-gen']
+    req: {
+      toolName: 'metis-agents/agent_spawn',
+      raw: { toolCall: { rawInput: { role: 'default', prompt: 'Escalate to default' } } },
+    },
+    globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  })
+  assert.equal(spawnPlannerToDefault.result.effectiveDecision, 'deny')
+
+  const overlapRole: MetisRoleSpec = {
+    ...defaultRole,
+    id: 'overlap-delegate',
+    delegation: {
+      allow: ['explorer', 'planner'],
+      allowedSubagents: ['explorer', 'image-gen'],
+      maxDepth: 1,
+    },
+  }
+  assert.equal(
+    evaluateAcpRolePermission({
+      role: overlapRole,
+      req: {
+        toolName: 'metis-agents/agent_spawn',
+        raw: { toolCall: { rawInput: { role: 'explorer', prompt: 'Inspect' } } },
+      },
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    }).result.effectiveDecision,
+    'ask',
+  )
+  for (const blockedTarget of ['planner', 'image-gen', 'default'] as const) {
+    assert.equal(
+      evaluateAcpRolePermission({
+        role: overlapRole,
+        req: {
+          toolName: 'metis-agents/agent_spawn',
+          raw: { toolCall: { rawInput: { role: blockedTarget, prompt: 'Blocked' } } },
+        },
+        globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+      }).result.effectiveDecision,
+      'deny',
+      `expected intersection to deny target "${blockedTarget}"`,
+    )
+  }
+
+  // C5: Immutable ask_strict floor for metis.config writes even with empty baseline + permissive defaults
+  const emptyBaseline = { schemaVersion: 1 as const, rules: [] }
+  for (const [target, expectedOp] of [
+    ['role', 'write_role'],
+    ['permissions', 'write_permissions'],
+    ['env', 'write_env'],
+  ] as const) {
+    const mcpFloorEval = evaluateAcpRolePermission({
+      role: permissiveConfigRole,
+      req: {
+        toolName: 'mcp_metis-config_config_propose',
+        raw: { toolCall: { rawInput: { target, action: 'upsert', data: {} } } },
+      },
+      globalBaseline: emptyBaseline,
+    })
+    assert.equal(mcpFloorEval.request.configOp, expectedOp)
+    assert.equal(mcpFloorEval.result.effectiveDecision, 'ask_strict')
+
+    const directFloorEval = evaluateRolePermissionWithBuiltinSemantics({
+      role: permissiveConfigRole,
+      request: { capability: 'metis.config', configOp: expectedOp },
+      globalBaseline: emptyBaseline,
+    })
+    assert.equal(directFloorEval.effectiveDecision, 'ask_strict')
+
+    const onAskDenyFloorEval = evaluateRolePermissionWithBuiltinSemantics({
+      role: permissiveConfigRole,
+      request: { capability: 'metis.config', configOp: expectedOp },
+      globalBaseline: emptyBaseline,
+      onAskOverride: 'deny',
+    })
+    assert.equal(onAskDenyFloorEval.effectiveDecision, 'deny')
   }
 })

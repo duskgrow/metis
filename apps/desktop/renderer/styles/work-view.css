@@ -4200,7 +4200,9 @@
   font-size: 11.5px;
 }
 
-.bridge-copilot-composer-wrap .perm-popover {
+.bridge-copilot-composer-wrap .perm-popover,
+.bridge-copilot-composer-wrap .role-popover,
+.bridge-copilot-composer-wrap .grants-popover {
   min-width: 236px;
   max-width: calc(100vw - 32px);
 }

@@ -6794,20 +6794,28 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
 
   const materializedCalls: Array<{
     nodeId: string;
-    modelSelection?: { provider?: string; model?: string; effort?: string };
+    modelSelection?: {
+      provider?: string;
+      model?: string;
+      effort?: string;
+      roleId?: string;
+    };
   }> = [];
-  const permCalls: Array<{ sessionId: string; mode: string }> = [];
   const sentMessages: Array<{ sessionId: string; text: string }> = [];
+  const multiHostSnap = {
+    ...baseSnap,
+    rolesByNode: {
+      ...baseSnap.rolesByNode,
+      "host-a": baseSnap.rolesByNode?.local ?? [],
+      "host-b": baseSnap.rolesByNode?.local ?? [],
+    },
+  };
 
   const trackedBridge: RendererBridge = {
     ...baseBridge,
     async createMaterializedSession(nodeId, _workspaceId, modelSelection) {
       materializedCalls.push({ nodeId, modelSelection });
       return `ses_${nodeId}_${materializedCalls.length}`;
-    },
-    async setPermissionMode(sessionId, mode) {
-      permCalls.push({ sessionId, mode });
-      return { ok: true };
     },
     async setWorkCoordinator(_nodeId, req) {
       return {
@@ -6835,7 +6843,7 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
         {
           value: {
             bridge: trackedBridge,
-            snapshot: baseSnap,
+            snapshot: multiHostSnap,
             theme: "dark",
             setTheme: () => {},
           },
@@ -6879,7 +6887,7 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
       { immediate: true },
     );
 
-    // 1. On Host A, pick GPT-5.4 Codex + Plan permission mode (do not send yet)
+    // 1. On Host A, pick GPT-5.4 Codex + explorer role (do not send yet)
     await act(async () => {
       root.render(renderForHost("host-a"));
     });
@@ -6894,14 +6902,12 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
       codexOpt!.click();
     });
     await act(async () => {
-      container.querySelector(".perm-chip")!.click();
+      container.querySelector('[data-testid="role-picker-trigger"]')!.click();
     });
-    const planItem = container
-      .querySelectorAll(".perm-popover .perm-item")
-      .find((el) => el.textContent.includes("Plan"));
-    assert.ok(planItem, "expected Plan permission option on Host A");
+    const explorerItem = container.querySelector('[data-testid="role-option-explorer"]');
+    assert.ok(explorerItem, "expected explorer role option on Host A");
     await act(async () => {
-      planItem!.click();
+      explorerItem!.click();
     });
     assert.ok(
       container
@@ -6909,11 +6915,13 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
         .textContent.includes("GPT-5.4 Codex"),
     );
     assert.equal(
-      container.querySelector(".perm-chip")!.getAttribute("data-perm-mode"),
-      "plan",
+      container
+        .querySelector('[data-testid="role-picker-trigger"]')!
+        .getAttribute("data-role-id"),
+      "explorer",
     );
 
-    // 2. Switch to Host B -> ZERO leak of Host A's model or permission pick
+    // 2. Switch to Host B -> ZERO leak of Host A's model or role pick
     await act(async () => {
       root.render(renderForHost("host-b"));
     });
@@ -6926,9 +6934,11 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
       `Host A model leaked to Host B: ${hostBModelLabel}`,
     );
     assert.equal(
-      container.querySelector(".perm-chip")!.getAttribute("data-perm-mode"),
+      container
+        .querySelector('[data-testid="role-picker-trigger"]')!
+        .getAttribute("data-role-id"),
       "default",
-      "Host A permission mode must NOT leak to Host B",
+      "Host A role selection must NOT leak to Host B",
     );
 
     // Send on Host B -> uses Host B defaults, NOT Host A picks
@@ -6938,9 +6948,9 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
     assert.equal(materializedCalls.length, 1);
     assert.equal(materializedCalls[0]?.nodeId, "host-b");
     assert.equal(materializedCalls[0]?.modelSelection?.provider, "anthropic");
-    assert.equal(permCalls.length, 0);
+    assert.equal(materializedCalls[0]?.modelSelection?.roleId, undefined);
 
-    // 3. Switch back to Host A -> Host A's unsent model & permission picks are PRESERVED
+    // 3. Switch back to Host A -> Host A's unsent model & role picks are PRESERVED
     await act(async () => {
       root.render(renderForHost("host-a"));
     });
@@ -6951,12 +6961,14 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
       "Host A unsent model pick must be preserved after Host A -> Host B -> Host A",
     );
     assert.equal(
-      container.querySelector(".perm-chip")!.getAttribute("data-perm-mode"),
-      "plan",
-      "Host A unsent permission pick must be preserved after Host A -> Host B -> Host A",
+      container
+        .querySelector('[data-testid="role-picker-trigger"]')!
+        .getAttribute("data-role-id"),
+      "explorer",
+      "Host A unsent role pick must be preserved after Host A -> Host B -> Host A",
     );
 
-    // Send on Host A -> materializes with Host A's preserved model & plan permission mode
+    // Send on Host A -> materializes with Host A's preserved model & explorer role
     await act(async () => {
       container.querySelector(".composer-action-btn")!.click();
     });
@@ -6964,9 +6976,7 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
     assert.equal(materializedCalls[1]?.nodeId, "host-a");
     assert.equal(materializedCalls[1]?.modelSelection?.provider, "openai");
     assert.equal(materializedCalls[1]?.modelSelection?.model, "gpt-5.4-codex");
-    assert.deepEqual(permCalls, [
-      { sessionId: "ses_host-a_2", mode: "plan" },
-    ]);
+    assert.equal(materializedCalls[1]?.modelSelection?.roleId, "explorer");
     assert.equal(sentMessages.length, 2);
     assert.equal(sentMessages[1]?.sessionId, "ses_host-a_2");
   } finally {
@@ -7246,31 +7256,30 @@ test("P1-3: CoPilotDock routes plain-text sends through bridge.sendMessage, abor
         .textContent.includes("RPC 发送失败：节点忙"),
     );
 
-    // 2. setPermissionMode returning { ok: false } aborts materialization BEFORE setWorkCoordinator & sendMessage
+    // 2. createMaterializedSession returning null after selecting a role aborts materialization BEFORE setWorkCoordinator & sendMessage
     composerDrafts.reset();
     let coordSetCalls = 0;
-    let permFailSendCalls = 0;
-    const permFailBridge: RendererBridge = {
+    let roleFailSendCalls = 0;
+    let receivedRoleId: string | undefined;
+    const roleFailBridge: RendererBridge = {
       ...baseBridge,
-      async createMaterializedSession() {
-        return "ses_perm_fail_1";
-      },
-      async setPermissionMode() {
-        return { ok: false, error: "节点拒绝切换到 Plan 模式" };
+      async createMaterializedSession(_nodeId, _wsId, modelSelection) {
+        receivedRoleId = modelSelection?.roleId;
+        return null;
       },
       async setWorkCoordinator() {
         coordSetCalls += 1;
-        return { ok: true, data: { ok: true, scopeKey: "global", sessionId: "ses_perm_fail_1", coordinatorSessions: {} } };
+        return { ok: true, data: { ok: true, scopeKey: "global", sessionId: "ses_role_fail_1", coordinatorSessions: {} } };
       },
       async sendMessage() {
-        permFailSendCalls += 1;
+        roleFailSendCalls += 1;
         return { ok: true };
       },
     };
     composerDrafts.setComposerPart(
       "local",
       "draft:copilot:local:global",
-      { text: "只在 plan 模式下执行", attachments: [] },
+      { text: "只在只读审查角色下执行", attachments: [] },
       { immediate: true },
     );
 
@@ -7286,7 +7295,7 @@ test("P1-3: CoPilotDock routes plain-text sends through bridge.sendMessage, abor
             MetisBridgeContext.Provider,
             {
               value: {
-                bridge: permFailBridge,
+                bridge: roleFailBridge,
                 snapshot: baseSnap,
                 theme: "dark",
                 setTheme: () => {},
@@ -7318,25 +7327,25 @@ test("P1-3: CoPilotDock routes plain-text sends through bridge.sendMessage, abor
     });
 
     await act(async () => {
-      container.querySelector(".perm-chip")!.click();
+      container.querySelector('[data-testid="role-picker-trigger"]')!.click();
     });
-    const planOpt = container
-      .querySelectorAll(".perm-popover .perm-item")
-      .find((el) => el.textContent.includes("Plan"));
+    const explorerOpt = container.querySelector('[data-testid="role-option-explorer"]');
+    assert.ok(explorerOpt, "expected explorer role option");
     await act(async () => {
-      planOpt!.click();
+      explorerOpt!.click();
     });
     await act(async () => {
       container.querySelector(".composer-action-btn")!.click();
       await Promise.resolve();
       await Promise.resolve();
     });
-    assert.equal(coordSetCalls, 0, "setWorkCoordinator must NOT run if setPermissionMode fails");
-    assert.equal(permFailSendCalls, 0, "sendMessage must NOT run if setPermissionMode fails");
+    assert.equal(receivedRoleId, "explorer");
+    assert.equal(coordSetCalls, 0, "setWorkCoordinator must NOT run if createMaterializedSession fails");
+    assert.equal(roleFailSendCalls, 0, "sendMessage must NOT run if createMaterializedSession fails");
     assert.ok(
       container
         .querySelector('[data-testid="composer-send-error-bar"]')!
-        .textContent.includes("节点拒绝切换到 Plan 模式"),
+        .textContent.includes("无法创建规划助手对话"),
     );
 
     // 3. First-send error AFTER materialization switches effectiveSession.id from draft:copilot:... to ses_* is NEVER swallowed

@@ -14,6 +14,7 @@ import {
   resolveMetisAcpOverlayDir,
   resolveMetisAgentsHome,
   resolveMetisAgyPoliciesDir,
+  resolveMetisArtifactsDir,
   resolveMetisDefaultWorkspaceDir,
   resolveMetisEnvSettingsPath,
   resolveMetisHome,
@@ -292,6 +293,40 @@ test("resolveMetisEnvSettingsPath and resolveMetisTerminalTmpDir resolve lazily 
     join(envHome, "tmp", "terminal"),
   );
   assert.equal(existsSync(envHome), false);
+});
+
+test("resolveMetisArtifactsDir resolves <METIS_HOME>/artifacts lazily without creating directories", (t) => {
+  const scratchRoot = mkdtempSync(join(tmpdir(), "metis-wave2c-artifacts-test-"));
+  t.after(() => rmSync(scratchRoot, { recursive: true, force: true }));
+  const metisHome = join(scratchRoot, "nonexistent-home");
+  const unnormalized = `  ${join(metisHome, ".", "nested", "..")}  `;
+
+  const artifactsDir = resolveMetisArtifactsDir(metisHome);
+  assert.equal(artifactsDir, join(metisHome, "artifacts"));
+  assert.equal(
+    resolveMetisArtifactsDir(unnormalized),
+    join(metisHome, "artifacts"),
+  );
+
+  // Lazy guarantee: resolving path must not touch the filesystem.
+  assert.equal(existsSync(metisHome), false);
+  assert.equal(existsSync(artifactsDir), false);
+
+  const previous = process.env.METIS_HOME;
+  const envHome = join(scratchRoot, "env-home");
+  process.env.METIS_HOME = envHome;
+  t.after(() => {
+    if (previous === undefined) {
+      delete process.env.METIS_HOME;
+    } else {
+      process.env.METIS_HOME = previous;
+    }
+  });
+
+  assert.equal(resolveMetisArtifactsDir(), join(envHome, "artifacts"));
+  assert.equal(resolveMetisArtifactsDir("   "), join(envHome, "artifacts"));
+  assert.equal(existsSync(envHome), false);
+  assert.equal(existsSync(join(envHome, "artifacts")), false);
 });
 
 test("initializeMetisDefaultWorkspace initializes <METIS_HOME>/workspace when registry is empty", async () => {

@@ -79,6 +79,17 @@ const CHANNELS: MetisIpcChannels = {
     runtimeSessionRewind: "metis:runtime:sessionRewind",
     runtimeSessionArtifactsList: "metis:runtime:sessionArtifactsList",
     runtimeSessionArtifactRead: "metis:runtime:sessionArtifactRead",
+    runtimeRolesList: "metis:runtime:rolesList",
+    runtimeRoleGet: "metis:runtime:roleGet",
+    runtimeRoleSave: "metis:runtime:roleSave",
+    runtimeRoleDelete: "metis:runtime:roleDelete",
+    runtimePermissionsGet: "metis:runtime:permissionsGet",
+    runtimePermissionsSave: "metis:runtime:permissionsSave",
+    runtimeEnvSettingsGet: "metis:runtime:envSettingsGet",
+    runtimeEnvSettingsSave: "metis:runtime:envSettingsSave",
+    runtimeSessionGrantsList: "metis:runtime:sessionGrantsList",
+    runtimeSessionGrantAdd: "metis:runtime:sessionGrantAdd",
+    runtimeSessionGrantRevoke: "metis:runtime:sessionGrantRevoke",
 
     chatHistory: "metis:chat:history",
     chatSend: "metis:chat:send",
@@ -299,6 +310,19 @@ const api: MetisDesktopBridge = {
             call(CHANNELS.runtimeSessionArtifactsList, req),
         sessionArtifactRead: (req) =>
             call(CHANNELS.runtimeSessionArtifactRead, req),
+        rolesList: (req) => call(CHANNELS.runtimeRolesList, req),
+        roleGet: (req) => call(CHANNELS.runtimeRoleGet, req),
+        roleSave: (req) => call(CHANNELS.runtimeRoleSave, req),
+        roleDelete: (req) => call(CHANNELS.runtimeRoleDelete, req),
+        permissionsGet: (req) => call(CHANNELS.runtimePermissionsGet, req),
+        permissionsSave: (req) => call(CHANNELS.runtimePermissionsSave, req),
+        envSettingsGet: (req) => call(CHANNELS.runtimeEnvSettingsGet, req),
+        envSettingsSave: (req) => call(CHANNELS.runtimeEnvSettingsSave, req),
+        sessionGrantsList: (req) =>
+            call(CHANNELS.runtimeSessionGrantsList, req),
+        sessionGrantAdd: (req) => call(CHANNELS.runtimeSessionGrantAdd, req),
+        sessionGrantRevoke: (req) =>
+            call(CHANNELS.runtimeSessionGrantRevoke, req),
     },
     chat: {
         history: (req) => call(CHANNELS.chatHistory, req),

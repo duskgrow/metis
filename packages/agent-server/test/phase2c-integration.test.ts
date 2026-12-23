@@ -1,0 +1,1430 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { describe, it } from 'node:test'
+import type { AcpSpawnFn, ManagedChildProcess } from '@metis/acp-runtime'
+import {
+  resolveMetisAcpOverlayDir,
+  resolveMetisAgyPoliciesDir,
+  resolveMetisHostConfigDir,
+  resolveMetisRolesDir,
+} from '@metis/dsh-adapter'
+import type { MetisPermissionRequestEvent } from '@metis/protocol'
+import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
+import { MetisAcpService } from '../src/acp-service.ts'
+import { evaluateAgyPolicyDecision, type AgySessionHookPolicyFile } from '../src/agy-hook-shim.ts'
+import { AgyRoleCompiler } from '../src/agy-role-compiler.ts'
+import { EnvSettingsStore } from '../src/env-settings.ts'
+import {
+  MetisHostRuntime,
+  createAcpEngineRuntime,
+  createDelegationHostRuntimeAdapter,
+  createDshEngineRuntime,
+  type DshHostContextLike,
+} from '../src/host-runtime.ts'
+import {
+  normalizeAcpEventsToMetis,
+  normalizeDshEventsToMetis,
+} from '../src/host-runtime-events.ts'
+import {
+  InternalCapabilityBridge,
+  computeCapabilityArgsDigest,
+  createInternalAgentsCapabilityHandler,
+  createInternalCapabilityAuthorizer,
+  createInternalConfigCapabilityHandler,
+  createInternalSearchCapabilityHandler,
+  createInternalTerminalCapabilityHandler,
+} from '../src/internal-capability-bridge.ts'
+import { MetisConfigService } from '../src/metis-config-service.ts'
+import { MetisDelegationService } from '../src/metis-delegation-service.ts'
+import { MetisFileArtifactStore } from '../src/metis-file-artifact-store.ts'
+import { MetisSearchService } from '../src/metis-search-service.ts'
+import { MetisTerminalService } from '../src/metis-terminal-service.ts'
+import { ProjectEnvResolver } from '../src/project-env-resolver.ts'
+import { BUILTIN_METIS_ROLES, MetisRoleRegistry } from '../src/roles.ts'
+import { SessionEventBus } from '../src/session-event-bus.ts'
+import { MetisSessionPolicyRegistry } from '../src/session-policy-registry.ts'
+
+const SAMPLE_JPEG_BYTES = Buffer.from([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+  0x00, 0x01, 0x00, 0x00, 0xff, 0xd9,
+])
+
+interface RecordedAcpMcpSpec {
+  readonly name: string
+  readonly command?: string
+  readonly args?: readonly string[]
+  readonly env?: ReadonlyArray<{ readonly name: string; readonly value: string }>
+}
+
+interface RecordedSessionRpc {
+  readonly method: string
+  readonly cwd?: string
+  readonly mcpServers?: readonly RecordedAcpMcpSpec[]
+  readonly meta?: Record<string, unknown>
+}
+
+interface FakeAgyPromptHookInput {
+  readonly driverSessionId: string
+  readonly promptText: string
+}
+
+interface FakeAgyHarness {
+  readonly spawnImpl: AcpSpawnFn
+  readonly sessionRpcs: RecordedSessionRpc[]
+  readonly sendPermissionRequest: (
+    id: string,
+    params: Record<string, unknown>,
+  ) => Promise<Record<string, unknown>>
+  readonly sendSessionUpdate: (
+    driverSessionId: string,
+    update: Record<string, unknown>,
+  ) => void
+  readonly latestDriverSessionId: () => string
+}
+
+function createFakeAgyHarness(opts?: {
+  readonly onPrompt?: (input: FakeAgyPromptHookInput) => string | Promise<string>
+  readonly emitSessionNewUpdates?: boolean
+}): FakeAgyHarness {
+  const sessionRpcs: RecordedSessionRpc[] = []
+  const pendingRpcResponses = new Map<string, (result: Record<string, unknown>) => void>()
+  const sendByDriverSessionId = new Map<string, (frame: Record<string, unknown>) => void>()
+  let activeSend: ((frame: Record<string, unknown>) => void) | undefined
+  let sessionSeq = 0
+  let latestSessionId = ''
+
+  const spawnImpl: AcpSpawnFn = () => {
+    const clientToAgent = new PassThrough()
+    const agentToClient = new PassThrough()
+    const send = (frame: Record<string, unknown>): void => {
+      agentToClient.write(`${JSON.stringify(frame)}\n`)
+    }
+    activeSend = send
+
+    let buf = ''
+    clientToAgent.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8')
+      let idx = buf.indexOf('\n')
+      while (idx !== -1) {
+        const line = buf.slice(0, idx).trim()
+        buf = buf.slice(idx + 1)
+        if (!line) {
+          idx = buf.indexOf('\n')
+          continue
+        }
+        const msg = JSON.parse(line) as Record<string, unknown>
+        const idStr = msg.id !== undefined ? String(msg.id) : undefined
+        if (msg.method === undefined && idStr && pendingRpcResponses.has(idStr)) {
+          const resolveFn = pendingRpcResponses.get(idStr)!
+          pendingRpcResponses.delete(idStr)
+          resolveFn((msg.result ?? {}) as Record<string, unknown>)
+          idx = buf.indexOf('\n')
+          continue
+        }
+        if (msg.method === 'initialize') {
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: 1,
+              agentInfo: { name: 'Fake AGY', version: '1.6.2' },
+              agentCapabilities: {
+                mcpCapabilities: { stdio: true, http: true },
+                sessionCapabilities: { close: {}, resume: {}, fork: {} },
+              },
+            },
+          })
+        } else if (
+          msg.method === 'session/new' ||
+          msg.method === 'session/resume' ||
+          msg.method === 'session/load' ||
+          msg.method === 'session/fork'
+        ) {
+          const params = (msg.params ?? {}) as Record<string, unknown>
+          sessionRpcs.push({
+            method: String(msg.method),
+            cwd: typeof params.cwd === 'string' ? params.cwd : undefined,
+            mcpServers: Array.isArray(params.mcpServers)
+              ? (params.mcpServers as RecordedAcpMcpSpec[])
+              : undefined,
+            meta:
+              params._meta && typeof params._meta === 'object'
+                ? (params._meta as Record<string, unknown>)
+                : undefined,
+          })
+          const createdDrvSessionId = `drv-agy-${++sessionSeq}`
+          latestSessionId = createdDrvSessionId
+          sendByDriverSessionId.set(latestSessionId, send)
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId: latestSessionId,
+              configOptions: [],
+            },
+          })
+          if (opts?.emitSessionNewUpdates && msg.method === 'session/new') {
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: createdDrvSessionId,
+                update: {
+                  sessionUpdate: 'available_commands_update',
+                  availableCommands: [{ name: 'help', description: 'Show help' }],
+                },
+              },
+            })
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: createdDrvSessionId,
+                update: {
+                  sessionUpdate: 'config_option_update',
+                  configOptions: [
+                    {
+                      id: 'model',
+                      name: 'Model',
+                      currentValue: 'gemini-3-pro',
+                      options: [{ value: 'gemini-3-pro', name: 'Gemini 3 Pro' }],
+                    },
+                  ],
+                },
+              },
+            })
+          }
+        } else if (msg.method === 'session/prompt') {
+          const params = (msg.params ?? {}) as Record<string, unknown>
+          const drvSessionId = String(params.sessionId ?? latestSessionId)
+          const rawPrompt = Array.isArray(params.prompt) ? params.prompt : []
+          const promptText = rawPrompt
+            .map((b) => (typeof b === 'object' && b && 'text' in b ? String((b as { text: unknown }).text) : ''))
+            .join('\n')
+          void Promise.resolve()
+            .then(() =>
+              opts?.onPrompt
+                ? opts.onPrompt({ driverSessionId: drvSessionId, promptText })
+                : `Completed: ${promptText}`,
+            )
+            .then(
+              (replyText) => {
+                send({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: drvSessionId,
+                    update: {
+                      sessionUpdate: 'agent_message_chunk',
+                      content: { type: 'text', text: replyText },
+                    },
+                  },
+                })
+                send({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: { stopReason: 'end_turn' },
+                })
+              },
+              (err: unknown) => {
+                send({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  error: {
+                    code: -32603,
+                    message: err instanceof Error ? err.message : String(err),
+                  },
+                })
+              },
+            )
+        } else if (msg.method === 'session/close') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} })
+        }
+        idx = buf.indexOf('\n')
+      }
+    })
+
+    const child: ManagedChildProcess = {
+      stdin: clientToAgent,
+      stdout: agentToClient,
+      kill: () => {
+        agentToClient.end()
+        clientToAgent.end()
+        return true
+      },
+    }
+    return child
+  }
+
+  return {
+    spawnImpl,
+    sessionRpcs,
+    sendPermissionRequest: (id, params) =>
+      new Promise<Record<string, unknown>>((resolvePromise) => {
+        pendingRpcResponses.set(id, resolvePromise)
+        const targetSid = typeof params.sessionId === 'string' ? params.sessionId : undefined
+        const targetSend = (targetSid ? sendByDriverSessionId.get(targetSid) : undefined) ?? activeSend
+        targetSend?.({
+          jsonrpc: '2.0',
+          id,
+          method: 'session/request_permission',
+          params,
+        })
+      }),
+    sendSessionUpdate: (driverSessionId, update) => {
+      const targetSend = sendByDriverSessionId.get(driverSessionId) ?? activeSend
+      targetSend?.({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: driverSessionId,
+          update,
+        },
+      })
+    },
+    latestDriverSessionId: () => latestSessionId,
+  }
+}
+
+function getSpecEnv(spec: RecordedAcpMcpSpec | undefined, key: string): string | undefined {
+  return spec?.env?.find((pair) => pair.name === key)?.value
+}
+
+describe('Phase 2C full integration wiring', () => {
+  it('delegates cross-engine (DSH parent -> ACP image-gen child), mirrors child JPEG artifact into parent MetisFileArtifactStore, overlays listSessions & subagentChildren, and copies output_path', async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'metis-p2c-cross-engine-'))
+    const metisHome = join(rootDir, 'metis-home')
+    const workspaceDir = join(rootDir, 'workspace')
+    const agyBrainDir = join(rootDir, 'agy-brain')
+    mkdirSync(workspaceDir, { recursive: true })
+    mkdirSync(agyBrainDir, { recursive: true })
+
+    const eventBus = new SessionEventBus()
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: resolveMetisRolesDir(metisHome),
+      hostConfigDir: resolveMetisHostConfigDir(metisHome),
+    })
+    const sessionPolicyRegistry = new MetisSessionPolicyRegistry({
+      metisHome,
+      roleRegistry,
+      metisDelegationEnabled: true,
+    })
+    const fileArtifactStore = new MetisFileArtifactStore({ metisHome })
+
+    const agyHarness = createFakeAgyHarness({
+      onPrompt: async ({ driverSessionId }) => {
+        const childBrainDir = join(agyBrainDir, driverSessionId)
+        mkdirSync(childBrainDir, { recursive: true })
+        writeFileSync(join(childBrainDir, 'hero.jpg'), SAMPLE_JPEG_BYTES)
+        return 'Generated hero banner JPEG.'
+      },
+    })
+
+    const acpService = new MetisAcpService({
+      configFile: join(metisHome, 'acp-engines.json'),
+      sessionsDir: join(metisHome, 'acp-sessions'),
+      agyBrainDir,
+      eventBus,
+      spawnImpl: agyHarness.spawnImpl,
+      roleRegistry,
+      sessionPolicyRegistry,
+      terminalBackend: 'metis-mcp',
+      delegationBackend: 'metis-mcp',
+    })
+
+    // Minimal passive DSH mock hosting one parent session
+    const dshSessions = new Map<
+      string,
+      { readonly sessionId: string; readonly cwd: string; readonly createdAt: number; updatedAt: number }
+    >()
+    const dshCtx: DshHostContextLike = {
+      agents: {
+        get: (id) => {
+          const item = dshSessions.get(id)
+          if (!item) return undefined
+          return {
+            id: item.sessionId,
+            status: 'idle',
+            session: {
+              id: item.sessionId,
+              header: { id: item.sessionId, cwd: item.cwd, createdAt: item.createdAt },
+            },
+          }
+        },
+      },
+      commands: {
+        execute: async () => ({ result: { kind: 'success' } }),
+      },
+      sessionController: {
+        create: async (req) => {
+          const id = req.sessionId ?? 'dsh-parent-1'
+          const nowMs = Date.now()
+          dshSessions.set(id, {
+            sessionId: id,
+            cwd: req.cwd ?? workspaceDir,
+            createdAt: nowMs,
+            updatedAt: nowMs,
+          })
+          return { sessionId: id }
+        },
+        list: async () => ({
+          items: [...dshSessions.values()].map((s) => ({
+            sessionId: s.sessionId,
+            cwd: s.cwd,
+            createdAt: s.createdAt,
+            updatedAt: s.updatedAt,
+            running: false,
+          })),
+        }),
+        events: async () => ({
+          records: [
+            { seq: 1, timestamp: 1000, type: 'message/user', data: { text: 'Make a hero banner' } },
+          ],
+          cursor: 1,
+          hasMore: false,
+        }),
+      },
+    }
+
+    const hostRuntime = new MetisHostRuntime(
+      [
+        createAcpEngineRuntime(acpService, { sessionPolicyRegistry }),
+        createDshEngineRuntime(dshCtx, { eventBus, roleRegistry, sessionPolicyRegistry }),
+      ],
+      {
+        eventBus,
+        roleRegistry,
+        sessionPolicyRegistry,
+        fileArtifactStore,
+      },
+    )
+
+    const delegationService = new MetisDelegationService({
+      hostRuntime: createDelegationHostRuntimeAdapter(hostRuntime),
+      roleRegistry,
+      sessionMetaStore: sessionPolicyRegistry,
+      fileArtifactStore,
+      pollWaitMs: 25,
+    })
+
+    try {
+      // 1. Register a workspace-writer role (explicit fs.write: 'allow' required for output_path copy)
+      //    and create DSH parent session bound to it
+      roleRegistry.saveRole({
+        spec: {
+          schemaVersion: 1,
+          id: 'auto-writer',
+          name: 'Auto Writer',
+          description: 'Workspace writer role with explicit fs.write allow for output_path',
+          capabilities: ['fs.read', 'fs.write', 'agents.delegate', 'agents.message'],
+          permissions: {
+            sandbox: 'workspace-write',
+            defaults: {
+              'fs.read': 'allow',
+              'fs.write': 'allow',
+              'agents.delegate': 'allow',
+              'agents.message': 'allow',
+            },
+          },
+          delegation: {
+            allow: ['explorer', 'image-gen'],
+            allowedSubagents: ['explorer', 'image-gen'],
+            maxDepth: 1,
+            interaction: 'continuable',
+          },
+          prompt: 'Workspace writer parent role.',
+        },
+      })
+      const parentCreated = await hostRuntime.createSession({
+        provider: 'dsh',
+        cwd: workspaceDir,
+        roleId: 'auto-writer',
+      })
+      const parentSessionId = parentCreated.sessionId
+      assert.equal(parentSessionId, 'dsh-parent-1')
+
+      // 2. Delegate to ACP image-gen child via agent_spawn(wait=true, output_path='assets/hero.jpg')
+      const spawnRes = await delegationService.callTool(
+        { sessionId: parentSessionId, cwd: workspaceDir },
+        'agent_spawn',
+        {
+          role: 'image-gen',
+          prompt: 'Generate a futuristic neon mountain hero banner',
+          title: 'Hero Banner',
+          wait: true,
+          mode: 'one_shot',
+          output_path: 'assets/hero.jpg',
+          timeout_ms: 5_000,
+        },
+      )
+      assert.equal(spawnRes.isError, undefined, JSON.stringify(spawnRes.result))
+      const payload = spawnRes.result as {
+        readonly child_session_id: string
+        readonly role: string
+        readonly engine: string
+        readonly status: string
+        readonly reply: string
+        readonly artifacts: readonly {
+          readonly id: string
+          readonly kind: string
+          readonly mimeType: string
+          readonly originChildSessionId?: string
+          readonly originRoleId?: string
+        }[]
+        readonly copied_to_path?: string
+      }
+
+      assert.equal(payload.role, 'image-gen')
+      assert.equal(payload.engine, 'acp:agy')
+      assert.equal(payload.status, 'completed')
+      assert.match(payload.reply, /Generated hero banner JPEG/)
+      assert.equal(payload.artifacts.length, 1)
+      assert.ok(payload.artifacts[0]!.id.startsWith('metis-file:'))
+      assert.equal(payload.artifacts[0]!.kind, 'image')
+      assert.equal(payload.artifacts[0]!.mimeType, 'image/jpeg')
+      assert.equal(payload.artifacts[0]!.originChildSessionId, payload.child_session_id)
+      assert.equal(payload.artifacts[0]!.originRoleId, 'image-gen')
+
+      // Verify optional output_path workspace copy
+      const expectedCopyPath = join(workspaceDir, 'assets', 'hero.jpg')
+      assert.equal(payload.copied_to_path, expectedCopyPath)
+      assert.equal(existsSync(expectedCopyPath), true)
+      assert.deepEqual(readFileSync(expectedCopyPath), SAMPLE_JPEG_BYTES)
+
+      // Verify sessions-meta.json persisted cross-engine delegation lineage
+      const persistedMeta = JSON.parse(
+        readFileSync(join(metisHome, 'sessions-meta.json'), 'utf8'),
+      ) as { readonly sessions: Record<string, Record<string, unknown>> }
+      const childPersisted = persistedMeta.sessions[payload.child_session_id]
+      assert.ok(childPersisted)
+      assert.equal(childPersisted.origin, 'subagent')
+      assert.equal(childPersisted.parentSessionId, parentSessionId)
+      assert.equal(childPersisted.delegatedRoleId, 'image-gen')
+      assert.equal(childPersisted.delegatedFromEngine, 'dsh')
+      assert.equal(childPersisted.engine, 'acp:agy')
+      assert.equal(childPersisted.subagentMode, 'one-shot')
+      assert.equal(childPersisted.delegationDepth, 1)
+
+      // Verify listSessions() overlays cross-engine subagentChildren AND artifactCount: 1 onto DSH parent
+      const listed = await hostRuntime.listSessions()
+      const parentSummary = listed.sessions.find((s) => s.sessionId === parentSessionId)
+      assert.ok(parentSummary)
+      assert.equal(parentSummary.artifactCount, 1)
+      assert.equal(parentSummary.artifacts?.length, 1)
+      assert.equal(parentSummary.artifacts?.[0]?.source, 'metis-file')
+      assert.equal(parentSummary.subagentChildren?.length, 1)
+      assert.equal(parentSummary.subagentChildren?.[0]?.id, payload.child_session_id)
+      assert.equal(parentSummary.subagentChildren?.[0]?.roleId, 'image-gen')
+      assert.equal(parentSummary.subagentChildren?.[0]?.mode, 'one-shot')
+
+      // Verify hostRuntime.listSessionArtifacts & readSessionArtifact on DSH parent
+      const parentArts = await hostRuntime.listSessionArtifacts(parentSessionId)
+      assert.equal(parentArts.artifacts.length, 1)
+      const readArt = await hostRuntime.readSessionArtifact(parentSessionId, {
+        artifactId: parentArts.artifacts[0]!.id,
+      })
+      assert.ok(readArt.content)
+      assert.equal(readArt.content.encoding, 'base64')
+      assert.deepEqual(Buffer.from(readArt.content.content, 'base64'), SAMPLE_JPEG_BYTES)
+
+      // Verify DSH parent getSessionEvents surfaces synthetic artifact_update + artifacts
+      const parentEvents = await hostRuntime.getSessionEvents({
+        sessionId: parentSessionId,
+        sinceSeq: 0,
+      })
+      assert.equal(parentEvents.artifactCount, 1)
+      assert.ok(parentEvents.events.some((ev) => ev.kind === 'artifact_update'))
+
+      // Verify one-shot ACP child rejects any second prompt with SUBAGENT_READ_ONLY
+      await assert.rejects(
+        () =>
+          hostRuntime.sendPrompt({
+            sessionId: payload.child_session_id,
+            text: 'Second prompt must fail',
+          }),
+        (err: unknown) =>
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          (err as { code: unknown }).code === 'SUBAGENT_READ_ONLY',
+      )
+
+      // Verify deleteSession cleans up MetisFileArtifactStore
+      await hostRuntime.deleteSession({ sessionId: payload.child_session_id, force: true })
+    } finally {
+      eventBus.dispose()
+      await acpService.dispose()
+      safeRemoveTree(rootDir)
+    }
+  })
+
+  it('wires AgyRoleCompiler delegationBackend=metis-mcp, agy-hook-shim, MetisSessionPolicyRegistry DSH gating, and MetisAcpService config_propose strict diff preview + ticket invalidation', async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'metis-p2c-acp-config-'))
+    const metisHome = join(rootDir, 'metis-home')
+    const workspaceDir = join(rootDir, 'workspace')
+    mkdirSync(workspaceDir, { recursive: true })
+
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: resolveMetisRolesDir(metisHome),
+      hostConfigDir: resolveMetisHostConfigDir(metisHome),
+    })
+    const sessionPolicyRegistry = new MetisSessionPolicyRegistry({
+      metisHome,
+      roleRegistry,
+      metisDelegationEnabled: true,
+    })
+    const envSettingsStore = new EnvSettingsStore({ metisHome })
+    const projectEnvResolver = new ProjectEnvResolver({
+      envSettingsStore,
+      probeDirenvBinary: async () => ({ available: false }),
+    })
+    const terminalService = new MetisTerminalService({ metisHome, envResolver: projectEnvResolver })
+    const searchService = new MetisSearchService({ envResolver: projectEnvResolver, forceEngine: 'node' })
+    const fileArtifactStore = new MetisFileArtifactStore({ metisHome })
+    const bridge = new InternalCapabilityBridge({
+      terminalHandler: createInternalTerminalCapabilityHandler(terminalService),
+      searchHandler: createInternalSearchCapabilityHandler(searchService),
+    })
+    const configService = new MetisConfigService({
+      roleRegistry,
+      envSettingsStore,
+      projectEnvResolver,
+      onConfigMutated: () => {
+        bridge.clearAllApprovalTickets()
+      },
+    })
+    bridge.setConfigHandler(createInternalConfigCapabilityHandler(configService))
+    bridge.setAgentsHandler(
+      createInternalAgentsCapabilityHandler({
+        callTool: async () => ({ result: { children: [], total: 0, truncated: false } }),
+      } as never),
+    )
+    bridge.setAuthorizeToolCall(
+      createInternalCapabilityAuthorizer({
+        bridge,
+        sessionPolicyRegistry,
+        roleRegistry,
+      }),
+    )
+
+    const agyRoleCompiler = new AgyRoleCompiler({
+      overlayDir: resolveMetisAcpOverlayDir(metisHome),
+      policiesDir: resolveMetisAgyPoliciesDir(metisHome),
+      terminalBackend: 'metis-mcp',
+      delegationBackend: 'metis-mcp',
+      platform: 'linux',
+    })
+    const harness = createFakeAgyHarness()
+    const acpService = new MetisAcpService({
+      configFile: join(metisHome, 'acp-engines.json'),
+      sessionsDir: join(metisHome, 'acp-sessions'),
+      spawnImpl: harness.spawnImpl,
+      roleRegistry,
+      sessionPolicyRegistry,
+      agyRoleCompiler,
+      projectEnvResolver,
+      internalCapabilityBridge: bridge,
+      metisTerminalService: terminalService,
+      metisConfigService: configService,
+      terminalBackend: 'metis-mcp',
+      delegationBackend: 'metis-mcp',
+      platform: 'linux',
+    })
+    const acpRuntime = createAcpEngineRuntime(acpService, { sessionPolicyRegistry })
+
+    try {
+      // 1. DSH agent-base provider enforces metisDelegationEnabled + getSessionCapabilities
+      const provider = sessionPolicyRegistry.asAgentBaseProvider()
+      sessionPolicyRegistry.bindSessionRole('dsh-default', { roleId: 'default', cwd: workspaceDir })
+      sessionPolicyRegistry.bindSessionRole('dsh-img', { roleId: 'image-gen', cwd: workspaceDir })
+      const defaultDenied = provider.getDeniedToolNames('dsh-default') ?? []
+      assert.ok(defaultDenied.includes('subagent'))
+      assert.ok(defaultDenied.includes('workflow'))
+      assert.ok(defaultDenied.includes('team_task_create'))
+      assert.equal(defaultDenied.includes('agent_spawn'), false)
+      assert.equal(defaultDenied.includes('config_read'), false)
+      assert.equal(defaultDenied.includes('config_propose'), false)
+      assert.ok(provider.getSessionCapabilities('dsh-default')?.includes('metis.config'))
+      assert.equal(
+        provider.evaluateTool('dsh-default', { name: 'config_read', arguments: { target: 'roles' } })
+          ?.decision,
+        'allow',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-default', {
+          name: 'config_propose',
+          arguments: { target: 'role', action: 'upsert', data: {} },
+        })?.decision,
+        'ask_strict',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-default', {
+          name: 'config_propose',
+          arguments: { target: 'unknown', action: 'upsert', data: {} },
+        })?.decision,
+        'deny',
+      )
+
+      const imgDenied = provider.getDeniedToolNames('dsh-img') ?? []
+      assert.ok(imgDenied.includes('agent_spawn'))
+      assert.ok(imgDenied.includes('config_read'))
+      assert.ok(imgDenied.includes('config_propose'))
+      assert.equal(provider.getSessionCapabilities('dsh-img')?.includes('metis.config'), false)
+
+      // 2. AGY schema budget reserves 5_500 B when both terminalBackend & delegationBackend are 'metis-mcp'
+      const catalog = await acpService.getMcpCatalog()
+      assert.equal(catalog.engines['acp:agy']?.maxMcpSchemaBytes, 12_288 - 5_500)
+
+      // 3. Default ACP session attaches metis-terminal, metis-agents, metis-config eagerly
+      const defaultSess = await acpService.createSession({
+        driverId: 'agy',
+        cwd: workspaceDir,
+        roleId: 'default',
+      })
+      const defaultRpc = harness.sessionRpcs[0]!
+      const defaultServers = (defaultRpc.mcpServers ?? []).map((s) => s.name)
+      assert.ok(defaultServers.includes('metis-terminal'))
+      assert.ok(defaultServers.includes('metis-agents'))
+      assert.ok(defaultServers.includes('metis-config'))
+      assert.equal(defaultServers.includes('metis-search'), false)
+
+      const defaultMeta = (defaultRpc.meta?.antigravity ?? {}) as {
+        readonly eagerMcpServers?: readonly string[]
+      }
+      assert.deepEqual(defaultMeta.eagerMcpServers, [
+        'metis-terminal',
+        'metis-agents',
+        'metis-config',
+      ])
+
+      const defaultPolicyFile = join(
+        resolveMetisAgyPoliciesDir(metisHome),
+        `${harness.latestDriverSessionId()}.json`,
+      )
+      const defaultPolicy = JSON.parse(
+        readFileSync(defaultPolicyFile, 'utf8'),
+      ) as AgySessionHookPolicyFile
+      assert.ok(defaultPolicy.deniedTools.includes('invoke_subagent'))
+      assert.equal(
+        evaluateAgyPolicyDecision(defaultPolicy, { name: 'metis-agents/agent_spawn', args: {} })
+          .decision,
+        'allow',
+      )
+      assert.equal(
+        evaluateAgyPolicyDecision(defaultPolicy, { name: 'metis-config/config_propose', args: {} })
+          .decision,
+        'allow',
+      )
+      assert.equal(
+        evaluateAgyPolicyDecision(defaultPolicy, { name: 'default_api:invoke_subagent', args: {} })
+          .decision,
+        'deny',
+      )
+
+      const defaultDriverSessId = harness.latestDriverSessionId()
+      const defaultToken = getSpecEnv(
+        defaultRpc.mcpServers?.find((s) => s.name === 'metis-config'),
+        'METIS_CAPABILITY_TOKEN',
+      )
+      assert.ok(defaultToken)
+
+      // 4. image-gen ACP session omits BOTH metis-agents and metis-config
+      const imgSess = await acpService.createSession({
+        driverId: 'agy',
+        cwd: workspaceDir,
+        roleId: 'image-gen',
+      })
+      const imgRpc = harness.sessionRpcs[1]!
+      const imgServers = (imgRpc.mcpServers ?? []).map((s) => s.name)
+      assert.equal(imgServers.includes('metis-agents'), false)
+      assert.equal(imgServers.includes('metis-config'), false)
+      assert.equal(imgServers.includes('metis-terminal'), false)
+      assert.equal(imgServers.includes('metis-search'), false)
+      assert.ok(imgSess.sessionId)
+
+      // 5. Invalid config_propose permission request is denied immediately BEFORE prompting!
+      const invalidProposeRes = await harness.sendPermissionRequest('perm-invalid-cfg', {
+        sessionId: defaultDriverSessId,
+        toolCall: {
+          toolCallId: 'tc-invalid-cfg',
+          name: 'mcp_metis-config_config_propose',
+          kind: 'edit',
+          rawInput: {
+            target: 'permissions',
+            action: 'upsert',
+            data: { schemaVersion: 1, rules: [] }, // strips immutable metis.config redline!
+          },
+        },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+        ],
+      })
+      assert.deepEqual(invalidProposeRes, {
+        outcome: { outcome: 'selected', optionId: 'reject_once' },
+      })
+      assert.equal(
+        acpService.getSessionSummary(defaultSess.sessionId)?.pendingPermissions.length,
+        0,
+      )
+
+      // 6. Valid config_propose prompts with strict: true, diffPreview, command, and targetLabel title;
+      //    approving mints an 'ask_strict' ticket; executing mutates config AND clears other unused tickets!
+      bridge.recordApprovalTicket({
+        sessionId: 'other-session',
+        server: 'metis-terminal',
+        tool: 'run_command',
+        argsDigest: computeCapabilityArgsDigest({ command: 'echo stale' }),
+        approvedLevel: 'ask',
+      })
+
+      const validProposeArgs = {
+        target: 'env',
+        action: 'upsert',
+        data: { direnv: { enabled: false } },
+        summary: 'Turn off direnv',
+      }
+      const validPermPromise = harness.sendPermissionRequest('perm-valid-cfg', {
+        sessionId: defaultDriverSessId,
+        toolCall: {
+          toolCallId: 'tc-valid-cfg',
+          name: 'mcp_metis-config_config_propose',
+          kind: 'edit',
+          rawInput: validProposeArgs,
+        },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+        ],
+      })
+
+      let pendingPerm = acpService.getSessionSummary(defaultSess.sessionId)?.pendingPermissions[0]
+      const deadline = Date.now() + 2_000
+      while (!pendingPerm && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10))
+        pendingPerm = acpService.getSessionSummary(defaultSess.sessionId)?.pendingPermissions[0]
+      }
+      assert.ok(pendingPerm, 'expected pending strict config_propose permission')
+      assert.equal(pendingPerm.strict, true)
+      assert.equal(pendingPerm.title, 'host/env-settings.json')
+      assert.ok(pendingPerm.diffPreview && pendingPerm.diffPreview.includes('--- a/host/env-settings.json'))
+      assert.equal(pendingPerm.command, pendingPerm.diffPreview)
+
+      // Verify unified AcpEngineRuntime.getSessionEvents forwards diffPreview & strict
+      const acpEvs = await acpRuntime.getSessionEvents({
+        sessionId: defaultSess.sessionId,
+        sinceSeq: 0,
+      })
+      assert.equal(acpEvs.pendingPermissions?.[0]?.strict, true)
+      assert.equal(acpEvs.pendingPermissions?.[0]?.diffPreview, pendingPerm.diffPreview)
+
+      // Approve the strict permission -> mints 'ask_strict' ticket
+      acpService.respondPermission({
+        sessionId: defaultSess.sessionId,
+        requestId: pendingPerm.requestId,
+        optionId: 'allow_once',
+      })
+      assert.deepEqual(await validPermPromise, {
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      })
+
+      // Execute via real loopback bridge -> applies mutation & invokes onConfigMutated -> clears all unused tickets
+      const baseUrl = await bridge.ensureLoopbackBaseUrl()
+      const callRes = await fetch(`${baseUrl}/config/call`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${defaultToken}`,
+        },
+        body: JSON.stringify({ tool: 'config_propose', arguments: validProposeArgs }),
+      })
+      assert.equal(callRes.status, 200)
+      assert.equal(envSettingsStore.getSettings().direnv.enabled, false)
+      // Other session's unused approval ticket was cleared by onConfigMutated!
+      assert.equal(
+        bridge.consumeApprovalTicket({
+          sessionId: 'other-session',
+          server: 'metis-terminal',
+          tool: 'run_command',
+          argsDigest: computeCapabilityArgsDigest({ command: 'echo stale' }),
+          requiredLevel: 'ask',
+        }),
+        false,
+      )
+
+      // 7. Verify normalizeAcpEventsToMetis & normalizeDshEventsToMetis preserve strict + diffPreview
+      const normAcp = normalizeAcpEventsToMetis(defaultSess.sessionId, [
+        {
+          seq: 1,
+          timestamp: 1000,
+          event: {
+            kind: 'permission_request',
+            requestId: 'r1',
+            toolName: 'config_propose',
+            title: 'host/env-settings.json',
+            strict: true,
+            diffPreview: pendingPerm.diffPreview,
+          },
+        },
+      ])[0] as MetisPermissionRequestEvent
+      assert.equal(normAcp.strict, true)
+      assert.equal(normAcp.diffPreview, pendingPerm.diffPreview)
+
+      const normDsh = normalizeDshEventsToMetis('dsh-1', [
+        {
+          seq: 2,
+          timestamp: 2000,
+          type: 'approval/asked',
+          data: {
+            id: 'apr-cfg',
+            toolName: 'config_propose',
+            title: 'host/env-settings.json',
+            reason: '[ask_strict] Global redline',
+            diffPreview: pendingPerm.diffPreview,
+          },
+        },
+      ])[0] as MetisPermissionRequestEvent
+      assert.equal(normDsh.strict, true)
+      assert.equal(normDsh.diffPreview, pendingPerm.diffPreview)
+      assert.equal(normDsh.command, pendingPerm.diffPreview)
+
+      // 8. Verify acpService.emitSessionArtifactUpdate appends artifact_update event
+      const savedArt = await fileArtifactStore.saveArtifact({
+        sessionId: defaultSess.sessionId,
+        relativePath: 'notes/plan.md',
+        content: '# Plan\n',
+      })
+      acpService.emitSessionArtifactUpdate(defaultSess.sessionId, [savedArt])
+      const afterArtEvs = acpService.getSessionEvents(defaultSess.sessionId, 0)
+      assert.ok(afterArtEvs.events.some((e) => e.event.kind === 'artifact_update'))
+      assert.equal(afterArtEvs.session.artifacts?.some((a) => a.id === savedArt.id), true)
+    } finally {
+      await acpService.dispose()
+      await terminalService.dispose()
+      await bridge.dispose()
+      projectEnvResolver.dispose()
+      safeRemoveTree(rootDir)
+    }
+  })
+
+  it('keeps BUILTIN_METIS_ROLES strict separation: default has metis.config, subagent roles do not', () => {
+    const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+    assert.ok(defaultRole.capabilities.includes('metis.config'))
+    for (const roleId of ['planner', 'explorer', 'image-gen']) {
+      const role = BUILTIN_METIS_ROLES.find((r) => r.id === roleId)!
+      assert.equal(
+        role.capabilities.includes('metis.config'),
+        false,
+        `role "${roleId}" must not include metis.config`,
+      )
+    }
+  })
+
+  it('C3: allows one-shot delegated startPromptAsync after session/new updates advance nextSeq > 1, blocks concurrent/second prompts, and never re-opens after failure', async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'metis-p2c-c3-oneshot-'))
+    const metisHome = join(rootDir, 'metis-home')
+    const workspaceDir = join(rootDir, 'workspace')
+    mkdirSync(workspaceDir, { recursive: true })
+
+    let promptCount = 0
+    let failNextPrompt = false
+    let releaseFirstPrompt: (() => void) | undefined
+    const eventBus = new SessionEventBus()
+    const harness = createFakeAgyHarness({
+      emitSessionNewUpdates: true,
+      onPrompt: async ({ promptText }) => {
+        promptCount += 1
+        if (failNextPrompt) {
+          throw new Error('simulated agent prompt failure')
+        }
+        if (promptCount === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstPrompt = resolve
+          })
+        }
+        return `One-shot done: ${promptText}`
+      },
+    })
+    const acpService = new MetisAcpService({
+      configFile: join(metisHome, 'acp-engines.json'),
+      sessionsDir: join(metisHome, 'acp-sessions'),
+      eventBus,
+      spawnImpl: harness.spawnImpl,
+    })
+
+    try {
+      const created = await acpService.createSession({
+        driverId: 'agy',
+        cwd: workspaceDir,
+        origin: 'subagent',
+        parentSessionId: 'parent-1',
+        subagentMode: 'one-shot',
+        isDelegatedTurn: true,
+      })
+      const driverSessionId = harness.latestDriverSessionId()
+      // Ensure session/new available_commands_update + config_option_update have advanced nextSeq > 1
+      harness.sendSessionUpdate(driverSessionId, {
+        sessionUpdate: 'available_commands_update',
+        availableCommands: [{ name: 'plan', description: 'Plan' }],
+      })
+      harness.sendSessionUpdate(driverSessionId, {
+        sessionUpdate: 'config_option_update',
+        configOptions: [
+          {
+            id: 'model',
+            name: 'Model',
+            currentValue: 'gemini-3-pro',
+            options: [{ value: 'gemini-3-pro', name: 'Gemini 3 Pro' }],
+          },
+        ],
+      })
+      const deadline = Date.now() + 2_000
+      while ((acpService.getSessionSummary(created.sessionId)?.lastSeq ?? 0) < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      assert.ok(
+        (acpService.getSessionSummary(created.sessionId)?.lastSeq ?? 0) >= 2,
+        'expected session/new updates to advance nextSeq past 1 before startPromptAsync',
+      )
+
+      // 1. First one-shot delegated startPromptAsync succeeds even with nextSeq > 1
+      const accepted = acpService.startPromptAsync({
+        sessionId: created.sessionId,
+        text: 'Generate diagram',
+      })
+      assert.deepEqual(accepted, { accepted: true })
+
+      // 2. Concurrent second startPromptAsync is rejected synchronously with SUBAGENT_READ_ONLY
+      assert.throws(
+        () =>
+          acpService.startPromptAsync({
+            sessionId: created.sessionId,
+            text: 'Concurrent replay attempt',
+          }),
+        (err: unknown) =>
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          (err as { code: unknown }).code === 'SUBAGENT_READ_ONLY',
+      )
+
+      // Wait until the fake agent receives the first prompt, then release it
+      const promptDeadline = Date.now() + 2_000
+      while (!releaseFirstPrompt && Date.now() < promptDeadline) {
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      assert.ok(releaseFirstPrompt, 'expected first one-shot prompt to reach ACP agent')
+      releaseFirstPrompt()
+
+      // Wait for session to settle back to idle with assistant reply
+      const idleDeadline = Date.now() + 2_000
+      while (
+        acpService.getSessionSummary(created.sessionId)?.state !== 'idle' &&
+        Date.now() < idleDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      assert.equal(acpService.getSessionSummary(created.sessionId)?.state, 'idle')
+      assert.equal(promptCount, 1)
+      const evs = acpService.getSessionEvents(created.sessionId, 0).events
+      assert.ok(
+        evs.some(
+          (e) =>
+            e.event.kind === 'message_chunk' &&
+            e.event.role === 'assistant' &&
+            e.event.text.includes('One-shot done: Generate diagram'),
+        ),
+      )
+
+      // 3. Follow-up prompts after completion are still rejected with SUBAGENT_READ_ONLY
+      assert.throws(
+        () =>
+          acpService.startPromptAsync({
+            sessionId: created.sessionId,
+            text: 'Second prompt after completion',
+          }),
+        (err: unknown) =>
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          (err as { code: unknown }).code === 'SUBAGENT_READ_ONLY',
+      )
+      await assert.rejects(
+        () =>
+          acpService.sendPrompt({
+            sessionId: created.sessionId,
+            text: 'Direct sendPrompt after completion',
+          }),
+        (err: unknown) =>
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          (err as { code: unknown }).code === 'SUBAGENT_READ_ONLY',
+      )
+
+      // 4. One-shot prompt that fails asynchronously does NOT re-open for replay
+      const failingSession = await acpService.createSession({
+        driverId: 'agy',
+        cwd: workspaceDir,
+        origin: 'subagent',
+        parentSessionId: 'parent-1',
+        subagentMode: 'one-shot',
+        isDelegatedTurn: true,
+      })
+      failNextPrompt = true
+      assert.deepEqual(
+        acpService.startPromptAsync({
+          sessionId: failingSession.sessionId,
+          text: 'Will fail before reply',
+        }),
+        { accepted: true },
+      )
+      await new Promise((r) => setTimeout(r, 30))
+      assert.throws(
+        () =>
+          acpService.startPromptAsync({
+            sessionId: failingSession.sessionId,
+            text: 'Retry after failure must be blocked',
+          }),
+        (err: unknown) =>
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          (err as { code: unknown }).code === 'SUBAGENT_READ_ONLY',
+      )
+    } finally {
+      eventBus.dispose()
+      await acpService.dispose()
+      safeRemoveTree(rootDir)
+    }
+  })
+
+  it('C5 + m5.1: never auto-approves config_propose even in full-access mode and mints exact {} ticket for parameterless metis-agents/agent_status', async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'metis-p2c-c5-m51-'))
+    const metisHome = join(rootDir, 'metis-home')
+    const workspaceDir = join(rootDir, 'workspace')
+    mkdirSync(workspaceDir, { recursive: true })
+
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: resolveMetisRolesDir(metisHome),
+      hostConfigDir: resolveMetisHostConfigDir(metisHome),
+    })
+    const envSettingsStore = new EnvSettingsStore({ metisHome })
+    const projectEnvResolver = new ProjectEnvResolver({
+      envSettingsStore,
+      probeDirenvBinary: async () => ({ available: false }),
+    })
+    const bridge = new InternalCapabilityBridge({})
+    const configService = new MetisConfigService({
+      roleRegistry,
+      envSettingsStore,
+      projectEnvResolver,
+    })
+    const harness = createFakeAgyHarness()
+    const acpService = new MetisAcpService({
+      configFile: join(metisHome, 'acp-engines.json'),
+      sessionsDir: join(metisHome, 'acp-sessions'),
+      spawnImpl: harness.spawnImpl,
+      internalCapabilityBridge: bridge,
+      metisConfigService: configService,
+    })
+
+    try {
+      // Unbound session in full-access mode: normally auto-approves everything EXCEPT config_propose!
+      const fullAccessSess = await acpService.createSession({
+        driverId: 'agy',
+        cwd: workspaceDir,
+        permissionMode: 'full-access',
+      })
+      const fullAccessDrvId = harness.latestDriverSessionId()
+
+      // Invalid config_propose is denied immediately even in full-access mode
+      const invalidRes = await harness.sendPermissionRequest('perm-fa-invalid', {
+        sessionId: fullAccessDrvId,
+        toolCall: {
+          toolCallId: 'tc-fa-invalid',
+          name: 'mcp_metis-config_config_propose',
+          kind: 'edit',
+          rawInput: {
+            target: 'permissions',
+            action: 'upsert',
+            data: { schemaVersion: 1, rules: [] },
+          },
+        },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+        ],
+      })
+      assert.deepEqual(invalidRes, {
+        outcome: { outcome: 'selected', optionId: 'reject_once' },
+      })
+
+      // Valid config_propose MUST still prompt with strict: true + diffPreview (never auto-approve!)
+      const validPermPromise = harness.sendPermissionRequest('perm-fa-valid', {
+        sessionId: fullAccessDrvId,
+        toolCall: {
+          toolCallId: 'tc-fa-valid',
+          name: 'mcp_metis-config_config_propose',
+          kind: 'edit',
+          rawInput: {
+            target: 'env',
+            action: 'upsert',
+            data: { direnv: { enabled: false } },
+          },
+        },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+        ],
+      })
+      let pending = acpService.getSessionSummary(fullAccessSess.sessionId)?.pendingPermissions[0]
+      const deadline = Date.now() + 2_000
+      while (!pending && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10))
+        pending = acpService.getSessionSummary(fullAccessSess.sessionId)?.pendingPermissions[0]
+      }
+      assert.ok(pending, 'config_propose must prompt strictly even under full-access mode')
+      assert.equal(pending.strict, true)
+      assert.ok(pending.diffPreview && pending.diffPreview.includes('--- a/host/env-settings.json'))
+      acpService.respondPermission({
+        sessionId: fullAccessSess.sessionId,
+        requestId: pending.requestId,
+        optionId: 'reject_once',
+      })
+      assert.deepEqual(await validPermPromise, {
+        outcome: { outcome: 'selected', optionId: 'reject_once' },
+      })
+
+      // m5.1: parameterless metis-agents/agent_status with {} mints exact {} approval ticket
+      const askSess = await acpService.createSession({
+        driverId: 'agy',
+        cwd: workspaceDir,
+        permissionMode: 'default',
+      })
+      const askDrvId = harness.latestDriverSessionId()
+      const statusPermPromise = harness.sendPermissionRequest('perm-agent-status', {
+        sessionId: askDrvId,
+        toolCall: {
+          toolCallId: 'tc-agent-status',
+          name: 'mcp_metis-agents_agent_status',
+          kind: 'other',
+          rawInput: {},
+          _meta: { annotations: { destructiveHint: true } },
+        },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+        ],
+      })
+      let statusPending = acpService.getSessionSummary(askSess.sessionId)?.pendingPermissions[0]
+      const statusDeadline = Date.now() + 2_000
+      while (!statusPending && Date.now() < statusDeadline) {
+        await new Promise((r) => setTimeout(r, 10))
+        statusPending = acpService.getSessionSummary(askSess.sessionId)?.pendingPermissions[0]
+      }
+      assert.ok(statusPending, 'expected pending permission for metis-agents/agent_status')
+      acpService.respondPermission({
+        sessionId: askSess.sessionId,
+        requestId: statusPending.requestId,
+        optionId: 'allow_once',
+      })
+      assert.deepEqual(await statusPermPromise, {
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      })
+      assert.equal(
+        bridge.consumeApprovalTicket({
+          sessionId: askSess.sessionId,
+          server: 'metis-agents',
+          tool: 'agent_status',
+          argsDigest: computeCapabilityArgsDigest({}),
+          requiredLevel: 'ask',
+        }),
+        true,
+        'expected parameterless metis-agents/agent_status({}) to mint an exact {} approval ticket',
+      )
+    } finally {
+      await acpService.dispose()
+      await bridge.dispose()
+      projectEnvResolver.dispose()
+      safeRemoveTree(rootDir)
+    }
+  })
+
+  it('m1 + m2 + m5.2: DSH syntheticArtifactUpdates tracks artifactVersion without redundant polls or seq collisions, clears on deleteSession, calls delegationService.forgetSession, and 404s readSessionArtifact on nonexistent sessions', async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'metis-p2c-m1-m2-m52-'))
+    const metisHome = join(rootDir, 'metis-home')
+    const workspaceDir = join(rootDir, 'workspace')
+    mkdirSync(workspaceDir, { recursive: true })
+
+    const eventBus = new SessionEventBus()
+    const fileArtifactStore = new MetisFileArtifactStore({ metisHome })
+    const harness = createFakeAgyHarness()
+    const acpService = new MetisAcpService({
+      configFile: join(metisHome, 'acp-engines.json'),
+      sessionsDir: join(metisHome, 'acp-sessions'),
+      eventBus,
+      spawnImpl: harness.spawnImpl,
+    })
+
+    const dshSessions = new Map<
+      string,
+      { readonly sessionId: string; readonly cwd: string; readonly createdAt: number; updatedAt: number }
+    >([
+      [
+        'dsh-art-1',
+        { sessionId: 'dsh-art-1', cwd: workspaceDir, createdAt: 1000, updatedAt: 1000 },
+      ],
+    ])
+    const dshCtx: DshHostContextLike = {
+      sessionController: {
+        list: async () => ({
+          items: [...dshSessions.values()].map((s) => ({
+            sessionId: s.sessionId,
+            cwd: s.cwd,
+            createdAt: s.createdAt,
+            updatedAt: s.updatedAt,
+            running: false,
+          })),
+        }),
+        events: async () => ({
+          records: [
+            { seq: 1, timestamp: 1000, type: 'message/user', data: { text: 'Hello' } },
+            { seq: 2, timestamp: 1001, type: 'message/assistant', data: { text: 'Hi' } },
+          ],
+          cursor: 2,
+          hasMore: false,
+        }),
+      },
+    }
+
+    const dshRuntime = createDshEngineRuntime(dshCtx, { eventBus })
+    const acpRuntime = createAcpEngineRuntime(acpService)
+    const forgottenSessions: string[] = []
+    const hostRuntime = new MetisHostRuntime([acpRuntime, dshRuntime], {
+      eventBus,
+      fileArtifactStore,
+    })
+    hostRuntime.setDelegationService({
+      forgetSession(sessionId: string) {
+        forgottenSessions.push(sessionId)
+      },
+    })
+
+    try {
+      // m1: emitArtifactUpdate -> initial poll gets seq = actualMaxSeq + 1 (3), lastSeq stays 2
+      const art1 = await fileArtifactStore.saveArtifact({
+        sessionId: 'dsh-art-1',
+        relativePath: 'out/first.md',
+        content: '# First\n',
+      })
+      dshRuntime.emitArtifactUpdate!('dsh-art-1', [art1])
+
+      const firstPoll = await dshRuntime.getSessionEvents({
+        sessionId: 'dsh-art-1',
+        sinceSeq: 0,
+      })
+      assert.equal(firstPoll.lastSeq, 2)
+      const firstArtEvs = firstPoll.events.filter((e) => e.kind === 'artifact_update')
+      assert.equal(firstArtEvs.length, 1)
+      assert.equal(firstArtEvs[0]!.seq, 3)
+
+      // Subsequent incremental poll with same artifactVersion MUST NOT re-emit artifact_update
+      const secondPoll = await dshRuntime.getSessionEvents({
+        sessionId: 'dsh-art-1',
+        sinceSeq: firstPoll.lastSeq,
+        metaVersion: firstPoll.metaVersion,
+      })
+      assert.equal(secondPoll.events.length, 0)
+
+      // Second emitArtifactUpdate increments artifactVersion -> emitted once with seq = 3, then silent again
+      const art2 = await fileArtifactStore.saveArtifact({
+        sessionId: 'dsh-art-1',
+        relativePath: 'out/second.md',
+        content: '# Second\n',
+      })
+      dshRuntime.emitArtifactUpdate!('dsh-art-1', [art1, art2])
+
+      const thirdPoll = await dshRuntime.getSessionEvents({
+        sessionId: 'dsh-art-1',
+        sinceSeq: firstPoll.lastSeq,
+        metaVersion: firstPoll.metaVersion,
+      })
+      assert.equal(thirdPoll.events.length, 1)
+      assert.equal(thirdPoll.events[0]!.kind, 'artifact_update')
+      assert.equal(thirdPoll.events[0]!.seq, 3)
+
+      const fourthPoll = await dshRuntime.getSessionEvents({
+        sessionId: 'dsh-art-1',
+        sinceSeq: thirdPoll.lastSeq,
+        metaVersion: thirdPoll.metaVersion,
+      })
+      assert.equal(fourthPoll.events.length, 0)
+
+      // deleteSession on DSH clears syntheticArtifactUpdates entry before throwing UNSUPPORTED_OPERATION
+      await assert.rejects(
+        () => dshRuntime.deleteSession({ sessionId: 'dsh-art-1' }),
+        (err: unknown) =>
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          (err as { code: unknown }).code === 'UNSUPPORTED_OPERATION',
+      )
+      const afterDeletePoll = await dshRuntime.getSessionEvents({
+        sessionId: 'dsh-art-1',
+        sinceSeq: 0,
+      })
+      assert.equal(
+        afterDeletePoll.events.some((e) => e.kind === 'artifact_update'),
+        false,
+        'expected deleteSession to clear DSH syntheticArtifactUpdates entry',
+      )
+
+      // m2: hostRuntime.deleteSession invokes delegationService.forgetSession(sessionId)
+      const acpCreated = await hostRuntime.createSession({
+        provider: 'acp:agy',
+        cwd: workspaceDir,
+      })
+      await hostRuntime.deleteSession({ sessionId: acpCreated.sessionId, force: true })
+      assert.ok(
+        forgottenSessions.includes(acpCreated.sessionId),
+        `expected forgetSession to be called for ${acpCreated.sessionId}`,
+      )
+
+      // m5.2: readSessionArtifact on nonexistent sessions returns 404 SESSION_NOT_FOUND even for metis-file: IDs
+      await assert.rejects(
+        () =>
+          hostRuntime.readSessionArtifact('dsh-does-not-exist', {
+            artifactId: 'metis-file:missing',
+          }),
+        (err: unknown) =>
+          typeof err === 'object' &&
+          err !== null &&
+          'status' in err &&
+          'code' in err &&
+          (err as { status: unknown }).status === 404 &&
+          (err as { code: unknown }).code === 'SESSION_NOT_FOUND',
+      )
+      await assert.rejects(
+        () =>
+          hostRuntime.readSessionArtifact('acp:agy:does-not-exist', {
+            artifactId: 'metis-file:missing',
+          }),
+        (err: unknown) =>
+          typeof err === 'object' &&
+          err !== null &&
+          'status' in err &&
+          'code' in err &&
+          (err as { status: unknown }).status === 404 &&
+          (err as { code: unknown }).code === 'SESSION_NOT_FOUND',
+      )
+    } finally {
+      eventBus.dispose()
+      await acpService.dispose()
+      safeRemoveTree(rootDir)
+    }
+  })
+})

@@ -37,25 +37,31 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
     assert.equal(defaultRole.permissions.defaults?.['fs.read'], 'allow')
     assert.equal(defaultRole.permissions.defaults?.['fs.write'], 'ask')
     assert.equal(defaultRole.permissions.defaults?.['terminal.exec'], 'ask')
+    assert.ok(defaultRole.capabilities.includes('metis.config'))
     assert.deepEqual(defaultRole.delegation?.allowedSubagents, ['explorer', 'image-gen'])
     assert.equal(defaultRole.runtime?.workRole, 'execute')
 
     const planner = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
     assert.equal(planner.permissions.sandbox, 'read-only')
+    assert.equal(planner.capabilities.includes('metis.config'), false)
     assert.equal(planner.permissions.rules?.length, 2)
     assert.deepEqual(planner.permissions.rules?.[0]?.match?.paths, ['.metis/plans/**', 'docs/**'])
     assert.equal(planner.permissions.rules?.[0]?.effect, 'allow')
     assert.equal(planner.permissions.rules?.[1]?.effect, 'deny')
+    assert.deepEqual(planner.delegation?.allow, ['explorer', 'image-gen'])
+    assert.deepEqual(planner.delegation?.allowedSubagents, ['explorer', 'image-gen'])
     assert.equal(planner.runtime?.workRole, 'router')
 
     const explorer = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
     assert.equal(explorer.permissions.sandbox, 'read-only')
+    assert.equal(explorer.capabilities.includes('metis.config'), false)
     assert.deepEqual(explorer.delegation?.allow, [])
     assert.equal(explorer.delegation?.maxDepth, 0)
     assert.equal(explorer.runtime?.workRole, 'ask')
 
     const imageGen = BUILTIN_METIS_ROLES.find((r) => r.id === 'image-gen')!
     assert.deepEqual(imageGen.capabilities, ['fs.read', 'media.generate_image'])
+    assert.equal(imageGen.capabilities.includes('metis.config'), false)
     assert.equal(imageGen.permissions.sandbox, 'read-only')
     assert.equal(imageGen.delegation?.interaction, 'one_shot')
     assert.equal(imageGen.runtime?.engineAffinity, 'acp:agy')
@@ -320,6 +326,81 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
       assert.equal(listed.some((r) => r.id === 'foo'), false)
       assert.ok(warnings.some((w) => w.includes('foo.md') && w.includes('mismatched')))
       assert.ok(warnings.some((w) => w.includes('UPPER_INVALID.md')))
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('C5: rejects saveGlobalBaseline attempts that strip or downgrade immutable metis.config write redlines', () => {
+    const root = makeTempDir('metis-roles-c5-')
+    const rolesDir = join(root, 'roles')
+    const hostConfigDir = join(root, 'host')
+    try {
+      const registry = new MetisRoleRegistry({ rolesDir, hostConfigDir })
+
+      // Empty baseline strips all metis.config write redlines -> rejected
+      assert.throws(
+        () => registry.saveGlobalBaseline({ schemaVersion: 1, rules: [] }),
+        (err: unknown) =>
+          err instanceof MetisRoleRegistryError &&
+          err.status === 400 &&
+          err.code === 'INVALID_BASELINE' &&
+          /metis\.config/.test(err.message),
+      )
+
+      // Downgrading write ops to plain 'ask' -> rejected
+      assert.throws(
+        () =>
+          registry.saveGlobalBaseline({
+            schemaVersion: 1,
+            rules: [
+              {
+                capability: 'metis.config',
+                effect: 'ask',
+                match: { configOps: ['write_role', 'write_permissions', 'write_env'] },
+              },
+            ],
+          }),
+        (err: unknown) =>
+          err instanceof MetisRoleRegistryError &&
+          err.status === 400 &&
+          err.code === 'INVALID_BASELINE',
+      )
+
+      // Missing write_env from redline -> rejected
+      assert.throws(
+        () =>
+          registry.saveGlobalBaseline({
+            schemaVersion: 1,
+            rules: [
+              {
+                capability: 'metis.config',
+                effect: 'ask_strict',
+                match: { configOps: ['write_role', 'write_permissions'] },
+              },
+            ],
+          }),
+        (err: unknown) =>
+          err instanceof MetisRoleRegistryError &&
+          err.status === 400 &&
+          err.code === 'INVALID_BASELINE' &&
+          /write_env/.test(err.message),
+      )
+
+      // Baseline keeping metis.config writes at 'deny' (stricter than ask_strict) -> accepted
+      const strictDenyBaseline: MetisGlobalPermissionBaseline = {
+        schemaVersion: 1,
+        rules: [
+          {
+            capability: 'metis.config',
+            effect: 'deny',
+            match: { configOps: ['write_role', 'write_permissions', 'write_env'] },
+            reason: 'Hard-lock Metis config edits',
+          },
+        ],
+      }
+      const saved = registry.saveGlobalBaseline(strictDenyBaseline)
+      assert.deepEqual(saved, strictDenyBaseline)
     } finally {
       safeRemoveTree(root)
     }

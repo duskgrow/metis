@@ -548,4 +548,76 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
       safeRemoveTree(metisHome)
     }
   })
+
+  it('M4: includes interrupt_agent in DSH_DELEGATION_DENY_LIST under metisDelegationEnabled and maps it to agents.message', () => {
+    const metisHome = makeTempDir('metis-session-policy-m4-')
+    const cwd = join(metisHome, 'repo')
+    try {
+      const roleRegistry = new MetisRoleRegistry({
+        rolesDir: join(metisHome, 'roles'),
+        hostConfigDir: join(metisHome, 'host'),
+      })
+      roleRegistry.saveRole({
+        spec: {
+          schemaVersion: 1,
+          id: 'message-allowed',
+          name: 'Message Allowed',
+          description: 'Allows agents.message directly',
+          capabilities: ['fs.read', 'agents.message'],
+          permissions: {
+            sandbox: 'read-only',
+            defaults: { 'fs.read': 'allow', 'agents.message': 'allow' },
+          },
+          delegation: { allow: [], maxDepth: 0 },
+          prompt: 'Message helper.',
+        },
+      })
+
+      const registry = new MetisSessionPolicyRegistry({
+        metisHome,
+        roleRegistry,
+        metisDelegationEnabled: true,
+      })
+      const provider = registry.asAgentBaseProvider()
+
+      registry.bindSessionRole('dsh-default-m4', { roleId: 'default', cwd })
+      registry.bindSessionRole('dsh-explorer-m4', { roleId: 'explorer', cwd })
+      registry.bindSessionRole('dsh-msg-allow-m4', { roleId: 'message-allowed', cwd })
+
+      // Under metisDelegationEnabled: true, interrupt_agent is denied in DSH tool surface
+      assert.ok(
+        (provider.getDeniedToolNames('dsh-default-m4') ?? []).includes('interrupt_agent'),
+        'expected interrupt_agent to be denied under metisDelegationEnabled: true',
+      )
+      assert.ok(
+        (provider.getDeniedToolNames('dsh-explorer-m4') ?? []).includes('interrupt_agent'),
+        'expected interrupt_agent to be denied for explorer role',
+      )
+
+      // Maps to agents.message: denied for explorer (no agents.message), ask for default, allow for message-allowed
+      assert.equal(
+        provider.evaluateTool('dsh-explorer-m4', {
+          name: 'interrupt_agent',
+          arguments: { agentId: 'child-1' },
+        })?.decision,
+        'deny',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-default-m4', {
+          name: 'interrupt_agent',
+          arguments: { agentId: 'child-1' },
+        })?.decision,
+        'ask',
+      )
+      assert.equal(
+        provider.evaluateTool('dsh-msg-allow-m4', {
+          name: 'interrupt_agent',
+          arguments: { agentId: 'child-1' },
+        })?.decision,
+        'allow',
+      )
+    } finally {
+      safeRemoveTree(metisHome)
+    }
+  })
 })

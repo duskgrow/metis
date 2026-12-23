@@ -7,11 +7,13 @@ import {
 } from "@metis/client-core";
 import type { MetisNodeHandle, MetisRemoteStream } from "@metis/dsh-adapter";
 import {
+  DEFAULT_GLOBAL_PERMISSION_BASELINE,
   formatMetisInlineContextPart,
   parseCapabilityPackId,
   parseHostPermissionMode,
   parseHostPromptDeliveryMode,
   parseMetisElicitationAction,
+  parseMetisOnAskPolicy,
   parseMetisPromptContentParts,
   parseWorkActionType,
   parseWorkArtifactKind,
@@ -29,7 +31,12 @@ import {
   type HostPermissionMode,
   type HostPromptDeliveryMode,
   type HostSessionSummary,
+  type MetisGlobalPermissionBaseline,
+  type MetisOnAskPolicy,
   type MetisPromptContentPart,
+  type MetisRoleSpec,
+  type MetisSessionGrant,
+  type MetisUpdateEnvSettingsRequest,
   type WorkActionArtifactInputDto,
   type WorkActionRequest,
   type WorkArtifactId,
@@ -2212,6 +2219,14 @@ export async function dispatchNodeRpc(
             return invalid("invalid_permission_mode");
           }
         }
+        const roleId = strTrim(p, "roleId");
+        let onAsk: MetisOnAskPolicy | undefined;
+        if (p.onAsk !== undefined) {
+          onAsk = parseMetisOnAskPolicy(p.onAsk);
+          if (!onAsk) {
+            return invalid("invalid_on_ask_policy");
+          }
+        }
 
         try {
           const runtimeClient = createHandleRuntimeClient(handle);
@@ -2224,6 +2239,8 @@ export async function dispatchNodeRpc(
               ...(agentPreset ? { agentPreset } : {}),
               ...(title ? { title } : {}),
               ...(permissionMode ? { permissionMode } : {}),
+              ...(roleId ? { roleId } : {}),
+              ...(onAsk ? { onAsk } : {}),
               ...(model ? { model } : {}),
               ...(reasoningEffort ? { reasoningEffort } : {}),
               ...(additionalDirectories && additionalDirectories.length > 0
@@ -3186,6 +3203,247 @@ export async function dispatchNodeRpc(
                   parsed.error ?? "产物文件体积超出预览上限，无法直接读取",
               };
             }
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:rolesList": {
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          const data = await runtimeClient.listRoles();
+          return ok({ roles: data.roles, supported: true });
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({ roles: [], supported: false });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:roleGet": {
+        const id = strTrim(p, "id") ?? strTrim(p, "roleId");
+        if (!id) return invalid("missing_role_id");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(await runtimeClient.getRole(id));
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_OPERATION",
+              error: "远端节点版本过旧，暂不支持读取角色配置",
+            };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:roleSave": {
+        const spec = isRecord(p.spec)
+          ? (p.spec as unknown as MetisRoleSpec)
+          : undefined;
+        const markdown =
+          typeof p.markdown === "string" && p.markdown.trim().length > 0
+            ? p.markdown
+            : undefined;
+        if (!spec && !markdown) {
+          return invalid("missing_role_payload");
+        }
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.saveRole({
+              ...(spec ? { spec } : {}),
+              ...(markdown ? { markdown } : {}),
+            }),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_OPERATION",
+              error: "远端节点版本过旧，暂不支持保存角色配置",
+            };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:roleDelete": {
+        const id = strTrim(p, "id") ?? strTrim(p, "roleId");
+        if (!id) return invalid("missing_role_id");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(await runtimeClient.deleteRole(id));
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_OPERATION",
+              error: "远端节点版本过旧，暂不支持删除角色配置",
+            };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:permissionsGet": {
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          const data = await runtimeClient.getPermissionsBaseline();
+          return ok({ baseline: data.baseline, supported: true });
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({
+              baseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+              supported: false,
+            });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:permissionsSave": {
+        if (!isRecord(p.baseline)) {
+          return invalid("missing_permissions_baseline");
+        }
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.savePermissionsBaseline(
+              p.baseline as unknown as MetisGlobalPermissionBaseline,
+            ),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_OPERATION",
+              error: "远端节点版本过旧，暂不支持保存全局权限基线",
+            };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:envSettingsGet": {
+        const cwd = strTrim(p, "cwd");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          const data = await runtimeClient.getEnvSettings(
+            cwd ? { cwd } : undefined,
+          );
+          return ok({ ...data, supported: true });
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({
+              settings: {
+                schemaVersion: 1 as const,
+                shell: "auto",
+                direnv: { enabled: "auto" as const },
+              },
+              shell: {
+                configured: "auto",
+                resolved: "",
+                dialect: "posix" as const,
+                source: "platform-default" as const,
+              },
+              direnv: {
+                available: false,
+                mode: "auto" as const,
+              },
+              ...(cwd ? { cwd } : {}),
+              supported: false,
+            });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:envSettingsSave": {
+        const cwd = strTrim(p, "cwd");
+        const rawPatch = isRecord(p.patch) ? p.patch : p;
+        const patch: Record<string, unknown> = {};
+        if (rawPatch.shell !== undefined) patch.shell = rawPatch.shell;
+        if (isRecord(rawPatch.direnv)) {
+          patch.direnv = rawPatch.direnv;
+        }
+        if (Object.keys(patch).length === 0) {
+          return invalid("missing_env_settings_patch");
+        }
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.saveEnvSettings(
+              patch as MetisUpdateEnvSettingsRequest,
+              cwd ? { cwd } : undefined,
+            ),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_OPERATION",
+              error: "远端节点版本过旧，暂不支持保存环境设置",
+            };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:sessionGrantsList": {
+        if (!sessionId) return invalid("missing_session_id");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          const data = await runtimeClient.listSessionGrants(sessionId);
+          return ok({ ...data, supported: true });
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return ok({ sessionId, grants: [], supported: false });
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:sessionGrantAdd": {
+        if (!sessionId) return invalid("missing_session_id");
+        if (!isRecord(p.grant)) return invalid("missing_session_grant");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          return ok(
+            await runtimeClient.addSessionGrant(
+              sessionId,
+              p.grant as unknown as Omit<
+                MetisSessionGrant,
+                "id" | "createdAt"
+              > & {
+                readonly id?: string;
+                readonly createdAt?: string;
+              },
+            ),
+          );
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_OPERATION",
+              error: "远端节点版本过旧，暂不支持会话临时授权",
+            };
+          }
+          return toAcpHttpError(error);
+        }
+      }
+      case "runtime:sessionGrantRevoke": {
+        if (!sessionId) return invalid("missing_session_id");
+        const grantId = strTrim(p, "grantId");
+        try {
+          const runtimeClient = createHandleRuntimeClient(handle);
+          const data = await runtimeClient.revokeSessionGrant(
+            sessionId,
+            grantId,
+          );
+          waterfalls.clearSessionApprovalGrants(sessionId);
+          return ok({ ...data, supported: true });
+        } catch (error) {
+          if (isRuntimeRouteNotFound(error)) {
+            waterfalls.clearSessionApprovalGrants(sessionId);
+            return ok({
+              sessionId,
+              revoked: true,
+              grants: [],
+              supported: false,
+            });
           }
           return toAcpHttpError(error);
         }

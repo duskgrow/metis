@@ -2695,6 +2695,7 @@ function applyPermissionRequestEvent(
   if (Array.isArray(event.options) && event.options.length > 0) {
     opts?.onPermissionOptions?.(event.requestId, event.options);
   }
+  const isStrict = event.strict === true;
   const approval: PendingApproval = {
     id: event.requestId,
     sessionId,
@@ -2702,8 +2703,11 @@ function applyPermissionRequestEvent(
     cwd: session?.cwd ?? "",
     toolName,
     command,
-    riskLevel: event.risk === "high" ? "destructive" : "write",
+    riskLevel: event.risk === "high" || isStrict ? "destructive" : "write",
     reason: event.title ?? `请求执行 ${toolName}`,
+    ...(isStrict ? { strict: true } : {}),
+    ...(event.capability ? { capability: event.capability } : {}),
+    ...(event.diffPreview ? { diffPreview: event.diffPreview } : {}),
   };
   state.pendingApprovalsBySession[sessionId] = approval;
   ctx.permissionRequestedThisBatch = true;
@@ -4199,6 +4203,7 @@ function syncPendingPermissionsFromResponse(
         opts?.onPermissionCleared?.(existing.id);
       }
       const host = state.hosts.find((h) => h.id === nodeId);
+      const isStrict = first.strict === true;
       state.pendingApprovalsBySession[sessionId] = {
         id: first.requestId,
         sessionId,
@@ -4207,8 +4212,11 @@ function syncPendingPermissionsFromResponse(
         toolName: first.toolName || first.title || "工具调用",
         command:
           first.command ?? first.title ?? first.toolName ?? "请求执行操作",
-        riskLevel: "write",
+        riskLevel: isStrict ? "destructive" : "write",
         reason: first.reason ?? first.title ?? "外部引擎请求权限确认",
+        ...(isStrict ? { strict: true } : {}),
+        ...(first.capability ? { capability: first.capability } : {}),
+        ...(first.diffPreview ? { diffPreview: first.diffPreview } : {}),
       };
       if (session) session.status = "approval";
       return true;
@@ -4666,6 +4674,33 @@ export function applyMetisSessionEventsToDesktopState(
       session.forkedAtCursorId !== respSession.forkedAtCursorId
     ) {
       session.forkedAtCursorId = respSession.forkedAtCursorId;
+      changed = true;
+    }
+    if (respSession?.roleId && session.roleId !== respSession.roleId) {
+      session.roleId = respSession.roleId;
+      changed = true;
+    }
+    if (respSession?.roleName && session.roleName !== respSession.roleName) {
+      session.roleName = respSession.roleName;
+      changed = true;
+    }
+    if (respSession?.onAsk && session.onAsk !== respSession.onAsk) {
+      session.onAsk = respSession.onAsk;
+      changed = true;
+    }
+    if (
+      respSession?.delegationDepth !== undefined &&
+      session.delegationDepth !== respSession.delegationDepth
+    ) {
+      session.delegationDepth = respSession.delegationDepth;
+      changed = true;
+    }
+    if (
+      respSession?.sessionGrants !== undefined &&
+      JSON.stringify(session.sessionGrants ?? []) !==
+        JSON.stringify(respSession.sessionGrants)
+    ) {
+      session.sessionGrants = respSession.sessionGrants.map((g) => ({ ...g }));
       changed = true;
     }
     if (

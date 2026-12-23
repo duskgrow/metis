@@ -14,6 +14,8 @@ import {
   AgyRoleCompiler,
   formatYamlScalarString,
   quoteCommandArg,
+  shouldAttachMetisAgents,
+  shouldAttachMetisConfig,
   shouldAttachMetisSearch,
   shouldAttachMetisTerminal,
 } from '../src/agy-role-compiler.ts'
@@ -967,6 +969,119 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       assert.equal(runSrcShim('metis-terminal:run_command').decision, 'allow')
       assert.equal(runSrcShim('run_command').decision, 'deny')
       assert.equal(runSrcShim('default_api:run_command').decision, 'deny')
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('Phase 2C: shouldAttachMetisAgents/shouldAttachMetisConfig, delegationBackend=metis-mcp eager attachment, and hook prefix preservation', () => {
+    const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+    const plannerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
+    const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
+    const imageGenRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'image-gen')!
+    const emptyAllowRole: MetisRoleSpec = {
+      ...defaultRole,
+      id: 'empty-allow',
+      capabilities: ['fs.read', 'agents.delegate'],
+      delegation: { allow: [], maxDepth: 0 },
+    }
+    const messageOnlyRole: MetisRoleSpec = {
+      ...defaultRole,
+      id: 'message-only',
+      capabilities: ['fs.read', 'agents.message'],
+      delegation: { allow: [], maxDepth: 0 },
+    }
+
+    assert.equal(shouldAttachMetisAgents(defaultRole), true)
+    assert.equal(shouldAttachMetisAgents(plannerRole), true)
+    assert.equal(shouldAttachMetisAgents(explorerRole), false)
+    assert.equal(shouldAttachMetisAgents(imageGenRole), false)
+    assert.equal(shouldAttachMetisAgents(emptyAllowRole), false)
+    assert.equal(shouldAttachMetisAgents(messageOnlyRole), true)
+
+    assert.equal(shouldAttachMetisConfig(defaultRole), true)
+    assert.equal(shouldAttachMetisConfig(plannerRole), false)
+    assert.equal(shouldAttachMetisConfig(explorerRole), false)
+    assert.equal(shouldAttachMetisConfig(imageGenRole), false)
+
+    // Hook prefix preservation for metis-agents & metis-config
+    assert.equal(stripAgyToolNamespace('metis-agents/agent_spawn'), 'metis-agents/agent_spawn')
+    assert.equal(stripAgyToolNamespace('metis_agents:agent_send'), 'metis_agents:agent_send')
+    assert.equal(
+      stripAgyToolNamespace('default_api:metis-agents.agent_status'),
+      'metis-agents.agent_status',
+    )
+    assert.equal(stripAgyToolNamespace('metis-config/config_read'), 'metis-config/config_read')
+    assert.equal(
+      stripAgyToolNamespace('default_api:metis_config/config_propose'),
+      'metis_config/config_propose',
+    )
+    assert.equal(stripAgyToolNamespace('default_api:invoke_subagent'), 'invoke_subagent')
+
+    const root = makeTempDir('metis-agy-p2c-')
+    const overlayDir = join(root, 'acp-overlay')
+    const policiesDir = join(root, 'runtime', 'agy-policies')
+    const workspaceDir = join(root, 'workspace')
+    mkdirSync(workspaceDir, { recursive: true })
+    try {
+      const compiler = new AgyRoleCompiler({
+        overlayDir,
+        policiesDir,
+        terminalBackend: 'metis-mcp',
+        delegationBackend: 'metis-mcp',
+        platform: 'linux',
+      })
+
+      const compiledDefault = compiler.compileRole(defaultRole, {
+        attachedMcpServers: ['metis-work', 'metis-terminal', 'metis-agents', 'metis-config'],
+      })
+      for (const forbidden of [
+        'invoke_subagent',
+        'define_subagent',
+        'manage_subagents',
+        'send_message',
+        'swarm',
+        'run_workflow',
+      ]) {
+        assert.equal(compiledDefault.tools.includes(forbidden), false)
+      }
+      assert.deepEqual(compiledDefault.meta.antigravity.eagerMcpServers, [
+        'metis-work',
+        'metis-terminal',
+        'metis-agents',
+        'metis-config',
+      ])
+
+      const policyPath = compiledDefault.writeSessionPolicy('conv-p2c-1', workspaceDir)
+      const policy = JSON.parse(readFileSync(policyPath, 'utf8')) as AgySessionHookPolicyFile
+      assert.ok(policy.deniedTools.includes('invoke_subagent'))
+      assert.ok(policy.deniedTools.includes('send_message'))
+      assert.equal(
+        evaluateAgyPolicyDecision(policy, { name: 'metis-agents/agent_spawn', args: {} }).decision,
+        'allow',
+      )
+      assert.equal(
+        evaluateAgyPolicyDecision(policy, { name: 'metis-config/config_propose', args: {} }).decision,
+        'allow',
+      )
+      assert.equal(
+        evaluateAgyPolicyDecision(policy, { name: 'default_api:invoke_subagent', args: {} }).decision,
+        'deny',
+      )
+
+      const compiledImageGen = compiler.compileRole(imageGenRole, {
+        attachedMcpServers: ['metis-terminal', 'metis-agents', 'metis-config'],
+      })
+      assert.equal(compiledImageGen.meta.antigravity.eagerMcpServers, undefined)
+
+      const compiledPlanner = compiler.compileRole(plannerRole, {
+        attachedMcpServers: ['metis-work', 'metis-search', 'metis-agents', 'metis-config'],
+      })
+      assert.deepEqual(compiledPlanner.meta.antigravity.eagerMcpServers, [
+        'metis-work',
+        'metis-search',
+        'metis-agents',
+      ])
     } finally {
       safeRemoveTree(root)
     }

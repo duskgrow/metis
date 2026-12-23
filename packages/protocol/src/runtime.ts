@@ -338,6 +338,7 @@ export interface HostPendingPermissionSummary {
   readonly createdAtMs?: number
   readonly strict?: boolean
   readonly capability?: MetisCapabilityId
+  readonly diffPreview?: string
 }
 
 export interface HostSessionUsageSummary {
@@ -389,6 +390,10 @@ export interface HostSubagentChildSummary {
   readonly mode: HostSessionSubagentMode
   readonly label?: string
   readonly name?: string
+  readonly delegationDepth?: number
+  readonly roleId?: string
+  readonly roleName?: string
+  readonly onAsk?: MetisOnAskPolicy
 }
 
 export interface HostSessionSummary {
@@ -418,6 +423,7 @@ export interface HostSessionSummary {
   readonly permissionMode?: HostPermissionMode
   readonly roleId?: string
   readonly roleName?: string
+  readonly onAsk?: MetisOnAskPolicy
   readonly sessionGrants?: readonly MetisSessionGrant[]
   readonly lastSeq?: number
   readonly asOfSeq?: number
@@ -433,6 +439,7 @@ export interface HostSessionSummary {
   readonly subagentMode?: HostSessionSubagentMode
   readonly subagentLabel?: string
   readonly subagentName?: string
+  readonly delegationDepth?: number
   readonly subagentCanCancel?: boolean
   readonly subagentTiming?: HostSubagentTimingSummary
   readonly subagentChildren?: readonly HostSubagentChildSummary[]
@@ -471,6 +478,14 @@ export interface HostCreateSessionRequest {
   readonly isWorktree?: boolean
   readonly mainRepoRoot?: string
   readonly branch?: string
+  readonly origin?: 'subagent'
+  readonly parentSessionId?: string
+  readonly subagentMode?: HostSessionSubagentMode
+  readonly subagentLabel?: string
+  readonly subagentName?: string
+  readonly delegationDepth?: number
+  readonly isDelegatedTurn?: boolean
+  readonly systemPromptAppend?: string
 }
 
 export interface HostCreateSessionResponse {
@@ -1586,6 +1601,8 @@ export interface MetisSessionArtifact {
   readonly updatedAtMs: number
   readonly revision: string
   readonly source: MetisSessionArtifactSource
+  readonly originChildSessionId?: string
+  readonly originRoleId?: string
 }
 
 export interface MetisSessionArtifactContent {
@@ -2451,6 +2468,7 @@ export interface MetisPermissionRequestEvent extends MetisSessionEventBase {
   readonly risk?: 'low' | 'medium' | 'high'
   readonly strict?: boolean
   readonly capability?: MetisCapabilityId
+  readonly diffPreview?: string
   readonly options?: readonly MetisPermissionRequestOption[]
 }
 
@@ -2730,6 +2748,9 @@ export interface HostSessionEventsResponse {
   readonly truncated?: boolean
   readonly state?: HostSessionState
   readonly permissionMode?: HostPermissionMode
+  readonly roleId?: string
+  readonly roleName?: string
+  readonly onAsk?: MetisOnAskPolicy
   readonly model?: string
   readonly effort?: string
   readonly title?: string
@@ -2746,6 +2767,7 @@ export interface HostSessionEventsResponse {
   readonly subagentTiming?: HostSubagentTimingSummary
   readonly subagentLabel?: string
   readonly subagentName?: string
+  readonly delegationDepth?: number
   readonly subagentCanCancel?: boolean
   readonly artifactCount?: number
   readonly artifacts?: readonly MetisSessionArtifact[]

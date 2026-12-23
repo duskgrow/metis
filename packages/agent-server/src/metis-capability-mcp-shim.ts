@@ -2,11 +2,17 @@ import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-export type CapabilityMcpServerKind = 'metis-terminal' | 'metis-search'
+export type CapabilityMcpServerKind =
+  | 'metis-terminal'
+  | 'metis-search'
+  | 'metis-agents'
+  | 'metis-config'
 
 export const CAPABILITY_MCP_PROTOCOL_VERSION = '2024-11-05'
 export const MAX_TERMINAL_TOOLS_SCHEMA_BYTES = 2_200
 export const MAX_SEARCH_TOOLS_SCHEMA_BYTES = 1_400
+export const MAX_AGENTS_TOOLS_SCHEMA_BYTES = 1_700
+export const MAX_CONFIG_TOOLS_SCHEMA_BYTES = 1_100
 export const MAX_CAPABILITY_TOOL_OUTPUT_BYTES = 9_200
 export const DEFAULT_MAX_SHIM_LINE_BYTES = 1024 * 1024
 
@@ -171,13 +177,122 @@ const SEARCH_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
   },
 ]
 
+const AGENTS_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
+  {
+    name: 'agent_spawn',
+    description: 'Spawn a child agent under a role.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        role: { type: 'string' },
+        prompt: { type: 'string' },
+        title: { type: 'string' },
+        cwd: { type: 'string' },
+        wait: { type: 'boolean' },
+        timeout_ms: { type: 'integer' },
+        mode: { type: 'string', enum: ['one_shot', 'continuable'] },
+        output_path: { type: 'string' },
+        model: { type: 'string' },
+      },
+      required: ['role', 'prompt'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false },
+  },
+  {
+    name: 'agent_send',
+    description: 'Send follow-up prompt to a continuable child.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        child_session_id: { type: 'string' },
+        prompt: { type: 'string' },
+        wait: { type: 'boolean' },
+        timeout_ms: { type: 'integer' },
+      },
+      required: ['child_session_id', 'prompt'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false },
+  },
+  {
+    name: 'agent_status',
+    description: 'Inspect child session status and outputs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        child_session_id: { type: 'string' },
+        include_completed: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'agent_cancel',
+    description: 'Cancel a running child session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        child_session_id: { type: 'string' },
+      },
+      required: ['child_session_id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true },
+  },
+]
+
+const CONFIG_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
+  {
+    name: 'config_read',
+    description: 'Read Metis roles, permissions, or env config.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', enum: ['roles', 'role', 'permissions', 'env'], description: 'Resource.' },
+        role_id: { type: 'string', description: 'Role ID.' },
+      },
+      required: ['target'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'config_propose',
+    description: 'Propose validated Metis config update for diff approval.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', enum: ['role', 'permissions', 'env'], description: 'Resource.' },
+        action: { type: 'string', enum: ['upsert', 'delete'], description: 'Action.' },
+        role_id: { type: 'string', description: 'Role ID.' },
+        data: { type: 'object', additionalProperties: true, description: 'Config payload.' },
+        summary: { type: 'string', description: 'Change summary.' },
+      },
+      required: ['target', 'action'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true },
+  },
+]
+
 const TRUNCATION_SUFFIX = '\n...[truncated]'
 
-/** Return the compact MCP tool definitions for `metis-terminal` or `metis-search`. */
+/** Return the compact MCP tool definitions for a built-in capability MCP server. */
 export function getCapabilityMcpTools(
   server: CapabilityMcpServerKind,
 ): readonly CapabilityMcpToolDefinition[] {
-  return server === 'metis-terminal' ? TERMINAL_MCP_TOOLS : SEARCH_MCP_TOOLS
+  switch (server) {
+    case 'metis-terminal':
+      return TERMINAL_MCP_TOOLS
+    case 'metis-search':
+      return SEARCH_MCP_TOOLS
+    case 'metis-agents':
+      return AGENTS_MCP_TOOLS
+    case 'metis-config':
+      return CONFIG_MCP_TOOLS
+  }
 }
 
 /** Measure exact UTF-8 JSON byte length of the exported tool schema array. */
@@ -291,12 +406,30 @@ export function parseCapabilityMcpShimArgs(
     }
   }
 
-  if (rawServer !== 'metis-terminal' && rawServer !== 'metis-search') {
+  if (
+    rawServer !== 'metis-terminal' &&
+    rawServer !== 'metis-search' &&
+    rawServer !== 'metis-agents' &&
+    rawServer !== 'metis-config'
+  ) {
     throw new Error(
-      `Invalid or missing --server option '${String(rawServer ?? '')}': expected 'metis-terminal' or 'metis-search'`,
+      `Invalid or missing --server option '${String(rawServer ?? '')}': expected 'metis-terminal', 'metis-search', 'metis-agents', or 'metis-config'`,
     )
   }
   return { server: rawServer }
+}
+
+function endpointSubpathForServer(server: CapabilityMcpServerKind): string {
+  switch (server) {
+    case 'metis-terminal':
+      return 'terminal'
+    case 'metis-search':
+      return 'search'
+    case 'metis-agents':
+      return 'agents'
+    case 'metis-config':
+      return 'config'
+  }
 }
 
 export function createCapabilityMcpShimDispatcher(
@@ -304,7 +437,7 @@ export function createCapabilityMcpShimDispatcher(
 ): CapabilityMcpShimDispatcher {
   const server = options.server
   const normalizedBaseUrl = options.baseUrl.replace(/\/+$/, '')
-  const endpoint = `${normalizedBaseUrl}/${server === 'metis-terminal' ? 'terminal' : 'search'}/call`
+  const endpoint = `${normalizedBaseUrl}/${endpointSubpathForServer(server)}/call`
   const token = options.token
   const maxOutputBytes =
     typeof options.maxOutputBytes === 'number' &&

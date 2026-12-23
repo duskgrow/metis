@@ -1400,4 +1400,77 @@ describe('reduceMetisSessionEvents', () => {
     assert.equal(s3.artifactCount, 0)
     assert.deepEqual(s3.artifacts, [])
   })
+
+  it('preserves strict/capability/diffPreview on permission_request and detects artifact provenance updates', async () => {
+    const diffPreview = '--- a/env.json\n+++ b/env.json\n@@ -1 +1 @@\n-"auto"\n+"/bin/zsh"'
+    const snap = reduceMetisSessionEvents(undefined, [
+      {
+        ...BASE,
+        sessionId: 'sess-perm-diff',
+        seq: 1,
+        kind: 'permission_request',
+        requestId: 'p-strict-1',
+        toolName: 'config_propose',
+        risk: 'high',
+        strict: true,
+        capability: 'metis.config',
+        diffPreview,
+      },
+    ])
+    assert.equal(snap.permissions.length, 1)
+    assert.equal(snap.permissions[0]?.strict, true)
+    assert.equal(snap.permissions[0]?.capability, 'metis.config')
+    assert.equal(snap.permissions[0]?.diffPreview, diffPreview)
+
+    const baseArt: MetisSessionArtifact = {
+      id: 'art-prov-1',
+      sessionId: 'sess-perm-diff',
+      name: 'notes.md',
+      kind: 'markdown',
+      relativePath: 'notes.md',
+      mimeType: 'text/markdown',
+      bytes: 64,
+      updatedAtMs: 1700000010000,
+      revision: 'r1',
+      source: 'metis-file',
+      originChildSessionId: 'child-1',
+      originRoleId: 'reviewer',
+    }
+    const responses: HostSessionEventsResponse[] = [
+      {
+        sessionId: 'sess-perm-diff',
+        protocol: 'acp',
+        lastSeq: 1,
+        hasMore: false,
+        artifacts: [baseArt],
+        artifactCount: 1,
+        events: [],
+      },
+      {
+        sessionId: 'sess-perm-diff',
+        protocol: 'acp',
+        lastSeq: 1,
+        hasMore: false,
+        artifacts: [{ ...baseArt, originRoleId: 'coder' }],
+        artifactCount: 1,
+        events: [],
+      },
+    ]
+    let idx = 0
+    const feed = createSessionEventFeed(
+      {
+        async getSessionEvents() {
+          return responses[idx++]!
+        },
+      },
+      { sessionId: 'sess-perm-diff' },
+    )
+    const observed: SessionEventBatch[] = []
+    feed.onBatch((b) => observed.push(b))
+
+    await feed.pollOnce()
+    await feed.pollOnce()
+    assert.equal(observed.length, 2)
+    assert.equal(observed[1]?.metadata.artifacts?.[0]?.originRoleId, 'coder')
+  })
 })

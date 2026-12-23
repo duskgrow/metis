@@ -510,7 +510,8 @@ export function BottomDock({
     ) : null;
 
   const approvalId = approval?.id ?? null;
-  const approvalIsDestructive = approval?.riskLevel === "destructive";
+  const approvalIsDestructive =
+    approval?.riskLevel === "destructive" || approval?.strict === true;
 
   useEffect(() => {
     if (!approvalId) return;
@@ -617,13 +618,24 @@ export function BottomDock({
   ]);
 
   if (approval) {
-    const isDestructive = approval.riskLevel === "destructive";
+    const isStrict = approval.strict === true;
+    const isDestructive = approval.riskLevel === "destructive" || isStrict;
     const isSubmitting = submittingId === approval.id;
+    const diffPreviewText =
+      approval.diffPreview && approval.diffPreview.trim().length > 0
+        ? approval.diffPreview
+        : /^--- /m.test(approval.command) && /^\+\+\+ /m.test(approval.command)
+          ? approval.command
+          : null;
+    const showCommandCode =
+      Boolean(approval.command) && diffPreviewText !== approval.command;
+    const diffLines = diffPreviewText ? diffPreviewText.split("\n") : null;
     return (
       <div
         ref={dockRef}
-        className={`dock-card approval${isDestructive ? " destructive" : ""}`}
+        className={`dock-card approval${isDestructive ? " destructive" : ""}${isStrict ? " strict" : ""}`}
         data-testid="approval-dock"
+        data-strict={isStrict ? "true" : undefined}
         data-focus-region="bottom-dock"
         data-region-active={
           kb.activeRegion === "bottom-dock" ? "true" : undefined
@@ -639,6 +651,14 @@ export function BottomDock({
               {isDestructive ? "权限审批 · 高危" : "权限审批 · 写入"} (
               {approval.toolName})
             </span>
+            {isStrict && (
+              <span
+                className="dock-strict-badge"
+                data-testid="approval-strict-badge"
+              >
+                严格确认
+              </span>
+            )}
           </div>
           <div className="dock-head-right">
             <span className="dock-stamp mono">
@@ -648,7 +668,34 @@ export function BottomDock({
           </div>
         </div>
 
-        <pre className="msg-code mono">{approval.command}</pre>
+        {showCommandCode && (
+          <pre className="msg-code mono">{approval.command}</pre>
+        )}
+        {diffLines && (
+          <pre
+            className="dock-diff-preview mono"
+            data-testid="approval-diff-preview"
+          >
+            {diffLines.map((line, idx) => {
+              const kind =
+                line.startsWith("+++") || line.startsWith("---")
+                  ? "meta"
+                  : line.startsWith("@@")
+                    ? "hunk"
+                    : line.startsWith("+")
+                      ? "add"
+                      : line.startsWith("-")
+                        ? "del"
+                        : "ctx";
+              return (
+                <span key={idx} className={`dock-diff-line ${kind}`}>
+                  {line}
+                  {idx < diffLines.length - 1 ? "\n" : ""}
+                </span>
+              );
+            })}
+          </pre>
+        )}
         <div style={{ fontSize: 12, color: "var(--metis-text-secondary)" }}>
           {approval.reason}
         </div>

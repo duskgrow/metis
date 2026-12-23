@@ -10,8 +10,14 @@ import {
   stripVendorNamespace,
   toolRequiresMetisApproval,
   type AgentBaseContextLike,
+  type ApprovalRequestLike,
+  type DshNativeToolDefinitionLike,
   type DshPromptSectionLike,
+  type MetisConfigServiceLike,
+  type MetisDelegationServiceLike,
+  type MetisNativeToolCallContext,
   type MetisSessionPolicyProvider,
+  type PreToolDecisionLike,
   type ToolExecutionLike,
 } from '../src/index.ts'
 
@@ -1240,4 +1246,653 @@ test('strict Cordis 4.1.0 proxy never crashes on uninjected metisSessionPolicy, 
   })
   assert.equal(warnings.length, 1)
   assert.match(warnings[0] ?? '', /restrict boom/)
+})
+
+test('config_propose is never treated as read-only or auto-approved across all permission modes', () => {
+  for (const name of ['config_propose', 'default_api:config_propose', 'tools/config_propose']) {
+    assert.equal(decideMetisDshToolPermission('plan', name), 'deny', `plan:${name}`)
+    assert.equal(decideMetisDshToolPermission('default', name), 'ask', `default:${name}`)
+    assert.equal(decideMetisDshToolPermission('auto-edit', name), 'ask', `auto-edit:${name}`)
+    assert.equal(decideMetisDshToolPermission('full-access', name), 'ask', `full-access:${name}`)
+    assert.equal(decideMetisDshToolPermission(undefined, name), 'ask', `undefined:${name}`)
+
+    assert.equal(toolRequiresMetisApproval('plan', name), false, `plan:${name}`)
+    assert.equal(toolRequiresMetisApproval('default', name), true, `default:${name}`)
+    assert.equal(toolRequiresMetisApproval('auto-edit', name), true, `auto-edit:${name}`)
+    assert.equal(toolRequiresMetisApproval('full-access', name), true, `full-access:${name}`)
+    assert.equal(toolRequiresMetisApproval(undefined, name), true, `undefined:${name}`)
+  }
+})
+
+test('agent/created registers role-gated native delegation and config tools and forwards execution context', async () => {
+  let onAgentCreated: ((payload: unknown) => void) | undefined
+
+  const delegationCalls: Array<{
+    readonly ctx: MetisNativeToolCallContext
+    readonly tool: string
+    readonly args: Record<string, unknown>
+  }> = []
+  const configCalls: Array<{
+    readonly ctx: MetisNativeToolCallContext
+    readonly tool: string
+    readonly args: Record<string, unknown>
+  }> = []
+
+  const delegationService: MetisDelegationServiceLike = {
+    async callTool(callCtx, tool, args) {
+      delegationCalls.push({ ctx: callCtx, tool, args })
+      if (tool === 'agent_cancel' && args.child_session_id === 'missing') {
+        return { isError: true, result: { error: 'child session not found' } }
+      }
+      return {
+        result: {
+          ok: true,
+          tool,
+          echoedRole: args.role,
+          omittedUndefined: undefined,
+        },
+      }
+    },
+  }
+
+  const configService: MetisConfigServiceLike = {
+    async callTool(callCtx, tool, args) {
+      configCalls.push({ ctx: callCtx, tool, args })
+      if (tool === 'config_read' && args.target === 'role' && args.role_id === 'missing') {
+        return { isError: true, result: 'role not found' }
+      }
+      return { result: { target: args.target, items: ['coder', 'reviewer'] } }
+    },
+  }
+
+  const capabilitiesBySession = new Map<string, readonly string[] | undefined>([
+    ['sess-delegate-only', ['fs.read', 'agents.delegate']],
+    ['sess-message-only', ['fs.read', 'agents.message']],
+    ['sess-message-no-spawn', ['fs.read', 'agents.message']],
+    ['sess-config-only', ['fs.read', 'metis.config']],
+    ['sess-both', ['fs.read', 'agents.delegate', 'metis.config']],
+    ['sess-none', ['fs.read', 'search.code']],
+    ['sess-unbound', undefined],
+  ])
+  const deniedBySession = new Map<string, readonly string[]>([
+    ['sess-message-no-spawn', ['agent_spawn']],
+    ['sess-delegate-denied', ['agent_spawn']],
+    [
+      'sess-all-delegate-denied',
+      ['agent_spawn', 'agent_send', 'agent_status', 'agent_cancel'],
+    ],
+    ['sess-config-propose-denied', ['config_propose']],
+    ['sess-config-read-denied', ['config_read']],
+  ])
+
+  const policyProvider: MetisSessionPolicyProvider = {
+    getSessionCapabilities(sessionId) {
+      return capabilitiesBySession.get(sessionId)
+    },
+    getDeniedToolNames(sessionId) {
+      return deniedBySession.get(sessionId)
+    },
+  }
+
+  const cwdBySession = new Map<string, string>([['sess-both', '/workspace/dynamic-cwd']])
+  const services = new Map<string, unknown>([
+    ['metisSessionPolicy', policyProvider],
+    ['metisDelegationService', delegationService],
+    ['metisConfigService', configService],
+    [
+      'workingDirectory',
+      {
+        get(session: { readonly id?: string }) {
+          return session?.id ? cwdBySession.get(session.id) : undefined
+        },
+      },
+    ],
+  ])
+
+  // Use a strict Cordis 4.1.0 proxy where uninjected direct property reads throw.
+  const makeStrictProxy = (
+    target: Record<string, unknown>,
+    allowedDirect: ReadonlySet<string>,
+    getService: (name: string) => unknown,
+  ) =>
+    new Proxy(
+      { ...target, get: getService },
+      {
+        get(obj, prop, receiver) {
+          if (typeof prop === 'symbol') return Reflect.get(obj, prop, receiver)
+          if (!allowedDirect.has(prop)) {
+            throw new Error(`cannot get property "${prop}" without inject`)
+          }
+          return Reflect.get(obj, prop, receiver)
+        },
+      },
+    )
+
+  const strictCtx = makeStrictProxy(
+    {
+      inject() {
+        return () => {}
+      },
+      on(event: string, listener: (payload: unknown) => void) {
+        if (event === 'agent/created') onAgentCreated = listener
+        return () => {}
+      },
+    },
+    new Set(['get', 'inject', 'on']),
+    (name) => services.get(name),
+  ) as unknown as AgentBaseContextLike
+
+  apply(strictCtx)
+  assert.ok(onAgentCreated)
+
+  const spawnAgent = (sessionId: string, headerCwd?: string) => {
+    const registered = new Map<string, DshNativeToolDefinitionLike>()
+    const session = {
+      id: sessionId,
+      ...(headerCwd !== undefined ? { header: { cwd: headerCwd } } : {}),
+    }
+    const strictAgentCtx = makeStrictProxy(
+      {},
+      new Set(['get']),
+      (name) => {
+        if (name === 'tools') {
+          return {
+            register(def: DshNativeToolDefinitionLike) {
+              registered.set(def.name, def)
+              return () => registered.delete(def.name)
+            },
+          }
+        }
+        return undefined
+      },
+    )
+    const agent = { id: sessionId, session, ctx: strictAgentCtx }
+    onAgentCreated!({ agent })
+    return { agent, registered }
+  }
+
+  // 1. Role with agents.delegate registers only delegation tools
+  assert.deepEqual(
+    [...spawnAgent('sess-delegate-only').registered.keys()],
+    ['agent_spawn', 'agent_send', 'agent_status', 'agent_cancel'],
+  )
+
+  // 2. Role with agents.message registers delegation tools
+  assert.deepEqual(
+    [...spawnAgent('sess-message-only').registered.keys()],
+    ['agent_spawn', 'agent_send', 'agent_status', 'agent_cancel'],
+  )
+
+  // 3. Role with metis.config registers only config tools
+  assert.deepEqual(
+    [...spawnAgent('sess-config-only').registered.keys()],
+    ['config_read', 'config_propose'],
+  )
+
+  // 4. Role without delegation or config capabilities registers neither
+  assert.deepEqual([...spawnAgent('sess-none').registered.keys()], [])
+
+  // 5. Role with deniedToolNames filters individual delegation / config tools accurately (M4)
+  assert.deepEqual(
+    [...spawnAgent('sess-message-no-spawn').registered.keys()],
+    ['agent_send', 'agent_status', 'agent_cancel'],
+  )
+  assert.deepEqual(
+    [...spawnAgent('sess-delegate-denied').registered.keys()],
+    ['agent_send', 'agent_status', 'agent_cancel', 'config_read', 'config_propose'],
+  )
+  assert.deepEqual(
+    [...spawnAgent('sess-all-delegate-denied').registered.keys()],
+    ['config_read', 'config_propose'],
+  )
+  assert.deepEqual(
+    [...spawnAgent('sess-config-propose-denied').registered.keys()],
+    ['agent_spawn', 'agent_send', 'agent_status', 'agent_cancel', 'config_read'],
+  )
+  assert.deepEqual(
+    [...spawnAgent('sess-config-read-denied').registered.keys()],
+    ['agent_spawn', 'agent_send', 'agent_status', 'agent_cancel'],
+  )
+
+  // 6. Unbound session (getSessionCapabilities -> undefined) registers all available services' tools
+  assert.deepEqual(
+    [...spawnAgent('sess-unbound').registered.keys()],
+    [
+      'agent_spawn',
+      'agent_send',
+      'agent_status',
+      'agent_cancel',
+      'config_read',
+      'config_propose',
+    ],
+  )
+
+  // 7. Inspect tool schemas, output contract, concurrency classification, and call forwarding
+  const both = spawnAgent('sess-both', '/workspace/header-fallback')
+  const spawnTool = both.registered.get('agent_spawn')
+  const sendTool = both.registered.get('agent_send')
+  const statusTool = both.registered.get('agent_status')
+  const cancelTool = both.registered.get('agent_cancel')
+  const configReadTool = both.registered.get('config_read')
+  const configProposeTool = both.registered.get('config_propose')
+  assert.ok(spawnTool && sendTool && statusTool && cancelTool && configReadTool && configProposeTool)
+
+  // Verify required DSH ToolDefinition.output contract and schema parameters
+  assert.deepEqual((spawnTool.parameters as { required: string[] }).required, ['role', 'prompt'])
+  const spawnProps = (spawnTool.parameters as { properties: Record<string, Record<string, unknown>> })
+    .properties
+  assert.deepEqual(Object.keys(spawnProps).sort(), [
+    'cwd',
+    'mode',
+    'model',
+    'output_path',
+    'prompt',
+    'role',
+    'timeout_ms',
+    'title',
+    'wait',
+  ])
+  assert.deepEqual(spawnProps.mode?.enum, ['one_shot', 'continuable'])
+  assert.deepEqual((sendTool.parameters as { required: string[] }).required, [
+    'child_session_id',
+    'prompt',
+  ])
+  assert.deepEqual((cancelTool.parameters as { required: string[] }).required, ['child_session_id'])
+  assert.deepEqual((configReadTool.parameters as { required: string[] }).required, ['target'])
+  assert.deepEqual(
+    (configReadTool.parameters as { properties: Record<string, { enum?: string[] }> }).properties
+      .target?.enum,
+    ['roles', 'role', 'permissions', 'env'],
+  )
+  assert.deepEqual((configProposeTool.parameters as { required: string[] }).required, [
+    'target',
+    'action',
+  ])
+  assert.deepEqual(
+    (configProposeTool.parameters as { properties: Record<string, { enum?: string[] }> }).properties
+      .target?.enum,
+    ['role', 'permissions', 'env'],
+  )
+  assert.deepEqual(
+    (configProposeTool.parameters as { properties: Record<string, { enum?: string[] }> }).properties
+      .action?.enum,
+    ['upsert', 'delete'],
+  )
+
+  // Concurrency safety: read-only tools opt in, mutating tools do not
+  assert.equal(statusTool.isConcurrencySafe?.({}), true)
+  assert.equal(configReadTool.isConcurrencySafe?.({ target: 'roles' }), true)
+  assert.equal(spawnTool.isConcurrencySafe?.({}), undefined)
+  assert.equal(configProposeTool.isConcurrencySafe?.({}), undefined)
+
+  // Execute agent_spawn: forwards { sessionId, cwd (from workingDirectory), signal } and returns lossless JSON
+  const ac = new AbortController()
+  const spawnResult = await spawnTool.execute(
+    Object.freeze({ role: 'reviewer', prompt: 'Audit diff', wait: true }),
+    { agent: both.agent, signal: ac.signal },
+  )
+  assert.deepEqual(spawnResult, { ok: true, tool: 'agent_spawn', echoedRole: 'reviewer' })
+  assert.equal(delegationCalls.length, 1)
+  assert.equal(delegationCalls[0]?.tool, 'agent_spawn')
+  assert.equal(delegationCalls[0]?.ctx.sessionId, 'sess-both')
+  assert.equal(delegationCalls[0]?.ctx.cwd, '/workspace/dynamic-cwd')
+  assert.equal(delegationCalls[0]?.ctx.signal, ac.signal)
+  assert.deepEqual(delegationCalls[0]?.args, {
+    role: 'reviewer',
+    prompt: 'Audit diff',
+    wait: true,
+  })
+  // DSH output.render produces text ContentBlock[]
+  assert.deepEqual(spawnTool.output.render({}, spawnResult), [
+    { type: 'text', text: JSON.stringify(spawnResult) },
+  ])
+
+  // Execute with session.header.cwd fallback when workingDirectory has no entry
+  const configOnly = spawnAgent('sess-config-only', '/workspace/header-cwd')
+  const readResult = await configOnly.registered
+    .get('config_read')!
+    .execute({ target: 'roles' }, { agent: configOnly.agent })
+  assert.deepEqual(readResult, { target: 'roles', items: ['coder', 'reviewer'] })
+  assert.equal(configCalls[0]?.ctx.sessionId, 'sess-config-only')
+  assert.equal(configCalls[0]?.ctx.cwd, '/workspace/header-cwd')
+
+  // Service returning { isError: true } rejects execute() with clear Error message
+  await assert.rejects(
+    () => cancelTool.execute({ child_session_id: 'missing' }, { agent: both.agent }),
+    /child session not found/,
+  )
+  await assert.rejects(
+    () =>
+      configReadTool.execute(
+        { target: 'role', role_id: 'missing' },
+        { agent: both.agent },
+      ),
+    /role not found/,
+  )
+
+  // 8. When metisSessionPolicy is absent completely, available native tools still register safely
+  services.delete('metisSessionPolicy')
+  assert.deepEqual(
+    [...spawnAgent('sess-no-policy').registered.keys()],
+    [
+      'agent_spawn',
+      'agent_send',
+      'agent_status',
+      'agent_cancel',
+      'config_read',
+      'config_propose',
+    ],
+  )
+})
+
+test('tools/pre-execute and approval/request enforce ask_strict, config_propose diff preview, and pre-prompt validation rejection', async () => {
+  let currentPreset = 'full-access'
+  let activePolicy: MetisSessionPolicyProvider | undefined
+  let preExecuteListener:
+    | ((
+        exec: ToolExecutionLike,
+        next: () => Promise<PreToolDecisionLike>,
+      ) => Promise<PreToolDecisionLike>)
+    | undefined
+  let approvalWaterfallListener:
+    | ((req: ApprovalRequestLike, next: () => Promise<string>) => Promise<string>)
+    | undefined
+
+  const sampleDiff = [
+    '--- a/roles/coder.json',
+    '+++ b/roles/coder.json',
+    '@@ -1,3 +1,3 @@',
+    '-  "model": "deepseek-chat"',
+    '+  "model": "deepseek-reasoner"',
+  ].join('\n')
+
+  let previewCalls = 0
+  const configService: MetisConfigServiceLike = {
+    async callTool() {
+      return { result: { applied: true } }
+    },
+    previewPropose(args) {
+      previewCalls += 1
+      if (args.role_id === 'invalid/id') {
+        return {
+          valid: false,
+          error: 'Invalid role_id "invalid/id": must match /^[a-z0-9-]+$/',
+        }
+      }
+      if (args.role_id === 'boom') {
+        throw new Error('preview serialization failed')
+      }
+      return {
+        valid: true,
+        configOp: 'write_role',
+        targetLabel: `role:${String(args.role_id ?? args.target)}`,
+        diff: sampleDiff,
+      }
+    },
+  }
+
+  const services = new Map<string, unknown>([['metisConfigService', configService]])
+  const ctx: AgentBaseContextLike = {
+    get(serviceName) {
+      if (serviceName === 'metisSessionPolicy') return activePolicy
+      return services.get(serviceName)
+    },
+    inject(names, callback) {
+      if (names.includes('tools')) {
+        callback({
+          permissionPresets: { current: () => currentPreset },
+          on: (_event: string, handler: typeof preExecuteListener) => {
+            preExecuteListener = handler
+            return () => {}
+          },
+        })
+      }
+    },
+    on(event, listener) {
+      if (event === 'approval/request') {
+        approvalWaterfallListener = listener as typeof approvalWaterfallListener
+      }
+      return () => {}
+    },
+  }
+
+  apply(ctx)
+  assert.ok(preExecuteListener)
+  assert.ok(approvalWaterfallListener)
+
+  const allowNext = async (): Promise<PreToolDecisionLike> => ({ kind: 'allow' })
+  const agent = { id: 'sess-strict', session: { id: 'sess-strict' } }
+
+  activePolicy = {
+    evaluateTool(_sessionId, exec) {
+      if (exec.name === 'bash') {
+        return {
+          decision: 'ask_strict',
+          reason: 'Global Baseline redline: destructive command',
+        }
+      }
+      if (exec.name === 'config_propose') {
+        const args = exec.arguments as Record<string, unknown> | undefined
+        if (args?.role_id === 'denied-by-role') {
+          return {
+            decision: 'deny',
+            reason: 'Role lacks metis.config capability',
+          }
+        }
+        if (args?.role_id === 'allow-attempt') {
+          return { decision: 'allow' }
+        }
+        return {
+          decision: 'ask_strict',
+          reason: 'Configuration mutation requires strict confirmation',
+        }
+      }
+      return undefined
+    },
+  }
+
+  // 1. Any ask_strict tool (e.g. Global Baseline redline) sets strict: true on decision
+  //    AND enriches DSH approval/request waterfall even after DSH strips extra fields.
+  const redlineDecision = await preExecuteListener(
+    {
+      callId: 'call-redline-1',
+      name: 'bash',
+      arguments: { command: 'rm -rf /tmp/demo' },
+      agent,
+    },
+    allowNext,
+  )
+  assert.equal(redlineDecision.kind, 'ask')
+  assert.equal(redlineDecision.strict, true)
+  assert.equal(
+    redlineDecision.reason,
+    '[ask_strict] Global Baseline redline: destructive command',
+  )
+
+  // Simulate real DSH ToolExecutionPipeline.serviceAsk passing only { agent, toolName, callId, reason, displayReason }
+  const dshRedlineApprovalReq: ApprovalRequestLike = {
+    agent,
+    toolName: 'bash',
+    callId: 'call-redline-1',
+    reason: redlineDecision.reason,
+    displayReason: redlineDecision.displayReason,
+  }
+  let downstreamObservedReq: ApprovalRequestLike | undefined
+  const redlineOutcome = await approvalWaterfallListener(
+    dshRedlineApprovalReq,
+    async () => {
+      downstreamObservedReq = { ...dshRedlineApprovalReq }
+      return 'allowed-once'
+    },
+  )
+  assert.equal(redlineOutcome, 'allowed-once')
+  assert.equal(downstreamObservedReq?.strict, true)
+  assert.equal(Object.hasOwn(dshRedlineApprovalReq, 'command'), false)
+  assert.equal(Object.hasOwn(dshRedlineApprovalReq, 'diffPreview'), false)
+
+  // 2. config_propose valid proposal attaches unified diff preview + targetLabel + strict: true
+  const proposeDecision = await preExecuteListener(
+    {
+      callId: 'call-config-1',
+      name: 'config_propose',
+      arguments: {
+        target: 'role',
+        action: 'upsert',
+        role_id: 'coder',
+        data: { model: 'deepseek-reasoner' },
+      },
+      agent,
+    },
+    allowNext,
+  )
+  assert.equal(proposeDecision.kind, 'ask')
+  assert.equal(proposeDecision.strict, true)
+  assert.equal(proposeDecision.command, sampleDiff)
+  assert.equal(proposeDecision.diffPreview, sampleDiff)
+  assert.equal(proposeDecision.title, 'role:coder')
+  assert.match(proposeDecision.reason ?? '', /^\[ask_strict\] /)
+
+  // Simulate real DSH approval/request waterfall receiving stripped fields from serviceAsk
+  const dshConfigApprovalReq: ApprovalRequestLike = {
+    agent,
+    toolName: 'config_propose',
+    callId: 'call-config-1',
+    reason: proposeDecision.reason,
+    displayReason: proposeDecision.displayReason,
+  }
+  let downstreamConfigReq: ApprovalRequestLike | undefined
+  const configOutcome = await approvalWaterfallListener(
+    dshConfigApprovalReq,
+    async () => {
+      downstreamConfigReq = { ...dshConfigApprovalReq }
+      return 'allowed-once'
+    },
+  )
+  assert.equal(configOutcome, 'allowed-once')
+  assert.equal(downstreamConfigReq?.strict, true)
+  assert.equal(downstreamConfigReq?.command, sampleDiff)
+  assert.equal(downstreamConfigReq?.diffPreview, sampleDiff)
+  assert.equal(downstreamConfigReq?.title, 'role:coder')
+
+  // 3. Invalid config_propose (preview.valid === false) rejects IMMEDIATELY before prompting or calling next()
+  let nextCalledOnInvalid = false
+  const invalidDecision = await preExecuteListener(
+    {
+      callId: 'call-config-invalid',
+      name: 'config_propose',
+      arguments: { target: 'role', action: 'upsert', role_id: 'invalid/id' },
+      agent,
+    },
+    async () => {
+      nextCalledOnInvalid = true
+      return { kind: 'allow' }
+    },
+  )
+  assert.equal(nextCalledOnInvalid, false)
+  assert.equal(invalidDecision.kind, 'deny')
+  assert.equal(
+    invalidDecision.reason,
+    'Invalid role_id "invalid/id": must match /^[a-z0-9-]+$/',
+  )
+  assert.deepEqual(invalidDecision.info, {
+    name: 'ToolArgsError',
+    code: 'INVALID_ARGS',
+  })
+
+  // Throwing previewPropose also fails closed before prompting
+  const throwingPreviewDecision = await preExecuteListener(
+    {
+      callId: 'call-config-throw',
+      name: 'config_propose',
+      arguments: { target: 'role', action: 'upsert', role_id: 'boom' },
+      agent,
+    },
+    allowNext,
+  )
+  assert.equal(throwingPreviewDecision.kind, 'deny')
+  assert.equal(throwingPreviewDecision.reason, 'preview serialization failed')
+
+  // 4. Role policy deny short-circuits BEFORE calling previewPropose
+  const previewCountBeforeDeny = previewCalls
+  const roleDenied = await preExecuteListener(
+    {
+      callId: 'call-config-role-deny',
+      name: 'config_propose',
+      arguments: { target: 'role', action: 'upsert', role_id: 'denied-by-role' },
+      agent,
+    },
+    allowNext,
+  )
+  assert.equal(roleDenied.kind, 'deny')
+  assert.equal(roleDenied.reason, 'Role lacks metis.config capability')
+  assert.equal(previewCalls, previewCountBeforeDeny)
+
+  // 5. Even if policy erroneously returns 'allow', config_propose is STILL upgraded to ask_strict
+  const upgradedAllow = await preExecuteListener(
+    {
+      callId: 'call-config-upgrade',
+      name: 'config_propose',
+      arguments: { target: 'role', action: 'upsert', role_id: 'allow-attempt' },
+      agent,
+    },
+    allowNext,
+  )
+  assert.equal(upgradedAllow.kind, 'ask')
+  assert.equal(upgradedAllow.strict, true)
+  assert.equal(upgradedAllow.diffPreview, sampleDiff)
+
+  // 6. Fallback paths without policyProvider NEVER auto-approve config_propose (even under full-access)
+  activePolicy = undefined
+  currentPreset = 'full-access'
+  const fallbackFullAccess = await preExecuteListener(
+    {
+      callId: 'call-config-fallback-full',
+      name: 'config_propose',
+      arguments: { target: 'env', action: 'upsert', data: { shell: '/bin/zsh' } },
+      agent,
+    },
+    allowNext,
+  )
+  assert.equal(fallbackFullAccess.kind, 'ask')
+  assert.equal(fallbackFullAccess.strict, true)
+  assert.equal(fallbackFullAccess.command, sampleDiff)
+  assert.equal(fallbackFullAccess.diffPreview, sampleDiff)
+  assert.equal(fallbackFullAccess.title, 'role:env')
+
+  // Fallback under plan mode denies config_propose outright
+  currentPreset = 'plan'
+  const fallbackPlan = await preExecuteListener(
+    {
+      callId: 'call-config-fallback-plan',
+      name: 'config_propose',
+      arguments: { target: 'env', action: 'upsert' },
+      agent,
+    },
+    allowNext,
+  )
+  assert.equal(fallbackPlan.kind, 'deny')
+  assert.match(fallbackPlan.reason, /plan/)
+
+  // 7. Approval request enrichment also works without exec.callId (session+tool fallback)
+  //    and with [ask_strict] marker alone.
+  currentPreset = 'default'
+  const noCallIdDecision = await preExecuteListener(
+    {
+      name: 'config_propose',
+      arguments: { target: 'role', action: 'upsert', role_id: 'fallback-no-callid' },
+      agent,
+    },
+    allowNext,
+  )
+  assert.equal(noCallIdDecision.kind, 'ask')
+  const noCallIdApprovalReq: ApprovalRequestLike = {
+    agent,
+    toolName: 'config_propose',
+    reason: noCallIdDecision.reason,
+  }
+  await approvalWaterfallListener(noCallIdApprovalReq, async () => 'allowed-once')
+  assert.equal(noCallIdApprovalReq.strict, true)
+  assert.equal(noCallIdApprovalReq.command, sampleDiff)
+  assert.equal(noCallIdApprovalReq.diffPreview, sampleDiff)
+  assert.equal(noCallIdApprovalReq.title, 'role:fallback-no-callid')
 })

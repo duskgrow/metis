@@ -12,7 +12,9 @@ import {
   InternalCapabilityBridge,
   buildCapabilityMcpServerConfig,
   computeCapabilityArgsDigest,
+  createInternalAgentsCapabilityHandler,
   createInternalCapabilityAuthorizer,
+  createInternalConfigCapabilityHandler,
   createInternalTerminalCapabilityHandler,
   isHttpLoopbackOrigin,
   isLoopbackRemoteAddress,
@@ -22,11 +24,16 @@ import {
   type InternalSearchCapabilityHandler,
   type InternalTerminalCapabilityHandler,
 } from '../src/internal-capability-bridge.ts'
+import { EnvSettingsStore } from '../src/env-settings.ts'
+import { MetisConfigService } from '../src/metis-config-service.ts'
 import { MetisTerminalService } from '../src/metis-terminal-service.ts'
+import { ProjectEnvResolver } from '../src/project-env-resolver.ts'
 import { MetisRoleRegistry } from '../src/roles.ts'
 import { MetisSessionPolicyRegistry } from '../src/session-policy-registry.ts'
 import {
+  MAX_AGENTS_TOOLS_SCHEMA_BYTES,
   MAX_CAPABILITY_TOOL_OUTPUT_BYTES,
+  MAX_CONFIG_TOOLS_SCHEMA_BYTES,
   MAX_SEARCH_TOOLS_SCHEMA_BYTES,
   MAX_TERMINAL_TOOLS_SCHEMA_BYTES,
   formatCapabilityToolOutput,
@@ -1152,5 +1159,236 @@ test('C3: InternalCapabilityBridge authorizer & terminal handler block symlink c
     })
     assert.equal(directNul.isError, true)
     assert.equal((directNul.result as { code?: string }).code, 'INVALID_INPUT')
+  }
+})
+
+test('Phase 2C: schema byte budgets for all 4 capability MCP servers and real stdio E2E for metis-agents & metis-config', async (t) => {
+  const termBytes = getCapabilityMcpToolsByteSize('metis-terminal')
+  const searchBytes = getCapabilityMcpToolsByteSize('metis-search')
+  const agentsBytes = getCapabilityMcpToolsByteSize('metis-agents')
+  const configBytes = getCapabilityMcpToolsByteSize('metis-config')
+
+  assert.ok(termBytes <= MAX_TERMINAL_TOOLS_SCHEMA_BYTES, `metis-terminal ${termBytes}B > ${MAX_TERMINAL_TOOLS_SCHEMA_BYTES}B`)
+  assert.ok(searchBytes <= MAX_SEARCH_TOOLS_SCHEMA_BYTES, `metis-search ${searchBytes}B > ${MAX_SEARCH_TOOLS_SCHEMA_BYTES}B`)
+  assert.ok(agentsBytes <= MAX_AGENTS_TOOLS_SCHEMA_BYTES, `metis-agents ${agentsBytes}B > ${MAX_AGENTS_TOOLS_SCHEMA_BYTES}B`)
+  assert.ok(configBytes <= MAX_CONFIG_TOOLS_SCHEMA_BYTES, `metis-config ${configBytes}B > ${MAX_CONFIG_TOOLS_SCHEMA_BYTES}B`)
+  // All 4 capability servers + metis-work (~2,200 B) stay far under AGY's 12,288 B cap
+  assert.ok(termBytes + searchBytes + agentsBytes + configBytes + 2_200 < 12_288)
+  assert.deepEqual(
+    getCapabilityMcpTools('metis-agents').map((tool) => tool.name),
+    ['agent_spawn', 'agent_send', 'agent_status', 'agent_cancel'],
+  )
+  assert.deepEqual(
+    getCapabilityMcpTools('metis-config').map((tool) => tool.name),
+    ['config_read', 'config_propose'],
+  )
+
+  const rootDir = mkdtempSync(join(tmpdir(), 'metis-bridge-p2c-stdio-'))
+  const metisHome = join(rootDir, 'metis-home')
+  const workspaceDir = join(rootDir, 'workspace')
+  mkdirSync(workspaceDir, { recursive: true })
+
+  const roleRegistry = new MetisRoleRegistry({
+    rolesDir: join(metisHome, 'roles'),
+    hostConfigDir: join(metisHome, 'host'),
+  })
+  const sessionPolicyRegistry = new MetisSessionPolicyRegistry({
+    metisHome,
+    roleRegistry,
+    metisDelegationEnabled: true,
+  })
+  const envSettingsStore = new EnvSettingsStore({ metisHome })
+  const projectEnvResolver = new ProjectEnvResolver({
+    envSettingsStore,
+    probeDirenvBinary: async () => ({ available: false }),
+  })
+  let configMutatedCount = 0
+  const bridge = new InternalCapabilityBridge()
+  const configService = new MetisConfigService({
+    roleRegistry,
+    envSettingsStore,
+    projectEnvResolver,
+    onConfigMutated: () => {
+      configMutatedCount += 1
+      bridge.clearAllApprovalTickets()
+    },
+  })
+
+  const agentCalls: Array<{ readonly tool: string; readonly args: Record<string, unknown> }> = []
+  bridge.setAgentsHandler(
+    createInternalAgentsCapabilityHandler({
+      callTool: async (_ctx, tool, args) => {
+        agentCalls.push({ tool, args })
+        if (tool === 'agent_status') {
+          return { result: { children: [], total: 0, truncated: false } }
+        }
+        return { result: { child_session_id: 'child-1', status: 'running', role: args.role } }
+      },
+    } as never),
+  )
+  bridge.setConfigHandler(createInternalConfigCapabilityHandler(configService))
+  bridge.setAuthorizeToolCall(
+    createInternalCapabilityAuthorizer({
+      bridge,
+      sessionPolicyRegistry,
+      roleRegistry,
+    }),
+  )
+
+  t.after(async () => {
+    await bridge.dispose()
+    projectEnvResolver.dispose()
+    safeRemoveTree(rootDir)
+  })
+
+  sessionPolicyRegistry.bindSessionRole('sess-p2c', { roleId: 'default', cwd: workspaceDir })
+  const baseUrl = await bridge.ensureLoopbackBaseUrl()
+  const { token } = bridge.issueToken({
+    sessionId: 'sess-p2c',
+    driverId: 'agy',
+    cwd: workspaceDir,
+    allowedCapabilities: ['agents.delegate', 'agents.message', 'metis.config'],
+  })
+
+  const shimPath = resolveCapabilityMcpShimEntrypoint()
+  assert.equal(existsSync(shimPath), true)
+
+  // 1. Real child-process stdio E2E for metis-agents
+  const agentsClient = spawnCapabilityShimClient(
+    buildCapabilityMcpServerConfig({ server: 'metis-agents', baseUrl, token, shimPath }),
+  )
+  try {
+    const initRes = await agentsClient.request('initialize', { protocolVersion: '2024-11-05' })
+    assert.equal(
+      ((initRes.result as { serverInfo?: { name?: string } })?.serverInfo?.name),
+      'metis-agents',
+    )
+    const listRes = await agentsClient.request('tools/list')
+    const listedTools = (listRes.result as { tools: Array<{ name: string }> }).tools
+    assert.deepEqual(
+      listedTools.map((tool) => tool.name),
+      ['agent_spawn', 'agent_send', 'agent_status', 'agent_cancel'],
+    )
+
+    // agent_status succeeds without ticket for default role
+    const statusRes = await agentsClient.request('tools/call', {
+      name: 'agent_status',
+      arguments: {},
+    })
+    assert.equal((statusRes.result as { isError?: boolean }).isError, false)
+
+    // agent_spawn fails closed without approval ticket
+    const spawnArgs = { role: 'explorer', prompt: 'Inspect docs' }
+    const deniedSpawn = await agentsClient.request('tools/call', {
+      name: 'agent_spawn',
+      arguments: spawnArgs,
+    })
+    assert.equal((deniedSpawn.result as { isError?: boolean }).isError, true)
+    assert.equal(agentCalls.filter((c) => c.tool === 'agent_spawn').length, 0)
+
+    // Record exact-args-digest 'ask' ticket -> succeeds once, then replay rejected
+    bridge.recordApprovalTicket({
+      sessionId: 'sess-p2c',
+      server: 'metis-agents',
+      tool: 'agent_spawn',
+      argsDigest: computeCapabilityArgsDigest(spawnArgs),
+      approvedLevel: 'ask',
+    })
+    const okSpawn = await agentsClient.request('tools/call', {
+      name: 'agent_spawn',
+      arguments: spawnArgs,
+    })
+    assert.equal((okSpawn.result as { isError?: boolean }).isError, false)
+    assert.equal(agentCalls.filter((c) => c.tool === 'agent_spawn').length, 1)
+
+    const replaySpawn = await agentsClient.request('tools/call', {
+      name: 'agent_spawn',
+      arguments: spawnArgs,
+    })
+    assert.equal((replaySpawn.result as { isError?: boolean }).isError, true)
+  } finally {
+    const closed = await agentsClient.close()
+    assert.equal(closed.code, 0, closed.stderr)
+  }
+
+  // 2. Real child-process stdio E2E for metis-config
+  const configClient = spawnCapabilityShimClient(
+    buildCapabilityMcpServerConfig({ server: 'metis-config', baseUrl, token, shimPath }),
+  )
+  try {
+    const listRes = await configClient.request('tools/list')
+    const listedTools = (listRes.result as { tools: Array<{ name: string }> }).tools
+    assert.deepEqual(
+      listedTools.map((tool) => tool.name),
+      ['config_read', 'config_propose'],
+    )
+
+    // config_read allowed without ticket
+    const readRes = await configClient.request('tools/call', {
+      name: 'config_read',
+      arguments: { target: 'roles' },
+    })
+    assert.equal((readRes.result as { isError?: boolean }).isError, false)
+
+    const proposeArgs = {
+      target: 'env',
+      action: 'upsert',
+      data: { direnv: { enabled: false } },
+      summary: 'Disable direnv',
+    }
+
+    // Fail-closed: rejected without ticket
+    const noTicketPropose = await configClient.request('tools/call', {
+      name: 'config_propose',
+      arguments: proposeArgs,
+    })
+    assert.equal((noTicketPropose.result as { isError?: boolean }).isError, true)
+
+    // Rejected when ticket only has 'ask' instead of 'ask_strict'
+    bridge.recordApprovalTicket({
+      sessionId: 'sess-p2c',
+      server: 'metis-config',
+      tool: 'config_propose',
+      argsDigest: computeCapabilityArgsDigest(proposeArgs),
+      approvedLevel: 'ask',
+    })
+    const weakTicketPropose = await configClient.request('tools/call', {
+      name: 'config_propose',
+      arguments: proposeArgs,
+    })
+    assert.equal((weakTicketPropose.result as { isError?: boolean }).isError, true)
+
+    // Record 'ask_strict' ticket for proposeArgs, then try modified args -> rejected!
+    bridge.recordApprovalTicket({
+      sessionId: 'sess-p2c',
+      server: 'metis-config',
+      tool: 'config_propose',
+      argsDigest: computeCapabilityArgsDigest(proposeArgs),
+      approvedLevel: 'ask_strict',
+    })
+    const tamperedPropose = await configClient.request('tools/call', {
+      name: 'config_propose',
+      arguments: { ...proposeArgs, data: { direnv: { enabled: true } } },
+    })
+    assert.equal((tamperedPropose.result as { isError?: boolean }).isError, true)
+
+    // Exact matching args + 'ask_strict' ticket succeeds once!
+    const okPropose = await configClient.request('tools/call', {
+      name: 'config_propose',
+      arguments: proposeArgs,
+    })
+    assert.equal((okPropose.result as { isError?: boolean }).isError, false)
+    assert.equal(configMutatedCount, 1)
+    assert.equal(envSettingsStore.getSettings().direnv.enabled, false)
+
+    // Single-use: replay is rejected
+    const replayPropose = await configClient.request('tools/call', {
+      name: 'config_propose',
+      arguments: proposeArgs,
+    })
+    assert.equal((replayPropose.result as { isError?: boolean }).isError, true)
+  } finally {
+    const closed = await configClient.close()
+    assert.equal(closed.code, 0, closed.stderr)
   }
 })

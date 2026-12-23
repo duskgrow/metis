@@ -97,6 +97,8 @@ import type {
   DraftGitConfig,
   MessageItem,
   MetisCommandCategory,
+  MetisOnAskPolicy,
+  MetisSessionGrant,
   PermissionMode,
   QueuedMessageItem,
   RendererBridge,
@@ -173,6 +175,7 @@ export type ElectronSessionActions = Pick<
   | "createSession"
   | "setDraftGitConfig"
   | "setDraftAdditionalDirectories"
+  | "setDraftRole"
   | "renameSession"
   | "toggleArchiveSession"
   | "archiveSession"
@@ -227,6 +230,11 @@ function extractCreatedSessionSummary(
 ): {
   readonly additionalDirectories?: readonly string[];
   readonly mcpServerNames?: readonly string[];
+  readonly roleId?: string;
+  readonly roleName?: string;
+  readonly onAsk?: MetisOnAskPolicy;
+  readonly delegationDepth?: number;
+  readonly sessionGrants?: readonly MetisSessionGrant[];
 } {
   if (typeof data !== "object" || data === null) return {};
   const rec = data as Record<string, unknown>;
@@ -250,11 +258,36 @@ function extractCreatedSessionSummary(
         )
         .map((item) => item.trim())
     : undefined;
+  const roleId =
+    typeof sessionRec.roleId === "string" && sessionRec.roleId.trim()
+      ? sessionRec.roleId.trim()
+      : undefined;
+  const roleName =
+    typeof sessionRec.roleName === "string" && sessionRec.roleName.trim()
+      ? sessionRec.roleName.trim()
+      : undefined;
+  const onAsk =
+    sessionRec.onAsk === "prompt" || sessionRec.onAsk === "deny"
+      ? sessionRec.onAsk
+      : undefined;
+  const delegationDepth =
+    typeof sessionRec.delegationDepth === "number" &&
+    Number.isFinite(sessionRec.delegationDepth)
+      ? sessionRec.delegationDepth
+      : undefined;
+  const sessionGrants = Array.isArray(sessionRec.sessionGrants)
+    ? (sessionRec.sessionGrants as MetisSessionGrant[]).map((g) => ({ ...g }))
+    : undefined;
   return {
     ...(additionalDirectories && additionalDirectories.length > 0
       ? { additionalDirectories }
       : {}),
     ...(mcpServerNames && mcpServerNames.length > 0 ? { mcpServerNames } : {}),
+    ...(roleId ? { roleId } : {}),
+    ...(roleName ? { roleName } : {}),
+    ...(onAsk ? { onAsk } : {}),
+    ...(delegationDepth !== undefined ? { delegationDepth } : {}),
+    ...(sessionGrants !== undefined ? { sessionGrants } : {}),
   };
 }
 
@@ -1145,11 +1178,25 @@ export function createElectronSessionActions(
         opts?.pendingWorkId && opts.pendingWorkId.trim().length > 0
           ? opts.pendingWorkId
           : undefined;
+      const initialRoleId =
+        opts?.roleId?.trim() ||
+        (prevDraft?.hostId === host.id ? prevDraft.roleId : undefined);
+      const matchedRole = initialRoleId
+        ? (state.rolesByNode?.[host.id] ?? []).find(
+            (r) => r.id === initialRoleId,
+          )
+        : undefined;
+      const initialOnAsk =
+        opts?.onAsk ??
+        (prevDraft?.hostId === host.id ? prevDraft.onAsk : undefined);
 
       const draft: SessionItem = {
         id: draftId,
         isDraft: true,
         ...(pendingWorkId ? { pendingWorkId } : {}),
+        ...(initialRoleId ? { roleId: initialRoleId } : {}),
+        ...(matchedRole?.name ? { roleName: matchedRole.name } : {}),
+        ...(initialOnAsk ? { onAsk: initialOnAsk } : {}),
         title: "新会话",
         hostId: host.id,
         hostName: host.name,
@@ -1285,6 +1332,8 @@ export function createElectronSessionActions(
       const selectedProvider = modelSelection?.provider?.trim() || undefined;
       const selectedModel = modelSelection?.model?.trim() || undefined;
       const selectedEffort = modelSelection?.effort?.trim() || undefined;
+      const selectedRoleId = modelSelection?.roleId?.trim() || undefined;
+      const selectedOnAsk = modelSelection?.onAsk;
       const targetProvider =
         selectedProvider ??
         defaults.provider ??
@@ -1316,6 +1365,8 @@ export function createElectronSessionActions(
             cwd: acpCwd,
             ...(effectiveAcpModel ? { model: effectiveAcpModel } : {}),
             ...(targetEffort ? { reasoningEffort: targetEffort } : {}),
+            ...(selectedRoleId ? { roleId: selectedRoleId } : {}),
+            ...(selectedOnAsk ? { onAsk: selectedOnAsk } : {}),
           }),
         );
       } else {
@@ -1333,6 +1384,8 @@ export function createElectronSessionActions(
                 ...(targetEffort ? { reasoningEffort: targetEffort } : {}),
               }
             : {}),
+          ...(selectedRoleId ? { roleId: selectedRoleId } : {}),
+          ...(selectedOnAsk ? { onAsk: selectedOnAsk } : {}),
         };
         createdRes = await safeInvoke(() => api.sessions?.create(createReq));
       }
@@ -1396,6 +1449,28 @@ export function createElectronSessionActions(
           : {}),
         ...(createdMeta.mcpServerNames
           ? { mcpServerNames: createdMeta.mcpServerNames }
+          : {}),
+        ...(createdMeta.roleId ?? selectedRoleId
+          ? { roleId: createdMeta.roleId ?? selectedRoleId }
+          : {}),
+        ...(createdMeta.roleName
+          ? { roleName: createdMeta.roleName }
+          : selectedRoleId
+            ? (() => {
+                const hit = (state.rolesByNode?.[host.id] ?? []).find(
+                  (r) => r.id === selectedRoleId,
+                );
+                return hit ? { roleName: hit.name } : {};
+              })()
+            : {}),
+        ...(createdMeta.onAsk ?? selectedOnAsk
+          ? { onAsk: createdMeta.onAsk ?? selectedOnAsk }
+          : {}),
+        ...(createdMeta.delegationDepth !== undefined
+          ? { delegationDepth: createdMeta.delegationDepth }
+          : {}),
+        ...(createdMeta.sessionGrants !== undefined
+          ? { sessionGrants: createdMeta.sessionGrants }
           : {}),
         status: "idle",
         unread: false,
@@ -1491,6 +1566,17 @@ export function createElectronSessionActions(
       const normalized = normalizeAdditionalDirectories(dirs, primaryCwd);
       draft.draftAdditionalDirectories =
         normalized.length > 0 ? normalized : undefined;
+      emit();
+    },
+    setDraftRole(sessionId, roleId) {
+      const draft = state.draftSession;
+      if (!draft || draft.id !== sessionId) return;
+      const trimmed = roleId.trim();
+      if (!trimmed) return;
+      const hostRoles = state.rolesByNode?.[draft.hostId] ?? [];
+      const matched = hostRoles.find((r) => r.id === trimmed);
+      draft.roleId = trimmed;
+      draft.roleName = matched?.name ?? trimmed;
       emit();
     },
     async renameSession(sessionId, title) {
@@ -2645,6 +2731,8 @@ export function createElectronSessionActions(
           if (opts?.effort && !draft.effort) draft.effort = opts.effort;
           if (opts?.permissionPreset)
             draft.permissionPreset = opts.permissionPreset as PermissionMode;
+          if (opts?.roleId) draft.roleId = opts.roleId;
+          if (opts?.onAsk) draft.onAsk = opts.onAsk;
           const draftPermissionMode = draft.permissionPreset;
           const optimisticMsg: MessageItem | null = preparedSlashLine
             ? null
@@ -2857,6 +2945,8 @@ export function createElectronSessionActions(
                 nodeId,
                 provider: targetProvider!,
                 cwd,
+                ...(draft.roleId ? { roleId: draft.roleId } : {}),
+                ...(draft.onAsk ? { onAsk: draft.onAsk } : {}),
                 ...(effectiveAdditionalDirs.length > 0
                   ? { additionalDirectories: effectiveAdditionalDirs }
                   : {}),
@@ -2991,6 +3081,15 @@ export function createElectronSessionActions(
                 : {}),
               ...(createdMeta.mcpServerNames
                 ? { mcpServerNames: createdMeta.mcpServerNames }
+                : {}),
+              ...(createdMeta.roleId ? { roleId: createdMeta.roleId } : {}),
+              ...(createdMeta.roleName ? { roleName: createdMeta.roleName } : {}),
+              ...(createdMeta.onAsk ? { onAsk: createdMeta.onAsk } : {}),
+              ...(createdMeta.delegationDepth !== undefined
+                ? { delegationDepth: createdMeta.delegationDepth }
+                : {}),
+              ...(createdMeta.sessionGrants !== undefined
+                ? { sessionGrants: createdMeta.sessionGrants }
                 : {}),
               updatedLabel: "刚刚",
               updatedAtMs: Date.now(),
@@ -3147,6 +3246,8 @@ export function createElectronSessionActions(
                 : draft.cwd && isFilesystemPath(draft.cwd)
                   ? { nodeId, cwd: draft.cwd }
                   : { nodeId }),
+            ...(draft.roleId ? { roleId: draft.roleId } : {}),
+            ...(draft.onAsk ? { onAsk: draft.onAsk } : {}),
             ...(dshAdditionalDirs.length > 0
               ? { additionalDirectories: dshAdditionalDirs }
               : {}),
@@ -3305,6 +3406,17 @@ export function createElectronSessionActions(
               : {}),
             ...(createdDshMeta.mcpServerNames
               ? { mcpServerNames: createdDshMeta.mcpServerNames }
+              : {}),
+            ...(createdDshMeta.roleId ? { roleId: createdDshMeta.roleId } : {}),
+            ...(createdDshMeta.roleName
+              ? { roleName: createdDshMeta.roleName }
+              : {}),
+            ...(createdDshMeta.onAsk ? { onAsk: createdDshMeta.onAsk } : {}),
+            ...(createdDshMeta.delegationDepth !== undefined
+              ? { delegationDepth: createdDshMeta.delegationDepth }
+              : {}),
+            ...(createdDshMeta.sessionGrants !== undefined
+              ? { sessionGrants: createdDshMeta.sessionGrants }
               : {}),
             project: effectiveProject,
             ...(worktreeResult

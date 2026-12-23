@@ -14,6 +14,10 @@ import type {
   FixtureName,
   HostNode,
   MessageItem,
+  MetisEnvSettingsResponse,
+  MetisGlobalPermissionBaseline,
+  MetisRoleSpec,
+  MetisSessionGrant,
   SessionItem,
   SessionTelemetry,
   SlashCommandDescriptor,
@@ -23,6 +27,294 @@ import type {
   WorkspaceGitWorktreeEntry,
   WorkspaceGitWorktreesResult,
 } from "./types";
+
+export const DEFAULT_MOCK_ROLES: readonly MetisRoleSpec[] = [
+  {
+    schemaVersion: 1,
+    id: "default",
+    name: "默认编码角色",
+    description:
+      "全功能日常编码与工程实现角色，支持工作区读写、命令执行、检索与按需委派。",
+    source: "builtin",
+    capabilities: [
+      "fs.read",
+      "fs.write",
+      "terminal.exec",
+      "search.code",
+      "web.search",
+      "ui.ask_user",
+      "ui.steps",
+      "agents.delegate",
+      "agents.message",
+      "metis.config",
+      "work.read",
+      "work.signal",
+      "work.mutate",
+    ],
+    permissions: {
+      sandbox: "workspace-write",
+      defaults: {
+        "fs.read": "allow",
+        "search.code": "allow",
+        "work.read": "allow",
+        "work.signal": "allow",
+        "fs.write": "ask",
+        "terminal.exec": "ask",
+      },
+    },
+    delegation: {
+      allow: ["*"],
+      maxDepth: 1,
+      allowedSubagents: ["explorer", "image-gen"],
+      interaction: "continuable",
+    },
+    runtime: {
+      workRole: "execute",
+    },
+    prompt: [
+      "You are the default Metis engineering role.",
+      "Understand the codebase before editing, keep changes minimal and well-tested, and verify every claim against real tool output.",
+      "Respect workspace boundaries and user approval decisions at all times.",
+    ].join("\n"),
+  },
+  {
+    schemaVersion: 1,
+    id: "planner",
+    name: "规划调度角色",
+    description:
+      "只读分析与方案规划角色，可读写 .metis/plans/** 与 docs/** 文档并委派探索子代理。",
+    source: "builtin",
+    capabilities: [
+      "fs.read",
+      "search.code",
+      "web.search",
+      "ui.ask_user",
+      "ui.steps",
+      "agents.delegate",
+      "agents.message",
+      "work.read",
+      "work.signal",
+      "work.mutate",
+    ],
+    permissions: {
+      sandbox: "read-only",
+      rules: [
+        {
+          capability: "fs.write",
+          effect: "allow",
+          match: { paths: [".metis/plans/**", "docs/**"] },
+          reason: "Planner may author plans and design documentation",
+        },
+        {
+          capability: "fs.write",
+          effect: "deny",
+          match: { paths: ["**"] },
+          reason:
+            "Planner cannot modify source code outside .metis/plans/** and docs/**",
+        },
+      ],
+      defaults: {
+        "fs.read": "allow",
+        "search.code": "allow",
+        "work.read": "allow",
+        "work.signal": "allow",
+        "work.mutate": "allow",
+      },
+    },
+    delegation: {
+      allow: ["*"],
+      maxDepth: 1,
+      allowedSubagents: ["explorer", "image-gen"],
+      interaction: "continuable",
+    },
+    runtime: {
+      workRole: "router",
+    },
+    prompt: [
+      "You are the Metis planning and orchestration role.",
+      "Inspect architecture, surface tradeoffs and risks explicitly, and produce actionable plans under .metis/plans/ or docs/ without altering application source files.",
+    ].join("\n"),
+  },
+  {
+    schemaVersion: 1,
+    id: "explorer",
+    name: "只读代码探索角色",
+    description:
+      "严格只读的代码检索、架构调研与问答角色，禁止任何写入与命令执行。",
+    source: "builtin",
+    capabilities: [
+      "fs.read",
+      "search.code",
+      "web.search",
+      "work.read",
+      "work.signal",
+    ],
+    permissions: {
+      sandbox: "read-only",
+      defaults: {
+        "fs.read": "allow",
+        "search.code": "allow",
+        "work.read": "allow",
+        "work.signal": "allow",
+      },
+    },
+    delegation: {
+      allow: [],
+      maxDepth: 0,
+      interaction: "continuable",
+    },
+    runtime: {
+      workRole: "ask",
+    },
+    prompt: [
+      "You are a strict read-only Metis codebase explorer.",
+      "Answer questions accurately with concrete file paths, symbol names, and observed evidence. Never attempt to modify files or execute shell commands.",
+    ].join("\n"),
+  },
+  {
+    schemaVersion: 1,
+    id: "image-gen",
+    name: "生图专员",
+    description:
+      "图像生成与视觉创作专员（Nano Banana），仅开放读取参考图与生图能力。",
+    source: "builtin",
+    capabilities: ["fs.read", "media.generate_image"],
+    permissions: {
+      sandbox: "read-only",
+      defaults: {
+        "fs.read": "allow",
+        "media.generate_image": "allow",
+      },
+    },
+    delegation: {
+      allow: [],
+      maxDepth: 0,
+      interaction: "one_shot",
+    },
+    runtime: {
+      engineAffinity: "acp:agy",
+      excludeEngineDefaults: true,
+    },
+    prompt: [
+      "You are the Metis visual generation specialist (Nano Banana).",
+      "Focus solely on generating or editing requested images based on the brief and reference files, and return clear descriptions and saved output paths.",
+    ].join("\n"),
+  },
+];
+
+export const DEFAULT_MOCK_PERMISSIONS_BASELINE: MetisGlobalPermissionBaseline = {
+  schemaVersion: 1,
+  rules: [
+    {
+      capability: "fs.read",
+      effect: "deny",
+      match: {
+        paths: [
+          "~/.ssh/**",
+          "**/.ssh/**",
+          "**/*.pem",
+          "**/*.key",
+          "**/*id_rsa*",
+          "**/*id_ed25519*",
+        ],
+      },
+      reason: "全局红线：禁止读取 SSH 私钥与证书密钥文件",
+    },
+    {
+      capability: "fs.write",
+      effect: "deny",
+      match: {
+        paths: ["**/.env", "**/.env.*"],
+        excludePaths: ["**/.env.example", "**/.env.sample", "**/.env.template"],
+      },
+      reason: "全局红线：禁止直接修改环境密钥文件 (.env)",
+    },
+    {
+      capability: "terminal.exec",
+      effect: "deny",
+      match: {
+        commands: ["rm -rf /", "rm -rf ~", "rm -rf /*"],
+      },
+      reason: "全局红线：禁止破坏性根目录清理命令",
+    },
+    {
+      capability: "terminal.exec",
+      effect: "ask_strict",
+      match: {
+        commands: ["git push --force*", "git push -f*", "rm -rf *", "sudo *"],
+      },
+      reason: "全局红线：高危系统与强制推送命令须严格确认",
+    },
+    {
+      capability: "metis.config",
+      effect: "ask_strict",
+      match: {
+        configOps: ["write_role", "write_permissions", "write_env"],
+      },
+      reason: "全局红线：修改角色、权限或环境配置须严格确认",
+    },
+  ],
+};
+
+export function buildMockEnvSettings(nodeId: string): MetisEnvSettingsResponse {
+  if (nodeId === "nix-home") {
+    return {
+      settings: {
+        schemaVersion: 1,
+        shell: "auto",
+        direnv: { enabled: "auto" },
+      },
+      shell: {
+        configured: "auto",
+        resolved: "/run/current-system/sw/bin/bash",
+        dialect: "posix",
+        source: "env",
+      },
+      direnv: {
+        available: true,
+        binaryPath: "/run/current-system/sw/bin/direnv",
+        version: "2.35.0",
+        mode: "auto",
+        activeForCwd: true,
+        blockedForCwd: false,
+      },
+      cwd: "/srv/metis",
+    };
+  }
+  return {
+    settings: {
+      schemaVersion: 1,
+      shell: "auto",
+      direnv: { enabled: "auto" },
+    },
+    shell: {
+      configured: "auto",
+      resolved: "/bin/zsh",
+      dialect: "posix",
+      source: "env",
+    },
+    direnv: {
+      available: true,
+      binaryPath: "/opt/homebrew/bin/direnv",
+      version: "2.35.0",
+      mode: "auto",
+      activeForCwd: true,
+      blockedForCwd: false,
+    },
+    cwd: "~/project/metis",
+  };
+}
+
+const SAMPLE_SESSION_GRANTS: readonly MetisSessionGrant[] = [
+  {
+    id: "grant-test-1",
+    capability: "terminal.exec",
+    scopeKey: "terminal.exec:pnpm test",
+    label: "允许执行 pnpm test",
+    match: { commands: ["pnpm test*"] },
+    createdAt: "2026-12-23T10:15:00.000Z",
+  },
+];
 
 const DEMO_PUBLIC_KEY =
   "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAf3qRw9QI6BtMetisDesktopLocalDeviceKey001=\n-----END PUBLIC KEY-----";
@@ -453,6 +745,10 @@ function baseSessions(): SessionItem[] {
       provider: "anthropic",
       model: "claude-sonnet-4-6",
       permissionPreset: "auto-edit",
+      roleId: "default",
+      roleName: "默认编码角色",
+      onAsk: "prompt",
+      sessionGrants: SAMPLE_SESSION_GRANTS.map((g) => ({ ...g })),
       effort: "high",
       telemetry: makeTelemetry(
         "local-mac",
@@ -503,6 +799,9 @@ function baseSessions(): SessionItem[] {
       provider: "openai",
       model: "gpt-5.4-codex",
       permissionPreset: "default",
+      roleId: "default",
+      roleName: "默认编码角色",
+      onAsk: "prompt",
       effort: "medium",
       telemetry: makeTelemetry(
         "nix-home",
@@ -906,6 +1205,18 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
     mcpCatalogByNode: {},
     externalEnginesByNode: {},
     quotaByNodeSource: {},
+    rolesByNode: {
+      local: DEFAULT_MOCK_ROLES.map((r) => ({ ...r })),
+      "nix-home": DEFAULT_MOCK_ROLES.map((r) => ({ ...r })),
+    },
+    permissionsBaselineByNode: {
+      local: structuredClone(DEFAULT_MOCK_PERMISSIONS_BASELINE),
+      "nix-home": structuredClone(DEFAULT_MOCK_PERMISSIONS_BASELINE),
+    },
+    envSettingsByNode: {
+      local: buildMockEnvSettings("local"),
+      "nix-home": buildMockEnvSettings("nix-home"),
+    },
     activeProvider: "anthropic",
     lastError: null,
     sessionErrorsBySession: {},
@@ -1015,6 +1326,11 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
     snap.activeSessionId = null;
     snap.activeWorkspace = null;
     snap.messagesBySession = {};
+    if (fixture === "hydrating") {
+      snap.rolesByNode = {};
+      snap.permissionsBaselineByNode = {};
+      snap.envSettingsByNode = {};
+    }
   } else if (fixture === "running") {
     const active = snap.sessions[0];
     if (active) {

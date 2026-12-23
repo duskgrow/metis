@@ -18,6 +18,8 @@ import {
   escapeGlobLiteral,
   isLazyMcpToolName,
   isMcpPrefixedToolName,
+  isMetisAgentsMcpServer,
+  isMetisConfigMcpServer,
   isMetisSearchMcpServer,
   isMetisTerminalMcpServer,
   isSubagentToolName,
@@ -101,12 +103,18 @@ import {
   type HostPermissionMode,
 } from './permission-policy.ts'
 import {
+  shouldAttachMetisAgents,
+  shouldAttachMetisConfig,
   shouldAttachMetisSearch,
   shouldAttachMetisTerminal,
   type AgyBackendMode,
   type AgyRoleCompiler,
   type CompiledAgyRole,
 } from './agy-role-compiler.ts'
+import type {
+  MetisConfigProposePreview,
+  MetisConfigService,
+} from './metis-config-service.ts'
 import {
   buildCapabilityMcpServerConfig,
   computeCapabilityArgsDigest,
@@ -355,6 +363,8 @@ export interface AcpPendingPermissionView {
   readonly toolCallId?: string
   readonly title?: string
   readonly reason?: string
+  readonly command?: string
+  readonly diffPreview?: string
   readonly strict?: boolean
   readonly capability?: MetisCapabilityId
   readonly options: readonly { readonly optionId: string; readonly name: string; readonly kind?: string }[]
@@ -626,6 +636,10 @@ export interface MetisAcpServiceOptions {
   readonly metisTerminalService?: MetisTerminalService
   /** Phase 2B terminal backend mode (`'native'` default for backward-compat unit tests; `'metis-mcp'` in host server). */
   readonly terminalBackend?: AgyBackendMode
+  /** Phase 2C delegation backend mode (`'native'` default for backward-compat unit tests; `'metis-mcp'` in host server). */
+  readonly delegationBackend?: AgyBackendMode
+  /** Optional Phase 2C host configuration service for validating & previewing `metis-config/config_propose`. */
+  readonly metisConfigService?: MetisConfigService
   /** Optional callback returning the preferred loopback HTTP origin of the host web server. */
   readonly getPreferredLoopbackOrigin?: () => string | undefined
   /** Optional platform override for deterministic unit tests (defaults to `process.platform`). */
@@ -721,6 +735,8 @@ interface TrackedSession {
   roleId?: string
   onAsk?: MetisOnAskPolicy
   isDelegatedTurn?: boolean
+  /** In-memory only: tracks whether a Metis-delegated one-shot child already consumed its initial prompt. */
+  delegatedInitialPromptConsumed?: boolean
   /** In-memory only: optional handoff context appended via `_meta.antigravity.systemPrompt.append`. */
   systemPromptAppend?: string
   thoughtLevel?: string
@@ -1524,9 +1540,12 @@ function filterMcpSpecsByCapabilities(
 const MAX_PENDING_MCP_TERMINAL_CHUNKS_PER_SESSION = 16
 const PENDING_MCP_TERMINAL_CHUNK_TTL_MS = 30_000
 const MAX_DETACHED_MCP_TERMINAL_TASK_IDS_PER_SESSION = 128
-const BUILTIN_CAPABILITY_MCP_RESERVED_SCHEMA_BYTES = 2_850
+const BUILTIN_TERMINAL_MCP_RESERVED_SCHEMA_BYTES = 2_850
+const BUILTIN_DELEGATION_MCP_RESERVED_SCHEMA_BYTES = 2_650
+const BUILTIN_ALL_CAPABILITY_MCP_RESERVED_SCHEMA_BYTES = 5_500
 const PARAMETERLESS_CAPABILITY_TOOLS: ReadonlySet<string> = new Set([
   'metis-terminal/task_list',
+  'metis-agents/agent_status',
 ])
 
 function isBuiltinMetisMcpSpec(spec: AcpMcpServerSpec): boolean {
@@ -1536,6 +1555,8 @@ function isBuiltinMetisMcpSpec(spec: AcpMcpServerSpec): boolean {
     lowerName === 'metis_work' ||
     isMetisTerminalMcpServer(lowerName) ||
     isMetisSearchMcpServer(lowerName) ||
+    isMetisAgentsMcpServer(lowerName) ||
+    isMetisConfigMcpServer(lowerName) ||
     lowerName.startsWith('metis-') ||
     lowerName.startsWith('metis_')
   ) {
@@ -1659,6 +1680,10 @@ function extractCapabilityApprovalTicket(
     server = 'metis-terminal'
   } else if (isMetisSearchMcpServer(parsed.mcpServer)) {
     server = 'metis-search'
+  } else if (isMetisAgentsMcpServer(parsed.mcpServer)) {
+    server = 'metis-agents'
+  } else if (isMetisConfigMcpServer(parsed.mcpServer)) {
+    server = 'metis-config'
   }
   if (!server) return undefined
 
@@ -1681,7 +1706,7 @@ function extractCapabilityApprovalTicket(
   }
 
   if (!rawArgs || Object.keys(rawArgs).length === 0) {
-    // Only explicitly parameterless tools (metis-terminal/task_list) may hash `{}`.
+    // Only explicitly parameterless tools (metis-terminal/task_list, metis-agents/agent_status) may hash `{}`.
     // Parameterized tools MUST NOT mint wildcard tickets when rawInput is missing or summary-only.
     if (!PARAMETERLESS_CAPABILITY_TOOLS.has(`${server}/${tool}`)) {
       return undefined
@@ -2948,6 +2973,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   private readonly internalCapabilityBridge?: InternalCapabilityBridge
   private readonly metisTerminalService?: MetisTerminalService
   private readonly terminalBackend: AgyBackendMode
+  private readonly delegationBackend: AgyBackendMode
+  private readonly metisConfigService?: MetisConfigService
   private readonly getPreferredLoopbackOrigin?: () => string | undefined
   private readonly platform: NodeJS.Platform
   private runtimeEnvPromise?: Promise<NodeJS.ProcessEnv>
@@ -3017,6 +3044,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.internalCapabilityBridge = options.internalCapabilityBridge
     this.metisTerminalService = options.metisTerminalService
     this.terminalBackend = options.terminalBackend ?? 'native'
+    this.delegationBackend = options.delegationBackend ?? 'native'
+    this.metisConfigService = options.metisConfigService
     this.getPreferredLoopbackOrigin = options.getPreferredLoopbackOrigin
     this.platform = options.platform ?? process.platform
     this.config = this.loadConfig()
@@ -3180,16 +3209,30 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
 
     let issuedCapabilityToken = false
+    const capabilityBridgeActive =
+      this.terminalBackend === 'metis-mcp' ||
+      this.delegationBackend === 'metis-mcp' ||
+      this.metisConfigService !== undefined
     if (
-      this.terminalBackend === 'metis-mcp' &&
+      capabilityBridgeActive &&
       this.internalCapabilityBridge &&
       params.capabilities?.supportsStdioMcp !== false
     ) {
       const effectiveRole = params.resolvedRole ?? this.roleRegistry?.getRole('default')
-      const attachTerminal = effectiveRole ? shouldAttachMetisTerminal(effectiveRole) : true
-      const attachSearch = effectiveRole
-        ? shouldAttachMetisSearch(effectiveRole, this.platform)
-        : this.platform === 'win32'
+      const attachTerminal =
+        this.terminalBackend === 'metis-mcp' &&
+        (effectiveRole ? shouldAttachMetisTerminal(effectiveRole) : true)
+      const attachSearch =
+        this.terminalBackend === 'metis-mcp' &&
+        (effectiveRole
+          ? shouldAttachMetisSearch(effectiveRole, this.platform)
+          : this.platform === 'win32')
+      const attachAgents =
+        this.delegationBackend === 'metis-mcp' &&
+        (effectiveRole ? shouldAttachMetisAgents(effectiveRole) : false)
+      const attachConfig =
+        (this.delegationBackend === 'metis-mcp' || this.metisConfigService !== undefined) &&
+        (effectiveRole ? shouldAttachMetisConfig(effectiveRole) : false)
 
       // Rotate any previously issued tokens for this session on every spawn/respawn.
       this.internalCapabilityBridge.revokeSessionTokens(params.sessionId)
@@ -3197,6 +3240,19 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       const allowedCapabilities: InternalCapabilityScope[] = []
       if (attachTerminal) allowedCapabilities.push('terminal.exec')
       if (attachSearch) allowedCapabilities.push('search.code')
+      if (attachAgents && effectiveRole) {
+        const allowList = effectiveRole.delegation?.allow
+        const canDelegate =
+          effectiveRole.capabilities.includes('agents.delegate') &&
+          effectiveRole.permissions.defaults?.['agents.delegate'] !== 'deny' &&
+          (allowList === undefined || allowList.length > 0)
+        const canMessage =
+          effectiveRole.capabilities.includes('agents.message') &&
+          effectiveRole.permissions.defaults?.['agents.message'] !== 'deny'
+        if (canDelegate) allowedCapabilities.push('agents.delegate')
+        if (canMessage) allowedCapabilities.push('agents.message')
+      }
+      if (attachConfig) allowedCapabilities.push('metis.config')
 
       if (allowedCapabilities.length > 0) {
         let preferredOrigin: string | undefined
@@ -3233,6 +3289,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         }
         if (attachTerminal) appendServer('metis-terminal')
         if (attachSearch) appendServer('metis-search')
+        if (attachAgents) appendServer('metis-agents')
+        if (attachConfig) appendServer('metis-config')
 
         const builtinNames = new Set(capabilitySpecs.map((s) => s.name))
         effectiveSpecs = [
@@ -4372,11 +4430,18 @@ export class MetisAcpService implements HostExternalEngineRuntime {
 
   private resolveEffectiveMaxMcpSchemaBytes(driver: AcpEngineDriver): number | undefined {
     if (driver.maxMcpSchemaBytes === undefined) return undefined
-    if (this.terminalBackend === 'metis-mcp' && driver.id === 'agy') {
-      return Math.max(
-        0,
-        driver.maxMcpSchemaBytes - BUILTIN_CAPABILITY_MCP_RESERVED_SCHEMA_BYTES,
-      )
+    if (driver.id === 'agy') {
+      const reserved =
+        this.terminalBackend === 'metis-mcp' && this.delegationBackend === 'metis-mcp'
+          ? BUILTIN_ALL_CAPABILITY_MCP_RESERVED_SCHEMA_BYTES
+          : this.terminalBackend === 'metis-mcp'
+            ? BUILTIN_TERMINAL_MCP_RESERVED_SCHEMA_BYTES
+            : this.delegationBackend === 'metis-mcp'
+              ? BUILTIN_DELEGATION_MCP_RESERVED_SCHEMA_BYTES
+              : 0
+      if (reserved > 0) {
+        return Math.max(0, driver.maxMcpSchemaBytes - reserved)
+      }
     }
     return driver.maxMcpSchemaBytes
   }
@@ -4976,6 +5041,11 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     readonly title?: string
     readonly roleId?: string
     readonly onAsk?: MetisOnAskPolicy
+    readonly origin?: 'subagent'
+    readonly parentSessionId?: string
+    readonly subagentMode?: AcpSubagentMode
+    readonly subagentLabel?: string
+    readonly subagentName?: string
     readonly isDelegatedTurn?: boolean
     readonly systemPromptAppend?: string
     readonly isWorktree?: boolean
@@ -5158,6 +5228,14 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         permissionMode: initialPermissionMode,
         ...(requestedRoleId ? { roleId: requestedRoleId } : {}),
         ...(params.onAsk ? { onAsk: params.onAsk } : {}),
+        ...(params.origin ? { origin: params.origin } : {}),
+        ...(optStr(params.parentSessionId)
+          ? { parentSessionId: optStr(params.parentSessionId) }
+          : {}),
+        ...(params.subagentMode ? { subagentMode: params.subagentMode } : {}),
+        ...(optStr(params.subagentLabel) ? { subagentLabel: optStr(params.subagentLabel) } : {}),
+        ...(optStr(params.subagentName) ? { subagentName: optStr(params.subagentName) } : {}),
+        ...(params.origin === 'subagent' ? { subagentCanCancel: true } : {}),
         ...(params.isDelegatedTurn ? { isDelegatedTurn: true } : {}),
         ...(systemPromptAppend ? { systemPromptAppend } : {}),
         ...(meta.model ? { model: meta.model } : {}),
@@ -5197,7 +5275,15 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         this.sessionPolicyRegistry.bindSessionRole(sessionKey, {
           roleId: requestedRoleId,
           cwd: resolvedCwd,
+          engine: `acp:${driver.id}`,
           ...(params.onAsk ? { onAsk: params.onAsk } : {}),
+          ...(params.origin ? { origin: params.origin } : {}),
+          ...(optStr(params.parentSessionId)
+            ? { parentSessionId: optStr(params.parentSessionId) }
+            : {}),
+          ...(params.subagentMode ? { subagentMode: params.subagentMode } : {}),
+          ...(optStr(params.subagentLabel) ? { subagentLabel: optStr(params.subagentLabel) } : {}),
+          ...(optStr(params.subagentName) ? { subagentName: optStr(params.subagentName) } : {}),
         })
       }
       await this.ensureEnginePermissionBaseline(tracked)
@@ -5293,6 +5379,40 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         this.artifactRefreshQueue.delete(sessionId)
       }
     }
+  }
+
+  /**
+   * Emit a host-driven `artifact_update` event onto a tracked ACP session's stream
+   * (used when delegated child artifacts are mirrored into the parent's `MetisFileArtifactStore`).
+   */
+  emitSessionArtifactUpdate(
+    sessionId: string,
+    artifacts: readonly MetisSessionArtifact[],
+  ): void {
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) return
+    const prev = tracked.artifacts ?? []
+    const byId = new Map<string, MetisSessionArtifact>()
+    for (const item of prev) byId.set(item.id, item)
+    for (const item of artifacts) byId.set(item.id, item)
+    const merged = [...byId.values()].sort((a, b) => {
+      if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs
+      return a.id.localeCompare(b.id)
+    })
+    const diff = diffSessionArtifacts(prev, merged)
+    tracked.artifacts = merged
+    this.appendTrackedEvent(
+      tracked,
+      {
+        kind: 'artifact_update',
+        sessionId: tracked.sessionId,
+        artifacts: merged,
+        ...(diff.changedIds.length > 0 ? { changedIds: diff.changedIds } : {}),
+      },
+      this.now(),
+      false,
+    )
+    this.scheduleSessionFlush(tracked.sessionId)
   }
 
   async readSessionArtifact(
@@ -5462,6 +5582,15 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     return data
   }
 
+  private hasPriorUserMessage(tracked: TrackedSession): boolean {
+    if (tracked.compactedUpToSeq > 0) return true
+    return tracked.events.some(
+      (entry) =>
+        (entry.event.kind === 'message_chunk' && entry.event.role === 'user') ||
+        (entry.event.kind === 'session_message' && entry.event.role === 'delegated_task'),
+    )
+  }
+
   startPromptAsync(params: {
     readonly sessionId: string
     readonly text?: string
@@ -5473,7 +5602,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (!tracked) {
       throw new JsonRpcError(-32002, `Unknown ACP session: ${params.sessionId}`)
     }
-    if (tracked.origin === 'subagent' && tracked.subagentMode !== 'continuable') {
+    const allowInitialDelegatedPrompt =
+      tracked.isDelegatedTurn === true &&
+      tracked.delegatedInitialPromptConsumed !== true &&
+      tracked.activePrompts === 0 &&
+      tracked.state !== 'running' &&
+      !this.hasPriorUserMessage(tracked)
+    if (
+      tracked.origin === 'subagent' &&
+      tracked.subagentMode !== 'continuable' &&
+      !allowInitialDelegatedPrompt
+    ) {
       throw new AcpServiceError(
         400,
         'SUBAGENT_READ_ONLY',
@@ -5498,11 +5637,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         '该会话所在目录或 Worktree 已不存在，无法继续对话',
       )
     }
+    if (allowInitialDelegatedPrompt) {
+      tracked.delegatedInitialPromptConsumed = true
+    }
     const startSeq = tracked.nextSeq
     tracked.state = 'running'
     tracked.lastActivityMs = this.now()
     this.eventBus.notify(params.sessionId)
-    void this.sendPrompt(params)
+    void this.sendPrompt(
+      params,
+      allowInitialDelegatedPrompt ? { initialDelegatedPromptAuthorized: true } : undefined,
+    )
       .catch((err) => {
         const current = this.trackedSessions.get(params.sessionId)
         if (!current) return
@@ -5537,14 +5682,19 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     return { accepted: true }
   }
 
-  async sendPrompt(params: {
-    readonly sessionId: string
-    readonly text?: string
-    readonly blocks?: readonly AcpPromptBlock[]
-    readonly contentParts?: readonly MetisPromptContentPart[]
-    readonly idempotencyKey?: string
-    readonly signal?: AbortSignal
-  }): Promise<{
+  async sendPrompt(
+    params: {
+      readonly sessionId: string
+      readonly text?: string
+      readonly blocks?: readonly AcpPromptBlock[]
+      readonly contentParts?: readonly MetisPromptContentPart[]
+      readonly idempotencyKey?: string
+      readonly signal?: AbortSignal
+    },
+    internalOpts?: {
+      readonly initialDelegatedPromptAuthorized?: boolean
+    },
+  ): Promise<{
     readonly turnId: string
     readonly stopReason?: string
     readonly telemetry: AcpTurnTelemetry
@@ -5553,17 +5703,37 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (params.signal?.aborted) {
       throw new JsonRpcError(-32800, 'Prompt aborted before send')
     }
-    await this.ensurePersistedSessionsLoaded()
+    if (!this.persistedLoaded) {
+      await this.ensurePersistedSessionsLoaded()
+    }
     const tracked = this.trackedSessions.get(params.sessionId)
     if (!tracked) {
       throw new JsonRpcError(-32002, `Unknown ACP session: ${params.sessionId}`)
     }
-    if (tracked.origin === 'subagent' && tracked.subagentMode !== 'continuable') {
+    const preAuthorizedInitialDelegated =
+      internalOpts?.initialDelegatedPromptAuthorized === true &&
+      tracked.isDelegatedTurn === true &&
+      tracked.activePrompts === 0 &&
+      !this.hasPriorUserMessage(tracked)
+    const allowInitialDelegatedPrompt =
+      preAuthorizedInitialDelegated ||
+      (tracked.isDelegatedTurn === true &&
+        tracked.delegatedInitialPromptConsumed !== true &&
+        tracked.activePrompts === 0 &&
+        !this.hasPriorUserMessage(tracked))
+    if (
+      tracked.origin === 'subagent' &&
+      tracked.subagentMode !== 'continuable' &&
+      !allowInitialDelegatedPrompt
+    ) {
       throw new AcpServiceError(
         400,
         'SUBAGENT_READ_ONLY',
         'ACP subagent sessions are read-only',
       )
+    }
+    if (allowInitialDelegatedPrompt) {
+      tracked.delegatedInitialPromptConsumed = true
     }
     if (tracked.archived) {
       throw new AcpServiceError(
@@ -8756,10 +8926,46 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
 
+    const parsedMcp = parseAcpPermissionMcpCall(effectiveReq, { knownMcpServers })
+    const isConfigPropose =
+      isMetisConfigMcpServer(parsedMcp.mcpServer) &&
+      parsedMcp.mcpTool?.trim().toLowerCase() === 'config_propose'
+
+    let configProposePreview: MetisConfigProposePreview | undefined
+    if (isConfigPropose && decision !== 'deny') {
+      if (this.metisConfigService) {
+        let proposeArgs: Record<string, unknown> | undefined
+        if (parsedMcp.isLazyCall) {
+          proposeArgs = stripMcpSyntheticInputKeys(parsedMcp.unwrappedInput)
+        } else {
+          const rawObj = isRec(effectiveReq.raw) ? effectiveReq.raw : {}
+          const toolCallObj = isRec(rawObj.toolCall) ? rawObj.toolCall : {}
+          const rawInputVal =
+            toolCallObj.rawInput !== undefined
+              ? toolCallObj.rawInput
+              : rawObj.rawInput !== undefined
+                ? rawObj.rawInput
+                : undefined
+          proposeArgs = stripMcpSyntheticInputKeys(extractRawInputRecordForTicket(rawInputVal))
+        }
+        configProposePreview = this.metisConfigService.previewPropose(proposeArgs ?? {})
+        if (configProposePreview.valid === false) {
+          const optionId = pickRejectPermissionOption(req.options)
+          return Promise.resolve(
+            optionId
+              ? { outcome: { outcome: 'selected', optionId } }
+              : { outcome: { outcome: 'cancelled' } },
+          )
+        }
+      }
+      // Immutable floor: `metis-config/config_propose` must NEVER auto-approve.
+      decision = 'ask_strict'
+    }
+
     // NEVER mint an approval ticket when policy auto-allows (`decision === 'allow'`).
     // If the tool call is genuinely allowed under current policy, `createInternalCapabilityAuthorizer`
     // evaluates `'allow'` directly without needing a ticket.
-    if (decision === 'allow') {
+    if (decision === 'allow' && !isConfigPropose) {
       const optionId = pickAllowPermissionOption(req.options)
       if (optionId) {
         return Promise.resolve({ outcome: { outcome: 'selected', optionId } })
@@ -8774,13 +8980,15 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
 
     const capabilityTicket = extractCapabilityApprovalTicket(effectiveReq, knownMcpServers)
+
     const policyDecision: ApprovalTicketLevel =
-      decision === 'ask_strict' ? 'ask_strict' : 'ask'
+      decision === 'ask_strict' || isConfigPropose || configProposePreview !== undefined
+        ? 'ask_strict'
+        : 'ask'
     const isStrict = policyDecision === 'ask_strict'
     const ts = this.now()
     const requestId = randomUUID()
-    const parsedMcp = parseAcpPermissionMcpCall(effectiveReq, { knownMcpServers })
-    let resolvedTitle = optStr(effectiveReq.title)
+    let resolvedTitle = optStr(configProposePreview?.targetLabel) ?? optStr(effectiveReq.title)
     const isGenericMcpTitle =
       !resolvedTitle ||
       isLazyMcpToolName(resolvedTitle) ||
@@ -8791,12 +8999,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ? `${baseLabel} — ${parsedMcp.toolSummary}`
         : baseLabel
     }
+    const diffPreview =
+      typeof configProposePreview?.diff === 'string' && configProposePreview.diff.length > 0
+        ? configProposePreview.diff
+        : undefined
     const view: AcpPendingPermissionView = {
       requestId,
       sessionId: sessionKey,
       ...(req.toolCallId ? { toolCallId: req.toolCallId } : {}),
       ...(resolvedTitle ? { title: resolvedTitle } : {}),
       ...(evalReason ? { reason: evalReason } : {}),
+      ...(diffPreview !== undefined ? { command: diffPreview, diffPreview } : {}),
       ...(isStrict ? { strict: true } : {}),
       ...(evalCapability ? { capability: evalCapability } : {}),
       options: req.options,

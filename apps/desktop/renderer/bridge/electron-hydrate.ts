@@ -129,6 +129,9 @@ export function buildInitialLiveSnapshot(): DesktopSnapshot {
     activeProvider: undefined,
     commandsBySessionKey: {},
     runtimeEnginesByNode: {},
+    rolesByNode: {},
+    permissionsBaselineByNode: {},
+    envSettingsByNode: {},
     lastError: null,
     sessionErrorsBySession: {},
     scopedErrors: [],
@@ -514,6 +517,14 @@ export function mergeNodeSessions(
     const nextHasUnreadArtifacts = s.archived
       ? false
       : (s.hasUnreadArtifacts ?? prev.hasUnreadArtifacts);
+    const nextRoleId = s.roleId ?? prev.roleId;
+    const nextRoleName = s.roleName ?? prev.roleName;
+    const nextOnAsk = s.onAsk ?? prev.onAsk;
+    const nextDelegationDepth = s.delegationDepth ?? prev.delegationDepth;
+    const nextSessionGrants =
+      s.sessionGrants !== undefined
+        ? s.sessionGrants.map((g) => ({ ...g }))
+        : prev.sessionGrants;
     const nextProvider = s.provider ?? prev.provider;
     const nextModel = s.model ?? prev.model;
     const modelChanged =
@@ -661,6 +672,15 @@ export function mergeNodeSessions(
       model: nextModel,
       effort: nextEffort,
       permissionPreset: s.permissionPreset ?? prev.permissionPreset,
+      ...(nextRoleId !== undefined ? { roleId: nextRoleId } : {}),
+      ...(nextRoleName !== undefined ? { roleName: nextRoleName } : {}),
+      ...(nextOnAsk !== undefined ? { onAsk: nextOnAsk } : {}),
+      ...(nextDelegationDepth !== undefined
+        ? { delegationDepth: nextDelegationDepth }
+        : {}),
+      ...(nextSessionGrants !== undefined
+        ? { sessionGrants: nextSessionGrants.map((g) => ({ ...g })) }
+        : {}),
       telemetry: mergeSessionTelemetry(prev.telemetry, s.telemetry, {
         hostName: s.telemetry.hostName || prev.telemetry.hostName,
         branch: wt.effectiveBranch || prev.telemetry.branch,
@@ -757,13 +777,20 @@ export async function hydrateNodeModelsAndSettings(
   state: DesktopSnapshot,
   nodeId: string,
 ): Promise<void> {
-  const [modelsRes, cfgProvRes, settingsRes, acpEnginesRes] =
+  const [modelsRes, cfgProvRes, settingsRes, acpEnginesRes, rolesRes] =
     await Promise.all([
       safeInvoke(() => api.models?.list({ nodeId })),
       safeInvoke(() => api.models?.listConfigurable({ nodeId })),
       safeInvoke(() => api.settings?.describe({ nodeId })),
       safeInvoke(() => api.acp?.enginesList({ nodeId, probe: false })),
+      typeof api.runtime?.rolesList === "function"
+        ? safeInvoke(() => api.runtime?.rolesList?.({ nodeId }))
+        : Promise.resolve(undefined),
     ]);
+  if (rolesRes?.ok && Array.isArray(rolesRes.data?.roles)) {
+    if (!state.rolesByNode) state.rolesByNode = {};
+    state.rolesByNode[nodeId] = [...rolesRes.data.roles];
+  }
   const routableProviders = new Set<string>();
   let failuresByProvider: Record<string, string> = {};
   const externalModelEntries = await applyAcpEnginesAndQuotas(
@@ -1110,6 +1137,7 @@ export function normalizeHostSessionSummaries(
       const first = pendingPerms[0]!;
       const existing = state.pendingApprovalsBySession[id];
       if (!existing || existing.id !== first.requestId) {
+        const isStrict = first.strict === true;
         state.pendingApprovalsBySession[id] = {
           id: first.requestId,
           sessionId: id,
@@ -1118,8 +1146,11 @@ export function normalizeHostSessionSummaries(
           toolName: first.toolName || first.title || "工具调用",
           command:
             first.command ?? first.title ?? first.toolName ?? "请求执行操作",
-          riskLevel: "write",
+          riskLevel: isStrict ? "destructive" : "write",
           reason: first.reason ?? first.title ?? "外部引擎请求权限确认",
+          ...(isStrict ? { strict: true } : {}),
+          ...(first.capability ? { capability: first.capability } : {}),
+          ...(first.diffPreview ? { diffPreview: first.diffPreview } : {}),
         };
       }
     } else if (archived) {
@@ -1246,6 +1277,15 @@ export function normalizeHostSessionSummaries(
       ...(subagentChildren ? { subagentChildren } : {}),
       ...(summary.agentPreset ? { agentPreset: summary.agentPreset } : {}),
       ...(permissionPreset ? { permissionPreset } : {}),
+      ...(summary.roleId ? { roleId: summary.roleId } : {}),
+      ...(summary.roleName ? { roleName: summary.roleName } : {}),
+      ...(summary.onAsk ? { onAsk: summary.onAsk } : {}),
+      ...(summary.delegationDepth !== undefined
+        ? { delegationDepth: summary.delegationDepth }
+        : {}),
+      ...(summary.sessionGrants !== undefined
+        ? { sessionGrants: summary.sessionGrants.map((g) => ({ ...g })) }
+        : {}),
       ...(summary.agentAvailable !== undefined
         ? { agentAvailable: summary.agentAvailable }
         : {}),
@@ -1608,6 +1648,7 @@ export async function hydrateNodeTier2(
     acpEnginesRes,
     runtimeEnginesRes,
     mcpCatalogRes,
+    rolesRes,
   ] = await Promise.all([
     safeInvoke(() => api.mcp?.status({ nodeId })),
     safeInvoke(() => api.models?.listConfigurable({ nodeId })),
@@ -1621,7 +1662,15 @@ export async function hydrateNodeTier2(
     typeof api.runtime?.mcpCatalog === "function"
       ? safeInvoke(() => api.runtime?.mcpCatalog?.({ nodeId }))
       : Promise.resolve(undefined),
+    typeof api.runtime?.rolesList === "function"
+      ? safeInvoke(() => api.runtime?.rolesList?.({ nodeId }))
+      : Promise.resolve(undefined),
   ]);
+
+  if (rolesRes?.ok && Array.isArray(rolesRes.data?.roles)) {
+    if (!state.rolesByNode) state.rolesByNode = {};
+    state.rolesByNode[nodeId] = [...rolesRes.data.roles];
+  }
 
   if (mcpCatalogRes?.ok && mcpCatalogRes.data) {
     if (!state.mcpCatalogByNode) state.mcpCatalogByNode = {};

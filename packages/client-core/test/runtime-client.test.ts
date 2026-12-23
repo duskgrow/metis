@@ -3849,3 +3849,332 @@ describe('Wave 2B runtime client env settings API', () => {
     )
   })
 })
+
+describe('Wave 2C-1A runtime client delegation, artifact provenance, and strict diffPreview', () => {
+  it('forwards and validates optional delegation fields on createSession and preserves metadata across listSessions, artifacts, and events', async () => {
+    const sampleDiff =
+      '--- a/permissions.json\n+++ b/permissions.json\n@@ -1 +1 @@\n-  "effect": "ask"\n+  "effect": "deny"'
+
+    const childSummary = {
+      id: 'sess-child-1',
+      createdAt: 1700000001000,
+      mode: 'continuable',
+      label: 'Security Reviewer',
+      name: 'sec-reviewer',
+      delegationDepth: 1,
+      roleId: 'code-reviewer',
+      roleName: 'Code Reviewer',
+      onAsk: 'deny',
+    }
+
+    const mirroredArtifact = {
+      id: 'art-child-1',
+      sessionId: 'sess-parent-1',
+      name: 'audit.md',
+      title: 'Security Audit',
+      kind: 'markdown',
+      relativePath: 'subagents/sec-reviewer/audit.md',
+      mimeType: 'text/markdown',
+      bytes: 1024,
+      updatedAtMs: 1700000002000,
+      revision: 'rev-1',
+      source: 'metis-file',
+      originChildSessionId: 'sess-child-1',
+      originRoleId: 'code-reviewer',
+    }
+
+    const pendingPerm = {
+      requestId: 'perm-cfg-1',
+      toolName: 'config_propose',
+      title: 'Update global permissions baseline',
+      strict: true,
+      capability: 'metis.config',
+      diffPreview: sampleDiff,
+    }
+
+    const { transport, calls } = makeMockTransport((path, init) => {
+      if (path === METIS_RUNTIME_ROUTES.sessions && init?.method === 'POST') {
+        return {
+          ok: true,
+          sessionId: 'sess-child-1',
+          session: {
+            sessionId: 'sess-child-1',
+            engineId: 'agy',
+            protocol: 'acp',
+            cwd: '/repo/metis',
+            state: 'running',
+            archived: false,
+            roleId: 'code-reviewer',
+            roleName: 'Code Reviewer',
+            onAsk: 'deny',
+            origin: 'subagent',
+            parentSessionId: 'sess-parent-1',
+            subagentMode: 'continuable',
+            subagentLabel: 'Security Reviewer',
+            subagentName: 'sec-reviewer',
+            delegationDepth: 1,
+            subagentChildren: [
+              {
+                id: 'sess-grandchild-1',
+                mode: 'one-shot',
+                label: 'Leaf Check',
+                delegationDepth: 2,
+                roleId: 'auditor',
+                roleName: 'Auditor',
+                onAsk: 'deny',
+              },
+            ],
+            pendingPermissions: [pendingPerm],
+            artifactCount: 1,
+            artifacts: [mirroredArtifact],
+            capabilities: { supportsSubagentCancel: true },
+          },
+        }
+      }
+      if (path === METIS_RUNTIME_ROUTES.sessions && !init) {
+        return {
+          sessions: [
+            {
+              sessionId: 'sess-parent-1',
+              engineId: 'agy',
+              protocol: 'acp',
+              cwd: '/repo/metis',
+              state: 'idle',
+              archived: false,
+              roleId: 'coder',
+              roleName: 'Coder',
+              onAsk: 'prompt',
+              delegationDepth: 0,
+              subagentChildren: [childSummary],
+              pendingPermissions: [pendingPerm],
+              artifactCount: 1,
+              artifacts: [mirroredArtifact],
+              capabilities: { supportsSubagentCancel: true },
+            },
+          ],
+        }
+      }
+      if (path.startsWith(`${METIS_RUNTIME_ROUTES.sessionArtifacts}?`) && !path.includes('artifactId=')) {
+        return {
+          sessionId: 'sess-parent-1',
+          artifacts: [
+            mirroredArtifact,
+            {
+              ...mirroredArtifact,
+              id: 'art-bad-role',
+              originChildSessionId: 'sess-child-2',
+              originRoleId: '../invalid',
+            },
+          ],
+        }
+      }
+      if (path.startsWith(`${METIS_RUNTIME_ROUTES.sessionArtifacts}?`) && path.includes('artifactId=')) {
+        return {
+          content: {
+            artifact: mirroredArtifact,
+            encoding: 'utf8',
+            content: '# Audit\nAll checks passed.',
+          },
+        }
+      }
+      if (path.startsWith(`${METIS_RUNTIME_ROUTES.sessionEvents}?`)) {
+        return {
+          sessionId: 'sess-parent-1',
+          protocol: 'acp',
+          lastSeq: 3,
+          hasMore: false,
+          roleId: 'coder',
+          roleName: 'Coder',
+          onAsk: 'prompt',
+          delegationDepth: 0,
+          subagentChildren: [childSummary],
+          pendingPermissions: [pendingPerm],
+          artifactCount: 1,
+          artifacts: [mirroredArtifact],
+          events: [
+            {
+              seq: 1,
+              kind: 'tool_call',
+              callId: 'tc-spawn-1',
+              name: 'call_mcp_tool',
+              toolKind: 'mcp',
+              mcpServer: 'metis-agents',
+              mcpTool: 'agent_spawn',
+              mcpSemanticKind: 'subagent',
+              brief: 'Delegate security review',
+              startedAtMs: 1700000000500,
+              status: 'done',
+              timestampMs: 1700000001000,
+            },
+            {
+              seq: 2,
+              kind: 'permission_request',
+              requestId: 'perm-cfg-1',
+              toolName: 'config_propose',
+              title: 'Update global permissions baseline',
+              risk: 'high',
+              strict: true,
+              capability: 'metis.config',
+              diffPreview: sampleDiff,
+              timestampMs: 1700000001500,
+            },
+            {
+              seq: 3,
+              kind: 'artifact_update',
+              artifacts: [mirroredArtifact],
+              changedIds: ['art-child-1'],
+              timestampMs: 1700000002000,
+            },
+          ],
+        }
+      }
+      throw new Error(`Unexpected call: ${init?.method ?? 'GET'} ${path}`)
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    // 1. createSession forwards all optional delegation fields cleanly
+    const created = await client.createSession({
+      provider: 'agy',
+      cwd: '/repo/metis',
+      roleId: 'code-reviewer',
+      onAsk: 'deny',
+      origin: 'subagent',
+      parentSessionId: 'sess-parent-1',
+      subagentMode: 'continuable',
+      subagentLabel: 'Security Reviewer',
+      subagentName: 'sec-reviewer',
+      delegationDepth: 1,
+      isDelegatedTurn: true,
+      systemPromptAppend: 'Review only auth and permission changes.',
+    })
+    assert.deepEqual(JSON.parse(String(calls[0]?.init?.body)), {
+      provider: 'agy',
+      cwd: '/repo/metis',
+      roleId: 'code-reviewer',
+      onAsk: 'deny',
+      origin: 'subagent',
+      parentSessionId: 'sess-parent-1',
+      subagentMode: 'continuable',
+      subagentLabel: 'Security Reviewer',
+      subagentName: 'sec-reviewer',
+      delegationDepth: 1,
+      isDelegatedTurn: true,
+      systemPromptAppend: 'Review only auth and permission changes.',
+    })
+    assert.equal(created.session?.roleId, 'code-reviewer')
+    assert.equal(created.session?.roleName, 'Code Reviewer')
+    assert.equal(created.session?.onAsk, 'deny')
+    assert.equal(created.session?.delegationDepth, 1)
+    assert.deepEqual(created.session?.subagentChildren, [
+      {
+        id: 'sess-grandchild-1',
+        mode: 'one-shot',
+        label: 'Leaf Check',
+        delegationDepth: 2,
+        roleId: 'auditor',
+        roleName: 'Auditor',
+        onAsk: 'deny',
+      },
+    ])
+    assert.equal(created.session?.pendingPermissions?.[0]?.strict, true)
+    assert.equal(created.session?.pendingPermissions?.[0]?.diffPreview, sampleDiff)
+    assert.equal(created.session?.artifactCount, 1)
+    assert.equal(created.session?.artifacts?.[0]?.originChildSessionId, 'sess-child-1')
+    assert.equal(created.session?.artifacts?.[0]?.originRoleId, 'code-reviewer')
+
+    // 2. listSessions preserves all delegation, role, artifact provenance, and strict diffPreview fields
+    const listed = await client.listSessions()
+    assert.equal(listed.sessions.length, 1)
+    const parent = listed.sessions[0]!
+    assert.equal(parent.roleId, 'coder')
+    assert.equal(parent.roleName, 'Coder')
+    assert.equal(parent.onAsk, 'prompt')
+    assert.equal(parent.delegationDepth, 0)
+    assert.deepEqual(parent.subagentChildren, [childSummary])
+    assert.equal(parent.pendingPermissions?.[0]?.strict, true)
+    assert.equal(parent.pendingPermissions?.[0]?.diffPreview, sampleDiff)
+    assert.equal(parent.artifactCount, 1)
+    assert.equal(parent.artifacts?.[0]?.originChildSessionId, 'sess-child-1')
+    assert.equal(parent.artifacts?.[0]?.originRoleId, 'code-reviewer')
+
+    // 3. listSessionArtifacts & readSessionArtifact preserve valid originChildSessionId/originRoleId
+    const artifactsRes = await client.listSessionArtifacts('sess-parent-1')
+    assert.equal(artifactsRes.artifacts.length, 2)
+    assert.equal(artifactsRes.artifacts[0]?.originChildSessionId, 'sess-child-1')
+    assert.equal(artifactsRes.artifacts[0]?.originRoleId, 'code-reviewer')
+    assert.equal(artifactsRes.artifacts[1]?.originChildSessionId, 'sess-child-2')
+    assert.equal(artifactsRes.artifacts[1]?.originRoleId, undefined)
+
+    const readArtRes = await client.readSessionArtifact({
+      sessionId: 'sess-parent-1',
+      artifactId: 'art-child-1',
+    })
+    assert.equal(readArtRes.content?.artifact.originChildSessionId, 'sess-child-1')
+    assert.equal(readArtRes.content?.artifact.originRoleId, 'code-reviewer')
+
+    // 4. getSessionEvents preserves top-level metadata, tool_call mcpSemanticKind, permission_request strict/diffPreview, and artifact_update provenance
+    const eventsRes = await client.getSessionEvents({ sessionId: 'sess-parent-1' })
+    assert.equal(eventsRes.roleId, 'coder')
+    assert.equal(eventsRes.roleName, 'Coder')
+    assert.equal(eventsRes.onAsk, 'prompt')
+    assert.equal(eventsRes.delegationDepth, 0)
+    assert.deepEqual(eventsRes.subagentChildren, [childSummary])
+    assert.equal(eventsRes.pendingPermissions?.[0]?.strict, true)
+    assert.equal(eventsRes.pendingPermissions?.[0]?.diffPreview, sampleDiff)
+    assert.equal(eventsRes.artifactCount, 1)
+    assert.equal(eventsRes.artifacts?.[0]?.originChildSessionId, 'sess-child-1')
+    assert.equal(eventsRes.artifacts?.[0]?.originRoleId, 'code-reviewer')
+
+    const toolEv = eventsRes.events[0]
+    assert.equal(toolEv?.kind, 'tool_call')
+    if (toolEv?.kind === 'tool_call') {
+      assert.equal(toolEv.mcpServer, 'metis-agents')
+      assert.equal(toolEv.mcpTool, 'agent_spawn')
+      assert.equal(toolEv.mcpSemanticKind, 'subagent')
+      assert.equal(toolEv.brief, 'Delegate security review')
+      assert.equal(toolEv.startedAtMs, 1700000000500)
+    }
+
+    const permEv = eventsRes.events[1]
+    assert.equal(permEv?.kind, 'permission_request')
+    if (permEv?.kind === 'permission_request') {
+      assert.equal(permEv.strict, true)
+      assert.equal(permEv.capability, 'metis.config')
+      assert.equal(permEv.diffPreview, sampleDiff)
+    }
+
+    const artEv = eventsRes.events[2]
+    assert.equal(artEv?.kind, 'artifact_update')
+    if (artEv?.kind === 'artifact_update') {
+      assert.equal(artEv.artifacts[0]?.originChildSessionId, 'sess-child-1')
+      assert.equal(artEv.artifacts[0]?.originRoleId, 'code-reviewer')
+    }
+
+    // 5. Invalid delegation createSession arguments fail fast before calling transport
+    const callCount = calls.length
+    await assert.rejects(
+      () => client.createSession({ origin: 'user' as 'subagent' }),
+      /invalid session origin/u,
+    )
+    await assert.rejects(
+      () => client.createSession({ parentSessionId: '   ' }),
+      /parentSessionId/u,
+    )
+    await assert.rejects(
+      () => client.createSession({ subagentMode: 'bogus' as 'one-shot' }),
+      /invalid subagentMode/u,
+    )
+    await assert.rejects(() => client.createSession({ delegationDepth: -1 }), /delegationDepth/u)
+    await assert.rejects(() => client.createSession({ delegationDepth: 1.5 }), /delegationDepth/u)
+    await assert.rejects(
+      () => client.createSession({ isDelegatedTurn: 'yes' as unknown as boolean }),
+      /isDelegatedTurn/u,
+    )
+    await assert.rejects(
+      () => client.createSession({ systemPromptAppend: 42 as unknown as string }),
+      /systemPromptAppend/u,
+    )
+    assert.equal(calls.length, callCount)
+  })
+})

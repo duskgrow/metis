@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -27,6 +28,7 @@ import {
   GitBranch,
   GitFork,
   HelpCircle,
+  Image as ImageIcon,
   Lock,
   Pencil,
   Plus,
@@ -42,7 +44,7 @@ import {
   X,
 } from "lucide-react";
 import type { MetisSessionArtifact } from "@metis/protocol/runtime";
-import { useMetisBridge } from "../bridge/context";
+import { MetisBridgeContext, useMetisBridge } from "../bridge/context";
 import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
 import { createMarkdownImageResolver } from "../bridge/markdown-image-resolver";
 import { getVisibleErrorsFromSnapshot } from "../bridge/scoped-error-store";
@@ -93,6 +95,7 @@ import { AssistantBlocks, SystemContextRow } from "./AssistantBlocks";
 import { StreamScrollAnchorContext } from "./CollapsibleSpineBlock";
 import type { FoldSignal } from "./ToolTimeline";
 import {
+  buildSafeImageDataUrl,
   dispatchOpenArtifact,
   findArtifactByQuery,
   getArtifactDisplayTitle,
@@ -579,16 +582,202 @@ function ElapsedTimer({
 
 const MAX_INLINE_ARTIFACT_PILLS = 3;
 
+const SAFE_INLINE_RASTER_IMAGE_MIMES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+]);
+
+export function isSafeInlineRasterImageMime(
+  mimeType: string | null | undefined,
+): boolean {
+  if (typeof mimeType !== "string") return false;
+  const normalized = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return SAFE_INLINE_RASTER_IMAGE_MIMES.has(normalized);
+}
+
+export function InlineImageArtifactCard({
+  sessionId,
+  artifact,
+  hostOffline = false,
+  onOpenLightbox,
+}: {
+  sessionId: string;
+  artifact: MetisSessionArtifact;
+  hostOffline?: boolean;
+  onOpenLightbox?: (img: LightboxImage) => void;
+}) {
+  const bridgeCtx = useContext(MetisBridgeContext);
+  const bridge = bridgeCtx?.bridge;
+  const label = getArtifactDisplayTitle(artifact);
+  const allowInlineRaster = isSafeInlineRasterImageMime(artifact.mimeType);
+  const [dataUrl, setDataUrl] = useState<string | null>(null);
+  const [status, setStatus] = useState<"loading" | "ready" | "fallback">(() =>
+    hostOffline || !bridge || !allowInlineRaster ? "fallback" : "loading",
+  );
+
+  useEffect(() => {
+    if (hostOffline || !bridge || !allowInlineRaster) {
+      setDataUrl(null);
+      setStatus("fallback");
+      return;
+    }
+    let cancelled = false;
+    setStatus("loading");
+    void bridge
+      .readSessionArtifact(sessionId, {
+        artifactId: artifact.id,
+        relativePath: artifact.relativePath,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        const safeUrl =
+          res && isSafeInlineRasterImageMime(res.artifact.mimeType)
+            ? buildSafeImageDataUrl(res.artifact.mimeType, res.content)
+            : null;
+        if (safeUrl) {
+          setDataUrl(safeUrl);
+          setStatus("ready");
+        } else {
+          setDataUrl(null);
+          setStatus("fallback");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDataUrl(null);
+          setStatus("fallback");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    bridge,
+    sessionId,
+    artifact.id,
+    artifact.relativePath,
+    artifact.revision,
+    allowInlineRaster,
+    hostOffline,
+  ]);
+
+  const openInPane = () =>
+    dispatchOpenArtifact({
+      sessionId,
+      artifactId: artifact.id,
+      relativePath: artifact.relativePath,
+    });
+
+  if (status === "ready" && dataUrl) {
+    return (
+      <div
+        className="msg-artifact-image-card"
+        data-testid="assistant-artifact-image-card"
+        data-artifact-id={artifact.id}
+      >
+        <button
+          type="button"
+          className="msg-artifact-image-thumb-btn"
+          title={`点击放大预览 ${label}`}
+          aria-label={`放大预览图片产物 ${label}`}
+          onClick={() => {
+            if (onOpenLightbox) {
+              onOpenLightbox({
+                src: dataUrl,
+                name: label,
+                bytes: artifact.bytes,
+                mediaType: artifact.mimeType,
+              });
+            } else {
+              openInPane();
+            }
+          }}
+        >
+          <img
+            src={dataUrl}
+            alt={label}
+            className="msg-artifact-image-thumb"
+          />
+        </button>
+        <div className="msg-artifact-image-meta">
+          <span className="msg-artifact-image-title" title={artifact.relativePath}>
+            <ImageIcon size={12} aria-hidden="true" />
+            <span className="msg-artifact-pill-name">{label}</span>
+            <span className="msg-artifact-pill-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="msg-artifact-pill-tag">产物</span>
+          </span>
+          <button
+            type="button"
+            className="msg-artifact-image-inspect-btn"
+            title="在产物面板中查看"
+            aria-label={`在产物面板中查看 ${label}`}
+            data-testid="assistant-artifact-image-inspect"
+            onClick={openInPane}
+          >
+            <span>查看</span>
+            <ArrowUpRight size={11} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className={`msg-artifact-pill${status === "loading" ? " loading" : ""}`}
+      title={`${label} · ${artifact.relativePath}`}
+      data-testid="assistant-artifact-pill"
+      data-artifact-id={artifact.id}
+      onClick={openInPane}
+    >
+      <ImageIcon
+        size={12}
+        className="msg-artifact-pill-icon"
+        aria-hidden="true"
+      />
+      <span className="msg-artifact-pill-name">{label}</span>
+      <span className="msg-artifact-pill-sep" aria-hidden="true">
+        ·
+      </span>
+      <span className="msg-artifact-pill-tag">
+        {status === "loading" ? "加载中…" : "产物"}
+      </span>
+      <ArrowUpRight
+        size={11}
+        className="msg-artifact-pill-arrow"
+        aria-hidden="true"
+      />
+    </button>
+  );
+}
+
 export function AssistantArtifactsBar({
   sessionId,
   artifacts,
+  hostOffline = false,
+  onOpenLightbox,
 }: {
   sessionId: string;
   artifacts: readonly MetisSessionArtifact[];
+  hostOffline?: boolean;
+  onOpenLightbox?: (img: LightboxImage) => void;
 }) {
   if (artifacts.length === 0) return null;
-  const visible = artifacts.slice(0, MAX_INLINE_ARTIFACT_PILLS);
-  const overflow = artifacts.length - visible.length;
+  const imageArtifacts = artifacts.filter(
+    (a) => a.kind === "image" && isSafeInlineRasterImageMime(a.mimeType),
+  );
+  const docArtifacts = artifacts.filter(
+    (a) => !(a.kind === "image" && isSafeInlineRasterImageMime(a.mimeType)),
+  );
+  const visibleDocs = docArtifacts.slice(0, MAX_INLINE_ARTIFACT_PILLS);
+  const overflow = docArtifacts.length - visibleDocs.length;
   return (
     <div
       className="msg-artifacts-bar"
@@ -596,7 +785,20 @@ export function AssistantArtifactsBar({
       aria-label="本轮产物文档"
       data-testid="assistant-artifacts-bar"
     >
-      {visible.map((artifact) => {
+      {imageArtifacts.length > 0 && (
+        <div className="msg-artifact-image-grid">
+          {imageArtifacts.map((artifact) => (
+            <InlineImageArtifactCard
+              key={artifact.id}
+              sessionId={sessionId}
+              artifact={artifact}
+              hostOffline={hostOffline}
+              onOpenLightbox={onOpenLightbox}
+            />
+          ))}
+        </div>
+      )}
+      {visibleDocs.map((artifact) => {
         const label = getArtifactDisplayTitle(artifact);
         return (
           <button
@@ -614,11 +816,19 @@ export function AssistantArtifactsBar({
               })
             }
           >
-            <FileText
-              size={12}
-              className="msg-artifact-pill-icon"
-              aria-hidden="true"
-            />
+            {artifact.kind === "image" ? (
+              <ImageIcon
+                size={12}
+                className="msg-artifact-pill-icon"
+                aria-hidden="true"
+              />
+            ) : (
+              <FileText
+                size={12}
+                className="msg-artifact-pill-icon"
+                aria-hidden="true"
+              />
+            )}
             <span className="msg-artifact-pill-name">{label}</span>
             <span className="msg-artifact-pill-sep" aria-hidden="true">
               ·
@@ -3577,6 +3787,8 @@ export function ConversationPane({
                       <AssistantArtifactsBar
                         sessionId={session.id}
                         artifacts={msg.artifacts}
+                        hostOffline={Boolean(hostOffline)}
+                        onOpenLightbox={setLightboxImage}
                       />
                     )}
                     <AssistantFooter
@@ -3984,6 +4196,20 @@ export function ConversationPane({
               void bridge.selectModel(session.hostId, p, m, eff, session.id)
             }
             onPermissionModeChange={handlePermissionModeChange}
+            roles={snapshot.rolesByNode?.[session.hostId]}
+            onSelectRole={
+              bridge.setDraftRole
+                ? (roleId) => bridge.setDraftRole!(session.id, roleId)
+                : undefined
+            }
+            onOpenRoleSettings={
+              onOpenSettings ? () => onOpenSettings("roles") : undefined
+            }
+            onRevokeSessionGrant={
+              bridge.revokeSessionGrant
+                ? (grantId) => bridge.revokeSessionGrant!(session.id, grantId)
+                : undefined
+            }
             onSetConfigOption={
               bridge.setSessionConfigOption
                 ? (configId, value) =>

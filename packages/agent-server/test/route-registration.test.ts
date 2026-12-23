@@ -139,6 +139,7 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.equal(existsSync(join(dir, 'sessions-meta.json')), false)
     assert.equal(existsSync(join(dir, 'host', 'env-settings.json')), false)
     assert.equal(existsSync(join(dir, 'tmp', 'terminal')), false)
+    assert.equal(existsSync(join(dir, 'artifacts')), false)
     // Security invariant (M1): /api/metis/internal/capabilities MUST NOT be registered
     // on the tunneled webServer or fetch routes (always uses dedicated ephemeral 127.0.0.1:0 listener)
     assert.equal(
@@ -155,6 +156,8 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.equal(typeof (ctx as Record<string, unknown>).metisSessionPolicy, 'object')
     assert.equal(typeof (ctx as Record<string, unknown>).metisEnvResolver, 'object')
     assert.equal(typeof (ctx as Record<string, unknown>).metisTerminalService, 'object')
+    assert.equal(typeof (ctx as Record<string, unknown>).metisDelegationService, 'object')
+    assert.equal(typeof (ctx as Record<string, unknown>).metisConfigService, 'object')
   } finally {
     for (const dispose of disposers) dispose()
     if (previousHome === undefined) delete process.env.METIS_HOME
@@ -163,11 +166,12 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
   }
 })
 
-test('apply registers metisEnvResolver, metisTerminalService, and metisSessionPolicy via Cordis ctx.provide when available', () => {
+test('apply registers metisEnvResolver, metisTerminalService, metisDelegationService, metisConfigService, and metisSessionPolicy via Cordis ctx.provide when available', () => {
   const dir = mkdtempSync(join(tmpdir(), 'metis-cordis-provide-'))
   const previousHome = process.env.METIS_HOME
   process.env.METIS_HOME = dir
   const provided = new Map<string, unknown>()
+  const webServerRoutes: Array<{ readonly path: string }> = []
   const disposers: Array<() => void> = []
   const ctx = {
     provide: (name: string, value: unknown) => {
@@ -176,7 +180,11 @@ test('apply registers metisEnvResolver, metisTerminalService, and metisSessionPo
         provided.delete(name)
       }
     },
-    webServer: { register: () => {} },
+    webServer: {
+      register: (route: { path: string }) => {
+        webServerRoutes.push({ path: route.path })
+      },
+    },
     connection: {
       fetch: {
         register: () => {},
@@ -193,6 +201,13 @@ test('apply registers metisEnvResolver, metisTerminalService, and metisSessionPo
     assert.equal(typeof provided.get('metisSessionPolicy'), 'object')
     assert.equal(typeof provided.get('metisEnvResolver'), 'object')
     assert.equal(typeof provided.get('metisTerminalService'), 'object')
+    assert.equal(typeof provided.get('metisDelegationService'), 'object')
+    assert.equal(typeof provided.get('metisConfigService'), 'object')
+    assert.equal(
+      webServerRoutes.some((r) => r.path === INTERNAL_CAPABILITIES_BASE_PATH),
+      false,
+      'internal capabilities bridge MUST NOT be mounted on ctx.webServer',
+    )
   } finally {
     for (const dispose of disposers) dispose()
     if (previousHome === undefined) delete process.env.METIS_HOME

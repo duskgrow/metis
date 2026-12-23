@@ -8,6 +8,7 @@ import {
   parseMetisOnAskPolicy,
   parseMetisSessionGrant,
   stripMcpSyntheticInputKeys,
+  type HostSessionSubagentMode,
   type McpToolAnnotations,
   type MetisCapabilityId,
   type MetisOnAskPolicy,
@@ -16,6 +17,7 @@ import {
   type MetisRoleSpec,
   type MetisSessionGrant,
 } from '@metis/protocol'
+import type { DelegationSessionMeta } from './metis-delegation-service.ts'
 import {
   buildPermissionEvalRequestFromMcpCall,
   evaluateRolePermissionWithBuiltinSemantics,
@@ -31,6 +33,15 @@ export interface PersistedSessionMetaEntry {
   readonly roleId?: string
   readonly onAsk?: MetisOnAskPolicy
   readonly cwd?: string
+  readonly engine?: string
+  readonly origin?: 'subagent'
+  readonly parentSessionId?: string
+  readonly subagentMode?: HostSessionSubagentMode
+  readonly subagentLabel?: string
+  readonly subagentName?: string
+  readonly delegationDepth?: number
+  readonly delegatedRoleId?: string
+  readonly delegatedFromEngine?: string
   readonly workAllowedMcpVerbs?: readonly string[]
   readonly allowWorkspaceWrite?: boolean
   readonly updatedAtMs?: number
@@ -46,7 +57,19 @@ export interface SessionPolicyBinding {
   readonly roleId?: string
   readonly onAsk?: MetisOnAskPolicy
   readonly cwd?: string
+  readonly engine?: string
+  readonly origin?: 'subagent'
+  readonly parentSessionId?: string
+  readonly subagentMode?: HostSessionSubagentMode
+  readonly subagentLabel?: string
+  readonly subagentName?: string
+  readonly delegationDepth?: number
+  readonly delegatedRoleId?: string
+  readonly delegatedFromEngine?: string
+  /** In-memory only: optional Work OS context appended to prompt stack; NEVER persisted. */
   readonly workContext?: string
+  /** In-memory only: optional delegated turn prompt append; NEVER persisted. */
+  readonly systemPromptAppend?: string
   readonly dshWorkPolicy?: MetisHostDshSessionPolicy
 }
 
@@ -54,7 +77,17 @@ export interface BindSessionRoleInput {
   readonly roleId?: string
   readonly onAsk?: MetisOnAskPolicy
   readonly cwd?: string
+  readonly engine?: string
+  readonly origin?: 'subagent'
+  readonly parentSessionId?: string
+  readonly subagentMode?: HostSessionSubagentMode
+  readonly subagentLabel?: string
+  readonly subagentName?: string
+  readonly delegationDepth?: number
+  readonly delegatedRoleId?: string
+  readonly delegatedFromEngine?: string
   readonly workContext?: string
+  readonly systemPromptAppend?: string
   readonly dshWorkPolicy?: MetisHostDshSessionPolicy | null
 }
 
@@ -96,6 +129,7 @@ export interface AgentBaseSessionPolicyProviderLike {
     agent?: { readonly model?: string; readonly session?: unknown },
   ) => readonly { readonly id: string; readonly content: string }[] | undefined
   readonly getDeniedToolNames: (sessionId: string) => readonly string[] | undefined
+  readonly getSessionCapabilities: (sessionId: string) => readonly string[] | undefined
 }
 
 export interface MetisSessionPolicyRegistryOptions {
@@ -105,6 +139,13 @@ export interface MetisSessionPolicyRegistryOptions {
   readonly now?: () => number
   readonly idGen?: () => string
   readonly homeDir?: string
+  /**
+   * When `true` (Phase 2C host runtime), ALWAYS include upstream DSH-only
+   * subagent/workflow tools (`DSH_DELEGATION_DENY_LIST`) in `getDeniedToolNames()`
+   * so DSH uses Metis native delegation (`agent_spawn`/`agent_send`/etc.) exclusively.
+   * Defaults to `false` for backward compatibility with Phase 2A unit tests.
+   */
+  readonly metisDelegationEnabled?: boolean
 }
 
 const DSH_FS_READ_TOOLS = new Set([
@@ -239,16 +280,52 @@ const DSH_DELEGATE_TOOLS = new Set([
   'swarm',
   'team_task_create',
   'team_task_update',
+  'agent_spawn',
 ])
 
 const DSH_MESSAGE_TOOLS = new Set([
   'send_message',
   'list_agents',
   'wait_agent',
+  'interrupt_agent',
   'list_subagent_models',
   'team_task_list',
   'team_task_get',
+  'agent_send',
+  'agent_status',
+  'agent_cancel',
 ])
+
+const DSH_CONFIG_TOOLS = new Set(['config_read', 'config_propose'])
+
+const METIS_DELEGATION_TOOL_NAMES = [
+  'agent_spawn',
+  'agent_send',
+  'agent_status',
+  'agent_cancel',
+] as const
+
+const METIS_CONFIG_TOOL_NAMES = ['config_read', 'config_propose'] as const
+
+const VALID_SUBAGENT_MODES: ReadonlySet<string> = new Set<HostSessionSubagentMode>([
+  'one-shot',
+  'continuable',
+  'external',
+  'unknown',
+])
+
+function parseSubagentModeField(value: unknown): HostSessionSubagentMode | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  return VALID_SUBAGENT_MODES.has(normalized)
+    ? (normalized as HostSessionSubagentMode)
+    : undefined
+}
+
+function parseDelegationDepthField(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) return undefined
+  return value
+}
 
 const DSH_UI_ASK_TOOLS = new Set(['ask_user', 'ask_question', 'request_user_input'])
 const DSH_UI_STEPS_TOOLS = new Set(['todo_write', 'todo_read', 'update_plan', 'update_steps'])
@@ -279,6 +356,7 @@ const DSH_DELEGATION_DENY_LIST = [
   'send_message',
   'list_agents',
   'wait_agent',
+  'interrupt_agent',
   'workflow',
   'team_task_create',
   'team_task_list',
@@ -515,6 +593,7 @@ export class MetisSessionPolicyRegistry {
   private readonly now: () => number
   private readonly idGen: () => string
   private readonly homeDir: string
+  private readonly metisDelegationEnabled: boolean
 
   private loadedFromDisk = false
   private readonly bindings = new Map<string, SessionPolicyBinding>()
@@ -528,6 +607,7 @@ export class MetisSessionPolicyRegistry {
     this.now = options.now ?? (() => Date.now())
     this.idGen = options.idGen ?? (() => randomUUID())
     this.homeDir = options.homeDir ?? homedir()
+    this.metisDelegationEnabled = options.metisDelegationEnabled === true
   }
 
   /**
@@ -572,6 +652,15 @@ export class MetisSessionPolicyRegistry {
         const roleId = optStr(rawEntry.roleId)
         const onAsk = parseMetisOnAskPolicy(rawEntry.onAsk)
         const cwd = optStr(rawEntry.cwd)
+        const engine = optStr(rawEntry.engine)
+        const origin = rawEntry.origin === 'subagent' ? ('subagent' as const) : undefined
+        const parentSessionId = optStr(rawEntry.parentSessionId)
+        const subagentMode = parseSubagentModeField(rawEntry.subagentMode)
+        const subagentLabel = optStr(rawEntry.subagentLabel)
+        const subagentName = optStr(rawEntry.subagentName)
+        const delegationDepth = parseDelegationDepthField(rawEntry.delegationDepth)
+        const delegatedRoleId = optStr(rawEntry.delegatedRoleId)
+        const delegatedFromEngine = optStr(rawEntry.delegatedFromEngine)
         const verbs = Array.isArray(rawEntry.workAllowedMcpVerbs)
           ? rawEntry.workAllowedMcpVerbs.filter(
               (v): v is 'work_query' | 'work_recall' | 'work_signal' | 'work_mutate' =>
@@ -592,12 +681,21 @@ export class MetisSessionPolicyRegistry {
                 allowWorkspaceWrite: allowWorkspaceWrite === true,
               }
             : undefined
-        if (!roleId && !onAsk && !dshWorkPolicy) continue
+        if (!roleId && !onAsk && !dshWorkPolicy && !origin && !parentSessionId) continue
         this.bindings.set(sessionId, {
           sessionId,
           ...(roleId ? { roleId } : {}),
           ...(onAsk ? { onAsk } : {}),
           ...(cwd ? { cwd } : {}),
+          ...(engine ? { engine } : {}),
+          ...(origin ? { origin } : {}),
+          ...(parentSessionId ? { parentSessionId } : {}),
+          ...(subagentMode ? { subagentMode } : {}),
+          ...(subagentLabel ? { subagentLabel } : {}),
+          ...(subagentName ? { subagentName } : {}),
+          ...(delegationDepth !== undefined ? { delegationDepth } : {}),
+          ...(delegatedRoleId ? { delegatedRoleId } : {}),
+          ...(delegatedFromEngine ? { delegatedFromEngine } : {}),
           ...(dshWorkPolicy ? { dshWorkPolicy } : {}),
         })
       }
@@ -614,6 +712,19 @@ export class MetisSessionPolicyRegistry {
         ...(binding.roleId ? { roleId: binding.roleId } : {}),
         ...(binding.onAsk ? { onAsk: binding.onAsk } : {}),
         ...(binding.cwd ? { cwd: binding.cwd } : {}),
+        ...(binding.engine ? { engine: binding.engine } : {}),
+        ...(binding.origin ? { origin: binding.origin } : {}),
+        ...(binding.parentSessionId ? { parentSessionId: binding.parentSessionId } : {}),
+        ...(binding.subagentMode ? { subagentMode: binding.subagentMode } : {}),
+        ...(binding.subagentLabel ? { subagentLabel: binding.subagentLabel } : {}),
+        ...(binding.subagentName ? { subagentName: binding.subagentName } : {}),
+        ...(binding.delegationDepth !== undefined
+          ? { delegationDepth: binding.delegationDepth }
+          : {}),
+        ...(binding.delegatedRoleId ? { delegatedRoleId: binding.delegatedRoleId } : {}),
+        ...(binding.delegatedFromEngine
+          ? { delegatedFromEngine: binding.delegatedFromEngine }
+          : {}),
         ...(binding.dshWorkPolicy
           ? {
               workAllowedMcpVerbs: [...binding.dshWorkPolicy.allowedMcpVerbs],
@@ -637,8 +748,36 @@ export class MetisSessionPolicyRegistry {
     const roleId = input.roleId !== undefined ? optStr(input.roleId) : existing?.roleId
     const onAsk = input.onAsk !== undefined ? input.onAsk : existing?.onAsk
     const cwd = input.cwd !== undefined ? optStr(input.cwd) : existing?.cwd
+    const engine = input.engine !== undefined ? optStr(input.engine) : existing?.engine
+    const origin = input.origin !== undefined ? input.origin : existing?.origin
+    const parentSessionId =
+      input.parentSessionId !== undefined
+        ? optStr(input.parentSessionId)
+        : existing?.parentSessionId
+    const subagentMode =
+      input.subagentMode !== undefined ? input.subagentMode : existing?.subagentMode
+    const subagentLabel =
+      input.subagentLabel !== undefined ? optStr(input.subagentLabel) : existing?.subagentLabel
+    const subagentName =
+      input.subagentName !== undefined ? optStr(input.subagentName) : existing?.subagentName
+    const delegationDepth =
+      input.delegationDepth !== undefined
+        ? parseDelegationDepthField(input.delegationDepth)
+        : existing?.delegationDepth
+    const delegatedRoleId =
+      input.delegatedRoleId !== undefined
+        ? optStr(input.delegatedRoleId)
+        : existing?.delegatedRoleId
+    const delegatedFromEngine =
+      input.delegatedFromEngine !== undefined
+        ? optStr(input.delegatedFromEngine)
+        : existing?.delegatedFromEngine
     const workContext =
       input.workContext !== undefined ? input.workContext : existing?.workContext
+    const systemPromptAppend =
+      input.systemPromptAppend !== undefined
+        ? optStr(input.systemPromptAppend)
+        : existing?.systemPromptAppend
     const dshWorkPolicy =
       input.dshWorkPolicy === null
         ? undefined
@@ -654,7 +793,17 @@ export class MetisSessionPolicyRegistry {
       ...(roleId ? { roleId } : {}),
       ...(onAsk ? { onAsk } : {}),
       ...(cwd ? { cwd } : {}),
+      ...(engine ? { engine } : {}),
+      ...(origin ? { origin } : {}),
+      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(subagentMode ? { subagentMode } : {}),
+      ...(subagentLabel ? { subagentLabel } : {}),
+      ...(subagentName ? { subagentName } : {}),
+      ...(delegationDepth !== undefined ? { delegationDepth } : {}),
+      ...(delegatedRoleId ? { delegatedRoleId } : {}),
+      ...(delegatedFromEngine ? { delegatedFromEngine } : {}),
       ...(workContext !== undefined ? { workContext } : {}),
+      ...(systemPromptAppend !== undefined ? { systemPromptAppend } : {}),
       ...(dshWorkPolicy ? { dshWorkPolicy } : {}),
     }
     this.bindings.set(sessionId, next)
@@ -668,16 +817,18 @@ export class MetisSessionPolicyRegistry {
     const existing = this.bindings.get(sessionId)
     if (policy === null) {
       if (!existing) return
-      if (!existing.roleId && !existing.onAsk && !existing.workContext) {
+      if (
+        !existing.roleId &&
+        !existing.onAsk &&
+        !existing.workContext &&
+        !existing.systemPromptAppend &&
+        !existing.origin &&
+        !existing.parentSessionId
+      ) {
         this.bindings.delete(sessionId)
       } else {
-        this.bindings.set(sessionId, {
-          sessionId,
-          ...(existing.roleId ? { roleId: existing.roleId } : {}),
-          ...(existing.onAsk ? { onAsk: existing.onAsk } : {}),
-          ...(existing.cwd ? { cwd: existing.cwd } : {}),
-          ...(existing.workContext !== undefined ? { workContext: existing.workContext } : {}),
-        })
+        const { dshWorkPolicy: _removed, ...rest } = existing
+        this.bindings.set(sessionId, rest)
       }
       this.persist()
       this.emitPolicyChanged(sessionId)
@@ -685,6 +836,66 @@ export class MetisSessionPolicyRegistry {
     }
 
     this.bindSessionRole(sessionId, { dshWorkPolicy: policy })
+  }
+
+  getSessionMeta(sessionId: string): DelegationSessionMeta | undefined {
+    const binding = this.getSessionBinding(sessionId)
+    if (!binding) return undefined
+    const roleId = binding.roleId ?? binding.delegatedRoleId
+    if (!roleId && !binding.origin && !binding.parentSessionId) return undefined
+    return {
+      sessionId: binding.sessionId,
+      roleId: roleId ?? 'default',
+      ...(binding.cwd ? { cwd: binding.cwd } : {}),
+      ...(binding.engine ? { engine: binding.engine } : {}),
+      ...(binding.origin ? { origin: binding.origin } : {}),
+      ...(binding.parentSessionId ? { parentSessionId: binding.parentSessionId } : {}),
+      ...(binding.subagentMode ? { subagentMode: binding.subagentMode } : {}),
+      ...(binding.subagentLabel ? { subagentLabel: binding.subagentLabel } : {}),
+      ...(binding.subagentName ? { subagentName: binding.subagentName } : {}),
+      ...(binding.delegationDepth !== undefined
+        ? { delegationDepth: binding.delegationDepth }
+        : {}),
+    }
+  }
+
+  listChildSessions(parentSessionId: string): readonly DelegationSessionMeta[] {
+    this.ensureLoaded()
+    const targetParent = optStr(parentSessionId)
+    if (!targetParent) return []
+    const children: DelegationSessionMeta[] = []
+    for (const binding of this.bindings.values()) {
+      if (binding.parentSessionId !== targetParent) continue
+      const meta = this.getSessionMeta(binding.sessionId)
+      if (meta) children.push(meta)
+    }
+    return children
+  }
+
+  recordDelegatedChildMeta(
+    meta: DelegationSessionMeta & { readonly delegatedFromEngine?: string },
+  ): void {
+    const sessionId = optStr(meta.sessionId)
+    if (!sessionId) return
+    this.ensureLoaded()
+    const parentBinding = meta.parentSessionId
+      ? this.bindings.get(meta.parentSessionId)
+      : undefined
+    const delegatedFromEngine =
+      optStr(meta.delegatedFromEngine) ?? optStr(parentBinding?.engine)
+    this.bindSessionRole(sessionId, {
+      roleId: meta.roleId,
+      delegatedRoleId: meta.roleId,
+      ...(meta.cwd !== undefined ? { cwd: meta.cwd } : {}),
+      ...(meta.engine !== undefined ? { engine: meta.engine } : {}),
+      origin: meta.origin ?? 'subagent',
+      ...(meta.parentSessionId !== undefined ? { parentSessionId: meta.parentSessionId } : {}),
+      ...(meta.subagentMode !== undefined ? { subagentMode: meta.subagentMode } : {}),
+      ...(meta.subagentLabel !== undefined ? { subagentLabel: meta.subagentLabel } : {}),
+      ...(meta.subagentName !== undefined ? { subagentName: meta.subagentName } : {}),
+      ...(meta.delegationDepth !== undefined ? { delegationDepth: meta.delegationDepth } : {}),
+      ...(delegatedFromEngine !== undefined ? { delegatedFromEngine } : {}),
+    })
   }
 
   getSessionBinding(sessionId: string): SessionPolicyBinding | undefined {
@@ -1139,6 +1350,93 @@ export class MetisSessionPolicyRegistry {
       return { kind: 'requests', requests: [{ capability: 'media.generate_image' }] }
     }
 
+    if (toolName === 'agent_spawn') {
+      const targetRole = pickStrField(args, ['role', 'roleId', 'agent', 'type', 'TypeName'])
+      return {
+        kind: 'requests',
+        requests: [
+          {
+            capability: 'agents.delegate',
+            mcpServer: 'metis-agents',
+            mcpTool: 'agent_spawn',
+            ...(targetRole ? { targetRole } : {}),
+          },
+        ],
+      }
+    }
+
+    if (toolName === 'agent_send') {
+      const targetRole = pickStrField(args, ['role', 'roleId', 'agent'])
+      return {
+        kind: 'requests',
+        requests: [
+          {
+            capability: 'agents.message',
+            mcpServer: 'metis-agents',
+            mcpTool: 'agent_send',
+            ...(targetRole ? { targetRole } : {}),
+          },
+        ],
+      }
+    }
+
+    if (toolName === 'agent_status' || toolName === 'agent_cancel') {
+      return {
+        kind: 'requests',
+        requests: [
+          {
+            capability: 'agents.message',
+            mcpServer: 'metis-agents',
+            mcpTool: toolName,
+          },
+        ],
+      }
+    }
+
+    if (DSH_CONFIG_TOOLS.has(toolName)) {
+      if (toolName === 'config_read') {
+        return {
+          kind: 'requests',
+          requests: [
+            {
+              capability: 'metis.config',
+              mcpServer: 'metis-config',
+              mcpTool: 'config_read',
+              configOp: 'read',
+            },
+          ],
+        }
+      }
+      const target = pickStrField(args, ['target'])?.toLowerCase()
+      const configOp =
+        target === 'role'
+          ? 'write_role'
+          : target === 'permissions'
+            ? 'write_permissions'
+            : target === 'env'
+              ? 'write_env'
+              : undefined
+      if (!configOp) {
+        return {
+          kind: 'decision',
+          decision: 'deny',
+          reason:
+            'Blocked: config_propose requires valid target ("role" | "permissions" | "env") (fail-closed)',
+        }
+      }
+      return {
+        kind: 'requests',
+        requests: [
+          {
+            capability: 'metis.config',
+            mcpServer: 'metis-config',
+            mcpTool: 'config_propose',
+            configOp,
+          },
+        ],
+      }
+    }
+
     if (DSH_DELEGATE_TOOLS.has(toolName)) {
       const targetRole = pickStrField(args, ['role', 'roleId', 'agent', 'type', 'TypeName'])
       return {
@@ -1225,6 +1523,15 @@ export class MetisSessionPolicyRegistry {
           ...(binding.workContext ? { workContext: binding.workContext } : {}),
           includeIdentity: false,
         })
+        if (binding.systemPromptAppend) {
+          return [
+            ...stack.sections,
+            {
+              id: 'metis-delegation-context',
+              content: binding.systemPromptAppend,
+            },
+          ]
+        }
         return stack.sections
       },
 
@@ -1252,14 +1559,44 @@ export class MetisSessionPolicyRegistry {
         if (!capSet.has('terminal.exec') || binding.dshWorkPolicy?.allowWorkspaceWrite === false) {
           for (const t of DSH_TERMINAL_DENY_LIST) denied.add(t)
         }
-        if (!capSet.has('agents.delegate') || (role.delegation && role.delegation.allow.length === 0)) {
+        const canDelegate =
+          capSet.has('agents.delegate') &&
+          (!role.delegation ||
+            (role.delegation.allow.length > 0 &&
+              (role.delegation.allowedSubagents === undefined ||
+                role.delegation.allowedSubagents.length > 0)))
+        const canMessage = capSet.has('agents.message')
+        if (this.metisDelegationEnabled || !canDelegate) {
           for (const t of DSH_DELEGATION_DENY_LIST) denied.add(t)
+        }
+        if (!canDelegate && !canMessage) {
+          for (const t of METIS_DELEGATION_TOOL_NAMES) denied.add(t)
+        } else {
+          if (!canDelegate) denied.add('agent_spawn')
+          if (!canMessage) denied.add('agent_send')
+        }
+        if (!capSet.has('metis.config')) {
+          for (const t of METIS_CONFIG_TOOL_NAMES) denied.add(t)
         }
         if (!capSet.has('web.search')) {
           for (const t of DSH_WEB_DENY_LIST) denied.add(t)
         }
 
         return denied.size > 0 ? [...denied] : undefined
+      },
+
+      getSessionCapabilities: (sessionId) => {
+        const binding = this.getSessionBinding(sessionId)
+        if (!binding || (!binding.roleId && !binding.dshWorkPolicy)) {
+          return undefined
+        }
+        const role = binding.roleId
+          ? this.roleRegistry.getRole(binding.roleId)
+          : binding.dshWorkPolicy
+            ? synthesizeWorkFallbackRole(binding.dshWorkPolicy, this.roleRegistry)
+            : undefined
+        if (!role) return []
+        return [...role.capabilities]
       },
     }
   }

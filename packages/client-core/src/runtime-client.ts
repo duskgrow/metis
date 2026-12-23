@@ -20,6 +20,7 @@ import {
   parseMetisEnvSettings,
   parseMetisEnvShellSource,
   parseMetisGlobalPermissionBaseline,
+  parseMetisMcpSemanticKind,
   parseMetisNoticeSeverity,
   parseMetisOnAskPolicy,
   parseMetisPlanEntryPriority,
@@ -1319,6 +1320,10 @@ function normalizePendingPermissions(raw: unknown): HostPendingPermissionSummary
       typeof item.capability === 'string' && isValidMetisCapabilityId(item.capability)
         ? item.capability
         : undefined
+    const diffPreview =
+      typeof item.diffPreview === 'string' && item.diffPreview.length > 0
+        ? item.diffPreview
+        : undefined
     out.push({
       requestId,
       toolName,
@@ -1331,6 +1336,7 @@ function normalizePendingPermissions(raw: unknown): HostPendingPermissionSummary
       ...(createdAtMs !== undefined ? { createdAtMs } : {}),
       ...(strict !== undefined ? { strict } : {}),
       ...(capability !== undefined ? { capability } : {}),
+      ...(diffPreview !== undefined ? { diffPreview } : {}),
     })
   }
   return out
@@ -1482,12 +1488,21 @@ function normalizeSubagentChildren(raw: unknown): HostSubagentChildSummary[] | u
     const createdAt = finiteNumber(item.createdAt)
     const label = nonEmptyString(item.label)
     const name = nonEmptyString(item.name)
+    const delegationDepth = nonNegativeInt(item.delegationDepth)
+    const roleId =
+      typeof item.roleId === 'string' && isValidRoleId(item.roleId) ? item.roleId : undefined
+    const roleName = nonEmptyString(item.roleName)
+    const onAsk = parseMetisOnAskPolicy(item.onAsk)
     out.push({
       id,
       ...(createdAt !== undefined ? { createdAt } : {}),
       mode,
       ...(label !== undefined ? { label } : {}),
       ...(name !== undefined ? { name } : {}),
+      ...(delegationDepth !== undefined ? { delegationDepth } : {}),
+      ...(roleId !== undefined ? { roleId } : {}),
+      ...(roleName !== undefined ? { roleName } : {}),
+      ...(onAsk !== undefined ? { onAsk } : {}),
     })
   }
   return out
@@ -1563,6 +1578,11 @@ function normalizeSessionArtifact(
   const bytes = nonNegativeInt(value.bytes) ?? 0
   const updatedAtMs = finiteNumber(value.updatedAtMs) ?? 0
   const revision = nonEmptyString(value.revision) ?? `${updatedAtMs}:${bytes}`
+  const originChildSessionId = nonEmptyString(value.originChildSessionId)
+  const originRoleId =
+    typeof value.originRoleId === 'string' && isValidRoleId(value.originRoleId)
+      ? value.originRoleId
+      : undefined
 
   return {
     id,
@@ -1578,6 +1598,8 @@ function normalizeSessionArtifact(
     updatedAtMs,
     revision,
     source,
+    ...(originChildSessionId !== undefined ? { originChildSessionId } : {}),
+    ...(originRoleId !== undefined ? { originRoleId } : {}),
   }
 }
 
@@ -1647,6 +1669,7 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
   const roleId =
     typeof value.roleId === 'string' && isValidRoleId(value.roleId) ? value.roleId : undefined
   const roleName = nonEmptyString(value.roleName)
+  const onAsk = parseMetisOnAskPolicy(value.onAsk)
   const sessionGrants = normalizeSessionGrantsList(value.sessionGrants)
   const lastSeq = nonNegativeInt(value.lastSeq)
   const asOfSeq = nonNegativeInt(value.asOfSeq)
@@ -1670,6 +1693,7 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
       : undefined
   const subagentLabel = nonEmptyString(value.subagentLabel)
   const subagentName = nonEmptyString(value.subagentName)
+  const delegationDepth = nonNegativeInt(value.delegationDepth)
   const subagentCanCancel =
     typeof value.subagentCanCancel === 'boolean' ? value.subagentCanCancel : undefined
   const subagentTiming = normalizeSubagentTiming(value.subagentTiming)
@@ -1713,6 +1737,7 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
     ...(permissionMode !== undefined ? { permissionMode } : {}),
     ...(roleId !== undefined ? { roleId } : {}),
     ...(roleName !== undefined ? { roleName } : {}),
+    ...(onAsk !== undefined ? { onAsk } : {}),
     ...(sessionGrants !== undefined ? { sessionGrants } : {}),
     ...(lastSeq !== undefined ? { lastSeq } : {}),
     ...(asOfSeq !== undefined ? { asOfSeq } : {}),
@@ -1728,6 +1753,7 @@ function normalizeSessionSummary(value: unknown): HostSessionSummary | undefined
     ...(subagentMode !== undefined ? { subagentMode } : {}),
     ...(subagentLabel !== undefined ? { subagentLabel } : {}),
     ...(subagentName !== undefined ? { subagentName } : {}),
+    ...(delegationDepth !== undefined ? { delegationDepth } : {}),
     ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
     ...(subagentTiming !== undefined ? { subagentTiming } : {}),
     ...(subagentChildren !== undefined ? { subagentChildren } : {}),
@@ -2091,6 +2117,8 @@ function normalizeMetisSessionEvent(
           : 'running'
       const toolKind = parseMetisToolKind(raw.toolKind) ?? nonEmptyString(raw.toolKind)
       const summary = typeof raw.summary === 'string' ? raw.summary : undefined
+      const brief = nonEmptyString(raw.brief)
+      const startedAtMs = finiteNumber(raw.startedAtMs)
       const inputPreview = typeof raw.inputPreview === 'string' ? raw.inputPreview : undefined
       const outputPreview = typeof raw.outputPreview === 'string' ? raw.outputPreview : undefined
       const outputTail =
@@ -2108,6 +2136,7 @@ function normalizeMetisSessionEvent(
       const command = nonEmptyString(raw.command)
       const mcpServer = nonEmptyString(raw.mcpServer)
       const mcpTool = nonEmptyString(raw.mcpTool)
+      const mcpSemanticKind = parseMetisMcpSemanticKind(raw.mcpSemanticKind)
       const parentToolCallId = nonEmptyString(raw.parentToolCallId)
       const isSubagent = typeof raw.isSubagent === 'boolean' ? raw.isSubagent : undefined
       const childSessionId = nonEmptyString(raw.childSessionId)
@@ -2120,6 +2149,8 @@ function normalizeMetisSessionEvent(
         name,
         ...(toolKind !== undefined ? { toolKind } : {}),
         ...(summary !== undefined ? { summary } : {}),
+        ...(brief !== undefined ? { brief } : {}),
+        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
         status,
         ...(inputPreview !== undefined ? { inputPreview } : {}),
         ...(outputPreview !== undefined ? { outputPreview } : {}),
@@ -2135,6 +2166,7 @@ function normalizeMetisSessionEvent(
         ...(command !== undefined ? { command } : {}),
         ...(mcpServer !== undefined ? { mcpServer } : {}),
         ...(mcpTool !== undefined ? { mcpTool } : {}),
+        ...(mcpSemanticKind !== undefined ? { mcpSemanticKind } : {}),
         ...(parentToolCallId !== undefined ? { parentToolCallId } : {}),
         ...(isSubagent !== undefined ? { isSubagent } : {}),
         ...(childSessionId !== undefined ? { childSessionId } : {}),
@@ -2157,6 +2189,10 @@ function normalizeMetisSessionEvent(
         typeof raw.capability === 'string' && isValidMetisCapabilityId(raw.capability)
           ? raw.capability
           : undefined
+      const diffPreview =
+        typeof raw.diffPreview === 'string' && raw.diffPreview.length > 0
+          ? raw.diffPreview
+          : undefined
       const options = normalizePermissionOptions(raw.options)
       return {
         ...base,
@@ -2168,6 +2204,7 @@ function normalizeMetisSessionEvent(
         ...(risk !== undefined ? { risk } : {}),
         ...(strict !== undefined ? { strict } : {}),
         ...(capability !== undefined ? { capability } : {}),
+        ...(diffPreview !== undefined ? { diffPreview } : {}),
         ...(options !== undefined ? { options } : {}),
       }
     }
@@ -2538,6 +2575,11 @@ function normalizeSessionEventsResponse(
   const hasMore = Boolean(raw.hasMore)
   const state = parseHostSessionState(raw.state)
   const permissionMode = parseHostPermissionMode(raw.permissionMode)
+  const roleId =
+    typeof raw.roleId === 'string' && isValidRoleId(raw.roleId) ? raw.roleId : undefined
+  const roleName = nonEmptyString(raw.roleName)
+  const onAsk = parseMetisOnAskPolicy(raw.onAsk)
+  const delegationDepth = nonNegativeInt(raw.delegationDepth)
   const model = nonEmptyString(raw.model)
   const effort = nonEmptyString(raw.effort)
   const title = nonEmptyString(raw.title)
@@ -2577,6 +2619,9 @@ function normalizeSessionEventsResponse(
     ...(truncated !== undefined ? { truncated } : {}),
     ...(state !== undefined ? { state } : {}),
     ...(permissionMode !== undefined ? { permissionMode } : {}),
+    ...(roleId !== undefined ? { roleId } : {}),
+    ...(roleName !== undefined ? { roleName } : {}),
+    ...(onAsk !== undefined ? { onAsk } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
     ...(title !== undefined ? { title } : {}),
@@ -2593,6 +2638,7 @@ function normalizeSessionEventsResponse(
     ...(subagentTiming !== undefined ? { subagentTiming } : {}),
     ...(subagentLabel !== undefined ? { subagentLabel } : {}),
     ...(subagentName !== undefined ? { subagentName } : {}),
+    ...(delegationDepth !== undefined ? { delegationDepth } : {}),
     ...(subagentCanCancel !== undefined ? { subagentCanCancel } : {}),
     ...(artifactCount !== undefined ? { artifactCount } : {}),
     ...(artifacts !== undefined ? { artifacts } : {}),
@@ -3207,6 +3253,54 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
       if (req.isWorktree !== undefined) payload.isWorktree = req.isWorktree
       if (req.mainRepoRoot !== undefined) payload.mainRepoRoot = req.mainRepoRoot
       if (req.branch !== undefined) payload.branch = req.branch
+      if (req.origin !== undefined) {
+        if (req.origin !== 'subagent') {
+          throw new Error(`metis-client: invalid session origin "${String(req.origin)}"`)
+        }
+        payload.origin = req.origin
+      }
+      if (req.parentSessionId !== undefined) {
+        const parentSessionId = nonEmptyString(req.parentSessionId)
+        if (!parentSessionId) {
+          throw new Error('metis-client: createSession parentSessionId must be a non-empty string')
+        }
+        payload.parentSessionId = parentSessionId
+      }
+      if (req.subagentMode !== undefined) {
+        if (
+          typeof req.subagentMode !== 'string' ||
+          !SESSION_SUBAGENT_MODES.has(req.subagentMode)
+        ) {
+          throw new Error(`metis-client: invalid subagentMode "${String(req.subagentMode)}"`)
+        }
+        payload.subagentMode = req.subagentMode
+      }
+      if (req.subagentLabel !== undefined) payload.subagentLabel = req.subagentLabel
+      if (req.subagentName !== undefined) payload.subagentName = req.subagentName
+      if (req.delegationDepth !== undefined) {
+        if (
+          typeof req.delegationDepth !== 'number' ||
+          !Number.isInteger(req.delegationDepth) ||
+          req.delegationDepth < 0
+        ) {
+          throw new Error(
+            'metis-client: createSession delegationDepth must be a non-negative finite integer',
+          )
+        }
+        payload.delegationDepth = req.delegationDepth
+      }
+      if (req.isDelegatedTurn !== undefined) {
+        if (typeof req.isDelegatedTurn !== 'boolean') {
+          throw new Error('metis-client: createSession isDelegatedTurn must be a boolean')
+        }
+        payload.isDelegatedTurn = req.isDelegatedTurn
+      }
+      if (req.systemPromptAppend !== undefined) {
+        if (typeof req.systemPromptAppend !== 'string') {
+          throw new Error('metis-client: createSession systemPromptAppend must be a string')
+        }
+        payload.systemPromptAppend = req.systemPromptAppend
+      }
 
       const raw = await transport.fetchJson(METIS_RUNTIME_ROUTES.sessions, jsonPostInit(payload))
       assertNotErrorResponse(raw, 'createSession')

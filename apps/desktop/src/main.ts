@@ -11,6 +11,7 @@ export * from './stream-coalescer.js'
 export * from './native-ipc.js'
 export * from './node-rpc-adapter.js'
 export * from './node-rpc-auth.js'
+export { NodeWaterfallRegistry } from './node-rpc-waterfall.js'
 export {
   DEFAULT_FIRST_STREAM_FRAME_TIMEOUT_MS,
   NodeStreamManager,

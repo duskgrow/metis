@@ -135,7 +135,16 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     await page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first().click()
     await page.locator('.composer-textarea').waitFor({ state: 'visible', timeout: 5000 })
 
-    // 1. Composer focus via keyboard ('i')
+    // 1. Composer focus via keyboard ('i') + Role Selector & Session Grants chips
+    await page.locator('[data-testid="role-picker-trigger"]').waitFor({ state: 'visible', timeout: 5000 })
+    const grantsTrigger = page.locator('[data-testid="session-grants-trigger"]')
+    await grantsTrigger.waitFor({ state: 'visible', timeout: 5000 })
+    await grantsTrigger.click()
+    const grantsPop = page.locator('[data-testid="session-grants-popover"]')
+    await grantsPop.waitFor({ state: 'visible', timeout: 5000 })
+    await page.keyboard.press('Escape')
+    await grantsPop.waitFor({ state: 'hidden', timeout: 5000 })
+
     await page.keyboard.press('i')
     const focusInfo = await page.evaluate(() => {
       const ta = document.querySelector('.composer-textarea'), rect = document.querySelector('.composer-card')?.getBoundingClientRect()
@@ -210,6 +219,14 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     if (readyCount < 1) assertions.push(`settings expected ready models at top, got ${readyCount}`)
     const customBtn = settings.locator('button', { hasText: '自定义 Provider' }), customForm = settings.locator('[data-testid="custom-provider-form"]')
     await customBtn.click(); await customForm.waitFor({ state: 'visible', timeout: 5000 }); await customBtn.click(); await customForm.waitFor({ state: 'hidden', timeout: 5000 })
+    await settings.locator('.settings-nav-item', { hasText: '角色与权限' }).click()
+    await settings.locator('[data-testid="settings-roles-tab"]').waitFor({ state: 'visible', timeout: 5000 })
+    const rolesOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
+    if (rolesOverflow) assertions.push('horizontal overflow detected on Settings 角色与权限 tab')
+    await settings.locator('.settings-nav-item', { hasText: /^环境$/ }).click()
+    await settings.locator('[data-testid="settings-environment-tab"]').waitFor({ state: 'visible', timeout: 5000 })
+    const envOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
+    if (envOverflow) assertions.push('horizontal overflow detected on Settings 环境 tab')
     await settings.locator('.settings-nav-item', { hasText: '外观' }).click(); await settings.locator('button', { hasText: '110%' }).click()
     await sb.locator('.sb-zoom-badge', { hasText: '110%' }).waitFor({ state: 'visible', timeout: 5000 }); await settings.locator('button', { hasText: '100%' }).click()
     await settings.locator('.settings-nav-item', { hasText: /^节点$/ }).click(); await settings.locator('button', { hasText: '隐藏' }).first().click()

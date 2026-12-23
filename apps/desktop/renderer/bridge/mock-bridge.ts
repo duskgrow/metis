@@ -12,6 +12,9 @@ import {
 import {
   buildBaseWorktreesByRepo,
   buildFixtureSnapshot,
+  buildMockEnvSettings,
+  DEFAULT_MOCK_PERMISSIONS_BASELINE,
+  DEFAULT_MOCK_ROLES,
   mockCommandsForSession,
 } from "./mock-fixtures";
 import { createMockWorkActions } from "./mock-work";
@@ -278,11 +281,25 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         opts?.pendingWorkId && opts.pendingWorkId.trim().length > 0
           ? opts.pendingWorkId
           : undefined;
+      const initialRoleId =
+        opts?.roleId?.trim() ||
+        (prevDraft && prevDraft.hostId === host.id ? prevDraft.roleId : undefined);
+      const matchedRole = initialRoleId
+        ? (state.rolesByNode?.[host.id] ?? []).find(
+            (r) => r.id === initialRoleId,
+          )
+        : undefined;
+      const initialOnAsk =
+        opts?.onAsk ??
+        (prevDraft && prevDraft.hostId === host.id ? prevDraft.onAsk : undefined);
       const draft: SessionItem = {
         ...base,
         ...(mainRepoRoot ? { mainRepoRoot } : {}),
         isDraft: true,
         ...(pendingWorkId ? { pendingWorkId } : {}),
+        ...(initialRoleId ? { roleId: initialRoleId } : {}),
+        ...(matchedRole?.name ? { roleName: matchedRole.name } : {}),
+        ...(initialOnAsk ? { onAsk: initialOnAsk } : {}),
         title: "新会话",
         updatedLabel: "草稿",
         draftGit,
@@ -327,6 +344,13 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       const selectedProvider = modelSelection?.provider?.trim() || undefined;
       const selectedModel = modelSelection?.model?.trim() || undefined;
       const selectedEffort = modelSelection?.effort?.trim() || undefined;
+      const selectedRoleId = modelSelection?.roleId?.trim() || undefined;
+      const selectedOnAsk = modelSelection?.onAsk;
+      const matchedRole = selectedRoleId
+        ? (state.rolesByNode?.[host.id] ?? []).find(
+            (r) => r.id === selectedRoleId,
+          )
+        : undefined;
       const providerChanged =
         selectedProvider !== undefined && selectedProvider !== base.provider;
       const nextProvider = selectedProvider ?? base.provider;
@@ -352,6 +376,9 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         ...(nextProvider ? { provider: nextProvider } : {}),
         ...(nextModel ? { model: nextModel } : {}),
         ...(nextEffort ? { effort: nextEffort } : {}),
+        ...(selectedRoleId ? { roleId: selectedRoleId } : {}),
+        ...(matchedRole?.name ? { roleName: matchedRole.name } : {}),
+        ...(selectedOnAsk ? { onAsk: selectedOnAsk } : {}),
         ...(nextProvider?.startsWith("acp:")
           ? { engineLabel: nextProvider.slice("acp:".length) }
           : {}),
@@ -383,6 +410,17 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       const normalized = normalizeAdditionalDirectories(dirs, primaryCwd);
       state.draftSession.draftAdditionalDirectories =
         normalized.length > 0 ? normalized : undefined;
+      emit();
+    },
+    setDraftRole(sessionId, roleId) {
+      if (!state.draftSession || state.draftSession.id !== sessionId) return;
+      const trimmed = roleId.trim();
+      if (!trimmed) return;
+      const matched = (state.rolesByNode?.[state.draftSession.hostId] ?? []).find(
+        (r) => r.id === trimmed,
+      );
+      state.draftSession.roleId = trimmed;
+      state.draftSession.roleName = matched?.name ?? trimmed;
       emit();
     },
     async renameSession(sessionId, title) {
@@ -1362,6 +1400,14 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       if (session) {
         session.updatedLabel = "刚刚";
         if (opts?.model) session.model = opts.model;
+        if (opts?.roleId) {
+          session.roleId = opts.roleId;
+          const hit = (state.rolesByNode?.[session.hostId] ?? []).find(
+            (r) => r.id === opts.roleId,
+          );
+          if (hit) session.roleName = hit.name;
+        }
+        if (opts?.onAsk) session.onAsk = opts.onAsk;
         if (
           opts?.permissionPreset &&
           !(
@@ -1523,6 +1569,134 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         emit();
       }
       return { ok: true };
+    },
+    async listRoles(nodeId) {
+      if (!state.rolesByNode) state.rolesByNode = {};
+      if (!state.rolesByNode[nodeId]) {
+        state.rolesByNode[nodeId] = DEFAULT_MOCK_ROLES.map((r) => ({ ...r }));
+      }
+      const roles = state.rolesByNode[nodeId]!.map((r) => ({ ...r }));
+      return { ok: true, roles, supported: true };
+    },
+    async saveRole(nodeId, input) {
+      if (!input.spec) {
+        return { ok: false, error: "缺少角色配置" };
+      }
+      const saved = { ...input.spec, source: "user" as const };
+      if (!state.rolesByNode) state.rolesByNode = {};
+      const existing = state.rolesByNode[nodeId] ?? [
+        ...DEFAULT_MOCK_ROLES.map((r) => ({ ...r })),
+      ];
+      const idx = existing.findIndex((r) => r.id === saved.id);
+      state.rolesByNode[nodeId] =
+        idx >= 0
+          ? existing.map((r, i) => (i === idx ? saved : r))
+          : [...existing, saved];
+      emit();
+      return { ok: true, role: saved, markdown: "" };
+    },
+    async deleteRole(nodeId, roleId) {
+      if (!state.rolesByNode) state.rolesByNode = {};
+      const builtin = DEFAULT_MOCK_ROLES.find((r) => r.id === roleId);
+      if (builtin) {
+        state.rolesByNode[nodeId] = (state.rolesByNode[nodeId] ?? []).map((r) =>
+          r.id === roleId ? { ...builtin } : r,
+        );
+        emit();
+        return { ok: true, id: roleId, revertedToBuiltin: true };
+      }
+      state.rolesByNode[nodeId] = (state.rolesByNode[nodeId] ?? []).filter(
+        (r) => r.id !== roleId,
+      );
+      emit();
+      return { ok: true, id: roleId, revertedToBuiltin: false };
+    },
+    async getPermissionsBaseline(nodeId) {
+      if (!state.permissionsBaselineByNode) {
+        state.permissionsBaselineByNode = {};
+      }
+      if (!state.permissionsBaselineByNode[nodeId]) {
+        state.permissionsBaselineByNode[nodeId] = structuredClone(
+          DEFAULT_MOCK_PERMISSIONS_BASELINE,
+        );
+      }
+      return {
+        ok: true,
+        baseline: structuredClone(state.permissionsBaselineByNode[nodeId]!),
+        supported: true,
+      };
+    },
+    async savePermissionsBaseline(nodeId, baseline) {
+      if (!state.permissionsBaselineByNode) {
+        state.permissionsBaselineByNode = {};
+      }
+      state.permissionsBaselineByNode[nodeId] = structuredClone(baseline);
+      emit();
+      return { ok: true, baseline: structuredClone(baseline) };
+    },
+    async getEnvSettings(nodeId) {
+      if (!state.envSettingsByNode) state.envSettingsByNode = {};
+      if (!state.envSettingsByNode[nodeId]) {
+        state.envSettingsByNode[nodeId] = buildMockEnvSettings(nodeId);
+      }
+      return {
+        ok: true,
+        data: structuredClone(state.envSettingsByNode[nodeId]!),
+        supported: true,
+      };
+    },
+    async saveEnvSettings(nodeId, patch) {
+      if (!state.envSettingsByNode) state.envSettingsByNode = {};
+      const prev =
+        state.envSettingsByNode[nodeId] ?? buildMockEnvSettings(nodeId);
+      const nextShell =
+        patch.shell !== undefined ? patch.shell.trim() || "auto" : prev.settings.shell;
+      const nextDirenv =
+        patch.direnv?.enabled !== undefined
+          ? patch.direnv.enabled
+          : prev.settings.direnv.enabled;
+      const next: typeof prev = {
+        ...prev,
+        settings: {
+          schemaVersion: 1,
+          shell: nextShell,
+          direnv: { enabled: nextDirenv },
+        },
+        shell: {
+          ...prev.shell,
+          configured: nextShell,
+          resolved: nextShell === "auto" ? prev.shell.resolved || "/bin/zsh" : nextShell,
+          source: nextShell === "auto" ? "env" : "override",
+        },
+        direnv: {
+          ...prev.direnv,
+          mode: nextDirenv,
+        },
+      };
+      state.envSettingsByNode[nodeId] = next;
+      emit();
+      return { ok: true, data: structuredClone(next) };
+    },
+    async listSessionGrants(sessionId) {
+      const target = state.sessions.find((s) => s.id === sessionId);
+      return {
+        ok: true,
+        grants: target?.sessionGrants ? target.sessionGrants.map((g) => ({ ...g })) : [],
+        supported: true,
+      };
+    },
+    async revokeSessionGrant(sessionId, grantId) {
+      const target = state.sessions.find((s) => s.id === sessionId);
+      if (!target) return { ok: false, grants: [], error: "未找到对应会话" };
+      const prev = target.sessionGrants ?? [];
+      const next = grantId ? prev.filter((g) => g.id !== grantId) : [];
+      target.sessionGrants = next.map((g) => ({ ...g }));
+      emit();
+      return {
+        ok: true,
+        revoked: next.length !== prev.length,
+        grants: next.map((g) => ({ ...g })),
+      };
     },
     async listSessionArtifacts(sessionId) {
       const target =

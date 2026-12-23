@@ -19,9 +19,17 @@ import type {
   HostSessionQuestionReplyResponse,
   HostSessionRewindResponse,
   HostSessionsListResponse,
+  MetisDirenvMode,
   MetisElicitationAction,
+  MetisEnvSettingsResponse,
+  MetisGlobalPermissionBaseline,
+  MetisOnAskPolicy,
   MetisPromptContentPart,
   MetisPromptResourceLink,
+  MetisRoleSpec,
+  MetisSessionGrant,
+  MetisShellSetting,
+  MetisUpdateEnvSettingsRequest,
   SlashCommandExecuteResult,
   SlashCommandListResponse,
   WorkActionRequest,
@@ -193,6 +201,17 @@ export const METIS_IPC_CHANNELS = {
   runtimeSessionRewind: "metis:runtime:sessionRewind",
   runtimeSessionArtifactsList: "metis:runtime:sessionArtifactsList",
   runtimeSessionArtifactRead: "metis:runtime:sessionArtifactRead",
+  runtimeRolesList: "metis:runtime:rolesList",
+  runtimeRoleGet: "metis:runtime:roleGet",
+  runtimeRoleSave: "metis:runtime:roleSave",
+  runtimeRoleDelete: "metis:runtime:roleDelete",
+  runtimePermissionsGet: "metis:runtime:permissionsGet",
+  runtimePermissionsSave: "metis:runtime:permissionsSave",
+  runtimeEnvSettingsGet: "metis:runtime:envSettingsGet",
+  runtimeEnvSettingsSave: "metis:runtime:envSettingsSave",
+  runtimeSessionGrantsList: "metis:runtime:sessionGrantsList",
+  runtimeSessionGrantAdd: "metis:runtime:sessionGrantAdd",
+  runtimeSessionGrantRevoke: "metis:runtime:sessionGrantRevoke",
 
   chatHistory: "metis:chat:history",
   chatSend: "metis:chat:send",
@@ -542,6 +561,8 @@ export interface SessionCreateRequest extends NodeScopedRequest {
   readonly model?: string;
   readonly reasoningEffort?: string;
   readonly permissionMode?: SessionPermissionMode;
+  readonly roleId?: string;
+  readonly onAsk?: MetisOnAskPolicy;
   readonly agentPreset?: string;
   readonly additionalDirectories?: readonly string[];
   readonly mcpServerNames?: readonly string[];
@@ -606,6 +627,40 @@ export type RuntimeSessionArtifactsListRequest = SessionScopedRequest;
 export interface RuntimeSessionArtifactReadRequest extends SessionScopedRequest {
   readonly artifactId?: string;
   readonly relativePath?: string;
+}
+export interface RuntimeRoleGetRequest extends NodeScopedRequest {
+  readonly id: string;
+}
+export interface RuntimeRoleSaveRequest extends NodeScopedRequest {
+  readonly spec?: MetisRoleSpec;
+  readonly markdown?: string;
+}
+export interface RuntimeRoleDeleteRequest extends NodeScopedRequest {
+  readonly id: string;
+}
+export interface RuntimePermissionsSaveRequest extends NodeScopedRequest {
+  readonly baseline: MetisGlobalPermissionBaseline;
+}
+export interface RuntimeEnvSettingsGetRequest extends NodeScopedRequest {
+  readonly cwd?: string;
+}
+export interface RuntimeEnvSettingsSaveRequest
+  extends NodeScopedRequest,
+    MetisUpdateEnvSettingsRequest {
+  readonly patch?: MetisUpdateEnvSettingsRequest;
+  readonly shell?: MetisShellSetting;
+  readonly direnv?: { readonly enabled?: MetisDirenvMode };
+  readonly cwd?: string;
+}
+export type RuntimeSessionGrantsListRequest = SessionScopedRequest;
+export interface RuntimeSessionGrantAddRequest extends SessionScopedRequest {
+  readonly grant: Omit<MetisSessionGrant, "id" | "createdAt"> & {
+    readonly id?: string;
+    readonly createdAt?: string;
+  };
+}
+export interface RuntimeSessionGrantRevokeRequest extends SessionScopedRequest {
+  readonly grantId?: string;
 }
 export interface RuntimeQuotaRefreshRequest extends NodeScopedRequest {
   readonly sourceKey?: string;
@@ -1289,6 +1344,74 @@ export interface MetisDesktopBridge {
     sessionArtifactRead(
       req: RuntimeSessionArtifactReadRequest,
     ): Promise<IpcResult<HostSessionArtifactReadResponse>>;
+    rolesList(
+      req: NodeScopedRequest,
+    ): Promise<
+      IpcResult<{
+        readonly roles: readonly MetisRoleSpec[];
+        readonly supported?: boolean;
+      }>
+    >;
+    roleGet(
+      req: RuntimeRoleGetRequest,
+    ): Promise<IpcResult<{ readonly role: MetisRoleSpec; readonly markdown: string }>>;
+    roleSave(
+      req: RuntimeRoleSaveRequest,
+    ): Promise<IpcResult<{ readonly role: MetisRoleSpec; readonly markdown: string }>>;
+    roleDelete(
+      req: RuntimeRoleDeleteRequest,
+    ): Promise<
+      IpcResult<{
+        readonly deleted: true;
+        readonly id: string;
+        readonly revertedToBuiltin: boolean;
+      }>
+    >;
+    permissionsGet(
+      req: NodeScopedRequest,
+    ): Promise<
+      IpcResult<{
+        readonly baseline: MetisGlobalPermissionBaseline;
+        readonly supported?: boolean;
+      }>
+    >;
+    permissionsSave(
+      req: RuntimePermissionsSaveRequest,
+    ): Promise<IpcResult<{ readonly baseline: MetisGlobalPermissionBaseline }>>;
+    envSettingsGet(
+      req: RuntimeEnvSettingsGetRequest,
+    ): Promise<IpcResult<MetisEnvSettingsResponse & { readonly supported?: boolean }>>;
+    envSettingsSave(
+      req: RuntimeEnvSettingsSaveRequest,
+    ): Promise<IpcResult<MetisEnvSettingsResponse>>;
+    sessionGrantsList(
+      req: RuntimeSessionGrantsListRequest,
+    ): Promise<
+      IpcResult<{
+        readonly sessionId: string;
+        readonly grants: readonly MetisSessionGrant[];
+        readonly supported?: boolean;
+      }>
+    >;
+    sessionGrantAdd(
+      req: RuntimeSessionGrantAddRequest,
+    ): Promise<
+      IpcResult<{
+        readonly sessionId: string;
+        readonly grant: MetisSessionGrant;
+        readonly grants: readonly MetisSessionGrant[];
+      }>
+    >;
+    sessionGrantRevoke(
+      req: RuntimeSessionGrantRevokeRequest,
+    ): Promise<
+      IpcResult<{
+        readonly sessionId: string;
+        readonly revoked: boolean;
+        readonly grants: readonly MetisSessionGrant[];
+        readonly supported?: boolean;
+      }>
+    >;
   };
   readonly chat: {
     history(req: ChatHistoryRequest): RpcRes;

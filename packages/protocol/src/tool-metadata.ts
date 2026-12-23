@@ -97,6 +97,10 @@ export const SUBAGENT_TOOL_NAMES: ReadonlySet<string> = new Set([
   'dispatch_agent',
   'agent',
   'task',
+  'agent_spawn',
+  'agent_send',
+  'agent_status',
+  'agent_cancel',
 ])
 
 export const FETCH_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -340,11 +344,19 @@ export const METIS_TERMINAL_MCP_SERVER = 'metis-terminal' as const
 /** Canonical MCP server name for the Metis built-in search runtime. */
 export const METIS_SEARCH_MCP_SERVER = 'metis-search' as const
 
+/** Canonical MCP server name for the Metis built-in subagent delegation runtime. */
+export const METIS_AGENTS_MCP_SERVER = 'metis-agents' as const
+
+/** Canonical MCP server name for the Metis built-in config management runtime. */
+export const METIS_CONFIG_MCP_SERVER = 'metis-config' as const
+
 /** Built-in Metis-owned MCP server names always known for prefix disambiguation & canonicalization. */
 export const BUILTIN_KNOWN_MCP_SERVERS: readonly string[] = [
   'metis-work',
   METIS_TERMINAL_MCP_SERVER,
   METIS_SEARCH_MCP_SERVER,
+  METIS_AGENTS_MCP_SERVER,
+  METIS_CONFIG_MCP_SERVER,
 ]
 
 /** Model-injected synthetic summary keys that are not real MCP tool arguments. */
@@ -545,6 +557,20 @@ export function isMetisSearchMcpServer(server: string | undefined): boolean {
   const norm = optStr(server)?.toLowerCase()
   if (!norm) return false
   return norm === 'metis-search' || norm === 'metis_search'
+}
+
+/** Return true when `server` refers to the built-in `metis-agents` MCP server. */
+export function isMetisAgentsMcpServer(server: string | undefined): boolean {
+  const norm = optStr(server)?.toLowerCase()
+  if (!norm) return false
+  return norm === 'metis-agents' || norm === 'metis_agents'
+}
+
+/** Return true when `server` refers to the built-in `metis-config` MCP server. */
+export function isMetisConfigMcpServer(server: string | undefined): boolean {
+  const norm = optStr(server)?.toLowerCase()
+  if (!norm) return false
+  return norm === 'metis-config' || norm === 'metis_config'
 }
 
 function collectKnownMcpServers(
@@ -926,6 +952,29 @@ export function classifyMcpSemanticKind(
     }
   }
 
+  if (isMetisAgentsMcpServer(input.mcpServer) && toolLower) {
+    switch (toolLower) {
+      case 'agent_spawn':
+      case 'agent_send':
+      case 'agent_status':
+      case 'agent_cancel':
+        return 'subagent'
+      default:
+        break
+    }
+  }
+
+  if (isMetisConfigMcpServer(input.mcpServer) && toolLower) {
+    switch (toolLower) {
+      case 'config_read':
+        return 'read'
+      case 'config_propose':
+        return 'edit'
+      default:
+        break
+    }
+  }
+
   const normalizedRawKind = optStr(input.rawKind)?.toLowerCase()
   if (
     normalizedRawKind &&
@@ -983,6 +1032,20 @@ export function classifyMcpToolAccess(input: ClassifyMcpSemanticsInput): MetisMc
   if (isMetisSearchMcpServer(input.mcpServer) && toolLower) {
     if (toolLower === 'search_files' || toolLower === 'search_content') return 'read'
   }
+  if (isMetisAgentsMcpServer(input.mcpServer) && toolLower) {
+    if (toolLower === 'agent_status') return 'read'
+    if (
+      toolLower === 'agent_spawn' ||
+      toolLower === 'agent_send' ||
+      toolLower === 'agent_cancel'
+    ) {
+      return 'write'
+    }
+  }
+  if (isMetisConfigMcpServer(input.mcpServer) && toolLower) {
+    if (toolLower === 'config_read') return 'read'
+    if (toolLower === 'config_propose') return 'write'
+  }
 
   return 'unknown'
 }
@@ -1009,27 +1072,67 @@ export function isFileModifyingToolName(
   toolKind?: string,
   opts?: IsFileModifyingToolNameOptions,
 ): boolean {
-  if (isMetisWorkMcpServer(opts?.mcpServer)) {
+  const rawName = optStr(name)
+  let effectiveMcpServer = optStr(opts?.mcpServer)
+  let effectiveMcpTool = optStr(opts?.mcpTool)
+  if (!effectiveMcpServer && rawName) {
+    const stripped = stripToolNamespace(rawName)
+    if (isMcpPrefixedToolName(rawName) || isMcpPrefixedToolName(stripped)) {
+      const parsed = parseMcpToolCall({ name: rawName })
+      effectiveMcpServer = parsed.mcpServer
+      if (!effectiveMcpTool) effectiveMcpTool = parsed.mcpTool
+    } else {
+      const slashIdx = rawName.indexOf('/')
+      if (slashIdx > 0 && slashIdx < rawName.length - 1) {
+        const candidateServer = rawName.slice(0, slashIdx)
+        if (
+          isMetisWorkMcpServer(candidateServer) ||
+          isMetisSearchMcpServer(candidateServer) ||
+          isMetisTerminalMcpServer(candidateServer) ||
+          isMetisAgentsMcpServer(candidateServer) ||
+          isMetisConfigMcpServer(candidateServer)
+        ) {
+          effectiveMcpServer = candidateServer
+          if (!effectiveMcpTool) effectiveMcpTool = rawName.slice(slashIdx + 1)
+        }
+      }
+    }
+  }
+  const effectiveMcpToolLower = effectiveMcpTool
+    ? stripToolNamespace(effectiveMcpTool).toLowerCase()
+    : undefined
+
+  if (isMetisWorkMcpServer(effectiveMcpServer)) {
     return false
   }
-  if (isMetisSearchMcpServer(opts?.mcpServer)) {
+  if (isMetisSearchMcpServer(effectiveMcpServer)) {
     return false
   }
-  if (isMetisTerminalMcpServer(opts?.mcpServer)) {
-    const rawMcpTool = optStr(opts?.mcpTool)
-    const mcpToolLower = rawMcpTool ? stripToolNamespace(rawMcpTool).toLowerCase() : undefined
-    if (mcpToolLower === 'task_output' || mcpToolLower === 'task_list') {
+  if (isMetisTerminalMcpServer(effectiveMcpServer)) {
+    if (effectiveMcpToolLower === 'task_output' || effectiveMcpToolLower === 'task_list') {
       return false
     }
-    if (mcpToolLower === 'run_command' || mcpToolLower === 'task_control') {
+    if (effectiveMcpToolLower === 'run_command' || effectiveMcpToolLower === 'task_control') {
       return true
+    }
+  }
+  if (isMetisConfigMcpServer(effectiveMcpServer)) {
+    if (effectiveMcpToolLower === 'config_propose') {
+      return true
+    }
+    if (effectiveMcpToolLower === 'config_read') {
+      return false
+    }
+  }
+  if (isMetisAgentsMcpServer(effectiveMcpServer)) {
+    if (effectiveMcpToolLower === 'agent_status') {
+      return false
     }
   }
   if (opts?.mcpSemanticKind) {
     return FILE_MODIFYING_TOOL_KINDS.has(opts.mcpSemanticKind)
   }
 
-  const rawName = optStr(name)
   const normalizedKind = optStr(toolKind)?.toLowerCase()
   const isLazy = isLazyMcpToolName(rawName)
   const mcpTool = optStr(opts?.mcpTool)

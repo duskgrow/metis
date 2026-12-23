@@ -448,11 +448,30 @@ export function normalizeApprovalPayload(hostName: string, sessionId: string, pa
   const p = isRec(payload) ? payload : {}, id = str(p.approvalId) ?? str(p.id) ?? str(p.requestId)
   if (!id) return null
   const toolName = str(p.toolName) ?? str(p.tool) ?? 'command', riskRaw = str(p.riskLevel) ?? str(p.risk)
-  const command = str(p.command) ?? str(p.summary) ?? str(p.detail) ?? (isRec(p.input) ? JSON.stringify(p.input) : toolName)
+  const command = str(p.command) ?? str(p.title) ?? str(p.summary) ?? str(p.detail) ?? (isRec(p.input) ? JSON.stringify(p.input) : toolName)
   const displayReason = isRec(p.displayReason)
     ? (str(p.displayReason.zh) ?? str(p.displayReason.en))
     : undefined
-  return { id, sessionId: str(p.sessionId) ?? sessionId, hostName, cwd: str(p.cwd) ?? '', toolName, command, riskLevel: riskRaw === 'destructive' || riskRaw === 'high' ? 'destructive' : 'write', reason: displayReason ?? str(p.reason) ?? str(p.description) ?? '需要人工确认后继续执行。' }
+  const rawReason = displayReason ?? str(p.reason) ?? str(p.description) ?? '需要人工确认后继续执行。'
+  const strict =
+    p.strict === true ||
+    (typeof p.reason === 'string' && p.reason.includes('[ask_strict]')) ||
+    rawReason.includes('[ask_strict]')
+  const capability = str(p.capability)
+  const diffPreview = typeof p.diffPreview === 'string' && p.diffPreview.length > 0 ? p.diffPreview : undefined
+  return {
+    id,
+    sessionId: str(p.sessionId) ?? sessionId,
+    hostName,
+    cwd: str(p.cwd) ?? '',
+    toolName,
+    command,
+    riskLevel: strict || riskRaw === 'destructive' || riskRaw === 'high' ? 'destructive' : 'write',
+    reason: rawReason,
+    ...(strict ? { strict: true } : {}),
+    ...(capability ? { capability } : {}),
+    ...(diffPreview ? { diffPreview } : {}),
+  }
 }
 
 const SETTLED_USER_QUESTION_STATES = new Set([

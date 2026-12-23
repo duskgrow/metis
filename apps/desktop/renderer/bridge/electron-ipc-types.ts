@@ -1,4 +1,14 @@
 import type {
+  MetisDirenvMode,
+  MetisEnvSettingsResponse,
+  MetisGlobalPermissionBaseline,
+  MetisOnAskPolicy,
+  MetisRoleSpec,
+  MetisSessionGrant,
+  MetisShellSetting,
+  MetisUpdateEnvSettingsRequest,
+} from "@metis/protocol";
+import type {
   HostAuthTerminalResponse,
   HostCreateSessionResponse,
   HostEngineAuthStatusResponse,
@@ -335,6 +345,8 @@ export interface ElectronDesktopApi {
       model?: string;
       reasoningEffort?: string;
       permissionMode?: HostPermissionMode;
+      roleId?: string;
+      onAsk?: MetisOnAskPolicy;
       agentPreset?: string;
       additionalDirectories?: readonly string[];
       mcpServerNames?: readonly string[];
@@ -559,6 +571,80 @@ export interface ElectronDesktopApi {
       artifactId?: string;
       relativePath?: string;
     }): RpcRes<HostSessionArtifactReadResponse>;
+    rolesList?(req: {
+      nodeId: string;
+    }): RpcRes<{
+      readonly roles: readonly MetisRoleSpec[];
+      readonly supported?: boolean;
+    }>;
+    roleGet?(req: {
+      nodeId: string;
+      id: string;
+    }): RpcRes<{ readonly role: MetisRoleSpec; readonly markdown: string }>;
+    roleSave?(req: {
+      nodeId: string;
+      spec?: MetisRoleSpec;
+      markdown?: string;
+    }): RpcRes<{ readonly role: MetisRoleSpec; readonly markdown: string }>;
+    roleDelete?(req: {
+      nodeId: string;
+      id: string;
+    }): RpcRes<{
+      readonly deleted: true;
+      readonly id: string;
+      readonly revertedToBuiltin: boolean;
+    }>;
+    permissionsGet?(req: {
+      nodeId: string;
+    }): RpcRes<{
+      readonly baseline: MetisGlobalPermissionBaseline;
+      readonly supported?: boolean;
+    }>;
+    permissionsSave?(req: {
+      nodeId: string;
+      baseline: MetisGlobalPermissionBaseline;
+    }): RpcRes<{ readonly baseline: MetisGlobalPermissionBaseline }>;
+    envSettingsGet?(req: {
+      nodeId: string;
+      cwd?: string;
+    }): RpcRes<MetisEnvSettingsResponse & { readonly supported?: boolean }>;
+    envSettingsSave?(req: {
+      nodeId: string;
+      patch?: MetisUpdateEnvSettingsRequest;
+      shell?: MetisShellSetting;
+      direnv?: { readonly enabled?: MetisDirenvMode };
+      cwd?: string;
+    }): RpcRes<MetisEnvSettingsResponse>;
+    sessionGrantsList?(req: {
+      nodeId: string;
+      sessionId: string;
+    }): RpcRes<{
+      readonly sessionId: string;
+      readonly grants: readonly MetisSessionGrant[];
+      readonly supported?: boolean;
+    }>;
+    sessionGrantAdd?(req: {
+      nodeId: string;
+      sessionId: string;
+      grant: Omit<MetisSessionGrant, "id" | "createdAt"> & {
+        readonly id?: string;
+        readonly createdAt?: string;
+      };
+    }): RpcRes<{
+      readonly sessionId: string;
+      readonly grant: MetisSessionGrant;
+      readonly grants: readonly MetisSessionGrant[];
+    }>;
+    sessionGrantRevoke?(req: {
+      nodeId: string;
+      sessionId: string;
+      grantId?: string;
+    }): RpcRes<{
+      readonly sessionId: string;
+      readonly revoked: boolean;
+      readonly grants: readonly MetisSessionGrant[];
+      readonly supported?: boolean;
+    }>;
   };
   readonly chat?: {
     history(req: {

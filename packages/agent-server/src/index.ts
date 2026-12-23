@@ -18,6 +18,8 @@ import {
 } from "@metis/dsh-adapter";
 import {
   AgyRoleCompiler,
+  shouldAttachMetisAgents,
+  shouldAttachMetisConfig,
   shouldAttachMetisSearch,
   shouldAttachMetisTerminal,
   type AgyBackendMode,
@@ -101,7 +103,9 @@ import {
   MAX_APPROVAL_TICKETS_PER_SESSION,
   buildCapabilityMcpServerConfig,
   computeCapabilityArgsDigest,
+  createInternalAgentsCapabilityHandler,
   createInternalCapabilityAuthorizer,
+  createInternalConfigCapabilityHandler,
   createInternalSearchCapabilityHandler,
   createInternalTerminalCapabilityHandler,
   isHttpLoopbackOrigin,
@@ -119,9 +123,11 @@ import {
   type ConsumeApprovalTicketInput,
   type CreateInternalCapabilityAuthorizerOptions,
   type CreateInternalTerminalCapabilityHandlerOptions,
+  type InternalAgentsCapabilityHandler,
   type InternalCapabilityBridgeOptions,
   type InternalCapabilityScope,
   type InternalCapabilityServerName,
+  type InternalConfigCapabilityHandler,
   type InternalSearchCapabilityHandler,
   type InternalTerminalCapabilityHandler,
   type IssueCapabilityTokenInput,
@@ -131,7 +137,9 @@ import {
 import {
   CAPABILITY_MCP_PROTOCOL_VERSION,
   DEFAULT_MAX_SHIM_LINE_BYTES,
+  MAX_AGENTS_TOOLS_SCHEMA_BYTES,
   MAX_CAPABILITY_TOOL_OUTPUT_BYTES,
+  MAX_CONFIG_TOOLS_SCHEMA_BYTES,
   MAX_SEARCH_TOOLS_SCHEMA_BYTES,
   MAX_TERMINAL_TOOLS_SCHEMA_BYTES,
   createCapabilityMcpShimDispatcher,
@@ -148,6 +156,48 @@ import {
   type CapabilityMcpToolDefinition,
   type ServeCapabilityMcpStdioOptions,
 } from "./metis-capability-mcp-shim.ts";
+import {
+  METIS_FILE_ARTIFACT_MAX_IMAGE_BYTES,
+  METIS_FILE_ARTIFACT_MAX_TEXT_BYTES,
+  MetisFileArtifactStore,
+  MetisFileArtifactStoreError,
+  normalizeMetisArtifactRelativePath,
+  validateWorkspaceOutputPath,
+  type MetisArtifactKind,
+  type MetisFileArtifactStoreErrorCode,
+  type MetisFileArtifactStoreOptions,
+  type MirrorArtifactsFromSessionInput,
+  type MirrorArtifactsFromSessionResult,
+  type SaveMetisFileArtifactInput,
+  type ValidateWorkspaceOutputPathInput,
+  type ValidatedWorkspaceOutputPath,
+} from "./metis-file-artifact-store.ts";
+import {
+  DEFAULT_UNIFIED_DIFF_MAX_LINES,
+  MAX_CONFIG_TOOL_JSON_BYTES,
+  MetisConfigService,
+  buildUnifiedTextDiff,
+  type MetisConfigNativeToolCallContext,
+  type MetisConfigNativeToolResult,
+  type MetisConfigProposePreview,
+  type MetisConfigServiceOptions,
+  type MetisConfigToolName,
+} from "./metis-config-service.ts";
+import {
+  DEFAULT_MAX_ACTIVE_CHILDREN,
+  DEFAULT_MAX_DELEGATION_DEPTH,
+  DEFAULT_WAIT_TIMEOUT_MS,
+  MAX_DELEGATION_JSON_BYTES,
+  MAX_WAIT_TIMEOUT_MS,
+  MetisDelegationService,
+  type DelegationHostRuntimeLike,
+  type DelegationSessionMeta,
+  type DelegationSessionMetaStoreLike,
+  type MetisDelegationNativeToolCallContext,
+  type MetisDelegationNativeToolResult,
+  type MetisDelegationServiceOptions,
+  type MetisDelegationToolName,
+} from "./metis-delegation-service.ts";
 import {
   evaluateAgyHookInput,
   evaluateAgyPolicyDecision,
@@ -263,6 +313,7 @@ import {
   METIS_PLATFORM_COMMANDS,
   MetisHostRuntime,
   createAcpEngineRuntime,
+  createDelegationHostRuntimeAdapter,
   createDshEngineRuntime,
   createHostRuntimeFetchHandler,
   mapDshPresetToHostPermissionMode,
@@ -317,6 +368,7 @@ import {
   type DshWorkspaceControllerLike,
   type DshWorkspaceItemLike,
   type DshWorkspaceRegistryLike,
+  type HostDelegationServiceLike,
   type HostEngineRuntime,
   type HostRuntimeErrorCode,
   type HostSlashCommandExecuteResult,
@@ -537,6 +589,7 @@ export {
   METIS_PLATFORM_COMMANDS,
   MetisHostRuntime,
   createAcpEngineRuntime,
+  createDelegationHostRuntimeAdapter,
   createDshEngineRuntime,
   createHostRuntimeFetchHandler,
   mapDshPresetToHostPermissionMode,
@@ -591,6 +644,7 @@ export {
   type DshWorkspaceControllerLike,
   type DshWorkspaceItemLike,
   type DshWorkspaceRegistryLike,
+  type HostDelegationServiceLike,
   type HostEngineRuntime,
   type HostRuntimeErrorCode,
   type HostSlashCommandExecuteResult,
@@ -627,6 +681,8 @@ export {
 };
 export {
   AgyRoleCompiler,
+  shouldAttachMetisAgents,
+  shouldAttachMetisConfig,
   shouldAttachMetisSearch,
   shouldAttachMetisTerminal,
   type AgyBackendMode,
@@ -710,7 +766,9 @@ export {
   MAX_APPROVAL_TICKETS_PER_SESSION,
   buildCapabilityMcpServerConfig,
   computeCapabilityArgsDigest,
+  createInternalAgentsCapabilityHandler,
   createInternalCapabilityAuthorizer,
+  createInternalConfigCapabilityHandler,
   createInternalSearchCapabilityHandler,
   createInternalTerminalCapabilityHandler,
   isHttpLoopbackOrigin,
@@ -728,9 +786,11 @@ export {
   type ConsumeApprovalTicketInput,
   type CreateInternalCapabilityAuthorizerOptions,
   type CreateInternalTerminalCapabilityHandlerOptions,
+  type InternalAgentsCapabilityHandler,
   type InternalCapabilityBridgeOptions,
   type InternalCapabilityScope,
   type InternalCapabilityServerName,
+  type InternalConfigCapabilityHandler,
   type InternalSearchCapabilityHandler,
   type InternalTerminalCapabilityHandler,
   type IssueCapabilityTokenInput,
@@ -740,7 +800,9 @@ export {
 export {
   CAPABILITY_MCP_PROTOCOL_VERSION,
   DEFAULT_MAX_SHIM_LINE_BYTES,
+  MAX_AGENTS_TOOLS_SCHEMA_BYTES,
   MAX_CAPABILITY_TOOL_OUTPUT_BYTES,
+  MAX_CONFIG_TOOLS_SCHEMA_BYTES,
   MAX_SEARCH_TOOLS_SCHEMA_BYTES,
   MAX_TERMINAL_TOOLS_SCHEMA_BYTES,
   createCapabilityMcpShimDispatcher,
@@ -756,6 +818,48 @@ export {
   type CapabilityMcpShimDispatcherOptions,
   type CapabilityMcpToolDefinition,
   type ServeCapabilityMcpStdioOptions,
+};
+export {
+  METIS_FILE_ARTIFACT_MAX_IMAGE_BYTES,
+  METIS_FILE_ARTIFACT_MAX_TEXT_BYTES,
+  MetisFileArtifactStore,
+  MetisFileArtifactStoreError,
+  normalizeMetisArtifactRelativePath,
+  validateWorkspaceOutputPath,
+  type MetisArtifactKind,
+  type MetisFileArtifactStoreErrorCode,
+  type MetisFileArtifactStoreOptions,
+  type MirrorArtifactsFromSessionInput,
+  type MirrorArtifactsFromSessionResult,
+  type SaveMetisFileArtifactInput,
+  type ValidateWorkspaceOutputPathInput,
+  type ValidatedWorkspaceOutputPath,
+};
+export {
+  DEFAULT_UNIFIED_DIFF_MAX_LINES,
+  MAX_CONFIG_TOOL_JSON_BYTES,
+  MetisConfigService,
+  buildUnifiedTextDiff,
+  type MetisConfigNativeToolCallContext,
+  type MetisConfigNativeToolResult,
+  type MetisConfigProposePreview,
+  type MetisConfigServiceOptions,
+  type MetisConfigToolName,
+};
+export {
+  DEFAULT_MAX_ACTIVE_CHILDREN,
+  DEFAULT_MAX_DELEGATION_DEPTH,
+  DEFAULT_WAIT_TIMEOUT_MS,
+  MAX_DELEGATION_JSON_BYTES,
+  MAX_WAIT_TIMEOUT_MS,
+  MetisDelegationService,
+  type DelegationHostRuntimeLike,
+  type DelegationSessionMeta,
+  type DelegationSessionMetaStoreLike,
+  type MetisDelegationNativeToolCallContext,
+  type MetisDelegationNativeToolResult,
+  type MetisDelegationServiceOptions,
+  type MetisDelegationToolName,
 };
 export {
   evaluateAgyHookInput,
@@ -1389,9 +1493,11 @@ export function apply(
   const sessionPolicyRegistry = new MetisSessionPolicyRegistry({
     metisHome,
     roleRegistry,
+    metisDelegationEnabled: true,
   });
   const envSettingsStore = new EnvSettingsStore({ metisHome });
   const projectEnvResolver = new ProjectEnvResolver({ envSettingsStore });
+  const fileArtifactStore = new MetisFileArtifactStore({ metisHome });
   const metisSearchService = new MetisSearchService({
     envResolver: projectEnvResolver,
   });
@@ -1415,6 +1521,17 @@ export function apply(
     }),
     searchHandler: createInternalSearchCapabilityHandler(metisSearchService),
   });
+  const metisConfigService = new MetisConfigService({
+    roleRegistry,
+    envSettingsStore,
+    projectEnvResolver,
+    onConfigMutated: () => {
+      internalCapabilityBridge.clearAllApprovalTickets();
+    },
+  });
+  internalCapabilityBridge.setConfigHandler(
+    createInternalConfigCapabilityHandler(metisConfigService),
+  );
   internalCapabilityBridge.setAuthorizeToolCall(
     createInternalCapabilityAuthorizer({
       bridge: internalCapabilityBridge,
@@ -1424,17 +1541,6 @@ export function apply(
         acpServiceRef?.getSessionPermissionMode(sessionId),
     }),
   );
-
-  // Register in-process Cordis services for DSH native bindings (`MetisUserShellExecutor`
-  // reads `metisEnvResolver` via `ctx.get('metisEnvResolver')`, `@metis/agent-base` reads
-  // `metisSessionPolicy`, and host components may inspect `metisTerminalService`).
-  provideHostService(
-    ctx,
-    "metisSessionPolicy",
-    sessionPolicyRegistry.asAgentBaseProvider(),
-  );
-  provideHostService(ctx, "metisEnvResolver", projectEnvResolver);
-  provideHostService(ctx, "metisTerminalService", metisTerminalService);
 
   // Security invariant (M1): NEVER mount `/api/metis/internal/capabilities` on
   // `ctx.webServer` and NEVER pass `getPreferredLoopbackOrigin` to `MetisAcpService`.
@@ -1447,6 +1553,7 @@ export function apply(
     overlayDir: resolveMetisAcpOverlayDir(metisHome),
     policiesDir: resolveMetisAgyPoliciesDir(metisHome),
     terminalBackend: "metis-mcp",
+    delegationBackend: "metis-mcp",
   });
 
   const acpService = new MetisAcpService({
@@ -1459,7 +1566,9 @@ export function apply(
     projectEnvResolver,
     internalCapabilityBridge,
     metisTerminalService,
+    metisConfigService,
     terminalBackend: "metis-mcp",
+    delegationBackend: "metis-mcp",
   });
   acpServiceRef = acpService;
   const acpFetchHandler = createAcpFetchHandler(acpService);
@@ -1547,9 +1656,13 @@ export function apply(
 
   const hostRuntime = new MetisHostRuntime(
     [
-      createAcpEngineRuntime(acpService),
+      createAcpEngineRuntime(acpService, {
+        mcpCatalogProvider,
+        sessionPolicyRegistry,
+      }),
       createDshEngineRuntime(ctx, {
         eventBus: sessionEventBus,
+        mcpCatalogProvider,
         roleRegistry,
         sessionPolicyRegistry,
       }),
@@ -1562,8 +1675,33 @@ export function apply(
       envSettingsStore,
       projectEnvResolver,
       internalCapabilityBridge,
+      fileArtifactStore,
     },
   );
+  const metisDelegationService = new MetisDelegationService({
+    hostRuntime: createDelegationHostRuntimeAdapter(hostRuntime),
+    roleRegistry,
+    sessionMetaStore: sessionPolicyRegistry,
+    fileArtifactStore,
+  });
+  hostRuntime.setDelegationService(metisDelegationService);
+  internalCapabilityBridge.setAgentsHandler(
+    createInternalAgentsCapabilityHandler(metisDelegationService),
+  );
+
+  // Register in-process Cordis services for DSH native bindings (`MetisUserShellExecutor`
+  // reads `metisEnvResolver` via `ctx.get('metisEnvResolver')`, `@metis/agent-base` reads
+  // `metisSessionPolicy`, `metisDelegationService`, and `metisConfigService`, and host
+  // components may inspect `metisTerminalService`).
+  provideHostService(
+    ctx,
+    "metisSessionPolicy",
+    sessionPolicyRegistry.asAgentBaseProvider(),
+  );
+  provideHostService(ctx, "metisEnvResolver", projectEnvResolver);
+  provideHostService(ctx, "metisTerminalService", metisTerminalService);
+  provideHostService(ctx, "metisDelegationService", metisDelegationService);
+  provideHostService(ctx, "metisConfigService", metisConfigService);
   const hostRuntimeFetchHandler = createHostRuntimeFetchHandler(hostRuntime);
   const hostRuntimeRouteDefs: ReadonlyArray<{
     readonly path: string;

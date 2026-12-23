@@ -3768,7 +3768,12 @@ export function normalizeAcpEventsToMetis(
         const requestId = optStr(ev.requestId) ?? optStr(ev.id) ?? `perm-${seq}`
         const toolName = optStr(ev.toolName) ?? optStr(ev.toolKind)
         const title = optStr(ev.title)
-        const command = typeof ev.command === 'string' ? ev.command : undefined
+        const diffPreview =
+          typeof ev.diffPreview === 'string' && ev.diffPreview.length > 0
+            ? ev.diffPreview
+            : undefined
+        const command =
+          typeof ev.command === 'string' ? ev.command : diffPreview
         const rawRisk = optStr(ev.risk)
         const risk =
           rawRisk === 'low' || rawRisk === 'medium' || rawRisk === 'high' ? rawRisk : undefined
@@ -3784,6 +3789,7 @@ export function normalizeAcpEventsToMetis(
           ...(toolName ? { toolName } : {}),
           ...(title ? { title } : {}),
           ...(command !== undefined ? { command } : {}),
+          ...(diffPreview !== undefined ? { diffPreview } : {}),
           ...(risk ? { risk } : {}),
           ...(strict !== undefined ? { strict } : {}),
           ...(capability ? { capability } : {}),
@@ -5518,7 +5524,13 @@ export function normalizeDshEventsToMetis(
         const toolName = optStr(data.toolName)
         const reason = optStr(data.reason)
         const summary = optStr(data.summary)
-        const title = reason ?? optStr(data.title) ?? summary
+        const title = optStr(data.title) ?? reason ?? summary
+        const diffPreview =
+          typeof data.diffPreview === 'string' && data.diffPreview.length > 0
+            ? data.diffPreview
+            : undefined
+        const command =
+          typeof data.command === 'string' ? data.command : diffPreview
         const isStrict =
           data.strict === true ||
           (reason !== undefined && reason.includes('[ask_strict]')) ||
@@ -5533,6 +5545,8 @@ export function normalizeDshEventsToMetis(
           requestId,
           ...(toolName ? { toolName } : {}),
           ...(title ? { title } : {}),
+          ...(command !== undefined ? { command } : {}),
+          ...(diffPreview !== undefined ? { diffPreview } : {}),
           ...(isStrict ? { strict: true } : {}),
           ...(capability ? { capability } : {}),
         })

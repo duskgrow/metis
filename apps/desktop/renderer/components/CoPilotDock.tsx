@@ -255,7 +255,7 @@ export function CoPilotDock({
   onAbortSession,
   onCoordinatorUpdated,
 }: CoPilotDockProps) {
-  const { bridge } = useMetisBridge();
+  const { bridge, snapshot } = useMetisBridge();
   const handleEnsureSubagentLoaded = useCallback(
     (childSessionId: string) => {
       void bridge.ensureSessionMessagesLoaded?.(childSessionId);
@@ -281,6 +281,9 @@ export function CoPilotDock({
   const [pendingPermissionByScope, setPendingPermissionByScope] = useState<
     Record<string, PermissionMode>
   >({});
+  const [pendingRoleByScope, setPendingRoleByScope] = useState<
+    Record<string, string>
+  >({});
 
   const mountedRef = useRef(true);
   const nodeIdRef = useRef(nodeId);
@@ -296,6 +299,8 @@ export function CoPilotDock({
   pendingModelByScopeRef.current = pendingModelByScope;
   const pendingPermissionByScopeRef = useRef(pendingPermissionByScope);
   pendingPermissionByScopeRef.current = pendingPermissionByScope;
+  const pendingRoleByScopeRef = useRef(pendingRoleByScope);
+  pendingRoleByScopeRef.current = pendingRoleByScope;
   const scopedErrorsRef = useRef(scopedErrors);
   scopedErrorsRef.current = scopedErrors;
 
@@ -412,6 +417,8 @@ export function CoPilotDock({
     pendingModelByScope[activeScopeMapKey] ?? defaultHostModel;
   const pendingPermissionForScope =
     pendingPermissionByScope[activeScopeMapKey] ?? "default";
+  const pendingRoleForScope = pendingRoleByScope[activeScopeMapKey];
+  const nodeRoles = snapshot?.rolesByNode?.[nodeId];
 
   const matchedScopeWorkspace = useMemo(() => {
     if (activeScopeWorkspaceName) {
@@ -462,6 +469,13 @@ export function CoPilotDock({
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
       permissionPreset: pendingPermissionForScope,
+      ...(pendingRoleForScope ? { roleId: pendingRoleForScope } : {}),
+      ...(pendingRoleForScope && nodeRoles
+        ? (() => {
+            const matched = nodeRoles.find((r) => r.id === pendingRoleForScope);
+            return matched ? { roleName: matched.name } : {};
+          })()
+        : {}),
       telemetry: {
         hostName: resolvedHostName,
         branch,
@@ -488,6 +502,8 @@ export function CoPilotDock({
     pendingModelForScope?.model,
     pendingModelForScope?.provider,
     pendingPermissionForScope,
+    pendingRoleForScope,
+    nodeRoles,
     workspaces,
   ]);
 
@@ -634,11 +650,15 @@ export function CoPilotDock({
       }
 
       const workspaceId = resolveWorkspaceIdForScope();
-      const modelSelection = resolveEffectiveModelSelection(
+      const baseModelSelection = resolveEffectiveModelSelection(
         targetNodeId,
         targetScopeKey,
         opts?.modelSelection,
       );
+      const pendingRoleId = pendingRoleByScopeRef.current[targetMapKey];
+      const modelSelection = pendingRoleId
+        ? { ...(baseModelSelection ?? {}), roleId: pendingRoleId }
+        : baseModelSelection;
       let createdSessionId: string | null = null;
       if (bridge.createMaterializedSession) {
         createdSessionId = await bridge.createMaterializedSession(
@@ -1079,6 +1099,20 @@ export function CoPilotDock({
     },
     [bridge, coordSession],
   );
+
+  const handleRoleChange = useCallback((roleId: string) => {
+    const targetNodeId = nodeIdRef.current;
+    const targetScopeKey = scopeKeyRef.current;
+    const targetMapKey = scopeMapKey(targetNodeId, targetScopeKey);
+    pendingRoleByScopeRef.current = {
+      ...pendingRoleByScopeRef.current,
+      [targetMapKey]: roleId,
+    };
+    setPendingRoleByScope((prev) => ({
+      ...prev,
+      [targetMapKey]: roleId,
+    }));
+  }, []);
 
   const handleStopSession = useCallback(() => {
     if (!coordSession) return;
@@ -1578,6 +1612,16 @@ export function CoPilotDock({
           activeProvider={effectiveSession.provider ?? activeProvider}
           onSelectModel={handleSelectModel}
           onPermissionModeChange={handlePermissionModeChange}
+          roles={nodeRoles}
+          onSelectRole={handleRoleChange}
+          onOpenRoleSettings={
+            onOpenSettings ? () => onOpenSettings("roles") : undefined
+          }
+          onRevokeSessionGrant={
+            coordSession && bridge.revokeSessionGrant
+              ? (grantId) => bridge.revokeSessionGrant!(coordSession.id, grantId)
+              : undefined
+          }
           onSetConfigOption={
             coordSession && bridge.setSessionConfigOption
               ? (configId, value) =>

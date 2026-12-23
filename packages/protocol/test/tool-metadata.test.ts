@@ -4,12 +4,15 @@ import {
   BUILTIN_KNOWN_MCP_SERVERS,
   LAZY_MCP_DISPATCHER_NAMES,
   MCP_SYNTHETIC_INPUT_KEYS,
+  METIS_AGENTS_MCP_SERVER,
+  METIS_CONFIG_MCP_SERVER,
   METIS_MCP_SEMANTIC_KINDS,
   METIS_SEARCH_MCP_SERVER,
   METIS_TERMINAL_MCP_SERVER,
   METIS_TOOL_KINDS,
   RAW_TOOL_KIND_ALIASES,
   SEARCH_TOOL_NAMES,
+  SUBAGENT_TOOL_NAMES,
   classifyMcpSemanticKind,
   classifyMcpToolAccess,
   classifyMetisToolKind,
@@ -18,6 +21,8 @@ import {
   extractToolCommand,
   isFileModifyingToolName,
   isLazyMcpToolName,
+  isMetisAgentsMcpServer,
+  isMetisConfigMcpServer,
   isMetisSearchMcpServer,
   isMetisTerminalMcpServer,
   isSubagentToolName,
@@ -216,10 +221,14 @@ describe('@metis/protocol/runtime SSOT tool metadata & helpers', () => {
     assert.equal(LAZY_MCP_DISPATCHER_NAMES.has('mcp_call_tool'), true)
     assert.equal(METIS_TERMINAL_MCP_SERVER, 'metis-terminal')
     assert.equal(METIS_SEARCH_MCP_SERVER, 'metis-search')
+    assert.equal(METIS_AGENTS_MCP_SERVER, 'metis-agents')
+    assert.equal(METIS_CONFIG_MCP_SERVER, 'metis-config')
     assert.deepEqual(BUILTIN_KNOWN_MCP_SERVERS, [
       'metis-work',
       'metis-terminal',
       'metis-search',
+      'metis-agents',
+      'metis-config',
     ])
     assert.deepEqual(
       [...MCP_SYNTHETIC_INPUT_KEYS].sort(),
@@ -982,6 +991,239 @@ describe('@metis/protocol/runtime SSOT tool metadata & helpers', () => {
       isFileModifyingToolName('call_mcp_tool', 'mcp', {
         mcpServer: 'metis_search',
         mcpTool: 'search_content',
+      }),
+      false,
+    )
+  })
+
+  it('classifies metis-agents and metis-config MCP servers, subagent tools, access classes, and file-modification rules', () => {
+    // Helper matching (case-insensitive, hyphen & underscore variants)
+    assert.equal(isMetisAgentsMcpServer('metis-agents'), true)
+    assert.equal(isMetisAgentsMcpServer('metis_agents'), true)
+    assert.equal(isMetisAgentsMcpServer('METIS-AGENTS'), true)
+    assert.equal(isMetisAgentsMcpServer('  Metis_Agents  '), true)
+    assert.equal(isMetisAgentsMcpServer('metis-agents-v2'), false)
+    assert.equal(isMetisAgentsMcpServer('metis-work'), false)
+    assert.equal(isMetisAgentsMcpServer(''), false)
+    assert.equal(isMetisAgentsMcpServer(undefined), false)
+
+    assert.equal(isMetisConfigMcpServer('metis-config'), true)
+    assert.equal(isMetisConfigMcpServer('metis_config'), true)
+    assert.equal(isMetisConfigMcpServer('METIS_CONFIG'), true)
+    assert.equal(isMetisConfigMcpServer('  Metis-Config  '), true)
+    assert.equal(isMetisConfigMcpServer('metis-config-extra'), false)
+    assert.equal(isMetisConfigMcpServer('metis-work'), false)
+    assert.equal(isMetisConfigMcpServer(''), false)
+    assert.equal(isMetisConfigMcpServer(undefined), false)
+
+    // SUBAGENT_TOOL_NAMES includes metis-agents tools; bare names classify as 'subagent' while MCP forms remain 'mcp'
+    for (const tool of ['agent_spawn', 'agent_send', 'agent_status', 'agent_cancel']) {
+      assert.equal(SUBAGENT_TOOL_NAMES.has(tool), true)
+      assert.equal(isSubagentToolName(tool), true)
+      assert.equal(isSubagentToolName(`default_api:${tool}`), true)
+      assert.equal(classifyMetisToolKind({ name: tool }), 'subagent')
+      assert.equal(classifyMetisToolKind({ name: `mcp__metis_agents__${tool}` }), 'mcp')
+    }
+
+    // Built-in prefix disambiguation & canonicalization without explicit knownMcpServers
+    assert.deepEqual(parseMcpToolCall({ name: 'mcp_metis_agents_agent_spawn' }), {
+      isMcp: true,
+      isLazyCall: false,
+      mcpServer: 'metis-agents',
+      mcpTool: 'agent_spawn',
+    })
+    assert.deepEqual(parseMcpToolCall({ name: 'mcp__metis_agents__agent_status' }), {
+      isMcp: true,
+      isLazyCall: false,
+      mcpServer: 'metis-agents',
+      mcpTool: 'agent_status',
+    })
+    assert.deepEqual(parseMcpToolCall({ name: 'mcp_metis_config_config_read' }), {
+      isMcp: true,
+      isLazyCall: false,
+      mcpServer: 'metis-config',
+      mcpTool: 'config_read',
+    })
+    assert.deepEqual(parseMcpToolCall({ name: 'mcp__metis_config__config_propose' }), {
+      isMcp: true,
+      isLazyCall: false,
+      mcpServer: 'metis-config',
+      mcpTool: 'config_propose',
+    })
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'call_mcp_tool',
+        rawInput: {
+          ServerName: 'metis_agents',
+          ToolName: 'agent_spawn',
+          Arguments: { roleId: 'reviewer' },
+        },
+      }),
+      {
+        isMcp: true,
+        isLazyCall: true,
+        mcpServer: 'metis-agents',
+        mcpTool: 'agent_spawn',
+        unwrappedInput: { roleId: 'reviewer' },
+      },
+    )
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'call_mcp_tool',
+        rawInput: {
+          ServerName: 'metis_config',
+          ToolName: 'config_propose',
+          Arguments: { target: 'env' },
+        },
+      }),
+      {
+        isMcp: true,
+        isLazyCall: true,
+        mcpServer: 'metis-config',
+        mcpTool: 'config_propose',
+        unwrappedInput: { target: 'env' },
+      },
+    )
+
+    // metis-agents semantic kinds: all 4 tools classify as 'subagent' even with generic transport rawKind
+    for (const server of ['metis-agents', 'metis_agents', 'METIS-AGENTS']) {
+      for (const tool of ['agent_spawn', 'agent_send', 'agent_status', 'agent_cancel']) {
+        assert.equal(
+          classifyMcpSemanticKind({ mcpServer: server, mcpTool: tool, rawKind: 'execute' }),
+          'subagent',
+        )
+      }
+      assert.equal(
+        classifyMcpSemanticKind({ mcpServer: server, mcpTool: 'unknown_agent_op' }),
+        undefined,
+      )
+    }
+
+    // metis-config semantic kinds: config_read -> 'read', config_propose -> 'edit'
+    for (const server of ['metis-config', 'metis_config', 'METIS-CONFIG']) {
+      assert.equal(
+        classifyMcpSemanticKind({ mcpServer: server, mcpTool: 'config_read', rawKind: 'execute' }),
+        'read',
+      )
+      assert.equal(
+        classifyMcpSemanticKind({
+          mcpServer: server,
+          mcpTool: 'config_propose',
+          rawKind: 'execute',
+        }),
+        'edit',
+      )
+      assert.equal(
+        classifyMcpSemanticKind({ mcpServer: server, mcpTool: 'unknown_config_op' }),
+        undefined,
+      )
+    }
+
+    // Fail-closed access classification for metis-agents and metis-config
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis-agents', mcpTool: 'agent_status' }),
+      'read',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis_agents', mcpTool: 'agent_spawn' }),
+      'write',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis-agents', mcpTool: 'agent_send' }),
+      'write',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis-agents', mcpTool: 'agent_cancel' }),
+      'write',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis-agents', mcpTool: 'unknown_tool' }),
+      'unknown',
+    )
+
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis-config', mcpTool: 'config_read' }),
+      'read',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis_config', mcpTool: 'config_propose' }),
+      'write',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis-config', mcpTool: 'unknown_tool' }),
+      'unknown',
+    )
+
+    // Unannotated third-party tools with matching names still fail closed to 'unknown'
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'third-party', mcpTool: 'agent_status' }),
+      'unknown',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'third-party', mcpTool: 'config_read' }),
+      'unknown',
+    )
+
+    // File-modification rules: config_propose -> true; config_read & agent_status -> false
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis-config',
+        mcpTool: 'config_propose',
+      }),
+      true,
+    )
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis_config',
+        mcpTool: 'config_propose',
+        mcpSemanticKind: 'edit',
+      }),
+      true,
+    )
+    assert.equal(isFileModifyingToolName('metis-config/config_propose'), true)
+    assert.equal(isFileModifyingToolName('mcp__metis-config__config_propose'), true)
+    assert.equal(isFileModifyingToolName('mcp_metis_config_config_propose'), true)
+
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis-config',
+        mcpTool: 'config_read',
+      }),
+      false,
+    )
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis_config',
+        mcpTool: 'config_read',
+        mcpSemanticKind: 'edit',
+      }),
+      false,
+    )
+    assert.equal(isFileModifyingToolName('metis-config/config_read', 'edit'), false)
+    assert.equal(isFileModifyingToolName('mcp__metis-config__config_read', 'edit'), false)
+
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis-agents',
+        mcpTool: 'agent_status',
+      }),
+      false,
+    )
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis_agents',
+        mcpTool: 'agent_status',
+        mcpSemanticKind: 'execute',
+      }),
+      false,
+    )
+    assert.equal(isFileModifyingToolName('metis-agents/agent_status', 'execute'), false)
+    assert.equal(isFileModifyingToolName('mcp__metis-agents__agent_status', 'execute'), false)
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis-agents',
+        mcpTool: 'agent_spawn',
+        mcpSemanticKind: 'subagent',
       }),
       false,
     )

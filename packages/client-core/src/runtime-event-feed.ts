@@ -7,6 +7,7 @@ import type {
   HostSessionConfigOption,
   HostSessionEventsResponse,
   HostSessionState,
+  MetisCapabilityId,
   MetisCompactionStatus,
   MetisElicitationAction,
   MetisNoticeSeverity,
@@ -310,7 +311,9 @@ function artifactsEqual(
       left.bytes !== right.bytes ||
       left.updatedAtMs !== right.updatedAtMs ||
       left.revision !== right.revision ||
-      left.source !== right.source
+      left.source !== right.source ||
+      left.originChildSessionId !== right.originChildSessionId ||
+      left.originRoleId !== right.originRoleId
     ) {
       return false
     }
@@ -877,6 +880,9 @@ export interface MetisSessionPermissionRequest {
   readonly title?: string
   readonly command?: string
   readonly risk?: 'low' | 'medium' | 'high'
+  readonly strict?: boolean
+  readonly capability?: MetisCapabilityId
+  readonly diffPreview?: string
   readonly options?: readonly MetisPermissionRequestOption[]
   readonly status: 'pending' | 'resolved'
   readonly decision?: string
@@ -1253,6 +1259,9 @@ function applySingleSessionEvent(
         ...(event.title !== undefined ? { title: event.title } : {}),
         ...(event.command !== undefined ? { command: event.command } : {}),
         ...(event.risk !== undefined ? { risk: event.risk } : {}),
+        ...(event.strict !== undefined ? { strict: event.strict } : {}),
+        ...(event.capability !== undefined ? { capability: event.capability } : {}),
+        ...(event.diffPreview !== undefined ? { diffPreview: event.diffPreview } : {}),
         ...(event.options !== undefined ? { options: event.options } : {}),
         status: 'pending',
         seq: event.seq,

@@ -5509,6 +5509,184 @@ button.thread-extra-dirs-pill:hover {
   white-space: nowrap;
 }
 
+/* Composer Role Selector & Revocable Session Grants */
+.composer-chip.role-chip {
+  max-width: 152px;
+  gap: 5px;
+}
+.composer-chip.role-chip.locked {
+  cursor: default;
+  color: var(--metis-text-secondary);
+  background: color-mix(in oklch, var(--metis-bg-surface) 75%, transparent);
+  border-color: var(--metis-border-hairline);
+}
+.composer-chip.role-chip.locked:hover {
+  background: color-mix(in oklch, var(--metis-bg-surface) 75%, transparent);
+  color: var(--metis-text-secondary);
+}
+.role-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.role-popover {
+  min-width: 272px;
+  max-width: min(336px, calc(100vw - 32px));
+}
+.role-popover-list {
+  max-height: 248px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.role-sandbox-badge {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  color: var(--metis-text-secondary);
+  flex-shrink: 0;
+}
+.role-sandbox-badge.sandbox-read-only {
+  color: var(--metis-accent);
+  border-color: color-mix(in oklch, var(--metis-accent) 32%, transparent);
+  background: color-mix(in oklch, var(--metis-accent) 10%, transparent);
+}
+.role-sandbox-badge.sandbox-unrestricted {
+  color: var(--metis-status-danger);
+  border-color: color-mix(in oklch, var(--metis-status-danger) 35%, transparent);
+  background: color-mix(in oklch, var(--metis-status-danger) 10%, transparent);
+}
+.role-popover-footer {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--metis-border-hairline);
+}
+.role-manage-link {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 6px;
+  color: var(--metis-text-secondary);
+  font-size: 11.5px;
+}
+.composer-chip.grants-chip {
+  gap: 4px;
+  color: var(--metis-status-online);
+  border-color: color-mix(in oklch, var(--metis-status-online) 34%, transparent);
+  background: color-mix(in oklch, var(--metis-status-online) 9%, transparent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.composer-chip.grants-chip:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--metis-status-online) 16%, transparent);
+  color: var(--metis-status-online);
+}
+.grants-popover {
+  min-width: 268px;
+  max-width: min(340px, calc(100vw - 32px));
+}
+.grants-popover-list {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.grants-popover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--metis-bg-surface);
+  border: 1px solid var(--metis-border-hairline);
+}
+.grants-popover-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.grants-popover-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--metis-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.grants-popover-cap {
+  font-size: 10.5px;
+  color: var(--metis-text-muted);
+}
+.grants-revoke-btn {
+  flex-shrink: 0;
+  color: var(--metis-text-muted);
+}
+.grants-revoke-btn:hover:not(:disabled) {
+  color: var(--metis-status-danger);
+  background: color-mix(in oklch, var(--metis-status-danger) 12%, transparent);
+}
+
+/* Strict Approval Badge & Unified Diff Preview */
+.dock-strict-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--metis-status-danger);
+  background: color-mix(in oklch, var(--metis-status-danger) 14%, transparent);
+  border: 1px solid color-mix(in oklch, var(--metis-status-danger) 36%, transparent);
+  margin-left: 4px;
+}
+.dock-diff-preview {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-code);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre;
+  tab-size: 2;
+}
+.dock-diff-line {
+  display: inline-block;
+  min-width: 100%;
+  padding: 0 4px;
+  border-radius: 3px;
+}
+.dock-diff-line.add {
+  color: var(--metis-syn-inserted, var(--metis-status-online));
+  background: color-mix(in oklch, var(--metis-status-online) 12%, transparent);
+}
+.dock-diff-line.del {
+  color: var(--metis-status-danger);
+  background: color-mix(in oklch, var(--metis-status-danger) 12%, transparent);
+}
+.dock-diff-line.hunk {
+  color: var(--metis-accent);
+  background: color-mix(in oklch, var(--metis-accent) 9%, transparent);
+}
+.dock-diff-line.meta {
+  color: var(--metis-text-muted);
+  font-weight: 600;
+}
+.dock-diff-line.ctx {
+  color: var(--metis-text-secondary);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .composer-chip,
   .composer-chip.perm-default > svg,

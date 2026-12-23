@@ -1981,6 +1981,8 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
       'metis-work',
       'metis-terminal',
       'metis-search',
+      'metis-agents',
+      'metis-config',
     ])
     assert.equal(MCP_SYNTHETIC_INPUT_KEYS.has('toolSummary'), true)
     assert.equal(METIS_MCP_SEMANTIC_KINDS.length, 12)
@@ -2104,5 +2106,140 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
     }
     assert.equal(permEv.strict, true)
     assert.equal(permEv.capability, 'terminal.exec')
+  })
+
+  it('supports Wave 2C-1A delegation session creation, child metadata, artifact provenance, permission diffPreview, and MCP exports', async () => {
+    const runtimeMod = await import('../dist/runtime.js')
+    assert.equal(runtimeMod.METIS_AGENTS_MCP_SERVER, 'metis-agents')
+    assert.equal(runtimeMod.METIS_CONFIG_MCP_SERVER, 'metis-config')
+    assert.equal(typeof runtimeMod.isMetisAgentsMcpServer, 'function')
+    assert.equal(typeof runtimeMod.isMetisConfigMcpServer, 'function')
+    assert.equal(runtimeMod.isMetisAgentsMcpServer('metis_agents'), true)
+    assert.equal(runtimeMod.isMetisConfigMcpServer('metis_config'), true)
+
+    const createReq: HostCreateSessionRequest = {
+      cwd: '/workspace',
+      roleId: 'reviewer',
+      onAsk: 'deny',
+      origin: 'subagent',
+      parentSessionId: 'sess-parent-1',
+      subagentMode: 'continuable',
+      subagentLabel: 'Code Reviewer',
+      subagentName: 'reviewer-1',
+      delegationDepth: 2,
+      isDelegatedTurn: true,
+      systemPromptAppend: 'Focus exclusively on security boundaries.',
+    }
+    assert.equal(createReq.origin, 'subagent')
+    assert.equal(createReq.parentSessionId, 'sess-parent-1')
+    assert.equal(createReq.subagentMode, 'continuable')
+    assert.equal(createReq.subagentLabel, 'Code Reviewer')
+    assert.equal(createReq.subagentName, 'reviewer-1')
+    assert.equal(createReq.delegationDepth, 2)
+    assert.equal(createReq.isDelegatedTurn, true)
+    assert.equal(createReq.systemPromptAppend, 'Focus exclusively on security boundaries.')
+
+    const mirroredArtifact: MetisSessionArtifact = {
+      id: 'art-mirror-1',
+      sessionId: 'sess-parent-1',
+      name: 'review.md',
+      kind: 'markdown',
+      relativePath: 'subagents/reviewer-1/review.md',
+      mimeType: 'text/markdown',
+      bytes: 512,
+      updatedAtMs: 1_700_000_000_000,
+      revision: 'rev-1',
+      source: 'metis-file',
+      originChildSessionId: 'sess-child-1',
+      originRoleId: 'reviewer',
+    }
+    assert.equal(mirroredArtifact.originChildSessionId, 'sess-child-1')
+    assert.equal(mirroredArtifact.originRoleId, 'reviewer')
+
+    const diffPreview = '--- a/roles/reviewer.md\n+++ b/roles/reviewer.md\n@@ -1 +1 @@\n-onAsk: prompt\n+onAsk: deny'
+    const pendingPerm: HostPendingPermissionSummary = {
+      requestId: 'perm-cfg-1',
+      toolName: 'config_propose',
+      strict: true,
+      capability: 'metis.config',
+      diffPreview,
+    }
+    const permEv: MetisPermissionRequestEvent = {
+      seq: 20,
+      sessionId: 'sess-parent-1',
+      protocol: 'acp',
+      timestampMs: 1_700_000_000_100,
+      kind: 'permission_request',
+      requestId: 'perm-cfg-1',
+      toolName: 'config_propose',
+      risk: 'high',
+      strict: true,
+      capability: 'metis.config',
+      diffPreview,
+    }
+    assert.equal(pendingPerm.diffPreview, diffPreview)
+    assert.equal(permEv.strict, true)
+    assert.equal(permEv.diffPreview, diffPreview)
+
+    const summary: HostSessionSummary = {
+      sessionId: 'sess-child-1',
+      engineId: 'agy',
+      protocol: 'acp',
+      cwd: '/workspace',
+      state: 'running',
+      archived: false,
+      roleId: 'reviewer',
+      roleName: 'Reviewer',
+      onAsk: 'deny',
+      origin: 'subagent',
+      parentSessionId: 'sess-parent-1',
+      subagentMode: 'continuable',
+      delegationDepth: 1,
+      subagentChildren: [
+        {
+          id: 'sess-grandchild-1',
+          mode: 'one-shot',
+          label: 'Audit Helper',
+          name: 'audit-1',
+          delegationDepth: 2,
+          roleId: 'auditor',
+          roleName: 'Auditor',
+          onAsk: 'deny',
+        },
+      ],
+      pendingPermissions: [pendingPerm],
+      artifactCount: 1,
+      artifacts: [mirroredArtifact],
+      capabilities: DEFAULT_HOST_RUNTIME_CAPABILITIES,
+    }
+    assert.equal(summary.onAsk, 'deny')
+    assert.equal(summary.delegationDepth, 1)
+    assert.equal(summary.subagentChildren?.[0]?.delegationDepth, 2)
+    assert.equal(summary.subagentChildren?.[0]?.roleId, 'auditor')
+    assert.equal(summary.subagentChildren?.[0]?.roleName, 'Auditor')
+    assert.equal(summary.subagentChildren?.[0]?.onAsk, 'deny')
+    assert.equal(summary.artifacts?.[0]?.originChildSessionId, 'sess-child-1')
+    assert.equal(summary.artifacts?.[0]?.originRoleId, 'reviewer')
+
+    const eventsRes: HostSessionEventsResponse = {
+      sessionId: 'sess-child-1',
+      protocol: 'acp',
+      events: [permEv],
+      lastSeq: 20,
+      hasMore: false,
+      roleId: 'reviewer',
+      roleName: 'Reviewer',
+      onAsk: 'deny',
+      delegationDepth: 1,
+      subagentChildren: summary.subagentChildren,
+      pendingPermissions: [pendingPerm],
+      artifactCount: 1,
+      artifacts: [mirroredArtifact],
+      session: summary,
+    }
+    assert.equal(eventsRes.roleId, 'reviewer')
+    assert.equal(eventsRes.roleName, 'Reviewer')
+    assert.equal(eventsRes.onAsk, 'deny')
+    assert.equal(eventsRes.delegationDepth, 1)
   })
 })

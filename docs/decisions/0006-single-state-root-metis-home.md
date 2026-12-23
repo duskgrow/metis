@@ -17,7 +17,8 @@ Metis 产品矩阵在单台个人主机上同时包含配置、设备密钥、�
 - `host/`：隔离的底层主机运行时根目录（启动前强制覆盖 `DSH_HOME=$METIS_HOME/host` 并剥离父进程残留的 `DSH_*` 运行态变量，确保 Metis 绝不读写宿主的 `~/.dsh`），内部包含 `profile/`、`sessions/`、`storages/`、`cache/`、`host/permissions.json`（宿主级全局权限基线红线配置）与 `host/env-settings.json`（按需懒创建、`0600` 权限的宿主 Shell 与 `direnv` 环境配置）；
 - `tmp/`：隔离的私有运行时临时目录（启动前强制覆盖 `TMPDIR` / `TEMP` / `TMP`），其中 `tmp/terminal/` 按需懒创建并存放受管终端任务的完整输出日志（易失文件，随会话关闭或服务释放自动清理）；
 - `roles/`：用户自定义与覆写内置的声明式角色定义目录（Markdown + YAML frontmatter `MetisRoleSpec`）；
-- `sessions-meta.json`：跨引擎会话的被动角色与策略元数据（`roleId`、`onAsk`、`cwd` 与 Work OS DSH 策略，绝不存储密钥；服务端临时授权 `Session Grants` 仅为内存态易失授权，不落盘）；
+- `sessions-meta.json`：跨引擎会话的被动角色、策略与父子委派谱系元数据（`roleId`、`onAsk`、`cwd`、`origin`、`parentSessionId`、`subagentMode`、`delegationDepth` 与 Work OS DSH 策略，绝不存储密钥；服务端临时授权 `Session Grants` 仅为内存态易失授权，不落盘）；
+- `artifacts/`：按需懒创建的会话级 `metis-file` 产物存储目录（按会话隔离为 `artifacts/<session-slug>/` 并维护 `manifest.json`，用于持久化跨引擎委派镜像产物与 Metis 托管产物文件；原子 `0600` 写入并强制 canonical 路径围栏，会话永久删除时自动清理）；
 - `agents/`：隔离的 Metis 代理扩展目录（强制覆盖 `DSH_AGENTS_HOME=$METIS_HOME/agents`）；
 - `workspace/`：全新环境的默认工作区目录（仅在工作区注册表与历史会话均为空时自动初始化，不迁改已有用户的历史工作区）；
 - `worktrees/`：Metis 托管创建的 Git Worktree 根目录（按仓库与分支目录隔离存放，独立维护各 Worktree 的工作目录与 `HEAD`）；

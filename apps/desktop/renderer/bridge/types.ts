@@ -1,4 +1,29 @@
 import type {
+  MetisBuiltinCapabilityId,
+  MetisCapabilityId,
+  MetisDelegationInteraction,
+  MetisDirenvMode,
+  MetisEnvDirenvStatus,
+  MetisEnvSettings,
+  MetisEnvSettingsResponse,
+  MetisEnvShellSource,
+  MetisEnvShellStatus,
+  MetisGlobalPermissionBaseline,
+  MetisOnAskPolicy,
+  MetisPermissionEffect,
+  MetisPermissionRule,
+  MetisPermissionRuleMatch,
+  MetisRoleDelegation,
+  MetisRolePermissions,
+  MetisRoleRuntimeHints,
+  MetisRoleSpec,
+  MetisSandboxLevel,
+  MetisSessionGrant,
+  MetisShellDialect,
+  MetisShellSetting,
+  MetisUpdateEnvSettingsRequest,
+} from "@metis/protocol";
+import type {
   HostAuthTerminalResponse,
   HostAuthTerminalSnapshot,
   HostAuthTerminalState,
@@ -244,6 +269,32 @@ import type {
   WorkspaceFileReadData,
   WorkspaceFilesSearchResult,
 } from "./types-workspace";
+
+export type {
+  MetisBuiltinCapabilityId,
+  MetisCapabilityId,
+  MetisDelegationInteraction,
+  MetisDirenvMode,
+  MetisEnvDirenvStatus,
+  MetisEnvSettings,
+  MetisEnvSettingsResponse,
+  MetisEnvShellSource,
+  MetisEnvShellStatus,
+  MetisGlobalPermissionBaseline,
+  MetisOnAskPolicy,
+  MetisPermissionEffect,
+  MetisPermissionRule,
+  MetisPermissionRuleMatch,
+  MetisRoleDelegation,
+  MetisRolePermissions,
+  MetisRoleRuntimeHints,
+  MetisRoleSpec,
+  MetisSandboxLevel,
+  MetisSessionGrant,
+  MetisShellDialect,
+  MetisShellSetting,
+  MetisUpdateEnvSettingsRequest,
+};
 
 export type {
   HostAuthTerminalResponse,
@@ -709,6 +760,11 @@ export interface SessionItem {
   provider?: string;
   model?: string;
   permissionPreset?: PermissionMode;
+  roleId?: string;
+  roleName?: string;
+  onAsk?: MetisOnAskPolicy;
+  delegationDepth?: number;
+  sessionGrants?: readonly MetisSessionGrant[];
   effort?: ReasoningEffort;
   plan?: MetisPlanSnapshot | null;
   activeCompaction?: ActiveCompactionState | null;
@@ -752,6 +808,9 @@ export interface DesktopSnapshot {
     string,
     readonly HostRuntimeEngineDescriptor[]
   >;
+  rolesByNode?: Record<string, readonly MetisRoleSpec[]>;
+  permissionsBaselineByNode?: Record<string, MetisGlobalPermissionBaseline>;
+  envSettingsByNode?: Record<string, MetisEnvSettingsResponse>;
   lastError?: string | null;
   sessionErrorsBySession?: Record<string, string>;
   scopedErrors?: ScopedErrorEntry[];
@@ -799,12 +858,16 @@ export interface CreateWorkspaceResult {
 
 export interface CreateSessionOptions {
   readonly pendingWorkId?: WorkId;
+  readonly roleId?: string;
+  readonly onAsk?: MetisOnAskPolicy;
 }
 
 export interface MaterializedSessionModelSelection {
   readonly provider?: string;
   readonly model?: string;
   readonly effort?: string;
+  readonly roleId?: string;
+  readonly onAsk?: MetisOnAskPolicy;
 }
 
 export interface PendingInteractionTarget {
@@ -887,6 +950,7 @@ export interface RendererBridge {
   discoverHostWorktrees?(hostIds?: readonly string[]): Promise<void>;
   setDraftGitConfig(config: DraftGitConfig): void;
   setDraftAdditionalDirectories?(sessionId: string, dirs: readonly string[]): void;
+  setDraftRole?(sessionId: string, roleId: string): void;
   acknowledgeBranchDrift(sessionId: string): void;
   renameSession(sessionId: string, title: string): Promise<void>;
   toggleArchiveSession(sessionId: string): Promise<void>;
@@ -946,6 +1010,83 @@ export interface RendererBridge {
     sessionId: string,
     mode: PermissionMode,
   ): Promise<{ ok: boolean; error?: string } | void>;
+  listRoles?(
+    nodeId: string,
+  ): Promise<{
+    ok: boolean;
+    roles: readonly MetisRoleSpec[];
+    supported?: boolean;
+    error?: string;
+  }>;
+  saveRole?(
+    nodeId: string,
+    input: { readonly spec?: MetisRoleSpec; readonly markdown?: string },
+  ): Promise<{
+    ok: boolean;
+    role?: MetisRoleSpec;
+    markdown?: string;
+    error?: string;
+  }>;
+  deleteRole?(
+    nodeId: string,
+    roleId: string,
+  ): Promise<{
+    ok: boolean;
+    id?: string;
+    revertedToBuiltin?: boolean;
+    error?: string;
+  }>;
+  getPermissionsBaseline?(
+    nodeId: string,
+  ): Promise<{
+    ok: boolean;
+    baseline?: MetisGlobalPermissionBaseline;
+    supported?: boolean;
+    error?: string;
+  }>;
+  savePermissionsBaseline?(
+    nodeId: string,
+    baseline: MetisGlobalPermissionBaseline,
+  ): Promise<{
+    ok: boolean;
+    baseline?: MetisGlobalPermissionBaseline;
+    error?: string;
+  }>;
+  getEnvSettings?(
+    nodeId: string,
+    cwd?: string,
+  ): Promise<{
+    ok: boolean;
+    data?: MetisEnvSettingsResponse;
+    supported?: boolean;
+    error?: string;
+  }>;
+  saveEnvSettings?(
+    nodeId: string,
+    patch: MetisUpdateEnvSettingsRequest,
+    cwd?: string,
+  ): Promise<{
+    ok: boolean;
+    data?: MetisEnvSettingsResponse;
+    error?: string;
+  }>;
+  listSessionGrants?(
+    sessionId: string,
+  ): Promise<{
+    ok: boolean;
+    grants: readonly MetisSessionGrant[];
+    supported?: boolean;
+    error?: string;
+  }>;
+  revokeSessionGrant?(
+    sessionId: string,
+    grantId?: string,
+  ): Promise<{
+    ok: boolean;
+    revoked?: boolean;
+    grants: readonly MetisSessionGrant[];
+    error?: string;
+  }>;
   resolveApproval(
     approvalId: string,
     decision: "allow" | "deny",

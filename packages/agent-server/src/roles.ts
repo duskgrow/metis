@@ -12,6 +12,7 @@ import {
 import { dirname, join, resolve, sep } from 'node:path'
 import {
   DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  evaluateMetisPermission,
   isValidRoleId,
   parseMetisGlobalPermissionBaseline,
   parseMetisRoleSpec,
@@ -57,6 +58,7 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
       'ui.steps',
       'agents.delegate',
       'agents.message',
+      'metis.config',
       'work.read',
       'work.signal',
       'work.mutate',
@@ -130,7 +132,7 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
       },
     },
     delegation: {
-      allow: ['*'],
+      allow: ['explorer', 'image-gen'],
       maxDepth: 1,
       allowedSubagents: ['explorer', 'image-gen'],
       interaction: 'continuable',
@@ -205,6 +207,29 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
 const BUILTIN_ROLE_MAP: ReadonlyMap<string, MetisRoleSpec> = new Map(
   BUILTIN_METIS_ROLES.map((role) => [role.id, role]),
 )
+
+const PROTECTED_METIS_CONFIG_WRITE_OPS = [
+  'write_role',
+  'write_permissions',
+  'write_env',
+] as const
+
+const METIS_CONFIG_BASELINE_PROBE_ROLE: MetisRoleSpec = parseMetisRoleSpec({
+  schemaVersion: 1,
+  id: 'metis-config-baseline-probe',
+  name: 'Metis Config Baseline Probe',
+  description: 'Internal probe role validating immutable metis.config write redlines',
+  capabilities: ['metis.config'],
+  permissions: {
+    sandbox: 'unrestricted',
+    onAsk: 'prompt',
+    defaults: {
+      'metis.config': 'allow',
+    },
+    rules: [],
+  },
+  prompt: 'probe',
+})
 
 export interface MetisRoleRegistryOptions {
   readonly rolesDir: string
@@ -556,6 +581,23 @@ export class MetisRoleRegistry {
         'INVALID_BASELINE',
         err instanceof Error ? err.message : String(err),
       )
+    }
+    for (const configOp of PROTECTED_METIS_CONFIG_WRITE_OPS) {
+      const evalRes = evaluateMetisPermission({
+        role: METIS_CONFIG_BASELINE_PROBE_ROLE,
+        request: {
+          capability: 'metis.config',
+          configOp,
+        },
+        globalBaseline: validated,
+      })
+      if (evalRes.effectiveDecision !== 'ask_strict' && evalRes.effectiveDecision !== 'deny') {
+        throw new MetisRoleRegistryError(
+          400,
+          'INVALID_BASELINE',
+          `Global Permission Baseline must keep metis.config "${configOp}" at "ask_strict" or "deny" (got "${evalRes.effectiveDecision}")`,
+        )
+      }
     }
     const filePath = this.permissionsBaselineFilePath()
     writeTextFileAtomicSync(filePath, `${JSON.stringify(validated, null, 2)}\n`, 0o600)

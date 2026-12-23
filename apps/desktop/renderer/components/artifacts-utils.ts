@@ -24,6 +24,7 @@ export const SAFE_ARTIFACT_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
   "image/jpeg",
   "image/webp",
   "image/gif",
+  "image/avif",
   "image/svg+xml",
 ]);
 

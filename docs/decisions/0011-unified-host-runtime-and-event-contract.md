@@ -43,7 +43,7 @@
   - `MetisHostRuntime` 作为平台策略中枢平级托管 `DshEngineRuntime` 与 `AcpEngineRuntime`，并共享进程内事件唤醒总线 `SessionEventBus`（`packages/agent-server/src/session-event-bus.ts`）驱动长轮询即时唤醒、短窗口微批合并及客户端断连 `AbortSignal` 释放（`computeSessionMetaVersion` 将产物 `id@revision` 集合纳入指纹，避免 `includeMeta=0` 遗漏产物更新）；
   - `DshEngineRuntime` 严格遵守 [ADR 0002](./0002-compose-upstream-runtime-without-forking.md)，仅通过结构化上下文契约访问宿主服务，零 `@deepseek-ai/dsh*` 越界导入；对已归档/子代理会话执行被动守卫而不唤醒冷会话，且 DSH 实时审批继续由 WebSocket waterfall 处理（`POST /api/metis/sessions/permission` 对 DSH 返回 `501 UNSUPPORTED_OPERATION` 以避免与实时审批通道冲突）；
   - `createHostRuntimeFetchHandler` 在 `packages/agent-server/src/index.ts` 中挂载全部 28 条统一路由于已鉴权的节点连接层，强制请求体上限（20 MiB，兼容多模态附件载荷）、附件 ID 与产物相对路径穿越校验与结构化错误码映射（`BAD_REQUEST`、`SESSION_NOT_FOUND`、`SESSION_ARCHIVED`、`SESSION_BUSY`、`ENGINE_NOT_FOUND`、`ENGINE_BUSY`、`ENGINE_DISABLED`、`AUTH_METHOD_NOT_FOUND`、`AUTH_TERMINAL_NOT_FOUND`、`AUTH_TERMINAL_NOT_RUNNING`、`AUTH_TERMINAL_LIMIT`、`ATTACHMENT_NOT_FOUND`、`INVALID_PATH`、`ARTIFACT_TOO_LARGE`、`UNSUPPORTED_TYPE`、`ARTIFACT_READ_FAILED`、`SUBAGENT_READ_ONLY`、`SUBAGENT_NOT_CANCELLABLE`、`UNSUPPORTED_OPERATION`、`CWD_MISSING` 等）。
-- **`session-artifacts.ts` (`HostSessionArtifactProvider` + `agy-brain` 服务端只读适配器)**：定义引擎无关产物 SPI 并在服务端提供 `agy-brain` 只读适配器（借助 `packages/acp-runtime` 的路径越界/符号链接逃逸/文件大小上限校验与 `.metadata.json` 侧车元数据提取）；`MetisAcpService` 按会话串行刷新产物列表（轮次结束与显式查询时触发），通过 `diffSessionArtifacts` 去重并仅在新增/修订/删除时发出 `artifact_update` 事件且将产物摘要持久化至会话文件；客户端仅见会话内相对路径与修订号，永不触达 `driverSessionId` 或宿主绝对路径。
+- **`session-artifacts.ts` (`HostSessionArtifactProvider` + `agy-brain` 服务端只读适配器)**：定义引擎无关产物 SPI 并在服务端提供 `agy-brain` 只读适配器（借助 `packages/acp-runtime` 的路径越界/符号链接逃逸/文件大小上限校验与 `.metadata.json` 侧车元数据提取），并配合 `metis-file-artifact-store.ts`（`MetisFileArtifactStore`，`source: 'metis-file'`）在宿主层跨 DSH 与 ACP 统一合并会话产物（详见下文 2026-12 修订节）；`MetisAcpService` 按会话串行刷新产物列表（轮次结束与显式查询时触发），通过 `diffSessionArtifacts` 去重并仅在新增/修订/删除时发出 `artifact_update` 事件且将产物摘要持久化至会话文件；客户端仅见会话内相对路径与修订号，永不触达 `driverSessionId` 或宿主绝对路径。
 - **`mcp-catalog.ts` (`HostMcpCatalogProvider`)**：遵守 [ADR 0002](./0002-compose-upstream-runtime-without-forking.md) 通过结构化宿主上下文读取已配置的 MCP 服务列表与真实工具 schema 字节估算（工具未加载时保持 `undefined`，不捏造 `0`）；对外仅输出白名单脱敏 `HostMcpServerSummary`，仅在服务端开启、分叉与空闲回收后拉起（`ensureSessionLive`）ACP 会话时按服务名在内存中解析真实 `command`/`args`/`env`/`url`/`headers` 并静默跳过已在宿主删除或禁用的服务，再经传输能力过滤与 `validateMcpBudget` 校验后传递给子进程；`$METIS_HOME/acp-engines.json` 与 `$METIS_HOME/acp-sessions/<id>.json` 仅持久化服务名与 `additionalDirectories`，绝不落盘任何密钥。
 - **`auth-terminal-manager.ts` (`AuthTerminalManager`)**：在宿主侧统一管理 `AuthMethodTerminal` 受控交互登录子进程（本地与远端节点同构，不依赖 DSH 会话）：通过 `resolveTerminalAuthLaunchSpec` 剥离危险环境变量并以 `shell: false` 启动，提供 64 KiB UTF-8 码点安全循环缓冲与单调 `outputSeq` 增量轮询、stdin 写入上限（4096 字符且绝不落盘或打印日志）、5 分钟超时自动终止、并发会话上限、`SIGTERM → SIGKILL` 兜底回收以及退出码 0 后的单飞登录态/配额刷新；`logoutEngine` 对存在活跃会话的引擎返回 `409 ENGINE_BUSY`，空闲退出后自动清空旧配额缓存并通知会话，禁用引擎严禁拉起子进程。
 - **`host-runtime-events.ts`**：提供 `normalizeDshEventsToMetis` 与 `normalizeAcpEventsToMetis`，在服务端将 DSH 会话日志与 ACP 事件信封（含 `subagent`、`session_message` 子代理角色与全量遥测字段）归一化为 `MetisSessionEvent`，保障单调 `seq`、同 `seq` 分页不撕裂、增量游标语义一致以及异常载荷容错。
@@ -81,6 +81,19 @@
 在既有 27 条统一运行时路由之上新增宿主环境配置路由，使 `METIS_RUNTIME_ROUTES` 扩展至 **28 条**：
 
 - `/api/metis/runtime/env-settings`（`METIS_RUNTIME_ROUTES.envSettings`）：`GET`（支持可选 `?cwd=<path>`）返回当前宿主 Shell 与 `direnv` 配置及实时探测状态 `MetisEnvSettingsResponse`（`{ settings, shell, direnv, cwd? }`），绝不暴露具体环境变量值或内存态 `DIRENV_DIFF`；`PUT`（支持可选 `?cwd=<path>`）接收经严格校验的 `MetisUpdateEnvSettingsRequest` 增量补丁，原子写入 `$METIS_HOME/host/env-settings.json`（按需懒创建，`0600`，参见 [ADR 0006](./0006-single-state-root-metis-home.md)）并通知宿主环境解析器即时失效重算，返回更新后的 `MetisEnvSettingsResponse`。`MetisRuntimeClient` 通过 `getEnvSettings` 与 `saveEnvSettings` 封装该路由。
+
+## 修订：跨引擎委派元数据、统一会话产物合并与配置变更审批扩展（2026-12）
+
+本阶段在保持 **28 条 `METIS_RUNTIME_ROUTES`** 路由集合不变的前提下，向后兼容扩展会话创建/摘要、会话产物与审批事件契约，以承载跨引擎智能体委派、宿主托管产物镜像与受控 `metis.config` 变更确认：
+
+1. **跨引擎委派元数据与父子谱系重建**：
+   - `HostCreateSessionRequest` 扩展可选委派创建字段：`origin`（`'subagent'`）、`parentSessionId`、`subagentMode`、`subagentLabel`、`subagentName`、`delegationDepth`、`isDelegatedTurn` 与 `systemPromptAppend`（外部 ACP 经独立 `delegatedTurnPool` 调度 `isDelegatedTurn` 轮次，避免同步等待引发并发死锁）；
+   - `HostSessionSummary`（以及 `HostSessionEventsResponse` 与 `HostSubagentChildSummary`）承载 `origin`、`parentSessionId`、`subagentMode`、`delegationDepth` 等字段；跨引擎父子委派谱系持久化于 `$METIS_HOME/sessions-meta.json`，宿主层汇总会话时据此跨 DSH 与 ACP 统一重建 `subagentChildren` 列表，摆脱单引擎原生子代理记录限制。
+2. **统一会话产物溯源与宿主级 `metis-file` 合并**：
+   - `MetisSessionArtifact` 新增可选委派溯源字段 `originChildSessionId` 与 `originRoleId`；
+   - 宿主层通过 `MetisFileArtifactStore`（实现 `HostSessionArtifactProvider`，`source: 'metis-file'`，按需懒持久化于 `$METIS_HOME/artifacts/<session-slug>/`，参见 [ADR 0006](./0006-single-state-root-metis-home.md)）在 DSH 与 ACP 之上统一合并引擎原生来源（如 `agy-brain`）与 Metis 托管/委派镜像产物；既有 `GET /api/metis/sessions/artifacts`、`artifact_update` 事件及 `metaVersion` 指纹自动覆盖全部来源。
+3. **`ask_strict` 与 `metis.config` 统一 Diff 审批预览**：
+   - `MetisPermissionRequestEvent` 与 `HostPendingPermissionSummary` 扩展 `strict`、`capability` 与 `diffPreview` 字段，用于向各端透传 `ask_strict` 严格单次确认要求及 `metis.config`（`config_propose` 对应 `write_role` / `write_permissions` / `write_env`）经预校验生成的统一 Diff 预览，确保用户审查变更内容后经一次性精确参数审批票据落盘。
 
 ## 后续功能展开规范
 

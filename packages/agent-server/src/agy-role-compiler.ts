@@ -289,7 +289,12 @@ function deriveAllowedSubagentTypes(
 
 function isCapabilityPermittedByRole(
   role: MetisRoleSpec,
-  capability: 'terminal.exec' | 'search.code',
+  capability:
+    | 'terminal.exec'
+    | 'search.code'
+    | 'agents.delegate'
+    | 'agents.message'
+    | 'metis.config',
 ): boolean {
   const rules = role.permissions.rules ?? []
   const hasScopedNonDenyRule = rules.some(
@@ -343,11 +348,33 @@ export function shouldAttachMetisSearch(
   return !shouldAttachMetisTerminal(role) || platform === 'win32'
 }
 
+/**
+ * SSOT predicate determining whether a role should have the built-in
+ * `metis-agents` delegation MCP attached (true when the role permits
+ * `agents.delegate` with non-empty `delegation.allow`, OR permits `agents.message`).
+ */
+export function shouldAttachMetisAgents(role: MetisRoleSpec): boolean {
+  const canDelegate =
+    isCapabilityPermittedByRole(role, 'agents.delegate') &&
+    (role.delegation === undefined || role.delegation.allow.length > 0)
+  const canMessage = isCapabilityPermittedByRole(role, 'agents.message')
+  return canDelegate || canMessage
+}
+
+/**
+ * SSOT predicate determining whether a role should have the built-in
+ * `metis-config` configuration MCP attached (true when the role permits `metis.config`).
+ */
+export function shouldAttachMetisConfig(role: MetisRoleSpec): boolean {
+  return isCapabilityPermittedByRole(role, 'metis.config')
+}
+
 function deriveEagerMcpServers(
   role: MetisRoleSpec,
   attachedMcpServers?: readonly string[],
   options?: {
     readonly terminalBackend?: AgyBackendMode
+    readonly delegationBackend?: AgyBackendMode
     readonly platform?: NodeJS.Platform
   },
 ): string[] {
@@ -356,8 +383,25 @@ function deriveEagerMcpServers(
       ? new Set(attachedMcpServers.map((s) => s.trim()).filter(Boolean))
       : undefined
   const terminalBackend = options?.terminalBackend ?? 'native'
+  const delegationBackend = options?.delegationBackend ?? 'native'
   const platform = options?.platform ?? process.platform
   const eager = new Set<string>()
+
+  const isGatedBuiltinCapabilityServer = (server: string): boolean => {
+    if (
+      terminalBackend === 'metis-mcp' &&
+      (server === 'metis-terminal' || server === 'metis-search')
+    ) {
+      return true
+    }
+    if (delegationBackend === 'metis-mcp' && server === 'metis-agents') {
+      return true
+    }
+    if (server === 'metis-config') {
+      return true
+    }
+    return false
+  }
 
   let hasWorkCap = false
   let hasWildcardMcp = false
@@ -375,10 +419,7 @@ function deriveEagerMcpServers(
       const slashIdx = rest.indexOf('/')
       const server = (slashIdx >= 0 ? rest.slice(0, slashIdx) : rest).trim()
       if (server && server !== '*') {
-        if (
-          terminalBackend === 'metis-mcp' &&
-          (server === 'metis-terminal' || server === 'metis-search')
-        ) {
+        if (isGatedBuiltinCapabilityServer(server)) {
           continue
         }
         if (!attachedSet || attachedSet.has(server)) {
@@ -390,10 +431,7 @@ function deriveEagerMcpServers(
 
   if (hasWildcardMcp && attachedSet) {
     for (const server of attachedSet) {
-      if (
-        terminalBackend === 'metis-mcp' &&
-        (server === 'metis-terminal' || server === 'metis-search')
-      ) {
+      if (isGatedBuiltinCapabilityServer(server)) {
         continue
       }
       eager.add(server)
@@ -411,6 +449,16 @@ function deriveEagerMcpServers(
     if (shouldAttachMetisSearch(role, platform) && attachedSet?.has('metis-search')) {
       eager.add('metis-search')
     }
+  }
+
+  if (delegationBackend === 'metis-mcp') {
+    if (shouldAttachMetisAgents(role) && attachedSet?.has('metis-agents')) {
+      eager.add('metis-agents')
+    }
+  }
+
+  if (shouldAttachMetisConfig(role) && attachedSet?.has('metis-config')) {
+    eager.add('metis-config')
   }
 
   return [...eager]
@@ -636,6 +684,7 @@ export class AgyRoleCompiler {
 
     const eagerMcpServers = deriveEagerMcpServers(role, options.attachedMcpServers, {
       terminalBackend,
+      delegationBackend,
       platform,
     })
 

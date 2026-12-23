@@ -21,10 +21,13 @@ import {
   FileText,
   FolderPlus,
   Image as ImageIcon,
+  Lock,
   Paperclip,
   Plus,
   Quote,
+  Settings2,
   Shield,
+  ShieldCheck,
   Square,
   Upload,
   X,
@@ -59,6 +62,8 @@ import type {
   ConfigurableProviderInfo,
   InlineDiffComment,
   MetisPromptContentPart,
+  MetisRoleSpec,
+  MetisSandboxLevel,
   ModelCatalogEntry,
   PermissionMode,
   QueuedMessageItem,
@@ -70,7 +75,7 @@ import type {
   WorkspaceGitStatus,
 } from "../bridge/types";
 import type { DiffCommentPayload } from "../bridge/types-session";
-import { useKeyboard } from "../keyboard/context";
+import { useKeyboard, useRegisterOverlay } from "../keyboard/context";
 import { isMacPlatform } from "../keyboard/registry";
 import {
   dispatchOpenArtifact,
@@ -165,6 +170,10 @@ interface FloatingComposerProps {
   ) => void | boolean | Promise<boolean | void>;
   placeholder?: string;
   onPermissionModeChange?: (mode: PermissionMode) => void;
+  roles?: readonly MetisRoleSpec[];
+  onSelectRole?: (roleId: string) => void;
+  onOpenRoleSettings?: () => void;
+  onRevokeSessionGrant?: (grantId: string) => void | Promise<unknown>;
   onSetConfigOption?: (
     configId: string,
     value: string | boolean,
@@ -500,41 +509,25 @@ function resolveInitialComposerState(
   };
 }
 
-const SAFE_PERM_CYCLE: readonly PermissionMode[] = [
-  "plan",
-  "default",
-  "auto-edit",
-];
+const FALLBACK_DEFAULT_ROLE: MetisRoleSpec = {
+  schemaVersion: 1,
+  id: "default",
+  name: "默认角色",
+  description: "日常工程协作，支持读写工作区与按需审批",
+  source: "builtin",
+  capabilities: ["fs.read", "fs.write", "terminal.exec", "search.code"],
+  permissions: {
+    sandbox: "workspace-write",
+    onAsk: "prompt",
+  },
+  prompt: "",
+};
 
-function getNextSafePermissionMode(current: PermissionMode): PermissionMode {
-  if (current === "full-access") return "plan";
-  const idx = SAFE_PERM_CYCLE.indexOf(current);
-  if (idx < 0) return "plan";
-  return SAFE_PERM_CYCLE[(idx + 1) % SAFE_PERM_CYCLE.length]!;
+function formatSandboxBadge(sandbox: MetisSandboxLevel): string {
+  if (sandbox === "read-only") return "只读";
+  if (sandbox === "unrestricted") return "无限制";
+  return "读写工作区";
 }
-
-const PERM_OPTIONS: ReadonlyArray<{
-  mode: PermissionMode;
-  label: string;
-  desc: string;
-}> = [
-  { mode: "plan", label: "Plan", desc: "只读规划，不修改文件" },
-  {
-    mode: "default",
-    label: "默认审批",
-    desc: "写文件与执行命令前均需人工确认",
-  },
-  {
-    mode: "auto-edit",
-    label: "自动编辑",
-    desc: "自动允许工作区内文件写入，命令仍需审批",
-  },
-  {
-    mode: "full-access",
-    label: "完全访问",
-    desc: "跳过全部审批直接执行，仅限受控环境",
-  },
-];
 
 export function FloatingComposer({
   session,
@@ -569,7 +562,11 @@ export function FloatingComposer({
   activeProvider,
   onSelectModel,
   placeholder: placeholderProp,
-  onPermissionModeChange,
+  onPermissionModeChange: _onPermissionModeChange,
+  roles,
+  onSelectRole,
+  onOpenRoleSettings,
+  onRevokeSessionGrant,
   onSetConfigOption,
   queuedMessages = [],
   onRemoveQueued,
@@ -601,12 +598,19 @@ export function FloatingComposer({
     () => initialComposerStateRef.current!.trayAttachments,
   );
   const [openPop, setOpenPop] = useState<
-    "attach" | "perm" | "options" | "model" | "effort" | "preview" | null
+    | "attach"
+    | "role"
+    | "grants"
+    | "options"
+    | "model"
+    | "effort"
+    | "preview"
+    | null
   >(null);
-  const [confirmFull, setConfirmFull] = useState(false);
   const [remoteDirInputOpen, setRemoteDirInputOpen] = useState(false);
   const [remoteDirDraft, setRemoteDirDraft] = useState("");
-  const [permPulse, setPermPulse] = useState(false);
+  const [rolePulse, setRolePulse] = useState(false);
+  const [revokingGrantId, setRevokingGrantId] = useState<string | null>(null);
   const [previewChipId, setPreviewChipId] = useState<string | null>(null);
   const [inspectedNodeId, setInspectedNodeId] = useState<string | null>(null);
   const [recentAutoCollapse, setRecentAutoCollapse] =
@@ -617,13 +621,13 @@ export function FloatingComposer({
   const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(
     null,
   );
-  const [permMode, setPermMode] = useState<PermissionMode>(
-    session.permissionPreset ?? "default",
+  const [draftRoleId, setDraftRoleId] = useState<string>(
+    session.roleId ?? "default",
   );
-  const permModeRef = useRef<PermissionMode>(
-    session.permissionPreset ?? "default",
-  );
-  permModeRef.current = permMode;
+  const draftRoleIdRef = useRef<string>(session.roleId ?? "default");
+  draftRoleIdRef.current = draftRoleId;
+  const onSelectRoleRef = useRef(onSelectRole);
+  onSelectRoleRef.current = onSelectRole;
   const [provider, setProvider] = useState<string | undefined>(
     session.provider ?? activeProvider,
   );
@@ -681,9 +685,27 @@ export function FloatingComposer({
     draftPrefill: string | undefined;
   } | null>(null);
   const pulseTimerRef = useRef<number | undefined>(undefined);
-  const permPulseTimerRef = useRef<number | undefined>(undefined);
+  const rolePulseTimerRef = useRef<number | undefined>(undefined);
   const autoCollapseTimerRef = useRef<number | undefined>(undefined);
-  const cycleGuardRef = useRef({ disabled, hasSuggestions: false });
+  const availableRoles = useMemo<readonly MetisRoleSpec[]>(
+    () => (roles && roles.length > 0 ? roles : [FALLBACK_DEFAULT_ROLE]),
+    [roles],
+  );
+  const availableRolesRef = useRef<readonly MetisRoleSpec[]>(availableRoles);
+  availableRolesRef.current = availableRoles;
+  const cycleGuardRef = useRef({
+    disabled,
+    hasSuggestions: false,
+    isDraft: Boolean(session.isDraft),
+    rolesCount: availableRoles.length,
+  });
+
+  useRegisterOverlay(
+    openPop === "role" ||
+      openPop === "grants" ||
+      openPop === "attach" ||
+      openPop === "preview",
+  );
 
   const createInlineNodeId = useCallback((prefix: string): string => {
     nodeIdSeqRef.current += 1;
@@ -728,29 +750,28 @@ export function FloatingComposer({
     );
   }, []);
 
-  const selectPermissionMode = useCallback(
-    (mode: PermissionMode) => {
-      permModeRef.current = mode;
-      setPermMode(mode);
-      onPermissionModeChange?.(mode);
-    },
-    [onPermissionModeChange],
-  );
+  const selectDraftRole = useCallback((roleId: string) => {
+    draftRoleIdRef.current = roleId;
+    setDraftRoleId(roleId);
+    onSelectRoleRef.current?.(roleId);
+  }, []);
 
-  const cyclePermissionMode = useCallback(() => {
-    if (cycleGuardRef.current.disabled) return;
-    const next = getNextSafePermissionMode(permModeRef.current);
-    selectPermissionMode(next);
-    setConfirmFull(false);
-    setPermPulse(true);
-    if (permPulseTimerRef.current !== undefined) {
-      window.clearTimeout(permPulseTimerRef.current);
+  const cycleDraftRole = useCallback(() => {
+    if (cycleGuardRef.current.disabled || !cycleGuardRef.current.isDraft) return;
+    const list = availableRolesRef.current;
+    if (list.length <= 1) return;
+    const curIdx = list.findIndex((r) => r.id === draftRoleIdRef.current);
+    const nextRole = list[(curIdx + 1) % list.length]!;
+    selectDraftRole(nextRole.id);
+    setRolePulse(true);
+    if (rolePulseTimerRef.current !== undefined) {
+      window.clearTimeout(rolePulseTimerRef.current);
     }
-    permPulseTimerRef.current = window.setTimeout(() => {
-      setPermPulse(false);
-      permPulseTimerRef.current = undefined;
+    rolePulseTimerRef.current = window.setTimeout(() => {
+      setRolePulse(false);
+      rolePulseTimerRef.current = undefined;
     }, 240);
-  }, [selectPermissionMode]);
+  }, [selectDraftRole]);
 
   const persistComposer = useCallback(
     (
@@ -780,8 +801,8 @@ export function FloatingComposer({
       modelSelectSeqRef.current += 1;
       if (pulseTimerRef.current !== undefined)
         window.clearTimeout(pulseTimerRef.current);
-      if (permPulseTimerRef.current !== undefined)
-        window.clearTimeout(permPulseTimerRef.current);
+      if (rolePulseTimerRef.current !== undefined)
+        window.clearTimeout(rolePulseTimerRef.current);
       if (autoCollapseTimerRef.current !== undefined)
         window.clearTimeout(autoCollapseTimerRef.current);
       const target = draftTargetRef.current;
@@ -873,10 +894,10 @@ export function FloatingComposer({
 
       userEditedTargetRef.current = false;
       modelSelectSeqRef.current += 1;
-      const nextMode = session.permissionPreset ?? "default";
+      const nextRoleId = session.roleId ?? "default";
       const nextProvider = session.provider ?? activeProvider;
-      permModeRef.current = nextMode;
-      setPermMode(nextMode);
+      draftRoleIdRef.current = nextRoleId;
+      setDraftRoleId(nextRoleId);
       committedModelRef.current = {
         provider: nextProvider,
         model: session.model,
@@ -895,7 +916,8 @@ export function FloatingComposer({
       setInspectedNodeId(null);
       clearAutoCollapseBar();
       setPulsingChipId(null);
-      setPermPulse(false);
+      setRolePulse(false);
+      setRevokingGrantId(null);
       setActiveTrigger(null);
       setDismissedTokenKey(null);
       setRemoteDirInputOpen(false);
@@ -997,10 +1019,10 @@ export function FloatingComposer({
     setEffort(session.effort);
   }, [session.provider, session.model, session.effort]);
   useEffect(() => {
-    if (!session.permissionPreset) return;
-    permModeRef.current = session.permissionPreset;
-    setPermMode(session.permissionPreset);
-  }, [session.permissionPreset]);
+    const nextRoleId = session.roleId ?? "default";
+    draftRoleIdRef.current = nextRoleId;
+    setDraftRoleId(nextRoleId);
+  }, [session.roleId]);
   useEffect(() => {
     if (!draftOverride) return;
     const hydrated = hydrateComposerDocumentFromDraft({
@@ -1082,7 +1104,6 @@ export function FloatingComposer({
     const md = (e: MouseEvent) => {
       if (cardRef.current && !cardRef.current.contains(e.target as Node)) {
         setOpenPop(null);
-        setConfirmFull(false);
         setPreviewChipId(null);
         setInspectedNodeId(null);
         setRemoteDirInputOpen(false);
@@ -1117,7 +1138,6 @@ export function FloatingComposer({
       e.preventDefault();
       e.stopPropagation();
       setOpenPop(null);
-      setConfirmFull(false);
       setPreviewChipId(null);
       setInspectedNodeId(null);
       setRemoteDirInputOpen(false);
@@ -1251,16 +1271,18 @@ export function FloatingComposer({
   cycleGuardRef.current = {
     disabled: disabled || isSubagent,
     hasSuggestions: suggestions.length > 0,
+    isDraft: Boolean(session.isDraft),
+    rolesCount: availableRoles.length,
   };
 
   useEffect(() => {
     return kb.registerCommands([
       {
-        id: "composer.cycle-permission",
-        title: "切换权限模式",
+        id: "composer.cycle-role",
+        title: "切换草稿角色",
         category: "输入",
-        description: "在 Plan / 默认审批 / 自动编辑 间安全轮转",
-        keywords: ["permission", "mode", "plan", "auto-edit", "权限", "模式"],
+        description: "在新建会话草稿中切换智能体角色",
+        keywords: ["role", "角色", "切换"],
         defaultBindings: ["shift+tab"],
         regions: ["composer"],
         inputSafe: true,
@@ -1269,6 +1291,8 @@ export function FloatingComposer({
           if (
             ctx.hasOverlay ||
             ctx.region !== "composer" ||
+            !cycleGuardRef.current.isDraft ||
+            cycleGuardRef.current.rolesCount <= 1 ||
             cycleGuardRef.current.disabled ||
             cycleGuardRef.current.hasSuggestions
           ) {
@@ -1288,11 +1312,11 @@ export function FloatingComposer({
           return true;
         },
         run: () => {
-          cyclePermissionMode();
+          cycleDraftRole();
         },
       },
     ]);
-  }, [kb.registerCommands, cyclePermissionMode]);
+  }, [kb.registerCommands, cycleDraftRole]);
 
   const draftBranchError = useMemo(
     () =>
@@ -1354,8 +1378,19 @@ export function FloatingComposer({
   const inspectedNode = inspectedNodeId
     ? (doc.inlineNodes[inspectedNodeId] ?? null)
     : null;
-  const permLabel =
-    PERM_OPTIONS.find((p) => p.mode === permMode)?.label ?? "默认审批";
+  const effectiveRoleId = session.isDraft
+    ? draftRoleId
+    : (session.roleId ?? "default");
+  const matchedRole = availableRoles.find((r) => r.id === effectiveRoleId);
+  const roleDisplayName = session.isDraft
+    ? (matchedRole?.name ?? session.roleName ?? effectiveRoleId)
+    : (session.roleName ?? matchedRole?.name ?? session.roleId ?? "默认角色");
+  const activeSessionGrants = session.sessionGrants ?? [];
+  useEffect(() => {
+    if (openPop === "grants" && activeSessionGrants.length === 0) {
+      setOpenPop(null);
+    }
+  }, [openPop, activeSessionGrants.length]);
   const activeMode: "send" | "queue" | "steer" = isRunning
     ? modHeld
       ? "steer"
@@ -1666,7 +1701,7 @@ export function FloatingComposer({
       mode,
       ...(outboundAttachments ? { attachments: outboundAttachments } : {}),
       ...(outboundContentParts ? { contentParts: outboundContentParts } : {}),
-      permissionPreset: permMode,
+      ...(session.isDraft ? { roleId: draftRoleIdRef.current } : {}),
       model: modelName,
       effort,
     });
@@ -1779,7 +1814,6 @@ export function FloatingComposer({
       e.preventDefault();
       e.stopPropagation();
       setOpenPop(null);
-      setConfirmFull(false);
       setPreviewChipId(null);
       setInspectedNodeId(null);
       return true;
@@ -1854,9 +1888,8 @@ export function FloatingComposer({
     }
     setInspectedNodeId((cur) => (cur === node.id ? null : node.id));
   };
-  const togglePop = (pop: "attach" | "perm" | "preview") => {
+  const togglePop = (pop: "attach" | "role" | "grants" | "preview") => {
     setOpenPop(openPop === pop ? null : pop);
-    setConfirmFull(false);
     setPreviewChipId(null);
     setInspectedNodeId(null);
   };
@@ -2960,80 +2993,176 @@ export function FloatingComposer({
             </div>
             {!isSubagent && (
               <div className="pop-anchor">
-                <button
-                  type="button"
-                  className={`composer-chip perm-chip perm-${permMode}${permMode === "full-access" ? " danger" : ""}${permPulse ? " perm-pulse" : ""}`}
-                  disabled={disabled}
-                  onClick={() => togglePop("perm")}
-                  title={`权限模式：${permLabel}（⇧Tab 切换）`}
-                  data-perm-mode={permMode}
-                >
-                  <Shield size={12} />
-                  <span>{permLabel}</span>
-                </button>
-                {openPop === "perm" && (
-                  <div className="popover-menu perm-popover">
-                    <div className="popover-label perm-popover-head">
-                      <span>权限模式</span>
-                      <span className="perm-kbd-hint mono">⇧Tab 切换</span>
-                    </div>
-                    {PERM_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.mode}
-                        type="button"
-                        className={`popover-item perm-item ${permMode === opt.mode ? "active" : ""}`}
-                        onClick={() => {
-                          if (
-                            opt.mode === "full-access" &&
-                            permMode !== "full-access"
-                          ) {
-                            setConfirmFull(true);
-                            return;
-                          }
-                          selectPermissionMode(opt.mode);
-                          setConfirmFull(false);
-                          setOpenPop(null);
-                        }}
-                      >
-                        <span className="perm-item-head">
-                          <span>{opt.label}</span>
-                          {opt.mode === "full-access" && (
-                            <span className="perm-risk-tag">高风险</span>
-                          )}
-                        </span>
-                        <span className="perm-item-desc">{opt.desc}</span>
-                      </button>
-                    ))}
-                    {confirmFull && (
+                {session.isDraft ? (
+                  <>
+                    <button
+                      type="button"
+                      className={`composer-chip role-chip${rolePulse ? " perm-pulse" : ""}`}
+                      disabled={disabled}
+                      onClick={() => togglePop("role")}
+                      title={`角色：${roleDisplayName}（⇧Tab 切换）`}
+                      aria-haspopup="dialog"
+                      aria-expanded={openPop === "role"}
+                      data-testid="role-picker-trigger"
+                      data-role-id={effectiveRoleId}
+                      data-role-locked="false"
+                    >
+                      <Shield size={12} aria-hidden="true" />
+                      <span className="role-chip-label">{roleDisplayName}</span>
+                    </button>
+                    {openPop === "role" && (
                       <div
-                        className="perm-confirm-box"
-                        data-testid="full-access-confirm"
+                        className="popover-menu role-popover"
+                        role="dialog"
+                        aria-label="选择会话角色"
+                        data-testid="role-picker-popover"
                       >
-                        <span>
-                          切入完全访问将跳过全部命令与文件写入审批，确认继续？
-                        </span>
-                        <div className="perm-confirm-actions">
-                          <button
-                            type="button"
-                            className="btn-secondary"
-                            onClick={() => setConfirmFull(false)}
-                          >
-                            取消
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-danger"
-                            onClick={() => {
-                              selectPermissionMode("full-access");
-                              setConfirmFull(false);
-                              setOpenPop(null);
-                            }}
-                          >
-                            确认启用
-                          </button>
+                        <div className="popover-label perm-popover-head">
+                          <span>选择角色</span>
+                          {availableRoles.length > 1 && (
+                            <span className="perm-kbd-hint mono">
+                              ⇧Tab 切换
+                            </span>
+                          )}
                         </div>
+                        <div className="role-popover-list">
+                          {availableRoles.map((role) => {
+                            const active = role.id === effectiveRoleId;
+                            return (
+                              <button
+                                key={role.id}
+                                type="button"
+                                className={`popover-item perm-item role-item ${active ? "active" : ""}`}
+                                data-testid={`role-option-${role.id}`}
+                                onClick={() => {
+                                  selectDraftRole(role.id);
+                                  setOpenPop(null);
+                                  focusEditor();
+                                }}
+                              >
+                                <span className="perm-item-head">
+                                  <span>{role.name}</span>
+                                  <span
+                                    className={`role-sandbox-badge sandbox-${role.permissions.sandbox}`}
+                                  >
+                                    {formatSandboxBadge(
+                                      role.permissions.sandbox,
+                                    )}
+                                  </span>
+                                </span>
+                                {role.description && (
+                                  <span className="perm-item-desc">
+                                    {role.description}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {onOpenRoleSettings && (
+                          <div className="role-popover-footer">
+                            <button
+                              type="button"
+                              className="popover-item role-manage-link"
+                              data-testid="role-picker-manage"
+                              onClick={() => {
+                                setOpenPop(null);
+                                onOpenRoleSettings();
+                              }}
+                            >
+                              <Settings2 size={12} aria-hidden="true" />
+                              <span>管理角色...</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
+                  </>
+                ) : (
+                  <span
+                    className="composer-chip role-chip locked"
+                    title="角色在会话创建时锁定，新建会话可切换"
+                    data-testid="role-picker-trigger"
+                    data-role-id={effectiveRoleId}
+                    data-role-locked="true"
+                  >
+                    <Lock size={11} aria-hidden="true" />
+                    <span className="role-chip-label">{roleDisplayName}</span>
+                  </span>
+                )}
+              </div>
+            )}
+            {!isSubagent && activeSessionGrants.length > 0 && (
+              <div className="pop-anchor">
+                <button
+                  type="button"
+                  className="composer-chip grants-chip"
+                  disabled={disabled}
+                  onClick={() => togglePop("grants")}
+                  title={`本会话已授予 ${activeSessionGrants.length} 项临时权限，点击查看或撤销`}
+                  aria-haspopup="dialog"
+                  aria-expanded={openPop === "grants"}
+                  data-testid="session-grants-trigger"
+                >
+                  <ShieldCheck size={12} aria-hidden="true" />
+                  <span className="tnum">
+                    临时授权 {activeSessionGrants.length}
+                  </span>
+                </button>
+                {openPop === "grants" && (
+                  <div
+                    className="popover-menu grants-popover"
+                    role="dialog"
+                    aria-label="本会话临时授权"
+                    data-testid="session-grants-popover"
+                  >
+                    <div className="popover-label perm-popover-head">
+                      <span>本会话临时授权</span>
+                      <span className="perm-kbd-hint tnum">
+                        {activeSessionGrants.length} 项
+                      </span>
+                    </div>
+                    <div className="grants-popover-list">
+                      {activeSessionGrants.map((grant) => (
+                        <div
+                          key={grant.id}
+                          className="grants-popover-row"
+                          data-testid={`session-grant-row-${grant.id}`}
+                        >
+                          <div className="grants-popover-meta">
+                            <span className="grants-popover-label">
+                              {grant.label}
+                            </span>
+                            <span className="grants-popover-cap mono">
+                              {grant.capability}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="icon-btn icon-btn-sm grants-revoke-btn"
+                            disabled={
+                              disabled || revokingGrantId === grant.id
+                            }
+                            aria-label={`撤销授权 ${grant.label}`}
+                            title="撤销此临时授权"
+                            data-testid={`revoke-grant-${grant.id}`}
+                            onClick={() => {
+                              if (!onRevokeSessionGrant) return;
+                              setRevokingGrantId(grant.id);
+                              void Promise.resolve(
+                                onRevokeSessionGrant(grant.id),
+                              ).finally(() => {
+                                setRevokingGrantId((cur) =>
+                                  cur === grant.id ? null : cur,
+                                );
+                              });
+                            }}
+                          >
+                            <X size={12} aria-hidden="true" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>
@@ -3114,7 +3243,6 @@ export function FloatingComposer({
                   open={openPop === "options"}
                   onOpenChange={(next) => {
                     setOpenPop(next ? "options" : null);
-                    setConfirmFull(false);
                   }}
                   onUpdateOption={onSetConfigOption}
                   onReturnFocus={focusEditor}
@@ -3130,7 +3258,6 @@ export function FloatingComposer({
                   open={openPop === "model"}
                   onOpenChange={(next) => {
                     setOpenPop(next ? "model" : null);
-                    setConfirmFull(false);
                   }}
                   onSelectModel={handlePickerSelectModel}
                   onOpenModelSettings={onOpenModelSettings}
@@ -3145,7 +3272,6 @@ export function FloatingComposer({
                   open={openPop === "effort"}
                   onOpenChange={(next) => {
                     setOpenPop(next ? "effort" : null);
-                    setConfirmFull(false);
                   }}
                   onSelectModel={handlePickerSelectModel}
                   onReturnFocus={focusEditor}

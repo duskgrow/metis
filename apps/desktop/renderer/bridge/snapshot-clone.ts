@@ -359,6 +359,9 @@ function cloneSessionItem(session: SessionItem): SessionItem {
     ...(session.artifacts
       ? { artifacts: session.artifacts.map((a) => ({ ...a })) }
       : {}),
+    ...(session.sessionGrants
+      ? { sessionGrants: session.sessionGrants.map((g) => ({ ...g })) }
+      : {}),
   };
 }
 
@@ -679,6 +682,15 @@ export function cloneDesktopSnapshotShallow(
       : {}),
     ...(state.runtimeEnginesByNode
       ? { runtimeEnginesByNode: { ...state.runtimeEnginesByNode } }
+      : {}),
+    ...(state.rolesByNode
+      ? { rolesByNode: { ...state.rolesByNode } }
+      : {}),
+    ...(state.permissionsBaselineByNode
+      ? { permissionsBaselineByNode: { ...state.permissionsBaselineByNode } }
+      : {}),
+    ...(state.envSettingsByNode
+      ? { envSettingsByNode: { ...state.envSettingsByNode } }
       : {}),
     ...(state.sessionErrorsBySession
       ? { sessionErrorsBySession: { ...state.sessionErrorsBySession } }

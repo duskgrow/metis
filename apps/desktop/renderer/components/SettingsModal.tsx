@@ -13,7 +13,9 @@ import {
   Plus,
   RefreshCw,
   Server,
+  Shield,
   SlidersHorizontal,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
@@ -29,6 +31,8 @@ import { isMacPlatform } from "../keyboard/registry";
 import "../styles/settings.css";
 import { ModelSettingsTab } from "./ModelSettingsTab";
 import { SchemaForm } from "./SchemaForm";
+import { SettingsEnvironmentTab } from "./SettingsEnvironmentTab";
+import { SettingsRolesTab } from "./SettingsRolesTab";
 import { WorkspaceSettingsSection } from "./WorkspaceSettingsSection";
 import {
   formatHostStatusFull,
@@ -38,7 +42,14 @@ import {
 } from "./host-status-utils";
 
 export type SettingsTab =
-  "models" | "appearance" | "hosts" | "workspaces" | "identity" | "runtime";
+  | "models"
+  | "roles"
+  | "environment"
+  | "appearance"
+  | "hosts"
+  | "workspaces"
+  | "identity"
+  | "runtime";
 
 export type DesktopAtmosphere = "stone" | "slate" | "dusk";
 export type DesktopFontPreset = "precision" | "reading" | "craft";
@@ -195,6 +206,8 @@ export interface SettingsModalProps {
 
 const NAV_ITEMS: Array<{ id: SettingsTab; label: string }> = [
   { id: "models", label: "模型" },
+  { id: "roles", label: "角色与权限" },
+  { id: "environment", label: "环境" },
   { id: "appearance", label: "外观" },
   { id: "hosts", label: "节点" },
   { id: "workspaces", label: "工作区" },
@@ -557,6 +570,10 @@ export function SettingsModal({
   const navIcon = (id: SettingsTab) =>
     id === "models" ? (
       <Cpu size={14} />
+    ) : id === "roles" ? (
+      <Shield size={14} />
+    ) : id === "environment" ? (
+      <Terminal size={14} />
     ) : id === "appearance" ? (
       <Palette size={14} />
     ) : id === "hosts" ? (
@@ -619,6 +636,21 @@ export function SettingsModal({
                 initialProvider={initialProvider}
                 focusEngineId={initialFocusEngineId}
                 onFocusEngineHandled={onFocusEngineHandled}
+              />
+            )}
+            {tab === "roles" && (
+              <SettingsRolesTab
+                snapshot={snapshot}
+                nodeId={effectiveNodeId}
+                onChangeNodeId={setNodeId}
+                onSubModalOpenChange={setSubModalOpen}
+              />
+            )}
+            {tab === "environment" && (
+              <SettingsEnvironmentTab
+                snapshot={snapshot}
+                nodeId={effectiveNodeId}
+                onChangeNodeId={setNodeId}
               />
             )}
             {tab === "appearance" && (

@@ -41,6 +41,7 @@ const FILE_MUTATION_TOOL_NAMES = new Set(['write', 'edit', 'apply_patch'])
 
 const METIS_WORK_READ_TOOLS = new Set(['work_query', 'work_recall'])
 const METIS_WORK_WRITE_TOOLS = new Set(['work_mutate', 'work_signal'])
+const METIS_CONFIG_PROPOSE_TOOL = 'config_propose'
 
 const MCP_SERVER_INPUT_KEYS = ['ServerName', 'serverName', 'server_name', 'server'] as const
 const MCP_TOOL_INPUT_KEYS = ['ToolName', 'toolName', 'tool_name', 'tool', 'name'] as const
@@ -290,6 +291,50 @@ export interface MetisSessionPromptSection {
   readonly content: string
 }
 
+export interface MetisNativeToolCallContext {
+  readonly sessionId: string
+  readonly cwd?: string
+  readonly signal?: AbortSignal
+}
+
+export interface MetisNativeToolResult {
+  readonly result: unknown
+  readonly isError?: boolean
+}
+
+export type MetisDelegationToolName =
+  | 'agent_spawn'
+  | 'agent_send'
+  | 'agent_status'
+  | 'agent_cancel'
+
+export type MetisConfigToolName = 'config_read' | 'config_propose'
+
+export interface MetisDelegationServiceLike {
+  callTool(
+    ctx: MetisNativeToolCallContext,
+    tool: MetisDelegationToolName,
+    args: Record<string, unknown>,
+  ): Promise<MetisNativeToolResult>
+}
+
+export interface MetisConfigProposePreview {
+  readonly configOp?: string
+  readonly targetLabel?: string
+  readonly diff?: string
+  readonly valid?: boolean
+  readonly error?: string
+}
+
+export interface MetisConfigServiceLike {
+  callTool(
+    ctx: MetisNativeToolCallContext,
+    tool: MetisConfigToolName,
+    args: Record<string, unknown>,
+  ): Promise<MetisNativeToolResult>
+  previewPropose?(args: Record<string, unknown>): MetisConfigProposePreview
+}
+
 export interface MetisSessionPolicyProvider {
   readonly evaluateTool?: (
     sessionId: string,
@@ -300,6 +345,60 @@ export interface MetisSessionPolicyProvider {
     agent?: { readonly model?: string; readonly session?: unknown },
   ) => readonly MetisSessionPromptSection[] | undefined
   readonly getDeniedToolNames?: (sessionId: string) => readonly string[] | undefined
+  readonly getSessionCapabilities?: (sessionId: string) => readonly string[] | undefined
+}
+
+export interface DshNativeToolOutputDefinitionLike {
+  readonly schema: Record<string, unknown>
+  render(
+    args: unknown,
+    value: unknown,
+  ): readonly { readonly type: 'text'; readonly text: string }[]
+}
+
+export interface DshNativeToolRunContextLike {
+  readonly callId?: string
+  readonly name?: string
+  readonly agent?: DshAgentLike
+  readonly signal?: AbortSignal
+}
+
+export interface DshNativeToolDefinitionLike {
+  readonly name: string
+  readonly description: string
+  readonly parameters: Record<string, unknown>
+  readonly output: DshNativeToolOutputDefinitionLike
+  execute(args: unknown, exec: DshNativeToolRunContextLike): Promise<unknown>
+  isConcurrencySafe?(args: unknown): boolean
+  presentCall?(args: unknown):
+    | {
+        readonly card: 'generic'
+        readonly title: string
+        readonly kind?:
+          | 'read'
+          | 'edit'
+          | 'delete'
+          | 'move'
+          | 'search'
+          | 'execute'
+          | 'fetch'
+          | 'other'
+        readonly rawInput?: unknown
+      }
+    | undefined
+}
+
+export interface ApprovalRequestLike {
+  readonly agent?: DshAgentLike
+  readonly toolName?: string
+  readonly callId?: string
+  readonly reason?: string
+  readonly displayReason?: { readonly en: string; readonly [locale: string]: string }
+  readonly signal?: AbortSignal
+  strict?: true
+  command?: string
+  diffPreview?: string
+  title?: string
 }
 
 export interface DshPromptAssembleContextLike {
@@ -322,6 +421,7 @@ export interface DshSystemPromptServiceLike {
 }
 
 export interface DshAgentToolsLike extends ToolsServiceLike {
+  register?(definition: DshNativeToolDefinitionLike): unknown
   restrict?(filter: {
     readonly allow?: readonly string[]
     readonly deny?: readonly string[]
@@ -340,12 +440,17 @@ export interface DshAgentToolsLike extends ToolsServiceLike {
 export interface DshAgentContextLike {
   readonly tools?: DshAgentToolsLike
   readonly systemPrompt?: DshSystemPromptServiceLike
+  readonly workingDirectory?: { get?(session: unknown): unknown }
+  readonly metisSessionPolicy?: MetisSessionPolicyProvider
+  readonly metisDelegationService?: MetisDelegationServiceLike
+  readonly metisConfigService?: MetisConfigServiceLike
   get?(serviceName: string): unknown
 }
 
 export interface DshAgentLike {
   readonly id?: string
   readonly session?: unknown
+  readonly cwd?: string
   readonly model?:
     | string
     | {
@@ -358,6 +463,9 @@ export interface DshAgentLike {
 
 export interface AgentBaseContextLike {
   readonly metisSessionPolicy?: MetisSessionPolicyProvider
+  readonly metisDelegationService?: MetisDelegationServiceLike
+  readonly metisConfigService?: MetisConfigServiceLike
+  readonly workingDirectory?: { get?(session: unknown): unknown }
   readonly systemPrompt?: DshSystemPromptServiceLike
   readonly tools?: ToolsServiceLike
   readonly permissionPresets?: PermissionPresetsLike
@@ -402,6 +510,7 @@ interface ToolsServiceLike {
 }
 
 export interface ToolExecutionLike {
+  readonly callId?: string
   readonly name: string
   /** Canonical DSH `ToolExecution.arguments` payload. */
   readonly arguments?: unknown
@@ -414,6 +523,7 @@ export interface ToolExecutionLike {
     readonly session?: unknown
   }
   readonly parent?: unknown
+  readonly signal?: AbortSignal
   readonly annotations?: DshMcpToolAnnotationsLike
   readonly tool?: ToolDefinitionLike
   readonly definition?: ToolDefinitionLike
@@ -427,7 +537,7 @@ interface ToolErrorInfoLike {
   readonly reason?: string
 }
 
-type PreToolDecisionLike =
+export type PreToolDecisionLike =
   | { readonly kind: 'allow' }
   | { readonly kind: 'deny'; readonly reason: string; readonly info?: ToolErrorInfoLike }
   | { readonly kind: 'cancel' }
@@ -435,10 +545,16 @@ type PreToolDecisionLike =
       readonly kind: 'ask'
       readonly reason?: string
       readonly displayReason?: { readonly en: string; readonly [locale: string]: string }
+      readonly strict?: true
+      readonly command?: string
+      readonly diffPreview?: string
+      readonly title?: string
     }
 
 interface ToolScopeLike {
   readonly metisSessionPolicy?: MetisSessionPolicyProvider
+  readonly metisDelegationService?: MetisDelegationServiceLike
+  readonly metisConfigService?: MetisConfigServiceLike
   readonly permissionPresets?: PermissionPresetsLike
   readonly tools?: ToolsServiceLike
   get?(serviceName: string): unknown
@@ -551,6 +667,62 @@ function safeLogWarn(ctx: AgentBaseContextLike, message: string): void {
   }
 }
 
+function isDelegationServiceLike(value: unknown): value is MetisDelegationServiceLike {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { readonly callTool?: unknown }).callTool === 'function'
+  )
+}
+
+function isConfigServiceLike(value: unknown): value is MetisConfigServiceLike {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { readonly callTool?: unknown }).callTool === 'function'
+  )
+}
+
+function isWorkingDirectoryServiceLike(
+  value: unknown,
+): value is { readonly get: (session: unknown) => unknown } {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { readonly get?: unknown }).get === 'function'
+  )
+}
+
+function resolveOptionalService<T extends object>(
+  serviceName: string,
+  ctx: AgentBaseContextLike,
+  scope?: { get?(serviceName: string): unknown },
+  guard?: (value: unknown) => value is T,
+): T | undefined {
+  const matches = (value: unknown): value is T =>
+    typeof value === 'object' &&
+    value !== null &&
+    (guard === undefined || guard(value))
+
+  const fromScopeGet = safeGetService(scope, serviceName)
+  if (matches(fromScopeGet)) {
+    return fromScopeGet
+  }
+  const fromCtxGet = safeGetService(ctx, serviceName)
+  if (matches(fromCtxGet)) {
+    return fromCtxGet
+  }
+  const fromScopeProp = safeReadServiceProperty(scope, serviceName)
+  if (matches(fromScopeProp)) {
+    return fromScopeProp
+  }
+  const fromCtxProp = safeReadServiceProperty(ctx, serviceName)
+  if (matches(fromCtxProp)) {
+    return fromCtxProp
+  }
+  return undefined
+}
+
 function resolveMetisSessionPolicyProvider(
   ctx: AgentBaseContextLike,
   scope?: {
@@ -558,23 +730,426 @@ function resolveMetisSessionPolicyProvider(
     get?(serviceName: string): unknown
   },
 ): MetisSessionPolicyProvider | undefined {
-  const fromScopeGet = safeGetService(scope, 'metisSessionPolicy')
-  if (isPolicyProviderLike(fromScopeGet)) {
-    return fromScopeGet
+  return resolveOptionalService<MetisSessionPolicyProvider>(
+    'metisSessionPolicy',
+    ctx,
+    scope,
+    isPolicyProviderLike,
+  )
+}
+
+function resolveMetisDelegationService(
+  ctx: AgentBaseContextLike,
+  scope?: {
+    readonly metisDelegationService?: MetisDelegationServiceLike
+    get?(serviceName: string): unknown
+  },
+): MetisDelegationServiceLike | undefined {
+  return resolveOptionalService<MetisDelegationServiceLike>(
+    'metisDelegationService',
+    ctx,
+    scope,
+    isDelegationServiceLike,
+  )
+}
+
+function resolveMetisConfigService(
+  ctx: AgentBaseContextLike,
+  scope?: {
+    readonly metisConfigService?: MetisConfigServiceLike
+    get?(serviceName: string): unknown
+  },
+): MetisConfigServiceLike | undefined {
+  return resolveOptionalService<MetisConfigServiceLike>(
+    'metisConfigService',
+    ctx,
+    scope,
+    isConfigServiceLike,
+  )
+}
+
+function resolveAgentCwd(
+  ctx: AgentBaseContextLike,
+  agent: DshAgentLike | undefined,
+): string | undefined {
+  const session = agent?.session
+  if (session !== undefined) {
+    const workingDirectory = resolveOptionalService(
+      'workingDirectory',
+      ctx,
+      agent?.ctx,
+      isWorkingDirectoryServiceLike,
+    )
+    if (workingDirectory !== undefined) {
+      try {
+        const resolved = nonEmptyTrimmedString(workingDirectory.get(session))
+        if (resolved !== undefined) return resolved
+      } catch {
+        // Fall back to static session/agent cwd hints.
+      }
+    }
   }
-  const fromCtxGet = safeGetService(ctx, 'metisSessionPolicy')
-  if (isPolicyProviderLike(fromCtxGet)) {
-    return fromCtxGet
+  if (typeof session === 'object' && session !== null) {
+    const record = session as Record<string, unknown>
+    const sessionCwd = nonEmptyTrimmedString(record.cwd)
+    if (sessionCwd !== undefined) return sessionCwd
+    if (typeof record.header === 'object' && record.header !== null) {
+      const headerCwd = nonEmptyTrimmedString(
+        (record.header as Record<string, unknown>).cwd,
+      )
+      if (headerCwd !== undefined) return headerCwd
+    }
   }
-  const fromScopeProp = safeReadServiceProperty(scope, 'metisSessionPolicy')
-  if (isPolicyProviderLike(fromScopeProp)) {
-    return fromScopeProp
+  return nonEmptyTrimmedString(agent?.cwd)
+}
+
+const NATIVE_TOOL_OUTPUT_SCHEMA: Record<string, unknown> = {
+  description: 'Structured JSON result returned by the Metis host service.',
+}
+
+function toLosslessJsonValue(value: unknown): unknown {
+  if (value === undefined) return null
+  if (typeof value === 'number') {
+    if (Object.is(value, -0)) return 0
+    if (!Number.isFinite(value)) return String(value)
+    return value
   }
-  const fromCtxProp = safeReadServiceProperty(ctx, 'metisSessionPolicy')
-  if (isPolicyProviderLike(fromCtxProp)) {
-    return fromCtxProp
+  if (
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'boolean'
+  ) {
+    return value
   }
-  return undefined
+  try {
+    const serialized = JSON.stringify(value)
+    if (serialized === undefined) return null
+    return JSON.parse(serialized) as unknown
+  } catch {
+    return String(value)
+  }
+}
+
+function formatNativeToolError(toolName: string, result: unknown): string {
+  const direct = nonEmptyTrimmedString(result)
+  if (direct !== undefined) return direct
+  if (typeof result === 'object' && result !== null && !Array.isArray(result)) {
+    const record = result as Record<string, unknown>
+    const fromError = nonEmptyTrimmedString(record.error)
+    if (fromError !== undefined) return fromError
+    const fromMessage = nonEmptyTrimmedString(record.message)
+    if (fromMessage !== undefined) return fromMessage
+  }
+  try {
+    const serialized = JSON.stringify(result)
+    if (serialized && serialized !== 'null' && serialized !== '{}') {
+      return serialized
+    }
+  } catch {
+    // Fall through to generic message.
+  }
+  return `Tool "${toolName}" failed`
+}
+
+function renderNativeToolOutput(
+  _args: unknown,
+  value: unknown,
+): readonly { readonly type: 'text'; readonly text: string }[] {
+  const text =
+    typeof value === 'string' ? value : JSON.stringify(value ?? null)
+  return [{ type: 'text', text }]
+}
+
+interface NativeToolSpec<TName extends string> {
+  readonly name: TName
+  readonly description: string
+  readonly parameters: Record<string, unknown>
+  readonly concurrencySafe?: boolean
+  readonly presentCall?: DshNativeToolDefinitionLike['presentCall']
+}
+
+const METIS_DELEGATION_TOOL_SPECS: readonly NativeToolSpec<MetisDelegationToolName>[] =
+  [
+    {
+      name: 'agent_spawn',
+      description:
+        'Spawn a child agent session under a permitted role and optionally wait for its result.',
+      parameters: {
+        type: 'object',
+        properties: {
+          role: {
+            type: 'string',
+            description: 'Target role ID to spawn.',
+          },
+          prompt: {
+            type: 'string',
+            description: 'Initial task prompt for the spawned child agent.',
+          },
+          title: {
+            type: 'string',
+            description: 'Optional display title for the child session.',
+          },
+          cwd: {
+            type: 'string',
+            description: 'Optional working directory for the child session.',
+          },
+          wait: {
+            type: 'boolean',
+            description: 'Wait for the child session to settle before returning.',
+          },
+          timeout_ms: {
+            type: 'integer',
+            description: 'Optional wait timeout in milliseconds.',
+          },
+          mode: {
+            type: 'string',
+            enum: ['one_shot', 'continuable'],
+            description: 'Lifecycle mode for the spawned child session.',
+          },
+          output_path: {
+            type: 'string',
+            description: 'Optional artifact or output path for the child result.',
+          },
+          model: {
+            type: 'string',
+            description: 'Optional model override for the child session.',
+          },
+        },
+        required: ['role', 'prompt'],
+      },
+      presentCall(args) {
+        const record = readObjectRecord(args)
+        const role = nonEmptyTrimmedString(record?.role)
+        return {
+          card: 'generic',
+          kind: 'other',
+          title: role ? `Spawn ${role}` : 'Spawn subagent',
+          ...(record?.title !== undefined ? { rawInput: record.title } : {}),
+        }
+      },
+    },
+    {
+      name: 'agent_send',
+      description:
+        'Send a follow-up prompt to an existing continuable child agent session.',
+      parameters: {
+        type: 'object',
+        properties: {
+          child_session_id: {
+            type: 'string',
+            description: 'Target child session ID.',
+          },
+          prompt: {
+            type: 'string',
+            description: 'Follow-up prompt to deliver to the child session.',
+          },
+          wait: {
+            type: 'boolean',
+            description: 'Wait for the child turn to complete before returning.',
+          },
+          timeout_ms: {
+            type: 'integer',
+            description: 'Optional wait timeout in milliseconds.',
+          },
+        },
+        required: ['child_session_id', 'prompt'],
+      },
+      presentCall(args) {
+        const record = readObjectRecord(args)
+        const childId = nonEmptyTrimmedString(record?.child_session_id)
+        return {
+          card: 'generic',
+          kind: 'other',
+          title: childId ? `Message ${childId}` : 'Message subagent',
+        }
+      },
+    },
+    {
+      name: 'agent_status',
+      description:
+        'Inspect the status and output summary of spawned child agent sessions.',
+      parameters: {
+        type: 'object',
+        properties: {
+          child_session_id: {
+            type: 'string',
+            description: 'Optional child session ID to inspect.',
+          },
+          include_completed: {
+            type: 'boolean',
+            description: 'Include completed child sessions in the listing.',
+          },
+        },
+      },
+      concurrencySafe: true,
+      presentCall(args) {
+        const record = readObjectRecord(args)
+        const childId = nonEmptyTrimmedString(record?.child_session_id)
+        return {
+          card: 'generic',
+          kind: 'read',
+          title: childId ? `Check status of ${childId}` : 'Check subagent status',
+        }
+      },
+    },
+    {
+      name: 'agent_cancel',
+      description: 'Cancel an active child agent session.',
+      parameters: {
+        type: 'object',
+        properties: {
+          child_session_id: {
+            type: 'string',
+            description: 'Child session ID to cancel.',
+          },
+        },
+        required: ['child_session_id'],
+      },
+      presentCall(args) {
+        const record = readObjectRecord(args)
+        const childId = nonEmptyTrimmedString(record?.child_session_id)
+        return {
+          card: 'generic',
+          kind: 'delete',
+          title: childId ? `Cancel ${childId}` : 'Cancel subagent',
+        }
+      },
+    },
+  ]
+
+const METIS_CONFIG_TOOL_SPECS: readonly NativeToolSpec<MetisConfigToolName>[] = [
+  {
+    name: 'config_read',
+    description:
+      'Read Metis host configuration (roles, a specific role, permissions baseline, or environment settings).',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          enum: ['roles', 'role', 'permissions', 'env'],
+          description: 'Configuration resource to read.',
+        },
+        role_id: {
+          type: 'string',
+          description: 'Role ID when target is "role".',
+        },
+      },
+      required: ['target'],
+    },
+    concurrencySafe: true,
+    presentCall(args) {
+      const record = readObjectRecord(args)
+      const target = nonEmptyTrimmedString(record?.target)
+      const roleId = nonEmptyTrimmedString(record?.role_id)
+      return {
+        card: 'generic',
+        kind: 'read',
+        title:
+          target === 'role' && roleId
+            ? `Read role "${roleId}"`
+            : target
+              ? `Read config (${target})`
+              : 'Read configuration',
+      }
+    },
+  },
+  {
+    name: 'config_propose',
+    description:
+      'Propose a validated Metis configuration update (role, permissions, or env) for strict user diff approval before applying.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          enum: ['role', 'permissions', 'env'],
+          description: 'Configuration resource to update.',
+        },
+        action: {
+          type: 'string',
+          enum: ['upsert', 'delete'],
+          description: 'Mutation action to propose.',
+        },
+        role_id: {
+          type: 'string',
+          description: 'Target role ID when target is "role".',
+        },
+        data: {
+          type: 'object',
+          additionalProperties: true,
+          description: 'Configuration payload for upsert actions.',
+        },
+        summary: {
+          type: 'string',
+          description: 'Short human-readable summary of the proposed change.',
+        },
+      },
+      required: ['target', 'action'],
+    },
+    presentCall(args) {
+      const record = readObjectRecord(args)
+      const summary = nonEmptyTrimmedString(record?.summary)
+      const target = nonEmptyTrimmedString(record?.target)
+      const action = nonEmptyTrimmedString(record?.action)
+      return {
+        card: 'generic',
+        kind: 'edit',
+        title:
+          summary ??
+          (target && action
+            ? `Propose config ${action} (${target})`
+            : 'Propose configuration change'),
+      }
+    },
+  },
+]
+
+function buildNativeToolDefinition<TName extends string>(
+  spec: NativeToolSpec<TName>,
+  ctx: AgentBaseContextLike,
+  fallbackSessionId: string,
+  fallbackAgent: DshAgentLike,
+  invoke: (
+    callCtx: MetisNativeToolCallContext,
+    tool: TName,
+    args: Record<string, unknown>,
+  ) => Promise<MetisNativeToolResult>,
+): DshNativeToolDefinitionLike {
+  return {
+    name: spec.name,
+    description: spec.description,
+    parameters: spec.parameters,
+    output: {
+      schema: NATIVE_TOOL_OUTPUT_SCHEMA,
+      render: renderNativeToolOutput,
+    },
+    ...(spec.concurrencySafe === true
+      ? { isConcurrencySafe: () => true }
+      : {}),
+    ...(spec.presentCall !== undefined ? { presentCall: spec.presentCall } : {}),
+    async execute(args: unknown, exec?: DshNativeToolRunContextLike): Promise<unknown> {
+      const activeAgent = exec?.agent ?? fallbackAgent
+      const sessionId =
+        extractDshSessionId(activeAgent?.session) ??
+        extractDshSessionId(activeAgent) ??
+        fallbackSessionId
+      const cwd = resolveAgentCwd(ctx, activeAgent)
+      const callCtx: MetisNativeToolCallContext = {
+        sessionId,
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(exec?.signal !== undefined ? { signal: exec.signal } : {}),
+      }
+      const parsedArgs = readObjectRecord(args)
+      const normalizedArgs: Record<string, unknown> =
+        parsedArgs !== undefined ? { ...parsedArgs } : {}
+      const outcome = await invoke(callCtx, spec.name, normalizedArgs)
+      if (outcome?.isError === true) {
+        throw new Error(formatNativeToolError(spec.name, outcome.result))
+      }
+      return toLosslessJsonValue(outcome?.result)
+    },
+  }
 }
 
 function extractDshAgentModelId(agent: DshAgentLike | undefined): string | undefined {
@@ -826,9 +1401,12 @@ export function decideMetisDshToolPermission(
   execOrName: string | ToolExecutionLike,
   tools?: ToolsServiceLike,
 ): MetisDshToolDecision {
+  const toolName = typeof execOrName === 'string' ? execOrName : execOrName.name
+  if (stripVendorNamespace(toolName) === METIS_CONFIG_PROPOSE_TOOL) {
+    return mode === 'plan' ? 'deny' : 'ask'
+  }
   if (!mode || mode === 'full-access') return 'allow'
 
-  const toolName = typeof execOrName === 'string' ? execOrName : execOrName.name
   const rawInput = typeof execOrName === 'string' ? undefined : extractDshToolInput(execOrName)
   const parsedMcp = parseDshMcpTool(toolName, rawInput)
   if (parsedMcp !== undefined) {
@@ -857,6 +1435,17 @@ export function toolRequiresMetisApproval(
   return decideMetisDshToolPermission(mode, toolName) === 'ask'
 }
 
+interface PendingApprovalEnrichment {
+  readonly strict?: true
+  readonly command?: string
+  readonly diffPreview?: string
+  readonly title?: string
+  readonly expiresAtMs: number
+}
+
+const PENDING_APPROVAL_TTL_MS = 5 * 60 * 1000
+const MAX_PENDING_APPROVAL_ENTRIES = 256
+
 export function apply(
   ctx: AgentBaseContextLike,
   config: MetisBaseConfig = {},
@@ -864,6 +1453,209 @@ export function apply(
   const brandName = config.brandName ?? 'Metis'
   const personaNote = config.personaNote?.trim()
   const scopedPromptRegisteredAgents = new WeakSet<object>()
+  const pendingApprovalByCallId = new Map<string, PendingApprovalEnrichment>()
+  const pendingApprovalByFallbackKey = new Map<
+    string,
+    PendingApprovalEnrichment[]
+  >()
+
+  const pruneExpiredApprovals = (nowMs: number): void => {
+    for (const [key, entry] of pendingApprovalByCallId) {
+      if (entry.expiresAtMs <= nowMs) pendingApprovalByCallId.delete(key)
+    }
+    for (const [key, queue] of pendingApprovalByFallbackKey) {
+      const remaining = queue.filter((entry) => entry.expiresAtMs > nowMs)
+      if (remaining.length === 0) {
+        pendingApprovalByFallbackKey.delete(key)
+      } else if (remaining.length !== queue.length) {
+        pendingApprovalByFallbackKey.set(key, remaining)
+      }
+    }
+  }
+
+  const recordPendingApproval = (
+    exec: ToolExecutionLike,
+    sessionId: string | undefined,
+    enrichment: Omit<PendingApprovalEnrichment, 'expiresAtMs'>,
+  ): void => {
+    if (
+      enrichment.strict !== true &&
+      enrichment.command === undefined &&
+      enrichment.diffPreview === undefined &&
+      enrichment.title === undefined
+    ) {
+      return
+    }
+    const nowMs = Date.now()
+    pruneExpiredApprovals(nowMs)
+    const entry: PendingApprovalEnrichment = {
+      ...enrichment,
+      expiresAtMs: nowMs + PENDING_APPROVAL_TTL_MS,
+    }
+    const callId = nonEmptyTrimmedString(exec.callId)
+    if (callId !== undefined) {
+      if (pendingApprovalByCallId.size >= MAX_PENDING_APPROVAL_ENTRIES) {
+        const oldestKey = pendingApprovalByCallId.keys().next().value
+        if (oldestKey !== undefined) pendingApprovalByCallId.delete(oldestKey)
+      }
+      pendingApprovalByCallId.set(callId, entry)
+      exec.signal?.addEventListener(
+        'abort',
+        () => {
+          if (pendingApprovalByCallId.get(callId) === entry) {
+            pendingApprovalByCallId.delete(callId)
+          }
+        },
+        { once: true },
+      )
+      return
+    }
+
+    const fallbackKey = `${sessionId ?? ''}:${exec.name}`
+    const queue = pendingApprovalByFallbackKey.get(fallbackKey) ?? []
+    queue.push(entry)
+    while (queue.length > MAX_PENDING_APPROVAL_ENTRIES) queue.shift()
+    pendingApprovalByFallbackKey.set(fallbackKey, queue)
+    exec.signal?.addEventListener(
+      'abort',
+      () => {
+        const current = pendingApprovalByFallbackKey.get(fallbackKey)
+        if (!current) return
+        const idx = current.indexOf(entry)
+        if (idx >= 0) current.splice(idx, 1)
+        if (current.length === 0) pendingApprovalByFallbackKey.delete(fallbackKey)
+      },
+      { once: true },
+    )
+  }
+
+  const consumePendingApproval = (
+    req: ApprovalRequestLike,
+  ): PendingApprovalEnrichment | undefined => {
+    const nowMs = Date.now()
+    pruneExpiredApprovals(nowMs)
+    const callId = nonEmptyTrimmedString(req.callId)
+    if (callId !== undefined) {
+      const matched = pendingApprovalByCallId.get(callId)
+      if (matched !== undefined) {
+        pendingApprovalByCallId.delete(callId)
+        return matched
+      }
+    }
+    const sessionId =
+      extractDshSessionId(req.agent?.session) ?? extractDshSessionId(req.agent)
+    const toolName = nonEmptyTrimmedString(req.toolName)
+    if (toolName !== undefined) {
+      const fallbackKey = `${sessionId ?? ''}:${toolName}`
+      const queue = pendingApprovalByFallbackKey.get(fallbackKey)
+      if (queue && queue.length > 0) {
+        const matched = queue.shift()
+        if (queue.length === 0) pendingApprovalByFallbackKey.delete(fallbackKey)
+        return matched
+      }
+    }
+    return undefined
+  }
+
+  const enrichApprovalRequest = (req: unknown): void => {
+    if (typeof req !== 'object' || req === null) return
+    const approvalReq = req as ApprovalRequestLike
+    const pending = consumePendingApproval(approvalReq)
+    const isStrictFromReason =
+      typeof approvalReq.reason === 'string' &&
+      approvalReq.reason.includes('[ask_strict]')
+    const isStrict = pending?.strict === true || isStrictFromReason
+    try {
+      if (isStrict) {
+        approvalReq.strict = true
+      }
+      if (pending?.command !== undefined) {
+        approvalReq.command = pending.command
+      }
+      if (pending?.diffPreview !== undefined) {
+        approvalReq.diffPreview = pending.diffPreview
+      }
+      if (pending?.title !== undefined) {
+        approvalReq.title = pending.title
+      }
+    } catch {
+      // Ignore frozen or non-extensible approval request objects in mock callers.
+    }
+  }
+
+  const resolveConfigProposePreview = (
+    exec: ToolExecutionLike,
+    scope: ToolScopeLike,
+  ): MetisConfigProposePreview | undefined => {
+    const configService = resolveMetisConfigService(ctx, scope)
+    if (typeof configService?.previewPropose !== 'function') return undefined
+    const parsedArgs = readObjectRecord(extractDshToolInput(exec))
+    const args: Record<string, unknown> =
+      parsedArgs !== undefined ? { ...parsedArgs } : {}
+    try {
+      return configService.previewPropose(args)
+    } catch (error) {
+      return {
+        valid: false,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+
+  const buildAskDecision = (options: {
+    readonly exec: ToolExecutionLike
+    readonly sessionId: string | undefined
+    readonly isStrict: boolean
+    readonly baseReason: string
+    readonly displayReason?: { readonly en: string; readonly [locale: string]: string }
+    readonly preview?: MetisConfigProposePreview
+  }): Extract<PreToolDecisionLike, { readonly kind: 'ask' }> => {
+    const { exec, sessionId, isStrict, baseReason, preview } = options
+    const diffPreview =
+      typeof preview?.diff === 'string' && preview.diff.length > 0
+        ? preview.diff
+        : undefined
+    const title = nonEmptyTrimmedString(preview?.targetLabel)
+    const reason =
+      isStrict && !baseReason.startsWith('[ask_strict]')
+        ? `[ask_strict] ${baseReason}`
+        : baseReason
+    const displayReason =
+      options.displayReason ??
+      (isStrict
+        ? title !== undefined
+          ? {
+              en: `Strict confirmation required before applying configuration change to ${title}.`,
+              zh: `修改配置「${title}」前需进行严格人工确认。`,
+            }
+          : {
+              en: `Strict confirmation required before running "${exec.name}".`,
+              zh: `执行高风险工具「${exec.name}」前需进行严格人工确认。`,
+            }
+        : {
+            en: `Session policy requires approval before running "${exec.name}".`,
+            zh: `当前会话策略需经人工确认后才会执行工具「${exec.name}」。`,
+          })
+
+    recordPendingApproval(exec, sessionId, {
+      ...(isStrict ? { strict: true as const } : {}),
+      ...(diffPreview !== undefined
+        ? { command: diffPreview, diffPreview }
+        : {}),
+      ...(title !== undefined ? { title } : {}),
+    })
+
+    return {
+      kind: 'ask',
+      reason,
+      displayReason,
+      ...(isStrict ? { strict: true as const } : {}),
+      ...(diffPreview !== undefined
+        ? { command: diffPreview, diffPreview }
+        : {}),
+      ...(title !== undefined ? { title } : {}),
+    }
+  }
 
   if (typeof ctx.inject === 'function') {
     ctx.inject(['systemPrompt'], (spCtx: Record<string, any>) => {
@@ -938,6 +1730,9 @@ export function apply(
             return next()
           }
 
+          const canonicalToolName = stripVendorNamespace(exec.name)
+          const isConfigPropose = canonicalToolName === METIS_CONFIG_PROPOSE_TOOL
+
           // Unified per-session policy hook (4-state decision engine & RoleSpec).
           const policyProvider = resolveMetisSessionPolicyProvider(ctx, scope)
           const sessionId =
@@ -949,9 +1744,6 @@ export function apply(
           ) {
             const policyDecision = policyProvider.evaluateTool(sessionId, exec)
             if (policyDecision !== undefined) {
-              if (policyDecision.decision === 'allow') {
-                return next()
-              }
               if (policyDecision.decision === 'deny') {
                 return {
                   kind: 'deny',
@@ -964,46 +1756,106 @@ export function apply(
                   },
                 }
               }
+              if (policyDecision.decision === 'allow' && !isConfigPropose) {
+                return next()
+              }
+
+              let preview: MetisConfigProposePreview | undefined
+              if (isConfigPropose) {
+                preview = resolveConfigProposePreview(exec, scope)
+                if (preview?.valid === false) {
+                  return {
+                    kind: 'deny',
+                    reason:
+                      nonEmptyTrimmedString(preview.error) ??
+                      `invalid configuration proposal for "${exec.name}"`,
+                    info: {
+                      name: 'ToolArgsError',
+                      code: 'INVALID_ARGS',
+                    },
+                  }
+                }
+              }
+
               const downstream = await next()
               if (downstream.kind !== 'allow') return downstream
-              const isStrict = policyDecision.decision === 'ask_strict'
+              const isStrict =
+                policyDecision.decision === 'ask_strict' || isConfigPropose
+              const targetLabel = nonEmptyTrimmedString(preview?.targetLabel)
               const baseReason =
                 policyDecision.reason ??
                 (isStrict
-                  ? `session policy requires strict confirmation before running tool "${exec.name}"`
+                  ? targetLabel !== undefined
+                    ? `configuration change to "${targetLabel}" requires strict confirmation`
+                    : `session policy requires strict confirmation before running tool "${exec.name}"`
                   : `session policy requires approval before running tool "${exec.name}"`)
-              const reason =
-                isStrict && !baseReason.startsWith('[ask_strict]')
-                  ? `[ask_strict] ${baseReason}`
-                  : baseReason
-              const displayReason =
-                policyDecision.displayReason ??
-                (isStrict
-                  ? {
-                      en: `Strict confirmation required before running "${exec.name}".`,
-                      zh: `执行高风险工具「${exec.name}」前需进行严格人工确认。`,
-                    }
-                  : {
-                      en: `Session policy requires approval before running "${exec.name}".`,
-                      zh: `当前会话策略需经人工确认后才会执行工具「${exec.name}」。`,
-                    })
-              return {
-                kind: 'ask',
-                reason,
-                displayReason,
-              }
+              return buildAskDecision({
+                exec,
+                sessionId,
+                isStrict,
+                baseReason,
+                ...(policyDecision.displayReason !== undefined
+                  ? { displayReason: policyDecision.displayReason }
+                  : {}),
+                ...(preview !== undefined ? { preview } : {}),
+              })
             }
           }
 
           const session = exec.agent?.session
-          if (
-            session === undefined ||
-            typeof permissionPresets?.current !== 'function'
-          ) {
+          const hasPresetService =
+            session !== undefined &&
+            typeof permissionPresets?.current === 'function'
+          const preset = hasPresetService
+            ? permissionPresets.current(session)
+            : undefined
+          const mode = permissionModeFromPreset(preset)
+
+          // `config_propose` must NEVER be treated as read-only or auto-approved
+          // by any fallback path (even without permissionPresets or under full-access).
+          if (isConfigPropose) {
+            if (mode === 'plan') {
+              return {
+                kind: 'deny',
+                reason: `permission mode "${preset}" denies configuration mutation tool "${exec.name}"`,
+                info: {
+                  name: 'PermissionDeniedError',
+                  code: 'PERMISSION_DENIED',
+                },
+              }
+            }
+            const preview = resolveConfigProposePreview(exec, scope)
+            if (preview?.valid === false) {
+              return {
+                kind: 'deny',
+                reason:
+                  nonEmptyTrimmedString(preview.error) ??
+                  `invalid configuration proposal for "${exec.name}"`,
+                info: {
+                  name: 'ToolArgsError',
+                  code: 'INVALID_ARGS',
+                },
+              }
+            }
+            const downstream = await next()
+            if (downstream.kind !== 'allow') return downstream
+            const targetLabel = nonEmptyTrimmedString(preview?.targetLabel)
+            const baseReason =
+              targetLabel !== undefined
+                ? `configuration change to "${targetLabel}" requires strict confirmation`
+                : `configuration mutation tool "${exec.name}" requires strict confirmation`
+            return buildAskDecision({
+              exec,
+              sessionId,
+              isStrict: true,
+              baseReason,
+              ...(preview !== undefined ? { preview } : {}),
+            })
+          }
+
+          if (!hasPresetService) {
             return next()
           }
-          const preset = permissionPresets.current(session)
-          const mode = permissionModeFromPreset(preset)
           const decision = decideMetisDshToolPermission(mode, exec, toolsService)
           if (decision === 'allow') return next()
           if (decision === 'deny') {
@@ -1033,6 +1885,18 @@ export function apply(
   }
 
   if (typeof ctx.on === 'function') {
+    // Passive waterfall enricher: attaches strict confirmation & config diff
+    // preview metadata onto DSH `approval/request` payloads before delegating
+    // unconditionally to downstream answerers (`dsh-api-remotes`, Desktop, etc.).
+    ctx.on(
+      'approval/request',
+      (req: unknown, next: () => unknown) => {
+        enrichApprovalRequest(req)
+        return next()
+      },
+      { prepend: true },
+    )
+
     ctx.on('agent/created', (payload: unknown) => {
       const agent =
         typeof payload === 'object' && payload !== null && 'agent' in payload
@@ -1040,42 +1904,149 @@ export function apply(
           : undefined
       if (!agent) return
 
-      const policyProvider = resolveMetisSessionPolicyProvider(ctx)
-      if (!policyProvider) return
-
       const sessionId =
         extractDshSessionId(agent.session) ?? extractDshSessionId(agent)
       if (sessionId === undefined) return
 
-      if (typeof policyProvider.getDeniedToolNames === 'function') {
-        const deniedRaw = policyProvider.getDeniedToolNames(sessionId)
-        const agentTools = resolveAgentToolsService(agent)
-        if (
-          deniedRaw &&
-          deniedRaw.length > 0 &&
-          typeof agentTools?.restrict === 'function'
-        ) {
-          const validDenied = filterRestrictableToolNames(
-            deniedRaw,
-            agentTools,
-            agent,
+      const policyProvider = resolveMetisSessionPolicyProvider(ctx, agent.ctx)
+      const agentTools = resolveAgentToolsService(agent)
+
+      const deniedSet = new Set<string>()
+      let deniedRaw: readonly string[] | undefined
+      if (typeof policyProvider?.getDeniedToolNames === 'function') {
+        try {
+          deniedRaw = policyProvider.getDeniedToolNames(sessionId)
+          if (deniedRaw) {
+            for (const entry of deniedRaw) {
+              const trimmed = nonEmptyTrimmedString(entry)
+              if (trimmed !== undefined) deniedSet.add(trimmed)
+            }
+          }
+        } catch (error) {
+          safeLogWarn(
+            ctx,
+            `[metis-base] failed to query denied tools for session "${sessionId}": ${
+              error instanceof Error ? error.message : String(error)
+            }`,
           )
-          if (validDenied.length > 0) {
-            try {
-              agentTools.restrict({ deny: validDenied })
-            } catch (error) {
-              safeLogWarn(
-                ctx,
-                `[metis-base] failed to restrict tools for session "${sessionId}": ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
-              )
+        }
+      }
+
+      if (
+        deniedRaw &&
+        deniedRaw.length > 0 &&
+        typeof agentTools?.restrict === 'function'
+      ) {
+        const validDenied = filterRestrictableToolNames(
+          deniedRaw,
+          agentTools,
+          agent,
+        )
+        if (validDenied.length > 0) {
+          try {
+            agentTools.restrict({ deny: validDenied })
+          } catch (error) {
+            safeLogWarn(
+              ctx,
+              `[metis-base] failed to restrict tools for session "${sessionId}": ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            )
+          }
+        }
+      }
+
+      // Register role-gated native in-process DSH tools for host delegation & config services.
+      if (typeof agentTools?.register === 'function') {
+        let capabilitySet: ReadonlySet<string> | undefined
+        let capabilitiesQueryFailed = false
+        if (typeof policyProvider?.getSessionCapabilities === 'function') {
+          try {
+            const rawCaps = policyProvider.getSessionCapabilities(sessionId)
+            if (rawCaps !== undefined) {
+              const collected = new Set<string>()
+              for (const cap of rawCaps) {
+                const trimmed = nonEmptyTrimmedString(cap)
+                if (trimmed !== undefined) collected.add(trimmed)
+              }
+              capabilitySet = collected
+            }
+          } catch (error) {
+            capabilitiesQueryFailed = true
+            safeLogWarn(
+              ctx,
+              `[metis-base] failed to query session capabilities for "${sessionId}": ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            )
+          }
+        }
+
+        if (!capabilitiesQueryFailed) {
+          const delegationService = resolveMetisDelegationService(ctx, agent.ctx)
+          const allowDelegationTools =
+            delegationService !== undefined &&
+            (capabilitySet === undefined ||
+              capabilitySet.has('agents.delegate') ||
+              capabilitySet.has('agents.message'))
+          if (allowDelegationTools) {
+            for (const spec of METIS_DELEGATION_TOOL_SPECS) {
+              if (deniedSet.has(spec.name)) continue
+              try {
+                agentTools.register(
+                  buildNativeToolDefinition(
+                    spec,
+                    ctx,
+                    sessionId,
+                    agent,
+                    (callCtx, tool, args) =>
+                      delegationService.callTool(callCtx, tool, args),
+                  ),
+                )
+              } catch (error) {
+                safeLogWarn(
+                  ctx,
+                  `[metis-base] failed to register native tool "${spec.name}" for session "${sessionId}": ${
+                    error instanceof Error ? error.message : String(error)
+                  }`,
+                )
+              }
+            }
+          }
+
+          const configService = resolveMetisConfigService(ctx, agent.ctx)
+          const allowConfigTools =
+            configService !== undefined &&
+            !deniedSet.has('config_read') &&
+            (capabilitySet === undefined || capabilitySet.has('metis.config'))
+          if (allowConfigTools) {
+            for (const spec of METIS_CONFIG_TOOL_SPECS) {
+              if (deniedSet.has(spec.name)) continue
+              try {
+                agentTools.register(
+                  buildNativeToolDefinition(
+                    spec,
+                    ctx,
+                    sessionId,
+                    agent,
+                    (callCtx, tool, args) =>
+                      configService.callTool(callCtx, tool, args),
+                  ),
+                )
+              } catch (error) {
+                safeLogWarn(
+                  ctx,
+                  `[metis-base] failed to register native tool "${spec.name}" for session "${sessionId}": ${
+                    error instanceof Error ? error.message : String(error)
+                  }`,
+                )
+              }
             }
           }
         }
       }
 
-      if (typeof policyProvider.getPromptSections === 'function') {
+      if (typeof policyProvider?.getPromptSections === 'function') {
         const sections = policyProvider.getPromptSections(
           sessionId,
           toPolicyPromptAgentView(agent),

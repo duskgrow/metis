@@ -97,6 +97,11 @@ export function resolveMetisTerminalTmpDir(metisHome?: string): string {
   return join(resolveMetisRoot(metisHome), "tmp", "terminal");
 }
 
+/** Resolve Metis artifacts directory under `METIS_HOME/artifacts`. */
+export function resolveMetisArtifactsDir(metisHome?: string): string {
+  return join(resolveMetisRoot(metisHome), "artifacts");
+}
+
 export interface IsolatedRuntimeEnvOptions {
   readonly metisHome: string;
   readonly baseEnv?: NodeJS.ProcessEnv;

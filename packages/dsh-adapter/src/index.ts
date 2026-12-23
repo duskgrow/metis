@@ -115,6 +115,7 @@ export {
   resolveMetisAcpSessionsDir,
   resolveMetisAgentsHome,
   resolveMetisAgyPoliciesDir,
+  resolveMetisArtifactsDir,
   resolveMetisDefaultWorkspaceDir,
   resolveMetisEnvSettingsPath,
   resolveMetisHome,
