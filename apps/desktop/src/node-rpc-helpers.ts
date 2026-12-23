@@ -1465,13 +1465,22 @@ export interface WorkspaceFileReadRange {
   readonly limit?: number;
   readonly startLine?: number;
   readonly endLine?: number;
+  readonly includeMedia?: boolean;
+}
+
+export interface FetchWorkspaceFilesViaHttpOptions {
+  readonly includeExternalSymlinks?: boolean;
+  readonly recursive?: boolean;
+  readonly query?: string;
+  readonly limit?: number;
+  readonly filesOnly?: boolean;
 }
 
 export async function fetchWorkspaceFilesViaHttp(
   handle: MetisNodeHandle,
   cwd: string,
   dir?: string,
-  opts?: { readonly includeExternalSymlinks?: boolean },
+  opts?: FetchWorkspaceFilesViaHttpOptions,
 ): Promise<unknown> {
   const query = new URLSearchParams({ cwd });
   const trimmedDir = dir?.trim();
@@ -1480,6 +1489,25 @@ export async function fetchWorkspaceFilesViaHttp(
   }
   if (opts?.includeExternalSymlinks === true) {
     query.set("includeExternalSymlinks", "1");
+  }
+  if (opts?.recursive === true) {
+    query.set("recursive", "1");
+  }
+  const trimmedQuery = opts?.query?.trim();
+  if (trimmedQuery) {
+    query.set("query", trimmedQuery);
+  }
+  if (
+    opts?.limit !== undefined &&
+    Number.isFinite(opts.limit) &&
+    opts.limit >= 1
+  ) {
+    query.set("limit", String(Math.floor(opts.limit)));
+  }
+  if (opts?.filesOnly === true) {
+    query.set("filesOnly", "1");
+  } else if (opts?.filesOnly === false) {
+    query.set("filesOnly", "0");
   }
   return await handle.fetchJson(
     `/api/metis/workspace-files?${query.toString()}`,
@@ -1509,6 +1537,7 @@ export async function readWorkspaceFileViaHttp(
         : undefined;
   if (startLine !== undefined) query.set("startLine", String(startLine));
   if (endLine !== undefined) query.set("endLine", String(endLine));
+  if (range?.includeMedia === true) query.set("includeMedia", "1");
   return await handle.fetchJson(
     `/api/metis/workspace-file?${query.toString()}`,
   );
@@ -1632,6 +1661,7 @@ export interface ReadHostFileViaHttpOptions {
   readonly cwd?: string;
   readonly startLine?: number;
   readonly endLine?: number;
+  readonly includeMedia?: boolean;
 }
 
 export async function readHostFileViaHttp(
@@ -1647,6 +1677,9 @@ export async function readHostFileViaHttp(
   }
   if (opts?.endLine !== undefined && opts.endLine >= 1) {
     query.set("endLine", String(Math.floor(opts.endLine)));
+  }
+  if (opts?.includeMedia === true) {
+    query.set("includeMedia", "1");
   }
 
   try {
@@ -1688,6 +1721,7 @@ export async function readHostFileViaHttp(
         {
           startLine: opts?.startLine,
           endLine: opts?.endLine,
+          includeMedia: opts?.includeMedia,
         },
       );
       if (!isRecord(legacy)) {
@@ -1712,6 +1746,17 @@ export async function readHostFileViaHttp(
           : {}),
         eof: legacy.eof !== false,
         size: typeof legacy.size === "number" ? legacy.size : 0,
+        ...(typeof legacy.mtimeMs === "number" ? { mtimeMs: legacy.mtimeMs } : {}),
+        ...(typeof legacy.mimeType === "string" ? { mimeType: legacy.mimeType } : {}),
+        ...(typeof legacy.imageBase64 === "string"
+          ? { imageBase64: legacy.imageBase64 }
+          : {}),
+        ...(typeof legacy.oversized === "boolean"
+          ? { oversized: legacy.oversized }
+          : {}),
+        ...(typeof legacy.maxImageBytes === "number"
+          ? { maxImageBytes: legacy.maxImageBytes }
+          : {}),
       };
     } catch (fallbackError) {
       if (fallbackError instanceof Error) {

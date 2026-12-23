@@ -147,6 +147,7 @@ interface FloatingComposerProps {
   ) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
   workspaceFiles?: string[];
+  onSearchWorkspaceFiles?: (query: string) => Promise<string[]>;
   availableCommands?: readonly SlashCommandDescriptor[];
   textareaRef?: ComposerTextareaRef;
   onFocusComposer?: () => void;
@@ -343,6 +344,89 @@ function buildDiffCommentsAttachment(
 const VIRTUAL_DIFF_CHIP_ID = "__diff_comments__";
 const PASTE_COLLAPSE_UNDO_TIMEOUT_MS = 4000;
 
+const MAX_AT_FILE_SUGGESTIONS = 8;
+
+function scoreWorkspaceFileSuggestion(filePath: string, queryLower: string): number {
+  const norm = filePath.replace(/\\/g, "/");
+  const lower = norm.toLowerCase();
+  const slashIdx = lower.lastIndexOf("/");
+  const base = slashIdx >= 0 ? lower.slice(slashIdx + 1) : lower;
+  const dotIdx = base.lastIndexOf(".");
+  const baseStem = dotIdx > 0 ? base.slice(0, dotIdx) : base;
+
+  if (lower === queryLower) return 0;
+  if (base === queryLower) return 1;
+  if (baseStem === queryLower) return 2;
+  if (base.startsWith(queryLower)) return 3;
+  if (base.includes(queryLower)) return 4;
+  if (lower.startsWith(queryLower)) return 5;
+  if (lower.includes(`/${queryLower}`)) return 6;
+  if (lower.includes(queryLower)) return 7;
+  return -1;
+}
+
+/**
+ * Rank workspace-relative file paths for `@` autocomplete suggestions.
+ * Prioritizes exact path/basename/stem matches and basename prefix/substring
+ * matches before directory path prefix/substring matches, tie-breaking by
+ * shorter basename, shallower depth, and shorter path.
+ */
+export function rankWorkspaceFileSuggestions(
+  files: readonly string[],
+  query: string,
+  limit = MAX_AT_FILE_SUGGESTIONS,
+): string[] {
+  const maxItems = Math.max(1, Math.floor(limit));
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const raw of files) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    unique.push(trimmed);
+  }
+  const q = query.trim().toLowerCase().replace(/\\/g, "/");
+  if (!q) {
+    return unique.slice(0, maxItems);
+  }
+
+  const scored: Array<{
+    readonly path: string;
+    readonly lower: string;
+    readonly baseLen: number;
+    readonly score: number;
+    readonly depth: number;
+  }> = [];
+  for (const filePath of unique) {
+    const score = scoreWorkspaceFileSuggestion(filePath, q);
+    if (score < 0) continue;
+    const norm = filePath.replace(/\\/g, "/");
+    const slashIdx = norm.lastIndexOf("/");
+    const baseLen = slashIdx >= 0 ? norm.length - slashIdx - 1 : norm.length;
+    let depth = 0;
+    for (let i = 0; i < norm.length; i += 1) {
+      if (norm[i] === "/") depth += 1;
+    }
+    scored.push({
+      path: filePath,
+      lower: norm.toLowerCase(),
+      baseLen,
+      score,
+      depth,
+    });
+  }
+
+  scored.sort((a, b) => {
+    if (a.score !== b.score) return a.score - b.score;
+    if (a.baseLen !== b.baseLen) return a.baseLen - b.baseLen;
+    if (a.depth !== b.depth) return a.depth - b.depth;
+    if (a.path.length !== b.path.length) return a.path.length - b.path.length;
+    return a.lower.localeCompare(b.lower);
+  });
+
+  return scored.slice(0, maxItems).map((item) => item.path);
+}
+
 interface RecentAutoCollapseState {
   readonly nodeId: string;
   readonly lineCount: number;
@@ -472,6 +556,7 @@ export function FloatingComposer({
   onJumpToAttachment,
   onOpenFile,
   workspaceFiles = [],
+  onSearchWorkspaceFiles,
   availableCommands = FALLBACK_METIS_PLATFORM_COMMANDS,
   textareaRef: externalTaRef,
   onFocusComposer,
@@ -555,6 +640,11 @@ export function FloatingComposer({
   const [dismissedTokenKey, setDismissedTokenKey] = useState<string | null>(
     null,
   );
+  const [liveAtSearch, setLiveAtSearch] = useState<{
+    readonly query: string;
+    readonly files: readonly string[];
+  } | null>(null);
+  const liveAtSearchSeqRef = useRef(0);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<MarkdownComposerHandle | null>(null);
   const contentDomRef = useRef<HTMLElement | null>(null);
@@ -1074,6 +1164,37 @@ export function FloatingComposer({
       setDismissedTokenKey(null);
     }
   }, [activeTokenKey, dismissedTokenKey]);
+  const activeAtQuery =
+    activeTrigger?.kind === "file" ? activeTrigger.query.trim() : "";
+
+  useEffect(() => {
+    liveAtSearchSeqRef.current += 1;
+    setLiveAtSearch(null);
+  }, [onSearchWorkspaceFiles]);
+
+  useEffect(() => {
+    if (!onSearchWorkspaceFiles || !activeAtQuery) {
+      setLiveAtSearch(null);
+      return;
+    }
+    const reqSeq = ++liveAtSearchSeqRef.current;
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      void onSearchWorkspaceFiles(activeAtQuery)
+        .then((files) => {
+          if (!alive || liveAtSearchSeqRef.current !== reqSeq) return;
+          setLiveAtSearch({ query: activeAtQuery, files });
+        })
+        .catch(() => {
+          // Keep cached workspace files intact on transient search failure
+        });
+    }, 120);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [onSearchWorkspaceFiles, activeAtQuery]);
+
   const suggestions = useMemo(() => {
     if (
       !activeTrigger ||
@@ -1094,26 +1215,38 @@ export function FloatingComposer({
         }),
       );
     }
-    const q = activeTrigger.query.toLowerCase();
-    return workspaceFiles
-      .filter((f) => f.toLowerCase().includes(q))
-      .slice(0, 6)
-      .map((f) => ({
+    const candidateFiles =
+      liveAtSearch && liveAtSearch.query === activeAtQuery
+        ? [...workspaceFiles, ...liveAtSearch.files]
+        : workspaceFiles;
+    return rankWorkspaceFileSuggestions(
+      candidateFiles,
+      activeTrigger.query,
+      MAX_AT_FILE_SUGGESTIONS,
+    ).map((f) => {
+      const norm = f.replace(/\\/g, "/");
+      const slashIdx = norm.lastIndexOf("/");
+      const base = slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm;
+      const dirPart = slashIdx >= 0 ? norm.slice(0, slashIdx) : "";
+      return {
         id: f,
-        label: `@${f}`,
-        detail: "引用工作区文件",
+        label: `@${base}`,
+        detail: dirPart || "工作区根目录",
         inputHint: undefined,
         source: undefined,
         sourceLabel: undefined,
         kind: "file" as const,
-      }));
+      };
+    });
   }, [
     availableCommands,
     activeTrigger,
     activeTokenKey,
+    activeAtQuery,
     dismissedTokenKey,
     isSubagent,
     workspaceFiles,
+    liveAtSearch,
   ]);
   cycleGuardRef.current = {
     disabled: disabled || isSubagent,
@@ -2409,7 +2542,9 @@ export function FloatingComposer({
                 <button
                   key={item.id}
                   type="button"
-                  className={`popover-item ${item.kind === "cmd" ? "composer-suggest-item" : ""} ${idx === Math.min(suggestIdx, suggestions.length - 1) ? "active" : ""}`}
+                  title={item.kind === "file" ? item.id : undefined}
+                  data-file-path={item.kind === "file" ? item.id : undefined}
+                  className={`popover-item composer-suggest-item ${idx === Math.min(suggestIdx, suggestions.length - 1) ? "active" : ""}`}
                   onMouseDown={(e) => {
                     e.preventDefault();
                     applySuggestion(item);
@@ -2444,8 +2579,12 @@ export function FloatingComposer({
                     </>
                   ) : (
                     <>
-                      <span className="mono">{item.label}</span>
-                      <span className="perm-item-desc">{item.detail}</span>
+                      <span className="mono composer-suggest-name">
+                        {item.label}
+                      </span>
+                      <span className="mono perm-item-desc composer-suggest-desc">
+                        {item.detail}
+                      </span>
                     </>
                   )}
                 </button>

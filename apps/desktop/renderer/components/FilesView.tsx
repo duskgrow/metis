@@ -22,8 +22,10 @@ import {
   FolderMinus,
   FolderOpen,
   FolderSearch,
+  Image as ImageIcon,
   Link2,
   Loader2,
+  Maximize2,
   PanelLeftClose,
   PanelLeftOpen,
   PanelTopClose,
@@ -34,16 +36,23 @@ import {
   RotateCcw,
   Save,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
+import { createMarkdownImageResolver } from "../bridge/markdown-image-resolver";
 import {
+  dirnamePosixOrHost,
   findContainingAdditionalDirectory,
+  isImageFilePath,
+  isSvgFilePath,
   normalizeAdditionalDirectories,
   openLocalDirectory,
   parseUserPathInput,
   pathBaseName,
   resolveFileRefForWorkspace,
   sameWorkspacePath,
+  type OpenFileReferenceOptions,
   type ParsedFileReference,
 } from "../bridge/path-utils";
 import {
@@ -53,6 +62,7 @@ import {
   resolveHostTerminalSessionId,
   writeClipboardText,
 } from "../bridge/snapshot-utils";
+import { buildSafeImageDataUrlFromMedia } from "../bridge/svg-sanitize";
 import type {
   ComposerAttachment,
   DesktopSnapshot,
@@ -61,9 +71,11 @@ import type {
   RendererBridge,
   WorkspaceDiffResult,
   WorkspaceFileNode,
+  WorkspaceFileReadData,
 } from "../bridge/types";
 import { formatBinding } from "../keyboard/registry";
 import { MarkdownBody } from "./MarkdownBody";
+import { ImageLightbox, type LightboxImage } from "./MediaAttachments";
 import {
   SelectionPopover,
   type SelectionPopoverAction,
@@ -87,12 +99,67 @@ export interface FocusedFileTarget {
   nonce: number;
 }
 
+function isRootedDirPath(dir: string): boolean {
+  return (
+    dir === "~" ||
+    /^~[/\\]/.test(dir) ||
+    dir.startsWith("/") ||
+    /^[A-Za-z]:[/\\]/.test(dir) ||
+    /^\/\/[^/]+\/[^/]+/.test(dir) ||
+    /^\\\\[^\\]+\\[^\\]+/.test(dir) ||
+    /^file:/i.test(dir)
+  );
+}
+
+function resolveEffectiveBaseDir(
+  options?: OpenFileReferenceOptions,
+): string | undefined {
+  const baseCwd = options?.baseCwd?.trim() || "";
+  const rawBaseDir = options?.baseDir?.trim() || "";
+  const baseDir = rawBaseDir === "." || rawBaseDir === "./" ? "" : rawBaseDir;
+  if (baseDir) {
+    if (isRootedDirPath(baseDir) || !baseCwd) {
+      return baseDir;
+    }
+    const normCwd = baseCwd.replace(/\\/g, "/");
+    const trimmedCwd = normCwd === "/" ? "/" : normCwd.replace(/\/+$/, "");
+    const baseDirSlashed = baseDir
+      .replace(/\\/g, "/")
+      .replace(/^(?:\.\/)+/, "")
+      .replace(/\/+$/, "");
+    if (!baseDirSlashed) return trimmedCwd;
+    return trimmedCwd === "/"
+      ? `/${baseDirSlashed}`
+      : `${trimmedCwd}/${baseDirSlashed}`;
+  }
+  return baseCwd || undefined;
+}
+
+function joinHostWorkspacePath(cwd: string, relativePath: string): string {
+  const trimmedCwd = cwd.trim();
+  const trimmedRel = relativePath.trim();
+  if (!trimmedCwd || !trimmedRel) return "";
+  const useBackslash = trimmedCwd.includes("\\") && !trimmedCwd.includes("/");
+  const cleanCwd = trimmedCwd.replace(/[/\\]+$/, "");
+  const cleanRel = trimmedRel.replace(/^[/\\]+/, "");
+  if (useBackslash) {
+    return `${cleanCwd}\\${cleanRel.replace(/\//g, "\\")}`;
+  }
+  return `${cleanCwd}/${cleanRel.replace(/\\/g, "/")}`;
+}
+
 export function buildFocusedFileTarget(
   target: ParsedFileReference,
   workspaceCwd: string | undefined,
   nonce: number,
+  options?: OpenFileReferenceOptions,
 ): FocusedFileTarget {
-  const resolved = resolveFileRefForWorkspace(target.rawPath, workspaceCwd);
+  const effectiveBaseDir = resolveEffectiveBaseDir(options);
+  const resolved = resolveFileRefForWorkspace(
+    target.rawPath,
+    workspaceCwd,
+    effectiveBaseDir ? { baseDir: effectiveBaseDir } : undefined,
+  );
   if (resolved.kind === "workspace") {
     return {
       path: resolved.relativePath,
@@ -150,9 +217,31 @@ interface ExternalFileViewState {
   readonly binary: boolean;
   readonly truncated: boolean;
   readonly size: number;
+  readonly mimeType?: string;
+  readonly imageBase64?: string;
+  readonly oversized?: boolean;
+  readonly maxImageBytes?: number;
   readonly startLine?: number;
   readonly endLine?: number;
   readonly jumpNonce?: number;
+}
+
+interface WorkspaceFileTextMeta {
+  readonly truncated: boolean;
+  readonly size: number;
+  readonly mimeType?: string;
+}
+
+interface WorkspaceFileMetaState {
+  readonly scope: string;
+  readonly path: string;
+  readonly binary: boolean;
+  readonly truncated: boolean;
+  readonly size: number;
+  readonly mimeType?: string;
+  readonly imageBase64?: string;
+  readonly oversized?: boolean;
+  readonly maxImageBytes?: number;
 }
 
 interface ExternalBrowseRoot {
@@ -295,6 +384,7 @@ export function createFileSnippetAttachment(
 
 const MAX_TREE_CACHE_ENTRIES = 24;
 const MAX_FILE_CONTENT_CACHE_ENTRIES = 60;
+const MAX_FILE_MEDIA_CACHE_ENTRIES = 14;
 const MAX_SIGNAL_SCOPE_ENTRIES = 64;
 const EXPANDED_DIR_FETCH_CONCURRENCY = 4;
 
@@ -312,6 +402,8 @@ export interface FilesCacheStore {
   readonly treeCache: Map<string, WorkspaceFileNode[]>;
   readonly expandedCache: Map<string, Record<string, boolean>>;
   readonly fileContentCache: Map<string, string>;
+  readonly fileTextMetaCache: Map<string, WorkspaceFileTextMeta>;
+  readonly fileMediaCache: Map<string, WorkspaceFileReadData>;
   readonly staleScopes: Set<string>;
   readonly lastSeenSignals: Map<string, FilesWorkspaceSignalSnapshot>;
   readonly lastKnownFingerprintByScope: Map<string, string>;
@@ -322,6 +414,8 @@ export function createFilesCacheStore(): FilesCacheStore {
     treeCache: new Map<string, WorkspaceFileNode[]>(),
     expandedCache: new Map<string, Record<string, boolean>>(),
     fileContentCache: new Map<string, string>(),
+    fileTextMetaCache: new Map<string, WorkspaceFileTextMeta>(),
+    fileMediaCache: new Map<string, WorkspaceFileReadData>(),
     staleScopes: new Set<string>(),
     lastSeenSignals: new Map<string, FilesWorkspaceSignalSnapshot>(),
     lastKnownFingerprintByScope: new Map<string, string>(),
@@ -332,6 +426,8 @@ const defaultFilesCacheStore = createFilesCacheStore();
 const treeCache = defaultFilesCacheStore.treeCache;
 const expandedCache = defaultFilesCacheStore.expandedCache;
 const fileContentCache = defaultFilesCacheStore.fileContentCache;
+const fileTextMetaCache = defaultFilesCacheStore.fileTextMetaCache;
+const fileMediaCache = defaultFilesCacheStore.fileMediaCache;
 const staleScopes = defaultFilesCacheStore.staleScopes;
 const lastKnownFingerprintByScope =
   defaultFilesCacheStore.lastKnownFingerprintByScope;
@@ -361,6 +457,20 @@ function invalidateScopeFileContentCache(
   for (const key of Array.from(store.fileContentCache.keys())) {
     if (key.startsWith(prefix)) {
       store.fileContentCache.delete(key);
+    }
+  }
+  if (store.fileTextMetaCache) {
+    for (const key of Array.from(store.fileTextMetaCache.keys())) {
+      if (key.startsWith(prefix)) {
+        store.fileTextMetaCache.delete(key);
+      }
+    }
+  }
+  if (store.fileMediaCache) {
+    for (const key of Array.from(store.fileMediaCache.keys())) {
+      if (key.startsWith(prefix)) {
+        store.fileMediaCache.delete(key);
+      }
     }
   }
 }
@@ -1108,6 +1218,240 @@ function isEditableKeyboardTarget(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
+async function readWorkspaceFileWithMedia(
+  bridge: Pick<RendererBridge, "readWorkspaceFile" | "readWorkspaceFileDetail">,
+  nodeId: string,
+  filePath: string,
+  sessionId: string | undefined,
+  cwd: string | undefined,
+): Promise<WorkspaceFileReadData | null> {
+  const reqOpts = buildFilesRequestOpts(nodeId, cwd);
+  if (typeof bridge.readWorkspaceFileDetail === "function") {
+    return bridge.readWorkspaceFileDetail(nodeId, filePath, sessionId, {
+      ...reqOpts,
+      includeMedia: true,
+    });
+  }
+  const text = await bridge.readWorkspaceFile(
+    nodeId,
+    filePath,
+    sessionId,
+    reqOpts,
+  );
+  if (text === null) return null;
+  const byteSize =
+    typeof TextEncoder !== "undefined"
+      ? new TextEncoder().encode(text).byteLength
+      : text.length;
+  return {
+    path: filePath,
+    text,
+    binary: false,
+    truncated: false,
+    size: byteSize,
+    ...(isSvgFilePath(filePath) ? { mimeType: "image/svg+xml" } : {}),
+  };
+}
+
+const IMAGE_ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4] as const;
+
+function nextImageZoomStep(current: number, direction: 1 | -1): number {
+  if (direction > 0) {
+    for (const step of IMAGE_ZOOM_STEPS) {
+      if (step > current + 0.01) return step;
+    }
+    return IMAGE_ZOOM_STEPS[IMAGE_ZOOM_STEPS.length - 1]!;
+  }
+  for (let i = IMAGE_ZOOM_STEPS.length - 1; i >= 0; i -= 1) {
+    const step = IMAGE_ZOOM_STEPS[i]!;
+    if (step < current - 0.01) return step;
+  }
+  return IMAGE_ZOOM_STEPS[0]!;
+}
+
+interface FilesImagePreviewProps {
+  readonly src: string;
+  readonly alt: string;
+  readonly fileName: string;
+  readonly fileSize: number;
+  readonly mimeType?: string;
+  readonly onOpenLightbox: (item: LightboxImage) => void;
+}
+
+function FilesImagePreview({
+  src,
+  alt,
+  fileName,
+  fileSize,
+  mimeType,
+  onOpenLightbox,
+}: FilesImagePreviewProps) {
+  const [zoomMode, setZoomMode] = useState<"fit" | "manual">("fit");
+  const [zoomScale, setZoomScale] = useState(1);
+  const [naturalDims, setNaturalDims] = useState<{
+    readonly width: number;
+    readonly height: number;
+  } | null>(null);
+
+  useEffect(() => {
+    setZoomMode("fit");
+    setZoomScale(1);
+    setNaturalDims(null);
+  }, [src]);
+
+  const handleOpenLightbox = () => {
+    onOpenLightbox({
+      src,
+      name: fileName,
+      ...(naturalDims
+        ? { width: naturalDims.width, height: naturalDims.height }
+        : {}),
+      ...(fileSize > 0 ? { bytes: fileSize } : {}),
+      ...(mimeType ? { mediaType: mimeType } : {}),
+    });
+  };
+
+  const handleStepZoom = (direction: 1 | -1) => {
+    setZoomMode("manual");
+    setZoomScale((prev) =>
+      zoomMode === "fit"
+        ? nextImageZoomStep(1, direction)
+        : nextImageZoomStep(prev, direction),
+    );
+  };
+
+  const imgStyle =
+    zoomMode === "fit"
+      ? undefined
+      : naturalDims && naturalDims.width > 0 && naturalDims.height > 0
+        ? {
+            width: Math.max(1, Math.round(naturalDims.width * zoomScale)),
+            height: Math.max(1, Math.round(naturalDims.height * zoomScale)),
+          }
+        : {
+            width: `${Math.round(zoomScale * 100)}%`,
+          };
+
+  const metaParts: string[] = [];
+  if (naturalDims && naturalDims.width > 0 && naturalDims.height > 0) {
+    metaParts.push(`${naturalDims.width} × ${naturalDims.height}`);
+  }
+  if (fileSize > 0) {
+    metaParts.push(formatFileBytes(fileSize));
+  }
+  if (mimeType) {
+    metaParts.push(mimeType);
+  }
+
+  const canZoomOut =
+    zoomMode === "fit" || zoomScale > IMAGE_ZOOM_STEPS[0]! + 0.01;
+  const canZoomIn =
+    zoomMode === "fit" ||
+    zoomScale < IMAGE_ZOOM_STEPS[IMAGE_ZOOM_STEPS.length - 1]! - 0.01;
+
+  return (
+    <div className="files-image-viewer" data-testid="files-image-preview">
+      <div className="files-image-toolbar" role="toolbar" aria-label="图片缩放控制">
+        <div className="files-image-toolbar-group">
+          <button
+            type="button"
+            className={`inspector-quiet-btn${zoomMode === "fit" ? " active" : ""}`}
+            onClick={() => {
+              setZoomMode("fit");
+              setZoomScale(1);
+            }}
+            data-testid="files-image-zoom-fit"
+          >
+            <span>适应</span>
+          </button>
+          <button
+            type="button"
+            className={`inspector-quiet-btn${zoomMode === "manual" && Math.abs(zoomScale - 1) < 0.01 ? " active" : ""}`}
+            onClick={() => {
+              setZoomMode("manual");
+              setZoomScale(1);
+            }}
+            data-testid="files-image-zoom-100"
+          >
+            <span className="tnum">100%</span>
+          </button>
+          <button
+            type="button"
+            className="icon-btn icon-btn-sm files-viewer-close"
+            onClick={() => handleStepZoom(-1)}
+            disabled={!canZoomOut}
+            aria-label="缩小"
+            title="缩小"
+            data-testid="files-image-zoom-out"
+          >
+            <ZoomOut size={12} aria-hidden="true" />
+          </button>
+          <span
+            className="files-image-zoom-label mono tnum"
+            data-testid="files-image-zoom-percent"
+          >
+            {zoomMode === "fit" ? "适应" : `${Math.round(zoomScale * 100)}%`}
+          </span>
+          <button
+            type="button"
+            className="icon-btn icon-btn-sm files-viewer-close"
+            onClick={() => handleStepZoom(1)}
+            disabled={!canZoomIn}
+            aria-label="放大"
+            title="放大"
+            data-testid="files-image-zoom-in"
+          >
+            <ZoomIn size={12} aria-hidden="true" />
+          </button>
+        </div>
+        <button
+          type="button"
+          className="inspector-quiet-btn"
+          onClick={handleOpenLightbox}
+          aria-label="全屏查看大图"
+          title="全屏查看大图"
+          data-testid="files-image-lightbox-btn"
+        >
+          <Maximize2 size={12} aria-hidden="true" />
+          <span>查看大图</span>
+        </button>
+      </div>
+      <div className={`files-image-stage${zoomMode === "fit" ? " is-fit" : ""}`}>
+        <div className="files-image-canvas">
+          <button
+            type="button"
+            className="files-image-click-wrap"
+            onClick={handleOpenLightbox}
+            aria-label={`全屏查看大图 ${fileName}`}
+            title="点击查看大图"
+          >
+            <img
+              src={src}
+              alt={alt}
+              className={`files-image-img${zoomMode === "fit" ? " is-fit" : ""}`}
+              style={imgStyle}
+              onLoad={(e) => {
+                const img = e.currentTarget;
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  setNaturalDims({
+                    width: img.naturalWidth,
+                    height: img.naturalHeight,
+                  });
+                }
+              }}
+            />
+          </button>
+        </div>
+      </div>
+      {metaParts.length > 0 && (
+        <div className="files-image-meta mono tnum" data-testid="files-image-meta">
+          {metaParts.join(" · ")}
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface TreeRowsProps {
   nodes: WorkspaceFileNode[];
   depth: number;
@@ -1191,10 +1535,19 @@ function TreeRows({
               ) : (
                 <>
                   <span style={{ width: 12, flexShrink: 0 }} />
-                  <FileText
-                    size={13}
-                    style={{ flexShrink: 0, color: "var(--metis-text-muted)" }}
-                  />
+                  {isImageFilePath(node.name) ? (
+                    <ImageIcon
+                      size={13}
+                      style={{ flexShrink: 0, color: "var(--metis-text-muted)" }}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <FileText
+                      size={13}
+                      style={{ flexShrink: 0, color: "var(--metis-text-muted)" }}
+                      aria-hidden="true"
+                    />
+                  )}
                 </>
               )}
               <span className="diff-file-path mono">{node.name}</span>
@@ -1324,6 +1677,8 @@ export function FilesView({
   );
   const [focusedPath, setFocusedPath] = useState<string | null>(null);
   const [content, setContent] = useState<string | null>(null);
+  const [workspaceFileMeta, setWorkspaceFileMeta] =
+    useState<WorkspaceFileMetaState | null>(null);
   const [loadedFilePath, setLoadedFilePath] = useState<string | null>(null);
   const [loadingTree, setLoadingTree] = useState<boolean>(
     () => !missingWorkspaceContext && !treeCache.has(scopeKey),
@@ -1345,6 +1700,12 @@ export function FilesView({
   const [markdownViewMode, setMarkdownViewMode] = useState<
     "preview" | "source"
   >("preview");
+  const [svgViewMode, setSvgViewMode] = useState<"preview" | "source">(
+    "preview",
+  );
+  const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(
+    null,
+  );
   const [dragging, setDragging] = useState(false);
   const [isEditingFile, setIsEditingFile] = useState(false);
   const [editDraft, setEditDraft] = useState("");
@@ -1430,11 +1791,11 @@ export function FilesView({
   contentRef.current = content;
   const loadedFileRef = useRef<{ path: string | null; hasContent: boolean }>({
     path: loadedFilePath,
-    hasContent: content !== null,
+    hasContent: content !== null || workspaceFileMeta !== null,
   });
   loadedFileRef.current = {
     path: loadedFilePath,
-    hasContent: content !== null,
+    hasContent: content !== null || workspaceFileMeta !== null,
   };
   const handledJumpNonceRef = useRef<number | null>(null);
   const handledTargetActionNonceRef = useRef<number | null>(null);
@@ -1509,6 +1870,34 @@ export function FilesView({
     effectiveCwd,
     scopeKey,
   };
+  const activeWorkspaceFileMeta =
+    !isViewingExternalFile &&
+    workspaceFileMeta &&
+    workspaceFileMeta.scope === scopeKey &&
+    workspaceFileMeta.path === selectedPath
+      ? workspaceFileMeta
+      : null;
+  const activeFileBinary = isViewingExternalFile
+    ? activeExternalFile.binary
+    : Boolean(activeWorkspaceFileMeta?.binary);
+  const activeFileOversized = isViewingExternalFile
+    ? Boolean(activeExternalFile.oversized)
+    : Boolean(activeWorkspaceFileMeta?.oversized);
+  const activeFileSize = isViewingExternalFile
+    ? activeExternalFile.size
+    : (activeWorkspaceFileMeta?.size ?? 0);
+  const activeFileMaxImageBytes = isViewingExternalFile
+    ? activeExternalFile.maxImageBytes
+    : activeWorkspaceFileMeta?.maxImageBytes;
+  const activeFileMimeType = isViewingExternalFile
+    ? activeExternalFile.mimeType
+    : activeWorkspaceFileMeta?.mimeType;
+  const activeFileImageBase64 = isViewingExternalFile
+    ? activeExternalFile.imageBase64
+    : activeWorkspaceFileMeta?.imageBase64;
+  const activeFileTruncated = isViewingExternalFile
+    ? activeExternalFile.truncated
+    : Boolean(activeWorkspaceFileMeta?.truncated);
   const lines = useMemo(
     () => (content !== null ? content.split("\n") : []),
     [content],
@@ -1518,17 +1907,93 @@ export function FilesView({
     isMarkdownFile &&
     !loadingFile &&
     !fileError &&
-    !(isViewingExternalFile && activeExternalFile.binary) &&
+    !activeFileBinary &&
+    !activeFileOversized &&
     content !== null;
   const isMarkdownPreview =
     !isEditingFile && canRenderMarkdownPreview && markdownViewMode === "preview";
+  const isSvgFile =
+    isSvgFilePath(activeViewerPath) ||
+    activeFileMimeType?.toLowerCase() === "image/svg+xml";
+  const canRenderSvgPreview =
+    isSvgFile &&
+    !loadingFile &&
+    !fileError &&
+    !activeFileBinary &&
+    !activeFileOversized &&
+    content !== null;
+  const isSvgPreview =
+    !isEditingFile && canRenderSvgPreview && svgViewMode === "preview";
+  const isRasterImageCandidate =
+    !loadingFile &&
+    !fileError &&
+    !activeFileOversized &&
+    activeFileBinary &&
+    Boolean(activeFileMimeType) &&
+    activeFileMimeType?.toLowerCase() !== "image/svg+xml" &&
+    Boolean(activeFileImageBase64);
+  const rasterImageDataUrl = useMemo(() => {
+    if (
+      !isRasterImageCandidate ||
+      !activeFileMimeType ||
+      !activeFileImageBase64
+    ) {
+      return null;
+    }
+    return buildSafeImageDataUrlFromMedia(
+      activeFileMimeType,
+      activeFileImageBase64,
+    );
+  }, [isRasterImageCandidate, activeFileMimeType, activeFileImageBase64]);
+  const svgImageDataUrl = useMemo(() => {
+    if (!isSvgPreview || content === null) return null;
+    return buildSafeImageDataUrlFromMedia("image/svg+xml", content);
+  }, [isSvgPreview, content]);
+  const isImagePreviewActive = Boolean(rasterImageDataUrl) || isSvgPreview;
+  const isOversizedImage = !loadingFile && !fileError && activeFileOversized;
+  const isNonPreviewableBinary =
+    !loadingFile &&
+    !fileError &&
+    !activeFileOversized &&
+    activeFileBinary &&
+    !rasterImageDataUrl;
+  const activeMarkdownBaseDir = useMemo(() => {
+    if (!activeViewerPath) return null;
+    if (isViewingExternalFile) {
+      return (
+        activeExternalFile.parentDir ||
+        dirnamePosixOrHost(activeViewerPath) ||
+        null
+      );
+    }
+    return dirnamePosixOrHost(activeViewerPath) || null;
+  }, [activeViewerPath, isViewingExternalFile, activeExternalFile?.parentDir]);
+  const markdownImageResolver = useMemo(
+    () =>
+      createMarkdownImageResolver({
+        bridge,
+        nodeId: effectiveNodeId,
+        workspaceCwd: effectiveCwd,
+        baseDir: activeMarkdownBaseDir,
+        sessionId: effectiveSessionId,
+      }),
+    [
+      bridge,
+      effectiveNodeId,
+      effectiveCwd,
+      activeMarkdownBaseDir,
+      effectiveSessionId,
+    ],
+  );
   const shouldHighlightSource =
     !isEditingFile &&
     content !== null &&
     !loadingFile &&
     !fileError &&
-    !(isViewingExternalFile && activeExternalFile.binary) &&
-    !isMarkdownPreview;
+    !activeFileBinary &&
+    !activeFileOversized &&
+    !isMarkdownPreview &&
+    !isSvgPreview;
   const { lines: highlightedLines } = useHighlightedCodeLines(
     shouldHighlightSource ? (content ?? "") : "",
     activeViewerPath,
@@ -1665,6 +2130,7 @@ export function FilesView({
       const targetScope = scopeKeyRef.current;
       fileRefreshGenRef.current += 1;
       setSelectedState(null);
+      setWorkspaceFileMeta(null);
       setExternalActionError(null);
       setExternalFile({
         scope: targetScope,
@@ -1674,11 +2140,17 @@ export function FilesView({
         binary: file.binary,
         truncated: file.truncated,
         size: file.size,
+        ...(file.mimeType ? { mimeType: file.mimeType } : {}),
+        ...(file.imageBase64 ? { imageBase64: file.imageBase64 } : {}),
+        ...(file.oversized ? { oversized: true } : {}),
+        ...(file.maxImageBytes !== undefined
+          ? { maxImageBytes: file.maxImageBytes }
+          : {}),
         ...(opts?.startLine !== undefined ? { startLine: opts.startLine } : {}),
         ...(opts?.endLine !== undefined ? { endLine: opts.endLine } : {}),
         ...(opts?.jumpNonce !== undefined ? { jumpNonce: opts.jumpNonce } : {}),
       });
-      setContent(file.binary ? null : file.text);
+      setContent(file.binary || file.oversized ? null : file.text);
       setLoadedFilePath(file.path);
       setFileError(null);
       setLoadingFile(false);
@@ -1701,6 +2173,7 @@ export function FilesView({
       const reqSeq = ++externalFileReqSeqRef.current;
       fileRefreshGenRef.current += 1;
       setSelectedState(null);
+      setWorkspaceFileMeta(null);
       setExternalActionError(null);
       setExternalFile((prev) => {
         const keepMeta =
@@ -1717,6 +2190,14 @@ export function FilesView({
           binary: keepMeta ? prev.binary : false,
           truncated: keepMeta ? prev.truncated : false,
           size: keepMeta ? prev.size : 0,
+          ...(keepMeta && prev.mimeType ? { mimeType: prev.mimeType } : {}),
+          ...(keepMeta && prev.imageBase64
+            ? { imageBase64: prev.imageBase64 }
+            : {}),
+          ...(keepMeta && prev.oversized ? { oversized: true } : {}),
+          ...(keepMeta && prev.maxImageBytes !== undefined
+            ? { maxImageBytes: prev.maxImageBytes }
+            : {}),
           ...(opts?.startLine !== undefined
             ? { startLine: opts.startLine }
             : {}),
@@ -1726,7 +2207,7 @@ export function FilesView({
             : {}),
         };
       });
-      if (opts?.isRefresh && contentRef.current !== null) {
+      if (opts?.isRefresh) {
         setRefreshingFile(true);
       } else {
         setContent(null);
@@ -1745,6 +2226,7 @@ export function FilesView({
       try {
         const res = await bridge.readHostFile(effectiveNodeId, targetPath, {
           ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+          includeMedia: true,
         });
         if (
           !mountedRef.current ||
@@ -1885,7 +2367,7 @@ export function FilesView({
     hostOffline: activeHostOffline,
     loadingFile,
     fileError,
-    content,
+    content: activeFileBinary || activeFileOversized ? null : content,
   });
   const isEditDirty = isEditingFile && editDraft !== editBaseline;
   isEditDirtyRef.current = isEditDirty;
@@ -2023,13 +2505,35 @@ export function FilesView({
         }
 
         const contentKey = `${capturedScope}::${capturedPath}`;
+        fileMediaCache.delete(contentKey);
+        const updatedTextMeta: WorkspaceFileTextMeta = {
+          truncated: false,
+          size: res.result.sizeBytes,
+          ...(isSvgFilePath(capturedPath) ? { mimeType: "image/svg+xml" } : {}),
+        };
         setBoundedCache(
           fileContentCache,
           contentKey,
           nextContent,
           MAX_FILE_CONTENT_CACHE_ENTRIES,
         );
+        setBoundedCache(
+          fileTextMetaCache,
+          contentKey,
+          updatedTextMeta,
+          MAX_FILE_CONTENT_CACHE_ENTRIES,
+        );
         setContent(nextContent);
+        setWorkspaceFileMeta({
+          scope: capturedScope,
+          path: capturedPath,
+          binary: false,
+          truncated: false,
+          size: res.result.sizeBytes,
+          ...(updatedTextMeta.mimeType
+            ? { mimeType: updatedTextMeta.mimeType }
+            : {}),
+        });
         setLoadedFilePath(capturedPath);
         setEditBaseline(nextContent);
         setEditDraft(nextContent);
@@ -2094,7 +2598,10 @@ export function FilesView({
       }
       if (!selectedPath) return;
       fileRefreshGenRef.current += 1;
-      fileContentCache.delete(`${scopeKey}::${selectedPath}`);
+      const key = `${scopeKey}::${selectedPath}`;
+      fileContentCache.delete(key);
+      fileTextMetaCache.delete(key);
+      fileMediaCache.delete(key);
       setFileReloadTick((n) => n + 1);
     },
     [activeExternalFile, openExternalFile, scopeKey, selectedPath],
@@ -2164,6 +2671,7 @@ export function FilesView({
         parsed.rawPath,
         {
           ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+          includeMedia: true,
         },
       );
       if (
@@ -2391,84 +2899,138 @@ export function FilesView({
 
     const fileTask =
       capturedSelectedPath && !isEditingRef.current
-        ? ctx.bridge
-          .readWorkspaceFile(
+        ? readWorkspaceFileWithMedia(
+            ctx.bridge,
             ctx.effectiveNodeId,
             capturedSelectedPath,
             ctx.effectiveSessionId,
-            buildFilesRequestOpts(ctx.effectiveNodeId, ctx.effectiveCwd),
+            ctx.effectiveCwd,
           )
-          .then((nextText) => {
-            if (isFileStale() || isEditingRef.current || nextText === null) {
-              return;
-            }
-            const contentKey = `${targetScopeKey}::${capturedSelectedPath}`;
-            setBoundedCache(
-              fileContentCache,
-              contentKey,
-              nextText,
-              MAX_FILE_CONTENT_CACHE_ENTRIES,
-            );
-            const reconciled = reconcileSilentFileContent(
-              contentRef.current,
-              nextText,
-            );
-            if (!reconciled.changed) {
+            .then((detail) => {
+              if (isFileStale() || isEditingRef.current || detail === null) {
+                return;
+              }
+              const contentKey = `${targetScopeKey}::${capturedSelectedPath}`;
+              if (detail.binary || detail.oversized) {
+                fileContentCache.delete(contentKey);
+                fileTextMetaCache.delete(contentKey);
+                setBoundedCache(
+                  fileMediaCache,
+                  contentKey,
+                  detail,
+                  MAX_FILE_MEDIA_CACHE_ENTRIES,
+                );
+                setContent(null);
+                setWorkspaceFileMeta({
+                  scope: targetScopeKey,
+                  path: capturedSelectedPath,
+                  binary: detail.binary,
+                  truncated: detail.truncated,
+                  size: detail.size,
+                  ...(detail.mimeType ? { mimeType: detail.mimeType } : {}),
+                  ...(detail.imageBase64
+                    ? { imageBase64: detail.imageBase64 }
+                    : {}),
+                  ...(detail.oversized ? { oversized: true } : {}),
+                  ...(detail.maxImageBytes !== undefined
+                    ? { maxImageBytes: detail.maxImageBytes }
+                    : {}),
+                });
+                setLoadedFilePath(capturedSelectedPath);
+                setFileError(null);
+                setPopover(null);
+                return;
+              }
+              if (detail.text === null) {
+                return;
+              }
+              const nextText = detail.text;
+              fileMediaCache.delete(contentKey);
+              setBoundedCache(
+                fileContentCache,
+                contentKey,
+                nextText,
+                MAX_FILE_CONTENT_CACHE_ENTRIES,
+              );
+              setBoundedCache(
+                fileTextMetaCache,
+                contentKey,
+                {
+                  truncated: detail.truncated,
+                  size: detail.size,
+                  ...(detail.mimeType ? { mimeType: detail.mimeType } : {}),
+                },
+                MAX_FILE_CONTENT_CACHE_ENTRIES,
+              );
+              setWorkspaceFileMeta({
+                scope: targetScopeKey,
+                path: capturedSelectedPath,
+                binary: false,
+                truncated: detail.truncated,
+                size: detail.size,
+                ...(detail.mimeType ? { mimeType: detail.mimeType } : {}),
+              });
+              const reconciled = reconcileSilentFileContent(
+                contentRef.current,
+                nextText,
+              );
+              if (!reconciled.changed) {
+                setFileError(null);
+                return;
+              }
+              setContent(reconciled.content);
+              setLoadedFilePath(capturedSelectedPath);
               setFileError(null);
-              return;
-            }
-            setContent(reconciled.content);
-            setLoadedFilePath(capturedSelectedPath);
-            setFileError(null);
-            setPopover(null);
-            const currentRange = lineRangeRef.current;
-            if (currentRange) {
-              const newLineCount = Math.max(
-                1,
-                reconciled.content.split("\n").length,
-              );
-              const clampedAnchor = Math.max(
-                1,
-                Math.min(currentRange.anchor, newLineCount),
-              );
-              const clampedFocus = Math.max(
-                1,
-                Math.min(currentRange.focus, newLineCount),
-              );
-              if (
-                clampedAnchor !== currentRange.anchor ||
-                clampedFocus !== currentRange.focus
-              ) {
-                const clamped = { anchor: clampedAnchor, focus: clampedFocus };
-                lineRangeRef.current = clamped;
-                setLineRange(clamped);
-              }
-            }
-          })
-          .catch((err: unknown) => {
-            if (isFileStale()) return;
-            if (isFileNotFoundError(err)) {
-              setContent(null);
-              setLoadedFilePath(null);
               setPopover(null);
-              setFileError(
-                err instanceof Error && err.message
-                  ? err.message
-                  : "文件已被删除或不存在",
-              );
-            }
-          })
-          .finally(() => {
-            if (waitJumpNonce !== null) {
-              if (pendingJumpRevalidationNonceRef.current === waitJumpNonce) {
-                pendingJumpRevalidationNonceRef.current = null;
+              const currentRange = lineRangeRef.current;
+              if (currentRange) {
+                const newLineCount = Math.max(
+                  1,
+                  reconciled.content.split("\n").length,
+                );
+                const clampedAnchor = Math.max(
+                  1,
+                  Math.min(currentRange.anchor, newLineCount),
+                );
+                const clampedFocus = Math.max(
+                  1,
+                  Math.min(currentRange.focus, newLineCount),
+                );
+                if (
+                  clampedAnchor !== currentRange.anchor ||
+                  clampedFocus !== currentRange.focus
+                ) {
+                  const clamped = { anchor: clampedAnchor, focus: clampedFocus };
+                  lineRangeRef.current = clamped;
+                  setLineRange(clamped);
+                }
               }
-              setPendingJumpRevalidationNonce((cur) =>
-                cur === waitJumpNonce ? null : cur,
-              );
-            }
-          })
-      : Promise.resolve();
+            })
+            .catch((err: unknown) => {
+              if (isFileStale()) return;
+              if (isFileNotFoundError(err)) {
+                setContent(null);
+                setWorkspaceFileMeta(null);
+                setLoadedFilePath(null);
+                setPopover(null);
+                setFileError(
+                  err instanceof Error && err.message
+                    ? err.message
+                    : "文件已被删除或不存在",
+                );
+              }
+            })
+            .finally(() => {
+              if (waitJumpNonce !== null) {
+                if (pendingJumpRevalidationNonceRef.current === waitJumpNonce) {
+                  pendingJumpRevalidationNonceRef.current = null;
+                }
+                setPendingJumpRevalidationNonce((cur) =>
+                  cur === waitJumpNonce ? null : cur,
+                );
+              }
+            })
+        : Promise.resolve();
 
     void Promise.all([treeTask, fileTask]).finally(() => {
       silentRevalidateInFlightRef.current = false;
@@ -2530,7 +3092,9 @@ export function FilesView({
   const handleMarkdownOpenFile = useCallback(
     (ref: ParsedFileReference) => {
       const nextNonce = ++localJumpNonceRef.current;
-      const target = buildFocusedFileTarget(ref, effectiveCwd, nextNonce);
+      const target = buildFocusedFileTarget(ref, effectiveCwd, nextNonce, {
+        baseDir: activeMarkdownBaseDir,
+      });
       if (target.external) {
         void openExternalFile(target.path, {
           ...(target.startLine !== undefined
@@ -2552,7 +3116,13 @@ export function FilesView({
         nonce: target.nonce,
       });
     },
-    [effectiveCwd, openExternalFile, handleSelectFile, scopeKey],
+    [
+      effectiveCwd,
+      activeMarkdownBaseDir,
+      openExternalFile,
+      handleSelectFile,
+      scopeKey,
+    ],
   );
 
   const executeClosePreview = useCallback(() => {
@@ -2562,9 +3132,11 @@ export function FilesView({
     setDragging(false);
     dragStartRef.current = null;
     setSelectedState(null);
+    setWorkspaceFileMeta(null);
     setExternalFile(null);
     setLocalWorkspaceJump(null);
     setExternalActionError(null);
+    setLightboxImage(null);
     setContent(null);
     setLoadedFilePath(null);
     setFileError(null);
@@ -2650,6 +3222,7 @@ export function FilesView({
     setEditVersion(null);
     setPendingDirtyNav(null);
     setSavingEdit(false);
+    setLightboxImage(null);
   }, [activeViewerPath, scopeKey, isViewingExternalFile, clearSelectionState]);
 
   useEffect(() => {
@@ -2713,9 +3286,11 @@ export function FilesView({
     selectedPathRef.current = null;
     contentRef.current = null;
     setSelectedState(null);
+    setWorkspaceFileMeta(null);
     setExternalFile(null);
     setLocalWorkspaceJump(null);
     setExternalActionError(null);
+    setLightboxImage(null);
     setBrowseRoot(null);
     setExternalTree([]);
     setExternalExpanded({});
@@ -2759,6 +3334,7 @@ export function FilesView({
       setFocusedPath(null);
       if (!isViewingExternalFileRef.current) {
         setContent(null);
+        setWorkspaceFileMeta(null);
         setLoadedFilePath(null);
       }
       setTreeError(null);
@@ -2942,6 +3518,7 @@ export function FilesView({
     if (isViewingExternalFile) return;
     if (!selectedPath || missingWorkspaceContext) {
       setContent(null);
+      setWorkspaceFileMeta(null);
       setLoadedFilePath(null);
       setFileError(null);
       setLoadingFile(false);
@@ -2953,7 +3530,39 @@ export function FilesView({
     if (isManualRefresh) {
       handledFileReloadTickRef.current = fileReloadTick;
       fileContentCache.delete(contentKey);
+      fileTextMetaCache.delete(contentKey);
+      fileMediaCache.delete(contentKey);
     } else {
+      const cachedMedia = fileMediaCache.get(contentKey);
+      if (cachedMedia) {
+        setBoundedCache(
+          fileMediaCache,
+          contentKey,
+          cachedMedia,
+          MAX_FILE_MEDIA_CACHE_ENTRIES,
+        );
+        setContent(null);
+        setWorkspaceFileMeta({
+          scope: scopeKey,
+          path: selectedPath,
+          binary: cachedMedia.binary,
+          truncated: cachedMedia.truncated,
+          size: cachedMedia.size,
+          ...(cachedMedia.mimeType ? { mimeType: cachedMedia.mimeType } : {}),
+          ...(cachedMedia.imageBase64
+            ? { imageBase64: cachedMedia.imageBase64 }
+            : {}),
+          ...(cachedMedia.oversized ? { oversized: true } : {}),
+          ...(cachedMedia.maxImageBytes !== undefined
+            ? { maxImageBytes: cachedMedia.maxImageBytes }
+            : {}),
+        });
+        setLoadedFilePath(selectedPath);
+        setFileError(null);
+        setLoadingFile(false);
+        setRefreshingFile(false);
+        return;
+      }
       const cachedText = fileContentCache.get(contentKey);
       if (cachedText !== undefined) {
         setBoundedCache(
@@ -2962,7 +3571,24 @@ export function FilesView({
           cachedText,
           MAX_FILE_CONTENT_CACHE_ENTRIES,
         );
+        const cachedMeta = fileTextMetaCache.get(contentKey);
+        const fallbackSize =
+          cachedMeta?.size ??
+          (typeof TextEncoder !== "undefined"
+            ? new TextEncoder().encode(cachedText).byteLength
+            : cachedText.length);
+        const fallbackMime =
+          cachedMeta?.mimeType ??
+          (isSvgFilePath(selectedPath) ? "image/svg+xml" : undefined);
         setContent(cachedText);
+        setWorkspaceFileMeta({
+          scope: scopeKey,
+          path: selectedPath,
+          binary: false,
+          truncated: Boolean(cachedMeta?.truncated),
+          size: fallbackSize,
+          ...(fallbackMime ? { mimeType: fallbackMime } : {}),
+        });
         setLoadedFilePath(selectedPath);
         setFileError(null);
         setLoadingFile(false);
@@ -2982,24 +3608,85 @@ export function FilesView({
       setLoadingFile(true);
     }
     setFileError(null);
-    void bridge
-      .readWorkspaceFile(
-        effectiveNodeId,
-        selectedPath,
-        effectiveSessionId,
-        buildFilesRequestOpts(effectiveNodeId, effectiveCwd),
-      )
-      .then((text) => {
+    void readWorkspaceFileWithMedia(
+      bridge,
+      effectiveNodeId,
+      selectedPath,
+      effectiveSessionId,
+      effectiveCwd,
+    )
+      .then((detail) => {
         if (!alive) return;
-        if (text !== null) {
-          setBoundedCache(
-            fileContentCache,
-            contentKey,
-            text,
-            MAX_FILE_CONTENT_CACHE_ENTRIES,
-          );
+        if (detail === null) {
+          setContent(null);
+          setWorkspaceFileMeta(null);
+          setLoadedFilePath(selectedPath);
+          setLoadingFile(false);
+          setRefreshingFile(false);
+          return;
         }
-        setContent(text);
+        if (detail.binary || detail.oversized) {
+          fileContentCache.delete(contentKey);
+          fileTextMetaCache.delete(contentKey);
+          setBoundedCache(
+            fileMediaCache,
+            contentKey,
+            detail,
+            MAX_FILE_MEDIA_CACHE_ENTRIES,
+          );
+          setContent(null);
+          setWorkspaceFileMeta({
+            scope: scopeKey,
+            path: selectedPath,
+            binary: detail.binary,
+            truncated: detail.truncated,
+            size: detail.size,
+            ...(detail.mimeType ? { mimeType: detail.mimeType } : {}),
+            ...(detail.imageBase64 ? { imageBase64: detail.imageBase64 } : {}),
+            ...(detail.oversized ? { oversized: true } : {}),
+            ...(detail.maxImageBytes !== undefined
+              ? { maxImageBytes: detail.maxImageBytes }
+              : {}),
+          });
+          setLoadedFilePath(selectedPath);
+          setLoadingFile(false);
+          setRefreshingFile(false);
+          return;
+        }
+        if (detail.text === null) {
+          setContent(null);
+          setWorkspaceFileMeta(null);
+          setLoadedFilePath(selectedPath);
+          setLoadingFile(false);
+          setRefreshingFile(false);
+          return;
+        }
+        fileMediaCache.delete(contentKey);
+        setBoundedCache(
+          fileContentCache,
+          contentKey,
+          detail.text,
+          MAX_FILE_CONTENT_CACHE_ENTRIES,
+        );
+        setBoundedCache(
+          fileTextMetaCache,
+          contentKey,
+          {
+            truncated: detail.truncated,
+            size: detail.size,
+            ...(detail.mimeType ? { mimeType: detail.mimeType } : {}),
+          },
+          MAX_FILE_CONTENT_CACHE_ENTRIES,
+        );
+        setContent(detail.text);
+        setWorkspaceFileMeta({
+          scope: scopeKey,
+          path: selectedPath,
+          binary: false,
+          truncated: detail.truncated,
+          size: detail.size,
+          ...(detail.mimeType ? { mimeType: detail.mimeType } : {}),
+        });
         setLoadedFilePath(selectedPath);
         setLoadingFile(false);
         setRefreshingFile(false);
@@ -3007,6 +3694,7 @@ export function FilesView({
       .catch((err: unknown) => {
         if (!alive) return;
         setContent(null);
+        setWorkspaceFileMeta(null);
         setLoadedFilePath(null);
         setFileError(
           err instanceof Error && err.message
@@ -3435,6 +4123,15 @@ export function FilesView({
       setMarkdownViewMode("source");
       return;
     }
+    if (
+      typeof jumpStartLine === "number" &&
+      jumpStartLine >= 1 &&
+      isSvgFilePath(loadedFilePath) &&
+      svgViewMode === "preview"
+    ) {
+      setSvgViewMode("source");
+      return;
+    }
 
     handledJumpNonceRef.current = jumpNonce;
 
@@ -3474,6 +4171,7 @@ export function FilesView({
     lines.length,
     pendingJumpRevalidationNonce,
     markdownViewMode,
+    svgViewMode,
     clearFlashState,
   ]);
 
@@ -3586,6 +4284,10 @@ export function FilesView({
 
   const syncTextSelection = useCallback(() => {
     if (draggingGutterRef.current) return;
+    if (isImagePreviewActive || activeFileBinary || activeFileOversized) {
+      setPopover(null);
+      return;
+    }
     const scrollEl = codeScrollRef.current;
     if (!scrollEl || !activeViewerPath || content === null) {
       setPopover((prev) => (prev?.mode === "text" ? null : prev));
@@ -3649,7 +4351,14 @@ export function FilesView({
       rect,
       selectedText: sel.toString(),
     });
-  }, [activeViewerPath, content, markdownViewMode]);
+  }, [
+    activeViewerPath,
+    content,
+    markdownViewMode,
+    isImagePreviewActive,
+    activeFileBinary,
+    activeFileOversized,
+  ]);
 
   useEffect(() => {
     if (!active || !activeViewerPath) return;
@@ -3800,6 +4509,7 @@ export function FilesView({
 
   const handleCodeMouseDown = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
+    if (isImagePreviewActive || activeFileBinary || activeFileOversized) return;
     if (e.target instanceof Element && e.target.closest(".files-line-no"))
       return;
     clearFlashState();
@@ -3812,6 +4522,7 @@ export function FilesView({
   };
 
   const handleCodeMouseUp = () => {
+    if (isImagePreviewActive || activeFileBinary || activeFileOversized) return;
     if (draggingGutterRef.current) return;
     selectingTextRef.current = false;
     syncTextSelection();
@@ -4064,6 +4775,9 @@ export function FilesView({
     }
 
     if (e.key === "Escape" && activeViewerPath) {
+      if (lightboxImage !== null) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       if (isEditingFile) {
@@ -4729,14 +5443,50 @@ export function FilesView({
                     )}
                   </button>
                 )}
-                {!loadingFile && content !== null && !isMarkdownPreview && (
-                  <span
-                    className="tnum"
-                    style={{ color: "var(--metis-text-muted)", flexShrink: 0 }}
+                {canRenderSvgPreview && !isEditingFile && (
+                  <button
+                    type="button"
+                    className={`inspector-quiet-btn${isSvgPreview ? " active" : ""}`}
+                    onClick={() => {
+                      clearSelectionState();
+                      setSvgViewMode((prev) =>
+                        prev === "preview" ? "source" : "preview",
+                      );
+                    }}
+                    aria-label={
+                      isSvgPreview ? "切换为 SVG 源码" : "切换为 SVG 预览"
+                    }
+                    title={
+                      isSvgPreview ? "查看 XML 源码与行号" : "切换为 SVG 图像预览"
+                    }
+                    data-testid="files-svg-mode-toggle"
                   >
-                    {lines.length} 行
-                  </span>
+                    {isSvgPreview ? (
+                      <>
+                        <Code2 size={12} aria-hidden="true" />
+                        <span>源码</span>
+                      </>
+                    ) : (
+                      <>
+                        <Eye size={12} aria-hidden="true" />
+                        <span>预览</span>
+                      </>
+                    )}
+                  </button>
                 )}
+                {!loadingFile &&
+                  content !== null &&
+                  !isMarkdownPreview &&
+                  !isImagePreviewActive &&
+                  !activeFileBinary &&
+                  !activeFileOversized && (
+                    <span
+                      className="tnum"
+                      style={{ color: "var(--metis-text-muted)", flexShrink: 0 }}
+                    >
+                      {lines.length} 行
+                    </span>
+                  )}
                 <button
                   type="button"
                   className="icon-btn icon-btn-sm files-viewer-close"
@@ -4994,19 +5744,23 @@ export function FilesView({
               </div>
             )}
 
-            {isViewingExternalFile && activeExternalFile.truncated && (
+            {activeFileTruncated && !activeFileBinary && !activeFileOversized && (
               <div
                 className="files-truncated-bar"
                 role="status"
-                data-testid="files-external-truncated"
+                data-testid={
+                  isViewingExternalFile
+                    ? "files-external-truncated"
+                    : "files-workspace-truncated"
+                }
               >
-                文件体积较大（{formatFileBytes(activeExternalFile.size)}），已按 1 MiB 预览上限截断显示
+                文件体积较大（{formatFileBytes(activeFileSize)}），已按预览上限截断显示
               </div>
             )}
 
             <div
               ref={codeScrollRef}
-              className={`files-code-scroll${isMarkdownPreview ? " markdown-preview" : ""}`}
+              className={`files-code-scroll${isMarkdownPreview ? " markdown-preview" : ""}${isImagePreviewActive ? " image-preview" : ""}`}
               data-select-scope="files"
               data-select-all-root="true"
               onMouseDown={handleCodeMouseDown}
@@ -5041,47 +5795,125 @@ export function FilesView({
                     <span>重试</span>
                   </button>
                 </div>
-              ) : isViewingExternalFile && activeExternalFile.binary ? (
+              ) : isOversizedImage ? (
                 <div
-                  className="empty-state"
-                  data-testid="files-external-binary"
-                  style={{
-                    color: "var(--metis-text-muted)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 8,
-                    alignItems: "center",
-                  }}
+                  className="empty-state files-image-fallback"
+                  data-testid="files-image-oversized"
                 >
-                  <span>二进制文件，无法以文本预览（{formatFileBytes(activeExternalFile.size)}）</span>
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    {activeExternalFile.parentDir && bridge.listHostFiles && (
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() =>
-                          void openExternalBrowseDir(
-                            activeExternalFile.parentDir,
-                            containingAdditionalDir ? "additional" : "external",
-                          )
-                        }
-                      >
-                        <FolderOpen size={12} />
-                        <span>查看所在目录</span>
-                      </button>
-                    )}
-                    {effectiveIsLocalHost && (
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() =>
-                          void handleOpenExternalWithSystemApp(activeViewerPath)
-                        }
-                      >
-                        <ExternalLink size={12} />
-                        <span>用系统应用打开</span>
-                      </button>
-                    )}
+                  <span>
+                    图片过大（{formatFileBytes(activeFileSize)}
+                    {activeFileMaxImageBytes
+                      ? `，超过 ${formatFileBytes(activeFileMaxImageBytes)} 预览上限`
+                      : "，超过预览上限"}
+                    ）
+                  </span>
+                  <div className="files-image-fallback-actions">
+                    {isViewingExternalFile &&
+                      activeExternalFile.parentDir &&
+                      bridge.listHostFiles && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() =>
+                            void openExternalBrowseDir(
+                              activeExternalFile.parentDir,
+                              containingAdditionalDir ? "additional" : "external",
+                            )
+                          }
+                        >
+                          <FolderOpen size={12} />
+                          <span>查看所在目录</span>
+                        </button>
+                      )}
+                    {effectiveIsLocalHost &&
+                      (isViewingExternalFile ||
+                        (effectiveCwd && selectedPath)) && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => {
+                            const localTarget = isViewingExternalFile
+                              ? activeViewerPath
+                              : effectiveCwd && selectedPath
+                                ? joinHostWorkspacePath(
+                                    effectiveCwd,
+                                    selectedPath,
+                                  )
+                                : "";
+                            if (localTarget) {
+                              void handleOpenExternalWithSystemApp(localTarget);
+                            }
+                          }}
+                        >
+                          <ExternalLink size={12} />
+                          <span>用系统应用打开</span>
+                        </button>
+                      )}
+                  </div>
+                </div>
+              ) : rasterImageDataUrl ? (
+                <FilesImagePreview
+                  src={rasterImageDataUrl}
+                  alt={getBasename(activeViewerPath)}
+                  fileName={getBasename(activeViewerPath)}
+                  fileSize={activeFileSize}
+                  mimeType={activeFileMimeType}
+                  onOpenLightbox={setLightboxImage}
+                />
+              ) : isNonPreviewableBinary ? (
+                <div
+                  className="empty-state files-image-fallback"
+                  data-testid={
+                    isViewingExternalFile
+                      ? "files-external-binary"
+                      : "files-binary-notice"
+                  }
+                >
+                  <span>
+                    二进制文件，无法以文本预览（{formatFileBytes(activeFileSize)}）
+                  </span>
+                  <div className="files-image-fallback-actions">
+                    {isViewingExternalFile &&
+                      activeExternalFile.parentDir &&
+                      bridge.listHostFiles && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() =>
+                            void openExternalBrowseDir(
+                              activeExternalFile.parentDir,
+                              containingAdditionalDir ? "additional" : "external",
+                            )
+                          }
+                        >
+                          <FolderOpen size={12} />
+                          <span>查看所在目录</span>
+                        </button>
+                      )}
+                    {effectiveIsLocalHost &&
+                      (isViewingExternalFile ||
+                        (effectiveCwd && selectedPath)) && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => {
+                            const localTarget = isViewingExternalFile
+                              ? activeViewerPath
+                              : effectiveCwd && selectedPath
+                                ? joinHostWorkspacePath(
+                                    effectiveCwd,
+                                    selectedPath,
+                                  )
+                                : "";
+                            if (localTarget) {
+                              void handleOpenExternalWithSystemApp(localTarget);
+                            }
+                          }}
+                        >
+                          <ExternalLink size={12} />
+                          <span>用系统应用打开</span>
+                        </button>
+                      )}
                   </div>
                 </div>
               ) : content === null ? (
@@ -5124,6 +5956,35 @@ export function FilesView({
                     data-testid="files-edit-textarea"
                   />
                 </div>
+              ) : isSvgPreview ? (
+                svgImageDataUrl ? (
+                  <FilesImagePreview
+                    src={svgImageDataUrl}
+                    alt={getBasename(activeViewerPath)}
+                    fileName={getBasename(activeViewerPath)}
+                    fileSize={activeFileSize}
+                    mimeType="image/svg+xml"
+                    onOpenLightbox={setLightboxImage}
+                  />
+                ) : (
+                  <div
+                    className="empty-state files-image-fallback"
+                    data-testid="files-svg-invalid"
+                  >
+                    <span>该 SVG 内容无效或无法安全预览</span>
+                    <div className="files-image-fallback-actions">
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => setSvgViewMode("source")}
+                        data-testid="files-svg-fallback-source"
+                      >
+                        <Code2 size={12} />
+                        <span>查看源码</span>
+                      </button>
+                    </div>
+                  </div>
+                )
               ) : isMarkdownPreview ? (
                 <div
                   className="files-markdown-body"
@@ -5133,6 +5994,7 @@ export function FilesView({
                   <MarkdownBody
                     content={content}
                     onOpenFile={handleMarkdownOpenFile}
+                    resolveImageSrc={markdownImageResolver}
                   />
                 </div>
               ) : (
@@ -5183,6 +6045,10 @@ export function FilesView({
           </div>
         </>
       )}
+      <ImageLightbox
+        item={lightboxImage}
+        onClose={() => setLightboxImage(null)}
+      />
     </div>
   );
 }

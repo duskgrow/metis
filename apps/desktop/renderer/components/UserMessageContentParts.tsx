@@ -671,6 +671,7 @@ function hasUnclosedMarkdownFence(text: string): boolean {
 function renderInlineUserMarkdown(
   raw: string,
   onOpenFile?: (target: ParsedFileReference) => void,
+  resolveImageSrc?: (rawSrc: string) => Promise<string | null>,
 ) {
   const lead = /^[ \t]+/.exec(raw)?.[0] ?? "";
   const trail = /[ \t]+$/.exec(raw)?.[0] ?? "";
@@ -679,7 +680,13 @@ function renderInlineUserMarkdown(
   return (
     <>
       {lead}
-      <MarkdownBody content={core} compact inline onOpenFile={onOpenFile} />
+      <MarkdownBody
+        content={core}
+        compact
+        inline
+        onOpenFile={onOpenFile}
+        resolveImageSrc={resolveImageSrc}
+      />
       {trail}
     </>
   );
@@ -692,6 +699,7 @@ function UserMessageTextPart({
   hasInlineNext,
   lang,
   onOpenFile,
+  resolveImageSrc,
 }: {
   text: string;
   partIndex: number;
@@ -699,6 +707,7 @@ function UserMessageTextPart({
   hasInlineNext: boolean;
   lang?: "zh" | "en";
   onOpenFile?: (target: ParsedFileReference) => void;
+  resolveImageSrc?: (rawSrc: string) => Promise<string | null>;
 }) {
   if (text.trim().length === 0) {
     return (
@@ -725,7 +734,7 @@ function UserMessageTextPart({
         data-part-index={partIndex}
         data-part-type="text"
       >
-        {renderInlineUserMarkdown(normalized, onOpenFile)}
+        {renderInlineUserMarkdown(normalized, onOpenFile, resolveImageSrc)}
       </span>
     );
   }
@@ -782,6 +791,7 @@ function UserMessageTextPart({
           compact
           lang={lang}
           onOpenFile={onOpenFile}
+          resolveImageSrc={resolveImageSrc}
         />
       </div>
     );
@@ -796,7 +806,7 @@ function UserMessageTextPart({
     >
       {headInline && (
         <span className="msg-user-part-text-inline">
-          {renderInlineUserMarkdown(headInline, onOpenFile)}
+          {renderInlineUserMarkdown(headInline, onOpenFile, resolveImageSrc)}
         </span>
       )}
       {blockBody.length > 0 ? (
@@ -806,6 +816,7 @@ function UserMessageTextPart({
             compact
             lang={lang}
             onOpenFile={onOpenFile}
+            resolveImageSrc={resolveImageSrc}
           />
         </div>
       ) : (
@@ -813,7 +824,7 @@ function UserMessageTextPart({
       )}
       {tailInline && (
         <span className="msg-user-part-text-inline">
-          {renderInlineUserMarkdown(tailInline, onOpenFile)}
+          {renderInlineUserMarkdown(tailInline, onOpenFile, resolveImageSrc)}
         </span>
       )}
     </div>
@@ -830,6 +841,7 @@ export function UserMessageContentParts({
   onOpenLightbox,
   onOpenFile,
   onOpenMediaFile,
+  resolveImageSrc,
 }: {
   parts: readonly MetisPromptContentPart[];
   mediaByReceiptId: ReadonlyMap<string, MessageMediaAttachment>;
@@ -840,6 +852,7 @@ export function UserMessageContentParts({
   onOpenLightbox?: (img: LightboxImage) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
   onOpenMediaFile?: (target: ParsedFileReference) => void;
+  resolveImageSrc?: (rawSrc: string) => Promise<string | null>;
 }) {
   const [expandedIndex, setExpandedIndex] = useState<number | null>(null);
 
@@ -875,6 +888,7 @@ export function UserMessageContentParts({
               hasInlineNext={hasInlineNext}
               lang={lang}
               onOpenFile={onOpenFile}
+              resolveImageSrc={resolveImageSrc}
             />
           );
         }

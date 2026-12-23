@@ -195,6 +195,11 @@ export interface ParsedFileReference {
   readonly endLine?: number;
 }
 
+export interface OpenFileReferenceOptions {
+  readonly baseCwd?: string | null;
+  readonly baseDir?: string | null;
+}
+
 export type ResolvedWorkspaceFileRef =
   | { readonly kind: "workspace"; readonly relativePath: string }
   | { readonly kind: "external"; readonly localPath: string };
@@ -206,6 +211,115 @@ const GENERIC_PROTOCOL_SLASHES_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[/\\]/;
 const HASH_LINE_RANGE_RE = /#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i;
 const COLON_LINE_RANGE_RE = /:(\d+)(?:-(\d+)|:(\d+)(?:-(\d+)(?::\d+)?)?)?$/;
+
+export const RASTER_IMAGE_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "bmp",
+  "ico",
+  "avif",
+]);
+
+export const IMAGE_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ...RASTER_IMAGE_FILE_EXTENSIONS,
+  "svg",
+]);
+
+export function getFileExtension(filePath?: string | null): string {
+  if (!filePath) return "";
+  const trimmed = filePath.trim();
+  if (!trimmed) return "";
+  const clean = trimmed.split(/[?#]/, 1)[0] ?? "";
+  const norm = clean.replace(/\\/g, "/");
+  const lastSlash = norm.lastIndexOf("/");
+  const base = lastSlash >= 0 ? norm.slice(lastSlash + 1) : norm;
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx <= 0 || dotIdx === base.length - 1) return "";
+  return base.slice(dotIdx + 1).toLowerCase();
+}
+
+export function isSvgFilePath(filePath?: string | null): boolean {
+  return getFileExtension(filePath) === "svg";
+}
+
+export function isRasterImageFilePath(filePath?: string | null): boolean {
+  return RASTER_IMAGE_FILE_EXTENSIONS.has(getFileExtension(filePath));
+}
+
+export function isImageFilePath(filePath?: string | null): boolean {
+  return IMAGE_FILE_EXTENSIONS.has(getFileExtension(filePath));
+}
+
+/**
+ * Return the parent directory of a POSIX or Windows file path (relative or absolute).
+ * Returns `""` for root-level relative files (e.g. `"README.md"` -> `""`).
+ */
+export function dirnamePosixOrHost(filePath: string): string {
+  if (typeof filePath !== "string") return "";
+  const trimmed = filePath.trim();
+  if (!trimmed) return "";
+
+  const preferBackslash = trimmed.includes("\\") && !trimmed.includes("/");
+  const slashed = trimmed.replace(/\\/g, "/");
+
+  if (/^\/+$/.test(slashed)) return "/";
+  if (/^[A-Za-z]:\/?$/.test(slashed)) {
+    return preferBackslash
+      ? `${slashed.slice(0, 2)}\\`
+      : `${slashed.slice(0, 2)}/`;
+  }
+  if (slashed === "~" || slashed === "~/") return "~";
+
+  const uncMatch = /^(\/\/[^/]+\/[^/]+)(?:\/(.*))?$/.exec(slashed);
+  if (uncMatch) {
+    const uncRoot = uncMatch[1]!;
+    const rest = (uncMatch[2] ?? "").replace(/\/+$/, "");
+    if (!rest) {
+      return preferBackslash ? uncRoot.replace(/\//g, "\\") : uncRoot;
+    }
+    const idx = rest.lastIndexOf("/");
+    const parent = idx >= 0 ? `${uncRoot}/${rest.slice(0, idx)}` : uncRoot;
+    return preferBackslash ? parent.replace(/\//g, "\\") : parent;
+  }
+
+  const withoutTrailing = slashed.replace(/\/+$/, "");
+  if (!withoutTrailing) return "/";
+
+  const driveMatch = /^([A-Za-z]:)\/(.*)$/.exec(withoutTrailing);
+  if (driveMatch) {
+    const drive = driveMatch[1]!;
+    const rest = driveMatch[2]!;
+    const idx = rest.lastIndexOf("/");
+    const parent = idx >= 0 ? `${drive}/${rest.slice(0, idx)}` : `${drive}/`;
+    return preferBackslash ? parent.replace(/\//g, "\\") : parent;
+  }
+
+  if (withoutTrailing.startsWith("/")) {
+    const idx = withoutTrailing.lastIndexOf("/");
+    return idx <= 0 ? "/" : withoutTrailing.slice(0, idx);
+  }
+
+  const withoutDotSlash = withoutTrailing.replace(/^(?:\.\/)+/, "");
+  const idx = withoutDotSlash.lastIndexOf("/");
+  if (idx < 0) return "";
+  const parent = withoutDotSlash.slice(0, idx);
+  if (!parent || parent === ".") return "";
+  return preferBackslash ? parent.replace(/\//g, "\\") : parent;
+}
+
+export interface ResolveFileRefOptions {
+  /**
+   * Base directory for resolving RELATIVE paths (e.g. directory of the currently previewed
+   * `.md` file, an external `.md` file's parentDir, an artifact directory, or a Work item's cwd).
+   * Can be either a workspace-relative dir (like `"docs/guides"`) or an absolute path
+   * (like `"/Users/me/notes"` or `"/repo/docs"`).
+   * When omitted, relative paths resolve against `workspaceCwd` (existing behavior).
+   */
+  readonly baseDir?: string | null;
+}
 
 const BARE_FILE_EXTENSIONS = new Set([
   "ts",
@@ -296,7 +410,9 @@ const BARE_FILE_EXTENSIONS = new Set([
   "jpeg",
   "webp",
   "gif",
+  "bmp",
   "ico",
+  "avif",
 ]);
 
 const KNOWN_EXTENSIONLESS_FILENAMES = new Set([
@@ -751,55 +867,11 @@ function formatCollapsedPath(parsed: {
   return `${parsed.root}${parsed.segments.join("/")}`;
 }
 
-/**
- * Resolve a file reference path against an optional workspace root (`workspaceCwd`).
- * - Decodes `file://` URLs and normalizes slashes & `.` / `..` segments.
- * - Maps paths inside `workspaceCwd` to workspace-relative POSIX paths (for `FilesView`).
- * - Returns `{ kind: "external", localPath }` for absolute paths or `../` traversals outside `workspaceCwd`.
- */
-export function resolveFileRefForWorkspace(
-  rawPath: string,
-  workspaceCwd?: string,
+function resolveAbsoluteAgainstWorkspace(
+  collapsedAbs: string,
+  trimmedCwd: string,
 ): ResolvedWorkspaceFileRef {
-  let working = rawPath.trim();
-  if (/^file:/i.test(working)) {
-    const decoded = decodeFileUrlToPath(working);
-    if (decoded) working = decoded;
-  } else if (working.includes("%")) {
-    working = safeDecodePercent(working);
-  }
-
-  const trimmedCwd = workspaceCwd?.trim() ?? "";
-
-  if (working === "~" || /^~[/\\]/.test(working)) {
-    return { kind: "external", localPath: working };
-  }
-
-  if (isAbsoluteFilePath(working)) {
-    const collapsedAbs = formatCollapsedPath(collapsePathSegments(working));
-    if (trimmedCwd) {
-      const cwdNorm = formatCollapsedPath(collapsePathSegments(trimmedCwd));
-      const cwdKey = workspacePathKey(cwdNorm);
-      const absKey = workspacePathKey(collapsedAbs);
-      const prefix = cwdKey.endsWith("/") ? cwdKey : `${cwdKey}/`;
-      if (cwdKey && absKey.startsWith(prefix)) {
-        const sliceStart = cwdNorm.endsWith("/")
-          ? cwdNorm.length
-          : cwdNorm.length + 1;
-        const relativePath = collapsedAbs.slice(sliceStart);
-        if (relativePath) {
-          return { kind: "workspace", relativePath };
-        }
-      }
-    }
-    return { kind: "external", localPath: collapsedAbs };
-  }
-
-  // Relative path
   if (trimmedCwd) {
-    const cwdSlashed = trimmedCwd.replace(/\\/g, "/").replace(/\/+$/, "");
-    const joined = `${cwdSlashed}/${working.replace(/\\/g, "/")}`;
-    const collapsedAbs = formatCollapsedPath(collapsePathSegments(joined));
     const cwdNorm = formatCollapsedPath(collapsePathSegments(trimmedCwd));
     const cwdKey = workspacePathKey(cwdNorm);
     const absKey = workspacePathKey(collapsedAbs);
@@ -813,10 +885,94 @@ export function resolveFileRefForWorkspace(
         return { kind: "workspace", relativePath };
       }
     }
-    return { kind: "external", localPath: collapsedAbs };
+  }
+  return { kind: "external", localPath: collapsedAbs };
+}
+
+function joinDirAndRelativePath(dirSlashed: string, relSlashed: string): string {
+  const cleanedDir = dirSlashed.replace(/\/+$/, "");
+  if (!cleanedDir) return `/${relSlashed}`;
+  return `${cleanedDir}/${relSlashed}`;
+}
+
+/**
+ * Resolve a file reference path against an optional workspace root (`workspaceCwd`)
+ * and optional `options.baseDir` (for relative references such as links inside a nested
+ * or external Markdown document).
+ * - Decodes `file://` URLs once (without double-decoding non-`file://` paths).
+ * - Normalizes slashes & `.` / `..` segments.
+ * - Maps paths inside `workspaceCwd` to workspace-relative POSIX paths (for `FilesView`).
+ * - Returns `{ kind: "external", localPath }` for absolute paths or `../` traversals outside `workspaceCwd`.
+ */
+export function resolveFileRefForWorkspace(
+  rawPath: string,
+  workspaceCwd?: string,
+  options?: ResolveFileRefOptions,
+): ResolvedWorkspaceFileRef {
+  let working = rawPath.trim();
+  if (/^file:/i.test(working)) {
+    const decoded = decodeFileUrlToPath(working);
+    if (decoded) working = decoded;
   }
 
-  const collapsedRel = collapsePathSegments(working);
+  const trimmedCwd = workspaceCwd?.trim() ?? "";
+
+  if (working === "~" || /^~[/\\]/.test(working)) {
+    return { kind: "external", localPath: working };
+  }
+
+  if (isAbsoluteFilePath(working)) {
+    const collapsedAbs = formatCollapsedPath(collapsePathSegments(working));
+    return resolveAbsoluteAgainstWorkspace(collapsedAbs, trimmedCwd);
+  }
+
+  // Relative path: resolve against `options.baseDir` when provided, else `workspaceCwd`.
+  const relSlashed = working.replace(/\\/g, "/");
+  let trimmedBaseDir = options?.baseDir?.trim() ?? "";
+  if (trimmedBaseDir && /^file:/i.test(trimmedBaseDir)) {
+    const decodedBase = decodeFileUrlToPath(trimmedBaseDir);
+    if (decodedBase) trimmedBaseDir = decodedBase;
+  }
+  if (trimmedBaseDir === "." || trimmedBaseDir === "./") {
+    trimmedBaseDir = "";
+  }
+
+  if (trimmedBaseDir) {
+    if (trimmedBaseDir === "~" || /^~[/\\]/.test(trimmedBaseDir)) {
+      const baseAfterTilde =
+        trimmedBaseDir === "~"
+          ? ""
+          : trimmedBaseDir.slice(2).replace(/\\/g, "/").replace(/\/+$/, "");
+      const combined = baseAfterTilde
+        ? `${baseAfterTilde}/${relSlashed}`
+        : relSlashed;
+      const collapsed = formatCollapsedPath(collapsePathSegments(combined));
+      return {
+        kind: "external",
+        localPath: collapsed ? `~/${collapsed}` : "~",
+      };
+    }
+
+    if (isAbsoluteFilePath(trimmedBaseDir)) {
+      const baseSlashed = trimmedBaseDir.replace(/\\/g, "/");
+      const joined = joinDirAndRelativePath(baseSlashed, relSlashed);
+      const collapsedAbs = formatCollapsedPath(collapsePathSegments(joined));
+      return resolveAbsoluteAgainstWorkspace(collapsedAbs, trimmedCwd);
+    }
+  }
+
+  const effectiveRel = trimmedBaseDir
+    ? `${trimmedBaseDir.replace(/\\/g, "/").replace(/\/+$/, "")}/${relSlashed}`
+    : relSlashed;
+
+  if (trimmedCwd) {
+    const cwdSlashed = trimmedCwd.replace(/\\/g, "/");
+    const joined = joinDirAndRelativePath(cwdSlashed, effectiveRel);
+    const collapsedAbs = formatCollapsedPath(collapsePathSegments(joined));
+    return resolveAbsoluteAgainstWorkspace(collapsedAbs, trimmedCwd);
+  }
+
+  const collapsedRel = collapsePathSegments(effectiveRel);
   const relStr = formatCollapsedPath(collapsedRel);
   if (collapsedRel.segments[0] === "..") {
     return { kind: "external", localPath: relStr };

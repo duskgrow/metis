@@ -723,6 +723,10 @@ export interface ElectronDesktopApi {
       cwd?: string;
       dir?: string;
       includeExternalSymlinks?: boolean;
+      recursive?: boolean;
+      query?: string;
+      limit?: number;
+      filesOnly?: boolean;
     }): RpcRes;
     readFile(req: {
       nodeId: string;
@@ -733,6 +737,7 @@ export interface ElectronDesktopApi {
       limit?: number;
       startLine?: number;
       endLine?: number;
+      includeMedia?: boolean;
     }): RpcRes;
     hostFiles?(req: { nodeId: string; dir?: string }): RpcRes;
     readHostFile?(req: {
@@ -741,6 +746,7 @@ export interface ElectronDesktopApi {
       cwd?: string;
       startLine?: number;
       endLine?: number;
+      includeMedia?: boolean;
     }): RpcRes;
     writeFile?(
       req: { readonly nodeId: string } & WorkspaceFileWriteRequest,

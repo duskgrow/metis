@@ -246,13 +246,24 @@ import {
   type ResolveHostCommandEnvOptions,
 } from "./host-runtime-env.ts";
 import {
+  DEFAULT_MAX_IMAGE_BYTES,
+  DEFAULT_RECURSIVE_LIST_LIMIT,
+  DEFAULT_RECURSIVE_SEARCH_LIMIT,
   HOST_FILES_PATH,
   HOST_FILE_PATH,
+  MAX_RECURSIVE_DEPTH,
+  MAX_RECURSIVE_LIST_LIMIT,
+  MAX_RECURSIVE_SCANNED,
+  MAX_SVG_BYTES,
   MAX_WORKSPACE_FILE_WRITE_BYTES,
+  RECURSIVE_SKIP_DIR_NAMES,
   WORKSPACE_FILES_PATH,
   WORKSPACE_FILE_PATH,
   WorkspaceFilesError,
   createWorkspaceFilesFetchHandler,
+  detectImageMimeType,
+  handleHostFileRequest,
+  handleWorkspaceFileRequest,
   handleWorkspaceFileWriteRequest,
   listHostFiles,
   listWorkspaceFiles,
@@ -563,13 +574,24 @@ export {
   type ResolveHostCommandEnvOptions,
 };
 export {
+  DEFAULT_MAX_IMAGE_BYTES,
+  DEFAULT_RECURSIVE_LIST_LIMIT,
+  DEFAULT_RECURSIVE_SEARCH_LIMIT,
   HOST_FILES_PATH,
   HOST_FILE_PATH,
+  MAX_RECURSIVE_DEPTH,
+  MAX_RECURSIVE_LIST_LIMIT,
+  MAX_RECURSIVE_SCANNED,
+  MAX_SVG_BYTES,
   MAX_WORKSPACE_FILE_WRITE_BYTES,
+  RECURSIVE_SKIP_DIR_NAMES,
   WORKSPACE_FILES_PATH,
   WORKSPACE_FILE_PATH,
   WorkspaceFilesError,
   createWorkspaceFilesFetchHandler,
+  detectImageMimeType,
+  handleHostFileRequest,
+  handleWorkspaceFileRequest,
   handleWorkspaceFileWriteRequest,
   listHostFiles,
   listWorkspaceFiles,
@@ -747,7 +769,21 @@ async function bridgeNodeRequestToFetch(
       headers[key] = value;
     });
     res.writeHead(response.status, headers);
-    res.end(await response.text());
+    if (
+      method === "HEAD" ||
+      response.status === 204 ||
+      response.status === 304 ||
+      response.body === null
+    ) {
+      res.end();
+    } else {
+      const payload = Buffer.from(await response.arrayBuffer());
+      if (payload.byteLength === 0) {
+        res.end();
+      } else {
+        res.end(payload);
+      }
+    }
   } finally {
     if (typeof req.off === "function") {
       req.off("aborted", onAborted);

@@ -119,6 +119,7 @@ export function ReasoningBlockView({
   defaultOpen,
   foldSignal,
   onOpenFile,
+  resolveImageSrc,
 }: {
   text: string;
   reasoningTokens?: number;
@@ -128,6 +129,7 @@ export function ReasoningBlockView({
   defaultOpen?: boolean;
   foldSignal?: FoldSignal;
   onOpenFile?: (target: ParsedFileReference) => void;
+  resolveImageSrc?: (rawSrc: string) => Promise<string | null>;
 }) {
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const lastFoldVersionRef = useRef(0);
@@ -211,6 +213,7 @@ export function ReasoningBlockView({
           compact
           streaming={Boolean(streaming)}
           onOpenFile={onOpenFile}
+          resolveImageSrc={resolveImageSrc}
         />
       </div>
     </CollapsibleSpineBlock>
@@ -245,6 +248,7 @@ export function CompactTraceGroup({
   onSelectSession,
   onEnsureSubagentLoaded,
   onOpenFile,
+  resolveImageSrc,
 }: {
   blocks: TraceBlock[];
   streaming?: boolean;
@@ -256,6 +260,7 @@ export function CompactTraceGroup({
   onSelectSession?: (sessionId: string) => void;
   onEnsureSubagentLoaded?: (childSessionId: string) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
+  resolveImageSrc?: (rawSrc: string) => Promise<string | null>;
 }) {
   let hasReasoning = false;
   let totalReasoningTokens = 0;
@@ -389,6 +394,7 @@ export function CompactTraceGroup({
                   compact
                   streaming={Boolean(streaming)}
                   onOpenFile={onOpenFile}
+                  resolveImageSrc={resolveImageSrc}
                 />
               </div>
             );
@@ -404,6 +410,7 @@ export function CompactTraceGroup({
               defaultOpen={false}
               foldSignal={foldSignal}
               onOpenFile={onOpenFile}
+              resolveImageSrc={resolveImageSrc}
             />
           );
         }
@@ -465,6 +472,7 @@ export function AssistantBlocks({
   onSelectSession,
   onEnsureSubagentLoaded,
   onOpenFile,
+  resolveImageSrc,
 }: {
   msg: MessageItem;
   density: ReadingDensity;
@@ -473,6 +481,7 @@ export function AssistantBlocks({
   onSelectSession?: (sessionId: string) => void;
   onEnsureSubagentLoaded?: (childSessionId: string) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
+  resolveImageSrc?: (rawSrc: string) => Promise<string | null>;
 }) {
   const [openTraceRuns, setOpenTraceRuns] = useState<Record<number, boolean>>(
     {},
@@ -529,6 +538,7 @@ export function AssistantBlocks({
             content={block.text}
             streaming={Boolean(msg.streaming)}
             onOpenFile={onOpenFile}
+            resolveImageSrc={resolveImageSrc}
           />,
         );
         i += 1;
@@ -556,6 +566,7 @@ export function AssistantBlocks({
           onSelectSession={onSelectSession}
           onEnsureSubagentLoaded={onEnsureSubagentLoaded}
           onOpenFile={onOpenFile}
+          resolveImageSrc={resolveImageSrc}
         />,
       );
     }
@@ -575,6 +586,7 @@ export function AssistantBlocks({
               density={density}
               foldSignal={foldSignal}
               onOpenFile={onOpenFile}
+              resolveImageSrc={resolveImageSrc}
             />
           );
         }
@@ -608,6 +620,7 @@ export function AssistantBlocks({
             content={block.text}
             streaming={Boolean(msg.streaming)}
             onOpenFile={onOpenFile}
+            resolveImageSrc={resolveImageSrc}
           />
         );
       })}

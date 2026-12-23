@@ -3,6 +3,8 @@ import type {
   HostFileReadData,
   HostFilesListing,
   WorkspaceFileNode,
+  WorkspaceFileReadData,
+  WorkspaceFilesSearchResult,
   WorkspaceFileWriteRequest,
   WorkspaceFileWriteResponse,
 } from './types'
@@ -213,6 +215,47 @@ export function getMockWorkspaceFiles(_nodeId: string, workspaceId: string): Wor
   return structuredClone(source)
 }
 
+function collectFlatMockNodes(
+  nodes: readonly WorkspaceFileNode[],
+  filesOnly: boolean,
+  out: WorkspaceFileNode[] = [],
+): WorkspaceFileNode[] {
+  for (const node of nodes) {
+    if (node.kind === 'file' || !filesOnly) {
+      out.push({ path: node.path, name: node.name, kind: node.kind })
+    }
+    if (node.children) {
+      collectFlatMockNodes(node.children, filesOnly, out)
+    }
+  }
+  return out
+}
+
+export function searchMockWorkspaceFiles(
+  nodeId: string,
+  workspaceId: string,
+  opts?: {
+    readonly query?: string
+    readonly limit?: number
+    readonly filesOnly?: boolean
+  },
+): WorkspaceFilesSearchResult {
+  const tree = getMockWorkspaceFiles(nodeId, workspaceId)
+  const filesOnly = opts?.filesOnly ?? true
+  const flat = collectFlatMockNodes(tree, filesOnly)
+  const q = opts?.query?.trim().replace(/\\/g, '/').toLowerCase() ?? ''
+  const filtered = q ? flat.filter((n) => n.path.toLowerCase().includes(q)) : flat
+  const limit =
+    opts?.limit !== undefined && Number.isFinite(opts.limit) && opts.limit >= 1
+      ? Math.floor(opts.limit)
+      : 2000
+  const truncated = filtered.length > limit
+  return {
+    entries: truncated ? filtered.slice(0, limit) : filtered,
+    truncated,
+  }
+}
+
 function findFileContent(nodes: WorkspaceFileNode[], targetPath: string): string | null {
   for (const node of nodes) {
     if (node.kind === 'file' && node.path === targetPath) {
@@ -267,6 +310,7 @@ export interface MockWorkspaceFileEntry {
 
 export interface MockWorkspaceFileStore {
   readFile(nodeId: string, targetPath: string): string | null
+  readFileDetail(nodeId: string, targetPath: string): WorkspaceFileReadData | null
   writeFile(
     nodeId: string,
     req: WorkspaceFileWriteRequest,
@@ -292,6 +336,32 @@ export function createMockWorkspaceFileStore(
       const hit = overrides.get(keyFor(nodeId, targetPath))
       if (hit) return hit.content
       return readMockWorkspaceFile(nodeId, targetPath)
+    },
+    readFileDetail(nodeId, targetPath) {
+      const hit = overrides.get(keyFor(nodeId, targetPath))
+      const text = hit ? hit.content : readMockWorkspaceFile(nodeId, targetPath)
+      if (text === null) return null
+      const normPath = targetPath.replace(/\\/g, '/').replace(/^\/+/, '')
+      const isSvg = /\.svg$/i.test(normPath)
+      const lines = text.length === 0 ? 0 : text.replace(/\r\n/g, '\n').split('\n').length
+      const size =
+        typeof TextEncoder !== 'undefined'
+          ? new TextEncoder().encode(text).byteLength
+          : text.length
+      return {
+        path: normPath,
+        text,
+        binary: false,
+        truncated: false,
+        totalLines: lines,
+        lines,
+        startLine: 1,
+        endLine: lines,
+        eof: true,
+        size,
+        mtimeMs: hit?.mtimeMs ?? 1734600000000,
+        ...(isSvg ? { mimeType: 'image/svg+xml' } : {}),
+      }
     },
     async writeFile(nodeId, req) {
       const normPath = req.path.trim().replace(/\\/g, '/').replace(/^\/+/, '')

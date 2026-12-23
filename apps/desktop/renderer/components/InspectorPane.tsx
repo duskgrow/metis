@@ -18,6 +18,7 @@ import { useMetisBridge } from "../bridge/context";
 import { diffRevisionKey } from "../bridge/dsh-normalizers";
 import {
   workspaceGitKey,
+  type OpenFileReferenceOptions,
   type ParsedFileReference,
 } from "../bridge/path-utils";
 import type {
@@ -229,7 +230,10 @@ interface InspectorPaneProps {
   fullWidth: boolean;
   onToggleFullWidth: () => void;
   onAddAttachment?: (item: ComposerAttachment) => void;
-  onOpenFile?: (target: ParsedFileReference) => void;
+  onOpenFile?: (
+    target: ParsedFileReference,
+    options?: OpenFileReferenceOptions,
+  ) => void;
   onFileSelfEdited?: (event: FileSelfEditedEvent) => void;
   codeWorkspaceEnabled?: boolean;
   onClose: () => void;
@@ -837,6 +841,8 @@ export function InspectorPane({
               }}
             >
               <ArtifactsPane
+                nodeId={effectiveNodeId}
+                cwd={effectiveCwd}
                 sessionId={sessionId}
                 artifacts={effectiveArtifacts}
                 paneWidth={effectiveWidth}

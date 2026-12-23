@@ -867,6 +867,10 @@ export interface WorkspaceFilesRequest extends NodeScopedRequest {
   readonly cwd?: string;
   readonly dir?: string;
   readonly includeExternalSymlinks?: boolean;
+  readonly recursive?: boolean;
+  readonly query?: string;
+  readonly limit?: number;
+  readonly filesOnly?: boolean;
 }
 export interface WorkspaceReadFileRequest extends NodeScopedRequest {
   readonly sessionId?: string;
@@ -876,6 +880,24 @@ export interface WorkspaceReadFileRequest extends NodeScopedRequest {
   readonly limit?: number;
   readonly startLine?: number;
   readonly endLine?: number;
+  readonly includeMedia?: boolean;
+}
+export interface WorkspaceFileReadResult {
+  readonly path: string;
+  readonly text: string | null;
+  readonly binary: boolean;
+  readonly truncated: boolean;
+  readonly totalLines: number;
+  readonly lines: number;
+  readonly startLine?: number;
+  readonly endLine?: number;
+  readonly eof: boolean;
+  readonly size: number;
+  readonly mtimeMs?: number;
+  readonly mimeType?: string;
+  readonly imageBase64?: string;
+  readonly oversized?: boolean;
+  readonly maxImageBytes?: number;
 }
 export interface WorkspaceWriteFileRequest extends NodeScopedRequest {
   readonly sessionId?: string;
@@ -893,6 +915,7 @@ export interface WorkspaceReadHostFileRequest extends NodeScopedRequest {
   readonly cwd?: string;
   readonly startLine?: number;
   readonly endLine?: number;
+  readonly includeMedia?: boolean;
 }
 export interface HostFileListEntry {
   readonly name: string;
@@ -922,6 +945,10 @@ export interface HostFileReadResult {
   readonly eof: boolean;
   readonly size: number;
   readonly mtimeMs?: number;
+  readonly mimeType?: string;
+  readonly imageBase64?: string;
+  readonly oversized?: boolean;
+  readonly maxImageBytes?: number;
 }
 export interface TerminalOpenRequest extends NodeScopedRequest {
   readonly sessionId?: string;

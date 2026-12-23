@@ -21,6 +21,7 @@ import { workspaceGitKey } from "./bridge/electron-actions";
 import {
   pathBaseName,
   sameWorkspacePath,
+  type OpenFileReferenceOptions,
   type ParsedFileReference,
 } from "./bridge/path-utils";
 import { resolveHostTerminalSessionId } from "./bridge/snapshot-utils";
@@ -1252,12 +1253,17 @@ function DesktopWorkspace({
     requestAnimationFrame(() => kb.focusRegion("inspector"));
   }, [kb]);
   const handleOpenReferencedFile = useCallback(
-    (target: ParsedFileReference) => {
+    (target: ParsedFileReference, options?: OpenFileReferenceOptions) => {
       jumpSeqRef.current += 1;
       setDiffOpen(true);
       setInspectorTab("files");
       setFocusedFileTarget(
-        buildFocusedFileTarget(target, activeWorkspaceCwd, jumpSeqRef.current),
+        buildFocusedFileTarget(
+          target,
+          activeWorkspaceCwd,
+          jumpSeqRef.current,
+          options,
+        ),
       );
     },
     [activeWorkspaceCwd],

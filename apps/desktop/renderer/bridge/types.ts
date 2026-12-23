@@ -241,6 +241,8 @@ import type {
   WorkspaceDiffResult as BaseWorkspaceDiffResult,
   WorkspaceDiffScope,
   WorkspaceFileNode,
+  WorkspaceFileReadData,
+  WorkspaceFilesSearchResult,
 } from "./types-workspace";
 
 export type {
@@ -516,6 +518,8 @@ export type {
   TerminalTab,
   WorkspaceDiffScope,
   WorkspaceFileNode,
+  WorkspaceFileReadData,
+  WorkspaceFilesSearchResult,
 } from "./types-workspace";
 
 export interface TurnSubagentChangeRef {
@@ -1199,8 +1203,24 @@ export interface RendererBridge {
       hostId?: string;
       cwd?: string;
       includeExternalSymlinks?: boolean;
+      recursive?: boolean;
+      query?: string;
+      limit?: number;
+      filesOnly?: boolean;
     },
   ): Promise<WorkspaceFileNode[]>;
+  searchWorkspaceFiles?(
+    nodeId: string,
+    sessionId?: string,
+    opts?: {
+      hostId?: string;
+      cwd?: string;
+      dir?: string;
+      query?: string;
+      limit?: number;
+      filesOnly?: boolean;
+    },
+  ): Promise<WorkspaceFilesSearchResult>;
   readWorkspaceFile(
     nodeId: string,
     path: string,
@@ -1214,6 +1234,20 @@ export interface RendererBridge {
       endLine?: number;
     },
   ): Promise<string | null>;
+  readWorkspaceFileDetail?(
+    nodeId: string,
+    path: string,
+    sessionId?: string,
+    opts?: {
+      hostId?: string;
+      cwd?: string;
+      offset?: number;
+      limit?: number;
+      startLine?: number;
+      endLine?: number;
+      includeMedia?: boolean;
+    },
+  ): Promise<WorkspaceFileReadData | null>;
   writeWorkspaceFile?(
     nodeId: string,
     req: WorkspaceFileWriteRequest,
@@ -1236,6 +1270,7 @@ export interface RendererBridge {
       cwd?: string;
       startLine?: number;
       endLine?: number;
+      includeMedia?: boolean;
     },
   ): Promise<{
     ok: boolean;

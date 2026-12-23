@@ -34,7 +34,13 @@ import type {
   MetisSessionArtifactContent,
 } from "@metis/protocol/runtime";
 import { useMetisBridge } from "../bridge/context";
-import type { ParsedFileReference } from "../bridge/path-utils";
+import { createMarkdownImageResolver } from "../bridge/markdown-image-resolver";
+import {
+  dirnamePosixOrHost,
+  resolveFileRefForWorkspace,
+  type OpenFileReferenceOptions,
+  type ParsedFileReference,
+} from "../bridge/path-utils";
 import { writeClipboardText } from "../bridge/snapshot-utils";
 import type { ComposerAttachment } from "../bridge/types";
 import { formatBinding } from "../keyboard/registry";
@@ -70,6 +76,8 @@ export type ArtifactsViewState =
 export type ArtifactsDrawerTab = "docs" | "toc";
 
 export interface ArtifactsPaneProps {
+  nodeId?: string;
+  cwd?: string;
   sessionId?: string;
   artifacts: readonly MetisSessionArtifact[];
   /** Actual numeric inspector pane width (px). */
@@ -87,7 +95,10 @@ export interface ArtifactsPaneProps {
   hostOffline?: boolean;
   focusedArtifactTarget?: FocusedArtifactTarget | null;
   onAddAttachment?: (item: ComposerAttachment) => void;
-  onOpenFile?: (target: ParsedFileReference) => void;
+  onOpenFile?: (
+    target: ParsedFileReference,
+    options?: OpenFileReferenceOptions,
+  ) => void;
   onReturnFocusToCanvas?: () => void;
   /** Optional initial content for deterministic tests / pre-hydrated previews. */
   initialContent?: MetisSessionArtifactContent | null;
@@ -230,26 +241,42 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
+export function resolveArtifactImageMatch(
+  rawSrc: string,
+  activeArtifactBaseDir: string | null,
+  imageArtifactsByPath: ReadonlyMap<string, MetisSessionArtifact>,
+): MetisSessionArtifact | null {
+  const rawCleanSrc =
+    rawSrc.trim().split(/[?#]/, 1)[0]?.replace(/\\/g, "/") ?? "";
+  if (!rawCleanSrc) return null;
+  let cleanSrc = rawCleanSrc;
+  if (rawCleanSrc.includes("%")) {
+    try {
+      cleanSrc = decodeURIComponent(rawCleanSrc).replace(/\\/g, "/");
+    } catch {
+      cleanSrc = rawCleanSrc;
+    }
+  }
+  const resolved = resolveFileRefForWorkspace(
+    cleanSrc,
+    undefined,
+    activeArtifactBaseDir ? { baseDir: activeArtifactBaseDir } : undefined,
+  );
+  if (resolved.kind !== "workspace") return null;
+  return (
+    imageArtifactsByPath.get(resolved.relativePath) ??
+    imageArtifactsByPath.get(cleanSrc.replace(/^(?:\.\/)+/, "")) ??
+    null
+  );
+}
+
 /**
- * Lightweight inline renderer for heading text so inline code & bold emphasis
- * inside collapsible headings render cleanly without block wrappers.
+ * Inline Markdown renderer for collapsible heading text so nested inline code
+ * inside bold (`**`code`**`), CJK bold emphasis, and LaTeX render consistently
+ * without block wrappers or nested clickable buttons inside headings.
  */
-function renderHeadingInline(rawTitle: string): ReactNode {
-  const parts = rawTitle.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
-  if (parts.length === 1) return rawTitle;
-  return parts.map((part, idx) => {
-    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
-      return (
-        <code key={idx} className="md-inline-code mono">
-          {part.slice(1, -1)}
-        </code>
-      );
-    }
-    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
-      return <strong key={idx}>{part.slice(2, -2)}</strong>;
-    }
-    return part;
-  });
+export function renderHeadingInline(rawTitle: string): ReactNode {
+  return <MarkdownBody content={rawTitle} compact inline />;
 }
 
 interface HeadingTagProps {
@@ -292,6 +319,7 @@ interface MarkdownSectionViewProps {
   collapsedIds: ReadonlySet<string>;
   onToggleSection: (id: string, altKey: boolean) => void;
   onOpenFile?: (target: ParsedFileReference) => void;
+  resolveImageSrc?: (rawSrc: string) => Promise<string | null>;
 }
 
 function MarkdownSectionView({
@@ -299,6 +327,7 @@ function MarkdownSectionView({
   collapsedIds,
   onToggleSection,
   onOpenFile,
+  resolveImageSrc,
 }: MarkdownSectionViewProps) {
   const isCollapsed = collapsedIds.has(section.id);
   const headingDomId = `artifact-heading-${section.id}`;
@@ -356,6 +385,7 @@ function MarkdownSectionView({
               <MarkdownBody
                 content={section.bodyMarkdown}
                 onOpenFile={onOpenFile}
+                resolveImageSrc={resolveImageSrc}
               />
             </div>
           )}
@@ -368,6 +398,7 @@ function MarkdownSectionView({
                   collapsedIds={collapsedIds}
                   onToggleSection={onToggleSection}
                   onOpenFile={onOpenFile}
+                  resolveImageSrc={resolveImageSrc}
                 />
               ))}
             </div>
@@ -379,6 +410,8 @@ function MarkdownSectionView({
 }
 
 export function ArtifactsPane({
+  nodeId,
+  cwd,
   sessionId,
   artifacts,
   paneWidth,
@@ -395,7 +428,22 @@ export function ArtifactsPane({
   initialError,
   initialDrawerOpen,
 }: ArtifactsPaneProps) {
-  const { bridge } = useMetisBridge();
+  const { bridge, snapshot } = useMetisBridge();
+  const matchedSession = sessionId
+    ? snapshot?.sessions.find((s) => s.id === sessionId)
+    : undefined;
+  const effectiveNodeId =
+    nodeId?.trim() ||
+    matchedSession?.hostId?.trim() ||
+    snapshot?.activeWorkspace?.hostId?.trim() ||
+    snapshot?.hosts[0]?.id ||
+    "";
+  const effectiveCwd =
+    cwd?.trim() ||
+    matchedSession?.cwd?.trim() ||
+    snapshot?.activeWorkspace?.worktreePath?.trim() ||
+    snapshot?.activeWorkspace?.cwd?.trim() ||
+    undefined;
   const sortedArtifacts = useMemo(
     () => sortArtifactsByRecency(artifacts),
     [artifacts],
@@ -584,6 +632,74 @@ export function ArtifactsPane({
   );
   const activeArtifactIdRef = useRef<string | null>(activeArtifact?.id ?? null);
   activeArtifactIdRef.current = activeArtifact?.id ?? null;
+
+  const activeArtifactBaseDir = useMemo(() => {
+    const rawPath = activeArtifact?.relativePath?.trim();
+    if (!rawPath) return null;
+    return dirnamePosixOrHost(rawPath) || null;
+  }, [activeArtifact?.relativePath]);
+
+  const handleOpenArtifactFile = useMemo(() => {
+    if (!onOpenFile) return undefined;
+    return (target: ParsedFileReference) => {
+      onOpenFile(target, {
+        ...(effectiveCwd ? { baseCwd: effectiveCwd } : {}),
+        ...(activeArtifactBaseDir ? { baseDir: activeArtifactBaseDir } : {}),
+      });
+    };
+  }, [onOpenFile, effectiveCwd, activeArtifactBaseDir]);
+
+  const markdownImageResolver = useMemo(() => {
+    const workspaceResolver = createMarkdownImageResolver({
+      bridge,
+      nodeId: effectiveNodeId,
+      workspaceCwd: effectiveCwd,
+      baseDir: activeArtifactBaseDir,
+      sessionId,
+    });
+    const imageArtifactsByPath = new Map<string, MetisSessionArtifact>();
+    for (const art of sortedArtifacts) {
+      if (art.kind !== "image") continue;
+      const norm = art.relativePath
+        .replace(/\\/g, "/")
+        .replace(/^(?:\.\/)+/, "");
+      if (norm) imageArtifactsByPath.set(norm, art);
+    }
+    return async (rawSrc: string): Promise<string | null> => {
+      const fromWorkspace = await workspaceResolver(rawSrc);
+      if (fromWorkspace) return fromWorkspace;
+      if (
+        !sessionId ||
+        imageArtifactsByPath.size === 0 ||
+        typeof bridge.readSessionArtifact !== "function"
+      ) {
+        return null;
+      }
+      const matched = resolveArtifactImageMatch(
+        rawSrc,
+        activeArtifactBaseDir,
+        imageArtifactsByPath,
+      );
+      if (!matched) return null;
+      try {
+        const res = await bridge.readSessionArtifact(sessionId, {
+          artifactId: matched.id,
+          relativePath: matched.relativePath,
+        });
+        if (!res) return null;
+        return buildSafeImageDataUrl(res.artifact.mimeType, res.content);
+      } catch {
+        return null;
+      }
+    };
+  }, [
+    bridge,
+    effectiveNodeId,
+    effectiveCwd,
+    activeArtifactBaseDir,
+    sessionId,
+    sortedArtifacts,
+  ]);
 
   const effectiveContent = useMemo(
     () =>
@@ -1464,7 +1580,8 @@ export function ArtifactsPane({
                 <div className="artifacts-doc-preamble">
                   <MarkdownBody
                     content={parsedDoc.preambleMarkdown}
-                    onOpenFile={onOpenFile}
+                    onOpenFile={handleOpenArtifactFile}
+                    resolveImageSrc={markdownImageResolver}
                   />
                 </div>
               )}
@@ -1474,14 +1591,16 @@ export function ArtifactsPane({
                   section={section}
                   collapsedIds={collapsedSections}
                   onToggleSection={handleToggleSection}
-                  onOpenFile={onOpenFile}
+                  onOpenFile={handleOpenArtifactFile}
+                  resolveImageSrc={markdownImageResolver}
                 />
               ))}
             </>
           ) : (
             <MarkdownBody
               content={effectiveContent.content}
-              onOpenFile={onOpenFile}
+              onOpenFile={handleOpenArtifactFile}
+              resolveImageSrc={markdownImageResolver}
             />
           )}
         </div>

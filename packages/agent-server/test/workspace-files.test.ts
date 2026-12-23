@@ -19,12 +19,15 @@ import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
 import {
+  DEFAULT_MAX_IMAGE_BYTES,
   HOST_FILES_PATH,
   HOST_FILE_PATH,
+  MAX_SVG_BYTES,
   MAX_WORKSPACE_FILE_WRITE_BYTES,
   WORKSPACE_FILES_PATH,
   WORKSPACE_FILE_PATH,
   createWorkspaceFilesFetchHandler,
+  detectImageMimeType,
   listHostFiles,
   listWorkspaceFiles,
   readHostFile,
@@ -245,6 +248,8 @@ test("readWorkspaceFile detects binary files and truncates oversized files clean
   try {
     const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
     writeFileSync(join(dir, "image.png"), pngBytes);
+    const rawBinBytes = Buffer.from([0x01, 0x02, 0x00, 0x03, 0x04]);
+    writeFileSync(join(dir, "blob.bin"), rawBinBytes);
 
     const binRes = await readWorkspaceFile(dir, "image.png");
     assert.deepEqual(binRes, {
@@ -256,6 +261,19 @@ test("readWorkspaceFile detects binary files and truncates oversized files clean
       lines: 0,
       eof: true,
       size: pngBytes.length,
+      mimeType: "image/png",
+    });
+
+    const rawBinRes = await readWorkspaceFile(dir, "blob.bin");
+    assert.deepEqual(rawBinRes, {
+      path: "blob.bin",
+      text: null,
+      binary: true,
+      truncated: false,
+      totalLines: 0,
+      lines: 0,
+      eof: true,
+      size: rawBinBytes.length,
     });
 
     // Multi-byte UTF-8 truncation: each Chinese char is 3 bytes
@@ -591,6 +609,10 @@ test("createWorkspaceFilesFetchHandler validates query params, methods, and miss
 
 test("agent-server apply mounts workspace-files routes on connection.fetch.register and webServer fallback", async () => {
   const dir = makeTempDir("metis-ws-files-apply-");
+  const metisHomeDir = makeTempDir("metis-ws-files-home-");
+  const previousHome = process.env.METIS_HOME;
+  process.env.METIS_HOME = metisHomeDir;
+  const disposers: Array<() => void> = [];
   try {
     writeFileSync(join(dir, "readme.txt"), "hello metis\n", "utf8");
 
@@ -624,7 +646,8 @@ test("agent-server apply mounts workspace-files routes on connection.fetch.regis
         },
       },
       effect: (fn: () => (() => void) | void) => {
-        fn();
+        const dispose = fn();
+        if (typeof dispose === "function") disposers.push(dispose);
       },
     };
 
@@ -684,7 +707,8 @@ test("agent-server apply mounts workspace-files routes on connection.fetch.regis
         },
       },
       effect: (fn: () => (() => void) | void) => {
-        fn();
+        const dispose = fn();
+        if (typeof dispose === "function") disposers.push(dispose);
       },
     };
 
@@ -694,22 +718,29 @@ test("agent-server apply mounts workspace-files routes on connection.fetch.regis
 
     const invokeWeb = async (
       url: string,
-    ): Promise<{ status: number; body: string }> => {
+    ): Promise<{ status: number; body: string; isBuffer: boolean }> => {
       let status = 0;
       let body = "";
+      let isBuffer = false;
       const fakeRes = {
         writeHead(code: number) {
           status = code;
         },
-        end(chunk?: string) {
-          body = chunk ?? "";
+        end(chunk?: string | Buffer) {
+          isBuffer = Buffer.isBuffer(chunk);
+          body =
+            chunk === undefined
+              ? ""
+              : Buffer.isBuffer(chunk)
+                ? chunk.toString("utf8")
+                : String(chunk);
         },
       } as unknown as ServerResponse;
       await webReadHandler(
         { url, method: "GET" } as unknown as IncomingMessage,
         fakeRes,
       );
-      return { status, body };
+      return { status, body, isBuffer };
     };
 
     admitMode = "reject401";
@@ -727,6 +758,7 @@ test("agent-server apply mounts workspace-files routes on connection.fetch.regis
       `${WORKSPACE_FILE_PATH}?cwd=${encodeURIComponent(dir)}&path=readme.txt`,
     );
     assert.equal(ownerRes.status, 200);
+    assert.equal(ownerRes.isBuffer, true, "fallback bridgeNodeRequestToFetch must emit Buffer (arrayBuffer) rather than text()");
     assert.equal((JSON.parse(ownerRes.body) as { text: string }).text, "hello metis\n");
 
     // Verify /api/metis/host-file and /api/metis/host-files also mount on both paths with owner-only auth
@@ -761,8 +793,13 @@ test("agent-server apply mounts workspace-files routes on connection.fetch.regis
         writeHead(code: number) {
           status = code;
         },
-        end(chunk?: string) {
-          body = chunk ?? "";
+        end(chunk?: string | Buffer) {
+          body =
+            chunk === undefined
+              ? ""
+              : Buffer.isBuffer(chunk)
+                ? chunk.toString("utf8")
+                : String(chunk);
         },
       } as unknown as ServerResponse;
       await handler({ url, method: "GET" } as unknown as IncomingMessage, fakeRes);
@@ -791,7 +828,11 @@ test("agent-server apply mounts workspace-files routes on connection.fetch.regis
     assert.equal(ownerHostRead.status, 200);
     assert.equal((JSON.parse(ownerHostRead.body) as { text: string }).text, "hello metis\n");
   } finally {
+    for (const dispose of disposers) dispose();
+    if (previousHome === undefined) delete process.env.METIS_HOME;
+    else process.env.METIS_HOME = previousHome;
     rmSync(dir, { recursive: true, force: true });
+    rmSync(metisHomeDir, { recursive: true, force: true });
   }
 });
 
@@ -1386,87 +1427,555 @@ test("PUT /api/metis/workspace-file performs atomic in-place write with concurre
     );
 
     // 9. Fallback webServer branch supports PUT body forwarding and enforces 2 MiB cap
-    const webRoutes = new Map<
-      string,
-      (req: IncomingMessage, res: ServerResponse) => Promise<void> | void
-    >();
-    const fallbackCtx = {
-      webServer: {
-        register: (route: {
-          path: string;
-          handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
-        }) => {
-          webRoutes.set(route.path, route.handler);
-          return () => {};
+    const previousHome = process.env.METIS_HOME;
+    const metisHomeDir = join(root, "metis-home");
+    mkdirSync(metisHomeDir, { recursive: true });
+    process.env.METIS_HOME = metisHomeDir;
+    const disposers: Array<() => void> = [];
+    try {
+      const webRoutes = new Map<
+        string,
+        (req: IncomingMessage, res: ServerResponse) => Promise<void> | void
+      >();
+      const fallbackCtx = {
+        webServer: {
+          register: (route: {
+            path: string;
+            handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
+          }) => {
+            webRoutes.set(route.path, route.handler);
+            return () => {};
+          },
+          getOrigin: () => "http://127.0.0.1:4790",
         },
-        getOrigin: () => "http://127.0.0.1:4790",
-      },
-      connection: {
-        admit: () => ({ peer: { principal: { kind: "owner" } } }),
-      },
-      effect: (fn: () => (() => void) | void) => {
-        fn();
-      },
-    };
-    apply(fallbackCtx, { authorizedDevicesFile: join(root, "devices-put.json") });
-    const webHandler = webRoutes.get(WORKSPACE_FILE_PATH);
-    assert.ok(webHandler);
+        connection: {
+          admit: () => ({ peer: { principal: { kind: "owner" } } }),
+        },
+        effect: (fn: () => (() => void) | void) => {
+          const dispose = fn();
+          if (typeof dispose === "function") disposers.push(dispose);
+        },
+      };
+      apply(fallbackCtx, { authorizedDevicesFile: join(root, "devices-put.json") });
+      const webHandler = webRoutes.get(WORKSPACE_FILE_PATH);
+      assert.ok(webHandler);
 
-    const invokeFallbackPut = async (
-      payloadBuf: Buffer,
-    ): Promise<{ readonly status: number; readonly body: string }> => {
-      const req = Readable.from([payloadBuf]) as unknown as IncomingMessage;
-      req.method = "PUT";
-      req.url = WORKSPACE_FILE_PATH;
-      req.headers = { "content-type": "application/json" };
-      const emitter = new EventEmitter();
-      let status = 200;
-      let body = "";
-      let writableEnded = false;
-      const res = Object.assign(emitter, {
-        destroyed: false,
-        get writableEnded() {
-          return writableEnded;
-        },
-        writeHead(code: number) {
-          status = code;
-          return res;
-        },
-        end(chunk?: string | Buffer) {
-          if (chunk !== undefined) {
-            body += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
-          }
-          writableEnded = true;
-          emitter.emit("close");
-          return res;
-        },
-      }) as unknown as ServerResponse;
-      await webHandler(req, res);
-      return { status, body };
-    };
+      const invokeFallbackPut = async (
+        payloadBuf: Buffer,
+      ): Promise<{ readonly status: number; readonly body: string }> => {
+        const req = Readable.from([payloadBuf]) as unknown as IncomingMessage;
+        req.method = "PUT";
+        req.url = WORKSPACE_FILE_PATH;
+        req.headers = { "content-type": "application/json" };
+        const emitter = new EventEmitter();
+        let status = 200;
+        let body = "";
+        let writableEnded = false;
+        const res = Object.assign(emitter, {
+          destroyed: false,
+          get writableEnded() {
+            return writableEnded;
+          },
+          writeHead(code: number) {
+            status = code;
+            return res;
+          },
+          end(chunk?: string | Buffer) {
+            if (chunk !== undefined) {
+              body += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+            }
+            writableEnded = true;
+            emitter.emit("close");
+            return res;
+          },
+        }) as unknown as ServerResponse;
+        await webHandler(req, res);
+        return { status, body };
+      };
 
-    const fallbackOk = await invokeFallbackPut(
-      Buffer.from(
-        JSON.stringify({
-          cwd: workspace,
-          path: "src/note.md",
-          content: "saved via fallback\n",
-          expectedSha256: okJson.sha256,
-        }),
-        "utf8",
+      const fallbackOk = await invokeFallbackPut(
+        Buffer.from(
+          JSON.stringify({
+            cwd: workspace,
+            path: "src/note.md",
+            content: "saved via fallback\n",
+            expectedSha256: okJson.sha256,
+          }),
+          "utf8",
+        ),
+      );
+      assert.equal(fallbackOk.status, 200);
+      assert.equal(readFileSync(notePath, "utf8"), "saved via fallback\n");
+
+      const fallbackTooLarge = await invokeFallbackPut(
+        Buffer.alloc(MAX_WORKSPACE_FILE_WRITE_BYTES + 1024, "a"),
+      );
+      assert.equal(fallbackTooLarge.status, 413);
+      assert.equal(
+        (JSON.parse(fallbackTooLarge.body) as { code: string }).code,
+        "PAYLOAD_TOO_LARGE",
+      );
+    } finally {
+      for (const dispose of disposers) dispose();
+      if (previousHome === undefined) delete process.env.METIS_HOME;
+      else process.env.METIS_HOME = previousHome;
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("detectImageMimeType and includeMedia=1 support raster formats, SVG, spoofing rejection, and size caps", async () => {
+  const dir = makeTempDir("metis-ws-files-media-");
+  try {
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    const gif87Bytes = Buffer.from("GIF87a\x01\x00\x01\x00", "latin1");
+    const gif89Bytes = Buffer.from("GIF89a\x01\x00\x01\x00", "latin1");
+    const webpBytes = Buffer.concat([
+      Buffer.from("RIFF", "ascii"),
+      Buffer.from([0x24, 0x00, 0x00, 0x00]),
+      Buffer.from("WEBP", "ascii"),
+      Buffer.from([0x56, 0x50, 0x38, 0x20]),
+    ]);
+    // Tiny BMP with NO NUL bytes so naive NUL-sniffing would misclassify as UTF-8 text
+    const bmpNoNulBytes = Buffer.from("BM\x1e\x01\x01\x01\x01\x01\x01\x01", "latin1");
+    const icoBytes = Buffer.from([0x00, 0x00, 0x01, 0x00, 0x01, 0x00]);
+    const curIcoBytes = Buffer.from([0x00, 0x00, 0x02, 0x00, 0x01, 0x00]);
+    const pngIcoBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x11, 0x22,
+    ]);
+    // AVIF with major brand "avif"
+    const avifMajorBytes = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x18]),
+      Buffer.from("ftypavif", "ascii"),
+      Buffer.from([0x00, 0x00, 0x00, 0x00]),
+      Buffer.from("mif1avif", "ascii"),
+    ]);
+    // AVIF with major brand "mif1" and compatible brand "avis"
+    const avifCompatBytes = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x1c]),
+      Buffer.from("ftypmif1", "ascii"),
+      Buffer.from([0x00, 0x00, 0x00, 0x00]),
+      Buffer.from("msf1avishevc", "ascii"),
+    ]);
+    const svgText =
+      '<?xml version="1.0" encoding="UTF-8"?>\n<!-- icon -->\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>\n';
+
+    const fixtures: Array<{
+      readonly file: string;
+      readonly bytes: Buffer;
+      readonly expectedMime: string;
+    }> = [
+      { file: "a.png", bytes: pngBytes, expectedMime: "image/png" },
+      { file: "b.jpg", bytes: jpgBytes, expectedMime: "image/jpeg" },
+      { file: "b2.JPEG", bytes: jpgBytes, expectedMime: "image/jpeg" },
+      { file: "c1.gif", bytes: gif87Bytes, expectedMime: "image/gif" },
+      { file: "c2.gif", bytes: gif89Bytes, expectedMime: "image/gif" },
+      { file: "d.webp", bytes: webpBytes, expectedMime: "image/webp" },
+      { file: "e.bmp", bytes: bmpNoNulBytes, expectedMime: "image/bmp" },
+      { file: "f1.ico", bytes: icoBytes, expectedMime: "image/x-icon" },
+      { file: "f2.ico", bytes: curIcoBytes, expectedMime: "image/x-icon" },
+      { file: "f3.ico", bytes: pngIcoBytes, expectedMime: "image/x-icon" },
+      { file: "g1.avif", bytes: avifMajorBytes, expectedMime: "image/avif" },
+      { file: "g2.avif", bytes: avifCompatBytes, expectedMime: "image/avif" },
+    ];
+
+    for (const fx of fixtures) {
+      writeFileSync(join(dir, fx.file), fx.bytes);
+      assert.equal(detectImageMimeType(fx.file, fx.bytes), fx.expectedMime);
+    }
+    writeFileSync(join(dir, "icon.svg"), svgText, "utf8");
+    writeFileSync(join(dir, "spoofed-text.png"), "not really a png\n", "utf8");
+    writeFileSync(
+      join(dir, "spoofed-bin.png"),
+      Buffer.from([0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]),
+    );
+    writeFileSync(join(dir, "spoofed.svg"), "plain text without svg root\n", "utf8");
+    writeFileSync(join(dir, "png-as-txt.txt"), pngBytes);
+
+    // Extension + magic-byte pairing: PNG bytes in .txt must return null
+    assert.equal(detectImageMimeType("png-as-txt.txt", pngBytes), null);
+    assert.equal(
+      detectImageMimeType("spoofed-text.png", Buffer.from("not really a png\n")),
+      null,
+    );
+    assert.equal(
+      detectImageMimeType("icon.svg", Buffer.from(svgText, "utf8")),
+      "image/svg+xml",
+    );
+
+    const handler = createWorkspaceFilesFetchHandler();
+
+    // 1. All raster formats return imageBase64 + mimeType with includeMedia=1 via HTTP
+    for (const fx of fixtures) {
+      const res = await handler(
+        new Request(
+          `http://127.0.0.1${WORKSPACE_FILE_PATH}?cwd=${encodeURIComponent(dir)}&path=${encodeURIComponent(fx.file)}&includeMedia=1`,
+        ),
+      );
+      assert.equal(res.status, 200, `expected 200 for ${fx.file}`);
+      assert.equal(res.headers.get("cache-control"), "no-store");
+      const json = (await res.json()) as {
+        path: string;
+        text: string | null;
+        binary: boolean;
+        truncated: boolean;
+        oversized?: boolean;
+        mimeType?: string;
+        imageBase64?: string;
+        size: number;
+      };
+      assert.equal(json.path, fx.file);
+      assert.equal(json.text, null);
+      assert.equal(json.binary, true);
+      assert.equal(json.truncated, false);
+      assert.equal(json.oversized, false);
+      assert.equal(json.mimeType, fx.expectedMime);
+      assert.equal(json.imageBase64, fx.bytes.toString("base64"));
+      assert.equal(json.size, fx.bytes.length);
+    }
+
+    // 2. Tiny .bmp without NUL bytes is STILL marked binary + image/bmp when includeMedia is omitted
+    const bmpNoMedia = await readWorkspaceFile(dir, "e.bmp");
+    assert.equal(bmpNoMedia.binary, true);
+    assert.equal(bmpNoMedia.text, null);
+    assert.equal(bmpNoMedia.mimeType, "image/bmp");
+    assert.equal(bmpNoMedia.imageBase64, undefined);
+
+    // 3. Spoofed .png (ASCII text or non-PNG binary) does NOT return imageBase64 or mimeType
+    const spoofedText = await readWorkspaceFile(dir, "spoofed-text.png", {
+      includeMedia: true,
+    });
+    assert.equal(spoofedText.binary, false);
+    assert.equal(spoofedText.text, "not really a png\n");
+    assert.equal(spoofedText.mimeType, undefined);
+    assert.equal(spoofedText.imageBase64, undefined);
+
+    const spoofedBin = await readWorkspaceFile(dir, "spoofed-bin.png", {
+      includeMedia: true,
+    });
+    assert.equal(spoofedBin.binary, true);
+    assert.equal(spoofedBin.text, null);
+    assert.equal(spoofedBin.mimeType, undefined);
+    assert.equal(spoofedBin.imageBase64, undefined);
+
+    // Spoofed large text renamed to .png still respects maxBytes text cap when falling back
+    writeFileSync(join(dir, "big-spoof.png"), "abcdef1234567890", "utf8");
+    const bigSpoof = await readWorkspaceFile(dir, "big-spoof.png", {
+      includeMedia: true,
+      maxBytes: 6,
+      maxImageBytes: 1024,
+    });
+    assert.equal(bigSpoof.binary, false);
+    assert.equal(bigSpoof.truncated, true);
+    assert.equal(bigSpoof.text, "abcdef");
+    assert.equal(bigSpoof.imageBase64, undefined);
+
+    // 4. Oversized raster image returns oversized: true, binary: true without truncation or imageBase64
+    const oversizedPng = Buffer.concat([pngBytes, Buffer.alloc(200, 0x42)]);
+    writeFileSync(join(dir, "huge.png"), oversizedPng);
+    const oversizedRes = await readWorkspaceFile(dir, "huge.png", {
+      includeMedia: true,
+      maxImageBytes: 64,
+    });
+    assert.equal(oversizedRes.binary, true);
+    assert.equal(oversizedRes.text, null);
+    assert.equal(oversizedRes.truncated, false);
+    assert.equal(oversizedRes.oversized, true);
+    assert.equal(oversizedRes.maxImageBytes, 64);
+    assert.equal(oversizedRes.mimeType, "image/png");
+    assert.equal(oversizedRes.size, oversizedPng.length);
+    assert.equal(oversizedRes.imageBase64, undefined);
+
+    // Also test oversized via handler option
+    const cappedHandler = createWorkspaceFilesFetchHandler({ maxImageBytes: 64 });
+    const oversizedHttp = await cappedHandler(
+      new Request(
+        `http://127.0.0.1${WORKSPACE_FILE_PATH}?cwd=${encodeURIComponent(dir)}&path=huge.png&includeMedia=1`,
       ),
     );
-    assert.equal(fallbackOk.status, 200);
-    assert.equal(readFileSync(notePath, "utf8"), "saved via fallback\n");
+    assert.equal(oversizedHttp.status, 200);
+    const oversizedHttpJson = (await oversizedHttp.json()) as {
+      oversized: boolean;
+      maxImageBytes: number;
+      mimeType: string;
+      imageBase64?: string;
+    };
+    assert.equal(oversizedHttpJson.oversized, true);
+    assert.equal(oversizedHttpJson.maxImageBytes, 64);
+    assert.equal(oversizedHttpJson.mimeType, "image/png");
+    assert.equal(oversizedHttpJson.imageBase64, undefined);
 
-    const fallbackTooLarge = await invokeFallbackPut(
-      Buffer.alloc(MAX_WORKSPACE_FILE_WRITE_BYTES + 1024, "a"),
+    // 5. .svg returns text + mimeType: "image/svg+xml" (for Preview/Source toggle & editing)
+    const svgRes = await handler(
+      new Request(
+        `http://127.0.0.1${WORKSPACE_FILE_PATH}?cwd=${encodeURIComponent(dir)}&path=icon.svg&includeMedia=1`,
+      ),
     );
-    assert.equal(fallbackTooLarge.status, 413);
-    assert.equal(
-      (JSON.parse(fallbackTooLarge.body) as { code: string }).code,
-      "PAYLOAD_TOO_LARGE",
+    assert.equal(svgRes.status, 200);
+    const svgJson = (await svgRes.json()) as {
+      binary: boolean;
+      text: string;
+      mimeType: string;
+      oversized: boolean;
+      imageBase64?: string;
+    };
+    assert.equal(svgJson.binary, false);
+    assert.equal(svgJson.text, svgText);
+    assert.equal(svgJson.mimeType, "image/svg+xml");
+    assert.equal(svgJson.oversized, false);
+    assert.equal(svgJson.imageBase64, undefined);
+
+    // Oversized SVG
+    const oversizedSvg = await readWorkspaceFile(dir, "icon.svg", {
+      includeMedia: true,
+      maxImageBytes: 32,
+    });
+    assert.equal(oversizedSvg.oversized, true);
+    assert.equal(oversizedSvg.text, null);
+    assert.equal(oversizedSvg.mimeType, "image/svg+xml");
+    assert.equal(oversizedSvg.maxImageBytes, 32);
+
+    // Spoofed SVG has no mimeType
+    const spoofedSvg = await readWorkspaceFile(dir, "spoofed.svg", {
+      includeMedia: true,
+    });
+    assert.equal(spoofedSvg.binary, false);
+    assert.equal(spoofedSvg.text, "plain text without svg root\n");
+    assert.equal(spoofedSvg.mimeType, undefined);
+
+    // 6. readHostFile and GET /api/metis/host-file?includeMedia=1
+    const hostPngRes = await handler(
+      new Request(
+        `http://127.0.0.1${HOST_FILE_PATH}?path=${encodeURIComponent(join(dir, "a.png"))}&includeMedia=1`,
+      ),
     );
+    assert.equal(hostPngRes.status, 200);
+    const hostPngJson = (await hostPngRes.json()) as {
+      binary: boolean;
+      mimeType: string;
+      imageBase64: string;
+      oversized: boolean;
+    };
+    assert.equal(hostPngJson.binary, true);
+    assert.equal(hostPngJson.mimeType, "image/png");
+    assert.equal(hostPngJson.imageBase64, pngBytes.toString("base64"));
+    assert.equal(hostPngJson.oversized, false);
+
+    const hostSvg = await readHostFile(join(dir, "icon.svg"), {
+      includeMedia: true,
+    });
+    assert.equal(hostSvg.binary, false);
+    assert.equal(hostSvg.mimeType, "image/svg+xml");
+    assert.equal(hostSvg.text, svgText);
+
+    const hostOversized = await readHostFile(join(dir, "huge.png"), {
+      includeMedia: true,
+      maxImageBytes: 32,
+    });
+    assert.equal(hostOversized.oversized, true);
+    assert.equal(hostOversized.binary, true);
+    assert.equal(hostOversized.mimeType, "image/png");
+    assert.equal(hostOversized.imageBase64, undefined);
+
+    // Sanity check exported constants
+    assert.equal(DEFAULT_MAX_IMAGE_BYTES, 10 * 1024 * 1024);
+    assert.equal(MAX_SVG_BYTES, 2 * 1024 * 1024);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("recursive workspace-files listing supports nested search, deterministic ranking, skip dirs, symlink safety, and caps", async () => {
+  const root = makeTempDir("metis-ws-files-recursive-");
+  const workspace = join(root, "workspace");
+  const outside = join(root, "outside");
+  try {
+    mkdirSync(join(workspace, "apps", "desktop", "renderer"), { recursive: true });
+    mkdirSync(join(workspace, "packages", "core", "src"), { recursive: true });
+    mkdirSync(join(workspace, "docs", "guides"), { recursive: true });
+    mkdirSync(join(workspace, ".git", "objects"), { recursive: true });
+    mkdirSync(join(workspace, "node_modules", "left-pad"), { recursive: true });
+    mkdirSync(join(workspace, "dist"), { recursive: true });
+    mkdirSync(join(workspace, "build"), { recursive: true });
+    mkdirSync(join(workspace, ".next", "cache"), { recursive: true });
+    mkdirSync(join(workspace, "target", "debug"), { recursive: true });
+    mkdirSync(join(workspace, "__pycache__"), { recursive: true });
+    mkdirSync(join(workspace, ".venv", "lib"), { recursive: true });
+    mkdirSync(join(workspace, "coverage"), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+
+    writeFileSync(join(workspace, "README.md"), "# root\n", "utf8");
+    writeFileSync(join(workspace, "apps", "desktop", "renderer", "App.tsx"), "export {};\n", "utf8");
+    writeFileSync(join(workspace, "apps", "desktop", "renderer", "AppUtils.ts"), "export {};\n", "utf8");
+    writeFileSync(join(workspace, "apps", "desktop", "renderer", "MyAppHelper.ts"), "export {};\n", "utf8");
+    writeFileSync(join(workspace, "packages", "core", "src", "index.ts"), "export {};\n", "utf8");
+    writeFileSync(join(workspace, "docs", "guides", "app-setup.md"), "# setup\n", "utf8");
+
+    // Files inside skipped heavy directories must NOT appear
+    writeFileSync(join(workspace, ".git", "objects", "obj1"), "x", "utf8");
+    writeFileSync(join(workspace, "node_modules", "left-pad", "index.js"), "x", "utf8");
+    writeFileSync(join(workspace, "dist", "bundle.js"), "x", "utf8");
+    writeFileSync(join(workspace, "build", "out.js"), "x", "utf8");
+    writeFileSync(join(workspace, ".next", "cache", "c.bin"), "x", "utf8");
+    writeFileSync(join(workspace, "target", "debug", "app"), "x", "utf8");
+    writeFileSync(join(workspace, "__pycache__", "mod.pyc"), "x", "utf8");
+    writeFileSync(join(workspace, ".venv", "lib", "site.py"), "x", "utf8");
+    writeFileSync(join(workspace, "coverage", "lcov.info"), "x", "utf8");
+
+    writeFileSync(join(outside, "secret.txt"), "top secret\n", "utf8");
+
+    // Symlinks: escaping file, escaping dir, in-workspace .git dir/file symlinks, self-cycle, ancestor cycle, mutual cycle, valid file symlink
+    const symlinksOk = [
+      trySymlink(join(outside, "secret.txt"), join(workspace, "escape-file.txt"), "file"),
+      trySymlink(outside, join(workspace, "escape-dir"), "dir"),
+      trySymlink(join(workspace, ".git"), join(workspace, "git-dir-link"), "dir"),
+      trySymlink(join(workspace, ".git", "objects", "obj1"), join(workspace, "git-obj-link"), "file"),
+      trySymlink(workspace, join(workspace, "docs", "loop-root"), "dir"),
+      trySymlink(join(workspace, "docs"), join(workspace, "docs", "loop-self"), "dir"),
+      trySymlink(join(workspace, "docs", "guides"), join(workspace, "packages", "to-guides"), "dir"),
+      trySymlink(join(workspace, "packages"), join(workspace, "docs", "guides", "to-packages"), "dir"),
+      trySymlink(join(workspace, "README.md"), join(workspace, "docs", "readme-link.md"), "file"),
+    ].every(Boolean);
+
+    const handler = createWorkspaceFilesFetchHandler();
+
+    // 1. Recursive listing returns flat workspace-relative POSIX paths, skips heavy dirs, handles cycles safely
+    const allRes = await handler(
+      new Request(
+        `http://127.0.0.1${WORKSPACE_FILES_PATH}?cwd=${encodeURIComponent(workspace)}&recursive=1&includeExternalSymlinks=1`,
+      ),
+    );
+    assert.equal(allRes.status, 200);
+    const allJson = (await allRes.json()) as {
+      path: string;
+      truncated: boolean;
+      entries: Array<{ name: string; path: string; type: string }>;
+    };
+    assert.equal(allJson.path, "");
+    assert.equal(allJson.truncated, false);
+    const paths = allJson.entries.map((e) => e.path);
+
+    // Every entry in recursive mode is type "file"
+    assert.ok(allJson.entries.every((e) => e.type === "file"));
+    assert.ok(paths.includes("README.md"));
+    assert.ok(paths.includes("apps/desktop/renderer/App.tsx"));
+    assert.ok(paths.includes("packages/core/src/index.ts"));
+    assert.ok(paths.includes("docs/guides/app-setup.md"));
+
+    // Skipped dirs never leak
+    for (const forbidden of [
+      ".git/objects/obj1",
+      "node_modules/left-pad/index.js",
+      "dist/bundle.js",
+      "build/out.js",
+      ".next/cache/c.bin",
+      "target/debug/app",
+      "__pycache__/mod.pyc",
+      ".venv/lib/site.py",
+      "coverage/lcov.info",
+    ]) {
+      assert.ok(!paths.includes(forbidden), `must skip ${forbidden}`);
+    }
+
+    if (symlinksOk) {
+      // Escaping symlinks strictly omitted even when includeExternalSymlinks=1 was passed
+      assert.ok(!paths.includes("escape-file.txt"));
+      assert.ok(!paths.some((p) => p.includes("escape-dir") || p.includes("secret.txt")));
+      // In-workspace symlinks targeting .git (dir or file) strictly omitted
+      assert.ok(!paths.some((p) => p.includes("git-dir-link")));
+      assert.ok(!paths.includes("git-obj-link"));
+      // In-workspace file symlink included cleanly
+      assert.ok(paths.includes("docs/readme-link.md"));
+    }
+
+    // 2. Query filtering (case-insensitive) + deterministic ranking (exact/basename/prefix first)
+    const searchRes = await handler(
+      new Request(
+        `http://127.0.0.1${WORKSPACE_FILES_PATH}?cwd=${encodeURIComponent(workspace)}&recursive=1&query=app`,
+      ),
+    );
+    assert.equal(searchRes.status, 200);
+    const searchJson = (await searchRes.json()) as {
+      entries: Array<{ name: string; path: string }>;
+      truncated: boolean;
+    };
+    const searchPaths = searchJson.entries.map((e) => e.path);
+    assert.deepEqual(searchPaths, [
+      // Basename prefix matches first (lexicographical): app-setup.md, App.tsx, AppUtils.ts
+      "apps/desktop/renderer/App.tsx",
+      "apps/desktop/renderer/AppUtils.ts",
+      "docs/guides/app-setup.md",
+      // Then basename contains match: MyAppHelper.ts
+      "apps/desktop/renderer/MyAppHelper.ts",
+    ]);
+
+    // Exact basename match outranks prefix match
+    const exactBaseRes = await listWorkspaceFiles(workspace, "", {
+      recursive: true,
+      query: "app.tsx",
+    });
+    assert.deepEqual(
+      exactBaseRes.entries.map((e) => e.path),
+      ["apps/desktop/renderer/App.tsx"],
+    );
+
+    // 3. Limit capping & truncated flag
+    const limitedRes = await handler(
+      new Request(
+        `http://127.0.0.1${WORKSPACE_FILES_PATH}?cwd=${encodeURIComponent(workspace)}&recursive=1&limit=2`,
+      ),
+    );
+    assert.equal(limitedRes.status, 200);
+    const limitedJson = (await limitedRes.json()) as {
+      entries: Array<{ path: string }>;
+      truncated: boolean;
+    };
+    assert.equal(limitedJson.entries.length, 2);
+    assert.equal(limitedJson.truncated, true);
+
+    // Invalid limit -> 400 INVALID_LIMIT
+    for (const badLimit of ["0", "-5", "abc"]) {
+      const badRes = await handler(
+        new Request(
+          `http://127.0.0.1${WORKSPACE_FILES_PATH}?cwd=${encodeURIComponent(workspace)}&recursive=1&limit=${badLimit}`,
+        ),
+      );
+      assert.equal(badRes.status, 400);
+      assert.equal(((await badRes.json()) as { code: string }).code, "INVALID_LIMIT");
+    }
+
+    // 4. Scoped dir + recursive=1
+    const scopedRes = await listWorkspaceFiles(workspace, "apps/desktop", {
+      recursive: true,
+    });
+    assert.equal(scopedRes.path, "apps/desktop");
+    assert.deepEqual(
+      scopedRes.entries.map((e) => e.path),
+      [
+        "apps/desktop/renderer/App.tsx",
+        "apps/desktop/renderer/AppUtils.ts",
+        "apps/desktop/renderer/MyAppHelper.ts",
+      ],
+    );
+
+    // 5. Depth cap & scan cap set truncated: true
+    const depthCapped = await listWorkspaceFiles(workspace, "", {
+      recursive: true,
+      maxDepth: 1,
+    });
+    assert.equal(depthCapped.truncated, true);
+    assert.ok(!depthCapped.entries.some((e) => e.path === "apps/desktop/renderer/App.tsx"));
+
+    const scanCapped = await listWorkspaceFiles(workspace, "", {
+      recursive: true,
+      maxScanned: 2,
+    });
+    assert.equal(scanCapped.truncated, true);
+    assert.ok(scanCapped.entries.length <= 2);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

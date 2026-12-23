@@ -97,6 +97,29 @@ export interface WorkspaceFileNode {
   symlink?: boolean
 }
 
+export interface WorkspaceFilesSearchResult {
+  readonly entries: WorkspaceFileNode[]
+  readonly truncated: boolean
+}
+
+export interface WorkspaceFileReadData {
+  readonly path: string
+  readonly text: string | null
+  readonly binary: boolean
+  readonly truncated: boolean
+  readonly totalLines?: number
+  readonly lines?: number
+  readonly startLine?: number
+  readonly endLine?: number
+  readonly eof?: boolean
+  readonly size: number
+  readonly mtimeMs?: number
+  readonly mimeType?: string
+  readonly imageBase64?: string
+  readonly oversized?: boolean
+  readonly maxImageBytes?: number
+}
+
 export interface HostFileReadData {
   readonly path: string
   readonly parentDir: string
@@ -110,6 +133,10 @@ export interface HostFileReadData {
   readonly eof: boolean
   readonly size: number
   readonly mtimeMs?: number
+  readonly mimeType?: string
+  readonly imageBase64?: string
+  readonly oversized?: boolean
+  readonly maxImageBytes?: number
 }
 
 export interface HostFileListItem {

@@ -17,7 +17,11 @@ import {
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
 import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
-import type { ParsedFileReference } from "../bridge/path-utils";
+import { createMarkdownImageResolver } from "../bridge/markdown-image-resolver";
+import type {
+  OpenFileReferenceOptions,
+  ParsedFileReference,
+} from "../bridge/path-utils";
 import {
   FALLBACK_METIS_PLATFORM_COMMANDS,
   slashCommandCacheKeyForSession,
@@ -100,7 +104,10 @@ export interface CoPilotDockProps {
   readonly onChangeScopeKey: (nextScopeKey: string) => void;
   readonly onClose: () => void;
   readonly onOpenSession?: (sessionId: string) => void;
-  readonly onOpenFile?: (target: ParsedFileReference) => void;
+  readonly onOpenFile?: (
+    target: ParsedFileReference,
+    options?: OpenFileReferenceOptions,
+  ) => void;
   readonly onOpenSettings?: (tab?: SettingsTab, provider?: string) => void;
   readonly onOpenModelSettings?: (provider?: string) => void;
   readonly onAbortSession?: (sessionId: string) => void;
@@ -486,6 +493,25 @@ export function CoPilotDock({
 
   const effectiveSession = coordSession ?? syntheticDraftSession;
   const effectiveHostOnline = hostOnline ?? !hostOffline;
+
+  const handleOpenCoPilotFile = useMemo(() => {
+    if (!onOpenFile) return undefined;
+    const baseCwd = effectiveSession.cwd?.trim() || undefined;
+    return (target: ParsedFileReference) => {
+      onOpenFile(target, baseCwd ? { baseCwd } : undefined);
+    };
+  }, [onOpenFile, effectiveSession.cwd]);
+
+  const copilotImageResolver = useMemo(
+    () =>
+      createMarkdownImageResolver({
+        bridge,
+        nodeId: effectiveSession.hostId,
+        workspaceCwd: effectiveSession.cwd || undefined,
+        sessionId: coordSession?.id,
+      }),
+    [bridge, effectiveSession.hostId, effectiveSession.cwd, coordSession?.id],
+  );
 
   const messages = useMemo(
     () => (coordSession ? (messagesBySession[coordSession.id] ?? []) : []),
@@ -1340,8 +1366,9 @@ export function CoPilotDock({
                               lang={userLang}
                               loadAttachment={bridge.getSessionAttachment}
                               onOpenLightbox={setLightboxImage}
-                              onOpenFile={onOpenFile}
-                              onOpenMediaFile={onOpenFile}
+                              onOpenFile={handleOpenCoPilotFile}
+                              onOpenMediaFile={handleOpenCoPilotFile}
+                              resolveImageSrc={copilotImageResolver}
                             />
                             {preparedParts.remainingMediaAttachments.length >
                               0 && (
@@ -1353,7 +1380,7 @@ export function CoPilotDock({
                                 sessionId={effectiveSession.id}
                                 loadAttachment={bridge.getSessionAttachment}
                                 onOpenLightbox={setLightboxImage}
-                                onOpenFile={onOpenFile}
+                                onOpenFile={handleOpenCoPilotFile}
                               />
                             )}
                           </>
@@ -1367,7 +1394,7 @@ export function CoPilotDock({
                                   sessionId={effectiveSession.id}
                                   loadAttachment={bridge.getSessionAttachment}
                                   onOpenLightbox={setLightboxImage}
-                                  onOpenFile={onOpenFile}
+                                  onOpenFile={handleOpenCoPilotFile}
                                 />
                               )}
                             {msg.content.length > 0 && (
@@ -1375,7 +1402,8 @@ export function CoPilotDock({
                                 content={msg.content}
                                 compact
                                 lang={userLang}
-                                onOpenFile={onOpenFile}
+                                onOpenFile={handleOpenCoPilotFile}
+                                resolveImageSrc={copilotImageResolver}
                               />
                             )}
                           </>
@@ -1406,7 +1434,8 @@ export function CoPilotDock({
                     messagesBySession={messagesBySession}
                     onSelectSession={onOpenSession}
                     onEnsureSubagentLoaded={handleEnsureSubagentLoaded}
-                    onOpenFile={onOpenFile}
+                    onOpenFile={handleOpenCoPilotFile}
+                    resolveImageSrc={copilotImageResolver}
                   />
                   {showStreamingFallback && (
                     <span className="work-muted-hint">正在整理回复…</span>
@@ -1420,7 +1449,7 @@ export function CoPilotDock({
                         sessionId={coordSession.id}
                         loadAttachment={bridge.getSessionAttachment}
                         onOpenLightbox={setLightboxImage}
-                        onOpenFile={onOpenFile}
+                        onOpenFile={handleOpenCoPilotFile}
                       />
                     )}
                   {msg.codeSnippet && !msg.content.includes("```") && (
@@ -1538,7 +1567,7 @@ export function CoPilotDock({
               : undefined
           }
           availableCommands={availableCommands}
-          onOpenFile={onOpenFile}
+          onOpenFile={handleOpenCoPilotFile}
           onOpenModelSettings={effectiveOnOpenModelSettings}
           onCompactContext={
             coordSession ? () => void handleCompactContext() : undefined

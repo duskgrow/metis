@@ -16,9 +16,11 @@ import {
   getMockWorkspaceFiles,
   listMockHostFiles,
   readMockHostFile,
+  searchMockWorkspaceFiles,
 } from "./mock-workspace";
 import {
   isLikelyManagedWorktreePath,
+  isSvgFilePath,
   normalizeWorkspacePath,
   pathBaseName,
   resolveMainRepoRootFromGit,
@@ -199,7 +201,9 @@ export type MockExtraActions = Pick<
   | "dismissSessionError"
   | "getWorkspaceDiff"
   | "getWorkspaceFiles"
+  | "searchWorkspaceFiles"
   | "readWorkspaceFile"
+  | "readWorkspaceFileDetail"
   | "writeWorkspaceFile"
   | "readHostFile"
   | "listHostFiles"
@@ -1589,6 +1593,13 @@ export function createMockExtraActions(
         state.sessions.find((s) => s.id === sid)?.project ??
         state.activeWorkspace?.project ??
         "metis";
+      if (opts?.recursive) {
+        return searchMockWorkspaceFiles(effectiveNodeId, project, {
+          query: opts.query,
+          limit: opts.limit,
+          filesOnly: opts.filesOnly,
+        }).entries;
+      }
       const trimmed =
         typeof dir === "string" ? dir.trim().replace(/^\/+|\/+$/g, "") : "";
       return getMockWorkspaceFiles(
@@ -1596,10 +1607,67 @@ export function createMockExtraActions(
         !trimmed || trimmed === "." ? project : trimmed,
       );
     },
+    async searchWorkspaceFiles(nodeId, sessionId, opts) {
+      const self = this as Partial<RendererBridge> | undefined;
+      if (
+        self &&
+        typeof self.getWorkspaceFiles === "function" &&
+        self.getWorkspaceFiles !== extraActions.getWorkspaceFiles
+      ) {
+        const entries = await self.getWorkspaceFiles(nodeId, "", sessionId, {
+          ...opts,
+          recursive: true,
+        });
+        return { entries, truncated: false };
+      }
+      const sid = sessionId ?? (state.activeSessionId || undefined);
+      const effectiveNodeId =
+        opts?.hostId || nodeId || state.activeWorkspace?.hostId || "local";
+      const project =
+        state.sessions.find((s) => s.id === sid)?.project ??
+        state.activeWorkspace?.project ??
+        "metis";
+      return searchMockWorkspaceFiles(effectiveNodeId, project, {
+        query: opts?.query,
+        limit: opts?.limit,
+        filesOnly: opts?.filesOnly,
+      });
+    },
     async readWorkspaceFile(nodeId, path, _sessionId, opts) {
       const effectiveNodeId =
         opts?.hostId || nodeId || state.activeWorkspace?.hostId || "local";
       return mockFiles.readFile(effectiveNodeId, path);
+    },
+    async readWorkspaceFileDetail(nodeId, path, sessionId, opts) {
+      const self = this as Partial<RendererBridge> | undefined;
+      if (
+        self &&
+        typeof self.readWorkspaceFile === "function" &&
+        self.readWorkspaceFile !== extraActions.readWorkspaceFile
+      ) {
+        const text = await self.readWorkspaceFile(
+          nodeId,
+          path,
+          sessionId,
+          opts,
+        );
+        if (text === null) return null;
+        const size =
+          typeof TextEncoder !== "undefined"
+            ? new TextEncoder().encode(text).byteLength
+            : text.length;
+        return {
+          path,
+          text,
+          binary: false,
+          truncated: false,
+          size,
+          ...(isSvgFilePath(path) ? { mimeType: "image/svg+xml" } : {}),
+        };
+      }
+      const effectiveNodeId =
+        opts?.hostId || nodeId || state.activeWorkspace?.hostId || "local";
+      return mockFiles.readFileDetail(effectiveNodeId, path);
     },
     async writeWorkspaceFile(nodeId, req, opts) {
       const effectiveNodeId =

@@ -19,7 +19,10 @@ import {
   X,
 } from "lucide-react";
 import { formatDurationMs } from "@metis/client-core/presentation";
-import type { ParsedFileReference } from "../bridge/path-utils";
+import type {
+  OpenFileReferenceOptions,
+  ParsedFileReference,
+} from "../bridge/path-utils";
 import { deriveDesktopSubagentPresentation } from "../bridge/subagent-presentation";
 import type {
   ApprovalDecision,
@@ -124,7 +127,10 @@ export interface BridgeControlRoomProps {
     reply: ElicitationReplyPayload,
   ) => Promise<void>;
   readonly onOpenExternalUrl?: (url: string) => Promise<void>;
-  readonly onOpenFile?: (target: ParsedFileReference) => void;
+  readonly onOpenFile?: (
+    target: ParsedFileReference,
+    options?: OpenFileReferenceOptions,
+  ) => void;
   readonly onOpenSettings?: (tab?: SettingsTab, provider?: string) => void;
   readonly onOpenModelSettings?: (provider?: string) => void;
   readonly onAbortSession?: (sessionId: string) => void;

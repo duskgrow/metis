@@ -1756,13 +1756,31 @@ async function dispatchConfigAndWorkspace(
       const dir = strTrim(p, "dir") ?? ".";
       const explicitCwd = strTrim(p, "cwd");
       const includeExternalSymlinks = p.includeExternalSymlinks === true;
+      const recursive = p.recursive === true;
+      const query = strTrim(p, "query");
+      const limit = finiteNum(p, "limit");
+      const filesOnly =
+        typeof p.filesOnly === "boolean" ? p.filesOnly : undefined;
+      const httpOpts = {
+        includeExternalSymlinks,
+        ...(recursive ? { recursive: true } : {}),
+        ...(query ? { query } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(filesOnly !== undefined ? { filesOnly } : {}),
+      };
       const hasLiveDshSession = Boolean(
         sessionId &&
           !sessionId.startsWith("draft:") &&
           !sessionId.startsWith("acp-"),
       );
       const useHttpDirectly =
-        Boolean(explicitCwd) || !hasLiveDshSession || includeExternalSymlinks;
+        Boolean(explicitCwd) ||
+        !hasLiveDshSession ||
+        includeExternalSymlinks ||
+        recursive ||
+        Boolean(query) ||
+        limit !== undefined ||
+        filesOnly !== undefined;
       if (useHttpDirectly) {
         const cwd = await resolveWorkspaceCwd(handle, sessionId, explicitCwd);
         if (!cwd) {
@@ -1774,11 +1792,7 @@ async function dispatchConfigAndWorkspace(
           return invalid("missing_workspace_cwd");
         }
         try {
-          return ok(
-            await fetchWorkspaceFilesViaHttp(handle, cwd, dir, {
-              includeExternalSymlinks,
-            }),
-          );
+          return ok(await fetchWorkspaceFilesViaHttp(handle, cwd, dir, httpOpts));
         } catch (error) {
           const httpErr = toWorkspaceHttpError(error);
           if (httpErr.code === "UNSUPPORTED" && hasLiveDshSession) {
@@ -1797,11 +1811,7 @@ async function dispatchConfigAndWorkspace(
         const cwd = await resolveWorkspaceCwd(handle, sessionId);
         if (!cwd) throw dshError;
         try {
-          return ok(
-            await fetchWorkspaceFilesViaHttp(handle, cwd, dir, {
-              includeExternalSymlinks,
-            }),
-          );
+          return ok(await fetchWorkspaceFilesViaHttp(handle, cwd, dir, httpOpts));
         } catch (httpError) {
           return toWorkspaceHttpError(httpError);
         }
@@ -1821,12 +1831,14 @@ async function dispatchConfigAndWorkspace(
       const cwd = strTrim(p, "cwd");
       const startLine = finiteNum(p, "startLine");
       const endLine = finiteNum(p, "endLine");
+      const includeMedia = p.includeMedia === true;
       try {
         return ok(
           await readHostFileViaHttp(handle, filePath, {
             ...(cwd ? { cwd } : {}),
             ...(startLine !== undefined ? { startLine } : {}),
             ...(endLine !== undefined ? { endLine } : {}),
+            ...(includeMedia ? { includeMedia: true } : {}),
           }),
         );
       } catch (error) {
@@ -1840,6 +1852,7 @@ async function dispatchConfigAndWorkspace(
       const rawLimit = finiteNum(p, "limit");
       const startLine = finiteNum(p, "startLine");
       const endLine = finiteNum(p, "endLine");
+      const includeMedia = p.includeMedia === true;
       const range = {
         offset:
           rawOffset !== undefined && rawOffset >= 1
@@ -1861,6 +1874,7 @@ async function dispatchConfigAndWorkspace(
         limit: rawLimit,
         startLine,
         endLine,
+        ...(includeMedia ? { includeMedia: true } : {}),
       };
       const explicitCwd = strTrim(p, "cwd");
       const hasLiveDshSession = Boolean(
@@ -1868,10 +1882,22 @@ async function dispatchConfigAndWorkspace(
           !sessionId.startsWith("draft:") &&
           !sessionId.startsWith("acp-"),
       );
-      const useHttpDirectly = Boolean(explicitCwd) || !hasLiveDshSession;
+      const useHttpDirectly =
+        Boolean(explicitCwd) || !hasLiveDshSession || includeMedia;
       if (useHttpDirectly) {
         const cwd = await resolveWorkspaceCwd(handle, sessionId, explicitCwd);
-        if (!cwd) return invalid("missing_workspace_cwd");
+        if (!cwd) {
+          if (hasLiveDshSession) {
+            return ok(
+              await handle.invoke("workspaceFiles", "read", [
+                sessionId,
+                filePath,
+                range,
+              ]),
+            );
+          }
+          return invalid("missing_workspace_cwd");
+        }
         try {
           return ok(
             await readWorkspaceFileViaHttp(handle, cwd, filePath, httpRange),

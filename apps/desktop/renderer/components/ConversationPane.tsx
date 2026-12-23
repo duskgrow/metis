@@ -44,11 +44,13 @@ import {
 import type { MetisSessionArtifact } from "@metis/protocol/runtime";
 import { useMetisBridge } from "../bridge/context";
 import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
+import { createMarkdownImageResolver } from "../bridge/markdown-image-resolver";
 import { getVisibleErrorsFromSnapshot } from "../bridge/scoped-error-store";
 import { isHostConnecting } from "./host-status-utils";
 import {
   resolveUniqueWorkspaceFilePath,
   workspaceGitKey,
+  type OpenFileReferenceOptions,
   type ParsedFileReference,
 } from "../bridge/path-utils";
 import {
@@ -245,7 +247,10 @@ export interface ConversationPaneProps {
   ) => void | Promise<void | boolean>;
   onReconnectHost: (hostId: string) => void;
   onOpenDiffFile?: (path: string, turnSeq?: number) => void;
-  onOpenFile?: (target: ParsedFileReference) => void;
+  onOpenFile?: (
+    target: ParsedFileReference,
+    options?: OpenFileReferenceOptions,
+  ) => void;
   onOpenDiff?: () => void;
   onOpenArtifacts?: () => void;
   onOpenFiles?: () => void;
@@ -1139,6 +1144,7 @@ export function ConversationPane({
       null,
     ),
     [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
+  const [workspaceFilesTruncated, setWorkspaceFilesTruncated] = useState(false);
   const [localAttachment, setLocalAttachment] =
     useState<IncomingComposerAttachment | null>(null);
   const [quoteSel, setQuoteSel] = useState<ActiveQuoteSelection | null>(null);
@@ -1728,38 +1734,122 @@ export function ConversationPane({
   }, [sessionId, hasMessages, snapToBottom]);
 
   useEffect(() => {
-    if (!session) return;
+    setWorkspaceFiles([]);
+    setWorkspaceFilesTruncated(false);
+    if (!session || hostOffline) {
+      return;
+    }
     if (!effectiveFilesSessionId && !session.cwd) {
-      setWorkspaceFiles([]);
       return;
     }
     let alive = true;
-    void bridge
-      .getWorkspaceFiles(session.hostId, "", effectiveFilesSessionId, {
-        hostId: session.hostId,
-        cwd: session.cwd,
-      })
-      .then((nodes) => {
-        if (alive) setWorkspaceFiles(flattenFiles(nodes));
-      })
-      .catch(() => {
-        if (alive) setWorkspaceFiles([]);
-      });
+    const loadRecursiveFiles = async () => {
+      if (typeof bridge.searchWorkspaceFiles === "function") {
+        const res = await bridge.searchWorkspaceFiles(
+          session.hostId,
+          effectiveFilesSessionId,
+          {
+            hostId: session.hostId,
+            ...(session.cwd ? { cwd: session.cwd } : {}),
+            filesOnly: true,
+            limit: 2000,
+          },
+        );
+        if (!alive) return;
+        setWorkspaceFiles(flattenFiles(res.entries));
+        setWorkspaceFilesTruncated(Boolean(res.truncated));
+        return;
+      }
+      const nodes = await bridge.getWorkspaceFiles(
+        session.hostId,
+        "",
+        effectiveFilesSessionId,
+        {
+          hostId: session.hostId,
+          ...(session.cwd ? { cwd: session.cwd } : {}),
+          recursive: true,
+          filesOnly: true,
+          limit: 2000,
+        },
+      );
+      if (!alive) return;
+      setWorkspaceFiles(flattenFiles(nodes));
+      setWorkspaceFilesTruncated(false);
+    };
+    void loadRecursiveFiles().catch(() => {
+      if (alive) {
+        setWorkspaceFiles([]);
+        setWorkspaceFilesTruncated(false);
+      }
+    });
     return () => {
       alive = false;
     };
-  }, [bridge, session?.hostId, session?.cwd, effectiveFilesSessionId]);
+  }, [bridge, session?.hostId, session?.cwd, effectiveFilesSessionId, hostOffline]);
+
+  const handleSearchWorkspaceFiles = useMemo(() => {
+    if (
+      !session ||
+      hostOffline ||
+      !workspaceFilesTruncated ||
+      typeof bridge.searchWorkspaceFiles !== "function"
+    ) {
+      return undefined;
+    }
+    return async (query: string): Promise<string[]> => {
+      const trimmed = query.trim();
+      if (!trimmed) return [];
+      const res = await bridge.searchWorkspaceFiles!(
+        session.hostId,
+        effectiveFilesSessionId,
+        {
+          hostId: session.hostId,
+          ...(session.cwd ? { cwd: session.cwd } : {}),
+          query: trimmed,
+          filesOnly: true,
+          limit: 50,
+        },
+      );
+      return flattenFiles(res.entries);
+    };
+  }, [
+    bridge,
+    session?.hostId,
+    session?.cwd,
+    effectiveFilesSessionId,
+    workspaceFilesTruncated,
+    hostOffline,
+  ]);
+
+  const handleOpenChatFile = useMemo(() => {
+    if (!onOpenFile) return undefined;
+    const baseCwd = session?.cwd?.trim() || undefined;
+    return (target: ParsedFileReference) => {
+      onOpenFile(target, baseCwd ? { baseCwd } : undefined);
+    };
+  }, [onOpenFile, session?.cwd]);
+
+  const chatImageResolver = useMemo(
+    () =>
+      createMarkdownImageResolver({
+        bridge,
+        nodeId: session?.hostId,
+        workspaceCwd: session?.cwd || undefined,
+        sessionId: effectiveFilesSessionId,
+      }),
+    [bridge, session?.hostId, session?.cwd, effectiveFilesSessionId],
+  );
 
   const handleOpenMediaFile = useMemo(() => {
-    if (!onOpenFile) return undefined;
+    if (!handleOpenChatFile) return undefined;
     return (target: ParsedFileReference) => {
       const matched = resolveUniqueWorkspaceFilePath(
         target.rawPath,
         workspaceFiles,
       );
-      onOpenFile(matched ? { ...target, rawPath: matched } : target);
+      handleOpenChatFile(matched ? { ...target, rawPath: matched } : target);
     };
-  }, [onOpenFile, workspaceFiles]);
+  }, [handleOpenChatFile, workspaceFiles]);
 
   const handlePermissionModeChange = useCallback(
     (mode: PermissionMode) => {
@@ -3320,7 +3410,7 @@ export function ConversationPane({
                                     preparedParts.nonInterleavedAttachments
                                   }
                                   onJumpToAttachment={onJumpToAttachment}
-                                  onOpenFile={onOpenFile}
+                                  onOpenFile={handleOpenChatFile}
                                 />
                               )}
                               <UserMessageContentParts
@@ -3333,8 +3423,9 @@ export function ConversationPane({
                                 lang={userLang}
                                 loadAttachment={bridge.getSessionAttachment}
                                 onOpenLightbox={setLightboxImage}
-                                onOpenFile={onOpenFile}
+                                onOpenFile={handleOpenChatFile}
                                 onOpenMediaFile={handleOpenMediaFile}
+                                resolveImageSrc={chatImageResolver}
                               />
                               {preparedParts.remainingMediaAttachments.length >
                                 0 && (
@@ -3356,7 +3447,7 @@ export function ConversationPane({
                                 <UserMessageAttachments
                                   attachments={msg.attachments}
                                   onJumpToAttachment={onJumpToAttachment}
-                                  onOpenFile={onOpenFile}
+                                  onOpenFile={handleOpenChatFile}
                                 />
                               )}
                               {msg.mediaAttachments &&
@@ -3375,7 +3466,8 @@ export function ConversationPane({
                                   content={msg.content}
                                   compact
                                   lang={userLang}
-                                  onOpenFile={onOpenFile}
+                                  onOpenFile={handleOpenChatFile}
+                                  resolveImageSrc={chatImageResolver}
                                 />
                               )}
                             </>
@@ -3453,7 +3545,8 @@ export function ConversationPane({
                       messagesBySession={snapshot.messagesBySession}
                       onSelectSession={handleOpenSubagentSession}
                       onEnsureSubagentLoaded={handleEnsureSubagentLoaded}
-                      onOpenFile={onOpenFile}
+                      onOpenFile={handleOpenChatFile}
+                      resolveImageSrc={chatImageResolver}
                     />
                     {msg.mediaAttachments && msg.mediaAttachments.length > 0 && (
                       <SessionMediaAttachmentGrid
@@ -3874,8 +3967,9 @@ export function ConversationPane({
             onClearDiffComments={onClearDiffComments}
             onRemoveDiffComment={onRemoveDiffComment}
             onJumpToAttachment={onJumpToAttachment}
-            onOpenFile={onOpenFile}
+            onOpenFile={handleOpenChatFile}
             workspaceFiles={workspaceFiles}
+            onSearchWorkspaceFiles={handleSearchWorkspaceFiles}
             availableCommands={availableCommands}
             textareaRef={composerTextareaRef}
             onFocusComposer={onFocusComposer}

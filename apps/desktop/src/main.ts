@@ -27,6 +27,7 @@ export {
   resolveAcpSessionCwd,
   resolveRuntimeSessionCwd,
   resolveWorkspaceCwd,
+  type FetchWorkspaceFilesViaHttpOptions,
   type WorkspaceFileReadRange,
 } from './node-rpc-helpers.js'
 export * from './native-window.js'

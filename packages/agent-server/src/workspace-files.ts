@@ -12,9 +12,44 @@ export const HOST_FILE_PATH = "/api/metis/host-file";
 
 const DEFAULT_MAX_LIST_ENTRIES = 2_000;
 const DEFAULT_MAX_FILE_BYTES = 1024 * 1024; // 1 MiB
+export const DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const MAX_SVG_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const MAX_WORKSPACE_FILE_WRITE_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const DEFAULT_RECURSIVE_LIST_LIMIT = 2_000;
+export const DEFAULT_RECURSIVE_SEARCH_LIMIT = 500;
+export const MAX_RECURSIVE_LIST_LIMIT = 5_000;
+export const MAX_RECURSIVE_DEPTH = 12;
+export const MAX_RECURSIVE_SCANNED = 20_000;
+export const RECURSIVE_SKIP_DIR_NAMES: ReadonlySet<string> = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "build",
+  ".next",
+  ".nuxt",
+  ".turbo",
+  ".cache",
+  "target",
+  "__pycache__",
+  ".venv",
+  "venv",
+  "coverage",
+]);
 const BINARY_SNIFF_BYTES = 8_192;
+const SVG_SNIFF_BYTES = 65_536;
 const STAT_CONCURRENCY = 16;
+
+const IMAGE_EXTENSION_TO_MIME: Readonly<Record<string, string>> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  bmp: "image/bmp",
+  ico: "image/x-icon",
+  avif: "image/avif",
+  svg: "image/svg+xml",
+};
 
 export type WorkspaceFileEntryType = "directory" | "file";
 
@@ -44,6 +79,10 @@ export interface WorkspaceFileReadWireResponse {
   readonly endLine?: number;
   readonly eof: boolean;
   readonly size: number;
+  readonly mimeType?: string;
+  readonly imageBase64?: string;
+  readonly oversized?: boolean;
+  readonly maxImageBytes?: number;
 }
 
 export interface HostFileListEntry {
@@ -76,17 +115,29 @@ export interface HostFileReadWireResponse {
   readonly eof: boolean;
   readonly size: number;
   readonly mtimeMs?: number;
+  readonly mimeType?: string;
+  readonly imageBase64?: string;
+  readonly oversized?: boolean;
+  readonly maxImageBytes?: number;
 }
 
 export interface ListWorkspaceFilesOptions {
   readonly maxEntries?: number;
   readonly includeExternalSymlinks?: boolean;
+  readonly recursive?: boolean;
+  readonly query?: string;
+  readonly limit?: number;
+  readonly filesOnly?: boolean;
+  readonly maxDepth?: number;
+  readonly maxScanned?: number;
 }
 
 export interface ReadWorkspaceFileOptions {
   readonly startLine?: number;
   readonly endLine?: number;
   readonly maxBytes?: number;
+  readonly includeMedia?: boolean;
+  readonly maxImageBytes?: number;
 }
 
 export interface WriteWorkspaceFileOptions {
@@ -113,12 +164,15 @@ export interface ReadHostFileOptions {
   readonly startLine?: number;
   readonly endLine?: number;
   readonly maxBytes?: number;
+  readonly includeMedia?: boolean;
+  readonly maxImageBytes?: number;
   readonly homeDir?: string;
 }
 
 export interface WorkspaceFilesFetchHandlerOptions {
   readonly maxEntries?: number;
   readonly maxBytes?: number;
+  readonly maxImageBytes?: number;
   readonly maxWriteBytes?: number;
   readonly homeDir?: string;
 }
@@ -428,6 +482,463 @@ function parsePositiveIntParam(
   return parsed;
 }
 
+function getImageMimeTypeByExtension(filePath: string): string | null {
+  const normalized = filePath.replace(/\\/g, "/");
+  const lastSlash = normalized.lastIndexOf("/");
+  const name = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
+  const dotIdx = name.lastIndexOf(".");
+  if (dotIdx <= 0 || dotIdx === name.length - 1) return null;
+  const ext = name.slice(dotIdx + 1).toLowerCase();
+  return IMAGE_EXTENSION_TO_MIME[ext] ?? null;
+}
+
+function hasPngMagic(buf: Buffer): boolean {
+  return (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  );
+}
+
+function hasAvifMagic(buf: Buffer): boolean {
+  // ISO-BMFF ftyp box: [4-byte size]["ftyp"][4-byte major brand][4-byte minor][compatible brands...]
+  if (buf.length < 12) return false;
+  if (
+    buf[4] !== 0x66 || // 'f'
+    buf[5] !== 0x74 || // 't'
+    buf[6] !== 0x79 || // 'y'
+    buf[7] !== 0x70 // 'p'
+  ) {
+    return false;
+  }
+  const majorBrand = buf.toString("ascii", 8, 12);
+  if (majorBrand === "avif" || majorBrand === "avis") {
+    return true;
+  }
+  const declaredBoxSize = buf.readUInt32BE(0);
+  let boxEnd: number;
+  if (declaredBoxSize === 0) {
+    boxEnd = buf.length;
+  } else if (declaredBoxSize === 1) {
+    boxEnd = Math.min(buf.length, 512);
+  } else if (declaredBoxSize < 12) {
+    return false;
+  } else {
+    boxEnd = Math.min(buf.length, declaredBoxSize);
+  }
+  const scanLimit = Math.min(boxEnd, 512);
+  for (let offset = 16; offset + 4 <= scanLimit; offset += 4) {
+    const brand = buf.toString("ascii", offset, offset + 4);
+    if (brand === "avif" || brand === "avis") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isLikelySvgBuffer(buf: Buffer): boolean {
+  if (buf.length === 0) return false;
+  if (buf.includes(0)) return false;
+
+  const sniffSlice =
+    buf.length > SVG_SNIFF_BYTES
+      ? trimIncompleteUtf8Tail(buf.subarray(0, SVG_SNIFF_BYTES))
+      : buf;
+  let text = sniffSlice.toString("utf8");
+  if (text.startsWith("\uFEFF")) {
+    text = text.slice(1);
+  }
+
+  let idx = 0;
+  const len = text.length;
+  while (idx < len) {
+    while (idx < len && /\s/.test(text[idx]!)) idx += 1;
+    if (text.startsWith("<!--", idx)) {
+      const end = text.indexOf("-->", idx + 4);
+      if (end < 0) return false;
+      idx = end + 3;
+      continue;
+    }
+    if (text.startsWith("<?", idx)) {
+      const end = text.indexOf("?>", idx + 2);
+      if (end < 0) return false;
+      idx = end + 2;
+      continue;
+    }
+    if (/^<!doctype\b/i.test(text.slice(idx))) {
+      let i = idx + 9;
+      let bracketDepth = 0;
+      while (i < len) {
+        const ch = text[i]!;
+        if (ch === "[") {
+          bracketDepth += 1;
+        } else if (ch === "]" && bracketDepth > 0) {
+          bracketDepth -= 1;
+        } else if (ch === ">" && bracketDepth === 0) {
+          break;
+        }
+        i += 1;
+      }
+      if (i >= len) return false;
+      idx = i + 1;
+      continue;
+    }
+    break;
+  }
+
+  return /^<svg(?=[\s/>:])/i.test(text.slice(idx));
+}
+
+/**
+ * Validate BOTH a recognized image file extension and matching magic bytes
+ * (or `<svg` prolog for `.svg`). Returns the canonical MIME type or `null`.
+ */
+export function detectImageMimeType(
+  filePath: string,
+  buffer: Buffer,
+): string | null {
+  const expectedMime = getImageMimeTypeByExtension(filePath);
+  if (!expectedMime || buffer.length === 0) return null;
+
+  switch (expectedMime) {
+    case "image/png":
+      return hasPngMagic(buffer) ? "image/png" : null;
+    case "image/jpeg":
+      return buffer.length >= 3 &&
+        buffer[0] === 0xff &&
+        buffer[1] === 0xd8 &&
+        buffer[2] === 0xff
+        ? "image/jpeg"
+        : null;
+    case "image/gif": {
+      if (buffer.length < 6) return null;
+      const sig = buffer.toString("ascii", 0, 6);
+      return sig === "GIF87a" || sig === "GIF89a" ? "image/gif" : null;
+    }
+    case "image/webp":
+      return buffer.length >= 12 &&
+        buffer.toString("ascii", 0, 4) === "RIFF" &&
+        buffer.toString("ascii", 8, 12) === "WEBP"
+        ? "image/webp"
+        : null;
+    case "image/bmp":
+      return buffer.length >= 2 && buffer[0] === 0x42 && buffer[1] === 0x4d
+        ? "image/bmp"
+        : null;
+    case "image/x-icon": {
+      const isIcoOrCur =
+        buffer.length >= 4 &&
+        buffer[0] === 0x00 &&
+        buffer[1] === 0x00 &&
+        (buffer[2] === 0x01 || buffer[2] === 0x02) &&
+        buffer[3] === 0x00;
+      return isIcoOrCur || hasPngMagic(buffer) ? "image/x-icon" : null;
+    }
+    case "image/avif":
+      return hasAvifMagic(buffer) ? "image/avif" : null;
+    case "image/svg+xml":
+      return isLikelySvgBuffer(buffer) ? "image/svg+xml" : null;
+    default:
+      return null;
+  }
+}
+
+function scoreRecursiveQueryMatch(
+  relPath: string,
+  name: string,
+  queryLower: string,
+): number {
+  const pathLower = relPath.toLowerCase();
+  const nameLower = name.toLowerCase();
+  if (pathLower === queryLower) return 0;
+  if (nameLower === queryLower) return 1;
+  if (nameLower.startsWith(queryLower)) return 2;
+  if (nameLower.includes(queryLower)) return 3;
+  if (pathLower.startsWith(queryLower)) return 4;
+  if (pathLower.includes(`/${queryLower}`)) return 5;
+  return 6;
+}
+
+async function listWorkspaceFilesRecursive(
+  realCwd: string,
+  realTarget: string,
+  baseRelPath: string,
+  options: {
+    readonly limit: number;
+    readonly query?: string;
+    readonly filesOnly: boolean;
+    readonly maxDepth: number;
+    readonly maxScanned: number;
+  },
+): Promise<WorkspaceFilesListWireResponse> {
+  const queryTrimmed = options.query?.trim() ?? "";
+  const queryLower = queryTrimmed.replace(/\\/g, "/").toLowerCase();
+
+  interface QueueDir {
+    readonly realDir: string;
+    readonly relPrefix: string;
+    readonly depth: number;
+  }
+
+  interface MatchedRecursiveEntry {
+    readonly entry: WorkspaceFileListEntry;
+    readonly rank: number;
+  }
+
+  const visitedRealDirs = new Set<string>([normalizePathForCompare(realTarget)]);
+  const queue: QueueDir[] = [
+    { realDir: realTarget, relPrefix: baseRelPath, depth: 0 },
+  ];
+  let queueHead = 0;
+  let scannedEntries = 0;
+  let truncated = false;
+  const matched: MatchedRecursiveEntry[] = [];
+
+  const maybeCollect = (
+    name: string,
+    entryPath: string,
+    type: WorkspaceFileEntryType,
+    size?: number,
+  ): void => {
+    if (queryLower) {
+      if (!entryPath.toLowerCase().includes(queryLower)) return;
+      matched.push({
+        entry:
+          size !== undefined
+            ? { name, path: entryPath, type, size }
+            : { name, path: entryPath, type },
+        rank: scoreRecursiveQueryMatch(entryPath, name, queryLower),
+      });
+    } else {
+      matched.push({
+        entry:
+          size !== undefined
+            ? { name, path: entryPath, type, size }
+            : { name, path: entryPath, type },
+        rank: 0,
+      });
+    }
+  };
+
+  while (queueHead < queue.length) {
+    if (scannedEntries >= options.maxScanned) {
+      truncated = true;
+      break;
+    }
+    const current = queue[queueHead]!;
+    queueHead += 1;
+
+    let dirents;
+    try {
+      dirents = await readdir(current.realDir, { withFileTypes: true });
+    } catch (error) {
+      if (current.depth === 0) {
+        const code = getErrnoCode(error);
+        if (code === "EACCES" || code === "EPERM") {
+          throw new WorkspaceFilesError(
+            403,
+            "PERMISSION_DENIED",
+            "permission-denied",
+          );
+        }
+        throw error;
+      }
+      continue;
+    }
+
+    dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    const realFiles: string[] = [];
+    const realDirs: string[] = [];
+    const symlinks: string[] = [];
+
+    for (const dirent of dirents) {
+      const entryName = dirent.name;
+      if (entryName.toLowerCase() === ".git") continue;
+      if (dirent.isFile()) {
+        realFiles.push(entryName);
+      } else if (dirent.isDirectory()) {
+        if (RECURSIVE_SKIP_DIR_NAMES.has(entryName)) continue;
+        realDirs.push(entryName);
+      } else if (dirent.isSymbolicLink()) {
+        symlinks.push(entryName);
+      }
+    }
+
+    for (const fileName of realFiles) {
+      scannedEntries += 1;
+      if (scannedEntries > options.maxScanned) {
+        truncated = true;
+        break;
+      }
+      const entryPath = current.relPrefix
+        ? `${current.relPrefix}/${fileName}`
+        : fileName;
+      maybeCollect(fileName, entryPath, "file");
+    }
+    if (truncated) break;
+
+    for (const dirName of realDirs) {
+      scannedEntries += 1;
+      if (scannedEntries > options.maxScanned) {
+        truncated = true;
+        break;
+      }
+      const entryPath = current.relPrefix
+        ? `${current.relPrefix}/${dirName}`
+        : dirName;
+      if (!options.filesOnly) {
+        maybeCollect(dirName, entryPath, "directory");
+      }
+      if (current.depth < options.maxDepth) {
+        const childRealDir = join(current.realDir, dirName);
+        const normChild = normalizePathForCompare(childRealDir);
+        if (!visitedRealDirs.has(normChild)) {
+          visitedRealDirs.add(normChild);
+          queue.push({
+            realDir: childRealDir,
+            relPrefix: entryPath,
+            depth: current.depth + 1,
+          });
+        }
+      } else {
+        truncated = true;
+      }
+    }
+    if (truncated) break;
+
+    if (symlinks.length > 0) {
+      const resolvedSymlinks = await runWithConcurrency(
+        symlinks,
+        STAT_CONCURRENCY,
+        async (
+          entryName,
+        ): Promise<{
+          readonly name: string;
+          readonly type: WorkspaceFileEntryType;
+          readonly resolvedPath: string;
+          readonly size?: number;
+        } | null> => {
+          const linkPath = join(current.realDir, entryName);
+          try {
+            const linkTarget = await realpath(linkPath);
+            if (!isPathEqualOrInside(realCwd, linkTarget)) {
+              return null;
+            }
+            if (isPathEqualOrInside(join(realCwd, ".git"), linkTarget)) {
+              return null;
+            }
+            const relTargetSegments = relative(realCwd, linkTarget)
+              .split(/[\\/]+/)
+              .filter(Boolean);
+            if (relTargetSegments.some((seg) => seg.toLowerCase() === ".git")) {
+              return null;
+            }
+            const info = await stat(linkTarget);
+            if (info.isFile()) {
+              return {
+                name: entryName,
+                type: "file",
+                resolvedPath: linkTarget,
+                size: info.size,
+              };
+            }
+            if (info.isDirectory()) {
+              if (
+                RECURSIVE_SKIP_DIR_NAMES.has(entryName) ||
+                RECURSIVE_SKIP_DIR_NAMES.has(basename(linkTarget)) ||
+                entryName.toLowerCase() === ".git"
+              ) {
+                return null;
+              }
+              return {
+                name: entryName,
+                type: "directory",
+                resolvedPath: linkTarget,
+              };
+            }
+            return null;
+          } catch {
+            // Skip broken, looping, or unreadable symlinks.
+            return null;
+          }
+        },
+      );
+
+      for (const item of resolvedSymlinks) {
+        if (!item) continue;
+        if (item.type === "file") {
+          scannedEntries += 1;
+          if (scannedEntries > options.maxScanned) {
+            truncated = true;
+            break;
+          }
+          const entryPath = current.relPrefix
+            ? `${current.relPrefix}/${item.name}`
+            : item.name;
+          maybeCollect(item.name, entryPath, "file", item.size);
+        } else {
+          const normTarget = normalizePathForCompare(item.resolvedPath);
+          if (visitedRealDirs.has(normTarget)) {
+            continue;
+          }
+          scannedEntries += 1;
+          if (scannedEntries > options.maxScanned) {
+            truncated = true;
+            break;
+          }
+          const entryPath = current.relPrefix
+            ? `${current.relPrefix}/${item.name}`
+            : item.name;
+          if (!options.filesOnly) {
+            maybeCollect(item.name, entryPath, "directory");
+          }
+          if (current.depth < options.maxDepth) {
+            visitedRealDirs.add(normTarget);
+            queue.push({
+              realDir: item.resolvedPath,
+              relPrefix: entryPath,
+              depth: current.depth + 1,
+            });
+          } else {
+            truncated = true;
+          }
+        }
+      }
+      if (truncated) break;
+    }
+  }
+
+  matched.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    const cmp = a.entry.path.localeCompare(b.entry.path, undefined, {
+      sensitivity: "base",
+    });
+    if (cmp !== 0) return cmp;
+    return a.entry.path < b.entry.path
+      ? -1
+      : a.entry.path > b.entry.path
+        ? 1
+        : 0;
+  });
+
+  if (matched.length > options.limit) {
+    truncated = true;
+  }
+  const entries = matched.slice(0, options.limit).map((m) => m.entry);
+  return {
+    path: baseRelPath,
+    entries,
+    truncated,
+  };
+}
+
 export async function listWorkspaceFiles(
   cwd: string,
   dir?: string,
@@ -480,6 +991,40 @@ export async function listWorkspaceFiles(
     throw new WorkspaceFilesError(400, "NOT_A_DIRECTORY", "not-a-directory");
   }
 
+  const baseRelPath = toPosixRelativePath(realCwd, candidatePath);
+
+  if (options.recursive === true) {
+    const queryTrimmed = options.query?.trim() ?? "";
+    const defaultLimit = queryTrimmed
+      ? Math.min(
+          options.maxEntries ?? DEFAULT_RECURSIVE_SEARCH_LIMIT,
+          MAX_RECURSIVE_LIST_LIMIT,
+        )
+      : Math.min(
+          options.maxEntries ?? DEFAULT_RECURSIVE_LIST_LIMIT,
+          MAX_RECURSIVE_LIST_LIMIT,
+        );
+    const effectiveLimit =
+      options.limit !== undefined
+        ? Math.min(MAX_RECURSIVE_LIST_LIMIT, Math.max(1, Math.floor(options.limit)))
+        : Math.max(1, Math.floor(defaultLimit));
+    const maxDepth = Math.max(
+      0,
+      Math.floor(options.maxDepth ?? MAX_RECURSIVE_DEPTH),
+    );
+    const maxScanned = Math.max(
+      1,
+      Math.floor(options.maxScanned ?? MAX_RECURSIVE_SCANNED),
+    );
+    return listWorkspaceFilesRecursive(realCwd, realTarget, baseRelPath, {
+      limit: effectiveLimit,
+      ...(queryTrimmed ? { query: queryTrimmed } : {}),
+      filesOnly: options.filesOnly ?? true,
+      maxDepth,
+      maxScanned,
+    });
+  }
+
   let dirents;
   try {
     dirents = await readdir(realTarget, { withFileTypes: true });
@@ -494,8 +1039,6 @@ export async function listWorkspaceFiles(
     }
     throw error;
   }
-
-  const baseRelPath = toPosixRelativePath(realCwd, candidatePath);
 
   const includeExternalSymlinks = options.includeExternalSymlinks === true;
 
@@ -573,10 +1116,15 @@ export async function listWorkspaceFiles(
     }
   }
 
-  classified.sort(compareEntries);
+  const filtered =
+    options.filesOnly === true
+      ? classified.filter((item) => item.type === "file")
+      : classified;
 
-  const truncated = classified.length > maxEntries;
-  const kept = truncated ? classified.slice(0, maxEntries) : classified;
+  filtered.sort(compareEntries);
+
+  const truncated = filtered.length > maxEntries;
+  const kept = truncated ? filtered.slice(0, maxEntries) : filtered;
 
   const entries = await runWithConcurrency(
     kept,
@@ -652,10 +1200,12 @@ async function readRegularFileSafe(
   maxBytes: number,
   notFoundCode: "FILE_NOT_FOUND" | "NOT_FOUND",
   notFoundMessage: string,
+  options: { readonly abortIfExceedsMaxBytes?: boolean } = {},
 ): Promise<{
   readonly buf: Buffer;
   readonly fileSize: number;
   readonly byteTruncated: boolean;
+  readonly oversized: boolean;
   readonly mtimeMs: number;
 }> {
   // Pre-stat before open() so non-regular files (FIFOs, sockets, block/char
@@ -713,8 +1263,9 @@ async function readRegularFileSafe(
 
   let fileSize = 0;
   let mtimeMs = preInfo.mtimeMs;
-  let buf: Buffer;
+  let buf: Buffer = Buffer.alloc(0);
   let byteTruncated = false;
+  let oversized = false;
 
   try {
     const info = await fh.stat();
@@ -723,30 +1274,34 @@ async function readRegularFileSafe(
     }
     fileSize = info.size;
     mtimeMs = info.mtimeMs;
-    const bytesToRead = Math.min(fileSize, maxBytes);
-    byteTruncated = fileSize > maxBytes;
-    buf = Buffer.allocUnsafe(bytesToRead);
+    if (options.abortIfExceedsMaxBytes === true && fileSize > maxBytes) {
+      oversized = true;
+    } else {
+      const bytesToRead = Math.min(fileSize, maxBytes);
+      byteTruncated = fileSize > maxBytes;
+      buf = Buffer.allocUnsafe(bytesToRead);
 
-    let offset = 0;
-    while (offset < bytesToRead) {
-      const { bytesRead } = await fh.read(
-        buf,
-        offset,
-        bytesToRead - offset,
-        offset,
-      );
-      if (bytesRead === 0) break;
-      offset += bytesRead;
-    }
-    if (offset < bytesToRead) {
-      buf = buf.subarray(0, offset);
-      byteTruncated = false;
+      let offset = 0;
+      while (offset < bytesToRead) {
+        const { bytesRead } = await fh.read(
+          buf,
+          offset,
+          bytesToRead - offset,
+          offset,
+        );
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      if (offset < bytesToRead) {
+        buf = buf.subarray(0, offset);
+        byteTruncated = false;
+      }
     }
   } finally {
     await fh.close();
   }
 
-  return { buf, fileSize, byteTruncated, mtimeMs };
+  return { buf, fileSize, byteTruncated, oversized, mtimeMs };
 }
 
 function formatReadFileBody(
@@ -827,6 +1382,221 @@ function formatReadFileBody(
   };
 }
 
+async function readRegularFileWithMedia(
+  realTarget: string,
+  displayPath: string,
+  notFoundCode: "FILE_NOT_FOUND" | "NOT_FOUND",
+  notFoundMessage: string,
+  options: {
+    readonly maxBytes: number;
+    readonly includeMedia: boolean;
+    readonly maxImageBytes: number;
+    readonly startLine?: number;
+    readonly endLine?: number;
+  },
+): Promise<{
+  readonly body: WorkspaceFileReadWireResponse;
+  readonly mtimeMs: number;
+}> {
+  const extensionMime = getImageMimeTypeByExtension(displayPath);
+  const isRasterExtension =
+    extensionMime !== null && extensionMime !== "image/svg+xml";
+  const isSvgExtension = extensionMime === "image/svg+xml";
+
+  if (options.includeMedia && isRasterExtension) {
+    const { buf, fileSize, oversized, mtimeMs } = await readRegularFileSafe(
+      realTarget,
+      options.maxImageBytes,
+      notFoundCode,
+      notFoundMessage,
+      { abortIfExceedsMaxBytes: true },
+    );
+
+    if (oversized) {
+      return {
+        body: {
+          path: displayPath,
+          text: null,
+          binary: true,
+          truncated: false,
+          oversized: true,
+          maxImageBytes: options.maxImageBytes,
+          totalLines: 0,
+          lines: 0,
+          eof: true,
+          size: fileSize,
+          mimeType: extensionMime,
+        },
+        mtimeMs,
+      };
+    }
+
+    const detectedMime = detectImageMimeType(displayPath, buf);
+    if (detectedMime !== null && detectedMime !== "image/svg+xml") {
+      return {
+        body: {
+          path: displayPath,
+          text: null,
+          binary: true,
+          truncated: false,
+          oversized: false,
+          totalLines: 0,
+          lines: 0,
+          eof: true,
+          size: fileSize,
+          mimeType: detectedMime,
+          imageBase64: buf.toString("base64"),
+        },
+        mtimeMs,
+      };
+    }
+
+    // Magic bytes did not match: fall back to standard text/binary classification
+    // while strictly honoring the text `maxBytes` cap.
+    const fallbackTruncated = buf.length > options.maxBytes;
+    const fallbackBuf = fallbackTruncated
+      ? buf.subarray(0, options.maxBytes)
+      : buf;
+    return {
+      body: formatReadFileBody(
+        displayPath,
+        fallbackBuf,
+        fileSize,
+        fallbackTruncated,
+        options.startLine,
+        options.endLine,
+      ),
+      mtimeMs,
+    };
+  }
+
+  if (options.includeMedia && isSvgExtension) {
+    const svgMaxBytes = Math.min(options.maxImageBytes, MAX_SVG_BYTES);
+    const { buf, fileSize, oversized, mtimeMs } = await readRegularFileSafe(
+      realTarget,
+      svgMaxBytes,
+      notFoundCode,
+      notFoundMessage,
+      { abortIfExceedsMaxBytes: true },
+    );
+
+    if (oversized) {
+      return {
+        body: {
+          path: displayPath,
+          text: null,
+          binary: false,
+          truncated: false,
+          oversized: true,
+          maxImageBytes: svgMaxBytes,
+          totalLines: 0,
+          lines: 0,
+          eof: true,
+          size: fileSize,
+          mimeType: "image/svg+xml",
+        },
+        mtimeMs,
+      };
+    }
+
+    const detectedMime = detectImageMimeType(displayPath, buf);
+    if (detectedMime === "image/svg+xml") {
+      const formatted = formatReadFileBody(
+        displayPath,
+        buf,
+        fileSize,
+        false,
+        options.startLine,
+        options.endLine,
+      );
+      return {
+        body: {
+          ...formatted,
+          mimeType: "image/svg+xml",
+          oversized: false,
+        },
+        mtimeMs,
+      };
+    }
+
+    // Spoofed .svg: fall back to normal text/binary handling under `maxBytes`.
+    const fallbackTruncated = buf.length > options.maxBytes;
+    const fallbackBuf = fallbackTruncated
+      ? buf.subarray(0, options.maxBytes)
+      : buf;
+    return {
+      body: formatReadFileBody(
+        displayPath,
+        fallbackBuf,
+        fileSize,
+        fallbackTruncated,
+        options.startLine,
+        options.endLine,
+      ),
+      mtimeMs,
+    };
+  }
+
+  // Standard path (includeMedia omitted/false or non-image extension)
+  const { buf, fileSize, byteTruncated, mtimeMs } = await readRegularFileSafe(
+    realTarget,
+    options.maxBytes,
+    notFoundCode,
+    notFoundMessage,
+  );
+
+  if (extensionMime !== null) {
+    const detectedMime = detectImageMimeType(displayPath, buf);
+    if (detectedMime !== null && detectedMime !== "image/svg+xml") {
+      // Valid raster image even without includeMedia: mark binary + mimeType
+      // so header-without-NUL images (e.g. tiny .bmp) are never rendered as text.
+      return {
+        body: {
+          path: displayPath,
+          text: null,
+          binary: true,
+          truncated: false,
+          totalLines: 0,
+          lines: 0,
+          eof: true,
+          size: fileSize,
+          mimeType: detectedMime,
+        },
+        mtimeMs,
+      };
+    }
+    if (detectedMime === "image/svg+xml") {
+      const formatted = formatReadFileBody(
+        displayPath,
+        buf,
+        fileSize,
+        byteTruncated,
+        options.startLine,
+        options.endLine,
+      );
+      return {
+        body: {
+          ...formatted,
+          mimeType: "image/svg+xml",
+        },
+        mtimeMs,
+      };
+    }
+  }
+
+  return {
+    body: formatReadFileBody(
+      displayPath,
+      buf,
+      fileSize,
+      byteTruncated,
+      options.startLine,
+      options.endLine,
+    ),
+    mtimeMs,
+  };
+}
+
 export async function readWorkspaceFile(
   cwd: string,
   filePath: string,
@@ -836,6 +1606,11 @@ export async function readWorkspaceFile(
     1,
     Math.floor(options.maxBytes ?? DEFAULT_MAX_FILE_BYTES),
   );
+  const maxImageBytes = Math.max(
+    1,
+    Math.floor(options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES),
+  );
+  const includeMedia = options.includeMedia === true;
   const { startLine, endLine } = options;
   validateLineRange(startLine, endLine);
 
@@ -859,22 +1634,21 @@ export async function readWorkspaceFile(
     throw new WorkspaceFilesError(400, "NOT_A_FILE", "not-a-file");
   }
 
-  const { buf, fileSize, byteTruncated } = await readRegularFileSafe(
+  const relPosix = toPosixRelativePath(realCwd, candidatePath);
+  const { body } = await readRegularFileWithMedia(
     realTarget,
-    maxBytes,
+    relPosix,
     "FILE_NOT_FOUND",
     "workspace-file/not-found",
+    {
+      maxBytes,
+      includeMedia,
+      maxImageBytes,
+      ...(startLine !== undefined ? { startLine } : {}),
+      ...(endLine !== undefined ? { endLine } : {}),
+    },
   );
-
-  const relPosix = toPosixRelativePath(realCwd, candidatePath);
-  return formatReadFileBody(
-    relPosix,
-    buf,
-    fileSize,
-    byteTruncated,
-    startLine,
-    endLine,
-  );
+  return body;
 }
 
 function containsGitSegment(posixPath: string): boolean {
@@ -1198,6 +1972,11 @@ export async function readHostFile(
     1,
     Math.floor(options.maxBytes ?? DEFAULT_MAX_FILE_BYTES),
   );
+  const maxImageBytes = Math.max(
+    1,
+    Math.floor(options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES),
+  );
+  const includeMedia = options.includeMedia === true;
   const { startLine, endLine } = options;
   validateLineRange(startLine, endLine);
 
@@ -1255,23 +2034,21 @@ export async function readHostFile(
     throw error;
   }
 
-  const { buf, fileSize, byteTruncated, mtimeMs } = await readRegularFileSafe(
+  const { body, mtimeMs } = await readRegularFileWithMedia(
     realTarget,
-    maxBytes,
+    realTarget,
     "NOT_FOUND",
     "host-file/not-found",
-  );
-
-  const formatted = formatReadFileBody(
-    realTarget,
-    buf,
-    fileSize,
-    byteTruncated,
-    startLine,
-    endLine,
+    {
+      maxBytes,
+      includeMedia,
+      maxImageBytes,
+      ...(startLine !== undefined ? { startLine } : {}),
+      ...(endLine !== undefined ? { endLine } : {}),
+    },
   );
   return {
-    ...formatted,
+    ...body,
     path: realTarget,
     parentDir: dirname(realTarget),
     mtimeMs,
@@ -1503,6 +2280,83 @@ function jsonResponse(
   });
 }
 
+function parseBooleanFlag(raw: string | null): boolean {
+  return raw === "1" || raw === "true";
+}
+
+function parseOptionalBooleanParam(raw: string | null): boolean | undefined {
+  if (raw === null) return undefined;
+  if (raw === "1" || raw === "true") return true;
+  if (raw === "0" || raw === "false") return false;
+  return undefined;
+}
+
+export async function handleWorkspaceFileRequest(
+  request: Request,
+  options: WorkspaceFilesFetchHandlerOptions = {},
+): Promise<Response> {
+  const url = new URL(request.url);
+  const rawCwd = url.searchParams.get("cwd")?.trim() ?? "";
+  const rawPath = url.searchParams.get("path") ?? "";
+  const includeMedia = parseBooleanFlag(url.searchParams.get("includeMedia"));
+  const startLine = parsePositiveIntParam(url.searchParams.get("startLine"));
+  const endLine = parsePositiveIntParam(url.searchParams.get("endLine"));
+  if (startLine === null || endLine === null) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: "INVALID_LINE_RANGE",
+        error: "invalid-line-range",
+      },
+      400,
+    );
+  }
+  const payload = await readWorkspaceFile(rawCwd, rawPath, {
+    ...(startLine !== undefined ? { startLine } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+    ...(includeMedia ? { includeMedia: true } : {}),
+    ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+    ...(options.maxImageBytes !== undefined
+      ? { maxImageBytes: options.maxImageBytes }
+      : {}),
+  });
+  return jsonResponse(payload, 200);
+}
+
+export async function handleHostFileRequest(
+  request: Request,
+  options: WorkspaceFilesFetchHandlerOptions = {},
+): Promise<Response> {
+  const url = new URL(request.url);
+  const rawPath = url.searchParams.get("path") ?? "";
+  const rawCwd = url.searchParams.get("cwd")?.trim() || undefined;
+  const includeMedia = parseBooleanFlag(url.searchParams.get("includeMedia"));
+  const startLine = parsePositiveIntParam(url.searchParams.get("startLine"));
+  const endLine = parsePositiveIntParam(url.searchParams.get("endLine"));
+  if (startLine === null || endLine === null) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: "INVALID_LINE_RANGE",
+        error: "invalid-line-range",
+      },
+      400,
+    );
+  }
+  const payload = await readHostFile(rawPath, {
+    ...(rawCwd ? { cwd: rawCwd } : {}),
+    ...(startLine !== undefined ? { startLine } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+    ...(includeMedia ? { includeMedia: true } : {}),
+    ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+    ...(options.maxImageBytes !== undefined
+      ? { maxImageBytes: options.maxImageBytes }
+      : {}),
+    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+  });
+  return jsonResponse(payload, 200);
+}
+
 export function createWorkspaceFilesFetchHandler(
   options: WorkspaceFilesFetchHandlerOptions = {},
 ): (request: Request) => Promise<Response> {
@@ -1526,14 +2380,34 @@ export function createWorkspaceFilesFetchHandler(
         }
         const rawCwd = url.searchParams.get("cwd")?.trim() ?? "";
         const rawDir = url.searchParams.get("dir") ?? undefined;
-        const rawIncExt = url.searchParams.get("includeExternalSymlinks");
-        const includeExternalSymlinks =
-          rawIncExt === "1" || rawIncExt === "true";
+        const includeExternalSymlinks = parseBooleanFlag(
+          url.searchParams.get("includeExternalSymlinks"),
+        );
+        const recursive = parseBooleanFlag(url.searchParams.get("recursive"));
+        const filesOnly = parseOptionalBooleanParam(
+          url.searchParams.get("filesOnly"),
+        );
+        const query = url.searchParams.get("query") ?? undefined;
+        const limit = parsePositiveIntParam(url.searchParams.get("limit"));
+        if (limit === null) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "INVALID_LIMIT",
+              error: "invalid-limit",
+            },
+            400,
+          );
+        }
         const payload = await listWorkspaceFiles(rawCwd, rawDir, {
           ...(options.maxEntries !== undefined
             ? { maxEntries: options.maxEntries }
             : {}),
           ...(includeExternalSymlinks ? { includeExternalSymlinks: true } : {}),
+          ...(recursive ? { recursive: true } : {}),
+          ...(filesOnly !== undefined ? { filesOnly } : {}),
+          ...(query !== undefined ? { query } : {}),
+          ...(limit !== undefined ? { limit } : {}),
         });
         return jsonResponse(payload, 200);
       }
@@ -1557,30 +2431,7 @@ export function createWorkspaceFilesFetchHandler(
             { allow: "GET, PUT" },
           );
         }
-        const rawCwd = url.searchParams.get("cwd")?.trim() ?? "";
-        const rawPath = url.searchParams.get("path") ?? "";
-        const startLine = parsePositiveIntParam(
-          url.searchParams.get("startLine"),
-        );
-        const endLine = parsePositiveIntParam(url.searchParams.get("endLine"));
-        if (startLine === null || endLine === null) {
-          return jsonResponse(
-            {
-              ok: false,
-              code: "INVALID_LINE_RANGE",
-              error: "invalid-line-range",
-            },
-            400,
-          );
-        }
-        const payload = await readWorkspaceFile(rawCwd, rawPath, {
-          ...(startLine !== undefined ? { startLine } : {}),
-          ...(endLine !== undefined ? { endLine } : {}),
-          ...(options.maxBytes !== undefined
-            ? { maxBytes: options.maxBytes }
-            : {}),
-        });
-        return jsonResponse(payload, 200);
+        return await handleWorkspaceFileRequest(request, options);
       }
 
       if (pathname === HOST_FILES_PATH) {
@@ -1619,34 +2470,7 @@ export function createWorkspaceFilesFetchHandler(
             { allow: "GET" },
           );
         }
-        const rawPath = url.searchParams.get("path") ?? "";
-        const rawCwd = url.searchParams.get("cwd")?.trim() || undefined;
-        const startLine = parsePositiveIntParam(
-          url.searchParams.get("startLine"),
-        );
-        const endLine = parsePositiveIntParam(url.searchParams.get("endLine"));
-        if (startLine === null || endLine === null) {
-          return jsonResponse(
-            {
-              ok: false,
-              code: "INVALID_LINE_RANGE",
-              error: "invalid-line-range",
-            },
-            400,
-          );
-        }
-        const payload = await readHostFile(rawPath, {
-          ...(rawCwd ? { cwd: rawCwd } : {}),
-          ...(startLine !== undefined ? { startLine } : {}),
-          ...(endLine !== undefined ? { endLine } : {}),
-          ...(options.maxBytes !== undefined
-            ? { maxBytes: options.maxBytes }
-            : {}),
-          ...(options.homeDir !== undefined
-            ? { homeDir: options.homeDir }
-            : {}),
-        });
-        return jsonResponse(payload, 200);
+        return await handleHostFileRequest(request, options);
       }
 
       return jsonResponse(

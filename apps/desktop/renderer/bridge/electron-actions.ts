@@ -3,7 +3,9 @@ import {
   clearSessionUnreadOnSelect,
   diffRevisionKey,
   normalizeWorkspaceDiff,
+  normalizeWorkspaceFileDetail,
   normalizeWorkspaceFiles,
+  normalizeWorkspaceFilesResponse,
   normalizeWorkspaceFileText,
 } from "./dsh-normalizers";
 import type { AcpSessionPoller } from "./electron-acp";
@@ -612,7 +614,9 @@ export type ElectronExtraActions = Pick<
   | "dismissSessionError"
   | "getWorkspaceDiff"
   | "getWorkspaceFiles"
+  | "searchWorkspaceFiles"
   | "readWorkspaceFile"
+  | "readWorkspaceFileDetail"
   | "writeWorkspaceFile"
   | "readHostFile"
   | "listHostFiles"
@@ -2413,6 +2417,7 @@ export function createElectronExtraActions(
       const trimmed =
         typeof dir === "string" ? dir.trim().replace(/^\/+|\/+$/g, "") : "";
       const relDir = !trimmed || trimmed === "." ? "" : trimmed;
+      const trimmedQuery = opts?.query?.trim() || undefined;
       const res = await safeInvoke(() =>
         api.workspace?.files({
           nodeId: effectiveNodeId,
@@ -2422,10 +2427,73 @@ export function createElectronExtraActions(
           ...(opts?.includeExternalSymlinks
             ? { includeExternalSymlinks: true }
             : {}),
+          ...(opts?.recursive ? { recursive: true } : {}),
+          ...(trimmedQuery ? { query: trimmedQuery } : {}),
+          ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+          ...(opts?.filesOnly !== undefined
+            ? { filesOnly: opts.filesOnly }
+            : {}),
         }),
       );
       if (!res?.ok) throw new Error(formatUserError(res?.code || res?.error));
-      return normalizeWorkspaceFiles(res.data);
+      return normalizeWorkspaceFiles(res.data, {
+        preserveOrder: Boolean(trimmedQuery),
+      });
+    },
+    async searchWorkspaceFiles(nodeId, sessionId, opts) {
+      const explicitSid = sessionId?.trim() || undefined;
+      const explicitCwd = opts?.cwd?.trim() || undefined;
+      const rawSid =
+        explicitSid ??
+        (explicitCwd ? undefined : state.activeSessionId?.trim() || undefined);
+      const isDraft = Boolean(
+        isDraftSessionId(rawSid) ||
+          (!rawSid &&
+            !explicitCwd &&
+            state.draftSession &&
+            !state.activeSessionId),
+      );
+      const effectiveSessionId =
+        rawSid && !isDraftSessionId(rawSid) ? rawSid : undefined;
+      const matchedSession = rawSid
+        ? state.sessions.find((s) => s.id === rawSid)
+        : undefined;
+      const effectiveNodeId =
+        opts?.hostId?.trim() ||
+        nodeId?.trim() ||
+        matchedSession?.hostId ||
+        (isDraft ? state.draftSession?.hostId : undefined) ||
+        state.activeWorkspace?.hostId ||
+        "";
+      const effectiveCwd =
+        explicitCwd ||
+        matchedSession?.cwd ||
+        (isDraft ? state.draftSession?.cwd : undefined) ||
+        state.activeWorkspace?.worktreePath ||
+        state.activeWorkspace?.cwd ||
+        undefined;
+      const trimmedDir =
+        typeof opts?.dir === "string"
+          ? opts.dir.trim().replace(/^\/+|\/+$/g, "")
+          : "";
+      const relDir = !trimmedDir || trimmedDir === "." ? "" : trimmedDir;
+      const trimmedQuery = opts?.query?.trim() || undefined;
+      const res = await safeInvoke(() =>
+        api.workspace?.files({
+          nodeId: effectiveNodeId,
+          ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+          ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+          dir: relDir,
+          recursive: true,
+          filesOnly: opts?.filesOnly ?? true,
+          ...(trimmedQuery ? { query: trimmedQuery } : {}),
+          ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+        }),
+      );
+      if (!res?.ok) throw new Error(formatUserError(res?.code || res?.error));
+      return normalizeWorkspaceFilesResponse(res.data, {
+        preserveOrder: Boolean(trimmedQuery),
+      });
     },
     async readWorkspaceFile(nodeId, path, sessionId, opts) {
       const explicitSid = sessionId?.trim() || undefined;
@@ -2475,6 +2543,56 @@ export function createElectronExtraActions(
       );
       if (!res?.ok) throw new Error(formatUserError(res?.code || res?.error));
       return normalizeWorkspaceFileText(res.data);
+    },
+    async readWorkspaceFileDetail(nodeId, path, sessionId, opts) {
+      const explicitSid = sessionId?.trim() || undefined;
+      const explicitCwd = opts?.cwd?.trim() || undefined;
+      const rawSid =
+        explicitSid ??
+        (explicitCwd ? undefined : state.activeSessionId?.trim() || undefined);
+      const isDraft = Boolean(
+        isDraftSessionId(rawSid) ||
+          (!rawSid &&
+            !explicitCwd &&
+            state.draftSession &&
+            !state.activeSessionId),
+      );
+      const effectiveSessionId =
+        rawSid && !isDraftSessionId(rawSid) ? rawSid : undefined;
+      const matchedSession = rawSid
+        ? state.sessions.find((s) => s.id === rawSid)
+        : undefined;
+      const effectiveNodeId =
+        opts?.hostId?.trim() ||
+        nodeId?.trim() ||
+        matchedSession?.hostId ||
+        (isDraft ? state.draftSession?.hostId : undefined) ||
+        state.activeWorkspace?.hostId ||
+        "";
+      const effectiveCwd =
+        explicitCwd ||
+        matchedSession?.cwd ||
+        (isDraft ? state.draftSession?.cwd : undefined) ||
+        state.activeWorkspace?.worktreePath ||
+        state.activeWorkspace?.cwd ||
+        undefined;
+      const res = await safeInvoke(() =>
+        api.workspace?.readFile({
+          nodeId: effectiveNodeId,
+          ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+          ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+          path,
+          ...(opts?.offset !== undefined ? { offset: opts.offset } : {}),
+          ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+          ...(opts?.startLine !== undefined
+            ? { startLine: opts.startLine }
+            : {}),
+          ...(opts?.endLine !== undefined ? { endLine: opts.endLine } : {}),
+          ...(opts?.includeMedia ? { includeMedia: true } : {}),
+        }),
+      );
+      if (!res?.ok) throw new Error(formatUserError(res?.code || res?.error));
+      return normalizeWorkspaceFileDetail(res.data, path);
     },
     async writeWorkspaceFile(nodeId, req, opts) {
       const explicitSid = opts?.sessionId?.trim() || undefined;
@@ -2577,6 +2695,7 @@ export function createElectronExtraActions(
             ? { startLine: opts.startLine }
             : {}),
           ...(opts?.endLine !== undefined ? { endLine: opts.endLine } : {}),
+          ...(opts?.includeMedia ? { includeMedia: true } : {}),
         }),
       );
       if (!res?.ok || !isRec(res.data)) {
@@ -2619,6 +2738,18 @@ export function createElectronExtraActions(
           size: typeof data.size === "number" ? data.size : 0,
           ...(typeof data.mtimeMs === "number"
             ? { mtimeMs: data.mtimeMs }
+            : {}),
+          ...(typeof data.mimeType === "string" && data.mimeType
+            ? { mimeType: data.mimeType }
+            : {}),
+          ...(typeof data.imageBase64 === "string" && data.imageBase64
+            ? { imageBase64: data.imageBase64 }
+            : {}),
+          ...(typeof data.oversized === "boolean"
+            ? { oversized: data.oversized }
+            : {}),
+          ...(typeof data.maxImageBytes === "number"
+            ? { maxImageBytes: data.maxImageBytes }
             : {}),
         },
       };

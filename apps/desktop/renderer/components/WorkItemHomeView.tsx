@@ -25,7 +25,12 @@ import {
   Unlock,
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
-import type { ParsedFileReference } from "../bridge/path-utils";
+import { createMarkdownImageResolver } from "../bridge/markdown-image-resolver";
+import {
+  dirnamePosixOrHost,
+  type OpenFileReferenceOptions,
+  type ParsedFileReference,
+} from "../bridge/path-utils";
 import type {
   CapabilityPackDto,
   SessionItem,
@@ -69,7 +74,10 @@ export interface WorkItemHomeViewProps {
     work: WorkRecordDto,
     cwd?: string | null,
   ) => Promise<void> | void;
-  readonly onOpenFile?: (target: ParsedFileReference) => void;
+  readonly onOpenFile?: (
+    target: ParsedFileReference,
+    options?: OpenFileReferenceOptions,
+  ) => void;
   readonly onRequestFriction?: (
     action: "compost" | "supersede" | "resolve_conflict",
     work: WorkRecordDto,
@@ -246,6 +254,72 @@ export function WorkItemHomeView({
     }
     return list;
   }, [bridgeNode?.workspaces, work]);
+
+  const effectiveWorkCwd = useMemo(
+    () => detail?.linkedCwd?.trim() || workspaces[0] || undefined,
+    [detail?.linkedCwd, workspaces],
+  );
+
+  const handleOpenWorkFile = useMemo(() => {
+    if (!onOpenFile) return undefined;
+    return (target: ParsedFileReference) => {
+      onOpenFile(
+        target,
+        effectiveWorkCwd ? { baseCwd: effectiveWorkCwd } : undefined,
+      );
+    };
+  }, [onOpenFile, effectiveWorkCwd]);
+
+  const workImageResolver = useMemo(
+    () =>
+      createMarkdownImageResolver({
+        bridge,
+        nodeId,
+        workspaceCwd: effectiveWorkCwd,
+      }),
+    [bridge, nodeId, effectiveWorkCwd],
+  );
+
+  const expandedArtifactBaseDir = useMemo(() => {
+    if (!expandedArtId || !detail) return null;
+    const art = detail.artifacts.find((a) => a.id === expandedArtId);
+    if (!art?.l2Detail) return null;
+    const candidates = [
+      art.l2Detail.filePath,
+      art.l2Detail.path,
+      art.l2Detail.relativePath,
+      art.l2Detail.sourcePath,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === "string" && candidate.trim()) {
+        return dirnamePosixOrHost(candidate.trim()) || null;
+      }
+    }
+    return null;
+  }, [expandedArtId, detail]);
+
+  const handleOpenExpandedArtifactFile = useMemo(() => {
+    if (!onOpenFile) return undefined;
+    return (target: ParsedFileReference) => {
+      onOpenFile(target, {
+        ...(effectiveWorkCwd ? { baseCwd: effectiveWorkCwd } : {}),
+        ...(expandedArtifactBaseDir
+          ? { baseDir: expandedArtifactBaseDir }
+          : {}),
+      });
+    };
+  }, [onOpenFile, effectiveWorkCwd, expandedArtifactBaseDir]);
+
+  const expandedArtifactImageResolver = useMemo(
+    () =>
+      createMarkdownImageResolver({
+        bridge,
+        nodeId,
+        workspaceCwd: effectiveWorkCwd,
+        baseDir: expandedArtifactBaseDir,
+      }),
+    [bridge, nodeId, effectiveWorkCwd, expandedArtifactBaseDir],
+  );
 
   const codeWorkspaceEnabled = isCapabilityPackInstalled(
     installedPacks,
@@ -1127,7 +1201,8 @@ export function WorkItemHomeView({
                     {work.livingSpec && work.livingSpec.trim().length > 0 ? (
                       <MarkdownBody
                         content={work.livingSpec}
-                        onOpenFile={onOpenFile}
+                        onOpenFile={handleOpenWorkFile}
+                        resolveImageSrc={workImageResolver}
                       />
                     ) : (
                       <div className="work-muted-hint">
@@ -1586,7 +1661,10 @@ export function WorkItemHomeView({
                                   <MarkdownBody
                                     content={loaded.cas.content}
                                     compact
-                                    onOpenFile={onOpenFile}
+                                    onOpenFile={handleOpenExpandedArtifactFile}
+                                    resolveImageSrc={
+                                      expandedArtifactImageResolver
+                                    }
                                   />
                                 ) : (
                                   <p>{art.l1Summary}</p>

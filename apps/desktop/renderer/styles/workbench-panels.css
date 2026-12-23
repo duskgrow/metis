@@ -1671,6 +1671,146 @@ html[data-kb-nav="true"] .files-node-btn.active:focus-visible {
   container-type: inline-size;
   container-name: files-md-reader;
 }
+.files-code-scroll.image-preview {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+.files-image-viewer {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--metis-bg-canvas);
+}
+.files-image-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.files-image-toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.files-image-zoom-label {
+  min-width: 40px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--metis-text-secondary);
+}
+.files-image-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  padding: 20px;
+  background: var(--metis-bg-chrome);
+}
+.files-image-stage.is-fit {
+  align-items: center;
+  justify-content: center;
+}
+.files-image-canvas {
+  margin: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-subtle);
+  background-color: var(--metis-bg-canvas);
+  background-image:
+    linear-gradient(
+      45deg,
+      color-mix(in oklch, var(--metis-bg-hover) 68%, var(--metis-bg-canvas)) 25%,
+      transparent 25%,
+      transparent 75%,
+      color-mix(in oklch, var(--metis-bg-hover) 68%, var(--metis-bg-canvas)) 75%
+    ),
+    linear-gradient(
+      45deg,
+      color-mix(in oklch, var(--metis-bg-hover) 68%, var(--metis-bg-canvas)) 25%,
+      transparent 25%,
+      transparent 75%,
+      color-mix(in oklch, var(--metis-bg-hover) 68%, var(--metis-bg-canvas)) 75%
+    );
+  background-size: 16px 16px;
+  background-position:
+    0 0,
+    8px 8px;
+  box-shadow: var(--metis-surface-highlight);
+  overflow: hidden;
+}
+.files-image-stage.is-fit .files-image-canvas {
+  max-height: 100%;
+}
+.files-image-stage:not(.is-fit) .files-image-canvas {
+  max-width: none;
+}
+.files-image-click-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  max-height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: zoom-in;
+}
+.files-image-img {
+  display: block;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.files-image-img.is-fit {
+  max-width: 100%;
+  max-height: calc(100vh - 220px);
+  width: auto;
+  height: auto;
+}
+.files-image-meta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 10px;
+  border-top: 1px solid var(--metis-border-hairline);
+  background: var(--metis-bg-surface);
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  flex-shrink: 0;
+}
+.files-image-fallback {
+  color: var(--metis-text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 18px;
+  text-align: center;
+}
+.files-image-fallback-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .files-markdown-body {
   width: 100%;
   max-width: min(100%, 44ic);
@@ -2620,6 +2760,22 @@ html[data-kb-nav="true"] .files-node-btn.active:focus-visible {
   font-weight: 600;
   line-height: 1.38;
   color: var(--metis-text-primary);
+}
+.artifacts-heading .md-body-inline {
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  letter-spacing: inherit;
+  color: inherit;
+}
+.artifacts-heading .md-body-inline strong,
+.artifacts-heading .md-body-inline b {
+  font-weight: 700;
+}
+.artifacts-heading .md-body-inline .md-inline-code {
+  font-size: 0.88em;
+  font-weight: 500;
 }
 .artifacts-heading-row.level-1 .artifacts-heading {
   font-size: 20px;

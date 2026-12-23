@@ -8,7 +8,10 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
-import type { ParsedFileReference } from "../bridge/path-utils";
+import type {
+  OpenFileReferenceOptions,
+  ParsedFileReference,
+} from "../bridge/path-utils";
 import type {
   ApprovalDecision,
   BridgePendingInteractionDto,
@@ -51,7 +54,10 @@ import {
 
 export interface WorkViewProps {
   snapshot: DesktopSnapshot;
-  onOpenFile?: (target: ParsedFileReference) => void;
+  onOpenFile?: (
+    target: ParsedFileReference,
+    options?: OpenFileReferenceOptions,
+  ) => void;
   onOpenSettings?: (tab?: SettingsTab, provider?: string) => void;
   onOpenModelSettings?: (provider?: string) => void;
   onAbortSession?: (sessionId: string) => void;

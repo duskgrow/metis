@@ -34,6 +34,8 @@ import type {
   WorkspaceDiffScope,
   WorkspaceEntry,
   WorkspaceFileNode,
+  WorkspaceFileReadData,
+  WorkspaceFilesSearchResult,
   WorkspaceGitStatus,
 } from "./types";
 
@@ -1109,7 +1111,10 @@ export function normalizeSettingsDescribe(
   return out;
 }
 
-export function normalizeWorkspaceFiles(raw: unknown): WorkspaceFileNode[] {
+export function normalizeWorkspaceFiles(
+  raw: unknown,
+  opts?: { readonly preserveOrder?: boolean },
+): WorkspaceFileNode[] {
   if (Array.isArray(raw)) return raw as WorkspaceFileNode[];
   if (!isRec(raw) || !Array.isArray(raw.entries)) return [];
   const basePath =
@@ -1121,7 +1126,11 @@ export function normalizeWorkspaceFiles(raw: unknown): WorkspaceFileNode[] {
     if (!name) continue;
     const entryType = str(entry.type);
     if (entryType !== "directory" && entryType !== "file") continue;
-    const path = basePath ? `${basePath}/${name}` : name;
+    const rawEntryPath = str(entry.path)
+      ?.replace(/\\/g, "/")
+      .replace(/^\.\/+/, "")
+      .replace(/^\/+|\/+$/g, "");
+    const path = rawEntryPath || (basePath ? `${basePath}/${name}` : name);
     const externalSymlink = entry.externalSymlink === true;
     const resolvedPath = str(entry.resolvedPath);
     out.push({
@@ -1132,17 +1141,80 @@ export function normalizeWorkspaceFiles(raw: unknown): WorkspaceFileNode[] {
       ...(resolvedPath ? { resolvedPath } : {}),
     });
   }
-  out.sort((a, b) => {
-    if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1;
-    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
-  });
+  if (!opts?.preserveOrder) {
+    out.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    });
+  }
   return out;
+}
+
+export function normalizeWorkspaceFilesResponse(
+  raw: unknown,
+  opts?: { readonly preserveOrder?: boolean },
+): WorkspaceFilesSearchResult {
+  const entries = normalizeWorkspaceFiles(raw, opts);
+  const truncated = isRec(raw) && raw.truncated === true;
+  return { entries, truncated };
 }
 
 export function normalizeWorkspaceFileText(raw: unknown): string | null {
   if (typeof raw === "string") return raw;
   if (isRec(raw) && typeof raw.text === "string") return raw.text;
   return null;
+}
+
+export function normalizeWorkspaceFileDetail(
+  raw: unknown,
+  fallbackPath: string,
+): WorkspaceFileReadData | null {
+  if (typeof raw === "string") {
+    return {
+      path: fallbackPath,
+      text: raw,
+      binary: false,
+      truncated: false,
+      size: raw.length,
+    };
+  }
+  if (!isRec(raw)) return null;
+  const resolvedPath = str(raw.path) ?? fallbackPath;
+  const text = typeof raw.text === "string" ? raw.text : null;
+  const binary = raw.binary === true;
+  const truncated = raw.truncated === true;
+  const size = num(raw.size) ?? (text !== null ? text.length : 0);
+  const totalLines = num(raw.totalLines);
+  const lines = num(raw.lines);
+  const startLine = num(raw.startLine);
+  const endLine = num(raw.endLine);
+  const eof = typeof raw.eof === "boolean" ? raw.eof : undefined;
+  const mtimeMs = num(raw.mtimeMs);
+  const mimeType = str(raw.mimeType);
+  const imageBase64 =
+    typeof raw.imageBase64 === "string" && raw.imageBase64.length > 0
+      ? raw.imageBase64
+      : undefined;
+  const oversized =
+    typeof raw.oversized === "boolean" ? raw.oversized : undefined;
+  const maxImageBytes = num(raw.maxImageBytes);
+  return {
+    path: resolvedPath,
+    text,
+    binary,
+    truncated,
+    ...(totalLines !== undefined ? { totalLines } : {}),
+    ...(lines !== undefined ? { lines } : {}),
+    ...(startLine !== undefined ? { startLine } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+    ...(eof !== undefined ? { eof } : {}),
+    size,
+    ...(mtimeMs !== undefined ? { mtimeMs } : {}),
+    ...(mimeType ? { mimeType } : {}),
+    ...(imageBase64 ? { imageBase64 } : {}),
+    ...(oversized !== undefined ? { oversized } : {}),
+    ...(maxImageBytes !== undefined ? { maxImageBytes } : {}),
+  };
 }
 
 function normalizeDiffLines(
