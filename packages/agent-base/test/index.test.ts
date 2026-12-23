@@ -28,6 +28,8 @@ test('maps DSH presets including legacy upstream names to Metis modes', () => {
 
 test('maps permission modes to mutating tool approval requirements', () => {
   assert.equal(toolRequiresMetisApproval('default', 'zsh'), true)
+  assert.equal(toolRequiresMetisApproval('default', 'ash'), true)
+  assert.equal(toolRequiresMetisApproval('default', 'nu'), true)
   assert.equal(toolRequiresMetisApproval('default', 'write'), true)
   assert.equal(toolRequiresMetisApproval('default', 'edit'), true)
   assert.equal(toolRequiresMetisApproval('default', 'apply_patch'), true)
@@ -1019,4 +1021,223 @@ test('agent/created applies getDeniedToolNames safely and registers per-agent ge
     }),
     'Late-attached policy section.',
   )
+})
+
+test('strict Cordis 4.1.0 proxy never crashes on uninjected metisSessionPolicy, tools, systemPrompt, or logger accesses', async () => {
+  const registeredSections: DshPromptSectionLike[] = []
+  const warnings: string[] = []
+  let preExecuteListener:
+    | ((
+        exec: ToolExecutionLike,
+        next: () => Promise<{ readonly kind: string }>,
+      ) => Promise<{ readonly kind: string; readonly reason?: string }>)
+    | undefined
+  let onAgentCreated: ((payload: unknown) => void) | undefined
+
+  const services = new Map<string, unknown>()
+  const logger = {
+    warn(...args: unknown[]) {
+      warnings.push(args.map(String).join(' '))
+    },
+  }
+  const systemPromptService = {
+    section(section: DshPromptSectionLike) {
+      registeredSections.push(section)
+      return () => {}
+    },
+  }
+  let currentPreset = 'default'
+  const permissionPresetsService = {
+    current: () => currentPreset,
+  }
+  const toolsService = {
+    get: () => undefined,
+  }
+
+  services.set('logger', logger)
+  services.set('systemPrompt', systemPromptService)
+  services.set('permissionPresets', permissionPresetsService)
+  services.set('tools', toolsService)
+
+  const makeStrictCordisProxy = (
+    target: Record<string, unknown>,
+    allowedDirect: ReadonlySet<string>,
+    getService: (name: string) => unknown,
+  ) =>
+    new Proxy(
+      { ...target, get: getService },
+      {
+        get(obj, prop, receiver) {
+          if (typeof prop === 'symbol') {
+            return Reflect.get(obj, prop, receiver)
+          }
+          if (!allowedDirect.has(prop)) {
+            throw new Error(`cannot get property "${prop}" without inject`)
+          }
+          return Reflect.get(obj, prop, receiver)
+        },
+      },
+    )
+
+  const strictCtx = makeStrictCordisProxy(
+    {
+      inject(names: readonly string[], callback: (scope: Record<string, unknown>) => void) {
+        if (names.includes('systemPrompt')) {
+          const spScope = makeStrictCordisProxy(
+            { systemPrompt: systemPromptService },
+            new Set(['get', 'systemPrompt']),
+            (name) => (name === 'systemPrompt' ? systemPromptService : services.get(name)),
+          )
+          callback(spScope)
+        }
+        if (names.includes('tools')) {
+          const toolScope = makeStrictCordisProxy(
+            {
+              tools: toolsService,
+              permissionPresets: permissionPresetsService,
+              on: (_event: string, handler: typeof preExecuteListener) => {
+                preExecuteListener = handler
+                return () => {}
+              },
+            },
+            new Set(['get', 'on', 'tools', 'permissionPresets']),
+            (name) => services.get(name),
+          )
+          callback(toolScope)
+        }
+      },
+      on(event: string, listener: (payload: unknown) => void) {
+        if (event === 'agent/created') {
+          onAgentCreated = listener
+        }
+        return () => {}
+      },
+    },
+    new Set(['get', 'inject', 'on']),
+    (name) => services.get(name),
+  ) as unknown as AgentBaseContextLike
+
+  apply(strictCtx)
+  assert.ok(preExecuteListener)
+  assert.ok(onAgentCreated)
+
+  const dynamicSection = registeredSections.find((s) => s.name === 'metis-session-policy')
+  assert.ok(dynamicSection && typeof dynamicSection.text === 'function')
+  const assembleDynamic = dynamicSection.text as (ctx: { agent?: unknown }) => string
+  const allowNext = async () => ({ kind: 'allow' as const })
+
+  // 1. Before metisSessionPolicy is provided: direct proxy access would throw,
+  //    but all hooks must gracefully treat the service as absent without crashing.
+  assert.equal(assembleDynamic({ agent: { session: { id: 'sess-strict-1' } } }), '')
+  assert.equal(
+    (
+      await preExecuteListener(
+        { name: 'write', agent: { session: { id: 'sess-strict-1' } } },
+        allowNext,
+      )
+    ).kind,
+    'ask',
+  )
+  assert.doesNotThrow(() => {
+    onAgentCreated!({ agent: { session: { id: 'sess-strict-1' } } })
+  })
+
+  // 2. Register metisSessionPolicy later (simulating Cordis ctx.provide('metisSessionPolicy', ...))
+  //    while direct `proxy.metisSessionPolicy` STILL throws without inject!
+  const policyProvider: MetisSessionPolicyProvider = {
+    evaluateTool(sessionId, exec) {
+      if (sessionId === 'sess-strict-1' && exec.name === 'bash') {
+        return { decision: 'deny', reason: 'Blocked by strict Cordis policy' }
+      }
+      return undefined
+    },
+    getDeniedToolNames(sessionId) {
+      return sessionId === 'sess-strict-1' ? ['edit'] : undefined
+    },
+    getPromptSections(sessionId) {
+      if (sessionId === 'sess-strict-1' || sessionId === 'sess-strict-fallback') {
+        return [{ id: 'metis-role', content: 'Strict Cordis role prompt' }]
+      }
+      return undefined
+    },
+  }
+  services.set('metisSessionPolicy', policyProvider)
+
+  // systemPrompt assembly resolves policy via ctx.get('metisSessionPolicy') without throwing
+  assert.equal(
+    assembleDynamic({ agent: { session: { id: 'sess-strict-fallback' } } }),
+    'Strict Cordis role prompt',
+  )
+
+  // tools/pre-execute resolves policy via scope.get/ctx.get without throwing
+  const denied = await preExecuteListener(
+    { name: 'bash', agent: { session: { id: 'sess-strict-1' } } },
+    allowNext,
+  )
+  assert.equal(denied.kind, 'deny')
+  assert.equal(denied.reason, 'Blocked by strict Cordis policy')
+
+  // agent/created resolves policy AND strict agent.ctx services via .get() without throwing
+  const restrictedFilters: Array<{ readonly deny?: readonly string[] }> = []
+  const agentSections: DshPromptSectionLike[] = []
+  const strictAgentCtx = makeStrictCordisProxy(
+    {},
+    new Set(['get']),
+    (name) => {
+      if (name === 'tools') {
+        return {
+          view: () => ({ restrictableNames: new Set(['read', 'edit']) }),
+          restrict(filter: { readonly deny?: readonly string[] }) {
+            restrictedFilters.push(filter)
+          },
+        }
+      }
+      if (name === 'systemPrompt') {
+        return {
+          section(section: DshPromptSectionLike) {
+            agentSections.push(section)
+          },
+        }
+      }
+      return undefined
+    },
+  )
+
+  onAgentCreated({
+    agent: {
+      id: 'sess-strict-1',
+      session: { id: 'sess-strict-1' },
+      ctx: strictAgentCtx,
+    },
+  })
+  assert.deepEqual(restrictedFilters, [{ deny: ['edit'] }])
+  assert.equal(agentSections.length, 1)
+  assert.equal(agentSections[0]?.name, 'metis-role')
+  assert.equal(agentSections[0]?.text, 'Strict Cordis role prompt')
+
+  // Error-logging path in agent/created resolves logger via ctx.get('logger') without throwing
+  const failingAgentCtx = makeStrictCordisProxy(
+    {},
+    new Set(['get']),
+    (name) => {
+      if (name === 'tools') {
+        return {
+          view: () => ({ restrictableNames: new Set(['edit']) }),
+          restrict() {
+            throw new Error('restrict boom')
+          },
+        }
+      }
+      return undefined
+    },
+  )
+  onAgentCreated({
+    agent: {
+      id: 'sess-strict-1',
+      session: { id: 'sess-strict-1' },
+      ctx: failingAgentCtx,
+    },
+  })
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0] ?? '', /restrict boom/)
 })

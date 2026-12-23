@@ -1430,3 +1430,474 @@ test("MCP semantic skill richness gate aligns Desktop with server across id, raw
     tool: "load_skill",
   });
 });
+
+test("Phase 2B: metis-search and metis-terminal MCP semantic classification, SearchToolView gate, and terminal parity", () => {
+  // 1. metis-search search_content while running (empty groups) passes SearchToolView gate
+  const runningSearch = enrichToolCallFields({
+    name: "mcp_metis_search_search_content",
+    rawInput: {
+      query: "InternalCapabilityBridge",
+      path: "packages/agent-server",
+    },
+    status: "running",
+  });
+  assert.equal(runningSearch.toolKind, "mcp");
+  assert.equal(runningSearch.mcpServer, "metis-search");
+  assert.equal(runningSearch.mcpTool, "search_content");
+  assert.equal(runningSearch.mcpSemanticKind, "search");
+  assert.deepEqual(runningSearch.viewPayload, {
+    kind: "search",
+    query: "InternalCapabilityBridge",
+    scope: "packages/agent-server",
+    totalMatches: 0,
+    totalFiles: 0,
+    groups: [],
+  });
+
+  // 2. metis-search search_content completion update omitting rawInput preserves query & scope
+  const doneSearch = enrichToolCallFields({
+    name: "mcp_metis_search_search_content",
+    outputPreview: JSON.stringify({
+      matches: [
+        {
+          path: "packages/agent-server/src/internal-capability-bridge.ts",
+          line: 42,
+          text: "export class InternalCapabilityBridge {",
+        },
+      ],
+      truncated: true,
+    }),
+    status: "done",
+    existing: runningSearch,
+  });
+  assert.equal(doneSearch.viewPayload?.kind, "search");
+  if (doneSearch.viewPayload?.kind === "search") {
+    assert.equal(doneSearch.viewPayload.query, "InternalCapabilityBridge");
+    assert.equal(doneSearch.viewPayload.scope, "packages/agent-server");
+    assert.equal(doneSearch.viewPayload.totalFiles, 1);
+    assert.equal(doneSearch.viewPayload.totalMatches, 1);
+    assert.equal(doneSearch.viewPayload.truncated, true);
+    assert.deepEqual(doneSearch.viewPayload.groups, [
+      {
+        path: "packages/agent-server/src/internal-capability-bridge.ts",
+        matches: [
+          {
+            line: 42,
+            text: "export class InternalCapabilityBridge {",
+          },
+        ],
+      },
+    ]);
+  }
+
+  // 3. metis-search search_files with 0 matches via lazy call_mcp_tool passes SearchToolView gate
+  const zeroMatchFiles = enrichToolCallFields({
+    name: "call_mcp_tool",
+    rawInput: {
+      ServerName: "metis-search",
+      ToolName: "search_files",
+      Arguments: { pattern: "*.nonexistent", path: "apps/desktop" },
+    },
+    outputPreview: JSON.stringify({ files: [], truncated: false }),
+    status: "done",
+  });
+  assert.equal(zeroMatchFiles.toolKind, "mcp");
+  assert.equal(zeroMatchFiles.mcpServer, "metis-search");
+  assert.equal(zeroMatchFiles.mcpTool, "search_files");
+  assert.equal(zeroMatchFiles.mcpSemanticKind, "search");
+  assert.deepEqual(zeroMatchFiles.viewPayload, {
+    kind: "search",
+    query: "*.nonexistent",
+    scope: "apps/desktop",
+    totalMatches: 0,
+    totalFiles: 0,
+    groups: [],
+  });
+
+  // 4. metis-search search_files with scope-only input passes SearchToolView gate
+  const scopeOnlySearch = enrichToolCallFields({
+    name: "mcp__metis-search__search_files",
+    rawInput: { path: "packages/protocol" },
+    status: "running",
+  });
+  assert.equal(scopeOnlySearch.mcpServer, "metis-search");
+  assert.equal(scopeOnlySearch.mcpSemanticKind, "search");
+  assert.equal(scopeOnlySearch.viewPayload?.kind, "search");
+
+  // 5. metis-terminal run_command stays on rich execute TerminalToolCard payload (direct & lazy)
+  const directRunCmd = enrichToolCallFields({
+    name: "mcp_metis_terminal_run_command",
+    rawInput: {
+      command: "pnpm --filter @metis/desktop test",
+      cwd: "/work/metis",
+      wait_ms: 5000,
+    },
+    rawOutput: {
+      task_id: "term-1",
+      status: "completed",
+      exit_code: 0,
+      stdout: "PASS all tests\n",
+      stderr: "",
+    },
+    status: "done",
+  });
+  assert.equal(directRunCmd.toolKind, "mcp");
+  assert.equal(directRunCmd.mcpServer, "metis-terminal");
+  assert.equal(directRunCmd.mcpTool, "run_command");
+  assert.equal(directRunCmd.mcpSemanticKind, "execute");
+  assert.equal(directRunCmd.command, "pnpm --filter @metis/desktop test");
+  assert.equal(directRunCmd.viewPayload?.kind, "execute");
+  if (directRunCmd.viewPayload?.kind === "execute") {
+    assert.equal(
+      directRunCmd.viewPayload.command,
+      "pnpm --filter @metis/desktop test",
+    );
+    assert.equal(directRunCmd.viewPayload.cwd, "/work/metis");
+    assert.equal(directRunCmd.viewPayload.exitCode, 0);
+    assert.equal(directRunCmd.viewPayload.stdout, "PASS all tests\n");
+  }
+
+  const lazyRunCmd = enrichToolCallFields({
+    name: "call_mcp_tool",
+    rawInput: {
+      ServerName: "metis-terminal",
+      ToolName: "run_command",
+      Arguments: { command: "git status -s" },
+      toolSummary: "Inspect git working tree",
+    },
+    outputPreview: " M README.md",
+    status: "done",
+  });
+  assert.equal(lazyRunCmd.toolKind, "mcp");
+  assert.equal(lazyRunCmd.mcpServer, "metis-terminal");
+  assert.equal(lazyRunCmd.mcpTool, "run_command");
+  assert.equal(lazyRunCmd.mcpSemanticKind, "execute");
+  assert.equal(lazyRunCmd.command, "git status -s");
+  assert.equal(lazyRunCmd.viewPayload?.kind, "execute");
+  if (lazyRunCmd.viewPayload?.kind === "execute") {
+    assert.equal(lazyRunCmd.viewPayload.command, "git status -s");
+    assert.equal(lazyRunCmd.viewPayload.brief, "Inspect git working tree");
+    assert.equal(lazyRunCmd.viewPayload.combined, " M README.md");
+  }
+
+  // 6. metis-terminal task_list MUST classify as mcpSemanticKind='execute' (NEVER 'todo')
+  const termTaskList = enrichToolCallFields({
+    name: "mcp_metis_terminal_task_list",
+    toolKind: "todo",
+    rawInput: { include_completed: true },
+    outputPreview: JSON.stringify({
+      tasks: [{ task_id: "term-1", command: "pnpm dev", status: "running" }],
+    }),
+    status: "done",
+  });
+  assert.equal(termTaskList.toolKind, "mcp");
+  assert.equal(termTaskList.mcpServer, "metis-terminal");
+  assert.equal(termTaskList.mcpTool, "task_list");
+  assert.equal(termTaskList.mcpSemanticKind, "execute");
+  assert.equal(termTaskList.viewPayload?.kind, "mcp");
+  if (termTaskList.viewPayload?.kind === "mcp") {
+    assert.equal(termTaskList.viewPayload.server, "metis-terminal");
+    assert.equal(termTaskList.viewPayload.tool, "task_list");
+    assert.deepEqual(termTaskList.viewPayload.args, { include_completed: true });
+  }
+
+  // 7. metis-terminal task_output & task_control classify cleanly as execute MCP calls without fake commands
+  const termTaskOutput = enrichToolCallFields({
+    name: "mcp__metis-terminal__task_output",
+    rawInput: { task_id: "term-1", offset: 0, limit_bytes: 4096, tail: true },
+    outputPreview: "server listening on :3000\n",
+    status: "done",
+  });
+  assert.equal(termTaskOutput.toolKind, "mcp");
+  assert.equal(termTaskOutput.mcpServer, "metis-terminal");
+  assert.equal(termTaskOutput.mcpTool, "task_output");
+  assert.equal(termTaskOutput.mcpSemanticKind, "execute");
+  assert.equal(termTaskOutput.command, undefined);
+  assert.equal(termTaskOutput.viewPayload?.kind, "mcp");
+
+  const termTaskControl = enrichToolCallFields({
+    name: "call_mcp_tool",
+    rawInput: {
+      ServerName: "metis-terminal",
+      ToolName: "task_control",
+      Arguments: { task_id: "term-1", action: "kill" },
+    },
+    outputPreview: '{"task_id":"term-1","killed":true}',
+    status: "done",
+  });
+  assert.equal(termTaskControl.toolKind, "mcp");
+  assert.equal(termTaskControl.mcpServer, "metis-terminal");
+  assert.equal(termTaskControl.mcpTool, "task_control");
+  assert.equal(termTaskControl.mcpSemanticKind, "execute");
+  assert.equal(termTaskControl.command, undefined);
+  assert.equal(termTaskControl.viewPayload?.kind, "mcp");
+
+  // 8. runtime-events diffRevision gating: metis-search + read-only metis-terminal skip refresh, run_command refreshes
+  const sessionId = "acp-phase2b-1";
+  const state = makeTestState(sessionId, "acp:agy");
+  const diffKey = diffRevisionKey("local", "/work/metis");
+
+  applyMetisSessionEventsToDesktopState(state, "local", {
+    sessionId,
+    protocol: "acp",
+    lastSeq: 3,
+    hasMore: false,
+    events: [
+      {
+        seq: 1,
+        sessionId,
+        protocol: "acp",
+        timestampMs: 1_000,
+        kind: "tool_call",
+        callId: "p2b-search-1",
+        name: "mcp_metis_search_search_files",
+        rawInput: { pattern: "*.ts", path: "src" },
+        outputPreview: '{"files":[]}',
+        status: "done",
+      },
+      {
+        seq: 2,
+        sessionId,
+        protocol: "acp",
+        timestampMs: 1_100,
+        kind: "tool_call",
+        callId: "p2b-task-list-1",
+        name: "mcp_metis_terminal_task_list",
+        rawInput: { include_completed: true },
+        outputPreview: '{"tasks":[]}',
+        status: "done",
+      },
+      {
+        seq: 3,
+        sessionId,
+        protocol: "acp",
+        timestampMs: 1_200,
+        kind: "tool_call",
+        callId: "p2b-task-out-1",
+        name: "mcp_metis_terminal_task_output",
+        rawInput: { task_id: "t-1" },
+        outputPreview: "ok",
+        status: "done",
+      },
+    ],
+  });
+  assert.equal(state.diffRevisionByCwd?.[diffKey] ?? 0, 0);
+
+  applyMetisSessionEventsToDesktopState(state, "local", {
+    sessionId,
+    protocol: "acp",
+    lastSeq: 4,
+    hasMore: false,
+    events: [
+      {
+        seq: 4,
+        sessionId,
+        protocol: "acp",
+        timestampMs: 1_300,
+        kind: "tool_call",
+        callId: "p2b-run-1",
+        name: "mcp_metis_terminal_run_command",
+        rawInput: { command: "touch hello.txt" },
+        outputPreview: "",
+        status: "done",
+      },
+    ],
+  });
+  assert.equal(state.diffRevisionByCwd?.[diffKey], 1);
+  const runTool = state.messagesBySession[sessionId]?.[0]?.toolCalls?.[3];
+  assert.equal(runTool?.mcpServer, "metis-terminal");
+  assert.equal(runTool?.mcpTool, "run_command");
+  assert.equal(runTool?.mcpSemanticKind, "execute");
+  assert.equal(runTool?.viewPayload?.kind, "execute");
+});
+
+test("Phase 2B M8 parity: metis-search groups/files JSON envelopes and metis-terminal run_command JSON unwrapping", () => {
+  // 1. metis-search/search_content returning structured `groups` (plus query/scope/truncated from JSON output alone)
+  const groupedSearch = enrichToolCallFields({
+    name: "mcp_metis_search_search_content",
+    outputPreview: JSON.stringify({
+      query: "ProjectEnvResolver",
+      scope: "packages/agent-server",
+      groups: [
+        {
+          path: "packages/agent-server/src/project-env-resolver.ts",
+          matches: [
+            { line: 120, text: "export class ProjectEnvResolver {" },
+            { line: 894, text: "async resolveProjectEnv(" },
+          ],
+        },
+      ],
+      truncated: true,
+    }),
+    status: "done",
+  });
+  assert.equal(groupedSearch.toolKind, "mcp");
+  assert.equal(groupedSearch.mcpServer, "metis-search");
+  assert.equal(groupedSearch.mcpTool, "search_content");
+  assert.equal(groupedSearch.mcpSemanticKind, "search");
+  assert.deepEqual(groupedSearch.viewPayload, {
+    kind: "search",
+    query: "ProjectEnvResolver",
+    scope: "packages/agent-server",
+    totalMatches: 2,
+    totalFiles: 1,
+    truncated: true,
+    groups: [
+      {
+        path: "packages/agent-server/src/project-env-resolver.ts",
+        matches: [
+          { line: 120, text: "export class ProjectEnvResolver {" },
+          { line: 894, text: "async resolveProjectEnv(" },
+        ],
+      },
+    ],
+  });
+
+  // 2. metis-search/search_content returning empty `groups: []` MUST stay empty structured groups
+  //    (never fall through to raw JSON text lines!)
+  const emptyGroupsSearch = enrichToolCallFields({
+    name: "mcp__metis-search__search_content",
+    outputPreview: JSON.stringify({
+      query: "never_matched_symbol",
+      scope: "apps/desktop",
+      groups: [],
+      truncated: false,
+    }),
+    status: "done",
+  });
+  assert.deepEqual(emptyGroupsSearch.viewPayload, {
+    kind: "search",
+    query: "never_matched_symbol",
+    scope: "apps/desktop",
+    totalMatches: 0,
+    totalFiles: 0,
+    groups: [],
+  });
+
+  // 3. metis-search/search_files returning structured `files` with query/scope from output JSON
+  const filesSearch = enrichToolCallFields({
+    name: "mcp_metis_search_search_files",
+    outputPreview: JSON.stringify({
+      pattern: "*.test.ts",
+      path: "packages/agent-base",
+      files: ["packages/agent-base/test/index.test.ts"],
+      truncated: false,
+    }),
+    status: "done",
+  });
+  assert.deepEqual(filesSearch.viewPayload, {
+    kind: "search",
+    query: "*.test.ts",
+    scope: "packages/agent-base",
+    totalMatches: 0,
+    totalFiles: 1,
+    groups: [
+      {
+        path: "packages/agent-base/test/index.test.ts",
+        matches: [],
+      },
+    ],
+  });
+
+  // 4. metis-terminal/run_command JSON result envelope unwraps cleanly into TerminalToolCard payload
+  //    even when rawInput is absent on the completion event (and never renders raw JSON as combined output)
+  const unwrappedRunCmd = enrichToolCallFields({
+    name: "mcp_metis_terminal_run_command",
+    outputPreview: JSON.stringify({
+      taskId: "term-42",
+      status: "completed",
+      command: "pnpm --filter @metis/agent-base test",
+      cwd: "/work/metis",
+      exitCode: 0,
+      output: "ok 1 - all tests passed\n",
+      truncated: true,
+    }),
+    status: "done",
+  });
+  assert.equal(unwrappedRunCmd.toolKind, "mcp");
+  assert.equal(unwrappedRunCmd.mcpServer, "metis-terminal");
+  assert.equal(unwrappedRunCmd.mcpTool, "run_command");
+  assert.equal(unwrappedRunCmd.mcpSemanticKind, "execute");
+  assert.deepEqual(unwrappedRunCmd.viewPayload, {
+    kind: "execute",
+    command: "pnpm --filter @metis/agent-base test",
+    cwd: "/work/metis",
+    exitCode: 0,
+    combined: "ok 1 - all tests passed\n",
+    truncated: true,
+  });
+
+  // 5. metis-terminal/run_command JSON envelope with `outputTail` and empty `output` does not leak raw JSON
+  const outputTailRunCmd = enrichToolCallFields({
+    name: "mcp__metis-terminal__run_command",
+    rawInput: { command: "pnpm dev" },
+    outputPreview: JSON.stringify({
+      taskId: "term-43",
+      command: "pnpm dev",
+      cwd: "/work/metis",
+      exitCode: null,
+      outputTail: "listening on 127.0.0.1:4780\n",
+      truncated: false,
+    }),
+    status: "running",
+  });
+  assert.deepEqual(outputTailRunCmd.viewPayload, {
+    kind: "execute",
+    command: "pnpm dev",
+    cwd: "/work/metis",
+    combined: "listening on 127.0.0.1:4780\n",
+  });
+
+  const emptyOutputRunCmd = enrichToolCallFields({
+    name: "mcp__metis-terminal__run_command",
+    rawInput: { command: "true" },
+    outputPreview: JSON.stringify({
+      taskId: "term-44",
+      command: "true",
+      cwd: "/work/metis",
+      exitCode: 0,
+      output: "",
+      truncated: false,
+    }),
+    status: "done",
+  });
+  assert.deepEqual(emptyOutputRunCmd.viewPayload, {
+    kind: "execute",
+    command: "true",
+    cwd: "/work/metis",
+    exitCode: 0,
+  });
+
+  // 6. metis-terminal task_output/task_control/task_list JSON envelopes containing `command`
+  //    MUST NOT fabricate a TerminalToolCard execute payload!
+  const taskOutputEnvelope = enrichToolCallFields({
+    name: "mcp_metis_terminal_task_output",
+    rawInput: { task_id: "term-42" },
+    outputPreview: JSON.stringify({
+      taskId: "term-42",
+      command: "pnpm test",
+      cwd: "/work/metis",
+      exitCode: 0,
+      output: "PASS\n",
+      truncated: false,
+    }),
+    status: "done",
+  });
+  assert.equal(taskOutputEnvelope.mcpSemanticKind, "execute");
+  assert.equal(taskOutputEnvelope.command, undefined);
+  assert.equal(taskOutputEnvelope.viewPayload?.kind, "mcp");
+
+  const taskControlEnvelope = enrichToolCallFields({
+    name: "mcp_metis_terminal_task_control",
+    rawInput: { task_id: "term-42", action: "kill" },
+    outputPreview: JSON.stringify({
+      taskId: "term-42",
+      command: "pnpm dev",
+      killed: true,
+    }),
+    status: "done",
+  });
+  assert.equal(taskControlEnvelope.mcpSemanticKind, "execute");
+  assert.equal(taskControlEnvelope.command, undefined);
+  assert.equal(taskControlEnvelope.viewPayload?.kind, "mcp");
+});

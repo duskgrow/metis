@@ -5,8 +5,11 @@ import {
   LAZY_MCP_DISPATCHER_NAMES,
   MCP_SYNTHETIC_INPUT_KEYS,
   METIS_MCP_SEMANTIC_KINDS,
+  METIS_SEARCH_MCP_SERVER,
+  METIS_TERMINAL_MCP_SERVER,
   METIS_TOOL_KINDS,
   RAW_TOOL_KIND_ALIASES,
+  SEARCH_TOOL_NAMES,
   classifyMcpSemanticKind,
   classifyMcpToolAccess,
   classifyMetisToolKind,
@@ -15,6 +18,8 @@ import {
   extractToolCommand,
   isFileModifyingToolName,
   isLazyMcpToolName,
+  isMetisSearchMcpServer,
+  isMetisTerminalMcpServer,
   isSubagentToolName,
   mapDshPermissionPreset,
   normalizeSubagentMode,
@@ -209,7 +214,13 @@ describe('@metis/protocol/runtime SSOT tool metadata & helpers', () => {
   it('classifies lazy MCP dispatchers and all MCP tool forms as mcp even with rawKind execute', () => {
     assert.equal(LAZY_MCP_DISPATCHER_NAMES.has('call_mcp_tool'), true)
     assert.equal(LAZY_MCP_DISPATCHER_NAMES.has('mcp_call_tool'), true)
-    assert.deepEqual(BUILTIN_KNOWN_MCP_SERVERS, ['metis-work'])
+    assert.equal(METIS_TERMINAL_MCP_SERVER, 'metis-terminal')
+    assert.equal(METIS_SEARCH_MCP_SERVER, 'metis-search')
+    assert.deepEqual(BUILTIN_KNOWN_MCP_SERVERS, [
+      'metis-work',
+      'metis-terminal',
+      'metis-search',
+    ])
     assert.deepEqual(
       [...MCP_SYNTHETIC_INPUT_KEYS].sort(),
       ['ToolSummary', 'toolSummary', 'tool_summary'],
@@ -764,5 +775,215 @@ describe('@metis/protocol/runtime SSOT tool metadata & helpers', () => {
     assert.equal(roundTripped.toolKind, 'mcp')
     assert.equal(roundTripped.mcpServer, 'metis-work')
     assert.equal(roundTripped.mcpTool, 'work_query')
+  })
+
+  it('classifies metis-terminal and metis-search MCP servers, tools, access classes, and file-modification rules', () => {
+    // Helper matching (case-insensitive, hyphen & underscore variants)
+    assert.equal(isMetisTerminalMcpServer('metis-terminal'), true)
+    assert.equal(isMetisTerminalMcpServer('metis_terminal'), true)
+    assert.equal(isMetisTerminalMcpServer('METIS-TERMINAL'), true)
+    assert.equal(isMetisTerminalMcpServer('  Metis_Terminal  '), true)
+    assert.equal(isMetisTerminalMcpServer('metis-terminal-extra'), false)
+    assert.equal(isMetisTerminalMcpServer('metis-work'), false)
+    assert.equal(isMetisTerminalMcpServer(''), false)
+    assert.equal(isMetisTerminalMcpServer(undefined), false)
+
+    assert.equal(isMetisSearchMcpServer('metis-search'), true)
+    assert.equal(isMetisSearchMcpServer('metis_search'), true)
+    assert.equal(isMetisSearchMcpServer('METIS_SEARCH'), true)
+    assert.equal(isMetisSearchMcpServer('  Metis-Search  '), true)
+    assert.equal(isMetisSearchMcpServer('metis-search-v2'), false)
+    assert.equal(isMetisSearchMcpServer('metis-work'), false)
+    assert.equal(isMetisSearchMcpServer(''), false)
+    assert.equal(isMetisSearchMcpServer(undefined), false)
+
+    // search_content is in canonical SEARCH_TOOL_NAMES
+    assert.equal(SEARCH_TOOL_NAMES.has('search_content'), true)
+    assert.equal(classifyMetisToolKind({ name: 'search_content' }), 'search')
+    assert.equal(
+      classifyMcpSemanticKind({ mcpServer: 'third-party-search', mcpTool: 'search_content' }),
+      'search',
+    )
+
+    // Built-in prefix disambiguation & canonicalization without explicit knownMcpServers
+    assert.deepEqual(parseMcpToolCall({ name: 'mcp_metis_terminal_task_list' }), {
+      isMcp: true,
+      isLazyCall: false,
+      mcpServer: 'metis-terminal',
+      mcpTool: 'task_list',
+    })
+    assert.deepEqual(parseMcpToolCall({ name: 'mcp__metis_terminal__run_command' }), {
+      isMcp: true,
+      isLazyCall: false,
+      mcpServer: 'metis-terminal',
+      mcpTool: 'run_command',
+    })
+    assert.deepEqual(parseMcpToolCall({ name: 'mcp_metis_search_search_content' }), {
+      isMcp: true,
+      isLazyCall: false,
+      mcpServer: 'metis-search',
+      mcpTool: 'search_content',
+    })
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'call_mcp_tool',
+        rawInput: {
+          ServerName: 'metis_terminal',
+          ToolName: 'task_list',
+          Arguments: { status: 'running' },
+        },
+      }),
+      {
+        isMcp: true,
+        isLazyCall: true,
+        mcpServer: 'metis-terminal',
+        mcpTool: 'task_list',
+        unwrappedInput: { status: 'running' },
+      },
+    )
+
+    // metis-terminal semantic kinds: all 4 tools classify as 'execute', NEVER 'todo'!
+    for (const server of ['metis-terminal', 'metis_terminal', 'METIS-TERMINAL']) {
+      for (const tool of ['run_command', 'task_output', 'task_list', 'task_control']) {
+        const semanticKind = classifyMcpSemanticKind({ mcpServer: server, mcpTool: tool })
+        assert.equal(
+          semanticKind,
+          'execute',
+          `Expected ${server}.${tool} to classify as execute, got ${String(semanticKind)}`,
+        )
+        assert.notEqual(semanticKind, 'todo')
+      }
+    }
+    // Even if rawKind is 'todo' or 'other', metis-terminal task_list still classifies as 'execute'
+    assert.equal(
+      classifyMcpSemanticKind({
+        mcpServer: 'metis-terminal',
+        mcpTool: 'task_list',
+        rawKind: 'todo',
+      }),
+      'execute',
+    )
+    // Generic third-party task_list STILL classifies as 'todo' (no regression!)
+    assert.equal(
+      classifyMcpSemanticKind({ mcpServer: 'third-party-tasks', mcpTool: 'task_list' }),
+      'todo',
+    )
+    assert.equal(classifyMcpSemanticKind({ mcpTool: 'task_list' }), 'todo')
+    assert.equal(classifyMetisToolKind({ name: 'task_list' }), 'todo')
+
+    // metis-search semantic kinds
+    for (const server of ['metis-search', 'metis_search', 'METIS-SEARCH']) {
+      assert.equal(
+        classifyMcpSemanticKind({ mcpServer: server, mcpTool: 'search_files' }),
+        'search',
+      )
+      assert.equal(
+        classifyMcpSemanticKind({
+          mcpServer: server,
+          mcpTool: 'search_content',
+          rawKind: 'execute',
+        }),
+        'search',
+      )
+    }
+
+    // Fail-closed access classification for metis-terminal and metis-search
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis-terminal', mcpTool: 'run_command' }),
+      'write',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis_terminal', mcpTool: 'task_control' }),
+      'write',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis-terminal', mcpTool: 'task_output' }),
+      'read',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis_terminal', mcpTool: 'task_list' }),
+      'read',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis-terminal', mcpTool: 'unknown_tool' }),
+      'unknown',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis-search', mcpTool: 'search_files' }),
+      'read',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis_search', mcpTool: 'search_content' }),
+      'read',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'metis-search', mcpTool: 'unknown_tool' }),
+      'unknown',
+    )
+    // Unannotated third-party tools still fail closed to 'unknown'
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'third-party', mcpTool: 'search_content' }),
+      'unknown',
+    )
+    assert.equal(
+      classifyMcpToolAccess({ mcpServer: 'third-party', mcpTool: 'task_list' }),
+      'unknown',
+    )
+
+    // File-modification consistency: read-only metis-terminal/metis-search tools do not trigger false git refreshes
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis-terminal',
+        mcpTool: 'run_command',
+        mcpSemanticKind: 'execute',
+      }),
+      true,
+    )
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis-terminal',
+        mcpTool: 'task_control',
+        mcpSemanticKind: 'execute',
+      }),
+      true,
+    )
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis-terminal',
+        mcpTool: 'task_control',
+      }),
+      true,
+    )
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis-terminal',
+        mcpTool: 'task_output',
+        mcpSemanticKind: 'execute',
+      }),
+      false,
+    )
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis_terminal',
+        mcpTool: 'task_list',
+        mcpSemanticKind: 'execute',
+      }),
+      false,
+    )
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis-search',
+        mcpTool: 'search_files',
+        mcpSemanticKind: 'search',
+      }),
+      false,
+    )
+    assert.equal(
+      isFileModifyingToolName('call_mcp_tool', 'mcp', {
+        mcpServer: 'metis_search',
+        mcpTool: 'search_content',
+      }),
+      false,
+    )
   })
 })

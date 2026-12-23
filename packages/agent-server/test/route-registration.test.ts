@@ -9,21 +9,27 @@ import test from 'node:test'
 import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
 import {
   ACP_ROUTES,
+  INTERNAL_CAPABILITIES_BASE_PATH,
   MAX_WORK_HTTP_BODY_BYTES,
   METIS_RUNTIME_ROUTES,
   METIS_WORK_ROUTES,
   WORKSPACE_FILE_PATH,
   apply,
-} from '../dist/index.js'
+} from '../src/index.ts'
 
 test('apply registers every ACP, Metis host runtime, and Metis Work route lazily without opening SQLite', () => {
   const dir = mkdtempSync(join(tmpdir(), 'metis-acp-route-reg-'))
   const previousHome = process.env.METIS_HOME
   process.env.METIS_HOME = dir
   const registered = new Map<string, readonly string[]>()
+  const webServerRoutes: Array<{ readonly kind: string; readonly path: string }> = []
   const disposers: Array<() => void> = []
   const ctx = {
-    webServer: { register: () => {} },
+    webServer: {
+      register: (route: { kind: string; path: string }) => {
+        webServerRoutes.push({ kind: route.kind, path: route.path })
+      },
+    },
     connection: {
       fetch: {
         register: (route: { path: string; methods: readonly string[] }) => {
@@ -59,12 +65,13 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
         `missing fetch route registration for ${path}`,
       )
     }
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 27)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 28)
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engines), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.quotas), ['GET', 'POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.mcpCatalog), ['GET', 'POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.roles), ['GET', 'PUT', 'DELETE'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.permissionsBaseline), ['GET', 'PUT'])
+    assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.envSettings), ['GET', 'PUT'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engineAuthStatus), ['GET'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engineAuthenticate), ['POST'])
     assert.deepEqual(registered.get(METIS_RUNTIME_ROUTES.engineLogout), ['POST'])
@@ -124,14 +131,68 @@ test('apply registers every ACP, Metis host runtime, and Metis Work route lazily
     assert.deepEqual(registered.get(METIS_WORK_ROUTES.packs), ['GET', 'POST'])
     assert.deepEqual(registered.get(WORKSPACE_FILE_PATH), ['GET', 'PUT'])
 
-    // Critical lazy-open invariant: apply() must NOT eagerly create ledger.sqlite or Phase 2A dirs
+    // Critical lazy-open invariant: apply() must NOT eagerly create ledger.sqlite or Phase 2A/2B dirs
     assert.equal(existsSync(join(dir, 'work', 'ledger.sqlite')), false)
     assert.equal(existsSync(join(dir, 'roles')), false)
     assert.equal(existsSync(join(dir, 'acp-overlay')), false)
     assert.equal(existsSync(join(dir, 'runtime', 'agy-policies')), false)
     assert.equal(existsSync(join(dir, 'sessions-meta.json')), false)
-    // Verify ctx.metisSessionPolicy is attached for @metis/agent-base
+    assert.equal(existsSync(join(dir, 'host', 'env-settings.json')), false)
+    assert.equal(existsSync(join(dir, 'tmp', 'terminal')), false)
+    // Security invariant (M1): /api/metis/internal/capabilities MUST NOT be registered
+    // on the tunneled webServer or fetch routes (always uses dedicated ephemeral 127.0.0.1:0 listener)
+    assert.equal(
+      webServerRoutes.some((r) => r.path === INTERNAL_CAPABILITIES_BASE_PATH),
+      false,
+      'internal capabilities bridge MUST NOT be mounted on tunneled webServer',
+    )
+    assert.equal(
+      registered.has(INTERNAL_CAPABILITIES_BASE_PATH),
+      false,
+      'internal capabilities bridge MUST NOT be registered on connection.fetch',
+    )
+    // Verify in-process DSH services are attached on plain mock ctx
     assert.equal(typeof (ctx as Record<string, unknown>).metisSessionPolicy, 'object')
+    assert.equal(typeof (ctx as Record<string, unknown>).metisEnvResolver, 'object')
+    assert.equal(typeof (ctx as Record<string, unknown>).metisTerminalService, 'object')
+  } finally {
+    for (const dispose of disposers) dispose()
+    if (previousHome === undefined) delete process.env.METIS_HOME
+    else process.env.METIS_HOME = previousHome
+    safeRemoveTree(dir)
+  }
+})
+
+test('apply registers metisEnvResolver, metisTerminalService, and metisSessionPolicy via Cordis ctx.provide when available', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'metis-cordis-provide-'))
+  const previousHome = process.env.METIS_HOME
+  process.env.METIS_HOME = dir
+  const provided = new Map<string, unknown>()
+  const disposers: Array<() => void> = []
+  const ctx = {
+    provide: (name: string, value: unknown) => {
+      provided.set(name, value)
+      return () => {
+        provided.delete(name)
+      }
+    },
+    webServer: { register: () => {} },
+    connection: {
+      fetch: {
+        register: () => {},
+      },
+    },
+    effect: (fn: () => unknown) => {
+      const dispose = fn()
+      if (typeof dispose === 'function') disposers.push(dispose as () => void)
+    },
+  }
+
+  try {
+    apply(ctx, {})
+    assert.equal(typeof provided.get('metisSessionPolicy'), 'object')
+    assert.equal(typeof provided.get('metisEnvResolver'), 'object')
+    assert.equal(typeof provided.get('metisTerminalService'), 'object')
   } finally {
     for (const dispose of disposers) dispose()
     if (previousHome === undefined) delete process.env.METIS_HOME

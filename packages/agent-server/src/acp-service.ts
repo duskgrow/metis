@@ -18,8 +18,11 @@ import {
   escapeGlobLiteral,
   isLazyMcpToolName,
   isMcpPrefixedToolName,
+  isMetisSearchMcpServer,
+  isMetisTerminalMcpServer,
   isSubagentToolName,
   isValidRoleId,
+  parseMcpToolCall,
   parseMetisCompactionStatus,
   parseMetisElicitationAction,
   parseMetisNoticeSeverity,
@@ -29,7 +32,9 @@ import {
   parseMetisPromptContentParts,
   parseMetisSessionArtifactKind,
   parseMetisSessionArtifactSource,
+  parseMetisToolViewPayload,
   sanitizeExternalElicitationUrl,
+  stripMcpSyntheticInputKeys,
   type HostAuthTerminalResponse,
   type HostEngineAuthAccount,
   type HostEngineAuthMethod,
@@ -56,6 +61,7 @@ import {
   type MetisSessionArtifact,
   type MetisSessionArtifactContent,
   type MetisSessionGrant,
+  type MetisToolViewPayload,
   type ProviderQuotaSnapshot,
   type QuotaErrorCode,
   type QuotaSnapshotStatus,
@@ -94,7 +100,27 @@ import {
   parseHostPermissionMode,
   type HostPermissionMode,
 } from './permission-policy.ts'
-import type { AgyRoleCompiler, CompiledAgyRole } from './agy-role-compiler.ts'
+import {
+  shouldAttachMetisSearch,
+  shouldAttachMetisTerminal,
+  type AgyBackendMode,
+  type AgyRoleCompiler,
+  type CompiledAgyRole,
+} from './agy-role-compiler.ts'
+import {
+  buildCapabilityMcpServerConfig,
+  computeCapabilityArgsDigest,
+  type ApprovalTicketLevel,
+  type InternalCapabilityBridge,
+  type InternalCapabilityScope,
+  type InternalCapabilityServerName,
+} from './internal-capability-bridge.ts'
+import { getCapabilityMcpToolsByteSize } from './metis-capability-mcp-shim.ts'
+import type {
+  MetisTerminalOutputChunkEvent,
+  MetisTerminalService,
+} from './metis-terminal-service.ts'
+import type { ProjectEnvResolver } from './project-env-resolver.ts'
 import type { MetisRoleRegistry } from './roles.ts'
 import type { MetisSessionPolicyRegistry } from './session-policy-registry.ts'
 import {
@@ -407,6 +433,9 @@ export interface AcpArtifactUpdateSessionEvent {
 export interface AcpEnrichedToolCallSnapshot extends AcpToolCallSnapshot {
   readonly originChildSessionId?: string
   readonly delegatedChildSessionId?: string
+  readonly cwd?: string
+  readonly outputTail?: string
+  readonly viewPayload?: MetisToolViewPayload
 }
 
 export interface AcpMessageChunkSessionEvent {
@@ -589,6 +618,18 @@ export interface MetisAcpServiceOptions {
   readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
   /** Optional uniform AGY role compiler for `--agent` + PreToolUse hook policy generation. */
   readonly agyRoleCompiler?: AgyRoleCompiler
+  /** Optional Phase 2B host project environment resolver (injected ONLY into external stdio MCP specs). */
+  readonly projectEnvResolver?: ProjectEnvResolver
+  /** Optional Phase 2B loopback internal capability bridge for `metis-terminal` / `metis-search`. */
+  readonly internalCapabilityBridge?: InternalCapabilityBridge
+  /** Optional Phase 2B host terminal service for session task cleanup on archive/delete/reap/dispose. */
+  readonly metisTerminalService?: MetisTerminalService
+  /** Phase 2B terminal backend mode (`'native'` default for backward-compat unit tests; `'metis-mcp'` in host server). */
+  readonly terminalBackend?: AgyBackendMode
+  /** Optional callback returning the preferred loopback HTTP origin of the host web server. */
+  readonly getPreferredLoopbackOrigin?: () => string | undefined
+  /** Optional platform override for deterministic unit tests (defaults to `process.platform`). */
+  readonly platform?: NodeJS.Platform
   readonly probeClient?: (
     driver: AcpEngineDriver,
     commandOverride?: string,
@@ -621,15 +662,30 @@ interface EngineRuntimeCache {
   verificationUrl?: string
 }
 
+interface CapabilityApprovalTicketRef {
+  readonly server: InternalCapabilityServerName
+  readonly tool: string
+  readonly argsDigest: string
+}
+
+interface ActiveMcpTerminalCallEntry {
+  readonly toolCallId: string
+  command?: string
+  readonly startedAt: number
+  taskId?: string
+}
+
 interface PendingPermissionEntry {
   readonly view: AcpPendingPermissionView
   readonly grantKey?: string
   readonly strict?: boolean
+  readonly policyDecision: ApprovalTicketLevel
   readonly capability?: MetisCapabilityId
   readonly scopeKey?: string
   readonly grantLabel?: string
   readonly grantMatch?: MetisPermissionRuleMatch
   readonly roleManaged?: boolean
+  readonly capabilityTicket?: CapabilityApprovalTicketRef
   readonly resolve: (response: AcpPermissionResponse) => void
 }
 
@@ -938,6 +994,9 @@ function mergeToolCallSnapshots(
   }
   if (isChildOriginated) {
     delete base.delegatedChildSessionId
+  }
+  if (next.rawOutput !== undefined && next.viewPayload === undefined) {
+    delete base.viewPayload
   }
   return {
     ...(base as unknown as AcpEnrichedToolCallSnapshot),
@@ -1460,6 +1519,185 @@ function filterMcpSpecsByCapabilities(
     }
     return capabilities.supportsStdioMcp !== false
   })
+}
+
+const MAX_PENDING_MCP_TERMINAL_CHUNKS_PER_SESSION = 16
+const PENDING_MCP_TERMINAL_CHUNK_TTL_MS = 30_000
+const MAX_DETACHED_MCP_TERMINAL_TASK_IDS_PER_SESSION = 128
+const BUILTIN_CAPABILITY_MCP_RESERVED_SCHEMA_BYTES = 2_850
+const PARAMETERLESS_CAPABILITY_TOOLS: ReadonlySet<string> = new Set([
+  'metis-terminal/task_list',
+])
+
+function isBuiltinMetisMcpSpec(spec: AcpMcpServerSpec): boolean {
+  const lowerName = spec.name.trim().toLowerCase()
+  if (
+    lowerName === 'metis-work' ||
+    lowerName === 'metis_work' ||
+    isMetisTerminalMcpServer(lowerName) ||
+    isMetisSearchMcpServer(lowerName) ||
+    lowerName.startsWith('metis-') ||
+    lowerName.startsWith('metis_')
+  ) {
+    return true
+  }
+  if (spec.transport !== 'http' && Array.isArray(spec.env)) {
+    for (const pair of spec.env) {
+      if (
+        pair.name === 'METIS_CAPABILITY_TOKEN' ||
+        pair.name === 'METIS_CAPABILITY_URL'
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function computeProjectEnvDelta(
+  runtimeEnv: NodeJS.ProcessEnv,
+  resolvedEnv: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): ReadonlyArray<{ readonly name: string; readonly value: string }> {
+  const runtimeLookup = new Map<string, string>()
+  for (const [k, v] of Object.entries(runtimeEnv)) {
+    if (typeof v !== 'string') continue
+    runtimeLookup.set(platform === 'win32' ? k.toLowerCase() : k, v)
+  }
+
+  const delta: Array<{ readonly name: string; readonly value: string }> = []
+  for (const [k, v] of Object.entries(resolvedEnv)) {
+    if (k === 'DIRENV_DIFF' || typeof v !== 'string') continue
+    const lookupKey = platform === 'win32' ? k.toLowerCase() : k
+    if (runtimeLookup.get(lookupKey) !== v) {
+      delta.push({ name: k, value: v })
+    }
+  }
+  return delta
+}
+
+function mergeProjectEnvIntoStdioMcpSpec(
+  spec: AcpMcpServerSpec,
+  projectEnvDelta: ReadonlyArray<{ readonly name: string; readonly value: string }>,
+  platform: NodeJS.Platform,
+): AcpMcpServerSpec {
+  if (spec.transport === 'http' || projectEnvDelta.length === 0) {
+    return spec
+  }
+  const merged = new Map<string, { readonly name: string; readonly value: string }>()
+  const keyOf = (name: string): string => (platform === 'win32' ? name.toLowerCase() : name)
+  for (const entry of projectEnvDelta) {
+    if (entry.name === 'DIRENV_DIFF') continue
+    merged.set(keyOf(entry.name), { name: entry.name, value: entry.value })
+  }
+  for (const explicit of spec.env ?? []) {
+    if (explicit.name === 'DIRENV_DIFF') continue
+    merged.set(keyOf(explicit.name), { name: explicit.name, value: explicit.value })
+  }
+  return {
+    ...spec,
+    env: [...merged.values()],
+  }
+}
+
+function extractRawInputRecordForTicket(value: unknown): Record<string, unknown> | undefined {
+  if (isRec(value)) return value
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed)
+        if (isRec(parsed)) return parsed
+      } catch {
+        return undefined
+      }
+    }
+  }
+  return undefined
+}
+
+function extractTaskIdFromUnknownPayload(value: unknown, depth = 0): string | undefined {
+  if (depth > 4 || value === null || value === undefined) return undefined
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        return extractTaskIdFromUnknownPayload(JSON.parse(trimmed), depth + 1)
+      } catch {
+        return undefined
+      }
+    }
+    return undefined
+  }
+  if (isRec(value)) {
+    const direct = optStr(value.taskId) ?? optStr(value.task_id)
+    if (direct) return direct
+    if (value.result !== undefined) {
+      const fromResult = extractTaskIdFromUnknownPayload(value.result, depth + 1)
+      if (fromResult) return fromResult
+    }
+    if (Array.isArray(value.content)) {
+      for (const item of value.content) {
+        if (isRec(item) && typeof item.text === 'string') {
+          const fromText = extractTaskIdFromUnknownPayload(item.text, depth + 1)
+          if (fromText) return fromText
+        }
+      }
+    }
+  }
+  return undefined
+}
+
+function extractCapabilityApprovalTicket(
+  req: Pick<AcpPermissionRequest, 'toolKind' | 'toolName' | 'title' | 'raw'>,
+  knownMcpServers: readonly string[],
+): CapabilityApprovalTicketRef | undefined {
+  const parsed = parseAcpPermissionMcpCall(req, { knownMcpServers })
+  if (!parsed.isMcp || !parsed.mcpTool) return undefined
+  let server: InternalCapabilityServerName | undefined
+  if (isMetisTerminalMcpServer(parsed.mcpServer)) {
+    server = 'metis-terminal'
+  } else if (isMetisSearchMcpServer(parsed.mcpServer)) {
+    server = 'metis-search'
+  }
+  if (!server) return undefined
+
+  const tool = parsed.mcpTool.trim().toLowerCase()
+  if (!tool) return undefined
+
+  let rawArgs: Record<string, unknown> | undefined
+  if (parsed.isLazyCall) {
+    rawArgs = stripMcpSyntheticInputKeys(parsed.unwrappedInput)
+  } else {
+    const raw = isRec(req.raw) ? req.raw : {}
+    const toolCall = isRec(raw.toolCall) ? raw.toolCall : {}
+    const rawInput =
+      toolCall.rawInput !== undefined
+        ? toolCall.rawInput
+        : raw.rawInput !== undefined
+          ? raw.rawInput
+          : undefined
+    rawArgs = stripMcpSyntheticInputKeys(extractRawInputRecordForTicket(rawInput))
+  }
+
+  if (!rawArgs || Object.keys(rawArgs).length === 0) {
+    // Only explicitly parameterless tools (metis-terminal/task_list) may hash `{}`.
+    // Parameterized tools MUST NOT mint wildcard tickets when rawInput is missing or summary-only.
+    if (!PARAMETERLESS_CAPABILITY_TOOLS.has(`${server}/${tool}`)) {
+      return undefined
+    }
+    return {
+      server,
+      tool,
+      argsDigest: computeCapabilityArgsDigest({}),
+    }
+  }
+
+  return {
+    server,
+    tool,
+    argsDigest: computeCapabilityArgsDigest(rawArgs),
+  }
 }
 
 /** Strip raw `env` secrets from `AcpAuthMethod[]` before exposing over HTTP or summaries. */
@@ -2706,12 +2944,25 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   private readonly roleRegistry?: MetisRoleRegistry
   private readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
   private readonly agyRoleCompiler?: AgyRoleCompiler
+  private readonly projectEnvResolver?: ProjectEnvResolver
+  private readonly internalCapabilityBridge?: InternalCapabilityBridge
+  private readonly metisTerminalService?: MetisTerminalService
+  private readonly terminalBackend: AgyBackendMode
+  private readonly getPreferredLoopbackOrigin?: () => string | undefined
+  private readonly platform: NodeJS.Platform
   private runtimeEnvPromise?: Promise<NodeJS.ProcessEnv>
   private readonly engineCache = new Map<string, EngineRuntimeCache>()
   private readonly quotaInFlight = new Map<string, Promise<DriverQuotaProbeOutcome>>()
   private readonly lastQuotaProbeAt = new Map<string, number>()
   private quotaRevision = 0
   private readonly trackedSessions = new Map<string, TrackedSession>()
+  private readonly activeMcpTerminalCalls = new Map<string, ActiveMcpTerminalCallEntry[]>()
+  private readonly pendingMcpTerminalChunks = new Map<
+    string,
+    Map<string, { readonly event: MetisTerminalOutputChunkEvent; readonly bufferedAt: number }>
+  >()
+  private readonly detachedMcpTerminalTaskIds = new Map<string, Set<string>>()
+  private readonly detachPolicyChangeListener?: () => void
   private persistedLoaded = false
   private persistedLoadPromise?: Promise<void>
   private disposed = false
@@ -2762,8 +3013,21 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.roleRegistry = options.roleRegistry
     this.sessionPolicyRegistry = options.sessionPolicyRegistry
     this.agyRoleCompiler = options.agyRoleCompiler
+    this.projectEnvResolver = options.projectEnvResolver
+    this.internalCapabilityBridge = options.internalCapabilityBridge
+    this.metisTerminalService = options.metisTerminalService
+    this.terminalBackend = options.terminalBackend ?? 'native'
+    this.getPreferredLoopbackOrigin = options.getPreferredLoopbackOrigin
+    this.platform = options.platform ?? process.platform
     this.config = this.loadConfig()
     this.persistedLoadPromise = this.loadPersistedSessionsAsync()
+    if (this.sessionPolicyRegistry && this.internalCapabilityBridge) {
+      this.detachPolicyChangeListener = this.sessionPolicyRegistry.addPolicyChangeListener(
+        (sessionId) => {
+          this.internalCapabilityBridge?.clearApprovalTickets(sessionId)
+        },
+      )
+    }
 
     this.authTerminalManager =
       options.authTerminalManager ??
@@ -2797,6 +3061,500 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   /** Return the shared in-process wakeup bus for session event long-polling. */
   getEventBus(): SessionEventBus {
     return this.eventBus
+  }
+
+  /** Return the resolved Metis permission mode for an active tracked ACP session. */
+  getSessionPermissionMode(sessionId: string): HostPermissionMode | undefined {
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) return undefined
+    return this.resolvePermissionMode(tracked)
+  }
+
+  private clearMcpTerminalTracking(sessionId: string): void {
+    this.activeMcpTerminalCalls.delete(sessionId)
+    this.pendingMcpTerminalChunks.delete(sessionId)
+    this.detachedMcpTerminalTaskIds.delete(sessionId)
+  }
+
+  private markDetachedMcpTerminalTaskId(
+    sessionId: string,
+    taskId: string | undefined,
+  ): void {
+    const trimmed = taskId?.trim()
+    if (!trimmed) return
+    let set = this.detachedMcpTerminalTaskIds.get(sessionId)
+    if (!set) {
+      set = new Set<string>()
+      this.detachedMcpTerminalTaskIds.set(sessionId, set)
+    }
+    set.delete(trimmed)
+    set.add(trimmed)
+    while (set.size > MAX_DETACHED_MCP_TERMINAL_TASK_IDS_PER_SESSION) {
+      const oldest = set.values().next().value
+      if (oldest === undefined) break
+      set.delete(oldest)
+    }
+    const pendingMap = this.pendingMcpTerminalChunks.get(sessionId)
+    if (pendingMap) {
+      pendingMap.delete(trimmed)
+      if (pendingMap.size === 0) {
+        this.pendingMcpTerminalChunks.delete(sessionId)
+      }
+    }
+  }
+
+  private isDetachedMcpTerminalTaskId(sessionId: string, taskId: string): boolean {
+    const set = this.detachedMcpTerminalTaskIds.get(sessionId)
+    if (!set || !set.has(taskId)) return false
+    set.delete(taskId)
+    set.add(taskId)
+    return true
+  }
+
+  private async cleanupSessionCapabilities(sessionId: string): Promise<void> {
+    this.clearMcpTerminalTracking(sessionId)
+    this.internalCapabilityBridge?.revokeSessionTokens(sessionId)
+    if (this.metisTerminalService) {
+      try {
+        await this.metisTerminalService.cleanupSession(sessionId)
+      } catch {
+        // Best-effort cleanup of session-owned terminal tasks.
+      }
+    }
+  }
+
+  private recordCapabilityApprovalTicketIfApplicable(
+    sessionId: string,
+    ticket: CapabilityApprovalTicketRef | undefined,
+    approvedLevel: ApprovalTicketLevel,
+  ): void {
+    if (!ticket || !this.internalCapabilityBridge) return
+    this.internalCapabilityBridge.recordApprovalTicket({
+      sessionId,
+      server: ticket.server,
+      tool: ticket.tool,
+      argsDigest: ticket.argsDigest,
+      approvedLevel,
+    })
+  }
+
+  private async prepareLaunchMcpSpecs(params: {
+    readonly sessionId: string
+    readonly driverId: string
+    readonly cwd: string
+    readonly runtimeEnv: NodeJS.ProcessEnv
+    readonly userSpecs?: readonly AcpMcpServerSpec[]
+    readonly capabilities?: AcpAgentCapabilities
+    readonly resolvedRole?: MetisRoleSpec
+  }): Promise<{
+    readonly specs: readonly AcpMcpServerSpec[] | undefined
+    readonly issuedCapabilityToken: boolean
+  }> {
+    const baseSpecs = params.userSpecs ? [...cloneAcpMcpServerSpecs(params.userSpecs)] : []
+    const hasExternalStdio = baseSpecs.some(
+      (spec) => spec.transport !== 'http' && !isBuiltinMetisMcpSpec(spec),
+    )
+
+    let effectiveSpecs: AcpMcpServerSpec[] = baseSpecs
+    if (hasExternalStdio && this.projectEnvResolver) {
+      try {
+        const resolved = await this.projectEnvResolver.resolveProjectEnv({
+          cwd: params.cwd,
+          baseEnv: params.runtimeEnv,
+        })
+        const projectEnvDelta = computeProjectEnvDelta(
+          params.runtimeEnv,
+          resolved.env,
+          this.platform,
+        )
+        if (projectEnvDelta.length > 0) {
+          effectiveSpecs = baseSpecs.map((spec) =>
+            spec.transport !== 'http' && !isBuiltinMetisMcpSpec(spec)
+              ? mergeProjectEnvIntoStdioMcpSpec(spec, projectEnvDelta, this.platform)
+              : spec,
+          )
+        }
+      } catch {
+        // Best-effort project env resolution: never block session startup.
+      }
+    }
+
+    let issuedCapabilityToken = false
+    if (
+      this.terminalBackend === 'metis-mcp' &&
+      this.internalCapabilityBridge &&
+      params.capabilities?.supportsStdioMcp !== false
+    ) {
+      const effectiveRole = params.resolvedRole ?? this.roleRegistry?.getRole('default')
+      const attachTerminal = effectiveRole ? shouldAttachMetisTerminal(effectiveRole) : true
+      const attachSearch = effectiveRole
+        ? shouldAttachMetisSearch(effectiveRole, this.platform)
+        : this.platform === 'win32'
+
+      // Rotate any previously issued tokens for this session on every spawn/respawn.
+      this.internalCapabilityBridge.revokeSessionTokens(params.sessionId)
+
+      const allowedCapabilities: InternalCapabilityScope[] = []
+      if (attachTerminal) allowedCapabilities.push('terminal.exec')
+      if (attachSearch) allowedCapabilities.push('search.code')
+
+      if (allowedCapabilities.length > 0) {
+        let preferredOrigin: string | undefined
+        try {
+          preferredOrigin = this.getPreferredLoopbackOrigin?.()
+        } catch {
+          preferredOrigin = undefined
+        }
+        const baseUrl =
+          await this.internalCapabilityBridge.ensureLoopbackBaseUrl(preferredOrigin)
+        const issued = this.internalCapabilityBridge.issueToken({
+          sessionId: params.sessionId,
+          driverId: params.driverId,
+          cwd: params.cwd,
+          allowedCapabilities,
+        })
+        issuedCapabilityToken = true
+
+        const capabilitySpecs: AcpMcpServerSpec[] = []
+        const appendServer = (server: InternalCapabilityServerName): void => {
+          const cfg = buildCapabilityMcpServerConfig({
+            server,
+            baseUrl,
+            token: issued.token,
+          })
+          capabilitySpecs.push({
+            transport: 'stdio',
+            name: cfg.name,
+            command: cfg.command,
+            args: [...cfg.args],
+            env: Object.entries(cfg.env).map(([name, value]) => ({ name, value })),
+            estimatedSchemaBytes: getCapabilityMcpToolsByteSize(server),
+          })
+        }
+        if (attachTerminal) appendServer('metis-terminal')
+        if (attachSearch) appendServer('metis-search')
+
+        const builtinNames = new Set(capabilitySpecs.map((s) => s.name))
+        effectiveSpecs = [
+          ...effectiveSpecs.filter((spec) => !builtinNames.has(spec.name)),
+          ...capabilitySpecs,
+        ]
+      }
+    }
+
+    return {
+      specs: effectiveSpecs.length > 0 ? effectiveSpecs : undefined,
+      issuedCapabilityToken,
+    }
+  }
+
+  /**
+   * Push a 50ms-throttled live output chunk from `MetisTerminalService` into the
+   * tracked session's event stream for the active `metis-terminal/run_command` call.
+   * Never throws if the session is gone or has no active tool call.
+   */
+  pushLiveMcpTerminalOutput(event: MetisTerminalOutputChunkEvent): void {
+    try {
+      const tracked = this.trackedSessions.get(event.sessionId)
+      if (!tracked) return
+      if (this.isDetachedMcpTerminalTaskId(event.sessionId, event.taskId)) {
+        return
+      }
+
+      const activeList = this.activeMcpTerminalCalls.get(event.sessionId)
+      const matched = this.matchActiveMcpTerminalEntry(activeList, event)
+      if (!matched) {
+        this.bufferPendingMcpTerminalChunk(event)
+        return
+      }
+
+      this.emitLiveMcpTerminalUpdate(tracked, matched, event)
+      if (!event.running) {
+        this.markDetachedMcpTerminalTaskId(event.sessionId, event.taskId)
+        if (activeList) {
+          const idx = activeList.indexOf(matched)
+          if (idx >= 0) activeList.splice(idx, 1)
+          if (activeList.length === 0) {
+            this.activeMcpTerminalCalls.delete(event.sessionId)
+          }
+        }
+      }
+    } catch {
+      // Never throw from live streaming callbacks.
+    }
+  }
+
+  private matchActiveMcpTerminalEntry(
+    activeList: ActiveMcpTerminalCallEntry[] | undefined,
+    event: MetisTerminalOutputChunkEvent,
+  ): ActiveMcpTerminalCallEntry | undefined {
+    if (!activeList || activeList.length === 0) return undefined
+    const byTaskId = activeList.find((entry) => entry.taskId === event.taskId)
+    if (byTaskId) return byTaskId
+
+    const targetCmd = event.command.trim()
+    const byCommand = activeList.find(
+      (entry) =>
+        entry.taskId === undefined &&
+        entry.command !== undefined &&
+        entry.command.trim() === targetCmd,
+    )
+    if (byCommand) {
+      byCommand.taskId = event.taskId
+      return byCommand
+    }
+
+    const unbound = activeList.filter((entry) => entry.taskId === undefined)
+    if (unbound.length === 1 && unbound[0]!.command === undefined) {
+      unbound[0]!.taskId = event.taskId
+      return unbound[0]
+    }
+    return undefined
+  }
+
+  private bufferPendingMcpTerminalChunk(event: MetisTerminalOutputChunkEvent): void {
+    const nowMs = this.now()
+    let sessionMap = this.pendingMcpTerminalChunks.get(event.sessionId)
+    if (!sessionMap) {
+      sessionMap = new Map()
+      this.pendingMcpTerminalChunks.set(event.sessionId, sessionMap)
+    }
+    for (const [taskId, entry] of sessionMap.entries()) {
+      if (nowMs - entry.bufferedAt > PENDING_MCP_TERMINAL_CHUNK_TTL_MS) {
+        sessionMap.delete(taskId)
+      }
+    }
+    sessionMap.delete(event.taskId)
+    sessionMap.set(event.taskId, { event, bufferedAt: nowMs })
+    while (sessionMap.size > MAX_PENDING_MCP_TERMINAL_CHUNKS_PER_SESSION) {
+      const oldest = sessionMap.keys().next().value
+      if (oldest === undefined) break
+      sessionMap.delete(oldest)
+    }
+  }
+
+  private emitLiveMcpTerminalUpdate(
+    tracked: TrackedSession,
+    entry: ActiveMcpTerminalCallEntry,
+    event: MetisTerminalOutputChunkEvent,
+  ): void {
+    let existingEvent: AcpToolCallSessionEvent | undefined
+    for (let i = tracked.events.length - 1; i >= 0; i -= 1) {
+      const ev = tracked.events[i]?.event
+      if (ev?.kind === 'tool_call' && ev.tool.toolCallId === entry.toolCallId) {
+        existingEvent = ev
+        break
+      }
+    }
+    if (!existingEvent) return
+
+    const prevTool = existingEvent.tool
+    const prevTerminal =
+      prevTool.status === 'completed' ||
+      prevTool.status === 'failed' ||
+      prevTool.status === 'cancelled'
+    if (prevTerminal && event.running) {
+      return
+    }
+
+    const nextStatus: AcpToolCallSnapshot['status'] = event.running
+      ? 'in_progress'
+      : event.exitCode === 0
+        ? 'completed'
+        : 'failed'
+    const tailBytes = Buffer.byteLength(event.outputTail, 'utf8')
+    const truncated = event.totalBytes > tailBytes
+    const viewPayload = parseMetisToolViewPayload({
+      kind: 'execute',
+      command: event.command,
+      ...(event.cwd ? { cwd: event.cwd } : {}),
+      ...(event.outputTail.length > 0 ? { combined: event.outputTail } : {}),
+      ...(event.exitCode !== null ? { exitCode: event.exitCode } : {}),
+      ...(truncated ? { truncated: true } : {}),
+    })
+
+    const updatedTool: AcpEnrichedToolCallSnapshot = {
+      ...prevTool,
+      status: nextStatus,
+      textContent: event.outputTail,
+      outputTail: event.outputTail,
+      streaming: event.running,
+      ...(event.cwd ? { cwd: event.cwd } : {}),
+      ...(event.exitCode !== null ? { exitCode: event.exitCode } : {}),
+      ...(truncated ? { truncated: true } : {}),
+      ...(viewPayload ? { viewPayload } : {}),
+    }
+
+    this.appendTrackedEvent(
+      tracked,
+      {
+        kind: 'tool_call',
+        sessionId: existingEvent.sessionId,
+        tool: updatedTool,
+      },
+      this.now(),
+    )
+    this.scheduleSessionFlush(tracked.sessionId)
+  }
+
+  private trackMcpTerminalToolCall(
+    tracked: TrackedSession,
+    event: AcpToolCallSessionEvent,
+    ts: number,
+  ): AcpToolCallSessionEvent {
+    const tool = event.tool
+    const isTerminalStatus =
+      tool.status === 'completed' || tool.status === 'failed' || tool.status === 'cancelled'
+    const existingListBefore = this.activeMcpTerminalCalls.get(tracked.sessionId)
+    const existingEntry = existingListBefore?.find((e) => e.toolCallId === tool.toolCallId)
+
+    const knownMcpServers = normalizeMcpServerNames([
+      ...(tracked.mcpServerNames ?? []),
+      ...(tracked.inlineMcpServers?.map((s) => s.name) ?? []),
+      ...BUILTIN_KNOWN_MCP_SERVERS,
+    ])
+    const parsedMcp = parseMcpToolCall({
+      ...(tool.name ? { name: tool.name } : {}),
+      ...(tool.rawInput !== undefined ? { rawInput: tool.rawInput } : {}),
+      ...(tool._meta !== undefined ? { meta: tool._meta } : {}),
+      knownMcpServers,
+    })
+    const isRunCommandMcp =
+      parsedMcp.isMcp &&
+      isMetisTerminalMcpServer(parsedMcp.mcpServer) &&
+      parsedMcp.mcpTool?.trim().toLowerCase() === 'run_command'
+
+    if (!isRunCommandMcp && !existingEntry) {
+      return event
+    }
+
+    if (isTerminalStatus) {
+      if (existingEntry?.taskId) {
+        this.markDetachedMcpTerminalTaskId(tracked.sessionId, existingEntry.taskId)
+      }
+      const outputTaskId =
+        extractTaskIdFromUnknownPayload(tool.rawOutput) ??
+        extractTaskIdFromUnknownPayload(tool.textContent)
+      if (outputTaskId) {
+        this.markDetachedMcpTerminalTaskId(tracked.sessionId, outputTaskId)
+      }
+      if (existingListBefore) {
+        const filtered = existingListBefore.filter((e) => e.toolCallId !== tool.toolCallId)
+        if (filtered.length === 0) {
+          this.activeMcpTerminalCalls.delete(tracked.sessionId)
+        } else {
+          this.activeMcpTerminalCalls.set(tracked.sessionId, filtered)
+        }
+      }
+      return event
+    }
+
+    const inputRec = parsedMcp.isLazyCall
+      ? parsedMcp.unwrappedInput
+      : stripMcpSyntheticInputKeys(extractRawInputRecordForTicket(tool.rawInput))
+    const command =
+      inputRec && typeof inputRec.command === 'string' && inputRec.command.trim().length > 0
+        ? inputRec.command.trim()
+        : undefined
+
+    let activeList = this.activeMcpTerminalCalls.get(tracked.sessionId)
+    if (!activeList) {
+      activeList = []
+      this.activeMcpTerminalCalls.set(tracked.sessionId, activeList)
+    }
+    let entry = activeList.find((e) => e.toolCallId === tool.toolCallId)
+    if (!entry) {
+      entry = {
+        toolCallId: tool.toolCallId,
+        ...(command ? { command } : {}),
+        startedAt: ts,
+      }
+      activeList.push(entry)
+      while (activeList.length > MAX_TRACKED_TERMINALS_PER_SESSION) {
+        const evicted = activeList.shift()
+        if (evicted?.taskId) {
+          this.markDetachedMcpTerminalTaskId(tracked.sessionId, evicted.taskId)
+        }
+      }
+    } else if (entry.command === undefined && command !== undefined) {
+      entry.command = command
+    }
+
+    // Flush any chunk buffered milliseconds before ACP delivered `tool_call`.
+    const pendingMap = this.pendingMcpTerminalChunks.get(tracked.sessionId)
+    if (pendingMap && pendingMap.size > 0) {
+      let matchedPendingKey: string | undefined
+      let matchedPendingEvent: MetisTerminalOutputChunkEvent | undefined
+      for (const [taskId, pending] of pendingMap.entries()) {
+        if (
+          ts - pending.bufferedAt > PENDING_MCP_TERMINAL_CHUNK_TTL_MS ||
+          this.isDetachedMcpTerminalTaskId(tracked.sessionId, taskId)
+        ) {
+          pendingMap.delete(taskId)
+          continue
+        }
+        if (
+          entry.taskId === taskId ||
+          (command && pending.event.command.trim() === command) ||
+          (!command && entry.command === undefined && pendingMap.size === 1)
+        ) {
+          matchedPendingKey = taskId
+          matchedPendingEvent = pending.event
+          break
+        }
+      }
+      if (matchedPendingKey && matchedPendingEvent) {
+        pendingMap.delete(matchedPendingKey)
+        if (pendingMap.size === 0) {
+          this.pendingMcpTerminalChunks.delete(tracked.sessionId)
+        }
+        entry.taskId = matchedPendingEvent.taskId
+        const tailBytes = Buffer.byteLength(matchedPendingEvent.outputTail, 'utf8')
+        const truncated = matchedPendingEvent.totalBytes > tailBytes
+        const viewPayload = parseMetisToolViewPayload({
+          kind: 'execute',
+          command: matchedPendingEvent.command,
+          ...(matchedPendingEvent.cwd ? { cwd: matchedPendingEvent.cwd } : {}),
+          ...(matchedPendingEvent.outputTail.length > 0
+            ? { combined: matchedPendingEvent.outputTail }
+            : {}),
+          ...(matchedPendingEvent.exitCode !== null
+            ? { exitCode: matchedPendingEvent.exitCode }
+            : {}),
+          ...(truncated ? { truncated: true } : {}),
+        })
+        if (!matchedPendingEvent.running) {
+          this.markDetachedMcpTerminalTaskId(tracked.sessionId, matchedPendingEvent.taskId)
+          const idx = activeList.indexOf(entry)
+          if (idx >= 0) activeList.splice(idx, 1)
+          if (activeList.length === 0) {
+            this.activeMcpTerminalCalls.delete(tracked.sessionId)
+          }
+        }
+        return {
+          ...event,
+          tool: {
+            ...tool,
+            status: matchedPendingEvent.running
+              ? 'in_progress'
+              : matchedPendingEvent.exitCode === 0
+                ? 'completed'
+                : 'failed',
+            textContent: matchedPendingEvent.outputTail,
+            outputTail: matchedPendingEvent.outputTail,
+            streaming: matchedPendingEvent.running,
+            ...(matchedPendingEvent.cwd ? { cwd: matchedPendingEvent.cwd } : {}),
+            ...(matchedPendingEvent.exitCode !== null
+              ? { exitCode: matchedPendingEvent.exitCode }
+              : {}),
+            ...(truncated ? { truncated: true } : {}),
+            ...(viewPayload ? { viewPayload } : {}),
+          },
+        }
+      }
+    }
+
+    return event
   }
 
   /** Record a platform-orchestrated compaction summary rollover event on a tracked session. */
@@ -2900,9 +3658,11 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   }
 
   private async loadRuntimeEnv(): Promise<NodeJS.ProcessEnv> {
-    return resolveHostCommandEnv({
+    const env = await resolveHostCommandEnv({
       userShellPathResolver: this.userShellPathResolver,
     })
+    delete env.DIRENV_DIFF
+    return env
   }
 
   private usesAgyBrainSidecar(tracked: TrackedSession): boolean {
@@ -3610,6 +4370,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     this.persistConfig()
   }
 
+  private resolveEffectiveMaxMcpSchemaBytes(driver: AcpEngineDriver): number | undefined {
+    if (driver.maxMcpSchemaBytes === undefined) return undefined
+    if (this.terminalBackend === 'metis-mcp' && driver.id === 'agy') {
+      return Math.max(
+        0,
+        driver.maxMcpSchemaBytes - BUILTIN_CAPABILITY_MCP_RESERVED_SCHEMA_BYTES,
+      )
+    }
+    return driver.maxMcpSchemaBytes
+  }
+
   /**
    * Return the sanitized host MCP catalog alongside per-engine MCP schema budgets
    * and persisted default server selections.
@@ -3623,9 +4394,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       const defaultServerNames = normalizeMcpServerNames(
         this.config.engines[driver.id]?.defaultMcpServerNames,
       )
+      const effectiveMaxSchemaBytes = this.resolveEffectiveMaxMcpSchemaBytes(driver)
       engines[`acp:${driver.id}`] = {
-        ...(driver.maxMcpSchemaBytes !== undefined
-          ? { maxMcpSchemaBytes: driver.maxMcpSchemaBytes }
+        ...(effectiveMaxSchemaBytes !== undefined
+          ? { maxMcpSchemaBytes: effectiveMaxSchemaBytes }
           : {}),
         defaultServerNames,
       }
@@ -3664,16 +4436,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
 
+    const effectiveMaxSchemaBytes = this.resolveEffectiveMaxMcpSchemaBytes(driver)
     if (
-      driver.maxMcpSchemaBytes !== undefined &&
-      totalEstimatedBytes > driver.maxMcpSchemaBytes
+      effectiveMaxSchemaBytes !== undefined &&
+      totalEstimatedBytes > effectiveMaxSchemaBytes
     ) {
       return {
         ok: false,
         engineId: canonicalId,
         serverNames: deduped,
         totalEstimatedBytes,
-        maxMcpSchemaBytes: driver.maxMcpSchemaBytes,
+        maxMcpSchemaBytes: effectiveMaxSchemaBytes,
         message: '所选 MCP 工具估算体积超出引擎预算上限，请取消部分服务',
       }
     }
@@ -3690,8 +4463,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       engineId: canonicalId,
       serverNames: deduped,
       totalEstimatedBytes,
-      ...(driver.maxMcpSchemaBytes !== undefined
-        ? { maxMcpSchemaBytes: driver.maxMcpSchemaBytes }
+      ...(effectiveMaxSchemaBytes !== undefined
+        ? { maxMcpSchemaBytes: effectiveMaxSchemaBytes }
         : {}),
     }
   }
@@ -4181,6 +4954,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   async reapIdleSessions(): Promise<string[]> {
     const reaped = await this.supervisor.reapIdleSessions()
     for (const key of reaped) {
+      await this.cleanupSessionCapabilities(key)
       const tracked = this.trackedSessions.get(key)
       if (!tracked) continue
       this.cancelPendingInteractions(tracked, { emitEvents: true, note: 'session_reaped' })
@@ -4272,13 +5046,27 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
 
+    const preparedMcp = await this.prepareLaunchMcpSpecs({
+      sessionId: sessionKey,
+      driverId: driver.id,
+      cwd: resolvedCwd,
+      runtimeEnv: env,
+      userSpecs: resolvedMcpSpecs,
+      capabilities: cachedCaps,
+      resolvedRole,
+    })
+    const launchMcpSpecs = preparedMcp.specs
+
     if (
       driver.maxMcpSchemaBytes !== undefined &&
-      resolvedMcpSpecs &&
-      resolvedMcpSpecs.length > 0
+      launchMcpSpecs &&
+      launchMcpSpecs.length > 0
     ) {
-      const budgetCheck = validateMcpBudget(resolvedMcpSpecs, driver.maxMcpSchemaBytes)
+      const budgetCheck = validateMcpBudget(launchMcpSpecs, driver.maxMcpSchemaBytes)
       if (!budgetCheck.ok) {
+        if (preparedMcp.issuedCapabilityToken) {
+          await this.cleanupSessionCapabilities(sessionKey)
+        }
         throw new JsonRpcError(
           -32602,
           `MCP schema budget exceeded for ${driver.id}: ${budgetCheck.totalBytes}B > ${budgetCheck.maxBytes}B`,
@@ -4291,7 +5079,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     let openExtraArgs: readonly string[] | undefined
     let openAdditionalDirs: readonly string[] = normalizedAdditionalDirs
     let openMeta: Readonly<Record<string, unknown>> | undefined
-    const attachedMcpNames = resolvedMcpSpecs?.map((s) => s.name)
+    const attachedMcpNames = launchMcpSpecs?.map((s) => s.name)
     const systemPromptAppend = optStr(params.systemPromptAppend)
 
     if (driver.id === 'agy' && resolvedRole && this.agyRoleCompiler) {
@@ -4301,6 +5089,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           ? { attachedMcpServers: attachedMcpNames }
           : {}),
         ...(systemPromptAppend ? { extraSystemPromptAppend: systemPromptAppend } : {}),
+        platform: this.platform,
       })
       openExtraArgs = compiledAgyRole.extraArgs
       openAdditionalDirs = [
@@ -4316,16 +5105,27 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
 
-    const { session, created } = await this.supervisor.openSession(sessionKey, driver, {
-      cwd: resolvedCwd,
-      ...(openAdditionalDirs.length > 0 ? { additionalDirectories: openAdditionalDirs } : {}),
-      ...(resolvedMcpSpecs && resolvedMcpSpecs.length > 0 ? { mcpServers: resolvedMcpSpecs } : {}),
-      ...(openExtraArgs && openExtraArgs.length > 0 ? { extraArgs: openExtraArgs } : {}),
-      ...(openMeta ? { meta: openMeta } : {}),
-      commandOverride,
-      env,
-      preferredProtocolVersion: cachedVersion,
-    })
+    let session: Awaited<ReturnType<AcpSupervisor['openSession']>>['session']
+    let created: Awaited<ReturnType<AcpSupervisor['openSession']>>['created']
+    try {
+      const opened = await this.supervisor.openSession(sessionKey, driver, {
+        cwd: resolvedCwd,
+        ...(openAdditionalDirs.length > 0 ? { additionalDirectories: openAdditionalDirs } : {}),
+        ...(launchMcpSpecs && launchMcpSpecs.length > 0 ? { mcpServers: launchMcpSpecs } : {}),
+        ...(openExtraArgs && openExtraArgs.length > 0 ? { extraArgs: openExtraArgs } : {}),
+        ...(openMeta ? { meta: openMeta } : {}),
+        commandOverride,
+        env,
+        preferredProtocolVersion: cachedVersion,
+      })
+      session = opened.session
+      created = opened.created
+    } catch (err) {
+      if (preparedMcp.issuedCapabilityToken) {
+        await this.cleanupSessionCapabilities(sessionKey)
+      }
+      throw err
+    }
 
     if (compiledAgyRole) {
       compiledAgyRole.writeSessionPolicy(created.sessionId, resolvedCwd)
@@ -4408,6 +5208,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       if (compiledAgyRole) {
         compiledAgyRole.cleanupSessionPolicy(created.sessionId)
       }
+      await this.cleanupSessionCapabilities(sessionKey)
       this.trackedSessions.delete(sessionKey)
       this.sessionPolicyRegistry?.unbindSession(sessionKey)
       try {
@@ -5073,6 +5874,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
     tracked.permissionMode = mode
     tracked.lastActivityMs = this.now()
+    this.internalCapabilityBridge?.clearApprovalTickets(sessionId)
     await this.ensureEnginePermissionBaseline(tracked)
     this.flushSessionNow(tracked)
     this.eventBus.notify(sessionId)
@@ -5189,32 +5991,46 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const ts = this.now()
     this.restoreTrackedSessionStateAfterAction(tracked, ts)
     tracked.lastActivityMs = ts
+    const selectedOption =
+      !params.cancel && params.optionId
+        ? pending.view.options.find((option) => option.optionId === params.optionId)
+        : undefined
+    const approved =
+      !params.cancel && Boolean(params.optionId) && permissionOptionLooksAllowed(selectedOption)
+
     if (
       params.rememberSession &&
-      !params.cancel &&
-      params.optionId &&
+      approved &&
       pending.strict !== true
     ) {
-      const selectedOption = pending.view.options.find(
-        (option) => option.optionId === params.optionId,
-      )
-      if (permissionOptionLooksAllowed(selectedOption)) {
-        if (pending.roleManaged) {
-          // Only record specifically scoped grants for role-managed sessions;
-          // never fall back to an unscoped blanket capability grant.
-          if (this.sessionPolicyRegistry && pending.capability && pending.grantMatch) {
-            this.sessionPolicyRegistry.addGrant(tracked.sessionId, {
-              capability: pending.capability,
-              scopeKey: pending.scopeKey ?? pending.grantKey ?? pending.capability,
-              label: pending.grantLabel ?? pending.view.title ?? pending.capability,
-              match: pending.grantMatch,
-            })
-          }
-        } else if (pending.grantKey) {
-          this.recordSessionPermissionGrant(tracked, pending.grantKey)
+      if (pending.roleManaged) {
+        // Only record specifically scoped grants for role-managed sessions;
+        // never fall back to an unscoped blanket capability grant.
+        if (this.sessionPolicyRegistry && pending.capability && pending.grantMatch) {
+          this.sessionPolicyRegistry.addGrant(tracked.sessionId, {
+            capability: pending.capability,
+            scopeKey: pending.scopeKey ?? pending.grantKey ?? pending.capability,
+            label: pending.grantLabel ?? pending.view.title ?? pending.capability,
+            match: pending.grantMatch,
+          })
         }
-        this.flushSessionNow(tracked)
+      } else if (pending.grantKey) {
+        this.recordSessionPermissionGrant(tracked, pending.grantKey)
+        this.internalCapabilityBridge?.clearApprovalTickets(tracked.sessionId)
       }
+      this.flushSessionNow(tracked)
+    }
+
+    // Mint an approval ticket ONLY on explicit interactive approval, AFTER any
+    // grant mutation above (so stale tickets are cleared while this approved call runs).
+    if (approved && pending.capabilityTicket) {
+      const approvedLevel: ApprovalTicketLevel =
+        pending.policyDecision === 'ask_strict' ? 'ask_strict' : 'ask'
+      this.recordCapabilityApprovalTicketIfApplicable(
+        tracked.sessionId,
+        pending.capabilityTicket,
+        approvedLevel,
+      )
     }
     const response: AcpPermissionResponse =
       params.cancel || !params.optionId
@@ -5340,6 +6156,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       } catch {
         // Best-effort: release OS cwd handles even if subprocess already exited.
       }
+      await this.cleanupSessionCapabilities(id)
       if (entry.driverId === 'agy' && entry.driverSessionId) {
         this.agyRoleCompiler?.cleanupSessionPolicy(entry.driverSessionId)
       }
@@ -5403,6 +6220,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     await this.ensurePersistedSessionsLoaded()
     const tracked = this.trackedSessions.get(sessionId)
     if (!tracked) {
+      await this.cleanupSessionCapabilities(sessionId)
       this.sessionPolicyRegistry?.clearGrants(sessionId)
       try {
         await this.supervisor.closeSession(sessionId)
@@ -5442,6 +6260,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
       this.sessionPolicyRegistry?.clearGrants(id)
       this.sessionPolicyRegistry?.unbindSession(id)
+      await this.cleanupSessionCapabilities(id)
       this.clearPendingFlush(id)
       this.agyParentLastSyncAt.delete(id)
       this.agyParentSyncInFlight.delete(id)
@@ -5548,13 +6367,36 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
 
+    const effectiveRoleId =
+      tracked.roleId ?? this.sessionPolicyRegistry?.getSessionBinding(sessionId)?.roleId
+    const resolvedRole = effectiveRoleId ? this.roleRegistry?.getRole(effectiveRoleId) : undefined
+    const runtimeEnv = await this.getRuntimeEnv()
+    const preparedForkMcp = await this.prepareLaunchMcpSpecs({
+      sessionId: newSessionId,
+      driverId: driver.id,
+      cwd: resolvedCwd,
+      runtimeEnv,
+      userSpecs: forkedMcpServers,
+      capabilities: forkCapabilities,
+      resolvedRole,
+    })
+    const launchForkMcpServers =
+      preparedForkMcp.specs !== undefined
+        ? preparedForkMcp.specs
+        : forkedMcpServers !== undefined
+          ? forkedMcpServers
+          : undefined
+
     if (
       driver.maxMcpSchemaBytes !== undefined &&
-      forkedMcpServers &&
-      forkedMcpServers.length > 0
+      launchForkMcpServers &&
+      launchForkMcpServers.length > 0
     ) {
-      const budgetCheck = validateMcpBudget(forkedMcpServers, driver.maxMcpSchemaBytes)
+      const budgetCheck = validateMcpBudget(launchForkMcpServers, driver.maxMcpSchemaBytes)
       if (!budgetCheck.ok) {
+        if (preparedForkMcp.issuedCapabilityToken) {
+          await this.cleanupSessionCapabilities(newSessionId)
+        }
         throw new JsonRpcError(
           -32602,
           `MCP schema budget exceeded for ${driver.id}: ${budgetCheck.totalBytes}B > ${budgetCheck.maxBytes}B`,
@@ -5566,19 +6408,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     let compiledAgyRole: CompiledAgyRole | undefined
     let forkAdditionalDirs: readonly string[] = additionalDirectories
     let forkMeta: Readonly<Record<string, unknown>> | undefined
-    const effectiveRoleId =
-      tracked.roleId ?? this.sessionPolicyRegistry?.getSessionBinding(sessionId)?.roleId
-    const resolvedRole = effectiveRoleId ? this.roleRegistry?.getRole(effectiveRoleId) : undefined
     if (driver.id === 'agy' && resolvedRole && this.agyRoleCompiler) {
       compiledAgyRole = this.agyRoleCompiler.compileRole(resolvedRole, {
         ...(this.roleRegistry ? { globalBaseline: this.roleRegistry.getGlobalBaseline() } : {}),
         ...(tracked.model ? { modelId: tracked.model } : {}),
-        ...(forkedMcpServers && forkedMcpServers.length > 0
-          ? { attachedMcpServers: forkedMcpServers.map((s) => s.name) }
+        ...(launchForkMcpServers && launchForkMcpServers.length > 0
+          ? { attachedMcpServers: launchForkMcpServers.map((s) => s.name) }
           : {}),
         ...(tracked.systemPromptAppend
           ? { extraSystemPromptAppend: tracked.systemPromptAppend }
           : {}),
+        platform: this.platform,
       })
       forkAdditionalDirs = [
         compiledAgyRole.overlayDir,
@@ -5593,16 +6433,27 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
 
-    const result = await this.supervisor.forkSession(sessionId, {
-      ...(requestedCursorId ? { cursorId: requestedCursorId } : {}),
-      cwd: resolvedCwd,
-      ...(forkAdditionalDirs.length > 0 ? { additionalDirectories: forkAdditionalDirs } : {}),
-      ...(forkedMcpServers !== undefined ? { mcpServers: forkedMcpServers } : {}),
-      ...(forkMeta ? { meta: forkMeta } : {}),
-      ...(driver.supportsSharedProcess === true ? { newSessionKey: newSessionId } : {}),
-    })
+    let result: Awaited<ReturnType<AcpSupervisor['forkSession']>>
+    try {
+      result = await this.supervisor.forkSession(sessionId, {
+        ...(requestedCursorId ? { cursorId: requestedCursorId } : {}),
+        cwd: resolvedCwd,
+        ...(forkAdditionalDirs.length > 0 ? { additionalDirectories: forkAdditionalDirs } : {}),
+        ...(launchForkMcpServers !== undefined ? { mcpServers: launchForkMcpServers } : {}),
+        ...(forkMeta ? { meta: forkMeta } : {}),
+        ...(driver.supportsSharedProcess === true ? { newSessionKey: newSessionId } : {}),
+      })
+    } catch (err) {
+      if (preparedForkMcp.issuedCapabilityToken) {
+        await this.cleanupSessionCapabilities(newSessionId)
+      }
+      throw err
+    }
 
     if (!result.supported) {
+      if (preparedForkMcp.issuedCapabilityToken) {
+        await this.cleanupSessionCapabilities(newSessionId)
+      }
       return {
         ok: false,
         supported: false,
@@ -5610,6 +6461,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
     if (!result.sessionId) {
+      if (preparedForkMcp.issuedCapabilityToken) {
+        await this.cleanupSessionCapabilities(newSessionId)
+      }
       return {
         ok: false,
         supported: true,
@@ -5744,6 +6598,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     } catch (err) {
       if (compiledAgyRole) {
         compiledAgyRole.cleanupSessionPolicy(result.sessionId)
+      }
+      if (preparedForkMcp.issuedCapabilityToken) {
+        await this.cleanupSessionCapabilities(newSessionId)
       }
       this.trackedSessions.delete(newSessionId)
       this.sessionPolicyRegistry?.unbindSession(newSessionId)
@@ -5908,6 +6765,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
     this.dirtySessions.clear()
+    const trackedIds = [...this.trackedSessions.keys()]
     for (const tracked of this.trackedSessions.values()) {
       this.cancelPendingInteractions(tracked, { emitEvents: false })
       tracked.compactionSummaryBuffers.clear()
@@ -5915,6 +6773,20 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       tracked.latestTerminalOutputs.clear()
     }
     this.trackedSessions.clear()
+    this.activeMcpTerminalCalls.clear()
+    this.pendingMcpTerminalChunks.clear()
+    this.detachedMcpTerminalTaskIds.clear()
+    this.detachPolicyChangeListener?.()
+    for (const sessionId of trackedIds) {
+      this.internalCapabilityBridge?.revokeSessionTokens(sessionId)
+    }
+    if (this.metisTerminalService) {
+      await Promise.all(
+        trackedIds.map((sessionId) =>
+          this.metisTerminalService!.cleanupSession(sessionId).catch(() => {}),
+        ),
+      )
+    }
     this.agyParentLastSyncAt.clear()
     this.agyParentSyncInFlight.clear()
     this.agyChildHydration.clear()
@@ -5957,33 +6829,47 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           knownCapabilities,
         )
         if (filtered.length > 0) {
-          if (driver.maxMcpSchemaBytes !== undefined) {
-            const budgetCheck = validateMcpBudget(filtered, driver.maxMcpSchemaBytes)
-            if (!budgetCheck.ok) {
-              throw new JsonRpcError(
-                -32602,
-                `MCP schema budget exceeded for ${driver.id}: ${budgetCheck.totalBytes}B > ${budgetCheck.maxBytes}B`,
-                budgetCheck,
-              )
-            }
-          }
           resolvedMcpSpecs = filtered
         }
       } else if (tracked.mcpServerNames && tracked.mcpServerNames.length > 0) {
         const hostSpecs = await this.mcpCatalogProvider.resolveServerSpecs(tracked.mcpServerNames)
         const filtered = filterMcpSpecsByCapabilities(hostSpecs, knownCapabilities)
         if (filtered.length > 0) {
-          if (driver.maxMcpSchemaBytes !== undefined) {
-            const budgetCheck = validateMcpBudget(filtered, driver.maxMcpSchemaBytes)
-            if (!budgetCheck.ok) {
-              throw new JsonRpcError(
-                -32602,
-                `MCP schema budget exceeded for ${driver.id}: ${budgetCheck.totalBytes}B > ${budgetCheck.maxBytes}B`,
-                budgetCheck,
-              )
-            }
-          }
           resolvedMcpSpecs = filtered
+        }
+      }
+
+      const effectiveRoleId =
+        tracked.roleId ?? this.sessionPolicyRegistry?.getSessionBinding(tracked.sessionId)?.roleId
+      const resolvedRole = effectiveRoleId
+        ? this.roleRegistry?.getRole(effectiveRoleId)
+        : undefined
+      const preparedResumeMcp = await this.prepareLaunchMcpSpecs({
+        sessionId: tracked.sessionId,
+        driverId: driver.id,
+        cwd: tracked.cwd,
+        runtimeEnv: env,
+        userSpecs: resolvedMcpSpecs,
+        capabilities: knownCapabilities,
+        resolvedRole,
+      })
+      const launchResumeMcpSpecs = preparedResumeMcp.specs
+
+      if (
+        driver.maxMcpSchemaBytes !== undefined &&
+        launchResumeMcpSpecs &&
+        launchResumeMcpSpecs.length > 0
+      ) {
+        const budgetCheck = validateMcpBudget(launchResumeMcpSpecs, driver.maxMcpSchemaBytes)
+        if (!budgetCheck.ok) {
+          if (preparedResumeMcp.issuedCapabilityToken) {
+            await this.cleanupSessionCapabilities(tracked.sessionId)
+          }
+          throw new JsonRpcError(
+            -32602,
+            `MCP schema budget exceeded for ${driver.id}: ${budgetCheck.totalBytes}B > ${budgetCheck.maxBytes}B`,
+            budgetCheck,
+          )
         }
       }
 
@@ -5991,21 +6877,17 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       let resumeExtraArgs: readonly string[] | undefined
       let resumeAdditionalDirs: readonly string[] = tracked.additionalDirectories ?? []
       let resumeMeta: Readonly<Record<string, unknown>> | undefined
-      const effectiveRoleId =
-        tracked.roleId ?? this.sessionPolicyRegistry?.getSessionBinding(tracked.sessionId)?.roleId
-      const resolvedRole = effectiveRoleId
-        ? this.roleRegistry?.getRole(effectiveRoleId)
-        : undefined
       if (driver.id === 'agy' && resolvedRole && this.agyRoleCompiler) {
         compiledAgyRole = this.agyRoleCompiler.compileRole(resolvedRole, {
           ...(this.roleRegistry ? { globalBaseline: this.roleRegistry.getGlobalBaseline() } : {}),
           ...(tracked.model ? { modelId: tracked.model } : {}),
-          ...(resolvedMcpSpecs && resolvedMcpSpecs.length > 0
-            ? { attachedMcpServers: resolvedMcpSpecs.map((s) => s.name) }
+          ...(launchResumeMcpSpecs && launchResumeMcpSpecs.length > 0
+            ? { attachedMcpServers: launchResumeMcpSpecs.map((s) => s.name) }
             : {}),
           ...(tracked.systemPromptAppend
             ? { extraSystemPromptAppend: tracked.systemPromptAppend }
             : {}),
+          platform: this.platform,
         })
         resumeExtraArgs = compiledAgyRole.extraArgs
         resumeAdditionalDirs = [
@@ -6022,21 +6904,32 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
 
       const previousDriverSessionId = tracked.driverSessionId
-      const { session, created } = await this.supervisor.resumeSession(tracked.sessionId, driver, {
-        cwd: tracked.cwd,
-        driverSessionId: tracked.driverSessionId,
-        ...(resumeAdditionalDirs.length > 0
-          ? { additionalDirectories: resumeAdditionalDirs }
-          : {}),
-        ...(resolvedMcpSpecs && resolvedMcpSpecs.length > 0
-          ? { mcpServers: resolvedMcpSpecs }
-          : {}),
-        ...(resumeExtraArgs && resumeExtraArgs.length > 0 ? { extraArgs: resumeExtraArgs } : {}),
-        ...(resumeMeta ? { meta: resumeMeta } : {}),
-        commandOverride,
-        env,
-        preferredProtocolVersion,
-      })
+      let session: Awaited<ReturnType<AcpSupervisor['resumeSession']>>['session']
+      let created: Awaited<ReturnType<AcpSupervisor['resumeSession']>>['created']
+      try {
+        const resumed = await this.supervisor.resumeSession(tracked.sessionId, driver, {
+          cwd: tracked.cwd,
+          driverSessionId: tracked.driverSessionId,
+          ...(resumeAdditionalDirs.length > 0
+            ? { additionalDirectories: resumeAdditionalDirs }
+            : {}),
+          ...(launchResumeMcpSpecs && launchResumeMcpSpecs.length > 0
+            ? { mcpServers: launchResumeMcpSpecs }
+            : {}),
+          ...(resumeExtraArgs && resumeExtraArgs.length > 0 ? { extraArgs: resumeExtraArgs } : {}),
+          ...(resumeMeta ? { meta: resumeMeta } : {}),
+          commandOverride,
+          env,
+          preferredProtocolVersion,
+        })
+        session = resumed.session
+        created = resumed.created
+      } catch (err) {
+        if (preparedResumeMcp.issuedCapabilityToken) {
+          await this.cleanupSessionCapabilities(tracked.sessionId)
+        }
+        throw err
+      }
 
       let wroteNewPolicy = false
       try {
@@ -6091,6 +6984,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       } catch (err) {
         if (wroteNewPolicy && compiledAgyRole && created.sessionId !== previousDriverSessionId) {
           compiledAgyRole.cleanupSessionPolicy(created.sessionId)
+        }
+        if (preparedResumeMcp.issuedCapabilityToken) {
+          await this.cleanupSessionCapabilities(tracked.sessionId)
         }
         throw err
       }
@@ -6916,7 +7812,8 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           tracked.subagentTiming = updateSubagentTiming(tracked.subagentTiming, tracked.state, ts)
         }
         const attributedEvent = this.attributeToolCallEvent(tracked, event, ts)
-        const enrichedEvent = this.linkToolCallTerminals(tracked, attributedEvent)
+        const linkedEvent = this.linkToolCallTerminals(tracked, attributedEvent)
+        const enrichedEvent = this.trackMcpTerminalToolCall(tracked, linkedEvent, ts)
         this.appendTrackedEvent(tracked, enrichedEvent, ts)
         if (
           this.usesAgyBrainSidecar(tracked) &&
@@ -7859,6 +8756,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
 
+    // NEVER mint an approval ticket when policy auto-allows (`decision === 'allow'`).
+    // If the tool call is genuinely allowed under current policy, `createInternalCapabilityAuthorizer`
+    // evaluates `'allow'` directly without needing a ticket.
     if (decision === 'allow') {
       const optionId = pickAllowPermissionOption(req.options)
       if (optionId) {
@@ -7873,7 +8773,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       )
     }
 
-    const isStrict = decision === 'ask_strict'
+    const capabilityTicket = extractCapabilityApprovalTicket(effectiveReq, knownMcpServers)
+    const policyDecision: ApprovalTicketLevel =
+      decision === 'ask_strict' ? 'ask_strict' : 'ask'
+    const isStrict = policyDecision === 'ask_strict'
     const ts = this.now()
     const requestId = randomUUID()
     const parsedMcp = parseAcpPermissionMcpCall(effectiveReq, { knownMcpServers })
@@ -7908,6 +8811,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     return new Promise<AcpPermissionResponse>((resolve) => {
       tracked.pendingPermissions.set(requestId, {
         view,
+        policyDecision,
         ...(grantKey ? { grantKey } : {}),
         ...(isStrict ? { strict: true } : {}),
         ...(evalCapability ? { capability: evalCapability } : {}),
@@ -7915,6 +8819,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ...(resolvedTitle ? { grantLabel: resolvedTitle } : {}),
         ...(evalGrantMatch ? { grantMatch: evalGrantMatch } : {}),
         ...(roleManaged ? { roleManaged: true } : {}),
+        ...(capabilityTicket ? { capabilityTicket } : {}),
         resolve,
       })
       this.eventBus.notify(sessionKey)

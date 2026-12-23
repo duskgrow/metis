@@ -14,7 +14,8 @@ Metis 产品矩阵在单台个人主机上同时包含配置、设备密钥、�
 - `authorized_devices.json`：受管主机与 Hub 共享的已配对设备公钥白名单；
 - `desktop-config.json`：Metis Desktop 设备身份与连接配置（权限限制为仅当前用户可读写）；
 - `electron-data/`：桌面端隔离的浏览器分区与视图存储；
-- `host/`：隔离的底层主机运行时根目录（启动前强制覆盖 `DSH_HOME=$METIS_HOME/host` 并剥离父进程残留的 `DSH_*` 运行态变量，确保 Metis 绝不读写宿主的 `~/.dsh`），内部包含 `profile/`、`sessions/`、`storages/`、`cache/` 与 `host/permissions.json`（宿主级全局权限基线红线配置）；
+- `host/`：隔离的底层主机运行时根目录（启动前强制覆盖 `DSH_HOME=$METIS_HOME/host` 并剥离父进程残留的 `DSH_*` 运行态变量，确保 Metis 绝不读写宿主的 `~/.dsh`），内部包含 `profile/`、`sessions/`、`storages/`、`cache/`、`host/permissions.json`（宿主级全局权限基线红线配置）与 `host/env-settings.json`（按需懒创建、`0600` 权限的宿主 Shell 与 `direnv` 环境配置）；
+- `tmp/`：隔离的私有运行时临时目录（启动前强制覆盖 `TMPDIR` / `TEMP` / `TMP`），其中 `tmp/terminal/` 按需懒创建并存放受管终端任务的完整输出日志（易失文件，随会话关闭或服务释放自动清理）；
 - `roles/`：用户自定义与覆写内置的声明式角色定义目录（Markdown + YAML frontmatter `MetisRoleSpec`）；
 - `sessions-meta.json`：跨引擎会话的被动角色与策略元数据（`roleId`、`onAsk`、`cwd` 与 Work OS DSH 策略，绝不存储密钥；服务端临时授权 `Session Grants` 仅为内存态易失授权，不落盘）；
 - `agents/`：隔离的 Metis 代理扩展目录（强制覆盖 `DSH_AGENTS_HOME=$METIS_HOME/agents`）；

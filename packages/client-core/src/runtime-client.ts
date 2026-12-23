@@ -17,6 +17,8 @@ import {
   parseMetisCommandCategory,
   parseMetisCompactionStatus,
   parseMetisElicitationAction,
+  parseMetisEnvSettings,
+  parseMetisEnvShellSource,
   parseMetisGlobalPermissionBaseline,
   parseMetisNoticeSeverity,
   parseMetisOnAskPolicy,
@@ -28,8 +30,10 @@ import {
   parseMetisSessionArtifactKind,
   parseMetisSessionArtifactSource,
   parseMetisSessionGrant,
+  parseMetisShellDialect,
   parseMetisToolKind,
   parseMetisToolViewPayload,
+  parseMetisUpdateEnvSettingsRequest,
   parseQuotaErrorCode,
   parseQuotaMeterStatus,
   parseQuotaPoolState,
@@ -107,6 +111,10 @@ import {
   type HostSetPermissionModeResponse,
   type HostSubagentChildSummary,
   type HostSubagentTimingSummary,
+  type MetisEnvDirenvStatus,
+  type MetisEnvSettings,
+  type MetisEnvSettingsResponse,
+  type MetisEnvShellStatus,
   type MetisGlobalPermissionBaseline,
   type MetisMessageAttachment,
   type MetisOnAskPolicy,
@@ -124,6 +132,7 @@ import {
   type MetisToolLocation,
   type MetisToolViewPayload,
   type MetisTurnTelemetry,
+  type MetisUpdateEnvSettingsRequest,
   type ProviderQuotaSnapshot,
   type QuotaCreditsSummary,
   type QuotaMeter,
@@ -168,6 +177,11 @@ export interface MetisRuntimeClient {
   savePermissionsBaseline(
     baseline: MetisGlobalPermissionBaseline,
   ): Promise<{ baseline: MetisGlobalPermissionBaseline }>
+  getEnvSettings(options?: { readonly cwd?: string }): Promise<MetisEnvSettingsResponse>
+  saveEnvSettings(
+    patch: MetisUpdateEnvSettingsRequest,
+    options?: { readonly cwd?: string },
+  ): Promise<MetisEnvSettingsResponse>
   listSessionGrants(
     sessionId: string,
   ): Promise<{ sessionId: string; grants: MetisSessionGrant[] }>
@@ -467,6 +481,93 @@ function parseStrictPermissionsBaselineResponse(
     throw new Error(`metis-client: ${operation} response missing baseline`)
   }
   return { baseline: parseStrictPermissionsBaseline(raw.baseline, operation) }
+}
+
+function parseStrictEnvSettingsResponse(
+  raw: unknown,
+  operation: string,
+): MetisEnvSettingsResponse {
+  assertNotErrorResponse(raw, operation)
+  if (!isRecord(raw)) {
+    throw new Error(`metis-client: ${operation} response must be an object`)
+  }
+  if (raw.settings === undefined) {
+    throw new Error(`metis-client: ${operation} response missing settings`)
+  }
+  let settings: MetisEnvSettings
+  try {
+    settings = parseMetisEnvSettings(raw.settings)
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    throw new Error(`metis-client: ${operation} invalid settings: ${detail}`)
+  }
+
+  if (!isRecord(raw.shell)) {
+    throw new Error(`metis-client: ${operation} response missing shell status`)
+  }
+  const configured = nonEmptyString(raw.shell.configured)
+  if (!configured) {
+    throw new Error(`metis-client: ${operation} response missing shell.configured`)
+  }
+  const resolved = nonEmptyString(raw.shell.resolved)
+  if (!resolved) {
+    throw new Error(`metis-client: ${operation} response missing shell.resolved`)
+  }
+  const dialect = parseMetisShellDialect(raw.shell.dialect)
+  if (!dialect) {
+    throw new Error(`metis-client: ${operation} response has invalid shell.dialect`)
+  }
+  const source = parseMetisEnvShellSource(raw.shell.source)
+  if (!source) {
+    throw new Error(`metis-client: ${operation} response has invalid shell.source`)
+  }
+  const shell: MetisEnvShellStatus = {
+    configured,
+    resolved,
+    dialect,
+    source,
+  }
+
+  if (!isRecord(raw.direnv)) {
+    throw new Error(`metis-client: ${operation} response missing direnv status`)
+  }
+  if (typeof raw.direnv.available !== 'boolean') {
+    throw new Error(`metis-client: ${operation} response missing direnv.available boolean`)
+  }
+  const mode = raw.direnv.mode
+  if (mode !== 'auto' && typeof mode !== 'boolean') {
+    throw new Error(`metis-client: ${operation} response has invalid direnv.mode`)
+  }
+  const binaryPath = nonEmptyString(raw.direnv.binaryPath)
+  const version = nonEmptyString(raw.direnv.version)
+  const activeForCwd =
+    typeof raw.direnv.activeForCwd === 'boolean' ? raw.direnv.activeForCwd : undefined
+  const blockedForCwd =
+    typeof raw.direnv.blockedForCwd === 'boolean' ? raw.direnv.blockedForCwd : undefined
+  const envrcPath = nonEmptyString(raw.direnv.envrcPath)
+  const watchedCount = nonNegativeInt(raw.direnv.watchedCount)
+  const stale = typeof raw.direnv.stale === 'boolean' ? raw.direnv.stale : undefined
+  const error = nonEmptyString(raw.direnv.error)
+  const direnv: MetisEnvDirenvStatus = {
+    available: raw.direnv.available,
+    ...(binaryPath !== undefined ? { binaryPath } : {}),
+    ...(version !== undefined ? { version } : {}),
+    mode,
+    ...(activeForCwd !== undefined ? { activeForCwd } : {}),
+    ...(blockedForCwd !== undefined ? { blockedForCwd } : {}),
+    ...(envrcPath !== undefined ? { envrcPath } : {}),
+    ...(watchedCount !== undefined ? { watchedCount } : {}),
+    ...(stale !== undefined ? { stale } : {}),
+    ...(error !== undefined ? { error } : {}),
+  }
+
+  const cwd = nonEmptyString(raw.cwd)
+  return {
+    settings,
+    shell,
+    direnv,
+    ...(cwd !== undefined ? { cwd } : {}),
+  }
 }
 
 function parseStrictSessionGrant(raw: unknown, operation: string): MetisSessionGrant {
@@ -2510,6 +2611,15 @@ export function buildRolePath(id: string): string {
   return `${METIS_RUNTIME_ROUTES.roles}?${params.toString()}`
 }
 
+/** Build the GET/PUT path + optional encoded `cwd` query string for `METIS_RUNTIME_ROUTES.envSettings`. */
+export function buildEnvSettingsPath(options?: { readonly cwd?: string }): string {
+  const cwd = nonEmptyString(options?.cwd)
+  if (!cwd) return METIS_RUNTIME_ROUTES.envSettings
+  const params = new URLSearchParams()
+  params.set('cwd', cwd)
+  return `${METIS_RUNTIME_ROUTES.envSettings}?${params.toString()}`
+}
+
 /** Build the GET/DELETE path + encoded query string for `METIS_RUNTIME_ROUTES.sessionGrants`. */
 export function buildSessionGrantsPath(sessionId: string, grantId?: string): string {
   const validSessionId = requireSessionId(sessionId, 'buildSessionGrantsPath')
@@ -2790,6 +2900,31 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
         jsonPutInit({ baseline: validBaseline }),
       )
       return parseStrictPermissionsBaselineResponse(raw, 'savePermissionsBaseline')
+    },
+
+    async getEnvSettings(options?: {
+      readonly cwd?: string
+    }): Promise<MetisEnvSettingsResponse> {
+      const raw = await transport.fetchJson(buildEnvSettingsPath(options))
+      return parseStrictEnvSettingsResponse(raw, 'getEnvSettings')
+    },
+
+    async saveEnvSettings(
+      patch: MetisUpdateEnvSettingsRequest,
+      options?: { readonly cwd?: string },
+    ): Promise<MetisEnvSettingsResponse> {
+      let normalizedPatch: MetisUpdateEnvSettingsRequest
+      try {
+        normalizedPatch = parseMetisUpdateEnvSettingsRequest(patch)
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err)
+        throw new Error(`metis-client: saveEnvSettings invalid patch: ${detail}`)
+      }
+      const raw = await transport.fetchJson(
+        buildEnvSettingsPath(options),
+        jsonPutInit(normalizedPatch),
+      )
+      return parseStrictEnvSettingsResponse(raw, 'saveEnvSettings')
     },
 
     async listSessionGrants(

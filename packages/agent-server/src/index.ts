@@ -18,11 +18,136 @@ import {
 } from "@metis/dsh-adapter";
 import {
   AgyRoleCompiler,
+  shouldAttachMetisSearch,
+  shouldAttachMetisTerminal,
   type AgyBackendMode,
   type AgyRoleCompilerOptions,
   type CompileAgyRoleOptions,
   type CompiledAgyRole,
 } from "./agy-role-compiler.ts";
+import {
+  EnvSettingsStore,
+  type EnvSettingsChangeListener,
+  type EnvSettingsStoreOptions,
+} from "./env-settings.ts";
+import {
+  ProjectEnvResolver,
+  decodeDirenvWatches,
+  type DirenvBinaryProbeResult,
+  type DirenvExportJsonOptions,
+  type DirenvExportJsonResult,
+  type DirenvWatchEntry,
+  type ProjectEnvResolution,
+  type ProjectEnvResolverOptions,
+  type WatchPathStatSnapshot,
+} from "./project-env-resolver.ts";
+import {
+  DEFAULT_FOREGROUND_TIMEOUT_MS,
+  DEFAULT_KILL_GRACE_MS,
+  DEFAULT_WAIT_MS,
+  MAX_INLINE_JSON_BYTES,
+  MAX_INLINE_OUTPUT_BYTES,
+  MAX_OUTPUT_WAIT_MS,
+  MAX_RING_BUFFER_BYTES,
+  MAX_RUNNING_TASKS_PER_SESSION,
+  MAX_TASKS_PER_SESSION,
+  MAX_TIMEOUT_MS,
+  MetisTerminalService,
+  MetisTerminalServiceError,
+  STREAM_THROTTLE_MS,
+  type MetisRunCommandInput,
+  type MetisRunCommandResult,
+  type MetisTaskControlInput,
+  type MetisTaskControlResult,
+  type MetisTaskListInput,
+  type MetisTaskListResult,
+  type MetisTaskOutputInput,
+  type MetisTaskOutputResult,
+  type MetisTaskSummary,
+  type MetisTerminalEnvResolverLike,
+  type MetisTerminalOutputChunkEvent,
+  type MetisTerminalServiceErrorCode,
+  type MetisTerminalServiceOptions,
+  type MetisTerminalTaskStatus,
+} from "./metis-terminal-service.ts";
+import {
+  DEFAULT_MAX_NODE_SCAN_FILES,
+  DEFAULT_RG_TIMEOUT_MS,
+  DEFAULT_SEARCH_CONTENT_MAX_RESULTS,
+  DEFAULT_SEARCH_FILES_MAX_RESULTS,
+  MAX_NODE_SCAN_FILE_BYTES,
+  MAX_SEARCH_CONTENT_MAX_RESULTS,
+  MAX_SEARCH_FILES_MAX_RESULTS,
+  MAX_SEARCH_JSON_BYTES,
+  MAX_SEARCH_LINE_CHARS,
+  MetisSearchService,
+  MetisSearchServiceError,
+  isExcludedSecretPath,
+  type MetisSearchContentGroup,
+  type MetisSearchContentInput,
+  type MetisSearchContentMatch,
+  type MetisSearchContentResult,
+  type MetisSearchEnvResolverLike,
+  type MetisSearchFilesInput,
+  type MetisSearchFilesResult,
+  type MetisSearchServiceErrorCode,
+  type MetisSearchServiceOptions,
+} from "./metis-search-service.ts";
+import {
+  DEFAULT_APPROVAL_TICKET_TTL_MS,
+  DEFAULT_INTERNAL_CAPABILITY_MAX_BODY_BYTES,
+  INTERNAL_CAPABILITIES_BASE_PATH,
+  InternalCapabilityBridge,
+  MAX_APPROVAL_TICKETS_PER_SESSION,
+  buildCapabilityMcpServerConfig,
+  computeCapabilityArgsDigest,
+  createInternalCapabilityAuthorizer,
+  createInternalSearchCapabilityHandler,
+  createInternalTerminalCapabilityHandler,
+  isHttpLoopbackOrigin,
+  isLoopbackRemoteAddress,
+  resolveCapabilityMcpShimEntrypoint,
+  sanitizeCapabilityJsonObject,
+  type ApprovalTicketLevel,
+  type BuildCapabilityMcpServerConfigInput,
+  type CapabilityAuthResult,
+  type CapabilityAuthorizationRequest,
+  type CapabilityAuthorizationResult,
+  type CapabilityAuthorizer,
+  type CapabilityMcpServerConfig,
+  type CapabilityTokenBinding,
+  type ConsumeApprovalTicketInput,
+  type CreateInternalCapabilityAuthorizerOptions,
+  type CreateInternalTerminalCapabilityHandlerOptions,
+  type InternalCapabilityBridgeOptions,
+  type InternalCapabilityScope,
+  type InternalCapabilityServerName,
+  type InternalSearchCapabilityHandler,
+  type InternalTerminalCapabilityHandler,
+  type IssueCapabilityTokenInput,
+  type IssuedCapabilityToken,
+  type RecordApprovalTicketInput,
+} from "./internal-capability-bridge.ts";
+import {
+  CAPABILITY_MCP_PROTOCOL_VERSION,
+  DEFAULT_MAX_SHIM_LINE_BYTES,
+  MAX_CAPABILITY_TOOL_OUTPUT_BYTES,
+  MAX_SEARCH_TOOLS_SCHEMA_BYTES,
+  MAX_TERMINAL_TOOLS_SCHEMA_BYTES,
+  createCapabilityMcpShimDispatcher,
+  formatCapabilityToolOutput,
+  getCapabilityMcpTools,
+  getCapabilityMcpToolsByteSize,
+  parseCapabilityMcpShimArgs,
+  runCapabilityMcpShimCli,
+  serveCapabilityMcpStdio,
+  type CapabilityMcpServerKind,
+  type CapabilityMcpShimCliDeps,
+  type CapabilityMcpShimDispatcher,
+  type CapabilityMcpShimDispatcherOptions,
+  type CapabilityMcpToolDefinition,
+  type ServeCapabilityMcpStdioOptions,
+} from "./metis-capability-mcp-shim.ts";
 import {
   evaluateAgyHookInput,
   evaluateAgyPolicyDecision,
@@ -62,14 +187,20 @@ import {
 } from "./session-policy-registry.ts";
 import {
   buildPermissionEvalRequestFromAcp,
+  buildPermissionEvalRequestFromMcpCall,
   classifyAcpPermissionRequest,
   decideAcpPermission,
   evaluateAcpRolePermission,
+  evaluateRolePermissionWithBuiltinSemantics,
+  isTerminalExecDeniedInRole,
   legacyHostPermissionModeFromAcpMode,
   parseAcpPermissionMcpCall,
+  resolveCanonicalPath,
   type AcpPermissionActionClass,
   type AcpPermissionPolicyDecision,
+  type BuildMcpPermissionEvalRequestInput,
   type EvaluateAcpRolePermissionInput,
+  type EvaluateRolePermissionWithBuiltinSemanticsInput,
 } from "./permission-policy.ts";
 import {
   ACP_ROUTES,
@@ -104,7 +235,7 @@ import {
   type AcpTrackedSessionState,
   type MetisAcpServiceOptions,
   type StoredCustomDriver,
-} from "./acp-service.js";
+} from "./acp-service.ts";
 import {
   AuthTerminalError,
   AuthTerminalManager,
@@ -123,7 +254,7 @@ import {
   type AuthTerminalTimerHandle,
   type StartAuthTerminalOptions,
 } from "./auth-terminal-manager.ts";
-import { createAuthExchangeHandler } from "./auth-exchange.js";
+import { createAuthExchangeHandler } from "./auth-exchange.ts";
 import {
   ACP_RUNTIME_CAPABILITIES,
   DSH_RUNTIME_CAPABILITIES,
@@ -282,8 +413,8 @@ import {
   type HostSessionArtifactReadTarget,
   type SessionArtifactsDiffResult,
 } from "./session-artifacts.ts";
-import { loadOrCreateNodeIdentity } from "./node-identity.js";
-import { startNodeTunnelClient, type NodeTunnelClient } from "./tunnel.js";
+import { loadOrCreateNodeIdentity } from "./node-identity.ts";
+import { startNodeTunnelClient, type NodeTunnelClient } from "./tunnel.ts";
 import {
   WORKSPACE_DIFF_PATH,
   WorkspaceDiffError,
@@ -296,7 +427,7 @@ import {
   type WorkingTreeDiffFile,
   type WorkingTreeDiffHunk,
   type WorkingTreeDiffWireResponse,
-} from "./workspace-git-diff.js";
+} from "./workspace-git-diff.ts";
 import {
   expandHostCwd,
   mergePathEntries,
@@ -346,7 +477,7 @@ import {
   type WorkspaceFilesFetchHandlerOptions,
   type WorkspaceFilesListWireResponse,
   type WriteWorkspaceFileOptions,
-} from "./workspace-files.js";
+} from "./workspace-files.ts";
 import {
   WORKSPACE_GIT_CHECKOUT_PATH,
   WORKSPACE_GIT_PATH,
@@ -380,7 +511,7 @@ import {
   type WorkspaceGitWorktreesWireResponse,
   type WorkspacePathCheckEntry,
   type WorkspacePathsCheckWireResponse,
-} from "./workspace-git.js";
+} from "./workspace-git.ts";
 
 export {
   AuthorizedDeviceStore,
@@ -496,10 +627,135 @@ export {
 };
 export {
   AgyRoleCompiler,
+  shouldAttachMetisSearch,
+  shouldAttachMetisTerminal,
   type AgyBackendMode,
   type AgyRoleCompilerOptions,
   type CompileAgyRoleOptions,
   type CompiledAgyRole,
+};
+export {
+  EnvSettingsStore,
+  type EnvSettingsChangeListener,
+  type EnvSettingsStoreOptions,
+};
+export {
+  ProjectEnvResolver,
+  decodeDirenvWatches,
+  type DirenvBinaryProbeResult,
+  type DirenvExportJsonOptions,
+  type DirenvExportJsonResult,
+  type DirenvWatchEntry,
+  type ProjectEnvResolution,
+  type ProjectEnvResolverOptions,
+  type WatchPathStatSnapshot,
+};
+export {
+  DEFAULT_FOREGROUND_TIMEOUT_MS,
+  DEFAULT_KILL_GRACE_MS,
+  DEFAULT_WAIT_MS,
+  MAX_INLINE_JSON_BYTES,
+  MAX_INLINE_OUTPUT_BYTES,
+  MAX_OUTPUT_WAIT_MS,
+  MAX_RING_BUFFER_BYTES,
+  MAX_RUNNING_TASKS_PER_SESSION,
+  MAX_TASKS_PER_SESSION,
+  MAX_TIMEOUT_MS,
+  MetisTerminalService,
+  MetisTerminalServiceError,
+  STREAM_THROTTLE_MS,
+  type MetisRunCommandInput,
+  type MetisRunCommandResult,
+  type MetisTaskControlInput,
+  type MetisTaskControlResult,
+  type MetisTaskListInput,
+  type MetisTaskListResult,
+  type MetisTaskOutputInput,
+  type MetisTaskOutputResult,
+  type MetisTaskSummary,
+  type MetisTerminalEnvResolverLike,
+  type MetisTerminalOutputChunkEvent,
+  type MetisTerminalServiceErrorCode,
+  type MetisTerminalServiceOptions,
+  type MetisTerminalTaskStatus,
+};
+export {
+  DEFAULT_MAX_NODE_SCAN_FILES,
+  DEFAULT_RG_TIMEOUT_MS,
+  DEFAULT_SEARCH_CONTENT_MAX_RESULTS,
+  DEFAULT_SEARCH_FILES_MAX_RESULTS,
+  MAX_NODE_SCAN_FILE_BYTES,
+  MAX_SEARCH_CONTENT_MAX_RESULTS,
+  MAX_SEARCH_FILES_MAX_RESULTS,
+  MAX_SEARCH_JSON_BYTES,
+  MAX_SEARCH_LINE_CHARS,
+  MetisSearchService,
+  MetisSearchServiceError,
+  isExcludedSecretPath,
+  type MetisSearchContentGroup,
+  type MetisSearchContentInput,
+  type MetisSearchContentMatch,
+  type MetisSearchContentResult,
+  type MetisSearchEnvResolverLike,
+  type MetisSearchFilesInput,
+  type MetisSearchFilesResult,
+  type MetisSearchServiceErrorCode,
+  type MetisSearchServiceOptions,
+};
+export {
+  DEFAULT_APPROVAL_TICKET_TTL_MS,
+  DEFAULT_INTERNAL_CAPABILITY_MAX_BODY_BYTES,
+  INTERNAL_CAPABILITIES_BASE_PATH,
+  InternalCapabilityBridge,
+  MAX_APPROVAL_TICKETS_PER_SESSION,
+  buildCapabilityMcpServerConfig,
+  computeCapabilityArgsDigest,
+  createInternalCapabilityAuthorizer,
+  createInternalSearchCapabilityHandler,
+  createInternalTerminalCapabilityHandler,
+  isHttpLoopbackOrigin,
+  isLoopbackRemoteAddress,
+  resolveCapabilityMcpShimEntrypoint,
+  sanitizeCapabilityJsonObject,
+  type ApprovalTicketLevel,
+  type BuildCapabilityMcpServerConfigInput,
+  type CapabilityAuthResult,
+  type CapabilityAuthorizationRequest,
+  type CapabilityAuthorizationResult,
+  type CapabilityAuthorizer,
+  type CapabilityMcpServerConfig,
+  type CapabilityTokenBinding,
+  type ConsumeApprovalTicketInput,
+  type CreateInternalCapabilityAuthorizerOptions,
+  type CreateInternalTerminalCapabilityHandlerOptions,
+  type InternalCapabilityBridgeOptions,
+  type InternalCapabilityScope,
+  type InternalCapabilityServerName,
+  type InternalSearchCapabilityHandler,
+  type InternalTerminalCapabilityHandler,
+  type IssueCapabilityTokenInput,
+  type IssuedCapabilityToken,
+  type RecordApprovalTicketInput,
+};
+export {
+  CAPABILITY_MCP_PROTOCOL_VERSION,
+  DEFAULT_MAX_SHIM_LINE_BYTES,
+  MAX_CAPABILITY_TOOL_OUTPUT_BYTES,
+  MAX_SEARCH_TOOLS_SCHEMA_BYTES,
+  MAX_TERMINAL_TOOLS_SCHEMA_BYTES,
+  createCapabilityMcpShimDispatcher,
+  formatCapabilityToolOutput,
+  getCapabilityMcpTools,
+  getCapabilityMcpToolsByteSize,
+  parseCapabilityMcpShimArgs,
+  runCapabilityMcpShimCli,
+  serveCapabilityMcpStdio,
+  type CapabilityMcpServerKind,
+  type CapabilityMcpShimCliDeps,
+  type CapabilityMcpShimDispatcher,
+  type CapabilityMcpShimDispatcherOptions,
+  type CapabilityMcpToolDefinition,
+  type ServeCapabilityMcpStdioOptions,
 };
 export {
   evaluateAgyHookInput,
@@ -511,14 +767,20 @@ export {
 };
 export {
   buildPermissionEvalRequestFromAcp,
+  buildPermissionEvalRequestFromMcpCall,
   classifyAcpPermissionRequest,
   decideAcpPermission,
   evaluateAcpRolePermission,
+  evaluateRolePermissionWithBuiltinSemantics,
+  isTerminalExecDeniedInRole,
   legacyHostPermissionModeFromAcpMode,
   parseAcpPermissionMcpCall,
+  resolveCanonicalPath,
   type AcpPermissionActionClass,
   type AcpPermissionPolicyDecision,
+  type BuildMcpPermissionEvalRequestInput,
   type EvaluateAcpRolePermissionInput,
+  type EvaluateRolePermissionWithBuiltinSemanticsInput,
 };
 export {
   DEFAULT_SESSION_EVENT_COALESCE_MS,
@@ -660,14 +922,14 @@ export {
   type HostSessionArtifactReadTarget,
   type SessionArtifactsDiffResult,
 };
-export { createAuthExchangeHandler } from "./auth-exchange.js";
-export { loadOrCreateNodeIdentity } from "./node-identity.js";
+export { createAuthExchangeHandler } from "./auth-exchange.ts";
+export { loadOrCreateNodeIdentity } from "./node-identity.ts";
 export {
   buildTunnelUrl,
   startNodeTunnelClient,
   type NodeTunnelClient,
   type NodeTunnelClientOptions,
-} from "./tunnel.js";
+} from "./tunnel.ts";
 export {
   WORKSPACE_DIFF_PATH,
   WorkspaceDiffError,
@@ -952,6 +1214,18 @@ function hasMcpServerInViews(views: unknown, serverName: string): boolean {
   );
 }
 
+function provideHostService(
+  ctx: Record<string, any>,
+  serviceName: string,
+  value: unknown,
+): void {
+  if (typeof ctx.provide === "function") {
+    ctx.provide(serviceName, value);
+  } else {
+    ctx[serviceName] = value;
+  }
+}
+
 export function apply(
   ctx: Record<string, any>,
   config: MetisServerConfig = {},
@@ -1116,11 +1390,64 @@ export function apply(
     metisHome,
     roleRegistry,
   });
+  const envSettingsStore = new EnvSettingsStore({ metisHome });
+  const projectEnvResolver = new ProjectEnvResolver({ envSettingsStore });
+  const metisSearchService = new MetisSearchService({
+    envResolver: projectEnvResolver,
+  });
+  let acpServiceRef: MetisAcpService | undefined;
+  const metisTerminalService = new MetisTerminalService({
+    metisHome,
+    envResolver: projectEnvResolver,
+    onOutputChunk: (ev) => {
+      acpServiceRef?.pushLiveMcpTerminalOutput(ev);
+    },
+  });
+  const internalCapabilityBridge = new InternalCapabilityBridge({
+    terminalHandler: createInternalTerminalCapabilityHandler(metisTerminalService, {
+      allowOutsideWorkspace: (sessionId) => {
+        const boundRole = sessionPolicyRegistry.getSessionRole(sessionId);
+        if (boundRole) {
+          return boundRole.permissions.sandbox === "unrestricted";
+        }
+        return acpServiceRef?.getSessionPermissionMode(sessionId) === "full-access";
+      },
+    }),
+    searchHandler: createInternalSearchCapabilityHandler(metisSearchService),
+  });
+  internalCapabilityBridge.setAuthorizeToolCall(
+    createInternalCapabilityAuthorizer({
+      bridge: internalCapabilityBridge,
+      sessionPolicyRegistry,
+      roleRegistry,
+      getSessionPermissionMode: (sessionId) =>
+        acpServiceRef?.getSessionPermissionMode(sessionId),
+    }),
+  );
+
+  // Register in-process Cordis services for DSH native bindings (`MetisUserShellExecutor`
+  // reads `metisEnvResolver` via `ctx.get('metisEnvResolver')`, `@metis/agent-base` reads
+  // `metisSessionPolicy`, and host components may inspect `metisTerminalService`).
+  provideHostService(
+    ctx,
+    "metisSessionPolicy",
+    sessionPolicyRegistry.asAgentBaseProvider(),
+  );
+  provideHostService(ctx, "metisEnvResolver", projectEnvResolver);
+  provideHostService(ctx, "metisTerminalService", metisTerminalService);
+
+  // Security invariant (M1): NEVER mount `/api/metis/internal/capabilities` on
+  // `ctx.webServer` and NEVER pass `getPreferredLoopbackOrigin` to `MetisAcpService`.
+  // `ctx.webServer` receives remote Hub traffic relayed through `tunnel.ts` over local
+  // TCP `127.0.0.1`; keeping `InternalCapabilityBridge` exclusively on its own
+  // dedicated ephemeral `127.0.0.1:0` loopback listener ensures remote Hub/tunnel peers
+  // can NEVER reach internal capability routes.
+
   const agyRoleCompiler = new AgyRoleCompiler({
     overlayDir: resolveMetisAcpOverlayDir(metisHome),
     policiesDir: resolveMetisAgyPoliciesDir(metisHome),
+    terminalBackend: "metis-mcp",
   });
-  ctx.metisSessionPolicy = sessionPolicyRegistry.asAgentBaseProvider();
 
   const acpService = new MetisAcpService({
     configFile: join(metisHome, "acp-engines.json"),
@@ -1129,7 +1456,12 @@ export function apply(
     roleRegistry,
     sessionPolicyRegistry,
     agyRoleCompiler,
+    projectEnvResolver,
+    internalCapabilityBridge,
+    metisTerminalService,
+    terminalBackend: "metis-mcp",
   });
+  acpServiceRef = acpService;
   const acpFetchHandler = createAcpFetchHandler(acpService);
 
   const acpRouteDefs: ReadonlyArray<{
@@ -1200,10 +1532,18 @@ export function apply(
     }
   }
 
-  ctx.effect?.(() => () => {
+  const disposeHostResources = (): void => {
     sessionEventBus.dispose();
+    projectEnvResolver.dispose();
     void acpService.dispose();
-  });
+    void metisTerminalService.dispose();
+    void internalCapabilityBridge.dispose();
+  };
+  if (typeof ctx.effect === "function") {
+    ctx.effect(() => disposeHostResources);
+  } else if (typeof ctx.on === "function") {
+    ctx.on("dispose", disposeHostResources);
+  }
 
   const hostRuntime = new MetisHostRuntime(
     [
@@ -1219,6 +1559,9 @@ export function apply(
       mcpCatalogProvider,
       roleRegistry,
       sessionPolicyRegistry,
+      envSettingsStore,
+      projectEnvResolver,
+      internalCapabilityBridge,
     },
   );
   const hostRuntimeFetchHandler = createHostRuntimeFetchHandler(hostRuntime);
@@ -1231,6 +1574,7 @@ export function apply(
     { path: METIS_RUNTIME_ROUTES.mcpCatalog, methods: ["GET", "POST"] },
     { path: METIS_RUNTIME_ROUTES.roles, methods: ["GET", "PUT", "DELETE"] },
     { path: METIS_RUNTIME_ROUTES.permissionsBaseline, methods: ["GET", "PUT"] },
+    { path: METIS_RUNTIME_ROUTES.envSettings, methods: ["GET", "PUT"] },
     { path: METIS_RUNTIME_ROUTES.engineAuthStatus, methods: ["GET"] },
     { path: METIS_RUNTIME_ROUTES.engineAuthenticate, methods: ["POST"] },
     { path: METIS_RUNTIME_ROUTES.engineLogout, methods: ["POST"] },

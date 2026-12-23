@@ -14,15 +14,19 @@ import {
   AgyRoleCompiler,
   formatYamlScalarString,
   quoteCommandArg,
+  shouldAttachMetisSearch,
+  shouldAttachMetisTerminal,
 } from '../src/agy-role-compiler.ts'
 import {
   evaluateAgyHookInput,
   evaluateAgyPolicyDecision,
+  stripAgyToolNamespace,
   type AgySessionHookPolicyFile,
 } from '../src/agy-hook-shim.ts'
 import { BUILTIN_METIS_ROLES } from '../src/roles.ts'
 
 const DIST_HOOK_SHIM_PATH = resolve(import.meta.dirname, '..', 'dist', 'agy-hook-shim.js')
+const SRC_HOOK_SHIM_PATH = resolve(import.meta.dirname, '..', 'src', 'agy-hook-shim.ts')
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix))
@@ -766,6 +770,203 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
         }).decision,
         'deny',
       )
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('Phase 2B: compiles terminalBackend=metis-mcp with conditional metis-search rules across POSIX and Windows', () => {
+    const root = makeTempDir('metis-agy-phase2b-')
+    const overlayDir = join(root, 'acp-overlay')
+    const policiesDir = join(root, 'runtime', 'agy-policies')
+    const workspaceDir = join(root, 'workspace')
+    try {
+      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+      const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
+      const plannerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
+      const imageGenRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'image-gen')!
+      const deniedTerminalRole: MetisRoleSpec = {
+        schemaVersion: 1,
+        id: 'denied-terminal',
+        name: 'Denied Terminal',
+        description: 'Role with terminal.exec default denied',
+        capabilities: ['fs.read', 'search.code', 'terminal.exec'],
+        permissions: {
+          sandbox: 'read-only',
+          defaults: { 'fs.read': 'allow', 'search.code': 'allow', 'terminal.exec': 'deny' },
+        },
+        prompt: 'No shell access.',
+      }
+
+      // SSOT predicates: shouldAttachMetisTerminal & shouldAttachMetisSearch
+      assert.equal(shouldAttachMetisTerminal(defaultRole), true)
+      assert.equal(shouldAttachMetisTerminal(explorerRole), false)
+      assert.equal(shouldAttachMetisTerminal(plannerRole), false)
+      assert.equal(shouldAttachMetisTerminal(imageGenRole), false)
+      assert.equal(shouldAttachMetisTerminal(deniedTerminalRole), false)
+
+      // POSIX: terminal role skips metis-search; read-only search roles attach metis-search; image-gen skips both
+      assert.equal(shouldAttachMetisSearch(defaultRole, 'linux'), false)
+      assert.equal(shouldAttachMetisSearch(defaultRole, 'darwin'), false)
+      assert.equal(shouldAttachMetisSearch(explorerRole, 'linux'), true)
+      assert.equal(shouldAttachMetisSearch(plannerRole, 'darwin'), true)
+      assert.equal(shouldAttachMetisSearch(deniedTerminalRole, 'linux'), true)
+      assert.equal(shouldAttachMetisSearch(imageGenRole, 'linux'), false)
+
+      // Windows: terminal role with search.code attaches BOTH metis-terminal and metis-search
+      assert.equal(shouldAttachMetisSearch(defaultRole, 'win32'), true)
+      assert.equal(shouldAttachMetisSearch(explorerRole, 'win32'), true)
+      assert.equal(shouldAttachMetisSearch(imageGenRole, 'win32'), false)
+
+      const compiler = new AgyRoleCompiler({
+        overlayDir,
+        policiesDir,
+        hookShimPath: DIST_HOOK_SHIM_PATH,
+        terminalBackend: 'metis-mcp',
+      })
+
+      // 1. POSIX default role: excludes native run_command & manage_task, eager includes metis-terminal ONLY (NOT metis-search)
+      const posixDefault = compiler.compileRole(defaultRole, {
+        attachedMcpServers: ['metis-work', 'metis-terminal', 'metis-search'],
+        platform: 'linux',
+      })
+      assert.equal(posixDefault.tools.includes('run_command'), false)
+      assert.equal(posixDefault.tools.includes('manage_task'), false)
+      assert.deepEqual(posixDefault.meta.antigravity.eagerMcpServers, [
+        'metis-work',
+        'metis-terminal',
+      ])
+      const posixPolicyPath = posixDefault.writeSessionPolicy('conv-p2b-posix', workspaceDir)
+      const posixPolicy = JSON.parse(readFileSync(posixPolicyPath, 'utf8')) as AgySessionHookPolicyFile
+      assert.ok(posixPolicy.deniedTools.includes('run_command'))
+      assert.ok(posixPolicy.deniedTools.includes('manage_task'))
+
+      // 2. POSIX read-only explorer role: eager includes metis-search (NOT metis-terminal)
+      const posixExplorer = compiler.compileRole(explorerRole, {
+        attachedMcpServers: ['metis-work', 'metis-search'],
+        platform: 'linux',
+      })
+      assert.equal(posixExplorer.tools.includes('run_command'), false)
+      assert.deepEqual(posixExplorer.meta.antigravity.eagerMcpServers, [
+        'metis-work',
+        'metis-search',
+      ])
+
+      // 3. Windows default role: eager includes BOTH metis-terminal and metis-search
+      const winDefault = compiler.compileRole(defaultRole, {
+        attachedMcpServers: ['metis-work', 'metis-terminal', 'metis-search'],
+        platform: 'win32',
+      })
+      assert.equal(winDefault.tools.includes('run_command'), false)
+      assert.deepEqual(winDefault.meta.antigravity.eagerMcpServers, [
+        'metis-work',
+        'metis-terminal',
+        'metis-search',
+      ])
+
+      // 4. Even with mcp:* wildcard capability, POSIX terminal role NEVER leaks metis-search into eagerMcpServers
+      const wildcardRole: MetisRoleSpec = {
+        ...defaultRole,
+        id: 'wildcard-coder',
+        capabilities: [...defaultRole.capabilities, 'mcp:*'],
+      }
+      const posixWildcard = compiler.compileRole(wildcardRole, {
+        attachedMcpServers: ['metis-terminal', 'metis-search', 'custom-mcp'],
+        platform: 'linux',
+      })
+      assert.deepEqual(posixWildcard.meta.antigravity.eagerMcpServers, [
+        'custom-mcp',
+        'metis-terminal',
+      ])
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('M7: agy-hook-shim preserves built-in Metis MCP prefixes while still denying native run_command', () => {
+    // Direct stripAgyToolNamespace assertions
+    assert.equal(stripAgyToolNamespace('metis-terminal/run_command'), 'metis-terminal/run_command')
+    assert.equal(stripAgyToolNamespace('metis-terminal:run_command'), 'metis-terminal:run_command')
+    assert.equal(stripAgyToolNamespace('metis-terminal.run_command'), 'metis-terminal.run_command')
+    assert.equal(stripAgyToolNamespace('metis_terminal/run_command'), 'metis_terminal/run_command')
+    assert.equal(stripAgyToolNamespace('default_api:metis-terminal/run_command'), 'metis-terminal/run_command')
+    assert.equal(stripAgyToolNamespace('metis-search/search_content'), 'metis-search/search_content')
+    assert.equal(stripAgyToolNamespace('metis_search:search_files'), 'metis_search:search_files')
+    assert.equal(stripAgyToolNamespace('metis-work/work_query'), 'metis-work/work_query')
+    assert.equal(stripAgyToolNamespace('metis_work.work_mutate'), 'metis_work.work_mutate')
+    assert.equal(stripAgyToolNamespace('run_command'), 'run_command')
+    assert.equal(stripAgyToolNamespace('default_api:run_command'), 'run_command')
+
+    const root = makeTempDir('metis-agy-m7-')
+    const overlayDir = join(root, 'acp-overlay')
+    const policiesDir = join(root, 'runtime', 'agy-policies')
+    const workspaceDir = join(root, 'workspace')
+    mkdirSync(workspaceDir, { recursive: true })
+    try {
+      const compiler = new AgyRoleCompiler({
+        overlayDir,
+        policiesDir,
+        terminalBackend: 'metis-mcp',
+      })
+      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+      const compiled = compiler.compileRole(defaultRole, {
+        attachedMcpServers: ['metis-terminal'],
+      })
+      const policyPath = compiled.writeSessionPolicy('conv-m7-1', workspaceDir)
+      const policy = JSON.parse(readFileSync(policyPath, 'utf8')) as AgySessionHookPolicyFile
+      assert.ok(policy.deniedTools.includes('run_command'))
+
+      // Built-in Metis MCP tool calls MUST be allowed (NOT collapsed to native 'run_command')
+      for (const mcpName of [
+        'metis-terminal/run_command',
+        'metis-terminal:run_command',
+        'metis-terminal.run_command',
+        'metis_terminal/run_command',
+        'default_api:metis-terminal/run_command',
+      ]) {
+        assert.equal(
+          evaluateAgyPolicyDecision(policy, {
+            name: mcpName,
+            args: { command: 'echo ok' },
+          }).decision,
+          'allow',
+          `expected ${mcpName} to be allowed under terminalBackend=metis-mcp`,
+        )
+      }
+
+      // Native run_command (direct and vendor-namespaced) MUST STILL be denied
+      for (const nativeName of ['run_command', 'default_api:run_command', 'tools/run_command']) {
+        assert.equal(
+          evaluateAgyPolicyDecision(policy, {
+            name: nativeName,
+            args: { CommandLine: 'echo ok' },
+          }).decision,
+          'deny',
+          `expected native ${nativeName} to remain denied`,
+        )
+      }
+
+      // Verify live subprocess via --experimental-strip-types against src/agy-hook-shim.ts
+      const runSrcShim = (name: string): { readonly decision: 'allow' | 'deny' } => {
+        const out = execFileSync(
+          process.execPath,
+          ['--experimental-strip-types', SRC_HOOK_SHIM_PATH, '--policies-dir', policiesDir],
+          {
+            input: JSON.stringify({
+              rootConversationId: 'conv-m7-1',
+              cwd: workspaceDir,
+              toolCall: { name, args: { command: 'echo ok' } },
+            }),
+            encoding: 'utf8',
+            env: { ...process.env, METIS_AGY_POLICIES_DIR: '' },
+          },
+        )
+        return JSON.parse(out.trim()) as { readonly decision: 'allow' | 'deny' }
+      }
+      assert.equal(runSrcShim('metis-terminal/run_command').decision, 'allow')
+      assert.equal(runSrcShim('metis-terminal:run_command').decision, 'allow')
+      assert.equal(runSrcShim('run_command').decision, 'deny')
+      assert.equal(runSrcShim('default_api:run_command').decision, 'deny')
     } finally {
       safeRemoveTree(root)
     }

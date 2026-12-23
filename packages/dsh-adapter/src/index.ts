@@ -85,13 +85,27 @@ export function extractProcessLaunchToken(
 }
 
 export {
+  buildShellExecArgv,
+  buildShellPathProbeArgv,
   buildUserShellPathProbeArgv,
+  classifyShellDialect,
   detectUserShell,
   parseUserShellPathProbeOutput,
+  resolveUserShell,
+  toUserShellDescriptor,
+  type BuildShellExecArgvOptions,
   type DetectUserShellOptions,
+  type ResolveUserShellOptions,
+  type ResolvedUserShell,
   type UserShellDescriptor,
   type UserShellDialect,
+  type UserShellSource,
 } from "./user-shell.ts";
+export type {
+  MetisProjectEnvResolverLike,
+  MetisResolvedProjectEnv,
+  MetisUserShellExecutorInternals,
+} from "./user-shell-executor.ts";
 export {
   LEAKED_DSH_ENV_KEYS,
   applyIsolatedRuntimeEnv,
@@ -102,11 +116,13 @@ export {
   resolveMetisAgentsHome,
   resolveMetisAgyPoliciesDir,
   resolveMetisDefaultWorkspaceDir,
+  resolveMetisEnvSettingsPath,
   resolveMetisHome,
   resolveMetisHostConfigDir,
   resolveMetisHostHome,
   resolveMetisRolesDir,
   resolveMetisTempDir,
+  resolveMetisTerminalTmpDir,
   resolveMetisWorktreesDir,
   type IsolatedRuntimeEnvOptions,
 } from "./runtime-env.ts";

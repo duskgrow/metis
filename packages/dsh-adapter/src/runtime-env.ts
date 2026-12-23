@@ -87,6 +87,16 @@ export function resolveMetisHostConfigDir(metisHome?: string): string {
   return join(resolveMetisRoot(metisHome), "host");
 }
 
+/** Resolve Metis environment settings file under `METIS_HOME/host/env-settings.json`. */
+export function resolveMetisEnvSettingsPath(metisHome?: string): string {
+  return join(resolveMetisHostConfigDir(metisHome), "env-settings.json");
+}
+
+/** Resolve Metis managed terminal temp directory under `METIS_HOME/tmp/terminal`. */
+export function resolveMetisTerminalTmpDir(metisHome?: string): string {
+  return join(resolveMetisRoot(metisHome), "tmp", "terminal");
+}
+
 export interface IsolatedRuntimeEnvOptions {
   readonly metisHome: string;
   readonly baseEnv?: NodeJS.ProcessEnv;

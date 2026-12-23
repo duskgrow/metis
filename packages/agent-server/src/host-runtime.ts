@@ -15,6 +15,7 @@ import {
   parseMetisElicitationAction,
   parseMetisOnAskPolicy,
   parseMetisPromptContentParts,
+  parseMetisUpdateEnvSettingsRequest,
   parseSlashCommandLine,
   sanitizeExternalElicitationUrl,
   type HostAuthTerminalCancelRequest,
@@ -86,6 +87,7 @@ import {
   type HostSubagentTimingSummary,
   type MetisCapabilityId,
   type MetisElicitationAction,
+  type MetisEnvSettingsResponse,
   type MetisGlobalPermissionBaseline,
   type MetisMessageAttachment,
   type MetisOnAskPolicy,
@@ -99,6 +101,7 @@ import {
   type MetisSessionArtifactContent,
   type MetisSessionGrant,
   type MetisTurnTelemetry,
+  type MetisUpdateEnvSettingsRequest,
   type ParsedSlashCommand,
   type ProviderQuotaSnapshot,
   type SlashCommandDescriptor,
@@ -109,6 +112,9 @@ import {
   type SlashCommandSource,
   type SlashCommandStatePatch,
 } from '@metis/protocol'
+import type { EnvSettingsStore } from './env-settings.ts'
+import type { InternalCapabilityBridge } from './internal-capability-bridge.ts'
+import type { ProjectEnvResolver } from './project-env-resolver.ts'
 import type { MetisRoleRegistry } from './roles.ts'
 import type {
   AddSessionGrantInput,
@@ -5689,6 +5695,12 @@ export interface MetisHostRuntimeOptions {
   readonly roleRegistry?: MetisRoleRegistry
   /** Optional server-owned per-session policy & grants registry. */
   readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
+  /** Optional Phase 2B host shell & direnv settings store. */
+  readonly envSettingsStore?: EnvSettingsStore
+  /** Optional Phase 2B host project environment & shell resolver. */
+  readonly projectEnvResolver?: ProjectEnvResolver
+  /** Optional Phase 2B internal capability bridge for invalidating approval tickets on policy changes. */
+  readonly internalCapabilityBridge?: InternalCapabilityBridge
 }
 
 function mapRoleSandboxToDshPermissionMode(role: MetisRoleSpec): HostPermissionMode {
@@ -5877,6 +5889,9 @@ export class MetisHostRuntime {
   private readonly mcpCatalogProvider?: HostMcpCatalogProvider
   private readonly roleRegistry?: MetisRoleRegistry
   private readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
+  private readonly envSettingsStore?: EnvSettingsStore
+  private readonly projectEnvResolver?: ProjectEnvResolver
+  private readonly internalCapabilityBridge?: InternalCapabilityBridge
 
   constructor(
     runtimes: readonly HostEngineRuntime[] = [],
@@ -5893,6 +5908,46 @@ export class MetisHostRuntime {
     this.mcpCatalogProvider = options.mcpCatalogProvider
     this.roleRegistry = options.roleRegistry
     this.sessionPolicyRegistry = options.sessionPolicyRegistry
+    this.envSettingsStore = options.envSettingsStore
+    this.projectEnvResolver = options.projectEnvResolver
+    this.internalCapabilityBridge = options.internalCapabilityBridge
+  }
+
+  private requireEnvSettingsService(): {
+    readonly store: EnvSettingsStore
+    readonly resolver: ProjectEnvResolver
+  } {
+    if (!this.envSettingsStore || !this.projectEnvResolver) {
+      throw new HostRuntimeError(503, 'RUNTIME_UNAVAILABLE', '环境与 Shell 设置服务不可用')
+    }
+    return {
+      store: this.envSettingsStore,
+      resolver: this.projectEnvResolver,
+    }
+  }
+
+  async getEnvSettings(cwd?: string): Promise<MetisEnvSettingsResponse> {
+    const { resolver } = this.requireEnvSettingsService()
+    return resolver.getStatus(optStr(cwd))
+  }
+
+  async updateEnvSettings(
+    patch: MetisUpdateEnvSettingsRequest | unknown,
+    cwd?: string,
+  ): Promise<MetisEnvSettingsResponse> {
+    const { store, resolver } = this.requireEnvSettingsService()
+    let validated: MetisUpdateEnvSettingsRequest
+    try {
+      validated = parseMetisUpdateEnvSettingsRequest(patch)
+    } catch (error) {
+      throw new HostRuntimeError(
+        400,
+        'BAD_REQUEST',
+        error instanceof Error ? error.message : 'Invalid env settings patch',
+      )
+    }
+    store.saveSettings(validated)
+    return resolver.getStatus(optStr(cwd))
   }
 
   private requireRoleRegistry(): MetisRoleRegistry {
@@ -5929,7 +5984,9 @@ export class MetisHostRuntime {
     readonly spec?: unknown
     readonly markdown?: unknown
   }): { readonly role: MetisRoleSpec; readonly markdown: string } {
-    return this.requireRoleRegistry().saveRole(input)
+    const result = this.requireRoleRegistry().saveRole(input)
+    this.internalCapabilityBridge?.clearAllApprovalTickets()
+    return result
   }
 
   deleteRole(id: string): {
@@ -5937,7 +5994,9 @@ export class MetisHostRuntime {
     readonly id: string
     readonly revertedToBuiltin: boolean
   } {
-    return this.requireRoleRegistry().deleteRole(id)
+    const result = this.requireRoleRegistry().deleteRole(id)
+    this.internalCapabilityBridge?.clearAllApprovalTickets()
+    return result
   }
 
   getPermissionsBaseline(): { readonly baseline: MetisGlobalPermissionBaseline } {
@@ -5947,7 +6006,9 @@ export class MetisHostRuntime {
   savePermissionsBaseline(baseline: unknown): {
     readonly baseline: MetisGlobalPermissionBaseline
   } {
-    return { baseline: this.requireRoleRegistry().saveGlobalBaseline(baseline) }
+    const saved = this.requireRoleRegistry().saveGlobalBaseline(baseline)
+    this.internalCapabilityBridge?.clearAllApprovalTickets()
+    return { baseline: saved }
   }
 
   listSessionGrants(sessionId: string): {
@@ -5971,6 +6032,7 @@ export class MetisHostRuntime {
     const registry = this.requireSessionPolicyRegistry()
     try {
       const result = registry.addGrant(sessionId, grant)
+      this.internalCapabilityBridge?.clearApprovalTickets(sessionId)
       this.getEventBus()?.notify(sessionId)
       return {
         sessionId,
@@ -5997,6 +6059,7 @@ export class MetisHostRuntime {
     const registry = this.requireSessionPolicyRegistry()
     const result = registry.revokeGrant(sessionId, grantId)
     if (result.revoked) {
+      this.internalCapabilityBridge?.clearApprovalTickets(sessionId)
       this.getEventBus()?.notify(sessionId)
     }
     return {
@@ -6582,6 +6645,7 @@ export class MetisHostRuntime {
   ): Promise<HostSetPermissionModeResponse> {
     const runtime = this.resolveRuntimeForSession(req.sessionId)
     await runtime.setPermissionMode(req.sessionId, req.mode, signal)
+    this.internalCapabilityBridge?.clearApprovalTickets(req.sessionId)
     return {
       ok: true,
       sessionId: req.sessionId,
@@ -7461,6 +7525,19 @@ export function createHostRuntimeFetchHandler(
           )
         }
         const result = hostRuntime.savePermissionsBaseline(body.baseline)
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.envSettings && method === 'GET') {
+        const cwd = optStr(url.searchParams.get('cwd'))
+        const result = await hostRuntime.getEnvSettings(cwd)
+        return jsonResponse(result)
+      }
+
+      if (pathname === METIS_RUNTIME_ROUTES.envSettings && method === 'PUT') {
+        const body = await readJsonObject(request)
+        const cwd = optStr(url.searchParams.get('cwd'))
+        const result = await hostRuntime.updateEnvSettings(body, cwd)
         return jsonResponse(result)
       }
 

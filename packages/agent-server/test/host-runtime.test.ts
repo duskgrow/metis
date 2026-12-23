@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import {
   METIS_RUNTIME_ROUTES,
@@ -12,9 +15,13 @@ import {
   type HostSessionMutationResponse,
   type HostSessionPromptResponse,
   type HostSessionsListResponse,
+  type MetisEnvSettingsResponse,
   type SlashCommandExecuteResult,
   type SlashCommandListResponse,
 } from '@metis/protocol'
+import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
+import { EnvSettingsStore } from '../src/env-settings.ts'
+import { ProjectEnvResolver } from '../src/project-env-resolver.ts'
 import {
   ACP_RUNTIME_CAPABILITIES,
   DSH_RUNTIME_CAPABILITIES,
@@ -2966,4 +2973,130 @@ test('DshEngineRuntime.listSessions marks sessions as origin=subagent from live 
   assert.equal(byId.get('dsh-cold-proj-sub')?.origin, 'subagent')
   assert.equal(byId.get('dsh-cold-proj-sub')?.parentSessionId, 'dsh-parent')
   assert.equal(byId.get('dsh-parent')?.origin, 'user')
+})
+
+test('Phase 2B: GET and PUT /api/metis/runtime/env-settings round-trip, validate patches, and never leak env secrets or DIRENV_DIFF', async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'metis-host-env-settings-'))
+  const metisHome = join(rootDir, 'metis-home')
+  const projectDir = join(rootDir, 'workspace')
+  writeFileSync(join(rootDir, 'placeholder.txt'), 'ok', 'utf8')
+  try {
+    const envSettingsStore = new EnvSettingsStore({ metisHome })
+    const projectEnvResolver = new ProjectEnvResolver({
+      envSettingsStore,
+      platform: 'linux',
+      baseHostEnv: {
+        PATH: '/usr/bin:/bin',
+        SHELL: '/bin/bash',
+        HOME: rootDir,
+        HOST_SECRET_KEY: 'super-secret-host-token',
+      },
+      pathExists: (candidate) =>
+        candidate === '/bin/zsh' || candidate === '/bin/bash' || candidate === '/bin/sh',
+      findNearestEnvrc: async (cwd) => (cwd === projectDir ? join(projectDir, '.envrc') : undefined),
+      probeDirenvBinary: async () => ({
+        available: true,
+        binaryPath: '/usr/bin/direnv',
+        version: '2.34.0',
+      }),
+      runDirenvExportJson: async () => ({
+        stdout: JSON.stringify({
+          DIRENV_DIR: `-${projectDir}`,
+          DIRENV_FILE: join(projectDir, '.envrc'),
+          DIRENV_DIFF: 'eJz_SUPER_SECRET_DIRENV_DIFF_BLOB',
+          PROJECT_API_SECRET: 'metis-test-secret-do-not-leak',
+        }),
+        stderr: '',
+        exitCode: 0,
+      }),
+    })
+
+    const runtime = new MetisHostRuntime([], {
+      envSettingsStore,
+      projectEnvResolver,
+    })
+    const handler = createHostRuntimeFetchHandler(runtime)
+
+    // 1. GET defaults with ?cwd= query param
+    const getRes = await handler(
+      new Request(
+        `http://127.0.0.1${METIS_RUNTIME_ROUTES.envSettings}?cwd=${encodeURIComponent(projectDir)}`,
+        { method: 'GET' },
+      ),
+    )
+    assert.equal(getRes.status, 200)
+    const getRawText = await getRes.text()
+    assert.equal(getRawText.includes('DIRENV_DIFF'), false)
+    assert.equal(getRawText.includes('eJz_SUPER_SECRET_DIRENV_DIFF_BLOB'), false)
+    assert.equal(getRawText.includes('metis-test-secret-do-not-leak'), false)
+    assert.equal(getRawText.includes('super-secret-host-token'), false)
+
+    const initialPayload = JSON.parse(getRawText) as MetisEnvSettingsResponse
+    assert.equal(initialPayload.settings.shell, 'auto')
+    assert.equal(initialPayload.settings.direnv.enabled, 'auto')
+    assert.equal(initialPayload.shell.resolved, '/bin/bash')
+    assert.equal(initialPayload.direnv.available, true)
+    assert.equal(initialPayload.direnv.activeForCwd, true)
+    assert.equal(initialPayload.cwd, projectDir)
+
+    // 2. PUT valid update (override shell + disable direnv) persists and returns fresh status
+    const putRes = await handler(
+      new Request(
+        `http://127.0.0.1${METIS_RUNTIME_ROUTES.envSettings}?cwd=${encodeURIComponent(projectDir)}`,
+        {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            shell: '/bin/zsh',
+            direnv: { enabled: false },
+          }),
+        },
+      ),
+    )
+    assert.equal(putRes.status, 200)
+    const putText = await putRes.text()
+    assert.equal(putText.includes('DIRENV_DIFF'), false)
+    assert.equal(putText.includes('metis-test-secret-do-not-leak'), false)
+    const updatedPayload = JSON.parse(putText) as MetisEnvSettingsResponse
+    assert.equal(updatedPayload.settings.shell, '/bin/zsh')
+    assert.equal(updatedPayload.settings.direnv.enabled, false)
+    assert.equal(updatedPayload.shell.configured, '/bin/zsh')
+    assert.equal(updatedPayload.shell.resolved, '/bin/zsh')
+    assert.equal(updatedPayload.shell.source, 'override')
+    assert.equal(updatedPayload.direnv.mode, false)
+    assert.equal(updatedPayload.direnv.activeForCwd, false)
+
+    // 3. PUT invalid patch returns 400 BAD_REQUEST
+    const badShellRes = await handler(
+      new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.envSettings}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ shell: '   ' }),
+      }),
+    )
+    assert.equal(badShellRes.status, 400)
+    const badShellBody = (await badShellRes.json()) as { ok: boolean; code: string }
+    assert.equal(badShellBody.ok, false)
+    assert.equal(badShellBody.code, 'BAD_REQUEST')
+
+    const badDirenvRes = await handler(
+      new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.envSettings}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ direnv: { enabled: 'always' } }),
+      }),
+    )
+    assert.equal(badDirenvRes.status, 400)
+
+    // 4. Unconfigured runtime returns 503 RUNTIME_UNAVAILABLE
+    const unconfiguredHandler = createHostRuntimeFetchHandler(new MetisHostRuntime([]))
+    const unavailRes = await unconfiguredHandler(
+      new Request(`http://127.0.0.1${METIS_RUNTIME_ROUTES.envSettings}`, { method: 'GET' }),
+    )
+    assert.equal(unavailRes.status, 503)
+
+    projectEnvResolver.dispose()
+  } finally {
+    safeRemoveTree(rootDir)
+  }
 })

@@ -152,13 +152,14 @@ import {
 describe('HOST_PERMISSION_MODES & parseHostPermissionMode', () => {
   it('exposes the canonical permission mode list and route constants', () => {
     assert.deepEqual(HOST_PERMISSION_MODES, ['plan', 'default', 'auto-edit', 'full-access'])
-    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 27)
+    assert.equal(Object.keys(METIS_RUNTIME_ROUTES).length, 28)
     assert.deepEqual(METIS_RUNTIME_ROUTES, {
       engines: '/api/metis/runtime/engines',
       quotas: '/api/metis/runtime/quotas',
       mcpCatalog: '/api/metis/runtime/mcp',
       roles: '/api/metis/runtime/roles',
       permissionsBaseline: '/api/metis/runtime/permissions',
+      envSettings: '/api/metis/runtime/env-settings',
       engineAuthStatus: '/api/metis/runtime/auth/status',
       engineAuthenticate: '/api/metis/runtime/auth/login',
       engineLogout: '/api/metis/runtime/auth/logout',
@@ -1976,7 +1977,11 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
     // Verify top-level @metis/protocol re-exports MCP SSOT helpers & MetisToolCallEvent.mcpSemanticKind
     assert.equal(isLazyMcpToolName('call_mcp_tool'), true)
     assert.equal(LAZY_MCP_DISPATCHER_NAMES.size, 2)
-    assert.deepEqual(BUILTIN_KNOWN_MCP_SERVERS, ['metis-work'])
+    assert.deepEqual(BUILTIN_KNOWN_MCP_SERVERS, [
+      'metis-work',
+      'metis-terminal',
+      'metis-search',
+    ])
     assert.equal(MCP_SYNTHETIC_INPUT_KEYS.has('toolSummary'), true)
     assert.equal(METIS_MCP_SEMANTIC_KINDS.length, 12)
     assert.deepEqual(stripMcpSyntheticInputKeys({ a: 1, toolSummary: 'x' }), { a: 1 })
@@ -2015,7 +2020,15 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
     assert.equal(typeof runtimeMod.escapeGlobLiteral, 'function')
     assert.equal(METIS_RUNTIME_ROUTES.roles, '/api/metis/runtime/roles')
     assert.equal(METIS_RUNTIME_ROUTES.permissionsBaseline, '/api/metis/runtime/permissions')
+    assert.equal(METIS_RUNTIME_ROUTES.envSettings, '/api/metis/runtime/env-settings')
     assert.equal(METIS_RUNTIME_ROUTES.sessionGrants, '/api/metis/sessions/grants')
+    assert.equal(typeof runtimeMod.createDefaultMetisEnvSettings, 'function')
+    assert.equal(typeof runtimeMod.parseMetisEnvSettings, 'function')
+    assert.equal(typeof runtimeMod.mergeMetisEnvSettings, 'function')
+    assert.equal(runtimeMod.METIS_TERMINAL_MCP_SERVER, 'metis-terminal')
+    assert.equal(runtimeMod.METIS_SEARCH_MCP_SERVER, 'metis-search')
+    assert.equal(typeof runtimeMod.isMetisTerminalMcpServer, 'function')
+    assert.equal(typeof runtimeMod.isMetisSearchMcpServer, 'function')
 
     const compactResult: SlashCommandExecuteResult = {
       outcome: 'executed',

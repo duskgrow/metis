@@ -227,6 +227,7 @@ export const SEARCH_TOOL_NAMES: ReadonlySet<string> = new Set([
   'codebase_search',
   'file_search',
   'search_files',
+  'search_content',
   'search_code',
 ])
 
@@ -333,8 +334,18 @@ export const LAZY_MCP_DISPATCHER_NAMES: ReadonlySet<string> = new Set([
   'mcp_call_tool',
 ])
 
+/** Canonical MCP server name for the Metis built-in terminal runtime. */
+export const METIS_TERMINAL_MCP_SERVER = 'metis-terminal' as const
+
+/** Canonical MCP server name for the Metis built-in search runtime. */
+export const METIS_SEARCH_MCP_SERVER = 'metis-search' as const
+
 /** Built-in Metis-owned MCP server names always known for prefix disambiguation & canonicalization. */
-export const BUILTIN_KNOWN_MCP_SERVERS: readonly string[] = ['metis-work']
+export const BUILTIN_KNOWN_MCP_SERVERS: readonly string[] = [
+  'metis-work',
+  METIS_TERMINAL_MCP_SERVER,
+  METIS_SEARCH_MCP_SERVER,
+]
 
 /** Model-injected synthetic summary keys that are not real MCP tool arguments. */
 export const MCP_SYNTHETIC_INPUT_KEYS: ReadonlySet<string> = new Set([
@@ -520,6 +531,20 @@ function isMetisWorkMcpServer(server: string | undefined): boolean {
   const norm = optStr(server)?.toLowerCase()
   if (!norm) return false
   return norm === 'metis-work' || norm === 'metis_work'
+}
+
+/** Return true when `server` refers to the built-in `metis-terminal` MCP server. */
+export function isMetisTerminalMcpServer(server: string | undefined): boolean {
+  const norm = optStr(server)?.toLowerCase()
+  if (!norm) return false
+  return norm === 'metis-terminal' || norm === 'metis_terminal'
+}
+
+/** Return true when `server` refers to the built-in `metis-search` MCP server. */
+export function isMetisSearchMcpServer(server: string | undefined): boolean {
+  const norm = optStr(server)?.toLowerCase()
+  if (!norm) return false
+  return norm === 'metis-search' || norm === 'metis_search'
 }
 
 function collectKnownMcpServers(
@@ -877,6 +902,30 @@ export function classifyMcpSemanticKind(
     }
   }
 
+  // Must run before generic sets like TODO_TOOL_NAMES so `metis-terminal`
+  // `task_list` classifies as `'execute'` rather than `'todo'`.
+  if (isMetisTerminalMcpServer(input.mcpServer) && toolLower) {
+    switch (toolLower) {
+      case 'run_command':
+      case 'task_output':
+      case 'task_list':
+      case 'task_control':
+        return 'execute'
+      default:
+        break
+    }
+  }
+
+  if (isMetisSearchMcpServer(input.mcpServer) && toolLower) {
+    switch (toolLower) {
+      case 'search_files':
+      case 'search_content':
+        return 'search'
+      default:
+        break
+    }
+  }
+
   const normalizedRawKind = optStr(input.rawKind)?.toLowerCase()
   if (
     normalizedRawKind &&
@@ -921,10 +970,18 @@ export function classifyMcpToolAccess(input: ClassifyMcpSemanticsInput): MetisMc
   if (input.annotations?.destructiveHint === true) return 'write'
   if (input.annotations?.readOnlyHint === true) return 'read'
 
-  const toolLower = optStr(input.mcpTool)?.toLowerCase()
+  const rawTool = optStr(input.mcpTool)
+  const toolLower = rawTool ? stripToolNamespace(rawTool).toLowerCase() : undefined
   if (isMetisWorkMcpServer(input.mcpServer) && toolLower) {
     if (toolLower === 'work_query' || toolLower === 'work_recall') return 'read'
     if (toolLower === 'work_mutate' || toolLower === 'work_signal') return 'write'
+  }
+  if (isMetisTerminalMcpServer(input.mcpServer) && toolLower) {
+    if (toolLower === 'run_command' || toolLower === 'task_control') return 'write'
+    if (toolLower === 'task_output' || toolLower === 'task_list') return 'read'
+  }
+  if (isMetisSearchMcpServer(input.mcpServer) && toolLower) {
+    if (toolLower === 'search_files' || toolLower === 'search_content') return 'read'
   }
 
   return 'unknown'
@@ -954,6 +1011,19 @@ export function isFileModifyingToolName(
 ): boolean {
   if (isMetisWorkMcpServer(opts?.mcpServer)) {
     return false
+  }
+  if (isMetisSearchMcpServer(opts?.mcpServer)) {
+    return false
+  }
+  if (isMetisTerminalMcpServer(opts?.mcpServer)) {
+    const rawMcpTool = optStr(opts?.mcpTool)
+    const mcpToolLower = rawMcpTool ? stripToolNamespace(rawMcpTool).toLowerCase() : undefined
+    if (mcpToolLower === 'task_output' || mcpToolLower === 'task_list') {
+      return false
+    }
+    if (mcpToolLower === 'run_command' || mcpToolLower === 'task_control') {
+      return true
+    }
   }
   if (opts?.mcpSemanticKind) {
     return FILE_MODIFYING_TOOL_KINDS.has(opts.mcpSemanticKind)

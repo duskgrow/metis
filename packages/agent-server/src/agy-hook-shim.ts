@@ -178,12 +178,15 @@ function nonEmptyString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined
 }
 
+const BUILTIN_METIS_MCP_PREFIX_RE = /^(?:metis[-_](?:terminal|search|work))[:/.]/i
+
 function isMcpPrefixLower(lower: string): boolean {
   return (
     lower.startsWith('mcp__') ||
     lower.startsWith('mcp_') ||
     lower.startsWith('mcp:') ||
-    lower.startsWith('mcp/')
+    lower.startsWith('mcp/') ||
+    BUILTIN_METIS_MCP_PREFIX_RE.test(lower)
   )
 }
 

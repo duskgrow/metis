@@ -10,6 +10,8 @@ import {
   extractToolCommand,
   isLazyMcpToolName,
   isMcpPrefixedToolName,
+  isMetisSearchMcpServer,
+  isMetisTerminalMcpServer,
   isSubagentToolName,
   isValidMetisCapabilityId,
   mapDshPermissionPreset,
@@ -1434,9 +1436,14 @@ function parseSearchViewResults(
   readonly totalMatches: number
   readonly totalFiles: number
   readonly truncated: boolean
+  readonly query?: string
+  readonly scope?: string
 } {
   const byFile = new Map<string, Array<{ readonly line?: number; readonly text: string }>>()
   let totalMatches = 0
+  let structuredQuery: string | undefined
+  let structuredScope: string | undefined
+  let structuredTruncated = false
 
   const addFileOnly = (path: string): void => {
     const cleaned = path.trim()
@@ -1463,18 +1470,26 @@ function parseSearchViewResults(
 
   const ingestStructured = (source: unknown): boolean => {
     let items: unknown[] | undefined
+    let recognizedRecord = false
     if (Array.isArray(source)) {
       items = source
     } else if (isRecord(source)) {
-      for (const key of ['matches', 'results', 'hits', 'items', 'entries', 'files'] as const) {
+      structuredQuery ??= optStr(source.query) ?? optStr(source.pattern)
+      structuredScope ??= optStr(source.scope) ?? optStr(source.path)
+      if (source.truncated === true) {
+        structuredTruncated = true
+      }
+      for (const key of ['groups', 'matches', 'results', 'hits', 'items', 'entries', 'files'] as const) {
         if (Array.isArray(source[key])) {
           items = source[key] as unknown[]
+          recognizedRecord = true
           break
         }
       }
     }
-    if (!items || items.length === 0) return false
-    let parsedAny = false
+    if (!items) return false
+    if (items.length === 0) return recognizedRecord
+    let parsedAny = recognizedRecord
     for (const item of items) {
       if (typeof item === 'string') {
         const trimmed = item.trim()
@@ -1617,7 +1632,9 @@ function parseSearchViewResults(
     groups,
     totalMatches,
     totalFiles,
-    truncated,
+    truncated: truncated || structuredTruncated,
+    ...(structuredQuery ? { query: structuredQuery } : {}),
+    ...(structuredScope ? { scope: structuredScope } : {}),
   }
 }
 
@@ -2181,7 +2198,10 @@ export interface BuildMetisToolViewPayloadInput {
   readonly mcpSemanticKind?: MetisMcpSemanticKind
 }
 
-function passesMcpSemanticViewGate(payload: MetisToolViewPayload | undefined): boolean {
+function passesMcpSemanticViewGate(
+  payload: MetisToolViewPayload | undefined,
+  ctx?: { readonly mcpServer?: string },
+): boolean {
   if (!payload) return false
   switch (payload.kind) {
     case 'edit':
@@ -2193,7 +2213,10 @@ function passesMcpSemanticViewGate(payload: MetisToolViewPayload | undefined): b
     case 'read':
       return payload.path.trim().length > 0 && payload.content.length > 0
     case 'search':
-      return payload.groups.length > 0
+      return (
+        payload.groups.length > 0 ||
+        (isMetisSearchMcpServer(ctx?.mcpServer) && Boolean(payload.query || payload.scope))
+      )
     case 'delete_move':
       return payload.entries.length > 0
     case 'execute':
@@ -2320,17 +2343,19 @@ function buildToolViewPayloadForKind(
     }
 
     case 'search': {
-      const query = structuredInput
-        ? optStr(structuredInput.query) ??
-          optStr(structuredInput.Query) ??
-          optStr(structuredInput.pattern) ??
-          optStr(structuredInput.Pattern) ??
-          optStr(structuredInput.regex) ??
-          optStr(structuredInput.search) ??
-          optStr(structuredInput.term) ??
-          optStr(structuredInput.glob) ??
-          optStr(structuredInput.text)
-        : undefined
+      const parsed = parseSearchViewResults(rawOutput, fullOutputText)
+      const query =
+        (structuredInput
+          ? optStr(structuredInput.query) ??
+            optStr(structuredInput.Query) ??
+            optStr(structuredInput.pattern) ??
+            optStr(structuredInput.Pattern) ??
+            optStr(structuredInput.regex) ??
+            optStr(structuredInput.search) ??
+            optStr(structuredInput.term) ??
+            optStr(structuredInput.glob) ??
+            optStr(structuredInput.text)
+          : undefined) ?? parsed.query
       const scope =
         (structuredInput
           ? optStr(structuredInput.path) ??
@@ -2342,8 +2367,9 @@ function buildToolViewPayloadForKind(
             optStr(structuredInput.root) ??
             optStr(structuredInput.scope) ??
             optStr(structuredInput.include)
-          : undefined) ?? locations[0]?.path
-      const parsed = parseSearchViewResults(rawOutput, fullOutputText)
+          : undefined) ??
+        locations[0]?.path ??
+        parsed.scope
       if (!query && !scope && parsed.groups.length === 0) return undefined
       return parseMetisToolViewPayload({
         kind: 'search',
@@ -2476,12 +2502,56 @@ function buildToolViewPayloadForKind(
     }
 
     case 'execute': {
+      let metisTerminalRec: Record<string, unknown> | undefined
+      if (isMetisTerminalMcpServer(mcpServer)) {
+        if (
+          isRecord(rawOutput) &&
+          (rawOutput.taskId !== undefined ||
+            rawOutput.task_id !== undefined ||
+            rawOutput.output !== undefined ||
+            rawOutput.outputTail !== undefined ||
+            rawOutput.stdout !== undefined ||
+            rawOutput.stderr !== undefined ||
+            rawOutput.exitCode !== undefined ||
+            rawOutput.exit_code !== undefined)
+        ) {
+          metisTerminalRec = rawOutput
+        } else if (fullOutputText) {
+          const trimmed = fullOutputText.trim()
+          if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+            try {
+              const parsed: unknown = JSON.parse(trimmed)
+              if (
+                isRecord(parsed) &&
+                (parsed.taskId !== undefined ||
+                  parsed.task_id !== undefined ||
+                  parsed.output !== undefined ||
+                  parsed.outputTail !== undefined ||
+                  parsed.stdout !== undefined ||
+                  parsed.stderr !== undefined ||
+                  parsed.exitCode !== undefined ||
+                  parsed.exit_code !== undefined)
+              ) {
+                metisTerminalRec = parsed
+              }
+            } catch {
+              // Ignore non-JSON terminal text output.
+            }
+          }
+        }
+      }
+
+      const isMetisTerminalRunCommand =
+        isMetisTerminalMcpServer(mcpServer) && mcpTool?.trim().toLowerCase() === 'run_command'
       const extractedCommand =
         command ??
         extractToolCommand({
           structuredInput,
           toolKind: 'execute',
-        })
+        }) ??
+        (isMetisTerminalRunCommand && metisTerminalRec
+          ? optStr(metisTerminalRec.command)
+          : undefined)
       const resolvedCommand = isMcpSemanticProjection
         ? extractedCommand
         : (extractedCommand ?? summary ?? effectiveName)
@@ -2495,31 +2565,50 @@ function buildToolViewPayloadForKind(
             optStr(structuredInput.working_directory) ??
             optStr(structuredInput.workingDirectory) ??
             optStr(structuredInput.dir)
-          : undefined)
+          : undefined) ??
+        (metisTerminalRec ? optStr(metisTerminalRec.cwd) : undefined)
+      const outputSource = metisTerminalRec ?? (isRecord(rawOutput) ? rawOutput : undefined)
       const resolvedExitCode =
         exitCode ??
-        (isRecord(rawOutput)
-          ? finiteNumber(rawOutput.exitCode ?? rawOutput.exit_code ?? rawOutput.code)
+        (outputSource
+          ? finiteNumber(outputSource.exitCode ?? outputSource.exit_code ?? outputSource.code)
           : undefined)
 
       let stdout: string | undefined
       let stderr: string | undefined
       let combined: string | undefined
-      let wasTruncated = input.truncated === true
+      let wasTruncated = input.truncated === true || metisTerminalRec?.truncated === true
 
-      if (isRecord(rawOutput) && (typeof rawOutput.stdout === 'string' || typeof rawOutput.stderr === 'string')) {
-        if (typeof rawOutput.stdout === 'string' && rawOutput.stdout.length > 0) {
-          const b = boundTailWithFlag(rawOutput.stdout, MAX_TOOL_VIEW_EXECUTE_CHARS)
+      if (
+        outputSource &&
+        (typeof outputSource.stdout === 'string' || typeof outputSource.stderr === 'string')
+      ) {
+        if (typeof outputSource.stdout === 'string' && outputSource.stdout.length > 0) {
+          const b = boundTailWithFlag(outputSource.stdout, MAX_TOOL_VIEW_EXECUTE_CHARS)
           stdout = b.text
           if (b.truncated) wasTruncated = true
         }
-        if (typeof rawOutput.stderr === 'string' && rawOutput.stderr.length > 0) {
-          const b = boundTailWithFlag(rawOutput.stderr, MAX_TOOL_VIEW_EXECUTE_CHARS)
+        if (typeof outputSource.stderr === 'string' && outputSource.stderr.length > 0) {
+          const b = boundTailWithFlag(outputSource.stderr, MAX_TOOL_VIEW_EXECUTE_CHARS)
           stderr = b.text
           if (b.truncated) wasTruncated = true
         }
-        if (typeof textContent === 'string' && textContent.length > 0) {
+        if (!metisTerminalRec && typeof textContent === 'string' && textContent.length > 0) {
           const b = boundTailWithFlag(textContent, MAX_TOOL_VIEW_EXECUTE_CHARS)
+          combined = b.text
+          if (b.truncated) wasTruncated = true
+        }
+      } else if (
+        metisTerminalRec &&
+        (typeof metisTerminalRec.output === 'string' ||
+          typeof metisTerminalRec.outputTail === 'string')
+      ) {
+        const rawTermText =
+          typeof metisTerminalRec.output === 'string'
+            ? metisTerminalRec.output
+            : (metisTerminalRec.outputTail as string)
+        if (rawTermText.length > 0) {
+          const b = boundTailWithFlag(rawTermText, MAX_TOOL_VIEW_EXECUTE_CHARS)
           combined = b.text
           if (b.truncated) wasTruncated = true
         }
@@ -2710,7 +2799,7 @@ export function buildMetisToolViewPayload(
       input.mcpTool ?? input.name,
       true,
     )
-    if (passesMcpSemanticViewGate(semanticPayload)) {
+    if (passesMcpSemanticViewGate(semanticPayload, { mcpServer: input.mcpServer })) {
       return semanticPayload
     }
   }

@@ -1,7 +1,12 @@
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path'
 import type { AcpPermissionRequest } from '@metis/acp-runtime'
+import { expandHostCwd } from './host-runtime-env.ts'
 import {
   ASK_USER_TOOL_NAMES,
+  BUILTIN_KNOWN_MCP_SERVERS,
+  DEFAULT_GLOBAL_PERMISSION_BASELINE,
   EDIT_TOOL_NAMES,
   EXECUTE_TOOL_NAMES,
   FETCH_TOOL_NAMES,
@@ -14,10 +19,14 @@ import {
   evaluateMetisPermission,
   isLazyMcpToolName,
   isMcpPrefixedToolName,
+  isMetisSearchMcpServer,
+  isMetisTerminalMcpServer,
   isValidMetisCapabilityId,
   parseHostPermissionMode,
   parseMcpToolCall,
+  stripMcpSyntheticInputKeys,
   type HostPermissionMode,
+  type McpToolAnnotations,
   type MetisCapabilityId,
   type MetisGlobalPermissionBaseline,
   type MetisOnAskPolicy,
@@ -27,7 +36,6 @@ import {
   type MetisSessionGrant,
   type ParsedMcpToolCall,
 } from '@metis/protocol'
-import { normalizeEvalPathAgainstCwd } from './session-policy-registry.ts'
 
 export { HOST_PERMISSION_MODES, parseHostPermissionMode, type HostPermissionMode }
 
@@ -49,6 +57,162 @@ const EDIT_TOOL_NAME_PATTERN =
   /(?:^|[^a-z0-9])(?:write|edit|patch|apply_patch|write_file|edit_file|replace|delete|move|create_file|str_replace)(?:$|[^a-z0-9])/i
 const COMMAND_TOOL_NAME_PATTERN =
   /(?:^|[^a-z0-9])(?:run_command|bash|shell|terminal|execute|command|exec|pwsh|powershell|zsh|fish|sh|cmd)(?:$|[^a-z0-9])/i
+const DIRECT_BUILTIN_MCP_SLASH_RE =
+  /^(metis[-_](?:terminal|search|work))\/([A-Za-z0-9_.-]+)$/i
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/
+const WINDOWS_DRIVE_RELATIVE_RE = /^([A-Za-z]):(?!\/)/
+
+function isRelativeInsideRoot(rel: string): boolean {
+  if (rel === '') return true
+  if (isAbsolute(rel)) return false
+  if (rel === '..' || rel.startsWith('../') || rel.startsWith('..\\')) return false
+  return true
+}
+
+/**
+ * Resolve the canonical realpath of `targetPath`. When a child path does not exist yet,
+ * walks up to the nearest existing ancestor (following dangling symlinks up to
+ * `maxSymlinkHops`), resolves its realpath, and re-appends the remaining segments.
+ * Returns `undefined` when a symlink cycle exceeds `maxSymlinkHops` so callers can fail closed.
+ */
+export function resolveCanonicalPath(
+  targetPath: string,
+  maxSymlinkHops = 32,
+): string | undefined {
+  const resolved = resolve(targetPath)
+  try {
+    return realpathSync(resolved)
+  } catch {
+    // Fall through to ancestor walk with dangling symlink awareness.
+  }
+
+  let current = resolved
+  let trailingSegments: string[] = []
+  let hops = 0
+
+  while (true) {
+    try {
+      const stat = lstatSync(current)
+      if (stat.isSymbolicLink()) {
+        if (hops >= maxSymlinkHops) {
+          return undefined
+        }
+        hops += 1
+        const linkTarget = readlinkSync(current)
+        const nextResolved = resolve(dirname(current), linkTarget, ...trailingSegments)
+        try {
+          return realpathSync(nextResolved)
+        } catch {
+          current = nextResolved
+          trailingSegments = []
+          continue
+        }
+      }
+      const realAncestor = realpathSync(current)
+      return trailingSegments.length > 0
+        ? resolve(realAncestor, ...trailingSegments)
+        : realAncestor
+    } catch {
+      const parent = dirname(current)
+      if (parent === current) {
+        return trailingSegments.length > 0
+          ? resolve(current, ...trailingSegments)
+          : current
+      }
+      trailingSegments.unshift(basename(current))
+      current = parent
+    }
+  }
+}
+
+export function normalizeEvalPathAgainstCwd(
+  rawPath: string,
+  cwd: string | undefined,
+  homeDir: string = homedir(),
+): { readonly path: string; readonly inWorkspace?: boolean } {
+  if (rawPath.includes('\0') || cwd?.includes('\0')) {
+    return { path: rawPath, inWorkspace: false }
+  }
+
+  const trimmed = rawPath.trim()
+  let expanded = expandHostCwd(trimmed, homeDir)
+
+  if (WINDOWS_DRIVE_PREFIX_RE.test(expanded)) {
+    const normalizedDrive = expanded
+      .replace(/\\/g, '/')
+      .replace(/\/+/g, '/')
+      .replace(WINDOWS_DRIVE_RELATIVE_RE, '$1:/')
+    if (process.platform !== 'win32') {
+      if (cwd && WINDOWS_DRIVE_PREFIX_RE.test(cwd.trim())) {
+        const normalizedCwd = cwd
+          .trim()
+          .replace(/\\/g, '/')
+          .replace(/\/+/g, '/')
+          .replace(WINDOWS_DRIVE_RELATIVE_RE, '$1:/')
+          .replace(/\/+$/, '')
+        const prefix = `${normalizedCwd.toLowerCase()}/`
+        if (normalizedDrive.toLowerCase() === normalizedCwd.toLowerCase()) {
+          return { path: '.', inWorkspace: true }
+        }
+        if (normalizedDrive.toLowerCase().startsWith(prefix)) {
+          return { path: normalizedDrive.slice(prefix.length), inWorkspace: true }
+        }
+      }
+      return {
+        path: normalizedDrive,
+        ...(cwd ? { inWorkspace: false } : {}),
+      }
+    }
+    expanded = normalizedDrive
+  }
+
+  if (!cwd) {
+    return { path: expanded.replace(/\\/g, '/') }
+  }
+
+  let expandedCwd = expandHostCwd(cwd, homeDir)
+  if (process.platform === 'win32' && WINDOWS_DRIVE_PREFIX_RE.test(expandedCwd)) {
+    expandedCwd = expandedCwd
+      .replace(/\\/g, '/')
+      .replace(/\/+/g, '/')
+      .replace(WINDOWS_DRIVE_RELATIVE_RE, '$1:/')
+  }
+
+  const canonicalCwd = resolveCanonicalPath(expandedCwd)
+  if (!canonicalCwd) {
+    return {
+      path: expanded.replace(/\\/g, '/'),
+      inWorkspace: false,
+    }
+  }
+
+  const candidateTarget = isAbsolute(expanded)
+    ? resolve(expanded)
+    : resolve(canonicalCwd, expanded)
+  const canonicalTarget = resolveCanonicalPath(candidateTarget)
+  if (!canonicalTarget) {
+    return {
+      path: candidateTarget.replace(/\\/g, '/'),
+      inWorkspace: false,
+    }
+  }
+
+  const rel = relative(canonicalCwd, canonicalTarget)
+  const inWorkspace = isRelativeInsideRoot(rel)
+
+  if (inWorkspace) {
+    const posixRel = rel.replace(/\\/g, '/')
+    return {
+      path: posixRel.length > 0 ? posixRel : '.',
+      inWorkspace: true,
+    }
+  }
+
+  return {
+    path: canonicalTarget.replace(/\\/g, '/'),
+    inWorkspace: false,
+  }
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -81,7 +245,8 @@ function hasLazyMcpWrapperFields(rawInput: unknown): boolean {
       str(rec.server_name) ||
       str(rec.ToolName) ||
       str(rec.toolName) ||
-      str(rec.tool_name),
+      str(rec.tool_name) ||
+      (str(rec.server) && str(rec.tool)),
   )
 }
 
@@ -146,6 +311,13 @@ export function parseAcpPermissionMcpCall(
 ): ParsedMcpToolCall {
   const { rawName, rawTitle, rawInput, meta, explicitServer, explicitTool } =
     requestToolFields(req)
+  const directSlashMatch =
+    (rawName ? DIRECT_BUILTIN_MCP_SLASH_RE.exec(rawName) : null) ??
+    (!rawName && rawTitle ? DIRECT_BUILTIN_MCP_SLASH_RE.exec(rawTitle) : null)
+  const slashServer = directSlashMatch?.[1]
+  const slashTool = directSlashMatch?.[2]
+  const resolvedExplicitServer = explicitServer ?? slashServer
+  const resolvedExplicitTool = explicitTool ?? slashTool
   const candidateName =
     rawName ??
     (rawTitle && isLazyMcpToolName(rawTitle)
@@ -155,13 +327,16 @@ export function parseAcpPermissionMcpCall(
         : hasLazyMcpWrapperFields(rawInput) || titleIndicatesLazyMcpCall(rawTitle)
           ? 'call_mcp_tool'
           : undefined)
+  const knownMcpServers = opts?.knownMcpServers
+    ? [...new Set([...opts.knownMcpServers, ...BUILTIN_KNOWN_MCP_SERVERS])]
+    : BUILTIN_KNOWN_MCP_SERVERS
   return parseMcpToolCall({
     ...(candidateName ? { name: candidateName } : {}),
     ...(rawInput !== undefined ? { rawInput } : {}),
-    ...(explicitServer ? { explicitServer } : {}),
-    ...(explicitTool ? { explicitTool } : {}),
+    ...(resolvedExplicitServer ? { explicitServer: resolvedExplicitServer } : {}),
+    ...(resolvedExplicitTool ? { explicitTool: resolvedExplicitTool } : {}),
     ...(meta ? { meta } : {}),
-    ...(opts?.knownMcpServers ? { knownMcpServers: opts.knownMcpServers } : {}),
+    knownMcpServers,
   })
 }
 
@@ -304,6 +479,295 @@ function buildAcpMcpCapabilityId(server?: string, tool?: string): MetisCapabilit
   return 'mcp:*'
 }
 
+export interface BuildMcpPermissionEvalRequestInput {
+  readonly mcpServer?: string
+  readonly mcpTool?: string
+  readonly args?: Readonly<Record<string, unknown>>
+  readonly annotations?: McpToolAnnotations
+  readonly cwd?: string
+  readonly homeDir?: string
+}
+
+/**
+ * Map a parsed MCP tool invocation (built-in `metis-work`, `metis-terminal`,
+ * `metis-search`, or third-party MCP) into a canonical `MetisPermissionEvalRequest`.
+ */
+export function buildPermissionEvalRequestFromMcpCall(
+  input: BuildMcpPermissionEvalRequestInput,
+): MetisPermissionEvalRequest {
+  const args = input.args ? (stripMcpSyntheticInputKeys(input.args) ?? {}) : undefined
+  const toolLower = input.mcpTool?.trim().toLowerCase()
+
+  const serverLower = input.mcpServer?.trim().toLowerCase()
+  if (serverLower === 'metis-work' || serverLower === 'metis_work') {
+    if (toolLower === 'work_query' || toolLower === 'work_recall') {
+      return {
+        capability: 'work.read',
+        mcpServer: 'metis-work',
+        mcpTool: toolLower,
+        ...(input.annotations ? { annotations: input.annotations } : {}),
+      }
+    }
+    if (toolLower === 'work_signal') {
+      return {
+        capability: 'work.signal',
+        mcpServer: 'metis-work',
+        mcpTool: 'work_signal',
+        ...(input.annotations ? { annotations: input.annotations } : {}),
+      }
+    }
+    if (toolLower === 'work_mutate') {
+      const workOp = pickInputStr(args, ['op', 'action', 'operation'])?.toLowerCase()
+      return {
+        capability: 'work.mutate',
+        mcpServer: 'metis-work',
+        mcpTool: 'work_mutate',
+        ...(workOp ? { workOp } : {}),
+        ...(input.annotations ? { annotations: input.annotations } : {}),
+      }
+    }
+  }
+
+  if (isMetisTerminalMcpServer(input.mcpServer)) {
+    if (toolLower === 'run_command') {
+      const command = pickInputStr(args, ['command', 'CommandLine', 'cmd', 'script'])
+      const rawCwd = pickInputStr(args, ['cwd', 'Cwd', 'workdir', 'workingDirectory', 'working_directory'])
+      const resolvedCwd = rawCwd
+        ? normalizeEvalPathAgainstCwd(rawCwd, input.cwd, input.homeDir)
+        : undefined
+      const background =
+        typeof args?.background === 'boolean'
+          ? args.background
+          : typeof args?.run_in_background === 'boolean'
+            ? args.run_in_background
+            : undefined
+      const timeoutMs =
+        typeof args?.timeout_ms === 'number'
+          ? args.timeout_ms
+          : typeof args?.timeoutMs === 'number'
+            ? args.timeoutMs
+            : typeof args?.timeout === 'number'
+              ? args.timeout
+              : undefined
+      return {
+        capability: 'terminal.exec',
+        mcpServer: 'metis-terminal',
+        mcpTool: 'run_command',
+        ...(command ? { command } : {}),
+        ...(resolvedCwd ? { path: resolvedCwd.path } : {}),
+        ...(resolvedCwd?.inWorkspace !== undefined
+          ? { inWorkspace: resolvedCwd.inWorkspace }
+          : {}),
+        ...(background !== undefined ? { background } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(input.annotations ? { annotations: input.annotations } : {}),
+      }
+    }
+    if (toolLower === 'task_control') {
+      return {
+        capability: 'terminal.exec',
+        mcpServer: 'metis-terminal',
+        mcpTool: 'task_control',
+        ...(input.annotations ? { annotations: input.annotations } : {}),
+      }
+    }
+    if (toolLower === 'task_output' || toolLower === 'task_list') {
+      return {
+        capability: 'terminal.exec',
+        mcpServer: 'metis-terminal',
+        mcpTool: toolLower,
+        ...(input.annotations ? { annotations: input.annotations } : {}),
+      }
+    }
+    return {
+      capability: 'terminal.exec',
+      mcpServer: 'metis-terminal',
+      ...(toolLower ? { mcpTool: toolLower } : {}),
+      ...(input.annotations ? { annotations: input.annotations } : {}),
+    }
+  }
+
+  if (isMetisSearchMcpServer(input.mcpServer)) {
+    if (toolLower === 'search_files' || toolLower === 'search_content') {
+      const rawPath = pickInputStr(args, ['path', 'Path', 'directory', 'cwd', 'SearchPath'])
+      const resolvedPath = rawPath
+        ? normalizeEvalPathAgainstCwd(rawPath, input.cwd, input.homeDir)
+        : undefined
+      return {
+        capability: 'search.code',
+        mcpServer: 'metis-search',
+        mcpTool: toolLower,
+        ...(resolvedPath ? { path: resolvedPath.path } : {}),
+        ...(resolvedPath?.inWorkspace !== undefined
+          ? { inWorkspace: resolvedPath.inWorkspace }
+          : {}),
+        ...(input.annotations ? { annotations: input.annotations } : {}),
+      }
+    }
+    return {
+      capability: buildAcpMcpCapabilityId('metis-search', toolLower),
+      mcpServer: 'metis-search',
+      ...(toolLower ? { mcpTool: toolLower } : {}),
+      ...(input.annotations ? { annotations: input.annotations } : {}),
+    }
+  }
+
+  const normalizedServer =
+    input.mcpServer?.trim().toLowerCase() === 'metis_work' ? 'metis-work' : input.mcpServer
+  return {
+    capability: buildAcpMcpCapabilityId(normalizedServer, input.mcpTool),
+    ...(normalizedServer ? { mcpServer: normalizedServer } : {}),
+    ...(input.mcpTool ? { mcpTool: input.mcpTool } : {}),
+    ...(input.annotations ? { annotations: input.annotations } : {}),
+  }
+}
+
+/**
+ * Return true when `terminal.exec` is denied in `role` (capability omitted and no
+ * non-deny scoped rule, OR default is `'deny'` with no non-deny scoped rule, OR
+ * an unscoped `'deny'` rule exists with no non-deny scoped rule).
+ */
+export function isTerminalExecDeniedInRole(role: MetisRoleSpec): boolean {
+  const rules = role.permissions.rules ?? []
+  const hasScopedNonDenyRule = rules.some(
+    (rule) =>
+      rule.capability === 'terminal.exec' &&
+      rule.effect !== 'deny' &&
+      rule.match !== undefined &&
+      Object.keys(rule.match).length > 0,
+  )
+  const hasCapability = role.capabilities.includes('terminal.exec')
+  if (!hasCapability && !hasScopedNonDenyRule) {
+    return true
+  }
+  const hasUnscopedDenyRule = rules.some(
+    (rule) =>
+      rule.capability === 'terminal.exec' &&
+      rule.effect === 'deny' &&
+      (!rule.match || Object.keys(rule.match).length === 0),
+  )
+  if (hasUnscopedDenyRule && !hasScopedNonDenyRule) {
+    return true
+  }
+  if (role.permissions.defaults?.['terminal.exec'] === 'deny' && !hasScopedNonDenyRule) {
+    return true
+  }
+  return false
+}
+
+const SYNTHETIC_FS_READ_BASELINE_CHECK_ROLE: MetisRoleSpec = {
+  schemaVersion: 1,
+  id: 'baseline-fs-read-probe',
+  name: 'Baseline Probe',
+  description: 'Internal probe role for Global Baseline fs.read redline checks',
+  capabilities: ['fs.read'],
+  permissions: {
+    sandbox: 'unrestricted',
+    defaults: { 'fs.read': 'allow' },
+  },
+  prompt: '',
+}
+
+export interface EvaluateRolePermissionWithBuiltinSemanticsInput {
+  readonly role: MetisRoleSpec
+  readonly request: MetisPermissionEvalRequest
+  readonly globalBaseline?: MetisGlobalPermissionBaseline
+  readonly sessionGrants?: readonly MetisSessionGrant[]
+  readonly onAskOverride?: MetisOnAskPolicy
+  readonly homeDir?: string
+}
+
+/**
+ * Unified server-side role permission evaluator layering built-in `metis-terminal`
+ * and `metis-search` semantics (read-only task observation, workspace `cwd`
+ * confinement, and Global Baseline secret-path redlines) onto `@metis/protocol`'s
+ * 4-state `evaluateMetisPermission` engine.
+ */
+export function evaluateRolePermissionWithBuiltinSemantics(
+  input: EvaluateRolePermissionWithBuiltinSemanticsInput,
+): MetisPermissionEvaluationResult {
+  const { role, request, sessionGrants, onAskOverride } = input
+  const globalBaseline = input.globalBaseline ?? DEFAULT_GLOBAL_PERMISSION_BASELINE
+  const effectiveHomeDir = input.homeDir ?? homedir()
+
+  if (request.command?.includes('\0') || request.path?.includes('\0')) {
+    return {
+      effect: 'deny',
+      effectiveDecision: 'deny',
+      source: 'role_capability',
+      reason: 'Invalid NUL byte in arguments',
+    }
+  }
+
+  if (isMetisTerminalMcpServer(request.mcpServer)) {
+    const toolLower = request.mcpTool?.trim().toLowerCase()
+    if (toolLower === 'task_output' || toolLower === 'task_list') {
+      if (isTerminalExecDeniedInRole(role)) {
+        return {
+          effect: 'deny',
+          effectiveDecision: 'deny',
+          source: 'role_capability',
+          reason: `Role "${role.id}" denies terminal.exec; metis-terminal ${toolLower} is denied`,
+        }
+      }
+      return {
+        effect: 'allow',
+        effectiveDecision: 'allow',
+        source: 'role_default',
+        reason: `Read-only metis-terminal ${toolLower} observation is allowed for role "${role.id}"`,
+      }
+    }
+
+    if (
+      toolLower === 'run_command' &&
+      (role.permissions.sandbox === 'workspace-write' || role.permissions.sandbox === 'read-only') &&
+      request.inWorkspace === false
+    ) {
+      return {
+        effect: 'deny',
+        effectiveDecision: 'deny',
+        source: 'role_capability',
+        reason: `Role "${role.id}" has ${role.permissions.sandbox} sandbox; metis-terminal run_command cwd escapes workspace`,
+      }
+    }
+  }
+
+  if (request.capability === 'search.code') {
+    if (request.path !== undefined) {
+      const baselineCheck = evaluateMetisPermission({
+        role: SYNTHETIC_FS_READ_BASELINE_CHECK_ROLE,
+        request: {
+          capability: 'fs.read',
+          path: request.path,
+          ...(request.inWorkspace !== undefined ? { inWorkspace: request.inWorkspace } : {}),
+        },
+        globalBaseline,
+        homeDir: effectiveHomeDir,
+      })
+      if (baselineCheck.source === 'global_baseline' && baselineCheck.effect === 'deny') {
+        return baselineCheck
+      }
+    }
+    if (isMetisSearchMcpServer(request.mcpServer) && request.inWorkspace === false) {
+      return {
+        effect: 'deny',
+        effectiveDecision: 'deny',
+        source: 'role_capability',
+        reason: `metis-search target path "${request.path ?? ''}" escapes workspace root`,
+      }
+    }
+  }
+
+  return evaluateMetisPermission({
+    role,
+    request,
+    globalBaseline,
+    homeDir: effectiveHomeDir,
+    ...(sessionGrants ? { sessionGrants } : {}),
+    ...(onAskOverride ? { onAskOverride } : {}),
+  })
+}
+
 /**
  * Convert an ACP permission request into a canonical `MetisPermissionEvalRequest`
  * for the unified 4-state permission engine.
@@ -323,43 +787,17 @@ export function buildPermissionEvalRequestFromAcp(
   })
 
   if (parsedMcp.isMcp) {
-    const serverLower = parsedMcp.mcpServer?.trim().toLowerCase()
-    const toolLower = parsedMcp.mcpTool?.trim().toLowerCase()
-    if (serverLower === 'metis-work' || serverLower === 'metis_work') {
-      if (toolLower === 'work_query' || toolLower === 'work_recall') {
-        return {
-          capability: 'work.read',
-          mcpServer: 'metis-work',
-          mcpTool: toolLower,
-          ...(parsedMcp.annotations ? { annotations: parsedMcp.annotations } : {}),
-        }
-      }
-      if (toolLower === 'work_signal') {
-        return {
-          capability: 'work.signal',
-          mcpServer: 'metis-work',
-          mcpTool: 'work_signal',
-          ...(parsedMcp.annotations ? { annotations: parsedMcp.annotations } : {}),
-        }
-      }
-      if (toolLower === 'work_mutate') {
-        const workOp = pickInputStr(inputRec, ['op', 'action', 'operation'])?.toLowerCase()
-        return {
-          capability: 'work.mutate',
-          mcpServer: 'metis-work',
-          mcpTool: 'work_mutate',
-          ...(workOp ? { workOp } : {}),
-          ...(parsedMcp.annotations ? { annotations: parsedMcp.annotations } : {}),
-        }
-      }
-    }
-
-    return {
-      capability: buildAcpMcpCapabilityId(parsedMcp.mcpServer, parsedMcp.mcpTool),
+    const mcpArgs = parsedMcp.isLazyCall
+      ? parsedMcp.unwrappedInput
+      : stripMcpSyntheticInputKeys(inputRec)
+    return buildPermissionEvalRequestFromMcpCall({
       ...(parsedMcp.mcpServer ? { mcpServer: parsedMcp.mcpServer } : {}),
       ...(parsedMcp.mcpTool ? { mcpTool: parsedMcp.mcpTool } : {}),
+      ...(mcpArgs ? { args: mcpArgs } : {}),
       ...(parsedMcp.annotations ? { annotations: parsedMcp.annotations } : {}),
-    }
+      ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts?.homeDir ? { homeDir: opts.homeDir } : {}),
+    })
   }
 
   const normalizedName = fields.rawName ? stripAcpToolNamespace(fields.rawName) : undefined
@@ -531,7 +969,7 @@ export function evaluateAcpRolePermission(input: EvaluateAcpRolePermissionInput)
     ...(input.knownMcpServers ? { knownMcpServers: input.knownMcpServers } : {}),
     homeDir: effectiveHomeDir,
   })
-  const result = evaluateMetisPermission({
+  const result = evaluateRolePermissionWithBuiltinSemantics({
     role: input.role,
     request,
     homeDir: effectiveHomeDir,

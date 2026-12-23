@@ -2,7 +2,10 @@ import {
   adaptShellToolDefinition,
   detectUserShell,
   isFreshShellToolDefinition,
+  toUserShellDescriptor,
+  type ResolvedUserShell,
   type ShellToolDefinitionLike,
+  type UserShellDescriptor,
 } from "./user-shell.ts";
 
 export const name = "metis-user-shell-tool";
@@ -20,14 +23,64 @@ interface AgentLike {
   };
 }
 
+interface LoggerLike {
+  warn?: (...args: unknown[]) => void;
+}
+
+interface ShellOverrideResolverLike {
+  getResolvedShell?: () => ResolvedUserShell | undefined;
+  resolveShell?: () => ResolvedUserShell | undefined;
+}
+
 interface UserShellToolContext {
   on(
     event: string,
     listener: (payload: { readonly agent?: AgentLike }) => void,
   ): unknown;
-  readonly logger?: {
-    warn(...args: unknown[]): void;
+  get?(name: string): unknown;
+  readonly logger?: LoggerLike;
+}
+
+function getOptionalCtxService<T>(ctx: unknown, key: string): T | undefined {
+  if (!ctx || typeof ctx !== "object") return undefined;
+  const record = ctx as Record<string, unknown> & {
+    get?: (name: string) => unknown;
   };
+  if (typeof record.get === "function") {
+    try {
+      const value = record.get(key);
+      if (value !== undefined) return value as T;
+    } catch {
+      // fall through to plain object check for unit-test mocks
+    }
+  }
+  try {
+    return record[key] as T | undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveActiveToolShell(
+  ctx: UserShellToolContext,
+  fallback: UserShellDescriptor,
+): UserShellDescriptor {
+  const resolver = getOptionalCtxService<ShellOverrideResolverLike>(
+    ctx,
+    "metisEnvResolver",
+  );
+  if (resolver !== undefined) {
+    try {
+      const resolved =
+        resolver.getResolvedShell?.() ?? resolver.resolveShell?.();
+      if (resolved !== undefined) {
+        return toUserShellDescriptor(resolved);
+      }
+    } catch {
+      // Fall back to detected shell when optional sync resolver is unavailable.
+    }
+  }
+  return fallback;
 }
 
 /**
@@ -38,7 +91,7 @@ interface UserShellToolContext {
  */
 export function apply(ctx: UserShellToolContext): void {
   if (process.platform === "win32") return;
-  const shell = detectUserShell();
+  const detectedShell = detectUserShell();
 
   ctx.on("agent/created", ({ agent }) => {
     const tools = agent?.ctx?.tools;
@@ -47,12 +100,14 @@ export function apply(ctx: UserShellToolContext): void {
       const source = tools.get("bash", agent) ?? tools.get("pwsh", agent);
       if (source === undefined || !isFreshShellToolDefinition(source)) return;
 
+      const shell = resolveActiveToolShell(ctx, detectedShell);
       tools.register(adaptShellToolDefinition(source, shell));
       if (source.name !== shell.toolName) {
         tools.restrict({ deny: [source.name] });
       }
     } catch (error) {
-      ctx.logger?.warn(
+      const logger = getOptionalCtxService<LoggerLike>(ctx, "logger");
+      logger?.warn?.(
         `[metis-user-shell-tool] failed to adapt shell tool: ${
           error instanceof Error ? error.message : String(error)
         }`,

@@ -9,34 +9,42 @@ import {
   HOST_PERMISSION_MODES,
   METIS_ARTIFACT_KINDS,
   METIS_ARTIFACT_SOURCES,
+  METIS_ENV_SETTINGS_SCHEMA_VERSION,
+  METIS_ENV_SHELL_SOURCES,
   METIS_ON_ASK_POLICIES,
   METIS_PERMISSION_EFFECTS,
   METIS_RUNTIME_ROUTES,
   METIS_SANDBOX_LEVELS,
+  METIS_SHELL_DIALECTS,
   buildAuthTerminalCancelPath,
   buildAuthTerminalPollPath,
   buildEngineAuthStatusPath,
+  buildEnvSettingsPath,
   buildRolePath,
   buildSessionArtifactsPath,
   buildSessionAttachmentPath,
   buildSessionEventsPath,
   buildSessionGrantsPath,
   buildSlashCommandsListPath,
+  createDefaultMetisEnvSettings,
   createMetisRuntimeClient,
   deriveCompatPermissionModeFromRole,
   formatMetisInlineContextPart,
   isValidRoleId,
+  mergeMetisEnvSettings,
   parseHostAuthTerminalState,
   parseHostEngineAuthState,
   parseHostEngineProtocol,
   parseHostMcpTransport,
   parseHostPermissionDecision,
   parseHostPermissionMode,
+  parseMetisEnvSettings,
   parseMetisPromptContentParts,
   parseMetisSessionArtifactKind,
   parseMetisSessionArtifactSource,
   parseMetisToolViewPayload,
   parseSlashCommandLine,
+  type MetisEnvSettingsResponse,
   type MetisGlobalPermissionBaseline,
   type MetisPromptContentPart,
   type MetisRoleSpec,
@@ -78,7 +86,20 @@ describe('client-core runtime re-exports', () => {
     assert.equal(METIS_RUNTIME_ROUTES.mcpCatalog, '/api/metis/runtime/mcp')
     assert.equal(METIS_RUNTIME_ROUTES.roles, '/api/metis/runtime/roles')
     assert.equal(METIS_RUNTIME_ROUTES.permissionsBaseline, '/api/metis/runtime/permissions')
+    assert.equal(METIS_RUNTIME_ROUTES.envSettings, '/api/metis/runtime/env-settings')
     assert.equal(METIS_RUNTIME_ROUTES.sessionGrants, '/api/metis/sessions/grants')
+    assert.equal(METIS_ENV_SETTINGS_SCHEMA_VERSION, 1)
+    assert.deepEqual(METIS_SHELL_DIALECTS, ['posix', 'fish', 'pwsh', 'cmd'])
+    assert.deepEqual(METIS_ENV_SHELL_SOURCES, ['override', 'env', 'platform-default'])
+    assert.deepEqual(createDefaultMetisEnvSettings(), {
+      schemaVersion: 1,
+      shell: 'auto',
+      direnv: { enabled: 'auto' },
+    })
+    assert.deepEqual(
+      mergeMetisEnvSettings(parseMetisEnvSettings({}), { shell: '/bin/zsh' }),
+      { schemaVersion: 1, shell: '/bin/zsh', direnv: { enabled: 'auto' } },
+    )
     assert.deepEqual(METIS_ON_ASK_POLICIES, ['prompt', 'deny'])
     assert.deepEqual(METIS_PERMISSION_EFFECTS, ['allow', 'ask', 'ask_strict', 'deny'])
     assert.deepEqual(METIS_SANDBOX_LEVELS, ['read-only', 'workspace-write', 'unrestricted'])
@@ -3636,6 +3657,195 @@ Review diffs carefully without editing files.
           makeMockTransport(() => ({ ok: false, error: 'Session archived' })).transport,
         ).revokeSessionGrant('sess-1'),
       /Session archived/u,
+    )
+  })
+})
+
+describe('Wave 2B runtime client env settings API', () => {
+  const sampleEnvResponse: MetisEnvSettingsResponse = {
+    settings: {
+      schemaVersion: 1,
+      shell: 'auto',
+      direnv: { enabled: 'auto' },
+    },
+    shell: {
+      configured: 'auto',
+      resolved: '/bin/zsh',
+      dialect: 'posix',
+      source: 'env',
+    },
+    direnv: {
+      available: true,
+      binaryPath: '/usr/bin/direnv',
+      version: '2.35.0',
+      mode: 'auto',
+      activeForCwd: true,
+      blockedForCwd: false,
+      envrcPath: '/repo/metis/.envrc',
+      watchedCount: 3,
+      stale: false,
+    },
+    cwd: '/repo/metis',
+  }
+
+  it('builds env-settings paths with optional URL-encoded cwd', () => {
+    assert.equal(buildEnvSettingsPath(), '/api/metis/runtime/env-settings')
+    assert.equal(buildEnvSettingsPath({}), '/api/metis/runtime/env-settings')
+    assert.equal(buildEnvSettingsPath({ cwd: '   ' }), '/api/metis/runtime/env-settings')
+
+    const withCwd = buildEnvSettingsPath({ cwd: '/home/dev/my project&v=1' })
+    const parsed = new URL(`http://metis.local${withCwd}`)
+    assert.equal(parsed.pathname, METIS_RUNTIME_ROUTES.envSettings)
+    assert.equal(parsed.searchParams.get('cwd'), '/home/dev/my project&v=1')
+  })
+
+  it('supports getEnvSettings and saveEnvSettings with and without cwd and validates inputs/responses', async () => {
+    const { transport, calls } = makeMockTransport((path, init) => {
+      const url = new URL(`http://metis.local${path}`)
+      const cwd = url.searchParams.get('cwd') ?? undefined
+      if (url.pathname === METIS_RUNTIME_ROUTES.envSettings && !init) {
+        if (cwd) {
+          return { ...sampleEnvResponse, cwd }
+        }
+        return {
+          settings: sampleEnvResponse.settings,
+          shell: sampleEnvResponse.shell,
+          direnv: {
+            available: false,
+            mode: 'auto',
+          },
+        }
+      }
+      if (url.pathname === METIS_RUNTIME_ROUTES.envSettings && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as {
+          shell?: string
+          direnv?: { enabled?: 'auto' | boolean }
+        }
+        const nextSettings = mergeMetisEnvSettings(sampleEnvResponse.settings, body)
+        return {
+          settings: nextSettings,
+          shell: {
+            configured: nextSettings.shell,
+            resolved: nextSettings.shell === 'auto' ? '/bin/zsh' : nextSettings.shell,
+            dialect: nextSettings.shell.includes('fish') ? 'fish' : 'posix',
+            source: nextSettings.shell === 'auto' ? 'env' : 'override',
+          },
+          direnv: {
+            available: true,
+            binaryPath: '/usr/bin/direnv',
+            version: '2.35.0',
+            mode: nextSettings.direnv.enabled,
+            ...(cwd ? { activeForCwd: nextSettings.direnv.enabled !== false } : {}),
+          },
+          ...(cwd ? { cwd } : {}),
+        }
+      }
+      throw new Error(`Unexpected call: ${init?.method ?? 'GET'} ${path}`)
+    })
+
+    const client = createMetisRuntimeClient(transport)
+
+    // GET without cwd
+    const withoutCwd = await client.getEnvSettings()
+    assert.equal(calls[0]?.path, '/api/metis/runtime/env-settings')
+    assert.equal(calls[0]?.init, undefined)
+    assert.deepEqual(withoutCwd, {
+      settings: sampleEnvResponse.settings,
+      shell: sampleEnvResponse.shell,
+      direnv: { available: false, mode: 'auto' },
+    })
+
+    // GET with cwd
+    const withCwd = await client.getEnvSettings({ cwd: '/repo/metis & more' })
+    const getUrl = new URL(`http://metis.local${calls[1]?.path ?? ''}`)
+    assert.equal(getUrl.pathname, '/api/metis/runtime/env-settings')
+    assert.equal(getUrl.searchParams.get('cwd'), '/repo/metis & more')
+    assert.equal(calls[1]?.init, undefined)
+    assert.equal(withCwd.cwd, '/repo/metis & more')
+    assert.equal(withCwd.direnv.watchedCount, 3)
+    assert.equal(withCwd.direnv.activeForCwd, true)
+
+    // PUT without cwd
+    const savedNoCwd = await client.saveEnvSettings({ shell: '  /usr/bin/fish  ' })
+    assert.equal(calls[2]?.path, '/api/metis/runtime/env-settings')
+    assert.equal(calls[2]?.init?.method, 'PUT')
+    assert.deepEqual(calls[2]?.init?.headers, { 'content-type': 'application/json' })
+    assert.deepEqual(JSON.parse(String(calls[2]?.init?.body)), { shell: '/usr/bin/fish' })
+    assert.equal(savedNoCwd.settings.shell, '/usr/bin/fish')
+    assert.equal(savedNoCwd.shell.dialect, 'fish')
+    assert.equal(savedNoCwd.shell.source, 'override')
+    assert.equal(savedNoCwd.cwd, undefined)
+
+    // PUT with cwd
+    const savedWithCwd = await client.saveEnvSettings(
+      { direnv: { enabled: false } },
+      { cwd: '/repo/metis' },
+    )
+    const putUrl = new URL(`http://metis.local${calls[3]?.path ?? ''}`)
+    assert.equal(putUrl.pathname, '/api/metis/runtime/env-settings')
+    assert.equal(putUrl.searchParams.get('cwd'), '/repo/metis')
+    assert.equal(calls[3]?.init?.method, 'PUT')
+    assert.deepEqual(JSON.parse(String(calls[3]?.init?.body)), { direnv: { enabled: false } })
+    assert.equal(savedWithCwd.settings.direnv.enabled, false)
+    assert.equal(savedWithCwd.direnv.mode, false)
+    assert.equal(savedWithCwd.direnv.activeForCwd, false)
+    assert.equal(savedWithCwd.cwd, '/repo/metis')
+
+    // Invalid patches fail before calling transport
+    const callCount = calls.length
+    await assert.rejects(() => client.saveEnvSettings({ shell: '' }), /invalid patch/u)
+    await assert.rejects(() => client.saveEnvSettings({ shell: '/bin/sh\u0000' }), /invalid patch/u)
+    await assert.rejects(
+      () => client.saveEnvSettings({ direnv: { enabled: 'bad' as 'auto' } }),
+      /invalid patch/u,
+    )
+    assert.equal(calls.length, callCount)
+
+    // Malformed server responses are rejected
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({ ok: false, error: 'Disk full' })).transport,
+        ).getEnvSettings(),
+      /Disk full/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(makeMockTransport(() => ({})).transport).getEnvSettings(),
+      /missing settings/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({
+            settings: sampleEnvResponse.settings,
+            shell: { ...sampleEnvResponse.shell, dialect: 'csh' },
+            direnv: sampleEnvResponse.direnv,
+          })).transport,
+        ).getEnvSettings(),
+      /invalid shell\.dialect/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({
+            settings: sampleEnvResponse.settings,
+            shell: sampleEnvResponse.shell,
+            direnv: { available: 'yes', mode: 'auto' },
+          })).transport,
+        ).getEnvSettings(),
+      /missing direnv\.available boolean/u,
+    )
+    await assert.rejects(
+      () =>
+        createMetisRuntimeClient(
+          makeMockTransport(() => ({
+            settings: sampleEnvResponse.settings,
+            shell: sampleEnvResponse.shell,
+            direnv: { available: true, mode: 'invalid' },
+          })).transport,
+        ).saveEnvSettings({ shell: 'auto' }),
+      /invalid direnv\.mode/u,
     )
   })
 })

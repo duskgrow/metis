@@ -1,11 +1,23 @@
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import {
+  DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  type MetisRoleSpec,
+} from '@metis/protocol'
+import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
+import {
+  buildPermissionEvalRequestFromAcp,
   classifyAcpPermissionRequest,
   decideAcpPermission,
+  evaluateAcpRolePermission,
   legacyHostPermissionModeFromAcpMode,
+  normalizeEvalPathAgainstCwd,
   parseHostPermissionMode,
 } from '../src/permission-policy.ts'
+import { BUILTIN_METIS_ROLES } from '../src/roles.ts'
 
 test('parses canonical Metis permission modes and legacy engine mode values', () => {
   assert.equal(parseHostPermissionMode('plan'), 'plan')
@@ -331,4 +343,372 @@ test('detects ACP v1 session/request_permission lazy MCP payloads even when tool
     }),
     'mcp_write',
   )
+})
+
+test('Phase 2B: maps metis-terminal and metis-search across direct, slash, and wrapped call_mcp_tool forms into the 4-state engine', () => {
+  const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+  const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
+  const allowAllTerminalRole: MetisRoleSpec = {
+    ...defaultRole,
+    id: 'auto-coder',
+    permissions: {
+      ...defaultRole.permissions,
+      defaults: {
+        ...defaultRole.permissions.defaults,
+        'terminal.exec': 'allow',
+      },
+    },
+  }
+  const deniedTerminalRole: MetisRoleSpec = {
+    ...defaultRole,
+    id: 'no-shell',
+    permissions: {
+      ...defaultRole.permissions,
+      defaults: {
+        ...defaultRole.permissions.defaults,
+        'terminal.exec': 'deny',
+      },
+    },
+  }
+  const cwd = '/workspace/metis'
+
+  // 1. metis-terminal/run_command wrapped (`call_mcp_tool`), direct (`mcp_metis-terminal_run_command`), and slash (`metis-terminal/run_command`)
+  const forms = [
+    (command: string, extra?: Record<string, unknown>) => ({
+      toolKind: 'execute',
+      toolName: 'call_mcp_tool',
+      title: 'call_mcp_tool',
+      raw: {
+        toolCall: {
+          name: 'call_mcp_tool',
+          rawInput: {
+            server: 'metis-terminal',
+            tool: 'run_command',
+            arguments: { command, ...(extra ?? {}) },
+          },
+        },
+      },
+    }),
+    (command: string, extra?: Record<string, unknown>) => ({
+      toolKind: 'execute',
+      toolName: 'mcp_metis-terminal_run_command',
+      title: 'run_command',
+      raw: {
+        toolCall: {
+          name: 'mcp_metis-terminal_run_command',
+          rawInput: { command, ...(extra ?? {}) },
+        },
+      },
+    }),
+    (command: string, extra?: Record<string, unknown>) => ({
+      toolKind: 'execute',
+      toolName: 'metis-terminal/run_command',
+      title: 'metis-terminal/run_command',
+      raw: {
+        toolCall: {
+          name: 'metis-terminal/run_command',
+          rawInput: { command, ...(extra ?? {}) },
+        },
+      },
+    }),
+  ]
+
+  for (const buildReq of forms) {
+    // Normal command governed by role terminal.exec default ('ask' on defaultRole, 'allow' on allowAllTerminalRole)
+    const normalEval = evaluateAcpRolePermission({
+      role: defaultRole,
+      req: buildReq('npm test'),
+      cwd,
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    })
+    assert.equal(normalEval.request.capability, 'terminal.exec')
+    assert.equal(normalEval.request.command, 'npm test')
+    assert.equal(normalEval.result.effectiveDecision, 'ask')
+
+    // Session Grant unlocks normal command
+    const grantedEval = evaluateAcpRolePermission({
+      role: defaultRole,
+      req: buildReq('npm test'),
+      cwd,
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+      sessionGrants: [
+        {
+          id: 'g-1',
+          capability: 'terminal.exec',
+          scopeKey: 'terminal.exec:npm test',
+          label: 'Allow npm test',
+          match: { commands: ['npm test'] },
+          createdAt: '2026-12-23T00:00:00.000Z',
+        },
+      ],
+    })
+    assert.equal(grantedEval.result.effectiveDecision, 'allow')
+
+    // Global Baseline hard deny (`rm -rf /`, including chained via shell splitter `echo ok && rm -rf /`)
+    const catastrophicEval = evaluateAcpRolePermission({
+      role: allowAllTerminalRole,
+      req: buildReq('echo ok && rm -rf /'),
+      cwd,
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    })
+    assert.equal(catastrophicEval.result.effectiveDecision, 'deny')
+    assert.equal(catastrophicEval.result.source, 'global_baseline')
+
+    // Global Baseline high-risk redline (`git push --force`) cannot be downgraded by role allow or grants
+    const forcePushEval = evaluateAcpRolePermission({
+      role: allowAllTerminalRole,
+      req: buildReq('git push --force origin main'),
+      cwd,
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    })
+    assert.equal(forcePushEval.result.effectiveDecision, 'ask_strict')
+    assert.equal(forcePushEval.result.source, 'global_baseline')
+
+    // With onAskOverride='deny' or baseline hard-deny, git push --force resolves to 'deny'
+    const forcePushDenied = evaluateAcpRolePermission({
+      role: allowAllTerminalRole,
+      req: buildReq('git push --force origin main'),
+      cwd,
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+      onAskOverride: 'deny',
+    })
+    assert.equal(forcePushDenied.result.effectiveDecision, 'deny')
+
+    // Escaping workspace via args.cwd is denied under workspace-write & read-only sandboxes
+    const cwdEscapeEval = evaluateAcpRolePermission({
+      role: allowAllTerminalRole,
+      req: buildReq('ls', { cwd: '/etc' }),
+      cwd,
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    })
+    assert.equal(cwdEscapeEval.result.effectiveDecision, 'deny')
+
+    // Subdirectory inside workspace is allowed
+    const cwdInsideEval = evaluateAcpRolePermission({
+      role: allowAllTerminalRole,
+      req: buildReq('ls', { cwd: 'packages/agent-server' }),
+      cwd,
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    })
+    assert.equal(cwdInsideEval.result.effectiveDecision, 'allow')
+  }
+
+  // 2. task_control governed by role terminal.exec rules
+  const taskControlAsk = evaluateAcpRolePermission({
+    role: defaultRole,
+    req: {
+      toolName: 'mcp_metis-terminal_task_control',
+      raw: { toolCall: { rawInput: { task_id: 't1', action: 'kill' } } },
+    },
+    cwd,
+  })
+  assert.equal(taskControlAsk.request.capability, 'terminal.exec')
+  assert.equal(taskControlAsk.result.effectiveDecision, 'ask')
+
+  const taskControlDenied = evaluateAcpRolePermission({
+    role: explorerRole,
+    req: {
+      toolName: 'mcp_metis-terminal_task_control',
+      raw: { toolCall: { rawInput: { task_id: 't1', action: 'kill' } } },
+    },
+    cwd,
+  })
+  assert.equal(taskControlDenied.result.effectiveDecision, 'deny')
+
+  // 3. task_output & task_list: allowed when terminal.exec allowed/asked, denied when terminal.exec denied
+  for (const obsTool of ['task_output', 'task_list'] as const) {
+    const req = {
+      toolName: `mcp_metis-terminal_${obsTool}`,
+      raw: { toolCall: { rawInput: obsTool === 'task_output' ? { task_id: 't1' } : {} } },
+    }
+    assert.equal(
+      evaluateAcpRolePermission({ role: defaultRole, req, cwd }).result.effectiveDecision,
+      'allow',
+    )
+    assert.equal(
+      evaluateAcpRolePermission({ role: allowAllTerminalRole, req, cwd }).result.effectiveDecision,
+      'allow',
+    )
+    assert.equal(
+      evaluateAcpRolePermission({ role: explorerRole, req, cwd }).result.effectiveDecision,
+      'deny',
+    )
+    assert.equal(
+      evaluateAcpRolePermission({ role: deniedTerminalRole, req, cwd }).result.effectiveDecision,
+      'deny',
+    )
+  }
+
+  // 4. metis-search: search_files & search_content map to search.code + Global Baseline secret-path deny + workspace confinement
+  const searchOk = evaluateAcpRolePermission({
+    role: explorerRole,
+    req: {
+      toolName: 'call_mcp_tool',
+      raw: {
+        toolCall: {
+          rawInput: {
+            ServerName: 'metis-search',
+            ToolName: 'search_content',
+            Arguments: { query: 'MetisHostRuntime', path: 'packages/agent-server' },
+          },
+        },
+      },
+    },
+    cwd,
+    globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  })
+  assert.equal(searchOk.request.capability, 'search.code')
+  assert.equal(searchOk.result.effectiveDecision, 'allow')
+
+  for (const secretPath of ['.env', '.env.local', 'certs/server.pem', '~/.ssh/id_rsa']) {
+    const secretEval = evaluateAcpRolePermission({
+      role: explorerRole,
+      req: {
+        toolName: 'metis-search/search_content',
+        raw: { toolCall: { rawInput: { query: 'SECRET', path: secretPath } } },
+      },
+      cwd,
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    })
+    assert.equal(
+      secretEval.result.effectiveDecision,
+      'deny',
+      `expected metis-search secret path ${secretPath} to be denied`,
+    )
+    assert.equal(secretEval.result.source, 'global_baseline')
+  }
+
+  // Workspace escape via metis-search path is denied
+  const searchEscape = evaluateAcpRolePermission({
+    role: explorerRole,
+    req: {
+      toolName: 'mcp_metis-search_search_files',
+      raw: { toolCall: { rawInput: { pattern: '*.ts', path: '../../etc' } } },
+    },
+    cwd,
+    globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  })
+  assert.equal(searchEscape.result.effectiveDecision, 'deny')
+
+  // Role without search.code (image-gen) is denied
+  const imageGenRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'image-gen')!
+  const imageGenSearch = evaluateAcpRolePermission({
+    role: imageGenRole,
+    req: {
+      toolName: 'mcp_metis-search_search_files',
+      raw: { toolCall: { rawInput: { pattern: '*.png' } } },
+    },
+    cwd,
+  })
+  assert.equal(imageGenSearch.result.effectiveDecision, 'deny')
+  assert.equal(
+    buildPermissionEvalRequestFromAcp(
+      { toolName: 'metis-search/search_files', raw: { toolCall: { rawInput: { pattern: '*' } } } },
+      { cwd },
+    ).capability,
+    'search.code',
+  )
+})
+
+test('C3: normalizeEvalPathAgainstCwd & permission-policy block symlink workspace escape, expand ~, and reject NUL bytes', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'metis-perm-c3-'))
+  const workspaceDir = join(rootDir, 'workspace')
+  const outsideDir = join(rootDir, 'outside-secret')
+  const fakeHome = join(rootDir, 'fake-home')
+  const insideHomeProject = join(fakeHome, 'my-repo')
+  const insideHomeSub = join(insideHomeProject, 'sub')
+  mkdirSync(workspaceDir, { recursive: true })
+  mkdirSync(outsideDir, { recursive: true })
+  mkdirSync(insideHomeSub, { recursive: true })
+  symlinkSync(outsideDir, join(workspaceDir, 'escape-link'))
+  symlinkSync(join(rootDir, 'dangling-outside-target'), join(workspaceDir, 'dangling-escape'))
+
+  const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+  const allowAllTerminalRole: MetisRoleSpec = {
+    ...defaultRole,
+    id: 'allow-term-ws',
+    permissions: {
+      ...defaultRole.permissions,
+      sandbox: 'workspace-write',
+      defaults: {
+        ...defaultRole.permissions.defaults,
+        'terminal.exec': 'allow',
+      },
+    },
+  }
+
+  try {
+    // 1. Symlink inside workspace pointing outside resolves to inWorkspace: false
+    const directEscape = normalizeEvalPathAgainstCwd('escape-link', workspaceDir, fakeHome)
+    assert.equal(directEscape.inWorkspace, false)
+
+    // Non-existent child through symlink also resolves to inWorkspace: false
+    const nestedEscape = normalizeEvalPathAgainstCwd(
+      'escape-link/not-yet-created/deep',
+      workspaceDir,
+      fakeHome,
+    )
+    assert.equal(nestedEscape.inWorkspace, false)
+
+    // Dangling symlink pointing outside resolves to inWorkspace: false
+    const danglingEscape = normalizeEvalPathAgainstCwd('dangling-escape', workspaceDir, fakeHome)
+    assert.equal(danglingEscape.inWorkspace, false)
+
+    // metis-terminal/run_command with symlink escape cwd is DENIED under workspace-write sandbox
+    const runEscapeEval = evaluateAcpRolePermission({
+      role: allowAllTerminalRole,
+      req: {
+        toolName: 'mcp_metis-terminal_run_command',
+        raw: { toolCall: { rawInput: { command: 'ls', cwd: 'escape-link' } } },
+      },
+      cwd: workspaceDir,
+      homeDir: fakeHome,
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    })
+    assert.equal(runEscapeEval.request.inWorkspace, false)
+    assert.equal(runEscapeEval.result.effectiveDecision, 'deny')
+
+    // 2. Leading ~ / ~/ expansion matches homeDir consistently
+    const tildeOutside = normalizeEvalPathAgainstCwd('~', workspaceDir, fakeHome)
+    assert.equal(tildeOutside.inWorkspace, false)
+
+    const tildeInside = normalizeEvalPathAgainstCwd('~/my-repo/sub', insideHomeProject, fakeHome)
+    assert.equal(tildeInside.inWorkspace, true)
+    assert.equal(tildeInside.path, 'sub')
+
+    const tildeCwdBoth = normalizeEvalPathAgainstCwd('~/my-repo/sub', '~/my-repo', fakeHome)
+    assert.equal(tildeCwdBoth.inWorkspace, true)
+    assert.equal(tildeCwdBoth.path, 'sub')
+
+    // 3. NUL bytes in args.cwd and args.command are denied unconditionally
+    assert.equal(normalizeEvalPathAgainstCwd('sub\0evil', workspaceDir, fakeHome).inWorkspace, false)
+
+    const nulCmdEval = evaluateAcpRolePermission({
+      role: allowAllTerminalRole,
+      req: {
+        toolName: 'mcp_metis-terminal_run_command',
+        raw: { toolCall: { rawInput: { command: 'echo ok\0rm -rf /' } } },
+      },
+      cwd: workspaceDir,
+      homeDir: fakeHome,
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    })
+    assert.equal(nulCmdEval.result.effectiveDecision, 'deny')
+    assert.match(nulCmdEval.result.reason ?? '', /NUL/i)
+
+    const nulCwdEval = evaluateAcpRolePermission({
+      role: allowAllTerminalRole,
+      req: {
+        toolName: 'mcp_metis-terminal_run_command',
+        raw: { toolCall: { rawInput: { command: 'ls', cwd: 'src\0bad' } } },
+      },
+      cwd: workspaceDir,
+      homeDir: fakeHome,
+      globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
+    })
+    assert.equal(nulCwdEval.result.effectiveDecision, 'deny')
+    assert.match(nulCwdEval.result.reason ?? '', /NUL/i)
+  } finally {
+    safeRemoveTree(rootDir)
+  }
 })

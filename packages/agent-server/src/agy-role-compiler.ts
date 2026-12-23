@@ -40,6 +40,7 @@ export interface CompileAgyRoleOptions {
   readonly extraSystemPromptAppend?: string
   readonly terminalBackend?: AgyBackendMode
   readonly delegationBackend?: AgyBackendMode
+  readonly platform?: NodeJS.Platform
 }
 
 export interface CompiledAgyRole {
@@ -286,14 +287,76 @@ function deriveAllowedSubagentTypes(
   return [...new Set(source)]
 }
 
+function isCapabilityPermittedByRole(
+  role: MetisRoleSpec,
+  capability: 'terminal.exec' | 'search.code',
+): boolean {
+  const rules = role.permissions.rules ?? []
+  const hasScopedNonDenyRule = rules.some(
+    (rule) =>
+      rule.capability === capability &&
+      rule.effect !== 'deny' &&
+      rule.match !== undefined &&
+      Object.keys(rule.match).length > 0,
+  )
+  const hasCapability = role.capabilities.includes(capability)
+  if (!hasCapability && !hasScopedNonDenyRule) {
+    return false
+  }
+  const hasUnscopedDenyRule = rules.some(
+    (rule) =>
+      rule.capability === capability &&
+      rule.effect === 'deny' &&
+      (!rule.match || Object.keys(rule.match).length === 0),
+  )
+  if (hasUnscopedDenyRule && !hasScopedNonDenyRule) {
+    return false
+  }
+  if (role.permissions.defaults?.[capability] === 'deny' && !hasScopedNonDenyRule) {
+    return false
+  }
+  return true
+}
+
+/**
+ * SSOT predicate determining whether a role should have the built-in
+ * `metis-terminal` capability MCP attached (true whenever `terminal.exec` is
+ * allowed or asked — i.e., not denied).
+ */
+export function shouldAttachMetisTerminal(role: MetisRoleSpec): boolean {
+  return isCapabilityPermittedByRole(role, 'terminal.exec')
+}
+
+/**
+ * SSOT V3 conditional code-search predicate: attach `metis-search` when the
+ * role permits `search.code` AND (`!shouldAttachMetisTerminal(role)` OR
+ * `platform === 'win32'`). On POSIX roles with terminal access, omit
+ * `metis-search` to save AGY prompt schema budget.
+ */
+export function shouldAttachMetisSearch(
+  role: MetisRoleSpec,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!isCapabilityPermittedByRole(role, 'search.code')) {
+    return false
+  }
+  return !shouldAttachMetisTerminal(role) || platform === 'win32'
+}
+
 function deriveEagerMcpServers(
   role: MetisRoleSpec,
   attachedMcpServers?: readonly string[],
+  options?: {
+    readonly terminalBackend?: AgyBackendMode
+    readonly platform?: NodeJS.Platform
+  },
 ): string[] {
   const attachedSet =
     attachedMcpServers && attachedMcpServers.length > 0
       ? new Set(attachedMcpServers.map((s) => s.trim()).filter(Boolean))
       : undefined
+  const terminalBackend = options?.terminalBackend ?? 'native'
+  const platform = options?.platform ?? process.platform
   const eager = new Set<string>()
 
   let hasWorkCap = false
@@ -312,6 +375,12 @@ function deriveEagerMcpServers(
       const slashIdx = rest.indexOf('/')
       const server = (slashIdx >= 0 ? rest.slice(0, slashIdx) : rest).trim()
       if (server && server !== '*') {
+        if (
+          terminalBackend === 'metis-mcp' &&
+          (server === 'metis-terminal' || server === 'metis-search')
+        ) {
+          continue
+        }
         if (!attachedSet || attachedSet.has(server)) {
           eager.add(server)
         }
@@ -321,12 +390,27 @@ function deriveEagerMcpServers(
 
   if (hasWildcardMcp && attachedSet) {
     for (const server of attachedSet) {
+      if (
+        terminalBackend === 'metis-mcp' &&
+        (server === 'metis-terminal' || server === 'metis-search')
+      ) {
+        continue
+      }
       eager.add(server)
     }
   }
 
   if (hasWorkCap && attachedSet?.has('metis-work')) {
     eager.add('metis-work')
+  }
+
+  if (terminalBackend === 'metis-mcp') {
+    if (shouldAttachMetisTerminal(role) && attachedSet?.has('metis-terminal')) {
+      eager.add('metis-terminal')
+    }
+    if (shouldAttachMetisSearch(role, platform) && attachedSet?.has('metis-search')) {
+      eager.add('metis-search')
+    }
   }
 
   return [...eager]
@@ -526,6 +610,7 @@ export class AgyRoleCompiler {
   compileRole(role: MetisRoleSpec, options: CompileAgyRoleOptions = {}): CompiledAgyRole {
     const terminalBackend = options.terminalBackend ?? this.terminalBackend
     const delegationBackend = options.delegationBackend ?? this.delegationBackend
+    const platform = options.platform ?? this.platform
     const globalBaseline = options.globalBaseline ?? DEFAULT_GLOBAL_PERMISSION_BASELINE
 
     const agentName = `metis-${role.id}`
@@ -549,7 +634,10 @@ export class AgyRoleCompiler {
       ? `${promptStack.combinedText}\n\n${extraAppend}`
       : promptStack.combinedText
 
-    const eagerMcpServers = deriveEagerMcpServers(role, options.attachedMcpServers)
+    const eagerMcpServers = deriveEagerMcpServers(role, options.attachedMcpServers, {
+      terminalBackend,
+      platform,
+    })
 
     const deniedToolsSet = new Set<string>()
     for (const builtinTool of KNOWN_AGY_BUILTIN_TOOLS) {

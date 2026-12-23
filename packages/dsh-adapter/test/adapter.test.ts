@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -15,11 +15,13 @@ import {
   resolveMetisAgentsHome,
   resolveMetisAgyPoliciesDir,
   resolveMetisDefaultWorkspaceDir,
+  resolveMetisEnvSettingsPath,
   resolveMetisHome,
   resolveMetisHostConfigDir,
   resolveMetisHostHome,
   resolveMetisRolesDir,
   resolveMetisTempDir,
+  resolveMetisTerminalTmpDir,
 } from "../dist/index.js";
 
 test("extractProcessLaunchToken reads token from authenticatedUrl", () => {
@@ -238,6 +240,58 @@ test("resolveMetisRolesDir, resolveMetisAcpOverlayDir, resolveMetisAgyPoliciesDi
   );
   assert.equal(resolveMetisHostConfigDir(), join(envHome, "host"));
   assert.equal(resolveMetisHostConfigDir("   "), join(envHome, "host"));
+});
+
+test("resolveMetisEnvSettingsPath and resolveMetisTerminalTmpDir resolve lazily without creating directories", (t) => {
+  const scratchRoot = mkdtempSync(join(tmpdir(), "metis-wave2b-paths-test-"));
+  t.after(() => rmSync(scratchRoot, { recursive: true, force: true }));
+  const metisHome = join(scratchRoot, "nonexistent-home");
+  const unnormalized = `  ${join(metisHome, ".", "nested", "..")}  `;
+
+  const envSettingsPath = resolveMetisEnvSettingsPath(metisHome);
+  const terminalTmpDir = resolveMetisTerminalTmpDir(metisHome);
+
+  assert.equal(envSettingsPath, join(metisHome, "host", "env-settings.json"));
+  assert.equal(
+    resolveMetisEnvSettingsPath(unnormalized),
+    join(metisHome, "host", "env-settings.json"),
+  );
+  assert.equal(terminalTmpDir, join(metisHome, "tmp", "terminal"));
+  assert.equal(
+    resolveMetisTerminalTmpDir(unnormalized),
+    join(metisHome, "tmp", "terminal"),
+  );
+
+  // Lazy guarantee: resolving paths must not touch the filesystem.
+  assert.equal(existsSync(metisHome), false);
+  assert.equal(existsSync(join(metisHome, "host")), false);
+  assert.equal(existsSync(terminalTmpDir), false);
+
+  const previous = process.env.METIS_HOME;
+  const envHome = join(scratchRoot, "env-home");
+  process.env.METIS_HOME = envHome;
+  t.after(() => {
+    if (previous === undefined) {
+      delete process.env.METIS_HOME;
+    } else {
+      process.env.METIS_HOME = previous;
+    }
+  });
+
+  assert.equal(
+    resolveMetisEnvSettingsPath(),
+    join(envHome, "host", "env-settings.json"),
+  );
+  assert.equal(
+    resolveMetisEnvSettingsPath("   "),
+    join(envHome, "host", "env-settings.json"),
+  );
+  assert.equal(resolveMetisTerminalTmpDir(), join(envHome, "tmp", "terminal"));
+  assert.equal(
+    resolveMetisTerminalTmpDir("   "),
+    join(envHome, "tmp", "terminal"),
+  );
+  assert.equal(existsSync(envHome), false);
 });
 
 test("initializeMetisDefaultWorkspace initializes <METIS_HOME>/workspace when registry is empty", async () => {

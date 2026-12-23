@@ -9,6 +9,8 @@ import {
   extractToolBrief,
   extractToolCommand,
   isLazyMcpToolName,
+  isMetisSearchMcpServer,
+  isMetisTerminalMcpServer,
   parseMcpToolCall,
   parseMetisCommandCategory,
   parseMetisMcpSemanticKind,
@@ -918,12 +920,17 @@ function parseSearchViewResults(
   readonly totalMatches: number;
   readonly totalFiles: number;
   readonly truncated: boolean;
+  readonly query?: string;
+  readonly scope?: string;
 } {
   const byFile = new Map<
     string,
     Array<{ readonly line?: number; readonly text: string }>
   >();
   let totalMatches = 0;
+  let structuredQuery: string | undefined;
+  let structuredScope: string | undefined;
+  let structuredTruncated = false;
 
   const addFileOnly = (path: string): void => {
     const cleaned = path.trim();
@@ -952,10 +959,17 @@ function parseSearchViewResults(
 
   const ingestStructured = (source: unknown): boolean => {
     let items: unknown[] | undefined;
+    let recognizedRecord = false;
     if (Array.isArray(source)) {
       items = source;
     } else if (isRecord(source)) {
+      structuredQuery ??= optStr(source.query) ?? optStr(source.pattern);
+      structuredScope ??= optStr(source.scope) ?? optStr(source.path);
+      if (source.truncated === true) {
+        structuredTruncated = true;
+      }
       for (const key of [
+        "groups",
         "matches",
         "results",
         "hits",
@@ -965,12 +979,14 @@ function parseSearchViewResults(
       ] as const) {
         if (Array.isArray(source[key])) {
           items = source[key] as unknown[];
+          recognizedRecord = true;
           break;
         }
       }
     }
-    if (!items || items.length === 0) return false;
-    let parsedAny = false;
+    if (!items) return false;
+    if (items.length === 0) return recognizedRecord;
+    let parsedAny = recognizedRecord;
     for (const item of items) {
       if (typeof item === "string") {
         const trimmed = item.trim();
@@ -1001,6 +1017,7 @@ function parseSearchViewResults(
                   "content",
                   "match",
                   "lineText",
+                  "line_text",
                   "snippet",
                 ]) ?? "";
               addMatch(path, line, text);
@@ -1019,6 +1036,7 @@ function parseSearchViewResults(
           "content",
           "match",
           "lineText",
+          "line_text",
           "snippet",
         ]);
         if (text !== undefined) {
@@ -1124,7 +1142,14 @@ function parseSearchViewResults(
     }
     groups.push({ path, matches: kept });
   }
-  return { groups, totalMatches, totalFiles, truncated };
+  return {
+    groups,
+    totalMatches,
+    totalFiles,
+    truncated: truncated || structuredTruncated,
+    ...(structuredQuery ? { query: structuredQuery } : {}),
+    ...(structuredScope ? { scope: structuredScope } : {}),
+  };
 }
 
 function normalizeTodoItemStatus(
@@ -1717,18 +1742,22 @@ export interface BuildDesktopToolViewPayloadInput {
 function isRichMcpSemanticPayload(
   payload: MetisToolViewPayload,
   ctx: {
-    readonly hasExtractedCommand: boolean;
     readonly structuredInput?: Rec;
     readonly rawOutput?: unknown;
     readonly fullOutputText?: string;
     readonly toolName?: string;
+    readonly mcpServer?: string;
   },
 ): boolean {
   switch (payload.kind) {
     case "read":
       return payload.path.trim().length > 0 && payload.content.length > 0;
     case "search":
-      return payload.groups.length > 0;
+      return (
+        payload.groups.length > 0 ||
+        (isMetisSearchMcpServer(ctx.mcpServer) &&
+          Boolean(payload.query || payload.scope))
+      );
     case "edit":
       return (
         (typeof payload.unified === "string" && payload.unified.length > 0) ||
@@ -1738,7 +1767,7 @@ function isRichMcpSemanticPayload(
     case "delete_move":
       return payload.entries.length > 0;
     case "execute":
-      return ctx.hasExtractedCommand && payload.command.trim().length > 0;
+      return payload.command.trim().length > 0;
     case "todo":
       return payload.items.length > 0;
     case "ask_user":
@@ -1788,6 +1817,7 @@ function buildSemanticDesktopToolViewPayload(params: {
   readonly effectiveRawInput: unknown;
   readonly structuredInput?: Rec;
   readonly rawOutput?: unknown;
+  readonly outputPreview?: string;
   readonly outputTail?: string;
   readonly fullOutputText?: string;
   readonly explicitDiff?: unknown;
@@ -1797,6 +1827,7 @@ function buildSemanticDesktopToolViewPayload(params: {
   readonly command?: string;
   readonly cwd?: string;
   readonly exitCode?: number;
+  readonly mcpServer?: string;
   readonly mcpTool?: string;
   readonly mcpSemanticKind?: MetisMcpSemanticKind;
 }): MetisToolViewPayload | undefined {
@@ -1808,6 +1839,7 @@ function buildSemanticDesktopToolViewPayload(params: {
     effectiveRawInput,
     structuredInput,
     rawOutput,
+    outputPreview,
     outputTail,
     fullOutputText,
     explicitDiff,
@@ -1815,6 +1847,7 @@ function buildSemanticDesktopToolViewPayload(params: {
     diff,
     command,
     exitCode,
+    mcpServer,
     mcpTool,
     mcpSemanticKind,
   } = params;
@@ -1906,17 +1939,19 @@ function buildSemanticDesktopToolViewPayload(params: {
     }
 
     case "search": {
-      const query = structuredInput
-        ? (optStr(structuredInput.query) ??
-          optStr(structuredInput.Query) ??
-          optStr(structuredInput.pattern) ??
-          optStr(structuredInput.Pattern) ??
-          optStr(structuredInput.regex) ??
-          optStr(structuredInput.search) ??
-          optStr(structuredInput.term) ??
-          optStr(structuredInput.glob) ??
-          optStr(structuredInput.text))
-        : undefined;
+      const parsed = parseSearchViewResults(rawOutput, fullOutputText);
+      const query =
+        (structuredInput
+          ? (optStr(structuredInput.query) ??
+            optStr(structuredInput.Query) ??
+            optStr(structuredInput.pattern) ??
+            optStr(structuredInput.Pattern) ??
+            optStr(structuredInput.regex) ??
+            optStr(structuredInput.search) ??
+            optStr(structuredInput.term) ??
+            optStr(structuredInput.glob) ??
+            optStr(structuredInput.text))
+          : undefined) ?? parsed.query;
       const scope =
         (structuredInput
           ? (optStr(structuredInput.path) ??
@@ -1928,8 +1963,9 @@ function buildSemanticDesktopToolViewPayload(params: {
             optStr(structuredInput.root) ??
             optStr(structuredInput.scope) ??
             optStr(structuredInput.include))
-          : undefined) ?? locations[0]?.path;
-      const parsed = parseSearchViewResults(rawOutput, fullOutputText);
+          : undefined) ??
+        locations[0]?.path ??
+        parsed.scope;
       if (!query && !scope && parsed.groups.length === 0) return undefined;
       return parseMetisToolViewPayload({
         kind: "search",
@@ -2104,14 +2140,60 @@ function buildSemanticDesktopToolViewPayload(params: {
     }
 
     case "execute": {
-      const resolvedCommand =
+      const isMetisTerminalEnvelope = (value: unknown): value is Rec =>
+        isRecord(value) &&
+        (value.taskId !== undefined ||
+          value.task_id !== undefined ||
+          value.output !== undefined ||
+          value.outputTail !== undefined ||
+          value.stdout !== undefined ||
+          value.stderr !== undefined ||
+          value.exitCode !== undefined ||
+          value.exit_code !== undefined);
+
+      let metisTerminalRec: Rec | undefined;
+      let metisTerminalFromFullOutputJson = false;
+      if (isMetisTerminalMcpServer(mcpServer)) {
+        if (isMetisTerminalEnvelope(rawOutput)) {
+          metisTerminalRec = rawOutput;
+        } else {
+          for (const candidate of [fullOutputText, outputPreview]) {
+            if (!candidate) continue;
+            const trimmed = candidate.trim();
+            if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+              try {
+                const parsed: unknown = JSON.parse(trimmed);
+                if (isMetisTerminalEnvelope(parsed)) {
+                  metisTerminalRec = parsed;
+                  metisTerminalFromFullOutputJson =
+                    candidate === fullOutputText;
+                  break;
+                }
+              } catch {
+                // Ignore non-JSON terminal text output.
+              }
+            }
+          }
+        }
+      }
+
+      const isMetisTerminalRunCommand =
+        isMetisTerminalMcpServer(mcpServer) &&
+        mcpTool?.trim().toLowerCase() === "run_command";
+      const extractedCommand =
         command ??
         extractToolCommand({
           structuredInput,
           toolKind: "execute",
         }) ??
-        summary ??
-        name;
+        (isMetisTerminalRunCommand && metisTerminalRec
+          ? optStr(metisTerminalRec.command)
+          : undefined);
+      const resolvedCommand = params.isMcpSemanticProjection
+        ? extractedCommand
+        : (extractedCommand ?? summary ?? name);
+      if (!resolvedCommand) return undefined;
+
       const cwd =
         params.cwd ??
         (structuredInput
@@ -2121,47 +2203,86 @@ function buildSemanticDesktopToolViewPayload(params: {
             optStr(structuredInput.working_directory) ??
             optStr(structuredInput.workingDirectory) ??
             optStr(structuredInput.dir))
-          : undefined);
+          : undefined) ??
+        (metisTerminalRec ? optStr(metisTerminalRec.cwd) : undefined);
+      const outputSource =
+        metisTerminalRec ?? (isRecord(rawOutput) ? rawOutput : undefined);
       const resolvedExitCode =
         exitCode ??
-        (isRecord(rawOutput)
+        (outputSource
           ? finiteNumber(
-              rawOutput.exitCode ?? rawOutput.exit_code ?? rawOutput.code,
+              outputSource.exitCode ??
+                outputSource.exit_code ??
+                outputSource.code,
             )
           : undefined);
 
       let stdout: string | undefined;
       let stderr: string | undefined;
       let combined: string | undefined;
-      let wasTruncated = false;
+      let wasTruncated = metisTerminalRec?.truncated === true;
 
       if (
-        isRecord(rawOutput) &&
-        (typeof rawOutput.stdout === "string" ||
-          typeof rawOutput.stderr === "string")
+        outputSource &&
+        (typeof outputSource.stdout === "string" ||
+          typeof outputSource.stderr === "string")
       ) {
-        if (typeof rawOutput.stdout === "string" && rawOutput.stdout.length > 0) {
+        if (
+          typeof outputSource.stdout === "string" &&
+          outputSource.stdout.length > 0
+        ) {
           const b = boundTailWithFlag(
-            rawOutput.stdout,
+            outputSource.stdout,
             MAX_DESKTOP_VIEW_EXECUTE_CHARS,
           );
           stdout = b.text;
           if (b.truncated) wasTruncated = true;
         }
-        if (typeof rawOutput.stderr === "string" && rawOutput.stderr.length > 0) {
+        if (
+          typeof outputSource.stderr === "string" &&
+          outputSource.stderr.length > 0
+        ) {
           const b = boundTailWithFlag(
-            rawOutput.stderr,
+            outputSource.stderr,
             MAX_DESKTOP_VIEW_EXECUTE_CHARS,
           );
           stderr = b.text;
           if (b.truncated) wasTruncated = true;
         }
-        if (typeof outputTail === "string" && outputTail.length > 0) {
-          const b = boundTailWithFlag(outputTail, MAX_DESKTOP_VIEW_EXECUTE_CHARS);
+        if (
+          !metisTerminalRec &&
+          typeof outputTail === "string" &&
+          outputTail.length > 0
+        ) {
+          const b = boundTailWithFlag(
+            outputTail,
+            MAX_DESKTOP_VIEW_EXECUTE_CHARS,
+          );
           combined = b.text;
           if (b.truncated) wasTruncated = true;
         }
-      } else if (fullOutputText !== undefined && fullOutputText.length > 0) {
+      } else if (
+        metisTerminalRec &&
+        (typeof metisTerminalRec.output === "string" ||
+          typeof metisTerminalRec.outputTail === "string")
+      ) {
+        const rawTermText =
+          typeof metisTerminalRec.output === "string"
+            ? metisTerminalRec.output
+            : (metisTerminalRec.outputTail as string);
+        if (rawTermText.length > 0) {
+          const b = boundTailWithFlag(
+            rawTermText,
+            MAX_DESKTOP_VIEW_EXECUTE_CHARS,
+          );
+          combined = b.text;
+          if (b.truncated) wasTruncated = true;
+        }
+      } else if (
+        !metisTerminalFromFullOutputJson &&
+        fullOutputText !== undefined &&
+        fullOutputText.length > 0
+      ) {
         const b = boundTailWithFlag(
           fullOutputText,
           MAX_DESKTOP_VIEW_EXECUTE_CHARS,
@@ -2439,6 +2560,7 @@ export function buildDesktopToolViewPayload(
         effectiveRawInput: effectiveExtractionRawInput,
         structuredInput,
         rawOutput,
+        outputPreview,
         outputTail,
         fullOutputText,
         explicitDiff,
@@ -2447,6 +2569,7 @@ export function buildDesktopToolViewPayload(
         command: extractedCmd,
         cwd,
         exitCode,
+        mcpServer: resolvedMcpServer,
         mcpTool: resolvedMcpTool,
         mcpSemanticKind: resolvedSemanticKind,
         isMcpSemanticProjection: true,
@@ -2454,11 +2577,11 @@ export function buildDesktopToolViewPayload(
       if (
         semanticPayload &&
         isRichMcpSemanticPayload(semanticPayload, {
-          hasExtractedCommand: Boolean(extractedCmd),
           structuredInput,
           rawOutput,
           fullOutputText,
           toolName: resolvedMcpTool ?? name,
+          mcpServer: resolvedMcpServer,
         })
       ) {
         return semanticPayload;
@@ -2495,6 +2618,7 @@ export function buildDesktopToolViewPayload(
     effectiveRawInput: effectiveExtractionRawInput,
     structuredInput,
     rawOutput,
+    outputPreview,
     outputTail,
     fullOutputText,
     explicitDiff,
@@ -2503,6 +2627,7 @@ export function buildDesktopToolViewPayload(
     command,
     cwd,
     exitCode,
+    mcpServer: resolvedMcpServer,
     mcpTool: resolvedMcpTool,
     mcpSemanticKind,
   });
@@ -2614,6 +2739,20 @@ function mergeViewPayloadWithExisting(
     }
     if (mergedBrief !== undefined && built.brief === undefined) {
       return { ...built, brief: mergedBrief };
+    }
+  }
+  if (built.kind === "search" && existing.kind === "search") {
+    const mergedQuery = built.query ?? existing.query;
+    const mergedScope = built.scope ?? existing.scope;
+    if (
+      (mergedQuery !== undefined && built.query === undefined) ||
+      (mergedScope !== undefined && built.scope === undefined)
+    ) {
+      return {
+        ...built,
+        ...(mergedQuery !== undefined ? { query: mergedQuery } : {}),
+        ...(mergedScope !== undefined ? { scope: mergedScope } : {}),
+      };
     }
   }
   if (

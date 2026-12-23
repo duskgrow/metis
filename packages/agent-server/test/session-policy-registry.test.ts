@@ -476,4 +476,76 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
       safeRemoveTree(metisHome)
     }
   })
+
+  it('M6: maps nu, ash, ksh93, mksh to terminal.exec and hides all adapted shell tools for read-only roles', () => {
+    const metisHome = makeTempDir('metis-session-policy-m6-')
+    const cwd = join(metisHome, 'repo')
+    try {
+      const roleRegistry = new MetisRoleRegistry({
+        rolesDir: join(metisHome, 'roles'),
+        hostConfigDir: join(metisHome, 'host'),
+      })
+      const registry = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
+      const provider = registry.asAgentBaseProvider()
+
+      registry.bindSessionRole('dsh-default-m6', { roleId: 'default', cwd })
+      registry.bindSessionRole('dsh-explorer-m6', { roleId: 'explorer', cwd })
+
+      // nu, ash, ksh93, mksh map to terminal.exec (ask on default, ask_strict for force push, deny on explorer)
+      for (const shellTool of ['nu', 'ash', 'ksh93', 'mksh'] as const) {
+        assert.equal(
+          provider.evaluateTool('dsh-default-m6', {
+            name: shellTool,
+            arguments: { command: 'echo hello' },
+          })?.decision,
+          'ask',
+          `expected ${shellTool} to map to terminal.exec (ask on default)`,
+        )
+        assert.equal(
+          provider.evaluateTool('dsh-default-m6', {
+            name: shellTool,
+            arguments: { command: 'git push --force origin main' },
+          })?.decision,
+          'ask_strict',
+          `expected ${shellTool} force-push to evaluate ask_strict via Global Baseline`,
+        )
+        assert.equal(
+          provider.evaluateTool('dsh-explorer-m6', {
+            name: shellTool,
+            arguments: { command: 'echo hello' },
+          })?.decision,
+          'deny',
+          `expected ${shellTool} to be denied on read-only explorer role`,
+        )
+      }
+
+      // Read-only explorer role hides ALL adapted shell tool names cleanly
+      const denied = provider.getDeniedToolNames('dsh-explorer-m6') ?? []
+      for (const expectedShell of [
+        'bash',
+        'zsh',
+        'fish',
+        'sh',
+        'dash',
+        'ksh',
+        'ksh93',
+        'mksh',
+        'ash',
+        'nu',
+        'pwsh',
+        'powershell',
+        'cmd',
+        'job_output',
+        'job_list',
+        'job_kill',
+      ] as const) {
+        assert.ok(
+          denied.includes(expectedShell),
+          `expected read-only DSH_TERMINAL_DENY_LIST to include "${expectedShell}"`,
+        )
+      }
+    } finally {
+      safeRemoveTree(metisHome)
+    }
+  })
 })

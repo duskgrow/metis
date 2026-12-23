@@ -1,14 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
-  evaluateMetisPermission,
-  isValidMetisCapabilityId,
   parseMcpToolCall,
   parseMetisOnAskPolicy,
   parseMetisSessionGrant,
+  stripMcpSyntheticInputKeys,
   type McpToolAnnotations,
   type MetisCapabilityId,
   type MetisOnAskPolicy,
@@ -17,9 +16,16 @@ import {
   type MetisRoleSpec,
   type MetisSessionGrant,
 } from '@metis/protocol'
+import {
+  buildPermissionEvalRequestFromMcpCall,
+  evaluateRolePermissionWithBuiltinSemantics,
+  normalizeEvalPathAgainstCwd,
+} from './permission-policy.ts'
 import { composeMetisPromptStack } from './prompt-stack.ts'
 import type { MetisRoleRegistry } from './roles.ts'
 import type { MetisHostDshSessionPolicy } from './work-executor-driver.ts'
+
+export { normalizeEvalPathAgainstCwd }
 
 export interface PersistedSessionMetaEntry {
   readonly roleId?: string
@@ -183,9 +189,6 @@ const DSH_MOVE_DEST_KEYS = [
 export const MAX_GRANT_SESSIONS = 256
 export const MAX_GRANTS_PER_SESSION = 64
 
-const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/
-const WINDOWS_DRIVE_RELATIVE_RE = /^([A-Za-z]):(?!\/)/
-
 const DSH_SHELL_TOOLS = new Set([
   'bash',
   'zsh',
@@ -193,6 +196,10 @@ const DSH_SHELL_TOOLS = new Set([
   'sh',
   'dash',
   'ksh',
+  'ksh93',
+  'mksh',
+  'ash',
+  'nu',
   'pwsh',
   'powershell',
   'cmd',
@@ -247,7 +254,24 @@ const DSH_UI_ASK_TOOLS = new Set(['ask_user', 'ask_question', 'request_user_inpu
 const DSH_UI_STEPS_TOOLS = new Set(['todo_write', 'todo_read', 'update_plan', 'update_steps'])
 
 const DSH_WRITE_DENY_LIST = ['write', 'edit', 'apply_patch'] as const
-const DSH_TERMINAL_DENY_LIST = ['bash', 'pwsh', 'job_output', 'job_list', 'job_kill'] as const
+const DSH_TERMINAL_DENY_LIST = [
+  'bash',
+  'zsh',
+  'fish',
+  'sh',
+  'dash',
+  'ksh',
+  'ksh93',
+  'mksh',
+  'ash',
+  'nu',
+  'pwsh',
+  'powershell',
+  'cmd',
+  'job_output',
+  'job_list',
+  'job_kill',
+] as const
 const DSH_DELEGATION_DENY_LIST = [
   'subagent',
   'subagent_fork',
@@ -367,71 +391,6 @@ function writeJsonAtomicSync(filePath: string, payload: unknown): void {
   }
 }
 
-export function normalizeEvalPathAgainstCwd(
-  rawPath: string,
-  cwd: string | undefined,
-  homeDir: string = homedir(),
-): { readonly path: string; readonly inWorkspace?: boolean } {
-  const trimmed = rawPath.trim()
-
-  let expanded = trimmed
-  if (trimmed === '~') {
-    expanded = homeDir
-  } else if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    const cleanHome = homeDir.trim().replace(/\\/g, '/').replace(/\/+$/, '')
-    const rest = trimmed.slice(2).replace(/\\/g, '/')
-    expanded = cleanHome === '/' ? `/${rest}` : `${cleanHome}/${rest}`
-  }
-
-  if (WINDOWS_DRIVE_PREFIX_RE.test(expanded)) {
-    const normalizedDrive = expanded
-      .replace(/\\/g, '/')
-      .replace(/\/+/g, '/')
-      .replace(WINDOWS_DRIVE_RELATIVE_RE, '$1:/')
-    if (cwd && WINDOWS_DRIVE_PREFIX_RE.test(cwd.trim())) {
-      const normalizedCwd = cwd
-        .trim()
-        .replace(/\\/g, '/')
-        .replace(/\/+/g, '/')
-        .replace(WINDOWS_DRIVE_RELATIVE_RE, '$1:/')
-        .replace(/\/+$/, '')
-      const prefix = `${normalizedCwd.toLowerCase()}/`
-      if (normalizedDrive.toLowerCase() === normalizedCwd.toLowerCase()) {
-        return { path: '.', inWorkspace: true }
-      }
-      if (normalizedDrive.toLowerCase().startsWith(prefix)) {
-        return { path: normalizedDrive.slice(prefix.length), inWorkspace: true }
-      }
-    }
-    return {
-      path: normalizedDrive,
-      ...(cwd ? { inWorkspace: false } : {}),
-    }
-  }
-
-  if (!cwd) {
-    return { path: trimmed.replace(/\\/g, '/') }
-  }
-
-  const resolvedCwd = resolve(cwd)
-  const resolvedTarget = isAbsolute(expanded) ? resolve(expanded) : resolve(resolvedCwd, expanded)
-  const rel = relative(resolvedCwd, resolvedTarget)
-  const inWorkspace = rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
-
-  if (inWorkspace) {
-    const posixRel = rel.replace(/\\/g, '/')
-    return {
-      path: posixRel.length > 0 ? posixRel : '.',
-      inWorkspace: true,
-    }
-  }
-
-  return {
-    path: resolvedTarget.replace(/\\/g, '/'),
-    inWorkspace: false,
-  }
-}
-
 function extractPatchTargetPaths(patchText: string): string[] {
   const paths: string[] = []
   const seen = new Set<string>()
@@ -466,18 +425,6 @@ function extractDomainFromUrl(rawUrl: string | undefined): string | undefined {
   } catch {
     return undefined
   }
-}
-
-function buildMcpCapabilityId(server?: string, tool?: string): MetisCapabilityId {
-  if (server && tool) {
-    const candidate = `mcp:${server}/${tool}`
-    if (isValidMetisCapabilityId(candidate)) return candidate
-  }
-  if (server) {
-    const candidate = `mcp:${server}`
-    if (isValidMetisCapabilityId(candidate)) return candidate
-  }
-  return 'mcp:*'
 }
 
 function hasScopedWriteAllowRule(role: MetisRoleSpec): boolean {
@@ -572,6 +519,7 @@ export class MetisSessionPolicyRegistry {
   private loadedFromDisk = false
   private readonly bindings = new Map<string, SessionPolicyBinding>()
   private readonly grants = new Map<string, MetisSessionGrant[]>()
+  private readonly policyChangeListeners = new Set<(sessionId: string) => void>()
 
   constructor(options: MetisSessionPolicyRegistryOptions) {
     this.metaFilePath = join(resolve(options.metisHome), 'sessions-meta.json')
@@ -580,6 +528,28 @@ export class MetisSessionPolicyRegistry {
     this.now = options.now ?? (() => Date.now())
     this.idGen = options.idGen ?? (() => randomUUID())
     this.homeDir = options.homeDir ?? homedir()
+  }
+
+  /**
+   * Subscribe to per-session role/policy/grant mutations so downstream caches
+   * (such as `InternalCapabilityBridge` approval tickets) are invalidated immediately.
+   */
+  addPolicyChangeListener(listener: (sessionId: string) => void): () => void {
+    this.policyChangeListeners.add(listener)
+    return () => {
+      this.policyChangeListeners.delete(listener)
+    }
+  }
+
+  private emitPolicyChanged(sessionId: string): void {
+    if (this.policyChangeListeners.size === 0) return
+    for (const listener of [...this.policyChangeListeners]) {
+      try {
+        listener(sessionId)
+      } catch {
+        // Never allow observer errors to disrupt policy mutations.
+      }
+    }
   }
 
   private ensureLoaded(): void {
@@ -689,6 +659,7 @@ export class MetisSessionPolicyRegistry {
     }
     this.bindings.set(sessionId, next)
     this.persist()
+    this.emitPolicyChanged(sessionId)
     return next
   }
 
@@ -709,6 +680,7 @@ export class MetisSessionPolicyRegistry {
         })
       }
       this.persist()
+      this.emitPolicyChanged(sessionId)
       return
     }
 
@@ -729,9 +701,12 @@ export class MetisSessionPolicyRegistry {
   unbindSession(sessionId: string): void {
     this.ensureLoaded()
     const hadBinding = this.bindings.delete(sessionId)
-    this.grants.delete(sessionId)
+    const hadGrants = this.grants.delete(sessionId)
     if (hadBinding) {
       this.persist()
+    }
+    if (hadBinding || hadGrants) {
+      this.emitPolicyChanged(sessionId)
     }
   }
 
@@ -770,6 +745,7 @@ export class MetisSessionPolicyRegistry {
       if (oldestSessionId === undefined) break
       this.grants.delete(oldestSessionId)
     }
+    this.emitPolicyChanged(sessionId)
     return {
       grant,
       grants: [...next],
@@ -787,6 +763,7 @@ export class MetisSessionPolicyRegistry {
     const trimmedGrantId = optStr(grantId)
     if (!trimmedGrantId) {
       this.grants.delete(sessionId)
+      this.emitPolicyChanged(sessionId)
       return { revoked: true, grants: [] }
     }
     const next = existing.filter((g) => g.id !== trimmedGrantId)
@@ -796,6 +773,9 @@ export class MetisSessionPolicyRegistry {
     } else {
       this.grants.set(sessionId, next)
     }
+    if (revoked) {
+      this.emitPolicyChanged(sessionId)
+    }
     return {
       revoked,
       grants: next,
@@ -803,7 +783,11 @@ export class MetisSessionPolicyRegistry {
   }
 
   clearGrants(sessionId: string): boolean {
-    return this.grants.delete(sessionId)
+    const cleared = this.grants.delete(sessionId)
+    if (cleared) {
+      this.emitPolicyChanged(sessionId)
+    }
+    return cleared
   }
 
   evaluateSessionTool(
@@ -896,7 +880,7 @@ export class MetisSessionPolicyRegistry {
     const globalBaseline = this.roleRegistry.getGlobalBaseline()
     const sessionGrants = this.listGrants(sessionId)
 
-    return evaluateMetisPermission({
+    return evaluateRolePermissionWithBuiltinSemantics({
       role,
       request: evalReq,
       globalBaseline,
@@ -935,65 +919,21 @@ export class MetisSessionPolicyRegistry {
     })
 
     if (parsedMcp.isMcp) {
-      const serverLower = parsedMcp.mcpServer?.trim().toLowerCase()
-      const normalizedServer =
-        serverLower === 'metis_work' ? 'metis-work' : parsedMcp.mcpServer
-      const toolLower = parsedMcp.mcpTool?.trim().toLowerCase()
       const annotations = directAnnotations ?? parsedMcp.annotations
-
-      if (serverLower === 'metis-work' || serverLower === 'metis_work') {
-        if (toolLower === 'work_query' || toolLower === 'work_recall') {
-          return {
-            kind: 'requests',
-            requests: [
-              {
-                capability: 'work.read',
-                mcpServer: 'metis-work',
-                mcpTool: toolLower,
-                ...(annotations ? { annotations } : {}),
-              },
-            ],
-          }
-        }
-        if (toolLower === 'work_signal') {
-          return {
-            kind: 'requests',
-            requests: [
-              {
-                capability: 'work.signal',
-                mcpServer: 'metis-work',
-                mcpTool: 'work_signal',
-                ...(annotations ? { annotations } : {}),
-              },
-            ],
-          }
-        }
-        if (toolLower === 'work_mutate') {
-          const workOp = pickStrField(args, ['op', 'action', 'operation'])?.toLowerCase()
-          return {
-            kind: 'requests',
-            requests: [
-              {
-                capability: 'work.mutate',
-                mcpServer: 'metis-work',
-                mcpTool: 'work_mutate',
-                ...(workOp ? { workOp } : {}),
-                ...(annotations ? { annotations } : {}),
-              },
-            ],
-          }
-        }
-      }
-
+      const mcpArgs = parsedMcp.isLazyCall
+        ? parsedMcp.unwrappedInput
+        : stripMcpSyntheticInputKeys(args)
       return {
         kind: 'requests',
         requests: [
-          {
-            capability: buildMcpCapabilityId(normalizedServer, parsedMcp.mcpTool),
-            ...(normalizedServer ? { mcpServer: normalizedServer } : {}),
+          buildPermissionEvalRequestFromMcpCall({
+            ...(parsedMcp.mcpServer ? { mcpServer: parsedMcp.mcpServer } : {}),
             ...(parsedMcp.mcpTool ? { mcpTool: parsedMcp.mcpTool } : {}),
+            ...(mcpArgs ? { args: mcpArgs } : {}),
             ...(annotations ? { annotations } : {}),
-          },
+            ...(cwd ? { cwd } : {}),
+            homeDir: this.homeDir,
+          }),
         ],
       }
     }

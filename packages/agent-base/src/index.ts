@@ -30,6 +30,8 @@ const SHELL_TOOL_NAMES = new Set([
   'ksh',
   'ksh93',
   'mksh',
+  'ash',
+  'nu',
   'pwsh',
   'powershell',
   'cmd',
@@ -515,11 +517,37 @@ function safeGetService(
   source: { get?(serviceName: string): unknown } | undefined,
   serviceName: string,
 ): unknown {
-  if (typeof source?.get !== 'function') return undefined
+  if (typeof source !== 'object' || source === null) return undefined
   try {
+    if (typeof source.get !== 'function') return undefined
     return source.get(serviceName)
   } catch {
     return undefined
+  }
+}
+
+function safeReadServiceProperty(
+  source: unknown,
+  serviceName: string,
+): unknown {
+  if (typeof source !== 'object' || source === null) return undefined
+  try {
+    return (source as Record<string, unknown>)[serviceName]
+  } catch {
+    return undefined
+  }
+}
+
+function safeLogWarn(ctx: AgentBaseContextLike, message: string): void {
+  const logger = (safeGetService(ctx, 'logger') ??
+    safeReadServiceProperty(ctx, 'logger')) as
+    | { warn?(...args: unknown[]): void }
+    | undefined
+  if (typeof logger?.warn !== 'function') return
+  try {
+    logger.warn(message)
+  } catch {
+    // Ignore logger failures during best-effort policy hooks.
   }
 }
 
@@ -530,19 +558,21 @@ function resolveMetisSessionPolicyProvider(
     get?(serviceName: string): unknown
   },
 ): MetisSessionPolicyProvider | undefined {
-  if (isPolicyProviderLike(scope?.metisSessionPolicy)) {
-    return scope.metisSessionPolicy
+  const fromScopeGet = safeGetService(scope, 'metisSessionPolicy')
+  if (isPolicyProviderLike(fromScopeGet)) {
+    return fromScopeGet
   }
-  if (isPolicyProviderLike(ctx.metisSessionPolicy)) {
-    return ctx.metisSessionPolicy
+  const fromCtxGet = safeGetService(ctx, 'metisSessionPolicy')
+  if (isPolicyProviderLike(fromCtxGet)) {
+    return fromCtxGet
   }
-  const fromScope = safeGetService(scope, 'metisSessionPolicy')
-  if (isPolicyProviderLike(fromScope)) {
-    return fromScope
+  const fromScopeProp = safeReadServiceProperty(scope, 'metisSessionPolicy')
+  if (isPolicyProviderLike(fromScopeProp)) {
+    return fromScopeProp
   }
-  const fromCtx = safeGetService(ctx, 'metisSessionPolicy')
-  if (isPolicyProviderLike(fromCtx)) {
-    return fromCtx
+  const fromCtxProp = safeReadServiceProperty(ctx, 'metisSessionPolicy')
+  if (isPolicyProviderLike(fromCtxProp)) {
+    return fromCtxProp
   }
   return undefined
 }
@@ -583,8 +613,9 @@ function resolveAgentToolsService(
 ): DshAgentToolsLike | undefined {
   const agentCtx = agent.ctx
   if (!agentCtx) return undefined
-  if (agentCtx.tools !== undefined) return agentCtx.tools
-  const resolved = safeGetService(agentCtx, 'tools')
+  const resolved =
+    safeGetService(agentCtx, 'tools') ??
+    safeReadServiceProperty(agentCtx, 'tools')
   return typeof resolved === 'object' && resolved !== null
     ? (resolved as DshAgentToolsLike)
     : undefined
@@ -595,8 +626,9 @@ function resolveAgentSystemPromptService(
 ): DshSystemPromptServiceLike | undefined {
   const agentCtx = agent.ctx
   if (!agentCtx) return undefined
-  if (agentCtx.systemPrompt !== undefined) return agentCtx.systemPrompt
-  const resolved = safeGetService(agentCtx, 'systemPrompt')
+  const resolved =
+    safeGetService(agentCtx, 'systemPrompt') ??
+    safeReadServiceProperty(agentCtx, 'systemPrompt')
   return typeof resolved === 'object' && resolved !== null
     ? (resolved as DshSystemPromptServiceLike)
     : undefined
@@ -835,10 +867,12 @@ export function apply(
 
   if (typeof ctx.inject === 'function') {
     ctx.inject(['systemPrompt'], (spCtx: Record<string, any>) => {
-      const systemPrompt = (spCtx.systemPrompt ??
-        ctx.systemPrompt ??
-        safeGetService(spCtx, 'systemPrompt') ??
-        safeGetService(ctx, 'systemPrompt')) as DshSystemPromptServiceLike | undefined
+      const systemPrompt = (safeGetService(spCtx, 'systemPrompt') ??
+        safeGetService(ctx, 'systemPrompt') ??
+        safeReadServiceProperty(spCtx, 'systemPrompt') ??
+        safeReadServiceProperty(ctx, 'systemPrompt')) as
+        | DshSystemPromptServiceLike
+        | undefined
       if (typeof systemPrompt?.section !== 'function') return
 
       const lines = [
@@ -882,11 +916,16 @@ export function apply(
 
     ctx.inject(['tools', 'permissionPresets'], (scope: ToolScopeLike) => {
       if (typeof scope.on !== 'function') return
-      const permissionPresets =
-        scope.permissionPresets ??
-        (ctx.permissionPresets as PermissionPresetsLike | undefined)
-      const toolsService =
-        scope.tools ?? (ctx.tools as ToolsServiceLike | undefined)
+      const permissionPresets = (safeGetService(scope, 'permissionPresets') ??
+        safeGetService(ctx, 'permissionPresets') ??
+        safeReadServiceProperty(scope, 'permissionPresets') ??
+        safeReadServiceProperty(ctx, 'permissionPresets')) as
+        | PermissionPresetsLike
+        | undefined
+      const toolsService = (safeGetService(scope, 'tools') ??
+        safeGetService(ctx, 'tools') ??
+        safeReadServiceProperty(scope, 'tools') ??
+        safeReadServiceProperty(ctx, 'tools')) as ToolsServiceLike | undefined
       scope.on(
         'tools/pre-execute',
         async (exec, next) => {
@@ -1025,7 +1064,8 @@ export function apply(
             try {
               agentTools.restrict({ deny: validDenied })
             } catch (error) {
-              ctx.logger?.warn?.(
+              safeLogWarn(
+                ctx,
                 `[metis-base] failed to restrict tools for session "${sessionId}": ${
                   error instanceof Error ? error.message : String(error)
                 }`,
@@ -1064,7 +1104,8 @@ export function apply(
               registeredAny = true
               orderOffset += 1
             } catch (error) {
-              ctx.logger?.warn?.(
+              safeLogWarn(
+                ctx,
                 `[metis-base] failed to register prompt section "${sectionId}" for session "${sessionId}": ${
                   error instanceof Error ? error.message : String(error)
                 }`,

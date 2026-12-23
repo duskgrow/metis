@@ -24,6 +24,7 @@ export const METIS_RUNTIME_ROUTES = {
   mcpCatalog: '/api/metis/runtime/mcp',
   roles: '/api/metis/runtime/roles',
   permissionsBaseline: '/api/metis/runtime/permissions',
+  envSettings: '/api/metis/runtime/env-settings',
   engineAuthStatus: '/api/metis/runtime/auth/status',
   engineAuthenticate: '/api/metis/runtime/auth/login',
   engineLogout: '/api/metis/runtime/auth/logout',
@@ -2803,3 +2804,4 @@ export * from './transport-errors.js'
 export * from './tool-metadata.js'
 export * from './roles.js'
 export * from './permissions.js'
+export * from './env-settings.js'
