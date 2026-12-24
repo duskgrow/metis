@@ -783,6 +783,8 @@ interface TrackedSession {
   mcpServerNames?: readonly string[]
   /** In-memory only: inline MCP specs passed at session create/fork; NEVER persisted or exposed (ADR 0011). */
   inlineMcpServers?: readonly AcpMcpServerSpec[]
+  /** In-memory only: canonical built-in Metis MCP server names attached on the active launch/resume/fork. */
+  attachedBuiltinMcpServers?: readonly string[]
   artifacts?: readonly MetisSessionArtifact[]
   readonly events: AcpSessionEventEnvelope[]
   nextSeq: number
@@ -1687,8 +1689,12 @@ function extractTaskIdFromUnknownPayload(value: unknown, depth = 0): string | un
 function extractCapabilityApprovalTicket(
   req: Pick<AcpPermissionRequest, 'toolKind' | 'toolName' | 'title' | 'raw'>,
   knownMcpServers: readonly string[],
+  hashedBuiltinMcpServers?: readonly string[],
 ): CapabilityApprovalTicketRef | undefined {
-  const parsed = parseAcpPermissionMcpCall(req, { knownMcpServers })
+  const parsed = parseAcpPermissionMcpCall(req, {
+    knownMcpServers,
+    ...(hashedBuiltinMcpServers ? { hashedBuiltinMcpServers } : {}),
+  })
   if (!parsed.isMcp || !parsed.mcpTool) return undefined
   let server: InternalCapabilityServerName | undefined
   if (isMetisTerminalMcpServer(parsed.mcpServer)) {
@@ -2582,12 +2588,14 @@ export function permissionGrantKeyForRequest(
   req: Pick<AcpPermissionRequest, 'toolKind' | 'toolName' | 'title' | 'raw'>,
   knownMcpServers?: readonly string[],
   actionClass?: ReturnType<typeof classifyAcpPermissionRequest>,
+  hashedBuiltinMcpServers?: readonly string[],
 ): string | null {
   const raw = isRec(req.raw) ? req.raw : {}
   const toolCall = isRec(raw.toolCall) ? raw.toolCall : {}
   const toolName = optStr(req.toolName) ?? optStr(toolCall.name)
   const parsedMcp = parseAcpPermissionMcpCall(req, {
     ...(knownMcpServers ? { knownMcpServers } : {}),
+    ...(hashedBuiltinMcpServers ? { hashedBuiltinMcpServers } : {}),
   })
   if (parsedMcp.isMcp) {
     if (parsedMcp.mcpServer && parsedMcp.mcpTool) {
@@ -3252,6 +3260,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
   }): Promise<{
     readonly specs: readonly AcpMcpServerSpec[] | undefined
     readonly issuedCapabilityToken: boolean
+    readonly attachedBuiltinMcpServers: readonly string[]
   }> {
     const baseSpecs = params.userSpecs ? [...cloneAcpMcpServerSpecs(params.userSpecs)] : []
     const hasExternalStdio = baseSpecs.some(
@@ -3283,6 +3292,13 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     }
 
     let issuedCapabilityToken = false
+    const attachedBuiltinSet = new Set<string>()
+    for (const spec of effectiveSpecs) {
+      const lower = spec.name.trim().toLowerCase()
+      if (lower === 'metis-work' || lower === 'metis_work') {
+        attachedBuiltinSet.add('metis-work')
+      }
+    }
     const capabilityBridgeActive =
       this.terminalBackend === 'metis-mcp' ||
       this.delegationBackend === 'metis-mcp' ||
@@ -3365,6 +3381,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
             env: Object.entries(cfg.env).map(([name, value]) => ({ name, value })),
             estimatedSchemaBytes: getCapabilityMcpToolsByteSize(server),
           })
+          attachedBuiltinSet.add(server)
         }
         if (attachTerminal) appendServer('metis-terminal')
         if (attachSearch) appendServer('metis-search')
@@ -3382,7 +3399,14 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     return {
       specs: effectiveSpecs.length > 0 ? effectiveSpecs : undefined,
       issuedCapabilityToken,
+      attachedBuiltinMcpServers: [...attachedBuiltinSet],
     }
+  }
+
+  private getHashedBuiltinMcpServers(tracked: TrackedSession): readonly string[] | undefined {
+    if (tracked.driverId !== 'agy') return undefined
+    const attached = tracked.attachedBuiltinMcpServers
+    return attached && attached.length > 0 ? attached : undefined
   }
 
   /**
@@ -3550,11 +3574,13 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.inlineMcpServers?.map((s) => s.name) ?? []),
       ...BUILTIN_KNOWN_MCP_SERVERS,
     ])
+    const hashedBuiltinMcpServers = this.getHashedBuiltinMcpServers(tracked)
     const parsedMcp = parseMcpToolCall({
       ...(tool.name ? { name: tool.name } : {}),
       ...(tool.rawInput !== undefined ? { rawInput: tool.rawInput } : {}),
       ...(tool._meta !== undefined ? { meta: tool._meta } : {}),
       knownMcpServers,
+      ...(hashedBuiltinMcpServers ? { hashedBuiltinMcpServers } : {}),
     })
     const isRunCommandMcp =
       parsedMcp.isMcp &&
@@ -5410,6 +5436,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         ...(retainedInlineMcpServers && retainedInlineMcpServers.length > 0
           ? { inlineMcpServers: retainedInlineMcpServers }
           : {}),
+        ...(preparedMcp.attachedBuiltinMcpServers.length > 0
+          ? { attachedBuiltinMcpServers: preparedMcp.attachedBuiltinMcpServers }
+          : {}),
         configOptions: created.configOptions,
         availableCommands: created.availableCommands,
         plan: null,
@@ -6943,6 +6972,9 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(forkedInlineMcpServers && forkedInlineMcpServers.length > 0
         ? { inlineMcpServers: forkedInlineMcpServers }
         : {}),
+      ...(preparedForkMcp.attachedBuiltinMcpServers.length > 0
+        ? { attachedBuiltinMcpServers: preparedForkMcp.attachedBuiltinMcpServers }
+        : {}),
       configOptions: effectiveConfigOptions,
       availableCommands: effectiveCommands,
       plan: null,
@@ -7390,6 +7422,10 @@ export class MetisAcpService implements HostExternalEngineRuntime {
         tracked.driverSessionId = created.sessionId
         tracked.protocolVersion = session.capabilities.protocolVersion
         tracked.capabilities = session.capabilities
+        tracked.attachedBuiltinMcpServers =
+          preparedResumeMcp.attachedBuiltinMcpServers.length > 0
+            ? preparedResumeMcp.attachedBuiltinMcpServers
+            : undefined
         if (created.configOptions.length > 0) {
           tracked.configOptions = created.configOptions
           this.syncDerivedConfigMeta(tracked)
@@ -9067,8 +9103,18 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       ...(tracked.inlineMcpServers?.map((s) => s.name) ?? []),
       ...BUILTIN_KNOWN_MCP_SERVERS,
     ])
-    const actionClass = classifyAcpPermissionRequest(effectiveReq, { knownMcpServers })
-    const grantKey = permissionGrantKeyForRequest(effectiveReq, knownMcpServers, actionClass)
+    const hashedBuiltinMcpServers = this.getHashedBuiltinMcpServers(tracked)
+    const mcpParseOpts = {
+      knownMcpServers,
+      ...(hashedBuiltinMcpServers ? { hashedBuiltinMcpServers } : {}),
+    }
+    const actionClass = classifyAcpPermissionRequest(effectiveReq, mcpParseOpts)
+    const grantKey = permissionGrantKeyForRequest(
+      effectiveReq,
+      knownMcpServers,
+      actionClass,
+      hashedBuiltinMcpServers,
+    )
 
     const boundRoleId =
       tracked.roleId ?? this.sessionPolicyRegistry?.getSessionBinding(sessionKey)?.roleId
@@ -9084,7 +9130,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     if (boundRole) {
       const evalReq = buildPermissionEvalRequestFromAcp(effectiveReq, {
         cwd: tracked.cwd,
-        knownMcpServers,
+        ...mcpParseOpts,
       })
       evalCapability = evalReq.capability
       const hasSimpleWildcard = (v: string): boolean => v.includes('*') || v.includes('?')
@@ -9156,7 +9202,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
           role: boundRole,
           req: effectiveReq,
           cwd: tracked.cwd,
-          knownMcpServers,
+          ...mcpParseOpts,
           ...(this.roleRegistry ? { globalBaseline: this.roleRegistry.getGlobalBaseline() } : {}),
           ...(tracked.onAsk ? { onAskOverride: tracked.onAsk } : {}),
         }).result
@@ -9178,7 +9224,7 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       }
     }
 
-    const parsedMcp = parseAcpPermissionMcpCall(effectiveReq, { knownMcpServers })
+    const parsedMcp = parseAcpPermissionMcpCall(effectiveReq, mcpParseOpts)
     const isConfigPropose =
       isMetisConfigMcpServer(parsedMcp.mcpServer) &&
       parsedMcp.mcpTool?.trim().toLowerCase() === 'config_propose'
@@ -9231,7 +9277,11 @@ export class MetisAcpService implements HostExternalEngineRuntime {
       )
     }
 
-    const capabilityTicket = extractCapabilityApprovalTicket(effectiveReq, knownMcpServers)
+    const capabilityTicket = extractCapabilityApprovalTicket(
+      effectiveReq,
+      knownMcpServers,
+      hashedBuiltinMcpServers,
+    )
 
     const policyDecision: ApprovalTicketLevel =
       decision === 'ask_strict' || isConfigPropose || configProposePreview !== undefined

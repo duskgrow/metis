@@ -1457,4 +1457,166 @@ describe('Phase 2C full integration wiring', () => {
       safeRemoveTree(rootDir)
     }
   })
+
+  it('normalizes AGY hashed built-in MCP server aliases in handlePermissionRequest without weakening unattached denial or config_propose strict approval', async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'metis-p2c-agy-hashed-'))
+    const metisHome = join(rootDir, 'metis-home')
+    const workspaceDir = join(rootDir, 'workspace')
+    mkdirSync(workspaceDir, { recursive: true })
+
+    const roleRegistry = new MetisRoleRegistry({
+      rolesDir: resolveMetisRolesDir(metisHome),
+      hostConfigDir: resolveMetisHostConfigDir(metisHome),
+    })
+    const envSettingsStore = new EnvSettingsStore({ metisHome })
+    const projectEnvResolver = new ProjectEnvResolver({
+      envSettingsStore,
+      probeDirenvBinary: async () => ({ available: false }),
+    })
+    const bridge = new InternalCapabilityBridge({})
+    const configService = new MetisConfigService({
+      roleRegistry,
+      envSettingsStore,
+      projectEnvResolver,
+    })
+    const harness = createFakeAgyHarness()
+    const acpService = new MetisAcpService({
+      configFile: join(metisHome, 'acp-engines.json'),
+      sessionsDir: join(metisHome, 'acp-sessions'),
+      spawnImpl: harness.spawnImpl,
+      roleRegistry,
+      internalCapabilityBridge: bridge,
+      metisConfigService: configService,
+      terminalBackend: 'metis-mcp',
+      delegationBackend: 'metis-mcp',
+      platform: 'linux',
+    })
+
+    try {
+      const chiefSess = await acpService.createSession({
+        driverId: 'agy',
+        cwd: workspaceDir,
+        roleId: 'chief',
+        permissionMode: 'plan',
+      })
+      const chiefDrvId = harness.latestDriverSessionId()
+
+      // Attached built-ins (metis-agents, metis-search) with AGY _<8hex> suffixes auto-allow for chief.
+      const agentStatusRes = await harness.sendPermissionRequest('perm-hashed-agent-status', {
+        sessionId: chiefDrvId,
+        toolCall: {
+          toolCallId: 'tc-hashed-agent-status',
+          name: 'mcp_metis-agents_f40692af_agent_status',
+          kind: 'other',
+          rawInput: { include_completed: true, toolSummary: 'Check child agent status' },
+        },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+        ],
+      })
+      assert.deepEqual(agentStatusRes, {
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      })
+
+      const searchFilesRes = await harness.sendPermissionRequest('perm-hashed-search-files', {
+        sessionId: chiefDrvId,
+        toolCall: {
+          toolCallId: 'tc-hashed-search-files',
+          name: 'mcp_metis-search_fe50b861_search_files',
+          kind: 'other',
+          rawInput: { path: workspaceDir, pattern: 'docs/**/*.md', toolSummary: 'List docs' },
+        },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+        ],
+      })
+      assert.deepEqual(searchFilesRes, {
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      })
+
+      // Unattached built-in (metis-terminal) with _<8hex> suffix stays fail-closed denied for chief.
+      const unattachedRes = await harness.sendPermissionRequest('perm-hashed-terminal-denied', {
+        sessionId: chiefDrvId,
+        toolCall: {
+          toolCallId: 'tc-hashed-terminal-denied',
+          name: 'mcp_metis-terminal_9de17c95_task_list',
+          kind: 'other',
+          rawInput: {},
+        },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+        ],
+      })
+      assert.deepEqual(unattachedRes, {
+        outcome: { outcome: 'selected', optionId: 'reject_once' },
+      })
+      assert.equal(
+        acpService.getSessionSummary(chiefSess.sessionId)?.pendingPermissions.length ?? 0,
+        0,
+      )
+
+      // Hashed metis-config/config_propose must still force strict: true + canonical approval ticket.
+      const orchSess = await acpService.createSession({
+        driverId: 'agy',
+        cwd: workspaceDir,
+        roleId: 'orchestrator',
+        permissionMode: 'default',
+      })
+      const orchDrvId = harness.latestDriverSessionId()
+      const validProposeArgs = {
+        target: 'env',
+        action: 'upsert',
+        data: { shell: 'auto', direnv: { enabled: 'auto' } },
+      }
+      const configPermPromise = harness.sendPermissionRequest('perm-hashed-config-propose', {
+        sessionId: orchDrvId,
+        toolCall: {
+          toolCallId: 'tc-hashed-config-propose',
+          name: 'mcp_metis-config_15ad1173_config_propose',
+          kind: 'other',
+          rawInput: validProposeArgs,
+        },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+        ],
+      })
+      let pending = acpService.getSessionSummary(orchSess.sessionId)?.pendingPermissions[0]
+      const deadline = Date.now() + 2_000
+      while (!pending && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10))
+        pending = acpService.getSessionSummary(orchSess.sessionId)?.pendingPermissions[0]
+      }
+      assert.ok(pending, 'expected pending strict approval for hashed config_propose')
+      assert.equal(pending.strict, true)
+      assert.ok(pending.diffPreview && pending.diffPreview.includes('--- a/host/env-settings.json'))
+      acpService.respondPermission({
+        sessionId: orchSess.sessionId,
+        requestId: pending.requestId,
+        optionId: 'allow_once',
+      })
+      assert.deepEqual(await configPermPromise, {
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      })
+      assert.equal(
+        bridge.consumeApprovalTicket({
+          sessionId: orchSess.sessionId,
+          server: 'metis-config',
+          tool: 'config_propose',
+          argsDigest: computeCapabilityArgsDigest(validProposeArgs),
+          requiredLevel: 'ask_strict',
+        }),
+        true,
+        'expected hashed config_propose to mint a canonical metis-config/config_propose ticket',
+      )
+    } finally {
+      await acpService.dispose()
+      await bridge.dispose()
+      projectEnvResolver.dispose()
+      safeRemoveTree(rootDir)
+    }
+  })
 })

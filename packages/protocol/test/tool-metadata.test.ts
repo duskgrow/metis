@@ -31,6 +31,7 @@ import {
   parseMcpToolCall,
   parseMetisMcpSemanticKind,
   parseMetisToolViewPayload,
+  resolveHashedBuiltinMcpServerAlias,
   stripMcpSyntheticInputKeys,
   type MetisMcpAccessClass,
   type MetisMcpSemanticKind,
@@ -1227,5 +1228,196 @@ describe('@metis/protocol/runtime SSOT tool metadata & helpers', () => {
       }),
       false,
     )
+  })
+
+  it('normalizes AGY hashed built-in MCP server aliases only when explicitly authorized and unshadowed', () => {
+    // Default (no opt-in allowlist): hashed suffixes are NOT folded into built-ins.
+    assert.deepEqual(
+      parseMcpToolCall({ name: 'mcp_metis-agents_f40692af_agent_status' }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'metis-agents',
+        mcpTool: 'f40692af_agent_status',
+      },
+    )
+    assert.deepEqual(
+      parseMcpToolCall({ explicitServer: 'metis-agents_f40692af', explicitTool: 'agent_status' }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'metis-agents_f40692af',
+        mcpTool: 'agent_status',
+      },
+    )
+    assert.equal(
+      resolveHashedBuiltinMcpServerAlias('metis-agents_f40692af'),
+      undefined,
+    )
+
+    // Authorized allowlist: all transport shapes fold cleanly back to canonical built-in names.
+    const hashedBuiltinMcpServers = ['metis-agents', 'metis-search', 'metis-terminal']
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'mcp_metis-agents_f40692af_agent_status',
+        hashedBuiltinMcpServers,
+      }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'metis-agents',
+        mcpTool: 'agent_status',
+      },
+    )
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'mcp_metis-search_fe50b861_search_files',
+        hashedBuiltinMcpServers,
+      }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'metis-search',
+        mcpTool: 'search_files',
+      },
+    )
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'mcp__metis-terminal_9de17c95__run_command',
+        hashedBuiltinMcpServers,
+      }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'metis-terminal',
+        mcpTool: 'run_command',
+      },
+    )
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'mcp:metis-agents_f40692af:agent_spawn',
+        hashedBuiltinMcpServers,
+      }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'metis-agents',
+        mcpTool: 'agent_spawn',
+      },
+    )
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'mcp/metis_search_fc22e342/search_content',
+        hashedBuiltinMcpServers,
+      }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'metis-search',
+        mcpTool: 'search_content',
+      },
+    )
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'call_mcp_tool',
+        rawInput: {
+          ServerName: 'metis-agents_f40692af',
+          ToolName: 'agent_status',
+          Arguments: { include_completed: true },
+        },
+        hashedBuiltinMcpServers,
+      }),
+      {
+        isMcp: true,
+        isLazyCall: true,
+        mcpServer: 'metis-agents',
+        mcpTool: 'agent_status',
+        unwrappedInput: { include_completed: true },
+      },
+    )
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'mcp_metis-agents_f40692af_agent_status',
+        explicitServer: 'metis-agents_f40692af',
+        explicitTool: 'agent_status',
+        hashedBuiltinMcpServers,
+      }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'metis-agents',
+        mcpTool: 'agent_status',
+      },
+    )
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'mcp_metis-agents_f40692af_agent_status',
+        meta: { mcp: { server: 'metis-agents_f40692af', tool: 'agent_status' } },
+        hashedBuiltinMcpServers,
+      }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'metis-agents',
+        mcpTool: 'agent_status',
+      },
+    )
+
+    // Unlisted built-in servers remain un-folded.
+    assert.equal(
+      resolveHashedBuiltinMcpServerAlias('metis-config_15ad1173', {
+        hashedBuiltinMcpServers,
+      }),
+      undefined,
+    )
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'mcp_metis-config_15ad1173_config_read',
+        hashedBuiltinMcpServers,
+      }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'metis-config',
+        mcpTool: '15ad1173_config_read',
+      },
+    )
+
+    // Explicitly configured external server in knownMcpServers always wins over alias folding.
+    assert.equal(
+      resolveHashedBuiltinMcpServerAlias('metis-agents_deadbeef', {
+        knownMcpServers: ['metis-agents_deadbeef'],
+        hashedBuiltinMcpServers,
+      }),
+      undefined,
+    )
+    assert.deepEqual(
+      parseMcpToolCall({
+        name: 'mcp_metis-agents_deadbeef_agent_status',
+        knownMcpServers: ['metis-agents_deadbeef'],
+        hashedBuiltinMcpServers,
+      }),
+      {
+        isMcp: true,
+        isLazyCall: false,
+        mcpServer: 'metis-agents_deadbeef',
+        mcpTool: 'agent_status',
+      },
+    )
+
+    // Non-8-lowercase-hex suffixes must never fold.
+    for (const invalid of [
+      'metis-agents_v2',
+      'metis-agents_1234',
+      'metis-agents_123456789',
+      'metis-agents_nothex00',
+      'metis-agents_F40692AF',
+    ]) {
+      assert.equal(
+        resolveHashedBuiltinMcpServerAlias(invalid, { hashedBuiltinMcpServers }),
+        undefined,
+        `expected ${invalid} not to fold`,
+      )
+    }
   })
 })

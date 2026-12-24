@@ -61,7 +61,7 @@ const EDIT_TOOL_NAME_PATTERN =
 const COMMAND_TOOL_NAME_PATTERN =
   /(?:^|[^a-z0-9])(?:run_command|bash|shell|terminal|execute|command|exec|pwsh|powershell|zsh|fish|sh|cmd)(?:$|[^a-z0-9])/i
 const DIRECT_BUILTIN_MCP_SLASH_RE =
-  /^(metis[-_](?:terminal|search|work|agents|config))\/([A-Za-z0-9_.-]+)$/i
+  /^((?:metis[-_](?:terminal|search|work|agents|config))(?:_[0-9a-f]{8})?)\/([A-Za-z0-9_.-]+)$/i
 const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/
 const WINDOWS_DRIVE_RELATIVE_RE = /^([A-Za-z]):(?!\/)/
 
@@ -310,7 +310,10 @@ function requestToolFields(req: Pick<AcpPermissionRequest, 'toolKind' | 'toolNam
 
 export function parseAcpPermissionMcpCall(
   req: Pick<AcpPermissionRequest, 'toolKind' | 'toolName' | 'title' | 'raw'>,
-  opts?: { readonly knownMcpServers?: readonly string[] },
+  opts?: {
+    readonly knownMcpServers?: readonly string[]
+    readonly hashedBuiltinMcpServers?: readonly string[]
+  },
 ): ParsedMcpToolCall {
   const { rawName, rawTitle, rawInput, meta, explicitServer, explicitTool } =
     requestToolFields(req)
@@ -319,6 +322,9 @@ export function parseAcpPermissionMcpCall(
     (!rawName && rawTitle ? DIRECT_BUILTIN_MCP_SLASH_RE.exec(rawTitle) : null)
   const slashServer = directSlashMatch?.[1]
   const slashTool = directSlashMatch?.[2]
+  const knownMcpServers = opts?.knownMcpServers
+    ? [...new Set([...opts.knownMcpServers, ...BUILTIN_KNOWN_MCP_SERVERS])]
+    : BUILTIN_KNOWN_MCP_SERVERS
   const resolvedExplicitServer = explicitServer ?? slashServer
   const resolvedExplicitTool = explicitTool ?? slashTool
   const candidateName =
@@ -330,9 +336,6 @@ export function parseAcpPermissionMcpCall(
         : hasLazyMcpWrapperFields(rawInput) || titleIndicatesLazyMcpCall(rawTitle)
           ? 'call_mcp_tool'
           : undefined)
-  const knownMcpServers = opts?.knownMcpServers
-    ? [...new Set([...opts.knownMcpServers, ...BUILTIN_KNOWN_MCP_SERVERS])]
-    : BUILTIN_KNOWN_MCP_SERVERS
   return parseMcpToolCall({
     ...(candidateName ? { name: candidateName } : {}),
     ...(rawInput !== undefined ? { rawInput } : {}),
@@ -340,12 +343,18 @@ export function parseAcpPermissionMcpCall(
     ...(resolvedExplicitTool ? { explicitTool: resolvedExplicitTool } : {}),
     ...(meta ? { meta } : {}),
     knownMcpServers,
+    ...(opts?.hashedBuiltinMcpServers
+      ? { hashedBuiltinMcpServers: opts.hashedBuiltinMcpServers }
+      : {}),
   })
 }
 
 export function classifyAcpPermissionRequest(
   req: Pick<AcpPermissionRequest, 'toolKind' | 'toolName' | 'title' | 'raw'>,
-  opts?: { readonly knownMcpServers?: readonly string[] },
+  opts?: {
+    readonly knownMcpServers?: readonly string[]
+    readonly hashedBuiltinMcpServers?: readonly string[]
+  },
 ): AcpPermissionActionClass {
   const parsedMcp = parseAcpPermissionMcpCall(req, opts)
   if (parsedMcp.isMcp) {
@@ -999,6 +1008,7 @@ export function buildPermissionEvalRequestFromAcp(
   opts?: {
     readonly cwd?: string
     readonly knownMcpServers?: readonly string[]
+    readonly hashedBuiltinMcpServers?: readonly string[]
     readonly homeDir?: string
   },
 ): MetisPermissionEvalRequest {
@@ -1006,6 +1016,9 @@ export function buildPermissionEvalRequestFromAcp(
   const inputRec = parseRawInputRecord(fields.rawInput)
   const parsedMcp = parseAcpPermissionMcpCall(req, {
     ...(opts?.knownMcpServers ? { knownMcpServers: opts.knownMcpServers } : {}),
+    ...(opts?.hashedBuiltinMcpServers
+      ? { hashedBuiltinMcpServers: opts.hashedBuiltinMcpServers }
+      : {}),
   })
 
   if (parsedMcp.isMcp) {
@@ -1171,6 +1184,7 @@ export interface EvaluateAcpRolePermissionInput {
   readonly req: Pick<AcpPermissionRequest, 'toolKind' | 'toolName' | 'title' | 'raw'>
   readonly cwd?: string
   readonly knownMcpServers?: readonly string[]
+  readonly hashedBuiltinMcpServers?: readonly string[]
   readonly homeDir?: string
   readonly globalBaseline?: MetisGlobalPermissionBaseline
   readonly sessionGrants?: readonly MetisSessionGrant[]
@@ -1189,6 +1203,9 @@ export function evaluateAcpRolePermission(input: EvaluateAcpRolePermissionInput)
   const request = buildPermissionEvalRequestFromAcp(input.req, {
     ...(input.cwd ? { cwd: input.cwd } : {}),
     ...(input.knownMcpServers ? { knownMcpServers: input.knownMcpServers } : {}),
+    ...(input.hashedBuiltinMcpServers
+      ? { hashedBuiltinMcpServers: input.hashedBuiltinMcpServers }
+      : {}),
     homeDir: effectiveHomeDir,
   })
   const result = evaluateRolePermissionWithBuiltinSemantics({

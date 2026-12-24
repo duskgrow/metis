@@ -1090,3 +1090,137 @@ test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict ba
     assert.equal(onAskDenyFloorEval.effectiveDecision, 'deny')
   }
 })
+
+test('AGY hashed built-in MCP aliases authorize only when session-attached and unshadowed', () => {
+  const chiefRole: MetisRoleSpec = {
+    schemaVersion: 1,
+    id: 'chief',
+    name: 'Chief',
+    description: 'Chief of staff',
+    capabilities: [
+      'fs.read',
+      'search.code',
+      'agents.delegate',
+      'agents.message',
+      'work.read',
+      'work.signal',
+      'work.mutate',
+    ],
+    permissions: {
+      sandbox: 'read-only',
+      onAsk: 'prompt',
+      defaults: {
+        'fs.read': 'allow',
+        'search.code': 'allow',
+        'agents.delegate': 'allow',
+        'agents.message': 'allow',
+        'work.read': 'allow',
+        'work.signal': 'allow',
+        'work.mutate': 'allow',
+      },
+      rules: [],
+    },
+    delegation: { allow: ['explorer', 'planner', 'orchestrator'], maxDepth: 2 },
+    prompt: '',
+  }
+
+  // Without hashedBuiltinMcpServers allowlist, both hashed forms stay fail-closed denied.
+  assert.equal(
+    evaluateAcpRolePermission({
+      role: chiefRole,
+      cwd: '/workspace',
+      req: { toolName: 'mcp_metis-agents_f40692af_agent_status', toolKind: 'other' },
+    }).result.effectiveDecision,
+    'deny',
+  )
+  assert.equal(
+    evaluateAcpRolePermission({
+      role: chiefRole,
+      cwd: '/workspace',
+      req: {
+        toolName: 'mcp_metis-search_fe50b861_search_files',
+        toolKind: 'other',
+        raw: { toolCall: { rawInput: { path: '/workspace', pattern: 'docs/**/*.md' } } },
+      },
+    }).result.effectiveDecision,
+    'deny',
+  )
+  assert.equal(
+    evaluateAcpRolePermission({
+      role: chiefRole,
+      cwd: '/workspace',
+      req: { toolName: 'metis-agents_f40692af/agent_status', toolKind: 'other' },
+    }).result.effectiveDecision,
+    'deny',
+  )
+
+  // With only metis-agents and metis-search authorized, both allow cleanly (incl. slash form).
+  const hashedBuiltinMcpServers = ['metis-agents', 'metis-search']
+  const agentStatusAllowed = evaluateAcpRolePermission({
+    role: chiefRole,
+    cwd: '/workspace',
+    hashedBuiltinMcpServers,
+    req: { toolName: 'mcp_metis-agents_f40692af_agent_status', toolKind: 'other' },
+  })
+  assert.equal(agentStatusAllowed.request.mcpServer, 'metis-agents')
+  assert.equal(agentStatusAllowed.request.mcpTool, 'agent_status')
+  assert.equal(agentStatusAllowed.result.effectiveDecision, 'allow')
+
+  const searchFilesAllowed = evaluateAcpRolePermission({
+    role: chiefRole,
+    cwd: '/workspace',
+    hashedBuiltinMcpServers,
+    req: {
+      toolName: 'mcp_metis-search_fe50b861_search_files',
+      toolKind: 'other',
+      raw: { toolCall: { rawInput: { path: '/workspace', pattern: 'docs/**/*.md' } } },
+    },
+  })
+  assert.equal(searchFilesAllowed.request.capability, 'search.code')
+  assert.equal(searchFilesAllowed.request.mcpServer, 'metis-search')
+  assert.equal(searchFilesAllowed.request.mcpTool, 'search_files')
+  assert.equal(searchFilesAllowed.result.effectiveDecision, 'allow')
+
+  const slashAllowed = evaluateAcpRolePermission({
+    role: chiefRole,
+    cwd: '/workspace',
+    hashedBuiltinMcpServers,
+    req: { toolName: 'metis-agents_f40692af/agent_status', toolKind: 'other' },
+  })
+  assert.equal(slashAllowed.request.mcpServer, 'metis-agents')
+  assert.equal(slashAllowed.request.mcpTool, 'agent_status')
+  assert.equal(slashAllowed.result.effectiveDecision, 'allow')
+
+  // Unattached built-in (metis-terminal) stays denied.
+  assert.equal(
+    evaluateAcpRolePermission({
+      role: chiefRole,
+      cwd: '/workspace',
+      hashedBuiltinMcpServers,
+      req: { toolName: 'metis-terminal_9de17c95/task_list', toolKind: 'other' },
+    }).result.effectiveDecision,
+    'deny',
+  )
+
+  // Explicit external MCP server named metis-agents_f40692af shadows alias folding and stays denied.
+  assert.equal(
+    evaluateAcpRolePermission({
+      role: chiefRole,
+      cwd: '/workspace',
+      knownMcpServers: ['metis-agents_f40692af'],
+      hashedBuiltinMcpServers,
+      req: { toolName: 'mcp_metis-agents_f40692af_agent_status', toolKind: 'other' },
+    }).result.effectiveDecision,
+    'deny',
+  )
+  assert.equal(
+    evaluateAcpRolePermission({
+      role: chiefRole,
+      cwd: '/workspace',
+      knownMcpServers: ['metis-agents_f40692af'],
+      hashedBuiltinMcpServers,
+      req: { toolName: 'metis-agents_f40692af/agent_status', toolKind: 'other' },
+    }).result.effectiveDecision,
+    'deny',
+  )
+})

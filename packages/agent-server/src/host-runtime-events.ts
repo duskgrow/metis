@@ -3458,6 +3458,9 @@ export function normalizeAcpEventsToMetis(
           ...(explicitTool ? { explicitTool } : {}),
           ...(rawToolMeta ? { meta: rawToolMeta } : {}),
           knownMcpServers: context?.knownMcpServers ?? BUILTIN_KNOWN_MCP_SERVERS,
+          ...(context?.driverId === 'agy'
+            ? { hashedBuiltinMcpServers: BUILTIN_KNOWN_MCP_SERVERS }
+            : {}),
         })
         const mcpServer = parsedMcp.mcpServer ?? priorCtx?.mcpServer
         const mcpTool = parsedMcp.mcpTool ?? priorCtx?.mcpTool

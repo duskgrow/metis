@@ -3180,3 +3180,65 @@ test('zero-arg call_mcp_tool never leaks wrapper, ACP tool_call_update omitting 
     args: { message: 'yo' },
   })
 })
+
+test('normalizeAcpEventsToMetis normalizes AGY hashed built-in MCP tool names only for driverId=agy', () => {
+  const rawEvents = [
+    {
+      seq: 1,
+      timestamp: 1000,
+      event: {
+        kind: 'tool_call',
+        sessionId: 'drv-1',
+        tool: {
+          toolCallId: 'tc-agents',
+          name: 'mcp_metis-agents_f40692af_agent_status',
+          title: 'Run mcp_metis-agents_f40692af_agent_status',
+          kind: 'other',
+          status: 'completed',
+          rawInput: { include_completed: true, toolSummary: 'Check child status' },
+          textContent: '{"children":[],"total":0}',
+        },
+      },
+    },
+    {
+      seq: 2,
+      timestamp: 1001,
+      event: {
+        kind: 'tool_call',
+        sessionId: 'drv-1',
+        tool: {
+          toolCallId: 'tc-search',
+          name: 'mcp_metis-search_fe50b861_search_files',
+          title: 'Run mcp_metis-search_fe50b861_search_files',
+          kind: 'other',
+          status: 'completed',
+          rawInput: { pattern: 'docs/**/*.md', path: '/workspace', toolSummary: 'List docs' },
+          textContent: '{"query":"docs/**/*.md","scope":"/workspace","files":["docs/a.md"]}',
+        },
+      },
+    },
+  ]
+
+  const agyEvents = normalizeAcpEventsToMetis('acp-agy-1', rawEvents, () => 2000, {
+    driverId: 'agy',
+  })
+  assert.equal(agyEvents.length, 2)
+  assert.ok(agyEvents[0]?.kind === 'tool_call')
+  assert.equal(agyEvents[0].mcpServer, 'metis-agents')
+  assert.equal(agyEvents[0].mcpTool, 'agent_status')
+  assert.equal(agyEvents[0].mcpSemanticKind, 'subagent')
+  assert.ok(agyEvents[1]?.kind === 'tool_call')
+  assert.equal(agyEvents[1].mcpServer, 'metis-search')
+  assert.equal(agyEvents[1].mcpTool, 'search_files')
+  assert.equal(agyEvents[1].mcpSemanticKind, 'search')
+
+  const otherEvents = normalizeAcpEventsToMetis('acp-codex-1', rawEvents, () => 2000, {
+    driverId: 'codex',
+  })
+  assert.ok(otherEvents[0]?.kind === 'tool_call')
+  assert.equal(otherEvents[0].mcpServer, 'metis-agents')
+  assert.equal(otherEvents[0].mcpTool, 'f40692af_agent_status')
+  assert.ok(otherEvents[1]?.kind === 'tool_call')
+  assert.equal(otherEvents[1].mcpServer, 'metis-search')
+  assert.equal(otherEvents[1].mcpTool, 'fe50b861_search_files')
+})

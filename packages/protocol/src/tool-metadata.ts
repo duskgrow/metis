@@ -410,6 +410,12 @@ export interface ParseMcpToolCallInput {
   readonly explicitTool?: string
   readonly meta?: Readonly<Record<string, unknown>>
   readonly knownMcpServers?: readonly string[]
+  /**
+   * Opt-in allowlist of canonical built-in Metis MCP server names (e.g. `['metis-agents', 'metis-search']`)
+   * for which AGY-style `<builtin>_<8 lowercase hex>` collision suffixes may be normalized back
+   * to the canonical built-in server name. Exact entries in `knownMcpServers` always take precedence.
+   */
+  readonly hashedBuiltinMcpServers?: readonly string[]
 }
 
 export interface ParsedMcpToolCall {
@@ -604,7 +610,86 @@ function collectKnownMcpServers(
   return merged
 }
 
-function canonicalizeMcpServer(rawServer: string, knownServers: readonly string[]): string {
+const HASHED_BUILTIN_MCP_SERVER_RE =
+  /^(metis[-_](?:work|terminal|search|agents|config))_([0-9a-f]{8})$/i
+const HASHED_BUILTIN_MCP_TOOL_RE =
+  /^(metis[-_](?:work|terminal|search|agents|config))_([0-9a-f]{8})_(.+)$/i
+const LOWER_HEX8_RE = /^[0-9a-f]{8}$/
+
+function isAnyBuiltinMcpServer(server: string | undefined): boolean {
+  return (
+    isMetisWorkMcpServer(server) ||
+    isMetisTerminalMcpServer(server) ||
+    isMetisSearchMcpServer(server) ||
+    isMetisAgentsMcpServer(server) ||
+    isMetisConfigMcpServer(server)
+  )
+}
+
+function buildAllowedHashedBuiltinSet(
+  hashedBuiltinMcpServers?: readonly string[],
+): ReadonlySet<string> | undefined {
+  if (!hashedBuiltinMcpServers || hashedBuiltinMcpServers.length === 0) return undefined
+  const allowed = new Set<string>()
+  for (const raw of hashedBuiltinMcpServers) {
+    const trimmed = optStr(raw)
+    if (!trimmed) continue
+    const canonical = canonicalizeMcpServer(trimmed, BUILTIN_KNOWN_MCP_SERVERS)
+    if (isAnyBuiltinMcpServer(canonical)) {
+      allowed.add(canonical)
+    }
+  }
+  return allowed.size > 0 ? allowed : undefined
+}
+
+function hasExactOrUnderscoredKnownServer(
+  rawServer: string,
+  knownServers: readonly string[],
+): boolean {
+  const rawLower = rawServer.toLowerCase()
+  const rawUnderscored = toUnderscoredServerPrefix(rawLower)
+  for (const known of knownServers) {
+    const knownLower = known.toLowerCase()
+    if (knownLower === rawLower || toUnderscoredServerPrefix(knownLower) === rawUnderscored) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Resolve an AGY-disambiguated built-in MCP server alias (`<builtin>_<8 lowercase hex>`)
+ * back to its canonical built-in name when explicitly authorized by `hashedBuiltinMcpServers`
+ * and not shadowed by an explicit entry in `knownMcpServers`.
+ */
+export function resolveHashedBuiltinMcpServerAlias(
+  rawServer: string | undefined,
+  opts?: {
+    readonly knownMcpServers?: readonly string[]
+    readonly hashedBuiltinMcpServers?: readonly string[]
+  },
+): string | undefined {
+  const trimmed = optStr(rawServer)
+  if (!trimmed) return undefined
+  const allowed = buildAllowedHashedBuiltinSet(opts?.hashedBuiltinMcpServers)
+  if (!allowed) return undefined
+  const configuredKnown = collectKnownMcpServers(opts?.knownMcpServers)
+  if (hasExactOrUnderscoredKnownServer(trimmed, configuredKnown)) {
+    return undefined
+  }
+  const match = HASHED_BUILTIN_MCP_SERVER_RE.exec(trimmed)
+  if (!match || !match[1] || !match[2] || !LOWER_HEX8_RE.test(match[2])) {
+    return undefined
+  }
+  const canonical = canonicalizeMcpServer(match[1], BUILTIN_KNOWN_MCP_SERVERS)
+  return allowed.has(canonical) ? canonical : undefined
+}
+
+function canonicalizeMcpServer(
+  rawServer: string,
+  knownServers: readonly string[],
+  allowedHashedBuiltins?: ReadonlySet<string>,
+): string {
   const rawLower = rawServer.toLowerCase()
   for (const known of knownServers) {
     if (known.toLowerCase() === rawLower) return known
@@ -612,6 +697,13 @@ function canonicalizeMcpServer(rawServer: string, knownServers: readonly string[
   const rawUnderscored = toUnderscoredServerPrefix(rawLower)
   for (const known of knownServers) {
     if (toUnderscoredServerPrefix(known.toLowerCase()) === rawUnderscored) return known
+  }
+  if (allowedHashedBuiltins) {
+    const match = HASHED_BUILTIN_MCP_SERVER_RE.exec(rawServer)
+    if (match && match[1] && match[2] && LOWER_HEX8_RE.test(match[2])) {
+      const canonical = canonicalizeMcpServer(match[1], BUILTIN_KNOWN_MCP_SERVERS)
+      if (allowedHashedBuiltins.has(canonical)) return canonical
+    }
   }
   return rawServer
 }
@@ -772,6 +864,8 @@ export function parseMcpToolCall(input: ParseMcpToolCallInput): ParsedMcpToolCal
   const explicitServer = optStr(input.explicitServer)
   const explicitTool = optStr(input.explicitTool)
   const trimmedName = optStr(input.name)
+  const configuredKnownServers = collectKnownMcpServers(input.knownMcpServers)
+  const allowedHashedBuiltins = buildAllowedHashedBuiltinSet(input.hashedBuiltinMcpServers)
   const knownServers = collectKnownMcpServers(input.knownMcpServers, [explicitServer, metaServer])
   const outerRecord = isPlainRecord(input.structuredInput)
     ? input.structuredInput
@@ -788,7 +882,9 @@ export function parseMcpToolCall(input: ParseMcpToolCallInput): ParsedMcpToolCal
         : undefined) ??
       explicitServer ??
       metaServer
-    const mcpServer = rawServer ? canonicalizeMcpServer(rawServer, knownServers) : undefined
+    const mcpServer = rawServer
+      ? canonicalizeMcpServer(rawServer, configuredKnownServers, allowedHashedBuiltins)
+      : undefined
     const mcpTool =
       (outerRecord
         ? (optStr(outerRecord.ToolName) ??
@@ -833,7 +929,11 @@ export function parseMcpToolCall(input: ParseMcpToolCallInput): ParsedMcpToolCal
         const rest = candidate.slice(5)
         const sepIdx = rest.indexOf('__')
         if (sepIdx > 0 && sepIdx < rest.length - 2) {
-          parsedServer = canonicalizeMcpServer(rest.slice(0, sepIdx), knownServers)
+          parsedServer = canonicalizeMcpServer(
+            rest.slice(0, sepIdx),
+            configuredKnownServers,
+            allowedHashedBuiltins,
+          )
           parsedTool = rest.slice(sepIdx + 2)
         } else if (rest.length > 0) {
           parsedTool = rest
@@ -846,7 +946,11 @@ export function parseMcpToolCall(input: ParseMcpToolCallInput): ParsedMcpToolCal
         const rest = candidate.slice(4)
         const sepIdx = rest.indexOf(sep)
         if (sepIdx > 0 && sepIdx < rest.length - 1) {
-          parsedServer = canonicalizeMcpServer(rest.slice(0, sepIdx), knownServers)
+          parsedServer = canonicalizeMcpServer(
+            rest.slice(0, sepIdx),
+            configuredKnownServers,
+            allowedHashedBuiltins,
+          )
           parsedTool = rest.slice(sepIdx + 1)
         } else if (rest.length > 0) {
           parsedTool = rest
@@ -861,6 +965,28 @@ export function parseMcpToolCall(input: ParseMcpToolCallInput): ParsedMcpToolCal
         let matchedKnown = false
         for (const entry of prefixCandidates) {
           if (restLower.startsWith(`${entry.prefix}_`) && rest.length > entry.prefix.length + 1) {
+            if (allowedHashedBuiltins && isAnyBuiltinMcpServer(entry.canonicalServer)) {
+              const hashedMatch = HASHED_BUILTIN_MCP_TOOL_RE.exec(rest)
+              if (
+                hashedMatch &&
+                hashedMatch[1] &&
+                hashedMatch[2] &&
+                hashedMatch[3] &&
+                LOWER_HEX8_RE.test(hashedMatch[2])
+              ) {
+                const rawAlias = `${hashedMatch[1]}_${hashedMatch[2]}`
+                const canonical = canonicalizeMcpServer(hashedMatch[1], BUILTIN_KNOWN_MCP_SERVERS)
+                if (
+                  allowedHashedBuiltins.has(canonical) &&
+                  !hasExactOrUnderscoredKnownServer(rawAlias, configuredKnownServers)
+                ) {
+                  parsedServer = canonical
+                  parsedTool = hashedMatch[3]
+                  matchedKnown = true
+                  break
+                }
+              }
+            }
             parsedServer = entry.canonicalServer
             parsedTool = rest.slice(entry.prefix.length + 1)
             matchedKnown = true
@@ -870,7 +996,11 @@ export function parseMcpToolCall(input: ParseMcpToolCallInput): ParsedMcpToolCal
         if (!matchedKnown) {
           const sepIdx = rest.indexOf('_')
           if (sepIdx > 0 && sepIdx < rest.length - 1) {
-            parsedServer = canonicalizeMcpServer(rest.slice(0, sepIdx), knownServers)
+            parsedServer = canonicalizeMcpServer(
+              rest.slice(0, sepIdx),
+              configuredKnownServers,
+              allowedHashedBuiltins,
+            )
             parsedTool = rest.slice(sepIdx + 1)
           } else if (rest.length > 0) {
             parsedTool = rest
@@ -883,7 +1013,7 @@ export function parseMcpToolCall(input: ParseMcpToolCallInput): ParsedMcpToolCal
 
   const rawResolvedServer = explicitServer ?? metaServer ?? parsedServer
   const mcpServer = rawResolvedServer
-    ? canonicalizeMcpServer(rawResolvedServer, knownServers)
+    ? canonicalizeMcpServer(rawResolvedServer, configuredKnownServers, allowedHashedBuiltins)
     : undefined
   const isMcp = Boolean(isPrefixed || mcpServer !== undefined || explicitTool || metaTool)
   const fallbackTool =
