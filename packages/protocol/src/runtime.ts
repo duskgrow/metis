@@ -1,4 +1,8 @@
-import { MCP_SYNTHETIC_INPUT_KEYS, type MetisMcpSemanticKind } from './tool-metadata.js'
+import {
+  isMetisAgentsMcpServer,
+  MCP_SYNTHETIC_INPUT_KEYS,
+  type MetisMcpSemanticKind,
+} from './tool-metadata.js'
 import type {
   MetisCapabilityId,
   MetisOnAskPolicy,
@@ -1730,6 +1734,72 @@ export interface MetisToolDiffPreview {
   readonly removed?: number
 }
 
+/** Canonical operation verb for a subagent / `metis-agents` tool view payload. */
+export type MetisToolSubagentOperation = 'spawn' | 'send' | 'status' | 'cancel' | 'delegate'
+
+/** Canonical subagent lifecycle mode inside a tool view payload. */
+export type MetisToolSubagentMode = 'one_shot' | 'continuable'
+
+/** Bounded artifact reference surfaced in a subagent tool view payload. */
+export interface MetisToolSubagentArtifact {
+  readonly path: string
+  readonly name?: string
+  readonly kind?: string
+  readonly mimeType?: string
+  readonly bytes?: number
+}
+
+/** Bounded child session summary entry for `agent_status` roster results. */
+export interface MetisToolSubagentChildSummary {
+  readonly childSessionId: string
+  readonly role?: string
+  readonly title?: string
+  readonly engine?: string
+  readonly status?: string
+  readonly state?: string
+  readonly mode?: MetisToolSubagentMode
+  readonly elapsedMs?: number
+  readonly unconsumed?: boolean
+  readonly lastActivityMs?: number
+}
+
+/** Bounded structured view payload for `metis-agents` and subagent delegation tool calls. */
+export interface MetisToolSubagentViewPayload {
+  readonly kind: 'subagent'
+  readonly operation: MetisToolSubagentOperation
+  readonly childSessionId?: string
+  readonly role?: string
+  readonly title?: string
+  readonly prompt?: string
+  readonly engine?: string
+  readonly model?: string
+  readonly mode?: MetisToolSubagentMode
+  readonly cwd?: string
+  readonly outputPath?: string
+  readonly wait?: boolean
+  readonly waitMs?: number
+  readonly timeoutMs?: number
+  readonly notifyOnComplete?: boolean
+  readonly includeCompleted?: boolean
+  readonly childStatus?: string
+  readonly childState?: string
+  readonly stopReason?: string
+  readonly elapsedMs?: number
+  readonly reply?: string
+  readonly error?: string
+  readonly offset?: number
+  readonly nextOffset?: number
+  readonly totalReplyBytes?: number
+  readonly hasMore?: boolean
+  readonly limitBytes?: number
+  readonly artifacts?: readonly MetisToolSubagentArtifact[]
+  readonly copiedToPath?: string
+  readonly warnings?: readonly string[]
+  readonly children?: readonly MetisToolSubagentChildSummary[]
+  readonly totalChildren?: number
+  readonly truncated?: boolean
+}
+
 /** Bounded structured view payload tailored to each canonical tool category. */
 export type MetisToolViewPayload =
   | {
@@ -1820,6 +1890,7 @@ export type MetisToolViewPayload =
       readonly path?: string
       readonly description?: string
     }
+  | MetisToolSubagentViewPayload
   | {
       readonly kind: 'mcp'
       readonly server?: string
@@ -1834,6 +1905,11 @@ const MAX_TOOL_VIEW_EDIT_CHARS = 16 * 1024
 const MAX_TOOL_VIEW_EXECUTE_CHARS = 16 * 1024
 const MAX_TOOL_VIEW_WEB_MARKDOWN_CHARS = 8 * 1024
 const MAX_TOOL_VIEW_MCP_RESULT_CHARS = 8 * 1024
+const MAX_TOOL_VIEW_SUBAGENT_PROMPT_CHARS = 8 * 1024
+const MAX_TOOL_VIEW_SUBAGENT_REPLY_CHARS = 12 * 1024
+const MAX_TOOL_VIEW_SUBAGENT_CHILDREN = 50
+const MAX_TOOL_VIEW_SUBAGENT_ARTIFACTS = 32
+const MAX_TOOL_VIEW_SUBAGENT_WARNINGS = 16
 const MAX_TOOL_VIEW_SEARCH_GROUPS = 40
 const MAX_TOOL_VIEW_SEARCH_MATCHES = 120
 const MAX_TOOL_VIEW_DELETE_MOVE_ENTRIES = 64
@@ -2390,6 +2466,172 @@ export function parseMetisToolViewPayload(value: unknown): MetisToolViewPayload 
       }
     }
 
+    case 'subagent': {
+      const rawOp = typeof value.operation === 'string' ? value.operation.trim().toLowerCase() : ''
+      if (
+        rawOp !== 'spawn' &&
+        rawOp !== 'send' &&
+        rawOp !== 'status' &&
+        rawOp !== 'cancel' &&
+        rawOp !== 'delegate'
+      ) {
+        return undefined
+      }
+      const childSessionId = parseViewTrimmedString(value.childSessionId, 256)
+      const role = parseViewTrimmedString(value.role, 128)
+      const title = parseViewTrimmedString(value.title, 512)
+      const engine = parseViewTrimmedString(value.engine, 128)
+      const model = parseViewTrimmedString(value.model, 256)
+      const mode = normalizeSubagentViewMode(value.mode)
+      const cwd = parseViewTrimmedString(value.cwd)
+      const outputPath = parseViewTrimmedString(value.outputPath)
+      const wait = typeof value.wait === 'boolean' ? value.wait : undefined
+      const waitMs = parseViewNonNegInt(value.waitMs)
+      const timeoutMs = parseViewNonNegInt(value.timeoutMs)
+      const notifyOnComplete =
+        typeof value.notifyOnComplete === 'boolean' ? value.notifyOnComplete : undefined
+      const includeCompleted =
+        typeof value.includeCompleted === 'boolean' ? value.includeCompleted : undefined
+      const childStatus = parseViewTrimmedString(value.childStatus, 64)
+      const childState = parseViewTrimmedString(value.childState, 64)
+      const stopReason = parseViewTrimmedString(value.stopReason, 128)
+      const elapsedMs = parseViewNonNegInt(value.elapsedMs)
+      const offset = parseViewNonNegInt(value.offset)
+      const nextOffset = parseViewNonNegInt(value.nextOffset)
+      const totalReplyBytes = parseViewNonNegInt(value.totalReplyBytes)
+      const hasMore = typeof value.hasMore === 'boolean' ? value.hasMore : undefined
+      const limitBytes = parseViewNonNegInt(value.limitBytes)
+      const copiedToPath = parseViewTrimmedString(value.copiedToPath)
+      const error = parseViewTrimmedString(value.error, MAX_TOOL_VIEW_META_CHARS)
+      let wasTruncated = value.truncated === true
+
+      let prompt: string | undefined
+      if (typeof value.prompt === 'string' && value.prompt.trim().length > 0) {
+        const b = boundHeadString(value.prompt, MAX_TOOL_VIEW_SUBAGENT_PROMPT_CHARS)
+        prompt = b.text
+      }
+      let reply: string | undefined
+      if (typeof value.reply === 'string' && value.reply.length > 0) {
+        const b = boundHeadString(value.reply, MAX_TOOL_VIEW_SUBAGENT_REPLY_CHARS)
+        reply = b.text
+        if (b.truncated) wasTruncated = true
+      }
+
+      let artifacts: MetisToolSubagentArtifact[] | undefined
+      if (Array.isArray(value.artifacts)) {
+        const collected: MetisToolSubagentArtifact[] = []
+        for (const rawArt of value.artifacts) {
+          if (collected.length >= MAX_TOOL_VIEW_SUBAGENT_ARTIFACTS) break
+          if (!isPlainObject(rawArt)) continue
+          const artPath =
+            parseViewTrimmedString(rawArt.path) ??
+            parseViewTrimmedString(rawArt.relativePath) ??
+            parseViewTrimmedString(rawArt.name)
+          if (!artPath) continue
+          const artName = parseViewTrimmedString(rawArt.name, 256)
+          const artKind = parseViewTrimmedString(rawArt.kind, 64)
+          const artMime = parseViewTrimmedString(rawArt.mimeType, 128)
+          const artBytes = parseViewNonNegInt(rawArt.bytes ?? rawArt.sizeBytes)
+          collected.push({
+            path: artPath,
+            ...(artName !== undefined ? { name: artName } : {}),
+            ...(artKind !== undefined ? { kind: artKind } : {}),
+            ...(artMime !== undefined ? { mimeType: artMime } : {}),
+            ...(artBytes !== undefined ? { bytes: artBytes } : {}),
+          })
+        }
+        if (collected.length > 0) artifacts = collected
+      }
+
+      let warnings: string[] | undefined
+      if (Array.isArray(value.warnings)) {
+        const collected: string[] = []
+        for (const rawWarn of value.warnings) {
+          if (collected.length >= MAX_TOOL_VIEW_SUBAGENT_WARNINGS) break
+          const clean = parseViewTrimmedString(rawWarn, MAX_TOOL_VIEW_SHORT_CHARS)
+          if (clean) collected.push(clean)
+        }
+        if (collected.length > 0) warnings = collected
+      }
+
+      let children: MetisToolSubagentChildSummary[] | undefined
+      if (Array.isArray(value.children)) {
+        const collected: MetisToolSubagentChildSummary[] = []
+        for (const rawChild of value.children) {
+          if (collected.length >= MAX_TOOL_VIEW_SUBAGENT_CHILDREN) {
+            wasTruncated = true
+            break
+          }
+          if (!isPlainObject(rawChild)) continue
+          const cid =
+            parseViewTrimmedString(rawChild.childSessionId, 256) ??
+            parseViewTrimmedString(rawChild.child_session_id, 256)
+          if (!cid) continue
+          const cRole = parseViewTrimmedString(rawChild.role, 128)
+          const cTitle = parseViewTrimmedString(rawChild.title, 512)
+          const cEngine = parseViewTrimmedString(rawChild.engine, 128)
+          const cStatus = parseViewTrimmedString(rawChild.status, 64)
+          const cState = parseViewTrimmedString(rawChild.state, 64)
+          const cMode = normalizeSubagentViewMode(rawChild.mode)
+          const cElapsedMs = parseViewNonNegInt(rawChild.elapsedMs ?? rawChild.elapsed_ms)
+          const cUnconsumed = rawChild.unconsumed === true ? true : undefined
+          const cLastActivityMs = parseViewNonNegInt(
+            rawChild.lastActivityMs ?? rawChild.last_activity_ms,
+          )
+          collected.push({
+            childSessionId: cid,
+            ...(cRole !== undefined ? { role: cRole } : {}),
+            ...(cTitle !== undefined ? { title: cTitle } : {}),
+            ...(cEngine !== undefined ? { engine: cEngine } : {}),
+            ...(cStatus !== undefined ? { status: cStatus } : {}),
+            ...(cState !== undefined ? { state: cState } : {}),
+            ...(cMode !== undefined ? { mode: cMode } : {}),
+            ...(cElapsedMs !== undefined ? { elapsedMs: cElapsedMs } : {}),
+            ...(cUnconsumed !== undefined ? { unconsumed: cUnconsumed } : {}),
+            ...(cLastActivityMs !== undefined ? { lastActivityMs: cLastActivityMs } : {}),
+          })
+        }
+        children = collected
+      }
+      const totalChildren = parseViewNonNegInt(value.totalChildren)
+
+      return {
+        kind: 'subagent',
+        operation: rawOp,
+        ...(childSessionId !== undefined ? { childSessionId } : {}),
+        ...(role !== undefined ? { role } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(prompt !== undefined ? { prompt } : {}),
+        ...(engine !== undefined ? { engine } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(outputPath !== undefined ? { outputPath } : {}),
+        ...(wait !== undefined ? { wait } : {}),
+        ...(waitMs !== undefined ? { waitMs } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(notifyOnComplete !== undefined ? { notifyOnComplete } : {}),
+        ...(includeCompleted !== undefined ? { includeCompleted } : {}),
+        ...(childStatus !== undefined ? { childStatus } : {}),
+        ...(childState !== undefined ? { childState } : {}),
+        ...(stopReason !== undefined ? { stopReason } : {}),
+        ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+        ...(reply !== undefined ? { reply } : {}),
+        ...(error !== undefined ? { error } : {}),
+        ...(offset !== undefined ? { offset } : {}),
+        ...(nextOffset !== undefined ? { nextOffset } : {}),
+        ...(totalReplyBytes !== undefined ? { totalReplyBytes } : {}),
+        ...(hasMore !== undefined ? { hasMore } : {}),
+        ...(limitBytes !== undefined ? { limitBytes } : {}),
+        ...(artifacts !== undefined ? { artifacts } : {}),
+        ...(copiedToPath !== undefined ? { copiedToPath } : {}),
+        ...(warnings !== undefined ? { warnings } : {}),
+        ...(children !== undefined ? { children } : {}),
+        ...(totalChildren !== undefined ? { totalChildren } : {}),
+        ...(wasTruncated ? { truncated: true } : {}),
+      }
+    }
+
     case 'mcp': {
       const tool = parseViewTrimmedString(value.tool, 256)
       if (!tool) return undefined
@@ -2414,6 +2656,1027 @@ export function parseMetisToolViewPayload(value: unknown): MetisToolViewPayload 
 
     default:
       return undefined
+  }
+}
+
+function normalizeSubagentViewMode(value: unknown): MetisToolSubagentMode | undefined {
+  if (typeof value !== 'string') return undefined
+  const norm = value.trim().toLowerCase()
+  if (norm === 'continuable') return 'continuable'
+  if (norm === 'one_shot' || norm === 'one-shot') return 'one_shot'
+  return undefined
+}
+
+const LEADING_DURATION_PREFIX_RE = /^\s*Duration:[^\r\n]*\r?\n/i
+const TRAILING_SHIM_TRUNCATED_RE = /\r?\n\.\.\.\[truncated\]\s*$/i
+const MAX_PARTIAL_JSON_SCAN_CHARS = 65_536
+const MAX_PARTIAL_JSON_DEPTH = 4
+
+const METIS_AGENTS_OUTPUT_KEYS: ReadonlySet<string> = new Set([
+  'child_session_id',
+  'childSessionId',
+  'children',
+  'reply',
+  'error',
+  'status',
+  'state',
+  'total',
+  'artifacts',
+  'copied_to_path',
+  'copiedToPath',
+  'warnings',
+  'cancelled',
+  'offset',
+  'next_offset',
+  'total_reply_bytes',
+  'has_more',
+  'stop_reason',
+  'elapsed_ms',
+])
+
+function readJsonStringToken(
+  text: string,
+  startIdx: number,
+): { readonly value: string; readonly nextPos: number; readonly closed: boolean } {
+  let out = ''
+  let i = startIdx + 1
+  const len = text.length
+  while (i < len) {
+    const ch = text[i]!
+    if (ch === '"') {
+      return { value: out, nextPos: i + 1, closed: true }
+    }
+    if (ch === '\\') {
+      if (i + 1 >= len) {
+        return { value: out, nextPos: len, closed: false }
+      }
+      const next = text[i + 1]!
+      switch (next) {
+        case '"':
+          out += '"'
+          i += 2
+          break
+        case '\\':
+          out += '\\'
+          i += 2
+          break
+        case '/':
+          out += '/'
+          i += 2
+          break
+        case 'b':
+          out += '\b'
+          i += 2
+          break
+        case 'f':
+          out += '\f'
+          i += 2
+          break
+        case 'n':
+          out += '\n'
+          i += 2
+          break
+        case 'r':
+          out += '\r'
+          i += 2
+          break
+        case 't':
+          out += '\t'
+          i += 2
+          break
+        case 'u': {
+          if (i + 6 <= len) {
+            const hex = text.slice(i + 2, i + 6)
+            if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+              out += String.fromCharCode(Number.parseInt(hex, 16))
+              i += 6
+              break
+            }
+          }
+          return { value: out, nextPos: len, closed: false }
+        }
+        default:
+          out += next
+          i += 2
+          break
+      }
+      continue
+    }
+    out += ch
+    i += 1
+  }
+  return { value: out, nextPos: len, closed: false }
+}
+
+function skipBalancedJsonComposite(
+  text: string,
+  startIdx: number,
+): { readonly endPos: number; readonly closed: boolean } {
+  const openChar = text[startIdx]
+  if (openChar !== '{' && openChar !== '[') {
+    return { endPos: startIdx, closed: false }
+  }
+  let depth = 0
+  let inString = false
+  let i = startIdx
+  const len = text.length
+  while (i < len) {
+    const ch = text[i]!
+    if (inString) {
+      if (ch === '\\') {
+        i += 2
+        continue
+      }
+      if (ch === '"') {
+        inString = false
+      }
+      i += 1
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      i += 1
+      continue
+    }
+    if (ch === '{' || ch === '[') {
+      depth += 1
+    } else if (ch === '}' || ch === ']') {
+      depth -= 1
+      if (depth === 0) {
+        return { endPos: i + 1, closed: true }
+      }
+    }
+    i += 1
+  }
+  return { endPos: len, closed: false }
+}
+
+const MAX_PARTIAL_JSON_ARRAY_ITEMS = 64
+
+function extractPartialJsonObjectArray(rawSlice: string): unknown[] | undefined {
+  if (!rawSlice.startsWith('[')) return undefined
+  const items: unknown[] = []
+  let i = 1
+  const len = rawSlice.length
+  while (i < len && items.length < MAX_PARTIAL_JSON_ARRAY_ITEMS) {
+    while (i < len) {
+      const ch = rawSlice[i]!
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === ',') {
+        i += 1
+      } else {
+        break
+      }
+    }
+    if (i >= len || rawSlice[i] === ']') break
+    if (rawSlice[i] === '{') {
+      const comp = skipBalancedJsonComposite(rawSlice, i)
+      if (!comp.closed) break
+      try {
+        items.push(JSON.parse(rawSlice.slice(i, comp.endPos)))
+      } catch {
+        break
+      }
+      i = comp.endPos
+      continue
+    }
+    if (rawSlice[i] === '"') {
+      const strRes = readJsonStringToken(rawSlice, i)
+      if (!strRes.closed) break
+      items.push(strRes.value)
+      i = strRes.nextPos
+      continue
+    }
+    break
+  }
+  return items.length > 0 ? items : undefined
+}
+
+function extractPartialJsonObject(
+  rawText: string,
+  depth = 0,
+): Record<string, unknown> | undefined {
+  if (depth >= MAX_PARTIAL_JSON_DEPTH) return undefined
+  const stripped =
+    depth === 0
+      ? rawText
+          .replace(LEADING_DURATION_PREFIX_RE, '')
+          .replace(TRAILING_SHIM_TRUNCATED_RE, '')
+          .trim()
+      : rawText.trim()
+  if (!stripped.startsWith('{')) return undefined
+  const bounded =
+    depth === 0 && stripped.length > MAX_PARTIAL_JSON_SCAN_CHARS
+      ? stripped.slice(0, MAX_PARTIAL_JSON_SCAN_CHARS)
+      : stripped
+
+  const out: Record<string, unknown> = {}
+  let foundAny = false
+  let i = 1
+  const len = bounded.length
+
+  const skipWs = (): void => {
+    while (i < len) {
+      const ch = bounded[i]!
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        i += 1
+      } else {
+        break
+      }
+    }
+  }
+
+  while (i < len) {
+    skipWs()
+    if (i >= len || bounded[i] === '}') break
+    if (bounded[i] === ',') {
+      i += 1
+      continue
+    }
+    if (bounded[i] !== '"') break
+    const keyToken = readJsonStringToken(bounded, i)
+    if (!keyToken.closed) break
+    const key = keyToken.value
+    i = keyToken.nextPos
+    skipWs()
+    if (i >= len || bounded[i] !== ':') break
+    i += 1
+    skipWs()
+    if (i >= len) break
+
+    const valChar = bounded[i]!
+    const safeKey = key.length > 0 && key.length <= 128 && !FORBIDDEN_RECORD_KEYS.has(key)
+
+    if (valChar === '"') {
+      const strToken = readJsonStringToken(bounded, i)
+      if (safeKey) {
+        out[key] = strToken.value
+        foundAny = true
+      }
+      i = strToken.nextPos
+      if (!strToken.closed) break
+      continue
+    }
+
+    if (valChar === '{' || valChar === '[') {
+      const comp = skipBalancedJsonComposite(bounded, i)
+      const slice = bounded.slice(i, comp.endPos)
+      if (comp.closed) {
+        try {
+          const parsed: unknown = JSON.parse(slice)
+          if (safeKey) {
+            out[key] = parsed
+            foundAny = true
+          }
+        } catch {
+          // Ignore invalid composite value.
+        }
+        i = comp.endPos
+        continue
+      }
+      if (valChar === '{' && safeKey && depth + 1 < MAX_PARTIAL_JSON_DEPTH) {
+        const nestedPartial = extractPartialJsonObject(slice, depth + 1)
+        if (nestedPartial) {
+          out[key] = nestedPartial
+          foundAny = true
+        }
+      } else if (valChar === '[' && safeKey) {
+        const partialArray = extractPartialJsonObjectArray(slice)
+        if (partialArray) {
+          out[key] = partialArray
+          foundAny = true
+        }
+      }
+      break
+    }
+
+    const tokenStart = i
+    while (i < len) {
+      const ch = bounded[i]!
+      if (ch === ',' || ch === '}' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        break
+      }
+      i += 1
+    }
+    const rawLit = bounded.slice(tokenStart, i)
+    if (safeKey) {
+      if (rawLit === 'true') {
+        out[key] = true
+        foundAny = true
+      } else if (rawLit === 'false') {
+        out[key] = false
+        foundAny = true
+      } else if (rawLit === 'null') {
+        out[key] = null
+        foundAny = true
+      } else if (/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(rawLit)) {
+        const num = Number(rawLit)
+        if (Number.isFinite(num)) {
+          out[key] = num
+          foundAny = true
+        }
+      }
+    }
+  }
+
+  return foundAny ? out : undefined
+}
+
+/**
+ * Leniently parse a JSON object from an MCP/tool string or object payload,
+ * stripping optional AGY `Duration:` headers, MCP `content` arrays, and
+ * shim `\n...[truncated]` suffixes while staying depth- and length-bounded.
+ */
+export function parseMetisJsonObjectLenient(
+  value: unknown,
+  depth = 0,
+): { readonly record?: Record<string, unknown>; readonly truncated: boolean } {
+  if (value === undefined || value === null || depth > 4) {
+    return { truncated: false }
+  }
+  if (typeof value === 'string') {
+    return parseJsonObjectLenient(value)
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const blockText =
+        typeof item === 'string'
+          ? item
+          : isPlainObject(item)
+            ? typeof item.text === 'string'
+              ? item.text
+              : typeof item.content === 'string'
+                ? item.content
+                : isPlainObject(item.content) && typeof item.content.text === 'string'
+                  ? item.content.text
+                  : undefined
+            : undefined
+      if (blockText) {
+        const parsed = parseJsonObjectLenient(blockText)
+        if (parsed.record) return parsed
+      }
+    }
+    const joined = extractTextBlocksFromArray(value)
+    return joined ? parseJsonObjectLenient(joined) : { truncated: false }
+  }
+  if (isPlainObject(value)) {
+    if (Array.isArray(value.content)) {
+      const fromContent = parseMetisJsonObjectLenient(value.content, depth + 1)
+      if (fromContent.record) return fromContent
+    }
+    const keys = Object.keys(value)
+    const isWrapperOnly =
+      keys.length > 0 &&
+      keys.length <= 3 &&
+      keys.every(
+        (k) =>
+          k === 'output' ||
+          k === 'text' ||
+          k === 'result' ||
+          k === 'content' ||
+          k === 'isError' ||
+          k === 'duration',
+      )
+    if (isWrapperOnly) {
+      for (const key of ['output', 'text', 'result'] as const) {
+        if (typeof value[key] === 'string') {
+          const parsed = parseJsonObjectLenient(value[key])
+          if (parsed.record) return parsed
+        }
+      }
+    }
+    return { record: value, truncated: false }
+  }
+  return { truncated: false }
+}
+
+function parseJsonObjectLenient(
+  value: unknown,
+): { readonly record?: Record<string, unknown>; readonly truncated: boolean } {
+  if (isPlainObject(value)) {
+    return { record: value, truncated: false }
+  }
+  if (typeof value !== 'string') return { truncated: false }
+  const withoutDuration = value.replace(LEADING_DURATION_PREFIX_RE, '')
+  const hadShimTruncation = TRAILING_SHIM_TRUNCATED_RE.test(withoutDuration)
+  const cleaned = withoutDuration.replace(TRAILING_SHIM_TRUNCATED_RE, '').trim()
+  if (!cleaned.startsWith('{')) return { truncated: hadShimTruncation }
+  if (cleaned.endsWith('}')) {
+    try {
+      const parsed: unknown = JSON.parse(cleaned)
+      if (isPlainObject(parsed)) {
+        return { record: parsed, truncated: hadShimTruncation }
+      }
+    } catch {
+      // Fall through to partial extraction.
+    }
+  }
+  const partial = extractPartialJsonObject(cleaned)
+  if (partial) {
+    return { record: partial, truncated: true }
+  }
+  return { truncated: hadShimTruncation }
+}
+
+function unwrapLazyInputRecord(
+  record: Record<string, unknown> | undefined,
+): { readonly record?: Record<string, unknown>; readonly truncated: boolean } {
+  if (!record) return { truncated: false }
+  const hasWrapperMeta =
+    record.ServerName !== undefined ||
+    record.serverName !== undefined ||
+    record.server_name !== undefined ||
+    record.ToolName !== undefined ||
+    record.toolName !== undefined ||
+    record.tool_name !== undefined
+  const rawArgs =
+    record.Arguments ?? record.arguments ?? record.args ?? (hasWrapperMeta ? record.input : undefined)
+  if (rawArgs !== undefined) {
+    const parsedArgs = parseJsonObjectLenient(rawArgs)
+    if (parsedArgs.record) {
+      return parsedArgs
+    }
+  }
+  return { record, truncated: false }
+}
+
+function hasMetisAgentsOutputShape(rec: Record<string, unknown>): boolean {
+  for (const key of Object.keys(rec)) {
+    if (METIS_AGENTS_OUTPUT_KEYS.has(key)) return true
+  }
+  return false
+}
+
+function extractTextBlocksFromArray(items: readonly unknown[]): string | undefined {
+  const parts: string[] = []
+  for (const item of items) {
+    if (typeof item === 'string' && item.length > 0) {
+      parts.push(item)
+    } else if (isPlainObject(item)) {
+      if (typeof item.text === 'string' && item.text.length > 0) {
+        parts.push(item.text)
+      } else if (typeof item.content === 'string' && item.content.length > 0) {
+        parts.push(item.content)
+      } else if (isPlainObject(item.content) && typeof item.content.text === 'string') {
+        parts.push(item.content.text)
+      }
+    }
+  }
+  return parts.length > 0 ? parts.join('\n') : undefined
+}
+
+function unwrapSubagentOutputRecord(
+  value: unknown,
+  depth = 0,
+): { readonly record?: Record<string, unknown>; readonly truncated: boolean } {
+  if (value === undefined || value === null || depth > 4) {
+    return { truncated: false }
+  }
+  if (typeof value === 'string') {
+    const parsed = parseJsonObjectLenient(value)
+    if (!parsed.record) return { truncated: parsed.truncated }
+    if (hasMetisAgentsOutputShape(parsed.record)) {
+      return parsed
+    }
+    const nested = unwrapSubagentOutputRecord(parsed.record, depth + 1)
+    if (nested.record) {
+      return { record: nested.record, truncated: parsed.truncated || nested.truncated }
+    }
+    return { truncated: parsed.truncated }
+  }
+  if (Array.isArray(value)) {
+    // Probe individual array blocks first so multi-block MCP outputs do not mis-set
+    // truncated or fail when a non-JSON block precedes/follows the JSON envelope.
+    for (const item of value) {
+      const blockText =
+        typeof item === 'string'
+          ? item
+          : isPlainObject(item)
+            ? typeof item.text === 'string'
+              ? item.text
+              : typeof item.content === 'string'
+                ? item.content
+                : isPlainObject(item.content) && typeof item.content.text === 'string'
+                  ? item.content.text
+                  : undefined
+            : undefined
+      if (blockText) {
+        const single = unwrapSubagentOutputRecord(blockText, depth + 1)
+        if (single.record) return single
+      } else if (isPlainObject(item) && hasMetisAgentsOutputShape(item)) {
+        return { record: item, truncated: false }
+      }
+    }
+    const text = extractTextBlocksFromArray(value)
+    return text ? unwrapSubagentOutputRecord(text, depth + 1) : { truncated: false }
+  }
+  if (isPlainObject(value)) {
+    if (hasMetisAgentsOutputShape(value)) {
+      return { record: value, truncated: false }
+    }
+    if (Array.isArray(value.content)) {
+      const fromContent = unwrapSubagentOutputRecord(value.content, depth + 1)
+      if (fromContent.record) return fromContent
+    }
+    for (const key of ['output', 'text', 'result', 'content'] as const) {
+      const candidate = value[key]
+      if (candidate !== undefined) {
+        const nested = unwrapSubagentOutputRecord(candidate, depth + 1)
+        if (nested.record) return nested
+      }
+    }
+  }
+  return { truncated: false }
+}
+
+const SUBAGENT_OP_SUFFIX_RE =
+  /(?:^|[:/._-])(agent_spawn|agent_send|agent_status|agent_cancel|manage_subagents|manage_subagent|list_subagents)$/i
+
+function resolveSubagentOperationInfo(
+  name: string | undefined,
+  mcpServer: string | undefined,
+  mcpTool: string | undefined,
+): {
+  readonly operation: MetisToolSubagentOperation
+  readonly isMetisAgents: boolean
+} {
+  // Never hijack an explicit foreign / shadowed MCP server (commit 35f0886 isolation).
+  const trimmedServer = mcpServer?.trim()
+  if (trimmedServer && !isMetisAgentsMcpServer(trimmedServer)) {
+    return { operation: 'delegate', isMetisAgents: false }
+  }
+
+  const candidates = [mcpTool, name]
+  let matchedOp: MetisToolSubagentOperation | undefined
+  let matchedMetisVerb = false
+
+  for (const raw of candidates) {
+    if (!raw) continue
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    const match = SUBAGENT_OP_SUFFIX_RE.exec(trimmed)
+    if (!match?.[1]) continue
+    const verb = match[1].toLowerCase()
+    if (verb === 'agent_spawn') {
+      matchedOp = 'spawn'
+      matchedMetisVerb = true
+      break
+    }
+    if (verb === 'agent_send') {
+      matchedOp = 'send'
+      matchedMetisVerb = true
+      break
+    }
+    if (verb === 'agent_status') {
+      matchedOp = 'status'
+      matchedMetisVerb = true
+      break
+    }
+    if (verb === 'agent_cancel') {
+      matchedOp = 'cancel'
+      matchedMetisVerb = true
+      break
+    }
+    if (verb === 'manage_subagents' || verb === 'manage_subagent' || verb === 'list_subagents') {
+      matchedOp = 'status'
+      break
+    }
+  }
+
+  return {
+    operation: matchedOp ?? 'delegate',
+    isMetisAgents: Boolean(isMetisAgentsMcpServer(mcpServer) || matchedMetisVerb),
+  }
+}
+
+function firstTrimmedStringField(
+  rec: Readonly<Record<string, unknown>> | undefined,
+  keys: readonly string[],
+  maxLen = MAX_TOOL_VIEW_META_CHARS,
+): string | undefined {
+  if (!rec) return undefined
+  for (const key of keys) {
+    const v = parseViewTrimmedString(rec[key], maxLen)
+    if (v !== undefined) return v
+  }
+  return undefined
+}
+
+function firstBooleanField(
+  rec: Readonly<Record<string, unknown>> | undefined,
+  keys: readonly string[],
+): boolean | undefined {
+  if (!rec) return undefined
+  for (const key of keys) {
+    if (typeof rec[key] === 'boolean') return rec[key]
+  }
+  return undefined
+}
+
+function firstNonNegIntField(
+  rec: Readonly<Record<string, unknown>> | undefined,
+  keys: readonly string[],
+): number | undefined {
+  if (!rec) return undefined
+  for (const key of keys) {
+    const n = parseViewNonNegInt(rec[key])
+    if (n !== undefined) return n
+  }
+  return undefined
+}
+
+/** Input accepted by `buildSubagentToolViewPayload`. */
+export interface BuildSubagentToolViewPayloadInput {
+  readonly name?: string
+  readonly mcpServer?: string
+  readonly mcpTool?: string
+  readonly status?: 'running' | 'done' | 'error'
+  readonly summary?: string
+  readonly delegatedChildSessionId?: string
+  readonly structuredInput?: Readonly<Record<string, unknown>>
+  readonly rawInput?: unknown
+  readonly rawOutput?: unknown
+  readonly fullOutputText?: string
+  readonly truncated?: boolean
+}
+
+/**
+ * Build a bounded canonical `MetisToolSubagentViewPayload` from full or preview
+ * inputs/outputs for `metis-agents` (`agent_spawn`, `agent_send`, `agent_status`,
+ * `agent_cancel`) and generic subagent delegation tools.
+ */
+export function buildSubagentToolViewPayload(
+  input: BuildSubagentToolViewPayloadInput,
+): MetisToolSubagentViewPayload | undefined {
+  const { operation, isMetisAgents } = resolveSubagentOperationInfo(
+    input.name,
+    input.mcpServer,
+    input.mcpTool,
+  )
+
+  const parsedFromRawInput =
+    typeof input.rawInput === 'string'
+      ? parseJsonObjectLenient(input.rawInput)
+      : input.structuredInput
+        ? { record: undefined, truncated: false }
+        : parseJsonObjectLenient(input.rawInput)
+  const mergedRawInputRec =
+    input.structuredInput && parsedFromRawInput.record
+      ? { ...parsedFromRawInput.record, ...input.structuredInput }
+      : ((input.structuredInput as Record<string, unknown> | undefined) ??
+          parsedFromRawInput.record)
+  const unwrappedInput = unwrapLazyInputRecord(mergedRawInputRec)
+  const inputRec = unwrappedInput.record
+
+  const outputFromRaw = unwrapSubagentOutputRecord(input.rawOutput)
+  const outputFromText = outputFromRaw.record
+    ? { record: undefined, truncated: false }
+    : unwrapSubagentOutputRecord(input.fullOutputText)
+  const outputRec = outputFromRaw.record ?? outputFromText.record
+  let wasTruncated = Boolean(
+    input.truncated === true ||
+      outputFromRaw.truncated ||
+      outputFromText.truncated ||
+      outputRec?.truncated === true,
+  )
+
+  const childSessionId =
+    firstTrimmedStringField(
+      outputRec,
+      ['child_session_id', 'childSessionId', 'subagent_session_id', 'subagentSessionId'],
+      256,
+    ) ??
+    firstTrimmedStringField(
+      inputRec,
+      ['child_session_id', 'childSessionId', 'subagent_session_id', 'subagentSessionId'],
+      256,
+    ) ??
+    parseViewTrimmedString(input.delegatedChildSessionId, 256)
+
+  const role =
+    firstTrimmedStringField(outputRec, ['role', 'Role'], 128) ??
+    firstTrimmedStringField(
+      inputRec,
+      ['role', 'Role', 'subagent_type', 'subagentType', 'TypeName', 'typeName'],
+      128,
+    )
+
+  const title =
+    firstTrimmedStringField(outputRec, ['title', 'Title', 'label', 'Label'], 512) ??
+    firstTrimmedStringField(inputRec, ['title', 'Title', 'label', 'Label', 'name', 'Name'], 512)
+
+  const prompt = firstTrimmedStringField(
+    inputRec,
+    ['prompt', 'Prompt', 'task', 'goal', 'description'],
+    MAX_TOOL_VIEW_SUBAGENT_PROMPT_CHARS,
+  )
+
+  const engine =
+    firstTrimmedStringField(outputRec, ['engine'], 128) ??
+    firstTrimmedStringField(inputRec, ['engine'], 128)
+  const model =
+    firstTrimmedStringField(outputRec, ['model'], 256) ??
+    firstTrimmedStringField(inputRec, ['model'], 256)
+  const mode =
+    normalizeSubagentViewMode(outputRec?.mode) ?? normalizeSubagentViewMode(inputRec?.mode)
+  const cwd = firstTrimmedStringField(inputRec, ['cwd', 'Cwd'])
+  const outputPath = firstTrimmedStringField(inputRec, ['output_path', 'outputPath'])
+  const wait = firstBooleanField(inputRec, ['wait'])
+  const waitMs = firstNonNegIntField(inputRec, ['wait_ms', 'waitMs'])
+  const timeoutMs = firstNonNegIntField(inputRec, ['timeout_ms', 'timeoutMs'])
+  const notifyOnComplete = firstBooleanField(inputRec, ['notify_on_complete', 'notifyOnComplete'])
+  const includeCompleted = firstBooleanField(inputRec, ['include_completed', 'includeCompleted'])
+
+  let childStatus = firstTrimmedStringField(outputRec, ['status'], 64)
+  if (!childStatus && operation === 'cancel' && outputRec?.cancelled === true) {
+    childStatus = 'cancelled'
+  }
+  const childState = firstTrimmedStringField(outputRec, ['state'], 64)
+  const stopReason = firstTrimmedStringField(outputRec, ['stop_reason', 'stopReason'], 128)
+  const elapsedMs = firstNonNegIntField(outputRec, ['elapsed_ms', 'elapsedMs'])
+  const offset =
+    firstNonNegIntField(outputRec, ['offset']) ?? firstNonNegIntField(inputRec, ['offset'])
+  const nextOffset = firstNonNegIntField(outputRec, ['next_offset', 'nextOffset'])
+  const totalReplyBytes = firstNonNegIntField(outputRec, ['total_reply_bytes', 'totalReplyBytes'])
+  const hasMore = firstBooleanField(outputRec, ['has_more', 'hasMore'])
+  const limitBytes = firstNonNegIntField(inputRec, ['limit_bytes', 'limitBytes'])
+  const copiedToPath = firstTrimmedStringField(outputRec, ['copied_to_path', 'copiedToPath'])
+
+  let error = firstTrimmedStringField(outputRec, ['error'], MAX_TOOL_VIEW_META_CHARS)
+  if (!error && isPlainObject(outputRec?.error)) {
+    error = firstTrimmedStringField(outputRec.error, ['message', 'reason', 'error'])
+  }
+  if (!error && input.status === 'error' && !outputRec) {
+    const rawErrText =
+      typeof input.fullOutputText === 'string'
+        ? input.fullOutputText
+        : typeof input.rawOutput === 'string'
+          ? input.rawOutput
+          : Array.isArray(input.rawOutput)
+            ? extractTextBlocksFromArray(input.rawOutput)
+            : isPlainObject(input.rawOutput)
+              ? Array.isArray(input.rawOutput.content)
+                ? extractTextBlocksFromArray(input.rawOutput.content)
+                : firstTrimmedStringField(input.rawOutput, ['error', 'message', 'reason', 'text', 'output'])
+              : undefined
+    if (rawErrText) {
+      const cleanedErr = rawErrText
+        .replace(LEADING_DURATION_PREFIX_RE, '')
+        .replace(TRAILING_SHIM_TRUNCATED_RE, '')
+        .trim()
+      if (cleanedErr.length > 0) {
+        error =
+          cleanedErr.length > MAX_TOOL_VIEW_META_CHARS
+            ? cleanedErr.slice(0, MAX_TOOL_VIEW_META_CHARS)
+            : cleanedErr
+      }
+    }
+  }
+
+  let reply: string | undefined
+  if (typeof outputRec?.reply === 'string' && outputRec.reply.length > 0) {
+    reply = outputRec.reply
+  } else if (!isMetisAgents && !outputRec && typeof input.fullOutputText === 'string') {
+    const cleaned = input.fullOutputText
+      .replace(LEADING_DURATION_PREFIX_RE, '')
+      .replace(TRAILING_SHIM_TRUNCATED_RE, '')
+      .trim()
+    if (cleaned.length > 0 && !cleaned.startsWith('{') && !cleaned.startsWith('[')) {
+      reply = cleaned
+    }
+  }
+
+  let artifacts: MetisToolSubagentArtifact[] | undefined
+  if (Array.isArray(outputRec?.artifacts)) {
+    const collected: MetisToolSubagentArtifact[] = []
+    for (const rawArt of outputRec.artifacts) {
+      if (collected.length >= MAX_TOOL_VIEW_SUBAGENT_ARTIFACTS) break
+      if (!isPlainObject(rawArt)) continue
+      const artPath =
+        parseViewTrimmedString(rawArt.relativePath) ??
+        parseViewTrimmedString(rawArt.path) ??
+        parseViewTrimmedString(rawArt.name)
+      if (!artPath) continue
+      const artName = parseViewTrimmedString(rawArt.name, 256)
+      const artKind = parseViewTrimmedString(rawArt.kind, 64)
+      const artMime = parseViewTrimmedString(rawArt.mimeType, 128)
+      const artBytes = parseViewNonNegInt(rawArt.bytes ?? rawArt.sizeBytes)
+      collected.push({
+        path: artPath,
+        ...(artName !== undefined ? { name: artName } : {}),
+        ...(artKind !== undefined ? { kind: artKind } : {}),
+        ...(artMime !== undefined ? { mimeType: artMime } : {}),
+        ...(artBytes !== undefined ? { bytes: artBytes } : {}),
+      })
+    }
+    if (collected.length > 0) artifacts = collected
+  }
+
+  let warnings: string[] | undefined
+  if (Array.isArray(outputRec?.warnings)) {
+    const collected: string[] = []
+    for (const rawWarn of outputRec.warnings) {
+      if (collected.length >= MAX_TOOL_VIEW_SUBAGENT_WARNINGS) break
+      const clean = parseViewTrimmedString(rawWarn, MAX_TOOL_VIEW_SHORT_CHARS)
+      if (clean) collected.push(clean)
+    }
+    if (collected.length > 0) warnings = collected
+  }
+
+  let children: MetisToolSubagentChildSummary[] | undefined
+  if (Array.isArray(outputRec?.children)) {
+    const collected: MetisToolSubagentChildSummary[] = []
+    for (const rawChild of outputRec.children) {
+      if (collected.length >= MAX_TOOL_VIEW_SUBAGENT_CHILDREN) {
+        wasTruncated = true
+        break
+      }
+      if (!isPlainObject(rawChild)) continue
+      const cid =
+        parseViewTrimmedString(rawChild.child_session_id, 256) ??
+        parseViewTrimmedString(rawChild.childSessionId, 256) ??
+        parseViewTrimmedString(rawChild.id, 256)
+      if (!cid) continue
+      const cRole = parseViewTrimmedString(rawChild.role, 128)
+      const cTitle = parseViewTrimmedString(rawChild.title, 512)
+      const cEngine = parseViewTrimmedString(rawChild.engine, 128)
+      const cStatus = parseViewTrimmedString(rawChild.status, 64)
+      const cState = parseViewTrimmedString(rawChild.state, 64)
+      const cMode = normalizeSubagentViewMode(rawChild.mode)
+      const cElapsedMs = parseViewNonNegInt(rawChild.elapsed_ms ?? rawChild.elapsedMs)
+      const cUnconsumed = rawChild.unconsumed === true ? true : undefined
+      const cLastActivityMs = parseViewNonNegInt(
+        rawChild.last_activity_ms ?? rawChild.lastActivityMs,
+      )
+      collected.push({
+        childSessionId: cid,
+        ...(cRole !== undefined ? { role: cRole } : {}),
+        ...(cTitle !== undefined ? { title: cTitle } : {}),
+        ...(cEngine !== undefined ? { engine: cEngine } : {}),
+        ...(cStatus !== undefined ? { status: cStatus } : {}),
+        ...(cState !== undefined ? { state: cState } : {}),
+        ...(cMode !== undefined ? { mode: cMode } : {}),
+        ...(cElapsedMs !== undefined ? { elapsedMs: cElapsedMs } : {}),
+        ...(cUnconsumed !== undefined ? { unconsumed: cUnconsumed } : {}),
+        ...(cLastActivityMs !== undefined ? { lastActivityMs: cLastActivityMs } : {}),
+      })
+    }
+    children = collected
+  }
+
+  const totalChildren =
+    firstNonNegIntField(outputRec, ['total', 'totalChildren']) ??
+    (children !== undefined ? children.length : undefined)
+
+  const hasAnyStructuredSignal = Boolean(
+    childSessionId ||
+      role ||
+      title ||
+      prompt ||
+      reply ||
+      error ||
+      childStatus ||
+      children !== undefined ||
+      artifacts !== undefined ||
+      copiedToPath ||
+      warnings !== undefined,
+  )
+
+  if (!isMetisAgents && !hasAnyStructuredSignal) {
+    return undefined
+  }
+
+  const parsed = parseMetisToolViewPayload({
+    kind: 'subagent',
+    operation,
+    ...(childSessionId !== undefined ? { childSessionId } : {}),
+    ...(role !== undefined ? { role } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(prompt !== undefined ? { prompt } : {}),
+    ...(engine !== undefined ? { engine } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(outputPath !== undefined ? { outputPath } : {}),
+    ...(wait !== undefined ? { wait } : {}),
+    ...(waitMs !== undefined ? { waitMs } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(notifyOnComplete !== undefined ? { notifyOnComplete } : {}),
+    ...(includeCompleted !== undefined ? { includeCompleted } : {}),
+    ...(childStatus !== undefined ? { childStatus } : {}),
+    ...(childState !== undefined ? { childState } : {}),
+    ...(stopReason !== undefined ? { stopReason } : {}),
+    ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+    ...(reply !== undefined ? { reply } : {}),
+    ...(error !== undefined ? { error } : {}),
+    ...(offset !== undefined ? { offset } : {}),
+    ...(nextOffset !== undefined ? { nextOffset } : {}),
+    ...(totalReplyBytes !== undefined ? { totalReplyBytes } : {}),
+    ...(hasMore !== undefined ? { hasMore } : {}),
+    ...(limitBytes !== undefined ? { limitBytes } : {}),
+    ...(artifacts !== undefined ? { artifacts } : {}),
+    ...(copiedToPath !== undefined ? { copiedToPath } : {}),
+    ...(warnings !== undefined ? { warnings } : {}),
+    ...(children !== undefined ? { children } : {}),
+    ...(totalChildren !== undefined ? { totalChildren } : {}),
+    ...(wasTruncated ? { truncated: true } : {}),
+  })
+  return parsed?.kind === 'subagent' ? parsed : undefined
+}
+
+/**
+ * Merge two `MetisToolSubagentViewPayload` snapshots (e.g. initial `running` call
+ * carrying full input metadata + later `done`/`error` frame carrying output fields).
+ */
+export function mergeSubagentToolViewPayload(
+  existing: MetisToolSubagentViewPayload,
+  incoming: MetisToolSubagentViewPayload,
+): MetisToolSubagentViewPayload {
+  const operation: MetisToolSubagentOperation =
+    incoming.operation !== 'delegate' ? incoming.operation : existing.operation
+  const childSessionId = incoming.childSessionId ?? existing.childSessionId
+  const role = incoming.role ?? existing.role
+  const title = incoming.title ?? existing.title
+  const prompt = (() => {
+    if (incoming.prompt === undefined) return existing.prompt
+    if (existing.prompt !== undefined && existing.prompt.length > incoming.prompt.length) {
+      const prefix = incoming.prompt.endsWith('…')
+        ? incoming.prompt.slice(0, -1)
+        : incoming.prompt
+      if (prefix.length > 0 && existing.prompt.startsWith(prefix)) {
+        return existing.prompt
+      }
+    }
+    return incoming.prompt
+  })()
+  const engine = incoming.engine ?? existing.engine
+  const model = incoming.model ?? existing.model
+  const mode = incoming.mode ?? existing.mode
+  const cwd = incoming.cwd ?? existing.cwd
+  const outputPath = incoming.outputPath ?? existing.outputPath
+  const wait = incoming.wait ?? existing.wait
+  const waitMs = incoming.waitMs ?? existing.waitMs
+  const timeoutMs = incoming.timeoutMs ?? existing.timeoutMs
+  const notifyOnComplete = incoming.notifyOnComplete ?? existing.notifyOnComplete
+  const includeCompleted = incoming.includeCompleted ?? existing.includeCompleted
+  const childStatus = incoming.childStatus ?? existing.childStatus
+  const childState = incoming.childState ?? existing.childState
+  const stopReason = incoming.stopReason ?? existing.stopReason
+  const elapsedMs = incoming.elapsedMs ?? existing.elapsedMs
+  const reply = incoming.reply ?? existing.reply
+  const error = incoming.error ?? existing.error
+  const offset = incoming.offset ?? existing.offset
+  const nextOffset = incoming.nextOffset ?? existing.nextOffset
+  const totalReplyBytes = incoming.totalReplyBytes ?? existing.totalReplyBytes
+  const hasMore = incoming.hasMore ?? existing.hasMore
+  const limitBytes = incoming.limitBytes ?? existing.limitBytes
+  const artifacts = incoming.artifacts ?? existing.artifacts
+  const copiedToPath = incoming.copiedToPath ?? existing.copiedToPath
+  const warnings = incoming.warnings ?? existing.warnings
+  const children = incoming.children ?? existing.children
+  const totalChildren = incoming.totalChildren ?? existing.totalChildren
+  const incomingHasFreshOutput =
+    incoming.reply !== undefined ||
+    incoming.children !== undefined ||
+    incoming.error !== undefined ||
+    incoming.childStatus !== undefined
+  const truncated = incomingHasFreshOutput
+    ? incoming.truncated
+    : (incoming.truncated ?? existing.truncated)
+
+  return {
+    kind: 'subagent',
+    operation,
+    ...(childSessionId !== undefined ? { childSessionId } : {}),
+    ...(role !== undefined ? { role } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(prompt !== undefined ? { prompt } : {}),
+    ...(engine !== undefined ? { engine } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(outputPath !== undefined ? { outputPath } : {}),
+    ...(wait !== undefined ? { wait } : {}),
+    ...(waitMs !== undefined ? { waitMs } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(notifyOnComplete !== undefined ? { notifyOnComplete } : {}),
+    ...(includeCompleted !== undefined ? { includeCompleted } : {}),
+    ...(childStatus !== undefined ? { childStatus } : {}),
+    ...(childState !== undefined ? { childState } : {}),
+    ...(stopReason !== undefined ? { stopReason } : {}),
+    ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+    ...(reply !== undefined ? { reply } : {}),
+    ...(error !== undefined ? { error } : {}),
+    ...(offset !== undefined ? { offset } : {}),
+    ...(nextOffset !== undefined ? { nextOffset } : {}),
+    ...(totalReplyBytes !== undefined ? { totalReplyBytes } : {}),
+    ...(hasMore !== undefined ? { hasMore } : {}),
+    ...(limitBytes !== undefined ? { limitBytes } : {}),
+    ...(artifacts !== undefined ? { artifacts } : {}),
+    ...(copiedToPath !== undefined ? { copiedToPath } : {}),
+    ...(warnings !== undefined ? { warnings } : {}),
+    ...(children !== undefined ? { children } : {}),
+    ...(totalChildren !== undefined ? { totalChildren } : {}),
+    ...(truncated !== undefined ? { truncated } : {}),
   }
 }
 

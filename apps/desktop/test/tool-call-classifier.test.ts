@@ -1901,3 +1901,144 @@ test("Phase 2B M8 parity: metis-search groups/files JSON envelopes and metis-ter
   assert.equal(taskControlEnvelope.command, undefined);
   assert.equal(taskControlEnvelope.viewPayload?.kind, "mcp");
 });
+
+test("metis-agents tools build and merge canonical subagent viewPayloads across eager, hashed, lazy, and truncated preview forms", () => {
+  // 1. Running agent_spawn with 500-char truncated inputPreview + AGY hashed server alias
+  const runningSpawn = enrichToolCallFields({
+    name: "mcp_metis-agents_f40692af_agent_spawn",
+    isSubagent: true,
+    status: "running",
+    inputPreview:
+      '{"mode":"continuable","role":"explorer","title":"Trace UI","wait_ms":45000,"prompt":"Goal:\\nAudit subagent rendering…',
+    hashedBuiltinMcpServers: ["metis-agents"],
+  });
+  assert.equal(runningSpawn.mcpServer, "metis-agents");
+  assert.equal(runningSpawn.mcpTool, "agent_spawn");
+  assert.equal(runningSpawn.toolKind, "subagent");
+  assert.ok(runningSpawn.viewPayload?.kind === "subagent");
+  assert.equal(runningSpawn.viewPayload.operation, "spawn");
+  assert.equal(runningSpawn.viewPayload.role, "explorer");
+  assert.equal(runningSpawn.viewPayload.title, "Trace UI");
+  assert.equal(runningSpawn.viewPayload.mode, "continuable");
+  assert.equal(runningSpawn.viewPayload.waitMs, 45000);
+  assert.ok(runningSpawn.viewPayload.prompt?.includes("Audit subagent rendering"));
+
+  // 2. Completing agent_spawn preserves earlier prompt/title/waitMs when output arrives
+  const completedSpawn = enrichToolCallFields({
+    name: "mcp_metis-agents_f40692af_agent_spawn",
+    isSubagent: true,
+    status: "done",
+    outputPreview: JSON.stringify({
+      child_session_id: "acp-agy-child-1",
+      role: "explorer",
+      engine: "acp:agy",
+      status: "running",
+      mode: "continuable",
+      elapsed_ms: 45001,
+    }),
+    hashedBuiltinMcpServers: ["metis-agents"],
+    existing: runningSpawn,
+  });
+  assert.ok(completedSpawn.viewPayload?.kind === "subagent");
+  assert.equal(completedSpawn.viewPayload.childSessionId, "acp-agy-child-1");
+  assert.equal(completedSpawn.viewPayload.title, "Trace UI");
+  assert.ok(completedSpawn.viewPayload.prompt?.includes("Audit subagent rendering"));
+  assert.equal(completedSpawn.viewPayload.elapsedMs, 45001);
+  assert.equal(completedSpawn.viewPayload.reply, undefined);
+
+  // 3. agent_status list mode stays toolKind='mcp' while producing rich subagent roster viewPayload
+  const statusList = enrichToolCallFields({
+    name: "mcp_metis-agents_agent_status",
+    status: "done",
+    rawInput: { include_completed: true },
+    outputPreview: JSON.stringify({
+      children: [
+        {
+          child_session_id: "acp-agy-child-1",
+          role: "explorer",
+          engine: "acp:agy",
+          state: "idle",
+          status: "completed",
+          mode: "continuable",
+          title: "Trace UI",
+        },
+      ],
+      total: 1,
+      truncated: false,
+    }),
+  });
+  assert.equal(statusList.toolKind, "mcp");
+  assert.equal(statusList.mcpSemanticKind, "subagent");
+  assert.ok(statusList.viewPayload?.kind === "subagent");
+  assert.equal(statusList.viewPayload.operation, "status");
+  assert.equal(statusList.viewPayload.children?.length, 1);
+
+  // 4. agent_cancel builds structured cancel viewPayload
+  const cancelCall = enrichToolCallFields({
+    name: "call_mcp_tool",
+    status: "done",
+    rawInput: {
+      ServerName: "metis-agents",
+      ToolName: "agent_cancel",
+      Arguments: { child_session_id: "acp-agy-child-1" },
+    },
+    outputPreview: JSON.stringify({
+      child_session_id: "acp-agy-child-1",
+      status: "cancelled",
+    }),
+  });
+  assert.equal(cancelCall.toolKind, "mcp");
+  assert.ok(cancelCall.viewPayload?.kind === "subagent");
+  assert.equal(cancelCall.viewPayload.operation, "cancel");
+  assert.equal(cancelCall.viewPayload.childStatus, "cancelled");
+
+  // 5. Regression (Major #5c): stateless lazy call_mcp_tool fallback does NOT clobber existing subagent payload
+  const lazyStart = enrichToolCallFields({
+    name: "call_mcp_tool",
+    status: "running",
+    rawInput: {
+      ServerName: "metis-agents",
+      ToolName: "agent_spawn",
+      Arguments: {
+        role: "explorer",
+        title: "Lazy Scout",
+        prompt: "Inspect lazy merge behavior end-to-end.",
+        wait_ms: 30000,
+      },
+    },
+  });
+  assert.ok(lazyStart.viewPayload?.kind === "subagent");
+  const lazyResult = enrichToolCallFields({
+    name: "call_mcp_tool",
+    status: "done",
+    viewPayload: {
+      kind: "mcp",
+      tool: "call_mcp_tool",
+      resultText: JSON.stringify({
+        child_session_id: "acp-agy-lazy-1",
+        role: "explorer",
+        status: "completed",
+        reply: "Lazy merge preserved.",
+      }),
+    },
+    existing: lazyStart,
+  });
+  assert.ok(lazyResult.viewPayload?.kind === "subagent");
+  assert.equal(lazyResult.viewPayload.operation, "spawn");
+  assert.equal(lazyResult.viewPayload.prompt, "Inspect lazy merge behavior end-to-end.");
+  assert.equal(lazyResult.viewPayload.waitMs, 30000);
+  assert.equal(lazyResult.viewPayload.reply, "Lazy merge preserved.");
+  assert.equal(lazyResult.viewPayload.childSessionId, "acp-agy-lazy-1");
+
+  // 6. Regression (Minor #9c): truncated lazy call_mcp_tool inputPreview preserves numeric/boolean args
+  const truncatedLazy = enrichToolCallFields({
+    name: "call_mcp_tool",
+    status: "running",
+    inputPreview:
+      '{"ServerName":"metis-agents","ToolName":"agent_status","Arguments":{"include_completed":true,"wait_ms":60000,"child_session_id":"acp-agy-c1…',
+  });
+  assert.ok(truncatedLazy.viewPayload?.kind === "subagent");
+  assert.equal(truncatedLazy.viewPayload.operation, "status");
+  assert.equal(truncatedLazy.viewPayload.includeCompleted, true);
+  assert.equal(truncatedLazy.viewPayload.waitMs, 60000);
+});

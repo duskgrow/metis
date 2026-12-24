@@ -908,6 +908,10 @@
   color: var(--metis-tool-error, var(--metis-status-danger));
   opacity: 0.96;
 }
+.tool-kind-icon.tone-mcp {
+  color: var(--metis-text-secondary);
+  opacity: 0.9;
+}
 .tool-kind-icon.tone-neutral {
   color: var(--metis-text-muted);
   opacity: 0.82;
@@ -935,6 +939,9 @@
 }
 .tool-micro-dot.is-stopped {
   background: color-mix(in oklch, var(--metis-text-muted) 48%, transparent);
+}
+.tool-micro-dot.is-error {
+  background: var(--metis-status-danger);
 }
 .tool-micro-dot.is-done {
   background: color-mix(in oklch, var(--metis-text-muted) 65%, transparent);
@@ -2117,6 +2124,371 @@
 .tool-subagent-footer-link:focus-visible {
   background: color-mix(in oklch, var(--metis-text-primary) 4.5%, transparent);
   color: var(--metis-accent);
+}
+.tool-subagent-op-cue {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--metis-tool-agent);
+  flex-shrink: 0;
+}
+.tool-subagent-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--metis-text-muted);
+  min-width: 0;
+}
+.tool-subagent-meta-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.tool-subagent-meta-item {
+  color: var(--metis-text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-subagent-meta-sep {
+  color: var(--metis-text-muted);
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+.tool-subagent-note {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--metis-text-muted);
+}
+.tool-subagent-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 2px 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--metis-status-danger);
+  word-break: break-word;
+}
+.tool-subagent-error svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.tool-subagent-artifacts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.tool-subagent-artifact-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.tool-subagent-artifact-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tool-subagent-artifact-row,
+.tool-subagent-copied-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  min-width: 0;
+}
+.tool-subagent-artifact-path {
+  color: var(--metis-text-secondary);
+  word-break: break-all;
+}
+.tool-subagent-artifact-meta {
+  font-size: 11px;
+  color: var(--metis-text-muted);
+}
+.tool-subagent-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.tool-subagent-warning-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--metis-status-approval);
+  word-break: break-word;
+}
+.tool-subagent-warning-row svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+/* Subagent Management Spine Row (agent_status / agent_cancel) */
+.tool-intent-subagent-mgmt {
+  container-type: inline-size;
+}
+.tool-subagent-mgmt-subject {
+  color: var(--metis-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.tool-subagent-mgmt-body {
+  gap: 6px;
+}
+.tool-subagent-range-inline {
+  color: var(--metis-text-muted);
+  white-space: nowrap;
+}
+.tool-subagent-roster {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tool-subagent-roster-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+  padding: 2px 4px;
+  margin-inline: -4px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  min-width: 0;
+  transition: background-color 90ms ease;
+}
+.tool-subagent-roster-row:hover {
+  background: color-mix(in oklch, var(--metis-text-primary) 3%, transparent);
+}
+.tool-subagent-roster-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.tool-subagent-roster-role {
+  color: var(--metis-text-muted);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.tool-subagent-roster-title {
+  color: var(--metis-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.tool-subagent-unconsumed {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--metis-status-unread);
+  flex-shrink: 0;
+}
+.tool-subagent-roster-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.tool-subagent-roster-meta {
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  white-space: nowrap;
+}
+@container (max-width: 480px) {
+  .tool-subagent-roster-meta,
+  .tool-subagent-range-inline,
+  .tool-intent-subagent-mgmt .tool-mcp-origin-badge {
+    display: none;
+  }
+}
+
+/* Built-in Metis MCP Semantic Spine Rows (metis-terminal tasks / metis-config / metis-work) */
+.tool-intent-metis-mcp {
+  container-type: inline-size;
+}
+.tool-metis-mcp-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.tool-metis-subject {
+  color: var(--metis-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.tool-metis-range-inline {
+  color: var(--metis-text-muted);
+  white-space: nowrap;
+}
+.tool-metis-status-text {
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--metis-text-muted);
+}
+.tool-metis-status-text.is-running {
+  color: var(--metis-accent);
+}
+.tool-metis-status-text.is-done {
+  color: var(--metis-status-online);
+}
+.tool-metis-status-text.is-waiting {
+  color: var(--metis-status-approval);
+}
+.tool-metis-status-text.is-error {
+  color: var(--metis-status-danger);
+}
+.tool-metis-status-text.is-stopped,
+.tool-metis-status-text.is-muted {
+  color: var(--metis-text-muted);
+}
+.tool-metis-error-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--metis-status-danger);
+  word-break: break-word;
+}
+.tool-metis-error-row svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.tool-metis-roster {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tool-metis-roster-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+  padding: 2px 4px;
+  margin-inline: -4px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  min-width: 0;
+  transition: background-color 90ms ease;
+}
+.tool-metis-roster-row:hover {
+  background: color-mix(in oklch, var(--metis-text-primary) 3%, transparent);
+}
+.tool-metis-roster-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.tool-metis-roster-key {
+  color: var(--metis-text-secondary);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.tool-metis-roster-title {
+  color: var(--metis-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.tool-metis-roster-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.tool-metis-roster-meta {
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+.tool-metis-inline-tag {
+  font-size: 10.5px;
+  line-height: 1.3;
+  padding: 1px 4px;
+  border-radius: 4px;
+  color: var(--metis-text-muted);
+  background: color-mix(in oklch, var(--metis-text-primary) 5%, transparent);
+  flex-shrink: 0;
+}
+.tool-metis-inline-tag.is-warn {
+  color: var(--metis-status-approval);
+  background: color-mix(in oklch, var(--metis-status-approval) 10%, transparent);
+}
+.tool-metis-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.tool-metis-kv-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--metis-text-secondary);
+  min-width: 0;
+}
+.tool-metis-kv-k {
+  color: var(--metis-text-muted);
+}
+.tool-metis-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--metis-text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.tool-metis-hit-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tool-metis-hit-snippet {
+  padding-left: 4px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--metis-text-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+@container (max-width: 480px) {
+  .tool-metis-roster-meta,
+  .tool-metis-range-inline {
+    display: none;
+  }
 }
 
 .tool-io-block {
@@ -4107,6 +4479,9 @@
 .tool-skill-val,
 .tool-subagent-prompt-text,
 .tool-subagent-step-summary,
+.tool-metis-desc,
+.tool-metis-hit-snippet,
+.tool-metis-error-row,
 .receipt-detail,
 .compaction-summary-body,
 .stream-notice-title,

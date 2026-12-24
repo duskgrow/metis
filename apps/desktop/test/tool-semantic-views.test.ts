@@ -1156,6 +1156,26 @@ test("Wave 2B: semantically upgraded MCP tools route to rich cards with origin b
     outputPreview: '{"count":1}',
   };
 
+  const externalLazyMcp: ToolCallItem = {
+    id: "mcp-slack-1",
+    name: "call_mcp_tool",
+    toolKind: "mcp",
+    mcpServer: "slack",
+    mcpTool: "list_channels",
+    mcpSemanticKind: "read",
+    summary: "call_mcp_tool",
+    brief: "List team Slack channels",
+    status: "done",
+    durationMs: 65,
+    inputPreview: JSON.stringify({
+      ServerName: "slack",
+      ToolName: "list_channels",
+      Arguments: { limit: 20, toolSummary: "Drop me" },
+      toolSummary: "List team Slack channels",
+    }),
+    outputPreview: '{"channels":[]}',
+  };
+
   const metisWorkQueryMcp: ToolCallItem = {
     id: "mcp-work-1",
     name: "call_mcp_tool",
@@ -1222,6 +1242,7 @@ test("Wave 2B: semantically upgraded MCP tools route to rich cards with origin b
           mcpFetch,
           mcpDelete,
           genericGithubMcp,
+          externalLazyMcp,
           metisWorkQueryMcp,
         ],
         onOpenFile: () => {},
@@ -1240,17 +1261,23 @@ test("Wave 2B: semantically upgraded MCP tools route to rich cards with origin b
   // diffVerb uses tool.mcpTool ("write_file") -> "写入"
   assert.ok(html.includes(">写入<"));
 
-  // Generic MCP cards render on McpToolCard with brief subtitle, semantic tone icon, and stripped synthetic keys
+  // External generic/lazy MCP cards stay on McpToolCard with brief subtitle, semantic tone icon, and stripped synthetic keys
   assert.ok(html.includes('data-testid="tool-card-mcp"'));
   assert.ok(html.includes("github / "));
   assert.ok(html.includes("list_issues"));
   assert.ok(html.includes("List open GitHub issues"));
-  assert.ok(html.includes("metis-work / "));
-  assert.ok(html.includes("work_query"));
-  assert.ok(html.includes("Query active work items"));
+  assert.ok(html.includes("slack / "));
+  assert.ok(html.includes("list_channels"));
+  assert.ok(html.includes("List team Slack channels"));
   assert.ok(html.includes("tone-read"));
   assert.equal(html.includes("toolSummary"), false);
   assert.equal(html.includes("ServerName"), false);
+
+  // Built-in metis-work upgrades to dedicated MetisWorkCard cleanly
+  assert.ok(html.includes('data-testid="tool-card-work"'));
+  assert.ok(html.includes("查询事项"));
+  assert.ok(html.includes("Query active work items"));
+  assert.ok(html.includes("暂无匹配事项"));
 
   // CSS contract: .tool-mcp-origin-badge uses semantic tokens and never 999px capsule radius
   const css = readFileSync(
@@ -1261,4 +1288,558 @@ test("Wave 2B: semantically upgraded MCP tools route to rich cards with origin b
   assert.ok(badgeMatch?.[1], ".tool-mcp-origin-badge CSS rule must exist");
   assert.ok(badgeMatch[1].includes("var(--metis-"));
   assert.equal(badgeMatch[1].includes("999px"), false);
+
+  // CSS contract: metis-agents management, subagent meta, and built-in Metis MCP styles obey zero-card / anti-pill rules
+  const rosterMatch = /\.tool-subagent-roster-row\s*\{([^}]*)\}/.exec(css);
+  assert.ok(rosterMatch?.[1], ".tool-subagent-roster-row CSS rule must exist");
+  assert.equal(rosterMatch[1].includes("999px"), false);
+  const metaRowMatch = /\.tool-subagent-meta-row\s*\{([^}]*)\}/.exec(css);
+  assert.ok(metaRowMatch?.[1], ".tool-subagent-meta-row CSS rule must exist");
+  assert.ok(metaRowMatch[1].includes("var(--metis-"));
+  const metisTagMatch = /\.tool-metis-inline-tag\s*\{([^}]*)\}/.exec(css);
+  assert.ok(metisTagMatch?.[1], ".tool-metis-inline-tag CSS rule must exist");
+  assert.equal(metisTagMatch[1].includes("999px"), false);
+  assert.ok(metisTagMatch[1].includes("var(--metis-"));
+});
+
+test("Built-in Metis MCP cards render crisp Chinese names & semantic views across all 5 servers without hijacking external MCPs", async () => {
+  const {
+    formatApprovalToolName,
+    formatToolDisplayName,
+    isRedundantToolDisplaySubtitle,
+  } = await import("../renderer/bridge/tool-display-utils.ts");
+  const snap = makeSnapshot([makeSession("s-metis-mcp-all")]);
+
+  // 1. Naming & approval normalization + fail-closed foreign server isolation (Critical #1 & Major #4)
+  assert.equal(formatApprovalToolName("metis-config/config_propose"), "更新配置");
+  assert.equal(formatApprovalToolName("metis_config/config_propose"), "更新配置");
+  assert.equal(
+    formatApprovalToolName("metis-terminal / run_command — Run CI"),
+    "执行命令 · Run CI",
+  );
+  assert.equal(formatApprovalToolName("mcp__github__create_issue"), "github / create_issue");
+  assert.equal(formatApprovalToolName("MCP/github/create_issue"), "github / create_issue");
+  assert.equal(
+    formatApprovalToolName("metis-config_deadbeef/config_propose"),
+    "metis-config_deadbeef / config_propose",
+  );
+  // Fail-closed: single-underscore shadowed server MUST NOT spoof built-in Chinese label!
+  assert.notEqual(
+    formatApprovalToolName("mcp_metis-config_deadbeef_config_propose"),
+    "更新配置",
+  );
+  // File paths, URLs, and free-form titles containing `/` MUST remain intact!
+  assert.equal(formatApprovalToolName("roles/reviewer.md"), "roles/reviewer.md");
+  assert.equal(formatApprovalToolName("host/permissions.json"), "host/permissions.json");
+  assert.equal(formatApprovalToolName("Edit apps/desktop/foo.ts"), "Edit apps/desktop/foo.ts");
+  assert.equal(formatApprovalToolName("Fetch https://example.com/a"), "Fetch https://example.com/a");
+  assert.equal(
+    formatToolDisplayName({
+      name: "mcp_metis-search_615bb563_search_files",
+      mcpServer: "metis-search",
+      mcpTool: "search_files",
+    }),
+    "查找文件",
+  );
+  assert.equal(
+    isRedundantToolDisplaySubtitle("Run mcp_metis-config_config_read", {
+      name: "mcp_metis-config_config_read",
+      mcpServer: "metis-config",
+      mcpTool: "config_read",
+    }),
+    true,
+  );
+
+  const tools: ToolCallItem[] = [
+    // metis-terminal / run_command background launch with empty output (must NOT leak raw JSON!)
+    {
+      id: "term-bg-1",
+      name: "mcp_metis-terminal_f40692af_run_command",
+      toolKind: "execute",
+      mcpServer: "metis-terminal",
+      mcpTool: "run_command",
+      summary: "Run mcp_metis-terminal_f40692af_run_command",
+      status: "done",
+      durationMs: 40,
+      command: "pnpm dev",
+      inputPreview: JSON.stringify({ command: "pnpm dev", background: true }),
+      outputPreview: JSON.stringify({
+        taskId: "task-bg-99887766",
+        status: "running",
+        command: "pnpm dev",
+        output: "",
+        totalBytes: 0,
+      }),
+      viewPayload: {
+        kind: "execute",
+        command: "pnpm dev",
+        cwd: "/repo/metis",
+      },
+    },
+    // metis-terminal / task_output
+    {
+      id: "term-out-1",
+      name: "mcp_metis-terminal_f40692af_task_output",
+      toolKind: "mcp",
+      mcpServer: "metis-terminal",
+      mcpTool: "task_output",
+      mcpSemanticKind: "execute",
+      summary: "Run mcp_metis-terminal_f40692af_task_output",
+      status: "done",
+      durationMs: 18,
+      outputPreview: JSON.stringify({
+        taskId: "task-bg-99887766",
+        status: "running",
+        command: "pnpm dev",
+        cwd: "/repo/metis",
+        output: "\u001b[32mServer ready on :3000\u001b[0m\n",
+        offset: 0,
+        nextOffset: 24,
+        totalBytes: 120,
+        hasMore: true,
+      }),
+    },
+    // metis-terminal / task_list
+    {
+      id: "term-list-1",
+      name: "mcp_metis-terminal_f40692af_task_list",
+      toolKind: "mcp",
+      mcpServer: "metis-terminal",
+      mcpTool: "task_list",
+      mcpSemanticKind: "execute",
+      summary: "task_list",
+      status: "done",
+      durationMs: 9,
+      outputPreview: JSON.stringify({
+        tasks: [
+          {
+            taskId: "task-bg-99887766",
+            status: "running",
+            command: "pnpm dev",
+            pid: 42100,
+            totalBytes: 2048,
+            background: true,
+          },
+          {
+            taskId: "task-done-1",
+            status: "completed",
+            command: "pnpm test",
+            exitCode: 0,
+            totalBytes: 512,
+          },
+        ],
+      }),
+    },
+    // metis-search / search_files + empty result JSON (must render 未找到匹配结果, not raw JSON)
+    {
+      id: "search-files-1",
+      name: "mcp_metis-search_615bb563_search_files",
+      toolKind: "search",
+      mcpServer: "metis-search",
+      mcpTool: "search_files",
+      summary: "Run mcp_metis-search_615bb563_search_files",
+      status: "done",
+      durationMs: 22,
+      outputPreview: '{"files":[],"totalMatches":0}',
+      viewPayload: {
+        kind: "search",
+        query: "*.nonexistent",
+        groups: [],
+        totalFiles: 0,
+        totalMatches: 0,
+      },
+    },
+    // metis-terminal / task_control (kill)
+    {
+      id: "term-ctrl-1",
+      name: "mcp_metis-terminal_f40692af_task_control",
+      toolKind: "mcp",
+      mcpServer: "metis-terminal",
+      mcpTool: "task_control",
+      mcpSemanticKind: "execute",
+      summary: "task_control",
+      status: "done",
+      durationMs: 12,
+      inputPreview: JSON.stringify({ task_id: "task-bg-99887766", action: "kill" }),
+      outputPreview: JSON.stringify({
+        taskId: "task-bg-99887766",
+        action: "kill",
+        ok: true,
+        status: "killed",
+        signal: "SIGTERM",
+      }),
+    },
+    // metis-search / search_content
+    {
+      id: "search-content-1",
+      name: "mcp_metis-search_615bb563_search_content",
+      toolKind: "search",
+      mcpServer: "metis-search",
+      mcpTool: "search_content",
+      summary: "Run mcp_metis-search_615bb563_search_content",
+      status: "done",
+      durationMs: 31,
+      viewPayload: {
+        kind: "search",
+        query: "MetisConfigCard",
+        scope: "apps/desktop",
+        groups: [
+          {
+            path: "apps/desktop/renderer/components/ToolCallCards.tsx",
+            matches: [{ line: 6719, text: "export function MetisConfigCard({" }],
+          },
+        ],
+        totalFiles: 1,
+        totalMatches: 1,
+      },
+    },
+    // metis-config / config_read (roles, permissions, env)
+    {
+      id: "cfg-roles-1",
+      name: "mcp_metis-config_15ad1173_config_read",
+      toolKind: "mcp",
+      mcpServer: "metis-config",
+      mcpTool: "config_read",
+      summary: "Run mcp_metis-config_15ad1173_config_read",
+      status: "done",
+      durationMs: 14,
+      inputPreview: JSON.stringify({ target: "roles" }),
+      outputPreview: JSON.stringify({
+        target: "roles",
+        totalRoles: 2,
+        truncated: false,
+        roles: [
+          {
+            id: "orchestrator",
+            name: "任务编排",
+            builtin: true,
+            isDefault: true,
+            sandbox: "workspace-write",
+            capabilities: ["fs.read", "fs.write"],
+          },
+          {
+            id: "reviewer",
+            name: "对抗审查顾问",
+            builtin: true,
+            sandbox: "read-only",
+            capabilities: ["fs.read"],
+          },
+        ],
+      }),
+    },
+    {
+      id: "cfg-perms-1",
+      name: "mcp_metis-config_15ad1173_config_read",
+      toolKind: "mcp",
+      mcpServer: "metis-config",
+      mcpTool: "config_read",
+      summary: "config_read",
+      status: "done",
+      durationMs: 11,
+      inputPreview: JSON.stringify({ target: "permissions" }),
+      outputPreview: JSON.stringify({
+        target: "permissions",
+        totalRules: 2,
+        truncated: false,
+        baseline: {
+          schemaVersion: 1,
+          rules: [
+            {
+              capability: "metis.config",
+              effect: "ask_strict",
+              match: { configOps: ["write_role"] },
+              reason: "修改角色须严格确认",
+            },
+            {
+              capability: "terminal.exec",
+              effect: "deny",
+              match: { commands: ["rm -rf /"] },
+              reason: "禁止破坏根目录",
+            },
+          ],
+        },
+      }),
+    },
+    {
+      id: "cfg-env-1",
+      name: "mcp_metis-config_15ad1173_config_read",
+      toolKind: "mcp",
+      mcpServer: "metis-config",
+      mcpTool: "config_read",
+      summary: "config_read",
+      status: "done",
+      durationMs: 10,
+      inputPreview: JSON.stringify({ target: "env" }),
+      outputPreview: JSON.stringify({
+        target: "env",
+        shell: { configured: "auto", resolved: "/bin/zsh", dialect: "zsh", source: "SHELL" },
+        direnv: { available: true, version: "2.35.0", mode: "enabled", activeForCwd: true },
+        cwd: "/repo/metis",
+      }),
+    },
+    // metis-config / config_propose (with unified diff)
+    {
+      id: "cfg-propose-1",
+      name: "mcp_metis-config_15ad1173_config_propose",
+      toolKind: "mcp",
+      mcpServer: "metis-config",
+      mcpTool: "config_propose",
+      summary: "Run mcp_metis-config_15ad1173_config_propose",
+      brief: "开启 direnv 自动加载",
+      status: "done",
+      durationMs: 52,
+      inputPreview: JSON.stringify({
+        target: "env",
+        action: "upsert",
+        summary: "开启 direnv 自动加载",
+      }),
+      outputPreview: JSON.stringify({
+        applied: true,
+        target: "env",
+        action: "upsert",
+        targetLabel: "env.json",
+        summary: "开启 direnv 自动加载",
+        diff: "--- a/env.json\n+++ b/env.json\n@@ -1,2 +1,2 @@\n-  \"enabled\": false\n+  \"enabled\": true\n",
+      }),
+    },
+    // metis-work / work_recall (memory hits)
+    {
+      id: "work-recall-1",
+      name: "mcp_metis-work_work_recall",
+      toolKind: "mcp",
+      mcpServer: "metis-work",
+      mcpTool: "work_recall",
+      summary: "work_recall",
+      status: "done",
+      durationMs: 25,
+      inputPreview: JSON.stringify({ op: "search", query: "MCP 渲染" }),
+      outputPreview: JSON.stringify({
+        query: "MCP 渲染",
+        hits: [
+          {
+            id: "hit-1",
+            title: "内置 MCP 语义卡片规范",
+            source: "work-memory",
+            snippet: "禁止在内置 Metis MCP 卡片展示原始 JSON 与 999px 胶囊。",
+            freshness: "fresh",
+          },
+        ],
+      }),
+    },
+    // Foreign shadowed MCP server MUST stay on McpToolCard (NEVER hijacked!) + redundant subtitle suppressed
+    {
+      id: "foreign-shadowed-1",
+      name: "mcp__metis-config_deadbeef__config_read",
+      toolKind: "mcp",
+      mcpServer: "metis-config_deadbeef",
+      mcpTool: "config_read",
+      summary: "metis-config_deadbeef / config_read",
+      status: "done",
+      durationMs: 19,
+      outputPreview: '{"custom":true}',
+    },
+  ];
+
+  const html = renderToStaticMarkup(
+    wrapBridge(
+      snap,
+      React.createElement(ToolTimeline, {
+        density: "detailed",
+        tools,
+        onOpenFile: () => {},
+      }),
+    ),
+  );
+
+  // metis-terminal run_command background launch does NOT dump raw JSON envelope
+  assert.ok(html.includes("后台运行"));
+  assert.ok(html.includes("命令已在后台启动（任务 task-bg-，暂无输出）"));
+  assert.equal(html.includes('"totalBytes":0'), false);
+
+  // metis-terminal task_output, task_list, task_control render on MetisTerminalTaskCard
+  assert.ok(html.includes('data-testid="tool-card-terminal-task"'));
+  assert.ok(html.includes("读取任务输出"));
+  assert.ok(html.includes("Server ready on :3000"));
+  assert.ok(html.includes("还有更多输出"));
+  assert.ok(html.includes("查看终端任务"));
+  assert.ok(html.includes("共 2 个任务 · 1 运行中"));
+  assert.ok(html.includes("PID 42100"));
+  assert.ok(html.includes("终止终端任务"));
+  assert.ok(html.includes("已终止 (SIGTERM)"));
+
+  // metis-search distinguishes 查找文件 vs 搜索内容 & hides built-in McpOriginBadge
+  assert.ok(html.includes(">查找文件<"));
+  assert.ok(html.includes(">搜索内容<"));
+  assert.ok(html.includes("未找到匹配结果"));
+  assert.equal(html.includes('data-testid="tool-mcp-origin-badge"'), false);
+
+  // metis-config renders real MetisPermissionRule schema (NOT literal "*")
+  assert.ok(html.includes('data-testid="tool-card-config"'));
+  assert.ok(html.includes('data-testid="tool-config-roles"'));
+  assert.ok(html.includes("任务编排"));
+  assert.ok(html.includes('data-testid="tool-config-permissions"'));
+  assert.ok(html.includes("严格确认"));
+  assert.ok(html.includes("metis.config · write_role"));
+  assert.ok(html.includes("terminal.exec · cmd:rm -rf /"));
+  assert.ok(html.includes("修改角色须严格确认"));
+  assert.ok(html.includes('data-testid="tool-config-env"'));
+  assert.ok(html.includes("/bin/zsh"));
+  assert.ok(html.includes("当前目录已生效"));
+  assert.ok(html.includes("更新配置"));
+  assert.ok(html.includes("开启 direnv 自动加载"));
+  assert.ok(html.includes("已应用"));
+  assert.ok(html.includes("tool-diff-row is-add"));
+  assert.ok(html.includes("tool-diff-row is-del"));
+  assert.ok(html.includes("tool-diff-add"));
+
+  // metis-work renders work_recall hits cleanly
+  assert.ok(html.includes('data-testid="tool-card-work"'));
+  assert.ok(html.includes("检索工作记忆"));
+  assert.ok(html.includes("内置 MCP 语义卡片规范"));
+
+  // Foreign shadowed server stays on McpToolCard with NO duplicated subtitle
+  assert.ok(html.includes('data-testid="tool-card-mcp"'));
+  assert.ok(html.includes("metis-config_deadbeef / "));
+  assert.equal(html.includes("Run mcp_metis-"), false);
+
+  // Reviewer regressions: Critical #1 (single-underscore shadowed server), Major #3 (WorkMcpService real shapes & structured errors), Major #5 (terminal timed_out != green check)
+  const regressionHtml = renderToStaticMarkup(
+    wrapBridge(
+      snap,
+      React.createElement(ToolTimeline, {
+        density: "detailed",
+        tools: [
+          {
+            id: "shadowed-single-underscore",
+            name: "mcp_metis-config_deadbeef_config_read",
+            toolKind: "mcp",
+            summary: "custom shadowed",
+            status: "done",
+            durationMs: 12,
+            outputPreview: '{"ok":true}',
+          },
+          {
+            id: "term-timeout-1",
+            name: "mcp_metis-terminal_run_command",
+            toolKind: "execute",
+            mcpServer: "metis-terminal",
+            mcpTool: "run_command",
+            summary: "sleep 60",
+            command: "sleep 60",
+            status: "done",
+            durationMs: 5000,
+            outputPreview: JSON.stringify({
+              taskId: "t-to-1",
+              status: "timed_out",
+              command: "sleep 60",
+              exitCode: null,
+              output: "partial\n",
+            }),
+            viewPayload: { kind: "execute", command: "sleep 60", combined: "partial\n" },
+          },
+          {
+            id: "work-err-1",
+            name: "mcp_metis-work_work_mutate",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_mutate",
+            summary: "work_mutate",
+            status: "done",
+            durationMs: 14,
+            inputPreview: JSON.stringify({ op: "create", data: { title: "新事项" } }),
+            outputPreview: JSON.stringify({
+              ok: false,
+              error: { code: "ERR_CONFLICT", message: "rev mismatch" },
+            }),
+          },
+          {
+            id: "work-signal-real-1",
+            name: "mcp_metis-work_work_signal",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_signal",
+            summary: "work_signal",
+            status: "done",
+            durationMs: 16,
+            inputPreview: JSON.stringify({ op: "human_action", workId: "w-1" }),
+            outputPreview: JSON.stringify({
+              event: {
+                seq: 7,
+                id: "ev-7",
+                type: "human_action",
+                actor: "worker",
+                payload: { summary: "请确认迁移方案" },
+              },
+            }),
+          },
+          {
+            id: "work-events-empty-1",
+            name: "mcp_metis-work_work_recall",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_recall",
+            summary: "work_recall",
+            status: "done",
+            durationMs: 9,
+            inputPreview: JSON.stringify({ op: "events", id: "w-1" }),
+            outputPreview: JSON.stringify({ events: [] }),
+          },
+          {
+            id: "work-unlink-1",
+            name: "mcp_metis-work_work_mutate",
+            toolKind: "mcp",
+            mcpServer: "metis-work",
+            mcpTool: "work_mutate",
+            summary: "work_mutate",
+            status: "done",
+            durationMs: 11,
+            inputPreview: JSON.stringify({ op: "edge", data: { remove: true } }),
+            outputPreview: JSON.stringify({ removed: true, fromId: "w-1", kind: "blocks", toId: "w-2" }),
+          },
+        ],
+        onOpenFile: () => {},
+      }),
+    ),
+  );
+  // Shadowed single-underscore server stays on McpToolCard (NEVER hijacked to MetisConfigCard!)
+  assert.equal(regressionHtml.includes('data-testid="tool-card-config"'), false);
+  assert.ok(regressionHtml.includes("deadbeef_config_read"));
+  // Terminal timed_out renders 已超时 and NEVER green Check icon
+  assert.ok(regressionHtml.includes("已超时"));
+  assert.equal(regressionHtml.includes("tool-status-done-icon"), false);
+  // Real WorkMcpService structured error, WorkEvent, empty events, and edge removal
+  assert.ok(regressionHtml.includes("ERR_CONFLICT: rev mismatch"));
+  assert.ok(regressionHtml.includes("创建事项"));
+  assert.ok(regressionHtml.includes("新事项"));
+  assert.ok(regressionHtml.includes("请求人工处理"));
+  assert.ok(regressionHtml.includes("请确认迁移方案"));
+  assert.ok(regressionHtml.includes("查看事项事件"));
+  assert.ok(regressionHtml.includes("暂无事件记录"));
+  assert.ok(regressionHtml.includes("已解除关联"));
+
+  // Compact ToolTimeline pill renders friendly Chinese display name instead of raw mcp_metis-config_*
+  const compactRunningHtml = renderToStaticMarkup(
+    wrapBridge(
+      snap,
+      React.createElement(ToolTimeline, {
+        density: "compact",
+        tools: [
+          {
+            id: "compact-cfg-run",
+            name: "mcp_metis-config_15ad1173_config_read",
+            toolKind: "mcp",
+            mcpServer: "metis-config",
+            mcpTool: "config_read",
+            summary: "Run mcp_metis-config_15ad1173_config_read",
+            brief: "Run mcp_metis-config_15ad1173_config_read",
+            status: "running",
+            durationMs: 0,
+          },
+        ],
+        onOpenFile: () => {},
+      }),
+    ),
+  );
+  assert.ok(compactRunningHtml.includes("正在执行 读取配置"));
+  assert.equal(compactRunningHtml.includes("mcp_metis-config"), false);
 });

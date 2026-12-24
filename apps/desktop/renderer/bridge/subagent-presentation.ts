@@ -5,8 +5,13 @@ import {
 } from "@metis/client-core/presentation";
 import {
   classifyMetisToolKind,
+  mergeSubagentToolViewPayload,
   type HostSessionState,
 } from "@metis/protocol/runtime";
+import {
+  formatToolDisplayName,
+  isRedundantToolDisplaySubtitle,
+} from "./tool-display-utils";
 import type {
   MessageItem,
   SessionItem,
@@ -229,7 +234,11 @@ function mergeProjectedToolCall(
     brief: next.brief ?? prev.brief,
     command: next.command ?? prev.command,
     startedAtMs: next.startedAtMs ?? prev.startedAtMs,
-    viewPayload: next.viewPayload ?? prev.viewPayload,
+    viewPayload:
+      next.viewPayload?.kind === "subagent" &&
+      prev.viewPayload?.kind === "subagent"
+        ? mergeSubagentToolViewPayload(prev.viewPayload, next.viewPayload)
+        : (next.viewPayload ?? prev.viewPayload),
     diff: next.diff ?? prev.diff,
     locations: next.locations ?? prev.locations,
     outputPreview: next.outputPreview ?? prev.outputPreview,
@@ -305,11 +314,19 @@ function extractLatestThinkingCue(msg: MessageItem): string | undefined {
 }
 
 function resolveToolStepSummary(tool: ToolCallItem): string {
+  const brief =
+    tool.brief && !isRedundantToolDisplaySubtitle(tool.brief, tool)
+      ? collapseInlineText(tool.brief, MAX_ACTIVE_ACTION_CHARS)
+      : undefined;
+  const summary =
+    tool.summary && !isRedundantToolDisplaySubtitle(tool.summary, tool)
+      ? collapseInlineText(tool.summary, MAX_ACTIVE_ACTION_CHARS)
+      : undefined;
   return (
-    collapseInlineText(tool.brief ?? "", MAX_ACTIVE_ACTION_CHARS) ??
-    collapseInlineText(tool.summary ?? "", MAX_ACTIVE_ACTION_CHARS) ??
+    brief ??
+    summary ??
     collapseInlineText(tool.command ?? "", MAX_ACTIVE_ACTION_CHARS) ??
-    tool.name
+    formatToolDisplayName(tool)
   );
 }
 
@@ -383,6 +400,8 @@ export function projectSubagentStepsFromChildMessages(
       summary: resolveToolStepSummary(tool),
       status: tool.status,
       ...(tool.durationMs > 0 ? { durationMs: tool.durationMs } : {}),
+      ...(tool.mcpServer ? { mcpServer: tool.mcpServer } : {}),
+      ...(tool.mcpTool ? { mcpTool: tool.mcpTool } : {}),
     });
   }
 

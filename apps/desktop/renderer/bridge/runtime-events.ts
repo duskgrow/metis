@@ -1,10 +1,13 @@
 import {
+  BUILTIN_KNOWN_MCP_SERVERS,
   extractConfigModelAndEffort,
   extractToolBrief,
   isFileModifyingToolName,
   isMetisAgentsMcpServer,
+  isRedundantToolBrief,
   isSubagentDelegationToolName,
   isSubagentManagementToolName,
+  mergeSubagentToolViewPayload,
   normalizeSubagentMode,
   sanitizeExternalElicitationUrl,
   type HostEngineProtocol,
@@ -74,6 +77,9 @@ import {
   normalizePermissionMode,
 } from "./permission-modes";
 import { upsertNodeQuotaSnapshot } from "./quota-store";
+import {
+  formatToolDisplayName,
+} from "./tool-display-utils";
 import {
   slashCommandsSignature,
   upsertCommandReceiptMessage,
@@ -606,8 +612,12 @@ function formatSubagentToolSummary(
   rawInput: unknown,
   isSubagentTool?: boolean,
 ): string | undefined {
-  const inputRec = parseInputRecord(rawInput);
-  if (!inputRec) return undefined;
+  const outerRec = parseInputRecord(rawInput);
+  if (!outerRec) return undefined;
+  const nestedArgs = parseInputRecord(
+    outerRec.Arguments ?? outerRec.arguments ?? outerRec.args,
+  );
+  const inputRec = nestedArgs ?? outerRec;
   const isSubagent =
     Boolean(isSubagentTool) || isSubagentDelegationToolName(toolName);
   const role = str(inputRec.Role) ?? str(inputRec.role);
@@ -637,17 +647,19 @@ function formatSubagentToolSummary(
   return undefined;
 }
 
-function isGenericToolSummary(summary: string, toolName: string): boolean {
+function isGenericToolSummary(
+  summary: string,
+  toolName: string,
+  mcpServer?: string,
+  mcpTool?: string,
+): boolean {
   const normSummary = summary.trim().toLowerCase();
-  const normTool = toolName.trim().toLowerCase();
   if (!normSummary || normSummary === "tool") return true;
-  if (!normTool) return false;
-  return (
-    normSummary === normTool ||
-    normSummary === `run ${normTool}` ||
-    normSummary === `running ${normTool}` ||
-    normSummary === `call ${normTool}`
-  );
+  return isRedundantToolBrief(summary, {
+    name: toolName,
+    ...(mcpServer ? { mcpServer } : {}),
+    ...(mcpTool ? { mcpTool } : {}),
+  });
 }
 
 function upsertSubagentChildEntry(
@@ -1269,10 +1281,26 @@ function mergeStepIntoSubagentProgress(
       ...step,
       name: step.name && step.name !== "tool" ? step.name : prev.name,
       toolKind: step.toolKind !== "other" ? step.toolKind : prev.toolKind,
+      ...(step.mcpServer ?? prev.mcpServer
+        ? { mcpServer: step.mcpServer ?? prev.mcpServer }
+        : {}),
+      ...(step.mcpTool ?? prev.mcpTool
+        ? { mcpTool: step.mcpTool ?? prev.mcpTool }
+        : {}),
       summary:
         step.summary &&
-        (isGenericToolSummary(prev.summary, prev.name) ||
-          !isGenericToolSummary(step.summary, step.name))
+        (isGenericToolSummary(
+          prev.summary,
+          prev.name,
+          prev.mcpServer,
+          prev.mcpTool,
+        ) ||
+          !isGenericToolSummary(
+            step.summary,
+            step.name,
+            step.mcpServer,
+            step.mcpTool,
+          ))
           ? step.summary
           : prev.summary || step.summary,
       ...(step.durationMs !== undefined
@@ -1291,7 +1319,16 @@ function mergeStepIntoSubagentProgress(
       ? prevRecent.slice(-MAX_SUBAGENT_RECENT_STEPS)
       : prevRecent;
 
-  const latestSummary = nextStep.summary || nextStep.name;
+  const formatStepDisplay = (s: SubagentStepPreview): string =>
+    s.summary && !isGenericToolSummary(s.summary, s.name, s.mcpServer, s.mcpTool)
+      ? s.summary
+      : formatToolDisplayName({
+          name: s.name,
+          ...(s.mcpServer ? { mcpServer: s.mcpServer } : {}),
+          ...(s.mcpTool ? { mcpTool: s.mcpTool } : {}),
+        });
+
+  const latestSummary = formatStepDisplay(nextStep);
   let activeAction: string | undefined;
   if (nextStep.status === "running") {
     activeAction = latestSummary;
@@ -1299,7 +1336,7 @@ function mergeStepIntoSubagentProgress(
     for (let i = recentSteps.length - 1; i >= 0; i -= 1) {
       const candidate = recentSteps[i]!;
       if (candidate.status === "running") {
-        activeAction = candidate.summary || candidate.name;
+        activeAction = formatStepDisplay(candidate);
         break;
       }
     }
@@ -1330,7 +1367,11 @@ function mergeNestedToolCall(
         ? incoming.toolKind
         : (prev.toolKind ?? incoming.toolKind);
     const mergedOutputTail = incoming.outputTail ?? prev.outputTail;
-    const mergedViewPayload = incoming.viewPayload ?? prev.viewPayload;
+    const mergedViewPayload =
+      incoming.viewPayload?.kind === "subagent" &&
+      prev.viewPayload?.kind === "subagent"
+        ? mergeSubagentToolViewPayload(prev.viewPayload, incoming.viewPayload)
+        : (incoming.viewPayload ?? prev.viewPayload);
     const mergedStreaming =
       incoming.status === "running"
         ? incoming.streaming !== undefined
@@ -1354,8 +1395,18 @@ function mergeNestedToolCall(
         : {}),
       summary:
         incoming.summary &&
-        (isGenericToolSummary(prev.summary, prev.name) ||
-          !isGenericToolSummary(incoming.summary, incoming.name))
+        (isGenericToolSummary(
+          prev.summary,
+          prev.name,
+          prev.mcpServer,
+          prev.mcpTool,
+        ) ||
+          !isGenericToolSummary(
+            incoming.summary,
+            incoming.name,
+            incoming.mcpServer,
+            incoming.mcpTool,
+          ))
           ? incoming.summary
           : prev.summary || incoming.summary,
       ...(incoming.inputPreview !== undefined
@@ -2042,6 +2093,11 @@ function applyToolCallEvent(
   const { state, session, nodeId, sessionId, track, nowMs, isHistoricalReplay } =
     ctx;
   const knownMcpServers = collectDesktopKnownMcpServers(state, nodeId, session);
+  const hashedBuiltinMcpServers =
+    event.protocol === "acp" &&
+    extractAcpDriverId(sessionId, session?.provider) === "agy"
+      ? BUILTIN_KNOWN_MCP_SERVERS
+      : undefined;
   const list = getOrCreateMessageList(state, sessionId);
   const found = findMessageWithToolCall(list, event.callId);
 
@@ -2071,7 +2127,8 @@ function applyToolCallEvent(
     (isMetisAgentsMcpServer(effectiveHintMcpServer) &&
       (effectiveHintMcpToolLower === "agent_spawn" ||
         effectiveHintMcpToolLower === "agent_send")) ||
-      (effectiveHintName &&
+      ((!effectiveHintMcpServer || isMetisAgentsMcpServer(effectiveHintMcpServer)) &&
+        effectiveHintName &&
         /(?:^|[:/._-])(agent_spawn|agent_send)$/i.test(effectiveHintName.trim())),
   );
   const resolveToolChildSessionId = (rawId: string | undefined): string | undefined => {
@@ -2271,6 +2328,7 @@ function applyToolCallEvent(
         ? { mcpSemanticKind: event.mcpSemanticKind }
         : {}),
       knownMcpServers,
+      ...(hashedBuiltinMcpServers ? { hashedBuiltinMcpServers } : {}),
       existing: prevNestedTool,
     });
 
@@ -2285,6 +2343,10 @@ function applyToolCallEvent(
         summary: childSummary,
         command: childEnriched.command,
         name: childName,
+        ...(childEnriched.mcpServer
+          ? { mcpServer: childEnriched.mcpServer }
+          : {}),
+        ...(childEnriched.mcpTool ? { mcpTool: childEnriched.mcpTool } : {}),
       }) ??
       prevNestedTool?.brief;
 
@@ -2292,9 +2354,30 @@ function applyToolCallEvent(
       id: event.callId,
       name: childName,
       toolKind: childEnriched.toolKind,
-      summary: childSummary,
+      summary:
+        childBrief ??
+        (!isGenericToolSummary(
+          childSummary,
+          childName,
+          childEnriched.mcpServer,
+          childEnriched.mcpTool,
+        )
+          ? childSummary
+          : formatToolDisplayName({
+              name: childName,
+              ...(childEnriched.mcpServer
+                ? { mcpServer: childEnriched.mcpServer }
+                : {}),
+              ...(childEnriched.mcpTool
+                ? { mcpTool: childEnriched.mcpTool }
+                : {}),
+            })),
       status: event.status,
       ...(childDurationMs !== undefined ? { durationMs: childDurationMs } : {}),
+      ...(childEnriched.mcpServer
+        ? { mcpServer: childEnriched.mcpServer }
+        : {}),
+      ...(childEnriched.mcpTool ? { mcpTool: childEnriched.mcpTool } : {}),
     };
     const nextProgress = mergeStepIntoSubagentProgress(
       track,
@@ -2484,8 +2567,18 @@ function applyToolCallEvent(
     if (
       incomingSummary &&
       (existing.summary === SYNTHETIC_SUBAGENT_SUMMARY ||
-        isGenericToolSummary(existing.summary, existing.name) ||
-        !isGenericToolSummary(incomingSummary, name))
+        isGenericToolSummary(
+          existing.summary,
+          existing.name,
+          existing.mcpServer,
+          existing.mcpTool,
+        ) ||
+        !isGenericToolSummary(
+          incomingSummary,
+          name,
+          event.mcpServer ?? existing.mcpServer,
+          event.mcpTool ?? existing.mcpTool,
+        ))
     ) {
       summary = incomingSummary;
     } else {
@@ -2568,6 +2661,7 @@ function applyToolCallEvent(
       ? { mcpSemanticKind: event.mcpSemanticKind }
       : {}),
     knownMcpServers,
+    ...(hashedBuiltinMcpServers ? { hashedBuiltinMcpServers } : {}),
     existing,
   });
 
@@ -2582,6 +2676,8 @@ function applyToolCallEvent(
       summary,
       command: enriched.command,
       name,
+      ...(enriched.mcpServer ? { mcpServer: enriched.mcpServer } : {}),
+      ...(enriched.mcpTool ? { mcpTool: enriched.mcpTool } : {}),
     }) ??
     existing?.brief;
 

@@ -1,6 +1,7 @@
 import {
   isLazyMcpToolName,
   isSubagentDelegationToolName,
+  mergeSubagentToolViewPayload,
   parseMetisCommandCategory,
   parseMetisPromptContentParts,
   type MetisPromptContentPart,
@@ -210,6 +211,8 @@ function formatToolSummary(name: string, rawInput: unknown): string {
       : obj;
     const desc =
       str(targetObj.description) ??
+      str(targetObj.summary) ??
+      str(targetObj.title) ??
       str(obj.toolSummary) ??
       str(obj.ToolSummary) ??
       str(obj.tool_summary);
@@ -227,6 +230,15 @@ function formatToolSummary(name: string, rawInput: unknown): string {
     if (cmd) return cmd.slice(0, 110);
     if (filePath) return filePath.slice(0, 110);
     if (desc) return desc.slice(0, 110);
+    const target = str(targetObj.target);
+    const roleId = str(targetObj.role_id) ?? str(targetObj.roleId);
+    if (target) return roleId ? `${target} · ${roleId}` : target;
+    const op = str(targetObj.op);
+    if (op) return op;
+    const action = str(targetObj.action);
+    const taskId = str(targetObj.task_id) ?? str(targetObj.taskId);
+    if (action && taskId) return `${action} · ${taskId.slice(0, 12)}`;
+    if (taskId) return taskId.slice(0, 24);
     if (isLazy) {
       const toolName =
         str(obj.ToolName) ?? str(obj.toolName) ?? str(obj.tool_name);
@@ -1391,6 +1403,12 @@ export function mergeAssistantMessageIntoList(
               const incomingVp = tc.viewPayload;
               const existingVp = existingTool.viewPayload;
               if (!incomingVp) return existingVp;
+              if (
+                incomingVp.kind === "subagent" &&
+                existingVp?.kind === "subagent"
+              ) {
+                return mergeSubagentToolViewPayload(existingVp, incomingVp);
+              }
               if (
                 incomingVp.kind === "execute" &&
                 existingVp?.kind === "execute" &&

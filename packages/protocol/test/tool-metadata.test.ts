@@ -19,12 +19,15 @@ import {
   extractConfigModelAndEffort,
   extractToolBrief,
   extractToolCommand,
+  isAnyBuiltinMcpServer,
   isFileModifyingToolName,
   isLazyMcpToolName,
   isMetisAgentsMcpServer,
   isMetisConfigMcpServer,
   isMetisSearchMcpServer,
   isMetisTerminalMcpServer,
+  isMetisWorkMcpServer,
+  isRedundantToolBrief,
   isSubagentDelegationToolName,
   isSubagentManagementToolName,
   isSubagentToolName,
@@ -1495,6 +1498,74 @@ describe('@metis/protocol/runtime SSOT tool metadata & helpers', () => {
         delegatedChildSessionId: 'acp-agy-child-1',
       }),
       'subagent',
+    )
+  })
+
+  it('recognizes all 5 built-in Metis MCP servers and filters redundant AGY/ACP MCP wrapper briefs', () => {
+    for (const srv of [
+      'metis-work',
+      'metis_work',
+      'metis-terminal',
+      'metis-search',
+      'metis-agents',
+      'metis-config',
+    ]) {
+      assert.equal(isAnyBuiltinMcpServer(srv), true, `expected built-in server: ${srv}`)
+    }
+    assert.equal(isMetisWorkMcpServer('metis-work'), true)
+    assert.equal(isAnyBuiltinMcpServer('github'), false)
+    assert.equal(isAnyBuiltinMcpServer('metis-config_deadbeef'), false)
+
+    // Redundant AGY / ACP MCP titles are rejected while meaningful human briefs pass
+    const opts = {
+      name: 'mcp_metis-config_f40692af_config_read',
+      mcpServer: 'metis-config',
+      mcpTool: 'config_read',
+    }
+    for (const redundant of [
+      'Run mcp_metis-config_f40692af_config_read',
+      'Running mcp_metis-config_config_read',
+      'Call metis-config / config_read',
+      'metis-config / config_read',
+      'metis-config/config_read',
+      'metis-config:config_read',
+      'config_read',
+      'mcp_metis-config_config_read',
+    ]) {
+      assert.equal(isRedundantToolBrief(redundant, opts), true, `expected redundant: ${redundant}`)
+      assert.equal(
+        extractToolBrief({ ...opts, explicitBrief: redundant, summary: redundant }),
+        undefined,
+        `expected extractToolBrief to drop redundant: ${redundant}`,
+      )
+    }
+
+    assert.equal(
+      extractToolBrief({
+        ...opts,
+        explicitBrief: 'Run mcp_metis-config_f40692af_config_read',
+        structuredInput: { target: 'roles', summary: '读取内置角色配置' },
+      }),
+      '读取内置角色配置',
+    )
+    assert.equal(
+      extractToolBrief({
+        name: 'mcp_metis-agents_agent_spawn',
+        mcpServer: 'metis-agents',
+        mcpTool: 'agent_spawn',
+        structuredInput: { role: 'explorer', title: '核验节点列表' },
+      }),
+      '核验节点列表',
+    )
+
+    // Regression (Minor #5): genuine sentence mentioning an mcp_* token is NOT falsely dropped
+    assert.equal(
+      isRedundantToolBrief('Run mcp_github_create_issue to file bug #42', {
+        name: 'mcp_github_create_issue',
+        mcpServer: 'github',
+        mcpTool: 'create_issue',
+      }),
+      false,
     )
   })
 })

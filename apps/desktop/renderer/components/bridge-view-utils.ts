@@ -1,3 +1,4 @@
+import { formatApprovalToolName } from "../bridge/tool-display-utils";
 import type {
   BridgePendingInteractionDto,
   CapabilityPackDto,
@@ -402,7 +403,9 @@ export function mergeBridgePendingInteractions({
       kind: "session_approval",
       source,
       blocking: true,
-      prompt: approval.reason?.trim() || `助手请求执行 ${approval.toolName}`,
+      prompt:
+        approval.reason?.trim() ||
+        `助手请求执行 ${formatApprovalToolName(approval.toolName) || approval.toolName}`,
       impact: approval.command
         ? `准备执行：${approval.command}`
         : source.workTitle

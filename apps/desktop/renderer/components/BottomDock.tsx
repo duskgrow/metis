@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import type { HostElicitationFieldSchema } from "@metis/protocol/runtime";
 import { useMetisBridge } from "../bridge/context";
+import { formatApprovalToolName } from "../bridge/tool-display-utils";
 import type {
   ApprovalDecision,
   ElicitationReplyPayload,
@@ -679,10 +680,10 @@ export function BottomDock({
             className={`dock-title approval${isDestructive ? " destructive" : ""}`}
           >
             <ShieldAlert size={15} />
-            <span>
+            <span title={approval.toolName}>
               {isStrict
-                ? `权限审批 · 严格确认 (${approval.toolName})`
-                : `${isDestructive ? "权限审批 · 高危" : "权限审批 · 写入"} (${approval.toolName})`}
+                ? `权限审批 · 严格确认 (${formatApprovalToolName(approval.toolName) || approval.toolName})`
+                : `${isDestructive ? "权限审批 · 高危" : "权限审批 · 写入"} (${formatApprovalToolName(approval.toolName) || approval.toolName})`}
             </span>
             {isStrict && (
               <span

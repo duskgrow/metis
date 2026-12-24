@@ -101,6 +101,8 @@ export interface SubagentStepPreview {
   summary: string;
   status: "running" | "done" | "error";
   durationMs?: number;
+  mcpServer?: string;
+  mcpTool?: string;
 }
 
 export interface SubagentProgressSummary {

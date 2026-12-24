@@ -2,6 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
 import type { ParsedFileReference } from "../bridge/path-utils";
+import {
+  formatToolDisplayName,
+  isRedundantToolDisplaySubtitle,
+} from "../bridge/tool-display-utils";
 import type {
   MessageItem,
   ReadingDensity,
@@ -166,11 +170,16 @@ export function ToolTimeline({
   };
 
   const activeToolLabel = activeTool
-    ? activeTool.brief?.trim() ||
-      (activeTool.viewPayload?.kind === "execute"
-        ? activeTool.viewPayload.brief?.trim()
+    ? (activeTool.brief?.trim() &&
+      !isRedundantToolDisplaySubtitle(activeTool.brief, activeTool)
+        ? activeTool.brief.trim()
         : undefined) ||
-      activeTool.name
+      (activeTool.viewPayload?.kind === "execute" &&
+      activeTool.viewPayload.brief?.trim() &&
+      !isRedundantToolDisplaySubtitle(activeTool.viewPayload.brief, activeTool)
+        ? activeTool.viewPayload.brief.trim()
+        : undefined) ||
+      formatToolDisplayName(activeTool)
     : "";
   const compactLabel = activeTool
     ? `正在执行 ${activeToolLabel}`
@@ -271,6 +280,7 @@ export function ToolTimeline({
               entry={entry}
               isExpanded={isExpanded}
               onToggle={() => toggleRow(tool.id, isExpanded)}
+              sessions={snapshot?.sessions}
               matchedSubagentSession={matchedSubagentSession}
               childMessages={childMessages}
               onOpenSubagentSession={openSubagent}
@@ -331,6 +341,7 @@ export function ToolTimeline({
         entry={entry}
         isExpanded={isExpanded}
         onToggle={() => toggleRow(tool.id, isExpanded)}
+        sessions={snapshot?.sessions}
         matchedSubagentSession={matchedSubagentSession}
         childMessages={childMessages}
         onOpenSubagentSession={openSubagent}

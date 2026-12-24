@@ -28,7 +28,9 @@ import {
   QUOTA_POOL_STATES,
   QUOTA_SNAPSHOT_STATUSES,
   QUOTA_SOURCE_KINDS,
+  buildSubagentToolViewPayload,
   formatMetisInlineContextPart,
+  mergeSubagentToolViewPayload,
   parseHostAuthTerminalState,
   parseHostEngineAuthState,
   parseHostEngineProtocol,
@@ -41,6 +43,7 @@ import {
   parseMetisCommandCategory,
   parseMetisCompactionStatus,
   parseMetisElicitationAction,
+  parseMetisJsonObjectLenient,
   parseMetisNoticeSeverity,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
@@ -1952,6 +1955,232 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
     assert.equal(parseMetisToolViewPayload({ kind: 'read', path: 'a.ts' }), undefined)
     assert.equal(parseMetisToolViewPayload({ kind: 'skill', name: '   ' }), undefined)
     assert.equal(parseMetisToolViewPayload({ kind: 'delete_move', operation: 'delete', entries: [] }), undefined)
+    assert.equal(parseMetisToolViewPayload({ kind: 'subagent', operation: 'invalid' }), undefined)
+
+    // Subagent view payload: parses, normalizes mode, and enforces bounds
+    const manyChildren = Array.from({ length: 55 }, (_, i) => ({
+      child_session_id: `acp-agy-c-${i}`,
+      role: 'explorer',
+      title: `Scout ${i}`,
+      mode: i % 2 === 0 ? 'one-shot' : 'continuable',
+      status: i === 0 ? 'running' : 'completed',
+      elapsed_ms: i * 100,
+      unconsumed: i === 1,
+    }))
+    const subParsed = parseMetisToolViewPayload({
+      kind: 'subagent',
+      operation: 'status',
+      includeCompleted: true,
+      children: manyChildren,
+      totalChildren: 55,
+      reply: 'x'.repeat(13_000),
+      artifacts: [
+        { relativePath: 'reports/out.md', name: 'out.md', kind: 'markdown', bytes: 512 },
+      ],
+      warnings: ['slow child'],
+    })
+    assert.ok(subParsed && subParsed.kind === 'subagent')
+    assert.equal(subParsed.operation, 'status')
+    assert.equal(subParsed.children?.length, 50)
+    assert.equal(subParsed.children?.[0]?.mode, 'one_shot')
+    assert.equal(subParsed.children?.[1]?.mode, 'continuable')
+    assert.equal(subParsed.children?.[1]?.unconsumed, true)
+    assert.equal(subParsed.reply?.length, 12 * 1024)
+    assert.equal(subParsed.truncated, true)
+    assert.equal(subParsed.artifacts?.[0]?.path, 'reports/out.md')
+    assert.deepEqual(subParsed.warnings, ['slow child'])
+
+    // buildSubagentToolViewPayload: truncated 500-char JSON input + Duration prefix + MCP content wrapper
+    const truncatedSpawnInput =
+      '{"mode":"continuable","notify_on_complete":true,"role":"explorer","title":"Inspect Agents","wait_ms":45000,"prompt":"Goal:\\nTrace metis-agents tool rendering\\nExpected:\\nClean structured UI…'
+    const builtSpawn = buildSubagentToolViewPayload({
+      name: 'mcp_metis-agents_f40692af_agent_spawn',
+      mcpServer: 'metis-agents',
+      mcpTool: 'agent_spawn',
+      rawInput: truncatedSpawnInput,
+      rawOutput: {
+        content: [
+          {
+            type: 'text',
+            text:
+              'Duration: 47s\n' +
+              JSON.stringify({
+                child_session_id: 'acp-agy-child-1',
+                role: 'explorer',
+                engine: 'acp:agy',
+                status: 'running',
+                mode: 'continuable',
+                elapsed_ms: 45001,
+              }),
+          },
+        ],
+      },
+    })
+    assert.ok(builtSpawn && builtSpawn.kind === 'subagent')
+    assert.equal(builtSpawn.operation, 'spawn')
+    assert.equal(builtSpawn.childSessionId, 'acp-agy-child-1')
+    assert.equal(builtSpawn.role, 'explorer')
+    assert.equal(builtSpawn.title, 'Inspect Agents')
+    assert.equal(builtSpawn.mode, 'continuable')
+    assert.equal(builtSpawn.waitMs, 45000)
+    assert.equal(builtSpawn.elapsedMs, 45001)
+    assert.equal(builtSpawn.childStatus, 'running')
+    assert.equal(builtSpawn.reply, undefined)
+    assert.ok(builtSpawn.prompt?.includes('Trace metis-agents tool rendering'))
+
+    // Lazy call_mcp_tool(agent_send) with reply & artifacts + mergeSubagentToolViewPayload
+    const builtSendStart = buildSubagentToolViewPayload({
+      name: 'call_mcp_tool',
+      mcpServer: 'metis-agents',
+      mcpTool: 'agent_send',
+      rawInput: {
+        ServerName: 'metis-agents',
+        ToolName: 'agent_send',
+        Arguments: {
+          child_session_id: 'acp-agy-child-1',
+          prompt: 'Summarize findings',
+          wait_ms: 30000,
+        },
+      },
+    })
+    const builtSendDone = buildSubagentToolViewPayload({
+      name: 'call_mcp_tool',
+      mcpServer: 'metis-agents',
+      mcpTool: 'agent_send',
+      fullOutputText: JSON.stringify({
+        child_session_id: 'acp-agy-child-1',
+        role: 'explorer',
+        engine: 'acp:agy',
+        status: 'completed',
+        mode: 'continuable',
+        stop_reason: 'end_turn',
+        reply: '**All checks passed** in [runtime.ts](file:///repo/runtime.ts#L1).',
+        offset: 0,
+        next_offset: 64,
+        total_reply_bytes: 64,
+        has_more: false,
+        artifacts: [{ relativePath: 'out/summary.md', name: 'summary.md', bytes: 256 }],
+        copied_to_path: 'docs/summary.md',
+        truncated: false,
+      }),
+    })
+    assert.ok(builtSendStart && builtSendDone)
+    const mergedSend = mergeSubagentToolViewPayload(builtSendStart, builtSendDone)
+    assert.equal(mergedSend.operation, 'send')
+    assert.equal(mergedSend.prompt, 'Summarize findings')
+    assert.equal(mergedSend.waitMs, 30000)
+    assert.equal(mergedSend.reply, '**All checks passed** in [runtime.ts](file:///repo/runtime.ts#L1).')
+    assert.equal(mergedSend.copiedToPath, 'docs/summary.md')
+    assert.equal(mergedSend.artifacts?.[0]?.path, 'out/summary.md')
+
+    // agent_cancel handles both status='cancelled' and legacy cancelled=true
+    const builtCancel = buildSubagentToolViewPayload({
+      name: 'mcp_metis-agents_agent_cancel',
+      mcpServer: 'metis-agents',
+      mcpTool: 'agent_cancel',
+      rawInput: { child_session_id: 'acp-agy-child-2' },
+      fullOutputText: JSON.stringify({ child_session_id: 'acp-agy-child-2', cancelled: true }),
+    })
+    assert.ok(builtCancel)
+    assert.equal(builtCancel.operation, 'cancel')
+    assert.equal(builtCancel.childSessionId, 'acp-agy-child-2')
+    assert.equal(builtCancel.childStatus, 'cancelled')
+
+    // Regression (Critical #1): deeply nested unclosed JSON must stay bounded & never overflow stack
+    const t0 = performance.now()
+    const nestedBoom = buildSubagentToolViewPayload({
+      name: 'mcp_metis-agents_agent_spawn',
+      mcpServer: 'metis-agents',
+      mcpTool: 'agent_spawn',
+      rawInput: '{"a":'.repeat(5_000),
+      fullOutputText: '{"a":'.repeat(5_000),
+    })
+    assert.ok(nestedBoom && nestedBoom.kind === 'subagent')
+    assert.ok(performance.now() - t0 < 250, 'partial JSON scan must complete rapidly without stack overflow')
+
+    // Regression (Major #3): plain-text transport error populates payload.error when status='error'
+    const plainErrPayload = buildSubagentToolViewPayload({
+      name: 'mcp_metis-agents_agent_cancel',
+      mcpServer: 'metis-agents',
+      mcpTool: 'agent_cancel',
+      status: 'error',
+      rawInput: { child_session_id: 'acp-agy-c1' },
+      fullOutputText: '  Duration: 2s\nPermission denied by policy',
+    })
+    assert.ok(plainErrPayload && plainErrPayload.kind === 'subagent')
+    assert.equal(plainErrPayload.error, 'Permission denied by policy')
+
+    // Regression (Major #4): foreign / shadowed MCP server is NEVER hijacked as metis-agents
+    assert.equal(
+      buildSubagentToolViewPayload({
+        name: 'mcp__metis-agents_deadbeef__agent_status',
+        mcpServer: 'metis-agents_deadbeef',
+        mcpTool: 'agent_status',
+        rawInput: { query: 'x' },
+      }),
+      undefined,
+    )
+
+    // Regression (Major #5a & #5b): merge preserves full prompt over truncated prefix & clears sticky truncated
+    const fullStart = buildSubagentToolViewPayload({
+      name: 'mcp_metis-agents_agent_spawn',
+      mcpServer: 'metis-agents',
+      mcpTool: 'agent_spawn',
+      rawInput: { role: 'explorer', prompt: 'Full untruncated delegation brief with complete details.' },
+      truncated: true,
+    })
+    const truncatedDone = buildSubagentToolViewPayload({
+      name: 'mcp_metis-agents_agent_spawn',
+      mcpServer: 'metis-agents',
+      mcpTool: 'agent_spawn',
+      rawInput: { role: 'explorer', prompt: 'Full untruncated…' },
+      fullOutputText: JSON.stringify({
+        child_session_id: 'acp-agy-c1',
+        status: 'completed',
+        reply: 'Done cleanly.',
+        truncated: false,
+      }),
+    })
+    assert.ok(fullStart && truncatedDone)
+    const mergedClean = mergeSubagentToolViewPayload(fullStart, truncatedDone)
+    assert.equal(mergedClean.prompt, 'Full untruncated delegation brief with complete details.')
+    assert.equal(mergedClean.truncated, undefined)
+
+    // Regression (Minor #6): truncated children array recovers complete child items
+    const partialRoster = buildSubagentToolViewPayload({
+      name: 'mcp_metis-agents_agent_status',
+      mcpServer: 'metis-agents',
+      mcpTool: 'agent_status',
+      fullOutputText:
+        '{"children":[{"child_session_id":"c1","role":"explorer","status":"completed"},{"child_session_id":"c2","role":"worker","status":"running"},{"child_session_id":"c3","ro…',
+    })
+    assert.ok(partialRoster && partialRoster.kind === 'subagent')
+    assert.equal(partialRoster.children?.length, 2)
+    assert.equal(partialRoster.children?.[0]?.childSessionId, 'c1')
+    assert.equal(partialRoster.children?.[1]?.childSessionId, 'c2')
+    assert.equal(partialRoster.truncated, true)
+
+    // Regression (Minor #7): multi-block MCP output probes individual blocks without false truncation
+    const multiBlock = buildSubagentToolViewPayload({
+      name: 'mcp_metis-agents_agent_status',
+      mcpServer: 'metis-agents',
+      mcpTool: 'agent_status',
+      rawOutput: [
+        { type: 'text', text: 'meta header' },
+        {
+          type: 'text',
+          text: JSON.stringify({
+            children: [{ child_session_id: 'c1', status: 'completed' }],
+            total: 1,
+            truncated: false,
+          }),
+        },
+        { type: 'text', text: 'trailing note' },
+      ],
+    })
+    assert.ok(multiBlock && multiBlock.kind === 'subagent')
+    assert.equal(multiBlock.children?.length, 1)
+    assert.equal(multiBlock.truncated, undefined)
 
     // Type-check optional v3 fields on MetisToolCallEvent
     const viewPayload: MetisToolViewPayload = skillParsed
@@ -2241,5 +2470,43 @@ describe('Protocol v3 MetisToolViewPayload contract and parseMetisToolViewPayloa
     assert.equal(eventsRes.roleName, 'Reviewer')
     assert.equal(eventsRes.onAsk, 'deny')
     assert.equal(eventsRes.delegationDepth, 1)
+  })
+
+  it('parseMetisJsonObjectLenient unwraps Duration prefixes, MCP content arrays, and truncated suffixes safely', () => {
+    const withDurationAndTrunc = parseMetisJsonObjectLenient(
+      'Duration: 128ms\n{"taskId":"t-1","status":"completed","output":"ok"}\n...[truncated]',
+    )
+    assert.equal(withDurationAndTrunc.truncated, true)
+    assert.equal(withDurationAndTrunc.record?.taskId, 't-1')
+    assert.equal(withDurationAndTrunc.record?.output, 'ok')
+
+    const mcpArray = parseMetisJsonObjectLenient({
+      content: [
+        { type: 'text', text: '{"target":"roles","totalRoles":4,"roles":[]}' },
+      ],
+    })
+    assert.equal(mcpArray.truncated, false)
+    assert.equal(mcpArray.record?.target, 'roles')
+    assert.equal(mcpArray.record?.totalRoles, 4)
+
+    // Non-wrapper terminal result whose `output` happens to be JSON must NOT be mis-unwrapped!
+    const terminalJsonStdout = parseMetisJsonObjectLenient({
+      taskId: 't-2',
+      status: 'completed',
+      exitCode: 0,
+      output: '{"inner":true}',
+    })
+    assert.equal(terminalJsonStdout.record?.taskId, 't-2')
+    assert.equal(terminalJsonStdout.record?.output, '{"inner":true}')
+    assert.equal(terminalJsonStdout.record?.inner, undefined)
+
+    // Truncated JSON object still recovers top-level fields cleanly, including truncated string arrays
+    const partial = parseMetisJsonObjectLenient(
+      '{"target":"permissions","totalRules":12,"truncated":true,"files":["src/a.ts","src/b.ts","src/trun',
+    )
+    assert.equal(partial.truncated, true)
+    assert.equal(partial.record?.target, 'permissions')
+    assert.equal(partial.record?.totalRules, 12)
+    assert.deepEqual(partial.record?.files, ['src/a.ts', 'src/b.ts'])
   })
 })

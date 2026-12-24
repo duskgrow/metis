@@ -18,6 +18,7 @@ import type {
   HostQuestionOption,
 } from "@metis/protocol/runtime";
 import type { ParsedFileReference } from "../bridge/path-utils";
+import { formatApprovalToolName } from "../bridge/tool-display-utils";
 import type {
   ApprovalDecision,
   BridgePendingInteractionDto,
@@ -496,9 +497,15 @@ export function PendingEnvelopeCard({
         {item.payload.kind === "approval" && (
           <div className="bridge-approval-box" data-testid="bridge-payload-approval">
             <div className="bridge-approval-meta">
-              <span className="bridge-approval-tool mono">
+              <span
+                className="bridge-approval-tool mono"
+                title={item.payload.toolName}
+              >
                 <Terminal size={11} aria-hidden="true" />
-                <span>{item.payload.toolName}</span>
+                <span>
+                  {formatApprovalToolName(item.payload.toolName) ||
+                    item.payload.toolName}
+                </span>
               </span>
               <span
                 className={`bridge-risk-tag is-${item.payload.riskLevel}`}

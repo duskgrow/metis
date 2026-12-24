@@ -1,5 +1,6 @@
 import {
   MCP_SYNTHETIC_INPUT_KEYS,
+  buildSubagentToolViewPayload,
   classifyMcpSemanticKind,
   classifyMetisToolKind,
   extractToolBrief,
@@ -994,6 +995,17 @@ export function buildStreamingToolViewPayload(
         if (editPayload) return editPayload;
       }
 
+      if (effectiveSemanticKind === "subagent") {
+        const subagentPayload = buildSubagentToolViewPayload({
+          name: resolvedTool ?? name,
+          ...(resolvedServer ? { mcpServer: resolvedServer } : {}),
+          ...(resolvedTool ? { mcpTool: resolvedTool } : {}),
+          status: "running",
+          rawInput: partialJson,
+        });
+        if (subagentPayload) return subagentPayload;
+      }
+
       const rawDisplaySource = isLazyMcp ? (nestedArgFields ?? {}) : topFields;
       const strippedArgs = stripMcpSyntheticInputKeys(rawDisplaySource) ?? {};
       const cleanedArgs: Record<string, unknown> = {};
@@ -1011,6 +1023,16 @@ export function buildStreamingToolViewPayload(
         ...(resolvedServer ? { server: resolvedServer } : {}),
         tool: displayTool,
         ...(argCount > 0 ? { args: cleanedArgs } : {}),
+      });
+    }
+
+    case "subagent": {
+      return buildSubagentToolViewPayload({
+        name: opts?.mcpTool ?? name,
+        ...(opts?.mcpServer ? { mcpServer: opts.mcpServer } : {}),
+        ...(opts?.mcpTool ? { mcpTool: opts.mcpTool } : {}),
+        status: "running",
+        rawInput: partialJson,
       });
     }
 

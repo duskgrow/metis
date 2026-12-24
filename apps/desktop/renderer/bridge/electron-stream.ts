@@ -3,6 +3,7 @@ import {
   isFileModifyingToolName,
   isSubagentDelegationToolName,
   mapDshPermissionPreset,
+  mergeSubagentToolViewPayload,
   type MetisMcpSemanticKind,
   type MetisToolKind,
 } from "@metis/protocol/runtime";
@@ -748,6 +749,9 @@ function mergeStreamingViewPayload(
 ): MetisToolViewPayload | undefined {
   if (!incoming) return existing;
   if (!existing || existing.kind !== incoming.kind) return incoming;
+  if (incoming.kind === "subagent" && existing.kind === "subagent") {
+    return mergeSubagentToolViewPayload(existing, incoming);
+  }
   if (incoming.kind === "execute" && existing.kind === "execute") {
     const mergedBrief = incoming.brief ?? existing.brief;
     const incomingHasOutput =

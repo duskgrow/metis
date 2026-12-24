@@ -1882,3 +1882,359 @@ test("createElectronBridge auto-polls active descendant subagents for live progr
     "expected child polling to stop cleanly once child settles to idle",
   );
 });
+
+test("metis-agents tool calls render semantic views (SubagentDelegationBlock & SubagentManagementCard) without raw JSON or KV dumps", async () => {
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { MetisBridgeContext } = await import("../renderer/bridge/context.tsx");
+  const { ToolTimeline } = await import("../renderer/components/ToolTimeline.tsx");
+
+  const parentId = "acp-agy-parent-render";
+  const child1Id = "acp-agy-child-render-1";
+  const child2Id = "acp-agy-child-render-2";
+  const snap = makeSnapshot({
+    hosts: [makeHost()],
+    sessions: [
+      makeSession(parentId, { provider: "acp:agy", status: "running" }),
+      makeSession(child1Id, {
+        origin: "subagent",
+        parentSessionId: parentId,
+        provider: "acp:agy",
+        status: "idle",
+        hostState: "idle",
+        subagentLabel: "渲染链路排查",
+        subagentName: "explorer",
+        subagentMode: "continuable",
+      }),
+      makeSession(child2Id, {
+        origin: "subagent",
+        parentSessionId: parentId,
+        provider: "acp:agy",
+        status: "running",
+        hostState: "running",
+        subagentLabel: "异步被动唤醒验证",
+        subagentName: "explorer",
+        subagentMode: "one-shot",
+      }),
+    ],
+    activeSessionId: parentId,
+  });
+
+  const wrap = (node: React.ReactElement) =>
+    React.createElement(
+      MetisBridgeContext.Provider,
+      {
+        value: {
+          bridge: {
+            selectSession: async () => {},
+            ensureSessionMessagesLoaded: async () => {},
+          } as unknown as import("../renderer/bridge/types.ts").MetisBridge,
+          snapshot: snap,
+          theme: {
+            mode: "dark" as const,
+            resolved: "dark" as const,
+            setTheme: () => {},
+          },
+        },
+      },
+      node,
+    );
+
+  // 1. agent_spawn async with truncated 500-char inputPreview & raw JSON running output
+  const spawnTool: ToolCallItem = {
+    id: "tc-render-spawn",
+    name: "mcp_metis-agents_agent_spawn",
+    summary: "explorer",
+    status: "done",
+    durationMs: 45_001,
+    toolKind: "subagent",
+    mcpServer: "metis-agents",
+    mcpTool: "agent_spawn",
+    delegatedChildSessionId: child2Id,
+    subagentSessionId: child2Id,
+    inputPreview:
+      '{"mode":"one_shot","notify_on_complete":true,"role":"explorer","title":"异步被动唤醒验证","wait_ms":45000,"prompt":"Goal:\\nVerify reactive wakeup delivery…',
+    outputPreview: JSON.stringify({
+      child_session_id: child2Id,
+      role: "explorer",
+      engine: "acp:agy",
+      status: "running",
+      mode: "one_shot",
+      elapsed_ms: 45_001,
+    }),
+  };
+
+  // 2. agent_send continuable with Markdown reply, artifacts, copied_to_path, and warnings
+  const sendTool: ToolCallItem = {
+    id: "tc-render-send",
+    name: "mcp_metis-agents_agent_send",
+    summary: "explorer",
+    status: "done",
+    durationMs: 1_850,
+    toolKind: "subagent",
+    mcpServer: "metis-agents",
+    mcpTool: "agent_send",
+    delegatedChildSessionId: child1Id,
+    subagentSessionId: child1Id,
+    viewPayload: {
+      kind: "subagent",
+      operation: "send",
+      childSessionId: child1Id,
+      role: "explorer",
+      mode: "continuable",
+      engine: "acp:agy",
+      prompt: "复述默认防抖时间与唤醒来源标记",
+      childStatus: "completed",
+      reply: "默认防抖为 **1_500 ms**，来源标记为 `delegation_wakeup`。",
+      artifacts: [
+        {
+          path: "reports/audit.md",
+          name: "audit.md",
+          kind: "markdown",
+          bytes: 2048,
+        },
+      ],
+      copiedToPath: "docs/audit-copy.md",
+      warnings: ["output truncated slightly"],
+    },
+  };
+
+  // 3. agent_status list mode (roster of 2 children)
+  const statusListTool: ToolCallItem = {
+    id: "tc-render-status-list",
+    name: "mcp_metis-agents_agent_status",
+    summary: "List children",
+    status: "done",
+    durationMs: 18,
+    toolKind: "mcp",
+    mcpServer: "metis-agents",
+    mcpTool: "agent_status",
+    mcpSemanticKind: "subagent",
+    inputPreview: JSON.stringify({ include_completed: true }),
+    outputPreview: JSON.stringify({
+      children: [
+        {
+          child_session_id: child1Id,
+          role: "explorer",
+          engine: "acp:agy",
+          state: "idle",
+          status: "completed",
+          mode: "continuable",
+          title: "渲染链路排查",
+          unconsumed: true,
+        },
+        {
+          child_session_id: child2Id,
+          role: "explorer",
+          engine: "acp:agy",
+          state: "running",
+          status: "running",
+          mode: "one_shot",
+          title: "异步被动唤醒验证",
+          elapsed_ms: 12_300,
+        },
+      ],
+      total: 2,
+      truncated: false,
+    }),
+  };
+
+  // 4. agent_status single-child paginated Markdown reply
+  const statusSingleTool: ToolCallItem = {
+    id: "tc-render-status-single",
+    name: "mcp_metis-agents_f40692af_agent_status",
+    summary: "Inspect child",
+    status: "done",
+    durationMs: 24,
+    toolKind: "mcp",
+    mcpServer: "metis-agents",
+    mcpTool: "agent_status",
+    mcpSemanticKind: "subagent",
+    viewPayload: {
+      kind: "subagent",
+      operation: "status",
+      childSessionId: child1Id,
+      role: "explorer",
+      title: "渲染链路排查",
+      engine: "acp:agy",
+      mode: "continuable",
+      childStatus: "completed",
+      childState: "idle",
+      reply: "- **发现**：[ToolCallCards.tsx](file:///home/duskgrow/project/metis/apps/desktop/renderer/components/ToolCallCards.tsx#L1)",
+      offset: 0,
+      nextOffset: 240,
+      totalReplyBytes: 6701,
+      hasMore: true,
+      truncated: true,
+    },
+  };
+
+  // 5. agent_cancel resolved via sessions lookup
+  const cancelTool: ToolCallItem = {
+    id: "tc-render-cancel",
+    name: "mcp_metis-agents_agent_cancel",
+    summary: "Cancel child",
+    status: "done",
+    durationMs: 11,
+    toolKind: "mcp",
+    mcpServer: "metis-agents",
+    mcpTool: "agent_cancel",
+    mcpSemanticKind: "subagent",
+    inputPreview: JSON.stringify({ child_session_id: child2Id }),
+    outputPreview: JSON.stringify({
+      child_session_id: child2Id,
+      status: "cancelled",
+    }),
+  };
+
+  const html = renderToStaticMarkup(
+    wrap(
+      React.createElement(ToolTimeline, {
+        tools: [spawnTool, sendTool, statusListTool, statusSingleTool, cancelTool],
+        density: "detailed",
+        onSelectSession: () => {},
+        onOpenFile: () => {},
+      }),
+    ),
+  );
+
+  // Semantic cards rendered instead of generic McpToolCard / raw JSON dumps
+  assert.ok(html.includes('data-testid="tool-card-subagent"'));
+  assert.ok(html.includes('data-testid="tool-card-subagent-mgmt"'));
+  assert.equal(html.includes('data-testid="tool-card-mcp"'), false);
+  assert.equal(html.includes('data-testid="tool-kv-table"'), false);
+  assert.equal(html.includes('data-testid="tool-smart-json"'), false);
+  assert.equal(html.includes('"child_session_id"'), false);
+  assert.equal(html.includes('"total_reply_bytes"'), false);
+
+  // agent_spawn recovered truncated prompt & shows clean dispatch status instead of raw JSON
+  assert.ok(html.includes("Verify reactive wakeup delivery"));
+  assert.ok(html.includes("软等待 45s 后仍在后台运行"));
+  assert.ok(html.includes('data-testid="tool-subagent-meta"'));
+
+  // agent_send shows 续聊 cue, 追问消息, Markdown reply, artifacts, copiedToPath, warnings
+  assert.ok(html.includes("续聊"));
+  assert.ok(html.includes("追问消息"));
+  assert.ok(html.includes("<strong>1_500 ms</strong>"));
+  assert.ok(html.includes(">delegation_wakeup</code>"));
+  assert.ok(html.includes('data-testid="tool-subagent-artifacts"'));
+  assert.ok(html.includes("audit.md"));
+  assert.ok(html.includes("docs/audit-copy.md"));
+  assert.ok(html.includes('data-testid="tool-subagent-warnings"'));
+
+  // agent_status list renders human roster with unconsumed indicator & drilldown buttons
+  assert.ok(html.includes("查询子代理"));
+  assert.ok(html.includes("共 2 个 · 1 运行中 · 1 已完成"));
+  assert.ok(html.includes('data-testid="tool-subagent-roster"'));
+  assert.ok(html.includes('data-child-id="acp-agy-child-render-1"'));
+  assert.ok(html.includes('data-child-id="acp-agy-child-render-2"'));
+  assert.ok(html.includes("未读"));
+  assert.ok(html.includes('data-testid="tool-subagent-roster-open"'));
+
+  // agent_status single renders byte range, Markdown reply with clickable file ref, and suppresses built-in MCP origin noise
+  assert.ok(html.includes("查看子代理"));
+  assert.ok(html.includes("0–240 / 6.5 KB"));
+  assert.ok(html.includes("还有后续"));
+  assert.ok(html.includes("<strong>发现</strong>"));
+  assert.equal(html.includes('data-testid="tool-mcp-origin-badge"'), false);
+
+  // agent_cancel resolves session title from sessions & renders clean confirmation
+  assert.ok(html.includes("取消子代理"));
+  assert.ok(html.includes("已取消子代理「explorer · 异步被动唤醒验证」"));
+
+  // Regression (Major #2, #3, #4 & Minor #9a): real delegation statuses, plain-text error on cancel,
+  // foreign MCP server isolation, and zero-byte empty reply suppression
+  const edgeHtml = renderToStaticMarkup(
+    wrap(
+      React.createElement(ToolTimeline, {
+        tools: [
+          {
+            id: "tc-real-statuses",
+            name: "mcp_metis-agents_agent_status",
+            summary: "Roster with real states",
+            status: "done",
+            durationMs: 15,
+            toolKind: "mcp",
+            mcpServer: "metis-agents",
+            mcpTool: "agent_status",
+            mcpSemanticKind: "subagent",
+            outputPreview: JSON.stringify({
+              children: [
+                { child_session_id: "c-perm", role: "worker", status: "waiting_permission", state: "approval" },
+                { child_session_id: "c-ask", role: "planner", status: "waiting_question", state: "question" },
+                { child_session_id: "c-to", role: "explorer", status: "timed_out", state: "error" },
+                { child_session_id: "c-can", role: "reviewer", status: "cancelled", state: "idle" },
+              ],
+              total: 4,
+              truncated: false,
+            }),
+          },
+          {
+            id: "tc-cancel-plain-err",
+            name: "mcp_metis-agents_agent_cancel",
+            summary: "Cancel denied",
+            status: "error",
+            durationMs: 8,
+            toolKind: "mcp",
+            mcpServer: "metis-agents",
+            mcpTool: "agent_cancel",
+            mcpSemanticKind: "subagent",
+            inputPreview: JSON.stringify({ child_session_id: "acp-agy-missing-1" }),
+            outputPreview: "Permission denied by policy",
+          },
+          {
+            id: "tc-empty-bytes",
+            name: "mcp_metis-agents_agent_status",
+            summary: "Running child 0 bytes",
+            status: "done",
+            durationMs: 10,
+            toolKind: "mcp",
+            mcpServer: "metis-agents",
+            mcpTool: "agent_status",
+            mcpSemanticKind: "subagent",
+            viewPayload: {
+              kind: "subagent",
+              operation: "status",
+              childSessionId: child2Id,
+              childStatus: "running",
+              offset: 0,
+              nextOffset: 0,
+              totalReplyBytes: 0,
+            },
+          },
+          {
+            id: "tc-foreign-mcp",
+            name: "mcp__my-crm__agent_status",
+            summary: "CRM status",
+            status: "done",
+            durationMs: 19,
+            toolKind: "mcp",
+            mcpServer: "my-crm",
+            mcpTool: "agent_status",
+            inputPreview: JSON.stringify({ ticket: "CRM-42" }),
+            outputPreview: JSON.stringify({ queue: "open" }),
+          },
+        ],
+        density: "detailed",
+        onSelectSession: () => {},
+        onOpenFile: () => {},
+      }),
+    ),
+  );
+  // Real MetisDelegationService statuses map cleanly & are never counted as 全部已完成
+  assert.ok(edgeHtml.includes("等待授权"));
+  assert.ok(edgeHtml.includes("等待回复"));
+  assert.ok(edgeHtml.includes("已超时"));
+  assert.ok(edgeHtml.includes("已取消"));
+  assert.ok(edgeHtml.includes("2 待处理 · 1 异常 · 1 已停止"));
+  assert.equal(edgeHtml.includes("全部已完成"), false);
+  // Plain-text error surfaces cleanly and NEVER falsely prints 已取消子代理
+  assert.ok(edgeHtml.includes("Permission denied by policy"));
+  assert.equal(edgeHtml.includes("已取消子代理"), false);
+  // Zero-byte empty running child does NOT show spurious "0 B"
+  assert.equal(edgeHtml.includes("0 B"), false);
+  // Foreign MCP server stays on McpToolCard with its raw KV args intact
+  assert.ok(edgeHtml.includes('data-testid="tool-card-mcp"'));
+  assert.ok(edgeHtml.includes("my-crm / "));
+  assert.ok(edgeHtml.includes("CRM-42"));
+});

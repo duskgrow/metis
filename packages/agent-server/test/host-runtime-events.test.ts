@@ -3702,3 +3702,347 @@ test('DshEngineRuntime.emitSubagentUpdate delivers incremental subagent updates 
   assert.equal(quietA.events.length, 0)
   assert.equal(quietA.metaVersion, nextA.metaVersion)
 })
+
+test('normalizeAcpEventsToMetis and normalizeDshEventsToMetis build structured kind=subagent viewPayloads for all metis-agents tools', () => {
+  const longPrompt = `Goal:\nInspect subagent rendering across packages.\n\nContext:\n${'detail '.repeat(120).trim()}`
+  const acpEvents = normalizeAcpEventsToMetis(
+    'acp-agy-parent-view',
+    [
+      {
+        seq: 1,
+        timestamp: 1_000,
+        event: {
+          kind: 'tool_call',
+          sessionId: 'drv-parent',
+          tool: {
+            toolCallId: 'tc-spawn',
+            name: 'mcp_metis-agents_f40692af_agent_spawn',
+            title: 'Spawn scout',
+            kind: 'other',
+            status: 'completed',
+            rawInput: {
+              role: 'explorer',
+              title: 'Scout Rendering',
+              mode: 'continuable',
+              wait_ms: 45_000,
+              prompt: longPrompt,
+            },
+            rawOutput: {
+              content: [
+                {
+                  type: 'text',
+                  text:
+                    'Duration: 47s\n' +
+                    JSON.stringify({
+                      child_session_id: 'acp-agy-child-view-1',
+                      role: 'explorer',
+                      engine: 'acp:agy',
+                      status: 'running',
+                      mode: 'continuable',
+                      elapsed_ms: 45_001,
+                    }),
+                },
+              ],
+            },
+          },
+        },
+      },
+      {
+        seq: 2,
+        timestamp: 2_000,
+        event: {
+          kind: 'tool_call',
+          sessionId: 'drv-parent',
+          tool: {
+            toolCallId: 'tc-status-list',
+            name: 'mcp_metis-agents_f40692af_agent_status',
+            title: 'Check roster',
+            kind: 'other',
+            status: 'completed',
+            rawInput: { include_completed: true },
+            textContent: JSON.stringify({
+              children: [
+                {
+                  child_session_id: 'acp-agy-child-view-1',
+                  role: 'explorer',
+                  engine: 'acp:agy',
+                  state: 'idle',
+                  status: 'completed',
+                  mode: 'continuable',
+                  title: 'Scout Rendering',
+                },
+              ],
+              total: 1,
+              truncated: false,
+            }),
+          },
+        },
+      },
+      {
+        seq: 3,
+        timestamp: 3_000,
+        event: {
+          kind: 'tool_call',
+          sessionId: 'drv-parent',
+          tool: {
+            toolCallId: 'tc-status-single',
+            name: 'mcp_metis-agents_agent_status',
+            title: 'Read reply',
+            kind: 'other',
+            status: 'completed',
+            rawInput: { child_session_id: 'acp-agy-child-view-1', offset: 0, limit_bytes: 240 },
+            textContent: JSON.stringify({
+              child_session_id: 'acp-agy-child-view-1',
+              role: 'explorer',
+              engine: 'acp:agy',
+              state: 'idle',
+              status: 'completed',
+              mode: 'continuable',
+              title: 'Scout Rendering',
+              reply: '### Summary\n- Ready',
+              offset: 0,
+              next_offset: 20,
+              total_reply_bytes: 100,
+              has_more: true,
+              artifacts: [],
+              truncated: true,
+            }),
+          },
+        },
+      },
+      {
+        seq: 4,
+        timestamp: 4_000,
+        event: {
+          kind: 'tool_call',
+          sessionId: 'drv-parent',
+          tool: {
+            toolCallId: 'tc-cancel',
+            name: 'mcp_metis-agents_agent_cancel',
+            title: 'Cancel child',
+            kind: 'other',
+            status: 'completed',
+            rawInput: { child_session_id: 'acp-agy-child-view-1' },
+            textContent: JSON.stringify({
+              child_session_id: 'acp-agy-child-view-1',
+              status: 'cancelled',
+            }),
+          },
+        },
+      },
+    ],
+    () => 5_000,
+    { driverId: 'agy' },
+  )
+
+  assert.equal(acpEvents.length, 4)
+  // 1. agent_spawn preserves full prompt (pre-500-char-truncation) & unwraps Duration + MCP content array
+  assert.ok(acpEvents[0]?.kind === 'tool_call' && acpEvents[0].viewPayload?.kind === 'subagent')
+  assert.equal(acpEvents[0].viewPayload.operation, 'spawn')
+  assert.equal(acpEvents[0].viewPayload.prompt, longPrompt)
+  assert.equal(acpEvents[0].viewPayload.childSessionId, 'acp-agy-child-view-1')
+  assert.equal(acpEvents[0].viewPayload.elapsedMs, 45_001)
+  assert.equal(acpEvents[0].viewPayload.reply, undefined)
+
+  // 2. agent_status list stays toolKind='mcp' with structured kind='subagent' roster viewPayload
+  assert.ok(acpEvents[1]?.kind === 'tool_call' && acpEvents[1].viewPayload?.kind === 'subagent')
+  assert.equal(acpEvents[1].toolKind, 'mcp')
+  assert.equal(acpEvents[1].mcpSemanticKind, 'subagent')
+  assert.equal(acpEvents[1].viewPayload.operation, 'status')
+  assert.equal(acpEvents[1].viewPayload.children?.length, 1)
+  assert.equal(acpEvents[1].viewPayload.children?.[0]?.title, 'Scout Rendering')
+
+  // 3. agent_status single extracts unescaped Markdown reply & pagination
+  assert.ok(acpEvents[2]?.kind === 'tool_call' && acpEvents[2].viewPayload?.kind === 'subagent')
+  assert.equal(acpEvents[2].viewPayload.reply, '### Summary\n- Ready')
+  assert.equal(acpEvents[2].viewPayload.hasMore, true)
+  assert.equal(acpEvents[2].viewPayload.totalReplyBytes, 100)
+
+  // 4. agent_cancel builds structured cancel viewPayload
+  assert.ok(acpEvents[3]?.kind === 'tool_call' && acpEvents[3].viewPayload?.kind === 'subagent')
+  assert.equal(acpEvents[3].viewPayload.operation, 'cancel')
+  assert.equal(acpEvents[3].viewPayload.childStatus, 'cancelled')
+
+  // DSH: running agent_spawn immediately sets isSubagent=true + toolKind='subagent' + structured viewPayload
+  const dshEvents = normalizeDshEventsToMetis('dsh-parent-view', [
+    {
+      seq: 1,
+      timestamp: 1_000,
+      type: 'tool/call',
+      data: {
+        callId: 'dsh-spawn-1',
+        name: 'mcp_metis-agents_agent_spawn',
+        input: { role: 'worker', title: 'Fix Card', prompt: 'Implement subagent card' },
+      },
+    },
+    {
+      seq: 2,
+      timestamp: 2_000,
+      type: 'tool/result',
+      data: {
+        callId: 'dsh-spawn-1',
+        name: 'mcp_metis-agents_agent_spawn',
+        content: JSON.stringify({
+          child_session_id: 'ses-dsh-child-7',
+          role: 'worker',
+          engine: 'dsh',
+          status: 'completed',
+          mode: 'one_shot',
+          reply: 'Fixed rendering.',
+        }),
+      },
+    },
+  ])
+  assert.equal(dshEvents.length, 2)
+  assert.ok(dshEvents[0]?.kind === 'tool_call' && dshEvents[0].viewPayload?.kind === 'subagent')
+  assert.equal(dshEvents[0].isSubagent, true)
+  assert.equal(dshEvents[0].toolKind, 'subagent')
+  assert.equal(dshEvents[0].viewPayload.prompt, 'Implement subagent card')
+  assert.ok(dshEvents[1]?.kind === 'tool_call' && dshEvents[1].viewPayload?.kind === 'subagent')
+  assert.equal(dshEvents[1].viewPayload.prompt, 'Implement subagent card')
+  assert.equal(dshEvents[1].viewPayload.reply, 'Fixed rendering.')
+  assert.equal(dshEvents[1].viewPayload.childSessionId, 'ses-dsh-child-7')
+})
+
+test('built-in Metis MCP events strip redundant Run mcp_* titles and unwrap Duration/truncated envelopes', () => {
+  const events = normalizeAcpEventsToMetis(
+    'acp-agy-mcp-cleanup',
+    [
+      // 1. metis-search/search_files with AGY Duration + truncated JSON + Run mcp_* title
+      {
+        seq: 1,
+        timestamp: 1_000,
+        event: {
+          kind: 'tool_call',
+          sessionId: 'drv-mcp-cleanup',
+          tool: {
+            toolCallId: 'tc-search-files-1',
+            name: 'mcp_metis-search_615bb563_search_files',
+            title: 'Run mcp_metis-search_615bb563_search_files',
+            kind: 'search',
+            status: 'completed',
+            rawInput: {
+              pattern: '*.ts',
+              path: 'packages/protocol',
+              toolSummary: 'Run mcp_metis-search_615bb563_search_files',
+            },
+            rawOutput: [
+              {
+                type: 'text',
+                text:
+                  'Duration: 42ms\n' +
+                  JSON.stringify({
+                    pattern: '*.ts',
+                    path: 'packages/protocol',
+                    files: [
+                      'packages/protocol/src/runtime.ts',
+                      'packages/protocol/src/tool-metadata.ts',
+                    ],
+                    totalMatches: 18,
+                    truncated: true,
+                  }) +
+                  '\n...[truncated]',
+              },
+            ],
+          },
+        },
+      },
+      // 2. metis-terminal/run_command with Duration + truncated JSON envelope
+      {
+        seq: 2,
+        timestamp: 2_000,
+        event: {
+          kind: 'tool_call',
+          sessionId: 'drv-mcp-cleanup',
+          tool: {
+            toolCallId: 'tc-term-run-1',
+            name: 'mcp_metis-terminal_f40692af_run_command',
+            title: 'Run mcp_metis-terminal_f40692af_run_command',
+            kind: 'execute',
+            status: 'completed',
+            rawInput: { command: 'pnpm -v' },
+            rawOutput: [
+              {
+                type: 'text',
+                text:
+                  'Duration: 15ms\n' +
+                  JSON.stringify({
+                    taskId: 't-pnpm',
+                    status: 'completed',
+                    command: 'pnpm -v',
+                    cwd: '/repo/metis',
+                    exitCode: 0,
+                    output: '10.6.0\n',
+                    truncated: false,
+                  }) +
+                  '\n...[truncated]',
+              },
+            ],
+          },
+        },
+      },
+      // 3. metis-config/config_propose extracts `summary` as clean brief and rejects Run mcp_* title
+      {
+        seq: 3,
+        timestamp: 3_000,
+        event: {
+          kind: 'tool_call',
+          sessionId: 'drv-mcp-cleanup',
+          tool: {
+            toolCallId: 'tc-cfg-propose-1',
+            name: 'mcp_metis-config_15ad1173_config_propose',
+            title: 'Run mcp_metis-config_15ad1173_config_propose',
+            kind: 'other',
+            status: 'completed',
+            rawInput: {
+              target: 'env',
+              action: 'upsert',
+              summary: '启用项目 direnv 支持',
+              data: { direnv: { enabled: true } },
+            },
+            textContent: JSON.stringify({
+              applied: true,
+              target: 'env',
+              action: 'upsert',
+              targetLabel: 'env.json',
+              summary: '启用项目 direnv 支持',
+              diff: '--- a/env.json\n+++ b/env.json\n@@ -1 +1 @@\n-"enabled": false\n+"enabled": true\n',
+            }),
+          },
+        },
+      },
+    ],
+    () => 5_000,
+    {
+      driverId: 'agy',
+      knownMcpServers: ['metis-search', 'metis-terminal', 'metis-config'],
+    },
+  )
+
+  assert.equal(events.length, 3)
+
+  const searchEv = events[0]
+  assert.ok(searchEv?.kind === 'tool_call' && searchEv.viewPayload?.kind === 'search')
+  assert.equal(searchEv.mcpServer, 'metis-search')
+  assert.equal(searchEv.mcpTool, 'search_files')
+  assert.equal(searchEv.brief, undefined)
+  assert.equal(searchEv.viewPayload.groups.length, 2)
+  assert.equal(searchEv.viewPayload.totalFiles, 18)
+  assert.equal(searchEv.viewPayload.totalMatches, 0)
+  assert.equal(searchEv.viewPayload.truncated, true)
+
+  const execEv = events[1]
+  assert.ok(execEv?.kind === 'tool_call' && execEv.viewPayload?.kind === 'execute')
+  assert.equal(execEv.mcpServer, 'metis-terminal')
+  assert.equal(execEv.mcpTool, 'run_command')
+  assert.equal(execEv.brief, undefined)
+  assert.equal(execEv.viewPayload.combined, '10.6.0\n')
+  assert.equal(execEv.viewPayload.exitCode, 0)
+  assert.equal(execEv.viewPayload.truncated, true)
+
+  const cfgEv = events[2]
+  assert.ok(cfgEv?.kind === 'tool_call')
+  assert.equal(cfgEv.mcpServer, 'metis-config')
+  assert.equal(cfgEv.mcpTool, 'config_propose')
+  assert.equal(cfgEv.brief, '启用项目 direnv 支持')
+})

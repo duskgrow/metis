@@ -4,6 +4,7 @@ import {
   MUTATION_SLASH_COMMANDS,
   PATCH_LIKE_TOOL_NAMES,
   WRITE_LIKE_TOOL_NAMES,
+  buildSubagentToolViewPayload,
   classifyMcpSemanticKind,
   classifyMetisToolKind,
   extractToolBrief,
@@ -27,6 +28,7 @@ import {
   parseMetisCommandCategory,
   parseMetisCompactionStatus,
   parseMetisElicitationAction,
+  parseMetisJsonObjectLenient,
   parseMetisNoticeSeverity,
   parseMetisPlanEntryPriority,
   parseMetisPlanEntryStatus,
@@ -1321,6 +1323,12 @@ function extractFullOutputText(value: unknown): string | undefined {
     if (direct !== undefined && direct.length > 0) {
       return stripNulBytes(direct)
     }
+    if (Array.isArray(value.content)) {
+      const fromBlocks = extractFullOutputText(value.content)
+      if (fromBlocks !== undefined && fromBlocks.length > 0) {
+        return fromBlocks
+      }
+    }
     try {
       const serialized = JSON.stringify(value)
       if (serialized && serialized !== '{}') return stripNulBytes(serialized)
@@ -1449,6 +1457,7 @@ function parseSearchViewResults(
 } {
   const byFile = new Map<string, Array<{ readonly line?: number; readonly text: string }>>()
   let totalMatches = 0
+  let structuredTotalMatches: number | undefined
   let structuredQuery: string | undefined
   let structuredScope: string | undefined
   let structuredTruncated = false
@@ -1486,6 +1495,10 @@ function parseSearchViewResults(
       structuredScope ??= optStr(source.scope) ?? optStr(source.path)
       if (source.truncated === true) {
         structuredTruncated = true
+      }
+      const reportedTotal = finiteNumber(source.totalMatches ?? source.total_matches)
+      if (reportedTotal !== undefined && reportedTotal >= 0) {
+        structuredTotalMatches = Math.floor(reportedTotal)
       }
       for (const key of ['groups', 'matches', 'results', 'hits', 'items', 'entries', 'files'] as const) {
         if (Array.isArray(source[key])) {
@@ -1549,12 +1562,20 @@ function parseSearchViewResults(
 
   if (!parsedStructured && fullOutputText) {
     const trimmed = fullOutputText.trim()
-    if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
       try {
         const parsed = JSON.parse(trimmed) as unknown
         parsedStructured = ingestStructured(parsed)
       } catch {
         // Fall through to line-based parsing.
+      }
+    } else {
+      const lenient = parseMetisJsonObjectLenient(fullOutputText)
+      if (lenient.record) {
+        parsedStructured = ingestStructured(lenient.record)
+        if (parsedStructured && lenient.truncated) {
+          structuredTruncated = true
+        }
       }
     }
   }
@@ -1636,10 +1657,19 @@ function parseSearchViewResults(
     groups.push({ path, matches: kept })
   }
 
+  const effectiveTotalMatches =
+    totalMatches > 0 && structuredTotalMatches !== undefined
+      ? Math.max(totalMatches, structuredTotalMatches)
+      : totalMatches
+  const effectiveTotalFiles =
+    totalMatches === 0 && structuredTotalMatches !== undefined
+      ? Math.max(totalFiles, structuredTotalMatches)
+      : totalFiles
+
   return {
     groups,
-    totalMatches,
-    totalFiles,
+    totalMatches: effectiveTotalMatches,
+    totalFiles: effectiveTotalFiles,
     truncated: truncated || structuredTruncated,
     ...(structuredQuery ? { query: structuredQuery } : {}),
     ...(structuredScope ? { scope: structuredScope } : {}),
@@ -2204,6 +2234,7 @@ export interface BuildMetisToolViewPayloadInput {
   readonly mcpServer?: string
   readonly mcpTool?: string
   readonly mcpSemanticKind?: MetisMcpSemanticKind
+  readonly delegatedChildSessionId?: string
 }
 
 function passesMcpSemanticViewGate(
@@ -2241,6 +2272,8 @@ function passesMcpSemanticViewGate(
       return payload.questions.length > 0
     case 'skill':
       return payload.name.trim().length > 0
+    case 'subagent':
+      return true
     case 'mcp':
       return false
   }
@@ -2511,40 +2544,27 @@ function buildToolViewPayloadForKind(
 
     case 'execute': {
       let metisTerminalRec: Record<string, unknown> | undefined
+      let metisTerminalTruncatedFromEnvelope = false
+      const isMetisTerminalShape = (candidate: unknown): candidate is Record<string, unknown> =>
+        isRecord(candidate) &&
+        (candidate.taskId !== undefined ||
+          candidate.task_id !== undefined ||
+          candidate.output !== undefined ||
+          candidate.outputTail !== undefined ||
+          candidate.stdout !== undefined ||
+          candidate.stderr !== undefined ||
+          candidate.exitCode !== undefined ||
+          candidate.exit_code !== undefined)
       if (isMetisTerminalMcpServer(mcpServer)) {
-        if (
-          isRecord(rawOutput) &&
-          (rawOutput.taskId !== undefined ||
-            rawOutput.task_id !== undefined ||
-            rawOutput.output !== undefined ||
-            rawOutput.outputTail !== undefined ||
-            rawOutput.stdout !== undefined ||
-            rawOutput.stderr !== undefined ||
-            rawOutput.exitCode !== undefined ||
-            rawOutput.exit_code !== undefined)
-        ) {
-          metisTerminalRec = rawOutput
+        const parsedFromRaw = parseMetisJsonObjectLenient(rawOutput)
+        if (isMetisTerminalShape(parsedFromRaw.record)) {
+          metisTerminalRec = parsedFromRaw.record
+          metisTerminalTruncatedFromEnvelope = parsedFromRaw.truncated
         } else if (fullOutputText) {
-          const trimmed = fullOutputText.trim()
-          if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-            try {
-              const parsed: unknown = JSON.parse(trimmed)
-              if (
-                isRecord(parsed) &&
-                (parsed.taskId !== undefined ||
-                  parsed.task_id !== undefined ||
-                  parsed.output !== undefined ||
-                  parsed.outputTail !== undefined ||
-                  parsed.stdout !== undefined ||
-                  parsed.stderr !== undefined ||
-                  parsed.exitCode !== undefined ||
-                  parsed.exit_code !== undefined)
-              ) {
-                metisTerminalRec = parsed
-              }
-            } catch {
-              // Ignore non-JSON terminal text output.
-            }
+          const parsedFromText = parseMetisJsonObjectLenient(fullOutputText)
+          if (isMetisTerminalShape(parsedFromText.record)) {
+            metisTerminalRec = parsedFromText.record
+            metisTerminalTruncatedFromEnvelope = parsedFromText.truncated
           }
         }
       }
@@ -2585,7 +2605,10 @@ function buildToolViewPayloadForKind(
       let stdout: string | undefined
       let stderr: string | undefined
       let combined: string | undefined
-      let wasTruncated = input.truncated === true || metisTerminalRec?.truncated === true
+      let wasTruncated =
+        input.truncated === true ||
+        metisTerminalRec?.truncated === true ||
+        metisTerminalTruncatedFromEnvelope
 
       if (
         outputSource &&
@@ -2620,7 +2643,7 @@ function buildToolViewPayloadForKind(
           combined = b.text
           if (b.truncated) wasTruncated = true
         }
-      } else if (fullOutputText !== undefined && fullOutputText.length > 0) {
+      } else if (!metisTerminalRec && fullOutputText !== undefined && fullOutputText.length > 0) {
         const b = boundTailWithFlag(fullOutputText, MAX_TOOL_VIEW_EXECUTE_CHARS)
         combined = b.text
         if (b.truncated) wasTruncated = true
@@ -2765,6 +2788,24 @@ function buildToolViewPayloadForKind(
         name: skillName,
         ...(path ? { path } : {}),
         ...(description ? { description } : {}),
+      })
+    }
+
+    case 'subagent': {
+      return buildSubagentToolViewPayload({
+        name: effectiveName,
+        ...(mcpServer ? { mcpServer } : {}),
+        ...(mcpTool ? { mcpTool } : {}),
+        status,
+        ...(summary ? { summary } : {}),
+        ...(input.delegatedChildSessionId
+          ? { delegatedChildSessionId: input.delegatedChildSessionId }
+          : {}),
+        ...(structuredInput ? { structuredInput } : {}),
+        ...(rawInput !== undefined ? { rawInput } : {}),
+        ...(rawOutput !== undefined ? { rawOutput } : {}),
+        ...(fullOutputText !== undefined ? { fullOutputText } : {}),
+        ...(input.truncated === true ? { truncated: true } : {}),
       })
     }
 
@@ -3578,7 +3619,9 @@ export function normalizeAcpEventsToMetis(
           const isBareMetisDelegation =
             !isManagementTool &&
             Boolean(
-              isMetisDelegationMcp || /(?:^|[:/._-])(agent_spawn|agent_send)$/i.test(name.trim()),
+              isMetisDelegationMcp ||
+                ((!mcpServer || isMetisAgentsMcpServer(mcpServer)) &&
+                  /(?:^|[:/._-])(agent_spawn|agent_send)$/i.test(name.trim())),
             )
           const isDelegationNamed =
             !isManagementTool &&
@@ -3698,6 +3741,8 @@ export function normalizeAcpEventsToMetis(
             summary,
             command: effectiveCommand,
             name,
+            ...(mcpServer ? { mcpServer } : {}),
+            ...(mcpTool ? { mcpTool } : {}),
           }) ?? priorCtx?.brief
         const explicitViewPayload = parseMetisToolViewPayload(tool.viewPayload ?? ev.viewPayload)
         const viewPayload =
@@ -3731,6 +3776,7 @@ export function normalizeAcpEventsToMetis(
             ...(mcpServer ? { mcpServer } : {}),
             ...(mcpTool ? { mcpTool } : {}),
             ...(mcpSemanticKind ? { mcpSemanticKind } : {}),
+            ...(delegatedChildSessionId ? { delegatedChildSessionId } : {}),
           })
 
         acpToolContextByCallId.set(callId, {
@@ -4960,6 +5006,26 @@ export function normalizeDshEventsToMetis(
             priorRawInput: priorCtx?.rawInput,
             priorStructuredInput: priorCtx?.structuredInput,
           })
+          const mcpToolLower = mcpTool?.trim().toLowerCase()
+          const isDshManagement =
+            isSubagentManagementToolName(tc.name) ||
+            (isMetisAgentsMcpServer(mcpServer) &&
+              (mcpToolLower === 'agent_status' || mcpToolLower === 'agent_cancel'))
+          const isDshDelegation =
+            !isDshManagement &&
+            Boolean(
+              (isMetisAgentsMcpServer(mcpServer) &&
+                (mcpToolLower === 'agent_spawn' || mcpToolLower === 'agent_send')) ||
+                ((!mcpServer || isMetisAgentsMcpServer(mcpServer)) &&
+                  /(?:^|[:/._-])(agent_spawn|agent_send)$/i.test(tc.name.trim())),
+            )
+          const isAgentSendInput =
+            isDshDelegation &&
+            (mcpToolLower === 'agent_send' || /(?:^|[:/._-])agent_send$/i.test(tc.name.trim()))
+          const delegatedChildSessionId = isAgentSendInput
+            ? extractDelegatedChildIdFromOutput(effectiveStructuredInput, undefined)
+            : undefined
+          const isSubagent = isDshDelegation ? true : undefined
           const forceMcpKind =
             (parsedMcp.isMcp || Boolean(mcpTool)) &&
             !mcpServer &&
@@ -4968,6 +5034,8 @@ export function normalizeDshEventsToMetis(
           const toolKind = classifyMetisToolKind({
             name: tc.name,
             ...(forceMcpKind ? { rawKind: 'mcp' } : {}),
+            ...(isSubagent !== undefined ? { isSubagent } : {}),
+            ...(delegatedChildSessionId ? { delegatedChildSessionId } : {}),
             ...(mcpServer ? { mcpServer } : {}),
           })
           const mcpSemanticKind: MetisMcpSemanticKind | undefined =
@@ -5015,6 +5083,8 @@ export function normalizeDshEventsToMetis(
               structuredInput: briefStructuredInput,
               command,
               name: tc.name,
+              ...(mcpServer ? { mcpServer } : {}),
+              ...(mcpTool ? { mcpTool } : {}),
             }) ?? priorCtx?.brief
           toolContextByCallId.set(tc.callId, {
             ...(effectiveRawInput !== undefined ? { rawInput: effectiveRawInput } : {}),
@@ -5042,6 +5112,7 @@ export function normalizeDshEventsToMetis(
               ...(mcpServer ? { mcpServer } : {}),
               ...(mcpTool ? { mcpTool } : {}),
               ...(mcpSemanticKind ? { mcpSemanticKind } : {}),
+              ...(delegatedChildSessionId ? { delegatedChildSessionId } : {}),
             })
             out.push({
               ...base,
@@ -5061,6 +5132,10 @@ export function normalizeDshEventsToMetis(
               ...(mcpServer ? { mcpServer } : {}),
               ...(mcpTool ? { mcpTool } : {}),
               ...(mcpSemanticKind ? { mcpSemanticKind } : {}),
+              ...(isSubagent !== undefined ? { isSubagent } : {}),
+              ...(delegatedChildSessionId
+                ? { childSessionId: delegatedChildSessionId, delegatedChildSessionId }
+                : {}),
             })
           }
         }
@@ -5122,10 +5197,17 @@ export function normalizeDshEventsToMetis(
             isSubagentManagementToolName(name) ||
             (isMetisAgentsMcpServer(mcpServer) &&
               (mcpToolLower === 'agent_status' || mcpToolLower === 'agent_cancel'))
-          const isAgentSendInput =
+          const isDshDelegation =
             !isDshManagement &&
-            (/(?:^|[:/._-])agent_send$/i.test(name.trim()) ||
-              (isMetisAgentsMcpServer(mcpServer) && mcpToolLower === 'agent_send'))
+            Boolean(
+              (isMetisAgentsMcpServer(mcpServer) &&
+                (mcpToolLower === 'agent_spawn' || mcpToolLower === 'agent_send')) ||
+                ((!mcpServer || isMetisAgentsMcpServer(mcpServer)) &&
+                  /(?:^|[:/._-])(agent_spawn|agent_send)$/i.test(name.trim())),
+            )
+          const isAgentSendInput =
+            isDshDelegation &&
+            (/(?:^|[:/._-])agent_send$/i.test(name.trim()) || mcpToolLower === 'agent_send')
           if (!isDshManagement) {
             const rawDelegatedId =
               optStr(data.delegatedChildSessionId) ??
@@ -5138,6 +5220,7 @@ export function normalizeDshEventsToMetis(
             if (
               data.isSubagent === true ||
               meta?.isSubagent === true ||
+              isDshDelegation ||
               rawDelegatedId !== undefined
             ) {
               isSubagent = true
@@ -5228,6 +5311,8 @@ export function normalizeDshEventsToMetis(
             summary,
             command,
             name,
+            ...(mcpServer ? { mcpServer } : {}),
+            ...(mcpTool ? { mcpTool } : {}),
           }) ?? priorCtx?.brief
         const viewPayload =
           parseMetisToolViewPayload(data.viewPayload ?? meta?.viewPayload) ??
@@ -5250,6 +5335,7 @@ export function normalizeDshEventsToMetis(
             ...(mcpServer ? { mcpServer } : {}),
             ...(mcpTool ? { mcpTool } : {}),
             ...(mcpSemanticKind ? { mcpSemanticKind } : {}),
+            ...(delegatedChildSessionId ? { delegatedChildSessionId } : {}),
           })
         toolContextByCallId.set(callId, {
           ...(effectiveRawInput !== undefined ? { rawInput: effectiveRawInput } : {}),
@@ -5351,11 +5437,19 @@ export function normalizeDshEventsToMetis(
             isSubagentManagementToolName(name) ||
             (isMetisAgentsMcpServer(mcpServer) &&
               (mcpToolLower === 'agent_status' || mcpToolLower === 'agent_cancel'))
-          const isDshDelegation =
+          const isMetisDshDelegation =
             !isDshManagement &&
-            (isSubagentDelegationToolName(name) ||
+            Boolean(
               (isMetisAgentsMcpServer(mcpServer) &&
-                (mcpToolLower === 'agent_spawn' || mcpToolLower === 'agent_send')))
+                (mcpToolLower === 'agent_spawn' || mcpToolLower === 'agent_send')) ||
+                ((!mcpServer || isMetisAgentsMcpServer(mcpServer)) &&
+                  /(?:^|[:/._-])(agent_spawn|agent_send)$/i.test(name.trim())),
+            )
+          const isDshDelegation =
+            !isDshManagement && (isMetisDshDelegation || isSubagentDelegationToolName(name))
+          const isAgentSendResult =
+            isMetisDshDelegation &&
+            (mcpToolLower === 'agent_send' || /(?:^|[:/._-])agent_send$/i.test(name.trim()))
           if (!isDshManagement) {
             const rawDelegatedId =
               optStr(meta?.delegatedChildSessionId) ??
@@ -5363,10 +5457,16 @@ export function normalizeDshEventsToMetis(
               optStr(meta?.childSessionId) ??
               optStr(meta?.sessionId) ??
               optStr(data.childSessionId) ??
-              (isDshDelegation ? extractDelegatedChildIdFromOutput(rawOutput, undefined) : undefined)
+              (isDshDelegation
+                ? (extractDelegatedChildIdFromOutput(rawOutput, undefined) ??
+                  (isAgentSendResult
+                    ? extractDelegatedChildIdFromOutput(priorCtx?.structuredInput, undefined)
+                    : undefined))
+                : undefined)
             if (
               meta?.isSubagent === true ||
               data.isSubagent === true ||
+              isMetisDshDelegation ||
               rawDelegatedId !== undefined
             ) {
               isSubagent = true
@@ -5449,6 +5549,8 @@ export function normalizeDshEventsToMetis(
             summary: priorCtx?.summary,
             command: priorCtx?.command,
             name,
+            ...(mcpServer ? { mcpServer } : {}),
+            ...(mcpTool ? { mcpTool } : {}),
           }) ?? priorCtx?.brief
         const viewPayload =
           parseMetisToolViewPayload(data.viewPayload ?? meta?.viewPayload) ??
@@ -5476,6 +5578,7 @@ export function normalizeDshEventsToMetis(
             ...(mcpServer ? { mcpServer } : {}),
             ...(mcpTool ? { mcpTool } : {}),
             ...(mcpSemanticKind ? { mcpSemanticKind } : {}),
+            ...(delegatedChildSessionId ? { delegatedChildSessionId } : {}),
           })
 
         out.push({

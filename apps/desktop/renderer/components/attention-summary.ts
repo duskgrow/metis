@@ -1,3 +1,4 @@
+import { formatApprovalToolName } from "../bridge/tool-display-utils";
 import type {
   DesktopSnapshot,
   PendingApproval,
@@ -35,7 +36,7 @@ export interface AttentionSummary {
 }
 
 function formatApprovalSummary(approval: PendingApproval): string {
-  const tool = approval.toolName.trim();
+  const tool = formatApprovalToolName(approval.toolName);
   const cmd = approval.command.trim();
   if (tool && cmd) return `${tool}: ${cmd}`;
   if (cmd) return cmd;
@@ -94,7 +95,10 @@ export function findNextPendingAttention(
     if (session?.archived) continue;
     upsert({
       sessionId: approval.sessionId,
-      title: session?.title || approval.toolName || "待审批会话",
+      title:
+        session?.title ||
+        formatApprovalToolName(approval.toolName) ||
+        "待审批会话",
       hostName: session?.hostName || approval.hostName || "本机",
       kind: "approval",
       riskLevel: approval.riskLevel,
@@ -165,7 +169,10 @@ export function buildAttentionSummary(
       key: `${approval.sessionId}:approval`,
       sessionId: approval.sessionId,
       kind: "approval",
-      title: session?.title || approval.toolName || "待审批会话",
+      title:
+        session?.title ||
+        formatApprovalToolName(approval.toolName) ||
+        "待审批会话",
       hostName: session?.hostName || approval.hostName || "本机",
       project: session?.project || approval.cwd || "",
       summary: formatApprovalSummary(approval),

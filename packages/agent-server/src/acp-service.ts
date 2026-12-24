@@ -23,6 +23,7 @@ import {
   isMetisConfigMcpServer,
   isMetisSearchMcpServer,
   isMetisTerminalMcpServer,
+  isRedundantToolBrief,
   isSubagentDelegationToolName,
   isSubagentManagementToolName,
   isSubagentToolName,
@@ -9634,7 +9635,12 @@ export class MetisAcpService implements HostExternalEngineRuntime {
     const isGenericMcpTitle =
       !resolvedTitle ||
       isLazyMcpToolName(resolvedTitle) ||
-      /^mcp\s+tool\b/i.test(resolvedTitle)
+      /^mcp\s+tool\b/i.test(resolvedTitle) ||
+      isRedundantToolBrief(resolvedTitle, {
+        name: effectiveReq.toolName ?? resolvedTitle,
+        ...(parsedMcp.mcpServer ? { mcpServer: parsedMcp.mcpServer } : {}),
+        ...(parsedMcp.mcpTool ? { mcpTool: parsedMcp.mcpTool } : {}),
+      })
     if (parsedMcp.isMcp && parsedMcp.mcpServer && parsedMcp.mcpTool && isGenericMcpTitle) {
       const baseLabel = `${parsedMcp.mcpServer} / ${parsedMcp.mcpTool}`
       resolvedTitle = parsedMcp.toolSummary

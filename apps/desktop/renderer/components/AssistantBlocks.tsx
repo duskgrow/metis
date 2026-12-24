@@ -3,6 +3,10 @@ import { AlertCircle, Layers, Sparkles, Wrench } from "lucide-react";
 import { formatDurationMs } from "@metis/client-core/presentation";
 import { formatTokenCount } from "../bridge/dsh-telemetry";
 import type { ParsedFileReference } from "../bridge/path-utils";
+import {
+  formatToolDisplayName,
+  isRedundantToolDisplaySubtitle,
+} from "../bridge/tool-display-utils";
 import type {
   AssistantBlock,
   MessageItem,
@@ -289,11 +293,19 @@ export function CompactTraceGroup({
   if (isRunning) {
     if (runningTool) {
       const runningLabel =
-        runningTool.brief?.trim() ||
-        (runningTool.viewPayload?.kind === "execute"
-          ? runningTool.viewPayload.brief?.trim()
+        (runningTool.brief?.trim() &&
+        !isRedundantToolDisplaySubtitle(runningTool.brief, runningTool)
+          ? runningTool.brief.trim()
           : undefined) ||
-        runningTool.name;
+        (runningTool.viewPayload?.kind === "execute" &&
+        runningTool.viewPayload.brief?.trim() &&
+        !isRedundantToolDisplaySubtitle(
+          runningTool.viewPayload.brief,
+          runningTool,
+        )
+          ? runningTool.viewPayload.brief.trim()
+          : undefined) ||
+        formatToolDisplayName(runningTool);
       summaryParts.push(`正在执行 ${runningLabel}`);
       if (allTools.length > 1) summaryParts.push(`${allTools.length} 次调用`);
     } else if (hasReasoning) {

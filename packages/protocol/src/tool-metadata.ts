@@ -554,7 +554,8 @@ function toUnderscoredServerPrefix(serverLower: string): string {
   return serverLower.replace(/[-.:/\s]+/g, '_')
 }
 
-function isMetisWorkMcpServer(server: string | undefined): boolean {
+/** Return true when `server` refers to the built-in `metis-work` MCP server. */
+export function isMetisWorkMcpServer(server: string | undefined): boolean {
   const norm = optStr(server)?.toLowerCase()
   if (!norm) return false
   return norm === 'metis-work' || norm === 'metis_work'
@@ -625,7 +626,8 @@ const HASHED_BUILTIN_MCP_TOOL_RE =
   /^(metis[-_](?:work|terminal|search|agents|config))_([0-9a-f]{8})_(.+)$/i
 const LOWER_HEX8_RE = /^[0-9a-f]{8}$/
 
-function isAnyBuiltinMcpServer(server: string | undefined): boolean {
+/** Returns `true` when `server` is one of Metis's built-in capability MCP servers. */
+export function isAnyBuiltinMcpServer(server: string | undefined): boolean {
   return (
     isMetisWorkMcpServer(server) ||
     isMetisTerminalMcpServer(server) ||
@@ -1444,8 +1446,13 @@ export interface ExtractToolBriefInput {
   readonly summary?: unknown
   readonly command?: string
   readonly name?: string
+  readonly mcpServer?: string
+  readonly mcpTool?: string
   readonly maxChars?: number
 }
+
+const GENERIC_TOOL_TITLE_WRAPPER_RE =
+  /^(?:run|running|call|calling|execute|executing|invoke|invoking)\s+(.+)$/i
 
 function sanitizeBriefText(value: unknown, maxChars: number): string | undefined {
   if (typeof value !== 'string') return undefined
@@ -1465,25 +1472,71 @@ function normalizeForComparison(text: string): string {
     .toLowerCase()
 }
 
-function isRedundantWithCommandOrName(
+/**
+ * Returns `true` when `candidate` merely echoes the raw tool name, MCP `server / tool`
+ * identifier, ACP wrapper title (`Run mcp_...` / `Call ...`), or raw shell command.
+ */
+export function isRedundantToolBrief(
   candidate: string,
-  command: string | undefined,
-  name: string | undefined,
+  options: {
+    readonly command?: string
+    readonly name?: string
+    readonly mcpServer?: string
+    readonly mcpTool?: string
+  },
 ): boolean {
   const normCandidate = normalizeForComparison(candidate)
   if (!normCandidate) return true
-  if (name) {
-    const normName = normalizeForComparison(name)
-    const normStripped = normalizeForComparison(stripToolNamespace(name))
-    if (normCandidate === normName || normCandidate === normStripped) {
+
+  const wrapperMatch = GENERIC_TOOL_TITLE_WRAPPER_RE.exec(normCandidate)
+  const unwrappedCandidate = wrapperMatch?.[1] ? normalizeForComparison(wrapperMatch[1]) : normCandidate
+  const candidateForms =
+    unwrappedCandidate !== normCandidate
+      ? [normCandidate, unwrappedCandidate]
+      : [normCandidate]
+
+  const redundantNames = new Set<string>()
+  const addNameForm = (raw: string | undefined): void => {
+    if (!raw) return
+    const norm = normalizeForComparison(raw)
+    if (norm) redundantNames.add(norm)
+    const stripped = normalizeForComparison(stripToolNamespace(raw))
+    if (stripped) redundantNames.add(stripped)
+  }
+
+  addNameForm(options.name)
+  addNameForm(options.mcpTool)
+
+  const normServer = options.mcpServer ? normalizeForComparison(options.mcpServer) : undefined
+  const normTool = options.mcpTool
+    ? normalizeForComparison(stripToolNamespace(options.mcpTool))
+    : undefined
+  if (normServer && normTool) {
+    const serverForms = [normServer, normServer.replace(/-/g, '_')]
+    for (const s of serverForms) {
+      redundantNames.add(`${s} / ${normTool}`)
+      redundantNames.add(`${s}/${normTool}`)
+      redundantNames.add(`${s}:${normTool}`)
+      redundantNames.add(`${s} ${normTool}`)
+      redundantNames.add(`mcp_${s}_${normTool}`)
+      redundantNames.add(`mcp__${s}__${normTool}`)
+      redundantNames.add(`mcp:${s}:${normTool}`)
+      redundantNames.add(`mcp/${s}/${normTool}`)
+    }
+  }
+
+  for (const form of candidateForms) {
+    if (redundantNames.has(form)) return true
+    if (wrapperMatch && /^(?:default_api:)?mcp[_:/]\S+$/.test(form)) {
       return true
     }
   }
-  if (command) {
-    const normCmd = normalizeForComparison(command)
+
+  if (options.command) {
+    const normCmd = normalizeForComparison(options.command)
     if (normCmd && normCandidate === normCmd) return true
-    if (normCmd && name) {
-      const stripped = normalizeForComparison(stripToolNamespace(name))
+    if (normCmd && options.name) {
+      const stripped = normalizeForComparison(stripToolNamespace(options.name))
       if (
         normCandidate === `${stripped}: ${normCmd}` ||
         normCandidate === `${stripped} ${normCmd}`
@@ -1510,13 +1563,20 @@ function isRedundantWithCommandOrName(
 /**
  * Extract a concise human-readable intent/brief description for a tool call from:
  * 1. Explicit `brief` field
- * 2. Structured input `brief` / `description` / `toolSummary` / `ToolSummary`
- * 3. Concise ACP `title` or `summary` when it adds information beyond the raw command & bare tool name
+ * 2. Structured input `brief` / `description` / `toolSummary` / `ToolSummary` / `summary` / `title`
+ * 3. Concise ACP `title` or `summary` when it adds information beyond the raw command & tool identity
  */
 export function extractToolBrief(options: ExtractToolBriefInput): string | undefined {
   const maxChars = options.maxChars ?? DEFAULT_MAX_TOOL_BRIEF_CHARS
+  const redundancyCtx = {
+    ...(options.command ? { command: options.command } : {}),
+    ...(options.name ? { name: options.name } : {}),
+    ...(options.mcpServer ? { mcpServer: options.mcpServer } : {}),
+    ...(options.mcpTool ? { mcpTool: options.mcpTool } : {}),
+  }
+
   const explicit = sanitizeBriefText(options.explicitBrief, maxChars)
-  if (explicit && !isRedundantWithCommandOrName(explicit, options.command, options.name)) {
+  if (explicit && !isRedundantToolBrief(explicit, redundancyCtx)) {
     return explicit
   }
 
@@ -1527,8 +1587,10 @@ export function extractToolBrief(options: ExtractToolBriefInput): string | undef
       sanitizeBriefText(input.description, maxChars) ??
       sanitizeBriefText(input.toolSummary, maxChars) ??
       sanitizeBriefText(input.ToolSummary, maxChars) ??
-      sanitizeBriefText(input.tool_summary, maxChars)
-    if (fromInput && !isRedundantWithCommandOrName(fromInput, options.command, options.name)) {
+      sanitizeBriefText(input.tool_summary, maxChars) ??
+      sanitizeBriefText(input.summary, maxChars) ??
+      sanitizeBriefText(input.title, maxChars)
+    if (fromInput && !isRedundantToolBrief(fromInput, redundancyCtx)) {
       return fromInput
     }
   }
@@ -1539,7 +1601,7 @@ export function extractToolBrief(options: ExtractToolBriefInput): string | undef
     const trimmed = sanitizeBriefText(rawTitle, maxChars)
     if (!trimmed) continue
     if (trimmed.length > 160) continue
-    if (!isRedundantWithCommandOrName(trimmed, options.command, options.name)) {
+    if (!isRedundantToolBrief(trimmed, redundancyCtx)) {
       return trimmed
     }
   }

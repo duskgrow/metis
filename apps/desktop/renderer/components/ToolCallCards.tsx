@@ -22,9 +22,11 @@ import {
   FileText,
   Globe,
   HelpCircle,
+  Layers,
   ListTodo,
   Plug,
   Search,
+  Settings2,
   Sparkles,
   Terminal,
   Trash2,
@@ -35,18 +37,29 @@ import {
   type SubagentPresentationTone,
 } from "@metis/client-core/presentation";
 import {
+  buildSubagentToolViewPayload,
   extractToolBrief,
   extractToolCommand,
+  isAnyBuiltinMcpServer,
   isLazyMcpToolName,
   isMetisAgentsMcpServer,
+  isMetisConfigMcpServer,
+  isMetisSearchMcpServer,
+  isMetisTerminalMcpServer,
+  isMetisWorkMcpServer,
   isSubagentDelegationToolName,
   isSubagentManagementToolName,
   isSubagentToolName as isProtocolSubagentToolName,
   parseMcpToolCall,
+  parseMetisJsonObjectLenient,
   stripMcpSyntheticInputKeys,
   WRITE_LIKE_TOOL_NAMES,
   type MetisToolDiffPreview,
   type MetisToolKind,
+  type MetisToolSubagentArtifact,
+  type MetisToolSubagentChildSummary,
+  type MetisToolSubagentMode,
+  type MetisToolSubagentViewPayload,
   type MetisToolViewPayload,
 } from "@metis/protocol/runtime";
 import {
@@ -66,6 +79,11 @@ import {
   buildDesktopToolViewPayload,
   classifyDesktopToolKind,
 } from "../bridge/tool-call-classifier";
+import {
+  formatToolDisplayName,
+  isRedundantToolDisplaySubtitle,
+  resolveNormalizedMcpIdentity,
+} from "../bridge/tool-display-utils";
 import type {
   MessageItem,
   SessionItem,
@@ -174,6 +192,37 @@ function isNonDrilldownSubagentTool(
   return Boolean(
     isMetisAgentsMcpServer(tool.mcpServer) &&
       (mcpToolLower === "agent_status" || mcpToolLower === "agent_cancel"),
+  );
+}
+
+function isMetisAgentsManagementRenderable(tool: ToolCallItem): boolean {
+  if (tool.viewPayload?.kind === "subagent") {
+    return (
+      tool.viewPayload.operation === "status" ||
+      tool.viewPayload.operation === "cancel"
+    );
+  }
+  // Never hijack an explicit foreign or shadowed MCP server (commit 35f0886 isolation).
+  if (
+    tool.viewPayload?.kind === "mcp" &&
+    tool.viewPayload.server &&
+    !isMetisAgentsMcpServer(tool.viewPayload.server)
+  ) {
+    return false;
+  }
+  if (tool.mcpServer && !isMetisAgentsMcpServer(tool.mcpServer)) {
+    return false;
+  }
+  const mcpToolLower = tool.mcpTool?.trim().toLowerCase();
+  if (
+    isMetisAgentsMcpServer(tool.mcpServer) &&
+    (mcpToolLower === "agent_status" || mcpToolLower === "agent_cancel")
+  ) {
+    return true;
+  }
+  return (
+    (!tool.mcpServer || isMetisAgentsMcpServer(tool.mcpServer)) &&
+    /(?:^|[:/._-])(agent_status|agent_cancel)$/i.test(tool.name.trim())
   );
 }
 
@@ -337,6 +386,191 @@ function extractStringFields(
   return values;
 }
 
+function resolveSubagentViewPayload(
+  tool: ToolCallItem,
+): MetisToolSubagentViewPayload | undefined {
+  if (tool.viewPayload?.kind === "subagent") {
+    return tool.viewPayload;
+  }
+  return buildSubagentToolViewPayload({
+    name: tool.name,
+    ...(tool.mcpServer ? { mcpServer: tool.mcpServer } : {}),
+    ...(tool.mcpTool ? { mcpTool: tool.mcpTool } : {}),
+    status: tool.status,
+    summary: tool.summary,
+    ...(tool.delegatedChildSessionId || tool.subagentSessionId
+      ? {
+          delegatedChildSessionId:
+            tool.delegatedChildSessionId ?? tool.subagentSessionId,
+        }
+      : {}),
+    ...(tool.inputPreview !== undefined ? { rawInput: tool.inputPreview } : {}),
+    ...(tool.outputTail || tool.outputPreview
+      ? { fullOutputText: tool.outputTail ?? tool.outputPreview }
+      : {}),
+  });
+}
+
+function isMetisAgentsOperationPayload(
+  tool: ToolCallItem,
+  payload: MetisToolSubagentViewPayload | undefined,
+): boolean {
+  if (tool.mcpServer && !isMetisAgentsMcpServer(tool.mcpServer)) {
+    return false;
+  }
+  if (isMetisAgentsMcpServer(tool.mcpServer)) return true;
+  if (
+    payload &&
+    (payload.operation === "spawn" ||
+      payload.operation === "send" ||
+      payload.operation === "status" ||
+      payload.operation === "cancel")
+  ) {
+    return true;
+  }
+  return /(?:^|[:/._-])(agent_spawn|agent_send|agent_status|agent_cancel)$/i.test(
+    tool.name.trim(),
+  );
+}
+
+function formatSubagentModeLabel(mode?: MetisToolSubagentMode): string | null {
+  if (mode === "continuable") return "可续聊";
+  if (mode === "one_shot") return "单轮";
+  return null;
+}
+
+function classifySubagentStatusToken(
+  raw?: string,
+): { readonly tone: SubagentPresentationTone; readonly label: string } | null {
+  const norm = raw?.trim().toLowerCase();
+  if (!norm) return null;
+  if (norm === "running" || norm === "in_progress" || norm === "active") {
+    return { tone: "running", label: "运行中" };
+  }
+  if (
+    norm === "waiting_permission" ||
+    norm === "approval" ||
+    norm === "needs_approval"
+  ) {
+    return { tone: "waiting", label: "等待授权" };
+  }
+  if (
+    norm === "waiting_question" ||
+    norm === "question" ||
+    norm === "needs_input"
+  ) {
+    return { tone: "waiting", label: "等待回复" };
+  }
+  if (norm === "waiting" || norm === "blocked") {
+    return { tone: "waiting", label: "待处理" };
+  }
+  if (norm === "timeout" || norm === "timed_out") {
+    return { tone: "error", label: "已超时" };
+  }
+  if (norm === "error" || norm === "failed") {
+    return { tone: "error", label: "出错" };
+  }
+  if (norm === "cancelled" || norm === "canceled") {
+    return { tone: "stopped", label: "已取消" };
+  }
+  if (norm === "stopped") {
+    return { tone: "stopped", label: "已停止" };
+  }
+  if (norm === "completed" || norm === "done" || norm === "idle") {
+    return { tone: "done", label: "已完成" };
+  }
+  return null;
+}
+
+function resolveSubagentChildStatusDisplay(
+  status?: string,
+  state?: string,
+): { readonly tone: SubagentPresentationTone; readonly label: string } {
+  return (
+    classifySubagentStatusToken(status) ??
+    classifySubagentStatusToken(state) ?? {
+      tone: "done",
+      label: status?.trim() || state?.trim() || "未知",
+    }
+  );
+}
+
+function formatSubagentByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatSubagentByteRange(
+  offset?: number,
+  nextOffset?: number,
+  totalBytes?: number,
+): string | null {
+  if (totalBytes === undefined && offset === undefined && nextOffset === undefined) {
+    return null;
+  }
+  if (
+    (totalBytes ?? 0) === 0 &&
+    (offset ?? 0) === 0 &&
+    (nextOffset ?? 0) === 0
+  ) {
+    return null;
+  }
+  if (
+    offset !== undefined &&
+    nextOffset !== undefined &&
+    totalBytes !== undefined
+  ) {
+    if (offset === 0 && nextOffset >= totalBytes) {
+      return formatSubagentByteSize(totalBytes);
+    }
+    return `${offset.toLocaleString()}–${nextOffset.toLocaleString()} / ${formatSubagentByteSize(totalBytes)}`;
+  }
+  if (totalBytes !== undefined) {
+    return formatSubagentByteSize(totalBytes);
+  }
+  if (offset !== undefined && nextOffset !== undefined) {
+    return `${offset.toLocaleString()}–${nextOffset.toLocaleString()} B`;
+  }
+  return null;
+}
+
+function shortSubagentSessionId(id: string): string {
+  const trimmed = id.trim();
+  if (trimmed.length <= 24) return trimmed;
+  return `${trimmed.slice(0, 12)}…${trimmed.slice(-6)}`;
+}
+
+function extractSubagentGoalFirstLine(prompt?: string): string | undefined {
+  if (!prompt) return undefined;
+  const lines = prompt.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    // Skip bare 6-field brief heading lines like "Goal:" or "目标：" so the header shows real intent
+    if (/^(?:#{1,3}\s*)?(?:goal|objective|task|目标|任务)\s*[:：]?\s*$/i.test(line)) {
+      continue;
+    }
+    const stripped = line.replace(/^(?:goal|objective|task|目标|任务)\s*[:：]\s*/i, "").trim();
+    if (stripped) return stripped;
+  }
+  return undefined;
+}
+
+function SubagentMicroDot({ tone }: { tone: SubagentPresentationTone }) {
+  if (tone === "error") {
+    return (
+      <AlertCircle
+        size={12}
+        className="tool-status-danger-icon"
+        aria-hidden="true"
+      />
+    );
+  }
+  return <span className={`tool-micro-dot is-${tone}`} aria-hidden="true" />;
+}
+
 export function matchSubagentChildForTool(
   tool: ToolCallItem,
   parentSession: SessionItem | null | undefined,
@@ -410,9 +644,11 @@ export function matchSubagentChildForTool(
 
   const inputRec = tryParseJsonRecord(tool.inputPreview);
   const outputRec = tryParseJsonRecord(tool.outputPreview);
+  const subagentPayload = resolveSubagentViewPayload(tool);
 
-  // 1. Direct child session ID match in parsed JSON fields or raw preview text
+  // 1. Direct child session ID match in parsed JSON fields, viewPayload, or raw preview text
   const idFields = [
+    ...(subagentPayload?.childSessionId ? [subagentPayload.childSessionId] : []),
     ...extractStringFields(outputRec, [
       "childSessionId",
       "child_session_id",
@@ -457,6 +693,8 @@ export function matchSubagentChildForTool(
 
   // 2. Match by label / name / title / Role (and TypeName as lower-priority fallback)
   const primaryHints = [
+    ...(subagentPayload?.role ? [subagentPayload.role] : []),
+    ...(subagentPayload?.title ? [subagentPayload.title] : []),
     ...extractStringFields(inputRec, [
       "Role",
       "role",
@@ -888,6 +1126,8 @@ function mapViewPayloadToKind(payload?: MetisToolViewPayload): MetisToolKind | n
       return "fetch";
     case "skill":
       return "skill";
+    case "subagent":
+      return "subagent";
     case "mcp":
       return "mcp";
   }
@@ -1580,26 +1820,32 @@ export function extractSubagentPresentation(
   readonly effectiveStatus: "running" | "done" | "error";
   readonly presentation: DesktopSubagentPresentation;
 } {
+  const subagentPayload = resolveSubagentViewPayload(tool);
   const inputRec = tryParseJsonRecord(tool.inputPreview);
-  const roleHint = extractStringFields(inputRec, [
-    "Role",
-    "role",
-    "Label",
-    "label",
-    "Name",
-    "name",
-    "Title",
-    "title",
-    "TypeName",
-    "typeName",
-  ])[0];
-  const goalHint = extractStringFields(inputRec, [
-    "Prompt",
-    "prompt",
-    "task",
-    "description",
-    "goal",
-  ])[0];
+  const roleHint =
+    subagentPayload?.role ||
+    extractStringFields(inputRec, [
+      "Role",
+      "role",
+      "Label",
+      "label",
+      "Name",
+      "name",
+      "Title",
+      "title",
+      "TypeName",
+      "typeName",
+    ])[0] ||
+    subagentPayload?.title;
+  const goalHint =
+    subagentPayload?.prompt ||
+    extractStringFields(inputRec, [
+      "Prompt",
+      "prompt",
+      "task",
+      "description",
+      "goal",
+    ])[0];
 
   const summary = tool.summary?.trim() ?? "";
   let summaryTitle: string | undefined;
@@ -1622,9 +1868,12 @@ export function extractSubagentPresentation(
       ? summary
       : "子代理");
 
-  const firstLineGoal = goalHint
-    ? goalHint.split(/\r?\n/)[0]?.trim()
-    : undefined;
+  const payloadTitleGoal =
+    subagentPayload?.title &&
+    subagentPayload.title.toLowerCase() !== title.toLowerCase()
+      ? subagentPayload.title
+      : undefined;
+  const firstLineGoal = extractSubagentGoalFirstLine(goalHint);
   const normalizedSummaryGoal =
     summary &&
     summary.toLowerCase() !== title.toLowerCase() &&
@@ -1633,7 +1882,7 @@ export function extractSubagentPresentation(
       ? summary
       : undefined;
 
-  const rawGoal = firstLineGoal || normalizedSummaryGoal;
+  const rawGoal = payloadTitleGoal || firstLineGoal || normalizedSummaryGoal;
   const goal =
     rawGoal && rawGoal.length > 140 ? `${rawGoal.slice(0, 139)}…` : rawGoal;
 
@@ -1642,6 +1891,7 @@ export function extractSubagentPresentation(
     matchedSubagent?.id ||
     tool.delegatedChildSessionId?.trim() ||
     tool.subagentSessionId?.trim() ||
+    subagentPayload?.childSessionId ||
     undefined;
 
   const presentation = deriveDesktopSubagentPresentation({
@@ -1695,7 +1945,17 @@ export function formatSubagentProgressSubtitle(
       ? [...tool.nestedToolCalls].reverse().find((c) => c.status === "running")
       : undefined;
     if (activeNested) {
-      return activeNested.brief?.trim() || activeNested.summary || activeNested.name;
+      const nestedBrief =
+        activeNested.brief?.trim() &&
+        !isRedundantToolDisplaySubtitle(activeNested.brief, activeNested)
+          ? activeNested.brief.trim()
+          : undefined;
+      const nestedSummary =
+        activeNested.summary?.trim() &&
+        !isRedundantToolDisplaySubtitle(activeNested.summary, activeNested)
+          ? activeNested.summary.trim()
+          : undefined;
+      return nestedBrief || nestedSummary || formatToolDisplayName(activeNested);
     }
     return undefined;
   };
@@ -2228,10 +2488,20 @@ function StructuredFallbackIo({
   tool: ToolCallItem;
   onOpenFile?: (target: ParsedFileReference) => void;
 }) {
-  const inputRecord = useMemo(
-    () => tryParseJsonRecord(tool.inputPreview),
-    [tool.inputPreview],
-  );
+  const inputRecord = useMemo(() => {
+    const rawRec =
+      tryParseJsonRecord(tool.inputPreview) ??
+      parseMetisJsonObjectLenient(tool.inputPreview).record;
+    if (!rawRec) return undefined;
+    const parsed = parseMcpToolCall({
+      name: tool.name,
+      structuredInput: rawRec,
+      explicitServer: tool.mcpServer,
+      explicitTool: tool.mcpTool,
+    });
+    const candidate = parsed.isLazyCall ? parsed.unwrappedInput : rawRec;
+    return stripMcpSyntheticInputKeys(candidate) ?? {};
+  }, [tool.inputPreview, tool.name, tool.mcpServer, tool.mcpTool]);
   const outputText = tool.outputTail || tool.outputPreview;
 
   return (
@@ -2242,7 +2512,7 @@ function StructuredFallbackIo({
           args={inputRecord}
           onOpenFile={onOpenFile}
         />
-      ) : tool.inputPreview ? (
+      ) : inputRecord === undefined && tool.inputPreview ? (
         <ToolIoBlock
           label="参数"
           text={tool.inputPreview}
@@ -2540,26 +2810,10 @@ function parseMcpDisplay(tool: ToolCallItem): {
   readonly server?: string;
   readonly toolName: string;
 } {
-  if (
-    tool.viewPayload?.kind === "mcp" &&
-    tool.viewPayload.tool &&
-    !isLazyMcpToolName(tool.viewPayload.tool)
-  ) {
-    const server = tool.viewPayload.server ?? tool.mcpServer;
-    return {
-      ...(server ? { server } : {}),
-      toolName: tool.viewPayload.tool,
-    };
-  }
-  const parsed = parseMcpToolCall({
-    name: tool.name,
-    rawInput: tool.inputPreview,
-    explicitServer: tool.mcpServer,
-    explicitTool: tool.mcpTool,
-  });
+  const identity = resolveNormalizedMcpIdentity(tool);
   return {
-    ...(parsed.mcpServer ? { server: parsed.mcpServer } : {}),
-    toolName: parsed.mcpTool || tool.name,
+    ...(identity.server ? { server: identity.server } : {}),
+    toolName: identity.toolName,
   };
 }
 
@@ -2571,7 +2825,7 @@ function McpOriginBadge({
   toolName?: string;
 }) {
   const trimmed = server?.trim();
-  if (!trimmed) return null;
+  if (!trimmed || isAnyBuiltinMcpServer(trimmed)) return null;
   const title = toolName?.trim()
     ? `MCP · ${trimmed} / ${toolName.trim()}`
     : `MCP · ${trimmed}`;
@@ -2803,9 +3057,28 @@ function SearchToolView({
         : `${totalFiles} 个文件`
       : null;
 
+  const searchIdentity = useMemo(
+    () => resolveNormalizedMcpIdentity(tool),
+    [tool],
+  );
+  const searchVerb = (() => {
+    if (isMetisSearchMcpServer(searchIdentity.server)) {
+      const lower = searchIdentity.toolName.trim().toLowerCase();
+      if (lower === "search_files") return "查找文件";
+      if (lower === "search_content") return "搜索内容";
+    }
+    return "搜索";
+  })();
+  const fallbackSearchSubject =
+    (tool.brief && !isRedundantToolDisplaySubtitle(tool.brief, tool)
+      ? tool.brief.trim()
+      : undefined) ??
+    (tool.summary && !isRedundantToolDisplaySubtitle(tool.summary, tool)
+      ? tool.summary.trim()
+      : undefined);
   const subjectText = query
     ? `“${query}”`
-    : payload?.scope || tool.summary?.trim() || tool.name;
+    : payload?.scope || fallbackSearchSubject || "";
   const hasGroups = Boolean(payload && payload.groups.length > 0);
   const hasDetail = Boolean(
     hasGroups ||
@@ -2840,8 +3113,10 @@ function SearchToolView({
             {inlineChevron}
             <ToolStatusDot status={tool.status} />
             <KindStrokeIcon kind="search" size={12} status={tool.status} />
-            <span className="tool-verb">搜索</span>
-            <span className="tool-search-query mono">{subjectText}</span>
+            <span className="tool-verb">{searchVerb}</span>
+            {subjectText && (
+              <span className="tool-search-query mono">{subjectText}</span>
+            )}
             {payload?.scope && query && (
               <span className="tool-inline-hint mono">{payload.scope}</span>
             )}
@@ -2942,8 +3217,7 @@ function SearchToolView({
         </div>
       ) : payload &&
         payload.groups.length === 0 &&
-        tool.status === "done" &&
-        !tool.outputPreview ? (
+        tool.status === "done" ? (
         <div className="tool-empty-note">未找到匹配结果</div>
       ) : (
         <StructuredFallbackIo tool={tool} onOpenFile={onOpenFile} />
@@ -3610,23 +3884,49 @@ export function TerminalToolCard({
   }, [tool]);
 
   const parsedInput = useMemo(
-    () => tryParseJsonRecord(tool.inputPreview),
+    () =>
+      tryParseJsonRecord(tool.inputPreview) ??
+      parseMetisJsonObjectLenient(tool.inputPreview).record ??
+      null,
     [tool.inputPreview],
   );
+  const metisTerminalEnvelope = useMemo(() => {
+    if (!isMetisTerminalMcpServer(tool.mcpServer)) return undefined;
+    for (const candidate of [tool.outputTail, tool.outputPreview]) {
+      if (!candidate) continue;
+      const parsed = parseMetisJsonObjectLenient(candidate).record;
+      if (
+        parsed &&
+        (parsed.taskId !== undefined ||
+          parsed.task_id !== undefined ||
+          parsed.output !== undefined ||
+          parsed.outputTail !== undefined ||
+          parsed.stdout !== undefined ||
+          parsed.stderr !== undefined ||
+          parsed.exitCode !== undefined ||
+          parsed.exit_code !== undefined ||
+          parsed.totalBytes !== undefined)
+      ) {
+        return parsed;
+      }
+    }
+    return undefined;
+  }, [tool.mcpServer, tool.outputTail, tool.outputPreview]);
   const explicitCommandText = useMemo(
     () => extractExplicitTerminalCommand(tool, payload, parsedInput),
     [tool, payload, parsedInput],
   );
   const briefText = useMemo(() => {
     const explicitBrief =
-      tool.brief?.trim() ||
-      (payload?.brief?.trim() || undefined);
+      tool.brief?.trim() || (payload?.brief?.trim() || undefined);
     return extractToolBrief({
       explicitBrief,
       structuredInput: parsedInput ?? undefined,
       ...(explicitCommandText ? { summary: tool.summary } : {}),
       command: explicitCommandText,
       name: tool.name,
+      ...(tool.mcpServer ? { mcpServer: tool.mcpServer } : {}),
+      ...(tool.mcpTool ? { mcpTool: tool.mcpTool } : {}),
     });
   }, [
     tool.brief,
@@ -3635,9 +3935,15 @@ export function TerminalToolCard({
     explicitCommandText,
     tool.summary,
     tool.name,
+    tool.mcpServer,
+    tool.mcpTool,
   ]);
+  const nonRedundantSummary =
+    tool.summary && !isRedundantToolDisplaySubtitle(tool.summary, tool)
+      ? tool.summary.trim()
+      : "";
   const commandText =
-    explicitCommandText ?? (briefText ? "" : tool.summary?.trim() || tool.name);
+    explicitCommandText ?? (briefText ? "" : nonRedundantSummary);
   const isStreamingExec = Boolean(tool.streaming || tool.status === "running");
 
   const hasSplitStreams = Boolean(
@@ -3658,11 +3964,17 @@ export function TerminalToolCard({
     ? (payload?.stdout ?? "")
     : hasOnlyStderr
       ? ""
-      : (payload?.stdout ??
-        payload?.combined ??
-        tool.outputTail ??
-        tool.outputPreview ??
-        "");
+      : payload?.stdout !== undefined
+        ? payload.stdout
+        : payload?.combined !== undefined
+          ? payload.combined
+          : metisTerminalEnvelope
+            ? typeof metisTerminalEnvelope.output === "string"
+              ? metisTerminalEnvelope.output
+              : typeof metisTerminalEnvelope.outputTail === "string"
+                ? metisTerminalEnvelope.outputTail
+                : ""
+            : (tool.outputTail ?? tool.outputPreview ?? "");
   const stderrRawOutput =
     hasSplitStreams || hasOnlyStderr ? (payload?.stderr ?? "") : "";
 
@@ -3705,12 +4017,41 @@ export function TerminalToolCard({
   }, [hasSplitStreams, hasOnlyStderr, primaryRawOutput, stderrRawOutput]);
 
   const effectiveExitCode = tool.exitCode ?? payload?.exitCode;
+  const termEnvelopeStatus =
+    typeof metisTerminalEnvelope?.status === "string"
+      ? metisTerminalEnvelope.status.trim().toLowerCase()
+      : undefined;
+  const termEnvelopeSignal =
+    typeof metisTerminalEnvelope?.signal === "string"
+      ? metisTerminalEnvelope.signal.trim()
+      : undefined;
+  const isBackgroundRunning = Boolean(
+    termEnvelopeStatus === "running" ||
+      (parsedInput?.background === true &&
+        tool.status === "done" &&
+        termEnvelopeStatus === undefined &&
+        effectiveExitCode === undefined),
+  );
+  const bgTaskId =
+    typeof metisTerminalEnvelope?.taskId === "string"
+      ? metisTerminalEnvelope.taskId.trim()
+      : undefined;
   const nonZeroExit =
     effectiveExitCode !== undefined && effectiveExitCode !== 0
       ? `exit ${effectiveExitCode}`
-      : tool.status === "error"
-        ? "ERR"
-        : null;
+      : termEnvelopeStatus === "timed_out" || termEnvelopeStatus === "timeout"
+        ? "已超时"
+        : termEnvelopeStatus === "killed" ||
+            termEnvelopeStatus === "cancelled" ||
+            termEnvelopeStatus === "canceled"
+          ? termEnvelopeSignal
+            ? `已终止 (${termEnvelopeSignal})`
+            : "已终止"
+          : termEnvelopeStatus === "failed" ||
+              termEnvelopeStatus === "error" ||
+              tool.status === "error"
+            ? "ERR"
+            : null;
   const hasOutput = stdoutLines.length > 0 || stderrLines.length > 0;
   const hasDetail = Boolean(
     hasOutput ||
@@ -3755,7 +4096,7 @@ export function TerminalToolCard({
               >
                 {briefText}
               </span>
-            ) : (
+            ) : commandText ? (
               <span
                 className="tool-terminal-cmd mono"
                 data-testid="tool-terminal-cmd"
@@ -3763,13 +4104,20 @@ export function TerminalToolCard({
               >
                 <span className="tool-terminal-prompt">$</span> {commandText}
               </span>
+            ) : (
+              <span className="tool-verb" title={tool.name}>
+                {formatToolDisplayName(tool)}
+              </span>
             )}
             <McpOriginBadge server={tool.mcpServer} toolName={tool.mcpTool} />
           </span>
           <span className="tool-spine-row-meta mono tnum">
+            {isBackgroundRunning && !nonZeroExit && (
+              <span className="tool-inline-metric">后台运行</span>
+            )}
             {nonZeroExit ? (
               <span className="tool-exit-inline">{nonZeroExit}</span>
-            ) : tool.status === "done" ? (
+            ) : tool.status === "done" && !isBackgroundRunning ? (
               <Check
                 size={11}
                 className="tool-status-done-icon"
@@ -3882,7 +4230,13 @@ export function TerminalToolCard({
         </>
       ) : (
         <div className="tool-terminal-empty mono">
-          {tool.status === "running" ? "正在执行命令…" : "（无输出）"}
+          {tool.status === "running"
+            ? "正在执行命令…"
+            : isBackgroundRunning
+              ? bgTaskId
+                ? `命令已在后台启动（任务 ${bgTaskId.slice(0, 8)}，暂无输出）`
+                : "命令已在后台启动（暂无输出）"
+              : "（无输出）"}
         </div>
       )}
     </CollapsibleSpineBlock>
@@ -3911,15 +4265,43 @@ function SubagentStepItem({
   }, [nestedTool]);
   const nestedExecLines = useMemo(() => {
     if (nestedPayload?.kind !== "execute") return [];
-    const raw =
+    let raw =
       nestedPayload.combined ??
       nestedPayload.stdout ??
-      nestedPayload.stderr ??
-      nestedTool?.outputTail ??
-      nestedTool?.outputPreview ??
-      "";
+      nestedPayload.stderr;
+    if (raw === undefined) {
+      const candidate = nestedTool?.outputTail ?? nestedTool?.outputPreview ?? "";
+      if (candidate && isMetisTerminalMcpServer(nestedTool?.mcpServer)) {
+        const env = parseMetisJsonObjectLenient(candidate).record;
+        if (
+          env &&
+          (env.taskId !== undefined ||
+            env.task_id !== undefined ||
+            env.output !== undefined ||
+            env.outputTail !== undefined ||
+            env.exitCode !== undefined ||
+            env.exit_code !== undefined)
+        ) {
+          raw =
+            typeof env.output === "string"
+              ? env.output
+              : typeof env.outputTail === "string"
+                ? env.outputTail
+                : "";
+        } else {
+          raw = candidate;
+        }
+      } else {
+        raw = candidate;
+      }
+    }
     return raw ? parseAnsiText(raw) : [];
-  }, [nestedPayload, nestedTool?.outputPreview, nestedTool?.outputTail]);
+  }, [
+    nestedPayload,
+    nestedTool?.mcpServer,
+    nestedTool?.outputPreview,
+    nestedTool?.outputTail,
+  ]);
   const nestedDiffRows = useMemo(() => {
     if (nestedPayload?.kind !== "edit") return [];
     return buildDualGutterDiffRows(nestedPayload);
@@ -3932,6 +4314,43 @@ function SubagentStepItem({
         nestedTool.inputPreview ||
         nestedTool.outputPreview ||
         nestedTool.outputTail),
+  );
+
+  const stepIdentityInput = useMemo(
+    () => ({
+      name: step.name,
+      ...(step.mcpServer ?? nestedTool?.mcpServer
+        ? { mcpServer: step.mcpServer ?? nestedTool?.mcpServer }
+        : {}),
+      ...(step.mcpTool ?? nestedTool?.mcpTool
+        ? { mcpTool: step.mcpTool ?? nestedTool?.mcpTool }
+        : {}),
+      ...(nestedTool?.inputPreview
+        ? { inputPreview: nestedTool.inputPreview }
+        : {}),
+      ...(nestedTool?.viewPayload
+        ? { viewPayload: nestedTool.viewPayload }
+        : {}),
+    }),
+    [
+      step.name,
+      step.mcpServer,
+      step.mcpTool,
+      nestedTool?.mcpServer,
+      nestedTool?.mcpTool,
+      nestedTool?.inputPreview,
+      nestedTool?.viewPayload,
+    ],
+  );
+  const stepDisplayName = useMemo(
+    () => formatToolDisplayName(stepIdentityInput),
+    [stepIdentityInput],
+  );
+  const showStepSummary = Boolean(
+    step.summary &&
+      step.summary.trim().toLowerCase() !==
+        stepDisplayName.trim().toLowerCase() &&
+      !isRedundantToolDisplaySubtitle(step.summary, stepIdentityInput),
   );
 
   const rowContent = (
@@ -3955,8 +4374,10 @@ function SubagentStepItem({
         <span className="tool-micro-dot is-done" aria-hidden="true" />
       )}
       <KindStrokeIcon kind={step.toolKind} size={11} status={step.status} />
-      <span className="tool-subagent-step-name mono">{step.name}</span>
-      {step.summary && step.summary !== step.name && (
+      <span className="tool-subagent-step-name mono" title={step.name}>
+        {stepDisplayName}
+      </span>
+      {showStepSummary && (
         <span className="tool-subagent-step-summary">{step.summary}</span>
       )}
       {step.durationMs !== undefined &&
@@ -4012,10 +4433,306 @@ function SubagentStepItem({
               lines={nestedExecLines}
               onOpenFile={onOpenFile}
             />
+          ) : nestedPayload?.kind === "search" ? (
+            nestedPayload.groups.length > 0 ? (
+              <div className="tool-search-groups">
+                {nestedPayload.groups.map((group) => (
+                  <div key={group.path} className="tool-search-group">
+                    <div className="tool-search-file-head">
+                      {onOpenFile ? (
+                        <button
+                          type="button"
+                          className="tool-search-file-link mono"
+                          data-testid="tool-file-link"
+                          data-file-ref={group.path}
+                          title={`打开文件 ${group.path}`}
+                          onClick={() => onOpenFile({ rawPath: group.path })}
+                        >
+                          {group.path}
+                        </button>
+                      ) : (
+                        <span className="tool-search-file-name mono">
+                          {group.path}
+                        </span>
+                      )}
+                      {group.matches.length > 0 && (
+                        <span className="tool-inline-hint mono tnum">
+                          {group.matches.length}
+                        </span>
+                      )}
+                    </div>
+                    {group.matches.length > 0 && (
+                      <div className="tool-search-matches">
+                        {group.matches.slice(0, 6).map((m, idx) => (
+                          <div
+                            key={`${group.path}:${m.line ?? idx}:${idx}`}
+                            className="tool-search-match-row"
+                          >
+                            {m.line !== undefined && (
+                              <span className="tool-search-line-no mono tnum">
+                                L{m.line}
+                              </span>
+                            )}
+                            <span className="tool-search-match-text mono">
+                              {renderHighlightedSearchMatchText(
+                                m.text,
+                                nestedPayload.query,
+                              )}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : nestedTool.status === "done" ? (
+              <div className="tool-empty-note">未找到匹配结果</div>
+            ) : nestedTool.status === "running" ? (
+              <div className="tool-empty-note">搜索中…</div>
+            ) : (
+              <StructuredFallbackIo tool={nestedTool} onOpenFile={onOpenFile} />
+            )
+          ) : nestedPayload?.kind === "subagent" && nestedPayload.reply ? (
+            <SubagentReplyViewer
+              label="子代理回复"
+              text={nestedPayload.reply}
+              onOpenFile={onOpenFile}
+            />
           ) : (
             <StructuredFallbackIo tool={nestedTool} onOpenFile={onOpenFile} />
           )}
         </div>
+      )}
+    </div>
+  );
+}
+
+function SubagentReplyViewer({
+  label = "结果摘要",
+  text,
+  onOpenFile,
+}: {
+  label?: string;
+  text: string;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
+  const { copied, copy } = useTransientCopied();
+  const prettyJson = useMemo(() => tryPrettyJson(text), [text]);
+
+  if (prettyJson !== null) {
+    return (
+      <SmartResultViewer label={label} text={text} onOpenFile={onOpenFile} />
+    );
+  }
+
+  return (
+    <div className="tool-smart-result" data-testid="tool-subagent-reply">
+      <div className="tool-io-head">
+        <span className="tool-io-label">{label}</span>
+        <span className="tool-io-actions">
+          <button
+            type="button"
+            className={`tool-io-action-btn ${copied ? "copied" : ""}`.trim()}
+            onClick={() => copy(text)}
+            aria-label={`复制${label}`}
+            title={`复制${label}`}
+          >
+            {copied ? <Check size={11} /> : <Copy size={11} />}
+            <span>{copied ? "已复制" : "复制"}</span>
+          </button>
+        </span>
+      </div>
+      <div className="tool-smart-markdown-body">
+        <MarkdownBody content={text} compact onOpenFile={onOpenFile} />
+      </div>
+    </div>
+  );
+}
+
+function SubagentArtifactsSection({
+  artifacts,
+  copiedToPath,
+  onOpenFile,
+}: {
+  artifacts?: readonly MetisToolSubagentArtifact[];
+  copiedToPath?: string;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
+  const hasArtifacts = Boolean(artifacts && artifacts.length > 0);
+  if (!hasArtifacts && !copiedToPath) return null;
+
+  const copiedFileRef =
+    copiedToPath && onOpenFile ? parseStructuredPathValue(copiedToPath) : null;
+
+  return (
+    <div className="tool-subagent-artifacts" data-testid="tool-subagent-artifacts">
+      {hasArtifacts && artifacts && (
+        <div className="tool-subagent-artifact-group">
+          <span className="tool-io-label">产物</span>
+          <div className="tool-subagent-artifact-list">
+            {artifacts.map((art, idx) => {
+              const ref = onOpenFile ? parseStructuredPathValue(art.path) : null;
+              const metaParts = [
+                art.kind || art.mimeType || null,
+                art.bytes !== undefined ? formatSubagentByteSize(art.bytes) : null,
+              ].filter(Boolean);
+              return (
+                <div
+                  key={`${art.path}-${idx}`}
+                  className="tool-subagent-artifact-row"
+                >
+                  {ref && onOpenFile ? (
+                    <button
+                      type="button"
+                      className="tool-io-file-link mono"
+                      data-file-ref={ref.rawPath}
+                      title={formatToolFileRefTitle(ref)}
+                      onClick={() => onOpenFile(ref)}
+                    >
+                      {art.name || art.path}
+                    </button>
+                  ) : (
+                    <span className="tool-subagent-artifact-path mono">
+                      {art.name || art.path}
+                    </span>
+                  )}
+                  {metaParts.length > 0 && (
+                    <span className="tool-subagent-artifact-meta mono tnum">
+                      {metaParts.join(" · ")}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      {copiedToPath && (
+        <div className="tool-subagent-copied-row">
+          <span className="tool-io-label">已镜像至</span>
+          {copiedFileRef && onOpenFile ? (
+            <button
+              type="button"
+              className="tool-io-file-link mono"
+              data-file-ref={copiedFileRef.rawPath}
+              title={formatToolFileRefTitle(copiedFileRef)}
+              onClick={() => onOpenFile(copiedFileRef)}
+            >
+              {copiedToPath}
+            </button>
+          ) : (
+            <span className="tool-subagent-artifact-path mono">
+              {copiedToPath}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SubagentWarningsSection({
+  warnings,
+}: {
+  warnings?: readonly string[];
+}) {
+  if (!warnings || warnings.length === 0) return null;
+  return (
+    <div className="tool-subagent-warnings" data-testid="tool-subagent-warnings">
+      {warnings.map((warn, idx) => (
+        <div key={`${idx}-${warn.slice(0, 24)}`} className="tool-subagent-warning-row">
+          <AlertCircle size={11} aria-hidden="true" />
+          <span>{warn}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function SubagentDelegationMetaRow({
+  payload,
+  onOpenFile,
+}: {
+  payload?: MetisToolSubagentViewPayload;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
+  if (!payload) return null;
+  const modeLabel = formatSubagentModeLabel(payload.mode);
+  const waitLabel =
+    payload.wait === true
+      ? payload.timeoutMs
+        ? `同步等待（超时 ${formatToolDuration(payload.timeoutMs)}）`
+        : "同步等待"
+      : payload.waitMs !== undefined && payload.waitMs > 0
+        ? `软等待 ${formatToolDuration(payload.waitMs)}`
+        : payload.operation === "spawn" && payload.notifyOnComplete !== false
+          ? "异步派发"
+          : null;
+  const items: string[] = [];
+  if (payload.role) items.push(`角色 ${payload.role}`);
+  if (modeLabel) items.push(modeLabel);
+  if (payload.engine) items.push(payload.engine);
+  if (payload.model) items.push(payload.model);
+  if (waitLabel) items.push(waitLabel);
+
+  const outputPathRef =
+    payload.outputPath && onOpenFile
+      ? parseStructuredPathValue(payload.outputPath)
+      : null;
+
+  if (items.length === 0 && !payload.cwd && !payload.outputPath) return null;
+
+  return (
+    <div className="tool-subagent-meta-row" data-testid="tool-subagent-meta">
+      {items.map((item, idx) => (
+        <span key={`${item}-${idx}`} className="tool-subagent-meta-pair">
+          {idx > 0 && (
+            <span className="tool-subagent-meta-sep" aria-hidden="true">
+              ·
+            </span>
+          )}
+          <span className="tool-subagent-meta-item mono tnum">{item}</span>
+        </span>
+      ))}
+      {payload.cwd && (
+        <span className="tool-subagent-meta-pair">
+          {items.length > 0 && (
+            <span className="tool-subagent-meta-sep" aria-hidden="true">
+              ·
+            </span>
+          )}
+          <span
+            className="tool-subagent-meta-item mono"
+            title={`工作目录：${payload.cwd}`}
+          >
+            {pathBaseName(payload.cwd) || payload.cwd}
+          </span>
+        </span>
+      )}
+      {payload.outputPath && (
+        <span className="tool-subagent-meta-pair">
+          {(items.length > 0 || payload.cwd) && (
+            <span className="tool-subagent-meta-sep" aria-hidden="true">
+              ·
+            </span>
+          )}
+          {outputPathRef && onOpenFile ? (
+            <button
+              type="button"
+              className="tool-io-file-link mono"
+              data-file-ref={outputPathRef.rawPath}
+              title={`输出镜像：${payload.outputPath}`}
+              onClick={() => onOpenFile(outputPathRef)}
+            >
+              {pathBaseName(payload.outputPath) || payload.outputPath}
+            </button>
+          ) : (
+            <span className="tool-subagent-meta-item mono">
+              {payload.outputPath}
+            </span>
+          )}
+        </span>
       )}
     </div>
   );
@@ -4046,6 +4763,11 @@ export function SubagentDelegationBlock({
 }) {
   const resolvedSession =
     matchedSubagentSession ?? matchedSubagent?.session ?? null;
+  const subagentPayload = useMemo(
+    () => resolveSubagentViewPayload(tool),
+    [tool],
+  );
+  const isMetisAgents = isMetisAgentsOperationPayload(tool, subagentPayload);
   const pres = extractSubagentPresentation(tool, matchedSubagent, {
     session: resolvedSession,
     nowMs: now(),
@@ -4155,15 +4877,97 @@ export function SubagentDelegationBlock({
     if (projectedChild.finalSummary) {
       return projectedChild.finalSummary;
     }
+    if (subagentPayload?.reply?.trim()) {
+      return subagentPayload.reply.trim();
+    }
+    // For metis-agents JSON envelopes without a reply (e.g. async dispatch returning
+    // { status: "running", mode: "one_shot" }), never dump the raw JSON envelope.
+    if (isMetisAgents) {
+      return null;
+    }
     if (!tool.outputPreview?.trim()) return null;
     const trimmed = tool.outputPreview.trim();
     return trimmed.length > 600 ? `${trimmed.slice(0, 599)}…` : trimmed;
-  }, [canonical.isActive, projectedChild.finalSummary, tool.outputPreview]);
+  }, [
+    canonical.isActive,
+    projectedChild.finalSummary,
+    subagentPayload?.reply,
+    isMetisAgents,
+    tool.outputPreview,
+  ]);
+
+  const effectiveDelegationError = useMemo(() => {
+    if (subagentPayload?.error?.trim()) return subagentPayload.error.trim();
+    if (tool.status === "error") {
+      const raw = (tool.outputTail ?? tool.outputPreview)?.trim();
+      if (raw) return raw;
+    }
+    return undefined;
+  }, [subagentPayload?.error, tool.status, tool.outputTail, tool.outputPreview]);
+
+  const dispatchStatusNote = useMemo(() => {
+    if (!isMetisAgents || !subagentPayload) return null;
+    if (outcomeExcerpt || effectiveDelegationError) return null;
+    const childStat = subagentPayload.childStatus?.toLowerCase();
+    if (childStat === "running") {
+      if (subagentPayload.elapsedMs !== undefined && subagentPayload.elapsedMs > 0) {
+        return `软等待 ${formatToolDuration(subagentPayload.elapsedMs)} 后仍在后台运行`;
+      }
+      const modeLabel = formatSubagentModeLabel(subagentPayload.mode);
+      const notifyHint =
+        subagentPayload.notifyOnComplete === false ? "" : "，完成后将自动回传";
+      return modeLabel
+        ? `已派发后台执行（${modeLabel}）${notifyHint}`
+        : `已派发后台执行${notifyHint}`;
+    }
+    if (childStat === "cancelled" || childStat === "canceled") {
+      return "子代理已取消";
+    }
+    return null;
+  }, [isMetisAgents, subagentPayload, outcomeExcerpt, effectiveDelegationError]);
+
+  const replyRangeNote = useMemo(() => {
+    if (!subagentPayload) return null;
+    if (
+      subagentPayload.totalReplyBytes === undefined &&
+      !subagentPayload.hasMore &&
+      !subagentPayload.truncated
+    ) {
+      return null;
+    }
+    const showRange = Boolean(
+      subagentPayload.hasMore ||
+        subagentPayload.truncated ||
+        (subagentPayload.offset !== undefined && subagentPayload.offset > 0),
+    );
+    if (!showRange) return null;
+    const rangeStr = formatSubagentByteRange(
+      subagentPayload.offset,
+      subagentPayload.nextOffset,
+      subagentPayload.totalReplyBytes,
+    );
+    const parts = [
+      rangeStr ? `回复区间 ${rangeStr}` : null,
+      subagentPayload.hasMore ? "还有后续" : null,
+      subagentPayload.truncated ? "已截断" : null,
+    ].filter(Boolean);
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }, [subagentPayload]);
+
+  const hasStructuredSubagentDetail = Boolean(
+    isMetisAgents ||
+      effectiveDelegationError ||
+      dispatchStatusNote ||
+      subagentPayload?.artifacts?.length ||
+      subagentPayload?.copiedToPath ||
+      subagentPayload?.warnings?.length,
+  );
 
   const hasDetail = Boolean(
     peekSteps.length > 0 ||
       pres.fullPrompt ||
       outcomeExcerpt ||
+      hasStructuredSubagentDetail ||
       tool.inputPreview ||
       tool.outputPreview ||
       pres.targetSessionId,
@@ -4176,9 +4980,14 @@ export function SubagentDelegationBlock({
       peekSteps.length === 0 &&
       !pres.fullPrompt &&
       !outcomeExcerpt &&
+      !dispatchStatusNote &&
+      !subagentPayload?.error &&
       !tool.inputPreview &&
       !tool.outputPreview,
   );
+
+  const promptSectionLabel =
+    subagentPayload?.operation === "send" ? "追问消息" : "委派任务";
 
   return (
     <CollapsibleSpineBlock
@@ -4212,22 +5021,11 @@ export function SubagentDelegationBlock({
                 size={12}
                 status={pres.effectiveStatus}
               />
-              {canonical.tone === "running" ? (
-                <span className="tool-micro-dot is-running" aria-hidden="true" />
-              ) : canonical.tone === "waiting" ? (
-                <span className="tool-micro-dot is-waiting" aria-hidden="true" />
-              ) : canonical.tone === "error" ? (
-                <AlertCircle
-                  size={12}
-                  className="tool-status-danger-icon"
-                  aria-hidden="true"
-                />
-              ) : canonical.tone === "stopped" ? (
-                <span className="tool-micro-dot is-stopped" aria-hidden="true" />
-              ) : (
-                <span className="tool-micro-dot is-done" aria-hidden="true" />
-              )}
+              <SubagentMicroDot tone={canonical.tone} />
               <span className="tool-subagent-title">{pres.title}</span>
+              {subagentPayload?.operation === "send" && (
+                <span className="tool-subagent-op-cue">续聊</span>
+              )}
               <span
                 className={`tool-subagent-status-text is-${canonical.tone}`}
                 data-testid="tool-subagent-status"
@@ -4272,9 +5070,14 @@ export function SubagentDelegationBlock({
         </>
       )}
     >
+      <SubagentDelegationMetaRow
+        payload={subagentPayload}
+        onOpenFile={onOpenFile}
+      />
+
       {pres.fullPrompt && (
         <div className="tool-subagent-prompt">
-          <span className="tool-io-label">委派任务</span>
+          <span className="tool-io-label">{promptSectionLabel}</span>
           <div className="tool-subagent-prompt-text">
             {pres.fullPrompt.length > 320
               ? `${pres.fullPrompt.slice(0, 319)}…`
@@ -4296,21 +5099,46 @@ export function SubagentDelegationBlock({
         </div>
       )}
 
+      {effectiveDelegationError && (
+        <div className="tool-subagent-error" data-testid="tool-subagent-error">
+          <AlertCircle size={12} aria-hidden="true" />
+          <span>{effectiveDelegationError}</span>
+        </div>
+      )}
+
       {outcomeExcerpt && (
         <div className="tool-subagent-outcome">
-          <SmartResultViewer
+          <SubagentReplyViewer
             label="结果摘要"
             text={outcomeExcerpt}
             onOpenFile={onOpenFile}
           />
+          {replyRangeNote && (
+            <div className="tool-inline-hint mono tnum">{replyRangeNote}</div>
+          )}
         </div>
       )}
+
+      {dispatchStatusNote && (
+        <div className="tool-subagent-note" data-testid="tool-subagent-note">
+          {dispatchStatusNote}
+        </div>
+      )}
+
+      <SubagentArtifactsSection
+        artifacts={subagentPayload?.artifacts}
+        copiedToPath={subagentPayload?.copiedToPath}
+        onOpenFile={onOpenFile}
+      />
+
+      <SubagentWarningsSection warnings={subagentPayload?.warnings} />
 
       {waitingChildHydration && (
         <div className="tool-subagent-loading">正在加载子代理过程…</div>
       )}
 
       {!waitingChildHydration &&
+        !hasStructuredSubagentDetail &&
         peekSteps.length === 0 &&
         !pres.fullPrompt &&
         !outcomeExcerpt && (
@@ -4331,6 +5159,551 @@ export function SubagentDelegationBlock({
             </button>
           </div>
         )}
+    </CollapsibleSpineBlock>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * 6b. Subagent Management Semantic View (agent_status / agent_cancel)
+ * ------------------------------------------------------------------------- */
+export function SubagentManagementCard({
+  tool,
+  isExpanded,
+  onToggle,
+  sessions,
+  onOpenSubagentSession,
+  onOpenFile,
+}: {
+  tool: ToolCallItem;
+  isExpanded: boolean;
+  onToggle: () => void;
+  sessions?: readonly SessionItem[];
+  onOpenSubagentSession?: (childSessionId: string) => void;
+  onOpenFile?: (target: ParsedFileReference) => void;
+}) {
+  const payload = useMemo(() => resolveSubagentViewPayload(tool), [tool]);
+  const { server, toolName } = parseMcpDisplay(tool);
+  const effectiveServer =
+    server ?? (isMetisAgentsMcpServer(tool.mcpServer) ? "metis-agents" : undefined);
+  const operation =
+    payload?.operation === "cancel" ||
+    /(?:^|[:/._-])agent_cancel$/i.test(tool.mcpTool ?? tool.name)
+      ? "cancel"
+      : "status";
+  const badgeToolName =
+    effectiveServer === "metis-agents"
+      ? operation === "cancel"
+        ? "agent_cancel"
+        : "agent_status"
+      : (tool.mcpTool ?? toolName);
+
+  const sessionById = useMemo(() => {
+    const map = new Map<string, SessionItem>();
+    for (const s of sessions ?? []) {
+      map.set(s.id, s);
+    }
+    return map;
+  }, [sessions]);
+
+  const isListMode =
+    operation === "status" &&
+    (payload?.children !== undefined || !payload?.childSessionId);
+
+  const singleChildId = payload?.childSessionId;
+  const singleSession = singleChildId ? sessionById.get(singleChildId) : undefined;
+  const singleRole =
+    payload?.role ||
+    singleSession?.subagentName?.trim() ||
+    undefined;
+  const singleTitle =
+    payload?.title ||
+    singleSession?.subagentLabel?.trim() ||
+    singleSession?.title?.trim() ||
+    undefined;
+  const singleTargetLabel = (() => {
+    if (singleRole && singleTitle && singleRole.toLowerCase() !== singleTitle.toLowerCase()) {
+      return `${singleRole} · ${singleTitle}`;
+    }
+    if (singleTitle) return singleTitle;
+    if (singleRole) return singleRole;
+    if (singleChildId) return shortSubagentSessionId(singleChildId);
+    return undefined;
+  })();
+
+  const actionVerb = (() => {
+    if (operation === "cancel") return "取消子代理";
+    if (isListMode) {
+      return tool.status === "running" && payload?.waitMs
+        ? "等待子代理完成"
+        : "查询子代理";
+    }
+    return tool.status === "running" && payload?.waitMs
+      ? "等待子代理"
+      : "查看子代理";
+  })();
+
+  const singleStatusInfo =
+    payload?.childStatus || payload?.childState
+      ? resolveSubagentChildStatusDisplay(payload.childStatus, payload.childState)
+      : null;
+
+  const effectiveError = useMemo(() => {
+    if (payload?.error?.trim()) return payload.error.trim();
+    if (tool.status === "error") {
+      const raw = (tool.outputTail ?? tool.outputPreview)?.trim();
+      if (raw) return raw;
+    }
+    return undefined;
+  }, [payload?.error, tool.status, tool.outputTail, tool.outputPreview]);
+
+  const listSummary = useMemo(() => {
+    if (!isListMode) return undefined;
+    const list = payload?.children;
+    if (!list) {
+      if (tool.status === "running") {
+        return payload?.waitMs
+          ? `等待更新（最长 ${formatToolDuration(payload.waitMs)}）`
+          : "查询中…";
+      }
+      if (effectiveError) return effectiveError;
+      return tool.brief && !isRedundantToolDisplaySubtitle(tool.brief, tool)
+        ? tool.brief.trim()
+        : undefined;
+    }
+    const total = payload.totalChildren ?? list.length;
+    if (total === 0) {
+      return payload.includeCompleted === false ? "暂无运行中子代理" : "暂无子代理";
+    }
+    let runningCount = 0;
+    let waitingCount = 0;
+    let errorCount = 0;
+    let stoppedCount = 0;
+    let doneCount = 0;
+    for (const child of list) {
+      const info = resolveSubagentChildStatusDisplay(child.status, child.state);
+      if (info.tone === "running") runningCount += 1;
+      else if (info.tone === "waiting") waitingCount += 1;
+      else if (info.tone === "error") errorCount += 1;
+      else if (info.tone === "stopped") stoppedCount += 1;
+      else doneCount += 1;
+    }
+    const breakdown: string[] = [];
+    if (waitingCount > 0) breakdown.push(`${waitingCount} 待处理`);
+    if (runningCount > 0) breakdown.push(`${runningCount} 运行中`);
+    if (errorCount > 0) breakdown.push(`${errorCount} 异常`);
+    if (stoppedCount > 0) breakdown.push(`${stoppedCount} 已停止`);
+    if (
+      doneCount > 0 &&
+      runningCount === 0 &&
+      waitingCount === 0 &&
+      errorCount === 0 &&
+      stoppedCount === 0 &&
+      list.length === total
+    ) {
+      breakdown.push("全部已完成");
+    } else if (doneCount > 0) {
+      breakdown.push(`${doneCount} 已完成`);
+    }
+    return breakdown.length > 0
+      ? `共 ${total} 个 · ${breakdown.join(" · ")}`
+      : `共 ${total} 个`;
+  }, [isListMode, payload, tool.status, tool.brief, effectiveError]);
+
+  const headerSubject = useMemo(() => {
+    if (isListMode) return listSummary;
+    const parts: string[] = [];
+    if (singleTargetLabel) parts.push(singleTargetLabel);
+    if (operation === "cancel") {
+      if (tool.status === "error" || effectiveError) {
+        parts.push("取消失败");
+      } else if (tool.status === "running") {
+        parts.push("正在取消…");
+      } else {
+        parts.push("已取消");
+      }
+    } else if (tool.status === "error" || effectiveError) {
+      parts.push("查询失败");
+    } else if (singleStatusInfo) {
+      parts.push(singleStatusInfo.label);
+    } else if (tool.status === "running") {
+      parts.push(
+        payload?.waitMs
+          ? `等待 ${formatToolDuration(payload.waitMs)}`
+          : "查询中…",
+      );
+    }
+    return (
+      parts.join(" · ") ||
+      (tool.brief && !isRedundantToolDisplaySubtitle(tool.brief, tool)
+        ? tool.brief.trim()
+        : undefined)
+    );
+  }, [
+    isListMode,
+    listSummary,
+    singleTargetLabel,
+    operation,
+    tool.status,
+    tool.brief,
+    effectiveError,
+    payload?.waitMs,
+    singleStatusInfo,
+  ]);
+
+  const singleRangeCompact = useMemo(() => {
+    if (isListMode || operation !== "status" || !payload) return null;
+    return formatSubagentByteRange(
+      payload.offset,
+      payload.nextOffset,
+      payload.totalReplyBytes,
+    );
+  }, [isListMode, operation, payload]);
+
+  const queryMetaItems = useMemo(() => {
+    if (!payload) return [];
+    const items: string[] = [];
+    if (isListMode && payload.includeCompleted === true) {
+      items.push("包含已完成");
+    }
+    if (payload.waitMs !== undefined && payload.waitMs > 0) {
+      items.push(`最长等待 ${formatToolDuration(payload.waitMs)}`);
+    }
+    if (!isListMode && payload.limitBytes !== undefined) {
+      items.push(`单次上限 ${formatSubagentByteSize(payload.limitBytes)}`);
+    }
+    return items;
+  }, [payload, isListMode]);
+
+  const hasDetail = Boolean(
+    payload?.children !== undefined ||
+      payload?.reply ||
+      effectiveError ||
+      payload?.artifacts?.length ||
+      payload?.copiedToPath ||
+      payload?.warnings?.length ||
+      singleChildId ||
+      queryMetaItems.length > 0 ||
+      tool.status === "running" ||
+      tool.status === "error",
+  );
+
+  const renderRosterRow = (child: MetisToolSubagentChildSummary) => {
+    const info = resolveSubagentChildStatusDisplay(child.status, child.state);
+    const matched = sessionById.get(child.childSessionId);
+    const rowRole = child.role || matched?.subagentName?.trim();
+    const rowTitle =
+      child.title ||
+      matched?.subagentLabel?.trim() ||
+      matched?.title?.trim() ||
+      shortSubagentSessionId(child.childSessionId);
+    const modeLabel = formatSubagentModeLabel(child.mode);
+    const metaParts = [
+      modeLabel,
+      child.engine || null,
+      child.elapsedMs !== undefined && child.elapsedMs > 0
+        ? formatToolDuration(child.elapsedMs)
+        : null,
+    ].filter(Boolean);
+
+    return (
+      <div
+        key={child.childSessionId}
+        className="tool-subagent-roster-row"
+        data-testid="tool-subagent-roster-row"
+        data-child-id={child.childSessionId}
+      >
+        <span className="tool-subagent-roster-main">
+          <SubagentMicroDot tone={info.tone} />
+          {rowRole && (
+            <span className="tool-subagent-roster-role mono">{rowRole}</span>
+          )}
+          <span className="tool-subagent-roster-title" title={rowTitle}>
+            {rowTitle}
+          </span>
+          <span className={`tool-subagent-status-text is-${info.tone}`}>
+            {info.label}
+          </span>
+          {child.unconsumed && (
+            <span className="tool-subagent-unconsumed">未读</span>
+          )}
+        </span>
+        <span className="tool-subagent-roster-right">
+          {metaParts.length > 0 && (
+            <span className="tool-subagent-roster-meta mono tnum">
+              {metaParts.join(" · ")}
+            </span>
+          )}
+          {onOpenSubagentSession && (
+            <button
+              type="button"
+              className="tool-subagent-link-btn"
+              data-testid="tool-subagent-roster-open"
+              title={`进入子会话「${rowTitle}」`}
+              aria-label={`进入子会话「${rowTitle}」`}
+              onClick={() => onOpenSubagentSession(child.childSessionId)}
+            >
+              <span>进入</span>
+              <ArrowUpRight size={11} aria-hidden="true" />
+            </button>
+          )}
+        </span>
+      </div>
+    );
+  };
+
+  return (
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      className="tool-spine-item tool-intent-subagent-mgmt"
+      headerClassName="tool-spine-head"
+      bodyClassName="tool-spine-indent tool-subagent-mgmt-body"
+      testId="tool-card-subagent-mgmt"
+      bodyTestId="tool-subagent-mgmt-body"
+      dataToolKind="subagent"
+      dataStatus={tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <>
+          <button
+            type="button"
+            className="tool-spine-row-btn"
+            data-stream-nav-item="true"
+            data-stream-disclosure={hasDetail ? "true" : undefined}
+            aria-expanded={hasDetail ? open : undefined}
+            disabled={!hasDetail}
+            title={stuck ? "点击回到顶部" : undefined}
+            onClick={onHeaderClick}
+          >
+            <span className="tool-spine-row-main">
+              {inlineChevron}
+              <ToolStatusDot status={tool.status} />
+              <KindStrokeIcon kind="subagent" size={12} status={tool.status} />
+              <span className="tool-verb">{actionVerb}</span>
+              {headerSubject && (
+                <span className="tool-subagent-mgmt-subject">
+                  {headerSubject}
+                </span>
+              )}
+              {effectiveServer && (
+                <McpOriginBadge
+                  server={effectiveServer}
+                  toolName={badgeToolName}
+                />
+              )}
+            </span>
+            <span className="tool-spine-row-meta mono tnum">
+              {singleRangeCompact && (
+                <span className="tool-subagent-range-inline">
+                  {singleRangeCompact}
+                </span>
+              )}
+              {tool.status === "error" && (
+                <span className="tool-exit-inline">ERR</span>
+              )}
+              {tool.status !== "running" && tool.durationMs > 0 && (
+                <span className="tool-duration">
+                  {formatToolDuration(tool.durationMs)}
+                </span>
+              )}
+            </span>
+          </button>
+          {!isListMode &&
+            singleChildId &&
+            onOpenSubagentSession &&
+            (tool.status !== "error" || sessionById.has(singleChildId)) && (
+            <button
+              type="button"
+              className="tool-subagent-link-btn"
+              data-testid="tool-subagent-mgmt-open"
+              title={`进入子会话「${singleTargetLabel || singleChildId}」`}
+              aria-label={`进入子会话「${singleTargetLabel || singleChildId}」`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenSubagentSession(singleChildId);
+              }}
+            >
+              <span>进入</span>
+              <ArrowUpRight size={12} aria-hidden="true" />
+            </button>
+          )}
+        </>
+      )}
+    >
+      {queryMetaItems.length > 0 && (
+        <div className="tool-subagent-meta-row" data-testid="tool-subagent-query-meta">
+          {queryMetaItems.map((item, idx) => (
+            <span key={`${item}-${idx}`} className="tool-subagent-meta-pair">
+              {idx > 0 && (
+                <span className="tool-subagent-meta-sep" aria-hidden="true">
+                  ·
+                </span>
+              )}
+              <span className="tool-subagent-meta-item mono tnum">{item}</span>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {effectiveError && (
+        <div className="tool-subagent-error" data-testid="tool-subagent-error">
+          <AlertCircle size={12} aria-hidden="true" />
+          <span>{effectiveError}</span>
+        </div>
+      )}
+
+      {isListMode && payload?.children !== undefined && (
+        <>
+          {payload.children.length === 0 ? (
+            <div className="tool-subagent-note" data-testid="tool-subagent-roster-empty">
+              {payload.includeCompleted === false
+                ? "当前没有运行中的子代理"
+                : "当前没有子代理记录"}
+            </div>
+          ) : (
+            <div className="tool-subagent-roster" data-testid="tool-subagent-roster">
+              {payload.children.map(renderRosterRow)}
+            </div>
+          )}
+          {(payload.truncated ||
+            (payload.totalChildren !== undefined &&
+              payload.totalChildren > payload.children.length)) && (
+            <div className="tool-inline-hint mono tnum">
+              已显示 {payload.children.length} /{" "}
+              {payload.totalChildren ?? payload.children.length} 个子代理（列表已截断）
+            </div>
+          )}
+        </>
+      )}
+
+      {isListMode && payload?.children === undefined && !effectiveError && (
+        <div className="tool-subagent-note">
+          {tool.status === "running"
+            ? payload?.waitMs
+              ? "正在等待子代理状态更新…"
+              : "正在查询子代理列表…"
+            : tool.status === "error"
+              ? "子代理查询失败"
+              : "未返回子代理列表"}
+        </div>
+      )}
+
+      {!isListMode && operation === "status" && (
+        <>
+          {singleChildId && (() => {
+            const singleMetaNodes: ReactNode[] = [];
+            if (singleStatusInfo) {
+              singleMetaNodes.push(
+                <Fragment key="status">
+                  <SubagentMicroDot tone={singleStatusInfo.tone} />
+                  <span
+                    className={`tool-subagent-status-text is-${singleStatusInfo.tone}`}
+                  >
+                    {singleStatusInfo.label}
+                  </span>
+                </Fragment>,
+              );
+            }
+            if (singleRole) {
+              singleMetaNodes.push(
+                <span key="role" className="tool-subagent-meta-item mono">
+                  角色 {singleRole}
+                </span>,
+              );
+            }
+            const modeText = formatSubagentModeLabel(payload?.mode);
+            if (modeText) {
+              singleMetaNodes.push(
+                <span key="mode" className="tool-subagent-meta-item">
+                  {modeText}
+                </span>,
+              );
+            }
+            if (payload?.engine) {
+              singleMetaNodes.push(
+                <span key="engine" className="tool-subagent-meta-item mono">
+                  {payload.engine}
+                </span>,
+              );
+            }
+            if (payload?.elapsedMs !== undefined && payload.elapsedMs > 0) {
+              singleMetaNodes.push(
+                <span key="elapsed" className="tool-subagent-meta-item mono tnum">
+                  耗时 {formatToolDuration(payload.elapsedMs)}
+                </span>,
+              );
+            }
+            if (singleRangeCompact) {
+              singleMetaNodes.push(
+                <span key="range" className="tool-subagent-meta-item mono tnum">
+                  回复 {singleRangeCompact}
+                  {payload?.hasMore ? "（还有后续）" : ""}
+                </span>,
+              );
+            }
+            if (singleMetaNodes.length === 0) return null;
+            return (
+              <div
+                className="tool-subagent-meta-row"
+                data-testid="tool-subagent-single-meta"
+              >
+                {singleMetaNodes.map((node, idx) => (
+                  <span key={idx} className="tool-subagent-meta-pair">
+                    {idx > 0 && (
+                      <span className="tool-subagent-meta-sep" aria-hidden="true">
+                        ·
+                      </span>
+                    )}
+                    {node}
+                  </span>
+                ))}
+              </div>
+            );
+          })()}
+
+          {payload?.reply ? (
+            <SubagentReplyViewer
+              label="子代理回复"
+              text={payload.reply}
+              onOpenFile={onOpenFile}
+            />
+          ) : !effectiveError ? (
+            <div className="tool-subagent-note">
+              {tool.status === "running"
+                ? payload?.waitMs
+                  ? "正在等待子代理返回…"
+                  : "正在读取子代理状态…"
+                : tool.status === "error"
+                  ? "读取子代理状态失败"
+                  : singleStatusInfo?.tone === "running"
+                    ? "子代理仍在后台执行中"
+                    : "暂无文本回复"}
+            </div>
+          ) : null}
+
+          <SubagentArtifactsSection
+            artifacts={payload?.artifacts}
+            copiedToPath={payload?.copiedToPath}
+            onOpenFile={onOpenFile}
+          />
+
+          <SubagentWarningsSection warnings={payload?.warnings} />
+
+          {payload?.truncated && !payload.hasMore && (
+            <div className="tool-inline-hint">回复内容已截断</div>
+          )}
+        </>
+      )}
+
+      {operation === "cancel" && !effectiveError && (
+        <div className="tool-subagent-note" data-testid="tool-subagent-cancel-note">
+          {tool.status === "running"
+            ? `正在向子代理 ${singleTargetLabel || ""} 发送取消指令…`
+            : tool.status === "error"
+              ? `取消子代理${singleTargetLabel ? `「${singleTargetLabel}」` : ""}失败`
+              : `已取消子代理${singleTargetLabel ? `「${singleTargetLabel}」` : ""}`}
+        </div>
+      )}
     </CollapsibleSpineBlock>
   );
 }
@@ -4770,6 +6143,1747 @@ export function SkillToolCard({
 }
 
 /* ---------------------------------------------------------------------------
+ * 10b. Built-in Metis MCP Semantic Cards
+ *      (metis-terminal tasks / metis-config / metis-work)
+ * ------------------------------------------------------------------------- */
+type BuiltinMcpRec = Record<string, unknown>;
+
+function asRec(value: unknown): BuiltinMcpRec | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as BuiltinMcpRec)
+    : undefined;
+}
+
+function asStr(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function asRawStr(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function asNum(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value
+    : undefined;
+}
+
+function asBool(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function shortOpaqueId(id: string | undefined, maxLen = 10): string | undefined {
+  if (!id) return undefined;
+  const trimmed = id.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+}
+
+function extractBuiltinMcpCardData(tool: ToolCallItem): {
+  readonly server?: string;
+  readonly toolName: string;
+  readonly args?: BuiltinMcpRec;
+  readonly resultObj?: BuiltinMcpRec;
+  readonly resultText?: string;
+  readonly errorMessage?: string;
+  readonly truncated: boolean;
+  readonly nonRedundantBrief?: string;
+} {
+  const identity = resolveNormalizedMcpIdentity(tool);
+  const payload = tool.viewPayload?.kind === "mcp" ? tool.viewPayload : undefined;
+
+  let args: BuiltinMcpRec | undefined;
+  if (payload?.args) {
+    args = stripMcpSyntheticInputKeys(payload.args);
+  } else {
+    const rawRec =
+      tryParseJsonRecord(tool.inputPreview) ??
+      parseMetisJsonObjectLenient(tool.inputPreview).record;
+    if (rawRec) {
+      const parsed = parseMcpToolCall({
+        name: tool.name,
+        structuredInput: rawRec,
+        explicitServer: tool.mcpServer,
+        explicitTool: tool.mcpTool,
+      });
+      const candidate = parsed.isLazyCall ? parsed.unwrappedInput : rawRec;
+      args = stripMcpSyntheticInputKeys(candidate);
+    }
+  }
+
+  const resultText =
+    payload?.resultText ?? tool.outputTail ?? tool.outputPreview;
+  const parsedResult = resultText
+    ? parseMetisJsonObjectLenient(resultText)
+    : { truncated: false };
+  const resultObj = parsedResult.record;
+  const structuredError = (() => {
+    const direct = asStr(resultObj?.error);
+    if (direct) return direct;
+    const errRec = asRec(resultObj?.error);
+    if (errRec) {
+      const msg = asStr(errRec.message);
+      const code = asStr(errRec.code);
+      if (msg && code) return `${code}: ${msg}`;
+      return msg ?? code;
+    }
+    return undefined;
+  })();
+  const errorMessage =
+    structuredError ??
+    (tool.status === "error" && resultText?.trim()
+      ? resultText.trim()
+      : undefined);
+  const truncated = Boolean(
+    payload?.truncated || parsedResult.truncated || resultObj?.truncated === true,
+  );
+  const nonRedundantBrief =
+    tool.brief && !isRedundantToolDisplaySubtitle(tool.brief, tool)
+      ? tool.brief.trim()
+      : undefined;
+
+  return {
+    ...(identity.server ? { server: identity.server } : {}),
+    toolName: identity.toolName.trim().toLowerCase(),
+    ...(args ? { args } : {}),
+    ...(resultObj ? { resultObj } : {}),
+    ...(resultText ? { resultText } : {}),
+    ...(errorMessage ? { errorMessage } : {}),
+    truncated,
+    ...(nonRedundantBrief ? { nonRedundantBrief } : {}),
+  };
+}
+
+function isMetisTerminalTaskRenderable(tool: ToolCallItem): boolean {
+  const identity = resolveNormalizedMcpIdentity(tool);
+  if (!identity.isBuiltinMetis || !isMetisTerminalMcpServer(identity.server)) {
+    return false;
+  }
+  const lower = identity.toolName.trim().toLowerCase();
+  return (
+    lower === "task_output" ||
+    lower === "task_list" ||
+    lower === "task_control"
+  );
+}
+
+function isMetisConfigRenderable(tool: ToolCallItem): boolean {
+  const identity = resolveNormalizedMcpIdentity(tool);
+  if (!identity.isBuiltinMetis || !isMetisConfigMcpServer(identity.server)) {
+    return false;
+  }
+  const lower = identity.toolName.trim().toLowerCase();
+  return lower === "config_read" || lower === "config_propose";
+}
+
+function isMetisWorkRenderable(tool: ToolCallItem): boolean {
+  const identity = resolveNormalizedMcpIdentity(tool);
+  if (!identity.isBuiltinMetis || !isMetisWorkMcpServer(identity.server)) {
+    return false;
+  }
+  const lower = identity.toolName.trim().toLowerCase();
+  return (
+    lower === "work_query" ||
+    lower === "work_recall" ||
+    lower === "work_mutate" ||
+    lower === "work_signal"
+  );
+}
+
+function mapTerminalTaskStatus(
+  status: string | undefined,
+  exitCode: number | undefined,
+  signal: string | undefined,
+): { readonly label: string; readonly tone: "running" | "done" | "error" | "stopped" } {
+  const norm = status?.trim().toLowerCase();
+  if (norm === "running") return { label: "运行中", tone: "running" };
+  if (norm === "killed" || norm === "cancelled" || norm === "canceled") {
+    return {
+      label: signal ? `已终止 (${signal})` : "已终止",
+      tone: "stopped",
+    };
+  }
+  if (norm === "timed_out" || norm === "timeout") {
+    return { label: "已超时", tone: "error" };
+  }
+  if (norm === "failed" || norm === "error") {
+    return {
+      label: exitCode !== undefined ? `exit ${exitCode}` : "失败",
+      tone: "error",
+    };
+  }
+  if (exitCode !== undefined && exitCode !== 0) {
+    return { label: `exit ${exitCode}`, tone: "error" };
+  }
+  if (norm === "completed" || norm === "done" || norm === "exited") {
+    return { label: "已完成", tone: "done" };
+  }
+  return { label: status ?? "已完成", tone: "done" };
+}
+
+export function MetisTerminalTaskCard({
+  tool,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+}: Omit<ToolCardCommonProps, "resolvedKind">) {
+  const copyOut = useTransientCopied();
+  const [expandedAllOutput, setExpandedAllOutput] = useState(false);
+
+  const data = useMemo(() => extractBuiltinMcpCardData(tool), [tool]);
+  const { toolName, args, resultObj, resultText, errorMessage, truncated, nonRedundantBrief } = data;
+
+  const rawOutputText =
+    toolName === "task_output"
+      ? (asRawStr(resultObj?.output) ?? "")
+      : "";
+  const outputLines = useMemo(
+    () => (rawOutputText ? parseAnsiText(rawOutputText) : []),
+    [rawOutputText],
+  );
+  const shouldCollapseOutput =
+    !expandedAllOutput && outputLines.length > TERMINAL_SETTLED_COLLAPSE_LINES;
+  const visibleOutputLines = shouldCollapseOutput
+    ? outputLines.slice(0, TERMINAL_SETTLED_COLLAPSE_LINES)
+    : outputLines;
+  const hiddenOutputLines = shouldCollapseOutput
+    ? outputLines.length - visibleOutputLines.length
+    : 0;
+
+  const taskListItems = useMemo(() => {
+    if (toolName !== "task_list" || !Array.isArray(resultObj?.tasks)) return [];
+    const items: Array<{
+      readonly taskId: string;
+      readonly status: string;
+      readonly command: string;
+      readonly cwd?: string;
+      readonly pid?: number;
+      readonly exitCode?: number;
+      readonly signal?: string;
+      readonly totalBytes?: number;
+      readonly background?: boolean;
+      readonly envStale?: boolean;
+    }> = [];
+    for (const raw of resultObj.tasks) {
+      const rec = asRec(raw);
+      if (!rec) continue;
+      const taskId = asStr(rec.taskId) ?? asStr(rec.task_id) ?? "";
+      if (!taskId) continue;
+      const status = asStr(rec.status) ?? "completed";
+      const command = asStr(rec.command) ?? taskId;
+      const cwd = asStr(rec.cwd);
+      const pid = asNum(rec.pid);
+      const exitCode = asNum(rec.exitCode ?? rec.exit_code);
+      const signal = asStr(rec.signal);
+      const totalBytes = asNum(rec.totalBytes ?? rec.total_bytes);
+      const background = asBool(rec.background);
+      const envStale = asBool(rec.envStale ?? rec.env_stale);
+      items.push({
+        taskId,
+        status,
+        command,
+        ...(cwd ? { cwd } : {}),
+        ...(pid !== undefined ? { pid } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(signal ? { signal } : {}),
+        ...(totalBytes !== undefined ? { totalBytes } : {}),
+        ...(background !== undefined ? { background } : {}),
+        ...(envStale !== undefined ? { envStale } : {}),
+      });
+    }
+    return items;
+  }, [toolName, resultObj]);
+
+  const taskId =
+    asStr(resultObj?.taskId) ??
+    asStr(resultObj?.task_id) ??
+    asStr(args?.task_id) ??
+    asStr(args?.taskId);
+  const taskCommand = asStr(resultObj?.command);
+  const taskCwd = asStr(resultObj?.cwd);
+  const taskStatus = asStr(resultObj?.status);
+  const taskExitCode = asNum(resultObj?.exitCode ?? resultObj?.exit_code);
+  const taskSignal = asStr(resultObj?.signal);
+  const controlAction = (
+    asStr(resultObj?.action) ??
+    asStr(args?.action) ??
+    ""
+  ).toLowerCase();
+  const controlInput = asRawStr(args?.input);
+
+  const actionVerb = (() => {
+    if (toolName === "task_list") return "查看终端任务";
+    if (toolName === "task_control") {
+      if (controlAction === "kill") return "终止终端任务";
+      if (controlAction === "send_input") return "发送终端输入";
+      return "控制终端任务";
+    }
+    return "读取任务输出";
+  })();
+
+  const byteRangeText =
+    toolName === "task_output"
+      ? formatSubagentByteRange(
+          asNum(resultObj?.offset),
+          asNum(resultObj?.nextOffset ?? resultObj?.next_offset),
+          asNum(resultObj?.totalBytes ?? resultObj?.total_bytes),
+        )
+      : null;
+
+  const taskStatusInfo =
+    taskStatus || taskExitCode !== undefined || taskSignal
+      ? mapTerminalTaskStatus(taskStatus, taskExitCode, taskSignal)
+      : null;
+
+  const headerSubject = (() => {
+    if (toolName === "task_list") {
+      if (!resultObj) {
+        return tool.status === "running"
+          ? "查询中…"
+          : errorMessage || nonRedundantBrief;
+      }
+      const total = taskListItems.length;
+      if (total === 0) return "暂无终端任务";
+      const runningCount = taskListItems.filter(
+        (t) => t.status.toLowerCase() === "running",
+      ).length;
+      return runningCount > 0
+        ? `共 ${total} 个任务 · ${runningCount} 运行中`
+        : `共 ${total} 个任务`;
+    }
+    if (toolName === "task_control") {
+      const parts: string[] = [];
+      if (nonRedundantBrief) parts.push(nonRedundantBrief);
+      else if (taskId) parts.push(`#${shortOpaqueId(taskId, 8)}`);
+      if (errorMessage) parts.push("操作失败");
+      else if (tool.status === "running") parts.push("执行中…");
+      else if (controlAction === "kill") {
+        parts.push(taskSignal ? `已终止 (${taskSignal})` : "已终止");
+      } else if (controlAction === "send_input") {
+        parts.push("已发送");
+      } else if (taskStatusInfo) {
+        parts.push(taskStatusInfo.label);
+      }
+      return parts.join(" · ") || undefined;
+    }
+    // task_output
+    return (
+      nonRedundantBrief ??
+      taskCommand ??
+      (taskId ? `任务 ${shortOpaqueId(taskId, 8)}` : undefined)
+    );
+  })();
+
+  const hasDetail = Boolean(
+    errorMessage ||
+      outputLines.length > 0 ||
+      toolName === "task_list" ||
+      taskCommand ||
+      taskId ||
+      controlInput !== undefined ||
+      resultText,
+  );
+
+  return (
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      className="tool-spine-item tool-intent-metis-mcp tool-intent-terminal-task"
+      bodyClassName="tool-spine-indent tool-metis-mcp-body"
+      testId="tool-card-terminal-task"
+      dataToolKind="execute"
+      dataStatus={errorMessage ? "error" : tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className="tool-spine-row-btn"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? open : undefined}
+          disabled={!hasDetail}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="tool-spine-row-main">
+            {inlineChevron}
+            <ToolStatusDot status={errorMessage ? "error" : tool.status} />
+            <Terminal
+              size={12}
+              className={`tool-kind-icon ${tool.status === "error" || errorMessage ? "tone-error" : "tone-exec"}`}
+              aria-hidden="true"
+            />
+            <span className="tool-verb">{actionVerb}</span>
+            {headerSubject && (
+              <span
+                className={`tool-metis-subject ${toolName === "task_output" && !nonRedundantBrief && taskCommand ? "mono" : ""}`.trim()}
+                title={headerSubject}
+              >
+                {headerSubject}
+              </span>
+            )}
+          </span>
+          <span className="tool-spine-row-meta mono tnum">
+            {byteRangeText && (
+              <span className="tool-metis-range-inline">{byteRangeText}</span>
+            )}
+            {toolName === "task_output" && taskStatusInfo && (
+              <span
+                className={`tool-metis-status-text is-${taskStatusInfo.tone}`}
+              >
+                {taskStatusInfo.label}
+              </span>
+            )}
+            {(tool.status === "error" || Boolean(errorMessage)) && (
+              <span className="tool-exit-inline">ERR</span>
+            )}
+            {tool.status !== "running" && tool.durationMs > 0 && (
+              <span className="tool-duration">
+                {formatToolDuration(tool.durationMs)}
+              </span>
+            )}
+          </span>
+        </button>
+      )}
+    >
+      {errorMessage && (
+        <div className="tool-metis-error-row" role="alert">
+          <AlertCircle size={12} aria-hidden="true" />
+          <span>{errorMessage}</span>
+        </div>
+      )}
+
+      {toolName === "task_list" && resultObj && (
+        taskListItems.length > 0 ? (
+          <div className="tool-metis-roster" data-testid="tool-terminal-task-list">
+            {taskListItems.slice(0, 24).map((item) => {
+              const info = mapTerminalTaskStatus(
+                item.status,
+                item.exitCode,
+                item.signal,
+              );
+              return (
+                <div key={item.taskId} className="tool-metis-roster-row">
+                  <span className="tool-metis-roster-main">
+                    <span
+                      className={`tool-micro-dot is-${info.tone === "running" ? "running" : info.tone === "error" ? "error" : "done"}`}
+                      aria-hidden="true"
+                    />
+                    <span
+                      className="tool-metis-roster-title mono"
+                      title={item.command}
+                    >
+                      {item.command}
+                    </span>
+                    {item.background && (
+                      <span className="tool-metis-inline-tag">后台</span>
+                    )}
+                    {item.envStale && (
+                      <span className="tool-metis-inline-tag is-warn">
+                        环境已变更
+                      </span>
+                    )}
+                  </span>
+                  <span className="tool-metis-roster-right mono tnum">
+                    <span className="tool-metis-roster-meta">
+                      {[
+                        item.pid !== undefined ? `PID ${item.pid}` : null,
+                        item.totalBytes !== undefined && item.totalBytes > 0
+                          ? formatSubagentByteSize(item.totalBytes)
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                    <span
+                      className={`tool-metis-status-text is-${info.tone}`}
+                    >
+                      {info.label}
+                    </span>
+                  </span>
+                </div>
+              );
+            })}
+            {taskListItems.length > 24 && (
+              <div className="tool-inline-hint">
+                仅展示前 24 个任务（共 {taskListItems.length} 个）
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="tool-empty-note">当前会话暂无终端任务</div>
+        )
+      )}
+
+      {toolName === "task_output" && (
+        <>
+          {((taskCommand && headerSubject !== taskCommand) ||
+            taskCwd ||
+            asBool(resultObj?.hasMore ?? resultObj?.has_more) ||
+            truncated ||
+            rawOutputText) && (
+            <div className="tool-inline-actions">
+              {taskCommand && headerSubject !== taskCommand && (
+                <span
+                  className="tool-inline-hint mono"
+                  title={taskCommand}
+                >
+                  $ {taskCommand}
+                </span>
+              )}
+              {taskCwd && (
+                <span className="tool-inline-hint mono" title={taskCwd}>
+                  {taskCwd}
+                </span>
+              )}
+              {asBool(resultObj?.hasMore ?? resultObj?.has_more) && (
+                <span className="tool-inline-hint">还有更多输出</span>
+              )}
+              {truncated && (
+                <span className="tool-inline-hint">已截断</span>
+              )}
+              {rawOutputText && (
+                <button
+                  type="button"
+                  className={`tool-io-action-btn ${copyOut.copied ? "copied" : ""}`.trim()}
+                  onClick={() => copyOut.copy(stripAnsiText(rawOutputText))}
+                >
+                  {copyOut.copied ? <Check size={11} /> : <Copy size={11} />}
+                  <span>{copyOut.copied ? "已复制" : "复制输出"}</span>
+                </button>
+              )}
+            </div>
+          )}
+          {outputLines.length > 0 ? (
+            <>
+              <div className="tool-terminal-viewport">
+                <AnsiLinesBlock
+                  lines={visibleOutputLines}
+                  onOpenFile={onOpenFile}
+                />
+              </div>
+              {outputLines.length > TERMINAL_SETTLED_COLLAPSE_LINES && (
+                <button
+                  type="button"
+                  className="metis-code-surface-toggle"
+                  onClick={() => setExpandedAllOutput((v) => !v)}
+                  aria-expanded={expandedAllOutput}
+                >
+                  {expandedAllOutput
+                    ? "收起多余行"
+                    : `展开其余 ${hiddenOutputLines} 行`}
+                </button>
+              )}
+            </>
+          ) : !errorMessage ? (
+            <div className="tool-terminal-empty mono">
+              {tool.status === "running"
+                ? "正在等待任务输出…"
+                : "（暂无新输出）"}
+            </div>
+          ) : null}
+        </>
+      )}
+
+      {toolName === "task_control" && (
+        <>
+          <div className="tool-metis-kv-strip mono">
+            {taskId && (
+              <span>
+                <span className="tool-metis-kv-k">任务</span>{" "}
+                <span title={taskId}>{shortOpaqueId(taskId, 12)}</span>
+              </span>
+            )}
+            {controlAction && (
+              <span>
+                <span className="tool-metis-kv-k">动作</span>{" "}
+                <span>
+                  {controlAction === "kill"
+                    ? "终止进程"
+                    : controlAction === "send_input"
+                      ? "写入标准输入"
+                      : controlAction}
+                </span>
+              </span>
+            )}
+            {taskStatusInfo && (
+              <span className={`tool-metis-status-text is-${taskStatusInfo.tone}`}>
+                {taskStatusInfo.label}
+              </span>
+            )}
+          </div>
+          {controlAction === "send_input" && controlInput !== undefined && (
+            <ToolIoBlock
+              label="标准输入"
+              text={controlInput}
+              onOpenFile={onOpenFile}
+            />
+          )}
+        </>
+      )}
+
+      {!resultObj && !errorMessage && resultText && (
+        <SmartResultViewer
+          label={tool.status === "error" ? "错误" : "结果"}
+          text={resultText}
+          onOpenFile={onOpenFile}
+        />
+      )}
+    </CollapsibleSpineBlock>
+  );
+}
+
+function formatConfigTargetLabel(
+  target: string | undefined,
+  roleId?: string,
+): string {
+  switch (target?.trim().toLowerCase()) {
+    case "roles":
+      return "角色列表";
+    case "role":
+      return roleId ? `角色 ${roleId}` : "角色配置";
+    case "permissions":
+      return "权限基线";
+    case "env":
+      return "运行环境";
+    default:
+      return target || "配置";
+  }
+}
+
+function formatPermissionEffectLabel(effect: string | undefined): {
+  readonly label: string;
+  readonly tone: "done" | "waiting" | "error" | "muted";
+} {
+  switch (effect?.trim().toLowerCase()) {
+    case "allow":
+      return { label: "允许", tone: "done" };
+    case "ask":
+      return { label: "确认", tone: "waiting" };
+    case "ask_strict":
+      return { label: "严格确认", tone: "waiting" };
+    case "deny":
+      return { label: "拒绝", tone: "error" };
+    default:
+      return { label: effect || "—", tone: "muted" };
+  }
+}
+
+function asStrArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.trim());
+  return items.length > 0 ? items : undefined;
+}
+
+function formatPermissionRuleMatch(rule: BuiltinMcpRec): string {
+  const parts: string[] = [];
+  const cap = asStr(rule.capability);
+  if (cap) parts.push(cap);
+  const match = asRec(rule.match);
+  if (match) {
+    const scope = asStr(match.scope);
+    if (scope) {
+      parts.push(
+        scope === "workspace"
+          ? "工作区内"
+          : scope === "outside_workspace"
+            ? "工作区外"
+            : scope,
+      );
+    }
+    const configOps = asStrArray(match.configOps);
+    if (configOps) parts.push(configOps.join(", "));
+    const workOps = asStrArray(match.workOps);
+    if (workOps) parts.push(workOps.join(", "));
+    const mcpServers = asStrArray(match.mcpServers);
+    if (mcpServers) parts.push(`mcp:${mcpServers.join(", ")}`);
+    const mcpTools = asStrArray(match.mcpTools);
+    if (mcpTools) parts.push(`tool:${mcpTools.join(", ")}`);
+    const commands = asStrArray(match.commands);
+    if (commands) parts.push(`cmd:${commands.join(", ")}`);
+    const paths = asStrArray(match.paths);
+    if (paths) parts.push(`path:${paths.join(", ")}`);
+    const excludePaths = asStrArray(match.excludePaths);
+    if (excludePaths) parts.push(`!path:${excludePaths.join(", ")}`);
+    const domains = asStrArray(match.domains);
+    if (domains) parts.push(`domain:${domains.join(", ")}`);
+    const roles = asStrArray(match.roles);
+    if (roles) parts.push(`role:${roles.join(", ")}`);
+    const network = asStr(match.network);
+    if (network) parts.push(`net:${network}`);
+    const bg = asBool(match.background);
+    if (bg !== undefined) parts.push(bg ? "background" : "foreground");
+    const ro = asBool(match.readOnlyHint);
+    if (ro === true) parts.push("readOnly");
+    const destr = asBool(match.destructiveHint);
+    if (destr === true) parts.push("destructive");
+  }
+  return parts.join(" · ") || "*";
+}
+
+function inferConfigDiffLanguage(targetLabel: string | undefined): string {
+  if (!targetLabel) return "config.md";
+  if (targetLabel.endsWith(".json") || targetLabel.includes("permissions") || targetLabel.includes("env")) {
+    return "config.json";
+  }
+  return targetLabel.endsWith(".md") ? targetLabel : "role.md";
+}
+
+export function MetisConfigCard({
+  tool,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+}: Omit<ToolCardCommonProps, "resolvedKind">) {
+  const copyMd = useTransientCopied();
+  const data = useMemo(() => extractBuiltinMcpCardData(tool), [tool]);
+  const { toolName, args, resultObj, resultText, errorMessage, truncated, nonRedundantBrief } = data;
+
+  const isPropose = toolName === "config_propose";
+  const target = (
+    asStr(resultObj?.target) ??
+    asStr(args?.target) ??
+    ""
+  ).toLowerCase();
+  const action = (
+    asStr(resultObj?.action) ??
+    asStr(args?.action) ??
+    "upsert"
+  ).toLowerCase();
+  const roleObj = asRec(resultObj?.role);
+  const roleId =
+    asStr(roleObj?.id) ??
+    asStr(args?.role_id) ??
+    asStr(args?.roleId);
+  const targetLabel =
+    asStr(resultObj?.targetLabel) ?? formatConfigTargetLabel(target, roleId);
+  const proposeSummary = asStr(resultObj?.summary) ?? asStr(args?.summary);
+  const diffText = isPropose ? asRawStr(resultObj?.diff) : undefined;
+  const diffRows = useMemo(
+    () => (diffText ? buildDualGutterDiffRows({ unified: diffText }) : []),
+    [diffText],
+  );
+  const diffStats = useMemo(() => {
+    let added = 0;
+    let removed = 0;
+    for (const row of diffRows) {
+      if (row.kind === "add") added += 1;
+      else if (row.kind === "del") removed += 1;
+    }
+    return { added, removed };
+  }, [diffRows]);
+
+  const rolesList = useMemo(() => {
+    if (isPropose || target !== "roles" || !Array.isArray(resultObj?.roles)) {
+      return [];
+    }
+    return resultObj.roles
+      .map((item) => asRec(item))
+      .filter((item): item is BuiltinMcpRec => Boolean(item && asStr(item.id)));
+  }, [isPropose, target, resultObj]);
+
+  const permissionRules = useMemo(() => {
+    if (isPropose || target !== "permissions") return [];
+    const baseline = asRec(resultObj?.baseline);
+    const rules = baseline?.rules ?? resultObj?.rules;
+    if (!Array.isArray(rules)) return [];
+    return rules
+      .map((item) => asRec(item))
+      .filter((item): item is BuiltinMcpRec => Boolean(item));
+  }, [isPropose, target, resultObj]);
+
+  const envShell = !isPropose && target === "env" ? asRec(resultObj?.shell) : undefined;
+  const envDirenv = !isPropose && target === "env" ? asRec(resultObj?.direnv) : undefined;
+  const envCwd = !isPropose && target === "env" ? asStr(resultObj?.cwd) : undefined;
+  const roleMarkdown = !isPropose && target === "role" ? asRawStr(resultObj?.markdown) : undefined;
+
+  const actionVerb = isPropose
+    ? action === "delete"
+      ? "删除配置"
+      : "更新配置"
+    : "读取配置";
+
+  const headerSubject = (() => {
+    if (isPropose) {
+      if (proposeSummary && targetLabel && proposeSummary !== targetLabel) {
+        return `${targetLabel} · ${proposeSummary}`;
+      }
+      return proposeSummary ?? targetLabel ?? nonRedundantBrief;
+    }
+    const base = formatConfigTargetLabel(target, roleId);
+    if (
+      nonRedundantBrief &&
+      nonRedundantBrief.toLowerCase() !== base.toLowerCase() &&
+      nonRedundantBrief.toLowerCase() !== target
+    ) {
+      return `${base} · ${nonRedundantBrief}`;
+    }
+    return base;
+  })();
+
+  const headerMetric = (() => {
+    if (isPropose) {
+      if (errorMessage) return null;
+      if (asBool(resultObj?.revertedToBuiltin)) return "已恢复默认";
+      if (asBool(resultObj?.applied)) return "已应用";
+      if (tool.status === "running") return "等待确认";
+      return null;
+    }
+    if (target === "roles") {
+      const total = asNum(resultObj?.totalRoles) ?? rolesList.length;
+      return total > 0 ? `${total} 个角色` : null;
+    }
+    if (target === "permissions") {
+      const total = asNum(resultObj?.totalRules) ?? permissionRules.length;
+      return total > 0 ? `${total} 条规则` : null;
+    }
+    if (target === "env" && envShell) {
+      const dialect = asStr(envShell.dialect) ?? asStr(envShell.resolved);
+      const direnvMode = asStr(envDirenv?.mode);
+      return [dialect, direnvMode ? `direnv:${direnvMode}` : null]
+        .filter(Boolean)
+        .join(" · ") || null;
+    }
+    if (target === "role" && roleObj) {
+      return asStr(roleObj.name) ?? null;
+    }
+    return null;
+  })();
+
+  const hasDetail = Boolean(
+    errorMessage ||
+      diffRows.length > 0 ||
+      rolesList.length > 0 ||
+      roleObj ||
+      roleMarkdown ||
+      permissionRules.length > 0 ||
+      envShell ||
+      envDirenv ||
+      (args && Object.keys(args).length > 0) ||
+      resultText,
+  );
+
+  return (
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      className="tool-spine-item tool-intent-metis-mcp tool-intent-config"
+      bodyClassName="tool-spine-indent tool-metis-mcp-body"
+      testId="tool-card-config"
+      dataToolKind="mcp"
+      dataStatus={errorMessage ? "error" : tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className="tool-spine-row-btn"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? open : undefined}
+          disabled={!hasDetail}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="tool-spine-row-main">
+            {inlineChevron}
+            <ToolStatusDot status={errorMessage ? "error" : tool.status} />
+            <Settings2
+              size={12}
+              className={`tool-kind-icon ${tool.status === "error" || errorMessage ? "tone-error" : "tone-mcp"}`}
+              aria-hidden="true"
+            />
+            <span className="tool-verb">{actionVerb}</span>
+            {headerSubject && (
+              <span className="tool-metis-subject" title={headerSubject}>
+                {headerSubject}
+              </span>
+            )}
+          </span>
+          <span className="tool-spine-row-meta mono tnum">
+            {isPropose && (diffStats.added > 0 || diffStats.removed > 0) && (
+              <span className="tool-diff-delta mono tnum">
+                {diffStats.added > 0 && (
+                  <span className="tool-diff-add">+{diffStats.added}</span>
+                )}
+                {diffStats.removed > 0 && (
+                  <span className="tool-diff-del">-{diffStats.removed}</span>
+                )}
+              </span>
+            )}
+            {headerMetric && (
+              <span className="tool-inline-metric">{headerMetric}</span>
+            )}
+            {(tool.status === "error" || Boolean(errorMessage)) && (
+              <span className="tool-exit-inline">ERR</span>
+            )}
+            {tool.status !== "running" && tool.durationMs > 0 && (
+              <span className="tool-duration">
+                {formatToolDuration(tool.durationMs)}
+              </span>
+            )}
+          </span>
+        </button>
+      )}
+    >
+      {errorMessage && (
+        <div className="tool-metis-error-row" role="alert">
+          <AlertCircle size={12} aria-hidden="true" />
+          <span>{errorMessage}</span>
+        </div>
+      )}
+
+      {!isPropose && target === "roles" && resultObj && (
+        rolesList.length > 0 ? (
+          <div className="tool-metis-roster" data-testid="tool-config-roles">
+            {rolesList.slice(0, 24).map((role) => {
+              const id = asStr(role.id)!;
+              const name = asStr(role.name);
+              const sandbox = asStr(role.sandbox);
+              const model = asStr(role.model) ?? asStr(role.engine);
+              const caps = Array.isArray(role.capabilities)
+                ? role.capabilities.length
+                : undefined;
+              const sourceTag = asBool(role.isDefault)
+                ? "默认"
+                : asBool(role.overridesBuiltin)
+                  ? "覆盖内置"
+                  : asBool(role.builtin)
+                    ? "内置"
+                    : "自定义";
+              return (
+                <div key={id} className="tool-metis-roster-row">
+                  <span className="tool-metis-roster-main">
+                    <span className="tool-metis-roster-key mono">{id}</span>
+                    {name && name !== id && (
+                      <span className="tool-metis-roster-title">{name}</span>
+                    )}
+                    <span className="tool-metis-inline-tag">{sourceTag}</span>
+                  </span>
+                  <span className="tool-metis-roster-right mono tnum">
+                    <span className="tool-metis-roster-meta">
+                      {[
+                        sandbox,
+                        model,
+                        caps !== undefined ? `${caps} 项能力` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                  </span>
+                </div>
+              );
+            })}
+            {truncated && (
+              <div className="tool-inline-hint">角色列表已截断</div>
+            )}
+          </div>
+        ) : (
+          <div className="tool-empty-note">暂无角色配置</div>
+        )
+      )}
+
+      {!isPropose && target === "role" && roleObj && (
+        <div className="tool-metis-section" data-testid="tool-config-role">
+          <div className="tool-metis-kv-strip mono">
+            {asStr(roleObj.id) && (
+              <span>
+                <span className="tool-metis-kv-k">ID</span> {asStr(roleObj.id)}
+              </span>
+            )}
+            {asStr(roleObj.name) && (
+              <span>
+                <span className="tool-metis-kv-k">名称</span>{" "}
+                {asStr(roleObj.name)}
+              </span>
+            )}
+            {asStr(asRec(roleObj.permissions)?.sandbox) && (
+              <span>
+                <span className="tool-metis-kv-k">沙箱</span>{" "}
+                {asStr(asRec(roleObj.permissions)?.sandbox)}
+              </span>
+            )}
+            {asStr(asRec(roleObj.runtime)?.preferredModel) && (
+              <span>
+                <span className="tool-metis-kv-k">模型</span>{" "}
+                {asStr(asRec(roleObj.runtime)?.preferredModel)}
+              </span>
+            )}
+            {Array.isArray(roleObj.capabilities) && (
+              <span>
+                <span className="tool-metis-kv-k">能力</span>{" "}
+                {roleObj.capabilities.join(", ")}
+              </span>
+            )}
+          </div>
+          {asStr(roleObj.description) && (
+            <div className="tool-metis-desc">{asStr(roleObj.description)}</div>
+          )}
+          {roleMarkdown && (
+            <div className="tool-io-block">
+              <div className="tool-io-head">
+                <span className="tool-io-label">角色定义</span>
+                <button
+                  type="button"
+                  className={`tool-io-action-btn ${copyMd.copied ? "copied" : ""}`.trim()}
+                  onClick={() => copyMd.copy(roleMarkdown)}
+                >
+                  {copyMd.copied ? <Check size={11} /> : <Copy size={11} />}
+                  <span>{copyMd.copied ? "已复制" : "复制"}</span>
+                </button>
+              </div>
+              <pre className="tool-io-pre mono">
+                {roleMarkdown.length > 2400
+                  ? `${roleMarkdown.slice(0, 2400)}\n…`
+                  : roleMarkdown}
+              </pre>
+            </div>
+          )}
+          {truncated && (
+            <div className="tool-inline-hint">角色内容已截断</div>
+          )}
+        </div>
+      )}
+
+      {!isPropose && target === "permissions" && resultObj && (
+        permissionRules.length > 0 ? (
+          <div className="tool-metis-roster" data-testid="tool-config-permissions">
+            {permissionRules.slice(0, 24).map((rule, idx) => {
+              const eff = formatPermissionEffectLabel(asStr(rule.effect));
+              const matchText = formatPermissionRuleMatch(rule);
+              const reason = asStr(rule.reason);
+              return (
+                <div
+                  key={`${asStr(rule.id) ?? idx}:${matchText}`}
+                  className="tool-metis-roster-row"
+                >
+                  <span className="tool-metis-roster-main">
+                    <span
+                      className={`tool-metis-status-text is-${eff.tone} mono`}
+                    >
+                      {eff.label}
+                    </span>
+                    <span
+                      className="tool-metis-roster-title mono"
+                      title={matchText}
+                    >
+                      {matchText}
+                    </span>
+                  </span>
+                  {reason && (
+                    <span className="tool-metis-roster-meta" title={reason}>
+                      {reason}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+            {truncated && (
+              <div className="tool-inline-hint">权限规则列表已截断</div>
+            )}
+          </div>
+        ) : (
+          <div className="tool-empty-note">当前无全局权限规则</div>
+        )
+      )}
+
+      {!isPropose && target === "env" && (envShell || envDirenv) && (
+        <div className="tool-metis-section" data-testid="tool-config-env">
+          {envShell && (
+            <div className="tool-metis-kv-strip mono">
+              <span>
+                <span className="tool-metis-kv-k">Shell</span>{" "}
+                {asStr(envShell.resolved) ?? asStr(envShell.configured) ?? "auto"}
+              </span>
+              {asStr(envShell.dialect) && (
+                <span>
+                  <span className="tool-metis-kv-k">方言</span>{" "}
+                  {asStr(envShell.dialect)}
+                </span>
+              )}
+              {asStr(envShell.source) && (
+                <span>
+                  <span className="tool-metis-kv-k">来源</span>{" "}
+                  {asStr(envShell.source)}
+                </span>
+              )}
+            </div>
+          )}
+          {envDirenv && (
+            <div className="tool-metis-kv-strip mono">
+              <span>
+                <span className="tool-metis-kv-k">direnv</span>{" "}
+                {asStr(envDirenv.mode) ??
+                  (asBool(envDirenv.available) ? "available" : "unavailable")}
+              </span>
+              {asStr(envDirenv.version) && (
+                <span>v{asStr(envDirenv.version)}</span>
+              )}
+              {asBool(envDirenv.activeForCwd) && (
+                <span className="tool-metis-status-text is-done">
+                  当前目录已生效
+                </span>
+              )}
+              {asBool(envDirenv.blockedForCwd) && (
+                <span className="tool-metis-status-text is-waiting">
+                  .envrc 待放行
+                </span>
+              )}
+              {asNum(envDirenv.watchedCount) !== undefined && (
+                <span>监听 {asNum(envDirenv.watchedCount)} 项</span>
+              )}
+            </div>
+          )}
+          {envCwd && (
+            <div className="tool-inline-hint mono" title={envCwd}>
+              cwd: {envCwd}
+            </div>
+          )}
+          {asStr(envDirenv?.error) && (
+            <div className="tool-metis-error-row">
+              <AlertCircle size={12} aria-hidden="true" />
+              <span>{asStr(envDirenv?.error)}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {isPropose && (
+        <>
+          {proposeSummary &&
+            (!headerSubject || !headerSubject.includes(proposeSummary)) && (
+              <div className="tool-metis-desc">{proposeSummary}</div>
+            )}
+          {diffRows.length > 0 ? (
+            <HighlightedDiffView
+              rows={diffRows}
+              languageOrPath={inferConfigDiffLanguage(targetLabel)}
+            />
+          ) : !errorMessage && args && Object.keys(args).length > 0 ? (
+            <StructuredKvTable
+              label="变更参数"
+              args={args}
+              onOpenFile={onOpenFile}
+            />
+          ) : null}
+          {truncated && (
+            <div className="tool-inline-hint">配置差异已截断</div>
+          )}
+        </>
+      )}
+
+      {!isPropose &&
+        !errorMessage &&
+        !rolesList.length &&
+        !roleObj &&
+        !permissionRules.length &&
+        !envShell &&
+        !envDirenv &&
+        resultText && (
+          <SmartResultViewer
+            label="结果"
+            text={resultText}
+            onOpenFile={onOpenFile}
+          />
+        )}
+    </CollapsibleSpineBlock>
+  );
+}
+
+const WORK_STATUS_LABEL_MAP = new Map<
+  string,
+  {
+    readonly label: string;
+    readonly tone: "running" | "done" | "waiting" | "error" | "muted";
+  }
+>([
+  ["shaping", { label: "想法", tone: "muted" }],
+  ["ready", { label: "待开始", tone: "muted" }],
+  ["active", { label: "进行中", tone: "running" }],
+  ["blocked", { label: "待处理", tone: "waiting" }],
+  ["review", { label: "待确认", tone: "waiting" }],
+  ["done", { label: "已完成", tone: "done" }],
+  ["superseded", { label: "已替换", tone: "muted" }],
+  ["composted", { label: "已放弃", tone: "muted" }],
+]);
+
+function lookupWorkStatusLabel(status: string | undefined): {
+  readonly label: string;
+  readonly tone: "running" | "done" | "waiting" | "error" | "muted";
+} | undefined {
+  if (!status) return undefined;
+  return WORK_STATUS_LABEL_MAP.get(status.trim().toLowerCase());
+}
+
+function extractWorkEventKind(ev: BuiltinMcpRec): string | undefined {
+  return asStr(ev.type) ?? asStr(ev.kind);
+}
+
+function extractWorkEventSummary(ev: BuiltinMcpRec): string | undefined {
+  const payload = asRec(ev.payload);
+  return (
+    asStr(ev.summary) ??
+    asStr(ev.message) ??
+    asStr(payload?.summary) ??
+    asStr(payload?.reason) ??
+    asStr(payload?.message) ??
+    asStr(payload?.title) ??
+    asStr(payload?.toStatus)
+  );
+}
+
+function resolveWorkOpVerb(toolName: string, op: string | undefined): string {
+  const normOp = op?.trim().toLowerCase();
+  if (toolName === "work_query") {
+    switch (normOp) {
+      case "show":
+      case "get":
+        return "查看事项详情";
+      case "list":
+        return "查询事项列表";
+      case "ready":
+      case "frontier":
+        return "查询待推进事项";
+      case "digest":
+        return "获取事项摘要";
+      case "graph":
+        return "查询事项图谱";
+      case "status":
+      case "counts":
+        return "统计事项状态";
+      case "subs":
+      case "subscriptions":
+        return "查看事项订阅";
+      default:
+        return "查询事项";
+    }
+  }
+  if (toolName === "work_recall") {
+    switch (normOp) {
+      case "artifact":
+      case "read_artifact":
+        return "读取事项产物";
+      case "events":
+      case "timeline":
+        return "查看事项事件";
+      case "run":
+      case "run_log":
+        return "查看运行记录";
+      default:
+        return "检索工作记忆";
+    }
+  }
+  if (toolName === "work_mutate") {
+    switch (normOp) {
+      case "create":
+        return "创建事项";
+      case "update":
+        return "更新事项";
+      case "transition":
+        return "切换事项状态";
+      case "edge":
+      case "link":
+        return "更新事项关联";
+      case "unlink":
+        return "解除事项关联";
+      case "supersede":
+        return "替换事项";
+      case "compost":
+        return "归档放弃事项";
+      case "inherit":
+        return "继承事项上下文";
+      case "artifact":
+      case "record_artifact":
+        return "记录事项产物";
+      case "mount":
+        return "挂载工作区";
+      case "handback":
+        return "交还事项控制权";
+      default:
+        return "更新事项";
+    }
+  }
+  if (toolName === "work_signal") {
+    switch (normOp) {
+      case "human_action":
+        return "请求人工处理";
+      case "friction":
+        return "上报推进阻碍";
+      case "andon":
+        return "拉响异常警报";
+      case "review_rating":
+        return "提交复盘评分";
+      case "ack_read":
+        return "确认已读信号";
+      default:
+        return "发送事项信号";
+    }
+  }
+  return "事项操作";
+}
+
+export function MetisWorkCard({
+  tool,
+  isExpanded,
+  onToggle,
+  onOpenFile,
+}: Omit<ToolCardCommonProps, "resolvedKind">) {
+  const data = useMemo(() => extractBuiltinMcpCardData(tool), [tool]);
+  const { toolName, args, resultObj, resultText, errorMessage, truncated, nonRedundantBrief } = data;
+
+  const op = asStr(args?.op);
+  const actionVerb = resolveWorkOpVerb(toolName, op);
+
+  const workList = useMemo(() => {
+    const rawArr = Array.isArray(resultObj?.works)
+      ? resultObj.works
+      : Array.isArray(resultObj?.frontier)
+        ? resultObj.frontier
+        : Array.isArray(resultObj?.items)
+          ? resultObj.items
+          : undefined;
+    if (!rawArr) return undefined;
+    const rows: Array<{
+      readonly id: string;
+      readonly title: string;
+      readonly status?: string;
+      readonly priority?: string;
+    }> = [];
+    for (const item of rawArr) {
+      const rec = asRec(item);
+      if (!rec) continue;
+      const workRec = asRec(rec.work) ?? rec;
+      const id = asStr(workRec.id) ?? asStr(rec.workId) ?? "";
+      const title = asStr(workRec.title) ?? asStr(rec.title) ?? id;
+      if (!title) continue;
+      const status = asStr(workRec.status) ?? asStr(rec.status);
+      const priority = asStr(workRec.priority);
+      rows.push({
+        id: id || title,
+        title,
+        ...(status ? { status } : {}),
+        ...(priority ? { priority } : {}),
+      });
+    }
+    return rows;
+  }, [resultObj]);
+
+  const singleWork = asRec(resultObj?.work);
+  const recallHits = useMemo(() => {
+    if (!Array.isArray(resultObj?.hits)) return undefined;
+    const hits: Array<{
+      readonly id: string;
+      readonly title: string;
+      readonly source?: string;
+      readonly snippet?: string;
+      readonly freshness?: string;
+    }> = [];
+    for (const item of resultObj.hits) {
+      const rec = asRec(item);
+      if (!rec) continue;
+      const id = asStr(rec.id) ?? asStr(rec.workId) ?? String(hits.length);
+      const title = asStr(rec.title) ?? asStr(rec.workId) ?? "记忆条目";
+      const source = asStr(rec.source);
+      const snippet = asStr(rec.snippet) ?? asStr(rec.summary);
+      const freshness = asStr(rec.freshness);
+      hits.push({
+        id,
+        title,
+        ...(source ? { source } : {}),
+        ...(snippet ? { snippet } : {}),
+        ...(freshness ? { freshness } : {}),
+      });
+    }
+    return hits;
+  }, [resultObj]);
+
+  const countsMap = asRec(resultObj?.counts);
+  const edgeRec = asRec(resultObj?.edge);
+  const removedEdge =
+    asBool(resultObj?.removed) === true &&
+    (asStr(resultObj?.fromId) || asStr(resultObj?.toId))
+      ? {
+          fromId: asStr(resultObj?.fromId),
+          kind: asStr(resultObj?.kind) ?? "rel",
+          toId: asStr(resultObj?.toId),
+        }
+      : undefined;
+  const artifactRec = asRec(resultObj?.artifact);
+  const eventRec = asRec(resultObj?.event);
+  const eventRecKind = eventRec ? extractWorkEventKind(eventRec) : undefined;
+  const eventRecSummary = eventRec ? extractWorkEventSummary(eventRec) : undefined;
+  const hasEventRecContent = Boolean(eventRecKind || eventRecSummary);
+  const eventsArr = Array.isArray(resultObj?.events)
+    ? resultObj.events
+        .map((e) => asRec(e))
+        .filter((e): e is BuiltinMcpRec => Boolean(e))
+    : undefined;
+
+  const argsDataRec = asRec(args?.data);
+  const queryText =
+    asStr(resultObj?.query) ?? asStr(args?.q) ?? asStr(args?.query);
+  const argWorkId =
+    asStr(args?.work_id) ?? asStr(args?.workId) ?? asStr(args?.id);
+
+  const headerSubject = (() => {
+    if (queryText) return `“${queryText}”`;
+    if (singleWork && asStr(singleWork.title)) return asStr(singleWork.title);
+    if (eventRecSummary) return eventRecSummary;
+    if (asStr(args?.summary)) return asStr(args?.summary);
+    if (asStr(argsDataRec?.title)) return asStr(argsDataRec?.title);
+    if (asStr(args?.title)) return asStr(args?.title);
+    if (nonRedundantBrief) return nonRedundantBrief;
+    if (argWorkId) return shortOpaqueId(argWorkId, 16);
+    return undefined;
+  })();
+
+  const headerMetric = (() => {
+    if (errorMessage) return null;
+    if (workList !== undefined) return `${workList.length} 项`;
+    if (recallHits !== undefined) return `${recallHits.length} 条记忆`;
+    if (eventsArr !== undefined) return `${eventsArr.length} 条事件`;
+    if (removedEdge) return "已解除关联";
+    if (singleWork && asStr(singleWork.status)) {
+      const st = lookupWorkStatusLabel(asStr(singleWork.status));
+      return st?.label ?? asStr(singleWork.status)!;
+    }
+    if (countsMap) {
+      let sum = 0;
+      for (const v of Object.values(countsMap)) {
+        if (typeof v === "number" && Number.isFinite(v)) sum += v;
+      }
+      return sum > 0 ? `共 ${sum} 项` : null;
+    }
+    return null;
+  })();
+
+  const renderedStructured = Boolean(
+    workList !== undefined ||
+      recallHits !== undefined ||
+      singleWork ||
+      countsMap ||
+      edgeRec ||
+      removedEdge ||
+      artifactRec ||
+      hasEventRecContent ||
+      eventsArr !== undefined,
+  );
+  const hasDetail = Boolean(
+    errorMessage ||
+      renderedStructured ||
+      (args && Object.keys(args).length > 0) ||
+      resultText,
+  );
+
+  return (
+    <CollapsibleSpineBlock
+      open={isExpanded}
+      onToggle={onToggle}
+      canToggle={hasDetail}
+      className="tool-spine-item tool-intent-metis-mcp tool-intent-work"
+      bodyClassName="tool-spine-indent tool-metis-mcp-body"
+      testId="tool-card-work"
+      dataToolKind="mcp"
+      dataStatus={errorMessage ? "error" : tool.status}
+      renderHeader={({ open, stuck, onHeaderClick, inlineChevron }) => (
+        <button
+          type="button"
+          className="tool-spine-row-btn"
+          data-stream-nav-item="true"
+          data-stream-disclosure={hasDetail ? "true" : undefined}
+          aria-expanded={hasDetail ? open : undefined}
+          disabled={!hasDetail}
+          title={stuck ? "点击回到顶部" : undefined}
+          onClick={onHeaderClick}
+        >
+          <span className="tool-spine-row-main">
+            {inlineChevron}
+            <ToolStatusDot status={errorMessage ? "error" : tool.status} />
+            <Layers
+              size={12}
+              className={`tool-kind-icon ${tool.status === "error" || errorMessage ? "tone-error" : "tone-mcp"}`}
+              aria-hidden="true"
+            />
+            <span className="tool-verb">{actionVerb}</span>
+            {headerSubject && (
+              <span className="tool-metis-subject" title={headerSubject}>
+                {headerSubject}
+              </span>
+            )}
+          </span>
+          <span className="tool-spine-row-meta mono tnum">
+            {headerMetric && (
+              <span className="tool-inline-metric">{headerMetric}</span>
+            )}
+            {(tool.status === "error" || Boolean(errorMessage)) && (
+              <span className="tool-exit-inline">ERR</span>
+            )}
+            {tool.status !== "running" && tool.durationMs > 0 && (
+              <span className="tool-duration">
+                {formatToolDuration(tool.durationMs)}
+              </span>
+            )}
+          </span>
+        </button>
+      )}
+    >
+      {errorMessage && (
+        <div className="tool-metis-error-row" role="alert">
+          <AlertCircle size={12} aria-hidden="true" />
+          <span>{errorMessage}</span>
+        </div>
+      )}
+
+      {workList !== undefined && (
+        workList.length > 0 ? (
+          <div className="tool-metis-roster" data-testid="tool-work-list">
+            {workList.slice(0, 24).map((item) => {
+              const st = lookupWorkStatusLabel(item.status);
+              return (
+                <div key={item.id} className="tool-metis-roster-row">
+                  <span className="tool-metis-roster-main">
+                    <span
+                      className={`tool-micro-dot is-${st?.tone === "running" ? "running" : st?.tone === "error" ? "error" : "done"}`}
+                      aria-hidden="true"
+                    />
+                    <span
+                      className="tool-metis-roster-title"
+                      title={item.title}
+                    >
+                      {item.title}
+                    </span>
+                    <span className="tool-metis-roster-meta mono">
+                      {shortOpaqueId(item.id, 12)}
+                    </span>
+                  </span>
+                  <span className="tool-metis-roster-right mono">
+                    {st && (
+                      <span className={`tool-metis-status-text is-${st.tone}`}>
+                        {st.label}
+                      </span>
+                    )}
+                  </span>
+                </div>
+              );
+            })}
+            {workList.length > 24 && (
+              <div className="tool-inline-hint">
+                仅展示前 24 项（共 {workList.length} 项）
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="tool-empty-note">暂无匹配事项</div>
+        )
+      )}
+
+      {singleWork && (
+        <div className="tool-metis-section" data-testid="tool-work-detail">
+          <div className="tool-metis-kv-strip mono">
+            {asStr(singleWork.id) && (
+              <span>
+                <span className="tool-metis-kv-k">ID</span>{" "}
+                {shortOpaqueId(asStr(singleWork.id), 16)}
+              </span>
+            )}
+            {asStr(singleWork.status) && (
+              <span
+                className={`tool-metis-status-text is-${lookupWorkStatusLabel(asStr(singleWork.status))?.tone ?? "muted"}`}
+              >
+                {lookupWorkStatusLabel(asStr(singleWork.status))?.label ??
+                  asStr(singleWork.status)}
+              </span>
+            )}
+            {asStr(singleWork.priority) && (
+              <span>
+                <span className="tool-metis-kv-k">优先级</span>{" "}
+                {asStr(singleWork.priority)}
+              </span>
+            )}
+          </div>
+          {(asStr(singleWork.summary) || asStr(singleWork.description)) && (
+            <div className="tool-metis-desc">
+              {asStr(singleWork.summary) ?? asStr(singleWork.description)}
+            </div>
+          )}
+        </div>
+      )}
+
+      {countsMap && (
+        <div className="tool-metis-kv-strip mono" data-testid="tool-work-counts">
+          {Object.entries(countsMap).map(([k, v]) => {
+            if (typeof v !== "number" || !Number.isFinite(v)) return null;
+            const label = lookupWorkStatusLabel(k)?.label ?? k;
+            return (
+              <span key={k}>
+                <span className="tool-metis-kv-k">{label}</span> {v}
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      {recallHits !== undefined && (
+        recallHits.length > 0 ? (
+          <div className="tool-metis-roster" data-testid="tool-work-recall-hits">
+            {recallHits.slice(0, 16).map((hit) => (
+              <div key={hit.id} className="tool-metis-hit-item">
+                <div className="tool-metis-roster-row">
+                  <span className="tool-metis-roster-main">
+                    <span className="tool-metis-roster-title">{hit.title}</span>
+                    {hit.source && (
+                      <span className="tool-metis-inline-tag mono">
+                        {hit.source}
+                      </span>
+                    )}
+                  </span>
+                  {hit.freshness && (
+                    <span className="tool-metis-roster-meta mono">
+                      {hit.freshness}
+                    </span>
+                  )}
+                </div>
+                {hit.snippet && (
+                  <div className="tool-metis-hit-snippet">{hit.snippet}</div>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="tool-empty-note">未找到相关工作记忆</div>
+        )
+      )}
+
+      {edgeRec && (
+        <div className="tool-metis-kv-strip mono">
+          <span>{asStr(edgeRec.fromId) ?? asStr(edgeRec.from_id)}</span>
+          <span className="tool-metis-kv-k">
+            —{asStr(edgeRec.kind) ?? "rel"}→
+          </span>
+          <span>{asStr(edgeRec.toId) ?? asStr(edgeRec.to_id)}</span>
+        </div>
+      )}
+
+      {removedEdge && (
+        <div className="tool-metis-kv-strip mono">
+          <span className="tool-metis-kv-k">已解除关联</span>
+          <span>{removedEdge.fromId}</span>
+          <span className="tool-metis-kv-k">—{removedEdge.kind}→</span>
+          <span>{removedEdge.toId}</span>
+        </div>
+      )}
+
+      {artifactRec && (
+        <div className="tool-metis-section">
+          <div className="tool-metis-kv-strip mono">
+            {asStr(artifactRec.kind) && (
+              <span className="tool-metis-inline-tag">
+                {asStr(artifactRec.kind)}
+              </span>
+            )}
+            <span>{asStr(artifactRec.title) ?? asStr(artifactRec.path)}</span>
+            {asStr(artifactRec.freshness) && (
+              <span className="tool-metis-roster-meta">
+                {asStr(artifactRec.freshness)}
+              </span>
+            )}
+            {asStr(artifactRec.path) && onOpenFile && (
+              <button
+                type="button"
+                className="tool-inline-file-link mono"
+                data-testid="tool-file-link"
+                data-file-ref={asStr(artifactRec.path)}
+                onClick={() =>
+                  onOpenFile({ rawPath: asStr(artifactRec.path)! })
+                }
+              >
+                {asStr(artifactRec.path)}
+              </button>
+            )}
+          </div>
+          {asStr(artifactRec.l1Summary) && (
+            <div className="tool-metis-desc">{asStr(artifactRec.l1Summary)}</div>
+          )}
+        </div>
+      )}
+
+      {hasEventRecContent && (
+        <div className="tool-metis-kv-strip">
+          {eventRecKind && (
+            <span className="tool-metis-inline-tag mono">{eventRecKind}</span>
+          )}
+          {eventRecSummary && (
+            <span className="tool-metis-desc">{eventRecSummary}</span>
+          )}
+        </div>
+      )}
+
+      {eventsArr !== undefined && (
+        eventsArr.length > 0 ? (
+          <div className="tool-metis-roster" data-testid="tool-work-events">
+            {eventsArr.slice(0, 16).map((ev, idx) => {
+              const evKind = extractWorkEventKind(ev);
+              const evSummary = extractWorkEventSummary(ev);
+              return (
+                <div
+                  key={asStr(ev.id) ?? idx}
+                  className="tool-metis-roster-row"
+                >
+                  <span className="tool-metis-roster-main">
+                    {evKind && (
+                      <span className="tool-metis-roster-key mono">
+                        {evKind}
+                      </span>
+                    )}
+                    <span className="tool-metis-roster-title">
+                      {evSummary ?? (evKind ? "" : "—")}
+                    </span>
+                  </span>
+                  {asStr(ev.actor) && (
+                    <span className="tool-metis-roster-meta mono">
+                      {asStr(ev.actor)}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="tool-empty-note">暂无事件记录</div>
+        )
+      )}
+
+      {!renderedStructured && !errorMessage && resultText && (
+        <SmartResultViewer
+          label={tool.status === "error" ? "错误" : "结果"}
+          text={resultText}
+          onOpenFile={onOpenFile}
+        />
+      )}
+
+      {!renderedStructured &&
+        !errorMessage &&
+        !resultText &&
+        args &&
+        Object.keys(args).length > 0 && (
+          <StructuredKvTable
+            label="参数"
+            args={args}
+            onOpenFile={onOpenFile}
+          />
+        )}
+
+      {truncated && (
+        <div className="tool-inline-hint">结果已截断</div>
+      )}
+    </CollapsibleSpineBlock>
+  );
+}
+
+/* ---------------------------------------------------------------------------
  * 11a. MCP Semantic View (Structured KV Table + Smart Result Viewer)
  * ------------------------------------------------------------------------- */
 export function McpToolCard({
@@ -4786,16 +7900,15 @@ export function McpToolCard({
   const { server, toolName } = parseMcpDisplay(tool);
   const iconKind: MetisToolKind = tool.mcpSemanticKind ?? "mcp";
   const subtitle = tool.brief?.trim() || tool.summary?.trim() || "";
-  const showSubtitle =
-    subtitle.length > 0 &&
-    subtitle.toLowerCase() !== toolName.toLowerCase() &&
-    subtitle.toLowerCase() !== tool.name.toLowerCase();
+  const showSubtitle = !isRedundantToolDisplaySubtitle(subtitle, tool);
 
   const argsRecord = useMemo(() => {
     if (payload?.args) {
       return stripMcpSyntheticInputKeys(payload.args);
     }
-    const rawRec = tryParseJsonRecord(tool.inputPreview);
+    const rawRec =
+      tryParseJsonRecord(tool.inputPreview) ??
+      parseMetisJsonObjectLenient(tool.inputPreview).record;
     if (!rawRec) return undefined;
     const parsed = parseMcpToolCall({
       name: tool.name,
@@ -4906,6 +8019,12 @@ export function GenericToolCard({
     tool.inputPreview || tool.outputPreview || tool.outputTail,
   );
   const fileRef = onOpenFile ? resolveStructuredFileRef(tool) : null;
+  const displayName = useMemo(() => formatToolDisplayName(tool), [tool]);
+  const showSummary = Boolean(
+    tool.summary &&
+      tool.summary.trim().toLowerCase() !== displayName.trim().toLowerCase() &&
+      !isRedundantToolDisplaySubtitle(tool.summary, tool),
+  );
 
   return (
     <CollapsibleSpineBlock
@@ -4927,16 +8046,16 @@ export function GenericToolCard({
             data-stream-disclosure={hasDetail ? "true" : undefined}
             aria-expanded={hasDetail ? open : undefined}
             disabled={!hasDetail}
-            title={stuck ? "点击回到顶部" : undefined}
+            title={stuck ? "点击回到顶部" : tool.name}
             onClick={onHeaderClick}
           >
             {inlineChevron}
             <ToolStatusDot status={tool.status} />
             <KindStrokeIcon kind={resolvedKind} size={12} status={tool.status} />
-            <span className="tool-generic-name mono">{tool.name}</span>
+            <span className="tool-generic-name mono">{displayName}</span>
           </button>
 
-          {tool.summary && (
+          {showSummary && (
             <button
               type="button"
               className="tool-spine-subject"
@@ -4997,6 +8116,7 @@ export function ToolCallCardDispatcher({
   entry,
   isExpanded,
   onToggle,
+  sessions,
   matchedSubagentSession,
   childMessages,
   onOpenSubagentSession,
@@ -5006,6 +8126,7 @@ export function ToolCallCardDispatcher({
   entry: Extract<ToolTimelineGroupEntry, { kind: "single" }>;
   isExpanded: boolean;
   onToggle: () => void;
+  sessions?: readonly SessionItem[];
   matchedSubagentSession?: SessionItem | null;
   childMessages?: readonly MessageItem[];
   onOpenSubagentSession?: (childSessionId: string) => void;
@@ -5081,6 +8202,48 @@ export function ToolCallCardDispatcher({
         />
       );
     case "mcp":
+      if (isMetisAgentsManagementRenderable(tool)) {
+        return (
+          <SubagentManagementCard
+            tool={tool}
+            isExpanded={isExpanded}
+            onToggle={onToggle}
+            sessions={sessions}
+            onOpenSubagentSession={onOpenSubagentSession}
+            onOpenFile={onOpenFile}
+          />
+        );
+      }
+      if (isMetisTerminalTaskRenderable(tool)) {
+        return (
+          <MetisTerminalTaskCard
+            tool={tool}
+            isExpanded={isExpanded}
+            onToggle={onToggle}
+            onOpenFile={onOpenFile}
+          />
+        );
+      }
+      if (isMetisConfigRenderable(tool)) {
+        return (
+          <MetisConfigCard
+            tool={tool}
+            isExpanded={isExpanded}
+            onToggle={onToggle}
+            onOpenFile={onOpenFile}
+          />
+        );
+      }
+      if (isMetisWorkRenderable(tool)) {
+        return (
+          <MetisWorkCard
+            tool={tool}
+            isExpanded={isExpanded}
+            onToggle={onToggle}
+            onOpenFile={onOpenFile}
+          />
+        );
+      }
       return (
         <McpToolCard
           tool={tool}
@@ -5104,6 +8267,48 @@ export function ToolCallCardDispatcher({
         />
       );
     default:
+      if (isMetisAgentsManagementRenderable(tool)) {
+        return (
+          <SubagentManagementCard
+            tool={tool}
+            isExpanded={isExpanded}
+            onToggle={onToggle}
+            sessions={sessions}
+            onOpenSubagentSession={onOpenSubagentSession}
+            onOpenFile={onOpenFile}
+          />
+        );
+      }
+      if (isMetisTerminalTaskRenderable(tool)) {
+        return (
+          <MetisTerminalTaskCard
+            tool={tool}
+            isExpanded={isExpanded}
+            onToggle={onToggle}
+            onOpenFile={onOpenFile}
+          />
+        );
+      }
+      if (isMetisConfigRenderable(tool)) {
+        return (
+          <MetisConfigCard
+            tool={tool}
+            isExpanded={isExpanded}
+            onToggle={onToggle}
+            onOpenFile={onOpenFile}
+          />
+        );
+      }
+      if (isMetisWorkRenderable(tool)) {
+        return (
+          <MetisWorkCard
+            tool={tool}
+            isExpanded={isExpanded}
+            onToggle={onToggle}
+            onOpenFile={onOpenFile}
+          />
+        );
+      }
       return (
         <GenericToolCard
           tool={tool}
