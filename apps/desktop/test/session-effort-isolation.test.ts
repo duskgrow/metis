@@ -498,8 +498,8 @@ test("FloatingComposer disables spellcheck, removes effortByModel from EffortPic
     html,
     /class="[^"]*composer-textarea[^"]*"[^>]*spellcheck="false"/,
   );
-  // EffortPicker displays session's own "high", NOT effortByModel's "low"
-  assert.match(html, /data-testid="effort-picker-trigger"[\s\S]*?>high</);
+  // RunProfileCapsule displays session's own "high", NOT effortByModel's "low"
+  assert.match(html, /data-testid="run-profile-effort-label"[^>]*>high</);
 
   // Renderer index.html disables spellcheck on <body>
   const indexHtml = readFileSync(
@@ -843,11 +843,11 @@ test("ModelPicker uses effortByModel only when switching to a different model an
       );
     });
     const effBefore = container.findFirst(
-      (el) => el.getAttribute("data-testid") === "effort-picker-trigger",
+      (el) => el.getAttribute("data-testid") === "run-profile-effort-label",
     );
     assert.equal(effBefore?.textContent.trim(), "high");
 
-    // Same session transitions to effort: undefined -> EffortPicker must fall back to model default ("medium"), NOT stay stuck at "high"
+    // Same session transitions to effort: undefined -> RunProfileCapsule must fall back to model default ("medium"), NOT stay stuck at "high"
     const sCleared = makeSession("s-sync", {
       provider: "openai",
       model: "gpt-5",
@@ -869,11 +869,11 @@ test("ModelPicker uses effortByModel only when switching to a different model an
       );
     });
     const effAfterClear = container.findFirst(
-      (el) => el.getAttribute("data-testid") === "effort-picker-trigger",
+      (el) => el.getAttribute("data-testid") === "run-profile-effort-label",
     );
     assert.equal(effAfterClear?.textContent.trim(), "medium");
 
-    // Switching same session to non-reasoning model hides EffortPicker cleanly
+    // Switching same session to non-reasoning model hides effort segment cleanly
     const sPlain = makeSession("s-sync", {
       provider: "openai",
       model: "gpt-4o",
@@ -895,7 +895,7 @@ test("ModelPicker uses effortByModel only when switching to a different model an
       );
     });
     const effOnPlain = container.findFirst(
-      (el) => el.getAttribute("data-testid") === "effort-picker-trigger",
+      (el) => el.getAttribute("data-testid") === "run-profile-effort-label",
     );
     assert.equal(effOnPlain, null);
   } finally {

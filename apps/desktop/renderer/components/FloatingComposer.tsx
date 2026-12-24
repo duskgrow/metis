@@ -105,8 +105,15 @@ import {
   canAttachAdditionalDirectories,
   formatDirBasename,
 } from "./mcp-dirs-utils";
-import { EffortPicker, ModelPicker } from "./ModelEffortPicker";
-import { FALLBACK_DEFAULT_ROLE, RolePicker } from "./RolePicker";
+import {
+  DEFAULT_METIS_ROLE_ID,
+  resolveCanonicalRoleId,
+} from "@metis/protocol/roles";
+import { FALLBACK_DEFAULT_ROLE } from "./RolePicker";
+import {
+  RunProfileCapsule,
+  resolveRolePresetSyncTarget,
+} from "./RunProfileCapsule";
 import { SessionOptionsPopover } from "./SessionOptionsPopover";
 import { SessionTelemetryStrip } from "./SessionTelemetryStrip";
 
@@ -169,6 +176,12 @@ interface FloatingComposerProps {
   onPermissionModeChange?: (mode: PermissionMode) => void;
   roles?: readonly MetisRoleSpec[];
   onSelectRole?: (roleId: string) => void;
+  onSaveRolePreset?: (
+    role: MetisRoleSpec,
+    preset: { readonly preferredModel: string; readonly effort?: string },
+  ) =>
+    | Promise<{ readonly ok: boolean; readonly error?: string }>
+    | { readonly ok: boolean; readonly error?: string };
   onOpenRoleSettings?: () => void;
   onRevokeSessionGrant?: (grantId: string) => void | Promise<unknown>;
   onSetConfigOption?: (
@@ -542,6 +555,7 @@ export function FloatingComposer({
   onPermissionModeChange: _onPermissionModeChange,
   roles,
   onSelectRole,
+  onSaveRolePreset,
   onOpenRoleSettings,
   onRevokeSessionGrant,
   onSetConfigOption,
@@ -576,11 +590,9 @@ export function FloatingComposer({
   );
   const [openPop, setOpenPop] = useState<
     | "attach"
-    | "role"
+    | "profile"
     | "grants"
     | "options"
-    | "model"
-    | "effort"
     | "preview"
     | null
   >(null);
@@ -599,10 +611,27 @@ export function FloatingComposer({
   const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(
     null,
   );
-  const [draftRoleId, setDraftRoleId] = useState<string>(
-    session.roleId ?? "default",
+  const resolveInitialRoleId = (
+    rawRoleId: string | undefined,
+    roleList: readonly MetisRoleSpec[] | undefined,
+  ): string => {
+    if (rawRoleId?.trim()) {
+      const canonical = resolveCanonicalRoleId(rawRoleId.trim());
+      if (!roleList || roleList.length === 0) return canonical;
+      if (roleList.some((r) => r.id === canonical)) return canonical;
+      if (roleList.some((r) => r.id === rawRoleId.trim())) return rawRoleId.trim();
+      return canonical;
+    }
+    return (
+      roleList?.find((r) => r.isDefault)?.id ??
+      roleList?.find((r) => r.id === DEFAULT_METIS_ROLE_ID)?.id ??
+      DEFAULT_METIS_ROLE_ID
+    );
+  };
+  const [draftRoleId, setDraftRoleId] = useState<string>(() =>
+    resolveInitialRoleId(session.roleId, roles),
   );
-  const draftRoleIdRef = useRef<string>(session.roleId ?? "default");
+  const draftRoleIdRef = useRef<string>(draftRoleId);
   draftRoleIdRef.current = draftRoleId;
   const onSelectRoleRef = useRef(onSelectRole);
   onSelectRoleRef.current = onSelectRole;
@@ -613,6 +642,21 @@ export function FloatingComposer({
   const [effort, setEffort] = useState<ReasoningEffort | undefined>(
     session.effort,
   );
+  const activeModelsRef = useRef(activeModels);
+  activeModelsRef.current = activeModels;
+  const effortByModelRef = useRef(effortByModel);
+  effortByModelRef.current = effortByModel;
+  const activeProviderRef = useRef(activeProvider);
+  activeProviderRef.current = activeProvider;
+  const providerRef = useRef(provider);
+  providerRef.current = provider;
+  const modelNameRef = useRef(modelName);
+  modelNameRef.current = modelName;
+  const effortRef = useRef(effort);
+  effortRef.current = effort;
+  const handlePickerSelectModelRef = useRef<
+    (p: string, m: string, eff?: string) => void
+  >(() => {});
   const [modHeld, setModHeld] = useState(false);
   const [suggestIdx, setSuggestIdx] = useState(0);
   const [needModelWarn, setNeedModelWarn] = useState(false);
@@ -726,9 +770,33 @@ export function FloatingComposer({
   }, []);
 
   const selectDraftRole = useCallback((roleId: string) => {
-    draftRoleIdRef.current = roleId;
-    setDraftRoleId(roleId);
-    onSelectRoleRef.current?.(roleId);
+    const canonical = resolveCanonicalRoleId(roleId);
+    const list = availableRolesRef.current;
+    const matched = list.find((r) => r.id === canonical) ?? list.find((r) => r.id === roleId);
+    const resolvedId = matched?.id ?? canonical;
+    draftRoleIdRef.current = resolvedId;
+    setDraftRoleId(resolvedId);
+    onSelectRoleRef.current?.(resolvedId);
+
+    const syncTarget = resolveRolePresetSyncTarget({
+      role: matched,
+      models: activeModelsRef.current,
+      activeProvider: providerRef.current ?? activeProviderRef.current,
+      activeModel: modelNameRef.current,
+      effortByModel: effortByModelRef.current,
+    });
+    if (
+      syncTarget &&
+      (syncTarget.provider !== providerRef.current ||
+        syncTarget.model !== modelNameRef.current ||
+        syncTarget.effort !== effortRef.current)
+    ) {
+      handlePickerSelectModelRef.current(
+        syncTarget.provider,
+        syncTarget.model,
+        syncTarget.effort,
+      );
+    }
   }, []);
 
   const cycleDraftRole = useCallback(() => {
@@ -869,7 +937,7 @@ export function FloatingComposer({
 
       userEditedTargetRef.current = false;
       modelSelectSeqRef.current += 1;
-      const nextRoleId = session.roleId ?? "default";
+      const nextRoleId = resolveInitialRoleId(session.roleId, availableRolesRef.current);
       const nextProvider = session.provider ?? activeProvider;
       draftRoleIdRef.current = nextRoleId;
       setDraftRoleId(nextRoleId);
@@ -995,7 +1063,7 @@ export function FloatingComposer({
     setEffort(session.effort);
   }, [session.provider, session.model, session.effort]);
   useEffect(() => {
-    const nextRoleId = session.roleId ?? "default";
+    const nextRoleId = resolveInitialRoleId(session.roleId, availableRolesRef.current);
     draftRoleIdRef.current = nextRoleId;
     setDraftRoleId(nextRoleId);
   }, [session.roleId]);
@@ -1102,11 +1170,7 @@ export function FloatingComposer({
   }, []);
 
   useEffect(() => {
-    const childOwnsEscape =
-      openPop === "role" ||
-      openPop === "model" ||
-      openPop === "effort" ||
-      openPop === "options";
+    const childOwnsEscape = openPop === "profile" || openPop === "options";
     const hasOwnPopover =
       (openPop !== null && !childOwnsEscape) ||
       Boolean(previewChipId) ||
@@ -1366,7 +1430,7 @@ export function FloatingComposer({
     : null;
   const effectiveRoleId = session.isDraft
     ? draftRoleId
-    : (session.roleId ?? "default");
+    : resolveInitialRoleId(session.roleId, availableRoles);
   const matchedRole = availableRoles.find((r) => r.id === effectiveRoleId);
   const roleDisplayName = session.isDraft
     ? (matchedRole?.name ?? session.roleName ?? effectiveRoleId)
@@ -1895,7 +1959,7 @@ export function FloatingComposer({
     }
     setInspectedNodeId((cur) => (cur === node.id ? null : node.id));
   };
-  const togglePop = (pop: "attach" | "role" | "grants" | "preview") => {
+  const togglePop = (pop: "attach" | "profile" | "grants" | "preview") => {
     setOpenPop(openPop === pop ? null : pop);
     setPreviewChipId(null);
     setInspectedNodeId(null);
@@ -2016,6 +2080,7 @@ export function FloatingComposer({
       effort: eff,
     };
   };
+  handlePickerSelectModelRef.current = handlePickerSelectModel;
 
   return (
     <div className="composer-inner">
@@ -2998,27 +3063,6 @@ export function FloatingComposer({
                 </div>
               )}
             </div>
-            {!isSubagent && (
-              <RolePicker
-                roles={availableRoles}
-                activeRoleId={effectiveRoleId}
-                displayName={roleDisplayName}
-                isLocked={!session.isDraft}
-                disabled={disabled}
-                pulse={rolePulse}
-                open={openPop === "role"}
-                onOpenChange={(next) => {
-                  setOpenPop(next ? "role" : null);
-                  if (next) {
-                    setPreviewChipId(null);
-                    setInspectedNodeId(null);
-                  }
-                }}
-                onSelectRole={selectDraftRole}
-                onOpenRoleSettings={onOpenRoleSettings}
-                onReturnFocus={focusEditor}
-              />
-            )}
             {!isSubagent && activeSessionGrants.length > 0 && (
               <div className="pop-anchor">
                 <button
@@ -3202,7 +3246,12 @@ export function FloatingComposer({
                   onUpdateOption={onSetConfigOption}
                   onReturnFocus={focusEditor}
                 />
-                <ModelPicker
+                <RunProfileCapsule
+                  roles={availableRoles}
+                  activeRoleId={effectiveRoleId}
+                  roleDisplayName={roleDisplayName}
+                  isRoleLocked={!session.isDraft}
+                  rolePulse={rolePulse}
                   models={activeModels}
                   providers={configurableProviders}
                   activeProvider={provider ?? activeProvider}
@@ -3210,25 +3259,19 @@ export function FloatingComposer({
                   effortByModel={effortByModel}
                   activeEffort={effort}
                   disabled={disabled}
-                  open={openPop === "model"}
+                  open={openPop === "profile"}
                   onOpenChange={(next) => {
-                    setOpenPop(next ? "model" : null);
+                    setOpenPop(next ? "profile" : null);
+                    if (next) {
+                      setPreviewChipId(null);
+                      setInspectedNodeId(null);
+                    }
                   }}
+                  onSelectRole={selectDraftRole}
                   onSelectModel={handlePickerSelectModel}
+                  onSaveRolePreset={onSaveRolePreset}
+                  onOpenRoleSettings={onOpenRoleSettings}
                   onOpenModelSettings={onOpenModelSettings}
-                  onReturnFocus={focusEditor}
-                />
-                <EffortPicker
-                  models={activeModels}
-                  activeProvider={provider ?? activeProvider}
-                  activeModel={modelName}
-                  activeEffort={effort}
-                  disabled={disabled}
-                  open={openPop === "effort"}
-                  onOpenChange={(next) => {
-                    setOpenPop(next ? "effort" : null);
-                  }}
-                  onSelectModel={handlePickerSelectModel}
                   onReturnFocus={focusEditor}
                 />
               </>

@@ -524,15 +524,16 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
       )
       assert.equal(createRes.status, 200)
       const created = (await createRes.json()) as HostCreateSessionResponse
-      assert.equal(created.session?.roleId, 'default')
-      assert.equal(created.session?.roleName, '默认编码角色')
+      // Legacy alias 'default' transparently resolves to canonical 'orchestrator'
+      assert.equal(created.session?.roleId, 'orchestrator')
+      assert.equal(created.session?.roleName, '任务编排')
       assert.equal(created.session?.capabilities.supportsCompact, true)
 
       // Verify spawn args + session/new wire params
       assert.equal(mock.spawns.length, 1)
       const firstSpawn = mock.spawns[0]!
       assert.ok(firstSpawn.spec.args.includes('--agent'))
-      assert.ok(firstSpawn.spec.args.includes('metis-default'))
+      assert.ok(firstSpawn.spec.args.includes('metis-orchestrator'))
 
       const sessionNewReq = firstSpawn.requests.find((r) => r.method === 'session/new')
       assert.ok(sessionNewReq)
@@ -541,7 +542,7 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
         readonly antigravity: { readonly systemPrompt: { readonly append: string } }
       }
       assert.match(meta.antigravity.systemPrompt.append, /REFUSAL_IS_FINAL/)
-      assert.match(meta.antigravity.systemPrompt.append, /默认编码角色/)
+      assert.match(meta.antigravity.systemPrompt.append, /任务编排/)
 
       // Verify per-session AGY policy JSON exists
       const oldPolicyPath = join(policiesDir, 'agy-drv-1.json')
@@ -549,7 +550,7 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
       const policyJson = JSON.parse(readFileSync(oldPolicyPath, 'utf8')) as {
         readonly roleId: string
       }
-      assert.equal(policyJson.roleId, 'default')
+      assert.equal(policyJson.roleId, 'orchestrator')
 
       // 2. Cold DSH session listing overlays roleId/roleName without calling resolveAgent
       const listSessionsRes = await handler(
@@ -558,7 +559,7 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
       const listSessionsJson = (await listSessionsRes.json()) as HostSessionsListResponse
       const coldDsh = listSessionsJson.sessions.find((s) => s.sessionId === 'dsh-cold-role-1')
       assert.equal(coldDsh?.roleId, 'explorer')
-      assert.equal(coldDsh?.roleName, '代码探索与调研员')
+      assert.equal(coldDsh?.roleName, '探索调研员')
       assert.equal(resolveAgentCalls, 0)
 
       // 3. 4-state ACP permission enforcement + strict blocking rememberSession
@@ -716,7 +717,7 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
 
       // Verify new session inherited roleId + cwd + seeded systemPrompt.append + policy file
       const newSummary = acpService.getSessionSummary(compactJson.sessionId!)
-      assert.equal(newSummary?.roleId, 'default')
+      assert.equal(newSummary?.roleId, 'orchestrator')
       assert.equal(newSummary?.cwd, workspaceDir)
       assert.equal(existsSync(join(policiesDir, 'agy-drv-2.json')), true)
 
@@ -825,7 +826,7 @@ describe('Phase 2A HTTP routes, ACP role compilation, strict grants & /compact r
       assert.equal(evRes.status, 200)
       const evJson = (await evRes.json()) as HostSessionEventsResponse
       assert.equal(evJson.session?.roleId, 'planner')
-      assert.equal(evJson.session?.roleName, '规划与架构设计')
+      assert.equal(evJson.session?.roleName, '架构规划')
       assert.equal(evJson.session?.sessionGrants?.length, 1)
 
       // Minor #7: strict 400 BAD_REQUEST on invalid roleId in POST /api/metis/sessions & GET /api/metis/runtime/roles?id=

@@ -1476,12 +1476,18 @@ function DesktopWorkspace({
         ) ?? undefined;
       const workspaceArg =
         matchedWs?.id || matchedWs?.project || cleanCwd || cleanProject || "";
+      const recommendedRoleId =
+        work.status === "shaping"
+          ? "planner"
+          : work.status === "review"
+            ? "reviewer"
+            : "orchestrator";
       selectPrimaryTab("sessions");
       const created = await bridge.createSession(
         targetHostId,
         workspaceArg,
         undefined,
-        { pendingWorkId: work.id },
+        { pendingWorkId: work.id, roleId: recommendedRoleId },
       );
       if (workSessionCreateSeqRef.current !== seq) return;
       focusComposer();

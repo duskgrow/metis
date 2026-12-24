@@ -120,11 +120,13 @@ import {
   type ExecutorEvent,
   type ExecutorMessage,
   type ExecutorPort,
+  type ExecutorRole,
   type ExecutorRunHandle,
   type ExecutorStartRequest,
   type IdGen,
   type IntakeClassifier,
   type RunId,
+  type RunKind,
   type SubscriptionMode,
   type Work,
   type WorkEdge,
@@ -190,6 +192,8 @@ export interface MetisWorkServiceOptions {
     sessionId: string,
     policy: MetisHostDshSessionPolicy | null,
   ) => void
+  readonly resolveRoleIdForWorkKind?: (runKind: RunKind, role: ExecutorRole) => string | undefined
+  readonly onSessionWorkContextChanged?: (sessionId: string, workContext: string | null) => void
   readonly intakeClassifier?: IntakeClassifier
   readonly anchorVerifier?: AnchorVerifier
   readonly clock?: Clock
@@ -975,6 +979,9 @@ export class MetisWorkService {
         resolveTarget: () => ({
           provider: this.activeAskProvider ?? provider,
         }),
+        ...(this.options.resolveRoleIdForWorkKind
+          ? { resolveRoleId: this.options.resolveRoleIdForWorkKind }
+          : {}),
         ...(this.options.onDshSessionPolicy
           ? { onDshSessionPolicy: this.options.onDshSessionPolicy }
           : {}),
@@ -3535,6 +3542,61 @@ export class MetisWorkService {
     }
   }
 
+  private buildWorkContextForItem(kernel: WorkKernel, workId: KernelWorkId): string | null {
+    const work = kernel.getWork(workId)
+    if (!work) return null
+    const lines: string[] = [
+      `Bound Work Item: ${work.id} (${work.status}) — ${work.title}`,
+    ]
+    const spec = typeof work.livingSpec === 'string' ? work.livingSpec.trim() : ''
+    if (spec) {
+      const clampedSpec = spec.length > 1400 ? `${spec.slice(0, 1397)}...` : spec
+      lines.push('', 'Living Spec:', clampedSpec)
+    }
+    if (work.acceptance.length > 0) {
+      const doneMap = isRecord(work.traits.acceptanceDone) ? work.traits.acceptanceDone : {}
+      lines.push('', 'Acceptance Criteria:')
+      for (const item of work.acceptance.slice(0, 12)) {
+        const mark = doneMap[item] === true ? '[x]' : '[ ]'
+        lines.push(`- ${mark} ${item}`)
+      }
+    }
+    lines.push(
+      '',
+      'Keep Work OS progress, status, and deliverables aligned with this Work item using your permitted metis-work tools.',
+    )
+    const text = lines.join('\n')
+    return text.length > 2400 ? `${text.slice(0, 2397)}...` : text
+  }
+
+  private buildWorkContextForCoordinator(kernel: WorkKernel, scopeKey: string): string {
+    const allWorks = kernel.listWorks({ limit: 40 })
+    const openWorks = allWorks.filter((w) => !isTerminalWorkStatus(w.status))
+    const byStatus = new Map<string, number>()
+    for (const w of openWorks) {
+      byStatus.set(w.status, (byStatus.get(w.status) ?? 0) + 1)
+    }
+    const statusSummary = [...byStatus.entries()]
+      .map(([status, count]) => `${status}=${count}`)
+      .join(', ')
+    const lines: string[] = [
+      `Coordinator Scope: ${scopeKey}`,
+      `Open Work Items (${openWorks.length}): ${statusSummary || 'none'}`,
+    ]
+    if (openWorks.length > 0) {
+      lines.push('', 'Frontier Snapshot:')
+      for (const w of openWorks.slice(0, 15)) {
+        lines.push(`- ${w.id} [${w.status}] ${w.title}`)
+      }
+    }
+    lines.push(
+      '',
+      'Use metis-work tools to inspect live details, coordinate across Work items, and delegate execution to scoped task leads rather than editing workspace files directly.',
+    )
+    const text = lines.join('\n')
+    return text.length > 2000 ? `${text.slice(0, 1997)}...` : text
+  }
+
   bindSession(req: WorkSessionBindRequest): WorkSessionBindResponse {
     const { kernel } = this.ensureOpen()
     if (req.action !== 'bind' && req.action !== 'unbind') {
@@ -3554,6 +3616,14 @@ export class MetisWorkService {
       const mode: SubscriptionMode =
         req.mode === 'ask_only' || req.mode === 'review_sync' ? req.mode : 'direct'
       kernel.bindSessionToWork(sessionId, workId, { mode, actor })
+      try {
+        this.options.onSessionWorkContextChanged?.(
+          sessionId,
+          this.buildWorkContextForItem(kernel, workId as KernelWorkId),
+        )
+      } catch {
+        // Best-effort prompt context sync; never break Work binding.
+      }
       return {
         ok: true,
         action: 'bind',
@@ -3565,6 +3635,11 @@ export class MetisWorkService {
     }
 
     kernel.unbindSessionFromWork(sessionId, { actor })
+    try {
+      this.options.onSessionWorkContextChanged?.(sessionId, null)
+    } catch {
+      // Best-effort prompt context cleanup.
+    }
     return {
       ok: true,
       action: 'unbind',
@@ -3608,6 +3683,17 @@ export class MetisWorkService {
       rotate: req.rotate === true,
       actor: optStr(req.actor) ?? 'human',
     })
+    try {
+      if (res.previousSessionId && res.previousSessionId !== res.sessionId) {
+        this.options.onSessionWorkContextChanged?.(res.previousSessionId, null)
+      }
+      this.options.onSessionWorkContextChanged?.(
+        res.sessionId,
+        this.buildWorkContextForCoordinator(kernel, res.scopeKey),
+      )
+    } catch {
+      // Best-effort prompt context sync; never break coordinator assignment.
+    }
     return {
       ok: true,
       scopeKey: res.scopeKey,

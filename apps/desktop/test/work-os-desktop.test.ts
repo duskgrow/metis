@@ -6562,14 +6562,14 @@ test("Option A CoPilotDock True Component Reuse: createMaterializedSession model
       );
     });
 
-    // Open ModelPicker inside FloatingComposer and choose GPT-5.4 Codex
+    // Open unified RunProfileCapsule inside FloatingComposer and choose GPT-5.4 Codex
     await act(async () => {
-      container.querySelector('[data-testid="model-picker-trigger"]')!.click();
+      container.querySelector('[data-testid="run-profile-trigger"]')!.click();
     });
     const codexOpt = container
-      .querySelectorAll('[data-testid="model-picker-popover"] [role="option"]')
+      .querySelectorAll('[data-testid="run-profile-model-list"] [role="option"]')
       .find((el) => el.textContent.includes("GPT-5.4 Codex"));
-    assert.ok(codexOpt, "expected GPT-5.4 Codex option in CoPilotDock ModelPicker");
+    assert.ok(codexOpt, "expected GPT-5.4 Codex option in CoPilotDock RunProfileCapsule");
     await act(async () => {
       codexOpt!.click();
     });
@@ -6730,10 +6730,10 @@ test("Option A CoPilotDock True Component Reuse: createMaterializedSession model
 
     // Attempt cross-engine model switch on existing coordSession s-1
     await act(async () => {
-      container.querySelector('[data-testid="model-picker-trigger"]')!.click();
+      container.querySelector('[data-testid="run-profile-trigger"]')!.click();
     });
     const codexOpt2 = container
-      .querySelectorAll('[data-testid="model-picker-popover"] [role="option"]')
+      .querySelectorAll('[data-testid="run-profile-model-list"] [role="option"]')
       .find((el) => el.textContent.includes("GPT-5.4 Codex"));
     assert.ok(codexOpt2, "expected GPT-5.4 Codex option for existing coordSession");
     await act(async () => {
@@ -6887,22 +6887,19 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
       { immediate: true },
     );
 
-    // 1. On Host A, pick GPT-5.4 Codex + explorer role (do not send yet)
+    // 1. On Host A, pick GPT-5.4 Codex + explorer role inside unified RunProfileCapsule (do not send yet)
     await act(async () => {
       root.render(renderForHost("host-a"));
     });
     await act(async () => {
-      container.querySelector('[data-testid="model-picker-trigger"]')!.click();
+      container.querySelector('[data-testid="run-profile-trigger"]')!.click();
     });
     const codexOpt = container
-      .querySelectorAll('[data-testid="model-picker-popover"] [role="option"]')
+      .querySelectorAll('[data-testid="run-profile-model-list"] [role="option"]')
       .find((el) => el.textContent.includes("GPT-5.4 Codex"));
     assert.ok(codexOpt, "expected GPT-5.4 Codex option on Host A");
     await act(async () => {
       codexOpt!.click();
-    });
-    await act(async () => {
-      container.querySelector('[data-testid="role-picker-trigger"]')!.click();
     });
     const explorerItem = container.querySelector('[data-testid="role-option-explorer"]');
     assert.ok(explorerItem, "expected explorer role option on Host A");
@@ -6911,12 +6908,12 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
     });
     assert.ok(
       container
-        .querySelector('[data-testid="model-picker-trigger"]')!
+        .querySelector('[data-testid="run-profile-trigger"]')!
         .textContent.includes("GPT-5.4 Codex"),
     );
     assert.equal(
       container
-        .querySelector('[data-testid="role-picker-trigger"]')!
+        .querySelector('[data-testid="run-profile-trigger"]')!
         .getAttribute("data-role-id"),
       "explorer",
     );
@@ -6926,7 +6923,7 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
       root.render(renderForHost("host-b"));
     });
     const hostBModelLabel =
-      container.querySelector('[data-testid="model-picker-trigger"]')!
+      container.querySelector('[data-testid="run-profile-trigger"]')!
         .textContent;
     assert.equal(
       hostBModelLabel.includes("GPT-5.4 Codex"),
@@ -6935,20 +6932,20 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
     );
     assert.equal(
       container
-        .querySelector('[data-testid="role-picker-trigger"]')!
+        .querySelector('[data-testid="run-profile-trigger"]')!
         .getAttribute("data-role-id"),
-      "router",
+      "chief",
       "Host A role selection must NOT leak to Host B",
     );
 
-    // Send on Host B -> uses Host B defaults (canonical router role), NOT Host A picks
+    // Send on Host B -> uses Host B defaults (canonical chief role), NOT Host A picks
     await act(async () => {
       container.querySelector(".composer-action-btn")!.click();
     });
     assert.equal(materializedCalls.length, 1);
     assert.equal(materializedCalls[0]?.nodeId, "host-b");
     assert.equal(materializedCalls[0]?.modelSelection?.provider, "anthropic");
-    assert.equal(materializedCalls[0]?.modelSelection?.roleId, "router");
+    assert.equal(materializedCalls[0]?.modelSelection?.roleId, "chief");
 
     // 3. Switch back to Host A -> Host A's unsent model & role picks are PRESERVED
     await act(async () => {
@@ -6956,13 +6953,13 @@ test("P1-1: CoPilotDock namespaces scope maps by ${nodeId}:${scopeKey} so Host A
     });
     assert.ok(
       container
-        .querySelector('[data-testid="model-picker-trigger"]')!
+        .querySelector('[data-testid="run-profile-trigger"]')!
         .textContent.includes("GPT-5.4 Codex"),
       "Host A unsent model pick must be preserved after Host A -> Host B -> Host A",
     );
     assert.equal(
       container
-        .querySelector('[data-testid="role-picker-trigger"]')!
+        .querySelector('[data-testid="run-profile-trigger"]')!
         .getAttribute("data-role-id"),
       "explorer",
       "Host A unsent role pick must be preserved after Host A -> Host B -> Host A",
@@ -7039,13 +7036,15 @@ test("P1-2: FloatingComposer guards rapid model switches with monotonic modelSel
     });
 
     const pickOption = async (labelSubstring: string) => {
-      await act(async () => {
-        container
-          .querySelector('[data-testid="model-picker-trigger"]')!
-          .click();
-      });
+      if (!container.querySelector('[data-testid="run-profile-popover"]')) {
+        await act(async () => {
+          container
+            .querySelector('[data-testid="run-profile-trigger"]')!
+            .click();
+        });
+      }
       const opt = container
-        .querySelectorAll('[data-testid="model-picker-popover"] [role="option"]')
+        .querySelectorAll('[data-testid="run-profile-model-list"] [role="option"]')
         .find((el) => el.textContent.includes(labelSubstring));
       assert.ok(opt, `expected model option containing "${labelSubstring}"`);
       await act(async () => {
@@ -7065,7 +7064,7 @@ test("P1-2: FloatingComposer guards rapid model switches with monotonic modelSel
     });
     assert.ok(
       container
-        .querySelector('[data-testid="model-picker-trigger"]')!
+        .querySelector('[data-testid="run-profile-trigger"]')!
         .textContent.includes("Gemini 2.5 Pro"),
     );
 
@@ -7076,7 +7075,7 @@ test("P1-2: FloatingComposer guards rapid model switches with monotonic modelSel
     });
     assert.ok(
       container
-        .querySelector('[data-testid="model-picker-trigger"]')!
+        .querySelector('[data-testid="run-profile-trigger"]')!
         .textContent.includes("Gemini 2.5 Pro"),
       "Stale slow failure for Model A must NOT roll back fast-succeeded Model B",
     );
@@ -7085,7 +7084,7 @@ test("P1-2: FloatingComposer guards rapid model switches with monotonic modelSel
     await pickOption("GPT-5.4 Codex");
     assert.ok(
       container
-        .querySelector('[data-testid="model-picker-trigger"]')!
+        .querySelector('[data-testid="run-profile-trigger"]')!
         .textContent.includes("GPT-5.4 Codex"),
     );
     await act(async () => {
@@ -7095,7 +7094,7 @@ test("P1-2: FloatingComposer guards rapid model switches with monotonic modelSel
     });
     assert.ok(
       container
-        .querySelector('[data-testid="model-picker-trigger"]')!
+        .querySelector('[data-testid="run-profile-trigger"]')!
         .textContent.includes("Gemini 2.5 Pro"),
       "Rejected onSelectModel promise must roll back to last committed model (Gemini 2.5 Pro)",
     );
@@ -7109,7 +7108,7 @@ test("P1-2: FloatingComposer guards rapid model switches with monotonic modelSel
     });
     assert.ok(
       container
-        .querySelector('[data-testid="model-picker-trigger"]')!
+        .querySelector('[data-testid="run-profile-trigger"]')!
         .textContent.includes("Gemini 2.5 Pro"),
       "Rollback must restore authoritative committed model, never an unconfirmed optimistic pick",
     );
@@ -7327,7 +7326,7 @@ test("P1-3: CoPilotDock routes plain-text sends through bridge.sendMessage, abor
     });
 
     await act(async () => {
-      container.querySelector('[data-testid="role-picker-trigger"]')!.click();
+      container.querySelector('[data-testid="run-profile-trigger"]')!.click();
     });
     const explorerOpt = container.querySelector('[data-testid="role-option-explorer"]');
     assert.ok(explorerOpt, "expected explorer role option");
@@ -7345,7 +7344,7 @@ test("P1-3: CoPilotDock routes plain-text sends through bridge.sendMessage, abor
     assert.ok(
       container
         .querySelector('[data-testid="composer-send-error-bar"]')!
-        .textContent.includes("无法创建规划助手对话"),
+        .textContent.includes("无法创建工作幕僚对话"),
     );
 
     // 3. First-send error AFTER materialization switches effectiveSession.id from draft:copilot:... to ses_* is NEVER swallowed
@@ -7742,10 +7741,10 @@ test("P1-5: CoPilotDock avoids premature pendingModelByScope poisoning, gates st
       root.render(renderDock(transientBridge, baseDshSession));
     });
     await act(async () => {
-      container.querySelector('[data-testid="model-picker-trigger"]')!.click();
+      container.querySelector('[data-testid="run-profile-trigger"]')!.click();
     });
     const codexOpt1 = container
-      .querySelectorAll('[data-testid="model-picker-popover"] [role="option"]')
+      .querySelectorAll('[data-testid="run-profile-model-list"] [role="option"]')
       .find((el) => el.textContent.includes("GPT-5.4 Codex"));
     await act(async () => {
       codexOpt1!.click();
@@ -7795,10 +7794,10 @@ test("P1-5: CoPilotDock avoids premature pendingModelByScope poisoning, gates st
       root.render(renderDock(rotateFailBridge, acpSession));
     });
     await act(async () => {
-      container.querySelector('[data-testid="model-picker-trigger"]')!.click();
+      container.querySelector('[data-testid="run-profile-trigger"]')!.click();
     });
     const codexOpt2 = container
-      .querySelectorAll('[data-testid="model-picker-popover"] [role="option"]')
+      .querySelectorAll('[data-testid="run-profile-model-list"] [role="option"]')
       .find((el) => el.textContent.includes("GPT-5.4 Codex"));
     await act(async () => {
       codexOpt2!.click();
@@ -7848,10 +7847,10 @@ test("P1-5: CoPilotDock avoids premature pendingModelByScope poisoning, gates st
       root.render(renderDock(staleSelectBridge, acpSession));
     });
     await act(async () => {
-      container.querySelector('[data-testid="model-picker-trigger"]')!.click();
+      container.querySelector('[data-testid="run-profile-trigger"]')!.click();
     });
     const codexOpt3 = container
-      .querySelectorAll('[data-testid="model-picker-popover"] [role="option"]')
+      .querySelectorAll('[data-testid="run-profile-model-list"] [role="option"]')
       .find((el) => el.textContent.includes("GPT-5.4 Codex"));
     await act(async () => {
       codexOpt3!.click();

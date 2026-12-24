@@ -16,7 +16,10 @@ import {
   type MetisRoleSpec,
 } from '@metis/protocol'
 import type { AgyHookPathRule, AgySessionHookPolicyFile } from './agy-hook-shim.ts'
-import { composeMetisPromptStack } from './prompt-stack.ts'
+import {
+  composeMetisPromptStack,
+  type MetisPromptDelegationContext,
+} from './prompt-stack.ts'
 
 export type AgyBackendMode = 'native' | 'metis-mcp'
 
@@ -34,6 +37,8 @@ export interface AgyRoleCompilerOptions {
 
 export interface CompileAgyRoleOptions {
   readonly globalBaseline?: MetisGlobalPermissionBaseline
+  readonly availableRoles?: readonly MetisRoleSpec[]
+  readonly delegationContext?: MetisPromptDelegationContext
   readonly modelId?: string
   readonly workContext?: string
   readonly attachedMcpServers?: readonly string[]
@@ -202,6 +207,7 @@ function mapRoleCapabilitiesToAgyTools(
   role: MetisRoleSpec,
   terminalBackend: AgyBackendMode,
   delegationBackend: AgyBackendMode,
+  remainingDelegationDepth?: number,
 ): string[] {
   const capSet = new Set<string>(role.capabilities)
   const tools: string[] = []
@@ -235,7 +241,9 @@ function mapRoleCapabilitiesToAgyTools(
     add('run_command')
     add('manage_task')
   }
+  const hasDepthBudget = remainingDelegationDepth === undefined || remainingDelegationDepth > 0
   if (
+    hasDepthBudget &&
     capSet.has('agents.delegate') &&
     delegationBackend === 'native' &&
     (role.delegation?.allow.length ?? 0) > 0
@@ -245,7 +253,7 @@ function mapRoleCapabilitiesToAgyTools(
     add('manage_subagents')
     add('send_message')
   }
-  if (capSet.has('agents.message') && delegationBackend === 'native') {
+  if (hasDepthBudget && capSet.has('agents.message') && delegationBackend === 'native') {
     add('send_message')
   }
 
@@ -351,12 +359,20 @@ export function shouldAttachMetisSearch(
 /**
  * SSOT predicate determining whether a role should have the built-in
  * `metis-agents` delegation MCP attached (true when the role permits
- * `agents.delegate` with non-empty `delegation.allow`, OR permits `agents.message`).
+ * `agents.delegate` with non-empty `delegation.allow` and remaining depth > 0,
+ * OR permits `agents.message` while not depth-exhausted).
  */
-export function shouldAttachMetisAgents(role: MetisRoleSpec): boolean {
+export function shouldAttachMetisAgents(
+  role: MetisRoleSpec,
+  remainingDelegationDepth?: number,
+): boolean {
+  if (remainingDelegationDepth !== undefined && remainingDelegationDepth <= 0) {
+    return false
+  }
   const canDelegate =
     isCapabilityPermittedByRole(role, 'agents.delegate') &&
-    (role.delegation === undefined || role.delegation.allow.length > 0)
+    (role.delegation === undefined ||
+      (role.delegation.allow.length > 0 && role.delegation.maxDepth !== 0))
   const canMessage = isCapabilityPermittedByRole(role, 'agents.message')
   return canDelegate || canMessage
 }
@@ -376,6 +392,7 @@ function deriveEagerMcpServers(
     readonly terminalBackend?: AgyBackendMode
     readonly delegationBackend?: AgyBackendMode
     readonly platform?: NodeJS.Platform
+    readonly remainingDelegationDepth?: number
   },
 ): string[] {
   const attachedSet =
@@ -452,7 +469,10 @@ function deriveEagerMcpServers(
   }
 
   if (delegationBackend === 'metis-mcp') {
-    if (shouldAttachMetisAgents(role) && attachedSet?.has('metis-agents')) {
+    if (
+      shouldAttachMetisAgents(role, options?.remainingDelegationDepth) &&
+      attachedSet?.has('metis-agents')
+    ) {
       eager.add('metis-agents')
     }
   }
@@ -486,10 +506,9 @@ function buildAgentMarkdown(
     }
   }
   lines.push('---')
-  const body = role.prompt.trim()
-  if (body.length > 0) {
-    return `${lines.join('\n')}\n\n${body}\n`
-  }
+  // Do NOT duplicate the full role prompt body here: AGY injects BOTH agent.md
+  // and `_meta.antigravity.systemPrompt.append`, where the full dynamic prompt
+  // stack (role persona, runtime boundaries, delegation roster, work context) lives.
   return `${lines.join('\n')}\n`
 }
 
@@ -662,30 +681,49 @@ export class AgyRoleCompiler {
     const globalBaseline = options.globalBaseline ?? DEFAULT_GLOBAL_PERMISSION_BASELINE
 
     const agentName = `metis-${role.id}`
-    const tools = mapRoleCapabilitiesToAgyTools(role, terminalBackend, delegationBackend)
+    const remainingDelegationDepth =
+      options.delegationContext !== undefined
+        ? Math.max(
+            0,
+            (options.delegationContext.effectiveMaxDepth ?? role.delegation?.maxDepth ?? 0) -
+              (options.delegationContext.currentDepth ?? 0),
+          )
+        : undefined
+    const tools = mapRoleCapabilitiesToAgyTools(
+      role,
+      terminalBackend,
+      delegationBackend,
+      remainingDelegationDepth,
+    )
     const toolSet = new Set(tools)
 
     const agentMdPath = join(this.overlayDir, '.agents', 'agents', agentName, 'agent.md')
     writeTextIfChangedAtomicSync(agentMdPath, buildAgentMarkdown(agentName, role, tools), 0o600)
     this.writeHooksConfig()
 
+    const effectiveModelId =
+      options.modelId?.trim() || role.runtime?.preferredModel?.trim() || undefined
     const promptStack = composeMetisPromptStack({
       role,
-      ...(options.modelId ? { modelId: options.modelId } : {}),
+      ...(options.availableRoles ? { availableRoles: options.availableRoles } : {}),
+      ...(options.delegationContext ? { delegationContext: options.delegationContext } : {}),
+      ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
       ...(this.brandName ? { brandName: this.brandName } : {}),
       ...(options.workContext ? { workContext: options.workContext } : {}),
       includeIdentity: true,
     })
 
     const extraAppend = options.extraSystemPromptAppend?.trim()
-    const appendText = extraAppend
-      ? `${promptStack.combinedText}\n\n${extraAppend}`
-      : promptStack.combinedText
+    const appendText =
+      extraAppend && !promptStack.combinedText.includes(extraAppend)
+        ? `${promptStack.combinedText}\n\n${extraAppend}`
+        : promptStack.combinedText
 
     const eagerMcpServers = deriveEagerMcpServers(role, options.attachedMcpServers, {
       terminalBackend,
       delegationBackend,
       platform,
+      ...(remainingDelegationDepth !== undefined ? { remainingDelegationDepth } : {}),
     })
 
     const deniedToolsSet = new Set<string>()

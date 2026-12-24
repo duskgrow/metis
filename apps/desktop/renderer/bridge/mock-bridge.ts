@@ -1,4 +1,9 @@
 import {
+  diffRoleAgainstBuiltin,
+  mergeRoleOverridePatch,
+  resolveCanonicalRoleId,
+} from "@metis/protocol/roles";
+import {
   parseSlashCommandLine,
   sanitizeExternalElicitationUrl,
 } from "@metis/protocol/runtime";
@@ -371,7 +376,7 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       const materialized: SessionItem = {
         ...baseRest,
         id: realId,
-        title: "规划助手",
+        title: "工作幕僚",
         updatedLabel: "刚刚",
         updatedAtMs: Date.now(),
         ...(nextProvider ? { provider: nextProvider } : {}),
@@ -1580,20 +1585,50 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       return { ok: true, roles, supported: true };
     },
     async saveRole(nodeId, input) {
-      if (!input.spec) {
-        return { ok: false, error: "缺少角色配置" };
-      }
-      const { overridesBuiltin: _ignored, ...restSpec } = input.spec;
-      void _ignored;
-      const isBuiltin = DEFAULT_MOCK_ROLES.some((r) => r.id === restSpec.id);
-      const saved: MetisRoleSpec = {
-        ...restSpec,
-        source: "user",
-        ...(isBuiltin ? { overridesBuiltin: true } : {}),
-      };
       if (!state.rolesByNode) state.rolesByNode = {};
       const existing =
         state.rolesByNode[nodeId] ?? DEFAULT_MOCK_ROLES.map((r) => ({ ...r }));
+
+      let saved: MetisRoleSpec;
+      if (input.patch) {
+        const canonicalId = resolveCanonicalRoleId(input.patch.id);
+        const builtin = DEFAULT_MOCK_ROLES.find((r) => r.id === canonicalId);
+        if (!builtin) {
+          return { ok: false, error: `无法对非内置角色 ${canonicalId} 应用增量覆写` };
+        }
+        saved = mergeRoleOverridePatch(builtin, {
+          ...input.patch,
+          id: canonicalId,
+        });
+      } else if (input.spec) {
+        const { overridesBuiltin: _ignored, ...restSpec } = input.spec;
+        void _ignored;
+        const canonicalId = resolveCanonicalRoleId(restSpec.id);
+        const builtin = DEFAULT_MOCK_ROLES.find((r) => r.id === canonicalId);
+        if (builtin && restSpec.extendsBuiltin === true) {
+          const minimalPatch = diffRoleAgainstBuiltin(builtin, {
+            ...restSpec,
+            id: canonicalId,
+            source: "user",
+            overridesBuiltin: true,
+            overrideMode: "patch",
+            extendsBuiltin: true,
+            prompt: builtin.prompt,
+          });
+          saved = mergeRoleOverridePatch(builtin, minimalPatch);
+        } else {
+          saved = {
+            ...restSpec,
+            id: canonicalId,
+            source: "user",
+            ...(builtin?.isDefault ? { isDefault: true } : {}),
+            ...(builtin ? { overridesBuiltin: true, overrideMode: "full" as const } : {}),
+          };
+        }
+      } else {
+        return { ok: false, error: "缺少角色配置" };
+      }
+
       const idx = existing.findIndex((r) => r.id === saved.id);
       state.rolesByNode[nodeId] =
         idx >= 0

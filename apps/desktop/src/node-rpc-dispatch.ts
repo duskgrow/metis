@@ -34,6 +34,7 @@ import {
   type MetisGlobalPermissionBaseline,
   type MetisOnAskPolicy,
   type MetisPromptContentPart,
+  type MetisRoleOverridePatch,
   type MetisRoleSpec,
   type MetisSessionGrant,
   type MetisUpdateEnvSettingsRequest,
@@ -3240,11 +3241,14 @@ export async function dispatchNodeRpc(
         const spec = isRecord(p.spec)
           ? (p.spec as unknown as MetisRoleSpec)
           : undefined;
+        const patch = isRecord(p.patch)
+          ? (p.patch as unknown as MetisRoleOverridePatch)
+          : undefined;
         const markdown =
           typeof p.markdown === "string" && p.markdown.trim().length > 0
             ? p.markdown
             : undefined;
-        if (!spec && !markdown) {
+        if (!spec && !patch && !markdown) {
           return invalid("missing_role_payload");
         }
         try {
@@ -3252,6 +3256,7 @@ export async function dispatchNodeRpc(
           return ok(
             await runtimeClient.saveRole({
               ...(spec ? { spec } : {}),
+              ...(patch ? { patch } : {}),
               ...(markdown ? { markdown } : {}),
             }),
           );

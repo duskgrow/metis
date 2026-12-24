@@ -1,15 +1,21 @@
 import { createHash } from 'node:crypto'
 import {
+  diffRoleAgainstBuiltin,
   evaluateMetisPermission,
   isValidRoleId,
   mergeMetisEnvSettings,
+  mergeRoleOverridePatch,
   parseMetisGlobalPermissionBaseline,
+  parseMetisRoleOverridePatch,
   parseMetisRoleSpec,
   parseMetisUpdateEnvSettingsRequest,
-  parseRoleMarkdown,
+  parseRoleDocument,
+  resolveCanonicalRoleId,
   serializeRoleMarkdown,
+  serializeRoleOverrideMarkdown,
   type MetisEnvSettingsResponse,
   type MetisGlobalPermissionBaseline,
+  type MetisRoleOverridePatch,
   type MetisRoleSpec,
   type MetisUpdateEnvSettingsRequest,
 } from '@metis/protocol'
@@ -125,7 +131,8 @@ type ValidatedConfigProposal =
       readonly target: 'role'
       readonly action: 'upsert'
       readonly configOp: 'write_role'
-      readonly spec: MetisRoleSpec
+      readonly spec?: MetisRoleSpec
+      readonly patch?: MetisRoleOverridePatch
       readonly targetLabel: string
       readonly diff: string
       readonly beforeSha256: string
@@ -647,7 +654,8 @@ export class MetisConfigService {
             error: `Invalid role_id: ${JSON.stringify(roleId)}`,
           }
         }
-        const existing = this.roleRegistry.getRoleMarkdown(roleId)
+        const canonicalRoleId = resolveCanonicalRoleId(roleId)
+        const existing = this.roleRegistry.getRoleMarkdown(canonicalRoleId)
         if (!existing) {
           return {
             valid: false,
@@ -659,12 +667,12 @@ export class MetisConfigService {
           return {
             valid: false,
             configOp,
-            error: `Cannot delete built-in role "${roleId}"`,
+            error: `Cannot delete built-in role "${canonicalRoleId}"`,
           }
         }
-        const builtinFallback = BUILTIN_ROLE_BY_ID.get(roleId)
+        const builtinFallback = BUILTIN_ROLE_BY_ID.get(canonicalRoleId)
         const afterText = builtinFallback ? serializeRoleMarkdown(builtinFallback) : ''
-        const targetLabel = `roles/${roleId}.md`
+        const targetLabel = `roles/${canonicalRoleId}.md`
         const diff = buildUnifiedTextDiff(existing.markdown, afterText, targetLabel)
         const beforeSha256 = sha256Hex(existing.markdown)
         return {
@@ -672,7 +680,7 @@ export class MetisConfigService {
           target: 'role',
           action: 'delete',
           configOp,
-          roleId,
+          roleId: canonicalRoleId,
           targetLabel,
           diff,
           beforeSha256,
@@ -703,7 +711,11 @@ export class MetisConfigService {
 
       const argRoleId = optTrimmedStr(args.role_id)
       const dataRoleId = optTrimmedStr(cleanData.id)
-      if (argRoleId !== undefined && dataRoleId !== undefined && argRoleId !== dataRoleId) {
+      if (
+        argRoleId !== undefined &&
+        dataRoleId !== undefined &&
+        resolveCanonicalRoleId(argRoleId) !== resolveCanonicalRoleId(dataRoleId)
+      ) {
         return {
           valid: false,
           configOp,
@@ -716,18 +728,32 @@ export class MetisConfigService {
         typeof cleanData.markdown === 'string' &&
         dataKeys.every((key) => key === 'markdown' || key === 'id')
 
-      let parsedSpec: MetisRoleSpec
+      let parsedSpec: MetisRoleSpec | undefined
+      let parsedPatch: MetisRoleOverridePatch | undefined
       try {
         if (isMarkdownOnly) {
-          parsedSpec = parseRoleMarkdown(
-            cleanData.markdown as string,
-            argRoleId ?? dataRoleId,
-          )
-          if (argRoleId !== undefined && parsedSpec.id !== argRoleId) {
+          const doc = parseRoleDocument(cleanData.markdown as string, argRoleId ?? dataRoleId)
+          const docId = doc.kind === 'patch' ? doc.patch.id : doc.spec.id
+          if (
+            argRoleId !== undefined &&
+            resolveCanonicalRoleId(docId) !== resolveCanonicalRoleId(argRoleId)
+          ) {
             throw new Error(
-              `Mismatched role_id "${argRoleId}" and markdown frontmatter id "${parsedSpec.id}"`,
+              `Mismatched role_id "${argRoleId}" and markdown frontmatter id "${docId}"`,
             )
           }
+          if (doc.kind === 'patch') {
+            parsedPatch = doc.patch
+          } else {
+            parsedSpec = doc.spec
+          }
+        } else if (cleanData.extendsBuiltin === true) {
+          const candidate: Record<string, unknown> = {
+            ...(cleanData.schemaVersion === undefined ? { schemaVersion: 1 } : {}),
+            ...cleanData,
+            ...(argRoleId !== undefined && cleanData.id === undefined ? { id: argRoleId } : {}),
+          }
+          parsedPatch = parseMetisRoleOverridePatch(candidate)
         } else {
           const candidate: Record<string, unknown> = {
             ...(cleanData.schemaVersion === undefined ? { schemaVersion: 1 } : {}),
@@ -745,10 +771,47 @@ export class MetisConfigService {
         }
       }
 
-      const normalizedSpec = parseMetisRoleSpec({ ...parsedSpec, source: 'user' })
+      if (parsedPatch) {
+        const canonicalId = resolveCanonicalRoleId(parsedPatch.id)
+        const builtin = BUILTIN_ROLE_BY_ID.get(canonicalId)
+        if (!builtin) {
+          return {
+            valid: false,
+            configOp,
+            error: `Incremental override requires a built-in role ID (unknown built-in "${canonicalId}")`,
+          }
+        }
+        const canonicalPatch: MetisRoleOverridePatch = { ...parsedPatch, id: canonicalId }
+        const merged = mergeRoleOverridePatch(builtin, canonicalPatch)
+        const minimalPatch = diffRoleAgainstBuiltin(builtin, merged)
+        const afterMarkdown = serializeRoleOverrideMarkdown(minimalPatch)
+        const beforeMarkdown = this.roleRegistry.getRoleMarkdown(canonicalId)?.markdown ?? ''
+        const targetLabel = `roles/${canonicalId}.md`
+        const diff = buildUnifiedTextDiff(beforeMarkdown, afterMarkdown, targetLabel)
+        const beforeSha256 = sha256Hex(beforeMarkdown)
+
+        return {
+          valid: true,
+          target: 'role',
+          action: 'upsert',
+          configOp,
+          patch: minimalPatch,
+          targetLabel,
+          diff,
+          beforeSha256,
+          ...(summary !== undefined ? { summary } : {}),
+        }
+      }
+
+      const canonicalId = resolveCanonicalRoleId(parsedSpec!.id)
+      const normalizedSpec = parseMetisRoleSpec({
+        ...parsedSpec!,
+        id: canonicalId,
+        source: 'user',
+      })
       const afterMarkdown = serializeRoleMarkdown(normalizedSpec)
-      const beforeMarkdown = this.roleRegistry.getRoleMarkdown(normalizedSpec.id)?.markdown ?? ''
-      const targetLabel = `roles/${normalizedSpec.id}.md`
+      const beforeMarkdown = this.roleRegistry.getRoleMarkdown(canonicalId)?.markdown ?? ''
+      const targetLabel = `roles/${canonicalId}.md`
       const diff = buildUnifiedTextDiff(beforeMarkdown, afterMarkdown, targetLabel)
       const beforeSha256 = sha256Hex(beforeMarkdown)
 
@@ -971,10 +1034,13 @@ export class MetisConfigService {
         name: role.name,
         description: role.description,
         builtin: BUILTIN_ROLE_BY_ID.has(role.id),
+        isDefault: Boolean(role.isDefault),
         source: role.source ?? (BUILTIN_ROLE_BY_ID.has(role.id) ? 'builtin' : 'user'),
         overridesBuiltin: Boolean(role.overridesBuiltin),
+        ...(role.overrideMode ? { overrideMode: role.overrideMode } : {}),
         engine: role.runtime?.engineAffinity ?? null,
         model: role.runtime?.preferredModel ?? null,
+        effort: role.runtime?.effort ?? null,
         capabilities: [...role.capabilities],
         sandbox: role.permissions.sandbox,
         onAsk: role.permissions.onAsk ?? 'prompt',
@@ -992,6 +1058,7 @@ export class MetisConfigService {
                 : {}),
             }
           : null,
+        ...(role.dispatch ? { dispatch: role.dispatch } : {}),
         ruleCount: role.permissions.rules?.length ?? 0,
       }))
 
@@ -1240,7 +1307,11 @@ export class MetisConfigService {
         const deleted = this.roleRegistry.deleteRole(plan.roleId)
         revertedToBuiltin = deleted.revertedToBuiltin
       } else if (plan.target === 'role' && plan.action === 'upsert') {
-        this.roleRegistry.saveRole({ spec: plan.spec })
+        if (plan.patch) {
+          this.roleRegistry.saveRole({ patch: plan.patch })
+        } else {
+          this.roleRegistry.saveRole({ spec: plan.spec })
+        }
       } else if (plan.target === 'permissions') {
         this.roleRegistry.saveGlobalBaseline(plan.baseline)
       } else {

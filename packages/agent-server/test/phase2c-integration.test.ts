@@ -932,18 +932,18 @@ describe('Phase 2C full integration wiring', () => {
     }
   })
 
-  it('keeps BUILTIN_METIS_ROLES strict separation: backend-agnostic, default has metis.config, other built-ins do not', () => {
+  it('keeps BUILTIN_METIS_ROLES strict separation: backend-agnostic, orchestrator has metis.config, other built-ins do not', () => {
     assert.deepEqual(
       BUILTIN_METIS_ROLES.map((r) => r.id),
-      ['default', 'router', 'planner', 'worker', 'explorer', 'reviewer'],
+      ['orchestrator', 'chief', 'planner', 'worker', 'explorer', 'reviewer'],
     )
-    const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+    const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
     assert.ok(defaultRole.capabilities.includes('metis.config'))
     for (const role of BUILTIN_METIS_ROLES) {
       assert.equal(role.runtime?.engineAffinity, undefined)
       assert.equal(role.capabilities.includes('media.generate_image'), false)
     }
-    for (const roleId of ['router', 'planner', 'worker', 'explorer', 'reviewer']) {
+    for (const roleId of ['chief', 'planner', 'worker', 'explorer', 'reviewer']) {
       const role = BUILTIN_METIS_ROLES.find((r) => r.id === roleId)!
       assert.equal(
         role.capabilities.includes('metis.config'),

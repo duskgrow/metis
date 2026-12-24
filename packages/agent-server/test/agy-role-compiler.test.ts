@@ -85,8 +85,8 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       assert.equal(existsSync(overlayDir), false)
       assert.equal(existsSync(policiesDir), false)
 
-      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
-      const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'router')!
+      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
+      const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'chief')!
       const workerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'worker')!
       const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
       const reviewerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'reviewer')!
@@ -108,9 +108,11 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
 
       const compiledDefault = compiler.compileRole(defaultRole, {
         attachedMcpServers: ['metis-work'],
+        availableRoles: BUILTIN_METIS_ROLES,
+        modelId: 'gemini-3-pro',
       })
-      assert.equal(compiledDefault.agentName, 'metis-default')
-      assert.deepEqual(compiledDefault.extraArgs, ['--agent', 'metis-default'])
+      assert.equal(compiledDefault.agentName, 'metis-orchestrator')
+      assert.deepEqual(compiledDefault.extraArgs, ['--agent', 'metis-orchestrator'])
       assert.ok(compiledDefault.tools.includes('read_file'))
       assert.ok(compiledDefault.tools.includes('write_file'))
       assert.ok(compiledDefault.tools.includes('edit_file'))
@@ -120,6 +122,14 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       assert.equal(compiledDefault.tools.includes('run_workflow'), false)
       assert.deepEqual(compiledDefault.meta.antigravity.eagerMcpServers, ['metis-work'])
       assert.match(compiledDefault.meta.antigravity.systemPrompt.append, /REFUSAL_IS_FINAL/)
+      assert.match(compiledDefault.meta.antigravity.systemPrompt.append, /<TOOL_CALL_MANDATE>/)
+      assert.match(compiledDefault.meta.antigravity.systemPrompt.append, /<DELEGATION_ROSTER>/)
+      // Fix for double prompt injection: agent.md must contain frontmatter metadata ONLY, never duplicate role.prompt body
+      const orchestratorAgentMd = readFileSync(
+        join(overlayDir, '.agents', 'agents', 'metis-orchestrator', 'agent.md'),
+        'utf8',
+      )
+      assert.equal(orchestratorAgentMd.includes('Intent Gate'), false)
 
       // Verify Phase 2B readiness: terminalBackend='metis-mcp' and delegationBackend='metis-mcp'
       const compiledMcpBacked = compiler.compileRole(defaultRole, {
@@ -213,9 +223,9 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
       })
 
       const explorer = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
-      const router = BUILTIN_METIS_ROLES.find((r) => r.id === 'router')!
+      const router = BUILTIN_METIS_ROLES.find((r) => r.id === 'chief')!
       const planner = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
-      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
 
       const compiledExplorer = compiler.compileRole(explorer, {
         globalBaseline: DEFAULT_GLOBAL_PERMISSION_BASELINE,
@@ -757,7 +767,7 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
 
       // Minor #1: allowedSubagentTypes wired from role.delegation.allowedSubagents / allow
       // Default has allow: ['*'] without allowedSubagents -> unrestricted (undefined) so custom roles work
-      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
       const compiledDefault = compiler.compileRole(defaultRole)
       const defaultPolicyPath = compiledDefault.writeSessionPolicy('conv-default-sub', workspaceDir)
       const defaultPolicy = JSON.parse(readFileSync(defaultPolicyPath, 'utf8')) as AgySessionHookPolicyFile
@@ -873,8 +883,8 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
     const policiesDir = join(root, 'runtime', 'agy-policies')
     const workspaceDir = join(root, 'workspace')
     try {
-      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
-      const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'router')!
+      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
+      const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'chief')!
       const workerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'worker')!
       const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
       const plannerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
@@ -1009,7 +1019,7 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
         policiesDir,
         terminalBackend: 'metis-mcp',
       })
-      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+      const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
       const compiled = compiler.compileRole(defaultRole, {
         attachedMcpServers: ['metis-terminal'],
       })
@@ -1074,8 +1084,8 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
   })
 
   it('Phase 2C: shouldAttachMetisAgents/shouldAttachMetisConfig, delegationBackend=metis-mcp eager attachment, and hook prefix preservation', () => {
-    const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
-    const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'router')!
+    const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
+    const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'chief')!
     const plannerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
     const workerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'worker')!
     const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
@@ -1095,8 +1105,11 @@ describe('AgyRoleCompiler + zero-dep fail-closed PreToolUse hook shim', () => {
     }
 
     assert.equal(shouldAttachMetisAgents(defaultRole), true)
+    assert.equal(shouldAttachMetisAgents(defaultRole, 0), false)
     assert.equal(shouldAttachMetisAgents(routerRole), true)
+    assert.equal(shouldAttachMetisAgents(routerRole, 0), false)
     assert.equal(shouldAttachMetisAgents(plannerRole), true)
+    assert.equal(shouldAttachMetisAgents(plannerRole, 0), false)
     assert.equal(shouldAttachMetisAgents(workerRole), false)
     assert.equal(shouldAttachMetisAgents(explorerRole), false)
     assert.equal(shouldAttachMetisAgents(reviewerRole), false)

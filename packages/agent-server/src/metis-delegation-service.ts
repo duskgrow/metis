@@ -1,7 +1,9 @@
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import {
+  DEFAULT_METIS_ROLE_ID,
   evaluateMetisPermission,
   isValidRoleId,
+  resolveCanonicalRoleId,
   type HostCreateSessionRequest,
   type HostSessionArtifactReadResponse,
   type HostSessionArtifactsResponse,
@@ -564,7 +566,7 @@ export class MetisDelegationService {
         ok: true,
         meta: {
           sessionId: ctx.sessionId,
-          roleId: recoveredRoleId ?? 'default',
+          roleId: recoveredRoleId ? resolveCanonicalRoleId(recoveredRoleId) : DEFAULT_METIS_ROLE_ID,
           ...(recoveredCwd !== undefined ? { cwd: recoveredCwd } : {}),
           ...(recoveredEngine !== undefined ? { engine: recoveredEngine } : {}),
           ...(recoveredParentId !== undefined ? { parentSessionId: recoveredParentId } : {}),
@@ -582,7 +584,7 @@ export class MetisDelegationService {
       ok: true,
       meta: {
         sessionId: ctx.sessionId,
-        roleId: 'default',
+        roleId: DEFAULT_METIS_ROLE_ID,
         ...(ctx.cwd !== undefined ? { cwd: ctx.cwd } : {}),
         delegationDepth: 0,
       },
@@ -1136,13 +1138,21 @@ export class MetisDelegationService {
         }
       }
 
-      const allowList = callerRole.delegation?.allow ?? []
-      const roleAllowedByAllow = allowList.includes('*') || allowList.includes(targetRoleId)
-      const allowedSubagents = callerRole.delegation?.allowedSubagents
+      const canonicalTargetRoleId = resolveCanonicalRoleId(targetRoleId)
+      const rawAllowList = callerRole.delegation?.allow ?? []
+      const canonicalAllowList = rawAllowList.map((id) =>
+        id === '*' ? '*' : resolveCanonicalRoleId(id),
+      )
+      const explicitlyNamedInAllow = canonicalAllowList.includes(canonicalTargetRoleId)
+      const roleAllowedByAllow = canonicalAllowList.includes('*') || explicitlyNamedInAllow
+      const rawAllowedSubagents = callerRole.delegation?.allowedSubagents
+      const canonicalAllowedSubagents = rawAllowedSubagents?.map((id) =>
+        id === '*' ? '*' : resolveCanonicalRoleId(id),
+      )
       const roleAllowedBySubagents =
-        allowedSubagents === undefined ||
-        allowedSubagents.includes('*') ||
-        allowedSubagents.includes(targetRoleId)
+        canonicalAllowedSubagents === undefined ||
+        canonicalAllowedSubagents.includes('*') ||
+        canonicalAllowedSubagents.includes(canonicalTargetRoleId)
       if (!roleAllowedByAllow || !roleAllowedBySubagents) {
         return {
           isError: true,
@@ -1173,11 +1183,19 @@ export class MetisDelegationService {
         }
       }
 
-      const targetRole = this.roleRegistry.getRole(targetRoleId)
+      const targetRole = this.roleRegistry.getRole(canonicalTargetRoleId)
       if (!targetRole) {
         return {
           isError: true,
           result: { error: `Target role "${targetRoleId}" does not exist` },
+        }
+      }
+      if (targetRole.dispatch?.delegatable === false && !explicitlyNamedInAllow) {
+        return {
+          isError: true,
+          result: {
+            error: `Role "${targetRole.id}" is marked non-delegatable and cannot be spawned via wildcard delegation`,
+          },
         }
       }
       resolvedTargetRoleId = targetRole.id
@@ -1307,6 +1325,7 @@ export class MetisDelegationService {
         optTrimmedStr(callerMeta.engine)
       const targetModel =
         requestedModel ?? optTrimmedStr(targetRole.runtime?.preferredModel ?? undefined)
+      const targetEffort = optTrimmedStr(targetRole.runtime?.effort ?? undefined)
       const targetOnAsk: MetisOnAskPolicy = targetRole.permissions.onAsk ?? 'deny'
       const subagentMode: HostSessionSubagentMode =
         mode === 'continuable' ? 'continuable' : 'one-shot'
@@ -1317,6 +1336,7 @@ export class MetisDelegationService {
         roleId: targetRole.id,
         onAsk: targetOnAsk,
         ...(targetModel !== undefined ? { model: targetModel } : {}),
+        ...(targetEffort !== undefined ? { reasoningEffort: targetEffort } : {}),
         ...(title !== undefined ? { title } : {}),
         origin: 'subagent',
         parentSessionId: ctx.sessionId,

@@ -888,9 +888,14 @@ function evaluateWritePath(
   if (denyScore >= 0) {
     const allowScore = bestMatchingPathRuleScore(policy.roleWriteAllowRules, candidates, roleOpts)
     if (allowScore < 0 || denyScore >= allowScore) {
+      const allowedPatterns = policy.roleWriteAllowRules.flatMap((r) => r.paths)
+      const hint =
+        allowedPatterns.length > 0
+          ? ` Only paths matching [${allowedPatterns.join(', ')}] may be written by role '${policy.roleId}'; hand off other edits to 'orchestrator' or 'worker'.`
+          : ` Role '${policy.roleId}' is read-only on the workspace; do not attempt file edits.`
       return {
         decision: 'deny',
-        reason: `Blocked by Metis role policy (${policy.roleId}): write to '${rawPath}' is denied.`,
+        reason: `Blocked by Metis role policy (${policy.roleId}): write to '${rawPath}' is denied.${hint}`,
       }
     }
   }
@@ -918,7 +923,7 @@ export function evaluateAgyPolicyDecision(
   if (deniedSet.has(normalizedTool)) {
     return {
       decision: 'deny',
-      reason: `Blocked by Metis role policy (${policy.roleId}): tool '${normalizedTool}' is disabled.`,
+      reason: `Blocked by Metis role policy (${policy.roleId}): tool '${normalizedTool}' is disabled for this role; stay within your declared role boundaries.`,
     }
   }
 

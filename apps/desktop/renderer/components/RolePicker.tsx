@@ -6,10 +6,11 @@ import { formatSandboxLabel } from "./role-display-utils";
 
 export const FALLBACK_DEFAULT_ROLE: MetisRoleSpec = {
   schemaVersion: 1,
-  id: "default",
-  name: "默认编码角色",
-  description: "日常工程协作，支持读写工作区与按需审批",
+  id: "orchestrator",
+  name: "任务编排",
+  description: "默认任务主控与工程编排角色，支持读写工作区与按需审批",
   source: "builtin",
+  isDefault: true,
   capabilities: ["fs.read", "fs.write", "terminal.exec", "search.code"],
   permissions: {
     sandbox: "workspace-write",

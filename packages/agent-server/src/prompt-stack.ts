@@ -1,4 +1,4 @@
-import type { MetisRoleSpec } from '@metis/protocol'
+import { resolveCanonicalRoleId, type MetisRoleSpec } from '@metis/protocol'
 
 export type ModelPromptTrait = 'gemini' | 'gpt' | 'claude' | 'generic'
 
@@ -7,8 +7,19 @@ export interface MetisPromptSection {
   readonly content: string
 }
 
+export interface MetisPromptDelegationContext {
+  readonly isSubagent?: boolean
+  readonly parentRoleId?: string
+  readonly parentRoleName?: string
+  readonly subagentMode?: 'one_shot' | 'continuable'
+  readonly currentDepth?: number
+  readonly effectiveMaxDepth?: number
+}
+
 export interface ComposeMetisPromptStackInput {
   readonly role: MetisRoleSpec
+  readonly availableRoles?: readonly MetisRoleSpec[]
+  readonly delegationContext?: MetisPromptDelegationContext
   readonly modelId?: string
   readonly brandName?: string
   readonly workContext?: string
@@ -21,6 +32,7 @@ export interface ComposedMetisPromptStack {
 }
 
 const GPT_FAMILY_RE = /(?:^|[/_:\s-])(?:gpt|codex|chatgpt|o1|o3|o4)(?:$|[._:\s-])/i
+const MAX_DELEGATION_ROSTER_ROLES = 20
 
 /**
  * Detect a coarse model-family behavioral prompt trait without keying on brittle
@@ -67,6 +79,151 @@ function buildLayer1Identity(brandName: string): string {
   ].join('\n')
 }
 
+function clampCell(text: string, maxChars = 110): string {
+  const collapsed = text.replace(/\s+/g, ' ').replace(/\|/g, '/').trim()
+  if (collapsed.length <= maxChars) return collapsed
+  return `${collapsed.slice(0, Math.max(0, maxChars - 1))}…`
+}
+
+function extractScopedWriteAllowPaths(role: MetisRoleSpec): readonly string[] {
+  const paths: string[] = []
+  for (const rule of role.permissions.rules ?? []) {
+    if (rule.capability !== 'fs.write' || rule.effect !== 'allow') continue
+    for (const p of rule.match?.paths ?? []) {
+      const trimmed = p.trim()
+      if (trimmed && !paths.includes(trimmed)) paths.push(trimmed)
+    }
+  }
+  return paths
+}
+
+function roleCanStaticallyDelegate(role: MetisRoleSpec): boolean {
+  if (!role.capabilities.includes('agents.delegate')) return false
+  if (role.permissions.defaults?.['agents.delegate'] === 'deny') return false
+  if (role.delegation === undefined) return true
+  if (role.delegation.allow.length === 0) return false
+  if (
+    role.delegation.allowedSubagents !== undefined &&
+    role.delegation.allowedSubagents.length === 0
+  ) {
+    return false
+  }
+  if (role.delegation.maxDepth === 0) return false
+  return true
+}
+
+/**
+ * Resolve the exact ordered list of roles that `callerRole` is allowed to
+ * delegate to from `availableRoles`.
+ *
+ * - Enforces `delegation.allow` (supporting `*` and legacy ID alias canonicalization)
+ *   and legacy `allowedSubagents` intersection when present.
+ * - Excludes roles marked `dispatch.delegatable === false` (e.g. top-level `chief`)
+ *   and self-delegation unless explicitly named (non-wildcard) in `allow`.
+ */
+export function resolveDelegatableRoles(
+  callerRole: MetisRoleSpec,
+  availableRoles: readonly MetisRoleSpec[],
+): readonly MetisRoleSpec[] {
+  if (!roleCanStaticallyDelegate(callerRole)) return []
+
+  const rawAllow = callerRole.delegation?.allow ?? ['*']
+  const allowHasWildcard = rawAllow.includes('*')
+  const explicitAllow = new Set(
+    rawAllow.filter((id) => id !== '*').map((id) => resolveCanonicalRoleId(id)),
+  )
+
+  const rawSub = callerRole.delegation?.allowedSubagents
+  const subHasWildcard = rawSub === undefined || rawSub.includes('*')
+  const explicitSub =
+    rawSub !== undefined
+      ? new Set(rawSub.filter((id) => id !== '*').map((id) => resolveCanonicalRoleId(id)))
+      : undefined
+
+  const callerCanonical = resolveCanonicalRoleId(callerRole.id)
+  const out: MetisRoleSpec[] = []
+
+  for (const candidate of availableRoles) {
+    const candidateId = resolveCanonicalRoleId(candidate.id)
+    const explicitlyNamed = explicitAllow.has(candidateId)
+    const allowedByAllow = allowHasWildcard || explicitlyNamed
+    const allowedBySub = subHasWildcard || (explicitSub?.has(candidateId) ?? false)
+    if (!allowedByAllow || !allowedBySub) continue
+
+    // Prevent downward loops to non-delegatable top-level roles (e.g. `chief`) or self via wildcard.
+    if (!explicitlyNamed) {
+      if (candidate.dispatch?.delegatable === false) continue
+      if (candidateId === callerCanonical) continue
+    }
+
+    out.push(candidate)
+  }
+
+  return out
+}
+
+function summarizeRoleAccessAndMode(role: MetisRoleSpec): string {
+  const parts: string[] = []
+  const scopedWrite = extractScopedWriteAllowPaths(role)
+  if (scopedWrite.length > 0) {
+    parts.push(`write:${scopedWrite.join(',')}`)
+  } else if (role.permissions.sandbox === 'read-only' || !role.capabilities.includes('fs.write')) {
+    parts.push('read-only')
+  } else {
+    parts.push(role.permissions.sandbox)
+  }
+
+  if (role.capabilities.includes('terminal.exec')) parts.push('shell')
+  if (role.capabilities.includes('web.search')) parts.push('web')
+  if (role.capabilities.includes('media.generate_image')) parts.push('image-gen')
+  if (role.capabilities.includes('work.mutate')) parts.push('work-write')
+  if (role.capabilities.includes('agents.delegate') && (role.delegation?.allow.length ?? 0) > 0) {
+    parts.push('can-delegate')
+  }
+
+  const mode = role.delegation?.interaction ?? 'continuable'
+  parts.push(mode)
+  return parts.join(', ')
+}
+
+function summarizeRoleModelAndCost(role: MetisRoleSpec): string {
+  const parts: string[] = []
+  if (role.runtime?.preferredModel) {
+    parts.push(role.runtime.preferredModel)
+  }
+  if (role.runtime?.effort) {
+    parts.push(`effort:${role.runtime.effort}`)
+  }
+  if (role.runtime?.engineAffinity) {
+    parts.push(`engine:${role.runtime.engineAffinity}`)
+  }
+  if (role.dispatch?.costTier) {
+    parts.push(`cost:${role.dispatch.costTier}`)
+  }
+  return parts.length > 0 ? parts.join(' / ') : 'session-default'
+}
+
+function summarizeRoleUseWhen(role: MetisRoleSpec): string {
+  if (role.dispatch?.useWhen && role.dispatch.useWhen.length > 0) {
+    return clampCell(role.dispatch.useWhen.join('; '), 120)
+  }
+  return clampCell(role.description || role.name, 120)
+}
+
+function summarizeRoleAvoidWhen(role: MetisRoleSpec): string {
+  if (role.dispatch?.avoidWhen && role.dispatch.avoidWhen.length > 0) {
+    return clampCell(role.dispatch.avoidWhen.join('; '), 100)
+  }
+  const avoids: string[] = []
+  if (role.permissions.sandbox === 'read-only' && extractScopedWriteAllowPaths(role).length === 0) {
+    avoids.push('file edits or shell execution')
+  }
+  if (role.delegation?.interaction === 'one_shot') {
+    avoids.push('multi-turn follow-up')
+  }
+  return avoids.length > 0 ? clampCell(avoids.join('; '), 100) : '—'
+}
+
 function buildLayer2Role(role: MetisRoleSpec, modelId?: string): string {
   const trait = detectModelPromptTrait(modelId)
   const blocks: string[] = []
@@ -80,6 +237,11 @@ function buildLayer2Role(role: MetisRoleSpec, modelId?: string): string {
   const rolePrompt = role.prompt.trim()
   if (rolePrompt.length > 0) {
     blocks.push(rolePrompt)
+  }
+
+  const promptAppend = role.promptAppend?.trim()
+  if (promptAppend && promptAppend.length > 0) {
+    blocks.push(`Additional User Role Instructions:\n${promptAppend}`)
   }
 
   blocks.push(TRAIT_CALIBRATION_DELTAS[trait])
@@ -105,10 +267,132 @@ function buildLayer2Role(role: MetisRoleSpec, modelId?: string): string {
   return blocks.join('\n\n')
 }
 
+function buildLayer2BRuntimeBoundaries(
+  role: MetisRoleSpec,
+  availableRoles?: readonly MetisRoleSpec[],
+  delegationContext?: MetisPromptDelegationContext,
+): string {
+  const blocks: string[] = []
+
+  // 1. Live runtime self-awareness & hard capability snapshot
+  const scopedWrite = extractScopedWriteAllowPaths(role)
+  const canWriteAll = role.capabilities.includes('fs.write') && role.permissions.sandbox !== 'read-only'
+  const canExec =
+    role.capabilities.includes('terminal.exec') &&
+    role.permissions.defaults?.['terminal.exec'] !== 'deny'
+  const canMutateWork =
+    role.capabilities.includes('work.mutate') &&
+    role.permissions.defaults?.['work.mutate'] !== 'deny'
+  const canConfig =
+    role.capabilities.includes('metis.config') &&
+    role.permissions.defaults?.['metis.config'] !== 'deny'
+
+  const staticCanDelegate = roleCanStaticallyDelegate(role)
+  const currentDepth = Math.max(0, delegationContext?.currentDepth ?? 0)
+  const effectiveMaxDepth =
+    delegationContext?.effectiveMaxDepth ?? role.delegation?.maxDepth ?? (staticCanDelegate ? 2 : 0)
+  const remainingDepth = staticCanDelegate ? Math.max(0, effectiveMaxDepth - currentDepth) : 0
+
+  const writeSummary =
+    scopedWrite.length > 0
+      ? `scoped (${scopedWrite.join(', ')}) ONLY; all other paths DENIED`
+      : canWriteAll
+        ? `${role.permissions.sandbox} (${role.permissions.defaults?.['fs.write'] ?? 'ask'})`
+        : 'DENIED (read-only)'
+
+  const boundaryLines: string[] = [
+    '<ROLE_BOUNDARIES>',
+    `- Active Role: \`${role.id}\` (${role.name})${role.dispatch?.category ? ` [category=${role.dispatch.category}]` : ''}`,
+    `- Filesystem Write: ${writeSummary} | onAsk: ${role.permissions.onAsk ?? 'prompt'}`,
+    `- Terminal Exec: ${canExec ? `enabled (${role.permissions.defaults?.['terminal.exec'] ?? 'ask'})` : 'DENIED'} | Work Mutate: ${canMutateWork ? 'enabled' : 'DENIED'} | Metis Config: ${canConfig ? 'enabled (ask_strict)' : 'DENIED'}`,
+    `- Delegation Budget: depth ${currentDepth}/${effectiveMaxDepth} (remaining=${remainingDepth})`,
+  ]
+
+  if (scopedWrite.length > 0) {
+    boundaryLines.push(
+      `- Boundary Rule: NEVER write outside ${scopedWrite.join(', ')}. If product code changes are requested, record them in the plan and hand off execution to \`orchestrator\` or \`worker\`.`,
+    )
+  } else if (!canWriteAll) {
+    boundaryLines.push(
+      '- Boundary Rule: Strictly read-only workspace access. NEVER attempt file edits or shell commands; route code implementation to `orchestrator` (if permitted) or report back cleanly.',
+    )
+  }
+  boundaryLines.push('</ROLE_BOUNDARIES>')
+  blocks.push(boundaryLines.join('\n'))
+
+  // 2. Delegated Subagent Envelope (applies to BOTH one_shot and continuable children)
+  if (delegationContext?.isSubagent) {
+    const mode = delegationContext.subagentMode ?? role.delegation?.interaction ?? 'one_shot'
+    const parentLabel = delegationContext.parentRoleId
+      ? delegationContext.parentRoleName
+        ? `\`${delegationContext.parentRoleId}\` (${delegationContext.parentRoleName})`
+        : `\`${delegationContext.parentRoleId}\``
+      : 'parent session'
+    const subagentLines: string[] = [
+      '<DELEGATED_SUBAGENT>',
+      `- You are executing as a delegated child subagent (\`${role.id}\`) spawned by ${parentLabel} (mode=${mode}, depth=${currentDepth}/${effectiveMaxDepth}).`,
+      '- Stay strictly inside the delegated task scope and invariants; do not expand scope or perform unrelated refactors.',
+      '- Keep your final handback concise, evidence-grounded, and structured (parent tool responses truncate cleanly around 8.5 KiB).',
+    ]
+    if (mode === 'one_shot') {
+      subagentLines.push(
+        '- Single-shot execution: complete the task autonomously and deliver the final result directly without asking follow-up questions or negotiating.',
+      )
+    } else {
+      subagentLines.push(
+        '- Continuable execution: deliver a complete result for this turn; if genuinely blocked by a missing requirement or denial, stop and report the exact blocker to the parent rather than guessing.',
+      )
+    }
+    subagentLines.push('</DELEGATED_SUBAGENT>')
+    blocks.push(subagentLines.join('\n'))
+  }
+
+  // 3. Dynamic Delegation Roster OR Depth-Exhausted Guard
+  if (staticCanDelegate && remainingDepth === 0) {
+    blocks.push(
+      [
+        '<DELEGATION_BUDGET_EXHAUSTED>',
+        `Remaining delegation depth is 0 (depth ${currentDepth}/${effectiveMaxDepth}). Delegation tools are unavailable in this session; complete the task directly within your own role boundaries without attempting to spawn subagents.`,
+        '</DELEGATION_BUDGET_EXHAUSTED>',
+      ].join('\n'),
+    )
+  } else if (staticCanDelegate && remainingDepth > 0 && availableRoles && availableRoles.length > 0) {
+    const delegatable = resolveDelegatableRoles(role, availableRoles)
+    if (delegatable.length > 0) {
+      const visible = delegatable.slice(0, MAX_DELEGATION_ROSTER_ROLES)
+      const rosterLines: string[] = [
+        '<DELEGATION_ROSTER>',
+        `Available child roles you may spawn via \`agent_spawn\` (remaining depth: ${remainingDepth}):`,
+        '| Role ID | Name / Category | Access & Mode | Model / Cost | Use When | Avoid When |',
+        '| --- | --- | --- | --- | --- | --- |',
+      ]
+      for (const candidate of visible) {
+        const cat = candidate.dispatch?.category ? ` (${candidate.dispatch.category})` : ''
+        rosterLines.push(
+          `| \`${candidate.id}\` | ${clampCell(candidate.name, 28)}${cat} | ${clampCell(summarizeRoleAccessAndMode(candidate), 64)} | ${clampCell(summarizeRoleModelAndCost(candidate), 56)} | ${summarizeRoleUseWhen(candidate)} | ${summarizeRoleAvoidWhen(candidate)} |`,
+        )
+      }
+      if (delegatable.length > visible.length) {
+        rosterLines.push(
+          `(${delegatable.length - visible.length} additional roles omitted for budget; inspect via config_read if available.)`,
+        )
+      }
+      rosterLines.push(
+        'Dispatch Rules: `agent_spawn` defaults to `wait: false` (async — fan out parallel scouts/workers, then inspect via `agent_status`; set `wait: true` when you need the reply inline) and `mode: "one_shot"` (pass `mode: "continuable"` when multi-turn follow-up via `agent_send` is expected; pass `output_path` to copy generated file artifacts into the workspace). Always pass a concise 6-field brief: Goal, Expected Deliverables, Scope Boundaries, Must Follow, Must Not Do, Context.',
+      )
+      rosterLines.push('</DELEGATION_ROSTER>')
+      blocks.push(rosterLines.join('\n'))
+    }
+  }
+
+  return blocks.join('\n\n')
+}
+
 /**
- * Compose Metis' 3-layer engine-neutral prompt stack:
+ * Compose Metis' engine-neutral dynamic prompt stack:
  * - Layer 1 (`metis-identity`): identity, METIS_HOME boundary, Glass Box, REFUSAL_IS_FINAL
- * - Layer 2 (`metis-role`): role spec prompt + model-family trait delta + promptOverlays
+ * - Layer 2A (`metis-role`): role spec prompt + promptAppend + model-family trait delta + promptOverlays
+ * - Layer 2B (`metis-runtime-boundaries`): live `<ROLE_BOUNDARIES>`, `<DELEGATED_SUBAGENT>`, and `<DELEGATION_ROSTER>`
  * - Layer 3 (`metis-work-context`): optional Work OS / session task context
  */
 export function composeMetisPromptStack(
@@ -129,6 +413,18 @@ export function composeMetisPromptStack(
     id: 'metis-role',
     content: buildLayer2Role(input.role, input.modelId),
   })
+
+  const boundaries = buildLayer2BRuntimeBoundaries(
+    input.role,
+    input.availableRoles,
+    input.delegationContext,
+  )
+  if (boundaries.length > 0) {
+    sections.push({
+      id: 'metis-runtime-boundaries',
+      content: boundaries,
+    })
+  }
 
   const workContext = input.workContext?.trim()
   if (workContext && workContext.length > 0) {

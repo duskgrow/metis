@@ -873,17 +873,18 @@ const METIS_DELEGATION_TOOL_SPECS: readonly NativeToolSpec<MetisDelegationToolNa
     {
       name: 'agent_spawn',
       description:
-        'Spawn a child agent session under a permitted role and optionally wait for its result.',
+        'Spawn a child agent session under a permitted role from the delegation roster (async by default unless wait=true).',
       parameters: {
         type: 'object',
         properties: {
           role: {
             type: 'string',
-            description: 'Target role ID to spawn.',
+            description: 'Target role ID from the active delegation roster.',
           },
           prompt: {
             type: 'string',
-            description: 'Initial task prompt for the spawned child agent.',
+            description:
+              'Structured 6-field task brief (Goal, Expected Deliverables, Scope Boundaries, Must Follow, Must Not Do, Context).',
           },
           title: {
             type: 'string',
@@ -895,7 +896,7 @@ const METIS_DELEGATION_TOOL_SPECS: readonly NativeToolSpec<MetisDelegationToolNa
           },
           wait: {
             type: 'boolean',
-            description: 'Wait for the child session to settle before returning.',
+            description: 'Wait synchronously for the child turn to settle (default false = async background).',
           },
           timeout_ms: {
             type: 'integer',
@@ -904,11 +905,11 @@ const METIS_DELEGATION_TOOL_SPECS: readonly NativeToolSpec<MetisDelegationToolNa
           mode: {
             type: 'string',
             enum: ['one_shot', 'continuable'],
-            description: 'Lifecycle mode for the spawned child session.',
+            description: 'Lifecycle mode (default "one_shot"; pass "continuable" to follow up with agent_send).',
           },
           output_path: {
             type: 'string',
-            description: 'Optional artifact or output path for the child result.',
+            description: 'Optional workspace path to mirror generated child file artifacts.',
           },
           model: {
             type: 'string',

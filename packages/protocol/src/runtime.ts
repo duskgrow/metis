@@ -486,6 +486,7 @@ export interface HostCreateSessionRequest {
   readonly delegationDepth?: number
   readonly isDelegatedTurn?: boolean
   readonly systemPromptAppend?: string
+  readonly workContext?: string
 }
 
 export interface HostCreateSessionResponse {

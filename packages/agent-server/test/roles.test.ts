@@ -25,7 +25,7 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
   it('ships 6 backend-agnostic built-in roles with canonical capabilities, sandbox, delegation, and enriched prompts', () => {
     assert.deepEqual(
       BUILTIN_METIS_ROLES.map((r) => r.id),
-      ['default', 'router', 'planner', 'worker', 'explorer', 'reviewer'],
+      ['orchestrator', 'chief', 'planner', 'worker', 'explorer', 'reviewer'],
     )
     for (const role of BUILTIN_METIS_ROLES) {
       assert.equal(role.source, 'builtin')
@@ -65,31 +65,34 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
       }
     }
 
-    const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
-    assert.equal(defaultRole.permissions.sandbox, 'workspace-write')
-    assert.equal(defaultRole.permissions.onAsk, 'prompt')
-    assert.equal(defaultRole.permissions.defaults?.['fs.read'], 'allow')
-    assert.equal(defaultRole.permissions.defaults?.['work.mutate'], 'allow')
-    assert.equal(defaultRole.permissions.defaults?.['fs.write'], 'ask')
-    assert.equal(defaultRole.permissions.defaults?.['terminal.exec'], 'ask')
-    assert.ok(defaultRole.capabilities.includes('metis.config'))
-    assert.deepEqual(defaultRole.delegation?.allow, ['*'])
-    assert.equal(defaultRole.delegation?.maxDepth, 2)
-    assert.equal(defaultRole.delegation?.allowedSubagents, undefined)
-    assert.equal(defaultRole.runtime?.workRole, 'execute')
+    const orchestrator = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
+    assert.equal(orchestrator.isDefault, true)
+    assert.equal(orchestrator.permissions.sandbox, 'workspace-write')
+    assert.equal(orchestrator.permissions.onAsk, 'prompt')
+    assert.equal(orchestrator.permissions.defaults?.['fs.read'], 'allow')
+    assert.equal(orchestrator.permissions.defaults?.['work.mutate'], 'allow')
+    assert.equal(orchestrator.permissions.defaults?.['fs.write'], 'ask')
+    assert.equal(orchestrator.permissions.defaults?.['terminal.exec'], 'ask')
+    assert.ok(orchestrator.capabilities.includes('metis.config'))
+    assert.deepEqual(orchestrator.delegation?.allow, ['*'])
+    assert.equal(orchestrator.delegation?.maxDepth, 2)
+    assert.equal(orchestrator.delegation?.allowedSubagents, undefined)
+    assert.equal(orchestrator.runtime?.workRole, 'execute')
+    assert.equal(orchestrator.dispatch?.delegatable, true)
 
-    const router = BUILTIN_METIS_ROLES.find((r) => r.id === 'router')!
-    assert.equal(router.permissions.sandbox, 'read-only')
-    assert.equal(router.permissions.onAsk, 'prompt')
-    assert.equal(router.capabilities.includes('fs.write'), false)
-    assert.equal(router.capabilities.includes('terminal.exec'), false)
-    assert.equal(router.capabilities.includes('metis.config'), false)
-    assert.ok(router.capabilities.includes('work.mutate'))
-    assert.deepEqual(router.permissions.rules, [])
-    assert.deepEqual(router.delegation?.allow, ['explorer'])
-    assert.deepEqual(router.delegation?.allowedSubagents, ['explorer'])
-    assert.equal(router.delegation?.maxDepth, 1)
-    assert.equal(router.runtime?.workRole, 'router')
+    const chief = BUILTIN_METIS_ROLES.find((r) => r.id === 'chief')!
+    assert.equal(chief.permissions.sandbox, 'read-only')
+    assert.equal(chief.permissions.onAsk, 'prompt')
+    assert.equal(chief.capabilities.includes('fs.write'), false)
+    assert.equal(chief.capabilities.includes('terminal.exec'), false)
+    assert.equal(chief.capabilities.includes('metis.config'), false)
+    assert.ok(chief.capabilities.includes('work.mutate'))
+    assert.deepEqual(chief.permissions.rules, [])
+    assert.deepEqual(chief.delegation?.allow, ['explorer', 'planner', 'orchestrator'])
+    assert.equal(chief.delegation?.allowedSubagents, undefined)
+    assert.equal(chief.delegation?.maxDepth, 2)
+    assert.equal(chief.runtime?.workRole, 'router')
+    assert.equal(chief.dispatch?.delegatable, false)
 
     const planner = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
     assert.equal(planner.permissions.sandbox, 'read-only')
@@ -102,7 +105,7 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
     assert.equal(planner.permissions.rules?.[0]?.effect, 'allow')
     assert.equal(planner.permissions.rules?.[1]?.effect, 'deny')
     assert.deepEqual(planner.delegation?.allow, ['explorer', 'reviewer'])
-    assert.deepEqual(planner.delegation?.allowedSubagents, ['explorer', 'reviewer'])
+    assert.equal(planner.delegation?.allowedSubagents, undefined)
     assert.equal(planner.delegation?.maxDepth, 1)
     assert.equal(planner.runtime?.workRole, 'plan')
 
@@ -153,14 +156,18 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
       assert.deepEqual(
         initial.map((r) => `${r.id}:${r.source}`),
         [
-          'default:builtin',
-          'router:builtin',
+          'orchestrator:builtin',
+          'chief:builtin',
           'planner:builtin',
           'worker:builtin',
           'explorer:builtin',
           'reviewer:builtin',
         ],
       )
+      assert.equal(registry.getDefaultRoleId(), 'orchestrator')
+      // Legacy aliases resolve transparently to canonical built-ins
+      assert.equal(registry.getRole('default')?.id, 'orchestrator')
+      assert.equal(registry.getRole('router')?.id, 'chief')
       assert.equal(initial.every((r) => r.overridesBuiltin === undefined), true)
       assert.equal(existsSync(rolesDir), false)
 
@@ -208,8 +215,8 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
       assert.deepEqual(
         afterSave.map((r) => `${r.id}:${r.source}:${Boolean(r.overridesBuiltin)}`),
         [
-          'default:builtin:false',
-          'router:builtin:false',
+          'orchestrator:builtin:false',
+          'chief:builtin:false',
           'planner:builtin:false',
           'worker:builtin:false',
           'explorer:user:true',
@@ -236,7 +243,32 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
       })
       assert.equal(registry.getRole('explorer')?.source, 'builtin')
       assert.equal(registry.getRole('explorer')?.overridesBuiltin, undefined)
-      assert.equal(registry.getRole('explorer')?.name, '代码探索与调研员')
+      assert.equal(registry.getRole('explorer')?.name, '探索调研员')
+
+      // Incremental override patch: only overrides model/effort/promptAppend while inheriting live built-in prompt
+      const savedPatch = registry.saveRole({
+        patch: {
+          schemaVersion: 1,
+          id: 'explorer',
+          extendsBuiltin: true,
+          runtime: { preferredModel: 'gemini-3-flash', effort: 'low' },
+          promptAppend: 'Prefer concise file:line citations.',
+        },
+      })
+      assert.equal(savedPatch.role.overrideMode, 'patch')
+      assert.equal(savedPatch.role.extendsBuiltin, true)
+      assert.equal(savedPatch.role.runtime?.preferredModel, 'gemini-3-flash')
+      assert.equal(savedPatch.role.runtime?.effort, 'low')
+      assert.equal(savedPatch.role.promptAppend, 'Prefer concise file:line citations.')
+      assert.ok(savedPatch.markdown.includes('extendsBuiltin: true'))
+      assert.equal(
+        savedPatch.role.prompt,
+        BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!.prompt,
+      )
+      // Deleting incremental patch reverts cleanly to builtin
+      const delPatch = registry.deleteRole('explorer')
+      assert.equal(delPatch.revertedToBuiltin, true)
+      assert.equal(registry.getRole('explorer')?.overrideMode, undefined)
 
       // Deleting built-in with no override throws 400 BUILTIN_ROLE_PROTECTED
       assert.throws(
@@ -305,13 +337,14 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
       assert.match(warnings[0]!, /broken\.md/)
 
       // resolveRoleForWorkKind maps all 7 Work OS kinds and fails closed to explorer for unknown kinds
-      assert.equal(registry.resolveRoleForWorkKind('router').id, 'router')
-      assert.equal(registry.resolveRoleForWorkKind('coordinator').id, 'router')
-      assert.equal(registry.resolveRoleForWorkKind('classifier').id, 'router')
+      assert.equal(registry.resolveRoleForWorkKind('router').id, 'chief')
+      assert.equal(registry.resolveRoleForWorkKind('chief').id, 'chief')
+      assert.equal(registry.resolveRoleForWorkKind('coordinator').id, 'chief')
+      assert.equal(registry.resolveRoleForWorkKind('classifier').id, 'chief')
       assert.equal(registry.resolveRoleForWorkKind('plan').id, 'planner')
       assert.equal(registry.resolveRoleForWorkKind('planner').id, 'planner')
       assert.equal(registry.resolveRoleForWorkKind('worker').id, 'worker')
-      assert.equal(registry.resolveRoleForWorkKind('execute').id, 'default')
+      assert.equal(registry.resolveRoleForWorkKind('execute').id, 'orchestrator')
       assert.equal(registry.resolveRoleForWorkKind('audit').id, 'reviewer')
       assert.equal(registry.resolveRoleForWorkKind('ask').id, 'explorer')
       assert.equal(registry.resolveRoleForWorkKind('hygiene').id, 'explorer')
@@ -413,9 +446,10 @@ describe('MetisRoleRegistry — Built-in roles, user overrides, resilience & Glo
         logger: { warn: (msg) => warnings.push(msg) },
       })
       const listed = registry.listRoles()
-      const defaultRole = listed.find((r) => r.id === 'default')
+      const defaultRole = listed.find((r) => r.id === 'orchestrator')
       assert.equal(defaultRole?.source, 'builtin')
-      assert.equal(defaultRole?.name, '默认编码角色')
+      assert.equal(defaultRole?.name, '任务编排')
+      assert.equal(registry.getRole('default')?.id, 'orchestrator')
       assert.equal(registry.getRole('default')?.source, 'builtin')
       assert.equal(listed.some((r) => r.id === 'foo'), false)
       assert.ok(warnings.some((w) => w.includes('foo.md') && w.includes('mismatched')))

@@ -1,19 +1,31 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  CHIEF_METIS_ROLE_ID,
+  DEFAULT_METIS_ROLE_ID,
+  LEGACY_METIS_ROLE_ID_ALIASES,
   METIS_BUILTIN_CAPABILITIES,
   METIS_DELEGATION_INTERACTIONS,
   METIS_ON_ASK_POLICIES,
   METIS_PERMISSION_EFFECTS,
+  METIS_ROLE_COST_TIERS,
+  METIS_ROLE_DISPATCH_CATEGORIES,
   METIS_SANDBOX_LEVELS,
   deriveCompatPermissionModeFromRole,
+  diffRoleAgainstBuiltin,
+  isLegacyRoleIdAlias,
   isValidMetisCapabilityId,
   isValidRoleId,
+  mergeRoleOverridePatch,
   parseMetisGlobalPermissionBaseline,
+  parseMetisRoleOverridePatch,
   parseMetisRoleSpec,
   parseMetisSessionGrant,
+  parseRoleDocument,
   parseRoleMarkdown,
+  resolveCanonicalRoleId,
   serializeRoleMarkdown,
+  serializeRoleOverrideMarkdown,
   type MetisGlobalPermissionBaseline,
   type MetisRoleSpec,
   type MetisSessionGrant,
@@ -601,5 +613,124 @@ describe('deriveCompatPermissionModeFromRole', () => {
 
   it('maps standard workspace-write role without fs.write allow to default', () => {
     assert.equal(deriveCompatPermissionModeFromRole(baseRole), 'default')
+  })
+})
+
+describe('Canonical role aliases, dispatch metadata, and incremental override patches (ADR 0013)', () => {
+  it('resolves legacy aliases default -> orchestrator and router -> chief transparently', () => {
+    assert.equal(DEFAULT_METIS_ROLE_ID, 'orchestrator')
+    assert.equal(CHIEF_METIS_ROLE_ID, 'chief')
+    assert.deepEqual(LEGACY_METIS_ROLE_ID_ALIASES, { default: 'orchestrator', router: 'chief' })
+    assert.equal(isLegacyRoleIdAlias('default'), true)
+    assert.equal(isLegacyRoleIdAlias('router'), true)
+    assert.equal(isLegacyRoleIdAlias('orchestrator'), false)
+    assert.equal(resolveCanonicalRoleId('default'), 'orchestrator')
+    assert.equal(resolveCanonicalRoleId('router'), 'chief')
+    assert.equal(resolveCanonicalRoleId('planner'), 'planner')
+  })
+
+  it('parses and round-trips dispatch metadata and runtime metadata cleanly', () => {
+    assert.ok(METIS_ROLE_DISPATCH_CATEGORIES.includes('coordinator'))
+    assert.ok(METIS_ROLE_DISPATCH_CATEGORIES.includes('orchestrator'))
+    assert.deepEqual(METIS_ROLE_COST_TIERS, ['low', 'medium', 'high'])
+
+    const role = parseMetisRoleSpec({
+      schemaVersion: 1,
+      id: 'chief',
+      name: '工作幕僚',
+      description: '跨任务统筹幕僚',
+      source: 'builtin',
+      isDefault: false,
+      capabilities: ['fs.read', 'work.read', 'work.mutate', 'agents.delegate'],
+      permissions: { sandbox: 'read-only', onAsk: 'prompt' },
+      delegation: { allow: ['explorer', 'planner', 'orchestrator'], maxDepth: 2 },
+      dispatch: {
+        category: 'coordinator',
+        costTier: 'low',
+        delegatable: false,
+        useWhen: ['Cross-project triage'],
+        avoidWhen: ['Single-file code edit'],
+        outputContract: 'Work ledger status and handoff summary',
+      },
+      prompt: 'You are Chief.',
+    })
+    assert.equal(role.dispatch?.delegatable, false)
+    assert.equal(role.dispatch?.category, 'coordinator')
+    assert.equal(role.dispatch?.costTier, 'low')
+    assert.equal(role.isDefault, undefined)
+
+    const md = serializeRoleMarkdown(role)
+    const reparsed = parseRoleMarkdown(md)
+    assert.deepEqual(reparsed.dispatch, role.dispatch)
+  })
+
+  it('round-trips incremental override patches and merges cleanly onto updated built-ins', () => {
+    const builtin = parseMetisRoleSpec({
+      schemaVersion: 1,
+      id: 'planner',
+      name: '架构规划',
+      description: 'Updated built-in description',
+      source: 'builtin',
+      capabilities: ['fs.read', 'fs.write', 'search.code', 'agents.delegate'],
+      permissions: {
+        sandbox: 'read-only',
+        onAsk: 'prompt',
+        defaults: { 'fs.read': 'allow', 'search.code': 'allow' },
+        rules: [],
+      },
+      delegation: { allow: ['explorer', 'reviewer'], maxDepth: 1, interaction: 'continuable' },
+      runtime: { workRole: 'plan' },
+      dispatch: {
+        category: 'planner',
+        costTier: 'high',
+        useWhen: ['Complex architecture design'],
+      },
+      prompt: 'UPDATED BUILTIN PROMPT v2',
+    })
+
+    const patch = parseMetisRoleOverridePatch({
+      schemaVersion: 1,
+      id: 'planner',
+      extendsBuiltin: true,
+      runtime: {
+        preferredModel: 'gemini-4-carbon',
+        effort: 'high',
+      },
+      promptAppend: 'Always list rollback steps.',
+    })
+
+    const patchMd = serializeRoleOverrideMarkdown(patch)
+    assert.equal(patchMd.includes('extendsBuiltin: true'), true)
+    assert.equal(patchMd.includes('UPDATED BUILTIN PROMPT'), false)
+    assert.equal(patchMd.includes('preferredModel: gemini-4-carbon'), true)
+    assert.equal(patchMd.includes('effort: high'), true)
+
+    const doc = parseRoleDocument(patchMd, 'planner')
+    assert.equal(doc.kind, 'patch')
+    assert.deepEqual(doc.patch, patch)
+
+    const merged = mergeRoleOverridePatch(builtin, doc.patch)
+    assert.equal(merged.source, 'user')
+    assert.equal(merged.overridesBuiltin, true)
+    assert.equal(merged.overrideMode, 'patch')
+    assert.equal(merged.extendsBuiltin, true)
+    assert.equal(merged.prompt, 'UPDATED BUILTIN PROMPT v2')
+    assert.equal(merged.promptAppend, 'Always list rollback steps.')
+    assert.equal(merged.runtime?.preferredModel, 'gemini-4-carbon')
+    assert.equal(merged.runtime?.effort, 'high')
+    assert.equal(merged.runtime?.workRole, 'plan')
+    assert.deepEqual(merged.dispatch, builtin.dispatch)
+
+    const diffed = diffRoleAgainstBuiltin(builtin, merged)
+    assert.deepEqual(diffed, {
+      schemaVersion: 1,
+      id: 'planner',
+      extendsBuiltin: true,
+      runtime: {
+        preferredModel: 'gemini-4-carbon',
+        effort: 'high',
+      },
+      promptAppend: 'Always list rollback steps.',
+    })
   })
 })

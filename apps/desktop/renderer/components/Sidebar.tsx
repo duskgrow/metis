@@ -4424,8 +4424,8 @@ export function Sidebar({
                               onOpenWorkspaceCopilot(ws.project, ws.hostId);
                             }}
                             data-testid={`sidebar-ws-plan-${ws.project}`}
-                            aria-label={`打开「${ws.project}」专属规划助手`}
-                            title={`打开「${ws.project}」专属规划助手`}
+                            aria-label={`打开「${ws.project}」空间幕僚`}
+                            title={`打开「${ws.project}」空间幕僚`}
                           >
                             <Sparkles size={12} />
                           </button>

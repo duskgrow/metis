@@ -9,6 +9,8 @@ import type {
   MetisDelegationInteraction,
   MetisGlobalPermissionBaseline,
   MetisPermissionEffect,
+  MetisRoleCostTier,
+  MetisRoleDispatchCategory,
   MetisRoleSpec,
   ModelCatalogEntry,
 } from "../bridge/types";
@@ -26,6 +28,8 @@ import {
   INTERACTION_OPTIONS,
   INTERACTION_WORK_CAPABILITIES,
   ON_ASK_OPTIONS,
+  ROLE_CATEGORY_OPTIONS,
+  ROLE_COST_TIER_OPTIONS,
   ROLE_ID_RE,
   SANDBOX_OPTIONS,
   WORK_ROLE_OPTIONS,
@@ -39,8 +43,11 @@ import {
   formatEffectLabel,
   formatInteractionLabel,
   formatOnAskLabel,
+  formatRoleCategoryLabel,
+  formatRoleCostTierLabel,
   formatRoleCountSummary,
   formatRoleOriginLabel,
+  formatRoleOverrideModeLabel,
   formatSandboxLabel,
   formatWorkRoleLabel,
   getCapabilityOptionsForRule,
@@ -303,9 +310,11 @@ function RoleInspectBody({
   readOnly,
   confirmingAction,
   busyDeleting,
+  busyConverting,
   onRequestConfirm,
   onCancelConfirm,
   onConfirmAction,
+  onConvertToIncremental,
   onClone,
   onEdit,
 }: {
@@ -313,13 +322,19 @@ function RoleInspectBody({
   readonly readOnly: boolean;
   readonly confirmingAction: boolean;
   readonly busyDeleting: boolean;
+  readonly busyConverting: boolean;
   readonly onRequestConfirm: () => void;
   readonly onCancelConfirm: () => void;
   readonly onConfirmAction: () => void;
+  readonly onConvertToIncremental: () => void;
   readonly onClone: () => void;
   readonly onEdit: () => void;
 }) {
   const origin = getRoleOriginKind(role);
+  const isLegacyFullOverride =
+    origin === "builtin-override" &&
+    role.overrideMode !== "patch" &&
+    role.extendsBuiltin !== true;
   const defaultsEntries = Object.entries(role.permissions.defaults ?? {}).filter(
     (entry): entry is [string, MetisPermissionEffect] => Boolean(entry[1]),
   );
@@ -440,6 +455,60 @@ function RoleInspectBody({
         </div>
       )}
 
+      {role.dispatch && (
+        <div className="st-role-block">
+          <div className="st-role-subhead">委派发现与路由元信息</div>
+          <div className="st-role-kv-grid">
+            {role.dispatch.category && (
+              <div className="st-role-kv">
+                <span className="st-role-kv-k">角色定位</span>
+                <span className="st-role-kv-v">{formatRoleCategoryLabel(role.dispatch.category)}</span>
+              </div>
+            )}
+            {role.dispatch.costTier && (
+              <div className="st-role-kv">
+                <span className="st-role-kv-k">成本档位</span>
+                <span className="st-role-kv-v">{formatRoleCostTierLabel(role.dispatch.costTier)}</span>
+              </div>
+            )}
+            <div className="st-role-kv">
+              <span className="st-role-kv-k">允许被委派</span>
+              <span className="st-role-kv-v">{role.dispatch.delegatable === false ? "否（仅主对话）" : "是"}</span>
+            </div>
+            {role.dispatch.outputContract && (
+              <div className="st-role-kv">
+                <span className="st-role-kv-k">交付契约</span>
+                <span className="st-role-kv-v">{role.dispatch.outputContract}</span>
+              </div>
+            )}
+          </div>
+          {role.dispatch.useWhen && role.dispatch.useWhen.length > 0 && (
+            <div className="st-muted" style={{ marginTop: 4 }}>
+              适用场景：{role.dispatch.useWhen.join("；")}
+            </div>
+          )}
+          {role.dispatch.avoidWhen && role.dispatch.avoidWhen.length > 0 && (
+            <div className="st-muted" style={{ marginTop: 2 }}>
+              不适用：{role.dispatch.avoidWhen.join("；")}
+            </div>
+          )}
+        </div>
+      )}
+
+      {role.promptAppend && (
+        <div className="st-role-block">
+          <div className="st-role-subhead">增量追加指令 (promptAppend)</div>
+          <div className="st-role-prompt-box">
+            <CodeSurface
+              code={role.promptAppend}
+              languageOrPath="markdown"
+              showLineNumbers
+              testId={`role-prompt-append-${role.id}`}
+            />
+          </div>
+        </div>
+      )}
+
       <RolePromptViewer roleId={role.id} prompt={role.prompt} />
 
       <div className="st-provider-actions">
@@ -462,16 +531,29 @@ function RoleInspectBody({
               </button>
             </>
           ) : origin === "builtin-override" ? (
-            <button
-              type="button"
-              className="st-ghost-btn danger"
-              disabled={readOnly}
-              data-testid="role-reset-builtin-btn"
-              onClick={onRequestConfirm}
-            >
-              <RotateCcw size={12} />
-              <span>恢复默认</span>
-            </button>
+            <>
+              <button
+                type="button"
+                className="st-ghost-btn danger"
+                disabled={readOnly || busyConverting}
+                data-testid="role-reset-builtin-btn"
+                onClick={onRequestConfirm}
+              >
+                <RotateCcw size={12} />
+                <span>恢复默认</span>
+              </button>
+              {isLegacyFullOverride && (
+                <button
+                  type="button"
+                  className="st-ghost-btn"
+                  disabled={readOnly || busyConverting}
+                  data-testid="role-convert-patch-btn"
+                  onClick={onConvertToIncremental}
+                >
+                  <span>{busyConverting ? "转换中…" : "转为增量覆写"}</span>
+                </button>
+              )}
+            </>
           ) : (
             <button
               type="button"
@@ -551,9 +633,26 @@ function RoleFormBody({
     ),
   );
   const [permsOpen, setPermsOpen] = useState(() => Boolean(Object.keys(draft.defaults).length > 0 || draft.rules.length > 0));
+  const [dispatchOpen, setDispatchOpen] = useState(() =>
+    Boolean(
+      draft.dispatchCategory ||
+        draft.dispatchCostTier ||
+        draft.dispatchDelegatable === false ||
+        draft.dispatchUseWhen.trim() ||
+        draft.dispatchAvoidWhen.trim() ||
+        draft.dispatchOutputContract.trim(),
+    ),
+  );
   const [overlaysOpen, setOverlaysOpen] = useState(() => draft.promptOverlays.length > 0);
   const [customModelMode, setCustomModelMode] = useState(() => Boolean(draft.model.trim() && !catalogIdSet.has(draft.model.trim())));
   const [newRuleKey, setNewRuleKey] = useState<string | null>(null);
+  const isEditingBuiltin =
+    draft.mode === "edit" &&
+    Boolean(
+      draft.preservedRole &&
+        (draft.preservedRole.source === "builtin" ||
+          draft.preservedRole.overridesBuiltin === true),
+    );
 
   const toggleCap = (capId: MetisCapabilityId) => {
     const has = draft.capabilities.includes(capId);
@@ -602,9 +701,27 @@ function RoleFormBody({
 
   return (
     <div className="st-role-form" data-testid="role-editor-form">
-      {isOverridingUnmodifiedBuiltin && (
+      {isEditingBuiltin && (
         <div className="st-hint-banner" role="status" data-testid="role-builtin-override-hint">
-          保存后将在本节点写入角色覆盖配置；原始内置定义保留，可随时一键恢复默认。
+          <div className="st-section-head">
+            <span>
+              {draft.extendsBuiltin
+                ? "增量覆写模式：仅保存变更字段与追加指令，内置主提示词将随 Metis 自动升级。"
+                : isOverridingUnmodifiedBuiltin
+                  ? "完整覆写模式：将冻结并替换该内置角色的完整定义；原始内置定义保留，可随时一键恢复默认。"
+                  : "当前为完整覆写模式，内置提示词升级不会自动生效；可切换为增量覆写以恢复自动继承。"}
+            </span>
+            <button
+              type="button"
+              className="st-ghost-btn"
+              data-testid="role-toggle-override-mode"
+              onClick={() =>
+                onChangeDraft({ ...draft, extendsBuiltin: !draft.extendsBuiltin })
+              }
+            >
+              <span>{draft.extendsBuiltin ? "解锁完整提示词覆写" : "切换为增量覆写"}</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -685,17 +802,37 @@ function RoleFormBody({
         )}
       </div>
 
-      <div className="st-role-block">
-        <label className="st-role-subhead" htmlFor={`role-prompt-${draft.id}`}>系统提示词 (Markdown)</label>
-        <textarea
-          id={`role-prompt-${draft.id}`}
-          className="st-textarea mono"
-          rows={5}
-          value={draft.prompt}
-          placeholder="定义此角色的工作方式、边界约束与输出规范…"
-          onChange={(e) => onChangeDraft({ ...draft, prompt: e.target.value })}
-        />
-      </div>
+      {isEditingBuiltin && draft.extendsBuiltin ? (
+        <div className="st-role-block">
+          <label className="st-role-subhead" htmlFor={`role-prompt-append-${draft.id}`}>
+            追加指令 (promptAppend · 增量覆写)
+          </label>
+          <textarea
+            id={`role-prompt-append-${draft.id}`}
+            className="st-textarea mono"
+            rows={4}
+            data-testid="role-prompt-append-input"
+            value={draft.promptAppend}
+            placeholder="留空则完全沿用内置提示词；填写后将自动追加到内置提示词末尾…"
+            onChange={(e) => onChangeDraft({ ...draft, promptAppend: e.target.value })}
+          />
+          {draft.preservedRole?.prompt && (
+            <RolePromptViewer roleId={`${draft.id}-base`} prompt={draft.preservedRole.prompt} />
+          )}
+        </div>
+      ) : (
+        <div className="st-role-block">
+          <label className="st-role-subhead" htmlFor={`role-prompt-${draft.id}`}>系统提示词 (Markdown)</label>
+          <textarea
+            id={`role-prompt-${draft.id}`}
+            className="st-textarea mono"
+            rows={5}
+            value={draft.prompt}
+            placeholder="定义此角色的工作方式、边界约束与输出规范…"
+            onChange={(e) => onChangeDraft({ ...draft, prompt: e.target.value })}
+          />
+        </div>
+      )}
 
       <div className="st-role-disclosure">
         <button type="button" className="st-hidden-toggle" aria-expanded={runtimeOpen} onClick={() => setRuntimeOpen((v) => !v)}>
@@ -848,14 +985,88 @@ function RoleFormBody({
                 </button>
               ))}
             </div>
+          </div>
+        )}
+      </div>
 
-            <span className="st-field-label">限定子代理</span>
-            <RoleSlugChipPicker
-              roles={roles}
-              valueText={draft.delegationAllowedSubagents}
-              inputLabel="添加限定子代理角色 ID"
-              placeholder="可选：限定允许拉起的子代理 ID"
-              onChange={(v) => onChangeDraft({ ...draft, delegationAllowedSubagents: v })}
+      <div className="st-role-disclosure">
+        <button type="button" className="st-hidden-toggle" aria-expanded={dispatchOpen} onClick={() => setDispatchOpen((v) => !v)}>
+          {dispatchOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          <span>委派发现与路由元信息 (dispatch)</span>
+        </button>
+        {dispatchOpen && (
+          <div className="st-field-grid">
+            <label className="st-field-label" htmlFor={`role-cat-${draft.id}`}>角色定位</label>
+            <select
+              id={`role-cat-${draft.id}`}
+              className="st-select st-field-grow"
+              value={draft.dispatchCategory}
+              onChange={(e) =>
+                onChangeDraft({ ...draft, dispatchCategory: e.target.value as MetisRoleDispatchCategory | "" })
+              }
+            >
+              {ROLE_CATEGORY_OPTIONS.map((opt) => (
+                <option key={opt.id || "none"} value={opt.id}>{opt.label}</option>
+              ))}
+            </select>
+
+            <label className="st-field-label" htmlFor={`role-cost-${draft.id}`}>成本档位</label>
+            <select
+              id={`role-cost-${draft.id}`}
+              className="st-select st-field-grow"
+              value={draft.dispatchCostTier}
+              onChange={(e) =>
+                onChangeDraft({ ...draft, dispatchCostTier: e.target.value as MetisRoleCostTier | "" })
+              }
+            >
+              {ROLE_COST_TIER_OPTIONS.map((opt) => (
+                <option key={opt.id || "none"} value={opt.id}>{opt.label}</option>
+              ))}
+            </select>
+
+            <span className="st-field-label">允许被委派</span>
+            <div>
+              <button
+                type="button"
+                aria-pressed={draft.dispatchDelegatable}
+                className={`st-model-chip ${draft.dispatchDelegatable ? "active" : ""}`}
+                onClick={() =>
+                  onChangeDraft({ ...draft, dispatchDelegatable: !draft.dispatchDelegatable })
+                }
+              >
+                {draft.dispatchDelegatable && <Check size={11} />}
+                <span>{draft.dispatchDelegatable ? "可被上游角色作为子代理委派" : "仅作为主对话角色（禁止被委派）"}</span>
+              </button>
+            </div>
+
+            <label className="st-field-label" htmlFor={`role-usewhen-${draft.id}`}>适用场景</label>
+            <textarea
+              id={`role-usewhen-${draft.id}`}
+              className="st-textarea"
+              rows={2}
+              value={draft.dispatchUseWhen}
+              placeholder="每行一条：说明何时应该委派此角色…"
+              onChange={(e) => onChangeDraft({ ...draft, dispatchUseWhen: e.target.value })}
+            />
+
+            <label className="st-field-label" htmlFor={`role-avoidwhen-${draft.id}`}>不适用场景</label>
+            <textarea
+              id={`role-avoidwhen-${draft.id}`}
+              className="st-textarea"
+              rows={2}
+              value={draft.dispatchAvoidWhen}
+              placeholder="每行一条：说明何时不应委派此角色…"
+              onChange={(e) => onChangeDraft({ ...draft, dispatchAvoidWhen: e.target.value })}
+            />
+
+            <label className="st-field-label" htmlFor={`role-contract-${draft.id}`}>交付契约</label>
+            <input
+              id={`role-contract-${draft.id}`}
+              type="text"
+              className="st-input st-field-grow"
+              value={draft.dispatchOutputContract}
+              placeholder="例如：带 file:line 引用的结构化调研报告"
+              onChange={(e) => onChangeDraft({ ...draft, dispatchOutputContract: e.target.value })}
             />
           </div>
         )}
@@ -1053,6 +1264,7 @@ export function SettingsRolesTab({
   const [savedRoleMessage, setSavedRoleMessage] = useState<string | null>(null);
   const [confirmActionRoleId, setConfirmActionRoleId] = useState<string | null>(null);
   const [deletingRoleId, setDeletingRoleId] = useState<string | null>(null);
+  const [convertingRoleId, setConvertingRoleId] = useState<string | null>(null);
 
   const mapBaseline = (b?: MetisGlobalPermissionBaseline) =>
     b ? b.rules.map((rule, idx) => ruleToEditableRow(rule, idx, { lockProtectedConfigRedline: true })) : [];
@@ -1141,6 +1353,28 @@ export function SettingsRolesTab({
       flashRoleMessage(`已保存角色「${name}」`);
     } finally {
       setSavingRole(false);
+    }
+  };
+
+  const handleConvertToIncremental = async (role: MetisRoleSpec) => {
+    if (!bridge.saveRole || convertingRoleId) return;
+    setConvertingRoleId(role.id);
+    setLoadError(null);
+    try {
+      const res = await bridge.saveRole(nodeId, {
+        spec: {
+          ...role,
+          extendsBuiltin: true,
+          overrideMode: "patch",
+        },
+      });
+      if (!res.ok) {
+        setLoadError(res.error ?? "转为增量覆写失败");
+        return;
+      }
+      flashRoleMessage(`已将「${role.name}」转为增量覆写`);
+    } finally {
+      setConvertingRoleId(null);
     }
   };
 
@@ -1344,8 +1578,16 @@ export function SettingsRolesTab({
                         {expanded ? <ChevronDown size={13} className="st-role-chevron" /> : <ChevronRight size={13} className="st-role-chevron" />}
                         <span className="st-row-label">{role.name}</span>
                         <code className="st-role-slug mono">{role.id}</code>
-                        <span className={`st-pill ${origin === "builtin-override" ? "accent" : ""}`} data-testid={`role-origin-${role.id}`}>
-                          {formatRoleOriginLabel(origin)}
+                        {role.isDefault && (
+                          <span className="st-pill accent" data-testid={`role-default-badge-${role.id}`}>
+                            默认
+                          </span>
+                        )}
+                        <span
+                          className={`st-pill ${origin === "builtin-override" ? (role.overrideMode === "patch" || role.extendsBuiltin ? "accent" : "ask") : ""}`}
+                          data-testid={`role-origin-${role.id}`}
+                        >
+                          {formatRoleOverrideModeLabel(role)}
                         </span>
                       </span>
                       <span className="st-row-ctrl">
@@ -1380,9 +1622,11 @@ export function SettingsRolesTab({
                           readOnly={readOnly}
                           confirmingAction={confirmActionRoleId === role.id}
                           busyDeleting={deletingRoleId === role.id}
+                          busyConverting={convertingRoleId === role.id}
                           onRequestConfirm={() => setConfirmActionRoleId(role.id)}
                           onCancelConfirm={() => setConfirmActionRoleId(null)}
                           onConfirmAction={() => void handleDeleteOrResetRole(role)}
+                          onConvertToIncremental={() => void handleConvertToIncremental(role)}
                           onClone={() => {
                             setFormError(null);
                             setEditingDraft(null);

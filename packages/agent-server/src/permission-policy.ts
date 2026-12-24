@@ -26,6 +26,7 @@ import {
   isValidMetisCapabilityId,
   parseHostPermissionMode,
   parseMcpToolCall,
+  resolveCanonicalRoleId,
   stripMcpSyntheticInputKeys,
   type HostPermissionMode,
   type McpToolAnnotations,
@@ -874,18 +875,25 @@ export function evaluateRolePermissionWithBuiltinSemantics(
       }
     }
     if (request.targetRole !== undefined) {
+      const canonicalTarget = resolveCanonicalRoleId(request.targetRole)
+      const canonicalAllow = allowList.map((id) =>
+        id === '*' ? '*' : resolveCanonicalRoleId(id),
+      )
+      const canonicalSubagents = allowedSubagents?.map((id) =>
+        id === '*' ? '*' : resolveCanonicalRoleId(id),
+      )
       const allowedByAllow =
-        allowList.includes('*') || allowList.includes(request.targetRole)
+        canonicalAllow.includes('*') || canonicalAllow.includes(canonicalTarget)
       const allowedBySubagents =
-        allowedSubagents === undefined ||
-        allowedSubagents.includes('*') ||
-        allowedSubagents.includes(request.targetRole)
+        canonicalSubagents === undefined ||
+        canonicalSubagents.includes('*') ||
+        canonicalSubagents.includes(canonicalTarget)
       if (!allowedByAllow || !allowedBySubagents) {
         return {
           effect: 'deny',
           effectiveDecision: 'deny',
           source: 'role_capability',
-          reason: `Role "${role.id}" is not permitted to delegate to role "${request.targetRole}"`,
+          reason: `Role "${role.id}" is not permitted to delegate to role "${request.targetRole}" (permitted: ${canonicalAllow.join(', ')})`,
         }
       }
     }

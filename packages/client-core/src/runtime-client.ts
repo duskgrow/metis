@@ -27,6 +27,7 @@ import {
   parseMetisPlanEntryStatus,
   parseMetisPromptContentParts,
   parseMetisQuestionMode,
+  parseMetisRoleOverridePatch,
   parseMetisRoleSpec,
   parseMetisSessionArtifactKind,
   parseMetisSessionArtifactSource,
@@ -123,6 +124,7 @@ import {
   type MetisPlanEntry,
   type MetisPlanSnapshot,
   type MetisPromptContentPart,
+  type MetisRoleOverridePatch,
   type MetisRoleSpec,
   type MetisSessionArtifact,
   type MetisSessionArtifactContent,
@@ -172,6 +174,7 @@ export interface MetisRuntimeClient {
   saveRole(input: {
     readonly spec?: MetisRoleSpec
     readonly markdown?: string
+    readonly patch?: MetisRoleOverridePatch
   }): Promise<{ role: MetisRoleSpec; markdown: string }>
   deleteRole(id: string): Promise<{ deleted: true; id: string; revertedToBuiltin: boolean }>
   getPermissionsBaseline(): Promise<{ baseline: MetisGlobalPermissionBaseline }>
@@ -2893,13 +2896,26 @@ export function createMetisRuntimeClient(transport: RuntimeJsonTransport): Metis
     async saveRole(input: {
       readonly spec?: MetisRoleSpec
       readonly markdown?: string
+      readonly patch?: MetisRoleOverridePatch
     }): Promise<{ role: MetisRoleSpec; markdown: string }> {
-      if (!isRecord(input) || (input.spec === undefined && input.markdown === undefined)) {
-        throw new Error('metis-client: saveRole requires either spec or markdown')
+      if (
+        !isRecord(input) ||
+        (input.spec === undefined && input.markdown === undefined && input.patch === undefined)
+      ) {
+        throw new Error('metis-client: saveRole requires spec, patch, or markdown')
       }
       const payload: Record<string, unknown> = {}
       if (input.spec !== undefined) {
         payload.spec = parseStrictRoleSpec(input.spec, 'saveRole')
+      }
+      if (input.patch !== undefined) {
+        try {
+          payload.patch = parseMetisRoleOverridePatch(input.patch)
+        } catch (err) {
+          throw new Error(
+            `metis-client: saveRole invalid patch: ${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
       }
       if (input.markdown !== undefined) {
         if (typeof input.markdown !== 'string' || input.markdown.trim().length === 0) {

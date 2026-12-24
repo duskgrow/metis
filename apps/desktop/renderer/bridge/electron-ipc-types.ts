@@ -3,6 +3,7 @@ import type {
   MetisEnvSettingsResponse,
   MetisGlobalPermissionBaseline,
   MetisOnAskPolicy,
+  MetisRoleOverridePatch,
   MetisRoleSpec,
   MetisSessionGrant,
   MetisShellSetting,
@@ -584,6 +585,7 @@ export interface ElectronDesktopApi {
     roleSave?(req: {
       nodeId: string;
       spec?: MetisRoleSpec;
+      patch?: MetisRoleOverridePatch;
       markdown?: string;
     }): RpcRes<{ readonly role: MetisRoleSpec; readonly markdown: string }>;
     roleDelete?(req: {

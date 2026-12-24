@@ -3342,14 +3342,29 @@ Review diffs carefully without editing files.
     assert.equal(calls[3]?.init?.method, 'PUT')
     assert.deepEqual(JSON.parse(String(calls[3]?.init?.body)), { markdown: sampleRoleMarkdown })
 
+    const savedByPatch = await client.saveRole({
+      patch: {
+        schemaVersion: 1,
+        id: 'explorer',
+        extendsBuiltin: true,
+        runtime: { preferredModel: 'gemini-3-flash', effort: 'low' },
+      },
+    })
+    assert.deepEqual(savedByPatch, { role: sampleRole, markdown: sampleRoleMarkdown })
+    assert.equal(calls[4]?.init?.method, 'PUT')
+    assert.equal(
+      (JSON.parse(String(calls[4]?.init?.body)) as { patch?: { id?: string } }).patch?.id,
+      'explorer',
+    )
+
     const deletedBuiltinOverride = await client.deleteRole('code-reviewer')
     assert.deepEqual(deletedBuiltinOverride, {
       deleted: true,
       id: 'code-reviewer',
       revertedToBuiltin: true,
     })
-    assert.equal(calls[4]?.path, '/api/metis/runtime/roles?id=code-reviewer')
-    assert.equal(calls[4]?.init?.method, 'DELETE')
+    assert.equal(calls[5]?.path, '/api/metis/runtime/roles?id=code-reviewer')
+    assert.equal(calls[5]?.init?.method, 'DELETE')
 
     const deletedCustom = await client.deleteRole('custom-role')
     assert.deepEqual(deletedCustom, {
@@ -3362,7 +3377,7 @@ Review diffs carefully without editing files.
     const callCount = calls.length
     await assert.rejects(() => client.getRole('Bad Id!'), /valid role id/u)
     await assert.rejects(() => client.deleteRole('../bad'), /valid role id/u)
-    await assert.rejects(() => client.saveRole({}), /spec or markdown/u)
+    await assert.rejects(() => client.saveRole({}), /spec, patch, or markdown/u)
     await assert.rejects(() => client.saveRole({ markdown: '   ' }), /non-empty string/u)
     await assert.rejects(
       () => client.saveRole({ spec: { ...sampleRole, id: 'INVALID!' } }),

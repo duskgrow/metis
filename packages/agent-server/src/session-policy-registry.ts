@@ -4,9 +4,11 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
+  DEFAULT_METIS_ROLE_ID,
   parseMcpToolCall,
   parseMetisOnAskPolicy,
   parseMetisSessionGrant,
+  resolveCanonicalRoleId,
   stripMcpSyntheticInputKeys,
   type HostSessionSubagentMode,
   type McpToolAnnotations,
@@ -23,7 +25,10 @@ import {
   evaluateRolePermissionWithBuiltinSemantics,
   normalizeEvalPathAgainstCwd,
 } from './permission-policy.ts'
-import { composeMetisPromptStack } from './prompt-stack.ts'
+import {
+  composeMetisPromptStack,
+  type MetisPromptDelegationContext,
+} from './prompt-stack.ts'
 import type { MetisRoleRegistry } from './roles.ts'
 import type { MetisHostDshSessionPolicy } from './work-executor-driver.ts'
 
@@ -86,7 +91,7 @@ export interface BindSessionRoleInput {
   readonly delegationDepth?: number
   readonly delegatedRoleId?: string
   readonly delegatedFromEngine?: string
-  readonly workContext?: string
+  readonly workContext?: string | null
   readonly systemPromptAppend?: string
   readonly dshWorkPolicy?: MetisHostDshSessionPolicy | null
 }
@@ -651,7 +656,8 @@ export class MetisSessionPolicyRegistry {
       for (const [sessionId, rawEntry] of Object.entries(parsed.sessions)) {
         if (!sessionId || !isPlainRecord(rawEntry)) continue
         if (this.bindings.has(sessionId)) continue
-        const roleId = optStr(rawEntry.roleId)
+        const rawRoleId = optStr(rawEntry.roleId)
+        const roleId = rawRoleId ? resolveCanonicalRoleId(rawRoleId) : undefined
         const onAsk = parseMetisOnAskPolicy(rawEntry.onAsk)
         const cwd = optStr(rawEntry.cwd)
         const engine = optStr(rawEntry.engine)
@@ -661,7 +667,10 @@ export class MetisSessionPolicyRegistry {
         const subagentLabel = optStr(rawEntry.subagentLabel)
         const subagentName = optStr(rawEntry.subagentName)
         const delegationDepth = parseDelegationDepthField(rawEntry.delegationDepth)
-        const delegatedRoleId = optStr(rawEntry.delegatedRoleId)
+        const rawDelegatedRoleId = optStr(rawEntry.delegatedRoleId)
+        const delegatedRoleId = rawDelegatedRoleId
+          ? resolveCanonicalRoleId(rawDelegatedRoleId)
+          : undefined
         const delegatedFromEngine = optStr(rawEntry.delegatedFromEngine)
         const verbs = Array.isArray(rawEntry.workAllowedMcpVerbs)
           ? rawEntry.workAllowedMcpVerbs.filter(
@@ -747,7 +756,13 @@ export class MetisSessionPolicyRegistry {
   bindSessionRole(sessionId: string, input: BindSessionRoleInput): SessionPolicyBinding {
     this.ensureLoaded()
     const existing = this.bindings.get(sessionId)
-    const roleId = input.roleId !== undefined ? optStr(input.roleId) : existing?.roleId
+    const rawRoleId = input.roleId !== undefined ? optStr(input.roleId) : undefined
+    const roleId =
+      input.roleId !== undefined
+        ? rawRoleId
+          ? resolveCanonicalRoleId(rawRoleId)
+          : undefined
+        : existing?.roleId
     const onAsk = input.onAsk !== undefined ? input.onAsk : existing?.onAsk
     const cwd = input.cwd !== undefined ? optStr(input.cwd) : existing?.cwd
     const engine = input.engine !== undefined ? optStr(input.engine) : existing?.engine
@@ -766,16 +781,24 @@ export class MetisSessionPolicyRegistry {
       input.delegationDepth !== undefined
         ? parseDelegationDepthField(input.delegationDepth)
         : existing?.delegationDepth
+    const rawDelegatedRoleId =
+      input.delegatedRoleId !== undefined ? optStr(input.delegatedRoleId) : undefined
     const delegatedRoleId =
       input.delegatedRoleId !== undefined
-        ? optStr(input.delegatedRoleId)
+        ? rawDelegatedRoleId
+          ? resolveCanonicalRoleId(rawDelegatedRoleId)
+          : undefined
         : existing?.delegatedRoleId
     const delegatedFromEngine =
       input.delegatedFromEngine !== undefined
         ? optStr(input.delegatedFromEngine)
         : existing?.delegatedFromEngine
     const workContext =
-      input.workContext !== undefined ? input.workContext : existing?.workContext
+      input.workContext === null
+        ? undefined
+        : input.workContext !== undefined
+          ? optStr(input.workContext)
+          : existing?.workContext
     const systemPromptAppend =
       input.systemPromptAppend !== undefined
         ? optStr(input.systemPromptAppend)
@@ -847,7 +870,7 @@ export class MetisSessionPolicyRegistry {
     if (!roleId && !binding.origin && !binding.parentSessionId) return undefined
     return {
       sessionId: binding.sessionId,
-      roleId: roleId ?? 'default',
+      roleId: roleId ? resolveCanonicalRoleId(roleId) : DEFAULT_METIS_ROLE_ID,
       ...(binding.cwd ? { cwd: binding.cwd } : {}),
       ...(binding.engine ? { engine: binding.engine } : {}),
       ...(binding.origin ? { origin: binding.origin } : {}),
@@ -858,6 +881,82 @@ export class MetisSessionPolicyRegistry {
       ...(binding.delegationDepth !== undefined
         ? { delegationDepth: binding.delegationDepth }
         : {}),
+    }
+  }
+
+  /**
+   * Compute dynamic delegation runtime context (subagent lineage, current depth,
+   * and effective max depth across the ancestor chain) so both Prompt Stack compilation
+   * and delegation tool stripping stay mechanically consistent with `MetisDelegationService`.
+   */
+  computeDelegationContext(params: {
+    readonly role: MetisRoleSpec
+    readonly parentSessionId?: string
+    readonly origin?: 'subagent'
+    readonly subagentMode?: HostSessionSubagentMode
+    readonly delegationDepth?: number
+  }): MetisPromptDelegationContext {
+    this.ensureLoaded()
+    const isSubagent = params.origin === 'subagent' || Boolean(optStr(params.parentSessionId))
+    let ancestorHops = 0
+    let ancestorMaxDepthCeiling: number | undefined
+    let parentRoleId: string | undefined
+    let parentRoleName: string | undefined
+
+    const visited = new Set<string>()
+    let cursorId = optStr(params.parentSessionId)
+    while (cursorId && ancestorHops < 32 && !visited.has(cursorId)) {
+      visited.add(cursorId)
+      const parentBinding = this.bindings.get(cursorId)
+      if (!parentBinding) break
+      ancestorHops += 1
+      const rawAncestorRoleId =
+        parentBinding.roleId ?? parentBinding.delegatedRoleId ?? DEFAULT_METIS_ROLE_ID
+      const canonicalAncestorRoleId = resolveCanonicalRoleId(rawAncestorRoleId)
+      const ancestorRole = this.roleRegistry.getRole(canonicalAncestorRoleId)
+      if (ancestorHops === 1) {
+        parentRoleId = ancestorRole?.id ?? canonicalAncestorRoleId
+        parentRoleName = ancestorRole?.name
+      }
+      const ancestorMaxDepth = ancestorRole
+        ? (ancestorRole.delegation?.maxDepth ??
+          (ancestorRole.capabilities.includes('agents.delegate') ? 2 : 0))
+        : 0
+      ancestorMaxDepthCeiling =
+        ancestorMaxDepthCeiling === undefined
+          ? ancestorMaxDepth
+          : Math.min(ancestorMaxDepthCeiling, ancestorMaxDepth)
+      cursorId = optStr(parentBinding.parentSessionId)
+    }
+
+    const explicitDepth =
+      typeof params.delegationDepth === 'number' &&
+      Number.isInteger(params.delegationDepth) &&
+      params.delegationDepth >= 0
+        ? params.delegationDepth
+        : undefined
+    const currentDepth = Math.max(explicitDepth ?? (isSubagent ? 1 : 0), ancestorHops)
+    const roleMaxDepth =
+      params.role.delegation?.maxDepth ??
+      (params.role.capabilities.includes('agents.delegate') ? 2 : 0)
+    const effectiveMaxDepth =
+      ancestorMaxDepthCeiling !== undefined
+        ? Math.min(roleMaxDepth, ancestorMaxDepthCeiling)
+        : roleMaxDepth
+    const mappedMode: 'one_shot' | 'continuable' | undefined =
+      params.subagentMode === 'one-shot'
+        ? 'one_shot'
+        : params.subagentMode === 'continuable'
+          ? 'continuable'
+          : undefined
+
+    return {
+      ...(isSubagent ? { isSubagent: true } : {}),
+      ...(parentRoleId ? { parentRoleId } : {}),
+      ...(parentRoleName ? { parentRoleName } : {}),
+      ...(mappedMode ? { subagentMode: mappedMode } : {}),
+      currentDepth,
+      effectiveMaxDepth,
     }
   }
 
@@ -1518,9 +1617,23 @@ export class MetisSessionPolicyRegistry {
         const role = this.roleRegistry.getRole(binding.roleId)
         if (!role) return undefined
 
+        const delegationContext = this.computeDelegationContext({
+          role,
+          ...(binding.parentSessionId ? { parentSessionId: binding.parentSessionId } : {}),
+          ...(binding.origin ? { origin: binding.origin } : {}),
+          ...(binding.subagentMode ? { subagentMode: binding.subagentMode } : {}),
+          ...(binding.delegationDepth !== undefined
+            ? { delegationDepth: binding.delegationDepth }
+            : {}),
+        })
+        const effectiveModelId =
+          optStr(agent?.model) ?? optStr(role.runtime?.preferredModel ?? undefined)
+
         const stack = composeMetisPromptStack({
           role,
-          ...(agent?.model ? { modelId: agent.model } : {}),
+          availableRoles: this.roleRegistry.listRoles(),
+          delegationContext,
+          ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
           ...(this.brandName ? { brandName: this.brandName } : {}),
           ...(binding.workContext ? { workContext: binding.workContext } : {}),
           includeIdentity: false,
@@ -1561,8 +1674,22 @@ export class MetisSessionPolicyRegistry {
         if (!capSet.has('terminal.exec') || binding.dshWorkPolicy?.allowWorkspaceWrite === false) {
           for (const t of DSH_TERMINAL_DENY_LIST) denied.add(t)
         }
+        const delegationContext = this.computeDelegationContext({
+          role,
+          ...(binding.parentSessionId ? { parentSessionId: binding.parentSessionId } : {}),
+          ...(binding.origin ? { origin: binding.origin } : {}),
+          ...(binding.subagentMode ? { subagentMode: binding.subagentMode } : {}),
+          ...(binding.delegationDepth !== undefined
+            ? { delegationDepth: binding.delegationDepth }
+            : {}),
+        })
+        const remainingDepth = Math.max(
+          0,
+          (delegationContext.effectiveMaxDepth ?? 0) - (delegationContext.currentDepth ?? 0),
+        )
         const canDelegate =
           capSet.has('agents.delegate') &&
+          remainingDepth > 0 &&
           (!role.delegation ||
             (role.delegation.allow.length > 0 &&
               (role.delegation.allowedSubagents === undefined ||
@@ -1571,7 +1698,8 @@ export class MetisSessionPolicyRegistry {
         if (this.metisDelegationEnabled || !canDelegate) {
           for (const t of DSH_DELEGATION_DENY_LIST) denied.add(t)
         }
-        if (!canDelegate && !canMessage) {
+        const hasSpawnedChildren = this.listChildSessions(sessionId).length > 0
+        if (!canDelegate && (!canMessage || (remainingDepth <= 0 && !hasSpawnedChildren))) {
           for (const t of METIS_DELEGATION_TOOL_NAMES) denied.add(t)
         } else {
           if (!canDelegate) denied.add('agent_spawn')

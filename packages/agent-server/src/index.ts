@@ -1658,6 +1658,7 @@ export function apply(
     [
       createAcpEngineRuntime(acpService, {
         mcpCatalogProvider,
+        roleRegistry,
         sessionPolicyRegistry,
       }),
       createDshEngineRuntime(ctx, {
@@ -1791,6 +1792,12 @@ export function apply(
     hostRuntime,
     onDshSessionPolicy: (sessionId, policy) => {
       sessionPolicyRegistry.setDshWorkPolicy(sessionId, policy);
+    },
+    resolveRoleIdForWorkKind: (runKind) => roleRegistry.resolveRoleForWorkKind(runKind).id,
+    onSessionWorkContextChanged: (sessionId, workContext) => {
+      if (workContext !== null || sessionPolicyRegistry.getSessionBinding(sessionId)) {
+        sessionPolicyRegistry.bindSessionRole(sessionId, { workContext });
+      }
     },
   });
   const workFetchHandler = createWorkFetchHandler(workService);

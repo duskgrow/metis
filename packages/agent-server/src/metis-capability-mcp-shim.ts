@@ -180,18 +180,18 @@ const SEARCH_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
 const AGENTS_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
   {
     name: 'agent_spawn',
-    description: 'Spawn a child agent under a role.',
+    description: 'Spawn a child agent under a permitted role.',
     inputSchema: {
       type: 'object',
       properties: {
-        role: { type: 'string' },
-        prompt: { type: 'string' },
+        role: { type: 'string', description: 'Roster role ID.' },
+        prompt: { type: 'string', description: '6-field brief.' },
         title: { type: 'string' },
         cwd: { type: 'string' },
-        wait: { type: 'boolean' },
+        wait: { type: 'boolean', description: 'Default false.' },
         timeout_ms: { type: 'integer' },
-        mode: { type: 'string', enum: ['one_shot', 'continuable'] },
-        output_path: { type: 'string' },
+        mode: { type: 'string', enum: ['one_shot', 'continuable'], description: 'Default one_shot.' },
+        output_path: { type: 'string', description: 'Artifact path.' },
         model: { type: 'string' },
       },
       required: ['role', 'prompt'],
@@ -207,7 +207,7 @@ const AGENTS_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
       properties: {
         child_session_id: { type: 'string' },
         prompt: { type: 'string' },
-        wait: { type: 'boolean' },
+        wait: { type: 'boolean', description: 'Default false.' },
         timeout_ms: { type: 'integer' },
       },
       required: ['child_session_id', 'prompt'],
@@ -217,7 +217,7 @@ const AGENTS_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
   },
   {
     name: 'agent_status',
-    description: 'Inspect child session status and outputs.',
+    description: 'Inspect child status and outputs.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -230,7 +230,7 @@ const AGENTS_MCP_TOOLS: readonly CapabilityMcpToolDefinition[] = [
   },
   {
     name: 'agent_cancel',
-    description: 'Cancel a running child session.',
+    description: 'Cancel a running child.',
     inputSchema: {
       type: 'object',
       properties: {

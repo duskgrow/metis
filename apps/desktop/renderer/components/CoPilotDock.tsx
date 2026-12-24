@@ -52,6 +52,7 @@ import {
   type LightboxImage,
 } from "./MediaAttachments";
 import { resolveEffort } from "./ModelEffortPicker";
+import { buildRolePresetSaveInput } from "./RunProfileCapsule";
 import type { SettingsTab } from "./SettingsModal";
 import {
   CompactionDivider,
@@ -324,10 +325,10 @@ export function CoPilotDock({
       if (entry.project.trim()) names.add(entry.project.trim());
     }
     const items: Array<{ readonly key: string; readonly label: string }> = [
-      { key: "global", label: "全局规划助手" },
+      { key: "global", label: "全局幕僚" },
     ];
     for (const name of [...names].sort()) {
-      items.push({ key: `workspace:${name}`, label: `${name} 专属规划` });
+      items.push({ key: `workspace:${name}`, label: `${name} 空间幕僚` });
     }
     return items;
   }, [hostWorkspaces, workspaces]);
@@ -414,7 +415,12 @@ export function CoPilotDock({
   const nodeRolesRef = useRef(nodeRoles);
   nodeRolesRef.current = nodeRoles;
   const defaultDraftRoleId = useMemo(
-    () => (nodeRoles?.some((r) => r.id === "router") ? "router" : undefined),
+    () =>
+      nodeRoles?.some((r) => r.id === "chief")
+        ? "chief"
+        : nodeRoles?.some((r) => r.id === "router")
+          ? "router"
+          : undefined,
     [nodeRoles],
   );
   const effectiveDraftRoleId = pendingRoleForScope ?? defaultDraftRoleId;
@@ -449,7 +455,7 @@ export function CoPilotDock({
     return {
       id: `draft:copilot:${nodeId}:${effectiveScopeKey}`,
       isDraft: true,
-      title: "规划助手",
+      title: "工作幕僚",
       hostId: nodeId,
       hostName: resolvedHostName,
       isRemote: isRemoteHost,
@@ -638,7 +644,7 @@ export function CoPilotDock({
         opSeqRef.current !== expectedSeq;
 
       if (!targetNodeId || hostOffline) {
-        return { sessionId: null, error: "当前节点离线，无法创建规划助手对话" };
+        return { sessionId: null, error: "当前节点离线，无法创建工作幕僚对话" };
       }
       if (
         !opts?.rotate &&
@@ -658,9 +664,11 @@ export function CoPilotDock({
       const explicitRoleId = pendingRoleByScopeRef.current[targetMapKey];
       const effectiveRoleId =
         explicitRoleId ??
-        (nodeRolesRef.current?.some((r) => r.id === "router")
-          ? "router"
-          : undefined);
+        (nodeRolesRef.current?.some((r) => r.id === "chief")
+          ? "chief"
+          : nodeRolesRef.current?.some((r) => r.id === "router")
+            ? "router"
+            : undefined);
       const modelSelection = effectiveRoleId
         ? { ...(baseModelSelection ?? {}), roleId: effectiveRoleId }
         : baseModelSelection;
@@ -680,7 +688,7 @@ export function CoPilotDock({
       }
       if (isStale()) return { sessionId: null };
       if (!createdSessionId || createdSessionId.startsWith("draft:")) {
-        const errMsg = "无法创建规划助手对话，请检查当前节点连接状态";
+        const errMsg = "无法创建工作幕僚对话，请检查当前节点连接状态";
         if (!opts?.suppressErrorState) setError(errMsg);
         return { sessionId: null, error: errMsg };
       }
@@ -695,7 +703,7 @@ export function CoPilotDock({
           return { sessionId: null };
         }
         if (!res.ok) {
-          const errMsg = res.error ?? "绑定规划助手对话失败";
+          const errMsg = res.error ?? "绑定工作幕僚对话失败";
           if (!opts?.suppressErrorState) setError(errMsg);
           return { sessionId: null, error: errMsg };
         }
@@ -768,7 +776,7 @@ export function CoPilotDock({
         }
         if (!ensured.sessionId) {
           const errMsg =
-            ensured.error ?? "无法创建规划助手对话，请检查当前节点连接状态";
+            ensured.error ?? "无法创建工作幕僚对话，请检查当前节点连接状态";
           if (source !== "composer" || hasGlobalError) {
             setError(errMsg);
           }
@@ -782,7 +790,7 @@ export function CoPilotDock({
           });
           if (!isCurrent()) return undefined;
           if (sendRes && sendRes.ok === false) {
-            const errMsg = sendRes.error ?? "发送给规划助手失败";
+            const errMsg = sendRes.error ?? "发送给工作幕僚失败";
             if (justMaterialized || source !== "composer" || hasGlobalError) {
               setError(errMsg);
             }
@@ -796,7 +804,7 @@ export function CoPilotDock({
       } catch (err) {
         if (isCurrent()) {
           const errMsg =
-            err instanceof Error ? err.message : "发送给规划助手失败";
+            err instanceof Error ? err.message : "发送给工作幕僚失败";
           if (justMaterialized || source !== "composer" || hasGlobalError) {
             setError(errMsg);
           }
@@ -1155,21 +1163,21 @@ export function CoPilotDock({
         ];
 
   const composerPlaceholder = activeScopeWorkspaceName
-    ? `向 ${activeScopeWorkspaceName} 规划助手提问或布置整理任务…`
-    : "向全局规划助手提问、拆解事项或排定顺序…";
+    ? `向 ${activeScopeWorkspaceName} 空间幕僚提问、拆解或调度任务…`
+    : "向全局幕僚提问、拆解事项或排定顺序…";
 
   return (
     <aside
       className="bridge-copilot-dock"
       style={{ width: `${dockWidth}px` }}
-      aria-label="规划助手"
+      aria-label="工作幕僚"
       data-testid="bridge-copilot-dock"
     >
       <div
         className="bridge-copilot-resizer"
         role="separator"
         aria-orientation="vertical"
-        aria-label="调整规划助手宽度"
+        aria-label="调整工作幕僚宽度"
         onMouseDown={handleResizeMouseDown}
       />
 
@@ -1180,7 +1188,7 @@ export function CoPilotDock({
             className="bridge-copilot-icon"
             aria-hidden="true"
           />
-          <span className="bridge-copilot-title">规划助手</span>
+          <span className="bridge-copilot-title">工作幕僚</span>
         </div>
 
         <div className="bridge-copilot-head-actions">
@@ -1189,7 +1197,7 @@ export function CoPilotDock({
             className="bridge-copilot-header-btn"
             disabled={hostOffline || sending || rotating}
             onClick={() => void handleRefreshCleanWindow()}
-            title="新开一个干净的规划助手对话窗口"
+            title="新开一个干净的工作幕僚对话窗口"
             aria-label="刷新干净窗口"
             data-testid="copilot-refresh-window-btn"
           >
@@ -1205,7 +1213,7 @@ export function CoPilotDock({
               type="button"
               className="bridge-copilot-expand-btn"
               onClick={() => onOpenSession(coordSession.id)}
-              title="在完整对话页中打开此规划对话"
+              title="在完整对话页中打开此工作幕僚对话"
               data-testid="copilot-open-full-session"
             >
               <span>放大到对话页</span>
@@ -1216,8 +1224,8 @@ export function CoPilotDock({
             type="button"
             className="work-icon-btn"
             onClick={onClose}
-            aria-label="收起规划助手"
-            title="收起规划助手"
+            aria-label="收起工作幕僚"
+            title="收起工作幕僚"
           >
             <PanelRightClose size={14} />
           </button>
@@ -1228,7 +1236,7 @@ export function CoPilotDock({
       <div className="bridge-copilot-scope-bar">
         <select
           className="bridge-copilot-scope-select"
-          aria-label="选择规划范围"
+          aria-label="选择幕僚范围"
           value={effectiveScopeKey}
           onChange={(e) => {
             opSeqRef.current += 1;
@@ -1254,8 +1262,8 @@ export function CoPilotDock({
               <Sparkles size={13} aria-hidden="true" />
               <span>
                 {activeScopeWorkspaceName
-                  ? `${activeScopeWorkspaceName} 专属规划对话已就绪`
-                  : "全局规划助手已就绪"}
+                  ? `${activeScopeWorkspaceName} 空间幕僚已就绪`
+                  : "全局幕僚已就绪"}
               </span>
             </div>
             <p className="bridge-copilot-welcome-desc">
@@ -1574,6 +1582,15 @@ export function CoPilotDock({
           onSelectModel={handleSelectModel}
           roles={nodeRoles}
           onSelectRole={handleRoleChange}
+          onSaveRolePreset={
+            bridge.saveRole
+              ? (role, preset) =>
+                  bridge.saveRole!(
+                    nodeIdRef.current,
+                    buildRolePresetSaveInput(role, preset),
+                  )
+              : undefined
+          }
           onOpenRoleSettings={
             onOpenSettings ? () => onOpenSettings("roles") : undefined
           }

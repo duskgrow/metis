@@ -1394,7 +1394,7 @@ export function createElectronSessionActions(
         ? extractCreatedSessionId(createdRes.data)
         : undefined;
       if (!createdRes?.ok || !realSessionId || realSessionId.startsWith("draft:")) {
-        recordError(createdRes, "创建规划助手对话失败", {
+        recordError(createdRes, "创建工作幕僚对话失败", {
           scope: "action",
           hostId: host.id,
         });
@@ -1428,7 +1428,7 @@ export function createElectronSessionActions(
       const createdMeta = extractCreatedSessionSummary(createdRes.data);
       const realSession: SessionItem = {
         id: realSessionId,
-        title: "规划助手",
+        title: "工作幕僚",
         hostId: host.id,
         hostName: host.name,
         isRemote: !host.isLocal,

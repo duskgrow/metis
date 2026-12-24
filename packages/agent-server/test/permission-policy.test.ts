@@ -364,7 +364,7 @@ test('detects ACP v1 session/request_permission lazy MCP payloads even when tool
 })
 
 test('Phase 2B: maps metis-terminal and metis-search across direct, slash, and wrapped call_mcp_tool forms into the 4-state engine', () => {
-  const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+  const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
   const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!
   const allowAllTerminalRole: MetisRoleSpec = {
     ...defaultRole,
@@ -641,7 +641,7 @@ test('C3: normalizeEvalPathAgainstCwd & permission-policy block symlink workspac
   symlinkSync(outsideDir, join(workspaceDir, 'escape-link'))
   symlinkSync(join(rootDir, 'dangling-outside-target'), join(workspaceDir, 'dangling-escape'))
 
-  const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+  const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
   const allowAllTerminalRole: MetisRoleSpec = {
     ...defaultRole,
     id: 'allow-term-ws',
@@ -732,8 +732,8 @@ test('C3: normalizeEvalPathAgainstCwd & permission-policy block symlink workspac
 })
 
 test('Phase 2C: evaluates metis-agents and metis-config MCP calls with strict baseline and fail-closed unknown targets', () => {
-  const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
-  const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'router')!
+  const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
+  const routerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'chief')!
   const plannerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'planner')!
   const workerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'worker')!
   const explorerRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'explorer')!

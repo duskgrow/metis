@@ -674,7 +674,18 @@ export function WorkItemHomeView({
             (work.projectKey &&
               ws.project.toLowerCase() === work.projectKey.toLowerCase()),
         ) ?? hostWorkspaces[0];
-      const created = await bridge.createSession(targetNodeId, matchedWs?.id);
+      const recommendedRoleId =
+        work.status === "shaping"
+          ? "planner"
+          : work.status === "review"
+            ? "reviewer"
+            : "orchestrator";
+      const created = await bridge.createSession(
+        targetNodeId,
+        matchedWs?.id,
+        undefined,
+        { pendingWorkId: work.id, roleId: recommendedRoleId },
+      );
       if (!mountedRef.current || nodeIdRef.current !== targetNodeId) return;
       if (!created) {
         setError("创建新对话失败，请稍后重试");

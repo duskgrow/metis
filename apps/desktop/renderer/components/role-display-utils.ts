@@ -6,7 +6,10 @@ import type {
   MetisPermissionEffect,
   MetisPermissionRule,
   MetisPermissionRuleMatch,
+  MetisRoleCostTier,
   MetisRoleDelegation,
+  MetisRoleDispatchCategory,
+  MetisRoleDispatchMetadata,
   MetisRoleSpec,
   MetisSandboxLevel,
   ModelCatalogEntry,
@@ -68,6 +71,52 @@ export function getRoleOriginKind(role: Pick<MetisRoleSpec, "source" | "override
 export function formatRoleOriginLabel(kind: RoleOriginKind): string {
   return kind === "builtin" ? "内置" : kind === "builtin-override" ? "内置 · 已自定义" : "自定义";
 }
+
+export function formatRoleOverrideModeLabel(
+  role: Pick<MetisRoleSpec, "source" | "overridesBuiltin" | "overrideMode" | "extendsBuiltin">,
+): string {
+  if (role.source === "builtin") return "内置默认";
+  if (role.source === "user" && role.overridesBuiltin === true) {
+    return role.overrideMode === "patch" || role.extendsBuiltin === true
+      ? "增量覆写"
+      : "完整覆写";
+  }
+  return "自定义";
+}
+
+export const ROLE_CATEGORY_OPTIONS: ReadonlyArray<{
+  readonly id: MetisRoleDispatchCategory | "";
+  readonly label: string;
+}> = [
+  { id: "", label: "未分类" },
+  { id: "coordinator", label: "跨任务幕僚 (coordinator)" },
+  { id: "orchestrator", label: "任务编排 (orchestrator)" },
+  { id: "planner", label: "架构规划 (planner)" },
+  { id: "executor", label: "执行子代理 (executor)" },
+  { id: "explorer", label: "探索调研 (explorer)" },
+  { id: "advisor", label: "对抗审查 (advisor)" },
+  { id: "specialist", label: "专项角色 (specialist)" },
+];
+
+export const ROLE_COST_TIER_OPTIONS: ReadonlyArray<{
+  readonly id: MetisRoleCostTier | "";
+  readonly label: string;
+}> = [
+  { id: "", label: "默认" },
+  { id: "low", label: "低成本 / 快速 (low)" },
+  { id: "medium", label: "标准 (medium)" },
+  { id: "high", label: "深度推理 (high)" },
+];
+
+export const formatRoleCategoryLabel = (category?: MetisRoleDispatchCategory): string =>
+  !category
+    ? "未分类"
+    : (ROLE_CATEGORY_OPTIONS.find((o) => o.id === category)?.label ?? category);
+
+export const formatRoleCostTierLabel = (costTier?: MetisRoleCostTier): string =>
+  !costTier
+    ? "默认"
+    : (ROLE_COST_TIER_OPTIONS.find((o) => o.id === costTier)?.label ?? costTier);
 
 export const SANDBOX_OPTIONS: ReadonlyArray<{ readonly id: MetisSandboxLevel; readonly label: string }> = [
   { id: "read-only", label: "只读" },
@@ -406,12 +455,26 @@ export interface RoleEditorDraft {
   readonly delegationAllowedSubagents: string;
   readonly rules: readonly EditableRuleRow[];
   readonly promptOverlays: readonly EditablePromptOverlayRow[];
+  readonly extendsBuiltin: boolean;
+  readonly promptAppend: string;
+  readonly dispatchCategory: MetisRoleDispatchCategory | "";
+  readonly dispatchCostTier: MetisRoleCostTier | "";
+  readonly dispatchDelegatable: boolean;
+  readonly dispatchUseWhen: string;
+  readonly dispatchAvoidWhen: string;
+  readonly dispatchOutputContract: string;
   readonly prompt: string;
   readonly preservedRole?: MetisRoleSpec;
 }
 
 const stringArraysEqual = (a?: readonly string[], b?: readonly string[]): boolean =>
   !a && !b ? true : Boolean(a && b && a.length === b.length && a.every((v, i) => v === b[i]));
+
+export const splitLineList = (value: string): string[] =>
+  value
+    .split(/\r?\n/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
 
 export function createEmptyRoleDraft(): RoleEditorDraft {
   return {
@@ -435,6 +498,14 @@ export function createEmptyRoleDraft(): RoleEditorDraft {
     delegationAllowedSubagents: "",
     rules: [],
     promptOverlays: [],
+    extendsBuiltin: false,
+    promptAppend: "",
+    dispatchCategory: "specialist",
+    dispatchCostTier: "medium",
+    dispatchDelegatable: true,
+    dispatchUseWhen: "",
+    dispatchAvoidWhen: "",
+    dispatchOutputContract: "",
     prompt: "",
   };
 }
@@ -444,6 +515,11 @@ export function roleToDraft(role: MetisRoleSpec, mode: "create" | "edit"): RoleE
   for (const [k, v] of Object.entries(role.permissions.defaults ?? {})) {
     if (v) defaults[k] = v;
   }
+  const isBuiltinOrPatch =
+    mode === "edit" &&
+    (role.source === "builtin" ||
+      (role.overridesBuiltin === true &&
+        (role.overrideMode === "patch" || role.extendsBuiltin === true)));
   return {
     mode,
     id: mode === "create" ? `${role.id.replace(/[^a-z0-9_-]/g, "")}-custom`.slice(0, 48) : role.id,
@@ -470,6 +546,14 @@ export function roleToDraft(role: MetisRoleSpec, mode: "create" | "edit"): RoleE
       target,
       prompt,
     })),
+    extendsBuiltin: isBuiltinOrPatch,
+    promptAppend: role.promptAppend ?? "",
+    dispatchCategory: role.dispatch?.category ?? "",
+    dispatchCostTier: role.dispatch?.costTier ?? "",
+    dispatchDelegatable: role.dispatch?.delegatable !== false,
+    dispatchUseWhen: (role.dispatch?.useWhen ?? []).join("\n"),
+    dispatchAvoidWhen: (role.dispatch?.avoidWhen ?? []).join("\n"),
+    dispatchOutputContract: role.dispatch?.outputContract ?? "",
     prompt: role.prompt,
     preservedRole: structuredClone(role),
   };
@@ -546,10 +630,35 @@ export function draftToRoleSpec(draft: RoleEditorDraft): MetisRoleSpec {
     if (key) cleanOverlays[key] = row.prompt;
   }
 
+  const useWhen = splitLineList(draft.dispatchUseWhen);
+  const avoidWhen = splitLineList(draft.dispatchAvoidWhen);
+  const outputContract = draft.dispatchOutputContract.trim();
+  const hasDispatchFields = Boolean(
+    draft.dispatchCategory ||
+      draft.dispatchCostTier ||
+      draft.dispatchDelegatable === false ||
+      useWhen.length > 0 ||
+      avoidWhen.length > 0 ||
+      outputContract ||
+      preserved?.dispatch,
+  );
+  const dispatch: MetisRoleDispatchMetadata | undefined = hasDispatchFields
+    ? {
+        ...(draft.dispatchCategory ? { category: draft.dispatchCategory } : {}),
+        ...(draft.dispatchCostTier ? { costTier: draft.dispatchCostTier } : {}),
+        delegatable: draft.dispatchDelegatable,
+        ...(useWhen.length > 0 ? { useWhen } : {}),
+        ...(avoidWhen.length > 0 ? { avoidWhen } : {}),
+        ...(outputContract ? { outputContract } : {}),
+      }
+    : undefined;
+
   const overridesBuiltin =
     preserved !== undefined &&
     id === preserved.id &&
     (preserved.source === "builtin" || preserved.overridesBuiltin === true);
+  const extendsBuiltin = overridesBuiltin && draft.extendsBuiltin === true;
+  const promptAppend = draft.promptAppend.trim();
 
   return {
     schemaVersion: 1,
@@ -557,7 +666,14 @@ export function draftToRoleSpec(draft: RoleEditorDraft): MetisRoleSpec {
     name: draft.name.trim(),
     description: draft.description.trim(),
     source: "user",
-    ...(overridesBuiltin ? { overridesBuiltin: true } : {}),
+    ...(preserved?.isDefault && overridesBuiltin ? { isDefault: true } : {}),
+    ...(overridesBuiltin
+      ? {
+          overridesBuiltin: true,
+          overrideMode: extendsBuiltin ? ("patch" as const) : ("full" as const),
+          ...(extendsBuiltin ? { extendsBuiltin: true } : {}),
+        }
+      : {}),
     capabilities: [...draft.capabilities],
     permissions: {
       sandbox: draft.sandbox,
@@ -567,7 +683,9 @@ export function draftToRoleSpec(draft: RoleEditorDraft): MetisRoleSpec {
     },
     ...(delegation !== undefined ? { delegation } : {}),
     ...(Object.keys(runtimeObj).length > 0 ? { runtime: runtimeObj } : {}),
+    ...(dispatch !== undefined ? { dispatch } : {}),
     ...(Object.keys(cleanOverlays).length > 0 ? { promptOverlays: cleanOverlays } : {}),
-    prompt: draft.prompt,
+    ...(promptAppend ? { promptAppend } : {}),
+    prompt: extendsBuiltin && preserved ? preserved.prompt : draft.prompt,
   };
 }

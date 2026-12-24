@@ -108,6 +108,75 @@ export function parseMetisDelegationInteraction(
   return METIS_DELEGATION_INTERACTIONS.find((interaction) => interaction === value)
 }
 
+/** Canonical built-in default role ID for standard interactive sessions. */
+export const DEFAULT_METIS_ROLE_ID = 'orchestrator'
+
+/** Canonical built-in Super-Agent role ID for Work OS cross-task coordination. */
+export const CHIEF_METIS_ROLE_ID = 'chief'
+
+/** Transparent legacy role ID aliases mapped to canonical built-in role IDs. */
+export const LEGACY_METIS_ROLE_ID_ALIASES: Readonly<Record<string, string>> = {
+  default: DEFAULT_METIS_ROLE_ID,
+  router: CHIEF_METIS_ROLE_ID,
+}
+
+/** Check whether `id` is a legacy role ID alias (`default` or `router`). */
+export function isLegacyRoleIdAlias(id: string): boolean {
+  const trimmed = id.trim()
+  return Object.prototype.hasOwnProperty.call(LEGACY_METIS_ROLE_ID_ALIASES, trimmed)
+}
+
+/**
+ * Resolve a role ID through legacy built-in aliases (`default` -> `orchestrator`,
+ * `router` -> `chief`). Non-alias IDs are returned trimmed as-is.
+ */
+export function resolveCanonicalRoleId(id: string): string {
+  const trimmed = id.trim()
+  return Object.prototype.hasOwnProperty.call(LEGACY_METIS_ROLE_ID_ALIASES, trimmed)
+    ? LEGACY_METIS_ROLE_ID_ALIASES[trimmed]!
+    : trimmed
+}
+
+/** Canonical dispatch categories used by the dynamic delegation roster compiler. */
+export const METIS_ROLE_DISPATCH_CATEGORIES = [
+  'coordinator',
+  'orchestrator',
+  'planner',
+  'executor',
+  'explorer',
+  'advisor',
+  'specialist',
+] as const
+export type MetisRoleDispatchCategory = (typeof METIS_ROLE_DISPATCH_CATEGORIES)[number]
+
+/** Narrow an arbitrary value to a canonical `MetisRoleDispatchCategory`. */
+export function parseMetisRoleDispatchCategory(
+  value: unknown,
+): MetisRoleDispatchCategory | undefined {
+  if (typeof value !== 'string') return undefined
+  return METIS_ROLE_DISPATCH_CATEGORIES.find((cat) => cat === value)
+}
+
+/** Canonical coarse cost tiers for model/role routing guidance. */
+export const METIS_ROLE_COST_TIERS = ['low', 'medium', 'high'] as const
+export type MetisRoleCostTier = (typeof METIS_ROLE_COST_TIERS)[number]
+
+/** Narrow an arbitrary value to a canonical `MetisRoleCostTier`. */
+export function parseMetisRoleCostTier(value: unknown): MetisRoleCostTier | undefined {
+  if (typeof value !== 'string') return undefined
+  return METIS_ROLE_COST_TIERS.find((tier) => tier === value)
+}
+
+export interface MetisRoleDispatchMetadata {
+  readonly category?: MetisRoleDispatchCategory
+  readonly costTier?: MetisRoleCostTier
+  /** When `false`, prevents other roles from delegating to this role as a child subagent (e.g. top-level `chief`). */
+  readonly delegatable?: boolean
+  readonly useWhen?: readonly string[]
+  readonly avoidWhen?: readonly string[]
+  readonly outputContract?: string
+}
+
 // ---------------------------------------------------------------------------
 // Role & Permission Rule Interfaces
 // ---------------------------------------------------------------------------
@@ -166,15 +235,63 @@ export interface MetisRoleSpec {
   readonly name: string
   readonly description: string
   readonly source?: 'builtin' | 'user'
+  /** Runtime metadata: `true` when this role is the default role for standard sessions. */
+  readonly isDefault?: boolean
   /** Runtime metadata: `true` when this user role overrides a built-in role of the same ID. */
   readonly overridesBuiltin?: boolean
+  /** Runtime metadata: `'patch'` for incremental builtin override (`extendsBuiltin: true`), `'full'` for full-copy override. */
+  readonly overrideMode?: 'patch' | 'full'
+  /** When `true`, this role extends the matching built-in role via incremental patch semantics. */
+  readonly extendsBuiltin?: boolean
+  /** Optional user instructions appended after the base role prompt. */
+  readonly promptAppend?: string
   readonly capabilities: readonly MetisCapabilityId[]
   readonly permissions: MetisRolePermissions
   readonly delegation?: MetisRoleDelegation
   readonly runtime?: MetisRoleRuntimeHints
+  readonly dispatch?: MetisRoleDispatchMetadata
   readonly promptOverlays?: Readonly<Record<string, string>>
   readonly prompt: string
 }
+
+export interface MetisRoleOverridePatchPermissions {
+  readonly sandbox?: MetisSandboxLevel
+  readonly onAsk?: MetisOnAskPolicy
+  readonly defaults?: Readonly<Partial<Record<string, MetisPermissionEffect | null>>>
+  readonly rules?: readonly MetisPermissionRule[]
+}
+
+export interface MetisRoleOverridePatchDelegation {
+  readonly allow?: readonly string[]
+  readonly maxDepth?: number
+  readonly allowedSubagents?: readonly string[]
+  readonly maxChildren?: number
+  readonly interaction?: MetisDelegationInteraction
+}
+
+/**
+ * Incremental override patch persisted in `$METIS_HOME/roles/<id>.md` with
+ * `extendsBuiltin: true`. Only changed fields are stored so upstream built-in
+ * prompt, boundary, and dispatch improvements flow through automatically.
+ */
+export interface MetisRoleOverridePatch {
+  readonly schemaVersion: 1
+  readonly id: string
+  readonly extendsBuiltin: true
+  readonly name?: string
+  readonly description?: string
+  readonly capabilities?: readonly MetisCapabilityId[]
+  readonly permissions?: MetisRoleOverridePatchPermissions
+  readonly delegation?: MetisRoleOverridePatchDelegation
+  readonly runtime?: MetisRoleRuntimeHints
+  readonly dispatch?: MetisRoleDispatchMetadata
+  readonly promptOverlays?: Readonly<Record<string, string>>
+  readonly promptAppend?: string
+}
+
+export type ParsedMetisRoleDocument =
+  | { readonly kind: 'full'; readonly spec: MetisRoleSpec }
+  | { readonly kind: 'patch'; readonly patch: MetisRoleOverridePatch }
 
 export interface MetisGlobalPermissionBaseline {
   readonly schemaVersion: 1
@@ -621,6 +738,327 @@ function parseRoleRuntimeHints(raw: unknown): MetisRoleRuntimeHints {
   }
 }
 
+function parseRoleDispatchMetadata(raw: unknown): MetisRoleDispatchMetadata {
+  if (!isPlainRecord(raw)) {
+    throw new Error('Invalid dispatch: expected an object')
+  }
+
+  const rawCategory = getSafeProp(raw, 'category')
+  let category: MetisRoleDispatchCategory | undefined
+  if (rawCategory !== undefined) {
+    category = parseMetisRoleDispatchCategory(rawCategory)
+    if (!category) {
+      throw new Error(
+        `Invalid dispatch.category: expected one of ${METIS_ROLE_DISPATCH_CATEGORIES.join(', ')}`,
+      )
+    }
+  }
+
+  const rawCostTier = getSafeProp(raw, 'costTier')
+  let costTier: MetisRoleCostTier | undefined
+  if (rawCostTier !== undefined) {
+    costTier = parseMetisRoleCostTier(rawCostTier)
+    if (!costTier) {
+      throw new Error(
+        `Invalid dispatch.costTier: expected one of ${METIS_ROLE_COST_TIERS.join(', ')}`,
+      )
+    }
+  }
+
+  const rawDelegatable = getSafeProp(raw, 'delegatable')
+  let delegatable: boolean | undefined
+  if (rawDelegatable !== undefined) {
+    if (typeof rawDelegatable !== 'boolean') {
+      throw new Error('Invalid dispatch.delegatable: expected a boolean')
+    }
+    delegatable = rawDelegatable
+  }
+
+  const rawUseWhen = getSafeProp(raw, 'useWhen')
+  const useWhen =
+    rawUseWhen !== undefined ? parseNonEmptyStringArray(rawUseWhen, 'dispatch.useWhen') : undefined
+
+  const rawAvoidWhen = getSafeProp(raw, 'avoidWhen')
+  const avoidWhen =
+    rawAvoidWhen !== undefined
+      ? parseNonEmptyStringArray(rawAvoidWhen, 'dispatch.avoidWhen')
+      : undefined
+
+  const rawOutputContract = getSafeProp(raw, 'outputContract')
+  let outputContract: string | undefined
+  if (rawOutputContract !== undefined) {
+    if (typeof rawOutputContract !== 'string' || rawOutputContract.trim().length === 0) {
+      throw new Error('Invalid dispatch.outputContract: expected a non-empty string')
+    }
+    outputContract = rawOutputContract.trim()
+  }
+
+  return {
+    ...(category !== undefined ? { category } : {}),
+    ...(costTier !== undefined ? { costTier } : {}),
+    ...(delegatable !== undefined ? { delegatable } : {}),
+    ...(useWhen !== undefined ? { useWhen } : {}),
+    ...(avoidWhen !== undefined ? { avoidWhen } : {}),
+    ...(outputContract !== undefined ? { outputContract } : {}),
+  }
+}
+
+function parsePromptOverlaysRecord(raw: unknown): Record<string, string> {
+  if (!isPlainRecord(raw)) {
+    throw new Error('Invalid role promptOverlays: expected an object')
+  }
+  const cleanOverlays: Record<string, string> = {}
+  for (const [k, v] of getSafeOwnEntries(raw)) {
+    if (k.trim().length === 0) {
+      throw new Error('Invalid role promptOverlays: overlay key must be non-empty')
+    }
+    if (typeof v !== 'string') {
+      throw new Error(`Invalid role promptOverlays[${JSON.stringify(k)}]: expected a string`)
+    }
+    setSafeProperty(cleanOverlays, k, v)
+  }
+  return cleanOverlays
+}
+
+function parseOptionalPatchPermissions(raw: unknown): MetisRoleOverridePatchPermissions {
+  if (!isPlainRecord(raw)) {
+    throw new Error('Invalid permissions patch: expected an object')
+  }
+
+  const rawSandbox = getSafeProp(raw, 'sandbox')
+  let sandbox: MetisSandboxLevel | undefined
+  if (rawSandbox !== undefined) {
+    sandbox = parseMetisSandboxLevel(rawSandbox)
+    if (!sandbox) {
+      throw new Error(
+        `Invalid permissions.sandbox: expected one of ${METIS_SANDBOX_LEVELS.join(', ')}`,
+      )
+    }
+  }
+
+  const rawOnAsk = getSafeProp(raw, 'onAsk')
+  let onAsk: MetisOnAskPolicy | undefined
+  if (rawOnAsk !== undefined) {
+    onAsk = parseMetisOnAskPolicy(rawOnAsk)
+    if (!onAsk) {
+      throw new Error(
+        `Invalid permissions.onAsk: expected one of ${METIS_ON_ASK_POLICIES.join(', ')}`,
+      )
+    }
+  }
+
+  const rawDefaults = getSafeProp(raw, 'defaults')
+  let defaults: Record<string, MetisPermissionEffect | null> | undefined
+  if (rawDefaults !== undefined) {
+    if (!isPlainRecord(rawDefaults)) {
+      throw new Error('Invalid permissions.defaults: expected an object')
+    }
+    const cleanDefaults: Record<string, MetisPermissionEffect | null> = {}
+    for (const [capKey, effVal] of getSafeOwnEntries(rawDefaults)) {
+      if (!isValidMetisCapabilityId(capKey)) {
+        throw new Error(
+          `Invalid permissions.defaults key ${JSON.stringify(capKey)}: not a valid capability ID`,
+        )
+      }
+      if (effVal === null) {
+        setSafeProperty(cleanDefaults, capKey, null)
+        continue
+      }
+      const effect = parseMetisPermissionEffect(effVal)
+      if (!effect) {
+        throw new Error(
+          `Invalid permissions.defaults[${JSON.stringify(capKey)}]: expected one of ${METIS_PERMISSION_EFFECTS.join(', ')} or null`,
+        )
+      }
+      setSafeProperty(cleanDefaults, capKey, effect)
+    }
+    defaults = cleanDefaults
+  }
+
+  const rawRules = getSafeProp(raw, 'rules')
+  let rules: MetisPermissionRule[] | undefined
+  if (rawRules !== undefined) {
+    if (!Array.isArray(rawRules)) {
+      throw new Error('Invalid permissions.rules: expected an array')
+    }
+    rules = rawRules.map((item, idx) => parsePermissionRule(item, `permissions.rules[${idx}]`))
+  }
+
+  return {
+    ...(sandbox !== undefined ? { sandbox } : {}),
+    ...(onAsk !== undefined ? { onAsk } : {}),
+    ...(defaults !== undefined ? { defaults } : {}),
+    ...(rules !== undefined ? { rules } : {}),
+  }
+}
+
+function parseOptionalPatchDelegation(raw: unknown): MetisRoleOverridePatchDelegation {
+  if (!isPlainRecord(raw)) {
+    throw new Error('Invalid delegation patch: expected an object')
+  }
+
+  const rawAllow = getSafeProp(raw, 'allow')
+  let allow: string[] | undefined
+  if (rawAllow !== undefined) {
+    if (!Array.isArray(rawAllow)) {
+      throw new Error('Invalid delegation.allow: expected an array of role IDs or "*"')
+    }
+    allow = []
+    for (let i = 0; i < rawAllow.length; i += 1) {
+      const entry = rawAllow[i]
+      if (typeof entry !== 'string' || (entry !== '*' && !isValidRoleId(entry))) {
+        throw new Error(
+          `Invalid delegation.allow[${i}]: expected "*" or a valid role ID, got ${JSON.stringify(entry)}`,
+        )
+      }
+      allow.push(entry)
+    }
+  }
+
+  const rawMaxDepth = getSafeProp(raw, 'maxDepth')
+  const maxDepth =
+    rawMaxDepth !== undefined ? parseNonNegInt(rawMaxDepth, 'delegation.maxDepth') : undefined
+
+  const rawAllowedSubagents = getSafeProp(raw, 'allowedSubagents')
+  const allowedSubagents =
+    rawAllowedSubagents !== undefined
+      ? parseNonEmptyStringArray(rawAllowedSubagents, 'delegation.allowedSubagents')
+      : undefined
+
+  const rawMaxChildren = getSafeProp(raw, 'maxChildren')
+  const maxChildren =
+    rawMaxChildren !== undefined
+      ? parseNonNegInt(rawMaxChildren, 'delegation.maxChildren')
+      : undefined
+
+  const rawInteraction = getSafeProp(raw, 'interaction')
+  let interaction: MetisDelegationInteraction | undefined
+  if (rawInteraction !== undefined) {
+    interaction = parseMetisDelegationInteraction(rawInteraction)
+    if (!interaction) {
+      throw new Error(
+        `Invalid delegation.interaction: expected one of ${METIS_DELEGATION_INTERACTIONS.join(', ')}`,
+      )
+    }
+  }
+
+  return {
+    ...(allow !== undefined ? { allow } : {}),
+    ...(maxDepth !== undefined ? { maxDepth } : {}),
+    ...(allowedSubagents !== undefined ? { allowedSubagents } : {}),
+    ...(maxChildren !== undefined ? { maxChildren } : {}),
+    ...(interaction !== undefined ? { interaction } : {}),
+  }
+}
+
+/**
+ * Strictly validate and normalize an incremental built-in role override patch
+ * (`extendsBuiltin: true`).
+ */
+export function parseMetisRoleOverridePatch(raw: unknown): MetisRoleOverridePatch {
+  if (!isPlainRecord(raw)) {
+    throw new Error('Invalid role override patch: expected an object')
+  }
+
+  const schemaVersion = getSafeProp(raw, 'schemaVersion')
+  if (schemaVersion !== undefined && schemaVersion !== 1) {
+    throw new Error(`Invalid role schemaVersion: expected 1, got ${JSON.stringify(schemaVersion)}`)
+  }
+
+  const id = getSafeProp(raw, 'id')
+  if (typeof id !== 'string' || !isValidRoleId(id)) {
+    throw new Error(
+      `Invalid role id: ${JSON.stringify(id)} must match /^[a-z0-9][a-z0-9_-]{0,47}$/`,
+    )
+  }
+
+  const extendsBuiltin = getSafeProp(raw, 'extendsBuiltin')
+  if (extendsBuiltin !== true) {
+    throw new Error('Invalid role override patch: extendsBuiltin must be true')
+  }
+
+  const rawName = getSafeProp(raw, 'name')
+  let name: string | undefined
+  if (rawName !== undefined) {
+    if (typeof rawName !== 'string' || rawName.trim().length === 0) {
+      throw new Error('Invalid role name: expected a non-empty string')
+    }
+    name = rawName
+  }
+
+  const rawDescription = getSafeProp(raw, 'description')
+  let description: string | undefined
+  if (rawDescription !== undefined) {
+    if (typeof rawDescription !== 'string') {
+      throw new Error('Invalid role description: expected a string')
+    }
+    description = rawDescription
+  }
+
+  const rawCapabilities = getSafeProp(raw, 'capabilities')
+  let capabilities: MetisCapabilityId[] | undefined
+  if (rawCapabilities !== undefined) {
+    if (!Array.isArray(rawCapabilities)) {
+      throw new Error('Invalid role capabilities: expected an array of capability IDs')
+    }
+    capabilities = []
+    for (let i = 0; i < rawCapabilities.length; i += 1) {
+      const cap = rawCapabilities[i]
+      if (typeof cap !== 'string' || !isValidMetisCapabilityId(cap)) {
+        throw new Error(
+          `Invalid role capabilities[${i}]: ${JSON.stringify(cap)} is not a valid capability ID`,
+        )
+      }
+      capabilities.push(cap)
+    }
+  }
+
+  const rawPermissions = getSafeProp(raw, 'permissions')
+  const permissions =
+    rawPermissions !== undefined ? parseOptionalPatchPermissions(rawPermissions) : undefined
+
+  const rawDelegation = getSafeProp(raw, 'delegation')
+  const delegation =
+    rawDelegation !== undefined ? parseOptionalPatchDelegation(rawDelegation) : undefined
+
+  const rawRuntime = getSafeProp(raw, 'runtime')
+  const runtime = rawRuntime !== undefined ? parseRoleRuntimeHints(rawRuntime) : undefined
+
+  const rawDispatch = getSafeProp(raw, 'dispatch')
+  const dispatch = rawDispatch !== undefined ? parseRoleDispatchMetadata(rawDispatch) : undefined
+
+  const rawPromptOverlays = getSafeProp(raw, 'promptOverlays')
+  const promptOverlays =
+    rawPromptOverlays !== undefined ? parsePromptOverlaysRecord(rawPromptOverlays) : undefined
+
+  const rawPromptAppend = getSafeProp(raw, 'promptAppend')
+  let promptAppend: string | undefined
+  if (rawPromptAppend !== undefined) {
+    if (typeof rawPromptAppend !== 'string') {
+      throw new Error('Invalid role promptAppend: expected a string')
+    }
+    const clean = rawPromptAppend.replace(/^\n+/, '').replace(/\n+$/, '')
+    if (clean.length > 0) {
+      promptAppend = clean
+    }
+  }
+
+  return {
+    schemaVersion: 1,
+    id,
+    extendsBuiltin: true,
+    ...(name !== undefined ? { name } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
+    ...(permissions !== undefined ? { permissions } : {}),
+    ...(delegation !== undefined ? { delegation } : {}),
+    ...(runtime !== undefined ? { runtime } : {}),
+    ...(dispatch !== undefined ? { dispatch } : {}),
+    ...(promptOverlays !== undefined ? { promptOverlays } : {}),
+    ...(promptAppend !== undefined ? { promptAppend } : {}),
+  }
+}
+
 /**
  * Strictly validate and normalize an arbitrary value into a canonical `MetisRoleSpec`.
  * Throws a descriptive `Error` on any invalid schema, capability, effect, sandbox, or role ID.
@@ -662,6 +1100,17 @@ export function parseMetisRoleSpec(raw: unknown): MetisRoleSpec {
     source = rawSource
   }
 
+  const rawIsDefault = getSafeProp(raw, 'isDefault')
+  let isDefault: true | undefined
+  if (rawIsDefault !== undefined) {
+    if (typeof rawIsDefault !== 'boolean') {
+      throw new Error('Invalid role isDefault: expected a boolean')
+    }
+    if (rawIsDefault) {
+      isDefault = true
+    }
+  }
+
   const rawOverridesBuiltin = getSafeProp(raw, 'overridesBuiltin')
   let overridesBuiltin: true | undefined
   if (rawOverridesBuiltin !== undefined) {
@@ -670,6 +1119,38 @@ export function parseMetisRoleSpec(raw: unknown): MetisRoleSpec {
     }
     if (rawOverridesBuiltin) {
       overridesBuiltin = true
+    }
+  }
+
+  const rawOverrideMode = getSafeProp(raw, 'overrideMode')
+  let overrideMode: 'patch' | 'full' | undefined
+  if (rawOverrideMode !== undefined) {
+    if (rawOverrideMode !== 'patch' && rawOverrideMode !== 'full') {
+      throw new Error('Invalid role overrideMode: expected "patch" or "full"')
+    }
+    overrideMode = rawOverrideMode
+  }
+
+  const rawExtendsBuiltin = getSafeProp(raw, 'extendsBuiltin')
+  let extendsBuiltin: true | undefined
+  if (rawExtendsBuiltin !== undefined) {
+    if (typeof rawExtendsBuiltin !== 'boolean') {
+      throw new Error('Invalid role extendsBuiltin: expected a boolean')
+    }
+    if (rawExtendsBuiltin) {
+      extendsBuiltin = true
+    }
+  }
+
+  const rawPromptAppend = getSafeProp(raw, 'promptAppend')
+  let promptAppend: string | undefined
+  if (rawPromptAppend !== undefined) {
+    if (typeof rawPromptAppend !== 'string') {
+      throw new Error('Invalid role promptAppend: expected a string')
+    }
+    const clean = rawPromptAppend.replace(/^\n+/, '').replace(/\n+$/, '')
+    if (clean.length > 0) {
+      promptAppend = clean
     }
   }
 
@@ -696,24 +1177,12 @@ export function parseMetisRoleSpec(raw: unknown): MetisRoleSpec {
   const rawRuntime = getSafeProp(raw, 'runtime')
   const runtime = rawRuntime !== undefined ? parseRoleRuntimeHints(rawRuntime) : undefined
 
+  const rawDispatch = getSafeProp(raw, 'dispatch')
+  const dispatch = rawDispatch !== undefined ? parseRoleDispatchMetadata(rawDispatch) : undefined
+
   const rawPromptOverlays = getSafeProp(raw, 'promptOverlays')
-  let promptOverlays: Record<string, string> | undefined
-  if (rawPromptOverlays !== undefined) {
-    if (!isPlainRecord(rawPromptOverlays)) {
-      throw new Error('Invalid role promptOverlays: expected an object')
-    }
-    const cleanOverlays: Record<string, string> = {}
-    for (const [k, v] of getSafeOwnEntries(rawPromptOverlays)) {
-      if (k.trim().length === 0) {
-        throw new Error('Invalid role promptOverlays: overlay key must be non-empty')
-      }
-      if (typeof v !== 'string') {
-        throw new Error(`Invalid role promptOverlays[${JSON.stringify(k)}]: expected a string`)
-      }
-      setSafeProperty(cleanOverlays, k, v)
-    }
-    promptOverlays = cleanOverlays
-  }
+  const promptOverlays =
+    rawPromptOverlays !== undefined ? parsePromptOverlaysRecord(rawPromptOverlays) : undefined
 
   const prompt = getSafeProp(raw, 'prompt')
   if (typeof prompt !== 'string') {
@@ -726,14 +1195,265 @@ export function parseMetisRoleSpec(raw: unknown): MetisRoleSpec {
     name,
     description,
     ...(source !== undefined ? { source } : {}),
+    ...(isDefault ? { isDefault: true } : {}),
     ...(overridesBuiltin ? { overridesBuiltin: true } : {}),
+    ...(overrideMode !== undefined ? { overrideMode } : {}),
+    ...(extendsBuiltin ? { extendsBuiltin: true } : {}),
+    ...(promptAppend !== undefined ? { promptAppend } : {}),
     capabilities,
     permissions,
     ...(delegation !== undefined ? { delegation } : {}),
     ...(runtime !== undefined ? { runtime } : {}),
+    ...(dispatch !== undefined ? { dispatch } : {}),
     ...(promptOverlays !== undefined ? { promptOverlays } : {}),
     prompt,
   }
+}
+
+/**
+ * Merge an incremental `MetisRoleOverridePatch` onto its matching built-in
+ * `MetisRoleSpec`. The built-in base `prompt` always flows through automatically,
+ * while `patch.promptAppend` is carried as an additive prompt suffix.
+ */
+export function mergeRoleOverridePatch(
+  builtin: MetisRoleSpec,
+  patch: MetisRoleOverridePatch,
+): MetisRoleSpec {
+  const validPatch = parseMetisRoleOverridePatch(patch)
+
+  let mergedDefaults: Record<string, MetisPermissionEffect> | undefined
+  if (builtin.permissions.defaults !== undefined || validPatch.permissions?.defaults !== undefined) {
+    mergedDefaults = {}
+    if (builtin.permissions.defaults) {
+      for (const [k, v] of Object.entries(builtin.permissions.defaults)) {
+        if (v !== undefined) setSafeProperty(mergedDefaults, k, v)
+      }
+    }
+    if (validPatch.permissions?.defaults) {
+      for (const [k, v] of Object.entries(validPatch.permissions.defaults)) {
+        if (v === null) {
+          delete mergedDefaults[k]
+        } else if (v !== undefined) {
+          setSafeProperty(mergedDefaults, k, v)
+        }
+      }
+    }
+  }
+
+  const mergedPermissions: MetisRolePermissions = {
+    sandbox: validPatch.permissions?.sandbox ?? builtin.permissions.sandbox,
+    ...((validPatch.permissions?.onAsk ?? builtin.permissions.onAsk) !== undefined
+      ? { onAsk: validPatch.permissions?.onAsk ?? builtin.permissions.onAsk }
+      : {}),
+    ...(mergedDefaults !== undefined ? { defaults: mergedDefaults } : {}),
+    ...((validPatch.permissions?.rules ?? builtin.permissions.rules) !== undefined
+      ? { rules: validPatch.permissions?.rules ?? builtin.permissions.rules }
+      : {}),
+  }
+
+  let mergedDelegation: MetisRoleDelegation | undefined = builtin.delegation
+  if (validPatch.delegation !== undefined) {
+    const baseDel = builtin.delegation ?? { allow: [] }
+    const allow = validPatch.delegation.allow ?? baseDel.allow
+    const maxDepth = validPatch.delegation.maxDepth ?? baseDel.maxDepth
+    const allowedSubagents =
+      validPatch.delegation.allowedSubagents !== undefined
+        ? validPatch.delegation.allowedSubagents
+        : validPatch.delegation.allow !== undefined
+          ? undefined
+          : baseDel.allowedSubagents
+    const maxChildren = validPatch.delegation.maxChildren ?? baseDel.maxChildren
+    const interaction = validPatch.delegation.interaction ?? baseDel.interaction
+    mergedDelegation = {
+      allow,
+      ...(maxDepth !== undefined ? { maxDepth } : {}),
+      ...(allowedSubagents !== undefined ? { allowedSubagents } : {}),
+      ...(maxChildren !== undefined ? { maxChildren } : {}),
+      ...(interaction !== undefined ? { interaction } : {}),
+    }
+  }
+
+  let mergedRuntime: MetisRoleRuntimeHints | undefined = builtin.runtime
+  if (validPatch.runtime !== undefined) {
+    const combined: Record<string, unknown> = { ...(builtin.runtime ?? {}) }
+    for (const [k, v] of Object.entries(validPatch.runtime)) {
+      if (v !== undefined) {
+        setSafeProperty(combined, k, v)
+      }
+    }
+    mergedRuntime = parseRoleRuntimeHints(combined)
+  }
+
+  let mergedDispatch: MetisRoleDispatchMetadata | undefined = builtin.dispatch
+  if (validPatch.dispatch !== undefined) {
+    const combined: Record<string, unknown> = { ...(builtin.dispatch ?? {}) }
+    for (const [k, v] of Object.entries(validPatch.dispatch)) {
+      if (v !== undefined) {
+        setSafeProperty(combined, k, v)
+      }
+    }
+    mergedDispatch = parseRoleDispatchMetadata(combined)
+  }
+
+  let mergedPromptOverlays: Record<string, string> | undefined = builtin.promptOverlays
+    ? { ...builtin.promptOverlays }
+    : undefined
+  if (validPatch.promptOverlays !== undefined) {
+    mergedPromptOverlays = { ...(mergedPromptOverlays ?? {}) }
+    for (const [k, v] of Object.entries(validPatch.promptOverlays)) {
+      setSafeProperty(mergedPromptOverlays, k, v)
+    }
+  }
+
+  return parseMetisRoleSpec({
+    schemaVersion: 1,
+    id: builtin.id,
+    name: validPatch.name ?? builtin.name,
+    description: validPatch.description ?? builtin.description,
+    source: 'user',
+    ...(builtin.isDefault ? { isDefault: true } : {}),
+    overridesBuiltin: true,
+    overrideMode: 'patch',
+    extendsBuiltin: true,
+    ...(validPatch.promptAppend !== undefined ? { promptAppend: validPatch.promptAppend } : {}),
+    capabilities: validPatch.capabilities ?? builtin.capabilities,
+    permissions: mergedPermissions,
+    ...(mergedDelegation !== undefined ? { delegation: mergedDelegation } : {}),
+    ...(mergedRuntime !== undefined ? { runtime: mergedRuntime } : {}),
+    ...(mergedDispatch !== undefined ? { dispatch: mergedDispatch } : {}),
+    ...(mergedPromptOverlays !== undefined ? { promptOverlays: mergedPromptOverlays } : {}),
+    prompt: builtin.prompt,
+  })
+}
+
+function stableJsonEqual(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+/**
+ * Compute a minimal incremental `MetisRoleOverridePatch` capturing only fields
+ * in `edited` that differ from `builtin`. Base `prompt` is intentionally omitted
+ * so built-in prompt improvements continue to apply automatically.
+ */
+export function diffRoleAgainstBuiltin(
+  builtin: MetisRoleSpec,
+  edited: MetisRoleSpec,
+): MetisRoleOverridePatch {
+  const valid = parseMetisRoleSpec(edited)
+  const patch: Record<string, unknown> = {
+    schemaVersion: 1,
+    id: builtin.id,
+    extendsBuiltin: true,
+  }
+
+  if (valid.name !== builtin.name) patch.name = valid.name
+  if (valid.description !== builtin.description) patch.description = valid.description
+  if (!stableJsonEqual(valid.capabilities, builtin.capabilities)) {
+    patch.capabilities = [...valid.capabilities]
+  }
+
+  const permDiff: Record<string, unknown> = {}
+  if (valid.permissions.sandbox !== builtin.permissions.sandbox) {
+    permDiff.sandbox = valid.permissions.sandbox
+  }
+  if (valid.permissions.onAsk !== builtin.permissions.onAsk && valid.permissions.onAsk !== undefined) {
+    permDiff.onAsk = valid.permissions.onAsk
+  }
+  const baseDefaults = builtin.permissions.defaults ?? {}
+  const nextDefaults = valid.permissions.defaults ?? {}
+  const defaultsDiff: Record<string, MetisPermissionEffect | null> = {}
+  const allDefaultKeys = new Set([...Object.keys(baseDefaults), ...Object.keys(nextDefaults)])
+  for (const key of allDefaultKeys) {
+    const bVal = baseDefaults[key]
+    const nVal = nextDefaults[key]
+    if (bVal !== nVal) {
+      setSafeProperty(defaultsDiff, key, nVal ?? null)
+    }
+  }
+  if (Object.keys(defaultsDiff).length > 0) {
+    permDiff.defaults = defaultsDiff
+  }
+  if (!stableJsonEqual(valid.permissions.rules ?? [], builtin.permissions.rules ?? [])) {
+    permDiff.rules = valid.permissions.rules ?? []
+  }
+  if (Object.keys(permDiff).length > 0) {
+    patch.permissions = permDiff
+  }
+
+  const delDiff: Record<string, unknown> = {}
+  const baseDel = builtin.delegation
+  const nextDel = valid.delegation
+  if (nextDel !== undefined) {
+    if (!stableJsonEqual(nextDel.allow, baseDel?.allow ?? [])) {
+      delDiff.allow = [...nextDel.allow]
+    }
+    if (nextDel.maxDepth !== baseDel?.maxDepth && nextDel.maxDepth !== undefined) {
+      delDiff.maxDepth = nextDel.maxDepth
+    }
+    if (nextDel.maxChildren !== baseDel?.maxChildren && nextDel.maxChildren !== undefined) {
+      delDiff.maxChildren = nextDel.maxChildren
+    }
+    if (nextDel.interaction !== baseDel?.interaction && nextDel.interaction !== undefined) {
+      delDiff.interaction = nextDel.interaction
+    }
+  }
+  if (Object.keys(delDiff).length > 0) {
+    patch.delegation = delDiff
+  }
+
+  const rtDiff: Record<string, unknown> = {}
+  const baseRt = builtin.runtime ?? {}
+  const nextRt = valid.runtime ?? {}
+  for (const key of [
+    'engineAffinity',
+    'preferredModel',
+    'effort',
+    'excludeEngineDefaults',
+    'workRole',
+  ] as const) {
+    const bVal = baseRt[key]
+    const nVal = nextRt[key]
+    const normBase = bVal === undefined ? null : bVal
+    const normNext = nVal === undefined ? null : nVal
+    if (normBase !== normNext) {
+      rtDiff[key] = nVal === undefined ? null : nVal
+    }
+  }
+  if (Object.keys(rtDiff).length > 0) {
+    patch.runtime = rtDiff
+  }
+
+  const dispDiff: Record<string, unknown> = {}
+  const baseDisp = builtin.dispatch ?? {}
+  const nextDisp = valid.dispatch ?? {}
+  for (const key of [
+    'category',
+    'costTier',
+    'delegatable',
+    'useWhen',
+    'avoidWhen',
+    'outputContract',
+  ] as const) {
+    if (!stableJsonEqual(nextDisp[key], baseDisp[key]) && nextDisp[key] !== undefined) {
+      dispDiff[key] = nextDisp[key]
+    }
+  }
+  if (Object.keys(dispDiff).length > 0) {
+    patch.dispatch = dispDiff
+  }
+
+  if (
+    valid.promptOverlays !== undefined &&
+    !stableJsonEqual(valid.promptOverlays, builtin.promptOverlays ?? {})
+  ) {
+    patch.promptOverlays = valid.promptOverlays
+  }
+
+  if (valid.promptAppend !== undefined && valid.promptAppend.trim().length > 0) {
+    patch.promptAppend = valid.promptAppend.trim()
+  }
+
+  return parseMetisRoleOverridePatch(patch)
 }
 
 /**
@@ -1517,11 +2237,10 @@ function parseYamlSubset(yamlText: string, baseLineNo = 1): Record<string, unkno
   return parseMapping(0)
 }
 
-/**
- * Parse a Metis Role Markdown document (YAML-subset frontmatter delimited by `---`
- * plus Markdown prompt body) into a validated `MetisRoleSpec`.
- */
-export function parseRoleMarkdown(markdown: string, fallbackId?: string): MetisRoleSpec {
+function parseRawRoleFrontmatter(
+  markdown: string,
+  fallbackId?: string,
+): { readonly frontmatter: Record<string, unknown>; readonly body: string } {
   if (typeof markdown !== 'string') {
     throw new Error('Invalid role markdown: expected a string')
   }
@@ -1548,7 +2267,7 @@ export function parseRoleMarkdown(markdown: string, fallbackId?: string): MetisR
 
   const frontmatterText = lines.slice(1, closingIdx).join('\n')
   const rawBody = lines.slice(closingIdx + 1).join('\n')
-  const prompt = rawBody.replace(/^\n+/, '').replace(/\n+$/, '')
+  const body = rawBody.replace(/^\n+/, '').replace(/\n+$/, '')
 
   const frontmatter = parseYamlSubset(frontmatterText, 2)
   const merged: Record<string, unknown> = {}
@@ -1561,9 +2280,40 @@ export function parseRoleMarkdown(markdown: string, fallbackId?: string): MetisR
   if (getSafeProp(merged, 'id') === undefined && fallbackId !== undefined) {
     setSafeProperty(merged, 'id', fallbackId)
   }
-  setSafeProperty(merged, 'prompt', prompt)
+  return { frontmatter: merged, body }
+}
 
-  return parseMetisRoleSpec(merged)
+/**
+ * Parse a Metis Role Markdown document into either a full `MetisRoleSpec`
+ * (`kind: 'full'`) or an incremental built-in override patch (`kind: 'patch'`
+ * when `extendsBuiltin: true` is declared in frontmatter).
+ */
+export function parseRoleDocument(markdown: string, fallbackId?: string): ParsedMetisRoleDocument {
+  const { frontmatter, body } = parseRawRoleFrontmatter(markdown, fallbackId)
+  if (getSafeProp(frontmatter, 'extendsBuiltin') === true) {
+    if (body.length > 0 && getSafeProp(frontmatter, 'promptAppend') === undefined) {
+      setSafeProperty(frontmatter, 'promptAppend', body)
+    }
+    return {
+      kind: 'patch',
+      patch: parseMetisRoleOverridePatch(frontmatter),
+    }
+  }
+  setSafeProperty(frontmatter, 'prompt', body)
+  return {
+    kind: 'full',
+    spec: parseMetisRoleSpec(frontmatter),
+  }
+}
+
+/**
+ * Parse a Metis Role Markdown document (YAML-subset frontmatter delimited by `---`
+ * plus Markdown prompt body) into a validated `MetisRoleSpec`.
+ */
+export function parseRoleMarkdown(markdown: string, fallbackId?: string): MetisRoleSpec {
+  const { frontmatter, body } = parseRawRoleFrontmatter(markdown, fallbackId)
+  setSafeProperty(frontmatter, 'prompt', body)
+  return parseMetisRoleSpec(frontmatter)
 }
 
 const YAML_UNQUOTED_SAFE_RE = /^[A-Za-z0-9_][A-Za-z0-9._/+-]*(?: [A-Za-z0-9._/+-]+)*$/
@@ -1681,6 +2431,181 @@ function hasRuleMatchFields(match: MetisPermissionRuleMatch): boolean {
   return Object.keys(match).length > 0
 }
 
+function pushRuntimeBlock(lines: string[], runtime: MetisRoleRuntimeHints): void {
+  const rtLines: string[] = []
+  if (runtime.engineAffinity !== undefined) {
+    rtLines.push(`  engineAffinity: ${formatYamlScalar(runtime.engineAffinity)}`)
+  }
+  if (runtime.preferredModel !== undefined) {
+    rtLines.push(`  preferredModel: ${formatYamlScalar(runtime.preferredModel)}`)
+  }
+  if (runtime.effort !== undefined) {
+    rtLines.push(`  effort: ${formatYamlScalar(runtime.effort)}`)
+  }
+  if (runtime.excludeEngineDefaults !== undefined) {
+    rtLines.push(`  excludeEngineDefaults: ${formatYamlScalar(runtime.excludeEngineDefaults)}`)
+  }
+  if (runtime.workRole !== undefined) {
+    rtLines.push(`  workRole: ${formatYamlScalar(runtime.workRole)}`)
+  }
+  if (rtLines.length === 0) {
+    lines.push('runtime: {}')
+  } else {
+    lines.push('runtime:')
+    lines.push(...rtLines)
+  }
+}
+
+function pushDispatchBlock(lines: string[], dispatch: MetisRoleDispatchMetadata): void {
+  const dispLines: string[] = []
+  if (dispatch.category !== undefined) {
+    dispLines.push(`  category: ${formatYamlString(dispatch.category)}`)
+  }
+  if (dispatch.costTier !== undefined) {
+    dispLines.push(`  costTier: ${formatYamlString(dispatch.costTier)}`)
+  }
+  if (dispatch.delegatable !== undefined) {
+    dispLines.push(`  delegatable: ${formatYamlScalar(dispatch.delegatable)}`)
+  }
+  if (dispatch.useWhen !== undefined) {
+    pushStringArrayField(dispLines, '  ', 'useWhen', dispatch.useWhen)
+  }
+  if (dispatch.avoidWhen !== undefined) {
+    pushStringArrayField(dispLines, '  ', 'avoidWhen', dispatch.avoidWhen)
+  }
+  if (dispatch.outputContract !== undefined) {
+    dispLines.push(`  outputContract: ${formatYamlString(dispatch.outputContract)}`)
+  }
+  if (dispLines.length === 0) {
+    lines.push('dispatch: {}')
+  } else {
+    lines.push('dispatch:')
+    lines.push(...dispLines)
+  }
+}
+
+function pushRulesArray(lines: string[], rules: readonly MetisPermissionRule[]): void {
+  if (rules.length === 0) {
+    lines.push('  rules: []')
+    return
+  }
+  lines.push('  rules:')
+  for (const rule of rules) {
+    lines.push(`    - capability: ${formatYamlString(rule.capability)}`)
+    lines.push(`      effect: ${formatYamlString(rule.effect)}`)
+    if (rule.match !== undefined) {
+      if (hasRuleMatchFields(rule.match)) {
+        lines.push('      match:')
+        pushRuleMatch(lines, '        ', rule.match)
+      } else {
+        lines.push('      match: {}')
+      }
+    }
+    if (rule.reason !== undefined) {
+      lines.push(`      reason: ${formatYamlString(rule.reason)}`)
+    }
+  }
+}
+
+/**
+ * Deterministically serialize an incremental built-in role override patch
+ * (`extendsBuiltin: true`) into compact YAML-frontmatter + optional Markdown
+ * `promptAppend` body. Round-trips cleanly through `parseRoleDocument`.
+ */
+export function serializeRoleOverrideMarkdown(patch: MetisRoleOverridePatch): string {
+  const valid = parseMetisRoleOverridePatch(patch)
+  const lines: string[] = ['---']
+
+  lines.push(`schemaVersion: ${valid.schemaVersion}`)
+  lines.push(`id: ${formatYamlString(valid.id)}`)
+  lines.push('extendsBuiltin: true')
+  if (valid.name !== undefined) {
+    lines.push(`name: ${formatYamlString(valid.name)}`)
+  }
+  if (valid.description !== undefined) {
+    lines.push(`description: ${formatYamlString(valid.description)}`)
+  }
+  if (valid.capabilities !== undefined) {
+    pushStringArrayField(lines, '', 'capabilities', valid.capabilities)
+  }
+  if (valid.permissions !== undefined) {
+    const permLines: string[] = []
+    if (valid.permissions.sandbox !== undefined) {
+      permLines.push(`  sandbox: ${formatYamlString(valid.permissions.sandbox)}`)
+    }
+    if (valid.permissions.onAsk !== undefined) {
+      permLines.push(`  onAsk: ${formatYamlString(valid.permissions.onAsk)}`)
+    }
+    if (valid.permissions.defaults !== undefined) {
+      const entries = Object.entries(valid.permissions.defaults).filter(
+        (entry): entry is [string, MetisPermissionEffect | null] => entry[1] !== undefined,
+      )
+      if (entries.length === 0) {
+        permLines.push('  defaults: {}')
+      } else {
+        permLines.push('  defaults:')
+        for (const [capKey, eff] of entries) {
+          permLines.push(`    ${formatYamlKey(capKey)}: ${formatYamlScalar(eff)}`)
+        }
+      }
+    }
+    if (valid.permissions.rules !== undefined) {
+      pushRulesArray(permLines, valid.permissions.rules)
+    }
+    if (permLines.length > 0) {
+      lines.push('permissions:')
+      lines.push(...permLines)
+    }
+  }
+  if (valid.delegation !== undefined) {
+    const delLines: string[] = []
+    if (valid.delegation.allow !== undefined) {
+      pushStringArrayField(delLines, '  ', 'allow', valid.delegation.allow)
+    }
+    if (valid.delegation.maxDepth !== undefined) {
+      delLines.push(`  maxDepth: ${valid.delegation.maxDepth}`)
+    }
+    if (valid.delegation.allowedSubagents !== undefined) {
+      pushStringArrayField(delLines, '  ', 'allowedSubagents', valid.delegation.allowedSubagents)
+    }
+    if (valid.delegation.maxChildren !== undefined) {
+      delLines.push(`  maxChildren: ${valid.delegation.maxChildren}`)
+    }
+    if (valid.delegation.interaction !== undefined) {
+      delLines.push(`  interaction: ${formatYamlString(valid.delegation.interaction)}`)
+    }
+    if (delLines.length > 0) {
+      lines.push('delegation:')
+      lines.push(...delLines)
+    }
+  }
+  if (valid.runtime !== undefined) {
+    pushRuntimeBlock(lines, valid.runtime)
+  }
+  if (valid.dispatch !== undefined) {
+    pushDispatchBlock(lines, valid.dispatch)
+  }
+  if (valid.promptOverlays !== undefined) {
+    const overlayEntries = Object.entries(valid.promptOverlays)
+    if (overlayEntries.length === 0) {
+      lines.push('promptOverlays: {}')
+    } else {
+      lines.push('promptOverlays:')
+      for (const [key, val] of overlayEntries) {
+        lines.push(`  ${formatYamlKey(key)}: ${formatYamlString(val)}`)
+      }
+    }
+  }
+
+  lines.push('---')
+
+  const cleanAppend = valid.promptAppend?.replace(/^\n+/, '').replace(/\n+$/, '') ?? ''
+  if (cleanAppend.length === 0) {
+    return `${lines.join('\n')}\n`
+  }
+  return `${lines.join('\n')}\n\n${cleanAppend}\n`
+}
+
 /**
  * Deterministically serialize a `MetisRoleSpec` into canonical YAML-frontmatter + Markdown format.
  * Guarantees round-trip fidelity with `parseRoleMarkdown`.
@@ -1696,7 +2621,10 @@ export function serializeRoleMarkdown(spec: MetisRoleSpec): string {
   if (valid.source !== undefined) {
     lines.push(`source: ${formatYamlString(valid.source)}`)
   }
-  // `overridesBuiltin` is runtime registry metadata and is intentionally not persisted in Markdown frontmatter.
+  // `isDefault`, `overridesBuiltin`, and `overrideMode` are runtime registry metadata and are intentionally not persisted.
+  if (valid.promptAppend !== undefined) {
+    lines.push(`promptAppend: ${formatYamlString(valid.promptAppend)}`)
+  }
 
   pushStringArrayField(lines, '', 'capabilities', valid.capabilities)
 
@@ -1719,26 +2647,7 @@ export function serializeRoleMarkdown(spec: MetisRoleSpec): string {
     }
   }
   if (valid.permissions.rules !== undefined) {
-    if (valid.permissions.rules.length === 0) {
-      lines.push('  rules: []')
-    } else {
-      lines.push('  rules:')
-      for (const rule of valid.permissions.rules) {
-        lines.push(`    - capability: ${formatYamlString(rule.capability)}`)
-        lines.push(`      effect: ${formatYamlString(rule.effect)}`)
-        if (rule.match !== undefined) {
-          if (hasRuleMatchFields(rule.match)) {
-            lines.push('      match:')
-            pushRuleMatch(lines, '        ', rule.match)
-          } else {
-            lines.push('      match: {}')
-          }
-        }
-        if (rule.reason !== undefined) {
-          lines.push(`      reason: ${formatYamlString(rule.reason)}`)
-        }
-      }
-    }
+    pushRulesArray(lines, valid.permissions.rules)
   }
 
   if (valid.delegation !== undefined) {
@@ -1759,30 +2668,11 @@ export function serializeRoleMarkdown(spec: MetisRoleSpec): string {
   }
 
   if (valid.runtime !== undefined) {
-    const rtLines: string[] = []
-    if (valid.runtime.engineAffinity !== undefined) {
-      rtLines.push(`  engineAffinity: ${formatYamlScalar(valid.runtime.engineAffinity)}`)
-    }
-    if (valid.runtime.preferredModel !== undefined) {
-      rtLines.push(`  preferredModel: ${formatYamlScalar(valid.runtime.preferredModel)}`)
-    }
-    if (valid.runtime.effort !== undefined) {
-      rtLines.push(`  effort: ${formatYamlScalar(valid.runtime.effort)}`)
-    }
-    if (valid.runtime.excludeEngineDefaults !== undefined) {
-      rtLines.push(
-        `  excludeEngineDefaults: ${formatYamlScalar(valid.runtime.excludeEngineDefaults)}`,
-      )
-    }
-    if (valid.runtime.workRole !== undefined) {
-      rtLines.push(`  workRole: ${formatYamlScalar(valid.runtime.workRole)}`)
-    }
-    if (rtLines.length === 0) {
-      lines.push('runtime: {}')
-    } else {
-      lines.push('runtime:')
-      lines.push(...rtLines)
-    }
+    pushRuntimeBlock(lines, valid.runtime)
+  }
+
+  if (valid.dispatch !== undefined) {
+    pushDispatchBlock(lines, valid.dispatch)
   }
 
   if (valid.promptOverlays !== undefined) {

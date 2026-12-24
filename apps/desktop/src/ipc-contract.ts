@@ -26,6 +26,7 @@ import type {
   MetisOnAskPolicy,
   MetisPromptContentPart,
   MetisPromptResourceLink,
+  MetisRoleOverridePatch,
   MetisRoleSpec,
   MetisSessionGrant,
   MetisShellSetting,
@@ -633,6 +634,7 @@ export interface RuntimeRoleGetRequest extends NodeScopedRequest {
 }
 export interface RuntimeRoleSaveRequest extends NodeScopedRequest {
   readonly spec?: MetisRoleSpec;
+  readonly patch?: MetisRoleOverridePatch;
   readonly markdown?: string;
 }
 export interface RuntimeRoleDeleteRequest extends NodeScopedRequest {

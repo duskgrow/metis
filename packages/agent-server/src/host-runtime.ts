@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   BUILTIN_KNOWN_MCP_SERVERS,
+  DEFAULT_METIS_ROLE_ID,
   HOST_PERMISSION_DECISIONS,
   HOST_PERMISSION_MODES,
   MAX_METIS_PROMPT_CONTENT_PARTS,
@@ -18,6 +19,7 @@ import {
   parseMetisPromptContentParts,
   parseMetisUpdateEnvSettingsRequest,
   parseSlashCommandLine,
+  resolveCanonicalRoleId,
   sanitizeExternalElicitationUrl,
   type HostAuthTerminalCancelRequest,
   type HostAuthTerminalPollQuery,
@@ -650,7 +652,9 @@ export interface CreateDshEngineRuntimeOptions {
 export interface CreateAcpEngineRuntimeOptions {
   /** Optional host-local MCP catalog provider for MCP server prefix disambiguation. */
   readonly mcpCatalogProvider?: HostMcpCatalogProvider
-  /** Optional session policy registry (used to preserve `onAsk` during `/compact` rollover). */
+  /** Optional role registry for role preset model/effort and default role resolution. */
+  readonly roleRegistry?: MetisRoleRegistry
+  /** Optional session policy registry (used to preserve `onAsk` during `/compact` rollover and compute delegation depth). */
   readonly sessionPolicyRegistry?: MetisSessionPolicyRegistry
 }
 
@@ -967,14 +971,20 @@ export interface AcpEngineServiceLike {
     readonly mcpServers?: readonly AcpMcpServerSpecLike[]
     readonly title?: string
     readonly roleId?: string
+    readonly model?: string
     readonly onAsk?: MetisOnAskPolicy
     readonly origin?: 'subagent'
     readonly parentSessionId?: string
     readonly subagentMode?: 'one-shot' | 'continuable' | 'unknown'
     readonly subagentLabel?: string
     readonly subagentName?: string
+    readonly delegationDepth?: number
+    readonly effectiveMaxDepth?: number
+    readonly parentRoleId?: string
+    readonly parentRoleName?: string
     readonly isDelegatedTurn?: boolean
     readonly systemPromptAppend?: string
+    readonly workContext?: string
     readonly isWorktree?: boolean
     readonly mainRepoRoot?: string
     readonly branch?: string
@@ -3256,17 +3266,27 @@ export function createDshEngineRuntime(
       const cwd = workspaceId ? undefined : optStr(req.cwd)
       const requestedSessionId = optStr(req.sessionId)
       const agentPreset = optStr(req.agentPreset)
-      const requestedRoleId = optStr(req.roleId)
+      const rawRoleId = optStr(req.roleId)
+      let requestedRoleId: string | undefined
       let resolvedRole: MetisRoleSpec | undefined
-      if (requestedRoleId) {
-        if (!isValidRoleId(requestedRoleId)) {
-          throw new HostRuntimeError(400, 'BAD_REQUEST', `无效的角色标识：${requestedRoleId}`)
+      if (rawRoleId) {
+        if (!isValidRoleId(rawRoleId)) {
+          throw new HostRuntimeError(400, 'BAD_REQUEST', `无效的角色标识：${rawRoleId}`)
         }
+        const canonicalRoleId = resolveCanonicalRoleId(rawRoleId)
         if (options.roleRegistry) {
-          resolvedRole = options.roleRegistry.getRole(requestedRoleId)
+          resolvedRole = options.roleRegistry.getRole(canonicalRoleId)
           if (!resolvedRole) {
-            throw new HostRuntimeError(400, 'BAD_REQUEST', `未找到角色：${requestedRoleId}`)
+            throw new HostRuntimeError(400, 'BAD_REQUEST', `未找到角色：${rawRoleId}`)
           }
+          requestedRoleId = resolvedRole.id
+        } else {
+          requestedRoleId = canonicalRoleId
+        }
+      } else if (options.roleRegistry) {
+        resolvedRole = options.roleRegistry.getRole(DEFAULT_METIS_ROLE_ID)
+        if (resolvedRole) {
+          requestedRoleId = resolvedRole.id
         }
       }
 
@@ -3290,9 +3310,13 @@ export function createDshEngineRuntime(
       const reqSubagentLabel = optStr(req.subagentLabel)
       const reqSubagentName = optStr(req.subagentName)
       const reqSystemPromptAppend = optStr(req.systemPromptAppend)
+      const reqWorkContext = optStr(req.workContext)
       const isDelegatedChild = req.origin === 'subagent' || reqParentSessionId !== undefined
 
-      if ((requestedRoleId || isDelegatedChild || reqSystemPromptAppend) && options.sessionPolicyRegistry) {
+      if (
+        (requestedRoleId || isDelegatedChild || reqSystemPromptAppend || reqWorkContext) &&
+        options.sessionPolicyRegistry
+      ) {
         options.sessionPolicyRegistry.bindSessionRole(sessionId, {
           ...(requestedRoleId ? { roleId: requestedRoleId } : {}),
           ...(boundCwd ? { cwd: boundCwd } : {}),
@@ -3310,19 +3334,61 @@ export function createDshEngineRuntime(
             : {}),
           ...(requestedRoleId && isDelegatedChild ? { delegatedRoleId: requestedRoleId } : {}),
           ...(reqSystemPromptAppend ? { systemPromptAppend: reqSystemPromptAppend } : {}),
+          ...(reqWorkContext ? { workContext: reqWorkContext } : {}),
         })
         if (liveAgent) {
           reconcileLiveDshAgentDeniedTools(liveAgent, sessionId, options.sessionPolicyRegistry)
         }
       }
-      if (req.model || req.reasoningEffort) {
+      const explicitModel = optStr(req.model)
+      const explicitEffort = optStr(req.reasoningEffort)
+      const presetModel = !explicitModel
+        ? optStr(resolvedRole?.runtime?.preferredModel ?? undefined)
+        : undefined
+      const presetEffort = !explicitEffort
+        ? optStr(resolvedRole?.runtime?.effort ?? undefined)
+        : undefined
+      let appliedModelOrEffort = false
+      if (explicitModel || explicitEffort) {
         await setDshConfig({
           sessionId,
           ...(req.provider ? { provider: req.provider } : {}),
-          ...(req.model ? { model: req.model } : {}),
-          ...(req.reasoningEffort ? { reasoningEffort: req.reasoningEffort } : {}),
+          ...(explicitModel ? { model: explicitModel } : {}),
+          ...(explicitEffort ? { reasoningEffort: explicitEffort } : {}),
         })
-      } else {
+        appliedModelOrEffort = true
+      }
+      if (presetModel) {
+        try {
+          await setDshConfig({
+            sessionId,
+            ...(req.provider ? { provider: req.provider } : {}),
+            model: presetModel,
+          })
+          appliedModelOrEffort = true
+        } catch (err) {
+          console.warn(
+            `[metis-host-runtime] ignoring incompatible role preset model "${presetModel}" for DSH session ${sessionId}:`,
+            err instanceof Error ? err.message : String(err),
+          )
+        }
+      }
+      if (presetEffort) {
+        try {
+          await setDshConfig({
+            sessionId,
+            ...(req.provider ? { provider: req.provider } : {}),
+            reasoningEffort: presetEffort,
+          })
+          appliedModelOrEffort = true
+        } catch (err) {
+          console.warn(
+            `[metis-host-runtime] ignoring incompatible role preset effort "${presetEffort}" for DSH session ${sessionId}:`,
+            err instanceof Error ? err.message : String(err),
+          )
+        }
+      }
+      if (!appliedModelOrEffort) {
         // Pin the newly created blank session's initial model/effort so it does
         // not silently drift if another session later calls `selectModel`.
         const liveSelection = liveAgent?.model?.current?.()
@@ -5012,13 +5078,24 @@ export function createAcpEngineRuntime(
         : undefined
       const mcpServers = parseAcpMcpServerSpecs(req.mcpServers)
       const title = optStr(req.title)
-      const roleId = optStr(req.roleId)
+      const rawRoleId = optStr(req.roleId)
+      const canonicalRoleId = rawRoleId
+        ? resolveCanonicalRoleId(rawRoleId)
+        : options?.roleRegistry
+          ? DEFAULT_METIS_ROLE_ID
+          : undefined
+      const resolvedRole =
+        canonicalRoleId && options?.roleRegistry
+          ? options.roleRegistry.getRole(canonicalRoleId)
+          : undefined
+      const roleId = resolvedRole?.id ?? canonicalRoleId
       const mainRepoRoot = optStr(req.mainRepoRoot)
       const branch = optStr(req.branch)
       const parentSessionId = optStr(req.parentSessionId)
       const subagentLabel = optStr(req.subagentLabel)
       const subagentName = optStr(req.subagentName)
       const systemPromptAppend = optStr(req.systemPromptAppend)
+      const workContext = optStr(req.workContext)
       const acpSubagentMode: 'one-shot' | 'continuable' | 'unknown' | undefined =
         req.subagentMode === 'one-shot' ||
         req.subagentMode === 'continuable' ||
@@ -5027,6 +5104,29 @@ export function createAcpEngineRuntime(
           : req.subagentMode === 'external'
             ? 'unknown'
             : undefined
+      const explicitModel = optStr(req.model)
+      const explicitEffort = optStr(req.reasoningEffort)
+      const presetModel = !explicitModel
+        ? optStr(resolvedRole?.runtime?.preferredModel ?? undefined)
+        : undefined
+      const presetEffort = !explicitEffort
+        ? optStr(resolvedRole?.runtime?.effort ?? undefined)
+        : undefined
+      const compileModelId = explicitModel ?? presetModel
+      const delegationContext =
+        resolvedRole && options?.sessionPolicyRegistry
+          ? options.sessionPolicyRegistry.computeDelegationContext({
+              role: resolvedRole,
+              ...(parentSessionId ? { parentSessionId } : {}),
+              ...(req.origin ? { origin: req.origin } : {}),
+              ...(req.subagentMode ? { subagentMode: req.subagentMode } : {}),
+              ...(typeof req.delegationDepth === 'number' &&
+              Number.isInteger(req.delegationDepth) &&
+              req.delegationDepth >= 0
+                ? { delegationDepth: req.delegationDepth }
+                : {}),
+            })
+          : undefined
 
       const created = await acpService.createSession({
         driverId,
@@ -5038,14 +5138,32 @@ export function createAcpEngineRuntime(
         ...(mcpServers ? { mcpServers } : {}),
         ...(title ? { title } : {}),
         ...(roleId ? { roleId } : {}),
+        ...(compileModelId ? { model: compileModelId } : {}),
         ...(req.onAsk ? { onAsk: req.onAsk } : {}),
         ...(req.origin ? { origin: req.origin } : {}),
         ...(parentSessionId ? { parentSessionId } : {}),
         ...(acpSubagentMode ? { subagentMode: acpSubagentMode } : {}),
         ...(subagentLabel ? { subagentLabel } : {}),
         ...(subagentName ? { subagentName } : {}),
+        ...(typeof req.delegationDepth === 'number' &&
+        Number.isInteger(req.delegationDepth) &&
+        req.delegationDepth >= 0
+          ? { delegationDepth: req.delegationDepth }
+          : delegationContext?.currentDepth !== undefined
+            ? { delegationDepth: delegationContext.currentDepth }
+            : {}),
+        ...(delegationContext?.effectiveMaxDepth !== undefined
+          ? { effectiveMaxDepth: delegationContext.effectiveMaxDepth }
+          : {}),
+        ...(delegationContext?.parentRoleId
+          ? { parentRoleId: delegationContext.parentRoleId }
+          : {}),
+        ...(delegationContext?.parentRoleName
+          ? { parentRoleName: delegationContext.parentRoleName }
+          : {}),
         ...(req.isDelegatedTurn ? { isDelegatedTurn: true } : {}),
         ...(systemPromptAppend ? { systemPromptAppend } : {}),
+        ...(workContext ? { workContext } : {}),
         ...(typeof req.isWorktree === 'boolean' ? { isWorktree: req.isWorktree } : {}),
         ...(mainRepoRoot ? { mainRepoRoot } : {}),
         ...(branch ? { branch } : {}),
@@ -5053,15 +5171,47 @@ export function createAcpEngineRuntime(
       if (req.permissionMode && req.origin !== 'subagent') {
         await acpService.setPermissionMode(created.sessionId, req.permissionMode)
       }
-      if (req.model || req.reasoningEffort) {
+      if (explicitModel || explicitEffort) {
         await applyAcpConfig(
           {
             sessionId: created.sessionId,
-            ...(req.model ? { model: req.model } : {}),
-            ...(req.reasoningEffort ? { reasoningEffort: req.reasoningEffort } : {}),
+            ...(explicitModel ? { model: explicitModel } : {}),
+            ...(explicitEffort ? { reasoningEffort: explicitEffort } : {}),
           },
           { allowInitialSubagentConfig: req.origin === 'subagent' },
         )
+      }
+      if (presetModel) {
+        try {
+          await applyAcpConfig(
+            {
+              sessionId: created.sessionId,
+              model: presetModel,
+            },
+            { allowInitialSubagentConfig: req.origin === 'subagent' },
+          )
+        } catch (err) {
+          console.warn(
+            `[metis-host-runtime] ignoring incompatible role preset model "${presetModel}" for ACP session ${created.sessionId}:`,
+            err instanceof Error ? err.message : String(err),
+          )
+        }
+      }
+      if (presetEffort) {
+        try {
+          await applyAcpConfig(
+            {
+              sessionId: created.sessionId,
+              reasoningEffort: presetEffort,
+            },
+            { allowInitialSubagentConfig: req.origin === 'subagent' },
+          )
+        } catch (err) {
+          console.warn(
+            `[metis-host-runtime] ignoring incompatible role preset effort "${presetEffort}" for ACP session ${created.sessionId}:`,
+            err instanceof Error ? err.message : String(err),
+          )
+        }
       }
 
       if (req.isDelegatedTurn === true && req.origin === 'subagent' && acpSubagentMode === 'one-shot') {
@@ -6281,6 +6431,7 @@ export class MetisHostRuntime {
   saveRole(input: {
     readonly spec?: unknown
     readonly markdown?: unknown
+    readonly patch?: unknown
   }): { readonly role: MetisRoleSpec; readonly markdown: string } {
     const result = this.requireRoleRegistry().saveRole(input)
     this.internalCapabilityBridge?.clearAllApprovalTickets()
@@ -6676,25 +6827,38 @@ export class MetisHostRuntime {
   }
 
   async createSession(req: HostCreateSessionRequest = {}): Promise<HostCreateSessionResponse> {
-    const roleId = optStr(req.roleId)
-    if (roleId) {
-      if (!isValidRoleId(roleId)) {
-        throw new HostRuntimeError(400, 'BAD_REQUEST', `Invalid roleId: ${roleId}`)
+    const rawRoleId = optStr(req.roleId)
+    let roleId: string | undefined
+    if (rawRoleId) {
+      if (!isValidRoleId(rawRoleId)) {
+        throw new HostRuntimeError(400, 'BAD_REQUEST', `Invalid roleId: ${rawRoleId}`)
       }
-      if (this.roleRegistry && !this.roleRegistry.getRole(roleId)) {
-        throw new HostRuntimeError(400, 'BAD_REQUEST', `Unknown role: ${roleId}`)
+      const canonicalRoleId = resolveCanonicalRoleId(rawRoleId)
+      if (this.roleRegistry) {
+        const foundRole = this.roleRegistry.getRole(canonicalRoleId)
+        if (!foundRole) {
+          throw new HostRuntimeError(400, 'BAD_REQUEST', `Unknown role: ${rawRoleId}`)
+        }
+        roleId = foundRole.id
+      } else {
+        roleId = canonicalRoleId
       }
+    } else if (this.roleRegistry) {
+      roleId = this.roleRegistry.getRole(DEFAULT_METIS_ROLE_ID)?.id ?? DEFAULT_METIS_ROLE_ID
     }
-    const runtime = this.resolveRuntimeForProvider(req.provider)
-    const created = await runtime.createSession(req)
-    const effectiveCwd = optStr(created.session?.cwd) ?? optStr(req.cwd)
+    const effectiveReq: HostCreateSessionRequest =
+      roleId && roleId !== req.roleId ? { ...req, roleId } : req
+    const runtime = this.resolveRuntimeForProvider(effectiveReq.provider)
+    const created = await runtime.createSession(effectiveReq)
+    const effectiveCwd = optStr(created.session?.cwd) ?? optStr(effectiveReq.cwd)
     const effectiveEngine =
       optStr(created.session?.engineId) ??
       optStr(created.session?.provider) ??
-      optStr(req.provider)
-    const parentSessionId = optStr(req.parentSessionId)
-    const isDelegatedChild = req.origin === 'subagent' || parentSessionId !== undefined
-    const systemPromptAppend = optStr(req.systemPromptAppend)
+      optStr(effectiveReq.provider)
+    const parentSessionId = optStr(effectiveReq.parentSessionId)
+    const isDelegatedChild = effectiveReq.origin === 'subagent' || parentSessionId !== undefined
+    const systemPromptAppend = optStr(effectiveReq.systemPromptAppend)
+    const workContext = optStr(effectiveReq.workContext)
 
     if (this.sessionPolicyRegistry) {
       if (isDelegatedChild) {
@@ -6703,25 +6867,30 @@ export class MetisHostRuntime {
           : undefined
         this.sessionPolicyRegistry.recordDelegatedChildMeta({
           sessionId: created.sessionId,
-          roleId: roleId ?? created.session?.roleId ?? 'default',
+          roleId: roleId ?? created.session?.roleId ?? DEFAULT_METIS_ROLE_ID,
           ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
           ...(effectiveEngine ? { engine: effectiveEngine } : {}),
           origin: 'subagent',
           ...(parentSessionId ? { parentSessionId } : {}),
-          ...(req.subagentMode ? { subagentMode: req.subagentMode } : {}),
-          ...(optStr(req.subagentLabel) ? { subagentLabel: optStr(req.subagentLabel) } : {}),
-          ...(optStr(req.subagentName) ? { subagentName: optStr(req.subagentName) } : {}),
-          ...(typeof req.delegationDepth === 'number' &&
-          Number.isInteger(req.delegationDepth) &&
-          req.delegationDepth >= 0
-            ? { delegationDepth: req.delegationDepth }
+          ...(effectiveReq.subagentMode ? { subagentMode: effectiveReq.subagentMode } : {}),
+          ...(optStr(effectiveReq.subagentLabel)
+            ? { subagentLabel: optStr(effectiveReq.subagentLabel) }
+            : {}),
+          ...(optStr(effectiveReq.subagentName)
+            ? { subagentName: optStr(effectiveReq.subagentName) }
+            : {}),
+          ...(typeof effectiveReq.delegationDepth === 'number' &&
+          Number.isInteger(effectiveReq.delegationDepth) &&
+          effectiveReq.delegationDepth >= 0
+            ? { delegationDepth: effectiveReq.delegationDepth }
             : {}),
           ...(parentBinding?.engine ? { delegatedFromEngine: parentBinding.engine } : {}),
         })
-        if (req.onAsk || systemPromptAppend) {
+        if (effectiveReq.onAsk || systemPromptAppend || workContext) {
           this.sessionPolicyRegistry.bindSessionRole(created.sessionId, {
-            ...(req.onAsk ? { onAsk: req.onAsk } : {}),
+            ...(effectiveReq.onAsk ? { onAsk: effectiveReq.onAsk } : {}),
             ...(systemPromptAppend ? { systemPromptAppend } : {}),
+            ...(workContext ? { workContext } : {}),
           })
         }
         if (parentSessionId) {
@@ -6734,18 +6903,21 @@ export class MetisHostRuntime {
             roleId,
             ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
             ...(effectiveEngine ? { engine: effectiveEngine } : {}),
-            ...(req.onAsk ? { onAsk: req.onAsk } : {}),
+            ...(effectiveReq.onAsk ? { onAsk: effectiveReq.onAsk } : {}),
             ...(systemPromptAppend ? { systemPromptAppend } : {}),
+            ...(workContext ? { workContext } : {}),
           })
         } else if (
           (effectiveCwd && !existingBinding.cwd) ||
           (effectiveEngine && !existingBinding.engine) ||
-          systemPromptAppend
+          systemPromptAppend ||
+          workContext
         ) {
           this.sessionPolicyRegistry.bindSessionRole(created.sessionId, {
             ...(effectiveCwd && !existingBinding.cwd ? { cwd: effectiveCwd } : {}),
             ...(effectiveEngine && !existingBinding.engine ? { engine: effectiveEngine } : {}),
             ...(systemPromptAppend ? { systemPromptAppend } : {}),
+            ...(workContext ? { workContext } : {}),
           })
         }
       }
@@ -7966,6 +8138,7 @@ export function createHostRuntimeFetchHandler(
         const body = await readJsonObject(request)
         const result = hostRuntime.saveRole({
           ...(body.spec !== undefined ? { spec: body.spec } : {}),
+          ...(body.patch !== undefined ? { patch: body.patch } : {}),
           ...(body.markdown !== undefined ? { markdown: body.markdown } : {}),
         })
         return jsonResponse(result)

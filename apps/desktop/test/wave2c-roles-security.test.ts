@@ -646,12 +646,12 @@ test("Renderer strict diff approval card, approval payload normalization, and Se
       }),
     ),
   );
-  assert.ok(rolesHtml.includes("默认编码角色"));
-  assert.ok(rolesHtml.includes("Work 路由调度"));
-  assert.ok(rolesHtml.includes("规划与架构设计"));
-  assert.ok(rolesHtml.includes("独立执行子代理"));
-  assert.ok(rolesHtml.includes("代码探索与调研员"));
-  assert.ok(rolesHtml.includes("对抗审查与架构顾问"));
+  assert.ok(rolesHtml.includes("任务编排"));
+  assert.ok(rolesHtml.includes("工作幕僚"));
+  assert.ok(rolesHtml.includes("架构规划"));
+  assert.ok(rolesHtml.includes("执行子代理"));
+  assert.ok(rolesHtml.includes("探索调研员"));
+  assert.ok(rolesHtml.includes("对抗审查顾问"));
   assert.equal(rolesHtml.includes("生图专员"), false);
   assert.equal(rolesHtml.includes("image-gen"), false);
   assert.ok(rolesHtml.includes("全局权限基线"));
@@ -843,7 +843,7 @@ test("M1: SettingsRolesTab preserves unedited match predicates, hidden role fiel
 test("M2: DEFAULT_MOCK_ROLES matches the 6 canonical backend-agnostic built-in roles", () => {
   assert.deepEqual(
     DEFAULT_MOCK_ROLES.map((r) => r.id),
-    ["default", "router", "planner", "worker", "explorer", "reviewer"],
+    ["orchestrator", "chief", "planner", "worker", "explorer", "reviewer"],
   );
   for (const role of DEFAULT_MOCK_ROLES) {
     parseMetisRoleSpec(role);
@@ -859,18 +859,24 @@ test("M2: DEFAULT_MOCK_ROLES matches the 6 canonical backend-agnostic built-in r
     "image-gen must NOT be present in canonical built-in roles",
   );
 
-  const defaultRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "default")!;
+  const defaultRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "orchestrator")!;
+  assert.equal(defaultRole.isDefault, true);
   assert.ok(
     defaultRole.capabilities.includes("metis.config"),
-    "default built-in role must include metis.config capability",
+    "orchestrator built-in role must include metis.config capability",
   );
   assert.deepEqual(defaultRole.delegation?.allow, ["*"]);
   assert.equal(defaultRole.delegation?.allowedSubagents, undefined);
   assert.equal(defaultRole.delegation?.maxDepth, 2);
 
-  const routerRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "router")!;
-  assert.equal(routerRole.permissions.sandbox, "read-only");
-  assert.deepEqual(routerRole.delegation?.allowedSubagents, ["explorer"]);
+  const chiefRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "chief")!;
+  assert.equal(chiefRole.permissions.sandbox, "read-only");
+  assert.deepEqual(chiefRole.delegation?.allow, [
+    "explorer",
+    "planner",
+    "orchestrator",
+  ]);
+  assert.equal(chiefRole.dispatch?.delegatable, false);
 
   const plannerRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "planner")!;
   assert.equal(plannerRole.permissions.sandbox, "read-only");
@@ -879,10 +885,7 @@ test("M2: DEFAULT_MOCK_ROLES matches the 6 canonical backend-agnostic built-in r
     "planner built-in role must include fs.write capability gated by path rules",
   );
   assert.equal(plannerRole.permissions.rules?.length, 2);
-  assert.deepEqual(plannerRole.delegation?.allowedSubagents, [
-    "explorer",
-    "reviewer",
-  ]);
+  assert.deepEqual(plannerRole.delegation?.allow, ["explorer", "reviewer"]);
 
   const workerRole = DEFAULT_MOCK_ROLES.find((r) => r.id === "worker")!;
   assert.equal(workerRole.permissions.sandbox, "workspace-write");
@@ -990,14 +993,17 @@ test("R2-B: 3-state role origin detection, built-in inspect/override/reset UI, a
       }),
     ),
   );
-  assert.ok(inspectOverrideHtml.includes("内置 · 已自定义"));
+  assert.ok(inspectOverrideHtml.includes("完整覆写"));
+  assert.ok(
+    inspectOverrideHtml.includes('data-testid="role-convert-patch-btn"'),
+  );
   assert.ok(
     inspectOverrideHtml.includes('data-testid="role-reset-builtin-btn"'),
   );
   assert.ok(inspectOverrideHtml.includes("恢复默认"));
 
   // 6. SSR inline edit/override view with empty externalEnginesByNode:
-  //    ZERO hardcoded acp:agy, ZERO <datalist>, ZERO OS checkboxes, provider <optgroup> present
+  //    defaults to incremental override (promptAppend), ZERO hardcoded acp:agy, ZERO <datalist>, ZERO OS checkboxes
   const noEngineSnap = structuredClone(snap);
   noEngineSnap.externalEnginesByNode = { local: [] };
   const editHtml = renderToStaticMarkup(
@@ -1015,13 +1021,15 @@ test("R2-B: 3-state role origin detection, built-in inspect/override/reset UI, a
         snapshot: noEngineSnap,
         nodeId: "local",
         onChangeNodeId: () => {},
-        initialExpandedRoleId: "default",
-        initialEditingRoleId: "default",
+        initialExpandedRoleId: "orchestrator",
+        initialEditingRoleId: "orchestrator",
       }),
     ),
   );
   assert.ok(editHtml.includes('data-testid="role-editor-form"'));
   assert.ok(editHtml.includes('data-testid="role-builtin-override-hint"'));
+  assert.ok(editHtml.includes('data-testid="role-prompt-append-input"'));
+  assert.ok(editHtml.includes("增量覆写模式"));
   assert.ok(editHtml.includes("保存覆盖"));
   assert.ok(editHtml.includes("<optgroup"));
   assert.equal(editHtml.includes("acp:agy"), false);
@@ -1369,4 +1377,96 @@ test("m1: PermissionRuleList locks only essential covering metis.config write re
     "split-1",
     "split-2",
   ]);
+});
+
+test("ADR 0013: RunProfileCapsule preset sync, override detection, and incremental mock-bridge patch save", async () => {
+  const {
+    buildRolePresetSaveInput,
+    resolveRolePresetSyncTarget,
+    evaluateProfilePresetDiff,
+  } = await import("../renderer/components/RunProfileCapsule.tsx");
+  const bridge = createMockBridge("normal");
+  const snap = await bridge.getSnapshot();
+  const models = snap.modelCatalogByNode.local ?? [];
+  const codex = models.find((m) => m.id === "gpt-5.4-codex")!;
+  const claude = models.find((m) => m.id === "claude-sonnet-4-6")!;
+  assert.ok(codex && claude);
+
+  // Save an incremental patch for explorer (model + effort only, inheriting built-in prompt)
+  const saved = await bridge.saveRole!("local", {
+    patch: {
+      schemaVersion: 1,
+      id: "explorer",
+      extendsBuiltin: true,
+      runtime: {
+        preferredModel: codex.id,
+        effort: "low",
+      },
+      promptAppend: "Always cite line numbers.",
+    },
+  });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.role?.overrideMode, "patch");
+  assert.equal(saved.role?.extendsBuiltin, true);
+  assert.equal(saved.role?.runtime?.preferredModel, codex.id);
+  assert.equal(saved.role?.runtime?.effort, "low");
+  assert.equal(
+    saved.role?.prompt,
+    DEFAULT_MOCK_ROLES.find((r) => r.id === "explorer")!.prompt,
+  );
+
+  // Saving a new preset via buildRolePresetSaveInput preserves existing promptAppend and clears stale effort when omitted
+  const updated = await bridge.saveRole!(
+    "local",
+    buildRolePresetSaveInput(saved.role!, { preferredModel: claude.id }),
+  );
+  assert.equal(updated.ok, true);
+  assert.equal(updated.role?.overrideMode, "patch");
+  assert.equal(updated.role?.promptAppend, "Always cite line numbers.");
+  assert.equal(updated.role?.runtime?.preferredModel, claude.id);
+  assert.equal(updated.role?.runtime?.effort, undefined);
+
+  // Role preset sync resolves codex + low effort cleanly
+  const syncTarget = resolveRolePresetSyncTarget({
+    role: saved.role,
+    models,
+    activeProvider: claude.provider,
+    activeModel: claude.id,
+    effortByModel: {},
+  });
+  assert.deepEqual(syncTarget, {
+    provider: codex.provider,
+    model: codex.id,
+    effort: "low",
+  });
+
+  // Override detection spots manual deviation from role preset and computes 1-click reset target
+  const diffWhenOverridden = evaluateProfilePresetDiff({
+    role: saved.role,
+    activeEntry: claude,
+    activeEffort: "high",
+    models,
+    activeProvider: claude.provider,
+    effortByModel: {},
+  });
+  assert.equal(diffWhenOverridden.hasRolePreset, true);
+  assert.equal(diffWhenOverridden.isOverridden, true);
+  assert.equal(diffWhenOverridden.differsFromSavedPreset, true);
+  assert.deepEqual(diffWhenOverridden.resetTarget, {
+    provider: codex.provider,
+    model: codex.id,
+    effort: "low",
+  });
+
+  // When matching role preset, isOverridden is false
+  const diffWhenMatched = evaluateProfilePresetDiff({
+    role: saved.role,
+    activeEntry: codex,
+    activeEffort: "low",
+    models,
+    activeProvider: codex.provider,
+    effortByModel: {},
+  });
+  assert.equal(diffWhenMatched.isOverridden, false);
+  assert.equal(diffWhenMatched.differsFromSavedPreset, false);
 });

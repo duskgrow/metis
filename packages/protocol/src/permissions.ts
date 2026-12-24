@@ -8,15 +8,16 @@
  * - Node 24 `erasableSyntaxOnly: true` compatible (no `enum`, no `namespace`)
  */
 
-import type {
-  MetisCapabilityId,
-  MetisGlobalPermissionBaseline,
-  MetisOnAskPolicy,
-  MetisPermissionEffect,
-  MetisPermissionRule,
-  MetisPermissionRuleMatch,
-  MetisRoleSpec,
-  MetisSessionGrant,
+import {
+  resolveCanonicalRoleId,
+  type MetisCapabilityId,
+  type MetisGlobalPermissionBaseline,
+  type MetisOnAskPolicy,
+  type MetisPermissionEffect,
+  type MetisPermissionRule,
+  type MetisPermissionRuleMatch,
+  type MetisRoleSpec,
+  type MetisSessionGrant,
 } from './roles.js'
 import type { McpToolAnnotations } from './tool-metadata.js'
 
@@ -2635,9 +2636,14 @@ function matchRuleConditions(
 
   if (match.roles !== undefined && match.roles.length > 0) {
     if (request.targetRole === undefined) return -1
+    const canonicalTarget = resolveCanonicalRoleId(request.targetRole)
     let bestRoleScore = -1
     for (const pat of match.roles) {
-      if (matchSimplePattern(pat, request.targetRole)) {
+      const canonicalPat = pat.includes('*') || pat.includes('?') ? pat : resolveCanonicalRoleId(pat)
+      if (
+        matchSimplePattern(pat, request.targetRole) ||
+        matchSimplePattern(canonicalPat, canonicalTarget)
+      ) {
         const s = pat === '*' || pat.includes('*') || pat.includes('?') ? 100 : 300
         if (s > bestRoleScore) bestRoleScore = s
       }

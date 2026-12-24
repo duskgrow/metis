@@ -13,7 +13,11 @@ import type {
   MetisPermissionEffect,
   MetisPermissionRule,
   MetisPermissionRuleMatch,
+  MetisRoleCostTier,
   MetisRoleDelegation,
+  MetisRoleDispatchCategory,
+  MetisRoleDispatchMetadata,
+  MetisRoleOverridePatch,
   MetisRolePermissions,
   MetisRoleRuntimeHints,
   MetisRoleSpec,
@@ -285,7 +289,11 @@ export type {
   MetisPermissionEffect,
   MetisPermissionRule,
   MetisPermissionRuleMatch,
+  MetisRoleCostTier,
   MetisRoleDelegation,
+  MetisRoleDispatchCategory,
+  MetisRoleDispatchMetadata,
+  MetisRoleOverridePatch,
   MetisRolePermissions,
   MetisRoleRuntimeHints,
   MetisRoleSpec,
@@ -1020,7 +1028,11 @@ export interface RendererBridge {
   }>;
   saveRole?(
     nodeId: string,
-    input: { readonly spec?: MetisRoleSpec; readonly markdown?: string },
+    input: {
+      readonly spec?: MetisRoleSpec;
+      readonly patch?: MetisRoleOverridePatch;
+      readonly markdown?: string;
+    },
   ): Promise<{
     ok: boolean;
     role?: MetisRoleSpec;

@@ -154,15 +154,23 @@ describe('MetisConfigService', () => {
       }
       assert.equal(rolesPayload.target, 'roles')
       const ids = rolesPayload.roles.map((r) => r.id)
-      for (const builtinId of ['default', 'router', 'planner', 'worker', 'explorer', 'reviewer']) {
+      for (const builtinId of ['orchestrator', 'chief', 'planner', 'worker', 'explorer', 'reviewer']) {
         assert.ok(ids.includes(builtinId), `expected built-in role ${builtinId}`)
         const entry = rolesPayload.roles.find((r) => r.id === builtinId)
         assert.equal(entry?.builtin, true)
         assert.equal(entry?.engine, null)
       }
-      assert.equal(rolesPayload.roles.find((r) => r.id === 'default')?.overridesBuiltin, false)
+      assert.equal(rolesPayload.roles.find((r) => r.id === 'orchestrator')?.overridesBuiltin, false)
       assert.equal(rolesPayload.roles.find((r) => r.id === 'explorer')?.source, 'user')
       assert.equal(rolesPayload.roles.find((r) => r.id === 'explorer')?.overridesBuiltin, true)
+
+      // Legacy alias 'default' resolves cleanly to canonical 'orchestrator' in config_read
+      const legacyAliasRes = await service.callTool(ctx, 'config_read', {
+        target: 'role',
+        role_id: 'default',
+      })
+      assert.equal(legacyAliasRes.isError, undefined)
+      assert.equal((legacyAliasRes.result as { role: { id: string } }).role.id, 'orchestrator')
 
       const imgGen = rolesPayload.roles.find((r) => r.id === 'image-gen')
       assert.equal(imgGen?.builtin, false)

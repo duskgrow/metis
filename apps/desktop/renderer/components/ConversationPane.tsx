@@ -112,6 +112,7 @@ import {
   type ComposerTextareaRef,
   type IncomingComposerAttachment,
 } from "./FloatingComposer";
+import { buildRolePresetSaveInput } from "./RunProfileCapsule";
 import {
   canEditAndForkMessage,
   canForkFromAssistantMessage,
@@ -4249,6 +4250,15 @@ export function ConversationPane({
             onSelectRole={
               bridge.setDraftRole
                 ? (roleId) => bridge.setDraftRole!(session.id, roleId)
+                : undefined
+            }
+            onSaveRolePreset={
+              bridge.saveRole
+                ? (role, preset) =>
+                    bridge.saveRole!(
+                      session.hostId,
+                      buildRolePresetSaveInput(role, preset),
+                    )
                 : undefined
             }
             onOpenRoleSettings={

@@ -135,8 +135,8 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     await page.locator('[data-testid="sidebar"] [data-session-id="s-1"]').first().click()
     await page.locator('.composer-textarea').waitFor({ state: 'visible', timeout: 5000 })
 
-    // 1. Composer focus via keyboard ('i') + Role Selector & Session Grants chips
-    await page.locator('[data-testid="role-picker-trigger"]').waitFor({ state: 'visible', timeout: 5000 })
+    // 1. Composer focus via keyboard ('i') + Unified RunProfileCapsule & Session Grants chips
+    await page.locator('[data-testid="run-profile-trigger"]').waitFor({ state: 'visible', timeout: 5000 })
     const grantsTrigger = page.locator('[data-testid="session-grants-trigger"]')
     await grantsTrigger.waitFor({ state: 'visible', timeout: 5000 })
     await grantsTrigger.click()
@@ -172,19 +172,21 @@ async function verifyInteractiveSmoke(page, baseUrl) {
       await page.keyboard.press('Escape'); await pop.waitFor({ state: 'hidden', timeout: 5000 })
     }
 
-    // 3. Decoupled Model & Effort pickers on right side of composer
-    const modelBtn = page.locator('.composer-right [data-testid="model-picker-trigger"]'), modelPop = page.locator('[data-testid="model-picker-popover"]')
-    await modelBtn.click(); await modelPop.waitFor({ state: 'visible', timeout: 5000 })
-    await modelPop.locator('.mep-unconf-toggle').click()
-    const popText = await modelPop.textContent()
-    for (const p of ['Anthropic', 'OpenAI', 'Google', 'Kimi', 'DeepSeek']) { if (!popText?.includes(p)) assertions.push(`model picker missing provider: ${p}`) }
-    await modelPop.locator('.popover-item', { hasText: 'GPT-5.4 Codex' }).click(); await modelPop.waitFor({ state: 'hidden', timeout: 5000 })
-    const effortBtn = page.locator('.composer-right [data-testid="effort-picker-trigger"]'), effortPop = page.locator('[data-testid="effort-picker-popover"]')
-    await effortBtn.click(); await effortPop.waitFor({ state: 'visible', timeout: 5000 })
-    const levelsCount = await effortPop.locator('.effort-option').count()
-    await effortPop.locator('.effort-option', { hasText: 'xhigh' }).click(); await effortPop.waitFor({ state: 'hidden', timeout: 5000 })
-    const effortTextAfter = (await effortBtn.textContent())?.trim()
-    const effortTitleAfter = await effortBtn.getAttribute('title')
+    // 3. Unified RunProfileCapsule (Role + Model + Dynamic Effort) on right side of composer
+    const profileBtn = page.locator('.composer-right [data-testid="run-profile-trigger"]')
+    const profilePop = page.locator('[data-testid="run-profile-popover"]')
+    await profileBtn.click(); await profilePop.waitFor({ state: 'visible', timeout: 5000 })
+    await profilePop.locator('.mep-unconf-toggle').click()
+    const popText = await profilePop.textContent()
+    for (const p of ['Anthropic', 'OpenAI', 'Google', 'Kimi', 'DeepSeek']) { if (!popText?.includes(p)) assertions.push(`run profile popover missing provider: ${p}`) }
+    await profilePop.locator('[data-testid="run-profile-model-list"] [role="option"]', { hasText: 'GPT-5.4 Codex' }).click()
+    const effortSection = profilePop.locator('[data-testid="run-profile-effort-section"]')
+    await effortSection.waitFor({ state: 'visible', timeout: 5000 })
+    const levelsCount = await effortSection.locator('.rpc-effort-pill').count()
+    await effortSection.locator('[data-testid="run-profile-effort-option-xhigh"]').click()
+    await page.keyboard.press('Escape'); await profilePop.waitFor({ state: 'hidden', timeout: 5000 })
+    const effortTextAfter = (await profileBtn.locator('[data-testid="run-profile-effort-label"]').textContent())?.trim()
+    const effortTitleAfter = await profileBtn.getAttribute('title')
     if (levelsCount !== 5 || effortTextAfter !== 'xhigh' || !effortTitleAfter?.includes('xhigh')) assertions.push(`model/effort switch failed: levels=${levelsCount}, label=${effortTextAfter}, title=${effortTitleAfter}`)
 
     // 4. GlobalStatusBar (Host Health popover, Theme toggle, '?' Shortcut Sheet + Esc, NO session TPS/缓存 in bottom bar)
@@ -223,7 +225,7 @@ async function verifyInteractiveSmoke(page, baseUrl) {
     await settings.locator('[data-testid="settings-roles-tab"]').waitFor({ state: 'visible', timeout: 5000 })
     const roleCardCount = await settings.locator('[data-testid^="settings-role-card-"]').count()
     if (roleCardCount !== 6) assertions.push(`expected 6 built-in roles on 角色与权限 tab, got ${roleCardCount}`)
-    for (const rid of ['default', 'router', 'planner', 'worker', 'explorer', 'reviewer']) {
+    for (const rid of ['orchestrator', 'chief', 'planner', 'worker', 'explorer', 'reviewer']) {
       await settings.locator(`[data-testid="settings-role-card-${rid}"]`).waitFor({ state: 'visible', timeout: 5000 })
     }
     const rolesOverflow = await page.evaluate(() => {
@@ -438,18 +440,18 @@ async function verifyWorkViewSmoke(page, baseUrl) {
     const selectedScope = await copilot.locator('[data-testid="copilot-scope-select"]').inputValue()
     if (selectedScope !== 'workspace:metis') assertions.push(`copilot scope switch failed, got: ${selectedScope}`)
 
-    const copilotModelBtn = copilot.locator('[data-testid="model-picker-trigger"]')
-    const copilotModelPop = copilot.locator('[data-testid="model-picker-popover"]')
-    await copilotModelBtn.click()
-    await copilotModelPop.waitFor({ state: 'visible', timeout: 5000 })
+    const copilotProfileBtn = copilot.locator('[data-testid="run-profile-trigger"]')
+    const copilotProfilePop = copilot.locator('[data-testid="run-profile-popover"]')
+    await copilotProfileBtn.click()
+    await copilotProfilePop.waitFor({ state: 'visible', timeout: 5000 })
 
     const clipCheck = await page.evaluate(() => {
       const vw = window.innerWidth
       const vh = window.innerHeight
-      const pop = document.querySelector('[data-testid="bridge-copilot-dock"] [data-testid="model-picker-popover"]')
+      const pop = document.querySelector('[data-testid="bridge-copilot-dock"] [data-testid="run-profile-popover"]')
       if (!pop) return { ok: false, reason: 'missing popover' }
-      const search = pop.querySelector('.model-search-input')
-      const options = Array.from(pop.querySelectorAll('[role="option"]'))
+      const search = pop.querySelector('[data-testid="run-profile-model-search"]')
+      const options = Array.from(pop.querySelectorAll('[data-testid="run-profile-model-list"] [role="option"]'))
       const rectInfo = (el) => {
         const r = el.getBoundingClientRect()
         return { top: r.top, left: r.left, right: r.right, bottom: r.bottom, width: r.width, height: r.height }
@@ -499,15 +501,16 @@ async function verifyWorkViewSmoke(page, baseUrl) {
       return { ok, vw, vh, popRect, searchRect, optionCount: optionRects.length, firstOption: optionRects[0] ?? null, clippingAncestors }
     })
     if (!clipCheck.ok) {
-      assertions.push(`copilot ModelPicker clipped or outside viewport: ${JSON.stringify(clipCheck)}`)
+      assertions.push(`copilot RunProfileCapsule clipped or outside viewport: ${JSON.stringify(clipCheck)}`)
     }
 
     const copilotPickerFile = join(SNAPSHOT_DIR, 'work-copilot-model-picker.png')
     await page.screenshot({ path: copilotPickerFile }); captured.push(copilotPickerFile)
 
-    await copilotModelPop.locator('[role="option"]', { hasText: 'GPT-5.4 Codex' }).click()
-    await copilotModelPop.waitFor({ state: 'hidden', timeout: 5000 })
-    const copilotModelLabelAfter = (await copilotModelBtn.textContent())?.trim() ?? ''
+    await copilotProfilePop.locator('[data-testid="run-profile-model-list"] [role="option"]', { hasText: 'GPT-5.4 Codex' }).click()
+    await page.keyboard.press('Escape')
+    await copilotProfilePop.waitFor({ state: 'hidden', timeout: 5000 })
+    const copilotModelLabelAfter = (await copilotProfileBtn.textContent())?.trim() ?? ''
     if (!copilotModelLabelAfter.includes('GPT-5.4 Codex')) {
       assertions.push(`copilot model switch failed, expected GPT-5.4 Codex, got: ${copilotModelLabelAfter}`)
     }

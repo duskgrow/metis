@@ -1119,7 +1119,8 @@ describe('MetisDelegationService', () => {
       assert.equal(sendToReviewer.isError, true)
       assert.match(JSON.stringify(sendToReviewer.result), /one-shot/i)
 
-      // 3. Built-in default (allow: ['*'], no allowedSubagents) can delegate to user image-gen AND all built-in roles
+      // 3. Built-in orchestrator (legacy alias 'default', allow: ['*']) can delegate to user image-gen
+      //    AND all delegatable built-in roles, while chief (delegatable: false) is strictly blocked!
       sessionMetaStore.set({
         sessionId: 'default-root',
         roleId: 'default',
@@ -1127,13 +1128,22 @@ describe('MetisDelegationService', () => {
         engine: 'dsh',
         delegationDepth: 0,
       })
-      for (const targetRole of ['image-gen', 'worker', 'reviewer', 'explorer', 'planner', 'router'] as const) {
+      for (const targetRole of ['image-gen', 'worker', 'reviewer', 'explorer', 'planner'] as const) {
         const res = await service.callTool(
           { sessionId: 'default-root', cwd: workspace },
           'agent_spawn',
           { role: targetRole, prompt: `run ${targetRole}`, wait: true },
         )
-        assert.equal(res.isError, undefined, `expected default to delegate to ${targetRole}: ${JSON.stringify(res.result)}`)
+        assert.equal(res.isError, undefined, `expected orchestrator to delegate to ${targetRole}: ${JSON.stringify(res.result)}`)
+      }
+      for (const nonDelegatable of ['chief', 'router'] as const) {
+        const blockedChief = await service.callTool(
+          { sessionId: 'default-root', cwd: workspace },
+          'agent_spawn',
+          { role: nonDelegatable, prompt: `escalate to ${nonDelegatable}` },
+        )
+        assert.equal(blockedChief.isError, true, `expected ${nonDelegatable} to be non-delegatable`)
+        assert.match(JSON.stringify(blockedChief.result), /non-delegatable/i)
       }
     } finally {
       safeRemoveTree(root)
@@ -1509,6 +1519,48 @@ describe('MetisDelegationService', () => {
         {},
       )
       assert.equal((listAfterForget.result as { total: number }).total, 0)
+    } finally {
+      safeRemoveTree(root)
+    }
+  })
+
+  it('ADR 0013: forwards target role runtime.preferredModel and runtime.effort as reasoningEffort on agent_spawn', async () => {
+    const root = makeTempDir('metis-deleg-effort-')
+    try {
+      const { workspace, roleRegistry, hostRuntime, sessionMetaStore, service } =
+        setupDelegationEnv(root)
+      roleRegistry.saveRole({
+        patch: {
+          schemaVersion: 1,
+          id: 'explorer',
+          extendsBuiltin: true,
+          runtime: {
+            preferredModel: 'gemini-3-flash',
+            effort: 'low',
+          },
+        },
+      })
+      sessionMetaStore.set({
+        sessionId: 'orch-root',
+        roleId: 'orchestrator',
+        cwd: workspace,
+        engine: 'acp:agy',
+        delegationDepth: 0,
+      })
+      hostRuntime.onPrompt = (childId) => {
+        hostRuntime.pushAssistantReply(childId, 'Inspected cleanly.')
+      }
+
+      const res = await service.callTool(
+        { sessionId: 'orch-root', cwd: workspace },
+        'agent_spawn',
+        { role: 'explorer', prompt: 'Inspect src/', wait: true },
+      )
+      assert.equal(res.isError, undefined)
+      const createdReq = hostRuntime.createdRequests.at(-1)!
+      assert.equal(createdReq.roleId, 'explorer')
+      assert.equal(createdReq.model, 'gemini-3-flash')
+      assert.equal(createdReq.reasoningEffort, 'low')
     } finally {
       safeRemoveTree(root)
     }

@@ -1530,6 +1530,7 @@ export function createElectronBridge(
         api.runtime?.roleSave?.({
           nodeId,
           ...(input.spec ? { spec: input.spec } : {}),
+          ...(input.patch ? { patch: input.patch } : {}),
           ...(input.markdown ? { markdown: input.markdown } : {}),
         }),
       );

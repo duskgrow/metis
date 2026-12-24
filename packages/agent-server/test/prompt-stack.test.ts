@@ -23,49 +23,107 @@ describe('Metis 3-layer engine-neutral prompt stack', () => {
     assert.equal(detectModelPromptTrait(''), 'generic')
   })
 
-  it('composes Layer 1 (identity + REFUSAL_IS_FINAL), Layer 2 (role + trait delta), and optional Layer 3 without upstream branding', () => {
-    const defaultRole = BUILTIN_METIS_ROLES.find((r) => r.id === 'default')!
+  it('composes Layer 1 (identity + REFUSAL_IS_FINAL), Layer 2 (role + trait delta), runtime boundaries, and optional Layer 3 without upstream branding', () => {
+    const orchestrator = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
 
     const geminiStack = composeMetisPromptStack({
-      role: defaultRole,
+      role: orchestrator,
+      availableRoles: BUILTIN_METIS_ROLES,
       modelId: 'gemini-3-pro',
       workContext: 'Work item wrk_42: implement permission engine.',
     })
     assert.deepEqual(
       geminiStack.sections.map((s) => s.id),
-      ['metis-identity', 'metis-role', 'metis-work-context'],
+      ['metis-identity', 'metis-role', 'metis-runtime-boundaries', 'metis-work-context'],
     )
     assert.match(geminiStack.sections[0]!.content, /Metis/)
     assert.match(geminiStack.sections[0]!.content, /METIS_HOME/)
     assert.match(geminiStack.sections[0]!.content, /REFUSAL_IS_FINAL/)
     assert.match(geminiStack.sections[1]!.content, /<TOOL_CALL_MANDATE>/)
-    assert.match(geminiStack.sections[2]!.content, /wrk_42/)
+    assert.match(geminiStack.sections[2]!.content, /<ROLE_BOUNDARIES>/)
+    assert.match(geminiStack.sections[2]!.content, /<DELEGATION_ROSTER>/)
+    // Non-delegatable chief must NOT appear in orchestrator's delegation roster
+    assert.equal(geminiStack.sections[2]!.content.includes('| `chief` |'), false)
+    assert.ok(geminiStack.sections[2]!.content.includes('| `worker` |'))
+    assert.ok(geminiStack.sections[2]!.content.includes('| `explorer` |'))
+    assert.match(geminiStack.sections[3]!.content, /wrk_42/)
     assert.equal(/DeepSeek Harness/i.test(geminiStack.combinedText), false)
 
     // Without workContext -> Layer 3 omitted
     const gptStack = composeMetisPromptStack({
-      role: defaultRole,
+      role: orchestrator,
       modelId: 'openai/gpt-5-codex',
       workContext: '   ',
     })
     assert.deepEqual(
       gptStack.sections.map((s) => s.id),
-      ['metis-identity', 'metis-role'],
+      ['metis-identity', 'metis-role', 'metis-runtime-boundaries'],
     )
     assert.match(gptStack.sections[1]!.content, /stop condition/i)
 
     // includeIdentity: false (used by DSH agent-base which already registers metis-identity)
     const claudeDshStack = composeMetisPromptStack({
-      role: defaultRole,
+      role: orchestrator,
       modelId: 'claude-sonnet-4',
       includeIdentity: false,
     })
     assert.deepEqual(
       claudeDshStack.sections.map((s) => s.id),
-      ['metis-role'],
+      ['metis-role', 'metis-runtime-boundaries'],
     )
     assert.match(claudeDshStack.sections[0]!.content, /parallel/i)
     assert.equal(/DeepSeek Harness/i.test(claudeDshStack.combinedText), false)
+  })
+
+  it('injects custom user roles into DELEGATION_ROSTER, honors DELEGATED_SUBAGENT and depth exhaustion, and appends promptAppend', () => {
+    const orchestrator = BUILTIN_METIS_ROLES.find((r) => r.id === 'orchestrator')!
+    const customImageGen: MetisRoleSpec = {
+      schemaVersion: 1,
+      id: 'image-gen',
+      name: '生图专员',
+      description: 'Generate bespoke illustrations and assets.',
+      capabilities: ['fs.read', 'media.generate_image'],
+      permissions: { sandbox: 'read-only', onAsk: 'deny' },
+      delegation: { allow: [], maxDepth: 0, interaction: 'one_shot' },
+      dispatch: {
+        category: 'specialist',
+        costTier: 'standard',
+        delegatable: true,
+        useWhen: ['Creating diagrams or illustrations'],
+      },
+      prompt: 'Generate images directly.',
+    }
+
+    const rosterStack = composeMetisPromptStack({
+      role: { ...orchestrator, promptAppend: 'Always verify docs before finishing.' },
+      availableRoles: [...BUILTIN_METIS_ROLES, customImageGen],
+      delegationContext: { currentDepth: 0, effectiveMaxDepth: 2 },
+    })
+    const roleSection = rosterStack.sections.find((s) => s.id === 'metis-role')!
+    const runtimeSection = rosterStack.sections.find((s) => s.id === 'metis-runtime-boundaries')!
+    assert.match(roleSection.content, /Always verify docs before finishing\./)
+    assert.ok(runtimeSection.content.includes('| `image-gen` |'))
+
+    // Depth-exhausted continuable subagent gets DELEGATED_SUBAGENT + DELEGATION_BUDGET_EXHAUSTED, no roster
+    const exhaustedStack = composeMetisPromptStack({
+      role: orchestrator,
+      availableRoles: [...BUILTIN_METIS_ROLES, customImageGen],
+      delegationContext: {
+        isSubagent: true,
+        parentRoleId: 'chief',
+        parentRoleName: '工作幕僚',
+        subagentMode: 'continuable',
+        currentDepth: 2,
+        effectiveMaxDepth: 2,
+      },
+    })
+    const exhaustedRuntime = exhaustedStack.sections.find(
+      (s) => s.id === 'metis-runtime-boundaries',
+    )!
+    assert.match(exhaustedRuntime.content, /<DELEGATED_SUBAGENT>/)
+    assert.match(exhaustedRuntime.content, /continuable/)
+    assert.match(exhaustedRuntime.content, /<DELEGATION_BUDGET_EXHAUSTED>/)
+    assert.equal(exhaustedRuntime.content.includes('<DELEGATION_ROSTER>'), false)
   })
 
   it('applies role promptOverlays matching trait and exact modelId without duplicating identical content', () => {

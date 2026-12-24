@@ -77,6 +77,7 @@ export interface MetisHostExecutorDriverOptions {
     role: ExecutorRole,
     runKind: RunKind,
   ) => MetisHostExecutorTarget
+  readonly resolveRoleId?: (runKind: RunKind, role: ExecutorRole) => string | undefined
   readonly supportedTiers?: readonly ModelTier[]
   readonly buildWorkMcpSpec?: (options: BuildWorkMcpServerSpecOptions) => AcpMcpServerSpec
   readonly nodeExecPath?: string
@@ -248,6 +249,7 @@ export class MetisHostExecutorDriver implements ExecutorPort {
     role: ExecutorRole,
     runKind: RunKind,
   ) => MetisHostExecutorTarget
+  private readonly resolveRoleId?: (runKind: RunKind, role: ExecutorRole) => string | undefined
   private readonly buildWorkMcpSpecFn: (
     options: BuildWorkMcpServerSpecOptions,
   ) => AcpMcpServerSpec
@@ -281,6 +283,7 @@ export class MetisHostExecutorDriver implements ExecutorPort {
       (() => ({
         provider: this.defaultProvider,
       }))
+    this.resolveRoleId = options.resolveRoleId
     this.buildWorkMcpSpecFn = options.buildWorkMcpSpec ?? buildWorkMcpServerSpec
     this.nodeExecPath = options.nodeExecPath
     this.workMcpEntryPath = options.workMcpEntryPath
@@ -362,11 +365,16 @@ export class MetisHostExecutorDriver implements ExecutorPort {
       ? `Work ${req.workId} (${req.bootContext.runKind})`
       : `Work ${req.bootContext.runKind} (${req.runId})`
 
+    const resolvedRoleId = this.resolveRoleId?.(req.bootContext.runKind, req.role)?.trim()
+    const systemBrief = req.bootContext.systemBrief.trim()
+
     const created = await this.hostRuntime.createSession({
       provider,
       cwd,
       title,
       permissionMode,
+      ...(resolvedRoleId ? { roleId: resolvedRoleId } : {}),
+      ...(systemBrief.length > 0 ? { workContext: systemBrief } : {}),
       ...(target.model ? { model: target.model } : {}),
       ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
       mcpServers: [workMcpSpec],

@@ -552,7 +552,7 @@ export function BridgeControlRoom({
             data-testid="bridge-copilot-toggle"
           >
             <PanelRight size={12} aria-hidden="true" />
-            <span>规划助手</span>
+            <span>工作幕僚</span>
           </button>
 
           <button
@@ -762,8 +762,8 @@ export function BridgeControlRoom({
                           </div>
                           <div className="bridge-zero-works-desc">
                             {unboundHostSessions.length > 0
-                              ? "可以直接继续下方独立对话，或一键转为事项持续追踪；也可以在右侧规划助手中拆解目标。"
-                              : "在右侧规划助手里说出想推进的目标，或在下方直接记下第一个想法——无需提前准备代码目录。"}
+                              ? "可以直接继续下方独立对话，或一键转为事项持续追踪；也可以在右侧工作幕僚中拆解目标。"
+                              : "在右侧工作幕僚里说出想推进的目标，或在下方直接记下第一个想法——无需提前准备代码目录。"}
                           </div>
                         </div>
                       </div>
@@ -1077,7 +1077,7 @@ export function BridgeControlRoom({
                     ref={quickInputRef}
                     type="text"
                     className="work-quick-input"
-                    placeholder="记个新想法，或直接发给规划助手…"
+                    placeholder="记个新想法，或直接发给工作幕僚…"
                     value={quickInput}
                     disabled={creatingQuick}
                     onChange={(e) => setQuickInput(e.target.value)}
@@ -1116,7 +1116,7 @@ export function BridgeControlRoom({
                     data-testid="work-quick-capture-copilot"
                   >
                     <Send size={11} aria-hidden="true" />
-                    <span>发给规划助手</span>
+                    <span>发给工作幕僚</span>
                   </button>
                 </section>
               </>

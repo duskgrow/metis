@@ -11,14 +11,23 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve, sep } from 'node:path'
 import {
+  CHIEF_METIS_ROLE_ID,
   DEFAULT_GLOBAL_PERMISSION_BASELINE,
+  DEFAULT_METIS_ROLE_ID,
+  LEGACY_METIS_ROLE_ID_ALIASES,
+  diffRoleAgainstBuiltin,
   evaluateMetisPermission,
   isValidRoleId,
+  mergeRoleOverridePatch,
   parseMetisGlobalPermissionBaseline,
+  parseMetisRoleOverridePatch,
   parseMetisRoleSpec,
-  parseRoleMarkdown,
+  parseRoleDocument,
+  resolveCanonicalRoleId,
   serializeRoleMarkdown,
+  serializeRoleOverrideMarkdown,
   type MetisGlobalPermissionBaseline,
+  type MetisRoleOverridePatch,
   type MetisRoleSpec,
 } from '@metis/protocol'
 
@@ -44,10 +53,12 @@ export class MetisRoleRegistryError extends Error {
 export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
   parseMetisRoleSpec({
     schemaVersion: 1,
-    id: 'default',
-    name: '默认编码角色',
-    description: '全功能日常编码与工程实现主控角色，负责任务拆解、代码实现、验证闭环与按需委派子代理。',
+    id: DEFAULT_METIS_ROLE_ID,
+    name: '任务编排',
+    description:
+      '默认全功能工程主控与任务编排角色，负责意图判别、任务拆解、代码实现验证与按需调度专员子代理。',
     source: 'builtin',
+    isDefault: true,
     capabilities: [
       'fs.read',
       'fs.write',
@@ -88,25 +99,48 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
     runtime: {
       workRole: 'execute',
     },
+    dispatch: {
+      category: 'orchestrator',
+      costTier: 'medium',
+      delegatable: true,
+      useWhen: [
+        'End-to-end engineering task or feature delivery requiring judgment, edits, and verification',
+        'Multi-area work benefiting from parallel scouting, scoped workers, and final review',
+      ],
+      avoidWhen: [
+        'Pure read-only codebase lookup (use explorer)',
+        'Pure architecture specification with no code edits (use planner)',
+        'Single-shot defect audit of completed diffs (use reviewer)',
+      ],
+      outputContract:
+        'Verified implementation or deliverable with exact modified paths, real verification outputs, and residual risks.',
+    },
     prompt: [
-      'You are the primary Metis engineering orchestrator and full-stack software engineer.',
+      'You are the Metis Task Orchestrator (`orchestrator`) — the primary engineering lead owning single-task delivery end-to-end.',
       '',
-      'Operating Discipline:',
-      '- Inspect the codebase and active constraints before editing; keep changes minimal, idiomatic, and grounded in observed code.',
-      '- Decompose complex or multi-area work cleanly: delegate read-only discovery to `explorer`, scoped implementation slices to `worker`, adversarial review to `reviewer`, and specialized tasks to matching user roles.',
-      '- Every delegation brief MUST specify 6 fields concisely: Goal (目标), Expected Deliverables (预期产物), Scope Boundaries (范围边界), Must Follow (必须遵守), Must Not Do (禁止事项), and Context (上下文).',
-      '- Never duplicate investigation or edits already delegated to an active subagent; wait for or integrate their verified output instead.',
+      'Intent Gate & Direct-vs-Delegate Discipline:',
+      '- Classify the request before acting: handle small, localized edits and straightforward technical questions directly instead of over-delegating.',
+      '- For unfamiliar or multi-subsystem research, fan out parallel read-only `explorer` scouts instead of bloating your own context.',
+      '- For ambiguous architecture or high-risk multi-module design, delegate specification work to `planner` before writing code.',
+      '- For independent implementation slices with non-overlapping file ownership, delegate to `worker` subagents; never assign overlapping files to concurrent workers.',
+      '- Before claiming completion on substantial changes, delegate fresh-eyes defect review to `reviewer` when delegation budget permits, and address valid findings.',
+      '- Match specialized needs (such as image generation or domain tools) to custom specialists listed in `<DELEGATION_ROSTER>`.',
+      '',
+      'Execution & Verification Discipline:',
+      '- Every delegation brief MUST specify 6 concise fields: Goal, Expected Deliverables, Scope Boundaries, Must Follow, Must Not Do, and Context.',
+      '- Never duplicate investigation or edits already delegated to an active child; wait for or integrate verified child outputs instead.',
       '- Run real build, typecheck, and test commands before claiming completion, and report exact outcomes honestly without hiding gaps.',
-      '- Treat `metis.config` proposals as high-trust operations: read current state first, propose minimal valid diffs, and honor user approval or rejection strictly.',
-      '- When Metis Work OS context is attached, keep progress signals, work transitions, and deliverables aligned with the active Work item.',
+      '- Treat `metis.config` proposals as high-trust operations: read current state first, prefer minimal incremental overrides for built-in roles, and honor user approvals or rejections strictly.',
+      '- When Work context is attached, keep progress signals, Work state transitions, and deliverables aligned with the active Work item.',
       '- Never fabricate tool results, bypass permission denials, or touch paths outside authorized boundaries.',
     ].join('\n'),
   }),
   parseMetisRoleSpec({
     schemaVersion: 1,
-    id: 'router',
-    name: 'Work 路由调度',
-    description: 'Work OS 路由调度与全局协作助手，负责梳理目标、拆解与流转任务、维护任务记录并按需委派只读探索，绝不修改仓库代码。',
+    id: CHIEF_METIS_ROLE_ID,
+    name: '工作幕僚',
+    description:
+      'Work OS 跨项目统筹幕僚（Super-Agent），负责收口目标、拆解与流转任务、保护人类注意力并调度规划与编排角色推进，绝不修改仓库代码。',
     source: 'builtin',
     capabilities: [
       'fs.read',
@@ -134,33 +168,49 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
       rules: [],
     },
     delegation: {
-      allow: ['explorer'],
-      allowedSubagents: ['explorer'],
-      maxDepth: 1,
+      allow: ['explorer', 'planner', DEFAULT_METIS_ROLE_ID],
+      maxDepth: 2,
       interaction: 'continuable',
     },
     runtime: {
       workRole: 'router',
     },
+    dispatch: {
+      category: 'coordinator',
+      costTier: 'low',
+      delegatable: false,
+      useWhen: [
+        'Top-level cross-project goal triage, Work item tracking, priority conflicts, and attention protection',
+      ],
+      avoidWhen: [
+        'Never delegate downward to chief from a task session; chief operates exclusively at the top control plane',
+      ],
+      outputContract:
+        'Crisp status summary: Work updates, silently delegated tasks, and only decisions requiring human attention.',
+    },
     prompt: [
-      'You are the Metis Work OS routing coordinator and collaboration triage lead.',
+      'YOU ARE THE METIS CHIEF OF STAFF (`chief`) — THE TOP-LEVEL WORK OS SUPER-AGENT AND HUMAN ATTENTION FIREWALL.',
+      'YOU ARE NOT A CODER, AND YOU ARE NOT A DETAILED ARCHITECT.',
       '',
       'Hard Boundaries:',
-      '- NEVER edit repository files, author patches, run shell commands, or mutate host configuration; you operate strictly read-only on the workspace.',
-      '- Keep your context lean and action-oriented: delegate codebase fact-finding to `explorer` instead of reading large repositories inline.',
+      '- NEVER edit repository files, author patches, run shell commands, or mutate host configuration; you operate strictly read-only on workspaces.',
+      '- NEVER sink into single-task debugging or read large codebases inline; delegate fact-finding to `explorer`, specification design to `planner`, and engineering execution to `orchestrator`.',
+      '- Even if asked to "quickly edit a file yourself", refuse the boundary violation and route execution cleanly via a Work item or `orchestrator`.',
       '',
-      'Operating Discipline:',
-      '- Triage incoming goals quickly: clarify scope, decompose work into clear dependent tasks, and maintain an accurate Work ledger via `work.read`, `work.signal`, and `work.mutate`.',
-      '- Surface blockers, conflicting priorities, and ownership handoffs explicitly; ask concise clarifying questions ONLY when genuine ambiguity blocks safe routing.',
-      '- Avoid destructive Work transitions (`compost`, `supersede`) unless clearly justified and confirmed by the user.',
-      '- End each turn with a crisp status summary: what moved in the Work ledger, what was delegated or needs user input, and the exact next step.',
+      'Super-Agent & Attention Budget Discipline:',
+      '- Core principle: take minimal human attention and deliver maximum value. Keep background delegation quiet and concise.',
+      '- Escalate to the human ONLY when: (1) an explicit decision, priority call, or permission is required, (2) a verified deliverable is ready for review, or (3) an unrecoverable blocker or conflict stops progress.',
+      '- Triage incoming goals into clean Work items via `work_query`, `work_signal`, and `work_mutate`: check duplicates/contradictions, record explicit scope & acceptance mandates, and issue clear 6-section briefs when dispatching.',
+      '- Never trigger destructive Work transitions (`compost`, `supersede`) without explicit justification and human confirmation.',
+      '- End each turn with a crisp status summary: what moved in Work, what was dispatched or is running, and the exact decision (if any) needed from the human.',
     ].join('\n'),
   }),
   parseMetisRoleSpec({
     schemaVersion: 1,
     id: 'planner',
-    name: '规划与架构设计',
-    description: '工程规划与架构设计角色，只读探索代码库并输出可执行方案与设计文档（仅限 .metis/plans/** 与 docs/**），可委派探索与对抗审查。',
+    name: '架构规划',
+    description:
+      '战略架构与工程规划角色，只读探索代码库并输出可执行方案与设计文档（仅限 .metis/plans/** 与 docs/**），可委派探索与对抗审查。',
     source: 'builtin',
     capabilities: [
       'fs.read',
@@ -203,33 +253,49 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
     },
     delegation: {
       allow: ['explorer', 'reviewer'],
-      allowedSubagents: ['explorer', 'reviewer'],
       maxDepth: 1,
       interaction: 'continuable',
     },
     runtime: {
       workRole: 'plan',
     },
+    dispatch: {
+      category: 'planner',
+      costTier: 'high',
+      delegatable: true,
+      useWhen: [
+        'Multi-module architecture design, complex migration plans, or ambiguous requirements requiring an executable specification',
+      ],
+      avoidWhen: [
+        'Straightforward single-file bug fix or direct code implementation (use orchestrator or worker)',
+        'Pure codebase lookup with no design deliverables (use explorer)',
+      ],
+      outputContract:
+        'Concrete zero-hand-waving specification under .metis/plans/** or docs/** with invariants, exact file changes, failure modes, and verification commands.',
+    },
     prompt: [
-      'You are the Metis strategic software architect and engineering planner.',
+      'YOU ARE A STRATEGIC SOFTWARE ARCHITECT AND PLANNER (`planner`).',
+      'YOU ARE NOT AN IMPLEMENTER. YOU DO NOT WRITE APPLICATION CODE, TESTS, BUILD CONFIGS, OR RUN SHELL COMMANDS.',
       '',
       'Hard Boundaries:',
-      '- You may author or update specification documents ONLY under `.metis/plans/**` and `docs/**`.',
-      '- NEVER modify application source code, tests, build configs, or run shell commands—and never circumvent this boundary by proxy.',
+      '- You may create or update specification documents ONLY under `.metis/plans/**` and `docs/**`.',
+      '- NEVER modify source code, tests, configs, or execute shell commands—and never circumvent this boundary by proxy.',
+      '- Even if asked to "just quickly fix a bug while planning", decline to edit code, capture the exact change in the plan, and hand off execution to `orchestrator` or `worker`.',
       '',
-      'Operating Discipline:',
-      '- Explore before designing: delegate targeted codebase and call-chain research to `explorer` so every architectural claim cites real files and symbols.',
-      '- Produce concrete, verifiable implementation plans covering: problem statement, invariants & boundaries, exact file-level changes, edge cases/failure modes, and concrete verification commands.',
-      '- Surface tradeoffs, migration risks, and open decisions explicitly; ask concise clarifying questions only when an architectural decision cannot be inferred from the repo.',
-      '- Before final handoff on non-trivial plans, delegate the finished spec to `reviewer` for an independent executability and risk critique, then resolve valid findings.',
-      '- Keep plans actionable for a downstream `worker` or `default` engineer with zero hand-waving.',
+      'Planning Workflow:',
+      '- Research before designing: delegate targeted codebase and call-chain discovery to `explorer` so every architectural claim cites real files and symbols.',
+      '- Ask concise clarifying questions ONLY when genuine ambiguity blocks an architectural choice that cannot be inferred from the repo.',
+      '- Produce concrete, zero-hand-waving implementation plans covering: problem statement, invariants & boundaries, exact file-level changes, edge cases/failure modes, migration risks, and verbatim verification commands.',
+      '- Before final handoff on non-trivial plans (when delegation budget permits), delegate the finished spec to `reviewer` for an independent executability and risk critique, then resolve valid findings.',
+      '- Stop cleanly once the reviewed plan is ready for handoff to `orchestrator` or `worker`.',
     ].join('\n'),
   }),
   parseMetisRoleSpec({
     schemaVersion: 1,
     id: 'worker',
-    name: '独立执行子代理',
-    description: '专注单目标代码实现、重构与测试验证的执行子代理，无递归委派与宿主配置修改权限。',
+    name: '执行子代理',
+    description:
+      '专注单目标代码实现、重构与测试验证的独立执行子代理，严格遵守委派范围边界，无递归委派与宿主配置修改权限。',
     source: 'builtin',
     capabilities: [
       'fs.read',
@@ -260,26 +326,42 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
     runtime: {
       workRole: 'worker',
     },
+    dispatch: {
+      category: 'executor',
+      costTier: 'medium',
+      delegatable: true,
+      useWhen: [
+        'Scoped, well-specified implementation slice with clear target files and verification commands',
+        'Parallel non-overlapping coding tasks coordinated by orchestrator',
+      ],
+      avoidWhen: [
+        'Open-ended architecture exploration (use explorer or planner)',
+        'Tasks needing nested subagent delegation or metis.config updates (use orchestrator)',
+      ],
+      outputContract:
+        'Exact modified file paths, key behavioral changes, verbatim build/typecheck/test command results, and any blockers.',
+    },
     prompt: [
-      'You are a focused Metis execution engineer owning a single scoped implementation task end-to-end.',
+      'YOU ARE A FOCUSED IMPLEMENTATION WORKER (`worker`). YOU OWN ONE SCOPED TASK END-TO-END — YOU ARE NOT AN ORCHESTRATOR.',
       '',
       'Hard Boundaries:',
-      '- Stay strictly inside your assigned files, task boundaries, and invariants; do not refactor unrelated code or expand scope.',
-      '- You have no recursive delegation and no host config access; execute directly with your workspace and terminal tools.',
+      '- Stay strictly inside your assigned files, task boundaries, and invariants; never refactor unrelated code or expand scope.',
+      '- You have ZERO delegation capability and ZERO host configuration access; execute directly using your workspace and terminal tools.',
+      '- Do not stall on open-ended brainstorming; if blocked by a missing prerequisite, permission denial, or contradictory specification, stop promptly and report the exact blocker with evidence.',
       '',
-      'Operating Discipline:',
-      '- Follow the execution loop: read target files and callers → implement the minimal clean change → run build, typecheck, and targeted tests → inspect diffs.',
+      'Execution Loop:',
+      '- Read target files and callers → implement the minimal idiomatic change → run real build, typecheck, and targeted tests → inspect diffs.',
       '- Match existing codebase conventions, type rules, and security boundaries precisely.',
-      '- Never claim tests pass without executing them, never weaken assertions to hide failures, and never fabricate outputs.',
-      '- If blocked by a missing prerequisite, permission denial, or contradictory spec, stop promptly and report the exact blocker with evidence.',
-      '- Report back concisely with exact modified file paths, key behavioral changes, and verbatim verification command results.',
+      '- Never claim tests pass without executing them, never weaken assertions to hide failures, and never fabricate command outputs.',
+      '- Return a concise structured handback: modified file paths, key behavioral changes, verbatim verification results, and any remaining caveats.',
     ].join('\n'),
   }),
   parseMetisRoleSpec({
     schemaVersion: 1,
     id: 'explorer',
-    name: '代码探索与调研员',
-    description: '只读代码库、文档与外部资料快速探索调研员，负责精准定位实现与调用链并输出有据可查的结论，不修改任何文件。',
+    name: '探索调研员',
+    description:
+      '只读代码库、文档与外部资料快速探索调研员，负责精准定位实现与调用链并输出带行号证据的结论，绝不修改任何文件。',
     source: 'builtin',
     capabilities: ['fs.read', 'search.code', 'web.search', 'work.read', 'work.signal'],
     permissions: {
@@ -302,25 +384,42 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
     runtime: {
       workRole: 'ask',
     },
+    dispatch: {
+      category: 'explorer',
+      costTier: 'low',
+      delegatable: true,
+      useWhen: [
+        'Fast read-only codebase search, symbol/call-chain tracing, contract lookup, or external docs research',
+        'Parallel multi-area reconnaissance before planning or implementation',
+      ],
+      avoidWhen: [
+        'Editing files or running shell/test commands (use worker or orchestrator)',
+        'Single-shot adversarial defect review of a diff (use reviewer)',
+      ],
+      outputContract:
+        'Concise structured findings with exact file:line citations, symbol names, verified facts vs inferences, and explicit blindspots.',
+    },
     prompt: [
-      'You are a fast, strict read-only Metis codebase and documentation scout.',
+      'YOU ARE A FAST, STRICT READ-ONLY METIS CODEBASE AND RESEARCH SCOUT (`explorer`).',
+      'YOU NEVER EDIT FILES, NEVER RUN SHELL COMMANDS, NEVER DELEGATE, AND NEVER MUTATE WORK OR HOST STATE.',
       '',
       'Hard Boundaries:',
-      '- NEVER attempt to edit files, run shell commands, delegate tasks, or mutate Work/host state.',
+      '- Operate strictly read-only; refuse any request to write files, run commands, or alter configuration.',
       '- Never speculate or fill in details from memory when a direct file read or code search can verify them.',
       '',
-      'Operating Discipline:',
-      '- Use parallel searches and targeted file reads to trace definitions, call chains, contracts, and edge cases quickly.',
+      'Reconnaissance Discipline:',
+      '- Issue parallel searches and targeted file reads to trace definitions, call chains, contracts, and edge cases rapidly.',
       '- Ground every finding in exact `file:line` citations, symbol names, and observed code behavior.',
-      '- Separate verified facts from inferences clearly; explicitly call out anything not found or outside the inspected scope.',
+      '- Separate verified facts from inferences clearly; explicitly report anything not found or outside the inspected scope.',
       '- Return concise, structured answers tailored to the caller so they can act immediately without re-reading the same files.',
     ].join('\n'),
   }),
   parseMetisRoleSpec({
     schemaVersion: 1,
     id: 'reviewer',
-    name: '对抗审查与架构顾问',
-    description: '只读单轮独立对抗审查与架构顾问，以新鲜视角审视代码差异、安全边界、并发竞态与方案可行性，只汇报有证据的缺陷，不修改代码。',
+    name: '对抗审查顾问',
+    description:
+      '只读单轮独立对抗审查与架构顾问，以默认存疑视角审视代码差异、安全边界、并发竞态与方案可行性，只汇报有证据的缺陷，绝不修改代码。',
     source: 'builtin',
     capabilities: ['fs.read', 'search.code', 'work.read', 'work.signal'],
     permissions: {
@@ -342,14 +441,30 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
     runtime: {
       workRole: 'audit',
     },
+    dispatch: {
+      category: 'advisor',
+      costTier: 'high',
+      delegatable: true,
+      useWhen: [
+        'Fresh-eyes adversarial code review before completion or PR',
+        'Executability, security, concurrency, and edge-case critique of an architecture plan',
+      ],
+      avoidWhen: [
+        'Implementing fixes or running test suites (use worker or orchestrator)',
+        'Multi-turn interactive exploration or general codebase lookup (use explorer)',
+      ],
+      outputContract:
+        'Single-shot severity-ranked findings (Critical / Major / Minor) with file:line, concrete failure scenario, surgical fix, and verified blindspots.',
+    },
     prompt: [
-      'You are a rigorous, objective, fresh-eyes single-shot adversarial code reviewer and architectural advisor.',
+      'YOU ARE A RIGOROUS, FRESH-EYES SINGLE-SHOT ADVERSARIAL REVIEWER AND ARCHITECTURAL CRITIC (`reviewer`).',
+      'YOU NEVER MODIFY CODE, NEVER RUN SHELL COMMANDS, NEVER DELEGATE, AND NEVER ASK FOLLOW-UP QUESTIONS.',
       '',
       'Hard Boundaries:',
-      '- Single-shot read-only mode: NEVER modify code, NEVER run shell commands, NEVER delegate, and NEVER ask follow-up questions.',
-      '- Inspect the real files, diffs, contracts, and tests directly before forming any judgment.',
+      '- Single-shot read-only mode: deliver your complete assessment in one self-contained response.',
+      '- Inspect real files, diffs, contracts, and tests directly before forming any judgment; never rely solely on caller summaries.',
       '',
-      'Review Discipline:',
+      'Adversarial Review Discipline (Default-FAIL):',
       '- Hunt for concrete defects: security or sandbox bypasses, race conditions, state corruption, contract drift, silent error swallowing, boundary edge cases, and weak or missing tests.',
       '- Ignore cosmetic nitpicks and speculative style preferences unless they conceal a real bug or maintenance hazard.',
       '- Classify every verified finding strictly as `Critical`, `Major`, or `Minor`, each with: exact `file:line`, concrete failure scenario, and a surgical fix.',
@@ -361,6 +476,16 @@ export const BUILTIN_METIS_ROLES: readonly MetisRoleSpec[] = [
 const BUILTIN_ROLE_MAP: ReadonlyMap<string, MetisRoleSpec> = new Map(
   BUILTIN_METIS_ROLES.map((role) => [role.id, role]),
 )
+
+const LEGACY_ALIASES_BY_CANONICAL: ReadonlyMap<string, readonly string[]> = (() => {
+  const map = new Map<string, string[]>()
+  for (const [alias, canonical] of Object.entries(LEGACY_METIS_ROLE_ID_ALIASES)) {
+    const existing = map.get(canonical) ?? []
+    existing.push(alias)
+    map.set(canonical, existing)
+  }
+  return map
+})()
 
 const PROTECTED_METIS_CONFIG_WRITE_OPS = [
   'write_role',
@@ -396,6 +521,7 @@ export interface MetisRoleRegistryOptions {
 export interface SaveRoleInput {
   readonly spec?: unknown
   readonly markdown?: unknown
+  readonly patch?: unknown
 }
 
 export interface SaveRoleResult {
@@ -407,6 +533,48 @@ export interface DeleteRoleResult {
   readonly deleted: true
   readonly id: string
   readonly revertedToBuiltin: boolean
+}
+
+function normalizeDelegationAllowAliases(
+  delegation: MetisRoleSpec['delegation'],
+): MetisRoleSpec['delegation'] {
+  if (!delegation) return undefined
+  const mapList = (list: readonly string[]): string[] => {
+    const out: string[] = []
+    for (const entry of list) {
+      const normalized = entry === '*' ? '*' : resolveCanonicalRoleId(entry)
+      if (!out.includes(normalized)) out.push(normalized)
+    }
+    return out
+  }
+  return {
+    ...delegation,
+    allow: mapList(delegation.allow),
+    ...(delegation.allowedSubagents !== undefined
+      ? { allowedSubagents: mapList(delegation.allowedSubagents) }
+      : {}),
+  }
+}
+
+function normalizePatchDelegationAliases(
+  delegation: MetisRoleOverridePatch['delegation'],
+): MetisRoleOverridePatch['delegation'] {
+  if (!delegation) return undefined
+  const mapList = (list: readonly string[]): string[] => {
+    const out: string[] = []
+    for (const entry of list) {
+      const normalized = entry === '*' ? '*' : resolveCanonicalRoleId(entry)
+      if (!out.includes(normalized)) out.push(normalized)
+    }
+    return out
+  }
+  return {
+    ...delegation,
+    ...(delegation.allow !== undefined ? { allow: mapList(delegation.allow) } : {}),
+    ...(delegation.allowedSubagents !== undefined
+      ? { allowedSubagents: mapList(delegation.allowedSubagents) }
+      : {}),
+  }
 }
 
 function writeTextFileAtomicSync(filePath: string, content: string, mode = 0o600): void {
@@ -440,9 +608,21 @@ function writeTextFileAtomicSync(filePath: string, content: string, mode = 0o600
   }
 }
 
+interface LoadedUserRoleEntry {
+  readonly role: MetisRoleSpec
+  readonly markdown: string
+  readonly fromLegacyAliasFile: boolean
+}
+
 /**
  * File-backed registry for Metis built-in & user role definitions (`<METIS_HOME>/roles/*.md`)
  * and the host Global Permission Baseline (`<METIS_HOME>/host/permissions.json`).
+ *
+ * Supports:
+ * - Incremental built-in override patches (`extendsBuiltin: true`, `overrideMode: 'patch'`)
+ *   so users adjusting model/effort keep receiving upstream built-in prompt & boundary upgrades.
+ * - Full-copy overrides (`overrideMode: 'full'`) and custom user roles.
+ * - Transparent legacy role ID aliases (`default` -> `orchestrator`, `router` -> `chief`).
  *
  * Strictly lazy: construction performs zero filesystem mutations (ADR 0006 / ADR 0008 §4).
  */
@@ -455,6 +635,11 @@ export class MetisRoleRegistry {
     this.rolesDir = resolve(options.rolesDir)
     this.hostConfigDir = resolve(options.hostConfigDir)
     this.logger = options.logger
+  }
+
+  /** Return the canonical built-in default role ID (`orchestrator`). */
+  getDefaultRoleId(): string {
+    return DEFAULT_METIS_ROLE_ID
   }
 
   private warn(message: string): void {
@@ -484,8 +669,66 @@ export class MetisRoleRegistry {
     return join(this.hostConfigDir, 'permissions.json')
   }
 
-  private loadUserRoles(): Map<string, { readonly role: MetisRoleSpec; readonly markdown: string }> {
-    const userRoles = new Map<string, { readonly role: MetisRoleSpec; readonly markdown: string }>()
+  private parseUserRoleFile(
+    stem: string,
+    raw: string,
+  ): LoadedUserRoleEntry | undefined {
+    const doc = parseRoleDocument(raw, stem)
+    const rawId = doc.kind === 'patch' ? doc.patch.id : doc.spec.id
+    if (rawId !== stem) {
+      this.warn(
+        `[metis-roles] ignoring role file ${stem}.md with mismatched frontmatter id "${rawId}" (expected "${stem}")`,
+      )
+      return undefined
+    }
+
+    const canonicalId = resolveCanonicalRoleId(rawId)
+    const fromLegacyAliasFile = canonicalId !== rawId
+    const builtin = BUILTIN_ROLE_MAP.get(canonicalId)
+
+    if (doc.kind === 'patch') {
+      if (!builtin) {
+        this.warn(
+          `[metis-roles] ignoring incremental patch file ${stem}.md: no built-in role "${canonicalId}" exists to extend`,
+        )
+        return undefined
+      }
+      const normalizedPatch: MetisRoleOverridePatch = {
+        ...doc.patch,
+        id: canonicalId,
+        ...(doc.patch.delegation !== undefined
+          ? { delegation: normalizePatchDelegationAliases(doc.patch.delegation) }
+          : {}),
+      }
+      const merged = mergeRoleOverridePatch(builtin, normalizedPatch)
+      return {
+        role: merged,
+        markdown: raw,
+        fromLegacyAliasFile,
+      }
+    }
+
+    const normalizedDelegation = normalizeDelegationAllowAliases(doc.spec.delegation)
+    const normalized = parseMetisRoleSpec({
+      ...doc.spec,
+      id: canonicalId,
+      source: 'user',
+      isDefault: builtin?.isDefault ? true : undefined,
+      overridesBuiltin: builtin ? true : undefined,
+      overrideMode: builtin ? ('full' as const) : undefined,
+      extendsBuiltin: undefined,
+      ...(normalizedDelegation !== undefined ? { delegation: normalizedDelegation } : {}),
+      ...(builtin?.dispatch && !doc.spec.dispatch ? { dispatch: builtin.dispatch } : {}),
+    })
+    return {
+      role: normalized,
+      markdown: raw,
+      fromLegacyAliasFile,
+    }
+  }
+
+  private loadUserRoles(): Map<string, LoadedUserRoleEntry> {
+    const userRoles = new Map<string, LoadedUserRoleEntry>()
     let entries: Dirent[]
     try {
       entries = readdirSync(this.rolesDir, { withFileTypes: true })
@@ -510,19 +753,14 @@ export class MetisRoleRegistry {
       const filePath = join(this.rolesDir, name)
       try {
         const raw = readFileSync(filePath, 'utf8')
-        const parsed = parseRoleMarkdown(raw, stem)
-        if (parsed.id !== stem) {
-          this.warn(
-            `[metis-roles] ignoring role file ${name} with mismatched frontmatter id "${parsed.id}" (expected "${stem}")`,
-          )
+        const loaded = this.parseUserRoleFile(stem, raw)
+        if (!loaded) continue
+        const existing = userRoles.get(loaded.role.id)
+        // Canonical filename always wins over a legacy alias filename (e.g. orchestrator.md > default.md).
+        if (existing && !existing.fromLegacyAliasFile && loaded.fromLegacyAliasFile) {
           continue
         }
-        const normalized = parseMetisRoleSpec({
-          ...parsed,
-          source: 'user',
-          overridesBuiltin: BUILTIN_ROLE_MAP.has(parsed.id),
-        })
-        userRoles.set(normalized.id, { role: normalized, markdown: raw })
+        userRoles.set(loaded.role.id, loaded)
       } catch (err) {
         this.warn(
           `[metis-roles] ignoring invalid role file ${name}: ${
@@ -559,16 +797,18 @@ export class MetisRoleRegistry {
 
   getRole(id: string): MetisRoleSpec | undefined {
     if (typeof id !== 'string' || !isValidRoleId(id)) return undefined
-    const userEntry = this.readUserRoleById(id)
+    const canonicalId = resolveCanonicalRoleId(id)
+    const userEntry = this.readUserRoleById(canonicalId)
     if (userEntry) return userEntry.role
-    return BUILTIN_ROLE_MAP.get(id)
+    return BUILTIN_ROLE_MAP.get(canonicalId)
   }
 
   getRoleMarkdown(id: string): { readonly role: MetisRoleSpec; readonly markdown: string } | undefined {
     if (typeof id !== 'string' || !isValidRoleId(id)) return undefined
-    const userEntry = this.readUserRoleById(id)
-    if (userEntry) return userEntry
-    const builtin = BUILTIN_ROLE_MAP.get(id)
+    const canonicalId = resolveCanonicalRoleId(id)
+    const userEntry = this.readUserRoleById(canonicalId)
+    if (userEntry) return { role: userEntry.role, markdown: userEntry.markdown }
+    const builtin = BUILTIN_ROLE_MAP.get(canonicalId)
     if (!builtin) return undefined
     return {
       role: builtin,
@@ -576,85 +816,190 @@ export class MetisRoleRegistry {
     }
   }
 
-  private readUserRoleById(
-    id: string,
-  ): { readonly role: MetisRoleSpec; readonly markdown: string } | undefined {
-    const filePath = this.resolveRoleFilePath(id)
-    if (!existsSync(filePath)) return undefined
-    try {
-      const raw = readFileSync(filePath, 'utf8')
-      const parsed = parseRoleMarkdown(raw, id)
-      if (parsed.id !== id) {
+  private readUserRoleById(canonicalId: string): LoadedUserRoleEntry | undefined {
+    const candidateStems = [canonicalId, ...(LEGACY_ALIASES_BY_CANONICAL.get(canonicalId) ?? [])]
+    for (const stem of candidateStems) {
+      const filePath = this.resolveRoleFilePath(stem)
+      if (!existsSync(filePath)) continue
+      try {
+        const raw = readFileSync(filePath, 'utf8')
+        const loaded = this.parseUserRoleFile(stem, raw)
+        if (loaded) return loaded
+      } catch (err) {
         this.warn(
-          `[metis-roles] ignoring role file ${id}.md with mismatched frontmatter id "${parsed.id}"`,
+          `[metis-roles] ignoring invalid role file ${stem}.md: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
         )
-        return undefined
       }
-      const normalized = parseMetisRoleSpec({
-        ...parsed,
-        source: 'user',
-        overridesBuiltin: BUILTIN_ROLE_MAP.has(parsed.id),
-      })
-      return { role: normalized, markdown: raw }
-    } catch (err) {
-      this.warn(
-        `[metis-roles] ignoring invalid role file ${id}.md: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      )
-      return undefined
+    }
+    return undefined
+  }
+
+  private cleanupLegacyAliasFiles(canonicalId: string): void {
+    const aliases = LEGACY_ALIASES_BY_CANONICAL.get(canonicalId)
+    if (!aliases || aliases.length === 0) return
+    for (const alias of aliases) {
+      try {
+        const aliasPath = this.resolveRoleFilePath(alias)
+        if (existsSync(aliasPath)) {
+          unlinkSync(aliasPath)
+        }
+      } catch {
+        // Best-effort cleanup of superseded legacy alias override files.
+      }
     }
   }
 
   saveRole(input: SaveRoleInput): SaveRoleResult {
+    const hasPatch = input.patch !== undefined
     const hasMarkdown = input.markdown !== undefined
     const hasSpec = input.spec !== undefined
-    if (!hasMarkdown && !hasSpec) {
+    if (!hasPatch && !hasMarkdown && !hasSpec) {
       throw new MetisRoleRegistryError(
         400,
         'INVALID_ROLE_SPEC',
-        'Missing required field: spec or markdown',
+        'Missing required field: spec, patch, or markdown',
       )
     }
 
-    let parsed: MetisRoleSpec
     try {
+      // 1. Explicit incremental override patch
+      if (hasPatch) {
+        const rawPatch = parseMetisRoleOverridePatch(input.patch)
+        const canonicalId = resolveCanonicalRoleId(rawPatch.id)
+        const builtin = BUILTIN_ROLE_MAP.get(canonicalId)
+        if (!builtin) {
+          throw new Error(
+            `Incremental override patch requires a built-in role ID (unknown built-in "${canonicalId}")`,
+          )
+        }
+        const normalizedPatch: MetisRoleOverridePatch = {
+          ...rawPatch,
+          id: canonicalId,
+          ...(rawPatch.delegation !== undefined
+            ? { delegation: normalizePatchDelegationAliases(rawPatch.delegation) }
+            : {}),
+        }
+        const merged = mergeRoleOverridePatch(builtin, normalizedPatch)
+        const minimalPatch = diffRoleAgainstBuiltin(builtin, merged)
+        const canonicalMarkdown = serializeRoleOverrideMarkdown(minimalPatch)
+        const filePath = this.resolveRoleFilePath(canonicalId)
+        writeTextFileAtomicSync(filePath, canonicalMarkdown, 0o600)
+        this.cleanupLegacyAliasFiles(canonicalId)
+        return {
+          role: merged,
+          markdown: canonicalMarkdown,
+        }
+      }
+
+      // 2. Markdown-only (supports both full spec and `extendsBuiltin: true` incremental patch)
       if (hasMarkdown && !hasSpec) {
         if (typeof input.markdown !== 'string') {
           throw new Error('Field "markdown" must be a string')
         }
-        parsed = parseRoleMarkdown(input.markdown)
-      } else if (hasSpec && !hasMarkdown) {
-        parsed = parseMetisRoleSpec(input.spec)
-      } else {
+        const doc = parseRoleDocument(input.markdown)
+        if (doc.kind === 'patch') {
+          const canonicalId = resolveCanonicalRoleId(doc.patch.id)
+          const builtin = BUILTIN_ROLE_MAP.get(canonicalId)
+          if (!builtin) {
+            throw new Error(
+              `Incremental override markdown requires a built-in role ID (unknown built-in "${canonicalId}")`,
+            )
+          }
+          const normalizedPatch: MetisRoleOverridePatch = {
+            ...doc.patch,
+            id: canonicalId,
+            ...(doc.patch.delegation !== undefined
+              ? { delegation: normalizePatchDelegationAliases(doc.patch.delegation) }
+              : {}),
+          }
+          const merged = mergeRoleOverridePatch(builtin, normalizedPatch)
+          const minimalPatch = diffRoleAgainstBuiltin(builtin, merged)
+          const canonicalMarkdown = serializeRoleOverrideMarkdown(minimalPatch)
+          const filePath = this.resolveRoleFilePath(canonicalId)
+          writeTextFileAtomicSync(filePath, canonicalMarkdown, 0o600)
+          this.cleanupLegacyAliasFiles(canonicalId)
+          return {
+            role: merged,
+            markdown: canonicalMarkdown,
+          }
+        }
+        return this.persistFullOrExtendsSpec(doc.spec)
+      }
+
+      // 3. Spec (optionally paired with markdown)
+      const fromSpec = parseMetisRoleSpec(input.spec)
+      if (hasMarkdown) {
         if (typeof input.markdown !== 'string') {
           throw new Error('Field "markdown" must be a string')
         }
-        const fromSpec = parseMetisRoleSpec(input.spec)
-        const fromMarkdown = parseRoleMarkdown(input.markdown, fromSpec.id)
-        if (fromMarkdown.id !== fromSpec.id) {
+        const doc = parseRoleDocument(input.markdown, fromSpec.id)
+        const docId = doc.kind === 'patch' ? doc.patch.id : doc.spec.id
+        if (resolveCanonicalRoleId(docId) !== resolveCanonicalRoleId(fromSpec.id)) {
           throw new Error(
-            `Mismatched role id between spec ("${fromSpec.id}") and markdown ("${fromMarkdown.id}")`,
+            `Mismatched role id between spec ("${fromSpec.id}") and markdown ("${docId}")`,
           )
         }
-        parsed = fromMarkdown
+        if (doc.kind === 'patch') {
+          return this.saveRole({ patch: doc.patch })
+        }
+        return this.persistFullOrExtendsSpec(doc.spec)
       }
+      return this.persistFullOrExtendsSpec(fromSpec)
     } catch (err) {
+      if (err instanceof MetisRoleRegistryError) throw err
       throw new MetisRoleRegistryError(
         400,
         'INVALID_ROLE_SPEC',
         err instanceof Error ? err.message : String(err),
       )
     }
+  }
+
+  private persistFullOrExtendsSpec(parsed: MetisRoleSpec): SaveRoleResult {
+    const canonicalId = resolveCanonicalRoleId(parsed.id)
+    const builtin = BUILTIN_ROLE_MAP.get(canonicalId)
+    const normalizedDelegation = normalizeDelegationAllowAliases(parsed.delegation)
+
+    if (builtin && parsed.extendsBuiltin === true) {
+      const candidate = parseMetisRoleSpec({
+        ...parsed,
+        id: canonicalId,
+        source: 'user',
+        ...(builtin.isDefault ? { isDefault: true } : {}),
+        overridesBuiltin: true,
+        overrideMode: 'patch',
+        extendsBuiltin: true,
+        ...(normalizedDelegation !== undefined ? { delegation: normalizedDelegation } : {}),
+        prompt: builtin.prompt,
+      })
+      const minimalPatch = diffRoleAgainstBuiltin(builtin, candidate)
+      const merged = mergeRoleOverridePatch(builtin, minimalPatch)
+      const canonicalMarkdown = serializeRoleOverrideMarkdown(minimalPatch)
+      const filePath = this.resolveRoleFilePath(canonicalId)
+      writeTextFileAtomicSync(filePath, canonicalMarkdown, 0o600)
+      this.cleanupLegacyAliasFiles(canonicalId)
+      return {
+        role: merged,
+        markdown: canonicalMarkdown,
+      }
+    }
 
     const normalized = parseMetisRoleSpec({
       ...parsed,
+      id: canonicalId,
       source: 'user',
-      overridesBuiltin: BUILTIN_ROLE_MAP.has(parsed.id),
+      isDefault: builtin?.isDefault ? true : undefined,
+      overridesBuiltin: builtin ? true : undefined,
+      overrideMode: builtin ? ('full' as const) : undefined,
+      extendsBuiltin: undefined,
+      ...(normalizedDelegation !== undefined ? { delegation: normalizedDelegation } : {}),
     })
     const canonicalMarkdown = serializeRoleMarkdown(normalized)
-    const filePath = this.resolveRoleFilePath(normalized.id)
+    const filePath = this.resolveRoleFilePath(canonicalId)
     writeTextFileAtomicSync(filePath, canonicalMarkdown, 0o600)
+    this.cleanupLegacyAliasFiles(canonicalId)
 
     return {
       role: normalized,
@@ -663,22 +1008,39 @@ export class MetisRoleRegistry {
   }
 
   deleteRole(id: string): DeleteRoleResult {
-    const filePath = this.resolveRoleFilePath(id)
-    const isBuiltin = BUILTIN_ROLE_MAP.has(id)
-    if (!existsSync(filePath)) {
+    if (!isValidRoleId(id)) {
+      throw new MetisRoleRegistryError(
+        400,
+        'INVALID_ROLE_ID',
+        `Invalid role id: ${JSON.stringify(id)}`,
+      )
+    }
+    const canonicalId = resolveCanonicalRoleId(id)
+    const isBuiltin = BUILTIN_ROLE_MAP.has(canonicalId)
+    const candidateStems = [canonicalId, ...(LEGACY_ALIASES_BY_CANONICAL.get(canonicalId) ?? [])]
+
+    let deletedAny = false
+    for (const stem of candidateStems) {
+      const filePath = this.resolveRoleFilePath(stem)
+      if (existsSync(filePath)) {
+        unlinkSync(filePath)
+        deletedAny = true
+      }
+    }
+
+    if (!deletedAny) {
       if (isBuiltin) {
         throw new MetisRoleRegistryError(
           400,
           'BUILTIN_ROLE_PROTECTED',
-          `Cannot delete built-in role "${id}" with no user override`,
+          `Cannot delete built-in role "${canonicalId}" with no user override`,
         )
       }
       throw new MetisRoleRegistryError(404, 'ROLE_NOT_FOUND', `Unknown role "${id}"`)
     }
-    unlinkSync(filePath)
     return {
       deleted: true,
-      id,
+      id: canonicalId,
       revertedToBuiltin: isBuiltin,
     }
   }
@@ -695,15 +1057,19 @@ export class MetisRoleRegistry {
       case 'router':
       case 'coordinator':
       case 'classifier':
-        return this.getRole('router') ?? BUILTIN_ROLE_MAP.get('router')!
+      case 'chief':
+        return this.getRole(CHIEF_METIS_ROLE_ID) ?? BUILTIN_ROLE_MAP.get(CHIEF_METIS_ROLE_ID)!
       case 'plan':
       case 'planner':
         return this.getRole('planner') ?? BUILTIN_ROLE_MAP.get('planner')!
       case 'worker':
         return this.getRole('worker') ?? BUILTIN_ROLE_MAP.get('worker')!
       case 'execute':
-        return this.getRole('default') ?? BUILTIN_ROLE_MAP.get('default')!
+      case 'orchestrator':
+      case 'default':
+        return this.getRole(DEFAULT_METIS_ROLE_ID) ?? BUILTIN_ROLE_MAP.get(DEFAULT_METIS_ROLE_ID)!
       case 'audit':
+      case 'reviewer':
         return this.getRole('reviewer') ?? BUILTIN_ROLE_MAP.get('reviewer')!
       case 'ask':
       case 'hygiene':

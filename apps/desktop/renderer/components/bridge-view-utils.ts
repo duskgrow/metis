@@ -228,7 +228,7 @@ export function formatWorkEventHuman(evt: WorkEventDto): string {
       return `检测到方案分歧${reason}`;
     case "coordinator.updated":
     case "coordinator.rotated":
-      return "切换了规划助手对话窗口";
+      return "切换了工作幕僚对话窗口";
     default:
       return reason ? `系统更新${reason}` : "记录了一条状态更新";
   }

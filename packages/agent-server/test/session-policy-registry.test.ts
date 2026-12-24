@@ -62,9 +62,9 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
       assert.equal(g2.grants.length, 1)
       assert.equal(g2.grant.label, 'Run npm test (updated)')
 
-      // Reload from disk preserves roleId/cwd without persisting ephemeral grants
+      // Reload from disk normalizes legacy 'default' alias to canonical 'orchestrator' without persisting ephemeral grants
       const reloaded = new MetisSessionPolicyRegistry({ metisHome, roleRegistry })
-      assert.equal(reloaded.getSessionBinding('dsh-1')?.roleId, 'default')
+      assert.equal(reloaded.getSessionBinding('dsh-1')?.roleId, 'orchestrator')
       assert.equal(reloaded.getSessionBinding('dsh-1')?.cwd, cwd)
       assert.deepEqual(reloaded.listGrants('dsh-1'), [])
     } finally {
@@ -225,9 +225,10 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
       const sections = provider.getPromptSections('dsh-work-ro', { model: 'gemini-3-pro' }) ?? []
       assert.deepEqual(
         sections.map((s) => s.id),
-        ['metis-role'],
+        ['metis-role', 'metis-runtime-boundaries'],
       )
       assert.match(sections[0]!.content, /<TOOL_CALL_MANDATE>/)
+      assert.match(sections[1]!.content, /<ROLE_BOUNDARIES>/)
 
       // Planner apply_patch touching both allowed docs/ and disallowed src/ fails closed (deny)
       registry.bindSessionRole('dsh-planner', { roleId: 'planner', cwd })
@@ -704,6 +705,66 @@ describe('MetisSessionPolicyRegistry — 4-state evaluation, Session Grants, and
         })?.decision,
         'allow',
       )
+    } finally {
+      safeRemoveTree(metisHome)
+    }
+  })
+
+  it('ADR 0013: strips delegation tools at depth exhaustion, injects dynamic roster, and syncs/clears workContext', () => {
+    const metisHome = makeTempDir('metis-adr0013-policy-')
+    const cwd = join(metisHome, 'workspace')
+    try {
+      const roleRegistry = new MetisRoleRegistry({
+        rolesDir: join(metisHome, 'roles'),
+        hostConfigDir: join(metisHome, 'host'),
+      })
+      const registry = new MetisSessionPolicyRegistry({
+        metisHome,
+        roleRegistry,
+        metisDelegationEnabled: true,
+      })
+      const provider = registry.asAgentBaseProvider()
+
+      // Root chief (depth 0, maxDepth 2) spawns planner (depth 1, maxDepth 1) -> remainingDepth = 0
+      registry.bindSessionRole('chief-root', {
+        roleId: 'chief',
+        cwd,
+        delegationDepth: 0,
+      })
+      registry.bindSessionRole('planner-depth-1', {
+        roleId: 'planner',
+        cwd,
+        origin: 'subagent',
+        parentSessionId: 'chief-root',
+        subagentMode: 'continuable',
+        delegationDepth: 1,
+      })
+
+      // Chief at depth 0 keeps agent_spawn and receives DELEGATION_ROSTER with explorer/planner/orchestrator
+      const chiefDenied = provider.getDeniedToolNames('chief-root') ?? []
+      assert.equal(chiefDenied.includes('agent_spawn'), false)
+      const chiefSections = provider.getPromptSections('chief-root', { model: 'gemini-3-pro' }) ?? []
+      const chiefBoundaries = chiefSections.find((s) => s.id === 'metis-runtime-boundaries')!
+      assert.match(chiefBoundaries.content, /<DELEGATION_ROSTER>/)
+      assert.ok(chiefBoundaries.content.includes('| `orchestrator` |'))
+      assert.ok(chiefBoundaries.content.includes('| `planner` |'))
+
+      // Planner at depth 1 under chief has remainingDepth 0 -> agent_spawn denied + DELEGATION_BUDGET_EXHAUSTED
+      const plannerDenied = provider.getDeniedToolNames('planner-depth-1') ?? []
+      assert.ok(plannerDenied.includes('agent_spawn'))
+      const plannerSections = provider.getPromptSections('planner-depth-1') ?? []
+      const plannerBoundaries = plannerSections.find((s) => s.id === 'metis-runtime-boundaries')!
+      assert.match(plannerBoundaries.content, /<DELEGATED_SUBAGENT>/)
+      assert.match(plannerBoundaries.content, /<DELEGATION_BUDGET_EXHAUSTED>/)
+      assert.equal(plannerBoundaries.content.includes('<DELEGATION_ROSTER>'), false)
+
+      // Work context set -> Layer 3 appears; workContext: null -> Layer 3 cleared
+      registry.bindSessionRole('chief-root', { workContext: 'Bound Work Item: wrk_7 (active)' })
+      const withWork = provider.getPromptSections('chief-root') ?? []
+      assert.ok(withWork.some((s) => s.id === 'metis-work-context' && s.content.includes('wrk_7')))
+      registry.bindSessionRole('chief-root', { workContext: null })
+      const withoutWork = provider.getPromptSections('chief-root') ?? []
+      assert.equal(withoutWork.some((s) => s.id === 'metis-work-context'), false)
     } finally {
       safeRemoveTree(metisHome)
     }
